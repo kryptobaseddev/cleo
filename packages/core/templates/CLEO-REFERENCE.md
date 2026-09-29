@@ -106,7 +106,7 @@ List/find default to excluding archived rows; `--include-archive` applies the sa
 
 **Rule:** `relates` never blocks; `blocked-by` takes a reason, not a task ID. Details: `ct-cleo` → "Task Relationship Systems".
 
-**Ranking inputs (D11161):** agents may change `priority`, `severity`, `kind` and `depends` directly. Every change records actor, session, reason and before/after. Say why with `cleo update <id> --priority high --reason "<why>"`. `cleo history ranking <id>` shows who changed what; `cleo history revert <entryId>` undoes one change.
+**Ranking inputs (D11161):** agents may change `priority`, `severity`, `kind` and `depends` directly. Every change records actor, session, reason and before/after. Say why with `cleo update <id> --priority high --reason "<why>"`. `cleo history ranking <id>` shows who changed what; `cleo history revert <entryId>` undoes one change. Imports, scaffolds and store repairs that change an existing task's ranking inputs are recorded the same way. Attribution (`CLEO_AGENT_ID`, session) is self-reported provenance, not a trust boundary: any process can set it, so never use it to authorize anything.
 <!-- /CLEO-INJECTION:section=task-relationships -->
 
 <!-- CLEO-INJECTION:section=memory -->

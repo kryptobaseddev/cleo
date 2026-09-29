@@ -101,7 +101,12 @@ function setupAccessor(tasks: Task[], extraMethods: Record<string, unknown> = {}
     unclaimTask: vi.fn().mockResolvedValue(undefined),
     ...extraMethods,
   };
-  (getTaskAccessor as ReturnType<typeof vi.fn>).mockResolvedValue(mockImpl);
+  // Writers that audit ranking changes (T12706) upsert through a transaction.
+  const withTx = {
+    transaction: vi.fn(async (fn: (tx: typeof mockImpl) => Promise<unknown>) => fn(mockImpl)),
+    ...mockImpl,
+  };
+  (getTaskAccessor as ReturnType<typeof vi.fn>).mockResolvedValue(withTx);
 }
 
 describe('coreTaskNext — characterization', () => {

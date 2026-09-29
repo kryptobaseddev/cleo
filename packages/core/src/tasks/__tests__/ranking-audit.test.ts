@@ -175,6 +175,21 @@ describe('one command reverts one change', () => {
     expect((await accessor.loadSingleTask('T001'))?.priority).toBe('medium');
   });
 
+  it('T12706: a change that lands after the pre-check is caught inside the write transaction', async () => {
+    await updateTask({ taskId: 'T001', priority: 'high', reason: 'a' }, env.tempDir, accessor);
+    const [first] = await history('T001');
+    // A concurrent writer commits between revert's early check and its write.
+    const real = accessor.transaction.bind(accessor);
+    vi.spyOn(accessor, 'transaction').mockImplementationOnce(async (fn) => {
+      await updateTask({ taskId: 'T001', priority: 'low', reason: 'b' }, env.tempDir, accessor);
+      return real(fn);
+    });
+    await expect(
+      revertRankingChange(first?.id as string, {}, env.tempDir, accessor),
+    ).rejects.toMatchObject({ code: ExitCode.VALIDATION_ERROR });
+    expect((await accessor.loadSingleTask('T001'))?.priority).toBe('low');
+  });
+
   it('an unknown entry is not found', async () => {
     await expect(revertRankingChange('log-nope', {}, env.tempDir)).rejects.toMatchObject({
       code: ExitCode.NOT_FOUND,

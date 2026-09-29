@@ -141,6 +141,29 @@ describe('importSplitBrain', () => {
     ]);
   });
 
+  it('T12706: a pre-existing task that gains a dependency gets a ranking_changed row', () => {
+    exec(source, `INSERT INTO tasks_task_dependencies VALUES ('T2', 'T4')`);
+    importSplitBrain({
+      sourcePath: source,
+      targetPath: target,
+      dryRun: false,
+      provenanceTaskId: 'T2',
+    });
+    expect(
+      rows(target, `SELECT depends_on FROM tasks_task_dependencies WHERE task_id = 'T2'`),
+    ).toEqual([{ depends_on: 'T009' }]);
+    const audit = rows(
+      target,
+      `SELECT task_id, details_json FROM tasks_audit_log WHERE action = 'ranking_changed'`,
+    );
+    expect(audit).toHaveLength(1);
+    expect(audit[0]?.['task_id']).toBe('T2');
+    expect(JSON.parse(String(audit[0]?.['details_json']))).toMatchObject({
+      fields: ['depends'],
+      source: 'split-brain-import',
+    });
+  });
+
   it('applies under new ids with provenance, and changes no pre-existing row', () => {
     const report = importSplitBrain({
       sourcePath: source,

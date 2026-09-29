@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path';
 import type { Task } from '@cleocode/contracts';
 import { resolveCleoDir } from '../paths.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { upsertTasksAudited } from '../tasks/ranking-audit.js';
 
 /** Snapshot format version. */
 const SNAPSHOT_FORMAT_VERSION = '1.0.0';
@@ -203,6 +204,7 @@ export async function importSnapshot(snapshot: Snapshot, cwd?: string): Promise<
   };
 
   const localTaskMap = new Map(localTasks.map((t) => [t.id, t]));
+  const writes: Array<{ task: Task; before?: Task }> = [];
 
   for (const snapshotTask of snapshot.tasks) {
     const localTask = localTaskMap.get(snapshotTask.id);
@@ -225,7 +227,7 @@ export async function importSnapshot(snapshot: Snapshot, cwd?: string): Promise<
         updatedAt: snapshotTask.updatedAt,
         completedAt: snapshotTask.completedAt,
       };
-      await accessor.upsertSingleTask(newTask);
+      writes.push({ task: newTask });
       result.added++;
       continue;
     }
@@ -247,7 +249,7 @@ export async function importSnapshot(snapshot: Snapshot, cwd?: string): Promise<
         updatedAt: snapshotTask.updatedAt,
         ...(snapshotTask.completedAt != null && { completedAt: snapshotTask.completedAt }),
       };
-      await accessor.upsertSingleTask(updatedTask);
+      writes.push({ task: updatedTask, before: localTask });
       result.updated++;
     } else if (snapshotUpdated === localUpdated) {
       result.skipped++;
@@ -261,6 +263,13 @@ export async function importSnapshot(snapshot: Snapshot, cwd?: string): Promise<
       }
     }
   }
+
+  // One transaction; an overwritten task's ranking change is audited (T12706).
+  await upsertTasksAudited(accessor, writes, {
+    source: 'snapshot-import',
+    reason: 'snapshot import: snapshot copy newer than local',
+    cwd,
+  });
 
   return result;
 }

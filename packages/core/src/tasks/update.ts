@@ -51,7 +51,15 @@ import {
 import { childTypeForParentType } from './hierarchy.js';
 import { exceedsMaxDepth, resolveHierarchyPolicy } from './hierarchy-policy.js';
 import { validatePipelineTransition } from './pipeline-stage.js';
-import { rankingAuditEntry, rankingSnapshot, resolveRankingActor } from './ranking-audit.js';
+import {
+  type RankingField,
+  type RankingSnapshot,
+  rankingAuditEntry,
+  rankingMovedError,
+  rankingMovedSince,
+  rankingSnapshot,
+  resolveRankingActor,
+} from './ranking-audit.js';
 import { prepareSignedSeverityAttestation } from './severity-attestation.js';
 
 const NON_STATUS_DONE_FIELDS: Array<keyof Omit<UpdateTaskOptions, 'taskId' | 'status'>> = [
@@ -158,6 +166,15 @@ export interface UpdateTaskOptions {
    * `update` (default) or `revert`.
    */
   rankingSource?: 'update' | 'revert';
+  /**
+   * Revert precondition (T12706): refuse, inside the write transaction, when
+   * any of `fields` no longer holds the value entry `entryId` wrote.
+   */
+  rankingExpect?: {
+    entryId: string;
+    fields: readonly RankingField[];
+    after: Partial<RankingSnapshot>;
+  };
   /** Set related tasks (replaces existing). @task T9327 */
   relates?: Array<{ taskId: string; type: string; reason?: string }>;
   /** Add related tasks without overwriting existing. @task T9327 */
@@ -711,6 +728,11 @@ export async function updateTask(
       });
     }
     assertTaskVersion(options.taskId, current, options.expectedUpdatedAt);
+    if (options.rankingExpect) {
+      const moved = rankingMovedSince(rankingSnapshot(current), options.rankingExpect);
+      if (moved.length > 0)
+        throw rankingMovedError(options.taskId, options.rankingExpect.entryId, moved);
+    }
     written = rebaseTaskUpdate(current, task, changes, options, timestampedNote);
     written.updatedAt = nextTaskVersion(current, now);
     // The waiver rule applies to the dependency set actually persisted.

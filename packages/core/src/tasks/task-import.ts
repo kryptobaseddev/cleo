@@ -7,6 +7,7 @@
 import type { Task } from '@cleocode/contracts';
 import { TASK_STATUSES } from '@cleocode/contracts';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { upsertTasksAudited } from './ranking-audit.js';
 
 /** Task record shape expected from the data layer. */
 type TaskRecord = Task;
@@ -562,8 +563,12 @@ export async function coreTaskImport(
       updatedAt: now,
     };
 
-    // Use targeted upsert per task instead of bulk saveTaskFile
-    await accessor.upsertSingleTask(newTask);
+    // Targeted upsert per task; an overwrite's ranking change is audited (T12706).
+    await upsertTasksAudited(
+      accessor,
+      [{ task: newTask, before: existingTasks.find((t) => t.id === newId) }],
+      { source: 'import', reason: 'import --overwrite', cwd: projectRoot },
+    );
 
     allIds.add(newId);
     imported++;

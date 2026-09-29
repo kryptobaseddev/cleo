@@ -19,6 +19,7 @@ import {
   remapTaskReferences,
   resolveDuplicateTitle,
 } from '../store/import-remap.js';
+import { upsertTasksAudited } from '../tasks/ranking-audit.js';
 
 type OnConflict = 'duplicate' | 'rename' | 'skip' | 'fail';
 type OnMissingDep = 'strip' | 'placeholder' | 'fail';
@@ -182,9 +183,14 @@ export async function importFromPackage(
     };
   }
 
-  for (const task of transformed) {
-    await accessor.upsertSingleTask(task);
-  }
+  // Imported tasks get fresh ids, so none should exist; if one does, its
+  // ranking change is audited like any other overwrite (T12706).
+  const existingById = new Map(existingTasks.map((t) => [t.id, t]));
+  await upsertTasksAudited(
+    accessor,
+    transformed.map((task) => ({ task, before: existingById.get(task.id) })),
+    { source: 'import-package', reason: 'task package import', cwd: options.cwd },
+  );
 
   return {
     imported: transformed.length,

@@ -10,6 +10,7 @@ import type { Task, TaskRef } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts';
 import { CleoError } from '../errors.js';
 import { type DataAccessor, getTaskAccessor } from '../store/data-accessor.js';
+import { upsertTasksAudited } from '../tasks/ranking-audit.js';
 
 /**
  * Load all tasks via targeted query.
@@ -503,7 +504,7 @@ export interface TreeNode {
 export async function addRelation(
   taskId: string,
   relatedId: string,
-  _cwd?: string,
+  cwd?: string,
   accessor?: DataAccessor,
 ): Promise<{ taskId: string; relatedId: string }> {
   const task = await accessor!.loadSingleTask(taskId);
@@ -516,13 +517,18 @@ export async function addRelation(
     throw new CleoError(ExitCode.NOT_FOUND, `Related task not found: ${relatedId}`);
   }
 
-  // Add dependency
+  // Add dependency; the depends change is audited in the same write (T12706).
+  const before: Task = { ...task, depends: [...(task.depends ?? [])] };
   if (!task.depends) task.depends = [];
   if (!task.depends.includes(relatedId)) {
     task.depends.push(relatedId);
   }
 
-  await accessor!.upsertSingleTask(task);
+  await upsertTasksAudited(accessor!, [{ task, before }], {
+    source: 'add-relation',
+    reason: `depends on ${relatedId} added`,
+    cwd,
+  });
   invalidateDepsCache();
 
   return { taskId, relatedId };

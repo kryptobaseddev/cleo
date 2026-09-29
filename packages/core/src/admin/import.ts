@@ -10,6 +10,7 @@ import { constants as fsConstants } from 'node:fs';
 import { access, readFile } from 'node:fs/promises';
 import type { AdminImportParams, Task, TaskPriority, TaskStatus } from '@cleocode/contracts';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { upsertTasksAudited } from '../tasks/ranking-audit.js';
 
 type DuplicateStrategy = 'skip' | 'overwrite' | 'rename';
 
@@ -143,9 +144,13 @@ export async function importTasks(
     };
   }
 
-  for (const task of imported) {
-    await accessor.upsertSingleTask(task);
-  }
+  // One transaction; an overwritten task's ranking change is audited (T12706).
+  const existingById = new Map(existingTasks.map((t) => [t.id, t]));
+  await upsertTasksAudited(
+    accessor,
+    imported.map((task) => ({ task, before: existingById.get(task.id) })),
+    { source: 'import', reason: 'import --on-duplicate overwrite', cwd: projectRoot },
+  );
 
   return {
     imported: imported.length,

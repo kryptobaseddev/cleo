@@ -59,7 +59,10 @@
 
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { resolveAgentIdFromEnv, resolveSessionIdFromEnv } from '../sessions/session-id.js';
 import { buildAcRowId } from '../tasks/ac-table.js';
+import { rankingAuditEntry } from '../tasks/ranking-audit.js';
+import { rankingAuditColumns, readRankingSnapshots } from './ranking-audit-sql.js';
 
 /** A SQLite value as node:sqlite returns it. */
 type SqlValue = string | number | bigint | Uint8Array | null;
@@ -503,6 +506,9 @@ function runImport(
     }
 
   // --- Other task-owned child rows ------------------------------------------
+  // A dependency row whose task already exists in the target changes that
+  // task's ranking inputs; it is audited below (T12706).
+  const addedDepends = new Map<string, string[]>();
   for (const spec of TASK_CHILD_TABLES) {
     if (!hasTable(source, spec.table) || !hasTable(target, spec.table)) continue;
     const pkCols = columns(target, spec.table);
@@ -514,6 +520,13 @@ function runImport(
       // A single text id (audit log) is re-minted so no live id can be hit.
       if (textPk.length === 1 && textPk[0]?.name === 'id') out['id'] = newLogId();
       plan.add(spec.table, out);
+      const owner = row['task_id'];
+      if (
+        spec.table === 'tasks_task_dependencies' &&
+        typeof owner === 'string' &&
+        !taskMap.has(owner)
+      )
+        addedDepends.set(owner, [...(addedDepends.get(owner) ?? []), String(out['depends_on'])]);
     }
   }
 
@@ -747,6 +760,29 @@ function runImport(
       source: 'split-brain-import',
       success: 1,
     });
+  }
+
+  // --- Ranking audit (T12706): one ranking_changed row per pre-existing task
+  // that gains a dependency, in the same transaction as the import.
+  if (addedDepends.size > 0) {
+    const snapshots = readRankingSnapshots(target);
+    const actor = {
+      actor: resolveAgentIdFromEnv() ?? 'human',
+      sessionId: resolveSessionIdFromEnv(),
+    };
+    for (const [taskId, added] of addedDepends) {
+      const before = snapshots.get(taskId);
+      if (!before) continue;
+      const entry = rankingAuditEntry({
+        taskId,
+        before,
+        after: { ...before, depends: [...new Set([...before.depends, ...added])].sort() },
+        actor,
+        reason: `split-brain import from ${label}`,
+        source: 'split-brain-import',
+      });
+      if (entry) plan.add('tasks_audit_log', { ...rankingAuditColumns(entry), id: newLogId() });
+    }
   }
 
   if (!dryRun) {

@@ -325,6 +325,34 @@ describe('WorkGraph scaffold apply engine', () => {
       expect(deps.filter((d) => d === 'AC2-B')).toHaveLength(1);
     });
 
+    it('T12706: a dependency edge from an existing task is ranking-audited, a new one is not', async () => {
+      const { createTask } = await import('../../store/tasks-sqlite.js');
+      const { applyWorkGraphScaffold } = await import('../scaffold-apply.js');
+      const { getTaskAccessor } = await import('../../store/data-accessor.js');
+
+      await createTask(makeTask({ id: 'RK-E', type: 'epic' }));
+      await createTask(makeTask({ id: 'RK-A', type: 'task', parentId: 'RK-E' }));
+      await createTask(makeTask({ id: 'RK-B', type: 'task', parentId: 'RK-E' }));
+      const nodes = [
+        epicNode('RK-E'),
+        taskNode('RK-A', 'RK-E'),
+        taskNode('RK-B', 'RK-E'),
+        taskNode('RK-C', 'RK-E'),
+      ];
+      const r = await applyWorkGraphScaffold(
+        applyParams('RK-E', nodes, [depEdge('RK-A', 'RK-B'), depEdge('RK-C', 'RK-B')]),
+      );
+      expect(r.applied).toBe(true);
+
+      const accessor = await getTaskAccessor(tempDir);
+      const rows = await accessor.queryAuditLog({ actions: ['ranking_changed'] });
+      expect(rows.map((row) => row.taskId)).toEqual(['RK-A']);
+      expect(JSON.parse(rows[0]?.afterJson ?? '{}')).toEqual({ depends: ['RK-B'] });
+      expect(JSON.parse(rows[0]?.detailsJson ?? '{}')).toMatchObject({
+        source: 'workgraph-scaffold',
+      });
+    });
+
     it('relation edges are idempotent — duplicate blocks does not throw', async () => {
       const { createTask } = await import('../../store/tasks-sqlite.js');
       const { applyWorkGraphScaffold } = await import('../scaffold-apply.js');

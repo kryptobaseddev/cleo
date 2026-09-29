@@ -16,8 +16,11 @@ import type {
   WorkGraphScaffoldValidationIssue,
 } from '@cleocode/contracts';
 import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-scope.js';
+import { readRankingSnapshots } from '../store/ranking-audit-sql.js';
+import { tasksAuditLog } from '../store/schema/cleo-project/audit.js';
 import { getDb, getNativeDb } from '../store/sqlite.js';
 import * as schema from '../store/tasks-schema.js';
+import { rankingAuditEntry, resolveRankingActor } from '../tasks/ranking-audit.js';
 import { validateWorkGraphScaffold } from './scaffold-validate.js';
 
 // ---------------------------------------------------------------------------
@@ -173,9 +176,13 @@ export async function applyWorkGraphScaffold(
       };
     }
 
+    const rankingActor = await resolveRankingActor(scope.worktreeRoot);
     nativeDb.exec('BEGIN IMMEDIATE');
 
     try {
+      // T12706: a dependency edge from an EXISTING task changes its ranking
+      // inputs; read them under the write lock and audit below.
+      const rankingBefore = readRankingSnapshots(nativeDb);
       let nodesChanged = 0;
       let edgesChanged = 0;
 
@@ -220,6 +227,35 @@ export async function applyWorkGraphScaffold(
             }
           }
         }
+      }
+
+      const rankingAfter = readRankingSnapshots(nativeDb);
+      for (const [taskId, before] of rankingBefore) {
+        const after = rankingAfter.get(taskId);
+        const entry = after
+          ? rankingAuditEntry({
+              taskId,
+              before,
+              after,
+              actor: rankingActor,
+              reason: `workgraph scaffold ${validation.rootId ?? ''}`.trim(),
+              source: 'workgraph-scaffold',
+            })
+          : null;
+        if (!entry) continue;
+        db.insert(tasksAuditLog)
+          .values({
+            id: entry.id,
+            timestamp: entry.timestamp,
+            action: entry.action,
+            taskId: entry.taskId,
+            actor: entry.actor,
+            sessionId: entry.sessionId,
+            detailsJson: JSON.stringify(entry.details),
+            beforeJson: JSON.stringify(entry.before),
+            afterJson: JSON.stringify(entry.after),
+          })
+          .run();
       }
 
       nativeDb.exec('COMMIT');

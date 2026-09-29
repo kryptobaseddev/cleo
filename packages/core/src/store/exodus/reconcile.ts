@@ -519,6 +519,54 @@ function snapshotLive(liveStorePath: string, to: string): void {
 }
 
 /**
+ * Audit the ranking changes a reconcile made to tasks that already existed
+ * (T12706). The copy never alters a live row, but a copied dependency row
+ * adds to an existing task's `depends`. One `ranking_changed` row per such
+ * task, written through the task accessor after the copy is verified and
+ * before the lock is released. The copy spans several transactions, so the
+ * audit cannot share one with it; a failed copy is reverted and audits
+ * nothing.
+ *
+ * @returns How many rows were written.
+ */
+async function auditReconciledRanking(
+  projectRoot: string,
+  liveStorePath: string,
+  liveBefore: string,
+): Promise<number> {
+  const { readRankingSnapshots } = await import('../ranking-audit-sql.js');
+  const read = (path: string) => {
+    const snap = openCleoDbSnapshot(path, { readOnly: true });
+    try {
+      return readRankingSnapshots(snap.db);
+    } finally {
+      snap.close();
+    }
+  };
+  const before = read(liveBefore);
+  const after = read(liveStorePath);
+  const transitions = [...before].flatMap(([taskId, was]) => {
+    const now = after.get(taskId);
+    return now ? [{ taskId, before: was, after: now }] : [];
+  });
+  const { appendRankingAudit, rankingDiff, resolveRankingActor } = await import(
+    '../../tasks/ranking-audit.js'
+  );
+  const changed = transitions.filter((t) => rankingDiff(t.before, t.after).length > 0);
+  if (changed.length === 0) return 0;
+  const { getTaskAccessor } = await import('../data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  const actor = await resolveRankingActor(projectRoot);
+  return accessor.transaction((tx) =>
+    appendRankingAudit(tx, changed, {
+      actor,
+      source: 'exodus-reconcile',
+      reason: 'rows copied from a superseded legacy store',
+    }),
+  );
+}
+
+/**
  * Tables among the copy targets in which a row that existed before the copy is
  * no longer present unchanged — compared over the columns both shapes share,
  * so a column a migration ADDS during the run is not an alteration, while a
@@ -838,6 +886,9 @@ async function reconcileWithScratch(
       const conflicts = additive ? conflictsOf(after) : [];
       const settled = additive ? true : isComplete(after);
       if (migrated.ok && settled && lost.length === 0 && altered.length === 0) {
+        const rankingAudited = await auditReconciledRanking(projectRoot, liveStorePath, liveBefore);
+        if (rankingAudited > 0)
+          log.info({ rankingAudited }, 'exodus-reconcile: audited ranking changes (T12706)');
         return {
           ...base,
           conflicts,

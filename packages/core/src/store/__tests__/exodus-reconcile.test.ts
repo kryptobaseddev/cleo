@@ -495,6 +495,42 @@ describe.each(
     expect(scalar(liveDb, "SELECT action FROM audit_log WHERE id='A-legacy'")).toBe('task_updated');
   });
 
+  it('T12706: a copied dependency on a task already in cleo.db is ranking-audited', async () => {
+    const legacyTasks = new DatabaseSync(join(cleoDir, 'tasks.db'));
+    legacyTasks.exec(`
+      CREATE TABLE task_dependencies (
+        task_id TEXT NOT NULL REFERENCES tasks(id), depends_on TEXT NOT NULL REFERENCES tasks(id),
+        PRIMARY KEY (task_id, depends_on)
+      );
+      INSERT INTO task_dependencies VALUES ('T3', 'T4');
+    `);
+    legacyTasks.close();
+    const live = new DatabaseSync(liveDb);
+    live
+      .prepare(
+        "INSERT INTO tasks_tasks (id, title, status, priority, type, created_at) VALUES ('T3', 'live since', 'pending', 'medium', 'task', '2026-09-01T00:00:00Z')",
+      )
+      .run();
+    live.close();
+
+    const { reconcileSupersededStores } = await import('../exodus/index.js');
+    const result = await reconcileSupersededStores(join(root, 'project'));
+
+    expect(result.outcome).toBe('reconciled');
+    expect(
+      scalar(liveDb, "SELECT depends_on FROM tasks_task_dependencies WHERE task_id='T3'"),
+    ).toBe('T4');
+    expect(
+      scalar(
+        liveDb,
+        "SELECT json_extract(details_json, '$.source') FROM tasks_audit_log WHERE action='ranking_changed' AND task_id='T3'",
+      ),
+    ).toBe('exodus-reconcile');
+    expect(
+      scalar(liveDb, "SELECT COUNT(*) FROM tasks_audit_log WHERE action='ranking_changed'"),
+    ).toBe(1);
+  });
+
   it('never overwrites a row already in cleo.db', async () => {
     const live = new DatabaseSync(liveDb);
     live
