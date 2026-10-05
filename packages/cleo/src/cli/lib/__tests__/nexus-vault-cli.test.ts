@@ -32,6 +32,8 @@ vi.mock('@cleocode/core/cloud/nexus-cloud-status.js', () => ({
   NexusCloudOfflineError: class NexusCloudOfflineError extends Error {},
 }));
 
+const { setFormatContext } = await import('../../format-context.js');
+
 const {
   runCloudActivity,
   runCloudLease,
@@ -299,5 +301,85 @@ describe('restore relink callback', () => {
     await expect(relink('/r')).resolves.toEqual([
       'restored, but attaching this copy failed (boom); run `cleo project link`',
     ]);
+  });
+});
+
+describe('human summaries show labelled forks and event detail (T13105)', () => {
+  afterEach(() => {
+    setFormatContext({ format: 'json', source: 'default', quiet: false });
+  });
+
+  it('cloud vault counts the labelled forks and marks a forked head', async () => {
+    setFormatContext({ format: 'human', source: 'flag', quiet: false });
+    const fork = { ...snapshot, checkpointId: 'cp-2', parentCheckpointId: 'cp-1', fork: true };
+    nexusVaultStatus.mockResolvedValueOnce({
+      ...base,
+      headSeq: 2,
+      head: fork,
+      lineage: [fork, { ...snapshot, fork: false }],
+      lastPushByDevice: [],
+      pendingChanges: [],
+      lastSynced: 'cp-1',
+      leases: [],
+    });
+    await runCloudVault({});
+    expect(written()).toContain(
+      '2 snapshot(s) (1 labelled fork), head cp-2 by laptop (labelled fork)',
+    );
+  });
+
+  it('cloud vault says nothing about forks when there are none', async () => {
+    setFormatContext({ format: 'human', source: 'flag', quiet: false });
+    nexusVaultStatus.mockResolvedValueOnce({
+      ...base,
+      headSeq: 0,
+      head: { ...snapshot, fork: false },
+      lineage: [{ ...snapshot, fork: false }],
+      lastPushByDevice: [],
+      pendingChanges: [],
+      lastSynced: 'cp-1',
+      leases: [],
+    });
+    await runCloudVault({});
+    expect(written()).not.toContain('fork');
+  });
+
+  it('cloud activity appends each event note', async () => {
+    setFormatContext({ format: 'human', source: 'flag', quiet: false });
+    nexusCloudActivity.mockResolvedValueOnce({
+      apiUrl: API,
+      projectId: null,
+      items: [
+        {
+          at: '2026-10-03T00:00:00.000Z',
+          action: 'lease.force_take',
+          target: 'project:p',
+          deviceId: 'd-2',
+          deviceName: 'b-laptop',
+          thisDevice: false,
+          detail: { from: 'r-1', fromDeviceId: 'd-1' },
+          note: 'taken by force from a-laptop (replica r-1)',
+        },
+        {
+          at: '2026-10-03T00:00:01.000Z',
+          action: 'checkpoint.create',
+          target: 'project:p',
+          deviceId: 'd-2',
+          deviceName: 'b-laptop',
+          thisDevice: false,
+          detail: null,
+          note: null,
+        },
+      ],
+      nextBefore: null,
+      warnings: [],
+    });
+    await runCloudActivity({});
+    const out = written();
+    expect(out).toContain(
+      'lease.force_take project:p (taken by force from a-laptop (replica r-1))',
+    );
+    // No detail, no note: nothing is appended.
+    expect(out).toMatch(/checkpoint\.create project:p(?! \()/);
   });
 });

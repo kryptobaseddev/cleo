@@ -80,7 +80,7 @@ import {
   windowOf,
 } from '../manifest-check.js';
 import { NexusAccountError } from '../nexus-auth.js';
-import { nexusCloudActivity } from '../nexus-cloud-activity.js';
+import { nexusActivityNote, nexusCloudActivity } from '../nexus-cloud-activity.js';
 import { FileNexusTokenStore } from '../nexus-credentials.js';
 import {
   applyEnrolment,
@@ -197,6 +197,8 @@ interface FakeActivity {
   actorDeviceId: string | null;
   action: string;
   target: string | null;
+  /** What the server records about the event (cleo-nexus audit `detail`). */
+  detail?: Record<string, string | number | boolean | null> | string;
 }
 
 class ApiFail extends Error {
@@ -233,6 +235,11 @@ class FakeNexus {
   beforeProjectKeyPut: ((projectId: string) => void) | null = null;
   /** Every project key PUT body, in order (T13098). */
   projectKeyPuts: Array<Record<string, unknown>> = [];
+  /**
+   * `false` plays a server from before cleo-nexus #33 (T12877 only): every key rotation from a
+   * device, the first key included, is refused with session-required before the keys are read.
+   */
+  deviceFirstKey = true;
   /** The user who registered each project (cleo-nexus #33: only they may create v1 from a device). */
   registrants = new Map<string, string>();
   /** Projects on which USER is a writer, not an owner (cleo-nexus T12860: only owners create key versions). */
@@ -304,7 +311,12 @@ class FakeNexus {
     return s;
   }
 
-  record(device: FakeDevice | null, action: string, target: string | null): void {
+  record(
+    device: FakeDevice | null,
+    action: string,
+    target: string | null,
+    detail?: FakeActivity['detail'],
+  ): void {
     this.activity.push({
       id: ++this.seq,
       at: new Date(Date.parse(NOW) + this.seq * 1000).toISOString(),
@@ -312,6 +324,7 @@ class FakeNexus {
       actorDeviceId: device?.deviceId ?? null,
       action,
       target,
+      ...(detail !== undefined ? { detail } : {}),
     });
   }
 
@@ -502,6 +515,15 @@ class FakeNexus {
       if (decodeURIComponent(m[2] ?? '') !== USER) throw new ApiFail(403, 'E_FORBIDDEN');
       this.projectKeyPuts.push(body);
       this.beforeProjectKeyPut?.(projectId);
+      // Before cleo-nexus #33 (T12877): no rotation from a device at all, checked before anything else.
+      if (body['rotate'] === true && !this.deviceFirstKey) {
+        throw new ApiFail(
+          403,
+          'E_FORBIDDEN',
+          { reason: 'session-required' },
+          'rotating the project key needs a signed-in session',
+        );
+      }
       // cleo-nexus T12860 checks the role before it reads the project's keys.
       if (body['rotate'] === true && this.writerProjects.has(projectId)) {
         throw new ApiFail(
@@ -851,7 +873,15 @@ class FakeNexus {
         acquiredAt: renew ? held.acquiredAt : now.toISOString(),
       };
       this.leases.set(key, lease);
-      if (!renew) this.record(dev, live ? 'lease.force_take' : 'lease.acquire', streamId);
+      // As cleo-nexus records it (streams.ts): who took it, and from which replica and device.
+      if (!renew) {
+        this.record(dev, live ? 'lease.force_take' : 'lease.acquire', streamId, {
+          role,
+          replicaId,
+          from: live ? held.replicaId : null,
+          fromDeviceId: live ? held.deviceId : null,
+        });
+      }
       const { deviceId: _d, acquiredAt: _a, ...wire } = lease;
       return this.ok({ lease: { ...wire, expiresAt: lease.expiresAt.toISOString() } });
     }
@@ -1902,25 +1932,42 @@ describe('cloud vault key escrow', () => {
     expect(fake.projectKeys.get(REMOTE_PROJECT)).toEqual([theirs]);
   });
 
-  it('a session-required refusal, a backstop the first key cannot meet, explains it (T13098)', async () => {
+  it('a server from before cleo-nexus #33 refuses the first key with session-required: the server is named, not a missing share (T13110)', async () => {
+    const a = await machine('a', DEVICE_A, REPLICA_A);
+    fake.addProject(REMOTE_PROJECT, { [REPLICA_A]: DEVICE_A });
+    fake.deviceFirstKey = false;
+    seedProject(a, 2);
+    link(a);
+    const err = await failure(on(a, () => pushNexusVault(vopts(a))));
+    expect(err.code).toBe('E_NEXUS_VAULT_KEY_UNAVAILABLE');
+    expect(err.message).toBe(
+      `this Cleo Nexus server does not let a device create a project's first key, so project ${REMOTE_PROJECT} has no key this device could create (the server predates cleo-nexus #33)`,
+    );
+    expect(err.fix).toMatch(/update the Cleo Nexus server/);
+    expect(err.fix).toMatch(/signed-in Cleo Nexus session/);
+    // The project is keyless here: a "not shared" remedy would send the user to the wrong place.
+    expect(`${err.message} ${err.fix}`).not.toMatch(/shared/);
+    expect(fake.projectKeyPuts).toEqual([
+      expect.objectContaining({ keyVersion: 1, rotate: true, expectedMax: 0 }),
+    ]);
+    expect(fake.projectKeys.size).toBe(0);
+  });
+
+  it('on a server with #33, a project keyed by another account still says "not shared" (rotation-stale, T13110)', async () => {
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.addProject(REMOTE_PROJECT, { [REPLICA_A]: DEVICE_A });
     seedProject(a, 2);
     link(a);
-    // cleo-nexus answers rotation-stale first whenever a key exists, so only a server change could
-    // send this for version 1.
-    fake.beforeProjectKeyPut = () => {
-      fake.beforeProjectKeyPut = null;
-      throw new ApiFail(
-        403,
-        'E_FORBIDDEN',
-        { reason: 'session-required' },
-        'rotating the project key needs a signed-in session',
-      );
-    };
+    fake.projectKeys.set(REMOTE_PROJECT, [
+      {
+        userId: OTHER_USER,
+        wrappedProjectKey: wrapProjectKey(randomBytes(32), randomBytes(32), REMOTE_PROJECT, 1),
+        keyVersion: 1,
+      },
+    ]);
     const err = await failure(on(a, () => pushNexusVault(vopts(a))));
-    expect(err.code).toBe('E_NEXUS_VAULT_KEY_UNAVAILABLE');
-    expect(err.message).toMatch(/has not been shared with this account/);
+    expect(err.message).toMatch(/has not been shared/);
+    expect(err.message).not.toMatch(/predates cleo-nexus #33/);
   });
 
   it("any other refusal of the project key names the server's reason, never 'not readable' (T13098)", async () => {
@@ -3569,5 +3616,121 @@ describe('cloud vault on a stream the change journal writes (segment/v3, checkpo
     expect(err?.code).toBe('E_STREAM_VERSION');
     expect(err?.details?.['verdict']).toMatchObject({ reason: 'stream-v3' });
     expect(s.headCheckpointId).toBe(v3.checkpointId);
+  });
+});
+
+describe('cloud vault and activity show labelled forks and forced lease takes (T13105)', () => {
+  /** A pushed and B restored; A holds the lease; B forces it and lets it go, so it is no longer live. */
+  async function forcedAndReleased() {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a, { hold: true })));
+    await restoreOntoB(b);
+    exec(b, "INSERT INTO tasks_tasks (id, title) VALUES ('B1', 'from b')");
+    const forced = await on(b, () => pushNexusVault(vopts(b, { force: true })));
+    expect(forced.forked).toBe(true);
+    expect(fake.leases.size).toBe(0);
+    return { a, b, forced };
+  }
+
+  it('cloud vault marks the fork in its lineage and warns about it, as verify does', async () => {
+    const { a, b, forced } = await forcedAndReleased();
+    const status = await on(a, () => nexusVaultStatus(vopts(a)));
+    const forkId = forced.snapshot?.checkpointId;
+    expect(status.lineage.find((x) => x.checkpointId === forkId)?.fork).toBe(true);
+    expect(status.lineage.filter((x) => x.checkpointId !== forkId).every((x) => !x.fork)).toBe(
+      true,
+    );
+    expect(status.head?.fork).toBe(true);
+    const statusFork = status.warnings.find((w) => w.code === 'W_NEXUS_VAULT_FORK')?.message;
+    expect(statusFork).toContain(forkId);
+    const verify = await on(a, () => verifyNexusVault(vopts(a)));
+    expect(verify.warnings.find((w) => w.code === 'W_NEXUS_VAULT_FORK')?.message).toBe(statusFork);
+    // The device that forked is not warned about its own fork, though its lineage marks it.
+    const onB = await on(b, () => nexusVaultStatus(vopts(b)));
+    expect(onB.warnings.some((w) => w.code === 'W_NEXUS_VAULT_FORK')).toBe(false);
+    expect(onB.head?.fork).toBe(true);
+  });
+
+  it('once the forced lease is no longer live, the warning names the device it was taken from, from the activity record', async () => {
+    const { a } = await forcedAndReleased();
+    for (const result of [
+      await on(a, () => verifyNexusVault(vopts(a))),
+      await on(a, () => nexusVaultStatus(vopts(a))),
+    ]) {
+      expect(result.warnings.find((w) => w.code === 'W_NEXUS_VAULT_FORK')?.message).toContain(
+        `the write lease was taken by force from a-laptop (replica ${REPLICA_A})`,
+      );
+    }
+  });
+
+  it('a fork with no forced lease take says nothing about a lease, even after an older take', async () => {
+    const { a, b } = await forcedAndReleased();
+    // A pulls past the first fork, pushes; B, behind again, forks with --force while no lease is held.
+    await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' })));
+    exec(a, "INSERT INTO tasks_tasks (id, title) VALUES ('A9', 'from a')");
+    await on(a, () => pushNexusVault(vopts(a)));
+    exec(b, "INSERT INTO tasks_tasks (id, title) VALUES ('B9', 'from b')");
+    const second = await on(b, () => pushNexusVault(vopts(b, { force: true })));
+    expect(second.forked).toBe(true);
+    const verify = await on(a, () => verifyNexusVault(vopts(a)));
+    const message = verify.warnings.find((w) => w.code === 'W_NEXUS_VAULT_FORK')?.message ?? '';
+    expect(message).toContain(second.snapshot?.checkpointId);
+    // The first fork's take predates A's newer snapshot, so it is not this fork's.
+    expect(message).not.toContain('taken by force');
+  });
+
+  it("cloud activity shows each event's detail, naming the device a lease was forced from", async () => {
+    const { a } = await forcedAndReleased();
+    const activity = await on(a, () => nexusCloudActivity(vopts(a)));
+    const take = activity.items.find((i) => i.action === 'lease.force_take');
+    expect(take?.detail).toEqual({
+      role: 'writer',
+      replicaId: REPLICA_B,
+      from: REPLICA_A,
+      fromDeviceId: DEVICE_A,
+    });
+    expect(take?.note).toBe(`taken by force from a-laptop (replica ${REPLICA_A})`);
+    expect(take?.deviceName).toBe('b-laptop');
+    const plain = activity.items.find((i) => i.action === 'checkpoint.create');
+    expect(plain).toMatchObject({ detail: null, note: null });
+  });
+
+  it('a detail that is not a JSON object reads as no detail, never as a failure', async () => {
+    const a = await machine('a', DEVICE_A, REPLICA_A);
+    fake.activity = [
+      {
+        id: 1,
+        at: NOW,
+        actorUserId: USER,
+        actorDeviceId: DEVICE_A,
+        action: 'odd.event',
+        target: null,
+        detail: 'a plain string',
+      },
+    ];
+    const activity = await on(a, () => nexusCloudActivity(vopts(a)));
+    expect(activity.items[0]).toMatchObject({ action: 'odd.event', detail: null, note: null });
+  });
+
+  it('nexusActivityNote: scalar fields as key=value, nested values elided, server text made printable', () => {
+    const names = new Map([[DEVICE_A, 'a-laptop']]);
+    expect(nexusActivityNote('checkpoint.create', null, names)).toBeNull();
+    expect(nexusActivityNote('checkpoint.create', {}, names)).toBeNull();
+    expect(
+      nexusActivityNote(
+        'project.key.put',
+        { keyVersion: 1, rotate: true, extra: null, nested: { a: 1 } },
+        names,
+      ),
+    ).toBe('keyVersion=1, rotate=true, nested={...}');
+    const esc = String.fromCharCode(27);
+    expect(nexusActivityNote('x', { label: `red${esc}[31m` }, names)).toBe('label=red[31m');
+    expect(nexusActivityNote('x', { long: 'y'.repeat(200) }, names)?.length).toBeLessThan(100);
+    expect(nexusActivityNote('lease.force_take', { from: REPLICA_A }, names)).toBe(
+      `taken by force from another device (replica ${REPLICA_A})`,
+    );
+    expect(nexusActivityNote('lease.force_take', { fromDeviceId: DEVICE_A }, names)).toBe(
+      'taken by force from a-laptop',
+    );
   });
 });

@@ -71,6 +71,7 @@ import type {
 } from '@cleocode/contracts';
 import {
   NEXUS_VAULT_LEASE_ROLE,
+  nexusActivityPageSchema,
   nexusCloudDevicePageSchema,
   nexusLeaseAcquireSchema,
   nexusStreamHeadSchema,
@@ -356,6 +357,7 @@ function snapshotOf(cp: Checkpoint, names: Map<string, string>): CloudVaultSnaps
     sizeBytes: cp.sizeBytes,
     rows: Object.values(cp.manifest.tables).reduce((n, t) => n + t.rows, 0),
     endorsedBy: cp.endorsements.map((e) => e.deviceId),
+    fork: isVaultForkManifest(cp.manifest),
   };
 }
 
@@ -1901,6 +1903,16 @@ async function nexusVaultStatusImpl(
       : [];
   const lastFormat = formatWarning(t, last);
   if (lastFormat) warnings.push(lastFormat);
+  const leases = await leasesOf(conn, t, names, warnings);
+  // The same fork warning as `cloud verify`: the lineage marks each fork, this says which matter here (T13105).
+  const fork = await vaultForkWarning(conn, t, {
+    trusted,
+    headCheckpointId: head.headCheckpointId,
+    synced,
+    names,
+    leases,
+  });
+  if (fork) warnings.push(fork);
   // On a stream the change journal writes, these changes do not go out with a push (T13034).
   const headCp = trusted.find((c) => c.checkpointId === head.headCheckpointId);
   if (headCp && isJournalSnapshot(headCp) && pendingChanges.length > 0) {
@@ -1924,7 +1936,7 @@ async function nexusVaultStatusImpl(
     })),
     pendingChanges,
     lastSynced: synced?.lastCheckpointId ?? null,
-    leases: await leasesOf(conn, t, names, warnings),
+    leases,
     warnings: [...warnings, ...conn.state.drainWarnings()],
   };
 }
@@ -1952,6 +1964,112 @@ function unsyncedForks(
     id = cp.parentCheckpointId;
   }
   return out;
+}
+
+/** Where a forced lease take took the lease from: the replica and, when the server recorded it, the device. */
+interface ForcedLeaseOrigin {
+  replicaId: string | null;
+  deviceId: string | null;
+}
+
+/**
+ * Who a forced lease take on this stream took the lease from, from the
+ * account's activity (E18), for a fork whose lease is no longer live: the
+ * forcing push released it, and only the server's `lease.force_take` record
+ * (`detail.from`, `detail.fromDeviceId`) still says (T13105). The newest take
+ * by `deviceId` (and, when recorded, `replicaId`) counts; the scan stops at a
+ * snapshot another device created, since a take older than the forked-over
+ * head cannot be this fork's. Best effort: any failure answers `null`.
+ */
+async function forcedLeaseOrigin(
+  conn: NexusVaultConnection,
+  streamId: string,
+  deviceId: string,
+  replicaId: string,
+): Promise<ForcedLeaseOrigin | null> {
+  try {
+    const page = await conn.find(`/v1/account/activity?limit=200`, nexusActivityPageSchema);
+    for (const e of page?.events ?? []) {
+      if (e.target !== streamId) continue;
+      if (e.action === 'checkpoint.create' && e.actorDeviceId && e.actorDeviceId !== deviceId) {
+        return null;
+      }
+      if (e.action !== 'lease.force_take' || (e.actorDeviceId && e.actorDeviceId !== deviceId)) {
+        continue;
+      }
+      const d = e.detail ?? {};
+      if (typeof d['replicaId'] === 'string' && d['replicaId'] !== replicaId) continue;
+      return {
+        replicaId: typeof d['from'] === 'string' ? d['from'] : null,
+        deviceId: typeof d['fromDeviceId'] === 'string' ? d['fromDeviceId'] : null,
+      };
+    }
+  } catch {
+    // The activity feed only names the device; the warning stands without it.
+  }
+  return null;
+}
+
+/** What {@link vaultForkWarning} compares. */
+interface ForkContext {
+  trusted: readonly Checkpoint[];
+  headCheckpointId: string | null;
+  synced: VaultStreamState | null;
+  names: Map<string, string>;
+  leases: readonly CloudVaultLease[];
+}
+
+/**
+ * The `W_NEXUS_VAULT_FORK` warning `cloud verify` and `cloud vault` share, or
+ * `null`. Only a fork this store has not synced past is news to it (T12976).
+ * The label is on the checkpoint, so it outlives the lease (T13007); a forced
+ * lease whose push has not landed yet is reported from the lease. The device
+ * the lease was forced from is named from the live lease, else from the
+ * server's record of the take (T13105).
+ */
+async function vaultForkWarning(
+  conn: NexusVaultConnection,
+  t: VaultTarget,
+  ctx: ForkContext,
+): Promise<CloudWarning | null> {
+  const { trusted, synced, names } = ctx;
+  const fork = unsyncedForks(
+    trusted,
+    ctx.headCheckpointId,
+    synced?.lastCheckpointId ?? null,
+    conn.deviceId,
+  )[0];
+  const forkedLease = ctx.leases.find(
+    (l) =>
+      l.forkedFromReplicaId !== null &&
+      !l.mine &&
+      (synced === null ||
+        l.acquiredAt === null ||
+        l.acquiredAt === undefined ||
+        l.acquiredAt > synced.updatedAt),
+  );
+  if (!fork && !forkedLease) return null;
+  const forcer = fork
+    ? { deviceId: fork.deviceId, replicaId: fork.replicaId }
+    : { deviceId: forkedLease?.deviceId ?? '', replicaId: forkedLease?.replicaId ?? '' };
+  const origin = await forcedLeaseOrigin(conn, t.streamId, forcer.deviceId, forcer.replicaId);
+  const fromReplica = forkedLease?.forkedFromReplicaId ?? origin?.replicaId ?? null;
+  const fromDevice = origin?.deviceId ? (names.get(origin.deviceId) ?? origin.deviceId) : null;
+  const from =
+    fromReplica === null && fromDevice === null
+      ? null
+      : `${fromDevice ?? 'another device'}${fromReplica ? ` (replica ${fromReplica})` : ''}`;
+  if (fork) {
+    const over = trusted.find((c) => c.checkpointId === fork.parentCheckpointId);
+    return {
+      code: 'W_NEXUS_VAULT_FORK',
+      message: `snapshot ${fork.checkpointId} by ${names.get(fork.deviceId) ?? fork.deviceId} is a labelled fork: pushed with --force over snapshot ${fork.parentCheckpointId}${over ? ` (replica ${over.replicaId})` : ''}, which that device had not synced${from ? `; the write lease was taken by force from ${from}` : ''}`,
+    };
+  }
+  return {
+    code: 'W_NEXUS_VAULT_FORK',
+    message: `the write lease was taken by force from ${from ?? 'another replica'}: the newest snapshot is a labelled fork`,
+  };
 }
 
 /** `cleo cloud verify`: local integrity, local vs head per table, and every device's newest snapshot vs the head. */
@@ -2000,36 +2118,14 @@ async function verifyNexusVaultImpl(
   }
   const newest = new Map<string, Checkpoint>();
   for (const cp of trusted) if (!newest.has(cp.deviceId)) newest.set(cp.deviceId, cp);
-  // Only a fork this machine has not synced past is news to it (T12976). The
-  // label is on the checkpoint, so it outlives the lease (T13007); a forced
-  // lease whose push has not landed yet is reported from the lease.
-  const fork = unsyncedForks(
+  const fork = await vaultForkWarning(conn, t, {
     trusted,
-    headCp?.checkpointId ?? null,
-    synced?.lastCheckpointId ?? null,
-    conn.deviceId,
-  )[0];
-  const forkedLease = (await leasesOf(conn, t, names, warnings)).find(
-    (l) =>
-      l.forkedFromReplicaId !== null &&
-      !l.mine &&
-      (synced === null ||
-        l.acquiredAt === null ||
-        l.acquiredAt === undefined ||
-        l.acquiredAt > synced.updatedAt),
-  );
-  if (fork) {
-    const over = trusted.find((c) => c.checkpointId === fork.parentCheckpointId);
-    warnings.push({
-      code: 'W_NEXUS_VAULT_FORK',
-      message: `snapshot ${fork.checkpointId} by ${names.get(fork.deviceId) ?? fork.deviceId} is a labelled fork: pushed with --force over snapshot ${fork.parentCheckpointId}${over ? ` (replica ${over.replicaId})` : ''}, which that device had not synced${forkedLease ? `; the write lease was taken by force from replica ${forkedLease.forkedFromReplicaId}` : ''}`,
-    });
-  } else if (forkedLease) {
-    warnings.push({
-      code: 'W_NEXUS_VAULT_FORK',
-      message: `the write lease was taken by force from replica ${forkedLease.forkedFromReplicaId}: the newest snapshot is a labelled fork`,
-    });
-  }
+    headCheckpointId: headCp?.checkpointId ?? null,
+    synced,
+    names,
+    leases: await leasesOf(conn, t, names, warnings),
+  });
+  if (fork) warnings.push(fork);
   // A head hashed another way compares as changed everywhere; a head the change
   // journal writes takes no push (T13034).
   const headFormat = formatWarning(t, headCp);

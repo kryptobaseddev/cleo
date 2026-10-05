@@ -78,6 +78,13 @@ export const nexusStreamHeadSchema = z.looseObject({
 
 // ---------- wire: activity (E18 `GET /v1/account/activity`) ----------
 
+/**
+ * An audit event's `detail` as the server recorded it (JSON), e.g. a forced lease take's
+ * `{ role, replicaId, from, fromDeviceId }` (T13105). A value that is not a JSON object reads as
+ * `null`, never as a parse failure.
+ */
+export const nexusActivityDetailSchema = z.record(z.string(), z.json());
+
 /** One audit event of the caller's own activity. */
 export const nexusActivityEventSchema = z.looseObject({
   id: z.union([z.string(), z.number()]),
@@ -87,7 +94,7 @@ export const nexusActivityEventSchema = z.looseObject({
   requestId: z.string().nullable().optional(),
   action: z.string(),
   target: z.string().nullable().optional(),
-  detail: z.unknown().optional(),
+  detail: nexusActivityDetailSchema.nullable().optional().catch(null),
 });
 
 /** `GET /v1/account/activity`, one page. */
@@ -98,6 +105,9 @@ export const nexusActivityPageSchema = z.looseObject({
 
 /** Parsed activity event. */
 export type NexusActivityEvent = z.infer<typeof nexusActivityEventSchema>;
+
+/** Parsed activity event detail. */
+export type NexusActivityDetail = z.infer<typeof nexusActivityDetailSchema>;
 
 // ---------- results ----------
 
@@ -140,6 +150,12 @@ export interface CloudVaultSnapshot {
   rows: number;
   /** Devices that endorsed (co-signed) it. */
   endorsedBy: string[];
+  /**
+   * The snapshot carries the labelled-fork mark (`zz_vault_fork` in its manifest): it was pushed
+   * with `--force` over a head its device had not synced, or after taking another device's live
+   * lease (T13007, T13105).
+   */
+  fork: boolean;
 }
 
 /** A live lease on the stream. */
@@ -266,6 +282,13 @@ export interface CloudActivityItem {
   deviceName: string | null;
   /** This machine did it. */
   thisDevice: boolean;
+  /** What the server recorded about it, as sent, or `null` (T13105). */
+  detail: NexusActivityDetail | null;
+  /**
+   * The detail in one line, e.g. `taken by force from b-laptop (replica …)` for
+   * `lease.force_take`; `null` when there is no detail (T13105).
+   */
+  note: string | null;
 }
 
 /** `cleo cloud activity`. */

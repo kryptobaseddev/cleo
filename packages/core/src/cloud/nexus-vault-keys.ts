@@ -377,6 +377,14 @@ export async function unlockNexusAccountKey(
  * create only version 1, of a keyless project its own user registered
  * (cleo-nexus #33); this function is reached only when this account holds no
  * key for the project (T13098).
+ *
+ * `session-required` never answers this request on a server with #33: there
+ * a project that already has a key answers `rotation-stale` first (this PUT
+ * names version 1 over 0), and a keyless one lets the device create it. So it
+ * means a server from before #33, which refuses every key a device creates,
+ * whether or not the project has one: the cause is the server, not a missing
+ * share (T13110). "Not shared" is said only where a key is known to exist (a
+ * lost rotation whose re-read finds none for this account).
  */
 function refusedFirstKey(err: unknown, projectId: string): NexusAccountError | null {
   if (!(err instanceof NexusError) || err.status !== 403) return null;
@@ -388,8 +396,8 @@ function refusedFirstKey(err: unknown, projectId: string): NexusAccountError | n
       );
     case 'session-required':
       return keyUnavailable(
-        `project ${projectId} already has a key, but it has not been shared with this account`,
-        'ask the project owner to share the project key with this account',
+        `this Cleo Nexus server does not let a device create a project's first key, so project ${projectId} has no key this device could create (the server predates cleo-nexus #33)`,
+        "update the Cleo Nexus server (an owner's device may create a keyless project's first key from cleo-nexus #33 on), or create the project's first key from a signed-in Cleo Nexus session",
       );
     case 'project-role':
       // Checked before the server knows whether the project has a key, so an owner may already

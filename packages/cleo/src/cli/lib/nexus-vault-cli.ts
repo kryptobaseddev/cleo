@@ -46,6 +46,12 @@ function common(args: Args, operation: string) {
 
 const who = (name: string | null, id: string) => name ?? id;
 
+/** `, N labelled fork(s)` for a lineage that has any (T13105). */
+const forkCount = (r: CloudVaultStatusResult) => {
+  const n = r.lineage.filter((x) => x.fork).length;
+  return n > 0 ? ` (${n} labelled fork${n === 1 ? '' : 's'})` : '';
+};
+
 /**
  * `--limit` of `cleo cloud activity`, validated (T13007): a whole number from
  * 1 to 200, else E_VALIDATION (exit 6 via `failNexus`).
@@ -175,7 +181,7 @@ export async function runCloudVault(args: Args): Promise<void> {
     'cloud.vault',
     async () => (await vaultModule()).nexusVaultStatus(common(args, 'cloud.vault')),
     (r) =>
-      `Vault ${r.scope} ${r.streamId}: ${r.lineage.length} snapshot(s), head ${r.head?.checkpointId ?? 'none'}${r.head ? ` by ${who(r.head.deviceName, r.head.deviceId)}` : ''}; this store last synced ${r.lastSynced ?? 'never'}; ${r.pendingChanges.length} table(s) changed since; leases: ${r.leases.map((l) => `${l.role} ${who(l.deviceName, l.deviceId ?? l.replicaId)} until ${l.expiresAt}${l.mine ? ' (this machine)' : ''}${l.forkedFromReplicaId ? ' (forked)' : ''}`).join('; ') || 'none'}.`,
+      `Vault ${r.scope} ${r.streamId}: ${r.lineage.length} snapshot(s)${forkCount(r)}, head ${r.head?.checkpointId ?? 'none'}${r.head ? ` by ${who(r.head.deviceName, r.head.deviceId)}${r.head.fork ? ' (labelled fork)' : ''}` : ''}; this store last synced ${r.lastSynced ?? 'never'}; ${r.pendingChanges.length} table(s) changed since; leases: ${r.leases.map((l) => `${l.role} ${who(l.deviceName, l.deviceId ?? l.replicaId)} until ${l.expiresAt}${l.mine ? ' (this machine)' : ''}${l.forkedFromReplicaId ? ' (forked)' : ''}`).join('; ') || 'none'}.`,
   );
 }
 
@@ -234,7 +240,7 @@ export async function runCloudActivity(args: Args): Promise<void> {
         .slice(0, 10)
         .map(
           (i) =>
-            `${i.at} ${who(i.deviceName, i.deviceId ?? 'account')}${i.thisDevice ? ' (this machine)' : ''} ${i.action}${i.target ? ` ${i.target}` : ''}`,
+            `${i.at} ${who(i.deviceName, i.deviceId ?? 'account')}${i.thisDevice ? ' (this machine)' : ''} ${i.action}${i.target ? ` ${i.target}` : ''}${i.note ? ` (${i.note})` : ''}`,
         )
         .join('; ')}${r.items.length > 10 ? '; …' : ''}`,
   );
