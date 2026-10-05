@@ -14,29 +14,11 @@
  */
 
 export type {
-  AgentErrorLogRow,
   AgentErrorType,
-  AgentInstanceRow,
   AgentInstanceStatus,
   AgentType,
-  NewAgentErrorLogRow,
-  NewAgentInstanceRow,
 } from './schema/agent-schema.js';
-// Re-export agent schema tables so drizzle-kit picks them up for migrations.
-export {
-  AGENT_INSTANCE_STATUSES,
-  AGENT_TYPES,
-  agentErrorLog,
-  agentInstances,
-} from './schema/agent-schema.js';
-export type {
-  NewWarpChainInstanceRow,
-  NewWarpChainRow,
-  WarpChainInstanceRow,
-  WarpChainRow,
-} from './schema/chain-schema.js';
-// Re-export WarpChain schema tables so drizzle-kit picks them up for migrations.
-export { warpChainInstances, warpChains } from './schema/chain-schema.js';
+export { AGENT_INSTANCE_STATUSES, AGENT_TYPES } from './schema/agent-schema.js';
 // CUTOVER (T13111) — token usage → `tasks_token_usage` (the `tokenUsage` value
 // is re-exported with `schemaMeta` just below; these are its row types).
 //
@@ -50,8 +32,40 @@ export { warpChainInstances, warpChains } from './schema/chain-schema.js';
 // `tokenUsage` reader and writer now uses it. No data moves: the rows the bare
 // table did store (only commands run with no session bound) stay there, still
 // synced as the bare twin, for the T12535 collapse to fold (T13115).
+// CUTOVER (T13118) — ADR family, experiments and manifests → prefixed twins.
+//
+// The FK class of gh#1107 and T13111, found by review-1785 on #1802: these bare
+// tables were still the runtime binding while their FKs point at the bare
+// `tasks` / `sessions` / `lifecycle_*` tables, which the runtime stopped writing
+// (T11578, T12017). With FKs on (every non-test open) a row naming a live
+// `tasks_tasks` id fails `FOREIGN KEY constraint failed`: `cleo adr sync` and
+// the lifecycle ADR link (`adrs/sync.ts`, `adrs/link-pipeline.ts`) stored the
+// ADR but never its task links. Each prefixed twin has the same columns, with
+// the cross-domain ids as plain text, so this is a pure rebinding:
+//
+// - the ADR family moves TOGETHER: `tasks_adr_task_links.adr_id` and
+//   `tasks_adr_relations` reference `tasks_architecture_decisions`, so binding
+//   only the links would split the family across two parents. The ADR tables
+//   are a write-only index of `.cleo/adrs/*.md` (`cleo adr list|show|find` read
+//   the files): `cleo adr sync` upserts every active ADR, so the twin's exodus
+//   copy is brought up to date by the next sync, and no reader sees it before;
+// - `experiments` → `tasks_experiments` (no runtime writer yet);
+// - `manifestEntries` → `docs_manifest_entries` (its bare FKs target the bare
+//   `lifecycle_*` tables) and `pipelineManifest` → `docs_pipeline_manifest`,
+//   the table `memory/pipeline-manifest-sqlite.ts` already writes (it imports
+//   the twin directly, and reads the bare table as legacy).
+//
+// No data moves; the bare rows stay, still synced as the bare twins. The guard
+// `store/__tests__/runtime-fk-binding.test.ts` fails when a bound table's FK
+// targets a table the runtime does not bind, and runs these writers with FKs on.
 export type {
+  NewTasksAdrRelationRow as NewAdrRelationRow,
+  NewTasksAdrTaskLinkRow as NewAdrTaskLinkRow,
+  NewTasksArchitectureDecisionRow as NewArchitectureDecisionRow,
   NewTasksTokenUsageRow as NewTokenUsageRow,
+  TasksAdrRelationRow as AdrRelationRow,
+  TasksAdrTaskLinkRow as AdrTaskLinkRow,
+  TasksArchitectureDecisionRow as ArchitectureDecisionRow,
   TasksTokenUsageRow as TokenUsageRow,
 } from './schema/cleo-project/audit.js';
 // TWIN COLLAPSE (T12535, slice 1) — `schema_meta` → `tasks_schema_meta`.
@@ -67,6 +81,9 @@ export type {
 // twin (key-aware, atomic) at every open, before any read: the initial
 // collapse, then whatever an older build wrote to the bare table since.
 export {
+  tasksAdrRelations as adrRelations,
+  tasksAdrTaskLinks as adrTaskLinks,
+  tasksArchitectureDecisions as architectureDecisions,
   tasksSchemaMeta as schemaMeta,
   tasksTokenUsage as tokenUsage,
 } from './schema/cleo-project/audit.js';
@@ -79,12 +96,18 @@ export {
 export type {
   DocsAttachmentRefRow as AttachmentRefRow,
   DocsAttachmentRow as AttachmentRow,
+  DocsManifestEntryRow as ManifestEntryRow,
+  DocsPipelineManifestRow as PipelineManifestRow,
   NewDocsAttachmentRefRow as NewAttachmentRefRow,
   NewDocsAttachmentRow as NewAttachmentRow,
+  NewDocsManifestEntryRow as NewManifestEntryRow,
+  NewDocsPipelineManifestRow as NewPipelineManifestRow,
 } from './schema/cleo-project/docs.js';
 export {
   docsAttachmentRefs as attachmentRefs,
   docsAttachments as attachments,
+  docsManifestEntries as manifestEntries,
+  docsPipelineManifest as pipelineManifest,
 } from './schema/cleo-project/docs.js';
 export type {
   NewTasksLifecycleEvidenceRow as NewLifecycleEvidenceRow,
@@ -129,10 +152,9 @@ export {
 // so `cleo release plan`/`reconcile` write FK-free — the
 // `ensureProvenanceTaskFkParents` shim is removed in the same change. Mirrors the
 // task-core rebind block above; an explicit named re-export shadows the `export *`.
-// (Satellite symbols — agentInstances/experiments/adrTaskLinks/warpChainInstances —
-// are rebound later with the E5 full-family drop; they're not on the
-// release-plan/reconcile write path that DHQ-051 blocks. lifecyclePipelines moved
-// in T12017 and tokenUsage in T13111.)
+// (The satellite symbols have all moved: lifecyclePipelines in T12017,
+// tokenUsage in T13111, and the ADR family, experiments, the manifests and the
+// agent and WarpChain families in T13118.)
 export {
   tasksCommitFiles as commitFiles,
   tasksCommits as commits,
@@ -156,6 +178,36 @@ export {
   tasksReleaseCommits as releaseCommits,
   tasksReleases as releases,
 } from './schema/cleo-project/provenance-rest.js';
+// CUTOVER (T13118) — agent registry and WarpChain families → prefixed twins.
+//
+// The physical bare tables carry FKs the drizzle definitions never declared
+// (migration `20260321000000_t033-connection-health`): `agent_instances`
+// `session_id` / `task_id` → the bare `sessions` / `tasks` tables, and
+// `warp_chain_instances.epic_id` → the bare `tasks` table. Those twins stay
+// empty since T11578, so with FKs on (every non-test open) registering an
+// agent bound to a session or a task failed `FOREIGN KEY constraint failed`.
+// Each family moves together (`agent_error_log` lives beside its instances,
+// `tasks_warp_chain_instances.chain_id` references `tasks_warp_chains`); the
+// prefixed twins carry those ids as plain text. The agent modules read and
+// write through this binding (`agents/registry.ts`, `capacity.ts`,
+// `agent-capacity-tracker.ts`). `agent_instances` is local-only process state,
+// and no runtime writer of the WarpChain tables exists yet, so nothing moves.
+export type {
+  NewTasksAgentErrorLogRow as NewAgentErrorLogRow,
+  NewTasksAgentInstanceRow as NewAgentInstanceRow,
+  NewTasksWarpChainInstanceRow as NewWarpChainInstanceRow,
+  NewTasksWarpChainRow as NewWarpChainRow,
+  TasksAgentErrorLogRow as AgentErrorLogRow,
+  TasksAgentInstanceRow as AgentInstanceRow,
+  TasksWarpChainInstanceRow as WarpChainInstanceRow,
+  TasksWarpChainRow as WarpChainRow,
+} from './schema/cleo-project/runtime.js';
+export {
+  tasksAgentErrorLog as agentErrorLog,
+  tasksAgentInstances as agentInstances,
+  tasksWarpChainInstances as warpChainInstances,
+  tasksWarpChains as warpChains,
+} from './schema/cleo-project/runtime.js';
 // Row types follow the prefixed tables so `converters.ts` / `db-helpers.ts`
 // and AC/session/link stores operate on the consolidated row shape.
 export type {
@@ -235,12 +287,15 @@ export {
 } from './schema/cleo-project/tasks-core.js';
 export type {
   NewTasksEvidenceAcBindingRow as NewEvidenceAcBindingRow,
+  NewTasksExperimentRow as NewExperimentRow,
   NewTasksTaskLabelRow as NewTaskLabelRow,
   TasksEvidenceAcBindingRow as EvidenceAcBindingRow,
+  TasksExperimentRow as ExperimentRow,
   TasksTaskLabelRow as TaskLabelRow,
 } from './schema/cleo-project/tasks-core-batch2.js';
 export {
   tasksEvidenceAcBindings as evidenceAcBindings,
+  tasksExperiments as experiments,
   tasksTaskLabels as taskLabels,
 } from './schema/cleo-project/tasks-core-batch2.js';
 // Re-export all domain tables, constants, and types from the schema subdirectory.

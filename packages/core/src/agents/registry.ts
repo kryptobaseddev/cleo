@@ -13,6 +13,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { and, eq, inArray, lt, sql } from 'drizzle-orm';
+import { getDb } from '../store/sqlite.js';
 import {
   type AgentErrorLogRow,
   type AgentErrorType,
@@ -21,8 +22,7 @@ import {
   type AgentType,
   agentErrorLog,
   agentInstances,
-} from '../store/schema/agent-schema.js';
-import { getDb } from '../store/sqlite.js';
+} from '../store/tasks-schema.js';
 
 // ============================================================================
 // ID generation

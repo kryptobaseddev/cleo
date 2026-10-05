@@ -38,7 +38,7 @@ export {
   listAgentsForProject,
   lookupAgent,
 } from '../store/agent-registry-accessor.js';
-// Schema & types
+// Schema & types: the runtime binding (`tasks_agent_*`, T13118).
 export {
   AGENT_INSTANCE_STATUSES,
   AGENT_TYPES,
@@ -51,7 +51,7 @@ export {
   agentInstances,
   type NewAgentErrorLogRow,
   type NewAgentInstanceRow,
-} from '../store/schema/agent-schema.js';
+} from '../store/tasks-schema.js';
 // Load-balancing capacity tracker: task-count capacity, specializations,
 // performance recording (over `agent_instances`). Renamed from `agent-registry.ts`
 // (T11622) so "agent-registry" unambiguously means the GLOBAL identity registry.

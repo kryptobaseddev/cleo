@@ -8,12 +8,8 @@
  */
 
 import { eq } from 'drizzle-orm';
-import {
-  type AgentInstanceRow,
-  type AgentType,
-  agentInstances,
-} from '../store/schema/agent-schema.js';
 import { getDb } from '../store/sqlite.js';
+import { type AgentInstanceRow, type AgentType, agentInstances } from '../store/tasks-schema.js';
 import { listAgentInstances } from './registry.js';
 
 // ============================================================================
