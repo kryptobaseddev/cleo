@@ -40,7 +40,10 @@ import { mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { ReleasePlan } from '@cleocode/contracts';
-import { safeParseReleasePlan } from '@cleocode/contracts/release/plan.js';
+import {
+  RELEASE_PERSISTED_CHANNEL,
+  safeParseReleasePlan,
+} from '@cleocode/contracts/release/plan.js';
 import { eq, inArray } from 'drizzle-orm';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { getLogger } from '../logger.js';
@@ -48,7 +51,7 @@ import { getProjectRoot } from '../paths.js';
 import { getProjectHashKey } from '../project-info.js';
 import { getDb, getNativeDb } from '../store/sqlite.js';
 import * as schema from '../store/tasks-schema.js';
-import { resolveCommitPresenceInTag } from './commit-presence.js';
+import { filesAtomPathProblem, resolveCommitPresenceInTag } from './commit-presence.js';
 import { normalizeVersion } from './version.js';
 
 // ─── Tag-reconcile plan synthesis (T11977 · DHQ-080) ─────────────────────────
@@ -762,7 +765,9 @@ function assertReleaseMatchesTag(version: string, projectRoot: string): EngineRe
  *   - `files:<paths>`    — sha256 of file contents MUST match the value
  *     recorded at plan time. The plan does NOT store the hash inline (today's
  *     contract), so we treat presence-of-file as the strongest available
- *     signal: a file deleted post-plan is considered stale.
+ *     signal. Presence is judged against the tag: a file a later commit in the
+ *     release history deleted is accounted for, and only a path with no history
+ *     up to the tag is stale (T13364).
  *   - `test-run:<path>`  — sha256 of the JSON file MUST match plan-time
  *     value. Same caveat: when plan-time hash is absent we treat
  *     file-existence as the staleness signal.
@@ -810,14 +815,13 @@ function revalidateEvidenceStaleness(
           .filter(Boolean);
         for (const relPath of paths) {
           const abs = resolve(projectRoot, relPath);
-          if (!existsSync(abs)) {
-            staleTasks.push({
-              taskId: task.id,
-              atom,
-              reason: `file ${relPath} missing post-publish`,
-            });
+          const inTree = existsSync(abs);
+          const problem = filesAtomPathProblem(projectRoot, relPath, tag, inTree);
+          if (problem) {
+            staleTasks.push({ taskId: task.id, atom, reason: problem });
             continue;
           }
+          if (!inTree) continue; // deleted later in the release history (T13364)
           // Hash to surface as the validation signal — not compared yet, but
           // the call itself catches binary-corruption / unreadable files.
           try {
@@ -2246,30 +2250,21 @@ function eqVersion(version: string) {
 
 /**
  * Map the {@link ReleasePlan.channel} value (which uses the contracts
- * `latest|beta|alpha|rc` set) onto {@link schema.RELEASE_CHANNELS} (which
+ * `latest|beta|alpha|rc|canary` set) onto {@link schema.RELEASE_CHANNELS} (which
  * uses `latest|beta|dev|hotfix`).
  *
  * The two enums diverge intentionally per ADR-T9345 (plan contract permits
- * 'rc' for release candidates; schema currently uses 'dev' for pre-release
+ * 'rc' and 'canary' for release candidates; schema currently uses 'dev' for alpha
  * channels and 'hotfix' for emergency patches). Mapping rules:
  *
  *   - latest    → latest
  *   - beta      → beta
  *   - alpha     → dev
- *   - rc        → dev
+ *   - rc        → beta
+ *   - canary    → beta
  */
 function mapChannel(channel: ReleasePlan['channel']): schema.ReleaseChannel {
-  switch (channel) {
-    case 'latest':
-      return 'latest';
-    case 'beta':
-      return 'beta';
-    case 'alpha':
-    case 'rc':
-      return 'dev';
-    default:
-      return 'latest';
-  }
+  return RELEASE_PERSISTED_CHANNEL[channel];
 }
 
 /**
