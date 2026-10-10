@@ -76,7 +76,11 @@ import {
 } from './exodus/abort-events.js';
 import type { ExodusOnOpenPreparation } from './exodus/on-open.js';
 import { installExodusWriteGuard, peekExodusWriteGuard } from './exodus/write-guard.js';
-import { ForeignKeysNotRestoredError, migrateBracketed } from './migration-runner.js';
+import {
+  ForeignKeysNotRestoredError,
+  type MigrationBracketHooks,
+  migrateBracketed,
+} from './migration-runner.js';
 import { assertStoreNotRelocated } from './relocated-store-guard.js';
 import {
   resolveConsolidatedJournalSiblings,
@@ -95,7 +99,6 @@ import { rowUidFillEnabled } from './row-identity-flag.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { syncCaptureOpenPass } from './sync/capture.js';
 import { prepareRowIdentityUnderCapture } from './sync/identity-fill.js';
-import { syncMigrationHooks } from './sync/migration-hooks.js';
 import { ensureTriggerSuspendTable, verifyOwnedTriggers } from './sync/trigger-classes.js';
 import { assertWriterVersion } from './sync/writer-version.js';
 import { explainSchemaWriteDenial, installSchemaWriteGuard } from './worktree-build-guard.js';
@@ -788,6 +791,17 @@ export function assertHandleForeignKeys(nativeDb: DatabaseSync): void {
  *    compared with its owned DDL and repaired when it is missing or differs
  *    (an older build, or a table rebuild, can leave one without its clause).
  */
+/** Thrown by {@link MIGRATION_HOOKS_NOT_LOADED}: a migration is pending, so load the real hooks (T13488). */
+class MigrationHooksNeeded extends Error {}
+
+/** Hooks for the first, hook-less migration pass: refuse before the first bracket (T13488). */
+const MIGRATION_HOOKS_NOT_LOADED: MigrationBracketHooks = {
+  beforeMigrations: () => {
+    // @sync-invariant none:local-only internal signal of the schema pass; caught by migrateScopeSchema
+    throw new MigrationHooksNeeded('migration pending: load the sync migration hooks');
+  },
+};
+
 async function migrateScopeSchema(
   scope: DualScope,
   nativeDb: DatabaseSync,
@@ -812,15 +826,29 @@ async function migrateScopeSchema(
     );
   }
   execution?.assertActive();
-  migrateBracketed(
-    db,
-    nativeDb,
-    migrationsFolder,
-    existenceTable(scope),
-    `dual-scope-db[${scope}]`,
-    resolveConsolidatedJournalSiblings(migrationsSetName(scope)),
-    syncMigrationHooks(nativeDb, scope),
-  );
+  const runMigrations = (hooks: MigrationBracketHooks): void => {
+    migrateBracketed(
+      db,
+      nativeDb,
+      migrationsFolder,
+      existenceTable(scope),
+      `dual-scope-db[${scope}]`,
+      resolveConsolidatedJournalSiblings(migrationsSetName(scope)),
+      hooks,
+    );
+  };
+  // T13488: the sync migration hooks (sealer, repair, ledger schemas, zod)
+  // are loaded only when a migration is pending. The first pass runs with
+  // hooks that refuse at `beforeMigrations`, which the runner calls once,
+  // before the first bracket applies anything; then the real hooks load and
+  // the pass repeats. An up-to-date store (every `cleo show`) never loads them.
+  try {
+    runMigrations(MIGRATION_HOOKS_NOT_LOADED);
+  } catch (err) {
+    if (!(err instanceof MigrationHooksNeeded)) throw err;
+    const { syncMigrationHooks } = await import('./sync/migration-hooks.js');
+    runMigrations(syncMigrationHooks(nativeDb, scope));
+  }
   // NEW-6: the handle leaves the schema pass in its configured FK mode.
   assertHandleForeignKeys(nativeDb);
   execution?.assertActive();
