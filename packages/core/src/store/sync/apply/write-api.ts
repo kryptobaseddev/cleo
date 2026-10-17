@@ -43,6 +43,7 @@ import {
 } from '../apply-intent.js';
 import { type CaptureTableDef, captureTableDef, enc } from '../capture.js';
 import { moveFieldState } from '../field-leave.js';
+import { syncSetTables } from '../flags.js';
 import {
   compressFieldHlcs,
   fieldHlcsOf,
@@ -181,12 +182,17 @@ export interface ApplyWriteApi {
    * rebase snapshots them before it rewinds an insert (§3.5 R7-2).
    */
   readLocalOnly(table: string, uid: string): Record<string, SQLInputValue> | null;
-  /** Write back local-only columns a rebase snapshotted (never captured, never intents). */
+  /**
+   * Write back local-only columns a rebase snapshotted (never captured, never
+   * intents). A restored local key moves the sync-set references that point
+   * at the interim key with it.
+   */
   writeLocalOnly(table: string, uid: string, values: Readonly<Record<string, SQLInputValue>>): void;
   /**
    * What deleting the row would remove outside the sync set through FK
-   * actions (recursively through cascades), for a rebase rewind to put back
-   * after the replay (§3.5 R7-2). Empty when the row is absent.
+   * actions (recursively through cascades), and the uncaptured sync-set
+   * children with no uid it would cascade away (T12914), for a rebase rewind
+   * to put back after the replay (§3.5 R7-2). Empty when the row is absent.
    */
   readLocalDescendants(table: string, uid: string): LocalDescendants;
   /** Put back what {@link ApplyWriteApi.readLocalDescendants} saw (never captured, never intents). */
@@ -360,6 +366,20 @@ export function createApplyWriteApi(
           for (const c of kcols) where[c] = kid[c] as SQLInputValue;
           out.cleared.push({ table: key.child, where, column: key.from, value: v });
         }
+      }
+    }
+    // T12914: a sync-set child with no uid (kept local by a NULL key column,
+    // `localWhenNull`) was never captured, so its cascade has no op either.
+    childKeys ??= syncSetChildKeys(db, scope);
+    for (const key of childKeys.get(table) ?? []) {
+      const v = row[key.to];
+      if (key.onDelete !== 'CASCADE' || v === undefined || v === null) continue;
+      for (const kid of rowsWhere(key.child, key.from, v)) {
+        if (kid[UID_COLUMN] !== null && kid[UID_COLUMN] !== undefined) continue;
+        const values: Record<string, SQLInputValue> = {};
+        for (const [c, x] of Object.entries(kid)) if (c !== 'rowid') values[c] = x;
+        out.rows.push({ table: key.child, values });
+        if (depth < 32) collectDescendants(key.child, kid, out, depth + 1);
       }
     }
   };
@@ -596,9 +616,35 @@ export function createApplyWriteApi(
       const allowed = new Set(localOnlyColumns(table));
       const cols = Object.keys(values).filter((c) => allowed.has(c));
       if (cols.length === 0) return;
+      // A rebase puts back a row's local key (T12919): rows written while it
+      // was rewound reference the interim key, so they follow it back.
+      const key = defOf(table).localRowid;
+      const interim =
+        key !== undefined && cols.includes(key)
+          ? (
+              db
+                .prepare(
+                  `SELECT ${ident(key)} AS k FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`,
+                )
+                .get(uid) as { k: SQLInputValue } | undefined
+            )?.k
+          : undefined;
+      const moved = key !== undefined && interim !== undefined && interim !== values[key];
+      if (moved) db.exec('PRAGMA defer_foreign_keys = ON');
       db.prepare(
         `UPDATE main.${ident(table)} SET ${cols.map((c) => `${ident(c)} = ?`).join(', ')} WHERE ${ident(UID_COLUMN)} = ?`,
       ).run(...cols.map((c) => values[c] as SQLInputValue), uid);
+      if (!moved) return;
+      for (const t of syncSetTables(scope)) {
+        const def = captureTableDef(db, scope, t);
+        for (const [col, ref] of def?.refs ?? []) {
+          if (ref.table !== table || ref.key !== key) continue;
+          db.prepare(`UPDATE main.${ident(t)} SET ${ident(col)} = ? WHERE ${ident(col)} = ?`).run(
+            values[key] as SQLInputValue,
+            interim,
+          );
+        }
+      }
     },
 
     readLocalDescendants(table, uid) {

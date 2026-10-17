@@ -4331,6 +4331,12 @@ export const OPERATIONS: OperationDef[] = [
         description: 'text parameter',
         cli: { positional: true },
       },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store to write: project (default) or global, the synced main brain (T13720)',
+      },
     ] satisfies ParamDef[],
   },
   {
@@ -4355,6 +4361,12 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string',
         required: true,
         description: 'rationale parameter',
+      },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store to write: project (default) or global, the synced main brain (T13720)',
       },
     ] satisfies ParamDef[],
   },
@@ -9692,6 +9704,14 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description:
           'Comma-separated task IDs forwarded as the plan scope for a task-scoped release',
+      },
+      // T13825: the single release PR's plan branch.
+      {
+        name: 'ref',
+        type: 'string',
+        required: false,
+        description:
+          'Branch to dispatch release-prepare on (release/plan-<version>: the plan + CHANGELOG commit on top of the default branch), so the bump PR carries the plan too',
       },
     ] satisfies ParamDef[],
   },

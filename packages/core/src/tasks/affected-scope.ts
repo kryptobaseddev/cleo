@@ -20,15 +20,24 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { ChangeSetMergeState, EvidenceAtom, TaskChangeSet } from '@cleocode/contracts';
+import { cleoConfigSchemaFor } from './affected-packages.js';
 import type {
   ChangeSetDeps,
   ChangeSetTask,
   CommitPr,
   PatchEquivalenceUnknown,
 } from './change-set.js';
-import { QA_RUN_KINDS, qaRunCoverage, qaRunUnionGapReason } from './qa-run-binding.js';
+import {
+  QA_RUN_KINDS,
+  qaRunCoverage,
+  qaRunUnionGapReason,
+  typecheckCoverageGap,
+} from './qa-run-binding.js';
 import { changedTestFiles, testRunCoversChange } from './test-run-binding.js';
+import { canonicalToolName } from './tool-resolver.js';
 
 /** Whether the task's change has merged to the default branch. */
 export type ChangeMergeState = ChangeSetMergeState;
@@ -51,7 +60,67 @@ const GH_UNREACHABLE = 'gh unreachable — check `gh auth status`';
 
 /** A full (unscoped) tool run that actually executed. */
 function isFullToolRun(a: EvidenceAtom): boolean {
-  return a.kind === 'tool' && a.scope !== 'affected' && a.notApplicable !== true;
+  return (
+    a.kind === 'tool' &&
+    a.scope !== 'affected' &&
+    a.notApplicable !== true &&
+    !isTreePinnedTool(a) &&
+    !isQaTool(a)
+  );
+}
+
+/**
+ * A typecheck or lint `tool:` result recorded beside a test-run (T13783): it
+ * covers dependents left to a typecheck, and is never a test run itself, so it
+ * neither carries testsPassed alone nor exempts the rest from supersession.
+ */
+function isQaTool(a: EvidenceAtom): boolean {
+  if (a.kind !== 'tool') return false;
+  const tool = canonicalToolName(a.tool);
+  return tool === 'typecheck' || tool === 'lint';
+}
+
+/**
+ * A `tool:` result that speaks only for the change it judged: not applicable
+ * for a non-code-only change (T13745), or CLEO's schema check of changed CLEO
+ * config (T13758). A moved tree voids it.
+ */
+function isTreePinnedTool(a: EvidenceAtom): boolean {
+  return a.kind === 'tool' && (a.nonCodeChange === true || a.configSchema !== undefined);
+}
+
+/**
+ * A `tool:` result that holds only for the tree it was recorded on: an
+ * affected-scope run, or a tree-pinned result ({@link isTreePinnedTool}).
+ */
+function isTreeScopedTool(a: EvidenceAtom): boolean {
+  return a.kind === 'tool' && (a.scope === 'affected' || isTreePinnedTool(a));
+}
+
+/** A result pinned to the tree it ran on: a test-run, or a tree-pinned `tool:` (T13745, T13758). */
+function isTreeBoundResult(
+  a: EvidenceAtom,
+): a is Extract<EvidenceAtom, { kind: 'test-run' | 'tool' }> & { treeHash: string } {
+  return (
+    (a.kind === 'test-run' || (a.kind === 'tool' && isTreePinnedTool(a))) &&
+    typeof a.treeHash === 'string'
+  );
+}
+
+/** Why a tree-pinned `tool:` result no longer stands for `gate`, or null (T13745, T13758). */
+function treePinnedToolReason(
+  atoms: ReadonlyArray<EvidenceAtom>,
+  current: string | null,
+  gate: 'testsPassed' | 'qaPassed',
+): string | null {
+  const first = atoms
+    .filter(isTreeBoundResult)
+    .find((a) => a.kind === 'tool' && a.treeHash !== current);
+  if (!first || first.kind !== 'tool') return null;
+  const what = first.configSchema
+    ? `CLEO's schema check of ${first.configSchema.join(', ')}`
+    : `tool:${first.tool} recorded not applicable for a non-code-only change`;
+  return `${gate} rests on ${what} on tree ${first.treeHash.slice(0, 12)}, but the tree is now ${current === null ? 'unknown' : current.slice(0, 12)}; the change may have moved on. Re-verify ${gate} against the current change.`;
 }
 
 /**
@@ -66,12 +135,9 @@ function isFullToolRun(a: EvidenceAtom): boolean {
  */
 export function isScopedOnly(atoms: ReadonlyArray<EvidenceAtom>): boolean {
   const results = atoms.filter(
-    (a) => a.kind === 'tool' || a.kind === 'test-run' || a.kind === 'ci',
+    (a) => (a.kind === 'tool' && !isQaTool(a)) || a.kind === 'test-run' || a.kind === 'ci',
   );
-  return (
-    results.length > 0 &&
-    results.every((a) => (a.kind === 'tool' && a.scope === 'affected') || a.kind === 'test-run')
-  );
+  return results.length > 0 && results.every((a) => isTreeScopedTool(a) || a.kind === 'test-run');
 }
 
 /**
@@ -127,49 +193,272 @@ export function scopedRunSupersededReason(
  * @param atoms - Recorded `testsPassed` atoms.
  * @param current - The current tree hash of the execution root, or null when
  *   it cannot be computed (not a git checkout, or git failed).
+ * @param scope - The root and current change to compare over (T13784): a
+ *   moved report still stands while the change's files, the test files it
+ *   ran and their test inputs are byte-identical; without it any moved
+ *   tree refuses.
  * @returns The reason, or null.
  * @task T12965
+ * @task T13784
  */
 export function testRunTreeMismatchReason(
   atoms: ReadonlyArray<EvidenceAtom>,
   current: string | null,
+  scope?: QaRunCarryScope,
 ): string | null {
   if (atoms.some((a) => a.kind === 'ci' || isFullToolRun(a))) return null;
-  const moved = atoms.filter(
-    (a): a is Extract<EvidenceAtom, { kind: 'test-run' }> =>
-      a.kind === 'test-run' && typeof a.treeHash === 'string' && a.treeHash !== current,
-  );
-  const first = moved[0];
-  if (!first?.treeHash) return null;
-  return current === null
-    ? `testsPassed rests on test-run:${first.path}, bound to tree ${first.treeHash.slice(0, 12)}, and the current tree cannot be computed here (not a git checkout?); complete from the checkout the report ran in, or record ci:<pr> once the PR merges.`
-    : `testsPassed rests on test-run:${first.path}, recorded on tree ${first.treeHash.slice(0, 12)}, but the tree is now ${current.slice(0, 12)}; the report no longer describes this code. Re-run the targeted tests and record a fresh test-run, or record ci:<pr> once the PR merges.`;
+  // T13745, T13758: a tree-pinned tool: held for that tree's change alone.
+  if (atoms.filter(isTreeBoundResult).some((a) => a.kind === 'tool' && a.treeHash !== current))
+    return treePinnedToolReason(atoms, current, 'testsPassed');
+  for (const a of atoms) {
+    if (a.kind !== 'test-run' || typeof a.treeHash !== 'string') continue;
+    const why = testRunUnseenChangeReason(a, a.treeHash, current, scope);
+    if (why) return why;
+  }
+  return null;
+}
+
+/** Whether `paths` are byte-identical between two trees or commits; null when git cannot say. */
+function sameOver(
+  root: string,
+  from: string,
+  to: string,
+  paths: readonly string[],
+): boolean | null {
+  try {
+    execFileSync('git', ['diff', '--quiet', '--no-renames', from, to, '--', ...paths], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    return true;
+  } catch (err) {
+    return (err as { status?: number }).status === 1 ? false : null;
+  }
+}
+
+/**
+ * Why a tree-bound test-run no longer speaks for the change, or null (T12965,
+ * narrowed by T13784). The report describes the tree it ran on; it still
+ * stands while what it did not see — the tree moving after verify, and
+ * commits that landed on the default branch between the run and verify
+ * (`runHeadSha`) — leaves the change's own files (`scope.changed`), the test
+ * files it ran and their test inputs ({@link testRunInputPaths}) byte-identical. Unrelated paths
+ * moving on main do not stale it. Fails closed: no scope, a capped test-file
+ * list, or a git failure each refuse.
+ */
+function testRunUnseenChangeReason(
+  run: Extract<EvidenceAtom, { kind: 'test-run' }>,
+  tree: string,
+  current: string | null,
+  scope: QaRunCarryScope | undefined,
+): string | null {
+  const label = `test-run:${run.path}`;
+  const redo =
+    'Re-run the targeted tests and record a fresh test-run, or record ci:<pr> once the PR merges.';
+  const pairs: Array<[string, string, string]> = [];
+  if (tree !== current) {
+    if (current === null)
+      return `testsPassed rests on ${label}, bound to tree ${tree.slice(0, 12)}, and the current tree cannot be computed here (not a git checkout?); complete from the checkout the report ran in, or record ci:<pr> once the PR merges.`;
+    pairs.push([
+      tree,
+      current,
+      `the tree it was recorded on (${tree.slice(0, 12)}) and now (${current.slice(0, 12)})`,
+    ]);
+  }
+  if (run.runHeadSha && run.headSha && run.runHeadSha !== run.headSha)
+    pairs.push([
+      run.runHeadSha,
+      run.headSha,
+      `HEAD as of the run (${run.runHeadSha.slice(0, 12)}) and at verify (${run.headSha.slice(0, 12)})`,
+    ]);
+  const first = pairs[0];
+  if (!first) return null;
+  const moved =
+    tree !== current && current !== null
+      ? `testsPassed rests on ${label}, recorded on tree ${tree.slice(0, 12)}, but the tree is now ${current.slice(0, 12)}; the report no longer describes this code. ${redo}`
+      : `testsPassed rests on ${label}, which did not see the commits between ${first[2]}, and the change they may touch is not known here. ${redo}`;
+  const testFiles = run.testFiles ?? [];
+  if (scope === undefined || (run.testFileCount ?? testFiles.length) > testFiles.length)
+    return moved;
+  const paths = [
+    ...new Set([
+      ...scope.changed,
+      ...testFiles,
+      ...testRunInputPaths(scope.root, [...scope.changed, ...testFiles]),
+    ]),
+  ];
+  for (const [from, to, between] of pairs) {
+    const same = sameOver(scope.root, from, to, paths);
+    if (same === null) return moved;
+    if (!same)
+      return `testsPassed rests on ${label}, but the change's files, the test files it ran or their test inputs (configs, manifests, setup files) differ between ${between}${differingPaths(scope.root, from, to, paths)}. ${redo}`;
+  }
+  return null;
+}
+
+/**
+ * Root-level files a typecheck or lint reads beyond the roots it was given
+ * (compiler and linter configs, the shared base tsconfig, the lockfile): a
+ * change to any of them refuses an earlier-tree carry (T13644).
+ */
+const QA_RUN_SHARED_INPUTS = [
+  'tsconfig*.json',
+  'biome.json',
+  'biome.jsonc',
+  'package.json',
+  'pnpm-lock.yaml',
+  'pnpm-workspace.yaml',
+];
+
+/** Test runner configs, at the root and in every directory above a file (T13784). */
+const TEST_RUNNER_CONFIGS = ['vitest.config.*', 'vitest.workspace.*', 'jest.config.*'];
+
+/**
+ * Test-style setup file names (`setupFiles`/`globalSetup` conventions), so an
+ * ordinary source such as `setup-wizard.ts` is not a test input.
+ */
+const SETUP_FILE_NAMES = [
+  'setup.*',
+  '*.setup.*',
+  'setup-tests.*',
+  'setupTests.*',
+  'test-setup.*',
+  'global-setup.*',
+  'setup-global.*',
+];
+
+/**
+ * Pathspecs of the inputs a test run reads beyond the files it names
+ * (T13784, review of #2295): the QA shared inputs, runner configs and this
+ * repo's shared setup (`vitest.setup.*`, `vitest.memory-safe.*`) at the root;
+ * in every directory above a changed or run file its `package.json`,
+ * `tsconfig*.json` and runner configs; and the test-style setup files
+ * ({@link SETUP_FILE_NAMES}) from each file's owning package (its nearest
+ * directory with a `package.json`) down. Scoped so another package's manifest
+ * or setup file moving on main does not stale the run. A module the tests
+ * import but the change does not touch is not an input here — the same
+ * file-scoped limit as the byte-identity carry.
+ */
+function testRunInputPaths(root: string, files: readonly string[]): string[] {
+  const dirs = new Set<string>();
+  const owners = new Set<string>();
+  for (const file of files) {
+    const parts = file.split('/').slice(0, -1);
+    for (let i = 1; i <= parts.length; i++) dirs.add(parts.slice(0, i).join('/'));
+    let owner = '';
+    for (let i = parts.length; i >= 1; i--) {
+      const dir = parts.slice(0, i).join('/');
+      if (existsSync(join(root, dir, 'package.json'))) {
+        owner = dir;
+        break;
+      }
+    }
+    owners.add(owner);
+  }
+  return [
+    ...QA_RUN_SHARED_INPUTS,
+    ...TEST_RUNNER_CONFIGS,
+    'vitest.setup.*',
+    'vitest.memory-safe.*',
+    ...[...dirs].flatMap((d) => [
+      `${d}/package.json`,
+      `${d}/tsconfig*.json`,
+      ...TEST_RUNNER_CONFIGS.map((c) => `${d}/${c}`),
+    ]),
+    ...[...owners].flatMap((d) =>
+      SETUP_FILE_NAMES.map((n) => `:(glob)${d === '' ? '' : `${d}/`}**/${n}`),
+    ),
+  ];
+}
+
+/** What an earlier-tree qa-run receipt is compared over (T13644). */
+export interface QaRunCarryScope {
+  /** The execution root both trees are compared in. */
+  root: string;
+  /** The task's current changed and deleted files. */
+  changed: readonly string[];
 }
 
 /**
  * Why a recorded `qaPassed` resting on a tree-bound `qa-run:` receipt no
  * longer stands, or null when it does (T13427): a receipt proves the tree it
  * ran on. A `ci:<pr>` in the gate carries it on its own; atoms with no
- * `treeHash` (no git checkout at verify time) are not judged.
+ * `treeHash` (no git checkout at verify time) are not judged. Given a carry
+ * scope, a receipt recorded on an earlier tree carries when its checked
+ * `roots`, the task's current changed files and the shared tool inputs are
+ * all byte-identical at the current tree (T13644): a file the change gained
+ * after the receipt differs, so coverage cannot silently lapse. Otherwise the
+ * refusal names the paths that differ.
  *
  * @param atoms - Recorded `qaPassed` atoms.
  * @param current - The current tree hash, or null when it cannot be computed.
+ * @param scope - The root and current change to compare over; without it any
+ *   moved tree refuses.
  * @returns The reason, or null.
  * @task T13427
+ * @task T13644
  */
 export function qaRunTreeMismatchReason(
   atoms: ReadonlyArray<EvidenceAtom>,
   current: string | null,
+  scope?: QaRunCarryScope,
 ): string | null {
   if (atoms.some((a) => a.kind === 'ci')) return null;
-  const first = atoms.find(
-    (a): a is Extract<EvidenceAtom, { kind: 'qa-run' }> =>
-      a.kind === 'qa-run' && typeof a.treeHash === 'string' && a.treeHash !== current,
+  for (const a of atoms) {
+    if (a.kind !== 'qa-run' || typeof a.treeHash !== 'string' || a.treeHash === current) continue;
+    const label = `qa-run:${a.path}`;
+    const tree = a.treeHash.slice(0, 12);
+    if (current === null)
+      return `qaPassed rests on ${label}, bound to tree ${tree}, and the current tree cannot be computed here (not a git checkout?); complete from the checkout the check ran in, or record ci:<pr> once the PR merges.`;
+    const redo =
+      'Re-run the check and record a fresh qa-run, or record ci:<pr> once the PR merges.';
+    const moved = `qaPassed rests on ${label}, recorded on tree ${tree}, but the tree is now ${current.slice(0, 12)}; the receipt no longer describes this code. ${redo}`;
+    if (scope === undefined) return moved;
+    const paths = [
+      ...new Set([
+        ...a.roots.map((r) => (r === '' ? '.' : r)),
+        ...scope.changed,
+        ...QA_RUN_SHARED_INPUTS,
+      ]),
+    ];
+    try {
+      execFileSync(
+        'git',
+        ['diff', '--quiet', '--no-renames', a.treeHash, current, '--', ...paths],
+        {
+          cwd: scope.root,
+          stdio: 'ignore',
+        },
+      );
+      continue;
+    } catch (err) {
+      // git could not compare the trees (an object pruned, not a checkout): fail closed.
+      if ((err as { status?: number }).status !== 1) return moved;
+    }
+    return `qaPassed rests on ${label}, recorded on tree ${tree}, but its checked roots, the change's files or the shared tool configs differ in the current tree ${current.slice(0, 12)}${differingPaths(scope.root, a.treeHash, current, paths)}. ${redo}`;
+  }
+  return null;
+}
+
+/**
+ * The carry scope of a moved receipt, from the merge verdict the caller
+ * already resolves: the task's derived change set and, once merged, its
+ * landed carry target. Undefined (refuse) when neither is known.
+ */
+async function qaRunCarryScope(
+  probe: Parameters<typeof testsPassedSupersededReason>[1],
+): Promise<QaRunCarryScope | undefined> {
+  const merge = await probe.mergeState();
+  if (typeof merge === 'string') return undefined;
+  const sets = [merge.landing, merge.changeSet].filter(
+    (s): s is LandedCarryTarget => s !== null && s !== undefined,
   );
-  if (!first?.treeHash) return null;
-  return current === null
-    ? `qaPassed rests on qa-run:${first.path}, bound to tree ${first.treeHash.slice(0, 12)}, and the current tree cannot be computed here (not a git checkout?); complete from the checkout the check ran in, or record ci:<pr> once the PR merges.`
-    : `qaPassed rests on qa-run:${first.path}, recorded on tree ${first.treeHash.slice(0, 12)}, but the tree is now ${current.slice(0, 12)}; the receipt no longer describes this code. Re-run the check and record a fresh qa-run, or record ci:<pr> once the PR merges.`;
+  const first = sets[0];
+  if (!first) return undefined;
+  return {
+    root: first.executionRoot,
+    changed: [...new Set(sets.flatMap((s) => [...s.files, ...s.deletedFiles]))],
+  };
 }
 
 /**
@@ -188,7 +477,9 @@ export function hasTreeBoundQaRun(atoms: ReadonlyArray<EvidenceAtom>): boolean {
  * The one rule for whether a recorded `qaPassed` still stands — shared by
  * `cleo done` planning and `cleo complete`, like
  * {@link testsPassedSupersededReason}. A moved tree under a qa-run receipt
- * (T13427) is checked first. Then, once the change has merged, a gate resting
+ * (T13427) is checked first; a receipt whose checked roots, current changed
+ * files and shared tool configs are byte-identical at the current tree
+ * carries (T13644). Then, once the change has merged, a gate resting
  * on qa-run receipts alone (no `ci:<pr>`, no whole-project `tool:` run) stands
  * only when the receipts carry across the merge byte for byte (T13495), or
  * were recorded on the default branch after the merge, on the current tree,
@@ -205,13 +496,24 @@ export async function qaPassedSupersededReason(
   atoms: ReadonlyArray<EvidenceAtom>,
   probe: Parameters<typeof testsPassedSupersededReason>[1],
 ): Promise<string | null> {
+  // T13758: CLEO's schema check of changed CLEO config holds for its tree alone.
+  if (atoms.some(isTreePinnedTool)) {
+    const pinned = treePinnedToolReason(atoms, await probe.currentTree(), 'qaPassed');
+    if (pinned) return pinned;
+  }
   if (hasTreeBoundQaRun(atoms)) {
-    const moved = qaRunTreeMismatchReason(atoms, await probe.currentTree());
+    const current = await probe.currentTree();
+    const unscoped = qaRunTreeMismatchReason(atoms, current);
+    // T13644: a moved receipt may still carry; compare it over the current change.
+    const moved =
+      unscoped && current !== null
+        ? qaRunTreeMismatchReason(atoms, current, await qaRunCarryScope(probe))
+        : unscoped;
     if (moved) return moved;
   }
   if (
     !atoms.some((a) => a.kind === 'qa-run') ||
-    atoms.some((a) => a.kind === 'ci' || a.kind === 'tool')
+    atoms.some((a) => a.kind === 'ci' || (a.kind === 'tool' && !a.configSchema))
   )
     return null;
   const merge = await probe.mergeState();
@@ -246,7 +548,7 @@ export async function qaPassedSupersededReason(
  * @task T12965
  */
 export function hasTreeBoundTestRun(atoms: ReadonlyArray<EvidenceAtom>): boolean {
-  return atoms.some((a) => a.kind === 'test-run' && typeof a.treeHash === 'string');
+  return atoms.some(isTreeBoundResult);
 }
 
 /**
@@ -276,7 +578,13 @@ export async function testsPassedSupersededReason(
   },
 ): Promise<string | null> {
   if (hasTreeBoundTestRun(atoms)) {
-    const moved = testRunTreeMismatchReason(atoms, await probe.currentTree());
+    const current = await probe.currentTree();
+    const unscoped = testRunTreeMismatchReason(atoms, current);
+    // T13784: a moved report still stands while the change's own files did not move.
+    const moved =
+      unscoped && current !== null
+        ? testRunTreeMismatchReason(atoms, current, await qaRunCarryScope(probe))
+        : unscoped;
     if (moved) return moved;
   }
   if (!isScopedOnly(atoms)) return null;
@@ -332,10 +640,24 @@ export function scopedRunCarriedAcrossMerge(
   const paths = [...new Set([...changeSet.files, ...changeSet.deletedFiles])];
   if (paths.length === 0) return { ok: false, why: 'the merged change lists no files to compare' };
   const scoped = atoms.filter(
-    (a) =>
-      a.kind === 'test-run' || a.kind === 'qa-run' || (a.kind === 'tool' && a.scope === 'affected'),
+    (a) => a.kind === 'test-run' || a.kind === 'qa-run' || isTreeScopedTool(a),
   );
+  // Review of #2302: config-schema speaks for CLEO config alone; the change's
+  // other files need a result of their own to carry.
+  const code = paths.filter((p) => cleoConfigSchemaFor(p) === null);
+  if (code.length > 0 && scoped.every((a) => a.kind === 'tool' && a.configSchema !== undefined))
+    return {
+      ok: false,
+      why: `tool:config-schema checks only CLEO config, and nothing else covers the change's other file(s) ${code.slice(0, 5).join(', ')}${code.length > 5 ? ', …' : ''}`,
+    };
   for (const atom of scoped) {
+    // T13781: a config-schema result judged at a merged commit carries while
+    // its files are unchanged at the merge.
+    if (atom.kind === 'tool' && atom.configSchemaCommit) {
+      const why = configSchemaCommitDiffers(atom, merge, changeSet.executionRoot);
+      if (why) return { ok: false, why };
+      continue;
+    }
     const tree = 'treeHash' in atom && typeof atom.treeHash === 'string' ? atom.treeHash : null;
     if (tree === null)
       return { ok: false, why: 'the scoped result has no recorded tree to compare with the merge' };
@@ -363,6 +685,60 @@ export function scopedRunCarriedAcrossMerge(
     }
   }
   return { ok: true };
+}
+
+/**
+ * Why the CLEO config of a merged change is not spoken for (T13778): no
+ * `tool:config-schema` result validated a path, or the one that did ran on
+ * another tree, or validated a commit whose copy differs at the merge. Null
+ * when every path is covered.
+ */
+function mergedConfigGap(
+  atoms: ReadonlyArray<EvidenceAtom>,
+  configPaths: readonly string[],
+  merge: string,
+  root: string,
+  current: string | null,
+): string | null {
+  for (const path of configPaths) {
+    const schema = atoms.find(
+      (a): a is Extract<EvidenceAtom, { kind: 'tool' }> =>
+        a.kind === 'tool' && (a.configSchema ?? []).includes(path),
+    );
+    if (!schema)
+      return `the merged change also edits CLEO config ${path}, and no tool:config-schema validated it`;
+    const differs = schema.configSchemaCommit
+      ? configSchemaCommitDiffers(schema, merge, root)
+      : schema.treeHash !== current
+        ? `tool:config-schema ran on tree ${schema.treeHash?.slice(0, 12) ?? 'unknown'}, but the tree is now ${current?.slice(0, 12) ?? 'unknown'}`
+        : null;
+    if (differs) return differs;
+  }
+  return null;
+}
+
+/**
+ * Why a commit-anchored `tool:config-schema` result does not speak for the
+ * merge (T13781): its config files differ between the commit it validated
+ * and the merge commit, or git cannot compare them. Null when identical.
+ */
+function configSchemaCommitDiffers(
+  atom: Extract<EvidenceAtom, { kind: 'tool' }>,
+  merge: string,
+  root: string,
+): string | null {
+  const at = atom.configSchemaCommit!;
+  try {
+    execFileSync('git', ['diff', '--quiet', at, merge, '--', ...(atom.configSchema ?? [])], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    return null;
+  } catch (err) {
+    return (err as { status?: number }).status === 1
+      ? `CLEO config validated at ${at.slice(0, 12)} differs at merge commit ${merge.slice(0, 12)}`
+      : `git could not compare the config validated at ${at.slice(0, 12)} with merge commit ${merge.slice(0, 12)}`;
+  }
 }
 
 /** `: a, b, …` naming the compared paths that differ, or '' when git cannot say (T13637). */
@@ -421,7 +797,10 @@ function differingPaths(root: string, tree: string, merge: string, paths: string
  */
 export function scopedRunStandsAfterRedCi(
   atoms: ReadonlyArray<EvidenceAtom>,
-  changeSet: Pick<TaskChangeSet, 'mergeCommitSha' | 'files' | 'executionRoot'> | null,
+  changeSet:
+    | (Pick<TaskChangeSet, 'mergeCommitSha' | 'files' | 'executionRoot'> &
+        Partial<Pick<TaskChangeSet, 'deletedFiles'>>)
+    | null,
   current: string | null,
   landed: (root: string, sha: string) => boolean,
   gate: 'testsPassed' | 'qaPassed' = 'testsPassed',
@@ -435,7 +814,10 @@ export function scopedRunStandsAfterRedCi(
     (a): a is Extract<EvidenceAtom, { kind: 'test-run' | 'qa-run' }> =>
       a.kind === (qa ? 'qa-run' : 'test-run'),
   );
-  if (runs.length === 0 || atoms.some((a) => a.kind === 'tool' && (qa || a.scope === 'affected')))
+  if (
+    runs.length === 0 ||
+    atoms.some((a) => a.kind === 'tool' && !a.configSchema && (qa || a.scope === 'affected'))
+  )
     return {
       ok: false,
       why: qa
@@ -447,11 +829,18 @@ export function scopedRunStandsAfterRedCi(
     const label = `${run.kind}:${run.path}`;
     if (!run.headSha || !run.treeHash)
       return { ok: false, why: `${label} records no HEAD and tree to judge` };
-    if (run.treeHash !== current)
-      return {
-        ok: false,
-        why: `${label} ran on tree ${run.treeHash.slice(0, 12)}, but the tree is now ${current?.slice(0, 12) ?? 'unknown'}`,
-      };
+    // T13784: a test-run stands while what moved since it ran leaves the
+    // change's own files and the tests it ran untouched; a qa-run needs the tree.
+    const unseen =
+      run.kind === 'test-run'
+        ? testRunUnseenChangeReason(run, run.treeHash, current, {
+            root,
+            changed: [...changeSet.files, ...(changeSet.deletedFiles ?? [])],
+          })
+        : run.treeHash !== current
+          ? `${label} ran on tree ${run.treeHash.slice(0, 12)}, but the tree is now ${current?.slice(0, 12) ?? 'unknown'}`
+          : null;
+    if (unseen) return { ok: false, why: unseen };
     try {
       execFileSync('git', ['merge-base', '--is-ancestor', merge, run.headSha], {
         cwd: root,
@@ -480,6 +869,8 @@ export function scopedRunStandsAfterRedCi(
     for (const r of receipts) {
       const cover = qaRunCoverage(r.check, r.roots, root, changeSet.files);
       if (!cover.ok) return { ok: false, why: cover.reason };
+      const configGap = mergedConfigGap(atoms, cover.configPaths ?? [], merge, root, current);
+      if (configGap) return { ok: false, why: configGap };
       bound.push({ check: r.check, roots: r.roots, ...cover });
     }
     const gap = qaRunUnionGapReason(bound);
@@ -488,6 +879,14 @@ export function scopedRunStandsAfterRedCi(
   const ran = [...new Set(runs.flatMap((r) => (r.kind === 'test-run' ? (r.testFiles ?? []) : [])))];
   const covered = testRunCoversChange(root, changeSet.files, ran);
   if (!covered.ok) return { ok: false, why: covered.reason };
+  const configGap = mergedConfigGap(atoms, covered.configPaths ?? [], merge, root, current);
+  if (configGap) return { ok: false, why: configGap };
+  // T13783: dependents left to a typecheck need one on the current tree.
+  const typecheckGap = typecheckCoverageGap(
+    atoms.filter((a) => a.kind !== 'qa-run' || a.treeHash === current),
+    covered.typecheckDirs ?? [],
+  );
+  if (typecheckGap) return { ok: false, why: typecheckGap };
   const unrun = changedTestFiles(root, changeSet.files).filter((f) => !ran.includes(f));
   if (unrun.length > 0)
     return {

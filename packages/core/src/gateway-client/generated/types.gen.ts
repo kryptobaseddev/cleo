@@ -7030,6 +7030,10 @@ export type MutateMemoryObserveData = {
          * text parameter
          */
         text: string;
+        /**
+         * Store to write: project (default) or global, the synced main brain (T13720)
+         */
+        scope?: string;
     };
     path?: never;
     query?: never;
@@ -7067,6 +7071,10 @@ export type MutateMemoryDecisionStoreData = {
          * rationale parameter
          */
         rationale: string;
+        /**
+         * Store to write: project (default) or global, the synced main brain (T13720)
+         */
+        scope?: string;
     };
     path?: never;
     query?: never;
@@ -15513,6 +15521,10 @@ export type MutateReleaseOpenData = {
          * Comma-separated task IDs forwarded as the plan scope for a task-scoped release
          */
         tasks?: string;
+        /**
+         * Branch to dispatch release-prepare on (release/plan-<version>: the plan + CHANGELOG commit on top of the default branch), so the bump PR carries the plan too
+         */
+        ref?: string;
     };
     path?: never;
     query?: never;

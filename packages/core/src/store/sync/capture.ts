@@ -57,7 +57,7 @@ import { classifyTable } from '../table-classification.js';
 import { readSyncFlags, setSyncFlag, syncSetTables } from './flags.js';
 import { mergeGroupsOf } from './merge/rules.js';
 import { ensureSyncSchema, hasTable, healSyncSchema } from './schema.js';
-import { canonicalizeStoreTimestamps } from './timestamps.js';
+import { canonicalizeStoreTimestamps, timestampColumns } from './timestamps.js';
 import {
   atomicDdl,
   CAPTURE_TRIGGER_PREFIX,
@@ -80,6 +80,8 @@ export interface CaptureTableDef {
   readonly secret: ReadonlySet<string>;
   /** Reference columns: target table and its local key column. */
   readonly refs: ReadonlyMap<string, { table: string; key: string }>;
+  /** Captured timestamp columns (§1.8): the merge reads them in their canonical wire form. */
+  readonly timestamps: ReadonlySet<string>;
   /** Rows never change: undo keeps only `rk` and `uid`. */
   readonly appendOnly: boolean;
   /**
@@ -92,6 +94,23 @@ export interface CaptureTableDef {
   readonly localRowid?: string;
   /** A TEXT local key: an applied insert sets it to the row's uid (T12915). */
   readonly localKeyIsUid?: boolean;
+  /**
+   * Every column kept out of {@link columns}: the `local-only` overrides and
+   * {@link localRowid}. A received op's values for them are dropped before
+   * planning (T13719), so an op from a build that still sent one applies.
+   */
+  readonly localOnly?: ReadonlySet<string>;
+  /**
+   * Nullable key columns whose NULL keeps a row local (T12914,
+   * `RowIdentitySpec.localWhenNull`): such a row has no uid and is never
+   * captured.
+   */
+  readonly localWhenNull?: readonly string[];
+  /**
+   * A later row of a shared natural key has no uid and is never captured
+   * (T13777, `RowIdentitySpec.localUnlessFirst`).
+   */
+  readonly uidRequired?: boolean;
 }
 
 /** One generated trigger. */
@@ -170,11 +189,15 @@ export function captureTableDef(
     identity,
     secret,
     refs,
+    timestamps: timestampColumns(scope, table),
     appendOnly: (spec.content?.length ?? 0) > 0,
+    localOnly,
     ...(localRowid ? { localRowid } : {}),
     ...(localRowid && spec.localKey === localRowid && !isIntegerColumn(info, localRowid)
       ? { localKeyIsUid: true }
       : {}),
+    ...(spec.localWhenNull ? { localWhenNull: spec.localWhenNull } : {}),
+    ...(spec.localUnlessFirst ? { uidRequired: true } : {}),
   };
 }
 
@@ -389,13 +412,22 @@ export function captureTriggers(def: CaptureTableDef): CaptureTrigger[] {
     `INSERT INTO _sync_capture (tbl, op, rk, uid, img, at_ms) VALUES (${lit(def.table)}, '${op}', ${rkExpr(def, row)}, ${uid}, ${img}, ${AT_MS_SQL});`;
 
   const out: CaptureTrigger[] = [];
+  // T12914: a row kept local by a NULL key column is never captured; T13777: nor
+  // one without a uid where the table requires it (a later row of a shared key).
+  // An insert reads its own row: the uid trigger filled it (or left it NULL on a clash).
+  const ownUid = `(SELECT x.${q(UID_COLUMN)} FROM ${t} x WHERE x.rowid = NEW.rowid)`;
+  const synced = (row: string): string =>
+    (def.localWhenNull ?? []).map((c) => ` AND ${row}.${q(c)} IS NOT NULL`).join('') +
+    (def.uidRequired
+      ? ` AND ${row === 'NEW' ? ownUid : `${row}.${q(UID_COLUMN)}`} IS NOT NULL`
+      : '');
 
   out.push({
     name: name('i'),
     table: def.table,
     refs,
     sql:
-      `CREATE TRIGGER ${q(name('i'))} AFTER INSERT ON ${t} WHEN ${CAPTURE_WHEN} BEGIN ` +
+      `CREATE TRIGGER ${q(name('i'))} AFTER INSERT ON ${t} WHEN ${CAPTURE_WHEN}${synced('NEW')} BEGIN ` +
       `${ins('I', 'NEW', liveUid, fullImage(def, 'NEW', true))} ` +
       `${undoInsert(def, 'I', 'NEW', liveUid, 'NULL', undoImage(def, 'NEW', true))} END`,
   });
@@ -426,7 +458,7 @@ export function captureTriggers(def: CaptureTableDef): CaptureTrigger[] {
       refs,
       sql:
         `CREATE TRIGGER ${q(name('u'))} AFTER UPDATE OF ${updatable.map(q).join(', ')} ON ${t} ` +
-        `WHEN (${changed}) AND ${CAPTURE_WHEN} BEGIN ` +
+        `WHEN (${changed}) AND ${CAPTURE_WHEN}${synced('OLD')}${synced('NEW')} BEGIN ` +
         `${ins('U', 'NEW', oldUid, img)} ` +
         `${undoInsert(def, 'U', 'NEW', oldUid, changedUndoImage(updatable, 'OLD'), changedUndoImage(updatable, 'NEW'))} END`,
     });
@@ -437,7 +469,7 @@ export function captureTriggers(def: CaptureTableDef): CaptureTrigger[] {
     table: def.table,
     refs,
     sql:
-      `CREATE TRIGGER ${q(name('d'))} AFTER DELETE ON ${t} WHEN ${CAPTURE_WHEN} BEGIN ` +
+      `CREATE TRIGGER ${q(name('d'))} AFTER DELETE ON ${t} WHEN ${CAPTURE_WHEN}${synced('OLD')} BEGIN ` +
       `${ins('D', 'OLD', oldUid, fullImage(def, 'OLD', false))} ` +
       `${undoInsert(def, 'D', 'OLD', oldUid, undoImage(def, 'OLD', false), 'NULL')} END`,
   });
@@ -876,6 +908,35 @@ export function syncCaptureOpenPass(
   canonicalizeStoreTimestamps(db, scope);
   const report = installCaptureTriggers(db, scope);
   return { capture: 'on', report, conn: installCaptureStamp(db) };
+}
+
+/**
+ * Bring a project store's lazily migrated tables current before a sync step
+ * reads or writes them (T13719). The brain lineage runs when the brain domain
+ * binds, not at the store open, so a joiner that never opened brain refused
+ * every brain op naming a newer column, and a genesis cut taken before brain
+ * opened snapshotted the old shape. Its DDL runs outside a migration bracket,
+ * so the capture triggers are then regenerated for the new columns (a no-op
+ * when they already match).
+ *
+ * @param db - The store, outside any transaction.
+ * @param scope - Its scope; only `project` has lazily migrated tables.
+ *
+ * @example
+ * ```ts
+ * await establishLazySchemas(db, 'project');
+ * applyStagedTxns(db, opts);
+ * ```
+ */
+export async function establishLazySchemas(db: DatabaseSync, scope: TableScope): Promise<void> {
+  const dbPath = db.location();
+  if (scope !== 'project' || dbPath === null) return;
+  // Lazy: memory-sqlite imports the store open, which imports this module.
+  const { establishBrainSchema } = await import('../memory-sqlite.js');
+  establishBrainSchema(db, dbPath);
+  if (readSyncFlags(db)['sync.capture'] && hasTable(db, '_sync_capture')) {
+    installCaptureTriggers(db, scope);
+  }
 }
 
 /**

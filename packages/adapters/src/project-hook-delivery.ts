@@ -2,7 +2,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { lstat, realpath, unlink } from 'node:fs/promises';
+import { lstat, mkdir, realpath, rmdir, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
@@ -157,6 +157,7 @@ function configEdits(
   config: HookConfigObject,
   prior: ProjectHookDeliveryReceipt | undefined,
   desired: ProjectHookDeliveryReceipt['entries'],
+  created: ReadonlySet<string>,
 ): HookConfigEdit[] {
   if (config.hooks !== undefined && !object(config.hooks))
     throw new Error('HOOK_CONFIG_HOOKS_SHAPE');
@@ -181,6 +182,27 @@ function configEdits(
         retained.add(event + ':' + cmd);
       else edits.push({ path: ['hooks', event, index] });
     }
+  }
+  // Drop only containers activation created and these removals empty (T13743).
+  const emptied = Object.entries(hooks)
+    .filter(
+      ([event, entries]) =>
+        created.has('hooks/' + event) &&
+        Array.isArray(entries) &&
+        edits.filter((change) => change.path[1] === event).length === entries.length &&
+        !desired.some((next) => next.event === event),
+    )
+    .map(([event]) => event);
+  if (emptied.length > 0) {
+    const kept = edits.filter((change) => !emptied.includes(String(change.path[1])));
+    edits.length = 0;
+    if (
+      created.has('hooks') &&
+      emptied.length === Object.keys(hooks).length &&
+      desired.length === 0
+    )
+      edits.push({ path: ['hooks'] });
+    else edits.push(...kept, ...emptied.map((event) => ({ path: ['hooks', event] })));
   }
   for (const next of desired) {
     const entries = hooks[next.event];
@@ -229,6 +251,41 @@ function pluginSource(events: string[]): string {
     '};',
     '',
   ].join('\n');
+}
+
+/** Topmost missing ancestor of a config about to be written, else the receipt's record. */
+function createdDirFor(
+  target: string,
+  prior: ProjectHookDeliveryReceipt | undefined,
+): string | undefined {
+  let created = prior?.createdDir;
+  for (let dir = dirname(target); !existsSync(dir); dir = dirname(dir)) created = dir;
+  return created;
+}
+
+/** Remove empty directories activation created, strictly inside the checkout; rmdir keeps foreign files. */
+async function removeCreatedDirs(
+  root: string,
+  target: string,
+  created: string | undefined,
+): Promise<void> {
+  const inside = created ? relative(root, created) : '';
+  if (
+    !created ||
+    !inside ||
+    inside.startsWith('..') ||
+    isAbsolute(inside) ||
+    relative(created, target).startsWith('..') ||
+    existsSync(target)
+  )
+    return;
+  for (let dir = dirname(target); dir.length >= created.length; dir = dirname(dir)) {
+    try {
+      await rmdir(dir);
+    } catch {
+      return;
+    }
+  }
 }
 
 async function deliverProvider(
@@ -303,6 +360,11 @@ async function deliverProvider(
     if (!valid) throw new Error('HOOK_RECEIPT_OWNERSHIP_INVALID');
     result.provenance = 'cleo-receipt';
   }
+  // Disable undoes only what an activation receipt proves; it never creates files (T13743).
+  if (options.rollback && !prior) {
+    result.state = 'disabled';
+    return result;
+  }
   if (options.events.length === 0 && !prior && !options.rollback) {
     result.state = 'unsupported';
     result.diagnostics.push('HOOK_NO_AGENT_BINDINGS');
@@ -360,11 +422,16 @@ async function deliverProvider(
           if (current !== existing) throw new Error('HOOK_CONFIG_CONCURRENT_EDIT');
           await unlink(target);
         });
+      if (!options.dryRun) {
+        await removeCreatedDirs(options.projectRoot, target, prior?.createdDir);
+        await unlink(receiptPath);
+      }
       result.state = 'disabled';
       return result;
     }
     result.state = existing === body ? 'current' : 'planned';
     if (!options.dryRun && existing !== body) {
+      const createdDir = createdDirFor(target, prior);
       if (existing === undefined)
         excludeHookFileFromGit(
           options.projectRoot,
@@ -388,6 +455,7 @@ async function deliverProvider(
             provider,
             configPath: target,
             entries: [{ event: 'plugin', command: 'cleo hook run', hash: hash(body) }],
+            createdDir,
             recordedAt: new Date().toISOString(),
           }) + '\n',
       });
@@ -398,9 +466,28 @@ async function deliverProvider(
   }
   const config = await readManagedJsonConfigFile(target);
   result.entries = inspectEntries(config, prior);
-  const edits = configEdits(config, prior, desired);
+  const created = new Set(prior?.createdContainers ?? []);
+  const edits = configEdits(config, prior, desired, created);
   result.state = edits.length ? 'planned' : 'current';
+  if (!options.dryRun && options.rollback) {
+    if (existsSync(target)) {
+      await editJsonConfigFile(target, (current) => configEdits(current, prior, desired, created));
+      if (prior?.createdConfig)
+        await withFileLock(target, async () => {
+          await localTarget(options.projectRoot, configPath);
+          if (Object.keys(await readManagedJsonConfigFile(target)).length === 0)
+            await unlink(target);
+        });
+    }
+    await removeCreatedDirs(options.projectRoot, target, prior?.createdDir);
+    await unlink(receiptPath);
+    result.state = 'disabled';
+    result.entries = inspectEntries(await readManagedJsonConfigFile(target), undefined);
+    return result;
+  }
   if (!options.dryRun) {
+    const createdConfig = existsSync(target) ? (prior?.createdConfig ?? false) : true;
+    const createdDir = createdDirFor(target, prior);
     if (!existsSync(target))
       excludeHookFileFromGit(
         options.projectRoot,
@@ -408,7 +495,17 @@ async function deliverProvider(
         undefined,
         options.services.gitEnvironment,
       );
-    await editJsonConfigFile(target, (current) => configEdits(current, prior, desired));
+    await editJsonConfigFile(target, (current) => {
+      const changes = configEdits(current, prior, desired, created);
+      if (current.hooks === undefined && changes.some((change) => change.value !== undefined))
+        created.add('hooks');
+      for (const change of changes) {
+        const key = change.path.slice(0, 2).join('/');
+        if (change.path.length === 2 && change.value !== undefined) created.add(key);
+        else if (change.path.length <= 2 && change.value === undefined) created.delete(key);
+      }
+      return changes;
+    });
     await writeFileAtomic({
       path: receiptPath,
       content:
@@ -417,6 +514,9 @@ async function deliverProvider(
           provider,
           configPath: target,
           entries: desired,
+          createdConfig,
+          createdDir,
+          createdContainers: [...created],
           recordedAt: new Date().toISOString(),
         }) + '\n',
     });
@@ -480,6 +580,128 @@ async function validateStateDirectory(options: ProjectHookDeliveryOptions): Prom
     throw new Error('HOOK_STATE_DIRECTORY_INVALID');
 }
 
+/**
+ * Providers that read a linked worktree's project hooks from the root checkout. Codex replaces a
+ * worktree layer's hooks with the matching root-checkout `.codex` folder, and discovers that layer
+ * only when the worktree has its own `.codex` directory (codex-rs `merge_root_checkout_project_hooks`).
+ */
+const ROOT_CHECKOUT_HOOK_PROVIDERS = new Set(['codex']);
+
+/** Root-checkout delivery options when `projectRoot` is a linked worktree, mirroring Codex's root check. */
+async function rootCheckoutOptions(
+  options: ProjectHookDeliveryOptions,
+): Promise<ProjectHookDeliveryOptions | undefined> {
+  const git = (cwd: string, ...args: string[]): string | undefined => {
+    try {
+      return execFileSync('git', ['-C', cwd, 'rev-parse', ...args], {
+        encoding: 'utf8',
+        timeout: 2000,
+        maxBuffer: 16384,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: options.services.gitEnvironment,
+      }).trim();
+    } catch {
+      return undefined;
+    }
+  };
+  const common = git(options.projectRoot, '--path-format=absolute', '--git-common-dir');
+  const gitDir = git(options.projectRoot, '--path-format=absolute', '--git-dir');
+  if (!common || !gitDir || (await realpath(common)) === (await realpath(gitDir))) return undefined;
+  // Like Codex, only a root whose own .git resolves to the shared common directory counts.
+  const rootGitDir = git(dirname(common), '--path-format=absolute', '--git-dir');
+  const root = git(dirname(common), '--show-toplevel');
+  const stateDir = git(
+    dirname(common),
+    '--path-format=absolute',
+    '--git-path',
+    'cleo-project-hooks',
+  );
+  if (
+    !rootGitDir ||
+    !root ||
+    !stateDir ||
+    (await realpath(rootGitDir)) !== (await realpath(common))
+  )
+    return undefined;
+  return { ...options, projectRoot: root, stateDir: resolve(root, stateDir) };
+}
+
+/** Run one provider delivery under its receipt lock (dry runs write no lock file). */
+function deliverLocked(
+  options: ProjectHookDeliveryOptions,
+  provider: string,
+): Promise<ProjectHookDeliveryResult> {
+  return options.dryRun
+    ? deliverProvider(options, provider)
+    : withFileLock(join(options.stateDir, 'provider-' + provider + '.json'), () =>
+        deliverProvider(options, provider),
+      );
+}
+
+/** Deliver into the root checkout the provider reads, keeping the worktree discoverable (T13772). */
+async function deliverFromLinkedWorktree(
+  worktree: ProjectHookDeliveryOptions,
+  root: ProjectHookDeliveryOptions,
+  provider: string,
+): Promise<ProjectHookDeliveryResult> {
+  const configPath = GENERATED_PROVIDER_HOOK_PROFILES[provider]?.projectDelivery?.configPath;
+  if (!configPath) return deliverLocked(worktree, provider);
+  // Earlier releases wrote worktree-local entries the provider never reads; undo them by receipt.
+  if (!worktree.dryRun && existsSync(join(worktree.stateDir, 'provider-' + provider + '.json')))
+    await deliverLocked({ ...worktree, rollback: true }, provider);
+  const folder = await localTarget(worktree.projectRoot, dirname(configPath));
+  if (worktree.rollback) {
+    // The root entry also serves the root checkout and sibling worktrees, so it stays; this
+    // worktree's disabled activation already makes it a no-op here. rmdir keeps foreign files.
+    if (!worktree.dryRun) await rmdir(folder).catch(() => undefined);
+    return {
+      provider,
+      state: 'disabled',
+      capability: 'unverified',
+      nativeTrust: 'unverified',
+      provenance: 'unknown',
+      diagnostics: ['HOOK_ROOT_CHECKOUT_ENTRY_RETAINED'],
+    };
+  }
+  // The root entry serves the root checkout and every sibling, so a worktree only grows it;
+  // shrinking stays with a root sync or root disable. Extra events are inert in a checkout
+  // whose own activation does not bind them.
+  if (worktree.events.length === 0)
+    return {
+      provider,
+      state: 'unsupported',
+      capability: 'unverified',
+      nativeTrust: 'unverified',
+      provenance: 'unknown',
+      diagnostics: ['HOOK_NO_AGENT_BINDINGS', 'HOOK_ROOT_CHECKOUT_ENTRY_RETAINED'],
+    };
+  const receiptPath = join(root.stateDir, 'provider-' + provider + '.json');
+  const deliver = async (): Promise<ProjectHookDeliveryResult> => {
+    const prior = await receiptAt(receiptPath, root.services);
+    const delivered = (prior?.entries ?? []).flatMap(
+      (item) => /--event ([A-Za-z][A-Za-z0-9]*)/.exec(item.command)?.[1] ?? [],
+    );
+    return deliverProvider(
+      {
+        ...root,
+        events: [...new Set([...delivered, ...worktree.events])],
+        enabled: worktree.enabled,
+        dryRun: worktree.dryRun,
+      },
+      provider,
+    );
+  };
+  const result = worktree.dryRun ? await deliver() : await withFileLock(receiptPath, deliver);
+  result.diagnostics.push('HOOK_ROOT_CHECKOUT_DELIVERY');
+  if (
+    !worktree.dryRun &&
+    (result.state === 'installed' || result.state === 'current') &&
+    !existsSync(folder)
+  )
+    await mkdir(folder);
+  return result;
+}
+
 /** Inspect or sync only project-local entries; no provider trust settings are written. */
 export async function syncProjectHookProviders(
   options: ProjectHookDeliveryOptions,
@@ -506,12 +728,14 @@ export async function syncProjectHookProviders(
       )
         throw new Error('HOOK_PROVIDER_INVALID');
       await validateStateDirectory(options);
+      const root = ROOT_CHECKOUT_HOOK_PROVIDERS.has(provider)
+        ? await rootCheckoutOptions(options)
+        : undefined;
+      if (root) await validateStateDirectory(root);
       outcomes.push(
-        options.dryRun
-          ? await deliverProvider(options, provider)
-          : await withFileLock(join(options.stateDir, 'provider-' + provider + '.json'), () =>
-              deliverProvider(options, provider),
-            ),
+        root
+          ? await deliverFromLinkedWorktree(options, root, provider)
+          : await deliverLocked(options, provider),
       );
     } catch (error) {
       outcomes.push({
