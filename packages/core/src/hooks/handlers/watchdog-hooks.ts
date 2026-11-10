@@ -15,8 +15,10 @@
  * is swallowed so the timer continues. Any error in the start/stop handlers is
  * also swallowed so it never blocks session operations.
  *
- * Gated behind `brain.autoCapture` config — the watchdog does NOT start unless
- * auto-capture is enabled.
+ * The heartbeat patrol is gated behind `brain.autoCapture` config — it does NOT
+ * start unless auto-capture is enabled. The worker progress patrol
+ * (`orchestrate/progress-watchdog.ts`, T14362) is not: it starts on every
+ * SessionStart and never touches brain.db.
  *
  * Auto-registers on module load.
  *
@@ -35,8 +37,43 @@ import { isAutoCaptureEnabled, isMissingBrainSchemaError } from './handler-helpe
 /** One active timer per project root (resolved path). */
 const activeWatchdogs = new Map<string, ReturnType<typeof setInterval>>();
 
+/** One progress-patrol timer per project root, independent of auto-capture. */
+const activeProgressWatchdogs = new Map<string, ReturnType<typeof setInterval>>();
+
 /** Interval between watchdog ticks in milliseconds. */
 const WATCHDOG_INTERVAL_MS = 60_000;
+
+/**
+ * Whether the worker progress patrol is armed for a project root.
+ *
+ * @param projectRoot - Absolute path to the project root directory.
+ * @returns True while a progress timer runs for that root.
+ */
+export function isProgressWatchdogActive(projectRoot: string): boolean {
+  return activeProgressWatchdogs.has(projectRoot);
+}
+
+/**
+ * Arm the worker progress patrol for a project root (idempotent). It runs
+ * whatever `brain.autoCapture` says (T14362).
+ *
+ * @param projectRoot - Absolute path to the project root directory.
+ */
+async function startProgressWatchdog(projectRoot: string): Promise<void> {
+  if (activeProgressWatchdogs.has(projectRoot)) return;
+  const { createProgressWatchdog, listWorkerProgress, sendStuckViaAgentMbx } = await import(
+    '../../orchestrate/progress-watchdog.js'
+  );
+  const watchdog = createProgressWatchdog({
+    listWorkers: () => listWorkerProgress(projectRoot),
+    sendStuck: sendStuckViaAgentMbx,
+  });
+  const timer = setInterval(() => {
+    watchdog.tick().catch((err: Error) => console.warn('[watchdog] Progress tick failed:', err));
+  }, WATCHDOG_INTERVAL_MS);
+  timer.unref();
+  activeProgressWatchdogs.set(projectRoot, timer);
+}
 
 // ---------------------------------------------------------------------------
 // Watchdog tick
@@ -120,8 +157,8 @@ async function runWatchdogTick(projectRoot: string): Promise<void> {
  * Idempotent: if a watchdog is already running for this root (e.g. a second
  * session in the same process), the existing timer is reused.
  *
- * Gated behind `brain.autoCapture` — watchdog does not start unless auto-capture
- * is enabled. This aligns with all other brain-capture hooks.
+ * The heartbeat patrol is gated behind `brain.autoCapture`, like all other
+ * brain-capture hooks; the progress patrol starts regardless (T14362).
  *
  * @param projectRoot - Absolute path to the project root directory.
  * @param _payload - SessionStart payload (unused).
@@ -130,6 +167,11 @@ export async function handleWatchdogStart(
   projectRoot: string,
   _payload: SessionStartPayload,
 ): Promise<void> {
+  try {
+    await startProgressWatchdog(projectRoot);
+  } catch {
+    // Never block session start on watchdog errors
+  }
   try {
     if (!(await isAutoCaptureEnabled(projectRoot))) return;
 
@@ -164,10 +206,12 @@ export async function handleWatchdogStop(
   _payload: SessionEndPayload,
 ): Promise<void> {
   try {
-    const timer = activeWatchdogs.get(projectRoot);
-    if (timer) {
-      clearInterval(timer);
-      activeWatchdogs.delete(projectRoot);
+    for (const timers of [activeWatchdogs, activeProgressWatchdogs]) {
+      const timer = timers.get(projectRoot);
+      if (timer) {
+        clearInterval(timer);
+        timers.delete(projectRoot);
+      }
     }
   } catch {
     // Never block session end on watchdog errors
