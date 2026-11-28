@@ -2574,7 +2574,9 @@ async function createOwnedSqliteDataAccessor(
     async countSubtreeCompletion(
       rootIds: readonly string[],
     ): Promise<Map<string, { total: number; finished: number }>> {
-      const counts = new Map(rootIds.map((id) => [id, { total: 0, finished: 0 }] as const));
+      const counts = new Map<string, { total: number; finished: number }>(
+        rootIds.map((id) => [id, { total: 0, finished: 0 }]),
+      );
       if (rootIds.length === 0) return counts;
       const nativeDb = await requireNativeDb();
       const placeholders = rootIds.map(() => '?').join(', ');
