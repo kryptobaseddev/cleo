@@ -11,7 +11,7 @@
 
 import { type SpawnSyncOptionsWithStringEncoding, spawnSync } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { DisposeWorktreeOptions } from '@cleocode/contracts';
 import { computeProjectHash } from '@cleocode/paths';
 import {
@@ -52,16 +52,62 @@ function canonical(path: string): string {
   }
 }
 
+/** Whether canonical `path` is canonical `root` or inside it (separator-aware). */
+function within(root: string, path: string): boolean {
+  const part = relative(root, path);
+  return part === '' || (part !== '..' && !part.startsWith(`..${sep}`) && !isAbsolute(part));
+}
+
 /** Whether a path is this worktree or a directory inside it. */
 function inside(root: string, path: string): boolean {
-  const part = relative(canonical(root), canonical(path));
-  return part === '' || (part !== '..' && !part.startsWith(`..${sep}`) && !isAbsolute(part));
+  return within(canonical(root), canonical(path));
+}
+
+/**
+ * Retain every lsof warning except a complete mount warning proven to concern
+ * another device mounted outside every probed path (e.g. an unreachable Time
+ * Machine smbfs mount). A mount at or inside a probed path is kept: lsof could
+ * not inspect it, so the listing of that tree is incomplete. Shared with
+ * repair-store's handle probe; it lives here so the worktree probe adds no
+ * module to the CLI startup graph (T14677).
+ * @param stderr - lsof stderr.
+ * @param paths - Probed paths; a warning for any of their devices is kept.
+ * @param diagnostics - Receives one line per dropped unrelated warning.
+ * @returns The warnings that still make the probe incomplete, trimmed.
+ */
+export function macProbeWarnings(
+  stderr: string,
+  paths: readonly string[],
+  diagnostics: string[],
+): string {
+  // Darwin dev_t is 32 bits; lsof renders mount-table devices as unsigned hexadecimal.
+  const devices = new Set(
+    paths.map((path) => BigInt.asUintN(32, statSync(path, { bigint: true }).dev)),
+  );
+  const roots = paths.map(canonical);
+  // Resolve the mount's parent, never the unreachable mount point itself.
+  const nested = (mount: string): boolean => {
+    const point = resolve(canonical(dirname(mount)), basename(mount));
+    return roots.some((root) => within(root, point));
+  };
+  return stderr
+    .replace(
+      /^lsof: WARNING: can't (?:l?stat)\(\) \S+ file system (.+)\r?\n[ \t]+Output information may be incomplete\.\r?\n[ \t]+assuming "dev=(?:0x)?([0-9a-fA-F]+)" from mount table(?:\r?\n|$)/gm,
+      (warning: string, mount: string, device: string) => {
+        if (devices.has(BigInt(`0x${device}`)) || nested(mount)) return warning;
+        const message = `Unrelated filesystem warning (device 0x${device}): ${warning.trim()}`;
+        if (!diagnostics.includes(message)) diagnostics.push(message);
+        return '';
+      },
+    )
+    .trim();
 }
 
 /**
  * Prove no process has a cwd or open file in a worktree. A missing tool,
- * restricted listing, warning, timeout or failed probe keeps the worktree.
- * lsof's documented empty-match exit is 1 with empty stdout and stderr.
+ * restricted listing, warning, timeout or failed probe keeps the worktree,
+ * except a complete mount warning about another device (T14677), which is
+ * dropped. lsof's documented empty-match exit is 1 with empty stdout.
  * @param worktreePath - Directory whose complete tree is checked.
  * @returns The reason to keep it, or null for a successful empty listing.
  */
@@ -87,13 +133,22 @@ export function worktreeProcessUse(worktreePath: string): string | null {
     ['-nP', '+w', '-Fpn', '-x', 'f', '+D', canonical(worktreePath)],
     options,
   );
-  if (
-    result.error ||
-    result.signal ||
-    result.stderr.trim() !== '' ||
-    (result.status !== 0 && result.status !== 1)
-  ) {
-    return 'process usage probe unavailable or incomplete';
+  if (result.error || result.signal || (result.status !== 0 && result.status !== 1)) {
+    const cause =
+      result.error?.message ??
+      (result.signal ? `killed by ${result.signal}` : `exit ${result.status}`);
+    return `process usage probe unavailable: lsof failed (${cause})`;
+  }
+  // A mount warning for another device (an unreachable backup mount) says
+  // nothing about this tree; any other stderr leaves the listing incomplete.
+  let warnings: string;
+  try {
+    warnings = macProbeWarnings(result.stderr, [canonical(worktreePath)], []);
+  } catch {
+    warnings = result.stderr.trim();
+  }
+  if (warnings !== '') {
+    return `process usage probe incomplete: lsof warned (${warnings.split('\n')[0]?.trim()})`;
   }
   if (result.stdout.trim() !== '') return 'a process has its cwd or an open file in the worktree';
   return result.status === 1 ? null : 'process usage probe returned an inconclusive empty success';

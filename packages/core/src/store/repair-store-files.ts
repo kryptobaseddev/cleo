@@ -22,6 +22,7 @@ import { setTimeout } from 'node:timers/promises';
 import type { StoreRepairFile } from '@cleocode/contracts/db-recovery.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
+import { macProbeWarnings } from '../worktree/in-use-probe.js';
 import { isLocked } from './lock.js';
 import {
   copyRepairOriginals,
@@ -208,25 +209,6 @@ async function checkRepairLeases(target: string, diagnostics: string[]): Promise
       held.map((h) => h.holderPid),
       `Store has live CLEO writer leases: ${held.map((h) => `pid ${h.holderPid} (${h.lane})`).join(', ')}`,
     );
-}
-
-/** Retain every warning except a complete mount warning proven to concern another device. */
-function macProbeWarnings(stderr: string, paths: readonly string[], diagnostics: string[]): string {
-  // Darwin dev_t is 32 bits; lsof renders mount-table devices as unsigned hexadecimal.
-  const devices = new Set(
-    paths.map((path) => BigInt.asUintN(32, statSync(path, { bigint: true }).dev)),
-  );
-  return stderr
-    .replace(
-      /^lsof: WARNING: can't (?:l?stat)\(\) \S+ file system (.+)\r?\n[ \t]+Output information may be incomplete\.\r?\n[ \t]+assuming "dev=(?:0x)?([0-9a-fA-F]+)" from mount table(?:\r?\n|$)/gm,
-      (warning: string, _mount: string, device: string) => {
-        if (devices.has(BigInt(`0x${device}`))) return warning;
-        const message = `Unrelated filesystem warning (device 0x${device}): ${warning.trim()}`;
-        if (!diagnostics.includes(message)) diagnostics.push(message);
-        return '';
-      },
-    )
-    .trim();
 }
 
 /** Check kernel locks and idle handles without opening any store file with SQLite. */

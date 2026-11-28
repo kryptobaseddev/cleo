@@ -239,6 +239,70 @@ describe('reaper inactivity proof', () => {
     expect(worktreeProcessUse(path)).toContain('unavailable');
   });
 
+  describe('lsof stderr (T14677)', () => {
+    const mountWarning = (dev: string, mount = '/Volumes/.timemachine/host/TimeMachine'): string =>
+      `lsof: WARNING: can't stat() smbfs file system ${mount}
+      Output information may be incomplete.
+      assuming "dev=${dev}" from mount table
+`;
+    const otherDevice = (): string =>
+      (BigInt.asUintN(32, statSync(path, { bigint: true }).dev) + 1n).toString(16);
+    const sameDevice = (): string =>
+      BigInt.asUintN(32, statSync(path, { bigint: true }).dev).toString(16);
+    /** Fake `lsof -h` (root skips it) then the listing. */
+    function lsof(status: number, stdout: string, stderr: string): void {
+      const run = (out: string, err: string, code: number) =>
+        ({
+          pid: 1,
+          output: [null, out, err],
+          stdout: out,
+          stderr: err,
+          status: code,
+          signal: null,
+        }) as ReturnType<typeof spawnSync>;
+      if (process.getuid?.() !== 0) {
+        vi.mocked(spawnSync).mockReturnValueOnce(run('Anyone can list all files', '', 0));
+      }
+      vi.mocked(spawnSync).mockReturnValueOnce(run(stdout, stderr, status));
+    }
+
+    it('reads an unrelated mount warning with no matching process as idle', () => {
+      lsof(1, '', mountWarning(otherDevice()));
+      expect(worktreeProcessUse(path)).toBeNull();
+    });
+
+    it('reads an unrelated mount warning with a matching process as in use', () => {
+      lsof(0, `p4242\nn${path}/open.txt\n`, mountWarning(otherDevice()));
+      expect(worktreeProcessUse(path)).toContain('a process has its cwd or an open file');
+    });
+
+    it('keeps the worktree and names the warning when it concerns the worktree device', () => {
+      lsof(1, '', mountWarning(sameDevice()));
+      expect(worktreeProcessUse(path)).toMatch(
+        /incomplete: lsof warned \(lsof: WARNING: can't stat/,
+      );
+    });
+
+    it('fails closed on a warning about another device mounted inside the worktree', () => {
+      lsof(1, '', mountWarning(otherDevice(), join(path, 'nested', 'vol')));
+      expect(worktreeProcessUse(path)).toMatch(/incomplete: lsof warned/);
+      lsof(1, '', mountWarning(otherDevice(), path));
+      expect(worktreeProcessUse(path)).toMatch(/incomplete: lsof warned/);
+    });
+
+    it('drops a warning about a sibling mount that only shares the path prefix', () => {
+      lsof(1, '', mountWarning(otherDevice(), `${path}-other/vol`));
+      expect(worktreeProcessUse(path)).toBeNull();
+    });
+
+    it('keeps the worktree and names unknown stderr or a failed exit', () => {
+      lsof(1, '', 'lsof: status error on /x: Permission denied\n');
+      expect(worktreeProcessUse(path)).toContain('lsof warned (lsof: status error');
+      lsof(2, '', '');
+      expect(worktreeProcessUse(path)).toContain('lsof failed (exit 2)');
+    });
+  });
+
   it('leaves expired lease records untouched during a read-only proof', async () => {
     writeAgentLease({
       id: 'expired',
