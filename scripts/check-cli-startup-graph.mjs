@@ -501,8 +501,8 @@ export const PROBES = Object.freeze([
     // peaked at ~1 GB RSS (macOS, 2026.11.19; an empty store peaks at ~215 MB);
     // a 2.2 GB store exhausted the 1.5 GB heap. Reads are now narrowed in SQL
     // and paged on the id, so no step touches every debrief: 830 modules on
-    // ubuntu-latest (the first CI reading, before the id-only paging, was
-    // 340 MB, the debriefs' mmapped pages).
+    // ubuntu-latest. The store is settled first (see seedEndedSessions): the
+    // one-time row-identity fill of the seeded rows read as 340-348 MB.
     name: 'session-start-large-store',
     args: [
       'session',
@@ -707,10 +707,15 @@ function initSandboxProject(sandbox, name = 'project') {
  * (T14453). Writes the throwaway store directly: the CLI has no bulk path, and
  * starting and ending 2,000 sessions through it would take minutes.
  *
+ * The seeded rows lack row identity, so the next open fills `uid` on every row,
+ * rewriting all of them once (~350 MB RSS on CI). A real store was filled long
+ * ago, so one CLI open settles that before the probe measures session start.
+ *
+ * @param {string} sandbox
  * @param {string} project - Sandbox project directory (already initialised).
  * @param {{ sessions: number, debriefKb: number }} seed
  */
-function seedEndedSessions(project, seed) {
+function seedEndedSessions(sandbox, project, seed) {
   const db = new DatabaseSync(join(project, '.cleo', 'cleo.db')); // db-open-allowed: throwaway sandbox store seeded by gate 39
   try {
     const insert = db.prepare(
@@ -727,6 +732,15 @@ function seedEndedSessions(project, seed) {
     db.exec('COMMIT');
   } finally {
     db.close();
+  }
+  const settle = spawnSync(process.execPath, [CLI_ENTRY, 'current'], {
+    cwd: project,
+    encoding: 'utf8',
+    timeout: 120_000,
+    env: sandboxEnv(join(sandbox, 'home'), join(sandbox, 'seed-settle.trace.json')),
+  });
+  if (settle.error || settle.status === null) {
+    throw new Error(`settling the seeded store failed: ${settle.error ?? settle.signal}`);
   }
 }
 
@@ -949,7 +963,7 @@ function main() {
       let probeProject = project;
       if (probe.seedEndedSessions) {
         probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
-        seedEndedSessions(probeProject, probe.seedEndedSessions);
+        seedEndedSessions(sandbox, probeProject, probe.seedEndedSessions);
       }
       const result = runProbe(probe, {
         sandbox,
