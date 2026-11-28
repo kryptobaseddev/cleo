@@ -436,21 +436,30 @@ export async function findNewestEndedSession<T>(
   match: (session: Session) => T | null,
 ): Promise<T | null> {
   const seen = new Set<string>();
-  for (let offset = 0; ; offset += ENDED_SESSION_PAGE_SIZE) {
+  let before: { endedAt: string; id: string } | undefined;
+  for (;;) {
     const page = await accessor.loadSessions({
       ...filter,
       status: 'ended',
-      newestEnded: { limit: ENDED_SESSION_PAGE_SIZE, offset },
+      newestEnded: { limit: ENDED_SESSION_PAGE_SIZE, ...(before ? { before } : {}) },
     });
     const ordered = page
       .filter((s) => s.status === 'ended' && s.endedAt && !seen.has(s.id))
-      .sort((a, b) => new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime());
+      .sort(
+        (a, b) =>
+          new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime() ||
+          (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+      );
     for (const session of ordered) {
       seen.add(session.id);
       const result = match(session);
       if (result !== null) return result;
     }
-    if (page.length < ENDED_SESSION_PAGE_SIZE || ordered.length === 0) return null;
+    // Keyset cursor: the page's last row in the store's (endedAt, id) order.
+    const last = page.at(-1);
+    if (page.length < ENDED_SESSION_PAGE_SIZE || ordered.length === 0 || !last?.endedAt)
+      return null;
+    before = { endedAt: last.endedAt, id: last.id };
   }
 }
 

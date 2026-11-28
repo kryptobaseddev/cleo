@@ -676,15 +676,20 @@ export interface SessionLoadFilter {
   id?: string;
   /** Only sessions in this lifecycle status. */
   status?: SessionStatus;
-  /** Only sessions whose `scope.type` equals this value. */
+  /**
+   * Only sessions whose `scope.type` equals this value. A row whose scope JSON
+   * does not parse counts as global, as the row converter reads it.
+   */
   scopeType?: string;
   /** Only sessions carrying handoff or debrief JSON. */
   withHandoff?: boolean;
   /**
-   * Order by `endedAt`, newest first, skipping rows without one, and return at
-   * most `limit` rows after `offset`. Use it to page instead of reading the table; the store pages on the id first, so it never reads every row's debrief.
+   * Order by `endedAt` then `id`, newest first, skipping rows without an
+   * `endedAt`, and return at most `limit` rows strictly after the `before`
+   * cursor (the last row of the previous page). Keyset paging: equal `endedAt`
+   * values and rows removed between pages never make a page skip a row.
    */
-  newestEnded?: { limit: number; offset?: number };
+  newestEnded?: { limit: number; before?: { endedAt: string; id: string } };
 }
 
 // Re-export AcRow at the module level for both transaction + outer accessor use.

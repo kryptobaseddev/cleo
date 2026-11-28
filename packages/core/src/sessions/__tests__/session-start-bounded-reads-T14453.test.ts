@@ -13,6 +13,10 @@
  *  2. The chain link still names the newest ended same-scope session.
  *  3. `getLastHandoff` pages past ended sessions without a handoff to an older
  *     one that has it.
+ *  4. A row whose scope JSON is malformed reads as global, as `rowToSession`
+ *     reads it, instead of failing the scope filter for every row.
+ *  5. Keyset paging finds every row when many sessions share one `endedAt`
+ *     (the bulk end writes equal values).
  *
  * @task T14453
  */
@@ -62,6 +66,7 @@ vi.mock('../../store/data-accessor.js', async (importOriginal) => {
 
 import { sessionStart } from '../../session/engine-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
+import { getNativeTasksDb } from '../../store/sqlite.js';
 import { getLastHandoff } from '../handoff.js';
 
 /** More than one page of ended sessions (the page size is 50). */
@@ -70,8 +75,8 @@ const ENDED_SESSIONS = 120;
 let tempDir: string;
 
 /** An ended global session; newer `index` ends later. Its debrief may omit the handoff. */
-function endedSession(index: number, withHandoff: boolean): Session {
-  const endedAt = new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString();
+function endedSession(index: number, withHandoff: boolean, endedAtOverride?: string): Session {
+  const endedAt = endedAtOverride ?? new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString();
   return {
     id: `ses_seed_${String(index).padStart(4, '0')}`,
     name: `seed-${index}`,
@@ -159,6 +164,42 @@ describe('session start reads sessions in bounded slices (T14453)', () => {
     const found = await getLastHandoff(tempDir, { type: 'global' });
     expect(found?.sessionId).toBe('ses_seed_0000');
     expect(found?.handoff).toEqual({ note: 'handoff-0' });
+    expect(loadCalls.length).toBe(3);
+    for (const call of loadCalls) expect(call.rows).toBeLessThanOrEqual(50);
+  });
+
+  it('reads a session with malformed scope JSON as global instead of failing (T14453)', async () => {
+    const accessor = await getTaskAccessor(tempDir);
+    for (let i = 0; i < 3; i++) await accessor.upsertSingleSession(endedSession(i, true));
+    // The newest ended session carries scope JSON that does not parse.
+    getNativeTasksDb(tempDir)!
+      .prepare("UPDATE tasks_sessions SET scope_json = '{bad' WHERE id = ?")
+      .run('ses_seed_0002');
+
+    const found = await getLastHandoff(tempDir, { type: 'global' });
+    expect(found?.sessionId).toBe('ses_seed_0002');
+
+    const result = await sessionStart(tempDir, {
+      scope: 'global',
+      name: 'malformed',
+      agentHandle: 'malformed',
+    });
+    expect(result.error?.message).toBeUndefined();
+    expect(result.success).toBe(true);
+    expect(result.data?.previousSessionId).toBe('ses_seed_0002');
+  });
+
+  it('pages every row when many ended sessions share one endedAt (T14453)', async () => {
+    const accessor = await getTaskAccessor(tempDir);
+    const sameInstant = new Date(Date.UTC(2026, 0, 1)).toISOString();
+    // Only the lowest id holds a handoff: it sorts last, on the third page.
+    for (let i = 0; i < ENDED_SESSIONS; i++) {
+      await accessor.upsertSingleSession(endedSession(i, i === 0, sameInstant));
+    }
+    loadCalls.length = 0;
+
+    const found = await getLastHandoff(tempDir, { type: 'global' });
+    expect(found?.sessionId).toBe('ses_seed_0000');
     expect(loadCalls.length).toBe(3);
     for (const call of loadCalls) expect(call.rows).toBeLessThanOrEqual(50);
   });

@@ -1522,6 +1522,16 @@ interface LocalRenameRecord {
   readonly at: string;
 }
 
+/**
+ * A session row's `scope.type` in SQL, read the way {@link rowToSession} reads
+ * `scope_json` (T14453): JSON that does not parse, an empty value or JSON
+ * `null` is the global scope, a non-object has no type. A bare `json_extract`
+ * throws on malformed JSON, so one bad row would fail every filtered read.
+ */
+function sessionScopeTypeSql(scopeJson: typeof schema.sessions.scopeJson): SQL {
+  return sql`(CASE WHEN ${scopeJson} IS NULL OR ${scopeJson} = '' OR NOT json_valid(${scopeJson}) THEN 'global' WHEN json_type(${scopeJson}) = 'null' THEN 'global' WHEN json_type(${scopeJson}) = 'object' THEN json_extract(${scopeJson}, '$.type') END)`;
+}
+
 function renameRecordKey(fromId: string): string {
   return `renamed_from:tasks_tasks:${fromId}`;
 }
@@ -1898,10 +1908,12 @@ async function createOwnedSqliteDataAccessor(
       if (filter.id !== undefined) conditions.push(eq(t.id, filter.id));
       if (filter.status !== undefined) conditions.push(eq(t.status, filter.status));
       if (filter.scopeType !== undefined)
-        conditions.push(sql`json_extract(${t.scopeJson}, '$.type') = ${filter.scopeType}`);
+        conditions.push(sql`${sessionScopeTypeSql(t.scopeJson)} = ${filter.scopeType}`);
       if (filter.withHandoff)
         conditions.push(or(isNotNull(t.handoffJson), isNotNull(t.debriefJson))!);
       if (filter.newestEnded) conditions.push(isNotNull(t.endedAt));
+      const before = filter.newestEnded?.before;
+      if (before) conditions.push(sql`(${t.endedAt}, ${t.id}) < (${before.endedAt}, ${before.id})`);
       const where = conditions.length > 0 ? and(...conditions) : undefined;
       if (!filter.newestEnded)
         return (await db.select().from(t).where(where).all()).map(rowToSession);
@@ -1911,9 +1923,8 @@ async function createOwnedSqliteDataAccessor(
         .select({ id: t.id })
         .from(t)
         .where(where)
-        .orderBy(desc(t.endedAt))
+        .orderBy(desc(t.endedAt), desc(t.id))
         .limit(filter.newestEnded.limit)
-        .offset(filter.newestEnded.offset ?? 0)
         .all();
       if (page.length === 0) return [];
       const ids = page.map((row) => row.id);
