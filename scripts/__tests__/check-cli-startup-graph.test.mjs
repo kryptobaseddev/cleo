@@ -161,8 +161,11 @@ describe('judgeProbe', () => {
   it('keeps the large-store session start probe seeded and its ceiling below the regressed peak (T14453)', () => {
     const probe = PROBES.find((entry) => entry.name === 'session-start-large-store');
     expect(probe?.args.slice(0, 2)).toEqual(['session', 'start']);
-    expect(probe?.seedEndedSessions?.sessions).toBeGreaterThanOrEqual(2000);
-    expect(probe?.seedEndedSessions?.debriefKb).toBeGreaterThanOrEqual(64);
+    expect(probe?.seedLargeStore?.sessions).toBeGreaterThanOrEqual(2000);
+    expect(probe?.seedLargeStore?.debriefKb).toBeGreaterThanOrEqual(64);
+    // T14679: and enough finished tasks that a whole-table task read shows.
+    expect(probe?.seedLargeStore?.finishedTasks).toBeGreaterThanOrEqual(10_000);
+    expect(probe?.seedLargeStore?.descriptionKb).toBeGreaterThanOrEqual(8);
     // Whole-table session reads peaked at ~1 GB RSS on this seed.
     expect(probe?.maxRssMb).toBeLessThanOrEqual(300);
   });

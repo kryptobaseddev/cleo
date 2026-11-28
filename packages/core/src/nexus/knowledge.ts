@@ -876,12 +876,14 @@ async function assessCoverage(
       return coverage;
     }
     const table = nexusSchema.nexusNodes;
-    const files = db
+    const assessment = await readKnowledgeIndexAssessment(projectRoot);
+    // T14453: with a published assessment only "does the graph have nodes"
+    // matters, so read one file; only the legacy path walks every indexed file.
+    const fileQuery = db
       .select({ filePath: table.filePath, indexedAt: min(table.indexedAt) })
       .from(table)
-      .groupBy(table.filePath)
-      .all();
-    const assessment = await readKnowledgeIndexAssessment(projectRoot);
+      .groupBy(table.filePath);
+    const files = assessment ? fileQuery.limit(1).all() : fileQuery.all();
     if (files.length === 0 && !assessment) {
       inventory.requested = 0;
       inventory.unassessed = 0;

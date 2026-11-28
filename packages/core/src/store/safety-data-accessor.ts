@@ -292,6 +292,12 @@ export class SafetyDataAccessor implements DataAccessor {
     return this.inner.getSubtree(rootId);
   }
 
+  async countSubtreeCompletion(
+    rootIds: readonly string[],
+  ): Promise<Map<string, { total: number; finished: number }>> {
+    return this.inner.countSubtreeCompletion(rootIds);
+  }
+
   async getDependents(taskId: string): Promise<Task[]> {
     return this.inner.getDependents(taskId);
   }
