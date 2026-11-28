@@ -506,7 +506,8 @@ export const PROBES = Object.freeze([
     // one-time row-identity fill of the seeded rows read as 340-348 MB.
     // T14679: it also holds 10,000 finished tasks (8 KB descriptions, ~80 MB):
     // the briefing loaded every task row, ~443 MB RSS on macOS (2026.11.19,
-    // tasks only); it now reads open tasks, ids and counts.
+    // tasks only); it now reads open tasks, ids and counts: 815 modules and
+    // 199 MB RSS on ubuntu-latest with both seeds.
     name: 'session-start-large-store',
     args: [
       'session',
@@ -522,7 +523,7 @@ export const PROBES = Object.freeze([
     seedLargeStore: { sessions: 2000, debriefKb: 64, finishedTasks: 10_000, descriptionKb: 8 },
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 915,
+    maxModules: 900,
     maxRssMb: 300,
   },
 ]);
