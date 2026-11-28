@@ -11,7 +11,7 @@
 
 import { type SpawnSyncOptionsWithStringEncoding, spawnSync } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { DisposeWorktreeOptions } from '@cleocode/contracts';
 import { computeProjectHash } from '@cleocode/paths';
 import {
@@ -52,15 +52,22 @@ function canonical(path: string): string {
   }
 }
 
+/** Whether canonical `path` is canonical `root` or inside it (separator-aware). */
+function within(root: string, path: string): boolean {
+  const part = relative(root, path);
+  return part === '' || (part !== '..' && !part.startsWith(`..${sep}`) && !isAbsolute(part));
+}
+
 /** Whether a path is this worktree or a directory inside it. */
 function inside(root: string, path: string): boolean {
-  const part = relative(canonical(root), canonical(path));
-  return part === '' || (part !== '..' && !part.startsWith(`..${sep}`) && !isAbsolute(part));
+  return within(canonical(root), canonical(path));
 }
 
 /**
  * Retain every lsof warning except a complete mount warning proven to concern
- * another device (e.g. an unreachable Time Machine smbfs mount). Shared with
+ * another device mounted outside every probed path (e.g. an unreachable Time
+ * Machine smbfs mount). A mount at or inside a probed path is kept: lsof could
+ * not inspect it, so the listing of that tree is incomplete. Shared with
  * repair-store's handle probe; it lives here so the worktree probe adds no
  * module to the CLI startup graph (T14677).
  * @param stderr - lsof stderr.
@@ -77,11 +84,17 @@ export function macProbeWarnings(
   const devices = new Set(
     paths.map((path) => BigInt.asUintN(32, statSync(path, { bigint: true }).dev)),
   );
+  const roots = paths.map(canonical);
+  // Resolve the mount's parent, never the unreachable mount point itself.
+  const nested = (mount: string): boolean => {
+    const point = resolve(canonical(dirname(mount)), basename(mount));
+    return roots.some((root) => within(root, point));
+  };
   return stderr
     .replace(
       /^lsof: WARNING: can't (?:l?stat)\(\) \S+ file system (.+)\r?\n[ \t]+Output information may be incomplete\.\r?\n[ \t]+assuming "dev=(?:0x)?([0-9a-fA-F]+)" from mount table(?:\r?\n|$)/gm,
-      (warning: string, _mount: string, device: string) => {
-        if (devices.has(BigInt(`0x${device}`))) return warning;
+      (warning: string, mount: string, device: string) => {
+        if (devices.has(BigInt(`0x${device}`)) || nested(mount)) return warning;
         const message = `Unrelated filesystem warning (device 0x${device}): ${warning.trim()}`;
         if (!diagnostics.includes(message)) diagnostics.push(message);
         return '';

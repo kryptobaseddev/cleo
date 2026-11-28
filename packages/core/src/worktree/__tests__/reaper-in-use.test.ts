@@ -240,8 +240,8 @@ describe('reaper inactivity proof', () => {
   });
 
   describe('lsof stderr (T14677)', () => {
-    const mountWarning = (dev: string): string =>
-      `lsof: WARNING: can't stat() smbfs file system /Volumes/.timemachine/host/TimeMachine
+    const mountWarning = (dev: string, mount = '/Volumes/.timemachine/host/TimeMachine'): string =>
+      `lsof: WARNING: can't stat() smbfs file system ${mount}
       Output information may be incomplete.
       assuming "dev=${dev}" from mount table
 `;
@@ -281,6 +281,18 @@ describe('reaper inactivity proof', () => {
       expect(worktreeProcessUse(path)).toMatch(
         /incomplete: lsof warned \(lsof: WARNING: can't stat/,
       );
+    });
+
+    it('fails closed on a warning about another device mounted inside the worktree', () => {
+      lsof(1, '', mountWarning(otherDevice(), join(path, 'nested', 'vol')));
+      expect(worktreeProcessUse(path)).toMatch(/incomplete: lsof warned/);
+      lsof(1, '', mountWarning(otherDevice(), path));
+      expect(worktreeProcessUse(path)).toMatch(/incomplete: lsof warned/);
+    });
+
+    it('drops a warning about a sibling mount that only shares the path prefix', () => {
+      lsof(1, '', mountWarning(otherDevice(), `${path}-other/vol`));
+      expect(worktreeProcessUse(path)).toBeNull();
     });
 
     it('keeps the worktree and names unknown stderr or a failed exit', () => {
