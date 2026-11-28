@@ -163,6 +163,11 @@ describe('judgeProbe', () => {
     expect(probe?.args.slice(0, 2)).toEqual(['session', 'start']);
     expect(probe?.seedEndedSessions?.sessions).toBeGreaterThanOrEqual(2000);
     expect(probe?.seedEndedSessions?.debriefKb).toBeGreaterThanOrEqual(64);
+    // T14679 · T14682: and enough done and pending tasks that an uncapped
+    // whole-table task read shows.
+    expect(probe?.seedEndedSessions?.doneTasks).toBeGreaterThanOrEqual(8000);
+    expect(probe?.seedEndedSessions?.pendingTasks).toBeGreaterThanOrEqual(5000);
+    expect(probe?.seedEndedSessions?.taskKb).toBeGreaterThanOrEqual(8);
     // Whole-table session reads peaked at ~1 GB RSS on this seed.
     expect(probe?.maxRssMb).toBeLessThanOrEqual(300);
   });
@@ -173,6 +178,8 @@ describe('judgeProbe', () => {
     expect(probe?.ownSession).toBe(true);
     // T14680: its handoff read every task row; the store carries many tasks.
     expect(probe?.seedEndedSessions?.doneTasks).toBeGreaterThanOrEqual(5000);
+    // T14682: and pending tasks, which the handoff's open-task read is capped over.
+    expect(probe?.seedEndedSessions?.pendingTasks).toBeGreaterThanOrEqual(5000);
     expect(probe?.seedEndedSessions?.sessions).toBeGreaterThanOrEqual(2000);
     expect(probe?.seedEndedSessions?.debriefKb).toBeGreaterThanOrEqual(64);
     expect(probe?.maxRssMb).toBeLessThanOrEqual(300);

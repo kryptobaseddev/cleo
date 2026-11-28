@@ -24,7 +24,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Session, SessionLoadFilter } from '@cleocode/contracts';
+import type { Session, SessionLoadFilter, Task, TaskQueryFilters } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // session start refreshes GLOBAL provider instruction files; never touch the
@@ -40,6 +40,8 @@ vi.mock('../../injection.js', () => ({
 
 /** Every `loadSessions` call: the filter it passed and how many rows came back. */
 const loadCalls: { filter: SessionLoadFilter | undefined; rows: number }[] = [];
+/** Every task read (T14679): the method, its filter or ids, and the rows it returned. */
+const taskCalls: { method: string; arg: unknown; rows: number }[] = [];
 
 vi.mock('../../store/data-accessor.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../store/data-accessor.js')>();
@@ -53,6 +55,20 @@ vi.mock('../../store/data-accessor.js', async (importOriginal) => {
             return async (filter?: SessionLoadFilter) => {
               const rows = await target.loadSessions(filter);
               loadCalls.push({ filter, rows: rows.length });
+              return rows;
+            };
+          }
+          if (prop === 'queryTasks') {
+            return async (filters: TaskQueryFilters) => {
+              const result = await target.queryTasks(filters);
+              taskCalls.push({ method: 'queryTasks', arg: filters, rows: result.tasks.length });
+              return result;
+            };
+          }
+          if (prop === 'loadTasks') {
+            return async (ids: string[]) => {
+              const rows = await target.loadTasks(ids);
+              taskCalls.push({ method: 'loadTasks', arg: ids, rows: rows.length });
               return rows;
             };
           }
@@ -102,6 +118,7 @@ beforeEach(async () => {
   vi.stubEnv('CLEO_SESSION_ID', undefined);
   vi.stubEnv('CLEO_AGENT_ID', undefined);
   loadCalls.length = 0;
+  taskCalls.length = 0;
   tempDir = await mkdtemp(join(tmpdir(), 'cleo-t14453-'));
   const cleoDir = join(tempDir, '.cleo');
   await mkdir(join(cleoDir, 'backups', 'operational'), { recursive: true });
@@ -202,5 +219,103 @@ describe('session start reads sessions in bounded slices (T14453)', () => {
     expect(found?.sessionId).toBe('ses_seed_0000');
     expect(loadCalls.length).toBe(3);
     for (const call of loadCalls) expect(call.rows).toBeLessThanOrEqual(50);
+  });
+});
+
+/** A task row for the T14679 fixture. */
+function task(id: string, overrides: Partial<Task>): Task {
+  const at = new Date(Date.UTC(2026, 0, 1)).toISOString();
+  return {
+    id,
+    title: `Work item ${id}`,
+    description: '',
+    status: 'pending',
+    priority: 'medium',
+    type: 'task',
+    parentId: null,
+    position: 1,
+    positionVersion: 0,
+    size: 'medium',
+    createdAt: at,
+    updatedAt: at,
+    ...overrides,
+  } as Task;
+}
+
+/** Finished filler tasks: the population a whole-table read would load. */
+const FINISHED_FILLER = 150;
+
+/**
+ * T9100 (epic, open: blocked)
+ *   T9101 done
+ *   T9102 pending, depends on T9110 (done, outside the epic)
+ *   T9103 done
+ *     T9104 pending subtask (in scope only through the finished T9103)
+ *   T9105 archived (never counted)
+ */
+async function seedTaskFixture(): Promise<void> {
+  const accessor = await getTaskAccessor(tempDir);
+  const rows: Task[] = [
+    task('T9110', { status: 'done' }),
+    // Blocked, so the epic is not ranked into nextTasks (activeEpics drops those).
+    task('T9100', { type: 'epic', title: 'Billing rewrite', status: 'blocked' }),
+    task('T9101', { parentId: 'T9100', status: 'done' }),
+    task('T9102', { parentId: 'T9100', depends: ['T9110'] }),
+    task('T9103', { parentId: 'T9100', status: 'done' }),
+    task('T9104', { parentId: 'T9103', type: 'subtask' }),
+    task('T9105', { parentId: 'T9100', status: 'archived' }),
+  ];
+  for (let i = 0; i < FINISHED_FILLER; i++) {
+    rows.push(task(`T${9200 + i}`, { status: i % 3 === 0 ? 'cancelled' : 'done' }));
+  }
+  for (const row of rows) await accessor.upsertSingleTask(row);
+  // The last session suggested a finished task and an open one.
+  await accessor.upsertSingleSession({
+    ...endedSession(0, false),
+    handoffJson: JSON.stringify({ nextSuggested: ['T9110', 'T9102'] }),
+  });
+}
+
+describe('session start briefing reads tasks in bounded slices (T14679)', () => {
+  it('loads no more task rows than the open tasks, however many are finished', async () => {
+    await seedTaskFixture();
+    taskCalls.length = 0;
+
+    const result = await sessionStart(tempDir, {
+      scope: 'global',
+      name: 'tasks-bounded',
+      agentHandle: 'tasks-bounded',
+    });
+    expect(result.error?.message).toBeUndefined();
+    expect(result.success).toBe(true);
+
+    expect(taskCalls.length).toBeGreaterThan(0);
+    // Three open tasks (T9100, T9102, T9104); every read is filtered and none
+    // returns the finished population.
+    for (const call of taskCalls) {
+      if (call.method === 'queryTasks') expect(call.arg).not.toEqual({});
+      expect(call.rows).toBeLessThanOrEqual(3);
+    }
+  });
+
+  it('still reports epic completion, scope, readiness and live handoff status exactly', async () => {
+    await seedTaskFixture();
+    const { computeBriefing } = await import('../briefing.js');
+
+    const global = await computeBriefing(tempDir, { scope: 'global', maxEpics: 10 });
+    // 4 counted descendants (archived T9105 excluded), 2 of them finished.
+    expect(global.activeEpics.find((epic) => epic.id === 'T9100')?.completionPercent).toBe(50);
+    // T9102's dependency T9110 is done (read by id), so T9102 is ready.
+    expect(global.nextTasks.map((next) => next.id)).toEqual(
+      expect.arrayContaining(['T9102', 'T9104']),
+    );
+    expect(global.lastSession?.nextSuggestedLive).toEqual([
+      { id: 'T9110', status: 'done', stale: true },
+      { id: 'T9102', status: 'pending', stale: false },
+    ]);
+
+    // T9104 is in the epic's scope through its finished parent T9103.
+    const scoped = await computeBriefing(tempDir, { scope: 'epic:T9100', maxNextTasks: 10 });
+    expect(scoped.nextTasks.map((next) => next.id).sort()).toEqual(['T9102', 'T9104']);
   });
 });

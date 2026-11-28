@@ -95,6 +95,13 @@ export interface TaskQueryFilters {
   label?: string;
   search?: string; // SQL LIKE on title+description
   excludeStatus?: TaskStatus | TaskStatus[];
+  /** Only the tasks with these ids (T14453): a targeted read, never the whole table. */
+  ids?: readonly string[];
+  /**
+   * Only strict descendants of this task (T14453), reached through non-archived
+   * tasks, so a briefing reads one subtree instead of every task.
+   */
+  descendantOf?: string;
   limit?: number;
   offset?: number;
   orderBy?: 'position' | 'createdAt' | 'updatedAt' | 'priority';
@@ -843,6 +850,15 @@ export interface DataAccessor {
 
   /** Get full subtree rooted at taskId via WITH RECURSIVE CTE. Includes root. */
   getSubtree(rootId: string): Promise<Task[]>;
+
+  /**
+   * Count each root's non-archived descendants, and how many of them are done
+   * or cancelled, in one recursive query (T14453): epic completion without
+   * loading a single task row. Every requested root is in the result.
+   */
+  countSubtreeCompletion(
+    rootIds: readonly string[],
+  ): Promise<Map<string, { total: number; finished: number }>>;
 
   /** Get tasks that depend on (are blocked by) the given task. Reverse dep lookup. */
   getDependents(taskId: string): Promise<Task[]>;

@@ -37,6 +37,12 @@ const mockGetExtras = vi.fn().mockResolvedValue({ slug: 'test-slug', type: null 
 vi.mock('../../store/attachment-store.js', () => ({
   createAttachmentStore: vi.fn(() => ({
     listByOwner: mockListByOwner,
+    // T14453: the docs pillar reads attachment owners first; every task may own one.
+    listOwnerIds: vi.fn(async () => {
+      const { getTaskAccessor } = await import('../../store/data-accessor.js');
+      const accessor = await getTaskAccessor('');
+      return (await accessor.queryTasks({})).tasks.map((task) => task.id);
+    }),
     listAllInProject: mockListAllInProject,
     getExtras: mockGetExtras,
     put: vi.fn(),
@@ -67,8 +73,10 @@ vi.mock('../../config.js', () => ({
   loadConfig: vi.fn().mockResolvedValue({ briefing: { opportunisticDream: false } }),
 }));
 
+import type { DataAccessor } from '@cleocode/contracts';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { computeBriefing } from '../briefing.js';
+import { subtreeCompletionFromFixture } from './helpers/subtree-completion-fixture.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -148,6 +156,13 @@ function setupMockAccessor(tasks = makeEpicTaskList(), focusTaskId: string | nul
     upsertSingleSession: vi.fn().mockResolvedValue(undefined),
     removeSingleSession: vi.fn().mockResolvedValue(undefined),
     queryTasks: vi.fn().mockResolvedValue({ tasks, total: tasks.length }),
+    // T14453: epic completion is one count query on the accessor.
+    countSubtreeCompletion: vi.fn(function (
+      this: Pick<DataAccessor, 'queryTasks'>,
+      ids: readonly string[],
+    ) {
+      return subtreeCompletionFromFixture(this, ids);
+    }),
     loadSingleTask: vi.fn((id: string) => Promise.resolve(tasks.find((t) => t.id === id) ?? null)),
     getMetaValue: vi.fn().mockImplementation((key: string) => {
       if (key === 'focus_state')

@@ -344,6 +344,17 @@ export interface AttachmentStore {
   listByOwner(ownerType: string, ownerId: string, cwd?: string): Promise<AttachmentMetadata[]>;
 
   /**
+   * Every distinct owner id of one owner type that holds at least one
+   * attachment (T14453): lets a caller look up only those owners instead of
+   * scanning every task.
+   *
+   * @param ownerType - Entity type (e.g., `"task"`)
+   * @param cwd       - Optional working directory for path resolution
+   * @returns Owner ids, ascending
+   */
+  listOwnerIds(ownerType: string, cwd?: string): Promise<string[]>;
+
+  /**
    * List every owner bound to one attachment — the inverse of
    * {@link AttachmentStore.listByOwner}. One entry per `attachment_refs` row,
    * ordered by owner type then owner id so callers see a stable sequence.
@@ -1045,6 +1056,17 @@ export function createAttachmentStore(): AttachmentStore {
         });
       }
       return out;
+    },
+
+    async listOwnerIds(ownerType, cwd) {
+      const db = await getDb(cwd);
+      const rows = await db
+        .selectDistinct({ ownerId: attachmentRefs.ownerId })
+        .from(attachmentRefs)
+        .where(eq(attachmentRefs.ownerType, assertOwnerType(ownerType)))
+        .orderBy(attachmentRefs.ownerId)
+        .all();
+      return rows.map((row) => row.ownerId);
     },
 
     async listByOwner(ownerType, ownerId, cwd) {

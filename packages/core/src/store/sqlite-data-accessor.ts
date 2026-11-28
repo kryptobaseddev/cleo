@@ -2296,6 +2296,23 @@ async function createOwnedSqliteDataAccessor(
         conditions.push(ne(schema.tasks.status, 'archived'));
       }
 
+      // T14453: targeted reads, so a caller never loads every task to pick a few.
+      if (filters.ids !== undefined)
+        conditions.push(
+          filters.ids.length > 0 ? inArray(schema.tasks.id, [...filters.ids]) : sql`0`,
+        );
+      if (filters.descendantOf !== undefined) {
+        const t = schema.tasks;
+        // UNION (not UNION ALL) ends a cyclic parent chain (T12307).
+        conditions.push(
+          sql`${t.id} IN (WITH RECURSIVE subtree(id) AS (
+            SELECT ${t.id} FROM ${t} WHERE ${t.parentId} = ${filters.descendantOf} AND ${t.status} != 'archived'
+            UNION
+            SELECT ${t.id} FROM ${t} JOIN subtree ON ${t.parentId} = subtree.id WHERE ${t.status} != 'archived'
+          ) SELECT id FROM subtree)`,
+        );
+      }
+
       if (filters.priority) conditions.push(eq(schema.tasks.priority, filters.priority));
       if (filters.type) conditions.push(eq(schema.tasks.type, filters.type));
       if (filters.phase) conditions.push(eq(schema.tasks.phase, filters.phase));
@@ -2552,6 +2569,34 @@ async function createOwnedSqliteDataAccessor(
         await loadRelationsForTasks(db, tasks);
       }
       return tasks;
+    },
+
+    async countSubtreeCompletion(
+      rootIds: readonly string[],
+    ): Promise<Map<string, { total: number; finished: number }>> {
+      const counts = new Map(rootIds.map((id) => [id, { total: 0, finished: 0 }] as const));
+      if (rootIds.length === 0) return counts;
+      const nativeDb = await requireNativeDb();
+      const placeholders = rootIds.map(() => '?').join(', ');
+      // UNION (not UNION ALL) dedupes on (root, id), ending a cyclic chain (T12307).
+      const rows = nativeDb
+        .prepare(
+          `WITH RECURSIVE subtree(root, id) AS (
+            SELECT parent_id, id FROM tasks_tasks
+            WHERE parent_id IN (${placeholders}) AND status != 'archived'
+            UNION
+            SELECT subtree.root, t.id FROM tasks_tasks t
+            JOIN subtree ON t.parent_id = subtree.id
+            WHERE t.status != 'archived'
+          )
+          SELECT subtree.root AS root, COUNT(*) AS total,
+                 SUM(CASE WHEN t.status IN ('done', 'cancelled') THEN 1 ELSE 0 END) AS finished
+          FROM subtree JOIN tasks_tasks t ON t.id = subtree.id
+          GROUP BY subtree.root`,
+        )
+        .all(...rootIds) as Array<{ root: string; total: number; finished: number }>;
+      for (const row of rows) counts.set(row.root, { total: row.total, finished: row.finished });
+      return counts;
     },
 
     async getDependents(taskId: string): Promise<Task[]> {
