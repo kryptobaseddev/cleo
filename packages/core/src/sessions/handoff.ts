@@ -109,8 +109,8 @@ export async function computeHandoff(
 ): Promise<HandoffData> {
   const accessor = await getTaskAccessor(projectRoot);
 
-  // Load session data
-  const sessions = await accessor.loadSessions();
+  // Load the one session (T14680: never the whole table)
+  const sessions = await accessor.loadSessions({ id: options.sessionId });
 
   const session = sessions.find((s) => s.id === options.sessionId);
   if (!session) {
@@ -271,7 +271,7 @@ export async function persistHandoff(
   handoff: HandoffData,
 ): Promise<void> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await accessor.loadSessions();
+  const sessions = await accessor.loadSessions({ id: sessionId });
 
   // Verify session exists before attempting the INSERT.
   const session = sessions.find((s) => s.id === sessionId);
@@ -552,30 +552,31 @@ async function computeChainPosition(
 ): Promise<{ position: number; length: number }> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const sessions = await accessor.loadSessions();
-
-    const sessionMap = new Map(sessions.map((s) => [s.id, s]));
+    // T14680: read each chain link by id, never the whole table.
+    const getSession = async (id: string): Promise<Session | undefined> =>
+      (await accessor.loadSessions({ id })).find((s) => s.id === id);
 
     // Walk backward to find chain start
     let current = sessionId;
     let position = 1;
     const visited = new Set<string>();
+    const startSession = await getSession(sessionId);
+    let session = startSession;
     while (true) {
       visited.add(current);
-      const session = sessionMap.get(current);
       if (!session?.previousSessionId || visited.has(session.previousSessionId)) break;
       current = session.previousSessionId;
       position++;
+      session = await getSession(current);
     }
 
     // Walk forward from chain start to count total length
     let length = position;
-    const startSession = sessionMap.get(sessionId);
     let fwd = startSession?.nextSessionId;
     while (fwd && !visited.has(fwd)) {
       visited.add(fwd);
       length++;
-      const s = sessionMap.get(fwd);
+      const s = await getSession(fwd);
       fwd = s?.nextSessionId ?? undefined;
     }
 

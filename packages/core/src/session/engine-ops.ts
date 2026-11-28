@@ -804,7 +804,8 @@ export async function sessionEnd(
     // The orchestrator's most-recent active row is NEVER the implicit target.
     let activeSession: Session | null;
     if (params?.sessionId) {
-      const sessions = await accessor.loadSessions();
+      // T14680: read the one row, never the whole table.
+      const sessions = await accessor.loadSessions({ id: params.sessionId });
       activeSession = sessions.find((s: Session) => s.id === params.sessionId) ?? null;
       if (!activeSession) {
         return engineError(
@@ -911,7 +912,7 @@ export async function sessionEnd(
       const { loadConfig } = await import('../config.js');
       const config = await loadConfig(projectRoot);
       if (config.brain?.summarization?.enabled) {
-        const sessions = await accessor.loadSessions();
+        const sessions = await accessor.loadSessions({ id: sessionId });
         const endedSession = sessions.find((s: Session) => s.id === sessionId);
         if (endedSession?.debriefJson) {
           try {
@@ -1630,7 +1631,7 @@ export async function sessionComputeDebrief(
 ): Promise<EngineResult<DebriefData>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const sessions = await accessor.loadSessions();
+    const sessions = await accessor.loadSessions({ id: sessionId });
     const session = sessions.find((s: Session) => s.id === sessionId);
 
     const debrief = await computeDebrief(projectRoot, {

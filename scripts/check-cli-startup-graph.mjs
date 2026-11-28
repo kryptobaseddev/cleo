@@ -521,6 +521,23 @@ export const PROBES = Object.freeze([
     maxModules: 915,
     maxRssMb: 300,
   },
+  {
+    // T14680: `session end` on the same seeded store. After its write it read
+    // the whole sessions table six times (the `--session` lookup, the
+    // summarization read, the debrief, handoff and persist lookups, and the
+    // chain walk), so on a 2.2 GB store it aborted at the 1.5 GB heap after
+    // the end committed. Each read is now one row by id. Its own session
+    // starts in the seeded store, chained to the newest seeded session.
+    name: 'session-end-large-store',
+    args: ['session', 'end', '--quiet'],
+    needsProject: true,
+    ownSession: true,
+    seedEndedSessions: { sessions: 2000, debriefKb: 64 },
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 0,
+    maxModules: 850,
+    maxRssMb: 300,
+  },
 ]);
 
 // ---------------------------------------------------------------------------
@@ -954,10 +971,6 @@ function main() {
       ? startSandboxSession(sandbox, project)
       : '';
     for (const probe of PROBES) {
-      // T13847: a probe that ends its session gets one of its own.
-      const probeSession = probe.ownSession
-        ? startSandboxSession(sandbox, project, `probe-${probe.name}`)
-        : sessionId;
       // T14453: a seeded probe gets a project of its own so its rows cannot
       // change what the other probes measure.
       let probeProject = project;
@@ -965,6 +978,11 @@ function main() {
         probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
         seedEndedSessions(sandbox, probeProject, probe.seedEndedSessions);
       }
+      // T13847: a probe that ends its session gets one of its own, started in
+      // the project it runs in (T14680: the seeded one for a large-store probe).
+      const probeSession = probe.ownSession
+        ? startSandboxSession(sandbox, probeProject, `probe-${probe.name}`)
+        : sessionId;
       const result = runProbe(probe, {
         sandbox,
         tracer,
