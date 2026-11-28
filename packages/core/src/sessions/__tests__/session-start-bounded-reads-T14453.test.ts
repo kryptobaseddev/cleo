@@ -83,6 +83,7 @@ vi.mock('../../store/data-accessor.js', async (importOriginal) => {
 import { sessionStart } from '../../session/engine-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
+import { loadOpenScopeTasks } from '../../tasks/task-next.js';
 import { getLastHandoff } from '../handoff.js';
 
 /** More than one page of ended sessions (the page size is 50). */
@@ -317,5 +318,45 @@ describe('session start briefing reads tasks in bounded slices (T14679)', () => 
     // T9104 is in the epic's scope through its finished parent T9103.
     const scoped = await computeBriefing(tempDir, { scope: 'epic:T9100', maxNextTasks: 10 });
     expect(scoped.nextTasks.map((next) => next.id).sort()).toEqual(['T9102', 'T9104']);
+  });
+});
+
+describe('loadOpenScopeTasks is filtered in SQL, capped and summary-only (T14682)', () => {
+  it('reads open summary rows only, in default order, up to the cap', async () => {
+    await seedTaskFixture();
+    const accessor = await getTaskAccessor(tempDir);
+    taskCalls.length = 0;
+
+    const all = await loadOpenScopeTasks(accessor, undefined);
+    expect(all.map((t) => t.id).sort()).toEqual(['T9100', 'T9102', 'T9104']);
+    // Summary rows: the free text is left out.
+    for (const t of all) expect(t.description).toBe('');
+
+    const capped = await loadOpenScopeTasks(accessor, undefined, 2);
+    expect(capped).toHaveLength(2);
+    expect(capped.map((t) => t.id)).toEqual(all.slice(0, 2).map((t) => t.id));
+  });
+
+  it('reads a rooted scope without any finished row and through finished parents', async () => {
+    await seedTaskFixture();
+    const accessor = await getTaskAccessor(tempDir);
+    taskCalls.length = 0;
+
+    const scoped = await loadOpenScopeTasks(accessor, { type: 'epic', epicId: 'T9100' });
+    expect(scoped.map((t) => t.id).sort()).toEqual(['T9100', 'T9102', 'T9104']);
+    // The finished T9101/T9103 are excluded in SQL, not loaded and dropped.
+    for (const call of taskCalls) expect(call.rows).toBeLessThanOrEqual(3);
+  });
+
+  it('leaves an open task under an archived parent out of scope, as queryTasks({}) did', async () => {
+    await seedTaskFixture();
+    const accessor = await getTaskAccessor(tempDir);
+    // T9105 is archived; T9106 is an open subtask under it.
+    await accessor.upsertSingleTask(task('T9106', { parentId: 'T9105', type: 'subtask' }));
+
+    const scoped = await loadOpenScopeTasks(accessor, { type: 'epic', epicId: 'T9100' });
+    expect(scoped.map((t) => t.id)).not.toContain('T9106');
+    // It is still open work in the global scope.
+    expect((await loadOpenScopeTasks(accessor, undefined)).map((t) => t.id)).toContain('T9106');
   });
 });

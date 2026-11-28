@@ -32,7 +32,6 @@ import type {
   SessionBriefingShowParams,
   Task,
 } from '@cleocode/contracts';
-import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { listKnowledgeRepairReceipts, runKnowledgeDoctor } from '../doctor/knowledge.js';
 import {
   compactKnowledgeCorrections,
@@ -49,7 +48,7 @@ import {
   getReadinessDependencyBlockers,
   loadReadinessDependencyLookup,
 } from '../tasks/dependency-check.js';
-import { rankReadyTasks, resolveRankingPhase } from '../tasks/task-next.js';
+import { loadOpenScopeTasks, rankReadyTasks, resolveRankingPhase } from '../tasks/task-next.js';
 import {
   readLiveFocus,
   resolveFocusSessionId,
@@ -349,10 +348,11 @@ export async function computeBriefing(
   params: SessionBriefingShowParams = {},
 ): Promise<SessionBriefing> {
   const accessor = await getTaskAccessor(projectRoot);
-  // T14453: only the open tasks. Every section below reports open work; what
-  // it needs from finished tasks (dependency status, epic completion, scope
-  // membership, handoff suggestions) is read by id, by subtree or as a count.
-  const { tasks } = await accessor.queryTasks({ excludeStatus: [...TERMINAL_TASK_STATUSES] });
+  // T14453 · T14682: only the open tasks, as capped summary rows (the shared
+  // read the session end handoff uses). Every section below reports open work;
+  // what it needs from finished tasks (dependency status, epic completion,
+  // docs scope, handoff suggestions) is read by id, by subtree or as a count.
+  const tasks = await loadOpenScopeTasks(accessor, undefined);
   // T11345 — read the PER-SESSION focus_state for the briefing's session.
   // Precedence: an explicitly named params.activeSessionId → THE focus-key
   // rule (T12501: the caller's bound session; the legacy key only when
@@ -853,27 +853,28 @@ async function getScopeTaskIdSet(
 
   const rootId = scopeFilter.epicId;
   if (!rootId) return undefined;
-  return epicScopeTaskIds(accessor, rootId);
+  // Every section filtered by this set iterates open tasks, so the open scope
+  // is the whole answer (T14682: one capped SQL subtree read).
+  const open = await loadOpenScopeTasks(accessor, { type: 'epic', epicId: rootId });
+  return new Set([rootId, ...open.map((task) => task.id)]);
 }
 
 /**
- * The epic root and every non-archived descendant (T14453: one subtree read,
- * not the whole task table).
+ * Which of `ids` lie in the epic's scope: the root itself or a non-archived
+ * descendant, any status (T14682: a targeted read of just those ids).
  */
-async function epicScopeTaskIds(accessor: DataAccessor, rootId: string): Promise<Set<string>> {
-  const { tasks } = await accessor.queryTasks({ descendantOf: rootId });
-
-  const taskIds = new Set<string>();
-  const addDescendants = (taskId: string) => {
-    taskIds.add(taskId);
-    for (const t of tasks) {
-      if (t.parentId === taskId) {
-        addDescendants(t.id);
-      }
-    }
-  };
-  addDescendants(rootId);
-  return taskIds;
+async function idsInSubtree(
+  accessor: DataAccessor,
+  rootId: string,
+  ids: readonly string[],
+): Promise<Set<string>> {
+  const wanted = new Set(ids);
+  const inScope = new Set<string>(wanted.has(rootId) ? [rootId] : []);
+  const others = [...wanted].filter((id) => id !== rootId);
+  if (others.length === 0) return inScope;
+  const { tasks } = await accessor.queryTasks({ ids: others, descendantOf: rootId, summary: true });
+  for (const task of tasks) if (wanted.has(task.id)) inScope.add(task.id);
+  return inScope;
 }
 
 /**
@@ -962,7 +963,11 @@ async function resolveHandoffFromDocs(
 
     // Build the set of task IDs in scope (epic root + all descendants).
     const accessor = await getTaskAccessor(projectRoot);
-    const scopeTaskIds = await epicScopeTaskIds(accessor, epicId);
+    const scopeTaskIds = await idsInSubtree(
+      accessor,
+      epicId,
+      allHandoffDocs.filter((row) => row.ownerType === 'task').map((row) => row.ownerId),
+    );
 
     // Filter to docs owned by a task in scope.
     const scopedDocs = allHandoffDocs.filter(
@@ -1431,7 +1436,7 @@ async function liveNextSuggested(
   const statuses = new Map([...taskMap].map(([id, task]) => [id, task.status] as const));
   if (unlisted.length > 0) {
     const wanted = new Set(unlisted);
-    for (const task of (await accessor.queryTasks({ ids: unlisted })).tasks)
+    for (const task of (await accessor.queryTasks({ ids: unlisted, summary: true })).tasks)
       if (wanted.has(task.id)) statuses.set(task.id, task.status);
   }
   return {
@@ -1734,15 +1739,20 @@ async function computeDocsContext(
 
   // T14453: only tasks that own an attachment, read by id in the task list's
   // order, instead of every task in the store.
+  // T14682: scope membership of those owners, any status (the open-task scope
+  // set leaves out finished owners whose docs the briefing still shows).
   const owners = new Set(await store.listOwnerIds('task', projectRoot));
+  const epicId = scopeFilter?.type === 'epic' ? scopeFilter.epicId : undefined;
+  const docScope =
+    epicId && owners.size > 0 ? await idsInSubtree(accessor, epicId, [...owners]) : undefined;
   const candidateTasks =
     owners.size === 0
       ? []
-      : (await accessor.queryTasks({ ids: [...owners] })).tasks.filter(
+      : (await accessor.queryTasks({ ids: [...owners], summary: true })).tasks.filter(
           (task) =>
             owners.has(task.id) &&
             task.id !== currentTaskId &&
-            (!scopeTaskIds || scopeTaskIds.has(task.id)),
+            (!scopeTaskIds || (docScope?.has(task.id) ?? false)),
         );
 
   for (const t of candidateTasks) {
@@ -1774,8 +1784,7 @@ async function computeDocsContext(
     // When scopeTaskIds is already set it covers exactly this set — reuse it.
     // When scopeTaskIds is undefined (global mode but auto-detected epic scope),
     // build the ranking set on the fly without modifying the filter.
-    const rankingScope: Set<string> =
-      scopeTaskIds ?? (await epicScopeTaskIds(accessor, scopeFilter.epicId));
+    const rankingScope: Set<string> = docScope ?? new Set<string>();
 
     relatedDocs.sort((a, b) => {
       const aInScope = rankingScope.has(a.taskId) ? 0 : 1;

@@ -8,7 +8,7 @@
  * @epic T4914
  */
 
-import type { Session } from '@cleocode/contracts';
+import type { Session, TaskQueryFilters } from '@cleocode/contracts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Mock data-accessor before importing handoff module
@@ -25,6 +25,7 @@ vi.mock('../decisions.js', () => ({
 
 import { getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
 import { computeHandoff, getLastHandoff } from '../handoff.js';
+import { queryTasksFromFixture } from './helpers/task-query-fixture.js';
 
 // ---------------------------------------------------------------------------
 // Shared test data
@@ -115,28 +116,16 @@ function setupMockAccessor(sessions: Session[], tasks: unknown[] = makeMockTasks
     resolveCurrentSession: vi.fn().mockResolvedValue(null),
     upsertSingleSession: vi.fn().mockResolvedValue(undefined),
     removeSingleSession: vi.fn().mockResolvedValue(undefined),
-    // T14680: the bounded reads computeHandoff makes — terminal rows excluded
-    // in "SQL", a parent-linked subtree, and a by-id load.
-    queryTasks: vi.fn().mockImplementation((filters: { excludeStatus?: string[] } = {}) => {
-      const rows = (tasks as { status: string }[]).filter(
-        (t) => !(filters.excludeStatus ?? []).includes(t.status),
-      );
-      return Promise.resolve({ tasks: rows, total: rows.length });
-    }),
-    getSubtree: vi.fn().mockImplementation((rootId: string) => {
-      const rows = tasks as { id: string; parentId?: string }[];
-      const ids = new Set([rootId]);
-      for (let grew = true; grew; ) {
-        grew = false;
-        for (const t of rows) {
-          if (t.parentId && ids.has(t.parentId) && !ids.has(t.id)) {
-            ids.add(t.id);
-            grew = true;
-          }
-        }
-      }
-      return Promise.resolve(rows.filter((t) => ids.has(t.id)));
-    }),
+    // T14680 · T14682: the bounded reads computeHandoff makes — terminal rows,
+    // the subtree and ids narrowed as the store narrows them in SQL.
+    queryTasks: vi.fn((filters?: TaskQueryFilters) =>
+      Promise.resolve(
+        queryTasksFromFixture(
+          tasks as { id: string; status: string; parentId?: string }[],
+          filters,
+        ),
+      ),
+    ),
     loadTasks: vi
       .fn()
       .mockImplementation((ids: string[]) =>
