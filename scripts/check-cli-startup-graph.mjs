@@ -129,10 +129,12 @@ const DRIZZLE_CJS = /\/drizzle-orm\/.*\.cjs$/;
  *   whose `hook` fast path skips the CLI bootstrap) instead of the built CLI entry.
  * @property {string} [input] - Stdin for the command; `{project}` is replaced with
  *   the sandbox project directory.
- * @property {{ sessions: number, debriefKb: number }} [seedEndedSessions] - Run in a
+ * @property {{ sessions: number, debriefKb: number, doneTasks?: number, taskKb?: number }} [seedEndedSessions] - Run in a
  *   project of its own whose store first gets this many ended sessions, each with a
  *   debrief of this size: the large-store shape whose whole-table session reads
- *   exhausted a 1.5 GB heap (T14453).
+ *   exhausted a 1.5 GB heap (T14453). `doneTasks` also seeds that many done
+ *   tasks with `taskKb` descriptions: the shape whose whole-table task read
+ *   the session end handoff made (T14680).
  * @property {number} maxModules - Budget of loaded `file:` modules (the ratchet).
  * @property {number} maxRssMb - Ceiling on peak resident set size, in MB.
  */
@@ -526,13 +528,15 @@ export const PROBES = Object.freeze([
     // the whole sessions table six times (the `--session` lookup, the
     // summarization read, the debrief, handoff and persist lookups, and the
     // chain walk), so on a 2.2 GB store it aborted at the 1.5 GB heap after
-    // the end committed. Each read is now one row by id. Its own session
-    // starts in the seeded store, chained to the newest seeded session.
+    // the end committed. Each read is now one row by id. Its handoff also read
+    // every task row (queryTasks({})); it now reads only open tasks, so the
+    // store carries 8,000 done tasks with 8 KB descriptions too. Its own
+    // session starts in the seeded store, chained to the newest seeded session.
     name: 'session-end-large-store',
     args: ['session', 'end', '--quiet'],
     needsProject: true,
     ownSession: true,
-    seedEndedSessions: { sessions: 2000, debriefKb: 64 },
+    seedEndedSessions: { sessions: 2000, debriefKb: 64, doneTasks: 8000, taskKb: 8 },
     forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
     maxModules: 850,
@@ -745,6 +749,18 @@ function seedEndedSessions(sandbox, project, seed) {
       const at = new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
       const debrief = JSON.stringify({ handoff: { note: `seed ${i}` }, padding });
       insert.run(`ses_seed_${i}`, `seed-${i}`, at, at, debrief);
+    }
+    if (seed.doneTasks) {
+      const insertTask = db.prepare(
+        // A done task's pipeline_stage must be `contribution` (T877 trigger).
+        `INSERT INTO tasks_tasks (id, title, description, status, pipeline_stage, priority, created_at)
+         VALUES (?, ?, ?, 'done', 'contribution', 'medium', ?)`,
+      );
+      const description = 'y'.repeat((seed.taskKb ?? 1) * 1024);
+      for (let i = 0; i < seed.doneTasks; i++) {
+        const at = new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString();
+        insertTask.run(`T${900000 + i}`, `seed task ${i}`, description, at);
+      }
     }
     db.exec('COMMIT');
   } finally {

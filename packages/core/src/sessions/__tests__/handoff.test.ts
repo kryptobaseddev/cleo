@@ -115,7 +115,33 @@ function setupMockAccessor(sessions: Session[], tasks: unknown[] = makeMockTasks
     resolveCurrentSession: vi.fn().mockResolvedValue(null),
     upsertSingleSession: vi.fn().mockResolvedValue(undefined),
     removeSingleSession: vi.fn().mockResolvedValue(undefined),
-    queryTasks: vi.fn().mockImplementation(() => Promise.resolve({ tasks, total: tasks.length })),
+    // T14680: the bounded reads computeHandoff makes — terminal rows excluded
+    // in "SQL", a parent-linked subtree, and a by-id load.
+    queryTasks: vi.fn().mockImplementation((filters: { excludeStatus?: string[] } = {}) => {
+      const rows = (tasks as { status: string }[]).filter(
+        (t) => !(filters.excludeStatus ?? []).includes(t.status),
+      );
+      return Promise.resolve({ tasks: rows, total: rows.length });
+    }),
+    getSubtree: vi.fn().mockImplementation((rootId: string) => {
+      const rows = tasks as { id: string; parentId?: string }[];
+      const ids = new Set([rootId]);
+      for (let grew = true; grew; ) {
+        grew = false;
+        for (const t of rows) {
+          if (t.parentId && ids.has(t.parentId) && !ids.has(t.id)) {
+            ids.add(t.id);
+            grew = true;
+          }
+        }
+      }
+      return Promise.resolve(rows.filter((t) => ids.has(t.id)));
+    }),
+    loadTasks: vi
+      .fn()
+      .mockImplementation((ids: string[]) =>
+        Promise.resolve((tasks as { id: string }[]).filter((t) => ids.includes(t.id))),
+      ),
     getMetaValue: vi
       .fn()
       .mockImplementation((key: string) => Promise.resolve(metaStore[key] ?? null)),

@@ -171,6 +171,8 @@ describe('judgeProbe', () => {
     const probe = PROBES.find((entry) => entry.name === 'session-end-large-store');
     expect(probe?.args.slice(0, 2)).toEqual(['session', 'end']);
     expect(probe?.ownSession).toBe(true);
+    // T14680: its handoff read every task row; the store carries many tasks.
+    expect(probe?.seedEndedSessions?.doneTasks).toBeGreaterThanOrEqual(5000);
     expect(probe?.seedEndedSessions?.sessions).toBeGreaterThanOrEqual(2000);
     expect(probe?.seedEndedSessions?.debriefKb).toBeGreaterThanOrEqual(64);
     expect(probe?.maxRssMb).toBeLessThanOrEqual(300);
