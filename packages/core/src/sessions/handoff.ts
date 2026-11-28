@@ -29,8 +29,7 @@ import { trackBackgroundOp } from '../store/background-ops.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { findNewestEndedSession, insertHandoffEntry } from '../store/session-store.js';
 import { rankTasks } from '../task-tools/score-task-priority.js';
-import { loadOpenScopeTasks } from '../tasks/open-scope-tasks.js';
-import { loadRankingContext } from '../tasks/task-next.js';
+import { loadOpenScopeTasks, loadRankingContext } from '../tasks/task-next.js';
 import { getDecisionLog } from './decisions.js';
 
 const execFileAsync = promisify(execFile);

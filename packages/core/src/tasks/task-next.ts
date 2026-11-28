@@ -4,7 +4,8 @@
  * @epic T9834
  */
 
-import type { ProjectMeta, ScoreTaskContext, Task } from '@cleocode/contracts';
+import type { ProjectMeta, ScoreTaskContext, SessionScope, Task } from '@cleocode/contracts';
+import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { readFocusState, resolveFocusSessionId } from '../sessions/focus-state-store.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -203,4 +204,52 @@ export async function loadRankingContext(
       : await resolveRankingPhase(accessor, opts?.cwd);
   const ctx = buildRankingContext(tasks, dependencyLookup, { currentPhase, nowMs: opts?.nowMs });
   return { ctx, dependencyLookup, population: tasks };
+}
+
+/** Terminal statuses, excluded in SQL by {@link loadOpenScopeTasks}. */
+const TERMINAL = [...TERMINAL_TASK_STATUSES];
+
+/** `queryTasks`' default order: position ascending (nulls first), then createdAt ascending. */
+function byPositionThenCreated(a: Task, b: Task): number {
+  const pa = a.position ?? null;
+  const pb = b.position ?? null;
+  if (pa !== pb) {
+    if (pa === null) return -1;
+    if (pb === null) return 1;
+    return pa - pb;
+  }
+  return (a.createdAt ?? '').localeCompare(b.createdAt ?? '');
+}
+
+/**
+ * Load the non-terminal tasks in a session scope (T14680).
+ *
+ * `queryTasks({})` loads every task row; a caller that only ranks or lists the
+ * work still open in a scope reads it through this one query instead.
+ *
+ * A global scope, or one with no root, reads every non-terminal task in SQL.
+ * A rooted scope reads the root's subtree plus its `explicitTaskIds` and keeps
+ * the non-terminal ones. Rows come back in `queryTasks`' default order.
+ *
+ * @param accessor - Task store.
+ * @param scope - Session scope; undefined means global.
+ * @returns Non-terminal tasks within the scope.
+ * @example
+ * ```ts
+ * const open = await loadOpenScopeTasks(accessor, session.scope);
+ * ```
+ */
+export async function loadOpenScopeTasks(
+  accessor: Pick<DataAccessor, 'queryTasks' | 'getSubtree' | 'loadTasks'>,
+  scope: Pick<SessionScope, 'type' | 'rootTaskId' | 'epicId' | 'explicitTaskIds'> | undefined,
+): Promise<Task[]> {
+  const rootId = scope && scope.type !== 'global' ? (scope.rootTaskId ?? scope.epicId) : undefined;
+  if (!rootId) return (await accessor.queryTasks({ excludeStatus: TERMINAL })).tasks;
+
+  const byId = new Map((await accessor.getSubtree(rootId)).map((t) => [t.id, t]));
+  const extra = (scope?.explicitTaskIds ?? []).filter((id) => !byId.has(id));
+  if (extra.length > 0) for (const t of await accessor.loadTasks(extra)) byId.set(t.id, t);
+  return [...byId.values()]
+    .filter((t) => !TERMINAL_TASK_STATUSES.has(t.status))
+    .sort(byPositionThenCreated);
 }
