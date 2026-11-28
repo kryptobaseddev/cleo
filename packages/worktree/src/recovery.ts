@@ -16,7 +16,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execGitSync } from '@cleocode/paths';
 
 function resolveGitAdminDir(worktreePath: string): string {
   const gitPath = join(worktreePath, '.git');
@@ -179,16 +179,12 @@ export function recoverPartialWorktree(
       if (existsSync(lockPath)) {
         rmSync(lockPath, { force: true });
       }
-      execFileSync(
-        'git',
-        ['worktree', 'unlock', worktreePath],
-        boundedExecOptions({
-          cwd: projectRoot,
-          encoding: 'utf-8',
-          timeout: 10_000,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        }),
-      );
+      execGitSync(['worktree', 'unlock', worktreePath], {
+        cwd: projectRoot,
+        encoding: 'utf-8',
+        timeout: 10_000,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
       actions.push('unlock-git-index');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

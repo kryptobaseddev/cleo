@@ -16,6 +16,9 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runGitWithLockRetry } from '../engine-ops.js';
 
@@ -229,5 +232,77 @@ describe('runGitWithLockRetry — supervisor timeout', () => {
     );
 
     expect(mockExecFileSync).toHaveBeenCalledOnce();
+  });
+});
+
+describe('runGitWithLockRetry — only removes a lock its own run created (T14676)', () => {
+  let repo: string;
+  let lock: string;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    repo = mkdtempSync(join(tmpdir(), 'git-timeout-lock-'));
+    mkdirSync(join(repo, '.git'));
+    lock = join(repo, '.git', 'index.lock');
+  });
+
+  afterEach(() => {
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  const timeoutErr = (): Error =>
+    Object.assign(new Error('spawnSync git ETIMEDOUT'), { code: 'ETIMEDOUT' });
+
+  it('removes a lock the timed-out run created, and says so', () => {
+    mockExecFileSync.mockImplementation(() => {
+      writeFileSync(lock, '');
+      throw timeoutErr();
+    });
+    expect(() =>
+      runGitWithLockRetry(['commit', '-m', 'x'], { cwd: repo, stdio: 'pipe' }),
+    ).toThrowError(
+      /git timeout after \d+s: git commit -m x; removed .*index\.lock, left by the killed git/,
+    );
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it('leaves a lock that was there before the run, and names it', () => {
+    writeFileSync(lock, '');
+    mockExecFileSync.mockImplementation(() => {
+      throw timeoutErr();
+    });
+    expect(() =>
+      runGitWithLockRetry(['commit', '-m', 'x'], { cwd: repo, stdio: 'pipe' }),
+    ).toThrowError(/left .*index\.lock in place: it predates this run/);
+    expect(existsSync(lock)).toBe(true);
+  });
+
+  it('leaves a lock created during the run but modified before it started', () => {
+    mockExecFileSync.mockImplementation(() => {
+      writeFileSync(lock, '');
+      const past = new Date(Date.now() - 60_000);
+      utimesSync(lock, past, past);
+      throw timeoutErr();
+    });
+    expect(() =>
+      runGitWithLockRetry(['commit', '-m', 'x'], { cwd: repo, stdio: 'pipe' }),
+    ).toThrowError(/in place: it predates this run/);
+    expect(existsSync(lock)).toBe(true);
+  });
+
+  it('never deletes the lock that blocked a lock-conflict retry', () => {
+    writeFileSync(lock, '');
+    const lockErr = Object.assign(new Error('lock conflict'), {
+      stderr: `fatal: Unable to create '${lock}': File exists`,
+    });
+    mockExecFileSync
+      .mockImplementationOnce(() => {
+        throw lockErr;
+      })
+      .mockReturnValueOnce('ok' as never);
+    expect(runGitWithLockRetry(['add', 'x'], { cwd: repo, encoding: 'utf-8', stdio: 'pipe' })).toBe(
+      'ok',
+    );
+    expect(existsSync(lock)).toBe(true);
   });
 });

@@ -24,7 +24,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { NEXUS_GIT_HOOK_NAMES } from '@cleocode/contracts/git-hooks.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, boundedGitExec } from '@cleocode/paths';
 import { getConfigValue } from '../config/registry.js';
 import { setConfigValue } from '../config.js';
 import { resolveBaseRef, resolveOriginDefault } from '../git/base-ref.js';
@@ -379,9 +379,7 @@ export async function setNexusHooks(
   enabled: boolean,
 ): Promise<InstallCleoHooksResult> {
   const out = spawnSync(
-    'git',
-    ['config', NEXUS_AUTO_REINDEX_GIT_KEY, String(enabled)],
-    boundedExecOptions({
+    ...boundedGitExec(['config', NEXUS_AUTO_REINDEX_GIT_KEY, String(enabled)], {
       cwd: projectRoot,
       stdio: 'ignore',
     }),

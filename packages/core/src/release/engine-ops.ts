@@ -17,9 +17,9 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { boundedExecOptions, gracefulKillExec } from '@cleocode/paths';
+import { boundedExecOptions, execGitSync } from '@cleocode/paths';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { discoveryEnv } from '../git/work-tree.js';
 import { getLogger } from '../logger.js';
@@ -49,21 +49,24 @@ const log = getLogger('release');
 // ---------------------------------------------------------------------------
 
 /**
- * Run a `git` invocation with stale-`.git/index.lock` recovery.
+ * Run a `git` invocation that retries on `.git/index.lock` contention.
  *
  * Some developer environments (IDE indexers, shell prompts, status-line
  * scripts) race against the release engine's git operations and momentarily
  * hold the index lock, causing git to fail with
- * `fatal: Unable to create '.git/index.lock': File exists`.
+ * `fatal: Unable to create '.git/index.lock': File exists`. This helper
+ * detects that signature, waits with backoff and retries up to `maxRetries`.
+ * It never deletes a lock another process holds (T14676).
  *
- * The CLEO release pipeline is a long-running multi-step flow — a transient
- * lock contention should not fail the whole release. This helper detects the
- * lock-conflict signature, removes a stale lock file (only if no other git
- * process is observed in stderr), waits briefly, and retries up to `maxRetries`.
+ * The run goes through `execGitSync`, so a timed-out write gets SIGTERM, a
+ * grace period, then SIGKILL, and git removes its own lock. A timeout is
+ * never retried. When a lock is still there after one, it is removed only
+ * when this run provably created it (absent when the run started, modified
+ * after); otherwise it is left and the timeout error names it.
  *
  * @param args Arguments for `git` (e.g. `['add', 'CHANGELOG.md']`).
  * @param opts Options passed to `execFileSync` (cwd, encoding, stdio…).
- * @param maxRetries How many times to retry on a lock conflict (default 3).
+ * @param maxRetries How many times to retry on a lock conflict (default 6).
  * @returns The output of the successful invocation.
  * @throws The last error from `execFileSync` if all retries are exhausted.
  */
@@ -97,28 +100,19 @@ export function runGitWithLockRetry(
       ? withEnv
       : { ...withEnv, timeout: 60_000 };
 
-  // Extract cwd once — used for lock-file cleanup on both timeout and lock errors.
+  // Extract cwd once — the lock path a timed-out run may have left.
   const cwdStr =
     typeof effectiveOpts === 'object' && effectiveOpts !== null && 'cwd' in effectiveOpts
       ? String((effectiveOpts as { cwd?: unknown }).cwd ?? '')
       : '';
-
-  /** Best-effort removal of `.git/index.lock` under `cwdStr`. */
-  const removeStaleLock = (): void => {
-    try {
-      if (cwdStr) {
-        // fs, not `rm -f`: there is no rm on Windows (T12604).
-        rmSync(join(cwdStr, '.git', 'index.lock'), { force: true });
-      }
-    } catch {
-      // ignore — surfacing the primary error is more important
-    }
-  };
+  const lockPath = cwdStr ? join(cwdStr, '.git', 'index.lock') : '';
 
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const startedAt = Date.now();
+    const lockedAtStart = lockPath !== '' && existsSync(lockPath);
     try {
-      return execFileSync('git', [...args], boundedExecOptions(effectiveOpts)) as unknown as string;
+      return String(execGitSync(args, effectiveOpts));
     } catch (err: unknown) {
       lastErr = err;
       const errCode = (err as NodeJS.ErrnoException).code ?? '';
@@ -129,10 +123,8 @@ export function runGitWithLockRetry(
             ? err.message
             : String(err);
 
-      // Detect a subprocess timeout (Node.js sets code ETIMEDOUT; boundedExecOptions kills with
-      // SIGKILL, which skips git's own lock cleanup — hence removeStaleLock below).
-      // When git itself hangs (not a lock conflict), we must NOT retry — surface
-      // a clear error immediately and clean up any stale lock file.
+      // A deadline: Node sets code ETIMEDOUT, and execGitSync sets it when its
+      // SIGTERM-then-SIGKILL supervisor timed git out. Never retried.
       const isTimeout =
         errCode === 'ETIMEDOUT' ||
         (err instanceof Error && err.message.includes('spawnSync git ETIMEDOUT')) ||
@@ -140,24 +132,21 @@ export function runGitWithLockRetry(
         (err instanceof Error && (err as { killed?: boolean }).killed === true);
 
       if (isTimeout) {
-        removeStaleLock();
         const cmd = `git ${args.join(' ')}`;
         const timeoutMs =
           typeof effectiveOpts === 'object' && effectiveOpts !== null && 'timeout' in effectiveOpts
             ? ((effectiveOpts as { timeout?: number }).timeout ?? 60_000)
             : 60_000;
         const timeoutSec = Math.round(timeoutMs / 1000);
-        throw new Error(`git timeout after ${timeoutSec}s: ${cmd}`);
+        const lockNote = releaseTimedOutLock(lockPath, lockedAtStart, startedAt);
+        throw new Error(`git timeout after ${timeoutSec}s: ${cmd}${lockNote}`);
       }
 
-      // Only retry on the specific stale-lock signature
+      // Only retry on the lock-contention signature. The lock belongs to
+      // another process (it blocked this one), so it is never deleted here.
       if (!lockErrorPattern.test(stderr) || attempt === maxRetries) {
         throw err;
       }
-
-      // Best-effort: remove a stale lock file if it still exists. We only do
-      // this when the error indicates the lock was the blocker — never blindly.
-      removeStaleLock();
 
       const backoffMs = backoffSchedule[attempt] ?? 4000;
       log.warn(
@@ -170,6 +159,34 @@ export function runGitWithLockRetry(
     }
   }
   throw lastErr ?? new Error('runGitWithLockRetry exhausted retries');
+}
+
+/**
+ * After a timed-out git run, remove `.git/index.lock` only when that run
+ * provably created it: absent when the run started and modified after the
+ * start. A lock that predates the run, or one this check cannot read, is left
+ * for its owner (T14676).
+ *
+ * @param lockPath - `<cwd>/.git/index.lock`, or `''` when there is no cwd.
+ * @param lockedAtStart - Whether the lock existed when the run started.
+ * @param startedAt - The run's start, epoch ms.
+ * @returns A suffix for the timeout error naming what happened to the lock, or `''`.
+ * @task T14676
+ */
+function releaseTimedOutLock(lockPath: string, lockedAtStart: boolean, startedAt: number): string {
+  if (lockPath === '') return '';
+  const stat = statSync(lockPath, { throwIfNoEntry: false });
+  if (stat === undefined) return '';
+  if (lockedAtStart || stat.mtimeMs < startedAt) {
+    return `; left ${lockPath} in place: it predates this run, so another git process owns it`;
+  }
+  try {
+    // fs, not `rm -f`: there is no rm on Windows (T12604).
+    rmSync(lockPath, { force: true });
+    return `; removed ${lockPath}, left by the killed git`;
+  } catch {
+    return `; could not remove ${lockPath}, left by the killed git`;
+  }
 }
 
 /**
@@ -475,7 +492,7 @@ export async function releaseRollbackFull(
   try {
     // Step 1: Delete remote git tag (best-effort; may not exist if push failed)
     try {
-      execFileSync('git', ['push', 'origin', `--delete`, gitTag], boundedExecOptions(gitCwd));
+      execGitSync(['push', 'origin', `--delete`, gitTag], gitCwd);
       steps.push(`Deleted remote tag ${gitTag}`);
     } catch (err: unknown) {
       const msg =
@@ -491,8 +508,7 @@ export async function releaseRollbackFull(
 
     // Step 2: Delete local git tag
     try {
-      // T14676: a write — SIGTERM first, so git removes its ref lock on timeout.
-      execFileSync(...gracefulKillExec('git', ['tag', '-d', gitTag], gitCwd));
+      execGitSync(['tag', '-d', gitTag], gitCwd);
       steps.push(`Deleted local tag ${gitTag}`);
     } catch (err: unknown) {
       const msg =
@@ -515,7 +531,7 @@ export async function releaseRollbackFull(
 
       if (logOut) {
         revertSha = logOut.split(' ')[0];
-        execFileSync(...gracefulKillExec('git', ['revert', '--no-edit', revertSha!], gitCwd));
+        execGitSync(['revert', '--no-edit', revertSha!], gitCwd);
         steps.push(`Reverted release commit ${revertSha}`);
       } else {
         steps.push(`No release commit found for ${version} — skipping revert`);

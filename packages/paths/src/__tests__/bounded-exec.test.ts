@@ -257,6 +257,43 @@ describe.skipIf(process.platform === 'win32')('gracefulKillExec (T14676)', () =>
     expect(Date.now() - started).toBeLessThan(5_000);
   }, 20_000);
 
+  it('kills itself with the signal that killed the command, and reports it', async () => {
+    const { gracefulKillExec } = await import('../exec-path.js');
+    const result = spawnSync(
+      ...gracefulKillExec('sh', ['-c', 'kill -HUP $$'], { encoding: 'utf-8', timeout: 5_000 }),
+    );
+    expect(result.signal).toBe('SIGHUP');
+    expect(result.stderr).toContain('sh was killed by SIGHUP');
+  });
+
+  it('execGitSync: a timed-out write names the git command, not the supervisor, with code ETIMEDOUT', async () => {
+    const { execGitSync, GRACEFUL_KILL_TIMEOUT_STATUS } = await import('../exec-path.js');
+    const { cwd, env } = slowCommitRepo('message-repo');
+    let caught: (Error & { code?: string; status?: number }) | undefined;
+    try {
+      execGitSync(['commit', '-q', '-m', 'x', '--', 'a.txt'], {
+        cwd,
+        env,
+        stdio: 'pipe',
+        timeout: TIMEOUT_MS,
+      });
+    } catch (err) {
+      caught = err as Error & { code?: string; status?: number };
+    }
+    expect(caught?.status).toBe(GRACEFUL_KILL_TIMEOUT_STATUS);
+    expect(caught?.code).toBe('ETIMEDOUT');
+    expect(caught?.message.split('\n')[0]).toBe('Command failed: git commit -q -m x -- a.txt');
+    expect(caught?.message).not.toContain('process.argv');
+    expect(existsSync(join(cwd, '.git', 'index.lock'))).toBe(false);
+  }, 20_000);
+
+  it('execGitSync: a failed read names the git command and runs git directly', async () => {
+    const { execGitSync } = await import('../exec-path.js');
+    expect(() =>
+      execGitSync(['rev-parse', '--verify', 'no-such-ref'], { cwd: sandbox, stdio: 'pipe' }),
+    ).toThrow(/^Command failed: git rev-parse --verify no-such-ref/);
+  });
+
   it('passes stdin, stdout and a non-zero exit through, and runs directly with no timeout', async () => {
     const { gracefulKillExec } = await import('../exec-path.js');
     expect(

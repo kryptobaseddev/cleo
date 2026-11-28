@@ -35,7 +35,7 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execGitSync } from '@cleocode/paths';
 import { and, count, desc, eq, sql } from 'drizzle-orm';
 import { createPage } from '../pagination.js';
 import { getProjectRoot, resolveCleoDir } from '../paths.js';
@@ -1242,16 +1242,12 @@ export async function pushRelease(
     }
   }
 
-  execFileSync(
-    'git',
-    ['push', targetRemote, '--follow-tags'],
-    boundedExecOptions({
-      cwd: projectRoot,
-      timeout: 60000,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    }),
-  );
+  execGitSync(['push', targetRemote, '--follow-tags'], {
+    cwd: projectRoot,
+    timeout: 60000,
+    encoding: 'utf-8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
 
   return {
     version: normalizedVersion,
