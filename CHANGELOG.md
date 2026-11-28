@@ -1,5 +1,17 @@
 # Changelog
 
+## [2026.11.20] (2026-11-28)
+
+### Fixed
+
+- a timed-out git write no longer leaves a stale .git/index.lock that fails the next git call _(provenance: [T14676](https://github.com/kryptobaseddev/cleo/search?q=T14676&type=commits))_
+- cleo session end no longer reads the whole sessions table after its write, which aborted at the 1.5 GB heap on a large store _(provenance: [T14680](https://github.com/kryptobaseddev/cleo/search?q=T14680&type=commits))_
+- cleo session start no longer reads the whole sessions table, which exhausted the 1.5 GB heap on a store with thousands of sessions _(provenance: [T14453](https://github.com/kryptobaseddev/cleo/search?q=T14453&type=commits))_
+- a synchronous gh, git or ps call can no longer block the CLI past its timeout _(provenance: [T14670](https://github.com/kryptobaseddev/cleo/search?q=T14670&type=commits))_
+- cleo code, cleo nexus analyze and cleo doctor name each tree-sitter grammar that did not load and the command that restores it _(provenance: [T14665](https://github.com/kryptobaseddev/cleo/search?q=T14665&type=commits))_
+- cleo worktree prune now disposes clean detached worktrees with only build output, destroy takes --path, and projects declare build output in build.outputPaths _(provenance: [T14627](https://github.com/kryptobaseddev/cleo/search?q=T14627&type=commits))_
+- The taskless-worktree process-use probe no longer treats an lsof warning about an unrelated mount as a failed probe, and its keep reason names the lsof failure _(provenance: [T14677](https://github.com/kryptobaseddev/cleo/search?q=T14677&type=commits))_
+
 ## [2026.11.19] (2026-11-28)
 
 ### Fixed
