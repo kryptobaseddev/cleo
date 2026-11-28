@@ -554,7 +554,8 @@ const GIT_GLOBAL_OPTIONS_WITH_VALUE: ReadonlySet<string> = new Set([
  *
  * A verb in a fixed read-only list, or the listing form of a mixed verb
  * (`branch --list`, `tag -l`, `worktree list`, `config --get`,
- * `symbolic-ref <name>`, `stash list`, …), is a read. Anything else,
+ * `symbolic-ref <name>`, `stash list`, …), is a read; a delete, rename or
+ * create flag beside a list flag (`branch -D -a x`) still writes. Anything else,
  * including an unknown verb, is a write: misreading a read costs one
  * `node` start, misreading a write leaves a lock.
  *
@@ -582,6 +583,27 @@ export function isGitWriteInvocation(args: readonly string[]): boolean {
   const sub = positionals[0];
   switch (verb) {
     case 'branch':
+      // A delete, rename, copy or upstream flag writes even beside a list flag (`branch -d -r x`).
+      if (
+        has(
+          '-d',
+          '-D',
+          '--delete',
+          '-m',
+          '-M',
+          '--move',
+          '-c',
+          '-C',
+          '--copy',
+          '-f',
+          '--force',
+          '-u',
+          '--set-upstream-to',
+          '--unset-upstream',
+          '--edit-description',
+        )
+      )
+        return true;
       return !(
         rest.length === 0 ||
         has(
@@ -604,6 +626,26 @@ export function isGitWriteInvocation(args: readonly string[]): boolean {
         )
       );
     case 'tag':
+      // A delete or create flag writes even beside a list flag (`tag -d v1 -n`).
+      if (
+        has(
+          '-d',
+          '--delete',
+          '-a',
+          '--annotate',
+          '-s',
+          '--sign',
+          '-u',
+          '--local-user',
+          '-f',
+          '--force',
+          '-m',
+          '--message',
+          '-F',
+          '--file',
+        )
+      )
+        return true;
       return !(
         rest.length === 0 ||
         has(

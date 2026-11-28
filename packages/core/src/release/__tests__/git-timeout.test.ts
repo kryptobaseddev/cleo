@@ -16,7 +16,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -235,7 +235,7 @@ describe('runGitWithLockRetry — supervisor timeout', () => {
   });
 });
 
-describe('runGitWithLockRetry — only removes a lock its own run created (T14676)', () => {
+describe('runGitWithLockRetry — never deletes index.lock on a timeout (T14676)', () => {
   let repo: string;
   let lock: string;
 
@@ -253,41 +253,51 @@ describe('runGitWithLockRetry — only removes a lock its own run created (T1467
   const timeoutErr = (): Error =>
     Object.assign(new Error('spawnSync git ETIMEDOUT'), { code: 'ETIMEDOUT' });
 
-  it('removes a lock the timed-out run created, and says so', () => {
+  /** A real, separate process takes `lock` (as an IDE or a concurrent commit would). */
+  async function concurrentProcessTakesLock(): Promise<() => void> {
+    const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    return () => {
+      actual.execFileSync(process.execPath, [
+        '-e',
+        `require('node:fs').writeFileSync(${JSON.stringify(lock)}, '', { flag: 'wx' })`,
+      ]);
+    };
+  }
+
+  it.each([
+    [['commit', '-m', 'x']],
+    [['status', '--porcelain']],
+    [['push', 'origin', 'main']],
+  ])('a lock another process took during a timed-out %j survives, and is named', async (args) => {
+    const takeLock = await concurrentProcessTakesLock();
     mockExecFileSync.mockImplementation(() => {
-      writeFileSync(lock, '');
+      takeLock();
       throw timeoutErr();
     });
-    expect(() =>
-      runGitWithLockRetry(['commit', '-m', 'x'], { cwd: repo, stdio: 'pipe' }),
-    ).toThrowError(
-      /git timeout after \d+s: git commit -m x; removed .*index\.lock, left by the killed git/,
+    expect(() => runGitWithLockRetry(args, { cwd: repo, stdio: 'pipe' })).toThrowError(
+      /git timeout after \d+s: git .*; .*index\.lock exists and may be stale/,
     );
-    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(lock)).toBe(true);
   });
 
-  it('leaves a lock that was there before the run, and names it', () => {
+  it('a lock that was there before the timed-out run survives', () => {
     writeFileSync(lock, '');
     mockExecFileSync.mockImplementation(() => {
       throw timeoutErr();
     });
     expect(() =>
       runGitWithLockRetry(['commit', '-m', 'x'], { cwd: repo, stdio: 'pipe' }),
-    ).toThrowError(/left .*index\.lock in place: it predates this run/);
+    ).toThrowError(/index\.lock exists and may be stale/);
     expect(existsSync(lock)).toBe(true);
   });
 
-  it('leaves a lock created during the run but modified before it started', () => {
+  it('a timeout with no lock left names none', () => {
     mockExecFileSync.mockImplementation(() => {
-      writeFileSync(lock, '');
-      const past = new Date(Date.now() - 60_000);
-      utimesSync(lock, past, past);
       throw timeoutErr();
     });
     expect(() =>
       runGitWithLockRetry(['commit', '-m', 'x'], { cwd: repo, stdio: 'pipe' }),
-    ).toThrowError(/in place: it predates this run/);
-    expect(existsSync(lock)).toBe(true);
+    ).toThrowError(/^git timeout after \d+s: git commit -m x$/);
   });
 
   it('never deletes the lock that blocked a lock-conflict retry', () => {

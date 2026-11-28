@@ -46,6 +46,14 @@ describe('isGitWriteInvocation (T14676)', () => {
     [['push', 'origin', '--delete', 'v1']],
     [['-c', 'core.quotePath=false', 'rm', '--cached', 'x']],
     [['some-future-verb']],
+    // A delete or rename flag beats a list flag (review of #3022 at 32dd585).
+    [['branch', '-d', '-r', 'origin/x']],
+    [['branch', '-D', '-a', 'x']],
+    [['branch', '-v', '-D', 'x']],
+    [['branch', '--list', '-m', 'a', 'b']],
+    [['branch', '--delete', '--remotes', 'origin/x']],
+    [['tag', '-d', 'v1', '-n']],
+    [['tag', '--list', '--delete', 'v1']],
   ])('%j is a write', (args) => {
     expect(isGitWriteInvocation(args)).toBe(true);
   });

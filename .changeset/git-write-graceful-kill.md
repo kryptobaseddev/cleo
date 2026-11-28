@@ -25,10 +25,11 @@ A failure names the git command, never the supervisor, and a supervisor
 timeout carries `code: 'ETIMEDOUT'`. A command killed by another signal kills
 the supervisor with the same signal.
 
-`runGitWithLockRetry` no longer deletes `index.lock` blindly. After a timeout
-it removes the lock only when its own run created it (absent at the start,
-modified after), otherwise it leaves the lock and names it in the error. It
-never deletes the lock that blocked a lock-conflict retry.
+`runGitWithLockRetry` no longer deletes `index.lock`. Its timed-out git got
+SIGTERM and removed its own lock, and a lock still there may be a live one
+another process (an IDE, a concurrent commit) took, so a timeout names the
+lock as possibly stale and removes nothing. A lock-conflict retry never
+deletes the lock that blocked it either.
 
 `isGhTimeout` now keys on `ETIMEDOUT` only, since the kill signal is SIGKILL
 and a bare SIGKILL or SIGTERM comes from some other killer.

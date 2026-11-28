@@ -17,7 +17,7 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { boundedExecOptions, execGitSync } from '@cleocode/paths';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
@@ -60,9 +60,8 @@ const log = getLogger('release');
  *
  * The run goes through `execGitSync`, so a timed-out write gets SIGTERM, a
  * grace period, then SIGKILL, and git removes its own lock. A timeout is
- * never retried. When a lock is still there after one, it is removed only
- * when this run provably created it (absent when the run started, modified
- * after); otherwise it is left and the timeout error names it.
+ * never retried, and it never deletes a lock: a lock still there may belong
+ * to another process, so the timeout error names it instead.
  *
  * @param args Arguments for `git` (e.g. `['add', 'CHANGELOG.md']`).
  * @param opts Options passed to `execFileSync` (cwd, encoding, stdio…).
@@ -109,8 +108,6 @@ export function runGitWithLockRetry(
 
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const startedAt = Date.now();
-    const lockedAtStart = lockPath !== '' && existsSync(lockPath);
     try {
       return String(execGitSync(args, effectiveOpts));
     } catch (err: unknown) {
@@ -138,7 +135,7 @@ export function runGitWithLockRetry(
             ? ((effectiveOpts as { timeout?: number }).timeout ?? 60_000)
             : 60_000;
         const timeoutSec = Math.round(timeoutMs / 1000);
-        const lockNote = releaseTimedOutLock(lockPath, lockedAtStart, startedAt);
+        const lockNote = describeLockAfterTimeout(lockPath);
         throw new Error(`git timeout after ${timeoutSec}s: ${cmd}${lockNote}`);
       }
 
@@ -162,31 +159,19 @@ export function runGitWithLockRetry(
 }
 
 /**
- * After a timed-out git run, remove `.git/index.lock` only when that run
- * provably created it: absent when the run started and modified after the
- * start. A lock that predates the run, or one this check cannot read, is left
- * for its owner (T14676).
+ * After a timed-out git run, name `.git/index.lock` when it is present, and
+ * remove nothing (T14676). The run's own git got SIGTERM and a grace period,
+ * so it removed its own lock unless SIGKILL was needed; a lock still there may
+ * be that stale lock or a live one another process (an IDE, a concurrent
+ * commit) took meanwhile, and nothing here can tell them apart safely.
  *
  * @param lockPath - `<cwd>/.git/index.lock`, or `''` when there is no cwd.
- * @param lockedAtStart - Whether the lock existed when the run started.
- * @param startedAt - The run's start, epoch ms.
- * @returns A suffix for the timeout error naming what happened to the lock, or `''`.
+ * @returns A suffix for the timeout error naming the lock, or `''`.
  * @task T14676
  */
-function releaseTimedOutLock(lockPath: string, lockedAtStart: boolean, startedAt: number): string {
-  if (lockPath === '') return '';
-  const stat = statSync(lockPath, { throwIfNoEntry: false });
-  if (stat === undefined) return '';
-  if (lockedAtStart || stat.mtimeMs < startedAt) {
-    return `; left ${lockPath} in place: it predates this run, so another git process owns it`;
-  }
-  try {
-    // fs, not `rm -f`: there is no rm on Windows (T12604).
-    rmSync(lockPath, { force: true });
-    return `; removed ${lockPath}, left by the killed git`;
-  } catch {
-    return `; could not remove ${lockPath}, left by the killed git`;
-  }
+function describeLockAfterTimeout(lockPath: string): string {
+  if (lockPath === '' || !existsSync(lockPath)) return '';
+  return `; ${lockPath} exists and may be stale: remove it only once no git process is running in that repository`;
 }
 
 /**
