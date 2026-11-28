@@ -126,6 +126,7 @@ import {
   taskConflictError,
   taskVersion,
 } from './task-version.js';
+import type { TaskRow } from './tasks-schema.js';
 import * as schema from './tasks-schema.js';
 import { assertTwinCollapseWritable, bareCounterOf, mirrorCounterToBare } from './twin-collapse.js';
 import { runHeartbeatWrite, withWriteRetry } from './with-retry.js';
@@ -1532,6 +1533,28 @@ function sessionScopeTypeSql(scopeJson: typeof schema.sessions.scopeJson): SQL {
   return sql`(CASE WHEN ${scopeJson} IS NULL OR ${scopeJson} = '' OR NOT json_valid(${scopeJson}) THEN 'global' WHEN json_type(${scopeJson}) = 'null' THEN 'global' WHEN json_type(${scopeJson}) = 'object' THEN json_extract(${scopeJson}, '$.type') END)`;
 }
 
+/**
+ * `queryTasks({ summary: true })` columns (T14682): every task column but the
+ * free text a ranking or a briefing never reads.
+ */
+const {
+  description: _description,
+  notesJson: _notesJson,
+  acceptanceJson: _acceptanceJson,
+  filesJson: _filesJson,
+  verificationJson: _verificationJson,
+  ...SUMMARY_TASK_COLUMNS
+} = getTableColumns(schema.tasks);
+
+/** The left-out text of a summary row, read back as empty. */
+const SUMMARY_TASK_TEXT = {
+  description: null,
+  notesJson: null,
+  acceptanceJson: null,
+  filesJson: null,
+  verificationJson: null,
+} as const satisfies Partial<TaskRow>;
+
 function renameRecordKey(fromId: string): string {
   return `renamed_from:tasks_tasks:${fromId}`;
 }
@@ -2296,6 +2319,23 @@ async function createOwnedSqliteDataAccessor(
         conditions.push(ne(schema.tasks.status, 'archived'));
       }
 
+      // T14453: targeted reads, so a caller never loads every task to pick a few.
+      if (filters.ids !== undefined)
+        conditions.push(
+          filters.ids.length > 0 ? inArray(schema.tasks.id, [...filters.ids]) : sql`0`,
+        );
+      if (filters.descendantOf !== undefined) {
+        const t = schema.tasks;
+        // UNION (not UNION ALL) ends a cyclic parent chain (T12307).
+        conditions.push(
+          sql`${t.id} IN (WITH RECURSIVE subtree(id) AS (
+            SELECT ${t.id} FROM ${t} WHERE ${t.parentId} = ${filters.descendantOf} AND ${t.status} != 'archived'
+            UNION
+            SELECT ${t.id} FROM ${t} JOIN subtree ON ${t.parentId} = subtree.id WHERE ${t.status} != 'archived'
+          ) SELECT id FROM subtree)`,
+        );
+      }
+
       if (filters.priority) conditions.push(eq(schema.tasks.priority, filters.priority));
       if (filters.type) conditions.push(eq(schema.tasks.type, filters.type));
       if (filters.phase) conditions.push(eq(schema.tasks.phase, filters.phase));
@@ -2373,20 +2413,33 @@ async function createOwnedSqliteDataAccessor(
           break;
         }
         default:
-          // position ASC, createdAt ASC (default)
-          orderClause = sql`${schema.tasks.position} ASC, ${schema.tasks.createdAt} ASC`;
+          // position ASC, createdAt ASC, id ASC (default; T14682: the id makes a
+          // capped read's cut deterministic)
+          orderClause = sql`${schema.tasks.position} ASC, ${schema.tasks.createdAt} ASC, ${schema.tasks.id} ASC`;
       }
 
-      let query = db.select().from(schema.tasks).where(where).orderBy(orderClause);
-
-      if (filters.limit !== undefined) {
-        query = query.limit(filters.limit) as typeof query;
-      }
-      if (filters.offset !== undefined) {
-        query = query.offset(filters.offset) as typeof query;
-      }
-
-      const rows = await query.all();
+      // SQLite reads LIMIT -1 as "no limit", so both projections page alike.
+      const limit = filters.limit ?? -1;
+      const offset = filters.offset ?? 0;
+      const rows: TaskRow[] = filters.summary
+        ? (
+            await db
+              .select(SUMMARY_TASK_COLUMNS)
+              .from(schema.tasks)
+              .where(where)
+              .orderBy(orderClause)
+              .limit(limit)
+              .offset(offset)
+              .all()
+          ).map((row) => ({ ...row, ...SUMMARY_TASK_TEXT }))
+        : await db
+            .select()
+            .from(schema.tasks)
+            .where(where)
+            .orderBy(orderClause)
+            .limit(limit)
+            .offset(offset)
+            .all();
       const tasks = rows.map(rowToTask);
 
       // Load dependencies and relations with full ID set for cross-task refs
@@ -2552,6 +2605,36 @@ async function createOwnedSqliteDataAccessor(
         await loadRelationsForTasks(db, tasks);
       }
       return tasks;
+    },
+
+    async countSubtreeCompletion(
+      rootIds: readonly string[],
+    ): Promise<Map<string, { total: number; finished: number }>> {
+      const counts = new Map<string, { total: number; finished: number }>(
+        rootIds.map((id) => [id, { total: 0, finished: 0 }]),
+      );
+      if (rootIds.length === 0) return counts;
+      const nativeDb = await requireNativeDb();
+      const placeholders = rootIds.map(() => '?').join(', ');
+      // UNION (not UNION ALL) dedupes on (root, id), ending a cyclic chain (T12307).
+      const rows = nativeDb
+        .prepare(
+          `WITH RECURSIVE subtree(root, id) AS (
+            SELECT parent_id, id FROM tasks_tasks
+            WHERE parent_id IN (${placeholders}) AND status != 'archived'
+            UNION
+            SELECT subtree.root, t.id FROM tasks_tasks t
+            JOIN subtree ON t.parent_id = subtree.id
+            WHERE t.status != 'archived'
+          )
+          SELECT subtree.root AS root, COUNT(*) AS total,
+                 SUM(CASE WHEN t.status IN ('done', 'cancelled') THEN 1 ELSE 0 END) AS finished
+          FROM subtree JOIN tasks_tasks t ON t.id = subtree.id
+          GROUP BY subtree.root`,
+        )
+        .all(...rootIds) as Array<{ root: string; total: number; finished: number }>;
+      for (const row of rows) counts.set(row.root, { total: row.total, finished: row.finished });
+      return counts;
     },
 
     async getDependents(taskId: string): Promise<Task[]> {

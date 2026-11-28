@@ -42,9 +42,11 @@ vi.mock('../../memory/dream-cycle.js', () => ({
 // Imports
 // ============================================================================
 
+import type { DataAccessor } from '@cleocode/contracts';
 import { isTestFixtureOrigin } from '@cleocode/contracts';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { computeBriefing } from '../briefing.js';
+import { subtreeCompletionFromFixture } from './helpers/subtree-completion-fixture.js';
 
 // ============================================================================
 // Helpers
@@ -74,6 +76,13 @@ function makeEpic(id: string, title: string, origin?: string | null) {
 function buildMockAccessor(tasks: unknown[]) {
   return {
     queryTasks: vi.fn().mockResolvedValue({ tasks, total: tasks.length }),
+    // T14453: epic completion is one count query on the accessor.
+    countSubtreeCompletion: vi.fn(function (
+      this: Pick<DataAccessor, 'queryTasks'>,
+      ids: readonly string[],
+    ) {
+      return subtreeCompletionFromFixture(this, ids);
+    }),
     getMetaValue: vi.fn().mockResolvedValue(null),
     getActiveSession: vi.fn().mockResolvedValue(null),
     resolveCurrentSession: vi.fn().mockResolvedValue(null),

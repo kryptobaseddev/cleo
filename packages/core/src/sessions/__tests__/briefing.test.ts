@@ -29,8 +29,11 @@ vi.mock('../../lifecycle/pipeline.js', () => ({
   getPipeline: vi.fn().mockImplementation(() => Promise.resolve(mockPipeline)),
 }));
 
+import type { DataAccessor, TaskQueryFilters } from '@cleocode/contracts';
 import { getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
 import { computeBriefing } from '../briefing.js';
+import { subtreeCompletionFromFixture } from './helpers/subtree-completion-fixture.js';
+import { queryTasksFromFixture } from './helpers/task-query-fixture.js';
 
 // ---------------------------------------------------------------------------
 // Shared test data
@@ -148,7 +151,16 @@ function setupMockAccessor(tasks: unknown[] = makeMockTasks(), meta: Record<stri
     resolveCurrentSession: vi.fn().mockResolvedValue(null),
     upsertSingleSession: vi.fn().mockResolvedValue(undefined),
     removeSingleSession: vi.fn().mockResolvedValue(undefined),
-    queryTasks: vi.fn().mockImplementation(() => Promise.resolve({ tasks, total: tasks.length })),
+    queryTasks: vi.fn((filters?: TaskQueryFilters) =>
+      Promise.resolve(queryTasksFromFixture(tasks, filters)),
+    ),
+    // T14453: epic completion is one count query on the accessor.
+    countSubtreeCompletion: vi.fn(function (
+      this: Pick<DataAccessor, 'queryTasks'>,
+      ids: readonly string[],
+    ) {
+      return subtreeCompletionFromFixture(this, ids);
+    }),
     loadTasks: vi.fn().mockResolvedValue([]),
     loadSingleTask: vi.fn((id: string) => Promise.resolve(tasks.find((t) => t.id === id) ?? null)),
     getMetaValue: vi
@@ -326,7 +338,16 @@ describe('computeBriefing scope filtering', () => {
       resolveCurrentSession: vi.fn().mockResolvedValue(null),
       upsertSingleSession: vi.fn().mockResolvedValue(undefined),
       removeSingleSession: vi.fn().mockResolvedValue(undefined),
-      queryTasks: vi.fn().mockImplementation(() => Promise.resolve({ tasks, total: tasks.length })),
+      queryTasks: vi.fn((filters?: TaskQueryFilters) =>
+        Promise.resolve(queryTasksFromFixture(tasks, filters)),
+      ),
+      // T14453: epic completion is one count query on the accessor.
+      countSubtreeCompletion: vi.fn(function (
+        this: Pick<DataAccessor, 'queryTasks'>,
+        ids: readonly string[],
+      ) {
+        return subtreeCompletionFromFixture(this, ids);
+      }),
       loadSingleTask: vi.fn((id: string) =>
         Promise.resolve(tasks.find((t) => t.id === id) ?? null),
       ),
@@ -366,7 +387,16 @@ describe('computeBriefing scope filtering', () => {
     const tasks = makeMockTasks();
     const mockAccessor = {
       loadSessions: vi.fn().mockResolvedValue([]),
-      queryTasks: vi.fn().mockResolvedValue({ tasks, total: tasks.length }),
+      queryTasks: vi.fn((filters?: TaskQueryFilters) =>
+        Promise.resolve(queryTasksFromFixture(tasks, filters)),
+      ),
+      // T14453: epic completion is one count query on the accessor.
+      countSubtreeCompletion: vi.fn(function (
+        this: Pick<DataAccessor, 'queryTasks'>,
+        ids: readonly string[],
+      ) {
+        return subtreeCompletionFromFixture(this, ids);
+      }),
       loadSingleTask: vi.fn((id: string) =>
         Promise.resolve(tasks.find((t) => t.id === id) ?? null),
       ),

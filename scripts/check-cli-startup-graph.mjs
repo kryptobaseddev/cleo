@@ -129,12 +129,14 @@ const DRIZZLE_CJS = /\/drizzle-orm\/.*\.cjs$/;
  *   whose `hook` fast path skips the CLI bootstrap) instead of the built CLI entry.
  * @property {string} [input] - Stdin for the command; `{project}` is replaced with
  *   the sandbox project directory.
- * @property {{ sessions: number, debriefKb: number, doneTasks?: number, taskKb?: number }} [seedEndedSessions] - Run in a
+ * @property {{ sessions: number, debriefKb: number, doneTasks?: number, pendingTasks?: number, taskKb?: number }} [seedEndedSessions] - Run in a
  *   project of its own whose store first gets this many ended sessions, each with a
  *   debrief of this size: the large-store shape whose whole-table session reads
  *   exhausted a 1.5 GB heap (T14453). `doneTasks` also seeds that many done
  *   tasks with `taskKb` descriptions: the shape whose whole-table task read
- *   the session end handoff made (T14680).
+ *   the session end handoff made (T14680). `pendingTasks` seeds that many open
+ *   tasks too: the open population the briefing and handoff read is capped
+ *   (T14679, T14682).
  * @property {number} maxModules - Budget of loaded `file:` modules (the ratchet).
  * @property {number} maxRssMb - Ceiling on peak resident set size, in MB.
  */
@@ -505,6 +507,10 @@ export const PROBES = Object.freeze([
     // and paged on the id, so no step touches every debrief: 830 modules on
     // ubuntu-latest. The store is settled first (see seedEndedSessions): the
     // one-time row-identity fill of the seeded rows read as 340-348 MB.
+    // T14679 · T14682: its briefing read every task row (queryTasks({})); it now
+    // reads at most OPEN_SCOPE_TASK_CAP open summary rows, ids and counts, so
+    // the store also holds 8,000 done and 5,000 pending tasks (8 KB each):
+    // 816 modules and 242 MB RSS on ubuntu-latest.
     name: 'session-start-large-store',
     args: [
       'session',
@@ -517,10 +523,16 @@ export const PROBES = Object.freeze([
       'probe-large',
     ],
     needsProject: true,
-    seedEndedSessions: { sessions: 2000, debriefKb: 64 },
+    seedEndedSessions: {
+      sessions: 2000,
+      debriefKb: 64,
+      doneTasks: 8000,
+      pendingTasks: 5000,
+      taskKb: 8,
+    },
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 915,
+    maxModules: 900,
     maxRssMb: 300,
   },
   {
@@ -536,7 +548,14 @@ export const PROBES = Object.freeze([
     args: ['session', 'end', '--quiet'],
     needsProject: true,
     ownSession: true,
-    seedEndedSessions: { sessions: 2000, debriefKb: 64, doneTasks: 8000, taskKb: 8 },
+    // T14682: and 5,000 pending tasks, read as capped summary rows.
+    seedEndedSessions: {
+      sessions: 2000,
+      debriefKb: 64,
+      doneTasks: 8000,
+      pendingTasks: 5000,
+      taskKb: 8,
+    },
     forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
     maxModules: 850,
@@ -760,6 +779,18 @@ function seedEndedSessions(sandbox, project, seed) {
       for (let i = 0; i < seed.doneTasks; i++) {
         const at = new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString();
         insertTask.run(`T${900000 + i}`, `seed task ${i}`, description, at);
+      }
+    }
+    if (seed.pendingTasks) {
+      // T14682: open tasks, the population the open-task reads are capped over.
+      const insertOpen = db.prepare(
+        `INSERT INTO tasks_tasks (id, title, description, status, priority, created_at)
+         VALUES (?, ?, ?, 'pending', 'medium', ?)`,
+      );
+      const description = 'z'.repeat((seed.taskKb ?? 1) * 1024);
+      for (let i = 0; i < seed.pendingTasks; i++) {
+        const at = new Date(Date.UTC(2026, 1, 1) + i * 1000).toISOString();
+        insertOpen.run(`T${800000 + i}`, `open seed task ${i}`, description, at);
       }
     }
     db.exec('COMMIT');

@@ -331,6 +331,12 @@ export class UmbrellaDataAccessor implements DataAccessor {
     return (await this.tasks()).getSubtree(rootId);
   }
 
+  async countSubtreeCompletion(
+    rootIds: readonly string[],
+  ): Promise<Map<string, { total: number; finished: number }>> {
+    return (await this.tasks()).countSubtreeCompletion(rootIds);
+  }
+
   async getDependents(taskId: string): Promise<Task[]> {
     return (await this.tasks()).getDependents(taskId);
   }

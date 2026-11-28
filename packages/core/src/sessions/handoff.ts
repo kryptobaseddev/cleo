@@ -120,7 +120,7 @@ export async function computeHandoff(
   // T14680: only the open tasks in the session's scope, never every task row.
   // Every handoff field below reads only non-terminal in-scope tasks, and the
   // ranking loads any dependency outside this set by id.
-  const tasks = await loadOpenScopeTasks(accessor, session.scope);
+  const { tasks } = await loadOpenScopeTasks(accessor, session.scope);
   // Ranking leverage counts open dependents store-wide, as it did over every
   // row (terminal rows never counted), so a scoped session ranks against all
   // open tasks; a global one already holds them.
@@ -128,7 +128,7 @@ export async function computeHandoff(
     tasks.length > 0 &&
     session.scope.type !== 'global' &&
     (session.scope.rootTaskId ?? session.scope.epicId)
-      ? await loadOpenScopeTasks(accessor, undefined)
+      ? (await loadOpenScopeTasks(accessor, undefined)).tasks
       : tasks;
 
   // Get decisions recorded during this session
