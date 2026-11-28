@@ -16,7 +16,12 @@
  * @task T12605
  */
 
-import type { StdioOptions } from 'node:child_process';
+import {
+  type ExecFileSyncOptions,
+  type ExecFileSyncOptionsWithStringEncoding,
+  execFileSync,
+  type StdioOptions,
+} from 'node:child_process';
 import { accessSync, constants, statSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 
@@ -401,4 +406,389 @@ export function boundedExecOptions<T extends BoundableExecOptions>(
     env: { ...(options?.env ?? process.env), ...NON_INTERACTIVE_EXEC_ENV },
   };
   return options === undefined ? bounded : ({ ...options, ...bounded } as T);
+}
+
+/** How long a timed-out command gets between SIGTERM and SIGKILL in {@link gracefulKillExec} (T14676). */
+export const GRACEFUL_KILL_GRACE_MS = 5_000;
+
+/** Exit status {@link gracefulKillExec}'s supervisor returns when the command timed out (as coreutils `timeout`). */
+export const GRACEFUL_KILL_TIMEOUT_STATUS = 124;
+
+/** Extra time the outer exec gives the supervisor past timeout + grace before it SIGKILLs the supervisor. */
+const SUPERVISOR_MARGIN_MS = 5_000;
+
+/** Environment variables that carry the timeout and grace to the supervisor (removed before the command runs). */
+const SUPERVISOR_TIMEOUT_ENV = 'CLEO_GRACEFUL_TIMEOUT_MS';
+const SUPERVISOR_GRACE_ENV = 'CLEO_GRACEFUL_GRACE_MS';
+
+/**
+ * The supervisor `node -e` runs: spawn the command on the inherited stdio,
+ * SIGTERM it at the timeout, SIGKILL it after the grace, and exit with its
+ * status, {@link GRACEFUL_KILL_TIMEOUT_STATUS} when it timed out, or by the
+ * same signal (else `128 + n`) when something else killed it. One line, so
+ * {@link execGitSync} can cut it out of an error message.
+ */
+const SUPERVISOR_SCRIPT = [
+  'const [cmd, ...a] = process.argv.slice(1);',
+  `const t = Number(process.env.${SUPERVISOR_TIMEOUT_ENV}); const g = Number(process.env.${SUPERVISOR_GRACE_ENV});`,
+  `const env = { ...process.env }; delete env.${SUPERVISOR_TIMEOUT_ENV}; delete env.${SUPERVISOR_GRACE_ENV};`,
+  "const c = require('node:child_process').spawn(cmd, a, { stdio: 'inherit', env });",
+  'let late = false;',
+  "const timer = setTimeout(() => { late = true; c.kill('SIGTERM'); setTimeout(() => c.kill('SIGKILL'), g); }, t);",
+  "c.on('error', (e) => { process.stderr.write(e.message + '\\n'); process.exit(127); });",
+  "c.on('exit', (code, signal) => { clearTimeout(timer);",
+  `if (late) { process.stderr.write(cmd + ' timed out after ' + t + 'ms\\n'); process.exit(${GRACEFUL_KILL_TIMEOUT_STATUS}); }`,
+  "if (signal) { process.stderr.write(cmd + ' was killed by ' + signal + '\\n');",
+  "const n = require('node:os').constants.signals[signal] || 0; process.kill(process.pid, signal); setTimeout(() => process.exit(128 + n), 100); return; }",
+  'process.exit(code ?? 1); });',
+].join(' ');
+
+/**
+ * A bounded sync exec of a command that writes a lockfile (a git write:
+ * `worktree add`, `branch -D`/`-m`, `tag -d`, `revert`), which on timeout
+ * gets SIGTERM, a grace period, then SIGKILL (T14676).
+ *
+ * {@link boundedExecOptions} SIGKILLs at the timeout, which skips git's own
+ * signal handler that removes `.git/index.lock` and ref locks, so the next
+ * git call in that repository fails with "File exists". A sync exec can send
+ * only one signal, so this runs the command under a small `node` supervisor
+ * that sends SIGTERM at the timeout and SIGKILL `graceMs` later; the outer
+ * exec stays bounded by {@link boundedExecOptions} (timeout + grace + margin)
+ * in case the supervisor itself wedges. A supervisor timeout exits
+ * {@link GRACEFUL_KILL_TIMEOUT_STATUS}; a command killed by another signal
+ * kills the supervisor with that signal. The supervisor costs one `node`
+ * start (~90 ms), so git callers go through {@link execGitSync} or
+ * {@link boundedGitExec}, which use it for writes only. A timeout of `0` (no
+ * timeout) runs the command directly.
+ *
+ * @param command - The command (e.g. `git`).
+ * @param args - Its arguments.
+ * @param options - The caller's exec options; `timeout` defaults to {@link BOUNDED_EXEC_DEFAULT_TIMEOUT_MS}.
+ * @param graceMs - Time between SIGTERM and SIGKILL. @defaultValue {@link GRACEFUL_KILL_GRACE_MS}
+ * @returns The file, arguments and options to pass to `execFileSync`/`spawnSync`.
+ * @example
+ * ```ts
+ * execFileSync(...gracefulKillExec('git', ['tag', '-d', tag], { cwd, encoding: 'utf-8', timeout: 60_000 }));
+ * ```
+ * @task T14676
+ */
+export function gracefulKillExec<T extends BoundableExecOptions>(
+  command: string,
+  args: readonly string[],
+  options: T,
+  graceMs: number = GRACEFUL_KILL_GRACE_MS,
+): [string, string[], T] {
+  const timeout = options.timeout ?? BOUNDED_EXEC_DEFAULT_TIMEOUT_MS;
+  if (timeout <= 0) return [command, [...args], boundedExecOptions(options)];
+  return [
+    process.execPath,
+    ['-e', SUPERVISOR_SCRIPT, command, ...args],
+    boundedExecOptions({
+      ...options,
+      timeout: timeout + graceMs + SUPERVISOR_MARGIN_MS,
+      env: {
+        ...(options.env ?? process.env),
+        [SUPERVISOR_TIMEOUT_ENV]: String(timeout),
+        [SUPERVISOR_GRACE_ENV]: String(graceMs),
+      },
+    }),
+  ];
+}
+
+/** Git verbs that never take a lockfile (optional index refreshes are off; see {@link boundedGitExec}). */
+const GIT_READ_VERBS: ReadonlySet<string> = new Set([
+  'archive',
+  'blame',
+  'cat-file',
+  'check-attr',
+  'check-ignore',
+  'check-ref-format',
+  'cherry',
+  'count-objects',
+  'describe',
+  'diff',
+  'diff-files',
+  'diff-index',
+  'diff-tree',
+  'for-each-ref',
+  'fsck',
+  'grep',
+  'hash-object',
+  'help',
+  'log',
+  'ls-files',
+  'ls-remote',
+  'ls-tree',
+  'merge-base',
+  'merge-tree',
+  'name-rev',
+  'patch-id',
+  'range-diff',
+  'rev-list',
+  'rev-parse',
+  'shortlog',
+  'show',
+  'show-branch',
+  'show-ref',
+  'status',
+  'var',
+  'verify-commit',
+  'verify-tag',
+  'version',
+  'whatchanged',
+]);
+
+/** Global git options that take a separate value (`git -C <dir> …`). */
+const GIT_GLOBAL_OPTIONS_WITH_VALUE: ReadonlySet<string> = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+]);
+
+/**
+ * Whether a git invocation may write a lockfile (`index.lock`, a ref lock,
+ * `config.lock`, `packed-refs.lock`), so a timeout must give git SIGTERM
+ * before SIGKILL (T14676).
+ *
+ * A verb in a fixed read-only list, or the listing form of a mixed verb
+ * (`branch --list`, `tag -l`, `worktree list`, `config --get`,
+ * `symbolic-ref <name>`, `stash list`, …), is a read; a delete, rename or
+ * create flag beside a list flag (`branch -D -a x`) still writes. Anything else,
+ * including an unknown verb, is a write: misreading a read costs one
+ * `node` start, misreading a write leaves a lock.
+ *
+ * @param args - Git arguments, without `git`.
+ * @returns True when the invocation may write a lockfile.
+ * @example
+ * ```ts
+ * isGitWriteInvocation(['branch', '-D', 'x']); // true
+ * isGitWriteInvocation(['-C', dir, 'worktree', 'list', '--porcelain']); // false
+ * ```
+ * @task T14676
+ */
+export function isGitWriteInvocation(args: readonly string[]): boolean {
+  let i = 0;
+  while (i < args.length && (args[i] ?? '').startsWith('-')) {
+    i += GIT_GLOBAL_OPTIONS_WITH_VALUE.has(args[i] ?? '') ? 2 : 1;
+  }
+  const verb = args[i];
+  if (verb === undefined) return false; // `git --version`, `git --exec-path`
+  if (GIT_READ_VERBS.has(verb)) return false;
+  const rest = args.slice(i + 1);
+  const has = (...flags: string[]): boolean =>
+    rest.some((a) => flags.some((f) => a === f || (f.startsWith('--') && a.startsWith(`${f}=`))));
+  const positionals = rest.filter((a) => !a.startsWith('-'));
+  const sub = positionals[0];
+  switch (verb) {
+    case 'branch':
+      // A delete, rename, copy or upstream flag writes even beside a list flag (`branch -d -r x`).
+      if (
+        has(
+          '-d',
+          '-D',
+          '--delete',
+          '-m',
+          '-M',
+          '--move',
+          '-c',
+          '-C',
+          '--copy',
+          '-f',
+          '--force',
+          '-u',
+          '--set-upstream-to',
+          '--unset-upstream',
+          '--edit-description',
+        )
+      )
+        return true;
+      return !(
+        rest.length === 0 ||
+        has(
+          '--list',
+          '-l',
+          '--show-current',
+          '-a',
+          '--all',
+          '-r',
+          '--remotes',
+          '-v',
+          '-vv',
+          '--verbose',
+          '--contains',
+          '--no-contains',
+          '--merged',
+          '--no-merged',
+          '--points-at',
+          '--format',
+        )
+      );
+    case 'tag':
+      // A delete or create flag writes even beside a list flag (`tag -d v1 -n`).
+      if (
+        has(
+          '-d',
+          '--delete',
+          '-a',
+          '--annotate',
+          '-s',
+          '--sign',
+          '-u',
+          '--local-user',
+          '-f',
+          '--force',
+          '-m',
+          '--message',
+          '-F',
+          '--file',
+        )
+      )
+        return true;
+      return !(
+        rest.length === 0 ||
+        has(
+          '-l',
+          '--list',
+          '-n',
+          '--contains',
+          '--no-contains',
+          '--merged',
+          '--no-merged',
+          '--points-at',
+          '--format',
+        )
+      );
+    case 'worktree':
+      return sub !== 'list';
+    case 'config':
+      if (sub === 'get' || sub === 'list') return false;
+      if (
+        has(
+          '--get',
+          '--get-all',
+          '--get-regexp',
+          '--get-urlmatch',
+          '--get-color',
+          '--get-colorbool',
+          '--list',
+          '-l',
+        )
+      )
+        return false;
+      return !(
+        positionals.length === 1 &&
+        !has(
+          '--unset',
+          '--unset-all',
+          '--add',
+          '--replace-all',
+          '--remove-section',
+          '--rename-section',
+          '-e',
+          '--edit',
+        )
+      );
+    case 'symbolic-ref':
+      return has('-d', '--delete') || positionals.length >= 2;
+    case 'remote':
+      return !(sub === undefined || sub === 'show' || sub === 'get-url');
+    case 'stash':
+      return !(sub === 'list' || sub === 'show');
+    case 'sparse-checkout':
+      return sub !== 'list';
+    case 'notes':
+      return !(sub === undefined || sub === 'list' || sub === 'show');
+    case 'reflog':
+      return sub === 'expire' || sub === 'delete';
+    case 'push':
+      return !has('--dry-run', '-n');
+    default:
+      return true;
+  }
+}
+
+/**
+ * The file, arguments and options for a bounded sync git exec (T14676): a
+ * write ({@link isGitWriteInvocation}) runs under {@link gracefulKillExec}, a
+ * read runs `git` directly with {@link boundedExecOptions} and
+ * `GIT_OPTIONAL_LOCKS=0`, so a read never takes the opportunistic
+ * `index.lock` a `git status` or `git diff` refresh would.
+ *
+ * Pass the result to `spawnSync`; for `execFileSync` use {@link execGitSync},
+ * which also names the git command in a failure.
+ *
+ * @param args - Git arguments, without `git`.
+ * @param options - The caller's exec options.
+ * @returns The file, arguments and options to pass to `spawnSync`.
+ * @task T14676
+ */
+export function boundedGitExec<T extends BoundableExecOptions>(
+  args: readonly string[],
+  options: T,
+): [string, string[], T] {
+  if (isGitWriteInvocation(args)) return gracefulKillExec('git', args, options);
+  return [
+    'git',
+    [...args],
+    boundedExecOptions({
+      ...options,
+      env: { ...(options.env ?? process.env), GIT_OPTIONAL_LOCKS: '0' },
+    }),
+  ];
+}
+
+/**
+ * Restate a failed {@link boundedGitExec} run as the git command: cut the
+ * supervisor out of `message`, and set `code: 'ETIMEDOUT'` when the
+ * supervisor timed the command out, so timeout checks read it like a
+ * direct exec's deadline.
+ *
+ * @param err - The error `execFileSync` threw.
+ * @returns The same error.
+ */
+function asGitError(err: unknown): unknown {
+  if (!(err instanceof Error)) return err;
+  const supervisor = `${process.execPath} -e ${SUPERVISOR_SCRIPT} `;
+  if (!err.message.includes(supervisor)) return err;
+  err.message = err.message.replace(supervisor, '');
+  const e = err as Error & { code?: string; status?: number | null };
+  if (e.status === GRACEFUL_KILL_TIMEOUT_STATUS && e.code === undefined) e.code = 'ETIMEDOUT';
+  return err;
+}
+
+/**
+ * `execFileSync('git', args, options)`, bounded by {@link boundedGitExec}: a
+ * timed-out write gets SIGTERM, a grace period, then SIGKILL, so git removes
+ * its own locks (T14676). A failure names the git command (never the
+ * supervisor), and a supervisor timeout carries `code: 'ETIMEDOUT'`.
+ *
+ * @param args - Git arguments, without `git`.
+ * @param options - The caller's `execFileSync` options.
+ * @returns What `execFileSync` returns for those options.
+ * @throws The `execFileSync` error when git fails or times out.
+ * @example
+ * ```ts
+ * execGitSync(['branch', '-D', branch], { cwd, encoding: 'utf-8', timeout: 60_000 });
+ * ```
+ * @task T14676
+ */
+export function execGitSync(
+  args: readonly string[],
+  options: ExecFileSyncOptionsWithStringEncoding,
+): string;
+export function execGitSync(
+  args: readonly string[],
+  options?: ExecFileSyncOptions,
+): string | Buffer;
+export function execGitSync(
+  args: readonly string[],
+  options: ExecFileSyncOptions = {},
+): string | Buffer {
+  try {
+    return execFileSync(...boundedGitExec(args, options));
+  } catch (err) {
+    throw asGitError(err);
+  }
 }

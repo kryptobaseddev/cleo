@@ -62,10 +62,14 @@ describe('partial worktree recovery', () => {
       ['install'],
       expect.objectContaining({ cwd: worktreePath, timeout: 120_000 }),
     );
+    // A git write runs under the SIGTERM-then-SIGKILL supervisor (T14676).
     expect(execFileSyncMock).toHaveBeenCalledWith(
-      'git',
-      ['worktree', 'unlock', worktreePath],
-      expect.objectContaining({ cwd: tmpDir, timeout: 10_000 }),
+      process.execPath,
+      ['-e', expect.any(String), 'git', 'worktree', 'unlock', worktreePath],
+      expect.objectContaining({
+        cwd: tmpDir,
+        env: expect.objectContaining({ CLEO_GRACEFUL_TIMEOUT_MS: '10000' }),
+      }),
     );
     expect(existsSync(join(adminDir, 'index.lock'))).toBe(false);
   });
