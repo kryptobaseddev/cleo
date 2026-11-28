@@ -83,7 +83,8 @@ vi.mock('../../store/data-accessor.js', async (importOriginal) => {
 import { sessionStart } from '../../session/engine-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
-import { loadOpenScopeTasks } from '../../tasks/task-next.js';
+import { loadOpenScopeTasks, OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
+import { writeFocusState } from '../focus-state-store.js';
 import { getLastHandoff } from '../handoff.js';
 
 /** More than one page of ended sessions (the page size is 50). */
@@ -229,7 +230,8 @@ function task(id: string, overrides: Partial<Task>): Task {
   return {
     id,
     title: `Work item ${id}`,
-    description: '',
+    // A real description, so a summary row that drops it is tested (T14682 F3).
+    description: `Long-form notes for ${id}: why it matters and how to verify it.`,
     status: 'pending',
     priority: 'medium',
     type: 'task',
@@ -327,14 +329,22 @@ describe('loadOpenScopeTasks is filtered in SQL, capped and summary-only (T14682
     const accessor = await getTaskAccessor(tempDir);
     taskCalls.length = 0;
 
-    const all = await loadOpenScopeTasks(accessor, undefined);
+    const { tasks: all, total, truncated } = await loadOpenScopeTasks(accessor, undefined);
     expect(all.map((t) => t.id).sort()).toEqual(['T9100', 'T9102', 'T9104']);
-    // Summary rows: the free text is left out.
+    expect({ total, truncated }).toEqual({ total: 3, truncated: false });
+    // Summary rows leave out the free text a full read carries.
+    const full = (await accessor.queryTasks({ ids: ['T9102'] })).tasks[0];
+    expect(full?.description).toContain('Long-form notes for T9102');
     for (const t of all) expect(t.description).toBe('');
 
     const capped = await loadOpenScopeTasks(accessor, undefined, 2);
-    expect(capped).toHaveLength(2);
-    expect(capped.map((t) => t.id)).toEqual(all.slice(0, 2).map((t) => t.id));
+    expect(capped.tasks).toHaveLength(2);
+    expect(capped.tasks.map((t) => t.id)).toEqual(all.slice(0, 2).map((t) => t.id));
+    // A cut is never silent: the total and the flag say so.
+    expect({ total: capped.total, truncated: capped.truncated }).toEqual({
+      total: 3,
+      truncated: true,
+    });
   });
 
   it('reads a rooted scope without any finished row and through finished parents', async () => {
@@ -343,7 +353,8 @@ describe('loadOpenScopeTasks is filtered in SQL, capped and summary-only (T14682
     taskCalls.length = 0;
 
     const scoped = await loadOpenScopeTasks(accessor, { type: 'epic', epicId: 'T9100' });
-    expect(scoped.map((t) => t.id).sort()).toEqual(['T9100', 'T9102', 'T9104']);
+    expect(scoped.tasks.map((t) => t.id).sort()).toEqual(['T9100', 'T9102', 'T9104']);
+    expect(scoped.total).toBe(3);
     // The finished T9101/T9103 are excluded in SQL, not loaded and dropped.
     for (const call of taskCalls) expect(call.rows).toBeLessThanOrEqual(3);
   });
@@ -355,8 +366,91 @@ describe('loadOpenScopeTasks is filtered in SQL, capped and summary-only (T14682
     await accessor.upsertSingleTask(task('T9106', { parentId: 'T9105', type: 'subtask' }));
 
     const scoped = await loadOpenScopeTasks(accessor, { type: 'epic', epicId: 'T9100' });
-    expect(scoped.map((t) => t.id)).not.toContain('T9106');
+    expect(scoped.tasks.map((t) => t.id)).not.toContain('T9106');
     // It is still open work in the global scope.
-    expect((await loadOpenScopeTasks(accessor, undefined)).map((t) => t.id)).toContain('T9106');
+    expect((await loadOpenScopeTasks(accessor, undefined)).tasks.map((t) => t.id)).toContain(
+      'T9106',
+    );
+  });
+});
+
+/** Open filler tasks, more than OPEN_SCOPE_TASK_CAP, ahead of the epic by position. */
+const OPEN_FILLER = OPEN_SCOPE_TASK_CAP + 50;
+
+/**
+ * More open tasks than the cap (T14682): {@link OPEN_FILLER} root tasks at
+ * positions 1..N, then epic T9300 (position N+100) with open children T9301
+ * and T9302 past the cap by position. Raw inserts: thousands of accessor
+ * writes would take minutes.
+ */
+async function seedPastTheCap(): Promise<void> {
+  const accessor = await getTaskAccessor(tempDir);
+  await accessor.upsertSingleTask(
+    task('T9300', { type: 'epic', status: 'blocked', position: OPEN_FILLER + 100 }),
+  );
+  await accessor.upsertSingleTask(
+    task('T9301', { parentId: 'T9300', position: OPEN_FILLER + 101 }),
+  );
+  await accessor.upsertSingleTask(
+    task('T9302', { parentId: 'T9300', position: OPEN_FILLER + 102 }),
+  );
+  const db = getNativeTasksDb(tempDir)!;
+  const insert = db.prepare(
+    `INSERT INTO tasks_tasks (id, title, description, status, priority, type, position, created_at, updated_at)
+     VALUES (?, ?, '', 'pending', 'medium', 'task', ?, ?, ?)`,
+  );
+  const at = new Date(Date.UTC(2026, 0, 1)).toISOString();
+  db.exec('BEGIN');
+  for (let i = 0; i < OPEN_FILLER; i++) insert.run(`T${20000 + i}`, `Filler ${i}`, i + 1, at, at);
+  db.exec('COMMIT');
+}
+
+describe('a capped briefing keeps its scope and focus, and says it was capped (T14682)', () => {
+  it('lists a scoped epic whose tasks lie past the global cap, and warns that ranking was capped', async () => {
+    await seedPastTheCap();
+    const { computeBriefing } = await import('../briefing.js');
+
+    const scopedBriefing = await computeBriefing(tempDir, {
+      scope: 'epic:T9300',
+      maxNextTasks: 10,
+    });
+    // The epic holds 3 open tasks, far under the cap: its scope is read rooted.
+    expect(scopedBriefing.nextTasks.map((next) => next.id).sort()).toEqual(['T9301', 'T9302']);
+    expect(scopedBriefing.taskCap).toEqual({
+      cap: OPEN_SCOPE_TASK_CAP,
+      scopeTotal: 3,
+      globalTotal: OPEN_FILLER + 3,
+    });
+    expect(scopedBriefing.warnings?.some((w) => w.startsWith('W_TASKS_CAPPED'))).toBe(true);
+
+    const globalBriefing = await computeBriefing(tempDir, { scope: 'global' });
+    expect(globalBriefing.taskCap).toEqual({
+      cap: OPEN_SCOPE_TASK_CAP,
+      scopeTotal: OPEN_FILLER + 3,
+    });
+    const capped = globalBriefing.warnings?.find((w) => w.startsWith('W_TASKS_CAPPED'));
+    expect(capped).toContain(`the first ${OPEN_SCOPE_TASK_CAP} of ${OPEN_FILLER + 3} open tasks`);
+  });
+
+  it('keeps a focused task that lies past the cap as the current task', async () => {
+    await seedPastTheCap();
+    const accessor = await getTaskAccessor(tempDir);
+    await writeFocusState(accessor, 'ses_focus_past_cap', {
+      currentTask: 'T9302',
+      currentPhase: null,
+      blockedUntil: null,
+      sessionNote: null,
+      sessionNotes: [],
+      nextAction: null,
+      primarySession: 'ses_focus_past_cap',
+    });
+    const { computeBriefing } = await import('../briefing.js');
+
+    const briefing = await computeBriefing(tempDir, {
+      scope: 'global',
+      activeSessionId: 'ses_focus_past_cap',
+    });
+    expect(briefing.currentTask?.id).toBe('T9302');
+    expect(briefing.staleFocus).toBeUndefined();
   });
 });

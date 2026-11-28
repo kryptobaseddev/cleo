@@ -209,7 +209,11 @@ export async function loadRankingContext(
 /** Terminal statuses, excluded in SQL by {@link loadOpenScopeTasks}. */
 const TERMINAL = [...TERMINAL_TASK_STATUSES];
 
-/** `queryTasks`' default order: position ascending (nulls first), then createdAt ascending. */
+/**
+ * `queryTasks`' default order: position ascending (nulls first), then
+ * createdAt, then id (T14682: the id makes the cap's cut deterministic).
+ * Strings compare by code unit, as SQLite's BINARY collation does.
+ */
 function byPositionThenCreated(a: Task, b: Task): number {
   const pa = a.position ?? null;
   const pb = b.position ?? null;
@@ -218,7 +222,20 @@ function byPositionThenCreated(a: Task, b: Task): number {
     if (pb === null) return 1;
     return pa - pb;
   }
-  return (a.createdAt ?? '').localeCompare(b.createdAt ?? '');
+  const ca = a.createdAt ?? '';
+  const cb = b.createdAt ?? '';
+  if (ca !== cb) return ca < cb ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/** What {@link loadOpenScopeTasks} read (T14682). */
+export interface OpenScopeTasks {
+  /** The open tasks in the scope, in `queryTasks`' default order, at most the cap. */
+  tasks: Task[];
+  /** How many open tasks the scope holds, before the cap. */
+  total: number;
+  /** True when `total` exceeds the rows returned: the cap cut the list. */
+  truncated: boolean;
 }
 
 /**
@@ -245,30 +262,38 @@ export const OPEN_SCOPE_TASK_CAP = 2000;
  * @param accessor - Task store.
  * @param scope - Session scope; undefined means global.
  * @param cap - Most rows returned; {@link OPEN_SCOPE_TASK_CAP} by default.
- * @returns Non-terminal tasks within the scope, at most `cap`.
+ * @returns The non-terminal tasks within the scope (at most `cap`), how many
+ *   the scope holds, and whether the cap cut the list, so a caller can say so.
  * @example
  * ```ts
- * const open = await loadOpenScopeTasks(accessor, session.scope);
+ * const { tasks, truncated } = await loadOpenScopeTasks(accessor, session.scope);
  * ```
  */
 export async function loadOpenScopeTasks(
   accessor: Pick<DataAccessor, 'queryTasks'>,
   scope: Pick<SessionScope, 'type' | 'rootTaskId' | 'epicId' | 'explicitTaskIds'> | undefined,
   cap: number = OPEN_SCOPE_TASK_CAP,
-): Promise<Task[]> {
+): Promise<OpenScopeTasks> {
   const open = { excludeStatus: TERMINAL, summary: true, limit: cap } as const;
   const rootId = scope && scope.type !== 'global' ? (scope.rootTaskId ?? scope.epicId) : undefined;
-  if (!rootId) return (await accessor.queryTasks(open)).tasks;
+  if (!rootId) {
+    const { tasks, total } = await accessor.queryTasks(open);
+    return { tasks, total, truncated: total > tasks.length };
+  }
 
   const named = [rootId, ...(scope?.explicitTaskIds ?? [])];
-  const [subtree, listed] = await Promise.all([
+  const [subtree, listed, namedDescendants] = await Promise.all([
     accessor.queryTasks({ ...open, descendantOf: rootId }),
     accessor.queryTasks({ ...open, ids: named }),
+    // Named ids that are also descendants, counted once in the total.
+    accessor.queryTasks({ ...open, ids: named, descendantOf: rootId, limit: 0 }),
   ]);
   const byId = new Map<string, Task>();
   for (const t of [...listed.tasks, ...subtree.tasks]) byId.set(t.id, t);
-  return [...byId.values()]
+  const tasks = [...byId.values()]
     .filter((t) => !TERMINAL_TASK_STATUSES.has(t.status))
     .sort(byPositionThenCreated)
     .slice(0, cap);
+  const total = Math.max(tasks.length, subtree.total + listed.total - namedDescendants.total);
+  return { tasks, total, truncated: total > tasks.length };
 }

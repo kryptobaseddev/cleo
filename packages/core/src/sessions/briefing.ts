@@ -41,6 +41,7 @@ import {
 import type { LessonEntry } from '../memory/lessons.js';
 import type { SessionMemoryContext } from '../memory/session-memory.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
+import { pushWarning } from '../output.js';
 import { truncateString } from '../render/helpers.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -48,7 +49,12 @@ import {
   getReadinessDependencyBlockers,
   loadReadinessDependencyLookup,
 } from '../tasks/dependency-check.js';
-import { loadOpenScopeTasks, rankReadyTasks, resolveRankingPhase } from '../tasks/task-next.js';
+import {
+  loadOpenScopeTasks,
+  OPEN_SCOPE_TASK_CAP,
+  rankReadyTasks,
+  resolveRankingPhase,
+} from '../tasks/task-next.js';
 import {
   readLiveFocus,
   resolveFocusSessionId,
@@ -278,6 +284,13 @@ export interface SessionBriefing {
   pipelineStage?: PipelineStageInfo;
   warnings?: string[];
   /**
+   * Present when an open-task read hit {@link OPEN_SCOPE_TASK_CAP} (T14682):
+   * the cap and how many open tasks the scope (and, for a scoped briefing, the
+   * store) holds. Tasks past the cap are not listed; a `W_TASKS_CAPPED` warning
+   * says so in `warnings` and in the envelope.
+   */
+  taskCap?: { cap: number; scopeTotal: number; globalTotal?: number };
+  /**
    * The focus pointer, when it names a done, cancelled, archived or missing
    * task (T12684). `currentTask` is then null; the envelope carries a
    * `W_STALE_FOCUS` warning.
@@ -348,11 +361,24 @@ export async function computeBriefing(
   params: SessionBriefingShowParams = {},
 ): Promise<SessionBriefing> {
   const accessor = await getTaskAccessor(projectRoot);
+  // Determine scope
+  const scopeFilter = await parseScope(params.scope, accessor);
+  const scopeRoot = scopeFilter?.type === 'epic' ? scopeFilter.epicId : undefined;
+
   // T14453 · T14682: only the open tasks, as capped summary rows (the shared
   // read the session end handoff uses). Every section below reports open work;
   // what it needs from finished tasks (dependency status, epic completion,
   // docs scope, handoff suggestions) is read by id, by subtree or as a count.
-  const tasks = await loadOpenScopeTasks(accessor, undefined);
+  // A scoped briefing reads its scope rooted, so the cap applies within the
+  // scope; ranking leverage still counts open dependents store-wide, as the
+  // session end handoff does, so the global open list joins the population.
+  const scoped = await loadOpenScopeTasks(
+    accessor,
+    scopeRoot ? { type: 'epic', epicId: scopeRoot } : undefined,
+  );
+  const global = scopeRoot ? await loadOpenScopeTasks(accessor, undefined) : scoped;
+  const tasks = scoped.tasks;
+  const population = scopeRoot ? unionById(scoped.tasks, global.tasks) : tasks;
   // T11345 — read the PER-SESSION focus_state for the briefing's session.
   // Precedence: an explicitly named params.activeSessionId → THE focus-key
   // rule (T12501: the caller's bound session; the legacy key only when
@@ -361,20 +387,35 @@ export async function computeBriefing(
   // T12684: the one validating focus reader — a pointer to a finished task
   // (archived included, which the task listing below omits) comes back stale.
   // Build task map for quick lookups
-  const taskMap = new Map(tasks.map((task) => [task.id, task]));
-  const dependencyLookup = await loadReadinessDependencyLookup(tasks, accessor);
+  const taskMap = new Map(population.map((task) => [task.id, task]));
   // T12698: reuse the loaded task map — only an unlisted (archived) pointer
   // costs a lookup.
   const liveFocus = await readLiveFocus(accessor, focusSessionId, taskMap);
   const focus = (
     liveFocus.state ? { ...liveFocus.state, currentTask: liveFocus.currentTask } : undefined
   ) as TaskWorkStateExt | undefined;
+  // T14682: the focused task is read by id whatever the cap, so a focus past
+  // it is still the current task (and its dependencies are still assessed).
+  const focusId = focus?.currentTask;
+  if (focusId && !taskMap.has(focusId)) {
+    for (const task of (await accessor.queryTasks({ ids: [focusId], summary: true })).tasks)
+      if (task.id === focusId) taskMap.set(task.id, task);
+  }
+  const dependencyLookup = await loadReadinessDependencyLookup([...taskMap.values()], accessor);
 
-  // Determine scope
-  const scopeFilter = await parseScope(params.scope, accessor);
-
-  // Compute in-scope task IDs (undefined = all tasks in scope)
-  const scopeTaskIds = await getScopeTaskIdSet(scopeFilter, accessor);
+  // Compute in-scope task IDs (undefined = all tasks in scope): the scope's
+  // open tasks, every section below iterating open tasks.
+  const scopeTaskIds = scopeRoot
+    ? new Set([scopeRoot, ...scoped.tasks.map((task) => task.id)])
+    : undefined;
+  // T14682: a capped read is never silent.
+  const taskCap = [scoped, ...(scopeRoot ? [global] : [])].some((read) => read.truncated)
+    ? {
+        cap: OPEN_SCOPE_TASK_CAP,
+        scopeTotal: scoped.total,
+        ...(scopeRoot ? { globalTotal: global.total } : {}),
+      }
+    : undefined;
 
   let knowledgeHealth: KnowledgeHealth;
   try {
@@ -492,7 +533,7 @@ export async function computeBriefing(
   const staleFocus = liveFocus.staleFocus;
 
   // 3. Next tasks — the SAME ranking as `cleo next` (T12661), capped at 3 (T9974)
-  const nextTasks = await computeNextTasks(projectRoot, accessor, tasks, {
+  const nextTasks = await computeNextTasks(projectRoot, accessor, population, {
     maxTasks: params.maxNextTasks ?? 3,
     scopeTaskIds,
   });
@@ -692,6 +733,21 @@ export async function computeBriefing(
         .join(', ')}`,
     );
   }
+  if (taskCap) {
+    // T14682: name the totals and the cap, in the briefing and the envelope.
+    const scopeLabel = scopeRoot ? `open tasks in epic:${scopeRoot}` : 'open tasks';
+    const parts = [
+      ...(scoped.truncated ? [`the first ${taskCap.cap} of ${scoped.total} ${scopeLabel}`] : []),
+      ...(scopeRoot && global.truncated
+        ? [`ranking leverage over the first ${taskCap.cap} of ${global.total} open tasks`]
+        : []),
+    ];
+    // @sync-invariant none:local-only advisory read-path warning; the briefing writes nothing
+    const message = `W_TASKS_CAPPED: the briefing read ${parts.join(' and ')}; tasks past the cap are not listed.`;
+    warnings.push(message);
+    // @sync-invariant none:local-only advisory read-path warning; the briefing writes nothing
+    pushWarning({ code: 'W_TASKS_CAPPED', severity: 'warn', message, context: taskCap });
+  }
   if (currentTaskInfo?.blockedBy?.length) {
     warnings.push(
       `Focused task ${currentTaskInfo.id} is blocked by: ${currentTaskInfo.blockedBy.join(', ')}`,
@@ -733,6 +789,7 @@ export async function computeBriefing(
     urgentTasks,
     ...(pipelineStage && { pipelineStage }),
     ...(warnings.length > 0 && { warnings }),
+    ...(taskCap && { taskCap }),
     ...(staleFocus && { staleFocus }),
     ...(memoryContext && { memoryContext }),
     ...(bundle && { bundle }),
@@ -839,24 +896,10 @@ async function parseScope(
   return undefined;
 }
 
-/**
- * Compute the set of in-scope task IDs for briefing filtering.
- * Returns undefined for global/unscoped (meaning all tasks are in scope).
- */
-async function getScopeTaskIdSet(
-  scopeFilter: { type: 'global' | 'epic'; epicId?: string } | undefined,
-  accessor: DataAccessor,
-): Promise<Set<string> | undefined> {
-  if (!scopeFilter || scopeFilter.type === 'global') {
-    return undefined; // All tasks in scope
-  }
-
-  const rootId = scopeFilter.epicId;
-  if (!rootId) return undefined;
-  // Every section filtered by this set iterates open tasks, so the open scope
-  // is the whole answer (T14682: one capped SQL subtree read).
-  const open = await loadOpenScopeTasks(accessor, { type: 'epic', epicId: rootId });
-  return new Set([rootId, ...open.map((task) => task.id)]);
+/** The tasks of `a` then those of `b` not already in `a` (T14682). */
+function unionById(a: readonly Task[], b: readonly Task[]): Task[] {
+  const seen = new Set(a.map((task) => task.id));
+  return [...a, ...b.filter((task) => !seen.has(task.id))];
 }
 
 /**

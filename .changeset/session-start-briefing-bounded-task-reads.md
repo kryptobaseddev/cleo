@@ -18,7 +18,15 @@ scope reads the open subtree through `queryTasks({ descendantOf })` and never
 loads finished rows. It returns summary rows (no description, notes,
 acceptance, files or verification) and stops at `OPEN_SCOPE_TASK_CAP` (2,000)
 rows in `queryTasks`' default order. An open task under an archived parent
-stays out of a rooted scope, as it was under `queryTasks({})`. Every section it reports is open work. What it needs
+stays out of a rooted scope, as it was under `queryTasks({})`.
+
+A cut is never silent. `loadOpenScopeTasks` returns `{ tasks, total, truncated }`,
+and the briefing then carries a `taskCap` field and a `W_TASKS_CAPPED` warning
+(in its `warnings` and the envelope's `meta.warnings`) naming the total and
+the cap. A scoped briefing reads its scope rooted, so the cap applies within
+the scope, as the session end handoff does. The focused task is always read by
+id, so a focus past the cap is still the current task. The default task order
+breaks position and createdAt ties by id, so the cap's cut is deterministic. Every section it reports is open work. What it needs
 from finished tasks is read in targeted ways:
 
 - dependency status: by id, as before

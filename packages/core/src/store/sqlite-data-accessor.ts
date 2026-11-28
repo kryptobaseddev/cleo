@@ -2413,8 +2413,9 @@ async function createOwnedSqliteDataAccessor(
           break;
         }
         default:
-          // position ASC, createdAt ASC (default)
-          orderClause = sql`${schema.tasks.position} ASC, ${schema.tasks.createdAt} ASC`;
+          // position ASC, createdAt ASC, id ASC (default; T14682: the id makes a
+          // capped read's cut deterministic)
+          orderClause = sql`${schema.tasks.position} ASC, ${schema.tasks.createdAt} ASC, ${schema.tasks.id} ASC`;
       }
 
       // SQLite reads LIMIT -1 as "no limit", so both projections page alike.
