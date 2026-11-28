@@ -126,6 +126,7 @@ import {
   taskConflictError,
   taskVersion,
 } from './task-version.js';
+import type { TaskRow } from './tasks-schema.js';
 import * as schema from './tasks-schema.js';
 import { assertTwinCollapseWritable, bareCounterOf, mirrorCounterToBare } from './twin-collapse.js';
 import { runHeartbeatWrite, withWriteRetry } from './with-retry.js';
@@ -1532,6 +1533,28 @@ function sessionScopeTypeSql(scopeJson: typeof schema.sessions.scopeJson): SQL {
   return sql`(CASE WHEN ${scopeJson} IS NULL OR ${scopeJson} = '' OR NOT json_valid(${scopeJson}) THEN 'global' WHEN json_type(${scopeJson}) = 'null' THEN 'global' WHEN json_type(${scopeJson}) = 'object' THEN json_extract(${scopeJson}, '$.type') END)`;
 }
 
+/**
+ * `queryTasks({ summary: true })` columns (T14682): every task column but the
+ * free text a ranking or a briefing never reads.
+ */
+const {
+  description: _description,
+  notesJson: _notesJson,
+  acceptanceJson: _acceptanceJson,
+  filesJson: _filesJson,
+  verificationJson: _verificationJson,
+  ...SUMMARY_TASK_COLUMNS
+} = getTableColumns(schema.tasks);
+
+/** The left-out text of a summary row, read back as empty. */
+const SUMMARY_TASK_TEXT = {
+  description: null,
+  notesJson: null,
+  acceptanceJson: null,
+  filesJson: null,
+  verificationJson: null,
+} as const satisfies Partial<TaskRow>;
+
 function renameRecordKey(fromId: string): string {
   return `renamed_from:tasks_tasks:${fromId}`;
 }
@@ -2394,16 +2417,28 @@ async function createOwnedSqliteDataAccessor(
           orderClause = sql`${schema.tasks.position} ASC, ${schema.tasks.createdAt} ASC`;
       }
 
-      let query = db.select().from(schema.tasks).where(where).orderBy(orderClause);
-
-      if (filters.limit !== undefined) {
-        query = query.limit(filters.limit) as typeof query;
-      }
-      if (filters.offset !== undefined) {
-        query = query.offset(filters.offset) as typeof query;
-      }
-
-      const rows = await query.all();
+      // SQLite reads LIMIT -1 as "no limit", so both projections page alike.
+      const limit = filters.limit ?? -1;
+      const offset = filters.offset ?? 0;
+      const rows: TaskRow[] = filters.summary
+        ? (
+            await db
+              .select(SUMMARY_TASK_COLUMNS)
+              .from(schema.tasks)
+              .where(where)
+              .orderBy(orderClause)
+              .limit(limit)
+              .offset(offset)
+              .all()
+          ).map((row) => ({ ...row, ...SUMMARY_TASK_TEXT }))
+        : await db
+            .select()
+            .from(schema.tasks)
+            .where(where)
+            .orderBy(orderClause)
+            .limit(limit)
+            .offset(offset)
+            .all();
       const tasks = rows.map(rowToTask);
 
       // Load dependencies and relations with full ID set for cross-task refs

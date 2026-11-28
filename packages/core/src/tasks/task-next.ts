@@ -4,7 +4,8 @@
  * @epic T9834
  */
 
-import type { ProjectMeta, ScoreTaskContext, Task } from '@cleocode/contracts';
+import type { ProjectMeta, ScoreTaskContext, SessionScope, Task } from '@cleocode/contracts';
+import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { readFocusState, resolveFocusSessionId } from '../sessions/focus-state-store.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -203,4 +204,71 @@ export async function loadRankingContext(
       : await resolveRankingPhase(accessor, opts?.cwd);
   const ctx = buildRankingContext(tasks, dependencyLookup, { currentPhase, nowMs: opts?.nowMs });
   return { ctx, dependencyLookup, population: tasks };
+}
+
+/** Terminal statuses, excluded in SQL by {@link loadOpenScopeTasks}. */
+const TERMINAL = [...TERMINAL_TASK_STATUSES];
+
+/** `queryTasks`' default order: position ascending (nulls first), then createdAt ascending. */
+function byPositionThenCreated(a: Task, b: Task): number {
+  const pa = a.position ?? null;
+  const pb = b.position ?? null;
+  if (pa !== pb) {
+    if (pa === null) return -1;
+    if (pb === null) return 1;
+    return pa - pb;
+  }
+  return (a.createdAt ?? '').localeCompare(b.createdAt ?? '');
+}
+
+/**
+ * The most open tasks {@link loadOpenScopeTasks} reads in one call (T14682).
+ * A store with more open tasks than this ranks and lists the first ones in
+ * `queryTasks`' default order; output is unchanged up to the cap.
+ */
+export const OPEN_SCOPE_TASK_CAP = 2000;
+
+/**
+ * Load the non-terminal tasks in a session scope (T14680 · T14682).
+ *
+ * `queryTasks({})` loads every task row; a caller that only ranks or lists the
+ * work still open in a scope reads it through this helper instead. Every read
+ * is filtered in SQL, returns summary rows (no description, notes, acceptance,
+ * files or verification) and stops at `cap` rows.
+ *
+ * A global scope, or one with no root, reads the non-terminal tasks. A rooted
+ * scope reads the open root and its open descendants, reached through
+ * non-archived tasks as `queryTasks({})` reached them (an open task under an
+ * archived parent is out of scope), plus its open `explicitTaskIds`. Rows come
+ * back in `queryTasks`' default order.
+ *
+ * @param accessor - Task store.
+ * @param scope - Session scope; undefined means global.
+ * @param cap - Most rows returned; {@link OPEN_SCOPE_TASK_CAP} by default.
+ * @returns Non-terminal tasks within the scope, at most `cap`.
+ * @example
+ * ```ts
+ * const open = await loadOpenScopeTasks(accessor, session.scope);
+ * ```
+ */
+export async function loadOpenScopeTasks(
+  accessor: Pick<DataAccessor, 'queryTasks'>,
+  scope: Pick<SessionScope, 'type' | 'rootTaskId' | 'epicId' | 'explicitTaskIds'> | undefined,
+  cap: number = OPEN_SCOPE_TASK_CAP,
+): Promise<Task[]> {
+  const open = { excludeStatus: TERMINAL, summary: true, limit: cap } as const;
+  const rootId = scope && scope.type !== 'global' ? (scope.rootTaskId ?? scope.epicId) : undefined;
+  if (!rootId) return (await accessor.queryTasks(open)).tasks;
+
+  const named = [rootId, ...(scope?.explicitTaskIds ?? [])];
+  const [subtree, listed] = await Promise.all([
+    accessor.queryTasks({ ...open, descendantOf: rootId }),
+    accessor.queryTasks({ ...open, ids: named }),
+  ]);
+  const byId = new Map<string, Task>();
+  for (const t of [...listed.tasks, ...subtree.tasks]) byId.set(t.id, t);
+  return [...byId.values()]
+    .filter((t) => !TERMINAL_TASK_STATUSES.has(t.status))
+    .sort(byPositionThenCreated)
+    .slice(0, cap);
 }

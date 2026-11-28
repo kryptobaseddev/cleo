@@ -161,12 +161,27 @@ describe('judgeProbe', () => {
   it('keeps the large-store session start probe seeded and its ceiling below the regressed peak (T14453)', () => {
     const probe = PROBES.find((entry) => entry.name === 'session-start-large-store');
     expect(probe?.args.slice(0, 2)).toEqual(['session', 'start']);
-    expect(probe?.seedLargeStore?.sessions).toBeGreaterThanOrEqual(2000);
-    expect(probe?.seedLargeStore?.debriefKb).toBeGreaterThanOrEqual(64);
-    // T14679: and enough finished tasks that a whole-table task read shows.
-    expect(probe?.seedLargeStore?.finishedTasks).toBeGreaterThanOrEqual(10_000);
-    expect(probe?.seedLargeStore?.descriptionKb).toBeGreaterThanOrEqual(8);
+    expect(probe?.seedEndedSessions?.sessions).toBeGreaterThanOrEqual(2000);
+    expect(probe?.seedEndedSessions?.debriefKb).toBeGreaterThanOrEqual(64);
+    // T14679 · T14682: and enough done and pending tasks that an uncapped
+    // whole-table task read shows.
+    expect(probe?.seedEndedSessions?.doneTasks).toBeGreaterThanOrEqual(8000);
+    expect(probe?.seedEndedSessions?.pendingTasks).toBeGreaterThanOrEqual(5000);
+    expect(probe?.seedEndedSessions?.taskKb).toBeGreaterThanOrEqual(8);
     // Whole-table session reads peaked at ~1 GB RSS on this seed.
+    expect(probe?.maxRssMb).toBeLessThanOrEqual(300);
+  });
+
+  it('keeps the large-store session end probe seeded, on its own session, below the regressed peak (T14680)', () => {
+    const probe = PROBES.find((entry) => entry.name === 'session-end-large-store');
+    expect(probe?.args.slice(0, 2)).toEqual(['session', 'end']);
+    expect(probe?.ownSession).toBe(true);
+    // T14680: its handoff read every task row; the store carries many tasks.
+    expect(probe?.seedEndedSessions?.doneTasks).toBeGreaterThanOrEqual(5000);
+    // T14682: and pending tasks, which the handoff's open-task read is capped over.
+    expect(probe?.seedEndedSessions?.pendingTasks).toBeGreaterThanOrEqual(5000);
+    expect(probe?.seedEndedSessions?.sessions).toBeGreaterThanOrEqual(2000);
+    expect(probe?.seedEndedSessions?.debriefKb).toBeGreaterThanOrEqual(64);
     expect(probe?.maxRssMb).toBeLessThanOrEqual(300);
   });
 });

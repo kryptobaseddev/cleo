@@ -8,7 +8,7 @@
  * @epic T4914
  */
 
-import type { Session } from '@cleocode/contracts';
+import type { Session, TaskQueryFilters } from '@cleocode/contracts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Mock data-accessor before importing handoff module
@@ -25,6 +25,7 @@ vi.mock('../decisions.js', () => ({
 
 import { getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
 import { computeHandoff, getLastHandoff } from '../handoff.js';
+import { queryTasksFromFixture } from './helpers/task-query-fixture.js';
 
 // ---------------------------------------------------------------------------
 // Shared test data
@@ -115,7 +116,21 @@ function setupMockAccessor(sessions: Session[], tasks: unknown[] = makeMockTasks
     resolveCurrentSession: vi.fn().mockResolvedValue(null),
     upsertSingleSession: vi.fn().mockResolvedValue(undefined),
     removeSingleSession: vi.fn().mockResolvedValue(undefined),
-    queryTasks: vi.fn().mockImplementation(() => Promise.resolve({ tasks, total: tasks.length })),
+    // T14680 · T14682: the bounded reads computeHandoff makes — terminal rows,
+    // the subtree and ids narrowed as the store narrows them in SQL.
+    queryTasks: vi.fn((filters?: TaskQueryFilters) =>
+      Promise.resolve(
+        queryTasksFromFixture(
+          tasks as { id: string; status: string; parentId?: string }[],
+          filters,
+        ),
+      ),
+    ),
+    loadTasks: vi
+      .fn()
+      .mockImplementation((ids: string[]) =>
+        Promise.resolve((tasks as { id: string }[]).filter((t) => ids.includes(t.id))),
+      ),
     getMetaValue: vi
       .fn()
       .mockImplementation((key: string) => Promise.resolve(metaStore[key] ?? null)),

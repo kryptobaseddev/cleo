@@ -102,6 +102,12 @@ export interface TaskQueryFilters {
    * tasks, so a briefing reads one subtree instead of every task.
    */
   descendantOf?: string;
+  /**
+   * Summary rows (T14682): leave out `description`, `notes`, `acceptance`,
+   * `files` and `verification` (returned empty), the text a ranking or a
+   * briefing never reads, so a capped open-task read stays small per row.
+   */
+  summary?: boolean;
   limit?: number;
   offset?: number;
   orderBy?: 'position' | 'createdAt' | 'updatedAt' | 'priority';

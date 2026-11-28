@@ -129,11 +129,14 @@ const DRIZZLE_CJS = /\/drizzle-orm\/.*\.cjs$/;
  *   whose `hook` fast path skips the CLI bootstrap) instead of the built CLI entry.
  * @property {string} [input] - Stdin for the command; `{project}` is replaced with
  *   the sandbox project directory.
- * @property {{ sessions: number, debriefKb: number, finishedTasks: number, descriptionKb: number }} [seedLargeStore] -
- *   Run in a project of its own whose store first gets this many ended sessions
- *   (each with a debrief of this size) and finished tasks (each with a
- *   description of this size): the large-store shape whose whole-table session
- *   and task reads exhausted a 1.5 GB heap (T14453, T14679).
+ * @property {{ sessions: number, debriefKb: number, doneTasks?: number, pendingTasks?: number, taskKb?: number }} [seedEndedSessions] - Run in a
+ *   project of its own whose store first gets this many ended sessions, each with a
+ *   debrief of this size: the large-store shape whose whole-table session reads
+ *   exhausted a 1.5 GB heap (T14453). `doneTasks` also seeds that many done
+ *   tasks with `taskKb` descriptions: the shape whose whole-table task read
+ *   the session end handoff made (T14680). `pendingTasks` seeds that many open
+ *   tasks too: the open population the briefing and handoff read is capped
+ *   (T14679, T14682).
  * @property {number} maxModules - Budget of loaded `file:` modules (the ratchet).
  * @property {number} maxRssMb - Ceiling on peak resident set size, in MB.
  */
@@ -502,12 +505,11 @@ export const PROBES = Object.freeze([
     // peaked at ~1 GB RSS (macOS, 2026.11.19; an empty store peaks at ~215 MB);
     // a 2.2 GB store exhausted the 1.5 GB heap. Reads are now narrowed in SQL
     // and paged on the id, so no step touches every debrief: 830 modules on
-    // ubuntu-latest. The store is settled first (see seedLargeStore): the
+    // ubuntu-latest. The store is settled first (see seedEndedSessions): the
     // one-time row-identity fill of the seeded rows read as 340-348 MB.
-    // T14679: it also holds 10,000 finished tasks (8 KB descriptions, ~80 MB):
-    // the briefing loaded every task row, ~443 MB RSS on macOS (2026.11.19,
-    // tasks only); it now reads open tasks, ids and counts: 815 modules and
-    // 199 MB RSS on ubuntu-latest with both seeds.
+    // T14679 · T14682: its briefing read every task row (queryTasks({})); it now
+    // reads at most OPEN_SCOPE_TASK_CAP open summary rows, ids and counts, so
+    // the store also holds 8,000 done and 5,000 pending tasks (8 KB each).
     name: 'session-start-large-store',
     args: [
       'session',
@@ -520,10 +522,42 @@ export const PROBES = Object.freeze([
       'probe-large',
     ],
     needsProject: true,
-    seedLargeStore: { sessions: 2000, debriefKb: 64, finishedTasks: 10_000, descriptionKb: 8 },
+    seedEndedSessions: {
+      sessions: 2000,
+      debriefKb: 64,
+      doneTasks: 8000,
+      pendingTasks: 5000,
+      taskKb: 8,
+    },
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 900,
+    maxModules: 915,
+    maxRssMb: 300,
+  },
+  {
+    // T14680: `session end` on the same seeded store. After its write it read
+    // the whole sessions table six times (the `--session` lookup, the
+    // summarization read, the debrief, handoff and persist lookups, and the
+    // chain walk), so on a 2.2 GB store it aborted at the 1.5 GB heap after
+    // the end committed. Each read is now one row by id. Its handoff also read
+    // every task row (queryTasks({})); it now reads only open tasks, so the
+    // store carries 8,000 done tasks with 8 KB descriptions too. Its own
+    // session starts in the seeded store, chained to the newest seeded session.
+    name: 'session-end-large-store',
+    args: ['session', 'end', '--quiet'],
+    needsProject: true,
+    ownSession: true,
+    // T14682: and 5,000 pending tasks, read as capped summary rows.
+    seedEndedSessions: {
+      sessions: 2000,
+      debriefKb: 64,
+      doneTasks: 8000,
+      pendingTasks: 5000,
+      taskKb: 8,
+    },
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 0,
+    maxModules: 850,
     maxRssMb: 300,
   },
 ]);
@@ -709,9 +743,8 @@ function initSandboxProject(sandbox, name = 'project') {
 
 /**
  * Seed a sandbox store with ended global sessions carrying large debriefs
- * (T14453) and finished tasks carrying large descriptions (T14679). Writes the
- * throwaway store directly: the CLI has no bulk path, and creating 2,000
- * sessions and 10,000 tasks through it would take minutes.
+ * (T14453). Writes the throwaway store directly: the CLI has no bulk path, and
+ * starting and ending 2,000 sessions through it would take minutes.
  *
  * The seeded rows lack row identity, so the next open fills `uid` on every row,
  * rewriting all of them once (~350 MB RSS on CI). A real store was filled long
@@ -719,9 +752,9 @@ function initSandboxProject(sandbox, name = 'project') {
  *
  * @param {string} sandbox
  * @param {string} project - Sandbox project directory (already initialised).
- * @param {{ sessions: number, debriefKb: number, finishedTasks: number, descriptionKb: number }} seed
+ * @param {{ sessions: number, debriefKb: number }} seed
  */
-function seedLargeStore(sandbox, project, seed) {
+function seedEndedSessions(sandbox, project, seed) {
   const db = new DatabaseSync(join(project, '.cleo', 'cleo.db')); // db-open-allowed: throwaway sandbox store seeded by gate 39
   try {
     const insert = db.prepare(
@@ -735,15 +768,29 @@ function seedLargeStore(sandbox, project, seed) {
       const debrief = JSON.stringify({ handoff: { note: `seed ${i}` }, padding });
       insert.run(`ses_seed_${i}`, `seed-${i}`, at, at, debrief);
     }
-    // A done task must sit at the contribution stage (T877 invariant).
-    const insertTask = db.prepare(
-      `INSERT INTO tasks_tasks (id, title, description, status, type, pipeline_stage, created_at, updated_at, completed_at)
-       VALUES (?, ?, ?, 'done', 'task', 'contribution', ?, ?, ?)`,
-    );
-    const description = 'x'.repeat(seed.descriptionKb * 1024);
-    for (let i = 0; i < seed.finishedTasks; i++) {
-      const at = new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
-      insertTask.run(`T${100_000 + i}`, `Seeded task ${i}`, description, at, at, at);
+    if (seed.doneTasks) {
+      const insertTask = db.prepare(
+        // A done task's pipeline_stage must be `contribution` (T877 trigger).
+        `INSERT INTO tasks_tasks (id, title, description, status, pipeline_stage, priority, created_at)
+         VALUES (?, ?, ?, 'done', 'contribution', 'medium', ?)`,
+      );
+      const description = 'y'.repeat((seed.taskKb ?? 1) * 1024);
+      for (let i = 0; i < seed.doneTasks; i++) {
+        const at = new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString();
+        insertTask.run(`T${900000 + i}`, `seed task ${i}`, description, at);
+      }
+    }
+    if (seed.pendingTasks) {
+      // T14682: open tasks, the population the open-task reads are capped over.
+      const insertOpen = db.prepare(
+        `INSERT INTO tasks_tasks (id, title, description, status, priority, created_at)
+         VALUES (?, ?, ?, 'pending', 'medium', ?)`,
+      );
+      const description = 'z'.repeat((seed.taskKb ?? 1) * 1024);
+      for (let i = 0; i < seed.pendingTasks; i++) {
+        const at = new Date(Date.UTC(2026, 1, 1) + i * 1000).toISOString();
+        insertOpen.run(`T${800000 + i}`, `open seed task ${i}`, description, at);
+      }
     }
     db.exec('COMMIT');
   } finally {
@@ -970,17 +1017,18 @@ function main() {
       ? startSandboxSession(sandbox, project)
       : '';
     for (const probe of PROBES) {
-      // T13847: a probe that ends its session gets one of its own.
-      const probeSession = probe.ownSession
-        ? startSandboxSession(sandbox, project, `probe-${probe.name}`)
-        : sessionId;
       // T14453: a seeded probe gets a project of its own so its rows cannot
       // change what the other probes measure.
       let probeProject = project;
-      if (probe.seedLargeStore) {
+      if (probe.seedEndedSessions) {
         probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
-        seedLargeStore(sandbox, probeProject, probe.seedLargeStore);
+        seedEndedSessions(sandbox, probeProject, probe.seedEndedSessions);
       }
+      // T13847: a probe that ends its session gets one of its own, started in
+      // the project it runs in (T14680: the seeded one for a large-store probe).
+      const probeSession = probe.ownSession
+        ? startSandboxSession(sandbox, probeProject, `probe-${probe.name}`)
+        : sessionId;
       const result = runProbe(probe, {
         sandbox,
         tracer,

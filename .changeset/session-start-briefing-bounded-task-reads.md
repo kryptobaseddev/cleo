@@ -1,8 +1,8 @@
 ---
 id: session-start-briefing-bounded-task-reads
-tasks: [T14453, T14679]
+tasks: [T14453, T14679, T14682]
 kind: fix
-summary: "The session start briefing reads open tasks, ids and counts instead of loading every task row"
+summary: "The session start briefing and the session end handoff read capped open-task summary rows, ids and counts instead of every task row"
 ---
 
 After its write commits, `cleo session start` builds a briefing. The briefing
@@ -11,8 +11,14 @@ relations, then derived each section from that list. On a store with 10,000
 finished tasks, the briefing peaked at about 443 MB RSS, against 191 MB on an
 empty store.
 
-The briefing now loads full rows only for open tasks: everything except done,
-cancelled and archived. Every section it reports is open work. What it needs
+The briefing now reads open tasks through the shared `loadOpenScopeTasks`
+helper, the same read the session end handoff uses: everything except done,
+cancelled and archived. That helper (T14682) now filters in SQL: a rooted
+scope reads the open subtree through `queryTasks({ descendantOf })` and never
+loads finished rows. It returns summary rows (no description, notes,
+acceptance, files or verification) and stops at `OPEN_SCOPE_TASK_CAP` (2,000)
+rows in `queryTasks`' default order. An open task under an archived parent
+stays out of a rooted scope, as it was under `queryTasks({})`. Every section it reports is open work. What it needs
 from finished tasks is read in targeted ways:
 
 - dependency status: by id, as before
@@ -29,5 +35,6 @@ Knowledge coverage keeps its 2 s budget. With a published assessment it now
 reads one indexed-file row to learn whether the graph is empty, instead of
 every indexed file.
 
-Gate 39's `session-start-large-store` probe now also seeds 10,000 finished
-tasks with 8 KB descriptions, under the same 300 MB RSS ceiling.
+Gate 39's `session-start-large-store` and `session-end-large-store` probes
+now also seed 8,000 done and 5,000 pending tasks with 8 KB descriptions,
+under their 300 MB RSS ceilings.
