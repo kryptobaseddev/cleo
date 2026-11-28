@@ -18,6 +18,7 @@ import {
   AGENT_LEASE_MAX_LIFETIME_MS,
   readAgentLeasesForCleanup,
 } from '../resources/agent-lease.js';
+import { macProbeWarnings } from '../store/repair-store-files.js';
 
 /**
  * The in-use probe for one worktree's task. A worktree no task owns has no
@@ -60,8 +61,9 @@ function inside(root: string, path: string): boolean {
 
 /**
  * Prove no process has a cwd or open file in a worktree. A missing tool,
- * restricted listing, warning, timeout or failed probe keeps the worktree.
- * lsof's documented empty-match exit is 1 with empty stdout and stderr.
+ * restricted listing, warning, timeout or failed probe keeps the worktree,
+ * except a complete mount warning about another device (T14677), which is
+ * dropped. lsof's documented empty-match exit is 1 with empty stdout.
  * @param worktreePath - Directory whose complete tree is checked.
  * @returns The reason to keep it, or null for a successful empty listing.
  */
@@ -87,13 +89,22 @@ export function worktreeProcessUse(worktreePath: string): string | null {
     ['-nP', '+w', '-Fpn', '-x', 'f', '+D', canonical(worktreePath)],
     options,
   );
-  if (
-    result.error ||
-    result.signal ||
-    result.stderr.trim() !== '' ||
-    (result.status !== 0 && result.status !== 1)
-  ) {
-    return 'process usage probe unavailable or incomplete';
+  if (result.error || result.signal || (result.status !== 0 && result.status !== 1)) {
+    const cause =
+      result.error?.message ??
+      (result.signal ? `killed by ${result.signal}` : `exit ${result.status}`);
+    return `process usage probe unavailable: lsof failed (${cause})`;
+  }
+  // A mount warning for another device (an unreachable backup mount) says
+  // nothing about this tree; any other stderr leaves the listing incomplete.
+  let warnings: string;
+  try {
+    warnings = macProbeWarnings(result.stderr, [canonical(worktreePath)], []);
+  } catch {
+    warnings = result.stderr.trim();
+  }
+  if (warnings !== '') {
+    return `process usage probe incomplete: lsof warned (${warnings.split('\n')[0]?.trim()})`;
   }
   if (result.stdout.trim() !== '') return 'a process has its cwd or an open file in the worktree';
   return result.status === 1 ? null : 'process usage probe returned an inconclusive empty success';

@@ -210,8 +210,19 @@ async function checkRepairLeases(target: string, diagnostics: string[]): Promise
     );
 }
 
-/** Retain every warning except a complete mount warning proven to concern another device. */
-function macProbeWarnings(stderr: string, paths: readonly string[], diagnostics: string[]): string {
+/**
+ * Retain every lsof warning except a complete mount warning proven to concern
+ * another device (e.g. an unreachable Time Machine smbfs mount, T14677).
+ * @param stderr - lsof stderr.
+ * @param paths - Probed paths; a warning for any of their devices is kept.
+ * @param diagnostics - Receives one line per dropped unrelated warning.
+ * @returns The warnings that still make the probe incomplete, trimmed.
+ */
+export function macProbeWarnings(
+  stderr: string,
+  paths: readonly string[],
+  diagnostics: string[],
+): string {
   // Darwin dev_t is 32 bits; lsof renders mount-table devices as unsigned hexadecimal.
   const devices = new Set(
     paths.map((path) => BigInt.asUintN(32, statSync(path, { bigint: true }).dev)),
