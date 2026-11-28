@@ -62,6 +62,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { isMain } from './lib/is-main.mjs';
 
@@ -128,6 +129,10 @@ const DRIZZLE_CJS = /\/drizzle-orm\/.*\.cjs$/;
  *   whose `hook` fast path skips the CLI bootstrap) instead of the built CLI entry.
  * @property {string} [input] - Stdin for the command; `{project}` is replaced with
  *   the sandbox project directory.
+ * @property {{ sessions: number, debriefKb: number }} [seedEndedSessions] - Run in a
+ *   project of its own whose store first gets this many ended sessions, each with a
+ *   debrief of this size: the large-store shape whose whole-table session reads
+ *   exhausted a 1.5 GB heap (T14453).
  * @property {number} maxModules - Budget of loaded `file:` modules (the ratchet).
  * @property {number} maxRssMb - Ceiling on peak resident set size, in MB.
  */
@@ -490,6 +495,30 @@ export const PROBES = Object.freeze([
     maxModules: 850,
     maxRssMb: 240,
   },
+  {
+    // T14453: `session start` on a store with 2,000 ended sessions (64 KB
+    // debriefs, ~130 MB). It read the whole sessions table five times and
+    // peaked at ~1 GB RSS (macOS, 2026.11.19; an empty store peaks at ~215 MB);
+    // a 2.2 GB store exhausted the 1.5 GB heap. Reads are now narrowed in SQL,
+    // so the ceiling binds well below the regressed peak.
+    name: 'session-start-large-store',
+    args: [
+      'session',
+      'start',
+      '--scope',
+      'global',
+      '--agent',
+      'probe-large',
+      '--name',
+      'probe-large',
+    ],
+    needsProject: true,
+    seedEndedSessions: { sessions: 2000, debriefKb: 64 },
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 0,
+    maxModules: 1100,
+    maxRssMb: 400,
+  },
 ]);
 
 // ---------------------------------------------------------------------------
@@ -652,10 +681,11 @@ function sandboxEnv(home, traceOut) {
  * Create the throwaway project the `needsProject` probes run in.
  *
  * @param {string} sandbox
+ * @param {string} [name] - Directory name inside the sandbox.
  * @returns {string} Project directory.
  */
-function initSandboxProject(sandbox) {
-  const project = join(sandbox, 'project');
+function initSandboxProject(sandbox, name = 'project') {
+  const project = join(sandbox, name);
   const home = join(sandbox, 'home');
   spawnSync('git', ['init', '-q', project], { encoding: 'utf8' });
   const init = spawnSync(process.execPath, [CLI_ENTRY, 'init'], {
@@ -668,6 +698,34 @@ function initSandboxProject(sandbox) {
     throw new Error(`cleo init failed in the sandbox (exit ${init.status}):\n${init.stderr}`);
   }
   return project;
+}
+
+/**
+ * Seed a sandbox store with ended global sessions carrying large debriefs
+ * (T14453). Writes the throwaway store directly: the CLI has no bulk path, and
+ * starting and ending 2,000 sessions through it would take minutes.
+ *
+ * @param {string} project - Sandbox project directory (already initialised).
+ * @param {{ sessions: number, debriefKb: number }} seed
+ */
+function seedEndedSessions(project, seed) {
+  const db = new DatabaseSync(join(project, '.cleo', 'cleo.db')); // db-open-allowed: throwaway sandbox store seeded by gate 39
+  try {
+    const insert = db.prepare(
+      `INSERT INTO tasks_sessions (id, name, status, scope_json, started_at, ended_at, debrief_json)
+       VALUES (?, ?, 'ended', '{"type":"global"}', ?, ?, ?)`,
+    );
+    const padding = 'x'.repeat(seed.debriefKb * 1024);
+    db.exec('BEGIN');
+    for (let i = 0; i < seed.sessions; i++) {
+      const at = new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
+      const debrief = JSON.stringify({ handoff: { note: `seed ${i}` }, padding });
+      insert.run(`ses_seed_${i}`, `seed-${i}`, at, at, debrief);
+    }
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
 }
 
 /**
@@ -884,7 +942,19 @@ function main() {
       const probeSession = probe.ownSession
         ? startSandboxSession(sandbox, project, `probe-${probe.name}`)
         : sessionId;
-      const result = runProbe(probe, { sandbox, tracer, project, sessionId: probeSession });
+      // T14453: a seeded probe gets a project of its own so its rows cannot
+      // change what the other probes measure.
+      let probeProject = project;
+      if (probe.seedEndedSessions) {
+        probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
+        seedEndedSessions(probeProject, probe.seedEndedSessions);
+      }
+      const result = runProbe(probe, {
+        sandbox,
+        tracer,
+        project: probeProject,
+        sessionId: probeSession,
+      });
       results.push(result);
       const reasons = judgeProbe(probe, result);
       if (probe.noMoreModulesThan !== undefined) {

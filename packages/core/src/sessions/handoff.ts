@@ -27,7 +27,7 @@ import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { insertHandoffEntry } from '../store/session-store.js';
+import { findNewestEndedSession, insertHandoffEntry } from '../store/session-store.js';
 import { rankTasks } from '../task-tools/score-task-priority.js';
 import { loadRankingContext } from '../tasks/task-next.js';
 import { getDecisionLog } from './decisions.js';
@@ -339,60 +339,55 @@ export async function getHandoff(
   return null;
 }
 
+/** The handoff an ended session carries: its handoffJson, else its debrief's handoff. */
+function readSessionHandoff(session: Session): HandoffData | null {
+  if (typeof session.handoffJson === 'string') {
+    try {
+      return JSON.parse(session.handoffJson) as HandoffData;
+    } catch {
+      // Skip invalid handoff data
+    }
+  }
+  // T4959: debriefJson is a superset containing handoff as a nested field
+  if (typeof session.debriefJson === 'string') {
+    try {
+      const debrief = JSON.parse(session.debriefJson);
+      if (debrief?.handoff) return debrief.handoff as HandoffData;
+    } catch {
+      // Skip invalid debrief data
+    }
+  }
+  return null;
+}
+
 /**
  * Get handoff data for the most recent ended session.
- * Filters by scope if provided.
+ * Filters by scope if provided. Pages through ended sessions (T14453) instead
+ * of loading the whole table.
  */
 export async function getLastHandoff(
   projectRoot: string,
   scope?: { type: string; epicId?: string; rootTaskId?: string },
 ): Promise<{ sessionId: string; handoff: HandoffData } | null> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await accessor.loadSessions();
-
-  // Filter to ended sessions
-  let endedSessions = sessions.filter((s) => s.status === 'ended' && s.endedAt);
-
-  // Filter by scope if provided
-  if (scope) {
-    endedSessions = endedSessions.filter((s) => {
-      if (scope.type === 'global') {
-        return s.scope.type === 'global';
-      }
-      // Match against both epicId and rootTaskId for cross-layer compatibility
-      const scopeRootId = scope.epicId ?? scope.rootTaskId;
-      const sessionRootId = s.scope.rootTaskId ?? s.scope.epicId;
-      return s.scope.type === scope.type && sessionRootId === scopeRootId;
-    });
-  }
-
-  // Sort by endedAt descending (most recent first)
-  endedSessions.sort((a, b) => new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime());
-
-  // Find first with handoff data (check handoffJson, then debriefJson fallback)
-  for (const session of endedSessions) {
-    if (typeof session.handoffJson === 'string') {
-      try {
-        const handoff = JSON.parse(session.handoffJson) as HandoffData;
-        return { sessionId: session.id, handoff };
-      } catch {
-        // Skip invalid handoff data
-      }
-    }
-    // T4959: debriefJson is a superset containing handoff as a nested field
-    if (typeof session.debriefJson === 'string') {
-      try {
-        const debrief = JSON.parse(session.debriefJson);
-        if (debrief?.handoff) {
-          return { sessionId: session.id, handoff: debrief.handoff as HandoffData };
+  const scopeRootId = scope?.epicId ?? scope?.rootTaskId;
+  return findNewestEndedSession(
+    accessor,
+    { withHandoff: true, ...(scope ? { scopeType: scope.type } : {}) },
+    (s) => {
+      if (scope) {
+        if (scope.type === 'global') {
+          if (s.scope.type !== 'global') return null;
+        } else {
+          // Match against both epicId and rootTaskId for cross-layer compatibility
+          const sessionRootId = s.scope.rootTaskId ?? s.scope.epicId;
+          if (s.scope.type !== scope.type || sessionRootId !== scopeRootId) return null;
         }
-      } catch {
-        // Skip invalid debrief data
       }
-    }
-  }
-
-  return null;
+      const handoff = readSessionHandoff(s);
+      return handoff ? { sessionId: s.id, handoff } : null;
+    },
+  );
 }
 
 // =============================================================================

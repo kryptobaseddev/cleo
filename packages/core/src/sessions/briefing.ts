@@ -572,7 +572,7 @@ export async function computeBriefing(
     // `params.activeSessionId` was passed down, then fall back to the resolver.
     let activeSessionObj = params.activeSessionId
       ? await (async () => {
-          const sessions = await accessor.loadSessions();
+          const sessions = await accessor.loadSessions({ id: params.activeSessionId });
           return sessions.find((s) => s.id === params.activeSessionId) ?? null;
         })()
       : await accessor.resolveCurrentSession();
@@ -886,11 +886,11 @@ async function computeLastSession(
     if (handoffResult) {
       const { sessionId, handoff } = handoffResult;
 
-      // Load sessions to get endedAt
+      // Load the one session to get endedAt (T14453: never the whole table)
       const accessor = await getTaskAccessor(projectRoot);
-      const allSessions = await accessor.loadSessions();
-
-      const session = allSessions.find((s) => s.id === sessionId);
+      const session = (await accessor.loadSessions({ id: sessionId })).find(
+        (s) => s.id === sessionId,
+      );
       if (!session?.endedAt) return null;
 
       // Calculate duration if startedAt is available

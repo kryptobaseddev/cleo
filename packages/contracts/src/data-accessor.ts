@@ -15,7 +15,7 @@
 
 import type { ArchivedTask } from './archive.js';
 import type { Session } from './session.js';
-import type { CancellationKind } from './status-registry.js';
+import type { CancellationKind, SessionStatus } from './status-registry.js';
 import type {
   Task,
   TaskClaim,
@@ -664,6 +664,29 @@ export interface TransactionAccessor {
   pruneOrphanAcBindings(): Promise<AcBindingRow[]>;
 }
 
+/**
+ * SQL-side filter for {@link DataAccessor.loadSessions} (T14453).
+ *
+ * Every field narrows the result; an omitted field does not filter. Callers
+ * still apply their own predicates to the returned rows, so an implementation
+ * that ignores the filter (a test double) stays correct, only unbounded.
+ */
+export interface SessionLoadFilter {
+  /** Only the session with this id. */
+  id?: string;
+  /** Only sessions in this lifecycle status. */
+  status?: SessionStatus;
+  /** Only sessions whose `scope.type` equals this value. */
+  scopeType?: string;
+  /** Only sessions carrying handoff or debrief JSON. */
+  withHandoff?: boolean;
+  /**
+   * Order by `endedAt`, newest first, skipping rows without one, and return at
+   * most `limit` rows after `offset`. Use it to page instead of reading the table.
+   */
+  newestEnded?: { limit: number; offset?: number };
+}
+
 // Re-export AcRow at the module level for both transaction + outer accessor use.
 
 /**
@@ -687,8 +710,15 @@ export interface DataAccessor {
 
   // ---- Session data ----
 
-  /** Load all sessions from the store. Returns empty array if none exist. */
-  loadSessions(): Promise<Session[]>;
+  /**
+   * Load sessions from the store. Returns empty array if none exist.
+   *
+   * Without a filter this reads EVERY row, debrief and handoff JSON included —
+   * hundreds of MB on a store with thousands of sessions (T14453). Callers that
+   * need one session, the active ones, or the newest ended ones pass a
+   * {@link SessionLoadFilter} so the store applies it in SQL.
+   */
+  loadSessions(filter?: SessionLoadFilter): Promise<Session[]>;
 
   /** Save all sessions to the store atomically. */
   saveSessions(sessions: Session[]): Promise<void>;

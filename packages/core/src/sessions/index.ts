@@ -134,7 +134,8 @@ export async function startSession(
 ): Promise<Session> {
   const accessor = await getTaskAccessor(projectRoot);
   const scope = parseScope(params.scope);
-  const sessions = await readSessions(projectRoot, accessor);
+  // T14453: only the active rows — the guard needs nothing else.
+  const sessions = await accessor.loadSessions({ status: 'active' });
 
   // Start guard (T12530). A session this terminal already OWNS blocks in ANY
   // scope: starting another would move the terminal's binding and orphan it.
@@ -201,7 +202,6 @@ export async function startSession(
     process.env.CLEO_SESSION_GRADE_ID = session.id;
   }
 
-  sessions.push(session);
   await accessor.upsertSingleSession(session);
   // T12501: a fresh per-session focus key, so the start task is the session's
   // focus under THE focus-key rule (as `sessionStart` in engine-ops does) —

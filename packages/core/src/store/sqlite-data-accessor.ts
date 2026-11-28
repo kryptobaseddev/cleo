@@ -18,6 +18,7 @@ import type {
   AcRow,
   ArchiveReasonValue,
   Session,
+  SessionLoadFilter,
   Task,
   TaskClaim,
   TaskInsertIdentity,
@@ -28,6 +29,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { ARCHIVE_REASON_TOMBSTONE } from '@cleocode/contracts/tasks/archive.js';
 import {
   and,
+  desc,
   eq,
   getTableColumns,
   getTableName,
@@ -1886,10 +1888,32 @@ async function createOwnedSqliteDataAccessor(
 
     // ---- loadSessions ----
 
-    async loadSessions(): Promise<Session[]> {
+    async loadSessions(filter?: SessionLoadFilter): Promise<Session[]> {
       const db = await getDb(cwd);
-      const sessionRows = await db.select().from(schema.sessions).all();
-      return sessionRows.map(rowToSession);
+      if (!filter) return (await db.select().from(schema.sessions).all()).map(rowToSession);
+      // T14453: narrow in SQL — a whole-table read materialises every debrief
+      // and handoff blob, which exhausted the heap on a 2.2 GB store.
+      const t = schema.sessions;
+      const conditions: SQL[] = [];
+      if (filter.id !== undefined) conditions.push(eq(t.id, filter.id));
+      if (filter.status !== undefined) conditions.push(eq(t.status, filter.status));
+      if (filter.scopeType !== undefined)
+        conditions.push(sql`json_extract(${t.scopeJson}, '$.type') = ${filter.scopeType}`);
+      if (filter.withHandoff)
+        conditions.push(or(isNotNull(t.handoffJson), isNotNull(t.debriefJson))!);
+      if (filter.newestEnded) conditions.push(isNotNull(t.endedAt));
+      const query = db
+        .select()
+        .from(t)
+        .where(conditions.length > 0 ? and(...conditions) : undefined);
+      const rows = filter.newestEnded
+        ? await query
+            .orderBy(desc(t.endedAt))
+            .limit(filter.newestEnded.limit)
+            .offset(filter.newestEnded.offset ?? 0)
+            .all()
+        : await query.all();
+      return rows.map(rowToSession);
     },
 
     // ---- saveSessions ----

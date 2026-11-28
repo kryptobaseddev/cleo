@@ -379,6 +379,7 @@ export type {
   DataAccessor,
   DataAccessorAgentInstance,
   QueryTasksResult,
+  SessionLoadFilter,
   TaskAuditLogQuery,
   TaskAuditLogRow,
   TaskClaimedDetails,
