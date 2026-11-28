@@ -164,7 +164,7 @@ describe('judgeProbe', () => {
     expect(probe?.seedEndedSessions?.sessions).toBeGreaterThanOrEqual(2000);
     expect(probe?.seedEndedSessions?.debriefKb).toBeGreaterThanOrEqual(64);
     // Whole-table session reads peaked at ~1 GB RSS on this seed.
-    expect(probe?.maxRssMb).toBeLessThanOrEqual(400);
+    expect(probe?.maxRssMb).toBeLessThanOrEqual(300);
   });
 });
 

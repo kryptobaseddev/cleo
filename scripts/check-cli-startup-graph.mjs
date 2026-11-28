@@ -499,8 +499,10 @@ export const PROBES = Object.freeze([
     // T14453: `session start` on a store with 2,000 ended sessions (64 KB
     // debriefs, ~130 MB). It read the whole sessions table five times and
     // peaked at ~1 GB RSS (macOS, 2026.11.19; an empty store peaks at ~215 MB);
-    // a 2.2 GB store exhausted the 1.5 GB heap. Reads are now narrowed in SQL,
-    // so the ceiling binds well below the regressed peak.
+    // a 2.2 GB store exhausted the 1.5 GB heap. Reads are now narrowed in SQL
+    // and paged on the id, so no step touches every debrief: 830 modules on
+    // ubuntu-latest (the first CI reading, before the id-only paging, was
+    // 340 MB, the debriefs' mmapped pages).
     name: 'session-start-large-store',
     args: [
       'session',
@@ -516,8 +518,8 @@ export const PROBES = Object.freeze([
     seedEndedSessions: { sessions: 2000, debriefKb: 64 },
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 1100,
-    maxRssMb: 400,
+    maxModules: 915,
+    maxRssMb: 300,
   },
 ]);
 

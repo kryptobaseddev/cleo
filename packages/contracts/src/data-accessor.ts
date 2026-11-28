@@ -682,7 +682,7 @@ export interface SessionLoadFilter {
   withHandoff?: boolean;
   /**
    * Order by `endedAt`, newest first, skipping rows without one, and return at
-   * most `limit` rows after `offset`. Use it to page instead of reading the table.
+   * most `limit` rows after `offset`. Use it to page instead of reading the table; the store pages on the id first, so it never reads every row's debrief.
    */
   newestEnded?: { limit: number; offset?: number };
 }

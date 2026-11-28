@@ -18,4 +18,4 @@ Session start and the briefing read only the active sessions, one session by
 id, or ended sessions 50 at a time. On that store copy, session start's heap
 growth fell from about 895 MB to about 75 MB. Gate 39 gains a
 `session-start-large-store` probe (2,000 ended sessions with 64 KB debriefs,
-400 MB RSS ceiling) so the bound cannot regress unseen.
+300 MB RSS ceiling; 830 modules on ubuntu-latest) so the bound cannot regress unseen.

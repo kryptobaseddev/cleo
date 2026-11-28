@@ -1902,18 +1902,28 @@ async function createOwnedSqliteDataAccessor(
       if (filter.withHandoff)
         conditions.push(or(isNotNull(t.handoffJson), isNotNull(t.debriefJson))!);
       if (filter.newestEnded) conditions.push(isNotNull(t.endedAt));
-      const query = db
-        .select()
+      const where = conditions.length > 0 ? and(...conditions) : undefined;
+      if (!filter.newestEnded)
+        return (await db.select().from(t).where(where).all()).map(rowToSession);
+      // Page on the id alone, then read only the page's rows: ordering a
+      // `SELECT *` reads every row's debrief overflow pages (T14453).
+      const page = await db
+        .select({ id: t.id })
         .from(t)
-        .where(conditions.length > 0 ? and(...conditions) : undefined);
-      const rows = filter.newestEnded
-        ? await query
-            .orderBy(desc(t.endedAt))
-            .limit(filter.newestEnded.limit)
-            .offset(filter.newestEnded.offset ?? 0)
-            .all()
-        : await query.all();
-      return rows.map(rowToSession);
+        .where(where)
+        .orderBy(desc(t.endedAt))
+        .limit(filter.newestEnded.limit)
+        .offset(filter.newestEnded.offset ?? 0)
+        .all();
+      if (page.length === 0) return [];
+      const ids = page.map((row) => row.id);
+      const byId = new Map(
+        (await db.select().from(t).where(inArray(t.id, ids)).all()).map((row) => [row.id, row]),
+      );
+      return ids.flatMap((id) => {
+        const row = byId.get(id);
+        return row ? [rowToSession(row)] : [];
+      });
     },
 
     // ---- saveSessions ----
