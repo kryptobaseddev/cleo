@@ -509,7 +509,8 @@ export const PROBES = Object.freeze([
     // one-time row-identity fill of the seeded rows read as 340-348 MB.
     // T14679 · T14682: its briefing read every task row (queryTasks({})); it now
     // reads at most OPEN_SCOPE_TASK_CAP open summary rows, ids and counts, so
-    // the store also holds 8,000 done and 5,000 pending tasks (8 KB each).
+    // the store also holds 8,000 done and 5,000 pending tasks (8 KB each):
+    // 816 modules and 242 MB RSS on ubuntu-latest.
     name: 'session-start-large-store',
     args: [
       'session',
@@ -531,7 +532,7 @@ export const PROBES = Object.freeze([
     },
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 915,
+    maxModules: 900,
     maxRssMb: 300,
   },
   {
