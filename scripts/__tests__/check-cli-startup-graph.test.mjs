@@ -157,6 +157,15 @@ describe('judgeProbe', () => {
       expect(PROBES.find((probe) => probe.name === name)?.maxRssMb).toBeLessThanOrEqual(120);
     }
   });
+
+  it('keeps the large-store session start probe seeded and its ceiling below the regressed peak (T14453)', () => {
+    const probe = PROBES.find((entry) => entry.name === 'session-start-large-store');
+    expect(probe?.args.slice(0, 2)).toEqual(['session', 'start']);
+    expect(probe?.seedEndedSessions?.sessions).toBeGreaterThanOrEqual(2000);
+    expect(probe?.seedEndedSessions?.debriefKb).toBeGreaterThanOrEqual(64);
+    // Whole-table session reads peaked at ~1 GB RSS on this seed.
+    expect(probe?.maxRssMb).toBeLessThanOrEqual(300);
+  });
 });
 
 describe('topPackages', () => {

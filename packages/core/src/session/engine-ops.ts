@@ -64,6 +64,7 @@ import { appendSessionJournalEntry } from '../sessions/session-journal.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
+  findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
   resolveBoundSession,
@@ -559,7 +560,11 @@ export async function sessionStart(
     //   caller already owns (same terminal key, env or connection identity), or
     //   one nobody provably owns, blocks. A session another terminal started is
     //   that terminal's, so a second terminal starts its own without `--agent`.
-    const allActive = (await accessor.loadSessions()).filter((s: Session) => s.status === 'active');
+    // T14453: every read below is narrowed in SQL — a whole-table load per
+    // step exhausted a 1.5 GB heap on a store with thousands of sessions.
+    const allActive = (await accessor.loadSessions({ status: 'active' })).filter(
+      (s: Session) => s.status === 'active',
+    );
     const conflict = params.agentHandle
       ? { held: null, blocking: allActive.filter((s) => s.agentHandle === params.agentHandle) }
       : await findSessionStartConflicts(allActive, projectRoot);
@@ -576,25 +581,15 @@ export async function sessionStart(
     const sessionId = generateSessionId();
 
     // T4959: Chain linking — find most recent ended session for same scope
-    let previousSessionId: string | null = null;
-    {
-      const sessions = await accessor.loadSessions();
-      const sameScope = sessions
-        .filter(
-          (s: Session) =>
-            s.status === 'ended' &&
-            s.endedAt &&
-            s.scope?.type === scope.type &&
-            (scope.type === 'global' || s.scope?.rootTaskId === scope.rootTaskId),
-        )
-        .sort(
-          (a: Session, b: Session) =>
-            new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime(),
-        );
-      if (sameScope.length > 0) {
-        previousSessionId = sameScope[0].id;
-      }
-    }
+    const previousSessionId = await findNewestEndedSession(
+      accessor,
+      { scopeType: scope.type },
+      (s: Session) =>
+        s.scope?.type === scope.type &&
+        (scope.type === 'global' || s.scope?.rootTaskId === scope.rootTaskId)
+          ? s.id
+          : null,
+    );
 
     // T14213: an explicit `--agent` names the session's agent; the
     // environment's CLEO_AGENT_ID is only the fallback.
@@ -687,7 +682,7 @@ export async function sessionStart(
 
     // Now update predecessor's nextSessionId
     if (previousSessionId) {
-      const sessions = await accessor.loadSessions();
+      const sessions = await accessor.loadSessions({ id: previousSessionId });
       const pred = sessions.find((s: Session) => s.id === previousSessionId);
       if (pred) {
         pred.nextSessionId = sessionId;
@@ -722,7 +717,7 @@ export async function sessionStart(
     let previousHandoff: HandoffData | null = null;
     if (previousSessionId) {
       try {
-        const sessions2 = await accessor.loadSessions();
+        const sessions2 = await accessor.loadSessions({ id: previousSessionId });
         const pred = sessions2.find((s: Session) => s.id === previousSessionId);
         if (pred) {
           if (pred.debriefJson) {

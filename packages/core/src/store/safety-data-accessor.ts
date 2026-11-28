@@ -16,6 +16,7 @@
 
 import type {
   Session,
+  SessionLoadFilter,
   Task,
   TaskClaim,
   TaskClaimRequest,
@@ -132,9 +133,9 @@ export class SafetyDataAccessor implements DataAccessor {
     return this.inner.loadArchive();
   }
 
-  async loadSessions(): Promise<Session[]> {
+  async loadSessions(filter?: SessionLoadFilter): Promise<Session[]> {
     this.logVerbose('Loading sessions (pass-through)');
-    return this.inner.loadSessions();
+    return this.inner.loadSessions(filter);
   }
 
   // ---- Write operations (with safety) ----

@@ -18,6 +18,7 @@ import type {
   AcRow,
   ArchiveReasonValue,
   Session,
+  SessionLoadFilter,
   Task,
   TaskClaim,
   TaskInsertIdentity,
@@ -28,6 +29,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { ARCHIVE_REASON_TOMBSTONE } from '@cleocode/contracts/tasks/archive.js';
 import {
   and,
+  desc,
   eq,
   getTableColumns,
   getTableName,
@@ -1520,6 +1522,16 @@ interface LocalRenameRecord {
   readonly at: string;
 }
 
+/**
+ * A session row's `scope.type` in SQL, read the way {@link rowToSession} reads
+ * `scope_json` (T14453): JSON that does not parse, an empty value or JSON
+ * `null` is the global scope, a non-object has no type. A bare `json_extract`
+ * throws on malformed JSON, so one bad row would fail every filtered read.
+ */
+function sessionScopeTypeSql(scopeJson: typeof schema.sessions.scopeJson): SQL {
+  return sql`(CASE WHEN ${scopeJson} IS NULL OR ${scopeJson} = '' OR NOT json_valid(${scopeJson}) THEN 'global' WHEN json_type(${scopeJson}) = 'null' THEN 'global' WHEN json_type(${scopeJson}) = 'object' THEN json_extract(${scopeJson}, '$.type') END)`;
+}
+
 function renameRecordKey(fromId: string): string {
   return `renamed_from:tasks_tasks:${fromId}`;
 }
@@ -1886,10 +1898,43 @@ async function createOwnedSqliteDataAccessor(
 
     // ---- loadSessions ----
 
-    async loadSessions(): Promise<Session[]> {
+    async loadSessions(filter?: SessionLoadFilter): Promise<Session[]> {
       const db = await getDb(cwd);
-      const sessionRows = await db.select().from(schema.sessions).all();
-      return sessionRows.map(rowToSession);
+      if (!filter) return (await db.select().from(schema.sessions).all()).map(rowToSession);
+      // T14453: narrow in SQL — a whole-table read materialises every debrief
+      // and handoff blob, which exhausted the heap on a 2.2 GB store.
+      const t = schema.sessions;
+      const conditions: SQL[] = [];
+      if (filter.id !== undefined) conditions.push(eq(t.id, filter.id));
+      if (filter.status !== undefined) conditions.push(eq(t.status, filter.status));
+      if (filter.scopeType !== undefined)
+        conditions.push(sql`${sessionScopeTypeSql(t.scopeJson)} = ${filter.scopeType}`);
+      if (filter.withHandoff)
+        conditions.push(or(isNotNull(t.handoffJson), isNotNull(t.debriefJson))!);
+      if (filter.newestEnded) conditions.push(isNotNull(t.endedAt));
+      const before = filter.newestEnded?.before;
+      if (before) conditions.push(sql`(${t.endedAt}, ${t.id}) < (${before.endedAt}, ${before.id})`);
+      const where = conditions.length > 0 ? and(...conditions) : undefined;
+      if (!filter.newestEnded)
+        return (await db.select().from(t).where(where).all()).map(rowToSession);
+      // Page on the id alone, then read only the page's rows: ordering a
+      // `SELECT *` reads every row's debrief overflow pages (T14453).
+      const page = await db
+        .select({ id: t.id })
+        .from(t)
+        .where(where)
+        .orderBy(desc(t.endedAt), desc(t.id))
+        .limit(filter.newestEnded.limit)
+        .all();
+      if (page.length === 0) return [];
+      const ids = page.map((row) => row.id);
+      const byId = new Map(
+        (await db.select().from(t).where(inArray(t.id, ids)).all()).map((row) => [row.id, row]),
+      );
+      return ids.flatMap((id) => {
+        const row = byId.get(id);
+        return row ? [rowToSession(row)] : [];
+      });
     },
 
     // ---- saveSessions ----

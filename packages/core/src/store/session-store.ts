@@ -11,7 +11,7 @@
  */
 
 import { existsSync } from 'node:fs';
-import type { Session } from '@cleocode/contracts';
+import type { DataAccessor, Session, SessionLoadFilter } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { and, desc, eq, inArray, isNotNull, isNull, lt, lte, ne, notLike, or } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
@@ -409,6 +409,58 @@ export async function listSessions(
     const rows = filters?.limit ? await query.limit(filters.limit).all() : await query.all();
     return rows.map(rowToSession);
   });
+}
+
+/** Ended sessions read per page by {@link findNewestEndedSession}. */
+const ENDED_SESSION_PAGE_SIZE = 50;
+
+/**
+ * Page through ended sessions, newest `endedAt` first, and return the first
+ * result `match` yields (T14453).
+ *
+ * Reads {@link ENDED_SESSION_PAGE_SIZE} rows at a time, so memory stays bounded
+ * however many sessions the store holds. Each page is filtered and sorted here
+ * as well, so an accessor that ignores the filter still gives the same answer.
+ * @param accessor - Session source.
+ * @param filter - Extra SQL narrowing (scope type, handoff presence).
+ * @param match - Returns a value for an accepted session, or null to keep looking.
+ * @returns The first accepted value, or null when no ended session matches.
+ * @example
+ * ```ts
+ * const id = await findNewestEndedSession(accessor, { scopeType: 'global' }, (s) => s.id);
+ * ```
+ */
+export async function findNewestEndedSession<T>(
+  accessor: Pick<DataAccessor, 'loadSessions'>,
+  filter: Pick<SessionLoadFilter, 'scopeType' | 'withHandoff'>,
+  match: (session: Session) => T | null,
+): Promise<T | null> {
+  const seen = new Set<string>();
+  let before: { endedAt: string; id: string } | undefined;
+  for (;;) {
+    const page = await accessor.loadSessions({
+      ...filter,
+      status: 'ended',
+      newestEnded: { limit: ENDED_SESSION_PAGE_SIZE, ...(before ? { before } : {}) },
+    });
+    const ordered = page
+      .filter((s) => s.status === 'ended' && s.endedAt && !seen.has(s.id))
+      .sort(
+        (a, b) =>
+          new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime() ||
+          (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+      );
+    for (const session of ordered) {
+      seen.add(session.id);
+      const result = match(session);
+      if (result !== null) return result;
+    }
+    // Keyset cursor: the page's last row in the store's (endedAt, id) order.
+    const last = page.at(-1);
+    if (page.length < ENDED_SESSION_PAGE_SIZE || ordered.length === 0 || !last?.endedAt)
+      return null;
+    before = { endedAt: last.endedAt, id: last.id };
+  }
 }
 
 /** End a session. */
