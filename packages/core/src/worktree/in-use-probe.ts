@@ -18,7 +18,6 @@ import {
   AGENT_LEASE_MAX_LIFETIME_MS,
   readAgentLeasesForCleanup,
 } from '../resources/agent-lease.js';
-import { macProbeWarnings } from '../store/repair-store-files.js';
 
 /**
  * The in-use probe for one worktree's task. A worktree no task owns has no
@@ -57,6 +56,38 @@ function canonical(path: string): string {
 function inside(root: string, path: string): boolean {
   const part = relative(canonical(root), canonical(path));
   return part === '' || (part !== '..' && !part.startsWith(`..${sep}`) && !isAbsolute(part));
+}
+
+/**
+ * Retain every lsof warning except a complete mount warning proven to concern
+ * another device (e.g. an unreachable Time Machine smbfs mount). Shared with
+ * repair-store's handle probe; it lives here so the worktree probe adds no
+ * module to the CLI startup graph (T14677).
+ * @param stderr - lsof stderr.
+ * @param paths - Probed paths; a warning for any of their devices is kept.
+ * @param diagnostics - Receives one line per dropped unrelated warning.
+ * @returns The warnings that still make the probe incomplete, trimmed.
+ */
+export function macProbeWarnings(
+  stderr: string,
+  paths: readonly string[],
+  diagnostics: string[],
+): string {
+  // Darwin dev_t is 32 bits; lsof renders mount-table devices as unsigned hexadecimal.
+  const devices = new Set(
+    paths.map((path) => BigInt.asUintN(32, statSync(path, { bigint: true }).dev)),
+  );
+  return stderr
+    .replace(
+      /^lsof: WARNING: can't (?:l?stat)\(\) \S+ file system (.+)\r?\n[ \t]+Output information may be incomplete\.\r?\n[ \t]+assuming "dev=(?:0x)?([0-9a-fA-F]+)" from mount table(?:\r?\n|$)/gm,
+      (warning: string, _mount: string, device: string) => {
+        if (devices.has(BigInt(`0x${device}`))) return warning;
+        const message = `Unrelated filesystem warning (device 0x${device}): ${warning.trim()}`;
+        if (!diagnostics.includes(message)) diagnostics.push(message);
+        return '';
+      },
+    )
+    .trim();
 }
 
 /**
