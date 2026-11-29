@@ -130,8 +130,8 @@ export async function preserveWorkerReports(
       .map((entry) => entry.path)
       .filter((p) => !isPrimaryWorktree(p, primary) && !isPrimaryWorktree(p, projectRoot));
   } catch (err) {
+    // @sync-invariant none:local-only git enumeration failed before any write
     return engineError<PreserveWorkerReportsResult>(
-      // @sync-invariant none:local-only git enumeration failed before any write
       'E_GIT_FAILED',
       `Failed to enumerate worktrees: ${err instanceof Error ? err.message : String(err)}`,
       { fix: 'Run `git worktree list --porcelain` manually to diagnose.' },
