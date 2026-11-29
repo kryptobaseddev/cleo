@@ -42,6 +42,7 @@ import type {
   ForceUnlockWorktreeResult,
   ListWorktreesOpts,
   ListWorktreesResult,
+  PreserveWorkerReportsResult,
   PruneOrphanedWorktreesOpts,
   PruneOrphanedWorktreesResult,
   WorktreeSource,
@@ -54,6 +55,7 @@ import {
   getLogger,
   getProjectRoot,
   listWorktrees,
+  preserveWorkerReports,
   pruneOrphanedWorktreesByStatus,
   recoverPartialWorktree,
   worktreeProcessUse,
@@ -175,6 +177,9 @@ export class WorktreeHandler implements DomainHandler {
    *              {@link PruneOrphanedWorktreesResult} envelope.
    *  - `forceUnlock` — clear wedge state for a single worktree. Params:
    *              `{ taskId, actor? }`. Returns a {@link ForceUnlockWorktreeResult}.
+   *  - `preserveReports` — store every worktree's `temp/cleo-worker-report.txt`
+   *              on its task. Params: `{ dryRun?, actor? }`. Returns a
+   *              {@link PreserveWorkerReportsResult}; never deletes (T14694).
    *
    * @task T9547
    * @task T9804
@@ -358,6 +363,22 @@ export class WorktreeHandler implements DomainHandler {
             startTime,
           );
         }
+        case 'preserveReports': {
+          const result = await preserveWorkerReports({
+            projectRoot: getProjectRoot(),
+            dryRun: params?.['dryRun'] === true,
+            ...(typeof params?.['actor'] === 'string' && params['actor'].length > 0
+              ? { actor: params['actor'] as string }
+              : {}),
+          });
+          return wrapResult(
+            result as Parameters<typeof wrapResult>[0],
+            'mutate',
+            'worktree',
+            operation,
+            startTime,
+          );
+        }
         default:
           return unsupportedOp('mutate', 'worktree', operation, startTime);
       }
@@ -376,7 +397,7 @@ export class WorktreeHandler implements DomainHandler {
   getSupportedOperations(): { query: string[]; mutate: string[] } {
     return {
       query: ['list'],
-      mutate: ['adopt', 'destroy', 'prune', 'forceUnlock'],
+      mutate: ['adopt', 'destroy', 'prune', 'forceUnlock', 'preserveReports'],
     };
   }
 }

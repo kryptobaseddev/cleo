@@ -23,6 +23,7 @@
  *       prompt unless `--yes`; non-TTY without `--yes` errors out.
  *
  *   cleo worktree force-unlock <taskId> [--json]
+ *   cleo worktree preserve-reports [--dry-run]
  *     — remove `.git/index.lock` + `git worktree unlock` for a wedged
  *       worktree owned by the given task ID.
  *
@@ -442,6 +443,43 @@ const forceUnlockCommand = defineCommand({
   },
 });
 
+/**
+ * `cleo worktree preserve-reports` — store each worktree's stray
+ * `temp/cleo-worker-report.txt` on its task, so `cleo worktree prune` can
+ * prove it preserved. Idempotent; never deletes anything (T14694).
+ *
+ * @example
+ * ```sh
+ * cleo worktree preserve-reports --dry-run
+ * cleo worktree preserve-reports
+ * ```
+ *
+ * @task T14694
+ */
+const preserveReportsCommand = defineCommand({
+  meta: {
+    name: 'preserve-reports',
+    description:
+      'Store every worktree temp/cleo-worker-report.txt as an attachment on its task (never deletes).',
+  },
+  args: {
+    'dry-run': {
+      type: 'boolean',
+      description: 'Report what would be preserved without writing.',
+      default: false,
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'worktree',
+      'preserveReports',
+      { dryRun: args['dry-run'] === true },
+      { command: 'worktree-preserve-reports', operation: 'worktree.preserveReports' },
+    );
+  },
+});
+
 /** Recognised `--source` values for the adopt subcommand. */
 const VALID_ADOPT_SOURCES = ['claude-agent', 'manual', 'adopted'] as const;
 
@@ -559,6 +597,7 @@ export const worktreeCommand = defineCommand({
     prune: pruneCommand,
     destroy: destroyCommand,
     'force-unlock': forceUnlockCommand,
+    'preserve-reports': preserveReportsCommand,
   },
   // Early-return when a subcommand was matched; citty still invokes the
   // parent run() after the subcommand finishes which would otherwise

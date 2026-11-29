@@ -519,7 +519,11 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
       lookup = ingestedWorkerReports(project, [path]);
       reportLookups.set(project, lookup);
     }
-    return (await lookup)(path);
+    // T14694: the lookup above proves preserved reports only for its first
+    // candidate, so prove this checkout's own.
+    const { preservedWorkerReports } = await import('../worktree/preserve-reports.js');
+    const preserved = await preservedWorkerReports(project, [path]);
+    return [...(await lookup)(path), ...preserved(path)];
   };
   const { loadTaskEvidence } = await import('../worktree/prune.js');
   const { disposeWorktree, readWorktreeTaskLock } = await import('@cleocode/worktree');

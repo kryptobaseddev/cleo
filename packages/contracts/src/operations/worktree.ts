@@ -1221,6 +1221,77 @@ export interface ForceUnlockWorktreeResult {
 }
 
 // ---------------------------------------------------------------------------
+// Preserve worker reports (T14694)
+// ---------------------------------------------------------------------------
+
+/**
+ * Options for `preserveWorkerReports` — the SDK primitive behind
+ * `cleo worktree preserve-reports`.
+ *
+ * @task T14694
+ */
+export interface PreserveWorkerReportsOpts {
+  /** Absolute path to the project root whose worktrees are scanned. */
+  projectRoot: string;
+  /** Report what would be preserved; write nothing. */
+  dryRun?: boolean;
+  /** Agent identity recorded on each attachment ref. */
+  actor?: string;
+}
+
+/**
+ * What happened to one worktree's `temp/cleo-worker-report.txt`.
+ *
+ * - `preserved` — stored as a blob attachment on its task (or would be, on a dry run).
+ * - `already-preserved` — CLEO already held these exact bytes for the task.
+ * - `skipped` — not stored; {@link PreservedWorkerReport.reason} says why.
+ *
+ * @task T14694
+ */
+export type PreservedWorkerReportStatus = 'preserved' | 'already-preserved' | 'skipped';
+
+/**
+ * One worktree's report outcome from `preserveWorkerReports`.
+ *
+ * @task T14694
+ */
+export interface PreservedWorkerReport {
+  /** Absolute worktree path. */
+  worktreePath: string;
+  /** Owning task, from the worktree directory name; `null` when it names none. */
+  taskId: string | null;
+  /** Outcome. */
+  status: PreservedWorkerReportStatus;
+  /** sha256 of the report bytes. */
+  sha256: string;
+  /** Report size in bytes. */
+  size: number;
+  /** Attachment holding the bytes, once stored. */
+  attachmentId?: string;
+  /** Why the report was skipped. */
+  reason?: string;
+}
+
+/**
+ * Result of `preserveWorkerReports`. Nothing is ever deleted: disposal stays
+ * with `cleo worktree prune`.
+ *
+ * @task T14694
+ */
+export interface PreserveWorkerReportsResult {
+  /** One entry per worktree holding a worker report. */
+  reports: PreservedWorkerReport[];
+  /** Reports stored by this run (or that a dry run would store). */
+  preservedCount: number;
+  /** Reports CLEO already held. */
+  alreadyPreservedCount: number;
+  /** Reports not stored. */
+  skippedCount: number;
+  /** Whether {@link PreserveWorkerReportsOpts.dryRun} was set. */
+  dryRun: boolean;
+}
+
+// ---------------------------------------------------------------------------
 // Adopt operation (T9804 — Claude Code Agent isolation:worktree bridge)
 // ---------------------------------------------------------------------------
 

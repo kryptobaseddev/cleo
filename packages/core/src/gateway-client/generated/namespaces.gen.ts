@@ -209,6 +209,7 @@ import {
   mutateWorktreeAdopt,
   mutateWorktreeDestroy,
   mutateWorktreeForceUnlock,
+  mutateWorktreePreserveReports,
   mutateWorktreePrune,
   queryAccountList,
   queryAdminAdrFind,
@@ -1001,6 +1002,7 @@ export const GENERATED_NAMESPACES = {
     destroy: mutateWorktreeDestroy,
     forceUnlock: mutateWorktreeForceUnlock,
     list: queryWorktreeList,
+    preserveReports: mutateWorktreePreserveReports,
     prune: mutateWorktreePrune,
   },
 } as const;
