@@ -56,8 +56,9 @@
  *
  * A sixth (T14696, owner decision 2026-11-29): a merge commit whose run FAILED
  * only on named tests may be stood in for when a later merged PR, whose task
- * carries met non-author verdicts on that PR's head, names every one of those
- * tests by file and name ({@link proveFlakeFixes}). Only a later green run that
+ * carries met non-author verdicts on that PR's head, changed each of those
+ * test files and names each test by file and describe chain in that task's
+ * own text or verdict reasons ({@link proveFlakeFixes}). Only a later green run that
  * includes each proving PR and passed the same test files stands in; the
  * current-head route is never opened by it. Anything else still refuses.
  *
@@ -1837,6 +1838,8 @@ export interface FailingTest {
   job: string;
   /** The failing job's check-run id on the merge commit. */
   mergeRunId: number;
+  /** The vitest project label printed before the file, when the run has projects. */
+  project?: string;
   /** The test file as vitest printed it (relative to its project root). */
   file: string;
   /** The test's title: its describe chain and name, joined by ` > `. */
@@ -1865,6 +1868,8 @@ export interface LaterMergedPr {
   title: string;
   /** PR body, with its `Closes:` / `Refs:` lines. */
   body: string;
+  /** Repository paths the PR changed. */
+  files: string[];
 }
 
 /** I/O for the flake-fix proof (T14696); see {@link proveFlakeFixes}. */
@@ -1872,9 +1877,10 @@ export interface FlakeFixProofDeps {
   /** The PRs merged as these default-branch commits, oldest first; null when they cannot be read. */
   listMergedPrsAt: (shas: readonly string[], cwd: string) => Promise<LaterMergedPr[] | null>;
   /**
-   * The task's title, description and criteria as one text when every
-   * criterion `acs` names carries a met non-author verdict on `pr.headSha`;
-   * null when it does not (or the task is unknown).
+   * The task's own description and criteria, and the reasons of its met
+   * verdicts, as one text when every criterion `acs` names carries a met
+   * non-author verdict on `pr.headSha`; null when it does not (or the task
+   * is unknown). Never the PR's title or body, which anyone can write.
    */
   verdictBackedTask: (
     taskId: string,
@@ -1886,8 +1892,9 @@ export interface FlakeFixProofDeps {
 /** Result of {@link proveFlakeFixes}. */
 export type FlakeFixResult = { ok: true; fixes: FlakeFix[] } | { ok: false; reason: string };
 
-/** `<file> > <title>`, for a reason. */
-const describeTest = (t: FailingTest): string => `${t.file} > ${t.title}`;
+/** `[<project>] <file> > <title>`, for a reason. */
+const describeTest = (t: FailingTest): string =>
+  `${t.project ? `${t.project} ` : ''}${t.file} > ${t.title}`;
 
 /**
  * A log without GitHub's echo of its error annotations (T14696): each
@@ -1918,7 +1925,9 @@ function withoutAnnotationEcho(text: string): string {
  * @returns The failing tests, or null.
  * @task T14696
  */
-export function failingTestsInLog(log: string): Array<{ file: string; title: string }> | null {
+export function failingTestsInLog(
+  log: string,
+): Array<{ project?: string; file: string; title: string }> | null {
   const text = withoutAnnotationEcho(log.replace(/\u001b\[[0-9;]*m/g, ''));
   if (/Unhandled (Errors?|Rejection)|\bErrors\s{2,}\d/.test(text) || RUN_DIED.test(text))
     return null;
@@ -1926,15 +1935,21 @@ export function failingTestsInLog(log: string): Array<{ file: string; title: str
   if (summary === null || summary.failedTests === 0) return null;
   const rerun = RERUN_MARKER.exec(text);
   const decided = rerun ? text.slice(rerun.index) : text;
-  const failing = new Map<string, { file: string; title: string }>();
+  const failing = new Map<string, { project?: string; file: string; title: string }>();
   for (const m of decided.matchAll(
-    /\bFAIL\s{2,}(?:\S+\s+)?(\S+\.(?:test|spec)\.[cm]?[jt]sx?) > (.+)$/gm,
+    /\bFAIL\s{2,}(?:(\S+)\s+)?(\S+\.(?:test|spec)\.[cm]?[jt]sx?) > (.+)$/gm,
   )) {
-    const entry = { file: m[1] ?? '', title: (m[2] ?? '').replace(/\s+/g, ' ').trim() };
-    failing.set(`${entry.file}\u0000${entry.title}`, entry);
+    // The same relative path can sit in two vitest projects: the project is part of the key.
+    const entry = {
+      ...(m[1] ? { project: m[1] } : {}),
+      file: m[2] ?? '',
+      title: (m[3] ?? '').replace(/\s+/g, ' ').trim(),
+    };
+    failing.set(`${entry.project ?? ''}\u0000${entry.file}\u0000${entry.title}`, entry);
   }
   if (failing.size !== summary.failedTests) return null;
-  if (new Set([...failing.values()].map((f) => f.file)).size !== summary.failedFiles) return null;
+  const files = new Set([...failing.values()].map((f) => `${f.project ?? ''}\u0000${f.file}`));
+  if (files.size !== summary.failedFiles) return null;
   return [...failing.values()];
 }
 
@@ -1978,20 +1993,33 @@ export async function failingTestsOn(
     : { ok: false, reason: `no test failed on ${sha.slice(0, 12)}` };
 }
 
-/** Whether `text` names the test: its file path and its full test name (T14696). */
+/** Whitespace and ` > ` separators normalised, for matching a test's title in prose. */
+const normChain = (text: string): string =>
+  text
+    .replace(/\s*>\s*/g, ' > ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/** Whether `text` names the test: its file path and its full describe chain and name (T14696). */
 function namesTest(text: string, test: FailingTest): boolean {
-  const flat = text.replace(/\s+/g, ' ');
-  const name = test.title.split(' > ').pop() ?? test.title;
-  return flat.includes(test.file) && flat.includes(name);
+  const flat = normChain(text);
+  return flat.includes(test.file) && flat.includes(normChain(test.title));
+}
+
+/** Whether the PR changed the test file itself (T14696). */
+function changedTestFile(pr: LaterMergedPr, test: FailingTest): boolean {
+  return pr.files.some((path) => path === test.file || path.endsWith(`/${test.file}`));
 }
 
 /**
  * Prove every failing test flaky and fixed by a later merged PR (T14696,
  * owner decision 2026-11-29): a PR merged into the default branch after the
- * merge commit, one of whose `Closes:` / `Refs:` tasks carries met non-author
- * verdicts for every criterion the line names on the PR's head, and whose
- * text (PR title and body, that task's title, description and criteria)
- * names the test by file and full test name. A test no such PR names refuses.
+ * merge commit that changed the test file itself, one of whose `Closes:` /
+ * `Refs:` tasks carries met non-author verdicts for every criterion the line
+ * names on the PR's head, and whose own description, criteria or met verdict
+ * reasons name the test by file and full describe chain. The PR's title and
+ * body never count: an unrelated PR could mention a flake it did not fix. A
+ * test no such PR proves refuses.
  * The stand-in must then include each proving PR and pass the same test files
  * (checked by {@link findGreenDescendant}).
  *
@@ -2016,10 +2044,11 @@ export async function proveFlakeFixes(
   for (const pr of prs) {
     for (const line of parseMergeDirectives(pr.body).directives) {
       if (open.length === 0) break;
+      const touched = open.filter((t) => changedTestFile(pr, t));
+      if (touched.length === 0) continue;
       const taskText = await deps.verdictBackedTask(line.taskId, pr, line.acs);
       if (taskText === null) continue;
-      const text = `${pr.title}\n${pr.body}\n${taskText}`;
-      for (const test of open.filter((t) => namesTest(text, t))) {
+      for (const test of touched.filter((t) => namesTest(taskText, t))) {
         fixes.push({
           ...test,
           proofPr: pr.number,
@@ -2035,8 +2064,8 @@ export async function proveFlakeFixes(
     : {
         ok: false,
         reason:
-          `no later merged PR whose task has met reviewer verdicts names ${open.map(describeTest).join(', ')}` +
-          ' as a flaky test it fixed',
+          `no later merged PR changed ${open.map(describeTest).join(', ')} with a task that names ` +
+          'the test and has met reviewer verdicts, so it is not shown flaky and fixed',
       };
 }
 
@@ -2057,44 +2086,72 @@ async function flakeFixNotShown(
   for (const fix of fixes) {
     const run = runs.find((c) => c.name === fix.job && c.source === 'check-run');
     const log = run?.conclusion === 'success' ? await fetchJobLog(run.id, cwd) : null;
-    const file = fix.file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const esc = (v: string): string => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Keyed on the project too: the same relative path in another project is another file.
+    const project = fix.project ? `${esc(fix.project)}\\s+` : '';
     const passed =
       log !== null &&
-      new RegExp(`✓\\s+(?:\\S+\\s+)?${file}\\s`).test(log.replace(/\u001b\[[0-9;]*m/g, ''));
+      new RegExp(`✓\\s+${project}${esc(fix.file)}\\s`).test(log.replace(/\u001b\[[0-9;]*m/g, ''));
     if (!passed)
       return (
-        `stand-in ${sha.slice(0, 12)} did not pass ${fix.file} in ${fix.job}, so it does not show ` +
-        `the flake PR #${fix.proofPr} fixed as fixed`
+        `${describeTest(fix).split(' > ')[0]} did not pass in ${fix.job} on ${sha.slice(0, 12)}, ` +
+        `so it does not show the flake PR #${fix.proofPr} fixed as fixed`
       );
   }
   return null;
 }
 
+/** Pages of a PR's changed files read (100 each; GitHub lists at most 3000). */
+const PR_FILES_MAX_PAGES = 30;
+
 /**
- * The default {@link FlakeFixProofDeps} (T14696): merged PRs via `gh api
- * commits/<sha>/pulls`, verdicts and task text from the store at `storeRoot`.
+ * The default {@link FlakeFixProofDeps} (T14696): merged PRs and their changed
+ * files via `gh api` (`commits/<sha>/pulls`, `pulls/<n>/files`), verdicts and
+ * task text from the store at `storeRoot`.
  *
  * @param storeRoot - Project root holding the task store.
+ * @param gh - One read-only `gh api` GET, null on failure; defaults to `gh api`.
  * @returns The lookups.
  * @task T14696
  */
-export function defaultFlakeFixProof(storeRoot: string): FlakeFixProofDeps {
+export function defaultFlakeFixProof(
+  storeRoot: string,
+  gh: (path: string, cwd: string) => unknown = ghApi,
+): FlakeFixProofDeps {
+  /** Every changed path of a PR, or null when a page cannot be read. */
+  const changedFiles = (prNumber: number, cwd: string): string[] | null => {
+    const files: string[] = [];
+    for (let page = 1; page <= PR_FILES_MAX_PAGES; page++) {
+      const rows = gh(
+        `repos/{owner}/{repo}/pulls/${prNumber}/files?per_page=100&page=${page}`,
+        cwd,
+      );
+      if (!Array.isArray(rows)) return null;
+      for (const row of rows as Array<Record<string, unknown>>)
+        if (typeof row.filename === 'string') files.push(row.filename);
+      if (rows.length < 100) return files;
+    }
+    return files;
+  };
   return {
     async listMergedPrsAt(shas, cwd) {
       const prs: LaterMergedPr[] = [];
       for (const sha of shas) {
-        const pulls = ghApi(`repos/{owner}/{repo}/commits/${sha}/pulls`, cwd);
+        const pulls = gh(`repos/{owner}/{repo}/commits/${sha}/pulls`, cwd);
         if (!Array.isArray(pulls)) return null;
         for (const p of pulls as Array<Record<string, unknown>>) {
           const head = p.head as { sha?: unknown } | undefined;
           if (p.merge_commit_sha !== sha || typeof p.merged_at !== 'string') continue;
           if (typeof p.number !== 'number' || typeof head?.sha !== 'string') continue;
+          const files = changedFiles(p.number, cwd);
+          if (files === null) return null;
           prs.push({
             number: p.number,
             mergeCommitSha: sha,
             headSha: head.sha,
             title: typeof p.title === 'string' ? p.title : '',
             body: typeof p.body === 'string' ? p.body : '',
+            files,
           });
         }
       }
@@ -2106,8 +2163,9 @@ export function defaultFlakeFixProof(storeRoot: string): FlakeFixProofDeps {
       const { getTaskAccessor } = await import('../store/data-accessor.js');
       const task = await (await getTaskAccessor(storeRoot)).loadSingleTask(taskId);
       if (!task) return null;
+      const verdicts = await reviewVerdictsFor(storeRoot, taskId, pr.number);
       const gaps = await unverifiedCriteria(
-        await reviewVerdictsFor(storeRoot, taskId, pr.number),
+        verdicts,
         acs,
         pr.headSha,
         await currentAcTexts(storeRoot, taskId),
@@ -2116,7 +2174,10 @@ export function defaultFlakeFixProof(storeRoot: string): FlakeFixProofDeps {
       const criteria = (task.acceptance ?? []).map((ac) =>
         typeof ac === 'string' ? ac : ac.description,
       );
-      return [task.title, task.description ?? '', ...criteria].join('\n');
+      const reasons = verdicts
+        .filter((v) => v.verdict === 'met' && v.headSha === pr.headSha && acs.includes(v.ac))
+        .map((v) => v.reason);
+      return [task.description ?? '', ...criteria, ...reasons].join('\n');
     },
   };
 }
@@ -2660,7 +2721,11 @@ export async function findGreenDescendant(
         input.fetchJobLog,
         cwd,
       );
-      if (notShown !== null) return refuse(notShown);
+      // T14696: a run that skipped the job or the file decides nothing; look on.
+      if (notShown !== null) {
+        lastUndecided ??= `${sha.slice(0, 12)}: ${notShown}`;
+        continue;
+      }
     }
     return {
       ok: true,
@@ -4463,6 +4528,7 @@ export async function resolveCiEvidenceAtom(
                   flakeFixedFailures: descendant.flakeFixed.map((f) => ({
                     name: f.job,
                     mergeRunId: f.mergeRunId,
+                    ...(f.project ? { project: f.project } : {}),
                     file: f.file,
                     test: f.title,
                     proofPr: f.proofPr,

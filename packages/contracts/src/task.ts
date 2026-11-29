@@ -730,16 +730,19 @@ export type EvidenceAtom =
        */
       nonTestFailures?: Array<{ name: string; mergeRunId: number }>;
       /**
-       * The merge commit's own run FAILED on tests, but every failing test
-       * (by file and title) is named by a later merged PR whose task carries
-       * met reviewer verdicts on that PR's head: the PR proved the test flaky
-       * and fixed it (T14696). `descendantSha` is a later green main run that
-       * includes that PR and passed the same test files. Each entry records
-       * the failing job's merge-commit run, the test and the proving PR.
+       * The merge commit's own run FAILED on tests, but each failing test
+       * file was changed by a later merged PR whose task carries met reviewer
+       * verdicts on that PR's head and whose own text names the test by file
+       * and describe chain: the PR proved the test flaky and fixed it
+       * (T14696). `descendantSha` is a later green main run that includes
+       * that PR and passed the same test files. Each entry records the failing
+       * job's merge-commit run, the test (with its vitest project, when the
+       * run had projects) and the proving PR.
        */
       flakeFixedFailures?: Array<{
         name: string;
         mergeRunId: number;
+        project?: string;
         file: string;
         test: string;
         proofPr: number;

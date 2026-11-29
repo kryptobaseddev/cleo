@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import type {
   AcceptanceGate,
   AcceptanceGateResult,
+  EvidenceAtom,
   GhPrViewPayload,
   MergeSweepResult,
   ReviewVerdict,
@@ -34,7 +35,7 @@ import type {
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProjectInfoAtDirectorySync } from '../../project-scope.js';
-import { CURRENT_HEAD_STAND_IN_OPEN } from '../../release/ci-evidence.js';
+import { CURRENT_HEAD_STAND_IN_OPEN, defaultFlakeFixProof } from '../../release/ci-evidence.js';
 import { getActiveSessionInfo } from '../../sessions/session-enforcement.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createOperationExecutionContext } from '../../store/background-ops.js';
@@ -73,6 +74,7 @@ import {
   sweepRegisteredProjects,
 } from '../merge-close.js';
 import { reqAdd } from '../req.js';
+import { REVIEW_VERDICT_ACTION } from '../review-verdict.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -789,6 +791,153 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
       acs: ['AC1', 'AC2'],
     });
     expect(existsSync(join(root, '.cleo', 'merge-sweep.json'))).toBe(true);
+  });
+
+  it('T14696: a flake stand-in closes through applyDirective, and the closed reason names the proving PR', async () => {
+    const id = await seedTask(['first criterion']);
+    const merge = 'a'.repeat(40);
+    const { deps } = fakeDeps([{ ...pr(15, `Closes: ${id} AC1`), mergeCommitSha: merge }]);
+    const atom: EvidenceAtom = {
+      kind: 'ci',
+      prNumber: 15,
+      mergeCommitSha: merge,
+      checks: [{ name: 'CI', conclusion: 'success', sha: '5'.repeat(40) }],
+      descendantSha: '5'.repeat(40),
+      flakeFixedFailures: [
+        {
+          name: 'Packed CLI and Studio Artifact',
+          mergeRunId: 101,
+          project: 'scripts',
+          file: '__tests__/assert-cleo-tarball.test.mjs',
+          test: 'packed operational execution > observes exact owned descendant termination',
+          proofPr: 3039,
+          proofTask: 'T14695',
+          proofMergeSha: '5'.repeat(40),
+        },
+      ],
+    };
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        // The record step stores the ci: atom the real one resolved.
+        record: async (_root, taskId) => {
+          const verification = {
+            passed: true,
+            round: 1,
+            gates: { testsPassed: true },
+            lastAgent: null,
+            lastUpdated: null,
+            failureLog: [],
+            evidence: {
+              testsPassed: {
+                atoms: [atom],
+                capturedAt: '2026-11-29T00:00:00Z',
+                capturedBy: 'merge-close',
+              },
+            },
+          };
+          await env.accessor.updateTaskFields(taskId, {
+            verificationJson: JSON.stringify(verification),
+          });
+          return { ok: true };
+        },
+      },
+    );
+    expect(result.closed).toEqual([id]);
+    const outcome = result.prs[0]?.outcomes[0];
+    expect(outcome?.action).toBe('closed');
+    expect(outcome?.reason).toMatch(
+      /merge commit aaaaaaaaaaaa failed only on tests a later PR fixed: __tests__\/assert-cleo-tarball\.test\.mjs > .* \(proved flaky and fixed by PR #3039, T14695\); later green run 555555555555 passed them and stood in/,
+    );
+    // An ordinary close carries no reason.
+    const plain = await seedTask(['only criterion']);
+    const ordinary = await sweepMergedClosures(
+      root,
+      { force: true },
+      fakeDeps([pr(16, `Closes: ${plain} AC1`)]).deps,
+    );
+    expect(ordinary.prs[0]?.outcomes[0]).toEqual({ taskId: plain, acs: ['AC1'], action: 'closed' });
+  });
+
+  it("T14696: defaultFlakeFixProof reads gh's real response shapes and the store's verdicts", async () => {
+    const FIX = 'b243bfafc152b25206b8571e6039a30c298789d2';
+    const FIX_HEAD = 'd8fdbce91b055d5ef537fcb6e373453ee2b607bf';
+    const TEST =
+      'scripts/__tests__/assert-cleo-tarball.test.mjs > packed operational execution > observes exact owned descendant termination within a bounded cleanup interval';
+    const added = await addTask(
+      {
+        title: 'assert-cleo-tarball flake',
+        description: `Main run 46234656607 failed: ${TEST}, expected true to be false at :358.`,
+        forceDuplicate: true,
+        acceptance: ['the cause is identified', 'a single green observation is final'],
+        skipContainmentInvariant: true,
+      },
+      root,
+      env.accessor,
+    );
+    const id = added.task.id;
+    const asked: string[] = [];
+    // Abridged real responses for #3039 (gh api commits/<sha>/pulls, pulls/<n>/files).
+    const gh = (path: string): unknown => {
+      asked.push(path);
+      if (path === `repos/{owner}/{repo}/commits/${FIX}/pulls`)
+        return [
+          {
+            number: 3039,
+            state: 'closed',
+            title: "fix(test): read a dying owned child's X state as terminated (T14695)",
+            body: `## Summary\n\nRefs: ${id} AC1,AC2\n`,
+            merged_at: '2026-11-29T07:17:54Z',
+            merge_commit_sha: FIX,
+            head: { ref: 'task/T14695', sha: FIX_HEAD },
+          },
+          // A PR that only contains the commit, not merged as it: never read as the proof.
+          { number: 1, merged_at: null, merge_commit_sha: 'x', head: { sha: 'y' } },
+        ];
+      if (path === 'repos/{owner}/{repo}/pulls/3039/files?per_page=100&page=1')
+        return [{ filename: 'scripts/__tests__/assert-cleo-tarball.test.mjs', status: 'modified' }];
+      return null;
+    };
+    const proof = defaultFlakeFixProof(root, gh);
+    const prs = await proof.listMergedPrsAt([FIX], root);
+    expect(prs).toEqual([
+      {
+        number: 3039,
+        mergeCommitSha: FIX,
+        headSha: FIX_HEAD,
+        title: "fix(test): read a dying owned child's X state as terminated (T14695)",
+        body: `## Summary\n\nRefs: ${id} AC1,AC2\n`,
+        files: ['scripts/__tests__/assert-cleo-tarball.test.mjs'],
+      },
+    ]);
+    expect(asked).not.toContain('repos/{owner}/{repo}/pulls/1/files?per_page=100&page=1');
+    // An unreadable listing is null, never an empty proof.
+    expect(await proof.listMergedPrsAt(['0'.repeat(40)], root)).toBeNull();
+    const fix = prs?.[0];
+    if (!fix) throw new Error('no PR');
+    // No verdicts yet: not verdict-backed.
+    expect(await proof.verdictBackedTask(id, fix, ['AC1', 'AC2'])).toBeNull();
+    for (const ac of ['AC1', 'AC2'])
+      await env.accessor.appendLog({
+        id: `log-verdict-${ac}`,
+        timestamp: '2026-11-29T07:10:00Z',
+        action: REVIEW_VERDICT_ACTION,
+        taskId: id,
+        actor: 'reviewer',
+        details: { ...verdict(id, 3039, ac, FIX_HEAD, 'met'), reason: `the diff fixes ${ac}` },
+      });
+    const text = await proof.verdictBackedTask(id, fix, ['AC1', 'AC2']);
+    expect(text).toContain(TEST);
+    expect(text).toContain('the diff fixes AC1');
+    // Never the task title or the PR's own text.
+    expect(text).not.toContain('assert-cleo-tarball flake');
+    expect(text).not.toContain('## Summary');
+    // A verdict on another head does not back the PR's final head.
+    expect(
+      await proof.verdictBackedTask(id, { ...fix, headSha: 'c'.repeat(40) }, ['AC1']),
+    ).toBeNull();
   });
 
   it('SHADOW (T14252 AC1, AC4): every merged PR gets a receipt, task or not, and it changes nothing', async () => {
