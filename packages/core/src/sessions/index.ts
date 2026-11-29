@@ -24,7 +24,6 @@ import { sessionListItemNext, sessionStartNext } from '../mvi-helpers.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { isPidAlive } from '../store/pid-alive.js';
 import {
   bindCallingTerminal,
   findSessionStartConflicts,
@@ -37,7 +36,6 @@ import { sessionsHoldingLiveClaims } from '../task-work/claims.js';
 import type { AgentSessionHandle } from './agent-session-adapter.js';
 import { closeAgentSession, openAgentSession } from './agent-session-adapter.js';
 import { writeFocusState } from './focus-state-store.js';
-import { isSpawnedWorkerSession, orphanSessionsAndReleaseLocks } from './retire-worker-session.js';
 import { resolveParentSessionIdFromEnv } from './session-id.js';
 
 // Auto-register hook handlers
@@ -661,6 +659,10 @@ export async function gcSessions(
 ): Promise<SessionGcResult> {
   const accessor = await getTaskAccessor(projectRoot);
   const sessions = await readSessions(projectRoot, accessor);
+  // Loaded on demand: keeps the gc path off every command's startup graph (gate 39).
+  const { isSpawnedWorkerSession, orphanSessionsAndReleaseLocks } = await import(
+    './retire-worker-session.js'
+  );
   const now = opts.now ?? Date.now();
   const maxAgeMs = Math.max((params.maxAgeDays ?? 1) * 24 * 60 * 60 * 1000, GC_RECENT_ACTIVITY_MS);
   let callerSessionId = opts.callerSessionId;
@@ -693,7 +695,8 @@ export async function gcSessions(
   );
   stale = stale.filter((s) => !working.has(s.id));
   if (params.workers && stale.length > 0) {
-    const live = await sessionsWithLiveAgent(projectRoot, now, opts.isAlive ?? isPidAlive);
+    const isAlive = opts.isAlive ?? (await import('../store/pid-alive.js')).isPidAlive;
+    const live = await sessionsWithLiveAgent(projectRoot, now, isAlive);
     stale = stale.filter((s) => !live.has(s.id));
   }
   const orphaned = stale.map((s) => s.id);
