@@ -46,6 +46,20 @@ session, `session end` fails with `E_SESSION_UNBOUND` rather than ending the
 newest session. Bind (`cleo session resume <id>`, `CLEO_SESSION_ID=<id>`) or pass
 `--session <id>`. Scripts and CI must export `CLEO_SESSION_ID`.
 
+A spawned worker that exits is retired for you: its session is marked
+`orphaned` and its worktree task locks are released. For sessions left
+behind by workers that died earlier, preview, then sweep:
+
+```bash
+cleo session gc --workers --max-age 3 --dry-run   # list only; writes nothing
+cleo session gc --workers --max-age 3             # orphan them, free their worktree locks
+```
+
+`--workers` selects only spawned worker sessions whose worker pid and agent
+lease are gone, never a lead or human session, and takes no backup snapshot.
+Every `session gc` skips the caller's own session and any session active in
+the last hour.
+
 ## Research & Manifest Operations
 
 ### Output Requirements

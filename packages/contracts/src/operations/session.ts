@@ -662,12 +662,27 @@ export type SessionSuspendResult = Session;
 // session.gc
 /** Parameters for `session.gc`. */
 export interface SessionGcParams {
+  /** Idle age, in days, past which an active session is orphaned. */
   maxAgeDays?: number;
+  /** Report what would be orphaned and removed without writing anything (T14690). */
+  dryRun?: boolean;
+  /**
+   * Sweep only spawned worker sessions whose worker process and agent lease
+   * are gone (T14690). Never selects a lead or human session, and removes
+   * no ended session.
+   */
+  workers?: boolean;
 }
 /** Result of `session.gc`. */
 export interface SessionGcResult {
+  /** Sessions orphaned (or, in a dry run, that would be). */
   orphaned: string[];
+  /** Old ended sessions removed (or, in a dry run, that would be). */
   removed: string[];
+  /** Tasks whose worktree locks the orphaned sessions released (T14690). */
+  locksReleased?: string[];
+  /** True when nothing was written. */
+  dryRun?: boolean;
 }
 
 // session.record.decision
