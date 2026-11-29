@@ -1,5 +1,12 @@
 # Changelog
 
+## [2026.11.22] (2026-11-29)
+
+### Fixed
+
+- the merge sweep treats a job the CI infrastructure ended (runner lost, job timeout with no failed test, runner shutdown) as not the PR's failure and lets a later green main run stand in _(provenance: [T14693](https://github.com/kryptobaseddev/cleo/search?q=T14693&type=commits))_
+- an exited spawned worker's session is orphaned and its worktree locks released; session gc gains --dry-run and --workers and never orphans the caller or a recently active session _(provenance: [T14690](https://github.com/kryptobaseddev/cleo/search?q=T14690&type=commits))_
+
 ## [2026.11.21] (2026-11-29)
 
 ### Fixed
