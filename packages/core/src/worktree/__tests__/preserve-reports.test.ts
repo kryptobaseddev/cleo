@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import { disposeWorktree } from '@cleocode/worktree';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { ingestedWorkerReports } from '../in-use-probe.js';
 import * as ownProject from '../own-project.js';
@@ -30,16 +30,25 @@ let env: TestDbEnv;
 let project: string;
 let wt: string;
 
-/** The disposal proof as prune runs it, with the digests CLEO holds for `wt`. */
-async function prove(): Promise<ReturnType<typeof disposeWorktree>> {
-  const lookup = await ingestedWorkerReports(project, [wt]);
+/** A finished worktree named for `taskId`, detached at main, holding `report`. */
+function reportWorktree(taskId: string, report: string): string {
+  const path = join(project, '.cleo-home', 'worktrees', taskId);
+  git(project, 'worktree', 'add', '-q', '--detach', path, 'main');
+  mkdirSync(join(path, 'temp'));
+  writeFileSync(join(path, 'temp', 'cleo-worker-report.txt'), report);
+  return path;
+}
+
+/** The disposal proof as prune runs it, with the digests CLEO holds for `path`. */
+async function prove(path: string = wt): Promise<ReturnType<typeof disposeWorktree>> {
+  const lookup = await ingestedWorkerReports(project, [path]);
   return disposeWorktree({
-    worktreePath: wt,
+    worktreePath: path,
     projectRoot: project,
     taskId: null,
     reason: 'test',
     exemptRegenerable: true,
-    ingestedReportDigests: lookup(wt),
+    ingestedReportDigests: lookup(path),
     dryRun: true,
   });
 }
@@ -55,11 +64,12 @@ beforeEach(async () => {
   writeFileSync(join(project, 'a.ts'), 'export const a = 1;\n');
   git(project, 'add', '.gitignore', 'a.ts');
   git(project, 'commit', '-q', '-m', 'init');
-  // A finished worktree named for its task, detached at main's commit.
-  wt = join(project, '.cleo-home', 'worktrees', 'T001');
-  git(project, 'worktree', 'add', '-q', '--detach', wt, 'main');
-  mkdirSync(join(wt, 'temp'));
-  writeFileSync(join(wt, 'temp', 'cleo-worker-report.txt'), REPORT);
+  // Done tasks are valid owners; T099 is never created.
+  await seedTasks(env.accessor, [
+    { id: 'T001', title: 'Worker task', status: 'done', priority: 'medium' },
+    { id: 'T002', title: 'Twin task', status: 'done', priority: 'medium' },
+  ]);
+  wt = reportWorktree('T001', REPORT);
 });
 
 afterEach(async () => {
@@ -123,5 +133,31 @@ describe('cleo worktree preserve-reports (T14694)', () => {
     );
     rmSync(join(wt, 'temp', 'notes.md'));
     expect((await prove()).keptReason).toBeUndefined();
+  });
+
+  it('skips a worktree named for an unknown task and keeps it', async () => {
+    const ghost = reportWorktree('T099', 'Implementation blocked.\n');
+    const run = await preserveWorkerReports({ projectRoot: project });
+    expect(run.success && run.data.reports.find((r) => r.worktreePath === ghost)).toMatchObject({
+      taskId: 'T099',
+      status: 'skipped',
+      reason: 'unknown task',
+    });
+    expect(await createAttachmentStore().listByOwner('task', 'T099', project)).toEqual([]);
+    expect((await prove(ghost)).keptReason).toBe(
+      'not proven preserved: worker report not ingested by CLEO: temp',
+    );
+  });
+
+  it('notes when identical bytes from another worktree already hold the shared row', async () => {
+    const twin = reportWorktree('T002', REPORT);
+    const run = await preserveWorkerReports({ projectRoot: project });
+    const entries = run.success ? run.data.reports : [];
+    const notes = entries.map((r) => r.note);
+    expect(entries.map((r) => r.status)).toEqual(['preserved', 'preserved']);
+    expect(notes.filter((n) => n !== undefined)).toHaveLength(1);
+    expect(notes.find((n) => n !== undefined)).toContain('does not name this worktree');
+    expect((await prove(twin)).keptReason).toBeUndefined();
+    expect((await prove(wt)).keptReason).toBeUndefined();
   });
 });

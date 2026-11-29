@@ -23,9 +23,12 @@
  *       prompt unless `--yes`; non-TTY without `--yes` errors out.
  *
  *   cleo worktree force-unlock <taskId> [--json]
- *   cleo worktree preserve-reports [--dry-run]
  *     — remove `.git/index.lock` + `git worktree unlock` for a wedged
  *       worktree owned by the given task ID.
+ *
+ *   cleo worktree preserve-reports [--dry-run]
+ *     — store each worktree's `temp/cleo-worker-report.txt` on its task
+ *       (T14694); never deletes.
  *
  * Dispatch equivalents:
  *   query({ domain: 'worktree', operation: 'list', params: { statusFilter?, staleDays? } })

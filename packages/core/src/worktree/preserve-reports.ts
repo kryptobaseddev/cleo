@@ -47,9 +47,21 @@ function sha256(bytes: Buffer): string {
 }
 
 /**
+ * Whether the task store has this task, in any status (done, cancelled and
+ * archived tasks are valid owners). The attachment store does not check its
+ * owner, so a ref to an unknown id would hide the report from every task.
+ * A read error counts as unknown, so the worktree stays kept.
+ */
+async function taskKnown(projectRoot: string, taskId: string): Promise<boolean> {
+  const { taskExists } = await import('../tasks/show.js');
+  const result = await taskExists(projectRoot, taskId);
+  return result.success && result.data.exists;
+}
+
+/**
  * Whether CLEO holds exactly these bytes for a task: a blob attachment with
  * this sha256, referenced by the task, whose stored bytes read back and hash
- * to it. Any failure is `false`, so the worktree stays kept.
+ * to it, and the task exists. Any failure is `null`, so the worktree stays kept.
  */
 async function holdsReport(
   projectRoot: string,
@@ -57,6 +69,7 @@ async function holdsReport(
   digest: string,
 ): Promise<string | null> {
   try {
+    if (!(await taskKnown(projectRoot, taskId))) return null;
     const store = createAttachmentStore();
     const held = await store.get(digest, projectRoot);
     if (held === null || held.metadata.attachment.kind !== 'blob') return null;
@@ -150,13 +163,30 @@ export async function preserveWorkerReports(
       reports.push({ ...base, status: 'skipped', reason: 'worktree directory names no task' });
       continue;
     }
+    if (!(await taskKnown(projectRoot, taskId))) {
+      reports.push({ ...base, status: 'skipped', reason: 'unknown task' });
+      continue;
+    }
     const heldId = await holdsReport(projectRoot, taskId, digest);
     if (heldId !== null) {
       reports.push({ ...base, status: 'already-preserved', attachmentId: heldId });
       continue;
     }
+    // The blob row is content-addressed: identical bytes from another
+    // worktree already stored keep that row's description, so name it here.
+    let note: { note: string } | Record<string, never> = {};
+    try {
+      const existing = await store.getMetadata(digest, projectRoot);
+      const described = existing?.attachment.description ?? '';
+      if (existing !== null && !described.includes(worktreePath))
+        note = {
+          note: `identical bytes already stored (${described || existing.id}); its description does not name this worktree`,
+        };
+    } catch {
+      note = {};
+    }
     if (dryRun) {
-      reports.push({ ...base, status: 'preserved' });
+      reports.push({ ...base, status: 'preserved', ...note });
       continue;
     }
     try {
@@ -174,7 +204,7 @@ export async function preserveWorkerReports(
       const storedId = await holdsReport(projectRoot, taskId, digest);
       reports.push(
         storedId !== null
-          ? { ...base, status: 'preserved', attachmentId: storedId }
+          ? { ...base, status: 'preserved', attachmentId: storedId, ...note }
           : { ...base, status: 'skipped', reason: 'stored bytes did not read back' },
       );
     } catch (err) {

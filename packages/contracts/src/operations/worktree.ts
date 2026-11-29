@@ -1268,8 +1268,14 @@ export interface PreservedWorkerReport {
   size: number;
   /** Attachment holding the bytes, once stored. */
   attachmentId?: string;
-  /** Why the report was skipped. */
+  /** Why the report was skipped (`unknown task` when the task store lacks the task). */
   reason?: string;
+  /**
+   * Set when identical bytes were already stored from another worktree: the
+   * shared, content-addressed row keeps that worktree in its description, so
+   * this worktree is recorded only by this entry and its task ref.
+   */
+  note?: string;
 }
 
 /**
