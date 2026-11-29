@@ -12,9 +12,12 @@ held" forever. When a native worker's exit closes its worker record (its exit
 hook, the pid sweep, or a spawn that already ended), CLEO now marks its spawned
 session `orphaned` and releases its worktree locks. An Orca worker's session
 is retired when CLEO observes its dispatch released, its worker_done report is
-ingested, no retry successor shares the session, and the session no longer
-holds a live task claim: a follow-up dispatch reopened on the same worker
-reuses the original session and claim, so it never loses them.
+ingested, no retry successor shares the session, and the session holds no
+claim on the task (an expired claim still keeps it) or the task is closed: a
+follow-up dispatch reopened on the same worker reuses the original session,
+renews the claim and retries, so it never loses its session or worktree lock.
+Nothing runs when the merge sweep releases a claim; `session gc --workers` is
+the cleanup path for those sessions.
 
 `cleo session gc` now releases the worktree locks of every session it orphans,
 skips the caller's own session and any session active in the last hour, and

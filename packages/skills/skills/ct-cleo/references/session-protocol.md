@@ -48,11 +48,13 @@ newest session. Bind (`cleo session resume <id>`, `CLEO_SESSION_ID=<id>`) or pas
 
 A spawned worker that exits is retired for you: its session is marked
 `orphaned` and its worktree task locks are released. An Orca worker keeps its
-session while its dispatch holds resources or its task claim lives (a
-follow-up dispatch reopened on it reuses that session and claim); it is
-retired once its dispatch is released, its report ingested, and the claim
-released. For sessions left behind by workers that died earlier, preview,
-then sweep:
+session while its dispatch holds resources or the session holds any claim on
+an open task, expired included: a follow-up dispatch reopened on it reuses that
+session, renews the claim (`cleo claim <task> --renew`) and retries. It is
+retired on the next observation of its released dispatch once its report is
+ingested and the claim is released or the task closed. Nothing runs when the
+merge sweep releases the claim, so `session gc --workers` is the cleanup path
+for those sessions and for workers that died earlier. Preview, then sweep:
 
 ```bash
 cleo session gc --workers --max-age 3 --dry-run   # list only; writes nothing
