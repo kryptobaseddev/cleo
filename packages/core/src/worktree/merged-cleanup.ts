@@ -288,10 +288,15 @@ export async function cleanupMergedWork(
   }
   const removedPaths = new Set<string>();
   // T14688: a worker's temp/ report counts as redundant only once CLEO holds it.
-  const reports = await ingestedWorkerReports(root);
-  for (const wt of registered) {
+  const canonicalTaskWorktrees = registered.filter(
+    (wt) => dirname(wt.path) === worktreeRoot && /^T\d+$/.test(basename(wt.path)),
+  );
+  const reports = await ingestedWorkerReports(
+    root,
+    canonicalTaskWorktrees.map((wt) => wt.path),
+  );
+  for (const wt of canonicalTaskWorktrees) {
     const taskId = basename(wt.path);
-    if (dirname(wt.path) !== worktreeRoot || !/^T\d+$/.test(taskId)) continue;
     if (!(await inScope(taskId))) continue;
     if (wt.locked) {
       keep(result.worktrees, wt.path, taskId, 'git-locked');

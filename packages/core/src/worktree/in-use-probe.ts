@@ -162,14 +162,22 @@ export function worktreeProcessUse(worktreePath: string): string | null {
  * has no digest here and its `temp/` copy keeps the worktree. Read once per
  * run. Fail-closed: a foreign project or an unreadable store yields none.
  *
+ * With no candidate checkout the store is never opened (T14687): the lazy
+ * census calls this from a detached child for every registered project, and
+ * an open there held the project store while the foreground commands that
+ * spawned it waited on it (the compiled-CLI probe test went from 5 s to 64 s).
+ *
  * @param projectRoot - Owning project.
+ * @param candidates - Checkouts the caller will prove; empty opens nothing.
  * @returns A lookup for {@link DisposeWorktreeOptions.ingestedReportDigests}.
  * @task T14688
  */
 export async function ingestedWorkerReports(
   projectRoot: string,
+  candidates: readonly string[],
 ): Promise<(worktreePath: string) => string[]> {
   const none = (): string[] => [];
+  if (candidates.length === 0) return none;
   try {
     const { isOwnProjectStore } = await import('./own-project.js');
     if (!isOwnProjectStore(projectRoot)) return none;
