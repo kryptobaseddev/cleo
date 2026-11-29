@@ -44,7 +44,11 @@ import {
 import { pushWarning } from '../output.js';
 import { taskEvidenceAtoms } from '../tasks/evidence-paths.js';
 import { appendWorktreeAuditEntry, resolveWorktreeAuditActor } from './audit.js';
-import { worktreeInUseProbe, worktreeReaperInUseProbe } from './in-use-probe.js';
+import {
+  ingestedWorkerReports,
+  worktreeInUseProbe,
+  worktreeReaperInUseProbe,
+} from './in-use-probe.js';
 import { isPrimaryWorktree, listWorktrees, resolvePrimaryWorktreePath } from './list.js';
 
 /**
@@ -187,6 +191,8 @@ export async function pruneOrphanedWorktreesByStatus(
   const errors: Array<{ path: string; error: string }> = [];
   let prunedCount = 0;
 
+  // T14688: a worker's temp/ report counts as redundant only once CLEO holds it.
+  const reports = await ingestedWorkerReports(opts.projectRoot);
   for (const wt of candidates) {
     const reason = reasonForStatus(wt);
     // T13924: the one disposal engine — guard, in-use, content and commit proof.
@@ -198,6 +204,7 @@ export async function pruneOrphanedWorktreesByStatus(
       evidence: await loadTaskEvidence(opts.projectRoot, wt.taskId),
       // T14627: as the listing proved it; the commit proof still holds.
       exemptRegenerable: true,
+      ingestedReportDigests: reports(wt.path),
       inUse: worktreeInUseProbe(readWorktreeTaskLock, opts.projectRoot, wt.taskId, wt.path),
       dryRun,
     });

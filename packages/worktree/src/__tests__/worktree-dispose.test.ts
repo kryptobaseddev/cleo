@@ -10,6 +10,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   linkSync,
@@ -706,7 +707,7 @@ describe('detached worktrees and declared build output (T14627)', () => {
   const idle = (): null => null;
   /** Commit and push an ignore file, then add a detached worktree at main's pushed commit. */
   function detached(name: string): string {
-    writeFileSync(join(repo, '.gitignore'), 'node_modules\n.env\ndist\nnapi/\nsecret/\n');
+    writeFileSync(join(repo, '.gitignore'), 'node_modules\n.env\ndist\nnapi/\nsecret/\ntemp/\n');
     git(repo, 'commit', '-qam', 'ignore build output');
     git(repo, 'push', '-q', 'origin', 'main');
     const path = join(wtRoot, name);
@@ -746,6 +747,60 @@ describe('detached worktrees and declared build output (T14627)', () => {
     rmSync(join(wt, 'secret'), { recursive: true });
     expect(disposeWorktree(opts)).toMatchObject({ removed: true });
     expect(existsSync(wt)).toBe(false);
+  });
+
+  it('an ingested worker report alone in temp/ does not block disposal (T14688)', () => {
+    declare(['napi']);
+    const wt = detached('release-30');
+    const report = 'Implementation complete.\n';
+    const digest = createHash('sha256').update(report).digest('hex');
+    mkdirSync(join(wt, 'temp'));
+    writeFileSync(join(wt, 'temp', 'cleo-worker-report.txt'), report);
+    const opts = {
+      worktreePath: wt,
+      taskId: null,
+      reason: 'test',
+      exemptRegenerable: true,
+      ingestedReportDigests: [digest],
+    };
+    // Without exemptRegenerable the report keeps it, ingested or not.
+    expect(
+      disposeWorktree({ ...opts, exemptRegenerable: false, dryRun: true }).keptReason,
+    ).toContain('ignored content not in the main checkout');
+    // Anything else in temp/ keeps the whole directory strict.
+    writeFileSync(join(wt, 'temp', 'notes.md'), 'only here\n');
+    expect(disposeWorktree({ ...opts, dryRun: true }).keptReason).toBe(
+      'not proven preserved: ignored content not in the main checkout: temp',
+    );
+    rmSync(join(wt, 'temp', 'notes.md'));
+    // The report beside another ignored non-build file (.env) still keeps it.
+    writeFileSync(join(wt, '.env'), 'SECRET=only-here\n');
+    expect(disposeWorktree({ ...opts, dryRun: true }).keptReason).toBe(
+      'not proven preserved: ignored content not in the main checkout: .env',
+    );
+    rmSync(join(wt, '.env'));
+    expect(disposeWorktree(opts)).toMatchObject({ removed: true });
+    expect(existsSync(wt)).toBe(false);
+  });
+
+  it.each([
+    ['un-ingested (CLEO holds no report)', [] as string[]],
+    ['rejected or partial (CLEO holds another report)', ['0'.repeat(64)]],
+  ])('a %s worker report keeps the worktree (T14688)', (_case, ingested) => {
+    declare(['napi']);
+    const wt = detached('release-31');
+    mkdirSync(join(wt, 'temp'));
+    writeFileSync(join(wt, 'temp', 'cleo-worker-report.txt'), 'Implementation blocked.\n');
+    const r = disposeWorktree({
+      worktreePath: wt,
+      taskId: null,
+      reason: 'test',
+      exemptRegenerable: true,
+      ingestedReportDigests: ingested,
+    });
+    expect(r.removed).toBe(false);
+    expect(r.keptReason).toBe('not proven preserved: worker report not ingested by CLEO: temp');
+    expect(existsSync(join(wt, 'temp', 'cleo-worker-report.txt'))).toBe(true);
   });
 
   it('destroy --path disposes a detached worktree by its exact path', async () => {

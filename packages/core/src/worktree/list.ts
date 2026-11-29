@@ -72,7 +72,7 @@ import {
 import { readWorktreePorcelain } from '@cleocode/worktree/worktree-locate.js';
 import { resolveOrCwd } from '../paths.js';
 import { claimClockNow, DERIVED_STATUS_SQL } from '../store/task-claim.js';
-import { worktreeInUseProbe } from './in-use-probe.js';
+import { ingestedWorkerReports, worktreeInUseProbe } from './in-use-probe.js';
 import { readSentinelIndex, taskIdFromBranch, taskIdFromWorktreeDir } from './sentinel-index.js';
 
 export { taskIdFromBranch } from './sentinel-index.js';
@@ -136,6 +136,8 @@ export async function listWorktrees(
   // T14554: one dependents scan for the whole listing, so each other checkout
   // is read once, not once per proven worktree (O(n), not O(n^2)).
   const dependentsScan = createWorktreeDependentsScan();
+  // T14688: a worker's temp/ report counts as redundant only once CLEO holds it.
+  const reports = await ingestedWorkerReports(projectRoot);
   /**
    * T14274: what the one disposal proof says, for a disposal candidate. A dry
    * run: nothing is written, archived or removed (prune re-proves with the
@@ -151,6 +153,7 @@ export async function listWorktrees(
       // still holds (HEAD on a remote or the default branch), so the source
       // that rebuilds it survives: a detached checkout of a main commit too.
       exemptRegenerable: opts.exemptRegenerable !== false,
+      ingestedReportDigests: reports(path),
       inUse: worktreeInUseProbe(readWorktreeTaskLock, projectRoot, taskId, path),
       dryRun: true,
       dependentsScan,
