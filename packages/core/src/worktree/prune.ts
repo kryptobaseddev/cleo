@@ -192,7 +192,10 @@ export async function pruneOrphanedWorktreesByStatus(
   let prunedCount = 0;
 
   // T14688: a worker's temp/ report counts as redundant only once CLEO holds it.
-  const reports = await ingestedWorkerReports(opts.projectRoot);
+  const reports = await ingestedWorkerReports(
+    opts.projectRoot,
+    candidates.map((wt) => wt.path),
+  );
   for (const wt of candidates) {
     const reason = reasonForStatus(wt);
     // T13924: the one disposal engine — guard, in-use, content and commit proof.

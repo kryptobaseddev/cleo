@@ -137,7 +137,8 @@ export async function listWorktrees(
   // is read once, not once per proven worktree (O(n), not O(n^2)).
   const dependentsScan = createWorktreeDependentsScan();
   // T14688: a worker's temp/ report counts as redundant only once CLEO holds it.
-  const reports = await ingestedWorkerReports(projectRoot);
+  // Loaded below, once the checkouts are known (T14687: none opens no store).
+  let reports: (worktreePath: string) => string[] = () => [];
   /**
    * T14274: what the one disposal proof says, for a disposal candidate. A dry
    * run: nothing is written, archived or removed (prune re-proves with the
@@ -230,6 +231,15 @@ export async function listWorktrees(
   // this guard, `cleo worktree prune --orphaned` would offer to delete the
   // project root.
   const primaryWorktreePath = resolvePrimaryWorktreePath(projectRoot);
+  if (loadTaskStatuses) {
+    reports = await ingestedWorkerReports(
+      projectRoot,
+      [
+        ...porcelainEntries.map((entry) => entry.path),
+        ...sentinelEntries.map((entry) => entry.path).filter((path) => !porcelainPaths.has(path)),
+      ].filter((path) => !isPrimaryWorktree(path, primaryWorktreePath)),
+    );
+  }
   // T14627: a taskless detached checkout is a candidate only under this root.
   const canonicalRoot = resolveWorktreeRootForHash(computeProjectHash(projectRoot));
 
