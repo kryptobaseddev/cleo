@@ -922,3 +922,43 @@ describe('an unknown receipt resolves only on a later green main run containing 
     expect(source).not.toMatch(/\/rerun|'rerun'|run rerun|rerun-failed-jobs/);
   });
 });
+
+describe('a job the CI infrastructure ended is superseded, not attributed (T14693)', () => {
+  const merge = 'c6f4fb207825';
+  const parent = '7a3a26880000';
+  const SHARD7 = 'Unit Tests (ubuntu-latest, node 26, shard 7)';
+  const LOST =
+    'The hosted runner lost communication with the server. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error.';
+  const attribute = (annotations: string[] | null, logs: Record<number, string> = {}) =>
+    computeMergeAttribution({
+      ...input(
+        {
+          prNumber: 3026,
+          mergeSha: merge,
+          parentSha: parent,
+          mergeChecks: [job(merge, SHARD7, 'failure', 141163180581)],
+          parentChecks: [job(parent, SHARD7, 'success', 141100000000)],
+        },
+        logs,
+      ),
+      annotations: async () => annotations,
+    });
+
+  it('run 46203971812: a lost runner with no log is superseded with cause runner-lost', async () => {
+    const receipt = await attribute([LOST]);
+    expect(receipt?.failures[0]).toMatchObject({ verdict: 'superseded', cause: 'runner-lost' });
+    expect(receipt?.verdict).not.toBe('pr-caused');
+  });
+
+  it('a failing test beside the lost runner is never superseded', async () => {
+    const receipt = await attribute([LOST], {
+      141163180581: ' FAIL   core src/x.test.ts > breaks\n      Tests  1 failed | 9 passed (10)\n',
+    });
+    expect(receipt?.failures[0]?.verdict).not.toBe('superseded');
+  });
+
+  it('unreadable annotations and no log stay unknown', async () => {
+    const receipt = await attribute(null);
+    expect(receipt?.failures[0]).toMatchObject({ verdict: 'unknown' });
+  });
+});

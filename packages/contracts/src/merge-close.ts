@@ -113,7 +113,11 @@ export interface MergeAttributionFailure {
   job: string;
   /** Test identities (`<project>:<file>`) that failed it and decided it. */
   tests: string[];
-  /** Non-test cause: `flaky-quarantine-budget`, `runner-cancel`, `worker-crash`, `setup`, or `step:<command>`. */
+  /**
+   * Non-test cause: `flaky-quarantine-budget`, `runner-cancel`, `worker-crash`,
+   * `runner-lost`, `job-timeout`, `runner-shutdown` (T14693), `setup`, or
+   * `step:<command>`.
+   */
   cause: string | null;
   /** This job's verdict. */
   verdict: MergeAttributionVerdict;

@@ -42,6 +42,7 @@ import {
   evaluateJobs,
   evaluateMergeCommitChecks,
   hasIncompleteIdentity,
+  infraFailureCause,
   inheritedOnMerge,
   isQuarantineBudgetOnlyLog,
   isRunnerCancelOnlyLog,
@@ -3207,7 +3208,25 @@ describe('resolveCiEvidenceAtom', () => {
       }),
     ];
     const onSha = (sha: string) => allGreen.map((c) => ({ ...c, headSha: sha, event: 'push' }));
-    const run = (log: string, descendants: string[] = [DESC1]) =>
+    /** The descendant's own Build job (T14693), when it ran: `null` leaves it out. */
+    const descBuild = (sha: string, conclusion: string | null): CommitCheck[] =>
+      conclusion === null
+        ? []
+        : [
+            check(BUILD, {
+              headSha: sha,
+              id: BUILD_RUN + 50,
+              conclusion,
+              workflowPath: CI_WORKFLOW,
+              event: 'push',
+            }),
+          ];
+    const run = (
+      log: string | null,
+      descendants: string[] = [DESC1],
+      annotations: string[] | null = null,
+      descBuildConclusion: string | null = null,
+    ) =>
       resolve({
         context: context('T1', ['testsPassed', 'qaPassed']),
         fetchChecks: async (sha) => ({
@@ -3217,15 +3236,18 @@ describe('resolveCiEvidenceAtom', () => {
               ? cancelledBuild(MERGE)
               : sha === HEAD
                 ? onHead
-                : sha === BASE || sha === DESC1
+                : sha === BASE
                   ? onSha(sha)
-                  : [],
+                  : sha === DESC1
+                    ? [...onSha(sha), ...descBuild(sha, descBuildConclusion)]
+                    : [],
         }),
         firstParentOf: (sha) => (sha === MERGE ? BASE : null),
         listDescendants: () => descendants,
         isAncestor: (a, d) => a === MERGE && descendants.includes(d),
         touchingCommits: () => [],
         fetchJobLog: async (jobId) => (jobId === BUILD_RUN ? log : null),
+        fetchJobAnnotations: async (jobId) => (jobId === BUILD_RUN ? annotations : null),
       });
 
     it('isRunnerCancelOnlyLog: only GitHub cancellation errors and no failed test', () => {
@@ -3308,6 +3330,131 @@ describe('resolveCiEvidenceAtom', () => {
       const r = await run(`${CRASHED_LOG}\n FAIL   src/x.test.ts > breaks`);
       expect(r.ok).toBe(false);
       expect(!r.ok && r.reason).toMatch(/the PR introduced this failure/);
+    });
+
+    describe('T14693: a job the CI infrastructure ended is not attributed to the PR', () => {
+      /** Job 141163180581 (main run 46203971812, #3026's merge c6f4fb2): no log was uploaded. */
+      const RUNNER_LOST =
+        'The hosted runner lost communication with the server. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error.';
+      const TIMED_OUT =
+        'The job running on runner GitHub Actions 7 has exceeded the maximum execution time of 90 minutes.';
+      const CANCELED = 'The operation was canceled.';
+      /** A shard log cut off by the job timeout: tests were passing, none had failed. */
+      const TIMEOUT_LOG = [
+        '2026-11-28T10:00:00.0000000Z ##[group]Run pnpm exec vitest run --shard 7/8',
+        '2026-11-28T10:00:05.0000000Z  RUN  v4.0.0 /home/runner/work/cleo/cleo',
+        '2026-11-28T10:20:00.0000000Z  ✓ core src/tasks/__tests__/complete.test.ts (40 tests) 812ms',
+        `2026-11-28T11:30:00.0000000Z ##[error]${TIMED_OUT}`,
+        `2026-11-28T11:30:00.1000000Z ##[error]${CANCELED}`,
+      ].join('\n');
+      /** A real assertion failure, as vitest's annotation and its log report it. */
+      const FAILED_TEST_LOG = [
+        '2026-11-28T10:00:05.0000000Z  RUN  v4.0.0 /home/runner/work/cleo/cleo',
+        ' FAIL   core src/tasks/__tests__/complete.test.ts > closes the task',
+        '      Tests  1 failed | 39 passed (40)',
+        '2026-11-28T10:20:01.0000000Z ##[error]Process completed with exit code 1.',
+      ].join('\n');
+
+      it('infraFailureCause: only GitHub infrastructure annotations, no failed test', () => {
+        const lost = { conclusion: 'failure', annotations: [RUNNER_LOST], log: null };
+        expect(infraFailureCause(lost)).toBe('runner-lost');
+        expect(
+          infraFailureCause({
+            ...lost,
+            annotations: ['The self-hosted runner: ci-01 lost communication with the server.'],
+          }),
+        ).toBe('runner-lost');
+        expect(
+          infraFailureCause({
+            conclusion: 'failure',
+            annotations: [
+              'The runner has received a shutdown signal. This can happen when the runner service is stopped.',
+              CANCELED,
+            ],
+            log: null,
+          }),
+        ).toBe('runner-shutdown');
+        // A timeout needs a readable log that names no failed test.
+        const timeout = {
+          conclusion: 'failure',
+          annotations: [TIMED_OUT, CANCELED],
+          log: TIMEOUT_LOG,
+        };
+        expect(infraFailureCause(timeout)).toBe('job-timeout');
+        expect(infraFailureCause({ ...timeout, log: null })).toBeNull();
+        expect(
+          infraFailureCause({ ...timeout, log: `${TIMEOUT_LOG}\n Tests  1 failed` }),
+        ).toBeNull();
+        expect(
+          infraFailureCause({ conclusion: 'timed_out', annotations: [], log: TIMEOUT_LOG }),
+        ).toBe('job-timeout');
+        // Any other failure annotation, a failed test in the log, or nothing at all is the job's own.
+        expect(
+          infraFailureCause({
+            ...lost,
+            annotations: [RUNNER_LOST, 'Process completed with exit code 1.'],
+          }),
+        ).toBeNull();
+        expect(infraFailureCause({ ...lost, log: FAILED_TEST_LOG })).toBeNull();
+        expect(
+          infraFailureCause({ conclusion: 'failure', annotations: [CANCELED], log: null }),
+        ).toBeNull();
+        expect(infraFailureCause({ conclusion: 'failure', annotations: [], log: null })).toBeNull();
+      });
+
+      it('run 46203971812: a lost runner with no log is stood in for by the green descendant', async () => {
+        const r = await run(null, [DESC1], [RUNNER_LOST], 'success');
+        expect(r.ok, JSON.stringify(r)).toBe(true);
+        const atom = r.ok && r.atom.kind === 'ci' ? r.atom : null;
+        expect(atom?.descendantSha).toBe(DESC1);
+        expect(atom?.untestedFailures).toEqual([
+          { name: BUILD, mergeRunId: BUILD_RUN, cause: 'runner-lost' },
+        ]);
+      });
+
+      it('a job timeout with no failing test is stood in for by the green descendant', async () => {
+        const r = await run(TIMEOUT_LOG, [DESC1], [TIMED_OUT, CANCELED], 'success');
+        expect(r.ok, JSON.stringify(r)).toBe(true);
+        const atom = r.ok && r.atom.kind === 'ci' ? r.atom : null;
+        expect(atom?.descendantSha).toBe(DESC1);
+        expect(atom?.untestedFailures).toEqual([
+          { name: BUILD, mergeRunId: BUILD_RUN, cause: 'job-timeout' },
+        ]);
+      });
+
+      it('the stand-in must run the cleared job to success itself: skipped or absent there refuses', async () => {
+        for (const [log, notes] of [
+          [TIMEOUT_LOG, [TIMED_OUT, CANCELED]],
+          [null, [RUNNER_LOST]],
+        ] as const) {
+          for (const onDescendant of ['skipped', null]) {
+            const r = await run(log, [DESC1], [...notes], onDescendant);
+            expect(r.ok, JSON.stringify(r)).toBe(false);
+            expect(!r.ok && r.reason).toContain(
+              `${BUILD}, which the infrastructure ended on the merge commit, did not run to success`,
+            );
+          }
+        }
+      });
+
+      it('a real failing test is never stood in for, even beside a lost runner', async () => {
+        const failed = await run(
+          FAILED_TEST_LOG,
+          [DESC1],
+          ['AssertionError: expected false to be true', 'Process completed with exit code 1.'],
+        );
+        expect(failed.ok).toBe(false);
+        expect(!failed.ok && failed.reason).toMatch(/the PR introduced this failure/);
+        const lostAfterFail = await run(FAILED_TEST_LOG, [DESC1], [RUNNER_LOST]);
+        expect(lostAfterFail.ok).toBe(false);
+        expect(!lostAfterFail.ok && lostAfterFail.reason).toMatch(/the PR introduced this failure/);
+      });
+
+      it('unreadable annotations and no log prove nothing', async () => {
+        const r = await run(null, [DESC1], null);
+        expect(r.ok).toBe(false);
+        expect(!r.ok && r.reason).toMatch(/the PR introduced this failure/);
+      });
     });
 
     it('with no later green run the refusal waits on a stand-in and never says the PR introduced it', async () => {
