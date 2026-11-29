@@ -10159,6 +10159,26 @@ export const OPERATIONS: OperationDef[] = [
       },
     ] satisfies ParamDef[],
   },
+  // T14694 — preserve stray worker reports so report-only worktrees become disposable
+  {
+    gateway: 'mutate',
+    domain: 'worktree',
+    operation: 'preserveReports',
+    description:
+      'worktree.preserveReports (mutate) — store every worktree temp/cleo-worker-report.txt as a content-addressed blob attachment on its task, idempotently, so the disposal proof treats an unchanged report as preserved. Never deletes (T14694).',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'dryRun',
+        type: 'boolean',
+        required: false,
+        description: 'Report what would be preserved without writing',
+      },
+    ] satisfies ParamDef[],
+  },
   // T9804 — Claude Code Agent isolation:worktree bridge (adopt)
   {
     gateway: 'mutate',

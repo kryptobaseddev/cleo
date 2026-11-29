@@ -15972,6 +15972,39 @@ export type MutateWorktreeForceUnlockResponses = {
 
 export type MutateWorktreeForceUnlockResponse = MutateWorktreeForceUnlockResponses[keyof MutateWorktreeForceUnlockResponses];
 
+export type MutateWorktreePreserveReportsData = {
+    body?: {
+        /**
+         * Report what would be preserved without writing
+         */
+        dryRun?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/worktree/preserveReports';
+};
+
+export type MutateWorktreePreserveReportsResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateWorktreePreserveReportsResponse = MutateWorktreePreserveReportsResponses[keyof MutateWorktreePreserveReportsResponses];
+
 export type MutateWorktreeAdoptData = {
     body: {
         /**

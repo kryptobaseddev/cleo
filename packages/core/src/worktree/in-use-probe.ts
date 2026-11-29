@@ -162,6 +162,10 @@ export function worktreeProcessUse(worktreePath: string): string | null {
  * has no digest here and its `temp/` copy keeps the worktree. Read once per
  * run. Fail-closed: a foreign project or an unreadable store yields none.
  *
+ * A worker report `cleo worktree preserve-reports` stored as a blob on the
+ * checkout's task counts as well, but only while the file still hashes to
+ * the stored bytes (T14694).
+ *
  * With no candidate checkout the store is never opened (T14687): the lazy
  * census calls this from a detached child for every registered project, and
  * an open there held the project store while the foreground commands that
@@ -181,17 +185,32 @@ export async function ingestedWorkerReports(
   try {
     const { isOwnProjectStore } = await import('./own-project.js');
     if (!isOwnProjectStore(projectRoot)) return none;
+  } catch {
+    return none;
+  }
+  const byPath = new Map<string, string[]>();
+  try {
     const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
-    const byPath = new Map<string, string[]>();
     for (const worker of await listWorkerRecords(projectRoot)) {
       if (!worker.report) continue;
       const key = canonical(worker.worktree);
       byPath.set(key, [...(byPath.get(key) ?? []), worker.report.reportDigest]);
     }
-    return (worktreePath) => byPath.get(canonical(worktreePath)) ?? [];
   } catch {
-    return none;
+    byPath.clear();
   }
+  // T14694: a report `cleo worktree preserve-reports` stored on its task counts too.
+  let preserved: (worktreePath: string) => string[] = none;
+  try {
+    const { preservedWorkerReports } = await import('./preserve-reports.js');
+    preserved = await preservedWorkerReports(projectRoot, candidates);
+  } catch {
+    preserved = none;
+  }
+  return (worktreePath) => [
+    ...(byPath.get(canonical(worktreePath)) ?? []),
+    ...preserved(worktreePath),
+  ];
 }
 
 /**

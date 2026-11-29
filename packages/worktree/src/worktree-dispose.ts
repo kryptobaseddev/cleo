@@ -173,6 +173,28 @@ const WORKER_SCRATCH_DIR = 'temp';
 const WORKER_REPORT_FILE = 'cleo-worker-report.txt';
 /** A worker report larger than this is never read to prove it ingested (1 MiB). */
 const MAX_WORKER_REPORT_BYTES = 1024 * 1024;
+/** The worker report's path relative to a checkout root (T14694). */
+export const WORKER_REPORT_PATH = `${WORKER_SCRATCH_DIR}/${WORKER_REPORT_FILE}`;
+
+/**
+ * The bytes of a checkout's worker report, under the same rule the disposal
+ * proof applies: a regular file (never a symlink) of at most 1 MiB at
+ * {@link WORKER_REPORT_PATH}. `null` when absent, not a regular file, too
+ * large or unreadable.
+ *
+ * @param checkout - Checkout root.
+ * @returns The report bytes, or `null`.
+ * @task T14694
+ */
+export function readWorkerReport(checkout: string): Buffer | null {
+  try {
+    const file = lstatSync(join(checkout, WORKER_REPORT_PATH));
+    if (!file.isFile() || file.size > MAX_WORKER_REPORT_BYTES) return null;
+    return readFileSync(join(checkout, WORKER_REPORT_PATH));
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Whether an ignored path is only the spawned worker's scratch report
@@ -196,23 +218,20 @@ export function workerScratchReport(
   rel: string,
   ingested: readonly string[],
 ): 'ingested' | 'not-ingested' | null {
-  const report = `${WORKER_SCRATCH_DIR}/${WORKER_REPORT_FILE}`;
-  if (rel !== WORKER_SCRATCH_DIR && rel !== report) return null;
+  if (rel !== WORKER_SCRATCH_DIR && rel !== WORKER_REPORT_PATH) return null;
   try {
     if (rel === WORKER_SCRATCH_DIR) {
       const dir = lstatSync(join(checkout, rel));
       const names = readdirSync(join(checkout, rel));
       if (!dir.isDirectory() || names.length !== 1 || names[0] !== WORKER_REPORT_FILE) return null;
     }
-    const file = lstatSync(join(checkout, report));
-    if (!file.isFile() || file.size > MAX_WORKER_REPORT_BYTES) return null;
-    const digest = createHash('sha256')
-      .update(readFileSync(join(checkout, report)))
-      .digest('hex');
-    return ingested.includes(digest) ? 'ingested' : 'not-ingested';
   } catch {
     return null;
   }
+  const bytes = readWorkerReport(checkout);
+  if (bytes === null) return null;
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  return ingested.includes(digest) ? 'ingested' : 'not-ingested';
 }
 
 /** Characters a declared build-output glob may use: names, `-`, `_`, `.`, `/`, `*` and `?`. */

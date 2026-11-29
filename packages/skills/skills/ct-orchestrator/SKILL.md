@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.26.0
+  version: 4.27.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-11-15
+  lastReviewed: 2026-11-28
   stability: stable
 ---
 
@@ -634,7 +634,9 @@ worktree's `.pnpm-store/` and an unchanged store-dir `.npmrc`) never blocks the
 proof (T14552), and where build output is exempt neither does a spawned
 worker's `temp/` holding only `cleo-worker-report.txt` whose sha256 matches a
 report CLEO ingested; a rejected or unread report, or anything else in `temp/`,
-keeps the worktree (T14688). The spawn pre-check composes the atomicity verdict only, and the
+keeps the worktree (T14688). `cleo worktree preserve-reports [--dry-run]` stores
+each stray report as a blob attachment on its task (idempotent, never deletes);
+the proof then accepts it while the file still matches those bytes (T14694). The spawn pre-check composes the atomicity verdict only, and the
 tier-1/2 prompt's dashboard line counts finished worktrees as unproven instead
 of running the proof per worktree; `cleo orchestrate dashboard` still proves. Legacy `cleo orchestrate prune` does
 not provide these retention or machine-wide controls.

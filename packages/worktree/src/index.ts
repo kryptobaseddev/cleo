@@ -104,9 +104,13 @@ export {
   disposeWorktree,
   isRegenerable,
   newCompareBudget,
+  /** Read a checkout's `temp/cleo-worker-report.txt` under the disposal proof's rule (T14694). */
+  readWorkerReport,
   type UnprovenContentOptions,
   unpreservedCommits,
   unprovenContent,
+  /** A worker report's path relative to its checkout root (T14694). */
+  WORKER_REPORT_PATH,
 } from './worktree-dispose.js';
 export { runProjectWorktreeHooks, runWorktreeHooks } from './worktree-hooks.js';
 export { applyIncludePatterns, loadWorktreeIncludePatterns } from './worktree-include.js';
