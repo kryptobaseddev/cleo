@@ -1,5 +1,15 @@
 # Changelog
 
+## [2026.11.21] (2026-11-29)
+
+### Fixed
+
+- cleo release open --watch waits up to 120 minutes for the release workflow instead of being killed after 60 seconds _(provenance: [T14684](https://github.com/kryptobaseddev/cleo/search?q=T14684&type=commits))_
+- The session handoff, debrief and chain reads load sessions by id, never the whole sessions table _(provenance: [T14681](https://github.com/kryptobaseddev/cleo/search?q=T14681&type=commits))_
+- The session start briefing and the session end handoff read capped open-task summary rows, ids and counts instead of every task row _(provenance: [T14453](https://github.com/kryptobaseddev/cleo/search?q=T14453&type=commits), [T14679](https://github.com/kryptobaseddev/cleo/search?q=T14679&type=commits), [T14682](https://github.com/kryptobaseddev/cleo/search?q=T14682&type=commits))_
+- The lazy worktree census no longer opens the project store when no worktree needs proving, so commands it was spawned beside no longer wait on it _(provenance: [T14687](https://github.com/kryptobaseddev/cleo/search?q=T14687&type=commits))_
+- cleo worktree prune no longer keeps a finished worktree only for a worker report CLEO already ingested in temp/cleo-worker-report.txt _(provenance: [T14688](https://github.com/kryptobaseddev/cleo/search?q=T14688&type=commits))_
+
 ## [2026.11.20] (2026-11-28)
 
 ### Fixed
