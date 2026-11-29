@@ -64,7 +64,11 @@ export interface MergeTaskOutcome {
   action: 'closed' | 'bound' | 'already' | 'refused' | 'waiting';
   /** The criteria the line named. */
   acs: string[];
-  /** Why, for `refused` and `already`; for a dry run of an open PR, what would happen. */
+  /**
+   * Why, for `refused` and `already`; for a dry run of an open PR, what would
+   * happen; for `closed`, how a later run stood in for a merge commit whose
+   * failing tests a later PR proved flaky and fixed, naming that PR (T14696).
+   */
   reason?: string;
 }
 

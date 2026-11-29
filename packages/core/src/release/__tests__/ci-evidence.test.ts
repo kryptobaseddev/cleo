@@ -41,6 +41,7 @@ import {
   evaluateFilterSkippedJobs,
   evaluateJobs,
   evaluateMergeCommitChecks,
+  failingTestsInLog,
   hasIncompleteIdentity,
   infraFailureCause,
   inheritedOnMerge,
@@ -49,6 +50,7 @@ import {
   isSetupStepFailureLog,
   isWorkerCrashOnlyLog,
   jobNameMatches,
+  type LaterMergedPr,
   listAllWorkflows,
   listMainDescendants,
   listPathTouchingMainCommits,
@@ -3170,6 +3172,276 @@ describe('resolveCiEvidenceAtom', () => {
         expect(r.ok).toBe(false);
         expect(!r.ok && r.reason).toMatch(/failure on later origin\/main commit 111111111111/);
       });
+    });
+  });
+
+  describe('a flaky test a later merged PR proved and fixed (T14696)', () => {
+    beforeEach(() => writeContext(optedIn));
+    const CI_YML = '.github/workflows/ci.yml';
+    const PACKED = 'Packed CLI and Studio Artifact';
+    const FILE = '__tests__/assert-cleo-tarball.test.mjs';
+    const TEST =
+      'packed operational execution > observes exact owned descendant termination within a bounded cleanup interval';
+    /** #3036's merge: green, but before the fix landed. */
+    const BEFORE_FIX = '1'.repeat(40);
+    /** #3039's merge: the fix, and the run that stands in. */
+    const FIX = '5'.repeat(40);
+    const FIX_HEAD = 'f'.repeat(40);
+    /** A later green main commit after the fix. */
+    const LATER = '6'.repeat(40);
+    /** The merge commit's real 'Packed CLI and Studio Artifact' log, abridged (run 46234656607). */
+    const FLAKE_LOG = [
+      '2026-11-29T06:46:42.9713149Z  ✓  scripts  __tests__/ci-scripts-tests-wiring.test.mjs (54 tests) 304ms',
+      `2026-11-29T06:46:53.2269377Z  ❯  scripts  ${FILE} (99 tests | 1 failed) 11812ms`,
+      '2026-11-29T06:46:53.2376884Z ',
+      '2026-11-29T06:46:53.2377499Z ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯',
+      '2026-11-29T06:46:53.2377975Z ',
+      `2026-11-29T06:46:53.2379966Z  FAIL   scripts  ${FILE} > ${TEST}`,
+      '2026-11-29T06:46:53.2382374Z AssertionError: expected true to be false // Object.is equality',
+      `2026-11-29T06:46:53.2384895Z  ❯ ${FILE}:358:30`,
+      '2026-11-29T06:46:53.2515780Z ',
+      '2026-11-29T06:46:53.2519761Z  Test Files  1 failed | 2 passed (3)',
+      '2026-11-29T06:46:53.2521612Z       Tests  1 failed | 236 passed (237)',
+      '2026-11-29T06:46:53.2522663Z    Start at  06:46:40',
+      '2026-11-29T06:46:53.2523946Z    Duration  12.50s (transform 415ms, setup 157ms)',
+      '2026-11-29T06:46:53.2525566Z ',
+      '2026-11-29T06:46:53.2576471Z ##[error]AssertionError: expected true to be false // Object.is equality',
+      '',
+      ` ❯ ${FILE}:358:30`,
+      '',
+      '2026-11-29T06:46:53.2963392Z ##[error]Process completed with exit code 1.',
+    ].join('\n');
+    /** The stand-in's log of the same job (run 46237346453): the file passed. */
+    const PASS_LOG = [
+      `2026-11-29T07:31:42.6386658Z  ✓  scripts  ${FILE} (99 tests) 11261ms`,
+      '2026-11-29T07:31:42.6416414Z  Test Files  3 passed (3)',
+      '2026-11-29T07:31:42.6417787Z       Tests  237 passed (237)',
+    ].join('\n');
+    const onSha = (sha: string, conclusion = 'success', id = 250): CommitCheck[] => [
+      ...allGreen.map((c) => ({ ...c, headSha: sha, event: 'push' })),
+      check(PACKED, { headSha: sha, workflowPath: CI_YML, id, conclusion }),
+    ];
+    /** CI (job and workflow run) and the packed job failed on the merge commit. */
+    const redMerge = onSha(MERGE, 'failure', 101).map((c) =>
+      c.name === 'CI' ? { ...c, conclusion: 'failure' } : c,
+    );
+    const fixPr: LaterMergedPr = {
+      number: 3039,
+      mergeCommitSha: FIX,
+      headSha: FIX_HEAD,
+      title: "fix(test): read a dying owned child's X state as terminated (T14695)",
+      body: '`observes exact owned descendant termination` failed on main.\n\nRefs: T14695 AC1,AC2',
+      files: [`scripts/${FILE}`],
+    };
+    const otherPr: LaterMergedPr = {
+      number: 3036,
+      mergeCommitSha: BEFORE_FIX,
+      headSha: 'd'.repeat(40),
+      title: 'fix: something else (T14693)',
+      body: 'Closes: T14693 AC1',
+      files: ['packages/core/src/release/ci-evidence.ts'],
+    };
+    /** T14695's own description (its real text): it names the file and the full describe chain. */
+    const FIX_TASK_TEXT = `Main run 46234656607 failed in 'Packed CLI and Studio Artifact': scripts/${FILE} > ${TEST}, expected true to be false at :358`;
+    function run(
+      opts: {
+        prs?: LaterMergedPr[];
+        verified?: boolean;
+        taskText?: string;
+        standInLog?: string;
+        mergeLog?: string;
+        merge?: CommitCheck[];
+        /** Checks per later commit, replacing the default green ones. */
+        later?: Record<string, CommitCheck[]>;
+        descendants?: string[];
+        /** Task ids whose verdicts are met (default T14695 only). */
+        verifiedTasks?: string[];
+        /** More job logs by check-run id. */
+        logs?: Record<number, string>;
+      } = {},
+    ) {
+      const descendants = opts.descendants ?? [BEFORE_FIX, FIX];
+      const order = [BEFORE_FIX, FIX, LATER];
+      const seen: Array<{ taskId: string; pr: number; acs: readonly string[] }> = [];
+      const result = resolve({
+        context: context('T1', ['testsPassed', 'qaPassed']),
+        fetchChecks: async (sha) => ({
+          ok: true,
+          checks:
+            sha === MERGE
+              ? (opts.merge ?? redMerge)
+              : sha === HEAD
+                ? onHead
+                : (opts.later?.[sha] ?? (order.includes(sha) ? onSha(sha) : [])),
+        }),
+        listDescendants: () => descendants,
+        isAncestor: (a, d) =>
+          (a === MERGE && descendants.includes(d)) ||
+          (order.includes(a) && order.includes(d) && order.indexOf(a) < order.indexOf(d)),
+        touchingCommits: () => [],
+        fetchJobAnnotations: async () => [],
+        fetchJobLog: async (id) =>
+          id === 101
+            ? (opts.mergeLog ?? FLAKE_LOG)
+            : id === 250
+              ? (opts.standInLog ?? PASS_LOG)
+              : (opts.logs?.[id] ?? null),
+        flakeFixProof: {
+          listMergedPrsAt: async () => opts.prs ?? [otherPr, fixPr],
+          verdictBackedTask: async (taskId, pr, acs) => {
+            seen.push({ taskId, pr: pr.number, acs });
+            const verified = opts.verifiedTasks ?? (opts.verified === false ? [] : ['T14695']);
+            if (!verified.includes(taskId)) return null;
+            return taskId === 'T14695' ? (opts.taskText ?? FIX_TASK_TEXT) : (opts.taskText ?? '');
+          },
+        },
+      });
+      return { result, seen };
+    }
+
+    it("failingTestsInLog reads the real log, past GitHub's annotation echo", () => {
+      expect(failingTestsInLog(FLAKE_LOG)).toEqual([
+        { project: 'scripts', file: FILE, title: TEST },
+      ]);
+      // The same relative path in two projects is two files.
+      const twoProjects = FLAKE_LOG.replace(
+        `2026-11-29T06:46:53.2382374Z AssertionError`,
+        `2026-11-29T06:46:53.2380000Z  FAIL   @cleocode/core  ${FILE} > ${TEST}\n2026-11-29T06:46:53.2382374Z AssertionError`,
+      )
+        .replace('1 failed | 2 passed (3)', '2 failed | 1 passed (3)')
+        .replace('1 failed | 236 passed', '2 failed | 235 passed');
+      expect(failingTestsInLog(twoProjects)?.map((t) => t.project)).toEqual([
+        'scripts',
+        '@cleocode/core',
+      ]);
+      // Counts that do not add up, a crash, or no failed test: not a clean test failure.
+      expect(failingTestsInLog(FLAKE_LOG.replace('1 failed | 236', '2 failed | 235'))).toBeNull();
+      expect(
+        failingTestsInLog(
+          FLAKE_LOG.replace('AssertionError:', 'Error: Worker exited unexpectedly'),
+        ),
+      ).toBeNull();
+      expect(failingTestsInLog(PASS_LOG)).toBeNull();
+    });
+
+    it('the T14690 shape: a later green run that includes the fixing PR and passed the file stands in', async () => {
+      const { result, seen } = run();
+      const r = await result;
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      const atom = r.ok && r.atom.kind === 'ci' ? r.atom : null;
+      // The green run BEFORE the fix merged never stands in for it.
+      expect(atom?.descendantSha).toBe(FIX);
+      expect(atom?.flakeFixedFailures).toEqual([
+        {
+          name: PACKED,
+          mergeRunId: 101,
+          project: 'scripts',
+          file: FILE,
+          test: TEST,
+          proofPr: 3039,
+          proofTask: 'T14695',
+          proofMergeSha: FIX,
+        },
+      ]);
+      expect(seen).toContainEqual({ taskId: 'T14695', pr: 3039, acs: ['AC1', 'AC2'] });
+      expect(atom?.checks.find((c) => c.name === 'CI')?.sha).toBe(FIX);
+    });
+
+    it('refuses when the fixing task has no met reviewer verdicts', async () => {
+      const r = await run({ verified: false }).result;
+      expect(r.ok).toBe(false);
+      expect(!r.ok && r.reason).toMatch(/not a proven flake: no later merged PR/);
+    });
+
+    it('refuses while the proving PR has not merged', async () => {
+      const r = await run({ prs: [otherPr] }).result;
+      expect(r.ok).toBe(false);
+      expect(!r.ok && r.reason).toMatch(/not a proven flake/);
+      expect(!r.ok && r.reason).toContain(`${FILE} > ${TEST}`);
+    });
+
+    it('refuses an unrelated verified PR whose body names the flake but which never changed the test file', async () => {
+      const unrelated: LaterMergedPr = {
+        ...otherPr,
+        body: `flake in scripts/${FILE} > ${TEST} failed, reran\n\nCloses: T14693 AC1`,
+      };
+      const r = await run({
+        prs: [unrelated],
+        verifiedTasks: ['T14693'],
+        taskText: `the flake scripts/${FILE} > ${TEST}`,
+      }).result;
+      expect(r.ok).toBe(false);
+      expect(!r.ok && r.reason).toMatch(/not a proven flake: no later merged PR changed/);
+    });
+
+    it("never takes the test's name from the PR's title or body, only the task's own text", async () => {
+      const r = await run({
+        prs: [{ ...fixPr, body: `${fixPr.body}\nfixes scripts/${FILE} > ${TEST}` }],
+        taskText: 'read a dying child as terminated',
+      }).result;
+      expect(r.ok).toBe(false);
+      expect(!r.ok && r.reason).toMatch(/not a proven flake/);
+    });
+
+    it('matches the full describe chain, never the leaf name alone', async () => {
+      const leaf = TEST.split(' > ').at(-1) ?? '';
+      const r = await run({ taskText: `scripts/${FILE}: ${leaf}` }).result;
+      expect(r.ok).toBe(false);
+      expect(!r.ok && r.reason).toMatch(/not a proven flake/);
+    });
+
+    it('refuses when the PR and its task do not name the failing test', async () => {
+      const r = await run({ taskText: 'a different flake in scripts/__tests__/other.test.mjs' })
+        .result;
+      expect(r.ok).toBe(false);
+      expect(!r.ok && r.reason).toMatch(/not a proven flake/);
+    });
+
+    it('refuses when the stand-in did not run the test file, or ran it in another project', async () => {
+      for (const standInLog of [
+        '2026-11-29T07:31:42Z  ✓  scripts  __tests__/other.test.mjs (3 tests) 5ms',
+        `2026-11-29T07:31:42Z  ✓  @cleocode/core  ${FILE} (3 tests) 5ms`,
+      ]) {
+        const r = await run({ standInLog }).result;
+        expect(r.ok).toBe(false);
+        expect(!r.ok && r.reason).toMatch(
+          /scripts __tests__\/assert-cleo-tarball\.test\.mjs did not pass in Packed CLI/,
+        );
+      }
+    });
+
+    it('passes over a later run that skipped the job and takes the next one that passed the file', async () => {
+      const skipped = onSha(FIX).map((c) =>
+        c.name === PACKED ? { ...c, conclusion: 'skipped' } : c,
+      );
+      const r = await run({
+        descendants: [BEFORE_FIX, FIX, LATER],
+        later: { [FIX]: skipped },
+      }).result;
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      expect(r.ok && r.atom.kind === 'ci' && r.atom.descendantSha).toBe(LATER);
+    });
+
+    it('refuses when another failing job is not a clean test failure, and never consults a PR', async () => {
+      // The same merge commit, proven otherwise: the packed job alone stands in.
+      expect((await run().result).ok).toBe(true);
+      // A second job failed on a worker crash: no test named it, so nothing is proved.
+      const crashed = FLAKE_LOG.replace('AssertionError:', 'Error: Worker exited unexpectedly');
+      const { result, seen } = run({
+        merge: [
+          ...redMerge,
+          check('Unit Tests (ubuntu-latest, shard 1)', {
+            headSha: MERGE,
+            workflowPath: CI_YML,
+            id: 102,
+            conclusion: 'failure',
+          }),
+        ],
+        logs: { 102: crashed },
+      });
+      const r = await result;
+      expect(r.ok).toBe(false);
+      expect(seen).toEqual([]);
     });
   });
 
