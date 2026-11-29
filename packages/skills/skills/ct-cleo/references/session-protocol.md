@@ -46,6 +46,28 @@ session, `session end` fails with `E_SESSION_UNBOUND` rather than ending the
 newest session. Bind (`cleo session resume <id>`, `CLEO_SESSION_ID=<id>`) or pass
 `--session <id>`. Scripts and CI must export `CLEO_SESSION_ID`.
 
+A spawned worker that exits is retired for you: its session is marked
+`orphaned` and its worktree task locks are released. An Orca worker keeps its
+session while its dispatch holds resources or the session holds any claim on
+an open task, expired included: a follow-up dispatch reopened on it reuses that
+session, renews the claim (`cleo claim <task> --renew`) and retries. It is
+retired on the next observation of its released dispatch once its report is
+ingested and the claim is released or the task closed. Nothing runs when the
+merge sweep releases the claim, so `session gc --workers` is the cleanup path
+for those sessions and for workers that died earlier. Preview, then sweep:
+
+```bash
+cleo session gc --workers --max-age 3 --dry-run   # list only; writes nothing
+cleo session gc --workers --max-age 3             # orphan them, free their worktree locks
+```
+
+`--workers` selects only spawned worker sessions idle past `--max-age` with
+no live claim lease, no live worker pid or agent lease, and every Orca
+dispatch released. It never selects a lead (named by a lead record, spawned
+for an epic or saga, or the spawner of other sessions) or a human session,
+and takes no backup snapshot. Every `session gc` skips the caller's own
+session and any session active in the last hour.
+
 ## Research & Manifest Operations
 
 ### Output Requirements

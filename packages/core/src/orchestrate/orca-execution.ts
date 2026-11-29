@@ -147,7 +147,50 @@ export async function observeOrcaWorker(
     await backend.show(requireExecution(record)),
     cwd,
   );
-  return settleOrcaWorkerResource(observed, cwd);
+  const settled = await settleOrcaWorkerResource(observed, cwd);
+  await retireSettledOrcaWorkerSession(settled, cwd);
+  return settled;
+}
+
+/**
+ * Retire an Orca worker's spawned session once its custody is over (T14690):
+ * the dispatch's resources are released with exact proof, its worker_done
+ * report is ingested, no retry successor shares the session, and the session
+ * holds no claim on the task at all, or the task is closed (done or
+ * cancelled). On an open task an EXPIRED claim still keeps it: a
+ * finished worker waiting for review routinely outlives its lease, and a
+ * follow-up dispatch reopened on it reuses the original CLEO session (no new
+ * session is allocated), renews that claim and retries, which needs the
+ * session's worktree lock intact. Only a released claim (the task closed by
+ * the merge sweep, or reassigned) lets the next observation retire it; nothing
+ * runs at the release itself, and a session whose lease lapsed long ago is
+ * left to `session gc --workers` (idle bound, settled custody). Never throws.
+ *
+ * @param record - The worker after its latest observation or report ingestion.
+ * @param cwd - Owning project root.
+ * @returns `true` when the session was retired.
+ */
+export async function retireSettledOrcaWorkerSession(
+  record: WorkerRecord,
+  cwd: string,
+): Promise<boolean> {
+  if (!record.sessionId || !record.resourceRelease || !record.report || record.retiredAt) {
+    return false;
+  }
+  try {
+    const { orcaCustodySettled, retireSpawnedWorkerSession } = await import(
+      '../sessions/retire-worker-session.js'
+    );
+    if (!orcaCustodySettled(record.sessionId, await listWorkerRecords(cwd))) return false;
+    const task = await (await getTaskAccessor(cwd)).loadSingleTask(record.taskId);
+    const closed = task?.status === 'done' || task?.status === 'cancelled';
+    // Any claim by this session, live or expired, keeps an open task's session
+    // (a follow-up renews it, then retries).
+    if (!closed && task?.claim?.sessionId === record.sessionId) return false;
+    return await retireSpawnedWorkerSession(cwd, record.sessionId);
+  } catch {
+    return false;
+  }
 }
 
 /**

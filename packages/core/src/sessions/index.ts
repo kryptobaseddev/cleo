@@ -10,6 +10,7 @@ import type {
   Session,
   SessionEndParams,
   SessionGcParams,
+  SessionGcResult,
   SessionListParams,
   SessionResumeParams,
   SessionScope,
@@ -20,6 +21,7 @@ import { LeadBypassDetectedError } from '@cleocode/contracts/errors.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { sessionListItemNext, sessionStartNext } from '../mvi-helpers.js';
+import type { WorkerRecord } from '../orchestrate/worker-records.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -590,24 +592,95 @@ export async function listSessions(
 }
 
 /**
+ * Activity this recent always keeps a session, whatever `maxAgeDays` says
+ * (T14690): `--max-age 0` must not orphan a session that is working now.
+ */
+export const GC_RECENT_ACTIVITY_MS = 60 * 60 * 1000;
+
+/** Test seams and caller identity for {@link gcSessions}. */
+export interface GcSessionsOptions {
+  /** The calling session, never orphaned; resolved from the caller when omitted. */
+  callerSessionId?: string | null;
+  /** Clock override (tests). */
+  now?: number;
+  /** Process probe for worker records (tests). */
+  isAlive?: (pid: number) => boolean;
+}
+
+/**
+ * Sessions a live agent still runs (T14690): an open worker record naming the
+ * session with a live pid, or an unexpired agent-session lease. Read-only.
+ */
+async function sessionsWithLiveAgent(
+  records: readonly WorkerRecord[],
+  now: number,
+  isAlive: (pid: number) => boolean,
+): Promise<Set<string>> {
+  const live = new Set<string>();
+  for (const worker of records) {
+    if (
+      worker.sessionId &&
+      worker.stoppedAt === null &&
+      worker.pid !== null &&
+      isAlive(worker.pid)
+    ) {
+      live.add(worker.sessionId);
+    }
+  }
+  const { AGENT_LEASE_MAX_LIFETIME_MS, readAgentLeasesForCleanup } = await import(
+    '../resources/agent-lease.js'
+  );
+  for (const lease of readAgentLeasesForCleanup()) {
+    const expires = Math.min(lease.expiresAtMs, lease.takenAtMs + AGENT_LEASE_MAX_LIFETIME_MS);
+    if (lease.sessionId && expires > now) live.add(lease.sessionId);
+  }
+  return live;
+}
+
+/**
  * Garbage collect old sessions.
  * Marks orphaned the active sessions idle for longer than `maxAgeDays` —
  * measured from `lastActivity`, else `startedAt` (T12540) — unless they hold
- * a live claim lease (T12502). Removes ended/orphaned sessions older than 30 days.
+ * a live claim lease (T12502), are the caller's own session, or were active
+ * within {@link GC_RECENT_ACTIVITY_MS} (T14690). Orphaning releases the
+ * session's worktree task locks and takes no backup snapshot. Removes
+ * ended/orphaned sessions older than 30 days.
+ *
+ * `workers` narrows the sweep to spawned worker sessions (never a lead:
+ * see {@link excludeLeadSessions}) whose worker pid and agent lease are gone
+ * and whose Orca dispatches, if any, are released ({@link orcaCustodySettled}),
+ * and removes nothing; `dryRun` writes nothing. A session launched outside
+ * CLEO's worker records (a raw Orca worker-start) has no record to settle:
+ * the idle bound and its expired claim lease are the evidence that its
+ * terminal is gone.
  * Normalized Core signature: (projectRoot, params) → Result.
  * @task T1450
+ * @task T14690
  */
 export async function gcSessions(
   projectRoot: string,
   params: SessionGcParams,
-): Promise<{ orphaned: string[]; removed: string[] }> {
+  opts: GcSessionsOptions = {},
+): Promise<SessionGcResult> {
   const accessor = await getTaskAccessor(projectRoot);
-  let sessions = await readSessions(projectRoot, accessor);
-  const now = Date.now();
-  const maxAgeMs = (params.maxAgeDays ?? 1) * 24 * 60 * 60 * 1000;
-
-  const orphaned: string[] = [];
-  const removed: string[] = [];
+  const sessions = await readSessions(projectRoot, accessor);
+  // Loaded on demand: keeps the gc path off every command's startup graph (gate 39).
+  const {
+    excludeLeadSessions,
+    isSpawnedWorkerSession,
+    orcaCustodySettled,
+    orphanSessionsAndReleaseLocks,
+  } = await import('./retire-worker-session.js');
+  const now = opts.now ?? Date.now();
+  const maxAgeMs = Math.max((params.maxAgeDays ?? 1) * 24 * 60 * 60 * 1000, GC_RECENT_ACTIVITY_MS);
+  let callerSessionId = opts.callerSessionId;
+  if (callerSessionId === undefined) {
+    try {
+      callerSessionId = (await resolveBoundSession(projectRoot))?.session.id ?? null;
+    } catch {
+      callerSessionId = null;
+    }
+  }
 
   // T12502 — orphaning a session drops its task claims (release trigger). A
   // session whose claim lease is still live renewed it within one lease
@@ -616,52 +689,54 @@ export async function gcSessions(
   // T12540 — idleness is measured from the session's last heartbeat
   // (`lastActivity`, refreshed by every bound mutation), falling back to
   // `startedAt` for a session that never beat.
-  const staleCandidates = sessions
-    .filter((s: Session) => s.status === 'active')
-    .filter((s: Session) => now - sessionLastSeenMs(s) > maxAgeMs)
-    .map((s: Session) => s.id);
+  let stale = sessions.filter(
+    (s: Session) =>
+      s.status === 'active' &&
+      s.id !== callerSessionId &&
+      now - sessionLastSeenMs(s) > maxAgeMs &&
+      (!params.workers || isSpawnedWorkerSession(s)),
+  );
   const working = await sessionsHoldingLiveClaims(
     projectRoot,
-    staleCandidates,
+    stale.map((s) => s.id),
     new Date(now).toISOString(),
   );
-
-  for (const session of sessions) {
-    if (session.status === 'active' && !working.has(session.id)) {
-      const idleMs = now - sessionLastSeenMs(session);
-      if (idleMs > maxAgeMs) {
-        session.status = 'orphaned';
-        session.endedAt = new Date().toISOString();
-        orphaned.push(session.id);
-      }
-    }
+  stale = stale.filter((s) => !working.has(s.id));
+  if (params.workers && stale.length > 0) {
+    // A lead (spawned or not) is never a worker candidate.
+    stale = await excludeLeadSessions(projectRoot, stale, sessions);
+    const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
+    const records = await listWorkerRecords(projectRoot);
+    const isAlive = opts.isAlive ?? (await import('../store/pid-alive.js')).isPidAlive;
+    const live = await sessionsWithLiveAgent(records, now, isAlive);
+    // An Orca dispatch keeps its claim custody until its resources are
+    // released; only a settled session is swept (orcaCustodySettled).
+    stale = stale.filter((s) => !live.has(s.id) && orcaCustodySettled(s.id, records));
   }
+  const orphaned = stale.map((s) => s.id);
 
-  // Remove very old ended/orphaned sessions (> 30 days)
+  // Remove very old ended/orphaned sessions (> 30 days); never in a worker sweep.
   const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
-  sessions = sessions.filter((s: Session) => {
-    if (s.status === 'active') return true;
-    const endedAt = s.endedAt ? new Date(s.endedAt).getTime() : new Date(s.startedAt).getTime();
-    if (now - endedAt > thirtyDaysMs) {
-      removed.push(s.id);
-      return false;
-    }
-    return true;
-  });
+  const removed = params.workers
+    ? []
+    : sessions
+        .filter((s: Session) => {
+          if (s.status === 'active') return false;
+          const endedAt = s.endedAt
+            ? new Date(s.endedAt).getTime()
+            : new Date(s.startedAt).getTime();
+          return now - endedAt > thirtyDaysMs;
+        })
+        .map((s) => s.id);
 
-  // Upsert orphaned sessions individually
-  for (const session of sessions) {
-    if (orphaned.includes(session.id)) {
-      await accessor.upsertSingleSession(session);
-    }
-  }
+  if (params.dryRun) return { orphaned, removed, locksReleased: [], dryRun: true };
 
-  // Remove old sessions individually
+  const locksReleased = await orphanSessionsAndReleaseLocks(projectRoot, stale);
   for (const id of removed) {
     await accessor.removeSingleSession(id);
   }
 
-  return { orphaned, removed };
+  return { orphaned, removed, locksReleased };
 }
 
 export type {

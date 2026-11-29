@@ -231,11 +231,11 @@ describe('Session GC edge cases', () => {
     expect(result.orphaned).toHaveLength(0);
   });
 
-  it('GC with 0 max age orphans all active sessions', async () => {
-    await startSession(tempDir, { name: 'Session', scope: 'global' });
-    // Wait just a moment to ensure the session is "old enough" with 0 max age
+  it('GC with 0 max age keeps a session active in the last hour (T14690 AC3)', async () => {
+    const s = await startSession(tempDir, { name: 'Session', scope: 'global' });
     const result = await gcSessions(tempDir, { maxAgeDays: 0 });
-    expect(result.orphaned).toHaveLength(1);
+    expect(result.orphaned).toHaveLength(0);
+    expect((await listSessions(tempDir, {})).find((x) => x.id === s.id)?.status).toBe('active');
   });
 
   it('GC preserves ended sessions within 30 days', async () => {

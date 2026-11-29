@@ -438,7 +438,17 @@ const gcCommand = defineCommand({
   args: {
     'max-age': {
       type: 'string',
-      description: 'Max age in days for active sessions',
+      description:
+        'Max idle age in days for active sessions (a session active in the last hour is always kept)',
+    },
+    'dry-run': {
+      type: 'boolean',
+      description: 'List the sessions gc would orphan and remove, and write nothing',
+    },
+    workers: {
+      type: 'boolean',
+      description:
+        'Only spawned worker sessions whose worker pid and agent lease are gone; never a lead or human session, removes nothing',
     },
   },
   async run({ args }) {
@@ -448,6 +458,8 @@ const gcCommand = defineCommand({
       'gc',
       {
         maxAgeDays: args['max-age'] ? Number.parseInt(args['max-age'], 10) : undefined,
+        ...(args['dry-run'] ? { dryRun: true } : {}),
+        ...(args.workers ? { workers: true } : {}),
       },
       { command: 'session', operation: 'session.gc' },
     );

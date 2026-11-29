@@ -170,7 +170,11 @@ async function sessionSuspendOp(params: SessionSuspendParams) {
 }
 
 async function sessionGcOp(params: SessionGcParams) {
-  return sessionGc(getProjectRoot(), params.maxAgeDays);
+  return sessionGc(getProjectRoot(), {
+    maxAgeDays: params.maxAgeDays,
+    ...(params.dryRun ? { dryRun: true } : {}),
+    ...(params.workers ? { workers: true } : {}),
+  });
 }
 
 async function sessionRecordDecisionOp(params: Parameters<typeof sessionRecordDecision>[1]) {

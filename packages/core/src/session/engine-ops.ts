@@ -14,6 +14,8 @@
 
 import type {
   Session,
+  SessionGcParams,
+  SessionGcResult,
   SessionStartWarnings,
   SessionSummaryInput,
   TaskWorkState,
@@ -1095,22 +1097,26 @@ export async function sessionResume(
  * Delegates to the core {@link gcSessions} SSoT (T12540), so the CLI shares
  * its rules: an active session is orphaned only when idle — measured from its
  * `lastActivity` heartbeat, else `startedAt` — for longer than `maxAgeDays`,
- * and never while it holds a live claim lease (T12502). Ended/orphaned
- * sessions older than 30 days are removed; journal retention runs afterwards.
+ * and never while it holds a live claim lease (T12502), is the caller's own
+ * session or was active in the last hour (T14690). Ended/orphaned sessions
+ * older than 30 days are removed; journal retention runs afterwards. A dry
+ * run writes nothing and skips journal retention.
  *
  * @param projectRoot - Absolute path to the project root
- * @param maxAgeDays - Maximum idle age in days before marking active sessions orphaned
- * @returns EngineResult with orphaned and removed session IDs
+ * @param params - Idle age in days, `dryRun`, and `workers` (spawned worker sweep)
+ * @returns EngineResult with orphaned and removed session IDs and released locks
  *
  * @task T1573
  * @task T12540
+ * @task T14690
  */
 export async function sessionGc(
   projectRoot: string,
-  maxAgeDays = 1,
-): Promise<EngineResult<{ orphaned: string[]; removed: string[] }>> {
+  params: SessionGcParams = {},
+): Promise<EngineResult<SessionGcResult>> {
   try {
-    const result = await gcSessions(projectRoot, { maxAgeDays });
+    const result = await gcSessions(projectRoot, params);
+    if (params.dryRun) return engineSuccess(result);
 
     // T1263: Apply session journal retention policy (best-effort)
     try {

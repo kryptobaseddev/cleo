@@ -1019,7 +1019,8 @@ export async function settleWorkerAtSpawn(
     cwd,
   );
   if (spawned.running && (hasExitHook || pid !== null)) return true;
-  await closeWorker(updated, spawned.stopStatus, cwd);
+  // A still-running worker closed only for lack of tracking keeps its session.
+  await closeWorker(updated, spawned.stopStatus, cwd, !spawned.running);
   return false;
 }
 
@@ -1031,7 +1032,7 @@ export async function settleWorkerAtSpawn(
  */
 export async function abandonWorkerRecord(record: WorkerRecord, cwd: string): Promise<void> {
   if (record.execution) return;
-  await closeWorker(record, 'failed', cwd);
+  await closeWorker(record, 'failed', cwd, true);
 }
 
 /** SubagentStop completion status a worker exit reports. */
@@ -1080,16 +1081,28 @@ export async function deriveWorkerExitStatus(
  * compare-and-set closes the record dispatches, so the hook path and the pid
  * sweep can race and SubagentStop still fires once.
  *
+ * When the worker is gone (`workerGone`), the winner then retires its own
+ * spawned session (orphaned, its worktree locks released): a worker that
+ * exits without `session end` would otherwise pin its worktree forever
+ * (T14690). Orca records never reach here; their custody outlives physical
+ * exit ({@link settleOrcaWorkerResource}).
+ *
+ * @param workerGone - True when the worker process has exited or never ran.
  * @returns The closed record, or null when another caller closed it first.
  */
 async function closeWorker(
   record: WorkerRecord,
   explicitStatus: WorkerExitStatus | undefined,
   cwd: string,
+  workerGone: boolean,
 ): Promise<WorkerRecord | null> {
   const stoppedAt = await claimWorkerStop(record.recordId, cwd);
   if (stoppedAt === null) return null;
   await dispatchWorkerStop(record, stoppedAt, explicitStatus, cwd);
+  if (workerGone && !record.execution) {
+    const { retireSpawnedWorkerSession } = await import('../sessions/retire-worker-session.js');
+    await retireSpawnedWorkerSession(cwd, record.sessionId);
+  }
   return { ...record, stoppedAt };
 }
 
@@ -1169,7 +1182,7 @@ export async function markWorkerExited(
       : records.find((r) => r.stoppedAt === null && r.sessionId === target.sessionId)) ?? null;
   if (record === null || record.stoppedAt !== null || record.execution)
     return { record, emitted: false };
-  const closed = await closeWorker(record, status, cwd);
+  const closed = await closeWorker(record, status, cwd, true);
   return closed ? { record: closed, emitted: true } : { record, emitted: false };
 }
 
@@ -1211,7 +1224,7 @@ export async function reconcileWorkerExits(
   for (const record of await listWorkerRecords(cwd)) {
     if (record.execution || record.stoppedAt !== null || record.pid === null || isAlive(record.pid))
       continue;
-    const done = await closeWorker(record, undefined, cwd);
+    const done = await closeWorker(record, undefined, cwd, true);
     if (done) closed.push(done);
   }
   return closed;
