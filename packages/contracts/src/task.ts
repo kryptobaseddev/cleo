@@ -731,14 +731,17 @@ export type EvidenceAtom =
       nonTestFailures?: Array<{ name: string; mergeRunId: number }>;
       /**
        * The merge commit's own run FAILED, but every failing job failed with
-       * no failed test: its runner was cancelled (T14049) or a vitest worker
-       * crashed (T14074). `descendantSha` is the later green main run standing
-       * in. Each job records its failing merge-commit run and the cause.
+       * no failed test: its runner was cancelled (T14049), a vitest worker
+       * crashed (T14074), or the CI infrastructure ended it (T14693: the
+       * runner lost communication, the job exceeded its maximum execution
+       * time, or the runner shut down). `descendantSha` is the later green
+       * main run standing in. Each job records its failing merge-commit run
+       * and the cause.
        */
       untestedFailures?: Array<{
         name: string;
         mergeRunId: number;
-        cause: 'runner-cancel' | 'worker-crash';
+        cause: 'runner-cancel' | 'worker-crash' | 'runner-lost' | 'job-timeout' | 'runner-shutdown';
       }>;
       /**
        * Later default-branch runs the stand-in search looked past before

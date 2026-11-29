@@ -336,6 +336,13 @@ export interface ResolveCiEvidenceOptions {
    */
   fetchJobLog?: (jobId: number, cwd: string) => Promise<string | null>;
   /**
+   * Messages of one Actions job's failure-level check-run annotations, or null
+   * when they cannot be read (T14693). GitHub records a lost runner or a job
+   * timeout there, often with no log at all. Defaults to
+   * `gh api repos/{owner}/{repo}/check-runs/<id>/annotations`.
+   */
+  fetchJobAnnotations?: (jobId: number, cwd: string) => Promise<string[] | null>;
+  /**
    * The current head of the default-branch ref (T14032); null when unknown.
    * Defaults to GitHub's branch head via `gh`, else `git rev-parse <ref>`.
    */
@@ -1573,8 +1580,11 @@ export function isWorkerCrashOnlyLog(log: string): boolean {
   );
 }
 
-/** Why a failing job tested nothing of the change (T14049, T14074). */
-export type UntestedFailureCause = 'runner-cancel' | 'worker-crash';
+/** The CI infrastructure, not the job, ended a failing job (T14693). */
+export type InfraFailureCause = 'runner-lost' | 'job-timeout' | 'runner-shutdown';
+
+/** Why a failing job tested nothing of the change (T14049, T14074, T14693). */
+export type UntestedFailureCause = 'runner-cancel' | 'worker-crash' | InfraFailureCause;
 
 /**
  * Why a failing job's log shows no failed test, or `null` when it may have
@@ -1595,7 +1605,53 @@ export function untestedFailureCause(log: string): UntestedFailureCause | null {
 const UNTESTED_CAUSE_TEXT: Record<UntestedFailureCause, string> = {
   'runner-cancel': 'the runner was cancelled',
   'worker-crash': 'a test worker crashed',
+  'runner-lost': 'the runner lost communication with GitHub',
+  'job-timeout': 'the job exceeded its maximum execution time',
+  'runner-shutdown': 'the runner shut down',
 };
+
+/** GitHub's own annotations for a job the infrastructure ended (T14693). */
+const INFRA_ANNOTATIONS: ReadonlyArray<readonly [InfraFailureCause, RegExp]> = [
+  ['runner-lost', /^The (?:self-)?hosted runner\b.*\blost communication with the server\b/],
+  ['job-timeout', /^The job\b.*\bhas exceeded the maximum execution time of\b/],
+  ['runner-shutdown', /^The runner has received a shutdown signal\b/],
+];
+
+/** The cancellation GitHub annotates beside an infrastructure stop (T14693). */
+const GITHUB_CANCEL_ANNOTATION = /^The operation was canceled\.\s*$/;
+
+/**
+ * Why the CI infrastructure, not the change, failed a job (T14693), or `null`
+ * when the job may have failed on the change. Every failure-level annotation
+ * must be GitHub's own: a lost runner, a job past its maximum execution time,
+ * or a runner shutdown (the cancellation notice beside one is allowed), and
+ * at least one must name the cause. A `timed_out` conclusion names a timeout
+ * by itself. A readable log must name no failed test; a timeout needs a
+ * readable log, since only its log shows that no test failed before the
+ * limit. A lost or shut-down runner usually uploads no log, and decided
+ * nothing, as a cancelled run did not.
+ *
+ * @param input - The job's conclusion, failure-level annotation messages (null: unreadable) and log (null: none).
+ * @returns The infrastructure cause, or `null`.
+ * @task T14693
+ */
+export function infraFailureCause(input: {
+  conclusion: string | null;
+  annotations: readonly string[] | null;
+  log: string | null;
+}): InfraFailureCause | null {
+  const notes = (input.annotations ?? []).map((n) => n.trim());
+  let cause: InfraFailureCause | null = null;
+  for (const note of notes) {
+    const found = INFRA_ANNOTATIONS.find(([, re]) => re.test(note))?.[0];
+    if (found) cause ??= found;
+    else if (!GITHUB_CANCEL_ANNOTATION.test(note)) return null;
+  }
+  if (cause === null && input.conclusion === 'timed_out') cause = 'job-timeout';
+  if (cause === null) return null;
+  if (input.log === null) return cause === 'job-timeout' ? null : cause;
+  return noTestFailedLog(input.log) ? cause : null;
+}
 
 /** One failing job that tested nothing of the change, and why (T14074). */
 export interface UntestedJobFailure {
@@ -1628,8 +1684,10 @@ export interface UntestedJobFailures {
  * The failing jobs of a pinned workflow on `sha` (the required aggregate and
  * workflow runs excluded) that failed without a failed test: a runner
  * cancellation (T14049) or a worker crash (T14074), by
- * {@link untestedFailureCause}. A pending job or an unreadable log is never
- * one, so `all` is then false.
+ * {@link untestedFailureCause}, or the CI infrastructure ending it (T14693),
+ * by {@link infraFailureCause} from its annotations. A pending job, or one
+ * neither its log nor its annotations clear, is never one, so `all` is then
+ * false.
  *
  * @param checks - Checks fetched for `sha`.
  * @param sha - The commit judged.
@@ -1637,9 +1695,11 @@ export interface UntestedJobFailures {
  * @param pins - Required-name to app/workflow pin.
  * @param fetchJobLog - Plain-text log of one job.
  * @param cwd - Repository work tree for `gh`.
+ * @param fetchJobAnnotations - Failure-level annotations of one job (T14693); omitted, none are read.
  * @returns Those jobs, and whether they are every failure.
  * @task T14049
  * @task T14074
+ * @task T14693
  */
 export async function untestedJobFailures(
   checks: readonly CommitCheck[],
@@ -1648,6 +1708,7 @@ export async function untestedJobFailures(
   pins: Record<string, RequiredCheckPinSpec>,
   fetchJobLog: NonNullable<ResolveCiEvidenceOptions['fetchJobLog']>,
   cwd: string,
+  fetchJobAnnotations?: ResolveCiEvidenceOptions['fetchJobAnnotations'],
 ): Promise<UntestedJobFailures> {
   const jobs: UntestedJobFailure[] = [];
   let all = true;
@@ -1658,8 +1719,16 @@ export async function untestedJobFailures(
       continue;
     }
     if (HARMLESS_CONCLUSIONS.has(c.conclusion ?? '')) continue;
-    const log = c.conclusion === 'failure' ? await fetchJobLog(c.id, cwd) : null;
-    const cause = log === null ? null : untestedFailureCause(log);
+    const failed = c.conclusion === 'failure' || c.conclusion === 'timed_out';
+    const log = failed ? await fetchJobLog(c.id, cwd) : null;
+    let cause: UntestedFailureCause | null = log === null ? null : untestedFailureCause(log);
+    if (cause === null && failed && fetchJobAnnotations) {
+      // T14693: a lost runner or a timeout is recorded in annotations, often with no log.
+      const annotations = await fetchJobAnnotations(c.id, cwd);
+      if (annotations !== null) {
+        cause = infraFailureCause({ conclusion: c.conclusion ?? null, annotations, log });
+      }
+    }
     if (cause) jobs.push({ name: c.name, mergeRunId: c.id, cause });
     else all = false;
   }
@@ -1810,6 +1879,8 @@ export interface FindGreenDescendantInput {
   firstParentOf?: NonNullable<ResolveCiEvidenceOptions['firstParentOf']>;
   /** Log of one job (T13809: the quarantine-budget check); absent = never classify. */
   fetchJobLog?: NonNullable<ResolveCiEvidenceOptions['fetchJobLog']>;
+  /** Annotations of one job (T14693: a lost runner or timeout); absent = never read. */
+  fetchJobAnnotations?: NonNullable<ResolveCiEvidenceOptions['fetchJobAnnotations']>;
   /** When the next default-branch commit after the merge landed (T14026); absent = unknown. */
   nextMainCommitAt?: NonNullable<ResolveCiEvidenceOptions['nextMainCommitAt']>;
   /**
@@ -1995,6 +2066,7 @@ export async function findGreenDescendant(
       pins,
       input.fetchJobLog,
       cwd,
+      input.fetchJobAnnotations,
     );
     untestedIds = found.ids;
     if (found.all) {
@@ -2178,6 +2250,7 @@ export async function findGreenDescendant(
         pins,
         input.fetchJobLog,
         cwd,
+        input.fetchJobAnnotations,
       );
       if (untestedHere.all) {
         passedOver.push({
@@ -2889,6 +2962,32 @@ export async function defaultFetchJobLog(jobId: number, cwd: string): Promise<st
 }
 
 /**
+ * Default {@link ResolveCiEvidenceOptions.fetchJobAnnotations}: the messages
+ * of a job's failure-level check-run annotations via `gh` (T14693), or null
+ * when they cannot be read.
+ *
+ * @param jobId - The job's check-run id.
+ * @param cwd - Repository work tree for `gh`.
+ * @returns The failure-level annotation messages, or null.
+ * @task T14693
+ */
+export async function defaultFetchJobAnnotations(
+  jobId: number,
+  cwd: string,
+): Promise<string[] | null> {
+  if (!isGitWorkTree(cwd) || !isGhCliAvailable()) return null;
+  const rows = ghApi(`repos/{owner}/{repo}/check-runs/${jobId}/annotations?per_page=100`, cwd);
+  if (!Array.isArray(rows)) return null;
+  const messages: string[] = [];
+  for (const row of rows as Array<Record<string, unknown>>) {
+    if (row.annotation_level !== 'failure') continue;
+    if (typeof row.message !== 'string') return null;
+    messages.push(row.message);
+  }
+  return messages;
+}
+
+/**
  * Fetch once more when a required check's run came back without the identity
  * its pin names (T13017): GitHub lists a job before its workflow run, and a
  * run judged from that response would read as another app's. A run still
@@ -3550,6 +3649,7 @@ export async function resolveCiEvidenceAtom(
       isAncestor: opts.isAncestor ?? defaultIsAncestor,
       firstParentOf: opts.firstParentOf ?? defaultFirstParentOf,
       fetchJobLog: opts.fetchJobLog ?? defaultFetchJobLog,
+      fetchJobAnnotations: opts.fetchJobAnnotations ?? defaultFetchJobAnnotations,
       nextMainCommitAt: opts.nextMainCommitAt ?? defaultNextMainCommitAt,
     });
     if (found.ok) {
