@@ -212,23 +212,31 @@ describe('Orca canonical worker report ingress', () => {
   it('names only an ingested report digest for worktree disposal (T14688)', async () => {
     // The fixture store has no tracked project.json, so the own-project check
     // would fail closed; this test is about which digests are named.
-    vi.spyOn(ownProject, 'isOwnProjectStore').mockReturnValue(true);
+    const ownStore = vi.spyOn(ownProject, 'isOwnProjectStore').mockReturnValue(true);
     const digest = createHash('sha256').update(REPORT).digest('hex');
     // Un-ingested: the worker record exists but CLEO read no report.
-    expect((await ingestedWorkerReports(env.tempDir))(launch.worktreePath)).toEqual([]);
+    expect(
+      (await ingestedWorkerReports(env.tempDir, [launch.worktreePath]))(launch.worktreePath),
+    ).toEqual([]);
     // Rejected (blocked): nothing is stored, so its temp/ copy keeps the worktree.
     writeFileSync(
       join(launch.worktreePath, 'worker-report.txt'),
       REPORT.replace('complete.', 'blocked.').replace('blocker: none', 'blocker: tests failed'),
     );
     await expect(ingest()).rejects.toMatchObject({ code: 'E_ORCA_REPORT_OUTCOME' });
-    expect((await ingestedWorkerReports(env.tempDir))(launch.worktreePath)).toEqual([]);
+    expect(
+      (await ingestedWorkerReports(env.tempDir, [launch.worktreePath]))(launch.worktreePath),
+    ).toEqual([]);
     // Ingested: the stored digest is named for this checkout only.
     writeFileSync(join(launch.worktreePath, 'worker-report.txt'), REPORT);
     await ingest();
-    const lookup = await ingestedWorkerReports(env.tempDir);
+    const lookup = await ingestedWorkerReports(env.tempDir, [launch.worktreePath]);
     expect(lookup(launch.worktreePath)).toEqual([digest]);
     expect(lookup(join(launch.worktreePath, '..', 'T002'))).toEqual([]);
+    // T14687: no candidate checkout reads nothing, not even the own-project check.
+    ownStore.mockClear();
+    expect((await ingestedWorkerReports(env.tempDir, []))(launch.worktreePath)).toEqual([]);
+    expect(ownStore).not.toHaveBeenCalled();
   });
 
   it.each([

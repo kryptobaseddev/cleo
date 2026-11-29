@@ -516,7 +516,7 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
   const ingestedReports = async (project: string, path: string): Promise<string[]> => {
     let lookup = reportLookups.get(project);
     if (!lookup) {
-      lookup = ingestedWorkerReports(project);
+      lookup = ingestedWorkerReports(project, [path]);
       reportLookups.set(project, lookup);
     }
     return (await lookup)(path);
