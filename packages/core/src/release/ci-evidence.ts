@@ -54,6 +54,13 @@
  * accepted that a later change weakening a check also releases the tasks
  * waiting behind it. A failure that is the PR's still refuses.
  *
+ * A sixth (T14696, owner decision 2026-11-29): a merge commit whose run FAILED
+ * only on named tests may be stood in for when a later merged PR, whose task
+ * carries met non-author verdicts on that PR's head, names every one of those
+ * tests by file and name ({@link proveFlakeFixes}). Only a later green run that
+ * includes each proving PR and passed the same test files stands in; the
+ * current-head route is never opened by it. Anything else still refuses.
+ *
  * @task T12634
  */
 
@@ -166,7 +173,8 @@ export interface EvaluateMergeCommitChecksOptions {
   /**
    * The merge commit's failures were not the PR's: all inherited from its
    * base (T13453), or only the flaky-quarantine budget with every test passing
-   * (T13809). The descendant may stand in for a FAILED required check too.
+   * (T13809), or tests a later merged PR proved flaky and fixed (T14696).
+   * The descendant may stand in for a FAILED required check too.
    */
   inheritedFailures?: boolean;
   /**
@@ -335,6 +343,12 @@ export interface ResolveCiEvidenceOptions {
    * be read (T13809). Defaults to `gh api repos/{owner}/{repo}/actions/jobs/<id>/logs`.
    */
   fetchJobLog?: (jobId: number, cwd: string) => Promise<string | null>;
+  /**
+   * Merged-PR and verdict lookups proving a merge commit's failing tests flaky
+   * and fixed by a later PR (T14696). Defaults to {@link defaultFlakeFixProof}
+   * on the store root.
+   */
+  flakeFixProof?: FlakeFixProofDeps;
   /**
    * Messages of one Actions job's failure-level check-run annotations, or null
    * when they cannot be read (T14693). GitHub records a lost runner or a job
@@ -1817,6 +1831,296 @@ export function blockingTestIds(log: string): string[] {
   return [...ids].sort();
 }
 
+/** One test that failed a merge-commit job (T14696). */
+export interface FailingTest {
+  /** The failing job's name. */
+  job: string;
+  /** The failing job's check-run id on the merge commit. */
+  mergeRunId: number;
+  /** The test file as vitest printed it (relative to its project root). */
+  file: string;
+  /** The test's title: its describe chain and name, joined by ` > `. */
+  title: string;
+}
+
+/** A failing test that a later merged, reviewer-verified PR proved flaky and fixed (T14696). */
+export interface FlakeFix extends FailingTest {
+  /** The PR that names the test and fixed it. */
+  proofPr: number;
+  /** That PR's task whose criteria carry met verdicts on the PR's head. */
+  proofTask: string;
+  /** The PR's merge commit on the default branch. */
+  proofMergeSha: string;
+}
+
+/** A PR merged into the default branch after the merge commit (T14696). */
+export interface LaterMergedPr {
+  /** PR number. */
+  number: number;
+  /** The first-parent commit it merged as. */
+  mergeCommitSha: string;
+  /** Its final head, which reviewer verdicts are bound to. */
+  headSha: string;
+  /** PR title. */
+  title: string;
+  /** PR body, with its `Closes:` / `Refs:` lines. */
+  body: string;
+}
+
+/** I/O for the flake-fix proof (T14696); see {@link proveFlakeFixes}. */
+export interface FlakeFixProofDeps {
+  /** The PRs merged as these default-branch commits, oldest first; null when they cannot be read. */
+  listMergedPrsAt: (shas: readonly string[], cwd: string) => Promise<LaterMergedPr[] | null>;
+  /**
+   * The task's title, description and criteria as one text when every
+   * criterion `acs` names carries a met non-author verdict on `pr.headSha`;
+   * null when it does not (or the task is unknown).
+   */
+  verdictBackedTask: (
+    taskId: string,
+    pr: LaterMergedPr,
+    acs: readonly string[],
+  ) => Promise<string | null>;
+}
+
+/** Result of {@link proveFlakeFixes}. */
+export type FlakeFixResult = { ok: true; fixes: FlakeFix[] } | { ok: false; reason: string };
+
+/** `<file> > <title>`, for a reason. */
+const describeTest = (t: FailingTest): string => `${t.file} > ${t.title}`;
+
+/**
+ * A log without GitHub's echo of its error annotations (T14696): each
+ * `##[error]` line and the untimestamped lines it continues on. The echo
+ * re-prints a failure's stack (` ❯ file:line`) after vitest's summary, where
+ * it would read as test output ({@link runSummary}).
+ */
+function withoutAnnotationEcho(text: string): string {
+  let echo = false;
+  return text
+    .split('\n')
+    .filter((line) => {
+      if (line.includes('##[error]')) echo = true;
+      else if (/^\d{4}-\d\d-\d\dT\S+Z/.test(line)) echo = false;
+      return !echo;
+    })
+    .join('\n');
+}
+
+/**
+ * The tests that failed a job and decided it (T14696), from its log: vitest's
+ * `FAIL  [<project>] <file> > <title>` lines after its re-run marker when it
+ * re-ran (T13145). Null unless the log is a clean test failure: the run's own
+ * summary block ({@link runSummary}) shows failed tests, no error escaped a
+ * test, no worker died, and the named tests and files match its counts.
+ *
+ * @param log - The job's plain-text log (ANSI colour codes allowed).
+ * @returns The failing tests, or null.
+ * @task T14696
+ */
+export function failingTestsInLog(log: string): Array<{ file: string; title: string }> | null {
+  const text = withoutAnnotationEcho(log.replace(/\u001b\[[0-9;]*m/g, ''));
+  if (/Unhandled (Errors?|Rejection)|\bErrors\s{2,}\d/.test(text) || RUN_DIED.test(text))
+    return null;
+  const summary = runSummary(text);
+  if (summary === null || summary.failedTests === 0) return null;
+  const rerun = RERUN_MARKER.exec(text);
+  const decided = rerun ? text.slice(rerun.index) : text;
+  const failing = new Map<string, { file: string; title: string }>();
+  for (const m of decided.matchAll(
+    /\bFAIL\s{2,}(?:\S+\s+)?(\S+\.(?:test|spec)\.[cm]?[jt]sx?) > (.+)$/gm,
+  )) {
+    const entry = { file: m[1] ?? '', title: (m[2] ?? '').replace(/\s+/g, ' ').trim() };
+    failing.set(`${entry.file}\u0000${entry.title}`, entry);
+  }
+  if (failing.size !== summary.failedTests) return null;
+  if (new Set([...failing.values()].map((f) => f.file)).size !== summary.failedFiles) return null;
+  return [...failing.values()];
+}
+
+/**
+ * Every test that failed the merge commit's run (T14696): each failing job of
+ * a pinned workflow (the required aggregate and workflow runs follow the jobs
+ * they need) must have failed on named tests alone ({@link failingTestsInLog}).
+ * A pending, cancelled or timed-out job, an unreadable log, or a failure that
+ * is not a clean test failure refuses.
+ *
+ * @param checks - Checks fetched for `sha`.
+ * @param sha - The merge commit.
+ * @param required - Required check names.
+ * @param pins - Required-name to app/workflow pin.
+ * @param fetchJobLog - Plain-text log of one job.
+ * @param cwd - Repository work tree for `gh`.
+ * @returns The failing tests, or why the run failed otherwise.
+ * @task T14696
+ */
+export async function failingTestsOn(
+  checks: readonly CommitCheck[],
+  sha: string,
+  required: readonly string[],
+  pins: Record<string, RequiredCheckPinSpec>,
+  fetchJobLog: NonNullable<ResolveCiEvidenceOptions['fetchJobLog']>,
+  cwd: string,
+): Promise<{ ok: true; tests: FailingTest[] } | { ok: false; reason: string }> {
+  const tests: FailingTest[] = [];
+  for (const c of latestRuns(checks, sha, pinnedScope(required, pins))) {
+    if (c.source === 'workflow-run' || required.includes(c.name)) continue;
+    if (c.status !== 'completed') return { ok: false, reason: `${c.name}: pending` };
+    if (c.conclusion === 'success' || c.conclusion === 'skipped') continue;
+    const log = c.conclusion === 'failure' ? await fetchJobLog(c.id, cwd) : null;
+    const failed = log === null ? null : failingTestsInLog(log);
+    if (failed === null)
+      return { ok: false, reason: `${c.name}: ${c.conclusion} without a clean test failure` };
+    tests.push(...failed.map((t) => ({ job: c.name, mergeRunId: c.id, ...t })));
+  }
+  return tests.length > 0
+    ? { ok: true, tests }
+    : { ok: false, reason: `no test failed on ${sha.slice(0, 12)}` };
+}
+
+/** Whether `text` names the test: its file path and its full test name (T14696). */
+function namesTest(text: string, test: FailingTest): boolean {
+  const flat = text.replace(/\s+/g, ' ');
+  const name = test.title.split(' > ').pop() ?? test.title;
+  return flat.includes(test.file) && flat.includes(name);
+}
+
+/**
+ * Prove every failing test flaky and fixed by a later merged PR (T14696,
+ * owner decision 2026-11-29): a PR merged into the default branch after the
+ * merge commit, one of whose `Closes:` / `Refs:` tasks carries met non-author
+ * verdicts for every criterion the line names on the PR's head, and whose
+ * text (PR title and body, that task's title, description and criteria)
+ * names the test by file and full test name. A test no such PR names refuses.
+ * The stand-in must then include each proving PR and pass the same test files
+ * (checked by {@link findGreenDescendant}).
+ *
+ * @param failing - The merge commit's failing tests ({@link failingTestsOn}).
+ * @param laterShas - First-parent default-branch commits after the merge, oldest first.
+ * @param deps - Merged-PR and verdict lookups.
+ * @param cwd - Repository work tree for `gh`.
+ * @returns A proving PR per failing test, or the tests left unproven.
+ * @task T14696
+ */
+export async function proveFlakeFixes(
+  failing: readonly FailingTest[],
+  laterShas: readonly string[],
+  deps: FlakeFixProofDeps,
+  cwd: string,
+): Promise<FlakeFixResult> {
+  const prs = laterShas.length > 0 ? await deps.listMergedPrsAt(laterShas, cwd) : [];
+  if (prs === null) return { ok: false, reason: 'the PRs merged after it could not be read' };
+  const { parseMergeDirectives } = await import('../tasks/merge-close.js');
+  const open = [...failing];
+  const fixes: FlakeFix[] = [];
+  for (const pr of prs) {
+    for (const line of parseMergeDirectives(pr.body).directives) {
+      if (open.length === 0) break;
+      const taskText = await deps.verdictBackedTask(line.taskId, pr, line.acs);
+      if (taskText === null) continue;
+      const text = `${pr.title}\n${pr.body}\n${taskText}`;
+      for (const test of open.filter((t) => namesTest(text, t))) {
+        fixes.push({
+          ...test,
+          proofPr: pr.number,
+          proofTask: line.taskId,
+          proofMergeSha: pr.mergeCommitSha,
+        });
+        open.splice(open.indexOf(test), 1);
+      }
+    }
+  }
+  return open.length === 0
+    ? { ok: true, fixes }
+    : {
+        ok: false,
+        reason:
+          `no later merged PR whose task has met reviewer verdicts names ${open.map(describeTest).join(', ')}` +
+          ' as a flaky test it fixed',
+      };
+}
+
+/**
+ * Why a stand-in does not show each flake fixed (T14696), or null when it
+ * does: the stand-in's latest run of the job that failed must have succeeded
+ * and its log must show the test file passing.
+ */
+async function flakeFixNotShown(
+  checks: readonly CommitCheck[],
+  sha: string,
+  fixes: readonly FlakeFix[],
+  scope: PinnedScope,
+  fetchJobLog: NonNullable<ResolveCiEvidenceOptions['fetchJobLog']>,
+  cwd: string,
+): Promise<string | null> {
+  const runs = latestRuns(checks, sha, scope);
+  for (const fix of fixes) {
+    const run = runs.find((c) => c.name === fix.job && c.source === 'check-run');
+    const log = run?.conclusion === 'success' ? await fetchJobLog(run.id, cwd) : null;
+    const file = fix.file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const passed =
+      log !== null &&
+      new RegExp(`✓\\s+(?:\\S+\\s+)?${file}\\s`).test(log.replace(/\u001b\[[0-9;]*m/g, ''));
+    if (!passed)
+      return (
+        `stand-in ${sha.slice(0, 12)} did not pass ${fix.file} in ${fix.job}, so it does not show ` +
+        `the flake PR #${fix.proofPr} fixed as fixed`
+      );
+  }
+  return null;
+}
+
+/**
+ * The default {@link FlakeFixProofDeps} (T14696): merged PRs via `gh api
+ * commits/<sha>/pulls`, verdicts and task text from the store at `storeRoot`.
+ *
+ * @param storeRoot - Project root holding the task store.
+ * @returns The lookups.
+ * @task T14696
+ */
+export function defaultFlakeFixProof(storeRoot: string): FlakeFixProofDeps {
+  return {
+    async listMergedPrsAt(shas, cwd) {
+      const prs: LaterMergedPr[] = [];
+      for (const sha of shas) {
+        const pulls = ghApi(`repos/{owner}/{repo}/commits/${sha}/pulls`, cwd);
+        if (!Array.isArray(pulls)) return null;
+        for (const p of pulls as Array<Record<string, unknown>>) {
+          const head = p.head as { sha?: unknown } | undefined;
+          if (p.merge_commit_sha !== sha || typeof p.merged_at !== 'string') continue;
+          if (typeof p.number !== 'number' || typeof head?.sha !== 'string') continue;
+          prs.push({
+            number: p.number,
+            mergeCommitSha: sha,
+            headSha: head.sha,
+            title: typeof p.title === 'string' ? p.title : '',
+            body: typeof p.body === 'string' ? p.body : '',
+          });
+        }
+      }
+      return prs;
+    },
+    async verdictBackedTask(taskId, pr, acs) {
+      const { unverifiedCriteria } = await import('../tasks/merge-close.js');
+      const { currentAcTexts, reviewVerdictsFor } = await import('../tasks/review-verdict.js');
+      const { getTaskAccessor } = await import('../store/data-accessor.js');
+      const task = await (await getTaskAccessor(storeRoot)).loadSingleTask(taskId);
+      if (!task) return null;
+      const gaps = await unverifiedCriteria(
+        await reviewVerdictsFor(storeRoot, taskId, pr.number),
+        acs,
+        pr.headSha,
+        await currentAcTexts(storeRoot, taskId),
+      );
+      if (gaps.length > 0) return null;
+      const criteria = (task.acceptance ?? []).map((ac) =>
+        typeof ac === 'string' ? ac : ac.description,
+      );
+      return [task.title, task.description ?? '', ...criteria].join('\n');
+    },
+  };
+}
+
 /**
  * Whether a later commit's CI failed before any test ran (T13809): every
  * failing job's log is readable and failed in a setup action step
@@ -1898,6 +2202,8 @@ export interface FindGreenDescendantInput {
   firstParentOf?: NonNullable<ResolveCiEvidenceOptions['firstParentOf']>;
   /** Log of one job (T13809: the quarantine-budget check); absent = never classify. */
   fetchJobLog?: NonNullable<ResolveCiEvidenceOptions['fetchJobLog']>;
+  /** Proof that a failing test was a flake a later PR fixed (T14696); absent = never. */
+  flakeFixProof?: FlakeFixProofDeps;
   /** Annotations of one job (T14693: a lost runner or timeout); absent = never read. */
   fetchJobAnnotations?: NonNullable<ResolveCiEvidenceOptions['fetchJobAnnotations']>;
   /** When the next default-branch commit after the merge landed (T14026); absent = unknown. */
@@ -1961,14 +2267,18 @@ export type FindGreenDescendantResult =
       nonTest?: Array<{ name: string; mergeRunId: number }>;
       /** The merge commit's failures tested nothing: runner cancellations or worker crashes (T14049, T14074). */
       untested?: UntestedJobFailure[];
+      /** The merge commit's failing tests a later merged PR proved flaky and fixed (T14696). */
+      flakeFixed?: FlakeFix[];
       /** Later runs the search looked past, and why (T14086). */
       passedOver?: PassedOverRun[];
       /**
        * What was proven before the walk (T14434), for the caller whose
        * re-judgement with this stand-in still fails (a required check that
        * never ran on the merge commit): the current-head stand-in may be tried.
+       * Absent for a flake fix (T14696), which only a stand-in that passed the
+       * fixed test files closes.
        */
-      cleared: ClearedMerge;
+      cleared?: ClearedMerge;
     }
   | {
       ok: false;
@@ -2022,8 +2332,11 @@ function ciDefinitionPaths(
  * The stand-in's CI tested the DESCENDANT's tree, not the merge tree. It is
  * accepted only when that difference cannot matter to the PR:
  *  - the merge commit must be superseded, not failed ({@link supersededOnMerge}),
- *    unless its failures were inherited from main ({@link inheritedOnMerge}) or
- *    were only the flaky-quarantine budget ({@link nonTestFailuresOn}, T13809);
+ *    unless its failures were inherited from main ({@link inheritedOnMerge}),
+ *    were only the flaky-quarantine budget ({@link nonTestFailuresOn}, T13809),
+ *    or were tests a later merged PR proved flaky and fixed
+ *    ({@link proveFlakeFixes}, T14696): then only a candidate that includes
+ *    every proving PR and passed the same test files stands in;
  *  - the PR's own final head (`prHeadSha`) must have a green latest
  *    `pull_request` run for every superseded check — a later fix on main
  *    never rescues a broken PR;
@@ -2141,6 +2454,34 @@ export async function findGreenDescendant(
       };
     }
   }
+  let flakeFixed: FlakeFix[] | undefined;
+  if (!superseded.ok && input.fetchJobLog && input.flakeFixProof) {
+    // T14696: every failing test may be a flake that a later merged PR,
+    // verified by a non-author reviewer, named and fixed.
+    const failing = await failingTestsOn(
+      input.checks,
+      merge,
+      required,
+      pins,
+      input.fetchJobLog,
+      cwd,
+    );
+    if (failing.ok) {
+      const later = (input.listDescendants(merge, input.ref, cwd) ?? []).filter(
+        (sha) => sha !== merge && input.isAncestor(merge, sha, cwd),
+      );
+      const proved = await proveFlakeFixes(failing.tests, later, input.flakeFixProof, cwd);
+      if (proved.ok) {
+        flakeFixed = proved.fixes;
+        superseded = { ok: true, names: unproven() };
+      } else {
+        superseded = {
+          ok: false,
+          reason: `${superseded.reason}; not a proven flake: ${proved.reason}`,
+        };
+      }
+    }
+  }
   if (!superseded.ok) return superseded;
   const supersededNames = superseded.names;
   if (input.changedPaths.length === 0) {
@@ -2179,7 +2520,9 @@ export async function findGreenDescendant(
     ...(nonTest ? { nonTest } : {}),
     ...(untested ? { untested } : {}),
   };
-  const refuse = (reason: string): FindGreenDescendantResult => ({ ok: false, reason, cleared });
+  // T14696: a flake fix closes only through a stand-in that passed the fixed files.
+  const refuse = (reason: string): FindGreenDescendantResult =>
+    flakeFixed ? { ok: false, reason } : { ok: false, reason, cleared };
   const candidates = input.listDescendants(merge, input.ref, cwd);
   if (candidates === null) {
     return refuse(`cannot list commits on ${input.ref} after ${merge.slice(0, 12)}`);
@@ -2194,6 +2537,13 @@ export async function findGreenDescendant(
   let lastUndecided: string | undefined;
   for (const sha of candidates.slice(0, CI_DESCENDANT_MAX_CANDIDATES)) {
     if (sha === merge || !input.isAncestor(merge, sha, cwd)) continue;
+    // T14696: a run before a proving PR merged never tested its fix.
+    if (
+      flakeFixed?.some(
+        (f) => f.proofMergeSha !== sha && !input.isAncestor(f.proofMergeSha, sha, cwd),
+      )
+    )
+      continue;
     const range = `${merge.slice(0, 12)}..${sha.slice(0, 12)}`;
     for (const [what, paths] of guarded) {
       const touching = input.touchingCommits(merge, sha, paths, cwd);
@@ -2301,6 +2651,17 @@ export async function findGreenDescendant(
       continue;
     }
     if (!verdict.ok) return refuse(verdict.reason);
+    if (flakeFixed && input.fetchJobLog) {
+      const notShown = await flakeFixNotShown(
+        fetched.checks,
+        sha,
+        flakeFixed,
+        scope,
+        input.fetchJobLog,
+        cwd,
+      );
+      if (notShown !== null) return refuse(notShown);
+    }
     return {
       ok: true,
       sha,
@@ -2310,8 +2671,8 @@ export async function findGreenDescendant(
       ...(inherited ? { inherited } : {}),
       ...(nonTest ? { nonTest } : {}),
       ...(untested ? { untested } : {}),
+      ...(flakeFixed ? { flakeFixed } : { cleared }),
       ...(passedOver.length > 0 ? { passedOver } : {}),
-      cleared,
     };
   }
   return refuse(
@@ -3681,6 +4042,7 @@ export async function resolveCiEvidenceAtom(
         inherited?: InheritedFailure[];
         nonTest?: Array<{ name: string; mergeRunId: number }>;
         untested?: UntestedJobFailure[];
+        flakeFixed?: FlakeFix[];
         passedOver?: PassedOverRun[];
       }
     | undefined;
@@ -3712,6 +4074,7 @@ export async function resolveCiEvidenceAtom(
       firstParentOf: opts.firstParentOf ?? defaultFirstParentOf,
       fetchJobLog: opts.fetchJobLog ?? defaultFetchJobLog,
       fetchJobAnnotations: opts.fetchJobAnnotations ?? defaultFetchJobAnnotations,
+      flakeFixProof: opts.flakeFixProof ?? defaultFlakeFixProof(roots.storeRoot),
       nextMainCommitAt: opts.nextMainCommitAt ?? defaultNextMainCommitAt,
     });
     if (found.ok) {
@@ -3725,7 +4088,7 @@ export async function resolveCiEvidenceAtom(
           ...(head && !mainOnly ? { prHeadSha: head } : {}),
           pins,
           descendantSha: found.sha,
-          ...(found.inherited || found.nonTest || found.untested
+          ...(found.inherited || found.nonTest || found.untested || found.flakeFixed
             ? { inheritedFailures: true }
             : {}),
         },
@@ -3740,6 +4103,7 @@ export async function resolveCiEvidenceAtom(
           ...(found.inherited ? { inherited: found.inherited } : {}),
           ...(found.nonTest ? { nonTest: found.nonTest } : {}),
           ...(found.untested ? { untested: found.untested } : {}),
+          ...(found.flakeFixed ? { flakeFixed: found.flakeFixed } : {}),
           ...(found.passedOver ? { passedOver: found.passedOver } : {}),
         };
       } else {
@@ -4094,6 +4458,19 @@ export async function resolveCiEvidenceAtom(
             ...(descendant.inherited ? { inheritedFailures: descendant.inherited } : {}),
             ...(descendant.nonTest ? { nonTestFailures: descendant.nonTest } : {}),
             ...(descendant.untested ? { untestedFailures: descendant.untested } : {}),
+            ...(descendant.flakeFixed
+              ? {
+                  flakeFixedFailures: descendant.flakeFixed.map((f) => ({
+                    name: f.job,
+                    mergeRunId: f.mergeRunId,
+                    file: f.file,
+                    test: f.title,
+                    proofPr: f.proofPr,
+                    proofTask: f.proofTask,
+                    proofMergeSha: f.proofMergeSha,
+                  })),
+                }
+              : {}),
             ...(descendant.passedOver ? { passedOverRuns: descendant.passedOver } : {}),
           }
         : {}),

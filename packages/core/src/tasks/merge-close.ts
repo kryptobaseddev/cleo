@@ -52,6 +52,7 @@ import type {
   MergeSweepResult,
   MergeTaskOutcome,
   ReviewVerdict,
+  Task,
   TaskAuditLogRow,
 } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
@@ -1100,7 +1101,38 @@ async function applyDirective(
     return { ...base, action: 'waiting', reason: completed.reason };
   }
   await appendMergeAudit(storeRoot, MERGE_CLOSE_AUDIT_ACTION, taskId, audit);
-  return { ...base, action: 'closed' };
+  const flake = flakeStandInReason(await accessor.loadSingleTask(taskId));
+  return { ...base, action: 'closed', ...(flake ? { reason: flake } : {}) };
+}
+
+/**
+ * How a later run stood in for a merge commit whose failing tests a later PR
+ * proved flaky and fixed (T14696), from the task's recorded `ci:` atoms; null
+ * when no atom leaned on such a proof.
+ *
+ * @param task - The task as stored after the sweep recorded its gates.
+ * @returns The `closed` outcome's reason, naming each proving PR, or null.
+ * @task T14696
+ */
+export function flakeStandInReason(
+  task: { verification?: Task['verification'] } | null,
+): string | null {
+  for (const gate of Object.values(task?.verification?.evidence ?? {})) {
+    for (const atom of gate?.atoms ?? []) {
+      if (atom.kind !== 'ci' || !atom.flakeFixedFailures?.length) continue;
+      const tests = atom.flakeFixedFailures
+        .map(
+          (f) =>
+            `${f.file} > ${f.test} (proved flaky and fixed by PR #${f.proofPr}, ${f.proofTask})`,
+        )
+        .join('; ');
+      return (
+        `merge commit ${atom.mergeCommitSha.slice(0, 12)} failed only on tests a later PR fixed: ${tests}; ` +
+        `later green run ${atom.descendantSha?.slice(0, 12) ?? '?'} passed them and stood in`
+      );
+    }
+  }
+  return null;
 }
 
 /**
