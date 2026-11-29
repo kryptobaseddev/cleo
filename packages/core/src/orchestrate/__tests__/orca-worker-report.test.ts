@@ -51,6 +51,7 @@ import { tasksAgentInstances } from '../../store/schema/cleo-project/runtime.js'
 import { getDb } from '../../store/sqlite.js';
 import { setClaimClock } from '../../store/task-claim.js';
 import { ingestedWorkerReports } from '../../worktree/in-use-probe.js';
+import * as ownProject from '../../worktree/own-project.js';
 import { createAgentMbxClient } from '../agentmbx.js';
 import {
   ingestOrcaWorkerReport,
@@ -209,7 +210,9 @@ describe('Orca canonical worker report ingress', () => {
   });
 
   it('names only an ingested report digest for worktree disposal (T14688)', async () => {
-    vi.stubEnv('CLEO_ROOT', env.tempDir);
+    // The fixture store has no tracked project.json, so the own-project check
+    // would fail closed; this test is about which digests are named.
+    vi.spyOn(ownProject, 'isOwnProjectStore').mockReturnValue(true);
     const digest = createHash('sha256').update(REPORT).digest('hex');
     // Un-ingested: the worker record exists but CLEO read no report.
     expect((await ingestedWorkerReports(env.tempDir))(launch.worktreePath)).toEqual([]);
