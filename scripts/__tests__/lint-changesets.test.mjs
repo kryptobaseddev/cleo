@@ -30,6 +30,16 @@ const REPO_ROOT = join(__dirname, '..', '..');
 const LINT_SCRIPT = join(REPO_ROOT, 'scripts', 'lint-changesets.mjs');
 
 /**
+ * Upper bound on one lint run. A healthy run takes under a second.
+ *
+ * `spawnSync` blocks the worker's event loop, so vitest's `testTimeout` cannot
+ * interrupt it: an unbounded call whose child never exits held CI's unit
+ * shard 2 silent for 42 minutes until the 55-minute job limit (T14687). The
+ * bound turns that into a fast failure that names the stuck child.
+ */
+const LINT_RUN_TIMEOUT_MS = 30_000;
+
+/**
  * Spawn the lint script with a synthetic repo root containing only the
  * fixtures the test author wrote. The script resolves the repo root from
  * `import.meta.url` so we cannot redirect it via env — instead we shim
@@ -39,6 +49,8 @@ const LINT_SCRIPT = join(REPO_ROOT, 'scripts', 'lint-changesets.mjs');
  *
  * @param {string} changesetDir - Absolute path to the `.changeset/` dir.
  * @returns {{status: number | null, stdout: string, stderr: string}}
+ * @throws {Error} When the child does not exit within {@link LINT_RUN_TIMEOUT_MS}
+ *   or cannot be spawned.
  */
 function runLint(changesetDir) {
   const result = spawnSync(process.execPath, [LINT_SCRIPT], {
@@ -48,8 +60,17 @@ function runLint(changesetDir) {
       ...process.env,
       CLEO_LINT_CHANGESET_DIR: changesetDir,
     },
-    stdio: ['inherit', 'pipe', 'pipe'],
+    // The lint reads no stdin; never hand it the worker's.
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: LINT_RUN_TIMEOUT_MS,
+    killSignal: 'SIGKILL',
   });
+  if (result.error) {
+    throw new Error(
+      `lint-changesets child failed (${result.error.message}) after ${LINT_RUN_TIMEOUT_MS} ms bound; ` +
+        `signal=${result.signal ?? 'none'}\nstdout:\n${result.stdout ?? ''}\nstderr:\n${result.stderr ?? ''}`,
+    );
+  }
   return {
     status: result.status,
     stdout: result.stdout ?? '',
