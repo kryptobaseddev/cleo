@@ -21,6 +21,7 @@ import { LeadBypassDetectedError } from '@cleocode/contracts/errors.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { sessionListItemNext, sessionStartNext } from '../mvi-helpers.js';
+import type { WorkerRecord } from '../orchestrate/worker-records.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -611,13 +612,12 @@ export interface GcSessionsOptions {
  * session with a live pid, or an unexpired agent-session lease. Read-only.
  */
 async function sessionsWithLiveAgent(
-  projectRoot: string,
+  records: readonly WorkerRecord[],
   now: number,
   isAlive: (pid: number) => boolean,
 ): Promise<Set<string>> {
   const live = new Set<string>();
-  const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
-  for (const worker of await listWorkerRecords(projectRoot)) {
+  for (const worker of records) {
     if (
       worker.sessionId &&
       worker.stoppedAt === null &&
@@ -646,8 +646,13 @@ async function sessionsWithLiveAgent(
  * session's worktree task locks and takes no backup snapshot. Removes
  * ended/orphaned sessions older than 30 days.
  *
- * `workers` narrows the sweep to spawned worker sessions whose worker pid
- * and agent lease are gone, and removes nothing; `dryRun` writes nothing.
+ * `workers` narrows the sweep to spawned worker sessions (never a lead:
+ * see {@link excludeLeadSessions}) whose worker pid and agent lease are gone
+ * and whose Orca dispatches, if any, are released ({@link orcaCustodySettled}),
+ * and removes nothing; `dryRun` writes nothing. A session launched outside
+ * CLEO's worker records (a raw Orca worker-start) has no record to settle:
+ * the idle bound and its expired claim lease are the evidence that its
+ * terminal is gone.
  * Normalized Core signature: (projectRoot, params) → Result.
  * @task T1450
  * @task T14690
@@ -660,9 +665,12 @@ export async function gcSessions(
   const accessor = await getTaskAccessor(projectRoot);
   const sessions = await readSessions(projectRoot, accessor);
   // Loaded on demand: keeps the gc path off every command's startup graph (gate 39).
-  const { isSpawnedWorkerSession, orphanSessionsAndReleaseLocks } = await import(
-    './retire-worker-session.js'
-  );
+  const {
+    excludeLeadSessions,
+    isSpawnedWorkerSession,
+    orcaCustodySettled,
+    orphanSessionsAndReleaseLocks,
+  } = await import('./retire-worker-session.js');
   const now = opts.now ?? Date.now();
   const maxAgeMs = Math.max((params.maxAgeDays ?? 1) * 24 * 60 * 60 * 1000, GC_RECENT_ACTIVITY_MS);
   let callerSessionId = opts.callerSessionId;
@@ -695,9 +703,15 @@ export async function gcSessions(
   );
   stale = stale.filter((s) => !working.has(s.id));
   if (params.workers && stale.length > 0) {
+    // A lead (spawned or not) is never a worker candidate.
+    stale = await excludeLeadSessions(projectRoot, stale, sessions);
+    const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
+    const records = await listWorkerRecords(projectRoot);
     const isAlive = opts.isAlive ?? (await import('../store/pid-alive.js')).isPidAlive;
-    const live = await sessionsWithLiveAgent(projectRoot, now, isAlive);
-    stale = stale.filter((s) => !live.has(s.id));
+    const live = await sessionsWithLiveAgent(records, now, isAlive);
+    // An Orca dispatch keeps its claim custody until its resources are
+    // released; only a settled session is swept (orcaCustodySettled).
+    stale = stale.filter((s) => !live.has(s.id) && orcaCustodySettled(s.id, records));
   }
   const orphaned = stale.map((s) => s.id);
 

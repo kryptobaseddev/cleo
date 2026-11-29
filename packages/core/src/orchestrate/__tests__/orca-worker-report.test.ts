@@ -45,11 +45,14 @@ import {
 } from '../../../../adapters/src/__tests__/orca-execution-fixture.js';
 import { hooks } from '../../hooks/registry.js';
 import { pipelineManifestAppend } from '../../memory/pipeline-manifest-sqlite.js';
+import { gcSessions } from '../../sessions/index.js';
 import { requireSpawnSession } from '../../spawn/agent-identity.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { tasksAgentInstances } from '../../store/schema/cleo-project/runtime.js';
+import { getSession, setSessionSpawnedBy } from '../../store/session-store.js';
 import { getDb } from '../../store/sqlite.js';
 import { setClaimClock } from '../../store/task-claim.js';
+import { releaseOwnClaim } from '../../task-work/claims.js';
 import { createAgentMbxClient } from '../agentmbx.js';
 import {
   ingestOrcaWorkerReport,
@@ -57,6 +60,7 @@ import {
   observeOrcaWorker,
   orchestrateOrcaWorker,
   relayOrcaWorkerReport,
+  retireSettledOrcaWorkerSession,
   retryOrcaWorker,
 } from '../orca-execution.js';
 import {
@@ -660,6 +664,53 @@ describe('Orca canonical worker report ingress', () => {
     expect(retry.execution?.retryOf).toBe('ctx_fixture');
     expect(retry.resourceRelease).toBeUndefined();
     expect(retry.reportDelivery).toBeUndefined();
+  });
+
+  it('retires a settled Orca session only after release, report and claim release (T14690 AC1)', async () => {
+    const session = launch.workerSessionId;
+    await setSessionSpawnedBy(session, 'ses_fixture_coordinator', env.tempDir);
+    const sweep = (days: number) =>
+      gcSessions(
+        env.tempDir,
+        { maxAgeDays: 3, workers: true, dryRun: true },
+        { callerSessionId: null, now: Date.now() + days * 86_400_000 },
+      );
+    // Unreleased custody: never retired, and never swept however idle.
+    await ingest();
+    expect((await sweep(10)).orphaned).toEqual([]);
+    orcaFixture.show = fixtureReleasedShow();
+    const backend = new OrcaExecutionBackend(fixtureRunner);
+    // Released with a report, but the claim lives: a follow-up dispatch reopened
+    // on this worker keeps the same session and claim, so nothing is retired.
+    await observeOrcaWorker(record.recordId, env.tempDir, backend);
+    expect((await getSession(session, env.tempDir))?.status).toBe('active');
+    expect(readWorktreeTaskLock(launch.projectHash, 'T001')?.token).toBe(launch.lockToken);
+    // Released custody is now sweepable once idle past the bound.
+    expect((await sweep(10)).orphaned).toEqual([session]);
+    // The claim is released (task closed or reassigned): the next observation retires.
+    expect(await releaseOwnClaim(env.accessor, 'T001', session, launch.agentId)).toBe(true);
+    await observeOrcaWorker(record.recordId, env.tempDir, backend);
+    expect((await getSession(session, env.tempDir))?.status).toBe('orphaned');
+    expect(readWorktreeTaskLock(launch.projectHash, 'T001')).toBeNull();
+  });
+
+  it('never retires an Orca session that a retry successor shares (T14690 AC1)', async () => {
+    const session = launch.workerSessionId;
+    await setSessionSpawnedBy(session, 'ses_fixture_coordinator', env.tempDir);
+    await ingest();
+    orcaFixture.show = fixtureReleasedShow();
+    const backend = new OrcaExecutionBackend(fixtureRunner);
+    await observeOrcaWorker(record.recordId, env.tempDir, backend);
+    orcaFixture.start = fixtureStart('ready', 0, 'ctx_retry');
+    const retry = await retryOrcaWorker(record.recordId, env.tempDir, backend);
+    expect(retry.sessionId).toBe(session);
+    const [predecessor] = (await listWorkerRecords(env.tempDir)).filter(
+      (w) => w.recordId === record.recordId,
+    );
+    if (!predecessor) throw new Error('Missing predecessor');
+    expect(await releaseOwnClaim(env.accessor, 'T001', session, launch.agentId)).toBe(true);
+    expect(await retireSettledOrcaWorkerSession(predecessor, env.tempDir)).toBe(false);
+    expect((await getSession(session, env.tempDir))?.status).toBe('active');
   });
 
   it('keeps a legacy worker without leadMailbox readable after report ingestion', async () => {

@@ -10,12 +10,17 @@ A spawned worker that exited without `cleo session end` left its session
 so the lock never read as dead and the worktree was kept as "in use: task lock
 held" forever. When a native worker's exit closes its worker record (its exit
 hook, the pid sweep, or a spawn that already ended), CLEO now marks its spawned
-session `orphaned` and releases its worktree locks. Orca workers keep their
-custody after physical exit, as before.
+session `orphaned` and releases its worktree locks. An Orca worker's session
+is retired when CLEO observes its dispatch released, its worker_done report is
+ingested, no retry successor shares the session, and the session no longer
+holds a live task claim: a follow-up dispatch reopened on the same worker
+reuses the original session and claim, so it never loses them.
 
 `cleo session gc` now releases the worktree locks of every session it orphans,
 skips the caller's own session and any session active in the last hour, and
 takes `--dry-run` (list what it would orphan and remove, write nothing).
 `--workers` sweeps only spawned worker sessions whose worker pid and agent
-lease are gone, never a lead or human session, and removes nothing. Neither
+lease are gone and whose Orca dispatches are all released. It never selects a
+lead (named by a lead record, spawned for an epic or saga, or the spawner of
+other sessions) or a human session, and removes nothing. Neither
 takes a backup snapshot per session.

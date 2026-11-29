@@ -21,9 +21,10 @@ import { computeProjectHash } from '@cleocode/paths';
 import { acquireWorktreeTaskLock, readWorktreeTaskLock } from '@cleocode/worktree';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { markWorkerExited, recordWorker } from '../../orchestrate/worker-records.js';
-import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { getSession, setSessionSpawnedBy } from '../../store/session-store.js';
 import { gcSessions } from '../index.js';
+import { retireSpawnedWorkerSession } from '../retire-worker-session.js';
 
 const LEAD = 'ses_20261101000000_lead00';
 const WORKER = 'ses_20261113000000_work01';
@@ -136,6 +137,36 @@ describe('spawned worker sessions are retired with their worker (T14690)', () =>
     }
     expect(readWorktreeTaskLock(hash, 'T1')?.sessionId).toBe(LEAD);
     expect(readWorktreeTaskLock(hash, 'T3')?.sessionId).toBe(WORKER_LIVE);
+  });
+
+  it('never selects or retires a spawned lead: spawned for an epic, or one that spawned others', async () => {
+    const old = now - 14 * DAY_MS;
+    await seedTasks(env.accessor, [
+      { id: 'T900', title: 'Epic', type: 'epic', status: 'active', priority: 'medium' },
+      { id: 'T901', title: 'Task', type: 'task', status: 'active', priority: 'medium' },
+    ]);
+    const EPIC_LEAD = 'ses_20261113000000_lead01';
+    const PARENT = 'ses_20261113000000_lead02';
+    await env.accessor.upsertSingleSession({
+      ...session(EPIC_LEAD, old),
+      agentHandle: 'agent-t900',
+    });
+    expect(await setSessionSpawnedBy(EPIC_LEAD, LEAD, env.tempDir)).toBe(true);
+    await env.accessor.upsertSingleSession({ ...session(PARENT, old), agentHandle: 'agent-t901' });
+    expect(await setSessionSpawnedBy(PARENT, LEAD, env.tempDir)).toBe(true);
+    await seed(WORKER, old, PARENT, 'T2');
+    const opts = { callerSessionId: null, now, isAlive: () => false };
+
+    const preview = await gcSessions(
+      env.tempDir,
+      { maxAgeDays: 3, workers: true, dryRun: true },
+      opts,
+    );
+    expect(preview.orphaned).toEqual([WORKER]);
+    expect(await retireSpawnedWorkerSession(env.tempDir, EPIC_LEAD)).toBe(false);
+    expect(await retireSpawnedWorkerSession(env.tempDir, PARENT)).toBe(false);
+    expect((await getSession(EPIC_LEAD, env.tempDir))?.status).toBe('active');
+    expect((await getSession(PARENT, env.tempDir))?.status).toBe('active');
   });
 
   it("AC3: gc never orphans the caller's own session or one active in the last hour", async () => {

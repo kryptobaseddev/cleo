@@ -147,7 +147,44 @@ export async function observeOrcaWorker(
     await backend.show(requireExecution(record)),
     cwd,
   );
-  return settleOrcaWorkerResource(observed, cwd);
+  const settled = await settleOrcaWorkerResource(observed, cwd);
+  await retireSettledOrcaWorkerSession(settled, cwd);
+  return settled;
+}
+
+/**
+ * Retire an Orca worker's spawned session once its custody is over (T14690):
+ * the dispatch's resources are released with exact proof, its worker_done
+ * report is ingested, no retry successor shares the session, and the session
+ * no longer holds a live claim on the task. The claim test keeps a follow-up
+ * safe: a follow-up dispatch reopened on the same worker keeps the original
+ * CLEO session and claim (no new session is allocated), so it is never
+ * retired while that claim lives. Once the claim is released (the task closed
+ * or reassigned), or lapses and `session gc --workers` sweeps it, the session
+ * is orphaned and its worktree locks freed. Never throws.
+ *
+ * @param record - The worker after its latest observation or report ingestion.
+ * @param cwd - Owning project root.
+ * @returns `true` when the session was retired.
+ */
+export async function retireSettledOrcaWorkerSession(
+  record: WorkerRecord,
+  cwd: string,
+): Promise<boolean> {
+  if (!record.sessionId || !record.resourceRelease || !record.report || record.retiredAt) {
+    return false;
+  }
+  try {
+    const { orcaCustodySettled, retireSpawnedWorkerSession } = await import(
+      '../sessions/retire-worker-session.js'
+    );
+    if (!orcaCustodySettled(record.sessionId, await listWorkerRecords(cwd))) return false;
+    const claim = (await (await getTaskAccessor(cwd)).loadSingleTask(record.taskId))?.claim;
+    if (claim && isLiveClaim(claim) && claim.sessionId === record.sessionId) return false;
+    return await retireSpawnedWorkerSession(cwd, record.sessionId);
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -47,18 +47,24 @@ newest session. Bind (`cleo session resume <id>`, `CLEO_SESSION_ID=<id>`) or pas
 `--session <id>`. Scripts and CI must export `CLEO_SESSION_ID`.
 
 A spawned worker that exits is retired for you: its session is marked
-`orphaned` and its worktree task locks are released. For sessions left
-behind by workers that died earlier, preview, then sweep:
+`orphaned` and its worktree task locks are released. An Orca worker keeps its
+session while its dispatch holds resources or its task claim lives (a
+follow-up dispatch reopened on it reuses that session and claim); it is
+retired once its dispatch is released, its report ingested, and the claim
+released. For sessions left behind by workers that died earlier, preview,
+then sweep:
 
 ```bash
 cleo session gc --workers --max-age 3 --dry-run   # list only; writes nothing
 cleo session gc --workers --max-age 3             # orphan them, free their worktree locks
 ```
 
-`--workers` selects only spawned worker sessions whose worker pid and agent
-lease are gone, never a lead or human session, and takes no backup snapshot.
-Every `session gc` skips the caller's own session and any session active in
-the last hour.
+`--workers` selects only spawned worker sessions idle past `--max-age` with
+no live claim lease, no live worker pid or agent lease, and every Orca
+dispatch released. It never selects a lead (named by a lead record, spawned
+for an epic or saga, or the spawner of other sessions) or a human session,
+and takes no backup snapshot. Every `session gc` skips the caller's own
+session and any session active in the last hour.
 
 ## Research & Manifest Operations
 
