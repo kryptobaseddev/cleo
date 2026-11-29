@@ -508,7 +508,19 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
     loadOwningTaskStatuses,
     resolvePrimaryWorktreePath,
   } = await import('../worktree/list.js');
-  const { worktreeReaperInUseProbe } = await import('../worktree/in-use-probe.js');
+  const { ingestedWorkerReports, worktreeReaperInUseProbe } = await import(
+    '../worktree/in-use-probe.js'
+  );
+  // T14688: a worker's temp/ report counts as redundant only once CLEO holds it (read once per project).
+  const reportLookups = new Map<string, Promise<(worktreePath: string) => string[]>>();
+  const ingestedReports = async (project: string, path: string): Promise<string[]> => {
+    let lookup = reportLookups.get(project);
+    if (!lookup) {
+      lookup = ingestedWorkerReports(project);
+      reportLookups.set(project, lookup);
+    }
+    return (await lookup)(path);
+  };
   const { loadTaskEvidence } = await import('../worktree/prune.js');
   const { disposeWorktree, readWorktreeTaskLock } = await import('@cleocode/worktree');
   const { isOwnProjectStore } = await import('../worktree/own-project.js');
@@ -610,6 +622,7 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
                 dryRun: true,
                 evidence: await loadTaskEvidence(project, worktree.taskId),
                 exemptRegenerable: opts.exemptRegenerable === true && worktree.isMerged,
+                ingestedReportDigests: await ingestedReports(project, path),
                 inUse: await worktreeReaperInUseProbe(project, worktree.taskId, path),
               }),
             )
@@ -735,6 +748,7 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
       reason: 'census',
       evidence: await loadTaskEvidence(row.project, row.taskId),
       exemptRegenerable: opts.exemptRegenerable === true && meta.get(row)?.isMerged === true,
+      ingestedReportDigests: await ingestedReports(row.project, row.path),
       inUse: await worktreeReaperInUseProbe(row.project, row.taskId, row.path),
     });
     if (disposal.removed) {
