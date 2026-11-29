@@ -18,10 +18,20 @@
  * @saga T9862
  */
 
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -32,50 +42,179 @@ const LINT_SCRIPT = join(REPO_ROOT, 'scripts', 'lint-changesets.mjs');
 /**
  * Upper bound on one lint run. A healthy run takes under a second.
  *
- * `spawnSync` blocks the worker's event loop, so vitest's `testTimeout` cannot
- * interrupt it: an unbounded call whose child never exits held CI's unit
- * shard 2 silent for 42 minutes until the 55-minute job limit (T14687). The
- * bound turns that into a fast failure that names the stuck child.
+ * The runner used `spawnSync`, which blocks the worker's event loop, so
+ * vitest's `testTimeout` could not interrupt it: a child that never exited held
+ * CI's unit shard 2 silent for 42 minutes until the 55-minute job limit
+ * (T14687). The child is now spawned asynchronously and stopped at this bound.
  */
 const LINT_RUN_TIMEOUT_MS = 30_000;
 
+/** How long a stalled child gets to write its diagnostic report before SIGKILL. */
+const REPORT_WAIT_MS = 10_000;
+
 /**
- * Spawn the lint script with a synthetic repo root containing only the
- * fixtures the test author wrote. The script resolves the repo root from
- * `import.meta.url` so we cannot redirect it via env — instead we shim
- * the env-derived REPO_ROOT by writing fixtures into a temp dir whose
- * `.changeset/` mirror is then swapped via the CLEO_LINT_CHANGESET_DIR
- * env var the script consults at startup (added below).
+ * Describe where a stalled child is stuck, from the kernel's view (Linux only).
+ * This works even when the child's JS thread is blocked in native code and so
+ * cannot service the report signal: per-thread state and wait channel, plus
+ * every open file descriptor (a lock file, database or pipe shows up here).
  *
- * @param {string} changesetDir - Absolute path to the `.changeset/` dir.
- * @returns {{status: number | null, stdout: string, stderr: string}}
- * @throws {Error} When the child does not exit within {@link LINT_RUN_TIMEOUT_MS}
- *   or cannot be spawned.
+ * @param {number} pid - The stalled child's pid.
+ * @returns {string} The `/proc` snapshot, or why none was taken.
  */
-function runLint(changesetDir) {
-  const result = spawnSync(process.execPath, [LINT_SCRIPT], {
+function procSnapshot(pid) {
+  const base = `/proc/${pid}`;
+  if (!existsSync(base)) return '(no /proc snapshot on this platform)';
+  const read = (path) => {
+    try {
+      return readFileSync(path, 'utf8').trim();
+    } catch (err) {
+      return `<${err instanceof Error ? err.message : String(err)}>`;
+    }
+  };
+  const lines = [];
+  try {
+    for (const tid of readdirSync(`${base}/task`)) {
+      const state = /^State:\s*(.*)$/m.exec(read(`${base}/task/${tid}/status`))?.[1] ?? '?';
+      lines.push(
+        `thread ${tid} ${read(`${base}/task/${tid}/comm`)}: ${state}, ` +
+          `wchan=${read(`${base}/task/${tid}/wchan`)}, syscall=${read(`${base}/task/${tid}/syscall`)}`,
+      );
+    }
+    for (const fd of readdirSync(`${base}/fd`)) {
+      let target;
+      try {
+        target = readlinkSync(`${base}/fd/${fd}`);
+      } catch (err) {
+        target = `<${err instanceof Error ? err.message : String(err)}>`;
+      }
+      lines.push(`fd ${fd} -> ${target}`);
+    }
+  } catch (err) {
+    lines.push(`<${err instanceof Error ? err.message : String(err)}>`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Native backtraces of every thread of a stalled child, via gdb when the host
+ * has it. Ubuntu's `ptrace_scope=1` lets a process attach to its own
+ * descendants, which the lint child is.
+ *
+ * @param {number} pid - The stalled child's pid.
+ * @returns {string} The backtraces, or why none were taken.
+ */
+function gdbBacktraces(pid) {
+  if (process.platform !== 'linux') return '(gdb backtraces are taken on Linux only)';
+  const result = spawnSync('gdb', ['-p', String(pid), '-batch', '-ex', 'thread apply all bt 30'], {
     encoding: 'utf8',
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      CLEO_LINT_CHANGESET_DIR: changesetDir,
-    },
-    // The lint reads no stdin; never hand it the worker's.
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: LINT_RUN_TIMEOUT_MS,
+    timeout: 20_000,
     killSignal: 'SIGKILL',
   });
-  if (result.error) {
-    throw new Error(
-      `lint-changesets child failed (${result.error.message}) after ${LINT_RUN_TIMEOUT_MS} ms bound; ` +
-        `signal=${result.signal ?? 'none'}\nstdout:\n${result.stdout ?? ''}\nstderr:\n${result.stderr ?? ''}`,
-    );
+  if (result.error) return `(no gdb backtraces: ${result.error.message})`;
+  return `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
+}
+
+/**
+ * Summarise a Node diagnostic report: the JS stack (where the import or the
+ * lint stopped), the top native frames and the active libuv handles.
+ *
+ * @param {string} reportPath - Path of the report the child wrote on SIGUSR2.
+ * @returns {string} The summary, or why the report could not be read.
+ */
+function reportSummary(reportPath) {
+  try {
+    const report = JSON.parse(readFileSync(reportPath, 'utf8'));
+    const js = report.javascriptStack ?? {};
+    const native = (report.nativeStack ?? []).slice(0, 15).map((f) => `  ${f.symbol ?? f.pc}`);
+    const handles = (report.libuv ?? [])
+      .filter((h) => h.is_active)
+      .map((h) => `  ${h.type}${h.filename ? ` ${h.filename}` : ''}`);
+    return [
+      `JS: ${js.message ?? '?'}`,
+      ...(js.stack ?? []).map((frame) => `  ${frame}`),
+      'native:',
+      ...native,
+      'active libuv handles:',
+      ...handles,
+    ].join('\n');
+  } catch (err) {
+    return `report unreadable: ${err instanceof Error ? err.message : String(err)}`;
   }
-  return {
-    status: result.status,
-    stdout: result.stdout ?? '',
-    stderr: result.stderr ?? '',
-  };
+}
+
+/**
+ * Spawn the lint script against a synthetic `.changeset/` directory, swapped
+ * in through the CLEO_LINT_CHANGESET_DIR env var the script reads at startup
+ * (the script resolves the repo root from `import.meta.url`, so it cannot be
+ * redirected another way).
+ *
+ * The child's cwd is the fixture's own temp root, not the shared repo checkout;
+ * HOME, CLEO_HOME and the XDG roots are already this file's sandbox
+ * (vitest.setup.ts). Past {@link LINT_RUN_TIMEOUT_MS} the child is sent SIGUSR2
+ * so it writes a Node diagnostic report (`--report-on-signal`; written only if
+ * its event loop still runs), then killed. The thrown error carries the report,
+ * a `/proc` snapshot and gdb backtraces, which also cover a JS thread blocked
+ * in native code.
+ *
+ * @param {string} changesetDir - Absolute path to the `.changeset/` dir.
+ * @returns {Promise<{status: number | null, stdout: string, stderr: string}>}
+ * @throws {Error} When the child cannot be spawned, or does not exit within
+ *   {@link LINT_RUN_TIMEOUT_MS}.
+ */
+async function runLint(changesetDir) {
+  const fixtureRoot = dirname(changesetDir);
+  const reportDir = join(fixtureRoot, 'report');
+  mkdirSync(reportDir, { recursive: true });
+  const child = spawn(
+    process.execPath,
+    [
+      '--report-on-signal',
+      '--report-signal=SIGUSR2',
+      `--report-directory=${reportDir}`,
+      '--report-filename=stall.json',
+      LINT_SCRIPT,
+    ],
+    {
+      cwd: fixtureRoot,
+      env: { ...process.env, CLEO_LINT_CHANGESET_DIR: changesetDir },
+      // The lint reads no stdin.
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', (chunk) => {
+    stdout += chunk;
+  });
+  child.stderr.setEncoding('utf8').on('data', (chunk) => {
+    stderr += chunk;
+  });
+  const exited = new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (status, signal) => resolve({ status, signal }));
+  });
+  const outcome = await Promise.race([exited, sleep(LINT_RUN_TIMEOUT_MS).then(() => null)]);
+  if (outcome !== null) return { status: outcome.status, stdout, stderr };
+
+  // Stalled: take the diagnostics while the child is still stuck, then kill it.
+  const proc = procSnapshot(child.pid);
+  const native = gdbBacktraces(child.pid);
+  const reportPath = join(reportDir, 'stall.json');
+  child.kill('SIGUSR2');
+  for (let waited = 0; waited < REPORT_WAIT_MS && !existsSync(reportPath); waited += 250) {
+    await sleep(250);
+  }
+  await sleep(250); // let the report finish writing
+  const report = existsSync(reportPath)
+    ? reportSummary(reportPath)
+    : `no report within ${REPORT_WAIT_MS} ms of SIGUSR2: the event loop is not running (blocked JS thread; see /proc and gdb above)`;
+  child.kill('SIGKILL');
+  await exited.catch(() => undefined);
+  throw new Error(
+    `lint-changesets child (pid ${child.pid}) did not exit within ${LINT_RUN_TIMEOUT_MS} ms (T14687)\n` +
+      `/proc:\n${proc}\ngdb:\n${native}\nreport:\n${report}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+  );
 }
 
 /**
@@ -139,31 +278,31 @@ function track(dir) {
 }
 
 describe('scripts/lint-changesets.mjs (T9936)', () => {
-  it('exits 0 when no changesets are present', () => {
+  it('exits 0 when no changesets are present', async () => {
     const dir = track(buildFixture({}));
-    const { status, stdout } = runLint(dir);
+    const { status, stdout } = await runLint(dir);
     expect(status).toBe(0);
     expect(stdout).toContain('0 entry/entries validated successfully');
   });
 
-  it('exits 0 for a single valid entry', () => {
+  it('exits 0 for a single valid entry', async () => {
     const dir = track(
       buildFixture({
         't9936-valid.md': validEntry('t9936-valid', 'feat'),
       }),
     );
-    const { status, stdout } = runLint(dir);
+    const { status, stdout } = await runLint(dir);
     expect(status).toBe(0);
     expect(stdout).toContain('1 entry/entries validated successfully');
   });
 
-  it('exits 1 and surfaces the failing entry for a single kind drift', () => {
+  it('exits 1 and surfaces the failing entry for a single kind drift', async () => {
     const dir = track(
       buildFixture({
         't9936-bad.md': invalidKindEntry('t9936-bad', 'feature'),
       }),
     );
-    const { status, stderr } = runLint(dir);
+    const { status, stderr } = await runLint(dir);
     expect(status).toBe(1);
     expect(stderr).toContain('FAIL');
     expect(stderr).toContain('t9936-bad.md');
@@ -171,7 +310,7 @@ describe('scripts/lint-changesets.mjs (T9936)', () => {
     expect(stderr).toContain('feat|fix|perf|refactor|docs|test|chore|breaking');
   });
 
-  it('exits 1 and lists EVERY failure when multiple entries drift (T9936 regression guard)', () => {
+  it('exits 1 and lists EVERY failure when multiple entries drift (T9936 regression guard)', async () => {
     // The headline regression case: 4 changesets with `kind: feature`. The
     // legacy fail-fast lint surfaced only the first — masking the other
     // three until release time. The rewritten lint surfaces ALL of them in
@@ -184,7 +323,7 @@ describe('scripts/lint-changesets.mjs (T9936)', () => {
         't9936-bad-4.md': invalidKindEntry('t9936-bad-4', 'improvement'),
       }),
     );
-    const { status, stderr } = runLint(dir);
+    const { status, stderr } = await runLint(dir);
     expect(status).toBe(1);
     expect(stderr).toContain('4 of 4 entries rejected');
     expect(stderr).toContain('t9936-bad-1.md');
@@ -193,11 +332,11 @@ describe('scripts/lint-changesets.mjs (T9936)', () => {
     expect(stderr).toContain('t9936-bad-4.md');
   });
 
-  it('names the double-quote fix for a summary starting with a backtick (T12351)', () => {
+  it('names the double-quote fix for a summary starting with a backtick (T12351)', async () => {
     const entry = (summaryLine) =>
       ['---', 'id: t12351-tick', 'tasks: [T12351]', 'kind: fix', summaryLine, '---', ''].join('\n');
     const bad = track(buildFixture({ 't12351-tick.md': entry('summary: `cleo show` works') }));
-    const failed = runLint(bad);
+    const failed = await runLint(bad);
     expect(failed.status).toBe(1);
     expect(failed.stderr).toContain('Plain value cannot start with reserved character');
     expect(failed.stderr).toContain(
@@ -206,10 +345,10 @@ describe('scripts/lint-changesets.mjs (T9936)', () => {
 
     // The suggested line passes: the fix is quoting, not a relaxed parser.
     const good = track(buildFixture({ 't12351-tick.md': entry('summary: "`cleo show` works"') }));
-    expect(runLint(good).status).toBe(0);
+    expect((await runLint(good)).status).toBe(0);
   });
 
-  it('exits 1 and reports valid + invalid counts when mixed', () => {
+  it('exits 1 and reports valid + invalid counts when mixed', async () => {
     const dir = track(
       buildFixture({
         't9936-good-1.md': validEntry('t9936-good-1', 'feat'),
@@ -217,7 +356,7 @@ describe('scripts/lint-changesets.mjs (T9936)', () => {
         't9936-bad.md': invalidKindEntry('t9936-bad', 'feature'),
       }),
     );
-    const { status, stderr } = runLint(dir);
+    const { status, stderr } = await runLint(dir);
     expect(status).toBe(1);
     expect(stderr).toContain('1 of 3 entries rejected');
     expect(stderr).toContain('2 valid');
@@ -227,7 +366,7 @@ describe('scripts/lint-changesets.mjs (T9936)', () => {
     expect(stderr).not.toContain('✗ t9936-good-2.md');
   });
 
-  it('exits 1 for an unquoted ": " in the summary, the #1879 / #1907 class (T13281)', () => {
+  it('exits 1 for an unquoted ": " in the summary, the #1879 / #1907 class (T13281)', async () => {
     const bad = [
       '---',
       'id: t13281-colon',
@@ -238,7 +377,7 @@ describe('scripts/lint-changesets.mjs (T9936)', () => {
       '',
     ].join('\n');
     const dir = track(buildFixture({ 't13281-colon.md': bad }));
-    const { status, stderr } = runLint(dir);
+    const { status, stderr } = await runLint(dir);
     expect(status).toBe(1);
     expect(stderr).toContain('t13281-colon.md');
   });
