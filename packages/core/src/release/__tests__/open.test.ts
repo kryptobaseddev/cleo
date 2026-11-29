@@ -32,7 +32,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { closeDb, getDb, getNativeDb, resetDbState } from '../../store/sqlite.js';
 import * as schema from '../../store/tasks-schema.js';
-import { DEFAULT_OPEN_WORKFLOW, type ReleaseOpenRunner, releaseOpen } from '../open.js';
+import {
+  DEFAULT_OPEN_WORKFLOW,
+  RELEASE_WATCH_TIMEOUT_MS,
+  type ReleaseOpenRunner,
+  releaseOpen,
+} from '../open.js';
 
 // Explicit project roots belong to each synthetic fixture, not the setup pin.
 beforeEach(() => {
@@ -168,18 +173,24 @@ function makeStubRunner(opts?: {
   defaultBranch?: string;
   /** `gh run view <id> --json status,conclusion` output (T14077). */
   runViewResponse?: string;
+  /** Thrown by `gh run watch`, as when the bound kills a hung watch (T14684). */
+  watchThrows?: Error;
 }): ReleaseOpenRunner & {
   calls: Array<{ cmd: string; args: readonly string[] }>;
+  /** The `timeoutMs` each `gh run watch` call was given (T14684). */
+  watchTimeouts: Array<number | undefined>;
 } {
   const calls: Array<{ cmd: string; args: readonly string[] }> = [];
+  const watchTimeouts: Array<number | undefined> = [];
   const authOk = opts?.authOk !== false;
   return {
     calls,
+    watchTimeouts,
     checkGhAuth: () => {
       calls.push({ cmd: 'gh', args: ['auth', 'status'] });
       return authOk;
     },
-    runGh: (args) => {
+    runGh: (args, _cwd, timeoutMs) => {
       calls.push({ cmd: 'gh', args });
       if (args[0] === 'workflow' && args[1] === 'run') {
         if (opts?.workflowRunThrows) throw opts.workflowRunThrows;
@@ -198,6 +209,8 @@ function makeStubRunner(opts?: {
         );
       }
       if (args[0] === 'run' && args[1] === 'watch') {
+        watchTimeouts.push(timeoutMs);
+        if (opts?.watchThrows) throw opts.watchThrows;
         return '';
       }
       if (args[0] === 'run' && args[1] === 'view') {
@@ -809,5 +822,55 @@ describe('releaseOpen — release smoke gate (T14250)', () => {
     );
     expect(passed.success).toBe(true);
     expect(dispatchOf(passedRunner)).toBeDefined();
+  });
+});
+
+// =============================================================================
+// --watch bound (T14684)
+// =============================================================================
+
+describe('releaseOpen — --watch bound (T14684)', () => {
+  async function openWithWatch(
+    runner: ReturnType<typeof makeStubRunner>,
+    watchTimeoutMs?: number,
+  ): Promise<Awaited<ReturnType<typeof releaseOpen>>> {
+    const version = 'v2026.6.0';
+    const planPath = writePlanFile(version, makePlan(version));
+    writeWorkflowFile();
+    await seedReleaseRow(version, 'planned');
+    attachRemote();
+    pushPlan(planPath);
+    return releaseOpen(
+      { version, projectRoot: testDir, commitPlan: false, watch: true, watchTimeoutMs },
+      runner,
+    );
+  }
+
+  it('waits past 60s: the watch bound covers the release workflow, not the 60s default', async () => {
+    const runner = makeStubRunner();
+    const result = await openWithWatch(runner);
+
+    expect(result.success).toBe(true);
+    expect(runner.watchTimeouts).toEqual([RELEASE_WATCH_TIMEOUT_MS]);
+    // release-prepare.yml's longest job chain is 93 minutes of job timeouts.
+    expect(RELEASE_WATCH_TIMEOUT_MS).toBeGreaterThanOrEqual(93 * 60_000);
+  });
+
+  it('honours a caller-sized bound', async () => {
+    const runner = makeStubRunner();
+    await openWithWatch(runner, 5 * 60_000);
+    expect(runner.watchTimeouts).toEqual([5 * 60_000]);
+  });
+
+  it('a hung watch is still bounded: the bound is finite and its kill does not fail the open', async () => {
+    const runner = makeStubRunner({ watchThrows: new Error('spawnSync gh ETIMEDOUT') });
+    const result = await openWithWatch(runner);
+
+    expect(runner.watchTimeouts).toHaveLength(1);
+    expect(Number.isFinite(runner.watchTimeouts[0])).toBe(true);
+    expect(result.success).toBe(true);
+    if (!result.success) throw new Error('unreachable');
+    expect(result.data.watching).toBe(true);
+    expect(result.data.workflowRunUrl).toContain('actions/runs/');
   });
 });

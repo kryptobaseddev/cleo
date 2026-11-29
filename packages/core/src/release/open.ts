@@ -20,7 +20,8 @@
  *   - R-070 .. R-071 — post-conditions (status='pr-opened', workflow_run_url
  *     is a valid gh run URL).
  *
- * All `gh` and `git` subprocesses run with a 60s timeout per task rules.
+ * All `gh` and `git` subprocesses run with a 60s timeout per task rules,
+ * except the `--watch` wait, bounded by {@link RELEASE_WATCH_TIMEOUT_MS}.
  *
  * @task T9530
  * @epic T9494
@@ -70,6 +71,17 @@ const log = getLogger('release:open');
 /** Default subprocess timeout for git/gh calls (60s per task rules). */
 const SUBPROCESS_TIMEOUT_MS = 60_000;
 
+/**
+ * Default bound on `gh run watch` under `--watch` (T14684): 120 minutes.
+ *
+ * The 60s subprocess default SIGKILLed every watch of a healthy release.
+ * `release-prepare.yml`'s longest job chain is 93 minutes of job timeouts
+ * (dispatch-preconditions 3 + preflight-test 60 + prepare 20 +
+ * cleanup-on-failure 10); the rest is runner-queue margin. A hung watch is
+ * still killed at this bound.
+ */
+export const RELEASE_WATCH_TIMEOUT_MS = 120 * 60_000;
+
 /** Relative location of the plan file. */
 const PLAN_DIR_REL = '.cleo/release';
 
@@ -95,6 +107,11 @@ export interface ReleaseOpenOptions {
   workflow?: string;
   /** When true, poll `gh run watch` until the run reaches a terminal state. */
   watch?: boolean;
+  /**
+   * Bound on the `--watch` wait in milliseconds. Defaults to
+   * {@link RELEASE_WATCH_TIMEOUT_MS}; size it to the dispatched workflow.
+   */
+  watchTimeoutMs?: number;
   /**
    * When true, commit the plan file to the active branch before dispatching.
    *
@@ -1096,7 +1113,12 @@ export async function releaseOpen(
   if (watch) {
     try {
       // Best-effort poll — non-fatal if the run terminates before we ask.
-      runner.runGh(['run', 'watch', '--exit-status', runUrl], projectRoot);
+      // Bounded by the workflow's own length, never the 60s default (T14684).
+      runner.runGh(
+        ['run', 'watch', '--exit-status', runUrl],
+        projectRoot,
+        opts.watchTimeoutMs ?? RELEASE_WATCH_TIMEOUT_MS,
+      );
     } catch (err) {
       log.warn(
         { err: err instanceof Error ? err.message : String(err), runUrl },
