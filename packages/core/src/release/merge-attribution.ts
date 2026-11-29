@@ -67,10 +67,12 @@ import {
   blockingTestIds,
   type CommitCheck,
   defaultFetchChecks,
+  defaultFetchJobAnnotations,
   defaultFetchJobLog,
   defaultFetchRunAttemptJobs,
   defaultFirstParentOf,
   failedStepOf,
+  infraFailureCause,
   isQuarantineBudgetOnlyLog,
   isSetupStepFailureLog,
   untestedFailureCause,
@@ -141,6 +143,12 @@ export interface MergeAttributionInput {
   readonly headChecks?: readonly CommitCheck[] | null;
   /** The plain-text log of one job, or `null` when unreadable. */
   readonly log: (check: CommitCheck) => Promise<string | null>;
+  /**
+   * One job's failure-level annotation messages, or `null` when unreadable
+   * (T14693): a lost runner or a timeout is recorded there, often with no log.
+   * Left out, none are read.
+   */
+  readonly annotations?: (check: CommitCheck) => Promise<string[] | null>;
 }
 
 /**
@@ -291,8 +299,22 @@ async function judgeJob(
     reason,
   });
   const log = await input.log(job);
-  if (log === null) return verdict('unknown', 'the merge job log is unreadable');
-  const read = readJob(log);
+  const fromLog = log === null ? null : readJob(log);
+  if (!fromLog?.untested && input.annotations) {
+    // T14693: the CI infrastructure ended the job (often uploading no log).
+    const annotations = await input.annotations(job);
+    const infra =
+      annotations === null
+        ? null
+        : infraFailureCause({ conclusion: job.conclusion, annotations, log });
+    if (infra !== null) {
+      const read: JobRead = { tests: [], cause: infra, untested: true };
+      return verdict('superseded', `the job tested nothing (${infra})`, read);
+    }
+  }
+  if (log === null || fromLog === null)
+    return verdict('unknown', 'the merge job log is unreadable');
+  const read = fromLog;
   if (read.untested) return verdict('superseded', `the job tested nothing (${read.cause})`, read);
   const observed = observe(job, parentJobs);
   if ('missing' in observed) return verdict('unknown', observed.missing, read);
@@ -461,6 +483,8 @@ export interface MergeAttributionIo {
   firstParentOf: typeof defaultFirstParentOf;
   /** One job's plain-text log. */
   fetchJobLog: typeof defaultFetchJobLog;
+  /** One job's failure-level annotation messages (T14693); left out, none are read. */
+  fetchJobAnnotations?: typeof defaultFetchJobAnnotations;
   /** The main commits after the merge that contain its change, oldest first (T14255). */
   laterMainCommits: typeof defaultLaterMainCommits;
 }
@@ -547,6 +571,7 @@ const DEFAULT_IO: MergeAttributionIo = {
   fetchHeadChecks: defaultFetchChecks,
   firstParentOf: defaultFirstParentOf,
   fetchJobLog: defaultFetchJobLog,
+  fetchJobAnnotations: defaultFetchJobAnnotations,
   laterMainCommits: defaultLaterMainCommits,
 };
 
@@ -682,6 +707,7 @@ export async function attributeMergedPr(
   const parentSha = io.firstParentOf(mergeSha, root);
   const parent = parentSha === null ? null : await io.fetchRunJobs(parentSha, root);
   const head = pr.headRefOid ? await io.fetchHeadChecks(pr.headRefOid, root) : null;
+  const fetchAnnotations = io.fetchJobAnnotations;
   const receipt = await computeMergeAttribution({
     prNumber: pr.number,
     headSha: pr.headRefOid,
@@ -692,6 +718,9 @@ export async function attributeMergedPr(
     headChecks: head?.ok ? head.checks : null,
     aggregates: required,
     log: (check) => io.fetchJobLog(check.id, root),
+    ...(fetchAnnotations
+      ? { annotations: (check: CommitCheck) => fetchAnnotations(check.id, root) }
+      : {}),
   });
   if (receipt === null || dryRun) return receipt;
   const filed = await fileMainBudgetTasks(storeRoot, receipt, taskId);

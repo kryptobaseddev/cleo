@@ -3208,10 +3208,24 @@ describe('resolveCiEvidenceAtom', () => {
       }),
     ];
     const onSha = (sha: string) => allGreen.map((c) => ({ ...c, headSha: sha, event: 'push' }));
+    /** The descendant's own Build job (T14693), when it ran: `null` leaves it out. */
+    const descBuild = (sha: string, conclusion: string | null): CommitCheck[] =>
+      conclusion === null
+        ? []
+        : [
+            check(BUILD, {
+              headSha: sha,
+              id: BUILD_RUN + 50,
+              conclusion,
+              workflowPath: CI_WORKFLOW,
+              event: 'push',
+            }),
+          ];
     const run = (
       log: string | null,
       descendants: string[] = [DESC1],
       annotations: string[] | null = null,
+      descBuildConclusion: string | null = null,
     ) =>
       resolve({
         context: context('T1', ['testsPassed', 'qaPassed']),
@@ -3222,9 +3236,11 @@ describe('resolveCiEvidenceAtom', () => {
               ? cancelledBuild(MERGE)
               : sha === HEAD
                 ? onHead
-                : sha === BASE || sha === DESC1
+                : sha === BASE
                   ? onSha(sha)
-                  : [],
+                  : sha === DESC1
+                    ? [...onSha(sha), ...descBuild(sha, descBuildConclusion)]
+                    : [],
         }),
         firstParentOf: (sha) => (sha === MERGE ? BASE : null),
         listDescendants: () => descendants,
@@ -3387,7 +3403,7 @@ describe('resolveCiEvidenceAtom', () => {
       });
 
       it('run 46203971812: a lost runner with no log is stood in for by the green descendant', async () => {
-        const r = await run(null, [DESC1], [RUNNER_LOST]);
+        const r = await run(null, [DESC1], [RUNNER_LOST], 'success');
         expect(r.ok, JSON.stringify(r)).toBe(true);
         const atom = r.ok && r.atom.kind === 'ci' ? r.atom : null;
         expect(atom?.descendantSha).toBe(DESC1);
@@ -3397,13 +3413,28 @@ describe('resolveCiEvidenceAtom', () => {
       });
 
       it('a job timeout with no failing test is stood in for by the green descendant', async () => {
-        const r = await run(TIMEOUT_LOG, [DESC1], [TIMED_OUT, CANCELED]);
+        const r = await run(TIMEOUT_LOG, [DESC1], [TIMED_OUT, CANCELED], 'success');
         expect(r.ok, JSON.stringify(r)).toBe(true);
         const atom = r.ok && r.atom.kind === 'ci' ? r.atom : null;
         expect(atom?.descendantSha).toBe(DESC1);
         expect(atom?.untestedFailures).toEqual([
           { name: BUILD, mergeRunId: BUILD_RUN, cause: 'job-timeout' },
         ]);
+      });
+
+      it('the stand-in must run the cleared job to success itself: skipped or absent there refuses', async () => {
+        for (const [log, notes] of [
+          [TIMEOUT_LOG, [TIMED_OUT, CANCELED]],
+          [null, [RUNNER_LOST]],
+        ] as const) {
+          for (const onDescendant of ['skipped', null]) {
+            const r = await run(log, [DESC1], [...notes], onDescendant);
+            expect(r.ok, JSON.stringify(r)).toBe(false);
+            expect(!r.ok && r.reason).toContain(
+              `${BUILD}, which the infrastructure ended on the merge commit, did not run to success`,
+            );
+          }
+        }
       });
 
       it('a real failing test is never stood in for, even beside a lost runner', async () => {

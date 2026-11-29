@@ -1617,6 +1617,25 @@ const INFRA_ANNOTATIONS: ReadonlyArray<readonly [InfraFailureCause, RegExp]> = [
   ['runner-shutdown', /^The runner has received a shutdown signal\b/],
 ];
 
+/** The {@link UntestedFailureCause}s the CI infrastructure produced (T14693). */
+const INFRA_CAUSES: ReadonlySet<UntestedFailureCause> = new Set<UntestedFailureCause>([
+  'runner-lost',
+  'job-timeout',
+  'runner-shutdown',
+]);
+
+/**
+ * The names of the jobs the CI infrastructure ended (T14693): a stand-in must
+ * have run each of them to success itself.
+ *
+ * @param untested - The merge commit's untested job failures.
+ * @returns Their job names, deduplicated.
+ * @task T14693
+ */
+export function infraClearedJobs(untested: readonly UntestedJobFailure[] | undefined): string[] {
+  return [...new Set((untested ?? []).filter((j) => INFRA_CAUSES.has(j.cause)).map((j) => j.name))];
+}
+
 /** The cancellation GitHub annotates beside an infrastructure stop (T14693). */
 const GITHUB_CANCEL_ANNOTATION = /^The operation was canceled\.\s*$/;
 
@@ -2268,7 +2287,15 @@ export async function findGreenDescendant(
         `${failedJob.name}: ${failedJob.conclusion} on later ${input.ref} commit ${sha.slice(0, 12)}`,
       );
     }
-    const verdict = judgeStandIn(fetched.checks, sha, supersededNames, pins, input.jobs, input.ref);
+    const verdict = judgeStandIn(
+      fetched.checks,
+      sha,
+      supersededNames,
+      pins,
+      input.jobs,
+      input.ref,
+      infraClearedJobs(untested),
+    );
     if ('undecided' in verdict) {
       lastUndecided ??= `${sha.slice(0, 12)}: ${verdict.undecided}`;
       continue;
@@ -2329,6 +2356,7 @@ function judgeStandIn(
   pins: Record<string, RequiredCheckPinSpec>,
   jobs: FindGreenDescendantInput['jobs'],
   ref: string,
+  rerun: readonly string[] = [],
 ): { ok: true } | { ok: false; reason: string } | Undecided {
   for (const name of names) {
     const pinned = checks.filter((c) => c.name === name && pinMatches(c, pins[name]));
@@ -2368,6 +2396,29 @@ function judgeStandIn(
     if (decisive) return { ok: false, reason: `${decisive} (later ${ref} commit)` };
     notRun.push(...onSha.reasons);
   }
+  // T14693: a job the infrastructure ended on the merge commit decided
+  // nothing, so the stand-in must have run that same job to success itself; a
+  // filter-skipped job there never re-ran what may have hung on the PR.
+  const scope = pinnedScope(names, pins);
+  for (const name of rerun) {
+    const runs = latestRuns(checks, sha, scope).filter(
+      (c) => c.name === name && c.source !== 'workflow-run' && (c.event ?? 'push') === 'push',
+    );
+    if (runs.some((c) => c.status !== 'completed')) {
+      return {
+        ok: false,
+        reason: `${name}: pending on later ${ref} commit ${sha.slice(0, 12)} — wait for ${sha.slice(0, 12)} to finish, then verify again`,
+      };
+    }
+    if (runs.length === 0 || !runs.every((c) => c.conclusion === 'success')) {
+      const seen = runs.find((c) => c.conclusion !== 'success')?.conclusion ?? 'no push run';
+      return {
+        undecided: `${name}, which the infrastructure ended on the merge commit, did not run to success (${seen} on ${sha.slice(0, 12)})`,
+        filterSkipped: false,
+        neverRan: false,
+      };
+    }
+  }
   if (notRun.length === 0) return { ok: true };
   return {
     undecided: `its required checks are green but the gates' jobs did not run (${notRun.join('; ')})`,
@@ -2404,6 +2455,8 @@ export interface FindGreenCurrentHeadInput {
   pins: Record<string, RequiredCheckPinSpec>;
   /** Job globs the gates need, as for {@link findGreenDescendant} (T13846). */
   jobs?: FindGreenDescendantInput['jobs'];
+  /** Jobs the infrastructure ended on the merge commit; each must succeed on the stand-in (T14693). */
+  rerunJobs?: readonly string[];
   /** Default-branch ref (`origin/main`). */
   ref: string;
   /** Repository work tree. */
@@ -2514,7 +2567,15 @@ export async function findGreenCurrentHead(
     }
     const fetched = await input.fetchChecks(sha, cwd);
     if (!fetched.ok) return { ok: false, reason: fetched.reason };
-    const verdict = judgeStandIn(fetched.checks, sha, input.required, input.pins, input.jobs, ref);
+    const verdict = judgeStandIn(
+      fetched.checks,
+      sha,
+      input.required,
+      input.pins,
+      input.jobs,
+      ref,
+      input.rerunJobs,
+    );
     if (!('undecided' in verdict)) {
       if (!verdict.ok) return verdict;
       return { ok: true, sha, checks: fetched.checks, range: `${merge}..${sha}`, head };
@@ -2977,7 +3038,8 @@ export async function defaultFetchJobAnnotations(
 ): Promise<string[] | null> {
   if (!isGitWorkTree(cwd) || !isGhCliAvailable()) return null;
   const rows = ghApi(`repos/{owner}/{repo}/check-runs/${jobId}/annotations?per_page=100`, cwd);
-  if (!Array.isArray(rows)) return null;
+  // A full page may hide more annotations; fail closed rather than miss one.
+  if (!Array.isArray(rows) || rows.length >= 100) return null;
   const messages: string[] = [];
   for (const row of rows as Array<Record<string, unknown>>) {
     if (row.annotation_level !== 'failure') continue;
@@ -3728,6 +3790,7 @@ export async function resolveCiEvidenceAtom(
       const found = await findGreenCurrentHead({
         ...(jobSpecs.length > 0 ? { jobs: jobSpecs } : {}),
         required: pushRequired,
+        ...(cleared?.untested ? { rerunJobs: infraClearedJobs(cleared.untested) } : {}),
         mergeCommitSha: pr.mergeCommitSha,
         pins,
         ref: onDefault.ref,
