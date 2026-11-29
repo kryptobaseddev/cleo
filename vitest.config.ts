@@ -1,3 +1,4 @@
+// TEMP (T14687): this line only makes PR CI run the full unit matrix; it is reverted before merge.
 import { fileURLToPath } from 'node:url';
 import { svelte, vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig } from 'vitest/config';
