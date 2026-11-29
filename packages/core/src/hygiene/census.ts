@@ -515,7 +515,10 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
   const reportLookups = new Map<string, Promise<(worktreePath: string) => string[]>>();
   const ingestedReports = async (project: string, path: string): Promise<string[]> => {
     let lookup = reportLookups.get(project);
-    if (!lookup) reportLookups.set(project, (lookup = ingestedWorkerReports(project)));
+    if (!lookup) {
+      lookup = ingestedWorkerReports(project);
+      reportLookups.set(project, lookup);
+    }
     return (await lookup)(path);
   };
   const { loadTaskEvidence } = await import('../worktree/prune.js');
