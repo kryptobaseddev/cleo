@@ -242,7 +242,8 @@ export async function getHandoff(
   sessionId: string,
 ): Promise<HandoffData | null> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await accessor.loadSessions();
+  // T14681: read the one row, never the whole table.
+  const sessions = await accessor.loadSessions({ id: sessionId });
 
   // Find session
   const session = sessions.find((s) => s.id === sessionId);

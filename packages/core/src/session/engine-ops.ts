@@ -1676,7 +1676,8 @@ export async function sessionDebriefShow(
 ): Promise<EngineResult<DebriefData | { handoff: unknown; fallback: true } | null>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const sessions = await accessor.loadSessions();
+    // T14681: read the one row, never the whole table.
+    const sessions = await accessor.loadSessions({ id: sessionId });
     const session = sessions.find((s: Session) => s.id === sessionId);
 
     if (!session) {
@@ -1738,10 +1739,20 @@ export async function sessionChainShow(
 > {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const sessions = await accessor.loadSessions();
-    const sessionMap = new Map(sessions.map((s: Session) => [s.id, s]));
+    // T14681: read each chain link by id (cached), never the whole table.
+    const sessionMap = new Map<string, Session | undefined>();
+    const getSession = async (id: string): Promise<Session | undefined> => {
+      if (!sessionMap.has(id)) {
+        const rows = await accessor.loadSessions({ id });
+        sessionMap.set(
+          id,
+          rows.find((s: Session) => s.id === id),
+        );
+      }
+      return sessionMap.get(id);
+    };
 
-    const target = sessionMap.get(sessionId);
+    const target = await getSession(sessionId);
     if (!target) {
       return engineError('E_NOT_FOUND', `Session '${sessionId}' not found`);
     }
@@ -1753,7 +1764,7 @@ export async function sessionChainShow(
     while (current && !visited.has(current)) {
       chain.unshift(current);
       visited.add(current);
-      const s = sessionMap.get(current);
+      const s = await getSession(current);
       current = s?.previousSessionId ?? undefined;
     }
 
@@ -1762,7 +1773,7 @@ export async function sessionChainShow(
     while (current && !visited.has(current)) {
       chain.push(current);
       visited.add(current);
-      const s = sessionMap.get(current);
+      const s = await getSession(current);
       current = s?.nextSessionId ?? undefined;
     }
 
