@@ -631,9 +631,10 @@ The shared task-lock probe remains strict for legacy callers.
 Ignored build output needs `--include-build-output` on a
 merged branch; nothing is force-archived. CLEO's own pnpm provisioning (the
 worktree's `.pnpm-store/` and an unchanged store-dir `.npmrc`) never blocks the
-proof (T14552), and on a merged branch neither does a spawned worker's
-`temp/` when it holds only `cleo-worker-report.txt`, already delivered through
-Orca `worker_done`; anything else in `temp/` stays strict (T14688). The spawn pre-check composes the atomicity verdict only, and the
+proof (T14552), and where build output is exempt neither does a spawned
+worker's `temp/` holding only `cleo-worker-report.txt` whose sha256 matches a
+report CLEO ingested; a rejected or unread report, or anything else in `temp/`,
+keeps the worktree (T14688). The spawn pre-check composes the atomicity verdict only, and the
 tier-1/2 prompt's dashboard line counts finished worktrees as unproven instead
 of running the proof per worktree; `cleo orchestrate dashboard` still proves. Legacy `cleo orchestrate prune` does
 not provide these retention or machine-wide controls.

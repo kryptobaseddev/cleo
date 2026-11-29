@@ -155,6 +155,38 @@ export function worktreeProcessUse(worktreePath: string): string | null {
 }
 
 /**
+ * The canonical worker reports CLEO ingested, by checkout (T14688): for a
+ * worktree path, the `reportDigest` of every worker record whose worktree it
+ * is and which stored a report. Core stores a report only once it is valid,
+ * complete and manifest-backed, so a rejected, partial or never-read report
+ * has no digest here and its `temp/` copy keeps the worktree. Read once per
+ * run. Fail-closed: a foreign project or an unreadable store yields none.
+ *
+ * @param projectRoot - Owning project.
+ * @returns A lookup for {@link DisposeWorktreeOptions.ingestedReportDigests}.
+ * @task T14688
+ */
+export async function ingestedWorkerReports(
+  projectRoot: string,
+): Promise<(worktreePath: string) => string[]> {
+  const none = (): string[] => [];
+  try {
+    const { isOwnProjectStore } = await import('./own-project.js');
+    if (!isOwnProjectStore(projectRoot)) return none;
+    const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
+    const byPath = new Map<string, string[]>();
+    for (const worker of await listWorkerRecords(projectRoot)) {
+      if (!worker.report) continue;
+      const key = canonical(worker.worktree);
+      byPath.set(key, [...(byPath.get(key) ?? []), worker.report.reportDigest]);
+    }
+    return (worktreePath) => byPath.get(canonical(worktreePath)) ?? [];
+  } catch {
+    return none;
+  }
+}
+
+/**
  * The reaper's separate proof of inactivity. Task locks identify a spawner,
  * so they are never worker liveness evidence. Open worker records, live
  * session leases, or any unreadable source keep the checkout.

@@ -10,6 +10,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   linkSync,
@@ -748,13 +749,21 @@ describe('detached worktrees and declared build output (T14627)', () => {
     expect(existsSync(wt)).toBe(false);
   });
 
-  it("the worker's scratch report in temp/ alone does not block disposal (T14688)", () => {
+  it('an ingested worker report alone in temp/ does not block disposal (T14688)', () => {
     declare(['napi']);
     const wt = detached('release-30');
+    const report = 'Implementation complete.\n';
+    const digest = createHash('sha256').update(report).digest('hex');
     mkdirSync(join(wt, 'temp'));
-    writeFileSync(join(wt, 'temp', 'cleo-worker-report.txt'), 'Implementation complete.\n');
-    const opts = { worktreePath: wt, taskId: null, reason: 'test', exemptRegenerable: true };
-    // Unmerged (no exemption): the report still keeps it.
+    writeFileSync(join(wt, 'temp', 'cleo-worker-report.txt'), report);
+    const opts = {
+      worktreePath: wt,
+      taskId: null,
+      reason: 'test',
+      exemptRegenerable: true,
+      ingestedReportDigests: [digest],
+    };
+    // Without exemptRegenerable the report keeps it, ingested or not.
     expect(
       disposeWorktree({ ...opts, exemptRegenerable: false, dryRun: true }).keptReason,
     ).toContain('ignored content not in the main checkout');
@@ -772,6 +781,26 @@ describe('detached worktrees and declared build output (T14627)', () => {
     rmSync(join(wt, '.env'));
     expect(disposeWorktree(opts)).toMatchObject({ removed: true });
     expect(existsSync(wt)).toBe(false);
+  });
+
+  it.each([
+    ['un-ingested (CLEO holds no report)', [] as string[]],
+    ['rejected or partial (CLEO holds another report)', ['0'.repeat(64)]],
+  ])('a %s worker report keeps the worktree (T14688)', (_case, ingested) => {
+    declare(['napi']);
+    const wt = detached('release-31');
+    mkdirSync(join(wt, 'temp'));
+    writeFileSync(join(wt, 'temp', 'cleo-worker-report.txt'), 'Implementation blocked.\n');
+    const r = disposeWorktree({
+      worktreePath: wt,
+      taskId: null,
+      reason: 'test',
+      exemptRegenerable: true,
+      ingestedReportDigests: ingested,
+    });
+    expect(r.removed).toBe(false);
+    expect(r.keptReason).toBe('not proven preserved: worker report not ingested by CLEO: temp');
+    expect(existsSync(join(wt, 'temp', 'cleo-worker-report.txt'))).toBe(true);
   });
 
   it('destroy --path disposes a detached worktree by its exact path', async () => {

@@ -699,6 +699,13 @@ export interface DisposeWorktreeOptions {
    */
   exemptRegenerable?: boolean;
   /**
+   * sha256 digests of the canonical worker reports CLEO stored on worker
+   * records for this checkout (T14688). With {@link exemptRegenerable}, a
+   * `temp/` holding only `cleo-worker-report.txt` counts as redundant when
+   * the file's digest is one of them; otherwise it keeps the worktree.
+   */
+  ingestedReportDigests?: readonly string[];
+  /**
    * Archive unpreserved work, then remove (`destroy --force` only). The
    * dependents and evidence guard still keeps the worktree.
    */

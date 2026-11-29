@@ -49,7 +49,7 @@ import {
 } from '@cleocode/worktree';
 import { discoveryEnv } from '../git/work-tree.js';
 import { appendWorktreeAuditEntry, resolveWorktreeAuditActor } from './audit.js';
-import { worktreeInUseProbe } from './in-use-probe.js';
+import { ingestedWorkerReports, worktreeInUseProbe } from './in-use-probe.js';
 import { enumerateWorktrees } from './list.js';
 import { loadTaskEvidence } from './prune.js';
 
@@ -287,6 +287,8 @@ export async function cleanupMergedWork(
     registered = [];
   }
   const removedPaths = new Set<string>();
+  // T14688: a worker's temp/ report counts as redundant only once CLEO holds it.
+  const reports = await ingestedWorkerReports(root);
   for (const wt of registered) {
     const taskId = basename(wt.path);
     if (dirname(wt.path) !== worktreeRoot || !/^T\d+$/.test(taskId)) continue;
@@ -320,6 +322,7 @@ export async function cleanupMergedWork(
         evidence,
         // A merged, clean worktree may drop rebuildable output.
         exemptRegenerable: true,
+        ingestedReportDigests: reports(wt.path),
         inUse: worktreeInUseProbe(readWorktreeTaskLock, root, taskId),
         dryRun,
         probe,

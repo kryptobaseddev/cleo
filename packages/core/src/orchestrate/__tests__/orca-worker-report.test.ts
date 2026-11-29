@@ -50,6 +50,7 @@ import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/t
 import { tasksAgentInstances } from '../../store/schema/cleo-project/runtime.js';
 import { getDb } from '../../store/sqlite.js';
 import { setClaimClock } from '../../store/task-claim.js';
+import { ingestedWorkerReports } from '../../worktree/in-use-probe.js';
 import { createAgentMbxClient } from '../agentmbx.js';
 import {
   ingestOrcaWorkerReport,
@@ -205,6 +206,26 @@ describe('Orca canonical worker report ingress', () => {
     expect(await reconcileWorkerExits(env.tempDir, () => false)).toEqual([]);
     expect(stop).not.toHaveBeenCalledWith('SubagentStop', expect.anything());
     await expectCustody();
+  });
+
+  it('names only an ingested report digest for worktree disposal (T14688)', async () => {
+    vi.stubEnv('CLEO_ROOT', env.tempDir);
+    const digest = createHash('sha256').update(REPORT).digest('hex');
+    // Un-ingested: the worker record exists but CLEO read no report.
+    expect((await ingestedWorkerReports(env.tempDir))(launch.worktreePath)).toEqual([]);
+    // Rejected (blocked): nothing is stored, so its temp/ copy keeps the worktree.
+    writeFileSync(
+      join(launch.worktreePath, 'worker-report.txt'),
+      REPORT.replace('complete.', 'blocked.').replace('blocker: none', 'blocker: tests failed'),
+    );
+    await expect(ingest()).rejects.toMatchObject({ code: 'E_ORCA_REPORT_OUTCOME' });
+    expect((await ingestedWorkerReports(env.tempDir))(launch.worktreePath)).toEqual([]);
+    // Ingested: the stored digest is named for this checkout only.
+    writeFileSync(join(launch.worktreePath, 'worker-report.txt'), REPORT);
+    await ingest();
+    const lookup = await ingestedWorkerReports(env.tempDir);
+    expect(lookup(launch.worktreePath)).toEqual([digest]);
+    expect(lookup(join(launch.worktreePath, '..', 'T002'))).toEqual([]);
   });
 
   it.each([

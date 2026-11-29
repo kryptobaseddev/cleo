@@ -32,6 +32,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -170,32 +171,47 @@ export function isRegenerable(rel: string, declared: readonly string[] = []): bo
 const WORKER_SCRATCH_DIR = 'temp';
 /** The one file CLEO's spawn prompt tells an Orca worker to write there. */
 const WORKER_REPORT_FILE = 'cleo-worker-report.txt';
+/** A worker report larger than this is never read to prove it ingested (1 MiB). */
+const MAX_WORKER_REPORT_BYTES = 1024 * 1024;
 
 /**
  * Whether an ignored path is only the spawned worker's scratch report
- * (T14688): `temp/` holding nothing but a regular `cleo-worker-report.txt`,
- * or that file itself. The worker hands the report to its lead through Orca's
- * `worker_done --report-path`, so a finished worktree's copy is redundant.
- * Anything else in `temp/` (another file, a subdirectory, a symlink) keeps
- * the whole entry strict. Fail-closed: a read error is not scratch.
+ * (T14688), and whether CLEO holds it: `temp/` holding nothing but a regular
+ * `cleo-worker-report.txt`, or that file itself. `ingested` when its sha256
+ * is the digest of a report CLEO stored on a worker record for this checkout
+ * (core stores only a valid, complete, manifest-backed report), so the copy
+ * on disk is redundant; `not-ingested` when it is only the report but CLEO
+ * holds no such copy (rejected, partial, blocked or never read), so the file
+ * is the only one; `null` for anything else (another file, a subdirectory, a
+ * symlink, a read error), which stays strict.
  *
  * @param checkout - Checkout root.
  * @param rel - Ignored path relative to the checkout root.
- * @returns Whether the path is only the worker report.
+ * @param ingested - sha256 digests of the reports CLEO stored for this checkout.
+ * @returns How the path relates to an ingested worker report.
  * @task T14688
  */
-export function isWorkerScratch(checkout: string, rel: string): boolean {
+export function workerScratchReport(
+  checkout: string,
+  rel: string,
+  ingested: readonly string[],
+): 'ingested' | 'not-ingested' | null {
   const report = `${WORKER_SCRATCH_DIR}/${WORKER_REPORT_FILE}`;
-  if (rel !== WORKER_SCRATCH_DIR && rel !== report) return false;
+  if (rel !== WORKER_SCRATCH_DIR && rel !== report) return null;
   try {
     if (rel === WORKER_SCRATCH_DIR) {
       const dir = lstatSync(join(checkout, rel));
       const names = readdirSync(join(checkout, rel));
-      if (!dir.isDirectory() || names.length !== 1 || names[0] !== WORKER_REPORT_FILE) return false;
+      if (!dir.isDirectory() || names.length !== 1 || names[0] !== WORKER_REPORT_FILE) return null;
     }
-    return lstatSync(join(checkout, report)).isFile();
+    const file = lstatSync(join(checkout, report));
+    if (!file.isFile() || file.size > MAX_WORKER_REPORT_BYTES) return null;
+    const digest = createHash('sha256')
+      .update(readFileSync(join(checkout, report)))
+      .digest('hex');
+    return ingested.includes(digest) ? 'ingested' : 'not-ingested';
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -314,13 +330,15 @@ export interface UnprovenContentOptions {
   /** Ignored `node_modules` counts as redundant (worktrees, not repository copies). */
   exemptNodeModules?: boolean;
   /**
-   * Ignored build output ({@link isRegenerable}) and the worker's delivered
-   * scratch report ({@link isWorkerScratch}) count as redundant. Only for a
+   * Ignored build output ({@link isRegenerable}) and a worker scratch report
+   * CLEO ingested ({@link workerScratchReport}) count as redundant. Only for a
    * checkout whose commits are preserved: its source rebuilds the output.
    */
   exemptRegenerable?: boolean;
   /** The project's declared build-output globs ({@link declaredOutputPaths}). */
   outputPaths?: readonly string[];
+  /** sha256 digests of the worker reports CLEO ingested for this checkout (T14688). */
+  ingestedReports?: readonly string[];
 }
 
 /** One `git status --porcelain -z --ignored=matching -uall` entry. */
@@ -387,9 +405,14 @@ export function unprovenContent(
     }
     if (code !== '!!') return 'uncommitted or untracked changes';
     if (opts.exemptRegenerable === true && isRegenerable(rel, opts.outputPaths)) continue;
-    // The worker's delivered scratch report, nothing else in temp/ (T14688).
-    if (opts.exemptRegenerable === true && isWorkerScratch(path, rel)) continue;
+    // The worker's scratch report, nothing else in temp/, once CLEO holds it (T14688).
+    const scratch =
+      opts.exemptRegenerable === true
+        ? workerScratchReport(path, rel, opts.ingestedReports ?? [])
+        : null;
+    if (scratch === 'ingested') continue;
     if (!sameTree(join(path, rel), join(projectRoot, rel), budget)) {
+      if (scratch === 'not-ingested') return `worker report not ingested by CLEO: ${rel}`;
       return `ignored content not in the main checkout: ${rel}`;
     }
   }
@@ -724,6 +747,7 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
     unprovenContent(worktreePath, projectRoot, {
       exemptRegenerable: opts.exemptRegenerable,
       outputPaths: declared.globs,
+      ...(opts.ingestedReportDigests ? { ingestedReports: opts.ingestedReportDigests } : {}),
     }) ?? unpreservedCommits(worktreePath, opts.defaultBranch);
   if (unpreserved !== null && opts.force !== true) {
     // T14627: name any declaration that was refused, so its owner can fix it.
