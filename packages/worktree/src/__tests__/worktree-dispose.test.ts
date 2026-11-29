@@ -706,7 +706,7 @@ describe('detached worktrees and declared build output (T14627)', () => {
   const idle = (): null => null;
   /** Commit and push an ignore file, then add a detached worktree at main's pushed commit. */
   function detached(name: string): string {
-    writeFileSync(join(repo, '.gitignore'), 'node_modules\n.env\ndist\nnapi/\nsecret/\n');
+    writeFileSync(join(repo, '.gitignore'), 'node_modules\n.env\ndist\nnapi/\nsecret/\ntemp/\n');
     git(repo, 'commit', '-qam', 'ignore build output');
     git(repo, 'push', '-q', 'origin', 'main');
     const path = join(wtRoot, name);
@@ -744,6 +744,32 @@ describe('detached worktrees and declared build output (T14627)', () => {
       disposeWorktree({ ...opts, exemptRegenerable: false, dryRun: true }).keptReason,
     ).toContain('ignored content not in the main checkout');
     rmSync(join(wt, 'secret'), { recursive: true });
+    expect(disposeWorktree(opts)).toMatchObject({ removed: true });
+    expect(existsSync(wt)).toBe(false);
+  });
+
+  it("the worker's scratch report in temp/ alone does not block disposal (T14688)", () => {
+    declare(['napi']);
+    const wt = detached('release-30');
+    mkdirSync(join(wt, 'temp'));
+    writeFileSync(join(wt, 'temp', 'cleo-worker-report.txt'), 'Implementation complete.\n');
+    const opts = { worktreePath: wt, taskId: null, reason: 'test', exemptRegenerable: true };
+    // Unmerged (no exemption): the report still keeps it.
+    expect(
+      disposeWorktree({ ...opts, exemptRegenerable: false, dryRun: true }).keptReason,
+    ).toContain('ignored content not in the main checkout');
+    // Anything else in temp/ keeps the whole directory strict.
+    writeFileSync(join(wt, 'temp', 'notes.md'), 'only here\n');
+    expect(disposeWorktree({ ...opts, dryRun: true }).keptReason).toBe(
+      'not proven preserved: ignored content not in the main checkout: temp',
+    );
+    rmSync(join(wt, 'temp', 'notes.md'));
+    // The report beside another ignored non-build file (.env) still keeps it.
+    writeFileSync(join(wt, '.env'), 'SECRET=only-here\n');
+    expect(disposeWorktree({ ...opts, dryRun: true }).keptReason).toBe(
+      'not proven preserved: ignored content not in the main checkout: .env',
+    );
+    rmSync(join(wt, '.env'));
     expect(disposeWorktree(opts)).toMatchObject({ removed: true });
     expect(existsSync(wt)).toBe(false);
   });

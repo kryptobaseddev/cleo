@@ -166,6 +166,39 @@ export function isRegenerable(rel: string, declared: readonly string[] = []): bo
   return false;
 }
 
+/** The scratch directory a spawned Orca worker writes its report into (spawn-prompt.ts). */
+const WORKER_SCRATCH_DIR = 'temp';
+/** The one file CLEO's spawn prompt tells an Orca worker to write there. */
+const WORKER_REPORT_FILE = 'cleo-worker-report.txt';
+
+/**
+ * Whether an ignored path is only the spawned worker's scratch report
+ * (T14688): `temp/` holding nothing but a regular `cleo-worker-report.txt`,
+ * or that file itself. The worker hands the report to its lead through Orca's
+ * `worker_done --report-path`, so a finished worktree's copy is redundant.
+ * Anything else in `temp/` (another file, a subdirectory, a symlink) keeps
+ * the whole entry strict. Fail-closed: a read error is not scratch.
+ *
+ * @param checkout - Checkout root.
+ * @param rel - Ignored path relative to the checkout root.
+ * @returns Whether the path is only the worker report.
+ * @task T14688
+ */
+export function isWorkerScratch(checkout: string, rel: string): boolean {
+  const report = `${WORKER_SCRATCH_DIR}/${WORKER_REPORT_FILE}`;
+  if (rel !== WORKER_SCRATCH_DIR && rel !== report) return false;
+  try {
+    if (rel === WORKER_SCRATCH_DIR) {
+      const dir = lstatSync(join(checkout, rel));
+      const names = readdirSync(join(checkout, rel));
+      if (!dir.isDirectory() || names.length !== 1 || names[0] !== WORKER_REPORT_FILE) return false;
+    }
+    return lstatSync(join(checkout, report)).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** Characters a declared build-output glob may use: names, `-`, `_`, `.`, `/`, `*` and `?`. */
 const OUTPUT_PATH_CHARS = /^[A-Za-z0-9_\-.*?/]+$/;
 
@@ -281,8 +314,9 @@ export interface UnprovenContentOptions {
   /** Ignored `node_modules` counts as redundant (worktrees, not repository copies). */
   exemptNodeModules?: boolean;
   /**
-   * Ignored build output ({@link isRegenerable}) counts as redundant. Only for
-   * a checkout whose commits are preserved: its source rebuilds the output.
+   * Ignored build output ({@link isRegenerable}) and the worker's delivered
+   * scratch report ({@link isWorkerScratch}) count as redundant. Only for a
+   * checkout whose commits are preserved: its source rebuilds the output.
    */
   exemptRegenerable?: boolean;
   /** The project's declared build-output globs ({@link declaredOutputPaths}). */
@@ -353,6 +387,8 @@ export function unprovenContent(
     }
     if (code !== '!!') return 'uncommitted or untracked changes';
     if (opts.exemptRegenerable === true && isRegenerable(rel, opts.outputPaths)) continue;
+    // The worker's delivered scratch report, nothing else in temp/ (T14688).
+    if (opts.exemptRegenerable === true && isWorkerScratch(path, rel)) continue;
     if (!sameTree(join(path, rel), join(projectRoot, rel), budget)) {
       return `ignored content not in the main checkout: ${rel}`;
     }
