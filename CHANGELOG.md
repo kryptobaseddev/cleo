@@ -1,5 +1,11 @@
 # Changelog
 
+## [2026.11.23] (2026-11-29)
+
+### Added
+
+- New cleo worktree preserve-reports stores stray temp/cleo-worker-report.txt files on their tasks so prune can dispose of report-only worktrees _(provenance: [T14694](https://github.com/kryptobaseddev/cleo/search?q=T14694&type=commits))_
+
 ## [2026.11.22] (2026-11-29)
 
 ### Fixed
