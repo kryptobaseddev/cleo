@@ -1,0 +1,72 @@
+/**
+ * CLI command: cleo maintain — one bounded, locked BRAIN maintenance pass
+ * across every NEXUS-registered project (D11255 steward, T14749).
+ *
+ * Thin dispatch: the pass, its store locks, attempt rows and budget live in
+ * `@cleocode/core/memory/maintain`.
+ *
+ * @task T14749
+ * @epic T14723
+ */
+
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { defineCommand } from '../lib/define-cli-command.js';
+import { cliError, cliOutput } from '../renderers/index.js';
+
+/** Parse a positive integer flag; undefined when absent, NaN when invalid. */
+function positiveInt(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : Number.NaN;
+}
+
+/** cleo maintain — run one maintenance pass. */
+export const maintainCommand = defineCommand({
+  meta: {
+    name: 'maintain',
+    description:
+      'Run one bounded BRAIN maintenance pass across every registered project: per store, take the maintain lock (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
+  },
+  args: {
+    'max-seconds': {
+      type: 'string',
+      description: 'Time budget of the pass in seconds (default 300); no new store starts after it',
+    },
+    'max-projects': {
+      type: 'string',
+      description: 'Most stores visited by the pass (default 25)',
+    },
+    'max-rss-mb': {
+      type: 'string',
+      description: 'Memory ceiling in MB (default 1024); no new store starts once RSS reaches it',
+    },
+  },
+  async run({ args }) {
+    const seconds = positiveInt(args['max-seconds']);
+    const maxProjects = positiveInt(args['max-projects']);
+    const rssMb = positiveInt(args['max-rss-mb']);
+    if ([seconds, maxProjects, rssMb].some((v) => Number.isNaN(v))) {
+      cliError(
+        'maintain: --max-seconds, --max-projects and --max-rss-mb take positive integers',
+        ExitCode.INVALID_INPUT,
+        { name: 'E_VALIDATION', fix: 'cleo maintain --max-seconds 300 --max-projects 25' },
+      );
+      process.exit(ExitCode.INVALID_INPUT);
+    }
+    try {
+      const { runMaintain } = await import('@cleocode/core/memory/maintain');
+      const result = await runMaintain({
+        budget: {
+          ...(seconds !== undefined && { maxDurationMs: seconds * 1000 }),
+          ...(maxProjects !== undefined && { maxProjects }),
+          ...(rssMb !== undefined && { maxRssBytes: rssMb * 1024 * 1024 }),
+        },
+      });
+      cliOutput(result, { command: 'maintain', operation: 'maintain.run' });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      cliError(`maintain failed: ${message}`, ExitCode.GENERAL_ERROR, { name: 'E_INTERNAL' });
+      process.exit(ExitCode.GENERAL_ERROR);
+    }
+  },
+});
