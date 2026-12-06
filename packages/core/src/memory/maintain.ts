@@ -16,6 +16,10 @@
  * 3. marks attempts left `running` by a killed run, whose lease outlived its
  *    TTL, failed with {@link MAINTAIN_FAIL_STALE}, then proceeds.
  *
+ * A visit that fails before it can write an attempt row (the store cannot be
+ * opened) records the failure in {@link MAINTAIN_FAILURE_RECORD}, so the
+ * watchdog (`maintain-health.ts`) still shows it (T14751).
+ *
  * The pass runs projects in bounded batches of one store each, oldest
  * success first (a store a killed or budget-stopped pass never finished runs
  * first next time). The time and memory budget is checked between
@@ -172,6 +176,24 @@ export interface MaintainVisitContext {
 /** Marker file touched when a store's maintain attempt finishes in full (ordering hint only). */
 const LAST_SUCCESS_MARKER = 'maintain-last-success';
 
+/**
+ * File in the project's `.cleo` directory holding the last failure of a visit
+ * that wrote no attempt row (`{ at, code, message }`); read by the watchdog.
+ */
+export const MAINTAIN_FAILURE_RECORD = 'maintain-last-failure.json';
+
+/** Record a failure that left no attempt row; best-effort, the report still carries it. */
+function recordNoRowFailure(cleoDir: string, report: MaintainProjectReport): void {
+  try {
+    writeFileSync(
+      join(cleoDir, MAINTAIN_FAILURE_RECORD),
+      `${JSON.stringify({ at: new Date().toISOString(), code: report.code, message: report.message ?? '' })}\n`,
+    );
+  } catch {
+    // The returned report names the failure; the record is for the watchdog only.
+  }
+}
+
 /** The local (non-remote) NEXUS-registered projects. */
 async function registeredTargets(): Promise<MaintainTarget[]> {
   const { nexusList } = await import('../nexus/registry.js');
@@ -317,10 +339,12 @@ export async function maintainProject(
         Date.now(),
       );
     } catch (err) {
-      return report('failed', {
+      const failed = report('failed', {
         code: MAINTAIN_FAIL_STORE,
         message: err instanceof Error ? err.message : String(err),
       });
+      recordNoRowFailure(cleoDir, failed);
+      return failed;
     }
 
     heartbeat = setInterval(() => {

@@ -561,6 +561,31 @@ export async function getSystemHealth(
     });
   }
 
+  // T14751: BRAIN maintenance overdue age, last attempt, last failure and the
+  // scheduler unit, with the fix command. Never-maintained stores are overdue.
+  if (existsSync(cleoDir)) {
+    try {
+      const { readProjectMaintainHealth, maintainHealthLine } = await import(
+        '../memory/maintain-health.js'
+      );
+      const maintenance = await readProjectMaintainHealth(projectRoot);
+      checks.push({
+        name: 'brain_maintenance',
+        status: maintenance.state === 'healthy' ? 'pass' : 'warn',
+        message:
+          maintainHealthLine(maintenance) ??
+          `BRAIN maintenance ran ${maintenance.lastSuccessAt}${maintenance.scheduler.installed === false ? `; scheduler unit not installed (${maintenance.scheduler.path})` : ''}`,
+        details: { ...maintenance },
+      });
+    } catch (error) {
+      checks.push({
+        name: 'brain_maintenance',
+        status: 'info',
+        message: `maintenance health unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+
   // T13787: the owner enrollment behind evidence.overrideCapPerSession —
   // fingerprint, when, which session and terminal — so the owner can spot an
   // enrollment an agent made, and any tampered or unanchored owner settings.

@@ -1,0 +1,220 @@
+/**
+ * Tests for maintain-health.ts — the steward watchdog (T14751).
+ *
+ * Real SQLite stores in temp project roots; attempt rows are written through
+ * the same DurableJobStore `cleo maintain` uses. The clock is moved with the
+ * `now` option.
+ *
+ *   MH-1: never maintained (no attempt row) is overdue, in the briefing and doctor (AC1–AC3)
+ *   MH-2: a recent complete attempt is healthy: no briefing line, doctor passes (AC1, AC2)
+ *   MH-3: an old complete attempt is overdue with its age and last attempt (AC1)
+ *   MH-4: a failed attempt newer than the last success is failing, with its named code (AC1)
+ *   MH-5: a visit that failed before writing a row is recorded and shown (no-row failure)
+ *   MH-6: the scheduler unit is checked at the launchd / systemd path
+ *
+ * @task T14751
+ */
+
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.setConfig({ testTimeout: 60_000 });
+
+const open = vi.hoisted(() => ({ fail: false }));
+vi.mock('../../store/sqlite.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../store/sqlite.js')>();
+  return {
+    ...actual,
+    getDb: vi.fn(async (...args: Parameters<typeof actual.getDb>) => {
+      if (open.fail) throw new Error('store locked by a test');
+      return actual.getDb(...args);
+    }),
+  };
+});
+
+const HOUR = 60 * 60 * 1000;
+const NOT_INSTALLED = {
+  installed: false,
+  path: '/home/u/.config/systemd/user/cleo-maintain.timer',
+};
+const INSTALLED = { installed: true, path: '/home/u/.config/systemd/user/cleo-maintain.timer' };
+const roots: string[] = [];
+let savedCleoDir: string | undefined;
+let savedCleoRoot: string | undefined;
+
+/** A temp project root with a `.cleo` directory. */
+async function makeProject(
+  label: string,
+): Promise<{ projectId: string; name: string; path: string }> {
+  const path = await mkdtemp(join(tmpdir(), `cleo-maintain-health-${label}-`));
+  roots.push(path);
+  await mkdir(join(path, '.cleo'), { recursive: true });
+  await writeFile(join(path, '.cleo', 'config.json'), '{}');
+  return { projectId: `project-${label}`, name: label, path };
+}
+
+/** Write one closed maintain attempt row, as `cleo maintain` does. */
+async function attempt(root: string, outcome: 'complete' | { error: string }): Promise<void> {
+  const { getDb } = await import('../../store/sqlite.js');
+  const { DurableJobStore } = await import('../../store/background-jobs.js');
+  const { MAINTAIN_OPERATION } = await import('../maintain.js');
+  const store = new DurableJobStore(await getDb(root), { projectId: 'p', actor: 'test' });
+  const id = crypto.randomUUID();
+  store.insert(id, MAINTAIN_OPERATION, Date.now());
+  if (outcome === 'complete') store.complete(id, {}, Date.now());
+  else store.fail(id, outcome.error, Date.now());
+  // Distinct start times, so "newest" is well defined.
+  await new Promise((resolve) => setTimeout(resolve, 5));
+}
+
+async function health(root: string, nowOffsetMs = 0, scheduler = INSTALLED) {
+  const { readProjectMaintainHealth } = await import('../maintain-health.js');
+  return readProjectMaintainHealth(root, { now: Date.now() + nowOffsetMs, scheduler });
+}
+
+beforeEach(() => {
+  savedCleoDir = process.env['CLEO_DIR'];
+  savedCleoRoot = process.env['CLEO_ROOT'];
+  delete process.env['CLEO_DIR'];
+  delete process.env['CLEO_ROOT'];
+  open.fail = false;
+  // The briefing and doctor read global stores too: keep them off the real home.
+  const home = join(tmpdir(), `cleo-maintain-health-home-${process.pid}`);
+  roots.push(home);
+  vi.stubEnv('CLEO_HOME', home);
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  const { closeAllDatabases } = await import('../../store/sqlite.js');
+  await closeAllDatabases();
+  if (savedCleoDir !== undefined) process.env['CLEO_DIR'] = savedCleoDir;
+  if (savedCleoRoot !== undefined) process.env['CLEO_ROOT'] = savedCleoRoot;
+  await Promise.all(roots.splice(0).map((r) => rm(r, { recursive: true, force: true })));
+});
+
+describe('steward watchdog (T14751)', () => {
+  it('MH-1: a store with no attempt row is overdue (never maintained), in briefing and doctor', async () => {
+    const { path } = await makeProject('never');
+    const { maintainHealthLine } = await import('../maintain-health.js');
+    const h = await health(path, 0, NOT_INSTALLED);
+
+    expect(h).toMatchObject({ state: 'overdue', overdue: true, ageMs: null, lastAttempt: null });
+    const line = maintainHealthLine(h);
+    expect(line).toContain('W_MAINTENANCE_OVERDUE: BRAIN maintenance has never run');
+    expect(line).toContain('no attempt recorded');
+    expect(line).toContain(`scheduler unit not installed (${NOT_INSTALLED.path})`);
+    expect(line).toContain('Fix: `cleo maintain`');
+
+    const { computeBriefing } = await import('../../sessions/briefing.js');
+    const briefing = await computeBriefing(path, { scope: 'global' });
+    expect(briefing.warnings?.join('\n')).toContain('W_MAINTENANCE_OVERDUE');
+
+    const { getSystemHealth } = await import('../../system/health.js');
+    const check = (await getSystemHealth(path)).checks.find((c) => c.name === 'brain_maintenance');
+    expect(check?.status).toBe('warn');
+    expect(check?.message).toContain('Fix: `cleo maintain`');
+  });
+
+  it('MH-2: a complete attempt within a day is healthy: no briefing line, doctor passes', async () => {
+    const { path } = await makeProject('healthy');
+    await attempt(path, 'complete');
+    const { maintainHealthLine } = await import('../maintain-health.js');
+    const h = await health(path, HOUR);
+
+    expect(h.state).toBe('healthy');
+    expect(h.lastAttempt?.status).toBe('complete');
+    expect(maintainHealthLine(h)).toBeNull();
+
+    const { computeBriefing } = await import('../../sessions/briefing.js');
+    const briefing = await computeBriefing(path, { scope: 'global' });
+    expect(briefing.warnings?.join('\n') ?? '').not.toContain('W_MAINTENANCE');
+
+    const { getSystemHealth } = await import('../../system/health.js');
+    const check = (await getSystemHealth(path)).checks.find((c) => c.name === 'brain_maintenance');
+    expect(check?.status).toBe('pass');
+  });
+
+  it('MH-3: a complete attempt older than a day is overdue with its age and last attempt', async () => {
+    const { path } = await makeProject('overdue');
+    await attempt(path, 'complete');
+    const { maintainHealthLine } = await import('../maintain-health.js');
+    const h = await health(path, 3 * 24 * HOUR + HOUR);
+
+    expect(h.state).toBe('overdue');
+    expect(h.lastFailure).toBeNull();
+    const line = maintainHealthLine(h);
+    expect(line).toMatch(
+      /^W_MAINTENANCE_OVERDUE: BRAIN maintenance overdue: last success 3d 1h ago/,
+    );
+    expect(line).toContain(`last attempt ${h.lastAttempt?.startedAt} complete`);
+  });
+
+  it('MH-4: a failed attempt after the last success is failing, with its named code', async () => {
+    const { path } = await makeProject('failed');
+    await attempt(path, 'complete');
+    await attempt(path, { error: 'E_MAINTAIN_CONSOLIDATION_FAILED: disk I/O error' });
+    const { maintainHealthLine } = await import('../maintain-health.js');
+    const h = await health(path, HOUR);
+
+    expect(h.state).toBe('failing');
+    expect(h.overdue).toBe(false);
+    expect(h.lastFailure).toMatchObject({
+      code: 'E_MAINTAIN_CONSOLIDATION_FAILED',
+      message: 'disk I/O error',
+    });
+    expect(h.lastFailure?.attemptId).toBe(h.lastAttempt?.id);
+    const line = maintainHealthLine(h);
+    expect(line).toMatch(/^W_MAINTENANCE_FAILING: BRAIN maintenance failing/);
+    expect(line).toContain('E_MAINTAIN_CONSOLIDATION_FAILED: disk I/O error');
+
+    // A later success clears it.
+    await attempt(path, 'complete');
+    expect((await health(path, HOUR)).state).toBe('healthy');
+  });
+
+  it('MH-5: a visit that failed before writing an attempt row is recorded and shown', async () => {
+    const target = await makeProject('norow');
+    open.fail = true;
+    const { maintainProject } = await import('../maintain.js');
+    const report = await maintainProject(target);
+    expect(report).toMatchObject({ status: 'failed', code: 'E_MAINTAIN_STORE_FAILED' });
+    expect(report.attemptId).toBeUndefined();
+    open.fail = false;
+
+    const { maintainHealthLine } = await import('../maintain-health.js');
+    const h = await health(target.path);
+    expect(h.state).toBe('failing');
+    expect(h.lastAttempt).toBeNull();
+    expect(h.lastFailure).toMatchObject({
+      code: 'E_MAINTAIN_STORE_FAILED',
+      message: 'store locked by a test',
+    });
+    expect(h.lastFailure?.attemptId).toBeUndefined();
+    expect(maintainHealthLine(h)).toContain('E_MAINTAIN_STORE_FAILED: store locked by a test');
+  });
+
+  it('MH-6: the scheduler unit is the launchd plist on macOS and the systemd timer elsewhere', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'cleo-maintain-home-'));
+    roots.push(home);
+    const { maintainSchedulerStatus } = await import('../maintain-health.js');
+
+    const mac = maintainSchedulerStatus({}, 'darwin', home);
+    expect(mac).toEqual({
+      installed: false,
+      path: join(home, 'Library', 'LaunchAgents', 'io.cleocode.maintain.plist'),
+    });
+    await mkdir(join(home, 'Library', 'LaunchAgents'), { recursive: true });
+    await writeFile(mac.path ?? '', '<plist/>');
+    expect(maintainSchedulerStatus({}, 'darwin', home).installed).toBe(true);
+
+    const xdg = join(home, 'xdg');
+    expect(maintainSchedulerStatus({ XDG_CONFIG_HOME: xdg }, 'linux', home)).toEqual({
+      installed: false,
+      path: join(xdg, 'systemd', 'user', 'cleo-maintain.timer'),
+    });
+    expect(maintainSchedulerStatus({}, 'win32', home)).toEqual({ installed: null, path: null });
+  });
+});
