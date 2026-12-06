@@ -13,9 +13,10 @@
  * @task T14640
  * @task T14648
  * @task T14653
+ * @task T13066
  */
 
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -327,5 +328,93 @@ describe.skipIf(!isSqliteVecAvailable())('sleep consolidation merge on a real st
 
     expect(result.mergeDuplicates.merged).toBe(0);
     expect(result.mergeDuplicates.error).toMatch(/brain_embeddings/);
+  });
+});
+
+// T13066: with two projects open (the daemon), the dream must read and write
+// the store of the project it runs for. The ambient store lookup is null then,
+// so a dream that drops its project at any step writes nothing.
+describe.skipIf(!isSqliteVecAvailable())('dream with two projects open (T13066)', () => {
+  it('MP-2: checkAndDream triggers on, and the dreamer writes its tree to, the dreamed project only', async () => {
+    // CLEO_DIR and the fork's CLEO_ROOT pin every project to one store; unset
+    // them so the two projects resolve to two stores.
+    const savedCleoDir = process.env['CLEO_DIR'];
+    const savedCleoRoot = process.env['CLEO_ROOT'];
+    delete process.env['CLEO_DIR'];
+    delete process.env['CLEO_ROOT'];
+    const projA = await mkdtemp(join(tmpdir(), 'cleo-dream-mp-a-'));
+    const projB = await mkdtemp(join(tmpdir(), 'cleo-dream-mp-b-'));
+    const { getBrainDb, getBrainNativeDb, closeBrainDb } = await import(
+      '../../store/memory-sqlite.js'
+    );
+    const { clearEmbeddingProvider } = await import('../brain-embedding.js');
+    const { _resetDreamState, checkAndDream } = await import('../dream-cycle.js');
+    try {
+      for (const dir of [projA, projB]) {
+        await mkdir(join(dir, '.cleo'), { recursive: true });
+        await writeFile(
+          join(dir, '.cleo', 'config.json'),
+          JSON.stringify({ brain: { dream: { auto: true } } }),
+        );
+        await getBrainDb(dir);
+      }
+      const dbA = getBrainNativeDb(projA);
+      const dbB = getBrainNativeDb(projB);
+      if (!dbA || !dbB) throw new Error('brain stores did not open');
+      // Both open: the ambient (project-less) lookup can no longer pick one.
+      expect(getBrainNativeDb()).toBeNull();
+
+      // Twelve distinct observations (no duplicate pair for the merge step),
+      // each with an embedding of the provider's model, so the dreamer
+      // scores them and builds a tree.
+      const { upsertEmbeddingRowsNative } = await import('../../store/memory-accessor.js');
+      const insert = dbA.prepare(
+        `INSERT INTO brain_observations (id, type, title, narrative, quality_score, memory_tier)
+         VALUES (?, 'discovery', ?, ?, 0.7, 'short')`,
+      );
+      const rows: Array<{ id: string; vector: Float32Array }> = [];
+      for (let i = 0; i < 12; i++) {
+        insert.run(`O-mp-${i}`, `Observation ${i}`, `Distinct content ${i}`);
+        rows.push({ id: `O-mp-${i}`, vector: unitVector(10 + i) });
+      }
+      upsertEmbeddingRowsNative(dbA, MODEL, rows);
+
+      _resetDreamState();
+      const quiet = await checkAndDream(projB, {
+        volumeThreshold: 10,
+        idleThresholdMinutes: 9999,
+        inline: true,
+      });
+      expect(quiet.triggered).toBe(false);
+      expect(quiet.newObservationCount).toBe(0);
+
+      _resetDreamState();
+      const busy = await checkAndDream(projA, {
+        volumeThreshold: 10,
+        idleThresholdMinutes: 9999,
+        inline: true,
+      });
+      expect(busy).toMatchObject({ triggered: true, tier: 'volume', newObservationCount: 12 });
+
+      const count = (db: DatabaseSync, sql: string): number =>
+        Number((db.prepare(sql).get() as { n: number }).n);
+      const TREES = 'SELECT COUNT(*) AS n FROM brain_memory_trees';
+      const ASSIGNED = 'SELECT COUNT(*) AS n FROM brain_observations WHERE tree_id IS NOT NULL';
+      const EVENTS = 'SELECT COUNT(*) AS n FROM brain_consolidation_events';
+      // The dreamer's output landed in projA's store and nowhere else.
+      expect(count(dbA, TREES)).toBeGreaterThan(0);
+      expect(count(dbA, ASSIGNED)).toBe(12);
+      expect(count(dbA, EVENTS)).toBeGreaterThanOrEqual(1);
+      expect(count(dbB, TREES)).toBe(0);
+      expect(count(dbB, EVENTS)).toBe(0);
+    } finally {
+      _resetDreamState();
+      closeBrainDb();
+      clearEmbeddingProvider();
+      if (savedCleoDir !== undefined) process.env['CLEO_DIR'] = savedCleoDir;
+      if (savedCleoRoot !== undefined) process.env['CLEO_ROOT'] = savedCleoRoot;
+      await rm(projA, { recursive: true, force: true });
+      await rm(projB, { recursive: true, force: true });
+    }
   });
 });

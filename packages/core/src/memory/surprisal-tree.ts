@@ -23,7 +23,6 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { getBrainNativeDb } from '../store/memory-sqlite.js';
 
 // ============================================================================
 // Constants
@@ -70,8 +69,12 @@ export interface BuildTreeOptions {
   maxDepth?: number;
   /** Min leaf size. Default {@link MIN_LEAF_SIZE}. */
   minLeafSize?: number;
-  /** Inject a DatabaseSync for testing. */
-  db?: DatabaseSync | null;
+  /**
+   * The project's brain store. Required: the caller resolves it for its own
+   * project; an ambient lookup is null (or another project's store) when more
+   * than one project is open, e.g. in the daemon (T13066). `null` degrades.
+   */
+  db: DatabaseSync | null;
 }
 
 /** Result of a tree build. */
@@ -293,16 +296,16 @@ function collectLeafAssignments(
  * are provided.
  *
  * @param observations - Set of observations with embeddings to cluster.
- * @param options      - Depth/leaf config, db injection for tests.
+ * @param options      - Depth/leaf config and the project's brain store.
  * @returns Build result with node/assignment counts.
  *
  * @task T1146
  */
 export function buildSurprisalTree(
   observations: ObservationForTree[],
-  options: BuildTreeOptions = {},
+  options: BuildTreeOptions,
 ): BuildTreeResult {
-  const { maxDepth = MAX_DEPTH, minLeafSize = MIN_LEAF_SIZE, db: injectedDb } = options;
+  const { maxDepth = MAX_DEPTH, minLeafSize = MIN_LEAF_SIZE, db: nativeDb } = options;
 
   const result: BuildTreeResult = {
     nodesWritten: 0,
@@ -317,7 +320,6 @@ export function buildSurprisalTree(
     return result;
   }
 
-  const nativeDb = injectedDb !== undefined ? injectedDb : getBrainNativeDb();
   if (!nativeDb) {
     console.warn('[surprisal-tree] No database available; skipping tree build.');
     return result;
