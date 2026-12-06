@@ -826,6 +826,21 @@ export interface AutoExtractMetrics {
   };
 }
 
+/** Options of {@link runConsolidation} (T14749). */
+export interface RunConsolidationOptions {
+  /**
+   * Run the steps that act on the global NEXUS store (Step 6c plasticity
+   * decay). Default true; a caller consolidating many stores in one pass sets
+   * false and runs them once itself.
+   */
+  includeGlobalSteps?: boolean;
+  /**
+   * Checked before each step: a non-null reason stops the run there, and the
+   * result's `stoppedBefore` names the step and the reason.
+   */
+  shouldStop?: () => string | null;
+}
+
 /** Extended result returned by runConsolidation. */
 export interface RunConsolidationResult {
   /** Entries merged by dedup pass. */
@@ -858,6 +873,8 @@ export interface RunConsolidationResult {
   edgesStrengthened: number;
   /** NEXUS nexus_relations edges strengthened by co-access (Step 6b, T998). */
   nexusEdgesStrengthened: number;
+  /** Set when `shouldStop` ended the run: the step not started and why (T14749). */
+  stoppedBefore?: { step: string; reason: string };
   /** NEXUS nexus_relations edges decayed by plasticity time-decay (Step 6c, T1072). */
   nexusEdgesDecayed?: number;
   /** Summary nodes generated. */
@@ -1020,6 +1037,8 @@ export interface RunConsolidationResult {
  *   If null/undefined, Step 9a is a no-op (no task correlation available).
  * @param trigger - What triggered this consolidation run (for observability).
  *   Defaults to 'session_end'. Written to brain_consolidation_events.
+ * @param options - Global-step switch and a between-step stop check (T14749);
+ *   a stopped run returns early with `stoppedBefore` set.
  * @returns Aggregated counts from each consolidation step
  * @throws {SleepMergeAbortedError} When a sleep merge rollback failed inside a
  *   caller transaction: the caller must roll that transaction back (T14653).
@@ -1030,6 +1049,7 @@ export async function runConsolidation(
   projectRoot: string,
   sessionId?: string | null,
   trigger: 'session_end' | 'maintenance' | 'scheduled' | 'manual' = 'session_end',
+  options: RunConsolidationOptions = {},
 ): Promise<RunConsolidationResult> {
   // T14748: fail before any step runs when the project has no store; the
   // first step would otherwise create an empty one and every step report 0.
@@ -1049,6 +1069,15 @@ export async function runConsolidation(
     summariesGenerated: 0,
   };
 
+  // T14749: a budgeted caller stops the run between steps, never inside one.
+  const halt = (step: string): boolean => {
+    const reason = options.shouldStop?.() ?? null;
+    if (reason !== null) result.stoppedBefore = { step, reason };
+    return reason !== null;
+  };
+
+  if (halt('1')) return result;
+
   // Step 1: Deduplication (embedding-based when available)
   try {
     const deduped = await deduplicateByEmbedding(projectRoot);
@@ -1056,6 +1085,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 1 deduplication failed:', err);
   }
+
+  if (halt('2')) return result;
 
   // Step 2: Quality recompute (age + citation factor)
   try {
@@ -1065,12 +1096,16 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 2 quality recompute failed:', err);
   }
 
+  if (halt('3')) return result;
+
   // Step 3: Tier promotion
   try {
     result.tierPromotions = await runTierPromotion(projectRoot);
   } catch (err) {
     console.warn('[consolidation] Step 3 tier promotion failed:', err);
   }
+
+  if (halt('3b')) return result;
 
   // Step 3b: Fulfil promotion log — write promotion_log entries into brain_learnings/brain_patterns (T1903)
   // promoteObservationsToTyped (Step 3) only writes audit rows; this step performs the actual inserts.
@@ -1079,6 +1114,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 3b promotion fulfillment failed:', err);
   }
+
+  if (halt('4')) return result;
 
   // Step 4: Contradiction detection
   try {
@@ -1101,6 +1138,8 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 4 contradiction detection failed:', err);
   }
 
+  if (halt('4b')) return result;
+
   // Step 4b: Pattern near-duplicate dedup (T1896)
   // Collapse rows with identical normalized title + same peer_id within a 1hr window;
   // duplicates are invalidated, never deleted (T13062).
@@ -1113,6 +1152,8 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 4b pattern dedup failed:', err);
   }
 
+  if (halt('5')) return result;
+
   // Step 5: Soft eviction of low-quality medium-term entries
   try {
     const evicted = await softEvictLowQualityMedium(projectRoot);
@@ -1121,6 +1162,8 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 5 soft eviction failed:', err);
   }
 
+  if (halt('6')) return result;
+
   // Step 6: Graph edge strengthening
   try {
     const strengthened = await strengthenCoRetrievedEdges(projectRoot);
@@ -1128,6 +1171,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 6 edge strengthening failed:', err);
   }
+
+  if (halt('6b')) return result;
 
   // Step 6b: NEXUS edge plasticity — co-access strengthening (T998)
   // Extracts co-retrieved node pairs from brain_retrieval_log and strengthens
@@ -1150,19 +1195,26 @@ export async function runConsolidation(
     result.nexusEdgesStrengthened = 0;
   }
 
+  if (halt('6c')) return result;
+
   // Step 6c: Plasticity decay (T1072)
   // Applies time-based weight reduction to nexus_relations edges based on
   // the plasticity half-life. Edges unused for the half-life period see their
   // weight halved. This implements the "cold symbol" detection mechanism that
   // identifies code that has become less relevant over time.
   try {
-    const { applyPlasticityDecay } = await import('./nexus-plasticity.js');
-    // nexus.db is global (resolved via getCleoHome()), not per-project
-    const decayResult = await applyPlasticityDecay();
-    result.nexusEdgesDecayed = decayResult.updated;
+    // nexus.db is global (resolved via getCleoHome()), not per-project. A
+    // multi-store caller runs this once per pass itself (T14749).
+    if (options.includeGlobalSteps !== false) {
+      const { applyPlasticityDecay } = await import('./nexus-plasticity.js');
+      const decayResult = await applyPlasticityDecay();
+      result.nexusEdgesDecayed = decayResult.updated;
+    }
   } catch (err) {
     console.warn('[consolidation] Step 6c plasticity decay failed:', err);
   }
+
+  if (halt('7')) return result;
 
   // Step 7: Summary generation from large observation clusters
   try {
@@ -1175,6 +1227,8 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 7 summary generation failed:', err);
   }
 
+  if (halt('8')) return result;
+
   // Step 8: Link memory nodes to code graph (graph-memory-bridge, T555)
   // Scans brain entries for entity references and creates code_reference
   // edges connecting memory to nexus-indexed symbols.
@@ -1185,6 +1239,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 8 graph memory bridge failed:', err);
   }
+
+  if (halt('9a')) return result;
 
   // Step 9a: R-STDP reward backfill (T681)
   // Derives reward_signal for brain_retrieval_log rows from task outcomes in tasks.db.
@@ -1197,6 +1253,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 9a reward backfill failed:', err);
   }
+
+  if (halt('9a.5')) return result;
 
   // Step 9a.5: Outcome correlation — quality feedback loop (T994)
   // Applies +0.05/-0.05 quality adjustments based on brain_usage_log outcomes,
@@ -1215,6 +1273,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 9a.5 outcome correlation failed:', err);
   }
+
+  if (halt('9b')) return result;
 
   // Step 9b: STDP timing-dependent plasticity (T626 phase 5)
   // Refines co_retrieved edge weights using retrieval temporal order.
@@ -1239,6 +1299,8 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 9b STDP plasticity failed:', err);
   }
 
+  if (halt('9c')) return result;
+
   // Step 9c: Homeostatic decay — synaptic scaling + pruning (T690)
   // Applies exponential weight decay to hebbian/stdp edges idle beyond grace period.
   // Edges whose post-decay weight falls below min_weight=0.05 drop to weight 0
@@ -1251,6 +1313,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 9c homeostatic decay failed:', err);
   }
+
+  if (halt('9d')) return result;
 
   // Step 9d: History retention report — brain_plasticity_events + brain_weight_history (T10348)
   // The T10301 RCA saw these append-only logs grow 19K → 3.57M rows in 19 days.
@@ -1265,6 +1329,8 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 9d history retention failed:', err); // json-stream-hygiene-allowed: matches Step 9a-9f best-effort console.warn pattern in this file
   }
 
+  if (halt('9f')) return result;
+
   // Step 9f: Prune sweep — invalidate prune candidates (T995 · T13062)
   // Sets invalid_at on rows satisfying ALL: prune_candidate=1 AND quality_score<0.2
   // AND citation_count=0 AND age>30d; never deletes. Runs BEFORE Step 9e so that
@@ -1276,6 +1342,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 9f prune sweep failed:', err);
   }
+
+  if (halt('9g')) return result;
 
   // Step 9g: Tier-2 attention consolidation — review the brain_attention
   // working-memory buffer (T11382 · Epic T11289 · Saga T11283).
@@ -1299,6 +1367,8 @@ export async function runConsolidation(
   } catch (err) {
     getLogger('consolidation').warn({ err }, 'Step 9g attention consolidation failed');
   }
+
+  if (halt('9e')) return result;
 
   // Step 9e: Log this consolidation run to brain_consolidation_events (T694)
   // Captures trigger, session_id, per-step stats, duration for pipeline observability.
@@ -1335,6 +1405,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 9e consolidation event log failed:', err);
   }
+
+  if (halt('10')) return result;
 
   // Step 10: LLM-driven sleep consolidation (T734)
   // Runs the 4-step LLM pipeline: merge duplicates, prune stale, strengthen

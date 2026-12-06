@@ -215,6 +215,13 @@ export const EXEMPT = {
   'packages/core/src/memory/decision-cross-link.ts': {
     _nexus_meta: { count: 1, reason: NEXUS_META },
   },
+  'packages/core/src/memory/nexus-plasticity.ts': {
+    nexus_schema_meta: {
+      count: 1,
+      reason:
+        'plasticity decay stamp (local-only, T14749): when THIS device last decayed nexus weights, so decay never compounds',
+    },
+  },
   'packages/core/src/memory/surprisal-tree.ts': {
     brain_memory_trees: {
       count: 2,

@@ -62,6 +62,25 @@ vi.mock('../../config.js', () => ({
   loadConfig: vi.fn().mockResolvedValue({ brain: { dream: { auto: true } } }),
 }));
 
+// The store dream lock (T14747) on a fake project root: one holder at a time,
+// released when the dispatched run ends, as the real lock behaves.
+const dreamLock = vi.hoisted(() => ({ held: false }));
+vi.mock('../dream-lock.js', () => ({
+  tryAcquireDreamLock: vi.fn(async () => {
+    if (dreamLock.held) return null;
+    dreamLock.held = true;
+    return {
+      path: '/fake/project/.cleo/dream.lock',
+      signal: new AbortController().signal,
+      release: async () => {
+        dreamLock.held = false;
+      },
+    };
+  }),
+  stopOnLockLoss: vi.fn(() => () => null),
+  isDreamLocked: vi.fn(async () => dreamLock.held),
+}));
+
 vi.mock('../../store/memory-sqlite.js', () => ({
   getBrainDb: vi.fn().mockResolvedValue({}),
   getBrainNativeDb: vi.fn().mockReturnValue(null),
@@ -72,14 +91,14 @@ vi.mock('../../store/memory-sqlite.js', () => ({
 // Imports after mocks
 // ============================================================================
 
-import { _resetDreamState, checkAndDream } from '../dream-cycle.js';
+import { checkAndDream } from '../dream-cycle.js';
 
 // ============================================================================
 // Helpers
 // ============================================================================
 
 beforeEach(() => {
-  _resetDreamState();
+  dreamLock.held = false;
   immediateRecords.length = 0;
 
   // Patch global setImmediate to record every call AND wrap the returned
@@ -115,7 +134,7 @@ beforeEach(() => {
 
 afterEach(() => {
   global.setImmediate = originalSetImmediate;
-  _resetDreamState();
+  dreamLock.held = false;
   vi.clearAllMocks();
 });
 
@@ -170,7 +189,8 @@ describe('dispatchDream — process keepalive contract (T9948)', () => {
   });
 
   it('repeated rapid calls do not pile up more keepalive handles than allowed', async () => {
-    // The first call fires; subsequent calls within DREAM_COOLDOWN_MS skip.
+    // The first call fires and holds the store's dream lock until its run
+    // ends; the later calls skip while it is held (T14747).
     // So only ONE immediate should be scheduled across 5 rapid calls.
     for (let i = 0; i < 5; i++) {
       await checkAndDream('/fake/project', {

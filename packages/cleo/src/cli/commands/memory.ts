@@ -43,8 +43,8 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import { runConsolidation } from '@cleocode/core/memory/brain-lifecycle';
 import { getDreamStatus, triggerManualDream } from '@cleocode/core/memory/dream-cycle';
+import { runLockedConsolidation } from '@cleocode/core/memory/dream-lock';
 import { importMemoryFiles } from '@cleocode/core/memory/import-from-provider.js';
 import { getTierStats, scanDuplicateEntries, setEntryTier } from '@cleocode/core/memory/public-api';
 import { streamMemoryWatchEvents } from '@cleocode/core/memory/watch-stream.js';
@@ -1165,7 +1165,7 @@ const consolidateCommand = defineCommand({
     }
 
     try {
-      const result = await runConsolidation(root);
+      const result = await runLockedConsolidation(root, null, 'session_end');
       cliOutput(result, { command: 'memory-consolidate', operation: 'memory.consolidate' });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1733,7 +1733,7 @@ const dedupScanCommand = defineCommand({
 
       // Optionally merge duplicates via the consolidation pipeline
       if (args.apply) {
-        const result = await runConsolidation(root);
+        const result = await runLockedConsolidation(root, null, 'session_end');
         cliOutput(
           {
             totalDuplicateRows,
