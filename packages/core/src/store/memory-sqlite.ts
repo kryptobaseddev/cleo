@@ -43,6 +43,7 @@
 // Type-only import for annotations. The runtime node:sqlite loading is handled
 // by openDualScopeDb() / openNativeDatabase() in their respective leaf modules.
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 // drizzle's node-sqlite factory loads lazily (./drizzle-node-sqlite.ts):
@@ -56,6 +57,7 @@ import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 // existing callers (brainSchema.* queries) compile and run without change.
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
+import { tryResolveCleoDir } from '../paths.js';
 import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 import { type ProjectStore, resolveDualScopeDbPath } from './dual-scope-db.js';
 import {
@@ -672,11 +674,18 @@ export function getBrainNativeDb(cwd?: string): DatabaseSync | null {
  *
  * @param projectRoot - Absolute path of the project whose store is probed.
  * @throws {CleoError} `E_BRAIN_STORE_MISSING` (exit 4) naming the project and
- *   the store path when opening it would not find or migrate a store.
+ *   the store path when opening it would not find or migrate a store, or when
+ *   `projectRoot` resolves to no CLEO project at all.
  *
  * @task T14748
  */
 export async function assertProjectBrainStore(projectRoot: string): Promise<void> {
+  // A root that resolves to no project at all has no store either: name the
+  // root it was given instead of failing project resolution's generic error.
+  if (tryResolveCleoDir(projectRoot) === null) {
+    // @sync-invariant none:local-only no store handle, so nothing is read or written
+    throw brainStoreMissing(projectRoot, join(projectRoot, '.cleo', 'cleo.db'));
+  }
   const dbPath = getBrainDbPath(projectRoot);
   if (existsSync(dbPath)) return;
   // A legacy-only project the open would migrate has a store; refusing it, or

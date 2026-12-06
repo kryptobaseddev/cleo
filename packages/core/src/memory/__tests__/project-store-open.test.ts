@@ -12,6 +12,7 @@
  *   PS-6: a legacy-only project (tasks.db, no cleo.db) is migrated, not refused
  *   PS-7: legacy files with no copyable rows (empty or 0-byte) are refused, no store created
  *   PS-8: a completion marker beside legacy rows is refused with the reconcile remedy
+ *   PS-9: a root that resolves to no CLEO project fails by name, not project resolution's error
  *
  * @task T14748
  */
@@ -258,5 +259,19 @@ describe('background brain writers name their project (T14748)', () => {
       fix: expect.stringContaining('cleo doctor superseded-store --reconcile --dry-run'),
     });
     expect(existsSync(join(cleoDir, 'cleo.db'))).toBe(false);
+  });
+
+  it('PS-9: a root that is no CLEO project fails E_BRAIN_STORE_MISSING naming that root', async () => {
+    const bare = await mkdtemp(join(tmpdir(), 'cleo-ps-bare-'));
+    try {
+      const { runBrainMaintenance } = await import('../brain-maintenance.js');
+      await expect(runBrainMaintenance(bare)).rejects.toMatchObject({
+        codeName: 'E_BRAIN_STORE_MISSING',
+        message: expect.stringContaining(bare),
+      });
+      expect(existsSync(join(bare, '.cleo'))).toBe(false);
+    } finally {
+      await rm(bare, { recursive: true, force: true });
+    }
   });
 });
