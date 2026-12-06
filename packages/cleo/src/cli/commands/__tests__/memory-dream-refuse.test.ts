@@ -33,9 +33,10 @@ vi.mock('@cleocode/core/memory/dream-cycle', async (importOriginal) => ({
   triggerManualDream: (...args: unknown[]) => mockTriggerManualDream(...args),
   getDreamStatus: (...args: unknown[]) => mockGetDreamStatus(...args),
 }));
-vi.mock('@cleocode/core/memory/brain-lifecycle', async (importOriginal) => ({
+// T14747: the CLI consolidates under the store's dream lock.
+vi.mock('@cleocode/core/memory/dream-lock', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
-  runConsolidation: (...args: unknown[]) => mockRunConsolidation(...args),
+  runLockedConsolidation: (...args: unknown[]) => mockRunConsolidation(...args),
 }));
 vi.mock('@cleocode/core/store/memory-sqlite', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -207,7 +208,7 @@ describe('cleo memory consolidate refuses by default (T13058)', () => {
     mockRunConsolidation.mockResolvedValueOnce({ deduplicated: 0 });
     await runCommand('consolidate', { apply: true });
 
-    expect(mockRunConsolidation).toHaveBeenCalledWith('/mock/project');
+    expect(mockRunConsolidation).toHaveBeenCalledWith('/mock/project', null, 'session_end');
     expect(mockCliOutput).toHaveBeenCalledOnce();
     expect(process.exitCode).toBeUndefined();
   });

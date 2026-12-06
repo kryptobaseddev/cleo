@@ -12,10 +12,11 @@
  *   DC-5: Consolidation event recorded after dream trigger
  *   DC-6: In-process cooldown prevents double-trigger within 5 min window
  *   DC-7: triggerManualDream bypasses thresholds and always runs
- *   DC-8: dreamInFlight guard prevents concurrent overlapping runs
+ *   DC-8: the store's dream lock prevents concurrent overlapping runs (T14747)
  *   DC-9: checkVolumeTrigger and checkIdleTrigger are independently correct
  *   AUTO-1..3: brain.dream.auto switch (T13058) — off by default, on restores
  *   MP-1: with two projects open, each dream reads and writes its own store (T13066)
+ *   MP-2: one process dreams project A then project B immediately (T14747)
  *
  * DC-1..DC-9 run with `brain.dream.auto: true` (the switch restores the
  * automatic triggers they cover).
@@ -159,16 +160,12 @@ beforeEach(async () => {
   process.env['CLEO_DIR'] = join(tempDir, '.cleo');
   // T13058: automatic triggers are off by default; these tests cover them on.
   await setAutoDream(tempDir, true);
-  // Reset in-process dream state before every test
-  const { _resetDreamState } = await import('../dream-cycle.js');
-  _resetDreamState();
+  // No in-process dream state to reset: the guards live with the store (T14747).
 });
 
 afterEach(async () => {
   const { closeBrainDb } = await import('../../store/memory-sqlite.js');
   closeBrainDb();
-  const { _resetDreamState } = await import('../dream-cycle.js');
-  _resetDreamState();
   delete process.env['CLEO_DIR'];
   await rm(tempDir, { recursive: true, force: true });
 });
@@ -323,9 +320,9 @@ describe('Dream Cycle — T628 auto-dream (real SQLite, no mocks)', () => {
   });
 
   // =========================================================================
-  // DC-8: Concurrent protection — dreamInFlight prevents overlapping runs
+  // DC-8: Concurrent protection — the store's dream lock prevents overlapping runs
   // =========================================================================
-  it('DC-8: dreamInFlight guard suppresses concurrent overlapping calls', async () => {
+  it('DC-8: the store dream lock suppresses concurrent overlapping calls', async () => {
     await initBrainDb(tempDir);
     await insertObservations(tempDir, 11);
 
@@ -548,7 +545,7 @@ describe('Dream Cycle — T13066 two open projects (real SQLite)', () => {
       // Both open: the ambient (project-less) lookup can no longer pick one.
       expect(getBrainNativeDb()).toBeNull();
 
-      const { checkAndDream, _resetDreamState } = await import('../dream-cycle.js');
+      const { checkAndDream } = await import('../dream-cycle.js');
       const quiet = await checkAndDream(projB, {
         volumeThreshold: 10,
         idleThresholdMinutes: 9999,
@@ -557,7 +554,6 @@ describe('Dream Cycle — T13066 two open projects (real SQLite)', () => {
       expect(quiet.triggered).toBe(false);
       expect(quiet.newObservationCount).toBe(0);
 
-      _resetDreamState();
       const busy = await checkAndDream(projA, {
         volumeThreshold: 10,
         idleThresholdMinutes: 9999,
@@ -569,6 +565,43 @@ describe('Dream Cycle — T13066 two open projects (real SQLite)', () => {
 
       expect(await countConsolidationEvents(projA)).toBeGreaterThanOrEqual(1);
       expect(await countConsolidationEvents(projB)).toBe(0);
+    } finally {
+      const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+      closeBrainDb();
+      if (savedCleoDir !== undefined) process.env['CLEO_DIR'] = savedCleoDir;
+      if (savedCleoRoot !== undefined) process.env['CLEO_ROOT'] = savedCleoRoot;
+      await rm(projA, { recursive: true, force: true });
+      await rm(projB, { recursive: true, force: true });
+    }
+  });
+
+  it('MP-2: one process dreams project A then project B immediately (T14747)', async () => {
+    const savedCleoDir = process.env['CLEO_DIR'];
+    const savedCleoRoot = process.env['CLEO_ROOT'];
+    delete process.env['CLEO_DIR'];
+    delete process.env['CLEO_ROOT'];
+    const projA = await mkdtemp(join(tmpdir(), 'cleo-dream-mp2-a-'));
+    const projB = await mkdtemp(join(tmpdir(), 'cleo-dream-mp2-b-'));
+    try {
+      await setAutoDream(projA, true);
+      await setAutoDream(projB, true);
+      await insertObservations(projA, 12);
+      await insertObservations(projB, 12);
+      const { getBrainDb } = await import('../../store/memory-sqlite.js');
+      await getBrainDb(projA);
+      await getBrainDb(projB);
+
+      const { checkAndDream } = await import('../dream-cycle.js');
+      const opts = { volumeThreshold: 10, idleThresholdMinutes: 9999, inline: true };
+      const a = await checkAndDream(projA, opts);
+      const b = await checkAndDream(projB, opts);
+
+      expect(a).toMatchObject({ triggered: true, tier: 'volume' });
+      expect(b).toMatchObject({ triggered: true, tier: 'volume' });
+      expect(await countConsolidationEvents(projA)).toBeGreaterThanOrEqual(1);
+      expect(await countConsolidationEvents(projB)).toBeGreaterThanOrEqual(1);
+      // Each store's own cooldown now holds; the other store's never did.
+      expect((await checkAndDream(projA, opts)).skippedReason).toMatch(/cooldown active/);
     } finally {
       const { closeBrainDb } = await import('../../store/memory-sqlite.js');
       closeBrainDb();

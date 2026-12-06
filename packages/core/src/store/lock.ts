@@ -79,14 +79,20 @@ export interface AbandonableLock {
  * with the directory removal skipped once the lock is abandoned.
  *
  * @param filePath - The file to lock (the lock is `<filePath>.lock`).
- * @param options - As for {@link acquireLock}.
+ * @param options - As for {@link acquireLock}, plus `update`, the refresh interval.
  * @returns The held lock.
  * @throws CleoError (LOCK_TIMEOUT) when the lock cannot be acquired.
  * @task T13299
  */
 export async function acquireAbandonableLock(
   filePath: string,
-  options?: { stale?: number; retries?: number; onCompromised?: (err: Error) => void },
+  options?: {
+    stale?: number;
+    /** Refresh interval in ms (default `stale / 2`); shorter keeps a live lock far from stale. */
+    update?: number;
+    retries?: number;
+    onCompromised?: (err: Error) => void;
+  },
 ): Promise<AbandonableLock> {
   let abandoned = false;
   const guardedFs = {
@@ -108,6 +114,7 @@ export async function acquireAbandonableLock(
       ...DEFAULT_LOCK_OPTIONS,
       fs: guardedFs,
       ...(options?.stale !== undefined && { stale: options.stale }),
+      ...(options?.update !== undefined && { update: options.update }),
       ...(options?.onCompromised !== undefined && { onCompromised: options.onCompromised }),
       ...(options?.retries !== undefined && {
         retries: { ...DEFAULT_LOCK_OPTIONS.retries, retries: options.retries },

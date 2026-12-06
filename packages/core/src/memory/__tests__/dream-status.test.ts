@@ -5,7 +5,7 @@
  * 1. Healthy state returns isOverdue=false
  * 2. Stale state (old consolidation + pending observations) returns isOverdue=true
  * 3. Never-consolidated but has observations returns isOverdue=true
- * 4. dreamInFlight reflected in status
+ * 4. dreamInFlight reflected in status (the store dream lock, T14747)
  * 5. Tick loop alive detection via mocked sentient state
  *
  * @task T1895
@@ -55,7 +55,7 @@ vi.mock('node:path', async () => {
 // Import under test (after mocks)
 // ============================================================================
 
-import { _resetDreamState, getDreamStatus } from '../dream-cycle.js';
+import { getDreamStatus } from '../dream-cycle.js';
 
 // ============================================================================
 // Helpers
@@ -108,7 +108,6 @@ function buildDb(opts: {
 
 afterEach(() => {
   vi.clearAllMocks();
-  _resetDreamState();
   mockReadSentientState.mockResolvedValue({ lastTickAt: new Date().toISOString() });
 });
 
