@@ -50,7 +50,12 @@ else if (args[0] === 'done') {
   const ctx = JSON.parse(fs.readFileSync(path.join(process.cwd(), '.cleo', 'project-context.json'), 'utf8'));
   if (!ctx.testing.command.includes('exit(${DISABLED_TEST_EXIT})')) process.exit(3);
   ok({ taskId: args[1], blockers: [{ code: 'cancelled-child-waiver', message: 'waive it' }] });
-} else if (cmd === 'docs list') ok({ attachments: [{ id: 'a1' }, { id: 'a2', slug: 'smoke-doc' }] });
+} else if (cmd === 'docs list') {
+  // Newest first, the window holds only slug-less attachments (preserved
+  // worker reports); --orderBy slug puts slug-bearing docs first (T14702).
+  const bySlug = args[args.indexOf('--orderBy') + 1] === 'slug';
+  ok({ attachments: bySlug ? [{ id: 'a2', slug: 'smoke-doc' }, { id: 'a1' }] : [{ id: 'a1' }] });
+}
 else if (cmd === 'docs fetch') {
   if (!fs.existsSync(path.join(process.cwd(), '.cleo', 'blobs', 'blobs', 'doc'))) process.exit(4);
   ok({ slug: args[2] });
