@@ -193,7 +193,7 @@ export async function trackMemoryUsage(
  *
  * Algorithm:
  *   1. Recompute the derived quality score of every live entry with used-in-task
- *      feedback or a citation (`recomputeDerivedQualitiesNative`, the same
+ *      feedback or a citation (`recomputeDerivedQualities`, the same
  *      pass dream Step 2 runs): an entry used in a successful task scores
  *      +0.05, one used in a failed task -0.05, on top of its other stored
  *      inputs. The feedback is derived from `brain_usage_log`, never added to
@@ -219,8 +219,8 @@ export async function correlateOutcomes(projectRoot: string): Promise<CorrelateO
   }
 
   // ---- Step 1: derived quality from usage feedback (T13059) ----
-  const { recomputeDerivedQualitiesNative } = await import('../store/memory-accessor.js');
-  const derived = recomputeDerivedQualitiesNative(nativeDb, Date.parse(ranAt));
+  const { recomputeDerivedQualities } = await import('./quality-recompute.js');
+  const derived = recomputeDerivedQualities(nativeDb, Date.parse(ranAt));
   const boosted = derived.boosted;
   const penalized = derived.penalized;
 

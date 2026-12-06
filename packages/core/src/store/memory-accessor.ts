@@ -16,13 +16,6 @@ import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne, or, sql } from 'd
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { type AutoRowRuleId, autoRowGuard } from '../memory/auto-row-rules.js';
 import { memoryEligibilityClause } from '../memory/eligibility.js';
-import {
-  computeDecisionQuality,
-  computeLearningQuality,
-  computeObservationQuality,
-  computePatternQuality,
-  computeRecomputedQuality,
-} from '../memory/quality-scoring.js';
 import { assertOperationWriteFence } from './background-jobs.js';
 import { getBrainDb } from './memory-sqlite.js';
 // TWIN COLLAPSE (T12535, slice 1): the sticky→tag junction reads and writes the
@@ -39,14 +32,12 @@ import type {
   BrainDecisionRow,
   BrainLearningRow,
   BrainMemoryLinkRow,
-  BrainMemoryTier,
   BrainModulatorInsert,
   BrainModulatorRow,
   BrainObservationRow,
   BrainPageEdgeRow,
   BrainPageNodeRow,
   BrainPatternRow,
-  BrainSourceConfidence,
   BrainStickyNoteRow,
   BrainWeightHistoryInsert,
   BrainWeightHistoryRow,
@@ -62,7 +53,6 @@ import type {
 } from './schema/memory-schema.js';
 import * as brainSchema from './schema/memory-schema.js';
 import { assertTwinCollapseWritable } from './twin-collapse.js';
-import { typedAll } from './typed-query.js';
 
 /**
  * Upsert computed embeddings into `brain_embeddings` on the given handle,
@@ -543,217 +533,47 @@ export const DERIVED_QUALITY_TABLES = [
 /** A table whose live entries carry a derived quality score. */
 export type DerivedQualityTable = (typeof DERIVED_QUALITY_TABLES)[number];
 
-/** What one derived-quality pass changed (T13059). */
-export interface DerivedQualityResult {
-  /** Entries whose stored score changed. */
-  updated: number;
-  /** Changed entries with success feedback in `brain_usage_log`. */
-  boosted: number;
-  /** Changed entries with failure feedback in `brain_usage_log`. */
-  penalized: number;
-}
-
-/** Columns every derived-quality row carries, whatever its table. */
-interface DerivedQualityRow {
+/** One derived quality score to store (T13059). */
+export interface DerivedQualityWrite {
+  /** Table the entry lives in. */
+  table: DerivedQualityTable;
+  /** Entry id. */
   id: string;
-  citation_count: number | null;
-  created_at: string | null;
-  verified: number | null;
-  quality_score: number | null;
-  source_confidence: string | null;
-  memory_tier: string | null;
-  // brain_observations
-  title?: string | null;
-  narrative?: string | null;
-  // brain_learnings (confidence is REAL) and brain_decisions (confidence is TEXT)
-  insight?: string;
-  confidence?: number | string | null;
-  actionable?: number | null;
-  application?: string | null;
-  rationale?: string | null;
-  context_task_id?: string | null;
-  // brain_patterns
-  type?: string;
-  pattern?: string;
-  context?: string | null;
-  examples_json?: string | null;
+  /** Derived score. */
+  score: number;
 }
-
-/** Narrow a stored `source_confidence`; unknown or NULL reads as the insert default. */
-function asSourceConfidence(value: string | null): BrainSourceConfidence {
-  return brainSchema.BRAIN_SOURCE_CONFIDENCE.find((c) => c === value) ?? 'agent';
-}
-
-/** Narrow a stored `memory_tier`; NULL reads as 'medium' (legacy rows, per schema). */
-function asMemoryTier(value: string | null): BrainMemoryTier {
-  return brainSchema.BRAIN_MEMORY_TIERS.find((t) => t === value) ?? 'medium';
-}
-
-/** Per table: graph node prefix, the content columns read, and the insert-time content score. */
-const DERIVED_QUALITY_SOURCES: Record<
-  DerivedQualityTable,
-  { node: string; columns: string; base: (row: DerivedQualityRow) => number }
-> = {
-  brain_observations: {
-    node: 'observation',
-    columns: 'title, narrative, created_at',
-    base: (row) =>
-      computeObservationQuality({
-        text: row.narrative ?? row.title ?? '',
-        title: row.title ?? null,
-        sourceConfidence: asSourceConfidence(row.source_confidence),
-        memoryTier: asMemoryTier(row.memory_tier),
-      }),
-  },
-  brain_learnings: {
-    node: 'learning',
-    columns: 'insight, confidence, actionable, application, created_at',
-    base: (row) =>
-      computeLearningQuality({
-        confidence: typeof row.confidence === 'number' ? row.confidence : 0.5,
-        actionable: row.actionable === 1,
-        insight: row.insight ?? '',
-        application: row.application ?? null,
-        sourceConfidence: asSourceConfidence(row.source_confidence),
-        memoryTier: asMemoryTier(row.memory_tier),
-      }),
-  },
-  brain_decisions: {
-    node: 'decision',
-    columns: 'confidence, rationale, context_task_id, created_at',
-    base: (row) =>
-      computeDecisionQuality({
-        confidence: (['low', 'medium', 'high'] as const).find((c) => c === row.confidence) ?? 'low',
-        rationale: row.rationale ?? null,
-        contextTaskId: row.context_task_id ?? null,
-        sourceConfidence: asSourceConfidence(row.source_confidence),
-        memoryTier: asMemoryTier(row.memory_tier),
-      }),
-  },
-  brain_patterns: {
-    node: 'pattern',
-    columns: 'type, pattern, context, examples_json, extracted_at AS created_at',
-    base: (row) =>
-      computePatternQuality({
-        type: row.type ?? '',
-        pattern: row.pattern ?? '',
-        context: row.context ?? null,
-        examples_json: row.examples_json ?? null,
-        sourceConfidence: asSourceConfidence(row.source_confidence),
-        memoryTier: asMemoryTier(row.memory_tier),
-      }),
-  },
-};
 
 /**
- * Write the derived quality score of every live entry that has a dynamic
- * input (T13059): a citation, or used-in-task feedback in `brain_usage_log`.
- *
- * The score comes from {@link computeRecomputedQuality} over the row's stored
- * content, `source_confidence`, `memory_tier`, `citation_count`, age,
- * `verified`, its `brain_usage_log` feedback, and its recorded, non-reversed
- * contradiction penalties ({@link CONTRADICTION_EDGE_PENALISED_PROVENANCE}
- * edges). It never builds on the stored score, so it never ratchets. A row is
- * written, with `updated_at`, only when its derived score differs from the
- * stored one: a second pass writes nothing and adds nothing to the sync
- * journal. Entries with no dynamic input keep their stored score. Dream Step 2
- * and outcome correlation both use this one pass, so they always agree.
+ * Store derived quality scores in one transaction (T13059). The caller
+ * (`memory/quality-recompute.ts`) passes only entries whose derived score
+ * differs from the stored one, so an unchanged entry is never written.
  *
  * @param nativeDb - The project brain handle.
- * @param nowMs - Reference time in epoch milliseconds.
- * @returns Counts of changed entries.
+ * @param writes - Scores to store.
+ * @param at - Timestamp written to `updated_at`.
+ * @returns Rows written.
  * @example
  * ```ts
- * const { updated } = recomputeDerivedQualitiesNative(nativeDb, Date.now());
+ * writeDerivedQualitiesNative(nativeDb, [{ table: 'brain_observations', id: 'O-1', score: 0.5 }], at);
  * ```
  */
-export function recomputeDerivedQualitiesNative(
+export function writeDerivedQualitiesNative(
   nativeDb: DatabaseSync,
-  nowMs: number,
-): DerivedQualityResult {
-  const result: DerivedQualityResult = { updated: 0, boosted: 0, penalized: 0 };
-  const now = new Date(nowMs).toISOString().replace('T', ' ').slice(0, 19);
-
-  const feedback = new Map<string, { success: boolean; failure: boolean }>();
-  let haveUsageLog = true;
-  try {
-    const rows = typedAll<{ entry_id: string; success: number; failure: number }>(
-      nativeDb.prepare(
-        `SELECT entry_id,
-                MAX(CASE WHEN outcome = 'success' THEN 1 ELSE 0 END) AS success,
-                MAX(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END) AS failure
-         FROM main.brain_usage_log
-         WHERE used > 0 AND outcome IN ('success', 'failure')
-         GROUP BY entry_id`,
-      ),
-    );
-    for (const row of rows) {
-      feedback.set(row.entry_id, { success: row.success === 1, failure: row.failure === 1 });
-    }
-  } catch {
-    haveUsageLog = false; // usage log not created yet: no feedback input
-  }
-
-  const penalties = new Map<string, number>();
-  try {
-    const rows = typedAll<{ from_id: string; n: number }>(
-      nativeDb.prepare(
-        `SELECT from_id, COUNT(*) AS n FROM main.brain_page_edges
-         WHERE edge_type = 'contradicts' AND provenance = ?
-         GROUP BY from_id`,
-      ),
-      CONTRADICTION_EDGE_PENALISED_PROVENANCE,
-    );
-    for (const row of rows) penalties.set(row.from_id, row.n);
-  } catch {
-    /* graph table unavailable: no contradiction input */
-  }
-
+  writes: readonly DerivedQualityWrite[],
+  at: string,
+): number {
+  if (writes.length === 0) return 0;
   return inSavepoint(nativeDb, 'derived_quality', () => {
-    for (const table of DERIVED_QUALITY_TABLES) {
-      const source = DERIVED_QUALITY_SOURCES[table];
-      const withFeedback = haveUsageLog
-        ? ` OR id IN (SELECT entry_id FROM main.brain_usage_log
-                     WHERE used > 0 AND outcome IN ('success', 'failure'))`
-        : '';
-      let rows: DerivedQualityRow[];
-      try {
-        rows = typedAll<DerivedQualityRow>(
-          nativeDb.prepare(
-            `SELECT id, citation_count, verified, quality_score, source_confidence, memory_tier,
-                    ${source.columns}
-             FROM main.${table}
-             WHERE invalid_at IS NULL AND (citation_count > 0${withFeedback})`,
-          ),
-        );
-      } catch {
-        continue; // table or column missing on an old store: best-effort
-      }
-      const write = nativeDb.prepare(
-        `UPDATE main.${table} SET quality_score = ?, updated_at = ? WHERE id = ?`,
+    let written = 0;
+    for (const w of writes) {
+      if (!DERIVED_QUALITY_TABLES.includes(w.table)) continue;
+      written += Number(
+        nativeDb
+          .prepare(`UPDATE main.${w.table} SET quality_score = ?, updated_at = ? WHERE id = ?`)
+          .run(w.score, at, w.id).changes,
       );
-      for (const row of rows) {
-        const fb = feedback.get(row.id);
-        const derived = computeRecomputedQuality(
-          {
-            baseScore: source.base(row),
-            citationCount: row.citation_count ?? 0,
-            createdAt: row.created_at,
-            verified: row.verified === 1,
-            usedInSuccess: fb?.success ?? false,
-            usedInFailure: fb?.failure ?? false,
-            contradictionPenalties: penalties.get(`${source.node}:${row.id}`) ?? 0,
-          },
-          nowMs,
-        );
-        if (row.quality_score !== null && Math.abs(row.quality_score - derived) < 1e-9) continue;
-        write.run(derived, now, row.id);
-        result.updated++;
-        if (fb?.success) result.boosted++;
-        if (fb?.failure) result.penalized++;
-      }
     }
-    return result;
+    return written;
   });
 }
 

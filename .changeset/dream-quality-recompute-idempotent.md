@@ -11,7 +11,7 @@ Step 9a.5 and task completion) added +/-0.05 per used entry on every run, so
 scores ratcheted and every cited row was rewritten each cycle, flooding the
 sync journal.
 
-Both now run one pass, `recomputeDerivedQualitiesNative` (store/memory-accessor),
+Both now run one pass, `recomputeDerivedQualities` (memory/quality-recompute, writing through store/memory-accessor),
 over every live observation, learning, decision and pattern with a citation or
 used-in-task feedback. Its score (`computeRecomputedQuality`) is a pure
 function of stored inputs: the insert-time content score (content,

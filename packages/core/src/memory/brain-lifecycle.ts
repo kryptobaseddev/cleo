@@ -19,7 +19,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { getLogger } from '../logger.js';
-import { getBrainAccessor, recomputeDerivedQualitiesNative } from '../store/memory-accessor.js';
+import { getBrainAccessor } from '../store/memory-accessor.js';
 import { typedAll } from '../store/typed-query.js';
 import type { PruneSweepReceipt, PruneSweepResult } from './brain-maintenance.js';
 import type { BrainConsolidationObservationRow } from './brain-row-types.js';
@@ -1659,7 +1659,7 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
  * Dream Step 2: recompute the quality score of every live entry with a dynamic
  * input (a citation or used-in-task feedback) from its stored inputs (T13059).
  *
- * Delegates to {@link recomputeDerivedQualitiesNative}, the same pass outcome
+ * Delegates to `recomputeDerivedQualities` (memory/quality-recompute), the same pass outcome
  * correlation (Step 9a.5) runs: the score is a pure function of the row's
  * content, `source_confidence`, `memory_tier`, `citation_count`, age,
  * `verified`, its `brain_usage_log` feedback and its recorded, non-reversed
@@ -1678,7 +1678,8 @@ export async function recomputeQualityScores(
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return 0;
-  return recomputeDerivedQualitiesNative(nativeDb, nowMs).updated;
+  const { recomputeDerivedQualities } = await import('./quality-recompute.js');
+  return recomputeDerivedQualities(nativeDb, nowMs).updated;
 }
 
 // ============================================================================
