@@ -19,10 +19,13 @@
  * ## Structural fallback (no model answered)
  *
  * When no credential resolves, or every model call fails, the run is
- * conservative (T13063) and reports `degraded: true`:
+ * conservative (T13063) and reports `degraded: true`. A run that needed no
+ * model call (nothing to judge) is not degraded:
  *   - Prune stale (step 2) evicts nothing: every candidate is kept, because
  *     only a model may judge which low-quality entries are worth losing.
- *     `pruneStale.degraded` is set when candidates were kept for this reason.
+ *     `pruneStale.degraded` is set when candidates were kept for this reason,
+ *     even when another step's call was answered. With an answer, only the
+ *     candidates sent to the model are evicted or preserved.
  *   - Merge duplicates (step 1) still merges pairs at or above the embedding
  *     similarity threshold, keeping the higher-quality entry; each merge is a
  *     `supersedes` chain with a rollback receipt (T14639), so it is reversible.
@@ -93,11 +96,16 @@ const MAX_RESPONSE_TOKENS = 1024;
 /** Source tag written to brain_observations for sleep-consolidation results. */
 const SLEEP_SOURCE = 'sleep-consolidation';
 
-/** Per-run count of model calls that returned content (T13063). */
+/** Per-run counts of model calls (T13063). */
 interface LlmTracker {
+  /** Number of {@link callLlm} calls this run made. */
+  attempted: number;
   /** Number of {@link callLlm} calls in this run that returned content. */
   answered: number;
 }
+
+/** Most prune candidates sent to the model in one call; only these are judged. */
+const PRUNE_JUDGE_BATCH = 20;
 
 // ============================================================================
 // Internal row types
@@ -219,8 +227,9 @@ export interface PruneStaleResult {
   /** Number of entries the LLM decided to preserve. */
   preserved: number;
   /**
-   * True when stale candidates existed but no model answered, so every
-   * candidate was kept and nothing was evicted (T13063).
+   * True when stale candidates existed but no usable model answer came back
+   * (no credential, a failed call, or a malformed reply), so every candidate
+   * was kept and nothing was evicted (T13063).
    */
   degraded?: boolean;
 }
@@ -262,9 +271,11 @@ export interface SleepConsolidationResult {
   /** Whether the run was enabled and fully attempted. */
   ran: boolean;
   /**
-   * True when the run was attempted but no model call returned content (no
-   * credential, or every call failed): only the conservative structural
-   * fallback ran (T13063). False when disabled or when a model answered.
+   * True when the run made at least one model call and none returned content
+   * (no credential, or every call failed): only the conservative structural
+   * fallback ran (T13063). False when disabled, when a model answered, and when
+   * no step needed a model (nothing to judge). A step that got no usable answer
+   * while others did reports its own flag, such as `pruneStale.degraded`.
    */
   degraded: boolean;
   /** Step 1: merge duplicates. */
@@ -326,7 +337,7 @@ async function loadSleepConfig(projectRoot: string): Promise<SleepConsolidationC
  * Returns `null` when no credential is available or the call fails — callers
  * fall back to structural heuristics.
  *
- * @param tracker - Run tracker; counts calls that returned content.
+ * @param tracker - Run tracker; counts calls made and calls that returned content.
  * @param projectRoot - Project root for config + tier-5 credential lookup.
  * @param systemPrompt - System instruction for the LLM.
  * @param userContent - User message content.
@@ -339,6 +350,7 @@ async function callLlm(
   systemPrompt: string,
   userContent: string,
 ): Promise<string | null> {
+  tracker.attempted++;
   const result = await executeForRole(SLEEP_ROLE, systemPrompt, userContent, {
     projectRoot,
     maxTokens: MAX_RESPONSE_TOKENS,
@@ -711,7 +723,9 @@ async function stepMergeDuplicates(
  *
  * With no model answer (no credential, a failed call, or an unparseable
  * reply) nothing is evicted: every candidate is kept and the result is marked
- * `degraded` (T13063).
+ * `degraded` (T13063). Only the first {@link PRUNE_JUDGE_BATCH} candidates are
+ * sent to the model, so only those can be evicted; the rest are kept for a
+ * later pass.
  *
  * @param projectRoot - Project root for brain.db resolution.
  * @param tracker - Run tracker for model calls.
@@ -753,8 +767,10 @@ async function stepPruneStale(projectRoot: string, tracker: LlmTracker): Promise
 
   if (candidates.length === 0) return { pruned: 0, preserved: 0 };
 
-  // Ask LLM which entries to preserve despite low quality
-  const candidateDescriptions = candidates.slice(0, 20).map((row) => ({
+  // Ask LLM which entries to preserve despite low quality. Only the rows sent
+  // are judged, so only they may be evicted (T13063).
+  const judged = candidates.slice(0, PRUNE_JUDGE_BATCH);
+  const candidateDescriptions = judged.map((row) => ({
     id: row.id,
     age_days: Math.round(
       (Date.now() - new Date(row.created_at ?? 0).getTime()) / (24 * 60 * 60 * 1000),
@@ -788,7 +804,7 @@ async function stepPruneStale(projectRoot: string, tracker: LlmTracker): Promise
   let pruned = 0;
   let preserved = 0;
 
-  for (const row of candidates) {
+  for (const row of judged) {
     if (preserveIds.has(row.id)) {
       // Bump quality so it won't be pruned next pass
       try {
@@ -1202,7 +1218,7 @@ export async function runSleepConsolidation(
     return empty;
   }
 
-  const tracker: LlmTracker = { answered: 0 };
+  const tracker: LlmTracker = { attempted: 0, answered: 0 };
   const result: SleepConsolidationResult = {
     ran: true,
     degraded: false,
@@ -1254,7 +1270,7 @@ export async function runSleepConsolidation(
     console.warn('[sleep-consolidation] Wave 6 dreamer upgrade failed:', err);
   }
 
-  result.degraded = tracker.answered === 0;
+  result.degraded = tracker.attempted > 0 && tracker.answered === 0;
   return result;
 }
 

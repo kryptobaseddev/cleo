@@ -11,9 +11,15 @@ evicted every stale low-quality candidate and the run still reported
 
 - Prune evicts only what a model answer allows: with no usable answer every
   candidate is kept and `pruneStale.degraded` is `true`.
-- `runSleepConsolidation` returns `degraded: true` when the run was attempted
-  but no model call returned content; `runConsolidation` carries it as
-  `sleepConsolidation.degraded` and logs that the run was degraded.
+- `runSleepConsolidation` returns `degraded: true` when the run made model
+  calls and none returned content. A run with nothing to judge makes no call
+  and is not degraded. `runConsolidation` carries it as
+  `sleepConsolidation.degraded`, plus `sleepConsolidation.pruneDegraded` when
+  prune got no usable answer while another step's call was answered, and logs
+  either case.
+- Prune sends at most 20 candidates to the model and now evicts only those it
+  judged; candidates beyond the batch are kept for a later pass instead of
+  being evicted unjudged.
 - The structural fallback rules are documented in the module header of
   `sleep-consolidation.ts`: prune keeps everything, merge still merges pairs at
   or above the embedding threshold through its reversible supersede chain, and

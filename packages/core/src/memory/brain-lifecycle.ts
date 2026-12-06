@@ -904,11 +904,15 @@ export interface RunConsolidationResult {
   sleepConsolidation?: {
     ran: boolean;
     /**
-     * True when the run was attempted but no model answered, so only the
-     * conservative structural fallback ran and no prune candidate was evicted
-     * (T13063).
+     * True when the run made model calls and none answered, so only the
+     * conservative structural fallback ran (T13063).
      */
     degraded: boolean;
+    /**
+     * True when prune had candidates but no usable model answer, so it kept
+     * them all; set even when another step's call was answered (T13063).
+     */
+    pruneDegraded: boolean;
     merged: number;
     /** Near-duplicate pair merges rolled back on failure (T14639). */
     mergeFailed: number;
@@ -1295,6 +1299,7 @@ export async function runConsolidation(
     result.sleepConsolidation = {
       ran: sleepResult.ran,
       degraded: sleepResult.degraded,
+      pruneDegraded: sleepResult.pruneStale.degraded === true,
       merged: sleepResult.mergeDuplicates.merged,
       mergeFailed: sleepResult.mergeDuplicates.failed ?? 0,
       mergeSkipped: sleepResult.mergeDuplicates.skipped ?? 0,
@@ -1305,19 +1310,23 @@ export async function runConsolidation(
       patternsGenerated: sleepResult.strengthenPatterns.patternsGenerated,
       insightsStored: sleepResult.generateInsights.insightsStored,
     };
-    if (sleepResult.ran && !sleepResult.degraded) {
+    if (sleepResult.ran) {
       // Roll up LLM-generated summaries into the top-level summariesGenerated
       // counter so that `cleo memory dream` output shows non-zero "Summaries gen"
-      // when the LLM pipeline ran successfully.
+      // when the LLM pipeline produced any.
       result.summariesGenerated +=
         sleepResult.strengthenPatterns.patternsGenerated +
         sleepResult.generateInsights.insightsStored;
-    } else {
-      console.warn(
-        sleepResult.ran
-          ? '[consolidation] Step 10 sleep consolidation degraded: no model answered, prune kept every candidate'
-          : '[consolidation] Step 10 sleep consolidation skipped (disabled)',
-      );
+    }
+    const sleepNotice = !sleepResult.ran
+      ? 'skipped (disabled)'
+      : sleepResult.degraded
+        ? 'degraded: no model answered, prune kept every candidate'
+        : sleepResult.pruneStale.degraded === true
+          ? 'prune degraded: no usable model answer, prune kept every candidate'
+          : null;
+    if (sleepNotice !== null) {
+      console.warn(`[consolidation] Step 10 sleep consolidation ${sleepNotice}`);
     }
   } catch (err) {
     // A caller transaction holds a failed merge's partial writes: propagate
