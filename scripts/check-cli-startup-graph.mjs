@@ -482,7 +482,9 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 1015,
+    // T14751: +1 for memory/maintain-health.js, the steward watchdog check
+    // (it loads neither the maintain pass nor the dream lock).
+    maxModules: 1016,
     maxRssMb: 310,
   },
   {

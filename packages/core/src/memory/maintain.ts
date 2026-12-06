@@ -43,9 +43,9 @@ import { join } from 'node:path';
 import type { BackgroundJob, DurableJobStore } from '../store/background-jobs.js';
 import type { RunConsolidationResult } from './brain-lifecycle.js';
 import { DREAM_LOCK_LOST, DREAM_LOCK_TTL_MS } from './dream-lock.js';
+import { MAINTAIN_FAILURE_RECORD, MAINTAIN_OPERATION } from './maintain-health.js';
 
-/** `background_jobs.operation` of a maintain attempt row. */
-export const MAINTAIN_OPERATION = 'brain.maintain';
+export { MAINTAIN_FAILURE_RECORD, MAINTAIN_OPERATION };
 
 /** Skip code: another run (maintain or a dream) holds this store's dream lock. */
 export const MAINTAIN_SKIP_LOCKED = 'E_MAINTAIN_LOCKED';
@@ -175,12 +175,6 @@ export interface MaintainVisitContext {
 
 /** Marker file touched when a store's maintain attempt finishes in full (ordering hint only). */
 const LAST_SUCCESS_MARKER = 'maintain-last-success';
-
-/**
- * File in the project's `.cleo` directory holding the last failure of a visit
- * that wrote no attempt row (`{ at, code, message }`); read by the watchdog.
- */
-export const MAINTAIN_FAILURE_RECORD = 'maintain-last-failure.json';
 
 /** Record a failure that left no attempt row; best-effort, the report still carries it. */
 function recordNoRowFailure(cleoDir: string, report: MaintainProjectReport): void {

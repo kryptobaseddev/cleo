@@ -25,7 +25,18 @@ import { join } from 'node:path';
 import { and, desc, eq } from 'drizzle-orm';
 import { backgroundJobs } from '../store/schema/background-jobs.js';
 import type { NodeSQLiteDatabase } from '../store/sqlite.js';
-import { MAINTAIN_FAILURE_RECORD, MAINTAIN_OPERATION } from './maintain.js';
+
+/** `background_jobs.operation` of a maintain attempt row (written by `maintain.ts`). */
+export const MAINTAIN_OPERATION = 'brain.maintain';
+
+/**
+ * File in the project's `.cleo` directory holding the last failure of a
+ * maintain visit that wrote no attempt row (`{ at, code, message }`). Written
+ * by `maintain.ts`, read here. Both constants live in this module so the
+ * watchdog (loaded by every `cleo doctor` and `cleo briefing`) does not load
+ * the maintain pass or the dream lock.
+ */
+export const MAINTAIN_FAILURE_RECORD = 'maintain-last-failure.json';
 
 /** A store with no complete maintain attempt newer than this is overdue. */
 export const MAINTAIN_OVERDUE_MS = 24 * 60 * 60 * 1000;
