@@ -286,6 +286,182 @@ export function restoreObservationSupersedesNative(
   });
 }
 
+/** Tables the contradiction detector penalises (T13060). */
+export const CONTRADICTION_PENALTY_TABLES = [
+  'brain_observations',
+  'brain_learnings',
+  'brain_patterns',
+  'brain_decisions',
+] as const;
+
+/** A table the contradiction detector penalises (T13060). */
+export type ContradictionPenaltyTable = (typeof CONTRADICTION_PENALTY_TABLES)[number];
+
+/** Provenance of the `contradicts` edges that record a penalised pair (T13060). */
+export const CONTRADICTION_EDGE_PROVENANCE = 'consolidation:contradiction';
+
+/**
+ * One contradiction penalty (T13060): the pair, the entry whose quality was
+ * lowered, and its quality before and after. The pair's two `contradicts`
+ * edges are the durable record that the penalty applied, so a pair is
+ * penalised once.
+ */
+export interface ContradictionPenalty {
+  /** Table both entries live in. */
+  table: ContradictionPenaltyTable;
+  /** First entry of the pair. */
+  entryAId: string;
+  /** Second entry of the pair. */
+  entryBId: string;
+  /** The entry whose quality was lowered (the lower-quality one). */
+  contradictedId: string;
+  /** Graph node id of entry A. */
+  nodeA: string;
+  /** Graph node id of entry B. */
+  nodeB: string;
+  /** `quality_score` before the penalty (null = unset, read as 0.5). */
+  qualityBefore: number | null;
+  /** `quality_score` after the penalty. */
+  qualityAfter: number;
+  /** `updated_at` before the penalty. */
+  updatedAtBefore: string | null;
+}
+
+/**
+ * Whether a pair already carries a detector `contradicts` edge in either
+ * direction, i.e. its penalty was applied by an earlier run (T13060).
+ *
+ * @param nativeDb - The project brain handle.
+ * @param nodeA - Graph node id of one entry.
+ * @param nodeB - Graph node id of the other entry.
+ * @returns True when the pair is already recorded.
+ * @example
+ * ```ts
+ * if (!hasContradictionEdgeNative(nativeDb, 'observation:O-1', 'observation:O-2')) { … }
+ * ```
+ */
+export function hasContradictionEdgeNative(
+  nativeDb: DatabaseSync,
+  nodeA: string,
+  nodeB: string,
+): boolean {
+  const row = nativeDb
+    .prepare(
+      `SELECT 1 AS hit FROM main.brain_page_edges
+       WHERE edge_type = 'contradicts' AND provenance = ?
+         AND ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
+       LIMIT 1`,
+    )
+    .get(CONTRADICTION_EDGE_PROVENANCE, nodeA, nodeB, nodeB, nodeA);
+  return row !== undefined;
+}
+
+/**
+ * Apply planned contradiction penalties in one transaction (T13060): each
+ * pair gains its two `contradicts` edges (created at `at`) and the
+ * contradicted entry's `quality_score` becomes the planned `qualityAfter`.
+ *
+ * A pair already recorded by an edge is skipped, so a repeated call applies
+ * no further penalty.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param penalties - Planned penalties, applied in order.
+ * @param at - Timestamp written to the edges and `updated_at`; rollback matches on it.
+ * @returns The penalties that applied.
+ * @example
+ * ```ts
+ * const applied = applyContradictionPenaltiesNative(nativeDb, plan, at);
+ * ```
+ */
+export function applyContradictionPenaltiesNative(
+  nativeDb: DatabaseSync,
+  penalties: readonly ContradictionPenalty[],
+  at: string,
+): ContradictionPenalty[] {
+  const edge = nativeDb.prepare(
+    `INSERT INTO main.brain_page_edges (from_id, to_id, edge_type, weight, provenance, created_at)
+     VALUES (?, ?, 'contradicts', 0.8, ?, ?)
+     ON CONFLICT (from_id, to_id, edge_type) DO NOTHING`,
+  );
+  return inSavepoint(nativeDb, 'contradiction_penalty', () => {
+    const applied: ContradictionPenalty[] = [];
+    for (const penalty of penalties) {
+      if (!CONTRADICTION_PENALTY_TABLES.includes(penalty.table)) continue;
+      if (hasContradictionEdgeNative(nativeDb, penalty.nodeA, penalty.nodeB)) continue;
+      edge.run(penalty.nodeA, penalty.nodeB, CONTRADICTION_EDGE_PROVENANCE, at);
+      edge.run(penalty.nodeB, penalty.nodeA, CONTRADICTION_EDGE_PROVENANCE, at);
+      nativeDb
+        .prepare(`UPDATE main.${penalty.table} SET quality_score = ?, updated_at = ? WHERE id = ?`)
+        .run(penalty.qualityAfter, at, penalty.contradictedId);
+      applied.push(penalty);
+    }
+    return applied;
+  });
+}
+
+/**
+ * Reverse contradiction penalties (T13060), last first, in one transaction:
+ * the pair's edges created at `at` are deleted, and only when they were (so a
+ * repeated rollback changes nothing) the entry's quality comes back. An entry
+ * still at `qualityAfter` gets its exact pre-penalty quality and `updated_at`;
+ * one changed since gets the penalty added back, keeping the later change.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param penalties - The penalties the run planned or applied.
+ * @param at - The run's timestamp.
+ * @returns Penalties reversed.
+ * @example
+ * ```ts
+ * restoreContradictionPenaltiesNative(nativeDb, receipt.applied, receipt.penalisedAt);
+ * ```
+ */
+export function restoreContradictionPenaltiesNative(
+  nativeDb: DatabaseSync,
+  penalties: readonly ContradictionPenalty[],
+  at: string,
+): number {
+  const removeEdge = nativeDb.prepare(
+    `DELETE FROM main.brain_page_edges
+     WHERE from_id = ? AND to_id = ? AND edge_type = 'contradicts'
+       AND provenance = ? AND created_at = ?`,
+  );
+  return inSavepoint(nativeDb, 'contradiction_penalty_restore', () => {
+    let restored = 0;
+    for (const penalty of [...penalties].reverse()) {
+      if (!CONTRADICTION_PENALTY_TABLES.includes(penalty.table)) continue;
+      const removed =
+        Number(
+          removeEdge.run(penalty.nodeA, penalty.nodeB, CONTRADICTION_EDGE_PROVENANCE, at).changes,
+        ) +
+        Number(
+          removeEdge.run(penalty.nodeB, penalty.nodeA, CONTRADICTION_EDGE_PROVENANCE, at).changes,
+        );
+      if (removed === 0) continue;
+      const row = nativeDb
+        .prepare(`SELECT quality_score FROM main.${penalty.table} WHERE id = ?`)
+        .get(penalty.contradictedId) as { quality_score: number | null } | undefined;
+      if (!row) continue;
+      if (row.quality_score === penalty.qualityAfter) {
+        nativeDb
+          .prepare(
+            `UPDATE main.${penalty.table} SET quality_score = ?, updated_at = ? WHERE id = ?`,
+          )
+          .run(penalty.qualityBefore, penalty.updatedAtBefore, penalty.contradictedId);
+      } else {
+        const delta = (penalty.qualityBefore ?? 0.5) - penalty.qualityAfter;
+        nativeDb
+          .prepare(
+            `UPDATE main.${penalty.table}
+             SET quality_score = MIN(1.0, MAX(0.0, COALESCE(quality_score, 0.5) + ?)) WHERE id = ?`,
+          )
+          .run(delta, penalty.contradictedId);
+      }
+      restored++;
+    }
+    return restored;
+  });
+}
+
 export class BrainDataAccessor {
   constructor(private db: NodeSQLiteDatabase) {}
 

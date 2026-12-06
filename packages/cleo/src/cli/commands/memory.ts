@@ -1426,6 +1426,42 @@ const supersedeRollbackCommand = defineCommand({
 });
 
 /**
+ * `cleo memory contradiction-rollback <receipt>` — reverse a consolidation
+ * contradiction-penalty run from its receipt (T13060): each penalised pair's
+ * `contradicts` edges are deleted and the penalised entry's quality comes
+ * back. See `packages/core/src/memory/contradiction-penalty.ts`.
+ */
+const contradictionRollbackCommand = defineCommand({
+  meta: {
+    name: 'contradiction-rollback',
+    description:
+      'Reverse a consolidation contradiction-penalty run from its receipt (.cleo/backups/brain-contradiction/*.json): ' +
+      "each pair's contradicts edges are deleted and the penalised entry's quality comes back. Idempotent.",
+  },
+  args: {
+    receipt: {
+      type: 'positional',
+      description: 'Receipt file the run wrote',
+      required: true,
+    },
+  },
+  async run({ args }) {
+    const output = {
+      command: 'memory-contradiction-rollback',
+      operation: 'memory.contradiction-rollback',
+    };
+    const c = await import('@cleocode/core/memory/contradiction-penalty');
+    try {
+      const result = await c.rollbackContradictionPenalties(getProjectRoot(), String(args.receipt));
+      cliOutput({ receipt: String(args.receipt), ...result }, output);
+    } catch (err) {
+      const code = err instanceof c.ContradictionPenaltyError ? err.code : 'E_CONTRADICTION';
+      cliError(err instanceof Error ? err.message : String(err), 6, { name: code });
+    }
+  },
+});
+
+/**
  * `cleo memory import-lessons` — one-time import of a Claude Code memory
  * directory as BRAIN lessons (T13949 part (c), owner decision D11181).
  *
@@ -2734,6 +2770,7 @@ export const memoryCommand = defineCommand({
     lessons: lessonsCommand,
     'quarantine-auto-rows': quarantineAutoRowsCommand,
     'supersede-rollback': supersedeRollbackCommand,
+    'contradiction-rollback': contradictionRollbackCommand,
     'import-lessons': importLessonsCommand,
     'prune-traits': pruneTraitsCommand,
     'set-trait-scope': setTraitScopeCommand,

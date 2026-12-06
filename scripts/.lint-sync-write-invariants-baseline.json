@@ -2,6 +2,10 @@
   "$comment": "Untagged rejection sites on synced write paths, per (file :: code). Shrink-only (T12881, gate 38): tag each site with // @sync-invariant <id> and regenerate with node scripts/lint-sync-write-invariants.mjs --update-baseline --base origin/main. Burn-down: T12946.",
   "burnDown": "T12946",
   "audited": {
+    "packages/core/src/store/memory-accessor.ts :: silent:cascade": {
+      "reason": "T13060 the contradiction penalty's edges and quality change together, and its rollback deletes the run's edges and restores quality, in one transaction each; moved from brain-consolidator.ts (where a dynamic table name hid it) into the accessor chokepoint.",
+      "count": 2
+    },
     "packages/core/src/lifecycle/pipeline.ts :: ExitCode.ALREADY_EXISTS": {
       "reason": "T12946 burn-down; newly visible to the scan by T13126, not new code: the tasks domain now imports these CORE modules directly instead of through the @cleocode/runtime/gateway engine re-export of @cleocode/core/internal, which the reachability walk does not follow. They were already on the tasks mutate path at runtime.",
       "count": 1
@@ -1258,7 +1262,7 @@
     "packages/core/src/store/llmtxt-blob-adapter.ts :: Error": 1,
     "packages/core/src/store/lock.ts :: ExitCode.LOCK_TIMEOUT": 1,
     "packages/core/src/store/memory-accessor.ts :: Error": 5,
-    "packages/core/src/store/memory-accessor.ts :: silent:cascade": 1,
+    "packages/core/src/store/memory-accessor.ts :: silent:cascade": 2,
     "packages/core/src/store/migration-manager.ts :: MigrationHashDriftError": 1,
     "packages/core/src/store/nexus-sqlite.ts :: Error": 2,
     "packages/core/src/store/open-cleo-db.ts :: ExitCode.CONFIG_ERROR": 1,
