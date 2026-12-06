@@ -1,5 +1,30 @@
 # Changelog
 
+## [2026.12.2] (2026-12-06)
+
+### Added
+
+- cleo session end --stale <age> bulk-ends idle sessions (dry run by default, --apply to write), keeps their records and takes one backup for the batch _(provenance: [T14708](https://github.com/kryptobaseddev/cleo/search?q=T14708&type=commits))_
+
+### Changed
+
+- cleo calls under a provider session id run one ps instead of four to find their harness _(provenance: [T14744](https://github.com/kryptobaseddev/cleo/search?q=T14744&type=commits))_
+
+### Fixed
+
+- consolidation penalises a contradicting memory pair once, records it with both ids and makes it reversible with cleo memory contradiction-rollback _(provenance: [T13060](https://github.com/kryptobaseddev/cleo/search?q=T13060&type=commits))_
+- Automatic dream runs are off by default (brain.dream.auto); memory consolidate needs --apply _(provenance: [T13058](https://github.com/kryptobaseddev/cleo/search?q=T13058&type=commits))_
+- the dream cycle now reads and writes the store of the project it runs for, even when more than one project is open _(provenance: [T13066](https://github.com/kryptobaseddev/cleo/search?q=T13066&type=commits))_
+- Dream pruning never hard-deletes: rows are invalidated with a receipt; cleo brain compact is the explicit purge _(provenance: [T13062](https://github.com/kryptobaseddev/cleo/search?q=T13062&type=commits))_
+- memory quality scores derive from stored inputs: dream Step 2 and outcome correlation agree, keep contradiction penalties, and a second run writes nothing _(provenance: [T13059](https://github.com/kryptobaseddev/cleo/search?q=T13059&type=commits))_
+- review authors are the task's claimants plus the session and agent named by the PR's Cleo-Session and Cleo-Agent commit trailers, so an unclaimed implementer is an author and the lead that filed a task can still record its verdict _(provenance: [T14718](https://github.com/kryptobaseddev/cleo/search?q=T14718&type=commits))_
+- cleo done --from-merge refuses --plan and names --dry-run; the merge-close status is re-posted when GitHub shows a different one _(provenance: [T14722](https://github.com/kryptobaseddev/cleo/search?q=T14722&type=commits))_
+- the merge sweep refuses, posting nothing, unless the repository gh targets is the store's own, and reports a task this store does not hold as a mapping note instead of a failing cleo/merge-close status _(provenance: [T14711](https://github.com/kryptobaseddev/cleo/search?q=T14711&type=commits))_
+- cleo next suggests only ready leaf tasks (task or subtask), never an epic or saga, and a task created more than 90 days ago that unblocks nothing ranks below recent ready work in its band _(provenance: [T14713](https://github.com/kryptobaseddev/cleo/search?q=T14713&type=commits))_
+- consolidation dedup and summaries supersede observations with a rollback receipt instead of invalidating them without a pointer or prefixing [ARCHIVED] _(provenance: [T13061](https://github.com/kryptobaseddev/cleo/search?q=T13061&type=commits))_
+- cleo session end --stale now ends an abandoned Claude Code, Codex or Gemini session once its harness process is gone _(provenance: [T14741](https://github.com/kryptobaseddev/cleo/search?q=T14741&type=commits))_
+- Sleep consolidation (dream Step 10) with no model answer keeps every prune candidate and reports degraded instead of evicting them all _(provenance: [T13063](https://github.com/kryptobaseddev/cleo/search?q=T13063&type=commits))_
+
 ## [2026.12.1] (2026-12-06)
 
 ### Fixed
