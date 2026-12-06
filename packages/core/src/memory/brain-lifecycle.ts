@@ -834,6 +834,22 @@ export interface RunConsolidationResult {
   tierPromotions: PromotionResult;
   /** Contradiction pairs found. */
   contradictions: number;
+  /**
+   * Contradiction pairs penalised by this run (T13060). A pair is penalised
+   * once; pairs an earlier run penalised are counted in `contradictions` only.
+   * `receiptPath` reverses the run (`cleo memory contradiction-rollback`).
+   */
+  contradictionPenalties?: {
+    penalised: Array<{
+      table: string;
+      entryAId: string;
+      entryBId: string;
+      contradictedId: string;
+      qualityBefore: number | null;
+      qualityAfter: number;
+    }>;
+    receiptPath?: string;
+  };
   /** Entries soft-evicted (low quality medium-term). */
   softEvicted: number;
   /** Graph edges strengthened (BRAIN brain_page_edges, Step 6). */
@@ -1049,8 +1065,20 @@ export async function runConsolidation(
   // Step 4: Contradiction detection
   try {
     const { detectContradictions } = await import('./brain-consolidator.js');
-    const contradictions = await detectContradictions(projectRoot);
-    result.contradictions = contradictions.length;
+    const run = await detectContradictions(projectRoot);
+    result.contradictions = run.contradictions.length;
+    // T13060: pairs penalised this run (each once) and the rollback receipt.
+    result.contradictionPenalties = {
+      penalised: run.penalised.map((p) => ({
+        table: p.table,
+        entryAId: p.entryAId,
+        entryBId: p.entryBId,
+        contradictedId: p.contradictedId,
+        qualityBefore: p.qualityBefore,
+        qualityAfter: p.qualityAfter,
+      })),
+      ...(run.receiptPath ? { receiptPath: run.receiptPath } : {}),
+    };
   } catch (err) {
     console.warn('[consolidation] Step 4 contradiction detection failed:', err);
   }
