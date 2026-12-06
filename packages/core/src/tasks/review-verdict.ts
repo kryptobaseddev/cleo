@@ -10,9 +10,11 @@
  * criterion, bound to that head and to the packet it was given.
  *
  * Authorship is the task's work claim (T12502): the current claim holder,
- * every holder a hand-off or take-over replaced, and the session that
- * created the task. Git identity cannot serve, since every agent pushes under
- * one GitHub account. A reviewer whose session or agent id is among them is
+ * every holder a hand-off or take-over replaced, and the filer: the session
+ * and `CLEO_AGENT_ID` that ran `cleo add` (recorded in the task's provenance
+ * since T14718). A coordinator-filed task therefore always has an author, and
+ * the coordinator that filed it can never review it. Git identity cannot
+ * serve, since every agent pushes under one GitHub account. A reviewer whose session or agent id is among them is
  * refused, and a task with no recorded author refuses every verdict.
  *
  * Verdicts are task audit rows (`review.verdict`), written only by
@@ -409,7 +411,7 @@ export async function buildReviewPacket(
  * The identities that authored a task (T14122): its current claim holder,
  * every session that ever claimed it, including a claim since released or
  * refocused (T14213), every holder a hand-off or take-over replaced, and the
- * session that created it.
+ * filer: the session and agent id that created it (T14718).
  *
  * @param task - The task.
  * @param claimRows - Its claim audit rows ({@link CLAIM_AUTHOR_ACTIONS}); a row's `action`, when given, keeps a forced release's releaser out (T14213).
@@ -428,7 +430,7 @@ export function reviewAuthors(
     if (typeof holder?.agentId === 'string' && holder.agentId !== '') agents.add(holder.agentId);
   };
   add(task.claim);
-  add({ sessionId: task.provenance?.sessionId });
+  add({ sessionId: task.provenance?.sessionId, agentId: task.provenance?.createdBy });
   for (const row of claimRows) {
     for (const json of [row.beforeJson, row.afterJson]) {
       if (json === null) continue;

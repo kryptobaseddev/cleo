@@ -18,6 +18,7 @@ import {
   seedTasks,
   type TestDbEnv,
 } from '../../store/__tests__/test-db-helper.js';
+import { addTask } from '../add.js';
 import { checkPrTaskLinkage, reviewedDirectiveLinkage } from '../evidence.js';
 import {
   acTextSha256,
@@ -294,6 +295,60 @@ describe('recording a verdict (T14122)', () => {
     await expect(record()).rejects.toThrow(/has no recorded author/);
     vi.stubEnv('CLEO_SESSION_ID', '');
     await expect(record()).rejects.toThrow(/reviewer’s own CLEO session/);
+  });
+
+  it('a coordinator-filed task nobody claimed has its filer as author: a non-author verdict is recorded, the filer is refused (T14718)', async () => {
+    // The coordinator files the task under its own session and agent id.
+    const coordinator = await bindTestSession(env, 'ses_coordinator');
+    vi.stubEnv('CLEO_AGENT_ID', 'coordinator-lead');
+    const { task } = await addTask(
+      {
+        title: 'Coordinator-filed fix',
+        description: 'Filed by the lead, delivered without a claim',
+        acceptance: ['the fix ships'],
+        skipContainmentInvariant: true,
+      },
+      env.tempDir,
+      env.accessor,
+    );
+    expect(task.provenance).toEqual({
+      createdBy: 'coordinator-lead',
+      modifiedBy: null,
+      sessionId: coordinator,
+    });
+    const created = await env.accessor.queryAuditLog({
+      taskIds: [task.id],
+      actions: ['task_created'],
+    });
+    expect(created.map((r) => r.sessionId)).toEqual([coordinator]);
+
+    const recordOn = async (): Promise<ReviewVerdict> => {
+      const packet = await buildReviewPacket(env.tempDir, 7, task.id, stubGh([HEAD]));
+      return recordReviewVerdict(
+        env.tempDir,
+        {
+          prNumber: 7,
+          taskId: task.id,
+          ac: 'AC1',
+          verdict: 'met',
+          reason: 'The diff ships the fix.',
+          packetSha256: packet.packetSha256,
+        },
+        { deps: stubGh([HEAD]) },
+      );
+    };
+
+    // AC2: the filer reviews its own work: refused by session, then by agent id.
+    await expect(recordOn()).rejects.toThrow(/is an author of/);
+    await bindTestSession(env, 'ses_other');
+    await expect(recordOn()).rejects.toThrow(/agent coordinator-lead\) is an author of/);
+
+    // A non-author reviewer records without anyone running `cleo claim`.
+    const reviewer = await bindTestSession(env, 'ses_reviewer');
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    const v = await recordOn();
+    expect(v.reviewer).toEqual({ sessionId: reviewer, agentId: 'agent-reviewer' });
+    expect(v.authors).toEqual({ sessionIds: [coordinator], agentIds: ['coordinator-lead'] });
   });
 
   it('the no-author fix runs as written: the delivering session claims a BLOCKED task, then the reviewer records (T14300)', async () => {

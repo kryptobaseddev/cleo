@@ -11,6 +11,7 @@ import type {
   Task,
   TaskKind,
   TaskPriority,
+  TaskProvenance,
   TaskScope,
   TaskSeverity,
   TaskSize,
@@ -895,6 +896,19 @@ async function hasNoTasks(cwd: string | undefined, accessor?: DataAccessor): Pro
 }
 
 /**
+ * The identity filing a task (T14718): the caller's bound CLEO session and its
+ * `CLEO_AGENT_ID`, or `null` when neither is known. Never the newest active
+ * session: an unbound caller is attributed to nobody (T12500).
+ */
+async function resolveFiler(cwd?: string): Promise<TaskProvenance | null> {
+  const { resolveBoundSessionId } = await import('../store/session-store.js');
+  const sessionId = await resolveBoundSessionId(cwd);
+  const agentId = process.env['CLEO_AGENT_ID'] || null;
+  if (sessionId === null && agentId === null) return null;
+  return { createdBy: agentId, modifiedBy: null, sessionId };
+}
+
+/**
  * Add a new task to the todo file.
  * @task T4460
  */
@@ -1717,6 +1731,13 @@ export async function addTask(
     task.completedAt = now;
   }
 
+  // T14718: record the filer. The session (and CLEO_AGENT_ID) that runs `add`
+  // is the task's author for review purposes (`reviewAuthors`), so a task a
+  // coordinator files and a worker delivers without claiming still has a
+  // provable author, and the filer can never review it.
+  const filer = await resolveFiler(cwd);
+  if (filer !== null) task.provenance = filer;
+
   // Auto-initialize verification metadata on task creation (T061).
   // Only for non-epic tasks when verification is enabled in config.
   // Epics are containers and do not go through verification gates themselves.
@@ -1868,6 +1889,7 @@ export async function addTask(
       action: 'task_created',
       taskId,
       actor: 'system',
+      ...(task.provenance?.sessionId ? { sessionId: task.provenance.sessionId } : {}),
       details: {
         title: options.title,
         status,
