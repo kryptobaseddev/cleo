@@ -9,6 +9,8 @@ import { randomBytes } from 'node:crypto';
 import type {
   Session,
   SessionEndParams,
+  SessionEndStaleExclusion,
+  SessionEndStaleResult,
   SessionGcParams,
   SessionGcResult,
   SessionListParams,
@@ -31,6 +33,7 @@ import {
   requireOwnedSessionForEnd,
   resolveBoundSession,
   sessionLastSeenMs,
+  unbindSessionTerminals,
 } from '../store/session-store.js';
 import { runWithWriteActorOp } from '../store/sync/write-actor.js';
 import { sessionsHoldingLiveClaims } from '../task-work/claims.js';
@@ -737,6 +740,102 @@ export async function gcSessions(
   }
 
   return { orphaned, removed, locksReleased };
+}
+
+/** Test seams and caller identity for {@link endStaleSessions}. */
+export interface EndStaleSessionsOptions extends GcSessionsOptions {
+  /** Backup request for the batch (tests); defaults to the session-end snapshot. */
+  requestBackup?: (projectRoot: string) => Promise<unknown>;
+}
+
+/**
+ * Bulk-end stale sessions (T14708): `cleo session end --stale <age>`.
+ *
+ * Selects every active session idle — from `lastActivity`, else `startedAt` —
+ * for longer than `staleAgeMs` (never under {@link GC_RECENT_ACTIVITY_MS}),
+ * and keeps the caller's own session, a session holding a live claim lease,
+ * and one a live agent still runs (a live worker pid or an unexpired agent
+ * lease). Unlike `session gc` it marks the sessions `ended` and deletes
+ * nothing. With `apply` it ends each one (terminal bindings dropped, worktree
+ * locks released) and requests ONE backup snapshot for the whole batch, not
+ * one per session; without `apply` it writes nothing.
+ *
+ * @param projectRoot - Project root.
+ * @param params - The age as given (`stale`), its length in ms, and `apply`.
+ * @param opts - Caller identity and test seams.
+ * @returns The ended (or would-end) sessions, the kept ones and why.
+ * @task T14708
+ */
+export async function endStaleSessions(
+  projectRoot: string,
+  params: { stale: string; staleAgeMs: number; apply?: boolean },
+  opts: EndStaleSessionsOptions = {},
+): Promise<SessionEndStaleResult> {
+  const accessor = await getTaskAccessor(projectRoot);
+  const sessions = await readSessions(projectRoot, accessor);
+  const now = opts.now ?? Date.now();
+  const maxAgeMs = Math.max(params.staleAgeMs, GC_RECENT_ACTIVITY_MS);
+  let callerSessionId = opts.callerSessionId;
+  if (callerSessionId === undefined) {
+    try {
+      callerSessionId = (await resolveBoundSession(projectRoot))?.session.id ?? null;
+    } catch {
+      callerSessionId = null;
+    }
+  }
+
+  const active = sessions.filter((s: Session) => s.status === 'active');
+  const idle = active.filter((s) => now - sessionLastSeenMs(s) > maxAgeMs);
+  const working = await sessionsHoldingLiveClaims(
+    projectRoot,
+    idle.map((s) => s.id),
+    new Date(now).toISOString(),
+  );
+  const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
+  const isAlive = opts.isAlive ?? (await import('../store/pid-alive.js')).isPidAlive;
+  const live = await sessionsWithLiveAgent(await listWorkerRecords(projectRoot), now, isAlive);
+
+  const excluded: Array<{ sessionId: string; reason: SessionEndStaleExclusion }> = [];
+  const stale: Session[] = [];
+  for (const s of idle) {
+    const reason: SessionEndStaleExclusion | null =
+      s.id === callerSessionId
+        ? 'caller'
+        : working.has(s.id)
+          ? 'live-claim'
+          : live.has(s.id)
+            ? 'live-agent'
+            : null;
+    if (reason) excluded.push({ sessionId: s.id, reason });
+    else stale.push(s);
+  }
+  const result: SessionEndStaleResult = {
+    stale: params.stale,
+    ended: stale.map((s) => s.id),
+    excluded,
+    recent: active.length - idle.length,
+    locksReleased: [],
+    backupRequested: false,
+    dryRun: !params.apply,
+  };
+  if (!params.apply || stale.length === 0) return result;
+
+  const { releaseSessionWorktreeLocks } = await import('../spawn/worktree-lock-holder.js');
+  const endedAt = new Date(now).toISOString();
+  for (const s of stale) {
+    await accessor.upsertSingleSession({ ...s, status: 'ended', endedAt });
+    try {
+      await unbindSessionTerminals(s.id, projectRoot);
+    } catch {
+      // Best-effort: resolution ignores bindings to non-active sessions anyway.
+    }
+    result.locksReleased.push(...releaseSessionWorktreeLocks(projectRoot, s.id));
+  }
+  const requestBackup =
+    opts.requestBackup ?? (await import('./session-end-snapshot.js')).requestSessionEndSnapshot;
+  await requestBackup(projectRoot);
+  result.backupRequested = true;
+  return result;
 }
 
 export type {

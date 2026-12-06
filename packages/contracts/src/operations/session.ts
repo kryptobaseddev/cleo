@@ -629,6 +629,34 @@ export interface SessionEndParams {
    * @task T12500
    */
   sessionId?: string;
+  /**
+   * Bulk-end mode (T14708): an idle age such as `7d` or `12h`. Every active
+   * session idle longer than this is selected instead of the caller's own
+   * session; `note`, `nextAction`, `sessionSummary` and `sessionId` are
+   * ignored. Nothing is written unless `apply` is true.
+   */
+  stale?: string;
+  /** With `stale`: end the selected sessions. Without it the call is a dry run. */
+  apply?: boolean;
+}
+/** Why a session idle past the `stale` age was still kept (T14708). */
+export type SessionEndStaleExclusion = 'caller' | 'live-claim' | 'live-agent';
+/** Result of `session.end` in bulk-end mode (`stale`, T14708). */
+export interface SessionEndStaleResult {
+  /** The idle age the sessions were selected by. */
+  stale: string;
+  /** Sessions ended (in a dry run, that would be). Their records are kept. */
+  ended: string[];
+  /** Sessions idle past the age that were kept, with the reason. */
+  excluded: Array<{ sessionId: string; reason: SessionEndStaleExclusion }>;
+  /** Active sessions inside the age, never selected. */
+  recent: number;
+  /** Tasks whose worktree locks the ended sessions released. */
+  locksReleased: string[];
+  /** True when one backup snapshot was requested for the whole batch. */
+  backupRequested: boolean;
+  /** True when nothing was written. */
+  dryRun: boolean;
 }
 /** Result of `session.end`. */
 export interface SessionEndResult {
@@ -808,7 +836,7 @@ export type SessionOps = {
   readonly 'handoff.show': readonly [SessionHandoffShowParams, SessionHandoffShowResult | null];
   readonly 'briefing.show': readonly [SessionBriefingShowParams, SessionBriefingShowResult];
   readonly start: readonly [SessionStartParams, SessionStartResult];
-  readonly end: readonly [SessionEndParams, SessionEndResult];
+  readonly end: readonly [SessionEndParams, SessionEndResult | SessionEndStaleResult];
   readonly resume: readonly [SessionResumeParams, SessionResumeResult];
   readonly suspend: readonly [SessionSuspendParams, SessionSuspendResult];
   readonly gc: readonly [SessionGcParams, SessionGcResult];

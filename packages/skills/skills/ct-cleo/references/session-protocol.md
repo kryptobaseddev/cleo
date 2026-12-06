@@ -68,6 +68,19 @@ for an epic or saga, or the spawner of other sessions) or a human session,
 and takes no backup snapshot. Every `session gc` skips the caller's own
 session and any session active in the last hour.
 
+To end many stale sessions of any kind without deleting them (`session gc`
+also removes old ended sessions), bulk-end by idle age:
+
+```bash
+cleo session end --stale 7d --dry-run   # list only (the default); writes nothing
+cleo session end --stale 7d --apply     # mark them ended; one backup for the batch
+```
+
+It selects every active session idle past the age, keeps your own session,
+any session active within the age or the last hour, one holding a live claim
+lease and one a live worker pid or agent lease runs, and lists each kept
+session with its reason. Records stay; `cleo session resume <id>` reopens one.
+
 ## Research & Manifest Operations
 
 ### Output Requirements

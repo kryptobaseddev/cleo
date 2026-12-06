@@ -14,6 +14,7 @@
 
 import type {
   Session,
+  SessionEndStaleResult,
   SessionGcParams,
   SessionGcResult,
   SessionStartWarnings,
@@ -42,6 +43,7 @@ import {
   computeHandoff,
   type DebriefData,
   type DecisionRecord,
+  endStaleSessions,
   type FindSessionsParams,
   findSessions,
   gcSessions,
@@ -1086,6 +1088,47 @@ export async function sessionResume(
     // keeps its typed code and remedy.
     return (
       exodusRefusalToEngineResult(err) ??
+      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
+    );
+  }
+}
+
+/**
+ * Bulk-end stale sessions: `cleo session end --stale <age>` (T14708).
+ *
+ * Delegates selection and the write to the core {@link endStaleSessions}: an
+ * active session idle past `stale` is ended (its record kept) unless it is the
+ * caller's, holds a live claim lease, or a live agent still runs it. Without
+ * `apply` nothing is written; with it one backup is requested for the batch.
+ *
+ * @param projectRoot - Absolute path to the project root
+ * @param params - The idle age (`7d`, `12h`, `30m`) and `apply`
+ * @returns EngineResult with the ended (or would-end) and kept sessions
+ *
+ * @task T14708
+ */
+export async function sessionEndStale(
+  projectRoot: string,
+  params: { stale: string; apply?: boolean },
+): Promise<EngineResult<SessionEndStaleResult>> {
+  let staleAgeMs: number;
+  try {
+    const { parseDurationMs } = await import('../gc/transcript.js');
+    staleAgeMs = parseDurationMs(params.stale);
+  } catch (err) {
+    // @sync-invariant none:input-shape an unparseable --stale age is refused before any session is read or written
+    return engineError('E_INVALID_INPUT', (err as Error).message, {
+      fix: 'cleo session end --stale 7d --dry-run',
+    });
+  }
+  try {
+    return engineSuccess(
+      await endStaleSessions(projectRoot, { stale: params.stale, staleAgeMs, apply: params.apply }),
+    );
+  } catch (err) {
+    return (
+      exodusRefusalToEngineResult(err) ??
+      // @sync-invariant none:input-shape the store could not be opened, so no session was written
       engineError('E_NOT_INITIALIZED', 'Task database not initialized')
     );
   }

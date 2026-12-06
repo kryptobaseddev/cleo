@@ -1927,6 +1927,8 @@ export type {
   SessionDecisionLogResult,
   SessionEndParams,
   SessionEndResult,
+  SessionEndStaleExclusion,
+  SessionEndStaleResult,
   SessionFindParams,
   SessionFindResult,
   SessionGcParams,

@@ -182,8 +182,41 @@ const endCommand = defineCommand({
       description:
         'Optional path to write a derived markdown VIEW of the handoff (one-way; never read back by CLEO). Source of truth remains tasks.db + brain.db. Use `cleo briefing` to resume context. (T1593)',
     },
+    stale: {
+      type: 'string',
+      description:
+        'Bulk-end every active session idle longer than this age (7d, 12h, 30m) instead of your own; records are kept, never deleted. Keeps your session, sessions holding a live claim and sessions a live agent runs. Dry run unless --apply (T14708)',
+    },
+    'dry-run': {
+      type: 'boolean',
+      description:
+        'With --stale: list the sessions that would be ended and write nothing (default)',
+    },
+    apply: {
+      type: 'boolean',
+      description: 'With --stale: end the listed sessions, with one backup for the whole batch',
+    },
   },
   async run({ args }) {
+    if (args.stale !== undefined || args.apply || args['dry-run']) {
+      if (args.stale === undefined || (args.apply && args['dry-run'])) {
+        cliError(
+          'session end: --dry-run and --apply need --stale <age>, and only one of them.',
+          ExitCode.INVALID_INPUT,
+          { name: 'E_INVALID_INPUT', fix: 'cleo session end --stale 7d --dry-run' },
+          { operation: 'session.end' },
+        );
+        process.exit(ExitCode.INVALID_INPUT);
+      }
+      await dispatchFromCli(
+        'mutate',
+        'session',
+        'end',
+        { stale: args.stale, ...(args.apply ? { apply: true } : {}) },
+        { command: 'session', operation: 'session.end' },
+      );
+      return;
+    }
     const emitMarkdownPath = args['emit-markdown'] as string | undefined;
 
     if (emitMarkdownPath) {
