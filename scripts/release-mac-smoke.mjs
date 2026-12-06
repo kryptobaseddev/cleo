@@ -101,8 +101,14 @@ export const SMOKE_STEPS = Object.freeze([
   { argv: ['next'] },
   { argv: ['list', '--limit', '5'] },
   { argv: ['find', 'release'] },
-  // The newest doc with a slug is fetched below: blobs and attachments are copied.
-  { argv: ['docs', 'list', '--limit', '20'], save: { docSlug: 'data.attachments.*.slug' } },
+  // A doc with a slug is fetched below: blobs and attachments are copied. The
+  // project listing holds every attachment, newest first, and slug-less ones
+  // (preserved worker reports, T14694) can fill any newest-first window, so
+  // order by slug: slug-bearing rows come first (T14702).
+  {
+    argv: ['docs', 'list', '--limit', '20', '--orderBy', 'slug'],
+    save: { docSlug: 'data.attachments.*.slug' },
+  },
   { argv: ['memory', 'find', 'release'] },
   { argv: ['nexus', 'status'] },
   { argv: ['doctor'] },
