@@ -14,12 +14,16 @@
  *   DC-7: triggerManualDream bypasses thresholds and always runs
  *   DC-8: dreamInFlight guard prevents concurrent overlapping runs
  *   DC-9: checkVolumeTrigger and checkIdleTrigger are independently correct
+ *   AUTO-1..3: brain.dream.auto switch (T13058) — off by default, on restores
+ *
+ * DC-1..DC-9 run with `brain.dream.auto: true` (the switch restores the
+ * automatic triggers they cover).
  *
  * @task T628
  * @epic T627
  */
 
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // Set test timeout: real SQLite + consolidation pipeline can be slow.
@@ -116,6 +120,17 @@ async function insertRetrievalLog(dir: string, minutesAgo: number): Promise<void
 }
 
 /**
+ * Write the project config's `brain.dream.auto` switch (T13058);
+ * `undefined` writes an empty config so the default applies.
+ */
+async function setAutoDream(dir: string, auto: boolean | undefined): Promise<void> {
+  const cleoDir = join(dir, '.cleo');
+  await mkdir(cleoDir, { recursive: true });
+  const config = auto === undefined ? {} : { brain: { dream: { auto } } };
+  await writeFile(join(cleoDir, 'config.json'), JSON.stringify(config));
+}
+
+/**
  * Count rows in `brain_consolidation_events`.
  */
 async function countConsolidationEvents(dir: string): Promise<number> {
@@ -141,6 +156,8 @@ async function countConsolidationEvents(dir: string): Promise<number> {
 beforeEach(async () => {
   tempDir = await mkdtemp(join(tmpdir(), 'cleo-dream-cycle-'));
   process.env['CLEO_DIR'] = join(tempDir, '.cleo');
+  // T13058: automatic triggers are off by default; these tests cover them on.
+  await setAutoDream(tempDir, true);
   // Reset in-process dream state before every test
   const { _resetDreamState } = await import('../dream-cycle.js');
   _resetDreamState();
@@ -449,5 +466,57 @@ describe('Dream Cycle — T734 sleep consolidation Step 10 (real SQLite, no mock
     expect(result).toBeDefined();
     expect(typeof result.deduplicated).toBe('number');
     expect(typeof result.edgesStrengthened).toBe('number');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T13058: brain.dream.auto switch
+// ---------------------------------------------------------------------------
+
+describe('Dream Cycle — brain.dream.auto switch (T13058)', () => {
+  it('AUTO-1: default config never starts Dream A and says why', async () => {
+    await setAutoDream(tempDir, undefined);
+    await initBrainDb(tempDir);
+    await insertObservations(tempDir, 11);
+    const before = await countConsolidationEvents(tempDir);
+
+    const { AUTO_DREAM_OFF_REASON, checkAndDream, getDreamStatus } = await import(
+      '../dream-cycle.js'
+    );
+    const result = await checkAndDream(tempDir, { volumeThreshold: 10, inline: true });
+
+    expect(result.triggered).toBe(false);
+    expect(result.tier).toBeNull();
+    expect(result.skippedReason).toBe(AUTO_DREAM_OFF_REASON);
+    expect(result.skippedReason).toContain('brain.dream.auto');
+    expect(await countConsolidationEvents(tempDir)).toBe(before);
+
+    const status = await getDreamStatus(tempDir);
+    expect(status.autoDreamEnabled).toBe(false);
+    expect(status.autoDreamSkippedReason).toBe(AUTO_DREAM_OFF_REASON);
+  });
+
+  it('AUTO-2: brain.dream.auto=false also skips', async () => {
+    await setAutoDream(tempDir, false);
+    const { isAutoDreamEnabled } = await import('../dream-cycle.js');
+    expect(await isAutoDreamEnabled(tempDir)).toBe(false);
+  });
+
+  it('AUTO-3: brain.dream.auto=true restores the automatic trigger', async () => {
+    await setAutoDream(tempDir, true);
+    await initBrainDb(tempDir);
+    await insertObservations(tempDir, 11);
+    const before = await countConsolidationEvents(tempDir);
+
+    const { checkAndDream, getDreamStatus } = await import('../dream-cycle.js');
+    const result = await checkAndDream(tempDir, { volumeThreshold: 10, inline: true });
+
+    expect(result.triggered).toBe(true);
+    expect(result.tier).toBe('volume');
+    expect(await countConsolidationEvents(tempDir)).toBeGreaterThan(before);
+
+    const status = await getDreamStatus(tempDir);
+    expect(status.autoDreamEnabled).toBe(true);
+    expect(status.autoDreamSkippedReason).toBeNull();
   });
 });

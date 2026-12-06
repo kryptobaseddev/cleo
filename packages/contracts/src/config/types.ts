@@ -342,6 +342,26 @@ export interface BrainLlmExtractionConfig {
 }
 
 /**
+ * Automatic dream-cycle switch (T13058 · D11255).
+ *
+ * Gates every automatic run of both dream pipelines: Dream A
+ * (`checkAndDream` → `runConsolidation`, fired by the sentient daemon tick and
+ * the opportunistic briefing trigger) and Dream B (`runDreamCycle`, the
+ * daemon's LLM synthesis pass). Manual verbs (`cleo memory dream --apply`,
+ * `cleo memory consolidate --apply`) are not affected.
+ */
+export interface BrainDreamConfig {
+  /**
+   * Whether the dream cycles may start on their own. Off by default: an
+   * automatic run can hard-delete rows, rewrite narratives and evict
+   * candidates. Set `brain.dream.auto: true` to restore automatic runs.
+   *
+   * @defaultValue false
+   */
+  auto: boolean;
+}
+
+/**
  * Brain (BRAIN memory system) configuration.
  * Controls automated memory capture, embedding generation, memory bridge
  * refresh behavior, and session summarization.
@@ -381,6 +401,12 @@ export interface BrainConfig {
    * @defaultValue { enabled: true, model: IMPLICIT_FALLBACK_MODEL, minImportance: 0.6, maxExtractions: 7, maxTranscriptChars: 60000 }
    */
   llmExtraction?: BrainLlmExtractionConfig;
+  /**
+   * Automatic dream-cycle switch (T13058). See {@link BrainDreamConfig}.
+   *
+   * @defaultValue { auto: false }
+   */
+  dream?: BrainDreamConfig;
 }
 
 /**
@@ -1278,8 +1304,9 @@ export interface BriefingConfig {
    * Whether `cleo briefing` opportunistically triggers a dream cycle after
    * computing the briefing response.
    *
-   * The dream cycle is always subject to its own 5-minute cooldown guard and
-   * never blocks the briefing response.
+   * The trigger fires only when the caller opts in and `brain.dream.auto` is
+   * `true` (off by default, T13058); the dream cycle is then still subject to
+   * its own 5-minute cooldown guard and never blocks the briefing response.
    *
    * @defaultValue true
    */

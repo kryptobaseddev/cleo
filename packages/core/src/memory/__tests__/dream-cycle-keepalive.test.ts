@@ -56,6 +56,12 @@ vi.mock('../brain-lifecycle.js', () => ({
   }),
 }));
 
+// T13058: automatic dream runs are off by default; this suite covers the
+// dispatch path, so it runs with brain.dream.auto on.
+vi.mock('../../config.js', () => ({
+  loadConfig: vi.fn().mockResolvedValue({ brain: { dream: { auto: true } } }),
+}));
+
 vi.mock('../../store/memory-sqlite.js', () => ({
   getBrainDb: vi.fn().mockResolvedValue({}),
   getBrainNativeDb: vi.fn().mockReturnValue(null),

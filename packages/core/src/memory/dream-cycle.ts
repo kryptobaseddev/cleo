@@ -98,6 +98,42 @@ export interface DreamCycleOptions {
 }
 
 // ============================================================================
+// Automatic-run switch (T13058 · D11255)
+// ============================================================================
+
+/**
+ * Reason reported when an automatic dream run is skipped because
+ * `brain.dream.auto` is off (the default).
+ *
+ * @task T13058
+ */
+export const AUTO_DREAM_OFF_REASON =
+  'automatic dream runs are off (brain.dream.auto=false); set brain.dream.auto to true to enable them, or run `cleo memory dream --apply` by hand';
+
+/**
+ * Whether the dream cycles may start on their own (`brain.dream.auto`).
+ *
+ * The single switch for every automatic Dream A (`checkAndDream`) and
+ * Dream B (`runDreamCycle`) run, whatever host fires them. Defaults to
+ * `false`; an unreadable config also reads as `false`, so a failure never
+ * starts a destructive run.
+ *
+ * @param projectRoot - Project root whose layered config is read.
+ * @returns `true` only when `brain.dream.auto` is explicitly `true`.
+ *
+ * @task T13058
+ */
+export async function isAutoDreamEnabled(projectRoot: string): Promise<boolean> {
+  try {
+    const { loadConfig } = await import('../config.js');
+    const config = await loadConfig(projectRoot);
+    return config.brain?.dream?.auto === true;
+  } catch {
+    return false;
+  }
+}
+
+// ============================================================================
 // Core helpers
 // ============================================================================
 
@@ -303,6 +339,9 @@ async function dispatchDream(
 /**
  * Evaluate all three trigger tiers and fire the dream cycle when any triggers.
  *
+ * Never fires while `brain.dream.auto` is off (the default, T13058): the
+ * result is then skipped with {@link AUTO_DREAM_OFF_REASON}.
+ *
  * Tier evaluation order: volume → idle → (cron is timer-based, not checked here).
  *
  * Idempotency guards:
@@ -321,6 +360,12 @@ export async function checkAndDream(
 ): Promise<DreamCheckResult> {
   const volumeThreshold = opts.volumeThreshold ?? VOLUME_THRESHOLD_DEFAULT;
   const idleThresholdMinutes = opts.idleThresholdMinutes ?? IDLE_MINUTES_DEFAULT;
+
+  // T13058: automatic runs are off unless brain.dream.auto is true. Checked
+  // here, at the entry every automatic host calls, so no host can bypass it.
+  if (!(await isAutoDreamEnabled(projectRoot))) {
+    return { triggered: false, tier: null, skippedReason: AUTO_DREAM_OFF_REASON };
+  }
 
   // Ensure brain.db is open before calling synchronous trigger helpers.
   // getBrainDb is idempotent — safe to call when DB is already open.
@@ -450,6 +495,10 @@ export interface DreamStatus {
   dreamInFlight: boolean;
   /** Last error message encountered by the dream cycle, if any. */
   lastError: string | null;
+  /** Whether automatic dream runs are on (`brain.dream.auto`, T13058). */
+  autoDreamEnabled: boolean;
+  /** Why automatic runs are skipped, or null when they are on (T13058). */
+  autoDreamSkippedReason: string | null;
   /**
    * `true` when the dream cycle is considered overdue:
    *   - More than `volumeThreshold * 5` new observations since last consolidation, OR
@@ -462,10 +511,11 @@ export interface DreamStatus {
  * Return the current dream-cycle engine liveness status.
  *
  * Used by `cleo memory dream --status` to check whether the consolidation
- * pipeline is running at a healthy cadence. Exits with code 1 when `isOverdue=true`.
+ * pipeline is running at a healthy cadence. Read-only: the command reports
+ * `isOverdue` in its payload and exits 0 (T13058).
  *
  * @param projectRoot - Absolute path to the CLEO project root.
- * @returns DreamStatus with all 8 named fields populated.
+ * @returns DreamStatus with every named field populated.
  *
  * @task T1895
  */
@@ -473,6 +523,9 @@ export async function getDreamStatus(projectRoot: string): Promise<DreamStatus> 
   const OVERDUE_VOLUME_MULTIPLIER = 5;
   const OVERDUE_AGE_HOURS = 24;
   const TICK_ALIVE_WINDOW_MINUTES = 90;
+
+  const autoDreamEnabled = await isAutoDreamEnabled(projectRoot);
+  const autoDreamSkippedReason = autoDreamEnabled ? null : AUTO_DREAM_OFF_REASON;
 
   // Ensure brain.db is open so synchronous helpers can access it.
   try {
@@ -487,6 +540,8 @@ export async function getDreamStatus(projectRoot: string): Promise<DreamStatus> 
       lastTickAt: null,
       dreamInFlight,
       lastError: 'brain.db unavailable',
+      autoDreamEnabled,
+      autoDreamSkippedReason,
       isOverdue: false,
     };
   }
@@ -539,6 +594,8 @@ export async function getDreamStatus(projectRoot: string): Promise<DreamStatus> 
     lastTickAt,
     dreamInFlight,
     lastError: null,
+    autoDreamEnabled,
+    autoDreamSkippedReason,
     isOverdue: overdueByVolume || overdueByAge,
   };
 }

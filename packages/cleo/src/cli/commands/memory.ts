@@ -1124,18 +1124,44 @@ const codeForMemoryCommand = defineCommand({
   },
 });
 
-/** cleo memory consolidate — run the full brain consolidation pipeline on demand */
+/**
+ * cleo memory consolidate — run the full brain consolidation pipeline on
+ * demand. Destructive, so a bare run refuses and writes nothing; `--apply`
+ * runs it (T13058).
+ */
 const consolidateCommand = defineCommand({
   meta: {
     name: 'consolidate',
     description:
-      'Run the full brain consolidation pipeline: dedup, quality recompute, tier promotion, ' +
-      'contradiction detection, soft eviction, graph strengthening, summary generation. ' +
-      'Equivalent to the session-end sleep-time consolidation but triggered on demand.',
+      'DESTRUCTIVE: runs the full brain consolidation pipeline (Dream A) on the live BRAIN ' +
+      'store now: dedup, quality recompute, tier promotion, contradiction detection, ' +
+      'soft eviction, graph strengthening, summary generation. It deduplicates and evicts ' +
+      'memory rows (some hard-deleted, the deletions synced) and rewrites scores, tiers ' +
+      'and edges. Not undoable. A bare run refuses and writes nothing: pass --apply to ' +
+      'run it. Take `cleo backup add` first.',
   },
-  args: {},
-  async run() {
+  args: {
+    apply: {
+      type: 'boolean',
+      description:
+        'Run the destructive consolidation pipeline (deletes and evicts memory rows, ' +
+        'rewrites scores and edges). Without --apply the command refuses.',
+      default: false,
+    },
+  },
+  async run({ args }) {
     const root = getProjectRoot();
+
+    // T13058: consolidation deletes and rewrites live memory, so it never runs by default.
+    if (!args.apply) {
+      cliError(
+        'cleo memory consolidate is destructive: it deduplicates and evicts memory rows (some hard-deleted, the deletions synced) and rewrites scores, tiers and edges. Nothing was run. Pass --apply to run it (take `cleo backup add` first).',
+        'E_VALIDATION',
+        { name: 'E_VALIDATION' },
+      );
+      process.exitCode = 1;
+      return;
+    }
 
     try {
       const result = await runConsolidation(root);
@@ -1172,7 +1198,10 @@ const dreamCommand = defineCommand({
         'Return engine liveness status as JSON instead of triggering a dream cycle. ' +
         'Fields: lastConsolidatedAt, observationsSinceLastConsolidation, ' +
         'idleMinutesSinceLastRetrieval, tickLoopAlive, lastTickAt, dreamInFlight, ' +
-        'lastError, isOverdue. Exits with code 1 when isOverdue=true.',
+        'lastError, isOverdue, autoDreamEnabled (brain.dream.auto) and ' +
+        'autoDreamSkippedReason (why automatic runs are skipped, or null). Read-only: ' +
+        'exits 0 and reports an overdue cycle in isOverdue; exits 1 only when the ' +
+        'status cannot be read.',
       default: false,
     },
     apply: {
@@ -1189,10 +1218,10 @@ const dreamCommand = defineCommand({
     if (args.status) {
       try {
         const status = await getDreamStatus(root);
+        // T13058: a status read reports overdue in the payload and exits 0; with
+        // brain.dream.auto off nothing consolidates on its own, so overdue is the
+        // expected state, not an error.
         cliOutput(status, { command: 'memory-dream-status', operation: 'memory.dream.status' });
-        if (status.isOverdue) {
-          process.exit(1);
-        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         cliError(`Dream status check failed: ${message}`, 'E_INTERNAL', { name: 'E_INTERNAL' });
@@ -1612,7 +1641,9 @@ const dedupScanCommand = defineCommand({
     apply: {
       type: 'boolean',
       description:
-        'Run full consolidation to merge duplicates (calls cleo memory consolidate internally)',
+        'DESTRUCTIVE: run the full consolidation pipeline (cleo memory consolidate --apply) ' +
+        'to merge duplicates; it also evicts and hard-deletes memory rows. Without --apply ' +
+        'the scan only reports and writes nothing.',
     },
   },
   async run({ args }) {

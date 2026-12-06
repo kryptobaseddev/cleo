@@ -209,7 +209,14 @@ export interface DreamCycleDigest {
  */
 export interface DreamCycleOutcome {
   /** How the cycle ended. */
-  kind: 'killed' | 'no-api-key' | 'no-observations' | 'no-clusters' | 'completed' | 'error';
+  kind:
+    | 'killed'
+    | 'auto-off'
+    | 'no-api-key'
+    | 'no-observations'
+    | 'no-clusters'
+    | 'completed'
+    | 'error';
   /** Human-readable detail. */
   detail: string;
   /** Digest of what was processed (present on `completed` outcomes). */
@@ -981,7 +988,8 @@ async function describeDreamLlmResolution(projectRoot: string): Promise<string> 
  * Run one full dream cycle.
  *
  * Steps:
- *   1. Kill-switch check.
+ *   1. Kill-switch check, then the `brain.dream.auto` switch (off by
+ *      default, T13058): when off the outcome is `auto-off`.
  *   2. Resolve LLM client (daemon provider config + credentials).
  *   3. Collect observations from the last 24 h.
  *   4. Cluster by Jaccard similarity.
@@ -1089,6 +1097,13 @@ export async function runDreamCycle(options: DreamCycleOptions): Promise<DreamCy
       kind: 'killed',
       detail: 'killSwitch active — dream cycle skipped',
     };
+  }
+
+  // Step 1b (T13058 · D11255): Dream B only ever runs automatically, so it
+  // runs only while brain.dream.auto is true (off by default).
+  const { AUTO_DREAM_OFF_REASON, isAutoDreamEnabled } = await import('../memory/dream-cycle.js');
+  if (!(await isAutoDreamEnabled(projectRoot))) {
+    return { kind: 'auto-off', detail: AUTO_DREAM_OFF_REASON };
   }
 
   // Step 2: resolve LLM client + model.
