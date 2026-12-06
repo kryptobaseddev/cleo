@@ -12,6 +12,7 @@
  * @epic T1566
  */
 
+import { existsSync } from 'node:fs';
 import type {
   Session,
   SessionEndStaleResult,
@@ -25,7 +26,7 @@ import type { GlobalInstructionRefreshReport } from '@cleocode/contracts/caamp-m
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { SESSION_JOURNAL_SCHEMA_VERSION } from '@cleocode/contracts/session-journal.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
-import { exodusRefusalToEngineResult } from '../errors-to-engine.js';
+import { cleoErrorToEngineResult, exodusRefusalToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { paginate } from '../pagination.js';
 import { type ContextInjectionData, injectContext } from '../sessions/context-inject.js';
@@ -81,6 +82,7 @@ import {
   sessionUnboundMessage,
   unbindSessionTerminals,
 } from '../store/session-store.js';
+import { getDbPath } from '../store/sqlite.js';
 import { runWithWriteActorOp } from '../store/sync/write-actor.js';
 import {
   getTaskHistory,
@@ -1121,17 +1123,40 @@ export async function sessionEndStale(
       fix: 'cleo session end --stale 7d --dry-run',
     });
   }
+  // Only a missing store is "not initialized"; any other failure keeps its own code.
+  if (!existsSync(getDbPath(projectRoot))) {
+    // @sync-invariant none:input-shape no task store exists, so no session was read or written
+    return engineError('E_NOT_INITIALIZED', 'Task database not initialized', {
+      fix: 'cleo init',
+    });
+  }
+  let result: SessionEndStaleResult;
   try {
-    return engineSuccess(
-      await endStaleSessions(projectRoot, { stale: params.stale, staleAgeMs, apply: params.apply }),
-    );
+    result = await endStaleSessions(projectRoot, {
+      stale: params.stale,
+      staleAgeMs,
+      apply: params.apply,
+    });
   } catch (err) {
     return (
       exodusRefusalToEngineResult(err) ??
-      // @sync-invariant none:input-shape the store could not be opened, so no session was written
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
+      // @sync-invariant none:input-shape selection failed before any session was written; the error keeps its own code
+      cleoErrorToEngineResult(err, 'E_INTERNAL', 'Failed to end stale sessions')
     );
   }
+  if (result.failed) {
+    // A partial batch: name what was ended and the backup taken, not a blanket code.
+    // @sync-invariant none:input-shape reports a store write that already failed; the sessions ended before it stay ended
+    return engineError(
+      'E_INTERNAL',
+      `Ended ${result.ended.length} stale session(s), then failed on ${result.failed.sessionId}: ${result.failed.message}`,
+      {
+        fix: `cleo session end --stale ${params.stale} --dry-run`,
+        details: { ...result },
+      },
+    );
+  }
+  return engineSuccess(result);
 }
 
 /**

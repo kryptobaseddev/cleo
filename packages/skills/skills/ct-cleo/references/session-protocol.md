@@ -78,8 +78,11 @@ cleo session end --stale 7d --apply     # mark them ended; one backup for the ba
 
 It selects every active session idle past the age, keeps your own session,
 any session active within the age or the last hour, one holding a live claim
-lease and one a live worker pid or agent lease runs, and lists each kept
-session with its reason. Records stay; `cleo session resume <id>` reopens one.
+lease, one a live worker pid or agent lease runs and one bound to a harness
+still running with its recorded start time (an idle lead or human tab), and
+lists each kept session with its reason. If a write fails partway, the error
+names the sessions already ended, and the batch backup is still taken. Records
+stay; `cleo session resume <id>` reopens one.
 
 ## Research & Manifest Operations
 

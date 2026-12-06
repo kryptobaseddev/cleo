@@ -640,7 +640,7 @@ export interface SessionEndParams {
   apply?: boolean;
 }
 /** Why a session idle past the `stale` age was still kept (T14708). */
-export type SessionEndStaleExclusion = 'caller' | 'live-claim' | 'live-agent';
+export type SessionEndStaleExclusion = 'caller' | 'live-claim' | 'live-agent' | 'live-harness';
 /** Result of `session.end` in bulk-end mode (`stale`, T14708). */
 export interface SessionEndStaleResult {
   /** The idle age the sessions were selected by. */
@@ -657,6 +657,11 @@ export interface SessionEndStaleResult {
   backupRequested: boolean;
   /** True when nothing was written. */
   dryRun: boolean;
+  /**
+   * The session whose end failed, stopping the batch; `ended` lists the ones
+   * ended before it, and the backup is still requested.
+   */
+  failed?: { sessionId: string; message: string };
 }
 /** Result of `session.end`. */
 export interface SessionEndResult {

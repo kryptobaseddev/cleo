@@ -33,6 +33,7 @@ import {
   requireOwnedSessionForEnd,
   resolveBoundSession,
   sessionLastSeenMs,
+  sessionsWithLiveHarness,
   unbindSessionTerminals,
 } from '../store/session-store.js';
 import { runWithWriteActorOp } from '../store/sync/write-actor.js';
@@ -746,6 +747,10 @@ export async function gcSessions(
 export interface EndStaleSessionsOptions extends GcSessionsOptions {
   /** Backup request for the batch (tests); defaults to the session-end snapshot. */
   requestBackup?: (projectRoot: string) => Promise<unknown>;
+  /** Binding-key liveness probe (tests); defaults to `isHarnessBindingLive`. */
+  isHarnessLive?: (bindingKey: string) => boolean;
+  /** Single-session writer (tests); defaults to the task accessor's upsert. */
+  writeSession?: (session: Session) => Promise<void>;
 }
 
 /**
@@ -754,11 +759,14 @@ export interface EndStaleSessionsOptions extends GcSessionsOptions {
  * Selects every active session idle — from `lastActivity`, else `startedAt` —
  * for longer than `staleAgeMs` (never under {@link GC_RECENT_ACTIVITY_MS}),
  * and keeps the caller's own session, a session holding a live claim lease,
- * and one a live agent still runs (a live worker pid or an unexpired agent
- * lease). Unlike `session gc` it marks the sessions `ended` and deletes
- * nothing. With `apply` it ends each one (terminal bindings dropped, worktree
- * locks released) and requests ONE backup snapshot for the whole batch, not
- * one per session; without `apply` it writes nothing.
+ * one a live agent still runs (a live worker pid or an unexpired agent lease)
+ * and one bound to a harness still running with its recorded start time (a
+ * lead's or human's idle harness tab). Unlike `session gc` it marks the
+ * sessions `ended` and deletes nothing. With `apply` it ends each one (terminal
+ * bindings dropped, worktree locks released) and requests ONE backup snapshot
+ * for the whole batch, not one per session; without `apply` it writes nothing.
+ * A write that fails stops the batch: `failed` names that session, `ended`
+ * lists the ones ended before it, and the backup is still requested.
  *
  * @param projectRoot - Project root.
  * @param params - The age as given (`stale`), its length in ms, and `apply`.
@@ -794,6 +802,11 @@ export async function endStaleSessions(
   const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
   const isAlive = opts.isAlive ?? (await import('../store/pid-alive.js')).isPidAlive;
   const live = await sessionsWithLiveAgent(await listWorkerRecords(projectRoot), now, isAlive);
+  const harnessed = await sessionsWithLiveHarness(
+    idle.map((s) => s.id),
+    projectRoot,
+    opts.isHarnessLive,
+  );
 
   const excluded: Array<{ sessionId: string; reason: SessionEndStaleExclusion }> = [];
   const stale: Session[] = [];
@@ -805,7 +818,9 @@ export async function endStaleSessions(
           ? 'live-claim'
           : live.has(s.id)
             ? 'live-agent'
-            : null;
+            : harnessed.has(s.id)
+              ? 'live-harness'
+              : null;
     if (reason) excluded.push({ sessionId: s.id, reason });
     else stale.push(s);
   }
@@ -822,8 +837,16 @@ export async function endStaleSessions(
 
   const { releaseSessionWorktreeLocks } = await import('../spawn/worktree-lock-holder.js');
   const endedAt = new Date(now).toISOString();
+  const writeSession = opts.writeSession ?? ((row: Session) => accessor.upsertSingleSession(row));
+  result.ended = [];
   for (const s of stale) {
-    await accessor.upsertSingleSession({ ...s, status: 'ended', endedAt });
+    try {
+      await writeSession({ ...s, status: 'ended', endedAt });
+    } catch (err) {
+      result.failed = { sessionId: s.id, message: (err as Error).message ?? String(err) };
+      break;
+    }
+    result.ended.push(s.id);
     try {
       await unbindSessionTerminals(s.id, projectRoot);
     } catch {

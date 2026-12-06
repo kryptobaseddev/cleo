@@ -18,7 +18,11 @@ import { CleoError } from '../errors.js';
 import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-scope.js';
 import { getCurrentConnectionSessionId } from '../sessions/connection-session-handle.js';
 import { generateSessionId, resolveSessionIdFromEnv } from '../sessions/session-id.js';
-import { resolveTerminalKeys, type TerminalKey } from '../sessions/terminal-identity.js';
+import {
+  isHarnessBindingLive,
+  resolveTerminalKeys,
+  type TerminalKey,
+} from '../sessions/terminal-identity.js';
 import { rowToSession } from './converters.js';
 import { noteSessionStatusWritten } from './db-helpers.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
@@ -1255,6 +1259,46 @@ export async function findSessionStartConflicts(
       // Only a store opened before the T12499 migration (no binding table or
       // column) falls back to the single-session guard; anything else is real.
       if (err instanceof Error && isMissingBindingSchema(err)) return legacy;
+      throw err;
+    }
+  });
+}
+
+/**
+ * The sessions, among `sessionIds`, bound to a harness process that still
+ * runs (T14708): a `harness:…` binding whose pid is alive with its recorded
+ * start time ({@link isHarnessBindingLive}). A store without the binding table
+ * has no bindings. Read-only.
+ *
+ * @param sessionIds - Sessions to check.
+ * @param cwd - Working directory for DB resolution.
+ * @param isLive - Binding-key liveness probe (tests). @defaultValue {@link isHarnessBindingLive}
+ * @returns The ids of sessions a live harness holds.
+ * @task T14708
+ */
+export async function sessionsWithLiveHarness(
+  sessionIds: readonly string[],
+  cwd?: string,
+  isLive: (key: string) => boolean = isHarnessBindingLive,
+): Promise<Set<string>> {
+  const live = new Set<string>();
+  if (sessionIds.length === 0) return live;
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    try {
+      const db = await getDb(scope.worktreeRoot);
+      const rows = await db
+        .select({
+          sessionId: sessionTerminalBindings.sessionId,
+          bindingKey: sessionTerminalBindings.bindingKey,
+        })
+        .from(sessionTerminalBindings)
+        .where(inArray(sessionTerminalBindings.sessionId, [...sessionIds]))
+        .all();
+      for (const r of rows) if (isLive(r.bindingKey)) live.add(r.sessionId);
+      return live;
+    } catch (err) {
+      if (err instanceof Error && isMissingBindingSchema(err)) return live;
       throw err;
     }
   });
