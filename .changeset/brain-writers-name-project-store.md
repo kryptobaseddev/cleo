@@ -19,5 +19,11 @@ queue was never worked and usage rows were dropped.
   `W_DERIVER_BATCH_FAILED` (also logged). The dream trigger and
   `cleo memory dream --status` report it as their skip reason and `lastError`,
   and sleep consolidation carries it as `dreamerUpgradeError`.
+- `cleo maintain` checks each registered project for its store before taking
+  the lock or opening it, records a project without one as failed with
+  `E_BRAIN_STORE_MISSING`, and moves on to the next project. Every sentient
+  tick refuses a project with no store instead of letting its task picker
+  create an empty one. `cleo brain maintenance` and `cleo memory consolidate`
+  keep the refusal's exit code, code name and fix.
 - The refusal names the fix: `cleo restore backup --id <id>` or `cleo init` in
   that project, or unregister a moved or removed project.

@@ -49,6 +49,12 @@ export const MAINTAIN_SKIP_LOCKED = 'E_MAINTAIN_LOCKED';
 /** Skip code: the registered project has no store on this machine. */
 export const MAINTAIN_SKIP_NO_STORE = 'E_MAINTAIN_NO_STORE';
 
+/**
+ * Failure code: the project has a `.cleo` directory but no store; nothing is
+ * opened or created, and no attempt row can be written (T14748).
+ */
+export const MAINTAIN_FAIL_NO_BRAIN_STORE = 'E_BRAIN_STORE_MISSING';
+
 /** Failure code: the consolidation threw; the attempt row is closed failed. */
 export const MAINTAIN_FAIL_CONSOLIDATION = 'E_MAINTAIN_CONSOLIDATION_FAILED';
 
@@ -279,6 +285,20 @@ export async function maintainProject(
     return report('skipped', {
       code: MAINTAIN_SKIP_NO_STORE,
       message: `no .cleo directory at ${cleoDir}`,
+    });
+  }
+
+  // T14748: a project whose `.cleo` has no store fails by name. Probed before
+  // the lock and `getDb`, which would create an empty store (or restore one)
+  // and report success with zero counts. No store, so no attempt row: the
+  // failure is recorded in the pass report.
+  try {
+    const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
+    assertProjectBrainStore(target.path);
+  } catch (err) {
+    return report('failed', {
+      code: MAINTAIN_FAIL_NO_BRAIN_STORE,
+      message: err instanceof Error ? err.message : String(err),
     });
   }
 

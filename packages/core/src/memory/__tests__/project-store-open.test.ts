@@ -145,8 +145,7 @@ describe('background brain writers name their project (T14748)', () => {
     await expect(runConsolidation(projA, null, 'maintenance')).rejects.toMatchObject({
       codeName: 'E_BRAIN_STORE_MISSING',
     });
-    const { checkAndDream, _resetDreamState } = await import('../dream-cycle.js');
-    _resetDreamState();
+    const { checkAndDream } = await import('../dream-cycle.js');
     const dream = await checkAndDream(projA, { volumeThreshold: 0, inline: true });
     expect(dream.triggered).toBe(false);
     expect(dream.skippedReason).toContain('E_BRAIN_STORE_MISSING');
