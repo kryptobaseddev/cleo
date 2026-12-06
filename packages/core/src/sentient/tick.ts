@@ -1299,9 +1299,26 @@ async function maybeTriggerDreamCycleScan(
  * they never affect the tick outcome.
  *
  * @param options - Tick options
+ * A project with no brain store does not tick: the outcome is `error` with
+ * the `E_BRAIN_STORE_MISSING` refusal as its detail, every tick, and nothing
+ * opens (creates) the store (T14748).
+ *
  * @returns The tick outcome (or an `error` outcome if the tick itself threw).
  */
 export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
+  // T14748: a project with no store does not tick. Probed every tick, before
+  // anything opens cleo.db: the task picker would create an empty store, and
+  // every later tick would read an empty queue instead of the missing store.
+  const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
+  try {
+    assertProjectBrainStore(options.projectRoot);
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    const { getLogger } = await import('../logger.js');
+    getLogger('sentient').warn({ projectRoot: options.projectRoot, error }, 'tick refused');
+    return { kind: 'error', taskId: null, detail: error };
+  }
+
   // T12001 (Never-OOM AC3): the whole tick — pick + spawn + the background
   // dream / deriver / hygiene / drift / worktree-prune scans — is db-heavy.
   // Gate the interval through the governor's `db-heavy` class; under memory
@@ -1324,19 +1341,6 @@ export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
       taskId: null,
       detail: `tickSkipped:pressure (db-heavy deferred, retryAfterMs=${dbHeavy.retryAfterMs})`,
     };
-  }
-
-  // T14748: probe the brain store once, before runTick: its task picker opens
-  // cleo.db, which creates an empty store, and the deriver would then report
-  // an empty queue instead of the missing store.
-  let brainStoreProbe: Error | null = null;
-  if (options.runDeriverBatch !== false) {
-    try {
-      const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
-      assertProjectBrainStore(options.projectRoot);
-    } catch (err) {
-      brainStoreProbe = err instanceof Error ? err : new Error(String(err));
-    }
   }
 
   let outcome: TickOutcome;
@@ -1373,9 +1377,7 @@ export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
     Promise.resolve()
       .then(async () => {
         try {
-          // T14748: THIS project's store; a missing one throws by name, even
-          // when this tick's task picker has since created an empty one.
-          if (brainStoreProbe) throw brainStoreProbe;
+          // T14748: THIS project's store (safeRunTick refused a missing one).
           const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
           const db = await openProjectBrainNativeDb(options.projectRoot);
           const { hasQueuePending } = await import('../deriver/status.js');

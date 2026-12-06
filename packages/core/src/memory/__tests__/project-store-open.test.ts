@@ -8,7 +8,7 @@
  *         tracking, maintenance) and creates none
  *   PS-4: default maintenance, consolidation and the dream trigger fail before
  *         any step can create the store
- *   PS-5: the tick reports a store missing at tick start (W_DERIVER_BATCH_FAILED)
+ *   PS-5: two consecutive ticks both refuse a missing store and never create it
  *
  * @task T14748
  */
@@ -154,18 +154,18 @@ describe('background brain writers name their project (T14748)', () => {
     expect(existsSync(storePath)).toBe(false);
   });
 
-  it('PS-5: the tick reports a store missing at tick start, even once its picker created one', async () => {
+  it('PS-5: every tick refuses a missing store, and nothing creates it', async () => {
+    const storePath = join(projA, '.cleo', 'cleo.db');
     const { getBrainDb } = await import('../../store/memory-sqlite.js');
-    const { WarningCollector, withWarningCollector } = await import('@cleocode/lafs');
     const { safeRunTick } = await import('../../sentient/tick.js');
-    const collector = new WarningCollector();
-
-    await withWarningCollector(collector, () =>
+    let picked = 0;
+    const tick = () =>
       safeRunTick({
         projectRoot: projA,
         statePath: join(projA, '.cleo', 'sentient-state.json'),
         // The real picker opens cleo.db, which creates an empty store.
         pickTask: async (root) => {
+          picked++;
           await getBrainDb(root);
           return null;
         },
@@ -177,18 +177,15 @@ describe('background brain writers name their project (T14748)', () => {
         stageDriftScan: null,
         dreamCycle: null,
         contextStalenessScan: null,
-      }),
-    );
+      });
 
-    // The deriver step is detached from the tick; wait for its warning.
-    let seen: string[] = [];
-    await vi.waitFor(() => {
-      seen = (collector.drain() ?? [])
-        .filter((w) => w.code === 'W_DERIVER_BATCH_FAILED')
-        .map((w) => String(w.context?.['error']));
-      expect(seen).toHaveLength(1);
-    });
-    expect(seen[0]).toContain('E_BRAIN_STORE_MISSING');
-    expect(seen[0]).toContain(projA);
+    for (let i = 0; i < 2; i++) {
+      const outcome = await tick();
+      expect(outcome.kind).toBe('error');
+      expect(outcome.detail).toContain('E_BRAIN_STORE_MISSING');
+      expect(outcome.detail).toContain(projA);
+    }
+    expect(picked).toBe(0);
+    expect(existsSync(storePath)).toBe(false);
   });
 });

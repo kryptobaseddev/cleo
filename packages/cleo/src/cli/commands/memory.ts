@@ -52,6 +52,7 @@ import { getProjectRoot } from '@cleocode/core/project-scope';
 import { getBrainDb } from '@cleocode/core/store/memory-sqlite';
 import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
+import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { CLEO_DIR_NAME, MIGRATE_MEMORY_HASHES_JSON } from '../paths.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -1168,8 +1169,14 @@ const consolidateCommand = defineCommand({
       cliOutput(result, { command: 'memory-consolidate', operation: 'memory.consolidate' });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      cliError(`Memory consolidation failed: ${message}`, 'E_INTERNAL', { name: 'E_INTERNAL' });
-      process.exit(1);
+      // T14748: keep a CleoError's code, name and fix (e.g. E_BRAIN_STORE_MISSING).
+      const typed = asCleoErrorLike(err);
+      cliError(
+        `Memory consolidation failed: ${message}`,
+        typed ? typed.code : 'E_INTERNAL',
+        typed ? { name: cleoErrorCodeName(typed), fix: typed.fix } : { name: 'E_INTERNAL' },
+      );
+      process.exit(typed ? typed.code : 1);
     }
   },
 });
