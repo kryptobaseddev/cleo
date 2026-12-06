@@ -55,7 +55,7 @@ import type {
   Task,
   TaskAuditLogRow,
 } from '@cleocode/contracts';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import type { RepoWorkflow } from '../release/ci-evidence.js';
@@ -1015,8 +1015,7 @@ async function applyDirective(
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(storeRoot);
   const task = await accessor.loadSingleTask(taskId);
-  if (!task)
-    return { ...base, action: 'refused', reason: `${taskId} is not a task in this store.` };
+  if (!task) return { ...base, action: 'unmapped', reason: unmappedReason(taskId) };
   const prior = await priorBindings(storeRoot, taskId, pr.number, pr.mergeCommitSha);
   if (prior.applied)
     return { ...base, action: 'already', reason: `PR #${pr.number} was already applied.` };
@@ -1303,6 +1302,41 @@ async function taskCriteria(storeRoot: string, taskId: string): Promise<string[]
     .map((row) => `AC${row.ordinal}`);
 }
 
+/** The mapping error for task ids this store does not hold (T14711). */
+function unmappedReason(taskIds: string): string {
+  return `mapping error: ${taskIds} is not a task in this store; the PR may belong to another CLEO project.`;
+}
+
+/**
+ * Why the repository `gh` reads at `root` is not this store's project
+ * (T14711), or null when it is, or when either side carries no tracked
+ * identity to compare. The tracked `.cleo/project.json` (legacy
+ * `.cleo/project-id`) names a checkout's CLEO project, so a checkout naming
+ * another id holds another store's PRs: judging them here would post a
+ * failing `cleo/merge-close` status, or a refusal comment, on every one.
+ *
+ * @param storeRoot - CLEO store root.
+ * @param root - The checkout `gh` runs in.
+ * @returns The refusal reason, or null when the sweep may run.
+ * @example
+ * ```ts
+ * const why = storeRepoMismatch('/repo', '/repo/child');
+ * if (why !== null) console.warn(why); // nothing is posted
+ * ```
+ * @task T14711
+ */
+export function storeRepoMismatch(storeRoot: string, root: string): string | null {
+  if (root === storeRoot) return null;
+  const store = readPortableProjectId(storeRoot);
+  const repo = readPortableProjectId(root);
+  if (store.status !== 'valid' || repo.status !== 'valid') return null;
+  if (store.projectId === repo.projectId) return null;
+  return (
+    `refused: the repository at ${root} is CLEO project ${repo.projectId}, ` +
+    `not this store's project ${store.projectId}; run the sweep from that project's own store.`
+  );
+}
+
 /**
  * The pre-merge check (T14122): for each open PR carrying Closes:/Refs:
  * lines, judge every named criterion against the store (a known task and
@@ -1326,10 +1360,13 @@ async function checkOpenPrs(
     const { directives, errors } = parseMergeDirectives(pr.body);
     if ((directives.length === 0 && errors.length === 0) || !pr.headRefOid) continue;
     const problems = [...errors];
+    // T14711: a task this store does not know is a mapping error, never a
+    // failing verdict: the PR may belong to another CLEO project's store.
+    const unmapped: string[] = [];
     for (const d of directives) {
       const own = await taskCriteria(storeRoot, d.taskId);
       if (own === null) {
-        problems.push(`${d.taskId} is not a task in this store`);
+        unmapped.push(d.taskId);
         continue;
       }
       const unknown = d.acs.filter((ac) => !own.includes(ac));
@@ -1346,6 +1383,11 @@ async function checkOpenPrs(
         const missing = own.filter((ac) => !union.has(ac));
         if (missing.length > 0) problems.push(`${d.taskId} ${missing.join(', ')} unbound`);
       }
+    }
+    if (unmapped.length > 0) {
+      const description = unmappedReason(unmapped.join(', ')).slice(0, 140);
+      checks.push({ prNumber: pr.number, headSha: pr.headRefOid, state: 'unmapped', description });
+      continue;
     }
     const state = problems.length === 0 ? ('success' as const) : ('failure' as const);
     const description = (
@@ -1560,6 +1602,10 @@ async function runSweep(
   const dryRun = empty.dryRun;
   const { resolveEvidenceExecutionRoot } = await import('./evidence.js');
   const root = resolveEvidenceExecutionRoot(storeRoot);
+  // T14711: gh reads the PRs of the repository at `root`; when that checkout
+  // is another CLEO project, judge nothing, post nothing.
+  const mismatch = storeRepoMismatch(storeRoot, root);
+  if (mismatch !== null) return { ...empty, skippedReason: mismatch };
   const state = readSweepState(storeRoot);
   const clock = deps.now ?? Date.now;
   const startedAt = new Date(clock()).toISOString();

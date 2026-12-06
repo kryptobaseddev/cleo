@@ -2255,3 +2255,54 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
     expect(state.highWater).toBe('2026-10-28T10:00:00.000Z');
   });
 });
+
+describe('a sweep from the wrong CLEO root posts nothing (T14711)', () => {
+  /** A tracked project identity, as `.cleo/project.json` holds it. */
+  function writeIdentity(dir: string, id: string, name: string): void {
+    mkdirSync(join(dir, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(dir, '.cleo', 'project.json'),
+      JSON.stringify({ schemaVersion: 1, id, name }),
+    );
+  }
+
+  afterEach(() => {
+    delete process.env['CLEO_EVIDENCE_GIT_ROOT'];
+  });
+
+  it("refuses when gh's repository is another CLEO project: no status, no comment, no record", async () => {
+    const id = await seedTask(['only criterion']);
+    writeIdentity(root, 'aaaaaaaaaaaa', 'this-store');
+    const other = mkdtempSync(join(tmpdir(), 't14711-other-'));
+    try {
+      execFileSync('git', ['init', '-q', other]);
+      writeIdentity(other, 'bbbbbbbbbbbb', 'other-project');
+      process.env['CLEO_EVIDENCE_GIT_ROOT'] = other;
+      const open = { ...pr(50, 'Closes: T3684 AC1', []), mergedAt: '' };
+      const { deps, calls } = fakeDeps([pr(51, `Closes: ${id} AC1`)], [], [open]);
+      const result = await sweepMergedClosures(root, { force: true }, deps);
+      expect(result.swept).toBe(false);
+      expect(result.skippedReason).toMatch(/is CLEO project bbbbbbbbbbbb, not this store's/);
+      expect(calls.statuses).toHaveLength(0);
+      expect(calls.comments).toHaveLength(0);
+      expect(calls.record).toHaveLength(0);
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  it('a task unknown to this store is a mapping error: no failing status, no refusal comment', async () => {
+    const open = { ...pr(52, 'Closes: T3684 AC1', []), mergedAt: '' };
+    const { deps, calls } = fakeDeps([pr(53, 'Closes: T3684 AC1')], [], [open]);
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.openChecks?.[0]).toMatchObject({
+      prNumber: 52,
+      state: 'unmapped',
+      description: /mapping error: T3684 is not a task in this store/,
+    });
+    expect(calls.statuses).toHaveLength(0);
+    expect(result.prs[0]?.outcomes[0]).toMatchObject({ taskId: 'T3684', action: 'unmapped' });
+    expect(result.refused).toHaveLength(0);
+    expect(calls.comments).toHaveLength(0);
+  });
+});

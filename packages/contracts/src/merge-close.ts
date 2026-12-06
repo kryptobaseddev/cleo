@@ -59,9 +59,11 @@ export interface MergeTaskOutcome {
    * handled this PR for the task, or the task was already done. `refused`:
    * nothing recorded; `reason` says why. `waiting`: the merge commit's own CI
    * run was cancelled, skipped or has not finished and nothing stands in yet;
-   * the PR is re-judged every sweep.
+   * the PR is re-judged every sweep. `unmapped`: the task is not in this
+   * store, a mapping error (the PR may be another project's); nothing is
+   * recorded and nothing is posted on the PR (T14711).
    */
-  action: 'closed' | 'bound' | 'already' | 'refused' | 'waiting';
+  action: 'closed' | 'bound' | 'already' | 'refused' | 'waiting' | 'unmapped';
   /** The criteria the line named. */
   acs: string[];
   /**
@@ -291,7 +293,8 @@ export interface MergeSweepResult {
   openChecks?: Array<{
     prNumber: number;
     headSha: string;
-    state: 'success' | 'failure';
+    /** `unmapped`: a named task is not in this store; no status was posted (T14711). */
+    state: 'success' | 'failure' | 'unmapped';
     description: string;
   }>;
   /** The upkeep run in the same sweep, when any ran. */
