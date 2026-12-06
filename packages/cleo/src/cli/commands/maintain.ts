@@ -75,6 +75,8 @@ export const maintainCommand = defineCommand({
       process.exit(ExitCode.INVALID_INPUT);
     }
     try {
+      // T14750: keep the log the scheduler unit appends to bounded.
+      (await import('@cleocode/core/memory/steward-unit')).capStewardLog();
       const { runMaintain } = await import('@cleocode/core/memory/maintain');
       const result = await runMaintain({
         budget: {

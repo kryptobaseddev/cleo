@@ -11,7 +11,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  capStewardLog,
   ensureStewardUnit,
+  installRefusal,
   readStewardUnitRecord,
   renderStewardLaunchdPlist,
   renderStewardSystemdService,
@@ -44,16 +46,29 @@ function fakeRun(bin: string, args: string[]): StewardRunResult {
   return { ok: true, output: '' };
 }
 
+/** Create an empty file (and its directory) under the temp root; returns its path. */
+function touch(...parts: string[]): string {
+  const file = join(root, ...parts);
+  mkdirSync(join(file, '..'), { recursive: true });
+  writeFileSync(file, '');
+  return file;
+}
+
+/** A global install in a temp prefix, with a real HOME; no real dir is touched. */
 function makeEnv(platform: NodeJS.Platform, over: Partial<StewardUnitEnv> = {}): StewardUnitEnv {
   return {
     platform,
-    nodePath: '/Users/me/.nvm/versions/node/v24.16.0/bin/node',
-    cliPath: '/Users/me/Library/Application Support/npm/lib/@cleocode/cleo/bin/cleo.js',
+    nodePath: touch('nvm', 'v24.16.0', 'bin', 'node'),
+    cliPath: touch('prefix', 'lib', 'node_modules', '@cleocode', 'cleo', 'bin', 'cleo.js'),
+    homeDir: '/home/me',
+    realHomeDir: '/home/me',
+    worktreesDir: join(root, 'cleo-home', 'worktrees'),
     launchAgentsDir: join(root, 'LaunchAgents'),
     systemdUserDir: join(root, 'systemd', 'user'),
     stateDir: join(root, 'state'),
     uid: 501,
     run: fakeRun,
+    sleep: () => {},
     env: {},
     ...over,
   };
@@ -112,10 +127,14 @@ describe('macOS LaunchAgent', () => {
     expect(ensureStewardUnit({ env }).status).toBe('unchanged');
     expect(calls.some((c) => c.includes('bootstrap'))).toBe(false);
 
-    const moved = makeEnv('darwin', { nodePath: '/Users/me/.nvm/versions/node/v25.0.0/bin/node' });
+    const moved = makeEnv('darwin', { nodePath: touch('nvm', 'v25.0.0', 'bin', 'node') });
     expect(ensureStewardUnit({ env: moved }).status).toBe('repinned');
     expect(readFileSync(plist, 'utf8')).toContain('v25.0.0');
     expect(calls).toContain('launchctl bootout gui/501/io.cleocode.maintain');
+    // bootstrap only after launchd reports the label gone.
+    const bootout = calls.indexOf('launchctl bootout gui/501/io.cleocode.maintain');
+    expect(calls[bootout + 1]).toBe('launchctl print gui/501/io.cleocode.maintain');
+    expect(calls[bootout + 2]).toMatch(/^launchctl bootstrap/);
     expect(readStewardUnitRecord(env.stateDir)?.status).toBe('repinned');
   });
 
@@ -205,5 +224,65 @@ describe('resolveCliEntry', () => {
     writeFileSync(join(pkg, 'bin', 'cleo.js'), '');
     expect(resolveCliEntry(join(pkg, 'dist', 'cli', 'index.js'))).toMatch(/bin[/\\]cleo\.js$/);
     expect(resolveCliEntry(join(pkg, 'bin', 'cleo.js'))).toMatch(/bin[/\\]cleo\.js$/);
+  });
+});
+
+describe('structural guard', () => {
+  it('never runs launchctl or systemctl for a CLI inside a git checkout, a worktree or outside node_modules', () => {
+    const checkout = join(root, 'repo');
+    mkdirSync(join(checkout, '.git'), { recursive: true });
+    const cases: Partial<StewardUnitEnv>[] = [
+      { cliPath: touch('repo', 'node_modules', '@cleocode', 'cleo', 'bin', 'cleo.js') },
+      { cliPath: touch('repo', 'packages', 'cleo', 'bin', 'cleo.js') },
+      { cliPath: touch('cleo-home', 'worktrees', 'abc', 'T1', 'node_modules', 'cleo.js') },
+      { cliPath: touch('dev', 'packages', 'cleo', 'bin', 'cleo.js') },
+    ];
+    for (const platform of ['darwin', 'linux'] as const) {
+      for (const over of cases) {
+        const env = makeEnv(platform, over);
+        const result = ensureStewardUnit({ env, force: true });
+        expect(result.status).toBe('skipped');
+        expect(installRefusal(env)).not.toBeNull();
+      }
+    }
+    expect(calls).toEqual([]);
+    expect(existsSync(join(root, 'LaunchAgents'))).toBe(false);
+    expect(existsSync(join(root, 'systemd'))).toBe(false);
+    expect(readStewardUnitRecord(join(root, 'state'))).toBeNull();
+  });
+
+  it('never installs or uninstalls with a sandbox HOME', () => {
+    for (const over of [{ homeDir: join(root, 'home') }, { homeDir: '/home/other' }]) {
+      const env = makeEnv('darwin', over);
+      expect(ensureStewardUnit({ env }).status).toBe('skipped');
+      expect(uninstallStewardUnit(env).status).toBe('skipped');
+    }
+    expect(calls).toEqual([]);
+  });
+});
+
+describe('briefing stale-path', () => {
+  it('reports W_STEWARD_UNIT stale-path when the pinned node or CLI vanished', () => {
+    const env = makeEnv('linux');
+    ensureStewardUnit({ env });
+    expect(stewardUnitBriefingLine(env.stateDir)).toBeNull();
+    rmSync(env.nodePath);
+    const line = stewardUnitBriefingLine(env.stateDir);
+    expect(line).toMatch(/^W_STEWARD_UNIT stale-path: /);
+    expect(line).toContain(env.nodePath);
+    expect(line).not.toContain(env.cliPath);
+  });
+});
+
+describe('capStewardLog', () => {
+  it('rotates maintain.log once it passes the cap', () => {
+    const dir = join(root, 'state');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'maintain.log'), 'x'.repeat(10));
+    expect(capStewardLog(dir, 100)).toBe(false);
+    writeFileSync(join(dir, 'maintain.log'), 'x'.repeat(200));
+    expect(capStewardLog(dir, 100)).toBe(true);
+    expect(existsSync(join(dir, 'maintain.log'))).toBe(false);
+    expect(readFileSync(join(dir, 'maintain.log.1'), 'utf8')).toHaveLength(200);
   });
 });

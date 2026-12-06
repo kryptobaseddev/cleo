@@ -25,15 +25,30 @@
  * The unit only ever runs `cleo maintain`; no CLI lifecycle event runs
  * consolidation.
  *
+ * Safe by structure, not by environment sniffing ({@link installRefusal}): the
+ * unit is installed or re-pinned only when the running CLI is a global
+ * install (under a `node_modules` directory, outside any git checkout and the
+ * CLEO worktrees dir) and `HOME` is the user's real home. A test that spawns
+ * a worktree build, or a sandbox `HOME`, never reaches launchctl or systemctl.
+ *
  * @task T14750
  * @epic T14723
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
-import { getCleoPlatformPaths, getCleoStateDir } from '@cleocode/paths';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir, userInfo } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { getCleoHome, getCleoStateDir } from '@cleocode/paths';
 
 /** launchd label of the steward agent. */
 export const STEWARD_LAUNCHD_LABEL = 'io.cleocode.maintain';
@@ -44,14 +59,16 @@ export const STEWARD_SYSTEMD_UNIT = 'cleo-maintain';
 /** Seconds between steward runs: every six hours. */
 export const STEWARD_INTERVAL_SECONDS = 6 * 60 * 60;
 
+/** Most bytes `maintain.log` may hold before it is rotated to `maintain.log.1`. */
+export const STEWARD_LOG_MAX_BYTES = 5 * 1024 * 1024;
+
 /** Env var that skips unit installation (containers, scripted installs); the skip is reported. */
 export const STEWARD_UNIT_DISABLE_ENV = 'CLEO_STEWARD_UNIT_DISABLE';
 
 /**
- * Why installation is skipped in this environment, or null to install.
- * A CI job (`CI=true`) or a test run (`VITEST`, inherited by spawned CLIs)
- * never installs a per-machine unit, so tests never touch the real user
- * agent dirs.
+ * Extra off switches on top of {@link installRefusal}: the explicit
+ * {@link STEWARD_UNIT_DISABLE_ENV}, a CI job (`CI=true`) and a test run
+ * (`VITEST`). Returns why installation is skipped, or null.
  */
 function skipReason(env: NodeJS.ProcessEnv): string | null {
   if (env[STEWARD_UNIT_DISABLE_ENV] === '1') return `${STEWARD_UNIT_DISABLE_ENV}=1`;
@@ -67,7 +84,8 @@ function skipReason(env: NodeJS.ProcessEnv): string | null {
  * - `repinned`: an existing unit's content (paths) changed and was rewritten and reloaded.
  * - `unchanged`: the unit on disk already pins these paths and is loaded.
  * - `opted-out`: the owner uninstalled the unit; init and upgrade leave it off.
- * - `skipped`: a CI job, a test run or {@link STEWARD_UNIT_DISABLE_ENV}; nothing written.
+ * - `skipped`: not a global install, a sandbox `HOME`, a CI job, a test run or
+ *   {@link STEWARD_UNIT_DISABLE_ENV}; nothing written or recorded.
  * - `unsupported`: no unit can be installed on this platform (Windows: manual steps).
  * - `failed`: the unit file was written (or not) but could not be loaded.
  * - `uninstalled`: the unit was removed.
@@ -125,6 +143,12 @@ export interface StewardUnitEnv {
   nodePath: string;
   /** Absolute CLI entry to pin. */
   cliPath: string;
+  /** `HOME` the CLI runs with. */
+  homeDir: string;
+  /** The user's home from the password database, independent of `HOME`. */
+  realHomeDir: string;
+  /** CLEO worktrees dir; a CLI inside it is never pinned. */
+  worktreesDir: string;
   /** Directory of LaunchAgents (macOS). */
   launchAgentsDir: string;
   /** systemd user unit directory (Linux). */
@@ -135,6 +159,8 @@ export interface StewardUnitEnv {
   uid: number | null;
   /** Runs an OS tool without a shell. */
   run: (bin: string, args: string[]) => StewardRunResult;
+  /** Blocks for the given milliseconds (waiting for launchd to drop a label). */
+  sleep: (ms: number) => void;
   /** Environment read for {@link STEWARD_UNIT_DISABLE_ENV}. */
   env: NodeJS.ProcessEnv;
 }
@@ -148,6 +174,66 @@ function runBin(bin: string, args: string[]): StewardRunResult {
     const e = err as { stdout?: string; stderr?: string; message?: string };
     return { ok: false, output: `${e.stdout ?? ''}${e.stderr ?? ''}`.trim() || (e.message ?? '') };
   }
+}
+
+/** Block the thread for `ms` milliseconds. */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Whether `child` is `parent` or inside it. */
+function isInside(child: string, parent: string): boolean {
+  const rel = relative(resolve(parent), resolve(child));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/** The nearest ancestor directory of `file` holding a `.git` entry, or null. */
+function gitAncestor(file: string): string | null {
+  let dir = dirname(resolve(file));
+  for (;;) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    const up = dirname(dir);
+    if (up === dir) return null;
+    dir = up;
+  }
+}
+
+/**
+ * Why `HOME` is not the user's real home (a sandbox or temp `HOME`), or null.
+ *
+ * @param env - The environment to check.
+ * @returns The refusal reason, or null.
+ */
+export function homeRefusal(env: Pick<StewardUnitEnv, 'homeDir' | 'realHomeDir'>): string | null {
+  if (resolve(env.homeDir) !== resolve(env.realHomeDir) || isInside(env.homeDir, tmpdir())) {
+    return `HOME (${env.homeDir}) is not the user's home (${env.realHomeDir})`;
+  }
+  return null;
+}
+
+/**
+ * Why this machine environment must not install or re-pin the unit, or null
+ * when it may: the CLI must be a global install (under a `node_modules`
+ * directory, outside every git checkout and the CLEO worktrees dir) and
+ * `HOME` must be the user's real home, not a sandbox or temp dir.
+ *
+ * @param env - The environment to check.
+ * @returns The refusal reason, or null.
+ */
+export function installRefusal(
+  env: Pick<StewardUnitEnv, 'cliPath' | 'homeDir' | 'realHomeDir' | 'worktreesDir'>,
+): string | null {
+  const home = homeRefusal(env);
+  if (home !== null) return home;
+  if (isInside(env.cliPath, env.worktreesDir)) {
+    return `the CLI (${env.cliPath}) runs from a CLEO worktree`;
+  }
+  const checkout = gitAncestor(env.cliPath);
+  if (checkout !== null) return `the CLI (${env.cliPath}) runs from the git checkout ${checkout}`;
+  if (!env.cliPath.split(sep).includes('node_modules')) {
+    return `the CLI (${env.cliPath}) is not a global install (no node_modules in its path)`;
+  }
+  return null;
 }
 
 /**
@@ -183,17 +269,31 @@ export function resolveCliEntry(scriptPath: string): string {
  * @returns The environment {@link ensureStewardUnit} acts on.
  */
 export function defaultStewardUnitEnv(scriptPath = process.argv[1] ?? ''): StewardUnitEnv {
+  const home = homedir();
+  let realHome = home;
+  try {
+    realHome = userInfo().homedir;
+  } catch {
+    // No password entry: treat HOME as the real home.
+  }
+  // systemd reads user units from $XDG_CONFIG_HOME/systemd/user (default ~/.config),
+  // never from CLEO's own config override.
+  const xdgConfig = process.env.XDG_CONFIG_HOME;
+  const configHome = xdgConfig && isAbsolute(xdgConfig) ? xdgConfig : join(home, '.config');
   return {
     platform: process.platform,
     nodePath: process.execPath,
     cliPath: resolveCliEntry(scriptPath),
+    homeDir: home,
+    realHomeDir: realHome,
+    worktreesDir: join(getCleoHome(), 'worktrees'),
     // launchd only loads user agents from ~/Library/LaunchAgents (T12602).
-    launchAgentsDir: join(homedir(), 'Library', 'LaunchAgents'),
-    // env-paths config is $XDG_CONFIG_HOME/cleo; systemd reads $XDG_CONFIG_HOME/systemd/user.
-    systemdUserDir: join(getCleoPlatformPaths().config, '..', 'systemd', 'user'),
+    launchAgentsDir: join(home, 'Library', 'LaunchAgents'),
+    systemdUserDir: join(configHome, 'systemd', 'user'),
     stateDir: join(getCleoStateDir(), 'steward'),
     uid: typeof process.getuid === 'function' ? process.getuid() : null,
     run: runBin,
+    sleep: sleepSync,
     env: process.env,
   };
 }
@@ -363,7 +463,15 @@ function ensureLaunchd(env: StewardUnitEnv, base: StewardUnitResult): StewardUni
   const domain = `gui/${env.uid}`;
   const loaded = env.run('launchctl', ['print', `${domain}/${STEWARD_LAUNCHD_LABEL}`]).ok;
   if (!written && loaded) return { ...result, status: 'unchanged' };
-  if (loaded) env.run('launchctl', ['bootout', `${domain}/${STEWARD_LAUNCHD_LABEL}`]);
+  if (loaded) {
+    env.run('launchctl', ['bootout', `${domain}/${STEWARD_LAUNCHD_LABEL}`]);
+    // bootout returns before launchd drops the label; a bootstrap that races it
+    // fails and leaves the unit unloaded. Wait up to 5 s for the label to go.
+    for (let i = 0; i < 20; i++) {
+      if (!env.run('launchctl', ['print', `${domain}/${STEWARD_LAUNCHD_LABEL}`]).ok) break;
+      env.sleep(250);
+    }
+  }
   const boot = env.run('launchctl', ['bootstrap', domain, file]);
   if (!boot.ok) {
     return {
@@ -426,7 +534,7 @@ export function ensureStewardUnit(
     nodePath: env.nodePath,
     cliPath: env.cliPath,
   };
-  const skip = skipReason(env.env);
+  const skip = skipReason(env.env) ?? installRefusal(env);
   if (skip !== null) return { ...base, status: 'skipped', reason: skip };
   try {
     const previous = readStewardUnitRecord(env.stateDir);
@@ -479,6 +587,9 @@ export function uninstallStewardUnit(env = defaultStewardUnitEnv()): StewardUnit
     nodePath: env.nodePath,
     cliPath: env.cliPath,
   };
+  // A sandbox HOME must never unload the owner's real unit.
+  const sandbox = homeRefusal(env);
+  if (sandbox !== null) return { ...base, status: 'skipped', reason: sandbox };
   let files: string[] = [];
   if (env.platform === 'darwin') {
     files = [join(env.launchAgentsDir, `${STEWARD_LAUNCHD_LABEL}.plist`)];
@@ -502,7 +613,32 @@ export function uninstallStewardUnit(env = defaultStewardUnitEnv()): StewardUnit
 }
 
 /**
- * One briefing line when this machine has no working steward unit.
+ * Rotate `maintain.log` to `maintain.log.1` once it passes `maxBytes`, so the
+ * log the unit appends to stays bounded. Never throws.
+ *
+ * @param stateDir - Steward state dir (default: the machine's).
+ * @param maxBytes - Size that triggers rotation.
+ * @returns Whether the log was rotated.
+ */
+export function capStewardLog(
+  stateDir = join(getCleoStateDir(), 'steward'),
+  maxBytes = STEWARD_LOG_MAX_BYTES,
+): boolean {
+  const log = join(stateDir, 'maintain.log');
+  try {
+    if (statSync(log).size <= maxBytes) return false;
+    renameSync(log, `${log}.1`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * One briefing line when this machine has no working steward unit: the
+ * install failed or is unsupported, the owner uninstalled it, or the node
+ * binary or CLI entry it pins no longer exists (a pruned node version, a
+ * replaced global install, a deleted worktree).
  *
  * @param stateDir - Steward state dir (default: the machine's).
  * @returns The line, or null when the unit is installed or no outcome is recorded.
@@ -510,6 +646,11 @@ export function uninstallStewardUnit(env = defaultStewardUnitEnv()): StewardUnit
 export function stewardUnitBriefingLine(stateDir?: string): string | null {
   const rec = readStewardUnitRecord(stateDir);
   if (rec === null) return null;
+  if (rec.status === 'installed' || rec.status === 'repinned' || rec.status === 'unchanged') {
+    const gone = [rec.nodePath, rec.cliPath].filter((p) => !existsSync(p));
+    if (gone.length === 0) return null;
+    return `W_STEWARD_UNIT stale-path: the steward unit pins ${gone.join(' and ')}, which no longer exist; fix: cleo upgrade (or cleo maintain --install-unit) from the installed cleo`;
+  }
   if (rec.status === 'failed' || rec.status === 'unsupported') {
     return `W_STEWARD_UNIT: no scheduled \`cleo maintain\` on this machine (${rec.status}: ${rec.reason ?? 'unknown'}); fix: ${rec.instructions?.[0] ?? 'cleo maintain --install-unit'}`;
   }

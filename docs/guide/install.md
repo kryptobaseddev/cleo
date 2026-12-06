@@ -107,10 +107,16 @@ unit is re-pinned. Both commands report the outcome in `stewardUnit`.
 | Linux / WSL | systemd user units `~/.config/systemd/user/cleo-maintain.service` and `cleo-maintain.timer` |
 | Windows | none installed; create the task by hand (below) |
 
-The unit is not installed in a CI job (`CI=true`), a test run, or when
-`CLEO_STEWARD_UNIT_DISABLE=1` is set. A machine where it cannot be installed
-(no systemd user manager, a failed `launchctl bootstrap`, Windows) is recorded,
-and `cleo briefing` shows a `W_STEWARD_UNIT` line with the fix.
+The unit is installed or re-pinned only by a global install (a CLI under a
+`node_modules` directory, outside any git checkout and the CLEO worktrees dir)
+running with your real `HOME`; a source checkout, a worktree build or a sandbox
+`HOME` reports `skipped` and leaves the machine's unit alone. A CI job
+(`CI=true`) and `CLEO_STEWARD_UNIT_DISABLE=1` skip it too. A machine where it
+cannot be installed (no systemd user manager, a failed `launchctl bootstrap`,
+Windows) is recorded, and `cleo briefing` shows a `W_STEWARD_UNIT` line with the
+fix; `W_STEWARD_UNIT stale-path` means the pinned node or CLI no longer exists
+(a pruned node version, a replaced install): run `cleo upgrade` again.
+`maintain.log` is rotated to `maintain.log.1` past 5 MB.
 
 **Uninstall:** `cleo maintain --uninstall-unit` unloads and removes the unit and
 records the opt-out, so later `cleo init` and `cleo upgrade` runs leave it off.
