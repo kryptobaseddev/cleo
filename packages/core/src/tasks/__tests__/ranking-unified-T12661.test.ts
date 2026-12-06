@@ -131,8 +131,8 @@ describe('T12661 — shared scorer', () => {
     expect(bug.factors.map(formatScoreFactor)).toContain('tier 2 severity: unknown (not set)');
     const reasons = feature.factors.map(formatScoreFactor);
     expect(reasons).toContain('tier 1 band: priority medium');
-    // T14713: past 90 days the age bonus gives way to the staleness penalty.
-    expect(reasons).toContain('tier 3 stale: stale: 93 days old (over 90) (-100)');
+    // T14713: an old task with open dependents is never stale.
+    expect(reasons).toContain('tier 3 age: anti-starvation: 93 days old (capped at +10) (+10)');
     expect(reasons).toContain('tier 3 leverage: unblocks 8 open task(s) (capped at +20) (+20)');
   });
 
@@ -209,10 +209,10 @@ describe('T12661 — every ranker agrees on the axiom fixture', () => {
     const next = await coreTaskNext(root, { count: 4 });
     const briefing = await computeBriefing(root, { scope: 'global', maxNextTasks: 4 });
     // Band high: T698 and T741 tie on severity (unknown) and tiebreak (deps +10);
-    // the older T698 wins. Band medium: T324 (10 + age 5 = 15), then the
-    // 93-day-old T016, stale past 90 days (T14713: 10 + 20 - 100 = -70).
-    expect(next.suggestions.map((s) => s.id)).toEqual(['T698', 'T741', 'T324', 'T016']);
-    expect(briefing.nextTasks.map((t) => t.id)).toEqual(['T698', 'T741', 'T324', 'T016']);
+    // the older T698 wins. Band medium: T016 (10 + leverage 20 + age 10 = 40;
+    // 93 days old but unblocks 8, so never stale, T14713), then T324 (10 + 5).
+    expect(next.suggestions.map((s) => s.id)).toEqual(['T698', 'T741', 'T016', 'T324']);
+    expect(briefing.nextTasks.map((t) => t.id)).toEqual(['T698', 'T741', 'T016', 'T324']);
     expect(briefing.nextTasks.map((t) => t.score)).toEqual(next.suggestions.map((s) => s.score));
     expect(briefing.nextTasks.find((t) => t.id === 'T016')?.leverage).toBe(8);
   });

@@ -111,4 +111,26 @@ describe('T14713 — cleo next on a seeded store', () => {
       'tier 3 stale: stale: 130 days old (over 90) (-100)',
     );
   });
+
+  it('never marks an old task with open dependents stale: it outranks newer work that unblocks nothing', async () => {
+    const root = await seededStore();
+    const acc = await getTaskAccessor(root);
+    // A recent task waiting on the 130-day-old T110 gives T110 leverage 1.
+    await acc.upsertSingleTask({
+      id: 'T120',
+      title: 'Waits on the old leaf',
+      description: 'T14713 fixture',
+      type: 'task',
+      status: 'pending',
+      priority: 'high',
+      depends: ['T110'],
+      createdAt: daysAgo(1),
+    } as Task);
+    const next = await coreTaskNext(root, { count: 20, explain: true, brain: false });
+    // T110: deps 10 + leverage 5 + age 10 = 25, above T111 and T112 (deps 10).
+    expect(next.suggestions.map((s) => s.id)).toEqual(['T110', 'T111', 'T112', 'T113']);
+    const reasons = next.suggestions.find((s) => s.id === 'T110')?.reasons ?? [];
+    expect(reasons.some((r) => r.includes('stale'))).toBe(false);
+    expect(reasons).toContain('tier 3 leverage: unblocks 1 open task(s) (capped at +20) (+5)');
+  });
 });

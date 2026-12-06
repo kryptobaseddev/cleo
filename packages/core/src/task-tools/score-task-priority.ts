@@ -13,8 +13,9 @@
  *    phase alignment (+20), leverage (+5 per open dependent, capped at +20),
  *    anti-starvation age (+1 per week after the first, capped at +10), and
  *    staleness (T14713): a task created more than {@link STALE_AFTER_DAYS}
- *    days ago earns no age bonus and takes {@link STALE_PENALTY}, so it ranks
- *    below every recent task in its band and severity.
+ *    days ago that unblocks no open task earns no age bonus and takes
+ *    {@link STALE_PENALTY}, so it ranks below every recent task in its band
+ *    and severity. An old task with open dependents is never stale.
  * 4. **createdAt** — older first (parsed and normalised to UTC).
  * 5. **id**.
  *
@@ -73,7 +74,9 @@ export const MAX_AGE_SCORE = 10;
 
 /**
  * Tier 3 — age in days past which a ready task is stale (T14713). A stale task
- * earns no anti-starvation bonus and takes {@link STALE_PENALTY} instead.
+ * earns no anti-starvation bonus and takes {@link STALE_PENALTY} instead. A
+ * task with open dependents (leverage) is exempt: old work that blocks other
+ * work keeps its age and leverage bonuses.
  */
 export const STALE_AFTER_DAYS = 90;
 
@@ -181,7 +184,7 @@ export function scoreTask(task: ScoreTaskInput, ctx: ScoreTaskContext): ScoreTas
   if (task.createdAt) {
     const nowMs = ctx.nowMs ?? Date.now();
     const ageDays = (nowMs - parseTimestampMs(task.createdAt)) / (1000 * 60 * 60 * 24);
-    if (ageDays > STALE_AFTER_DAYS) {
+    if (ageDays > STALE_AFTER_DAYS && dependents === 0) {
       bonus(
         'stale',
         STALE_PENALTY,
