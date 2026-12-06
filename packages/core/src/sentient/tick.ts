@@ -1299,9 +1299,26 @@ async function maybeTriggerDreamCycleScan(
  * they never affect the tick outcome.
  *
  * @param options - Tick options
+ * A project with no brain store does not tick: the outcome is `error` with
+ * the `E_BRAIN_STORE_MISSING` refusal as its detail, every tick, and nothing
+ * opens (creates) the store (T14748).
+ *
  * @returns The tick outcome (or an `error` outcome if the tick itself threw).
  */
 export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
+  // T14748: a project with no store does not tick. Probed every tick, before
+  // anything opens cleo.db: the task picker would create an empty store, and
+  // every later tick would read an empty queue instead of the missing store.
+  const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
+  try {
+    await assertProjectBrainStore(options.projectRoot);
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    const { getLogger } = await import('../logger.js');
+    getLogger('sentient').warn({ projectRoot: options.projectRoot, error }, 'tick refused');
+    return { kind: 'error', taskId: null, detail: error };
+  }
+
   // T12001 (Never-OOM AC3): the whole tick — pick + spawn + the background
   // dream / deriver / hygiene / drift / worktree-prune scans — is db-heavy.
   // Gate the interval through the governor's `db-heavy` class; under memory
@@ -1360,13 +1377,35 @@ export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
     Promise.resolve()
       .then(async () => {
         try {
+          // T14748: THIS project's store (safeRunTick refused a missing one).
+          const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
+          const db = await openProjectBrainNativeDb(options.projectRoot);
           const { hasQueuePending } = await import('../deriver/status.js');
-          if (hasQueuePending()) {
+          if (hasQueuePending({ db })) {
             const { runDeriverBatch: _runDeriverBatch } = await import('../deriver/consumer.js');
-            await _runDeriverBatch(options.projectRoot);
+            await _runDeriverBatch(options.projectRoot, { db });
           }
-        } catch {
-          // Deriver is best-effort: log nothing, never block.
+        } catch (err) {
+          // Deriver is best-effort and never blocks the tick, but a failure
+          // (e.g. E_BRAIN_STORE_MISSING) is recorded, not read as an empty queue:
+          // in the log (the daemon has no warning collector) and as a warning.
+          const error = err instanceof Error ? err.message : String(err);
+          const { getLogger } = await import('../logger.js');
+          getLogger('sentient').warn(
+            { projectRoot: options.projectRoot, error },
+            'deriver batch failed',
+          );
+          pushWarning({
+            // @sync-invariant none:local-only the warning reports a background deriver batch that did not run; nothing is rejected
+            code: 'W_DERIVER_BATCH_FAILED',
+            message: 'sentient/tick: deriver batch failed',
+            severity: 'warn',
+            context: {
+              source: 'sentient/tick',
+              projectRoot: options.projectRoot,
+              error,
+            },
+          });
         }
       })
       .catch(() => {

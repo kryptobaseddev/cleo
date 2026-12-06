@@ -99,6 +99,12 @@ export interface BrainMaintenanceDeriverResult {
   failed: number;
   /** Number of stale in_progress items re-queued before the batch. */
   staleRequeued: number;
+  /**
+   * Why the batch did not run, e.g. `E_BRAIN_STORE_MISSING: No brain store
+   * for project …` (T14748). Absent when it ran; zero counts then mean an
+   * empty queue, never a failure.
+   */
+  error?: string;
 }
 
 /**
@@ -540,6 +546,8 @@ export async function compactInvalidatedMemory(
  * @param projectRoot - Absolute path to the project root (used to locate brain.db)
  * @param options - Optional skip flags and progress callback
  * @returns Aggregated counts from each step plus total wall-clock duration
+ * @throws {CleoError} `E_BRAIN_STORE_MISSING` before any step runs when the
+ *   project has no brain store (T14748).
  *
  * @example
  * ```ts
@@ -569,6 +577,11 @@ export async function runBrainMaintenance(
     skipDeriver = false,
     onProgress,
   } = options ?? {};
+
+  // T14748: fail before any step runs when the project has no store; the
+  // first step would otherwise create an empty one and every step report 0.
+  const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
+  await assertProjectBrainStore(projectRoot);
 
   const startTime = Date.now();
 
@@ -673,7 +686,8 @@ export async function runBrainMaintenance(
       deriverResult.staleRequeued = raw.staleRequeued;
       onProgress?.('deriver', 1, 1);
     } catch (err) {
-      log.warn({ err }, 'Deriver batch step failed');
+      deriverResult.error = err instanceof Error ? err.message : String(err);
+      log.warn({ err, projectRoot }, 'Deriver batch step failed');
     }
   }
 
