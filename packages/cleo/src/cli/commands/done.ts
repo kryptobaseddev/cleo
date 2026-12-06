@@ -96,6 +96,15 @@ async function fromMergeCommand(args: Record<string, unknown>, projectRoot: stri
     process.exitCode = 2;
     return;
   }
+  // T14722: --plan is the per-task preview; on a sweep it would be ignored and
+  // the sweep would run live. Refuse it and name the sweep's own preview.
+  if (args.plan === true) {
+    cliError('--plan does not apply to --from-merge; its preview is --dry-run', 'E_INVALID_INPUT', {
+      fix: `cleo done --from-merge ${target} --dry-run`,
+    });
+    process.exitCode = 2;
+    return;
+  }
   const mergeClose = await import('@cleocode/core/tasks/merge-close.js');
   // A detached lazy sweep (cli/index.ts) must not outlive a hung gh.
   if (process.env['CLEO_MERGE_SWEEP_CHILD'] === '1')

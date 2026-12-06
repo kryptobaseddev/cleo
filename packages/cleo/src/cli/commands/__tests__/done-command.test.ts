@@ -15,11 +15,17 @@ const planTaskDone = vi.fn();
 const dispatchRaw = vi.fn();
 const cliError = vi.fn();
 const cliOutput = vi.fn();
+const sweepMergedClosures = vi.fn();
 
 vi.mock('@cleocode/core/tasks/done-record.js', () => ({ recordTaskDone, recordTasksDone }));
 vi.mock('@cleocode/core/tasks/done-plan.js', async (orig) => ({
   ...(await orig<typeof import('@cleocode/core/tasks/done-plan.js')>()),
   planTaskDone,
+}));
+vi.mock('@cleocode/core/tasks/merge-close.js', () => ({
+  sweepMergedClosures,
+  mergeReceiptFor: vi.fn(),
+  MERGE_SWEEP_CHILD_TIMEOUT_MS: 1,
 }));
 vi.mock('@cleocode/core/paths.js', () => ({ getProjectRoot: () => '/p' }));
 vi.mock('../../../dispatch/adapters/cli.js', () => ({ dispatchRaw }));
@@ -47,6 +53,7 @@ afterEach(() => {
     dispatchRaw,
     cliError,
     cliOutput,
+    sweepMergedClosures,
   ])
     fn.mockReset();
   process.exitCode = undefined;
@@ -225,6 +232,23 @@ describe('cleo done', () => {
     expect(planTaskDone).toHaveBeenCalledWith('T1', { projectRoot: '/p', satisfies: 'all' });
     expect(recordTaskDone).not.toHaveBeenCalled();
     expect(dispatchRaw).not.toHaveBeenCalled();
+  });
+
+  it('--from-merge --plan is refused naming --dry-run, and never sweeps live (T14722)', async () => {
+    await runDone({ 'from-merge': '3047', plan: true });
+    expect(sweepMergedClosures).not.toHaveBeenCalled();
+    expect(cliError).toHaveBeenCalledWith(expect.stringMatching(/--dry-run/), 'E_INVALID_INPUT', {
+      fix: 'cleo done --from-merge 3047 --dry-run',
+    });
+    expect(process.exitCode).toBe(2);
+    // The preview it names reaches the sweep as a dry run.
+    sweepMergedClosures.mockResolvedValue({ swept: true });
+    await runDone({ 'from-merge': '3047', 'dry-run': true });
+    expect(sweepMergedClosures).toHaveBeenCalledWith('/p', {
+      force: true,
+      prNumbers: [3047],
+      dryRun: true,
+    });
   });
 
   it('several ids: one batch record, completes only the recorded tasks, reports each (T12628)', async () => {
