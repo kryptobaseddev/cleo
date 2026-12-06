@@ -52,6 +52,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { uptime } from 'node:os';
 import { join } from 'node:path';
 import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
 import { boundedExecOptions, getCleoStateDir } from '@cleocode/paths';
@@ -443,18 +444,17 @@ export function readProcessRow(pid: number): ProcessRow | null {
 
 /**
  * {@link resolveAncestor} reading each ancestor once, entry and command line
- * together (T14744). `hint` — the harness row the last walk under the same
- * provider key anchored on — is served without a read when the walk reaches
- * its pid, so the common `cleo` ← `sh -c` ← harness chain costs one `ps`
- * spawn (two cold). The hint only replaces the read of that one pid; every
- * decision is the walk's own, on live rows below it. A hinted pid that died
- * and was reused by another harness under the SAME provider key would keep
- * the old start time; a re-walk under a new harness pid rewrites the hint.
+ * together (T14744). `hint` — the harness the last walk under the same
+ * provider key anchored on — stands in for the read of its pid when the walk
+ * reaches it above `ppid`, so the common `cleo` ← `sh -c` ← harness chain
+ * costs one `ps` spawn (two cold). `ppid` itself is always read live, and a
+ * live row read for the hinted pid wins over the hint. Every decision is the
+ * walk's own: the hint only replaces the read of that one pid.
  *
  * @param ppid - Parent pid to start from.
  * @param readRow - Process-table reader.
  * @param agentId - `CLEO_AGENT_ID`, when set.
- * @param hint - Predicted anchor row, or `null`.
+ * @param hint - Predicted anchor row ({@link parseHint}), or `null`.
  * @returns The anchor and its row, or `null`.
  * @task T14744
  */
@@ -465,9 +465,10 @@ export function resolveAncestorHinted(
   hint: ProcessRow | null,
 ): { anchor: AncestorAnchor; row: ProcessRow } | null {
   const rows = new Map<number, ProcessRow | null>();
-  if (hint) rows.set(hint.entry.pid, hint);
   const row = (pid: number): ProcessRow | null => {
-    if (!rows.has(pid)) rows.set(pid, readRow(pid));
+    if (!rows.has(pid)) {
+      rows.set(pid, hint && pid === hint.entry.pid && pid !== ppid ? hint : readRow(pid));
+    }
     return rows.get(pid) ?? null;
   };
   const anchor = resolveAncestor(
@@ -483,24 +484,41 @@ export function resolveAncestorHinted(
 /** Most provider keys {@link HARNESS_HINTS_FILE} remembers. */
 const HARNESS_HINTS_MAX = 64;
 
-/** File under the CLEO state dir mapping provider-key hashes to harness rows (T14744). */
+/** File under the CLEO state dir mapping provider-key hashes to harness processes (T14744). */
 const HARNESS_HINTS_FILE = 'harness-anchor-hints.json';
+
+/** Slack for the boot-time estimate (`os.uptime()` against the wall clock). */
+const BOOT_SLACK_MS = 5000;
 
 /** Hash of a provider key; the file never stores the key itself. */
 function hintId(providerKey: string): string {
   return createHash('sha256').update(providerKey).digest('hex').slice(0, 32);
 }
 
-/** A stored hint, or `null` when it is not a well-formed row. */
-function parseHint(value: unknown): ProcessRow | null {
+/**
+ * A stored hint as a process row, or `null` when it is malformed or names a
+ * process started before this boot (a pid reused after a reboot, the likeliest
+ * reuse: its live start time differs, so a key built from the hint would be
+ * judged dead by `isBindingProcessLive`). A hint holds only `pid`, `startedAt`
+ * (`ps lstart` in UTC, {@link PS_STABLE_ENV}) and `program`: never the command
+ * line, which can carry the provider session id.
+ *
+ * @param value - One entry of the hints file.
+ * @param bootMs - This boot's start (epoch ms). @defaultValue from `os.uptime()`
+ * @returns The row, or `null`.
+ * @task T14744
+ */
+export function parseHint(
+  value: unknown,
+  bootMs: number = Date.now() - uptime() * 1000,
+): ProcessRow | null {
   if (typeof value !== 'object' || value === null) return null;
-  const { pid, ppid, startedAt, command, args } = value as Record<string, unknown>;
+  const { pid, startedAt, program } = value as Record<string, unknown>;
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 1) return null;
-  if (typeof ppid !== 'number' || typeof startedAt !== 'string' || typeof command !== 'string') {
-    return null;
-  }
-  if (args !== null && typeof args !== 'string') return null;
-  return { entry: { pid, ppid, startedAt, command }, args };
+  if (typeof startedAt !== 'string' || typeof program !== 'string' || program === '') return null;
+  const startedMs = Date.parse(`${startedAt} UTC`);
+  if (Number.isNaN(startedMs) || startedMs < bootMs - BOOT_SLACK_MS) return null;
+  return { entry: { pid, ppid: 0, startedAt, command: program }, args: null };
 }
 
 /** Read the stored hints; empty when absent or unreadable. */
@@ -517,13 +535,17 @@ function readHarnessHints(): Record<string, unknown> {
   }
 }
 
-/** Record `row` for `providerKey` (newest last, capped). Best-effort: never throws. */
-function writeHarnessHint(providerKey: string, row: ProcessRow): void {
+/** Record `anchor` for `providerKey` (newest last, capped). Best-effort: never throws. */
+function writeHarnessHint(providerKey: string, anchor: AncestorAnchor): void {
   try {
     const id = hintId(providerKey);
     const hints = readHarnessHints();
     delete hints[id];
-    hints[id] = { ...row.entry, args: row.args };
+    hints[id] = {
+      pid: anchor.entry.pid,
+      startedAt: anchor.entry.startedAt,
+      program: anchor.program,
+    };
     const kept = Object.fromEntries(Object.entries(hints).slice(-HARNESS_HINTS_MAX));
     const dir = getCleoStateDir();
     mkdirSync(dir, { recursive: true });
@@ -533,6 +555,32 @@ function writeHarnessHint(providerKey: string, row: ProcessRow): void {
   } catch {
     // A lost hint costs one cold walk, never a command.
   }
+}
+
+/**
+ * The live walk (T14744): {@link resolveAncestorHinted} with the hint stored
+ * for `providerKey`, recording the harness it anchors on when that differs.
+ * Without a provider key no hint is read or written.
+ *
+ * @param ppid - Parent pid to start from.
+ * @param readRow - Process-table reader.
+ * @param agentId - `CLEO_AGENT_ID`, when set.
+ * @param providerKey - The provider terminal key, or `null`.
+ * @returns The anchor, or `null`.
+ * @task T14744
+ */
+export function resolveLiveAnchor(
+  ppid: number,
+  readRow: ProcessRowLookup,
+  agentId: string | null,
+  providerKey: string | null,
+): AncestorAnchor | null {
+  const hint = providerKey === null ? null : parseHint(readHarnessHints()[hintId(providerKey)]);
+  const found = resolveAncestorHinted(ppid, readRow, agentId, hint);
+  if (providerKey !== null && found?.anchor.type === 'harness' && found.row !== hint) {
+    writeHarnessHint(providerKey, found.anchor);
+  }
+  return found?.anchor ?? null;
 }
 
 /** Base name of a path-like token, without a leading login-shell `-`. */
@@ -896,7 +944,7 @@ const liveAnchors = new Map<string, AncestorAnchor | null>();
  * The calling process's ancestor anchor ({@link resolveAncestor}), memoised
  * for the live process: its ancestry cannot change, so it is walked at most
  * once per process (and agent id) even though resolution runs per dispatch.
- * The live walk reads each ancestor once ({@link resolveAncestorHinted});
+ * The live walk ({@link resolveLiveAnchor}) reads each ancestor once;
  * under a provider key it also reads and records the harness the key ran
  * under last, so repeated `cleo` calls in one harness cost one `ps` spawn
  * (T14744). Injected process readers are never memoised.
@@ -920,12 +968,7 @@ function resolveAnchor(
   }
   const memoKey = agentId ?? '';
   if (!liveAnchors.has(memoKey)) {
-    const hint = providerKey === null ? null : parseHint(readHarnessHints()[hintId(providerKey)]);
-    const found = resolveAncestorHinted(process.ppid, readProcessRow, agentId, hint);
-    if (providerKey !== null && found?.anchor.type === 'harness' && found.row !== hint) {
-      writeHarnessHint(providerKey, found.row);
-    }
-    liveAnchors.set(memoKey, found?.anchor ?? null);
+    liveAnchors.set(memoKey, resolveLiveAnchor(process.ppid, readProcessRow, agentId, providerKey));
   }
   return liveAnchors.get(memoKey) ?? null;
 }
