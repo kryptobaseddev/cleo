@@ -505,7 +505,10 @@ async function judgePr(
       reason: `done --from-merge --dry-run did not run: ${dry.skippedReason ?? 'PR not read'}`,
     };
   if (outcome.closesNothing) return skip(`done --from-merge --dry-run: ${outcome.closesNothing}`);
-  const held = outcome.outcomes.filter((o) => o.action === 'waiting' || o.action === 'refused');
+  // T14711: an unmapped task (a typo or another store's id) holds the train too.
+  const held = outcome.outcomes.filter(
+    (o) => o.action === 'waiting' || o.action === 'refused' || o.action === 'unmapped',
+  );
   if (held.length > 0)
     return skip(
       `done --from-merge --dry-run: ${held.map((o) => `${o.taskId} ${o.action}: ${o.reason ?? ''}`).join('; ')}`,

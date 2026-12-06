@@ -509,6 +509,24 @@ describe('ordering gates (rule 6)', () => {
     expect(d?.reason).toContain('T1 waiting');
     expect(github.merges).toEqual([]);
   });
+
+  it('holds a PR whose Closes: names a task this store does not hold (T14711)', async () => {
+    pr(12, sha('d'));
+    github.addRun(12, sha('d'), [{ name: 'CI' }]);
+    closures.set(12, {
+      outcomes: [
+        {
+          taskId: 'T3684',
+          acs: ['AC1'],
+          action: 'unmapped',
+          reason: 'mapping error: T3684 is not a task in this store',
+        },
+      ],
+    });
+    const d = await decision(12, true);
+    expect(d?.reason).toContain('T3684 unmapped');
+    expect(github.merges).toEqual([]);
+  });
 });
 
 describe('single writer (rule 7)', () => {

@@ -56,6 +56,7 @@ import {
   claimMergeSweep,
   defaultMergeCloseDeps,
   formatMergeReceipt,
+  ghEnv,
   judgeMergedPr,
   lockHolds,
   MERGE_CLOSE_AUDIT_ACTION,
@@ -68,6 +69,7 @@ import {
   type MergedPrRecord,
   mergeSweepChildEnv,
   mergeSweepSpawnAllowed,
+  newestStatus,
   parseMergeDirectives,
   stealStaleLock,
   sweepMergedClosures,
@@ -665,6 +667,11 @@ function fakeDeps(
       conclusion: string | null;
     } | null,
     canRerun: true,
+    /** What gh targets and the store's own remote (T14711). */
+    repoTargets: { gh: 'owner/self', store: 'owner/self' } as {
+      gh: string | null;
+      store: string | null;
+    },
     /** The sweep's clock; tests step it past a backoff. */
     now: Date.now(),
     /** What GitHub shows; undefined = the status this store last posted. */
@@ -704,6 +711,7 @@ function fakeDeps(
     listLabelledIssues: async () => issues,
     reviewVerdicts: metOnHead([...prs, ...open]),
     listOpenPrs: async () => open,
+    repoTargets: async () => world.repoTargets,
     getStatus: async (_root, sha) => {
       if (world.remoteStatus !== undefined) return world.remoteStatus;
       const last = calls.statuses.filter((c) => c.sha === sha).at(-1);
@@ -2253,5 +2261,191 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
     await sweepMergedClosures(root, { force: true }, { ...deps, listMergedPrs: async () => [] });
     const state = JSON.parse(readFileSync(join(root, '.cleo', 'merge-sweep.json'), 'utf-8'));
     expect(state.highWater).toBe('2026-10-28T10:00:00.000Z');
+  });
+});
+
+describe('a sweep from the wrong CLEO root posts nothing (T14711)', () => {
+  /** A tracked project identity, as `.cleo/project.json` holds it. */
+  function writeIdentity(dir: string, id: string, name: string): void {
+    mkdirSync(join(dir, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(dir, '.cleo', 'project.json'),
+      JSON.stringify({ schemaVersion: 1, id, name }),
+    );
+  }
+
+  /** A git checkout outside the store, removed after the test. */
+  const scratch: string[] = [];
+  function gitDir(prefix: string, parent = tmpdir()): string {
+    const dir = mkdtempSync(join(parent, prefix));
+    if (parent === tmpdir()) scratch.push(dir);
+    execFileSync('git', ['init', '-q', dir]);
+    return dir;
+  }
+
+  const savedEnv = { ...process.env };
+  afterEach(() => {
+    for (const key of ['CLEO_EVIDENCE_GIT_ROOT', 'GH_REPO', 'GH_HOST', 'PATH'])
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A sweep that must refuse: nothing read, posted, commented or recorded. */
+  async function expectRefused(deps: MergeCloseDeps, reason: RegExp): Promise<void> {
+    const calls = { statuses: 0, comments: 0, record: 0 };
+    const spied: MergeCloseDeps = {
+      ...deps,
+      setStatus: async () => ++calls.statuses > 0,
+      comment: async () => ++calls.comments > 0,
+      record: async () => {
+        calls.record++;
+        return { ok: true };
+      },
+    };
+    const result = await sweepMergedClosures(root, { force: true }, spied);
+    expect(result.swept).toBe(false);
+    expect(result.skippedReason).toMatch(reason);
+    expect(calls).toEqual({ statuses: 0, comments: 0, record: 0 });
+  }
+
+  it("refuses when gh's checkout is another CLEO project: no status, no comment, no record", async () => {
+    const id = await seedTask(['only criterion']);
+    writeIdentity(root, 'aaaaaaaaaaaa', 'this-store');
+    const other = gitDir('t14711-other-');
+    writeIdentity(other, 'bbbbbbbbbbbb', 'other-project');
+    process.env['CLEO_EVIDENCE_GIT_ROOT'] = other;
+    const open = { ...pr(50, 'Closes: T3684 AC1', []), mergedAt: '' };
+    const { deps } = fakeDeps([pr(51, `Closes: ${id} AC1`)], [], [open]);
+    await expectRefused(deps, /is CLEO project bbbbbbbbbbbb, not this store's/);
+  });
+
+  it('refuses a nested child checkout that is its own CLEO project', async () => {
+    const id = await seedTask(['only criterion']);
+    writeIdentity(root, 'aaaaaaaaaaaa', 'this-store');
+    // The store root is no checkout; its one child is, and gh would run there.
+    const child = gitDir('child-', root);
+    writeIdentity(child, 'cccccccccccc', 'child-project');
+    const { deps } = fakeDeps([pr(54, `Closes: ${id} AC1`)]);
+    await expectRefused(deps, /is CLEO project cccccccccccc/);
+  });
+
+  it('sweeps a declared gitRoot checkout that carries no tracked id of its own', async () => {
+    const id = await seedTask(['only criterion']);
+    writeIdentity(root, 'aaaaaaaaaaaa', 'this-store');
+    process.env['CLEO_EVIDENCE_GIT_ROOT'] = gitDir('t14711-bare-');
+    const { deps, calls } = fakeDeps([pr(55, `Closes: ${id} AC1`)]);
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.swept).toBe(true);
+    expect(result.skippedReason).toBeUndefined();
+    expect(calls.record.map((r) => r.taskId)).toEqual([id]);
+  });
+
+  it("refuses when gh targets another repository than the store's remote, or either is unknown", async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, world } = fakeDeps([pr(56, `Closes: ${id} AC1`)]);
+    world.repoTargets = { gh: 'axiom/lab', store: 'owner/self' };
+    await expectRefused(deps, /gh targets axiom\/lab, not this store's repository owner\/self/);
+    world.repoTargets = { gh: null, store: 'owner/self' };
+    await expectRefused(deps, /could not resolve the repository gh targets/);
+    world.repoTargets = { gh: 'owner/self', store: null };
+    await expectRefused(deps, /could not resolve the store's own git remote/);
+  });
+
+  it('gh never sees GH_REPO or GH_HOST: an ambient GH_REPO cannot point the sweep at another repo', async () => {
+    expect(ghEnv({ GH_REPO: 'axiom/lab', GH_HOST: 'ghe.example', PATH: '/bin' })).toEqual({
+      PATH: '/bin',
+    });
+    // A stub gh that targets GH_REPO when it sees one, as the real gh does.
+    const bin = mkdtempSync(join(tmpdir(), 't14711-bin-'));
+    scratch.push(bin);
+    writeFileSync(
+      join(bin, 'gh'),
+      // A shell expansion: the escaped \${ keeps it out of the template.
+      `#!/bin/sh\necho "{\\"nameWithOwner\\":\\"$\{GH_REPO:-Owner/Self}\\"}"\n`,
+      { mode: 0o755 },
+    );
+    const repo = gitDir('t14711-repo-');
+    execFileSync('git', ['-C', repo, 'remote', 'add', 'origin', 'git@github.com:owner/self.git']);
+    process.env['PATH'] = `${bin}:${process.env['PATH'] ?? ''}`;
+    process.env['GH_REPO'] = 'axiom/lab';
+    // The stub does honour GH_REPO: without the strip, gh would target axiom/lab.
+    expect(execFileSync('gh', [], { encoding: 'utf-8' })).toMatch(/axiom\/lab/);
+    expect(await defaultMergeCloseDeps.repoTargets(repo, repo)).toEqual({
+      gh: 'owner/self',
+      store: 'owner/self',
+    });
+  });
+
+  it('a task unknown to this store is a mapping error: no failing status, no refusal comment', async () => {
+    const open = { ...pr(52, 'Closes: T3684 AC1', []), mergedAt: '' };
+    const { deps, calls } = fakeDeps([pr(53, 'Closes: T3684 AC1')], [], [open]);
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.openChecks?.[0]).toMatchObject({
+      prNumber: 52,
+      state: 'unmapped',
+      unmapped: ['T3684'],
+      description: /mapping error: T3684 is not a task in this store/,
+    });
+    expect(calls.statuses).toHaveLength(0);
+    expect(result.prs[0]?.outcomes[0]).toMatchObject({ taskId: 'T3684', action: 'unmapped' });
+    expect(result.refused).toHaveLength(0);
+    expect(calls.comments).toHaveLength(0);
+  });
+
+  it("one held and one unknown task: the held task's status posts with a mapping note; no stale green", async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(57, `Closes: ${id} AC1\nRefs: T3684 AC1`, []), mergedAt: '' };
+    const head = open.headRefOid ?? '';
+    const { deps, calls } = fakeDeps([], [], [open]);
+    let verdicts: ReviewVerdict[] = [];
+    const sweep = { ...deps, reviewVerdicts: async () => verdicts };
+    const failing = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(failing.openChecks?.[0]).toMatchObject({ state: 'failure', unmapped: ['T3684'] });
+    expect(calls.statuses.at(-1)?.description).toMatch(/AC1: no verdict on head.*mapping error/);
+    verdicts = [verdict(id, 57, 'AC1', head, 'met')];
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses.at(-1)).toMatchObject({
+      state: 'success',
+      description: /1 task\(s\): every criterion independently verified; mapping error: T3684/,
+    });
+    // The body drops the held task: the green this store posted is superseded.
+    open.body = 'Closes: T3684 AC1';
+    const unmapped = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(unmapped.openChecks?.[0]?.state).toBe('unmapped');
+    expect(calls.statuses.at(-1)).toMatchObject({ state: 'pending', description: /mapping error/ });
+    const posted = calls.statuses.length;
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses).toHaveLength(posted);
+  });
+
+  it('a null or failed status read re-posts the cached status (fails closed)', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(58, `Closes: ${id} AC1`, []), mergedAt: '' };
+    const head = open.headRefOid ?? '';
+    const { deps, calls, world } = fakeDeps([], [], [open]);
+    const sweep = { ...deps, reviewVerdicts: async () => [verdict(id, 58, 'AC1', head, 'met')] };
+    await sweepMergedClosures(root, { force: true }, sweep);
+    world.remoteStatus = null;
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses).toHaveLength(2);
+    const failedRead = {
+      ...sweep,
+      getStatus: async () => {
+        throw new Error('gh: HTTP 502');
+      },
+    };
+    await sweepMergedClosures(root, { force: true }, failedRead);
+    expect(calls.statuses.map((c) => c.state)).toEqual(['success', 'success', 'success']);
+  });
+
+  it('reads the newest status from paginated output, and none from empty output', () => {
+    const lines = [
+      '{"state":"failure","description":"newest"}',
+      '{"state":"success","description":"older"}',
+    ].join('\n');
+    expect(newestStatus(`\n${lines}\n`)).toEqual({ state: 'failure', description: 'newest' });
+    expect(newestStatus('')).toBeNull();
+    expect(newestStatus('{"description":"no state"}')).toBeNull();
   });
 });

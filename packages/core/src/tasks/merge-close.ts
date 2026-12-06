@@ -55,7 +55,7 @@ import type {
   Task,
   TaskAuditLogRow,
 } from '@cleocode/contracts';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import type { RepoWorkflow } from '../release/ci-evidence.js';
@@ -269,13 +269,26 @@ export interface MergeCloseDeps {
    * may have overwritten the status this store last posted.
    */
   getStatus(root: string, sha: string): Promise<{ state: string; description: string } | null>;
-  /** Set the `cleo/merge-close` commit status on a head; false when it could not. */
+  /**
+   * Set the `cleo/merge-close` commit status on a head; false when it could
+   * not. `pending` supersedes a verdict this store posted on a PR whose named
+   * tasks it no longer holds (T14711).
+   */
   setStatus(
     root: string,
     sha: string,
-    state: 'success' | 'failure',
+    state: 'success' | 'failure' | 'pending',
     description: string,
   ): Promise<boolean>;
+  /**
+   * The repository `gh` targets from `root` and the store's own `origin`
+   * remote, each as lowercase `owner/repo`, or null when it could not be
+   * resolved (T14711). The sweep refuses unless both resolve and agree.
+   */
+  repoTargets(
+    storeRoot: string,
+    root: string,
+  ): Promise<{ gh: string | null; store: string | null }>;
 }
 
 /** One workflow run on a merge commit, as {@link MergeCloseDeps.mergeCiRun} reads it. */
@@ -1015,8 +1028,7 @@ async function applyDirective(
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(storeRoot);
   const task = await accessor.loadSingleTask(taskId);
-  if (!task)
-    return { ...base, action: 'refused', reason: `${taskId} is not a task in this store.` };
+  if (!task) return { ...base, action: 'unmapped', reason: unmappedReason(taskId) };
   const prior = await priorBindings(storeRoot, taskId, pr.number, pr.mergeCommitSha);
   if (prior.applied)
     return { ...base, action: 'already', reason: `PR #${pr.number} was already applied.` };
@@ -1303,6 +1315,90 @@ async function taskCriteria(storeRoot: string, taskId: string): Promise<string[]
     .map((row) => `AC${row.ordinal}`);
 }
 
+/** The mapping error for task ids this store does not hold (T14711). */
+function unmappedReason(taskIds: string): string {
+  return `mapping error: ${taskIds} is not a task in this store; the PR may belong to another CLEO project.`;
+}
+
+/**
+ * Why the checkout `gh` runs in at `root` is not this store's project
+ * (T14711), or null when it is not proven another's: the same directory,
+ * the same tracked id, or a checkout with no tracked id (a declared
+ * `evidence.gitRoot` or a parent-of-checkout store, gh#1462, whose child has
+ * no `.cleo/` of its own). The tracked `.cleo/project.json` (legacy
+ * `.cleo/project-id`) names a checkout's CLEO project, so a checkout naming
+ * another id holds another store's PRs: judging them here would post a
+ * failing `cleo/merge-close` status, or a refusal comment, on every one.
+ *
+ * @param storeRoot - CLEO store root.
+ * @param root - The checkout `gh` runs in.
+ * @returns The refusal reason, or null when the sweep may run.
+ * @example
+ * ```ts
+ * const why = storeRepoMismatch('/repo', '/repo/child');
+ * if (why !== null) console.warn(why); // nothing is posted
+ * ```
+ * @task T14711
+ */
+export function storeRepoMismatch(storeRoot: string, root: string): string | null {
+  if (root === storeRoot) return null;
+  const store = readPortableProjectId(storeRoot);
+  const repo = readPortableProjectId(root);
+  if (store.status !== 'valid' || repo.status !== 'valid') return null;
+  if (store.projectId === repo.projectId) return null;
+  return (
+    `refused: the repository at ${root} is CLEO project ${repo.projectId}, ` +
+    `not this store's project ${store.projectId}; run the sweep from that project's own store.`
+  );
+}
+
+/**
+ * Why the repository `gh` targets is not the store's own (T14711), or null
+ * when both resolve to the same `owner/repo`. An unresolved side refuses.
+ *
+ * @param targets - What {@link MergeCloseDeps.repoTargets} resolved.
+ * @returns The refusal reason, or null when the sweep may run.
+ * @example
+ * ```ts
+ * repoTargetMismatch({ gh: 'a/b', store: 'a/b' }); // null
+ * ```
+ * @task T14711
+ */
+export function repoTargetMismatch(targets: {
+  gh: string | null;
+  store: string | null;
+}): string | null {
+  if (targets.gh === null)
+    return 'refused: could not resolve the repository gh targets (gh repo view); nothing was posted.';
+  if (targets.store === null)
+    return "refused: could not resolve the store's own git remote (origin); nothing was posted.";
+  if (targets.gh === targets.store) return null;
+  return (
+    `refused: gh targets ${targets.gh}, not this store's repository ${targets.store}; ` +
+    'nothing was posted (check `gh repo set-default`).'
+  );
+}
+
+/**
+ * The environment every merge-sweep `gh` call runs with (T14711): the
+ * discovery environment without `GH_REPO` or `GH_HOST`, so `gh` targets the
+ * repository of the checkout it runs in, never one an ambient variable names.
+ *
+ * @param env - The process environment.
+ * @returns A copy with the ambient repository variables removed.
+ * @example
+ * ```ts
+ * ghEnv({ GH_REPO: 'other/repo', PATH: '/bin' }); // { PATH: '/bin' }
+ * ```
+ * @task T14711
+ */
+export function ghEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const copy = discoveryEnv(env);
+  delete copy['GH_REPO'];
+  delete copy['GH_HOST'];
+  return copy;
+}
+
 /**
  * The pre-merge check (T14122): for each open PR carrying Closes:/Refs:
  * lines, judge every named criterion against the store (a known task and
@@ -1326,10 +1422,13 @@ async function checkOpenPrs(
     const { directives, errors } = parseMergeDirectives(pr.body);
     if ((directives.length === 0 && errors.length === 0) || !pr.headRefOid) continue;
     const problems = [...errors];
+    // T14711: a task this store does not know is a mapping error, never a
+    // failing verdict: the PR may belong to another CLEO project's store.
+    const unmapped: string[] = [];
     for (const d of directives) {
       const own = await taskCriteria(storeRoot, d.taskId);
       if (own === null) {
-        problems.push(`${d.taskId} is not a task in this store`);
+        unmapped.push(d.taskId);
         continue;
       }
       const unknown = d.acs.filter((ac) => !own.includes(ac));
@@ -1347,13 +1446,36 @@ async function checkOpenPrs(
         if (missing.length > 0) problems.push(`${d.taskId} ${missing.join(', ')} unbound`);
       }
     }
+    const held = directives.length - unmapped.length;
+    const note = unmapped.length > 0 ? unmappedReason(unmapped.join(', ')) : '';
+    const mapped = unmapped.length > 0 ? { unmapped } : {};
+    if (held === 0 && unmapped.length > 0) {
+      // No named task is this store's: no verdict. A status this store posted
+      // on the PR before the body changed is superseded, never left green.
+      const description = note.slice(0, 140);
+      checks.push({
+        prNumber: pr.number,
+        headSha: pr.headRefOid,
+        state: 'unmapped',
+        description,
+        ...mapped,
+      });
+      const prior = posted[String(pr.number)];
+      if (dryRun || prior === undefined) continue;
+      if (await deps.setStatus(root, pr.headRefOid, 'pending', description))
+        delete posted[String(pr.number)];
+      continue;
+    }
     const state = problems.length === 0 ? ('success' as const) : ('failure' as const);
-    const description = (
+    const description = [
       state === 'success'
-        ? `${directives.length} task(s): every criterion independently verified`
-        : problems.join('; ')
-    ).slice(0, 140);
-    checks.push({ prNumber: pr.number, headSha: pr.headRefOid, state, description });
+        ? `${held} task(s): every criterion independently verified`
+        : problems.join('; '),
+      ...(note ? [note] : []),
+    ]
+      .join('; ')
+      .slice(0, 140);
+    checks.push({ prNumber: pr.number, headSha: pr.headRefOid, state, description, ...mapped });
     const key = `${pr.headRefOid}:${state}:${description}`;
     if (dryRun) continue;
     if (posted[String(pr.number)] === key) {
@@ -1560,6 +1682,14 @@ async function runSweep(
   const dryRun = empty.dryRun;
   const { resolveEvidenceExecutionRoot } = await import('./evidence.js');
   const root = resolveEvidenceExecutionRoot(storeRoot);
+  // T14711: gh reads the PRs of the repository at `root`; when that checkout
+  // is another CLEO project, judge nothing, post nothing.
+  const mismatch =
+    storeRepoMismatch(storeRoot, root) ??
+    repoTargetMismatch(
+      await deps.repoTargets(storeRoot, root).catch(() => ({ gh: null, store: null })),
+    );
+  if (mismatch !== null) return { ...empty, skippedReason: mismatch };
   const state = readSweepState(storeRoot);
   const clock = deps.now ?? Date.now;
   const startedAt = new Date(clock()).toISOString();
@@ -1897,6 +2027,32 @@ function toMergedPr(row: unknown): MergedPrRecord | null {
   };
 }
 
+/**
+ * The newest `cleo/merge-close` status in `gh api --paginate --jq` output (one
+ * JSON object per line, newest first), or null when there is none (T14711).
+ *
+ * @param out - The command's stdout.
+ * @returns The status, or null.
+ * @example
+ * ```ts
+ * newestStatus('{"state":"success","description":"ok"}\n'); // { state: 'success', description: 'ok' }
+ * ```
+ */
+export function newestStatus(out: string): { state: string; description: string } | null {
+  const first = out.split('\n').find((line) => line.trim() !== '');
+  if (first === undefined) return null;
+  try {
+    const row = JSON.parse(first) as { state?: unknown; description?: unknown };
+    if (typeof row.state !== 'string') return null;
+    return {
+      state: row.state,
+      description: typeof row.description === 'string' ? row.description : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function gh(args: string[], cwd: string): Promise<string | null> {
   const result = await ghOrError(args, cwd);
   return 'out' in result ? result.out : null;
@@ -1916,6 +2072,8 @@ async function ghOrError(
         boundedExecOptions({
           cwd,
           encoding: 'utf-8',
+          // T14711: gh targets the checkout's repository, never GH_REPO/GH_HOST's.
+          env: ghEnv(),
           stdio: ['ignore', 'pipe', 'pipe'],
           timeout: ghQueryTimeoutMs(),
         }),
@@ -2123,16 +2281,53 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
     return reconcileLatestRelease(root);
   },
   async getStatus(root, sha) {
-    // The combined status lists the newest status per context.
-    const out = await gh(['api', `repos/{owner}/{repo}/commits/${sha}/status`], root);
-    if (out === null) return null;
-    const combined = JSON.parse(out) as {
-      statuses?: Array<{ context?: string; state?: string; description?: string | null }>;
-    };
-    const mine = combined.statuses?.find((s) => s.context === MERGE_CLOSE_STATUS_CONTEXT);
-    return mine?.state === undefined
-      ? null
-      : { state: mine.state, description: mine.description ?? '' };
+    // Every status on the head, newest first, across all pages (a head can
+    // carry more contexts than one page); one line per status of ours.
+    const out = await gh(
+      [
+        'api',
+        '--paginate',
+        `repos/{owner}/{repo}/commits/${sha}/statuses?per_page=100`,
+        '--jq',
+        `.[] | select(.context == "${MERGE_CLOSE_STATUS_CONTEXT}") | {state, description}`,
+      ],
+      root,
+    );
+    return out === null ? null : newestStatus(out);
+  },
+  async repoTargets(storeRoot, root) {
+    const out = await gh(['repo', 'view', '--json', 'nameWithOwner'], root);
+    let target: string | null = null;
+    try {
+      const view = out === null ? null : (JSON.parse(out) as { nameWithOwner?: unknown });
+      if (typeof view?.nameWithOwner === 'string') target = view.nameWithOwner.toLowerCase();
+    } catch {
+      target = null;
+    }
+    // The store's own checkout when it is one. A store that is no checkout
+    // (declared gitRoot, gh#1462 parent) has only `root`'s remote: there both
+    // sides come from `root`, so this compares nothing but gh's default repo
+    // with root's origin (GH_REPO is already stripped).
+    const own = existsSync(join(storeRoot, '.git')) ? storeRoot : root;
+    let store: string | null = null;
+    try {
+      const remote = execFileSync(
+        'git',
+        ['remote', 'get-url', 'origin'],
+        boundedExecOptions({
+          cwd: own,
+          encoding: 'utf-8',
+          env: discoveryEnv(),
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      );
+      const { parseOwnerRepo } = await import('../release/reconcile.js');
+      const parsed = parseOwnerRepo(remote);
+      store = parsed === null ? null : `${parsed.owner}/${parsed.repo}`;
+    } catch {
+      store = null;
+    }
+    return { gh: target, store };
   },
   async setStatus(root, sha, state, description) {
     const args = [
