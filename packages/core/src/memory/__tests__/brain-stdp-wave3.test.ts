@@ -322,6 +322,57 @@ describe('T690 — applyHomeostaticDecay (Step 9c, real SQLite)', () => {
     expect(graphEdges).not.toContain('observation:hub->observation:back');
   });
 
+  it('T13062: a pruned edge re-co-retrieved by Step 6 survives the next 9c and writes no new prune row', async () => {
+    const nativeDb = await setupDb(tempDir);
+    insertEdge(nativeDb, {
+      fromId: 'observation:O-a',
+      toId: 'observation:O-b',
+      weight: 0.06,
+      plasticityClass: 'hebbian',
+      lastReinforcedSql: "datetime('now', '-60 days')",
+    });
+    const { applyHomeostaticDecay } = await import('../brain-stdp.js');
+    expect((await applyHomeostaticDecay(tempDir)).edgesPruned).toBe(1);
+    const pruneRows = (): number =>
+      (
+        nativeDb
+          .prepare(
+            `SELECT COUNT(*) AS n FROM brain_weight_history
+             WHERE edge_from_id = 'observation:O-a' AND event_kind = 'prune'`,
+          )
+          .get() as { n: number }
+      ).n;
+    expect(pruneRows()).toBe(1);
+
+    // Step 6: the pair is co-retrieved by three distinct queries.
+    for (const [i, query] of ['q-one', 'q-two', 'q-three'].entries()) {
+      nativeDb
+        .prepare(
+          `INSERT INTO brain_retrieval_log (query, entry_ids, entry_count, source, session_id, created_at)
+           VALUES (?, ?, 2, 'test', 'ses-revive', datetime('now', ?))`,
+        )
+        .run(query, JSON.stringify(['O-a', 'O-b']), `-${i + 1} minutes`);
+    }
+    const { strengthenCoRetrievedEdgesForTest } = await import('../brain-lifecycle.js');
+    expect(await strengthenCoRetrievedEdgesForTest(tempDir)).toBe(1);
+    const revived = nativeDb
+      .prepare(
+        `SELECT weight, last_reinforced_at FROM brain_page_edges
+         WHERE from_id = 'observation:O-a' AND to_id = 'observation:O-b'`,
+      )
+      .get() as { weight: number; last_reinforced_at: string | null };
+    expect(revived.weight).toBeCloseTo(0.3, 5);
+    expect(revived.last_reinforced_at).toBeNull();
+
+    // The next 9c pass leaves it live and records no further prune.
+    expect((await applyHomeostaticDecay(tempDir)).edgesPruned).toBe(0);
+    const after = nativeDb
+      .prepare(`SELECT weight FROM brain_page_edges WHERE from_id = 'observation:O-a'`)
+      .get() as { weight: number };
+    expect(after.weight).toBeCloseTo(0.3, 5);
+    expect(pruneRows()).toBe(1);
+  });
+
   it('T690-3: edge reinforced within grace period (3 days ago) is NOT touched', async () => {
     const nativeDb = await setupDb(tempDir);
 

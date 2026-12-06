@@ -1872,10 +1872,15 @@ async function strengthenCoRetrievedEdges(projectRoot: string): Promise<number> 
     const nodeTo = `observation:${toId}`;
 
     try {
-      // Try to update existing edge — set plasticity_class='hebbian' on UPDATE (T693)
+      // Try to update existing edge — set plasticity_class='hebbian' on UPDATE (T693).
+      // A row Step 9c pruned (weight 0, kept since T13062) is revived as if
+      // freshly inserted: weight 0.3 and no reinforcement timestamp, so the
+      // next 9c pass does not decay it from its stale timestamp and prune it
+      // again (one more `prune` history row per run). SET reads the old row.
       const updateStmt = nativeDb.prepare(`
         UPDATE brain_page_edges
-        SET weight = MIN(1.0, weight + 0.1),
+        SET weight = CASE WHEN weight <= 0 THEN 0.3 ELSE MIN(1.0, weight + 0.1) END,
+            last_reinforced_at = CASE WHEN weight <= 0 THEN NULL ELSE last_reinforced_at END,
             plasticity_class = 'hebbian'
         WHERE from_id = ? AND to_id = ? AND edge_type = ?
       `);
