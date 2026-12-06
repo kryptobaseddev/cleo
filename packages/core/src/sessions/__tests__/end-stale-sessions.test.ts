@@ -40,6 +40,7 @@ const CLAIMING = 'ses_20261110000000_claim0';
 const LIVE_AGENT = 'ses_20261110000000_agent0';
 const HARNESS = 'ses_20261110000000_harnes';
 const PROVIDER = 'ses_20261110000000_claude';
+const PROVIDER_TAB = 'ses_20261110000000_cldtab';
 const ORCA = 'ses_20261110000000_orca00';
 const DEAD_TAB = 'ses_20261110000000_deadtb';
 const RECYCLED = 'Thu Jan 1 00:00:00 1970';
@@ -87,7 +88,17 @@ describe('cleo session end --stale (T14708)', () => {
     await seedTasks(env.accessor, [
       { id: 'T001', title: 'Claimed', status: 'pending', priority: 'medium' },
     ]);
-    for (const id of [CALLER, STALE_A, STALE_B, CLAIMING, LIVE_AGENT, HARNESS, PROVIDER, ORCA]) {
+    for (const id of [
+      CALLER,
+      STALE_A,
+      STALE_B,
+      CLAIMING,
+      LIVE_AGENT,
+      HARNESS,
+      PROVIDER,
+      PROVIDER_TAB,
+      ORCA,
+    ]) {
       await env.accessor.upsertSingleSession(session(id, old));
     }
     await env.accessor.upsertSingleSession(session(RECENT, now - DAY_MS));
@@ -97,14 +108,25 @@ describe('cleo session end --stale (T14708)', () => {
     expect(started).toBeTruthy();
     await bindTerminalToSession(HARNESS, env.tempDir, [harnessKey(String(started))]);
     await bindTerminalToSession(STALE_A, env.tempDir, [harnessKey(RECYCLED)]);
-    // PROVIDER: an idle Claude Code tab, bound the way `cleo session start`
-    // binds it there: the provider id is its only key, and records no process.
-    vi.stubEnv('CLEO_AGENT_ID', '');
-    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-tab-idle');
-    const providerKeys = await bindTerminalToSession(PROVIDER, env.tempDir);
-    expect(providerKeys.map((k) => k.kind)).toEqual(['provider']);
-    expect(resolveTerminalKeys()).toEqual(providerKeys);
-    vi.stubEnv('CLAUDE_CODE_SESSION_ID', '');
+    // PROVIDER: an idle Claude Code tab, bound with the keys the real resolver
+    // gives there. The env is passed whole, so the host's own terminal or CI
+    // variables (GITHUB_RUN_ID, TERM_SESSION_ID, TMUX_PANE...) never leak in.
+    // No key records a process, so nothing can prove the tab gone.
+    const providerKeys = resolveTerminalKeys({
+      env: { CLAUDE_CODE_SESSION_ID: 'claude-tab-idle' },
+    });
+    expect(providerKeys.some((k) => k.kind === 'provider')).toBe(true);
+    await bindTerminalToSession(PROVIDER, env.tempDir, providerKeys);
+    // PROVIDER_TAB: the same inside a terminal tab (or a CI job): a provider
+    // key AND a tab key, neither naming a process.
+    const tabbedKeys = resolveTerminalKeys({
+      env: {
+        CLAUDE_CODE_SESSION_ID: 'claude-tab-in-terminal',
+        TERM_SESSION_ID: 'w0t1p0:claude-terminal',
+      },
+    });
+    expect(new Set(tabbedKeys.map((k) => k.kind))).toEqual(new Set(['provider', 'terminal']));
+    expect(await bindTerminalToSession(PROVIDER_TAB, env.tempDir, tabbedKeys)).toHaveLength(2);
     // ORCA: a dispatch whose resources are not released; its pid is unknown.
     await recordWorker(
       {
@@ -169,12 +191,13 @@ describe('cleo session end --stale (T14708)', () => {
       { sessionId: ORCA, reason: 'orca-custody' },
       { sessionId: HARNESS, reason: 'live-harness' },
       { sessionId: PROVIDER, reason: 'liveness-unknown' },
+      { sessionId: PROVIDER_TAB, reason: 'liveness-unknown' },
     ];
 
     const preview = await endStaleSessions(env.tempDir, params, opts);
     expect(preview.ended.sort()).toEqual([STALE_A, STALE_B]);
     expect(preview.excluded).toEqual(expect.arrayContaining(excluded));
-    expect(preview.excluded).toHaveLength(6);
+    expect(preview.excluded).toHaveLength(7);
     expect(preview).toMatchObject({ recent: 1, dryRun: true, backupRequested: false });
     expect((await getSession(STALE_A, env.tempDir))?.status).toBe('active');
     expect(requestBackup).not.toHaveBeenCalled();
@@ -188,7 +211,16 @@ describe('cleo session end --stale (T14708)', () => {
       expect(row?.status).toBe('ended');
       expect(row?.endedAt).toBeTruthy();
     }
-    for (const id of [CALLER, RECENT, CLAIMING, LIVE_AGENT, HARNESS, PROVIDER, ORCA]) {
+    for (const id of [
+      CALLER,
+      RECENT,
+      CLAIMING,
+      LIVE_AGENT,
+      HARNESS,
+      PROVIDER,
+      PROVIDER_TAB,
+      ORCA,
+    ]) {
       expect((await getSession(id, env.tempDir))?.status).toBe('active');
     }
   });
