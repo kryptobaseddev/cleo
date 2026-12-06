@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.16.0
+version: 3.17.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.16.0
+  version: 3.17.0
   tier: core
   install: harness
   covers:
@@ -154,6 +154,11 @@ already-initialized project `init` refuses and `--force` resets config, so `upgr
 non-destructive verb, T14448); spawn and fanout name it in worker
 prompts when `--lead-mbx` is not given. Without `agentmbx`, both warn and write nothing;
 with the flag off they neither probe nor name one (T14379, T14448).
+`cleo init` and `cleo upgrade` also install or re-pin the machine's steward unit (a launchd
+LaunchAgent or a systemd user timer running `cleo maintain` every six hours, with the absolute
+node and CLI paths of the running CLI) and return it as `stewardUnit`; CI jobs, test runs and
+`CLEO_STEWARD_UNIT_DISABLE=1` skip it, a failed install shows as `W_STEWARD_UNIT` in the
+briefing, and `cleo maintain --uninstall-unit` removes it and records an opt-out (T14750).
 It probes CLEO_PROJECT_HOOK_V1 before invoking the implemented CLI adapter;
 missing or incompatible runners warn and allow. `cleo hook run --probe -- execution`
 answers EXEC or INERT (older builds answer V1; stable builds before 2026.10.17 are
