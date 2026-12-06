@@ -699,7 +699,6 @@ export type {
   DreamStatus,
 } from './memory/dream-cycle.js';
 export {
-  _resetDreamState,
   checkAndDream,
   checkIdleTrigger,
   checkVolumeTrigger,

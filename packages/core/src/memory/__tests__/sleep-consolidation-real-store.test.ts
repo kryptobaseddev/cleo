@@ -348,7 +348,7 @@ describe.skipIf(!isSqliteVecAvailable())('dream with two projects open (T13066)'
       '../../store/memory-sqlite.js'
     );
     const { clearEmbeddingProvider } = await import('../brain-embedding.js');
-    const { _resetDreamState, checkAndDream } = await import('../dream-cycle.js');
+    const { checkAndDream } = await import('../dream-cycle.js');
     try {
       for (const dir of [projA, projB]) {
         await mkdir(join(dir, '.cleo'), { recursive: true });
@@ -379,7 +379,6 @@ describe.skipIf(!isSqliteVecAvailable())('dream with two projects open (T13066)'
       }
       upsertEmbeddingRowsNative(dbA, MODEL, rows);
 
-      _resetDreamState();
       const quiet = await checkAndDream(projB, {
         volumeThreshold: 10,
         idleThresholdMinutes: 9999,
@@ -388,7 +387,6 @@ describe.skipIf(!isSqliteVecAvailable())('dream with two projects open (T13066)'
       expect(quiet.triggered).toBe(false);
       expect(quiet.newObservationCount).toBe(0);
 
-      _resetDreamState();
       const busy = await checkAndDream(projA, {
         volumeThreshold: 10,
         idleThresholdMinutes: 9999,
@@ -408,7 +406,6 @@ describe.skipIf(!isSqliteVecAvailable())('dream with two projects open (T13066)'
       expect(count(dbB, TREES)).toBe(0);
       expect(count(dbB, EVENTS)).toBe(0);
     } finally {
-      _resetDreamState();
       closeBrainDb();
       clearEmbeddingProvider();
       if (savedCleoDir !== undefined) process.env['CLEO_DIR'] = savedCleoDir;

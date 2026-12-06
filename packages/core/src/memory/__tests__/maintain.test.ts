@@ -7,13 +7,19 @@
  *   MT-1: a pass writes its attempt row before any change and closes it complete (AC1)
  *   MT-2: two concurrent runs on one store — one proceeds, one skips E_MAINTAIN_LOCKED (AC2)
  *   MT-3: a killed run's lock and attempt are stale by TTL; the next run fails it and proceeds (AC3)
- *   MT-4: the pass stops at its time or batch budget and reports what remains (AC4)
+ *   MT-4: the pass stops at its time or batch budget and records how far it got (AC4)
+ *   MT-4b: the time budget stops a store between consolidation steps (AC4)
  *   MT-5: a real pass deletes nothing from a portable brain table, never compacts or purges (AC5)
+ *   MT-6: two stores in one pass decay the global NEXUS weights once
+ *   MT-7: a dream lock held by another process makes maintain and every dream entry skip (T14747)
+ *   MT-8: a lease that lapsed after the work committed is reclaimed, not reported failed
  *
  * @task T14749
  */
 
+import { type ChildProcess, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -31,19 +37,32 @@ vi.mock('../sleep-consolidation.js', () => ({
   }),
 }));
 
-const lifecycle = vi.hoisted(() => ({ standIn: null as null | ((root: string) => Promise<void>) }));
+type StandInOptions = { shouldStop?: () => string | null };
+type StandInResult = { stoppedBefore?: { step: string; reason: string } };
+const lifecycle = vi.hoisted(() => ({
+  standIn: null as
+    | null
+    | ((root: string, options: StandInOptions) => Promise<StandInResult | unknown>),
+}));
 vi.mock('../brain-lifecycle.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../brain-lifecycle.js')>();
   return {
     ...actual,
     runConsolidation: vi.fn(async (...args: Parameters<typeof actual.runConsolidation>) => {
       if (lifecycle.standIn) {
-        await lifecycle.standIn(args[0]);
-        return { deduplicated: 0 };
+        const out = await lifecycle.standIn(args[0], args[3] ?? {});
+        return { deduplicated: 0, ...(typeof out === 'object' && out !== null ? out : {}) };
       }
       return actual.runConsolidation(...args);
     }),
   };
+});
+
+const plasticity = vi.hoisted(() => ({ decay: vi.fn() }));
+vi.mock('../nexus-plasticity.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../nexus-plasticity.js')>();
+  plasticity.decay.mockImplementation(actual.applyPlasticityDecay);
+  return { ...actual, applyPlasticityDecay: plasticity.decay };
 });
 
 const destructive = vi.hoisted(() => ({ compact: vi.fn(), purge: vi.fn() }));
@@ -90,6 +109,7 @@ beforeEach(() => {
   lifecycle.standIn = null;
   destructive.compact.mockClear();
   destructive.purge.mockClear();
+  plasticity.decay.mockClear();
 });
 
 afterEach(async () => {
@@ -151,9 +171,8 @@ describe('cleo maintain core (T14749)', () => {
     const target = await makeProject('killed');
     const { getDb } = await import('../../store/sqlite.js');
     const { DurableJobStore } = await import('../../store/background-jobs.js');
-    const { maintainProject, MAINTAIN_OPERATION, MAINTAIN_LOCK_TTL_MS } = await import(
-      '../maintain.js'
-    );
+    const { maintainProject, MAINTAIN_OPERATION } = await import('../maintain.js');
+    const { DREAM_LOCK_TTL_MS } = await import('../dream-lock.js');
     // The killed run: its attempt row still running with a lapsed lease, and
     // its lock directory no longer refreshed for longer than the TTL.
     const killed = new DurableJobStore(await getDb(target.path), {
@@ -162,9 +181,9 @@ describe('cleo maintain core (T14749)', () => {
       leaseMs: 1,
     });
     killed.insert('killed-attempt', MAINTAIN_OPERATION, Date.now());
-    const lockDir = join(target.path, '.cleo', 'maintain.lock');
+    const lockDir = join(target.path, '.cleo', 'dream.lock');
     await mkdir(lockDir);
-    const past = new Date(Date.now() - 2 * MAINTAIN_LOCK_TTL_MS);
+    const past = new Date(Date.now() - 2 * DREAM_LOCK_TTL_MS);
     await utimes(lockDir, past, past);
     await sleep(5);
 
@@ -189,12 +208,48 @@ describe('cleo maintain core (T14749)', () => {
     expect(timed.projects).toHaveLength(1);
     expect(timed.remaining).toHaveLength(2);
     expect(timed.summary).toMatchObject({ total: 3, succeeded: 1 });
+    // The attempt row records how far the pass got.
+    const [row] = await attempts(timed.projects[0] ?? targets[0]);
+    expect((row?.result as { pass?: unknown })?.pass).toEqual({
+      passId: timed.passId,
+      stoppedBy: 'time-budget',
+      storesDone: [timed.projects[0]?.path],
+      storesRemaining: timed.remaining,
+    });
 
     // The next pass starts with the stores the first never reached.
     const batched = await runMaintain({ targets, budget: { maxProjects: 2 } });
     expect(batched.stoppedBy).toBe('batch-budget');
     expect(batched.projects.map((p) => p.path)).toEqual(timed.remaining);
     expect(batched.remaining).toEqual([timed.projects[0]?.path]);
+  });
+
+  it('MT-4b: the time budget stops a store between its consolidation steps', async () => {
+    const target = await makeProject('long');
+    await attempts(target); // open the store first, so the budget measures the steps only
+    const started: string[] = [];
+    lifecycle.standIn = async (_root, options) => {
+      for (const step of ['1', '2', '3', '4']) {
+        const reason = options.shouldStop?.() ?? null;
+        if (reason !== null) return { stoppedBefore: { step, reason } };
+        started.push(step);
+        await sleep(300);
+      }
+    };
+    const { runMaintain } = await import('../maintain.js');
+    const result = await runMaintain({ targets: [target], budget: { maxDurationMs: 450 } });
+
+    expect(started).toEqual(['1', '2']);
+    expect(result.stoppedBy).toBe('time-budget');
+    expect(result.projects[0]?.stoppedBefore).toEqual({ step: '3', reason: 'time-budget' });
+    expect(result.remaining).toEqual([target.path]);
+    const [row] = await attempts(target);
+    expect(row?.status).toBe('complete');
+    expect((row?.result as { pass?: unknown })?.pass).toMatchObject({
+      stoppedBy: 'time-budget',
+      storesDone: [],
+      storesRemaining: [target.path],
+    });
   });
 
   it('MT-5: a real pass deletes nothing from a portable brain table and never compacts or purges', async () => {
@@ -255,5 +310,95 @@ describe('cleo maintain core (T14749)', () => {
     ]);
     expect(destructive.compact).not.toHaveBeenCalled();
     expect(destructive.purge).not.toHaveBeenCalled();
+  });
+
+  it('MT-6: two stores in one pass decay the global NEXUS weights once', async () => {
+    const targets = await Promise.all(['g1', 'g2'].map(makeProject));
+    const { runMaintain } = await import('../maintain.js');
+    const result = await runMaintain({ targets });
+
+    expect(result.projects.map((p) => p.status)).toEqual(['succeeded', 'succeeded']);
+    expect(plasticity.decay).toHaveBeenCalledTimes(1);
+
+    // A lone runConsolidation still runs its global step (default).
+    const { runConsolidation } = await import('../brain-lifecycle.js');
+    await runConsolidation(targets[0]?.path ?? '', null, 'manual');
+    expect(plasticity.decay).toHaveBeenCalledTimes(2);
+  });
+
+  it('MT-7: a dream lock held by another process makes maintain and every dream entry skip', async () => {
+    const target = await makeProject('xproc');
+    await writeFile(
+      join(target.path, '.cleo', 'config.json'),
+      JSON.stringify({ brain: { dream: { auto: true } } }),
+    );
+    const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+    await getBrainDb(target.path);
+    for (let i = 0; i < 12; i++) {
+      getBrainNativeDb(target.path)
+        ?.prepare(
+          `INSERT INTO brain_observations (id, type, title, narrative, source_type, created_at)
+           VALUES (?, 'change', 'o', 'n', 'test', datetime('now', '-60 seconds'))`,
+        )
+        .run(`obs-mt7-${i}`);
+    }
+    const { DREAM_LOCK_TTL_MS, DREAM_LOCK_REFRESH_MS } = await import('../dream-lock.js');
+    const lockfilePath = createRequire(import.meta.url).resolve('proper-lockfile');
+    const holder: ChildProcess = spawn(
+      process.execPath,
+      [
+        '-e',
+        `require(${JSON.stringify(lockfilePath)})
+          .lock(${JSON.stringify(join(target.path, '.cleo', 'dream'))},
+            { stale: ${DREAM_LOCK_TTL_MS}, update: ${DREAM_LOCK_REFRESH_MS}, realpath: false, retries: 0 })
+          .then(() => process.stdout.write('held\\n'));
+        setInterval(() => {}, 1000);`,
+      ],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
+    );
+    try {
+      await new Promise<void>((resolve, reject) => {
+        holder.stdout?.on('data', (chunk: Buffer) => {
+          if (chunk.toString().includes('held')) resolve();
+        });
+        holder.on('exit', (code) => reject(new Error(`lock holder exited ${code}`)));
+      });
+
+      const { maintainProject, MAINTAIN_SKIP_LOCKED } = await import('../maintain.js');
+      expect(await maintainProject(target)).toMatchObject({
+        status: 'skipped',
+        code: MAINTAIN_SKIP_LOCKED,
+      });
+      const { checkAndDream, triggerManualDream, getDreamStatus } = await import(
+        '../dream-cycle.js'
+      );
+      const check = await checkAndDream(target.path, { inline: true });
+      expect(check.triggered).toBe(false);
+      expect(check.skippedReason).toMatch(/E_DREAM_LOCKED/);
+      await expect(triggerManualDream(target.path)).rejects.toThrow(/E_DREAM_LOCKED/);
+      expect((await getDreamStatus(target.path)).dreamInFlight).toBe(true);
+      expect(await attempts(target)).toEqual([]);
+    } finally {
+      holder.kill('SIGKILL');
+    }
+  });
+
+  it('MT-8: a lease that lapsed after the work committed is reclaimed, not reported failed', async () => {
+    const target = await makeProject('lapse');
+    lifecycle.standIn = async () => {
+      // The heartbeat missed: the row's lease is already past when the work ends.
+      const { getNativeDb } = await import('../../store/sqlite.js');
+      getNativeDb(target.path)
+        ?.prepare(
+          `UPDATE background_jobs SET lease_expires_at = ? WHERE operation = 'brain.maintain'`,
+        )
+        .run(Date.now() - 1000);
+    };
+    const { maintainProject } = await import('../maintain.js');
+    const report = await maintainProject(target);
+
+    expect(report).toMatchObject({ status: 'succeeded' });
+    expect(report.message).toBeUndefined();
+    expect((await attempts(target)).map((j) => j.status)).toEqual(['complete']);
   });
 });

@@ -215,6 +215,7 @@ export interface DreamCycleOutcome {
     | 'no-api-key'
     | 'no-observations'
     | 'no-clusters'
+    | 'locked'
     | 'completed'
     | 'error';
   /** Human-readable detail. */
@@ -1299,7 +1300,8 @@ export async function runDreamCycle(options: DreamCycleOptions): Promise<DreamCy
  * Safe wrapper for {@link runDreamCycle} — swallows unexpected exceptions.
  *
  * Used from `safeRunTick` as a fire-and-forget best-effort call.
- * Errors never propagate to the tick caller.
+ * Errors never propagate to the tick caller. Runs under the project store's
+ * dream lock and returns `locked` when another run holds it (T14747).
  *
  * @param options - Dream cycle options.
  * @returns Cycle outcome or an error outcome on unexpected throw.
@@ -1308,7 +1310,20 @@ export async function runDreamCycle(options: DreamCycleOptions): Promise<DreamCy
  */
 export async function safeRunDreamCycle(options: DreamCycleOptions): Promise<DreamCycleOutcome> {
   try {
-    return await runDreamCycle(options);
+    // T14747: one dream per project store, in any process; a held lock skips.
+    const { tryAcquireDreamLock, DREAM_LOCKED } = await import('../memory/dream-lock.js');
+    const lock = await tryAcquireDreamLock(options.projectRoot);
+    if (!lock) {
+      return {
+        kind: 'locked',
+        detail: `dream cycle skipped: ${DREAM_LOCKED}, another dream or maintain run holds this store's dream lock`,
+      };
+    }
+    try {
+      return await runDreamCycle(options);
+    } finally {
+      await lock.release();
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return {

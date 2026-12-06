@@ -25,12 +25,13 @@ export const maintainCommand = defineCommand({
   meta: {
     name: 'maintain',
     description:
-      'Run one bounded BRAIN maintenance pass across every registered project: per store, take the maintain lock (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
+      'Run one bounded BRAIN maintenance pass across every registered project: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
   },
   args: {
     'max-seconds': {
       type: 'string',
-      description: 'Time budget of the pass in seconds (default 300); no new store starts after it',
+      description:
+        'Time budget of the pass in seconds (default 300), checked between consolidation steps',
     },
     'max-projects': {
       type: 'string',
@@ -38,7 +39,7 @@ export const maintainCommand = defineCommand({
     },
     'max-rss-mb': {
       type: 'string',
-      description: 'Memory ceiling in MB (default 1024); no new store starts once RSS reaches it',
+      description: 'Memory ceiling in MB (default 1024), checked between consolidation steps',
     },
   },
   async run({ args }) {
