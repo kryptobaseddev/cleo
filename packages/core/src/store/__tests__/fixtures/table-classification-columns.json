@@ -428,6 +428,7 @@
       "source_type",
       "stability_score",
       "subtitle",
+      "superseded_by",
       "tier_promoted_at",
       "tier_promotion_reason",
       "times_derived",
