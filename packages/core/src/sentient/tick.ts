@@ -1311,7 +1311,7 @@ export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
   // every later tick would read an empty queue instead of the missing store.
   const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
   try {
-    assertProjectBrainStore(options.projectRoot);
+    await assertProjectBrainStore(options.projectRoot);
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     const { getLogger } = await import('../logger.js');

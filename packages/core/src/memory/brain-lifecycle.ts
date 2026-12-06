@@ -1054,7 +1054,7 @@ export async function runConsolidation(
   // T14748: fail before any step runs when the project has no store; the
   // first step would otherwise create an empty one and every step report 0.
   const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
-  assertProjectBrainStore(projectRoot);
+  await assertProjectBrainStore(projectRoot);
 
   const consolidationStartMs = Date.now();
 

@@ -10,6 +10,8 @@
  *         any step can create the store
  *   PS-5: two consecutive ticks both refuse a missing store and never create it
  *   PS-6: a legacy-only project (tasks.db, no cleo.db) is migrated, not refused
+ *   PS-7: legacy files with no copyable rows (empty or 0-byte) are refused, no store created
+ *   PS-8: a completion marker beside legacy rows is refused with the reconcile remedy
  *
  * @task T14748
  */
@@ -18,6 +20,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   countRowsInFile,
@@ -210,11 +213,50 @@ describe('background brain writers name their project (T14748)', () => {
       const { assertProjectBrainStore, openProjectBrainNativeDb } = await import(
         '../../store/memory-sqlite.js'
       );
-      expect(() => assertProjectBrainStore(projA)).not.toThrow();
+      await expect(assertProjectBrainStore(projA)).resolves.toBeUndefined();
       await expect(openProjectBrainNativeDb(projA)).resolves.toBeTruthy();
     } finally {
       acquire.mockRestore();
     }
     expect(countRowsInFile(join(cleoDir, 'cleo.db'), 'tasks_tasks')).toBe(LEGACY_TASK_IDS.length);
+  });
+
+  it('PS-7: legacy files with no copyable rows are refused, and no store is created', async () => {
+    // An empty legacy tasks.db (schema, no rows) and a 0-byte one: exodus-on-open
+    // would migrate nothing and leave an empty cleo.db, so the probe refuses.
+    const emptyDb = new DatabaseSync(join(projA, '.cleo', 'tasks.db'));
+    emptyDb.exec('CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL)');
+    emptyDb.close();
+    await writeFile(join(projB, '.cleo', 'tasks.db'), '');
+
+    const { openProjectBrainNativeDb } = await import('../../store/memory-sqlite.js');
+    const { maintainProject } = await import('../maintain.js');
+    for (const root of [projA, projB]) {
+      await expect(openProjectBrainNativeDb(root)).rejects.toMatchObject({
+        codeName: 'E_BRAIN_STORE_MISSING',
+      });
+      const report = await maintainProject({ projectId: root, name: root, path: root });
+      expect(report).toMatchObject({ status: 'failed', code: 'E_BRAIN_STORE_MISSING' });
+      expect(existsSync(join(root, '.cleo', 'cleo.db'))).toBe(false);
+    }
+  });
+
+  it('PS-8: a completion marker beside legacy rows is refused with the reconcile remedy', async () => {
+    // On open, the marker forbids re-migrating, and the empty store's writes
+    // refuse (on-open's `sealed` + stranded abort). The probe refuses the same
+    // project and names the remedy on-open names, never a restore or init.
+    const cleoDir = join(projA, '.cleo');
+    seedLegacyTasksStore(cleoDir);
+    const { writeExodusCompleteMarker } = await import('../../store/exodus/archive.js');
+    writeExodusCompleteMarker('project', ['tasks'], projA);
+
+    const { openProjectBrainNativeDb } = await import('../../store/memory-sqlite.js');
+    const refusal = await openProjectBrainNativeDb(projA).catch((err: unknown) => err);
+    expect(refusal).toMatchObject({
+      codeName: 'E_BRAIN_STORE_MISSING',
+      message: expect.stringContaining('still hold rows'),
+      fix: expect.stringContaining('cleo doctor superseded-store --reconcile --dry-run'),
+    });
+    expect(existsSync(join(cleoDir, 'cleo.db'))).toBe(false);
   });
 });

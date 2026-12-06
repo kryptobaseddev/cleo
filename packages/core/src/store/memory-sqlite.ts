@@ -58,7 +58,6 @@ import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
 import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 import { type ProjectStore, resolveDualScopeDbPath } from './dual-scope-db.js';
-import { projectLegacySourcesPresent } from './exodus/plan.js';
 import {
   createSafetyBackup,
   lineageFullyJournaled,
@@ -664,23 +663,30 @@ export function getBrainNativeDb(cwd?: string): DatabaseSync | null {
  * once before their first step, so a missing store fails before any step can
  * create it.
  *
- * A project with only legacy store files (`tasks.db`, `brain.db`,
- * `conduit.db`) passes: opening it migrates them into `cleo.db`.
+ * A project with no `cleo.db` passes only when opening it would migrate its
+ * legacy store files (`tasks.db`, `brain.db`, `conduit.db`): exodus-on-open's
+ * own gate (`assessLegacyMigrationGate`) says `pending`. Legacy files that hold
+ * no copyable rows, or a completion marker that seals the scope, would leave
+ * the open an empty store, so those are refused like no store at all; a marker
+ * beside legacy files that still hold rows names the reconcile remedy.
  *
  * @param projectRoot - Absolute path of the project whose store is probed.
  * @throws {CleoError} `E_BRAIN_STORE_MISSING` (exit 4) naming the project and
- *   the store path when the project has neither `cleo.db` nor a legacy store.
+ *   the store path when opening it would not find or migrate a store.
  *
  * @task T14748
  */
-export function assertProjectBrainStore(projectRoot: string): void {
+export async function assertProjectBrainStore(projectRoot: string): Promise<void> {
   const dbPath = getBrainDbPath(projectRoot);
-  // A legacy-only project (tasks.db / brain.db, no cleo.db) has a store: the
-  // normal open migrates it (exodus-on-open). Refusing it, or creating an
-  // empty cleo.db beside it, would strand its data.
-  if (existsSync(dbPath) || projectLegacySourcesPresent(projectRoot)) return;
+  if (existsSync(dbPath)) return;
+  // A legacy-only project the open would migrate has a store; refusing it, or
+  // creating an empty cleo.db beside it, would strand its data.
+  const { assessLegacyMigrationGate } = await import('./exodus/on-open.js');
+  const gate = await assessLegacyMigrationGate('project', projectRoot, dbPath);
+  if (gate.kind === 'pending') return;
+  const stranded = gate.kind === 'sealed' ? gate.stranded : [];
   // @sync-invariant none:local-only no store handle, so nothing is read or written
-  throw brainStoreMissing(projectRoot, dbPath);
+  throw brainStoreMissing(projectRoot, dbPath, stranded);
 }
 
 /**
@@ -703,7 +709,7 @@ export function assertProjectBrainStore(projectRoot: string): void {
  * @task T14748
  */
 export async function openProjectBrainNativeDb(projectRoot: string): Promise<DatabaseSync> {
-  assertProjectBrainStore(projectRoot);
+  await assertProjectBrainStore(projectRoot);
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
   if (nativeDb) return nativeDb;
@@ -711,19 +717,31 @@ export async function openProjectBrainNativeDb(projectRoot: string): Promise<Dat
   throw brainStoreMissing(projectRoot, getBrainDbPath(projectRoot));
 }
 
-/** Build the `E_BRAIN_STORE_MISSING` refusal for {@link assertProjectBrainStore}. */
-function brainStoreMissing(projectRoot: string, dbPath: string): CleoError {
+/**
+ * Build the `E_BRAIN_STORE_MISSING` refusal for {@link assertProjectBrainStore}.
+ * `stranded` names legacy sources that hold rows behind a completion marker:
+ * their remedy is the reconcile, never a restore or an empty store.
+ */
+function brainStoreMissing(
+  projectRoot: string,
+  dbPath: string,
+  stranded: readonly string[] = [],
+): CleoError {
   // @sync-invariant none:local-only no store handle, so nothing is read or written
   // The message leads with the code: background callers record only it.
   return new CleoError(
     ExitCode.NOT_FOUND,
-    `E_BRAIN_STORE_MISSING: no brain store for project ${projectRoot} (${dbPath})`,
+    stranded.length > 0
+      ? `E_BRAIN_STORE_MISSING: no brain store for project ${projectRoot} (${dbPath}); its exodus completion marker is set while legacy ${stranded.join(', ')} still hold rows`
+      : `E_BRAIN_STORE_MISSING: no brain store for project ${projectRoot} (${dbPath})`,
     {
       codeName: 'E_BRAIN_STORE_MISSING',
       fix:
-        `In ${projectRoot}: restore its store with cleo restore backup --id <id> ` +
-        '(ids from cleo backup list), or create an empty one with cleo init. If the ' +
-        'project moved or was removed, unregister it: cleo nexus projects clean --orphans --dry-run',
+        stranded.length > 0
+          ? `In ${projectRoot}: cleo doctor superseded-store --reconcile --dry-run, then --reconcile, to copy the legacy rows in`
+          : `In ${projectRoot}: restore its store with cleo restore backup --id <id> ` +
+            '(ids from cleo backup list), or create an empty one with cleo init. If the ' +
+            'project moved or was removed, unregister it: cleo nexus projects clean --orphans --dry-run',
     },
   );
 }

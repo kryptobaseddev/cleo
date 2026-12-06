@@ -242,19 +242,6 @@ export function buildExodusPlan(cwd?: string): ExodusPlan {
 }
 
 /**
- * Whether the project at `cwd` still has a legacy (pre-consolidation) store
- * file (`tasks.db`, `brain.db`, `conduit.db`) that opening its consolidated
- * store would migrate (exodus-on-open). Existence only: nothing is opened.
- *
- * @param cwd - Project root.
- * @returns `true` when at least one project-scope legacy source file exists.
- * @task T14748
- */
-export function projectLegacySourcesPresent(cwd: string): boolean {
-  return sourcesPresent(buildSourceDescriptors(cwd).filter((s) => s.targetScope === 'project'));
-}
-
-/**
  * Check whether all required source DBs exist.
  *
  * Returns `true` if at least one source file is present (partial sets are

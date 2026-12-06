@@ -299,7 +299,7 @@ export async function maintainProject(
   // failure is recorded in the pass report.
   try {
     const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
-    assertProjectBrainStore(target.path);
+    await assertProjectBrainStore(target.path);
   } catch (err) {
     return report('failed', {
       code: MAINTAIN_FAIL_NO_BRAIN_STORE,
