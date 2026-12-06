@@ -903,6 +903,21 @@ export interface RunConsolidationResult {
    */
   sleepConsolidation?: {
     ran: boolean;
+    /**
+     * True when the run made model calls and none answered, so only the
+     * conservative structural fallback ran (T13063).
+     */
+    degraded: boolean;
+    /**
+     * True when prune had candidates but no usable model answer, so it kept
+     * them all; set even when another step's call was answered (T13063).
+     */
+    pruneDegraded: boolean;
+    /**
+     * True when merge proposed near-duplicate pairs but got no usable model
+     * answer, so it kept both rows of every pair (T13063).
+     */
+    mergeDegraded: boolean;
     merged: number;
     /** Near-duplicate pair merges rolled back on failure (T14639). */
     mergeFailed: number;
@@ -1280,14 +1295,17 @@ export async function runConsolidation(
 
   // Step 10: LLM-driven sleep consolidation (T734)
   // Runs the 4-step LLM pipeline: merge duplicates, prune stale, strengthen
-  // patterns, generate insights. Enabled by default when an LLM API key is
-  // available. Graceful no-op when disabled or LLM is unavailable — never
-  // blocks or throws, except a SleepMergeAbortedError (T14653).
+  // patterns, generate insights. Enabled by default. With no model answer the
+  // run is degraded: prune evicts nothing (T13063). Never blocks or throws,
+  // except a SleepMergeAbortedError (T14653).
   try {
     const { runSleepConsolidation } = await import('./sleep-consolidation.js');
     const sleepResult = await runSleepConsolidation(projectRoot);
     result.sleepConsolidation = {
       ran: sleepResult.ran,
+      degraded: sleepResult.degraded,
+      pruneDegraded: sleepResult.pruneStale.degraded === true,
+      mergeDegraded: sleepResult.mergeDuplicates.degraded === true,
       merged: sleepResult.mergeDuplicates.merged,
       mergeFailed: sleepResult.mergeDuplicates.failed ?? 0,
       mergeSkipped: sleepResult.mergeDuplicates.skipped ?? 0,
@@ -1301,12 +1319,25 @@ export async function runConsolidation(
     if (sleepResult.ran) {
       // Roll up LLM-generated summaries into the top-level summariesGenerated
       // counter so that `cleo memory dream` output shows non-zero "Summaries gen"
-      // when the LLM pipeline ran successfully.
+      // when the LLM pipeline produced any.
       result.summariesGenerated +=
         sleepResult.strengthenPatterns.patternsGenerated +
         sleepResult.generateInsights.insightsStored;
-    } else {
-      console.warn('[consolidation] Step 10 sleep consolidation skipped (disabled or no LLM)');
+    }
+    const sleepNotice = !sleepResult.ran
+      ? 'skipped (disabled)'
+      : sleepResult.degraded
+        ? 'degraded: no usable model answer, merge and prune kept every candidate'
+        : sleepResult.mergeDuplicates.degraded === true || sleepResult.pruneStale.degraded === true
+          ? `step degraded (no usable model answer, candidates kept): ${[
+              sleepResult.mergeDuplicates.degraded === true ? 'merge' : '',
+              sleepResult.pruneStale.degraded === true ? 'prune' : '',
+            ]
+              .filter(Boolean)
+              .join(', ')}`
+          : null;
+    if (sleepNotice !== null) {
+      console.warn(`[consolidation] Step 10 sleep consolidation ${sleepNotice}`);
     }
   } catch (err) {
     // A caller transaction holds a failed merge's partial writes: propagate

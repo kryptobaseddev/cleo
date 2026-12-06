@@ -5,8 +5,9 @@
  * that the merge selected a column `brain_observations` does not have and
  * swallowed the error (T14599). This test opens a real store (migrations +
  * sqlite-vec), stores vectors where the schema keeps them (`brain_embeddings`),
- * and asserts the duplicate is evicted. Only the LLM is mocked, so the merge
- * takes its structural fallback.
+ * and asserts the duplicate is evicted. Only the LLM is mocked: it approves
+ * every proposed pair and names no `keep`, so the higher-quality row is kept
+ * (without a model answer the merge keeps both rows, T13063).
  *
  * @task T14599
  * @task T14640
@@ -78,7 +79,13 @@ function snapshot(db: DatabaseSync): Record<string, string> {
 }
 
 vi.mock('../../llm/role-executor.js', () => ({
-  executeForRole: vi.fn().mockResolvedValue(null),
+  executeForRole: vi.fn(async (_role: string, systemPrompt: string, userContent: string) => {
+    if (!systemPrompt.includes('deduplication')) return null;
+    const pairs = JSON.parse(userContent.slice(userContent.indexOf('\n') + 1)) as Array<{
+      pair: number;
+    }>;
+    return { content: JSON.stringify(pairs.map(({ pair }) => ({ pair, merge: true }))) };
+  }),
 }));
 
 // Every registration path (the brain open's background init and the merge

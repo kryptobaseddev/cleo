@@ -73,6 +73,33 @@ describe('T994 — runConsolidation Step 9a.5 (correlateOutcomes)', () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
+  it('T13063: Step 10 carries a prune-only degraded flag when another step answered', async () => {
+    await setupDb(tempDir);
+    const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+    closeBrainDb();
+    const { runSleepConsolidation } = await import('../sleep-consolidation.js');
+    vi.mocked(runSleepConsolidation).mockResolvedValueOnce({
+      ran: true,
+      degraded: false,
+      mergeDuplicates: { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 },
+      pruneStale: { pruned: 0, preserved: 0, degraded: true },
+      strengthenPatterns: { synthesized: 1, patternsGenerated: 1 },
+      generateInsights: { clustersProcessed: 0, insightsStored: 0 },
+    });
+
+    const { runConsolidation } = await import('../brain-lifecycle.js');
+    const result = await runConsolidation(tempDir, null, 'manual');
+
+    expect(result.sleepConsolidation).toMatchObject({
+      ran: true,
+      degraded: false,
+      pruneDegraded: true,
+      mergeDegraded: false,
+      pruned: 0,
+      patternsGenerated: 1,
+    });
+  });
+
   it('T994-1: runConsolidation populates result.outcomeCorrelation (Step 9a.5 fires)', async () => {
     await setupDb(tempDir);
     const { closeBrainDb } = await import('../../store/memory-sqlite.js');
