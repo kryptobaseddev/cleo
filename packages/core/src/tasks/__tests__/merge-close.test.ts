@@ -2330,12 +2330,15 @@ describe('a sweep from the wrong CLEO root posts nothing (T14711)', () => {
     await expectRefused(deps, /is CLEO project cccccccccccc/);
   });
 
-  it('refuses, never passes, when the checkout carries no tracked id', async () => {
+  it('sweeps a declared gitRoot checkout that carries no tracked id of its own', async () => {
     const id = await seedTask(['only criterion']);
     writeIdentity(root, 'aaaaaaaaaaaa', 'this-store');
     process.env['CLEO_EVIDENCE_GIT_ROOT'] = gitDir('t14711-bare-');
-    const { deps } = fakeDeps([pr(55, `Closes: ${id} AC1`)]);
-    await expectRefused(deps, /carries no readable tracked CLEO project id/);
+    const { deps, calls } = fakeDeps([pr(55, `Closes: ${id} AC1`)]);
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.swept).toBe(true);
+    expect(result.skippedReason).toBeUndefined();
+    expect(calls.record.map((r) => r.taskId)).toEqual([id]);
   });
 
   it("refuses when gh targets another repository than the store's remote, or either is unknown", async () => {

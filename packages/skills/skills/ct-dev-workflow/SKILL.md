@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.15.0
+version: 3.16.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.15.0
+  version: 3.16.0
   tier: core
   install: harness
   covers:
@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-11-27
+  lastReviewed: 2026-12-06
   stability: stable
 ---
 
@@ -386,7 +386,7 @@ follows the merge.
 merges an open PR only on the exact head that was reviewed (pinned with
 `--match-head-commit`), when the required checks are green on that sha in each
 run's latest attempt, the review check passes and `done --from-merge --dry-run`
-says nothing waits or is refused. An infra-only red (runner shutdown, cancel)
+says nothing waits, is refused or is unmapped (a task id this store does not hold). An infra-only red (runner shutdown, cancel)
 gets its failed jobs rerun, at most 3 times per head; a real red is reported
 once and never rerun. The review is judged first: a head whose review check
 has gaps gets at most one infra rerun, and each decision states the review

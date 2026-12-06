@@ -1322,9 +1322,10 @@ function unmappedReason(taskIds: string): string {
 
 /**
  * Why the checkout `gh` runs in at `root` is not this store's project
- * (T14711), or null when it is: the same directory, or both carry the same
- * tracked id. A side with no readable tracked id is refused, never assumed
- * to match. The tracked `.cleo/project.json` (legacy
+ * (T14711), or null when it is not proven another's: the same directory,
+ * the same tracked id, or a checkout with no tracked id (a declared
+ * `evidence.gitRoot` or a parent-of-checkout store, gh#1462, whose child has
+ * no `.cleo/` of its own). The tracked `.cleo/project.json` (legacy
  * `.cleo/project-id`) names a checkout's CLEO project, so a checkout naming
  * another id holds another store's PRs: judging them here would post a
  * failing `cleo/merge-close` status, or a refusal comment, on every one.
@@ -1343,13 +1344,7 @@ export function storeRepoMismatch(storeRoot: string, root: string): string | nul
   if (root === storeRoot) return null;
   const store = readPortableProjectId(storeRoot);
   const repo = readPortableProjectId(root);
-  if (store.status !== 'valid' || repo.status !== 'valid') {
-    const missing = store.status !== 'valid' ? storeRoot : root;
-    return (
-      `refused: ${missing} carries no readable tracked CLEO project id (.cleo/project.json), ` +
-      `so the repository at ${root} cannot be proven this store's; commit the project's .cleo/project.json there.`
-    );
-  }
+  if (store.status !== 'valid' || repo.status !== 'valid') return null;
   if (store.projectId === repo.projectId) return null;
   return (
     `refused: the repository at ${root} is CLEO project ${repo.projectId}, ` +
@@ -2309,8 +2304,10 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
     } catch {
       target = null;
     }
-    // The store's own checkout when it is one; a multi-repo store's is the
-    // checkout `root` (proven the same project by its tracked id).
+    // The store's own checkout when it is one. A store that is no checkout
+    // (declared gitRoot, gh#1462 parent) has only `root`'s remote: there both
+    // sides come from `root`, so this compares nothing but gh's default repo
+    // with root's origin (GH_REPO is already stripped).
     const own = existsSync(join(storeRoot, '.git')) ? storeRoot : root;
     let store: string | null = null;
     try {

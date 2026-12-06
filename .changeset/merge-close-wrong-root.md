@@ -12,10 +12,15 @@ task in this store").
 - Every merge-sweep `gh` call runs without `GH_REPO` or `GH_HOST`, so `gh`
   targets the repository of the checkout it runs in.
 - Before reading any PR, the sweep refuses (`swept: false` with the reason; no
-  status, comment or record) when the checkout `gh` runs in carries another
-  tracked project id (`.cleo/project.json`, legacy `.cleo/project-id`) or none,
-  or when `gh repo view` from it names a repository other than the store's own
-  `origin` remote, or either cannot be resolved.
+  status, comment or record) when the checkout `gh` runs in carries a
+  different tracked project id (`.cleo/project.json`, legacy
+  `.cleo/project-id`), or when `gh repo view` from it names a repository other
+  than the store's own `origin` remote, or either cannot be resolved. A
+  checkout with no tracked id of its own (a declared `evidence.gitRoot`, or a
+  store that is the parent of its checkout) still sweeps; there both remotes
+  come from that checkout, so the remote check adds nothing.
+- `cleo merge train` holds a PR whose `Closes:`/`Refs:` names a task the
+  store does not hold, as it holds a waiting or refused one.
 - A `Closes:`/`Refs:` line naming a task the store does not hold is a mapping
   note: the held tasks' status posts as before with the note appended. When no
   named task is held, no verdict is posted (`state: "unmapped"`), and a status
