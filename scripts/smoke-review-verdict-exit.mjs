@@ -7,7 +7,7 @@
  * resident for 7 days with two zombie children and ignored SIGTERM. This runs
  * the built CLI's verdict path in a throwaway sandbox (its own HOME, XDG dirs
  * and CLEO_HOME, a fresh `cleo init`), with a stub `gh` first on PATH that
- * answers `gh pr view` and `gh pr diff` and logs each call. An author agent
+ * answers `gh pr view` (head and commits) and `gh pr diff` and logs each call. An author agent
  * creates a saga with two criteria and claims it; a second agent (the reviewer)
  * builds the packet with `cleo review packet` and records a `met` verdict with
  * that packet's hash, so the verdict succeeds: session binding, the task and
@@ -70,6 +70,8 @@ writeFileSync(
     '#!/bin/sh',
     `echo "$*" >> ${JSON.stringify(join(sandbox, 'gh-calls.log'))}`,
     'case "$*" in',
+    // T14718: the verdict reads the PR's commits for Cleo-Session/Cleo-Agent trailers.
+    `  *"pr view"*"--json commits"*) echo '{"commits":[{"messageHeadline":"fix: T1 a","messageBody":""}]}' ;;`,
     '  *"pr view"*) echo 0123456789abcdef0123456789abcdef01234567 ;;',
     '  *"pr diff"*) printf "diff --git a/a.txt b/a.txt\\n--- a/a.txt\\n+++ b/a.txt\\n@@ -1 +1 @@\\n-a\\n+b\\n" ;;',
     '  *) echo "stub gh: unsupported: $*" >&2; exit 1 ;;',
