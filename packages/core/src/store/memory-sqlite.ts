@@ -654,6 +654,29 @@ export function getBrainNativeDb(cwd?: string): DatabaseSync | null {
 }
 
 /**
+ * Fail `E_BRAIN_STORE_MISSING` when the named project has no store, without
+ * opening or creating one.
+ *
+ * Opening a store that does not exist creates an empty one, after which every
+ * step reports "nothing to do". Multi-step background entries (brain
+ * maintenance, consolidation, the dream trigger, the sentient tick) call this
+ * once before their first step, so a missing store fails before any step can
+ * create it.
+ *
+ * @param projectRoot - Absolute path of the project whose store is probed.
+ * @throws {CleoError} `E_BRAIN_STORE_MISSING` (exit 4) naming the project and
+ *   the store path when the project has no `cleo.db`.
+ *
+ * @task T14748
+ */
+export function assertProjectBrainStore(projectRoot: string): void {
+  const dbPath = getBrainDbPath(projectRoot);
+  if (existsSync(dbPath)) return;
+  // @sync-invariant none:local-only no store handle, so nothing is read or written
+  throw brainStoreMissing(projectRoot, dbPath);
+}
+
+/**
  * Open the brain store of the named project and return its native handle, or
  * fail naming the project.
  *
@@ -662,8 +685,8 @@ export function getBrainNativeDb(cwd?: string): DatabaseSync | null {
  * lookup is null, or another project's store, when more than one project is
  * open (the daemon), and opening a store that does not exist creates an empty
  * one, so either way the caller would report "nothing to do". This refuses
- * instead: a project with no `cleo.db` fails with `E_BRAIN_STORE_MISSING`, and
- * the caller records that failure against the project.
+ * instead (see {@link assertProjectBrainStore}), and the caller records the
+ * failure against the project.
  *
  * @param projectRoot - Absolute path of the project whose store is opened.
  * @returns The live native handle of that project's brain store.
@@ -673,18 +696,28 @@ export function getBrainNativeDb(cwd?: string): DatabaseSync | null {
  * @task T14748
  */
 export async function openProjectBrainNativeDb(projectRoot: string): Promise<DatabaseSync> {
-  const dbPath = getBrainDbPath(projectRoot);
-  if (existsSync(dbPath)) {
-    await getBrainDb(projectRoot);
-    const nativeDb = getBrainNativeDb(projectRoot);
-    if (nativeDb) return nativeDb;
-  }
+  assertProjectBrainStore(projectRoot);
+  await getBrainDb(projectRoot);
+  const nativeDb = getBrainNativeDb(projectRoot);
+  if (nativeDb) return nativeDb;
+  // @sync-invariant none:local-only no store handle, so nothing is read or written
+  throw brainStoreMissing(projectRoot, getBrainDbPath(projectRoot));
+}
+
+/** Build the `E_BRAIN_STORE_MISSING` refusal for {@link assertProjectBrainStore}. */
+function brainStoreMissing(projectRoot: string, dbPath: string): CleoError {
   // @sync-invariant none:local-only no store handle, so nothing is read or written
   // The message leads with the code: background callers record only it.
-  throw new CleoError(
+  return new CleoError(
     ExitCode.NOT_FOUND,
     `E_BRAIN_STORE_MISSING: no brain store for project ${projectRoot} (${dbPath})`,
-    { codeName: 'E_BRAIN_STORE_MISSING', fix: 'cleo doctor --all-projects' },
+    {
+      codeName: 'E_BRAIN_STORE_MISSING',
+      fix:
+        `In ${projectRoot}: restore its store with cleo restore backup --id <id> ` +
+        '(ids from cleo backup list), or create an empty one with cleo init. If the ' +
+        'project moved or was removed, unregister it: cleo nexus projects clean --orphans --dry-run',
+    },
   );
 }
 

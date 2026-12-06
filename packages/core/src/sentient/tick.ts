@@ -1326,6 +1326,19 @@ export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
     };
   }
 
+  // T14748: probe the brain store once, before runTick: its task picker opens
+  // cleo.db, which creates an empty store, and the deriver would then report
+  // an empty queue instead of the missing store.
+  let brainStoreProbe: Error | null = null;
+  if (options.runDeriverBatch !== false) {
+    try {
+      const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
+      assertProjectBrainStore(options.projectRoot);
+    } catch (err) {
+      brainStoreProbe = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
   let outcome: TickOutcome;
   try {
     outcome = await runTick(options);
@@ -1360,7 +1373,9 @@ export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
     Promise.resolve()
       .then(async () => {
         try {
-          // T14748: THIS project's store; a missing one throws by name.
+          // T14748: THIS project's store; a missing one throws by name, even
+          // when this tick's task picker has since created an empty one.
+          if (brainStoreProbe) throw brainStoreProbe;
           const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
           const db = await openProjectBrainNativeDb(options.projectRoot);
           const { hasQueuePending } = await import('../deriver/status.js');
@@ -1370,7 +1385,14 @@ export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
           }
         } catch (err) {
           // Deriver is best-effort and never blocks the tick, but a failure
-          // (e.g. E_BRAIN_STORE_MISSING) is recorded, not read as an empty queue.
+          // (e.g. E_BRAIN_STORE_MISSING) is recorded, not read as an empty queue:
+          // in the log (the daemon has no warning collector) and as a warning.
+          const error = err instanceof Error ? err.message : String(err);
+          const { getLogger } = await import('../logger.js');
+          getLogger('sentient').warn(
+            { projectRoot: options.projectRoot, error },
+            'deriver batch failed',
+          );
           pushWarning({
             // @sync-invariant none:local-only the warning reports a background deriver batch that did not run; nothing is rejected
             code: 'W_DERIVER_BATCH_FAILED',
@@ -1379,7 +1401,7 @@ export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
             context: {
               source: 'sentient/tick',
               projectRoot: options.projectRoot,
-              error: err instanceof Error ? err.message : String(err),
+              error,
             },
           });
         }

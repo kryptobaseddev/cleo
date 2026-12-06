@@ -5,13 +5,16 @@
  *   PS-1: runDeriverBatch works THIS project's queue while two are open
  *   PS-2: trackMemoryUsage writes THIS project's usage log while two are open
  *   PS-3: a project with no store fails E_BRAIN_STORE_MISSING (deriver, usage
- *         tracking), creates no store, and brain maintenance records it
+ *         tracking, maintenance) and creates none
+ *   PS-4: default maintenance, consolidation and the dream trigger fail before
+ *         any step can create the store
+ *   PS-5: the tick reports a store missing at tick start (W_DERIVER_BATCH_FAILED)
  *
  * @task T14748
  */
 
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -112,16 +115,80 @@ describe('background brain writers name their project (T14748)', () => {
     });
 
     const { runBrainMaintenance } = await import('../brain-maintenance.js');
-    const result = await runBrainMaintenance(projA, {
-      skipDecay: true,
-      skipConsolidation: true,
-      skipReconciliation: true,
-      skipTierPromotion: true,
-      skipEmbeddings: true,
-      skipPruneSweep: true,
-    });
-    expect(result.deriver.error).toContain('E_BRAIN_STORE_MISSING');
-    expect(result.deriver.error).toContain(projA);
+    await expect(
+      runBrainMaintenance(projA, {
+        skipDecay: true,
+        skipConsolidation: true,
+        skipReconciliation: true,
+        skipTierPromotion: true,
+        skipEmbeddings: true,
+        skipPruneSweep: true,
+      }),
+    ).rejects.toMatchObject({ codeName: 'E_BRAIN_STORE_MISSING' });
     expect(existsSync(storePath)).toBe(false);
+  });
+
+  it('PS-4: multi-step entries fail before any step can create the store', async () => {
+    const storePath = join(projA, '.cleo', 'cleo.db');
+    await writeFile(
+      join(projA, '.cleo', 'config.json'),
+      JSON.stringify({ brain: { dream: { auto: true } } }),
+    );
+
+    // Default maintenance: decay runs first and would open (create) the store.
+    const { runBrainMaintenance } = await import('../brain-maintenance.js');
+    await expect(runBrainMaintenance(projA)).rejects.toMatchObject({
+      codeName: 'E_BRAIN_STORE_MISSING',
+      message: expect.stringContaining(projA),
+    });
+    const { runConsolidation } = await import('../brain-lifecycle.js');
+    await expect(runConsolidation(projA, null, 'maintenance')).rejects.toMatchObject({
+      codeName: 'E_BRAIN_STORE_MISSING',
+    });
+    const { checkAndDream, _resetDreamState } = await import('../dream-cycle.js');
+    _resetDreamState();
+    const dream = await checkAndDream(projA, { volumeThreshold: 0, inline: true });
+    expect(dream.triggered).toBe(false);
+    expect(dream.skippedReason).toContain('E_BRAIN_STORE_MISSING');
+
+    expect(existsSync(storePath)).toBe(false);
+  });
+
+  it('PS-5: the tick reports a store missing at tick start, even once its picker created one', async () => {
+    const { getBrainDb } = await import('../../store/memory-sqlite.js');
+    const { WarningCollector, withWarningCollector } = await import('@cleocode/lafs');
+    const { safeRunTick } = await import('../../sentient/tick.js');
+    const collector = new WarningCollector();
+
+    await withWarningCollector(collector, () =>
+      safeRunTick({
+        projectRoot: projA,
+        statePath: join(projA, '.cleo', 'sentient-state.json'),
+        // The real picker opens cleo.db, which creates an empty store.
+        pickTask: async (root) => {
+          await getBrainDb(root);
+          return null;
+        },
+        spawn: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+        skipReVerify: true,
+        checkAndDream: async () => ({ triggered: false, tier: null, skippedReason: 'test' }),
+        runEmbeddingBackfill: false,
+        hygieneScan: null,
+        stageDriftScan: null,
+        dreamCycle: null,
+        contextStalenessScan: null,
+      }),
+    );
+
+    // The deriver step is detached from the tick; wait for its warning.
+    let seen: string[] = [];
+    await vi.waitFor(() => {
+      seen = (collector.drain() ?? [])
+        .filter((w) => w.code === 'W_DERIVER_BATCH_FAILED')
+        .map((w) => String(w.context?.['error']));
+      expect(seen).toHaveLength(1);
+    });
+    expect(seen[0]).toContain('E_BRAIN_STORE_MISSING');
+    expect(seen[0]).toContain(projA);
   });
 });

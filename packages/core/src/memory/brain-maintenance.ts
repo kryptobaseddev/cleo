@@ -546,6 +546,8 @@ export async function compactInvalidatedMemory(
  * @param projectRoot - Absolute path to the project root (used to locate brain.db)
  * @param options - Optional skip flags and progress callback
  * @returns Aggregated counts from each step plus total wall-clock duration
+ * @throws {CleoError} `E_BRAIN_STORE_MISSING` before any step runs when the
+ *   project has no brain store (T14748).
  *
  * @example
  * ```ts
@@ -575,6 +577,11 @@ export async function runBrainMaintenance(
     skipDeriver = false,
     onProgress,
   } = options ?? {};
+
+  // T14748: fail before any step runs when the project has no store; the
+  // first step would otherwise create an empty one and every step report 0.
+  const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
+  assertProjectBrainStore(projectRoot);
 
   const startTime = Date.now();
 

@@ -290,6 +290,9 @@ describe('runSleepConsolidation', () => {
     const result = await runSleepConsolidation('/tmp/project');
     expect(result.ran).toBe(true);
     expect(result.mergeDuplicates.merged).toBe(0);
+    // T14748: the dreamer upgrade's refusal is carried on the result.
+    expect(result.dreamerUpgrade).toBeUndefined();
+    expect(result.dreamerUpgradeError).toContain('E_BRAIN_STORE_MISSING');
   });
 
   it('never throws even when all LLM calls fail', async () => {
