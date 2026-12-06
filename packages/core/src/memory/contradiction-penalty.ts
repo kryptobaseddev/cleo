@@ -11,7 +11,8 @@
  * - Each run that penalises anything writes a receipt before its first write,
  *   naming both ids, the penalised entry, and its quality before and after.
  *   {@link rollbackContradictionPenalties} reverses the run from it
- *   (`cleo memory contradiction-rollback <receipt>`).
+ *   (`cleo memory contradiction-rollback <receipt>`). The pair's edges stay,
+ *   marked reversed, so a rolled-back pair is never penalised again.
  *
  * Modelled on the supersede receipt (memory/observation-supersede.ts, T13061).
  *
@@ -166,7 +167,8 @@ function readReceipt(path: string): ContradictionPenaltyReceipt {
 
 /**
  * Roll a penalty run back from its receipt: each pair's `contradicts` edges
- * from the run are deleted and the penalised entry's quality comes back.
+ * from the run are marked reversed (kept, weight 0, so the pair is never
+ * penalised again) and the penalised entry's quality comes back.
  * Idempotent; a receipt left `started` by a crash rolls back too (only pairs
  * whose run edges still exist change).
  *

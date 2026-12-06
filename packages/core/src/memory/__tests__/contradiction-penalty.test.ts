@@ -49,7 +49,7 @@ function snapshot(db: DatabaseSync): unknown {
       .all(),
     edges: db
       .prepare(
-        "SELECT from_id, to_id FROM brain_page_edges WHERE edge_type = 'contradicts' ORDER BY from_id",
+        "SELECT from_id, to_id, provenance, weight FROM brain_page_edges WHERE edge_type = 'contradicts' ORDER BY from_id, to_id",
       )
       .all(),
   };
@@ -116,16 +116,31 @@ describe('contradiction penalty once per pair (T13060)', () => {
     expect(second.contradictions.every((c) => !c.penalised)).toBe(true);
     expect(snapshot(db)).toEqual(afterFirst);
 
-    // AC2: rollback restores the pre-run quality and edges; again is a no-op.
+    // AC2: rollback restores the pre-run quality and keeps the pair recorded
+    // with its edges marked reversed; a second rollback is a no-op.
     const { rollbackContradictionPenalties } = await import('../contradiction-penalty.js');
     expect(await rollbackContradictionPenalties(tempDir, first.receiptPath!)).toEqual({
       restored: first.penalised.length,
     });
-    expect(snapshot(db)).toEqual(before);
+    const rolledBack = snapshot(db) as { rows: unknown[]; edges: Array<Record<string, unknown>> };
+    expect(rolledBack.rows).toEqual((before as { rows: unknown[] }).rows);
+    expect(rolledBack.edges).toHaveLength(first.penalised.length * 2);
+    for (const edge of rolledBack.edges) {
+      expect(edge).toMatchObject({ provenance: 'consolidation:contradiction:reversed', weight: 0 });
+    }
     expect(await rollbackContradictionPenalties(tempDir, first.receiptPath!)).toEqual({
       restored: 0,
     });
-    expect(snapshot(db)).toEqual(before);
+    expect(snapshot(db)).toEqual(rolledBack);
+
+    // A rolled-back pair is never penalised again: the next consolidation
+    // pass reports it but leaves quality restored.
+    const third = await detectContradictions(tempDir);
+    expect(third.contradictions.length).toBe(first.contradictions.length);
+    expect(third.penalised).toEqual([]);
+    expect(third.receiptPath).toBeUndefined();
+    expect(snapshot(db)).toEqual(rolledBack);
+    expect(quality(db, 'O-no')).toBe(0.6);
   });
 
   it('refuses a file that is not a contradiction receipt', async () => {

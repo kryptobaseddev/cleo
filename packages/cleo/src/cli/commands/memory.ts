@@ -1428,7 +1428,8 @@ const supersedeRollbackCommand = defineCommand({
 /**
  * `cleo memory contradiction-rollback <receipt>` — reverse a consolidation
  * contradiction-penalty run from its receipt (T13060): each penalised pair's
- * `contradicts` edges are deleted and the penalised entry's quality comes
+ * `contradicts` edges are marked reversed (kept, so the pair is never
+ * penalised again) and the penalised entry's quality comes
  * back. See `packages/core/src/memory/contradiction-penalty.ts`.
  */
 const contradictionRollbackCommand = defineCommand({
@@ -1436,7 +1437,7 @@ const contradictionRollbackCommand = defineCommand({
     name: 'contradiction-rollback',
     description:
       'Reverse a consolidation contradiction-penalty run from its receipt (.cleo/backups/brain-contradiction/*.json): ' +
-      "each pair's contradicts edges are deleted and the penalised entry's quality comes back. Idempotent.",
+      "each pair's contradicts edges are marked reversed, so it is never penalised again, and the penalised entry's quality comes back. Idempotent.",
   },
   args: {
     receipt: {

@@ -301,6 +301,12 @@ export type ContradictionPenaltyTable = (typeof CONTRADICTION_PENALTY_TABLES)[nu
 export const CONTRADICTION_EDGE_PROVENANCE = 'consolidation:contradiction';
 
 /**
+ * Provenance a rollback gives a penalised pair's edges (T13060): the pair stays
+ * recorded, so it is never penalised again, and the edges weigh 0.
+ */
+export const CONTRADICTION_EDGE_REVERSED_PROVENANCE = 'consolidation:contradiction:reversed';
+
+/**
  * One contradiction penalty (T13060): the pair, the entry whose quality was
  * lowered, and its quality before and after. The pair's two `contradicts`
  * edges are the durable record that the penalty applied, so a pair is
@@ -348,11 +354,18 @@ export function hasContradictionEdgeNative(
   const row = nativeDb
     .prepare(
       `SELECT 1 AS hit FROM main.brain_page_edges
-       WHERE edge_type = 'contradicts' AND provenance = ?
+       WHERE edge_type = 'contradicts' AND provenance IN (?, ?)
          AND ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
        LIMIT 1`,
     )
-    .get(CONTRADICTION_EDGE_PROVENANCE, nodeA, nodeB, nodeB, nodeA);
+    .get(
+      CONTRADICTION_EDGE_PROVENANCE,
+      CONTRADICTION_EDGE_REVERSED_PROVENANCE,
+      nodeA,
+      nodeB,
+      nodeB,
+      nodeA,
+    );
   return row !== undefined;
 }
 
@@ -363,6 +376,8 @@ export function hasContradictionEdgeNative(
  *
  * A pair already recorded by an edge is skipped, so a repeated call applies
  * no further penalty.
+ *
+ * @sync-side-effect ref.soft-orphans the pair's contradicts edges and the contradicted entry's quality change together in one transaction; the edges reference the pair's memory nodes (T13060)
  *
  * @param nativeDb - The project brain handle.
  * @param penalties - Planned penalties, applied in order.
@@ -401,10 +416,14 @@ export function applyContradictionPenaltiesNative(
 
 /**
  * Reverse contradiction penalties (T13060), last first, in one transaction:
- * the pair's edges created at `at` are deleted, and only when they were (so a
- * repeated rollback changes nothing) the entry's quality comes back. An entry
+ * the pair's edges created at `at` are kept but marked reversed
+ * ({@link CONTRADICTION_EDGE_REVERSED_PROVENANCE}, weight 0), so the pair stays
+ * recorded and a later run never penalises it again. Only when they were
+ * marked (so a repeated rollback changes nothing) the entry's quality comes back. An entry
  * still at `qualityAfter` gets its exact pre-penalty quality and `updated_at`;
  * one changed since gets the penalty added back, keeping the later change.
+ *
+ * @sync-side-effect ref.soft-orphans the run's contradicts edges are marked reversed (never deleted) and the entry's quality comes back in one transaction (T13060)
  *
  * @param nativeDb - The project brain handle.
  * @param penalties - The penalties the run planned or applied.
@@ -420,23 +439,28 @@ export function restoreContradictionPenaltiesNative(
   penalties: readonly ContradictionPenalty[],
   at: string,
 ): number {
-  const removeEdge = nativeDb.prepare(
-    `DELETE FROM main.brain_page_edges
+  const reverseEdge = nativeDb.prepare(
+    `UPDATE main.brain_page_edges SET provenance = ?, weight = 0
      WHERE from_id = ? AND to_id = ? AND edge_type = 'contradicts'
        AND provenance = ? AND created_at = ?`,
   );
+  const reverse = (from: string, to: string): number =>
+    Number(
+      reverseEdge.run(
+        CONTRADICTION_EDGE_REVERSED_PROVENANCE,
+        from,
+        to,
+        CONTRADICTION_EDGE_PROVENANCE,
+        at,
+      ).changes,
+    );
   return inSavepoint(nativeDb, 'contradiction_penalty_restore', () => {
     let restored = 0;
     for (const penalty of [...penalties].reverse()) {
       if (!CONTRADICTION_PENALTY_TABLES.includes(penalty.table)) continue;
-      const removed =
-        Number(
-          removeEdge.run(penalty.nodeA, penalty.nodeB, CONTRADICTION_EDGE_PROVENANCE, at).changes,
-        ) +
-        Number(
-          removeEdge.run(penalty.nodeB, penalty.nodeA, CONTRADICTION_EDGE_PROVENANCE, at).changes,
-        );
-      if (removed === 0) continue;
+      const reversed =
+        reverse(penalty.nodeA, penalty.nodeB) + reverse(penalty.nodeB, penalty.nodeA);
+      if (reversed === 0) continue;
       const row = nativeDb
         .prepare(`SELECT quality_score FROM main.${penalty.table} WHERE id = ?`)
         .get(penalty.contradictedId) as { quality_score: number | null } | undefined;

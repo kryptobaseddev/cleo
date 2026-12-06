@@ -15,7 +15,9 @@ The consolidation contradiction detector lowered the weaker entry's quality by
   the penalised entry and its quality before and after. Edges and quality
   change in one transaction.
 - `cleo memory contradiction-rollback <receipt>` reverses the run: the pair's
-  edges from the run are deleted and the entry's quality comes back. It is
+  edges from the run are kept but marked reversed (provenance
+  `consolidation:contradiction:reversed`, weight 0), so the pair is never
+  penalised again, and the entry's quality comes back. It is
   idempotent.
 - The consolidation result (and its `brain_consolidation_events` row) lists the
   pairs penalised this run and the receipt path.
