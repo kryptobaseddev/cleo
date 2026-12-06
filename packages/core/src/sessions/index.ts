@@ -33,7 +33,7 @@ import {
   requireOwnedSessionForEnd,
   resolveBoundSession,
   sessionLastSeenMs,
-  sessionsWithLiveHarness,
+  sessionsHeldByBindings,
   unbindSessionTerminals,
 } from '../store/session-store.js';
 import { runWithWriteActorOp } from '../store/sync/write-actor.js';
@@ -642,6 +642,36 @@ async function sessionsWithLiveAgent(
 }
 
 /**
+ * Sessions an agent still holds (T14690 · T14708), shared by `session gc
+ * --workers` and `session end --stale`: `live-agent` for a live worker pid or
+ * an unexpired agent lease ({@link sessionsWithLiveAgent}), `orca-custody` for
+ * a session with an unreleased Orca dispatch (`orcaCustodySettled`). Read-only.
+ *
+ * @param projectRoot - Project root.
+ * @param now - Clock, ms.
+ * @param isAlive - Worker pid probe; defaults to `isPidAlive`.
+ * @returns Session id to the reason an agent holds it.
+ */
+async function sessionsHeldByAgents(
+  projectRoot: string,
+  now: number,
+  isAlive?: (pid: number) => boolean,
+): Promise<Map<string, 'live-agent' | 'orca-custody'>> {
+  const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
+  const { orcaCustodySettled } = await import('./retire-worker-session.js');
+  const records = await listWorkerRecords(projectRoot);
+  const probe = isAlive ?? (await import('../store/pid-alive.js')).isPidAlive;
+  const held = new Map<string, 'live-agent' | 'orca-custody'>();
+  for (const id of await sessionsWithLiveAgent(records, now, probe)) held.set(id, 'live-agent');
+  for (const r of records) {
+    if (r.sessionId && !held.has(r.sessionId) && !orcaCustodySettled(r.sessionId, records)) {
+      held.set(r.sessionId, 'orca-custody');
+    }
+  }
+  return held;
+}
+
+/**
  * Garbage collect old sessions.
  * Marks orphaned the active sessions idle for longer than `maxAgeDays` —
  * measured from `lastActivity`, else `startedAt` (T12540) — unless they hold
@@ -669,12 +699,8 @@ export async function gcSessions(
   const accessor = await getTaskAccessor(projectRoot);
   const sessions = await readSessions(projectRoot, accessor);
   // Loaded on demand: keeps the gc path off every command's startup graph (gate 39).
-  const {
-    excludeLeadSessions,
-    isSpawnedWorkerSession,
-    orcaCustodySettled,
-    orphanSessionsAndReleaseLocks,
-  } = await import('./retire-worker-session.js');
+  const { excludeLeadSessions, isSpawnedWorkerSession, orphanSessionsAndReleaseLocks } =
+    await import('./retire-worker-session.js');
   const now = opts.now ?? Date.now();
   const maxAgeMs = Math.max((params.maxAgeDays ?? 1) * 24 * 60 * 60 * 1000, GC_RECENT_ACTIVITY_MS);
   let callerSessionId = opts.callerSessionId;
@@ -709,13 +735,10 @@ export async function gcSessions(
   if (params.workers && stale.length > 0) {
     // A lead (spawned or not) is never a worker candidate.
     stale = await excludeLeadSessions(projectRoot, stale, sessions);
-    const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
-    const records = await listWorkerRecords(projectRoot);
-    const isAlive = opts.isAlive ?? (await import('../store/pid-alive.js')).isPidAlive;
-    const live = await sessionsWithLiveAgent(records, now, isAlive);
-    // An Orca dispatch keeps its claim custody until its resources are
-    // released; only a settled session is swept (orcaCustodySettled).
-    stale = stale.filter((s) => !live.has(s.id) && orcaCustodySettled(s.id, records));
+    // A live agent, or an Orca dispatch whose resources are not yet released,
+    // keeps its session; only a settled session is swept.
+    const held = await sessionsHeldByAgents(projectRoot, now, opts.isAlive);
+    stale = stale.filter((s) => !held.has(s.id));
   }
   const orphaned = stale.map((s) => s.id);
 
@@ -747,7 +770,7 @@ export async function gcSessions(
 export interface EndStaleSessionsOptions extends GcSessionsOptions {
   /** Backup request for the batch (tests); defaults to the session-end snapshot. */
   requestBackup?: (projectRoot: string) => Promise<unknown>;
-  /** Binding-key liveness probe (tests); defaults to `isHarnessBindingLive`. */
+  /** Process-key liveness probe (tests); defaults to `isBindingProcessLive`. */
   isHarnessLive?: (bindingKey: string) => boolean;
   /** Single-session writer (tests); defaults to the task accessor's upsert. */
   writeSession?: (session: Session) => Promise<void>;
@@ -759,9 +782,13 @@ export interface EndStaleSessionsOptions extends GcSessionsOptions {
  * Selects every active session idle — from `lastActivity`, else `startedAt` —
  * for longer than `staleAgeMs` (never under {@link GC_RECENT_ACTIVITY_MS}),
  * and keeps the caller's own session, a session holding a live claim lease,
- * one a live agent still runs (a live worker pid or an unexpired agent lease)
- * and one bound to a harness still running with its recorded start time (a
- * lead's or human's idle harness tab). Unlike `session gc` it marks the
+ * one a live agent still runs (a live worker pid or an unexpired agent lease),
+ * one with an unreleased Orca dispatch (the filter `session gc --workers`
+ * uses), one bound to a harness or shell process still running with its
+ * recorded start time, and one whose terminal binding records no process (a
+ * provider session id such as `CLAUDE_CODE_SESSION_ID`, a pane or tab key):
+ * a session is ended only when every binding is proven dead or it has none.
+ * Unlike `session gc` it marks the
  * sessions `ended` and deletes nothing. With `apply` it ends each one (terminal
  * bindings dropped, worktree locks released) and requests ONE backup snapshot
  * for the whole batch, not one per session; without `apply` it writes nothing.
@@ -799,10 +826,8 @@ export async function endStaleSessions(
     idle.map((s) => s.id),
     new Date(now).toISOString(),
   );
-  const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
-  const isAlive = opts.isAlive ?? (await import('../store/pid-alive.js')).isPidAlive;
-  const live = await sessionsWithLiveAgent(await listWorkerRecords(projectRoot), now, isAlive);
-  const harnessed = await sessionsWithLiveHarness(
+  const byAgent = await sessionsHeldByAgents(projectRoot, now, opts.isAlive);
+  const byBinding = await sessionsHeldByBindings(
     idle.map((s) => s.id),
     projectRoot,
     opts.isHarnessLive,
@@ -816,11 +841,7 @@ export async function endStaleSessions(
         ? 'caller'
         : working.has(s.id)
           ? 'live-claim'
-          : live.has(s.id)
-            ? 'live-agent'
-            : harnessed.has(s.id)
-              ? 'live-harness'
-              : null;
+          : (byAgent.get(s.id) ?? byBinding.get(s.id) ?? null);
     if (reason) excluded.push({ sessionId: s.id, reason });
     else stale.push(s);
   }

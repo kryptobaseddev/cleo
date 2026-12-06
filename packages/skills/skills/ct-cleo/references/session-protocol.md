@@ -76,11 +76,17 @@ cleo session end --stale 7d --dry-run   # list only (the default); writes nothin
 cleo session end --stale 7d --apply     # mark them ended; one backup for the batch
 ```
 
-It selects every active session idle past the age, keeps your own session,
-any session active within the age or the last hour, one holding a live claim
-lease, one a live worker pid or agent lease runs and one bound to a harness
-still running with its recorded start time (an idle lead or human tab), and
-lists each kept session with its reason. If a write fails partway, the error
+It selects every active session idle past the age and lists each session it
+keeps with its reason: your own (`caller`), one holding a live claim lease
+(`live-claim`), one a live worker pid or agent lease runs (`live-agent`), one
+with an unreleased Orca dispatch (`orca-custody`, as `session gc --workers`),
+one bound to a harness or shell process (`harness:` / `proc:` binding) whose
+pid is alive with its recorded start time (`live-harness`), and one with a
+terminal binding that records no process to check: a provider session id such
+as `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`, or a pane or tab key with no
+harness binding scoped to it (`liveness-unknown`). A session is ended only
+when every binding names a dead process or it has none; absence of proof never
+ends one. Sessions active within the age or the last hour are never selected. If a write fails partway, the error
 names the sessions already ended, and the batch backup is still taken. Records
 stay; `cleo session resume <id>` reopens one.
 

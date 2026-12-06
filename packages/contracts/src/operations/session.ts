@@ -639,8 +639,20 @@ export interface SessionEndParams {
   /** With `stale`: end the selected sessions. Without it the call is a dry run. */
   apply?: boolean;
 }
-/** Why a session idle past the `stale` age was still kept (T14708). */
-export type SessionEndStaleExclusion = 'caller' | 'live-claim' | 'live-agent' | 'live-harness';
+/**
+ * Why a session idle past the `stale` age was still kept (T14708): the
+ * caller's own; a live claim lease; a live worker pid or agent lease; an
+ * unreleased Orca dispatch; a bound harness or shell process still running;
+ * or a terminal binding (such as a provider session id) that records no
+ * process, so nothing proves it gone.
+ */
+export type SessionEndStaleExclusion =
+  | 'caller'
+  | 'live-claim'
+  | 'live-agent'
+  | 'orca-custody'
+  | 'live-harness'
+  | 'liveness-unknown';
 /** Result of `session.end` in bulk-end mode (`stale`, T14708). */
 export interface SessionEndStaleResult {
   /** The idle age the sessions were selected by. */

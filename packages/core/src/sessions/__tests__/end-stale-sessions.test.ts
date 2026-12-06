@@ -4,8 +4,12 @@
  * - AC1: a dry run lists the stale sessions and writes nothing; `apply` marks
  *   them `ended` and keeps every record;
  * - AC2: the caller, a session active within the age, one holding a live claim,
- *   one a live agent runs and one bound to a still-running harness (same pid
- *   and start time) are never selected; a recycled harness pid is not live;
+ *   one a live agent runs, one with an unreleased Orca dispatch, one bound to a
+ *   still-running harness (same pid and start time) and one bound by a provider
+ *   session id (`CLAUDE_CODE_SESSION_ID`, through the real `resolveTerminalKeys`
+ *   path: no process is recorded, so its liveness is unknown) are never
+ *   selected; a recycled harness pid is not live, and a tab key whose scoped
+ *   harness is dead is judged by that harness;
  * - AC3: one backup is requested for the whole batch, also when a write fails
  *   partway (the result names the sessions ended before it).
  *
@@ -18,11 +22,15 @@
 import { join } from 'node:path';
 import type { Session } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  fixtureAttempt,
+  fixtureLaunch,
+} from '../../../../adapters/src/__tests__/orca-execution-fixture.js';
 import { recordWorker } from '../../orchestrate/worker-records.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { bindTerminalToSession, getSession } from '../../store/session-store.js';
 import { endStaleSessions } from '../index.js';
-import { readProcessEntry, type TerminalKey } from '../terminal-identity.js';
+import { readProcessEntry, resolveTerminalKeys, type TerminalKey } from '../terminal-identity.js';
 
 const CALLER = 'ses_20261101000000_caller';
 const STALE_A = 'ses_20261110000000_stale1';
@@ -31,13 +39,28 @@ const RECENT = 'ses_20261205000000_recent';
 const CLAIMING = 'ses_20261110000000_claim0';
 const LIVE_AGENT = 'ses_20261110000000_agent0';
 const HARNESS = 'ses_20261110000000_harnes';
+const PROVIDER = 'ses_20261110000000_claude';
+const ORCA = 'ses_20261110000000_orca00';
+const DEAD_TAB = 'ses_20261110000000_deadtb';
+const RECYCLED = 'Thu Jan 1 00:00:00 1970';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LIVE_PID = 434343;
 
 /** A harness binding key for this test process, with the given start time. */
-function harnessKey(startedAt: string): TerminalKey {
-  return { key: `harness:claude:${process.pid}@${startedAt}`, source: 'process', kind: 'harness' };
+function harnessKey(startedAt: string, under = ''): TerminalKey {
+  return {
+    key: `harness:claude:${process.pid}@${startedAt}${under ? `|${under}` : ''}`,
+    source: 'process',
+    kind: 'harness',
+  };
 }
+
+/** A tab key with no process of its own. */
+const TAB_KEY: TerminalKey = {
+  key: 'env:TERM_SESSION_ID=w0t0p0:dead-tab',
+  source: 'TERM_SESSION_ID',
+  kind: 'terminal',
+};
 
 function session(id: string, lastSeenMs: number): Session {
   const at = new Date(lastSeenMs).toISOString();
@@ -64,7 +87,7 @@ describe('cleo session end --stale (T14708)', () => {
     await seedTasks(env.accessor, [
       { id: 'T001', title: 'Claimed', status: 'pending', priority: 'medium' },
     ]);
-    for (const id of [CALLER, STALE_A, STALE_B, CLAIMING, LIVE_AGENT, HARNESS]) {
+    for (const id of [CALLER, STALE_A, STALE_B, CLAIMING, LIVE_AGENT, HARNESS, PROVIDER, ORCA]) {
       await env.accessor.upsertSingleSession(session(id, old));
     }
     await env.accessor.upsertSingleSession(session(RECENT, now - DAY_MS));
@@ -73,7 +96,41 @@ describe('cleo session end --stale (T14708)', () => {
     const started = readProcessEntry(process.pid)?.startedAt;
     expect(started).toBeTruthy();
     await bindTerminalToSession(HARNESS, env.tempDir, [harnessKey(String(started))]);
-    await bindTerminalToSession(STALE_A, env.tempDir, [harnessKey('Thu Jan 1 00:00:00 1970')]);
+    await bindTerminalToSession(STALE_A, env.tempDir, [harnessKey(RECYCLED)]);
+    // PROVIDER: an idle Claude Code tab, bound the way `cleo session start`
+    // binds it there: the provider id is its only key, and records no process.
+    vi.stubEnv('CLEO_AGENT_ID', '');
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-tab-idle');
+    const providerKeys = await bindTerminalToSession(PROVIDER, env.tempDir);
+    expect(providerKeys.map((k) => k.kind)).toEqual(['provider']);
+    expect(resolveTerminalKeys()).toEqual(providerKeys);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', '');
+    // ORCA: a dispatch whose resources are not released; its pid is unknown.
+    await recordWorker(
+      {
+        taskId: 'T4',
+        instanceId: 'inst-t4',
+        agentId: 'agent-t4',
+        provider: 'codex',
+        pid: null,
+        pgid: null,
+        worktree: join(env.tempDir, 'wt-T4'),
+        leadMailbox: null,
+        sessionId: ORCA,
+        execution: fixtureAttempt({
+          launch: {
+            ...fixtureLaunch,
+            taskId: 'T4',
+            instanceId: 'inst-t4',
+            agentId: 'agent-t4',
+            workerSessionId: ORCA,
+            harness: 'codex',
+            worktreePath: join(env.tempDir, 'wt-T4'),
+          },
+        }),
+      },
+      env.tempDir,
+    );
     await env.accessor.claimTask('T001', { sessionId: CLAIMING, agentId: null, mode: 'acquire' });
     await recordWorker(
       {
@@ -109,13 +166,15 @@ describe('cleo session end --stale (T14708)', () => {
       { sessionId: CALLER, reason: 'caller' },
       { sessionId: CLAIMING, reason: 'live-claim' },
       { sessionId: LIVE_AGENT, reason: 'live-agent' },
+      { sessionId: ORCA, reason: 'orca-custody' },
       { sessionId: HARNESS, reason: 'live-harness' },
+      { sessionId: PROVIDER, reason: 'liveness-unknown' },
     ];
 
     const preview = await endStaleSessions(env.tempDir, params, opts);
     expect(preview.ended.sort()).toEqual([STALE_A, STALE_B]);
     expect(preview.excluded).toEqual(expect.arrayContaining(excluded));
-    expect(preview.excluded).toHaveLength(4);
+    expect(preview.excluded).toHaveLength(6);
     expect(preview).toMatchObject({ recent: 1, dryRun: true, backupRequested: false });
     expect((await getSession(STALE_A, env.tempDir))?.status).toBe('active');
     expect(requestBackup).not.toHaveBeenCalled();
@@ -129,9 +188,23 @@ describe('cleo session end --stale (T14708)', () => {
       expect(row?.status).toBe('ended');
       expect(row?.endedAt).toBeTruthy();
     }
-    for (const id of [CALLER, RECENT, CLAIMING, LIVE_AGENT, HARNESS]) {
+    for (const id of [CALLER, RECENT, CLAIMING, LIVE_AGENT, HARNESS, PROVIDER, ORCA]) {
       expect((await getSession(id, env.tempDir))?.status).toBe('active');
     }
+  });
+
+  it('judges a tab key by the harness scoped to it, and keeps a tab key with none', async () => {
+    await env.accessor.upsertSingleSession(session(DEAD_TAB, old));
+    await bindTerminalToSession(DEAD_TAB, env.tempDir, [TAB_KEY]);
+    const params = { stale: '7d', staleAgeMs: 7 * DAY_MS };
+    const opts = { callerSessionId: CALLER, now, isAlive: (pid: number) => pid === LIVE_PID };
+    const unknown = await endStaleSessions(env.tempDir, params, opts);
+    expect(unknown.excluded).toContainEqual({ sessionId: DEAD_TAB, reason: 'liveness-unknown' });
+    expect(unknown.ended).not.toContain(DEAD_TAB);
+    // The harness that ran under that tab is recorded, and its pid was recycled.
+    await bindTerminalToSession(DEAD_TAB, env.tempDir, [harnessKey(RECYCLED, TAB_KEY.key)]);
+    const judged = await endStaleSessions(env.tempDir, params, opts);
+    expect(judged.ended).toContain(DEAD_TAB);
   });
 
   it('a write failing partway reports the sessions already ended and still takes the backup', async () => {

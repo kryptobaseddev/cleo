@@ -185,7 +185,7 @@ const endCommand = defineCommand({
     stale: {
       type: 'string',
       description:
-        'Bulk-end every active session idle longer than this age (7d, 12h, 30m) instead of your own; records are kept, never deleted. Keeps your session, sessions holding a live claim and sessions a live agent runs. Dry run unless --apply (T14708)',
+        'Bulk-end every active session idle longer than this age (7d, 12h, 30m) instead of your own; records are kept, never deleted. Keeps (with its reason) your session (caller), one holding a live claim (live-claim), one a live worker or agent lease runs (live-agent), one with an unreleased Orca dispatch (orca-custody), one whose bound harness or shell process still runs (live-harness), and one whose terminal binding records no process to check, such as a Claude Code or Codex session id (liveness-unknown). Dry run unless --apply (T14708)',
     },
     'dry-run': {
       type: 'boolean',

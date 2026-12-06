@@ -19,7 +19,8 @@ import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-s
 import { getCurrentConnectionSessionId } from '../sessions/connection-session-handle.js';
 import { generateSessionId, resolveSessionIdFromEnv } from '../sessions/session-id.js';
 import {
-  isHarnessBindingLive,
+  bindingProcess,
+  isBindingProcessLive,
   resolveTerminalKeys,
   type TerminalKey,
 } from '../sessions/terminal-identity.js';
@@ -1265,29 +1266,38 @@ export async function findSessionStartConflicts(
 }
 
 /**
- * The sessions, among `sessionIds`, bound to a harness process that still
- * runs (T14708): a `harness:…` binding whose pid is alive with its recorded
- * start time ({@link isHarnessBindingLive}). A store without the binding table
- * has no bindings. Read-only.
+ * The sessions, among `sessionIds`, that a terminal binding may still hold
+ * (T14708), and why:
+ *
+ * - `live-harness`: a process-anchored binding (`harness:…`, `proc:…`) whose
+ *   pid is alive with its recorded start time ({@link isBindingProcessLive});
+ * - `liveness-unknown`: an `env:` binding (a provider id such as
+ *   `CLAUDE_CODE_SESSION_ID`, a pane or tab) with no process-anchored binding
+ *   scoped to it, so nothing records a process that could prove it gone.
+ *
+ * A session whose every binding names a dead process, or that has none, is
+ * not returned. Never proof of death from absence. A store without the
+ * binding table has no bindings. Read-only.
  *
  * @param sessionIds - Sessions to check.
  * @param cwd - Working directory for DB resolution.
- * @param isLive - Binding-key liveness probe (tests). @defaultValue {@link isHarnessBindingLive}
- * @returns The ids of sessions a live harness holds.
+ * @param isLive - Process-key liveness probe (tests). @defaultValue {@link isBindingProcessLive}
+ * @returns Session id to the reason a binding keeps it.
  * @task T14708
  */
-export async function sessionsWithLiveHarness(
+export async function sessionsHeldByBindings(
   sessionIds: readonly string[],
   cwd?: string,
-  isLive: (key: string) => boolean = isHarnessBindingLive,
-): Promise<Set<string>> {
-  const live = new Set<string>();
-  if (sessionIds.length === 0) return live;
+  isLive: (key: string) => boolean = isBindingProcessLive,
+): Promise<Map<string, 'live-harness' | 'liveness-unknown'>> {
+  const held = new Map<string, 'live-harness' | 'liveness-unknown'>();
+  if (sessionIds.length === 0) return held;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
+    let rows: Array<{ sessionId: string; bindingKey: string }>;
     try {
       const db = await getDb(scope.worktreeRoot);
-      const rows = await db
+      rows = await db
         .select({
           sessionId: sessionTerminalBindings.sessionId,
           bindingKey: sessionTerminalBindings.bindingKey,
@@ -1295,12 +1305,27 @@ export async function sessionsWithLiveHarness(
         .from(sessionTerminalBindings)
         .where(inArray(sessionTerminalBindings.sessionId, [...sessionIds]))
         .all();
-      for (const r of rows) if (isLive(r.bindingKey)) live.add(r.sessionId);
-      return live;
     } catch (err) {
-      if (err instanceof Error && isMissingBindingSchema(err)) return live;
+      if (err instanceof Error && isMissingBindingSchema(err)) return held;
       throw err;
     }
+    const keysBySession = new Map<string, string[]>();
+    for (const r of rows) {
+      keysBySession.set(r.sessionId, [...(keysBySession.get(r.sessionId) ?? []), r.bindingKey]);
+    }
+    for (const [sessionId, keys] of keysBySession) {
+      const procs = keys.filter((k) => bindingProcess(k) !== null);
+      if (procs.some((k) => isLive(k))) {
+        held.set(sessionId, 'live-harness');
+        continue;
+      }
+      // Every process key here is dead; an env key is judged by one scoped to it.
+      const judged = new Set(procs.map((k) => bindingProcess(k)?.under));
+      if (keys.some((k) => bindingProcess(k) === null && !judged.has(k))) {
+        held.set(sessionId, 'liveness-unknown');
+      }
+    }
+    return held;
   });
 }
 
