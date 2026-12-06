@@ -64,7 +64,8 @@ beforeAll(async () => {
       ('learning:L-1', 'observation:O-1', 'derived_from', 0.9),
       ('decision:D-1', 'pattern:P-1', 'informed_by', 0.8),
       ('observation:O-1', 'task:T2', 'applies_to', 0.7),
-      ('observation:O-1', 'src/a.ts::run', 'code_reference', 0.6);
+      ('observation:O-1', 'src/a.ts::run', 'code_reference', 0.6),
+      ('pattern:P-1', 'learning:L-1', 'co_retrieved', 0);
     INSERT INTO conduit_conversations (id, participants) VALUES ('C-1', '["a1","a2"]');
     INSERT INTO conduit_messages (id, conversation_id, from_agent_id, to_agent_id, content)
       VALUES ('M-1', 'C-1', 'a1', 'a2', 'hello');
@@ -220,6 +221,11 @@ describe('getAllSubstrates() over the consolidated cleo.db (T14583)', () => {
     ]) {
       expect(edges.has(edge), edge).toBe(true);
     }
+  });
+
+  it('leaves out an edge Step 9c pruned to weight 0 (T13062)', () => {
+    const edges = new Set(graph.edges.map((e) => `${e.source}|${e.type}|${e.target}`));
+    expect(edges.has('brain:P-1|co_retrieved|brain:L-1')).toBe(false);
   });
 
   it('normalises timestamps to ISO-8601', () => {

@@ -48,6 +48,7 @@
  */
 
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
+import { liveEdgeSql } from '@cleocode/core/memory/edge-types.js';
 
 import type { GraphEdge, GraphNode } from '../types.js';
 import type { BridgeEdge, BridgeStats, BridgeType } from './cross-substrate-schema.js';
@@ -479,6 +480,7 @@ function bridgeBrainNexusViaPageEdges(db: DatabaseSync, nodeIds: Set<string>): B
       db.prepare(
         `SELECT from_id, to_id, edge_type, weight
          FROM brain_page_edges
+         WHERE ${liveEdgeSql()}
          LIMIT 5000`,
       ),
     );
@@ -615,6 +617,7 @@ function bridgeConduitTasksViaPageEdges(db: DatabaseSync, nodeIds: Set<string>):
          FROM brain_page_edges
          WHERE from_id LIKE 'msg:%'
            AND to_id LIKE 'task:%'
+           AND ${liveEdgeSql()}
          LIMIT 1000`,
       ),
     );

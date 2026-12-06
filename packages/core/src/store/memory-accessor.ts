@@ -486,6 +486,27 @@ export function restoreContradictionPenaltiesNative(
   });
 }
 
+/**
+ * Delete `brain_embeddings` rows by id, all or none (T13062).
+ *
+ * Lives with the brain accessor because it is a raw write on a brain table
+ * (gate 28). The only caller is the explicit, receipted compaction
+ * (`compactInvalidatedMemory`), which writes its receipt first.
+ *
+ * @param nativeDb - The brain handle.
+ * @param ids - Memory row ids whose vectors to delete.
+ * @returns Rows deleted.
+ * @task T13062
+ */
+export function deleteEmbeddingRowsNative(nativeDb: DatabaseSync, ids: readonly string[]): number {
+  const del = nativeDb.prepare('DELETE FROM brain_embeddings WHERE id = ?');
+  return inSavepoint(nativeDb, 'embed_delete', () => {
+    let deleted = 0;
+    for (const id of ids) deleted += Number(del.run(id).changes);
+    return deleted;
+  });
+}
+
 export class BrainDataAccessor {
   constructor(private db: NodeSQLiteDatabase) {}
 

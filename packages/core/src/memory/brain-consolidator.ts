@@ -21,6 +21,7 @@
 import type { ContradictionPenalty, ContradictionPenaltyTable } from '../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { typedAll } from '../store/typed-query.js';
+import type { PruneSweepReceipt } from './brain-maintenance.js';
 
 // ============================================================================
 // Types
@@ -410,6 +411,21 @@ function normalizePatternTitle(title: string): string {
 }
 
 /**
+ * Result of {@link dedupePatterns}: the count of duplicates invalidated and
+ * the receipt of their ids (T13062).
+ */
+export interface PatternDedupResult {
+  /** Duplicate rows given `invalid_at`. */
+  invalidated: number;
+  /**
+   * Receipt of the invalidated rows (same shape as the Step 9f receipt);
+   * absent when nothing was invalidated. Restore by clearing `invalid_at`
+   * where it still equals `invalidatedAt`.
+   */
+  receipt?: PruneSweepReceipt;
+}
+
+/**
  * Collapse near-duplicate brain_patterns rows in a single consolidation pass.
  *
  * Two rows are considered near-duplicates when:
@@ -417,23 +433,28 @@ function normalizePatternTitle(title: string): string {
  *   - `peer_id` is the same
  *   - `created_at` values fall within a configurable time window (default: 3600s / 1hr)
  *
- * The oldest row (earliest `created_at`) is kept. All others are deleted after
- * their `occurrence_count` is merged into the survivor and `last_seen_at` is
- * updated to the most-recent duplicate's timestamp.
+ * The oldest row (earliest `created_at`) is kept. All others are invalidated
+ * (`invalid_at` set, never deleted — T13062) after their `occurrence_count` is
+ * merged into the survivor and `last_seen_at` is updated to the most-recent
+ * duplicate's timestamp.
  *
  * All operations run inside a single SQLite transaction — either everything
  * succeeds or nothing changes.
  *
  * @param projectRoot - Project root directory for brain.db resolution
  * @param windowSeconds - Max seconds between rows to consider them duplicates (default 3600)
- * @returns Number of rows removed
+ * @returns Duplicates invalidated, with the receipt of their ids
  *
  * @task T1896
+ * @task T13062
  */
-export async function dedupePatterns(projectRoot: string, windowSeconds = 3600): Promise<number> {
+export async function dedupePatterns(
+  projectRoot: string,
+  windowSeconds = 3600,
+): Promise<PatternDedupResult> {
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
-  if (!nativeDb) return 0;
+  if (!nativeDb) return { invalidated: 0 };
 
   // Fetch all currently-valid patterns ordered by (peer_id, normalized title, created_at)
   type PatternRow = {
@@ -496,10 +517,11 @@ export async function dedupePatterns(projectRoot: string, windowSeconds = 3600):
     }
   }
 
-  if (dedupGroups.length === 0) return 0;
+  if (dedupGroups.length === 0) return { invalidated: 0 };
 
   // Apply dedup inside a single transaction
-  let totalRemoved = 0;
+  const invalidatedIds: string[] = [];
+  const invalidatedAt = new Date().toISOString();
   nativeDb.prepare('BEGIN').run();
   try {
     for (const dg of dedupGroups) {
@@ -524,8 +546,10 @@ export async function dedupePatterns(projectRoot: string, windowSeconds = 3600):
         .run(summedCount, latestSeenAt, dg.keptId);
 
       for (const removedId of dg.removedIds) {
-        nativeDb.prepare('DELETE FROM brain_patterns WHERE id = ?').run(removedId);
-        totalRemoved++;
+        const info = nativeDb
+          .prepare('UPDATE brain_patterns SET invalid_at = ? WHERE id = ? AND invalid_at IS NULL')
+          .run(invalidatedAt, removedId);
+        if (Number(info.changes) > 0) invalidatedIds.push(removedId);
       }
     }
     nativeDb.prepare('COMMIT').run();
@@ -534,5 +558,10 @@ export async function dedupePatterns(projectRoot: string, windowSeconds = 3600):
     throw err;
   }
 
-  return totalRemoved;
+  return invalidatedIds.length === 0
+    ? { invalidated: 0 }
+    : {
+        invalidated: invalidatedIds.length,
+        receipt: { invalidatedAt, ids: { brain_patterns: invalidatedIds } },
+      };
 }

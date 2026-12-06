@@ -19,11 +19,15 @@
  * @what Combined maintenance runner with CLI command and progress reporting
  */
 
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { runDeriverBatch } from '../deriver/consumer.js';
 import { getLogger } from '../logger.js';
 import { reconcileOrphanedRefs } from '../store/cross-db-cleanup.js';
+import { writeJsonFileAtomic } from '../store/file-utils.js';
 import { applyTemporalDecay, consolidateMemories, runTierPromotion } from './brain-lifecycle.js';
 import { populateEmbeddings } from './brain-retrieval.js';
+import type { PruneStaleHistoryResult } from './brain-stdp.js';
 
 // Structured (pino) logger — direct stderr write, NOT `console.*`, so these
 // best-effort deferred logs do not race vitest worker teardown
@@ -35,10 +39,11 @@ const log = getLogger('maintenance');
 // ============================================================================
 
 /**
- * Default maximum number of rows deleted per {@link runPruneSweep} invocation.
- * Configurable via the `brain.sweeper.maxDeletePerRun` project config key.
+ * Default maximum number of rows invalidated per {@link runPruneSweep}
+ * invocation. Overridden by the `brain.sweeper.maxPerRun` project config key
+ * or the `maxPerRun` option (T13062).
  */
-const DEFAULT_MAX_DELETE_PER_RUN = 500;
+export const DEFAULT_PRUNE_SWEEP_MAX_PER_RUN = 500;
 
 // ============================================================================
 // Types
@@ -101,17 +106,31 @@ export interface BrainMaintenanceDeriverResult {
  */
 export interface PruneSweepOptions {
   /**
-   * When true, log the would-delete count but do NOT execute the DELETE.
-   * Returns the full result struct with `deleted = 0` and `wouldDelete` set.
-   * Default: false.
+   * When true (the default), count qualifying rows and change nothing.
+   * Pass `false` to invalidate them. The dream cycle (Step 9f) passes `false`;
+   * manual callers get a dry run unless they opt in (T13062).
+   *
+   * @defaultValue true
    */
   dryRun?: boolean;
   /**
-   * Cap total deletes across all tables per invocation.
-   * Reads `brain.sweeper.maxDeletePerRun` from project config; falls back to
-   * {@link DEFAULT_MAX_DELETE_PER_RUN} (500).
+   * Cap on rows invalidated across all tables per invocation. Falls back to
+   * the `brain.sweeper.maxPerRun` project config key, then to
+   * {@link DEFAULT_PRUNE_SWEEP_MAX_PER_RUN} (500).
    */
-  maxDeletePerRun?: number;
+  maxPerRun?: number;
+}
+
+/**
+ * Receipt of one applied {@link runPruneSweep}: every invalidated row id per
+ * table and the `invalid_at` value written. A row is restored by clearing
+ * `invalid_at` where it still equals {@link PruneSweepReceipt.invalidatedAt}.
+ */
+export interface PruneSweepReceipt {
+  /** The `invalid_at` value written to every row of this run. */
+  invalidatedAt: string;
+  /** Invalidated row ids, keyed by table name. */
+  ids: Record<string, string[]>;
 }
 
 /**
@@ -119,23 +138,20 @@ export interface PruneSweepOptions {
  */
 export interface PruneSweepResult {
   /**
-   * Total rows deleted across all four typed brain tables.
-   * Always 0 in dry-run mode.
+   * Rows given `invalid_at` across the four typed brain tables. Always 0 in
+   * dry-run mode. Nothing is ever deleted (T13062).
    */
-  deleted: number;
-  /**
-   * Would-delete count when `dryRun=true`; 0 otherwise.
-   * This is the count of qualifying rows before the cap is applied.
-   */
-  wouldDelete: number;
-  /**
-   * Whether the run was a dry-run (no mutations made).
-   */
+  invalidated: number;
+  /** Qualifying rows before the cap is applied (both modes). */
+  wouldInvalidate: number;
+  /** Whether the run was a dry-run (no mutations made). */
   dryRun: boolean;
-  /**
-   * Per-table breakdown of rows deleted (or would-delete in dry-run).
-   */
+  /** Effective per-run cap. */
+  cap: number;
+  /** Per-table rows invalidated (or qualifying, in dry-run mode). */
   byTable: Record<string, number>;
+  /** Receipt of the invalidated rows; absent in dry-run mode. */
+  receipt?: PruneSweepReceipt;
 }
 
 /**
@@ -183,8 +199,11 @@ export interface BrainMaintenanceOptions {
   /** Skip the Step 9f prune sweep (T995). Default: false. */
   skipPruneSweep?: boolean;
   /**
-   * Run Step 9f in dry-run mode (log count, no DELETE).
-   * Default: false.
+   * Run Step 9f in dry-run mode (count only, no invalidation). Defaults to
+   * `true`: a manual maintenance run only reports prune candidates unless the
+   * caller opts in with `false` (T13062).
+   *
+   * @defaultValue true
    */
   pruneSweepDryRun?: boolean;
   /** Skip the deriver batch step (T1145). Default: false. */
@@ -205,49 +224,57 @@ export interface BrainMaintenanceOptions {
 // ============================================================================
 
 /**
- * Hard-sweeper: DELETE brain entries that are confirmed noise.
+ * Prune sweep: invalidate brain entries that are confirmed noise (Step 9f).
  *
- * A row qualifies for deletion when ALL of:
+ * A row qualifies when ALL of:
+ *   - `invalid_at IS NULL`   (still current)
  *   - `prune_candidate = 1`  (flagged by `correlateOutcomes` Step 9a.5)
  *   - `quality_score < 0.2`  (low quality)
  *   - `citation_count = 0`   (never cited)
  *   - age > 30 days          (`julianday('now') - julianday(created_at) > 30`)
  *
- * Safety mechanisms:
- *   - **Dry-run mode** (`options.dryRun = true`) — counts qualifying rows and
- *     returns without mutating the database.
- *   - **Per-run cap** (`options.maxDeletePerRun`, default 500) — limits total
- *     deletes across all tables per invocation to prevent runaway deletes.
- *   - **Audit trail** — inserts a row into `brain_consolidation_events` with
- *     `trigger = 'step-9f'` after each real (non-dry) delete run.
+ * A qualifying row is never deleted: it gets `invalid_at` and its id goes on
+ * the returned {@link PruneSweepReceipt}, so the change is reversible and a
+ * synced store records a row change rather than a bare tombstone. Invalid rows
+ * are already excluded from search and retrieval (`isCurrentMemoryEntry`);
+ * their embeddings are removed only by the explicit
+ * `compactInvalidatedMemory` (T13062).
  *
- * This function is idempotent: rows that already do not exist or that no
- * longer meet the predicate are silently skipped.
+ * Safety mechanisms:
+ *   - **Dry-run by default** (`options.dryRun`) — counts qualifying rows and
+ *     returns without mutating the database.
+ *   - **Per-run cap** (`options.maxPerRun`, else `brain.sweeper.maxPerRun`,
+ *     else 500) — bounds the rows invalidated per invocation.
+ *   - **Receipt** — the ids and `invalid_at` value of every changed row; the
+ *     dream cycle stores the result in `brain_consolidation_events` (Step 9e).
+ *
+ * Idempotent: an invalidated row no longer qualifies.
  *
  * @param projectRoot - Absolute path to the project root (locates brain.db)
  * @param options     - Dry-run and per-run cap controls
- * @returns           - Deleted/would-delete counts plus per-table breakdown
+ * @returns           - Invalidated/qualifying counts, per-table breakdown and receipt
  *
  * @task T995
+ * @task T13062
  * @epic T991
  */
 export async function runPruneSweep(
   projectRoot: string,
   options?: PruneSweepOptions,
 ): Promise<PruneSweepResult> {
-  const dryRun = options?.dryRun ?? false;
-  const cap = options?.maxDeletePerRun ?? DEFAULT_MAX_DELETE_PER_RUN;
+  const dryRun = options?.dryRun ?? true;
+  const cap = options?.maxPerRun ?? (await readConfiguredSweepCap(projectRoot));
 
   const byTable: Record<string, number> = {};
-  let deleted = 0;
-  let wouldDelete = 0;
+  let invalidated = 0;
+  let wouldInvalidate = 0;
 
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
 
   if (!nativeDb) {
-    return { deleted: 0, wouldDelete: 0, dryRun, byTable: {} };
+    return { invalidated: 0, wouldInvalidate: 0, dryRun, cap, byTable: {} };
   }
 
   const tables = [
@@ -257,25 +284,22 @@ export async function runPruneSweep(
     { table: 'brain_observations', dateCol: 'created_at' },
   ] as const;
 
+  const predicate = (dateCol: string): string =>
+    `invalid_at IS NULL
+       AND prune_candidate = 1
+       AND COALESCE(quality_score, 0.5) < 0.2
+       AND COALESCE(citation_count, 0) = 0
+       AND julianday('now') - julianday(${dateCol}) > 30`;
+
   // ---- Phase 1: count qualifying rows (always, for observability) ----
 
   for (const { table, dateCol } of tables) {
     try {
-      interface CountRow {
-        cnt: number;
-      }
-      const rows = nativeDb
-        .prepare(
-          `SELECT COUNT(*) AS cnt
-           FROM ${table}
-           WHERE prune_candidate = 1
-             AND COALESCE(quality_score, 0.5) < 0.2
-             AND COALESCE(citation_count, 0) = 0
-             AND julianday('now') - julianday(${dateCol}) > 30`,
-        )
-        .all() as unknown as CountRow[];
-      const count = rows[0]?.cnt ?? 0;
-      wouldDelete += count;
+      const row = nativeDb
+        .prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE ${predicate(dateCol)}`)
+        .get() as { cnt?: number | bigint } | undefined;
+      const count = Number(row?.cnt ?? 0);
+      wouldInvalidate += count;
       byTable[table] = count;
     } catch {
       // table may not have prune_candidate column yet — best-effort
@@ -285,47 +309,38 @@ export async function runPruneSweep(
 
   if (dryRun) {
     log.info(
-      `[prune-sweep] dry-run: would delete ${wouldDelete} entries across 4 tables (cap=${cap})`,
+      `[prune-sweep] dry-run: would invalidate ${wouldInvalidate} entries across 4 tables (cap=${cap})`,
     );
-    return { deleted: 0, wouldDelete, dryRun, byTable };
+    return { invalidated: 0, wouldInvalidate, dryRun, cap, byTable };
   }
 
-  // ---- Phase 2: DELETE with per-run cap ----
+  // ---- Phase 2: invalidate with per-run cap (never DELETE, T13062) ----
 
+  const invalidatedAt = new Date().toISOString();
+  const ids: Record<string, string[]> = {};
   let remaining = cap;
   const actualByTable: Record<string, number> = {};
 
   for (const { table, dateCol } of tables) {
-    if (remaining <= 0) {
+    const tableLimit = Math.min(byTable[table] ?? 0, remaining);
+    if (tableLimit <= 0) {
       actualByTable[table] = 0;
       continue;
     }
 
     try {
-      const tableLimit = Math.min(byTable[table] ?? 0, remaining);
-      if (tableLimit <= 0) {
-        actualByTable[table] = 0;
-        continue;
-      }
-
-      const result = nativeDb
+      const rows = nativeDb
         .prepare(
-          `DELETE FROM ${table}
-           WHERE id IN (
-             SELECT id FROM ${table}
-             WHERE prune_candidate = 1
-               AND COALESCE(quality_score, 0.5) < 0.2
-               AND COALESCE(citation_count, 0) = 0
-               AND julianday('now') - julianday(${dateCol}) > 30
-             LIMIT ?
-           )`,
+          `UPDATE ${table} SET invalid_at = ?
+           WHERE id IN (SELECT id FROM ${table} WHERE ${predicate(dateCol)} LIMIT ?)
+           RETURNING id`,
         )
-        .run(tableLimit) as { changes: number };
-
-      const changes = result.changes ?? 0;
-      actualByTable[table] = changes;
-      deleted += changes;
-      remaining -= changes;
+        .all(invalidatedAt, tableLimit);
+      const changed = rows.flatMap((r) => (typeof r.id === 'string' ? [r.id] : []));
+      if (changed.length > 0) ids[table] = changed;
+      actualByTable[table] = changed.length;
+      invalidated += changed.length;
+      remaining -= changed.length;
     } catch {
       // best-effort: column may not exist in older schemas
       actualByTable[table] = 0;
@@ -333,15 +348,178 @@ export async function runPruneSweep(
   }
 
   log.info(
-    `[prune-sweep] step-9f: deleted ${deleted} entries (would-qualify=${wouldDelete}, cap=${cap})`,
+    `[prune-sweep] step-9f: invalidated ${invalidated} entries (would-qualify=${wouldInvalidate}, cap=${cap})`,
   );
 
-  // Audit trail: the sweep result is captured in brain_consolidation_events by
-  // the Step 9e event log in runConsolidation (result.pruneSweep is populated
-  // before Step 9e runs). No standalone INSERT here to avoid polluting the
-  // events table with a second row that breaks ORDER BY started_at queries.
+  return {
+    invalidated,
+    wouldInvalidate,
+    dryRun,
+    cap,
+    byTable: actualByTable,
+    receipt: { invalidatedAt, ids },
+  };
+}
 
-  return { deleted, wouldDelete, dryRun, byTable: actualByTable };
+/**
+ * Read the `brain.sweeper.maxPerRun` cap; a missing, unreadable or invalid
+ * value falls back to {@link DEFAULT_PRUNE_SWEEP_MAX_PER_RUN}.
+ */
+async function readConfiguredSweepCap(projectRoot: string): Promise<number> {
+  try {
+    const { loadConfig } = await import('../config.js');
+    const value = (await loadConfig(projectRoot)).brain?.sweeper?.maxPerRun;
+    return typeof value === 'number' && Number.isInteger(value) && value >= 0
+      ? value
+      : DEFAULT_PRUNE_SWEEP_MAX_PER_RUN;
+  } catch {
+    return DEFAULT_PRUNE_SWEEP_MAX_PER_RUN;
+  }
+}
+
+// ============================================================================
+// Explicit compaction (T13062)
+// ============================================================================
+
+/** Options for {@link compactInvalidatedMemory}. */
+export interface CompactInvalidatedMemoryOptions {
+  /** Delete for real. Default `false`: a dry run that changes nothing. */
+  apply?: boolean;
+  /** Receipt path override; defaults to {@link defaultCompactReceiptPath}. */
+  receiptPath?: string;
+}
+
+/** Result (and, when applied, receipt contents) of {@link compactInvalidatedMemory}. */
+export interface CompactInvalidatedMemoryResult {
+  /** Whether this was a dry run. */
+  dryRun: boolean;
+  /** ISO time of the run. */
+  compactedAt: string;
+  /**
+   * `brain_embeddings` rows whose memory row was invalidated more than
+   * `COMPACT_MIN_AGE_DAYS` days ago: removed when applied, listed
+   * otherwise. `null` when the vector layer is unavailable.
+   */
+  embeddingIds: string[] | null;
+  /**
+   * History rows older than `COMPACT_MIN_AGE_DAYS` days (never `prune`
+   * receipts): deleted when applied (with their ids), counted otherwise.
+   */
+  history: PruneStaleHistoryResult;
+  /** Receipt written before any delete; `null` on a dry run. */
+  receiptPath: string | null;
+}
+
+/**
+ * Default receipt path of an applied {@link compactInvalidatedMemory}.
+ *
+ * @param projectRoot - Project root.
+ * @param compactedAt - ISO time of the run.
+ * @returns Absolute path under `.cleo/backups/brain-compact/`.
+ * @example
+ * ```ts
+ * defaultCompactReceiptPath(root, '2026-12-06T00:00:00.000Z');
+ * ```
+ * @task T13062
+ */
+export function defaultCompactReceiptPath(projectRoot: string, compactedAt: string): string {
+  return join(
+    projectRoot,
+    '.cleo',
+    'backups',
+    'brain-compact',
+    `brain-compact-${compactedAt.replace(/[:.]/g, '-')}.json`,
+  );
+}
+
+/**
+ * Explicit, receipted compaction of BRAIN rows the dream cycle only retires.
+ *
+ * The dream cycle never deletes memory (T13062): it invalidates memories and counts
+ * history rows past retention. This is the one path that removes them, and
+ * per owner decision D11257 only rows retired more than
+ * `COMPACT_MIN_AGE_DAYS` (90) days ago:
+ *   - `brain_embeddings` rows of memories (decisions, patterns, learnings,
+ *     observations) invalidated more than 90 days ago. Vector search already
+ *     excludes them; the memory rows themselves are kept.
+ *   - `brain_plasticity_events` / `brain_weight_history` rows older than 90
+ *     days (`pruneStaleHistory`; no row cap). `prune` weight-history rows are
+ *     the receipts of Step 9c prunes and are never deleted; neither are the
+ *     prune-sweep receipts in `brain_consolidation_events`.
+ *
+ * A dry run (the default) lists what would go. With `apply`, a receipt naming
+ * every embedding id and every history row id is written before anything is
+ * deleted, then rewritten as `complete` with the ids actually deleted.
+ *
+ * @param projectRoot - Project root (locates the store).
+ * @param options - `apply` deletes; `receiptPath` overrides the default.
+ * @returns What was (or would be) removed, and the receipt path.
+ * @example
+ * ```ts
+ * const plan = await compactInvalidatedMemory(root);          // dry run
+ * const done = await compactInvalidatedMemory(root, { apply: true });
+ * ```
+ * @task T13062
+ */
+export async function compactInvalidatedMemory(
+  projectRoot: string,
+  options: CompactInvalidatedMemoryOptions = {},
+): Promise<CompactInvalidatedMemoryResult> {
+  const apply = options.apply === true;
+  const compactedAt = new Date().toISOString();
+  const { COMPACT_MIN_AGE_DAYS, pruneStaleHistory } = await import('./brain-stdp.js');
+  const { getBrainDb, getBrainNativeDb, isBrainVecLoaded } = await import(
+    '../store/memory-sqlite.js'
+  );
+  await getBrainDb(projectRoot);
+  const nativeDb = getBrainNativeDb(projectRoot);
+
+  let embeddingIds: string[] | null = null;
+  if (nativeDb && isBrainVecLoaded(projectRoot)) {
+    const invalidated = [
+      'brain_decisions',
+      'brain_patterns',
+      'brain_learnings',
+      'brain_observations',
+    ]
+      .map(
+        (table) =>
+          `SELECT id FROM ${table} WHERE invalid_at IS NOT NULL AND julianday('now') - julianday(invalid_at) > ${COMPACT_MIN_AGE_DAYS}`,
+      )
+      .join(' UNION ALL ');
+    embeddingIds = nativeDb
+      .prepare(`SELECT id FROM brain_embeddings WHERE id IN (${invalidated}) ORDER BY id`)
+      .all()
+      .flatMap((r) => (typeof r.id === 'string' ? [r.id] : []));
+  }
+
+  const plannedHistory = await pruneStaleHistory(projectRoot, {
+    dryRun: true,
+    listIds: apply,
+    minRetentionDays: COMPACT_MIN_AGE_DAYS,
+  });
+  if (!apply) {
+    return { dryRun: true, compactedAt, embeddingIds, history: plannedHistory, receiptPath: null };
+  }
+
+  const receiptPath = options.receiptPath ?? defaultCompactReceiptPath(projectRoot, compactedAt);
+  const receipt = {
+    status: 'started',
+    compactedAt,
+    embeddingIds,
+    history: plannedHistory,
+  };
+  mkdirSync(dirname(receiptPath), { recursive: true });
+  writeJsonFileAtomic(receiptPath, receipt);
+
+  if (nativeDb && embeddingIds && embeddingIds.length > 0) {
+    const { deleteEmbeddingRowsNative } = await import('../store/memory-accessor.js');
+    deleteEmbeddingRowsNative(nativeDb, embeddingIds);
+  }
+  const history = await pruneStaleHistory(projectRoot, { minRetentionDays: COMPACT_MIN_AGE_DAYS });
+
+  writeJsonFileAtomic(receiptPath, { ...receipt, status: 'complete', history });
+  return { dryRun: false, compactedAt, embeddingIds, history, receiptPath };
 }
 
 // ============================================================================
@@ -387,7 +565,7 @@ export async function runBrainMaintenance(
     skipTierPromotion = false,
     skipEmbeddings = false,
     skipPruneSweep = false,
-    pruneSweepDryRun = false,
+    pruneSweepDryRun = true,
     skipDeriver = false,
     onProgress,
   } = options ?? {};
@@ -408,10 +586,11 @@ export async function runBrainMaintenance(
     skipped: 0,
     errors: 0,
   };
-  const pruneSweepResult: PruneSweepResult = {
-    deleted: 0,
-    wouldDelete: 0,
+  let pruneSweepResult: PruneSweepResult = {
+    invalidated: 0,
+    wouldInvalidate: 0,
     dryRun: pruneSweepDryRun,
+    cap: DEFAULT_PRUNE_SWEEP_MAX_PER_RUN,
     byTable: {},
   };
   const deriverResult: BrainMaintenanceDeriverResult = {
@@ -476,11 +655,7 @@ export async function runBrainMaintenance(
   if (!skipPruneSweep) {
     try {
       onProgress?.('prune-sweep', 0, 1);
-      const raw = await runPruneSweep(projectRoot, { dryRun: pruneSweepDryRun });
-      pruneSweepResult.deleted = raw.deleted;
-      pruneSweepResult.wouldDelete = raw.wouldDelete;
-      pruneSweepResult.dryRun = raw.dryRun;
-      pruneSweepResult.byTable = raw.byTable;
+      pruneSweepResult = await runPruneSweep(projectRoot, { dryRun: pruneSweepDryRun });
       onProgress?.('prune-sweep', 1, 1);
     } catch (err) {
       log.warn({ err }, 'Step 9f prune sweep failed');

@@ -35,7 +35,7 @@ import type { BrainDecisionNode } from './brain-row-types.js';
 import { searchBrain } from './brain-search.js';
 import { searchSimilar } from './brain-similarity.js';
 import { isCurrentDecisionCodeEvidence } from './decision-cross-link.js';
-import { EDGE_TYPES } from './edge-types.js';
+import { EDGE_TYPES, liveEdgeSql } from './edge-types.js';
 import { graphMemoryAuthority } from './eligibility.js';
 
 // ============================================================================
@@ -254,7 +254,7 @@ export async function reasonWhySymbol(
       brainNative.prepare(
         `SELECT from_id, to_id, edge_type, weight, provenance
          FROM brain_page_edges
-         WHERE to_id = ? AND edge_type IN (${placeholders})
+         WHERE to_id = ? AND edge_type IN (${placeholders}) AND ${liveEdgeSql()}
          LIMIT 30`,
       ),
       selected.id,
@@ -351,7 +351,7 @@ export async function reasonWhySymbol(
       const touchedSymbols = typedAll<{ to_id: string }>(
         brainNative.prepare(
           `SELECT to_id FROM brain_page_edges
-           WHERE from_id = ? AND edge_type = ?
+           WHERE from_id = ? AND edge_type = ? AND ${liveEdgeSql()}
            LIMIT 10`,
         ),
         `task:${taskId}`,

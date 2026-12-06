@@ -29,6 +29,7 @@ import {
   linkDecisionToCodeEvidence,
   readDecisionCodeEvidence,
 } from './decision-cross-link.js';
+import { liveEdgeSql } from './edge-types.js';
 
 // ---------------------------------------------------------------------------
 // Public result types
@@ -929,7 +930,7 @@ export async function queryMemoriesForCode(
                e.weight, e.provenance
         FROM brain_page_edges e
         JOIN brain_page_nodes n ON n.id = e.from_id
-        WHERE e.to_id = ?
+        WHERE e.to_id = ? AND ${liveEdgeSql('e')}
           AND e.edge_type = 'code_reference'
         ORDER BY e.weight DESC, n.quality_score DESC
         LIMIT 50
@@ -997,7 +998,7 @@ export async function queryCodeForMemory(
       brainNative.prepare(`
         SELECT to_id, weight, provenance
         FROM brain_page_edges
-        WHERE from_id = ?
+        WHERE from_id = ? AND ${liveEdgeSql()}
           AND edge_type = 'code_reference'
         ORDER BY weight DESC
         LIMIT 50
@@ -1103,7 +1104,7 @@ export async function listCodeLinks(projectRoot: string, limit = 100): Promise<C
                n.node_type, n.label
         FROM brain_page_edges e
         JOIN brain_page_nodes n ON n.id = e.from_id
-        WHERE e.edge_type = 'code_reference'
+        WHERE e.edge_type = 'code_reference' AND ${liveEdgeSql('e')}
         ORDER BY e.weight DESC, e.created_at DESC
         LIMIT ?
       `),

@@ -362,6 +362,20 @@ export interface BrainDreamConfig {
 }
 
 /**
+ * Dream-cycle prune sweep settings (Step 9f · T13062).
+ *
+ * The sweep invalidates noise rows (sets `invalid_at`); it never deletes.
+ */
+export interface BrainSweeperConfig {
+  /**
+   * Most rows the prune sweep invalidates in one run.
+   *
+   * @defaultValue 500
+   */
+  maxPerRun: number;
+}
+
+/**
  * Brain (BRAIN memory system) configuration.
  * Controls automated memory capture, embedding generation, memory bridge
  * refresh behavior, and session summarization.
@@ -407,6 +421,12 @@ export interface BrainConfig {
    * @defaultValue { auto: false }
    */
   dream?: BrainDreamConfig;
+  /**
+   * Dream-cycle prune sweep settings (T13062). See {@link BrainSweeperConfig}.
+   *
+   * @defaultValue { maxPerRun: 500 }
+   */
+  sweeper?: BrainSweeperConfig;
 }
 
 /**
