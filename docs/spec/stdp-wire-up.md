@@ -254,11 +254,14 @@ UPDATE brain_page_edges SET plasticity_class = 'hebbian' WHERE edge_type = 'co_r
 Immutable audit log of every edge weight change. Retention: DELETE sweep in `runConsolidation`
 Step 9d. The design set a rolling 90 days.
 
-> **Current implementation**: Step 9d calls `pruneStaleHistory` (`brain-stdp.ts`), which prunes
-> both `brain_weight_history` and `brain_plasticity_events` to 30 days
+> **Current implementation**: `pruneStaleHistory` (`brain-stdp.ts`) prunes both
+> `brain_weight_history` and `brain_plasticity_events` to 30 days
 > (`MAX_WEIGHT_HISTORY_RETENTION_DAYS`, `MAX_PLASTICITY_EVENTS_RETENTION_DAYS`) and caps each at
 > 50,000 rows (`MAX_*_ROW_CAP`). `CLEO_BRAIN_HISTORY_RETENTION_DAYS` overrides the day count;
-> `0` disables pruning.
+> `0` disables pruning. Since T13062 the dream cycle never deletes (D11255): Step 9d runs it as a
+> dry run that only counts the rows past retention, and only the explicit
+> `cleo brain compact --apply` deletes them, after writing a receipt under
+> `.cleo/backups/brain-compact/`.
 
 Decay events are NOT written here (only ltp/ltd/hebbian/prune/external
 events). Routine daily decay writes only to `brain_page_edges`.
@@ -624,6 +627,11 @@ WHERE plasticity_class IN ('hebbian', 'stdp')
       CAST((julianday('now') - julianday(last_reinforced_at)) AS REAL)) <= 0.05;
 ```
 
+> **Current implementation** (`applyHomeostaticDecay`, T13062): a pruned edge is not deleted. Its
+> weight drops to 0, the `prune` history row keeps the prior weight, and the row stays; an edge at
+> weight 0 is no longer a decay candidate, and a later LTP event may strengthen it again. No dream
+> step issues DELETE on a brain table.
+
 **Static edge protection**: Edges with `plasticity_class = 'static'` (structural types:
 `contains`, `defines`, `imports`, `extends`, `implements`, `documents`, `applies_to`,
 `references`, `code_reference`) MUST NEVER be subject to decay.
@@ -813,8 +821,8 @@ Step 9a MUST precede Step 9b (reward signals must exist before STDP reads them).
 > **Current implementation** (`runConsolidation`, `brain-lifecycle.ts`): the order is 6 → 6b
 > (NEXUS co-access plasticity) → 6c (plasticity decay) → … → 9a `backfillRewardSignals` → 9a.5
 > outcome correlation → 9b `applyStdpPlasticity` (behind the `shouldRunPlasticity` gate) → 9c
-> `applyHomeostaticDecay` → 9d `pruneStaleHistory` (30 days, both history tables; §2.1.4) → 9f
-> hard-sweeper → 9g attention consolidation → 9e consolidation event row (last, so its JSON
+> `applyHomeostaticDecay` → 9d `pruneStaleHistory` as a dry run (counts rows past 30 days; §2.1.4)
+> → 9f prune sweep (sets `invalid_at` with a receipt, never deletes; T13062) → 9g attention consolidation → 9e consolidation event row (last, so its JSON
 > includes 9f) → 10 LLM sleep consolidation. Every step is best-effort.
 
 **Minimum-pair gate**: Before running Step 9b, check if `brain_retrieval_log` has fewer than
