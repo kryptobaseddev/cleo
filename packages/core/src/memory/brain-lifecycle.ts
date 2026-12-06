@@ -24,7 +24,6 @@ import { typedAll } from '../store/typed-query.js';
 import type { BrainConsolidationObservationRow } from './brain-row-types.js';
 import { EDGE_TYPES } from './edge-types.js';
 import { autoRowExclusionClause } from './eligibility.js';
-import { defaultSupersedeReceiptPath, supersedeWithReceipt } from './observation-supersede.js';
 
 /** Result from applying temporal decay. */
 export interface DecayResult {
@@ -335,6 +334,10 @@ export async function consolidateMemories(
 
   // T13061: originals are superseded by their summary (content unchanged,
   // citations moved once) under a rollback receipt, never prefixed [ARCHIVED].
+  // Imported lazily: doctor loads this module, and its startup graph is budgeted (gate 39).
+  const { defaultSupersedeReceiptPath, supersedeWithReceipt } = await import(
+    './observation-supersede.js'
+  );
   const receiptPath = defaultSupersedeReceiptPath(projectRoot, 'consolidate', now);
   const receipt = await supersedeWithReceipt(nativeDb, {
     kind: 'consolidate',
@@ -1568,6 +1571,9 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
   if (links.length === 0) return 0;
 
   const supersededAt = new Date().toISOString().replace('T', ' ').slice(0, 23);
+  const { defaultSupersedeReceiptPath, supersedeWithReceipt } = await import(
+    './observation-supersede.js'
+  );
   const receipt = await supersedeWithReceipt(nativeDb, {
     kind: 'dedup',
     supersededAt,
