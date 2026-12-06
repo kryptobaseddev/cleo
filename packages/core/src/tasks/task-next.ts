@@ -34,8 +34,9 @@ import { depsReady } from './deps-ready.js';
  * Ranks through the shared {@link scoreTask} (via {@link rankReadyTasks}):
  * the lexicographic D11161 key — priority band, then attested severity (an
  * unset severity is unknown; nothing is imputed from `kind`), then a bounded
- * tiebreak (dependency readiness, phase alignment, leverage, age), then
- * `createdAt`, then id. BRAIN patterns are informational factors only.
+ * tiebreak (dependency readiness, phase alignment, leverage, age, and a
+ * staleness penalty past 90 days, T14713), then `createdAt`, then id. Only
+ * ready leaf tasks (task or subtask) are candidates; epics and sagas never are. BRAIN patterns are informational factors only.
  * `explain` returns every factor. The briefing's `nextTasks` uses the same ranking (T12661).
  * Candidates retain the active query population; a separate canonical lookup
  * resolves explicit dependencies, including archived records. Missing/cancelled
@@ -110,7 +111,15 @@ export async function resolveRankingPhase(
 }
 
 /**
- * Rank every READY task — pending, not cancelled, all dependencies satisfied
+ * Task types `cleo next` can suggest (T14713): leaf work only. An epic or saga
+ * is a container finished through its children, never picked up as work.
+ * A record with no type is a task.
+ */
+const LEAF_TASK_TYPES: ReadonlySet<string> = new Set(['task', 'subtask']);
+
+/**
+ * Rank every READY task — a pending leaf (task or subtask, never an epic or
+ * saga, T14713), not cancelled, all dependencies satisfied
  * under the canonical lookup (archived dependencies included) — through the
  * shared {@link scoreTask}. The single ranking behind `cleo next` and the
  * briefing's `nextTasks` (T12661).
@@ -142,6 +151,7 @@ export async function rankReadyTasks(
   const candidates = allTasks.filter(
     (t) =>
       t.status === 'pending' &&
+      LEAF_TASK_TYPES.has(t.type ?? 'task') &&
       !t.cancelledAt &&
       (!opts.scopeTaskIds || opts.scopeTaskIds.has(t.id)) &&
       depsReady(t.depends, dependencyLookup),

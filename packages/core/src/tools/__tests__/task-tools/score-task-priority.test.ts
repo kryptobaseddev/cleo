@@ -114,7 +114,8 @@ describe('scoreTask', () => {
 
 describe('rankTasks — D11161 adversarial checks', () => {
   const nowMs = Date.parse('2026-09-29T00:00:00Z');
-  const old = '2025-01-01T00:00:00Z';
+  // 80 days before nowMs: the full +10 age bonus, short of stale (90 days, T14713).
+  const old = '2026-07-11T00:00:00Z';
 
   it('an unset severity never outranks an attested P1 in the same band, whatever its bonuses', () => {
     const unset: ScoreTaskInput = {

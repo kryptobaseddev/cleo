@@ -11,7 +11,10 @@
  *    severity is `unknown`; nothing is imputed (not even for a bug).
  * 3. **Bounded tiebreak** — computed graph facts: dependencies ready (+10),
  *    phase alignment (+20), leverage (+5 per open dependent, capped at +20),
- *    anti-starvation age (+1 per week after the first, capped at +10).
+ *    anti-starvation age (+1 per week after the first, capped at +10), and
+ *    staleness (T14713): a task created more than {@link STALE_AFTER_DAYS}
+ *    days ago earns no age bonus and takes {@link STALE_PENALTY}, so it ranks
+ *    below every recent task in its band and severity.
  * 4. **createdAt** — older first (parsed and normalised to UTC).
  * 5. **id**.
  *
@@ -68,7 +71,20 @@ export const MAX_LEVERAGE_SCORE = 20;
 /** Tier 3 — cap on the anti-starvation age bonus (+1 per week after the first). */
 export const MAX_AGE_SCORE = 10;
 
-/** Weights that fold the key into one sortable number (tiebreak stays below 1000). */
+/**
+ * Tier 3 — age in days past which a ready task is stale (T14713). A stale task
+ * earns no anti-starvation bonus and takes {@link STALE_PENALTY} instead.
+ */
+export const STALE_AFTER_DAYS = 90;
+
+/**
+ * Tier 3 — tiebreak penalty for a stale task (T14713). Larger than every
+ * bonus combined (+60), so within one band and severity a stale task ranks
+ * below all recent ready work; it never crosses a severity or band.
+ */
+export const STALE_PENALTY = -100;
+
+/** Weights that fold the key into one sortable number (|tiebreak| stays below 1000). */
 const BAND_WEIGHT = 10000;
 const SEVERITY_WEIGHT = 1000;
 
@@ -165,7 +181,13 @@ export function scoreTask(task: ScoreTaskInput, ctx: ScoreTaskContext): ScoreTas
   if (task.createdAt) {
     const nowMs = ctx.nowMs ?? Date.now();
     const ageDays = (nowMs - parseTimestampMs(task.createdAt)) / (1000 * 60 * 60 * 24);
-    if (ageDays > 7) {
+    if (ageDays > STALE_AFTER_DAYS) {
+      bonus(
+        'stale',
+        STALE_PENALTY,
+        `stale: ${Math.floor(ageDays)} days old (over ${STALE_AFTER_DAYS})`,
+      );
+    } else if (ageDays > 7) {
       bonus(
         'age',
         Math.min(MAX_AGE_SCORE, Math.floor(ageDays / 7)),
