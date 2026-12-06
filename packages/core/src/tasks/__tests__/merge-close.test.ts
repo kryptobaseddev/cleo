@@ -667,6 +667,8 @@ function fakeDeps(
     canRerun: true,
     /** The sweep's clock; tests step it past a backoff. */
     now: Date.now(),
+    /** What GitHub shows; undefined = the status this store last posted. */
+    remoteStatus: undefined as { state: string; description: string } | null | undefined,
   };
   const calls = {
     reruns: [] as number[],
@@ -702,6 +704,11 @@ function fakeDeps(
     listLabelledIssues: async () => issues,
     reviewVerdicts: metOnHead([...prs, ...open]),
     listOpenPrs: async () => open,
+    getStatus: async (_root, sha) => {
+      if (world.remoteStatus !== undefined) return world.remoteStatus;
+      const last = calls.statuses.filter((c) => c.sha === sha).at(-1);
+      return last ? { state: last.state, description: last.description } : null;
+    },
     setStatus: async (_root, sha, state, description) => {
       calls.statuses.push({ sha, state, description });
       return true;
@@ -1495,6 +1502,24 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     verdicts = [...verdicts, verdict(id, 33, 'AC2', head, 'met')];
     await sweepMergedClosures(root, { force: true }, sweep);
     expect(calls.statuses.map((c) => c.state)).toEqual(['failure', 'success']);
+  });
+
+  it('re-posts a cached status that another store overwrote on GitHub (T14722)', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(34, `Closes: ${id} AC1`, []), mergedAt: '' };
+    const head = open.headRefOid ?? '';
+    const { deps, calls, world } = fakeDeps([], [], [open]);
+    const sweep = { ...deps, reviewVerdicts: async () => [verdict(id, 34, 'AC1', head, 'met')] };
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses.map((c) => c.state)).toEqual(['success']);
+    // Another store's sweep posted a FAIL over it: the cache key still matches.
+    world.remoteStatus = { state: 'failure', description: `${id} AC1: no verdict on head` };
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses.map((c) => c.state)).toEqual(['success', 'success']);
+    // GitHub shows ours again: nothing to post.
+    world.remoteStatus = undefined;
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses).toHaveLength(2);
   });
 });
 

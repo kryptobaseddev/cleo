@@ -263,6 +263,12 @@ export interface MergeCloseDeps {
   canRerun(): boolean;
   /** Open PRs (one `gh` call), for the pre-merge verdict check; null when `gh` failed. */
   listOpenPrs(root: string): Promise<MergedPrRecord[] | null>;
+  /**
+   * The `cleo/merge-close` status GitHub holds on a head now (T14722), or
+   * null when there is none or it could not be read. Another store's sweep
+   * may have overwritten the status this store last posted.
+   */
+  getStatus(root: string, sha: string): Promise<{ state: string; description: string } | null>;
   /** Set the `cleo/merge-close` commit status on a head; false when it could not. */
   setStatus(
     root: string,
@@ -1303,7 +1309,8 @@ async function taskCriteria(storeRoot: string, taskId: string): Promise<string[]
  * criterion, an independent `met` verdict on the PR's current head, and for
  * Closes: every criterion bound) and set the `cleo/merge-close` status on that
  * head, so a missing, unmet or stale verdict shows before merge. A status is
- * posted only when it changed since the last sweep.
+ * posted when it changed since the last sweep, or when the status GitHub holds
+ * differs from it (another store overwrote it, T14722).
  */
 async function checkOpenPrs(
   storeRoot: string,
@@ -1348,7 +1355,12 @@ async function checkOpenPrs(
     ).slice(0, 140);
     checks.push({ prNumber: pr.number, headSha: pr.headRefOid, state, description });
     const key = `${pr.headRefOid}:${state}:${description}`;
-    if (dryRun || posted[String(pr.number)] === key) continue;
+    if (dryRun) continue;
+    if (posted[String(pr.number)] === key) {
+      // The cache says posted; trust it only while GitHub still shows it (T14722).
+      const remote = await deps.getStatus(root, pr.headRefOid).catch(() => null);
+      if (remote?.state === state && remote.description === description) continue;
+    }
     if (await deps.setStatus(root, pr.headRefOid, state, description))
       posted[String(pr.number)] = key;
   }
@@ -2109,6 +2121,18 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   async reconcile(root) {
     const { reconcileLatestRelease } = await import('../release/reconcile-latest.js');
     return reconcileLatestRelease(root);
+  },
+  async getStatus(root, sha) {
+    // The combined status lists the newest status per context.
+    const out = await gh(['api', `repos/{owner}/{repo}/commits/${sha}/status`], root);
+    if (out === null) return null;
+    const combined = JSON.parse(out) as {
+      statuses?: Array<{ context?: string; state?: string; description?: string | null }>;
+    };
+    const mine = combined.statuses?.find((s) => s.context === MERGE_CLOSE_STATUS_CONTEXT);
+    return mine?.state === undefined
+      ? null
+      : { state: mine.state, description: mine.description ?? '' };
   },
   async setStatus(root, sha, state, description) {
     const args = [
