@@ -84,6 +84,7 @@ vi.mock('../dream-lock.js', () => ({
 vi.mock('../../store/memory-sqlite.js', () => ({
   getBrainDb: vi.fn().mockResolvedValue({}),
   getBrainNativeDb: vi.fn().mockReturnValue(null),
+  openProjectBrainNativeDb: vi.fn().mockResolvedValue({}),
 }));
 
 // ============================================================================

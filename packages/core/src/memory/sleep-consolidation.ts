@@ -298,6 +298,11 @@ export interface SleepConsolidationResult {
   generateInsights: GenerateInsightsResult;
   /** Steps 5-7: Wave 6 dreamer upgrade (T1146 — surprisal + tree + specialists). */
   dreamerUpgrade?: DreamerUpgradeResult;
+  /**
+   * Why steps 5-7 did not finish, e.g. `E_BRAIN_STORE_MISSING: …` (T14748).
+   * Absent when they ran; `dreamerUpgrade` is then set.
+   */
+  dreamerUpgradeError?: string;
 }
 
 // ============================================================================
@@ -1279,6 +1284,8 @@ export async function runSleepConsolidation(
     const dreamerResult = await runDreamerUpgrade(projectRoot);
     result.dreamerUpgrade = dreamerResult;
   } catch (err) {
+    // T14748: keep the reason (e.g. E_BRAIN_STORE_MISSING) on the result.
+    result.dreamerUpgradeError = err instanceof Error ? err.message : String(err);
     console.warn('[sleep-consolidation] Wave 6 dreamer upgrade failed:', err);
   }
 
@@ -1339,15 +1346,13 @@ async function runDreamerUpgrade(projectRoot: string): Promise<DreamerUpgradeRes
       import('./specialists.js'),
     ]);
 
-  const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
+  const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
   // T13066: resolve THIS project's store; the ambient lookup is null (or
   // another project's) when more than one project is open, e.g. the daemon.
-  const nativeDb = getBrainNativeDb(projectRoot);
-
-  if (!nativeDb) {
-    console.warn('[dreamer-upgrade] No database available; skipping all steps.');
-    return result;
-  }
+  // T14748: a missing store throws E_BRAIN_STORE_MISSING naming the project,
+  // which runSleepConsolidation records as `dreamerUpgradeError`, instead of
+  // returning all-zero counts.
+  const nativeDb = await openProjectBrainNativeDb(projectRoot);
 
   // Fetch recent observations (up to 100) with their current-model embeddings
   // (T13740: vectors of another model are not comparable). Registration is free.

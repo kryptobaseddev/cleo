@@ -26,6 +26,11 @@ const { mockGetBrainDb, mockGetBrainNativeDb } = vi.hoisted(() => ({
 vi.mock('../../store/memory-sqlite.js', () => ({
   getBrainDb: mockGetBrainDb,
   getBrainNativeDb: mockGetBrainNativeDb,
+  // T14748: the dream entry points open the store through this helper.
+  openProjectBrainNativeDb: async (root: string) => {
+    await mockGetBrainDb(root);
+    return mockGetBrainNativeDb(root);
+  },
 }));
 
 const mockReadSentientState = vi.hoisted(() =>
@@ -236,7 +241,8 @@ describe('getDreamStatus — T1895 liveness probe', () => {
 
     const status = await getDreamStatus(PROJECT_ROOT);
 
-    expect(status.lastError).toContain('brain.db unavailable');
+    // T14748: the store's own failure is reported, not a generic placeholder.
+    expect(status.lastError).toContain('DB not found');
     expect(status.isOverdue).toBe(false);
   });
 });

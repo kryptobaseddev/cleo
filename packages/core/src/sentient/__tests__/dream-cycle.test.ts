@@ -145,6 +145,9 @@ describe('sentient dream cycle (T1680)', () => {
     // vitest.setup pins an absolute CLEO_DIR; point config reads at root.
     savedCleoDir = process.env['CLEO_DIR'];
     process.env['CLEO_DIR'] = join(root, '.cleo');
+    // T14748: safeRunTick refuses a project with no brain store; an empty
+    // file is an empty SQLite store.
+    await writeFile(join(root, '.cleo', 'cleo.db'), '');
     await setAutoDream(root, true);
     _resetDreamCycleAt();
   });

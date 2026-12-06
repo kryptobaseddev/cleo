@@ -31,6 +31,7 @@ import { migrateEvidenceRepoIds } from '@cleocode/core/memory/evidence-graph-lin
 import { getMemoryQualityReport } from '@cleocode/core/memory/quality-feedback';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { defineCommand, showUsage } from 'citty';
+import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
 import { cliError, cliOutput, humanInfo, humanProgress } from '../renderers/index.js';
 
 /** cleo brain maintenance — temporal decay, consolidation, and embedding backfill */
@@ -124,15 +125,17 @@ const maintenanceCommand = defineCommand({
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      // T14748: keep a CleoError's code, name and fix (e.g. E_BRAIN_STORE_MISSING).
+      const typed = asCleoErrorLike(err);
       cliError(
         `Brain maintenance failed: ${message}`,
-        'E_INTERNAL',
-        { name: 'E_INTERNAL' },
+        typed ? typed.code : 'E_INTERNAL',
+        typed ? { name: cleoErrorCodeName(typed), fix: typed.fix } : { name: 'E_INTERNAL' },
         {
           operation: 'brain.maintenance',
         },
       );
-      process.exit(1);
+      process.exit(typed ? typed.code : 1);
     }
   },
 });

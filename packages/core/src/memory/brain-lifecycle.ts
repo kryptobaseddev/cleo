@@ -1042,6 +1042,8 @@ export interface RunConsolidationResult {
  * @returns Aggregated counts from each consolidation step
  * @throws {SleepMergeAbortedError} When a sleep merge rollback failed inside a
  *   caller transaction: the caller must roll that transaction back (T14653).
+ * @throws {CleoError} `E_BRAIN_STORE_MISSING` before any step runs when the
+ *   project has no brain store (T14748).
  */
 export async function runConsolidation(
   projectRoot: string,
@@ -1049,6 +1051,11 @@ export async function runConsolidation(
   trigger: 'session_end' | 'maintenance' | 'scheduled' | 'manual' = 'session_end',
   options: RunConsolidationOptions = {},
 ): Promise<RunConsolidationResult> {
+  // T14748: fail before any step runs when the project has no store; the
+  // first step would otherwise create an empty one and every step report 0.
+  const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
+  await assertProjectBrainStore(projectRoot);
+
   const consolidationStartMs = Date.now();
 
   const result: RunConsolidationResult = {

@@ -13,11 +13,14 @@
  *   MT-6: two stores in one pass decay the global NEXUS weights once
  *   MT-7: a dream lock held by another process makes maintain and every dream entry skip (T14747)
  *   MT-8: a lease that lapsed after the work committed is reclaimed, not reported failed
+ *   MT-9: a registered project with no store fails E_BRAIN_STORE_MISSING, gets no
+ *         store, and the pass moves on to the next project (T14748)
  *
  * @task T14749
  */
 
 import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -79,12 +82,17 @@ const roots: string[] = [];
 let savedCleoDir: string | undefined;
 let savedCleoRoot: string | undefined;
 
-/** A temp project root with a `.cleo` directory. */
-async function makeProject(label: string) {
+/**
+ * A temp project root with a `.cleo` directory and, unless `noStore` is
+ * set, a store (an empty file is an empty SQLite store): maintain refuses a
+ * project without one (T14748).
+ */
+async function makeProject(label: string, options?: { noStore?: boolean }) {
   const path = await mkdtemp(join(tmpdir(), `cleo-maintain-${label}-`));
   roots.push(path);
   await mkdir(join(path, '.cleo'), { recursive: true });
   await writeFile(join(path, '.cleo', 'config.json'), '{}');
+  if (options?.noStore !== true) await writeFile(join(path, '.cleo', 'cleo.db'), '');
   return { projectId: `project-${label}`, name: label, path };
 }
 
@@ -400,5 +408,24 @@ describe('cleo maintain core (T14749)', () => {
     expect(report).toMatchObject({ status: 'succeeded' });
     expect(report.message).toBeUndefined();
     expect((await attempts(target)).map((j) => j.status)).toEqual(['complete']);
+  });
+
+  it('MT-9: a project with no store fails by name, gets none, and the pass moves on', async () => {
+    const missing = await makeProject('nostore', { noStore: true });
+    const healthy = await makeProject('healthy');
+    lifecycle.standIn = () => Promise.resolve();
+    const { runMaintain } = await import('../maintain.js');
+
+    const result = await runMaintain({ targets: [missing, healthy] });
+
+    const byPath = new Map(result.projects.map((p) => [p.path, p]));
+    expect(byPath.get(missing.path)).toMatchObject({
+      status: 'failed',
+      code: 'E_BRAIN_STORE_MISSING',
+      message: expect.stringContaining(missing.path),
+    });
+    expect(byPath.get(healthy.path)).toMatchObject({ status: 'succeeded' });
+    expect(result.summary).toMatchObject({ total: 2, succeeded: 1, failed: 1 });
+    expect(existsSync(join(missing.path, '.cleo', 'cleo.db'))).toBe(false);
   });
 });
