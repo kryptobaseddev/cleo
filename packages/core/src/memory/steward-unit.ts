@@ -26,9 +26,10 @@
  * consolidation.
  *
  * Safe by structure, not by environment sniffing ({@link installRefusal}): the
- * unit is installed or re-pinned only when the running CLI is a global
- * install (under a `node_modules` directory, outside any git checkout and the
- * CLEO worktrees dir) and `HOME` is the user's real home. A test that spawns
+ * unit is installed or re-pinned only when the running CLI's package sits
+ * under a known global package root (npm, pnpm, the node prefix, Volta),
+ * outside the CLEO worktrees dir and any CLEO source checkout, and `HOME` is
+ * the user's real home. A test that spawns
  * a worktree build, or a sandbox `HOME`, never reaches launchctl or systemctl.
  *
  * @task T14750
@@ -47,7 +48,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { getCleoHome, getCleoStateDir } from '@cleocode/paths';
 
 /** launchd label of the steward agent. */
@@ -85,7 +86,8 @@ function skipReason(env: NodeJS.ProcessEnv): string | null {
  * - `unchanged`: the unit on disk already pins these paths and is loaded.
  * - `opted-out`: the owner uninstalled the unit; init and upgrade leave it off.
  * - `skipped`: not a global install, a sandbox `HOME`, a CI job, a test run or
- *   {@link STEWARD_UNIT_DISABLE_ENV}; nothing written or recorded.
+ *   {@link STEWARD_UNIT_DISABLE_ENV}; no unit touched, the refusal recorded
+ *   ({@link readStewardUnitRefusal}).
  * - `unsupported`: no unit can be installed on this platform (Windows: manual steps).
  * - `failed`: the unit file was written (or not) but could not be loaded.
  * - `uninstalled`: the unit was removed.
@@ -147,6 +149,8 @@ export interface StewardUnitEnv {
   homeDir: string;
   /** The user's home from the password database, independent of `HOME`. */
   realHomeDir: string;
+  /** Global package roots (`npm root -g`, `pnpm root -g`, the node prefix, Volta); a CLI must sit under one. */
+  globalRoots: () => string[];
   /** CLEO worktrees dir; a CLI inside it is never pinned. */
   worktreesDir: string;
   /** Directory of LaunchAgents (macOS). */
@@ -187,15 +191,70 @@ function isInside(child: string, parent: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
-/** The nearest ancestor directory of `file` holding a `.git` entry, or null. */
-function gitAncestor(file: string): string | null {
-  let dir = dirname(resolve(file));
+/** The package dir of a CLI entry: `<pkg>/bin/cleo.js` gives `<pkg>`. */
+function cliPackageDir(cliPath: string): string {
+  const dir = dirname(resolve(cliPath));
+  return basename(dir) === 'bin' ? dirname(dir) : dir;
+}
+
+/**
+ * The CLEO source checkout (a workspace whose `packages/cleo/package.json`
+ * exists) that contains `dir`, or null. A `.git` alone proves nothing: the
+ * Homebrew prefix `/opt/homebrew` and a dotfiles `~` are git repositories.
+ */
+function cleoCheckoutAncestor(dir: string): string | null {
+  let cur = dirname(resolve(dir));
   for (;;) {
-    if (existsSync(join(dir, '.git'))) return dir;
-    const up = dirname(dir);
-    if (up === dir) return null;
-    dir = up;
+    if (existsSync(join(cur, 'packages', 'cleo', 'package.json'))) return cur;
+    const up = dirname(cur);
+    if (up === cur) return null;
+    cur = up;
   }
+}
+
+/** Real path of `p`, or `p` itself when it does not resolve. */
+function realOrSelf(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+/**
+ * The global package roots a CLEO global install can live under: `npm root -g`,
+ * `pnpm root -g` (its `.pnpm` virtual store sits inside), the running node's
+ * own prefix (`<prefix>/lib/node_modules`: Homebrew, nvm, mise, fnm) and the
+ * Volta package image dir.
+ *
+ * @param nodePath - Absolute node binary.
+ * @param run - Runs `npm` and `pnpm`; a failure just drops that root.
+ * @param env - Environment read for `VOLTA_HOME`.
+ * @param home - User home, for the default Volta dir.
+ * @returns Absolute, real paths of the roots that exist.
+ */
+export function defaultGlobalRoots(
+  nodePath: string,
+  run: (bin: string, args: string[]) => StewardRunResult,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): string[] {
+  const roots: string[] = [];
+  for (const bin of ['npm', 'pnpm']) {
+    const out = run(bin, ['root', '-g']);
+    const line = out.ok ? (out.output.split('\n').pop() ?? '').trim() : '';
+    if (isAbsolute(line)) roots.push(line);
+  }
+  const prefix = dirname(dirname(nodePath));
+  roots.push(
+    process.platform === 'win32'
+      ? join(dirname(nodePath), 'node_modules')
+      : join(prefix, 'lib', 'node_modules'),
+  );
+  const volta =
+    env.VOLTA_HOME && isAbsolute(env.VOLTA_HOME) ? env.VOLTA_HOME : join(home, '.volta');
+  roots.push(join(volta, 'tools', 'image', 'packages'));
+  return roots.filter((r) => existsSync(r)).map(realOrSelf);
 }
 
 /**
@@ -212,28 +271,42 @@ export function homeRefusal(env: Pick<StewardUnitEnv, 'homeDir' | 'realHomeDir'>
 }
 
 /**
+ * Why the running CLI is not a real global install, or null when it is: its
+ * package dir must sit under one of the global roots
+ * ({@link defaultGlobalRoots}) and outside the CLEO worktrees dir and any
+ * CLEO source checkout. A `.git` above the install is ignored.
+ *
+ * @param env - The environment to check.
+ * @returns The refusal reason, or null.
+ */
+export function cliRefusal(
+  env: Pick<StewardUnitEnv, 'cliPath' | 'worktreesDir' | 'globalRoots'>,
+): string | null {
+  const pkg = cliPackageDir(env.cliPath);
+  if (isInside(pkg, env.worktreesDir)) return `the CLI (${env.cliPath}) runs from a CLEO worktree`;
+  const checkout = cleoCheckoutAncestor(pkg);
+  if (checkout !== null) {
+    return `the CLI (${env.cliPath}) runs from the CLEO source checkout ${checkout}`;
+  }
+  const roots = env.globalRoots();
+  if (!roots.some((root) => isInside(pkg, root))) {
+    return `the CLI (${env.cliPath}) is not under a global package root (${roots.join(', ') || 'none found'})`;
+  }
+  return null;
+}
+
+/**
  * Why this machine environment must not install or re-pin the unit, or null
- * when it may: the CLI must be a global install (under a `node_modules`
- * directory, outside every git checkout and the CLEO worktrees dir) and
- * `HOME` must be the user's real home, not a sandbox or temp dir.
+ * when it may: the CLI must be a real global install ({@link cliRefusal}) and
+ * `HOME` the user's real home ({@link homeRefusal}).
  *
  * @param env - The environment to check.
  * @returns The refusal reason, or null.
  */
 export function installRefusal(
-  env: Pick<StewardUnitEnv, 'cliPath' | 'homeDir' | 'realHomeDir' | 'worktreesDir'>,
+  env: Pick<StewardUnitEnv, 'cliPath' | 'homeDir' | 'realHomeDir' | 'worktreesDir' | 'globalRoots'>,
 ): string | null {
-  const home = homeRefusal(env);
-  if (home !== null) return home;
-  if (isInside(env.cliPath, env.worktreesDir)) {
-    return `the CLI (${env.cliPath}) runs from a CLEO worktree`;
-  }
-  const checkout = gitAncestor(env.cliPath);
-  if (checkout !== null) return `the CLI (${env.cliPath}) runs from the git checkout ${checkout}`;
-  if (!env.cliPath.split(sep).includes('node_modules')) {
-    return `the CLI (${env.cliPath}) is not a global install (no node_modules in its path)`;
-  }
-  return null;
+  return cliRefusal(env) ?? homeRefusal(env);
 }
 
 /**
@@ -287,6 +360,7 @@ export function defaultStewardUnitEnv(scriptPath = process.argv[1] ?? ''): Stewa
     homeDir: home,
     realHomeDir: realHome,
     worktreesDir: join(getCleoHome(), 'worktrees'),
+    globalRoots: () => defaultGlobalRoots(process.execPath, runBin, process.env, realHome),
     // launchd only loads user agents from ~/Library/LaunchAgents (T12602).
     launchAgentsDir: join(home, 'Library', 'LaunchAgents'),
     systemdUserDir: join(configHome, 'systemd', 'user'),
@@ -440,6 +514,61 @@ function record(env: StewardUnitEnv, result: StewardUnitResult): StewardUnitResu
   mkdirSync(env.stateDir, { recursive: true });
   const rec: StewardUnitRecord = { ...result, recordedAt: new Date().toISOString() };
   writeFileSync(recordPath(env.stateDir), `${JSON.stringify(rec, null, 2)}\n`, 'utf8');
+  rmSync(refusalPath(env.stateDir), { force: true });
+  return result;
+}
+
+/** The last refused install, kept apart so it never hides the unit's own record. */
+export interface StewardUnitRefusal {
+  /** Why the install was refused. */
+  reason: string;
+  /** The running CLI was a real global install (refused for HOME or an off switch). */
+  realInstall: boolean;
+  /** The CLI that was refused. */
+  cliPath: string;
+  /** ISO time of the refusal. */
+  recordedAt: string;
+}
+
+/** Path of the refusal record. */
+function refusalPath(stateDir: string): string {
+  return join(stateDir, 'refusal.json');
+}
+
+/**
+ * Read the last refused install on this machine.
+ *
+ * @param stateDir - Steward state dir (default: the machine's).
+ * @returns The refusal, or null when none is recorded.
+ */
+export function readStewardUnitRefusal(
+  stateDir = join(getCleoStateDir(), 'steward'),
+): StewardUnitRefusal | null {
+  try {
+    return JSON.parse(readFileSync(refusalPath(stateDir), 'utf8')) as StewardUnitRefusal;
+  } catch {
+    return null;
+  }
+}
+
+/** Record a refused install with its reason; returns the skipped result. Never throws. */
+function recordRefusal(
+  env: StewardUnitEnv,
+  result: StewardUnitResult,
+  realInstall: boolean,
+): StewardUnitResult {
+  try {
+    mkdirSync(env.stateDir, { recursive: true });
+    const refusal: StewardUnitRefusal = {
+      reason: result.reason ?? 'unknown',
+      realInstall,
+      cliPath: env.cliPath,
+      recordedAt: new Date().toISOString(),
+    };
+    writeFileSync(refusalPath(env.stateDir), `${JSON.stringify(refusal, null, 2)}\n`, 'utf8');
+  } catch {
+    // The skip is still returned to the caller.
+  }
   return result;
 }
 
@@ -534,8 +663,11 @@ export function ensureStewardUnit(
     nodePath: env.nodePath,
     cliPath: env.cliPath,
   };
-  const skip = skipReason(env.env) ?? installRefusal(env);
-  if (skip !== null) return { ...base, status: 'skipped', reason: skip };
+  const notInstall = cliRefusal(env);
+  const skip = notInstall ?? skipReason(env.env) ?? homeRefusal(env);
+  if (skip !== null) {
+    return recordRefusal(env, { ...base, status: 'skipped', reason: skip }, notInstall === null);
+  }
   try {
     const previous = readStewardUnitRecord(env.stateDir);
     if (!options.force && previous?.status === 'uninstalled') {
@@ -645,7 +777,12 @@ export function capStewardLog(
  */
 export function stewardUnitBriefingLine(stateDir?: string): string | null {
   const rec = readStewardUnitRecord(stateDir);
-  if (rec === null) return null;
+  if (rec === null || rec.status === 'skipped') {
+    // A dev checkout's refusal stays quiet; a real install that was refused is reported.
+    const refusal = readStewardUnitRefusal(stateDir);
+    if (refusal === null || !refusal.realInstall) return null;
+    return `W_STEWARD_UNIT not-installed: ${refusal.reason}; fix: run \`cleo upgrade\` with the installed cleo and your own HOME`;
+  }
   if (rec.status === 'installed' || rec.status === 'repinned' || rec.status === 'unchanged') {
     const gone = [rec.nodePath, rec.cliPath].filter((p) => !existsSync(p));
     if (gone.length === 0) return null;

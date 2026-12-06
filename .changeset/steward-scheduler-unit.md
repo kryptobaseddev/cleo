@@ -19,10 +19,13 @@ Scheduler steps in the result and in `docs/guide/install.md`.
 - `cleo maintain --uninstall-unit` removes the unit and records the opt-out,
   which later inits and upgrades respect; `cleo maintain --install-unit`
   reinstalls it.
-- Only a global install (a CLI under `node_modules`, outside any git checkout
-  and the CLEO worktrees dir) running with the real `HOME` installs or re-pins
-  the unit; a worktree build or sandbox `HOME` reports `skipped`. CI jobs and
-  `CLEO_STEWARD_UNIT_DISABLE=1` skip it too.
+- Only a global install (the CLI package under `npm root -g`, `pnpm root -g`,
+  the node prefix as with Homebrew, nvm or mise, or Volta, and outside the
+  CLEO worktrees dir and any CLEO source checkout) running with the real
+  `HOME` installs or re-pins the unit; a worktree build or sandbox `HOME`
+  reports `skipped`. CI jobs and `CLEO_STEWARD_UNIT_DISABLE=1` skip it too.
+  Refusals are recorded; a refused real install shows as
+  `W_STEWARD_UNIT not-installed` in the briefing.
 - `W_STEWARD_UNIT stale-path` in the briefing names a pinned node or CLI that
   no longer exists; `maintain.log` rotates past 5 MB.
 - No CLI lifecycle event runs consolidation.

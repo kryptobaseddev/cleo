@@ -6,15 +6,26 @@
  * @task T14750
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   capStewardLog,
+  cliRefusal,
+  defaultGlobalRoots,
   ensureStewardUnit,
   installRefusal,
   readStewardUnitRecord,
+  readStewardUnitRefusal,
   renderStewardLaunchdPlist,
   renderStewardSystemdService,
   renderStewardSystemdTimer,
@@ -63,6 +74,7 @@ function makeEnv(platform: NodeJS.Platform, over: Partial<StewardUnitEnv> = {}):
     homeDir: '/home/me',
     realHomeDir: '/home/me',
     worktreesDir: join(root, 'cleo-home', 'worktrees'),
+    globalRoots: () => [join(root, 'prefix', 'lib', 'node_modules')],
     launchAgentsDir: join(root, 'LaunchAgents'),
     systemdUserDir: join(root, 'systemd', 'user'),
     stateDir: join(root, 'state'),
@@ -181,13 +193,16 @@ describe('Windows and skips', () => {
     expect(stewardUnitBriefingLine(env.stateDir)).toContain('schtasks');
   });
 
-  it('skips a test run or CI job without writing anything', () => {
+  it('skips a test run, CI job or the off switch, recording the refusal of a real install', () => {
     for (const vars of [{ VITEST: 'true' }, { CI: 'true' }, { CLEO_STEWARD_UNIT_DISABLE: '1' }]) {
       const env = makeEnv('darwin', { env: vars });
       expect(ensureStewardUnit({ env }).status).toBe('skipped');
+      expect(readStewardUnitRefusal(env.stateDir)?.realInstall).toBe(true);
     }
     expect(existsSync(join(root, 'LaunchAgents'))).toBe(false);
-    expect(existsSync(join(root, 'state'))).toBe(false);
+    expect(calls).toEqual([]);
+    const line = stewardUnitBriefingLine(join(root, 'state'));
+    expect(line).toMatch(/^W_STEWARD_UNIT not-installed: CLEO_STEWARD_UNIT_DISABLE=1/);
   });
 });
 
@@ -228,14 +243,93 @@ describe('resolveCliEntry', () => {
 });
 
 describe('structural guard', () => {
-  it('never runs launchctl or systemctl for a CLI inside a git checkout, a worktree or outside node_modules', () => {
-    const checkout = join(root, 'repo');
-    mkdirSync(join(checkout, '.git'), { recursive: true });
+  /** A global install of the CLI under `prefix`, with that prefix's node_modules as a root. */
+  function globalLayout(...prefix: string[]): Partial<StewardUnitEnv> {
+    const modules = join(root, ...prefix);
+    const cliPath = touch(...prefix, '@cleocode', 'cleo', 'bin', 'cleo.js');
+    return { cliPath, globalRoots: () => [modules] };
+  }
+
+  it('accepts Homebrew (with /opt/homebrew/.git), npm, pnpm and mise global installs', () => {
+    mkdirSync(join(root, 'opt', 'homebrew', '.git'), { recursive: true });
+    mkdirSync(join(root, '.git'), { recursive: true });
+    const layouts = [
+      globalLayout('opt', 'homebrew', 'lib', 'node_modules'),
+      globalLayout('npm-global', 'lib', 'node_modules'),
+    ];
+    // pnpm: the real path sits in the .pnpm virtual store inside `pnpm root -g`.
+    const pnpmRoot = join(root, 'pnpm', 'global', '5', 'node_modules');
+    layouts.push({
+      cliPath: touch(
+        'pnpm',
+        'global',
+        '5',
+        'node_modules',
+        '.pnpm',
+        '@cleocode+cleo@1.0.0',
+        'node_modules',
+        '@cleocode',
+        'cleo',
+        'bin',
+        'cleo.js',
+      ),
+      globalRoots: () => [pnpmRoot],
+    });
+    // mise: the root comes from the running node's own prefix.
+    const miseNode = touch('mise', 'installs', 'node', '24.16.0', 'bin', 'node');
+    layouts.push({
+      nodePath: miseNode,
+      cliPath: touch(
+        'mise',
+        'installs',
+        'node',
+        '24.16.0',
+        'lib',
+        'node_modules',
+        '@cleocode',
+        'cleo',
+        'bin',
+        'cleo.js',
+      ),
+      globalRoots: () =>
+        defaultGlobalRoots(miseNode, () => ({ ok: false, output: '' }), {}, '/home/me'),
+    });
+    for (const over of layouts) {
+      const env = makeEnv('darwin', over);
+      expect(cliRefusal(env)).toBeNull();
+      expect(installRefusal(env)).toBeNull();
+    }
+    expect(ensureStewardUnit({ env: makeEnv('darwin', layouts[0]) }).status).toBe('installed');
+  });
+
+  it('takes npm and pnpm roots from `npm root -g` and `pnpm root -g`', () => {
+    const npmRoot = join(root, 'npm-root');
+    mkdirSync(npmRoot, { recursive: true });
+    const roots = defaultGlobalRoots(
+      join(root, 'n', 'bin', 'node'),
+      (bin) => ({ ok: bin === 'npm', output: npmRoot }),
+      {},
+      '/home/me',
+    );
+    expect(roots).toContain(realpathSync(npmRoot));
+  });
+
+  it('never runs launchctl or systemctl for a worktree or checkout dist or a workspace node_modules', () => {
+    const repo = join(root, 'repo');
+    touch('repo', 'package.json');
+    touch('repo', 'packages', 'cleo', 'package.json');
     const cases: Partial<StewardUnitEnv>[] = [
-      { cliPath: touch('repo', 'node_modules', '@cleocode', 'cleo', 'bin', 'cleo.js') },
       { cliPath: touch('repo', 'packages', 'cleo', 'bin', 'cleo.js') },
-      { cliPath: touch('cleo-home', 'worktrees', 'abc', 'T1', 'node_modules', 'cleo.js') },
-      { cliPath: touch('dev', 'packages', 'cleo', 'bin', 'cleo.js') },
+      // pnpm workspace link (node_modules/.bin/cleo -> packages/cleo), even with the
+      // workspace node_modules listed as a root.
+      {
+        cliPath: touch('repo', 'node_modules', '@cleocode', 'cleo', 'bin', 'cleo.js'),
+        globalRoots: () => [join(repo, 'node_modules')],
+      },
+      {
+        cliPath: touch('cleo-home', 'worktrees', 'abc', 'T1', 'packages', 'cleo', 'bin', 'cleo.js'),
+      },
+      { cliPath: touch('dev', 'cleo', 'bin', 'cleo.js') },
     ];
     for (const platform of ['darwin', 'linux'] as const) {
       for (const over of cases) {
@@ -249,15 +343,30 @@ describe('structural guard', () => {
     expect(existsSync(join(root, 'LaunchAgents'))).toBe(false);
     expect(existsSync(join(root, 'systemd'))).toBe(false);
     expect(readStewardUnitRecord(join(root, 'state'))).toBeNull();
+    // A dev checkout's refusal is recorded but stays quiet in the briefing.
+    expect(readStewardUnitRefusal(join(root, 'state'))?.realInstall).toBe(false);
+    expect(stewardUnitBriefingLine(join(root, 'state'))).toBeNull();
   });
 
-  it('never installs or uninstalls with a sandbox HOME', () => {
+  it('never installs or uninstalls with a sandbox HOME, and reports the refused real install', () => {
     for (const over of [{ homeDir: join(root, 'home') }, { homeDir: '/home/other' }]) {
       const env = makeEnv('darwin', over);
       expect(ensureStewardUnit({ env }).status).toBe('skipped');
       expect(uninstallStewardUnit(env).status).toBe('skipped');
     }
     expect(calls).toEqual([]);
+    expect(stewardUnitBriefingLine(join(root, 'state'))).toMatch(
+      /^W_STEWARD_UNIT not-installed: HOME/,
+    );
+  });
+
+  it('a later successful install clears the refusal', () => {
+    const env = makeEnv('linux');
+    ensureStewardUnit({ env: makeEnv('linux', { env: { CI: 'true' } }) });
+    expect(readStewardUnitRefusal(env.stateDir)).not.toBeNull();
+    expect(ensureStewardUnit({ env }).status).toBe('installed');
+    expect(readStewardUnitRefusal(env.stateDir)).toBeNull();
+    expect(stewardUnitBriefingLine(env.stateDir)).toBeNull();
   });
 });
 
