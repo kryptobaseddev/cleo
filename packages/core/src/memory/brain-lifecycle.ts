@@ -1743,13 +1743,13 @@ export async function recomputeQualityScores(
       nativeDb.prepare(`
         SELECT id, title, narrative, source_confidence, memory_tier, citation_count,
                created_at, verified, quality_score
-        FROM brain_observations
+        FROM main.brain_observations
         WHERE citation_count > 0
           AND invalid_at IS NULL
       `),
     );
     const write = nativeDb.prepare(
-      'UPDATE brain_observations SET quality_score = ?, updated_at = ? WHERE id = ?',
+      'UPDATE main.brain_observations SET quality_score = ?, updated_at = ? WHERE id = ?',
     );
     for (const row of rows) {
       const derived = computeRecomputedQuality(
@@ -1779,13 +1779,13 @@ export async function recomputeQualityScores(
       nativeDb.prepare(`
         SELECT id, insight, confidence, actionable, application, source_confidence, memory_tier,
                citation_count, created_at, verified, quality_score
-        FROM brain_learnings
+        FROM main.brain_learnings
         WHERE citation_count > 0
           AND invalid_at IS NULL
       `),
     );
     const write = nativeDb.prepare(
-      'UPDATE brain_learnings SET quality_score = ?, updated_at = ? WHERE id = ?',
+      'UPDATE main.brain_learnings SET quality_score = ?, updated_at = ? WHERE id = ?',
     );
     for (const row of rows) {
       const derived = computeRecomputedQuality(
