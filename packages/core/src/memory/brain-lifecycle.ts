@@ -17,13 +17,14 @@
  * @epic T5149
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { getLogger } from '../logger.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { typedAll } from '../store/typed-query.js';
 import type { BrainConsolidationObservationRow } from './brain-row-types.js';
 import { EDGE_TYPES } from './edge-types.js';
 import { autoRowExclusionClause } from './eligibility.js';
+import { defaultSupersedeReceiptPath, supersedeWithReceipt } from './observation-supersede.js';
 
 /** Result from applying temporal decay. */
 export interface DecayResult {
@@ -94,7 +95,10 @@ export async function applyTemporalDecay(
 export interface ConsolidationResult {
   grouped: number;
   merged: number;
+  /** Originals superseded by a summary (T13061: content unchanged). */
   archived: number;
+  /** Rollback receipt of the run, when it superseded anything (T13061). */
+  receiptPath?: string;
 }
 
 /** Stop words excluded from keyword extraction. */
@@ -231,8 +235,10 @@ function keywordOverlap(a: Set<string>, b: Set<string>): number {
  *
  * Groups observations older than `olderThanDays` by FTS5 keyword overlap.
  * For groups with at least `minClusterSize` entries, creates one summary
- * observation and marks originals as archived (updated_at set, narrative
- * prefixed with [ARCHIVED]).
+ * observation and supersedes the originals by it (T13061): their content is
+ * unchanged, they gain `superseded_by` and `invalid_at`, their citations move
+ * to the summary, and a receipt makes the run reversible
+ * (`cleo memory supersede-rollback`).
  *
  * @param projectRoot - Project root directory for brain.db resolution
  * @param options - Consolidation configuration
@@ -263,7 +269,9 @@ export async function consolidateMemories(
     SELECT id, type, title, narrative, project, created_at
     FROM brain_observations
     WHERE created_at < ?
-      AND narrative NOT LIKE '[ARCHIVED]%'
+      AND superseded_by IS NULL
+      AND invalid_at IS NULL
+      AND COALESCE(narrative, '') NOT LIKE '[ARCHIVED]%'
     ORDER BY created_at DESC
   `);
   const oldObservations = typedAll<BrainConsolidationObservationRow>(stmt, cutoffDate);
@@ -305,53 +313,58 @@ export async function consolidateMemories(
     }
   }
 
-  let grouped = 0;
-  let merged = 0;
-  let archived = 0;
   const accessor = await getBrainAccessor(projectRoot);
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-  for (const cluster of clusters) {
-    grouped += cluster.length;
-
-    // Create summary observation from cluster
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 23);
+  const summaries = clusters.map((cluster) => {
+    // Summary of concatenated titles (unchanged); the originals keep their content.
     const titles = cluster.map((c) => c.title).join('; ');
-    const summaryTitle = `Consolidated: ${cluster[0]!.type} observations (${cluster.length} entries)`;
-    const summaryNarrative = `Merged from ${cluster.length} observations: ${titles.slice(0, 500)}`;
-    const contentHash = createHash('sha256')
-      .update(summaryTitle + summaryNarrative)
-      .digest('hex')
-      .slice(0, 16);
-    const id = `O-${Date.now().toString(36)}`;
+    const title = `Consolidated: ${cluster[0]!.type} observations (${cluster.length} entries)`;
+    const narrative = `Merged from ${cluster.length} observations: ${titles.slice(0, 500)}`;
+    return {
+      id: `O-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
+      cluster,
+      title,
+      narrative,
+      contentHash: createHash('sha256')
+        .update(title + narrative)
+        .digest('hex')
+        .slice(0, 16),
+    };
+  });
+  if (summaries.length === 0) return { grouped: 0, merged: 0, archived: 0 };
 
-    await accessor.addObservation({
-      id,
-      type: cluster[0]!
-        .type as typeof import('../store/schema/memory-schema.js').BRAIN_OBSERVATION_TYPES[number],
-      title: summaryTitle,
-      narrative: summaryNarrative,
-      contentHash,
-      project: cluster[0]!.project ?? null,
-      sourceType: 'agent',
-      createdAt: now,
-    });
-    merged++;
+  // T13061: originals are superseded by their summary (content unchanged,
+  // citations moved once) under a rollback receipt, never prefixed [ARCHIVED].
+  const receiptPath = defaultSupersedeReceiptPath(projectRoot, 'consolidate', now);
+  const receipt = await supersedeWithReceipt(nativeDb, {
+    kind: 'consolidate',
+    supersededAt: now,
+    links: summaries.flatMap((s) => s.cluster.map((obs) => ({ id: obs.id, survivorId: s.id }))),
+    created: summaries.map((s) => s.id),
+    receiptPath,
+    create: async () => {
+      for (const s of summaries) {
+        await accessor.addObservation({
+          id: s.id,
+          type: s.cluster[0]!
+            .type as typeof import('../store/schema/memory-schema.js').BRAIN_OBSERVATION_TYPES[number],
+          title: s.title,
+          narrative: s.narrative,
+          contentHash: s.contentHash,
+          project: s.cluster[0]!.project ?? null,
+          sourceType: 'agent',
+          createdAt: now,
+        });
+      }
+    },
+  });
 
-    // Archive originals by prefixing narrative
-    for (const obs of cluster) {
-      nativeDb
-        .prepare(`
-        UPDATE brain_observations
-        SET narrative = '[ARCHIVED] ' || COALESCE(narrative, ''),
-            updated_at = ?
-        WHERE id = ?
-      `)
-        .run(now, obs.id);
-      archived++;
-    }
-  }
-
-  return { grouped, merged, archived };
+  return {
+    grouped: summaries.reduce((n, s) => n + s.cluster.length, 0),
+    merged: summaries.length,
+    archived: receipt.applied?.length ?? 0,
+    receiptPath,
+  };
 }
 
 // ============================================================================
@@ -1504,80 +1517,65 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
 // ============================================================================
 
 /**
- * Merge entries with high embedding similarity (> 0.85 cosine similarity).
+ * Supersede exact duplicates (same `content_hash`) by their best copy.
  *
- * For each pair above the threshold: keep the higher-quality entry, transfer
- * citationCount, and soft-evict the clone (set invalidAt). When embeddings
- * are unavailable, falls back to exact content-hash deduplication.
+ * The higher-quality entry survives; each clone keeps its content and gains
+ * `superseded_by` (the survivor) and `invalid_at`, and its citations move to
+ * the survivor once. The run writes a rollback receipt (T13061).
  *
  * @param projectRoot - Project root for brain.db resolution
  * @returns Count of merged/evicted duplicate entries
  */
-async function deduplicateByEmbedding(projectRoot: string): Promise<number> {
+export async function deduplicateByEmbedding(projectRoot: string): Promise<number> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return 0;
 
-  let merged = 0;
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-  // Exact content-hash dedup (always runs — fast, no embedding needed)
-  interface HashDupRow {
+  // Exact content-hash dedup (always runs — fast, no embedding needed).
+  // Within a hash group the best row survives; ties break on id so the
+  // survivor is stable across runs and devices.
+  interface DupRow {
+    id: string;
     content_hash: string;
-    cnt: number;
   }
-  const dupHashes = typedAll<HashDupRow>(
+  const dupes = typedAll<DupRow>(
     nativeDb.prepare(`
-      SELECT content_hash, COUNT(*) as cnt
+      SELECT id, content_hash
       FROM brain_observations
-      WHERE content_hash IS NOT NULL
+      WHERE content_hash IN (
+          SELECT content_hash FROM brain_observations
+          WHERE content_hash IS NOT NULL AND invalid_at IS NULL AND superseded_by IS NULL
+          GROUP BY content_hash HAVING COUNT(*) > 1
+        )
         AND invalid_at IS NULL
-      GROUP BY content_hash
-      HAVING cnt > 1
+        AND superseded_by IS NULL
+      ORDER BY content_hash, quality_score DESC, citation_count DESC, id
     `),
   );
 
-  for (const dup of dupHashes) {
-    interface DupRow {
-      id: string;
-      quality_score: number | null;
-      citation_count: number;
-    }
-    const dupes = typedAll<DupRow>(
-      nativeDb.prepare(`
-        SELECT id, quality_score, citation_count
-        FROM brain_observations
-        WHERE content_hash = ?
-          AND invalid_at IS NULL
-        ORDER BY quality_score DESC, citation_count DESC
-      `),
-      dup.content_hash,
-    );
-
-    if (dupes.length < 2) continue;
-
-    // Keep the best entry, evict the rest and transfer their citations
-    const [keeper, ...clones] = dupes;
-    if (!keeper) continue;
-
-    let totalCitations = keeper.citation_count;
-    for (const clone of clones) {
-      totalCitations += clone.citation_count;
-      nativeDb
-        .prepare(`UPDATE brain_observations SET invalid_at = ?, updated_at = ? WHERE id = ?`)
-        .run(now, now, clone.id);
-      merged++;
-    }
-
-    if (totalCitations !== keeper.citation_count) {
-      nativeDb
-        .prepare(`UPDATE brain_observations SET citation_count = ?, updated_at = ? WHERE id = ?`)
-        .run(totalCitations, now, keeper.id);
+  // T13061: each clone is superseded by its group's survivor (content
+  // unchanged, citations moved once) under a rollback receipt.
+  const links: Array<{ id: string; survivorId: string }> = [];
+  let survivor: DupRow | undefined;
+  for (const row of dupes) {
+    if (survivor?.content_hash === row.content_hash) {
+      links.push({ id: row.id, survivorId: survivor.id });
+    } else {
+      survivor = row;
     }
   }
+  if (links.length === 0) return 0;
 
-  return merged;
+  const supersededAt = new Date().toISOString().replace('T', ' ').slice(0, 23);
+  const receipt = await supersedeWithReceipt(nativeDb, {
+    kind: 'dedup',
+    supersededAt,
+    links,
+    created: [],
+    receiptPath: defaultSupersedeReceiptPath(projectRoot, 'dedup', supersededAt),
+  });
+  return receipt.applied?.length ?? 0;
 }
 
 // ============================================================================

@@ -1393,6 +1393,39 @@ const quarantineAutoRowsCommand = defineCommand({
 });
 
 /**
+ * `cleo memory supersede-rollback <receipt>` — reverse a consolidation dedup or
+ * summary run from its receipt (T13061): superseded observations get their
+ * pre-run state back and the summaries the run created are deleted. See
+ * `packages/core/src/memory/observation-supersede.ts`.
+ */
+const supersedeRollbackCommand = defineCommand({
+  meta: {
+    name: 'supersede-rollback',
+    description:
+      'Reverse a consolidation dedup or summary run from its receipt (.cleo/backups/brain-supersede/*.json): ' +
+      'superseded observations get their pre-run state back and created summaries are deleted. Idempotent.',
+  },
+  args: {
+    receipt: {
+      type: 'positional',
+      description: 'Receipt file the run wrote',
+      required: true,
+    },
+  },
+  async run({ args }) {
+    const output = { command: 'memory-supersede-rollback', operation: 'memory.supersede-rollback' };
+    const s = await import('@cleocode/core/memory/observation-supersede');
+    try {
+      const result = await s.rollbackObservationSupersede(getProjectRoot(), String(args.receipt));
+      cliOutput({ receipt: String(args.receipt), ...result }, output);
+    } catch (err) {
+      const code = err instanceof s.ObservationSupersedeError ? err.code : 'E_SUPERSEDE';
+      cliError(err instanceof Error ? err.message : String(err), 6, { name: code });
+    }
+  },
+});
+
+/**
  * `cleo memory import-lessons` — one-time import of a Claude Code memory
  * directory as BRAIN lessons (T13949 part (c), owner decision D11181).
  *
@@ -2700,6 +2733,7 @@ export const memoryCommand = defineCommand({
     'prune-stubs': pruneStubsCommand,
     lessons: lessonsCommand,
     'quarantine-auto-rows': quarantineAutoRowsCommand,
+    'supersede-rollback': supersedeRollbackCommand,
     'import-lessons': importLessonsCommand,
     'prune-traits': pruneTraitsCommand,
     'set-trait-scope': setTraitScopeCommand,

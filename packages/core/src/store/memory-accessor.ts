@@ -53,6 +53,7 @@ import type {
 } from './schema/memory-schema.js';
 import * as brainSchema from './schema/memory-schema.js';
 import { assertTwinCollapseWritable } from './twin-collapse.js';
+import { typedGet } from './typed-query.js';
 
 /**
  * Upsert computed embeddings into `brain_embeddings` on the given handle,
@@ -101,6 +102,189 @@ export function upsertEmbeddingRowsNative(
     throw err;
   }
   return written;
+}
+
+/** One retired observation and the row that replaces it (T13061). */
+export interface ObservationSupersedeLink {
+  /** The retired observation; its content is never changed. */
+  id: string;
+  /** The survivor (dedup) or summary (consolidation) it now points at. */
+  survivorId: string;
+}
+
+/** The columns a supersede changes on one observation, as they were before it (T13061). */
+export interface ObservationSupersedeImage {
+  /** Observation id. */
+  id: string;
+  /** `superseded_by` before the run. */
+  supersededBy: string | null;
+  /** `invalid_at` before the run. */
+  invalidAt: string | null;
+  /** `citation_count` before the run. */
+  citationCount: number;
+  /** `updated_at` before the run. */
+  updatedAt: string | null;
+}
+
+/** Native row shape of {@link ObservationSupersedeImage}. */
+interface SupersedeImageRow {
+  id: string;
+  superseded_by: string | null;
+  invalid_at: string | null;
+  citation_count: number;
+  updated_at: string | null;
+}
+
+/**
+ * Read the supersede-relevant columns of listed observations (T13061).
+ *
+ * @param nativeDb - The project brain handle.
+ * @param ids - Observation ids; missing ids are left out.
+ * @returns One image per existing row.
+ * @example
+ * ```ts
+ * const before = readObservationSupersedeImages(nativeDb, ['O-1', 'O-2']);
+ * ```
+ */
+export function readObservationSupersedeImages(
+  nativeDb: DatabaseSync,
+  ids: readonly string[],
+): ObservationSupersedeImage[] {
+  const read = nativeDb.prepare(
+    'SELECT id, superseded_by, invalid_at, citation_count, updated_at FROM main.brain_observations WHERE id = ?',
+  );
+  const images: ObservationSupersedeImage[] = [];
+  for (const id of new Set(ids)) {
+    const row = typedGet<SupersedeImageRow>(read, id);
+    if (!row) continue;
+    images.push({
+      id: row.id,
+      supersededBy: row.superseded_by,
+      invalidAt: row.invalid_at,
+      citationCount: row.citation_count,
+      updatedAt: row.updated_at,
+    });
+  }
+  return images;
+}
+
+/** Run `body` inside a savepoint: all of it commits, or none of it. */
+function inSavepoint<T>(nativeDb: DatabaseSync, name: string, body: () => T): T {
+  nativeDb.prepare(`SAVEPOINT ${name}`).run();
+  try {
+    const result = body();
+    nativeDb.prepare(`RELEASE ${name}`).run();
+    return result;
+  } catch (err) {
+    nativeDb.prepare(`ROLLBACK TO ${name}`).run();
+    nativeDb.prepare(`RELEASE ${name}`).run();
+    throw err;
+  }
+}
+
+/**
+ * Supersede observations in one transaction (T13061): each retired row gains
+ * `superseded_by` and `invalid_at`, and its citations move to the survivor.
+ * Content columns are never written.
+ *
+ * A link applies only while both rows are current (no `superseded_by`, no
+ * `invalid_at`), so citations move exactly once: a repeated call is a no-op.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param links - Retired rows and their survivors, applied in order.
+ * @param at - Timestamp written to `invalid_at` and `updated_at`; rollback matches on it.
+ * @returns The links that applied.
+ * @example
+ * ```ts
+ * supersedeObservationsNative(nativeDb, [{ id: 'O-dup', survivorId: 'O-keep' }], at);
+ * ```
+ */
+export function supersedeObservationsNative(
+  nativeDb: DatabaseSync,
+  links: readonly ObservationSupersedeLink[],
+  at: string,
+): ObservationSupersedeLink[] {
+  const current = nativeDb.prepare(
+    'SELECT citation_count FROM main.brain_observations WHERE id = ? AND superseded_by IS NULL AND invalid_at IS NULL',
+  );
+  const write = nativeDb.prepare(
+    'UPDATE main.brain_observations SET superseded_by = ?, invalid_at = ?, citation_count = ?, updated_at = ? WHERE id = ?',
+  );
+  return inSavepoint(nativeDb, 'observation_supersede', () => {
+    const applied: ObservationSupersedeLink[] = [];
+    for (const link of links) {
+      if (link.id === link.survivorId) continue;
+      const retired = typedGet<{ citation_count: number }>(current, link.id);
+      const survivor = typedGet<{ citation_count: number }>(current, link.survivorId);
+      if (!retired || !survivor) continue;
+      write.run(null, null, survivor.citation_count + retired.citation_count, at, link.survivorId);
+      write.run(link.survivorId, at, 0, at, link.id);
+      applied.push(link);
+    }
+    return applied;
+  });
+}
+
+/**
+ * Reverse a supersede run (T13061): restore each retired row's pre-run image,
+ * take its moved citations back from the survivor, and delete the rows the run
+ * created (consolidation summaries). One transaction.
+ *
+ * A retired row is restored only while it still carries the run's pointer and
+ * timestamp, so a repeated rollback changes nothing and a later invalidation
+ * is never undone. A survivor keeps citations it gained after the run.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param links - The links the run applied.
+ * @param before - Pre-run images of the retired rows and survivors.
+ * @param created - Rows the run inserted.
+ * @param at - The run's timestamp.
+ * @returns Rows restored and rows deleted.
+ * @example
+ * ```ts
+ * restoreObservationSupersedesNative(nativeDb, receipt.applied, receipt.before, receipt.created, receipt.supersededAt);
+ * ```
+ */
+export function restoreObservationSupersedesNative(
+  nativeDb: DatabaseSync,
+  links: readonly ObservationSupersedeLink[],
+  before: readonly ObservationSupersedeImage[],
+  created: readonly string[],
+  at: string,
+): { restored: number; deleted: number } {
+  const images = new Map(before.map((image) => [image.id, image]));
+  const read = nativeDb.prepare(
+    'SELECT id, superseded_by, invalid_at, citation_count, updated_at FROM main.brain_observations WHERE id = ?',
+  );
+  const write = nativeDb.prepare(
+    'UPDATE main.brain_observations SET superseded_by = ?, invalid_at = ?, citation_count = ?, updated_at = ? WHERE id = ?',
+  );
+  const remove = nativeDb.prepare('DELETE FROM main.brain_observations WHERE id = ?');
+  return inSavepoint(nativeDb, 'observation_supersede_restore', () => {
+    let restored = 0;
+    for (const link of [...links].reverse()) {
+      const image = images.get(link.id);
+      const row = typedGet<SupersedeImageRow>(read, link.id);
+      if (!image || !row || row.superseded_by !== link.survivorId || row.invalid_at !== at) {
+        continue;
+      }
+      write.run(image.supersededBy, image.invalidAt, image.citationCount, image.updatedAt, link.id);
+      restored++;
+      const survivor = typedGet<SupersedeImageRow>(read, link.survivorId);
+      if (!survivor) continue;
+      const survivorImage = images.get(link.survivorId);
+      write.run(
+        survivor.superseded_by,
+        survivor.invalid_at,
+        Math.max(0, survivor.citation_count - image.citationCount),
+        survivor.updated_at === at && survivorImage ? survivorImage.updatedAt : survivor.updated_at,
+        link.survivorId,
+      );
+    }
+    let deleted = 0;
+    for (const id of created) deleted += Number(remove.run(id).changes);
+    return { restored, deleted };
+  });
 }
 
 export class BrainDataAccessor {

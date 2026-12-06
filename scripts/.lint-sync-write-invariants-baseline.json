@@ -772,7 +772,7 @@
     "packages/core/src/memory/brain-consolidator.ts :: silent:counter": 1,
     "packages/core/src/memory/brain-doctor.ts :: Error": 4,
     "packages/core/src/memory/brain-embedding.ts :: Error": 1,
-    "packages/core/src/memory/brain-lifecycle.ts :: silent:cascade": 5,
+    "packages/core/src/memory/brain-lifecycle.ts :: silent:cascade": 3,
     "packages/core/src/memory/brain-links.ts :: Error": 7,
     "packages/core/src/memory/brain-noise-detector.ts :: silent:cascade": 1,
     "packages/core/src/memory/brain-purge.ts :: Error": 1,
