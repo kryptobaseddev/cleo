@@ -30,6 +30,7 @@ import {
   renderStewardSystemdService,
   renderStewardSystemdTimer,
   resolveCliEntry,
+  runStewardTool,
   STEWARD_INTERVAL_SECONDS,
   type StewardRunResult,
   type StewardUnitEnv,
@@ -195,7 +196,13 @@ describe('Windows and skips', () => {
 
   it('skips a test run, CI job or the off switch, recording the refusal of a real install', () => {
     for (const vars of [{ VITEST: 'true' }, { CI: 'true' }, { CLEO_STEWARD_UNIT_DISABLE: '1' }]) {
-      const env = makeEnv('darwin', { env: vars });
+      // A disabled run never probes the global roots (no npm or pnpm spawn).
+      const env = makeEnv('darwin', {
+        env: vars,
+        globalRoots: () => {
+          throw new Error('globalRoots probed on a disabled run');
+        },
+      });
       expect(ensureStewardUnit({ env }).status).toBe('skipped');
       expect(readStewardUnitRefusal(env.stateDir)?.realInstall).toBe(true);
     }
@@ -393,5 +400,55 @@ describe('capStewardLog', () => {
     expect(capStewardLog(dir, 100)).toBe(true);
     expect(existsSync(join(dir, 'maintain.log'))).toBe(false);
     expect(readFileSync(join(dir, 'maintain.log.1'), 'utf8')).toHaveLength(200);
+  });
+});
+
+describe('tool timeout', () => {
+  it('kills a hanging tool and reports a failed probe', () => {
+    const bin = join(root, 'hang.sh');
+    writeFileSync(bin, '#!/bin/sh\nsleep 30 &\nwait\n', { mode: 0o755 });
+    const started = Date.now();
+    const result = runStewardTool(bin, ['root', '-g'], 300);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(result.ok).toBe(false);
+    expect(result.output).toContain('timed out');
+  });
+
+  it('a timed-out root probe refuses the install instead of blocking it', () => {
+    const bin = join(root, 'npm');
+    writeFileSync(bin, '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+    const roots = defaultGlobalRoots(
+      join(root, 'n', 'bin', 'node'),
+      (b, args) => runStewardTool(b === 'npm' ? bin : b, args, 300),
+      {},
+      '/home/me',
+    );
+    expect(roots).toEqual([]);
+    const env = makeEnv('darwin', { globalRoots: () => roots });
+    expect(ensureStewardUnit({ env }).status).toBe('skipped');
+    expect(calls).toEqual([]);
+  });
+});
+
+describe('review fixes', () => {
+  it('a dev build never uninstalls the real unit or records the opt-out', () => {
+    const env = makeEnv('linux');
+    ensureStewardUnit({ env });
+    touch('repo', 'packages', 'cleo', 'package.json');
+    const dev = makeEnv('linux', { cliPath: touch('repo', 'packages', 'cleo', 'bin', 'cleo.js') });
+    calls = [];
+    expect(uninstallStewardUnit(dev).status).toBe('skipped');
+    expect(calls).toEqual([]);
+    expect(existsSync(join(root, 'systemd', 'user', 'cleo-maintain.timer'))).toBe(true);
+    expect(readStewardUnitRecord(env.stateDir)?.status).toBe('installed');
+  });
+
+  it('a dev-checkout refusal never replaces a real-install refusal', () => {
+    ensureStewardUnit({ env: makeEnv('darwin', { homeDir: '/home/other' }) });
+    touch('repo', 'packages', 'cleo', 'package.json');
+    const dev = makeEnv('darwin', { cliPath: touch('repo', 'packages', 'cleo', 'bin', 'cleo.js') });
+    expect(ensureStewardUnit({ env: dev }).status).toBe('skipped');
+    expect(readStewardUnitRefusal(dev.stateDir)?.realInstall).toBe(true);
+    expect(stewardUnitBriefingLine(dev.stateDir)).toMatch(/^W_STEWARD_UNIT not-installed: HOME/);
   });
 });

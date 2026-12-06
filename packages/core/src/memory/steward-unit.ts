@@ -169,15 +169,44 @@ export interface StewardUnitEnv {
   env: NodeJS.ProcessEnv;
 }
 
-/** Run a binary with an argument list, never through a shell. */
-function runBin(bin: string, args: string[]): StewardRunResult {
+/** Longest an OS tool (`npm`, `pnpm`, `launchctl`, `systemctl`) may run before it is killed. */
+export const STEWARD_TOOL_TIMEOUT_MS = 10_000;
+
+/**
+ * Run a binary with an argument list, never through a shell, killed after
+ * `timeoutMs`. A shim that hangs (a corepack or mise shim downloading a
+ * package manager) fails the probe instead of blocking `cleo init`.
+ *
+ * @param bin - Binary name or path.
+ * @param args - Arguments.
+ * @param timeoutMs - Kill the tool after this long (default {@link STEWARD_TOOL_TIMEOUT_MS}).
+ * @returns `ok: false` on a non-zero exit, a spawn error or a timeout.
+ */
+export function runStewardTool(
+  bin: string,
+  args: string[],
+  timeoutMs = STEWARD_TOOL_TIMEOUT_MS,
+): StewardRunResult {
   try {
-    const out = execFileSync(bin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = execFileSync(bin, args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+    });
     return { ok: true, output: out.trim() };
   } catch (err) {
-    const e = err as { stdout?: string; stderr?: string; message?: string };
+    const e = err as { stdout?: string; stderr?: string; message?: string; code?: string };
+    if (e.code === 'ETIMEDOUT') {
+      return { ok: false, output: `${bin} ${args.join(' ')} timed out after ${timeoutMs} ms` };
+    }
     return { ok: false, output: `${e.stdout ?? ''}${e.stderr ?? ''}`.trim() || (e.message ?? '') };
   }
+}
+
+/** {@link runStewardTool} with the default timeout. */
+function runBin(bin: string, args: string[]): StewardRunResult {
+  return runStewardTool(bin, args);
 }
 
 /** Block the thread for `ms` milliseconds. */
@@ -271,6 +300,25 @@ export function homeRefusal(env: Pick<StewardUnitEnv, 'homeDir' | 'realHomeDir'>
 }
 
 /**
+ * Why the running CLI is a development build (inside the CLEO worktrees dir
+ * or a CLEO source checkout), or null. Spawns nothing.
+ *
+ * @param env - The environment to check.
+ * @returns The refusal reason, or null.
+ */
+export function devCliRefusal(
+  env: Pick<StewardUnitEnv, 'cliPath' | 'worktreesDir'>,
+): string | null {
+  const pkg = cliPackageDir(env.cliPath);
+  if (isInside(pkg, env.worktreesDir)) return `the CLI (${env.cliPath}) runs from a CLEO worktree`;
+  const checkout = cleoCheckoutAncestor(pkg);
+  if (checkout !== null) {
+    return `the CLI (${env.cliPath}) runs from the CLEO source checkout ${checkout}`;
+  }
+  return null;
+}
+
+/**
  * Why the running CLI is not a real global install, or null when it is: its
  * package dir must sit under one of the global roots
  * ({@link defaultGlobalRoots}) and outside the CLEO worktrees dir and any
@@ -282,12 +330,9 @@ export function homeRefusal(env: Pick<StewardUnitEnv, 'homeDir' | 'realHomeDir'>
 export function cliRefusal(
   env: Pick<StewardUnitEnv, 'cliPath' | 'worktreesDir' | 'globalRoots'>,
 ): string | null {
+  const dev = devCliRefusal(env);
+  if (dev !== null) return dev;
   const pkg = cliPackageDir(env.cliPath);
-  if (isInside(pkg, env.worktreesDir)) return `the CLI (${env.cliPath}) runs from a CLEO worktree`;
-  const checkout = cleoCheckoutAncestor(pkg);
-  if (checkout !== null) {
-    return `the CLI (${env.cliPath}) runs from the CLEO source checkout ${checkout}`;
-  }
   const roots = env.globalRoots();
   if (!roots.some((root) => isInside(pkg, root))) {
     return `the CLI (${env.cliPath}) is not under a global package root (${roots.join(', ') || 'none found'})`;
@@ -558,6 +603,8 @@ function recordRefusal(
   realInstall: boolean,
 ): StewardUnitResult {
   try {
+    // A dev build's refusal never replaces a real install's: it would silence not-installed.
+    if (!realInstall && readStewardUnitRefusal(env.stateDir)?.realInstall) return result;
     mkdirSync(env.stateDir, { recursive: true });
     const refusal: StewardUnitRefusal = {
       reason: result.reason ?? 'unknown',
@@ -663,8 +710,15 @@ export function ensureStewardUnit(
     nodePath: env.nodePath,
     cliPath: env.cliPath,
   };
+  // Off switches first: a disabled run never spawns npm or pnpm. Whether a
+  // disabled CLI is a real install is judged without spawning anything.
+  const off = skipReason(env.env);
+  if (off !== null) {
+    const result: StewardUnitResult = { ...base, status: 'skipped', reason: off };
+    return recordRefusal(env, result, devCliRefusal(env) === null);
+  }
   const notInstall = cliRefusal(env);
-  const skip = notInstall ?? skipReason(env.env) ?? homeRefusal(env);
+  const skip = notInstall ?? homeRefusal(env);
   if (skip !== null) {
     return recordRefusal(env, { ...base, status: 'skipped', reason: skip }, notInstall === null);
   }
@@ -719,9 +773,10 @@ export function uninstallStewardUnit(env = defaultStewardUnitEnv()): StewardUnit
     nodePath: env.nodePath,
     cliPath: env.cliPath,
   };
-  // A sandbox HOME must never unload the owner's real unit.
-  const sandbox = homeRefusal(env);
-  if (sandbox !== null) return { ...base, status: 'skipped', reason: sandbox };
+  // A sandbox HOME or a dev build must never unload the owner's real unit
+  // or record the opt-out.
+  const refused = cliRefusal(env) ?? homeRefusal(env);
+  if (refused !== null) return { ...base, status: 'skipped', reason: refused };
   let files: string[] = [];
   if (env.platform === 'darwin') {
     files = [join(env.launchAgentsDir, `${STEWARD_LAUNCHD_LABEL}.plist`)];
