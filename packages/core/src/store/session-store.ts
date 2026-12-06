@@ -18,7 +18,12 @@ import { CleoError } from '../errors.js';
 import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-scope.js';
 import { getCurrentConnectionSessionId } from '../sessions/connection-session-handle.js';
 import { generateSessionId, resolveSessionIdFromEnv } from '../sessions/session-id.js';
-import { resolveTerminalKeys, type TerminalKey } from '../sessions/terminal-identity.js';
+import {
+  bindingProcess,
+  isBindingProcessLive,
+  resolveTerminalKeys,
+  type TerminalKey,
+} from '../sessions/terminal-identity.js';
 import { rowToSession } from './converters.js';
 import { noteSessionStatusWritten } from './db-helpers.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
@@ -1257,6 +1262,70 @@ export async function findSessionStartConflicts(
       if (err instanceof Error && isMissingBindingSchema(err)) return legacy;
       throw err;
     }
+  });
+}
+
+/**
+ * The sessions, among `sessionIds`, that a terminal binding may still hold
+ * (T14708), and why:
+ *
+ * - `live-harness`: a process-anchored binding (`harness:…`, `proc:…`) whose
+ *   pid is alive with its recorded start time ({@link isBindingProcessLive});
+ * - `liveness-unknown`: an `env:` binding (a provider id such as
+ *   `CLAUDE_CODE_SESSION_ID`, a pane or tab) with no process-anchored binding
+ *   scoped to it, so nothing records a process that could prove it gone.
+ *
+ * A session whose every binding names a dead process, or that has none, is
+ * not returned. Never proof of death from absence. A store without the
+ * binding table has no bindings. Read-only.
+ *
+ * @param sessionIds - Sessions to check.
+ * @param cwd - Working directory for DB resolution.
+ * @param isLive - Process-key liveness probe (tests). @defaultValue {@link isBindingProcessLive}
+ * @returns Session id to the reason a binding keeps it.
+ * @task T14708
+ */
+export async function sessionsHeldByBindings(
+  sessionIds: readonly string[],
+  cwd?: string,
+  isLive: (key: string) => boolean = isBindingProcessLive,
+): Promise<Map<string, 'live-harness' | 'liveness-unknown'>> {
+  const held = new Map<string, 'live-harness' | 'liveness-unknown'>();
+  if (sessionIds.length === 0) return held;
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    let rows: Array<{ sessionId: string; bindingKey: string }>;
+    try {
+      const db = await getDb(scope.worktreeRoot);
+      rows = await db
+        .select({
+          sessionId: sessionTerminalBindings.sessionId,
+          bindingKey: sessionTerminalBindings.bindingKey,
+        })
+        .from(sessionTerminalBindings)
+        .where(inArray(sessionTerminalBindings.sessionId, [...sessionIds]))
+        .all();
+    } catch (err) {
+      if (err instanceof Error && isMissingBindingSchema(err)) return held;
+      throw err;
+    }
+    const keysBySession = new Map<string, string[]>();
+    for (const r of rows) {
+      keysBySession.set(r.sessionId, [...(keysBySession.get(r.sessionId) ?? []), r.bindingKey]);
+    }
+    for (const [sessionId, keys] of keysBySession) {
+      const procs = keys.filter((k) => bindingProcess(k) !== null);
+      if (procs.some((k) => isLive(k))) {
+        held.set(sessionId, 'live-harness');
+        continue;
+      }
+      // Every process key here is dead; an env key is judged by one scoped to it.
+      const judged = new Set(procs.map((k) => bindingProcess(k)?.under));
+      if (keys.some((k) => bindingProcess(k) === null && !judged.has(k))) {
+        held.set(sessionId, 'liveness-unknown');
+      }
+    }
+    return held;
   });
 }
 

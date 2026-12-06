@@ -12,8 +12,10 @@
  * @epic T1566
  */
 
+import { existsSync } from 'node:fs';
 import type {
   Session,
+  SessionEndStaleResult,
   SessionGcParams,
   SessionGcResult,
   SessionStartWarnings,
@@ -24,7 +26,7 @@ import type { GlobalInstructionRefreshReport } from '@cleocode/contracts/caamp-m
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { SESSION_JOURNAL_SCHEMA_VERSION } from '@cleocode/contracts/session-journal.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
-import { exodusRefusalToEngineResult } from '../errors-to-engine.js';
+import { cleoErrorToEngineResult, exodusRefusalToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { paginate } from '../pagination.js';
 import { type ContextInjectionData, injectContext } from '../sessions/context-inject.js';
@@ -42,6 +44,7 @@ import {
   computeHandoff,
   type DebriefData,
   type DecisionRecord,
+  endStaleSessions,
   type FindSessionsParams,
   findSessions,
   gcSessions,
@@ -79,6 +82,7 @@ import {
   sessionUnboundMessage,
   unbindSessionTerminals,
 } from '../store/session-store.js';
+import { getDbPath } from '../store/sqlite.js';
 import { runWithWriteActorOp } from '../store/sync/write-actor.js';
 import {
   getTaskHistory,
@@ -1089,6 +1093,70 @@ export async function sessionResume(
       engineError('E_NOT_INITIALIZED', 'Task database not initialized')
     );
   }
+}
+
+/**
+ * Bulk-end stale sessions: `cleo session end --stale <age>` (T14708).
+ *
+ * Delegates selection and the write to the core {@link endStaleSessions}: an
+ * active session idle past `stale` is ended (its record kept) unless it is the
+ * caller's, holds a live claim lease, or a live agent still runs it. Without
+ * `apply` nothing is written; with it one backup is requested for the batch.
+ *
+ * @param projectRoot - Absolute path to the project root
+ * @param params - The idle age (`7d`, `12h`, `30m`) and `apply`
+ * @returns EngineResult with the ended (or would-end) and kept sessions
+ *
+ * @task T14708
+ */
+export async function sessionEndStale(
+  projectRoot: string,
+  params: { stale: string; apply?: boolean },
+): Promise<EngineResult<SessionEndStaleResult>> {
+  let staleAgeMs: number;
+  try {
+    const { parseDurationMs } = await import('../gc/transcript.js');
+    staleAgeMs = parseDurationMs(params.stale);
+  } catch (err) {
+    // @sync-invariant none:input-shape an unparseable --stale age is refused before any session is read or written
+    return engineError('E_INVALID_INPUT', (err as Error).message, {
+      fix: 'cleo session end --stale 7d --dry-run',
+    });
+  }
+  // Only a missing store is "not initialized"; any other failure keeps its own code.
+  if (!existsSync(getDbPath(projectRoot))) {
+    // @sync-invariant none:input-shape no task store exists, so no session was read or written
+    return engineError('E_NOT_INITIALIZED', 'Task database not initialized', {
+      fix: 'cleo init',
+    });
+  }
+  let result: SessionEndStaleResult;
+  try {
+    result = await endStaleSessions(projectRoot, {
+      stale: params.stale,
+      staleAgeMs,
+      apply: params.apply,
+    });
+  } catch (err) {
+    return (
+      exodusRefusalToEngineResult(err) ??
+      // @sync-invariant none:input-shape selection failed before any session was written; the error keeps its own code
+      cleoErrorToEngineResult(err, 'E_INTERNAL', 'Failed to end stale sessions')
+    );
+  }
+  if (result.failed) {
+    // A partial batch: name what was ended and the backup taken, not a blanket code.
+    // @sync-invariant none:input-shape reports a store write that already failed; the sessions ended before it stay ended
+    return engineError(
+      'E_INTERNAL',
+      `Ended ${result.ended.length} stale session(s), then failed on ${result.failed.sessionId}: ${result.failed.message}`,
+      {
+        fix: `cleo session end --stale ${params.stale} --dry-run`,
+        details: { ...result },
+      },
+    );
+  }
+  return engineSuccess(result);
 }
 
 /**

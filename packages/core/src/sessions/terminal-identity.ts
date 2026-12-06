@@ -52,6 +52,7 @@
 import { execFileSync } from 'node:child_process';
 import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
 import { boundedExecOptions } from '@cleocode/paths';
+import { isPidAlive } from '../store/pid-alive.js';
 
 /**
  * Where a terminal key comes from. `agent` is a provider key qualified by
@@ -574,6 +575,49 @@ function anchorKey(
     source: 'process',
     kind: 'harness',
   };
+}
+
+/**
+ * The process a process-anchored binding key names (the inverse of
+ * `anchorKey`): `harness:<program>:<pid>@<start>[#agent=…][|<env key>]`,
+ * `proc:<pid>@<start>` or the legacy `ppid:<pid>@<start>`. `under` is the env
+ * key a harness anchor was scoped to, if any. `null` for any other key (an
+ * `env:` key records no process).
+ *
+ * @param key - A terminal binding key.
+ * @returns The pid, `ps lstart` start time and scoping env key, or `null`.
+ * @task T14708
+ */
+export function bindingProcess(
+  key: string,
+): { pid: number; startedAt: string; under: string | null } | null {
+  const match = /^(?:harness:[^:]+:|proc:|ppid:)(\d+)@([^#|]+)[^|]*(?:\|(.+))?$/.exec(key);
+  if (!match?.[1] || !match[2]) return null;
+  return { pid: Number(match[1]), startedAt: match[2], under: match[3] ?? null };
+}
+
+/**
+ * Whether the process a binding key names still runs: its pid is alive with
+ * the start time recorded in the key. A live pid whose start time `ps` cannot
+ * read counts as alive (a failed probe is never proof of death); a live pid
+ * with another start time is a reused pid. A key naming no process is `false`;
+ * callers must treat such a key as unknown, never as dead.
+ *
+ * @param key - A terminal binding key.
+ * @param isAlive - Pid probe. @defaultValue {@link isPidAlive}
+ * @param readEntry - Process-table reader. @defaultValue {@link readProcessEntry}
+ * @returns `true` while the bound process runs.
+ * @task T14708
+ */
+export function isBindingProcessLive(
+  key: string,
+  isAlive: (pid: number) => boolean = isPidAlive,
+  readEntry: ProcessLookup = readProcessEntry,
+): boolean {
+  const proc = bindingProcess(key);
+  if (!proc || !isAlive(proc.pid)) return false;
+  const entry = readEntry(proc.pid);
+  return entry === null || entry.startedAt === proc.startedAt;
 }
 
 /** Interactive / script shells skipped by {@link resolveOwnerProcess}, beyond the launchers. */

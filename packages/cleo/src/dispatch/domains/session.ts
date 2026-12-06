@@ -69,6 +69,9 @@ const sessionDecisionLog = lazyOperation(
 const sessionEnd = lazyOperation(
   async () => (await import('@cleocode/core/session/engine-ops')).sessionEnd,
 );
+const sessionEndStale = lazyOperation(
+  async () => (await import('@cleocode/core/session/engine-ops')).sessionEndStale,
+);
 const sessionFind = lazyOperation(
   async () => (await import('@cleocode/core/session/engine-ops')).sessionFind,
 );
@@ -417,6 +420,14 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
   // unbindSession (process-context teardown), refreshMemoryBridge — ADR-058
   end: async (params: SessionOps['end'][0]) => {
     const projectRoot = getProjectRoot();
+    // T14708: bulk-end stale sessions. Not the caller's own session end, so
+    // none of the debrief, unbind or bridge work below applies.
+    if (params.stale !== undefined) {
+      return wrapCoreResult(
+        await sessionEndStale(projectRoot, { stale: params.stale, apply: params.apply === true }),
+        'end',
+      );
+    }
     // End the session first (T140: pass sessionSummary for structured ingestion)
     const endResult = await coreOps.end(params);
 

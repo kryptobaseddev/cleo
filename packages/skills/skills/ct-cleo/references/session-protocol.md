@@ -68,6 +68,28 @@ for an epic or saga, or the spawner of other sessions) or a human session,
 and takes no backup snapshot. Every `session gc` skips the caller's own
 session and any session active in the last hour.
 
+To end many stale sessions of any kind without deleting them (`session gc`
+also removes old ended sessions), bulk-end by idle age:
+
+```bash
+cleo session end --stale 7d --dry-run   # list only (the default); writes nothing
+cleo session end --stale 7d --apply     # mark them ended; one backup for the batch
+```
+
+It selects every active session idle past the age and lists each session it
+keeps with its reason: your own (`caller`), one holding a live claim lease
+(`live-claim`), one a live worker pid or agent lease runs (`live-agent`), one
+with an unreleased Orca dispatch (`orca-custody`, as `session gc --workers`),
+one bound to a harness or shell process (`harness:` / `proc:` binding) whose
+pid is alive with its recorded start time (`live-harness`), and one with a
+terminal binding that records no process to check: a provider session id such
+as `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`, or a pane or tab key with no
+harness binding scoped to it (`liveness-unknown`). A session is ended only
+when every binding names a dead process or it has none; absence of proof never
+ends one. Sessions active within the age or the last hour are never selected. If a write fails partway, the error
+names the sessions already ended, and the batch backup is still taken. Records
+stay; `cleo session resume <id>` reopens one.
+
 ## Research & Manifest Operations
 
 ### Output Requirements
