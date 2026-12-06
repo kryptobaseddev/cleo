@@ -15,6 +15,7 @@
  *   DC-8: dreamInFlight guard prevents concurrent overlapping runs
  *   DC-9: checkVolumeTrigger and checkIdleTrigger are independently correct
  *   AUTO-1..3: brain.dream.auto switch (T13058) — off by default, on restores
+ *   MP-1: with two projects open, each dream reads and writes its own store (T13066)
  *
  * DC-1..DC-9 run with `brain.dream.auto: true` (the switch restores the
  * automatic triggers they cover).
@@ -353,7 +354,7 @@ describe('Dream Cycle — T628 auto-dream (real SQLite, no mocks)', () => {
     await getBrainDb(tempDir);
 
     const { checkVolumeTrigger } = await import('../dream-cycle.js');
-    const result = checkVolumeTrigger(10);
+    const result = checkVolumeTrigger(tempDir, 10);
     expect(result.newObservationCount).toBeGreaterThanOrEqual(7);
     expect(result.shouldTrigger).toBe(false); // 7 < 10
   });
@@ -367,7 +368,7 @@ describe('Dream Cycle — T628 auto-dream (real SQLite, no mocks)', () => {
     await getBrainDb(tempDir);
 
     const { checkIdleTrigger } = await import('../dream-cycle.js');
-    const result = checkIdleTrigger(30);
+    const result = checkIdleTrigger(tempDir, 30);
     expect(result.idleMinutes).toBeGreaterThanOrEqual(55); // allow a few seconds variance
     expect(result.shouldTrigger).toBe(true);
   });
@@ -518,5 +519,63 @@ describe('Dream Cycle — brain.dream.auto switch (T13058)', () => {
     const status = await getDreamStatus(tempDir);
     expect(status.autoDreamEnabled).toBe(true);
     expect(status.autoDreamSkippedReason).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T13066 — two open projects: every dream-path store lookup names its project
+// ---------------------------------------------------------------------------
+
+describe('Dream Cycle — T13066 two open projects (real SQLite)', () => {
+  it('MP-1: checkAndDream reads and dreams the store of the project it was given', async () => {
+    // CLEO_DIR and the fork's CLEO_ROOT pin every project to one store; unset
+    // them so the two projects resolve to two stores, as in the daemon.
+    const savedCleoDir = process.env['CLEO_DIR'];
+    const savedCleoRoot = process.env['CLEO_ROOT'];
+    delete process.env['CLEO_DIR'];
+    delete process.env['CLEO_ROOT'];
+    const projA = await mkdtemp(join(tmpdir(), 'cleo-dream-mp-a-'));
+    const projB = await mkdtemp(join(tmpdir(), 'cleo-dream-mp-b-'));
+    try {
+      await setAutoDream(projA, true);
+      await setAutoDream(projB, true);
+      await initBrainDb(projB);
+      await insertObservations(projA, 12);
+
+      const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+      await getBrainDb(projA);
+      await getBrainDb(projB);
+      // Both open: the ambient (project-less) lookup can no longer pick one.
+      expect(getBrainNativeDb()).toBeNull();
+
+      const { checkAndDream, _resetDreamState } = await import('../dream-cycle.js');
+      const quiet = await checkAndDream(projB, {
+        volumeThreshold: 10,
+        idleThresholdMinutes: 9999,
+        inline: true,
+      });
+      expect(quiet.triggered).toBe(false);
+      expect(quiet.newObservationCount).toBe(0);
+
+      _resetDreamState();
+      const busy = await checkAndDream(projA, {
+        volumeThreshold: 10,
+        idleThresholdMinutes: 9999,
+        inline: true,
+      });
+      expect(busy.triggered).toBe(true);
+      expect(busy.tier).toBe('volume');
+      expect(busy.newObservationCount).toBe(12);
+
+      expect(await countConsolidationEvents(projA)).toBeGreaterThanOrEqual(1);
+      expect(await countConsolidationEvents(projB)).toBe(0);
+    } finally {
+      const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+      closeBrainDb();
+      if (savedCleoDir !== undefined) process.env['CLEO_DIR'] = savedCleoDir;
+      if (savedCleoRoot !== undefined) process.env['CLEO_ROOT'] = savedCleoRoot;
+      await rm(projA, { recursive: true, force: true });
+      await rm(projB, { recursive: true, force: true });
+    }
   });
 });

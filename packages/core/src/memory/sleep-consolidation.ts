@@ -1321,7 +1321,7 @@ interface RawObsWithEmbedding {
  *
  * @task T1146
  */
-async function runDreamerUpgrade(_projectRoot: string): Promise<DreamerUpgradeResult> {
+async function runDreamerUpgrade(projectRoot: string): Promise<DreamerUpgradeResult> {
   const result: DreamerUpgradeResult = {
     surprisalScored: 0,
     treeNodesWritten: 0,
@@ -1340,7 +1340,9 @@ async function runDreamerUpgrade(_projectRoot: string): Promise<DreamerUpgradeRe
     ]);
 
   const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
-  const nativeDb = getBrainNativeDb();
+  // T13066: resolve THIS project's store; the ambient lookup is null (or
+  // another project's) when more than one project is open, e.g. the daemon.
+  const nativeDb = getBrainNativeDb(projectRoot);
 
   if (!nativeDb) {
     console.warn('[dreamer-upgrade] No database available; skipping all steps.');
@@ -1350,7 +1352,7 @@ async function runDreamerUpgrade(_projectRoot: string): Promise<DreamerUpgradeRe
   // Fetch recent observations (up to 100) with their current-model embeddings
   // (T13740: vectors of another model are not comparable). Registration is free.
   const { ensureEmbeddingProvider, getEmbeddingProvider } = await import('./brain-embedding.js');
-  await ensureEmbeddingProvider(_projectRoot);
+  await ensureEmbeddingProvider(projectRoot);
   const rawObs = nativeDb
     .prepare(
       `SELECT o.id, o.type, o.title, o.narrative, o.project, o.peer_id,

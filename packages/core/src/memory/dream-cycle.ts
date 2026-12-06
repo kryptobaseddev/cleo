@@ -141,10 +141,11 @@ export async function isAutoDreamEnabled(projectRoot: string): Promise<boolean> 
  * Count `brain_observations` created after `afterTimestamp`.
  * Returns 0 when the table does not exist or the DB is unavailable.
  *
+ * @param projectRoot - Project whose brain store is read (T13066).
  * @param afterTimestamp - ISO 8601 timestamp string (SQLite datetime format)
  */
-function countNewObservations(afterTimestamp: string): number {
-  const db = getBrainNativeDb();
+function countNewObservations(projectRoot: string, afterTimestamp: string): number {
+  const db = getBrainNativeDb(projectRoot);
   if (!db) return 0;
   try {
     const row = db
@@ -162,9 +163,11 @@ function countNewObservations(afterTimestamp: string): number {
 /**
  * Return the ISO timestamp of the most recent `brain_consolidation_events` row,
  * or null when no consolidation has ever run.
+ *
+ * @param projectRoot - Project whose brain store is read (T13066).
  */
-function getLastConsolidationTimestamp(): string | null {
-  const db = getBrainNativeDb();
+function getLastConsolidationTimestamp(projectRoot: string): string | null {
+  const db = getBrainNativeDb(projectRoot);
   if (!db) return null;
   try {
     const row = db
@@ -182,9 +185,11 @@ function getLastConsolidationTimestamp(): string | null {
 /**
  * Return the ISO timestamp of the most recent `brain_retrieval_log` row,
  * or null when no retrievals have ever been recorded.
+ *
+ * @param projectRoot - Project whose brain store is read (T13066).
  */
-function getLastRetrievalTimestamp(): string | null {
-  const db = getBrainNativeDb();
+function getLastRetrievalTimestamp(projectRoot: string): string | null {
+  const db = getBrainNativeDb(projectRoot);
   if (!db) return null;
   try {
     const row = db
@@ -225,17 +230,23 @@ function minutesSince(isoTimestamp: string | null): number {
  * Volume trigger: return true when new observation count since last
  * consolidation exceeds `threshold`.
  *
+ * @param projectRoot - Project whose brain store is read; its brain.db must
+ *   already be open (T13066: never the ambient store, which is null or wrong
+ *   when more than one project is open, e.g. in the daemon).
  * @param threshold - Minimum new observations required to trigger.
  * @returns Object with the decision and the raw observation count.
  */
-export function checkVolumeTrigger(threshold: number): {
+export function checkVolumeTrigger(
+  projectRoot: string,
+  threshold: number,
+): {
   shouldTrigger: boolean;
   newObservationCount: number;
 } {
-  const lastConsolidated = getLastConsolidationTimestamp();
+  const lastConsolidated = getLastConsolidationTimestamp(projectRoot);
   // If no consolidation ever ran, use epoch so all observations count.
   const after = lastConsolidated ?? '1970-01-01 00:00:00';
-  const newObservationCount = countNewObservations(after);
+  const newObservationCount = countNewObservations(projectRoot, after);
   return {
     shouldTrigger: newObservationCount >= threshold,
     newObservationCount,
@@ -249,14 +260,19 @@ export function checkVolumeTrigger(threshold: number): {
  * When no retrievals have ever been recorded (null timestamp), the idle
  * trigger does NOT fire — the system is newly initialised, not idle.
  *
+ * @param projectRoot - Project whose brain store is read; its brain.db must
+ *   already be open (T13066).
  * @param idleThresholdMinutes - Required idle window in minutes.
  * @returns Object with the decision and elapsed idle minutes.
  */
-export function checkIdleTrigger(idleThresholdMinutes: number): {
+export function checkIdleTrigger(
+  projectRoot: string,
+  idleThresholdMinutes: number,
+): {
   shouldTrigger: boolean;
   idleMinutes: number;
 } {
-  const lastRetrievalTs = getLastRetrievalTimestamp();
+  const lastRetrievalTs = getLastRetrievalTimestamp(projectRoot);
   // If no retrievals ever recorded, system is new — not idle.
   if (lastRetrievalTs === null) {
     return { shouldTrigger: false, idleMinutes: 0 };
@@ -400,7 +416,7 @@ export async function checkAndDream(
   }
 
   // Tier 1: Volume threshold
-  const volumeCheck = checkVolumeTrigger(volumeThreshold);
+  const volumeCheck = checkVolumeTrigger(projectRoot, volumeThreshold);
   if (volumeCheck.shouldTrigger) {
     await dispatchDream(projectRoot, opts.sessionId, opts.inline);
     return {
@@ -411,7 +427,7 @@ export async function checkAndDream(
   }
 
   // Tier 2: Idle detection
-  const idleCheck = checkIdleTrigger(idleThresholdMinutes);
+  const idleCheck = checkIdleTrigger(projectRoot, idleThresholdMinutes);
   if (idleCheck.shouldTrigger) {
     await dispatchDream(projectRoot, opts.sessionId, opts.inline);
     return {
@@ -546,9 +562,9 @@ export async function getDreamStatus(projectRoot: string): Promise<DreamStatus> 
     };
   }
 
-  const lastConsolidatedAt = getLastConsolidationTimestamp();
-  const { newObservationCount } = checkVolumeTrigger(1);
-  const { idleMinutes } = checkIdleTrigger(IDLE_MINUTES_DEFAULT);
+  const lastConsolidatedAt = getLastConsolidationTimestamp(projectRoot);
+  const { newObservationCount } = checkVolumeTrigger(projectRoot, 1);
+  const { idleMinutes } = checkIdleTrigger(projectRoot, IDLE_MINUTES_DEFAULT);
 
   // Tick loop alive check — read sentient state file (best-effort)
   let tickLoopAlive = false;
