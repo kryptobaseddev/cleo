@@ -10,6 +10,10 @@
  *   path: no process is recorded, so its liveness is unknown) are never
  *   selected; a recycled harness pid is not live, and a tab key whose scoped
  *   harness is dead is judged by that harness;
+ * - T14741: a provider-bound session (`CLAUDE_CODE_SESSION_ID` through the
+ *   real `resolveTerminalKeys`, under a `claude` harness) records that harness
+ *   process beside its key, so it ends once the harness is gone and stays while
+ *   it runs;
  * - AC3: one backup is requested for the whole batch, also when a write fails
  *   partway (the result names the sessions ended before it).
  *
@@ -30,7 +34,12 @@ import { recordWorker } from '../../orchestrate/worker-records.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { bindTerminalToSession, getSession } from '../../store/session-store.js';
 import { endStaleSessions } from '../index.js';
-import { readProcessEntry, resolveTerminalKeys, type TerminalKey } from '../terminal-identity.js';
+import {
+  type ProcessAncestor,
+  readProcessEntry,
+  resolveTerminalKeys,
+  type TerminalKey,
+} from '../terminal-identity.js';
 
 const CALLER = 'ses_20261101000000_caller';
 const STALE_A = 'ses_20261110000000_stale1';
@@ -237,6 +246,45 @@ describe('cleo session end --stale (T14708)', () => {
     await bindTerminalToSession(DEAD_TAB, env.tempDir, [harnessKey(RECYCLED, TAB_KEY.key)]);
     const judged = await endStaleSessions(env.tempDir, params, opts);
     expect(judged.ended).toContain(DEAD_TAB);
+  });
+
+  it('judges a provider-bound session by the harness process recorded beside it (T14741)', async () => {
+    const started = String(readProcessEntry(process.pid)?.startedAt);
+    /** Keys a Claude Code tool call resolves: `bash -c` under a `claude` harness. */
+    const claudeKeys = (sessionId: string, harnessStart: string): TerminalKey[] => {
+      const table: Record<number, ProcessAncestor> = {
+        900: { pid: 900, ppid: process.pid, startedAt: started, command: 'bash' },
+        [process.pid]: { pid: process.pid, ppid: 1, startedAt: harnessStart, command: 'claude' },
+      };
+      return resolveTerminalKeys({
+        env: { CLAUDE_CODE_SESSION_ID: sessionId },
+        ppid: 900,
+        lookupProcess: (pid) => table[pid] ?? null,
+        lookupArgs: (pid) => (pid === 900 ? 'bash -c "cleo session start"' : 'claude'),
+      });
+    };
+    const LIVE = 'ses_20261110000000_cldliv';
+    const DEAD = 'ses_20261110000000_cldded';
+    for (const [id, start] of [
+      [LIVE, started],
+      [DEAD, RECYCLED],
+    ] as const) {
+      await env.accessor.upsertSingleSession(session(id, old));
+      const keys = claudeKeys(id, start);
+      const bound = await bindTerminalToSession(id, env.tempDir, keys);
+      expect(bound.map((k) => k.key)).toEqual([
+        `env:CLAUDE_CODE_SESSION_ID=${id}`,
+        `harness:claude:${process.pid}@${start}|env:CLAUDE_CODE_SESSION_ID=${id}`,
+      ]);
+    }
+    const result = await endStaleSessions(
+      env.tempDir,
+      { stale: '7d', staleAgeMs: 7 * DAY_MS },
+      { callerSessionId: CALLER, now, isAlive: (pid: number) => pid === LIVE_PID },
+    );
+    expect(result.ended).toContain(DEAD);
+    expect(result.ended).not.toContain(LIVE);
+    expect(result.excluded).toContainEqual({ sessionId: LIVE, reason: 'live-harness' });
   });
 
   it('a write failing partway reports the sessions already ended and still takes the backup', async () => {

@@ -667,6 +667,11 @@ interface TerminalKeyTiers {
    * or ssh login, or the harness-ancestor fallback (T12864).
    */
   readonly tab: TerminalKey | undefined;
+  /**
+   * The harness process an agent / provider key runs under, scoped to that key
+   * (T14741): bound beside it so `session end --stale` can prove it gone.
+   */
+  readonly harnessProcess: TerminalKey | undefined;
 }
 
 /**
@@ -676,12 +681,22 @@ interface TerminalKeyTiers {
  * @returns The first key of each tier.
  */
 function splitTerminalKeys(keys: readonly TerminalKey[]): TerminalKeyTiers {
+  const agent = keys.find((k) => k.kind === 'agent');
+  const provider = keys.find((k) => k.kind === 'provider');
+  const owner = agent ?? provider;
+  // T14741: a harness key scoped to the agent / provider key is its process
+  // record, not an identity tier.
+  const isProcessRecord = (k: TerminalKey): boolean =>
+    owner !== undefined && k.kind === 'harness' && bindingProcess(k.key)?.under === owner.key;
   return {
-    agent: keys.find((k) => k.kind === 'agent'),
-    provider: keys.find((k) => k.kind === 'provider'),
+    agent,
+    provider,
     // A harness / CLEO_AGENT_ID agent (T12864) is more specific than a pane.
-    pane: keys.find((k) => k.kind === 'harness') ?? keys.find((k) => k.kind === 'multiplexer'),
+    pane:
+      keys.find((k) => k.kind === 'harness' && !isProcessRecord(k)) ??
+      keys.find((k) => k.kind === 'multiplexer'),
     tab: keys.find((k) => k.kind === 'terminal' || k.kind === 'process' || k.kind === 'ppid'),
+    harnessProcess: keys.find(isProcessRecord),
   };
 }
 
@@ -775,13 +790,14 @@ export async function bindTerminalToSession(
   cwd?: string,
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
 ): Promise<TerminalKey[]> {
-  const { agent, provider, pane, tab } = splitTerminalKeys(keys);
+  const { agent, provider, pane, tab, harnessProcess } = splitTerminalKeys(keys);
   // T14269: an agent inside a shared harness session binds only its own
   // agent key; the shared provider key and the coarse keys stay with the
-  // session they name (the lead's, or the human's).
-  const candidates = (agent ? [agent] : [provider, pane, pane ? undefined : tab]).filter(
-    (k): k is TerminalKey => k !== undefined,
-  );
+  // session they name (the lead's, or the human's). T14741: the harness
+  // process scoped to the agent / provider key is bound with it.
+  const candidates = (
+    agent ? [agent, harnessProcess] : [provider, pane, pane ? undefined : tab, harnessProcess]
+  ).filter((k): k is TerminalKey => k !== undefined);
   if (candidates.length === 0) return [];
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
