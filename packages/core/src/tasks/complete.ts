@@ -1791,7 +1791,8 @@ export async function taskComplete(
       });
     }
 
-    // T1222 / CLEO-VALID-27: stamp modified_by + session_id on every successful completion.
+    // T1222 / CLEO-VALID-27: stamp modified_by on every successful completion,
+    // and session_id when the task has none yet (T14718).
     // Best-effort — failure here must not roll back the completion that already landed.
     // T12503: the stamp advances the task version, so the returned task carries
     // the post-stamp `updatedAt` — the value a follow-up `--if-match` needs.
@@ -1805,7 +1806,14 @@ export async function taskComplete(
       // T12500: bound tiers only — an unbound caller stamps no session rather
       // than the newest active one (another agent's).
       const sessionId = await resolveBoundSessionId(projectRoot);
-      await accessor.updateTaskFields(taskId, { modifiedBy: agentId, sessionId });
+      // T14718: `session_id` is the session the task was created in. A
+      // completion fills it only when creation recorded none; it never
+      // replaces the filer's session.
+      const createdIn = result.task.provenance?.sessionId ?? null;
+      await accessor.updateTaskFields(
+        taskId,
+        createdIn === null ? { modifiedBy: agentId, sessionId } : { modifiedBy: agentId },
+      );
       const stamped = await accessor.loadSingleTask(taskId);
       if (stamped?.updatedAt) completedTask = { ...completedTask, updatedAt: stamped.updatedAt };
     } catch {

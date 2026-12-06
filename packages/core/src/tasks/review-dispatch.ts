@@ -327,6 +327,9 @@ async function judgePr(
   );
   const accessor = await getTaskAccessor(root);
   const agent = reviewerAgentId(ctx.mode, pr.number, pr.headSha);
+  // T14718: the PR's commit trailers name its authors alongside the claimants.
+  const commitMessages = await ctx.deps.review.prCommitMessages(root, pr.number);
+  if (commitMessages === null) return skip('the PR commits could not be read with gh');
   const heads = new Set<string>();
   const dispatches: ReviewDispatch[] = [];
   for (const line of directives) {
@@ -335,6 +338,7 @@ async function judgePr(
     const authors = reviewAuthors(
       task,
       await accessor.queryAuditLog({ taskIds: [line.taskId], actions: CLAIM_AUTHOR_ACTIONS }),
+      commitMessages,
     );
     const { sessionId, agentId } = ctx.dispatcher;
     if (

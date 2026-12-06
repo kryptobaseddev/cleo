@@ -9,12 +9,14 @@
  * and summary cannot steer it. It records one {@link ReviewVerdict} per
  * criterion, bound to that head and to the packet it was given.
  *
- * Authorship is the task's work claim (T12502): the current claim holder,
- * every holder a hand-off or take-over replaced, and the filer: the session
- * and `CLEO_AGENT_ID` that ran `cleo add` (recorded in the task's provenance
- * since T14718). A coordinator-filed task therefore always has an author, and
- * the coordinator that filed it can never review it. Git identity cannot
- * serve, since every agent pushes under one GitHub account. A reviewer whose session or agent id is among them is
+ * Authorship is who produced the change (T14718): the task's claimants
+ * (T12502: the current claim holder, every holder a hand-off or take-over
+ * replaced, and a claim since released) plus the session and agent that made
+ * the PR's commits, read from their `Cleo-Session:` / `Cleo-Agent:` trailers
+ * (stamped by the managed commit-msg hook). Filing a task is not authoring
+ * it: the filer recorded in the task's provenance is never an author, so a
+ * lead that files a task can still record a verdict on it. Git identity
+ * cannot serve, since every agent pushes under one GitHub account. A reviewer whose session or agent id is among them is
  * refused, and a task with no recorded author refuses every verdict.
  *
  * Verdicts are task audit rows (`review.verdict`), written only by
@@ -175,6 +177,8 @@ export interface ReviewDeps {
   prHead(cwd: string, prNumber: number): Promise<string | null>;
   /** The PR's diff at its current head, or null when it cannot be read; may throw gh's own error (T14328). */
   prDiff(cwd: string, prNumber: number): Promise<string | null>;
+  /** The full message of every commit on the PR, or null when they cannot be read; may throw gh's own error (T14718). */
+  prCommitMessages(cwd: string, prNumber: number): Promise<string[] | null>;
 }
 
 /** Runs `gh` with arguments in a work tree and returns its stdout; throws on failure. */
@@ -243,7 +247,33 @@ export function ghReviewDeps(run: GhRunner = runGh): ReviewDeps {
         cwd,
       );
     },
+    async prCommitMessages(cwd, prNumber) {
+      const out = gh(run, ['pr', 'view', String(prNumber), '--json', 'commits'], cwd);
+      try {
+        const parsed = JSON.parse(out) as {
+          commits?: { messageHeadline?: unknown; messageBody?: unknown }[];
+        };
+        if (!Array.isArray(parsed.commits)) return null;
+        return parsed.commits.map((c) =>
+          [c.messageHeadline, c.messageBody].filter((p) => typeof p === 'string').join('\n\n'),
+        );
+      } catch {
+        return null;
+      }
+    },
   };
+}
+
+/** The commit-message trailer naming the CLEO session that made a commit (T14718). */
+export const COMMIT_SESSION_TRAILER = 'Cleo-Session';
+
+/** The commit-message trailer naming the CLEO agent that made a commit (T14718). */
+export const COMMIT_AGENT_TRAILER = 'Cleo-Agent';
+
+/** The value of every `<key>: <value>` trailer line in `messages`. */
+function trailerValues(messages: readonly string[], key: string): string[] {
+  const line = new RegExp(`^${key}:[ \\t]*([A-Za-z0-9._:-]+)[ \\t]*$`, 'gim');
+  return messages.flatMap((m) => [...m.matchAll(line)].map((hit) => hit[1] ?? ''));
 }
 
 /** The default {@link ReviewDeps}: `gh pr view` and `gh pr diff`. */
@@ -411,15 +441,19 @@ export async function buildReviewPacket(
  * The identities that authored a task (T14122): its current claim holder,
  * every session that ever claimed it, including a claim since released or
  * refocused (T14213), every holder a hand-off or take-over replaced, and the
- * filer: the session and agent id that created it (T14718).
+ * session and agent named by the `Cleo-Session:` / `Cleo-Agent:` trailers of
+ * the PR's commits (T14718). The filer (the task's provenance) is never an
+ * author: filing a task is not producing its change.
  *
  * @param task - The task.
  * @param claimRows - Its claim audit rows ({@link CLAIM_AUTHOR_ACTIONS}); a row's `action`, when given, keeps a forced release's releaser out (T14213).
+ * @param commitMessages - The full messages of the PR's commits ({@link ReviewDeps.prCommitMessages}).
  */
 export function reviewAuthors(
-  task: Pick<Task, 'claim' | 'provenance'>,
+  task: Pick<Task, 'claim'>,
   claimRows: readonly (Pick<TaskAuditLogRow, 'beforeJson' | 'afterJson' | 'sessionId'> &
     Partial<Pick<TaskAuditLogRow, 'action'>>)[],
+  commitMessages: readonly string[],
 ): ReviewAuthors {
   const sessions = new Set<string>();
   const agents = new Set<string>();
@@ -430,7 +464,8 @@ export function reviewAuthors(
     if (typeof holder?.agentId === 'string' && holder.agentId !== '') agents.add(holder.agentId);
   };
   add(task.claim);
-  add({ sessionId: task.provenance?.sessionId, agentId: task.provenance?.createdBy });
+  for (const sessionId of trailerValues(commitMessages, COMMIT_SESSION_TRAILER)) add({ sessionId });
+  for (const agentId of trailerValues(commitMessages, COMMIT_AGENT_TRAILER)) add({ agentId });
   for (const row of claimRows) {
     for (const json of [row.beforeJson, row.afterJson]) {
       if (json === null) continue;
@@ -549,7 +584,17 @@ export async function recordReviewVerdict(
     taskIds: [input.taskId],
     actions: CLAIM_AUTHOR_ACTIONS,
   });
-  const authors = reviewAuthors(task, claimRows);
+  const deps = opts.deps ?? defaultReviewDeps;
+  const commitMessages = await deps.prCommitMessages(projectRoot, input.prNumber);
+  if (commitMessages === null) {
+    // @sync-invariant none:input-shape a PR whose commits gh cannot read is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.NOT_FOUND,
+      `The commits of PR #${input.prNumber} could not be read, so its authors cannot be named`,
+      { fix: 'Check `gh auth status` and that the PR number belongs to this repository.' },
+    );
+  }
+  const authors = reviewAuthors(task, claimRows, commitMessages);
   if (authors.sessionIds.length === 0 && authors.agentIds.length === 0) {
     // @sync-invariant none:input-shape a task with no recorded author is refused before the verdict row is written
     throw new CleoError(
@@ -560,7 +605,7 @@ export async function recordReviewVerdict(
       // refuses). It must run in the author's session: the reviewer who ran it
       // would become an author and be refused.
       {
-        fix: `The session that delivers ${input.taskId} (never the reviewer) runs \`cleo claim ${input.taskId}\`, which records it as the author even while the task is blocked; then record the verdict again from the reviewer's own session.`,
+        fix: `The session that delivers ${input.taskId} (never the reviewer) runs \`cleo claim ${input.taskId}\`, which records it as the author even while the task is blocked; then record the verdict again from the reviewer's own session. (Commits made with CLEO_SESSION_ID or CLEO_AGENT_ID set carry ${COMMIT_SESSION_TRAILER}/${COMMIT_AGENT_TRAILER} trailers that name their author without a claim.)`,
       },
     );
   }

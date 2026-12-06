@@ -9,7 +9,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { ReviewVerdict } from '@cleocode/contracts';
+import type { ReviewVerdict, Task } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BOUND_TEST_SESSION_ID,
@@ -56,11 +56,12 @@ const DIFF = [
   '',
 ].join('\n');
 
-function stubGh(heads: string[], diff = DIFF): ReviewDeps {
+function stubGh(heads: string[], diff = DIFF, commits: string[] = []): ReviewDeps {
   let i = 0;
   return {
     prHead: async () => heads[Math.min(i++, heads.length - 1)] ?? null,
     prDiff: async () => diff,
+    prCommitMessages: async () => commits,
   };
 }
 
@@ -297,58 +298,123 @@ describe('recording a verdict (T14122)', () => {
     await expect(record()).rejects.toThrow(/reviewer’s own CLEO session/);
   });
 
-  it('a coordinator-filed task nobody claimed has its filer as author: a non-author verdict is recorded, the filer is refused (T14718)', async () => {
-    // The coordinator files the task under its own session and agent id.
-    const coordinator = await bindTestSession(env, 'ses_coordinator');
-    vi.stubEnv('CLEO_AGENT_ID', 'coordinator-lead');
-    const { task } = await addTask(
-      {
-        title: 'Coordinator-filed fix',
-        description: 'Filed by the lead, delivered without a claim',
-        acceptance: ['the fix ships'],
-        skipContainmentInvariant: true,
-      },
-      env.tempDir,
-      env.accessor,
-    );
-    expect(task.provenance).toEqual({
-      createdBy: 'coordinator-lead',
-      modifiedBy: null,
-      sessionId: coordinator,
-    });
-    const created = await env.accessor.queryAuditLog({
-      taskIds: [task.id],
-      actions: ['task_created'],
-    });
-    expect(created.map((r) => r.sessionId)).toEqual([coordinator]);
-
-    const recordOn = async (): Promise<ReviewVerdict> => {
-      const packet = await buildReviewPacket(env.tempDir, 7, task.id, stubGh([HEAD]));
+  describe('authors are claimants and commit trailers, never the filer (T14718)', () => {
+    /** File a task through `cleo add` under `session` and `agent`. */
+    const file = async (session: string, agent: string): Promise<string> => {
+      await bindTestSession(env, session);
+      vi.stubEnv('CLEO_AGENT_ID', agent);
+      const { task } = await addTask(
+        {
+          title: `Filed by ${agent}`,
+          description: `A task ${agent} files for someone else to deliver`,
+          acceptance: ['the fix ships'],
+          skipContainmentInvariant: true,
+        },
+        env.tempDir,
+        env.accessor,
+      );
+      // The filer is kept as provenance, and on the creation audit row.
+      expect(task.provenance).toEqual({ createdBy: agent, modifiedBy: null, sessionId: session });
+      const created = await env.accessor.queryAuditLog({
+        taskIds: [task.id],
+        actions: ['task_created'],
+      });
+      expect(created.map((r) => r.sessionId)).toEqual([session]);
+      return task.id;
+    };
+    /** Record a verdict on AC1 as `session`/`agent`, the PR's commits carrying `commits`. */
+    const verdictAs = async (
+      taskId: string,
+      session: string,
+      agent: string,
+      commits: string[] = [],
+    ): Promise<ReviewVerdict> => {
+      await bindTestSession(env, session);
+      vi.stubEnv('CLEO_AGENT_ID', agent);
+      const deps = stubGh([HEAD], DIFF, commits);
+      const packet = await buildReviewPacket(env.tempDir, 7, taskId, deps);
       return recordReviewVerdict(
         env.tempDir,
         {
           prNumber: 7,
-          taskId: task.id,
+          taskId,
           ac: 'AC1',
           verdict: 'met',
           reason: 'The diff ships the fix.',
           packetSha256: packet.packetSha256,
         },
-        { deps: stubGh([HEAD]) },
+        { deps },
       );
     };
+    const workerCommit = 'fix: T9 the fix\n\nCleo-Session: ses_worker\nCleo-Agent: agent-worker';
 
-    // AC2: the filer reviews its own work: refused by session, then by agent id.
-    await expect(recordOn()).rejects.toThrow(/is an author of/);
-    await bindTestSession(env, 'ses_other');
-    await expect(recordOn()).rejects.toThrow(/agent coordinator-lead\) is an author of/);
+    it('(i) the lead files, a worker claims and implements, the lead records the verdict: allowed', async () => {
+      const id = await file('ses_lead', 'lead');
+      await env.accessor.claimTask(id, {
+        sessionId: 'ses_worker',
+        agentId: 'agent-worker',
+        mode: 'acquire',
+      });
+      const v = await verdictAs(id, 'ses_lead', 'lead', [workerCommit]);
+      expect(v.reviewer).toEqual({ sessionId: 'ses_lead', agentId: 'lead' });
+      expect(v.authors).toEqual({ sessionIds: ['ses_worker'], agentIds: ['agent-worker'] });
+    });
 
-    // A non-author reviewer records without anyone running `cleo claim`.
-    const reviewer = await bindTestSession(env, 'ses_reviewer');
-    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
-    const v = await recordOn();
-    expect(v.reviewer).toEqual({ sessionId: reviewer, agentId: 'agent-reviewer' });
-    expect(v.authors).toEqual({ sessionIds: [coordinator], agentIds: ['coordinator-lead'] });
+    it('(ii) a coordinator files, an unclaimed worker implements and pushes: the worker is the author and its own verdict is refused', async () => {
+      const id = await file('ses_coordinator', 'coordinator');
+      await expect(verdictAs(id, 'ses_worker', 'agent-worker', [workerCommit])).rejects.toThrow(
+        /is an author of/,
+      );
+      // From another session, the worker's agent id still names it.
+      await expect(verdictAs(id, 'ses_other', 'agent-worker', [workerCommit])).rejects.toThrow(
+        /agent agent-worker\) is an author of/,
+      );
+      const v = await verdictAs(id, 'ses_reviewer', 'agent-reviewer', [workerCommit]);
+      expect(v.authors).toEqual({ sessionIds: ['ses_worker'], agentIds: ['agent-worker'] });
+      expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([v]);
+    });
+
+    it('(iii) the implementer verdicts its own claimed task: refused', async () => {
+      const id = await file('ses_lead', 'lead');
+      await env.accessor.claimTask(id, {
+        sessionId: 'ses_worker',
+        agentId: 'agent-worker',
+        mode: 'acquire',
+      });
+      await expect(verdictAs(id, 'ses_worker', 'agent-worker')).rejects.toThrow(/is an author of/);
+      expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
+    });
+
+    it('the filer alone is no author: with no claim and no trailer the verdict is refused with the cleo claim fix', async () => {
+      const id = await file('ses_sweep', 'cleo');
+      const refused = await verdictAs(id, 'ses_reviewer', 'agent-reviewer').catch(
+        (err: unknown) => err,
+      );
+      expect(String(refused)).toMatch(/has no recorded author/);
+      expect(refused).toMatchObject({ fix: expect.stringContaining(`\`cleo claim ${id}\``) });
+    });
+
+    it('a PR whose commits cannot be read is refused', async () => {
+      const id = await file('ses_lead', 'lead');
+      await env.accessor.claimTask(id, { sessionId: 'ses_worker', agentId: null, mode: 'acquire' });
+      await bindTestSession(env, 'ses_reviewer');
+      const deps: ReviewDeps = { ...stubGh([HEAD]), prCommitMessages: async () => null };
+      const packet = await buildReviewPacket(env.tempDir, 7, id, deps);
+      await expect(
+        recordReviewVerdict(
+          env.tempDir,
+          {
+            prNumber: 7,
+            taskId: id,
+            ac: 'AC1',
+            verdict: 'met',
+            reason: 'ok',
+            packetSha256: packet.packetSha256,
+          },
+          { deps },
+        ),
+      ).rejects.toThrow(/commits of PR #7 could not be read/);
+    });
   });
 
   it('the no-author fix runs as written: the delivering session claims a BLOCKED task, then the reviewer records (T14300)', async () => {
@@ -416,17 +482,19 @@ describe('recording a verdict (T14122)', () => {
 });
 
 describe('reviewAuthors (T14122)', () => {
-  it('collects the claim holder, replaced holders and the creating session', () => {
-    const authors = reviewAuthors(
-      {
-        claim: {
-          sessionId: 'ses_now',
-          agentId: 'agent-now',
-          claimedAt: '',
-          leaseExpiresAt: '',
-        },
-        provenance: { createdBy: null, modifiedBy: null, sessionId: 'ses_created' },
+  it('collects the claim holder, replaced holders and the commit trailers, never the filer (T14718)', () => {
+    // The filer's provenance rides along and must not count.
+    const task: Pick<Task, 'claim' | 'provenance'> = {
+      claim: {
+        sessionId: 'ses_now',
+        agentId: 'agent-now',
+        claimedAt: '',
+        leaseExpiresAt: '',
       },
+      provenance: { createdBy: 'lead', modifiedBy: null, sessionId: 'ses_created' },
+    };
+    const authors = reviewAuthors(
+      task,
       [
         {
           sessionId: 'ses_now',
@@ -434,10 +502,14 @@ describe('reviewAuthors (T14122)', () => {
           afterJson: null,
         },
       ],
+      [
+        'fix: T1 a\n\nbody\n\nCleo-Session: ses_commit\ncleo-agent: agent-commit',
+        'fix: T1 b\n\nmentions Cleo-Session: ses_prose inline',
+      ],
     );
     expect(authors).toEqual({
-      sessionIds: ['ses_before', 'ses_created', 'ses_now'],
-      agentIds: ['agent-before', 'agent-now'],
+      sessionIds: ['ses_before', 'ses_commit', 'ses_now'],
+      agentIds: ['agent-before', 'agent-commit', 'agent-now'],
     });
   });
 });

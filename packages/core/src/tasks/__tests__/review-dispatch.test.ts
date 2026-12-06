@@ -76,12 +76,20 @@ function stub(pr: { head: string; files?: PrFileList; counted?: boolean }): Revi
   return {
     openPrs: async () => [open()],
     prFiles: async () => pr.files ?? ROUTINE,
-    review: { prHead: async () => pr.head, prDiff: async () => DIFF },
+    review: {
+      prHead: async () => pr.head,
+      prDiff: async () => DIFF,
+      prCommitMessages: async () => [],
+    },
     countedEnabled: async () => pr.counted === true,
   };
 }
 
-const review = { prHead: async () => HEAD, prDiff: async () => DIFF };
+const review = {
+  prHead: async () => HEAD,
+  prDiff: async () => DIFF,
+  prCommitMessages: async () => [],
+};
 
 async function dispatchRows(): Promise<Array<Record<string, unknown>>> {
   const rows = await env.accessor.queryAuditLog({
