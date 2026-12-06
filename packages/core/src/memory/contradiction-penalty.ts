@@ -34,8 +34,8 @@ import {
   restoreContradictionPenaltiesNative,
 } from '../store/memory-accessor.js';
 
-/** Quality lowered from the contradicted entry of a pair, once per pair. */
-export const CONTRADICTION_PENALTY = 0.15;
+/** Quality lowered from the contradicted entry of a pair, once per pair (defined with the derived score). */
+export { CONTRADICTION_PENALTY } from './quality-scoring.js';
 
 /** Durable record of one penalty run, written before its first write. */
 export interface ContradictionPenaltyReceipt {

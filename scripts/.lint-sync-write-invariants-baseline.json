@@ -317,10 +317,6 @@
     "packages/core/src/memory/sleep-consolidation.ts :: silent:counter": {
       "reason": "T14639: the sleep near-duplicate merge (T14599) now runs each pair in one savepoint; the Error aborts a pair whose evicted row stopped being active, and citation_count = citation_count + ? moves the evicted row's citations to the kept row (reversed from the supersedes edge provenance). No registry invariant covers consolidation merges; burn-down T12946.",
       "count": 1
-    },
-    "packages/core/src/memory/brain-lifecycle.ts :: silent:cascade": {
-      "reason": "T12946 burn-down; T13059 made dream Step 2 (recomputeQualityScores) read cited brain_observations/brain_learnings rows and rewrite each row's quality_score from that row's own stored columns only, writing only rows whose derived score changed; no other row or table is touched.",
-      "count": 4
     }
   },
   "sites": {
@@ -776,7 +772,7 @@
     "packages/core/src/memory/brain-consolidator.ts :: silent:counter": 1,
     "packages/core/src/memory/brain-doctor.ts :: Error": 4,
     "packages/core/src/memory/brain-embedding.ts :: Error": 1,
-    "packages/core/src/memory/brain-lifecycle.ts :: silent:cascade": 4,
+    "packages/core/src/memory/brain-lifecycle.ts :: silent:cascade": 3,
     "packages/core/src/memory/brain-links.ts :: Error": 7,
     "packages/core/src/memory/brain-noise-detector.ts :: silent:cascade": 1,
     "packages/core/src/memory/brain-purge.ts :: Error": 1,
