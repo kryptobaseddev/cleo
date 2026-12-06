@@ -10,12 +10,14 @@
  *   MH-3: an old complete attempt is overdue with its age and last attempt (AC1)
  *   MH-4: a failed attempt newer than the last success is failing, with its named code (AC1)
  *   MH-5: a visit that failed before writing a row is recorded and shown (no-row failure)
- *   MH-6: the scheduler unit is checked at the launchd / systemd path
+ *   MH-6: a project with no store fails E_BRAIN_STORE_MISSING; the watchdog names it
+ *   MH-7: doctor and the watchdog on a project with no cleo.db create no store (read-only)
  *
  * @task T14751
  */
 
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -35,11 +37,6 @@ vi.mock('../../store/sqlite.js', async (importOriginal) => {
 });
 
 const HOUR = 60 * 60 * 1000;
-const NOT_INSTALLED = {
-  installed: false,
-  path: '/home/u/.config/systemd/user/cleo-maintain.timer',
-};
-const INSTALLED = { installed: true, path: '/home/u/.config/systemd/user/cleo-maintain.timer' };
 const roots: string[] = [];
 let savedCleoDir: string | undefined;
 let savedCleoRoot: string | undefined;
@@ -69,9 +66,15 @@ async function attempt(root: string, outcome: 'complete' | { error: string }): P
   await new Promise((resolve) => setTimeout(resolve, 5));
 }
 
-async function health(root: string, nowOffsetMs = 0, scheduler = INSTALLED) {
+async function health(root: string, nowOffsetMs = 0) {
   const { readProjectMaintainHealth } = await import('../maintain-health.js');
-  return readProjectMaintainHealth(root, { now: Date.now() + nowOffsetMs, scheduler });
+  return readProjectMaintainHealth(root, { now: Date.now() + nowOffsetMs });
+}
+
+/** Create the project store (empty of attempt rows), as `cleo init` would. */
+async function createStore(root: string): Promise<void> {
+  const { getDb } = await import('../../store/sqlite.js');
+  await getDb(root);
 }
 
 beforeEach(() => {
@@ -98,14 +101,14 @@ afterEach(async () => {
 describe('steward watchdog (T14751)', () => {
   it('MH-1: a store with no attempt row is overdue (never maintained), in briefing and doctor', async () => {
     const { path } = await makeProject('never');
+    await createStore(path);
     const { maintainHealthLine } = await import('../maintain-health.js');
-    const h = await health(path, 0, NOT_INSTALLED);
+    const h = await health(path);
 
     expect(h).toMatchObject({ state: 'overdue', overdue: true, ageMs: null, lastAttempt: null });
     const line = maintainHealthLine(h);
     expect(line).toContain('W_MAINTENANCE_OVERDUE: BRAIN maintenance has never run');
     expect(line).toContain('no attempt recorded');
-    expect(line).toContain(`scheduler unit not installed (${NOT_INSTALLED.path})`);
     expect(line).toContain('Fix: `cleo maintain`');
 
     const { computeBriefing } = await import('../../sessions/briefing.js');
@@ -177,6 +180,7 @@ describe('steward watchdog (T14751)', () => {
 
   it('MH-5: a visit that failed before writing an attempt row is recorded and shown', async () => {
     const target = await makeProject('norow');
+    await createStore(target.path);
     open.fail = true;
     const { maintainProject } = await import('../maintain.js');
     const report = await maintainProject(target);
@@ -196,25 +200,38 @@ describe('steward watchdog (T14751)', () => {
     expect(maintainHealthLine(h)).toContain('E_MAINTAIN_STORE_FAILED: store locked by a test');
   });
 
-  it('MH-6: the scheduler unit is the launchd plist on macOS and the systemd timer elsewhere', async () => {
-    const home = await mkdtemp(join(tmpdir(), 'cleo-maintain-home-'));
-    roots.push(home);
-    const { maintainSchedulerStatus } = await import('../maintain-health.js');
+  it('MH-6: a project with no store fails E_BRAIN_STORE_MISSING and the watchdog names it', async () => {
+    const target = await makeProject('storeless');
+    const { maintainProject } = await import('../maintain.js');
+    const report = await maintainProject(target);
+    expect(report).toMatchObject({ status: 'failed', code: 'E_BRAIN_STORE_MISSING' });
+    expect(report.attemptId).toBeUndefined();
 
-    const mac = maintainSchedulerStatus({}, 'darwin', home);
-    expect(mac).toEqual({
-      installed: false,
-      path: join(home, 'Library', 'LaunchAgents', 'io.cleocode.maintain.plist'),
-    });
-    await mkdir(join(home, 'Library', 'LaunchAgents'), { recursive: true });
-    await writeFile(mac.path ?? '', '<plist/>');
-    expect(maintainSchedulerStatus({}, 'darwin', home).installed).toBe(true);
+    const { maintainHealthLine } = await import('../maintain-health.js');
+    const h = await health(target.path);
+    expect(h.state).toBe('no-store');
+    expect(h.lastFailure?.code).toBe('E_BRAIN_STORE_MISSING');
+    const line = maintainHealthLine(h);
+    expect(line).toMatch(
+      /^W_MAINTENANCE_NO_STORE: BRAIN maintenance cannot run: no project store at /,
+    );
+    expect(line).toContain('last failure');
+    expect(line).toContain('E_BRAIN_STORE_MISSING');
+    expect(existsSync(join(target.path, '.cleo', 'cleo.db'))).toBe(false);
+  });
 
-    const xdg = join(home, 'xdg');
-    expect(maintainSchedulerStatus({ XDG_CONFIG_HOME: xdg }, 'linux', home)).toEqual({
-      installed: false,
-      path: join(xdg, 'systemd', 'user', 'cleo-maintain.timer'),
-    });
-    expect(maintainSchedulerStatus({}, 'win32', home)).toEqual({ installed: null, path: null });
+  it('MH-7: doctor and the watchdog on a project with no cleo.db create no store', async () => {
+    const { path } = await makeProject('readonly');
+    const before = (await readdir(join(path, '.cleo'))).sort();
+
+    const h = await health(path);
+    expect(h.state).toBe('no-store');
+
+    const { getSystemHealth } = await import('../../system/health.js');
+    const check = (await getSystemHealth(path)).checks.find((c) => c.name === 'brain_maintenance');
+    expect(check?.status).toBe('info');
+    expect(check?.message).toContain('W_MAINTENANCE_NO_STORE');
+
+    expect((await readdir(join(path, '.cleo'))).sort()).toEqual(before);
   });
 });

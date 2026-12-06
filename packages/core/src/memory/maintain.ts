@@ -317,10 +317,12 @@ export async function maintainProject(
     const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
     await assertProjectBrainStore(target.path);
   } catch (err) {
-    return report('failed', {
+    const failed = report('failed', {
       code: MAINTAIN_FAIL_NO_BRAIN_STORE,
       message: err instanceof Error ? err.message : String(err),
     });
+    recordNoRowFailure(cleoDir, failed);
+    return failed;
   }
 
   const { tryAcquireDreamLock, stopOnLockLoss } = await import('./dream-lock.js');
