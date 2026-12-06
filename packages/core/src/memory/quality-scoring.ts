@@ -255,3 +255,69 @@ export function computeObservationQuality(params: ObservationQualityInput): numb
 function clamp(score: number): number {
   return Math.min(1.0, Math.max(0.0, score));
 }
+
+// ============================================================================
+// Dream-cycle recompute (Step 2)
+// ============================================================================
+
+/** Citation boost per citation in the dream-cycle recompute. */
+const CITATION_BOOST_PER_CITATION = 0.01;
+/** Maximum total citation boost in the dream-cycle recompute. */
+const CITATION_BOOST_CAP = 0.15;
+/** Age penalty per full 30 days for unverified entries in the dream-cycle recompute. */
+const AGE_PENALTY_PER_MONTH = 0.01;
+/** Maximum total age penalty in the dream-cycle recompute. */
+const AGE_PENALTY_CAP = 0.1;
+/** Milliseconds in the 30-day age step. */
+const AGE_STEP_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Stored inputs the dream-cycle quality recompute reads besides the content score. */
+export interface RecomputedQualityInput {
+  /** Content score from the insert-time formula for the row's table. */
+  baseScore: number;
+  /** Stored `citation_count`. */
+  citationCount: number;
+  /** Stored `created_at` (SQLite `YYYY-MM-DD HH:MM:SS` UTC or ISO 8601). */
+  createdAt: string | null;
+  /** Stored `verified` flag. */
+  verified: boolean;
+}
+
+/**
+ * Derive the quality score the dream cycle stores for a cited entry (T13059).
+ *
+ * The score is a pure function of stored inputs and `now`, so running the
+ * recompute again yields the same value and writes nothing:
+ *
+ *   score = clamp(baseScore + citationBoost - agePenalty)
+ *
+ * - `baseScore`: the insert-time content formula ({@link computeObservationQuality}
+ *   or {@link computeLearningQuality}) over the row's stored columns.
+ * - `citationBoost`: +0.01 per citation, capped at +0.15.
+ * - `agePenalty`: 0 for verified entries; otherwise -0.01 per full 30 days
+ *   since `createdAt`, capped at -0.10. An unparseable date counts as age 0.
+ *
+ * The result is rounded to 4 decimals so float noise never reads as a change.
+ *
+ * @param input - Stored inputs of the row
+ * @param now - Reference time in epoch milliseconds
+ * @returns Score in [0.0, 1.0]
+ */
+export function computeRecomputedQuality(input: RecomputedQualityInput, now: number): number {
+  const citationBoost = Math.min(
+    CITATION_BOOST_CAP,
+    Math.max(0, input.citationCount) * CITATION_BOOST_PER_CITATION,
+  );
+  let agePenalty = 0;
+  if (!input.verified && input.createdAt) {
+    const iso = input.createdAt.includes('T')
+      ? input.createdAt
+      : `${input.createdAt.replace(' ', 'T')}Z`;
+    const created = Date.parse(iso);
+    if (Number.isFinite(created) && now > created) {
+      const months = Math.floor((now - created) / AGE_STEP_MS);
+      agePenalty = Math.min(AGE_PENALTY_CAP, months * AGE_PENALTY_PER_MONTH);
+    }
+  }
+  return Math.round(clamp(input.baseScore + citationBoost - agePenalty) * 10_000) / 10_000;
+}

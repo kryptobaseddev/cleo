@@ -20,12 +20,23 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { getLogger } from '../logger.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
+import {
+  BRAIN_MEMORY_TIERS,
+  BRAIN_SOURCE_CONFIDENCE,
+  type BrainMemoryTier,
+  type BrainSourceConfidence,
+} from '../store/schema/memory-schema.js';
 import { typedAll } from '../store/typed-query.js';
 import type { PruneSweepReceipt, PruneSweepResult } from './brain-maintenance.js';
 import type { BrainConsolidationObservationRow } from './brain-row-types.js';
 import type { PruneStaleHistoryResult } from './brain-stdp.js';
 import { EDGE_TYPES } from './edge-types.js';
 import { autoRowExclusionClause } from './eligibility.js';
+import {
+  computeLearningQuality,
+  computeObservationQuality,
+  computeRecomputedQuality,
+} from './quality-scoring.js';
 
 /** Result from applying temporal decay. */
 export interface DecayResult {
@@ -1655,51 +1666,148 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
 // Quality Recompute (Step 2)
 // ============================================================================
 
+/** Row shape the Step 2 recompute reads from brain_observations. */
+interface QualityObservationRow {
+  id: string;
+  title: string | null;
+  narrative: string | null;
+  source_confidence: string | null;
+  memory_tier: string | null;
+  citation_count: number;
+  created_at: string | null;
+  verified: number;
+  quality_score: number | null;
+}
+
+/** Row shape the Step 2 recompute reads from brain_learnings. */
+interface QualityLearningRow {
+  id: string;
+  insight: string;
+  confidence: number | null;
+  actionable: number;
+  application: string | null;
+  source_confidence: string | null;
+  memory_tier: string | null;
+  citation_count: number;
+  created_at: string | null;
+  verified: number;
+  quality_score: number | null;
+}
+
+/** Narrow a stored `source_confidence` value; unknown or NULL reads as the insert default. */
+function asSourceConfidence(value: string | null): BrainSourceConfidence {
+  return BRAIN_SOURCE_CONFIDENCE.find((c) => c === value) ?? 'agent';
+}
+
+/** Narrow a stored `memory_tier` value; NULL reads as 'medium' (legacy rows, per schema). */
+function asMemoryTier(value: string | null): BrainMemoryTier {
+  return BRAIN_MEMORY_TIERS.find((t) => t === value) ?? 'medium';
+}
+
+/** True when a stored score already equals the derived one. */
+function sameScore(stored: number | null, derived: number): boolean {
+  return stored !== null && Math.abs(stored - derived) < 1e-9;
+}
+
 /**
- * Recompute quality scores factoring in current citation count and age.
+ * Recompute quality scores of cited entries from their stored inputs (T13059).
  *
- * Applies a citation boost: +0.01 per citation, capped at +0.15.
- * Applies age decay only on episodic entries (observations, episodic learnings).
+ * Each live (`invalid_at IS NULL`) observation and learning with
+ * `citation_count > 0` gets the score {@link computeRecomputedQuality} derives
+ * from its content columns, citation count, age and `verified` flag. The score
+ * never builds on the stored `quality_score`, so repeated runs do not ratchet
+ * it upward. A row is written, and its `updated_at` touched, only when its
+ * derived score differs from the stored one: a second run writes nothing and
+ * adds nothing to the sync journal.
+ *
+ * Uncited entries keep their insert-time score.
  *
  * @param projectRoot - Project root for brain.db resolution
- * @returns Count of entries updated
+ * @param nowMs - Reference time in epoch milliseconds (defaults to now)
+ * @returns Count of entries whose score changed
  */
-async function recomputeQualityScores(projectRoot: string): Promise<number> {
+export async function recomputeQualityScores(
+  projectRoot: string,
+  nowMs: number = Date.now(),
+): Promise<number> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return 0;
 
   let updated = 0;
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const now = new Date(nowMs).toISOString().replace('T', ' ').slice(0, 19);
 
-  // Update observation quality: base + citation boost, min 0.0, max 1.0
-  // Only update entries with citation_count > 0 (others unchanged)
   try {
-    const stmt = nativeDb.prepare(`
-      UPDATE brain_observations
-      SET quality_score = MIN(1.0, COALESCE(quality_score, 0.5) + MIN(0.15, citation_count * 0.01)),
-          updated_at = ?
-      WHERE citation_count > 0
-        AND invalid_at IS NULL
-    `);
-    const r = stmt.run(now);
-    updated += typeof r.changes === 'number' ? r.changes : 0;
+    const rows = typedAll<QualityObservationRow>(
+      nativeDb.prepare(`
+        SELECT id, title, narrative, source_confidence, memory_tier, citation_count,
+               created_at, verified, quality_score
+        FROM brain_observations
+        WHERE citation_count > 0
+          AND invalid_at IS NULL
+      `),
+    );
+    const write = nativeDb.prepare(
+      'UPDATE brain_observations SET quality_score = ?, updated_at = ? WHERE id = ?',
+    );
+    for (const row of rows) {
+      const derived = computeRecomputedQuality(
+        {
+          baseScore: computeObservationQuality({
+            text: row.narrative ?? row.title ?? '',
+            title: row.title,
+            sourceConfidence: asSourceConfidence(row.source_confidence),
+            memoryTier: asMemoryTier(row.memory_tier),
+          }),
+          citationCount: row.citation_count,
+          createdAt: row.created_at,
+          verified: row.verified === 1,
+        },
+        nowMs,
+      );
+      if (sameScore(row.quality_score, derived)) continue;
+      write.run(derived, now, row.id);
+      updated++;
+    }
   } catch {
     /* table may not have all columns — best-effort */
   }
 
-  // Same for learnings
   try {
-    const stmt = nativeDb.prepare(`
-      UPDATE brain_learnings
-      SET quality_score = MIN(1.0, COALESCE(quality_score, 0.5) + MIN(0.15, citation_count * 0.01)),
-          updated_at = ?
-      WHERE citation_count > 0
-        AND invalid_at IS NULL
-    `);
-    const r = stmt.run(now);
-    updated += typeof r.changes === 'number' ? r.changes : 0;
+    const rows = typedAll<QualityLearningRow>(
+      nativeDb.prepare(`
+        SELECT id, insight, confidence, actionable, application, source_confidence, memory_tier,
+               citation_count, created_at, verified, quality_score
+        FROM brain_learnings
+        WHERE citation_count > 0
+          AND invalid_at IS NULL
+      `),
+    );
+    const write = nativeDb.prepare(
+      'UPDATE brain_learnings SET quality_score = ?, updated_at = ? WHERE id = ?',
+    );
+    for (const row of rows) {
+      const derived = computeRecomputedQuality(
+        {
+          baseScore: computeLearningQuality({
+            confidence: row.confidence ?? 0.5,
+            actionable: row.actionable === 1,
+            insight: row.insight,
+            application: row.application,
+            sourceConfidence: asSourceConfidence(row.source_confidence),
+            memoryTier: asMemoryTier(row.memory_tier),
+          }),
+          citationCount: row.citation_count,
+          createdAt: row.created_at,
+          verified: row.verified === 1,
+        },
+        nowMs,
+      );
+      if (sameScore(row.quality_score, derived)) continue;
+      write.run(derived, now, row.id);
+      updated++;
+    }
   } catch {
     /* best-effort */
   }
