@@ -260,17 +260,12 @@ describe('pruneStaleHistory — T10348 retention discipline', () => {
   // Test 4: Acceptance criterion — 100k synthetic rows reduced to ≤ retention
   // ===========================================================================
 
-  it('AC4: 100k old plasticity + 100k old weight_history rows pruned by runConsolidation', async () => {
+  it('AC4: runConsolidation only reports old history; the explicit compaction removes it (T13062)', async () => {
     const db = await openBrainDb(tempDir);
 
-    // Per task spec acceptance criterion #4:
-    // "synthetic brain.db with 100k plasticity_events + 100k weight_history rows
-    //  older than retention; call runConsolidation(); assert ≤ retention rows remain."
-    //
-    // We use a smaller cap (10_000) so this test runs in seconds rather than
-    // hammering the disk with 100k physical INSERTs. The retention SQL path is
-    // identical regardless of row count — the assertion that age-old rows are
-    // deleted to within the cap is what matters.
+    // T10348 AC4 used a 100k synthetic store; 10_000 rows exercise the same SQL.
+    // Since T13062 the dream cycle never deletes: Step 9d is a dry run, and the
+    // rows go only through the explicit, receipted compactInvalidatedMemory.
     insertPlasticityEvents(db, 10_000, -60);
     insertWeightHistory(db, 10_000, -60);
 
@@ -279,17 +274,22 @@ describe('pruneStaleHistory — T10348 retention discipline', () => {
 
     expect(result.historyRetention).toBeDefined();
     expect(result.historyRetention?.skipped).toBe(false);
+    expect(result.historyRetention?.dryRun).toBe(true);
     expect(result.historyRetention?.plasticityEventsDeleted).toBe(10_000);
     expect(result.historyRetention?.weightHistoryDeleted).toBe(10_000);
 
-    const pe = db.prepare('SELECT COUNT(*) AS cnt FROM brain_plasticity_events').get() as {
-      cnt: number;
-    };
-    const wh = db.prepare('SELECT COUNT(*) AS cnt FROM brain_weight_history').get() as {
-      cnt: number;
-    };
-    expect(pe.cnt).toBe(0);
-    expect(wh.cnt).toBe(0);
+    const count = (table: string): number =>
+      (db.prepare(`SELECT COUNT(*) AS cnt FROM ${table}`).get() as { cnt: number }).cnt;
+    expect(count('brain_plasticity_events')).toBe(10_000);
+    expect(count('brain_weight_history')).toBe(10_000);
+
+    const { compactInvalidatedMemory } = await import('../brain-maintenance.js');
+    const compacted = await compactInvalidatedMemory(tempDir, { apply: true });
+    expect(compacted.history.plasticityEventsDeleted).toBe(10_000);
+    expect(compacted.history.weightHistoryDeleted).toBe(10_000);
+    expect(compacted.receiptPath).toBeTruthy();
+    expect(count('brain_plasticity_events')).toBe(0);
+    expect(count('brain_weight_history')).toBe(0);
   }, 30_000);
 
   // ===========================================================================

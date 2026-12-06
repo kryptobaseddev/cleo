@@ -93,10 +93,20 @@ describe('dedupePatterns', () => {
     // Should have removed 2 rows (kept 1)
     expect(removed).toBe(2);
 
-    // Only the oldest (P-dup-1) should remain
+    // Only the oldest (P-dup-1) should remain current
     const remaining = nativeDb
-      .prepare('SELECT id, occurrence_count, last_seen_at FROM brain_patterns WHERE id LIKE ?')
+      .prepare(
+        'SELECT id, occurrence_count, last_seen_at FROM brain_patterns WHERE id LIKE ? AND invalid_at IS NULL',
+      )
       .all('P-dup-%') as Array<{ id: string; occurrence_count: number; last_seen_at: string }>;
+
+    // The duplicates are invalidated, never deleted (T13062)
+    const invalidated = nativeDb
+      .prepare(
+        'SELECT id FROM brain_patterns WHERE id LIKE ? AND invalid_at IS NOT NULL ORDER BY id',
+      )
+      .all('P-dup-%') as Array<{ id: string }>;
+    expect(invalidated.map((r) => r.id)).toEqual(['P-dup-2', 'P-dup-3']);
 
     expect(remaining).toHaveLength(1);
     expect(remaining[0].id).toBe('P-dup-1');

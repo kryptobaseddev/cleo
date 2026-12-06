@@ -172,7 +172,7 @@ describe('T690 — applyHomeostaticDecay (Step 9c, real SQLite)', () => {
     expect(edge!.weight).toBeLessThan(0.8);
   });
 
-  it('T690-2: edge with weight below pruneThreshold post-decay is deleted + brain_weight_history row written', async () => {
+  it('T690-2: edge with weight below pruneThreshold post-decay is pruned to weight 0 (kept, T13062) + brain_weight_history row written', async () => {
     const nativeDb = await setupDb(tempDir);
 
     // Insert a hebbian edge reinforced 60 days ago at weight=0.06
@@ -196,14 +196,23 @@ describe('T690 — applyHomeostaticDecay (Step 9c, real SQLite)', () => {
     expect(result.edgesPruned).toBe(1);
     expect(result.edgesDecayed).toBe(0);
 
-    // Edge must be deleted
+    // Edge is kept at weight 0, never deleted (T13062)
     const edge = nativeDb
       .prepare(
         `SELECT weight FROM brain_page_edges
          WHERE from_id = 'obs:prune-A' AND to_id = 'obs:prune-B'`,
       )
-      .get();
-    expect(edge).toBeUndefined();
+      .get() as { weight: number } | undefined;
+    expect(edge?.weight).toBe(0);
+
+    // A pruned edge is no longer a candidate: a second pass leaves it alone
+    const again = await applyHomeostaticDecay(tempDir, {
+      decayRatePerDay: 0.02,
+      gracePeriodDays: 7,
+      pruneThreshold: 0.05,
+    });
+    expect(again.edgesPruned).toBe(0);
+    expect(again.edgesDecayed).toBe(0);
 
     // brain_weight_history row with event_kind='prune' must exist
     let historyRow: unknown;
@@ -600,15 +609,15 @@ describe('T694 — runConsolidation pipeline (real SQLite, no mocks)', () => {
     expect(result.homeostaticDecay).toBeDefined();
     expect(result.homeostaticDecay!.edgesPruned).toBeGreaterThanOrEqual(1);
 
-    // The old edge should be gone (pruned by 9c)
+    // The old edge is pruned by 9c to weight 0 and kept (T13062)
     const nativeDb2 = await setupDb(tempDir);
     const prunedEdge = nativeDb2
       .prepare(
         `SELECT weight FROM brain_page_edges
          WHERE from_id = 'obs:old-prune-X' AND to_id = 'obs:old-prune-Y'`,
       )
-      .get();
-    expect(prunedEdge).toBeUndefined();
+      .get() as { weight: number } | undefined;
+    expect(prunedEdge?.weight).toBe(0);
   });
 
   it('T694-3: all three sub-steps are individually try/caught — one failure does not abort pipeline', async () => {

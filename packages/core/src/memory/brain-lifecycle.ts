@@ -21,7 +21,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { getLogger } from '../logger.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { typedAll } from '../store/typed-query.js';
+import type { PruneSweepResult } from './brain-maintenance.js';
 import type { BrainConsolidationObservationRow } from './brain-row-types.js';
+import type { PruneStaleHistoryResult } from './brain-stdp.js';
 import { EDGE_TYPES } from './edge-types.js';
 import { autoRowExclusionClause } from './eligibility.js';
 
@@ -886,24 +888,22 @@ export interface RunConsolidationResult {
   };
   /**
    * Homeostatic decay result from step 9c (T690).
-   * Counts edges that had their weight reduced (decayed) and edges deleted (pruned).
+   * Counts edges that had their weight reduced (decayed) and edges pruned to
+   * weight 0 (kept, never deleted — T13062).
    */
   homeostaticDecay?: {
     edgesDecayed: number;
     edgesPruned: number;
   };
   /**
-   * Retention prune result from step 9d (T10348).
-   * Counts rows deleted from brain_plasticity_events and brain_weight_history.
-   * Populated when retention pruning ran. `skipped:true` indicates the
-   * operator-override env var (`CLEO_BRAIN_HISTORY_RETENTION_DAYS=0`)
-   * disabled the step.
+   * Retention report from step 9d (T10348 · T13062).
+   * The dream cycle never deletes history: this is a dry run counting the
+   * brain_plasticity_events and brain_weight_history rows past retention,
+   * which only the explicit `cleo brain compact --apply` removes. `skipped:true`
+   * indicates the operator-override env var
+   * (`CLEO_BRAIN_HISTORY_RETENTION_DAYS=0`) disabled the step.
    */
-  historyRetention?: {
-    plasticityEventsDeleted: number;
-    weightHistoryDeleted: number;
-    skipped: boolean;
-  };
+  historyRetention?: PruneStaleHistoryResult;
   /**
    * Outcome correlation result from Step 9a.5 (T994).
    * Populated when correlateOutcomes ran during consolidation.
@@ -949,15 +949,14 @@ export interface RunConsolidationResult {
     insightsStored: number;
   };
   /**
-   * Hard-sweeper result from Step 9f (T995).
-   * Deletes confirmed noise: prune_candidate=1 AND quality<0.2 AND citations=0 AND age>30d.
+   * Prune sweep result from Step 9f (T995 · T13062).
+   * Invalidates (sets `invalid_at` on) confirmed noise: prune_candidate=1 AND
+   * quality<0.2 AND citations=0 AND age>30d; never deletes. Carries the
+   * receipt of invalidated ids, stored with this run in
+   * brain_consolidation_events (Step 9e).
    * Populated when the step ran (always in runConsolidation — best-effort).
    */
-  pruneSweep?: {
-    deleted: number;
-    wouldDelete: number;
-    dryRun: boolean;
-  };
+  pruneSweep?: PruneSweepResult;
   /**
    * Tier-2 attention consolidation result from Step 9g (T11382 · Epic T11289).
    *
@@ -997,10 +996,13 @@ export interface RunConsolidationResult {
  *   9a. R-STDP reward backfill — assign reward_signal from task outcomes (T681)
  *   9a.5. Outcome correlation — correlateOutcomes quality adjustments (T994)
  *   9b. STDP timing-dependent plasticity — apply Δw using reward_signal (T679)
- *   9c. Homeostatic decay — synaptic scaling + pruning (T690)
- *   9d. History retention — prune brain_plasticity_events + brain_weight_history (T10348)
+ *   9c. Homeostatic decay — synaptic scaling; pruned edges drop to weight 0 (T690)
+ *   9d. History retention — report rows past retention; never deletes (T10348 · T13062)
  *   9e. Consolidation event log — INSERT into brain_consolidation_events (T694)
- *   9f. Hard-sweeper — DELETE prune_candidate=1 + quality<0.2 + citations=0 + age>30d (T995)
+ *   9f. Prune sweep — invalidate prune_candidate=1 + quality<0.2 + citations=0 + age>30d (T995)
+ *
+ * No step issues DELETE on a brain table (T13062): pruned rows are invalidated
+ * with a receipt, and purging is the explicit `cleo brain compact --apply`.
  *
  * All steps are BEST-EFFORT — any step failure is caught and logged to console.warn.
  *
@@ -1084,7 +1086,8 @@ export async function runConsolidation(
   }
 
   // Step 4b: Pattern near-duplicate dedup (T1896)
-  // Collapse rows with identical normalized title + same peer_id within a 1hr window.
+  // Collapse rows with identical normalized title + same peer_id within a 1hr window;
+  // duplicates are invalidated, never deleted (T13062).
   try {
     const { dedupePatterns } = await import('./brain-consolidator.js');
     result.patternDeduped = await dedupePatterns(projectRoot);
@@ -1220,7 +1223,8 @@ export async function runConsolidation(
 
   // Step 9c: Homeostatic decay — synaptic scaling + pruning (T690)
   // Applies exponential weight decay to hebbian/stdp edges idle beyond grace period.
-  // Prunes edges whose post-decay weight falls below min_weight=0.05.
+  // Edges whose post-decay weight falls below min_weight=0.05 drop to weight 0
+  // (kept, never deleted — T13062).
   // Runs AFTER Step 9b so that fresh LTP events are never immediately decayed.
   try {
     const { applyHomeostaticDecay } = await import('./brain-stdp.js');
@@ -1230,34 +1234,27 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 9c homeostatic decay failed:', err);
   }
 
-  // Step 9d: History retention — bound brain_plasticity_events + brain_weight_history (T10348)
-  // Prevents unbounded growth of STDP-driven append-only event logs that, per the
-  // T10301 RCA, grew 19K → 3.57M rows (182×) in 19 days and pushed brain.db to 1.7 GB.
-  // Two-stage prune: (1) age-based (rows older than retentionDays), (2) row-cap fallback
-  // if the table is still over its hard cap. Operator-overridable via
-  // CLEO_BRAIN_HISTORY_RETENTION_DAYS=0 (disable) or any positive integer (override window).
+  // Step 9d: History retention report — brain_plasticity_events + brain_weight_history (T10348)
+  // The T10301 RCA saw these append-only logs grow 19K → 3.57M rows in 19 days.
+  // The dream cycle makes only reversible changes (D11255, T13062), so this step
+  // is a dry run: it counts what `cleo brain compact --apply` would purge.
   // Best-effort — never blocks the pipeline.
   try {
     const { pruneStaleHistory } = await import('./brain-stdp.js');
-    const retentionResult = await pruneStaleHistory(projectRoot);
+    const retentionResult = await pruneStaleHistory(projectRoot, { dryRun: true });
     result.historyRetention = retentionResult;
   } catch (err) {
     console.warn('[consolidation] Step 9d history retention failed:', err); // json-stream-hygiene-allowed: matches Step 9a-9f best-effort console.warn pattern in this file
   }
 
-  // Step 9f: Hard-sweeper — autonomous DELETE for prune candidates (T995)
-  // Deletes rows satisfying ALL: prune_candidate=1 AND quality_score<0.2
-  // AND citation_count=0 AND age>30d. Runs BEFORE Step 9e so that the
-  // consolidation event log captures the sweep result in step_results_json.
+  // Step 9f: Prune sweep — invalidate prune candidates (T995 · T13062)
+  // Sets invalid_at on rows satisfying ALL: prune_candidate=1 AND quality_score<0.2
+  // AND citation_count=0 AND age>30d; never deletes. Runs BEFORE Step 9e so that
+  // the consolidation event log captures the sweep result and its receipt.
   // Best-effort — never blocks.
   try {
     const { runPruneSweep } = await import('./brain-maintenance.js');
-    const sweepResult = await runPruneSweep(projectRoot);
-    result.pruneSweep = {
-      deleted: sweepResult.deleted,
-      wouldDelete: sweepResult.wouldDelete,
-      dryRun: sweepResult.dryRun,
-    };
+    result.pruneSweep = await runPruneSweep(projectRoot, { dryRun: false });
   } catch (err) {
     console.warn('[consolidation] Step 9f prune sweep failed:', err);
   }

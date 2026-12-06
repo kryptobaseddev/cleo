@@ -417,18 +417,20 @@ function normalizePatternTitle(title: string): string {
  *   - `peer_id` is the same
  *   - `created_at` values fall within a configurable time window (default: 3600s / 1hr)
  *
- * The oldest row (earliest `created_at`) is kept. All others are deleted after
- * their `occurrence_count` is merged into the survivor and `last_seen_at` is
- * updated to the most-recent duplicate's timestamp.
+ * The oldest row (earliest `created_at`) is kept. All others are invalidated
+ * (`invalid_at` set, never deleted — T13062) after their `occurrence_count` is
+ * merged into the survivor and `last_seen_at` is updated to the most-recent
+ * duplicate's timestamp.
  *
  * All operations run inside a single SQLite transaction — either everything
  * succeeds or nothing changes.
  *
  * @param projectRoot - Project root directory for brain.db resolution
  * @param windowSeconds - Max seconds between rows to consider them duplicates (default 3600)
- * @returns Number of rows removed
+ * @returns Number of duplicate rows invalidated
  *
  * @task T1896
+ * @task T13062
  */
 export async function dedupePatterns(projectRoot: string, windowSeconds = 3600): Promise<number> {
   await getBrainDb(projectRoot);
@@ -500,6 +502,7 @@ export async function dedupePatterns(projectRoot: string, windowSeconds = 3600):
 
   // Apply dedup inside a single transaction
   let totalRemoved = 0;
+  const invalidatedAt = new Date().toISOString();
   nativeDb.prepare('BEGIN').run();
   try {
     for (const dg of dedupGroups) {
@@ -524,7 +527,9 @@ export async function dedupePatterns(projectRoot: string, windowSeconds = 3600):
         .run(summedCount, latestSeenAt, dg.keptId);
 
       for (const removedId of dg.removedIds) {
-        nativeDb.prepare('DELETE FROM brain_patterns WHERE id = ?').run(removedId);
+        nativeDb
+          .prepare('UPDATE brain_patterns SET invalid_at = ? WHERE id = ? AND invalid_at IS NULL')
+          .run(invalidatedAt, removedId);
         totalRemoved++;
       }
     }

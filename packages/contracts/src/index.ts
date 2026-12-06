@@ -279,6 +279,7 @@ export type {
   BrainLlmExtractionConfig,
   BrainMemoryBridgeConfig,
   BrainSummarizationConfig,
+  BrainSweeperConfig,
   BrainTieringConfig,
   ClaudeProviderConfig,
   ClaudeSpawnMode,
