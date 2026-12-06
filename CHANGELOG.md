@@ -1,5 +1,11 @@
 # Changelog
 
+## [2026.12.1] (2026-12-06)
+
+### Fixed
+
+- the merge sweep lets a later green main run stand in when the merge commit failed only on tests a later reviewer-verified PR changed and proved flaky, and names that PR in its reason _(provenance: [T14696](https://github.com/kryptobaseddev/cleo/search?q=T14696&type=commits))_
+
 ## [2026.11.22] (2026-11-29)
 
 ### Fixed
