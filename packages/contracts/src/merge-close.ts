@@ -293,9 +293,15 @@ export interface MergeSweepResult {
   openChecks?: Array<{
     prNumber: number;
     headSha: string;
-    /** `unmapped`: a named task is not in this store; no status was posted (T14711). */
+    /**
+     * `unmapped`: no named task is in this store, so no verdict was posted;
+     * a status this store posted earlier on the PR is superseded by a
+     * neutral `pending` one, never left standing (T14711).
+     */
     state: 'success' | 'failure' | 'unmapped';
     description: string;
+    /** Named task ids this store does not hold: a mapping note, never a failure (T14711). */
+    unmapped?: string[];
   }>;
   /** The upkeep run in the same sweep, when any ran. */
   hooks?: MergeSweepHooks;

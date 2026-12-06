@@ -2,17 +2,25 @@
 id: merge-close-wrong-root
 tasks: [T14711]
 kind: fix
-summary: "the merge sweep refuses, posting nothing, when the repository gh reads is another CLEO project, and reports a task this store does not hold as a mapping error instead of a failing cleo/merge-close status"
+summary: "the merge sweep refuses, posting nothing, unless the repository gh targets is the store's own, and reports a task this store does not hold as a mapping note instead of a failing cleo/merge-close status"
 ---
 
 A merge sweep run against the wrong CLEO root judged another project's PRs
 and set a failing `cleo/merge-close` status on every one ("T3684 is not a
 task in this store").
 
-- Before reading any PR, the sweep compares the tracked project identity
-  (`.cleo/project.json`, legacy `.cleo/project-id`) of the checkout `gh` runs
-  in with the store's own. When they differ it returns `swept: false` with the
-  reason, and posts no status or comment and records nothing.
+- Every merge-sweep `gh` call runs without `GH_REPO` or `GH_HOST`, so `gh`
+  targets the repository of the checkout it runs in.
+- Before reading any PR, the sweep refuses (`swept: false` with the reason; no
+  status, comment or record) when the checkout `gh` runs in carries another
+  tracked project id (`.cleo/project.json`, legacy `.cleo/project-id`) or none,
+  or when `gh repo view` from it names a repository other than the store's own
+  `origin` remote, or either cannot be resolved.
 - A `Closes:`/`Refs:` line naming a task the store does not hold is a mapping
-  error: the open-PR check reports `state: "unmapped"` and posts no status, and
-  a merged PR's outcome is `action: "unmapped"`, with no refusal comment.
+  note: the held tasks' status posts as before with the note appended. When no
+  named task is held, no verdict is posted (`state: "unmapped"`), and a status
+  this store posted earlier on that PR is superseded by a neutral `pending`
+  one. A merged PR's outcome for such a task is `action: "unmapped"`, with no
+  refusal comment.
+- The posted-status check reads every page of the head's statuses, so a head
+  with more than one page of contexts is no longer re-posted every sweep.

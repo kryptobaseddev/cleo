@@ -251,6 +251,18 @@ describe('cleo done', () => {
     });
   });
 
+  it("the 'all' target: --plan is refused naming its own --dry-run; --dry-run sweeps every PR (T14722)", async () => {
+    await runDone({ 'from-merge': 'all', plan: true });
+    expect(sweepMergedClosures).not.toHaveBeenCalled();
+    expect(cliError).toHaveBeenCalledWith(expect.stringMatching(/--dry-run/), 'E_INVALID_INPUT', {
+      fix: 'cleo done --from-merge all --dry-run',
+    });
+    expect(process.exitCode).toBe(2);
+    sweepMergedClosures.mockResolvedValue({ swept: true });
+    await runDone({ 'from-merge': 'all', 'dry-run': true });
+    expect(sweepMergedClosures).toHaveBeenCalledWith('/p', { force: true, dryRun: true });
+  });
+
   it('several ids: one batch record, completes only the recorded tasks, reports each (T12628)', async () => {
     recordTasksDone.mockResolvedValue([
       { taskId: 'T1', result: recorded },
