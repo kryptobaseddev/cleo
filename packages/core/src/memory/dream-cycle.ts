@@ -30,7 +30,7 @@
  * @see docs/spec/stdp-wire-up.md §4.5
  */
 
-import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
+import { getBrainNativeDb, openProjectBrainNativeDb } from '../store/memory-sqlite.js';
 
 // ============================================================================
 // Constants (Phase 5 hardcoded defaults; config-based tuning is Phase 6+)
@@ -383,16 +383,16 @@ export async function checkAndDream(
     return { triggered: false, tier: null, skippedReason: AUTO_DREAM_OFF_REASON };
   }
 
-  // Ensure brain.db is open before calling synchronous trigger helpers.
-  // getBrainDb is idempotent — safe to call when DB is already open.
+  // Open THIS project's store before the synchronous trigger helpers. T14748:
+  // a missing store is skipped with its named reason, never counted as 0 new
+  // observations (opening it would create an empty one).
   try {
-    await getBrainDb(projectRoot);
-  } catch {
-    // If we can't open the DB, triggers can't fire — return skipped
+    await openProjectBrainNativeDb(projectRoot);
+  } catch (err) {
     return {
       triggered: false,
       tier: null,
-      skippedReason: 'brain.db unavailable',
+      skippedReason: err instanceof Error ? err.message : 'brain.db unavailable',
     };
   }
 
@@ -543,10 +543,11 @@ export async function getDreamStatus(projectRoot: string): Promise<DreamStatus> 
   const autoDreamEnabled = await isAutoDreamEnabled(projectRoot);
   const autoDreamSkippedReason = autoDreamEnabled ? null : AUTO_DREAM_OFF_REASON;
 
-  // Ensure brain.db is open so synchronous helpers can access it.
+  // Open THIS project's store so synchronous helpers can read it (T14748: a
+  // missing store is reported by name, not as zero observations).
   try {
-    await getBrainDb(projectRoot);
-  } catch {
+    await openProjectBrainNativeDb(projectRoot);
+  } catch (err) {
     // DB unavailable — return degraded status
     return {
       lastConsolidatedAt: null,
@@ -555,7 +556,7 @@ export async function getDreamStatus(projectRoot: string): Promise<DreamStatus> 
       tickLoopAlive: false,
       lastTickAt: null,
       dreamInFlight,
-      lastError: 'brain.db unavailable',
+      lastError: err instanceof Error ? err.message : 'brain.db unavailable',
       autoDreamEnabled,
       autoDreamSkippedReason,
       isOverdue: false,

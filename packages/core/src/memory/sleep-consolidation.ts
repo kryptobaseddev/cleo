@@ -1339,15 +1339,12 @@ async function runDreamerUpgrade(projectRoot: string): Promise<DreamerUpgradeRes
       import('./specialists.js'),
     ]);
 
-  const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
+  const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
   // T13066: resolve THIS project's store; the ambient lookup is null (or
   // another project's) when more than one project is open, e.g. the daemon.
-  const nativeDb = getBrainNativeDb(projectRoot);
-
-  if (!nativeDb) {
-    console.warn('[dreamer-upgrade] No database available; skipping all steps.');
-    return result;
-  }
+  // T14748: a missing store throws E_BRAIN_STORE_MISSING naming the project,
+  // which the caller records, instead of returning all-zero counts.
+  const nativeDb = await openProjectBrainNativeDb(projectRoot);
 
   // Fetch recent observations (up to 100) with their current-model embeddings
   // (T13740: vectors of another model are not comparable). Registration is free.

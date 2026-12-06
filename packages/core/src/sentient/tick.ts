@@ -1360,13 +1360,28 @@ export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
     Promise.resolve()
       .then(async () => {
         try {
+          // T14748: THIS project's store; a missing one throws by name.
+          const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
+          const db = await openProjectBrainNativeDb(options.projectRoot);
           const { hasQueuePending } = await import('../deriver/status.js');
-          if (hasQueuePending()) {
+          if (hasQueuePending({ db })) {
             const { runDeriverBatch: _runDeriverBatch } = await import('../deriver/consumer.js');
-            await _runDeriverBatch(options.projectRoot);
+            await _runDeriverBatch(options.projectRoot, { db });
           }
-        } catch {
-          // Deriver is best-effort: log nothing, never block.
+        } catch (err) {
+          // Deriver is best-effort and never blocks the tick, but a failure
+          // (e.g. E_BRAIN_STORE_MISSING) is recorded, not read as an empty queue.
+          pushWarning({
+            // @sync-invariant none:local-only the warning reports a background deriver batch that did not run; nothing is rejected
+            code: 'W_DERIVER_BATCH_FAILED',
+            message: 'sentient/tick: deriver batch failed',
+            severity: 'warn',
+            context: {
+              source: 'sentient/tick',
+              projectRoot: options.projectRoot,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          });
         }
       })
       .catch(() => {

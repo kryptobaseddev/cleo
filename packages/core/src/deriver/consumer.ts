@@ -20,7 +20,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { getBrainNativeDb } from '../store/memory-sqlite.js';
+import { openProjectBrainNativeDb } from '../store/memory-sqlite.js';
 import { deriveItem } from './deriver.js';
 import { claimNextItem, completeItem, failItem, recoverStaleItems } from './queue-manager.js';
 
@@ -75,8 +75,12 @@ export interface DeriverBatchResult {
  * immediately with all-zero counts.
  *
  * @param projectRoot - Absolute path to project root (contains `.cleo/`).
+ *   Its own brain store is opened (T14748), never the ambient one.
  * @param options     - Batch size, workerId, db injection for tests.
  * @returns Summary counts for monitoring.
+ * @throws {CleoError} `E_BRAIN_STORE_MISSING` when `projectRoot` has no
+ *   brain store and no `db` was injected, so a caller tells a missing store
+ *   from an empty queue.
  *
  * @task T1145
  */
@@ -86,8 +90,10 @@ export async function runDeriverBatch(
 ): Promise<DeriverBatchResult> {
   const { batchSize = DEFAULT_BATCH_SIZE, workerId, db: injectedDb } = options;
 
-  // Get the database — use injected or real
-  const nativeDb = injectedDb !== undefined ? injectedDb : getBrainNativeDb();
+  // Use the injected db, else open THIS project's store (T14748): the ambient
+  // lookup is null or another project's store when several are open.
+  const nativeDb =
+    injectedDb !== undefined ? injectedDb : await openProjectBrainNativeDb(projectRoot);
 
   const result: DeriverBatchResult = {
     processed: 0,

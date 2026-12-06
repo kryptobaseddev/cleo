@@ -42,7 +42,9 @@
 
 // Type-only import for annotations. The runtime node:sqlite loading is handled
 // by openDualScopeDb() / openNativeDatabase() in their respective leaf modules.
+import { existsSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 // drizzle's node-sqlite factory loads lazily (./drizzle-node-sqlite.ts):
 // drizzle-orm/node-sqlite statically imports node:sqlite, so a top-level value
 // import would pull the native binding at module-load. The type import is erased.
@@ -52,6 +54,7 @@ import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 // DatabaseSync lifecycle, pragmas, and consolidated migrations. We extract the
 // native handle and re-wrap it with the legacy brain-schema drizzle instance so
 // existing callers (brainSchema.* queries) compile and run without change.
+import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
 import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 import { type ProjectStore, resolveDualScopeDbPath } from './dual-scope-db.js';
@@ -648,6 +651,41 @@ export function resetBrainDbState(): void {
  */
 export function getBrainNativeDb(cwd?: string): DatabaseSync | null {
   return boundProjectNative('brain', cwd);
+}
+
+/**
+ * Open the brain store of the named project and return its native handle, or
+ * fail naming the project.
+ *
+ * For background callers that act on a project they were handed (the sentient
+ * tick, brain maintenance, the dream cycle, usage tracking). The ambient
+ * lookup is null, or another project's store, when more than one project is
+ * open (the daemon), and opening a store that does not exist creates an empty
+ * one, so either way the caller would report "nothing to do". This refuses
+ * instead: a project with no `cleo.db` fails with `E_BRAIN_STORE_MISSING`, and
+ * the caller records that failure against the project.
+ *
+ * @param projectRoot - Absolute path of the project whose store is opened.
+ * @returns The live native handle of that project's brain store.
+ * @throws {CleoError} `E_BRAIN_STORE_MISSING` (exit 4) when the project has no
+ *   store, or its store could not be bound.
+ *
+ * @task T14748
+ */
+export async function openProjectBrainNativeDb(projectRoot: string): Promise<DatabaseSync> {
+  const dbPath = getBrainDbPath(projectRoot);
+  if (existsSync(dbPath)) {
+    await getBrainDb(projectRoot);
+    const nativeDb = getBrainNativeDb(projectRoot);
+    if (nativeDb) return nativeDb;
+  }
+  // @sync-invariant none:local-only no store handle, so nothing is read or written
+  // The message leads with the code: background callers record only it.
+  throw new CleoError(
+    ExitCode.NOT_FOUND,
+    `E_BRAIN_STORE_MISSING: no brain store for project ${projectRoot} (${dbPath})`,
+    { codeName: 'E_BRAIN_STORE_MISSING', fix: 'cleo doctor --all-projects' },
+  );
 }
 
 export type { NodeSQLiteDatabase };

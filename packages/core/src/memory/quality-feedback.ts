@@ -153,6 +153,7 @@ async function ensureUsageLogTable(projectRoot: string): Promise<void> {
  * @param used        - Whether the agent actually used this entry
  * @param taskId      - Optional task ID for outcome correlation
  * @param outcome     - Optional task outcome; defaults to 'unknown' until correlated
+ * @throws {CleoError} `E_BRAIN_STORE_MISSING` when `projectRoot` has no brain store.
  */
 export async function trackMemoryUsage(
   projectRoot: string,
@@ -163,11 +164,10 @@ export async function trackMemoryUsage(
 ): Promise<void> {
   if (!memoryId?.trim()) return;
 
+  // T14748: write THIS project's store, and fail by name when it has none.
+  const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
+  const nativeDb = await openProjectBrainNativeDb(projectRoot);
   await ensureUsageLogTable(projectRoot);
-
-  const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
-  const nativeDb = getBrainNativeDb();
-  if (!nativeDb) return;
 
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 

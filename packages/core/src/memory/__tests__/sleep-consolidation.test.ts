@@ -58,6 +58,14 @@ const {
 vi.mock('../../store/memory-sqlite.js', () => ({
   getBrainDb: mockGetBrainDb,
   getBrainNativeDb: mockGetBrainNativeDb,
+  // T14748: the dreamer upgrade opens the store through this helper, which
+  // throws E_BRAIN_STORE_MISSING when the project has none.
+  openProjectBrainNativeDb: async (root: string) => {
+    await mockGetBrainDb(root);
+    const db = mockGetBrainNativeDb(root);
+    if (!db) throw new Error(`E_BRAIN_STORE_MISSING: no brain store for project ${root}`);
+    return db;
+  },
 }));
 
 vi.mock('../learnings.js', () => ({

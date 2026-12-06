@@ -99,6 +99,12 @@ export interface BrainMaintenanceDeriverResult {
   failed: number;
   /** Number of stale in_progress items re-queued before the batch. */
   staleRequeued: number;
+  /**
+   * Why the batch did not run, e.g. `E_BRAIN_STORE_MISSING: No brain store
+   * for project …` (T14748). Absent when it ran; zero counts then mean an
+   * empty queue, never a failure.
+   */
+  error?: string;
 }
 
 /**
@@ -673,7 +679,8 @@ export async function runBrainMaintenance(
       deriverResult.staleRequeued = raw.staleRequeued;
       onProgress?.('deriver', 1, 1);
     } catch (err) {
-      log.warn({ err }, 'Deriver batch step failed');
+      deriverResult.error = err instanceof Error ? err.message : String(err);
+      log.warn({ err, projectRoot }, 'Deriver batch step failed');
     }
   }
 
