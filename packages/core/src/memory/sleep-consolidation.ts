@@ -13,9 +13,21 @@
  * + credential come from `config.llm.roles.consolidation` →
  * `config.llm.default` → `config.llm.daemon` → implicit fallback, and the
  * matching transport (Anthropic Messages, OpenAI chat-completions, or any
- * future api-mode) is selected automatically. No credential = silent no-op
- * for LLM steps; structural steps still run. All errors are caught and
+ * future api-mode) is selected automatically. All errors are caught and
  * logged — nothing here may block session end.
+ *
+ * ## Structural fallback (no model answered)
+ *
+ * When no credential resolves, or every model call fails, the run is
+ * conservative (T13063) and reports `degraded: true`:
+ *   - Prune stale (step 2) evicts nothing: every candidate is kept, because
+ *     only a model may judge which low-quality entries are worth losing.
+ *     `pruneStale.degraded` is set when candidates were kept for this reason.
+ *   - Merge duplicates (step 1) still merges pairs at or above the embedding
+ *     similarity threshold, keeping the higher-quality entry; each merge is a
+ *     `supersedes` chain with a rollback receipt (T14639), so it is reversible.
+ *   - Strengthen patterns (step 3) and generate insights (step 4) write
+ *     nothing without a model answer.
  *
  * ## Configuration
  *
@@ -80,6 +92,12 @@ const MAX_RESPONSE_TOKENS = 1024;
 
 /** Source tag written to brain_observations for sleep-consolidation results. */
 const SLEEP_SOURCE = 'sleep-consolidation';
+
+/** Per-run count of model calls that returned content (T13063). */
+interface LlmTracker {
+  /** Number of {@link callLlm} calls in this run that returned content. */
+  answered: number;
+}
 
 // ============================================================================
 // Internal row types
@@ -200,6 +218,11 @@ export interface PruneStaleResult {
   pruned: number;
   /** Number of entries the LLM decided to preserve. */
   preserved: number;
+  /**
+   * True when stale candidates existed but no model answered, so every
+   * candidate was kept and nothing was evicted (T13063).
+   */
+  degraded?: boolean;
 }
 
 /** Count of changes from the strengthen-patterns step. */
@@ -238,6 +261,12 @@ export interface DreamerUpgradeResult {
 export interface SleepConsolidationResult {
   /** Whether the run was enabled and fully attempted. */
   ran: boolean;
+  /**
+   * True when the run was attempted but no model call returned content (no
+   * credential, or every call failed): only the conservative structural
+   * fallback ran (T13063). False when disabled or when a model answered.
+   */
+  degraded: boolean;
   /** Step 1: merge duplicates. */
   mergeDuplicates: MergeDuplicatesResult;
   /** Step 2: prune stale entries. */
@@ -297,6 +326,7 @@ async function loadSleepConfig(projectRoot: string): Promise<SleepConsolidationC
  * Returns `null` when no credential is available or the call fails — callers
  * fall back to structural heuristics.
  *
+ * @param tracker - Run tracker; counts calls that returned content.
  * @param projectRoot - Project root for config + tier-5 credential lookup.
  * @param systemPrompt - System instruction for the LLM.
  * @param userContent - User message content.
@@ -304,6 +334,7 @@ async function loadSleepConfig(projectRoot: string): Promise<SleepConsolidationC
  * @task T9320
  */
 async function callLlm(
+  tracker: LlmTracker,
   projectRoot: string,
   systemPrompt: string,
   userContent: string,
@@ -313,7 +344,9 @@ async function callLlm(
     maxTokens: MAX_RESPONSE_TOKENS,
     signal: AbortSignal.timeout(30_000),
   });
-  return result?.content ?? null;
+  const content = result?.content ?? null;
+  if (content) tracker.answered++;
+  return content;
 }
 
 /**
@@ -434,8 +467,12 @@ function cosineSimilarity(a: Uint8Array | null, b: Uint8Array | null): number {
  * caller must roll its transaction back (T14648).
  *
  * @param projectRoot - Project root for brain.db resolution.
+ * @param tracker - Run tracker for model calls.
  */
-async function stepMergeDuplicates(projectRoot: string): Promise<MergeDuplicatesResult> {
+async function stepMergeDuplicates(
+  projectRoot: string,
+  tracker: LlmTracker,
+): Promise<MergeDuplicatesResult> {
   const { getBrainDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -510,7 +547,7 @@ async function stepMergeDuplicates(projectRoot: string): Promise<MergeDuplicates
   }
 
   let decisions: MergeDecision[] = [];
-  const rawResponse = await callLlm(projectRoot, systemPrompt, userContent);
+  const rawResponse = await callLlm(tracker, projectRoot, systemPrompt, userContent);
   if (rawResponse) {
     const parsed = parseJson<MergeDecision[]>(rawResponse);
     if (Array.isArray(parsed)) {
@@ -672,9 +709,14 @@ async function stepMergeDuplicates(projectRoot: string): Promise<MergeDuplicates
  * their low score. Preserved entries have their quality_score bumped to 0.5 so
  * they survive future prune passes.
  *
+ * With no model answer (no credential, a failed call, or an unparseable
+ * reply) nothing is evicted: every candidate is kept and the result is marked
+ * `degraded` (T13063).
+ *
  * @param projectRoot - Project root for brain.db resolution.
+ * @param tracker - Run tracker for model calls.
  */
-async function stepPruneStale(projectRoot: string): Promise<PruneStaleResult> {
+async function stepPruneStale(projectRoot: string, tracker: LlmTracker): Promise<PruneStaleResult> {
   const { getBrainDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -734,14 +776,14 @@ async function stepPruneStale(projectRoot: string): Promise<PruneStaleResult> {
     preserve: string[];
   }
 
-  let preserveIds = new Set<string>();
-  const rawResponse = await callLlm(projectRoot, systemPrompt, userContent);
-  if (rawResponse) {
-    const parsed = parseJson<PreserveDecision>(rawResponse);
-    if (parsed && Array.isArray(parsed.preserve)) {
-      preserveIds = new Set(parsed.preserve);
-    }
+  const rawResponse = await callLlm(tracker, projectRoot, systemPrompt, userContent);
+  const parsed = rawResponse ? parseJson<PreserveDecision>(rawResponse) : null;
+  // Only a model may judge what is worth losing: without a usable answer, keep
+  // every candidate (T13063).
+  if (!parsed || !Array.isArray(parsed.preserve)) {
+    return { pruned: 0, preserved: 0, degraded: true };
   }
+  const preserveIds = new Set(parsed.preserve);
 
   let pruned = 0;
   let preserved = 0;
@@ -784,10 +826,12 @@ async function stepPruneStale(projectRoot: string): Promise<PruneStaleResult> {
  * source='sleep-consolidation'. The original learnings are left intact.
  *
  * @param projectRoot - Project root for brain.db resolution.
+ * @param tracker - Run tracker for model calls.
  * @param contextEngine - Optional engine used to compress oversized learning batches.
  */
 async function stepStrengthenPatterns(
   projectRoot: string,
+  tracker: LlmTracker,
   contextEngine?: ContextEngine,
 ): Promise<StrengthenPatternsResult> {
   const { getBrainDb } = await import('../store/memory-sqlite.js');
@@ -865,7 +909,7 @@ async function stepStrengthenPatterns(
     patterns: Array<{ pattern: string; context: string; impact?: string }>;
   }
 
-  const rawResponse = await callLlm(projectRoot, systemPrompt, userContent);
+  const rawResponse = await callLlm(tracker, projectRoot, systemPrompt, userContent);
   if (!rawResponse) return { synthesized: candidates.length, patternsGenerated: 0 };
 
   const parsed = parseJson<SynthesisOutput>(rawResponse);
@@ -907,10 +951,12 @@ async function stepStrengthenPatterns(
  * and memory_tier='medium' (they represent synthesized knowledge).
  *
  * @param projectRoot - Project root for brain.db resolution.
+ * @param tracker - Run tracker for model calls.
  * @param contextEngine - Optional engine used to compress oversized cluster payloads.
  */
 async function stepGenerateInsights(
   projectRoot: string,
+  tracker: LlmTracker,
   contextEngine?: ContextEngine,
 ): Promise<GenerateInsightsResult> {
   const { getBrainDb } = await import('../store/memory-sqlite.js');
@@ -1038,7 +1084,7 @@ async function stepGenerateInsights(
     insights: Array<{ cluster: number; insight: string; confidence: number }>;
   }
 
-  const rawResponse = await callLlm(projectRoot, systemPrompt, userContent);
+  const rawResponse = await callLlm(tracker, projectRoot, systemPrompt, userContent);
   if (!rawResponse) return { clustersProcessed: validClusters.length, insightsStored: 0 };
 
   const parsed = parseJson<InsightOutput>(rawResponse);
@@ -1116,8 +1162,10 @@ async function stepGenerateInsights(
  *   3. Strengthen patterns — synthesize frequently-cited learnings into patterns
  *   4. Generate insights — extract cross-cutting insights from observation clusters
  *
- * Graceful degradation: when no Anthropic API key is available, LLM steps
- * silently skip their LLM call and fall back to structural heuristics.
+ * Graceful degradation: when no model answers (no credential, or every call
+ * fails), the run falls back to the conservative structural rules in the
+ * module header, evicts no prune candidate, and reports `degraded: true`
+ * (T13063).
  *
  * @param projectRoot - Project root directory for brain.db resolution.
  * @param contextEngine - Optional context engine for LLM-backed compression of
@@ -1135,6 +1183,7 @@ export async function runSleepConsolidation(
 ): Promise<SleepConsolidationResult> {
   const empty: SleepConsolidationResult = {
     ran: false,
+    degraded: false,
     mergeDuplicates: { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 },
     pruneStale: { pruned: 0, preserved: 0 },
     strengthenPatterns: { synthesized: 0, patternsGenerated: 0 },
@@ -1153,8 +1202,10 @@ export async function runSleepConsolidation(
     return empty;
   }
 
+  const tracker: LlmTracker = { answered: 0 };
   const result: SleepConsolidationResult = {
     ran: true,
+    degraded: false,
     mergeDuplicates: { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 },
     pruneStale: { pruned: 0, preserved: 0 },
     strengthenPatterns: { synthesized: 0, patternsGenerated: 0 },
@@ -1163,7 +1214,7 @@ export async function runSleepConsolidation(
 
   // Step 1: Merge duplicates
   try {
-    result.mergeDuplicates = await stepMergeDuplicates(projectRoot);
+    result.mergeDuplicates = await stepMergeDuplicates(projectRoot, tracker);
   } catch (err) {
     // A doomed caller transaction: run no further step, so nothing more lands
     // in it, and let the caller roll it back (T14653).
@@ -1174,21 +1225,21 @@ export async function runSleepConsolidation(
 
   // Step 2: Prune stale
   try {
-    result.pruneStale = await stepPruneStale(projectRoot);
+    result.pruneStale = await stepPruneStale(projectRoot, tracker);
   } catch (err) {
     console.warn('[sleep-consolidation] Step 2 (prune stale) failed:', err);
   }
 
   // Step 3: Strengthen patterns
   try {
-    result.strengthenPatterns = await stepStrengthenPatterns(projectRoot, contextEngine);
+    result.strengthenPatterns = await stepStrengthenPatterns(projectRoot, tracker, contextEngine);
   } catch (err) {
     console.warn('[sleep-consolidation] Step 3 (strengthen patterns) failed:', err);
   }
 
   // Step 4: Generate insights
   try {
-    result.generateInsights = await stepGenerateInsights(projectRoot, contextEngine);
+    result.generateInsights = await stepGenerateInsights(projectRoot, tracker, contextEngine);
   } catch (err) {
     console.warn('[sleep-consolidation] Step 4 (generate insights) failed:', err);
   }
@@ -1203,6 +1254,7 @@ export async function runSleepConsolidation(
     console.warn('[sleep-consolidation] Wave 6 dreamer upgrade failed:', err);
   }
 
+  result.degraded = tracker.answered === 0;
   return result;
 }
 

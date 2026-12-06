@@ -903,6 +903,12 @@ export interface RunConsolidationResult {
    */
   sleepConsolidation?: {
     ran: boolean;
+    /**
+     * True when the run was attempted but no model answered, so only the
+     * conservative structural fallback ran and no prune candidate was evicted
+     * (T13063).
+     */
+    degraded: boolean;
     merged: number;
     /** Near-duplicate pair merges rolled back on failure (T14639). */
     mergeFailed: number;
@@ -1280,14 +1286,15 @@ export async function runConsolidation(
 
   // Step 10: LLM-driven sleep consolidation (T734)
   // Runs the 4-step LLM pipeline: merge duplicates, prune stale, strengthen
-  // patterns, generate insights. Enabled by default when an LLM API key is
-  // available. Graceful no-op when disabled or LLM is unavailable — never
-  // blocks or throws, except a SleepMergeAbortedError (T14653).
+  // patterns, generate insights. Enabled by default. With no model answer the
+  // run is degraded: prune evicts nothing (T13063). Never blocks or throws,
+  // except a SleepMergeAbortedError (T14653).
   try {
     const { runSleepConsolidation } = await import('./sleep-consolidation.js');
     const sleepResult = await runSleepConsolidation(projectRoot);
     result.sleepConsolidation = {
       ran: sleepResult.ran,
+      degraded: sleepResult.degraded,
       merged: sleepResult.mergeDuplicates.merged,
       mergeFailed: sleepResult.mergeDuplicates.failed ?? 0,
       mergeSkipped: sleepResult.mergeDuplicates.skipped ?? 0,
@@ -1298,7 +1305,11 @@ export async function runConsolidation(
       patternsGenerated: sleepResult.strengthenPatterns.patternsGenerated,
       insightsStored: sleepResult.generateInsights.insightsStored,
     };
-    if (sleepResult.ran) {
+    if (sleepResult.ran && sleepResult.degraded) {
+      console.warn(
+        '[consolidation] Step 10 sleep consolidation degraded: no model answered, prune kept every candidate',
+      );
+    } else if (sleepResult.ran) {
       // Roll up LLM-generated summaries into the top-level summariesGenerated
       // counter so that `cleo memory dream` output shows non-zero "Summaries gen"
       // when the LLM pipeline ran successfully.
