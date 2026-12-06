@@ -18,19 +18,24 @@
  *
  * ## Structural fallback (no model answered)
  *
- * When no credential resolves, or every model call fails, the run is
- * conservative (T13063) and reports `degraded: true`. A run that needed no
- * model call (nothing to judge) is not degraded:
+ * A model answer counts only when it parses into the shape its step expects;
+ * an empty, failed or malformed reply is no answer. When no credential
+ * resolves, or no call returns a usable answer, the run is conservative
+ * (T13063) and reports `degraded: true`. A run that needed no model call
+ * (nothing to judge) is not degraded:
+ *   - Merge duplicates (step 1) evicts nothing: embedding similarity at or
+ *     above the threshold only proposes pairs, and both rows of every pair are
+ *     kept. `mergeDuplicates.degraded` is set when pairs were proposed but no
+ *     usable answer came back. With an answer, only pairs the model marked
+ *     `merge: true` are merged (a `supersedes` chain with a rollback receipt,
+ *     T14639); a pair it did not judge is kept.
  *   - Prune stale (step 2) evicts nothing: every candidate is kept, because
  *     only a model may judge which low-quality entries are worth losing.
  *     `pruneStale.degraded` is set when candidates were kept for this reason,
  *     even when another step's call was answered. With an answer, only the
  *     candidates sent to the model are evicted or preserved.
- *   - Merge duplicates (step 1) still merges pairs at or above the embedding
- *     similarity threshold, keeping the higher-quality entry; each merge is a
- *     `supersedes` chain with a rollback receipt (T14639), so it is reversible.
  *   - Strengthen patterns (step 3) and generate insights (step 4) write
- *     nothing without a model answer.
+ *     nothing without a usable answer.
  *
  * ## Configuration
  *
@@ -100,7 +105,7 @@ const SLEEP_SOURCE = 'sleep-consolidation';
 interface LlmTracker {
   /** Number of {@link callLlm} calls this run made. */
   attempted: number;
-  /** Number of {@link callLlm} calls in this run that returned content. */
+  /** Number of {@link callLlm} calls in this run that returned a usable (parsed) answer. */
   answered: number;
 }
 
@@ -171,6 +176,11 @@ export interface MergeDuplicatesResult {
    * here instead of reading as "nothing to merge".
    */
   error?: string;
+  /**
+   * True when near-duplicate pairs were proposed but no usable model answer
+   * came back, so both rows of every pair were kept (T13063).
+   */
+  degraded?: boolean;
 }
 
 /**
@@ -271,8 +281,8 @@ export interface SleepConsolidationResult {
   /** Whether the run was enabled and fully attempted. */
   ran: boolean;
   /**
-   * True when the run made at least one model call and none returned content
-   * (no credential, or every call failed): only the conservative structural
+   * True when the run made at least one model call and none returned a usable answer
+   * (no credential, or every call failed or was malformed): only the conservative structural
    * fallback ran (T13063). False when disabled, when a model answered, and when
    * no step needed a model (nothing to judge). A step that got no usable answer
    * while others did reports its own flag, such as `pruneStale.degraded`.
@@ -334,31 +344,36 @@ async function loadSleepConfig(projectRoot: string): Promise<SleepConsolidationC
  * 30-second hard deadline via {@link AbortSignal.timeout} prevents open network
  * handles from blocking test process teardown (T753 root cause).
  *
- * Returns `null` when no credential is available or the call fails — callers
- * fall back to structural heuristics.
+ * Returns `null` when no credential is available, the call fails, or the reply
+ * does not parse into a usable answer — callers then keep what they would
+ * have changed (T13063).
  *
- * @param tracker - Run tracker; counts calls made and calls that returned content.
+ * @param tracker - Run tracker; counts calls made and calls with a usable answer.
  * @param projectRoot - Project root for config + tier-5 credential lookup.
  * @param systemPrompt - System instruction for the LLM.
  * @param userContent - User message content.
+ * @param parse - Turns the reply into the step's answer, or `null` when it is
+ *   not usable; only a non-null result counts as answered.
  *
  * @task T9320
  */
-async function callLlm(
+async function callLlm<T>(
   tracker: LlmTracker,
   projectRoot: string,
   systemPrompt: string,
   userContent: string,
-): Promise<string | null> {
+  parse: (raw: string) => T | null,
+): Promise<T | null> {
   tracker.attempted++;
   const result = await executeForRole(SLEEP_ROLE, systemPrompt, userContent, {
     projectRoot,
     maxTokens: MAX_RESPONSE_TOKENS,
     signal: AbortSignal.timeout(30_000),
   });
-  const content = result?.content ?? null;
-  if (content) tracker.answered++;
-  return content;
+  const content = result?.content;
+  const answer = content ? parse(content) : null;
+  if (answer !== null) tracker.answered++;
+  return answer;
 }
 
 /**
@@ -454,12 +469,14 @@ function cosineSimilarity(a: Uint8Array | null, b: Uint8Array | null): number {
 /**
  * Find near-duplicate entries using embedding cosine similarity > 0.85.
  *
- * For each pair above the threshold, asks the LLM whether to keep/merge.
- * The LLM confirms or overrides the merge decision. Kept entry gains the
- * evicted entry's citation count. Duplicates are soft-evicted (invalid_at set).
+ * For each pair above the threshold, asks the LLM whether to merge. Only a
+ * pair the model marks `merge: true` is merged: the kept entry (the model's
+ * `keep`, else the higher-quality one) gains the evicted entry's citation
+ * count, and the duplicate is soft-evicted (invalid_at set).
  *
- * Falls back to structural merge (keep higher quality) when no API key is
- * available or the LLM call fails.
+ * With no usable answer (no credential, a failed call, or a malformed reply)
+ * both rows of every pair are kept and the result is marked `degraded`
+ * (T13063).
  *
  * Vectors live in the `brain_embeddings` vec0 table, tagged by model; only
  * vectors of the current provider's model are comparable (T13740). A query
@@ -558,25 +575,24 @@ async function stepMergeDuplicates(
     keep: string;
   }
 
-  let decisions: MergeDecision[] = [];
-  const rawResponse = await callLlm(tracker, projectRoot, systemPrompt, userContent);
-  if (rawResponse) {
-    const parsed = parseJson<MergeDecision[]>(rawResponse);
-    if (Array.isArray(parsed)) {
-      decisions = parsed;
-      llmDecisions = decisions.filter((d) => d.merge).length;
-    }
-  }
+  const decisions = await callLlm(tracker, projectRoot, systemPrompt, userContent, (raw) => {
+    const parsed = parseJson<MergeDecision[]>(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  });
+  // Similarity only proposes pairs; without a usable answer both rows of every
+  // pair are kept (T13063).
+  if (decisions === null)
+    return { merged: 0, llmDecisions: 0, failed: 0, skipped: 0, degraded: true };
+  llmDecisions = decisions.filter((d) => d.merge).length;
 
-  // Apply decisions (structural fallback when LLM unavailable)
+  // Apply the model's decisions; a pair it did not judge is kept.
   const processedIds = new Set<string>();
   for (let idx = 0; idx < pairBatch.length; idx++) {
     const { a, b, similarity } = pairBatch[idx]!;
     if (processedIds.has(a.id) || processedIds.has(b.id)) continue;
 
     const decision = decisions.find((d) => d.pair === idx);
-    const shouldMerge = decision ? decision.merge : true; // default: merge near-duplicates
-    if (!shouldMerge) continue;
+    if (decision?.merge !== true) continue;
 
     // Determine which to keep: prefer LLM decision, fallback to higher quality
     let keepId: string;
@@ -792,13 +808,13 @@ async function stepPruneStale(projectRoot: string, tracker: LlmTracker): Promise
     preserve: string[];
   }
 
-  const rawResponse = await callLlm(tracker, projectRoot, systemPrompt, userContent);
-  const parsed = rawResponse ? parseJson<PreserveDecision>(rawResponse) : null;
+  const parsed = await callLlm(tracker, projectRoot, systemPrompt, userContent, (raw) => {
+    const decision = parseJson<PreserveDecision>(raw);
+    return decision && Array.isArray(decision.preserve) ? decision : null;
+  });
   // Only a model may judge what is worth losing: without a usable answer, keep
   // every candidate (T13063).
-  if (!parsed || !Array.isArray(parsed.preserve)) {
-    return { pruned: 0, preserved: 0, degraded: true };
-  }
+  if (parsed === null) return { pruned: 0, preserved: 0, degraded: true };
   const preserveIds = new Set(parsed.preserve);
 
   let pruned = 0;
@@ -925,13 +941,11 @@ async function stepStrengthenPatterns(
     patterns: Array<{ pattern: string; context: string; impact?: string }>;
   }
 
-  const rawResponse = await callLlm(tracker, projectRoot, systemPrompt, userContent);
-  if (!rawResponse) return { synthesized: candidates.length, patternsGenerated: 0 };
-
-  const parsed = parseJson<SynthesisOutput>(rawResponse);
-  if (!parsed || !Array.isArray(parsed.patterns)) {
-    return { synthesized: candidates.length, patternsGenerated: 0 };
-  }
+  const parsed = await callLlm(tracker, projectRoot, systemPrompt, userContent, (raw) => {
+    const output = parseJson<SynthesisOutput>(raw);
+    return output && Array.isArray(output.patterns) ? output : null;
+  });
+  if (parsed === null) return { synthesized: candidates.length, patternsGenerated: 0 };
 
   let patternsGenerated = 0;
   for (const p of parsed.patterns) {
@@ -1100,13 +1114,11 @@ async function stepGenerateInsights(
     insights: Array<{ cluster: number; insight: string; confidence: number }>;
   }
 
-  const rawResponse = await callLlm(tracker, projectRoot, systemPrompt, userContent);
-  if (!rawResponse) return { clustersProcessed: validClusters.length, insightsStored: 0 };
-
-  const parsed = parseJson<InsightOutput>(rawResponse);
-  if (!parsed || !Array.isArray(parsed.insights)) {
-    return { clustersProcessed: validClusters.length, insightsStored: 0 };
-  }
+  const parsed = await callLlm(tracker, projectRoot, systemPrompt, userContent, (raw) => {
+    const output = parseJson<InsightOutput>(raw);
+    return output && Array.isArray(output.insights) ? output : null;
+  });
+  if (parsed === null) return { clustersProcessed: validClusters.length, insightsStored: 0 };
 
   let insightsStored = 0;
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -1173,15 +1185,15 @@ async function stepGenerateInsights(
  * is caught and logged.
  *
  * Steps (in order):
- *   1. Merge duplicates — embedding-similarity-based dedup with LLM confirmation
+ *   1. Merge duplicates — embedding similarity proposes pairs; only the LLM's decision merges
  *   2. Prune stale — evict low-quality short-tier entries; LLM may preserve some
  *   3. Strengthen patterns — synthesize frequently-cited learnings into patterns
  *   4. Generate insights — extract cross-cutting insights from observation clusters
  *
- * Graceful degradation: when no model answers (no credential, or every call
- * fails), the run falls back to the conservative structural rules in the
- * module header, evicts no prune candidate, and reports `degraded: true`
- * (T13063).
+ * Graceful degradation: when no usable model answer comes back (no
+ * credential, or every call fails or is malformed), the run follows the
+ * conservative rules in the module header, evicts nothing, and reports
+ * `degraded: true` (T13063).
  *
  * @param projectRoot - Project root directory for brain.db resolution.
  * @param contextEngine - Optional context engine for LLM-backed compression of

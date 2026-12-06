@@ -9,6 +9,13 @@ With no LLM credential, or when the model call failed, Step 10's prune step
 evicted every stale low-quality candidate and the run still reported
 `ran: true`, as if a model had judged them.
 
+- Merge acts only on the model's decision: embedding similarity proposes
+  near-duplicate pairs, but with no usable answer both rows of every pair are
+  kept and `mergeDuplicates.degraded` is `true`; with an answer, a pair it did
+  not mark `merge: true` is kept. `runConsolidation` reports it as
+  `sleepConsolidation.mergeDegraded`.
+- A model reply counts as an answer only when it parses into the shape its
+  step expects, so a run where every reply is malformed is `degraded`.
 - Prune evicts only what a model answer allows: with no usable answer every
   candidate is kept and `pruneStale.degraded` is `true`.
 - `runSleepConsolidation` returns `degraded: true` when the run made model
@@ -20,7 +27,6 @@ evicted every stale low-quality candidate and the run still reported
 - Prune sends at most 20 candidates to the model and now evicts only those it
   judged; candidates beyond the batch are kept for a later pass instead of
   being evicted unjudged.
-- The structural fallback rules are documented in the module header of
-  `sleep-consolidation.ts`: prune keeps everything, merge still merges pairs at
-  or above the embedding threshold through its reversible supersede chain, and
-  pattern and insight synthesis write nothing.
+- The fallback rules are documented in the module header of
+  `sleep-consolidation.ts`: without a usable answer merge and prune keep
+  everything, and pattern and insight synthesis write nothing.

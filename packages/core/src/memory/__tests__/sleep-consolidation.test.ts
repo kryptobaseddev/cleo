@@ -331,40 +331,79 @@ describe('runSleepConsolidation — merge duplicates', () => {
     vi.restoreAllMocks();
   });
 
-  it('merges two observations with high embedding similarity (structural fallback, no key)', async () => {
-    setApiKey(undefined);
-    const embedding = makeEmbedding(1.0); // identical embeddings → similarity 1.0
+  /** Two near-identical short-tier observations (similarity 1.0). */
+  function duplicatePair(): ObsRow[] {
+    const embedding = makeEmbedding(1.0);
+    return [
+      {
+        id: 'O-001',
+        title: 'First',
+        narrative: 'Same content',
+        quality_score: 0.8,
+        citation_count: 2,
+        memory_tier: 'short',
+        created_at: '2026-04-10 10:00:00',
+        embedding,
+      },
+      {
+        id: 'O-002',
+        title: 'Second',
+        narrative: 'Same content duplicate',
+        quality_score: 0.5,
+        citation_count: 1,
+        memory_tier: 'short',
+        created_at: '2026-04-10 11:00:00',
+        embedding,
+      },
+    ];
+  }
 
-    const mockDb = buildMockNativeDb({
-      obsRows: [
-        {
-          id: 'O-001',
-          title: 'First',
-          narrative: 'Same content',
-          quality_score: 0.8,
-          citation_count: 2,
-          memory_tier: 'short',
-          created_at: '2026-04-10 10:00:00',
-          embedding,
-        },
-        {
-          id: 'O-002',
-          title: 'Second',
-          narrative: 'Same content duplicate',
-          quality_score: 0.5,
-          citation_count: 1,
-          memory_tier: 'short',
-          created_at: '2026-04-10 11:00:00',
-          embedding,
-        },
-      ],
-    });
+  /** SQL of every statement the step prepared that sets `invalid_at`. */
+  function invalidations(mockDb: ReturnType<typeof buildMockNativeDb>): unknown[] {
+    return mockDb.prepare.mock.calls.filter(([sql]) => String(sql).includes('SET invalid_at'));
+  }
+
+  it('keeps both rows of a duplicate pair and reports degraded with no credential (T13063)', async () => {
+    setApiKey(undefined);
+    // executeForRole returns null when no credential resolves.
+    mockFetchError();
+    const mockDb = buildMockNativeDb({ obsRows: duplicatePair() });
     mockGetBrainNativeDb.mockReturnValue(mockDb);
 
     const result = await runSleepConsolidation('/tmp/project');
-    expect(result.mergeDuplicates.merged).toBeGreaterThanOrEqual(1);
-    // Should UPDATE the evicted entry's invalid_at
-    expect(mockDb._stmtMock.run).toHaveBeenCalled();
+    expect(result.mergeDuplicates).toMatchObject({ merged: 0, degraded: true });
+    expect(result.degraded).toBe(true);
+    expect(invalidations(mockDb)).toHaveLength(0);
+  });
+
+  it('keeps both rows on a malformed merge answer (T13063)', async () => {
+    setApiKey(FAKE_API_KEY);
+    mockFetchOk('not json at all');
+    const mockDb = buildMockNativeDb({ obsRows: duplicatePair() });
+    mockGetBrainNativeDb.mockReturnValue(mockDb);
+
+    const result = await runSleepConsolidation('/tmp/project');
+    expect(result.mergeDuplicates).toMatchObject({ merged: 0, degraded: true });
+    // Every reply in the run was unusable, so no model answered.
+    expect(result.degraded).toBe(true);
+    expect(invalidations(mockDb)).toHaveLength(0);
+  });
+
+  it('merges a pair the model marks merge=true, keeping the higher-quality row', async () => {
+    setApiKey(FAKE_API_KEY);
+    mockFetchOk(JSON.stringify([{ pair: 0, merge: true }]));
+    const mockDb = buildMockNativeDb({ obsRows: duplicatePair() });
+    mockGetBrainNativeDb.mockReturnValue(mockDb);
+
+    const result = await runSleepConsolidation('/tmp/project');
+    expect(result.mergeDuplicates.merged).toBe(1);
+    expect(result.mergeDuplicates.degraded).toBeUndefined();
+    expect(result.degraded).toBe(false);
+    expect(mockDb._stmtMock.run).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(String),
+      'O-002',
+    );
   });
 
   it('skips merge when LLM says merge=false', async () => {

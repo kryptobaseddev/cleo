@@ -94,6 +94,7 @@ describe('T994 — runConsolidation Step 9a.5 (correlateOutcomes)', () => {
       ran: true,
       degraded: false,
       pruneDegraded: true,
+      mergeDegraded: false,
       pruned: 0,
       patternsGenerated: 1,
     });

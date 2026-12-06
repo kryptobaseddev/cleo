@@ -913,6 +913,11 @@ export interface RunConsolidationResult {
      * them all; set even when another step's call was answered (T13063).
      */
     pruneDegraded: boolean;
+    /**
+     * True when merge proposed near-duplicate pairs but got no usable model
+     * answer, so it kept both rows of every pair (T13063).
+     */
+    mergeDegraded: boolean;
     merged: number;
     /** Near-duplicate pair merges rolled back on failure (T14639). */
     mergeFailed: number;
@@ -1300,6 +1305,7 @@ export async function runConsolidation(
       ran: sleepResult.ran,
       degraded: sleepResult.degraded,
       pruneDegraded: sleepResult.pruneStale.degraded === true,
+      mergeDegraded: sleepResult.mergeDuplicates.degraded === true,
       merged: sleepResult.mergeDuplicates.merged,
       mergeFailed: sleepResult.mergeDuplicates.failed ?? 0,
       mergeSkipped: sleepResult.mergeDuplicates.skipped ?? 0,
@@ -1321,9 +1327,14 @@ export async function runConsolidation(
     const sleepNotice = !sleepResult.ran
       ? 'skipped (disabled)'
       : sleepResult.degraded
-        ? 'degraded: no model answered, prune kept every candidate'
-        : sleepResult.pruneStale.degraded === true
-          ? 'prune degraded: no usable model answer, prune kept every candidate'
+        ? 'degraded: no usable model answer, merge and prune kept every candidate'
+        : sleepResult.mergeDuplicates.degraded === true || sleepResult.pruneStale.degraded === true
+          ? `step degraded (no usable model answer, candidates kept): ${[
+              sleepResult.mergeDuplicates.degraded === true ? 'merge' : '',
+              sleepResult.pruneStale.degraded === true ? 'prune' : '',
+            ]
+              .filter(Boolean)
+              .join(', ')}`
           : null;
     if (sleepNotice !== null) {
       console.warn(`[consolidation] Step 10 sleep consolidation ${sleepNotice}`);
