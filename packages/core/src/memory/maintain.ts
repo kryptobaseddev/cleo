@@ -121,7 +121,12 @@ export interface MaintainPassProgress {
 
 /** What happened to one store in a pass. */
 export interface MaintainProjectReport extends MaintainTarget {
-  /** `succeeded` and `failed` closed an attempt row; `skipped` wrote nothing. */
+  /**
+   * `succeeded` closed its attempt row complete. `failed` closed it failed when
+   * one was written (`attemptId` set); a failure before it (no store,
+   * `E_BRAIN_STORE_MISSING`, or a store that could not be opened) wrote none.
+   * `skipped` wrote nothing.
+   */
   status: 'succeeded' | 'failed' | 'skipped';
   /** Named skip or failure code; absent on success. */
   code?: string;

@@ -58,6 +58,7 @@ import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
 import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 import { type ProjectStore, resolveDualScopeDbPath } from './dual-scope-db.js';
+import { projectLegacySourcesPresent } from './exodus/plan.js';
 import {
   createSafetyBackup,
   lineageFullyJournaled,
@@ -663,15 +664,21 @@ export function getBrainNativeDb(cwd?: string): DatabaseSync | null {
  * once before their first step, so a missing store fails before any step can
  * create it.
  *
+ * A project with only legacy store files (`tasks.db`, `brain.db`,
+ * `conduit.db`) passes: opening it migrates them into `cleo.db`.
+ *
  * @param projectRoot - Absolute path of the project whose store is probed.
  * @throws {CleoError} `E_BRAIN_STORE_MISSING` (exit 4) naming the project and
- *   the store path when the project has no `cleo.db`.
+ *   the store path when the project has neither `cleo.db` nor a legacy store.
  *
  * @task T14748
  */
 export function assertProjectBrainStore(projectRoot: string): void {
   const dbPath = getBrainDbPath(projectRoot);
-  if (existsSync(dbPath)) return;
+  // A legacy-only project (tasks.db / brain.db, no cleo.db) has a store: the
+  // normal open migrates it (exodus-on-open). Refusing it, or creating an
+  // empty cleo.db beside it, would strand its data.
+  if (existsSync(dbPath) || projectLegacySourcesPresent(projectRoot)) return;
   // @sync-invariant none:local-only no store handle, so nothing is read or written
   throw brainStoreMissing(projectRoot, dbPath);
 }

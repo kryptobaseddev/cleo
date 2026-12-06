@@ -25,5 +25,7 @@ queue was never worked and usage rows were dropped.
   tick refuses a project with no store instead of letting its task picker
   create an empty one. `cleo brain maintenance` and `cleo memory consolidate`
   keep the refusal's exit code, code name and fix.
+- A project with only legacy store files (`tasks.db`, `brain.db`, `conduit.db`)
+  is not refused: the normal open migrates it into `cleo.db`.
 - The refusal names the fix: `cleo restore backup --id <id>` or `cleo init` in
   that project, or unregister a moved or removed project.

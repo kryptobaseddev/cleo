@@ -9,6 +9,7 @@
  *   PS-4: default maintenance, consolidation and the dream trigger fail before
  *         any step can create the store
  *   PS-5: two consecutive ticks both refuse a missing store and never create it
+ *   PS-6: a legacy-only project (tasks.db, no cleo.db) is migrated, not refused
  *
  * @task T14748
  */
@@ -18,6 +19,11 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  countRowsInFile,
+  LEGACY_TASK_IDS,
+  seedLegacyTasksStore,
+} from '../../store/__tests__/fixtures/legacy-tasks-store.js';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -186,5 +192,29 @@ describe('background brain writers name their project (T14748)', () => {
     }
     expect(picked).toBe(0);
     expect(existsSync(storePath)).toBe(false);
+  });
+
+  it('PS-6: a legacy-only project (tasks.db, no cleo.db) is migrated, not refused', async () => {
+    const cleoDir = join(projA, '.cleo');
+    seedLegacyTasksStore(cleoDir);
+    // Grant the exodus migration its db-heavy slot, independent of host pressure.
+    const governorModule = await import('../../resources/governor.js');
+    const acquire = vi.spyOn(governorModule.governor, 'acquire').mockResolvedValue({
+      deferred: false,
+      class: 'db-heavy',
+      slot: 0,
+      acquiredAtMs: Date.now(),
+      release: async () => {},
+    });
+    try {
+      const { assertProjectBrainStore, openProjectBrainNativeDb } = await import(
+        '../../store/memory-sqlite.js'
+      );
+      expect(() => assertProjectBrainStore(projA)).not.toThrow();
+      await expect(openProjectBrainNativeDb(projA)).resolves.toBeTruthy();
+    } finally {
+      acquire.mockRestore();
+    }
+    expect(countRowsInFile(join(cleoDir, 'cleo.db'), 'tasks_tasks')).toBe(LEGACY_TASK_IDS.length);
   });
 });
