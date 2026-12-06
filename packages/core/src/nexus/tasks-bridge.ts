@@ -26,6 +26,7 @@ import type {
 import { pushWarning } from '@cleocode/lafs';
 import { boundedExecOptions } from '@cleocode/paths';
 import { EDGE_TYPES } from '../memory/edge-types.js';
+import { liveEdgeSql } from '../memory/live-edge.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { getNexusDb, getNexusNativeDb } from '../store/nexus-sqlite.js';
 import { typedAll, typedGet } from '../store/typed-query.js';
@@ -219,7 +220,7 @@ export async function getTasksForSymbol(
          weight,
          edge_type
        FROM brain_page_edges
-       WHERE to_id = ?
+       WHERE to_id = ? AND ${liveEdgeSql()}
          AND edge_type = ?
        ORDER BY weight DESC`),
       symbolId,
@@ -284,7 +285,7 @@ export async function getSymbolsForTask(
     // Query task_touches_symbol edges where from_id is the task
     const edgeRows = typedAll<{ to_id: string; weight: number }>(
       brainNative.prepare(`SELECT to_id, weight FROM brain_page_edges
-       WHERE from_id = ? AND edge_type = ?
+       WHERE from_id = ? AND edge_type = ? AND ${liveEdgeSql()}
        ORDER BY weight DESC
        LIMIT 1000`),
       taskNodeId,

@@ -243,7 +243,12 @@ describe('T690 — applyHomeostaticDecay (Step 9c, real SQLite)', () => {
       `INSERT OR IGNORE INTO brain_page_nodes (id, node_type, label, quality_score, created_at, last_activity_at)
        VALUES (?, 'observation', ?, 0.8, datetime('now'), datetime('now'))`,
     );
-    for (const id of ['observation:hub', 'observation:kept', 'observation:pruned'])
+    for (const id of [
+      'observation:hub',
+      'observation:kept',
+      'observation:pruned',
+      'observation:back',
+    ])
       node.run(id, id);
     insertEdge(nativeDb, {
       fromId: 'observation:hub',
@@ -260,9 +265,26 @@ describe('T690 — applyHomeostaticDecay (Step 9c, real SQLite)', () => {
       lastReinforcedSql: "datetime('now', '-60 days')",
     });
 
+    // `back` links to the hub by a live edge, and the hub to `back` by an edge
+    // 9c prunes: downstream impact must not follow the pruned direction.
+    insertEdge(nativeDb, {
+      fromId: 'observation:back',
+      toId: 'observation:hub',
+      weight: 0.9,
+      plasticityClass: 'hebbian',
+      lastReinforcedSql: "datetime('now')",
+    });
+    insertEdge(nativeDb, {
+      fromId: 'observation:hub',
+      toId: 'observation:back',
+      weight: 0.06,
+      plasticityClass: 'hebbian',
+      lastReinforcedSql: "datetime('now', '-60 days')",
+    });
+
     const { applyHomeostaticDecay } = await import('../brain-stdp.js');
     const decay = await applyHomeostaticDecay(tempDir);
-    expect(decay.edgesPruned).toBe(1);
+    expect(decay.edgesPruned).toBe(2);
 
     const { contextBrainNode, relatedBrainNodes, traceBrainGraph } = await import(
       '../graph-queries.js'
@@ -271,11 +293,33 @@ describe('T690 — applyHomeostaticDecay (Step 9c, real SQLite)', () => {
     expect(traced).toContain('observation:kept');
     expect(traced).not.toContain('observation:pruned');
     const related = (await relatedBrainNodes(tempDir, 'observation:hub')).map((r) => r.node.id);
-    expect(related).toEqual(['observation:kept']);
+    expect(related.sort()).toEqual(['observation:back', 'observation:kept']);
     const ctx = await contextBrainNode(tempDir, 'observation:hub');
     expect(ctx?.outEdges.map((e) => e.toId)).toEqual(['observation:kept']);
     const prunedCtx = await contextBrainNode(tempDir, 'observation:pruned');
     expect(prunedCtx?.inEdges).toEqual([]);
+
+    // Impact analysis (both directions and directional BFS) and the graph
+    // view read the same live-edge rule.
+    const { getImpact, queryGraphNodes } = await import('../brain-page-nodes.js');
+    for (const direction of ['both', 'downstream', 'upstream'] as const) {
+      const impact = (await getImpact(tempDir, 'observation:hub', { direction })).map((n) => n.id);
+      expect(impact).not.toContain('observation:pruned');
+    }
+    const downstream = (
+      await getImpact(tempDir, 'observation:hub', { direction: 'downstream' })
+    ).map((n) => n.id);
+    expect(downstream).toContain('observation:kept');
+    expect(downstream).not.toContain('observation:back');
+    const upstream = (await getImpact(tempDir, 'observation:hub', { direction: 'upstream' })).map(
+      (n) => n.id,
+    );
+    expect(upstream).toContain('observation:back');
+    const graph = await queryGraphNodes(tempDir);
+    const graphEdges = graph.edges.map((e) => `${e.fromId}->${e.toId}`);
+    expect(graphEdges).toContain('observation:hub->observation:kept');
+    expect(graphEdges).not.toContain('observation:hub->observation:pruned');
+    expect(graphEdges).not.toContain('observation:hub->observation:back');
   });
 
   it('T690-3: edge reinforced within grace period (3 days ago) is NOT touched', async () => {

@@ -498,6 +498,43 @@ describe('runPruneSweep — Step 9f prune sweep', () => {
         insertVec.run(`dream-live-${i}`, Buffer.from(vec.buffer), model);
       }
 
+      // Step 1: exact duplicates (same content_hash) are superseded.
+      for (const id of ['dream-dup-1', 'dream-dup-2']) {
+        insertObs(db, {
+          id,
+          pruneCandidate: 0,
+          qualityScore: 0.6,
+          citationCount: 0,
+          ageOffsetDays: -2,
+        });
+      }
+      db.prepare(
+        `UPDATE brain_observations SET content_hash = 'dream-dup-hash' WHERE id LIKE 'dream-dup-%'`,
+      ).run();
+      // Step 4b: near-duplicate patterns within the one-hour window.
+      const patternAt = (secondsAgo: number): string =>
+        new Date(Date.now() - secondsAgo * 1000).toISOString();
+      for (const [id, ago] of [
+        ['P-dream-dup-1', 120],
+        ['P-dream-dup-2', 60],
+      ] as const) {
+        db.prepare(
+          `INSERT INTO brain_patterns (id, type, pattern, context, frequency, extracted_at, peer_id, peer_scope, memory_tier, memory_type, verified, valid_at, quality_score, content_hash)
+           VALUES (?, 'workflow', 'Dream pattern seen twice', 'ctx', 1, ?, 'global', 'project', 'medium', 'procedural', 0, ?, 0.5, ?)`,
+        ).run(id, patternAt(ago), patternAt(ago), `hash-${id}`);
+      }
+      // Step 5: a low-quality medium-tier entry past 30 days is soft-evicted.
+      insertObs(db, {
+        id: 'dream-medium',
+        pruneCandidate: 0,
+        qualityScore: 0.1,
+        citationCount: 0,
+        ageOffsetDays: -40,
+      });
+      db.prepare(
+        `UPDATE brain_observations SET memory_tier = 'medium' WHERE id = 'dream-medium'`,
+      ).run();
+
       // Record every DELETE the connection compiles, virtual tables and their
       // shadows included. A dream may DELETE only from a table classified
       // `derived` (a local cache rebuilt from synced rows, never replicated);
@@ -537,6 +574,20 @@ describe('runPruneSweep — Step 9f prune sweep', () => {
       expect(noise.every((r) => r.invalid_at !== null)).toBe(true);
       expect(result.homeostaticDecay?.edgesPruned).toBe(1);
       expect(result.historyRetention?.dryRun).toBe(true);
+      // Steps 1, 4b and 5 ran on their seeds, and their rows are kept.
+      expect(result.deduplicated).toBeGreaterThanOrEqual(1);
+      expect(result.patternDeduped).toBe(1);
+      expect(result.softEvicted).toBeGreaterThanOrEqual(1);
+      const kept = db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM brain_observations WHERE id IN ('dream-dup-1', 'dream-dup-2', 'dream-medium')`,
+        )
+        .get() as { n: number };
+      expect(kept.n).toBe(3);
+      const patterns = db
+        .prepare(`SELECT COUNT(*) AS n FROM brain_patterns WHERE id LIKE 'P-dream-dup-%'`)
+        .get() as { n: number };
+      expect(patterns.n).toBe(2);
       const edge = db
         .prepare(`SELECT weight FROM brain_page_edges WHERE from_id = 'obs:dream-A'`)
         .get() as { weight: number } | undefined;

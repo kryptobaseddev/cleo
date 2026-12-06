@@ -29,8 +29,12 @@ runs make only reversible changes); it deletes only from tables classified
   is removed.
 - A dream deletes only from tables classified `derived` (local caches rebuilt
   from synced rows, such as the surprisal tree in `brain_memory_trees`).
-- Edges at weight 0 are skipped by graph traversal, neighbors, node context and
-  code reasoning; invalidated observations no longer enter Step 10 (dreamer
+- Edges at weight 0 are no longer live links. One rule, `liveEdgeSql()` in
+  `@cleocode/core/memory/live-edge`, filters every reader that presents edges
+  as links: graph traversal, neighbors, node context, impact (`getImpact`),
+  graph views (`queryGraphNodes`, Studio `/api/v1/graph`, cross-substrate
+  bridges, the `@cleocode/brain` adapter), code reasoning, living-brain and the
+  task/code bridges; invalidated observations no longer enter Step 10 (dreamer
   upgrade) or surprisal priors. Vector search already skipped invalidated
   memories.
 - `runPruneSweep` and `cleo brain maintenance` default to a dry run

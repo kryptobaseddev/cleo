@@ -15,6 +15,7 @@
  * Node IDs are prefixed with "brain:" to prevent collisions.
  */
 
+import { liveEdgeSql } from '@cleocode/core/memory/live-edge.js';
 import {
   allTyped,
   readProjectStore,
@@ -331,7 +332,9 @@ export function getBrainSubstrate(options: BrainQueryOptions = {}): BrainSubstra
       // brain_page_edges: query all and classify each edge
       const pageEdgeRows = tryQuery(errors, 'brain_page_edges', () =>
         allTyped<PageEdgeRow>(
-          db.prepare(`SELECT from_id, to_id, edge_type, weight FROM main.brain_page_edges`),
+          db.prepare(
+            `SELECT from_id, to_id, edge_type, weight FROM main.brain_page_edges WHERE ${liveEdgeSql()}`,
+          ),
         ),
       );
 

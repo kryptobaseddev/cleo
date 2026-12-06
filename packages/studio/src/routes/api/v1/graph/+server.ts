@@ -33,6 +33,7 @@
  * @epic T1056
  */
 
+import { liveEdgeSql } from '@cleocode/core/memory/live-edge.js';
 import { json } from '@sveltejs/kit';
 import { getBrainDb } from '$lib/server/db/connections.js';
 import type { RequestHandler } from './$types';
@@ -181,7 +182,9 @@ export const GET: RequestHandler = ({ locals, url }) => {
 
     // Fetch all edges, filter to those within the node set.
     const allEdges = db
-      .prepare(`SELECT from_id, to_id, edge_type, weight, created_at FROM brain_page_edges`)
+      .prepare(
+        `SELECT from_id, to_id, edge_type, weight, created_at FROM brain_page_edges WHERE ${liveEdgeSql()}`,
+      )
       .all() as GraphEdgeRow[];
 
     const totalEdges = allEdges.length;
