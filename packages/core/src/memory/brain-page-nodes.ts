@@ -29,9 +29,9 @@ import { getNexusNativeDb } from '../store/nexus-sqlite.js';
 import type { BrainEdgeType, BrainNodeType } from '../store/schema/memory-schema.js';
 import { BRAIN_EDGE_TYPES } from '../store/schema/memory-schema.js';
 import { typedAll } from '../store/typed-query.js';
+import { liveEdgeSql } from './edge-types.js';
 import type { NodeContext, RelatedNode, TraceNode } from './graph-queries.js';
 import { contextBrainNode, relatedBrainNodes, traceBrainGraph } from './graph-queries.js';
-import { liveEdgeSql } from './live-edge.js';
 
 // Re-export so callers can import everything from this module.
 export type { NodeContext, RelatedNode, TraceNode };

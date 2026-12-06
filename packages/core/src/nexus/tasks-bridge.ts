@@ -25,8 +25,7 @@ import type {
 } from '@cleocode/contracts';
 import { pushWarning } from '@cleocode/lafs';
 import { boundedExecOptions } from '@cleocode/paths';
-import { EDGE_TYPES } from '../memory/edge-types.js';
-import { liveEdgeSql } from '../memory/live-edge.js';
+import { EDGE_TYPES, liveEdgeSql } from '../memory/edge-types.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { getNexusDb, getNexusNativeDb } from '../store/nexus-sqlite.js';
 import { typedAll, typedGet } from '../store/typed-query.js';

@@ -48,7 +48,7 @@
  */
 
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
-import { liveEdgeSql } from '@cleocode/core/memory/live-edge.js';
+import { liveEdgeSql } from '@cleocode/core/memory/edge-types.js';
 
 import type { GraphEdge, GraphNode } from '../types.js';
 import type { BridgeEdge, BridgeStats, BridgeType } from './cross-substrate-schema.js';

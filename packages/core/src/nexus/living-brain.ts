@@ -41,9 +41,8 @@ import type {
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { reasonWhySymbol } from '../memory/brain-reasoning.js';
 import { isCurrentDecisionCodeEvidence } from '../memory/decision-cross-link.js';
-import { EDGE_TYPES } from '../memory/edge-types.js';
+import { EDGE_TYPES, liveEdgeSql } from '../memory/edge-types.js';
 import { graphMemoryAuthority, memoryEligibilityClause } from '../memory/eligibility.js';
-import { liveEdgeSql } from '../memory/live-edge.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { getNexusDb, getNexusNativeDb } from '../store/nexus-sqlite.js';
 import { typedAll, typedGet } from '../store/typed-query.js';

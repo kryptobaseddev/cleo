@@ -30,7 +30,7 @@ runs make only reversible changes); it deletes only from tables classified
 - A dream deletes only from tables classified `derived` (local caches rebuilt
   from synced rows, such as the surprisal tree in `brain_memory_trees`).
 - Edges at weight 0 are no longer live links. One rule, `liveEdgeSql()` in
-  `@cleocode/core/memory/live-edge`, filters every reader that presents edges
+  `@cleocode/core/memory/edge-types`, filters every reader that presents edges
   as links: graph traversal, neighbors, node context, impact (`getImpact`),
   graph views (`queryGraphNodes`, Studio `/api/v1/graph`, cross-substrate
   bridges, the `@cleocode/brain` adapter), code reasoning, living-brain and the

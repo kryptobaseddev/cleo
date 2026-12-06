@@ -35,9 +35,8 @@ import type { BrainDecisionNode } from './brain-row-types.js';
 import { searchBrain } from './brain-search.js';
 import { searchSimilar } from './brain-similarity.js';
 import { isCurrentDecisionCodeEvidence } from './decision-cross-link.js';
-import { EDGE_TYPES } from './edge-types.js';
+import { EDGE_TYPES, liveEdgeSql } from './edge-types.js';
 import { graphMemoryAuthority } from './eligibility.js';
-import { liveEdgeSql } from './live-edge.js';
 
 // ============================================================================
 // Types

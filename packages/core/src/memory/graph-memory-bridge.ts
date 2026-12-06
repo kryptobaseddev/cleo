@@ -29,7 +29,7 @@ import {
   linkDecisionToCodeEvidence,
   readDecisionCodeEvidence,
 } from './decision-cross-link.js';
-import { liveEdgeSql } from './live-edge.js';
+import { liveEdgeSql } from './edge-types.js';
 
 // ---------------------------------------------------------------------------
 // Public result types

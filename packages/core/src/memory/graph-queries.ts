@@ -19,7 +19,7 @@ import type {
   BrainPageNodeRow,
 } from '../store/schema/memory-schema.js';
 import { typedAll, typedGet } from '../store/typed-query.js';
-import { liveEdgeSql } from './live-edge.js';
+import { liveEdgeSql } from './edge-types.js';
 
 // ---------------------------------------------------------------------------
 // Return types

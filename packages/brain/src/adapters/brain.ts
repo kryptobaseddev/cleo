@@ -15,7 +15,7 @@
  * Node IDs are prefixed with "brain:" to prevent collisions.
  */
 
-import { liveEdgeSql } from '@cleocode/core/memory/live-edge.js';
+import { liveEdgeSql } from '@cleocode/core/memory/edge-types.js';
 import {
   allTyped,
   readProjectStore,

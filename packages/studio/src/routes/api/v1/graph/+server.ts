@@ -33,7 +33,7 @@
  * @epic T1056
  */
 
-import { liveEdgeSql } from '@cleocode/core/memory/live-edge.js';
+import { liveEdgeSql } from '@cleocode/core/memory/edge-types.js';
 import { json } from '@sveltejs/kit';
 import { getBrainDb } from '$lib/server/db/connections.js';
 import type { RequestHandler } from './$types';
