@@ -43,6 +43,8 @@ function cleo(args: readonly string[]) {
       PATH: process.env.PATH,
       HOME: join(dir, 'home'),
       CLEO_HOME: cleoHome,
+      // Never install the machine's steward unit from a test (T14750).
+      CLEO_STEWARD_UNIT_DISABLE: '1',
       TMPDIR: dir,
       CLEO_DEBUG: '1',
       // Nothing listens here: no command in this test may reach a real service.
