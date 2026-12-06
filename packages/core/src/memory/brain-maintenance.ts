@@ -396,11 +396,15 @@ export interface CompactInvalidatedMemoryResult {
   /** ISO time of the run. */
   compactedAt: string;
   /**
-   * `brain_embeddings` rows whose memory row is invalidated: removed when
-   * applied, listed otherwise. `null` when the vector layer is unavailable.
+   * `brain_embeddings` rows whose memory row was invalidated more than
+   * `COMPACT_MIN_AGE_DAYS` days ago: removed when applied, listed
+   * otherwise. `null` when the vector layer is unavailable.
    */
   embeddingIds: string[] | null;
-  /** History rows past retention: deleted when applied, counted otherwise. */
+  /**
+   * History rows older than `COMPACT_MIN_AGE_DAYS` days (never `prune`
+   * receipts): deleted when applied (with their ids), counted otherwise.
+   */
   history: PruneStaleHistoryResult;
   /** Receipt written before any delete; `null` on a dry run. */
   receiptPath: string | null;
@@ -431,17 +435,21 @@ export function defaultCompactReceiptPath(projectRoot: string, compactedAt: stri
 /**
  * Explicit, receipted compaction of BRAIN rows the dream cycle only retires.
  *
- * The dream cycle never deletes (T13062): it invalidates memories and counts
- * history rows past retention. This is the one path that removes them:
- *   - `brain_embeddings` rows of invalidated memories (decisions, patterns,
- *     learnings, observations with `invalid_at` set). Vector search already
+ * The dream cycle never deletes memory (T13062): it invalidates memories and counts
+ * history rows past retention. This is the one path that removes them, and
+ * per owner decision D11257 only rows retired more than
+ * `COMPACT_MIN_AGE_DAYS` (90) days ago:
+ *   - `brain_embeddings` rows of memories (decisions, patterns, learnings,
+ *     observations) invalidated more than 90 days ago. Vector search already
  *     excludes them; the memory rows themselves are kept.
- *   - `brain_plasticity_events` / `brain_weight_history` rows past retention
- *     (`pruneStaleHistory`).
+ *   - `brain_plasticity_events` / `brain_weight_history` rows older than 90
+ *     days (`pruneStaleHistory`; no row cap). `prune` weight-history rows are
+ *     the receipts of Step 9c prunes and are never deleted; neither are the
+ *     prune-sweep receipts in `brain_consolidation_events`.
  *
  * A dry run (the default) lists what would go. With `apply`, a receipt naming
- * every embedding id and the history counts is written before anything is
- * deleted, then marked `complete`.
+ * every embedding id and every history row id is written before anything is
+ * deleted, then rewritten as `complete` with the ids actually deleted.
  *
  * @param projectRoot - Project root (locates the store).
  * @param options - `apply` deletes; `receiptPath` overrides the default.
@@ -459,6 +467,7 @@ export async function compactInvalidatedMemory(
 ): Promise<CompactInvalidatedMemoryResult> {
   const apply = options.apply === true;
   const compactedAt = new Date().toISOString();
+  const { COMPACT_MIN_AGE_DAYS, pruneStaleHistory } = await import('./brain-stdp.js');
   const { getBrainDb, getBrainNativeDb, isBrainVecLoaded } = await import(
     '../store/memory-sqlite.js'
   );
@@ -473,7 +482,10 @@ export async function compactInvalidatedMemory(
       'brain_learnings',
       'brain_observations',
     ]
-      .map((table) => `SELECT id FROM ${table} WHERE invalid_at IS NOT NULL`)
+      .map(
+        (table) =>
+          `SELECT id FROM ${table} WHERE invalid_at IS NOT NULL AND julianday('now') - julianday(invalid_at) > ${COMPACT_MIN_AGE_DAYS}`,
+      )
       .join(' UNION ALL ');
     embeddingIds = nativeDb
       .prepare(`SELECT id FROM brain_embeddings WHERE id IN (${invalidated}) ORDER BY id`)
@@ -481,8 +493,11 @@ export async function compactInvalidatedMemory(
       .flatMap((r) => (typeof r.id === 'string' ? [r.id] : []));
   }
 
-  const { pruneStaleHistory } = await import('./brain-stdp.js');
-  const plannedHistory = await pruneStaleHistory(projectRoot, { dryRun: true });
+  const plannedHistory = await pruneStaleHistory(projectRoot, {
+    dryRun: true,
+    listIds: apply,
+    minRetentionDays: COMPACT_MIN_AGE_DAYS,
+  });
   if (!apply) {
     return { dryRun: true, compactedAt, embeddingIds, history: plannedHistory, receiptPath: null };
   }
@@ -501,7 +516,7 @@ export async function compactInvalidatedMemory(
     const { deleteEmbeddingRowsNative } = await import('../store/memory-accessor.js');
     deleteEmbeddingRowsNative(nativeDb, embeddingIds);
   }
-  const history = await pruneStaleHistory(projectRoot);
+  const history = await pruneStaleHistory(projectRoot, { minRetentionDays: COMPACT_MIN_AGE_DAYS });
 
   writeJsonFileAtomic(receiptPath, { ...receipt, status: 'complete', history });
   return { dryRun: false, compactedAt, embeddingIds, history, receiptPath };

@@ -190,6 +190,7 @@ export async function traceBrainGraph(
       FROM brain_page_edges e
       JOIN connected c ON (e.from_id = c.id OR e.to_id = c.id)
       WHERE c.depth < ?
+        AND e.weight > 0
         AND ('|' || c.path || '|') NOT LIKE (
           '%|' || CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END || '|%'
         )
@@ -257,7 +258,7 @@ export async function relatedBrainNodes(
            e.edge_type, e.weight, 'out' AS direction
     FROM brain_page_edges e
     JOIN brain_page_nodes n ON n.id = e.to_id
-    WHERE e.from_id = ? ${edgeFilter}
+    WHERE e.from_id = ? AND e.weight > 0 ${edgeFilter}
 
     UNION
 
@@ -267,7 +268,7 @@ export async function relatedBrainNodes(
            e.edge_type, e.weight, 'in' AS direction
     FROM brain_page_edges e
     JOIN brain_page_nodes n ON n.id = e.from_id
-    WHERE e.to_id = ? ${edgeFilter}
+    WHERE e.to_id = ? AND e.weight > 0 ${edgeFilter}
 
     ORDER BY weight DESC, quality_score DESC
     `,
@@ -330,7 +331,7 @@ export async function contextBrainNode(
   const rawOutEdges = typedAll<RawEdge>(
     nativeDb.prepare(
       `SELECT from_id, to_id, edge_type, weight, provenance, created_at
-       FROM brain_page_edges WHERE from_id = ? ORDER BY weight DESC`,
+       FROM brain_page_edges WHERE from_id = ? AND weight > 0 ORDER BY weight DESC`,
     ),
     nodeId,
   );
@@ -338,7 +339,7 @@ export async function contextBrainNode(
   const rawInEdges = typedAll<RawEdge>(
     nativeDb.prepare(
       `SELECT from_id, to_id, edge_type, weight, provenance, created_at
-       FROM brain_page_edges WHERE to_id = ? ORDER BY weight DESC`,
+       FROM brain_page_edges WHERE to_id = ? AND weight > 0 ORDER BY weight DESC`,
     ),
     nodeId,
   );

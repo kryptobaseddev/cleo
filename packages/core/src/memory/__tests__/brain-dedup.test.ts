@@ -88,7 +88,7 @@ describe('dedupePatterns', () => {
     }
     void base;
 
-    const removed = await dedupePatterns(tempDir, 3600);
+    const { invalidated: removed, receipt } = await dedupePatterns(tempDir, 3600);
 
     // Should have removed 2 rows (kept 1)
     expect(removed).toBe(2);
@@ -107,6 +107,8 @@ describe('dedupePatterns', () => {
       )
       .all('P-dup-%') as Array<{ id: string }>;
     expect(invalidated.map((r) => r.id)).toEqual(['P-dup-2', 'P-dup-3']);
+    // The receipt names the same ids (T13062)
+    expect(receipt?.ids['brain_patterns']?.sort()).toEqual(['P-dup-2', 'P-dup-3']);
 
     expect(remaining).toHaveLength(1);
     expect(remaining[0].id).toBe('P-dup-1');
@@ -140,8 +142,9 @@ describe('dedupePatterns', () => {
       )
       .run();
 
-    const removed = await dedupePatterns(tempDir, 3600);
+    const { invalidated: removed, receipt } = await dedupePatterns(tempDir, 3600);
     expect(removed).toBe(0);
+    expect(receipt).toBeUndefined();
 
     const remaining = nativeDb
       .prepare('SELECT id FROM brain_patterns WHERE id LIKE ?')
@@ -173,8 +176,9 @@ describe('dedupePatterns', () => {
       )
       .run(ts, ts);
 
-    const removed = await dedupePatterns(tempDir, 3600);
+    const { invalidated: removed, receipt } = await dedupePatterns(tempDir, 3600);
     expect(removed).toBe(0);
+    expect(receipt).toBeUndefined();
 
     const remaining = nativeDb
       .prepare('SELECT id FROM brain_patterns WHERE id LIKE ?')

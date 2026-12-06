@@ -148,27 +148,14 @@ export const MAX_PLASTICITY_EVENTS_RETENTION_DAYS = 30;
 export const MAX_WEIGHT_HISTORY_RETENTION_DAYS = 30;
 
 /**
- * Hard row-count cap for `brain_plasticity_events`.
+ * Minimum age (days) before the explicit compaction may purge a history row or
+ * the vector of an invalidated memory (owner decision D11257: nothing is
+ * purged until 90 days past expiry or invalidation, and only on request).
+ * The T10348 row cap, which deleted recent rows regardless of age, is gone.
  *
- * Acts as a defensive upper bound when retention-by-days alone is insufficient
- * (e.g. a single day producing > MAX rows under unusually heavy consolidation
- * traffic, as happened on 2026-05-12 when 1.17M rows were inserted in 24 h).
- * When the table exceeds this cap, `pruneStaleHistory()` deletes the oldest
- * rows by `timestamp ASC` until the count is back under the cap.
- *
- * @task T10348
- * @epic T10286
+ * @task T13062
  */
-export const MAX_PLASTICITY_EVENTS_ROW_CAP = 50_000;
-
-/**
- * Hard row-count cap for `brain_weight_history` — companion to
- * `MAX_PLASTICITY_EVENTS_ROW_CAP`. Same semantics.
- *
- * @task T10348
- * @epic T10286
- */
-export const MAX_WEIGHT_HISTORY_ROW_CAP = 50_000;
+export const COMPACT_MIN_AGE_DAYS = 90;
 
 /**
  * Row-deletion threshold above which `pruneStaleHistory()` emits a
@@ -1905,17 +1892,16 @@ export interface PruneStaleHistoryOptions {
    */
   retentionDays?: number;
   /**
-   * Hard row cap for `brain_plasticity_events`. After the age-based prune,
-   * if the row count still exceeds this number, the oldest rows are deleted
-   * by `timestamp ASC` until the count is back under the cap. Default:
-   * `MAX_PLASTICITY_EVENTS_ROW_CAP`.
+   * Floor on the retention window: the effective window is
+   * `max(retentionDays, minRetentionDays)`. The explicit compaction passes
+   * {@link COMPACT_MIN_AGE_DAYS} (D11257, T13062).
    */
-  plasticityEventsRowCap?: number;
+  minRetentionDays?: number;
   /**
-   * Hard row cap for `brain_weight_history`. Same semantics as
-   * `plasticityEventsRowCap`. Default: `MAX_WEIGHT_HISTORY_ROW_CAP`.
+   * In a dry run, also return the qualifying ids in `ids` (the compaction
+   * writes them to its receipt before deleting). Deletes always return them.
    */
-  weightHistoryRowCap?: number;
+  listIds?: boolean;
   /**
    * When true, count the rows each stage would delete and change nothing.
    * The dream cycle (Step 9d) always passes `true` (T13062); only the explicit
@@ -1941,6 +1927,11 @@ export interface PruneStaleHistoryResult {
   skipped: boolean;
   /** Whether this was a dry run (nothing deleted). */
   dryRun: boolean;
+  /**
+   * Ids of the rows deleted (or, in a dry run with `listIds`, that qualify);
+   * absent when there are none. The compaction's audit receipt.
+   */
+  ids?: { plasticityEvents: number[]; weightHistory: number[] };
 }
 
 /**
@@ -1951,14 +1942,14 @@ export interface PruneStaleHistoryResult {
  * `brain.db` to reach 1.7 GB and contributed to the malformation incident
  * (Saga T10281). T10348 wires retention discipline behind this single chokepoint.
  *
- * ### Two-stage prune
+ * ### Age-based prune
  *
- * 1. **Age-based**: delete rows with `timestamp` / `changed_at` older than
- *    `retentionDays` days (default 30 — matches STDP `lookbackDays`).
- * 2. **Row-cap fallback**: after step 1, if the table is still over its row
- *    cap, delete the oldest remaining rows until under the cap.
+ * Deletes rows with `timestamp` / `changed_at` older than `retentionDays`
+ * days (default 30 — matches STDP `lookbackDays`; raised to `minRetentionDays`
+ * when given). There is no row cap: a recent row is never deleted (D11257),
+ * and `prune` weight-history rows (Step 9c receipts) are never deleted.
  *
- * With `dryRun: true` both stages only count. The dream cycle (Step 9d) always
+ * With `dryRun: true` it only counts. The dream cycle (Step 9d) always
  * runs it that way; the delete runs only from the explicit, receipted
  * `compactInvalidatedMemory` (`cleo brain compact --apply`, T13062).
  *
@@ -2024,8 +2015,7 @@ export async function pruneStaleHistory(
     return result;
   }
 
-  const plasticityRowCap = options?.plasticityEventsRowCap ?? MAX_PLASTICITY_EVENTS_ROW_CAP;
-  const weightHistoryRowCap = options?.weightHistoryRowCap ?? MAX_WEIGHT_HISTORY_ROW_CAP;
+  retentionDays = Math.max(retentionDays, options?.minRetentionDays ?? 0);
 
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
@@ -2038,76 +2028,57 @@ export async function pruneStaleHistory(
   // (see brain-stdp.ts:655 nowIso construction).
   const cutoffIso = new Date(cutoffMs).toISOString().replace('T', ' ').slice(0, 19);
 
-  // ── Stages 1 + 2 per table: age-based prune, then row-cap fallback ───────
-  // A dry run counts the same rows each stage would delete. The SQL stays
-  // literal per table so the raw-write gate (gate 28) sees every DELETE.
+  // ── Age-based prune per table ────────────────────────────────────────────
+  // Only rows older than the window qualify; there is no row cap (D11257,
+  // T13062). `prune` weight-history rows are the receipts of Step 9c prunes
+  // and are never deleted. The SQL stays literal per table so the raw-write
+  // gate (gate 28) sees every DELETE. A dry run counts the same rows.
   interface HistorySql {
-    countAll: string;
-    countStale: string;
+    selectStale: string;
     deleteStale: string;
-    /** Deletes the oldest `?` rows; the subquery form is portable (no LIMIT-in-DELETE). */
-    deleteOldest: string;
   }
-  const prune = (sql: HistorySql, rowCap: number): number => {
-    let removed = 0;
+  const prune = (sql: HistorySql): number[] => {
     try {
-      const count = (query: string, ...params: string[]): number => {
-        const row = nativeDb.prepare(query).get(...params) as { cnt?: number | bigint } | undefined;
-        return Number(row?.cnt ?? 0);
-      };
-      // Stage 1: age-based.
-      const stale = count(sql.countStale, cutoffIso);
       if (dryRun) {
-        removed += stale;
-      } else if (stale > 0) {
-        const info = nativeDb.prepare(sql.deleteStale).run(cutoffIso);
-        removed += Number(info.changes ?? 0);
+        return nativeDb
+          .prepare(sql.selectStale)
+          .all(cutoffIso)
+          .flatMap((r) => (typeof r.id === 'number' ? [r.id] : []));
       }
-      // Stage 2: row-cap fallback — the oldest rows over the cap.
-      const left = count(sql.countAll) - (dryRun ? stale : 0);
-      if (left > rowCap) {
-        const overage = left - rowCap;
-        if (dryRun) {
-          removed += overage;
-        } else {
-          const info = nativeDb.prepare(sql.deleteOldest).run(overage);
-          removed += Number(info.changes ?? 0);
-        }
+      nativeDb.prepare('SAVEPOINT prune_history').run();
+      try {
+        const ids = nativeDb
+          .prepare(sql.selectStale)
+          .all(cutoffIso)
+          .flatMap((r) => (typeof r.id === 'number' ? [r.id] : []));
+        if (ids.length > 0) nativeDb.prepare(sql.deleteStale).run(cutoffIso);
+        nativeDb.prepare('RELEASE prune_history').run();
+        return ids;
+      } catch (err) {
+        nativeDb.prepare('ROLLBACK TO prune_history').run();
+        nativeDb.prepare('RELEASE prune_history').run();
+        throw err;
       }
     } catch {
       // table missing or schema drift — non-fatal
+      return [];
     }
-    return removed;
   };
 
-  result.plasticityEventsDeleted = prune(
-    {
-      countAll: 'SELECT COUNT(*) AS cnt FROM brain_plasticity_events',
-      countStale: 'SELECT COUNT(*) AS cnt FROM brain_plasticity_events WHERE timestamp < ?',
-      deleteStale: 'DELETE FROM brain_plasticity_events WHERE timestamp < ?',
-      deleteOldest: `DELETE FROM brain_plasticity_events
-         WHERE id IN (
-           SELECT id FROM brain_plasticity_events
-           ORDER BY timestamp ASC, id ASC
-           LIMIT ?
-         )`,
-    },
-    plasticityRowCap,
-  );
-  result.weightHistoryDeleted = prune(
-    {
-      countAll: 'SELECT COUNT(*) AS cnt FROM brain_weight_history',
-      countStale: 'SELECT COUNT(*) AS cnt FROM brain_weight_history WHERE changed_at < ?',
-      deleteStale: 'DELETE FROM brain_weight_history WHERE changed_at < ?',
-      deleteOldest: `DELETE FROM brain_weight_history
-         WHERE id IN (
-           SELECT id FROM brain_weight_history
-           ORDER BY changed_at ASC, id ASC
-           LIMIT ?
-         )`,
-    },
-    weightHistoryRowCap,
-  );
+  const plasticityIds = prune({
+    selectStale: 'SELECT id FROM brain_plasticity_events WHERE timestamp < ? ORDER BY id',
+    deleteStale: 'DELETE FROM brain_plasticity_events WHERE timestamp < ?',
+  });
+  const weightIds = prune({
+    selectStale:
+      "SELECT id FROM brain_weight_history WHERE changed_at < ? AND event_kind != 'prune' ORDER BY id",
+    deleteStale: "DELETE FROM brain_weight_history WHERE changed_at < ? AND event_kind != 'prune'",
+  });
+  result.plasticityEventsDeleted = plasticityIds.length;
+  result.weightHistoryDeleted = weightIds.length;
+  if ((!dryRun || options?.listIds) && plasticityIds.length + weightIds.length > 0) {
+    result.ids = { plasticityEvents: plasticityIds, weightHistory: weightIds };
+  }
 
   // ── Operator-visible log on large prunes ─────────────────────────────────
   const totalDeleted = result.plasticityEventsDeleted + result.weightHistoryDeleted;

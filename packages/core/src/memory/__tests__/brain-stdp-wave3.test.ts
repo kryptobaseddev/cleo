@@ -237,6 +237,47 @@ describe('T690 — applyHomeostaticDecay (Step 9c, real SQLite)', () => {
     }
   });
 
+  it('T13062: an edge 9c pruned to weight 0 no longer appears in traversal or neighbors', async () => {
+    const nativeDb = await setupDb(tempDir);
+    const node = nativeDb.prepare(
+      `INSERT OR IGNORE INTO brain_page_nodes (id, node_type, label, quality_score, created_at, last_activity_at)
+       VALUES (?, 'observation', ?, 0.8, datetime('now'), datetime('now'))`,
+    );
+    for (const id of ['observation:hub', 'observation:kept', 'observation:pruned'])
+      node.run(id, id);
+    insertEdge(nativeDb, {
+      fromId: 'observation:hub',
+      toId: 'observation:kept',
+      weight: 0.9,
+      plasticityClass: 'hebbian',
+      lastReinforcedSql: "datetime('now')",
+    });
+    insertEdge(nativeDb, {
+      fromId: 'observation:hub',
+      toId: 'observation:pruned',
+      weight: 0.06,
+      plasticityClass: 'hebbian',
+      lastReinforcedSql: "datetime('now', '-60 days')",
+    });
+
+    const { applyHomeostaticDecay } = await import('../brain-stdp.js');
+    const decay = await applyHomeostaticDecay(tempDir);
+    expect(decay.edgesPruned).toBe(1);
+
+    const { contextBrainNode, relatedBrainNodes, traceBrainGraph } = await import(
+      '../graph-queries.js'
+    );
+    const traced = (await traceBrainGraph(tempDir, 'observation:hub', 2)).map((n) => n.id);
+    expect(traced).toContain('observation:kept');
+    expect(traced).not.toContain('observation:pruned');
+    const related = (await relatedBrainNodes(tempDir, 'observation:hub')).map((r) => r.node.id);
+    expect(related).toEqual(['observation:kept']);
+    const ctx = await contextBrainNode(tempDir, 'observation:hub');
+    expect(ctx?.outEdges.map((e) => e.toId)).toEqual(['observation:kept']);
+    const prunedCtx = await contextBrainNode(tempDir, 'observation:pruned');
+    expect(prunedCtx?.inEdges).toEqual([]);
+  });
+
   it('T690-3: edge reinforced within grace period (3 days ago) is NOT touched', async () => {
     const nativeDb = await setupDb(tempDir);
 

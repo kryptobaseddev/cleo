@@ -170,6 +170,7 @@ function fetchPriorEmbeddings(
        WHERE e.id != ?
          AND e.embedding IS NOT NULL
          AND e.model = ?
+         AND o.invalid_at IS NULL
        ORDER BY o.created_at DESC
        LIMIT ?`,
     )

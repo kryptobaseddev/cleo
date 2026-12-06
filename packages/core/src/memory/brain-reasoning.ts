@@ -255,6 +255,7 @@ export async function reasonWhySymbol(
         `SELECT from_id, to_id, edge_type, weight, provenance
          FROM brain_page_edges
          WHERE to_id = ? AND edge_type IN (${placeholders})
+           AND weight > 0
          LIMIT 30`,
       ),
       selected.id,
@@ -351,7 +352,7 @@ export async function reasonWhySymbol(
       const touchedSymbols = typedAll<{ to_id: string }>(
         brainNative.prepare(
           `SELECT to_id FROM brain_page_edges
-           WHERE from_id = ? AND edge_type = ?
+           WHERE from_id = ? AND edge_type = ? AND weight > 0
            LIMIT 10`,
         ),
         `task:${taskId}`,

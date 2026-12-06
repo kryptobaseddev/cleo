@@ -21,7 +21,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { getLogger } from '../logger.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { typedAll } from '../store/typed-query.js';
-import type { PruneSweepResult } from './brain-maintenance.js';
+import type { PruneSweepReceipt, PruneSweepResult } from './brain-maintenance.js';
 import type { BrainConsolidationObservationRow } from './brain-row-types.js';
 import type { PruneStaleHistoryResult } from './brain-stdp.js';
 import { EDGE_TYPES } from './edge-types.js';
@@ -871,9 +871,15 @@ export interface RunConsolidationResult {
   autoExtractPromotion?: AutoExtractMetrics;
   /**
    * Pattern dedup result from Step 4b (T1896).
-   * Counts near-duplicate brain_patterns rows removed in this consolidation cycle.
+   * Counts near-duplicate brain_patterns rows invalidated (never deleted,
+   * T13062) in this consolidation cycle.
    */
   patternDeduped?: number;
+  /**
+   * Receipt of the Step 4b invalidations (T13062): the ids and the
+   * `invalid_at` written. Absent when nothing was invalidated.
+   */
+  patternDedupReceipt?: PruneSweepReceipt;
   /** R-STDP reward backfill result from step 9a (T681). */
   rewardBackfilled?: {
     rowsLabeled: number;
@@ -1001,8 +1007,11 @@ export interface RunConsolidationResult {
  *   9e. Consolidation event log — INSERT into brain_consolidation_events (T694)
  *   9f. Prune sweep — invalidate prune_candidate=1 + quality<0.2 + citations=0 + age>30d (T995)
  *
- * No step issues DELETE on a brain table (T13062): pruned rows are invalidated
- * with a receipt, and purging is the explicit `cleo brain compact --apply`.
+ * No step deletes memory (T13062): pruned rows are invalidated with a receipt,
+ * and purging is the explicit `cleo brain compact --apply`. The only DELETEs a
+ * dream may issue are on tables classified `derived` (local caches rebuilt from
+ * synced rows and never replicated, e.g. the surprisal tree in
+ * `brain_memory_trees`, rebuilt by Step 10).
  *
  * All steps are BEST-EFFORT — any step failure is caught and logged to console.warn.
  *
@@ -1090,7 +1099,9 @@ export async function runConsolidation(
   // duplicates are invalidated, never deleted (T13062).
   try {
     const { dedupePatterns } = await import('./brain-consolidator.js');
-    result.patternDeduped = await dedupePatterns(projectRoot);
+    const dedup = await dedupePatterns(projectRoot);
+    result.patternDeduped = dedup.invalidated;
+    if (dedup.receipt) result.patternDedupReceipt = dedup.receipt;
   } catch (err) {
     console.warn('[consolidation] Step 4b pattern dedup failed:', err);
   }

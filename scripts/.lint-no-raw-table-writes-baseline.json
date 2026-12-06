@@ -52,9 +52,9 @@
     "packages/core/src/memory/brain-stdp.ts": {
       "brain_modulators": 1,
       "brain_page_edges": 4,
-      "brain_plasticity_events": 3,
+      "brain_plasticity_events": 2,
       "brain_retrieval_log": 1,
-      "brain_weight_history": 4
+      "brain_weight_history": 3
     },
     "packages/core/src/memory/brain-stub-prune.ts": {
       "brain_observations": 2

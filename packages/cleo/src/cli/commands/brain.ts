@@ -142,7 +142,7 @@ const compactCommand = defineCommand({
   meta: {
     name: 'compact',
     description:
-      'Purge the vector embeddings of invalidated memories and the plasticity/weight history past retention. The dream cycle never deletes; this is the one explicit purge. Dry run by default; --apply deletes, after a receipt under .cleo/backups/brain-compact/.',
+      'Purge the vector embeddings of memories invalidated more than 90 days ago and plasticity/weight history older than 90 days (never prune receipts). The dream cycle never deletes memory; this is the one explicit purge. Dry run by default; --apply deletes, after a receipt listing every purged id under .cleo/backups/brain-compact/.',
   },
   args: {
     apply: { type: 'boolean', description: 'Delete for real (default: dry run)' },

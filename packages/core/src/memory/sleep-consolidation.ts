@@ -1357,7 +1357,8 @@ async function runDreamerUpgrade(_projectRoot: string): Promise<DreamerUpgradeRe
               o.source_session_id, e.embedding, o.created_at
        FROM brain_observations o
        LEFT JOIN brain_embeddings e ON e.id = o.id AND e.model = ?
-       WHERE o.level IS NULL OR o.level = 'explicit'
+       WHERE (o.level IS NULL OR o.level = 'explicit')
+         AND o.invalid_at IS NULL
        ORDER BY o.created_at DESC
        LIMIT 100`,
     )

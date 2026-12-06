@@ -16,8 +16,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import { type DatabaseSync, constants as sqliteConstants } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { RunConsolidationResult } from '../brain-lifecycle.js';
 
 let tempDir: string;
 let cleoDir: string;
@@ -446,152 +447,241 @@ describe('runPruneSweep — Step 9f prune sweep', () => {
   // T13062 AC1: a dream run issues zero DELETEs on brain tables
   // =========================================================================
 
-  it('runConsolidation issues no DELETE on any brain table while it prunes', async () => {
-    const db = await openBrainDb(tempDir);
-    ensurePruneCol(db);
+  it.skipIf(!isSqliteVecAvailable())(
+    'runConsolidation, through Step 10, deletes only from tables classified derived',
+    async () => {
+      const db = await openBrainDb(tempDir);
+      ensurePruneCol(db);
 
-    // 9f: prune-sweep candidates
-    for (let i = 0; i < 4; i++) {
-      insertObs(db, {
-        id: `dream-noise-${i}`,
-        pruneCandidate: 1,
-        qualityScore: 0.05,
-        citationCount: 0,
-        ageOffsetDays: -40,
-      });
-    }
-    // 9c: an idle hebbian edge whose decayed weight falls under the floor
-    db.prepare(
-      `INSERT INTO brain_page_edges
-         (from_id, to_id, edge_type, weight, plasticity_class, last_reinforced_at)
-       VALUES ('obs:dream-A', 'obs:dream-B', 'co_retrieved', 0.06, 'hebbian', datetime('now', '-60 days'))`,
-    ).run();
-    // 9d: history rows past retention
-    db.prepare(
-      `INSERT INTO brain_weight_history
-         (edge_from_id, edge_to_id, edge_type, weight_before, weight_after, delta_weight, event_kind, changed_at)
-       VALUES ('obs:x', 'obs:y', 'co_retrieved', 0.5, 0.6, 0.1, 'ltp', datetime('now', '-60 days'))`,
-    ).run();
-
-    // Count every DELETE on a real brain table through temp triggers on this
-    // connection (virtual tables cannot carry triggers; vec0/FTS rows are
-    // derived from these).
-    db.prepare('CREATE TEMP TABLE IF NOT EXISTS t13062_deletes (tbl TEXT NOT NULL)').run();
-    const tables = db
-      .prepare(
-        `SELECT name FROM sqlite_master
-         WHERE type = 'table' AND name LIKE 'brain\\_%' ESCAPE '\\'
-           AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'`,
-      )
-      .all() as Array<{ name: string }>;
-    const shadow =
-      /_(content|data|idx|docsize|config|chunks|info|rowids|vector_chunks\d+|metadata\w*)$/;
-    let watched = 0;
-    for (const { name } of tables) {
-      if (shadow.test(name)) continue;
+      // 9f: prune-sweep candidates
+      for (let i = 0; i < 4; i++) {
+        insertObs(db, {
+          id: `dream-noise-${i}`,
+          pruneCandidate: 1,
+          qualityScore: 0.05,
+          citationCount: 0,
+          ageOffsetDays: -40,
+        });
+      }
+      // 9c: an idle hebbian edge whose decayed weight falls under the floor
       db.prepare(
-        `CREATE TEMP TRIGGER IF NOT EXISTS t13062_del_${name} BEFORE DELETE ON main.${name}
-         BEGIN INSERT INTO t13062_deletes (tbl) VALUES ('${name}'); END`,
+        `INSERT INTO brain_page_edges
+           (from_id, to_id, edge_type, weight, plasticity_class, last_reinforced_at)
+         VALUES ('obs:dream-A', 'obs:dream-B', 'co_retrieved', 0.06, 'hebbian', datetime('now', '-60 days'))`,
       ).run();
-      watched++;
-    }
-    expect(watched).toBeGreaterThan(10);
+      // 9d: history rows past retention
+      db.prepare(
+        `INSERT INTO brain_weight_history
+           (edge_from_id, edge_to_id, edge_type, weight_before, weight_after, delta_weight, event_kind, changed_at)
+         VALUES ('obs:x', 'obs:y', 'co_retrieved', 0.5, 0.6, 0.1, 'ltp', datetime('now', '-60 days'))`,
+      ).run();
+      // Step 10 (dreamer upgrade): current observations with current-model
+      // vectors, so the surprisal tree is rebuilt this cycle.
+      const { ensureEmbeddingProvider, getEmbeddingProvider } = await import(
+        '../brain-embedding.js'
+      );
+      await ensureEmbeddingProvider(tempDir);
+      const model = getEmbeddingProvider()?.model ?? '';
+      const insertVec = db.prepare(
+        'INSERT INTO brain_embeddings (id, embedding, model) VALUES (?, ?, ?)',
+      );
+      for (let i = 0; i < 3; i++) {
+        insertObs(db, {
+          id: `dream-live-${i}`,
+          pruneCandidate: 0,
+          qualityScore: 0.8,
+          citationCount: 1,
+          ageOffsetDays: -1,
+        });
+        const vec = new Float32Array(384);
+        vec[i] = 1;
+        insertVec.run(`dream-live-${i}`, Buffer.from(vec.buffer), model);
+      }
 
-    const { runConsolidation } = await import('../brain-lifecycle.js');
-    const result = await runConsolidation(tempDir, null, 'manual');
+      // Record every DELETE the connection compiles, virtual tables and their
+      // shadows included. A dream may DELETE only from a table classified
+      // `derived` (a local cache rebuilt from synced rows, never replicated);
+      // the classification is read, not hand-listed.
+      const { classifyTable } = await import('../../store/table-classification.js');
+      const deletes = new Set<string>();
+      db.setAuthorizer((action, table) => {
+        if (action === sqliteConstants.SQLITE_DELETE && table?.startsWith('brain_')) {
+          deletes.add(table);
+        }
+        return sqliteConstants.SQLITE_OK;
+      });
+      let result: RunConsolidationResult;
+      try {
+        const { runConsolidation } = await import('../brain-lifecycle.js');
+        result = await runConsolidation(tempDir, null, 'manual');
+      } finally {
+        db.setAuthorizer(null);
+      }
 
-    const deletes = db.prepare('SELECT tbl FROM t13062_deletes').all() as Array<{ tbl: string }>;
-    expect(deletes).toEqual([]);
+      const forbidden = [...deletes].filter((t) => {
+        const c = classifyTable('project', t);
+        return !('class' in c) || c.class !== 'derived';
+      });
+      expect(forbidden).toEqual([]);
+      // Step 10 ran: it rebuilt the derived surprisal tree.
+      expect(deletes.has('brain_memory_trees')).toBe(true);
 
-    // The steps still pruned: the noise rows are kept but invalidated (by the
-    // sweep or an earlier eviction step), the edge sits at weight 0, and the
-    // history was only counted.
-    expect(result.pruneSweep?.dryRun).toBe(false);
-    const noise = db
-      .prepare(`SELECT invalid_at FROM brain_observations WHERE id LIKE 'dream-noise-%'`)
-      .all() as Array<{ invalid_at: string | null }>;
-    expect(noise).toHaveLength(4);
-    expect(noise.every((r) => r.invalid_at !== null)).toBe(true);
-    expect(result.homeostaticDecay?.edgesPruned).toBe(1);
-    expect(result.historyRetention?.dryRun).toBe(true);
-    const edge = db
-      .prepare(`SELECT weight FROM brain_page_edges WHERE from_id = 'obs:dream-A'`)
-      .get() as { weight: number } | undefined;
-    expect(edge?.weight).toBe(0);
-  }, 30_000);
+      // The steps still pruned: the noise rows are kept but invalidated (by the
+      // sweep or an earlier eviction step), the edge sits at weight 0, and the
+      // history was only counted.
+      expect(result.pruneSweep?.dryRun).toBe(false);
+      const noise = db
+        .prepare(`SELECT invalid_at FROM brain_observations WHERE id LIKE 'dream-noise-%'`)
+        .all() as Array<{ invalid_at: string | null }>;
+      expect(noise).toHaveLength(4);
+      expect(noise.every((r) => r.invalid_at !== null)).toBe(true);
+      expect(result.homeostaticDecay?.edgesPruned).toBe(1);
+      expect(result.historyRetention?.dryRun).toBe(true);
+      const edge = db
+        .prepare(`SELECT weight FROM brain_page_edges WHERE from_id = 'obs:dream-A'`)
+        .get() as { weight: number } | undefined;
+      expect(edge?.weight).toBe(0);
+    },
+    60_000,
+  );
 
   // =========================================================================
   // T13062 AC2: explicit, receipted compaction
   // =========================================================================
 
-  it('compactInvalidatedMemory is a dry run by default and writes a receipt when applied', async () => {
+  it('compactInvalidatedMemory is a dry run by default; applied, it purges only history over 90 days old, never prune receipts, and lists the ids', async () => {
     const db = await openBrainDb(tempDir);
-    db.prepare(
+    const insertHistory = db.prepare(
       `INSERT INTO brain_weight_history
          (edge_from_id, edge_to_id, edge_type, weight_before, weight_after, delta_weight, event_kind, changed_at)
-       VALUES ('obs:x', 'obs:y', 'co_retrieved', 0.5, 0.6, 0.1, 'ltp', datetime('now', '-60 days'))`,
-    ).run();
+       VALUES ('obs:x', 'obs:y', 'co_retrieved', 0.5, 0.6, 0.1, ?, datetime('now', ?))`,
+    );
+    const oldLtp = Number(insertHistory.run('ltp', '-120 days').lastInsertRowid);
+    insertHistory.run('ltp', '-60 days'); // past the 30-day retention, not past 90 (D11257)
+    insertHistory.run('prune', '-120 days'); // a Step 9c receipt: never purged
 
     const { compactInvalidatedMemory } = await import('../brain-maintenance.js');
     const plan = await compactInvalidatedMemory(tempDir);
     expect(plan.dryRun).toBe(true);
     expect(plan.receiptPath).toBeNull();
     expect(plan.history.weightHistoryDeleted).toBe(1);
-    const count = (): number =>
-      (db.prepare('SELECT COUNT(*) AS cnt FROM brain_weight_history').get() as { cnt: number }).cnt;
-    expect(count()).toBe(1);
+    const kinds = (): string[] =>
+      (
+        db.prepare('SELECT event_kind FROM brain_weight_history ORDER BY id').all() as Array<{
+          event_kind: string;
+        }>
+      ).map((r) => r.event_kind);
+    expect(kinds()).toEqual(['ltp', 'ltp', 'prune']);
 
     const done = await compactInvalidatedMemory(tempDir, { apply: true });
     expect(done.dryRun).toBe(false);
-    expect(count()).toBe(0);
+    expect(kinds()).toEqual(['ltp', 'prune']);
+    expect(done.history.ids?.weightHistory).toEqual([oldLtp]);
     const receipt = JSON.parse(await readFile(done.receiptPath ?? '', 'utf8')) as {
       status: string;
-      history: { weightHistoryDeleted: number };
+      history: { weightHistoryDeleted: number; ids: { weightHistory: number[] } };
     };
     expect(receipt.status).toBe('complete');
     expect(receipt.history.weightHistoryDeleted).toBe(1);
+    expect(receipt.history.ids.weightHistory).toEqual([oldLtp]);
   });
+
   it.skipIf(!isSqliteVecAvailable())(
-    'compactInvalidatedMemory removes only the embeddings of invalidated memories',
+    'compactInvalidatedMemory removes only embeddings of memories invalidated over 90 days ago',
     async () => {
       const db = await openBrainDb(tempDir);
       ensurePruneCol(db);
-      for (const id of ['O-live', 'O-gone']) {
+      for (const id of ['O-live', 'O-recent', 'O-old']) {
         insertObs(db, {
           id,
           pruneCandidate: 0,
           qualityScore: 0.7,
           citationCount: 0,
-          ageOffsetDays: -1,
+          ageOffsetDays: -200,
         });
       }
-      db.prepare(
-        `UPDATE brain_observations SET invalid_at = datetime('now') WHERE id = 'O-gone'`,
-      ).run();
+      const invalidate = db.prepare('UPDATE brain_observations SET invalid_at = ? WHERE id = ?');
+      invalidate.run(new Date().toISOString(), 'O-recent');
+      invalidate.run(new Date(Date.now() - 100 * 86_400_000).toISOString(), 'O-old');
       const vec = new Float32Array(384);
       vec[0] = 1;
       const insert = db.prepare(
         "INSERT INTO brain_embeddings (id, embedding, model) VALUES (?, ?, 'test-model')",
       );
-      insert.run('O-live', Buffer.from(vec.buffer));
-      insert.run('O-gone', Buffer.from(vec.buffer));
+      for (const id of ['O-live', 'O-recent', 'O-old']) insert.run(id, Buffer.from(vec.buffer));
 
       const { compactInvalidatedMemory } = await import('../brain-maintenance.js');
       const plan = await compactInvalidatedMemory(tempDir);
-      expect(plan.embeddingIds).toEqual(['O-gone']);
+      expect(plan.embeddingIds).toEqual(['O-old']);
       const ids = (): string[] =>
         (
           db.prepare('SELECT id FROM brain_embeddings ORDER BY id').all() as Array<{ id: string }>
         ).map((r) => r.id);
-      expect(ids()).toEqual(['O-gone', 'O-live']);
+      expect(ids()).toEqual(['O-live', 'O-old', 'O-recent']);
 
       const done = await compactInvalidatedMemory(tempDir, { apply: true });
-      expect(done.embeddingIds).toEqual(['O-gone']);
-      expect(ids()).toEqual(['O-live']);
+      expect(done.embeddingIds).toEqual(['O-old']);
+      expect(ids()).toEqual(['O-live', 'O-recent']);
       const receipt = JSON.parse(await readFile(done.receiptPath ?? '', 'utf8')) as {
         embeddingIds: string[];
       };
-      expect(receipt.embeddingIds).toEqual(['O-gone']);
+      expect(receipt.embeddingIds).toEqual(['O-old']);
     },
+  );
+  // =========================================================================
+  // T13062: invalidated observations do not re-enter Step 10
+  // =========================================================================
+
+  it.skipIf(!isSqliteVecAvailable())(
+    'Step 10 and surprisal priors skip invalidated observations',
+    async () => {
+      const db = await openBrainDb(tempDir);
+      ensurePruneCol(db);
+      const { ensureEmbeddingProvider, getEmbeddingProvider } = await import(
+        '../brain-embedding.js'
+      );
+      await ensureEmbeddingProvider(tempDir);
+      const model = getEmbeddingProvider()?.model ?? '';
+      const insertVec = db.prepare(
+        'INSERT INTO brain_embeddings (id, embedding, model) VALUES (?, ?, ?)',
+      );
+      const unit = (i: number): Float32Array => {
+        const v = new Float32Array(384);
+        v[i] = 1;
+        return v;
+      };
+      // Two current observations and one invalidated twin of the query vector.
+      for (const [id, axis] of [
+        ['O-cur-a', 0],
+        ['O-cur-b', 1],
+        ['O-gone', 2],
+      ] as const) {
+        insertObs(db, {
+          id,
+          pruneCandidate: 0,
+          qualityScore: 0.8,
+          citationCount: 0,
+          ageOffsetDays: -1,
+        });
+        insertVec.run(id, Buffer.from(unit(axis).buffer), model);
+      }
+      db.prepare(
+        `UPDATE brain_observations SET invalid_at = datetime('now') WHERE id = 'O-gone'`,
+      ).run();
+
+      // Surprisal priors: the invalidated twin is not a prior.
+      const { computeSurprisalScore } = await import('../surprisal.js');
+      const scored = computeSurprisalScore(
+        { id: 'O-query', embedding: Array.from(unit(2)) },
+        { db },
+      );
+      expect(scored.maxSimilarity ?? 0).toBeLessThan(0.5);
+
+      // Step 10 (dreamer upgrade) scores only the current observations.
+      const { runSleepConsolidation } = await import('../sleep-consolidation.js');
+      const sleep = await runSleepConsolidation(tempDir);
+      expect(sleep.dreamerUpgrade?.surprisalScored).toBe(2);
+    },
+    60_000,
   );
 });

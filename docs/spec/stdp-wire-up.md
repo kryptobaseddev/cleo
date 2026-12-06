@@ -256,12 +256,14 @@ Step 9d. The design set a rolling 90 days.
 
 > **Current implementation**: `pruneStaleHistory` (`brain-stdp.ts`) prunes both
 > `brain_weight_history` and `brain_plasticity_events` to 30 days
-> (`MAX_WEIGHT_HISTORY_RETENTION_DAYS`, `MAX_PLASTICITY_EVENTS_RETENTION_DAYS`) and caps each at
-> 50,000 rows (`MAX_*_ROW_CAP`). `CLEO_BRAIN_HISTORY_RETENTION_DAYS` overrides the day count;
-> `0` disables pruning. Since T13062 the dream cycle never deletes (D11255): Step 9d runs it as a
-> dry run that only counts the rows past retention, and only the explicit
-> `cleo brain compact --apply` deletes them, after writing a receipt under
-> `.cleo/backups/brain-compact/`.
+> (`MAX_WEIGHT_HISTORY_RETENTION_DAYS`, `MAX_PLASTICITY_EVENTS_RETENTION_DAYS`).
+> `CLEO_BRAIN_HISTORY_RETENTION_DAYS` overrides the day count; `0` disables pruning. Since T13062
+> the dream cycle never deletes memory (D11255): Step 9d runs it as a dry run that only counts the
+> rows past retention. Only the explicit `cleo brain compact --apply` deletes history, and per
+> owner decision D11257 only rows older than 90 days (`COMPACT_MIN_AGE_DAYS`), after writing a
+> receipt that lists every purged id under `.cleo/backups/brain-compact/`. The T10348 row cap,
+> which deleted recent rows regardless of age, is removed. `prune` rows are the receipts of
+> Step 9c prunes and are never deleted.
 
 Decay events are NOT written here (only ltp/ltd/hebbian/prune/external
 events). Routine daily decay writes only to `brain_page_edges`.
@@ -630,7 +632,9 @@ WHERE plasticity_class IN ('hebbian', 'stdp')
 > **Current implementation** (`applyHomeostaticDecay`, T13062): a pruned edge is not deleted. Its
 > weight drops to 0, the `prune` history row keeps the prior weight, and the row stays; an edge at
 > weight 0 is no longer a decay candidate, and a later LTP event may strengthen it again. No dream
-> step issues DELETE on a brain table.
+> step deletes memory; graph traversal, neighbors, node context and code reasoning skip edges at
+> weight 0. A dream deletes only from tables classified `derived` (local caches rebuilt from
+> synced rows, never replicated), such as the surprisal tree in `brain_memory_trees`.
 
 **Static edge protection**: Edges with `plasticity_class = 'static'` (structural types:
 `contains`, `defines`, `imports`, `extends`, `implements`, `documents`, `applies_to`,
