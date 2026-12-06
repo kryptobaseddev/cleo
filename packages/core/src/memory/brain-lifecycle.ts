@@ -1305,11 +1305,7 @@ export async function runConsolidation(
       patternsGenerated: sleepResult.strengthenPatterns.patternsGenerated,
       insightsStored: sleepResult.generateInsights.insightsStored,
     };
-    if (sleepResult.ran && sleepResult.degraded) {
-      console.warn(
-        '[consolidation] Step 10 sleep consolidation degraded: no model answered, prune kept every candidate',
-      );
-    } else if (sleepResult.ran) {
+    if (sleepResult.ran && !sleepResult.degraded) {
       // Roll up LLM-generated summaries into the top-level summariesGenerated
       // counter so that `cleo memory dream` output shows non-zero "Summaries gen"
       // when the LLM pipeline ran successfully.
@@ -1317,7 +1313,11 @@ export async function runConsolidation(
         sleepResult.strengthenPatterns.patternsGenerated +
         sleepResult.generateInsights.insightsStored;
     } else {
-      console.warn('[consolidation] Step 10 sleep consolidation skipped (disabled or no LLM)');
+      console.warn(
+        sleepResult.ran
+          ? '[consolidation] Step 10 sleep consolidation degraded: no model answered, prune kept every candidate'
+          : '[consolidation] Step 10 sleep consolidation skipped (disabled)',
+      );
     }
   } catch (err) {
     // A caller transaction holds a failed merge's partial writes: propagate
