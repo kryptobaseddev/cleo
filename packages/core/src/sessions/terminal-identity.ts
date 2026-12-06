@@ -676,10 +676,13 @@ export function resolveOwnerProcess(
  * Resolve the calling terminal's identity keys, most specific first (T12499).
  *
  * Every {@link TERMINAL_KEY_SOURCES} row whose variable is set contributes one
- * key. Unless a provider key is present, the ancestor walk
- * ({@link resolveAncestor}) then runs: with no env key its anchor is the only
- * key; under env keys an agent-level anchor (a harness, or `CLEO_AGENT_ID`) is
- * appended as the most specific key. The walk is memoised per process.
+ * key. The ancestor walk ({@link resolveAncestor}) then runs: with no env key
+ * its anchor is the only key; under env keys an agent-level anchor (a harness,
+ * or `CLEO_AGENT_ID`) is appended as the most specific key. Under a provider
+ * key only a {@link KNOWN_HARNESSES} anchor is appended, scoped to the key the
+ * caller binds (the agent key, else the provider key): it identifies nobody,
+ * but records the harness process so `session end --stale` can prove the
+ * session gone (T14741). The walk is memoised per process.
  *
  * Synchronous and database-free; binding persistence and lookup live in
  * `store/session-binding-store.ts`.
@@ -714,35 +717,20 @@ export function resolveTerminalKeys(options: ResolveTerminalKeysOptions = {}): T
     // T14269: Agent-tool teammates inherit their harness's provider id, so the
     // provider key names the SHARED harness session. `CLEO_AGENT_ID` names one
     // agent inside it, as a more specific key ahead of the shared one.
-    if (agentId === null) return keys;
-    return [
-      { key: `${provider.key}|agent:${agentId}`, source: provider.source, kind: 'agent' },
-      ...keys,
-    ];
+    const owner: TerminalKey =
+      agentId === null
+        ? provider
+        : { key: `${provider.key}|agent:${agentId}`, source: provider.source, kind: 'agent' };
+    const withOwner = agentId === null ? keys : [owner, ...keys];
+    // T14741: a provider id records no process, so nothing could prove the
+    // session gone. The harness it runs under is appended, scoped to the key
+    // the caller binds, so `session end --stale` can judge it by that process.
+    const anchor = resolveAnchor(options, agentId);
+    return anchor?.type === 'harness'
+      ? [...withOwner, anchorKey(anchor, agentId, owner)]
+      : withOwner;
   }
-  const live =
-    options.ppid === undefined &&
-    options.lookupProcess === undefined &&
-    options.lookupArgs === undefined;
-  let anchor: AncestorAnchor | null;
-  if (live) {
-    // The live process's ancestry cannot change, so `ps` runs at most once per
-    // ancestor per process (and agent id) even though resolution runs per dispatch.
-    const memoKey = agentId ?? '';
-    if (!liveAnchors.has(memoKey))
-      liveAnchors.set(
-        memoKey,
-        resolveAncestor(process.ppid, readProcessEntry, readProcessArgs, agentId),
-      );
-    anchor = liveAnchors.get(memoKey) ?? null;
-  } else {
-    anchor = resolveAncestor(
-      options.ppid ?? process.ppid,
-      options.lookupProcess ?? readProcessEntry,
-      options.lookupArgs ?? readProcessArgs,
-      agentId,
-    );
-  }
+  const anchor = resolveAnchor(options, agentId);
   if (!anchor) return keys;
   if (keys.length === 0) return [anchorKey(anchor, agentId, undefined)];
   // Env tab / pane keys are inherited by every descendant, so two harnesses
@@ -755,3 +743,35 @@ export function resolveTerminalKeys(options: ResolveTerminalKeysOptions = {}): T
 
 /** Memoised ancestor anchors of the live process, by `CLEO_AGENT_ID` ('' = unset). */
 const liveAnchors = new Map<string, AncestorAnchor | null>();
+
+/**
+ * The calling process's ancestor anchor ({@link resolveAncestor}), memoised
+ * for the live process: its ancestry cannot change, so `ps` runs at most once
+ * per ancestor per process (and agent id) even though resolution runs per
+ * dispatch. Injected process readers are never memoised.
+ */
+function resolveAnchor(
+  options: ResolveTerminalKeysOptions,
+  agentId: string | null,
+): AncestorAnchor | null {
+  const live =
+    options.ppid === undefined &&
+    options.lookupProcess === undefined &&
+    options.lookupArgs === undefined;
+  if (!live) {
+    return resolveAncestor(
+      options.ppid ?? process.ppid,
+      options.lookupProcess ?? readProcessEntry,
+      options.lookupArgs ?? readProcessArgs,
+      agentId,
+    );
+  }
+  const memoKey = agentId ?? '';
+  if (!liveAnchors.has(memoKey)) {
+    liveAnchors.set(
+      memoKey,
+      resolveAncestor(process.ppid, readProcessEntry, readProcessArgs, agentId),
+    );
+  }
+  return liveAnchors.get(memoKey) ?? null;
+}
