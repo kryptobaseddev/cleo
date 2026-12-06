@@ -12,6 +12,7 @@
  *   MH-5: a visit that failed before writing a row is recorded and shown (no-row failure)
  *   MH-6: a project with no store fails E_BRAIN_STORE_MISSING; the watchdog names it
  *   MH-7: doctor and the watchdog on a project with no cleo.db create no store (read-only)
+ *   MH-8: doctor shows the steward unit's own line (T14750); the watchdog line never names the unit
  *
  * @task T14751
  */
@@ -87,6 +88,8 @@ beforeEach(() => {
   const home = join(tmpdir(), `cleo-maintain-health-home-${process.pid}`);
   roots.push(home);
   vi.stubEnv('CLEO_HOME', home);
+  // The steward unit record lives in the state dir (XDG_STATE_HOME on Linux).
+  vi.stubEnv('XDG_STATE_HOME', join(home, 'xdg-state'));
 });
 
 afterEach(async () => {
@@ -233,5 +236,35 @@ describe('steward watchdog (T14751)', () => {
     expect(check?.message).toContain('W_MAINTENANCE_NO_STORE');
 
     expect((await readdir(join(path, '.cleo'))).sort()).toEqual(before);
+  });
+
+  it("MH-8: doctor shows the steward unit's own line; the watchdog line never names the unit", async () => {
+    const { path } = await makeProject('unit');
+    await attempt(path, 'complete');
+    const { getCleoStateDir } = await import('@cleocode/paths');
+    const stateDir = join(getCleoStateDir(), 'steward');
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(
+      join(stateDir, 'unit.json'),
+      JSON.stringify({
+        status: 'failed',
+        platform: process.platform,
+        files: [],
+        nodePath: process.execPath,
+        cliPath: '/x/cleo.js',
+        reason: 'launchctl bootstrap refused',
+        recordedAt: new Date().toISOString(),
+      }),
+    );
+
+    const { getSystemHealth } = await import('../../system/health.js');
+    const check = (await getSystemHealth(path)).checks.find((c) => c.name === 'brain_maintenance');
+    expect(check?.status).toBe('warn');
+    expect(check?.message).toContain('BRAIN maintenance ran');
+    expect(check?.message).toContain('W_STEWARD_UNIT: no scheduled `cleo maintain`');
+
+    const { maintainHealthLine } = await import('../maintain-health.js');
+    const overdue = maintainHealthLine(await health(path, 3 * 24 * HOUR));
+    expect(overdue).not.toMatch(/unit|scheduler/i);
   });
 });

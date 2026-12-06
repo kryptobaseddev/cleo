@@ -13,7 +13,8 @@ within a day instead of months later.
   last 24 hours (never maintained included), its newest attempt failed, or it
   has no readable store; nothing when healthy.
 - `cleo doctor` adds a `brain_maintenance` check with the same detail and the
-  fix command, `cleo maintain`.
+  fix command, `cleo maintain`, plus the steward unit's own line (T14750) when
+  the unit is not working; the briefing leaves the unit to that line alone.
 - A maintain visit that fails before it can write an attempt row (no store,
   `E_BRAIN_STORE_MISSING`, or a store that cannot be opened) records the
   failure in `.cleo/maintain-last-failure.json`, so the watchdog names it.

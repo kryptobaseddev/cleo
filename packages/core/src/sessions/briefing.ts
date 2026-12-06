@@ -721,8 +721,17 @@ export async function computeBriefing(
   } catch {
     // Advisory only; the census record may not exist yet.
   }
+  // T14750: one line when this machine has no working steward unit.
+  try {
+    const { stewardUnitBriefingLine } = await import('../memory/steward-unit.js');
+    const steward = stewardUnitBriefingLine();
+    if (steward !== null) warnings.push(steward);
+  } catch {
+    // Advisory only; the unit record may not exist yet.
+  }
   // T14751: one line when this store's BRAIN maintenance is overdue (never run
-  // included) or failing; nothing when healthy.
+  // included), failing or storeless; nothing when healthy. The unit itself is
+  // the T14750 line above, never repeated here.
   try {
     const { readProjectMaintainHealth, maintainHealthLine } = await import(
       '../memory/maintain-health.js'

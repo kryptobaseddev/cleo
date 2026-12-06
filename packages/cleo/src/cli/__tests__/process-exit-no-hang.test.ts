@@ -93,6 +93,8 @@ function cliEnv(projectRoot: string, dataHome: string): NodeJS.ProcessEnv {
     XDG_DATA_HOME: dataHome,
     // getCleoHome() ignores XDG_DATA_HOME off Linux; pin it too (T12602).
     CLEO_HOME: join(dataHome, 'cleo'),
+    // Never install the machine's steward unit from a test (T14750).
+    CLEO_STEWARD_UNIT_DISABLE: '1',
     CLEO_OUTPUT_FORMAT: 'json',
   };
 }

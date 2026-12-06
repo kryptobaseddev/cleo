@@ -576,17 +576,23 @@ export async function getSystemHealth(
       const maintenance = storeProbeOk
         ? await readProjectMaintainHealth(projectRoot)
         : readMaintainHealth(null, cleoDir, {}, `no readable project store at ${dbPath}`);
+      // The scheduler unit is the steward unit's own report (T14750): quiet
+      // when installed or for a dev checkout.
+      const { stewardUnitBriefingLine } = await import('../memory/steward-unit.js');
+      const unit = stewardUnitBriefingLine();
       checks.push({
         name: 'brain_maintenance',
         status:
-          maintenance.state === 'healthy'
-            ? 'pass'
-            : maintenance.state === 'no-store'
-              ? 'info'
-              : 'warn',
-        message:
+          maintenance.state === 'no-store'
+            ? 'info'
+            : maintenance.state !== 'healthy' || unit !== null
+              ? 'warn'
+              : 'pass',
+        message: [
           maintainHealthLine(maintenance) ?? `BRAIN maintenance ran ${maintenance.lastSuccessAt}`,
-        details: { ...maintenance },
+          ...(unit === null ? [] : [unit]),
+        ].join('. '),
+        details: { ...maintenance, unit },
       });
     } catch (error) {
       checks.push({

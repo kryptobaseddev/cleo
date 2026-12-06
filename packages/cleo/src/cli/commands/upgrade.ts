@@ -268,6 +268,11 @@ export const upgradeCommand = defineCommand({
 
       progress.step(4, 'Verifying results');
 
+      // T14750: install or re-pin this machine's steward unit (cleo maintain).
+      const stewardUnit = isDryRun
+        ? undefined
+        : (await import('@cleocode/core/memory/steward-unit')).ensureStewardUnit();
+
       cliOutput(
         {
           upToDate: result.upToDate,
@@ -279,6 +284,7 @@ export const upgradeCommand = defineCommand({
           storageMigration: result.storageMigration,
           // T13409: every changed project file with the backup of its previous bytes.
           fileChanges: result.fileChanges,
+          stewardUnit,
         },
         { command: 'upgrade' },
       );
