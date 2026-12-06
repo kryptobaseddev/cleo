@@ -53,7 +53,6 @@ import type {
 } from './schema/memory-schema.js';
 import * as brainSchema from './schema/memory-schema.js';
 import { assertTwinCollapseWritable } from './twin-collapse.js';
-import { typedGet } from './typed-query.js';
 
 /**
  * Upsert computed embeddings into `brain_embeddings` on the given handle,
@@ -127,13 +126,13 @@ export interface ObservationSupersedeImage {
 }
 
 /** Native row shape of {@link ObservationSupersedeImage}. */
-interface SupersedeImageRow {
+type SupersedeImageRow = {
   id: string;
   superseded_by: string | null;
   invalid_at: string | null;
   citation_count: number;
   updated_at: string | null;
-}
+};
 
 /**
  * Read the supersede-relevant columns of listed observations (T13061).
@@ -155,7 +154,7 @@ export function readObservationSupersedeImages(
   );
   const images: ObservationSupersedeImage[] = [];
   for (const id of new Set(ids)) {
-    const row = typedGet<SupersedeImageRow>(read, id);
+    const row = read.get(id) as SupersedeImageRow | undefined;
     if (!row) continue;
     images.push({
       id: row.id,
@@ -214,8 +213,8 @@ export function supersedeObservationsNative(
     const applied: ObservationSupersedeLink[] = [];
     for (const link of links) {
       if (link.id === link.survivorId) continue;
-      const retired = typedGet<{ citation_count: number }>(current, link.id);
-      const survivor = typedGet<{ citation_count: number }>(current, link.survivorId);
+      const retired = current.get(link.id) as { citation_count: number } | undefined;
+      const survivor = current.get(link.survivorId) as { citation_count: number } | undefined;
       if (!retired || !survivor) continue;
       write.run(null, null, survivor.citation_count + retired.citation_count, at, link.survivorId);
       write.run(link.survivorId, at, 0, at, link.id);
@@ -264,13 +263,13 @@ export function restoreObservationSupersedesNative(
     let restored = 0;
     for (const link of [...links].reverse()) {
       const image = images.get(link.id);
-      const row = typedGet<SupersedeImageRow>(read, link.id);
+      const row = read.get(link.id) as SupersedeImageRow | undefined;
       if (!image || !row || row.superseded_by !== link.survivorId || row.invalid_at !== at) {
         continue;
       }
       write.run(image.supersededBy, image.invalidAt, image.citationCount, image.updatedAt, link.id);
       restored++;
-      const survivor = typedGet<SupersedeImageRow>(read, link.survivorId);
+      const survivor = read.get(link.survivorId) as SupersedeImageRow | undefined;
       if (!survivor) continue;
       const survivorImage = images.get(link.survivorId);
       write.run(
