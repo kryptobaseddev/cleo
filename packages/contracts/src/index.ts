@@ -274,6 +274,7 @@ export {
 export type {
   BackupConfig,
   BrainConfig,
+  BrainDreamConfig,
   BrainEmbeddingConfig,
   BrainLlmExtractionConfig,
   BrainMemoryBridgeConfig,

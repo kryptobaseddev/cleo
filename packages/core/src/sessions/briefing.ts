@@ -816,7 +816,8 @@ export async function computeBriefing(
   // Opportunistic dream trigger — T1904 W2-3
   // The existing 5-minute cooldown + dreamInFlight guard in dream-cycle.ts
   // prevent over-firing. Gated by config flag briefing.opportunisticDream
-  // (defaults to true).
+  // (defaults to true) and, inside `checkAndDream`, by brain.dream.auto
+  // (defaults to false, T13058), so by default it never starts a dream.
   //
   // T9948 contention contract:
   //   - The fire-and-forget path inside `dispatchDream` uses

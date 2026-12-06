@@ -115,6 +115,10 @@ const DEFAULTS: CleoConfig = {
       maxExtractions: 7,
       maxTranscriptChars: 60000,
     },
+    // T13058 · D11255: automatic dream runs (daemon tick, briefing) are off.
+    dream: {
+      auto: false,
+    },
   },
   auth: {
     // T9410 — Claude Code OAuth import gated behind explicit opt-in.
