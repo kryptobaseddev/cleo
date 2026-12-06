@@ -3,7 +3,8 @@
  * across every NEXUS-registered project (D11255 steward, T14749).
  *
  * Thin dispatch: the pass, its store locks, attempt rows and budget live in
- * `@cleocode/core/memory/maintain`.
+ * `@cleocode/core/memory/maintain`; the scheduler unit that runs it
+ * (`--install-unit`, `--uninstall-unit`) in `@cleocode/core/memory/steward-unit`.
  *
  * @task T14749
  * @epic T14723
@@ -41,8 +42,27 @@ export const maintainCommand = defineCommand({
       type: 'string',
       description: 'Memory ceiling in MB (default 1024), checked between consolidation steps',
     },
+    'install-unit': {
+      type: 'boolean',
+      description:
+        'Install or re-pin the per-machine scheduler unit that runs cleo maintain (launchd on macOS, systemd user timer on Linux; Windows prints Task Scheduler steps), even after --uninstall-unit. Runs no pass.',
+    },
+    'uninstall-unit': {
+      type: 'boolean',
+      description:
+        'Unload and remove the scheduler unit and record the opt-out, so cleo init and cleo upgrade leave it off until --install-unit. Runs no pass.',
+    },
   },
   async run({ args }) {
+    if (args['install-unit'] || args['uninstall-unit']) {
+      const unit = await import('@cleocode/core/memory/steward-unit');
+      const result = args['uninstall-unit']
+        ? unit.uninstallStewardUnit()
+        : unit.ensureStewardUnit({ force: true });
+      cliOutput(result, { command: 'maintain', operation: 'maintain.unit' });
+      if (result.status === 'failed') process.exit(ExitCode.GENERAL_ERROR);
+      return;
+    }
     const seconds = positiveInt(args['max-seconds']);
     const maxProjects = positiveInt(args['max-projects']);
     const rssMb = positiveInt(args['max-rss-mb']);

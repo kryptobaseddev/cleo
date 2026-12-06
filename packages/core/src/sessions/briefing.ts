@@ -721,6 +721,14 @@ export async function computeBriefing(
   } catch {
     // Advisory only; the census record may not exist yet.
   }
+  // T14750: one line when this machine has no working steward unit.
+  try {
+    const { stewardUnitBriefingLine } = await import('../memory/steward-unit.js');
+    const steward = stewardUnitBriefingLine();
+    if (steward !== null) warnings.push(steward);
+  } catch {
+    // Advisory only; the unit record may not exist yet.
+  }
   if (staleFocus) {
     const next = nextTasks[0] ? { id: nextTasks[0].id, title: nextTasks[0].title } : null;
     warnings.push(`W_STALE_FOCUS: ${staleFocusWarning(staleFocus, next)}`);

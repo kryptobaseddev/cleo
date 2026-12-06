@@ -1,0 +1,520 @@
+/**
+ * Steward scheduler unit: the per-machine OS job that runs `cleo maintain`
+ * (D11255 deliverable 2, scheduler slice).
+ *
+ * `cleo init` and `cleo upgrade` call {@link ensureStewardUnit}, which renders
+ * the unit with the ABSOLUTE node binary and CLI entry of the running CLI and
+ * writes it only when it differs from what is on disk, so a node switch (nvm,
+ * fnm) or a moved global install is re-pinned on the next init or upgrade
+ * instead of failing silently through PATH:
+ *
+ * - macOS: a LaunchAgent (`~/Library/LaunchAgents/io.cleocode.maintain.plist`)
+ *   with `StartInterval`, bootstrapped into `gui/<uid>`;
+ * - Linux (and WSL): a systemd user service plus timer
+ *   (`~/.config/systemd/user/cleo-maintain.{service,timer}`), `Persistent=true`
+ *   so a run missed while the machine slept runs at the next boot;
+ * - Windows: no unit is written; the result carries the Task Scheduler steps
+ *   ({@link windowsTaskSchedulerSteps}).
+ *
+ * Every outcome is written to a machine record ({@link readStewardUnitRecord})
+ * so a machine without a working unit is reported by `cleo briefing`
+ * ({@link stewardUnitBriefingLine}) instead of being skipped silently.
+ * {@link uninstallStewardUnit} removes the unit and records the opt-out, which
+ * later inits and upgrades respect until `cleo maintain --install-unit`.
+ *
+ * The unit only ever runs `cleo maintain`; no CLI lifecycle event runs
+ * consolidation.
+ *
+ * @task T14750
+ * @epic T14723
+ */
+
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { getCleoPlatformPaths, getCleoStateDir } from '@cleocode/paths';
+
+/** launchd label of the steward agent. */
+export const STEWARD_LAUNCHD_LABEL = 'io.cleocode.maintain';
+
+/** systemd unit name (without suffix) of the steward service and timer. */
+export const STEWARD_SYSTEMD_UNIT = 'cleo-maintain';
+
+/** Seconds between steward runs: every six hours. */
+export const STEWARD_INTERVAL_SECONDS = 6 * 60 * 60;
+
+/** Env var that skips unit installation (containers, scripted installs); the skip is reported. */
+export const STEWARD_UNIT_DISABLE_ENV = 'CLEO_STEWARD_UNIT_DISABLE';
+
+/**
+ * Why installation is skipped in this environment, or null to install.
+ * A CI job (`CI=true`) or a test run (`VITEST`, inherited by spawned CLIs)
+ * never installs a per-machine unit, so tests never touch the real user
+ * agent dirs.
+ */
+function skipReason(env: NodeJS.ProcessEnv): string | null {
+  if (env[STEWARD_UNIT_DISABLE_ENV] === '1') return `${STEWARD_UNIT_DISABLE_ENV}=1`;
+  if (env.VITEST) return 'test run (VITEST)';
+  if (env.CI === 'true' || env.CI === '1') return 'CI job (CI=true)';
+  return null;
+}
+
+/**
+ * Outcome of one install, re-pin or uninstall.
+ *
+ * - `installed`: the unit was written for the first time and loaded.
+ * - `repinned`: an existing unit's content (paths) changed and was rewritten and reloaded.
+ * - `unchanged`: the unit on disk already pins these paths and is loaded.
+ * - `opted-out`: the owner uninstalled the unit; init and upgrade leave it off.
+ * - `skipped`: a CI job, a test run or {@link STEWARD_UNIT_DISABLE_ENV}; nothing written.
+ * - `unsupported`: no unit can be installed on this platform (Windows: manual steps).
+ * - `failed`: the unit file was written (or not) but could not be loaded.
+ * - `uninstalled`: the unit was removed.
+ */
+export type StewardUnitStatus =
+  | 'installed'
+  | 'repinned'
+  | 'unchanged'
+  | 'opted-out'
+  | 'skipped'
+  | 'unsupported'
+  | 'failed'
+  | 'uninstalled';
+
+/** Result of {@link ensureStewardUnit} and {@link uninstallStewardUnit}. */
+export interface StewardUnitResult {
+  /** What happened. */
+  status: StewardUnitStatus;
+  /** `process.platform` the unit was resolved for. */
+  platform: NodeJS.Platform;
+  /** Unit files written, kept or removed. */
+  files: string[];
+  /** Absolute node binary pinned in the unit. */
+  nodePath: string;
+  /** Absolute CLI entry pinned in the unit. */
+  cliPath: string;
+  /** Why the unit is not running, when it is not. */
+  reason?: string;
+  /** Steps the owner must take by hand (Windows, or a failed load). */
+  instructions?: string[];
+}
+
+/** The machine record of the last unit outcome, read by the briefing. */
+export interface StewardUnitRecord extends StewardUnitResult {
+  /** ISO time the outcome was recorded. */
+  recordedAt: string;
+}
+
+/** Result of running an OS tool. */
+export interface StewardRunResult {
+  /** Exit status was 0. */
+  ok: boolean;
+  /** Combined stdout and stderr, trimmed. */
+  output: string;
+}
+
+/**
+ * Everything the installer touches, injectable so tests render and install
+ * into temporary directories and never touch the real user agent dirs.
+ */
+export interface StewardUnitEnv {
+  /** Target platform. */
+  platform: NodeJS.Platform;
+  /** Absolute node binary to pin. */
+  nodePath: string;
+  /** Absolute CLI entry to pin. */
+  cliPath: string;
+  /** Directory of LaunchAgents (macOS). */
+  launchAgentsDir: string;
+  /** systemd user unit directory (Linux). */
+  systemdUserDir: string;
+  /** Directory holding the machine record and the steward log. */
+  stateDir: string;
+  /** Numeric uid for `launchctl bootstrap gui/<uid>`; null when unknown. */
+  uid: number | null;
+  /** Runs an OS tool without a shell. */
+  run: (bin: string, args: string[]) => StewardRunResult;
+  /** Environment read for {@link STEWARD_UNIT_DISABLE_ENV}. */
+  env: NodeJS.ProcessEnv;
+}
+
+/** Run a binary with an argument list, never through a shell. */
+function runBin(bin: string, args: string[]): StewardRunResult {
+  try {
+    const out = execFileSync(bin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    return { ok: true, output: out.trim() };
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    return { ok: false, output: `${e.stdout ?? ''}${e.stderr ?? ''}`.trim() || (e.message ?? '') };
+  }
+}
+
+/**
+ * Resolve the CLI entry to pin from the running script path.
+ *
+ * Symlinks (a global `bin/cleo` link) are resolved so the unit survives a
+ * PATH change. When the running script is the bundled `dist/cli/index.js`
+ * (the shim re-execs into it), the package's `bin/cleo.js` shim is pinned
+ * instead, so the scheduled run gets the same heap cap as an interactive one.
+ *
+ * @param scriptPath - The running script, normally `process.argv[1]`.
+ * @returns Absolute path of the CLI entry.
+ */
+export function resolveCliEntry(scriptPath: string): string {
+  let real = scriptPath;
+  try {
+    real = realpathSync(scriptPath);
+  } catch {
+    // Keep the given path; a missing entry is reported when the unit fails.
+  }
+  if (basename(real) === 'index.js' && basename(dirname(real)) === 'cli') {
+    const shim = join(dirname(real), '..', '..', 'bin', 'cleo.js');
+    if (existsSync(shim)) return realpathSync(shim);
+  }
+  return real;
+}
+
+/**
+ * The real machine environment: the running node and CLI, the user's
+ * LaunchAgents and systemd user directories, and the CLEO state dir.
+ *
+ * @param scriptPath - The running CLI script (default `process.argv[1]`).
+ * @returns The environment {@link ensureStewardUnit} acts on.
+ */
+export function defaultStewardUnitEnv(scriptPath = process.argv[1] ?? ''): StewardUnitEnv {
+  return {
+    platform: process.platform,
+    nodePath: process.execPath,
+    cliPath: resolveCliEntry(scriptPath),
+    // launchd only loads user agents from ~/Library/LaunchAgents (T12602).
+    launchAgentsDir: join(homedir(), 'Library', 'LaunchAgents'),
+    // env-paths config is $XDG_CONFIG_HOME/cleo; systemd reads $XDG_CONFIG_HOME/systemd/user.
+    systemdUserDir: join(getCleoPlatformPaths().config, '..', 'systemd', 'user'),
+    stateDir: join(getCleoStateDir(), 'steward'),
+    uid: typeof process.getuid === 'function' ? process.getuid() : null,
+    run: runBin,
+    env: process.env,
+  };
+}
+
+/** Escape text for an XML plist `<string>`. */
+function xml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** Quote one systemd `ExecStart` argument (paths with spaces). */
+function systemdArg(arg: string): string {
+  return /[\s"\\]/.test(arg) ? `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : arg;
+}
+
+/**
+ * Render the macOS LaunchAgent plist.
+ *
+ * @param env - Pinned paths and the state dir for the log.
+ * @returns Plist XML.
+ */
+export function renderStewardLaunchdPlist(
+  env: Pick<StewardUnitEnv, 'nodePath' | 'cliPath' | 'stateDir'>,
+): string {
+  const log = xml(join(env.stateDir, 'maintain.log'));
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${STEWARD_LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${xml(env.nodePath)}</string>
+    <string>${xml(env.cliPath)}</string>
+    <string>maintain</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>${STEWARD_INTERVAL_SECONDS}</integer>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>${log}</string>
+  <key>StandardErrorPath</key>
+  <string>${log}</string>
+</dict>
+</plist>
+`;
+}
+
+/**
+ * Render the systemd user service (oneshot) that runs `cleo maintain`.
+ *
+ * @param env - Pinned paths and the state dir for the log.
+ * @returns Unit file text.
+ */
+export function renderStewardSystemdService(
+  env: Pick<StewardUnitEnv, 'nodePath' | 'cliPath' | 'stateDir'>,
+): string {
+  const log = join(env.stateDir, 'maintain.log');
+  return `[Unit]
+Description=CLEO steward: one bounded BRAIN maintenance pass (cleo maintain)
+Documentation=https://github.com/kryptobaseddev/cleocode
+
+[Service]
+Type=oneshot
+ExecStart=${[env.nodePath, env.cliPath, 'maintain'].map(systemdArg).join(' ')}
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=append:${log}
+StandardError=append:${log}
+`;
+}
+
+/**
+ * Render the systemd user timer that starts the service.
+ *
+ * @returns Timer unit text.
+ */
+export function renderStewardSystemdTimer(): string {
+  return `[Unit]
+Description=CLEO steward timer (cleo maintain every ${STEWARD_INTERVAL_SECONDS / 3600} h)
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=${STEWARD_INTERVAL_SECONDS}s
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target
+`;
+}
+
+/**
+ * Task Scheduler steps for Windows, where no unit is installed.
+ *
+ * @param env - Pinned paths.
+ * @returns One command per line, to run in PowerShell.
+ */
+export function windowsTaskSchedulerSteps(
+  env: Pick<StewardUnitEnv, 'nodePath' | 'cliPath'>,
+): string[] {
+  const hours = STEWARD_INTERVAL_SECONDS / 3600;
+  return [
+    `schtasks /Create /TN "CLEO\\maintain" /SC HOURLY /MO ${hours} /TR "\\"${env.nodePath}\\" \\"${env.cliPath}\\" maintain" /F`,
+    'Re-run that command after upgrading node or cleo so the task pins the new paths.',
+    'Remove it with: schtasks /Delete /TN "CLEO\\maintain" /F',
+  ];
+}
+
+/** Path of the machine record. */
+function recordPath(stateDir: string): string {
+  return join(stateDir, 'unit.json');
+}
+
+/**
+ * Read the last recorded unit outcome on this machine.
+ *
+ * @param stateDir - Steward state dir (default: the machine's).
+ * @returns The record, or null when none was written or it is unreadable.
+ */
+export function readStewardUnitRecord(
+  stateDir = join(getCleoStateDir(), 'steward'),
+): StewardUnitRecord | null {
+  try {
+    return JSON.parse(readFileSync(recordPath(stateDir), 'utf8')) as StewardUnitRecord;
+  } catch {
+    return null;
+  }
+}
+
+/** Write the machine record; returns the result unchanged. */
+function record(env: StewardUnitEnv, result: StewardUnitResult): StewardUnitResult {
+  mkdirSync(env.stateDir, { recursive: true });
+  const rec: StewardUnitRecord = { ...result, recordedAt: new Date().toISOString() };
+  writeFileSync(recordPath(env.stateDir), `${JSON.stringify(rec, null, 2)}\n`, 'utf8');
+  return result;
+}
+
+/** Write a file when its content differs; returns whether it was written. */
+function writeIfChanged(file: string, content: string): boolean {
+  if (existsSync(file) && readFileSync(file, 'utf8') === content) return false;
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, content, { encoding: 'utf8', mode: 0o644 });
+  return true;
+}
+
+/** Install or re-pin the LaunchAgent. */
+function ensureLaunchd(env: StewardUnitEnv, base: StewardUnitResult): StewardUnitResult {
+  const file = join(env.launchAgentsDir, `${STEWARD_LAUNCHD_LABEL}.plist`);
+  const existed = existsSync(file);
+  const written = writeIfChanged(file, renderStewardLaunchdPlist(env));
+  const result = { ...base, files: [file] };
+  if (env.uid === null) {
+    return { ...result, status: 'failed', reason: 'no user id: cannot bootstrap gui/<uid>' };
+  }
+  const domain = `gui/${env.uid}`;
+  const loaded = env.run('launchctl', ['print', `${domain}/${STEWARD_LAUNCHD_LABEL}`]).ok;
+  if (!written && loaded) return { ...result, status: 'unchanged' };
+  if (loaded) env.run('launchctl', ['bootout', `${domain}/${STEWARD_LAUNCHD_LABEL}`]);
+  const boot = env.run('launchctl', ['bootstrap', domain, file]);
+  if (!boot.ok) {
+    return {
+      ...result,
+      status: 'failed',
+      reason: `launchctl bootstrap failed: ${boot.output || 'no output'}`,
+      instructions: [`launchctl bootstrap ${domain} "${file}"`],
+    };
+  }
+  return { ...result, status: existed ? 'repinned' : 'installed' };
+}
+
+/** Install or re-pin the systemd user service and timer. */
+function ensureSystemd(env: StewardUnitEnv, base: StewardUnitResult): StewardUnitResult {
+  const service = join(env.systemdUserDir, `${STEWARD_SYSTEMD_UNIT}.service`);
+  const timer = join(env.systemdUserDir, `${STEWARD_SYSTEMD_UNIT}.timer`);
+  const existed = existsSync(service) && existsSync(timer);
+  const wroteService = writeIfChanged(service, renderStewardSystemdService(env));
+  const wroteTimer = writeIfChanged(timer, renderStewardSystemdTimer());
+  const written = wroteService || wroteTimer;
+  const result = { ...base, files: [service, timer] };
+  const timerUnit = `${STEWARD_SYSTEMD_UNIT}.timer`;
+  const enabled = env.run('systemctl', ['--user', 'is-enabled', timerUnit]).output === 'enabled';
+  if (!written && enabled) return { ...result, status: 'unchanged' };
+  const reload = env.run('systemctl', ['--user', 'daemon-reload']);
+  const enable = reload.ok
+    ? env.run('systemctl', ['--user', 'enable', '--now', timerUnit])
+    : reload;
+  if (!enable.ok) {
+    return {
+      ...result,
+      status: 'failed',
+      reason: `systemctl --user failed: ${enable.output || 'no user manager'}`,
+      instructions: [
+        'systemctl --user daemon-reload',
+        `systemctl --user enable --now ${timerUnit}`,
+      ],
+    };
+  }
+  return { ...result, status: existed ? 'repinned' : 'installed' };
+}
+
+/**
+ * Install the steward unit, or re-pin it to the running node and CLI.
+ * Idempotent: a second call with the same paths writes nothing and reports
+ * `unchanged`. Never throws; every outcome but `skipped` is recorded.
+ *
+ * @param options - `force` installs even after an owner uninstall
+ *   (`cleo maintain --install-unit`); `env` overrides the machine environment.
+ * @returns What happened.
+ */
+export function ensureStewardUnit(
+  options: { force?: boolean; env?: StewardUnitEnv } = {},
+): StewardUnitResult {
+  const env = options.env ?? defaultStewardUnitEnv();
+  const base: StewardUnitResult = {
+    status: 'unchanged',
+    platform: env.platform,
+    files: [],
+    nodePath: env.nodePath,
+    cliPath: env.cliPath,
+  };
+  const skip = skipReason(env.env);
+  if (skip !== null) return { ...base, status: 'skipped', reason: skip };
+  try {
+    const previous = readStewardUnitRecord(env.stateDir);
+    if (!options.force && previous?.status === 'uninstalled') {
+      return {
+        ...base,
+        status: 'opted-out',
+        reason: 'the steward unit was uninstalled; init and upgrade leave it off',
+        instructions: ['cleo maintain --install-unit'],
+      };
+    }
+    if (env.platform === 'darwin') return record(env, ensureLaunchd(env, base));
+    if (env.platform === 'linux') return record(env, ensureSystemd(env, base));
+    if (env.platform === 'win32') {
+      return record(env, {
+        ...base,
+        status: 'unsupported',
+        reason: 'Windows: create the Task Scheduler task by hand',
+        instructions: windowsTaskSchedulerSteps(env),
+      });
+    }
+    return record(env, {
+      ...base,
+      status: 'unsupported',
+      reason: `no scheduler unit for platform ${env.platform}`,
+      instructions: ['run `cleo maintain` from your own scheduler'],
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    try {
+      return record(env, { ...base, status: 'failed', reason });
+    } catch {
+      return { ...base, status: 'failed', reason };
+    }
+  }
+}
+
+/**
+ * Unload and remove the steward unit, and record the opt-out so later inits
+ * and upgrades do not reinstall it. Idempotent.
+ *
+ * @param env - Machine environment (default: the real one).
+ * @returns `uninstalled`, with the files removed.
+ */
+export function uninstallStewardUnit(env = defaultStewardUnitEnv()): StewardUnitResult {
+  const base: StewardUnitResult = {
+    status: 'uninstalled',
+    platform: env.platform,
+    files: [],
+    nodePath: env.nodePath,
+    cliPath: env.cliPath,
+  };
+  let files: string[] = [];
+  if (env.platform === 'darwin') {
+    files = [join(env.launchAgentsDir, `${STEWARD_LAUNCHD_LABEL}.plist`)];
+    if (env.uid !== null) {
+      env.run('launchctl', ['bootout', `gui/${env.uid}/${STEWARD_LAUNCHD_LABEL}`]);
+    }
+  } else if (env.platform === 'linux') {
+    files = ['service', 'timer'].map((s) =>
+      join(env.systemdUserDir, `${STEWARD_SYSTEMD_UNIT}.${s}`),
+    );
+    env.run('systemctl', ['--user', 'disable', '--now', `${STEWARD_SYSTEMD_UNIT}.timer`]);
+  }
+  const removed = files.filter((f) => existsSync(f));
+  for (const f of removed) rmSync(f, { force: true });
+  if (env.platform === 'linux' && removed.length > 0) {
+    env.run('systemctl', ['--user', 'daemon-reload']);
+  }
+  const instructions =
+    env.platform === 'win32' ? ['schtasks /Delete /TN "CLEO\\maintain" /F'] : undefined;
+  return record(env, { ...base, files: removed, ...(instructions && { instructions }) });
+}
+
+/**
+ * One briefing line when this machine has no working steward unit.
+ *
+ * @param stateDir - Steward state dir (default: the machine's).
+ * @returns The line, or null when the unit is installed or no outcome is recorded.
+ */
+export function stewardUnitBriefingLine(stateDir?: string): string | null {
+  const rec = readStewardUnitRecord(stateDir);
+  if (rec === null) return null;
+  if (rec.status === 'failed' || rec.status === 'unsupported') {
+    return `W_STEWARD_UNIT: no scheduled \`cleo maintain\` on this machine (${rec.status}: ${rec.reason ?? 'unknown'}); fix: ${rec.instructions?.[0] ?? 'cleo maintain --install-unit'}`;
+  }
+  if (rec.status === 'uninstalled') {
+    return 'W_STEWARD_UNIT: the steward unit was uninstalled; run `cleo maintain` by hand or `cleo maintain --install-unit`';
+  }
+  return null;
+}

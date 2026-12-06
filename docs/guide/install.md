@@ -91,6 +91,40 @@ cleo --help   # command reference
 cleo login    # connect your Anthropic account
 ```
 
+## Background maintenance (the steward)
+
+`cleo init` and `cleo upgrade` install one scheduler unit per machine that runs
+`cleo maintain` every six hours: one bounded, locked BRAIN maintenance pass
+across every registered project. The unit pins the absolute path of the node
+binary and of the CLEO CLI that ran the init or upgrade, so a node switch
+(nvm, fnm) or a moved global install cannot break it through `PATH`: re-run
+`cleo upgrade` (or `cleo maintain --install-unit`) after switching node and the
+unit is re-pinned. Both commands report the outcome in `stewardUnit`.
+
+| Platform | Unit |
+|----------|------|
+| macOS | LaunchAgent `~/Library/LaunchAgents/io.cleocode.maintain.plist` (`gui/<uid>`) |
+| Linux / WSL | systemd user units `~/.config/systemd/user/cleo-maintain.service` and `cleo-maintain.timer` |
+| Windows | none installed; create the task by hand (below) |
+
+The unit is not installed in a CI job (`CI=true`), a test run, or when
+`CLEO_STEWARD_UNIT_DISABLE=1` is set. A machine where it cannot be installed
+(no systemd user manager, a failed `launchctl bootstrap`, Windows) is recorded,
+and `cleo briefing` shows a `W_STEWARD_UNIT` line with the fix.
+
+**Uninstall:** `cleo maintain --uninstall-unit` unloads and removes the unit and
+records the opt-out, so later `cleo init` and `cleo upgrade` runs leave it off.
+`cleo maintain --install-unit` installs it again.
+
+**Windows (Task Scheduler):** in PowerShell, with the paths `cleo upgrade`
+reports in `stewardUnit.nodePath` and `stewardUnit.cliPath`:
+
+```powershell
+schtasks /Create /TN "CLEO\maintain" /SC HOURLY /MO 6 /TR "\"<nodePath>\" \"<cliPath>\" maintain" /F
+# after upgrading node or cleo, run the same command again to re-pin the paths
+schtasks /Delete /TN "CLEO\maintain" /F   # uninstall
+```
+
 ## Troubleshooting
 
 ### `cleo: command not found` after install
