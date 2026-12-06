@@ -12,5 +12,8 @@ forever and never ended most abandoned agent sessions. Binding such a session
 now also records the harness process it runs under
 (`harness:<program>:<pid>@<start>`, scoped to the provider or agent key), and
 `end --stale` ends the session once that process is gone, keeping it while the
-harness runs. The record is not an identity: resolution and adoption of a
+harness runs. The Terminal tab, iTerm tab or tmux pane key the same bind
+wrote is judged by that harness too, and a harness resumed under the same id
+(`claude --resume`) records its own process on its next call, so a resumed
+session is kept. The record is not an identity: resolution and adoption of a
 human's tab session are unchanged.

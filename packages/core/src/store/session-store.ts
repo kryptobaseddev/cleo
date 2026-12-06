@@ -899,7 +899,7 @@ export async function resolveTerminalBinding(
   cwd?: string,
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
 ): Promise<TerminalBinding | null> {
-  const { agent, provider, pane, tab } = splitTerminalKeys(keys);
+  const { agent, provider, pane, tab, harnessProcess } = splitTerminalKeys(keys);
   if (!agent && !provider && !pane && !tab) return null;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
@@ -925,18 +925,35 @@ export async function resolveTerminalBinding(
     };
 
     try {
+      /**
+       * T14741: a harness resumed under the same provider id (`claude
+       * --resume`) runs as a new process; record it beside the old one so the
+       * session stays judged live. Only on an owned binding, never an adopted one.
+       */
+      const recordHarness = async (sessionId: string): Promise<void> => {
+        if (!harnessProcess) return;
+        try {
+          if ((await readBinding(db, harnessProcess))?.sessionId !== sessionId) {
+            upsertBinding(db, harnessProcess, sessionId, true);
+          }
+        } catch {
+          // Best-effort: resolution already succeeded.
+        }
+      };
       if (agent) {
         // T14269: an agent resolves only its own binding. It never falls
         // through to the shared harness session (the bug: teammates acting in,
         // and releasing claims of, one session).
         const own = await readBinding(db, agent);
         const session = own ? await activeSession(own.sessionId) : null;
+        if (session) await recordHarness(session.id);
         return session ? { session, adopted: false } : null;
       }
       if (provider) {
         const own = await readBinding(db, provider);
         if (own) {
           const session = await activeSession(own.sessionId);
+          if (session && own.boundByProvider) await recordHarness(session.id);
           if (session) return { session, adopted: !own.boundByProvider };
         }
       }
@@ -1289,7 +1306,9 @@ export async function findSessionStartConflicts(
  *   pid is alive with its recorded start time ({@link isBindingProcessLive});
  * - `liveness-unknown`: an `env:` binding (a provider id such as
  *   `CLAUDE_CODE_SESSION_ID`, a pane or tab) with no process-anchored binding
- *   scoped to it, so nothing records a process that could prove it gone.
+ *   scoped to it, so nothing records a process that could prove it gone. A
+ *   tab or pane key a provider bind wrote (`bound_by_provider = 1`) is judged
+ *   by the harness records scoped to that session's provider key (T14741).
  *
  * A session whose every binding names a dead process, or that has none, is
  * not returned. Never proof of death from absence. A store without the
@@ -1310,13 +1329,14 @@ export async function sessionsHeldByBindings(
   if (sessionIds.length === 0) return held;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
-    let rows: Array<{ sessionId: string; bindingKey: string }>;
+    let rows: Array<{ sessionId: string; bindingKey: string; boundByProvider: boolean }>;
     try {
       const db = await getDb(scope.worktreeRoot);
       rows = await db
         .select({
           sessionId: sessionTerminalBindings.sessionId,
           bindingKey: sessionTerminalBindings.bindingKey,
+          boundByProvider: sessionTerminalBindings.boundByProvider,
         })
         .from(sessionTerminalBindings)
         .where(inArray(sessionTerminalBindings.sessionId, [...sessionIds]))
@@ -1325,11 +1345,12 @@ export async function sessionsHeldByBindings(
       if (err instanceof Error && isMissingBindingSchema(err)) return held;
       throw err;
     }
-    const keysBySession = new Map<string, string[]>();
+    const rowsBySession = new Map<string, typeof rows>();
     for (const r of rows) {
-      keysBySession.set(r.sessionId, [...(keysBySession.get(r.sessionId) ?? []), r.bindingKey]);
+      rowsBySession.set(r.sessionId, [...(rowsBySession.get(r.sessionId) ?? []), r]);
     }
-    for (const [sessionId, keys] of keysBySession) {
+    for (const [sessionId, sessionRows] of rowsBySession) {
+      const keys = sessionRows.map((r) => r.bindingKey);
       const procs = keys.filter((k) => bindingProcess(k) !== null);
       if (procs.some((k) => isLive(k))) {
         held.set(sessionId, 'live-harness');
@@ -1337,7 +1358,24 @@ export async function sessionsHeldByBindings(
       }
       // Every process key here is dead; an env key is judged by one scoped to it.
       const judged = new Set(procs.map((k) => bindingProcess(k)?.under));
-      if (keys.some((k) => bindingProcess(k) === null && !judged.has(k))) {
+      // T14741: a provider bind also writes the tab / pane key it ran in
+      // (`bound_by_provider = 1`). Once a harness record is scoped to a
+      // provider-bound key, those rows are judged by the session's harness
+      // records too; rows a human wrote stay unknown.
+      const providerBound = new Set(
+        sessionRows.filter((r) => r.boundByProvider).map((r) => r.bindingKey),
+      );
+      const harnessRecorded = [...judged].some(
+        (k) => k !== undefined && k !== null && providerBound.has(k),
+      );
+      if (
+        sessionRows.some(
+          (r) =>
+            bindingProcess(r.bindingKey) === null &&
+            !judged.has(r.bindingKey) &&
+            !(harnessRecorded && r.boundByProvider),
+        )
+      ) {
         held.set(sessionId, 'liveness-unknown');
       }
     }

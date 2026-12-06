@@ -13,7 +13,9 @@
  * - T14741: a provider-bound session (`CLAUDE_CODE_SESSION_ID` through the
  *   real `resolveTerminalKeys`, under a `claude` harness) records that harness
  *   process beside its key, so it ends once the harness is gone and stays while
- *   it runs;
+ *   it runs; the tab or pane key it bound beside it is judged by that harness;
+ *   a harness resumed under the same id records itself and keeps the session;
+ *   adopting a human's tab session still works and records no harness;
  * - AC3: one backup is requested for the whole batch, also when a write fails
  *   partway (the result names the sessions ended before it).
  *
@@ -32,7 +34,11 @@ import {
 } from '../../../../adapters/src/__tests__/orca-execution-fixture.js';
 import { recordWorker } from '../../orchestrate/worker-records.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { bindTerminalToSession, getSession } from '../../store/session-store.js';
+import {
+  bindTerminalToSession,
+  getSession,
+  resolveTerminalBinding,
+} from '../../store/session-store.js';
 import { endStaleSessions } from '../index.js';
 import {
   type ProcessAncestor,
@@ -85,10 +91,43 @@ function session(id: string, lastSeenMs: number): Session {
   };
 }
 
+/** Start time of this test process, as `ps` reports it. */
+function liveStart(): string {
+  return String(readProcessEntry(process.pid)?.startedAt);
+}
+
+/**
+ * Keys a Claude Code tool call resolves through the real resolver: `bash -c`
+ * under a `claude` harness (this process's pid, with `harnessStart`).
+ */
+function claudeKeys(
+  sessionId: string,
+  harnessStart: string,
+  extraEnv: Record<string, string> = {},
+): TerminalKey[] {
+  const table: Record<number, ProcessAncestor> = {
+    900: { pid: 900, ppid: process.pid, startedAt: 'S', command: 'bash' },
+    [process.pid]: { pid: process.pid, ppid: 1, startedAt: harnessStart, command: 'claude' },
+  };
+  return resolveTerminalKeys({
+    env: { CLAUDE_CODE_SESSION_ID: sessionId, ...extraEnv },
+    ppid: 900,
+    lookupProcess: (pid) => table[pid] ?? null,
+    lookupArgs: (pid) => (pid === 900 ? 'bash -c "cleo session start"' : 'claude'),
+  });
+}
+
+const STALE_7D = { stale: '7d', staleAgeMs: 7 * DAY_MS };
+
 describe('cleo session end --stale (T14708)', () => {
   let env: TestDbEnv;
   const now = Date.now();
   const old = now - 20 * DAY_MS;
+  const staleOpts = {
+    callerSessionId: CALLER,
+    now,
+    isAlive: (pid: number) => pid === LIVE_PID,
+  };
 
   beforeEach(async () => {
     env = await createTestDb();
@@ -249,20 +288,7 @@ describe('cleo session end --stale (T14708)', () => {
   });
 
   it('judges a provider-bound session by the harness process recorded beside it (T14741)', async () => {
-    const started = String(readProcessEntry(process.pid)?.startedAt);
-    /** Keys a Claude Code tool call resolves: `bash -c` under a `claude` harness. */
-    const claudeKeys = (sessionId: string, harnessStart: string): TerminalKey[] => {
-      const table: Record<number, ProcessAncestor> = {
-        900: { pid: 900, ppid: process.pid, startedAt: started, command: 'bash' },
-        [process.pid]: { pid: process.pid, ppid: 1, startedAt: harnessStart, command: 'claude' },
-      };
-      return resolveTerminalKeys({
-        env: { CLAUDE_CODE_SESSION_ID: sessionId },
-        ppid: 900,
-        lookupProcess: (pid) => table[pid] ?? null,
-        lookupArgs: (pid) => (pid === 900 ? 'bash -c "cleo session start"' : 'claude'),
-      });
-    };
+    const started = liveStart();
     const LIVE = 'ses_20261110000000_cldliv';
     const DEAD = 'ses_20261110000000_cldded';
     for (const [id, start] of [
@@ -270,21 +296,63 @@ describe('cleo session end --stale (T14708)', () => {
       [DEAD, RECYCLED],
     ] as const) {
       await env.accessor.upsertSingleSession(session(id, old));
-      const keys = claudeKeys(id, start);
-      const bound = await bindTerminalToSession(id, env.tempDir, keys);
+      const bound = await bindTerminalToSession(id, env.tempDir, claudeKeys(id, start));
       expect(bound.map((k) => k.key)).toEqual([
         `env:CLAUDE_CODE_SESSION_ID=${id}`,
         `harness:claude:${process.pid}@${start}|env:CLAUDE_CODE_SESSION_ID=${id}`,
       ]);
     }
-    const result = await endStaleSessions(
-      env.tempDir,
-      { stale: '7d', staleAgeMs: 7 * DAY_MS },
-      { callerSessionId: CALLER, now, isAlive: (pid: number) => pid === LIVE_PID },
-    );
+    const result = await endStaleSessions(env.tempDir, STALE_7D, staleOpts);
     expect(result.ended).toContain(DEAD);
     expect(result.ended).not.toContain(LIVE);
     expect(result.excluded).toContainEqual({ sessionId: LIVE, reason: 'live-harness' });
+  });
+
+  it.each([
+    ['a Terminal tab', { TERM_SESSION_ID: 'w0t0p0:claude-in-tab' }, 'terminal'],
+    ['a tmux pane', { TMUX: '/tmp/tmux-501/default,1,0', TMUX_PANE: '%7' }, 'multiplexer'],
+  ])('judges the coarse key a provider bind wrote in %s by its harness (T14741)', async (_where, extra, kind) => {
+    const DEAD = 'ses_20261110000000_cldcrs';
+    await env.accessor.upsertSingleSession(session(DEAD, old));
+    const keys = claudeKeys(DEAD, RECYCLED, extra);
+    const bound = await bindTerminalToSession(DEAD, env.tempDir, keys);
+    expect(bound.map((k) => k.kind)).toEqual(['provider', kind, 'harness']);
+    const result = await endStaleSessions(env.tempDir, STALE_7D, staleOpts);
+    expect(result.ended).toContain(DEAD);
+  });
+
+  it('keeps a session resumed under the same provider id by a new harness process (T14741)', async () => {
+    const RESUMED = 'ses_20261110000000_cldres';
+    await env.accessor.upsertSingleSession(session(RESUMED, old));
+    // The first harness bound the session and is gone.
+    await bindTerminalToSession(RESUMED, env.tempDir, claudeKeys(RESUMED, RECYCLED));
+    // `claude --resume` keeps the provider id under a new, live process; its
+    // first cleo call resolves the session and records its own harness.
+    const binding = await resolveTerminalBinding(env.tempDir, claudeKeys(RESUMED, liveStart()));
+    expect(binding).toMatchObject({ session: { id: RESUMED }, adopted: false });
+    const result = await endStaleSessions(env.tempDir, STALE_7D, staleOpts);
+    expect(result.ended).not.toContain(RESUMED);
+    expect(result.excluded).toContainEqual({ sessionId: RESUMED, reason: 'live-harness' });
+  });
+
+  it('an agent still adopts a human tab session with a harness record present (T14741)', async () => {
+    const HUMAN = 'ses_20261110000000_human0';
+    const tab = { TERM_SESSION_ID: 'w0t2p0:human-tab' };
+    await env.accessor.upsertSingleSession(session(HUMAN, old));
+    await bindTerminalToSession(HUMAN, env.tempDir, [
+      {
+        key: `env:TERM_SESSION_ID=${tab.TERM_SESSION_ID}`,
+        source: 'TERM_SESSION_ID',
+        kind: 'terminal',
+      },
+    ]);
+    const agentKeys = claudeKeys('claude-in-human-tab', RECYCLED, tab);
+    expect(agentKeys.some((k) => k.kind === 'harness')).toBe(true);
+    const binding = await resolveTerminalBinding(env.tempDir, agentKeys);
+    expect(binding).toMatchObject({ session: { id: HUMAN }, adopted: true });
+    // Adoption records no harness: the human's session is never judged by it.
+    const result = await endStaleSessions(env.tempDir, STALE_7D, staleOpts);
+    expect(result.excluded).toContainEqual({ sessionId: HUMAN, reason: 'liveness-unknown' });
   });
 
   it('a write failing partway reports the sessions already ended and still takes the backup', async () => {
