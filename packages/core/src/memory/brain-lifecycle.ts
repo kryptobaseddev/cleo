@@ -1656,55 +1656,30 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
 // ============================================================================
 
 /**
- * Recompute quality scores factoring in current citation count and age.
+ * Dream Step 2: recompute the quality score of every live entry with a dynamic
+ * input (a citation or used-in-task feedback) from its stored inputs (T13059).
  *
- * Applies a citation boost: +0.01 per citation, capped at +0.15.
- * Applies age decay only on episodic entries (observations, episodic learnings).
+ * Delegates to `recomputeDerivedQualities` (memory/quality-recompute), the same pass outcome
+ * correlation (Step 9a.5) runs: the score is a pure function of the row's
+ * content, `source_confidence`, `memory_tier`, `citation_count`, age,
+ * `verified`, its `brain_usage_log` feedback and its recorded, non-reversed
+ * contradiction penalties. It never builds on the stored score, and a row is
+ * written only when its score changes, so a second run writes nothing.
  *
  * @param projectRoot - Project root for brain.db resolution
- * @returns Count of entries updated
+ * @param nowMs - Reference time in epoch milliseconds (defaults to now)
+ * @returns Count of entries whose score changed
  */
-async function recomputeQualityScores(projectRoot: string): Promise<number> {
+export async function recomputeQualityScores(
+  projectRoot: string,
+  nowMs: number = Date.now(),
+): Promise<number> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return 0;
-
-  let updated = 0;
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-  // Update observation quality: base + citation boost, min 0.0, max 1.0
-  // Only update entries with citation_count > 0 (others unchanged)
-  try {
-    const stmt = nativeDb.prepare(`
-      UPDATE brain_observations
-      SET quality_score = MIN(1.0, COALESCE(quality_score, 0.5) + MIN(0.15, citation_count * 0.01)),
-          updated_at = ?
-      WHERE citation_count > 0
-        AND invalid_at IS NULL
-    `);
-    const r = stmt.run(now);
-    updated += typeof r.changes === 'number' ? r.changes : 0;
-  } catch {
-    /* table may not have all columns — best-effort */
-  }
-
-  // Same for learnings
-  try {
-    const stmt = nativeDb.prepare(`
-      UPDATE brain_learnings
-      SET quality_score = MIN(1.0, COALESCE(quality_score, 0.5) + MIN(0.15, citation_count * 0.01)),
-          updated_at = ?
-      WHERE citation_count > 0
-        AND invalid_at IS NULL
-    `);
-    const r = stmt.run(now);
-    updated += typeof r.changes === 'number' ? r.changes : 0;
-  } catch {
-    /* best-effort */
-  }
-
-  return updated;
+  const { recomputeDerivedQualities } = await import('./quality-recompute.js');
+  return recomputeDerivedQualities(nativeDb, nowMs).updated;
 }
 
 // ============================================================================

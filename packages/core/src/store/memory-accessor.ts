@@ -307,6 +307,14 @@ export const CONTRADICTION_EDGE_PROVENANCE = 'consolidation:contradiction';
 export const CONTRADICTION_EDGE_REVERSED_PROVENANCE = 'consolidation:contradiction:reversed';
 
 /**
+ * Provenance of the `contradicts` edge that leaves the entry a penalty lowered
+ * (T13059). Its twin edge back carries {@link CONTRADICTION_EDGE_PROVENANCE}.
+ * The derived quality score counts these edges, so a recompute keeps the
+ * penalty; a rollback marks both edges reversed, which drops it.
+ */
+export const CONTRADICTION_EDGE_PENALISED_PROVENANCE = 'consolidation:contradiction:penalised';
+
+/**
  * One contradiction penalty (T13060): the pair, the entry whose quality was
  * lowered, and its quality before and after. The pair's two `contradicts`
  * edges are the durable record that the penalty applied, so a pair is
@@ -354,12 +362,13 @@ export function hasContradictionEdgeNative(
   const row = nativeDb
     .prepare(
       `SELECT 1 AS hit FROM main.brain_page_edges
-       WHERE edge_type = 'contradicts' AND provenance IN (?, ?)
+       WHERE edge_type = 'contradicts' AND provenance IN (?, ?, ?)
          AND ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
        LIMIT 1`,
     )
     .get(
       CONTRADICTION_EDGE_PROVENANCE,
+      CONTRADICTION_EDGE_PENALISED_PROVENANCE,
       CONTRADICTION_EDGE_REVERSED_PROVENANCE,
       nodeA,
       nodeB,
@@ -403,8 +412,13 @@ export function applyContradictionPenaltiesNative(
     for (const penalty of penalties) {
       if (!CONTRADICTION_PENALTY_TABLES.includes(penalty.table)) continue;
       if (hasContradictionEdgeNative(nativeDb, penalty.nodeA, penalty.nodeB)) continue;
-      edge.run(penalty.nodeA, penalty.nodeB, CONTRADICTION_EDGE_PROVENANCE, at);
-      edge.run(penalty.nodeB, penalty.nodeA, CONTRADICTION_EDGE_PROVENANCE, at);
+      // The edge leaving the contradicted entry records who was penalised (T13059).
+      const [penalisedNode, otherNode] =
+        penalty.contradictedId === penalty.entryAId
+          ? [penalty.nodeA, penalty.nodeB]
+          : [penalty.nodeB, penalty.nodeA];
+      edge.run(penalisedNode, otherNode, CONTRADICTION_EDGE_PENALISED_PROVENANCE, at);
+      edge.run(otherNode, penalisedNode, CONTRADICTION_EDGE_PROVENANCE, at);
       nativeDb
         .prepare(`UPDATE main.${penalty.table} SET quality_score = ?, updated_at = ? WHERE id = ?`)
         .run(penalty.qualityAfter, at, penalty.contradictedId);
@@ -442,7 +456,7 @@ export function restoreContradictionPenaltiesNative(
   const reverseEdge = nativeDb.prepare(
     `UPDATE main.brain_page_edges SET provenance = ?, weight = 0
      WHERE from_id = ? AND to_id = ? AND edge_type = 'contradicts'
-       AND provenance = ? AND created_at = ?`,
+       AND provenance IN (?, ?) AND created_at = ?`,
   );
   const reverse = (from: string, to: string): number =>
     Number(
@@ -451,6 +465,7 @@ export function restoreContradictionPenaltiesNative(
         from,
         to,
         CONTRADICTION_EDGE_PROVENANCE,
+        CONTRADICTION_EDGE_PENALISED_PROVENANCE,
         at,
       ).changes,
     );
@@ -504,6 +519,61 @@ export function deleteEmbeddingRowsNative(nativeDb: DatabaseSync, ids: readonly 
     let deleted = 0;
     for (const id of ids) deleted += Number(del.run(id).changes);
     return deleted;
+  });
+}
+
+/** Tables whose live entries carry a derived quality score (T13059). */
+export const DERIVED_QUALITY_TABLES = [
+  'brain_observations',
+  'brain_learnings',
+  'brain_decisions',
+  'brain_patterns',
+] as const;
+
+/** A table whose live entries carry a derived quality score. */
+export type DerivedQualityTable = (typeof DERIVED_QUALITY_TABLES)[number];
+
+/** One derived quality score to store (T13059). */
+export interface DerivedQualityWrite {
+  /** Table the entry lives in. */
+  table: DerivedQualityTable;
+  /** Entry id. */
+  id: string;
+  /** Derived score. */
+  score: number;
+}
+
+/**
+ * Store derived quality scores in one transaction (T13059). The caller
+ * (`memory/quality-recompute.ts`) passes only entries whose derived score
+ * differs from the stored one, so an unchanged entry is never written.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param writes - Scores to store.
+ * @param at - Timestamp written to `updated_at`.
+ * @returns Rows written.
+ * @example
+ * ```ts
+ * writeDerivedQualitiesNative(nativeDb, [{ table: 'brain_observations', id: 'O-1', score: 0.5 }], at);
+ * ```
+ */
+export function writeDerivedQualitiesNative(
+  nativeDb: DatabaseSync,
+  writes: readonly DerivedQualityWrite[],
+  at: string,
+): number {
+  if (writes.length === 0) return 0;
+  return inSavepoint(nativeDb, 'derived_quality', () => {
+    let written = 0;
+    for (const w of writes) {
+      if (!DERIVED_QUALITY_TABLES.includes(w.table)) continue;
+      written += Number(
+        nativeDb
+          .prepare(`UPDATE main.${w.table} SET quality_score = ?, updated_at = ? WHERE id = ?`)
+          .run(w.score, at, w.id).changes,
+      );
+    }
+    return written;
   });
 }
 
