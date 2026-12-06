@@ -16,6 +16,9 @@ the dream safety work lands, they no longer start on their own.
   `skippedReason`, Dream B returns an `auto-off` outcome, and
   `cleo memory dream --status` shows `autoDreamEnabled` and
   `autoDreamSkippedReason`. Set `brain.dream.auto: true` to restore automatic runs.
+- `cleo memory dream --status` is a read: it now exits 0 and reports an
+  overdue cycle in `isOverdue`, exiting 1 only when the status cannot be read.
+  With automatic runs off, overdue is the expected state.
 - Session end no longer starts consolidation: the fire-and-forget
   `consolidation-session-end` hook is removed (D11255).
 - `cleo memory consolidate` is destructive, so a bare run now refuses, writes

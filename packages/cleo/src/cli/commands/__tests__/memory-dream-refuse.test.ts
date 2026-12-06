@@ -115,6 +115,52 @@ describe('cleo memory dream refuses by default (T14237)', () => {
     expect(mockTriggerManualDream).not.toHaveBeenCalled();
   });
 
+  it('--status exits 0 and reports overdue in the payload (T13058)', async () => {
+    const status = {
+      isOverdue: true,
+      autoDreamEnabled: false,
+      autoDreamSkippedReason: 'automatic dream runs are off (brain.dream.auto=false)',
+    };
+    mockGetDreamStatus.mockResolvedValueOnce(status);
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+    try {
+      await run({ status: true });
+
+      expect(exitSpy).not.toHaveBeenCalled();
+      expect(process.exitCode).toBeUndefined();
+      expect(mockCliError).not.toHaveBeenCalled();
+      expect(mockCliOutput).toHaveBeenCalledOnce();
+      expect(mockCliOutput.mock.calls[0]?.[0]).toEqual(status);
+    } finally {
+      exitSpy.mockRestore();
+    }
+  });
+
+  it('--status exits 1 only when the status cannot be read (T13058)', async () => {
+    mockGetDreamStatus.mockRejectedValueOnce(new Error('store locked'));
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+    try {
+      await run({ status: true });
+
+      expect(mockCliError).toHaveBeenCalledOnce();
+      expect(String(mockCliError.mock.calls[0]?.[0])).toContain('store locked');
+      expect(exitSpy).toHaveBeenCalledWith(1);
+    } finally {
+      exitSpy.mockRestore();
+    }
+  });
+
+  it('--status help lists the auto-dream fields and the exit contract (T13058)', async () => {
+    const cmd = await dreamCommand();
+    const args = typeof cmd.args === 'function' ? await cmd.args() : cmd.args;
+    const help = String((args as Record<string, { description?: string }>)['status']?.description);
+
+    expect(help).toContain('autoDreamEnabled');
+    expect(help).toContain('autoDreamSkippedReason');
+    expect(help).toContain('exits 0');
+    expect(help).not.toContain('Exits with code 1 when isOverdue');
+  });
+
   it('help names the destructive effects and --apply, and no longer calls the command safe', async () => {
     const cmd = await dreamCommand();
     const meta = typeof cmd.meta === 'function' ? await cmd.meta() : cmd.meta;

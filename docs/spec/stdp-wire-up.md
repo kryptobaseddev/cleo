@@ -769,11 +769,17 @@ The fix is correctness (lookback window, session_id, τ tiers), not relocation.
 **Fallback for crashed sessions**: The next session's consolidation processes missed rows via the
 30-day lookback. No retrieval data is permanently lost.
 
+> **Current implementation**: session end no longer runs consolidation. T13058 (decision D11255)
+> removed `handleSessionEndConsolidation` and the `consolidation-session-end` hook, because an
+> unattended run can hard-delete rows, rewrite narratives and evict candidates. Step 9b still runs
+> inside `runConsolidation`, which now starts only from `cleo memory consolidate --apply`,
+> `cleo memory dream --apply`, or an automatic trigger while `brain.dream.auto` is `true`
+> (default `false`; see §4.5). The 30-day lookback means a later run still sees the retrievals.
+
 ### §4.2 Observer/Reflector Ordering
 
 ```
 priority 100  brain-session-end               handleSessionEnd                    (transcript extraction, memory bridge)
-priority 5    consolidation-session-end       handleSessionEndConsolidation       (runConsolidation incl. STDP)
 priority 4.5  observer-session-end            handleSessionEndObserver            (observer compression)
 priority 4    reflector-session-end           handleSessionEndReflector           (runReflector — LLM synthesis)
 priority 3    transcript-schedule-session-end handleSessionEndTranscriptSchedule  (warm-tier extraction tombstone)
@@ -781,14 +787,14 @@ priority 2    journal-session-end             handleSessionEndJournal           
 ```
 
 The intended causal direction is plasticity reads retrievals → updates edges → reflector
-synthesizes from the updated graph, so plasticity (priority 5) is listed before the reflector
-(priority 4).
+synthesizes from the updated graph. Plasticity used to run here as `consolidation-session-end`
+(priority 5); it was removed (T13058, §4.1), so no session-end hook runs plasticity.
 
 > **Current implementation**: `hooks.dispatch` runs every `SessionEnd` handler concurrently
 > (`Promise.allSettled`); priority orders the handler list, not execution, so no handler can rely
-> on another having finished (NOTE at the registrations in `session-hooks.ts`). The consolidation
-> handler also defers `runConsolidation` with `setImmediate`. The session-end SQLite snapshot is
-> not a hook: `endSession` calls `snapshotAfterSessionEnd` after the session is persisted.
+> on another having finished (NOTE at the registrations in `session-hooks.ts`). The session-end
+> SQLite snapshot is not a hook: `endSession` calls `snapshotAfterSessionEnd` after the session is
+> persisted.
 
 **Sub-step ordering within `runConsolidation`**:
 
@@ -846,10 +852,10 @@ The function MUST:
 compute reward map → write the `brain_*` tables (`getBrainDb`) in a separate transaction. This
 matches the `cross-db-cleanup.ts` pattern. Both handles open the project `cleo.db`.
 
-> **Current implementation**: the session-end hook calls `runConsolidation(projectRoot)` with no
-> session ID (`session-hooks.ts`, `handleSessionEndConsolidation`), so Step 9a is a no-op on that
-> path. The dream cycle passes its session ID (`dream-cycle.ts`). T13075 tracks passing the
-> session ID on session end.
+> **Current implementation**: the session-end path that called `runConsolidation(projectRoot)`
+> without a session ID is gone (T13058, §4.1). `cleo memory consolidate --apply` and
+> `cleo memory dream --apply` also call it without a session ID, so Step 9a is a no-op there. The
+> automatic dream triggers pass a session ID when the caller supplies one (`dream-cycle.ts`).
 
 ### §4.4 `session_id` at `logRetrieval` Call Sites
 
@@ -875,9 +881,21 @@ T628 scope expansion (required, not optional):
 **Session-end consolidation backstop**: Session end continues to fire `runConsolidation`. The
 minimum-pair gate (§4.2) prevents no-op overhead when sessions have no retrievals.
 
-> **Current implementation**: `packages/core/src/memory/dream-cycle.ts` runs
+> **Current implementation**: there is no session-end backstop (T13058, §4.1), and automatic
+> dream runs are off by default. `packages/core/src/memory/dream-cycle.ts` runs
 > `runConsolidation(projectRoot, sessionId ?? null, 'scheduled')` from its triggers and
-> `'manual'` for a forced run.
+> `'manual'` for a forced run, but `checkAndDream` (the entry every automatic host calls) first
+> checks `brain.dream.auto` (default `false`). While it is off, the call returns
+> `triggered: false` with the reason in `skippedReason`, and `cleo memory dream --status`
+> reports `autoDreamEnabled: false` with the reason in `autoDreamSkippedReason`. The sentient
+> LLM pass (`runDreamCycle`) is gated by the same switch and returns an `auto-off` outcome.
+> Setting `brain.dream.auto: true` restores the volume and idle triggers on the existing hosts
+> (the sentient daemon tick, the opportunistic briefing trigger).
+>
+> **Planned**: D11255 moves unattended consolidation to a per-machine steward (epic T14723), an
+> OS-scheduled, bounded, locked `cleo maintain` job across every NEXUS project. It writes a
+> durable attempt row per run, holds a store-level lock in place of the in-process
+> `dreamInFlight` guard, and makes only reversible BRAIN changes unattended.
 
 ### §4.6 CLI Surface
 
@@ -951,8 +969,10 @@ cleo memory consolidate [--json]
 Verify this exists. If missing, add as alias for `cleo memory dream` but executing only
 Steps 1–8 (no STDP). Satisfies T628's "disable auto-trigger" requirement.
 
-> **Current implementation**: `cleo memory consolidate` exists, takes no flags, and runs the full
-> `runConsolidation(root)` pipeline, STDP steps included (`packages/cleo/src/cli/commands/memory.ts`).
+> **Current implementation**: the shipped command is `cleo memory consolidate [--apply]`. It runs
+> the full `runConsolidation(root)` pipeline, STDP steps included
+> (`packages/cleo/src/cli/commands/memory.ts`). It is destructive, so a bare run refuses, writes
+> nothing and says why; `--apply` runs it (T13058).
 
 ### §4.7 Studio UI Integration (Phase 6 planning)
 
@@ -1460,7 +1480,7 @@ resolved in this specification.
 | `stability_score` formula | `tanh(rc/10) × exp(-(days_since/30))` | Implemented as `computeStabilityScore` (`brain-plasticity-class.ts`) |
 | `delta_t_ms` source | Δt between retrieval ROWS (not intra-batch entry ordering) | What the algorithm actually computes |
 | `backfillRewardSignals` transaction | Two separate handles (read `tasks_*`, write `brain_*`) | Matches `cross-db-cleanup.ts` pattern |
-| Writer hook location | Session-end consolidation Step 9 | Already wired; correct causal model |
+| Writer hook location | Session-end consolidation Step 9 | Already wired; correct causal model. Superseded in code: T13058 removed the session-end hook; Step 9 runs on `--apply` or `brain.dream.auto` runs (§4.1) |
 | `pairingWindowMs` default | 24 h | Cross-session pairs; owner Q2 LOCKED |
 
 **Retained for owner awareness** (informational, not blocking):

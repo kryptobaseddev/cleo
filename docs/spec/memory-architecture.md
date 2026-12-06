@@ -79,7 +79,6 @@ Session work
         brain-session-end         → if brain.autoCapture: adapter.getTranscript()
                                     → llm-extraction.extractFromTranscript()
                                     → verifyAndStore() / storeDecision()
-        consolidation-session-end → runConsolidation() (setImmediate)
         observer-session-end      → runObserver(threshold 1) (setImmediate)
         reflector-session-end     → runReflector() (setImmediate)
         transcript-schedule       → transcript_pending_extraction:<session> observation
@@ -89,7 +88,8 @@ Session work
 
 Manual / on demand
    cleo transcript extract | migrate → TranscriptExtractor → typed store functions → tombstone, JSONL deleted
-   cleo memory consolidate | dream --apply → runConsolidation()
+   cleo memory consolidate --apply | dream --apply → runConsolidation()
+     (a bare run refuses and writes nothing)
    cleo memory reflect → runObserver() + runReflector()
 
 GC daemon (cleo daemon start, daily 03:00 UTC)
@@ -300,12 +300,29 @@ runs four sub-steps through the `consolidation` LLM role, enabled unless
 
 With no credential the LLM steps no-op and the structural steps still run.
 
-**Triggers**: the session-end hook (§6.5); `cleo memory consolidate`;
-`cleo memory dream --apply`. The autonomous auto-dream trigger
-(`packages/core/src/memory/dream-cycle.ts`) is hosted by the sentient daemon
-tick. ADR-098 makes CLEO a harness-agnostic core and freezes the long-running
-runtime services, the sentient host among them, for removal, so no part of
-this spec depends on that trigger.
+**Triggers**: `cleo memory consolidate --apply` and `cleo memory dream
+--apply`. Both verbs are destructive, so a bare run refuses, writes nothing and
+says why. Session end does not consolidate: the `consolidation-session-end`
+hook was removed (T13058, decision D11255).
+
+**Automatic runs are off by default.** The `brain.dream.auto` switch (default
+`false`) is checked by the pipeline entry points themselves, whatever host
+calls them: `checkAndDream` (Dream A, this pipeline;
+`packages/core/src/memory/dream-cycle.ts`) and `runDreamCycle` (Dream B, the
+LLM synthesis pass; `packages/core/src/sentient/dream-cycle.ts`). While it is
+off, `checkAndDream` returns `triggered: false` with the reason in
+`skippedReason`, `runDreamCycle` returns an `auto-off` outcome, and
+`cleo memory dream --status` reports `autoDreamEnabled: false` with the reason
+in `autoDreamSkippedReason`. Setting `brain.dream.auto: true` lets the
+existing hosts (the sentient daemon tick, the opportunistic briefing trigger)
+start them again.
+
+Planned: D11255 replaces these in-process hosts with a per-machine steward
+(epic T14723), an OS-scheduled, bounded, locked `cleo maintain` job across
+every NEXUS project that writes a durable attempt row per run and makes only
+reversible BRAIN changes unattended. ADR-098 freezes the long-running runtime
+services, the sentient host among them, for removal, so no part of this spec
+depends on the daemon trigger.
 
 ---
 
@@ -415,12 +432,11 @@ The lifecycle in §6.1–§6.2 and the GC in §8 cover only `~/.claude/projects/
 
 ### §6.5 Session-end hooks
 
-Registered in `packages/core/src/hooks/handlers/session-hooks.ts:275-339`:
+Registered in `packages/core/src/hooks/handlers/session-hooks.ts:245-303`:
 
 | Priority | Hook id | Work |
 |---|---|---|
 | 100 | `brain-session-end` | Session grading; LLM extraction when `brain.autoCapture` is on; memory bridge refresh |
-| 5 | `consolidation-session-end` | `runConsolidation()` via `setImmediate` |
 | 4.5 | `observer-session-end` | `runObserver(..., { thresholdOverride: 1 })` via `setImmediate` |
 | 4 | `reflector-session-end` | `runReflector()` via `setImmediate` |
 | 3 | `transcript-schedule-session-end` | Writes the `transcript_pending_extraction:<sessionId>` observation |
@@ -432,6 +448,9 @@ handler may rely on another having finished. The session-end SQLite snapshot
 is not a hook: `endSession` calls `snapshotAfterSessionEnd`
 (`packages/core/src/sessions/session-end-snapshot.ts:140`) after the session
 is persisted.
+
+No session-end hook runs consolidation: `consolidation-session-end` was
+removed (T13058, D11255). See §4.5 for how consolidation runs.
 
 ---
 
@@ -550,8 +569,9 @@ top-10 entries closest to long-tier promotion.
 ```
 cleo memory reflect [--session <id>]   # run Observer + Reflector (default: most recent session)
 cleo memory dedup-scan [--apply]       # report duplicates; --apply runs consolidation
-cleo memory consolidate                # run runConsolidation now
-cleo memory dream --apply              # full auto-dream cycle, destructive; --status is read-only
+cleo memory consolidate --apply        # run runConsolidation now, destructive; a bare run refuses
+cleo memory dream --apply              # full auto-dream cycle, destructive; a bare run refuses
+cleo memory dream --status             # read-only liveness, incl. autoDreamEnabled and its reason
 cleo memory llm-status                 # which LLM credential resolved, extraction readiness
 ```
 

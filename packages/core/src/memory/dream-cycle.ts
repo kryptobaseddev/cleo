@@ -511,7 +511,8 @@ export interface DreamStatus {
  * Return the current dream-cycle engine liveness status.
  *
  * Used by `cleo memory dream --status` to check whether the consolidation
- * pipeline is running at a healthy cadence. Exits with code 1 when `isOverdue=true`.
+ * pipeline is running at a healthy cadence. Read-only: the command reports
+ * `isOverdue` in its payload and exits 0 (T13058).
  *
  * @param projectRoot - Absolute path to the CLEO project root.
  * @returns DreamStatus with every named field populated.

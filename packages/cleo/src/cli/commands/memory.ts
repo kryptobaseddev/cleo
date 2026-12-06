@@ -1198,7 +1198,10 @@ const dreamCommand = defineCommand({
         'Return engine liveness status as JSON instead of triggering a dream cycle. ' +
         'Fields: lastConsolidatedAt, observationsSinceLastConsolidation, ' +
         'idleMinutesSinceLastRetrieval, tickLoopAlive, lastTickAt, dreamInFlight, ' +
-        'lastError, isOverdue. Exits with code 1 when isOverdue=true.',
+        'lastError, isOverdue, autoDreamEnabled (brain.dream.auto) and ' +
+        'autoDreamSkippedReason (why automatic runs are skipped, or null). Read-only: ' +
+        'exits 0 and reports an overdue cycle in isOverdue; exits 1 only when the ' +
+        'status cannot be read.',
       default: false,
     },
     apply: {
@@ -1215,10 +1218,10 @@ const dreamCommand = defineCommand({
     if (args.status) {
       try {
         const status = await getDreamStatus(root);
+        // T13058: a status read reports overdue in the payload and exits 0; with
+        // brain.dream.auto off nothing consolidates on its own, so overdue is the
+        // expected state, not an error.
         cliOutput(status, { command: 'memory-dream-status', operation: 'memory.dream.status' });
-        if (status.isOverdue) {
-          process.exit(1);
-        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         cliError(`Dream status check failed: ${message}`, 'E_INTERNAL', { name: 'E_INTERNAL' });
