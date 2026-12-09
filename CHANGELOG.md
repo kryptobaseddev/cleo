@@ -1,5 +1,17 @@
 # Changelog
 
+## [2026.12.3] (2026-12-09)
+
+### Added
+
+- new cleo maintain runs one bounded, locked BRAIN maintenance pass across every registered project; every dream entry now shares one per-store lock _(provenance: [T14749](https://github.com/kryptobaseddev/cleo/search?q=T14749&type=commits), [T14747](https://github.com/kryptobaseddev/cleo/search?q=T14747&type=commits))_
+- cleo briefing and cleo doctor report overdue or failing BRAIN maintenance: overdue age, last attempt and last named failure _(provenance: [T14751](https://github.com/kryptobaseddev/cleo/search?q=T14751&type=commits))_
+- cleo init and cleo upgrade install and re-pin a per-machine launchd or systemd unit that runs cleo maintain every six hours _(provenance: [T14750](https://github.com/kryptobaseddev/cleo/search?q=T14750&type=commits))_
+
+### Fixed
+
+- the deriver batch and memory usage tracking write the store of the project they run for, and a project with no store fails by name instead of reporting nothing to do _(provenance: [T14748](https://github.com/kryptobaseddev/cleo/search?q=T14748&type=commits))_
+
 ## [2026.12.2] (2026-12-06)
 
 ### Added
