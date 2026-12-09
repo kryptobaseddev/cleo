@@ -16,6 +16,10 @@
  * 3. marks attempts left `running` by a killed run, whose lease outlived its
  *    TTL, failed with {@link MAINTAIN_FAIL_STALE}, then proceeds.
  *
+ * A visit that fails before it can write an attempt row (the store cannot be
+ * opened) records the failure in {@link MAINTAIN_FAILURE_RECORD}, so the
+ * watchdog (`maintain-health.ts`) still shows it (T14751).
+ *
  * The pass runs projects in bounded batches of one store each, oldest
  * success first (a store a killed or budget-stopped pass never finished runs
  * first next time). The time and memory budget is checked between
@@ -39,9 +43,9 @@ import { join } from 'node:path';
 import type { BackgroundJob, DurableJobStore } from '../store/background-jobs.js';
 import type { RunConsolidationResult } from './brain-lifecycle.js';
 import { DREAM_LOCK_LOST, DREAM_LOCK_TTL_MS } from './dream-lock.js';
+import { MAINTAIN_FAILURE_RECORD, MAINTAIN_OPERATION } from './maintain-health.js';
 
-/** `background_jobs.operation` of a maintain attempt row. */
-export const MAINTAIN_OPERATION = 'brain.maintain';
+export { MAINTAIN_FAILURE_RECORD, MAINTAIN_OPERATION };
 
 /** Skip code: another run (maintain or a dream) holds this store's dream lock. */
 export const MAINTAIN_SKIP_LOCKED = 'E_MAINTAIN_LOCKED';
@@ -183,6 +187,18 @@ export interface MaintainVisitContext {
 /** Marker file touched when a store's maintain attempt finishes in full (ordering hint only). */
 const LAST_SUCCESS_MARKER = 'maintain-last-success';
 
+/** Record a failure that left no attempt row; best-effort, the report still carries it. */
+function recordNoRowFailure(cleoDir: string, report: MaintainProjectReport): void {
+  try {
+    writeFileSync(
+      join(cleoDir, MAINTAIN_FAILURE_RECORD),
+      `${JSON.stringify({ at: new Date().toISOString(), code: report.code, message: report.message ?? '' })}\n`,
+    );
+  } catch {
+    // The returned report names the failure; the record is for the watchdog only.
+  }
+}
+
 /** The local (non-remote) NEXUS-registered projects. */
 async function registeredTargets(): Promise<MaintainTarget[]> {
   const { nexusList } = await import('../nexus/registry.js');
@@ -301,10 +317,12 @@ export async function maintainProject(
     const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
     await assertProjectBrainStore(target.path);
   } catch (err) {
-    return report('failed', {
+    const failed = report('failed', {
       code: MAINTAIN_FAIL_NO_BRAIN_STORE,
       message: err instanceof Error ? err.message : String(err),
     });
+    recordNoRowFailure(cleoDir, failed);
+    return failed;
   }
 
   const { tryAcquireDreamLock, stopOnLockLoss } = await import('./dream-lock.js');
@@ -342,10 +360,12 @@ export async function maintainProject(
         Date.now(),
       );
     } catch (err) {
-      return report('failed', {
+      const failed = report('failed', {
         code: MAINTAIN_FAIL_STORE,
         message: err instanceof Error ? err.message : String(err),
       });
+      recordNoRowFailure(cleoDir, failed);
+      return failed;
     }
 
     heartbeat = setInterval(() => {

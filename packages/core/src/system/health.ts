@@ -275,6 +275,8 @@ export async function getSystemHealth(
   // E6-L1 (T11521): the tasks domain now lives in the consolidated `cleo.db`
   // (opened via openDualScopeDb('project')), not the legacy `tasks.db`.
   const dbPath = join(cleoDir, 'cleo.db');
+  // T14751: the maintenance check reads attempt rows only from a store this probe passed.
+  let storeProbeOk = false;
   {
     const { probeDb } = await import('./project-health.js');
     const probe = await probeDb(dbPath);
@@ -295,6 +297,7 @@ export async function getSystemHealth(
     } else if (probe.sizeBytes === 0) {
       checks.push({ name: 'tasks_db', status: 'warn', message: 'tasks.db exists but is empty' });
     } else {
+      storeProbeOk = true;
       checks.push({
         name: 'tasks_db',
         status: 'pass',
@@ -561,6 +564,45 @@ export async function getSystemHealth(
     });
   }
 
+  // T14751: BRAIN maintenance overdue age, last attempt and last failure,
+  // with the fix command. Never-maintained stores are overdue. Read-only: the
+  // rows are read only after the store probe above passed; otherwise the
+  // check reports that there is no store to maintain, and opens nothing.
+  if (existsSync(cleoDir)) {
+    try {
+      const { readMaintainHealth, readProjectMaintainHealth, maintainHealthLine } = await import(
+        '../memory/maintain-health.js'
+      );
+      const maintenance = storeProbeOk
+        ? await readProjectMaintainHealth(projectRoot)
+        : readMaintainHealth(null, cleoDir, {}, `no readable project store at ${dbPath}`);
+      // The scheduler unit is the steward unit's own report (T14750): quiet
+      // when installed or for a dev checkout.
+      const { stewardUnitBriefingLine } = await import('../memory/steward-unit.js');
+      const unit = stewardUnitBriefingLine();
+      checks.push({
+        name: 'brain_maintenance',
+        status:
+          maintenance.state === 'no-store'
+            ? 'info'
+            : maintenance.state !== 'healthy' || unit !== null
+              ? 'warn'
+              : 'pass',
+        message: [
+          maintainHealthLine(maintenance) ?? `BRAIN maintenance ran ${maintenance.lastSuccessAt}`,
+          ...(unit === null ? [] : [unit]),
+        ].join('. '),
+        details: { ...maintenance, unit },
+      });
+    } catch (error) {
+      checks.push({
+        name: 'brain_maintenance',
+        status: 'info',
+        message: `maintenance health unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+
   // T13787: the owner enrollment behind evidence.overrideCapPerSession —
   // fingerprint, when, which session and terminal — so the owner can spot an
   // enrollment an agent made, and any tampered or unanchored owner settings.
@@ -568,7 +610,8 @@ export async function getSystemHealth(
     const { ownerEnrollmentStatus } = await import('../security/override-cap-setting.js');
     const owner = await ownerEnrollmentStatus(projectRoot);
     const { countLegacyOwnerTokens } = await import('../store/session-store.js');
-    const legacy = await countLegacyOwnerTokens(projectRoot).catch(() => 0);
+    // T14751: getDb would create a missing store; read only one the probe passed.
+    const legacy = storeProbeOk ? await countLegacyOwnerTokens(projectRoot).catch(() => 0) : 0;
     if (legacy > 0)
       owner.warnings.push(
         `${legacy} session(s) still hold a legacy HMAC owner-auth token (a cheap offline password oracle); the next \`cleo session start\` clears them`,

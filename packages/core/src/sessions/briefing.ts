@@ -729,6 +729,20 @@ export async function computeBriefing(
   } catch {
     // Advisory only; the unit record may not exist yet.
   }
+  // T14751: one line when this store's BRAIN maintenance is overdue (never run
+  // included), failing or storeless; nothing when healthy. The unit itself is
+  // the T14750 line above, never repeated here.
+  try {
+    const { readProjectMaintainHealth, maintainHealthLine } = await import(
+      '../memory/maintain-health.js'
+    );
+    const line = maintainHealthLine(await readProjectMaintainHealth(projectRoot));
+    if (line !== null) warnings.push(line);
+  } catch (error) {
+    warnings.push(
+      `Maintenance health unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
   if (staleFocus) {
     const next = nextTasks[0] ? { id: nextTasks[0].id, title: nextTasks[0].title } : null;
     warnings.push(`W_STALE_FOCUS: ${staleFocusWarning(staleFocus, next)}`);
