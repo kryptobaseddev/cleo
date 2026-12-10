@@ -129,6 +129,29 @@ describe('AgentMBX 0.5.62 adapter (receipts, busy, owner grant)', () => {
     expect(other.ok && other.value.receiptToken).toBe('rt-new-key');
   });
 
+  it('a duplicate with receipt_token_reissued replaces the cached token (agentmbx #420)', async () => {
+    const answers = [
+      reply({ id: 'm1', receipt_token: 'rt-first' }),
+      reply({
+        id: 'm1',
+        duplicate: true,
+        receipt_token_reissued: true,
+        receipt_token: 'rt-rotated',
+      }),
+      reply({ id: 'm1', duplicate: true, receipt_token: 'rt-ignored' }),
+    ];
+    const client = createAgentMbxClient(async () => answers.shift() ?? killed);
+    await client.send(msg);
+    const rotated = await client.send(msg);
+    expect(rotated.ok && rotated.value).toMatchObject({
+      duplicate: true,
+      receiptToken: 'rt-rotated',
+    });
+    // a later pre-#420 style duplicate keeps the rotated token, not the first one
+    const again = await client.send(msg);
+    expect(again.ok && again.value.receiptToken).toBe('rt-rotated');
+  });
+
   it('a busy first send then a duplicate answer returns the duplicate flag and its token', async () => {
     let n = 0;
     const runner = vi.fn(async (_a: readonly string[]) => {

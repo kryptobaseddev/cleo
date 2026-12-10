@@ -393,7 +393,12 @@ export function createAgentMbxClient(runner?: MbxRunner): AgentMbxClient {
       const key = input.idempotencyKey;
       const stored = key ? receiptTokens.get(key) : undefined;
       if (key && receiptToken && !stored) receiptTokens.set(key, receiptToken);
-      const token = duplicate && stored ? stored : receiptToken;
+      // agentmbx #420: a duplicate that rotated the token says receipt_token_reissued; the new
+      // token replaces the cached one. Older installs keep the first token.
+      const reissued =
+        rec?.['receipt_token_reissued'] === true || data?.['receipt_token_reissued'] === true;
+      if (key && receiptToken && reissued) receiptTokens.set(key, receiptToken);
+      const token = duplicate && stored && !reissued ? stored : receiptToken;
       return {
         ok: true,
         value: {
