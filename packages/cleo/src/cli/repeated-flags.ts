@@ -10,6 +10,8 @@
  * @task T14809
  */
 
+import { parseAcceptanceCriteria } from '@cleocode/core/tasks/acceptance-input';
+
 /** An argv word that is the next flag, not a value: --name or --name=value. */
 const BARE_FLAG = /^--[A-Za-z][A-Za-z0-9-]*(=|$)/;
 
@@ -30,7 +32,8 @@ export function flagValues(rawArgs: readonly string[], name: string): string[] {
       const next = rawArgs[i + 1];
       // A bare flag name (--files, --files=x) is the next flag; anything else, including a
       // criterion that starts with "--" such as "--files only", is this flag's value.
-      if (next !== undefined && !BARE_FLAG.test(next)) {
+      // A bare -- is the end of the flags, not a value; the next turn of the loop stops there.
+      if (next !== undefined && next !== '--' && !BARE_FLAG.test(next)) {
         values.push(next);
         i++;
       }
@@ -47,7 +50,7 @@ export function flagValues(rawArgs: readonly string[], name: string): string[] {
  *
  * @param parsed - The parser's single value (the last one given), or undefined.
  * @param rawArgs - The command's raw argv.
- * @returns The joined criteria (a repeated identical value once), or the parsed value when argv has no flag text.
+ * @returns The joined criteria (a repeated one, ignoring case and spacing, once), or the parsed value when argv has no flag text.
  */
 export function mergedAcceptance(
   parsed: string | undefined,
@@ -55,8 +58,25 @@ export function mergedAcceptance(
 ): string | undefined {
   const all = flagValues(rawArgs, 'acceptance');
   if (all.length === 0) return parsed;
-  // The same criterion given twice is kept once, in the order first given.
-  return [...new Set(all)].join('|');
+  // Split every value into its criteria first (bracket and quote aware), so "a|b" given with
+  // "a" is a, b. A criterion repeated, ignoring case and surrounding space, is kept once, in
+  // the spelling it was first given.
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const value of all) {
+    for (const criterion of parseAcceptanceCriteria(value)) {
+      const key = criterion.trim().toLowerCase();
+      if (key.length === 0 || seen.has(key)) continue;
+      seen.add(key);
+      kept.push(criterion);
+    }
+  }
+  // Join with a pipe unless that would split a criterion again (a pipe of its own that no
+  // bracket protects, from a JSON array); then hand the list on as JSON.
+  const joined = kept.join('|');
+  const again = parseAcceptanceCriteria(joined);
+  const same = again.length === kept.length && again.every((c, i) => c === kept[i]);
+  return same ? joined : JSON.stringify(kept);
 }
 
 /**
