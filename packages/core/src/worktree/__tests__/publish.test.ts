@@ -250,4 +250,15 @@ describe('publish nits from the #3074 review (T14808)', () => {
     expect(redactSecrets('Authorization: Bearer abc.def.ghi')).toBe('Authorization: ***');
     expect(redactSecrets('plain message, no secret')).toBe('plain message, no secret');
   });
+
+  it('redactSecrets leaves no tail of a password that contains a raw @', () => {
+    expect(redactSecrets('unable to access https://user:p@ss@word@github.com/o/r.git/: x')).toBe(
+      'unable to access https://***@github.com/o/r.git/: x',
+    );
+    expect(redactSecrets('https://user:pa@ss@host.example/x')).not.toContain('ss');
+    expect(redactSecrets('https://host.example/path@x')).toBe('https://host.example/path@x');
+    expect(redactSecrets('fetch https://github.com/o/r.git failed')).toBe(
+      'fetch https://github.com/o/r.git failed',
+    );
+  });
 });

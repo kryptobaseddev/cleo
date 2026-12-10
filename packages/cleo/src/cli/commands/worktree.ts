@@ -27,11 +27,11 @@
  *       worktree owned by the given task ID.
  *
  *   cleo worktree preserve-reports [--dry-run]
- *
- *   cleo worktree publish [taskId] [--path <dir>] [--base <branch>] [--no-pr] [--dry-run]
- *       Push the task branch and open its draft PR (T14775).
  *     — store each worktree's `temp/cleo-worker-report.txt` on its task
  *       (T14694); never deletes.
+ *
+ *   cleo worktree publish [taskId] [--path <dir>] [--base <branch>] [--no-pr] [--dry-run]
+ *     — push the task branch and open its draft PR (T14775).
  *
  * Dispatch equivalents:
  *   query({ domain: 'worktree', operation: 'list', params: { statusFilter?, staleDays? } })
