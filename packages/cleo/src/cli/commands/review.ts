@@ -9,6 +9,9 @@
  *   PR head. Refused from an author of the task, or when the packet changed.
  * - `check <pr> --task <ids>`: before merge, each criterion's state on the
  *   current head (met, or missing / unmet / stale with why). Exits 1 on a gap.
+ * - `request <pr> --task <ids> --reviewer <agent> [--withdraw --reason <text>]` (T14806): name who must
+ *   review the PR. The merge train holds it until that reviewer has a met verdict on the head. Stored
+ *   on each task, so editing the PR body cannot release it; a withdrawal needs a reason and is audited.
  * - `dispatch [--execute] [--counted]` (T14372): one shadow reviewer dispatch
  *   per routine open PR head that lacks verdicts, with the brief to hand the
  *   reviewer agent; lead-reserved PRs are listed, never dispatched. Counted
@@ -21,6 +24,7 @@
 
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import { runReviewDispatch } from '@cleocode/core/tasks/review-dispatch.js';
+import { namedReviewersFor, recordReviewRequest } from '@cleocode/core/tasks/review-request.js';
 import {
   buildReviewPacket,
   checkPrReviews,
@@ -142,6 +146,48 @@ const checkCommand = defineCommand({
   },
 });
 
+const requestCommand = defineCommand({
+  meta: {
+    name: 'request',
+    description:
+      'Name the reviewer a PR must wait for: the merge train holds it until that agent has a met ' +
+      'verdict on the current head. Stored on the task (a PR body edit cannot undo it); --withdraw --reason removes it',
+  },
+  args: {
+    pr: prArg,
+    task: { type: 'string', description: 'Task ids, comma-separated', required: true },
+    reviewer: { type: 'string', description: 'The reviewer agent id (e.g. axiom-dev)', required: true },
+    withdraw: { type: 'boolean', description: 'Remove this reviewer again (needs --reason)', default: false },
+    reason: { type: 'string', description: 'Why the reviewer is withdrawn (audited)' },
+  },
+  async run({ args }) {
+    const pr = prOf(args.pr);
+    if (pr === null) return invalid('PR must be a positive number');
+    const taskIds = String(args.task ?? '')
+      .split(',')
+      .map((t) => t.trim())
+      .filter((t) => t !== '');
+    if (taskIds.length === 0) return invalid('--task needs at least one task id');
+    const root = getProjectRoot();
+    try {
+      for (const taskId of taskIds)
+        await recordReviewRequest(root, {
+          taskId,
+          prNumber: pr,
+          reviewer: String(args.reviewer ?? ''),
+          ...(args.withdraw === true ? { withdraw: true } : {}),
+          ...(typeof args.reason === 'string' ? { reason: args.reason } : {}),
+        });
+    } catch (err) {
+      return invalid((err as Error).message);
+    }
+    cliOutput(
+      { prNumber: pr, tasks: taskIds, named: await namedReviewersFor(root, taskIds, pr) },
+      { command: 'review', operation: 'review.request' },
+    );
+  },
+});
+
 const dispatchCommand = defineCommand({
   meta: {
     name: 'dispatch',
@@ -172,12 +218,13 @@ export const reviewCommand = defineCommand({
   meta: {
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | dispatch)',
+      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | request | dispatch)',
   },
   subCommands: {
     packet: packetCommand,
     verdict: verdictCommand,
     check: checkCommand,
+    request: requestCommand,
     dispatch: dispatchCommand,
   },
 });

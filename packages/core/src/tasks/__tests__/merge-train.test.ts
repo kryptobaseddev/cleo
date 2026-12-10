@@ -130,6 +130,8 @@ let closures: Map<number, Partial<MergeSweepResult['prs'][number]>>;
 let swept: number[];
 /** Agent ids holding a met verdict, by PR head sha (T14806). */
 let metOnHead: Map<string, string[]>;
+/** Reviewers stored per PR number (T14806 durable store). */
+let stored: Map<number, string[]>;
 
 function deps(): MergeTrainDeps {
   return {
@@ -142,6 +144,12 @@ function deps(): MergeTrainDeps {
         met: l.acs,
         gaps: (gaps.get(pr) ?? []).map((reason) => ({ ac: 'AC1', kind: 'stale' as const, reason })),
       }));
+    },
+    async storedReviewers(_r, pr) {
+      return stored.get(pr) ?? [];
+    },
+    async storeReviewers(_r, pr, _tasks, names) {
+      stored.set(pr, [...new Set([...(stored.get(pr) ?? []), ...names])]);
     },
     async reviewersWithMetVerdict(_r, _pr, _tasks, head) {
       return metOnHead.get(head) ?? [];
@@ -205,6 +213,7 @@ beforeEach(() => {
   closures = new Map();
   swept = [];
   metOnHead = new Map();
+  stored = new Map();
 });
 
 describe('dry run (AC1)', () => {
@@ -663,5 +672,55 @@ describe('a named reviewer holds the merge (rule 10, T14806)', () => {
     const r = await runMergeTrain(root, { execute: true }, d);
     expect(r.decisions[0]?.action).toBe('skip');
     expect(github.merges).toEqual([]);
+  });
+
+  it('reads the reviewer from headings, bold, backticks, no-break spaces and quotes (T14806)', () => {
+    const nb = '\u00a0';
+    expect(parseNamedReviewers('## Reviewer: axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('**Reviewer:** axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('- **Reviewer**: `axiom-dev`')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('> Reviewer:' + nb + 'Axiom' + nb + 'Dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('Reviewer' + nb + ': axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('### Reviewer\n\naxiom-dev\n\n### Next')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('### Reviewer\n### Next')).toEqual([]);
+  });
+
+  it('drops a trailing note after the name instead of holding the PR forever (T14806)', () => {
+    expect(parseNamedReviewers('Reviewer: axiom-dev (SQL changes only)')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('Reviewer: axiom-dev - after CI is green')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('Reviewer: Axiom Dev. Please look at the lock.')).toEqual([
+      'axiom-dev',
+    ]);
+    expect(parseNamedReviewers('Reviewer: axiom-dev, escapeplan-dev (second look)')).toEqual([
+      'axiom-dev',
+      'escapeplan-dev',
+    ]);
+  });
+
+  it('editing or deleting the Reviewer: line cannot release the gate once it was stored', async () => {
+    const p = pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    // the first execute run stores the body-named reviewer, and holds the PR
+    expect((await decision(10, true))?.action).toBe('skip');
+    expect(stored.get(10)).toEqual(['axiom-dev']);
+    // the author blanks the line, or renames it: the stored name still holds
+    p.body = 'Closes: T1 AC1';
+    expect((await decision(10, true))?.reason).toContain('waiting for named reviewer axiom-dev');
+    p.body = 'Closes: T1 AC1\nReviewer: someone-else';
+    expect((await decision(10))?.reason).toContain('axiom-dev');
+    // the named reviewer's verdict on the head releases it
+    metOnHead.set(sha('b'), ['axiom-dev', 'someone-else']);
+    expect((await decision(10))?.action).toBe('merge');
+  });
+
+  it('a dry run stores nothing; a stored reviewer holds a PR whose body names nobody', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    await decision(10);
+    expect(stored.get(10)).toBeUndefined();
+    pr(11, sha('c'));
+    github.addRun(11, sha('c'), [{ name: 'CI' }]);
+    stored.set(11, ['escapeplan-dev']);
+    expect((await decision(11))?.reason).toContain('waiting for named reviewer escapeplan-dev');
   });
 });

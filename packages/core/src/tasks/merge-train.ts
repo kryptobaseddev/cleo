@@ -47,6 +47,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { MergeSweepResult, ReviewJudgement } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
+import { normalizeReviewerName } from './review-request.js';
 
 /** Label that lets a PR merge while main is red: it is the fix. */
 export const MAIN_FIX_LABEL = 'main-fix';
@@ -150,6 +151,15 @@ export interface MergeTrainDeps {
    * The agent ids with a counted `met` verdict on `headSha` for any of the PR's tasks (T14806).
    * Absent means the verdicts cannot be read, which holds a PR that names a reviewer.
    */
+  /** The reviewers stored for the PR's tasks (T14806): `cleo review request`, or the PR body read earlier. */
+  storedReviewers?(root: string, prNumber: number, taskIds: readonly string[]): Promise<string[]>;
+  /** Store reviewers a PR body names, so editing the body later cannot release the gate. */
+  storeReviewers?(
+    root: string,
+    prNumber: number,
+    taskIds: readonly string[],
+    names: readonly string[],
+  ): Promise<void>;
   reviewersWithMetVerdict?(
     root: string,
     prNumber: number,
@@ -253,32 +263,52 @@ export interface MergeTrainOptions {
 }
 
 const MERGE_AFTER_LINE = /^[ \t>*-]*Merge-After[ \t]*:[ \t]*#?(\d+)/gim;
-const REVIEWER_LINE = /^[ \t>*-]*Reviewers?[ \t]*:[ \t]*(.+)$/gim;
+/** A "Reviewer: x" line, as plain text, a bullet, a quote, a heading or bold (`**Reviewer:** x`). */
+const REVIEWER_LINE =
+  /^[\s\u00a0>*#_\u2022-]*(?:\*\*|__)?Reviewers?(?:\*\*|__)?[\s\u00a0]*:(?:\*\*|__)?[\s\u00a0]*(\S.*)$/gim;
+/** A heading that is only "Reviewer": the name is on the next non-empty line. */
+const REVIEWER_HEADING = /^[\s\u00a0]*#{1,6}[\s\u00a0]*Reviewers?[\s\u00a0]*:?[\s\u00a0]*$/im;
 
-/** An agent name as the gate compares it: lower case, runs of other characters as one dash. */
-export function normalizeReviewerName(name: string): string {
-  return name
-    .trim()
-    .replace(/^@/, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+export { normalizeReviewerName };
+
+/** The names in the text after "Reviewer:": markdown stripped, a trailing note and any list split off. */
+function reviewerNames(text: string): string[] {
+  const names: string[] = [];
+  const cleaned =
+    text
+      .replace(/\u00a0/g, ' ')
+      .replace(/[`*<>[\]]|__/g, '')
+      // a trailing note: "(for the SQL)", " - after CI", " — ...", ". Please ..."
+      .split(/\s*\(|\s[-\u2013\u2014]\s|\.\s|\s\u2026|:\s/)[0] ?? '';
+  for (const part of cleaned.split(/[,;&+/]|\s+and\s+/i)) {
+    const n = normalizeReviewerName(part);
+    if (n !== '' && !names.includes(n)) names.push(n);
+  }
+  return names;
 }
 
 /**
- * The reviewers a body's `Reviewer: <agent>[, <agent>]` lines name (T14806), each
- * normalised with {@link normalizeReviewerName}; an empty line names nobody.
+ * The reviewers a PR body names (T14806): `Reviewer: <agent>[, <agent>]` lines in
+ * plain text, bullets, quotes, headings, bold, with backticks, no-break spaces
+ * and a trailing note ("axiom-dev (SQL only)", "axiom-dev - after CI"), and a
+ * `## Reviewer` heading followed by the name on the next line. Each name is
+ * normalised with {@link normalizeReviewerName}.
  *
  * @param body - The PR body.
  * @returns The distinct normalised names, in order.
  */
 export function parseNamedReviewers(body: string): string[] {
   const names: string[] = [];
-  for (const m of body.matchAll(REVIEWER_LINE))
-    for (const part of (m[1] ?? '').split(/[,;]|\band\b/i)) {
-      const n = normalizeReviewerName(part);
-      if (n !== '' && !names.includes(n)) names.push(n);
-    }
+  const add = (list: string[]): void => {
+    for (const n of list) if (!names.includes(n)) names.push(n);
+  };
+  for (const m of body.matchAll(REVIEWER_LINE)) add(reviewerNames(m[1] ?? ''));
+  const lines = body.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (!REVIEWER_HEADING.test(lines[i] ?? '')) continue;
+    const next = lines.slice(i + 1).find((l) => l.trim() !== '');
+    if (next !== undefined && !/^[\s\u00a0]*#/.test(next)) add(reviewerNames(next));
+  }
   return names;
 }
 
@@ -537,21 +567,23 @@ async function judgePr(
       reason: `${said}; infra-only red (${ci.failing.map((j) => j.name).join(', ')}); rerun ${n + 1} of ${limit}`,
     };
   }
-  const named = parseNamedReviewers(pr.body);
+  const taskIds = directives.map((x) => x.taskId);
+  const bodyNamed = parseNamedReviewers(pr.body);
+  const stored = deps.storedReviewers ? await deps.storedReviewers(root, pr.number, taskIds) : [];
+  // The stored names stand even when the body line is edited away or changed (T14806).
+  const named = [...new Set([...stored, ...bodyNamed])];
+  const fresh = bodyNamed.filter((n) => !stored.includes(n));
+  if (execute && fresh.length > 0 && deps.storeReviewers)
+    await deps.storeReviewers(root, pr.number, taskIds, fresh);
   if (reviewed && named.length > 0) {
     if (deps.reviewersWithMetVerdict === undefined)
       return skip(
         `waiting for named reviewer(s) ${named.join(', ')}: verdicts cannot be read here`,
       );
     const have = new Set(
-      (
-        await deps.reviewersWithMetVerdict(
-          root,
-          pr.number,
-          directives.map((x) => x.taskId),
-          pr.headSha,
-        )
-      ).map(normalizeReviewerName),
+      (await deps.reviewersWithMetVerdict(root, pr.number, taskIds, pr.headSha)).map(
+        normalizeReviewerName,
+      ),
     );
     const missing = named.filter((n) => !have.has(n));
     if (missing.length > 0)
@@ -884,6 +916,16 @@ export async function defaultMergeTrainDeps(root: string): Promise<MergeTrainDep
       for (const line of lines)
         checks.push(...(await checkPrReviews(r, prNumber, [line.taskId], { acs: line.acs })));
       return checks;
+    },
+    async storedReviewers(r, prNumber, taskIds) {
+      const { namedReviewersFor } = await import('./review-request.js');
+      return namedReviewersFor(r, taskIds, prNumber);
+    },
+    async storeReviewers(r, prNumber, taskIds, names) {
+      const { recordReviewRequest } = await import('./review-request.js');
+      for (const taskId of taskIds)
+        for (const reviewer of names)
+          await recordReviewRequest(r, { taskId, prNumber, reviewer, source: 'pr-body' });
     },
     async reviewersWithMetVerdict(r, prNumber, taskIds, headSha) {
       const { reviewVerdictsFor } = await import('./review-verdict.js');
