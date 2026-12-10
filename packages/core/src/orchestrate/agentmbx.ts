@@ -395,10 +395,18 @@ export function createAgentMbxClient(runner?: MbxRunner): AgentMbxClient {
       if (key && receiptToken && !stored) receiptTokens.set(key, receiptToken);
       // agentmbx #420: a duplicate that rotated the token says receipt_token_reissued; the new
       // token replaces the cached one. Older installs keep the first token.
+      // Only a successful duplicate answer can rotate it: a busy (exit 5) or failed retry
+      // returned above and leaves the cached token, which still works.
       const reissued =
-        rec?.['receipt_token_reissued'] === true || data?.['receipt_token_reissued'] === true;
+        duplicate &&
+        (rec?.['receipt_token_reissued'] === true || data?.['receipt_token_reissued'] === true);
       if (key && receiptToken && reissued) receiptTokens.set(key, receiptToken);
-      const token = duplicate && stored && !reissued ? stored : receiptToken;
+      // A reissue with no token printed keeps what the client holds, never null.
+      const token = reissued
+        ? (receiptToken ?? stored ?? null)
+        : duplicate
+          ? (stored ?? receiptToken)
+          : receiptToken;
       return {
         ok: true,
         value: {
