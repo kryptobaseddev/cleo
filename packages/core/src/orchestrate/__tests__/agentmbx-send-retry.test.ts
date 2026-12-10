@@ -152,6 +152,46 @@ describe('AgentMBX 0.5.62 adapter (receipts, busy, owner grant)', () => {
     expect(again.ok && again.value.receiptToken).toBe('rt-rotated');
   });
 
+  it('a reissue with no token keeps the cached one; a flag without duplicate:true rotates nothing (agentmbx #420)', async () => {
+    const answers = [
+      reply({ id: 'm1', receipt_token: 'rt-first' }),
+      reply({ id: 'm1', duplicate: true, receipt_token_reissued: true }),
+      reply({ id: 'm1', receipt_token: 'rt-other', receipt_token_reissued: true }),
+      reply({ id: 'm1', duplicate: true, receipt_token: 'rt-ignored' }),
+    ];
+    const client = createAgentMbxClient(async () => answers.shift() ?? killed);
+    await client.send(msg);
+    const bare = await client.send(msg);
+    expect(bare.ok && bare.value).toMatchObject({ duplicate: true, receiptToken: 'rt-first' });
+    // not a duplicate: the flag is not about a rotation, so it does not replace the cache
+    await client.send(msg);
+    const later = await client.send(msg);
+    expect(later.ok && later.value.receiptToken).toBe('rt-first');
+  });
+
+  it('a busy retry keeps the old token; only the retry that succeeds with duplicate and reissued swaps it (agentmbx #420)', async () => {
+    const answers = [
+      reply({ id: 'm1', receipt_token: 'rt-first' }),
+      busy,
+      reply({
+        id: 'm1',
+        duplicate: true,
+        receipt_token_reissued: true,
+        receipt_token: 'rt-rotated',
+      }),
+    ];
+    const client = createAgentMbxClient(async () => answers.shift() ?? killed);
+    await client.send(msg);
+    const busyRetry = await client.send(msg);
+    expect(!busyRetry.ok && isMbxBusyWarning(busyRetry.warning)).toBe(true);
+    // the busy retry changed nothing; the next answer rotates
+    const rotated = await client.send(msg);
+    expect(rotated.ok && rotated.value).toMatchObject({
+      duplicate: true,
+      receiptToken: 'rt-rotated',
+    });
+  });
+
   it('a busy first send then a duplicate answer returns the duplicate flag and its token', async () => {
     let n = 0;
     const runner = vi.fn(async (_a: readonly string[]) => {
