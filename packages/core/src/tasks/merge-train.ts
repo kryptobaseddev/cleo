@@ -166,6 +166,11 @@ export interface MergeTrainDeps {
     taskIds: readonly string[],
     names: readonly string[],
   ): Promise<void>;
+  /**
+   * The agents that authored the PR's tasks (claim holders, commit trailers, assignee), as
+   * reviewer keys. A named reviewer among them is refused (T14806 review).
+   */
+  authorAgents?(root: string, prNumber: number, taskIds: readonly string[]): Promise<string[]>;
   reviewersWithMetVerdict?(
     root: string,
     prNumber: number,
@@ -280,6 +285,43 @@ const REVIEWER_HEADING = /^[\s\u00a0]*#{1,6}[\s\u00a0]*Reviewers?[\s\u00a0]*:?[\
 
 export { normalizeReviewerName };
 
+/** An HTML-escaped colon (`&#58;`, `&#x3a;`, `&colon;`) is read as a colon. */
+function decodeColon(text: string): string {
+  return text.replace(/&(?:#0*58|#x0*3a|colon);/gi, ':');
+}
+
+/** A line that starts like a reviewer line: `Reviewer` then a colon, `=`, `|` or a fullwidth colon. */
+const LOOKS_LIKE_REVIEWER =
+  /^[\s\u00a0>*#_\u2022`-]*(?:<!--[\s\u00a0]*)?(?:[-*+][\s\u00a0]*)?(?:\[[ xX]\][\s\u00a0]*)?(?:\*\*|__|`)?Reviewers?(?:\*\*|__)?[\s\u00a0]*[:=\uff1a|]/i;
+/** A table row with a cell that starts with `Reviewer`. */
+const TABLE_CELL_REVIEWER = /^[\s\u00a0]*\|(?:[^|\n]*\|)*[\s\u00a0]*(?:\*\*|__)?Reviewers?\b/i;
+
+/**
+ * Lines that look like a `Reviewer` line but name nobody the parser can read
+ * (`| Reviewer: x | y |`, `Reviewer = x`): the gate holds on them instead of
+ * treating the PR as having no reviewer (T14806 review).
+ *
+ * @param rawBody - The PR body.
+ * @returns The trimmed offending lines.
+ */
+export function unparseableReviewerLines(rawBody: string): string[] {
+  const lines = decodeColon(rawBody).split(/\r?\n/);
+  const bad: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? '';
+    if (!LOOKS_LIKE_REVIEWER.test(line) && !TABLE_CELL_REVIEWER.test(line)) continue;
+    if (parseNamedReviewers(line).length > 0) continue;
+    // `### Reviewer:` with the name on the next line is the heading form
+    if (
+      REVIEWER_HEADING.test(line) &&
+      parseNamedReviewers(lines.slice(i, i + 3).join('\n')).length > 0
+    )
+      continue;
+    bad.push(line.trim());
+  }
+  return bad;
+}
+
 /** The names in the text after "Reviewer:": markdown stripped, a trailing note and any list split off. */
 function reviewerNames(text: string): string[] {
   const names: string[] = [];
@@ -307,7 +349,8 @@ function reviewerNames(text: string): string[] {
  * @param body - The PR body.
  * @returns The distinct normalised names, in order.
  */
-export function parseNamedReviewers(body: string): string[] {
+export function parseNamedReviewers(rawBody: string): string[] {
+  const body = decodeColon(rawBody);
   const names: string[] = [];
   const add = (list: string[]): void => {
     for (const n of list) if (!names.includes(n)) names.push(n);
@@ -551,6 +594,11 @@ async function judgePr(
   // T14806: store a body-named reviewer the first time the train sees it,
   // before any early return, so editing the line out later cannot release it.
   const early = await namedForPr(root, pr, deps, execute);
+  const unparseable = unparseableReviewerLines(pr.body);
+  if (unparseable.length > 0)
+    return skip(
+      `unparseable reviewer line (${unparseable.map((l) => JSON.stringify(l.slice(0, 60))).join('; ')}): write "Reviewer: <agent>" on its own line`,
+    );
   if (pr.isDraft) return skip('draft');
   if (pr.baseRef !== ctx.branch)
     return skip(
@@ -607,6 +655,14 @@ async function judgePr(
   }
   const taskIds = directives.map((x) => x.taskId);
   const named = early;
+  if (named.length > 0 && deps.authorAgents) {
+    const authors = new Set((await deps.authorAgents(root, pr.number, taskIds)).map(reviewerKey));
+    const self = named.filter((n) => authors.has(reviewerKey(n)));
+    if (self.length > 0)
+      return skip(
+        `named reviewer ${self.join(', ')} is an author of this change; a different agent must review it (cleo review request --withdraw, then name another)`,
+      );
+  }
   if (reviewed && named.length > 0) {
     if (deps.reviewersWithMetVerdict === undefined)
       return skip(
@@ -960,6 +1016,13 @@ export async function defaultMergeTrainDeps(root: string): Promise<MergeTrainDep
       for (const taskId of taskIds)
         for (const reviewer of names)
           await recordReviewRequest(r, { taskId, prNumber, reviewer, source: 'pr-body' });
+    },
+    async authorAgents(r, prNumber, taskIds) {
+      const { authorKeysFor } = await import('./review-request.js');
+      const { defaultReviewDeps } = await import('./review-verdict.js');
+      const messages =
+        (await defaultReviewDeps.prCommitMessages(r, prNumber).catch(() => null)) ?? [];
+      return authorKeysFor(r, taskIds, messages);
     },
     async reviewersWithMetVerdict(r, prNumber, taskIds, headSha) {
       const { reviewVerdictsFor } = await import('./review-verdict.js');

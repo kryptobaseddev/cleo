@@ -1589,6 +1589,55 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     expect(calls.statuses.at(-1)?.state).toBe('success');
   });
 
+  it('never goes green when stored reviewers cannot be read, or the line cannot be parsed, or the reviewer is the author (T14806 review)', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(36, `Closes: ${id} AC1\nReviewer: axiom-dev`, []), mergedAt: '' };
+    const head = open.headRefOid ?? '';
+    const met = [
+      verdict(id, 36, 'AC1', head, 'met'),
+      {
+        ...verdict(id, 36, 'AC1', head, 'met'),
+        id: 'v-axiom',
+        reviewer: { sessionId: 's2', agentId: 'axiom-dev' },
+      },
+    ];
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const base = { ...deps, reviewVerdicts: async () => met };
+    // a failing read of the stored reviewers holds the PR even though the body names a met reviewer
+    await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...base,
+        reviewerState: async () => {
+          throw new Error('audit log locked');
+        },
+      },
+    );
+    expect(calls.statuses.at(-1)?.state).toBe('failure');
+    expect(calls.statuses.at(-1)?.description).toMatch(/could not be read.*audit log locked/);
+    // readable again: the named reviewer's met verdict releases it
+    await sweepMergedClosures(root, { force: true }, base);
+    expect(calls.statuses.at(-1)?.state).toBe('success');
+    // the named reviewer is an author: held even with their met verdict
+    await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...base, authorAgents: async () => ['axiomdev'] },
+    );
+    expect(calls.statuses.at(-1)?.state).toBe('failure');
+    expect(calls.statuses.at(-1)?.description).toMatch(/is an author of this change/);
+    // an unparseable Reviewer line holds
+    const odd = { ...open, body: `Closes: ${id} AC1\nReviewer = axiom-dev` };
+    const oddDeps = fakeDeps([], [], [odd]);
+    await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...oddDeps.deps, reviewVerdicts: async () => met },
+    );
+    expect(oddDeps.calls.statuses.at(-1)?.description).toMatch(/unparseable reviewer line/);
+  });
+
   it('re-posts a cached status that another store overwrote on GitHub (T14722)', async () => {
     const id = await seedTask(['only criterion']);
     const open = { ...pr(34, `Closes: ${id} AC1`, []), mergedAt: '' };

@@ -25,6 +25,7 @@ import {
   type TrainJob,
   type TrainPr,
   type TrainRun,
+  unparseableReviewerLines,
 } from '../merge-train.js';
 
 const sha = (c: string): string => c.repeat(40);
@@ -134,6 +135,8 @@ let metOnHead: Map<string, string[]>;
 let stored: Map<number, string[]>;
 /** Withdrawn reviewers per PR number. */
 let withdrawn: Map<number, string[]>;
+/** Reviewer keys of the task's authors (T14806 review). */
+let authors: string[];
 
 function deps(): MergeTrainDeps {
   return {
@@ -155,6 +158,9 @@ function deps(): MergeTrainDeps {
     },
     async storeReviewers(_r, pr, _tasks, names) {
       stored.set(pr, [...new Set([...(stored.get(pr) ?? []), ...names])]);
+    },
+    async authorAgents() {
+      return authors;
     },
     async reviewersWithMetVerdict(_r, _pr, _tasks, head) {
       return metOnHead.get(head) ?? [];
@@ -220,6 +226,7 @@ beforeEach(() => {
   metOnHead = new Map();
   stored = new Map();
   withdrawn = new Map();
+  authors = [];
 });
 
 describe('dry run (AC1)', () => {
@@ -759,6 +766,40 @@ describe('a named reviewer holds the merge (rule 10, T14806)', () => {
     pr(11, sha('c'), { body: 'Closes: T1 AC1\nReviewer: escapeplan-dev' });
     await decision(11, true);
     expect(stored.get(11)).toEqual(['escapeplan-dev']);
+  });
+
+  it('holds on a line that looks like a Reviewer line but does not parse (T14806 review)', async () => {
+    const bad = ['| Reviewer: axiom-dev | extra |', 'Reviewer = axiom-dev', 'Reviewer: '];
+    for (const line of bad) {
+      expect(unparseableReviewerLines(`Closes: T1 AC1\n${line}`), line).toEqual([line.trim()]);
+      pr(10, sha('b'), { body: `Closes: T1 AC1\n${line}` });
+      expect((await decision(10))?.reason, line).toContain('unparseable reviewer line');
+    }
+    // lines that parse, and prose that only mentions a reviewer, are not held
+    for (const line of [
+      'Reviewer: axiom-dev',
+      '| Reviewer | axiom-dev |',
+      '### Reviewer: axiom-dev',
+      'The reviewer will check this later',
+    ])
+      expect(unparseableReviewerLines(`Closes: T1 AC1\n${line}`), line).toEqual([]);
+  });
+
+  it('reads an HTML-escaped colon as a colon', () => {
+    expect(parseNamedReviewers('Reviewer&#58; axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('Reviewer&#x3a; axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('Reviewer&colon; axiom-dev')).toEqual(['axiom-dev']);
+    expect(unparseableReviewerLines('Reviewer&#58; axiom-dev')).toEqual([]);
+  });
+
+  it('refuses a named reviewer who is an author of the change (self-review)', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: Cleo Dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    authors = ['cleodev'];
+    metOnHead.set(sha('b'), ['cleo-dev']);
+    expect((await decision(10))?.reason).toContain('is an author of this change');
+    authors = ['someoneelse'];
+    expect((await decision(10))?.action).toBe('merge');
   });
 
   it('a --withdraw wins over the body line, which never re-adds the name', async () => {

@@ -223,6 +223,14 @@ export interface MergeCloseDeps {
    * `cleo review`). Unset: no verdicts, so nothing closes.
    */
   reviewVerdicts?(storeRoot: string, taskId: string, prNumber: number): Promise<ReviewVerdict[]>;
+  /** Stored and withdrawn reviewers (T14806); a throw holds the PR. Defaults to the store's audit log. */
+  reviewerState?(
+    storeRoot: string,
+    taskIds: readonly string[],
+    prNumber: number,
+  ): Promise<{ named: string[]; withdrawn: string[] }>;
+  /** The agents that authored the PR's tasks, as reviewer keys; a named reviewer among them is held (T14806 review). */
+  authorAgents?(storeRoot: string, prNumber: number, taskIds: readonly string[]): Promise<string[]>;
   /**
    * The workflow whose push run on a merge commit stands for a required check
    * (T14535): the `workflow` of the check's `release.prRequiredWorkflows`
@@ -1525,7 +1533,7 @@ export function ghEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
  * stored names plus body names not withdrawn, matched by agent id the same
  * way the merge train matches them.
  */
-async function namedReviewersWaiting(
+async function namedReviewerProblems(
   storeRoot: string,
   deps: MergeCloseDeps,
   prNumber: number,
@@ -1533,26 +1541,49 @@ async function namedReviewersWaiting(
   taskIds: readonly string[],
   headSha: string,
 ): Promise<string[]> {
-  const { parseNamedReviewers } = await import('./merge-train.js');
+  const { parseNamedReviewers, unparseableReviewerLines } = await import('./merge-train.js');
   const { resolveNamedReviewers, reviewerKey, reviewerStateFor } = await import(
     './review-request.js'
   );
-  const state = await reviewerStateFor(storeRoot, taskIds, prNumber).catch(() => ({
-    named: [] as string[],
-    withdrawn: [] as string[],
-  }));
-  const { named } = resolveNamedReviewers(parseNamedReviewers(body), state.named, state.withdrawn);
-  if (named.length === 0) return [];
-  const have = new Set<string>();
-  for (const taskId of taskIds) {
-    const verdicts = deps.reviewVerdicts
-      ? await deps.reviewVerdicts(storeRoot, taskId, prNumber)
-      : [];
-    for (const v of verdicts)
-      if (v.headSha === headSha && v.verdict === 'met' && v.shadow !== true && v.reviewer.agentId)
-        have.add(reviewerKey(v.reviewer.agentId));
+  // A line that looks like a Reviewer line but does not parse holds the PR (T14806 review).
+  const problems = unparseableReviewerLines(body).map(
+    (l) => `unparseable reviewer line ${JSON.stringify(l.slice(0, 50))}`,
+  );
+  if (taskIds.length === 0) return problems;
+  try {
+    // Never go green on a read error: a failed read holds the PR and the next sweep retries.
+    const state = await (deps.reviewerState ?? reviewerStateFor)(storeRoot, taskIds, prNumber);
+    const { named } = resolveNamedReviewers(
+      parseNamedReviewers(body),
+      state.named,
+      state.withdrawn,
+    );
+    if (named.length === 0) return problems;
+    const authors = new Set(
+      (deps.authorAgents ? await deps.authorAgents(storeRoot, prNumber, taskIds) : []).map(
+        reviewerKey,
+      ),
+    );
+    const have = new Set<string>();
+    for (const taskId of taskIds) {
+      const verdicts = deps.reviewVerdicts
+        ? await deps.reviewVerdicts(storeRoot, taskId, prNumber)
+        : [];
+      for (const v of verdicts)
+        if (v.headSha === headSha && v.verdict === 'met' && v.shadow !== true && v.reviewer.agentId)
+          have.add(reviewerKey(v.reviewer.agentId));
+    }
+    for (const who of named) {
+      if (authors.has(reviewerKey(who)))
+        problems.push(`named reviewer ${who} is an author of this change`);
+      else if (!have.has(reviewerKey(who))) problems.push(`waiting for named reviewer ${who}`);
+    }
+  } catch (err) {
+    problems.push(
+      `named reviewers could not be read (${err instanceof Error ? err.message : String(err)}); held, retried next sweep`,
+    );
   }
-  return named.filter((n) => !have.has(reviewerKey(n)));
+  return problems;
 }
 
 /**
@@ -1607,17 +1638,9 @@ async function checkOpenPrs(
     }
     // T14806 AC2: a PR that names a reviewer waits for that reviewer's met verdict on this head.
     const own = directives.map((d) => d.taskId).filter((id) => !unmapped.includes(id));
-    if (own.length > 0) {
-      for (const who of await namedReviewersWaiting(
-        storeRoot,
-        deps,
-        pr.number,
-        pr.body,
-        own,
-        pr.headRefOid,
-      ))
-        problems.push(`waiting for named reviewer ${who}`);
-    }
+    problems.push(
+      ...(await namedReviewerProblems(storeRoot, deps, pr.number, pr.body, own, pr.headRefOid)),
+    );
     const held = directives.length - unmapped.length;
     const note = unmapped.length > 0 ? unmappedReason(unmapped.join(', ')) : '';
     const mapped = unmapped.length > 0 ? { unmapped } : {};
@@ -2379,6 +2402,13 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   async reviewVerdicts(storeRoot, taskId, prNumber) {
     const { reviewVerdictsFor } = await import('./review-verdict.js');
     return reviewVerdictsFor(storeRoot, taskId, prNumber);
+  },
+  async authorAgents(storeRoot, prNumber, taskIds) {
+    const { authorKeysFor } = await import('./review-request.js');
+    const { defaultReviewDeps } = await import('./review-verdict.js');
+    const messages =
+      (await defaultReviewDeps.prCommitMessages(storeRoot, prNumber).catch(() => null)) ?? [];
+    return authorKeysFor(storeRoot, taskIds, messages);
   },
   async cleanupMerged(storeRoot, taskIds) {
     const { cleanupMergedWork } = await import('../worktree/merged-cleanup.js');

@@ -70,10 +70,23 @@ export async function recordReviewRequest(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ReviewRequestRow> {
   const reviewer = normalizeReviewerName(input.reviewer);
-  if (reviewer === '') throw new Error('The reviewer name is empty.');
+  if (reviewer === '')
+    // @sync-invariant none:input-shape an empty reviewer name is refused before anything is written
+    throw new Error('The reviewer name is empty.');
   const reason = input.reason?.trim();
   if (input.withdraw === true && !reason)
+    // @sync-invariant none:input-shape a withdrawal without a reason is refused before anything is written
     throw new Error('Withdrawing a named reviewer needs --reason (it is audited).');
+  // A PR body naming the author is judged (and held) by the gates; only a deliberate
+  // request refuses at once. All agents share one gh login, so compare agent names.
+  if (input.withdraw !== true && input.source !== 'pr-body') {
+    const authors = await authorKeysFor(projectRoot, [input.taskId]);
+    if (authors.includes(reviewerKey(reviewer)))
+      // @sync-invariant none:input-shape a self-review request is refused before anything is written
+      throw new Error(
+        `${reviewer} is an author of ${input.taskId} (a claim holder or its assignee); name a different agent to review it.`,
+      );
+  }
   const by = input.by ?? (env['CLEO_AGENT_ID'] || env['CLEO_SESSION_ID'] || 'unknown');
   const row: ReviewRequestRow = {
     id: randomUUID(),
@@ -96,6 +109,38 @@ export async function recordReviewRequest(
     details: row,
   });
   return row;
+}
+
+/**
+ * The agents that authored the tasks (T14806 review): claim holders and their
+ * hand-offs, the PR's `Cleo-Agent:` commit trailers (when given), and the task
+ * assignee. Matched by {@link reviewerKey}, because every agent shares one gh login.
+ *
+ * @param projectRoot - Project root.
+ * @param taskIds - The tasks the PR delivers.
+ * @param commitMessages - The PR's commit messages, when known.
+ * @returns The distinct keys of the author agents.
+ */
+export async function authorKeysFor(
+  projectRoot: string,
+  taskIds: readonly string[],
+  commitMessages: readonly string[] = [],
+): Promise<string[]> {
+  const { CLAIM_AUTHOR_ACTIONS, reviewAuthors } = await import('./review-verdict.js');
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  const keys = new Set<string>();
+  for (const taskId of taskIds) {
+    const task = await accessor.loadSingleTask(taskId);
+    if (task === null) continue;
+    const rows = await accessor.queryAuditLog({ taskIds: [taskId], actions: CLAIM_AUTHOR_ACTIONS });
+    for (const agent of reviewAuthors(task, rows, commitMessages).agentIds)
+      keys.add(reviewerKey(agent));
+    if (typeof task.assignee === 'string' && task.assignee !== '')
+      keys.add(reviewerKey(task.assignee));
+  }
+  keys.delete('');
+  return [...keys];
 }
 
 /**
