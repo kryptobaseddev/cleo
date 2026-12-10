@@ -132,6 +132,19 @@ export const verifyCommand = defineCommand({
       description:
         'Bypass the ADR-061 tool cache and re-run every tool: atom (same as CLEO_EVIDENCE_FRESH=1, which still works). Use only when a cached result is suspect, e.g. after adding an untracked file (T12964).',
     },
+    waive: {
+      type: 'string',
+      description:
+        'Record an approved closure waiver (T14812) for one blocker: pr-unverified (the PR cannot serve as evidence) or ac-mapping-needed (criteria no evidence can link, e.g. a cancelled task). Needs --approved-by and --reason (20+ characters). Scoped to this task; no gate is relaxed anywhere else. The task is then marked closed-by-waiver; finish with cleo complete (not for a cancelled task).',
+    },
+    'approved-by': {
+      type: 'string',
+      description: 'With --waive: who approved the waiver (required).',
+    },
+    reason: {
+      type: 'string',
+      description: 'With --waive: why the blocker cannot be cleared by evidence (required).',
+    },
     'shared-evidence': {
       type: 'boolean',
       description:
@@ -145,6 +158,73 @@ export const verifyCommand = defineCommand({
     }
 
     const isWrite = !!(args.gate || args.all || args.reset || args.criterion);
+
+    // T14812: `--waive` records an approved closure waiver and nothing else.
+    if (
+      typeof args.waive === 'string' ||
+      args['approved-by'] !== undefined ||
+      args.reason !== undefined
+    ) {
+      if (
+        typeof args.waive !== 'string' ||
+        isWrite ||
+        args.auto === true ||
+        args.run === true ||
+        args.evidence
+      ) {
+        cliError(
+          '--waive <gate> --approved-by <name> --reason "<text>" go together and cannot be combined with --gate/--all/--reset/--criterion/--evidence/--auto/--run',
+          ExitCode.VALIDATION_ERROR,
+          {
+            name: 'E_VALIDATION',
+            fix: `cleo verify ${String(args.taskId)} --waive pr-unverified --approved-by <name> --reason "<why>"`,
+          },
+          { operation: 'check.gate.waive' },
+        );
+        process.exitCode = ExitCode.VALIDATION_ERROR;
+        return;
+      }
+      const { recordClosureWaiver, describeClosureWaiver } = await import(
+        '@cleocode/core/tasks/closure-waiver.js'
+      );
+      const { getProjectRoot } = await import('@cleocode/core/paths.js');
+      try {
+        const { waiver, alreadyRecorded } = await recordClosureWaiver(
+          {
+            taskId: args.taskId,
+            gate: args.waive,
+            approvedBy: typeof args['approved-by'] === 'string' ? args['approved-by'] : '',
+            reason: typeof args.reason === 'string' ? args.reason : '',
+            ...(args.agent ? { recordedBy: args.agent as string } : {}),
+          },
+          getProjectRoot(),
+        );
+        cliOutput(
+          {
+            taskId: args.taskId,
+            closedByWaiver: true,
+            waiver,
+            alreadyRecorded,
+            summary: describeClosureWaiver(waiver),
+            next:
+              waiver.gate === 'pr-unverified'
+                ? `cleo complete ${String(args.taskId)}`
+                : `cleo complete ${String(args.taskId)} (a cancelled task needs nothing more)`,
+          },
+          { command: 'verify', operation: 'check.gate.waive' },
+        );
+      } catch (err) {
+        const e = err as { message?: string; code?: number; fix?: string; details?: unknown };
+        cliError(
+          e.message ?? String(err),
+          typeof e.code === 'number' ? e.code : ExitCode.VALIDATION_ERROR,
+          { name: 'E_VALIDATION', fix: e.fix, details: e.details as never },
+          { operation: 'check.gate.waive' },
+        );
+        process.exitCode = typeof e.code === 'number' ? e.code : ExitCode.VALIDATION_ERROR;
+      }
+      return;
+    }
 
     // T12964: `--fresh` is the flag form of CLEO_EVIDENCE_FRESH=1. Dispatch runs
     // in this process, so setting the variable reaches every runToolCached call;

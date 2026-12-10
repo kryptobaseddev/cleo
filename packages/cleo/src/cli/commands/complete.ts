@@ -70,6 +70,12 @@ export const completeCommandArgs = {
     type: 'string',
     description: 'Mandatory justification text for --waive-ac. Captured verbatim in the audit row.',
   },
+  // T14812 — who approved the AC waiver
+  'approved-by': {
+    type: 'string',
+    description:
+      'Who approved the --waive-ac waiver; recorded in .cleo/audit/ac-waiver.jsonl next to the reason.',
+  },
   // T10538 — cancelled-child waiver gate (PM-Core V2 agent-trust)
   'waive-cancelled-children': {
     type: 'string',
@@ -119,6 +125,8 @@ export function completeDispatchParams(args: {
     // T10509 — AC-coverage gate waiver path
     waiveAc: str('waive-ac'),
     waiveReason: str('waive-reason'),
+    // T14812 — who approved the AC waiver
+    waiveApprovedBy: str('approved-by'),
     // T10538 — cancelled-child waiver (PM-Core V2 agent-trust)
     cancelledChildWaiverReason: str('waive-cancelled-children'),
     // T11954 (DHQ-071) — depends-edge waiver for stale/over-specified deps

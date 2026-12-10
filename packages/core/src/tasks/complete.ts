@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   AcceptanceGate,
+  ClosureWaiver,
   DisposeWorktreeResult,
   KnowledgeCoverage,
   Task,
@@ -56,6 +57,8 @@ import {
 } from './ac-coverage-gate.js';
 import { type AcCoverageAccessor, completionCoverageAccessor } from './ac-table.js';
 import { assertCancelledChildrenWaived } from './cancelled-child-waiver.js';
+import { closureWaiversOf } from './closure-waiver.js';
+import type { MergedCiOutcome } from './complete-ci.js';
 import { buildRollupEvidence, isCoordinationParent } from './coordination-parent.js';
 import { createAcceptanceEnforcement } from './enforcement.js';
 import { epicStageBlockers, stageGateModeFrom, stageGateRemedy } from './epic-enforcement.js';
@@ -125,6 +128,8 @@ export interface CompleteTaskOptions {
    * @task T10509
    */
   waiveReason?: string;
+  /** Who approved the {@link waiveAc} waiver (T14812); recorded in the audit row. */
+  waiveApprovedBy?: string;
   /**
    * Reason for waiving the `E_CANCELLED_CHILD_NO_WAIVER` gate (PM-Core V2
    * design-point 4). When a parent has `cancelled` children, completion is
@@ -338,6 +343,7 @@ async function enforceAcCoverageGate(
   options: CompleteTaskOptions,
   projectRoot: string,
   accessor: AcCoverageAccessor,
+  closureWaiver?: ClosureWaiver,
 ): Promise<void> {
   // 1. Validate `--waive-ac` arrives with a reason. Operators that pass
   //    `--waive-ac` alone get a hard rejection — the reason is the
@@ -396,6 +402,27 @@ async function enforceAcCoverageGate(
     return;
   }
 
+  // 3b. T14812: an approved ac-mapping-needed closure waiver stands in for the
+  //     per-criterion evidence on this task only. It is audited next to the
+  //     --waive-ac rows, and the task is marked closed-by-waiver.
+  if (closureWaiver) {
+    await appendAcWaiverAudit(
+      {
+        timestamp: new Date().toISOString(),
+        taskId: options.taskId,
+        waivedAcs: coverage.unsatisfied.map((u) => u.acId),
+        waivedAliases: coverage.unsatisfied.map((u) => u.alias),
+        reason: closureWaiver.reason,
+        actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        unresolvedTokens: [],
+        approvedBy: closureWaiver.approvedBy,
+        closureWaiverId: closureWaiver.id,
+      },
+      projectRoot,
+    );
+    return;
+  }
+
   // 4. Waiver path — resolve the tokens against the task's AC rows,
   //    subtract the waived set from the unsatisfied list, AND require
   //    the residual to be empty. Partial waivers that leave any AC
@@ -421,6 +448,7 @@ async function enforceAcCoverageGate(
         reason: (options.waiveReason ?? '').trim(),
         actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
         unresolvedTokens,
+        ...(options.waiveApprovedBy?.trim() ? { approvedBy: options.waiveApprovedBy.trim() } : {}),
       },
       projectRoot,
     );
@@ -650,20 +678,24 @@ export async function completeTask(
     const { satisfyGatesFromMergedCi } = await import('./complete-ci.js');
     // T13637: with `cleo done --pr <n>`, derive the change set through that PR
     // as the plan did, so plan and completion judge the same carrier.
+    // T14812: a pr-unverified closure waiver replaces the PR evidence for this task.
+    const prWaiver = closureWaiversOf(task).find((w) => w.gate === 'pr-unverified');
     const derived =
-      options.prNumber === undefined
+      options.prNumber === undefined || prWaiver
         ? undefined
         : await (await import('./change-set.js')).deriveTaskChangeSet({
             task,
             storeRoot: completionRoot,
             prNumber: options.prNumber,
           });
-    const mergedCi = await satisfyGatesFromMergedCi(
-      task,
-      completionRoot,
-      requiredGates,
-      derived ? { merge: { derived } } : {},
-    );
+    const mergedCi: MergedCiOutcome = prWaiver
+      ? { kind: 'skipped', testsPassedReason: null, qaPassedReason: null }
+      : await satisfyGatesFromMergedCi(
+          task,
+          completionRoot,
+          requiredGates,
+          derived ? { merge: { derived } } : {},
+        );
     if (mergedCi.kind === 'skipped') testsPassedStandIn = mergedCi.testsPassedStandIn;
     if (mergedCi.kind === 'wait-for-ci' || mergedCi.kind === 'ci-red') {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
@@ -698,7 +730,7 @@ export async function completeTask(
 
     const missingRequiredGates = findMissingRequiredGates(verification.gates, requiredGates);
 
-    if (missingRequiredGates.length > 0 || verification.passed !== true) {
+    if (!prWaiver && (missingRequiredGates.length > 0 || verification.passed !== true)) {
       const exitCode =
         enforcement.lifecycleMode === 'strict'
           ? ExitCode.LIFECYCLE_GATE_FAILED
@@ -1059,6 +1091,7 @@ export async function completeTask(
           options,
           completionRoot,
           completionCoverageAccessor(task, tx, (id) => acc.loadSingleTask(id), currentCriteria),
+          closureWaiversOf(task).find((w) => w.gate === 'ac-mapping-needed'),
         );
 
         // Auto-advance pipelineStage: IVTR execution stages → release (T719)
@@ -1111,6 +1144,15 @@ export async function completeTask(
         if (options.changeset) {
           if (!task.notes) task.notes = [];
           task.notes.push(`Changeset: ${options.changeset}`);
+        }
+
+        // T14812: a task closed over a waiver says so on its record.
+        const closedWaivers = closureWaiversOf(task);
+        if (closedWaivers.length > 0) {
+          if (!task.notes) task.notes = [];
+          task.notes.push(
+            `Closed by waiver (not by evidence): ${closedWaivers.map((w) => `${w.id} ${w.gate}, approved by ${w.approvedBy}`).join('; ')}`,
+          );
         }
 
         // Check if parent epic should auto-complete
@@ -1701,6 +1743,11 @@ export interface TaskCompleteEngineOptions {
    */
   waiveReason?: string;
   /**
+   * Who approved the {@link waiveAc} waiver (T14812); recorded in the audit row.
+   * @see CompleteTaskOptions.waiveApprovedBy
+   */
+  waiveApprovedBy?: string;
+  /**
    * Reason for waiving the `E_CANCELLED_CHILD_NO_WAIVER` gate.
    * @see CompleteTaskOptions.cancelledChildWaiverReason
    * @saga T10538 (PM-Core V2 agent-trust)
@@ -1765,6 +1812,7 @@ export async function taskComplete(
         acknowledgeRisk: opts.acknowledgeRisk,
         waiveAc: opts.waiveAc,
         waiveReason: opts.waiveReason,
+        waiveApprovedBy: opts.waiveApprovedBy,
         cancelledChildWaiverReason: opts.cancelledChildWaiverReason,
         waiveDependsReason: opts.waiveDependsReason,
         expectedUpdatedAt: opts.expectedUpdatedAt,

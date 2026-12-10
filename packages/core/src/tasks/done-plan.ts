@@ -67,6 +67,7 @@ import {
 } from './affected-packages.js';
 import { type TaskMergeInfo, taskChangeMergeState } from './affected-scope.js';
 import { type ChangeSetDeps, deriveTaskChangeSet, dirtyTreeBlocker } from './change-set.js';
+import { blockerCodesClearedBy, closureWaiversOf, waivedGatesOf } from './closure-waiver.js';
 import {
   checkGateEvidenceMinimumDetailed,
   type classifyEvidenceTask,
@@ -1666,7 +1667,11 @@ export async function deriveTaskEvidence(
         const ev = withSatisfies(taskId, 'implemented', extra.implementedEvidence, acMapping);
         return ev === null ? [] : [ev];
       });
-  const blockers = orderBlockers([
+  // T14812: an approved closure waiver clears exactly its own blocker; every
+  // other blocker still stands and nothing else is relaxed.
+  const waivers = closureWaiversOf(task);
+  const waivedGates = waivedGatesOf(task);
+  const planBlockers = orderBlockers([
     ...derivedBlockers,
     ...(task.status === 'done'
       ? []
@@ -1690,6 +1695,8 @@ export async function deriveTaskEvidence(
             (opts.reviewedLinkage === true ? reviewedPreviewEvidence : defaultPreviewEvidence),
         })),
   ]);
+  const cleared = blockerCodesClearedBy(waivedGates);
+  const blockers = planBlockers.filter((b) => !cleared.has(b.code));
   const commands = additionalImplemented.map(
     (ev) => `${cd}cleo verify ${taskId} --gate implemented --evidence ${shellQuote(ev)}`,
   );
@@ -1703,6 +1710,9 @@ export async function deriveTaskEvidence(
   );
   if (task.status === 'done') {
     changeSet.warnings.push(`${taskId} is already done; nothing is left to record.`);
+  } else if (waivedGates.has('pr-unverified') && task.status !== 'cancelled') {
+    // T14812: no PR evidence can be recorded; the waiver stands in and complete judges the rest.
+    commands.push(`${cd}cleo complete ${taskId}`);
   } else if (changeSet.implementedEvidence !== null || passed('implemented')) {
     // T13648: `cleo complete` has no --pr, so a plan judged through an
     // explicit PR finishes with `cleo done --pr`, which keeps that carrier.
@@ -1716,7 +1726,10 @@ export async function deriveTaskEvidence(
     blockers[0]?.next ??
     (commands[0] ? step(commands[0], 'Every gate is derivable; record them in order.') : null);
   const ready = blockers.length === 0 && commands.length > 0;
-  const readyReason = notReadyReason(taskId, task.status, ready, blockers);
+  const readyReason =
+    task.status === 'cancelled' && waivers.length > 0 && blockers.length === 0
+      ? `${taskId} is cancelled and closed by waiver ${waivers.map((w) => w.id).join(', ')}: nothing is left to record or complete.`
+      : notReadyReason(taskId, task.status, ready, blockers);
   // T14125: evidence never counts an untracked file; name the ones left out.
   const untrackedSetAside =
     task.status === 'done' ? [] : (scopedChangedPaths(root)?.untrackedSetAside ?? []);
@@ -1739,6 +1752,7 @@ export async function deriveTaskEvidence(
     acMapping,
     needsSatisfies: acMapping.filter((m) => !m.mapped).map((m) => m.alias),
     blockers,
+    ...(waivers.length > 0 ? { waivers } : {}),
     commands,
     ready,
     ...(readyReason !== null ? { readyReason } : {}),

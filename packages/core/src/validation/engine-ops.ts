@@ -398,6 +398,8 @@ export interface GateVerifyResult {
   verificationStatus: 'passed' | 'pending';
   passed: boolean;
   round: number;
+  /** Approved closure waivers on the task (T14812); absent when it has none. */
+  closedByWaiver?: NonNullable<TaskVerification['closedByWaiver']>;
   requiredGates: VerificationGate[];
   missingGates: VerificationGate[];
   action?: 'view' | 'set_gate' | 'set_all' | 'reset' | 'preview';
@@ -641,6 +643,9 @@ export async function validateGateVerify(
         requiredGates: configGates,
         missingGates: missing,
         action: 'view',
+        ...(verification.closedByWaiver?.length
+          ? { closedByWaiver: verification.closedByWaiver }
+          : {}),
         ...gateNotesField(verification),
       });
     }

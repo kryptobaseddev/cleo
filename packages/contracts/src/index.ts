@@ -2740,6 +2740,8 @@ export type {
 export type {
   AcceptanceItem,
   CancelledTask,
+  ClosureWaiver,
+  ClosureWaiverGate,
   CompletedTask,
   CriterionEvidenceLink,
   EpicLifecycle,
@@ -2779,7 +2781,12 @@ export type {
   VerificationFailure,
   VerificationGate,
 } from './task.js';
-export { isTestFixtureOrigin, TASK_ORIGIN_CANONICAL } from './task.js';
+export {
+  CLOSURE_WAIVER_GATES,
+  CLOSURE_WAIVER_MIN_REASON,
+  isTestFixtureOrigin,
+  TASK_ORIGIN_CANONICAL,
+} from './task.js';
 // === Task Evidence Types (T801) ===
 export type {
   CommandOutputEvidence,

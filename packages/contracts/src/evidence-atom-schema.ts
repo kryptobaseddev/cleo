@@ -69,6 +69,7 @@ export const EVIDENCE_ATOM_KINDS = [
   'loc-drop',
   'callsite-coverage',
   'satisfies',
+  'waiver',
 ] as const satisfies ReadonlyArray<EvidenceAtom['kind']>;
 
 /** Parser-level prefixes — {@link EVIDENCE_ATOM_KINDS} + `state` modifier. */
@@ -455,6 +456,21 @@ export const satisfiesAtomSchema = z.object({
     .optional(),
 });
 
+/**
+ * `waiver:<id>` atom (T14812): an approved closure waiver recorded by
+ * `cleo verify <id> --waive <gate> --approved-by <name> --reason "<text>"`.
+ * It is listed on the closed task and counts toward NO gate: no entry of
+ * {@link GATE_EVIDENCE_REQUIREMENTS} names it, so it can never stand in for
+ * `implemented` or any other gate.
+ *
+ * @task T14812
+ */
+export const waiverAtomSchema = z.object({
+  kind: z.literal('waiver'),
+  /** Waiver id, `W-` then 8-64 lowercase letters, digits or dashes. */
+  id: z.string().regex(/^W-[a-z0-9-]{8,64}$/, 'waiver atom id must look like W-<id>'),
+});
+
 // ---------------------------------------------------------------------------
 // Discriminated union
 // ---------------------------------------------------------------------------
@@ -503,6 +519,7 @@ export const EvidenceAtomSchema = z.discriminatedUnion('kind', [
   locDropAtomSchema,
   callsiteCoverageAtomSchema,
   satisfiesAtomSchema,
+  waiverAtomSchema,
 ]);
 
 /**
@@ -701,6 +718,7 @@ export function formatGateRequirement(
  * @task T9949
  */
 const ATOM_EXAMPLES: Readonly<Record<EvidenceAtomKind, string>> = Object.freeze({
+  waiver: 'waiver:W-0123456789ab',
   commit: 'commit:<sha>',
   files: 'files:path/a.ts,path/b.ts',
   'test-run': 'test-run:/tmp/vitest-out.json',
@@ -1122,6 +1140,10 @@ export function parseEvidenceString(raw: string): EvidenceAtom[] {
           );
         }
         atoms.push({ kind: 'callsite-coverage', symbolName, relativeSourcePath });
+        break;
+      }
+      case 'waiver': {
+        atoms.push(waiverAtomSchema.parse({ kind: 'waiver', id: payload }));
         break;
       }
       case 'satisfies': {
