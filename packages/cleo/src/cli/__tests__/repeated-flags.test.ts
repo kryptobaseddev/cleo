@@ -23,6 +23,23 @@ describe('repeated flags (T14809)', () => {
     expect(flagValues(['T'], 'acceptance')).toEqual([]);
   });
 
+  it('keeps a value that starts with -- unless it is a bare flag name (T14813)', () => {
+    expect(flagValues(['T', '--acceptance', '--files only named'], 'acceptance')).toEqual([
+      '--files only named',
+    ]);
+    expect(flagValues(['T', '--acceptance', '--files', 'x'], 'acceptance')).toEqual([]);
+    expect(flagValues(['T', '--acceptance', '--files=x'], 'acceptance')).toEqual([]);
+    expect(flagValues(['T', '--acceptance=--files only'], 'acceptance')).toEqual(['--files only']);
+  });
+
+  it('keeps a repeated identical --acceptance value once, in order (T14813)', () => {
+    expect(mergedAcceptance('a', ['T', '--acceptance', 'a', '--acceptance', 'a'])).toBe('a');
+    expect(
+      mergedAcceptance('b', ['T', '--acceptance', 'a', '--acceptance', 'b', '--acceptance', 'a']),
+    ).toBe('a|b');
+    expect(mergedAcceptance('', ['T', '--acceptance', '--x y'])).toBe('--x y');
+  });
+
   it('merges repeated --acceptance values with a pipe, and leaves one value or no argv alone', () => {
     expect(mergedAcceptance('b', ['T', '--acceptance', 'a|x', '--acceptance', 'b'])).toBe('a|x|b');
     expect(mergedAcceptance('a|b', ['T', '--acceptance', 'a|b'])).toBe('a|b');

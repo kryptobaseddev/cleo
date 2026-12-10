@@ -530,10 +530,11 @@ export const updateCommand = defineCommand({
     if (args.note !== undefined) params['notes'] = params['notes'] ?? args.note;
     // T9839/gh-409: route through bracket+quote-aware parser to preserve
     // criteria containing `ENUM (a|b|c)` or quoted unions like `'a'|'b'`.
-    if (args.acceptance)
-      params['acceptance'] = parseAcceptanceCriteria(
-        mergedAcceptance(args.acceptance as string, rawArgs) as string,
-      );
+    // T14813: the merged text, so a criterion that starts with "--" (which the parser reads as a
+    // flag) is kept too.
+    const acceptanceText = mergedAcceptance(args.acceptance as string | undefined, rawArgs);
+    if (typeof acceptanceText === 'string' && acceptanceText.length > 0)
+      params['acceptance'] = parseAcceptanceCriteria(acceptanceText);
     if (args.files) params['files'] = (args.files as string).split(',').map((s) => s.trim());
     if (args['add-files'])
       params['addFiles'] = (args['add-files'] as string).split(',').map((s) => s.trim());

@@ -10,6 +10,9 @@
  * @task T14809
  */
 
+/** An argv word that is the next flag, not a value: --name or --name=value. */
+const BARE_FLAG = /^--[A-Za-z][A-Za-z0-9-]*(=|$)/;
+
 /**
  * Every value given to a string flag, in order: the `--name value` and
  * `--name=value` forms, stopping at `--`.
@@ -25,7 +28,9 @@ export function flagValues(rawArgs: readonly string[], name: string): string[] {
     if (arg === '--') break;
     if (arg === '--' + name) {
       const next = rawArgs[i + 1];
-      if (next !== undefined && !next.startsWith('--')) {
+      // A bare flag name (--files, --files=x) is the next flag; anything else, including a
+      // criterion that starts with "--" such as "--files only", is this flag's value.
+      if (next !== undefined && !BARE_FLAG.test(next)) {
         values.push(next);
         i++;
       }
@@ -42,14 +47,16 @@ export function flagValues(rawArgs: readonly string[], name: string): string[] {
  *
  * @param parsed - The parser's single value (the last one given), or undefined.
  * @param rawArgs - The command's raw argv.
- * @returns The joined criteria, or the parsed value when argv has no flag text.
+ * @returns The joined criteria (a repeated identical value once), or the parsed value when argv has no flag text.
  */
 export function mergedAcceptance(
   parsed: string | undefined,
   rawArgs: readonly string[],
 ): string | undefined {
   const all = flagValues(rawArgs, 'acceptance');
-  return all.length > 1 ? all.join('|') : parsed;
+  if (all.length === 0) return parsed;
+  // The same criterion given twice is kept once, in the order first given.
+  return [...new Set(all)].join('|');
 }
 
 /**
