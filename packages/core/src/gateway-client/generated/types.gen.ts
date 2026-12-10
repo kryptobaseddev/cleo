@@ -16058,6 +16058,47 @@ export type MutateWorktreePublishResponses = {
 
 export type MutateWorktreePublishResponse = MutateWorktreePublishResponses[keyof MutateWorktreePublishResponses];
 
+export type MutateWorktreeSweepMergedData = {
+    body?: {
+        /**
+         * List what would be rescued and removed without touching anything
+         */
+        dryRun?: boolean;
+        /**
+         * Lane name for rescue branches (default: project folder name)
+         */
+        lane?: string;
+        /**
+         * Also delete merged task branches on origin (default true)
+         */
+        remote?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/worktree/sweepMerged';
+};
+
+export type MutateWorktreeSweepMergedResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateWorktreeSweepMergedResponse = MutateWorktreeSweepMergedResponses[keyof MutateWorktreeSweepMergedResponses];
+
 export type MutateWorktreeAdoptData = {
     body: {
         /**
