@@ -51,6 +51,7 @@ import type { WorktreeInfo } from '@cleocode/contracts';
 import { getProjectRoot, listWorktrees } from '@cleocode/core/internal';
 import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { negatedFlag } from '../lib/negated-flag.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
 /** Recognised `--status` filter values. */
@@ -533,7 +534,7 @@ const publishCommand = defineCommand({
         ...(typeof args.path === 'string' && args.path.length > 0 ? { path: args.path } : {}),
         ...(typeof args.base === 'string' && args.base.length > 0 ? { base: args.base } : {}),
         ...(typeof args.title === 'string' && args.title.length > 0 ? { title: args.title } : {}),
-        noPr: args['no-pr'] === true,
+        noPr: negatedFlag(args, 'pr'),
         dryRun: args['dry-run'] === true,
       },
       { command: 'worktree-publish', operation: 'worktree.publish' },

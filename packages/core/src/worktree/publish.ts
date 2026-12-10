@@ -236,6 +236,7 @@ export async function publishTaskBranch(
   const head = deps.git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'], quiet, timeoutMs);
   const branch = head.stdout.trim();
   if (head.code !== 0 || branch.length === 0)
+    // @sync-invariant none:local-only git push / gh PR step, no task-store write
     throw new PublishError(
       'E_PUBLISH_REFUSED',
       cwd + ' is not inside a git worktree with a branch checked out.',
@@ -243,6 +244,7 @@ export async function publishTaskBranch(
     );
   const match = TASK_BRANCH.exec(branch);
   if (PROTECTED_BRANCHES.has(branch) || !match)
+    // @sync-invariant none:local-only git push / gh PR step, no task-store write
     throw new PublishError(
       'E_PUBLISH_REFUSED',
       'publish pushes only a task branch (task/T####...); ' + branch + ' is not one.',
@@ -250,6 +252,7 @@ export async function publishTaskBranch(
     );
   const taskId = (opts.taskId ?? match[1] ?? '').toUpperCase();
   if (match[1] && match[1].toUpperCase() !== taskId)
+    // @sync-invariant none:local-only git push / gh PR step, no task-store write
     throw new PublishError(
       'E_PUBLISH_REFUSED',
       'branch ' + branch + ' belongs to ' + match[1].toUpperCase() + ', not ' + taskId + '.',
@@ -302,6 +305,7 @@ export async function publishTaskBranch(
           push.code === null
             ? 'timed out after ' + Math.round(timeoutMs / 1000) + 's'
             : lines(push.stderr).slice(-2).join(' ');
+        // @sync-invariant none:local-only git push / gh PR step, no task-store write
         throw new PublishError(
           'E_PUBLISH_PUSH_FAILED',
           'push of ' +
@@ -407,6 +411,7 @@ export async function publishTaskBranch(
     if (!TRANSIENT.test(lastError) && created.code !== null) break;
     if (attempt < PUBLISH_PR_CREATE_ATTEMPTS) await deps.sleep(attempt * 5_000);
   }
+  // @sync-invariant none:local-only git push / gh PR step, no task-store write
   throw new PublishError(
     'E_PUBLISH_PR_FAILED',
     'branch ' +
