@@ -2811,6 +2811,7 @@ export { forceUnlockWorktree } from './worktree/force-unlock.js';
 export { worktreeProcessUse } from './worktree/in-use-probe.js';
 // Worktree listing — structured enumeration with status classification (T9546 / T9515)
 export { listWorktrees } from './worktree/list.js';
+export { cleanupMergedWork } from './worktree/merged-cleanup.js';
 // Preserve stray worker reports as task attachments (T14694)
 export { preserveWorkerReports } from './worktree/preserve-reports.js';
 export { pruneOrphanedWorktreesByStatus } from './worktree/prune.js';

@@ -215,6 +215,11 @@ export interface MergeCloseDeps {
    */
   canCleanup?(): boolean;
   /**
+   * End the worker sessions bound to tasks a merged PR closed (T14803); returns
+   * the ended session ids. Idempotent: an ended session is skipped.
+   */
+  endTaskSessions?(storeRoot: string, taskIds: string[]): Promise<string[]>;
+  /**
    * Reconcile the newest published release's provenance (T14102).
    */
   reconcile?(storeRoot: string): Promise<MergeSweepReconcile>;
@@ -1288,6 +1293,15 @@ async function applyMergedPrs(
     // T14142: clean up after the tasks this PR completed, only when opted in. A
     // `Refs:` (bound) task is still in progress: its worktree and branch stay.
     const closed = entry.outcomes.filter((o) => o.action === 'closed');
+    // T14803: the merged task's worker session ends with its PR.
+    if (!dryRun && deps.endTaskSessions && closed.length > 0) {
+      await deps
+        .endTaskSessions(
+          storeRoot,
+          closed.map((o) => o.taskId),
+        )
+        .catch(() => []);
+    }
     if (!dryRun && deps.cleanupMerged && deps.canCleanup?.() === true && closed.length > 0) {
       const cleaned = await deps
         .cleanupMerged(
@@ -2210,12 +2224,32 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   },
   async cleanupMerged(storeRoot, taskIds) {
     const { cleanupMergedWork } = await import('../worktree/merged-cleanup.js');
-    return cleanupMergedWork({ projectRoot: storeRoot, taskIds, dryRun: false });
+    // T14803: rescue unsaved work to rescue/<lane>/<task> before removal.
+    return cleanupMergedWork({ projectRoot: storeRoot, taskIds, dryRun: false, rescue: true });
   },
   canCleanup() {
-    // Off until it has proven itself on a few releases; opt in with
-    // CLEO_MERGE_SWEEP_CLEANUP=1, and never inside a CI job.
-    return process.env['CLEO_MERGE_SWEEP_CLEANUP'] === '1' && process.env['CI'] !== 'true';
+    // T14803 (charter 4b, 2026-12-10): on by default now that unsaved work is
+    // rescued first; opt out with CLEO_MERGE_SWEEP_CLEANUP=0. Never in CI.
+    return process.env['CLEO_MERGE_SWEEP_CLEANUP'] !== '0' && process.env['CI'] !== 'true';
+  },
+  async endTaskSessions(storeRoot, taskIds) {
+    const sessions = await import('../sessions/index.js');
+    const wanted = new Set(taskIds);
+    const active = await sessions.listSessions(storeRoot, { status: 'active' }).catch(() => []);
+    const ended: string[] = [];
+    for (const session of active) {
+      const taskId = session.taskWork?.taskId;
+      if (!taskId || !wanted.has(taskId)) continue;
+      const done = await sessions
+        .endSession(storeRoot, {
+          sessionId: session.id,
+          note: 'task ' + taskId + ' merged (T14803)',
+        })
+        .then(() => true)
+        .catch(() => false);
+      if (done) ended.push(session.id);
+    }
+    return ended;
   },
   async attribute(storeRoot, root, pr, taskId, required, dryRun) {
     const { attributeMergedPr } = await import('../release/merge-attribution.js');

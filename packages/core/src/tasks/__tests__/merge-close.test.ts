@@ -1328,6 +1328,28 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
     expect(called).toBe(false);
     expect(result.hooks?.cleanup).toBeUndefined();
   });
+
+  it('ends the worker session of each task a merged PR closed, never for a Refs: PR (T14803)', async () => {
+    const endedFor: string[][] = [];
+    const closedId = await seedTask(['only criterion']);
+    const boundId = await seedTask(['first', 'second']);
+    const { deps } = fakeDeps([
+      pr(24, 'Closes: ' + closedId + ' AC1'),
+      pr(25, 'Refs: ' + boundId + ' AC1'),
+    ]);
+    await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        endTaskSessions: async (_root, taskIds) => {
+          endedFor.push(taskIds);
+          return taskIds.map((t) => 'ses-' + t);
+        },
+      },
+    );
+    expect(endedFor).toEqual([[closedId]]);
+  });
 });
 
 describe('a sweep never skips merged PRs past one page (T14101, council review)', () => {

@@ -278,6 +278,54 @@ describe('cleanupMergedWork', () => {
     expect(existsSync(path)).toBe(true);
   });
 
+  it("with rescue, pushes a merged worktree's uncommitted work to rescue/<lane>/<task>, then removes it and its branch (T14803)", async () => {
+    const path = taskWorktree('T6');
+    mergeTask('T6');
+    writeFileSync(join(path, 'unsaved.txt'), 'work in progress');
+    const r = await cleanupMergedWork(
+      { projectRoot: project, taskIds: ['T6'], dryRun: false, rescue: true },
+      noOpenPrs,
+    );
+    expect(r.rescued).toEqual([{ taskId: 'T6', worktreePath: path, branch: 'rescue/project/T6' }]);
+    expect(r.worktrees[0]).toMatchObject({ taskId: 'T6', removed: true });
+    expect(existsSync(path)).toBe(false);
+    expect(git(project, 'branch', '--list', 'task/T6-x')).toBe('');
+    // The unsaved file survives on origin.
+    git(project, 'fetch', '-q', 'origin', 'rescue/project/T6');
+    expect(git(project, 'show', 'FETCH_HEAD:unsaved.txt')).toBe('work in progress');
+  });
+
+  it('with rescue, a dry run lists the rescue and touches nothing (T14803)', async () => {
+    const path = taskWorktree('T7');
+    mergeTask('T7');
+    writeFileSync(join(path, 'unsaved.txt'), 'x');
+    const r = await cleanupMergedWork(
+      { projectRoot: project, taskIds: ['T7'], rescue: true },
+      noOpenPrs,
+    );
+    expect(r.worktrees[0]).toMatchObject({
+      removed: false,
+      reason: 'would rescue to rescue/project/T7 first',
+    });
+    expect(existsSync(join(path, 'unsaved.txt'))).toBe(true);
+    expect(git(project, 'ls-remote', '--heads', 'origin', 'rescue/project/T7')).toBe('');
+  });
+
+  it('with rescue, removes a squash-merged worktree whose commits are all on origin (T14803)', async () => {
+    const path = taskWorktree('T8');
+    git(project, 'push', '-q', 'origin', 'task/T8-x');
+    const r = await cleanupMergedWork(
+      { projectRoot: project, taskIds: ['T8'], dryRun: false, rescue: true },
+      noOpenPrs,
+    );
+    expect(r.rescued).toBeUndefined();
+    expect(r.worktrees[0]).toMatchObject({ taskId: 'T8', removed: true });
+    expect(existsSync(path)).toBe(false);
+    expect(git(project, 'branch', '--list', 'task/T8-x')).toBe('');
+    // Not merged into main, so the branch on origin stays as the copy.
+    expect(git(project, 'ls-remote', '--heads', 'origin', 'task/T8-x')).not.toBe('');
+  });
+
   it('keeps a dirty, a git-locked, a lock-held and an unmerged worktree', async () => {
     for (const id of ['T2', 'T3', 'T4']) {
       taskWorktree(id);

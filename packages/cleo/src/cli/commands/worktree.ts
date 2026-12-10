@@ -30,6 +30,9 @@
  *
  *   cleo worktree publish [taskId] [--path <dir>] [--base <branch>] [--no-pr] [--dry-run]
  *       Push the task branch and open its draft PR (T14775).
+ *
+ *   cleo worktree sweep-merged [--dry-run] [--lane <name>] [--no-remote]
+ *       Daily: rescue unsaved work, remove merged worktrees and branches (T14803).
  *     — store each worktree's `temp/cleo-worker-report.txt` on its task
  *       (T14694); never deletes.
  *
@@ -542,6 +545,57 @@ const publishCommand = defineCommand({
   },
 });
 
+/**
+ * `cleo worktree sweep-merged` — the daily sweep (T14803): for every worktree
+ * whose task merged, rescue unsaved work to `rescue/<lane>/<task>`, then
+ * remove the worktree and delete the merged local branch. A failed rescue
+ * push keeps the worktree.
+ *
+ * @example
+ * ```sh
+ * cleo worktree sweep-merged --dry-run
+ * cleo worktree sweep-merged
+ * ```
+ *
+ * @task T14803
+ */
+const sweepMergedCommand = defineCommand({
+  meta: {
+    name: 'sweep-merged',
+    description:
+      'Rescue unsaved work to rescue/<lane>/<task>, then remove worktrees and local branches whose task merged. Run daily.',
+  },
+  args: {
+    'dry-run': {
+      type: 'boolean',
+      description: 'List what would be rescued and removed.',
+      default: false,
+    },
+    lane: {
+      type: 'string',
+      description: 'Lane name for rescue branches (default: project folder name).',
+    },
+    remote: {
+      type: 'boolean',
+      description: 'Also delete merged task branches on origin (--no-remote to skip).',
+      default: true,
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'worktree',
+      'sweepMerged',
+      {
+        dryRun: args['dry-run'] === true,
+        ...(negatedFlag(args, 'remote') ? { remote: false } : {}),
+        ...(typeof args.lane === 'string' && args.lane.length > 0 ? { lane: args.lane } : {}),
+      },
+      { command: 'worktree-sweep-merged', operation: 'worktree.sweepMerged' },
+    );
+  },
+});
+
 /** Recognised `--source` values for the adopt subcommand. */
 const VALID_ADOPT_SOURCES = ['claude-agent', 'manual', 'adopted'] as const;
 
@@ -661,6 +715,7 @@ export const worktreeCommand = defineCommand({
     'force-unlock': forceUnlockCommand,
     'preserve-reports': preserveReportsCommand,
     publish: publishCommand,
+    'sweep-merged': sweepMergedCommand,
   },
   // Early-return when a subcommand was matched; citty still invokes the
   // parent run() after the subcommand finishes which would otherwise
