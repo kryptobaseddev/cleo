@@ -14,7 +14,7 @@ import {
   GATE_EVIDENCE_REQUIREMENTS,
   parseEvidenceString,
 } from '@cleocode/contracts/evidence-atom-schema.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
 import { resetDbState } from '../../store/sqlite.js';
@@ -28,6 +28,23 @@ import {
 } from '../closure-waiver.js';
 import { completeTask } from '../complete.js';
 
+const ci = vi.hoisted(() => ({ mode: 'real' as 'real' | 'red' | 'wait' }));
+vi.mock('../complete-ci.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../complete-ci.js')>();
+  return {
+    ...actual,
+    satisfyGatesFromMergedCi: async (
+      ...args: Parameters<typeof actual.satisfyGatesFromMergedCi>
+    ) =>
+      ci.mode === 'red'
+        ? { kind: 'ci-red' as const, reason: 'required check CI failed on the merge commit' }
+        : ci.mode === 'wait'
+          ? { kind: 'wait-for-ci' as const, reason: 'CI is still running' }
+          : actual.satisfyGatesFromMergedCi(...args),
+  };
+});
+
+const allBlockers = async (): Promise<string[]> => ['pr-unverified', 'ac-mapping-needed'];
 const REASON = 'merged before CI existed; the owner confirmed the change shipped';
 
 async function jsonl(path: string): Promise<Record<string, unknown>[]> {
@@ -77,6 +94,7 @@ describe('closure waivers (T14812)', () => {
     accessor = env.accessor;
     process.env['CLEO_DIR'] = env.cleoDir;
     process.env['CLEO_AGENT_ID'] = 'recorder-agent';
+    ci.mode = 'real';
   });
 
   afterEach(async () => {
@@ -92,7 +110,7 @@ describe('closure waivers (T14812)', () => {
       for (const gate of ['testsPassed', 'implemented', 'dirty-tree', 'ci-red', '']) {
         await expect(
           recordClosureWaiver(
-            { taskId: id, gate, approvedBy: 'owner', reason: REASON },
+            { blockerCodes: allBlockers, taskId: id, gate, approvedBy: 'owner', reason: REASON },
             env.tempDir,
             accessor,
           ),
@@ -105,14 +123,26 @@ describe('closure waivers (T14812)', () => {
       const id = await seed('required fields');
       await expect(
         recordClosureWaiver(
-          { taskId: id, gate: 'pr-unverified', approvedBy: '  ', reason: REASON },
+          {
+            blockerCodes: allBlockers,
+            taskId: id,
+            gate: 'pr-unverified',
+            approvedBy: '  ',
+            reason: REASON,
+          },
           env.tempDir,
           accessor,
         ),
       ).rejects.toMatchObject({ details: { field: 'approvedBy' } });
       await expect(
         recordClosureWaiver(
-          { taskId: id, gate: 'pr-unverified', approvedBy: 'owner', reason: 'too short' },
+          {
+            blockerCodes: allBlockers,
+            taskId: id,
+            gate: 'pr-unverified',
+            approvedBy: 'owner',
+            reason: 'too short',
+          },
           env.tempDir,
           accessor,
         ),
@@ -123,7 +153,13 @@ describe('closure waivers (T14812)', () => {
     it('refuses a missing task and a task that is already done', async () => {
       await expect(
         recordClosureWaiver(
-          { taskId: 'T99999', gate: 'pr-unverified', approvedBy: 'owner', reason: REASON },
+          {
+            blockerCodes: allBlockers,
+            taskId: 'T99999',
+            gate: 'pr-unverified',
+            approvedBy: 'owner',
+            reason: REASON,
+          },
           env.tempDir,
           accessor,
         ),
@@ -132,7 +168,13 @@ describe('closure waivers (T14812)', () => {
       await completeTask({ taskId: id }, env.tempDir, accessor);
       await expect(
         recordClosureWaiver(
-          { taskId: id, gate: 'pr-unverified', approvedBy: 'owner', reason: REASON },
+          {
+            blockerCodes: allBlockers,
+            taskId: id,
+            gate: 'pr-unverified',
+            approvedBy: 'owner',
+            reason: REASON,
+          },
           env.tempDir,
           accessor,
         ),
@@ -143,7 +185,14 @@ describe('closure waivers (T14812)', () => {
       const id = await seed('records everything');
       const at = new Date('2026-12-10T21:00:00.000Z');
       const { waiver, alreadyRecorded } = await recordClosureWaiver(
-        { taskId: id, gate: 'pr-unverified', approvedBy: 'Keaton', reason: REASON, now: () => at },
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'Keaton',
+          reason: REASON,
+          now: () => at,
+        },
         env.tempDir,
         accessor,
       );
@@ -185,12 +234,24 @@ describe('closure waivers (T14812)', () => {
     it('recording the same gate twice returns the first waiver and writes nothing', async () => {
       const id = await seed('idempotent');
       const first = await recordClosureWaiver(
-        { taskId: id, gate: 'ac-mapping-needed', approvedBy: 'a', reason: REASON },
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'ac-mapping-needed',
+          approvedBy: 'a',
+          reason: REASON,
+        },
         env.tempDir,
         accessor,
       );
       const again = await recordClosureWaiver(
-        { taskId: id, gate: 'ac-mapping-needed', approvedBy: 'b', reason: REASON + ' (again)' },
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'ac-mapping-needed',
+          approvedBy: 'b',
+          reason: REASON + ' (again)',
+        },
         env.tempDir,
         accessor,
       );
@@ -206,7 +267,13 @@ describe('closure waivers (T14812)', () => {
       const config = await readFile(join(env.cleoDir, 'config.json'), 'utf8');
       const id = await seed('no global switch');
       await recordClosureWaiver(
-        { taskId: id, gate: 'pr-unverified', approvedBy: 'owner', reason: REASON },
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'owner',
+          reason: REASON,
+        },
         env.tempDir,
         accessor,
       );
@@ -239,7 +306,13 @@ describe('closure waivers (T14812)', () => {
       });
 
       const { waiver } = await recordClosureWaiver(
-        { taskId: id, gate: 'pr-unverified', approvedBy: 'Keaton', reason: REASON },
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'Keaton',
+          reason: REASON,
+        },
         env.tempDir,
         accessor,
       );
@@ -258,13 +331,194 @@ describe('closure waivers (T14812)', () => {
       await verificationOn();
       const id = await seed('wrong gate waived');
       await recordClosureWaiver(
-        { taskId: id, gate: 'ac-mapping-needed', approvedBy: 'Keaton', reason: REASON },
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'ac-mapping-needed',
+          approvedBy: 'Keaton',
+          reason: REASON,
+        },
         env.tempDir,
         accessor,
       );
       await expect(completeTask({ taskId: id }, env.tempDir, accessor)).rejects.toMatchObject({
         message: expect.stringContaining('failed verification gates'),
       });
+    });
+  });
+
+  describe('a waiver replaces only the PR evidence (T14812 review)', () => {
+    it('red merged CI still refuses, waiver or not', async () => {
+      await verificationOn();
+      const id = await seed('red CI with a waiver');
+      await recordClosureWaiver(
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'Keaton',
+          reason: REASON,
+        },
+        env.tempDir,
+        accessor,
+      );
+      ci.mode = 'red';
+      await expect(completeTask({ taskId: id }, env.tempDir, accessor)).rejects.toMatchObject({
+        message: expect.stringContaining('failed verification gates: testsPassed/qaPassed'),
+      });
+      ci.mode = 'wait';
+      await expect(completeTask({ taskId: id }, env.tempDir, accessor)).rejects.toMatchObject({
+        message: expect.stringContaining('waits for merged CI'),
+      });
+      expect((await accessor.loadSingleTask(id))!.status).not.toBe('done');
+    });
+
+    it('a required gate recorded as failed still refuses, waiver or not', async () => {
+      await verificationOn();
+      const id = await seed('failed gate with a waiver');
+      const task = (await accessor.loadSingleTask(id))!;
+      await accessor.updateTaskFields(id, {
+        verificationJson: JSON.stringify({
+          passed: false,
+          round: 1,
+          gates: { implemented: false },
+          evidence: {},
+          lastAgent: 'x',
+          lastUpdated: null,
+          failureLog: [
+            {
+              round: 1,
+              agent: 'x',
+              reason: 'Gate implemented set to false',
+              timestamp: '2026-12-10T00:00:00.000Z',
+            },
+          ],
+        }),
+        updatedAt: new Date(Date.parse(task.updatedAt ?? task.createdAt) + 5).toISOString(),
+      });
+      await recordClosureWaiver(
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'Keaton',
+          reason: REASON,
+        },
+        env.tempDir,
+        accessor,
+      );
+      await expect(completeTask({ taskId: id }, env.tempDir, accessor)).rejects.toMatchObject({
+        message: expect.stringContaining('failed verification gates: implemented'),
+      });
+      expect((await accessor.loadSingleTask(id))!.status).not.toBe('done');
+    });
+
+    it('refuses a waiver for a blocker the task does not have, and writes nothing', async () => {
+      const id = await seed('no such blocker');
+      await expect(
+        recordClosureWaiver(
+          {
+            blockerCodes: async () => ['dirty-tree'],
+            taskId: id,
+            gate: 'pr-unverified',
+            approvedBy: 'Keaton',
+            reason: REASON,
+          },
+          env.tempDir,
+          accessor,
+        ),
+      ).rejects.toMatchObject({
+        code: ExitCode.VALIDATION_ERROR,
+        details: { field: 'waive' },
+        message: expect.stringContaining('has no pr-unverified blocker'),
+      });
+      expect(closureWaiversOf((await accessor.loadSingleTask(id))!)).toEqual([]);
+      expect(await jsonl(join(env.tempDir, '.cleo', 'audit', 'closure-waiver.jsonl'))).toEqual([]);
+    });
+
+    it("reads the task's own done plan when no blockers are injected", async () => {
+      const withCriteria = await seed('has unmapped criteria', [
+        'First criterion',
+        'Second criterion',
+      ]);
+      const bare = await seed('nothing to waive');
+      const take = (taskId: string, gate: string) =>
+        recordClosureWaiver(
+          { taskId, gate, approvedBy: 'Keaton', reason: REASON },
+          env.tempDir,
+          accessor,
+        );
+      await expect(take(bare, 'pr-unverified')).rejects.toMatchObject({
+        details: { field: 'waive' },
+        message: expect.stringContaining('has no pr-unverified blocker'),
+      });
+      const { waiver } = await take(withCriteria, 'ac-mapping-needed');
+      expect(waiver.gate).toBe('ac-mapping-needed');
+    });
+
+    it('refuses an approver who is the recording agent', async () => {
+      const id = await seed('self-approval');
+      await expect(
+        recordClosureWaiver(
+          {
+            blockerCodes: allBlockers,
+            taskId: id,
+            gate: 'pr-unverified',
+            approvedBy: ' Recorder-Agent ',
+            reason: REASON,
+          },
+          env.tempDir,
+          accessor,
+        ),
+      ).rejects.toMatchObject({ details: { field: 'approvedBy' } });
+      expect(closureWaiversOf((await accessor.loadSingleTask(id))!)).toEqual([]);
+    });
+
+    it('two concurrent recordings of one gate leave one waiver and one audit row', async () => {
+      const id = await seed('racing waivers');
+      const call = (who: string) =>
+        recordClosureWaiver(
+          {
+            blockerCodes: allBlockers,
+            taskId: id,
+            gate: 'pr-unverified',
+            approvedBy: who,
+            reason: REASON,
+          },
+          env.tempDir,
+          accessor,
+        );
+      const [a, b] = await Promise.all([call('Keaton'), call('Other')]);
+      expect([a.alreadyRecorded, b.alreadyRecorded].sort()).toEqual([false, true]);
+      expect(closureWaiversOf((await accessor.loadSingleTask(id))!)).toHaveLength(1);
+      expect(await jsonl(join(env.tempDir, '.cleo', 'audit', 'closure-waiver.jsonl'))).toHaveLength(
+        1,
+      );
+    });
+
+    it('a failed task update leaves no audit row', async () => {
+      const id = await seed('update fails');
+      const failing = Object.create(accessor) as DataAccessor;
+      failing.updateTaskFields = async () => {
+        throw new Error('disk full');
+      };
+      await expect(
+        recordClosureWaiver(
+          {
+            blockerCodes: allBlockers,
+            taskId: id,
+            gate: 'pr-unverified',
+            approvedBy: 'Keaton',
+            reason: REASON,
+          },
+          env.tempDir,
+          failing,
+        ),
+      ).rejects.toThrow('disk full');
+      expect(await jsonl(join(env.tempDir, '.cleo', 'audit', 'closure-waiver.jsonl'))).toEqual([]);
+      expect(
+        await accessor.queryAuditLog({ taskIds: [id], actions: [CLOSURE_WAIVER_ACTION] }),
+      ).toHaveLength(0);
     });
   });
 
@@ -275,7 +529,13 @@ describe('closure waivers (T14812)', () => {
         code: ExitCode.AC_COVERAGE_INCOMPLETE,
       });
       const { waiver } = await recordClosureWaiver(
-        { taskId: id, gate: 'ac-mapping-needed', approvedBy: 'Keaton', reason: REASON },
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'ac-mapping-needed',
+          approvedBy: 'Keaton',
+          reason: REASON,
+        },
         env.tempDir,
         accessor,
       );
@@ -299,7 +559,13 @@ describe('closure waivers (T14812)', () => {
         pipelineStage: 'cancelled',
       });
       const { waiver } = await recordClosureWaiver(
-        { taskId: id, gate: 'ac-mapping-needed', approvedBy: 'Keaton', reason: REASON },
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'ac-mapping-needed',
+          approvedBy: 'Keaton',
+          reason: REASON,
+        },
         env.tempDir,
         accessor,
       );

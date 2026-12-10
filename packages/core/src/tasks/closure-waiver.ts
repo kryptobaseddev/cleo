@@ -27,6 +27,7 @@ import { CLOSURE_WAIVER_GATES, CLOSURE_WAIVER_MIN_REASON } from '@cleocode/contr
 import { CleoError } from '../errors.js';
 import { getProjectRoot } from '../paths.js';
 import type { DataAccessor } from '../store/data-accessor.js';
+import { taskVersion } from '../store/task-version.js';
 
 /** Task audit-log action for a recorded waiver. */
 export const CLOSURE_WAIVER_ACTION = 'verify.waiver';
@@ -45,6 +46,11 @@ export interface RecordClosureWaiverInput {
   recordedBy?: string;
   /** Clock, for tests. */
   now?: () => Date;
+  /**
+   * The blocker codes the task has; the waived gate must be one of them. Defaults to the
+   * blockers of the task's done plan. Tests inject it.
+   */
+  blockerCodes?: () => Promise<readonly string[]>;
 }
 
 /** The waivers on a task, oldest first. */
@@ -83,8 +89,9 @@ function refuse(message: string, fix: string, field: string): CleoError {
 }
 
 /**
- * Record a closure waiver. Refuses an unknown gate, a missing approver, a
- * short reason, a task that is already done, and a task that is missing.
+ * Record a closure waiver. Refuses an unknown gate, a missing approver, an approver who
+ * is the recording agent, a short reason, a task that is already done, a task that is
+ * missing, and a task without the blocker being waived.
  * Recording the same gate twice returns the first waiver and writes nothing.
  *
  * @param input - The task, gate, approver and reason.
@@ -126,68 +133,137 @@ export async function recordClosureWaiver(
     );
   }
 
-  const acc = accessor ?? (await (await import('../store/data-accessor.js')).getTaskAccessor(root));
-  const task = await acc.loadSingleTask(input.taskId);
-  if (!task) {
-    // @sync-invariant none:input-shape a waiver is refused before anything is written
-    throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${input.taskId}`, {
-      fix: `cleo find "${input.taskId}"`,
-    });
-  }
-  if (task.status === 'done') {
+  const recordedBy = input.recordedBy ?? process.env['CLEO_AGENT_ID'] ?? 'cleo';
+  if (approvedBy.toLowerCase() === recordedBy.trim().toLowerCase()) {
     // @sync-invariant none:input-shape a waiver is refused before anything is written
     throw refuse(
-      `Task ${input.taskId} is already done; there is nothing left to waive.`,
-      'A waiver is recorded before the task closes.',
-      'taskId',
+      '--approved-by must name someone other than the agent recording the waiver (' +
+        recordedBy +
+        '): an agent cannot approve its own waiver.',
+      'Ask the owner or the reviewing lead to approve it and pass their name.',
+      'approvedBy',
     );
   }
-  const existing = closureWaiversOf(task).find((w) => w.gate === gate);
-  if (existing) return { waiver: existing, alreadyRecorded: true };
 
-  const recordedAt = (input.now ? input.now() : new Date()).toISOString();
-  const recordedBy = input.recordedBy ?? process.env['CLEO_AGENT_ID'] ?? 'cleo';
-  const waiver: ClosureWaiver = {
-    id: `W-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-    gate: gate as ClosureWaiverGate,
-    approvedBy,
-    reason,
-    recordedBy,
-    recordedAt,
-  };
+  const acc = accessor ?? (await (await import('../store/data-accessor.js')).getTaskAccessor(root));
+  let checkedBlocker = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const task = await acc.loadSingleTask(input.taskId);
+    if (!task) {
+      // @sync-invariant none:input-shape a waiver is refused before anything is written
+      throw new CleoError(ExitCode.NOT_FOUND, 'Task not found: ' + input.taskId, {
+        fix: 'cleo find "' + input.taskId + '"',
+      });
+    }
+    if (task.status === 'done') {
+      // @sync-invariant none:input-shape a waiver is refused before anything is written
+      throw refuse(
+        'Task ' + input.taskId + ' is already done; there is nothing left to waive.',
+        'A waiver is recorded before the task closes.',
+        'taskId',
+      );
+    }
+    const existing = closureWaiversOf(task).find((w) => w.gate === gate);
+    if (existing) return { waiver: existing, alreadyRecorded: true };
 
-  const auditDir = join(root, '.cleo', 'audit');
-  await mkdir(auditDir, { recursive: true });
-  await appendFile(
-    join(auditDir, 'closure-waiver.jsonl'),
-    `${JSON.stringify({ ...waiver, taskId: input.taskId, status: task.status })}\n`,
-    'utf8',
+    // A waiver settles a blocker the task has; it is not a way to skip the gates of a task
+    // that has none. The plan names the blockers; the one being waived must be among them.
+    if (!checkedBlocker) {
+      const codes = await (input.blockerCodes ?? defaultBlockerCodes(input.taskId, root))();
+      if (!codes.includes(gate)) {
+        // @sync-invariant none:input-shape a waiver is refused before anything is written
+        throw refuse(
+          'Task ' +
+            input.taskId +
+            ' has no ' +
+            gate +
+            ' blocker (its blockers: ' +
+            (codes.length > 0 ? codes.join(', ') : 'none') +
+            '); a waiver settles a blocker, it does not skip a gate.',
+          'cleo done ' +
+            input.taskId +
+            ' --plan  # lists the blockers; waive only ' +
+            CLOSURE_WAIVER_GATES.join(' or '),
+          'waive',
+        );
+      }
+      checkedBlocker = true;
+    }
+
+    const recordedAt = (input.now ? input.now() : new Date()).toISOString();
+    const waiver: ClosureWaiver = {
+      id: 'W-' + randomUUID().replace(/-/g, '').slice(0, 12),
+      gate: gate as ClosureWaiverGate,
+      approvedBy,
+      reason,
+      recordedBy,
+      recordedAt,
+    };
+    const base: TaskVerification = task.verification ?? {
+      passed: false,
+      round: 0,
+      gates: {},
+      evidence: {},
+      lastAgent: null,
+      lastUpdated: null,
+      failureLog: [],
+    };
+    const verification: TaskVerification = {
+      ...base,
+      closedByWaiver: [...(base.closedByWaiver ?? []), waiver],
+    };
+    try {
+      // The write only lands when the task is still at the version this check read, so two
+      // callers cannot both pass the duplicate check; the loser re-reads and returns the first.
+      await acc.updateTaskFields(
+        input.taskId,
+        {
+          verificationJson: JSON.stringify(verification),
+          notesJson: JSON.stringify([...(task.notes ?? []), describeClosureWaiver(waiver)]),
+          updatedAt: recordedAt,
+        },
+        { expectedUpdatedAt: taskVersion(task) },
+      );
+    } catch (err) {
+      const details = (err as { details?: { field?: string; expected?: unknown } }).details;
+      if (details?.field === 'updatedAt' && details.expected !== undefined) continue;
+      throw err;
+    }
+
+    // The audit rows follow the write that succeeded, so a failed update leaves none behind.
+    const auditDir = join(root, '.cleo', 'audit');
+    await mkdir(auditDir, { recursive: true });
+    await appendFile(
+      join(auditDir, 'closure-waiver.jsonl'),
+      JSON.stringify({ ...waiver, taskId: input.taskId, status: task.status }) + '\n',
+      'utf8',
+    );
+    await acc.appendLog({
+      action: CLOSURE_WAIVER_ACTION,
+      taskId: input.taskId,
+      actor: recordedBy,
+      sessionId: process.env['CLEO_SESSION_ID'] ?? null,
+      timestamp: recordedAt,
+      details: { ...waiver, status: task.status },
+    });
+    return { waiver, alreadyRecorded: false };
+  }
+  // @sync-invariant none:input-shape the task kept changing under the caller; nothing was recorded
+  throw new CleoError(
+    ExitCode.GENERAL_ERROR,
+    'Task ' + input.taskId + ' kept changing while the waiver was recorded; nothing was written.',
+    {
+      fix: 'Re-run the same command.',
+    },
   );
-  await acc.appendLog({
-    action: CLOSURE_WAIVER_ACTION,
-    taskId: input.taskId,
-    actor: recordedBy,
-    sessionId: process.env['CLEO_SESSION_ID'] ?? null,
-    timestamp: recordedAt,
-    details: { ...waiver, status: task.status },
-  });
-  const base: TaskVerification = task.verification ?? {
-    passed: false,
-    round: 0,
-    gates: {},
-    evidence: {},
-    lastAgent: null,
-    lastUpdated: null,
-    failureLog: [],
+}
+
+/** The blocker codes the plan finds on a task, read before any waiver is on it. */
+function defaultBlockerCodes(taskId: string, root: string): () => Promise<string[]> {
+  return async () => {
+    const { planTaskDone } = await import('./done-plan.js');
+    const plan = await planTaskDone(taskId, { projectRoot: root });
+    if (!plan.success) return [];
+    return plan.data.blockers.map((b) => b.code);
   };
-  const verification: TaskVerification = {
-    ...base,
-    closedByWaiver: [...(base.closedByWaiver ?? []), waiver],
-  };
-  await acc.updateTaskFields(input.taskId, {
-    verificationJson: JSON.stringify(verification),
-    notesJson: JSON.stringify([...(task.notes ?? []), describeClosureWaiver(waiver)]),
-    updatedAt: recordedAt,
-  });
-  return { waiver, alreadyRecorded: false };
 }

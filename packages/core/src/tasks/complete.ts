@@ -678,24 +678,23 @@ export async function completeTask(
     const { satisfyGatesFromMergedCi } = await import('./complete-ci.js');
     // T13637: with `cleo done --pr <n>`, derive the change set through that PR
     // as the plan did, so plan and completion judge the same carrier.
-    // T14812: a pr-unverified closure waiver replaces the PR evidence for this task.
+    // T14812: a pr-unverified closure waiver stands in for the PR evidence the task cannot
+    // have; merged CI is still read, and red or unfinished CI still refuses below.
     const prWaiver = closureWaiversOf(task).find((w) => w.gate === 'pr-unverified');
     const derived =
-      options.prNumber === undefined || prWaiver
+      options.prNumber === undefined
         ? undefined
         : await (await import('./change-set.js')).deriveTaskChangeSet({
             task,
             storeRoot: completionRoot,
             prNumber: options.prNumber,
           });
-    const mergedCi: MergedCiOutcome = prWaiver
-      ? { kind: 'skipped', testsPassedReason: null, qaPassedReason: null }
-      : await satisfyGatesFromMergedCi(
-          task,
-          completionRoot,
-          requiredGates,
-          derived ? { merge: { derived } } : {},
-        );
+    const mergedCi: MergedCiOutcome = await satisfyGatesFromMergedCi(
+      task,
+      completionRoot,
+      requiredGates,
+      derived ? { merge: { derived } } : {},
+    );
     if (mergedCi.kind === 'skipped') testsPassedStandIn = mergedCi.testsPassedStandIn;
     if (mergedCi.kind === 'wait-for-ci' || mergedCi.kind === 'ci-red') {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
@@ -730,7 +729,25 @@ export async function completeTask(
 
     const missingRequiredGates = findMissingRequiredGates(verification.gates, requiredGates);
 
-    if (!prWaiver && (missingRequiredGates.length > 0 || verification.passed !== true)) {
+    // T14812: a waiver covers a gate that has no evidence (the PR cannot supply it). A gate
+    // recorded as failed, or a verification that failed with every gate set (a typed gate),
+    // is not missing evidence, so it still refuses.
+    // A gate reads false until evidence is recorded; it is failed only when a verify set it to
+    // false (the failure log says so) or a typed gate result failed.
+    const failedRequiredGates = requiredGates.filter(
+      (g) =>
+        verification.gates?.[g] === false &&
+        (verification.failureLog ?? []).some((f) =>
+          f.reason.startsWith('Gate ' + g + ' set to false'),
+        ),
+    );
+    const typedGateFailed = (verification.gateResults ?? []).some((r) => r.result === 'fail');
+    const refusedByGates = prWaiver
+      ? failedRequiredGates.length > 0 ||
+        typedGateFailed ||
+        (missingRequiredGates.length === 0 && verification.passed !== true)
+      : missingRequiredGates.length > 0 || verification.passed !== true;
+    if (refusedByGates) {
       const exitCode =
         enforcement.lifecycleMode === 'strict'
           ? ExitCode.LIFECYCLE_GATE_FAILED
@@ -738,7 +755,8 @@ export async function completeTask(
 
       throw new CleoError(
         exitCode,
-        `Task ${options.taskId} failed verification gates: ${missingRequiredGates.join(', ') || 'verification.passed=false'}` +
+        `Task ${options.taskId} failed verification gates: ${(prWaiver ? failedRequiredGates : missingRequiredGates).join(', ') || 'verification.passed=false'}` +
+          (prWaiver ? ' (a waiver covers missing evidence, not a failed gate)' : '') +
           (mergedCi.kind === 'skipped' && mergedCi.ciUnavailable
             ? ` (merged CI could not stand in: ${mergedCi.ciUnavailable})`
             : '') +
@@ -758,7 +776,7 @@ export async function completeTask(
     // T12656 (D11150): a scoped testsPassed counts before merge only;
     // T12965: a tree-bound test-run counts only while its tree stands. Merged
     // CI already replaced either above when it could.
-    if (mergedCi.kind === 'skipped' && mergedCi.testsPassedReason) {
+    if (!prWaiver && mergedCi.kind === 'skipped' && mergedCi.testsPassedReason) {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(
         enforcement.lifecycleMode === 'strict'
@@ -772,7 +790,7 @@ export async function completeTask(
     }
     // T13427: a qa-run receipt counts only while its tree stands; merged CI
     // already replaced it above when it could.
-    if (mergedCi.kind === 'skipped' && mergedCi.qaPassedReason) {
+    if (!prWaiver && mergedCi.kind === 'skipped' && mergedCi.qaPassedReason) {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(
         enforcement.lifecycleMode === 'strict'
