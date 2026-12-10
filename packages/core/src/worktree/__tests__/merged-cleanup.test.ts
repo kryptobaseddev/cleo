@@ -281,7 +281,7 @@ describe('cleanupMergedWork', () => {
   it("with rescue, pushes a merged worktree's uncommitted work to rescue/<lane>/<task>, then removes it and its branch (T14803)", async () => {
     const path = taskWorktree('T6');
     mergeTask('T6');
-    writeFileSync(join(path, 'unsaved.txt'), 'work in progress');
+    writeFileSync(join(path, 'T6.txt'), 'work in progress'); // a tracked file
     const r = await cleanupMergedWork(
       { projectRoot: project, taskIds: ['T6'], dryRun: false, rescue: true },
       noOpenPrs,
@@ -292,13 +292,73 @@ describe('cleanupMergedWork', () => {
     expect(git(project, 'branch', '--list', 'task/T6-x')).toBe('');
     // The unsaved file survives on origin.
     git(project, 'fetch', '-q', 'origin', 'rescue/project/T6');
-    expect(git(project, 'show', 'FETCH_HEAD:unsaved.txt')).toBe('work in progress');
+    expect(git(project, 'show', 'FETCH_HEAD:T6.txt')).toBe('work in progress');
+  });
+
+  it('with rescue, an untracked non-ignored file keeps the worktree and branch, pushes nothing and names the path (T14803)', async () => {
+    const path = taskWorktree('T9');
+    mergeTask('T9');
+    writeFileSync(join(path, 'T9.txt'), 'tracked edit');
+    writeFileSync(join(path, '.env.local'), 'TOP_SECRET=1');
+    const r = await cleanupMergedWork(
+      { projectRoot: project, taskIds: ['T9'], dryRun: false, rescue: true },
+      noOpenPrs,
+    );
+    expect(r.worktrees[0]).toMatchObject({ taskId: 'T9', removed: false });
+    expect(r.worktrees[0]?.reason).toMatch(/^kept, untracked files:.*\.env\.local/);
+    expect(JSON.stringify(r)).not.toContain('TOP_SECRET');
+    expect(r.rescued).toBeUndefined();
+    expect(existsSync(path)).toBe(true);
+    expect(readFileSync(join(path, '.env.local'), 'utf8')).toBe('TOP_SECRET=1');
+    // Not even the tracked edit was committed or pushed.
+    expect(git(path, 'status', '--porcelain')).toContain('T9.txt');
+    expect(git(project, 'ls-remote', '--heads', 'origin', 'rescue/project/T9')).toBe('');
+    expect(git(project, 'branch', '--list', 'task/T9-x')).not.toBe('');
+  });
+
+  it('with rescue, an untracked file covered by .gitignore does not block the rescue (T14803)', async () => {
+    const path = taskWorktree('T15');
+    mergeTask('T15');
+    writeFileSync(join(path, '.gitignore'), 'ignored.log' + String.fromCharCode(10));
+    git(path, 'add', '.gitignore');
+    git(path, 'commit', '-q', '-m', 'ignore noise');
+    writeFileSync(join(path, 'T15.txt'), 'tracked edit');
+    writeFileSync(join(path, 'ignored.log'), 'noise');
+    const r = await cleanupMergedWork(
+      { projectRoot: project, taskIds: ['T15'], dryRun: false, rescue: true },
+      noOpenPrs,
+    );
+    expect(r.rescued).toEqual([
+      { taskId: 'T15', worktreePath: path, branch: 'rescue/project/T15' },
+    ]);
+    // Ignored content is still the disposal rule's call (it may keep the tree); the rescue itself ran.
+    expect(r.worktrees[0]?.reason ?? '').not.toMatch(/untracked|rescue failed/);
+  });
+
+  it('with rescue, deleting a fully pushed local branch applies only to the named, finished tasks, never every T#### branch (T14803)', async () => {
+    taskWorktree('T20');
+    taskWorktree('T21');
+    taskWorktree('T22');
+    for (const id of ['T20', 'T21', 'T22'])
+      git(project, 'push', '-q', 'origin', 'task/' + id + '-x');
+    openTasks.add('T22'); // not done: out of scope even though it is named
+    // Free the branches so only the scope rule decides.
+    for (const id of ['T20', 'T21', 'T22'])
+      git(project, 'worktree', 'remove', '--force', join(wtRoot, id));
+    const r = await cleanupMergedWork(
+      { projectRoot: project, taskIds: ['T20', 'T22'], dryRun: false, rescue: true },
+      noOpenPrs,
+    );
+    expect(r.localBranches.map((b) => b.target)).toEqual(['task/T20-x']);
+    expect(git(project, 'branch', '--list', 'task/T20-x')).toBe('');
+    expect(git(project, 'branch', '--list', 'task/T21-x')).not.toBe(''); // not named
+    expect(git(project, 'branch', '--list', 'task/T22-x')).not.toBe(''); // named but still open
   });
 
   it('with rescue, a dry run lists the rescue and touches nothing (T14803)', async () => {
     const path = taskWorktree('T7');
     mergeTask('T7');
-    writeFileSync(join(path, 'unsaved.txt'), 'x');
+    writeFileSync(join(path, 'T7.txt'), 'x');
     const r = await cleanupMergedWork(
       { projectRoot: project, taskIds: ['T7'], rescue: true },
       noOpenPrs,
@@ -307,7 +367,7 @@ describe('cleanupMergedWork', () => {
       removed: false,
       reason: 'would rescue to rescue/project/T7 first',
     });
-    expect(existsSync(join(path, 'unsaved.txt'))).toBe(true);
+    expect(readFileSync(join(path, 'T7.txt'), 'utf8')).toBe('x');
     expect(git(project, 'ls-remote', '--heads', 'origin', 'rescue/project/T7')).toBe('');
   });
 

@@ -6,8 +6,12 @@
  * worktrees, and the manual sweeps that followed had to rescue unsaved work by
  * hand first. {@link rescueUnsavedWork} is that rescue as one step:
  *
- * 1. uncommitted tracked and untracked (non-ignored) changes are committed,
- *    hooks skipped, so a merge-time cleanup never runs a project's lint;
+ * 1. uncommitted changes to TRACKED files are committed (git add -u, never
+ *    git add -A), hooks skipped, so a merge-time cleanup never runs a project's
+ *    lint. An untracked file that .gitignore does not cover is never committed
+ *    or pushed: a secret pushed to GitHub cannot be taken back, and a file-name
+ *    list always misses something. Such a worktree is kept and its paths
+ *    (never the contents) are reported (Chief of Staff Dev, 2026-12-10);
  * 2. every commit on no remote is pushed to rescue/<lane>/<task> with the
  *    publish recipe (no prompt, gh credential helper per command, timeout,
  *    never force; a diverged rescue branch gets a sha-suffixed name);
@@ -62,8 +66,10 @@ export interface RescueResult {
   branch?: string;
   /** Whether uncommitted changes were (or would be) committed. */
   committed: boolean;
-  /** Uncommitted paths found. */
+  /** Uncommitted paths of tracked files found. */
   dirtyFiles: string[];
+  /** Set when the project pre-push hook did not gate the rescue push (it timed out or failed). */
+  hookNote?: string;
   /** Commits on no remote before the push (after the rescue commit). */
   unpushedCommits: number;
 }
@@ -99,13 +105,37 @@ function fail(message: string, taskId: string): never {
   );
 }
 
+/** Most paths named in a refusal. */
+const MAX_REPORTED_PATHS = 20;
+
+function refuseNewFiles(paths: string[], taskId: string): never {
+  const shown = paths.slice(0, MAX_REPORTED_PATHS).join(', ');
+  const more =
+    paths.length > MAX_REPORTED_PATHS ? ' (+' + (paths.length - MAX_REPORTED_PATHS) + ' more)' : '';
+  // @sync-invariant none:local-only reads git status in a worktree, no task-store write
+  throw new PublishError(
+    'E_RESCUE_UNTRACKED',
+    'rescue refused for ' +
+      taskId +
+      ': ' +
+      paths.length +
+      ' untracked file(s) not covered by .gitignore, never auto-pushed: ' +
+      shown +
+      more +
+      '. Nothing was committed or pushed (file contents were not read).',
+    'The worktree was kept. Review those files: add them to .gitignore, delete them, or commit them yourself; then run cleo worktree sweep-merged again.',
+  );
+}
+
 /**
  * Commit and push a worktree's unsaved work to rescue/<lane>/<task>.
  *
  * @param opts - Options.
  * @returns What was found and done.
- * @throws {PublishError} E_RESCUE_FAILED when git cannot read the worktree, the
- *   rescue commit fails, or the push fails or times out; nothing is removed then.
+ * @throws {PublishError} E_RESCUE_UNTRACKED when the worktree holds an untracked
+ *   file .gitignore does not cover; E_RESCUE_FAILED when git cannot read the
+ *   worktree, the rescue commit fails, or the push fails or times out. Nothing is
+ *   removed then.
  */
 export function rescueUnsavedWork(opts: RescueOpts): RescueResult {
   const deps = opts.deps ?? defaultPublishDeps;
@@ -114,10 +144,13 @@ export function rescueUnsavedWork(opts: RescueOpts): RescueResult {
   const quiet: NodeJS.ProcessEnv = { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
   const status = deps.git(cwd, ['status', '--porcelain', '-uall'], quiet, timeoutMs);
   if (status.code !== 0) fail('git cannot read ' + cwd + ': ' + status.stderr.trim(), opts.taskId);
-  const dirtyFiles = status.stdout
-    .split(/\r?\n/)
-    .filter((l) => l.length > 3)
+  const entries = status.stdout.split(/\r?\n/).filter((l) => l.length > 3);
+  // Untracked (??) and index-added (A) files are new to git: never auto-pushed.
+  const newFiles = entries
+    .filter((l) => l.startsWith('??') || l[0] === 'A' || l[1] === 'A')
     .map((l) => l.slice(3));
+  if (newFiles.length > 0) refuseNewFiles(newFiles, opts.taskId);
+  const dirtyFiles = entries.map((l) => l.slice(3));
   const branch = rescueBranchName(opts.lane, opts.taskId);
   const count = (): number => {
     const out = deps.git(
@@ -144,7 +177,8 @@ export function rescueUnsavedWork(opts: RescueOpts): RescueResult {
 
   let committed = false;
   if (dirtyFiles.length > 0) {
-    const add = deps.git(cwd, ['add', '-A'], quiet, timeoutMs);
+    // Tracked files only: git add -u never stages an untracked file.
+    const add = deps.git(cwd, ['add', '-u'], quiet, timeoutMs);
     if (add.code !== 0) fail('git add failed in ' + cwd + ': ' + add.stderr.trim(), opts.taskId);
     const ident = deps.git(cwd, ['config', 'user.email'], quiet, timeoutMs);
     const who =
@@ -198,5 +232,15 @@ export function rescueUnsavedWork(opts: RescueOpts): RescueResult {
       opts.taskId,
     );
   }
-  return { status: 'rescued', branch: target, committed, dirtyFiles, unpushedCommits };
+  const hookNote = /pre-push: WARNING/.test(pushed.stderr)
+    ? 'the project pre-push hook did not gate this rescue push (see the cleo pre-push warning)'
+    : undefined;
+  return {
+    status: 'rescued',
+    branch: target,
+    committed,
+    dirtyFiles,
+    unpushedCommits,
+    ...(hookNote ? { hookNote } : {}),
+  };
 }

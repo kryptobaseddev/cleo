@@ -1445,5 +1445,5 @@ export interface MergedCleanupResult {
   /** Why nothing was considered (the fetch failed, no base branch); absent when it ran. */
   skippedReason?: string;
   /** Unsaved work pushed to a rescue branch before removal (T14803). */
-  rescued?: { taskId: string; worktreePath: string; branch: string }[];
+  rescued?: { taskId: string; worktreePath: string; branch: string; note?: string }[];
 }

@@ -59,6 +59,11 @@ check_subject() {
   return 1
 }
 
+# T14803: RESCUE_SEEN / RESCUE_ONLY tell the project-hook runner below whether
+# this push carries only rescue/* refs (then the runner is time-bounded).
+RESCUE_SEEN=0
+RESCUE_ONLY=1
+
 # Read each ref-update line from stdin.
 while read -r local_ref local_sha remote_ref remote_sha; do
   # Branch deletion (push :branch) — nothing to validate.
@@ -69,10 +74,13 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   # T14803: a rescue push (rescue/<lane>/<task>) saves unsaved work before a
   # worktree is removed; its WIP commits were never meant to carry task IDs.
   # The ID check skips it so the rescue never fails; project hooks below still
-  # run on it. (Dec 10, 2026: rescue pushes for T12472 and T13103 were refused.)
+  # run on it, bounded by CLEO_RESCUE_HOOK_TIMEOUT seconds (default 30) so a
+  # slow hook cannot stop the rescue. (Dec 10, 2026: rescue pushes for T12472
+  # and T13103 were refused.)
   case "$remote_ref" in
-    refs/heads/rescue/*) continue ;;
+    refs/heads/rescue/*) RESCUE_SEEN=1; continue ;;
   esac
+  RESCUE_ONLY=0
 
   # Scan range: commits reachable from local_sha that are NOT reachable
   # from any remote ref. This is rebase-safe — after `git rebase origin/main`
@@ -153,10 +161,23 @@ if command -v cleo >/dev/null 2>&1; then
       ;;
   esac
   status=0
-  cleo hook run --source git --event pre-push -- "$@" < "$REF_INPUT" || status=$?
+  if [ "$RESCUE_SEEN" = 1 ] && [ "$RESCUE_ONLY" = 1 ]; then
+    # Rescue push: bound the project hooks. A timeout lets the rescue through
+    # with a loud warning (below); an explicit project verdict (exit 1) still blocks.
+    rescue_secs="${CLEO_RESCUE_HOOK_TIMEOUT:-30}"
+    cleo hook run --source git --event pre-push -- "$@" < "$REF_INPUT" &
+    hook_pid=$!
+    ( sleep "$rescue_secs"; kill "$hook_pid" 2>/dev/null ) >/dev/null 2>&1 &
+    watcher_pid=$!
+    wait "$hook_pid" || status=$?
+    kill "$watcher_pid" 2>/dev/null || true
+  else
+    cleo hook run --source git --event pre-push -- "$@" < "$REF_INPUT" || status=$?
+  fi
   case "$status" in
     0) ;;
     1) exit 1 ;; # An explicit project verdict/checker policy blocks.
+    143) ungated "the project hook runner timed out after ${rescue_secs:-?}s on a rescue push (CLEO_RESCUE_HOOK_TIMEOUT)" ;;
     *) ungated "the project hook runner failed (exit $status)" ;;
   esac
 else

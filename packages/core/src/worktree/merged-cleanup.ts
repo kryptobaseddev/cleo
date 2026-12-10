@@ -52,6 +52,7 @@ import { appendWorktreeAuditEntry, resolveWorktreeAuditActor } from './audit.js'
 import { ingestedWorkerReports, worktreeInUseProbe } from './in-use-probe.js';
 import { enumerateWorktrees } from './list.js';
 import { loadTaskEvidence } from './prune.js';
+import { PublishError } from './publish.js';
 import { rescueUnsavedWork } from './rescue.js';
 
 /** `task/T123` or `task/T123-slug`: the task id a branch belongs to. */
@@ -326,7 +327,12 @@ export async function cleanupMergedWork(
         if (rescue.branch)
           result.rescued = [
             ...(result.rescued ?? []),
-            { taskId, worktreePath: wt.path, branch: rescue.branch },
+            {
+              taskId,
+              worktreePath: wt.path,
+              branch: rescue.branch,
+              ...(rescue.hookNote ? { note: rescue.hookNote } : {}),
+            },
           ];
         onRemote = true;
       } catch (err) {
@@ -334,7 +340,9 @@ export async function cleanupMergedWork(
           result.worktrees,
           wt.path,
           taskId,
-          'rescue failed, kept: ' + (err instanceof Error ? err.message : String(err)),
+          (err instanceof PublishError && err.code === 'E_RESCUE_UNTRACKED'
+            ? 'kept, untracked files: '
+            : 'rescue failed, kept: ') + (err instanceof Error ? err.message : String(err)),
         );
         continue;
       }

@@ -851,3 +851,10 @@ Cleanup is now **on by default**. Set `CLEO_MERGE_SWEEP_CLEANUP=0` to opt out. I
 ```
 
 To load it, run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.cleo.sweep-merged.PROJECT.plist`. On Linux, use cron: `15 3 * * * cd /path/to/project && cleo worktree sweep-merged`.
+
+### Rescue safety (T14803, Chief of Staff Dev decision 2026-12-10)
+- The rescue commits and pushes **tracked changes only** (git add -u; there is no git add -A in the rescue path).
+- A worktree with an untracked file that .gitignore does not cover, or a staged new file, is **kept**: nothing is committed or pushed, and the sweep reports the paths (never the contents). Add the file to .gitignore, delete it, or commit it yourself, then sweep again. A file-name list of secrets always misses something and a secret pushed to GitHub cannot be taken back.
+- Project pre-push hooks run on a rescue push but are bounded by CLEO_RESCUE_HOOK_TIMEOUT (default 30 s). If a hook times out, the rescue goes through with a "NOT gated by project hooks" warning, and the sweep result carries a note on that rescued item. An explicit hook verdict (exit 1) still blocks the push and the worktree is kept.
+- Branch deletion applies only to tasks named by the merge and stored done or cancelled; a fully pushed branch of any other task is never touched.
+

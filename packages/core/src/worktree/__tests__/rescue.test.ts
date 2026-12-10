@@ -35,15 +35,20 @@ describe('rescueUnsavedWork (T14803)', () => {
   });
 
   it('commits uncommitted work (hooks skipped) and pushes it to rescue/<lane>/<task>, never force', () => {
-    const { deps, calls } = fake({ dirty: ' M a.ts\n?? new.ts\n', unpushed: [1] });
+    const { deps, calls } = fake({ dirty: ' M a.ts\nD  gone.ts\n', unpushed: [1] });
     const res = rescueUnsavedWork({ worktreePath: '/w', taskId: 't9', lane: 'Vida Peps', deps });
     expect(res).toMatchObject({
       status: 'rescued',
       branch: 'rescue/vida-peps/T9',
       committed: true,
-      dirtyFiles: ['a.ts', 'new.ts'],
+      dirtyFiles: ['a.ts', 'gone.ts'],
     });
     expect(calls.find((a) => a.includes('commit'))).toContain('--no-verify');
+    // Tracked files only: add -u, never add -A (an untracked secret must not be committed).
+    expect(calls.find((a) => a[0] === 'add')).toEqual(['add', '-u']);
+    expect(
+      calls.some((a) => a.includes('-A') || a.includes('--all') || a.join(' ') === 'add .'),
+    ).toBe(false);
     const push = calls.find((a) => a.includes('push')) ?? [];
     expect(push.slice(-3)).toEqual(['push', 'origin', 'HEAD:refs/heads/rescue/vida-peps/T9']);
     expect(push.some((a) => a.includes('force') || a.startsWith('+'))).toBe(false);
@@ -83,8 +88,64 @@ describe('rescueUnsavedWork (T14803)', () => {
     );
   });
 
+  it('a worktree with an untracked, non-ignored file is refused: nothing committed or pushed, paths named', () => {
+    const { deps, calls } = fake({
+      dirty: ' M a.ts\n?? .env.local\n?? notes/key.pem\n',
+      unpushed: [1],
+    });
+    let err: unknown;
+    try {
+      rescueUnsavedWork({ worktreePath: '/w', taskId: 'T10', lane: 'cleo', deps });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toMatchObject({ code: 'E_RESCUE_UNTRACKED' });
+    const message = String((err as Error).message);
+    expect(message).toContain('.env.local');
+    expect(message).toContain('notes/key.pem');
+    expect(message).toContain('contents were not read');
+    // Only git status ran: no add, commit, push, and no read of any file.
+    expect(calls.every((a) => a[0] === 'status')).toBe(true);
+  });
+
+  it('a staged new file is refused like an untracked one, and a dry run refuses too', () => {
+    const { deps, calls } = fake({ dirty: 'A  staged-secret.txt\n' });
+    for (const dryRun of [false, true]) {
+      expect(() =>
+        rescueUnsavedWork({ worktreePath: '/w', taskId: 'T11', lane: 'cleo', deps, dryRun }),
+      ).toThrow(/staged-secret\.txt/);
+    }
+    expect(calls.some((a) => a[0] === 'add' || a[0] === 'commit' || a.includes('push'))).toBe(
+      false,
+    );
+  });
+
+  it('names at most 20 paths and counts the rest', () => {
+    const many = Array.from({ length: 25 }, (_, i) => '?? f' + i + '.txt').join('\n') + '\n';
+    const { deps } = fake({ dirty: many });
+    expect(() =>
+      rescueUnsavedWork({ worktreePath: '/w', taskId: 'T12', lane: 'cleo', deps }),
+    ).toThrow(/25 untracked.*\(\+5 more\)/);
+  });
+
+  it('reports a push the project hook did not gate', () => {
+    const { deps } = fake({
+      unpushed: [1],
+      push: [
+        {
+          code: 0,
+          stdout: '',
+          stderr: 'cleo pre-push: WARNING: push NOT gated by project hooks: timed out',
+        },
+      ],
+    });
+    expect(
+      rescueUnsavedWork({ worktreePath: '/w', taskId: 'T13', lane: 'cleo', deps }).hookNote,
+    ).toMatch(/did not gate/);
+  });
+
   it('uses a fallback identity only when none is configured', () => {
-    const { deps, calls } = fake({ dirty: '?? x\n', email: '' });
+    const { deps, calls } = fake({ dirty: ' M x\n', email: '' });
     rescueUnsavedWork({ worktreePath: '/w', taskId: 'T6', lane: 'cleo', deps });
     expect(calls.find((a) => a.includes('commit'))).toContain('user.email=cleo-rescue@localhost');
     expect(rescueBranchName('', 't7')).toBe('rescue/project/T7');
