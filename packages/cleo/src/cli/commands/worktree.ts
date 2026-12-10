@@ -27,6 +27,9 @@
  *       worktree owned by the given task ID.
  *
  *   cleo worktree preserve-reports [--dry-run]
+ *
+ *   cleo worktree publish [taskId] [--path <dir>] [--base <branch>] [--no-pr] [--dry-run]
+ *       Push the task branch and open its draft PR (T14775).
  *     — store each worktree's `temp/cleo-worker-report.txt` on its task
  *       (T14694); never deletes.
  *
@@ -483,6 +486,61 @@ const preserveReportsCommand = defineCommand({
   },
 });
 
+/**
+ * ` cleo worktree publish` — push the task branch and open its draft PR at
+ * the first commit. Fast-forward only, no prompt, gh's credential helper per
+ * command, a timeout, and a PR lookup before every create retry (T14775).
+ *
+ * @example
+ * ```sh
+ * cleo worktree publish            # inside the task worktree
+ * cleo worktree publish T1234 --path ../wt/T1234 --dry-run
+ * ```
+ *
+ * @task T14775
+ */
+const publishCommand = defineCommand({
+  meta: {
+    name: 'publish',
+    description:
+      'Push the task branch (never main, never force) and open a draft PR if none is open; reports unpushed commits.',
+  },
+  args: {
+    taskId: {
+      type: 'positional',
+      description: 'Task id (default: from the task/T#### branch)',
+      required: false,
+    },
+    path: { type: 'string', description: 'Task worktree (default: current directory)' },
+    base: { type: 'string', description: 'PR base branch (default: origin default branch)' },
+    title: { type: 'string', description: 'PR title' },
+    'no-pr': { type: 'boolean', description: 'Push only; open no PR', default: false },
+    'dry-run': {
+      type: 'boolean',
+      description: 'Report what would happen without pushing',
+      default: false,
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'worktree',
+      'publish',
+      {
+        ...(typeof args.taskId === 'string' && args.taskId.length > 0
+          ? { taskId: args.taskId }
+          : {}),
+        ...(typeof args.path === 'string' && args.path.length > 0 ? { path: args.path } : {}),
+        ...(typeof args.base === 'string' && args.base.length > 0 ? { base: args.base } : {}),
+        ...(typeof args.title === 'string' && args.title.length > 0 ? { title: args.title } : {}),
+        noPr: args['no-pr'] === true,
+        dryRun: args['dry-run'] === true,
+      },
+      { command: 'worktree-publish', operation: 'worktree.publish' },
+    );
+  },
+});
+
 /** Recognised `--source` values for the adopt subcommand. */
 const VALID_ADOPT_SOURCES = ['claude-agent', 'manual', 'adopted'] as const;
 
@@ -601,6 +659,7 @@ export const worktreeCommand = defineCommand({
     destroy: destroyCommand,
     'force-unlock': forceUnlockCommand,
     'preserve-reports': preserveReportsCommand,
+    publish: publishCommand,
   },
   // Early-return when a subcommand was matched; citty still invokes the
   // parent run() after the subcommand finishes which would otherwise

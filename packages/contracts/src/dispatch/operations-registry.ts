@@ -10179,6 +10179,46 @@ export const OPERATIONS: OperationDef[] = [
       },
     ] satisfies ParamDef[],
   },
+  // T14775 — push a task branch and open its draft PR at the first commit
+  {
+    gateway: 'mutate',
+    domain: 'worktree',
+    operation: 'publish',
+    description:
+      'worktree.publish (mutate) — push the task branch (fast-forward only, no prompt, gh credential helper per command, timeout) and open a draft PR if none is open, looking for one before every create retry. Reports commits on no remote before the push. Never pushes main, never force-pushes (T14775).',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Task id; derived from the task/T#### branch when omitted',
+      },
+      {
+        name: 'path',
+        type: 'string',
+        required: false,
+        description: 'Task worktree; defaults to the current directory',
+      },
+      {
+        name: 'base',
+        type: 'string',
+        required: false,
+        description: 'PR base branch; defaults to origin default branch',
+      },
+      { name: 'title', type: 'string', required: false, description: 'PR title' },
+      { name: 'noPr', type: 'boolean', required: false, description: 'Push only; open no PR' },
+      {
+        name: 'dryRun',
+        type: 'boolean',
+        required: false,
+        description: 'Report what would happen without pushing',
+      },
+    ] satisfies ParamDef[],
+  },
   // T9804 — Claude Code Agent isolation:worktree bridge (adopt)
   {
     gateway: 'mutate',

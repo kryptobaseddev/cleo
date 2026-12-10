@@ -2814,6 +2814,11 @@ export { listWorktrees } from './worktree/list.js';
 // Preserve stray worker reports as task attachments (T14694)
 export { preserveWorkerReports } from './worktree/preserve-reports.js';
 export { pruneOrphanedWorktreesByStatus } from './worktree/prune.js';
+export type {
+  PublishTaskBranchOpts,
+  PublishTaskBranchResult,
+} from './worktree/publish.js';
+export { PublishError, publishTaskBranch, publishTaskBranchOp } from './worktree/publish.js';
 export type { SentinelWorktreeEntry, SentinelWorktreeSource } from './worktree/sentinel-index.js';
 // Worktree sentinel index — in-project worktrees.json tracking (T9804 / D009)
 export {

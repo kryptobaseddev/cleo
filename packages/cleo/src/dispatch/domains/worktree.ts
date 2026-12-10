@@ -57,6 +57,7 @@ import {
   listWorktrees,
   preserveWorkerReports,
   pruneOrphanedWorktreesByStatus,
+  publishTaskBranchOp,
   recoverPartialWorktree,
   worktreeProcessUse,
 } from '@cleocode/core/internal';
@@ -379,6 +380,32 @@ export class WorktreeHandler implements DomainHandler {
             startTime,
           );
         }
+        case 'publish': {
+          const result = await publishTaskBranchOp({
+            worktreePath:
+              typeof params?.['path'] === 'string' && params['path'].length > 0
+                ? (params['path'] as string)
+                : process.cwd(),
+            ...(typeof params?.['taskId'] === 'string' && params['taskId'].length > 0
+              ? { taskId: params['taskId'] as string }
+              : {}),
+            ...(typeof params?.['base'] === 'string' && params['base'].length > 0
+              ? { base: params['base'] as string }
+              : {}),
+            ...(typeof params?.['title'] === 'string' && params['title'].length > 0
+              ? { title: params['title'] as string }
+              : {}),
+            noPr: params?.['noPr'] === true,
+            dryRun: params?.['dryRun'] === true,
+          });
+          return wrapResult(
+            result as Parameters<typeof wrapResult>[0],
+            'mutate',
+            'worktree',
+            operation,
+            startTime,
+          );
+        }
         default:
           return unsupportedOp('mutate', 'worktree', operation, startTime);
       }
@@ -397,7 +424,7 @@ export class WorktreeHandler implements DomainHandler {
   getSupportedOperations(): { query: string[]; mutate: string[] } {
     return {
       query: ['list'],
-      mutate: ['adopt', 'destroy', 'prune', 'forceUnlock', 'preserveReports'],
+      mutate: ['adopt', 'destroy', 'prune', 'forceUnlock', 'preserveReports', 'publish'],
     };
   }
 }
