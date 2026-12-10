@@ -156,8 +156,16 @@ const requestCommand = defineCommand({
   args: {
     pr: prArg,
     task: { type: 'string', description: 'Task ids, comma-separated', required: true },
-    reviewer: { type: 'string', description: 'The reviewer agent id (e.g. axiom-dev)', required: true },
-    withdraw: { type: 'boolean', description: 'Remove this reviewer again (needs --reason)', default: false },
+    reviewer: {
+      type: 'string',
+      description: 'The reviewer agent id (e.g. axiom-dev)',
+      required: true,
+    },
+    withdraw: {
+      type: 'boolean',
+      description: 'Remove this reviewer again (needs --reason)',
+      default: false,
+    },
     reason: { type: 'string', description: 'Why the reviewer is withdrawn (audited)' },
   },
   async run({ args }) {
