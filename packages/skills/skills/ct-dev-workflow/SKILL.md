@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.17.1
+version: 3.17.3
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.17.1
+  version: 3.17.3
   tier: core
   install: harness
   covers:
@@ -404,7 +404,7 @@ once and never rerun. The review is judged first: a head whose review check
 has gaps gets at most one infra rerun, and each decision states the review
 state (`review: ready` or `gaps: ...`) before the rerun decision. Nothing merges while main's latest push run is red except
 a PR labelled `main-fix`; `Merge-After: #<n>` holds a PR until PR n merged.
-A PR body line `Reviewer: <agent-id>` names who must review it: the train holds the PR until that agent has a `met` verdict on the current head, and another agent's verdict does not release it (a push makes the verdict stale).
+A PR body line `Reviewer: <agent-id>` names who must review it: the train holds the PR until that agent has a `met` verdict on the current head, and another agent's verdict does not release it (a push makes the verdict stale). To name the reviewer where editing the PR body cannot remove them, run `cleo review request <pr> --task T#### --reviewer <agent>`; the train holds the PR for stored and body-named reviewers alike. `--withdraw --reason "..."` releases one and is audited. The `Reviewer:` line may be a heading, bold or backticked, and a trailing note after the name is ignored.
 Once the merge commit has a completed push run, the train runs the merge sweep
 for the PR. One train runs per repository, and a train that stops says so.
 
