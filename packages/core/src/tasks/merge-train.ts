@@ -31,6 +31,10 @@
  * 8. The PR body's `Closes:`/`Refs:` lines must resolve (a bare `Refs:` line
  *    links nothing).
  * 9. A train that stops (crash, lost lock) says so, now or on the next run.
+ * 10. A PR whose body has a `Reviewer: <agent>` line waits for that reviewer
+ *    (T14806, charter 4b): the PR does not merge until each named reviewer has
+ *    a `met` verdict on the current head; another agent's verdict never
+ *    stands in. Without the line nothing changes.
  *
  * While main's latest completed push run is red, nothing merges except a PR
  * labelled {@link MAIN_FIX_LABEL}.
@@ -142,6 +146,16 @@ export interface MergeTrainDeps {
     prNumber: number,
     lines: ReadonlyArray<{ taskId: string; acs: string[] }>,
   ): Promise<Array<ReviewJudgement & { taskId: string }>>;
+  /**
+   * The agent ids with a counted `met` verdict on `headSha` for any of the PR's tasks (T14806).
+   * Absent means the verdicts cannot be read, which holds a PR that names a reviewer.
+   */
+  reviewersWithMetVerdict?(
+    root: string,
+    prNumber: number,
+    taskIds: readonly string[],
+    headSha: string,
+  ): Promise<string[]>;
   /** `cleo done --from-merge <pr> --dry-run`. */
   closureDryRun(root: string, prNumber: number): Promise<MergeSweepResult>;
   /** `cleo done --from-merge <pr>`: the merge sweep for one PR. */
@@ -239,6 +253,34 @@ export interface MergeTrainOptions {
 }
 
 const MERGE_AFTER_LINE = /^[ \t>*-]*Merge-After[ \t]*:[ \t]*#?(\d+)/gim;
+const REVIEWER_LINE = /^[ \t>*-]*Reviewers?[ \t]*:[ \t]*(.+)$/gim;
+
+/** An agent name as the gate compares it: lower case, runs of other characters as one dash. */
+export function normalizeReviewerName(name: string): string {
+  return name
+    .trim()
+    .replace(/^@/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+/**
+ * The reviewers a body's `Reviewer: <agent>[, <agent>]` lines name (T14806), each
+ * normalised with {@link normalizeReviewerName}; an empty line names nobody.
+ *
+ * @param body - The PR body.
+ * @returns The distinct normalised names, in order.
+ */
+export function parseNamedReviewers(body: string): string[] {
+  const names: string[] = [];
+  for (const m of body.matchAll(REVIEWER_LINE))
+    for (const part of (m[1] ?? '').split(/[,;]|\band\b/i)) {
+      const n = normalizeReviewerName(part);
+      if (n !== '' && !names.includes(n)) names.push(n);
+    }
+  return names;
+}
 
 /**
  * The PRs a body's `Merge-After: #<n>` lines say must merge first.
@@ -494,6 +536,28 @@ async function judgePr(
       action: 'rerun',
       reason: `${said}; infra-only red (${ci.failing.map((j) => j.name).join(', ')}); rerun ${n + 1} of ${limit}`,
     };
+  }
+  const named = parseNamedReviewers(pr.body);
+  if (reviewed && named.length > 0) {
+    if (deps.reviewersWithMetVerdict === undefined)
+      return skip(
+        `waiting for named reviewer(s) ${named.join(', ')}: verdicts cannot be read here`,
+      );
+    const have = new Set(
+      (
+        await deps.reviewersWithMetVerdict(
+          root,
+          pr.number,
+          directives.map((x) => x.taskId),
+          pr.headSha,
+        )
+      ).map(normalizeReviewerName),
+    );
+    const missing = named.filter((n) => !have.has(n));
+    if (missing.length > 0)
+      return skip(
+        `waiting for named reviewer ${missing.join(', ')}: no met verdict from them on head ${pr.headSha.slice(0, 9)}; another reviewer's verdict does not release the merge`,
+      );
   }
   if (!reviewed) return skip(`review check: ${gaps.join('; ')}`);
   const dry = await deps.closureDryRun(root, pr.number);
@@ -820,6 +884,20 @@ export async function defaultMergeTrainDeps(root: string): Promise<MergeTrainDep
       for (const line of lines)
         checks.push(...(await checkPrReviews(r, prNumber, [line.taskId], { acs: line.acs })));
       return checks;
+    },
+    async reviewersWithMetVerdict(r, prNumber, taskIds, headSha) {
+      const { reviewVerdictsFor } = await import('./review-verdict.js');
+      const agents: string[] = [];
+      for (const taskId of taskIds)
+        for (const v of await reviewVerdictsFor(r, taskId, prNumber))
+          if (
+            v.headSha === headSha &&
+            v.verdict === 'met' &&
+            v.shadow !== true &&
+            v.reviewer.agentId
+          )
+            agents.push(v.reviewer.agentId);
+      return agents;
     },
     closureDryRun: (r, prNumber) =>
       sweepMergedClosures(r, { force: true, prNumbers: [prNumber], dryRun: true }),
