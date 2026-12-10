@@ -17,7 +17,9 @@ import {
   MergeTrainApiError,
   type MergeTrainDeps,
   type MergeTrainGitHub,
+  normalizeReviewerName,
   parseMergeAfter,
+  parseNamedReviewers,
   rerunSafeConcurrency,
   runMergeTrain,
   type TrainJob,
@@ -126,6 +128,8 @@ let gaps: Map<number, string[]>;
 let reviewedHead: Map<number, string>;
 let closures: Map<number, Partial<MergeSweepResult['prs'][number]>>;
 let swept: number[];
+/** Agent ids holding a met verdict, by PR head sha (T14806). */
+let metOnHead: Map<string, string[]>;
 
 function deps(): MergeTrainDeps {
   return {
@@ -138,6 +142,9 @@ function deps(): MergeTrainDeps {
         met: l.acs,
         gaps: (gaps.get(pr) ?? []).map((reason) => ({ ac: 'AC1', kind: 'stale' as const, reason })),
       }));
+    },
+    async reviewersWithMetVerdict(_r, _pr, _tasks, head) {
+      return metOnHead.get(head) ?? [];
     },
     async closureDryRun(_r, pr) {
       const outcomes: MergeTaskOutcome[] = [{ taskId: 'T1', acs: ['AC1'], action: 'closed' }];
@@ -197,6 +204,7 @@ beforeEach(() => {
   reviewedHead = new Map();
   closures = new Map();
   swept = [];
+  metOnHead = new Map();
 });
 
 describe('dry run (AC1)', () => {
@@ -586,5 +594,74 @@ describe('no silent death (rule 9)', () => {
     expect(
       JSON.parse(readFileSync(join(root, '.cleo', 'merge-train-state.json'), 'utf-8')).running,
     ).toBeUndefined();
+  });
+});
+
+describe('a named reviewer holds the merge (rule 10, T14806)', () => {
+  beforeEach(() => mainGreen());
+
+  it('parses Reviewer: lines into normalised names', () => {
+    expect(parseNamedReviewers('Closes: T1 AC1\nReviewer: Axiom Dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('- reviewers: @EscapePlan-Dev, axiom_dev and Vida Dev')).toEqual([
+      'escapeplan-dev',
+      'axiom-dev',
+      'vida-dev',
+    ]);
+    expect(parseNamedReviewers('Closes: T1 AC1\nThe reviewer: is nice')).toEqual([]);
+    expect(parseNamedReviewers('Reviewer:   ')).toEqual([]);
+    expect(normalizeReviewerName(' Axiom Dev ')).toBe('axiom-dev');
+  });
+
+  it('with no named reviewer a non-author verdict still releases the merge', async () => {
+    pr(10, sha('b'));
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    expect((await decision(10, true))?.action).toBe('merged');
+  });
+
+  it('waits while the named reviewer has no verdict, even when another agent has a met verdict', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    metOnHead.set(sha('b'), ['escapeplan-dev']);
+    const d = await decision(10, true);
+    expect(d?.action).toBe('skip');
+    expect(d?.reason).toContain('waiting for named reviewer axiom-dev');
+    expect(github.merges).toEqual([]);
+  });
+
+  it('merges once the named reviewer has a met verdict on the current head', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: Axiom Dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    metOnHead.set(sha('b'), ['axiom-dev']);
+    const d = await decision(10, true);
+    expect(d?.action).toBe('merged');
+    expect(github.merges).toEqual([{ pr: 10, head: sha('b') }]);
+  });
+
+  it('a met verdict on an old head does not count after a push', async () => {
+    pr(10, sha('c'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    github.addRun(10, sha('c'), [{ name: 'CI' }]);
+    metOnHead.set(sha('b'), ['axiom-dev']);
+    const d = await decision(10, true);
+    expect(d?.action).toBe('skip');
+    expect(d?.reason).toContain('no met verdict from them on head ccccccccc');
+  });
+
+  it('every named reviewer is needed', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev, escapeplan-dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    metOnHead.set(sha('b'), ['axiom-dev']);
+    expect((await decision(10))?.reason).toContain('waiting for named reviewer escapeplan-dev');
+    metOnHead.set(sha('b'), ['axiom-dev', 'escapeplan-dev']);
+    expect((await decision(10))?.action).toBe('merge');
+  });
+
+  it('holds a PR that names a reviewer when verdicts cannot be read', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    const d = deps();
+    delete d.reviewersWithMetVerdict;
+    const r = await runMergeTrain(root, { execute: true }, d);
+    expect(r.decisions[0]?.action).toBe('skip');
+    expect(github.merges).toEqual([]);
   });
 });
