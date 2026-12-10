@@ -3013,7 +3013,16 @@ describe('closure waivers clear exactly their own blocker (T14812)', () => {
 
     const { recordClosureWaiver } = await import('../closure-waiver.js');
     const { waiver } = await recordClosureWaiver(
-      { taskId: id, gate: 'pr-unverified', approvedBy: 'Keaton', reason: REASON },
+      {
+        blockerCodes: async () =>
+          (
+            await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps: preActions(id) })
+          ).blockers.map((b) => b.code),
+        taskId: id,
+        gate: 'pr-unverified',
+        approvedBy: 'Keaton',
+        reason: REASON,
+      },
       root,
       env.accessor,
     );
@@ -3031,7 +3040,16 @@ describe('closure waivers clear exactly their own blocker (T14812)', () => {
     const id = await seedTask(['Change src/a.ts to return 2']);
     const { recordClosureWaiver } = await import('../closure-waiver.js');
     await recordClosureWaiver(
-      { taskId: id, gate: 'ac-mapping-needed', approvedBy: 'Keaton', reason: REASON },
+      {
+        blockerCodes: async () =>
+          (await deriveTaskEvidence(id, { projectRoot: root, cwd: root })).blockers.map(
+            (b) => b.code,
+          ),
+        taskId: id,
+        gate: 'ac-mapping-needed',
+        approvedBy: 'Keaton',
+        reason: REASON,
+      },
       root,
       env.accessor,
     );
@@ -3058,7 +3076,16 @@ describe('closure waivers clear exactly their own blocker (T14812)', () => {
 
     const { recordClosureWaiver } = await import('../closure-waiver.js');
     const { waiver } = await recordClosureWaiver(
-      { taskId: id, gate: 'ac-mapping-needed', approvedBy: 'Keaton', reason: REASON },
+      {
+        blockerCodes: async () =>
+          (await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps })).blockers.map(
+            (b) => b.code,
+          ),
+        taskId: id,
+        gate: 'ac-mapping-needed',
+        approvedBy: 'Keaton',
+        reason: REASON,
+      },
       root,
       env.accessor,
     );
