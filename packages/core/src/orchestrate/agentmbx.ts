@@ -126,6 +126,55 @@ export interface AgentMbxClient {
 export const AGENTMBX_TIMEOUT_MS = 3_000;
 
 /**
+ * True when a client warning says the agentmbx call was killed (the 3 s limit
+ * above), as opposed to an answer: the sender may retry a timed-out send with
+ * the same idempotency key (T14807).
+ */
+export function isMbxTimeoutWarning(warning: string): boolean {
+  return /\(exit killed\)/.test(warning);
+}
+
+/** Waits before each retry of a timed-out send (3 attempts in all). */
+export const SEND_RETRY_BACKOFF_MS: readonly number[] = [500, 2_000];
+
+/** Test seams for {@link sendWithRetry}. */
+export interface SendRetryOptions {
+  /** Waits between attempts, in ms; defaults to {@link SEND_RETRY_BACKOFF_MS}. */
+  backoffMs?: readonly number[];
+  /** Replaces the real wait. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Send one message, retrying a TIMED-OUT call with backoff (T14807).
+ *
+ * Retrying is safe only with an idempotency key, so a send without one is
+ * never retried. Any answer, including a refusal, is final.
+ *
+ * @param client - The mailbox client.
+ * @param input - The message; set idempotencyKey to allow retries.
+ * @param retry - Backoff and sleep overrides.
+ * @returns The last outcome and how many sends were made.
+ */
+export async function sendWithRetry(
+  client: AgentMbxClient,
+  input: MbxSendInput,
+  retry?: SendRetryOptions,
+): Promise<{ outcome: MbxOutcome<{ id: string | null }>; attempts: number }> {
+  const backoff = input.idempotencyKey ? (retry?.backoffMs ?? SEND_RETRY_BACKOFF_MS) : [];
+  const sleep = retry?.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+  let attempts = 0;
+  for (;;) {
+    attempts += 1;
+    const outcome = await client.send(input);
+    if (outcome.ok || !isMbxTimeoutWarning(outcome.warning)) return { outcome, attempts };
+    const wait = backoff[attempts - 1];
+    if (wait === undefined) return { outcome, attempts };
+    await sleep(wait);
+  }
+}
+
+/**
  * The agentmbx binary to run. CLEO_AGENTMBX_BIN wins; else the launcher at
  * ~/.local/share/agentmbx/bin/agentmbx when it exists, called by absolute path
  * so no version-manager shim (mise) adds its startup to every call; else

@@ -1014,6 +1014,64 @@ describe('Orca canonical worker report ingress', () => {
     ).toEqual([first.reportDelivery?.key, first.reportDelivery?.key]);
   });
 
+  describe('a timed-out report send (T14807)', () => {
+    function timingOutClient(timeouts: number) {
+      let left = timeouts;
+      const runner = vi.fn(async (args: readonly string[]) =>
+        args[0] === 'send' && left-- > 0
+          ? { exitCode: null, stdout: '', stderr: '', missing: false }
+          : runMbxFixture(args),
+      );
+      return { runner, client: createAgentMbxClient(runner) };
+    }
+    const sendKeys = (runner: ReturnType<typeof timingOutClient>['runner']) =>
+      runner.mock.calls
+        .filter(([args]) => args[0] === 'send')
+        .map(([args]) => args[args.indexOf('--idempotency-key') + 1]);
+
+    it('is retried with backoff and the same key, and delivered once', async () => {
+      fixtureMail.failBefore = true;
+      const first = await ingest();
+      expect(first.reportDelivery?.state).toBe('pending');
+      fixtureMail.failBefore = false;
+      const { runner, client } = timingOutClient(2);
+      const sleep = vi.fn(async () => {});
+      const delivered = await relayOrcaWorkerReport(record.recordId, env.tempDir, client, {
+        sleep,
+      });
+      expect(delivered.reportDelivery).toMatchObject({ state: 'delivered', lastError: null });
+      expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([500, 2000]);
+      expect(sendKeys(runner)).toEqual(Array(3).fill(first.reportDelivery?.key));
+      expect(fixtureMail.bodies.size).toBe(1);
+    });
+
+    it('that never answers stays stored and pending, flagged UNDELIVERED with the retry command', async () => {
+      fixtureMail.failBefore = true;
+      await ingest();
+      fixtureMail.failBefore = false;
+      const { runner, client } = timingOutClient(99);
+      const sleep = vi.fn(async () => {});
+      const kept = await relayOrcaWorkerReport(record.recordId, env.tempDir, client, { sleep });
+      expect(kept.reportDelivery?.state).toBe('pending');
+      expect(kept.reportDelivery?.lastError).toMatch(/^UNDELIVERED: .*T001 after 3 attempts/);
+      expect(kept.reportDelivery?.lastError).toContain('relay-report ' + record.recordId);
+      expect(sendKeys(runner)).toHaveLength(3);
+      expect(fixtureMail.bodies.size).toBe(0);
+      expect((await listWorkerRecords(env.tempDir))[0]?.reportDelivery?.state).toBe('pending');
+    });
+
+    it('is not retried when the mailbox answers with a refusal', async () => {
+      fixtureMail.failBefore = true;
+      await ingest();
+      const { runner, client } = timingOutClient(0);
+      const sleep = vi.fn(async () => {});
+      const kept = await relayOrcaWorkerReport(record.recordId, env.tempDir, client, { sleep });
+      expect(kept.reportDelivery?.state).toBe('pending');
+      expect(sleep).not.toHaveBeenCalled();
+      expect(sendKeys(runner)).toHaveLength(1);
+    });
+  });
+
   it('replays the provider key after a crash between mail acceptance and saving its acknowledgement', async () => {
     const workers = await import('../worker-records.js');
     const crash = vi
