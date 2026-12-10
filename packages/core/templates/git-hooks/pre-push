@@ -66,6 +66,14 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     continue
   fi
 
+  # T14803: a rescue push (rescue/<lane>/<task>) saves unsaved work before a
+  # worktree is removed; its WIP commits were never meant to carry task IDs.
+  # The ID check skips it so the rescue never fails; project hooks below still
+  # run on it. (Dec 10, 2026: rescue pushes for T12472 and T13103 were refused.)
+  case "$remote_ref" in
+    refs/heads/rescue/*) continue ;;
+  esac
+
   # Scan range: commits reachable from local_sha that are NOT reachable
   # from any remote ref. This is rebase-safe — after `git rebase origin/main`
   # the new base commits (which include release-ship / chore(changelog) /

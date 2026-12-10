@@ -337,4 +337,41 @@ describe('T13577 — commit-msg accepts the cleo init commit by exact subject', 
     const r = spawnSync('/bin/sh', [COMMIT_MSG, file], { cwd: dir, encoding: 'utf-8' });
     expect(r.status).toBe(1);
   });
+
+  it('skips the task-ID check for a rescue/* push, and still checks other refs in the same push (T14803)', () => {
+    const { workDir } = makeRepoWithOrigin();
+    const initial = commit(workDir, 'T1: initial');
+    execFileSync('git', ['-C', workDir, 'push', '-q', '--no-verify', 'origin', 'main']);
+    const wip = commit(workDir, 'wip: unsaved work', 'b.txt');
+
+    const rescue = runHook(
+      workDir,
+      'refs/heads/main ' + wip + ' refs/heads/rescue/cleo/T12472 ' + ZERO_SHA + '\n',
+    );
+    expect(rescue.stderr).not.toMatch(/missing task IDs/);
+    expect(rescue.status).toBe(0);
+
+    const mixed = runHook(
+      workDir,
+      'refs/heads/main ' +
+        wip +
+        ' refs/heads/rescue/cleo/T12472 ' +
+        ZERO_SHA +
+        '\n' +
+        'refs/heads/main ' +
+        wip +
+        ' refs/heads/main ' +
+        initial +
+        '\n',
+    );
+    expect(mixed.status).toBe(1);
+    expect(mixed.stderr).toContain(wip);
+
+    // A ref that only contains "rescue" is not a rescue push.
+    const lookalike = runHook(
+      workDir,
+      'refs/heads/main ' + wip + ' refs/heads/task/rescue/T1 ' + ZERO_SHA + '\n',
+    );
+    expect(lookalike.status).toBe(1);
+  });
 });
