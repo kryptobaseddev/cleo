@@ -59,6 +59,7 @@ import {
   ghEnv,
   judgeMergedPr,
   lockHolds,
+  looseMergeDirectives,
   MERGE_CLOSE_AUDIT_ACTION,
   MERGE_SWEEP_INTERVAL_MS,
   MERGE_SWEEP_LOCK_STALE_MS,
@@ -71,6 +72,7 @@ import {
   mergeSweepSpawnAllowed,
   newestStatus,
   parseMergeDirectives,
+  rewriteMergeDirectives,
   stealStaleLock,
   sweepMergedClosures,
   sweepRegisteredProjects,
@@ -767,6 +769,46 @@ describe('PR body lines (T14101)', () => {
     expect(errors).toHaveLength(3);
     expect(errors[0]).toMatch(/Closes: T#### AC1,AC2/);
     expect(errors[2]).toMatch(/T3 is named on more than one/);
+  });
+});
+
+describe('malformed lines name the exact rewrite (T14774, Vida lessons 2026-12-10)', () => {
+  it('keeps the strict grammar but says what to write for each Vida form', () => {
+    const bare = parseMergeDirectives('Closes: T2660');
+    expect(bare.directives).toEqual([]);
+    expect(bare.errors[0]).toMatch(/rewrite as: Closes: T2660 AC…/);
+    const multi = parseMergeDirectives('Closes: T2593, T2594');
+    expect(multi.errors[0]).toMatch(/rewrite as: Closes: T2593 AC… \| Closes: T2594 AC…/);
+    const prose = parseMergeDirectives('Refs: T2663, T2664 (supersedes #1165, #1166)');
+    expect(prose.errors[0]).toMatch(/Refs: T2663 AC… \| Refs: T2664 AC…/);
+    const twice = parseMergeDirectives('Closes: T2609 AC1,AC2,AC3,AC4\nRefs: T2609 AC5');
+    expect(twice.directives).toHaveLength(1);
+    expect(twice.errors[0]).toMatch(/rewrite as: Closes: T2609 AC1,AC2,AC3,AC4,AC5/);
+  });
+
+  it('reads every CLEO item loosely and folds a task named twice', () => {
+    expect(
+      looseMergeDirectives('Refs: T1 AC1\nCloses: T1 AC2\nCloses: T2, T3 AC1 (note)\nCloses #9'),
+    ).toEqual([
+      { kind: 'closes', taskId: 'T1', acs: ['AC1', 'AC2'] },
+      { kind: 'closes', taskId: 'T2', acs: [] },
+      { kind: 'closes', taskId: 'T3', acs: ['AC1'] },
+    ]);
+  });
+
+  it('expands a bare id to the task criteria from the store', async () => {
+    const id = await seedTask(['first criterion', 'second criterion']);
+    expect(await rewriteMergeDirectives(root, `Closes: ${id}, T999999 (supersedes #1)`)).toEqual([
+      `Closes: ${id} AC1,AC2`,
+      'Closes: T999999 AC…',
+    ]);
+  });
+
+  it('the sweep reports the exact rewrite when a merged PR closes nothing', async () => {
+    const id = await seedTask(['first criterion']);
+    const { deps } = fakeDeps([pr(41, `Closes: ${id}`)]);
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.prs[0]?.closesNothing).toMatch(new RegExp(`Exact rewrite: Closes: ${id} AC1`));
   });
 });
 

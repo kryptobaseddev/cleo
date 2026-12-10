@@ -360,6 +360,108 @@ async function currentTexts(
 
 const DIRECTIVE_LINE = /^[ \t>*-]*(Closes|Refs)[ \t]*:[ \t]*(.*)$/gim;
 const DIRECTIVE_PAYLOAD = /^(T\d+)\s+(AC\d+(?:\s*,\s*AC\d+)*)\s*$/i;
+/**
+ * One loosely written task item (T14774): a task id, optional criteria
+ * (comma- or space-separated), an optional separator. Used only to build the
+ * exact rewrite of a malformed line; the stored grammar stays strict
+ * (council 2026-12-10, KEEP: one task per line, every criterion named).
+ */
+const LOOSE_ITEM = /^\s*(T\d+)\b(?:[\s:]+(AC\d+(?:\s*[,\s]\s*AC\d+)*)\b)?\s*(?:[,;&+]|\band\b)?/i;
+
+/** A task item read loosely from a CLEO line (T14774); `acs` is empty for a bare id. */
+export interface LooseDirectiveItem {
+  /** `closes` or `refs`, from the line's keyword. */
+  kind: MergeDirective['kind'];
+  /** The task the item names. */
+  taskId: string;
+  /** Criteria written for it, or empty when the line named none. */
+  acs: string[];
+}
+
+/** Read a payload's task items loosely (T14774); stops at the first non-item text. */
+function looseItems(kind: MergeDirective['kind'], payload: string): LooseDirectiveItem[] {
+  const items: LooseDirectiveItem[] = [];
+  let rest = payload;
+  for (;;) {
+    const match = LOOSE_ITEM.exec(rest);
+    if (!match || match[0].length === 0) break;
+    const acs = (match[2] ?? '')
+      .split(/[\s,]+/)
+      .filter((a) => a.length > 0)
+      .map((a) => a.toUpperCase());
+    items.push({ kind, taskId: (match[1] ?? '').toUpperCase(), acs: [...new Set(acs)] });
+    rest = rest.slice(match[0].length);
+  }
+  return items;
+}
+
+/**
+ * Every CLEO `Closes:` / `Refs:` task item in a body, read loosely and folded
+ * per task (T14774): `closes` wins over `refs`, criteria are unioned, and a
+ * bare id anywhere leaves the criteria empty (every criterion).
+ *
+ * @param body - The PR body.
+ * @returns One item per task, in first-seen order.
+ */
+export function looseMergeDirectives(body: string): LooseDirectiveItem[] {
+  const folded: LooseDirectiveItem[] = [];
+  const bare = new Set<string>();
+  for (const match of body.matchAll(DIRECTIVE_LINE)) {
+    const kind = (match[1] ?? '').toLowerCase() === 'closes' ? 'closes' : 'refs';
+    const payload = (match[2] ?? '').replace(/`/g, '').trim();
+    if (!/^T\d/i.test(payload)) continue;
+    for (const item of looseItems(kind, payload)) {
+      const prior = folded.find((f) => f.taskId === item.taskId);
+      if (item.acs.length === 0) bare.add(item.taskId);
+      if (!prior) {
+        folded.push({ ...item });
+        continue;
+      }
+      if (item.kind === 'closes') prior.kind = 'closes';
+      prior.acs = [...new Set([...prior.acs, ...item.acs])];
+    }
+  }
+  for (const f of folded) if (bare.has(f.taskId)) f.acs = [];
+  return folded;
+}
+
+/** Render one strict line; `acs` empty renders the `AC…` placeholder. */
+function strictLine(item: LooseDirectiveItem): string {
+  const keyword = item.kind === 'closes' ? 'Closes' : 'Refs';
+  return `${keyword}: ${item.taskId} ${item.acs.length > 0 ? item.acs.join(',') : 'AC…'}`;
+}
+
+/**
+ * The exact lines that replace a body's malformed `Closes:` / `Refs:` lines
+ * (T14774): one strict line per task, a bare id expanded to the task's own
+ * criteria from the store, a multi-task line split, a task named twice folded
+ * into one line. A task the store does not know keeps the `AC…` placeholder.
+ *
+ * @param storeRoot - The CLEO store.
+ * @param body - The PR body.
+ * @returns The rewrite, one strict line per task.
+ */
+export async function rewriteMergeDirectives(storeRoot: string, body: string): Promise<string[]> {
+  const items = looseMergeDirectives(body);
+  if (items.length === 0) return [];
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(storeRoot);
+  const lines: string[] = [];
+  for (const item of items) {
+    if (item.acs.length > 0) {
+      lines.push(strictLine(item));
+      continue;
+    }
+    const task = await accessor.loadSingleTask(item.taskId).catch(() => null);
+    const rows = task ? await accessor.getAcRows(item.taskId) : [];
+    const acs = [...rows]
+      .filter((row) => row.kind !== 'child_task')
+      .sort((a, b) => a.ordinal - b.ordinal)
+      .map((row) => `AC${row.ordinal}`);
+    lines.push(strictLine({ ...item, acs }));
+  }
+  return lines;
+}
 
 /**
  * Parse a PR body's `Closes:` / `Refs:` lines (T14101). A line whose payload
@@ -387,14 +489,27 @@ export function parseMergeDirectives(body: string): {
     if (!/^T\d/i.test(payload)) continue;
     const parsed = DIRECTIVE_PAYLOAD.exec(payload);
     if (!parsed) {
+      // T14774: say exactly what to write instead (one strict line per task).
+      const items = looseItems(keyword === 'Closes' ? 'closes' : 'refs', payload);
+      const rewrite = items.length > 0 ? ` rewrite as: ${items.map(strictLine).join(' | ')}` : '';
       errors.push(
-        `"${keyword}: ${payload}" is not "${keyword}: T#### AC1,AC2": name the task, then every criterion this PR delivers (no wildcard).`,
+        `"${keyword}: ${payload}" is not "${keyword}: T#### AC1,AC2": one task per line, then every criterion this PR delivers (no wildcard).${rewrite}`,
       );
       continue;
     }
     const taskId = (parsed[1] ?? '').toUpperCase();
-    if (directives.some((d) => d.taskId === taskId)) {
-      errors.push(`${taskId} is named on more than one Closes:/Refs: line; use one line per task.`);
+    const named = directives.find((d) => d.taskId === taskId);
+    if (named) {
+      const acs = [
+        ...new Set([
+          ...named.acs,
+          ...(parsed[2] ?? '').split(',').map((a) => a.trim().toUpperCase()),
+        ]),
+      ];
+      const kind = named.kind === 'closes' || keyword === 'Closes' ? 'closes' : 'refs';
+      errors.push(
+        `${taskId} is named on more than one Closes:/Refs: line; use one line per task: rewrite as: ${strictLine({ kind, taskId, acs })}`,
+      );
       continue;
     }
     const acs = [...new Set((parsed[2] ?? '').split(',').map((a) => a.trim().toUpperCase()))];
@@ -1246,6 +1361,12 @@ async function applyMergedPrs(
     if (receipt.directives.length === 0 || receipt.errors.length > 0) {
       // The CI job comments these; a PR naming no task is not this store's.
       if (receipt.closesNothing) entry.closesNothing = receipt.closesNothing;
+      // T14774: with the store at hand, name the exact lines to write instead.
+      if (receipt.errors.length > 0) {
+        const rewrite = await rewriteMergeDirectives(storeRoot, pr.body).catch(() => []);
+        if (rewrite.length > 0)
+          entry.closesNothing = `${entry.closesNothing ?? 'its Closes:/Refs: lines are malformed.'} Exact rewrite: ${rewrite.join(' | ')}`;
+      }
       result.prs.push(entry);
       continue;
     }
@@ -1421,7 +1542,10 @@ async function checkOpenPrs(
   for (const pr of open) {
     const { directives, errors } = parseMergeDirectives(pr.body);
     if ((directives.length === 0 && errors.length === 0) || !pr.headRefOid) continue;
-    const problems = [...errors];
+    // T14774: fail before merge with the exact rewrite first (the status keeps 140 chars).
+    const rewrite =
+      errors.length > 0 ? await rewriteMergeDirectives(storeRoot, pr.body).catch(() => []) : [];
+    const problems = [...(rewrite.length > 0 ? [`write: ${rewrite.join(' | ')}`] : []), ...errors];
     // T14711: a task this store does not know is a mapping error, never a
     // failing verdict: the PR may belong to another CLEO project's store.
     const unmapped: string[] = [];
