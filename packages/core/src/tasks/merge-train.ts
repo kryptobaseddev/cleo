@@ -47,7 +47,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { MergeSweepResult, ReviewJudgement } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
-import { normalizeReviewerName } from './review-request.js';
+import { normalizeReviewerName, resolveNamedReviewers, reviewerKey } from './review-request.js';
 
 /** Label that lets a PR merge while main is red: it is the fix. */
 export const MAIN_FIX_LABEL = 'main-fix';
@@ -153,6 +153,12 @@ export interface MergeTrainDeps {
    */
   /** The reviewers stored for the PR's tasks (T14806): `cleo review request`, or the PR body read earlier. */
   storedReviewers?(root: string, prNumber: number, taskIds: readonly string[]): Promise<string[]>;
+  /** Reviewers withdrawn with `cleo review request --withdraw`: the body line no longer names them. */
+  withdrawnReviewers?(
+    root: string,
+    prNumber: number,
+    taskIds: readonly string[],
+  ): Promise<string[]>;
   /** Store reviewers a PR body names, so editing the body later cannot release the gate. */
   storeReviewers?(
     root: string,
@@ -265,7 +271,10 @@ export interface MergeTrainOptions {
 const MERGE_AFTER_LINE = /^[ \t>*-]*Merge-After[ \t]*:[ \t]*#?(\d+)/gim;
 /** A "Reviewer: x" line, as plain text, a bullet, a quote, a heading or bold (`**Reviewer:** x`). */
 const REVIEWER_LINE =
-  /^[\s\u00a0>*#_\u2022-]*(?:\*\*|__)?Reviewers?(?:\*\*|__)?[\s\u00a0]*:(?:\*\*|__)?[\s\u00a0]*(\S.*)$/gim;
+  /^[\s\u00a0>*#_\u2022`-]*(?:<!--[\s\u00a0]*)?(?:[-*+][\s\u00a0]*)?(?:\[[ xX]\][\s\u00a0]*)?(?:\*\*|__|`)?Reviewers?(?:\*\*|__)?[\s\u00a0]*[:\uff1a](?:\*\*|__)?[\s\u00a0]*(\S.*)$/gim;
+/** A table row whose first cell is "Reviewer": `| Reviewer | axiom-dev |`. */
+const REVIEWER_TABLE_ROW =
+  /^[\s\u00a0]*\|[\s\u00a0]*(?:\*\*|__)?Reviewers?(?:\*\*|__)?[\s\u00a0]*[:\uff1a]?[\s\u00a0]*\|([^|\n]+)\|/gim;
 /** A heading that is only "Reviewer": the name is on the next non-empty line. */
 const REVIEWER_HEADING = /^[\s\u00a0]*#{1,6}[\s\u00a0]*Reviewers?[\s\u00a0]*:?[\s\u00a0]*$/im;
 
@@ -277,6 +286,7 @@ function reviewerNames(text: string): string[] {
   const cleaned =
     text
       .replace(/\u00a0/g, ' ')
+      .replace(/-->.*$/, '')
       .replace(/[`*<>[\]]|__/g, '')
       // a trailing note: "(for the SQL)", " - after CI", " — ...", ". Please ..."
       .split(/\s*\(|\s[-\u2013\u2014]\s|\.\s|\s\u2026|:\s/)[0] ?? '';
@@ -303,6 +313,7 @@ export function parseNamedReviewers(body: string): string[] {
     for (const n of list) if (!names.includes(n)) names.push(n);
   };
   for (const m of body.matchAll(REVIEWER_LINE)) add(reviewerNames(m[1] ?? ''));
+  for (const m of body.matchAll(REVIEWER_TABLE_ROW)) add(reviewerNames(m[1] ?? ''));
   const lines = body.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     if (!REVIEWER_HEADING.test(lines[i] ?? '')) continue;
@@ -487,6 +498,30 @@ async function rerunMain(
 }
 
 /** Judge (and with `execute`, act on) one open PR. */
+/**
+ * The reviewers a PR waits for (T14806): stored names, plus body names not
+ * withdrawn. With `execute`, new body names are stored at once.
+ */
+async function namedForPr(
+  root: string,
+  pr: TrainPr,
+  deps: MergeTrainDeps,
+  execute: boolean,
+): Promise<string[]> {
+  const { parseMergeDirectives } = await import('./merge-close.js');
+  const taskIds = parseMergeDirectives(pr.body).directives.map((x) => x.taskId);
+  const bodyNamed = parseNamedReviewers(pr.body);
+  if (taskIds.length === 0) return bodyNamed;
+  const stored = deps.storedReviewers ? await deps.storedReviewers(root, pr.number, taskIds) : [];
+  const withdrawn = deps.withdrawnReviewers
+    ? await deps.withdrawnReviewers(root, pr.number, taskIds)
+    : [];
+  const { named, fresh } = resolveNamedReviewers(bodyNamed, stored, withdrawn);
+  if (execute && fresh.length > 0 && deps.storeReviewers)
+    await deps.storeReviewers(root, pr.number, taskIds, fresh);
+  return named;
+}
+
 async function judgePr(
   root: string,
   pr: TrainPr,
@@ -513,6 +548,9 @@ async function judgePr(
     if (first && execute) state.reported = { ...state.reported, [key]: reason };
     return { ...skip(reason), ...(first ? { firstReport: true } : {}) };
   };
+  // T14806: store a body-named reviewer the first time the train sees it,
+  // before any early return, so editing the line out later cannot release it.
+  const early = await namedForPr(root, pr, deps, execute);
   if (pr.isDraft) return skip('draft');
   if (pr.baseRef !== ctx.branch)
     return skip(
@@ -568,24 +606,16 @@ async function judgePr(
     };
   }
   const taskIds = directives.map((x) => x.taskId);
-  const bodyNamed = parseNamedReviewers(pr.body);
-  const stored = deps.storedReviewers ? await deps.storedReviewers(root, pr.number, taskIds) : [];
-  // The stored names stand even when the body line is edited away or changed (T14806).
-  const named = [...new Set([...stored, ...bodyNamed])];
-  const fresh = bodyNamed.filter((n) => !stored.includes(n));
-  if (execute && fresh.length > 0 && deps.storeReviewers)
-    await deps.storeReviewers(root, pr.number, taskIds, fresh);
+  const named = early;
   if (reviewed && named.length > 0) {
     if (deps.reviewersWithMetVerdict === undefined)
       return skip(
         `waiting for named reviewer(s) ${named.join(', ')}: verdicts cannot be read here`,
       );
     const have = new Set(
-      (await deps.reviewersWithMetVerdict(root, pr.number, taskIds, pr.headSha)).map(
-        normalizeReviewerName,
-      ),
+      (await deps.reviewersWithMetVerdict(root, pr.number, taskIds, pr.headSha)).map(reviewerKey),
     );
-    const missing = named.filter((n) => !have.has(n));
+    const missing = named.filter((n) => !have.has(reviewerKey(n)));
     if (missing.length > 0)
       return skip(
         `waiting for named reviewer ${missing.join(', ')}: no met verdict from them on head ${pr.headSha.slice(0, 9)}; another reviewer's verdict does not release the merge`,
@@ -920,6 +950,10 @@ export async function defaultMergeTrainDeps(root: string): Promise<MergeTrainDep
     async storedReviewers(r, prNumber, taskIds) {
       const { namedReviewersFor } = await import('./review-request.js');
       return namedReviewersFor(r, taskIds, prNumber);
+    },
+    async withdrawnReviewers(r, prNumber, taskIds) {
+      const { reviewerStateFor } = await import('./review-request.js');
+      return (await reviewerStateFor(r, taskIds, prNumber)).withdrawn;
     },
     async storeReviewers(r, prNumber, taskIds, names) {
       const { recordReviewRequest } = await import('./review-request.js');

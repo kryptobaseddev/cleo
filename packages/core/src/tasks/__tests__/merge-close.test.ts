@@ -1554,6 +1554,41 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     expect(calls.statuses.map((c) => c.state)).toEqual(['failure', 'success']);
   });
 
+  it('the pre-merge status waits for a reviewer the PR names; a withdrawal releases it (T14806 AC2)', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(35, `Closes: ${id} AC1\nReviewer: AxiomDev`, []), mergedAt: '' };
+    const head = open.headRefOid ?? '';
+    let verdicts: ReviewVerdict[] = [verdict(id, 35, 'AC1', head, 'met')];
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const sweep = { ...deps, reviewVerdicts: async () => verdicts };
+    const first = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(first.openChecks?.[0]).toMatchObject({ prNumber: 35, state: 'failure' });
+    expect(calls.statuses.at(-1)?.description).toMatch(/waiting for named reviewer axiomdev/);
+    // the named agent's own met verdict on the head releases it ("AxiomDev" matches axiom-dev)
+    verdicts = [
+      ...verdicts,
+      {
+        ...verdict(id, 35, 'AC1', head, 'met'),
+        id: 'v2',
+        reviewer: { sessionId: 's2', agentId: 'axiom-dev' },
+      },
+    ];
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses.at(-1)?.state).toBe('success');
+    // a withdrawal wins over the body line
+    verdicts = [verdict(id, 35, 'AC1', head, 'met')];
+    const { recordReviewRequest } = await import('../review-request.js');
+    await recordReviewRequest(root, {
+      taskId: id,
+      prNumber: 35,
+      reviewer: 'axiom-dev',
+      withdraw: true,
+      reason: 'reassigned',
+    });
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses.at(-1)?.state).toBe('success');
+  });
+
   it('re-posts a cached status that another store overwrote on GitHub (T14722)', async () => {
     const id = await seedTask(['only criterion']);
     const open = { ...pr(34, `Closes: ${id} AC1`, []), mergedAt: '' };

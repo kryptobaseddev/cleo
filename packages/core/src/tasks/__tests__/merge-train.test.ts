@@ -132,6 +132,8 @@ let swept: number[];
 let metOnHead: Map<string, string[]>;
 /** Reviewers stored per PR number (T14806 durable store). */
 let stored: Map<number, string[]>;
+/** Withdrawn reviewers per PR number. */
+let withdrawn: Map<number, string[]>;
 
 function deps(): MergeTrainDeps {
   return {
@@ -147,6 +149,9 @@ function deps(): MergeTrainDeps {
     },
     async storedReviewers(_r, pr) {
       return stored.get(pr) ?? [];
+    },
+    async withdrawnReviewers(_r, pr) {
+      return withdrawn.get(pr) ?? [];
     },
     async storeReviewers(_r, pr, _tasks, names) {
       stored.set(pr, [...new Set([...(stored.get(pr) ?? []), ...names])]);
@@ -214,6 +219,7 @@ beforeEach(() => {
   swept = [];
   metOnHead = new Map();
   stored = new Map();
+  withdrawn = new Map();
 });
 
 describe('dry run (AC1)', () => {
@@ -722,5 +728,44 @@ describe('a named reviewer holds the merge (rule 10, T14806)', () => {
     github.addRun(11, sha('c'), [{ name: 'CI' }]);
     stored.set(11, ['escapeplan-dev']);
     expect((await decision(11))?.reason).toContain('waiting for named reviewer escapeplan-dev');
+  });
+
+  it('reads a backticked line, an HTML comment, a checklist item, a table row and a fullwidth colon (T14806 review)', () => {
+    const bt = String.fromCharCode(96);
+    expect(parseNamedReviewers(bt + 'Reviewer: axiom-dev' + bt)).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('<!-- Reviewer: axiom-dev -->')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('- [ ] Reviewer: axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('- [x] Reviewer: axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('| Field | Value |\n|---|---|\n| Reviewer | axiom-dev |')).toEqual([
+      'axiom-dev',
+    ]);
+    expect(parseNamedReviewers('Reviewer\uff1a axiom-dev')).toEqual(['axiom-dev']);
+  });
+
+  it('AxiomDev with no separator is the same reviewer as axiom-dev', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: AxiomDev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    expect((await decision(10))?.reason).toContain('waiting for named reviewer axiomdev');
+    metOnHead.set(sha('b'), ['axiom-dev']);
+    expect((await decision(10))?.action).toBe('merge');
+  });
+
+  it('stores a body-named reviewer before the draft and CI early returns (T14806 review)', async () => {
+    const p = pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    p.isDraft = true;
+    expect((await decision(10, true))?.reason).toBe('draft');
+    expect(stored.get(10)).toEqual(['axiom-dev']);
+    // CI pending also returns early; a different PR is stored on first sight too
+    pr(11, sha('c'), { body: 'Closes: T1 AC1\nReviewer: escapeplan-dev' });
+    await decision(11, true);
+    expect(stored.get(11)).toEqual(['escapeplan-dev']);
+  });
+
+  it('a --withdraw wins over the body line, which never re-adds the name', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    withdrawn.set(10, ['axiom-dev']);
+    expect((await decision(10, true))?.action).toBe('merged');
+    expect(stored.get(10)).toBeUndefined();
   });
 });

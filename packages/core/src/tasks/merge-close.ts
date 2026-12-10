@@ -1521,6 +1521,41 @@ export function ghEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 }
 
 /**
+ * The named reviewers (T14806) of an open PR with no met verdict on its head:
+ * stored names plus body names not withdrawn, matched by agent id the same
+ * way the merge train matches them.
+ */
+async function namedReviewersWaiting(
+  storeRoot: string,
+  deps: MergeCloseDeps,
+  prNumber: number,
+  body: string,
+  taskIds: readonly string[],
+  headSha: string,
+): Promise<string[]> {
+  const { parseNamedReviewers } = await import('./merge-train.js');
+  const { resolveNamedReviewers, reviewerKey, reviewerStateFor } = await import(
+    './review-request.js'
+  );
+  const state = await reviewerStateFor(storeRoot, taskIds, prNumber).catch(() => ({
+    named: [] as string[],
+    withdrawn: [] as string[],
+  }));
+  const { named } = resolveNamedReviewers(parseNamedReviewers(body), state.named, state.withdrawn);
+  if (named.length === 0) return [];
+  const have = new Set<string>();
+  for (const taskId of taskIds) {
+    const verdicts = deps.reviewVerdicts
+      ? await deps.reviewVerdicts(storeRoot, taskId, prNumber)
+      : [];
+    for (const v of verdicts)
+      if (v.headSha === headSha && v.verdict === 'met' && v.shadow !== true && v.reviewer.agentId)
+        have.add(reviewerKey(v.reviewer.agentId));
+  }
+  return named.filter((n) => !have.has(reviewerKey(n)));
+}
+
+/**
  * The pre-merge check (T14122): for each open PR carrying Closes:/Refs:
  * lines, judge every named criterion against the store (a known task and
  * criterion, an independent `met` verdict on the PR's current head, and for
@@ -1569,6 +1604,19 @@ async function checkOpenPrs(
         const missing = own.filter((ac) => !union.has(ac));
         if (missing.length > 0) problems.push(`${d.taskId} ${missing.join(', ')} unbound`);
       }
+    }
+    // T14806 AC2: a PR that names a reviewer waits for that reviewer's met verdict on this head.
+    const own = directives.map((d) => d.taskId).filter((id) => !unmapped.includes(id));
+    if (own.length > 0) {
+      for (const who of await namedReviewersWaiting(
+        storeRoot,
+        deps,
+        pr.number,
+        pr.body,
+        own,
+        pr.headRefOid,
+      ))
+        problems.push(`waiting for named reviewer ${who}`);
     }
     const held = directives.length - unmapped.length;
     const note = unmapped.length > 0 ? unmappedReason(unmapped.join(', ')) : '';

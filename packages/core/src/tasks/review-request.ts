@@ -112,6 +112,60 @@ export async function namedReviewersFor(
   taskIds: readonly string[],
   prNumber: number,
 ): Promise<string[]> {
+  return (await reviewerStateFor(projectRoot, taskIds, prNumber)).named;
+}
+
+/**
+ * A name as the gate matches it: {@link normalizeReviewerName} without its
+ * dashes, so `AxiomDev`, `Axiom Dev` and `axiom-dev` are one reviewer.
+ */
+export function reviewerKey(name: string): string {
+  return normalizeReviewerName(name).replace(/-/g, '');
+}
+
+/**
+ * Who the PR waits for: the stored names, plus the body's names that were not
+ * withdrawn (a withdrawal wins over the body line), compared by
+ * {@link reviewerKey}. `fresh` are body names to store now.
+ *
+ * @param bodyNamed - Names the PR body gives.
+ * @param stored - Names stored and not withdrawn.
+ * @param withdrawn - Names whose latest stored row is a withdrawal.
+ */
+export function resolveNamedReviewers(
+  bodyNamed: readonly string[],
+  stored: readonly string[],
+  withdrawn: readonly string[],
+): { named: string[]; fresh: string[] } {
+  const gone = new Set(withdrawn.map(reviewerKey));
+  const seen = new Set<string>();
+  const named: string[] = [];
+  const fresh: string[] = [];
+  for (const n of stored) {
+    const k = reviewerKey(n);
+    if (k === '' || seen.has(k)) continue;
+    seen.add(k);
+    named.push(n);
+  }
+  for (const n of bodyNamed) {
+    const k = reviewerKey(n);
+    if (k === '' || seen.has(k) || gone.has(k)) continue;
+    seen.add(k);
+    named.push(n);
+    fresh.push(n);
+  }
+  return { named, fresh };
+}
+
+/**
+ * The stored state of a PR's reviewers across its tasks, replayed oldest
+ * first: named (latest row a request) and withdrawn (latest row a withdrawal).
+ */
+export async function reviewerStateFor(
+  projectRoot: string,
+  taskIds: readonly string[],
+  prNumber: number,
+): Promise<{ named: string[]; withdrawn: string[] }> {
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(projectRoot);
   const rows: ReviewRequestRow[] = [];
@@ -137,10 +191,10 @@ export async function namedReviewersFor(
     }
   }
   rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  const named = new Set<string>();
-  for (const r of rows) {
-    if (r.kind === 'request') named.add(r.reviewer);
-    else named.delete(r.reviewer);
-  }
-  return [...named];
+  const latest = new Map<string, ReviewRequestRow>();
+  for (const r of rows) latest.set(reviewerKey(r.reviewer), r);
+  const named: string[] = [];
+  const withdrawn: string[] = [];
+  for (const r of latest.values()) (r.kind === 'request' ? named : withdrawn).push(r.reviewer);
+  return { named, withdrawn };
 }
