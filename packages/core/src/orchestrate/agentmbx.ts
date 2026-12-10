@@ -20,6 +20,9 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import type { LeadMailbox } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { loadConfig, setConfigValue } from '../config.js';
@@ -119,17 +122,43 @@ export interface AgentMbxClient {
   release(session: Required<MbxSession>): Promise<MbxOutcome<MbxIdentityStatus>>;
 }
 
+/** Timeout for one agentmbx call; a slow or stuck call fails open (AgentMBX Dev, 2026-12-10). */
+export const AGENTMBX_TIMEOUT_MS = 3_000;
+
 /**
- * Real runner: `execFile('agentmbx', args)` with a 15 s timeout. The default
+ * The agentmbx binary to run. CLEO_AGENTMBX_BIN wins; else the launcher at
+ * ~/.local/share/agentmbx/bin/agentmbx when it exists, called by absolute path
+ * so no version-manager shim (mise) adds its startup to every call; else
+ * agentmbx on PATH.
+ *
+ * @param env - Environment (process.env).
+ * @param exists - File probe (existsSync).
+ * @param home - Home directory (os.homedir()).
+ * @returns The command execFile runs.
+ */
+export function resolveAgentMbxBin(
+  env: NodeJS.ProcessEnv = process.env,
+  exists: (path: string) => boolean = existsSync,
+  home: string = homedir(),
+): string {
+  const override = env['CLEO_AGENTMBX_BIN'];
+  if (override && override.trim().length > 0) return override.trim();
+  const launcher = join(home, '.local', 'share', 'agentmbx', 'bin', 'agentmbx');
+  return exists(launcher) ? launcher : 'agentmbx';
+}
+
+/**
+ * Real runner: `execFile(resolveAgentMbxBin(), args)` with a 3 s timeout
+ * (fails open: a timeout reads as an unavailable mailbox). The default
  * client uses it unless `CLEO_AGENTMBX_DISABLE=1` (set by `vitest.setup.ts`,
  * so no test reaches a real install).
  */
 export const runAgentMbx: MbxRunner = (args) =>
   new Promise((resolve) => {
     execFile(
-      'agentmbx',
+      resolveAgentMbxBin(),
       [...args],
-      { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 },
+      { timeout: AGENTMBX_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {
         const code = err ? err.code : 0;
         resolve({
