@@ -1011,7 +1011,11 @@ describe('Orca canonical worker report ingress', () => {
     expect(fixtureMail.bodies.size).toBe(1);
     expect(
       fixtureMbxRunner.mock.calls.map(([args]) => args[args.indexOf('--idempotency-key') + 1]),
-    ).toEqual([first.reportDelivery?.key, first.reportDelivery?.key]);
+    ).toEqual(
+      // A lost acknowledgement reads as a killed (timed-out) send, which is retried
+      // with the same key (T14807): 3 attempts at ingest, then the relay's one.
+      Array(failure === 'acknowledgement lost' ? 4 : 2).fill(first.reportDelivery?.key),
+    );
   });
 
   describe('a timed-out report send (T14807)', () => {
