@@ -214,7 +214,9 @@ export function rescueUnsavedWork(opts: RescueOpts): RescueResult {
           Math.round(commitTimeoutMs / 1000) +
           's in ' +
           cwd +
-          ' (a pre-commit hook is slow; raise CLEO_RESCUE_HOOK_TIMEOUT or fix the hook); the worktree is kept',
+          ' (a pre-commit hook is slow; raise CLEO_RESCUE_HOOK_TIMEOUT or fix the hook); the worktree is kept.' +
+          ' The killed commit may leave .git/index.lock behind and the tracked changes staged by git add -u;' +
+          ' remove a stale index.lock before committing there.',
         opts.taskId,
       );
     if (commit.code !== 0)
