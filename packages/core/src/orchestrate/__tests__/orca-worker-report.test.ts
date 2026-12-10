@@ -1061,7 +1061,25 @@ describe('Orca canonical worker report ingress', () => {
       expect(kept.reportDelivery?.lastError).toContain('relay-report ' + record.recordId);
       expect(sendKeys(runner)).toHaveLength(3);
       expect(fixtureMail.bodies.size).toBe(0);
-      expect((await listWorkerRecords(env.tempDir))[0]?.reportDelivery?.state).toBe('pending');
+      const stored = (await listWorkerRecords(env.tempDir))[0]?.reportDelivery;
+      expect(stored?.state).toBe('pending');
+      expect(stored?.lastError).toMatch(/^UNDELIVERED: /);
+    });
+
+    it('a single timed-out attempt is flagged UNDELIVERED too (T14808)', async () => {
+      fixtureMail.failBefore = true;
+      await ingest();
+      fixtureMail.failBefore = false;
+      const { runner, client } = timingOutClient(99);
+      const kept = await relayOrcaWorkerReport(record.recordId, env.tempDir, client, {
+        backoffMs: [],
+        sleep: async () => {},
+      });
+      expect(kept.reportDelivery?.state).toBe('pending');
+      expect(kept.reportDelivery?.lastError).toMatch(/^UNDELIVERED: .*T001 after 1 attempt \(/);
+      expect(sendKeys(runner)).toHaveLength(1);
+      const stored = (await listWorkerRecords(env.tempDir))[0]?.reportDelivery;
+      expect(stored?.lastError).toMatch(/^UNDELIVERED: /);
     });
 
     it('is not retried when the mailbox answers with a refusal', async () => {

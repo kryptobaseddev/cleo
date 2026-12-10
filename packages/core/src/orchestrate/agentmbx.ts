@@ -210,11 +210,14 @@ export const runAgentMbx: MbxRunner = (args) =>
       { timeout: AGENTMBX_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {
         const code = err ? err.code : 0;
+        // A spawn error other than a missing binary (EACCES, ENOEXEC...) is an answer, not a
+        // timeout: report 126 (cannot execute) so a send is never retried as if it timed out.
+        const cannotRun = typeof code === 'string' && code !== 'ENOENT';
         resolve({
           missing: code === 'ENOENT',
-          exitCode: typeof code === 'number' ? code : err ? null : 0,
+          exitCode: typeof code === 'number' ? code : cannotRun ? 126 : err ? null : 0,
           stdout: String(stdout),
-          stderr: String(stderr),
+          stderr: cannotRun && err ? String(stderr) || err.message : String(stderr),
         });
       },
     );

@@ -30,6 +30,26 @@ export const PUBLISH_TIMEOUT_MS = 120_000;
 /** gh pr create attempts before giving up (each preceded by a PR lookup). */
 export const PUBLISH_PR_CREATE_ATTEMPTS = 3;
 
+/**
+ * Strip credentials from text that is about to be shown: a user:password or
+ * token in a URL, GitHub token shapes, and an Authorization header value
+ * (T14808, review of #3074). git echoes a remote URL on a failed push, and the
+ * URL can carry a credential.
+ *
+ * @param text - Process output.
+ * @returns The text with each credential replaced by ***.
+ */
+export function redactSecrets(text: string): string {
+  return text
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '***')
+    .replace(/(authorization:\s*)(?:(?:bearer|basic|token)\s+)?\S+/gi, '$1***')
+    .replace(/(x-access-token:)[^\s@]+/gi, '$1***');
+}
+
+/** Untracked paths named in a warning before the rest are only counted. */
+const UNTRACKED_LISTED = 20;
+
 /** One process run's outcome. */
 export interface PublishRun {
   /** Exit code; null when the process was killed (timeout) or could not start. */
@@ -274,7 +294,21 @@ export async function publishTaskBranch(
           .filter((l) => l.length > 3)
           .map((l) => l.slice(3))
       : [];
+  // Charter 4b: an untracked file that is not ignored is reported by path (never its contents).
+  const others = deps.git(cwd, ['ls-files', '--others', '--exclude-standard'], quiet, timeoutMs);
+  const untrackedFiles =
+    others.code === 0 ? others.stdout.split(/\r?\n/).filter((l) => l.length > 0) : [];
   const warnings: string[] = [];
+  if (untrackedFiles.length > 0)
+    warnings.push(
+      untrackedFiles.length +
+        ' untracked file(s) that are not ignored are not part of the push and stay in the worktree: ' +
+        untrackedFiles.slice(0, UNTRACKED_LISTED).join(', ') +
+        (untrackedFiles.length > UNTRACKED_LISTED
+          ? ' and ' + (untrackedFiles.length - UNTRACKED_LISTED) + ' more'
+          : '') +
+        '. Commit them if they belong in the PR, or ignore them.',
+    );
   if (dirtyFiles.length > 0)
     warnings.push(
       dirtyFiles.length +
@@ -304,7 +338,7 @@ export async function publishTaskBranch(
         const why =
           push.code === null
             ? 'timed out after ' + Math.round(timeoutMs / 1000) + 's'
-            : lines(push.stderr).slice(-2).join(' ');
+            : redactSecrets(lines(push.stderr).slice(-2).join(' '));
         // @sync-invariant none:local-only git push / gh PR step, no task-store write
         throw new PublishError(
           'E_PUBLISH_PUSH_FAILED',
@@ -394,7 +428,9 @@ export async function publishTaskBranch(
         dryRun,
       };
     }
-    lastError = lines(created.stderr).slice(-2).join(' ') || 'gh exited ' + String(created.code);
+    lastError =
+      redactSecrets(lines(created.stderr).slice(-2).join(' ')) ||
+      'gh exited ' + String(created.code);
     // The create may have landed before the error: look before retrying.
     const landed = openPr(deps, cwd, branch, timeoutMs);
     if (landed)
