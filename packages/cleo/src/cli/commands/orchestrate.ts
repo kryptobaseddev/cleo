@@ -507,6 +507,18 @@ const spawnCommand = defineCommand({
         'branch onto the base (HEAD, or --base), built in a temporary worktree; the primary ' +
         'checkout never moves. A missing or conflicting dependency branch refuses the spawn.',
     },
+    override: {
+      type: 'boolean',
+      description:
+        'T14805: start the spawn even when the lane already runs its cap of sessions ' +
+        '(orchestrate.maxPerLane, default 2) or the machine load is above ' +
+        'orchestrate.loadQueueThreshold (default 36). Needs --override-reason; audited to ' +
+        '.cleo/audit/spawn-override.jsonl.',
+    },
+    'override-reason': {
+      type: 'string',
+      description: 'T14805: why the lane cap and load queue are bypassed (10+ characters).',
+    },
     resume: {
       type: 'boolean',
       description:
@@ -553,6 +565,14 @@ const spawnCommand = defineCommand({
         ...(args['lead-mbx'] ? { leadMbx: args['lead-mbx'] } : {}),
         ...(args.base !== undefined ? { baseRef: args.base } : {}),
         ...(args['include-deps'] === true ? { includeDeps: true } : {}),
+        ...(args.override === true
+          ? {
+              override: true,
+              ...(typeof args['override-reason'] === 'string'
+                ? { overrideReason: args['override-reason'] }
+                : {}),
+            }
+          : {}),
       },
       { command: 'orchestrate' },
     );

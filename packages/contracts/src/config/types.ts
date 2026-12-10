@@ -869,6 +869,19 @@ export interface OrchestrateConfig {
    */
   leadWorker?: OrchestrateLeadWorkerConfig;
   /**
+   * Live agent sessions one lane (project) may run. A spawn above the cap
+   * queues instead of starting (T14805).
+   *
+   * @defaultValue 2
+   */
+  maxPerLane?: number;
+  /**
+   * 1-minute load average above which every spawn queues (T14805).
+   *
+   * @defaultValue 36
+   */
+  loadQueueThreshold?: number;
+  /**
    * Context-window usage thresholds (percent) for orchestrator wrap-up and
    * stop. Formerly `orchestrator.contextThresholds`; configs with the old key
    * are migrated on read and by `cleo upgrade` (T14375).

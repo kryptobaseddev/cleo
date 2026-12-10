@@ -1114,6 +1114,8 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
         '--lead-mbx': 'value',
         '--base': 'value',
         '--include-deps': 'boolean',
+        '--override': 'boolean',
+        '--override-reason': 'value',
         '--resume': 'boolean',
       },
     },

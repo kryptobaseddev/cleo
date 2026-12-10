@@ -802,6 +802,8 @@ export async function orchestrateSpawnSelectProvider(
  * @task T9548
  */
 export interface OrchestrateSpawnExecuteOpts {
+  /** T14805 — bypass the per-lane session cap and the load queue; the reason is audited. */
+  laneOverride?: { reason: string };
   /** Host execution port supplied by product dispatch; absence preserves native SDK behavior. */
   orca?: OrcaRoutingAdapter;
   /** Exact account constraints refuse on Orca; its public launch API cannot enforce them. */
@@ -928,6 +930,8 @@ export async function orchestrateSpawnExecute(
   const cwd = getProjectRoot(projectRoot);
   // T14363: a lead does no work of its own, so there is nothing to integrate.
   const autoComplete = opts.lead === undefined && (opts.autoComplete ?? true);
+  const queuedExec = await laneQueueRefusal(taskId, cwd, opts.laneOverride);
+  if (queuedExec !== null) return queuedExec;
 
   // T12000 (Never-OOM): acquire an `agent-session` grant BEFORE any worktree or
   // process is provisioned, so a denial under memory pressure leaves NO partial
@@ -1803,10 +1807,17 @@ export async function orchestrateSpawn(
    * ({@link buildDependencyIntegration}); same restrictions as `baseRef`.
    */
   includeDeps?: boolean,
+  /**
+   * T14805 — bypass the per-lane session cap and the load queue, with the reason
+   * written to the audit log (`cleo orchestrate spawn --override --override-reason`).
+   */
+  laneOverride?: { reason: string },
 ): Promise<EngineResult> {
   if (!taskId) {
     return engineError('E_INVALID_INPUT', 'taskId is required');
   }
+  const queued = await laneQueueRefusal(taskId, projectRoot, laneOverride);
+  if (queued !== null) return queued;
   if ((baseRef !== undefined || includeDeps) && (resume || noWorktree)) {
     const flag = baseRef !== undefined ? '--base' : '--include-deps';
     // @sync-invariant none:input-shape a contradictory flag set is refused before any write
@@ -2477,4 +2488,61 @@ export async function orchestrateSpawn(
       releaseAgentLease(spawnLease.id);
     }
   }
+}
+
+/**
+ * T14805: queue a spawn instead of starting it when its lane already runs its cap of
+ * sessions or the machine load is above the threshold. Nothing is provisioned for a
+ * queued spawn; the refusal names the sessions that hold the lane and its place in
+ * the queue, and tells the caller when to retry. Fails open: a queue that cannot be
+ * read or written never blocks a spawn.
+ *
+ * @param taskId - The task to spawn.
+ * @param projectRoot - The project (lane) root.
+ * @param override - A reason that bypasses both limits.
+ * @returns The retryable refusal, or null to go on.
+ */
+async function laneQueueRefusal(
+  taskId: string,
+  projectRoot: string | undefined,
+  override: { reason: string } | undefined,
+): Promise<EngineResult | null> {
+  const { admitSpawnToLane, laneQueuedMessage, LANE_QUEUED_CODE } = await import(
+    './lane-admission.js'
+  );
+  if (override !== undefined && override.reason.trim().length < 10) {
+    // @sync-invariant none:input-shape a bypass without a stated reason is refused before any write
+    return engineError(
+      'E_INVALID_INPUT',
+      '--override needs --override-reason "<why>" of at least 10 characters; it is written to .cleo/audit/spawn-override.jsonl',
+    );
+  }
+  let admission: Awaited<ReturnType<typeof admitSpawnToLane>>;
+  try {
+    admission = await admitSpawnToLane(taskId, getProjectRoot(projectRoot), override);
+  } catch (err) {
+    getLogger('engine:orchestrate').warn(
+      { taskId, err: err instanceof Error ? err.message : String(err) },
+      'lane admission skipped: the spawn queue could not be read or written',
+    );
+    return null;
+  }
+  if (admission.admitted) return null;
+  // @sync-invariant none:local-only a queued spawn writes only its place in the local lane queue
+  return engineError(LANE_QUEUED_CODE, laneQueuedMessage(admission), {
+    exitCode: 75,
+    details: {
+      queued: true,
+      why: admission.why,
+      taskId,
+      holders: admission.holders,
+      queue: admission.queue,
+      position: admission.position,
+      load1: admission.load1,
+      maxPerLane: admission.limits.maxPerLane,
+      loadQueueThreshold: admission.limits.loadQueueThreshold,
+      retryAfterMs: admission.retryAfterMs,
+    },
+    fix: 'Retry after retryAfterMs; queued spawns start in order. To bypass: --override --override-reason "<why>".',
+  });
 }

@@ -1820,6 +1820,18 @@ export async function taskComplete(
       // Provenance write failure is non-fatal.
     }
 
+    // T14805: a finished task's worker ends with it: its session leases, its place in the
+    // lane's spawn queue and its process group. Best-effort and idempotent; the completion
+    // already landed. Loaded here so the read paths stay off the worker modules.
+    try {
+      const { endTaskWorker } = await import('../orchestrate/worker-finish.js');
+      for (const id of [taskId, ...(result.autoCompleted ?? [])]) {
+        await endTaskWorker(id, projectRoot);
+      }
+    } catch {
+      // A cleanup failure never undoes a completion; leases lapse and records are swept.
+    }
+
     return engineSuccess({
       knowledgeCoverage: result.knowledgeCoverage,
       task: completedTask,
