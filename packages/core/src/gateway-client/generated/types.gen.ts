@@ -16005,6 +16005,59 @@ export type MutateWorktreePreserveReportsResponses = {
 
 export type MutateWorktreePreserveReportsResponse = MutateWorktreePreserveReportsResponses[keyof MutateWorktreePreserveReportsResponses];
 
+export type MutateWorktreePublishData = {
+    body?: {
+        /**
+         * Task id; derived from the task/T#### branch when omitted
+         */
+        taskId?: string;
+        /**
+         * Task worktree; defaults to the current directory
+         */
+        path?: string;
+        /**
+         * PR base branch; defaults to origin default branch
+         */
+        base?: string;
+        /**
+         * PR title
+         */
+        title?: string;
+        /**
+         * Push only; open no PR
+         */
+        noPr?: boolean;
+        /**
+         * Report what would happen without pushing
+         */
+        dryRun?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/worktree/publish';
+};
+
+export type MutateWorktreePublishResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateWorktreePublishResponse = MutateWorktreePublishResponses[keyof MutateWorktreePublishResponses];
+
 export type MutateWorktreeAdoptData = {
     body: {
         /**
