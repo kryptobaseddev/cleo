@@ -2984,3 +2984,114 @@ describe('done --plan readiness matches cleo complete (T14036, T14037)', () => {
     expect(blocker?.message).toContain('its recorded evidence no longer stands');
   });
 });
+
+describe('closure waivers clear exactly their own blocker (T14812)', () => {
+  const REASON = 'merged before CI existed; the owner confirmed the change shipped';
+  /** The pre-Actions shape: a merged PR cites the task, and the pr: check refuses it. */
+  const preActions = (id: string): ChangeSetDeps => ({
+    ...deps,
+    listMergedPrs: async () => ({
+      ok: true,
+      prs: [{ number: 41, title: `${id}: old change`, body: '', headRefName: 'feat/old' }],
+    }),
+    resolvePr: async () => ({
+      ok: false,
+      codeName: 'E_EVIDENCE_TESTS_FAILED',
+      reason: 'no required check ran on the merge commit',
+    }),
+  });
+
+  it('pr-unverified: the blocker and its derived gate blockers go, the waiver is listed, complete is next', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    const before = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      deps: preActions(id),
+    });
+    expect(before.blockers.map((b) => b.code)).toContain('pr-unverified');
+    expect(before.ready).toBe(false);
+
+    const { recordClosureWaiver } = await import('../closure-waiver.js');
+    const { waiver } = await recordClosureWaiver(
+      {
+        blockerCodes: async () =>
+          (
+            await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps: preActions(id) })
+          ).blockers.map((b) => b.code),
+        taskId: id,
+        gate: 'pr-unverified',
+        approvedBy: 'Keaton',
+        reason: REASON,
+      },
+      root,
+      env.accessor,
+    );
+    const after = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      deps: preActions(id),
+    });
+    expect(after.blockers.map((b) => b.code)).not.toContain('pr-unverified');
+    expect(after.waivers).toEqual([waiver]);
+    expect(after.commands.at(-1)).toBe(`cleo complete ${id}`);
+  });
+
+  it('a waiver on one gate leaves the other blockers standing', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    const { recordClosureWaiver } = await import('../closure-waiver.js');
+    await recordClosureWaiver(
+      {
+        blockerCodes: async () =>
+          (await deriveTaskEvidence(id, { projectRoot: root, cwd: root })).blockers.map(
+            (b) => b.code,
+          ),
+        taskId: id,
+        gate: 'ac-mapping-needed',
+        approvedBy: 'Keaton',
+        reason: REASON,
+      },
+      root,
+      env.accessor,
+    );
+    const plan = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      deps: preActions(id),
+    });
+    expect(plan.blockers.map((b) => b.code)).toContain('pr-unverified');
+  });
+
+  it('ac-mapping-needed on a cancelled task: the waiver settles it and the plan says closed by waiver', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2', 'Handles every edge case']);
+    commitOnTaskBranch(id);
+    await cacheTestPass();
+    await env.accessor.updateTaskFields(id, {
+      status: 'cancelled',
+      cancellationKind: 'abandoned',
+      cancellationReason: 'dropped',
+      pipelineStage: 'cancelled',
+    });
+    const before = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+    expect(before.blockers.map((b) => b.code)).toEqual(['ac-mapping-needed']);
+
+    const { recordClosureWaiver } = await import('../closure-waiver.js');
+    const { waiver } = await recordClosureWaiver(
+      {
+        blockerCodes: async () =>
+          (await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps })).blockers.map(
+            (b) => b.code,
+          ),
+        taskId: id,
+        gate: 'ac-mapping-needed',
+        approvedBy: 'Keaton',
+        reason: REASON,
+      },
+      root,
+      env.accessor,
+    );
+    const after = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+    expect(after.blockers).toEqual([]);
+    expect(after.waivers).toEqual([waiver]);
+    expect(after.readyReason).toContain(`cancelled and closed by waiver ${waiver.id}`);
+  });
+});
