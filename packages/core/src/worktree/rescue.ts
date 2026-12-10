@@ -7,8 +7,10 @@
  * hand first. {@link rescueUnsavedWork} is that rescue as one step:
  *
  * 1. uncommitted changes to TRACKED files are committed (git add -u, never
- *    git add -A), hooks skipped, so a merge-time cleanup never runs a project's
- *    lint. An untracked file that .gitignore does not cover is never committed
+ *    git add -A). The commit runs the project's pre-commit hooks (never
+ *    --no-verify, charter 4b), bounded by CLEO_RESCUE_HOOK_TIMEOUT seconds
+ *    (default 30); a hook that fails or times out stops the rescue, the worktree
+ *    is kept and the reason is reported, never skipped. An untracked file that .gitignore does not cover is never committed
  *    or pushed: a secret pushed to GitHub cannot be taken back, and a file-name
  *    list always misses something. Such a worktree is kept and its paths
  *    (never the contents) are reported (Chief of Staff Dev, 2026-12-10);
@@ -38,6 +40,12 @@ export interface RescueDeps {
   ghPath(): string | null;
 }
 
+/** Seconds a rescue commit (its pre-commit hooks) may run: CLEO_RESCUE_HOOK_TIMEOUT, default 30. */
+export function rescueHookTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const secs = Number.parseInt(env['CLEO_RESCUE_HOOK_TIMEOUT'] ?? '', 10);
+  return (Number.isFinite(secs) && secs > 0 ? secs : 30) * 1000;
+}
+
 /** Options for {@link rescueUnsavedWork}. */
 export interface RescueOpts {
   /** The task worktree. */
@@ -50,6 +58,8 @@ export interface RescueOpts {
   dryRun?: boolean;
   /** Timeout per git call. */
   timeoutMs?: number;
+  /** Timeout for the rescue commit and its pre-commit hooks; default {@link rescueHookTimeoutMs}. */
+  commitTimeoutMs?: number;
   /** Process seams. */
   deps?: RescueDeps;
 }
@@ -140,6 +150,7 @@ function refuseNewFiles(paths: string[], taskId: string): never {
 export function rescueUnsavedWork(opts: RescueOpts): RescueResult {
   const deps = opts.deps ?? defaultPublishDeps;
   const timeoutMs = opts.timeoutMs ?? PUBLISH_TIMEOUT_MS;
+  const commitTimeoutMs = opts.commitTimeoutMs ?? rescueHookTimeoutMs();
   const cwd = opts.worktreePath;
   const quiet: NodeJS.ProcessEnv = { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
   const status = deps.git(cwd, ['status', '--porcelain', '-uall'], quiet, timeoutMs);
@@ -190,16 +201,30 @@ export function rescueUnsavedWork(opts: RescueOpts): RescueResult {
       [
         ...who,
         'commit',
-        '--no-verify',
         '-q',
         '-m',
         'rescue(' + opts.taskId + '): unsaved work kept by merge cleanup',
       ],
       quiet,
-      timeoutMs,
+      commitTimeoutMs,
     );
+    if (commit.code === null)
+      fail(
+        'rescue commit timed out after ' +
+          Math.round(commitTimeoutMs / 1000) +
+          's in ' +
+          cwd +
+          ' (a pre-commit hook is slow; raise CLEO_RESCUE_HOOK_TIMEOUT or fix the hook); the worktree is kept',
+        opts.taskId,
+      );
     if (commit.code !== 0)
-      fail('rescue commit failed in ' + cwd + ': ' + commit.stderr.trim(), opts.taskId);
+      fail(
+        'rescue commit failed in ' +
+          cwd +
+          ' (a pre-commit hook may have refused it; the worktree is kept): ' +
+          (commit.stderr.trim().split(/\r?\n/).slice(-3).join(' ') || 'git exited ' + commit.code),
+        opts.taskId,
+      );
     committed = true;
   }
 

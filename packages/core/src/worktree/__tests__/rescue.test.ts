@@ -1,17 +1,31 @@
 /** Rescue before merged-worktree removal (T14803). */
 import { describe, expect, it } from 'vitest';
 import type { PublishRun } from '../publish.js';
-import { type RescueDeps, rescueBranchName, rescueUnsavedWork } from '../rescue.js';
+import {
+  type RescueDeps,
+  rescueBranchName,
+  rescueHookTimeoutMs,
+  rescueUnsavedWork,
+} from '../rescue.js';
 
 const ok = (stdout = ''): PublishRun => ({ code: 0, stdout, stderr: '' });
 
-function fake(o: { dirty?: string; unpushed?: number[]; push?: PublishRun[]; email?: string }) {
+function fake(o: {
+  dirty?: string;
+  unpushed?: number[];
+  push?: PublishRun[];
+  email?: string;
+  commit?: PublishRun;
+}) {
   const calls: string[][] = [];
+  const timeouts = new Map<string, number>();
   const unpushed = [...(o.unpushed ?? [0])];
   const pushes = [...(o.push ?? [])];
   const deps: RescueDeps = {
-    git: (_c, args) => {
+    git: (_c, args, _env, ms) => {
       calls.push(args);
+      timeouts.set(args.includes('commit') ? 'commit' : (args[0] ?? ''), ms);
+      if (args.includes('commit') && o.commit) return o.commit;
       if (args[0] === 'status') return ok(o.dirty ?? '');
       if (args[0] === 'rev-list')
         return ok(String(unpushed.length > 1 ? unpushed.shift() : unpushed[0]));
@@ -22,7 +36,7 @@ function fake(o: { dirty?: string; unpushed?: number[]; push?: PublishRun[]; ema
     },
     ghPath: () => '/opt/homebrew/bin/gh',
   };
-  return { deps, calls };
+  return { deps, calls, timeouts };
 }
 
 describe('rescueUnsavedWork (T14803)', () => {
@@ -34,7 +48,7 @@ describe('rescueUnsavedWork (T14803)', () => {
     expect(calls.some((a) => a.includes('push') || a.includes('commit'))).toBe(false);
   });
 
-  it('commits uncommitted work (hooks skipped) and pushes it to rescue/<lane>/<task>, never force', () => {
+  it('commits uncommitted work (hooks run) and pushes it to rescue/<lane>/<task>, never force', () => {
     const { deps, calls } = fake({ dirty: ' M a.ts\nD  gone.ts\n', unpushed: [1] });
     const res = rescueUnsavedWork({ worktreePath: '/w', taskId: 't9', lane: 'Vida Peps', deps });
     expect(res).toMatchObject({
@@ -43,7 +57,9 @@ describe('rescueUnsavedWork (T14803)', () => {
       committed: true,
       dirtyFiles: ['a.ts', 'gone.ts'],
     });
-    expect(calls.find((a) => a.includes('commit'))).toContain('--no-verify');
+    // Charter 4b: the project's pre-commit hooks run; the commit is never --no-verify.
+    expect(calls.find((a) => a.includes('commit'))).not.toContain('--no-verify');
+    expect(calls.some((a) => a.includes('--no-verify') || a.includes('-n'))).toBe(false);
     // Tracked files only: add -u, never add -A (an untracked secret must not be committed).
     expect(calls.find((a) => a[0] === 'add')).toEqual(['add', '-u']);
     expect(
@@ -149,5 +165,53 @@ describe('rescueUnsavedWork (T14803)', () => {
     rescueUnsavedWork({ worktreePath: '/w', taskId: 'T6', lane: 'cleo', deps });
     expect(calls.find((a) => a.includes('commit'))).toContain('user.email=cleo-rescue@localhost');
     expect(rescueBranchName('', 't7')).toBe('rescue/project/T7');
+  });
+
+  it('the commit runs the project hooks bounded by CLEO_RESCUE_HOOK_TIMEOUT (default 30 s)', () => {
+    expect(rescueHookTimeoutMs({})).toBe(30_000);
+    expect(rescueHookTimeoutMs({ CLEO_RESCUE_HOOK_TIMEOUT: '5' })).toBe(5_000);
+    expect(rescueHookTimeoutMs({ CLEO_RESCUE_HOOK_TIMEOUT: 'nope' })).toBe(30_000);
+    const { deps, timeouts } = fake({ dirty: ' M a.ts\n', unpushed: [1] });
+    rescueUnsavedWork({
+      worktreePath: '/w',
+      taskId: 'T1',
+      lane: 'cleo',
+      deps,
+      commitTimeoutMs: 7_000,
+    });
+    expect(timeouts.get('commit')).toBe(7_000);
+  });
+
+  it('a pre-commit hook that times out stops the rescue: reported, nothing pushed, never skipped', () => {
+    const { deps, calls } = fake({
+      dirty: ' M a.ts\n',
+      unpushed: [1],
+      commit: { code: null, stdout: '', stderr: '' },
+    });
+    const run = () =>
+      rescueUnsavedWork({
+        worktreePath: '/w',
+        taskId: 'T1',
+        lane: 'cleo',
+        deps,
+        commitTimeoutMs: 2_000,
+      });
+    expect(run).toThrow(
+      /rescue commit timed out after 2s.*CLEO_RESCUE_HOOK_TIMEOUT.*worktree is kept/,
+    );
+    expect(calls.some((a) => a.includes('push'))).toBe(false);
+    expect(calls.some((a) => a.includes('--no-verify'))).toBe(false);
+  });
+
+  it('a pre-commit hook that refuses the commit stops the rescue with its message', () => {
+    const { deps, calls } = fake({
+      dirty: ' M a.ts\n',
+      unpushed: [1],
+      commit: { code: 1, stdout: '', stderr: 'lint: a.ts has errors' },
+    });
+    expect(() =>
+      rescueUnsavedWork({ worktreePath: '/w', taskId: 'T1', lane: 'cleo', deps }),
+    ).toThrow(/pre-commit hook may have refused it.*lint: a.ts has errors/);
+    expect(calls.some((a) => a.includes('push'))).toBe(false);
   });
 });

@@ -829,7 +829,7 @@ Both exclusions fail open, so a missing `tmutil` never blocks a worktree.
 When the merge sweep closes a task from a merged PR, it does three things:
 
 1. It **ends the worker session** bound to that task (`endTaskSessions`).
-2. It **rescues unsaved work** first (`rescueUnsavedWork`). Uncommitted tracked and untracked changes get a commit with hooks skipped. Every commit that's on no remote is pushed to `rescue/<lane>/<task>`, and `<lane>` defaults to the project folder name. It never force-pushes. A diverged earlier rescue gets a sha-suffixed branch. If the push fails, the worktree is **kept**.
+2. It **rescues unsaved work** first (`rescueUnsavedWork`). Uncommitted tracked changes get a commit that runs the project's pre-commit hooks (never --no-verify), bounded by CLEO_RESCUE_HOOK_TIMEOUT. Every commit that's on no remote is pushed to `rescue/<lane>/<task>`, and `<lane>` defaults to the project folder name. It never force-pushes. A diverged earlier rescue gets a sha-suffixed branch. If the push fails, the worktree is **kept**.
 3. Only then does it run `git worktree remove` and delete the merged local branch. A squash-merged branch whose commits are all on a remote counts as merged.
 
 Cleanup is now **on by default**. Set `CLEO_MERGE_SWEEP_CLEANUP=0` to opt out. It never runs in CI.
@@ -855,6 +855,7 @@ To load it, run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.cle
 ### Rescue safety (T14803, Chief of Staff Dev decision 2026-12-10)
 - The rescue commits and pushes **tracked changes only** (git add -u; there is no git add -A in the rescue path).
 - A worktree with an untracked file that .gitignore does not cover, or a staged new file, is **kept**: nothing is committed or pushed, and the sweep reports the paths (never the contents). Add the file to .gitignore, delete it, or commit it yourself, then sweep again. A file-name list of secrets always misses something and a secret pushed to GitHub cannot be taken back.
+- The rescue commit runs the project's pre-commit hooks, bounded by CLEO_RESCUE_HOOK_TIMEOUT (default 30 s). A hook that fails or times out stops the rescue: the worktree is **kept**, nothing is pushed, and the sweep reports why. A hook is never skipped (charter 4b forbids --no-verify).
 - Project pre-push hooks run on a rescue push but are bounded by CLEO_RESCUE_HOOK_TIMEOUT (default 30 s). If a hook times out, the rescue goes through with a "NOT gated by project hooks" warning, and the sweep result carries a note on that rescued item. An explicit hook verdict (exit 1) still blocks the push and the worktree is kept.
 - Branch deletion applies only to tasks named by the merge and stored done or cancelled; a fully pushed branch of any other task is never touched.
 
