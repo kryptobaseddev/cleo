@@ -52,8 +52,6 @@ import { appendWorktreeAuditEntry, resolveWorktreeAuditActor } from './audit.js'
 import { ingestedWorkerReports, worktreeInUseProbe } from './in-use-probe.js';
 import { enumerateWorktrees } from './list.js';
 import { loadTaskEvidence } from './prune.js';
-import { PublishError } from './publish.js';
-import { rescueUnsavedWork } from './rescue.js';
 
 /** `task/T123` or `task/T123-slug`: the task id a branch belongs to. */
 const TASK_BRANCH = /^task\/(T\d+)(?:[-/]|$)/;
@@ -314,6 +312,9 @@ export async function cleanupMergedWork(
     let onRemote = false;
     if (opts.rescue === true && worktreeRoots.some((r) => insideRoot(wt.path, r))) {
       try {
+        // Lazy: the rescue path is only needed when a sweep runs with rescue on, and a
+        // static import would add modules to every CLI command that loads this file.
+        const { rescueUnsavedWork } = await import('./rescue.js');
         const rescue = rescueUnsavedWork({
           worktreePath: wt.path,
           taskId,
@@ -340,7 +341,7 @@ export async function cleanupMergedWork(
           result.worktrees,
           wt.path,
           taskId,
-          (err instanceof PublishError && err.code === 'E_RESCUE_UNTRACKED'
+          ((err as { code?: unknown } | null)?.code === 'E_RESCUE_UNTRACKED'
             ? 'kept, untracked files: '
             : 'rescue failed, kept: ') + (err instanceof Error ? err.message : String(err)),
         );
