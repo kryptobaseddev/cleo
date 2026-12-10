@@ -74,6 +74,16 @@ export interface MbxSendInput {
   idempotencyKey?: string;
 }
 
+/** What a send returned (AgentMBX 0.5.62+ adds the receipt fields). */
+export interface MbxSendResult {
+  /** Message id, when printed. */
+  id: string | null;
+  /** Delivery receipt token (0.5.62+), or null when the install does not print one. */
+  receiptToken?: string | null;
+  /** True when AgentMBX had already stored this idempotency key (the send was a repeat). */
+  duplicate?: boolean;
+}
+
 /** One inbox entry. */
 export interface MbxInboxMessage {
   /** Message id. */
@@ -104,14 +114,27 @@ export interface MbxSession {
   session?: string;
 }
 
+/** Options for {@link AgentMbxClient.inbox}. */
+export interface MbxInboxOptions {
+  /**
+   * Read through an owner grant (`inbox --owner-grant`, AgentMBX 0.5.62+). On an older install
+   * the call is skipped with a warning; exit 6 (grant refused) is an answer, never retried.
+   */
+  ownerGrant?: boolean;
+}
+
 /** The adapter surface. */
 export interface AgentMbxClient {
   /** True when the `agentmbx` CLI runs. */
   available(): Promise<boolean>;
   /** Send one message; resolves with the message id, when printed. */
-  send(input: MbxSendInput): Promise<MbxOutcome<{ id: string | null }>>;
+  send(input: MbxSendInput): Promise<MbxOutcome<MbxSendResult>>;
   /** Unread messages for a mailbox. */
-  inbox(as: string, session?: MbxSession): Promise<MbxOutcome<MbxInboxMessage[]>>;
+  inbox(
+    as: string,
+    session?: MbxSession,
+    opts?: MbxInboxOptions,
+  ): Promise<MbxOutcome<MbxInboxMessage[]>>;
   /** Claim a mailbox for a provider session. */
   claim(name: string, session: Required<MbxSession>): Promise<MbxOutcome<MbxIdentityStatus>>;
   /** The identity a provider session holds. */
@@ -134,7 +157,41 @@ export function isMbxTimeoutWarning(warning: string): boolean {
   return /\(exit killed\)/.test(warning);
 }
 
-/** Waits before each retry of a timed-out send (3 attempts in all). */
+/** Oldest agentmbx with receipt tokens, the busy exit code and `inbox --owner-grant` (#417, #419). */
+export const MBX_MIN_VERSION = '0.5.62';
+
+/** `--wait-ms` for claim and release: under AGENTMBX_TIMEOUT_MS, so AgentMBX answers before CLEO kills it. */
+export const MBX_WAIT_MS = 2_000;
+
+/** `MBX_BUSY_DEADLINE_MS` for the child: how long AgentMBX waits on a busy store before exit 5 (1.5-2 s). */
+export const MBX_BUSY_DEADLINE_MS = 1_800;
+
+/** AgentMBX exit codes CLEO treats specially. */
+export const MBX_EXIT_BUSY = 5;
+export const MBX_EXIT_OWNER_GRANT_REFUSED = 6;
+
+/** True when `version` (text containing x.y.z) is at least `min`. */
+export function mbxVersionAtLeast(version: string, min: string = MBX_MIN_VERSION): boolean {
+  const parse = (v: string): number[] | null => {
+    const m = /([0-9]+)[.]([0-9]+)[.]([0-9]+)/.exec(v);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  };
+  const have = parse(version);
+  const need = parse(min);
+  if (!have || !need) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if ((have[i] as number) !== (need[i] as number))
+      return (have[i] as number) > (need[i] as number);
+  }
+  return true;
+}
+
+/** True when a client warning says the store was busy (exit 5): the same call may be retried. */
+export function isMbxBusyWarning(warning: string): boolean {
+  return warning.includes('(exit 5)');
+}
+
+/** Waits before each retry of a timed-out or busy send (3 attempts in all). */
 export const SEND_RETRY_BACKOFF_MS: readonly number[] = [500, 2_000];
 
 /** Test seams for {@link sendWithRetry}. */
@@ -160,14 +217,16 @@ export async function sendWithRetry(
   client: AgentMbxClient,
   input: MbxSendInput,
   retry?: SendRetryOptions,
-): Promise<{ outcome: MbxOutcome<{ id: string | null }>; attempts: number }> {
+): Promise<{ outcome: MbxOutcome<MbxSendResult>; attempts: number }> {
   const backoff = input.idempotencyKey ? (retry?.backoffMs ?? SEND_RETRY_BACKOFF_MS) : [];
   const sleep = retry?.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
   let attempts = 0;
   for (;;) {
     attempts += 1;
     const outcome = await client.send(input);
-    if (outcome.ok || !isMbxTimeoutWarning(outcome.warning)) return { outcome, attempts };
+    if (outcome.ok) return { outcome, attempts };
+    if (!isMbxTimeoutWarning(outcome.warning) && !isMbxBusyWarning(outcome.warning))
+      return { outcome, attempts };
     const wait = backoff[attempts - 1];
     if (wait === undefined) return { outcome, attempts };
     await sleep(wait);
@@ -207,7 +266,11 @@ export const runAgentMbx: MbxRunner = (args) =>
     execFile(
       resolveAgentMbxBin(),
       [...args],
-      { timeout: AGENTMBX_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 },
+      {
+        timeout: AGENTMBX_TIMEOUT_MS,
+        maxBuffer: 4 * 1024 * 1024,
+        env: { ...process.env, MBX_BUSY_DEADLINE_MS: String(MBX_BUSY_DEADLINE_MS) },
+      },
       (err, stdout, stderr) => {
         const code = err ? err.code : 0;
         // A spawn error other than a missing binary (EACCES, ENOEXEC...) is an answer, not a
@@ -294,6 +357,7 @@ export function createAgentMbxClient(runner?: MbxRunner): AgentMbxClient {
     }
     return { ok: true, value: r.stdout };
   };
+  const receiptTokens = new Map<string, string>();
   const sessionArgs = (s?: MbxSession): string[] =>
     s ? ['--cli', s.cli, ...(s.session ? ['--session', s.session] : [])] : [];
 
@@ -320,12 +384,51 @@ export function createAgentMbxClient(runner?: MbxRunner): AgentMbxClient {
       ]);
       if (!r.ok) return r;
       const rec = asRecord(parseJson(r.value));
-      const id = str(rec, 'id') || str(asRecord(rec?.['data']), 'id') || null;
-      return { ok: true, value: { id } };
+      const data = asRecord(rec?.['data']);
+      const id = str(rec, 'id') || str(data, 'id') || null;
+      const receiptToken = str(rec, 'receipt_token') || str(data, 'receipt_token') || null;
+      const duplicate = rec?.['duplicate'] === true || data?.['duplicate'] === true;
+      // Receipt tokens by idempotency key: a repeat answered with duplicate:true keeps the token
+      // of the first answer, whatever the repeat prints (0.5.62+).
+      const key = input.idempotencyKey;
+      const stored = key ? receiptTokens.get(key) : undefined;
+      if (key && receiptToken && !stored) receiptTokens.set(key, receiptToken);
+      const token = duplicate && stored ? stored : receiptToken;
+      return {
+        ok: true,
+        value: {
+          id,
+          ...(token ? { receiptToken: token } : {}),
+          ...(duplicate ? { duplicate } : {}),
+        },
+      };
     },
-    async inbox(as, session) {
-      const r = await call(['inbox', '--as', as, '--json', ...sessionArgs(session)]);
-      if (!r.ok) return r;
+    async inbox(as, session, opts) {
+      if (opts?.ownerGrant) {
+        const v = await call(['--version']);
+        if (!v.ok || !mbxVersionAtLeast(v.value))
+          return {
+            ok: false,
+            warning:
+              'agentmbx inbox --owner-grant needs agentmbx ' +
+              MBX_MIN_VERSION +
+              ' or newer; skipped',
+          };
+      }
+      const r = await call([
+        'inbox',
+        '--as',
+        as,
+        '--json',
+        ...(opts?.ownerGrant ? ['--owner-grant'] : []),
+        ...sessionArgs(session),
+      ]);
+      if (!r.ok) {
+        // Exit 6: the owner grant was refused. An answer, not a failure to retry.
+        return r.warning.includes('(exit 6)')
+          ? { ok: false, warning: 'agentmbx owner grant refused (exit 6): ' + r.warning }
+          : r;
+      }
       const parsed = parseJson(r.value);
       const rows = Array.isArray(parsed) ? parsed : asRecord(parsed)?.['messages'];
       const value = (Array.isArray(rows) ? rows : [])
@@ -342,11 +445,26 @@ export function createAgentMbxClient(runner?: MbxRunner): AgentMbxClient {
       // A positional: a name like `--all` would be parsed as a flag.
       if (!MBX_NAME.test(name))
         return { ok: false, warning: `invalid AgentMBX mailbox name: ${name}` };
-      const r = await call(['identity', 'claim', name, ...sessionArgs(session), '--json']);
+      const r = await call([
+        'identity',
+        'claim',
+        name,
+        ...sessionArgs(session),
+        '--wait-ms',
+        String(MBX_WAIT_MS),
+        '--json',
+      ]);
       return r.ok ? { ok: true, value: parseIdentity(r.value) } : r;
     },
     async release(session) {
-      const r = await call(['identity', 'release', ...sessionArgs(session), '--json']);
+      const r = await call([
+        'identity',
+        'release',
+        ...sessionArgs(session),
+        '--wait-ms',
+        String(MBX_WAIT_MS),
+        '--json',
+      ]);
       return r.ok ? { ok: true, value: parseIdentity(r.value) } : r;
     },
     async status(session) {
