@@ -18,6 +18,7 @@ import {
   leadMailboxName,
   MBX_NAME,
   type MbxRunner,
+  resolveAgentMbxBin,
   resolveLeadMailbox,
   runAgentMbx,
 } from '../agentmbx.js';
@@ -520,5 +521,22 @@ describe('live report destinations (T14477)', () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('resolveAgentMbxBin (absolute launcher, no mise shim)', () => {
+  const home = '/home/u';
+  const launcher = '/home/u/.local/share/agentmbx/bin/agentmbx';
+  it('uses the installed launcher by absolute path', () => {
+    expect(resolveAgentMbxBin({}, (p) => p === launcher, home)).toBe(launcher);
+  });
+  it('falls back to agentmbx on PATH when the launcher is missing', () => {
+    expect(resolveAgentMbxBin({}, () => false, home)).toBe('agentmbx');
+  });
+  it('CLEO_AGENTMBX_BIN overrides both', () => {
+    expect(resolveAgentMbxBin({ CLEO_AGENTMBX_BIN: '/opt/mbx/agentmbx' }, () => true, home)).toBe(
+      '/opt/mbx/agentmbx',
+    );
+    expect(resolveAgentMbxBin({ CLEO_AGENTMBX_BIN: '  ' }, () => false, home)).toBe('agentmbx');
   });
 });
