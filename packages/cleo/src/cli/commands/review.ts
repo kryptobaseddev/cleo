@@ -31,6 +31,7 @@ import {
   recordReviewVerdict,
 } from '@cleocode/core/tasks/review-verdict.js';
 import { defineCommand } from '../lib/define-cli-command.js';
+import { startMergeSweep } from '../merge-sweep-spawn.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
 /** A positive PR number, or null. */
@@ -112,6 +113,10 @@ const verdictCommand = defineCommand({
       ...(typeof args.answers === 'string' && args.answers !== '' ? { answers: args.answers } : {}),
       ...(args.shadow === true ? { shadow: true } : {}),
     });
+    // T14817: a counted verdict changes what the PR's cleo/merge-close status says (and, on a
+    // merged PR, whether its task can close); refresh both now instead of at the next lazy sweep.
+    if (args.shadow !== true)
+      await startMergeSweep(getProjectRoot(), { throttled: false, command: 'review' });
     cliOutput(verdict, { command: 'review', operation: 'review.verdict' });
   },
 });
@@ -189,6 +194,8 @@ const requestCommand = defineCommand({
     } catch (err) {
       return invalid((err as Error).message);
     }
+    // T14817: the named reviewer shows as pending on the PR at once.
+    await startMergeSweep(root, { throttled: false, command: 'review' });
     cliOutput(
       { prNumber: pr, tasks: taskIds, named: await namedReviewersFor(root, taskIds, pr) },
       { command: 'review', operation: 'review.request' },

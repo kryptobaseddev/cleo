@@ -1,0 +1,121 @@
+/**
+ * The detached merge sweep start (T14817): a recorded verdict or request starts it at once;
+ * the lazy start on read commands still obeys the 5-minute claim.
+ */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('@cleocode/core/tasks/merge-close.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@cleocode/core/tasks/merge-close.js')>()),
+  lazySweepBlockedReason: async () => null,
+}));
+
+import { startMergeSweep } from '../merge-sweep-spawn.js';
+
+describe('startMergeSweep (T14817)', () => {
+  let root: string;
+  let calls: Array<{ args: string[]; cwd: string; env: NodeJS.ProcessEnv }>;
+  const deps = (env: NodeJS.ProcessEnv) => ({
+    spawnChild: (args: string[], cwd: string, childEnv: NodeJS.ProcessEnv) => {
+      calls.push({ args, cwd, env: childEnv });
+    },
+    env,
+    cwd: root,
+    execPath: 'node',
+    script: '/cli/index.js',
+  });
+  const withCiSatisfies = (value: boolean) => {
+    mkdirSync(join(root, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(root, '.cleo', 'project-context.json'),
+      JSON.stringify({ evidence: { ciSatisfies: value } }),
+    );
+  };
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'merge-sweep-spawn-'));
+    calls = [];
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it('starts a detached "done --from-merge all" sweep at once for a recorded verdict', async () => {
+    withCiSatisfies(true);
+    const res = await startMergeSweep(root, {
+      throttled: false,
+      command: 'review',
+      deps: deps({ GH_TOKEN: 'x' }),
+    });
+    expect(res).toEqual({ started: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.args).toEqual(['/cli/index.js', 'done', '--from-merge', 'all', '--quiet']);
+    expect(calls[0]?.cwd).toBe(root);
+    expect(calls[0]?.env['CLEO_MERGE_SWEEP_CHILD']).toBe('1');
+    expect(calls[0]?.env['CLEO_MERGE_SWEEP']).toBe('off');
+  });
+
+  it('an immediate start ignores the 5-minute claim; a throttled one obeys it', async () => {
+    withCiSatisfies(true);
+    const env = { GH_TOKEN: 'x' };
+    expect(
+      (await startMergeSweep(root, { throttled: true, command: 'show', deps: deps(env) })).started,
+    ).toBe(true);
+    const again = await startMergeSweep(root, {
+      throttled: true,
+      command: 'show',
+      deps: deps(env),
+    });
+    expect(again.started).toBe(false);
+    const verdict = await startMergeSweep(root, {
+      throttled: false,
+      command: 'review',
+      deps: deps(env),
+    });
+    expect(verdict.started).toBe(true);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('starts nothing in a project that does not take merged CI as evidence', async () => {
+    withCiSatisfies(false);
+    const res = await startMergeSweep(root, {
+      throttled: false,
+      command: 'review',
+      deps: deps({ GH_TOKEN: 'x' }),
+    });
+    expect(res.started).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('starts nothing without gh credentials, in CI, or in a git hook', async () => {
+    withCiSatisfies(true);
+    const home = mkdtempSync(join(tmpdir(), 'no-gh-'));
+    try {
+      for (const env of [
+        { GH_CONFIG_DIR: home },
+        { GH_TOKEN: 'x', CI: 'true' },
+        { GH_TOKEN: 'x', GIT_INDEX_FILE: '/tmp/idx' },
+        { GH_TOKEN: 'x', CLEO_MERGE_SWEEP: 'off' },
+      ]) {
+        const res = await startMergeSweep(root, {
+          throttled: false,
+          command: 'review',
+          deps: deps(env),
+        });
+        expect(res.started).toBe(false);
+      }
+      expect(calls).toHaveLength(0);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('never throws when the project context is missing', async () => {
+    const res = await startMergeSweep(root, {
+      throttled: false,
+      command: 'review',
+      deps: deps({ GH_TOKEN: 'x' }),
+    });
+    expect(res.started).toBe(false);
+  });
+});

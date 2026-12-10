@@ -787,25 +787,8 @@ async function maybeSpawnMergeSweep(command: string | undefined): Promise<void> 
   if (!MERGE_SWEEP_COMMANDS.has(command ?? '')) return;
   try {
     const { getProjectRoot } = await import('@cleocode/core/project-scope');
-    const root = getProjectRoot();
-    const context = JSON.parse(
-      readFileSync(join(root, '.cleo', 'project-context.json'), 'utf-8'),
-    ) as { evidence?: { ciSatisfies?: unknown } };
-    if (context.evidence?.ciSatisfies !== true) return;
-    const { claimMergeSweep, lazySweepBlockedReason, mergeSweepChildEnv, mergeSweepSpawnAllowed } =
-      await import('@cleocode/core/tasks/merge-close.js');
-    if (!mergeSweepSpawnAllowed(process.env)) return;
-    // T14168: never from a worktree-built CLI, never for release from a worktree.
-    if ((await lazySweepBlockedReason(command ?? '', process.cwd())) !== null) return;
-    if (!claimMergeSweep(root)) return;
-    const { spawn } = await import('node:child_process');
-    spawn(process.execPath, [process.argv[1] ?? '', 'done', '--from-merge', 'all', '--quiet'], {
-      cwd: root,
-      detached: true,
-      stdio: 'ignore',
-      // T14189: never the calling git hook's GIT_DIR / GIT_INDEX_FILE.
-      env: mergeSweepChildEnv(process.env),
-    }).unref();
+    const { startMergeSweep } = await import('./merge-sweep-spawn.js');
+    await startMergeSweep(getProjectRoot(), { throttled: true, command: command ?? '' });
   } catch {
     // Never break the command over a background sweep.
   }
