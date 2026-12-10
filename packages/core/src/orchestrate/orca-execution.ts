@@ -33,6 +33,7 @@ import { parseReturnMessage } from '../validation/protocol-common.js';
 import {
   type AgentMbxClient,
   createAgentMbxClient,
+  isMbxTimeoutWarning,
   MBX_NAME,
   type SendRetryOptions,
   sendWithRetry,
@@ -562,14 +563,14 @@ export async function relayOrcaWorkerReport(
   } catch (error) {
     lastError = String(error);
   }
-  if (!messageId && attempts > 1 && lastError !== null) {
+  if (!messageId && lastError !== null && (attempts > 1 || isMbxTimeoutWarning(lastError))) {
     // The report is kept (state pending, same key) and flagged, never lost.
     lastError =
       'UNDELIVERED: the lead did not receive the worker report for ' +
       record.taskId +
       ' after ' +
-      attempts +
-      ' attempts (' +
+      Math.max(attempts, 1) +
+      (attempts > 1 ? ' attempts (' : ' attempt (') +
       lastError +
       '). It is stored; retry with: cleo orchestrate worker relay-report ' +
       record.recordId;

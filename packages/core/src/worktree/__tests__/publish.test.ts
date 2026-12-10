@@ -10,6 +10,7 @@ import {
   type PublishRun,
   publishTaskBranch,
   publishTaskBranchOp,
+  redactSecrets,
 } from '../publish.js';
 
 interface Call {
@@ -29,6 +30,7 @@ function fake(opts: {
   branch?: string;
   unpushed?: number;
   dirty?: string;
+  untracked?: string;
   push?: PublishRun;
   prs?: string[];
   creates?: PublishRun[];
@@ -43,6 +45,7 @@ function fake(opts: {
       if (args[0] === 'rev-parse') return ok((opts.branch ?? 'task/T100-thing') + '\n');
       if (args[0] === 'rev-list') return ok(String(opts.unpushed ?? 1) + '\n');
       if (args[0] === 'status') return ok(opts.dirty ?? '');
+      if (args[0] === 'ls-files') return ok(opts.untracked ?? '');
       if (args[0] === 'symbolic-ref') return ok('origin/main\n');
       if (args.includes('push')) return opts.push ?? ok();
       return fail('unexpected git ' + args.join(' '));
@@ -176,5 +179,75 @@ describe('publishTaskBranch (T14775)', () => {
       'credential.helper=!"/Applications/My Tools/gh" auth git-credential',
     );
     expect(ghCredentialArgs(null)[3]).toBe('credential.helper=!gh auth git-credential');
+  });
+});
+
+describe('publish nits from the #3074 review (T14808)', () => {
+  it('lists untracked, non-ignored paths (paths only) as a warning and still pushes only commits', async () => {
+    const { deps, calls } = fake({
+      unpushed: 1,
+      untracked: 'notes/todo.md\n.env.local\n',
+      prs: ['[{"number":7,"url":"https://github.com/o/r/pull/7"}]'],
+    });
+    const result = await publishTaskBranch({ worktreePath: '/wt', deps });
+    const warning = result.warnings.find((w) => w.includes('untracked'));
+    expect(warning).toContain('2 untracked file(s)');
+    expect(warning).toContain('notes/todo.md, .env.local');
+    const ls = calls.find((c) => c.args[0] === 'ls-files');
+    expect(ls?.args).toEqual(['ls-files', '--others', '--exclude-standard']);
+    // paths are listed; nothing reads a file's contents
+    expect(calls.some((c) => c.args.includes('add') || c.args[0] === 'cat-file')).toBe(false);
+  });
+
+  it('names at most 20 untracked paths and counts the rest', async () => {
+    const many = Array.from({ length: 25 }, (_, i) => 'f' + i + '.txt').join('\n');
+    const { deps } = fake({
+      unpushed: 0,
+      untracked: many,
+      prs: ['[{"number":7,"url":"https://github.com/o/r/pull/7"}]'],
+    });
+    const result = await publishTaskBranch({ worktreePath: '/wt', deps });
+    const warning = result.warnings.find((w) => w.includes('untracked')) ?? '';
+    expect(warning).toContain('25 untracked file(s)');
+    expect(warning).toContain('f19.txt');
+    expect(warning).not.toContain('f20.txt');
+    expect(warning).toContain('and 5 more');
+  });
+
+  it('a clean worktree adds no untracked warning', async () => {
+    const { deps } = fake({
+      unpushed: 0,
+      prs: ['[{"number":7,"url":"https://github.com/o/r/pull/7"}]'],
+    });
+    const result = await publishTaskBranch({ worktreePath: '/wt', deps });
+    expect(result.warnings.some((w) => w.includes('untracked'))).toBe(false);
+  });
+
+  it('redacts a credential in the remote URL and token shapes from a failed push', async () => {
+    const token = 'gh' + 'p_' + 'x'.repeat(36);
+    const { deps } = fake({
+      unpushed: 1,
+      push: fail(
+        'fatal: unable to access https://octocat:' +
+          token +
+          '@github.com/o/r.git/: Could not resolve host',
+      ),
+    });
+    const err = await publishTaskBranch({ worktreePath: '/wt', deps }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PublishError);
+    const message = (err as PublishError).message;
+    expect(message).toContain('https://***@github.com/o/r.git');
+    expect(message).not.toContain(token);
+    expect(message).not.toContain('octocat');
+  });
+
+  it('redactSecrets handles user:pass URLs, bare tokens and Authorization headers', () => {
+    const pat = 'github_pat_' + 'A1'.repeat(15);
+    expect(redactSecrets('remote https://user:pw@host.example/x.git')).toBe(
+      'remote https://***@host.example/x.git',
+    );
+    expect(redactSecrets('token ' + pat + ' used')).toBe('token *** used');
+    expect(redactSecrets('Authorization: Bearer abc.def.ghi')).toBe('Authorization: ***');
+    expect(redactSecrets('plain message, no secret')).toBe('plain message, no secret');
   });
 });
