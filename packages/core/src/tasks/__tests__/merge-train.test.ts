@@ -826,7 +826,8 @@ describe('main judged on push checks (Axiom bug: main red when green)', () => {
       { event: 'push' },
     );
     const d = deps();
-    d.requiredChecks = async (_r, event) => (event === 'push' ? ['Main full suite'] : ['PR checks']);
+    d.requiredChecks = async (_r, event) =>
+      event === 'push' ? ['Main full suite'] : ['PR checks'];
     const r = await runMergeTrain(root, {}, d);
     expect(r.main?.state).toBe('green');
     expect(r.main?.sha).toBe(MAIN);
