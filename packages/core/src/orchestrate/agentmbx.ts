@@ -542,6 +542,122 @@ export function leadMailboxName(projectName: string, projectId: string, epicId?:
   return `${(slug || 'project').slice(0, 40 - suffix.length)}${suffix}`;
 }
 
+/** Why a client-isolation guard refused a send. */
+export const E_CLIENT_ISOLATION = 'E_CLIENT_ISOLATION';
+
+/**
+ * Mailbox namespace a `client: true` project may use (client/employer isolation).
+ * Absent for an ordinary project.
+ */
+export interface ClientIsolationPolicy {
+  /** Exact mailbox names the project owns (its recorded lead mailbox). */
+  names: readonly string[];
+  /** Mailbox-name prefixes the project owns; a name must be the prefix or start with `<prefix>-`. */
+  prefixes: readonly string[];
+}
+
+/** Strips the `-[0-9a-f]{12}-lead` suffix (and an epic `-t<digits>` token before it) of a {@link leadMailboxName}. */
+function leadMailboxSlug(name: string): string | null {
+  const m = /^(.*?)-[0-9a-f]{12}-lead$/.exec(name);
+  const rest = m?.[1]?.replace(/-t[0-9]+$/, '');
+  return rest && MBX_NAME.test(rest) ? rest : null;
+}
+
+/**
+ * Read the client-isolation policy of a project (`orchestrate.client`, default false).
+ *
+ * A client project owns its recorded lead mailbox, the slug prefix of that name
+ * (its epic leads), and an optional explicit `orchestrate.clientNamespace`. A client
+ * project with none of these owns nothing, so every send is refused (fail closed).
+ *
+ * @param projectRoot - Project root.
+ * @returns The policy, or `null` when the project is not a client project.
+ */
+export async function resolveClientIsolation(
+  projectRoot: string,
+): Promise<ClientIsolationPolicy | null> {
+  const orchestrate = (await loadConfig(projectRoot)).orchestrate;
+  if (orchestrate?.client !== true) return null;
+  const names: string[] = [];
+  const prefixes: string[] = [];
+  const lead = orchestrate.leadMailbox?.name;
+  if (lead && MBX_NAME.test(lead)) {
+    names.push(lead);
+    const slug = leadMailboxSlug(lead);
+    if (slug) prefixes.push(slug);
+  }
+  const ns = orchestrate.clientNamespace;
+  if (ns && MBX_NAME.test(ns)) prefixes.push(ns);
+  return { names, prefixes };
+}
+
+/**
+ * The local mailbox part of `name` or `name@host`; `null` for a malformed address
+ * (empty local or host part, more than one `@`, or a part that is not a valid mailbox name).
+ */
+function localMailboxPart(address: string): string | null {
+  const parts = address.split('@');
+  if (parts.length > 2) return null;
+  if (!parts.every((x) => MBX_NAME.test(x))) return null;
+  return parts[0] ?? null;
+}
+
+/** True when `address` (`name` or `name@host`) is inside the policy's namespace. */
+function inClientNamespace(policy: ClientIsolationPolicy, address: string): boolean {
+  const name = localMailboxPart(address);
+  if (name === null) return false;
+  return (
+    policy.names.includes(name) ||
+    policy.prefixes.some((p) => name === p || name.startsWith(`${p}-`))
+  );
+}
+
+/**
+ * Wrap a client so a `client: true` project cannot send from or to a mailbox
+ * outside its own namespace. Every other call passes through. A refusal returns
+ * `{ ok: false, warning }` like any failed adapter call (nothing throws), and the
+ * underlying client is never called.
+ *
+ * @param client - The adapter to wrap.
+ * @param policy - From {@link resolveClientIsolation}; `null` returns `client` unchanged.
+ * @returns A guarded client.
+ */
+export function withClientIsolation(
+  client: AgentMbxClient,
+  policy: ClientIsolationPolicy | null,
+): AgentMbxClient {
+  if (!policy) return client;
+  return {
+    ...client,
+    async send(input) {
+      const targets = [input.as, ...input.to.split(',').map((t) => t.trim())];
+      const outside = targets.filter((t) => !inClientNamespace(policy, t));
+      if (outside.length > 0) {
+        return {
+          ok: false,
+          warning: `${E_CLIENT_ISOLATION}: this is a client project, so mail may only use its own mailbox namespace; refused ${outside.join(', ')}. Set orchestrate.clientNamespace to the project's own mailbox prefix, or run cleo upgrade to record its lead mailbox.`,
+        };
+      }
+      return client.send(input);
+    },
+  };
+}
+
+/**
+ * The project's client for sending: {@link withClientIsolation} over `client`
+ * using the project's `orchestrate.client` setting.
+ *
+ * @param projectRoot - Project root.
+ * @param client - Adapter. Default {@link createAgentMbxClient}.
+ * @returns A guarded client for a client project, otherwise `client` itself.
+ */
+export async function createProjectAgentMbxClient(
+  projectRoot: string,
+  client: AgentMbxClient = createAgentMbxClient(),
+): Promise<AgentMbxClient> {
+  return withClientIsolation(client, await resolveClientIsolation(projectRoot));
+}
+
 /** Provider CLI the lead claims from; `CLEO_HOOK_PROVIDER`, else `claude`. */
 function detectProviderCli(env: NodeJS.ProcessEnv): string {
   // shortcut: one env hint, else `claude`; upgrade when spawn records the lead's provider.

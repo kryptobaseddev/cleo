@@ -1,5 +1,8 @@
 /**
- * @cleocode/nexus — CLEO project registry and code intelligence.
+ * @cleocode/nexus — CLEO's local Code Graph: project registry and code intelligence.
+ *
+ * Not the cloud: `CLEO Nexus` is the cloud layer (api.cleocode.dev control plane,
+ * relay.cleocode.dev AgentMBX relay). The package name is unchanged.
  *
  * Public API surface:
  *

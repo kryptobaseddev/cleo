@@ -1,99 +1,51 @@
 /**
- * HeartbeatService — Periodic online status heartbeat.
+ * HeartbeatService — retired no-op.
  *
- * Sends a heartbeat to the agent's cloud API at a configurable interval
- * to maintain the agent's online status. If the heartbeat fails,
- * it retries silently — the agent continues operating regardless.
- * A retired SignalDock host is refused before any network I/O (T13169).
+ * It used to POST an online-status heartbeat to the agent's Conduit cloud API
+ * through `conduitFetch`. That cloud is retired; agent presence is now an
+ * AgentMBX identity lease (`agentmbx identity claim`, adapter in
+ * `packages/core/src/orchestrate/agentmbx.ts`). The class and its types stay
+ * exported so existing callers compile, but it makes no network request.
  *
  * @task T218
  */
-
-import { conduitFetch } from '@cleocode/core/conduit/cloud-endpoint.js';
 
 /** Heartbeat service configuration. */
 export interface HeartbeatConfig {
   /** Agent ID to send heartbeats for. */
   agentId: string;
-  /** API key for authentication. */
+  /** @deprecated No longer used: the Conduit heartbeat was retired. */
   apiKey: string;
-  /** API base URL. */
+  /** @deprecated No longer used: the Conduit heartbeat was retired. */
   apiBaseUrl: string;
-  /** Heartbeat interval in milliseconds. Default: 30000 (30s). */
+  /** @deprecated No longer used: the Conduit heartbeat was retired. */
   intervalMs?: number;
 }
 
-/** Default heartbeat interval: 30 seconds. */
-const DEFAULT_INTERVAL_MS = 30_000;
-
-/** HeartbeatService sends periodic online status to the cloud API. */
+/**
+ * Retired no-op kept for source compatibility. start() and stop() only flip
+ * the running flag; nothing is sent and no failure is ever counted.
+ *
+ * @deprecated Presence is an AgentMBX identity lease, not a heartbeat.
+ */
 export class HeartbeatService {
-  private config: HeartbeatConfig;
-  private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
-  private consecutiveFailures = 0;
 
-  constructor(config: HeartbeatConfig) {
-    this.config = config;
-  }
+  /** @param config - Accepted for source compatibility; nothing reads it. */
+  constructor(readonly config: HeartbeatConfig) {}
 
-  /** Start sending heartbeats at the configured interval. */
+  /** Mark running. Sends nothing. */
   start(): void {
-    if (this.running) return;
     this.running = true;
-    this.consecutiveFailures = 0;
-
-    const intervalMs = this.config.intervalMs ?? DEFAULT_INTERVAL_MS;
-
-    // Send initial heartbeat immediately
-    void this.sendHeartbeat();
-
-    this.timer = setInterval(() => {
-      void this.sendHeartbeat();
-    }, intervalMs);
   }
 
-  /** Stop sending heartbeats. */
+  /** Mark stopped. */
   stop(): void {
     this.running = false;
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
   }
 
-  /** Get heartbeat service status. */
+  /** Get heartbeat service status. consecutiveFailures is always 0. */
   status(): { running: boolean; consecutiveFailures: number } {
-    return {
-      running: this.running,
-      consecutiveFailures: this.consecutiveFailures,
-    };
-  }
-
-  /** Send a single heartbeat to the cloud API. */
-  private async sendHeartbeat(): Promise<void> {
-    try {
-      const response = await conduitFetch(
-        `${this.config.apiBaseUrl}/agents/${this.config.agentId}/heartbeat`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${this.config.apiKey}`,
-            'X-Agent-Id': this.config.agentId,
-          },
-          body: JSON.stringify({ status: 'online' }),
-          signal: AbortSignal.timeout(10_000),
-        },
-      );
-
-      if (response.ok) {
-        this.consecutiveFailures = 0;
-      } else {
-        this.consecutiveFailures++;
-      }
-    } catch {
-      this.consecutiveFailures++;
-    }
+    return { running: this.running, consecutiveFailures: 0 };
   }
 }
