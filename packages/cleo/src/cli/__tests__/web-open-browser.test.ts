@@ -23,22 +23,23 @@ describe('openBrowser with a missing opener', () => {
     spawnMock.mockReset();
   });
 
-  it.each(['linux', 'darwin', 'win32'] as const)(
-    'does not crash when the %s opener emits ENOENT',
-    (platform) => {
-      const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
-      spawnMock.mockReturnValue(child);
-      const original = Object.getOwnPropertyDescriptor(process, 'platform');
-      Object.defineProperty(process, 'platform', { value: platform });
-      try {
-        openBrowser('http://127.0.0.1:7777');
-      } finally {
-        Object.defineProperty(process, 'platform', original as PropertyDescriptor);
-      }
-      expect(spawnMock).toHaveBeenCalledTimes(1);
-      const enoent = Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
-      // EventEmitter throws on an 'error' event with no listener, as a real child does.
-      expect(() => child.emit('error', enoent)).not.toThrow();
-    },
-  );
+  it.each([
+    'linux',
+    'darwin',
+    'win32',
+  ] as const)('does not crash when the %s opener emits ENOENT', (platform) => {
+    const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    spawnMock.mockReturnValue(child);
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: platform });
+    try {
+      openBrowser('http://127.0.0.1:7777');
+    } finally {
+      Object.defineProperty(process, 'platform', original as PropertyDescriptor);
+    }
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    const enoent = Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
+    // EventEmitter throws on an 'error' event with no listener, as a real child does.
+    expect(() => child.emit('error', enoent)).not.toThrow();
+  });
 });
