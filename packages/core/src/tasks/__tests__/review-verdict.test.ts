@@ -648,6 +648,114 @@ describe('the pre-merge check (T14122)', () => {
   });
 });
 
+describe('the pre-merge check scopes to the criteria a PR claims (T14830)', () => {
+  const withBody = (body: string | null): ReviewDeps => ({
+    ...stubGh([HEAD]),
+    prBody: async () => body,
+  });
+
+  async function reviewAc(ac: 'AC1' | 'AC2'): Promise<void> {
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    await recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac,
+        verdict: 'met',
+        reason: 'the diff delivers it',
+        packetSha256: packet.packetSha256,
+      },
+      { deps: stubGh([HEAD]) },
+    );
+  }
+
+  beforeEach(async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: null,
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+  });
+
+  it('a PR that closes AC1 only is ready with AC1 met, and AC2 is listed as notClaimed (the #3095 shape)', async () => {
+    await reviewAc('AC1');
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T001 AC1\n\nnotes'),
+    });
+    expect(check).toMatchObject({ met: ['AC1'], gaps: [], notClaimed: ['AC2'] });
+  });
+
+  it('a claimed criterion without a verdict is still a gap', async () => {
+    await reviewAc('AC1');
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T001 AC1,AC2'),
+    });
+    expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+    expect(check?.notClaimed).toEqual([]);
+  });
+
+  it('no AC list on the line, no readable body or an unparseable line requires every criterion', async () => {
+    await reviewAc('AC1');
+    for (const body of ['Refs: T001', 'nothing here', 'Closes: T001 AC1,*', null]) {
+      const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+        claimedFromBody: true,
+        deps: withBody(body),
+      });
+      expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+      expect(check?.notClaimed).toEqual([]);
+    }
+  });
+
+  it('a named criterion the task does not have (AC9, AC0) falls back to requiring every criterion (T14830 review)', async () => {
+    await reviewAc('AC1');
+    for (const body of ['Closes: T001 AC9', 'Closes: T001 AC0', 'Closes: T001 AC1,AC9']) {
+      const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+        claimedFromBody: true,
+        deps: withBody(body),
+      });
+      expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+      expect(check?.notClaimed).toEqual([]);
+    }
+    const [explicit] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      acs: ['AC9'],
+      deps: withBody(null),
+    });
+    expect(explicit?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+  });
+
+  it('a task with no criteria has an empty required set and is never ready (T14830 review)', async () => {
+    await seedTasks(env.accessor, [
+      {
+        id: 'T002',
+        title: 'no criteria',
+        type: 'task',
+        status: 'pending',
+        priority: 'medium',
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T002'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T002'),
+    });
+    expect(check?.met).toEqual([]);
+    expect(check?.gaps.map((g) => g.ac)).toEqual(['*']);
+  });
+
+  it('without claimedFromBody (and with an explicit --ac) the body is not read', async () => {
+    await reviewAc('AC1');
+    const deps = withBody('Closes: T001 AC1');
+    const [all] = await checkPrReviews(env.tempDir, 7, ['T001'], { deps });
+    expect(all?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+    const [explicit] = await checkPrReviews(env.tempDir, 7, ['T001'], { acs: ['AC1'], deps });
+    expect(explicit).toMatchObject({ gaps: [], notClaimed: ['AC2'] });
+  });
+});
+
 /**
  * AC5 proof (T14122): a reviewer agent with no other context was given only
  * this fixture's packet (the two criteria and the `src/list.ts` diff; the
