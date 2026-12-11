@@ -693,6 +693,12 @@ export interface DisposeWorktreeOptions {
    */
   defaultBranch?: string;
   /**
+   * Only a remote-tracking ref preserves a commit; a local default branch does not (T14776).
+   * Default: on when the project has an `origin` remote, so work merged only into a never-pushed
+   * local main is kept. A project with no remote keeps the local-integration rule.
+   */
+  requirePushed?: boolean;
+  /**
    * Ignored build output (the built-in output directories and the project's
    * declared `build.outputPaths`, T14627) counts as redundant. The commit proof
    * still applies, so the source that rebuilds it is always preserved.

@@ -479,16 +479,28 @@ function localDefaultBranch(path: string, named?: string): string | null {
  * unborn HEAD holds no commits. Fail-closed: any git error is "commits not
  * proven preserved".
  *
+ * With `requirePushed` (default: on when the project has an `origin` remote, T14776) the local
+ * default branch no longer counts: work merged only into a never-pushed local main is not saved.
+ * A project with no remote keeps the local-integration rule, since nothing can be pushed.
+ *
  * @param path - Checkout root.
  * @param defaultBranch - The project's default branch; resolved as in
  *   {@link DisposeWorktreeOptions.defaultBranch} when omitted.
+ * @param opts - `requirePushed`: only a remote-tracking ref preserves a commit.
  * @returns Why its commits are not preserved, or `null`.
  * @task T13924
+ * @task T14776
  */
-export function unpreservedCommits(path: string, defaultBranch?: string): string | null {
+export function unpreservedCommits(
+  path: string,
+  defaultBranch?: string,
+  opts: { requirePushed?: boolean } = {},
+): string | null {
   if (git(path, ['rev-parse', '--git-dir']) === null) return GIT_CANNOT_READ;
   if (git(path, ['rev-parse', '--verify', '-q', 'HEAD']) === null) return null; // unborn
-  const base = localDefaultBranch(path, defaultBranch);
+  const hasOrigin = git(path, ['remote', 'get-url', 'origin']) !== null;
+  const requirePushed = (opts.requirePushed ?? hasOrigin) && hasOrigin;
+  const base = requirePushed ? null : localDefaultBranch(path, defaultBranch);
   const out = git(path, [
     'rev-list',
     '--count',
@@ -499,7 +511,10 @@ export function unpreservedCommits(path: string, defaultBranch?: string): string
   ]);
   const count = out === null ? Number.NaN : Number.parseInt(out.trim(), 10);
   if (Number.isNaN(count)) return GIT_CANNOT_COUNT;
-  return count === 0 ? null : `${count} commit(s) on no remote and not on the default branch`;
+  if (count === 0) return null;
+  return requirePushed
+    ? `${count} commit(s) not pushed to a remote (a local main does not count; run "cleo worktree publish")`
+    : `${count} commit(s) on no remote and not on the default branch`;
 }
 
 // ---------------------------------------------------------------------------
@@ -767,7 +782,10 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
       exemptRegenerable: opts.exemptRegenerable,
       outputPaths: declared.globs,
       ...(opts.ingestedReportDigests ? { ingestedReports: opts.ingestedReportDigests } : {}),
-    }) ?? unpreservedCommits(worktreePath, opts.defaultBranch);
+    }) ??
+    unpreservedCommits(worktreePath, opts.defaultBranch, {
+      ...(opts.requirePushed !== undefined ? { requirePushed: opts.requirePushed } : {}),
+    });
   if (unpreserved !== null && opts.force !== true) {
     // T14627: name any declaration that was refused, so its owner can fix it.
     const refused = declared.refused.map((r) => `${r.glob} (${r.reason})`).join('; ');
