@@ -837,6 +837,11 @@ export function judgeReviewVerdicts(
     const onHead = head.at(-1);
     // T14825: a later met from the SAME reviewer supersedes their own earlier unmet; another
     // reviewer's met still has to answer it by id, so shopping for a friendlier reviewer fails.
+    // Why agent id counts as well as session: the session id is bound by CLEO, but a reviewer who
+    // comes back in a new session has a new one, and the agent id is the only identity that carries
+    // across sessions. Requiring both would make that reviewer answer their own unmet by id again.
+    // CLEO_AGENT_ID is set by the caller, so matching on it can be spoofed; hardening that is a
+    // separate change (the same id is already trusted for the author check).
     const sameReviewer = (a: ReviewVerdict, b: ReviewVerdict): boolean =>
       a.reviewer.sessionId === b.reviewer.sessionId ||
       (a.reviewer.agentId !== null && a.reviewer.agentId === b.reviewer.agentId);

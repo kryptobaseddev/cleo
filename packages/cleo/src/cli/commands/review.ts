@@ -130,7 +130,8 @@ const approveCommand = defineCommand({
     pr: prArg,
     task: {
       type: 'string',
-      description: 'Task ids, comma-separated (default: the tasks the PR body names)',
+      description:
+        'Task ids, comma-separated (default: the tasks the PR body names). Approves every criterion of these tasks, including criteria the PR body does not name',
     },
     reason: {
       type: 'string',
