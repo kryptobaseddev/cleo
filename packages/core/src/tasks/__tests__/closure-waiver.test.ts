@@ -28,7 +28,7 @@ import {
 } from '../closure-waiver.js';
 import { completeTask } from '../complete.js';
 
-const ci = vi.hoisted(() => ({ mode: 'real' as 'real' | 'red' | 'wait' }));
+const ci = vi.hoisted(() => ({ mode: 'real' as 'real' | 'red' | 'wait' | 'missing' }));
 vi.mock('../complete-ci.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../complete-ci.js')>();
   return {
@@ -40,7 +40,13 @@ vi.mock('../complete-ci.js', async (importOriginal) => {
         ? { kind: 'ci-red' as const, reason: 'required check CI failed on the merge commit' }
         : ci.mode === 'wait'
           ? { kind: 'wait-for-ci' as const, reason: 'CI is still running' }
-          : actual.satisfyGatesFromMergedCi(...args),
+          : ci.mode === 'missing'
+            ? {
+                kind: 'ci-red' as const,
+                reason:
+                  'ci:41 does not hold: Cannot accept pr atom for PR #41 — required gates were not found on this PR.',
+              }
+            : actual.satisfyGatesFromMergedCi(...args),
   };
 });
 
@@ -371,6 +377,34 @@ describe('closure waivers (T14812)', () => {
         message: expect.stringContaining('waits for merged CI'),
       });
       expect((await accessor.loadSingleTask(id))!.status).not.toBe('done');
+    });
+
+    it('cleo done --pr closes through a pr-unverified waiver when the PR checks were never found (T14831)', async () => {
+      await verificationOn();
+      const id = await seed('pre-CI task closed with --pr');
+      await recordClosureWaiver(
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'Keaton',
+          reason: REASON,
+        },
+        env.tempDir,
+        accessor,
+      );
+      ci.mode = 'missing';
+      const result = await completeTask({ taskId: id, prNumber: 41 }, env.tempDir, accessor);
+      expect(result.task.status).toBe('done');
+    });
+
+    it('without a waiver, checks that were never found still refuse (T14831)', async () => {
+      await verificationOn();
+      const id = await seed('pre-CI task without a waiver');
+      ci.mode = 'missing';
+      await expect(
+        completeTask({ taskId: id, prNumber: 41 }, env.tempDir, accessor),
+      ).rejects.toMatchObject({ message: expect.stringContaining('failed verification gates') });
     });
 
     it('a required gate recorded as failed still refuses, waiver or not', async () => {

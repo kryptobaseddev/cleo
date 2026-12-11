@@ -691,13 +691,24 @@ export async function completeTask(
             storeRoot: completionRoot,
             prNumber: closingPr,
           });
-    const mergedCi: MergedCiOutcome = await satisfyGatesFromMergedCi(
+    let mergedCi: MergedCiOutcome = await satisfyGatesFromMergedCi(
       task,
       completionRoot,
       requiredGates,
       derived ? { merge: { derived } } : {},
     );
     if (mergedCi.kind === 'skipped') testsPassedStandIn = mergedCi.testsPassedStandIn;
+    // T14831: a pr-unverified waiver stands in for a PR whose required checks were never
+    // found (it merged before CI existed). `cleo done --pr` judges that PR and refused with
+    // "required gates were not found", while `cleo complete` succeeded. Checks that ran and
+    // failed, and checks still pending, still refuse.
+    if (
+      prWaiver &&
+      mergedCi.kind === 'ci-red' &&
+      /required gates were not found|no required check ran/.test(mergedCi.reason)
+    ) {
+      mergedCi = { kind: 'skipped', testsPassedReason: null, qaPassedReason: null };
+    }
     if (mergedCi.kind === 'wait-for-ci' || mergedCi.kind === 'ci-red') {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(
