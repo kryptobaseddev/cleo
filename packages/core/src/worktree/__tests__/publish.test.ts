@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  defaultPrBody,
   ghCredentialArgs,
   type PublishDeps,
   PublishError,
@@ -249,5 +250,28 @@ describe('publish nits from the #3074 review (T14808)', () => {
     expect(redactSecrets('token ' + pat + ' used')).toBe('token *** used');
     expect(redactSecrets('Authorization: Bearer abc.def.ghi')).toBe('Authorization: ***');
     expect(redactSecrets('plain message, no secret')).toBe('plain message, no secret');
+  });
+});
+
+describe('default PR body (T14775 AC2)', () => {
+  it('opens the draft with a Closes: line naming every criterion, not Refs: AC1', async () => {
+    const f = fake({});
+    await publishTaskBranch({
+      worktreePath: '/wt',
+      deps: f.deps,
+      criteria: ['AC1: push the branch', 'AC2: open the PR', 'AC3: preamble', 'AC4: failure'],
+    });
+    const create = f.calls.find((c) => c.tool === 'gh' && c.args[1] === 'create');
+    const body = create?.args[create.args.indexOf('--body') + 1] ?? '';
+    expect(body).toContain('Closes: T100 AC1,AC2,AC3,AC4');
+    expect(body).toContain('- AC3: preamble');
+    expect(body).not.toContain('Refs:');
+  });
+
+  it('numbers criteria that carry no AC prefix and refuses a blanket close with none', () => {
+    expect(defaultPrBody('T9', ['first', 'second'])).toContain('Closes: T9 AC1,AC2');
+    const none = defaultPrBody('T9', []);
+    expect(none).toContain('Refs: T9');
+    expect(none).not.toContain('Closes: T9 AC');
   });
 });
