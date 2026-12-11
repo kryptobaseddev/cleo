@@ -887,6 +887,22 @@ export interface OrchestrateConfig {
    * @task T14379
    */
   leadMailbox?: LeadMailbox;
+  /**
+   * Marks a client or employer project (for example Axiom). AgentMBX sends from
+   * a client project may only use its own mailbox namespace: its recorded
+   * lead mailbox, that mailbox's project slug prefix, and `clientNamespace`.
+   * Anything else is refused with `E_CLIENT_ISOLATION`. A client project with
+   * no resolvable namespace refuses every send (fail closed).
+   *
+   * @defaultValue false
+   */
+  client?: boolean;
+  /**
+   * Explicit mailbox-name prefix owned by a client project (2-40 chars, a-z, 0-9,
+   * hyphen). Allows the exact name and any `<prefix>-...` mailbox. Only read when
+   * `client` is true.
+   */
+  clientNamespace?: string;
 }
 
 /**

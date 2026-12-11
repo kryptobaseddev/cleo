@@ -95,7 +95,7 @@ describe('runtime services with a SignalDock base URL', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('HeartbeatService: a beat is refused locally and counted as a failure', async () => {
+  it('HeartbeatService: retired, sends nothing and counts no failure', async () => {
     const heartbeat = new HeartbeatService({
       agentId: 'agent-1',
       apiKey: 'sk_test_key',
@@ -106,7 +106,7 @@ describe('runtime services with a SignalDock base URL', () => {
     await settle();
     heartbeat.stop();
     expect(fetchSpy).not.toHaveBeenCalled();
-    expect(heartbeat.status().consecutiveFailures).toBe(1);
+    expect(heartbeat.status().consecutiveFailures).toBe(0);
   });
 
   it('createRuntime: starts no heartbeat or key rotation, and calls nothing', async () => {

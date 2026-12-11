@@ -1130,6 +1130,16 @@
             "cli": { "type": "string", "description": "AgentMBX provider CLI the lead claims it from." }
           }
         },
+        "client": {
+          "type": "boolean",
+          "default": false,
+          "description": "Client or employer project: AgentMBX sends may only use the project's own mailbox namespace (lead mailbox, its slug prefix, clientNamespace); others are refused with E_CLIENT_ISOLATION."
+        },
+        "clientNamespace": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,39}$",
+          "description": "Mailbox-name prefix a client project owns; read only when client is true."
+        },
         "leadWorker": {
           "type": "object",
           "description": "Lead/worker split (epic T14351).",
