@@ -94,6 +94,13 @@ export type MergedCiOutcome =
       kind: 'ci-red';
       /** Why the CI does not hold. */
       reason: string;
+      /**
+       * T14831: true when every required-check evaluation behind the refusal
+       * (the PR head's, and the merge commit's when consulted) found no
+       * required check at all. Structured, from the validators; never read
+       * from the reason text. A pr-unverified waiver may stand in only then.
+       */
+      requiredChecksMissing?: boolean;
     }
   | {
       /** Nothing recorded; the ordinary gate checks decide. */
@@ -266,6 +273,8 @@ async function mergedCiOutcome(
   const target = landing ?? changeSet ?? null;
   const afterRedCi = async (refusal: MergedCiOutcome): Promise<MergedCiOutcome> => {
     if (refusal.kind !== 'ci-red') return refusal;
+    const missingFlag =
+      refusal.requiredChecksMissing === true ? { requiredChecksMissing: true as const } : {};
     let why = 'no testsPassed is on record';
     const qaNeed = qaPassedReason ?? 'a qa-run of this tree';
     if (needs.includes('testsPassed') && task.verification?.gates?.testsPassed === true) {
@@ -292,6 +301,7 @@ async function mergedCiOutcome(
     const fallback = prRef === null ? 'The merged-CI fallback' : `The ci:${prRef} fallback`;
     return {
       kind: 'ci-red',
+      ...missingFlag,
       reason:
         `${why}. ${fallback} also does not hold: ${refusal.reason.replace(/^ci:\S+ does not hold: /, '')}. ` +
         'A targeted test-run recorded on the default branch after the merge stands in for ' +
@@ -355,8 +365,20 @@ async function mergedCiOutcome(
   if (written.success) return { kind: 'recorded', pr: prRef, gates: needs };
   const code = written.error?.code ?? 'E_INTERNAL';
   const message = written.error?.message ?? 'unknown error';
-  if (code === 'E_EVIDENCE_TESTS_FAILED')
-    return afterRedCi(ciRefusal(`ci:${prRef} does not hold: ${message}`));
+  if (code === 'E_EVIDENCE_TESTS_FAILED') {
+    const refusal = ciRefusal(`ci:${prRef} does not hold: ${message}`);
+    // T14831: structured statuses from the pr/ci validators, carried in the
+    // gate error's details. Missing only when every part is 'missing'.
+    const statuses = (written.error?.details as { checksStatus?: unknown } | undefined)
+      ?.checksStatus;
+    const requiredChecksMissing =
+      Array.isArray(statuses) && statuses.length > 0 && statuses.every((st) => st === 'missing');
+    return afterRedCi(
+      refusal.kind === 'ci-red' && requiredChecksMissing
+        ? { ...refusal, requiredChecksMissing: true }
+        : refusal,
+    );
+  }
   // T13516: complete's write is cache-only (T13515), so a typed-gate cache
   // refusal means the gates were never run here, not that the user passed
   // --no-run: name the command that runs them.

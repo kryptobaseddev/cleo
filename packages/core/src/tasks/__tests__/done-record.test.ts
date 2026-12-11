@@ -1664,7 +1664,8 @@ describe('a closure waiver on a task two merged PRs cite (T14821; VidaPeps T242,
       findPrByHead: async () => null,
       resolvePr: async (n) => ({
         ok: false as const,
-        reason: 'PR #' + n + ' merged before CI existed: no required check ran',
+        reason:
+          'Cannot accept pr atom for PR #' + n + ' — required gates were not found on this PR.',
         codeName: 'E_EVIDENCE_TESTS_FAILED',
       }),
     };

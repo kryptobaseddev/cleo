@@ -1800,6 +1800,43 @@ describe('a merged PR whose own last check is stale-red: the merge commit decide
     if (!unreadable.r.ok) expect(unreadable.r.reason).toMatch(/gh unreachable/);
   });
 
+  it('reports each refused evaluation structurally when the head checks were never found (T14831)', async () => {
+    process.env[PR_REQUIRED_WORKFLOWS_ENV_VAR] = 'CI,Contracts Dep Lint';
+    const headMissing = () => makePrPayload({ statusCheckRollup: [] });
+    const cases: Array<[Awaited<ReturnType<FetchGhCommitCheckRuns>>, string[]]> = [
+      [{ ok: true, checks: [] }, ['missing', 'missing']],
+      [
+        { ok: true, checks: [run('CI', 'FAILURE'), run('Contracts Dep Lint', 'SUCCESS')] },
+        ['missing', 'failed'],
+      ],
+      [
+        {
+          ok: true,
+          checks: [
+            { name: 'CI', status: 'IN_PROGRESS', conclusion: null },
+            { name: 'Contracts Dep Lint', status: 'COMPLETED', conclusion: 'SUCCESS' },
+          ],
+        },
+        ['missing', 'pending'],
+      ],
+      [{ ok: false, reason: 'gh unreachable' }, ['missing', 'failed']],
+    ];
+    for (const [merge, expected] of cases) {
+      fetchSpy.mockResolvedValue({ ok: true, payload: headMissing() });
+      const r = await resolvePrEvidenceAtom(
+        2145,
+        { storeRoot: projectRoot, executionRoot: projectRoot },
+        {
+          fetchGhPrPayload: mockFetch,
+          fetchGhCommitCheckRuns: vi.fn<FetchGhCommitCheckRuns>(async () => merge),
+        },
+      );
+      expect(r.ok).toBe(false);
+      if (r.ok) continue;
+      expect(r.checksStatus).toEqual(expected);
+    }
+  });
+
   it('never consults the merge commit when the PR itself is green', async () => {
     fetchSpy.mockResolvedValue({ ok: true, payload: makePrPayload() });
     const fetchMerge = vi.fn<FetchGhCommitCheckRuns>();

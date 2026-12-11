@@ -87,6 +87,7 @@ import {
   type FetchGhBranchProtection,
   type PrAtomResolution,
   type RequiredCheckPinSpec,
+  type RequiredChecksStatus,
   readRequiredCheckPins,
   requiredWorkflowFile,
   resolvePrEvidenceAtom,
@@ -261,6 +262,8 @@ export type CiAtomResolution =
         | 'E_EVIDENCE_GIT_ROOT'
         | 'E_EVIDENCE_CONTENT_MISMATCH'
         | 'E_EVIDENCE_CI_VACUOUS';
+      /** T14831: each refused required-check evaluation's status (see pr-evidence). */
+      checksStatus?: RequiredChecksStatus[];
     };
 
 /** Injectable I/O for {@link resolveCiEvidenceAtom}. */
@@ -3849,7 +3852,13 @@ export async function resolveCiEvidenceAtom(
   const pr = await (
     opts.resolvePr ?? ((n, r) => resolvePrEvidenceAtom(n, r, { projectContext, readOnly }))
   )(prNumber, roots);
-  if (!pr.ok) return { ok: false, reason: pr.reason, codeName: pr.codeName };
+  if (!pr.ok)
+    return {
+      ok: false,
+      reason: pr.reason,
+      codeName: pr.codeName,
+      ...(pr.checksStatus ? { checksStatus: pr.checksStatus } : {}),
+    };
   // T12634: the same task linkage `pr:` enforces — never any merged PR for any
   // task. T12671: through the component PR when the atom names one.
   const linked = await linkedPrChange(

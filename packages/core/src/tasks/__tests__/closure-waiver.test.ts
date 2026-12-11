@@ -28,7 +28,16 @@ import {
 } from '../closure-waiver.js';
 import { completeTask } from '../complete.js';
 
-const ci = vi.hoisted(() => ({ mode: 'real' as 'real' | 'red' | 'wait' | 'missing' }));
+const ci = vi.hoisted(() => ({
+  mode: 'real' as
+    | 'real'
+    | 'red'
+    | 'wait'
+    | 'missing'
+    | 'missing-text-only'
+    | 'head-missing-merge-failed'
+    | 'head-missing-merge-pending',
+}));
 vi.mock('../complete-ci.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../complete-ci.js')>();
   return {
@@ -43,10 +52,28 @@ vi.mock('../complete-ci.js', async (importOriginal) => {
           : ci.mode === 'missing'
             ? {
                 kind: 'ci-red' as const,
+                requiredChecksMissing: true,
                 reason:
                   'ci:41 does not hold: Cannot accept pr atom for PR #41 — required gates were not found on this PR.',
               }
-            : actual.satisfyGatesFromMergedCi(...args),
+            : ci.mode === 'missing-text-only'
+              ? {
+                  kind: 'ci-red' as const,
+                  reason:
+                    'ci:41 does not hold: Cannot accept pr atom for PR #41 — required gates were not found on this PR.',
+                }
+              : ci.mode === 'head-missing-merge-failed' || ci.mode === 'head-missing-merge-pending'
+                ? {
+                    kind: 'ci-red' as const,
+                    // The real joined wording from pr-evidence (T13611): the head's
+                    // not-found reason, then the merge commit's failed or pending one.
+                    reason:
+                      'ci:41 does not hold: Cannot accept pr atom for PR #41 — required gates were not found on this PR. ' +
+                      (ci.mode === 'head-missing-merge-failed'
+                        ? 'The merge commit aaaaaaaaaaaa does not prove it either: Required PR checks failed: CI (FAILURE).'
+                        : 'The merge commit aaaaaaaaaaaa does not prove it either: Required PR checks are still pending: CI (IN_PROGRESS).'),
+                  }
+                : actual.satisfyGatesFromMergedCi(...args),
   };
 });
 
@@ -405,6 +432,74 @@ describe('closure waivers (T14812)', () => {
       await expect(
         completeTask({ taskId: id, prNumber: 41 }, env.tempDir, accessor),
       ).rejects.toMatchObject({ message: expect.stringContaining('failed verification gates') });
+    });
+
+    it.each([
+      'head-missing-merge-failed',
+      'head-missing-merge-pending',
+    ] as const)('a waiver does not cover a PR whose head checks were never found but whose merge commit is %s (T14831 review)', async (mode) => {
+      await verificationOn();
+      const id = await seed('head missing, merge commit not missing: ' + mode);
+      await recordClosureWaiver(
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'Keaton',
+          reason: REASON,
+        },
+        env.tempDir,
+        accessor,
+      );
+      ci.mode = mode;
+      await expect(
+        completeTask({ taskId: id, prNumber: 41 }, env.tempDir, accessor),
+      ).rejects.toMatchObject({ message: expect.stringContaining('failed verification gates') });
+      expect((await accessor.loadSingleTask(id))!.status).not.toBe('done');
+    });
+
+    it('a reason that says the checks were never found is not enough without the structured flag (T14831 review)', async () => {
+      await verificationOn();
+      const id = await seed('not-found wording without the flag');
+      await recordClosureWaiver(
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'Keaton',
+          reason: REASON,
+        },
+        env.tempDir,
+        accessor,
+      );
+      ci.mode = 'missing-text-only';
+      await expect(
+        completeTask({ taskId: id, prNumber: 41 }, env.tempDir, accessor),
+      ).rejects.toMatchObject({ message: expect.stringContaining('failed verification gates') });
+    });
+
+    it('a waiver recorded for PR 41 does not close the task through --pr 42 (T14831 review)', async () => {
+      await verificationOn();
+      const id = await seed('waiver bound to PR 41');
+      await recordClosureWaiver(
+        {
+          blockerCodes: allBlockers,
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'Keaton',
+          reason: REASON,
+          prNumber: 41,
+        },
+        env.tempDir,
+        accessor,
+      );
+      ci.mode = 'missing';
+      await expect(
+        completeTask({ taskId: id, prNumber: 42 }, env.tempDir, accessor),
+      ).rejects.toMatchObject({ message: expect.stringContaining('failed verification gates') });
+      expect((await accessor.loadSingleTask(id))!.status).not.toBe('done');
+      const result = await completeTask({ taskId: id, prNumber: 41 }, env.tempDir, accessor);
+      expect(result.task.status).toBe('done');
     });
 
     it('a required gate recorded as failed still refuses, waiver or not', async () => {
