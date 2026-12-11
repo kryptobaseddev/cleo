@@ -710,6 +710,42 @@ describe('the pre-merge check scopes to the criteria a PR claims (T14830)', () =
     }
   });
 
+  it('a named criterion the task does not have (AC9, AC0) falls back to requiring every criterion (T14830 review)', async () => {
+    await reviewAc('AC1');
+    for (const body of ['Closes: T001 AC9', 'Closes: T001 AC0', 'Closes: T001 AC1,AC9']) {
+      const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+        claimedFromBody: true,
+        deps: withBody(body),
+      });
+      expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+      expect(check?.notClaimed).toEqual([]);
+    }
+    const [explicit] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      acs: ['AC9'],
+      deps: withBody(null),
+    });
+    expect(explicit?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+  });
+
+  it('a task with no criteria has an empty required set and is never ready (T14830 review)', async () => {
+    await seedTasks(env.accessor, [
+      {
+        id: 'T002',
+        title: 'no criteria',
+        type: 'task',
+        status: 'pending',
+        priority: 'medium',
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T002'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T002'),
+    });
+    expect(check?.met).toEqual([]);
+    expect(check?.gaps.map((g) => g.ac)).toEqual(['*']);
+  });
+
   it('without claimedFromBody (and with an explicit --ac) the body is not read', async () => {
     await reviewAc('AC1');
     const deps = withBody('Closes: T001 AC1');

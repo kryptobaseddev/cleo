@@ -1012,15 +1012,37 @@ export async function checkPrReviews(
     const all = [...(await accessor.getAcRows(taskId))]
       .sort((a, b) => a.ordinal - b.ordinal)
       .map((r) => `AC${r.ordinal}`);
-    const narrowTo = opts.acs ?? claimed?.get(taskId.toUpperCase());
+    const named = opts.acs ?? claimed?.get(taskId.toUpperCase());
+    // T14830 review: a named criterion the task does not have (AC9, AC0) is not a
+    // claim anyone can review, so the check requires every criterion instead.
+    const unknown = named?.some((a) => !all.includes(a));
+    const narrowTo = unknown ? undefined : named;
     const acs = narrowTo === undefined ? all : all.filter((a) => narrowTo.includes(a));
     const verdicts = await reviewVerdictsFor(projectRoot, taskId, prNumber);
     const shadow = (await shadowVerdictsFor(projectRoot, taskId, prNumber)).filter(
       (v) => v.headSha === headSha,
     );
+    const judged = judgeReviewVerdicts(
+      verdicts,
+      acs,
+      headSha,
+      await currentAcTexts(projectRoot, taskId),
+    );
+    // T14830 review: nothing required means nothing was reviewed, so it is never ready.
+    if (acs.length === 0) {
+      judged.gaps.push({
+        ac: '*',
+        kind: 'missing',
+        reason:
+          taskId +
+          ' has no criterion to review on head ' +
+          headSha.slice(0, 7) +
+          '; an empty required set is never ready',
+      });
+    }
     checks.push({
       taskId,
-      ...judgeReviewVerdicts(verdicts, acs, headSha, await currentAcTexts(projectRoot, taskId)),
+      ...judged,
       answered: reviewAnswers(verdicts, headSha).filter((a) => acs.includes(a.ac)),
       notClaimed: all.filter((a) => !acs.includes(a)),
       ...(shadow.length > 0
