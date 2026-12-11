@@ -179,6 +179,8 @@ export interface ReviewDeps {
   prDiff(cwd: string, prNumber: number): Promise<string | null>;
   /** The full message of every commit on the PR, or null when they cannot be read; may throw gh's own error (T14718). */
   prCommitMessages(cwd: string, prNumber: number): Promise<string[] | null>;
+  /** The PR's body, or null when it cannot be read (T14825: `review approve` reads the tasks it names). */
+  prBody?(cwd: string, prNumber: number): Promise<string | null>;
 }
 
 /** Runs `gh` with arguments in a work tree and returns its stdout; throws on failure. */
@@ -246,6 +248,9 @@ export function ghReviewDeps(run: GhRunner = runGh): ReviewDeps {
         ['pr', 'diff', String(prNumber), '--color', 'never', '--allow-escape-sequences'],
         cwd,
       );
+    },
+    async prBody(cwd, prNumber) {
+      return gh(run, ['pr', 'view', String(prNumber), '--json', 'body', '-q', '.body'], cwd);
     },
     async prCommitMessages(cwd, prNumber) {
       const out = gh(run, ['pr', 'view', String(prNumber), '--json', 'commits'], cwd);
@@ -830,6 +835,11 @@ export function judgeReviewVerdicts(
       .filter((v) => v.headSha === headSha)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     const onHead = head.at(-1);
+    // T14825: a later met from the SAME reviewer supersedes their own earlier unmet; another
+    // reviewer's met still has to answer it by id, so shopping for a friendlier reviewer fails.
+    const sameReviewer = (a: ReviewVerdict, b: ReviewVerdict): boolean =>
+      a.reviewer.sessionId === b.reviewer.sessionId ||
+      (a.reviewer.agentId !== null && a.reviewer.agentId === b.reviewer.agentId);
     const unanswered =
       onHead?.verdict === 'met' && !byAuthor(onHead)
         ? head.find(
@@ -840,8 +850,8 @@ export function judgeReviewVerdicts(
                 (m) =>
                   m.verdict === 'met' &&
                   !byAuthor(m) &&
-                  m.answers === u.id &&
-                  m.createdAt >= u.createdAt,
+                  m.createdAt >= u.createdAt &&
+                  (m.answers === u.id || sameReviewer(m, u)),
               ),
           )
         : undefined;

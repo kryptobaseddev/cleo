@@ -7,6 +7,9 @@
  * - `verdict <pr> --task <id> --ac ACn --met|--unmet --reason <text> --packet <sha256>`:
  *   record the reviewer's verdict under its own CLEO session, bound to the
  *   PR head. Refused from an author of the task, or when the packet changed.
+ * - `approve <pr> --reason <text> [--task <ids>]` (T14825): the one call to approve a PR in CLEO. Records a
+ *   `met` verdict for every criterion the PR's Closes:/Refs: lines name (or every criterion of the
+ *   `--task` ids) on the current head, under your own session, through the same checks as `verdict`.
  * - `check <pr> --task <ids>`: before merge, each criterion's state on the
  *   current head (met, or missing / unmet / stale with why). Exits 1 on a gap.
  * - `request <pr> --task <ids> --reviewer <agent> [--withdraw --reason <text>]` (T14806): name who must
@@ -23,6 +26,7 @@
  */
 
 import { getProjectRoot } from '@cleocode/core/paths.js';
+import { approvePr } from '@cleocode/core/tasks/review-approve.js';
 import { runReviewDispatch } from '@cleocode/core/tasks/review-dispatch.js';
 import { namedReviewersFor, recordReviewRequest } from '@cleocode/core/tasks/review-request.js';
 import {
@@ -113,6 +117,41 @@ const verdictCommand = defineCommand({
       ...(args.shadow === true ? { shadow: true } : {}),
     });
     cliOutput(verdict, { command: 'review', operation: 'review.verdict' });
+  },
+});
+
+const approveCommand = defineCommand({
+  meta: {
+    name: 'approve',
+    description:
+      'Approve a PR in CLEO in one call: a met verdict for every criterion its Closes:/Refs: lines name (or every criterion of --task), on its current head, under your own session; refused from an author of the task',
+  },
+  args: {
+    pr: prArg,
+    task: {
+      type: 'string',
+      description: 'Task ids, comma-separated (default: the tasks the PR body names)',
+    },
+    reason: {
+      type: 'string',
+      description: 'What in the diff delivers the criteria (recorded on every verdict)',
+      required: true,
+    },
+  },
+  async run({ args }) {
+    const pr = prOf(args.pr);
+    if (pr === null) return invalid('PR must be a positive number');
+    const taskIds = String(args.task ?? '')
+      .split(',')
+      .map((t) => t.trim())
+      .filter((t) => t !== '');
+    const result = await approvePr(getProjectRoot(), {
+      prNumber: pr,
+      reason: String(args.reason ?? ''),
+      ...(taskIds.length > 0 ? { taskIds } : {}),
+    });
+    cliOutput(result, { command: 'review', operation: 'review.approve' });
+    if (result.checks.some((c) => c.gaps.length > 0)) process.exitCode = 1;
   },
 });
 
@@ -231,6 +270,7 @@ export const reviewCommand = defineCommand({
   subCommands: {
     packet: packetCommand,
     verdict: verdictCommand,
+    approve: approveCommand,
     check: checkCommand,
     request: requestCommand,
     dispatch: dispatchCommand,
