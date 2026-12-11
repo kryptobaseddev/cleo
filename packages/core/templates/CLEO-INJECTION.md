@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.25.7 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.34.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -96,15 +96,16 @@ Mutations (`add`, `add-batch`, `update`, `complete`, `delete`, `cancel`, `restor
 <!-- CLEO-INJECTION:section=error-handling -->
 ## Error Handling
 
-Check exit code (`0` = success) and `"success"` in JSON output after every command.
+Check exit code and JSON `success` each call.
 
 | Exit | Code | Fix |
 |:----:|------|-----|
 | 4 | `E_NOT_FOUND` | `cleo find` to verify ID |
+| 3 | `E_DB_CORRUPT` | `cleo doctor repair-store` |
 | 6 | `E_VALIDATION` | Check field lengths |
+| 6 | `E_GATE_RUN_FAILED` | A typed gate failed: apply each `error.details.failures[].fix`, rerun `cleo verify <id> --run` |
 | 10 | `E_PARENT_NOT_FOUND` | `cleo exists <id>` |
 | 80 | `E_LIFECYCLE_GATE_FAILED` | Unproven evidence gates (strict): `cleo done <id> --plan`, record what it names, retry. Names a planning-stage parent epic: tell the lead; never change `lifecycle.stageGate` |
-| 83 | `E_IVTR_INCOMPLETE` | Legacy IVTR state on the task (strict); no command clears it now: tell the lead |
 | — | `E_EVIDENCE_MISSING` / `E_EVIDENCE_INSUFFICIENT` | `cleo verify … --evidence <atoms>` with every atom kind the gate needs (e.g. `commit:<sha>` + `files:<list>` for `implemented`) |
 | — | `E_EVIDENCE_TESTS_FAILED` / `E_EVIDENCE_TOOL_FAILED` | Fix the source or failing tests, then re-verify |
 | — | `E_EVIDENCE_TOOL_VACUOUS` | Tool exited 0 but provably checked nothing (e.g. `tsc` without `-b` on a references-only tsconfig); run it in a covering mode |

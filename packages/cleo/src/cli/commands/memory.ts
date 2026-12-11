@@ -43,8 +43,8 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import { runConsolidation } from '@cleocode/core/memory/brain-lifecycle';
 import { getDreamStatus, triggerManualDream } from '@cleocode/core/memory/dream-cycle';
+import { runLockedConsolidation } from '@cleocode/core/memory/dream-lock';
 import { importMemoryFiles } from '@cleocode/core/memory/import-from-provider.js';
 import { getTierStats, scanDuplicateEntries, setEntryTier } from '@cleocode/core/memory/public-api';
 import { streamMemoryWatchEvents } from '@cleocode/core/memory/watch-stream.js';
@@ -52,6 +52,7 @@ import { getProjectRoot } from '@cleocode/core/project-scope';
 import { getBrainDb } from '@cleocode/core/store/memory-sqlite';
 import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
+import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { CLEO_DIR_NAME, MIGRATE_MEMORY_HASHES_JSON } from '../paths.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -1124,26 +1125,58 @@ const codeForMemoryCommand = defineCommand({
   },
 });
 
-/** cleo memory consolidate — run the full brain consolidation pipeline on demand */
+/**
+ * cleo memory consolidate — run the full brain consolidation pipeline on
+ * demand. Destructive, so a bare run refuses and writes nothing; `--apply`
+ * runs it (T13058).
+ */
 const consolidateCommand = defineCommand({
   meta: {
     name: 'consolidate',
     description:
-      'Run the full brain consolidation pipeline: dedup, quality recompute, tier promotion, ' +
-      'contradiction detection, soft eviction, graph strengthening, summary generation. ' +
-      'Equivalent to the session-end sleep-time consolidation but triggered on demand.',
+      'DESTRUCTIVE: runs the full brain consolidation pipeline (Dream A) on the live BRAIN ' +
+      'store now: dedup, quality recompute, tier promotion, contradiction detection, ' +
+      'soft eviction, graph strengthening, summary generation. It deduplicates and evicts ' +
+      'memory rows (some hard-deleted, the deletions synced) and rewrites scores, tiers ' +
+      'and edges. Not undoable. A bare run refuses and writes nothing: pass --apply to ' +
+      'run it. Take `cleo backup add` first.',
   },
-  args: {},
-  async run() {
+  args: {
+    apply: {
+      type: 'boolean',
+      description:
+        'Run the destructive consolidation pipeline (deletes and evicts memory rows, ' +
+        'rewrites scores and edges). Without --apply the command refuses.',
+      default: false,
+    },
+  },
+  async run({ args }) {
     const root = getProjectRoot();
 
+    // T13058: consolidation deletes and rewrites live memory, so it never runs by default.
+    if (!args.apply) {
+      cliError(
+        'cleo memory consolidate is destructive: it deduplicates and evicts memory rows (some hard-deleted, the deletions synced) and rewrites scores, tiers and edges. Nothing was run. Pass --apply to run it (take `cleo backup add` first).',
+        'E_VALIDATION',
+        { name: 'E_VALIDATION' },
+      );
+      process.exitCode = 1;
+      return;
+    }
+
     try {
-      const result = await runConsolidation(root);
+      const result = await runLockedConsolidation(root, null, 'session_end');
       cliOutput(result, { command: 'memory-consolidate', operation: 'memory.consolidate' });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      cliError(`Memory consolidation failed: ${message}`, 'E_INTERNAL', { name: 'E_INTERNAL' });
-      process.exit(1);
+      // T14748: keep a CleoError's code, name and fix (e.g. E_BRAIN_STORE_MISSING).
+      const typed = asCleoErrorLike(err);
+      cliError(
+        `Memory consolidation failed: ${message}`,
+        typed ? typed.code : 'E_INTERNAL',
+        typed ? { name: cleoErrorCodeName(typed), fix: typed.fix } : { name: 'E_INTERNAL' },
+      );
+      process.exit(typed ? typed.code : 1);
     }
   },
 });
@@ -1172,7 +1205,10 @@ const dreamCommand = defineCommand({
         'Return engine liveness status as JSON instead of triggering a dream cycle. ' +
         'Fields: lastConsolidatedAt, observationsSinceLastConsolidation, ' +
         'idleMinutesSinceLastRetrieval, tickLoopAlive, lastTickAt, dreamInFlight, ' +
-        'lastError, isOverdue. Exits with code 1 when isOverdue=true.',
+        'lastError, isOverdue, autoDreamEnabled (brain.dream.auto) and ' +
+        'autoDreamSkippedReason (why automatic runs are skipped, or null). Read-only: ' +
+        'exits 0 and reports an overdue cycle in isOverdue; exits 1 only when the ' +
+        'status cannot be read.',
       default: false,
     },
     apply: {
@@ -1189,10 +1225,10 @@ const dreamCommand = defineCommand({
     if (args.status) {
       try {
         const status = await getDreamStatus(root);
+        // T13058: a status read reports overdue in the payload and exits 0; with
+        // brain.dream.auto off nothing consolidates on its own, so overdue is the
+        // expected state, not an error.
         cliOutput(status, { command: 'memory-dream-status', operation: 'memory.dream.status' });
-        if (status.isOverdue) {
-          process.exit(1);
-        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         cliError(`Dream status check failed: ${message}`, 'E_INTERNAL', { name: 'E_INTERNAL' });
@@ -1359,6 +1395,76 @@ const quarantineAutoRowsCommand = defineCommand({
       // An interrupted apply leaves its receipt; name it so --restore needs no search.
       const details = existsSync(receiptPath) ? { receiptPath } : undefined;
       cliError(err instanceof Error ? err.message : String(err), 6, { name: code, details });
+    }
+  },
+});
+
+/**
+ * `cleo memory supersede-rollback <receipt>` — reverse a consolidation dedup or
+ * summary run from its receipt (T13061): superseded observations get their
+ * pre-run state back and the summaries the run created are deleted. See
+ * `packages/core/src/memory/observation-supersede.ts`.
+ */
+const supersedeRollbackCommand = defineCommand({
+  meta: {
+    name: 'supersede-rollback',
+    description:
+      'Reverse a consolidation dedup or summary run from its receipt (.cleo/backups/brain-supersede/*.json): ' +
+      'superseded observations get their pre-run state back and created summaries are deleted. Idempotent.',
+  },
+  args: {
+    receipt: {
+      type: 'positional',
+      description: 'Receipt file the run wrote',
+      required: true,
+    },
+  },
+  async run({ args }) {
+    const output = { command: 'memory-supersede-rollback', operation: 'memory.supersede-rollback' };
+    const s = await import('@cleocode/core/memory/observation-supersede');
+    try {
+      const result = await s.rollbackObservationSupersede(getProjectRoot(), String(args.receipt));
+      cliOutput({ receipt: String(args.receipt), ...result }, output);
+    } catch (err) {
+      const code = err instanceof s.ObservationSupersedeError ? err.code : 'E_SUPERSEDE';
+      cliError(err instanceof Error ? err.message : String(err), 6, { name: code });
+    }
+  },
+});
+
+/**
+ * `cleo memory contradiction-rollback <receipt>` — reverse a consolidation
+ * contradiction-penalty run from its receipt (T13060): each penalised pair's
+ * `contradicts` edges are marked reversed (kept, so the pair is never
+ * penalised again) and the penalised entry's quality comes
+ * back. See `packages/core/src/memory/contradiction-penalty.ts`.
+ */
+const contradictionRollbackCommand = defineCommand({
+  meta: {
+    name: 'contradiction-rollback',
+    description:
+      'Reverse a consolidation contradiction-penalty run from its receipt (.cleo/backups/brain-contradiction/*.json): ' +
+      "each pair's contradicts edges are marked reversed, so it is never penalised again, and the penalised entry's quality comes back. Idempotent.",
+  },
+  args: {
+    receipt: {
+      type: 'positional',
+      description: 'Receipt file the run wrote',
+      required: true,
+    },
+  },
+  async run({ args }) {
+    const output = {
+      command: 'memory-contradiction-rollback',
+      operation: 'memory.contradiction-rollback',
+    };
+    const c = await import('@cleocode/core/memory/contradiction-penalty');
+    try {
+      const result = await c.rollbackContradictionPenalties(getProjectRoot(), String(args.receipt));
+      cliOutput({ receipt: String(args.receipt), ...result }, output);
+    } catch (err) {
+      const code = err instanceof c.ContradictionPenaltyError ? err.code : 'E_CONTRADICTION';
+      cliError(err instanceof Error ? err.message : String(err), 6, { name: code });
     }
   },
 });
@@ -1612,7 +1718,9 @@ const dedupScanCommand = defineCommand({
     apply: {
       type: 'boolean',
       description:
-        'Run full consolidation to merge duplicates (calls cleo memory consolidate internally)',
+        'DESTRUCTIVE: run the full consolidation pipeline (cleo memory consolidate --apply) ' +
+        'to merge duplicates; it also evicts and hard-deletes memory rows. Without --apply ' +
+        'the scan only reports and writes nothing.',
     },
   },
   async run({ args }) {
@@ -1625,7 +1733,7 @@ const dedupScanCommand = defineCommand({
 
       // Optionally merge duplicates via the consolidation pipeline
       if (args.apply) {
-        const result = await runConsolidation(root);
+        const result = await runLockedConsolidation(root, null, 'session_end');
         cliOutput(
           {
             totalDuplicateRows,
@@ -2669,6 +2777,8 @@ export const memoryCommand = defineCommand({
     'prune-stubs': pruneStubsCommand,
     lessons: lessonsCommand,
     'quarantine-auto-rows': quarantineAutoRowsCommand,
+    'supersede-rollback': supersedeRollbackCommand,
+    'contradiction-rollback': contradictionRollbackCommand,
     'import-lessons': importLessonsCommand,
     'prune-traits': pruneTraitsCommand,
     'set-trait-scope': setTraitScopeCommand,

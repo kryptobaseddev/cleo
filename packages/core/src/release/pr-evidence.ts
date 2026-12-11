@@ -50,12 +50,17 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import type { GhPrViewPayload } from '@cleocode/contracts';
+import type {
+  ProjectReleaseContext,
+  RequiredCheckPin,
+} from '@cleocode/contracts/project-context.js';
 import {
   ghPrViewSchema,
   PR_REQUIRED_WORKFLOWS,
   PR_REQUIRED_WORKFLOWS_CONTEXT_KEY,
   PR_REQUIRED_WORKFLOWS_ENV_VAR,
 } from '@cleocode/contracts/release/evidence-atoms.js';
+import { boundedExecOptions } from '@cleocode/paths';
 import {
   describeUnusableEvidenceGitRoot,
   discoveryEnv,
@@ -63,7 +68,6 @@ import {
   isGitWorkTree,
 } from '../git/work-tree.js';
 import type { EvidenceRoots } from '../tasks/evidence.js';
-
 import {
   extractRepoOwnerAndName,
   ghQueryTimeoutMs,
@@ -163,12 +167,16 @@ export function prRepoIdentity(executionRoot: string): string {
 export function originRepoSlug(root: string): string | null {
   let url: string;
   try {
-    url = execFileSync('git', ['remote', 'get-url', 'origin'], {
-      cwd: root,
-      encoding: 'utf-8',
-      env: discoveryEnv(),
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    url = execFileSync(
+      'git',
+      ['remote', 'get-url', 'origin'],
+      boundedExecOptions({
+        cwd: root,
+        encoding: 'utf-8',
+        env: discoveryEnv(),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).trim();
   } catch {
     return null;
   }
@@ -370,12 +378,12 @@ export const defaultFetchGhPrPayload: FetchGhPrPayload = async (
         '--json',
         'state,mergedAt,mergeable,headRefOid,mergeCommit,title,body,headRefName,files,changedFiles,statusCheckRollup',
       ],
-      {
+      boundedExecOptions({
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'pipe'],
         cwd,
         timeout: ghQueryTimeoutMs(),
-      },
+      }),
     );
     let parsed: unknown;
     try {
@@ -478,7 +486,12 @@ export const defaultFetchGhPrFilesPage: FetchGhPrFilesPage = async (
         'api',
         `repos/${ghRepo(cwd) ?? '{owner}/{repo}'}/pulls/${prNumber}/files?per_page=${PR_FILES_PAGE_SIZE}&page=${page}`,
       ],
-      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], cwd, timeout: ghQueryTimeoutMs() },
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd,
+        timeout: ghQueryTimeoutMs(),
+      }),
     );
   } catch (err) {
     if (isGhTimeout(err)) {
@@ -602,12 +615,18 @@ function extractProjectContextRequiredWorkflows(
     .filter((s) => s.length > 0);
 }
 
-/** The app (slug or id) and workflow file a required check must come from. */
-export interface RequiredCheckPinSpec {
-  /** GitHub App slug or numeric id. */
-  readonly app?: string | number;
-  /** Workflow file path, for workflow-run checks. */
-  readonly workflow?: string;
+/** The app, workflow and optional event a required check must come from. */
+export type RequiredCheckPinSpec = Readonly<Omit<RequiredCheckPin, 'name'>>;
+
+/**
+ * Resolve a workflow file selector to its repository path; names stay names.
+ *
+ * @param workflow - A workflow file path, filename or name, as `gh` accepts it.
+ * @returns The repository path for a YAML file selector, else undefined.
+ */
+export function requiredWorkflowFile(workflow: string): string | undefined {
+  if (!/\.ya?ml$/i.test(workflow)) return undefined;
+  return workflow.includes('/') ? workflow : `.github/workflows/${workflow}`;
 }
 
 /**
@@ -628,12 +647,14 @@ export function readRequiredCheckPins(
   if (!Array.isArray(declared)) return pins;
   for (const entry of declared) {
     if (typeof entry !== 'object' || entry === null) continue;
-    const { name, app, workflow } = entry as { name?: unknown; app?: unknown; workflow?: unknown };
+    const { name, app, workflow, event } = entry as Partial<RequiredCheckPin>;
     if (typeof name !== 'string' || name.trim() === '') continue;
-    const pin: { app?: string | number; workflow?: string } = {};
+    const pin: Omit<RequiredCheckPin, 'name'> = {};
     if (typeof app === 'string' || typeof app === 'number') pin.app = app;
     if (typeof workflow === 'string' && workflow !== '') pin.workflow = workflow;
-    if (pin.app !== undefined || pin.workflow !== undefined) pins[name.trim()] = pin;
+    if (event === 'pull_request' || event === 'push') pin.event = event;
+    if (pin.app !== undefined || pin.workflow !== undefined || pin.event !== undefined)
+      pins[name.trim()] = pin;
   }
   return pins;
 }
@@ -785,6 +806,38 @@ function resolveSyncTier(
   }
   const fromContext = extractProjectContextRequiredWorkflows(projectContext);
   if (fromContext !== null) {
+    const declared = (projectContext?.release as ProjectReleaseContext | undefined)
+      ?.prRequiredWorkflows;
+    const eventScoped = declared?.some(
+      (entry) => typeof entry === 'object' && entry !== null && entry.event !== undefined,
+    );
+    const seen = new Set<string>();
+    for (const entry of declared ?? []) {
+      const name =
+        typeof entry === 'string'
+          ? entry.trim()
+          : typeof entry?.name === 'string'
+            ? entry.name.trim()
+            : undefined;
+      if (
+        (typeof entry === 'object' &&
+          entry !== null &&
+          entry.event !== undefined &&
+          entry.event !== 'pull_request' &&
+          entry.event !== 'push') ||
+        (eventScoped && name !== undefined && seen.has(name))
+      ) {
+        return {
+          workflows: [],
+          source: {
+            tier: 'unknown',
+            reason:
+              'release.prRequiredWorkflows entries need unique names and event "pull_request" or "push"',
+          },
+        };
+      }
+      if (name) seen.add(name);
+    }
     return { workflows: fromContext, source: { tier: 'project-context' } };
   }
   return null;
@@ -847,7 +900,12 @@ export const defaultFetchGhBranchProtection: FetchGhBranchProtection = async (cw
     const repoStdout = execFileSync(
       'gh',
       ['repo', 'view', ...(target ? [target] : []), '--json', 'nameWithOwner,defaultBranchRef'],
-      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], cwd, timeout: ghQueryTimeoutMs() },
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd,
+        timeout: ghQueryTimeoutMs(),
+      }),
     );
     const repoInfo = JSON.parse(repoStdout) as {
       nameWithOwner?: unknown;
@@ -864,7 +922,12 @@ export const defaultFetchGhBranchProtection: FetchGhBranchProtection = async (cw
     const stdout = execFileSync(
       'gh',
       ['api', `repos/${repo}/branches/${branch}/protection/required_status_checks`],
-      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], cwd, timeout: ghQueryTimeoutMs() },
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd,
+        timeout: ghQueryTimeoutMs(),
+      }),
     );
     const parsed = JSON.parse(stdout) as { contexts?: unknown; checks?: unknown };
     const contexts = new Set<string>();
@@ -1339,7 +1402,12 @@ export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha,
         '--jq',
         '.check_runs[] | {name, status, conclusion, started_at, completed_at}',
       ],
-      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], cwd, timeout: ghQueryTimeoutMs() },
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd,
+        timeout: ghQueryTimeoutMs(),
+      }),
     );
   } catch (err) {
     if (isGhTimeout(err)) return { ok: false, reason: ghTimeoutReason(`gh api ${sha} check-runs`) };
@@ -1585,7 +1653,9 @@ export async function resolvePrEvidenceAtom(
     requiredSource: describeRequiredWorkflowsSource(required.source),
     prNumber,
   };
-  let rollupResult = evaluateRollup(payload.statusCheckRollup, required.workflows, rollupOptions);
+  const pins = readRequiredCheckPins(opts.projectContext);
+  const prRequired = required.workflows.filter((name) => pins[name]?.event !== 'push');
+  let rollupResult = evaluateRollup(payload.statusCheckRollup, prRequired, rollupOptions);
   // T13611: the PR head's last run can stay red from a stale merge ref while
   // the merged change itself passed. Every required check green on the merge
   // commit's own (default-branch push) run proves the merged code; red or
@@ -1594,7 +1664,7 @@ export async function resolvePrEvidenceAtom(
     const fetchMerge = opts.fetchGhCommitCheckRuns ?? defaultFetchGhCommitCheckRuns;
     const merged = await fetchMerge(mergeCommitSha, executionRoot);
     const onMerge = merged.ok
-      ? evaluateRollup(merged.checks, required.workflows, rollupOptions)
+      ? evaluateRollup(merged.checks, prRequired, rollupOptions)
       : { ok: false as const, reason: merged.reason };
     rollupResult = onMerge.ok
       ? onMerge

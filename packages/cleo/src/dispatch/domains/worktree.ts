@@ -42,6 +42,7 @@ import type {
   ForceUnlockWorktreeResult,
   ListWorktreesOpts,
   ListWorktreesResult,
+  PreserveWorkerReportsResult,
   PruneOrphanedWorktreesOpts,
   PruneOrphanedWorktreesResult,
   WorktreeSource,
@@ -54,8 +55,11 @@ import {
   getLogger,
   getProjectRoot,
   listWorktrees,
+  preserveWorkerReports,
   pruneOrphanedWorktreesByStatus,
+  publishTaskBranchOp,
   recoverPartialWorktree,
+  worktreeProcessUse,
 } from '@cleocode/core/internal';
 import type { DispatchResponse, DomainHandler } from '../types.js';
 import { errorResult, handleErrorResult, unsupportedOp, wrapResult } from './_base.js';
@@ -174,6 +178,9 @@ export class WorktreeHandler implements DomainHandler {
    *              {@link PruneOrphanedWorktreesResult} envelope.
    *  - `forceUnlock` — clear wedge state for a single worktree. Params:
    *              `{ taskId, actor? }`. Returns a {@link ForceUnlockWorktreeResult}.
+   *  - `preserveReports` — store every worktree's `temp/cleo-worker-report.txt`
+   *              on its task. Params: `{ dryRun?, actor? }`. Returns a
+   *              {@link PreserveWorkerReportsResult}; never deletes (T14694).
    *
    * @task T9547
    * @task T9804
@@ -260,18 +267,23 @@ export class WorktreeHandler implements DomainHandler {
         }
         case 'destroy': {
           const taskId = params?.['taskId'];
-          if (typeof taskId !== 'string' || taskId.length === 0) {
+          const worktreePath = params?.['worktreePath'];
+          const hasTask = typeof taskId === 'string' && taskId.length > 0;
+          const hasPath = typeof worktreePath === 'string' && worktreePath.length > 0;
+          if (hasTask === hasPath) {
             return errorResult(
               'mutate',
               'worktree',
               operation,
               'E_VALIDATION',
-              'Missing required param: taskId (e.g. T9805).',
+              'Name exactly one worktree: taskId (e.g. T9805) or worktreePath (T14627).',
               startTime,
             );
           }
           const opts: DestroyWorktreeOptions = {
-            taskId,
+            ...(hasTask
+              ? { taskId: taskId as string }
+              : { worktreePath: worktreePath as string, inUse: worktreeProcessUse }),
             force: params?.['force'] === true,
             deleteBranch: params?.['deleteBranch'] !== false,
             ...(typeof params?.['reason'] === 'string' && params['reason'].length > 0
@@ -352,6 +364,67 @@ export class WorktreeHandler implements DomainHandler {
             startTime,
           );
         }
+        case 'preserveReports': {
+          const result = await preserveWorkerReports({
+            projectRoot: getProjectRoot(),
+            dryRun: params?.['dryRun'] === true,
+            ...(typeof params?.['actor'] === 'string' && params['actor'].length > 0
+              ? { actor: params['actor'] as string }
+              : {}),
+          });
+          return wrapResult(
+            result as Parameters<typeof wrapResult>[0],
+            'mutate',
+            'worktree',
+            operation,
+            startTime,
+          );
+        }
+        case 'sweepMerged': {
+          const { cleanupMergedWork } = await import('@cleocode/core/internal');
+          const result = await cleanupMergedWork({
+            projectRoot: getProjectRoot(),
+            dryRun: params?.['dryRun'] === true,
+            rescue: true,
+            ...(params?.['remote'] === false ? { remote: false } : {}),
+            ...(typeof params?.['lane'] === 'string' && params['lane'].length > 0
+              ? { lane: params['lane'] as string }
+              : {}),
+          });
+          return wrapResult(
+            { success: true, data: result } as Parameters<typeof wrapResult>[0],
+            'mutate',
+            'worktree',
+            operation,
+            startTime,
+          );
+        }
+        case 'publish': {
+          const result = await publishTaskBranchOp({
+            worktreePath:
+              typeof params?.['path'] === 'string' && params['path'].length > 0
+                ? (params['path'] as string)
+                : process.cwd(),
+            ...(typeof params?.['taskId'] === 'string' && params['taskId'].length > 0
+              ? { taskId: params['taskId'] as string }
+              : {}),
+            ...(typeof params?.['base'] === 'string' && params['base'].length > 0
+              ? { base: params['base'] as string }
+              : {}),
+            ...(typeof params?.['title'] === 'string' && params['title'].length > 0
+              ? { title: params['title'] as string }
+              : {}),
+            noPr: params?.['noPr'] === true,
+            dryRun: params?.['dryRun'] === true,
+          });
+          return wrapResult(
+            result as Parameters<typeof wrapResult>[0],
+            'mutate',
+            'worktree',
+            operation,
+            startTime,
+          );
+        }
         default:
           return unsupportedOp('mutate', 'worktree', operation, startTime);
       }
@@ -370,7 +443,15 @@ export class WorktreeHandler implements DomainHandler {
   getSupportedOperations(): { query: string[]; mutate: string[] } {
     return {
       query: ['list'],
-      mutate: ['adopt', 'destroy', 'prune', 'forceUnlock'],
+      mutate: [
+        'adopt',
+        'destroy',
+        'prune',
+        'forceUnlock',
+        'preserveReports',
+        'publish',
+        'sweepMerged',
+      ],
     };
   }
 }

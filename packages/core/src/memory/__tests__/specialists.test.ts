@@ -54,7 +54,8 @@ function setupDb(): DatabaseSync {
       provenance_class TEXT DEFAULT 'unswept-pre-T1151',
       peer_id TEXT NOT NULL DEFAULT 'global',
       peer_scope TEXT NOT NULL DEFAULT 'project',
-      tree_id INTEGER
+      tree_id INTEGER,
+      invalid_at TEXT
     );
     CREATE TABLE brain_embeddings (
       id TEXT PRIMARY KEY,

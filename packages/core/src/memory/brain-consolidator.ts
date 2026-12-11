@@ -5,9 +5,12 @@
  * No LLM required — uses negation markers to identify entries that assert
  * opposing claims about the same subject.
  *
- * When a contradiction is detected:
- *   1. A 'contradicts' edge is created in brain_page_edges (both directions).
+ * When a contradiction is detected for a pair not yet recorded (T13060):
+ *   1. A 'contradicts' edge is created in brain_page_edges (both directions);
+ *      the edges record the pair, so its penalty applies once.
  *   2. The lower-quality entry's qualityScore is reduced by 0.15.
+ *   Both happen in one transaction under a rollback receipt
+ *   (memory/contradiction-penalty.ts).
  *
  * All operations are BEST-EFFORT — failures never crash the consolidator.
  *
@@ -15,8 +18,10 @@
  * @epic T549
  */
 
+import type { ContradictionPenalty, ContradictionPenaltyTable } from '../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { typedAll } from '../store/typed-query.js';
+import type { PruneSweepReceipt } from './brain-maintenance.js';
 
 // ============================================================================
 // Types
@@ -31,16 +36,26 @@ export interface ContradictionResult {
   /** Which entry was considered the "contradicted" one (lower quality). */
   contradictedId: string;
   /** Table name where the entries live. */
-  table: string;
+  table: ContradictionPenaltyTable;
   /** Shared keywords that connected the two entries. */
   sharedKeywords: string[];
   /** Negation markers found in one of the entries. */
   negationMarkers: string[];
+  /** True when this run penalised the pair; false when an earlier run had (T13060). */
+  penalised: boolean;
 }
 
 // ============================================================================
 // Constants
 // ============================================================================
+
+/** Text column scanned per table. */
+const TEXT_COLUMNS: Record<ContradictionPenaltyTable, string> = {
+  brain_observations: 'narrative',
+  brain_learnings: 'insight',
+  brain_patterns: 'pattern',
+  brain_decisions: 'decision',
+};
 
 /** Minimum number of shared keywords to consider two entries related. */
 const MIN_SHARED_KEYWORDS = 3;
@@ -173,11 +188,22 @@ interface EntryRow {
   id: string;
   text: string;
   quality_score: number | null;
+  updated_at: string | null;
 }
 
 // ============================================================================
 // Main Export
 // ============================================================================
+
+/** Outcome of one contradiction scan (T13060). */
+export interface ContradictionRun {
+  /** Every contradicting pair found, penalised now or by an earlier run. */
+  contradictions: ContradictionResult[];
+  /** Pairs penalised by this run, with both ids and quality before and after. */
+  penalised: ContradictionPenalty[];
+  /** Rollback receipt, when this run penalised anything. */
+  receiptPath?: string;
+}
 
 /**
  * Detect contradiction pairs across all verified memory entries.
@@ -185,40 +211,49 @@ interface EntryRow {
  * For each verified entry:
  *   1. Find entries with >= MIN_SHARED_KEYWORDS shared keywords.
  *   2. Check for negation markers in one but not the other.
- *   3. If contradiction detected: create 'contradicts' graph edges.
- *   4. Lower quality score of the contradicted (lower quality) entry by 0.15.
+ *   3. A pair not yet recorded is penalised once (T13060): it gains two
+ *      'contradicts' graph edges and the contradicted (lower quality) entry
+ *      loses `CONTRADICTION_PENALTY` (0.15) quality, under a rollback receipt
+ *      (`cleo memory contradiction-rollback`). A recorded pair is reported
+ *      but never penalised again.
  *
  * Only considers entries where invalid_at IS NULL (currently valid).
  * Short-circuits after 50 contradiction pairs to limit consolidation cost.
  *
  * @param projectRoot - Project root directory for brain.db resolution
- * @returns List of contradiction pairs found
+ * @returns The pairs found, the penalties this run applied and its receipt
  */
-export async function detectContradictions(projectRoot: string): Promise<ContradictionResult[]> {
+export async function detectContradictions(projectRoot: string): Promise<ContradictionRun> {
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
-  if (!nativeDb) return [];
+  if (!nativeDb) return { contradictions: [], penalised: [] };
+
+  // Loaded on use: the memory barrel re-exports this module (startup graph, gate 39).
+  const { CONTRADICTION_PENALTY_TABLES, hasContradictionEdgeNative } = await import(
+    '../store/memory-accessor.js'
+  );
+  const {
+    CONTRADICTION_PENALTY,
+    defaultContradictionReceiptPath,
+    penaliseContradictionsWithReceipt,
+  } = await import('./contradiction-penalty.js');
 
   const results: ContradictionResult[] = [];
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const planned: ContradictionPenalty[] = [];
+  /** Quality and updated_at per entry as the plan leaves them. */
+  const planState = new Map<string, { quality: number | null; updatedAt: string | null }>();
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 23);
 
-  // Process each table that holds verified entries
-  const tables: Array<{ table: string; textCol: string }> = [
-    { table: 'brain_observations', textCol: 'narrative' },
-    { table: 'brain_learnings', textCol: 'insight' },
-    { table: 'brain_patterns', textCol: 'pattern' },
-    { table: 'brain_decisions', textCol: 'decision' },
-  ];
-
-  for (const { table, textCol } of tables) {
+  for (const table of CONTRADICTION_PENALTY_TABLES) {
     if (results.length >= 50) break;
+    const textCol = TEXT_COLUMNS[table];
 
     let entries: EntryRow[] = [];
     try {
       // Only examine verified, valid entries for contradiction scanning
       entries = typedAll<EntryRow>(
         nativeDb.prepare(`
-          SELECT id, COALESCE(${textCol}, '') AS text, quality_score
+          SELECT id, COALESCE(${textCol}, '') AS text, quality_score, updated_at
           FROM ${table}
           WHERE invalid_at IS NULL
             AND verified = 1
@@ -271,61 +306,67 @@ export async function detectContradictions(projectRoot: string): Promise<Contrad
         // The contradicted entry is the lower-quality one
         const qualA = entryA.quality_score ?? 0.5;
         const qualB = entryB.quality_score ?? 0.5;
-        const contradictedId = qualA <= qualB ? entryA.id : entryB.id;
-        const winningId = contradictedId === entryA.id ? entryB.id : entryA.id;
+        const contradicted = qualA <= qualB ? entryA : entryB;
+        const nodeA = buildNodeId(table, entryA.id);
+        const nodeB = buildNodeId(table, entryB.id);
+
+        // Step 3: plan the penalty unless an earlier run recorded this pair (T13060)
+        let penalised = false;
+        try {
+          penalised = !hasContradictionEdgeNative(nativeDb, nodeA, nodeB);
+        } catch {
+          /* graph table unavailable — penalise nothing (best-effort) */
+        }
+        if (penalised) {
+          const state = planState.get(contradicted.id) ?? {
+            quality: contradicted.quality_score,
+            updatedAt: contradicted.updated_at,
+          };
+          const qualityAfter = Math.max(0, (state.quality ?? 0.5) - CONTRADICTION_PENALTY);
+          planned.push({
+            table,
+            entryAId: entryA.id,
+            entryBId: entryB.id,
+            contradictedId: contradicted.id,
+            nodeA,
+            nodeB,
+            qualityBefore: state.quality,
+            qualityAfter,
+            updatedAtBefore: state.updatedAt,
+          });
+          planState.set(contradicted.id, { quality: qualityAfter, updatedAt: now });
+        }
 
         results.push({
           entryAId: entryA.id,
           entryBId: entryB.id,
-          contradictedId,
+          contradictedId: contradicted.id,
           table,
           sharedKeywords: shared.slice(0, 10),
           negationMarkers: negMarkers.slice(0, 5),
+          penalised,
         });
-
-        // Step 3: Create 'contradicts' graph edges (best-effort)
-        const nodeA = buildNodeId(table, entryA.id);
-        const nodeB = buildNodeId(table, entryB.id);
-
-        try {
-          nativeDb
-            .prepare(`
-              INSERT OR IGNORE INTO brain_page_edges
-                (from_id, to_id, edge_type, weight, provenance, created_at)
-              VALUES (?, ?, 'contradicts', 0.8, 'consolidation:contradiction', ?)
-            `)
-            .run(nodeA, nodeB, now);
-          nativeDb
-            .prepare(`
-              INSERT OR IGNORE INTO brain_page_edges
-                (from_id, to_id, edge_type, weight, provenance, created_at)
-              VALUES (?, ?, 'contradicts', 0.8, 'consolidation:contradiction', ?)
-            `)
-            .run(nodeB, nodeA, now);
-        } catch {
-          /* graph population is best-effort */
-        }
-
-        // Step 4: Lower quality of the contradicted entry by 0.15
-        try {
-          nativeDb
-            .prepare(`
-              UPDATE ${table}
-              SET quality_score = MAX(0.0, COALESCE(quality_score, 0.5) - 0.15),
-                  updated_at = ?
-              WHERE id = ?
-            `)
-            .run(now, contradictedId);
-          // Also ensure the winning entry's quality is noted
-          void winningId; // used above for clarity
-        } catch {
-          /* best-effort */
-        }
       }
     }
   }
 
-  return results;
+  if (planned.length === 0) return { contradictions: results, penalised: [] };
+
+  // Step 4: apply the planned penalties once, under a rollback receipt (T13060)
+  const receiptPath = defaultContradictionReceiptPath(projectRoot, now);
+  const receipt = penaliseContradictionsWithReceipt(nativeDb, {
+    penalisedAt: now,
+    planned,
+    receiptPath,
+  });
+  const applied = new Set((receipt.applied ?? []).map((p) => `${p.nodeA}|${p.nodeB}`));
+  for (const result of results) {
+    if (!result.penalised) continue;
+    result.penalised = applied.has(
+      `${buildNodeId(result.table, result.entryAId)}|${buildNodeId(result.table, result.entryBId)}`,
+    );
+  }
+  return { contradictions: results, penalised: receipt.applied ?? [], receiptPath };
 }
 
 /**
@@ -370,6 +411,21 @@ function normalizePatternTitle(title: string): string {
 }
 
 /**
+ * Result of {@link dedupePatterns}: the count of duplicates invalidated and
+ * the receipt of their ids (T13062).
+ */
+export interface PatternDedupResult {
+  /** Duplicate rows given `invalid_at`. */
+  invalidated: number;
+  /**
+   * Receipt of the invalidated rows (same shape as the Step 9f receipt);
+   * absent when nothing was invalidated. Restore by clearing `invalid_at`
+   * where it still equals `invalidatedAt`.
+   */
+  receipt?: PruneSweepReceipt;
+}
+
+/**
  * Collapse near-duplicate brain_patterns rows in a single consolidation pass.
  *
  * Two rows are considered near-duplicates when:
@@ -377,23 +433,28 @@ function normalizePatternTitle(title: string): string {
  *   - `peer_id` is the same
  *   - `created_at` values fall within a configurable time window (default: 3600s / 1hr)
  *
- * The oldest row (earliest `created_at`) is kept. All others are deleted after
- * their `occurrence_count` is merged into the survivor and `last_seen_at` is
- * updated to the most-recent duplicate's timestamp.
+ * The oldest row (earliest `created_at`) is kept. All others are invalidated
+ * (`invalid_at` set, never deleted — T13062) after their `occurrence_count` is
+ * merged into the survivor and `last_seen_at` is updated to the most-recent
+ * duplicate's timestamp.
  *
  * All operations run inside a single SQLite transaction — either everything
  * succeeds or nothing changes.
  *
  * @param projectRoot - Project root directory for brain.db resolution
  * @param windowSeconds - Max seconds between rows to consider them duplicates (default 3600)
- * @returns Number of rows removed
+ * @returns Duplicates invalidated, with the receipt of their ids
  *
  * @task T1896
+ * @task T13062
  */
-export async function dedupePatterns(projectRoot: string, windowSeconds = 3600): Promise<number> {
+export async function dedupePatterns(
+  projectRoot: string,
+  windowSeconds = 3600,
+): Promise<PatternDedupResult> {
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
-  if (!nativeDb) return 0;
+  if (!nativeDb) return { invalidated: 0 };
 
   // Fetch all currently-valid patterns ordered by (peer_id, normalized title, created_at)
   type PatternRow = {
@@ -456,10 +517,11 @@ export async function dedupePatterns(projectRoot: string, windowSeconds = 3600):
     }
   }
 
-  if (dedupGroups.length === 0) return 0;
+  if (dedupGroups.length === 0) return { invalidated: 0 };
 
   // Apply dedup inside a single transaction
-  let totalRemoved = 0;
+  const invalidatedIds: string[] = [];
+  const invalidatedAt = new Date().toISOString();
   nativeDb.prepare('BEGIN').run();
   try {
     for (const dg of dedupGroups) {
@@ -484,8 +546,10 @@ export async function dedupePatterns(projectRoot: string, windowSeconds = 3600):
         .run(summedCount, latestSeenAt, dg.keptId);
 
       for (const removedId of dg.removedIds) {
-        nativeDb.prepare('DELETE FROM brain_patterns WHERE id = ?').run(removedId);
-        totalRemoved++;
+        const info = nativeDb
+          .prepare('UPDATE brain_patterns SET invalid_at = ? WHERE id = ? AND invalid_at IS NULL')
+          .run(invalidatedAt, removedId);
+        if (Number(info.changes) > 0) invalidatedIds.push(removedId);
       }
     }
     nativeDb.prepare('COMMIT').run();
@@ -494,5 +558,10 @@ export async function dedupePatterns(projectRoot: string, windowSeconds = 3600):
     throw err;
   }
 
-  return totalRemoved;
+  return invalidatedIds.length === 0
+    ? { invalidated: 0 }
+    : {
+        invalidated: invalidatedIds.length,
+        receipt: { invalidatedAt, ids: { brain_patterns: invalidatedIds } },
+      };
 }

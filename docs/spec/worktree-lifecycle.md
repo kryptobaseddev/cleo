@@ -667,15 +667,15 @@ specification MUST satisfy every MUST and MUST NOT.
 
 ## 11. Cross-References
 
-- **ADR-055** (`.cleo/adrs/ADR-055-agents-architecture-and-meta-agents.md`) —
+- **ADR-055** (`docs/adr/adr-055-agents-architecture-and-meta-agents.md`) —
   worktree-by-default agent isolation. Establishes the canonical XDG
   worktree location and the `E_WT_LOCATION_FORBIDDEN` guard.
-- **ADR-062** (`.cleo/adrs/ADR-062-worktree-merge-not-cherry-pick.md`) —
+- **ADR-062** (`docs/adr/adr-062-worktree-merge-not-cherry-pick.md`) —
   canonical `git merge --no-ff` integration strategy. Supersedes the
   cherry-pick guidance from T1118.
 - **ADR-076** — Canonical Docs SSoT. This document is routed via
   `cleo docs add --type spec --slug worktree-lifecycle-spec`.
-- **ADR-041** (`.cleo/adrs/ADR-041-worktree-handle-spawn-contract.md`) —
+- **ADR-041** (`docs/adr/adr-041-worktree-handle-spawn-contract.md`) —
   worktree protocol: agents never touch the primary directory.
 - **T9501** (`packages/core/src/release/engine-ops.ts`) — `runGitWithLockRetry`
   60-second timeout pattern that the worktree-lifecycle commands mirror.
@@ -789,3 +789,73 @@ The path is deterministic — see §1 for the formula.
 ---
 
 **Closes T9549. Closes T9515 epic (worktree-lifecycle bug-fix, 5 of 5).**
+
+
+## Worktree root superseded: `~/Worktrees.noindex/<project>/` (T14803, 2026-12-10)
+
+> **Decision (CLEO owner, 2026-12-10): this supersedes the root that D009 / D029 set.**
+> D009's rule still stands: there's one canonical location and no escape hatch.
+> Only the location changes.
+
+| | Before (D009 / D029) | Now (T14803) |
+|---|---|---|
+| New worktrees | `<cleoHome>/worktrees/<projectHash>/<taskId>/` | `~/Worktrees.noindex/<project>/<taskId>/` |
+| Root marker | none | `.cleo-project.json` (`projectHash`, `projectRoot`). A second project with the same folder name gets `<project>-<hash8>` |
+| Existing worktrees | n/a | Stay where they are and stay readable. **Nothing is moved.** |
+| Override | none | `CLEO_WORKTREE_BASE` (sandboxes and tests). With `CLEO_HOME` set, the base is `<CLEO_HOME>/Worktrees.noindex` |
+
+**Why.** On Keaton's Mac mini (load 286–420), Spotlight indexed the old root and returned at least 669 `package.json` hits there. It did this even with a `.metadata_never_index` marker in place since Oct 7. Time Machine backed up three other worktree roots. Spotlight reliably skips a folder whose name ends in `.noindex`. Evidence is in `MAC-INDEXING-FIX.md` (dev house, 2026-12-10).
+
+**What creation does.** `ensureProjectWorktreeRoot` (packages/worktree/src/worktree-root.ts) does four things:
+1. Creates the root.
+2. Writes `.cleo-project.json`.
+3. Writes `.metadata_never_index` in both the base and the root.
+4. On macOS, runs `tmutil addexclusion` on both. This is a sticky exclusion and needs no sudo.
+
+Both exclusions fail open, so a missing `tmutil` never blocks a worktree.
+
+**Where the guard is.** `assertCanonicalWorktreeLocation` (worktree-create.ts) accepts anything under the new base. It also accepts a worktree that already exists in the legacy root, so a re-spawn reuses it. It refuses everything else.
+
+**Readers.** These read both roots: `resolveWorktreeRootsForHash`, `getCleoWorktreesRoots`, `listProjectWorktreeRoots` and `worktreeOwnerFromPath` (packages/paths). They're used by:
+- merged cleanup
+- `worktree list`
+- destroy
+- the orphan audit
+- the claim keepalive
+- the git shim
+
+## Auto-cleanup on merge (T14803, 2026-12-10)
+
+When the merge sweep closes a task from a merged PR, it does three things:
+
+1. It **ends the worker session** bound to that task (`endTaskSessions`).
+2. It **rescues unsaved work** first (`rescueUnsavedWork`). Uncommitted tracked changes get a commit that runs the project's pre-commit hooks (never --no-verify), bounded by CLEO_RESCUE_HOOK_TIMEOUT. Every commit that's on no remote is pushed to `rescue/<lane>/<task>`, and `<lane>` defaults to the project folder name. It never force-pushes. A diverged earlier rescue gets a sha-suffixed branch. If the push fails, the worktree is **kept**.
+3. Only then does it run `git worktree remove` and delete the merged local branch. A squash-merged branch whose commits are all on a remote counts as merged.
+
+Cleanup is now **on by default**. Set `CLEO_MERGE_SWEEP_CLEANUP=0` to opt out. It never runs in CI.
+
+### Daily sweep
+
+`cleo worktree sweep-merged [--dry-run] [--lane <name>] [--no-remote]` runs the same logic for every worktree whose task merged. To run it daily on macOS, use launchd: `~/Library/LaunchAgents/dev.cleo.sweep-merged.<project>.plist`.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.cleo.sweep-merged.PROJECT</string>
+  <key>WorkingDirectory</key><string>/Users/USER/projects/PROJECT</string>
+  <key>ProgramArguments</key><array><string>/bin/zsh</string><string>-lc</string><string>cleo worktree sweep-merged</string></array>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>15</integer></dict>
+  <key>LowPriorityIO</key><true/><key>Nice</key><integer>10</integer>
+</dict></plist>
+```
+
+To load it, run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.cleo.sweep-merged.PROJECT.plist`. On Linux, use cron: `15 3 * * * cd /path/to/project && cleo worktree sweep-merged`.
+
+### Rescue safety (T14803, Chief of Staff Dev decision 2026-12-10)
+- The rescue commits and pushes **tracked changes only** (git add -u; there is no git add -A in the rescue path).
+- A worktree with an untracked file that .gitignore does not cover, or a staged new file, is **kept**: nothing is committed or pushed, and the sweep reports the paths (never the contents). Add the file to .gitignore, delete it, or commit it yourself, then sweep again. A file-name list of secrets always misses something and a secret pushed to GitHub cannot be taken back.
+- The rescue commit runs the project's pre-commit hooks, bounded by CLEO_RESCUE_HOOK_TIMEOUT (default 30 s). A hook that fails or times out stops the rescue: the worktree is **kept**, nothing is pushed, and the sweep reports why. A hook is never skipped (charter 4b forbids --no-verify).
+- Project pre-push hooks run on a rescue push but are bounded by CLEO_RESCUE_HOOK_TIMEOUT (default 30 s). If a hook times out, the rescue goes through with a "NOT gated by project hooks" warning, and the sweep result carries a note on that rescued item. An explicit hook verdict (exit 1) still blocks the push and the worktree is kept.
+- Branch deletion applies only to tasks named by the merge and stored done or cancelled; a fully pushed branch of any other task is never touched.
+

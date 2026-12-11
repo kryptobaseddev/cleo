@@ -19,6 +19,10 @@
  *   Nothing was started. `--wait` joins the machine-wide FIFO queue instead;
  *   `--urgent` queues ahead of routine waiters, still within the budget
  *   (T13921).
+ * - Held by pressure outside CLEO (T14282): a `--wait` run held above the
+ *   memory refuse line for two notice intervals while CLEO holds nothing gets
+ *   `E_RESOURCE_EXTERNAL_PRESSURE`, exit 75, naming the programs that hold the
+ *   memory. Nothing was started.
  * - While it runs: at `backoff` only the oldest `cleo run` job keeps going;
  *   younger pausable ones are SIGSTOPped and resumed later; pressure never
  *   kills a job. (Only the orphaned group of a runner that died is stopped.)
@@ -64,12 +68,14 @@ import { constants } from 'node:os';
 import type { HeavyToolResourcePlan } from '@cleocode/contracts';
 import {
   RESOURCE_DEFERRED_CODE,
+  RESOURCE_EXTERNAL_PRESSURE_CODE,
   RUN_COMMAND_FAILED_CODE,
   RUN_DEFERRED_EXIT_CODE,
   RUN_INTERRUPTED_CODE,
 } from '@cleocode/contracts/resource-governor.js';
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import { describeCharge, planRunFootprint } from '@cleocode/core/resources/admission-ledger.js';
+import { prepareGitPushHook } from '@cleocode/core/resources/hook-footprint.js';
 import {
   isWatchCommand,
   isWholeSuiteTestRun,
@@ -300,6 +306,18 @@ export const runCommand = defineCommand({
     }
     // T14162: an explicit --class is charged its plan until measured, and the
     // project may declare heavy scripts.
+    const pushHook =
+      cls === 'scoped-build'
+        ? prepareGitPushHook(argv, process.cwd(), [
+            process.execPath,
+            ...process.argv.slice(1, 2),
+            'run',
+            '--wait',
+            '--timeout',
+            String(timeoutMs / 1000),
+            ...(args.urgent === true ? ['--urgent'] : []),
+          ])
+        : null;
     const plan = planRunFootprint(
       cls,
       argv,
@@ -309,7 +327,11 @@ export const runCommand = defineCommand({
       undefined,
       undefined,
       undefined,
-      { explicitClass: args.class !== undefined, ...projectRootOption() },
+      {
+        explicitClass: args.class !== undefined,
+        separatePushHook: pushHook !== null,
+        ...projectRootOption(),
+      },
     );
     const { overlay, resources, footprintBytes, footprintReason, namedFiles, hookKey, planBytes } =
       plan;
@@ -333,7 +355,7 @@ export const runCommand = defineCommand({
     let result: RunGovernedResult;
     try {
       result = await runGoverned({
-        argv,
+        argv: pushHook?.argv ?? argv,
         cls,
         cwd: process.cwd(),
         env: { ...process.env, ...overlay },
@@ -353,7 +375,7 @@ export const runCommand = defineCommand({
         ...(planBytes !== undefined ? { planBytes } : {}),
         footprintReason,
         ...(namedFiles !== null ? { scope: 'narrowed' as const } : {}),
-      });
+      }).finally(() => pushHook?.release());
     } catch (err) {
       // A runner error is reported here, not by the CLI's top-level catch,
       // which writes to stdout: under --passthrough that is the child's
@@ -388,6 +410,19 @@ export const runCommand = defineCommand({
           fix: result.fix,
           alternatives: result.alternatives,
         },
+        { operation: 'resources.run' },
+        { stderr: passthrough },
+      );
+      process.exit(RUN_DEFERRED_EXIT_CODE);
+    }
+
+    if (result.kind === 'external-pressure') {
+      // T14282: the pressure is another program's; name it, never an off switch.
+      const { kind: _external, fix, ...details } = result;
+      cliError(
+        `not started: ${fix}`,
+        RESOURCE_EXTERNAL_PRESSURE_CODE,
+        { name: RESOURCE_EXTERNAL_PRESSURE_CODE, details, fix },
         { operation: 'resources.run' },
         { stderr: passthrough },
       );

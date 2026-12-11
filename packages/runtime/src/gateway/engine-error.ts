@@ -85,6 +85,7 @@ export const STRING_TO_EXIT: Record<string, number> = {
   E_WORKTREE_LOCKED: 25,
   E_TASK_RENAMED: 26,
   E_SESSION_AMBIGUOUS: 27,
+  E_GATE_ADMISSION_REFUSED: 28,
 
   // Session Errors (30-39)
   E_SESSION_EXISTS: 30,
@@ -157,7 +158,8 @@ export const STRING_TO_EXIT: Record<string, number> = {
   E_AUDIT_MISSING: 81,
   E_CIRCULAR_VALIDATION: 82,
   E_LIFECYCLE_TRANSITION_INVALID: 83,
-  E_IVTR_INCOMPLETE: 83,
+  // E_IVTR_INCOMPLETE (83) was retired in T14311 with the IVTR gate; 83 stays
+  // reserved and the code is never reused.
   E_PROVENANCE_REQUIRED: 84,
   // T1162: lifecycle scope guard — maps to ExitCode.TASK_NOT_IN_SCOPE (34)
   // because a subagent attempting to mutate a parent epic's lifecycle is
@@ -262,7 +264,8 @@ export function engineError<T>(
   const isVitest = process.env['VITEST'] === 'true';
   if (!isVitest) {
     // Lazy logger acquisition: avoids capturing the stderr fallback logger
-    // at module load time (before CLI's preAction hook calls initLogger()).
+    // at module load time, before CLI startup starts the file logger
+    // (`startCliFileLogger` in packages/cleo/src/cli/index.ts).
     // This prevents the double-output envelope bug (T5148).
     const logger = getLogger('engine');
     logger[level](
@@ -310,6 +313,7 @@ export interface ErrorMeta {
  */
 interface CaughtCleoErrorShape {
   code?: number;
+  codeName?: string;
   message?: string;
   fix?: string;
   details?: Record<string, unknown>;
@@ -318,7 +322,7 @@ interface CaughtCleoErrorShape {
 
 /**
  * Convert any caught value into an {@link EngineResult}, forwarding the rich
- * `fix`, `details`, and `alternatives` fields when the caught value is a
+ * `codeName`, `fix`, `details`, and `alternatives` fields when the caught value is a
  * `CleoError` (or structurally compatible object).
  *
  * @remarks
@@ -399,9 +403,10 @@ export function cleoErrorToEngineError<T>(
   }
 
   const e = err as CaughtCleoErrorShape;
-  const code = mapNumericExitCodeToString(e.code) ?? fallbackCode;
+  const numericCodeName = mapNumericExitCodeToString(e.code);
+  const code = e.codeName ?? numericCodeName ?? fallbackCode;
   const message = e.message ?? fallbackMessage;
-  const exitCode = STRING_TO_EXIT[code] ?? 1;
+  const exitCode = STRING_TO_EXIT[code] ?? (numericCodeName ? e.code : undefined) ?? 1;
 
   return engineError<T>(code, message, {
     exitCode,

@@ -65,6 +65,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import type { LedgerActor, LedgerOp, LedgerWireValue } from '@cleocode/contracts/ledger';
+import { yieldedDocSlug } from '../../row-identity.js';
 import { BIRTH_FP_COLUMN, UID_COLUMN } from '../../row-identity-registry.js';
 import { type CaptureTableDef, captureTableDef } from '../capture.js';
 import {
@@ -1096,7 +1097,7 @@ function yieldDocSlug(
     .get(field.value, op.u) as { uid: string | null } | undefined;
   if (!holder?.uid) return none;
   const loser = holder.uid > op.u ? holder.uid : op.u;
-  const slug = `${field.value}-${loser.replaceAll('-', '').slice(-8)}`;
+  const slug = yieldedDocSlug(field.value, loser);
   const conflicts = [
     ...out.conflicts,
     {
@@ -1229,6 +1230,11 @@ function adoptNaturalRows(
  * than refuse the column (the merge knows only captured columns), collide
  * with its own row of that id, or overwrite a device's own value; an insert
  * takes the local default.
+ *
+ * Retired columns (`RETIRED_SYNC_COLUMNS`, T14311) this store's table no
+ * longer has are dropped the same way, from I, U and D images alike: a store
+ * that dropped a column never gains it back, so refusing an older peer's op
+ * would hold the stream forever. Any other unknown column is still refused.
  */
 function withoutLocalColumns(
   st: StagedTxn,
@@ -1237,7 +1243,10 @@ function withoutLocalColumns(
   let changed = false;
   const ops = st.txn.ops.map((op): LedgerOp => {
     const def = defs(op.t);
-    const local = def?.localOnly ?? new Set(def?.localRowid ? [def.localRowid] : []);
+    const local = new Set([
+      ...(def?.localOnly ?? (def?.localRowid ? [def.localRowid] : [])),
+      ...(def?.retired ?? []),
+    ]);
     const has = (v: Readonly<Record<string, unknown>> | undefined): boolean =>
       v !== undefined && Object.keys(v).some((k) => local.has(k));
     if (!has(op.a) && !has(op.b) && !has(op.fh)) return op;

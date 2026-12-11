@@ -670,6 +670,26 @@ describe('T998 — NEXUS plasticity', () => {
       expect(row.weight).toBeLessThanOrEqual(0.01);
     });
 
+    it('decays from the stored last-decay time: a second call at the same instant is a no-op (T14749)', async () => {
+      db.exec('CREATE TABLE nexus_schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+      insertEdge(db, 'e-idem', 'nodeA', 'nodeB', 0.8, 10);
+      db.prepare(
+        "UPDATE nexus_relation_weights SET last_accessed_at = datetime('now', '-14 days') WHERE relation_id = ?",
+      ).run('e-idem');
+      const now = new Date();
+
+      expect((await applyPlasticityDecay(now)).updated).toBe(1);
+      const once = readEdge(db, 'e-idem').weight;
+      expect(once).toBeCloseTo(0.4, 2);
+
+      expect((await applyPlasticityDecay(now)).updated).toBe(0);
+      expect(readEdge(db, 'e-idem').weight).toBe(once);
+
+      // Seven days later only those seven days decay: 0.8 * 0.5^(21/14) overall.
+      await applyPlasticityDecay(new Date(now.getTime() + 7 * 86_400_000));
+      expect(readEdge(db, 'e-idem').weight).toBeCloseTo(0.8 * 0.5 ** 1.5, 2);
+    });
+
     it('returns sensible defaults when no db is available', async () => {
       mockGetNexusNativeDb.mockReturnValue(null);
       const result = await applyPlasticityDecay();

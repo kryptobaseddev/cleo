@@ -96,6 +96,15 @@ async function fromMergeCommand(args: Record<string, unknown>, projectRoot: stri
     process.exitCode = 2;
     return;
   }
+  // T14722: --plan is the per-task preview; on a sweep it would be ignored and
+  // the sweep would run live. Refuse it and name the sweep's own preview.
+  if (args.plan === true) {
+    cliError('--plan does not apply to --from-merge; its preview is --dry-run', 'E_INVALID_INPUT', {
+      fix: `cleo done --from-merge ${target} --dry-run`,
+    });
+    process.exitCode = 2;
+    return;
+  }
   const mergeClose = await import('@cleocode/core/tasks/merge-close.js');
   // A detached lazy sweep (cli/index.ts) must not outlive a hung gh.
   if (process.env['CLEO_MERGE_SWEEP_CHILD'] === '1')
@@ -199,6 +208,11 @@ export const doneCommand = defineCommand({
       description:
         'Acknowledge that the same evidence atom (e.g. ci:<pr>) is applied to >3 tasks in this session, as `cleo verify --shared-evidence` does (T14072). Without it the reuse warns W_EVIDENCE_AUDIT_MISS; under CLEO_STRICT_EVIDENCE=1 it is refused.',
     },
+    report: {
+      type: 'string',
+      description:
+        "The spawned worker's report, verbatim (T14361). Refused before anything is recorded when it has no conclusion: or proof: line (E_WORKER_REPORT_PROOF) or runs over 100 words (E_VALIDATION; detail belongs in the PR body)",
+    },
   },
   async run({ args: raw }) {
     if (raw['from-merge'] !== undefined) {
@@ -211,6 +225,15 @@ export const doneCommand = defineCommand({
       return;
     }
     const args = { ...raw, taskId: raw.taskId };
+    if (typeof args.report === 'string') {
+      const { checkWorkerReport } = await import('@cleocode/core/orchestrate/worker-report');
+      const check = checkWorkerReport(args.report);
+      if (!check.ok) {
+        cliError(check.message, check.code, { fix: check.fix });
+        process.exitCode = check.exitCode;
+        return;
+      }
+    }
     const { parseDoneOptions, planTaskDone } = await import('@cleocode/core/tasks/done-plan.js');
     const parsed = parseDoneOptions(args.satisfies, args.pr, args.commit);
     if (!parsed.ok) {

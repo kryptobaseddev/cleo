@@ -18,6 +18,8 @@ vi.mock('../../../config.js', () => ({
   loadConfig: mocks.loadConfig,
 }));
 
+import { hooks } from '../../registry.js';
+import * as sessionHooks from '../session-hooks.js';
 import { handleSessionEnd, handleSessionStart } from '../session-hooks.js';
 
 describe('session hook handlers', () => {
@@ -61,5 +63,20 @@ describe('session hook handlers', () => {
         tasksCompleted: [],
       }),
     ).resolves.toBeUndefined();
+  });
+});
+
+// T13058 (D11255): session end must never start Dream A. The fire-and-forget
+// `runConsolidation` hook is gone; consolidation runs only through the
+// `brain.dream.auto`-gated `checkAndDream` or the manual `--apply` verbs.
+describe('session end never starts consolidation (T13058)', () => {
+  it('registers no SessionEnd consolidation handler', () => {
+    const ids = hooks.listHandlers('SessionEnd').map((h) => h.id);
+    expect(ids).toContain('brain-session-end');
+    expect(ids.filter((id) => id.includes('consolidation'))).toEqual([]);
+  });
+
+  it('no longer exports the session-end consolidation handler', () => {
+    expect(Object.keys(sessionHooks)).not.toContain('handleSessionEndConsolidation');
   });
 });

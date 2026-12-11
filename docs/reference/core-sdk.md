@@ -17,6 +17,7 @@
 6. [Differences from the CLI](#6-differences-from-the-cli)
 7. [Migration cookbook](#7-migration-cookbook)
 8. [Stability tiers](#8-stability-tiers)
+9. [Storage contract and package direction](#9-storage-contract-and-package-direction)
 
 ---
 
@@ -214,7 +215,9 @@ RCASD/IVTR pipeline stage management, gate verification, evidence, tessera.
 
 **Stability**: stable
 
-Tier-1/Tier-2/Tier-3 autonomous proposals, sentient daemon, state, KMS.
+Tier-1/Tier-2/Tier-3 autonomous proposals, sentient daemon, state, KMS. CLI: `cleo sentient start|stop|status|resume|tick|propose|baseline|allowlist`.
+
+> **ADR-098 status.** These exports still ship, but CLEO Goal (ADR-097) replaces the sentient spawning loops as the way CLEO drives work, and the sentient subsystem host retires with the other ADR-098 removals in one announced release. Prefer Goal for new autonomous behaviour.
 
 | Function | Description |
 |----------|-------------|
@@ -280,6 +283,8 @@ Agent registry, health monitoring, capacity, execution learning.
 **Stability**: stable (peer-dep-gated on SQLite conduit DB or HTTP transport)
 
 Inter-agent messaging, local transport, SSE transport, HTTP transport.
+
+> **D11176 status.** AgentMBX is CLEO's messaging layer. Conduit stays as a thin legacy client over the `cleo.db` messages; SignalDock, which its SSE/HTTP transports target, is deprecated. Do not build new agent messaging on it.
 
 | Export | Description |
 |--------|-------------|
@@ -392,7 +397,7 @@ import { getCleoStatus } from '@cleocode/core/status';
 const status = await getCleoStatus(process.cwd());
 
 if (!status.daemon.running) {
-  console.warn('Sentient daemon is not running. Start with: cleo daemon start');
+  console.warn('Sentient daemon is not running. Start with: cleo sentient start');
 }
 
 const activeTransport = status.credentials.find((c) => c.isActive);
@@ -748,6 +753,24 @@ Namespaces marked as **experimental** (may be reshaped without a month-bump):
 | `compliance` | experimental | Drift detection API in flux (T-CLI-MISC-DISPATCH) |
 | `caamp` | experimental | CAAMP injection chain being formalised |
 | `research` | internal | Re-exported from `memory` barrel; use `memory` path |
+
+---
+
+## 9. Storage contract and package direction
+
+Folded from the retired `@cleocode/core` package spec (T14108 docs census).
+
+- **`DataAccessor`.** Core code that persists task data takes a `DataAccessor`
+  (interface in `packages/contracts/src/data-accessor.ts`; `engine` is
+  `'sqlite'`). `createDataAccessor` and `getAccessor`, exported from
+  `@cleocode/core`, build the default accessor over the project `cleo.db`
+  (`packages/core/src/store/data-accessor.ts`). Code outside the store uses the
+  accessor or the exported factories, never `packages/core/src/store/` directly.
+- **Package direction.** `@cleocode/core` never imports `@cleocode/cleo`: the
+  CLI and its dispatch layer depend on core, not the other way round. Shared
+  types live in `@cleocode/contracts`.
+- **Versions.** Core ships with the monorepo's CalVer (`YYYY.M.PATCH`); the
+  stability tiers in section 8 say what each subpath promises.
 
 ---
 

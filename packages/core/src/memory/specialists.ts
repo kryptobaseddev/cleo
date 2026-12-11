@@ -26,7 +26,6 @@
 
 import { randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { getBrainNativeDb } from '../store/memory-sqlite.js';
 import type { SurprisalResult } from './surprisal.js';
 
 // ============================================================================
@@ -82,8 +81,12 @@ export interface DispatchSpecialistsResult {
 
 /** Options for specialist dispatch. */
 export interface DispatchOptions {
-  /** Inject a DatabaseSync for testing. */
-  db?: DatabaseSync | null;
+  /**
+   * The project's brain store. Required: the caller resolves it for its own
+   * project; an ambient lookup is null (or another project's store) when more
+   * than one project is open, e.g. in the daemon (T13066). `null` degrades.
+   */
+  db: DatabaseSync | null;
   /** Override LLM resolver (returns null to test graceful degrade). */
   resolveLlm?: () => Promise<unknown | null>;
 }
@@ -506,7 +509,7 @@ const DEFAULT_SPECIALISTS: BaseSpecialist[] = [
  *
  * @param observations - Observations with optional surprisal scores.
  * @param scoredResults - Surprisal scores (matched by id). If null, all are processed.
- * @param options      - db injection, LLM resolver override for tests.
+ * @param options      - The project's brain store, LLM resolver override for tests.
  * @returns Aggregated results across all specialists.
  *
  * @task T1146
@@ -514,7 +517,7 @@ const DEFAULT_SPECIALISTS: BaseSpecialist[] = [
 export async function dispatchSpecialists(
   observations: SpecialistObservation[],
   scoredResults: SurprisalResult[] | null,
-  options: DispatchOptions = {},
+  options: DispatchOptions,
 ): Promise<DispatchSpecialistsResult> {
   const result: DispatchSpecialistsResult = {
     specialists: [],
@@ -522,7 +525,7 @@ export async function dispatchSpecialists(
     totalSkipped: 0,
   };
 
-  const nativeDb = options.db !== undefined ? options.db : getBrainNativeDb();
+  const nativeDb = options.db;
   if (!nativeDb) {
     // Graceful degrade: no database
     console.warn('[specialists] No database available; all specialists skipped.');

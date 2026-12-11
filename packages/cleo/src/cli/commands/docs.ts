@@ -1389,9 +1389,8 @@ function formatDocsUpdateContractHelp(): string {
  *      `.cleo/audit/docs-versioning.jsonl`. Updates for the same slug within
  *      a 5-minute window squash into the prior line (revisions[]).
  *
- * Pairs with `cleo docs supersede` (T10162) — supersede creates an explicit
- * lineage edge for major scope shifts; update is for minor edits that
- * shouldn't fragment the slug history.
+ * `--status superseded --superseded-by <slug>` (T14657) records the explicit
+ * lineage edge the deprecated `cleo docs supersede` (T10162) wrote.
  *
  * @task T10161 (Epic T10157 · Saga T9855 · E12.C4)
  */
@@ -1464,6 +1463,10 @@ const updateCommand = defineCommand({
         ...(inlineContent !== undefined ? { content: inlineContent } : {}),
         ...(typeof args.message === 'string' ? { message: args.message } : {}),
         ...(typeof args.status === 'string' ? { status: args.status } : {}),
+        // T14657: the successor a lifecycle-only --status superseded links.
+        ...(typeof args['superseded-by'] === 'string'
+          ? { supersededBy: args['superseded-by'] }
+          : {}),
         ...(args['dry-run'] === true ? { dryRun: true } : {}),
         ...(args.strict === true ? { strict: true } : {}),
         ...(typeof args['attached-by'] === 'string' ? { attachedBy: args['attached-by'] } : {}),
@@ -1950,6 +1953,18 @@ const doctorCommand = defineCommand({
         'doc-version-skew, empty-provenance, wikilinks-drift, legacy-blob-coverage, ' +
         'conduit-history-gaps, publication-ledger-drift. Other classes are left untouched.',
     },
+    publication: {
+      type: 'string',
+      description:
+        'With --archive-into: the docs_publications path (as `cleo docs status` lists it) of a ' +
+        'gone row whose blob it references alone (T14651)',
+    },
+    'archive-into': {
+      type: 'string',
+      description:
+        'Archive the only-held blob of the --publication row into this adopted doc, so the next ' +
+        'run prunes the row (T14651): the route for a mirror cleo docs modernize merged or deleted',
+    },
     ...docsOutputArgs,
   },
   async run({ args }) {
@@ -1957,6 +1972,8 @@ const doctorCommand = defineCommand({
     const repair = args.repair === true;
     const olderThanDays = parseOlderThanDays(args['older-than-days']);
     const only = typeof args.only === 'string' ? args.only : undefined;
+    const publication = typeof args.publication === 'string' ? args.publication : undefined;
+    const archiveInto = typeof args['archive-into'] === 'string' ? args['archive-into'] : undefined;
     await dispatchFromCli(
       apply || repair ? 'mutate' : 'query',
       'docs',
@@ -1966,6 +1983,8 @@ const doctorCommand = defineCommand({
         repair,
         ...(olderThanDays !== undefined ? { olderThanDays } : {}),
         ...(only !== undefined ? { only } : {}),
+        ...(publication !== undefined ? { publication } : {}),
+        ...(archiveInto !== undefined ? { archiveInto } : {}),
       },
       { command: 'docs doctor' },
     );

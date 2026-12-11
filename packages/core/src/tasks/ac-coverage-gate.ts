@@ -347,6 +347,10 @@ export interface AcWaiverAuditEntry {
   actor: string;
   /** Tokens passed to `--waive-ac` that did NOT resolve to any AC. */
   unresolvedTokens: string[];
+  /** Who approved the waiver (`--approved-by`, T14812), when given. */
+  approvedBy?: string;
+  /** The closure waiver (`W-…`) that stood in for per-criterion evidence (T14812). */
+  closureWaiverId?: string;
 }
 
 /**

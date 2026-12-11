@@ -39,6 +39,7 @@ import {
 } from '../../dispatch/adapters/cli.js';
 import { collectMutateInput } from '../lib/collect-input.js';
 import { cliError, cliOutput } from '../renderers/index.js';
+import { mergedAcceptance, strayArguments, strayArgumentsMessage } from '../repeated-flags.js';
 
 /**
  * Update a task by ID, applying only the fields that are explicitly provided.
@@ -150,7 +151,9 @@ export const updateCommand = defineCommand({
     },
     acceptance: {
       type: 'string',
-      description: 'Set acceptance criteria (pipe-separated, e.g. "AC1|AC2|AC3")',
+      description:
+        'Set acceptance criteria (pipe-separated, e.g. "AC1|AC2|AC3")' +
+        ' A value that starts with -- is a criterion unless it is a bare flag name (--files, --files=x); --my_flag and "--files only" are criteria, and a bare -- ends the flags.',
     },
     files: {
       type: 'string',
@@ -300,7 +303,7 @@ export const updateCommand = defineCommand({
       description: 'Remove related tasks by taskId (comma-separated)',
     },
   },
-  async run({ args, cmd }) {
+  async run({ args, cmd, rawArgs }) {
     // T11692 (DHQ-057) — `cleo update --describe` prints the op's I/O schema
     // (updated task lands at /data/updated/0).
     if (maybeEmitDescribe('mutate', 'tasks', 'update', { command: 'update' })) return;
@@ -390,6 +393,23 @@ export const updateCommand = defineCommand({
 
     if (!args.taskId) {
       await showUsage(cmd);
+      return;
+    }
+
+    // T14809: an extra positional word (say a second criterion left outside --acceptance) used
+    // to be dropped without a word. Refuse it, naming the word.
+    const stray = strayArguments(args);
+    if (stray.length > 0) {
+      cliError(
+        strayArgumentsMessage('update', stray),
+        ExitCode.VALIDATION_ERROR,
+        {
+          name: 'E_VALIDATION_FAILED',
+          fix: 'Quote the argument, or give several criteria as one --acceptance "A|B" (or repeat --acceptance).',
+        },
+        { operation: 'tasks.update' },
+      );
+      process.exit(ExitCode.VALIDATION_ERROR);
       return;
     }
 
@@ -512,7 +532,11 @@ export const updateCommand = defineCommand({
     if (args.note !== undefined) params['notes'] = params['notes'] ?? args.note;
     // T9839/gh-409: route through bracket+quote-aware parser to preserve
     // criteria containing `ENUM (a|b|c)` or quoted unions like `'a'|'b'`.
-    if (args.acceptance) params['acceptance'] = parseAcceptanceCriteria(args.acceptance as string);
+    // T14813: the merged text, so a criterion that starts with "--" (which the parser reads as a
+    // flag) is kept too.
+    const acceptanceText = mergedAcceptance(args.acceptance as string | undefined, rawArgs);
+    if (typeof acceptanceText === 'string' && acceptanceText.length > 0)
+      params['acceptance'] = parseAcceptanceCriteria(acceptanceText);
     if (args.files) params['files'] = (args.files as string).split(',').map((s) => s.trim());
     if (args['add-files'])
       params['addFiles'] = (args['add-files'] as string).split(',').map((s) => s.trim());

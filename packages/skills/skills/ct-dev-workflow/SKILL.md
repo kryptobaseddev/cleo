@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.5.0
+version: 3.17.4
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.5.0
+  version: 3.17.4
   tier: core
   install: harness
   covers:
@@ -26,7 +26,9 @@ metadata:
     - packages/core/src/hooks.ts
     - packages/core/templates/git-hooks/**
     - packages/contracts/src/git-hooks.ts
-  lastReviewed: 2026-11-05
+    - packages/core/src/tasks/merge-train.ts
+    - packages/cleo/src/cli/commands/merge.ts
+  lastReviewed: 2026-12-06
   stability: stable
 ---
 
@@ -105,6 +107,14 @@ subject `initial: cleo init` (the empty commit `cleo init` makes so HEAD resolve
 only on a parentless first commit (T13582); a later commit with that subject, or any
 longer or different subject, still needs a task ID. A template change adds the
 previously shipped hash to `legacy-hashes.json` so installed copies refresh.
+A push to `rescue/*` skips the task-ID check (T14803: rescue commits are WIP); its project hooks
+still run, bounded by `CLEO_RESCUE_HOOK_TIMEOUT` seconds (default 30). A timeout lets the rescue through with
+the `NOT gated by project hooks` warning; an explicit project verdict (exit 1) still blocks. The merge-cleanup
+rescue pushes tracked changes only and keeps a worktree that holds an untracked, non-ignored file.
+commit-msg also stamps `Cleo-Session:` / `Cleo-Agent:` trailers from `CLEO_SESSION_ID` /
+`CLEO_AGENT_ID` (replacing them on an amend; T14718): a PR's commit trailers name its
+authors for `cleo review verdict`, alongside the task's claimants. Commit with your own
+session exported, or the delivering session must `cleo claim` the task.
 
 The managed pre-commit refuses CLEO runtime state staged at ANY path (T14189):
 `cleo.db`/`brain.db`/`tasks.db` and their WAL sidecars by name, a `project-info.json`
@@ -112,12 +122,50 @@ naming a `"projectId"`, and `.cleo/config.json` or a byte-identical copy. It lis
 paths and `git reset -q -- <paths>`; `cleo doctor` runs the same rule (`staged_cleo_state`).
 This repository's `.githooks/pre-commit` calls the template rather than copying it.
 
+It also refuses any added or modified `.cleo/` path the shipped `.cleo/.gitignore` EXPLICIT
+DENY rules name (backups, quarantine, logs, caches; T14549). The rules are embedded in the
+hook as git pathspecs (`runtimePathspecs()`, test-enforced), so a user-edited
+`.cleo/.gitignore` cannot disable it, and git matches them, so no quote, space or newline in
+a name slips past. It prints an exact untrack command and `cleo doctor --fix`; every staged
+change but a deletion (the repair) is checked, including renames and type changes. A FOREIGN pre-commit (no CLEO marker) is chained, not
+skipped: it moves to `pre-commit.cleo-chained` and runs FIRST, so every check sees the
+index it leaves; its failure stops the commit. A customized CLEO copy is still preserved.
+`cleo doctor` reports git-tracked `.cleo` runtime files (`tracked_cleo_runtime`: error for
+SQLite store files and sidecars, warning for the rest; `--fix` runs `git rm --cached` only and prints
+the commit) and `cleo init`, `cleo upgrade` and `cleo session start` warn about them.
+
 `cleo init` and `cleo upgrade` no longer seed the CleoOS hub (Pi extensions, CANT
 workflows, justfile) into the global CLEO home (T13994, ADR-098); only the deprecated
 `cleo admin scaffold-hub` still does.
+`cleo init` and `cleo upgrade` write the canonical `cleo-lead` and `cleo-worker` agent files
+(`@cleocode/agents` `definitions/`) for every detected provider whose CAAMP registry entry
+declares `agentDefinitions` (Claude Code `.claude/agents/`, OpenCode `.opencode/agents/`); other
+providers are reported as unsupported. Re-runs change nothing, and a file without CLEO's
+generated marker is never overwritten (T14378). The lead is written only where the format can
+restrict it: Claude Code gets `Agent(cleo-worker)`, the `cleo_run` runner and its MCP server
+(`cleo orchestrate lead-runner`), with Bash, Edit and Write denied; OpenCode files cannot hold a
+tool allow-list, so its lead is reported as not installed (T14374).
+`cleo init` installs the packaged agent templates into `.cleo/cant/agents/` and records each
+template's digest in `seed_sha256`. That digest is the only proof `cleo agent doctor --repair`
+accepts before it refreshes an installed seed that no longer parses; an edited file is reported,
+never overwritten, and a replaced file is kept as `<file>.bak-<instant>` (T14654).
 On a project with no tasks, `cleo init`'s next steps start with the root saga
 (`cleo saga create --title ... --acceptance ...`), the only node allowed without a parent; the
 first `cleo add` refusal names the same command (T14186).
+With `orchestrate.leadWorker.v1` on and `agentmbx` installed, `cleo init` records
+`orchestrate.leadMailbox` as `<project>-<id-hash>-lead` (`cleo upgrade` records it too — on an
+already-initialized project `init` refuses and `--force` resets config, so `upgrade` is the
+non-destructive verb, T14448); spawn and fanout name it in worker
+prompts when `--lead-mbx` is not given. Without `agentmbx`, both warn and write nothing;
+with the flag off they neither probe nor name one (T14379, T14448).
+`cleo init` and `cleo upgrade` also install or re-pin the machine's steward unit (a launchd
+LaunchAgent or a systemd user timer running `cleo maintain` every six hours, with the absolute
+node and CLI paths of the running CLI) and return it as `stewardUnit`. Only a global install
+(the package under `npm root -g`, `pnpm root -g`, the node prefix or Volta, outside any CLEO
+worktree or source checkout) with the real `HOME` touches the unit, so a worktree build or a
+sandbox test never does; CI jobs and `CLEO_STEWARD_UNIT_DISABLE=1` skip it too. Refusals are
+recorded; a refused real install (`not-installed`), a failed install, or a pinned path that
+vanished (`stale-path`) shows as `W_STEWARD_UNIT` in the briefing, and `cleo maintain --uninstall-unit` removes it and records an opt-out (T14750).
 It probes CLEO_PROJECT_HOOK_V1 before invoking the implemented CLI adapter;
 missing or incompatible runners warn and allow. `cleo hook run --probe -- execution`
 answers EXEC or INERT (older builds answer V1; stable builds before 2026.10.17 are
@@ -127,14 +175,30 @@ checkout whose activation is on (T13774). Verify nested checkout paths, linked
 worktrees, custom hook paths, historical release bodies and corrupt receipts
 with focused Git fixtures before changing this delivery path.
 
-The fourth managed hook, `post-merge` (T14010), never blocks. In shell, before
-starting anything, it requires the `cleo.nexusReindexOnMerge` git marker and
-HEAD on the base branch; otherwise it starts no process. When both hold it
-starts `cleo nexus reindex-on-merge` detached. That command runs one at a time
-per project (`.cleo/nexus-reindex.lock`) at the lowest admission priority: it
-never joins the `cleo run` queue, tries only when nothing is waiting, and
-records `deferred` after `nexus.reindexOnMerge.timeoutSeconds` (300). Turn it
-on or off with `cleo nexus reindex-on-merge --enable` / `--disable`.
+The four `post-*` managed hooks (`post-merge`, `post-commit`, `post-checkout`,
+`post-rewrite`; T12349) keep the NEXUS index current and never block. In shell they
+start `cleo nexus auto-reindex` detached, except in a linked worktree, when git config
+`cleo.nexusAutoReindex` is `false`, or when `CLEO_NEXUS_AUTO_REINDEX=off` (vitest.setup.ts
+sets this for every test fork). `post-checkout` skips file checkouts. Git ignores a
+`post-*` exit status, so a foreign hook at one of these names is chained, not skipped:
+it moves to `<name>.cleo-chained`, and the CLEO hook `exec`s it last with the same
+arguments and stdin. A refresh of a receipt-owned hook keeps its first pre-CLEO image.
+`cleo nexus hooks install` turns the refresh on (idempotent). `cleo nexus hooks
+uninstall` sets the marker to `false`, which init, upgrade and `checkGitHooks` respect,
+and restores the three refresh hooks exactly: it renames each chained hook back and
+removes any hook CLEO created. A hook edited since install is kept and reported in `skipped`.
+`cleo run` admits a git command whose only hooks are these unmodified refresh hooks, with no
+executable `.cleo-chained` sibling, as a light job (`isDetachedCleoHook`, T14384); the refresh
+itself is admitted as `cleo run --class scan`. A customized or chained hook keeps the class plan.
+
+The refresh runs one at a time per project (`.cleo/nexus-reindex.lock`). A request
+that finds the lock held leaves `.cleo/nexus-reindex.pending`, so a burst coalesces
+into one follow-up pass by the holder. `nexus analyze` is incremental by default and
+is admitted through `cleo run --class scan` at the lowest priority: it never joins the
+queue, tries only when nothing is waiting, and records `deferred` after
+`nexus.reindexOnMerge.timeoutSeconds` (300). When the refresh is off, `post-merge`
+still runs the opt-in `cleo nexus reindex-on-merge` (T14010; `cleo.nexusReindexOnMerge`
+marker, base branch only, `--enable` / `--disable`), which uses the same lock.
 
 ---
 
@@ -334,6 +398,20 @@ A reviewer that is not the author records a verdict per AC on the PR head
 green `CI`; the merge sweep closes the task and records its evidence. No step
 follows the merge.
 
+`cleo merge train` does the merging (dry run by default; `--execute` acts). It
+merges an open PR only on the exact head that was reviewed (pinned with
+`--match-head-commit`), when the required checks are green on that sha in each
+run's latest attempt, the review check passes and `done --from-merge --dry-run`
+says nothing waits, is refused or is unmapped (a task id this store does not hold). An infra-only red (runner shutdown, cancel)
+gets its failed jobs rerun, at most 3 times per head; a real red is reported
+once and never rerun. The review is judged first: a head whose review check
+has gaps gets at most one infra rerun, and each decision states the review
+state (`review: ready` or `gaps: ...`) before the rerun decision. Nothing merges while main's latest push run is red except
+a PR labelled `main-fix`; `Merge-After: #<n>` holds a PR until PR n merged.
+A PR body line `Reviewer: <agent-id>` names who must review it: the train and the pre-merge `cleo/merge-close` status hold the PR until that agent has a `met` verdict on the current head, and another agent's verdict does not release it (a push makes the verdict stale). Names match without case or separators, so `AxiomDev` is `axiom-dev`. The train stores a body-named reviewer the first time it sees the PR, even a draft or one with CI pending, so editing the body later does not drop them. To name a reviewer up front, run `cleo review request <pr> --task T#### --reviewer <agent>`. `--withdraw --reason "..."` releases one, is audited, and wins over a body line naming the same agent. The line is read as a plain line, a heading, bold, a whole line in backticks, inside an HTML comment, a checklist item (`- [ ] Reviewer: ...`), a `| Reviewer | <agent> |` table row, or with a fullwidth colon; a trailing note after the name is ignored. The train stores a body-named reviewer on its first execute run (a dry run writes nothing) and only when the body names a task (`Closes:` or `Refs:`); without a task it reads the body line each run. The reviewer may not be an author of the change (a claim holder, a `Cleo-Agent:` commit trailer or the task assignee, compared by agent name because all agents share one gh login): `cleo review request` refuses one, and a body line naming one holds the PR. A line that starts with `Reviewer` but cannot be read (`| Reviewer: x | y |`, `Reviewer = x`) holds the PR as an unparseable reviewer line; an HTML-escaped colon (`Reviewer&#58;`) is read as a colon. The `cleo/merge-close` status holds too when the stored reviewers cannot be read, and goes green only when they can.
+Once the merge commit has a completed push run, the train runs the merge sweep
+for the PR. One train runs per repository, and a train that stops says so.
+
 ### G6: Release
 
 Commits never bump versions or tag. Each user-facing change carries a
@@ -511,6 +589,7 @@ gh pr create --fill
 | Manual release creation | Inconsistent releases | Use tag, GH Actions |
 | Giant commits | Hard to review/revert | Atomic commits |
 | Vague commit messages | Lost context | Conventional + task ref |
+| Raw sync `gh`/`git`/`ps` exec | Its timeout SIGTERMs only the child and then waits for it, so a child that ignores SIGTERM blocks the CLI forever (T14670) | Wrap the options: `execFileSync('git', args, boundedExecOptions({...}))` from `@cleocode/paths` |
 
 ---
 

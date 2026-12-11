@@ -14,7 +14,9 @@
  *    its bytes are not already a doc, stored under its legacy name and
  *    superseded by the survivor (`supersede`).
  * 3. **Files.** Survivors are written to their canonical path (`write-file`)
- *    and every other scanned path is removed (`remove-file`).
+ *    and every other scanned path is removed (`remove-file`); a moved
+ *    mirror's `docs_publications` row follows it, and a merged or deleted
+ *    mirror's row is removed (`move-publication`).
  * 4. **Graph.** Each survivor's body links become `links-to` edges (`link`)
  *    and the column-derived edges are rebuilt (always, in `finally`).
  *
@@ -35,6 +37,7 @@ import {
   closeSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -43,7 +46,7 @@ import {
   rmSync,
   writeSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   BlobAttachment,
   DocsModernizeLinkFix,
@@ -54,12 +57,22 @@ import type {
   DocsModernizeReceiptOp,
 } from '@cleocode/contracts';
 import { docsModernizeJournalLineSchema } from '@cleocode/contracts/docs/modernize.js';
+import { boundedExecOptions } from '@cleocode/paths';
+import { pushWarning } from '../../output.js';
 import { getCleoDirAbsolute } from '../../paths.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { backfillBlobStoreBytes } from '../../store/blob-keep.js';
 import { writeFileAtomic } from '../../tools/fs.js';
 import { extractWikilinkTargets } from '../derive-links.js';
+import type { DocsPublicationRecord } from '../docs-ops.js';
+import type { LedgerArchive } from '../doctor.js';
 import { IMPORT_OWNER_TYPE, IMPORT_PROJECT_OWNER_ID } from '../import/attachment-store-accessor.js';
+import {
+  deleteDocsPublication,
+  insertDocsPublication,
+  readDocsPublications,
+  upsertDocsPublication,
+} from '../publications-store.js';
 import { normalizeSlug } from '../slug-normalize.js';
 import { assertPlanConsistent, assertPlanPaths, parseModernizeReceipt, safeJoin } from './guard.js';
 import { readSupersessionPrior, restoreSupersession, revertDocUpdate } from './restore.js';
@@ -173,6 +186,27 @@ async function backup(projectRoot: string, runId: string, text: string): Promise
   return sha;
 }
 
+/**
+ * Whether two spellings of a path name one directory entry: a case-only
+ * rename on a case-insensitive filesystem, where `ADR-1.md` and `adr-1.md`
+ * are the same file (T14610).
+ *
+ * The paths must differ only in case and resolve, without following links
+ * (`lstat`), to the same device and inode. A symlink has its own inode, and a
+ * hard link has a name that differs by more than case, so neither counts as
+ * the file it points at and a non-survivor link is still removed (T14631).
+ */
+function sameFile(a: string, b: string): boolean {
+  if (a.toLowerCase() !== b.toLowerCase()) return false;
+  try {
+    const x = lstatSync(a);
+    const y = lstatSync(b);
+    return x.dev === y.dev && x.ino === y.ino;
+  } catch {
+    return false;
+  }
+}
+
 /** Remove now-empty folders from `dir` up to (not including) `root`. */
 function pruneEmptyDirs(root: string, dir: string): void {
   let current = dir;
@@ -250,11 +284,15 @@ function ownerOf(row: DocsModernizePlanRow): string {
 function assertCleanTree(root: string, paths: readonly string[] = ['.']): void {
   let status: string;
   try {
-    status = execFileSync('git', ['status', '--porcelain', '--', ...paths], {
-      cwd: root,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    status = execFileSync(
+      'git',
+      ['status', '--porcelain', '--', ...paths],
+      boundedExecOptions({
+        cwd: root,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+    );
   } catch {
     // @sync-invariant none:input-shape a root git cannot vouch for is refused before any write; --allow-dirty overrides
     throw new DocsModernizeDirtyError(
@@ -677,6 +715,17 @@ export async function applyDocsModernize(
         const body = bodies.get(row.path) ?? '';
         const target = row.target ?? row.path;
         const abs = safeJoin(root, target);
+        const from = safeJoin(root, row.path);
+        if (target !== row.path && sameFile(from, abs)) {
+          // Both names are one file (a case-only rename on a case-insensitive
+          // filesystem): a write would land under the old name, which the
+          // removal below would then delete. Remove the old name first so the
+          // write creates the new one (T14610).
+          const beforeSha = await backup(projectRoot, runId, texts.get(row.path) ?? '');
+          const r = journal.begin({ op: 'remove-file', path: row.path, beforeSha256: beforeSha });
+          rmSync(from);
+          journal.done(r);
+        }
         const before = existsSync(abs) ? readFileSync(abs, 'utf-8') : null;
         if (before !== body) {
           const beforeSha = before === null ? null : await backup(projectRoot, runId, before);
@@ -708,18 +757,40 @@ export async function applyDocsModernize(
         journal.done(i);
       }
       const kept = new Set(survivors.map((r) => r.target ?? r.path));
+      // Ledger changes: a moved survivor's rows follow it; a removed merged or
+      // deleted mirror's rows go, archived into the doc its content went to.
+      const publicationChanges: PublicationChange[] = survivors
+        .filter((r) => (r.target ?? r.path) !== r.path)
+        .map((r) => ({ from: r.path, to: r.target ?? r.path, slug: r.slug }));
+      const keptAbs = [...kept].map((p) => safeJoin(root, p));
       for (const row of plan.rows) {
         if (kept.has(row.path)) continue;
         const abs = safeJoin(root, row.path);
         if (!existsSync(abs)) continue;
+        // A path that resolves to a kept file is that file (T14610).
+        if (keptAbs.some((k) => sameFile(abs, k))) continue;
         const beforeSha = await backup(projectRoot, runId, texts.get(row.path) ?? '');
         const i = journal.begin({ op: 'remove-file', path: row.path, beforeSha256: beforeSha });
         rmSync(abs);
         journal.done(i);
-        if (row.disposition === 'merge-into' || row.disposition === 'delete')
+        if (row.disposition === 'merge-into' || row.disposition === 'delete') {
           deleted.push(row.path);
+          publicationChanges.push({
+            from: row.path,
+            to: null,
+            slug: row.target ?? foldSlug.get(row.path) ?? null,
+          });
+        }
         pruneEmptyDirs(root, dirname(abs));
       }
+      await save();
+      await movePublications(
+        journal,
+        projectRoot,
+        options.checkoutRoot ?? projectRoot,
+        root,
+        publicationChanges,
+      );
       await save();
 
       // Pass 4 — graph: wikilinks and relative markdown links both become
@@ -748,6 +819,144 @@ export async function applyDocsModernize(
     await save(edgeCount);
   }
   return receipt(edgeCount);
+}
+
+/** Natural key of a `docs_publications` row. */
+function publicationKey(row: {
+  readonly ownerId: string;
+  readonly blobName: string;
+  readonly publishedPath: string;
+}): string {
+  return JSON.stringify([row.ownerId, row.blobName, row.publishedPath]);
+}
+
+/**
+ * One ledger change of a tree run: the mirror at `from` moved to `to`, or was
+ * removed (`to` null); `slug` is the doc its content now lives in, where a
+ * row's last-referenced blob is archived (T14631).
+ */
+interface PublicationChange {
+  readonly from: string;
+  readonly to: string | null;
+  readonly slug: string | null;
+}
+
+/**
+ * Re-point every `docs_publications` row whose mirror a tree run moved at the
+ * file's new path (T14610), and remove every row whose mirror it merged into
+ * another doc or deleted (T14631), journaling each as `move-publication` with
+ * the full row so a rollback restores it exactly.
+ *
+ * A moved row keeps its form (an absolute path stays absolute, a relative one
+ * stays relative to the root it resolved against) and its `publishedAt`. A row
+ * already at the new path is kept as it was: the moved row is dropped rather
+ * than overwriting it, and a rollback leaves it in place (T14631).
+ *
+ * A dropped row may be the last reference to its blob (a drifted mirror,
+ * ADR-076 / T14632). The docs doctor's protection set and archive route decide
+ * it: a blob no attachments row, conduit version or surviving ledger row holds
+ * is first imported as a prior version of the change's doc; when that doc is
+ * not adopted or the bytes are not local, the row is kept and a warning names
+ * the doctor's named-target archive (`--publication <path> --archive-into
+ * <slug>`, T14651) that repairs it.
+ */
+async function movePublications(
+  journal: StepJournal,
+  projectRoot: string,
+  checkoutRoot: string,
+  root: string,
+  changes: readonly PublicationChange[],
+): Promise<void> {
+  if (changes.length === 0) return;
+  const { resolvePublishedMirror } = await import('../docs-ops.js');
+  const { buildLedgerArchive, docsDoctorArchiveCommand, importLedgerArchive, readBlobHolderShas } =
+    await import('../doctor.js');
+  const ledger = await readDocsPublications(projectRoot);
+  const present = new Map(ledger.map((r) => [publicationKey(r), r]));
+  let holders: Set<string> | undefined;
+  const heldElsewhere = async (pub: DocsPublicationRecord): Promise<boolean> => {
+    holders ??= await readBlobHolderShas(projectRoot);
+    if (holders.has(pub.lastBlobSha)) return true;
+    const self = publicationKey(pub);
+    for (const [k, row] of present) {
+      if (k !== self && row.lastBlobSha === pub.lastBlobSha) return true;
+    }
+    return false;
+  };
+  for (const { from, to, slug } of changes) {
+    const fromAbs = safeJoin(root, from);
+    for (const pub of ledger) {
+      if (!present.has(publicationKey(pub))) continue;
+      if (resolvePublishedMirror(projectRoot, checkoutRoot, pub.publishedPath) !== fromAbs) {
+        continue;
+      }
+      let toPath: string | null = null;
+      if (to !== null) {
+        const toAbs = safeJoin(root, to);
+        const base =
+          resolve(checkoutRoot, pub.publishedPath) === fromAbs ? checkoutRoot : projectRoot;
+        toPath = isAbsolute(pub.publishedPath) ? toAbs : relative(base, toAbs).split(sep).join('/');
+      }
+      const moved = toPath === null ? null : { ...pub, publishedPath: toPath };
+      const targetExisted = moved !== null && present.has(publicationKey(moved));
+      let archive: LedgerArchive | null = null;
+      if ((moved === null || targetExisted) && !(await heldElsewhere(pub))) {
+        const built = slug ? await buildLedgerArchive(projectRoot, slug, pub.lastBlobSha) : null;
+        if (built === null || built === 'unadopted') {
+          // T14651: name the doctor's named-target archive, the one route that
+          // repairs a row with no in-sync sibling; it runs once the removal is
+          // committed (the doctor prunes only a row proven gone).
+          const repair = docsDoctorArchiveCommand(pub.publishedPath, slug ?? 'SLUG');
+          const why = !slug
+            ? 'no doc holds its content; replace SLUG with the doc that should keep it'
+            : built === 'unadopted'
+              ? `'${slug}' has no conduit history yet: adopt it with cleo docs migrate first`
+              : `its bytes are not in this device's blob store: run the repair on a device that holds them`;
+          pushWarning({
+            // @sync-invariant none:local-only the warning reports a ledger row modernize kept; it rejects nothing and writes nothing
+            code: 'W_DOCS_MODERNIZE_PUBLICATION_KEPT',
+            message:
+              `kept the docs_publications row ${pub.publishedPath} (owner ${pub.ownerId}, blob ${pub.blobName}): ` +
+              `it is the only reference to blob ${pub.lastBlobSha.slice(0, 12)}…, which could not be archived (${why}). ` +
+              `Commit the tree change, then run ${repair} to archive the blob, and run it again to prune the row`,
+          });
+          continue;
+        }
+        archive = built;
+      }
+      const i = journal.begin({
+        op: 'move-publication',
+        path: from,
+        target: to,
+        ownerId: pub.ownerId,
+        prior: {
+          publication: {
+            blobName: pub.blobName,
+            fromPath: pub.publishedPath,
+            toPath,
+            lastBlobSha: pub.lastBlobSha,
+            publishedAt: pub.publishedAt,
+            targetExisted,
+            ...(archive ? { archivedInto: archive.slug } : {}),
+          },
+        },
+      });
+      if (archive) {
+        await importLedgerArchive(projectRoot, pub, archive, {
+          agentId: MODERNIZE_ACTOR,
+          changeSummary: `archived by cleo docs modernize from ledger row ${pub.publishedPath} (owner ${pub.ownerId}, blob ${pub.blobName})`,
+        });
+        holders?.add(pub.lastBlobSha);
+      }
+      if (moved !== null && !targetExisted) {
+        await insertDocsPublication(projectRoot, moved);
+        present.set(publicationKey(moved), moved);
+      }
+      await deleteDocsPublication(projectRoot, pub);
+      present.delete(publicationKey(pub));
+      journal.done(i);
+    }
+  }
 }
 
 /** Fold a step journal into the latest state of each step. */
@@ -882,7 +1091,16 @@ export async function rollbackDocsModernize(
           break;
         case 'supersede':
           if (op.slug && op.target && op.prior) {
-            await restoreSupersession(projectRoot, op.slug, op.target, op.prior);
+            const undone = await restoreSupersession(projectRoot, op.slug, op.target, op.prior);
+            if (undone === 'kept') {
+              pushWarning({
+                // @sync-invariant docs.lifecycle.transitions the rollback keeps a landed supersession (superseded is final on every replica); nothing is rejected
+                code: 'W_DOCS_MODERNIZE_SUPERSESSION_KEPT',
+                message:
+                  `${op.slug} stays superseded by ${op.target}: superseded is final on every replica, so the rollback ` +
+                  `cannot undo it. To make ${op.slug} current again, add it as a new doc and supersede ${op.target} with it.`,
+              });
+            }
           }
           break;
         case 'merge': {
@@ -925,6 +1143,32 @@ export async function rollbackDocsModernize(
         }
         case 'fold':
           break;
+        case 'move-publication': {
+          const pub = prior.publication;
+          if (!op.ownerId || !pub) break;
+          // Both writes are idempotent, so a pending step is reversed the same way.
+          const fromRow = {
+            ownerId: op.ownerId,
+            blobName: pub.blobName,
+            publishedPath: pub.fromPath,
+            lastBlobSha: pub.lastBlobSha,
+          };
+          if (pub.publishedAt !== undefined) {
+            await insertDocsPublication(projectRoot, { ...fromRow, publishedAt: pub.publishedAt });
+          } else {
+            // A receipt written before T14631 holds no publishedAt to restore.
+            await upsertDocsPublication(projectRoot, fromRow);
+          }
+          // A row that sat at the new path before the run is not ours to remove.
+          if (pub.toPath !== null && pub.targetExisted !== true) {
+            await deleteDocsPublication(projectRoot, {
+              ownerId: op.ownerId,
+              blobName: pub.blobName,
+              publishedPath: pub.toPath,
+            });
+          }
+          break;
+        }
         default: {
           // Store-mode steps (T14118).
           const { reverseStoreOp } = await import('./store.js');

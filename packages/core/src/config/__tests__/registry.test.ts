@@ -13,7 +13,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CLEO_CONFIG_MANIFEST } from '@cleocode/contracts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ZodTypeAny, z } from 'zod';
 import {
   checkDrift,
@@ -112,6 +112,27 @@ describe('resolveCleoConfig', () => {
     expect(result).toEqual({ a: 2, b: 3 });
   });
 
+  it('legacy orchestrator.contextThresholds resolves as orchestrate.contextThresholds (T14375)', async () => {
+    writeGlobalConfig({ orchestrator: { contextThresholds: { warning: 60, critical: 75 } } });
+    writeProjectConfig({ orchestrator: { contextThresholds: { critical: 90 } } });
+    const merged = await resolveCleoConfig({ scope: 'merged', projectRoot });
+    expect(merged).toEqual({ orchestrate: { contextThresholds: { warning: 60, critical: 90 } } });
+    expect(await getConfigValue('orchestrate.contextThresholds.warning', { projectRoot })).toBe(60);
+    // The legacy path is an alias of the new one, with a deprecation warning (T14375).
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+    try {
+      expect(await getConfigValue('orchestrator.contextThresholds.critical', { projectRoot })).toBe(
+        90,
+      );
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('deprecated'),
+        'DeprecationWarning',
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('missing files: returns {} for both global and project on missing', async () => {
     // no files written at all
     expect(await resolveCleoConfig({ scope: 'global', projectRoot })).toEqual({});
@@ -203,12 +224,18 @@ describe('getConfigValue', () => {
 // ---------------------------------------------------------------------------
 
 describe('validateConfig', () => {
-  it('returns ok=true when manifest has no attached schema', async () => {
+  it('preserves unrelated config keys when worker policy is absent', async () => {
     writeProjectConfig({ anything: 'goes' });
-    // CLEO_CONFIG_MANIFEST.schema is undefined in the built-in entries.
-    expect(CLEO_CONFIG_MANIFEST.schema).toBeUndefined();
+    expect(CLEO_CONFIG_MANIFEST.schema).toBeDefined();
     const result = await validateConfig('project', projectRoot);
     expect(result).toEqual({ ok: true, issues: [] });
+  });
+
+  it('rejects malformed project worker policy through config validation', async () => {
+    writeProjectConfig({ orchestrate: { workerPolicy: { verification: { full: 'skip' } } } });
+    const result = await validateConfig('project', projectRoot);
+    expect(result.ok).toBe(false);
+    expect(result.issues.join(';')).toContain('orchestrate.workerPolicy.verification.full');
   });
 
   it('returns ok=true when the file does not exist', async () => {

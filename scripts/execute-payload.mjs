@@ -58,14 +58,22 @@
  * Exit codes:
  *   0 — all steps passed
  *   1 — one or more packages never became installable, or served a wrong version
- *   2 — the check could not run (SSoT unreadable, or it named zero packages)
+ *   2 — invalid arguments, or the check could not run (SSoT unreadable/empty)
  *
  * Usage:
- *   node scripts/execute-payload.mjs --version 2026.4.xxx [--output-dir /tmp]
+ *   node scripts/execute-payload.mjs --version 2026.4.xxx --dist-tag latest [--output-dir /tmp]
+ *   Add --before-package cleo to gate the CLI on the earlier publish waves.
  *
  * Environment:
- *   POSTDEPLOY_TIMEOUT_MS   total propagation budget (default 900000 = 15 min)
- *   POSTDEPLOY_INTERVAL_MS  poll interval             (default 15000  = 15 s)
+ *   POSTDEPLOY_TIMEOUT_MS       total propagation budget (default 900000 = 15 min)
+ *   POSTDEPLOY_INTERVAL_MS      first poll interval      (default 15000  = 15 s)
+ *   POSTDEPLOY_BACKOFF          factor applied to the interval after each poll
+ *                               (default 1 = fixed interval)
+ *   POSTDEPLOY_MAX_INTERVAL_MS  cap on the backed-off interval (default: none)
+ *
+ * Worst case (T14646): POSTDEPLOY_TIMEOUT_MS. The budget is a hard bound, not a
+ * check between rounds: a round still waiting on the registry at the deadline
+ * is abandoned, and every request is bounded by FETCH_TIMEOUT_MS.
  *
  * @task gh#1377
  */
@@ -77,6 +85,16 @@ import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const REGISTRY = 'https://registry.npmjs.org';
+
+/**
+ * Bound on each registry request, body included (T14646). Without it one
+ * stalled socket holds a whole poll round, and the round holds the gate past
+ * its deadline. A timed-out request is `pending`, like any unreachable one.
+ */
+export const FETCH_TIMEOUT_MS = 30_000;
+
+/** Request options shared by every registry fetch: the per-request bound. */
+const bounded = (init = {}) => ({ ...init, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
 
 // ---------------------------------------------------------------------------
 // Published packages — read from the SSoT, never a second copy
@@ -94,12 +112,19 @@ export const REGISTRY = 'https://registry.npmjs.org';
  * keeping it in step.
  *
  * @param {string} [root] - Repo root to resolve release.yml against.
+ * @param {string} [beforePackage] - Verify only entries before this package (pre-publish gate).
  * @returns {Promise<string[]>} Package short-names, in publish order.
  * @throws {Error} When release.yml cannot be read — callers must fail closed.
  */
-export async function readPublishedPackages(root = REPO_ROOT) {
+export async function readPublishedPackages(root = REPO_ROOT, beforePackage = '') {
   const yml = await readFile(path.join(root, '.github/workflows/release.yml'), 'utf8');
-  return [...new Set([...yml.matchAll(/^\s*publish_pkg ([a-z0-9-]+)\s*$/gm)].map((m) => m[1]))];
+  const packages = [
+    ...new Set([...yml.matchAll(/^\s*publish_pkg ([a-z0-9-]+)\s*$/gm)].map((m) => m[1])),
+  ];
+  if (!beforePackage) return packages;
+  const boundary = packages.indexOf(beforePackage);
+  if (boundary <= 0) throw new Error(`No publish packages precede ${beforePackage} in release.yml`);
+  return packages.slice(0, boundary);
 }
 
 // ---------------------------------------------------------------------------
@@ -123,7 +148,7 @@ export async function checkMetadata(pkg, ver, fetchImpl = fetch) {
   const url = `${REGISTRY}/@cleocode/${encodeURIComponent(pkg)}/${encodeURIComponent(ver)}`;
   let res;
   try {
-    res = await fetchImpl(url, { headers: { accept: 'application/json' } });
+    res = await fetchImpl(url, bounded({ headers: { accept: 'application/json' } }));
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { state: 'pending', detail: `metadata unreachable: ${msg}` };
@@ -179,9 +204,10 @@ export async function checkMetadata(pkg, ver, fetchImpl = fetch) {
  */
 export async function readCreatedAt(pkg, ver, fetchImpl = fetch) {
   try {
-    const res = await fetchImpl(`${REGISTRY}/@cleocode/${encodeURIComponent(pkg)}`, {
-      headers: { accept: 'application/json' },
-    });
+    const res = await fetchImpl(
+      `${REGISTRY}/@cleocode/${encodeURIComponent(pkg)}`,
+      bounded({ headers: { accept: 'application/json' } }),
+    );
     if (!res.ok) return undefined;
     const body = await res.json();
     const at = body?.time?.[ver];
@@ -218,7 +244,7 @@ export async function checkDistTag(pkg, ver, distTag, fetchImpl = fetch) {
   const url = `${REGISTRY}/-/package/@cleocode%2f${encodeURIComponent(pkg)}/dist-tags`;
   let res;
   try {
-    res = await fetchImpl(url, { headers: { accept: 'application/json' } });
+    res = await fetchImpl(url, bounded({ headers: { accept: 'application/json' } }));
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { state: 'pending', detail: `dist-tags unreachable: ${msg}` };
@@ -266,7 +292,7 @@ export async function checkTarball(pkg, ver, fetchImpl = fetch, tarballUrl) {
     );
   }
   try {
-    const res = await fetchImpl(url, { method: 'HEAD' });
+    const res = await fetchImpl(url, bounded({ method: 'HEAD' }));
     if (res.ok) return { state: 'ok' };
     return { state: 'pending', detail: `tarball HTTP ${res.status}` };
   } catch (err) {
@@ -319,6 +345,35 @@ export const DEFAULT_TIMEOUT_MS = 900_000;
 export const DEFAULT_INTERVAL_MS = 15_000;
 
 /**
+ * Read a numeric poll setting from the environment, refusing a value that
+ * would make the poll loop spin (T14630).
+ *
+ * An empty string, `0`, a negative number or a non-number all reach the loop
+ * as a zero or `NaN` wait — `Math.min` with `NaN` is `NaN`, which `setTimeout`
+ * treats as 0 — so the gate hammers the registry instead of waiting. Unset
+ * falls back to `fallback`; set to anything else is a usage error.
+ *
+ * @param {Record<string, string | undefined>} env - Environment to read.
+ * @param {string} name - Variable name.
+ * @param {number} fallback - Value when the variable is unset.
+ * @param {number} [min] - Smallest accepted value (exclusive when 0).
+ * @returns {number} The validated value.
+ * @throws {Error} When the variable is set to an unusable value.
+ */
+export function readPollSetting(env, name, fallback, min = 0) {
+  const raw = env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  const usable = raw.trim() !== '' && !Number.isNaN(value) && (min > 0 ? value >= min : value > 0);
+  if (!usable) {
+    throw new Error(
+      `${name} must be a number ${min > 0 ? `>= ${min}` : '> 0'}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return value;
+}
+
+/**
  * The convergence loop every wait on npm propagation shares (gh#1377, T13328).
  *
  * `attempt` is retried while it reports `settled: false` (the soft `pending`
@@ -329,6 +384,14 @@ export const DEFAULT_INTERVAL_MS = 15_000;
  * The wait between attempts starts at `intervalMs` and is multiplied by
  * `backoff` after each one, capped at `maxIntervalMs`. The last wait is cut
  * short so the loop never sleeps past the deadline.
+ *
+ * The deadline is a bound, not a check between attempts (T14646): an attempt
+ * still running when the budget runs out is abandoned and the loop returns
+ * `timedOut` with the previous attempt's value. The abandoned attempt keeps
+ * running in the background; a caller whose attempt mutates shared state must
+ * ignore it once this returns. A synchronous attempt cannot be interrupted, so
+ * it must carry its own bound; the loop's worst case is then the budget plus
+ * one attempt.
  *
  * @template T
  * @param {() => Promise<{ settled: boolean, value: T }>} attempt - One try.
@@ -354,13 +417,28 @@ export async function converge(attempt, opts = {}) {
     onWait = () => {},
   } = opts;
   const started = now();
+  const cut = Symbol('deadline');
   let waitMs = intervalMs;
   let attempts = 0;
+  /** @type {T | undefined} */
+  let last;
   for (;;) {
-    const r = await attempt();
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer;
+    const deadline = new Promise((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, timeoutMs - (now() - started)), cut);
+    });
+    let r;
+    try {
+      r = await Promise.race([attempt(), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
     attempts++;
     const elapsedMs = now() - started;
+    if (r === cut) return { settled: false, value: last, timedOut: true, attempts, elapsedMs };
     if (r.settled) return { settled: true, value: r.value, timedOut: false, attempts, elapsedMs };
+    last = r.value;
     if (elapsedMs >= timeoutMs)
       return { settled: false, value: r.value, timedOut: true, attempts, elapsedMs };
     const wait = Math.min(waitMs, maxIntervalMs, timeoutMs - elapsedMs);
@@ -377,7 +455,9 @@ export async function converge(attempt, opts = {}) {
  * @param {string} ver - Full version string.
  * @param {object} [opts]
  * @param {number} [opts.timeoutMs] - Total propagation budget.
- * @param {number} [opts.intervalMs] - Poll interval.
+ * @param {number} [opts.intervalMs] - First poll interval.
+ * @param {number} [opts.backoff] - Factor applied to the interval after each poll (1 = fixed).
+ * @param {number} [opts.maxIntervalMs] - Cap on the backed-off interval.
  * @param {typeof fetch} [opts.fetchImpl] - Injected for tests.
  * @param {(msg: string) => void} [opts.log] - Progress sink.
  * @param {(ms: number) => Promise<unknown>} [opts.sleepImpl] - Injected for tests.
@@ -388,6 +468,8 @@ export async function verifyAll(packages, ver, opts = {}) {
   const {
     timeoutMs = DEFAULT_TIMEOUT_MS,
     intervalMs = DEFAULT_INTERVAL_MS,
+    backoff = 1,
+    maxIntervalMs = Number.POSITIVE_INFINITY,
     fetchImpl = fetch,
     log = () => {},
     sleepImpl = sleep,
@@ -398,17 +480,26 @@ export async function verifyAll(packages, ver, opts = {}) {
   const settled = new Map();
   const started = Date.now();
   let pending = [...packages];
+  // T14615: why each pending package is still pending, from its latest
+  // attempt, so every logged attempt names the rung and status it stalled at.
+  /** @type {Map<string, { detail: string, rung?: string }>} */
+  const pendingDetail = new Map();
+  // T14646: set once `converge` returns. A round it abandoned at the deadline
+  // may still finish later; it must not change the verdict already reported.
+  let closed = false;
 
   const round = async () => {
     const results = await Promise.all(
       pending.map(async (pkg) => ({ pkg, ...(await checkPackage(pkg, ver, fetchImpl, distTag)) })),
     );
+    if (closed) return { settled: false, value: undefined };
 
     /** @type {string[]} */
     const stillPending = [];
     for (const r of results) {
       if (r.state === 'pending') {
         stillPending.push(r.pkg);
+        pendingDetail.set(r.pkg, { detail: r.detail ?? 'not installable', rung: r.rung });
         continue;
       }
       // ok and mismatch are both terminal — a wrong version never becomes right.
@@ -417,6 +508,7 @@ export async function verifyAll(packages, ver, opts = {}) {
       // package is installable, so it is read here and nowhere else. A package
       // that stalls at any rung keeps the record without it.
       const createdAt = r.state === 'ok' ? await readCreatedAt(r.pkg, ver, fetchImpl) : undefined;
+      if (closed) return { settled: false, value: undefined };
       settled.set(r.pkg, {
         state: r.state,
         detail: r.detail,
@@ -441,23 +533,31 @@ export async function verifyAll(packages, ver, opts = {}) {
   const outcome = await converge(round, {
     timeoutMs,
     intervalMs,
+    backoff,
+    maxIntervalMs,
     sleepImpl,
-    onWait: ({ elapsedMs }) =>
+    onWait: ({ elapsedMs, attempts, waitMs }) =>
       log(
-        `  ... ${pending.length} not yet installable at +${Math.round(elapsedMs / 1000)}s: ${pending.join(', ')}`,
+        `  ... attempt ${attempts}: ${pending.length} not yet installable at +${Math.round(elapsedMs / 1000)}s ` +
+          `(next in ${Math.round(waitMs / 1000)}s): ` +
+          pending.map((pkg) => `${pkg} (${pendingDetail.get(pkg)?.detail})`).join(', '),
       ),
   });
+  closed = true;
 
+  // T14646: reported from each package's latest answer. Another registry round
+  // here would be a wait past the deadline the budget exists to enforce.
   if (outcome.timedOut) {
     for (const pkg of pending) {
-      const last = await checkPackage(pkg, ver, fetchImpl, distTag);
+      const last = pendingDetail.get(pkg);
+      const detail = last?.detail ?? 'no registry answer before the deadline';
       settled.set(pkg, {
         state: 'timeout',
-        detail: last.detail ?? 'still not installable at deadline',
+        detail,
         elapsedMs: outcome.elapsedMs,
-        rung: last.rung,
+        ...(last?.rung ? { rung: last.rung } : {}),
       });
-      log(`  [FAIL] @cleocode/${pkg}@${ver}  ${last.detail ?? 'not installable'}`);
+      log(`  [FAIL] @cleocode/${pkg}@${ver}  ${detail}`);
     }
   }
 
@@ -487,7 +587,7 @@ export async function verifyAll(packages, ver, opts = {}) {
 /**
  * Parse CLI arguments into a flat key/value map.
  * @param {string[]} argv
- * @returns {{ version: string; outputDir: string }}
+ * @returns {{ version: string; outputDir: string; distTag: string; beforePackage?: string }}
  */
 export function parseArgs(argv) {
   const result = { version: '', outputDir: '/tmp/postdeploy-artifacts', distTag: '' };
@@ -499,6 +599,10 @@ export function parseArgs(argv) {
       result.outputDir = argv[++i];
     } else if (arg === '--dist-tag' && argv[i + 1]) {
       result.distTag = argv[++i];
+    } else if (arg === '--before-package') {
+      const pkg = argv[++i];
+      if (!pkg || pkg.startsWith('--')) throw new Error('--before-package needs a package name');
+      result.beforePackage = pkg;
     }
   }
   return result;
@@ -509,7 +613,15 @@ export function parseArgs(argv) {
  * @returns {Promise<number>} Process exit code.
  */
 export async function main() {
-  const { version, outputDir, distTag } = parseArgs(process.argv.slice(2));
+  /** @type {ReturnType<typeof parseArgs>} */
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    return 2;
+  }
+  const { version, outputDir, distTag, beforePackage } = args;
   if (!version) {
     console.error('ERROR: --version <VERSION> is required');
     return 1;
@@ -523,13 +635,29 @@ export async function main() {
     return 2;
   }
 
-  const timeoutMs = Number(process.env.POSTDEPLOY_TIMEOUT_MS ?? DEFAULT_TIMEOUT_MS);
-  const intervalMs = Number(process.env.POSTDEPLOY_INTERVAL_MS ?? DEFAULT_INTERVAL_MS);
+  let timeoutMs;
+  let intervalMs;
+  let backoff;
+  let maxIntervalMs;
+  try {
+    timeoutMs = readPollSetting(process.env, 'POSTDEPLOY_TIMEOUT_MS', DEFAULT_TIMEOUT_MS);
+    intervalMs = readPollSetting(process.env, 'POSTDEPLOY_INTERVAL_MS', DEFAULT_INTERVAL_MS);
+    // Below 1 the wait shrinks toward zero and the loop spins (T14630).
+    backoff = readPollSetting(process.env, 'POSTDEPLOY_BACKOFF', 1, 1);
+    maxIntervalMs = readPollSetting(
+      process.env,
+      'POSTDEPLOY_MAX_INTERVAL_MS',
+      Number.POSITIVE_INFINITY,
+    );
+  } catch (err) {
+    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    return 2;
+  }
 
   /** @type {string[]} */
   let packages;
   try {
-    packages = await readPublishedPackages();
+    packages = await readPublishedPackages(REPO_ROOT, beforePackage);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`::error::execute-payload could not read the publish SSoT: ${msg}`);
@@ -553,13 +681,18 @@ export async function main() {
   console.log(`\n=== execute-payload: post-deploy steps for v${version} ===\n`);
   console.log(`Step 1: Verify npm registry — ${packages.length} packages from release.yml (SSoT)`);
   console.log(
-    `        budget ${Math.round(timeoutMs / 1000)}s, polling every ${Math.round(intervalMs / 1000)}s; ` +
-      'checking the tarball an install fetches, not just metadata.\n',
+    `        budget ${Math.round(timeoutMs / 1000)}s, polling every ${Math.round(intervalMs / 1000)}s` +
+      (backoff > 1
+        ? ` (x${backoff} per poll${Number.isFinite(maxIntervalMs) ? `, capped at ${Math.round(maxIntervalMs / 1000)}s` : ''})`
+        : '') +
+      '; checking the tarball an install fetches, not just metadata.\n',
   );
 
   const verifyResults = await verifyAll(packages, version, {
     timeoutMs,
     intervalMs,
+    backoff,
+    maxIntervalMs,
     distTag,
     log: (m) => console.log(m),
   });
@@ -665,7 +798,7 @@ export async function main() {
       console.error(
         '    Their tarballs were still unfetchable at the deadline. Raise POSTDEPLOY_TIMEOUT_MS',
       );
-      console.error('    and re-run the job; an identical retry will fail the same way.');
+      console.error('    or re-run the job once npm serves them (propagation can exceed 20 min).');
     }
     return 1;
   }

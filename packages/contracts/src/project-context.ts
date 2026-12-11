@@ -57,6 +57,26 @@ export type FileNamingConvention = 'kebab-case' | 'snake_case' | 'camelCase' | '
 /** Module import style. */
 export type ImportStyle = 'esm' | 'commonjs' | 'mixed';
 
+/** Job globs shared by both events, or required separately on the PR head and main. */
+export type CiJobRequirements =
+  | string[]
+  | {
+      /** Jobs required on the final PR head's `pull_request` runs. */
+      pullRequest: string[];
+      /** Jobs required on the merge commit's or a permitted stand-in's `push` runs. */
+      push: string[];
+    };
+
+/** Required checks and jobs attesting the gates of a `ci:<pr>` atom. */
+export interface CiChecksConfig {
+  /** Required checks attesting testsPassed. */
+  tests?: string[];
+  /** Required checks attesting qaPassed. */
+  qa?: string[];
+  /** Each glob must match jobs that ran and succeeded in the gate's pinned workflows. */
+  jobs?: { tests?: CiJobRequirements; qa?: CiJobRequirements };
+}
+
 /**
  * Evidence execution configured per project.
  *
@@ -94,12 +114,7 @@ export interface ProjectEvidenceContext {
    *
    * @task T12634
    */
-  ciChecks?: {
-    tests?: string[];
-    qa?: string[];
-    /** Job-name globs that must have run and succeeded for a code task's gate. */
-    jobs?: { tests?: string[]; qa?: string[] };
-  };
+  ciChecks?: CiChecksConfig;
   /**
    * Repo-relative paths or globs (`path.matchesGlob`, `**` crosses directories)
    * that never count as part of a change when evidence decides its scope —
@@ -148,6 +163,8 @@ export interface RequiredCheckPin {
   app?: string | number;
   /** Workflow file path (e.g. `.github/workflows/ci.yml`). */
   workflow?: string;
+  /** Require the final PR head's pull_request run or main's push run; omitted keeps legacy semantics. */
+  event?: 'pull_request' | 'push';
 }
 
 /** Release and evidence behavior configured per project. */
@@ -196,6 +213,16 @@ export interface ProjectContext {
      * `cleo run` charges them as heavy whatever their content shows (T14162).
      */
     heavyScripts?: string[];
+    /**
+     * Globs (`path.matchesGlob`), relative to the project root, of build
+     * output beyond the built-in `dist/`, `.turbo/`, `coverage/` and
+     * `*.tsbuildinfo`: ignored content at or under a match never blocks a
+     * worktree's disposal by itself, while any other ignored content still
+     * does (T14627). Read from the main checkout. Only plain globs that start
+     * with a literal segment count: a wildcard first segment, a segment
+     * starting with `.`, braces, brackets and extglobs are refused.
+     */
+    outputPaths?: string[];
   };
   directories?: {
     source?: string;

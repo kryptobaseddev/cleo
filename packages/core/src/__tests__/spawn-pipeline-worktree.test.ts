@@ -34,6 +34,7 @@ import type {
   HookInvocation,
   ProjectHooksManifest,
 } from '@cleocode/contracts/project-hooks.js';
+import { getCleoWorktreesRoots } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { activateProjectHooks } from '../hooks/project-state.js';
@@ -123,7 +124,8 @@ describe('spawn pipeline → @cleocode/worktree integration (T9984)', () => {
 
     // The worktree path MUST sit under <cleoHome>/worktrees/<projectHash>/<taskId>/.
     expect(result.path.startsWith(fixture.cleoHome + sep)).toBe(true);
-    expect(result.path).toContain(`${sep}worktrees${sep}`);
+    // T14803: the marked Worktrees.noindex base, or the legacy <cleoHome>/worktrees root.
+    expect(getCleoWorktreesRoots().some((base) => result.path.startsWith(base + sep))).toBe(true);
     expect(result.path.endsWith(`${sep}${taskId}`)).toBe(true);
 
     // Branch follows the `task/<taskId>` convention.

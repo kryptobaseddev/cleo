@@ -9,10 +9,48 @@
  * @phase 1B
  */
 
+import type { AgentSpawnCapability } from './agent-registry-v3.js';
+import type { LeadDeniedTool, LeadMcpReport } from './operations/orchestrate.js';
+import type { OrcaLeadTerminal, OrcaLeadTerminalLauncher } from './orca-execution.js';
+import type { AgentSuiteOwnership } from './spawn.js';
+import type { TaskPipelineStageSource } from './task.js';
+
 /**
  * Provider identifier for spawn operations.
  */
 export type Provider = string;
+
+/** Allocated worker identity carried unchanged from the task claim to launch. */
+export interface SpawnWorkerSession {
+  /** The worker's allocated CLEO_SESSION_ID, never the coordinator's. */
+  readonly sessionId: string;
+  /** The worker's claim identity, exported as CLEO_AGENT_ID. */
+  readonly agentId: string;
+  /** Actual execution role assigned by dispatch, never a classifier's persona. */
+  readonly role?: AgentSpawnCapability;
+}
+
+/** Protocol selection source; task-stage priority requires explicit provenance. */
+export type SpawnProtocolSource =
+  | 'explicit'
+  | 'pipelineStage'
+  | 'kind'
+  | 'label'
+  | 'type'
+  | 'keyword'
+  | 'fallback';
+
+/** Selected protocol and disclosed disagreements; no model grants authority. */
+export interface SpawnProtocolResolution {
+  /** Protocol rendered into the assignment. */
+  readonly protocol: string;
+  /** Highest-precedence source that selected the protocol. */
+  readonly source: SpawnProtocolSource;
+  /** Origin of the stored stage; an inherited/default/unknown stage is not explicit intent. */
+  readonly pipelineStageSource?: TaskPipelineStageSource;
+  /** Lower-precedence signals that disagree with the selection. */
+  readonly conflicts: readonly string[];
+}
 
 /**
  * CAAMP-compatible spawn options (inlined for zero-dep contracts).
@@ -51,6 +89,15 @@ export interface CLEOSpawnContext {
   /** Protocol to use for the spawned task */
   protocol: string;
 
+  /** Authority and conflicting task signals for the selected protocol. */
+  protocolResolution?: SpawnProtocolResolution;
+
+  /** Allocated worker session and claim identity for the execution backend. */
+  workerSession?: SpawnWorkerSession;
+
+  /** Coordinator session for correlation only; never a worker binding. */
+  coordinatorSessionId?: string | null;
+
   /** Fully-resolved prompt to send to subagent */
   prompt: string;
 
@@ -65,6 +112,24 @@ export interface CLEOSpawnContext {
 
   /** Token resolution information for the prompt */
   tokenResolution?: TokenResolution;
+
+  /**
+   * Tools to remove from the spawned agent; set only for a lead spawn under
+   * the lead/worker split. The spawn bridge forwards it as
+   * `SpawnContext.leadDeniedTools` and refuses the spawn with
+   * `E_LEAD_TOOLS_UNSTRIPPED` when the provider does not declare
+   * `leadToolStrip: 'enforced'`. Absent or empty for a worker spawn.
+   *
+   * @task T14357
+   */
+  leadDeniedTools?: readonly LeadDeniedTool[];
+  /**
+   * Called with the lead process's pid as soon as the provider starts it, so
+   * the lead record can name it (T14363). Lead spawns only.
+   */
+  onLeadStarted?: (pid: number) => void;
+  /** Host the provider's guarded lead argv after verifying its local owner terminal. */
+  leadTerminalLauncher?: OrcaLeadTerminalLauncher;
 }
 
 /**
@@ -98,6 +163,21 @@ export interface CLEOSpawnResult extends CAAMPSpawnResult {
    * field's vocabulary ('completed' here vs 'complete' there). @task T12071
    */
   status?: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+  /**
+   * Containment handle (pid/pgid/scope) of a worker left running, passed on
+   * from the provider's `SpawnResult` so the worker record can store it.
+   * @task T14359
+   */
+  ownership?: AgentSuiteOwnership;
+
+  /** MCP servers a lead spawn loaded, passed on from `SpawnResult` (T14423). */
+  leadMcp?: LeadMcpReport;
+
+  /** A running lead's private temp directory, from `SpawnResult` (T14363). */
+  leadTempDir?: string;
+  /** Exact local Orca terminal hosting a guarded lead. */
+  leadTerminal?: OrcaLeadTerminal;
 
   /** Reference to manifest entry if output was captured */
   manifestEntryId?: string;

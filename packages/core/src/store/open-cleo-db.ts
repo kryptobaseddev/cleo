@@ -54,15 +54,55 @@
  * @adr ADR-068, ADR-069
  */
 
+import {
+  closeSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  fsyncSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import type {
+  StoreFreshnessFinding,
+  StoreGeneration,
+  StoreIntegrityInspection,
+  StoreRepairFile,
+  StoreRestoreIntent,
+  StoreRestoreIntentMarker,
+} from '@cleocode/contracts/db-recovery.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { pushWarning } from '@cleocode/lafs';
 import { CleoError } from '../errors.js';
 import { resolveOrCwd } from '../paths.js';
 import { getProjectInfoSync } from '../project-info.js';
+import { getProjectRoot, isMissingProjectError } from '../project-scope.js';
 import type { DualScope } from './dual-scope-db.js';
-import { openDualScopeDb } from './dual-scope-db.js';
-import { openUnlessRestoring } from './restore-marker.js';
+import { openDualScopeDb, resolveDualScopeDbPath } from './dual-scope-db.js';
+import {
+  collectStoreSnapshotCandidates,
+  compareStoreFreshness,
+  readStoreGeneration,
+  storeSnapshotHash,
+  storeSnapshotIdentity,
+  storeSnapshotIgnored,
+  validStoreRecoverySnapshot,
+} from './recover-malformed-db.js';
+import {
+  inspectStoreRestoreIntent,
+  openUnlessRestoring,
+  repairFileHash,
+  storeCorruptError,
+  writeStoreRestoreIntentMarker,
+} from './restore-marker.js';
+import { loadSqliteVecExtension } from './sqlite-native.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { installSchemaWriteGuard } from './worktree-build-guard.js';
 import { assertDbPathIsNotWorktreeResident } from './worktree-isolation-guard.js';
@@ -300,6 +340,8 @@ export async function openCleoDb(role: CleoDbRole, cwd?: string): Promise<CleoDb
 
 /** Options accepted by {@link openCleoDbSnapshot}. */
 export interface CleoDbSnapshotOptions {
+  /** Load the installed optional vector extension when inspecting recovery copies. */
+  loadSqliteVec?: boolean;
   /**
    * Open the file with `readOnly: true`. Default `true` — the snapshot opener
    * is meant for read-only inspection (backup verification, schema queries,
@@ -383,8 +425,32 @@ export function openCleoDbSnapshot(
   };
 
   // T13258: never open a store file a restore is replacing (before and after the open).
-  const db = openUnlessRestoring(path, () => new DatabaseSyncCtor(path, { readOnly }));
+  const db = openUnlessRestoring(
+    path,
+    () => new DatabaseSyncCtor(path, { readOnly, allowExtension: options.loadSqliteVec === true }),
+  );
   if (!readOnly) installSchemaWriteGuard(db); // T12687
+  if (options.loadSqliteVec) {
+    db.enableLoadExtension(false);
+    let needed = !readOnly;
+    if (readOnly) {
+      try {
+        needed =
+          db
+            .prepare(
+              "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND sql LIKE '%vec0%' LIMIT 1",
+            )
+            .get() !== undefined;
+      } catch {
+        needed = true;
+      }
+    }
+    if (needed) {
+      db.enableLoadExtension(true);
+      loadSqliteVecExtension(db);
+      db.enableLoadExtension(false);
+    }
+  }
 
   if (applyPragmas) {
     // Read-only handles cannot set journal_mode; suppress WAL when readOnly.
@@ -406,3 +472,352 @@ export function openCleoDbSnapshot(
     },
   };
 }
+
+/**
+ * Open a store file IMMUTABLY: a read-only connection that creates no WAL or
+ * SHM sidecars, even on a WAL-mode database (T14440, census AC3).
+ *
+ * SQLite's ordinary read-only open of a WAL database still creates and writes
+ * the `-shm`/`-wal` sidecars (sqlite.org/wal.html#read_only_databases); the
+ * `immutable=1` URI flag does not. The trade-off: SQLite skips WAL recovery,
+ * so un-checkpointed transactions in a live WAL are not visible — the census's
+ * advisory reads accept that, and fail-closed callers keep the checkout.
+ *
+ * Cross-project reads that must never write MUST come through here (or
+ * `openProjectTasksReadOnly`), never through the writable `getDb`.
+ *
+ * @param path - Absolute path to the store file.
+ * @returns The immutable snapshot handle.
+ */
+export function openCleoDbImmutable(path: string): CleoDbSnapshotHandle {
+  const _require = createRequire(import.meta.url);
+  const { DatabaseSync: DatabaseSyncCtor } = _require('node:sqlite') as {
+    DatabaseSync: new (...args: ConstructorParameters<typeof DatabaseSync>) => DatabaseSync;
+  };
+
+  // T13258: never open a store file a restore is replacing (before and after the open).
+  const db = openUnlessRestoring(
+    path,
+    () => new DatabaseSyncCtor(`file:${path}?immutable=1`, { readOnly: true }),
+  );
+  // No pragmas: an immutable handle cannot write, and setting one would fail.
+
+  let closed = false;
+  return {
+    db,
+    path,
+    close() {
+      if (closed) return;
+      closed = true;
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors — the handle is already in a terminal state.
+      }
+    },
+  };
+}
+
+/** SQLite sidecars whose exact original bytes belong in quarantine. */
+export const REPAIR_SIDECARS = ['', '-wal', '-shm', '-journal'] as const;
+
+/** Diagnose both physical stores before a doctor health dispatch can open or auto-repair them. */
+export function assertDoctorStoreIntegrity(): void {
+  const targets = [resolveDualScopeDbPath('global')];
+  try {
+    targets.push(resolveDualScopeDbPath('project', getProjectRoot()));
+  } catch (error) {
+    if (!isMissingProjectError(error)) throw error;
+  }
+  for (const target of targets) {
+    const result = inspectStoreIntegrity(target);
+    if (!result.healthy)
+      // @sync-invariant none:local-only doctor reports store damage without opening a live writer
+      throw storeCorruptError(target, new Error(result.detail));
+    if (result.freshness?.some((f) => f.authoritative === false))
+      // @sync-invariant none:local-only an informational local rollback notice; no replicated write
+      pushWarning({ code: 'W_STORE_RESTORE_INTENT', message: result.detail, context: { target } });
+  }
+}
+
+/** Capture the exact pre-existing backup images superseded by an explicit snapshot-only restore. */
+export function captureStoreRestoreIntent(
+  target: string,
+  snapshot: string,
+  restoredAt: string,
+): StoreRestoreIntent {
+  const snapshotSha256 = repairFileHash(snapshot);
+  return {
+    snapshot,
+    snapshotSha256,
+    restoredAt,
+    ignoredSnapshots: collectStoreSnapshotCandidates(target)
+      .map((candidate) => ({
+        name: basename(candidate.path),
+        sha256: repairFileHash(candidate.path),
+        bytes: statSync(candidate.path).size,
+      }))
+      .filter((f) => f.sha256 !== snapshotSha256),
+  };
+}
+
+/** Prepare recoverable intent before the caller's single live-image publication. */
+export function prepareStoreRestoreIntent(
+  target: string,
+  intent: StoreRestoreIntent | null,
+  mainSha256: string,
+  walSha256?: string,
+): StoreRestoreIntentMarker {
+  const marker: StoreRestoreIntentMarker = {
+    version: 1,
+    target,
+    state: 'prepared',
+    intent,
+    previous: inspectStoreRestoreIntent(target) ?? null,
+    mainSha256,
+    walSha256,
+    previousMainSha256: existsSync(target) ? repairFileHash(target) : undefined,
+    previousWalSha256: existsSync(`${target}-wal`) ? repairFileHash(`${target}-wal`) : undefined,
+  };
+  writeStoreRestoreIntentMarker(marker);
+  return marker;
+}
+
+/** Flush a file or its containing directory before publishing a name. */
+export function repairFsync(file: string): void {
+  const fd = openSync(file, process.platform === 'win32' ? 'r+' : 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Copy and verify originals without opening them through SQLite or reusing a destination. */
+export function copyRepairOriginals(from: string, to: string, sidecars = true): StoreRepairFile[] {
+  const files: StoreRepairFile[] = [];
+  for (const suffix of sidecars ? REPAIR_SIDECARS : ['']) {
+    if (!existsSync(from + suffix)) continue;
+    const before = repairFileHash(from + suffix);
+    copyFileSync(from + suffix, to + suffix, constants.COPYFILE_EXCL);
+    repairFsync(to + suffix);
+    if (before !== repairFileHash(to + suffix) || before !== repairFileHash(from + suffix)) {
+      // @sync-invariant none:local-only local recovery refuses before publishing a staged store image
+      throw new Error(`Store changed while copying ${from + suffix}; repair refused`);
+    }
+    files.push({
+      name: basename(from + suffix),
+      sha256: before,
+      bytes: statSync(from + suffix).size,
+    });
+  }
+  return files;
+}
+
+/**
+ * Rebuild a private WAL index; SQLite validates checksums and committed frames on open.
+ * @returns The last apparent committed frame, or zero when no commit is present.
+ */
+export function copyRepairWalView(from: string, to: string): number {
+  const path = `${from}-wal`;
+  if (!existsSync(path) || statSync(path).size < 32) return 0;
+  const bytes = statSync(path).size;
+  const fd = openSync(path, 'r');
+  let committed = 0;
+  try {
+    const header = Buffer.alloc(32);
+    readSync(fd, header, 0, header.length, 0);
+    const pageSize = header.readUInt32BE(8);
+    if (
+      (header.readUInt32BE(0) & 0xfffffffe) !== 0x377f0682 ||
+      pageSize < 512 ||
+      pageSize > 65536 ||
+      (pageSize & (pageSize - 1)) !== 0
+    )
+      return 0;
+    const frame = Buffer.alloc(24);
+    for (let offset = 32; offset + 24 + pageSize <= bytes; offset += 24 + pageSize) {
+      readSync(fd, frame, 0, frame.length, offset);
+      if (!frame.subarray(8, 16).equals(header.subarray(16, 24))) break;
+      if (frame.readUInt32BE(4) > 0) committed = (offset - 32) / (24 + pageSize) + 1;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  if (!committed) return 0;
+  copyRepairOriginals(from, to);
+  rmSync(`${to}-shm`, { force: true });
+  return committed;
+}
+
+/** Inspect a disposable live view and every distinct retained snapshot, opened read-only. */
+export function inspectStoreIntegrity(
+  target: string,
+  fromSnapshot?: string,
+): StoreIntegrityInspection {
+  if (!existsSync(target)) return { healthy: true, detail: 'absent' };
+  const scratch = mkdtempSync(join(tmpdir(), 'cleo-store-probe-'));
+  try {
+    const file = join(scratch, 'store.db');
+    copyRepairOriginals(target, file);
+    const snap = openCleoDbSnapshot(file, { applyPragmas: false, loadSqliteVec: true });
+    try {
+      const result = snap.db.prepare('PRAGMA integrity_check').all();
+      if (result.length !== 1 || result[0]?.integrity_check !== 'ok')
+        return { healthy: false, detail: JSON.stringify(result) };
+      const freshness: StoreFreshnessFinding[] = [];
+      const liveGeneration = readStoreGeneration(snap.db);
+      const restoreIntent = inspectStoreRestoreIntent(target);
+      const walView = join(scratch, 'wal-view.db');
+      const committedFrames = copyRepairWalView(file, walView);
+      if (committedFrames > 0) {
+        const wal = openCleoDbSnapshot(walView, {
+          readOnly: false,
+          applyPragmas: false,
+          loadSqliteVec: true,
+        });
+        try {
+          const checkpoint = wal.db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get();
+          if (Number(checkpoint?.log) < committedFrames)
+            freshness.push({
+              source: `${target}-wal`,
+              kind: 'wal',
+              unreadable: true,
+              evidence: [
+                `${committedFrames} apparent committed WAL frames, but SQLite accepted ${Math.max(0, Number(checkpoint?.log))} (${JSON.stringify(checkpoint)}); original bytes require quarantine`,
+              ],
+            });
+          const checks = wal.db.prepare('PRAGMA integrity_check').all();
+          if (checks.length === 1 && checks[0]?.integrity_check === 'ok') {
+            const finding = compareStoreFreshness(snap.db, wal.db, `${target}-wal`, 'wal');
+            if (finding) freshness.push(finding);
+          }
+        } finally {
+          wal.close();
+        }
+      }
+      const snapshots = collectStoreSnapshotCandidates(target).filter(
+        (s) => s.path !== fromSnapshot,
+      );
+      if (fromSnapshot && existsSync(fromSnapshot) && statSync(fromSnapshot).isFile())
+        snapshots.unshift({
+          path: fromSnapshot,
+          timestampMs: statSync(fromSnapshot).mtimeMs,
+          source: 'system-snapshot',
+        });
+      const validated: typeof snapshots = [];
+      const identities = new Map<string, string>();
+      const generations = new Map<string, StoreGeneration>();
+      const groups = new Map<string, string[]>();
+      for (const candidate of snapshots) {
+        let backup: CleoDbSnapshotHandle | undefined;
+        try {
+          if (candidate.path !== fromSnapshot && storeSnapshotIgnored(target, candidate.path)) {
+            freshness.push({
+              kind: 'snapshot',
+              source: candidate.path,
+              authoritative: false,
+              evidence: [
+                `Retained backup excluded by deliberate restore of ${restoreIntent?.snapshot} at ${restoreIntent?.restoredAt}`,
+              ],
+            });
+            continue;
+          }
+          const identity = storeSnapshotIdentity(candidate.path);
+          const group = groups.get(identity.duplicateKey) ?? [];
+          if (group.length > 0) {
+            const hash = storeSnapshotHash(candidate.path);
+            if (group.some((file) => storeSnapshotHash(file) === hash)) continue;
+          }
+          backup = openCleoDbSnapshot(candidate.path, { applyPragmas: false, loadSqliteVec: true });
+          const hasTasks = (db: DatabaseSync): boolean =>
+            db
+              .prepare("SELECT 1 FROM main.sqlite_schema WHERE name='tasks_tasks' AND type='table'")
+              .get() !== undefined;
+          if (hasTasks(snap.db) !== hasTasks(backup.db)) continue;
+          if (
+            !hasTasks(snap.db) &&
+            !backup.db
+              .prepare(
+                "SELECT 1 FROM main.sqlite_schema WHERE name='nexus_project_registry' AND type='table'",
+              )
+              .get()
+          )
+            continue;
+          const generation = readStoreGeneration(backup.db);
+          if (!liveGeneration || !generation || liveGeneration.history.includes(generation.current))
+            continue;
+          if (!validStoreRecoverySnapshot(backup.db, candidate.path)) continue;
+          validated.push(candidate);
+          generations.set(candidate.path, generation);
+          identities.set(candidate.path, identity.cacheKey);
+          group.push(candidate.path);
+          groups.set(identity.duplicateKey, group);
+        } catch {
+          /* Unreadable snapshots never establish recovery authority. */
+        } finally {
+          backup?.close();
+        }
+      }
+      const heads = validated.filter((candidate) => {
+        const generation = generations.get(candidate.path);
+        return (
+          generation &&
+          !validated.some((other) => {
+            const next = generations.get(other.path);
+            return (
+              next &&
+              next.current !== generation.current &&
+              next.history.includes(generation.current) &&
+              !generation.history.includes(next.current)
+            );
+          })
+        );
+      });
+      for (const candidate of heads) {
+        if (storeSnapshotIdentity(candidate.path).cacheKey !== identities.get(candidate.path)) {
+          // @sync-invariant none:local-only recovery authority requires stable retained images
+          throw new Error(`Snapshot changed during inspection: ${candidate.path}`);
+        }
+        const backup = openCleoDbSnapshot(candidate.path, {
+          applyPragmas: false,
+          loadSqliteVec: true,
+        });
+        try {
+          const generation = readStoreGeneration(backup.db);
+          if (!liveGeneration || !generation) continue;
+          const ancestry = `Generation ${generation.current} is absent from live ancestry (head ${liveGeneration.current})`;
+          const finding = compareStoreFreshness(snap.db, backup.db, candidate.path, 'snapshot');
+          freshness.push(
+            finding
+              ? { ...finding, evidence: [ancestry, ...finding.evidence] }
+              : { source: candidate.path, kind: 'snapshot', divergent: true, evidence: [ancestry] },
+          );
+        } finally {
+          backup.close();
+        }
+      }
+      return freshness.length
+        ? {
+            healthy: !freshness.some((f) => f.authoritative !== false),
+            detail: freshness
+              .map(
+                (f) =>
+                  `${f.authoritative === false ? 'Backup retained after deliberate restore' : f.kind === 'wal' ? 'Unapplied WAL' : 'Store older than its own backup'}: ${f.source}; ${f.evidence.join('; ')}${f.divergent ? '; divergent histories: retain live-only rows and report conflicts' : ''}`,
+              )
+              .join('\n'),
+            freshness,
+          }
+        : { healthy: true, detail: JSON.stringify(result) };
+    } finally {
+      snap.close();
+    }
+  } catch (error) {
+    return { healthy: false, detail: error instanceof Error ? error.message : String(error) };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/** Shared restore evidence remains available at the DB chokepoint. */
+export { inspectStoreRestoreIntent, repairFileHash } from './restore-marker.js';

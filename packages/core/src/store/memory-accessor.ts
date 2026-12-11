@@ -103,6 +103,480 @@ export function upsertEmbeddingRowsNative(
   return written;
 }
 
+/** One retired observation and the row that replaces it (T13061). */
+export interface ObservationSupersedeLink {
+  /** The retired observation; its content is never changed. */
+  id: string;
+  /** The survivor (dedup) or summary (consolidation) it now points at. */
+  survivorId: string;
+}
+
+/** The columns a supersede changes on one observation, as they were before it (T13061). */
+export interface ObservationSupersedeImage {
+  /** Observation id. */
+  id: string;
+  /** `superseded_by` before the run. */
+  supersededBy: string | null;
+  /** `invalid_at` before the run. */
+  invalidAt: string | null;
+  /** `citation_count` before the run. */
+  citationCount: number;
+  /** `updated_at` before the run. */
+  updatedAt: string | null;
+}
+
+/** Native row shape of {@link ObservationSupersedeImage}. */
+type SupersedeImageRow = {
+  id: string;
+  superseded_by: string | null;
+  invalid_at: string | null;
+  citation_count: number;
+  updated_at: string | null;
+};
+
+/**
+ * Read the supersede-relevant columns of listed observations (T13061).
+ *
+ * @param nativeDb - The project brain handle.
+ * @param ids - Observation ids; missing ids are left out.
+ * @returns One image per existing row.
+ * @example
+ * ```ts
+ * const before = readObservationSupersedeImages(nativeDb, ['O-1', 'O-2']);
+ * ```
+ */
+export function readObservationSupersedeImages(
+  nativeDb: DatabaseSync,
+  ids: readonly string[],
+): ObservationSupersedeImage[] {
+  const read = nativeDb.prepare(
+    'SELECT id, superseded_by, invalid_at, citation_count, updated_at FROM main.brain_observations WHERE id = ?',
+  );
+  const images: ObservationSupersedeImage[] = [];
+  for (const id of new Set(ids)) {
+    const row = read.get(id) as SupersedeImageRow | undefined;
+    if (!row) continue;
+    images.push({
+      id: row.id,
+      supersededBy: row.superseded_by,
+      invalidAt: row.invalid_at,
+      citationCount: row.citation_count,
+      updatedAt: row.updated_at,
+    });
+  }
+  return images;
+}
+
+/** Run `body` inside a savepoint: all of it commits, or none of it. */
+function inSavepoint<T>(nativeDb: DatabaseSync, name: string, body: () => T): T {
+  nativeDb.prepare(`SAVEPOINT ${name}`).run();
+  try {
+    const result = body();
+    nativeDb.prepare(`RELEASE ${name}`).run();
+    return result;
+  } catch (err) {
+    nativeDb.prepare(`ROLLBACK TO ${name}`).run();
+    nativeDb.prepare(`RELEASE ${name}`).run();
+    throw err;
+  }
+}
+
+/**
+ * Supersede observations in one transaction (T13061): each retired row gains
+ * `superseded_by` and `invalid_at`, and its citations move to the survivor.
+ * Content columns are never written.
+ *
+ * A link applies only while both rows are current (no `superseded_by`, no
+ * `invalid_at`), so citations move exactly once: a repeated call is a no-op.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param links - Retired rows and their survivors, applied in order.
+ * @param at - Timestamp written to `invalid_at` and `updated_at`; rollback matches on it.
+ * @returns The links that applied.
+ * @example
+ * ```ts
+ * supersedeObservationsNative(nativeDb, [{ id: 'O-dup', survivorId: 'O-keep' }], at);
+ * ```
+ */
+export function supersedeObservationsNative(
+  nativeDb: DatabaseSync,
+  links: readonly ObservationSupersedeLink[],
+  at: string,
+): ObservationSupersedeLink[] {
+  const current = nativeDb.prepare(
+    'SELECT citation_count FROM main.brain_observations WHERE id = ? AND superseded_by IS NULL AND invalid_at IS NULL',
+  );
+  const write = nativeDb.prepare(
+    'UPDATE main.brain_observations SET superseded_by = ?, invalid_at = ?, citation_count = ?, updated_at = ? WHERE id = ?',
+  );
+  return inSavepoint(nativeDb, 'observation_supersede', () => {
+    const applied: ObservationSupersedeLink[] = [];
+    for (const link of links) {
+      if (link.id === link.survivorId) continue;
+      const retired = current.get(link.id) as { citation_count: number } | undefined;
+      const survivor = current.get(link.survivorId) as { citation_count: number } | undefined;
+      if (!retired || !survivor) continue;
+      write.run(null, null, survivor.citation_count + retired.citation_count, at, link.survivorId);
+      write.run(link.survivorId, at, 0, at, link.id);
+      applied.push(link);
+    }
+    return applied;
+  });
+}
+
+/**
+ * Reverse a supersede run (T13061): restore each retired row's pre-run image,
+ * take its moved citations back from the survivor, and delete the rows the run
+ * created (consolidation summaries). One transaction.
+ *
+ * A retired row is restored only while it still carries the run's pointer and
+ * timestamp, so a repeated rollback changes nothing and a later invalidation
+ * is never undone. A survivor keeps citations it gained after the run.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param links - The links the run applied.
+ * @param before - Pre-run images of the retired rows and survivors.
+ * @param created - Rows the run inserted.
+ * @param at - The run's timestamp.
+ * @returns Rows restored and rows deleted.
+ * @example
+ * ```ts
+ * restoreObservationSupersedesNative(nativeDb, receipt.applied, receipt.before, receipt.created, receipt.supersededAt);
+ * ```
+ */
+export function restoreObservationSupersedesNative(
+  nativeDb: DatabaseSync,
+  links: readonly ObservationSupersedeLink[],
+  before: readonly ObservationSupersedeImage[],
+  created: readonly string[],
+  at: string,
+): { restored: number; deleted: number } {
+  const images = new Map(before.map((image) => [image.id, image]));
+  const read = nativeDb.prepare(
+    'SELECT id, superseded_by, invalid_at, citation_count, updated_at FROM main.brain_observations WHERE id = ?',
+  );
+  const write = nativeDb.prepare(
+    'UPDATE main.brain_observations SET superseded_by = ?, invalid_at = ?, citation_count = ?, updated_at = ? WHERE id = ?',
+  );
+  const remove = nativeDb.prepare('DELETE FROM main.brain_observations WHERE id = ?');
+  return inSavepoint(nativeDb, 'observation_supersede_restore', () => {
+    let restored = 0;
+    for (const link of [...links].reverse()) {
+      const image = images.get(link.id);
+      const row = read.get(link.id) as SupersedeImageRow | undefined;
+      if (!image || !row || row.superseded_by !== link.survivorId || row.invalid_at !== at) {
+        continue;
+      }
+      write.run(image.supersededBy, image.invalidAt, image.citationCount, image.updatedAt, link.id);
+      restored++;
+      const survivor = read.get(link.survivorId) as SupersedeImageRow | undefined;
+      if (!survivor) continue;
+      const survivorImage = images.get(link.survivorId);
+      write.run(
+        survivor.superseded_by,
+        survivor.invalid_at,
+        Math.max(0, survivor.citation_count - image.citationCount),
+        survivor.updated_at === at && survivorImage ? survivorImage.updatedAt : survivor.updated_at,
+        link.survivorId,
+      );
+    }
+    let deleted = 0;
+    for (const id of created) deleted += Number(remove.run(id).changes);
+    return { restored, deleted };
+  });
+}
+
+/** Tables the contradiction detector penalises (T13060). */
+export const CONTRADICTION_PENALTY_TABLES = [
+  'brain_observations',
+  'brain_learnings',
+  'brain_patterns',
+  'brain_decisions',
+] as const;
+
+/** A table the contradiction detector penalises (T13060). */
+export type ContradictionPenaltyTable = (typeof CONTRADICTION_PENALTY_TABLES)[number];
+
+/** Provenance of the `contradicts` edges that record a penalised pair (T13060). */
+export const CONTRADICTION_EDGE_PROVENANCE = 'consolidation:contradiction';
+
+/**
+ * Provenance a rollback gives a penalised pair's edges (T13060): the pair stays
+ * recorded, so it is never penalised again, and the edges weigh 0.
+ */
+export const CONTRADICTION_EDGE_REVERSED_PROVENANCE = 'consolidation:contradiction:reversed';
+
+/**
+ * Provenance of the `contradicts` edge that leaves the entry a penalty lowered
+ * (T13059). Its twin edge back carries {@link CONTRADICTION_EDGE_PROVENANCE}.
+ * The derived quality score counts these edges, so a recompute keeps the
+ * penalty; a rollback marks both edges reversed, which drops it.
+ */
+export const CONTRADICTION_EDGE_PENALISED_PROVENANCE = 'consolidation:contradiction:penalised';
+
+/**
+ * One contradiction penalty (T13060): the pair, the entry whose quality was
+ * lowered, and its quality before and after. The pair's two `contradicts`
+ * edges are the durable record that the penalty applied, so a pair is
+ * penalised once.
+ */
+export interface ContradictionPenalty {
+  /** Table both entries live in. */
+  table: ContradictionPenaltyTable;
+  /** First entry of the pair. */
+  entryAId: string;
+  /** Second entry of the pair. */
+  entryBId: string;
+  /** The entry whose quality was lowered (the lower-quality one). */
+  contradictedId: string;
+  /** Graph node id of entry A. */
+  nodeA: string;
+  /** Graph node id of entry B. */
+  nodeB: string;
+  /** `quality_score` before the penalty (null = unset, read as 0.5). */
+  qualityBefore: number | null;
+  /** `quality_score` after the penalty. */
+  qualityAfter: number;
+  /** `updated_at` before the penalty. */
+  updatedAtBefore: string | null;
+}
+
+/**
+ * Whether a pair already carries a detector `contradicts` edge in either
+ * direction, i.e. its penalty was applied by an earlier run (T13060).
+ *
+ * @param nativeDb - The project brain handle.
+ * @param nodeA - Graph node id of one entry.
+ * @param nodeB - Graph node id of the other entry.
+ * @returns True when the pair is already recorded.
+ * @example
+ * ```ts
+ * if (!hasContradictionEdgeNative(nativeDb, 'observation:O-1', 'observation:O-2')) { … }
+ * ```
+ */
+export function hasContradictionEdgeNative(
+  nativeDb: DatabaseSync,
+  nodeA: string,
+  nodeB: string,
+): boolean {
+  const row = nativeDb
+    .prepare(
+      `SELECT 1 AS hit FROM main.brain_page_edges
+       WHERE edge_type = 'contradicts' AND provenance IN (?, ?, ?)
+         AND ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
+       LIMIT 1`,
+    )
+    .get(
+      CONTRADICTION_EDGE_PROVENANCE,
+      CONTRADICTION_EDGE_PENALISED_PROVENANCE,
+      CONTRADICTION_EDGE_REVERSED_PROVENANCE,
+      nodeA,
+      nodeB,
+      nodeB,
+      nodeA,
+    );
+  return row !== undefined;
+}
+
+/**
+ * Apply planned contradiction penalties in one transaction (T13060): each
+ * pair gains its two `contradicts` edges (created at `at`) and the
+ * contradicted entry's `quality_score` becomes the planned `qualityAfter`.
+ *
+ * A pair already recorded by an edge is skipped, so a repeated call applies
+ * no further penalty.
+ *
+ * @sync-side-effect ref.soft-orphans the pair's contradicts edges and the contradicted entry's quality change together in one transaction; the edges reference the pair's memory nodes (T13060)
+ *
+ * @param nativeDb - The project brain handle.
+ * @param penalties - Planned penalties, applied in order.
+ * @param at - Timestamp written to the edges and `updated_at`; rollback matches on it.
+ * @returns The penalties that applied.
+ * @example
+ * ```ts
+ * const applied = applyContradictionPenaltiesNative(nativeDb, plan, at);
+ * ```
+ */
+export function applyContradictionPenaltiesNative(
+  nativeDb: DatabaseSync,
+  penalties: readonly ContradictionPenalty[],
+  at: string,
+): ContradictionPenalty[] {
+  const edge = nativeDb.prepare(
+    `INSERT INTO main.brain_page_edges (from_id, to_id, edge_type, weight, provenance, created_at)
+     VALUES (?, ?, 'contradicts', 0.8, ?, ?)
+     ON CONFLICT (from_id, to_id, edge_type) DO NOTHING`,
+  );
+  return inSavepoint(nativeDb, 'contradiction_penalty', () => {
+    const applied: ContradictionPenalty[] = [];
+    for (const penalty of penalties) {
+      if (!CONTRADICTION_PENALTY_TABLES.includes(penalty.table)) continue;
+      if (hasContradictionEdgeNative(nativeDb, penalty.nodeA, penalty.nodeB)) continue;
+      // The edge leaving the contradicted entry records who was penalised (T13059).
+      const [penalisedNode, otherNode] =
+        penalty.contradictedId === penalty.entryAId
+          ? [penalty.nodeA, penalty.nodeB]
+          : [penalty.nodeB, penalty.nodeA];
+      edge.run(penalisedNode, otherNode, CONTRADICTION_EDGE_PENALISED_PROVENANCE, at);
+      edge.run(otherNode, penalisedNode, CONTRADICTION_EDGE_PROVENANCE, at);
+      nativeDb
+        .prepare(`UPDATE main.${penalty.table} SET quality_score = ?, updated_at = ? WHERE id = ?`)
+        .run(penalty.qualityAfter, at, penalty.contradictedId);
+      applied.push(penalty);
+    }
+    return applied;
+  });
+}
+
+/**
+ * Reverse contradiction penalties (T13060), last first, in one transaction:
+ * the pair's edges created at `at` are kept but marked reversed
+ * ({@link CONTRADICTION_EDGE_REVERSED_PROVENANCE}, weight 0), so the pair stays
+ * recorded and a later run never penalises it again. Only when they were
+ * marked (so a repeated rollback changes nothing) the entry's quality comes back. An entry
+ * still at `qualityAfter` gets its exact pre-penalty quality and `updated_at`;
+ * one changed since gets the penalty added back, keeping the later change.
+ *
+ * @sync-side-effect ref.soft-orphans the run's contradicts edges are marked reversed (never deleted) and the entry's quality comes back in one transaction (T13060)
+ *
+ * @param nativeDb - The project brain handle.
+ * @param penalties - The penalties the run planned or applied.
+ * @param at - The run's timestamp.
+ * @returns Penalties reversed.
+ * @example
+ * ```ts
+ * restoreContradictionPenaltiesNative(nativeDb, receipt.applied, receipt.penalisedAt);
+ * ```
+ */
+export function restoreContradictionPenaltiesNative(
+  nativeDb: DatabaseSync,
+  penalties: readonly ContradictionPenalty[],
+  at: string,
+): number {
+  const reverseEdge = nativeDb.prepare(
+    `UPDATE main.brain_page_edges SET provenance = ?, weight = 0
+     WHERE from_id = ? AND to_id = ? AND edge_type = 'contradicts'
+       AND provenance IN (?, ?) AND created_at = ?`,
+  );
+  const reverse = (from: string, to: string): number =>
+    Number(
+      reverseEdge.run(
+        CONTRADICTION_EDGE_REVERSED_PROVENANCE,
+        from,
+        to,
+        CONTRADICTION_EDGE_PROVENANCE,
+        CONTRADICTION_EDGE_PENALISED_PROVENANCE,
+        at,
+      ).changes,
+    );
+  return inSavepoint(nativeDb, 'contradiction_penalty_restore', () => {
+    let restored = 0;
+    for (const penalty of [...penalties].reverse()) {
+      if (!CONTRADICTION_PENALTY_TABLES.includes(penalty.table)) continue;
+      const reversed =
+        reverse(penalty.nodeA, penalty.nodeB) + reverse(penalty.nodeB, penalty.nodeA);
+      if (reversed === 0) continue;
+      const row = nativeDb
+        .prepare(`SELECT quality_score FROM main.${penalty.table} WHERE id = ?`)
+        .get(penalty.contradictedId) as { quality_score: number | null } | undefined;
+      if (!row) continue;
+      if (row.quality_score === penalty.qualityAfter) {
+        nativeDb
+          .prepare(
+            `UPDATE main.${penalty.table} SET quality_score = ?, updated_at = ? WHERE id = ?`,
+          )
+          .run(penalty.qualityBefore, penalty.updatedAtBefore, penalty.contradictedId);
+      } else {
+        const delta = (penalty.qualityBefore ?? 0.5) - penalty.qualityAfter;
+        nativeDb
+          .prepare(
+            `UPDATE main.${penalty.table}
+             SET quality_score = MIN(1.0, MAX(0.0, COALESCE(quality_score, 0.5) + ?)) WHERE id = ?`,
+          )
+          .run(delta, penalty.contradictedId);
+      }
+      restored++;
+    }
+    return restored;
+  });
+}
+
+/**
+ * Delete `brain_embeddings` rows by id, all or none (T13062).
+ *
+ * Lives with the brain accessor because it is a raw write on a brain table
+ * (gate 28). The only caller is the explicit, receipted compaction
+ * (`compactInvalidatedMemory`), which writes its receipt first.
+ *
+ * @param nativeDb - The brain handle.
+ * @param ids - Memory row ids whose vectors to delete.
+ * @returns Rows deleted.
+ * @task T13062
+ */
+export function deleteEmbeddingRowsNative(nativeDb: DatabaseSync, ids: readonly string[]): number {
+  const del = nativeDb.prepare('DELETE FROM brain_embeddings WHERE id = ?');
+  return inSavepoint(nativeDb, 'embed_delete', () => {
+    let deleted = 0;
+    for (const id of ids) deleted += Number(del.run(id).changes);
+    return deleted;
+  });
+}
+
+/** Tables whose live entries carry a derived quality score (T13059). */
+export const DERIVED_QUALITY_TABLES = [
+  'brain_observations',
+  'brain_learnings',
+  'brain_decisions',
+  'brain_patterns',
+] as const;
+
+/** A table whose live entries carry a derived quality score. */
+export type DerivedQualityTable = (typeof DERIVED_QUALITY_TABLES)[number];
+
+/** One derived quality score to store (T13059). */
+export interface DerivedQualityWrite {
+  /** Table the entry lives in. */
+  table: DerivedQualityTable;
+  /** Entry id. */
+  id: string;
+  /** Derived score. */
+  score: number;
+}
+
+/**
+ * Store derived quality scores in one transaction (T13059). The caller
+ * (`memory/quality-recompute.ts`) passes only entries whose derived score
+ * differs from the stored one, so an unchanged entry is never written.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param writes - Scores to store.
+ * @param at - Timestamp written to `updated_at`.
+ * @returns Rows written.
+ * @example
+ * ```ts
+ * writeDerivedQualitiesNative(nativeDb, [{ table: 'brain_observations', id: 'O-1', score: 0.5 }], at);
+ * ```
+ */
+export function writeDerivedQualitiesNative(
+  nativeDb: DatabaseSync,
+  writes: readonly DerivedQualityWrite[],
+  at: string,
+): number {
+  if (writes.length === 0) return 0;
+  return inSavepoint(nativeDb, 'derived_quality', () => {
+    let written = 0;
+    for (const w of writes) {
+      if (!DERIVED_QUALITY_TABLES.includes(w.table)) continue;
+      written += Number(
+        nativeDb
+          .prepare(`UPDATE main.${w.table} SET quality_score = ?, updated_at = ? WHERE id = ?`)
+          .run(w.score, at, w.id).changes,
+      );
+    }
+    return written;
+  });
+}
+
 export class BrainDataAccessor {
   constructor(private db: NodeSQLiteDatabase) {}
 

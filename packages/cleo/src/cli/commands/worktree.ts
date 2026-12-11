@@ -26,6 +26,16 @@
  *     — remove `.git/index.lock` + `git worktree unlock` for a wedged
  *       worktree owned by the given task ID.
  *
+ *   cleo worktree preserve-reports [--dry-run]
+ *
+ *   cleo worktree publish [taskId] [--path <dir>] [--base <branch>] [--no-pr] [--dry-run]
+ *       Push the task branch and open its draft PR (T14775).
+ *
+ *   cleo worktree sweep-merged [--dry-run] [--lane <name>] [--no-remote]
+ *       Daily: rescue unsaved work, remove merged worktrees and branches (T14803).
+ *     — store each worktree's `temp/cleo-worker-report.txt` on its task
+ *       (T14694); never deletes.
+ *
  * Dispatch equivalents:
  *   query({ domain: 'worktree', operation: 'list', params: { statusFilter?, staleDays? } })
  *   mutate({ domain: 'worktree', operation: 'adopt', params: { worktreePath, source?, taskId?, actor? } })
@@ -44,6 +54,7 @@ import type { WorktreeInfo } from '@cleocode/contracts';
 import { getProjectRoot, listWorktrees } from '@cleocode/core/internal';
 import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { negatedFlag } from '../lib/negated-flag.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
 /** Recognised `--status` filter values. */
@@ -316,6 +327,9 @@ const pruneCommand = defineCommand({
  *
  * Tears down the XDG worktree for `task/<taskId>`, writes an audit-log entry,
  * and removes the entry from the sentinel index at `.cleo/worktrees.json`.
+ * `--path <p>` names a registered linked worktree by its exact path instead,
+ * for a checkout no task id names, such as a detached HEAD (T14627). Both
+ * routes dispose through the one disposal engine.
  *
  * Designed for use by the worktree-cleanup GitHub Actions workflow (T9805 AC1):
  *   cleo worktree destroy T9805 --reason pr-merged --json
@@ -327,9 +341,11 @@ const pruneCommand = defineCommand({
  * cleo worktree destroy T9805
  * cleo worktree destroy T9805 --reason pr-merged --json
  * cleo worktree destroy T9805 --force
+ * cleo worktree destroy --path ~/.local/share/cleo/worktrees/<hash>/review-hotfix-2
  * ```
  *
  * @task T9805
+ * @task T14627
  */
 const destroyCommand = defineCommand({
   meta: {
@@ -340,8 +356,13 @@ const destroyCommand = defineCommand({
   args: {
     taskId: {
       type: 'positional',
-      description: 'The task ID whose worktree to destroy (e.g. T9805).',
-      required: true,
+      description: 'The task ID whose worktree to destroy (e.g. T9805). Omit it with --path.',
+      required: false,
+    },
+    path: {
+      type: 'string',
+      description:
+        'Exact path of a registered linked worktree to destroy instead of a task id (T14627).',
     },
     force: {
       type: 'boolean',
@@ -361,8 +382,9 @@ const destroyCommand = defineCommand({
   },
   async run({ args }) {
     const rawTaskId = typeof args['taskId'] === 'string' ? args['taskId'] : '';
-    if (rawTaskId.length === 0) {
-      cliError('Missing required positional: <taskId>.', 2);
+    const rawPath = typeof args['path'] === 'string' ? args['path'] : '';
+    if ((rawTaskId.length === 0) === (rawPath.length === 0)) {
+      cliError('Name exactly one worktree: a <taskId> or --path <worktree-path>.', 2);
       process.exit(2);
       return;
     }
@@ -375,7 +397,7 @@ const destroyCommand = defineCommand({
       'worktree',
       'destroy',
       {
-        taskId: rawTaskId,
+        ...(rawTaskId.length > 0 ? { taskId: rawTaskId } : { worktreePath: rawPath }),
         force: args['force'] === true,
         deleteBranch: args['keep-branch'] !== true,
         reason,
@@ -427,6 +449,149 @@ const forceUnlockCommand = defineCommand({
       'forceUnlock',
       { taskId: rawTaskId },
       { command: 'worktree-force-unlock', operation: 'worktree.forceUnlock' },
+    );
+  },
+});
+
+/**
+ * `cleo worktree preserve-reports` — store each worktree's stray
+ * `temp/cleo-worker-report.txt` on its task, so `cleo worktree prune` can
+ * prove it preserved. Idempotent; never deletes anything (T14694).
+ *
+ * @example
+ * ```sh
+ * cleo worktree preserve-reports --dry-run
+ * cleo worktree preserve-reports
+ * ```
+ *
+ * @task T14694
+ */
+const preserveReportsCommand = defineCommand({
+  meta: {
+    name: 'preserve-reports',
+    description:
+      'Store every worktree temp/cleo-worker-report.txt as an attachment on its task (never deletes).',
+  },
+  args: {
+    'dry-run': {
+      type: 'boolean',
+      description: 'Report what would be preserved without writing.',
+      default: false,
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'worktree',
+      'preserveReports',
+      { dryRun: args['dry-run'] === true },
+      { command: 'worktree-preserve-reports', operation: 'worktree.preserveReports' },
+    );
+  },
+});
+
+/**
+ * ` cleo worktree publish` — push the task branch and open its draft PR at
+ * the first commit. Fast-forward only, no prompt, gh's credential helper per
+ * command, a timeout, and a PR lookup before every create retry (T14775).
+ *
+ * @example
+ * ```sh
+ * cleo worktree publish            # inside the task worktree
+ * cleo worktree publish T1234 --path ../wt/T1234 --dry-run
+ * ```
+ *
+ * @task T14775
+ */
+const publishCommand = defineCommand({
+  meta: {
+    name: 'publish',
+    description:
+      'Push the task branch (never main, never force) and open a draft PR if none is open; reports unpushed commits.',
+  },
+  args: {
+    taskId: {
+      type: 'positional',
+      description: 'Task id (default: from the task/T#### branch)',
+      required: false,
+    },
+    path: { type: 'string', description: 'Task worktree (default: current directory)' },
+    base: { type: 'string', description: 'PR base branch (default: origin default branch)' },
+    title: { type: 'string', description: 'PR title' },
+    'no-pr': { type: 'boolean', description: 'Push only; open no PR', default: false },
+    'dry-run': {
+      type: 'boolean',
+      description: 'Report what would happen without pushing',
+      default: false,
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'worktree',
+      'publish',
+      {
+        ...(typeof args.taskId === 'string' && args.taskId.length > 0
+          ? { taskId: args.taskId }
+          : {}),
+        ...(typeof args.path === 'string' && args.path.length > 0 ? { path: args.path } : {}),
+        ...(typeof args.base === 'string' && args.base.length > 0 ? { base: args.base } : {}),
+        ...(typeof args.title === 'string' && args.title.length > 0 ? { title: args.title } : {}),
+        noPr: negatedFlag(args, 'pr'),
+        dryRun: args['dry-run'] === true,
+      },
+      { command: 'worktree-publish', operation: 'worktree.publish' },
+    );
+  },
+});
+
+/**
+ * `cleo worktree sweep-merged` — the daily sweep (T14803): for every worktree
+ * whose task merged, rescue unsaved work to `rescue/<lane>/<task>`, then
+ * remove the worktree and delete the merged local branch. A failed rescue
+ * push keeps the worktree.
+ *
+ * @example
+ * ```sh
+ * cleo worktree sweep-merged --dry-run
+ * cleo worktree sweep-merged
+ * ```
+ *
+ * @task T14803
+ */
+const sweepMergedCommand = defineCommand({
+  meta: {
+    name: 'sweep-merged',
+    description:
+      'Rescue unsaved work to rescue/<lane>/<task>, then remove worktrees and local branches whose task merged. Run daily.',
+  },
+  args: {
+    'dry-run': {
+      type: 'boolean',
+      description: 'List what would be rescued and removed.',
+      default: false,
+    },
+    lane: {
+      type: 'string',
+      description: 'Lane name for rescue branches (default: project folder name).',
+    },
+    remote: {
+      type: 'boolean',
+      description: 'Also delete merged task branches on origin (--no-remote to skip).',
+      default: true,
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'worktree',
+      'sweepMerged',
+      {
+        dryRun: args['dry-run'] === true,
+        ...(negatedFlag(args, 'remote') ? { remote: false } : {}),
+        ...(typeof args.lane === 'string' && args.lane.length > 0 ? { lane: args.lane } : {}),
+      },
+      { command: 'worktree-sweep-merged', operation: 'worktree.sweepMerged' },
     );
   },
 });
@@ -548,6 +713,9 @@ export const worktreeCommand = defineCommand({
     prune: pruneCommand,
     destroy: destroyCommand,
     'force-unlock': forceUnlockCommand,
+    'preserve-reports': preserveReportsCommand,
+    publish: publishCommand,
+    'sweep-merged': sweepMergedCommand,
   },
   // Early-return when a subcommand was matched; citty still invokes the
   // parent run() after the subcommand finishes which would otherwise

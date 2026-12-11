@@ -40,10 +40,26 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import type { PreparedGitPushHook } from '@cleocode/contracts/resource-governor.js';
+import { boundedExecOptions } from '@cleocode/paths';
 import lockfile from 'proper-lockfile';
 import { getCleoHome } from '../paths.js';
+import { gitHookFor, parseGitInvocation, runFootprint } from './run-class.js';
 
 /** The measured peak is charged with this margin. */
 export const MEASURED_PEAK_MARGIN = 1.25;
@@ -162,14 +178,26 @@ function largest(peaks: readonly number[]): number {
   return peaks.reduce((a, b) => Math.max(a, b), 0);
 }
 
-function git(cwd: string, globals: readonly string[], args: readonly string[]): string {
-  return execFileSync('git', [...globals, ...args], {
-    cwd,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    timeout: 5_000,
-  }).trim();
+function git(
+  cwd: string,
+  globals: readonly string[],
+  args: readonly string[],
+  timeout = 5_000,
+): string {
+  return execFileSync(
+    'git',
+    [...globals, ...args],
+    boundedExecOptions({
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout,
+    }),
+  ).trim();
 }
+
+/** How long the alias probe may take before it fails heavy (T14405). */
+const ALIAS_PROBE_TIMEOUT_MS = 2_000;
 
 /**
  * Where git looks for a hook in the repository at `cwd`: `git rev-parse
@@ -190,6 +218,143 @@ export function gitHookPath(cwd: string, hook: string, globals: readonly string[
     `hooks/${hook}`,
   ]);
   return isAbsolute(path) ? path : join(cwd, path);
+}
+
+/**
+ * Give a push's pre-push hook its own governed run, so a network wait holds no
+ * heavy reservation. The delegated `git hook run` restores the original hooks
+ * directory and preserves Git's hook arguments, stdin and exit status.
+ *
+ * @param argv - Original command, including Git's global options.
+ * @param cwd - Directory where the command runs.
+ * @param runner - This CLI's `run` invocation, including its wait and priority flags.
+ * @returns Temporary argv and cleanup, or null when the push cannot be separated safely.
+ * @remarks The caller releases the temporary hooks after Git settles, including on spawn failure.
+ * Unsupported Git or unavailable temporary storage keeps the original guarded push.
+ * @example
+ * ```ts
+ * const push = prepareGitPushHook(['git', 'push'], process.cwd(), ['cleo', 'run', '--wait']);
+ * if (push !== null) push.release();
+ * ```
+ */
+export function prepareGitPushHook(
+  argv: readonly string[],
+  cwd: string,
+  runner: readonly string[],
+): PreparedGitPushHook | null {
+  const invocation = parseGitInvocation(argv);
+  const probe = gitHookFor(argv);
+  if (
+    invocation?.sub !== 'push' ||
+    !probe?.hooks.includes('pre-push') ||
+    runFootprint(argv, (name, globals) => gitAlias(cwd, name, globals)).size !== 'light'
+  )
+    return null;
+  let temporary: string | null = null;
+  const release = (): void => {
+    if (temporary === null) return;
+    try {
+      rmSync(temporary, { recursive: true, force: true });
+    } catch {
+      // An optional temporary hook must not turn a successful push into a failure.
+    }
+  };
+  try {
+    const hook = gitHookPath(cwd, 'pre-push', invocation.globals);
+    accessSync(hook, constants.X_OK);
+    const original = dirname(hook);
+    const dir = mkdtempSync(join(tmpdir(), 'cleo-push-hook-'));
+    temporary = dir;
+    const stdin = join(dir, 'probe-stdin');
+    writeFileSync(stdin, '', { mode: 0o600 });
+    // Probe in an empty hooks directory: unsupported Git must run no hook here.
+    git(
+      cwd,
+      [...invocation.globals, '-c', `core.hooksPath=${dir}`],
+      ['hook', 'run', '--ignore-missing', `--to-stdin=${stdin}`, 'pre-push'],
+      1_000,
+    );
+    rmSync(stdin);
+    for (const name of readdirSync(original)) {
+      if (name !== 'pre-push') symlinkSync(join(original, name), join(dir, name));
+    }
+    const command = [
+      ...runner,
+      '--passthrough',
+      '--class',
+      'build',
+      '--',
+      'git',
+      '-c',
+      `core.hooksPath=${original}`,
+      'hook',
+      'run',
+    ]
+      .map((word) => `'${word.replaceAll("'", "'\\''")}'`)
+      .join(' ');
+    const input = join(dir, 'refs.XXXXXX').replaceAll("'", "'\\''");
+    writeFileSync(
+      join(dir, 'pre-push'),
+      `#!/bin/sh\nrefs=$(mktemp '${input}') || exit 1\ntrap 'rm -f "$refs"' 0\ncat > "$refs" || exit 1\n${command} --to-stdin="$refs" pre-push -- "$@"\n`,
+      { mode: 0o700 },
+    );
+    const at = argv.length - invocation.args.length - 1;
+    return {
+      argv: [...argv.slice(0, at), '-c', `core.hooksPath=${dir}`, ...argv.slice(at)],
+      release,
+    };
+  } catch {
+    release();
+    // Keep the original hook and its conservative admission when isolation is unavailable.
+    return null;
+  }
+}
+
+/**
+ * What git says the alias `name` expands to in the repository at `cwd`
+ * (T14405): `alias.<name>` or `alias.<name>.command`, read in ONE `git config
+ * --get-regexp` call. Git runs the last definition in config order; a shell
+ * (`!`) definition anywhere is returned, so a configured `alias.x=status`
+ * never masks a later `alias.x.command=!make`. The command's own global
+ * options are passed through, so `-C <dir>`, `--exec-path` and an inline
+ * `-c alias.x=…` count. Git runs a built-in before an alias of the same name,
+ * so the alias is skipped only when `git --list-cmds=builtins` names `name`.
+ * An external (`git-mergetool`) is not enough: git falls back to the alias
+ * whenever it cannot exec the external (missing from the exec path, or a
+ * broken shebang), so its alias is read.
+ *
+ * @param cwd - Where the command runs.
+ * @param name - The git subcommand that may be an alias.
+ * @param globals - The command's git global options.
+ * @returns The expansion, or `null` when `name` is a git built-in or git
+ *   reports no such key.
+ * @throws When git cannot answer (unreadable config, missing `-C` directory,
+ *   timeout): the caller must not read that as "no alias".
+ */
+export function gitAlias(
+  cwd: string,
+  name: string,
+  globals: readonly string[] = [],
+): string | null {
+  const commands = git(cwd, globals, ['--list-cmds=builtins'], ALIAS_PROBE_TIMEOUT_MS);
+  if (commands.split('\n').includes(name)) return null;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // The variable name is case-insensitive; a subsection is not.
+  const pattern = `^alias\\.(${escaped.toLowerCase()}|${escaped}\\.command)$`;
+  let out: string;
+  try {
+    out = git(cwd, globals, ['config', '--null', '--get-regexp', pattern], ALIAS_PROBE_TIMEOUT_MS);
+  } catch (err) {
+    // Exit 1 is git's "no key matched"; anything else is no answer at all.
+    if (err instanceof Error && 'status' in err && err.status === 1) return null;
+    throw err;
+  }
+  // `--null` entries are `<key>\n<value>\0`.
+  const values = out
+    .split('\0')
+    .filter((e) => e !== '')
+    .map((e) => e.slice(e.indexOf('\n') + 1));
+  return values.find((v) => v.trimStart().startsWith('!')) ?? values.at(-1) ?? null;
 }
 
 /** Lefthook's config files, any of which it reads. */

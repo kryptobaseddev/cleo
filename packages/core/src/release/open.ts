@@ -20,7 +20,8 @@
  *   - R-070 .. R-071 — post-conditions (status='pr-opened', workflow_run_url
  *     is a valid gh run URL).
  *
- * All `gh` and `git` subprocesses run with a 60s timeout per task rules.
+ * All `gh` and `git` subprocesses run with a 60s timeout per task rules,
+ * except the `--watch` wait, bounded by {@link RELEASE_WATCH_TIMEOUT_MS}.
  *
  * @task T9530
  * @epic T9494
@@ -39,12 +40,13 @@ import {
   E_INVALID_STATE,
   E_PLAN_NOT_FOUND,
   E_RELEASE_PLAN_INVALID,
+  E_RELEASE_SMOKE_MISSING,
   E_WORKFLOW_NOT_FOUND,
   ExitCode,
 } from '@cleocode/contracts/exit-codes.js';
 import { safeParseReleasePlan } from '@cleocode/contracts/release/plan.js';
+import { boundedExecOptions } from '@cleocode/paths';
 import { and, eq, notInArray } from 'drizzle-orm';
-
 import { getLogger } from '../logger.js';
 import { getProjectRoot } from '../paths.js';
 import { RELEASE_STATUSES } from '../store/schema/provenance/releases.js';
@@ -58,6 +60,7 @@ import {
   type PreflightSkipDecision,
   retargetPreflightSkips,
 } from './preflight-skip.js';
+import { releaseSmokeCheck, releaseSmokeFix } from './smoke-receipt.js';
 
 const log = getLogger('release:open');
 
@@ -67,6 +70,17 @@ const log = getLogger('release:open');
 
 /** Default subprocess timeout for git/gh calls (60s per task rules). */
 const SUBPROCESS_TIMEOUT_MS = 60_000;
+
+/**
+ * Default bound on `gh run watch` under `--watch` (T14684): 120 minutes.
+ *
+ * The 60s subprocess default SIGKILLed every watch of a healthy release.
+ * `release-prepare.yml`'s longest job chain is 93 minutes of job timeouts
+ * (dispatch-preconditions 3 + preflight-test 60 + prepare 20 +
+ * cleanup-on-failure 10); the rest is runner-queue margin. A hung watch is
+ * still killed at this bound.
+ */
+export const RELEASE_WATCH_TIMEOUT_MS = 120 * 60_000;
 
 /** Relative location of the plan file. */
 const PLAN_DIR_REL = '.cleo/release';
@@ -93,6 +107,11 @@ export interface ReleaseOpenOptions {
   workflow?: string;
   /** When true, poll `gh run watch` until the run reaches a terminal state. */
   watch?: boolean;
+  /**
+   * Bound on the `--watch` wait in milliseconds. Defaults to
+   * {@link RELEASE_WATCH_TIMEOUT_MS}; size it to the dispatched workflow.
+   */
+  watchTimeoutMs?: number;
   /**
    * When true, commit the plan file to the active branch before dispatching.
    *
@@ -232,21 +251,29 @@ export interface ReleaseOpenRunner {
 function makeDefaultRunner(): ReleaseOpenRunner {
   return {
     runGh: (args, cwd, timeoutMs) =>
-      execFileSync('gh', [...args], {
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: timeoutMs ?? SUBPROCESS_TIMEOUT_MS,
-        maxBuffer: 16 * 1024 * 1024,
-      }).trim(),
-    checkGhAuth: (cwd) => {
-      try {
-        execFileSync('gh', ['auth', 'status'], {
+      execFileSync(
+        'gh',
+        [...args],
+        boundedExecOptions({
           cwd,
           encoding: 'utf-8',
           stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: SUBPROCESS_TIMEOUT_MS,
-        });
+          timeout: timeoutMs ?? SUBPROCESS_TIMEOUT_MS,
+          maxBuffer: 16 * 1024 * 1024,
+        }),
+      ).trim(),
+    checkGhAuth: (cwd) => {
+      try {
+        execFileSync(
+          'gh',
+          ['auth', 'status'],
+          boundedExecOptions({
+            cwd,
+            encoding: 'utf-8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: SUBPROCESS_TIMEOUT_MS,
+          }),
+        );
         return true;
       } catch {
         return false;
@@ -596,12 +623,16 @@ function readPlanBlobOnRemote(relPath: string, projectRoot: string, branch: stri
   }
   try {
     // No `encoding`, so this is the raw blob: the workflow hashes bytes.
-    return execFileSync('git', ['cat-file', 'blob', `origin/${branch}:${relPath}`], {
-      cwd: projectRoot,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: SUBPROCESS_TIMEOUT_MS,
-      maxBuffer: 64 * 1024 * 1024,
-    });
+    return execFileSync(
+      'git',
+      ['cat-file', 'blob', `origin/${branch}:${relPath}`],
+      boundedExecOptions({
+        cwd: projectRoot,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: SUBPROCESS_TIMEOUT_MS,
+        maxBuffer: 64 * 1024 * 1024,
+      }),
+    );
   } catch {
     return null;
   }
@@ -809,6 +840,44 @@ export async function releaseOpen(
         details: { hostname: 'github.com' },
       },
     );
+  }
+
+  // ── T14250: a stable release needs a passing real-store smoke of the head
+  // the workflow checks out; this fallback path is no bypass of `cut`'s gate.
+  if (!opts.version.includes('-')) {
+    const branch = ref ?? dispatchBranch ?? resolveDispatchBranch(runner, projectRoot);
+    let head = '';
+    try {
+      head =
+        branch === null
+          ? ''
+          : runner
+              .runGh(
+                ['api', `repos/{owner}/{repo}/git/ref/heads/${branch}`, '--jq', '.object.sha'],
+                projectRoot,
+                15_000,
+              )
+              .trim();
+    } catch {
+      // handled below: an unresolved head cannot be matched to a receipt
+    }
+    const smoke = /^[0-9a-f]{40}$/.test(head)
+      ? releaseSmokeCheck([projectRoot], head)
+      : {
+          receipt: '',
+          problem: `could not resolve the head of ${branch ?? 'the dispatch branch'}`,
+        };
+    if (smoke.problem !== null) {
+      return engineError<ReleaseOpenResult>(
+        E_RELEASE_SMOKE_MISSING,
+        `The release smoke does not clear ${opts.version}: ${smoke.problem}`,
+        {
+          exitCode: ExitCode.VALIDATION_ERROR,
+          fix: head === '' ? 'gh auth status; then re-run' : releaseSmokeFix(head),
+          details: { version: opts.version, branch, head, smoke },
+        },
+      );
+    }
   }
 
   // ── R-062 (optional): commit the plan file to the active branch ───────
@@ -1044,7 +1113,12 @@ export async function releaseOpen(
   if (watch) {
     try {
       // Best-effort poll — non-fatal if the run terminates before we ask.
-      runner.runGh(['run', 'watch', '--exit-status', runUrl], projectRoot);
+      // Bounded by the workflow's own length, never the 60s default (T14684).
+      runner.runGh(
+        ['run', 'watch', '--exit-status', runUrl],
+        projectRoot,
+        opts.watchTimeoutMs ?? RELEASE_WATCH_TIMEOUT_MS,
+      );
     } catch (err) {
       log.warn(
         { err: err instanceof Error ? err.message : String(err), runUrl },

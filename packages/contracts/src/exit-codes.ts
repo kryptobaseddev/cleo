@@ -86,6 +86,15 @@ export enum ExitCode {
    * details name the live agents. @task T14269
    */
   SESSION_AMBIGUOUS = 27,
+  /**
+   * The machine-wide admission ledger refused to start a typed acceptance
+   * gate an evidence write links (memory budget full or external pressure),
+   * so no process ran and no verdict exists; the write records nothing.
+   * Retry when the machine has headroom (`cleo verify <id> --run`). LAFS code
+   * `E_GATE_ADMISSION_REFUSED`; the message names the ledger's reason and
+   * holders. @task T14536
+   */
+  GATE_ADMISSION_REFUSED = 28,
 
   // === SESSION ERRORS (30-39) ===
   SESSION_EXISTS = 30,
@@ -453,6 +462,15 @@ export const E_RELEASE_IN_FLIGHT = 'E_RELEASE_IN_FLIGHT' as const;
  */
 export const E_DOCS_ROT = 'E_DOCS_ROT' as const;
 /**
+ * A stable `cleo release cut` found no passing release smoke for the commit it
+ * would tag: `scripts/release-mac-smoke.mjs` writes
+ * `.cleo/release-smoke/<sha12>/results.json`, and a missing, failing or
+ * other-commit receipt refuses the cut (prereleases are not gated).
+ *
+ * @task T14250
+ */
+export const E_RELEASE_SMOKE_MISSING = 'E_RELEASE_SMOKE_MISSING' as const;
+/**
  * `cleo release plan` (or the lint script) encountered a `.changeset/*.md`
  * file whose YAML frontmatter cannot be parsed. Exit code 6 (VALIDATION_ERROR).
  *
@@ -587,6 +605,32 @@ export const E_AC_COVERAGE_INCOMPLETE = 'E_AC_COVERAGE_INCOMPLETE' as const;
  */
 export const E_CWD_WALKUP_FORBIDDEN = 'E_CWD_WALKUP_FORBIDDEN' as const;
 
+/**
+ * E_LEAD_TOOLS_UNSTRIPPED — a lead spawn under the lead/worker split
+ * (`orchestrate.leadWorker.v1`) was refused because the provider cannot strip
+ * the lead's denied tools (`LeadToolPolicy.stripSupport` is `'unsupported'`).
+ * A lead that keeps `Bash`, `Edit` or `Write` could do the work itself.
+ *
+ * Maps to {@link ExitCode.SPAWN_VALIDATION_FAILED} (63) at the CLI boundary.
+ *
+ * @task T14356
+ * @epic T14351
+ */
+export const E_LEAD_TOOLS_UNSTRIPPED = 'E_LEAD_TOOLS_UNSTRIPPED' as const;
+
+/**
+ * E_WORKER_REPORT_PROOF — a worker's `WorkerReport` was rejected because its
+ * proof does not back its conclusion (no proof entry, or an entry with no
+ * command, exit code or artifact).
+ *
+ * Maps to {@link ExitCode.INVALID_RETURN_MESSAGE} (61) at the CLI boundary.
+ *
+ * @task T14356
+ * @task T14361
+ * @epic T14351
+ */
+export const E_WORKER_REPORT_PROOF = 'E_WORKER_REPORT_PROOF' as const;
+
 /** Check if an exit code represents an error (1-99). */
 export function isErrorCode(code: ExitCode): boolean {
   return code >= 1 && code < 100;
@@ -635,3 +679,15 @@ export function isRecoverableCode(code: ExitCode): boolean {
 export function getExitCodeName(code: ExitCode): string {
   return ExitCode[code] ?? 'UNKNOWN';
 }
+
+/**
+ * `Symbol.for` key of the process-wide set of live worker threads that core
+ * `exitProcess` stops, within a deadline, before it exits (T14670).
+ *
+ * `process.exit` joins every live worker thread with no timeout, so a worker
+ * blocked in native code hangs the exit forever. Packages that cannot import
+ * core (nexus) add their workers to `globalThis[Symbol.for(key)]`, a
+ * `Set<Worker>`, and remove them on `exit`. It lives here, not in `jobs`,
+ * because every CLI path already loads this module (gate 39 module budgets).
+ */
+export const EXIT_WORKER_REGISTRY_KEY = 'cleo.exitWorkers';

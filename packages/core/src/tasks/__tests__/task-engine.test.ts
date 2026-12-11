@@ -43,10 +43,6 @@ vi.mock('../../config.js', () => ({
   getRawConfigValue: vi.fn(),
 }));
 
-vi.mock('../../lifecycle/ivtr-loop.js', () => ({
-  getIvtrState: vi.fn().mockResolvedValue(null),
-}));
-
 vi.mock('../evidence.js', () => ({
   revalidateEvidence: vi.fn().mockResolvedValue({ stillValid: true, failedAtoms: [] }),
   parseEvidence: vi.fn(),
@@ -66,7 +62,6 @@ vi.mock('../../logger.js', () => ({
 // ---------------------------------------------------------------------------
 
 import { loadConfig } from '../../config.js';
-import { getIvtrState } from '../../lifecycle/ivtr-loop.js';
 import { getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
 import {
   getActiveSession,
@@ -82,7 +77,6 @@ import { completeTaskStrict, completeTask as coreCompleteTask, taskComplete } fr
 const mockCompleteTask = vi.mocked(coreCompleteTask);
 const mockGetAccessor = vi.mocked(getAccessor);
 const mockGetTaskAccessor = vi.mocked(getTaskAccessor);
-const mockGetIvtrState = vi.mocked(getIvtrState);
 const mockLoadConfig = vi.mocked(loadConfig);
 const mockGetActiveSession = vi.mocked(getActiveSession);
 // T11640 — complete.ts now stamps session_id via resolveCurrentSession
@@ -138,6 +132,8 @@ function makeStrictAccessorMock(opts: {
 function makeCompletableAccessorMock(opts: {
   taskId: string;
   updateTaskFields?: ReturnType<typeof vi.fn>;
+  /** The task's creation provenance (T14718). */
+  provenance?: { createdBy: string | null; modifiedBy: string | null; sessionId: string | null };
 }) {
   const updateTaskFields = opts.updateTaskFields ?? vi.fn().mockResolvedValue(undefined);
   const tx = {
@@ -164,6 +160,7 @@ function makeCompletableAccessorMock(opts: {
           depends: [],
           pipelineStage: 'implementation',
           updatedAt: '2026-01-01T00:00:00.000Z',
+          ...(opts.provenance ? { provenance: opts.provenance } : {}),
         };
       }
       return null;
@@ -337,6 +334,23 @@ describe('taskComplete', () => {
     );
   });
 
+  it('keeps the session the task was created in: completion never replaces it (T14718)', async () => {
+    const mockUpdateTaskFields = vi.fn().mockResolvedValue(undefined);
+    const accessor = makeCompletableAccessorMock({
+      taskId: 'T203',
+      updateTaskFields: mockUpdateTaskFields,
+      provenance: { createdBy: 'lead', modifiedBy: null, sessionId: 'ses_filer' },
+    }) as ReturnType<typeof getAccessor> extends Promise<infer T> ? T : never;
+    mockGetAccessor.mockResolvedValue(accessor);
+    mockGetTaskAccessor.mockResolvedValue(accessor);
+    mockResolveBoundSessionId.mockResolvedValue('ses_completer');
+
+    const result = await taskComplete(projectRoot, 'T203');
+
+    expect(result.success).toBe(true);
+    expect(mockUpdateTaskFields).toHaveBeenCalledWith('T203', { modifiedBy: expect.any(String) });
+  });
+
   it('stamps NO session_id for an unbound caller, even when another session is active (T12500)', async () => {
     const mockUpdateTaskFields = vi.fn().mockResolvedValue(undefined);
     const accessor = makeCompletableAccessorMock({
@@ -375,11 +389,10 @@ describe('completeTaskStrict — verification_json NULL gate (T1222 · CLEO-VALI
 
   beforeEach(() => {
     vi.clearAllMocks();
-    // Default: strict mode, no IVTR state
+    // Default: strict mode
     mockLoadConfig.mockResolvedValue({
       lifecycle: { mode: 'strict' },
     } as ReturnType<typeof loadConfig> extends Promise<infer T> ? T : never);
-    mockGetIvtrState.mockResolvedValue(null);
     mockGetActiveSession.mockResolvedValue(null);
   });
 

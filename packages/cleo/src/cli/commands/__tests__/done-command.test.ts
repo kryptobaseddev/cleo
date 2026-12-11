@@ -15,11 +15,17 @@ const planTaskDone = vi.fn();
 const dispatchRaw = vi.fn();
 const cliError = vi.fn();
 const cliOutput = vi.fn();
+const sweepMergedClosures = vi.fn();
 
 vi.mock('@cleocode/core/tasks/done-record.js', () => ({ recordTaskDone, recordTasksDone }));
 vi.mock('@cleocode/core/tasks/done-plan.js', async (orig) => ({
   ...(await orig<typeof import('@cleocode/core/tasks/done-plan.js')>()),
   planTaskDone,
+}));
+vi.mock('@cleocode/core/tasks/merge-close.js', () => ({
+  sweepMergedClosures,
+  mergeReceiptFor: vi.fn(),
+  MERGE_SWEEP_CHILD_TIMEOUT_MS: 1,
 }));
 vi.mock('@cleocode/core/paths.js', () => ({ getProjectRoot: () => '/p' }));
 vi.mock('../../../dispatch/adapters/cli.js', () => ({ dispatchRaw }));
@@ -47,6 +53,7 @@ afterEach(() => {
     dispatchRaw,
     cliError,
     cliOutput,
+    sweepMergedClosures,
   ])
     fn.mockReset();
   process.exitCode = undefined;
@@ -84,6 +91,31 @@ describe('cleo done', () => {
     expect(recordTaskDone).not.toHaveBeenCalled();
     expect(cliError.mock.calls[0]?.[1]).toBe('E_INVALID_INPUT');
     expect(process.exitCode).toBe(2);
+  });
+
+  it('T14361: --report without proof is refused before recording; with proof it records', async () => {
+    const head = 'Implementation complete. manifest:e1\nconclusion: done\nblocker: none';
+    await runDone({ taskId: 'T1', report: head });
+    expect(recordTaskDone).not.toHaveBeenCalled();
+    expect(cliError.mock.calls[0]?.[1]).toBe('E_WORKER_REPORT_PROOF');
+    expect(process.exitCode).toBe(61);
+
+    cliError.mockReset();
+    process.exitCode = undefined;
+    recordTaskDone.mockResolvedValue(recorded);
+    dispatchRaw.mockResolvedValue({ success: true, data: { updated: ['T1'] } });
+    await runDone({ taskId: 'T1', report: `${head}\nproof: https://github.com/o/r/pull/1` });
+    expect(cliError).not.toHaveBeenCalled();
+    expect(recordTaskDone).toHaveBeenCalledOnce();
+  });
+
+  it('T14361: --report over 100 words is refused, pointing the detail at the PR body', async () => {
+    const long = `Implementation complete. manifest:e1\nconclusion: ${'word '.repeat(100)}\nblocker: none\nproof: abc1234`;
+    await runDone({ taskId: 'T1', report: long });
+    expect(recordTaskDone).not.toHaveBeenCalled();
+    expect(cliError.mock.calls[0]?.[1]).toBe('E_VALIDATION');
+    expect(cliError.mock.calls[0]?.[2]).toMatchObject({ fix: expect.stringContaining('PR body') });
+    expect(process.exitCode).toBe(6);
   });
 
   it('refuses an invalid --pr before recording anything', async () => {
@@ -200,6 +232,35 @@ describe('cleo done', () => {
     expect(planTaskDone).toHaveBeenCalledWith('T1', { projectRoot: '/p', satisfies: 'all' });
     expect(recordTaskDone).not.toHaveBeenCalled();
     expect(dispatchRaw).not.toHaveBeenCalled();
+  });
+
+  it('--from-merge --plan is refused naming --dry-run, and never sweeps live (T14722)', async () => {
+    await runDone({ 'from-merge': '3047', plan: true });
+    expect(sweepMergedClosures).not.toHaveBeenCalled();
+    expect(cliError).toHaveBeenCalledWith(expect.stringMatching(/--dry-run/), 'E_INVALID_INPUT', {
+      fix: 'cleo done --from-merge 3047 --dry-run',
+    });
+    expect(process.exitCode).toBe(2);
+    // The preview it names reaches the sweep as a dry run.
+    sweepMergedClosures.mockResolvedValue({ swept: true });
+    await runDone({ 'from-merge': '3047', 'dry-run': true });
+    expect(sweepMergedClosures).toHaveBeenCalledWith('/p', {
+      force: true,
+      prNumbers: [3047],
+      dryRun: true,
+    });
+  });
+
+  it("the 'all' target: --plan is refused naming its own --dry-run; --dry-run sweeps every PR (T14722)", async () => {
+    await runDone({ 'from-merge': 'all', plan: true });
+    expect(sweepMergedClosures).not.toHaveBeenCalled();
+    expect(cliError).toHaveBeenCalledWith(expect.stringMatching(/--dry-run/), 'E_INVALID_INPUT', {
+      fix: 'cleo done --from-merge all --dry-run',
+    });
+    expect(process.exitCode).toBe(2);
+    sweepMergedClosures.mockResolvedValue({ swept: true });
+    await runDone({ 'from-merge': 'all', 'dry-run': true });
+    expect(sweepMergedClosures).toHaveBeenCalledWith('/p', { force: true, dryRun: true });
   });
 
   it('several ids: one batch record, completes only the recorded tasks, reports each (T12628)', async () => {

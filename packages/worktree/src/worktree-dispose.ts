@@ -11,8 +11,9 @@
  * - **not in use**: the caller's in-use probe (a live task lock or claim)
  *   answers `null`; a probe that throws counts as in use;
  * - **content**: no tracked change, and every untracked or ignored path is
- *   either `node_modules`, rebuildable output of a merged checkout, or the
- *   identical tree in the main checkout ({@link unprovenContent});
+ *   either `node_modules`, CLEO's pnpm provisioning (`.pnpm-store/` and the
+ *   unchanged `.npmrc` naming it), rebuildable output of a merged checkout,
+ *   or the identical tree in the main checkout ({@link unprovenContent});
  * - **commits**: every commit HEAD reaches is also held by a remote-tracking
  *   ref or the project's local default branch ({@link unpreservedCommits}).
  *
@@ -31,6 +32,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -45,19 +47,21 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve } from 'node:path';
 import type {
   DisposeWorktreeOptions,
   DisposeWorktreeResult,
   WorktreeArchiveReceipt,
 } from '@cleocode/contracts';
+import { boundedExecOptions } from '@cleocode/paths';
 import {
   destroyWorktree as napiDestroyWorktree,
   removeDir as napiRemoveDir,
 } from './napi-binding.js';
-import { computeProjectHash } from './paths.js';
+import { computeProjectHash, resolveTaskWorktreePath } from './paths.js';
 import { describeDisposalBlockers, guardWorktreeDisposal } from './worktree-dependents.js';
-import { releaseWorktreeTaskLock } from './worktree-lock.js';
+import { releaseWorktreeTaskLock, withWorktreeTaskLockHeld } from './worktree-lock.js';
+import { pnpmProvisioningProbe } from './worktree-pnpm.js';
 
 /** A probe that could not answer: git failed (T14274 classifies these `unknown`). */
 const GIT_STATUS_FAILED = 'git status failed';
@@ -87,16 +91,20 @@ function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return { ...env, ...extra };
 }
 
-/** Run git in `cwd`; untrimmed stdout, or `null` on any failure. */
+/** Run git without optional index writes; untrimmed stdout, or `null` on any failure. */
 function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): string | null {
   try {
-    return execFileSync('git', ['-C', cwd, ...args], {
-      env: env ?? gitEnv(),
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 120_000,
-      maxBuffer: 256 * 1024 * 1024,
-    });
+    return execFileSync(
+      'git',
+      ['--no-optional-locks', '-C', cwd, ...args],
+      boundedExecOptions({
+        env: env ?? gitEnv(),
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 120_000,
+        maxBuffer: 256 * 1024 * 1024,
+      }),
+    );
   } catch {
     return null;
   }
@@ -138,16 +146,164 @@ const REGENERABLE_DIRS = new Set(['dist', '.turbo', 'coverage']);
  * (and anything inside them), and `*.tsbuildinfo` files, only where the build
  * writes them: the checkout root or a `packages/<name>/` root. The same name
  * deeper down (`secrets/dist/key.pem`) is not build output and stays strict.
+ * A project adds its own output with `build.outputPaths` (T14627,
+ * {@link declaredOutputPaths}): a path at or under a declared glob counts too.
  *
  * @param rel - Path relative to the checkout root, `/`-separated.
+ * @param declared - The project's declared build-output globs.
  * @returns Whether the path is rebuildable output.
  */
-export function isRegenerable(rel: string): boolean {
+export function isRegenerable(rel: string, declared: readonly string[] = []): boolean {
   const parts = rel.split('/');
   // The output's own root: `dist`, or `packages/<name>/dist`.
   const base = parts[0] === 'packages' ? 2 : 0;
   if (parts.length > base && REGENERABLE_DIRS.has(parts[base] ?? '')) return true;
-  return parts.length === base + 1 && rel.endsWith('.tsbuildinfo');
+  if (parts.length === base + 1 && rel.endsWith('.tsbuildinfo')) return true;
+  // The path, or a directory above it, matches a declared glob.
+  for (let i = parts.length; i > 0; i--) {
+    const prefix = parts.slice(0, i).join('/');
+    if (declared.some((glob) => matchesGlob(prefix, glob))) return true;
+  }
+  return false;
+}
+
+/** The scratch directory a spawned Orca worker writes its report into (spawn-prompt.ts). */
+const WORKER_SCRATCH_DIR = 'temp';
+/** The one file CLEO's spawn prompt tells an Orca worker to write there. */
+const WORKER_REPORT_FILE = 'cleo-worker-report.txt';
+/** A worker report larger than this is never read to prove it ingested (1 MiB). */
+const MAX_WORKER_REPORT_BYTES = 1024 * 1024;
+/** The worker report's path relative to a checkout root (T14694). */
+export const WORKER_REPORT_PATH = `${WORKER_SCRATCH_DIR}/${WORKER_REPORT_FILE}`;
+
+/**
+ * The bytes of a checkout's worker report, under the same rule the disposal
+ * proof applies: a regular file (never a symlink) of at most 1 MiB at
+ * {@link WORKER_REPORT_PATH}. `null` when absent, not a regular file, too
+ * large or unreadable.
+ *
+ * @param checkout - Checkout root.
+ * @returns The report bytes, or `null`.
+ * @task T14694
+ */
+export function readWorkerReport(checkout: string): Buffer | null {
+  try {
+    const file = lstatSync(join(checkout, WORKER_REPORT_PATH));
+    if (!file.isFile() || file.size > MAX_WORKER_REPORT_BYTES) return null;
+    return readFileSync(join(checkout, WORKER_REPORT_PATH));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether an ignored path is only the spawned worker's scratch report
+ * (T14688), and whether CLEO holds it: `temp/` holding nothing but a regular
+ * `cleo-worker-report.txt`, or that file itself. `ingested` when its sha256
+ * is the digest of a report CLEO stored on a worker record for this checkout
+ * (core stores only a valid, complete, manifest-backed report), so the copy
+ * on disk is redundant; `not-ingested` when it is only the report but CLEO
+ * holds no such copy (rejected, partial, blocked or never read), so the file
+ * is the only one; `null` for anything else (another file, a subdirectory, a
+ * symlink, a read error), which stays strict.
+ *
+ * @param checkout - Checkout root.
+ * @param rel - Ignored path relative to the checkout root.
+ * @param ingested - sha256 digests of the reports CLEO stored for this checkout.
+ * @returns How the path relates to an ingested worker report.
+ * @task T14688
+ */
+export function workerScratchReport(
+  checkout: string,
+  rel: string,
+  ingested: readonly string[],
+): 'ingested' | 'not-ingested' | null {
+  if (rel !== WORKER_SCRATCH_DIR && rel !== WORKER_REPORT_PATH) return null;
+  try {
+    if (rel === WORKER_SCRATCH_DIR) {
+      const dir = lstatSync(join(checkout, rel));
+      const names = readdirSync(join(checkout, rel));
+      if (!dir.isDirectory() || names.length !== 1 || names[0] !== WORKER_REPORT_FILE) return null;
+    }
+  } catch {
+    return null;
+  }
+  const bytes = readWorkerReport(checkout);
+  if (bytes === null) return null;
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  return ingested.includes(digest) ? 'ingested' : 'not-ingested';
+}
+
+/** Characters a declared build-output glob may use: names, `-`, `_`, `.`, `/`, `*` and `?`. */
+const OUTPUT_PATH_CHARS = /^[A-Za-z0-9_\-.*?/]+$/;
+
+/**
+ * Why a declared build-output glob is refused, or `null` when it is accepted
+ * (T14627). Only explicit build-output paths or plain globs qualify: a
+ * relative path that starts with a literal segment (`dist`,
+ * `packages/cant/napi`, `packages/*` + `/dist`), then named segments with `*`,
+ * `**` and `?` (which never match a leading dot). Refused: an absolute path,
+ * `..`, an empty segment, a wildcard in the first segment (`**`, `*`, `*` +
+ * `/dist`: each reaches ignored content anywhere, such as `local/key.pem`),
+ * a segment that starts with `.` (`.*`, `.env`), and any brace, bracket or
+ * extglob syntax (`{.env,x}`, `[.]env`, `!(x)`, `@(…)`), each of which can
+ * reach a dotfile such as `.env`.
+ *
+ * @param glob - One `build.outputPaths` entry.
+ * @returns The refusal reason, or `null`.
+ * @task T14627
+ */
+export function refuseOutputPath(glob: string): string | null {
+  if (glob.length === 0) return 'empty glob';
+  if (isAbsolute(glob) || glob.startsWith('/')) return `absolute path refused: ${glob}`;
+  if (!OUTPUT_PATH_CHARS.test(glob)) {
+    return `only names, '/', '*', '**' and '?' are allowed (no braces, brackets or extglobs): ${glob}`;
+  }
+  const first = glob.split('/')[0] ?? '';
+  if (/[*?]/.test(first)) {
+    return `the first segment must be a literal path, not a wildcard (e.g. dist or packages/*/dist): ${glob}`;
+  }
+  for (const segment of glob.split('/')) {
+    if (segment === '') return `empty path segment refused: ${glob}`;
+    if (segment === '..') return `'..' refused: ${glob}`;
+    if (segment.startsWith('.')) return `a segment starting with '.' refused: ${glob}`;
+  }
+  return null;
+}
+
+/**
+ * The build-output globs a project declares in the `build.outputPaths` of its
+ * main checkout's `.cleo/project-context.json` (T14627), relative to the
+ * checkout root (`path.matchesGlob`), e.g. `packages/cant/napi`. Read from the
+ * main checkout, never from the worktree being judged. Fail-closed: a missing
+ * or unreadable file, or a malformed field, declares nothing, and every glob
+ * {@link refuseOutputPath} refuses is dropped (so it exempts nothing).
+ *
+ * @param projectRoot - The main checkout.
+ * @returns The accepted globs, and each refused one with its reason.
+ * @task T14627
+ */
+export function declaredOutputPaths(projectRoot: string): {
+  globs: string[];
+  refused: Array<{ glob: string; reason: string }>;
+} {
+  const none = { globs: [], refused: [] };
+  let parsed: { build?: { outputPaths?: unknown } };
+  try {
+    parsed = JSON.parse(readFileSync(join(projectRoot, '.cleo', 'project-context.json'), 'utf8'));
+  } catch {
+    return none;
+  }
+  const declared = parsed?.build?.outputPaths;
+  if (!Array.isArray(declared)) return none;
+  const globs: string[] = [];
+  const refused: Array<{ glob: string; reason: string }> = [];
+  for (const glob of declared) {
+    const reason = typeof glob === 'string' ? refuseOutputPath(glob) : 'not a string';
+    if (reason === null) globs.push(glob as string);
+    else refused.push({ glob: String(glob), reason });
+  }
+  return { globs, refused };
 }
 
 /**
@@ -193,10 +349,15 @@ export interface UnprovenContentOptions {
   /** Ignored `node_modules` counts as redundant (worktrees, not repository copies). */
   exemptNodeModules?: boolean;
   /**
-   * Ignored build output ({@link isRegenerable}) counts as redundant. Only for
-   * a checkout whose commits are merged: its source rebuilds the output.
+   * Ignored build output ({@link isRegenerable}) and a worker scratch report
+   * CLEO ingested ({@link workerScratchReport}) count as redundant. Only for a
+   * checkout whose commits are preserved: its source rebuilds the output.
    */
   exemptRegenerable?: boolean;
+  /** The project's declared build-output globs ({@link declaredOutputPaths}). */
+  outputPaths?: readonly string[];
+  /** sha256 digests of the worker reports CLEO ingested for this checkout (T14688). */
+  ingestedReports?: readonly string[];
 }
 
 /** One `git status --porcelain -z --ignored=matching -uall` entry. */
@@ -245,12 +406,16 @@ export function unprovenContent(
   const exemptNodeModules = opts.exemptNodeModules !== false;
   const entries = statusEntries(path);
   if (entries === null) return GIT_STATUS_FAILED;
+  const provisioning = pnpmProvisioningProbe(path);
   for (const { code, rel } of entries) {
     const untrackedOrIgnored = code === '??' || code === '!!';
     // `node_modules` (a directory, or the symlink a `node_modules/` ignore
     // pattern misses) reinstalls from the lockfile: redundant in a worktree.
     if (untrackedOrIgnored && exemptNodeModules && rel.split('/').includes('node_modules'))
       continue;
+    // CLEO's own pnpm provisioning (a real pnpm store directory, and the
+    // `.npmrc` byte-for-byte as provisioning wrote it) is regenerated on demand (T14552).
+    if (untrackedOrIgnored && provisioning(rel)) continue;
     // A tracked change is never redundant; an untracked or ignored path is
     // when the main checkout holds the identical tree (a copied receipt).
     if (code === '??') {
@@ -258,8 +423,15 @@ export function unprovenContent(
       return 'uncommitted or untracked changes';
     }
     if (code !== '!!') return 'uncommitted or untracked changes';
-    if (opts.exemptRegenerable === true && isRegenerable(rel)) continue;
+    if (opts.exemptRegenerable === true && isRegenerable(rel, opts.outputPaths)) continue;
+    // The worker's scratch report, nothing else in temp/, once CLEO holds it (T14688).
+    const scratch =
+      opts.exemptRegenerable === true
+        ? workerScratchReport(path, rel, opts.ingestedReports ?? [])
+        : null;
+    if (scratch === 'ingested') continue;
     if (!sameTree(join(path, rel), join(projectRoot, rel), budget)) {
+      if (scratch === 'not-ingested') return `worker report not ingested by CLEO: ${rel}`;
       return `ignored content not in the main checkout: ${rel}`;
     }
   }
@@ -334,19 +506,44 @@ export function unpreservedCommits(path: string, defaultBranch?: string): string
 // Archive
 // ---------------------------------------------------------------------------
 
-/** Paths `git add -f` must capture: ignored content bar `node_modules` and build output. */
-function archivableIgnored(entries: readonly StatusEntry[]): string[] {
+/** Paths `git add -f` must capture: ignored content bar `node_modules`, build output and CLEO's pnpm provisioning. */
+function archivableIgnored(
+  entries: readonly StatusEntry[],
+  provisioning: (rel: string) => boolean,
+  outputPaths: readonly string[],
+): string[] {
   return entries
     .filter((e) => e.code === '!!')
     .map((e) => e.rel)
-    .filter((rel) => !rel.split('/').includes('node_modules') && !isRegenerable(rel));
+    .filter(
+      (rel) =>
+        !rel.split('/').includes('node_modules') &&
+        !isRegenerable(rel, outputPaths) &&
+        !provisioning(rel),
+    );
+}
+
+/**
+ * The untracked entries that are CLEO's pnpm provisioning (files in a real
+ * `.pnpm-store/`, the generated `.npmrc`), which the archive leaves out
+ * (T14554). Only `??` entries count, each named on its own: a tracked file,
+ * modified or not, is never one, so its changes are always archived even when
+ * it sits in the store beside an untracked sibling. Ignored provisioning is
+ * dropped by {@link archivableIgnored}.
+ */
+function untrackedProvisioning(
+  entries: readonly StatusEntry[],
+  provisioning: (rel: string) => boolean,
+): string[] {
+  return entries.filter((e) => e.code === '??' && provisioning(e.rel)).map((e) => e.rel);
 }
 
 /**
  * Archive everything a worktree holds before it is removed (T13924): an
  * archive commit whose parent is HEAD and whose tree is the checkout's
- * tracked, untracked and ignored content (bar `node_modules`, and ignored
- * build output), held by `refs/cleo/archive/<name>/<stamp>`, plus a binary patch from
+ * tracked, untracked and ignored content (bar `node_modules`, ignored
+ * build output, and CLEO's own pnpm provisioning: a real `.pnpm-store/` and
+ * the `.npmrc` provisioning wrote, unchanged; T14554), held by `refs/cleo/archive/<name>/<stamp>`, plus a binary patch from
  * HEAD and a JSON receipt under `<projectRoot>/.cleo/archive/worktrees/`. The
  * worktree's own index and files are not touched (a temporary index is used).
  *
@@ -388,7 +585,22 @@ export function archiveWorktree(
     if (git(worktreePath, ['add', '-A', '--', '.', ...noNodeModules], env) === null) {
       return { error: 'git add -A failed' };
     }
-    const ignored = archivableIgnored(entries);
+    // Drop exactly the untracked provisioning entries from the temporary
+    // index; tracked paths (changed or not) stay as `add -A` staged them.
+    const provisioning = pnpmProvisioningProbe(worktreePath);
+    const generated = untrackedProvisioning(entries, provisioning);
+    const literal = { ...env, GIT_LITERAL_PATHSPECS: '1' };
+    for (let i = 0; i < generated.length; i += 200) {
+      const batch = ['rm', '--cached', '-q', '--', ...generated.slice(i, i + 200)];
+      if (git(worktreePath, batch, literal) === null) {
+        return { error: 'git rm --cached of pnpm provisioning failed' };
+      }
+    }
+    const ignored = archivableIgnored(
+      entries,
+      provisioning,
+      declaredOutputPaths(projectRoot).globs,
+    );
     for (let i = 0; i < ignored.length; i += 200) {
       if (git(worktreePath, ['add', '-f', '--', ...ignored.slice(i, i + 200)], env) === null) {
         return { error: 'git add -f of ignored content failed' };
@@ -501,6 +713,14 @@ function removeCheckout(gitRoot: string, worktreePath: string): boolean {
  * @task T13924
  */
 export function disposeWorktree(opts: DisposeWorktreeOptions): DisposeWorktreeResult {
+  return disposeChecked(opts, true);
+}
+
+/**
+ * {@link disposeWorktree}; `releaseLock` false leaves the task lock to a
+ * caller that releases it with its own token ({@link disposeOwnedWorktree}).
+ */
+function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): DisposeWorktreeResult {
   const { worktreePath } = opts;
   const keep = (keptReason: string, extra: Partial<DisposeWorktreeResult> = {}) => ({
     worktreePath,
@@ -526,6 +746,7 @@ export function disposeWorktree(opts: DisposeWorktreeOptions): DisposeWorktreeRe
     projectRoot,
     evidence: opts.evidence,
     dryRun: opts.dryRun,
+    dependentsScan: opts.dependentsScan,
   });
   if (kept !== null) return keep(describeDisposalBlockers(worktreePath, kept), { kept });
 
@@ -539,11 +760,19 @@ export function disposeWorktree(opts: DisposeWorktreeOptions): DisposeWorktreeRe
     if (inUse !== null) return keep(`in use: ${inUse}`);
   }
 
+  const declared =
+    opts.exemptRegenerable === true ? declaredOutputPaths(projectRoot) : { globs: [], refused: [] };
   const unpreserved =
-    unprovenContent(worktreePath, projectRoot, { exemptRegenerable: opts.exemptRegenerable }) ??
-    unpreservedCommits(worktreePath, opts.defaultBranch);
+    unprovenContent(worktreePath, projectRoot, {
+      exemptRegenerable: opts.exemptRegenerable,
+      outputPaths: declared.globs,
+      ...(opts.ingestedReportDigests ? { ingestedReports: opts.ingestedReportDigests } : {}),
+    }) ?? unpreservedCommits(worktreePath, opts.defaultBranch);
   if (unpreserved !== null && opts.force !== true) {
-    return keep(`not proven preserved: ${unpreserved}`, {
+    // T14627: name any declaration that was refused, so its owner can fix it.
+    const refused = declared.refused.map((r) => `${r.glob} (${r.reason})`).join('; ');
+    const note = refused ? `; refused build.outputPaths: ${refused}` : '';
+    return keep(`not proven preserved: ${unpreserved}${note}`, {
       unpreserved,
       ...(PROBE_FAILURES.has(unpreserved) ? { indeterminate: true } : {}),
     });
@@ -574,11 +803,128 @@ export function disposeWorktree(opts: DisposeWorktreeOptions): DisposeWorktreeRe
     });
   }
   // T12506: a removed worktree's per-task lock guards nothing.
-  if (opts.taskId !== null) releaseWorktreeTaskLock(computeProjectHash(projectRoot), opts.taskId);
+  if (releaseLock && opts.taskId !== null) {
+    releaseWorktreeTaskLock(computeProjectHash(projectRoot), opts.taskId);
+  }
   return {
     worktreePath,
     removed: true,
     ...(unpreserved !== null ? { unpreserved } : {}),
     ...(archive ? { archive } : {}),
   };
+}
+
+/** Options for {@link disposeOwnedWorktree}. */
+export interface DisposeOwnedWorktreeOptions {
+  /** Project hash the task lock is keyed by. */
+  projectHash: string;
+  /** Task whose lock `lockToken` must hold. */
+  taskId: string;
+  /** The task's canonical worktree path; any other path is kept. */
+  worktreePath: string;
+  /** Branch the checkout must be on; a checkout on another branch is kept. */
+  branch: string;
+  /** Token of the caller's own lock acquisition. */
+  lockToken: string;
+  /** Why it is disposed (audit and archive receipt). */
+  reason: string;
+  /** Repository root; read from the worktree when omitted. */
+  gitRoot?: string;
+  /** Main checkout; the repository's main worktree when omitted. */
+  projectRoot?: string;
+  /** Archive unpreserved work, then remove (as {@link disposeWorktree}). */
+  force?: boolean;
+  /** Extra in-use probe, run under the lock right before the removal. */
+  inUse?: () => string | null;
+}
+
+/** Outcome of {@link disposeOwnedWorktree}. */
+export interface DisposeOwnedWorktreeResult {
+  /** `removed`: the directory is gone. `kept`: it is untouched. */
+  outcome: 'removed' | 'kept';
+  /** Why it was kept, or how it went. */
+  reason: string;
+  /** Whether the caller's lock was released (only ever with its token, after a removal). */
+  lockReleased: boolean;
+  /** The engine's result, when the engine ran. */
+  disposal?: DisposeWorktreeResult;
+}
+
+/**
+ * Dispose of a worktree only while the caller still owns its task lock
+ * (T14407). For a caller that created the worktree under the lock and must
+ * now remove it (a failed provision or spawn).
+ *
+ * Under the lock's own mutex (an OS lock on an open descriptor, freed by the OS
+ * if this process dies; T14491), held for the whole check and disposal, it checks that `lockToken` still
+ * holds the lock, that `worktreePath` is the task's canonical path and that
+ * the checkout there is on `branch`, then runs {@link disposeWorktree}'s proof
+ * and removal, then releases the lock with `lockToken`. A concurrent re-spawn
+ * cannot re-enter or reclaim the lock in between, so it never loses a
+ * worktree it owns. Fails closed: any failed or unreadable lookup, token
+ * mismatch or path mismatch keeps the worktree. The branch is not deleted.
+ *
+ * @param opts - Lock identity, exact path and branch, and disposal options.
+ * @returns Whether it was removed or kept, why, and whether the lock was released.
+ * @task T14407
+ */
+export function disposeOwnedWorktree(
+  opts: DisposeOwnedWorktreeOptions,
+): DisposeOwnedWorktreeResult {
+  const kept = (reason: string, disposal?: DisposeWorktreeResult): DisposeOwnedWorktreeResult => ({
+    outcome: 'kept',
+    reason,
+    lockReleased: false,
+    ...(disposal ? { disposal } : {}),
+  });
+  let canonical: string;
+  try {
+    canonical = resolveTaskWorktreePath(opts.projectHash, opts.taskId);
+  } catch (err) {
+    return kept(`the task's worktree path could not be resolved (${String(err)})`);
+  }
+  if (resolve(opts.worktreePath) !== resolve(canonical)) {
+    return kept(`${opts.worktreePath} is not the task's worktree path (${canonical})`);
+  }
+  const hold = withWorktreeTaskLockHeld(
+    opts.projectHash,
+    opts.taskId,
+    opts.lockToken,
+    (_record, releaseLock): DisposeOwnedWorktreeResult => {
+      try {
+        // Only ENOENT proves absence; EACCES and the like keep (T14407).
+        try {
+          lstatSync(opts.worktreePath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+            return kept(`${opts.worktreePath} could not be looked up (${String(err)})`);
+          }
+          return { outcome: 'removed', reason: 'already gone', lockReleased: releaseLock() };
+        }
+        const head = git(opts.worktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+        if (head === null)
+          return kept(`the branch checked out at ${opts.worktreePath} could not be read`);
+        if (head.trim() !== opts.branch) {
+          return kept(`${opts.worktreePath} is on '${head.trim()}', not '${opts.branch}'`);
+        }
+        const disposal = disposeChecked(
+          {
+            worktreePath: opts.worktreePath,
+            ...(opts.gitRoot !== undefined ? { gitRoot: opts.gitRoot } : {}),
+            ...(opts.projectRoot !== undefined ? { projectRoot: opts.projectRoot } : {}),
+            taskId: opts.taskId,
+            reason: opts.reason,
+            ...(opts.force !== undefined ? { force: opts.force } : {}),
+            ...(opts.inUse ? { inUse: opts.inUse } : {}),
+          },
+          false,
+        );
+        if (!disposal.removed) return kept(disposal.keptReason ?? 'not proven preserved', disposal);
+        return { outcome: 'removed', reason: 'removed', lockReleased: releaseLock(), disposal };
+      } catch (err) {
+        return kept(`disposal failed (${err instanceof Error ? err.message : String(err)})`);
+      }
+    },
+  );
+  return hold.held ? hold.value : kept(`worktree kept: ${hold.reason}`);
 }

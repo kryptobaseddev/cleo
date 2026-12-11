@@ -517,6 +517,8 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       // T10509 — AC-coverage gate waiver path
       waiveAc: params.waiveAc,
       waiveReason: params.waiveReason,
+      // T14812 — who approved the AC waiver
+      waiveApprovedBy: params.waiveApprovedBy,
       // T10538 — cancelled-child waiver (PM-Core V2 agent-trust)
       cancelledChildWaiverReason: params.cancelledChildWaiverReason,
       // T11954 (DHQ-071) — depends-edge waiver for stale/over-specified deps

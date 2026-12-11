@@ -15,7 +15,6 @@
  * @adr ADR-062
  */
 
-import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type {
@@ -24,6 +23,7 @@ import type {
   WorktreeIntegrationPlan,
   WorktreeMergeResult,
 } from '@cleocode/contracts';
+import { execGitSync } from '@cleocode/paths';
 import {
   getGitRoot,
   gitSilent,
@@ -33,7 +33,8 @@ import {
   locateTaskWorktree,
   WORKTREE_LIFECYCLE_AUDIT_FILE,
 } from '@cleocode/worktree';
-import { pruneWorktree, resolveAgentWorktreeRoot, shellQuote } from './branch-lock.js';
+import { shellQuoteAlways } from '../lib/shell-quote.js';
+import { pruneWorktree, resolveAgentWorktreeRoot } from './branch-lock.js';
 
 // ---------------------------------------------------------------------------
 // Project-agnostic default-branch resolution (ADR-062 / T1587)
@@ -203,18 +204,14 @@ function fetchUpstreamBranch(
   timeoutMs: number,
 ): boolean {
   try {
-    execFileSync('git', ['fetch', '--quiet', remote, branch], {
+    // A write (it updates `refs/remotes/<remote>/<branch>`): on timeout git
+    // gets SIGTERM first and removes its ref lock (T14676).
+    execGitSync(['fetch', '--quiet', remote, branch], {
       cwd: gitRoot,
       // No pipes: a timed-out git's surviving ssh grandchild must not hold
       // stdout/stderr open and keep this synchronous call waiting.
       stdio: 'ignore',
       timeout: timeoutMs,
-      // Known small window: a SIGKILL landing while git updates the
-      // remote-tracking ref can leave `refs/remotes/<remote>/<branch>.lock`
-      // behind, which makes the next fetch of that ref fail until the stale
-      // lock file is removed. SSH connect/keepalive bounds (above) make a
-      // timeout — and so this kill — rare.
-      killSignal: 'SIGKILL',
       env: nonInteractiveGitEnv(),
     });
     return true;
@@ -341,9 +338,9 @@ export function assessUpstreamIntegration(
 
   // Single-quoted for the shell: macOS roots often contain spaces, and branch
   // / remote names are operator-controlled.
-  const quotedRoot = shellQuote(gitRoot);
-  const quotedTarget = shellQuote(targetBranch);
-  const quotedUpstream = shellQuote(upstreamShort);
+  const quotedRoot = shellQuoteAlways(gitRoot);
+  const quotedTarget = shellQuoteAlways(targetBranch);
+  const quotedUpstream = shellQuoteAlways(upstreamShort);
   // Diverged (ahead AND behind): merge, never `pull --rebase` — a rebase
   // would drop the local ADR-062 `--no-ff` task merge commits and rewrite
   // agent SHAs. Behind only: fast-forward.
@@ -649,6 +646,8 @@ export function completeAgentWorktreeViaMerge(
     skipFetch?: boolean;
     fetchTimeoutMs?: number;
     evidence?: readonly EvidenceAtom[];
+    /** Completion delegates disposal to the terminal-task reaper, which retains branches. */
+    retainWorktree?: boolean;
   } = {},
 ): WorktreeMergeResult {
   // T14053: one decision, shared with `cleo done --plan`.
@@ -692,12 +691,13 @@ export function completeAgentWorktreeViaMerge(
     // worktree unless it holds uncommitted work, which is left for the
     // operator. The checkout itself is never moved (hint-only).
     const dirty = existsSync(worktreePath) && isWorktreeDirty(worktreePath);
-    const pruneResult = dirty
-      ? null
-      : pruneWorktree(taskId, projectRoot, {
-          evidence: opts.evidence,
-          defaultBranch: targetBranch,
-        });
+    const pruneResult =
+      dirty || opts.retainWorktree === true
+        ? null
+        : pruneWorktree(taskId, projectRoot, {
+            evidence: opts.evidence,
+            defaultBranch: targetBranch,
+          });
     let branchDeleted = pruneResult?.branchDeleted ?? false;
     // pruneWorktree only deletes a branch with zero commits ahead of the
     // checkout HEAD, so a stale local default branch, a squash merge, or a
@@ -756,6 +756,14 @@ export function completeAgentWorktreeViaMerge(
       error: result.error,
     };
   }
+  if (opts.retainWorktree === true)
+    return {
+      ...noMerge,
+      merged: true,
+      mergeCommit: result.mergeCommit,
+      commitCount: result.commitCount,
+      rebased: result.rebased,
+    };
   const pruneResult = pruneWorktree(taskId, projectRoot, {
     evidence: opts.evidence,
     defaultBranch: targetBranch,
@@ -824,6 +832,8 @@ export function completeAgentWorktreeIntegration(
     skipFetch?: boolean;
     auditLogPath?: string;
     evidence?: readonly EvidenceAtom[];
+    /** Leave disposal to the terminal-task reaper, retaining the task branch. */
+    retainWorktree?: boolean;
   } = {},
 ): WorktreeIntegrationResult {
   const mergeResult = completeAgentWorktreeViaMerge(taskId, projectRoot, {
@@ -831,6 +841,7 @@ export function completeAgentWorktreeIntegration(
     taskTitle: opts.taskTitle,
     skipFetch: opts.skipFetch,
     evidence: opts.evidence,
+    retainWorktree: opts.retainWorktree,
   });
 
   // Write audit log entry.

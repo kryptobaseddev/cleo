@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.38.0
+version: 3.45.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,13 +16,13 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.38.0
+  version: 3.45.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/docs.ts
     - packages/contracts/src/docs-taxonomy.ts
-  lastReviewed: 2026-11-02
+  lastReviewed: 2026-11-27
   stability: stable
 ---
 
@@ -83,15 +83,26 @@ paths) or stale (T14117) — and with `--apply` repairs them after creating a
 backup automatically. The ledger syncs across devices, so a row is pruned
 only when its mirror is provably gone (absent from HEAD and the default
 branch, or in a removed worktree of this device) and its blob stays
-referenced elsewhere; absolute paths and other devices' paths are only
-reported. Each pruned row is first appended to
+referenced elsewhere, or when a newer row of the same owner publishes the
+same path in sync and the doc's canonical head (conduit head, else registry
+row; unresolvable keeps the row) is already published or never moved (a
+superseded row, T14504). A blob held only by rows pruned in the same run never protects
+them. Absolute paths and other devices' paths are only reported. Each pruned row is first appended to
 `.cleo/audit/docs-publications-prune.jsonl`, and stale mirrors are only
 reported (republish, or ingest the edit with `cleo docs update`). Use it for store
 hygiene checks; it never edits doc content. `--apply` runs every repair class
 at once; on a live shared store, scope it with `--only <class,…>` (T14174), for
 example `cleo docs doctor --apply --only publication-ledger-drift`. The dry run's
 `repairCounts` shows planned repairs per class, and an unknown class is refused
-with the valid list.
+with the valid list. A gone row that is its blob's only reference is archived
+into the doc an in-sync sibling row of its stream publishes; a mirror
+`cleo docs modernize` merged or deleted has no such sibling, so name the doc:
+`cleo docs doctor --only publication-ledger-drift --apply --publication <path> --archive-into <slug>`
+archives the blob and the next run prunes the row (T14651). The named doc may
+belong to another owner than the row (a merge folds a mirror into another doc);
+an alias resolves to its live slug, and a superseded or unknown doc is refused.
+`W_DOCS_MODERNIZE_PUBLICATION_KEPT` prints that command for each kept row, with
+`SLUG` standing in when no doc holds the content.
 
 `cleo docs migrate` (T13360) imports legacy docs + history into the re-keyed
 conduit store inside the migration safety harness (pre-step backup, verified
@@ -229,7 +240,7 @@ Before adding a new doc, ALWAYS ask: is this **a new doc**, **a change to an exi
 - **"`docs fetch --content` says content not retrievable"** - the doc row exists but its bytes are not in the blob store. A doc synced from another device gets its bytes on the next `cleo cloud sync` (T13721): they travel encrypted on the stream, and the sync's `W_SYNC_DOC_BYTES_UNAVAILABLE` / `W_SYNC_DOC_BYTES_REFUSED` warnings say why when they cannot. Otherwise run `cleo docs doctor --repair`.
 - **"Trace an ADR to the decisions it ratifies"** - `cleo docs link-decision <adr-slug> D####` (T13598): the slug must be an existing doc and the decision a stored one, since a link is permanent. `cleo docs fetch <adr-slug>` then lists them as `linkedDecisions`. `cleo docs unlink-decision <adr-slug> D####` cannot be undone: the revoke is a permanent tombstone, and that pair can never be re-linked.
 
-- **"Replace the entire saga-orchestration model with v2" (ADVANCED)** - `cleo docs add T9999 v2.md --type adr --slug adr-080-saga-orchestration-v2` followed by `cleo docs supersede adr-073-above-epic-naming adr-080-saga-orchestration-v2 --reason "v2 canonicalizes the SG- prefix + 4-tier hierarchy"`. Both rows survive in the attachments table; readers see `lifecycle_status=superseded` on v1 and `supersedes=adr-073` on v2.
+- **"Replace the entire saga-orchestration model with v2" (ADVANCED)** - `cleo docs add T9999 v2.md --type adr --slug adr-080-saga-orchestration-v2` followed by `cleo docs update adr-073-above-epic-naming --status superseded --superseded-by adr-080-saga-orchestration-v2` (T14657; the deprecated `cleo docs supersede <old> <new>` wrote the same link). Both rows survive in the attachments table; readers see `lifecycle_status=superseded` and `superseded_by` on v1 and `supersedes=adr-073` on v2. `--status superseded` without `--superseded-by` records no successor, so `cleo docs doctor` can then only name a `SLUG` placeholder for it. Both verbs file the supersession in `cleo docs audit` under the superseded (old) slug, naming the successor in the summary (T14664); a lost audit or versioning line after the link committed surfaces as a `W_DOC_AUDIT_APPEND_FAILED` / `W_DOC_VERSIONING_APPEND_FAILED` warning.
 
 - **"Drafting a new spec for the BRAIN recovery pipeline"** - FIRST run `cleo docs list --type spec` to browse existing specs (canonical discovery). If a matching spec exists, use `cleo docs update`. If no match, proceed with `cleo docs add T#### draft.md --type spec --slug spec-brain-recovery-pipeline`. The `cleo docs query --similar brain-recovery` path is the ADVANCED collision-detection surface - use only when `list` is insufficient.
 
@@ -508,7 +519,7 @@ Saga T10176's two known raw-write workarounds are normalised:
 
 | Original file | SSoT slug | Type | Notes |
 |---|---|---|---|
-| `docs/research/t10179-executor-probe-result.md` | `t10179-executor-probe` | research | in-sync via earlier T9791 import — verified by SHA. |
+| `docs/research/t10179-executor-probe-result.md` (retired from docs/ by T14108; store record only) | `t10179-executor-probe` | research | in-sync via earlier T9791 import — verified by SHA. |
 | `.changeset/t10179-executor-probe.md` (consumed v5.108) | `t10179-changeset-archive` | note | bytes preserved verbatim from git `cc48ca10e`; archived because the pnpm/changesets `"@cleocode/cleo": patch` frontmatter does not satisfy the `changeset` DocKind schema. |
 | `.changeset/t10203-napi-step-exports.md` (consumed v5.108) | `t10203-napi-step-exports` | changeset | in-sync via the `cleo changeset add` dual-write at PR-time. |
 
@@ -687,7 +698,7 @@ intent. Exact (`1.0`) matches fall through to the slug-collision path
 ```bash
 # Near-duplicate slug — warn mode is the project default.
 $ cleo docs add T123 file.md --slug cant-spec --type spec
-INFO Similar to 'cantspec' (score 0.89) — did you mean: cleo docs update cantspec? Pass --allow-similar to bypass.
+INFO Similar to 'cantspec' (score 0.89) — did you mean: `cleo docs update cantspec`? Pass --allow-similar to bypass.
 # (write proceeds because mode=warn)
 
 # Same input under `mode: block` (configured in .cleo/canon.yml) — exits 6.
@@ -697,18 +708,20 @@ $ cleo docs add T123 file.md --slug cant-spec --type spec
   "error": {
     "code": 6,
     "codeName": "E_SLUG_SIMILARITY",
-    "message": "Similar to 'cantspec' (score 0.89) — did you mean: cleo docs update cantspec? Pass --allow-similar to bypass.",
+    "message": "Similar to 'cantspec' (score 0.89) — did you mean: `cleo docs update cantspec`? Pass --allow-similar to bypass.",
     "fix": "Use `cleo docs update cantspec` if updating, or pass --allow-similar to add as a new doc.",
     "alternatives": [
       { "action": "update 'cantspec' instead", "command": "cleo docs update cantspec" },
-      { "action": "bypass the similarity check", "command": "cleo docs add T123 file.md --slug cant-spec --type spec --allow-similar" }
+      { "action": "bypass the similarity check", "command": "cleo docs add T123 file.md --slug cant-spec --type spec --allow-similar --new-because \"<why it is not cantspec>\"" }
     ]
   }
 }
 
 # Intentional add (true near-twin, not an update) — bypass + audit-log.
-$ cleo docs add T123 file.md --slug cant-spec --type spec --allow-similar
-# appends one JSONL line to .cleo/audit/similar-bypass.jsonl
+# --allow-similar alone is refused (E_VALIDATION): it needs --new-because.
+$ cleo docs add T123 file.md --slug cant-spec --type spec --allow-similar \
+    --new-because "CANT grammar spec, not the cantspec runtime notes"
+# the reason is recorded in .cleo/audit/docs-new-because.jsonl
 ```
 
 Project-level overrides live in `.cleo/canon.yml`:
@@ -721,8 +734,8 @@ similarity:
 
 `mode: block` is recommended for CI agents — it surfaces the intent
 mismatch as an exit code rather than a silently-printed warning that
-non-TTY callers ignore. The `--allow-similar` flag is ALWAYS the
-escape hatch and ALWAYS logged.
+non-TTY callers ignore. The escape hatch is `--allow-similar` together
+with `--new-because "<why>"`; the reason is ALWAYS logged.
 
 ### Publish to a git-tracked path (when the doc must live on disk)
 

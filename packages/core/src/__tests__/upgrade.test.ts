@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -18,6 +19,8 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadConfig, setConfigValue } from '../config.js';
+import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import { getCleoHome } from '../paths.js';
 import { acquireLock } from '../store/lock.js';
 import { checkStorageMigration } from '../system/storage-preflight.js';
@@ -449,6 +452,155 @@ describe('runUpgrade structural parity', () => {
     );
   });
 
+  it('repairs legacy sibling defaults only with the explicit migration option and reports the backup', async () => {
+    const path = join(cleoDir, 'config.json');
+    writeFileSync(path, JSON.stringify({ hierarchy: { maxDepth: 3, maxSiblings: 0 } }));
+    const options = { cwd: tmpDir, migrateHierarchyDefaults: true };
+    const preview = await runUpgrade({ ...options, dryRun: true });
+    expect(preview.actions).toContainEqual(
+      expect.objectContaining({
+        action: 'hierarchy_defaults',
+        status: 'preview',
+        details: expect.stringContaining('hierarchy.maxSiblings'),
+      }),
+    );
+    expect(preview.fileChanges).toEqual([]);
+    expect(JSON.parse(readFileSync(path, 'utf8')).hierarchy.maxSiblings).toBe(0);
+    const repaired = await runUpgrade(options);
+    expect(repaired.actions).toContainEqual(
+      expect.objectContaining({
+        action: 'hierarchy_defaults',
+        status: 'applied',
+        details: expect.stringContaining('Previous config backed up'),
+      }),
+    );
+    expect(repaired.fileChanges).toContainEqual(
+      expect.objectContaining({ path, backupPath: expect.any(String) }),
+    );
+    await setConfigValue('hierarchy.enforcementProfile', 'human-cognitive', tmpDir);
+    expect((await loadConfig(tmpDir)).hierarchy).toMatchObject({
+      maxSiblings: 7,
+      maxActiveSiblings: 3,
+    });
+  });
+
+  it('preserves explicit unlimited caps during an ordinary upgrade', async () => {
+    writeFileSync(
+      join(cleoDir, 'config.json'),
+      JSON.stringify({
+        hierarchy: { enforcementProfile: 'human-cognitive', maxSiblings: 0, maxActiveSiblings: 0 },
+      }),
+    );
+    const result = await runUpgrade({ cwd: tmpDir });
+    expect(result.actions.some((action) => action.action === 'hierarchy_defaults')).toBe(false);
+    expect((await loadConfig(tmpDir)).hierarchy).toMatchObject({
+      maxSiblings: 0,
+      maxActiveSiblings: 0,
+    });
+  });
+
+  it('records the lead mailbox for an already-initialized project (T14448)', async () => {
+    // An initialized project: `cleo init` refuses here, so `cleo upgrade`
+    // records the mailbox instead. The fake runner stands in for agentmbx.
+    writeFileSync(
+      join(cleoDir, 'config.json'),
+      JSON.stringify({ orchestrate: { leadWorker: { v1: true } } }),
+    );
+    let probes = 0;
+    const runner: MbxRunner = async (args) => {
+      if (args[0] === '--version') {
+        probes += 1;
+        return { missing: false, exitCode: 0, stdout: '0.5.58', stderr: '' };
+      }
+      return { missing: false, exitCode: 2, stdout: '', stderr: 'unknown command\n' };
+    };
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false, agentMbxRunner: runner });
+    expect(result.success).toBe(true);
+    const action = result.actions.find((a) => a.action === 'lead_mailbox');
+    expect(action?.status).toBe('applied');
+    expect(action?.details).toMatch(/Recorded lead mailbox: .+-lead$/);
+    const config = JSON.parse(readFileSync(join(cleoDir, 'config.json'), 'utf-8'));
+    expect(config.orchestrate.leadMailbox.name).toMatch(/-lead$/);
+    expect(typeof config.orchestrate.leadMailbox.projectId).toBe('string');
+
+    // Idempotent: the existing record is kept and agentmbx is not probed again.
+    const probesAfterFirst = probes;
+    const again = await runUpgrade({ cwd: tmpDir, dryRun: false, agentMbxRunner: runner });
+    expect(again.actions.some((a) => a.action === 'lead_mailbox')).toBe(false);
+    expect(probes).toBe(probesAfterFirst);
+  });
+
+  it('with orchestrate.leadWorker.v1 off, upgrade records no lead mailbox and never probes agentmbx', async () => {
+    writeFileSync(
+      join(cleoDir, 'config.json'),
+      JSON.stringify({ orchestrate: { leadWorker: { v1: false } } }),
+    );
+    let probes = 0;
+    const runner: MbxRunner = async (args) => {
+      if (args[0] === '--version') {
+        probes += 1;
+        return { missing: false, exitCode: 0, stdout: '0.5.58', stderr: '' };
+      }
+      return { missing: false, exitCode: 2, stdout: '', stderr: 'unknown command\n' };
+    };
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false, agentMbxRunner: runner });
+    expect(result.success).toBe(true);
+    expect(result.actions.some((a) => a.action === 'lead_mailbox')).toBe(false);
+    expect(probes).toBe(0);
+  });
+
+  it('without agentmbx, upgrade surfaces the skipped warning naming `cleo upgrade` (T14448)', async () => {
+    writeFileSync(
+      join(cleoDir, 'config.json'),
+      JSON.stringify({ orchestrate: { leadWorker: { v1: true } } }),
+    );
+    const absent: MbxRunner = async () => ({
+      missing: true,
+      exitCode: null,
+      stdout: '',
+      stderr: '',
+    });
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false, agentMbxRunner: absent });
+    const action = result.actions.find((a) => a.action === 'lead_mailbox');
+    expect(action?.status).toBe('skipped');
+    expect(action?.details).toContain('`cleo upgrade`');
+    expect(
+      JSON.parse(readFileSync(join(cleoDir, 'config.json'), 'utf-8')).orchestrate.leadMailbox,
+    ).toBeUndefined();
+  });
+
+  it('a lead-mailbox failure surfaces as an error action, not a swallowed success (T14448)', async () => {
+    writeFileSync(
+      join(cleoDir, 'config.json'),
+      JSON.stringify({ orchestrate: { leadWorker: { v1: true } } }),
+    );
+    const throwing: MbxRunner = async () => {
+      throw new Error('mbx exploded');
+    };
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false, agentMbxRunner: throwing });
+    const action = result.actions.find((a) => a.action === 'lead_mailbox');
+    expect(action?.status).toBe('error');
+    expect(action?.details).toContain('mbx exploded');
+  });
+
+  it('an unreadable config file surfaces as a lead-mailbox error action too (T14448)', async () => {
+    writeFileSync(join(cleoDir, 'config.json'), '{not json');
+    const runner: MbxRunner = async (args) => {
+      if (args[0] === '--version')
+        return { missing: false, exitCode: 0, stdout: '0.5.58', stderr: '' };
+      return { missing: false, exitCode: 2, stdout: '', stderr: 'unknown command\n' };
+    };
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false, agentMbxRunner: runner });
+    const action = result.actions.find((a) => a.action === 'lead_mailbox');
+    expect(action?.status).toBe('error');
+    expect(action?.details).toContain('Lead mailbox:');
+  });
+
   it('installs the heavy-command hook as its own step and reports a blocked provider (T13124)', async () => {
     mkdirSync(join(tmpDir, '.claude'));
     writeFileSync(join(tmpDir, '.codex'), '');
@@ -694,5 +846,94 @@ describe('runUpgrade gives legacy docs their identity (T14288)', () => {
     // A second upgrade has nothing to migrate: no action, no snapshot.
     const again = await runUpgrade({ cwd: tmpDir, dryRun: false });
     expect(again.actions.some((a) => a.action === 'docs_migrate')).toBe(false);
+  });
+});
+
+// T14655: `cleo upgrade` passes the CANT parser, so a seed that no longer
+// parses is refreshed when provably unedited and reported when edited.
+describe('runUpgrade refreshes unparseable unedited agent seeds (T14655)', () => {
+  const AGENT = 'project-code-worker';
+  const OLD_SEED = `---
+kind: agent
+version: 1
+---
+
+agent ${AGENT}:
+  role: worker
+  parent: cleo-prime
+  description: "Seed in the retired syntax."
+  prompt: "Old prompt."
+  skills: ["ct-cleo"]
+# legacy-syntax
+`;
+  /** Stand-in for the CLI's real parser: only the fixture's old syntax fails. */
+  const cantParses = async (path: string): Promise<boolean> =>
+    !readFileSync(path, 'utf8').includes('# legacy-syntax');
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-upgrade-t14655-')));
+    mkdirSync(join(tmpDir, '.cleo'), { recursive: true });
+    mkdirSync(join(tmpDir, '.git'), { recursive: true });
+  });
+
+  afterEach(async () => {
+    const { closeAllDatabases } = await import('../store/sqlite.js');
+    await closeAllDatabases();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  /** Install the old seed as `cleo init` would, recording its seed digest. */
+  async function installOldSeed(): Promise<string> {
+    const { installAgentFromCant } = await import('../store/agent-install.js');
+    const store = await import('../store/agent-registry-store.js');
+    store._resetGlobalAgentRegistryDb_TESTING_ONLY();
+    await store.ensureGlobalAgentRegistryDb();
+    const db = store.getGlobalAgentRegistryNativeDb();
+    if (!db) throw new Error('no agent registry handle');
+    const src = join(tmpDir, 'old', `${AGENT}.cant`);
+    mkdirSync(dirname(src), { recursive: true });
+    writeFileSync(src, OLD_SEED);
+    return installAgentFromCant(db, {
+      cantSource: src,
+      targetTier: 'project',
+      installedFrom: 'seed',
+      projectRoot: tmpDir,
+      force: true,
+      packagedSeed: true,
+    }).cantPath;
+  }
+
+  it('refreshes an unedited seed from its packaged template and keeps a backup', async () => {
+    const { resolveAgentTemplates } = await import('../agents/resolveAgentTemplates.js');
+    const template = join(resolveAgentTemplates() ?? '', `${AGENT}.cant`);
+    const cantPath = await installOldSeed();
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false, cantParses });
+    const sync = result.actions.find((a) => a.action === 'agent_registry_sync');
+    expect(sync?.details, JSON.stringify(sync)).toMatch(/repaired: [^;]*D-007/);
+    expect(readFileSync(cantPath, 'utf8')).toBe(readFileSync(template, 'utf8'));
+    const backups = readdirSync(dirname(cantPath)).filter((f) =>
+      f.startsWith(`${AGENT}.cant.bak-`),
+    );
+    expect(backups).toHaveLength(1);
+    expect(readFileSync(join(dirname(cantPath), backups[0] ?? ''), 'utf8')).toBe(OLD_SEED);
+    expect(result.actions.some((a) => a.action === 'agent_cant_parse')).toBe(false);
+  });
+
+  it('reports an edited unparseable seed with the fix command and never overwrites it', async () => {
+    const { resolveAgentTemplates } = await import('../agents/resolveAgentTemplates.js');
+    const template = join(resolveAgentTemplates() ?? '', `${AGENT}.cant`);
+    const cantPath = await installOldSeed();
+    const edited = `${OLD_SEED}# user edit\n`;
+    writeFileSync(cantPath, edited);
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false, cantParses });
+    const report = result.actions.find(
+      (a) => a.action === 'agent_cant_parse' && a.details.includes(`project:${AGENT}`),
+    );
+    expect(report, JSON.stringify(result.actions)).toBeDefined();
+    expect(report?.fix).toBe(`cleo agent install ${template} --force`);
+    expect(readFileSync(cantPath, 'utf8')).toBe(edited);
   });
 });

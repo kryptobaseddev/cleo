@@ -59,8 +59,8 @@
  * @task T11360 · T11362 (§7 idempotency key)
  * @epic T11245
  * @saga T11242
- * @see docs/migration/sqlite-schema-canonical.md §3 · §4 · §5 · §6a · §7 · §8.2
- * @see docs/migration/sqlite-schema-columns.json (per-column affinity SSoT)
+ * @see docs store `sqlite-schema-canonical` §3 · §4 · §5 · §6a · §7 · §8.2
+ * @see docs store `sqlite-schema-columns-data` (per-column affinity SSoT)
  */
 
 import {
@@ -201,8 +201,6 @@ export const tasksTasks = sqliteTable(
     claimedAt: text('claimed_at'),
     /** ISO-8601 UTC instant the claim lease lapses unless renewed (T12502). */
     leaseExpiresAt: text('lease_expires_at'),
-    /** JSON IVTR orchestration state (TEXT per JSON audit). */
-    ivtrState: text('ivtr_state'),
     /**
      * Caller-supplied stable idempotency key (§7 Pattern A); NULL for legacy /
      * non-agent task creates. Sentient propose / stage-drift re-ticks set it so

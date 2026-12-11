@@ -18,8 +18,25 @@
  * @module store/restore-marker
  */
 
-import { closeSync, existsSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { hostname } from 'node:os';
+import { dirname } from 'node:path';
+import type {
+  StoreRestoreIntent,
+  StoreRestoreIntentMarker,
+} from '@cleocode/contracts/db-recovery.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { resolveStableDeviceIdPath } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
@@ -194,6 +211,7 @@ function markerRefusal(dbPath: string, marker: RestoreMarker | 'unreadable' | nu
       ExitCode.LOCK_TIMEOUT,
       `E_STORE_GENESIS: ${dbPath} is being snapshotted for a sync genesis checkpoint (${who}); its writes are paused until the snapshot finishes`,
       {
+        codeName: 'E_STORE_GENESIS',
         fix: `run the command again once the genesis cut finishes. If none is running, remove ${dbPath}${RESTORE_MARKER_SUFFIX}`,
       },
     );
@@ -203,6 +221,9 @@ function markerRefusal(dbPath: string, marker: RestoreMarker | 'unreadable' | nu
     ExitCode.LOCK_TIMEOUT,
     `E_STORE_RESTORING: ${dbPath} is being replaced by a restore (${who}); opening it now could corrupt the restored store`,
     {
+      // T14490: the refusal keeps its own name; LOCK_TIMEOUT alone would
+      // surface every caller's envelope as the generic lock timeout.
+      codeName: 'E_STORE_RESTORING',
       fix: `wait for the restore to finish and run the command again. If no restore is running, remove ${dbPath}${RESTORE_MARKER_SUFFIX}`,
     },
   );
@@ -327,4 +348,130 @@ export function holdRestoreMarker(dbPath: string, kind: RestoreMarker['kind']): 
  */
 export function writeRestoreMarker(dbPath: string, kind: RestoreMarker['kind']): () => void {
   return holdRestoreMarker(dbPath, kind).release;
+}
+
+/** A corruption error always names the single supported recovery command. */
+export function storeCorruptError(target: string, cause: Error): CleoError {
+  // @sync-invariant none:local-only refused local file recovery; no replicated row was written
+  return new CleoError(ExitCode.FILE_ERROR, `E_DB_CORRUPT: ${target}: ${cause.message}`, {
+    codeName: 'E_DB_CORRUPT',
+    fix: 'cleo doctor repair-store',
+    cause,
+  });
+}
+
+/** Recognize native corruption and corruption wrapped by a domain opener. */
+export function isStoreCorruption(error: Error): boolean {
+  return (
+    /SQLITE_CORRUPT|malformed|database disk image|not a database/i.test(error.message) ||
+    ('errcode' in error && typeof error.errcode === 'number' && (error.errcode & 255) === 11) ||
+    (error.cause instanceof Error && isStoreCorruption(error.cause))
+  );
+}
+
+/** Read a validated rollback marker; malformed metadata grants no recovery authority. */
+export function readStoreRestoreIntentMarker(target: string): StoreRestoreIntentMarker | undefined {
+  const file = `${target}.restore.intent.json`;
+  if (!existsSync(file)) return;
+  try {
+    const marker = JSON.parse(readFileSync(file, 'utf8')) as StoreRestoreIntentMarker;
+    const hash = (value: string | undefined): boolean =>
+      value === undefined || (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value));
+    const intent = (value: StoreRestoreIntent | null): boolean =>
+      value === null ||
+      (!!value &&
+        typeof value.snapshot === 'string' &&
+        value.snapshot.length > 0 &&
+        typeof value.snapshotSha256 === 'string' &&
+        /^[a-f0-9]{64}$/.test(value.snapshotSha256) &&
+        typeof value.restoredAt === 'string' &&
+        Number.isFinite(Date.parse(value.restoredAt)) &&
+        Array.isArray(value.ignoredSnapshots) &&
+        value.ignoredSnapshots.every(
+          (s) =>
+            s &&
+            typeof s.name === 'string' &&
+            typeof s.sha256 === 'string' &&
+            /^[a-f0-9]{64}$/.test(s.sha256) &&
+            Number.isSafeInteger(s.bytes) &&
+            s.bytes >= 0,
+        ));
+    if (
+      !marker ||
+      marker.version !== 1 ||
+      marker.target !== target ||
+      (marker.state !== 'prepared' && marker.state !== 'committed') ||
+      typeof marker.mainSha256 !== 'string' ||
+      !hash(marker.mainSha256) ||
+      !hash(marker.walSha256) ||
+      !hash(marker.previousMainSha256) ||
+      !hash(marker.previousWalSha256) ||
+      !intent(marker.intent) ||
+      !intent(marker.previous)
+    )
+      return;
+    return marker;
+  } catch {
+    return;
+  }
+}
+
+/**
+ * Atomically persist intent under the caller's existing first-open lock and restore marker,
+ * outside the transient `.restore-*` staging namespace.
+ */
+export function writeStoreRestoreIntentMarker(marker: StoreRestoreIntentMarker): void {
+  const file = `${marker.target}.restore.intent.json`;
+  const temporary = `${marker.target}.restore.intent.${process.pid}.${Date.now()}.json`;
+  const fd = openSync(temporary, 'wx', 0o600);
+  try {
+    writeFileSync(fd, `${JSON.stringify(marker, null, 2)}\n`);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    renameSync(temporary, file);
+    if (process.platform !== 'win32') {
+      const directory = openSync(dirname(file), 'r');
+      try {
+        fsyncSync(directory);
+      } finally {
+        closeSync(directory);
+      }
+    }
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+/** Hash a file without holding the entire store in memory. */
+export function repairFileHash(file: string): string {
+  const hash = createHash('sha256');
+  const fd = openSync(file, 'r');
+  const buffer = Buffer.alloc(1024 * 1024);
+  try {
+    for (;;) {
+      const n = readSync(fd, buffer, 0, buffer.length, null);
+      if (n === 0) break;
+      hash.update(buffer.subarray(0, n));
+    }
+    return hash.digest('hex');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Resolve committed intent or prove which image a prepared marker belongs to. */
+export function inspectStoreRestoreIntent(target: string): StoreRestoreIntent | undefined {
+  const marker = readStoreRestoreIntentMarker(target);
+  if (!marker) return;
+  if (marker.state === 'committed') return marker.intent ?? undefined;
+  const matches = (main: string | undefined, wal: string | undefined): boolean =>
+    (wal !== undefined && existsSync(`${target}-wal`) && repairFileHash(`${target}-wal`) === wal) ||
+    (main !== undefined && existsSync(target) && repairFileHash(target) === main);
+  if (matches(marker.mainSha256, marker.walSha256)) return marker.intent ?? undefined;
+  if (matches(marker.previousMainSha256, marker.previousWalSha256))
+    return marker.previous ?? undefined;
+  return;
 }

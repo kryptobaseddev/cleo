@@ -6,11 +6,20 @@
 
 import type { Task } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { orchestrateAnalyze, orchestrateReport } from '../../orchestrate/query-ops.js';
+import { sagaTraversal } from '../../sagas/rollup.js';
+import { analyzeDependencies as analyzeStartupDependencies } from '../../skills/orchestrator/startup.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
+import * as taskAccessors from '../../store/data-accessor.js';
 import { getDb, getNativeDb } from '../../store/sqlite.js';
 import * as schema from '../../store/tasks-schema.js';
 import { archiveTasks } from '../../tasks/archive.js';
+import {
+  getTaskPipelineStageSource,
+  resolveDefaultPipelineStage,
+} from '../../tasks/pipeline-stage.js';
+import { coreTaskDepsOverview } from '../../tasks/task-data.js';
 import { buildBrainState } from '../bootstrap.js';
 import {
   analyzeEpic,
@@ -19,6 +28,7 @@ import {
   getOrchestratorContext,
   getReadyTasks,
   prepareSpawn,
+  resolveSpawnProtocol,
   resolveTokens,
   startOrchestration,
 } from '../index.js';
@@ -189,6 +199,35 @@ describe('cross-epic readiness uses persisted global prerequisites', () => {
       taskId: 'T121',
       ready: true,
     });
+    expect(await analyzeStartupDependencies('T100', env.tempDir)).toMatchObject({
+      totalTasks: 1,
+      readyToSpawn: [expect.objectContaining({ id: 'T121' })],
+      blockedTasks: [],
+    });
+    expect(await orchestrateAnalyze('T100', env.tempDir)).toMatchObject({
+      success: true,
+      data: { totalTasks: 1, missingDependencies: [] },
+    });
+    expect(await orchestrateReport('T100', env.tempDir)).toMatchObject({
+      success: true,
+      data: {
+        totalTasks: 1,
+        groups: expect.arrayContaining([
+          {
+            group: 'ready',
+            count: 1,
+            label: expect.any(String),
+            tasks: [expect.objectContaining({ id: 'T121' })],
+          },
+          { group: 'invalid', count: 0, label: expect.any(String), tasks: [] },
+        ]),
+      },
+    });
+    const overview = await coreTaskDepsOverview(env.tempDir);
+    expect(overview.totalTasks).toBe(status === 'archived' ? 3 : 4);
+    expect(overview.readyTasks.map((task) => task.id)).toContain('T121');
+    expect(overview.blockedTasks).toEqual([]);
+    expect(overview.validation).toMatchObject({ valid: true, errorCount: 0 });
   });
 
   it.each(['pending', 'cancelled'] as const)('keeps external %s work blocked', async (status) => {
@@ -203,6 +242,33 @@ describe('cross-epic readiness uses persisted global prerequisites', () => {
       completedTasks: [],
     });
     expect(await getNextTask('T100', env.tempDir, accessor)).toBeNull();
+    expect(await analyzeStartupDependencies('T100', env.tempDir)).toMatchObject({
+      totalTasks: 1,
+      readyToSpawn: [],
+      blockedTasks: [expect.objectContaining({ id: 'T121', depends: ['T111'] })],
+    });
+    expect(await orchestrateAnalyze('T100', env.tempDir)).toMatchObject({
+      success: true,
+      data: { missingDependencies: [] },
+    });
+    expect(await orchestrateReport('T100', env.tempDir)).toMatchObject({
+      success: true,
+      data: {
+        groups: expect.arrayContaining([
+          { group: 'ready', count: 0, label: expect.any(String), tasks: [] },
+          {
+            group: 'blockedBy',
+            count: 1,
+            label: expect.any(String),
+            tasks: [expect.objectContaining({ id: 'T121', reason: 'T111' })],
+          },
+          { group: 'invalid', count: 0, label: expect.any(String), tasks: [] },
+        ]),
+      },
+    });
+    const overview = await coreTaskDepsOverview(env.tempDir);
+    expect(overview.readyTasks.map((task) => task.id)).not.toContain('T121');
+    expect(overview.blockedTasks).toMatchObject([{ id: 'T121', unblockedBy: ['T111'] }]);
   });
 
   it('retains a persisted missing edge as a blocker with FK enforcement restored', async () => {
@@ -229,6 +295,10 @@ describe('cross-epic readiness uses persisted global prerequisites', () => {
       blockedTasks: ['T121'],
     });
     expect(await getNextTask('T100', env.tempDir, accessor)).toBeNull();
+    expect(await analyzeStartupDependencies('T100', env.tempDir)).toMatchObject({
+      readyToSpawn: [],
+      blockedTasks: [expect.objectContaining({ id: 'T121', depends: ['T999'] })],
+    });
     expect(
       (await buildBrainState(env.tempDir, { speed: 'full' }, accessor)).blockers,
     ).toContainEqual({
@@ -241,6 +311,111 @@ describe('cross-epic readiness uses persisted global prerequisites', () => {
       title: 'Task T121',
       remainingBlocker: { id: 'T999', title: 'T999' },
     });
+    expect(await orchestrateReport('T100', env.tempDir)).toMatchObject({
+      success: true,
+      data: {
+        groups: expect.arrayContaining([
+          {
+            group: 'invalid',
+            count: 1,
+            label: expect.any(String),
+            tasks: [expect.objectContaining({ id: 'T121', reason: 'missing-dep' })],
+          },
+        ]),
+      },
+    });
+    expect(await coreTaskDepsOverview(env.tempDir)).toMatchObject({
+      readyTasks: expect.not.arrayContaining([expect.objectContaining({ id: 'T121' })]),
+      blockedTasks: [{ id: 'T121', title: 'Task T121', status: 'pending', unblockedBy: ['T999'] }],
+      validation: { valid: false, errorCount: 1 },
+    });
+  });
+
+  it('public reports propagate required missing-dependency read failures', async () => {
+    await seedExternal('done');
+    const db = await getDb(env.tempDir);
+    const native = getNativeDb(env.tempDir);
+    if (!native) throw new Error('Expected canonical native fixture handle');
+    native.exec('PRAGMA foreign_keys = OFF');
+    try {
+      await db.update(schema.taskDependencies).set({ dependsOn: 'T999' }).run();
+    } finally {
+      native.exec('PRAGMA foreign_keys = ON');
+    }
+    expect(native.prepare('PRAGMA foreign_key_check').all()).toHaveLength(1);
+    expect(await accessor.loadSingleTask('T121')).toMatchObject({ depends: ['T999'] });
+    const read = vi
+      .spyOn(accessor, 'loadTasks')
+      .mockRejectedValue(new Error('fixture dependency read failed'));
+    const access = vi.spyOn(taskAccessors, 'getTaskAccessor').mockResolvedValue(accessor);
+    try {
+      expect(await orchestrateReport('T100', env.tempDir)).toMatchObject({
+        success: false,
+        error: { message: 'fixture dependency read failed' },
+      });
+      expect(await orchestrateAnalyze('T100', env.tempDir)).toMatchObject({
+        success: false,
+        error: { message: 'fixture dependency read failed' },
+      });
+      await expect(coreTaskDepsOverview(env.tempDir)).rejects.toThrow(
+        'fixture dependency read failed',
+      );
+    } finally {
+      read.mockRestore();
+      access.mockRestore();
+    }
+  });
+
+  it('saga traversal propagates a required archived-dependency read failure', async () => {
+    await writeTodo([
+      { id: 'T090', type: 'saga' },
+      { id: 'T100', type: 'epic', parentId: 'T090' },
+      { id: 'T110', type: 'epic', parentId: 'T090' },
+      { id: 'T111', parentId: 'T110', status: 'done' },
+      { id: 'T121', parentId: 'T100', depends: ['T111'] },
+    ]);
+    await archiveTasks({ taskIds: ['T111'] }, env.tempDir, accessor);
+    const read = vi
+      .spyOn(accessor, 'loadTasks')
+      .mockRejectedValue(new Error('fixture dependency read failed'));
+    const access = vi.spyOn(taskAccessors, 'getTaskAccessor').mockResolvedValue(accessor);
+    try {
+      expect(await sagaTraversal(env.tempDir, 'T090')).toMatchObject({
+        success: false,
+        error: { message: 'fixture dependency read failed' },
+      });
+      await expect(analyzeStartupDependencies('T100', env.tempDir)).rejects.toThrow(
+        'fixture dependency read failed',
+      );
+    } finally {
+      read.mockRestore();
+      access.mockRestore();
+    }
+  });
+
+  it('public reports keep blocked and proposed children out of the ready frontier', async () => {
+    await writeTodo([
+      { id: 'T100', type: 'epic' },
+      { id: 'T121', parentId: 'T100', status: 'blocked', blockedBy: 'waiting for a key' },
+      { id: 'T122', parentId: 'T100', status: 'proposed' },
+    ]);
+    expect(await orchestrateReport('T100', env.tempDir)).toMatchObject({
+      success: true,
+      data: {
+        groups: expect.arrayContaining([
+          { group: 'ready', count: 0, label: expect.any(String), tasks: [] },
+          {
+            group: 'blocked',
+            count: 1,
+            label: expect.any(String),
+            tasks: [expect.objectContaining({ id: 'T121', reason: 'waiting for a key' })],
+          },
+        ]),
+      },
+    });
+    const readyIds = (await coreTaskDepsOverview(env.tempDir)).readyTasks.map((task) => task.id);
+    expect(readyIds).not.toContain('T121');
+    expect(readyIds).not.toContain('T122');
   });
 
   it('propagates required dependency-read failures instead of empty or healthy readiness', async () => {
@@ -302,6 +477,196 @@ describe('prepareSpawn', () => {
 });
 
 describe('autoDispatch — orchestration module', () => {
+  const assignment: Task = {
+    id: 'T14457',
+    title: 'Implement spawn after research and investigation',
+    status: 'pending',
+    priority: 'medium',
+    createdAt: '2026-11-10T00:00:00Z',
+    pipelineStage: 'implementation',
+  };
+
+  it('does not turn a work child of a planning parent into a research assignment', () => {
+    const inherited = resolveDefaultPipelineStage({
+      taskType: 'task',
+      parentTask: { type: 'epic', pipelineStage: 'research' },
+    });
+    const child: Task = {
+      ...assignment,
+      type: 'task',
+      kind: 'work',
+      title: 'Implement DispatchEngine poll loop',
+      pipelineStage: inherited,
+    };
+    expect(autoDispatch(child)).toBe('implementation');
+  });
+
+  it('does not turn a bug with an unproven research stage into research', () => {
+    expect(
+      resolveSpawnProtocol({ ...assignment, kind: 'bug', pipelineStage: 'research' }),
+    ).toMatchObject({
+      protocol: 'implementation',
+      source: 'kind',
+    });
+  });
+
+  it('distinguishes an inherited stage from an explicit task assignment through committed audit evidence', async () => {
+    const { addTask } = await import('../../tasks/add.js');
+    const { updateTask } = await import('../../tasks/update.js');
+    const parent = await addTask(
+      {
+        title: 'Planning parent for spawn authority',
+        type: 'epic',
+        pipelineStage: 'research',
+        skipContainmentInvariant: true,
+      },
+      env.tempDir,
+      accessor,
+    );
+    const child = await addTask(
+      {
+        title: 'Implement DispatchEngine poll loop',
+        parentId: parent.task.id,
+        kind: 'work',
+        skipContainmentInvariant: true,
+      },
+      env.tempDir,
+      accessor,
+    );
+    const inherited = await getTaskPipelineStageSource(child.task, accessor);
+    expect(inherited).toBe('inherited');
+    expect(resolveSpawnProtocol(child.task, undefined, inherited)).toMatchObject({
+      protocol: 'implementation',
+      pipelineStageSource: 'inherited',
+    });
+    await updateTask({ taskId: child.task.id, pipelineStage: 'research' }, env.tempDir, accessor);
+    const explicit = await accessor.loadSingleTask(child.task.id);
+    if (!explicit) throw new Error('Explicitly staged child disappeared');
+    const source = await getTaskPipelineStageSource(explicit, accessor);
+    expect(source).toBe('explicit');
+    expect(resolveSpawnProtocol(explicit, undefined, source)).toMatchObject({
+      protocol: 'research',
+      source: 'pipelineStage',
+      pipelineStageSource: 'explicit',
+    });
+    expect(resolveSpawnProtocol(explicit, 'implementation', source).source).toBe('explicit');
+  });
+
+  it('an explicitly staged research bug retains its task-level authority', async () => {
+    const { addTask } = await import('../../tasks/add.js');
+    const result = await addTask(
+      {
+        title: 'Investigate a bug before implementing its fix',
+        kind: 'bug',
+        pipelineStage: 'research',
+        skipContainmentInvariant: true,
+      },
+      env.tempDir,
+      accessor,
+    );
+    const source = await getTaskPipelineStageSource(result.task, accessor);
+    expect(resolveSpawnProtocol(result.task, undefined, source)).toMatchObject({
+      protocol: 'research',
+      source: 'pipelineStage',
+      pipelineStageSource: 'explicit',
+    });
+  });
+
+  it('a same-timestamp explicit assignment follows inherited creation', async () => {
+    const task: Task = { ...assignment, kind: 'bug', pipelineStage: 'research' };
+    await seedTasks(accessor, [task]);
+    for (const [id, action, source] of [
+      ['created-stage', 'task_created', 'inherited'],
+      ['updated-stage', 'task_updated', 'explicit'],
+    ] as const) {
+      await accessor.appendLog({
+        id,
+        timestamp: '2026-11-10T00:00:00Z',
+        action,
+        taskId: task.id,
+        actor: 'test',
+        details: { pipelineStage: { value: 'research', source } },
+      });
+    }
+    const rows = await accessor.queryAuditLog({ taskIds: [task.id] });
+    vi.spyOn(accessor, 'queryAuditLog').mockResolvedValue(
+      rows.sort((a, b) => a.action.localeCompare(b.action)),
+    );
+    const source = await getTaskPipelineStageSource(task, accessor);
+    expect(source).toBe('explicit');
+    expect(resolveSpawnProtocol(task, undefined, source).protocol).toBe('research');
+  });
+
+  it.each([
+    { value: 'research', source: 'classifier' },
+    { value: 'implementation', source: 'explicit' },
+  ])('does not infer research authority from invalid or mismatched audit evidence (%j)', async (pipelineStage) => {
+    const task: Task = { ...assignment, kind: 'bug', pipelineStage: 'research' };
+    await seedTasks(accessor, [task]);
+    await accessor.appendLog({
+      id: 'unproven-stage',
+      timestamp: new Date().toISOString(),
+      action: 'task_updated',
+      taskId: task.id,
+      actor: 'test',
+      details: { pipelineStage },
+    });
+    const source = await getTaskPipelineStageSource(task, accessor);
+    expect(source).toBe('unknown');
+    expect(resolveSpawnProtocol(task, undefined, source).protocol).toBe('implementation');
+  });
+
+  it('selects authoritative stage before research keywords and reports the fallback disagreement', () => {
+    expect(autoDispatch(assignment)).toBe('implementation');
+    expect(resolveSpawnProtocol(assignment)).toEqual({
+      protocol: 'implementation',
+      source: 'pipelineStage',
+      pipelineStageSource: 'unknown',
+      conflicts: ['keyword: research (selected pipelineStage: implementation)'],
+    });
+  });
+
+  it('uses declared work intent before keyword fallback when no stage is present', () => {
+    expect(resolveSpawnProtocol({ ...assignment, pipelineStage: null, kind: 'release' })).toEqual({
+      protocol: 'release',
+      source: 'kind',
+      conflicts: ['keyword: research (selected kind: release)'],
+    });
+  });
+
+  it('keeps a conflicting research intent visible until explicitly overridden', () => {
+    const research: Task = { ...assignment, kind: 'research' };
+    expect(resolveSpawnProtocol(research, undefined, 'explicit')).toMatchObject({
+      protocol: 'implementation',
+      source: 'pipelineStage',
+      conflicts: expect.arrayContaining([
+        'kind: research (selected pipelineStage: implementation)',
+      ]),
+    });
+    expect(resolveSpawnProtocol(research, 'research', 'explicit')).toEqual({
+      protocol: 'research',
+      source: 'explicit',
+      pipelineStageSource: 'explicit',
+      conflicts: ['pipelineStage: implementation (selected explicit: research)'],
+    });
+  });
+
+  it('honors an intentional research/design assignment despite its stored implementation stage', () => {
+    const research: Task = {
+      ...assignment,
+      id: 'T14452',
+      title: 'Research and design CLEO-Orca integration',
+      description: 'Research/design only; do not implement.',
+    };
+    expect(resolveSpawnProtocol(research, 'research')).toEqual({
+      protocol: 'research',
+      source: 'explicit',
+      pipelineStageSource: 'unknown',
+      conflicts: ['pipelineStage: implementation (selected explicit: research)'],
+    });
+    expect(resolveSpawnProtocol(research).source).toBe('pipelineStage');
+  });
+
   it('dispatches by label', () => {
     const task: Task = {
       id: 'T001',

@@ -46,6 +46,8 @@ describe('failed mutation audit row in the built CLI (T13164)', () => {
       HOME: join(root, 'home'),
       USERPROFILE: join(root, 'home'),
       CLEO_HOME: join(root, 'cleo'),
+      // Never install the machine's steward unit from a test (T14750).
+      CLEO_STEWARD_UNIT_DISABLE: '1',
       XDG_STATE_HOME: join(root, 'state'),
       XDG_DATA_HOME: join(root, 'home', '.local', 'share'),
       XDG_CONFIG_HOME: join(root, 'home', '.config'),

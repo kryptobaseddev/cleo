@@ -24,7 +24,7 @@
  * @task T969 — `@cleocode/brain` package extraction
  * @see packages/brain/src/types.ts (re-exports from here for backwards compat)
  * @see packages/contracts/src/operations/brain.ts (wire-format / ops contracts)
- * @see docs/research/brain-synaptic-visualization.md §5.2
+ * @see docs store `brain-synaptic-visualization` §5.2
  */
 
 // ---------------------------------------------------------------------------
@@ -183,6 +183,33 @@ export interface BrainGraph {
   };
   /** `true` when the response was capped by the node limit. */
   truncated: boolean;
+  /**
+   * Read errors per substrate, present only when an adapter's query failed.
+   *
+   * A substrate listed here returned partial (possibly empty) results because
+   * its SQL failed, so an empty substrate is never mistaken for an empty store.
+   */
+  errors?: Partial<Record<BrainSubstrate, string>>;
+}
+
+/**
+ * Result of one Brain substrate adapter (`getBrainSubstrate`, `getTasksSubstrate`, …).
+ *
+ * `error` is set when the adapter's read failed part-way: `nodes`/`edges` then
+ * hold whatever was read before the failure.
+ */
+export interface BrainSubstrateResult {
+  /** Nodes read from the substrate. */
+  nodes: BrainNode[];
+  /** Edges read from the substrate. */
+  edges: BrainEdge[];
+  /** Message of the SQL error that cut the read short, when one occurred. */
+  error?: string;
+  /**
+   * Node kinds whose query failed, present only when one did. An edge to an
+   * unloaded node of such a kind is dropped, never stubbed (T14659).
+   */
+  failedKinds?: BrainNodeKind[];
 }
 
 // ---------------------------------------------------------------------------

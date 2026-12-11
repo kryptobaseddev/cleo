@@ -22,6 +22,8 @@
  *   DC-18: all warnings are captured in digest
  *   DC-19: TickOptions dreamCycle override reaches maybeTriggerDreamCycleScan
  *   DC-20: _resetDreamCycleScanAt resets interval state
+ *   DC-AUTO: brain.dream.auto (T13058) — default config skips Dream B and says
+ *            why; DC-01..DC-20 run with the switch on, restoring the run
  *
  * Tests use stub LLM client — NO real API calls are made.
  * Brain writes are injected via options.observeMemory.
@@ -31,7 +33,7 @@
  * @epic T1676
  */
 
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -51,6 +53,16 @@ import { _resetDreamCycleScanAt as _tickResetDreamCycleScanAt, safeRunTick } fro
 // ---------------------------------------------------------------------------
 // Test fixtures
 // ---------------------------------------------------------------------------
+
+/**
+ * Write the project config's `brain.dream.auto` switch (T13058);
+ * `undefined` writes an empty config so the default applies.
+ */
+async function setAutoDream(dir: string, auto: boolean | undefined): Promise<void> {
+  await mkdir(join(dir, '.cleo'), { recursive: true });
+  const config = auto === undefined ? {} : { brain: { dream: { auto } } };
+  await writeFile(join(dir, '.cleo', 'config.json'), JSON.stringify(config));
+}
 
 function makeObservation(id: string, title: string, narrative: string): CollectedObservation {
   return {
@@ -124,15 +136,25 @@ function makeObserveMemory() {
 describe('sentient dream cycle (T1680)', () => {
   let root: string;
   let statePath: string;
+  let savedCleoDir: string | undefined;
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'cleo-dream-cycle-'));
     statePath = join(root, SENTIENT_STATE_FILE);
     await writeSentientState(statePath, { ...DEFAULT_SENTIENT_STATE });
+    // vitest.setup pins an absolute CLEO_DIR; point config reads at root.
+    savedCleoDir = process.env['CLEO_DIR'];
+    process.env['CLEO_DIR'] = join(root, '.cleo');
+    // T14748: safeRunTick refuses a project with no brain store; an empty
+    // file is an empty SQLite store.
+    await writeFile(join(root, '.cleo', 'cleo.db'), '');
+    await setAutoDream(root, true);
     _resetDreamCycleAt();
   });
 
   afterEach(async () => {
+    if (savedCleoDir === undefined) delete process.env['CLEO_DIR'];
+    else process.env['CLEO_DIR'] = savedCleoDir;
     await rm(root, { recursive: true, force: true });
   });
 
@@ -466,6 +488,27 @@ describe('sentient dream cycle (T1680)', () => {
     ];
     expect(params.title).toMatch(/sentient:dream-cycle-/);
     expect(params.text).toContain('dream cycle completed');
+  });
+
+  // -------------------------------------------------------------------------
+  // DC-AUTO (T13058): default config never starts Dream B and says why
+  // -------------------------------------------------------------------------
+  it('DC-AUTO: default config skips Dream B with the brain.dream.auto reason', async () => {
+    await setAutoDream(root, undefined);
+    const collect = vi.fn().mockResolvedValue([]);
+    const observeMemory = makeObserveMemory();
+
+    const outcome = await safeRunDreamCycle({
+      projectRoot: root,
+      statePath,
+      collectObservations: collect,
+      observeMemory,
+    });
+
+    expect(outcome.kind).toBe('auto-off');
+    expect(outcome.detail).toContain('brain.dream.auto');
+    expect(collect).not.toHaveBeenCalled();
+    expect(observeMemory).not.toHaveBeenCalled();
   });
 
   // -------------------------------------------------------------------------

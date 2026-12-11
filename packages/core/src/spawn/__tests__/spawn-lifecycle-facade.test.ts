@@ -28,6 +28,9 @@ vi.mock('node:child_process', async (importOriginal) => {
     ...actual,
     execFileSync: (file: string, args?: readonly string[], options?: ExecFileSyncOptions) => {
       if (file === 'git') gitCalls.push([...(args ?? [])]);
+      // A git write runs as `node -e <supervisor> git …` (T14676).
+      else if (file === process.execPath && args?.[0] === '-e' && args[2] === 'git')
+        gitCalls.push([...args.slice(3)]);
       return actual.execFileSync(file, args ?? [], options);
     },
   };

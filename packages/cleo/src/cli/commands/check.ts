@@ -901,6 +901,35 @@ const checkArchCommand = defineCommand({
         script: 'scripts/lint-no-raw-worktree-removal.mjs',
         description: 'No raw worktree removal outside the disposeWorktree engine',
       },
+      {
+        // T14299: every refusal on the close, cancel, verify, done, review and
+        // docs-link paths carries a fix that runs against the CLI manifest.
+        // Pinned per file, may only fall; no --baseline mode.
+        id: 'gate-42',
+        task: 'T14299',
+        script: 'scripts/lint-refusal-fixes.mjs',
+        description: 'Every refusal on the closure paths carries a runnable fix',
+      },
+      {
+        // T14410: 24 `*-integration.test.ts` files sat excluded from every
+        // vitest run CI performs, so they never ran. Every tracked test file
+        // must be collected by a CI vitest config; the baseline may only fall.
+        id: 'gate-43',
+        task: 'T14410',
+        script: 'scripts/lint-test-files-run.mjs',
+        description: 'Every tracked test file is collected by a vitest run CI performs',
+      },
+      {
+        // T14412: vitest reads `src/<subpath>.ts` (else `<subpath>/index.ts`)
+        // while Node resolves the contracts `exports` map onto dist/. In #2772
+        // `@cleocode/contracts/config.js` named two modules, so tests passed and
+        // the build broke. No `x.ts` beside `x/`; every subpath import resolves
+        // to the same source both ways. Pure static, zero tolerance.
+        id: 'gate-44',
+        task: 'T14412',
+        script: 'scripts/lint-contracts-subpath-resolution.mjs',
+        description: 'Every @cleocode/contracts subpath import maps to exactly one source file',
+      },
     ] as const;
 
     const scriptArgs = strict ? ['--strict'] : ['--check'];

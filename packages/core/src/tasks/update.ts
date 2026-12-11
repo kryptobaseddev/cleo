@@ -24,6 +24,7 @@ import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
+import { resolveOrCwd } from '../paths.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -58,6 +59,7 @@ import { validatePipelineTransition } from './pipeline-stage.js';
 import { rankingAuditEntry, rankingSnapshot, resolveRankingActor } from './ranking-audit.js';
 import { prepareSignedSeverityAttestation } from './severity-attestation.js';
 import {
+  dataReceiptRoute,
   gateProfileLabelProblem,
   gateProfileOf,
   implementedCodeEvidence,
@@ -791,7 +793,12 @@ export async function updateTask(
         // @sync-invariant none:input-shape a gate profile over recorded code evidence is refused before the write
         throw new CleoError(
           ExitCode.VALIDATION_ERROR,
-          `profile:${profileAfter} cannot be declared on ${options.taskId}: its implemented evidence carries ${codeAtom}, and a code change owes its tests`,
+          `profile:${profileAfter} cannot be declared on ${options.taskId}: its implemented evidence carries ${codeAtom}, and a code change owes its tests` +
+            // T14557: a data receipt cited as a path is named with its supported route.
+            [dataReceiptRoute(options.taskId, codeAtom)]
+              .filter((route) => route !== null)
+              .map((route) => `. ${route}`)
+              .join(''),
           {
             fix: `Keep ${options.taskId} a code task and record testsPassed/qaPassed, or re-record implemented without code evidence first`,
             details: { field: 'labels', profile: profileAfter, codeEvidence: codeAtom },
@@ -942,6 +949,9 @@ export async function updateTask(
       details: {
         changes,
         title: written.title,
+        ...(options.pipelineStage !== undefined
+          ? { pipelineStage: { value: options.pipelineStage, source: 'explicit' } }
+          : {}),
         ...(severityAttestation
           ? { severityAttestation: { ...severityAttestation, status: 'committed' } }
           : {}),
@@ -955,6 +965,11 @@ export async function updateTask(
       after: { changes, title: written.title },
     });
   });
+
+  if (lifecycleEvent === 'task_cancelled') {
+    const { releaseTaskWorktrees } = await import('../worktree/prune.js');
+    await releaseTaskWorktrees(resolveOrCwd(cwd), written);
+  }
 
   // T12693: agents are asked for the why of a ranking change.
   if (rankingRecorded && rankingActor.actor !== 'human' && !options.reason?.trim()) {

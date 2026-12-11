@@ -86,6 +86,7 @@ export {
   type SmartSearchOptions,
   smartOutline,
   smartSearch,
+  smartSearchReport,
   smartUnfold,
 } from '@cleocode/nexus';
 export { exportTasks } from './admin/export.js';
@@ -606,21 +607,6 @@ export {
   skipStageWithReason,
   TIER_0_SKILLS,
 } from './lifecycle/index.js';
-// IVTR `ivtr_state` read + cantbook-mirror surface (T811 + T11805; the
-// hand-rolled phase-walk functions were deleted in T11896 — the loop now runs
-// on the cantbook runtime).
-export type {
-  IvtrPhase,
-  IvtrPhaseEntry,
-  IvtrState,
-} from './lifecycle/ivtr-loop.js';
-export {
-  finalizeIvtrFromPlaybook,
-  getIvtrState,
-  type IvtrPlaybookTerminalStatus,
-  MAX_LOOP_BACKS_PER_PHASE,
-  seedIvtrForPlaybook,
-} from './lifecycle/ivtr-loop.js';
 export { STAGE_DEFINITIONS } from './lifecycle/stages.js';
 // Lifecycle — verify explain (T1013 / T1541 / ADR-051 / ADR-057)
 export {
@@ -713,7 +699,6 @@ export type {
   DreamStatus,
 } from './memory/dream-cycle.js';
 export {
-  _resetDreamState,
   checkAndDream,
   checkIdleTrigger,
   checkVolumeTrigger,
@@ -1292,6 +1277,14 @@ export {
   ownerMarkRefusal,
   resolveOwnerOverride,
 } from './security/owner-override-authority.js';
+// Owner-only review.workers.counted (T14403)
+export type { ReviewWorkersCountedSetResult } from './security/review-workers-setting.js';
+export {
+  REVIEW_WORKERS_COUNTED_KEY,
+  refuseReviewWorkersCountedWrite,
+  resolveReviewWorkersCounted,
+  setOwnerReviewWorkersCounted,
+} from './security/review-workers-setting.js';
 // Shared-evidence tracker (T1502 / P0-6)
 export type {
   SharedEvidenceCheckResult,
@@ -2088,13 +2081,9 @@ export { getOtelStatus } from './otel/index.js';
 export { completePhase } from './phases/index.js';
 // Release engine operations (T1572 — ENG-MIG-5: migrated from dispatch layer)
 export {
-  IVTR_DECOUPLED_AUDIT_FILE,
-  IVTR_DECOUPLED_SENTINEL_FILE,
   releaseCancel,
   releaseCommit,
-  releaseGateCheck,
   releaseGatesRun,
-  releaseIvtrAutoSuggest,
   releaseList,
   releasePrepare,
   releasePrStatus,
@@ -2103,7 +2092,6 @@ export {
   releaseRollbackFull,
   releaseShow,
   releaseTag,
-  writeIvtrDecouplingAuditOnce,
 } from './release/engine-ops.js';
 // Release (additional)
 export { tagRelease } from './release/release-manifest.js';
@@ -2258,11 +2246,9 @@ export { taskDecompose } from './tasks/decompose.js';
 export { taskDelete } from './tasks/delete.js';
 // Engine-layer converters and types (T1568 / ADR-057 / ADR-058)
 export {
-  type IvtrHistoryEntry,
   type LifecycleStageEntry,
   tasksToRecords,
   taskToRecord,
-  toHistoryEntry,
 } from './tasks/engine-converters.js';
 export { taskContext } from './tasks/engine-wrap-ops.js';
 export { taskFind } from './tasks/find.js';
@@ -2276,7 +2262,6 @@ export { addTaskWithSessionScope, resolveParentFromSession } from './tasks/sessi
 export {
   taskExists,
   taskShow,
-  taskShowIvtrHistory,
   taskShowOperation,
   taskShowWithHistory,
 } from './tasks/show.js';
@@ -2629,7 +2614,6 @@ export {
 } from './memory/session-memory.js';
 // Nexus Wave 3 — code intelligence EngineResult wrappers
 export {
-  nexusConduitScan,
   nexusContractsLinkTasks,
   nexusContractsShow,
   nexusContractsSync,
@@ -2823,9 +2807,28 @@ export {
 // Worktree effective HEAD — branch-aware ref resolution for evidence validation (T9600 / T-WT-1)
 export { getEffectiveHead } from './worktree/effective-head.js';
 export { forceUnlockWorktree } from './worktree/force-unlock.js';
+// Worktree process-use probe — a cwd or open file keeps a worktree (T14627)
+export { worktreeProcessUse } from './worktree/in-use-probe.js';
 // Worktree listing — structured enumeration with status classification (T9546 / T9515)
 export { listWorktrees } from './worktree/list.js';
+/**
+ * Merged-work cleanup (T14142, T14803). Loaded on first call: a static re-export
+ * would add the sweep's modules to every CLI command's startup graph.
+ */
+export async function cleanupMergedWork(
+  ...args: Parameters<typeof import('./worktree/merged-cleanup.js').cleanupMergedWork>
+): ReturnType<typeof import('./worktree/merged-cleanup.js').cleanupMergedWork> {
+  const { cleanupMergedWork: run } = await import('./worktree/merged-cleanup.js');
+  return run(...args);
+}
+// Preserve stray worker reports as task attachments (T14694)
+export { preserveWorkerReports } from './worktree/preserve-reports.js';
 export { pruneOrphanedWorktreesByStatus } from './worktree/prune.js';
+export type {
+  PublishTaskBranchOpts,
+  PublishTaskBranchResult,
+} from './worktree/publish.js';
+export { PublishError, publishTaskBranch, publishTaskBranchOp } from './worktree/publish.js';
 export type { SentinelWorktreeEntry, SentinelWorktreeSource } from './worktree/sentinel-index.js';
 // Worktree sentinel index — in-project worktrees.json tracking (T9804 / D009)
 export {
@@ -2852,7 +2855,7 @@ export {
   pruneOrphanWorktrees,
 } from './gc/cleanup.js';
 // T11568 — coordinated CLI teardown: terminates the brain-writer worker thread
-// + pino-roll transport + DB handles so short-lived commands exit rc:0 instead
+// + log file + DB handles so short-lived commands exit rc:0 instead
 // of hanging on a live MessagePort.
 export { settleBeforeExit, shutdownCliRuntime } from './shutdown.js';
 export {

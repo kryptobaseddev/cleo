@@ -41,7 +41,6 @@ export const DOMAIN_LOADERS: ReadonlyArray<readonly [string, DomainLoader]> = [
   ['docs', async () => new (await import('./docs.js')).DocsHandler()],
   ['focus', async () => new (await import('./focus.js')).FocusHandler()],
   ['playbook', async () => new (await import('./playbook.js')).PlaybookHandler()],
-  ['conduit', async () => new (await import('./conduit.js')).ConduitHandler()],
   ['sentient', async () => new (await import('./sentient.js')).SentientHandler()],
   ['release', async () => new (await import('./release.js')).ReleaseHandler()],
   ['provenance', async () => new (await import('./provenance.js')).ProvenanceHandler()],
@@ -85,13 +84,13 @@ export class LazyDomainHandler implements DomainHandler {
   }
 
   /** @inheritdoc */
-  async query(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
-    return (await this.resolve()).query(operation, params);
+  async query(...args: Parameters<DomainHandler['query']>): Promise<DispatchResponse> {
+    return (await this.resolve()).query(...args);
   }
 
   /** @inheritdoc */
-  async mutate(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
-    return (await this.resolve()).mutate(operation, params);
+  async mutate(...args: Parameters<DomainHandler['mutate']>): Promise<DispatchResponse> {
+    return (await this.resolve()).mutate(...args);
   }
 
   /** @inheritdoc */

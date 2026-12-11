@@ -56,10 +56,17 @@ import type {
 import { confidenceLabelFromNumeric } from '@cleocode/contracts/graph.js';
 import { type ParseError, parseTree, printParseErrorCode } from 'jsonc-parser';
 import type Parser from 'tree-sitter';
-import { parseOriginalSourceWithRecovery } from '../code/parser.js';
+import {
+  type MissingGrammarReport,
+  missingGrammarMessage,
+  parseOriginalSourceWithRecovery,
+  reportMissingGrammars,
+} from '../code/parser.js';
+import type { TreeSitterLanguage } from '../code/tree-sitter-languages.js';
 import { extractGo } from './extractors/go-extractor.js';
 import { extractPython } from './extractors/python-extractor.js';
 import { extractRust } from './extractors/rust-extractor.js';
+import { extractSql, linkSqlReferences, type SqlExtraction } from './extractors/sql-extractor.js';
 import {
   type ExtractedCall,
   type ExtractedHeritage,
@@ -83,9 +90,12 @@ import {
   decodeExtraction,
   decodeExtractionHead,
   decodeExtractionSites,
+  decodeParseFailure,
   type ExtractionHead,
   type ExtractionSites,
   encodeExtraction,
+  encodeParseFailure,
+  isCacheableParseFailure,
 } from './parse-cache.js';
 import { type ExtractedAccess, extractAccesses } from './processors/access-processor.js';
 import type { SymbolTable } from './symbol-table.js';
@@ -203,8 +213,8 @@ function loadGrammar(langKey: string): unknown | null {
  * Map a canonical language name to the grammar key used in GRAMMAR_SPECS.
  * Returns null for unsupported languages.
  */
-function grammarKeyForLanguage(language: string): string | null {
-  const SUPPORTED: Record<string, string> = {
+function grammarKeyForLanguage(language: string): TreeSitterLanguage | null {
+  const SUPPORTED: Record<string, TreeSitterLanguage> = {
     typescript: 'typescript',
     javascript: 'javascript',
     python: 'python',
@@ -328,15 +338,12 @@ export function extractOriginalSource(
   publicationGeneration?: string,
 ): CommonExtractionResult {
   const language = detectLanguageFromPath(filePath);
-  const grammarKey = language
-    ? filePath.endsWith('.tsx')
-      ? 'tsx'
-      : grammarKeyForLanguage(language)
-    : null;
+  const grammarKey = pipelineGrammarFor(filePath);
   const parser = getParser();
   const grammar = grammarKey ? loadGrammar(grammarKey) : null;
   if (!language || !grammarKey) throw new Error('Unsupported source language');
-  if (!parser || !grammar) throw new Error(`Parser or grammar unavailable: ${grammarKey}`);
+  if (!parser) throw new Error('tree-sitter native module unavailable');
+  if (!grammar) throw new Error(missingGrammarMessage(grammarKey));
   parser.setLanguage(grammar);
   const { tree, limitations } = parseOriginalSourceWithRecovery(parser, source, limits);
   return {
@@ -478,8 +485,10 @@ export interface ParseLoopOptions {
    */
   reusedEntries?: ReadonlyMap<string, GraphParseCacheEntry>;
   /**
-   * Called once per freshly and successfully parsed file with its compressed
-   * extraction ({@link encodeExtraction}) — the parse-cache payload.
+   * Called once per freshly parsed file with its parse-cache payload: the
+   * compressed extraction ({@link encodeExtraction}), or for a file failing
+   * with `E_PARSE_SYNTAX` the recorded failure ({@link encodeParseFailure}),
+   * so the next run reports it again without re-parsing it (T12350).
    */
   onFileExtracted?: (path: string, payload: Uint8Array) => void;
   /**
@@ -515,15 +524,68 @@ export interface ParseLoopResult {
   barrelMap: BarrelExportMap;
   /** Parseable files handed to the parser this run. */
   parsedFileCount: number;
-  /** Parseable files whose extraction came from {@link ParseLoopOptions.reusedEntries}. */
+  /**
+   * Parseable files served from {@link ParseLoopOptions.reusedEntries}: a cached
+   * extraction, or a cached syntax failure reported again unparsed (T12350).
+   */
   reusedFileCount: number;
   /** Paths of those files. */
   reusedPaths: Set<string>;
+  /**
+   * Grammars that did not load, each once with the files it kept out of the
+   * index (T14665). Those files are reported failed and never handed to a parser.
+   */
+  missingGrammars: MissingGrammarGap[];
   /**
    * Milliseconds spent decoding reused extractions (T14014), so a cost
    * estimate's per-file parse rate counts parsing only.
    */
   reuseDecodeMs: number;
+}
+
+/** A grammar that did not load and the files that needed it (T14665). */
+export interface MissingGrammarGap extends MissingGrammarReport {
+  /** Repository-relative paths of the files that needed the grammar. */
+  paths: string[];
+}
+
+/** Grammar the pipeline parses a file with, or null when it parses none. */
+function pipelineGrammarFor(path: string): TreeSitterLanguage | null {
+  const language = detectLanguageFromPath(path);
+  if (!language) return null;
+  return path.endsWith('.tsx') ? 'tsx' : grammarKeyForLanguage(language);
+}
+
+/**
+ * Split off the files whose grammar does not load, so a missing grammar is
+ * reported once with its package and fix instead of failing every file (T14665).
+ *
+ * @param files - Files about to be parsed
+ * @returns Files to parse and one gap per missing grammar
+ */
+function withoutMissingGrammars(files: ScannedFile[]): {
+  runnable: ScannedFile[];
+  gaps: MissingGrammarGap[];
+} {
+  // Without tree-sitter itself every file fails one way; extraction reports that.
+  if (files.length === 0 || !getParser()) return { runnable: files, gaps: [] };
+  const needed = new Set<TreeSitterLanguage>();
+  for (const file of files) {
+    const grammar = pipelineGrammarFor(file.path);
+    if (grammar) needed.add(grammar);
+  }
+  const gaps = new Map<TreeSitterLanguage, MissingGrammarGap>(
+    reportMissingGrammars(needed).map((report) => [report.language, { ...report, paths: [] }]),
+  );
+  if (gaps.size === 0) return { runnable: files, gaps: [] };
+  const runnable: ScannedFile[] = [];
+  for (const file of files) {
+    const grammar = pipelineGrammarFor(file.path);
+    const gap = grammar ? gaps.get(grammar) : undefined;
+    if (gap) gap.paths.push(file.path);
+    else runnable.push(file);
+  }
+  return { runnable, gaps: [...gaps.values()] };
 }
 
 const EXECUTABLE_CAPABILITIES: GraphAnalysisCapability[] = [
@@ -534,14 +596,19 @@ const EXECUTABLE_CAPABILITIES: GraphAnalysisCapability[] = [
   'access-references',
   'type-heritage',
 ];
+/** SQL capabilities the SQL extractor completes (T14383); literal and dynamic references stay limitations. */
 const SQL_CAPABILITIES: GraphAnalysisCapability[] = [
   'file-evidence',
   'sql-schema-objects',
   'sql-migrations',
   'sql-triggers',
   'sql-constraints',
-  'sql-literal-references',
-  'sql-dynamic-references',
+];
+/** Limitations every SQL file carries: what the bounded SQL extractor does not assess. */
+const SQL_LIMITATIONS = [
+  'Literal SQL table references inside executable sources are not linked to SQL schema objects.',
+  'Dynamic SQL references remain unresolved.',
+  'DML statements, column types and SQL routines are not extracted; references to tables no indexed SQL file creates stay unlinked.',
 ];
 const PARSEABLE_LANGUAGES = new Set(['typescript', 'javascript', 'python', 'go', 'rust']);
 
@@ -601,6 +668,7 @@ function roleCoverage(
   return {
     role,
     classification,
+    // T14383: a SQL file requests exactly the capabilities the SQL extractor completes.
     requested:
       role === 'sql'
         ? [...SQL_CAPABILITIES]
@@ -610,10 +678,7 @@ function roleCoverage(
     completed: ['file-evidence', ...(evidence ? [evidence] : [])],
     limitations:
       role === 'sql'
-        ? [
-            'SQL extraction is unsupported; schema and literal references remain unassessed.',
-            'Dynamic SQL references remain unresolved.',
-          ]
+        ? [...SQL_LIMITATIONS]
         : role === 'executable' || role === 'unknown'
           ? ['Static extraction cannot establish complete runtime-call discovery.']
           : [],
@@ -759,11 +824,15 @@ function isJsoncConfigurationPath(path: string): boolean {
   );
 }
 
-/** Classify only observed role evidence; unsupported or ambiguous code remains a gap. */
+/**
+ * Classify only observed role evidence; unsupported or ambiguous code remains a gap.
+ * A SQL file is extracted from the bytes read here and handed to `onSql` (T14383).
+ */
 async function classifyFileCapabilities(
   file: ScannedFile,
   repoPath: string,
   signal?: AbortSignal,
+  onSql?: (extraction: SqlExtraction) => void,
 ): Promise<GraphIndexFileReport> {
   const path = file.path;
   const extension = extname(path).toLowerCase();
@@ -777,14 +846,11 @@ async function classifyFileCapabilities(
     )
       ? 'analyzed'
       : 'unsupported',
-    ...(capabilities.role === 'sql'
-      ? { reason: 'No SQL schema or reference extractor is available' }
-      : capabilities.role === 'executable' || capabilities.role === 'unknown'
-        ? {
-            reason:
-              'Unsupported or unclassified executable capabilities require a symbol extractor',
-          }
-        : {}),
+    ...(capabilities.role === 'executable' || capabilities.role === 'unknown'
+      ? {
+          reason: 'Unsupported or unclassified executable capabilities require a symbol extractor',
+        }
+      : {}),
     capabilities,
   });
   if (hasResourceSignature(extension, bytes))
@@ -813,13 +879,23 @@ async function classifyFileCapabilities(
         reason: `Recognized executable language or filename: ${path}`,
       }),
     );
-  if (extension === '.sql')
-    return report(
-      roleCoverage('sql', {
-        basis: 'path',
-        reason: 'SQL source extension; no schema or reference extractor is implemented',
-      }),
-    );
+  if (extension === '.sql') {
+    const extraction = extractSql(path, content);
+    onSql?.(extraction);
+    const coverage = roleCoverage('sql', {
+      basis: 'path',
+      reason: 'SQL source extension; read by the bounded SQL DDL extractor',
+    });
+    if (extraction.problems.length === 0)
+      return report({ ...coverage, completed: [...coverage.requested] });
+    // Coverage honesty (T14383): a quote or block left open, or a statement no
+    // form matched, means the sql-* capabilities did not complete for this file.
+    const reason = `Partial SQL extraction: ${extraction.problems.join('; ')}`;
+    return {
+      ...report({ ...coverage, limitations: [...coverage.limitations, `${reason}.`] }),
+      reason,
+    };
+  }
   if (extension === '.md' || extension === '.markdown')
     return report(
       roleCoverage(
@@ -1374,11 +1450,14 @@ export async function runParseLoop(
     });
   };
   const parseableFiles: ScannedFile[] = [];
+  const sqlExtractions: SqlExtraction[] = [];
   for (const file of files) {
     options.parserLimits?.signal?.throwIfAborted();
     let report: GraphIndexFileReport;
     try {
-      report = await classifyFileCapabilities(file, repoPath, options.parserLimits?.signal);
+      report = await classifyFileCapabilities(file, repoPath, options.parserLimits?.signal, (sql) =>
+        sqlExtractions.push(sql),
+      );
     } catch (error) {
       options.parserLimits?.signal?.throwIfAborted();
       report = {
@@ -1405,7 +1484,14 @@ export async function runParseLoop(
     else emitReport(report);
   }
 
-  const toParse = parseableFiles.filter((file) => !reused.has(file.path));
+  const { runnable: toParse, gaps: missingGrammars } = withoutMissingGrammars(
+    parseableFiles.filter((file) => !reused.has(file.path)),
+  );
+  for (const gap of missingGrammars) {
+    process.stderr.write(
+      `[nexus] WARNING: ${gap.paths.length} file(s) not parsed. ${gap.message}\n`,
+    );
+  }
   let pass: ExtractionPass = { extracted: new Map(), failures: new Map() };
   if (toParse.length > 0) {
     const totalBytes = toParse.reduce((acc, f) => acc + f.size, 0);
@@ -1433,6 +1519,16 @@ export async function runParseLoop(
     }
     pass = parallel ?? (await extractSequentially(toParse, repoPath, options));
   }
+  // Not cacheable: reinstalling with a toolchain restores the grammar.
+  for (const gap of missingGrammars) {
+    for (const path of gap.paths) {
+      pass.failures.set(path, {
+        path,
+        status: 'failed',
+        reason: `grammar ${gap.package} (${gap.language}) did not load`,
+      });
+    }
+  }
 
   // Merge in scan order — identical whether an extraction was fresh or reused.
   // Each file is decoded alone and its calls and accesses are dropped: the
@@ -1451,6 +1547,13 @@ export async function runParseLoop(
     let extracted: ExtractionHead | undefined;
     let generation: string | undefined;
     const cached = payload ? undefined : reused.get(file.path);
+    const cachedFailure = cached ? decodeParseFailure(cached.payload) : null;
+    if (cachedFailure !== null) {
+      // T12350: same bytes, same grammar, same syntax error; still reported as a gap.
+      reusedPaths.add(file.path);
+      emitReport({ path: file.path, status: 'failed', reason: cachedFailure });
+      continue;
+    }
     if (cached) {
       const decodeStart = performance.now();
       try {
@@ -1481,7 +1584,11 @@ export async function runParseLoop(
     if (!payload) {
       const failure = pass.failures.get(file.path);
       // Unknown language/grammar keys are silently skipped exactly as before.
-      if (failure) emitReport(failure);
+      if (failure) {
+        if (isCacheableParseFailure(failure.reason))
+          options.onFileExtracted?.(file.path, encodeParseFailure(failure.reason));
+        emitReport(failure);
+      }
       continue;
     }
     if (!reusedPaths.has(file.path)) options.onFileExtracted?.(file.path, payload);
@@ -1495,6 +1602,14 @@ export async function runParseLoop(
     allHeritage.push(...extracted.heritage);
     staged.push({ payload, generation });
   }
+  // T14383: SQL objects join the graph after every SQL file is read, so a
+  // reference resolves to a table another migration created. They are never
+  // registered in the symbol table: no code call can resolve to a SQL object.
+  for (const sql of sqlExtractions) {
+    for (const node of sql.nodes) graph.addNode(node);
+    emitDefinesEdges(sql.filePath, sql.nodes, graph);
+  }
+  linkSqlReferences(sqlExtractions, graph);
   function* decodeStaged<K extends ExtractionSites>(
     sites: K,
   ): Generator<Required<CommonExtractionResult>[K][number]> {
@@ -1534,5 +1649,6 @@ export async function runParseLoop(
     reusedFileCount: reusedPaths.size,
     reuseDecodeMs: Math.round(reuseDecodeMs),
     reusedPaths,
+    missingGrammars,
   };
 }

@@ -90,7 +90,8 @@ export async function computeBrainHealthDashboard(
       status: dupRatio > 20 ? 'fail' : dupRatio > 5 ? 'warn' : 'ok',
       value: dupRatio,
       description: `${dupCount} duplicate content hashes (${dupRatio}% of observations)`,
-      remediationHint: 'Run `cleo memory consolidate` or see BBTT-W1-2 (T1896)',
+      remediationHint:
+        'Run `cleo backup add`, then `cleo memory consolidate --apply`, or see BBTT-W1-2 (T1896)',
       isP0: dupRatio > 20,
     });
 

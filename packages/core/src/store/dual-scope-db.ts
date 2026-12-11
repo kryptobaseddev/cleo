@@ -81,12 +81,18 @@ import {
   lineageAtHead,
   migrateBracketed,
 } from './migration-runner.js';
+import { snapshotBeforePendingMigrations } from './pre-repair-snapshot.js';
 import { assertStoreNotRelocated } from './relocated-store-guard.js';
 import {
   resolveConsolidatedJournalSiblings,
   resolveCorePackageMigrationsFolder,
 } from './resolve-migrations-folder.js';
-import { awaitStoreWritable, openUnlessRestoring } from './restore-marker.js';
+import {
+  awaitStoreWritable,
+  isStoreCorruption,
+  openUnlessRestoring,
+  storeCorruptError,
+} from './restore-marker.js';
 import {
   healRowIdentitySchema,
   missingRowIdentitySchema,
@@ -110,7 +116,10 @@ import {
 } from './sync/trigger-classes.js';
 import { assertWriterVersion } from './sync/writer-version.js';
 import { explainSchemaWriteDenial, installSchemaWriteGuard } from './worktree-build-guard.js';
-import { assertStorePathIsNotWorktreeResident } from './worktree-isolation-guard.js';
+import {
+  assertStorePathIsNotWorktreeResident,
+  invocationDirectory,
+} from './worktree-isolation-guard.js';
 import {
   makeWriterLeaseIdentity,
   registerDbIdentity,
@@ -208,6 +217,8 @@ export function getDualScopeNativeDb(handle: DualScopeDbHandle): DatabaseSync {
  * @task T11782 (FIX D — dedicated migrate connection)
  */
 export interface OpenDualScopeAtPathOptions {
+  /** Prevent a failed retry from recursively repairing the same store. @internal */
+  readonly repairOnCorruption?: boolean;
   /** Captured operation lifetime; defaults to the existing async routing scope when present. */
   readonly execution?: OperationExecutionContext;
   /**
@@ -238,6 +249,53 @@ export interface OpenDualScopeAtPathOptions {
 
 /** How a chokepoint open treats sync: see {@link OpenDualScopeAtPathOptions.syncMode}. */
 export type StoreSyncMode = 'live' | 'off';
+
+/** Retry a corrupt canonical store only after the lossless repair proves exclusive access. */
+async function recoverCorruptOpen(
+  scope: DualScope,
+  path: string,
+  cwd: string | undefined,
+  options: OpenDualScopeAtPathOptions | undefined,
+  cause: Error,
+): Promise<DualScopeDbHandle> {
+  const root = cwd ?? dirname(dirname(path));
+  const canonical =
+    scope === 'project'
+      ? resolveDualScopeDbPath('project', root)
+      : resolveDualScopeDbPath('global');
+  if (options?.repairOnCorruption === false || path !== canonical)
+    // @sync-invariant none:local-only corrupt local store opening or recovery was refused
+    throw storeCorruptError(path, cause);
+  try {
+    const { repairStore } = await import('./repair-store.js');
+    const receipt = await repairStore({
+      scope,
+      projectRoot: root,
+      cwd: invocationDirectory(undefined),
+      openTime: true,
+      onPhase: () => options?.execution?.assertActive(),
+    });
+    // @sync-invariant none:local-only corrupt local store opening or recovery was refused
+    if (!receipt.integrityOK || receipt.status === 'absent') throw storeCorruptError(path, cause);
+    const { pushWarning } = await import('../output.js');
+    pushWarning({
+      // @sync-invariant none:local-only reports the local recovery receipt; no replicated write rejection
+      code: 'W_DB_REPAIRED',
+      severity: 'warn',
+      message: `Repaired ${path}; receipt: ${receipt.quarantineDir ?? 'concurrent repair'}`,
+      context: { receipt },
+    });
+    const retry = { ...options, repairOnCorruption: false };
+    return scope === 'project'
+      ? await openDualScopeDbAtPath('project', path, cwd, retry)
+      : await openDualScopeDbAtPath('global', path, cwd, retry);
+  } catch (error) {
+    if (error instanceof CleoError && /E_WT_STORE_REWRITE/.test(error.message)) throw error;
+    if (error instanceof CleoError && error.codeName === 'E_STORE_IN_USE') throw error;
+    // @sync-invariant none:local-only corrupt local store opening or recovery was refused
+    throw storeCorruptError(path, error instanceof Error ? error : cause);
+  }
+}
 
 /**
  * Whether `normalizedPath` is a canonical store file: the global store at
@@ -871,7 +929,22 @@ async function migrateScopeSchema(
     existenceTable(scope),
     `dual-scope-db[${scope}]`,
     resolveConsolidatedJournalSiblings(migrationsSetName(scope)),
-    syncMigrationHooks(nativeDb, scope),
+    scope === 'project'
+      ? {
+          ...syncMigrationHooks(nativeDb, scope),
+          // T14268: a project store is snapshotted before its first pending
+          // migration, inside this cold-open lease (one snapshot per upgrade).
+          beforePendingMigrations: (d, pending) => {
+            const outcome = snapshotBeforePendingMigrations(d, sync.dbPath, pending);
+            if (outcome.kind === 'snapshot') {
+              log.info(
+                { scope, snapshot: outcome.path },
+                'pre-migration snapshot written (T14268)',
+              );
+            }
+          },
+        }
+      : syncMigrationHooks(nativeDb, scope),
   );
   // NEW-6: the handle leaves the schema pass in its configured FK mode.
   assertHandleForeignKeys(nativeDb);
@@ -1305,7 +1378,20 @@ export async function openDualScopeDbAtPath(
   const syncMode = resolveStoreSyncMode(scope, normalizedPath, options);
 
   if (dedicated) {
-    return openDedicatedDualScopeDb(scope, normalizedPath, log, syncMode, execution);
+    try {
+      return await openDedicatedDualScopeDb(scope, normalizedPath, log, syncMode, execution);
+    } catch (error) {
+      if (error instanceof Error && isStoreCorruption(error)) {
+        return recoverCorruptOpen(
+          scope,
+          normalizedPath,
+          exodusCwd,
+          { ...options, execution },
+          error,
+        );
+      }
+      throw error;
+    }
   }
 
   // Create a placeholder entry so concurrent callers wait for the same init.
@@ -1763,6 +1849,23 @@ export async function openDualScopeDbAtPath(
         if (!published && openingNative?.isOpen) openingNative.close();
       } catch (closeError) {
         log.warn({ closeError }, 'failed to close unpublished database initializer');
+      }
+      if (!published && explained instanceof Error && isStoreCorruption(explained)) {
+        if (_cache.get(key)?.initPromise === initPromise) _cache.delete(key);
+        try {
+          initResolve!(
+            await recoverCorruptOpen(
+              scope,
+              normalizedPath,
+              exodusCwd,
+              { ...options, execution },
+              explained,
+            ),
+          );
+        } catch (recoveryError) {
+          initReject!(recoveryError);
+        }
+        return;
       }
       initReject!(explained);
     }

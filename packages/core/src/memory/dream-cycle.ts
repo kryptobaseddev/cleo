@@ -20,17 +20,24 @@
  * which includes Steps 9a (R-STDP reward backfill) + 9b (STDP plasticity) +
  * 9c (homeostatic decay) per docs/spec/stdp-wire-up.md §4.
  *
- * Idempotency: `checkAndDream` tracks `lastDreamAt` in-process so that
- * repeated calls within the same process cannot double-trigger consolidation.
- * The `brain_consolidation_events` table provides cross-process idempotency
- * via the cooldown window check.
+ * Idempotency (T14747): both guards live with the project store, not in
+ * this process. A run holds the store's dream lock (`dream-lock.ts`), so
+ * concurrent triggers in any process skip; the cooldown reads the store's
+ * last `brain_consolidation_events` row. One process can therefore dream
+ * project A and then project B immediately.
  *
  * @task T628
  * @epic T627
  * @see docs/spec/stdp-wire-up.md §4.5
  */
 
-import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
+import { getBrainNativeDb, openProjectBrainNativeDb } from '../store/memory-sqlite.js';
+import {
+  type DreamLock,
+  isDreamLocked,
+  stopOnLockLoss,
+  tryAcquireDreamLock,
+} from './dream-lock.js';
 
 // ============================================================================
 // Constants (Phase 5 hardcoded defaults; config-based tuning is Phase 6+)
@@ -44,16 +51,6 @@ const IDLE_MINUTES_DEFAULT = 30;
 
 /** Minimum ms between two autonomous dream cycles (cooldown guard). */
 const DREAM_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
-
-// ============================================================================
-// Module-level state (in-process idempotency)
-// ============================================================================
-
-/** Timestamp of the last dream cycle triggered in this process. */
-let lastDreamAt: number = 0;
-
-/** Whether a dream cycle is currently in flight (prevents overlapping runs). */
-let dreamInFlight: boolean = false;
 
 // ============================================================================
 // Result types
@@ -98,6 +95,42 @@ export interface DreamCycleOptions {
 }
 
 // ============================================================================
+// Automatic-run switch (T13058 · D11255)
+// ============================================================================
+
+/**
+ * Reason reported when an automatic dream run is skipped because
+ * `brain.dream.auto` is off (the default).
+ *
+ * @task T13058
+ */
+export const AUTO_DREAM_OFF_REASON =
+  'automatic dream runs are off (brain.dream.auto=false); set brain.dream.auto to true to enable them, or run `cleo memory dream --apply` by hand';
+
+/**
+ * Whether the dream cycles may start on their own (`brain.dream.auto`).
+ *
+ * The single switch for every automatic Dream A (`checkAndDream`) and
+ * Dream B (`runDreamCycle`) run, whatever host fires them. Defaults to
+ * `false`; an unreadable config also reads as `false`, so a failure never
+ * starts a destructive run.
+ *
+ * @param projectRoot - Project root whose layered config is read.
+ * @returns `true` only when `brain.dream.auto` is explicitly `true`.
+ *
+ * @task T13058
+ */
+export async function isAutoDreamEnabled(projectRoot: string): Promise<boolean> {
+  try {
+    const { loadConfig } = await import('../config.js');
+    const config = await loadConfig(projectRoot);
+    return config.brain?.dream?.auto === true;
+  } catch {
+    return false;
+  }
+}
+
+// ============================================================================
 // Core helpers
 // ============================================================================
 
@@ -105,10 +138,11 @@ export interface DreamCycleOptions {
  * Count `brain_observations` created after `afterTimestamp`.
  * Returns 0 when the table does not exist or the DB is unavailable.
  *
+ * @param projectRoot - Project whose brain store is read (T13066).
  * @param afterTimestamp - ISO 8601 timestamp string (SQLite datetime format)
  */
-function countNewObservations(afterTimestamp: string): number {
-  const db = getBrainNativeDb();
+function countNewObservations(projectRoot: string, afterTimestamp: string): number {
+  const db = getBrainNativeDb(projectRoot);
   if (!db) return 0;
   try {
     const row = db
@@ -126,9 +160,11 @@ function countNewObservations(afterTimestamp: string): number {
 /**
  * Return the ISO timestamp of the most recent `brain_consolidation_events` row,
  * or null when no consolidation has ever run.
+ *
+ * @param projectRoot - Project whose brain store is read (T13066).
  */
-function getLastConsolidationTimestamp(): string | null {
-  const db = getBrainNativeDb();
+function getLastConsolidationTimestamp(projectRoot: string): string | null {
+  const db = getBrainNativeDb(projectRoot);
   if (!db) return null;
   try {
     const row = db
@@ -146,9 +182,11 @@ function getLastConsolidationTimestamp(): string | null {
 /**
  * Return the ISO timestamp of the most recent `brain_retrieval_log` row,
  * or null when no retrievals have ever been recorded.
+ *
+ * @param projectRoot - Project whose brain store is read (T13066).
  */
-function getLastRetrievalTimestamp(): string | null {
-  const db = getBrainNativeDb();
+function getLastRetrievalTimestamp(projectRoot: string): string | null {
+  const db = getBrainNativeDb(projectRoot);
   if (!db) return null;
   try {
     const row = db
@@ -189,17 +227,23 @@ function minutesSince(isoTimestamp: string | null): number {
  * Volume trigger: return true when new observation count since last
  * consolidation exceeds `threshold`.
  *
+ * @param projectRoot - Project whose brain store is read; its brain.db must
+ *   already be open (T13066: never the ambient store, which is null or wrong
+ *   when more than one project is open, e.g. in the daemon).
  * @param threshold - Minimum new observations required to trigger.
  * @returns Object with the decision and the raw observation count.
  */
-export function checkVolumeTrigger(threshold: number): {
+export function checkVolumeTrigger(
+  projectRoot: string,
+  threshold: number,
+): {
   shouldTrigger: boolean;
   newObservationCount: number;
 } {
-  const lastConsolidated = getLastConsolidationTimestamp();
+  const lastConsolidated = getLastConsolidationTimestamp(projectRoot);
   // If no consolidation ever ran, use epoch so all observations count.
   const after = lastConsolidated ?? '1970-01-01 00:00:00';
-  const newObservationCount = countNewObservations(after);
+  const newObservationCount = countNewObservations(projectRoot, after);
   return {
     shouldTrigger: newObservationCount >= threshold,
     newObservationCount,
@@ -213,14 +257,19 @@ export function checkVolumeTrigger(threshold: number): {
  * When no retrievals have ever been recorded (null timestamp), the idle
  * trigger does NOT fire — the system is newly initialised, not idle.
  *
+ * @param projectRoot - Project whose brain store is read; its brain.db must
+ *   already be open (T13066).
  * @param idleThresholdMinutes - Required idle window in minutes.
  * @returns Object with the decision and elapsed idle minutes.
  */
-export function checkIdleTrigger(idleThresholdMinutes: number): {
+export function checkIdleTrigger(
+  projectRoot: string,
+  idleThresholdMinutes: number,
+): {
   shouldTrigger: boolean;
   idleMinutes: number;
 } {
-  const lastRetrievalTs = getLastRetrievalTimestamp();
+  const lastRetrievalTs = getLastRetrievalTimestamp(projectRoot);
   // If no retrievals ever recorded, system is new — not idle.
   if (lastRetrievalTs === null) {
     return { shouldTrigger: false, idleMinutes: 0 };
@@ -258,6 +307,7 @@ export function checkIdleTrigger(idleThresholdMinutes: number): {
  * caller's await chain resolves.
  *
  * @param projectRoot - Project root for brain.db resolution.
+ * @param lock - The store's dream lock, taken by the caller; released when the run ends.
  * @param sessionId - Active session ID (for Step 9a reward backfill).
  * @param inline - If true, await inline; else fire-and-forget via
  *   `setImmediate(...).unref()` (non-keepalive).
@@ -266,21 +316,20 @@ export function checkIdleTrigger(idleThresholdMinutes: number): {
  */
 async function dispatchDream(
   projectRoot: string,
+  lock: DreamLock,
   sessionId?: string | null,
   inline = false,
 ): Promise<void> {
-  if (dreamInFlight) return;
-  dreamInFlight = true;
-  lastDreamAt = Date.now();
-
   const run = async (): Promise<void> => {
     try {
       const { runConsolidation } = await import('./brain-lifecycle.js');
-      await runConsolidation(projectRoot, sessionId ?? null, 'scheduled');
+      await runConsolidation(projectRoot, sessionId ?? null, 'scheduled', {
+        shouldStop: stopOnLockLoss(lock),
+      });
     } catch (err) {
       console.warn('[dream-cycle] Consolidation failed:', err);
     } finally {
-      dreamInFlight = false;
+      await lock.release();
     }
   };
 
@@ -303,11 +352,15 @@ async function dispatchDream(
 /**
  * Evaluate all three trigger tiers and fire the dream cycle when any triggers.
  *
+ * Never fires while `brain.dream.auto` is off (the default, T13058): the
+ * result is then skipped with {@link AUTO_DREAM_OFF_REASON}.
+ *
  * Tier evaluation order: volume → idle → (cron is timer-based, not checked here).
  *
- * Idempotency guards:
- * - `dreamInFlight` prevents overlapping concurrent runs.
- * - `DREAM_COOLDOWN_MS` (5 min) prevents repeated triggers in a tight loop.
+ * Idempotency guards, both per project store (T14747):
+ * - the store's dream lock prevents overlapping runs in any process;
+ * - `DREAM_COOLDOWN_MS` (5 min) since the store's last consolidation event
+ *   prevents repeated triggers in a tight loop.
  *
  * @param projectRoot - Project root for brain.db resolution.
  * @param opts - Optional tuning parameters.
@@ -322,21 +375,27 @@ export async function checkAndDream(
   const volumeThreshold = opts.volumeThreshold ?? VOLUME_THRESHOLD_DEFAULT;
   const idleThresholdMinutes = opts.idleThresholdMinutes ?? IDLE_MINUTES_DEFAULT;
 
-  // Ensure brain.db is open before calling synchronous trigger helpers.
-  // getBrainDb is idempotent — safe to call when DB is already open.
+  // T13058: automatic runs are off unless brain.dream.auto is true. Checked
+  // here, at the entry every automatic host calls, so no host can bypass it.
+  if (!(await isAutoDreamEnabled(projectRoot))) {
+    return { triggered: false, tier: null, skippedReason: AUTO_DREAM_OFF_REASON };
+  }
+
+  // Open THIS project's store before the synchronous trigger helpers. T14748:
+  // a missing store is skipped with its named reason, never counted as 0 new
+  // observations (opening it would create an empty one).
   try {
-    await getBrainDb(projectRoot);
-  } catch {
-    // If we can't open the DB, triggers can't fire — return skipped
+    await openProjectBrainNativeDb(projectRoot);
+  } catch (err) {
     return {
       triggered: false,
       tier: null,
-      skippedReason: 'brain.db unavailable',
+      skippedReason: err instanceof Error ? err.message : 'brain.db unavailable',
     };
   }
 
-  // Cooldown guard — prevent repeated triggers within DREAM_COOLDOWN_MS
-  const msSinceLastDream = Date.now() - lastDreamAt;
+  // Cooldown guard — the store's last consolidation event (T14747)
+  const msSinceLastDream = minutesSince(getLastConsolidationTimestamp(projectRoot)) * 60_000;
   if (msSinceLastDream < DREAM_COOLDOWN_MS) {
     return {
       triggered: false,
@@ -345,56 +404,49 @@ export async function checkAndDream(
     };
   }
 
-  // Concurrent-run guard
-  if (dreamInFlight) {
-    return {
-      triggered: false,
-      tier: null,
-      skippedReason: 'dream already in flight',
-    };
-  }
+  const volumeCheck = checkVolumeTrigger(projectRoot, volumeThreshold);
+  const idleCheck = volumeCheck.shouldTrigger
+    ? null
+    : checkIdleTrigger(projectRoot, idleThresholdMinutes);
 
-  // Tier 1: Volume threshold
-  const volumeCheck = checkVolumeTrigger(volumeThreshold);
-  if (volumeCheck.shouldTrigger) {
-    await dispatchDream(projectRoot, opts.sessionId, opts.inline);
-    return {
-      triggered: true,
-      tier: 'volume',
-      newObservationCount: volumeCheck.newObservationCount,
-    };
+  if (volumeCheck.shouldTrigger || idleCheck?.shouldTrigger) {
+    // Concurrent-run guard — the store's dream lock, in any process (T14747)
+    const lock = await tryAcquireDreamLock(projectRoot);
+    if (!lock) {
+      return {
+        triggered: false,
+        tier: null,
+        skippedReason: 'dream already in flight (E_DREAM_LOCKED: the store dream lock is held)',
+      };
+    }
+    await dispatchDream(projectRoot, lock, opts.sessionId, opts.inline);
+    return volumeCheck.shouldTrigger
+      ? { triggered: true, tier: 'volume', newObservationCount: volumeCheck.newObservationCount }
+      : { triggered: true, tier: 'idle', idleMinutes: idleCheck?.idleMinutes };
   }
-
-  // Tier 2: Idle detection
-  const idleCheck = checkIdleTrigger(idleThresholdMinutes);
-  if (idleCheck.shouldTrigger) {
-    await dispatchDream(projectRoot, opts.sessionId, opts.inline);
-    return {
-      triggered: true,
-      tier: 'idle',
-      idleMinutes: idleCheck.idleMinutes,
-    };
-  }
+  const idle = idleCheck ?? { idleMinutes: 0 };
 
   // No trigger fired
   return {
     triggered: false,
     tier: null,
-    skippedReason: `volume below threshold (${volumeCheck.newObservationCount}/${volumeThreshold}); idle below threshold (${Math.round(idleCheck.idleMinutes)}/${idleThresholdMinutes} min)`,
+    skippedReason: `volume below threshold (${volumeCheck.newObservationCount}/${volumeThreshold}); idle below threshold (${Math.round(idle.idleMinutes)}/${idleThresholdMinutes} min)`,
     newObservationCount: volumeCheck.newObservationCount,
-    idleMinutes: idleCheck.idleMinutes,
+    idleMinutes: idle.idleMinutes,
   };
 }
 
 /**
  * Manually trigger the full dream cycle immediately.
  *
- * Bypasses all trigger thresholds and cooldown guards. Intended for
- * `cleo memory dream` CLI invocation and test scaffolding.
+ * Bypasses all trigger thresholds and the cooldown, but not the store's
+ * dream lock (T14747). Intended for `cleo memory dream` CLI invocation and
+ * test scaffolding.
  *
  * @param projectRoot - Project root for brain.db resolution.
  * @param sessionId - Active session ID (for Step 9a reward backfill).
  * @returns The RunConsolidationResult from the full pipeline.
+ * @throws CleoError (`E_DREAM_LOCKED`) when another run holds the store's dream lock.
  *
  * @task T628
  */
@@ -402,24 +454,8 @@ export async function triggerManualDream(
   projectRoot: string,
   sessionId?: string | null,
 ): Promise<import('./brain-lifecycle.js').RunConsolidationResult> {
-  const { runConsolidation } = await import('./brain-lifecycle.js');
-  const result = await runConsolidation(projectRoot, sessionId ?? null, 'manual');
-  lastDreamAt = Date.now();
-  return result;
-}
-
-/**
- * Reset in-process dream cycle state.
- *
- * Intended for test teardown only. Clears `lastDreamAt` and `dreamInFlight`.
- * The nightly setTimeout scheduler has been removed — the sentient tick loop
- * is now the canonical trigger host (T996).
- *
- * @internal
- */
-export function _resetDreamState(): void {
-  lastDreamAt = 0;
-  dreamInFlight = false;
+  const { runLockedConsolidation } = await import('./dream-lock.js');
+  return runLockedConsolidation(projectRoot, sessionId ?? null, 'manual');
 }
 
 // ============================================================================
@@ -429,10 +465,8 @@ export function _resetDreamState(): void {
 /**
  * Structured status response from `cleo memory dream --status`.
  *
- * All fields are present in every response. Fields sourced from the in-process
- * module state (`dreamInFlight`, `lastDreamAt`) reflect the state of the current
- * process only; across process restarts the values reset to their defaults.
- * Fields sourced from brain.db (`lastConsolidatedAt`, `observationsSinceLastConsolidation`,
+ * All fields are present in every response. `dreamInFlight` reads the
+ * store's dream lock, so it reports a run in any process (T14747). Fields sourced from brain.db (`lastConsolidatedAt`, `observationsSinceLastConsolidation`,
  * `idleMinutesSinceLastRetrieval`) reflect the persistent on-disk state.
  */
 export interface DreamStatus {
@@ -446,10 +480,14 @@ export interface DreamStatus {
   tickLoopAlive: boolean;
   /** ISO 8601 timestamp of the last sentient tick, or null if never run / unavailable. */
   lastTickAt: string | null;
-  /** Whether a dream cycle is currently running in this process. */
+  /** Whether a dream or maintain run holds this store's dream lock, in any process. */
   dreamInFlight: boolean;
   /** Last error message encountered by the dream cycle, if any. */
   lastError: string | null;
+  /** Whether automatic dream runs are on (`brain.dream.auto`, T13058). */
+  autoDreamEnabled: boolean;
+  /** Why automatic runs are skipped, or null when they are on (T13058). */
+  autoDreamSkippedReason: string | null;
   /**
    * `true` when the dream cycle is considered overdue:
    *   - More than `volumeThreshold * 5` new observations since last consolidation, OR
@@ -462,10 +500,11 @@ export interface DreamStatus {
  * Return the current dream-cycle engine liveness status.
  *
  * Used by `cleo memory dream --status` to check whether the consolidation
- * pipeline is running at a healthy cadence. Exits with code 1 when `isOverdue=true`.
+ * pipeline is running at a healthy cadence. Read-only: the command reports
+ * `isOverdue` in its payload and exits 0 (T13058).
  *
  * @param projectRoot - Absolute path to the CLEO project root.
- * @returns DreamStatus with all 8 named fields populated.
+ * @returns DreamStatus with every named field populated.
  *
  * @task T1895
  */
@@ -474,10 +513,14 @@ export async function getDreamStatus(projectRoot: string): Promise<DreamStatus> 
   const OVERDUE_AGE_HOURS = 24;
   const TICK_ALIVE_WINDOW_MINUTES = 90;
 
-  // Ensure brain.db is open so synchronous helpers can access it.
+  const autoDreamEnabled = await isAutoDreamEnabled(projectRoot);
+  const autoDreamSkippedReason = autoDreamEnabled ? null : AUTO_DREAM_OFF_REASON;
+
+  // Open THIS project's store so synchronous helpers can read it (T14748: a
+  // missing store is reported by name, not as zero observations).
   try {
-    await getBrainDb(projectRoot);
-  } catch {
+    await openProjectBrainNativeDb(projectRoot);
+  } catch (err) {
     // DB unavailable — return degraded status
     return {
       lastConsolidatedAt: null,
@@ -485,15 +528,17 @@ export async function getDreamStatus(projectRoot: string): Promise<DreamStatus> 
       idleMinutesSinceLastRetrieval: 0,
       tickLoopAlive: false,
       lastTickAt: null,
-      dreamInFlight,
-      lastError: 'brain.db unavailable',
+      dreamInFlight: await isDreamLocked(projectRoot),
+      lastError: err instanceof Error ? err.message : 'brain.db unavailable',
+      autoDreamEnabled,
+      autoDreamSkippedReason,
       isOverdue: false,
     };
   }
 
-  const lastConsolidatedAt = getLastConsolidationTimestamp();
-  const { newObservationCount } = checkVolumeTrigger(1);
-  const { idleMinutes } = checkIdleTrigger(IDLE_MINUTES_DEFAULT);
+  const lastConsolidatedAt = getLastConsolidationTimestamp(projectRoot);
+  const { newObservationCount } = checkVolumeTrigger(projectRoot, 1);
+  const { idleMinutes } = checkIdleTrigger(projectRoot, IDLE_MINUTES_DEFAULT);
 
   // Tick loop alive check — read sentient state file (best-effort)
   let tickLoopAlive = false;
@@ -537,8 +582,10 @@ export async function getDreamStatus(projectRoot: string): Promise<DreamStatus> 
     idleMinutesSinceLastRetrieval: idleMinutes,
     tickLoopAlive,
     lastTickAt,
-    dreamInFlight,
+    dreamInFlight: await isDreamLocked(projectRoot),
     lastError: null,
+    autoDreamEnabled,
+    autoDreamSkippedReason,
     isOverdue: overdueByVolume || overdueByAge,
   };
 }

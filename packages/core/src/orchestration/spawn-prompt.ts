@@ -42,7 +42,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getProviderAskTool } from '@cleocode/caamp';
-import type { LeanLevel, Task } from '@cleocode/contracts';
+import type { AgentSpawnCapability, LeanLevel, Task } from '@cleocode/contracts';
+import type { ProjectWorkerPolicy } from '@cleocode/contracts/config/worker-policy.js';
+import type {
+  SpawnProtocolResolution,
+  SpawnWorkerSession,
+} from '@cleocode/contracts/spawn-types.js';
 import { subjectSlug } from '../docs/doc-name-rule.js';
 import { normalizeSlug } from '../docs/slug-normalize.js';
 import { provisionIsolatedShell } from '../sdk/isolation.js';
@@ -52,6 +57,7 @@ import {
   buildBudgetedPsycheMemoryBlock,
   relevanceContextFromTask,
 } from './psyche-memory-budget.js';
+import { buildProjectWorkerPolicyBlock } from './worker-policy.js';
 
 /**
  * Locate `packages/core/templates/CLEO-INJECTION.md` at runtime.
@@ -236,14 +242,20 @@ export const ALL_SPAWN_PROTOCOL_PHASES: readonly SpawnProtocolPhase[] = [
  * Absolute paths (test-runs dir, output dir) are resolved by the
  * caller against the orchestrator's project root so the subagent never has
  * to guess. Manifest storage is SQLite (`pipeline_manifest`) — not a file
- * path (ADR-027 §6.2, T1096). The session id is threaded from `session.status` so the subagent
- * logs every mutation against the orchestrator's active session.
+ * path (ADR-027 §6.2, T1096). The allocated worker identity is threaded from
+ * requireSpawnSession so the subagent preserves its existing claim and session.
  */
 export interface BuildSpawnPromptInput {
   /** Full task record as loaded from the store. */
   task: Task;
   /** Dispatched protocol phase (auto-selected or overridden). */
   protocol: SpawnProtocolPhase | string;
+  /** Protocol authority and disagreements from the canonical resolver. */
+  protocolResolution?: SpawnProtocolResolution;
+  /** Allocated worker identity; takes precedence over legacy sessionId/agentId. */
+  workerSession?: SpawnWorkerSession;
+  /** Coordinator session for reference only, never a worker command binding. */
+  coordinatorSessionId?: string | null;
   /** Tier 0/1/2 — defaults to {@link DEFAULT_SPAWN_TIER}. */
   tier?: SpawnTier;
   /** Absolute project root. */
@@ -263,6 +275,8 @@ export interface BuildSpawnPromptInput {
    * Callers resolve it with `effectiveLeanLevel`. Defaults to `full`.
    */
   leanLevel?: LeanLevel;
+  /** Resolved project worker policy, applied identically at every tier and harness. */
+  workerPolicy?: ProjectWorkerPolicy;
   /**
    * Per-agent identity handle for the spawned task (T11343).
    *
@@ -336,6 +350,15 @@ export interface BuildSpawnPromptInput {
    * @task T13943
    */
   leadMailbox?: string;
+  /**
+   * Whether `orchestrate.leadWorker.v1` is on. With it on and a
+   * {@link leadMailbox} known, a tier-0 prompt (which has no Agent
+   * Coordination section) carries one line naming the lead mailbox and how to
+   * report. Off or absent leaves tier 0 unchanged.
+   *
+   * @task T14429
+   */
+  leadWorkerV1?: boolean;
   /**
    * Compact orchestration dashboard summary.
    *
@@ -1175,7 +1198,12 @@ export function readProjectCommands(projectRoot: string): ProjectCommands {
  * its build, its lint and typecheck through `tool:` atoms, and its test
  * command; nothing another project declares.
  */
-function buildQualityGateBlock(taskId: string, commands: ProjectCommands): string {
+function buildQualityGateBlock(
+  taskId: string,
+  commands: ProjectCommands,
+  policy?: ProjectWorkerPolicy,
+): string {
+  const ciOnly = policy?.verification?.full === 'ci';
   const testLine = commands.test
     ? `This project's test command is \`${commands.test}\`${commands.affectedTest ? ` and its affected-only command is \`${commands.affectedTest}\`` : ''} (\`.cleo/project-context.json\`).`
     : `This project declares no \`testing.command\` in \`.cleo/project-context.json\`; \`cleo done ${taskId} --plan\` names what to run.`;
@@ -1183,16 +1211,28 @@ function buildQualityGateBlock(taskId: string, commands: ProjectCommands): strin
     '## Quality Gates (before you open the PR, or before `cleo complete` for no-PR work)',
     '',
     '```bash',
-    ...(commands.build
+    ...(!ciOnly && commands.build
       ? [`cleo run --wait --class full-build -- ${commands.build}   # the project's build`]
       : []),
-    `cleo verify ${taskId} --gate qaPassed --evidence "tool:lint;tool:typecheck"   # the project's own lint and typecheck`,
+    ...(!ciOnly
+      ? [
+          `cleo verify ${taskId} --gate qaPassed --evidence "tool:lint;tool:typecheck"   # the project's own lint and typecheck`,
+        ]
+      : []),
     'git diff --stat HEAD   # verify the diff matches the story',
     '```',
     '',
     GOVERNED_HEAVY_WORK_LINE,
     '',
-    `Tests (zero new failures vs the default branch): ${testLine} While iterating, run only the failing or changed test files. Record evidence once (\`cleo done ${taskId} --plan\` picks for you): \`ci:<pr>\` when the PR merged and the project sets \`evidence.ciSatisfies\`; otherwise \`tool:test-affected\` when \`testing.affectedCommand\` is configured, else a targeted \`test-run:<json>\` or \`tool:test\`. Never run the full suite manually; with \`testing.affectedCommand\` configured, a full \`tool:test\` is only for root-config changes.`,
+    ...(ciOnly
+      ? [
+          `Full verification runs in required CI: ${commands.build ? `build (\`${commands.build}\`), ` : ''}full tests${commands.test ? ` (\`${commands.test}\`)` : ''}, whole-project lint and typecheck. Do not run these locally.`,
+          `Local checks use \`cleo run --wait --class test -- <scoped-test-command>\`. ${policy?.verification?.local === 'single-file' ? 'Run one changed or failing test file per invocation; do not substitute an affected suite.' : 'Run affected tests only.'}${commands.affectedTest ? ` Use this project's \`testing.affectedCommand\` (\`${commands.affectedTest}\`), resolving its declared placeholders according to the project runner; ${policy?.verification?.local === 'single-file' ? 'the resolved command must select exactly one test file' : 'select only affected tests'}.` : " Select the project runner's file-scoped command before running it."} Formatting/lint may target changed files only.`,
+          `Evidence is still required: \`cleo done ${taskId} --plan\` names every gate. Merged green CI may satisfy \`testsPassed\` and \`qaPassed\` via \`ci:<pr>\` only when the project enables \`evidence.ciSatisfies\`; otherwise retain applicable scoped evidence and leave unproven gates open. CI placement never waives a gate or authorizes a contradictory local full run.`,
+        ]
+      : [
+          `Tests (zero new failures vs the default branch): ${testLine} While iterating, run only the failing or changed test files. Record evidence once (\`cleo done ${taskId} --plan\` picks for you): \`ci:<pr>\` when the PR merged and the project sets \`evidence.ciSatisfies\`; otherwise \`tool:test-affected\` when \`testing.affectedCommand\` is configured, else a targeted \`test-run:<json>\` or \`tool:test\`. Never run the full suite manually; with \`testing.affectedCommand\` configured, a full \`tool:test\` is only for root-config changes.`,
+        ]),
     '',
     'If ANY gate fails, fix it before completing. Do not bypass. Do not `--no-verify`. Do not amend published commits.',
   ].join('\n');
@@ -1266,8 +1306,12 @@ export function resolveSpawnReturnContract(protocol: string): SpawnReturnContrac
 }
 
 /**
- * Build the return-format contract — the compressed cavecrew-style block the
- * subagent returns (T12521). Validators also accept the legacy one-liner
+ * Build the return-format contract — the worker report the subagent returns:
+ * one conclusion, the blocker, and proof lines, at most 100 words (T14361;
+ * compressed head line from T12521). The lead hands it to
+ * `cleo done --report`, which refuses it without proof (`checkWorkerReport`
+ * in `orchestrate/worker-report.ts`). Validators also accept the T12521
+ * `commits:`/`gates:` lines and the legacy one-liner
  * `<Type> <status>. Manifest appended to pipeline_manifest.` (see
  * `parseReturnMessage` in `validation/protocol-common.ts`).
  */
@@ -1276,16 +1320,16 @@ function buildReturnFormatBlock(protocol: string, askProviderId?: string): strin
   return [
     '## Return Format Contract (MANDATORY)',
     '',
-    'Return EXACTLY this block. No findings, no diffs, no prose.',
+    'Return ONLY this block, ≤100 words; no findings or diffs (detail → PR body).',
     '',
     '```',
     `${type} <complete|partial|blocked>. manifest:<entryId>`,
-    'commits: <sha7,sha7|none>',
-    'gates: <gate>=<pass|fail|skip> ...',
-    'blocker: <≤12 words|none>',
+    'conclusion: <result>',
+    'blocker: <none|why>',
+    'proof: <cmd> => exit <n>|<PR|sha|file>',
     '```',
     '',
-    'blocker: none when complete; required when partial/blocked. Findings → manifest, task record, commits.',
+    'blocker: none when complete; required when partial/blocked. No proof: line → `cleo done --report` refuses it.',
     buildHitlLine(type, askProviderId),
   ].join('\n');
 }
@@ -1345,26 +1389,39 @@ function buildFilePathsBlock(outputDir: string, testRunsDir: string): string {
   ].join('\n');
 }
 
-/** Build the session-linkage block — thread orchestrator session id to subagent. */
-function buildSessionBlock(sessionId: string | null | undefined, agentId: string): string {
+/** Bind every worker command to its preallocated session and existing claim. */
+function buildSessionBlock(
+  taskId: string,
+  sessionId: string | null | undefined,
+  agentId: string,
+  coordinatorSessionId?: string | null,
+  role: AgentSpawnCapability = 'worker',
+): string {
   if (!sessionId) {
     return [
       '## Session Linkage',
       '',
-      'No active orchestrator session was found at spawn time. Before running any mutation, start one with:',
-      '',
-      '```bash',
-      'cleo session start --scope global --name "<descriptive name>"',
-      '```',
+      'No allocated worker session was supplied. Return blocked to the coordinator before any mutation; do not start a session or claim the task.',
     ].join('\n');
   }
+  const commandBinding = Object.entries({
+    CLEO_SESSION_ID: sessionId,
+    CLEO_AGENT_ID: agentId,
+    CLEO_AGENT_ROLE: role,
+  })
+    .map(([key, value]) => `${key}='${value.replaceAll("'", "'\\''")}'`)
+    .join(' ');
   return [
     '## Session Linkage',
     '',
-    `- **Orchestrator Session**: \`${sessionId}\``,
-    '- Log every mutation (task start/complete, memory observe, verify) against THIS session. Do not start a new one unless explicitly told.',
-    `- **Agent identity**: begin every Bash call with \`export CLEO_AGENT_ID=${agentId}\`. Agents sharing one harness session keep separate claims and focus only when each names itself (T14269); without it your \`cleo start\` acts as the orchestrator.`,
-    '- If the session has ended by the time you run, the orchestrator will hand you a new one via `cleo orchestrate handoff`.',
+    `- **Worker Session**: \`${sessionId}\``,
+    ...(coordinatorSessionId
+      ? [`- **Coordinator Session (reference only)**: \`${coordinatorSessionId}\``]
+      : []),
+    '- The task is already claimed under your allocated worker session and agent identity. Do not start another session, re-claim the task, or force-claim it.',
+    '- These allocated-worker instructions take precedence over generic session-start or task-start recipes in embedded skills.',
+    `- **Command binding**: begin every Bash call with \`export ${commandBinding}\`. This also applies without a worktree; keep the Worktree Setup Step 1 prefix when present.`,
+    `- Your claim lease renews with every CLEO command and shell command you run. If it still reads expired, renew it yourself and carry on: \`cleo claim ${taskId} --renew\`. Return blocked to the coordinator for handoff only when that renewal is refused (\`E_TASK_CLAIMED\`: another session took the task) or your session has ended; never replace either yourself.`,
   ].join('\n');
 }
 
@@ -1550,12 +1607,13 @@ function buildDashboardContextBlock(summary: string): string {
  */
 function buildAgentCoordinationBlock(taskId: string, leadMailbox?: string): string {
   const lead = leadMailbox
-    ? `Your lead's mailbox: \`${leadMailbox}\`. Send your reports and your completion message there.`
+    ? `Your lead's mailbox: \`${leadMailbox}\`. Native workers send reports and completion messages there.`
     : `No lead mailbox was given at spawn: look for it in the task notes (\`cleo show ${taskId} --full\`), otherwise name the gap in your return.`;
   return [
     '## Agent Coordination (AgentMBX)',
     '',
     `Talk to your lead and other agents over AgentMBX, citing \`${taskId}\` in every message. ${lead}`,
+    ORCA_REPORT_TRANSPORT,
     '',
     "1. Identity first: `mbx_whoami`. If it shows no identity, claim one with `mbx_identity` before any other mbx tool. Claude Code Agent-tool subagents share their parent session's identity.",
     '2. `mbx_inbox` at start and after every wait; `mbx_send` to your lead; `mbx_reply` in a thread; `mbx_ack` what you acted on.',
@@ -1564,6 +1622,23 @@ function buildAgentCoordinationBlock(taskId: string, leadMailbox?: string): stri
     'Task state, evidence and results stay in CLEO (`cleo update`, `cleo verify`, `cleo manifest append`); a message never replaces them.',
   ].join('\n');
 }
+
+/**
+ * Build the one-line lead report address for tier-0 prompts under
+ * `orchestrate.leadWorker.v1`, where the Agent Coordination section is absent.
+ *
+ * @param taskId - Task the worker reports on.
+ * @param leadMailbox - AgentMBX mailbox of the spawning lead.
+ * @returns A single Markdown line.
+ * @task T14429
+ */
+function buildTier0LeadReportLine(taskId: string, leadMailbox: string): string {
+  return `Native workers: **Report to your lead:** \`mbx_send\` to \`${leadMailbox}\` (without the MCP server: \`agentmbx send --as <you> --to ${leadMailbox} --subject "${taskId}" -m "<report>"\`) a report of at most 100 words: conclusion, blocker, proof. ${ORCA_REPORT_TRANSPORT}`;
+}
+
+/** Orca transports wake notifications; the durable CLEO outbox owns its sole mailbox report. */
+const ORCA_REPORT_TRANSPORT =
+  'Orca workers: save the exact Return Format Contract in temp/cleo-worker-report.txt, pass its absolute path to worker_done --report-path, and do not separately send it through AgentMBX; the CLEO bridge owns that delivery.';
 
 /** Build the anti-pattern reference. */
 function buildAntiPatternBlock(): string {
@@ -1635,6 +1710,13 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
   const taskId = input.task.id;
   const epicId = input.task.parentId ?? '';
   const protocol = input.protocol;
+  const protocolResolution: SpawnProtocolResolution = input.protocolResolution ?? {
+    protocol,
+    source: 'explicit',
+    conflicts: [],
+  };
+  const sessionId = input.workerSession?.sessionId ?? input.sessionId;
+  const agentId = input.workerSession?.agentId ?? input.agentId ?? `agent-${taskId.toLowerCase()}`;
 
   // Absolute paths resolved against the orchestrator's project root.
   //
@@ -1656,7 +1738,7 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
     OUTPUT_DIR: outputDir,
     TEST_RUNS_DIR: testRunsDir,
     PROJECT_ROOT: input.projectRoot,
-    SESSION_ID: input.sessionId ?? '',
+    SESSION_ID: sessionId ?? '',
     PROTOCOL: protocol,
     TIER: String(tier),
     // T14129: agents record docs under this slug, so it follows the doc naming rule.
@@ -1684,7 +1766,7 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
   // 1. Header              — short banner (id / protocol / tier)
   // 2. Task Identity       — id, title, description, size, AC
   // 3. Return Format       — contract the subagent must honor on exit
-  // 4. Session Linkage     — orchestrator session id
+  // 4. Session Linkage     — allocated worker identity, coordinator reference
   // 5. Worktree Setup      — pre-provisioned path + context-isolation (T1140)
   // 6. File Paths          — absolute paths
   // 7. Stage Guidance      — phase-specific directives
@@ -1697,7 +1779,27 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
   authoredSections.push(buildReturnFormatBlock(protocol, askProviderId));
   authoredSections.push(buildManifestProtocolBlock(taskId, protocol));
   authoredSections.push(
-    buildSessionBlock(input.sessionId, input.agentId ?? `agent-${taskId.toLowerCase()}`),
+    buildSessionBlock(
+      taskId,
+      sessionId,
+      agentId,
+      input.coordinatorSessionId,
+      input.workerSession?.role,
+    ),
+  );
+  authoredSections.push(
+    [
+      `**Protocol authority**: \`${protocolResolution.source}\` selected \`${protocol}\`.`,
+      ...(protocolResolution.pipelineStageSource
+        ? [`Stored stage provenance: \`${protocolResolution.pipelineStageSource}\`.`]
+        : []),
+      ...protocolResolution.conflicts.map((conflict) => `- Protocol disagreement: ${conflict}`),
+      ...(protocolResolution.conflicts.length > 0
+        ? [
+            'An intentional assignment can resolve this with explicit `--protocol`; no classifier decides owner intent.',
+          ]
+        : []),
+    ].join('\n'),
   );
   // Worktree Setup (T1140) — only emitted when the engine provisioned one.
   // Omitted when --no-worktree was passed or worktree creation failed.
@@ -1708,8 +1810,8 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
     // built without an explicit handle still attributes to a stable agent.
     authoredSections.push(
       buildWorktreeSetupBlock(worktreePath, worktreeBranch, taskId, {
-        sessionId: input.sessionId,
-        agentId: input.agentId ?? `agent-${taskId.toLowerCase()}`,
+        sessionId,
+        agentId,
       }),
     );
   }
@@ -1733,6 +1835,9 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
   // AgentMBX; the CONDUIT subscription block it replaces could not run.
   if (tier >= 1) {
     authoredSections.push(buildAgentCoordinationBlock(taskId, input.leadMailbox));
+  } else if (input.leadWorkerV1 === true && input.leadMailbox) {
+    // T14429 — tier 0 stays minimal, but a lead/worker worker needs its address.
+    authoredSections.push(buildTier0LeadReportLine(taskId, input.leadMailbox));
   }
   if (tier >= 1 && input.dashboardSummary) {
     authoredSections.push(buildDashboardContextBlock(input.dashboardSummary));
@@ -1758,7 +1863,9 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
   }
   authoredSections.push(buildStageGuidance(protocol, outputDir));
   authoredSections.push(buildEvidenceGateBlock(taskId));
-  authoredSections.push(buildQualityGateBlock(taskId, readProjectCommands(input.projectRoot)));
+  authoredSections.push(
+    buildQualityGateBlock(taskId, readProjectCommands(input.projectRoot), input.workerPolicy),
+  );
   const leanBlock = buildLeanChangeBlock(input.leanLevel ?? 'full');
   if (leanBlock !== null) authoredSections.push(leanBlock);
 
@@ -1803,6 +1910,9 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
   const authored = authoredSections.join('\n\n');
   const { resolved, unresolved } = resolvePromptTokens(authored, tokens);
 
+  if (input.workerPolicy) {
+    embeddedSections.push(buildProjectWorkerPolicyBlock(input.workerPolicy));
+  }
   const embedded = embeddedSections.join('\n\n');
   const finalPrompt = embedded ? `${resolved}\n\n${embedded}` : resolved;
 

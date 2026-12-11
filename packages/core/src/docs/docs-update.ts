@@ -8,8 +8,8 @@
  *
  * The previous row stays reachable by attachment-id (and by raw sha256) for
  * version history — its slug column is cleared so the UNIQUE index does
- * not trip. No supersession edge is written (callers wanting an explicit
- * lineage edge should use `cleo docs supersede`).
+ * not trip. No supersession edge is written, except by a lifecycle-only
+ * `--status superseded --superseded-by <slug>` (T14657).
  *
  * Each successful update appends one line to
  * `.cleo/audit/docs-versioning.jsonl`. When a second update for the same
@@ -34,9 +34,14 @@ import type {
 import { blobAttachmentSchema } from '@cleocode/contracts/attachment-schema.js';
 import { DOCS_LIFECYCLE_STATUSES } from '@cleocode/contracts/operations/docs.js';
 import { and, eq } from 'drizzle-orm';
+import { shellQuote } from '../lib/shell-quote.js';
 import { pushWarning } from '../output.js';
 import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
 import { fileBytesMatchSha256, readVerifiedBlobBytes } from '../store/blob-keep.js';
+import {
+  conduitAttachments,
+  conduitAttachmentVersions,
+} from '../store/schema/cleo-project/conduit.js';
 import { resolveBoundSession } from '../store/session-store.js';
 import { getDb, getNativeTasksDb } from '../store/sqlite.js';
 import { attachmentRefs, docsAttachments } from '../store/tasks-schema.js';
@@ -49,8 +54,16 @@ import {
   linksJsonOrNull,
 } from './derive-links.js';
 import type { DocUpdatePreview, ProjectDocUpdateInput } from './section-write-path.js';
+import {
+  preserveIncomingSupersessionOnReuse,
+  rehomeSupersessionEdges,
+  supersedeDoc,
+} from './supersede.js';
 import { validateDocBody } from './validate-body.js';
 import { getCanonicalCleoVersion } from './version-ssot.js';
+
+/** Shell quoting for `cleo docs update` fixes, shared with the dispatch handler (T14668). */
+export { shellQuote } from '../lib/shell-quote.js';
 
 /**
  * 5-minute squash window for audit-log entries. A second update for the
@@ -83,7 +96,7 @@ export const DOCS_UPDATE_LIFECYCLE_STATUS_LIST = ALLOWED_STATUSES.join('|');
  *
  * @task T10161
  */
-export type DocsUpdateError =
+export type DocsUpdateError = (
   | { code: 'E_NOT_FOUND'; message: string }
   | { code: 'E_INVALID_INPUT'; message: string }
   | { code: 'E_DOC_SCHEMA_MISMATCH'; message: string; details?: Record<string, unknown> }
@@ -108,7 +121,14 @@ export type DocsUpdateError =
        */
       code: 'E_DOC_BASE_UNSUPPORTED';
       message: string;
-    };
+    }
+) & {
+  /**
+   * A runnable `cleo …` command that resolves the refusal, forwarded as the
+   * LAFS envelope's structured `fix` (T14660). Set on the supersession refusals.
+   */
+  fix?: string;
+};
 
 /**
  * Successful update result returned by {@link updateDocBySlug}.
@@ -174,6 +194,11 @@ export interface DocsUpdateOk {
    * @task T13674
    */
   headVersionUid?: string;
+  /**
+   * Successor slug when this update superseded the doc (`--status superseded
+   * --superseded-by`, T14660), so the dispatch audit names who superseded what.
+   */
+  supersededBy?: string;
   dryRun?: true;
   wouldWrite?: boolean;
   wouldChange?: boolean;
@@ -204,6 +229,8 @@ interface AuditRevision {
   lifecycleStatus: DocsLifecycleStatus;
   /** Agent identity that authored this revision. */
   attachedBy: string;
+  /** Successor slug named by `--superseded-by` with this revision (T14660). */
+  supersededBy?: string;
 }
 
 interface AuditLine {
@@ -333,8 +360,8 @@ function readSquashCandidate(
 /**
  * Append a new audit line to the docs-versioning log (NO squash).
  *
- * Best-effort: write failures swallowed so audit drift never blocks an
- * otherwise-successful update.
+ * Best-effort: a write failure never blocks the committed update, but it
+ * is reported via {@link warnVersioningAppendFailed} (T14664).
  *
  * @internal
  */
@@ -342,17 +369,34 @@ function appendNewAuditLine(auditPath: string, entry: AuditLine): void {
   try {
     mkdirSync(join(auditPath, '..'), { recursive: true });
     appendFileSync(auditPath, `${JSON.stringify(entry)}\n`, { encoding: 'utf-8' });
-  } catch {
-    /* Audit drift is non-fatal. */
+  } catch (cause) {
+    warnVersioningAppendFailed(entry.slug, cause);
   }
+}
+
+/**
+ * Report a docs-versioning revision lost after its update committed: a
+ * `W_DOC_VERSIONING_APPEND_FAILED` warning on the envelope, never a silent
+ * drop (T14664).
+ *
+ * @internal
+ */
+function warnVersioningAppendFailed(slug: string, cause: unknown): void {
+  pushWarning({
+    // @sync-invariant none:local-only the warning reports a lost local audit line after the write committed; nothing is rejected
+    code: 'W_DOC_VERSIONING_APPEND_FAILED',
+    message:
+      `docs update for '${slug}' committed but its revision was not written to ${DOCS_VERSIONING_AUDIT_FILE}: ` +
+      (cause instanceof Error ? cause.message : String(cause)),
+  });
 }
 
 /**
  * Rewrite an audit line in place with a new revision appended. Reads the
  * full file, swaps line `index` for the updated JSON, and writes atomically.
  *
- * Best-effort: rewrite failures swallowed so audit drift never blocks an
- * otherwise-successful update.
+ * Best-effort: a rewrite failure never blocks the committed update, but it
+ * is reported via {@link warnVersioningAppendFailed} (T14664).
  *
  * @internal
  */
@@ -370,8 +414,8 @@ function rewriteAuditLine(auditPath: string, index: number, entry: AuditLine): v
     // Preserve the trailing newline if the original file had one.
     const out = lines.join('\n');
     writeFileSync(auditPath, out, { encoding: 'utf-8' });
-  } catch {
-    /* Audit drift is non-fatal. */
+  } catch (cause) {
+    warnVersioningAppendFailed(entry.slug, cause);
   }
 }
 
@@ -385,6 +429,38 @@ function rewriteAuditLine(auditPath: string, index: number, entry: AuditLine): v
  */
 export function isLifecycleStatus(raw: unknown): raw is DocsLifecycleStatus {
   return typeof raw === 'string' && (ALLOWED_STATUSES as readonly string[]).includes(raw);
+}
+
+/**
+ * The flags of a `cleo docs update` call, re-emitted for its refusal's fix
+ * (every value shell-quoted; `--strict` is appended by the caller). Inline
+ * `--content` becomes `--content -`: the corrected body is piped on stdin.
+ *
+ * @param params - The refused update's parameters.
+ * @returns The flags, each with a leading space; empty when none were given.
+ * @task T14668
+ */
+function strictRerunFlags(params: DocsUpdateParams): string {
+  const flags: string[] = [];
+  if (typeof params.file === 'string' && params.file.length > 0) {
+    flags.push('--file', shellQuote(params.file));
+  } else if (typeof params.content === 'string') {
+    flags.push('--content', '-');
+  }
+  if (params.allowExternal === true) flags.push('--allow-external');
+  if (params.baseVersionUid !== undefined) {
+    flags.push('--base-version-uid', shellQuote(params.baseVersionUid));
+  }
+  if (params.status !== undefined) flags.push('--status', shellQuote(String(params.status)));
+  if (params.supersededBy !== undefined) {
+    flags.push('--superseded-by', shellQuote(params.supersededBy));
+  }
+  if (typeof params.message === 'string') flags.push('--message', shellQuote(params.message));
+  if (typeof params.attachedBy === 'string') {
+    flags.push('--attached-by', shellQuote(params.attachedBy));
+  }
+  if (params.dryRun === true) flags.push('--dry-run');
+  return flags.map((f) => ` ${f}`).join('');
 }
 
 /**
@@ -420,7 +496,14 @@ export async function updateDocBySlug(
 ): Promise<UpdateDocBySlugResult> {
   const requestedSlug = params.slug;
   if (typeof requestedSlug !== 'string' || requestedSlug.length === 0) {
-    return { ok: false, error: { code: 'E_INVALID_INPUT', message: 'slug is required' } };
+    return {
+      ok: false,
+      error: {
+        code: 'E_INVALID_INPUT',
+        message: 'slug is required',
+        fix: 'cleo docs update SLUG --file ./new.md',
+      },
+    };
   }
 
   // At most one of file or content. With neither, `status` alone is a
@@ -431,7 +514,11 @@ export async function updateDocBySlug(
   if (hasFile && hasContent) {
     return {
       ok: false,
-      error: { code: 'E_INVALID_INPUT', message: 'file and content are mutually exclusive' },
+      error: {
+        code: 'E_INVALID_INPUT',
+        message: 'file and content are mutually exclusive',
+        fix: `cleo docs update ${shellQuote(requestedSlug)} --file ./new.md`,
+      },
     };
   }
   const statusOnly = !hasFile && !hasContent;
@@ -441,6 +528,11 @@ export async function updateDocBySlug(
       error: {
         code: 'E_INVALID_INPUT',
         message: 'Provide file or content, or status alone for a lifecycle-only change',
+        // T14660: a bare --superseded-by is missing only its --status.
+        fix:
+          params.supersededBy !== undefined
+            ? `cleo docs update ${shellQuote(requestedSlug)} --status superseded --superseded-by ${shellQuote(params.supersededBy)}`
+            : `cleo docs update ${shellQuote(requestedSlug)} --file ./new.md`,
       },
     };
   }
@@ -462,6 +554,7 @@ export async function updateDocBySlug(
         error: {
           code: 'E_FILE_ERROR',
           message: `Cannot read file: ${params.file} (${cause instanceof Error ? cause.message : String(cause)})`,
+          fix: `cleo docs update ${shellQuote(requestedSlug)} --file ./new.md`,
         },
       };
     }
@@ -479,6 +572,7 @@ export async function updateDocBySlug(
         // @sync-invariant none:input-shape a base cannot anchor a section merge of non-text bytes; refused before any write
         code: 'E_DOC_BASE_UNSUPPORTED',
         message: `--base-version-uid needs a UTF-8 text body; '${params.file}' is not text — omit the base to replace the bytes whole`,
+        fix: `cleo docs update ${shellQuote(requestedSlug)} --file ${shellQuote(params.file as string)}`,
       },
     };
   }
@@ -491,6 +585,21 @@ export async function updateDocBySlug(
       error: {
         code: 'E_INVALID_STATUS',
         message: `status must be one of: ${ALLOWED_STATUSES.join('|')} — got '${String(status)}'`,
+        fix: `cleo docs update ${shellQuote(requestedSlug)} --status draft`,
+      },
+    };
+  }
+  // T14657: a successor is a lifecycle-only supersession, never a content edit
+  // (a content edit would write a superseded row the link does not name).
+  const successorRef = params.supersededBy;
+  if (successorRef !== undefined && (!statusOnly || status !== 'superseded')) {
+    return {
+      ok: false,
+      error: {
+        // @sync-invariant none:input-shape a successor without a lifecycle-only --status superseded is refused before any write
+        code: 'E_INVALID_INPUT',
+        message: `--superseded-by needs --status superseded and no --file or --content — e.g. \`cleo docs update ${shellQuote(requestedSlug)} --status superseded --superseded-by ${shellQuote(successorRef)}\``,
+        fix: `cleo docs update ${shellQuote(requestedSlug)} --status superseded --superseded-by ${shellQuote(successorRef)}`,
       },
     };
   }
@@ -514,17 +623,14 @@ export async function updateDocBySlug(
       error: {
         code: 'E_NOT_FOUND',
         message: `no attachment found with slug '${requestedSlug}' — the slug does not exist in the store and cannot be updated`,
+        fix: `cleo docs add OWNER_ID FILE --slug ${shellQuote(requestedSlug)}`,
       },
     };
   }
   const slug = ref.slug;
   // The row the update re-homes: the live slug's row. Its content is the head's
   // (T13842) unless sync moved the head, when the metadata still lives there.
-  const oldRow =
-    ref.row.slug === slug
-      ? ref.row
-      : ((await db.select().from(docsAttachments).where(eq(docsAttachments.slug, slug)).get()) ??
-        ref.row);
+  const oldRow = ref.ownRow;
 
   // T13674: resolve the declared base BEFORE any write. The base is the
   // conduit version the edit was authored against (the fetch envelope's
@@ -556,6 +662,7 @@ export async function updateDocBySlug(
             (docUid === null
               ? '; the doc has no version history yet: run `cleo docs migrate` to record its current bytes as the head (T14329)'
               : ''),
+          fix: docUid === null ? 'cleo docs migrate' : `cleo docs fetch ${shellQuote(slug)}`,
         },
       };
     }
@@ -570,6 +677,7 @@ export async function updateDocBySlug(
           message:
             `base version '${params.baseVersionUid}' bytes for slug '${slug}' cannot be read ` +
             '(no verified copy in the blob store or the legacy tree) — re-fetch the doc and retry',
+          fix: `cleo docs fetch ${shellQuote(slug)}`,
         },
       };
     }
@@ -586,9 +694,39 @@ export async function updateDocBySlug(
       ok: false,
       error: {
         code: 'E_INVALID_STATUS', // @sync-invariant docs.lifecycle.transitions
-        message: `doc '${slug}' is superseded${oldRow.supersededBy ? ` (by ${oldRow.supersededBy})` : ''}; a superseded doc cannot change its status or content — add the new content as a new doc and supersede again with \`cleo docs supersede ${slug} <new-slug>\``,
+        message: `doc '${slug}' is superseded${oldRow.supersededBy ? ` (by ${oldRow.supersededBy})` : ''}; a superseded doc cannot change its status or content — add the new content as a new doc and name it the successor with \`cleo docs update ${shellQuote(slug)} --status superseded --superseded-by NEW_SLUG\``,
+        fix: `cleo docs update ${shellQuote(slug)} --status superseded --superseded-by NEW_SLUG`,
       },
     };
+  }
+
+  // T14657: resolve the successor (live slug or alias) before any write.
+  let successor: { slug: string; rowId: string } | null = null;
+  if (successorRef !== undefined) {
+    const next = await resolveDocRef(projectRoot, successorRef);
+    if (!next) {
+      return {
+        ok: false,
+        error: {
+          // @sync-invariant none:input-shape an unknown successor slug is refused before any write
+          code: 'E_NOT_FOUND',
+          message: `successor '${successorRef}' does not match any doc — add it first (\`cleo docs add\`), then name it with --superseded-by`,
+          fix: `cleo docs add OWNER_ID FILE --slug ${shellQuote(successorRef)}`,
+        },
+      };
+    }
+    if (next.slug === slug) {
+      return {
+        ok: false,
+        error: {
+          // @sync-invariant none:input-shape a doc cannot supersede itself; refused before any write
+          code: 'E_INVALID_INPUT',
+          message: `doc '${slug}' cannot be its own successor — name the doc that replaces it`,
+          fix: `cleo docs update ${shellQuote(slug)} --status superseded --superseded-by NEW_SLUG`,
+        },
+      };
+    }
+    successor = { slug: next.slug, rowId: next.ownRow.id };
   }
 
   const previousAttachmentId = oldRow.id;
@@ -688,7 +826,10 @@ export async function updateDocBySlug(
     }
   }
   const newSha256 = buf === null ? previousSha256 : sha256Of(buf);
-  const wouldChange = newSha256 !== previousSha256 || oldRow.lifecycleStatus !== status;
+  const wouldChange =
+    newSha256 !== previousSha256 ||
+    oldRow.lifecycleStatus !== status ||
+    (successor !== null && oldRow.supersededBy !== successor.rowId);
 
   // The body schema is checked on new bytes; a lifecycle-only change keeps
   // the stored body, which was checked when it was written.
@@ -701,8 +842,17 @@ export async function updateDocBySlug(
           ok: false,
           error: {
             code: 'E_DOC_SCHEMA_MISMATCH',
-            message: `body for kind '${oldRow.type}' is missing required section(s): ${missingList}`,
+            message:
+              `body for kind '${oldRow.type}' is missing required section(s): ${missingList} — ` +
+              `add a '## <name>' heading for each (${check.missing.map((m) => `## ${m}`).join(', ')}) ` +
+              (hasFile
+                ? 'to the file, then re-run the fix'
+                : 'to the body, then re-run the fix piping the corrected body on stdin') +
+              '. Dropping --strict would write the body as-is with a W_DOC_SCHEMA_MISMATCH warning.',
             details: { kind: oldRow.type, missing: check.missing, strict: true },
+            // T14668: the same --strict update with every original flag; it
+            // succeeds once the body carries the missing sections.
+            fix: `cleo docs update ${shellQuote(slug)}${strictRerunFlags(params)} --strict`,
           },
         };
       }
@@ -746,13 +896,23 @@ export async function updateDocBySlug(
   // operators can see the noop attempt. A lifecycle-only update (no new
   // bytes, T12654) always takes this path.
   if (buf === null || incomingSha256 === previousSha256) {
-    // Only touch lifecycle_status if it actually changes.
-    if (oldRow.lifecycleStatus !== status) {
+    // T14657: a successor writes the same link the deprecated `docs supersede`
+    // did (status, superseded_by and the successor's supersedes, one
+    // transaction, both identity rows mirrored).
+    if (successor !== null) {
+      if (oldRow.lifecycleStatus !== status || oldRow.supersededBy !== successor.rowId) {
+        await supersedeDoc(projectRoot, { oldSlug: slug, newSlug: successor.slug });
+      }
+    } else if (oldRow.lifecycleStatus !== status) {
+      // Only touch lifecycle_status if it actually changes.
       await db
         .update(docsAttachments)
         .set({ lifecycleStatus: status })
         .where(eq(docsAttachments.id, oldRow.id))
         .run();
+      // T14288: the doc's identity row carries its lifecycle too.
+      const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
+      await mirrorConduitDocMeta(projectRoot, { rowId: oldRow.id });
     }
     const { readDocHeadVersionUid } = await import('./fetch-result.js');
     const noopHead = await readDocHeadVersionUid(projectRoot, slug);
@@ -769,6 +929,7 @@ export async function updateDocBySlug(
         ...(params.message !== undefined ? { message: params.message } : {}),
         lifecycleStatus: status,
         attachedBy,
+        ...(successor !== null ? { supersededBy: successor.slug } : {}),
       },
     });
     return {
@@ -786,11 +947,14 @@ export async function updateDocBySlug(
         version: await countDocVersions(projectRoot, slug, oldRow.docVersion),
         squashed,
         summary:
-          status === oldRow.lifecycleStatus
-            ? `slug '${slug}' was left untouched (bytes and lifecycle status unchanged)`
-            : `slug '${slug}' bytes unchanged but lifecycle status changed from '${oldRow.lifecycleStatus}' to '${status}'`,
+          successor !== null
+            ? `slug '${slug}' is superseded by '${successor.slug}' (bytes unchanged)`
+            : status === oldRow.lifecycleStatus
+              ? `slug '${slug}' was left untouched (bytes and lifecycle status unchanged)`
+              : `slug '${slug}' bytes unchanged but lifecycle status changed from '${oldRow.lifecycleStatus}' to '${status}'`,
         ownerVersion: getCanonicalCleoVersion(projectRoot),
         docVersion: oldRow.docVersion,
+        ...(successor !== null ? { supersededBy: successor.slug } : {}),
         ...(noopHead !== undefined ? { headVersionUid: noopHead } : {}),
       },
     };
@@ -838,6 +1002,7 @@ export async function updateDocBySlug(
       error: {
         code: 'E_FILE_ERROR',
         message: `failed to write new blob for slug '${slug}': ${cause instanceof Error ? cause.message : String(cause)}`,
+        fix: 'cleo docs doctor',
       },
     };
   }
@@ -856,6 +1021,7 @@ export async function updateDocBySlug(
         error: {
           code: 'E_FILE_ERROR',
           message: `blob was reported as written for slug '${slug}' but cannot be read back: ${cause instanceof Error ? cause.message : String(cause)}`,
+          fix: 'cleo docs doctor',
         },
       };
     }
@@ -866,6 +1032,7 @@ export async function updateDocBySlug(
         error: {
           code: 'E_FILE_ERROR',
           message: `blob integrity check failed for slug '${slug}': expected sha256 ${newSha256.slice(0, 12)}... but read-back sha256 is ${writtenSha256.slice(0, 12)}... — storage is internally inconsistent`,
+          fix: 'cleo docs doctor',
         },
       };
     }
@@ -891,6 +1058,7 @@ export async function updateDocBySlug(
             // @sync-invariant none:local-only a failed local blob-mirror write rolls the whole update back; no synced row was written
             code: 'E_FILE_ERROR',
             message: `failed to mirror new blob into the blob store for slug '${slug}': ${cause instanceof Error ? cause.message : String(cause)}`,
+            fix: 'cleo docs doctor',
           },
         };
       }
@@ -901,7 +1069,11 @@ export async function updateDocBySlug(
   if (!nativeDb) {
     return {
       ok: false,
-      error: { code: 'E_INVALID_INPUT', message: 'tasks database is not initialised' },
+      error: {
+        code: 'E_INVALID_INPUT',
+        message: 'tasks database is not initialised',
+        fix: 'cleo doctor',
+      },
     };
   }
 
@@ -913,101 +1085,172 @@ export async function updateDocBySlug(
     .where(eq(attachmentRefs.attachmentId, oldRow.id))
     .all();
 
+  // T14288 AC2: the new bytes may already be ANOTHER doc's content (two docs
+  // whose heads are identical). Moving this slug onto that row would take it
+  // from the other doc. A text doc resolves through its identity and head
+  // (the projection below lands the head on these bytes), so it keeps its own
+  // registry row and slug, and the shared content row stays the other doc's.
+  // A binary doc (no projection) keeps the move: it has no identity to
+  // resolve through yet.
+  const sharedRow = await db
+    .select()
+    .from(docsAttachments)
+    .where(eq(docsAttachments.sha256, newSha256))
+    .get();
+  // Returning to shared historical bytes keeps the live identity row too:
+  // re-slugging those bytes could redirect another doc's stale incoming edges.
+  const ownHistory =
+    projectionInput !== null && sharedRow !== undefined
+      ? await db
+          .select({ uid: conduitAttachmentVersions.uid })
+          .from(conduitAttachmentVersions)
+          .innerJoin(
+            conduitAttachments,
+            eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
+          )
+          .where(
+            and(
+              eq(conduitAttachments.slug, slug),
+              eq(conduitAttachmentVersions.contentHash, newSha256),
+            ),
+          )
+          .get()
+      : undefined;
+  const keepsOwnRow =
+    projectionInput !== null &&
+    sharedRow !== undefined &&
+    (ownHistory !== undefined || (sharedRow.slug !== null && sharedRow.slug !== slug));
+
   let newAttachmentId: string;
   try {
     nativeDb.prepare('BEGIN IMMEDIATE').run();
 
-    // 1. Clear the slug on the old row so the UNIQUE INDEX is free.
-    await db
-      .update(docsAttachments)
-      .set({ slug: null })
-      .where(eq(docsAttachments.id, oldRow.id))
-      .run();
-
-    // 2. Insert OR update the new-sha256 row. If a row already exists
-    //    for this sha256 (rare — same bytes already stored under a
-    //    different slug), reuse it and just transfer the slug onto it.
-    const existingNewRow = await db
-      .select()
-      .from(docsAttachments)
-      .where(eq(docsAttachments.sha256, newSha256))
-      .get();
-
-    if (existingNewRow) {
-      newAttachmentId = existingNewRow.id;
+    if (keepsOwnRow && sharedRow) {
+      newAttachmentId = sharedRow.id;
+      // The doc's own row keeps its slug and owners and takes the update's
+      // metadata; the shared content row is left exactly as it was.
       await db
         .update(docsAttachments)
         .set({
-          slug,
-          type: oldRow.type ?? null,
           lifecycleStatus: status,
           docVersion: oldRow.docVersion + 1,
-          topics: oldRow.topics ?? null,
           relatedTasks: derivedRelatedTasks,
-        })
-        .where(eq(docsAttachments.id, existingNewRow.id))
-        .run();
-    } else {
-      newAttachmentId = randomUUID();
-      await db
-        .insert(docsAttachments)
-        .values({
-          id: newAttachmentId,
-          sha256: newSha256,
-          attachmentJson: newAttachmentJson,
-          createdAt: nowIso,
-          refCount: 0,
-          slug,
-          ...(oldRow.type ? { type: oldRow.type } : {}),
-          lifecycleStatus: status,
           ownerVersion: getCanonicalCleoVersion(projectRoot),
-          docVersion: oldRow.docVersion + 1,
-          topics: oldRow.topics ?? null,
-          relatedTasks: derivedRelatedTasks,
         })
+        .where(eq(docsAttachments.id, oldRow.id))
         .run();
-    }
-
-    // 3. Carry every existing ref over to the new row so the slug stays
-    //    reachable from the same owners. We skip rows that already exist
-    //    on the new row (idempotent re-runs).
-    let refsAdded = 0;
-    for (const ref of oldRefs) {
-      const dup = await db
+      const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
+      await mirrorConduitDocMeta(projectRoot, { rowId: oldRow.id });
+      nativeDb.prepare('COMMIT').run();
+    } else {
+      const existingNewRow = await db
         .select()
-        .from(attachmentRefs)
-        .where(
-          and(
-            eq(attachmentRefs.attachmentId, newAttachmentId),
-            eq(attachmentRefs.ownerType, ref.ownerType),
-            eq(attachmentRefs.ownerId, ref.ownerId),
-          ),
-        )
+        .from(docsAttachments)
+        .where(eq(docsAttachments.sha256, newSha256))
         .get();
-      if (dup) continue;
-      await db
-        .insert(attachmentRefs)
-        .values({
-          attachmentId: newAttachmentId,
-          ownerType: ref.ownerType,
-          ownerId: ref.ownerId,
-          attachedAt: nowIso,
-          attachedBy,
-        })
-        .run();
-      refsAdded += 1;
-    }
-    if (refsAdded > 0) {
+      if (existingNewRow && existingNewRow.slug !== slug) {
+        await preserveIncomingSupersessionOnReuse(db, projectRoot, existingNewRow.id, slug);
+      }
+
+      // 1. Clear the slug on the old row so the UNIQUE INDEX is free.
       await db
         .update(docsAttachments)
-        .set({
-          refCount: (existingNewRow?.refCount ?? 0) + refsAdded,
-        })
-        .where(eq(docsAttachments.id, newAttachmentId))
+        .set({ slug: null })
+        .where(eq(docsAttachments.id, oldRow.id))
         .run();
-    }
 
-    nativeDb.prepare('COMMIT').run();
+      // 2. Insert OR update the new-sha256 row. If a row already exists
+      //    for this sha256 (rare — same bytes already stored under a
+      //    different slug), reuse it and just transfer the slug onto it.
+      if (existingNewRow) {
+        newAttachmentId = existingNewRow.id;
+        await db
+          .update(docsAttachments)
+          .set({
+            slug,
+            type: oldRow.type ?? null,
+            lifecycleStatus: status,
+            docVersion: oldRow.docVersion + 1,
+            topics: oldRow.topics ?? null,
+            relatedTasks: derivedRelatedTasks,
+          })
+          .where(eq(docsAttachments.id, existingNewRow.id))
+          .run();
+      } else {
+        newAttachmentId = randomUUID();
+        await db
+          .insert(docsAttachments)
+          .values({
+            id: newAttachmentId,
+            sha256: newSha256,
+            attachmentJson: newAttachmentJson,
+            createdAt: nowIso,
+            refCount: 0,
+            slug,
+            ...(oldRow.type ? { type: oldRow.type } : {}),
+            lifecycleStatus: status,
+            ownerVersion: getCanonicalCleoVersion(projectRoot),
+            docVersion: oldRow.docVersion + 1,
+            topics: oldRow.topics ?? null,
+            relatedTasks: derivedRelatedTasks,
+          })
+          .run();
+      }
+
+      // 3. Carry every existing ref over to the new row so the slug stays
+      //    reachable from the same owners. We skip rows that already exist
+      //    on the new row (idempotent re-runs).
+      let refsAdded = 0;
+      for (const ref of oldRefs) {
+        const dup = await db
+          .select()
+          .from(attachmentRefs)
+          .where(
+            and(
+              eq(attachmentRefs.attachmentId, newAttachmentId),
+              eq(attachmentRefs.ownerType, ref.ownerType),
+              eq(attachmentRefs.ownerId, ref.ownerId),
+            ),
+          )
+          .get();
+        if (dup) continue;
+        await db
+          .insert(attachmentRefs)
+          .values({
+            attachmentId: newAttachmentId,
+            ownerType: ref.ownerType,
+            ownerId: ref.ownerId,
+            attachedAt: nowIso,
+            attachedBy,
+          })
+          .run();
+        refsAdded += 1;
+      }
+      if (refsAdded > 0) {
+        await db
+          .update(docsAttachments)
+          .set({
+            refCount: (existingNewRow?.refCount ?? 0) + refsAdded,
+          })
+          .where(eq(docsAttachments.id, newAttachmentId))
+          .run();
+      }
+
+      // T14565: the doc's supersession edges move with its slug. The new row
+      // takes the old row's pointers, and every doc that names this one (the
+      // docs it superseded, the doc that superseded it) names the new row.
+      const repointed = rehomeSupersessionEdges(db, oldRow.id, newAttachmentId);
+
+      // T14288: the doc's identity row carries the new row's metadata, in the
+      // same transaction (a first update adopts the doc later, in the
+      // projection, with this metadata). T14565: so do the identity rows of
+      // the docs whose pointer just moved.
+      const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
+      await mirrorConduitDocMeta(projectRoot, { rowId: newAttachmentId });
+      for (const rowId of repointed) await mirrorConduitDocMeta(projectRoot, { rowId });
+
+      nativeDb.prepare('COMMIT').run();
+    }
   } catch (err) {
     try {
       nativeDb.prepare('ROLLBACK').run();

@@ -46,6 +46,50 @@ session, `session end` fails with `E_SESSION_UNBOUND` rather than ending the
 newest session. Bind (`cleo session resume <id>`, `CLEO_SESSION_ID=<id>`) or pass
 `--session <id>`. Scripts and CI must export `CLEO_SESSION_ID`.
 
+A spawned worker that exits is retired for you: its session is marked
+`orphaned` and its worktree task locks are released. An Orca worker keeps its
+session while its dispatch holds resources or the session holds any claim on
+an open task, expired included: a follow-up dispatch reopened on it reuses that
+session, renews the claim (`cleo claim <task> --renew`) and retries. It is
+retired on the next observation of its released dispatch once its report is
+ingested and the claim is released or the task closed. Nothing runs when the
+merge sweep releases the claim, so `session gc --workers` is the cleanup path
+for those sessions and for workers that died earlier. Preview, then sweep:
+
+```bash
+cleo session gc --workers --max-age 3 --dry-run   # list only; writes nothing
+cleo session gc --workers --max-age 3             # orphan them, free their worktree locks
+```
+
+`--workers` selects only spawned worker sessions idle past `--max-age` with
+no live claim lease, no live worker pid or agent lease, and every Orca
+dispatch released. It never selects a lead (named by a lead record, spawned
+for an epic or saga, or the spawner of other sessions) or a human session,
+and takes no backup snapshot. Every `session gc` skips the caller's own
+session and any session active in the last hour.
+
+To end many stale sessions of any kind without deleting them (`session gc`
+also removes old ended sessions), bulk-end by idle age:
+
+```bash
+cleo session end --stale 7d --dry-run   # list only (the default); writes nothing
+cleo session end --stale 7d --apply     # mark them ended; one backup for the batch
+```
+
+It selects every active session idle past the age and lists each session it
+keeps with its reason: your own (`caller`), one holding a live claim lease
+(`live-claim`), one a live worker pid or agent lease runs (`live-agent`), one
+with an unreleased Orca dispatch (`orca-custody`, as `session gc --workers`),
+one bound to a harness or shell process (`harness:` / `proc:` binding) whose
+pid is alive with its recorded start time (`live-harness`), and one with a
+terminal binding that records no process to check: a provider session id such
+as `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`, or a pane or tab key with no
+harness binding scoped to it (`liveness-unknown`). A session is ended only
+when every binding names a dead process or it has none; absence of proof never
+ends one. Sessions active within the age or the last hour are never selected. If a write fails partway, the error
+names the sessions already ended, and the batch backup is still taken. Records
+stay; `cleo session resume <id>` reopens one.
+
 ## Research & Manifest Operations
 
 ### Output Requirements

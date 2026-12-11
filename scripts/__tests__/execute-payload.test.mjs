@@ -13,17 +13,21 @@
  * @task gh#1377
  */
 
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it, vi } from 'vitest';
 import {
   checkMetadata,
   checkPackage,
   checkTarball,
   converge,
+  main,
   parseArgs,
   readCreatedAt,
+  readPollSetting,
   readPublishedPackages,
   verifyAll,
 } from '../execute-payload.mjs';
@@ -196,6 +200,38 @@ describe('converge — the shared propagation loop (T13328)', () => {
     });
   });
 
+  it('stops at its deadline even when an attempt never returns (T14646)', async () => {
+    let calls = 0;
+    const started = Date.now();
+    const out = await converge(
+      async () => (++calls === 1 ? { settled: false, value: 'first' } : new Promise(() => {})),
+      { timeoutMs: 200, intervalMs: 10 },
+    );
+    expect(out).toMatchObject({ settled: false, timedOut: true, attempts: 2, value: 'first' });
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it('a registry fetch that hangs cannot hold verifyAll past its budget (T14646)', async () => {
+    const started = Date.now();
+    /** @type {Array<AbortSignal | undefined>} */
+    const signals = [];
+    const results = await verifyAll(['core'], '2026.9.2', {
+      // Ignores its abort signal too: the deadline holds without the fetch's help.
+      fetchImpl: (_url, init) => {
+        signals.push(init?.signal);
+        return new Promise(() => {});
+      },
+      timeoutMs: 200,
+      intervalMs: 10,
+    });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(results[0]).toMatchObject({
+      ok: false,
+      reason: 'no registry answer before the deadline',
+    });
+    expect(signals[0], 'every registry fetch carries its own timeout').toBeInstanceOf(AbortSignal);
+  });
+
   it('a settled first attempt never waits', async () => {
     const clock = fakeClock();
     const out = await converge(async () => ({ settled: true, value: 'ok' }), clock);
@@ -235,6 +271,19 @@ describe('gh#1377 — the package list comes from the SSoT, and an empty scan fa
     expect(pkgs.length).toBeGreaterThan(0);
     expect(pkgs).toContain('cleo');
   });
+
+  it('the pre-CLI gate checks every earlier package from the same SSoT', async () => {
+    const all = await readPublishedPackages();
+    expect(await readPublishedPackages(undefined, 'cleo')).toEqual(
+      all.slice(0, all.indexOf('cleo')),
+    );
+  });
+
+  it.each(['missing-package', 'paths'])('refuses an empty or unknown boundary: %s', async (pkg) => {
+    await expect(readPublishedPackages(undefined, pkg)).rejects.toThrow(
+      'No publish packages precede',
+    );
+  });
 });
 
 describe('arg parsing', () => {
@@ -257,6 +306,25 @@ describe('arg parsing', () => {
   // second copy that let this job verify `latest` during a `beta` release.
   it('leaves --dist-tag empty rather than guessing it', () => {
     expect(parseArgs(['--version', '2026.9.2-beta.1']).distTag).toBe('');
+  });
+
+  it('reads --before-package for the pre-publish gate', () => {
+    expect(parseArgs(['--before-package', 'cleo']).beforePackage).toBe('cleo');
+  });
+
+  it.each([
+    ['--before-package'],
+    ['--before-package', '--version', '2026.11.3'],
+  ])('reports a missing pre-publish package name as a usage error: %j', (...args) => {
+    expect(() => parseArgs(args)).toThrow('--before-package needs a package name');
+    const result = spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL('../execute-payload.mjs', import.meta.url)), ...args],
+      { encoding: 'utf8' },
+    );
+    expect(result.status).toBe(2);
+    expect(result.stderr).toBe('ERROR: --before-package needs a package name\n');
+    expect(result.stdout).toBe('');
   });
 });
 
@@ -306,6 +374,182 @@ function stubFetch4({
     };
   };
 }
+
+describe('T14516 — the stable dependency gate retains per-package convergence times', () => {
+  it('writes and logs every earlier package, without waiting for the unpublished CLI', async () => {
+    const outputDir = await mkdtemp(path.join(tmpdir(), 'ep-before-cli-'));
+    const argv = process.argv;
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(globalThis, 'fetch').mockImplementation(stubFetch4());
+    process.argv = [
+      process.execPath,
+      'execute-payload.mjs',
+      '--version',
+      '2026.9.8',
+      '--dist-tag',
+      'latest',
+      '--before-package',
+      'cleo',
+      '--output-dir',
+      outputDir,
+    ];
+    try {
+      expect(await main()).toBe(0);
+      const summary = JSON.parse(
+        await readFile(path.join(outputDir, 'deploy-summary-2026.9.8.json'), 'utf8'),
+      );
+      const packages = await readPublishedPackages(undefined, 'cleo');
+      expect(summary.verdict).toBe('installable');
+      expect(summary.packages.map((p) => p.name)).toEqual(packages.map((p) => `@cleocode/${p}`));
+      expect(summary.packages.every((p) => p.verified && p.convergedAfterMs >= 0)).toBe(true);
+      expect(log.mock.calls.filter(([line]) => line.includes('installable at +'))).toHaveLength(
+        packages.length,
+      );
+    } finally {
+      process.argv = argv;
+      vi.restoreAllMocks();
+      await rm(outputDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('T14615 — the stable dependency gate waits out a transient tarball 404', () => {
+  /**
+   * Run the wave gate (`--before-package cleo`) against a fake registry whose
+   * `core` tarball answers 404 for its first `failures` HEAD requests.
+   * @param {number} failures - 404s before the tarball is served (Infinity = never).
+   * @param {'stable' | 'candidate'} [gate] - The stable wave gate, or the
+   *   release candidate gate (every package, `canary` dist-tag; T14630).
+   * @returns {Promise<{ exit: number, lines: string[], coreHeads: number }>}
+   */
+  async function runGate(failures, gate = 'stable') {
+    const distTag = gate === 'stable' ? 'latest' : 'canary';
+    const outputDir = await mkdtemp(path.join(tmpdir(), 'ep-t14615-'));
+    const argv = process.argv;
+    const env = { ...process.env };
+    const lines = [];
+    const sink = (/** @type {unknown[]} */ ...a) => lines.push(a.join(' '));
+    vi.spyOn(console, 'log').mockImplementation(sink);
+    vi.spyOn(console, 'error').mockImplementation(sink);
+    const served = stubFetch4({ distTags: { [distTag]: '2026.9.8' } });
+    let coreHeads = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (String(url).endsWith('/core-2026.9.8.tgz') && ++coreHeads <= failures) {
+        return /** @type {Response} */ ({ ok: false, status: 404 });
+      }
+      return served(url, init);
+    });
+    process.env.POSTDEPLOY_TIMEOUT_MS = '200';
+    process.env.POSTDEPLOY_INTERVAL_MS = '1';
+    process.env.POSTDEPLOY_BACKOFF = '2';
+    process.env.POSTDEPLOY_MAX_INTERVAL_MS = '20';
+    process.argv = [
+      process.execPath,
+      'execute-payload.mjs',
+      '--version',
+      '2026.9.8',
+      '--dist-tag',
+      distTag,
+      ...(gate === 'stable' ? ['--before-package', 'cleo'] : []),
+      '--output-dir',
+      outputDir,
+    ];
+    try {
+      return { exit: await main(), lines, coreHeads };
+    } finally {
+      process.argv = argv;
+      process.env = env;
+      vi.restoreAllMocks();
+      await rm(outputDir, { recursive: true, force: true });
+    }
+  }
+
+  it('passes the wave when the tarball 404s twice and then 200s, logging each attempt', async () => {
+    const { exit, lines, coreHeads } = await runGate(2);
+    expect(exit).toBe(0);
+    expect(coreHeads).toBe(3);
+    const attempts = lines.filter((l) => l.includes('not yet installable'));
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).toContain('attempt 1:');
+    expect(attempts[1]).toContain('attempt 2:');
+    for (const line of attempts) expect(line).toContain('core (tarball HTTP 404)');
+    expect(lines.some((l) => l.includes('[OK]   @cleocode/core@2026.9.8'))).toBe(true);
+  });
+
+  it('passes the release candidate gate when the tarball 404s twice and then 200s (T14630)', async () => {
+    const { exit, lines, coreHeads } = await runGate(2, 'candidate');
+    expect(exit).toBe(0);
+    expect(coreHeads).toBe(3);
+    expect(lines.filter((l) => l.includes('not yet installable'))).toHaveLength(2);
+    expect(lines.some((l) => l.includes('[OK]   @cleocode/cleo@2026.9.8'))).toBe(true);
+  });
+
+  it('still fails the wave when the registry never serves the tarball', async () => {
+    const { exit, lines, coreHeads } = await runGate(Number.POSITIVE_INFINITY);
+    expect(exit).toBe(1);
+    expect(coreHeads).toBeGreaterThan(3);
+    expect(lines.some((l) => l.includes('[FAIL] @cleocode/core@2026.9.8  tarball HTTP 404'))).toBe(
+      true,
+    );
+    expect(lines.some((l) => l.includes('NOT INSTALLABLE after') && l.includes('core'))).toBe(true);
+  });
+
+  it('backs off between attempts up to the cap', async () => {
+    /** @type {number[]} */
+    const waits = [];
+    const served = stubFetch4();
+    const results = await verifyAll(['core'], '2026.9.8', {
+      // The tarball is served once four waits have elapsed.
+      fetchImpl: (url, init) =>
+        waits.length < 4 && String(url).endsWith('.tgz')
+          ? Promise.resolve(/** @type {Response} */ ({ ok: false, status: 404 }))
+          : served(url, init),
+      timeoutMs: 600_000,
+      intervalMs: 15_000,
+      backoff: 2,
+      maxIntervalMs: 60_000,
+      sleepImpl: async (ms) => {
+        waits.push(ms);
+      },
+    });
+    expect(results[0].ok).toBe(true);
+    expect(waits).toEqual([15_000, 30_000, 60_000, 60_000]);
+  });
+});
+
+describe('T14630 — a poll setting that would make the loop spin is refused', () => {
+  const script = fileURLToPath(new URL('../execute-payload.mjs', import.meta.url));
+
+  it.each([
+    ['POSTDEPLOY_BACKOFF', ''],
+    ['POSTDEPLOY_BACKOFF', '0'],
+    ['POSTDEPLOY_BACKOFF', '-2'],
+    ['POSTDEPLOY_BACKOFF', '0.5'],
+    ['POSTDEPLOY_BACKOFF', 'two'],
+    ['POSTDEPLOY_MAX_INTERVAL_MS', ''],
+    ['POSTDEPLOY_MAX_INTERVAL_MS', '0'],
+    ['POSTDEPLOY_MAX_INTERVAL_MS', '-1'],
+    ['POSTDEPLOY_MAX_INTERVAL_MS', '60s'],
+  ])('%s=%j exits 2 with a clear error before polling', (name, value) => {
+    const result = spawnSync(
+      process.execPath,
+      [script, '--version', '2026.9.8', '--dist-tag', 'canary'],
+      { encoding: 'utf8', env: { ...process.env, [name]: value } },
+    );
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain(`ERROR: ${name} must be a number`);
+    expect(result.stderr).toContain(JSON.stringify(value));
+    expect(result.stdout).toBe('');
+  });
+
+  it('accepts valid values and falls back when unset', () => {
+    expect(readPollSetting({ POSTDEPLOY_BACKOFF: '2' }, 'POSTDEPLOY_BACKOFF', 1, 1)).toBe(2);
+    expect(readPollSetting({ POSTDEPLOY_BACKOFF: '1' }, 'POSTDEPLOY_BACKOFF', 1, 1)).toBe(1);
+    expect(readPollSetting({}, 'POSTDEPLOY_BACKOFF', 1, 1)).toBe(1);
+    expect(readPollSetting({ X: '60000' }, 'X', Number.POSITIVE_INFINITY)).toBe(60_000);
+    expect(readPollSetting({}, 'X', Number.POSITIVE_INFINITY)).toBe(Number.POSITIVE_INFINITY);
+  });
+});
 
 describe('gh#1474 — dist-tags is a third document and nothing checked it', () => {
   it('REGRESSION: metadata 200 + tarball 200 + STALE dist-tag is NOT installable', async () => {

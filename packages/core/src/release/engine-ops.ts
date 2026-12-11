@@ -17,18 +17,11 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { boundedExecOptions, execGitSync } from '@cleocode/paths';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { discoveryEnv } from '../git/work-tree.js';
-import { getIvtrState } from '../lifecycle/ivtr-loop.js';
 import { getLogger } from '../logger.js';
 import { getProjectRoot } from '../paths.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -56,21 +49,23 @@ const log = getLogger('release');
 // ---------------------------------------------------------------------------
 
 /**
- * Run a `git` invocation with stale-`.git/index.lock` recovery.
+ * Run a `git` invocation that retries on `.git/index.lock` contention.
  *
  * Some developer environments (IDE indexers, shell prompts, status-line
  * scripts) race against the release engine's git operations and momentarily
  * hold the index lock, causing git to fail with
- * `fatal: Unable to create '.git/index.lock': File exists`.
+ * `fatal: Unable to create '.git/index.lock': File exists`. This helper
+ * detects that signature, waits with backoff and retries up to `maxRetries`.
+ * It never deletes a lock another process holds (T14676).
  *
- * The CLEO release pipeline is a long-running multi-step flow — a transient
- * lock contention should not fail the whole release. This helper detects the
- * lock-conflict signature, removes a stale lock file (only if no other git
- * process is observed in stderr), waits briefly, and retries up to `maxRetries`.
+ * The run goes through `execGitSync`, so a timed-out write gets SIGTERM, a
+ * grace period, then SIGKILL, and git removes its own lock. A timeout is
+ * never retried, and it never deletes a lock: a lock still there may belong
+ * to another process, so the timeout error names it instead.
  *
  * @param args Arguments for `git` (e.g. `['add', 'CHANGELOG.md']`).
  * @param opts Options passed to `execFileSync` (cwd, encoding, stdio…).
- * @param maxRetries How many times to retry on a lock conflict (default 3).
+ * @param maxRetries How many times to retry on a lock conflict (default 6).
  * @returns The output of the successful invocation.
  * @throws The last error from `execFileSync` if all retries are exhausted.
  */
@@ -104,28 +99,17 @@ export function runGitWithLockRetry(
       ? withEnv
       : { ...withEnv, timeout: 60_000 };
 
-  // Extract cwd once — used for lock-file cleanup on both timeout and lock errors.
+  // Extract cwd once — the lock path a timed-out run may have left.
   const cwdStr =
     typeof effectiveOpts === 'object' && effectiveOpts !== null && 'cwd' in effectiveOpts
       ? String((effectiveOpts as { cwd?: unknown }).cwd ?? '')
       : '';
-
-  /** Best-effort removal of `.git/index.lock` under `cwdStr`. */
-  const removeStaleLock = (): void => {
-    try {
-      if (cwdStr) {
-        // fs, not `rm -f`: there is no rm on Windows (T12604).
-        rmSync(join(cwdStr, '.git', 'index.lock'), { force: true });
-      }
-    } catch {
-      // ignore — surfacing the primary error is more important
-    }
-  };
+  const lockPath = cwdStr ? join(cwdStr, '.git', 'index.lock') : '';
 
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      return execFileSync('git', [...args], effectiveOpts) as unknown as string;
+      return String(execGitSync(args, effectiveOpts));
     } catch (err: unknown) {
       lastErr = err;
       const errCode = (err as NodeJS.ErrnoException).code ?? '';
@@ -136,9 +120,8 @@ export function runGitWithLockRetry(
             ? err.message
             : String(err);
 
-      // Detect a subprocess timeout (Node.js sets code ETIMEDOUT or kills with SIGTERM).
-      // When git itself hangs (not a lock conflict), we must NOT retry — surface
-      // a clear error immediately and clean up any stale lock file.
+      // A deadline: Node sets code ETIMEDOUT, and execGitSync sets it when its
+      // SIGTERM-then-SIGKILL supervisor timed git out. Never retried.
       const isTimeout =
         errCode === 'ETIMEDOUT' ||
         (err instanceof Error && err.message.includes('spawnSync git ETIMEDOUT')) ||
@@ -146,24 +129,21 @@ export function runGitWithLockRetry(
         (err instanceof Error && (err as { killed?: boolean }).killed === true);
 
       if (isTimeout) {
-        removeStaleLock();
         const cmd = `git ${args.join(' ')}`;
         const timeoutMs =
           typeof effectiveOpts === 'object' && effectiveOpts !== null && 'timeout' in effectiveOpts
             ? ((effectiveOpts as { timeout?: number }).timeout ?? 60_000)
             : 60_000;
         const timeoutSec = Math.round(timeoutMs / 1000);
-        throw new Error(`git timeout after ${timeoutSec}s: ${cmd}`);
+        const lockNote = describeLockAfterTimeout(lockPath);
+        throw new Error(`git timeout after ${timeoutSec}s: ${cmd}${lockNote}`);
       }
 
-      // Only retry on the specific stale-lock signature
+      // Only retry on the lock-contention signature. The lock belongs to
+      // another process (it blocked this one), so it is never deleted here.
       if (!lockErrorPattern.test(stderr) || attempt === maxRetries) {
         throw err;
       }
-
-      // Best-effort: remove a stale lock file if it still exists. We only do
-      // this when the error indicates the lock was the blocker — never blindly.
-      removeStaleLock();
 
       const backoffMs = backoffSchedule[attempt] ?? 4000;
       log.warn(
@@ -176,6 +156,22 @@ export function runGitWithLockRetry(
     }
   }
   throw lastErr ?? new Error('runGitWithLockRetry exhausted retries');
+}
+
+/**
+ * After a timed-out git run, name `.git/index.lock` when it is present, and
+ * remove nothing (T14676). The run's own git got SIGTERM and a grace period,
+ * so it removed its own lock unless SIGKILL was needed; a lock still there may
+ * be that stale lock or a live one another process (an IDE, a concurrent
+ * commit) took meanwhile, and nothing here can tell them apart safely.
+ *
+ * @param lockPath - `<cwd>/.git/index.lock`, or `''` when there is no cwd.
+ * @returns A suffix for the timeout error naming the lock, or `''`.
+ * @task T14676
+ */
+function describeLockAfterTimeout(lockPath: string): string {
+  if (lockPath === '' || !existsSync(lockPath)) return '';
+  return `; ${lockPath} exists and may be stale: remove it only once no git process is running in that repository`;
 }
 
 /**
@@ -223,7 +219,7 @@ export function pollPrMerged(
       raw = execFileSync(
         'gh',
         ['pr', 'view', prUrl, '--json', 'state,mergeCommit'],
-        execOpts,
+        boundedExecOptions(execOpts),
       ) as unknown as string;
     } catch {
       // Transient gh CLI error — keep polling
@@ -291,357 +287,6 @@ async function loadTasks(projectRoot?: string): Promise<ReleaseTaskRecord[]> {
     return (result?.tasks as ReleaseTaskRecord[]) ?? [];
   } catch (error: unknown) {
     throw new Error(`Failed to load task data: ${(error as Error).message}`);
-  }
-}
-
-/**
- * Check IVTR gate for all tasks in a release epic.
- *
- * Returns a list of task IDs whose ivtr_state.currentPhase is not 'released'.
- * An empty list means all tasks are cleared.
- *
- * @task T820 RELEASE-03
- */
-async function checkIvtrGates(
-  taskIds: string[],
-  projectRoot?: string,
-): Promise<{ blocked: string[]; unchecked: string[] }> {
-  const blocked: string[] = [];
-  const unchecked: string[] = [];
-
-  for (const taskId of taskIds) {
-    try {
-      const state = await getIvtrState(taskId, { cwd: projectRoot });
-      if (state === null) {
-        // No IVTR state started — not blocked but flagged as unchecked
-        unchecked.push(taskId);
-      } else if (state.currentPhase !== 'released') {
-        blocked.push(taskId);
-      }
-    } catch {
-      unchecked.push(taskId);
-    }
-  }
-
-  return { blocked, unchecked };
-}
-
-/**
- * Project-relative audit sentinel that proves the IVTR decoupling has run at
- * least once for a project. First-run also appends a JSONL audit row so the
- * decoupling event is traceable (matches the convention used by
- * `force-bypass.jsonl`, `worker-mismatch.jsonl`, etc.).
- *
- * @task T9537
- */
-export const IVTR_DECOUPLED_SENTINEL_FILE = '.cleo/audit/ivtr-decoupled.flag';
-
-/**
- * Project-relative JSONL audit log for IVTR-decoupling events. Appended once
- * on the first {@link releaseShip} invocation per project; subsequent runs are
- * no-ops because the sentinel file already exists.
- *
- * @task T9537
- */
-export const IVTR_DECOUPLED_AUDIT_FILE = '.cleo/audit/ivtr-decoupled.jsonl';
-
-/**
- * Write a one-time audit entry confirming the IVTR gate has been decoupled
- * from the release pipeline per T9537. The sentinel file
- * `.cleo/audit/ivtr-decoupled.flag` prevents re-logging on subsequent runs.
- *
- * Best-effort: never throws — release flow must not fail because the audit
- * directory is read-only or missing.
- *
- * @task T9537
- */
-export function writeIvtrDecouplingAuditOnce(cwd: string, epicId: string): boolean {
-  try {
-    const sentinelPath = join(cwd, IVTR_DECOUPLED_SENTINEL_FILE);
-    if (existsSync(sentinelPath)) {
-      return false;
-    }
-    mkdirSync(dirname(sentinelPath), { recursive: true });
-    const payload = {
-      ts: new Date().toISOString(),
-      event: 'ivtr-decoupled',
-      task: 'T9537',
-      spec: 'SPEC-T9345 §7 / ivtr-conflation-audit.md Priority 1',
-      firstEpic: epicId,
-      message:
-        'IVTR decoupled from release per T9537 (Phase 5 of T9498). task.ivtr_state is observation-only; ADR-051 evidence atoms are the sole gate.',
-    };
-    writeFileSync(sentinelPath, `${JSON.stringify(payload)}\n`, 'utf-8');
-    const auditPath = join(cwd, IVTR_DECOUPLED_AUDIT_FILE);
-    mkdirSync(dirname(auditPath), { recursive: true });
-    appendFileSync(auditPath, `${JSON.stringify(payload)}\n`, 'utf-8');
-    log.info(
-      { audit: 'ivtr-decoupled', task: 'T9537', epicId, sentinel: IVTR_DECOUPLED_SENTINEL_FILE },
-      'IVTR decoupled from release per T9537 — sentinel written.',
-    );
-    return true;
-  } catch (err: unknown) {
-    // Audit writes are best-effort; never fail the release on filesystem errors.
-    log.debug(
-      { audit: 'ivtr-decoupled', task: 'T9537', error: (err as Error).message ?? String(err) },
-      'IVTR-decoupled audit write failed (non-blocking)',
-    );
-    return false;
-  }
-}
-
-/**
- * Build a per-task IVTR status list for the given task IDs.
- *
- * Each entry carries the task ID, current IVTR phase (or null), and whether
- * the task is blocking release.
- */
-async function buildTaskStatusList(
-  taskIds: string[],
-  projectRoot?: string,
-): Promise<Array<{ taskId: string; currentPhase: string | null; blocking: boolean }>> {
-  const result: Array<{ taskId: string; currentPhase: string | null; blocking: boolean }> = [];
-  for (const taskId of taskIds) {
-    try {
-      const state = await getIvtrState(taskId, { cwd: projectRoot });
-      if (state === null) {
-        result.push({ taskId, currentPhase: null, blocking: false });
-      } else {
-        const blocking = state.currentPhase !== 'released';
-        result.push({ taskId, currentPhase: state.currentPhase, blocking });
-      }
-    } catch {
-      result.push({ taskId, currentPhase: null, blocking: false });
-    }
-  }
-  return result;
-}
-
-// ---------------------------------------------------------------------------
-// Exported engine operations
-// ---------------------------------------------------------------------------
-
-/**
- * release.gate — Standalone IVTR phase gate check (RELEASE-03).
- *
- * Inspects all child tasks of the given epic and verifies that every task
- * whose IVTR loop has been started has reached the `released` phase. Tasks
- * without an IVTR loop (docs, chores) are reported as `unchecked` but are
- * NOT blocking.
- *
- * The `--force` flag bypasses the gate with a loud warning (owner-level
- * override only).
- *
- * @param epicId      - Epic whose child tasks are inspected.
- * @param force       - Bypass gate; emits owner-level warning.
- * @param projectRoot - Optional working directory.
- * @returns EngineResult with ReleaseGateCheckResult on success.
- *
- * @task T820 RELEASE-03
- * @task T1416
- */
-export async function releaseGateCheck(
-  epicId: string,
-  force: boolean,
-  projectRoot?: string,
-): Promise<EngineResult> {
-  if (!epicId) {
-    return engineError('E_INVALID_INPUT', 'epicId is required');
-  }
-
-  const cwd = getProjectRoot(projectRoot);
-
-  // Bypass: loud warning, return pass with forcedBypass flag.
-  if (force) {
-    const warning =
-      `IVTR gate check BYPASSED via --force for epic ${epicId}. ` +
-      'This is an owner-level override. All tasks should have reached IVTR released phase before shipping.';
-    log.warn({ epicId, forcedBypass: true }, warning);
-    return {
-      success: true,
-      data: {
-        epicId,
-        passed: true,
-        forcedBypass: true,
-        blocked: [],
-        unchecked: [],
-        tasks: [],
-        summary: warning,
-      },
-    };
-  }
-
-  try {
-    // Load epic child tasks.
-    let epicTaskIds: string[] = [];
-    try {
-      const accessor = await getTaskAccessor(cwd);
-      const epicResult = await accessor.queryTasks({ parentId: epicId });
-      epicTaskIds = ((epicResult?.tasks as Array<{ id: string; type?: string }>) ?? [])
-        .filter((t) => t.type !== 'epic')
-        .map((t) => t.id);
-    } catch {
-      // If task loading fails, treat as no tasks (project may not have them).
-    }
-
-    if (epicTaskIds.length === 0) {
-      return {
-        success: true,
-        data: {
-          epicId,
-          passed: true,
-          forcedBypass: false,
-          blocked: [],
-          unchecked: [],
-          tasks: [],
-          summary: `Epic ${epicId} has no child tasks to check.`,
-        },
-      };
-    }
-
-    const { blocked, unchecked } = await checkIvtrGates(epicTaskIds, projectRoot);
-    const released = epicTaskIds.filter((id) => !blocked.includes(id) && !unchecked.includes(id));
-    const passed = blocked.length === 0;
-
-    // Build per-task status array.
-    const tasks = await buildTaskStatusList(epicTaskIds, projectRoot);
-
-    const summary = passed
-      ? unchecked.length > 0
-        ? `IVTR gate passed for epic ${epicId}. ${released.length} task(s) released, ${unchecked.length} unchecked (non-blocking).`
-        : `IVTR gate passed for epic ${epicId}. All ${released.length} task(s) are in released phase.`
-      : `IVTR gate FAILED for epic ${epicId}. ${blocked.length} task(s) not yet released: ${blocked.join(', ')}.` +
-        ` These tasks carry IVTR state from the retired IVTR loop (T11896); no command drives it now. Report them to the owner.`;
-
-    if (!passed) {
-      return engineError('E_IVTR_INCOMPLETE', summary, {
-        fix: `cleo show ${blocked[0]} --ivtr-history  # inspect the retired IVTR state, then report it to the owner`,
-        details: { blocked, unchecked, epicId, tasks },
-      });
-    }
-
-    return {
-      success: true,
-      data: {
-        epicId,
-        passed,
-        forcedBypass: false,
-        blocked,
-        unchecked,
-        tasks,
-        summary,
-      },
-    };
-  } catch (err: unknown) {
-    return engineError('E_GENERAL', (err as Error).message ?? String(err));
-  }
-}
-
-/**
- * release.ivtr-suggest — IVTR → release auto-suggest (RELEASE-07).
- *
- * Called after an IVTR loop transitions to `released` for a given task.
- * Checks whether all sibling tasks in the parent epic are also released. If
- * so, emits a `suggestedCommand` pointing the operator toward `release ship`.
- *
- * @deprecated As of T9537 (Phase 5 of T9498), the IVTR gate has been
- * decoupled from the release pipeline per SPEC-T9345 §7 / ivtr-conflation-audit.md
- * Priority 1. This function still works for telemetry and external callers,
- * but `releaseShip` no longer reads or recommends it. ADR-051 evidence atoms
- * (validated by `runReleaseGates`) are the sole gate execution surface.
- * Remove in a future major version once all external integrations migrate.
- *
- * @param taskId      - Task that just reached the `released` phase.
- * @param projectRoot - Optional working directory.
- * @returns EngineResult with IvtrAutoSuggestResult data.
- *
- * @task T820 RELEASE-07
- * @task T1416
- * @task T9537 — deprecated marker (decoupled from releaseShip)
- */
-export async function releaseIvtrAutoSuggest(
-  taskId: string,
-  projectRoot?: string,
-): Promise<EngineResult> {
-  if (!taskId) {
-    return engineError('E_INVALID_INPUT', 'taskId is required');
-  }
-
-  const cwd = getProjectRoot(projectRoot);
-
-  try {
-    // Find the parent epic for this task.
-    const accessor = await getTaskAccessor(cwd);
-    const tasks = await accessor.loadTasks([taskId]);
-    const taskRecord = tasks[0];
-
-    if (!taskRecord) {
-      return engineError('E_NOT_FOUND', `Task ${taskId} not found`);
-    }
-
-    const epicId = taskRecord.parentId ?? null;
-
-    if (!epicId) {
-      // No parent epic — standalone task, no suggest possible.
-      return {
-        success: true,
-        data: {
-          taskId,
-          epicId: null,
-          epicFullyReleased: false,
-          suggestedCommand: null,
-          message: `Task ${taskId} has no parent epic. No release suggestion available.`,
-        },
-      };
-    }
-
-    // Load all sibling tasks in the epic.
-    const epicResult = await accessor.queryTasks({ parentId: epicId });
-    const siblings = ((epicResult?.tasks as Array<{ id: string; type?: string }>) ?? []).filter(
-      (t) => t.type !== 'epic',
-    );
-    const siblingIds = siblings.map((t) => t.id);
-
-    if (siblingIds.length === 0) {
-      return {
-        success: true,
-        data: {
-          taskId,
-          epicId,
-          epicFullyReleased: false,
-          suggestedCommand: null,
-          message: `Epic ${epicId} has no child tasks.`,
-        },
-      };
-    }
-
-    // Check IVTR state for all siblings.
-    const { blocked, unchecked } = await checkIvtrGates(siblingIds, projectRoot);
-    const epicFullyReleased = blocked.length === 0 && unchecked.length === 0;
-
-    const suggestedCommand = epicFullyReleased
-      ? `cleo release plan <version> --epic ${epicId} && cleo release open <version>`
-      : null;
-
-    const stillBlocked = blocked.length + unchecked.length;
-    const message = epicFullyReleased
-      ? `All ${siblingIds.length} task(s) in epic ${epicId} have reached IVTR released phase. ` +
-        `Next step: run \`${suggestedCommand}\` to publish the release.`
-      : `Task ${taskId} released. ${stillBlocked} sibling task(s) in epic ${epicId} still pending IVTR release ` +
-        `(blocked: ${blocked.length}, unchecked: ${unchecked.length}).`;
-
-    return {
-      success: true,
-      data: {
-        taskId,
-        epicId,
-        epicFullyReleased,
-        suggestedCommand,
-        message,
-      },
-    };
-  } catch (err: unknown) {
-    return engineError('E_GENERAL', (err as Error).message ?? String(err));
   }
 }
 
@@ -832,7 +477,7 @@ export async function releaseRollbackFull(
   try {
     // Step 1: Delete remote git tag (best-effort; may not exist if push failed)
     try {
-      execFileSync('git', ['push', 'origin', `--delete`, gitTag], gitCwd);
+      execGitSync(['push', 'origin', `--delete`, gitTag], gitCwd);
       steps.push(`Deleted remote tag ${gitTag}`);
     } catch (err: unknown) {
       const msg =
@@ -848,7 +493,7 @@ export async function releaseRollbackFull(
 
     // Step 2: Delete local git tag
     try {
-      execFileSync('git', ['tag', '-d', gitTag], gitCwd);
+      execGitSync(['tag', '-d', gitTag], gitCwd);
       steps.push(`Deleted local tag ${gitTag}`);
     } catch (err: unknown) {
       const msg =
@@ -864,14 +509,14 @@ export async function releaseRollbackFull(
       const logOut = execFileSync(
         'git',
         ['log', '--oneline', '--grep', `release: ship v${version}`, '-1'],
-        gitCwd,
+        boundedExecOptions(gitCwd),
       )
         .toString()
         .trim();
 
       if (logOut) {
         revertSha = logOut.split(' ')[0];
-        execFileSync('git', ['revert', '--no-edit', revertSha!], gitCwd);
+        execGitSync(['revert', '--no-edit', revertSha!], gitCwd);
         steps.push(`Reverted release commit ${revertSha}`);
       } else {
         steps.push(`No release commit found for ${version} — skipping revert`);
@@ -1005,12 +650,16 @@ export async function releasePush(
     // Capture commit SHA for provenance and update the manifest
     let commitSha: string | undefined;
     try {
-      commitSha = execFileSync('git', ['rev-parse', 'HEAD'], {
-        cwd: getProjectRoot(projectRoot),
-        encoding: 'utf-8',
-        stdio: 'pipe',
-        timeout: 60_000,
-      })
+      commitSha = execFileSync(
+        'git',
+        ['rev-parse', 'HEAD'],
+        boundedExecOptions({
+          cwd: getProjectRoot(projectRoot),
+          encoding: 'utf-8',
+          stdio: 'pipe',
+          timeout: 60_000,
+        }),
+      )
         .toString()
         .trim();
     } catch {
@@ -1106,7 +755,7 @@ export async function releasePrStatus(
     const viewResult = spawnSync(
       'gh',
       ['pr', 'view', releaseBranch, '--json', 'url', '--jq', '.url'],
-      { cwd, encoding: 'utf-8', timeout: 15_000 },
+      boundedExecOptions({ cwd, encoding: 'utf-8', timeout: 15_000 }),
     );
     if (viewResult.status === 0 && viewResult.stdout.trim()) {
       prUrl = viewResult.stdout.trim();
@@ -1127,7 +776,7 @@ export async function releasePrStatus(
     const checksResult = spawnSync(
       'gh',
       ['pr', 'checks', prUrl, '--json', 'name,status,conclusion'],
-      { cwd, encoding: 'utf-8', timeout: 30_000 },
+      boundedExecOptions({ cwd, encoding: 'utf-8', timeout: 30_000 }),
     );
     if (checksResult.status === 0 && checksResult.stdout) {
       const raw = JSON.parse(checksResult.stdout) as Array<{

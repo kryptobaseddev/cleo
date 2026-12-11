@@ -46,8 +46,7 @@
   },
 
   "hierarchy": {
-    "maxDepth": 3,
-    "maxSiblings": 0
+    "maxDepth": 3
   },
 
   "defaults": {
@@ -92,7 +91,7 @@
     "suppressDuration": 0
   },
 
-  "orchestrator": {
+  "orchestrate": {
     "contextThresholds": {
       "warning": 70,
       "critical": 80

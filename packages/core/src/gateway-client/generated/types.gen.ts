@@ -245,10 +245,6 @@ export type QueryTasksShowData = {
          */
         history?: boolean;
         /**
-         * Include IVTR phase chain history in the response
-         */
-        'ivtr-history'?: boolean;
-        /**
          * Expand relation/doc lists while preserving compact MVI counts
          */
         relations?: boolean;
@@ -1844,179 +1840,6 @@ export type QueryOrchestrateEventsResponses = {
 };
 
 export type QueryOrchestrateEventsResponse = QueryOrchestrateEventsResponses[keyof QueryOrchestrateEventsResponses];
-
-export type QueryOrchestrateIvtrStatusData = {
-    body: {
-        /**
-         * taskId parameter
-         */
-        taskId: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/orchestrate/ivtr.status';
-};
-
-export type QueryOrchestrateIvtrStatusResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type QueryOrchestrateIvtrStatusResponse = QueryOrchestrateIvtrStatusResponses[keyof QueryOrchestrateIvtrStatusResponses];
-
-export type MutateOrchestrateIvtrStartData = {
-    body: {
-        /**
-         * taskId parameter
-         */
-        taskId: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/orchestrate/ivtr.start';
-};
-
-export type MutateOrchestrateIvtrStartResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type MutateOrchestrateIvtrStartResponse = MutateOrchestrateIvtrStartResponses[keyof MutateOrchestrateIvtrStartResponses];
-
-export type MutateOrchestrateIvtrNextData = {
-    body: {
-        /**
-         * taskId parameter
-         */
-        taskId: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/orchestrate/ivtr.next';
-};
-
-export type MutateOrchestrateIvtrNextResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type MutateOrchestrateIvtrNextResponse = MutateOrchestrateIvtrNextResponses[keyof MutateOrchestrateIvtrNextResponses];
-
-export type MutateOrchestrateIvtrReleaseData = {
-    body: {
-        /**
-         * taskId parameter
-         */
-        taskId: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/orchestrate/ivtr.release';
-};
-
-export type MutateOrchestrateIvtrReleaseResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type MutateOrchestrateIvtrReleaseResponse = MutateOrchestrateIvtrReleaseResponses[keyof MutateOrchestrateIvtrReleaseResponses];
-
-export type MutateOrchestrateIvtrLoopBackData = {
-    body: {
-        /**
-         * taskId parameter
-         */
-        taskId: string;
-        /**
-         * phase parameter
-         */
-        phase: string;
-        /**
-         * reason parameter
-         */
-        reason: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/orchestrate/ivtr.loop-back';
-};
-
-export type MutateOrchestrateIvtrLoopBackResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type MutateOrchestrateIvtrLoopBackResponse = MutateOrchestrateIvtrLoopBackResponses[keyof MutateOrchestrateIvtrLoopBackResponses];
 
 export type QueryOrchestrateNextData = {
     body?: never;
@@ -11594,34 +11417,6 @@ export type MutateNexusContractsLinkTasksResponses = {
 
 export type MutateNexusContractsLinkTasksResponse = MutateNexusContractsLinkTasksResponses[keyof MutateNexusContractsLinkTasksResponses];
 
-export type MutateNexusConduitScanData = {
-    body?: never;
-    path?: never;
-    query?: never;
-    url: '/v1/nexus/conduit-scan';
-};
-
-export type MutateNexusConduitScanResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type MutateNexusConduitScanResponse = MutateNexusConduitScanResponses[keyof MutateNexusConduitScanResponses];
-
 export type QueryNexusProfileViewData = {
     body?: {
         /**
@@ -12901,313 +12696,6 @@ export type MutateOrchestrateFanoutResponses = {
 
 export type MutateOrchestrateFanoutResponse = MutateOrchestrateFanoutResponses[keyof MutateOrchestrateFanoutResponses];
 
-export type QueryConduitStatusData = {
-    body?: {
-        /**
-         * Agent ID to check (defaults to active agent)
-         */
-        agentId?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/conduit/status';
-};
-
-export type QueryConduitStatusResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type QueryConduitStatusResponse = QueryConduitStatusResponses[keyof QueryConduitStatusResponses];
-
-export type QueryConduitPeekData = {
-    body?: {
-        /**
-         * Agent ID to poll as (defaults to active agent)
-         */
-        agentId?: string;
-        /**
-         * Max messages to fetch (default: 20)
-         */
-        limit?: number;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/conduit/peek';
-};
-
-export type QueryConduitPeekResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type QueryConduitPeekResponse = QueryConduitPeekResponses[keyof QueryConduitPeekResponses];
-
-export type MutateConduitStartData = {
-    body?: {
-        /**
-         * Agent ID to poll as (defaults to active agent)
-         */
-        agentId?: string;
-        /**
-         * Poll interval in milliseconds (default: 5000)
-         */
-        pollIntervalMs?: number;
-        /**
-         * Group conversation IDs to monitor for @mentions
-         */
-        groupConversationIds?: Array<string>;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/conduit/start';
-};
-
-export type MutateConduitStartResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type MutateConduitStartResponse = MutateConduitStartResponses[keyof MutateConduitStartResponses];
-
-export type MutateConduitStopData = {
-    body?: never;
-    path?: never;
-    query?: never;
-    url: '/v1/conduit/stop';
-};
-
-export type MutateConduitStopResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type MutateConduitStopResponse = MutateConduitStopResponses[keyof MutateConduitStopResponses];
-
-export type MutateConduitSendData = {
-    body: {
-        /**
-         * Target agent ID (required if no conversationId)
-         */
-        to?: string;
-        /**
-         * Target conversation ID (required if no to)
-         */
-        conversationId?: string;
-        /**
-         * Message content to send
-         */
-        content: string;
-        /**
-         * Send as this agent (defaults to active agent)
-         */
-        agentId?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/conduit/send';
-};
-
-export type MutateConduitSendResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type MutateConduitSendResponse = MutateConduitSendResponses[keyof MutateConduitSendResponses];
-
-export type MutateConduitPublishData = {
-    body: {
-        /**
-         * Topic to publish to
-         */
-        topicName: string;
-        /**
-         * Message payload (JSON-stringified object)
-         */
-        payload: string;
-        /**
-         * Publish as this agent (defaults to active agent)
-         */
-        agentId?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/conduit/publish';
-};
-
-export type MutateConduitPublishResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type MutateConduitPublishResponse = MutateConduitPublishResponses[keyof MutateConduitPublishResponses];
-
-export type MutateConduitSubscribeData = {
-    body: {
-        /**
-         * Topic to subscribe to
-         */
-        topicName: string;
-        /**
-         * Agent to subscribe (defaults to active agent)
-         */
-        agentId?: string;
-        /**
-         * Optional filter expression (JSON-stringified) for subscription
-         */
-        filter?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/conduit/subscribe';
-};
-
-export type MutateConduitSubscribeResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type MutateConduitSubscribeResponse = MutateConduitSubscribeResponses[keyof MutateConduitSubscribeResponses];
-
-export type QueryConduitListenData = {
-    body: {
-        /**
-         * Topic to poll
-         */
-        topicName: string;
-        /**
-         * Agent to poll as (defaults to active agent)
-         */
-        agentId?: string;
-        /**
-         * Max messages to return (default: 20)
-         */
-        max?: number;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/conduit/listen';
-};
-
-export type QueryConduitListenResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type QueryConduitListenResponse = QueryConduitListenResponses[keyof QueryConduitListenResponses];
-
 export type QueryIntelligencePredictData = {
     body: {
         /**
@@ -14371,6 +13859,14 @@ export type QueryDocsDoctorData = {
          * Comma-separated repair classes to scope the plan (and apply) to, e.g. publication-ledger-drift (T14174)
          */
         only?: string;
+        /**
+         * With archiveInto: the docs_publications path of a gone row whose blob it alone references (T14651)
+         */
+        publication?: string;
+        /**
+         * Archive the only-held blob of the publication row into this adopted doc; the next run prunes the row (T14651)
+         */
+        archiveInto?: string;
     };
     path?: never;
     query?: never;
@@ -14518,6 +14014,14 @@ export type MutateDocsDoctorData = {
          * Comma-separated repair classes to scope the plan (and apply) to, e.g. publication-ledger-drift (T14174)
          */
         only?: string;
+        /**
+         * With archiveInto: the docs_publications path of a gone row whose blob it alone references (T14651)
+         */
+        publication?: string;
+        /**
+         * Archive the only-held blob of the publication row into this adopted doc; the next run prunes the row (T14651)
+         */
+        archiveInto?: string;
     };
     path?: never;
     query?: never;
@@ -14779,6 +14283,10 @@ export type MutateDocsUpdateData = {
          * Override the new lifecycle status. Defaults to "draft" on every update. Alone (no file or content) it changes only the lifecycle status. Valid: draft|proposed|accepted|superseded|archived|deprecated.
          */
         status?: 'draft' | 'proposed' | 'accepted' | 'superseded' | 'archived' | 'deprecated';
+        /**
+         * Slug of the doc that replaces this one (T14657). Use with --status superseded and no file or content: records the successor link (this doc's superseded_by, the successor's supersedes) that `cleo docs supersede` wrote.
+         */
+        supersededBy?: string;
         /**
          * Preview validation and resulting envelope without mutating attachment rows, blob storage, or audit logs.
          */
@@ -15557,146 +15065,6 @@ export type MutateSentientAllowlistRemoveResponses = {
 };
 
 export type MutateSentientAllowlistRemoveResponse = MutateSentientAllowlistRemoveResponses[keyof MutateSentientAllowlistRemoveResponses];
-
-export type QueryReleaseGateData = {
-    body: {
-        /**
-         * Epic ID whose child tasks should be inspected
-         */
-        epicId: string;
-        /**
-         * Bypass the IVTR gate — requires explicit owner confirmation
-         */
-        force?: boolean;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/release/gate/query';
-};
-
-export type QueryReleaseGateResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type QueryReleaseGateResponse = QueryReleaseGateResponses[keyof QueryReleaseGateResponses];
-
-export type MutateReleaseGateData = {
-    body: {
-        /**
-         * Epic ID whose child tasks should be inspected
-         */
-        epicId: string;
-        /**
-         * Bypass the IVTR gate — requires explicit owner confirmation
-         */
-        force?: boolean;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/release/gate/mutate';
-};
-
-export type MutateReleaseGateResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type MutateReleaseGateResponse = MutateReleaseGateResponses[keyof MutateReleaseGateResponses];
-
-export type QueryReleaseIvtrSuggestData = {
-    body: {
-        /**
-         * Task ID that just reached the released phase
-         */
-        taskId: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/release/ivtr-suggest/query';
-};
-
-export type QueryReleaseIvtrSuggestResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type QueryReleaseIvtrSuggestResponse = QueryReleaseIvtrSuggestResponses[keyof QueryReleaseIvtrSuggestResponses];
-
-export type MutateReleaseIvtrSuggestData = {
-    body: {
-        /**
-         * Task ID that just reached the released phase
-         */
-        taskId: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/v1/release/ivtr-suggest/mutate';
-};
-
-export type MutateReleaseIvtrSuggestResponses = {
-    /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
-     */
-    200: {
-        success: true;
-        data: {
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type MutateReleaseIvtrSuggestResponse = MutateReleaseIvtrSuggestResponses[keyof MutateReleaseIvtrSuggestResponses];
 
 export type MutateReleasePlanData = {
     body: {
@@ -16604,6 +15972,133 @@ export type MutateWorktreeForceUnlockResponses = {
 
 export type MutateWorktreeForceUnlockResponse = MutateWorktreeForceUnlockResponses[keyof MutateWorktreeForceUnlockResponses];
 
+export type MutateWorktreePreserveReportsData = {
+    body?: {
+        /**
+         * Report what would be preserved without writing
+         */
+        dryRun?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/worktree/preserveReports';
+};
+
+export type MutateWorktreePreserveReportsResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateWorktreePreserveReportsResponse = MutateWorktreePreserveReportsResponses[keyof MutateWorktreePreserveReportsResponses];
+
+export type MutateWorktreePublishData = {
+    body?: {
+        /**
+         * Task id; derived from the task/T#### branch when omitted
+         */
+        taskId?: string;
+        /**
+         * Task worktree; defaults to the current directory
+         */
+        path?: string;
+        /**
+         * PR base branch; defaults to origin default branch
+         */
+        base?: string;
+        /**
+         * PR title
+         */
+        title?: string;
+        /**
+         * Push only; open no PR
+         */
+        noPr?: boolean;
+        /**
+         * Report what would happen without pushing
+         */
+        dryRun?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/worktree/publish';
+};
+
+export type MutateWorktreePublishResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateWorktreePublishResponse = MutateWorktreePublishResponses[keyof MutateWorktreePublishResponses];
+
+export type MutateWorktreeSweepMergedData = {
+    body?: {
+        /**
+         * List what would be rescued and removed without touching anything
+         */
+        dryRun?: boolean;
+        /**
+         * Lane name for rescue branches (default: project folder name)
+         */
+        lane?: string;
+        /**
+         * Also delete merged task branches on origin (default true)
+         */
+        remote?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/worktree/sweepMerged';
+};
+
+export type MutateWorktreeSweepMergedResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateWorktreeSweepMergedResponse = MutateWorktreeSweepMergedResponses[keyof MutateWorktreeSweepMergedResponses];
+
 export type MutateWorktreeAdoptData = {
     body: {
         /**
@@ -16650,11 +16145,15 @@ export type MutateWorktreeAdoptResponses = {
 export type MutateWorktreeAdoptResponse = MutateWorktreeAdoptResponses[keyof MutateWorktreeAdoptResponses];
 
 export type MutateWorktreeDestroyData = {
-    body: {
+    body?: {
         /**
-         * Task ID whose XDG worktree should be destroyed (e.g. T9805).
+         * Task ID whose XDG worktree should be destroyed (e.g. T9805). Give it or worktreePath, not both.
          */
-        taskId: string;
+        taskId?: string;
+        /**
+         * Exact path of a registered linked worktree to destroy, for one no task id names such as a detached HEAD (T14627). CLI: --path.
+         */
+        worktreePath?: string;
         /**
          * Force removal even when the worktree has uncommitted changes. Default: false.
          */

@@ -481,10 +481,20 @@ export interface DocsFetchResult {
 export interface DocsLineage {
   /** The doc's lifecycle status (`superseded` when replaced). */
   readonly lifecycleStatus: string;
-  /** Slug of the doc this one replaced, when any. */
+  /**
+   * Slug of the doc this one replaced, when any: the one its `supersedes`
+   * pointer names, so the latest when it replaced several. Every doc it
+   * replaced is in {@link predecessors}.
+   */
   readonly supersedes: string | null;
   /** Slug of the doc that replaced this one, when any. */
   readonly supersededBy: string | null;
+  /**
+   * Slugs of every doc this one replaced (T14565), sorted: each doc whose
+   * `supersededBy` is this doc, and the doc {@link supersedes} names. Empty
+   * when it replaced none.
+   */
+  readonly predecessors: readonly string[];
   /**
    * Slug of the current doc at the end of the `superseded_by` chain: this
    * doc's own slug when it is current. Read this one instead.
@@ -854,8 +864,8 @@ export { DOCS_LIFECYCLE_STATUSES, type DocsLifecycleStatus } from './docs-lifecy
  * Replaces the blob content for an existing slug — the slug is transferred
  * from the old `attachments` row to a new row carrying the new sha256, and
  * the old row remains reachable by attachment-id for history. Unlike
- * {@link DocsSupersedeParams}-style flows, NO supersession edge is created
- * (callers wanting an explicit lineage edge should use `cleo docs supersede`).
+ * {@link DocsSupersedeParams}-style flows, NO supersession edge is created,
+ * except by `status: 'superseded'` with `supersededBy` (T14657).
  *
  * At most one of `file` or `content` may be provided. With neither, `status`
  * is required and the update changes only the lifecycle status, keeping the
@@ -907,6 +917,14 @@ export interface DocsUpdateParams {
    * (no `file`/`content`), it changes only the lifecycle status.
    */
   status?: DocsLifecycleStatus;
+  /**
+   * Slug (or alias) of the doc that replaces this one (T14657). Requires
+   * `status: 'superseded'` with no `file`/`content`: it records the successor
+   * link the deprecated `docs.supersede` wrote — this doc's `superseded_by`
+   * and the successor's `supersedes` — in one transaction. A doc that is
+   * already superseded takes the new successor (latest wins).
+   */
+  supersededBy?: string;
   /** Validate/preflight only; do not mutate attachment rows, blob storage, or audit logs. */
   dryRun?: boolean;
   /** Fail body-schema diagnostics instead of surfacing advisory warnings. */
@@ -1160,6 +1178,18 @@ export interface DocsDoctorParams {
    * `apply`, written. Diagnostics still cover every class.
    */
   only?: string;
+  /**
+   * The ledger path whose only-held blob {@link archiveInto} names a doc for
+   * (T14651), exactly as `cleo docs status` lists it. Given together with
+   * `archiveInto`.
+   */
+  publication?: string;
+  /**
+   * Archive the only-held blob of the gone row at {@link publication} into this
+   * adopted doc (T14651): the route for a merged or deleted mirror, which has no
+   * in-sync sibling row to find its doc by. The next run prunes the row.
+   */
+  archiveInto?: string;
 }
 
 /**
@@ -1178,7 +1208,8 @@ export interface DocsDoctorDiagnostic {
     | 'legacy-blob-coverage'
     | 'stale-drafts'
     | 'conduit-history-gaps'
-    | 'publication-ledger-drift';
+    | 'publication-ledger-drift'
+    | 'old-identity-stuck';
   /** `error` should be fixed promptly; `info` is observational. */
   severity: 'info' | 'warn' | 'error';
   /** Total offenders found (may exceed `items.length`). */
@@ -1221,7 +1252,7 @@ export interface DocsDoctorResult {
   olderThanDays: number;
   /** Backup receipt that authorised this run (null on dry runs). */
   backupReceiptPath: string | null;
-  /** All nine diagnostics, in declaration order. */
+  /** All ten diagnostics, in declaration order. */
   diagnostics: readonly DocsDoctorDiagnostic[];
   /** Repair plan (dry run) or executed repairs (apply). */
   repairs: readonly DocsDoctorRepairAction[];
@@ -1486,6 +1517,21 @@ export interface DocsMigrateParams {
 }
 
 /**
+ * An old-recipe doc `docs migrate` cannot move onto the shared identity
+ * (T14336): another doc row already holds the shared uid (for example a doc
+ * renamed onto the slug the identity derives from). It stays listed until the
+ * owner resolves it; the step writes nothing for it.
+ */
+export interface DocsMigrateRekeySkip {
+  /** The stuck doc's slug. */
+  readonly slug: string;
+  /** Why it cannot move. */
+  readonly reason: 'shared-uid-taken';
+  /** The slug of the doc row holding the shared uid. */
+  readonly holder: string;
+}
+
+/**
  * Result of `docs.migrate` — the honest legacy docs import (T13360). The
  * migration runs inside the T13448 safety harness; `backupId`/`transaction`
  * expose the harness receipt so operators can audit (or undo) the run.
@@ -1511,6 +1557,13 @@ export interface DocsMigrateResult {
   readonly versionsImported: number;
   /** Docs left for a later run by the `limit` bound (T14329). */
   readonly remaining: number;
+  /**
+   * Docs moved off the pre-T14332 recipe onto the shared identity, children
+   * included (T14336); on a dry run, the docs that would move.
+   */
+  readonly rekeyed: number;
+  /** Old-recipe docs that cannot move, each with its reason (T14336); empty when none. */
+  readonly rekeySkipped: readonly DocsMigrateRekeySkip[];
   /** True for a dry run: the counts are the plan, nothing was written (T14331). */
   readonly dryRun: boolean;
   /** First failure when halted/refused. */
