@@ -260,5 +260,11 @@ describe('publish nits from the #3074 review (T14808)', () => {
     expect(redactSecrets('fetch https://github.com/o/r.git failed')).toBe(
       'fetch https://github.com/o/r.git failed',
     );
+    expect(redactSecrets('see https://host.example?contact=a@b')).toBe(
+      'see https://host.example?contact=a@b',
+    );
+    expect(redactSecrets('see https://u:p@host.example?contact=a@b')).toBe(
+      'see https://***@host.example?contact=a@b',
+    );
   });
 });
