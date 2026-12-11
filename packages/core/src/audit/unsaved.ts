@@ -14,6 +14,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { listRegisteredWorktrees } from '@cleocode/worktree';
 import { discoveryEnv } from '../git/work-tree.js';
 
 /** The kinds of unsaved work this sweep reports. */
@@ -152,20 +153,16 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
 
   // 1. Local branches with commits no remote ref holds.
   const checkedOut = new Map<string, string>();
-  let wtPath = '';
-  const worktrees: Array<{ path: string; head: string; branch: string | null; detached: boolean }> =
-    [];
-  for (const l of [...lines(git(repo, ['worktree', 'list', '--porcelain'])), '']) {
-    if (l.startsWith('worktree ')) {
-      wtPath = l.slice(9);
-      worktrees.push({ path: wtPath, head: '', branch: null, detached: false });
-    } else if (l.startsWith('HEAD ')) worktrees[worktrees.length - 1]!.head = l.slice(5);
-    else if (l.startsWith('branch ')) {
-      const b = l.slice(7).replace(/^refs\/heads\//, '');
-      worktrees[worktrees.length - 1]!.branch = b;
-      checkedOut.set(b, wtPath);
-    } else if (l === 'detached') worktrees[worktrees.length - 1]!.detached = true;
-  }
+  const worktrees = listRegisteredWorktrees(repo)
+    .filter((w) => !w.bare)
+    .map((w) => ({
+      path: w.path,
+      head: w.head ?? '',
+      branch: w.branch,
+      detached: w.branch === null,
+    }));
+  for (const w of worktrees) if (w.branch) checkedOut.set(w.branch, w.path);
+
   for (const b of lines(git(repo, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']))) {
     const ahead = Number(git(repo, ['rev-list', '--count', b, '--not', '--remotes']) || '0');
     if (ahead === 0) continue;

@@ -27,6 +27,7 @@
 import { join } from 'node:path';
 import { reconstructLineage } from '@cleocode/core/audit/reconstruct';
 import { lookupPrsWithGh, scanUnsaved, writeUnsavedSnapshot } from '@cleocode/core/audit/unsaved';
+import { resolveOrCwd, resolveStoreCleoDir } from '@cleocode/core/paths.js';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { renderAuditReconstruct } from '@cleocode/core/render/orchestration/audit-reconstruct';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
@@ -166,12 +167,13 @@ const unsavedCommand = defineCommand({
       const { nexusList } = await import('@cleocode/core/nexus/registry.js');
       for (const p of await nexusList('', {})) roots.push(p.path);
     } else {
-      roots.push(args['repo-root'] ?? getProjectRoot(process.cwd()) ?? process.cwd());
+      roots.push(args['repo-root'] ?? getProjectRoot(resolveOrCwd()) ?? resolveOrCwd());
     }
     const reports = roots.map((root) => scanUnsaved(root, { prs: lookupPrsWithGh(root) }));
     const total = reports.reduce((n, r) => n + r.rows.length, 0);
     if (args.json) {
-      const out = args.out ?? join(roots[0] ?? process.cwd(), '.cleo', 'audit', 'unsaved.json');
+      const out =
+        args.out ?? join(resolveStoreCleoDir(roots[0] ?? resolveOrCwd()), 'audit', 'unsaved.json');
       writeUnsavedSnapshot(out, reports);
     }
     if (total > 0) process.exitCode = 1;
