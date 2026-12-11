@@ -1,8 +1,10 @@
 /**
  * Worktree path primitives — project hashing + canonical worktree root.
  *
- * Canonical layout per D029:
- *   `<cleoHome>/worktrees/<projectHash>/<taskId>/`
+ * Canonical layout (T14803, 2026-12-10, supersedes the D009/D029 root):
+ *   ~/Worktrees.noindex/<project>/<taskId>/ for new worktrees, a root marked
+ *   by .cleo-project.json. The legacy layout
+ *   <cleoHome>/worktrees/<projectHash>/<taskId>/ stays readable.
  *
  * `cleoHome` is resolved via {@link getCleoHome} (env-paths + `CLEO_HOME` override).
  *
@@ -16,7 +18,8 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { getCleoHome } from './cleo-paths.js';
 
@@ -117,7 +120,12 @@ export function computeProjectHash(projectRoot: string): string {
  */
 export function resolveWorktreeRootForHash(projectHash: string, worktreeRoot?: string): string {
   if (worktreeRoot) return worktreeRoot;
-  return joinSegments(getCleoHome(), WORKTREES_SUBDIR, projectHash);
+  // T14803: the project's ~/Worktrees.noindex/<project>/ root once created;
+  // until then the legacy root, which stays readable (nothing is moved).
+  return (
+    findNoindexWorktreeRootForHash(projectHash) ??
+    joinSegments(getCleoHome(), WORKTREES_SUBDIR, projectHash)
+  );
 }
 
 /**
@@ -138,7 +146,13 @@ export function resolveTaskWorktreePath(
   worktreeRoot?: string,
 ): string {
   const root = resolveWorktreeRootForHash(projectHash, worktreeRoot);
-  return joinSegments(root, taskId);
+  const path = joinSegments(root, taskId);
+  // T14803: an existing worktree in the legacy root keeps resolving there.
+  if (!worktreeRoot && !existsSync(path)) {
+    const legacy = joinSegments(getCleoHome(), WORKTREES_SUBDIR, projectHash, taskId);
+    if (legacy !== path && existsSync(legacy)) return legacy;
+  }
+  return path;
 }
 
 /**
@@ -217,4 +231,222 @@ const WORKTREE_LOCKS_SUBDIR = ['locks', 'worktrees'] as const;
  */
 export function resolveWorktreeTaskLockPath(projectHash: string, taskId: string): string {
   return joinSegments(getCleoHome(), ...WORKTREE_LOCKS_SUBDIR, projectHash, `${taskId}.lock`);
+}
+
+// ---------------------------------------------------------------------------
+// ~/Worktrees.noindex/<project>/ (T14803, supersedes the D009 root, 2026-12-10)
+// ---------------------------------------------------------------------------
+
+/** Folder name of the new machine-wide worktree base. */
+export const NOINDEX_WORKTREES_DIR = 'Worktrees.noindex';
+
+/** Marker file naming the project a ~/Worktrees.noindex/<project>/ root belongs to. */
+export const WORKTREE_ROOT_MARKER = '.cleo-project.json';
+
+/** Contents of {@link WORKTREE_ROOT_MARKER}. */
+export interface WorktreeRootMarker {
+  /** 16-char project hash. */
+  projectHash: string;
+  /** Absolute project root when the root was created. */
+  projectRoot: string;
+}
+
+/**
+ * The machine-wide base for new worktrees: '~/Worktrees.noindex'.
+ *
+ * Spotlight never indexes a folder whose name ends in '.noindex', and CLEO
+ * also excludes it from Time Machine when it creates it. The old root
+ * '<cleoHome>/worktrees' was indexed on the Mac mini even with a
+ * .metadata_never_index marker (MAC-INDEXING-FIX.md, 2026-12-10).
+ *
+ * Priority: CLEO_WORKTREE_BASE, then '<CLEO_HOME>/Worktrees.noindex' when
+ * CLEO_HOME is set (tests and sandboxes stay inside their own home), then
+ * '<home>/Worktrees.noindex'.
+ *
+ * @returns Absolute path of the base.
+ * @task T14803
+ * @public
+ */
+export function getNoindexWorktreesBase(): string {
+  const explicit = process.env['CLEO_WORKTREE_BASE'];
+  if (explicit && explicit.length > 0) return explicit;
+  const cleoHome = process.env['CLEO_HOME'];
+  if (cleoHome && cleoHome.length > 0) return joinSegments(cleoHome, NOINDEX_WORKTREES_DIR);
+  return joinSegments(homedir(), NOINDEX_WORKTREES_DIR);
+}
+
+/**
+ * The legacy (D009 / D029) root for a project: '<cleoHome>/worktrees/<hash>/'.
+ * Existing worktrees there stay readable; nothing is moved.
+ *
+ * @param projectHash - Project hash.
+ * @returns The legacy root path.
+ * @task T14803
+ * @public
+ */
+export function resolveLegacyWorktreeRootForHash(projectHash: string): string {
+  return joinSegments(getCleoHome(), WORKTREES_SUBDIR, projectHash);
+}
+
+function readMarker(dir: string): WorktreeRootMarker | null {
+  try {
+    const parsed = JSON.parse(
+      readFileSync(join(dir, WORKTREE_ROOT_MARKER), 'utf-8'),
+    ) as Partial<WorktreeRootMarker>;
+    return typeof parsed.projectHash === 'string'
+      ? { projectHash: parsed.projectHash, projectRoot: String(parsed.projectRoot ?? '') }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The ~/Worktrees.noindex/<project>/ root registered for a project hash, or
+ * null when this project has not created one yet.
+ *
+ * @param projectHash - Project hash.
+ * @returns The registered root, or null.
+ * @task T14803
+ * @public
+ */
+export function findNoindexWorktreeRootForHash(projectHash: string): string | null {
+  const base = getNoindexWorktreesBase();
+  let names: string[];
+  try {
+    names = readdirSync(base);
+  } catch {
+    return null;
+  }
+  for (const name of names.sort()) {
+    const dir = joinSegments(base, name);
+    if (readMarker(dir)?.projectHash === projectHash) return dir;
+  }
+  return null;
+}
+
+/**
+ * A folder-safe project name.
+ *
+ * @param projectRoot - Project root.
+ * @returns The slug of its base name.
+ * @task T14803
+ */
+export function projectWorktreeSlug(projectRoot: string): string {
+  const slug = basename(resolve(projectRoot))
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[-.]+/, '');
+  return slug.length > 0 ? slug : 'project';
+}
+
+/**
+ * Where a project's new worktree root lives (or will live):
+ * '~/Worktrees.noindex/<project>/'. A different project already holding that
+ * name gets '<project>-<hash8>'. Pure: creates nothing.
+ *
+ * @param projectRoot - Project root.
+ * @returns The new-root path for this project.
+ * @task T14803
+ * @public
+ */
+export function resolveNoindexWorktreeRoot(projectRoot: string): string {
+  const hash = computeProjectHash(projectRoot);
+  const found = findNoindexWorktreeRootForHash(hash);
+  if (found) return found;
+  const base = getNoindexWorktreesBase();
+  const plain = joinSegments(base, projectWorktreeSlug(projectRoot));
+  const holder = readMarker(plain);
+  let taken = holder !== null && holder.projectHash !== hash;
+  if (!taken && holder === null) {
+    try {
+      taken = readdirSync(plain).length > 0;
+    } catch {
+      taken = false;
+    }
+  }
+  return taken ? plain + '-' + hash.slice(0, 8) : plain;
+}
+
+/**
+ * Every root that may hold this project's worktrees: the new
+ * ~/Worktrees.noindex/<project>/ root (when created) and the legacy root.
+ *
+ * @param projectHash - Project hash.
+ * @returns Roots, newest first, de-duplicated.
+ * @task T14803
+ * @public
+ */
+export function resolveWorktreeRootsForHash(projectHash: string): string[] {
+  const roots = [
+    findNoindexWorktreeRootForHash(projectHash),
+    resolveLegacyWorktreeRootForHash(projectHash),
+  ];
+  return [...new Set(roots.filter((r): r is string => r !== null))];
+}
+
+/**
+ * Every machine-wide worktree base: '~/Worktrees.noindex' and the legacy
+ * '<cleoHome>/worktrees'.
+ *
+ * @returns Bases, newest first.
+ * @task T14803
+ * @public
+ */
+export function getCleoWorktreesRoots(): string[] {
+  return [...new Set([getNoindexWorktreesBase(), joinSegments(getCleoHome(), WORKTREES_SUBDIR)])];
+}
+
+/**
+ * Every project worktree root on this machine, across both bases: each
+ * marked ~/Worktrees.noindex/<project>/ root and each legacy
+ * '<cleoHome>/worktrees/<hash>/' directory.
+ *
+ * @returns Roots with the project hash each belongs to.
+ * @task T14803
+ * @public
+ */
+export function listProjectWorktreeRoots(): { projectHash: string; root: string }[] {
+  const out: { projectHash: string; root: string }[] = [];
+  const base = getNoindexWorktreesBase();
+  try {
+    for (const name of readdirSync(base).sort()) {
+      const dir = joinSegments(base, name);
+      const marker = readMarker(dir);
+      if (marker) out.push({ projectHash: marker.projectHash, root: dir });
+    }
+  } catch {
+    // no new base yet
+  }
+  const legacyBase = joinSegments(getCleoHome(), WORKTREES_SUBDIR);
+  try {
+    for (const hash of readdirSync(legacyBase).sort()) {
+      out.push({ projectHash: hash, root: joinSegments(legacyBase, hash) });
+    }
+  } catch {
+    // no legacy base
+  }
+  return out;
+}
+
+/**
+ * The project and task a path inside a CLEO worktree belongs to, under either
+ * base ('<base>/<project-or-hash>/<taskId>/...').
+ *
+ * @param path - Any path (resolved by the caller when symlinks matter).
+ * @returns Owner, or null when the path is in no worktree.
+ * @task T14803
+ * @public
+ */
+export function worktreeOwnerFromPath(
+  path: string,
+): { projectHash: string; taskId: string; root: string } | null {
+  const fwd = (p: string): string => p.replaceAll('\\', '/').replace(/\/+$/, '');
+  const target = fwd(path);
+  for (const { projectHash, root } of listProjectWorktreeRoots()) {
+    const prefix = fwd(root) + '/';
+    if (!target.startsWith(prefix)) continue;
+    const taskId = target.slice(prefix.length).split('/')[0];
+    if (taskId) return { projectHash, taskId, root };
+  }
+  return null;
 }

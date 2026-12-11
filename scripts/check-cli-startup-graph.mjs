@@ -485,7 +485,9 @@ export const PROBES = Object.freeze([
     // T14751: +2 for the steward watchdog check: memory/maintain-health.js
     // (it loads neither the maintain pass nor the dream lock) and the unit's
     // own status, memory/steward-unit.js (T14750), never re-derived.
-    maxModules: 1017,
+    // T14803: +1, worktree/dist/worktree-root.js (the Spotlight / Time Machine exclusion
+    // that makes the default worktree root; doctor loads the worktree package).
+    maxModules: 1018,
     maxRssMb: 310,
   },
   {

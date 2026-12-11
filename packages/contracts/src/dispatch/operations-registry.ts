@@ -10219,6 +10219,38 @@ export const OPERATIONS: OperationDef[] = [
       },
     ] satisfies ParamDef[],
   },
+  // T14803 — daily sweep: rescue unsaved work, remove merged worktrees and branches
+  {
+    gateway: 'mutate',
+    domain: 'worktree',
+    operation: 'sweepMerged',
+    description:
+      'worktree.sweepMerged (mutate) — for every worktree whose task merged (stored done or cancelled): commit uncommitted work and push unpushed commits to rescue/<lane>/<task>, then remove the worktree and delete the merged local branch. A failed rescue push keeps the worktree. Run daily (T14803).',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'dryRun',
+        type: 'boolean',
+        required: false,
+        description: 'List what would be rescued and removed without touching anything',
+      },
+      {
+        name: 'lane',
+        type: 'string',
+        required: false,
+        description: 'Lane name for rescue branches (default: project folder name)',
+      },
+      {
+        name: 'remote',
+        type: 'boolean',
+        required: false,
+        description: 'Also delete merged task branches on origin (default true)',
+      },
+    ] satisfies ParamDef[],
+  },
   // T9804 — Claude Code Agent isolation:worktree bridge (adopt)
   {
     gateway: 'mutate',

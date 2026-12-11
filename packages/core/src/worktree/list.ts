@@ -67,7 +67,7 @@ import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js
 import {
   boundedExecOptions,
   computeProjectHash,
-  resolveWorktreeRootForHash,
+  resolveWorktreeRootsForHash,
 } from '@cleocode/paths';
 import { readWorktreePorcelain } from '@cleocode/worktree/worktree-locate.js';
 import { resolveOrCwd } from '../paths.js';
@@ -241,7 +241,8 @@ export async function listWorktrees(
     );
   }
   // T14627: a taskless detached checkout is a candidate only under this root.
-  const canonicalRoot = resolveWorktreeRootForHash(computeProjectHash(projectRoot));
+  // T14803: both the ~/Worktrees.noindex root and the legacy root.
+  const canonicalRoots = resolveWorktreeRootsForHash(computeProjectHash(projectRoot));
 
   // Pre-resolve the git common dir so `createdAt` can stat the per-worktree
   // admin file `<gitCommonDir>/worktrees/<basename(path)>/HEAD`, which is
@@ -285,7 +286,7 @@ export async function listWorktrees(
       detachedOutsideRoot:
         taskId === null &&
         entry.branch === 'HEAD' &&
-        !isUnderWorktreeRoot(canonicalRoot, entry.path),
+        !canonicalRoots.some((root) => isUnderWorktreeRoot(root, entry.path)),
     });
     const classified =
       taskId !== null && !taskStatusResult.success
@@ -348,7 +349,7 @@ export async function listWorktrees(
       detachedOutsideRoot:
         taskId === null &&
         (sentinel.branch === 'HEAD' || sentinel.branch === '') &&
-        !isUnderWorktreeRoot(canonicalRoot, sentinel.path),
+        !canonicalRoots.some((root) => isUnderWorktreeRoot(root, sentinel.path)),
     });
     const classified =
       taskId !== null && !taskStatusResult.success

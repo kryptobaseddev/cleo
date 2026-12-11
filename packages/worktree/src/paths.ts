@@ -19,4 +19,5 @@ export {
   computeProjectHash,
   resolveTaskWorktreePath,
   resolveWorktreeRootForHash,
+  resolveWorktreeRootsForHash,
 } from '@cleocode/paths';
