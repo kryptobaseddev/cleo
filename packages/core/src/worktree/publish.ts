@@ -500,20 +500,41 @@ export function defaultPrBody(taskId: string, criteria: string[]): string {
 }
 
 /**
- * Read a task's acceptance criteria for the PR body; a task that cannot be
- * read yields no criteria and the body falls back to Refs:.
+ * The text of one acceptance criterion: a free-text string, or a structured gate whose text is
+ * in `description` (older rows keep it in `text`). Anything else yields ''.
+ *
+ * @param item - One entry of a task's acceptance list.
+ * @returns The criterion text, trimmed.
+ * @example
+ * criterionText({ type: 'test', description: 'AC4: the suite passes' }); // 'AC4: the suite passes'
+ */
+export function criterionText(item: unknown): string {
+  if (typeof item === 'string') return item.trim();
+  if (item !== null && typeof item === 'object') {
+    const o = item as { description?: unknown; text?: unknown };
+    for (const v of [o.description, o.text])
+      if (typeof v === 'string' && v.trim() !== '') return v.trim();
+  }
+  return '';
+}
+
+/**
+ * Read a task's acceptance criteria for the PR body, string and gate criteria alike; a task
+ * that cannot be read yields no criteria and the body falls back to Refs:.
  *
  * @param taskId - The task id.
+ * @param read - Reads the task (tests); defaults to the task store.
  * @returns The criteria texts in order, or [] when unreadable.
  */
-export async function loadTaskCriteria(taskId: string): Promise<string[]> {
+export async function loadTaskCriteria(
+  taskId: string,
+  read?: (id: string) => Promise<{ acceptance?: unknown[] } | null | undefined>,
+): Promise<string[]> {
   try {
-    const { getTask } = await import('../store/tasks-sqlite.js');
-    const task = await getTask(taskId);
-    const list = (task?.acceptance ?? []) as unknown[];
-    return list
-      .map((c) => (typeof c === 'string' ? c : String((c as { text?: string }).text ?? '')))
-      .filter((c) => c.trim().length > 0);
+    const task = read
+      ? await read(taskId)
+      : await (await import('../store/tasks-sqlite.js')).getTask(taskId);
+    return (task?.acceptance ?? []).map(criterionText).filter((c) => c !== '');
   } catch {
     return [];
   }

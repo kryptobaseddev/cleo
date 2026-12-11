@@ -4,8 +4,10 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  criterionText,
   defaultPrBody,
   ghCredentialArgs,
+  loadTaskCriteria,
   type PublishDeps,
   PublishError,
   type PublishRun,
@@ -273,5 +275,44 @@ describe('default PR body (T14775 AC2)', () => {
     const none = defaultPrBody('T9', []);
     expect(none).toContain('Refs: T9');
     expect(none).not.toContain('Closes: T9 AC');
+  });
+});
+
+describe('loadTaskCriteria reads string and gate criteria (T14775 AC2, review of #3095)', () => {
+  const mixed = {
+    acceptance: [
+      'AC1: a free-text criterion',
+      { type: 'test', description: 'AC2: a gate criterion keeps its text in description' },
+      { type: 'manual', text: 'AC3: an older row keeps it in text' },
+      { type: 'test', description: '' },
+      'AC4: another string',
+    ],
+  };
+
+  it('keeps every criterion of a mixed list, in order, and drops only empty ones', async () => {
+    const got = await loadTaskCriteria('T12577', async () => mixed);
+    expect(got).toEqual([
+      'AC1: a free-text criterion',
+      'AC2: a gate criterion keeps its text in description',
+      'AC3: an older row keeps it in text',
+      'AC4: another string',
+    ]);
+  });
+
+  it('feeds the default PR body, so a gate criterion is named on the Closes: line', async () => {
+    const body = defaultPrBody('T12577', await loadTaskCriteria('T12577', async () => mixed));
+    expect(body).toContain('Closes: T12577 AC1,AC2,AC3,AC4');
+    expect(body).toContain('- AC2: a gate criterion keeps its text in description');
+  });
+
+  it('an unreadable task yields no criteria; criterionText ignores non-criteria', async () => {
+    expect(
+      await loadTaskCriteria('T1', async () => {
+        throw new Error('no store');
+      }),
+    ).toEqual([]);
+    expect(await loadTaskCriteria('T1', async () => null)).toEqual([]);
+    expect(criterionText(42)).toBe('');
+    expect(criterionText(null)).toBe('');
   });
 });
