@@ -137,3 +137,75 @@ describe('resolveClientIsolation / createProjectAgentMbxClient', () => {
     expect(runner).not.toHaveBeenCalled();
   });
 });
+
+describe('leadMailboxSlug keeps hyphenated project names', () => {
+  function projectWith(leadName: string): string {
+    const root = mkdtempSync(join(tmpdir(), 'cleo-client-iso-slug-'));
+    mkdirSync(join(root, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(root, '.cleo', 'config.json'),
+      JSON.stringify({
+        orchestrate: {
+          client: true,
+          leadMailbox: { name: leadName, projectId: 'p-myc', cli: 'claude' },
+        },
+      }),
+    );
+    return root;
+  }
+
+  it('extracts my-client from my-client-<hash>-lead and rejects my-other', async () => {
+    const slugLead = leadMailboxName('My Client', 'p-myc');
+    expect(slugLead).toMatch(/^my-client-[0-9a-f]{12}-lead$/);
+    const root = projectWith(slugLead);
+    vi.stubEnv('CLEO_ROOT', undefined);
+    vi.stubEnv('CLEO_DIR', undefined);
+    try {
+      expect(await resolveClientIsolation(root)).toEqual({
+        names: [slugLead],
+        prefixes: ['my-client'],
+      });
+      const { runner, client } = recording();
+      const guarded = await createProjectAgentMbxClient(root, client);
+      expect((await guarded.send({ as: slugLead, to: 'my-client-dev', ...base })).ok).toBe(true);
+      expect((await guarded.send({ as: slugLead, to: 'my-other', ...base })).ok).toBe(false);
+      expect(runner).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('an epic-scoped lead name still yields the project slug', async () => {
+    const epic = leadMailboxName('My Client', 'p-myc', 'T100');
+    expect(epic).toMatch(/^my-client-t100-[0-9a-f]{12}-lead$/);
+    const root = projectWith(epic);
+    vi.stubEnv('CLEO_ROOT', undefined);
+    vi.stubEnv('CLEO_DIR', undefined);
+    try {
+      expect(await resolveClientIsolation(root)).toEqual({
+        names: [epic],
+        prefixes: ['my-client'],
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('cross-host name@host addresses', () => {
+  it('matches the local mailbox part and rejects another namespace or malformed addresses', async () => {
+    const { runner, client } = recording();
+    const guarded = withClientIsolation(client, policy);
+    expect((await guarded.send({ as: 'axiom@grok-box', to: 'axiom@macbook', ...base })).ok).toBe(
+      true,
+    );
+    expect((await guarded.send({ as: lead, to: 'axiom-dev@grok-box', ...base })).ok).toBe(true);
+    expect(runner).toHaveBeenCalledTimes(2);
+    for (const to of ['other@macbook', 'axiom@', '@macbook', 'axiom@mac@book', 'axiom@Mac']) {
+      expect((await guarded.send({ as: lead, to, ...base })).ok).toBe(false);
+    }
+    expect(runner).toHaveBeenCalledTimes(2);
+  });
+});

@@ -556,10 +556,11 @@ export interface ClientIsolationPolicy {
   prefixes: readonly string[];
 }
 
-/** Strips the `-<12 hex>-lead` suffix of a {@link leadMailboxName}, leaving the project slug. */
+/** Strips the `-[0-9a-f]{12}-lead` suffix (and an epic `-t<digits>` token before it) of a {@link leadMailboxName}. */
 function leadMailboxSlug(name: string): string | null {
-  const m = /^(.*?)(?:-[a-z0-9]{1,12})?-[0-9a-f]{12}-lead$/.exec(name);
-  return m?.[1] && MBX_NAME.test(m[1]) ? m[1] : null;
+  const m = /^(.*?)-[0-9a-f]{12}-lead$/.exec(name);
+  const rest = m?.[1]?.replace(/-t[0-9]+$/, '');
+  return rest && MBX_NAME.test(rest) ? rest : null;
 }
 
 /**
@@ -590,8 +591,21 @@ export async function resolveClientIsolation(
   return { names, prefixes };
 }
 
-/** True when `name` is inside the policy's namespace. */
-function inClientNamespace(policy: ClientIsolationPolicy, name: string): boolean {
+/**
+ * The local mailbox part of `name` or `name@host`; `null` for a malformed address
+ * (empty local or host part, more than one `@`, or a part that is not a valid mailbox name).
+ */
+function localMailboxPart(address: string): string | null {
+  const parts = address.split('@');
+  if (parts.length > 2) return null;
+  if (!parts.every((x) => MBX_NAME.test(x))) return null;
+  return parts[0] ?? null;
+}
+
+/** True when `address` (`name` or `name@host`) is inside the policy's namespace. */
+function inClientNamespace(policy: ClientIsolationPolicy, address: string): boolean {
+  const name = localMailboxPart(address);
+  if (name === null) return false;
   return (
     policy.names.includes(name) ||
     policy.prefixes.some((p) => name === p || name.startsWith(`${p}-`))
