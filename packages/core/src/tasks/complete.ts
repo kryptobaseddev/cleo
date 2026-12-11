@@ -680,7 +680,16 @@ export async function completeTask(
     // as the plan did, so plan and completion judge the same carrier.
     // T14812: a pr-unverified closure waiver stands in for the PR evidence the task cannot
     // have; merged CI is still read, and red or unfinished CI still refuses below.
-    const prWaiver = closureWaiversOf(task).find((w) => w.gate === 'pr-unverified');
+    const recordedPrWaiver = closureWaiversOf(task).find((w) => w.gate === 'pr-unverified');
+    // T14831: a waiver recorded for one PR covers only that PR, so a waiver on
+    // PR 41 cannot close the task through --pr 42.
+    const prWaiver =
+      recordedPrWaiver &&
+      (options.prNumber === undefined ||
+        recordedPrWaiver.prNumber === undefined ||
+        recordedPrWaiver.prNumber === options.prNumber)
+        ? recordedPrWaiver
+        : undefined;
     // T14820: the waiver's PR carries the closure when none is named.
     const closingPr = options.prNumber ?? (prWaiver ? waivedPrOf(task) : undefined);
     const derived =
@@ -691,13 +700,22 @@ export async function completeTask(
             storeRoot: completionRoot,
             prNumber: closingPr,
           });
-    const mergedCi: MergedCiOutcome = await satisfyGatesFromMergedCi(
+    let mergedCi: MergedCiOutcome = await satisfyGatesFromMergedCi(
       task,
       completionRoot,
       requiredGates,
       derived ? { merge: { derived } } : {},
     );
     if (mergedCi.kind === 'skipped') testsPassedStandIn = mergedCi.testsPassedStandIn;
+    // T14831: a pr-unverified waiver stands in for a PR whose required checks were never
+    // found (it merged before CI existed). 'cleo done --pr' judges that PR and refused,
+    // while 'cleo complete' succeeded. The decision uses the structured flag from the
+    // pr/ci validators, never the reason text: every required-check evaluation behind the
+    // refusal (the PR head's and the merge commit's) must be 'missing'. Checks that ran
+    // and failed, and checks still pending, on either side still refuse.
+    if (prWaiver && mergedCi.kind === 'ci-red' && mergedCi.requiredChecksMissing === true) {
+      mergedCi = { kind: 'skipped', testsPassedReason: null, qaPassedReason: null };
+    }
     if (mergedCi.kind === 'wait-for-ci' || mergedCi.kind === 'ci-red') {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(

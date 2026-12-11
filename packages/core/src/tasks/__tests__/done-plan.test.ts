@@ -2997,7 +2997,7 @@ describe('closure waivers clear exactly their own blocker (T14812)', () => {
     resolvePr: async () => ({
       ok: false,
       codeName: 'E_EVIDENCE_TESTS_FAILED',
-      reason: 'no required check ran on the merge commit',
+      reason: 'Cannot accept pr atom for PR #41 — required gates were not found on this PR.',
     }),
   });
 
