@@ -1576,9 +1576,14 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     const id = await seedTask(['only criterion']);
     const merged = pr(35, `Closes: ${id} AC1`);
     const head = merged.headRefOid ?? '';
+    // T14825: a later met from the SAME reviewer now supersedes their own unmet, so review
+    // shopping is the case where the later met comes from a different reviewer.
     const verdicts = [
       verdict(id, 35, 'AC1', head, 'unmet', '2026-10-28T08:00:00Z'),
-      verdict(id, 35, 'AC1', head, 'met', '2026-10-28T09:00:00Z'),
+      {
+        ...verdict(id, 35, 'AC1', head, 'met', '2026-10-28T09:00:00Z'),
+        reviewer: { sessionId: 'ses_other_reviewer', agentId: 'other-reviewer' },
+      },
     ];
     const { deps, calls } = fakeDeps([merged]);
     const result = await sweepMergedClosures(
@@ -1589,6 +1594,23 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     expect(result.closed).toEqual([]);
     expect(waitingOn(result)).toMatch(/does not answer unmet verdict/);
     expect(calls.record).toHaveLength(0);
+  });
+
+  it("the same reviewer's later met supersedes their own unmet and closes (T14825)", async () => {
+    const id = await seedTask(['only criterion']);
+    const merged = pr(36, `Closes: ${id} AC1`);
+    const head = merged.headRefOid ?? '';
+    const verdicts = [
+      verdict(id, 36, 'AC1', head, 'unmet', '2026-10-28T08:00:00Z'),
+      verdict(id, 36, 'AC1', head, 'met', '2026-10-28T09:00:00Z'),
+    ];
+    const { deps } = fakeDeps([merged]);
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...deps, reviewVerdicts: async () => verdicts },
+    );
+    expect(result.closed).toEqual([id]);
   });
 
   it('without the review module nothing closes', async () => {
