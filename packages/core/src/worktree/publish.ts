@@ -40,11 +40,14 @@ export const PUBLISH_PR_CREATE_ATTEMPTS = 3;
  * @returns The text with each credential replaced by ***.
  */
 export function redactSecrets(text: string): string {
-  return text
-    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@')
-    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '***')
-    .replace(/(authorization:\s*)(?:(?:bearer|basic|token)\s+)?\S+/gi, '$1***')
-    .replace(/(x-access-token:)[^\s@]+/gi, '$1***');
+  return (
+    text
+      // Everything before the LAST @ of the authority is credentials, so a password with a raw @ leaks no tail.
+      .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi, '$1***@')
+      .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '***')
+      .replace(/(authorization:\s*)(?:(?:bearer|basic|token)\s+)?\S+/gi, '$1***')
+      .replace(/(x-access-token:)[^\s@]+/gi, '$1***')
+  );
 }
 
 /** Untracked paths named in a warning before the rest are only counted. */
