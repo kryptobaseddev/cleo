@@ -116,7 +116,11 @@ const verdictCommand = defineCommand({
     // T14817: a counted verdict changes what the PR's cleo/merge-close status says (and, on a
     // merged PR, whether its task can close); refresh both now instead of at the next lazy sweep.
     if (args.shadow !== true)
-      await startMergeSweep(getProjectRoot(), { throttled: false, command: 'review' });
+      await startMergeSweep(getProjectRoot(), {
+        throttled: false,
+        command: 'review',
+        prNumber: pr,
+      });
     cliOutput(verdict, { command: 'review', operation: 'review.verdict' });
   },
 });
@@ -195,7 +199,7 @@ const requestCommand = defineCommand({
       return invalid((err as Error).message);
     }
     // T14817: the named reviewer shows as pending on the PR at once.
-    await startMergeSweep(root, { throttled: false, command: 'review' });
+    await startMergeSweep(root, { throttled: false, command: 'review', prNumber: pr });
     cliOutput(
       { prNumber: pr, tasks: taskIds, named: await namedReviewersFor(root, taskIds, pr) },
       { command: 'review', operation: 'review.request' },

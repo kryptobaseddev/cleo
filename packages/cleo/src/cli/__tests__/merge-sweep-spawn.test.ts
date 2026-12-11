@@ -40,6 +40,18 @@ describe('startMergeSweep (T14817)', () => {
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+  it('starts a one-PR refresh when a PR number is given (T14817)', async () => {
+    withCiSatisfies(true);
+    const res = await startMergeSweep(root, {
+      throttled: false,
+      command: 'review',
+      prNumber: 3090,
+      deps: deps({ GH_TOKEN: 'x' }),
+    });
+    expect(res).toEqual({ started: true });
+    expect(calls[0]?.args).toEqual(['/cli/index.js', 'done', '--from-merge', '3090', '--quiet']);
+  });
+
   it('starts a detached "done --from-merge all" sweep at once for a recorded verdict', async () => {
     withCiSatisfies(true);
     const res = await startMergeSweep(root, {

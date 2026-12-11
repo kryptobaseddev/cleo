@@ -1537,6 +1537,85 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     expect(waitingOn(result)).toMatch(/AC1: no verdict on head/);
   });
 
+  it('a one-PR refresh posts the status of that open PR only and binds nothing (T14817)', async () => {
+    const id = await seedTask(['only criterion']);
+    const other = await seedTask(['only criterion']);
+    const mine = { ...pr(34, `Closes: ${id} AC1`, []), mergedAt: '' };
+    const theirs = { ...pr(35, `Closes: ${other} AC1`, []), mergedAt: '' };
+    const { deps, calls } = fakeDeps([], [], [mine, theirs]);
+    const sweep = {
+      ...deps,
+      viewPr: async (_root: string, n: number) =>
+        [mine, theirs].find((p) => p.number === n) ?? null,
+      reviewVerdicts: async () => [],
+    };
+    const result = await sweepMergedClosures(root, { prNumbers: [34] }, sweep);
+    expect(result.openChecks?.map((c) => c.prNumber)).toEqual([34]);
+    expect(calls.statuses.map((c) => c.sha)).toEqual([mine.headRefOid]);
+    expect(calls.statuses[0]?.state).toBe('failure');
+    expect(await mergeRows(id)).toHaveLength(0);
+    expect(calls.complete).toHaveLength(0);
+  });
+
+  it('a refresh that finds the sweep lock held waits for it instead of being dropped (T14817)', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(36, `Closes: ${id} AC1`, []), mergedAt: '' };
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const release = acquireMergeSweepLock(root);
+    expect(release).not.toBeNull();
+    const base = { ...deps, viewPr: async () => open, reviewVerdicts: async () => [] };
+    const dropped = await sweepMergedClosures(root, { prNumbers: [36] }, base);
+    expect(dropped.skippedReason).toMatch(/another merge sweep is running/);
+    expect(calls.statuses).toHaveLength(0);
+    let slept = 0;
+    const waiting = {
+      ...base,
+      sleep: async () => {
+        slept++;
+        if (slept === 2) release?.();
+      },
+    };
+    const refreshed = await sweepMergedClosures(
+      root,
+      { prNumbers: [36], waitForLockMs: 60_000 },
+      waiting,
+    );
+    expect(slept).toBe(2);
+    expect(refreshed.swept).toBe(true);
+    expect(calls.statuses).toHaveLength(1);
+  });
+
+  it('a refresh gives up after its wait when the lock never frees (T14817)', async () => {
+    const release = acquireMergeSweepLock(root);
+    const { deps } = fakeDeps([], [], []);
+    let slept = 0;
+    const result = await sweepMergedClosures(
+      root,
+      { prNumbers: [37], waitForLockMs: 6_000 },
+      { ...deps, sleep: async () => void slept++ },
+    );
+    expect(slept).toBe(3);
+    expect(result.skippedReason).toMatch(/another merge sweep is running/);
+    release?.();
+  });
+
+  it('the status says when it was judged; a stale-head verdict leaves it failing; a re-judge posts nothing new (T14817)', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(38, `Closes: ${id} AC1`, []), mergedAt: '' };
+    const { deps, calls, world } = fakeDeps([], [], [open]);
+    world.now = Date.parse('2026-12-10T16:45:30Z');
+    const stale = [verdict(id, 38, 'AC1', 'f'.repeat(40), 'met')];
+    const sweep = { ...deps, reviewVerdicts: async () => stale };
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses).toHaveLength(1);
+    expect(calls.statuses[0]?.state).toBe('failure');
+    expect(calls.statuses[0]?.description).toMatch(/ \(judged 2026-12-10 16:45Z\)$/);
+    expect(calls.statuses[0]?.description.length).toBeLessThanOrEqual(140);
+    world.now += 60 * 60_000;
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses).toHaveLength(1);
+  });
+
   it('checks open PRs before merge: a red status names the gap, green once verified, posted once each', async () => {
     const id = await seedTask(['first criterion', 'second criterion']);
     const open = { ...pr(33, `Closes: ${id} AC1,AC2`, []), mergedAt: '' };

@@ -107,8 +107,16 @@ async function fromMergeCommand(args: Record<string, unknown>, projectRoot: stri
   }
   const mergeClose = await import('@cleocode/core/tasks/merge-close.js');
   // A detached lazy sweep (cli/index.ts) must not outlive a hung gh.
-  if (process.env['CLEO_MERGE_SWEEP_CHILD'] === '1')
-    setTimeout(() => process.exit(124), mergeClose.MERGE_SWEEP_CHILD_TIMEOUT_MS).unref();
+  const sweepChild = process.env['CLEO_MERGE_SWEEP_CHILD'] === '1';
+  // T14817: a verdict's one-PR refresh child waits for a running sweep to release the lock.
+  const refreshChild = sweepChild && prNumber !== null;
+  if (sweepChild)
+    setTimeout(
+      () => process.exit(124),
+      refreshChild
+        ? mergeClose.MERGE_REFRESH_CHILD_TIMEOUT_MS
+        : mergeClose.MERGE_SWEEP_CHILD_TIMEOUT_MS,
+    ).unref();
   if (args.receipt === true) {
     const judged =
       prNumber === null
@@ -129,6 +137,7 @@ async function fromMergeCommand(args: Record<string, unknown>, projectRoot: stri
   const result = await mergeClose.sweepMergedClosures(projectRoot, {
     force: true,
     ...(prNumber !== null ? { prNumbers: [prNumber] } : {}),
+    ...(refreshChild ? { waitForLockMs: mergeClose.MERGE_REFRESH_LOCK_WAIT_MS } : {}),
     ...(typeof args.since === 'string' ? { since: args.since } : {}),
     ...(args['dry-run'] === true ? { dryRun: true } : {}),
   });

@@ -787,8 +787,15 @@ async function maybeSpawnMergeSweep(command: string | undefined): Promise<void> 
   if (!MERGE_SWEEP_COMMANDS.has(command ?? '')) return;
   try {
     const { getProjectRoot } = await import('@cleocode/core/project-scope');
+    const root = getProjectRoot();
+    // Cheap check first: a project that does not take merged CI as evidence (and every startup
+    // probe) never loads the sweep start module (the startup-graph budget counts it).
+    const context = JSON.parse(
+      readFileSync(join(root, '.cleo', 'project-context.json'), 'utf-8'),
+    ) as { evidence?: { ciSatisfies?: unknown } };
+    if (context.evidence?.ciSatisfies !== true) return;
     const { startMergeSweep } = await import('./merge-sweep-spawn.js');
-    await startMergeSweep(getProjectRoot(), { throttled: true, command: command ?? '' });
+    await startMergeSweep(root, { throttled: true, command: command ?? '' });
   } catch {
     // Never break the command over a background sweep.
   }

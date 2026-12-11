@@ -23,6 +23,8 @@ export interface MergeSweepSpawnOptions {
   readonly throttled: boolean;
   /** The CLI command running, for the worktree-build guard (release runs from worktrees are skipped). */
   readonly command: string;
+  /** Refresh only this PR (a recorded verdict or request); unset sweeps every PR (the lazy start). */
+  readonly prNumber?: number;
   /** Override for tests. */
   readonly deps?: {
     readonly spawnChild: (args: string[], cwd: string, env: NodeJS.ProcessEnv) => void;
@@ -69,7 +71,7 @@ export async function startMergeSweep(
       opts.deps?.script ?? process.argv[1] ?? '',
       'done',
       '--from-merge',
-      'all',
+      opts.prNumber === undefined ? 'all' : String(opts.prNumber),
       '--quiet',
     ];
     if (opts.deps?.spawnChild) {
