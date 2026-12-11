@@ -18,3 +18,16 @@ When a task completes (done, merge close or the merge train) its worker record,
 agent-session leases, queue place and process group are ended, once. A process is
 signalled only when it started within a minute of its worker record and is not the
 caller or one of the caller's ancestors.
+
+Admission is atomic: the lane's count, queue and reserved slots are read and
+written under a lane lock file, and an admitted spawn reserves its slot until its
+agent-session lease is written (or gives it back when the spawn fails), so parallel
+spawns never pass the cap. `orchestrate spawn-execute` and fan-out workers now hold
+a lease too, carrying the worker's pid and process group, and take
+`--override --override-reason` like `spawn`. A packet-spawned worker records its
+harness process on its first heartbeat. A lane queue or lease that cannot be
+written still fails open, with a warning and an audit row. The readiness checks run
+before the lane check, and a retried `complete` on an already-done task still ends
+its worker. The merge-close sweep stops each closed task's worker through the same
+`endTaskWorker`, which signals only that task's own recorded process group, never
+another task's or lane's.

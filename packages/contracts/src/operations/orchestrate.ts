@@ -1133,7 +1133,12 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
     {
       verb: ['orchestrate', 'spawn-execute'],
       positionals: 1,
-      flags: { '--base': 'value', '--adapter': 'value' },
+      flags: {
+        '--base': 'value',
+        '--adapter': 'value',
+        '--override': 'boolean',
+        '--override-reason': 'value',
+      },
     },
     { verb: ['orchestrate', 'fanout'], positionals: 1, flags: { '--tasks': 'value' } },
     { verb: ['orchestrate', 'pending'] },

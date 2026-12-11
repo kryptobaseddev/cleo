@@ -210,6 +210,13 @@ export interface MergeCloseDeps {
    */
   cleanupMerged?(storeRoot: string, taskIds: string[]): Promise<MergedCleanupResult>;
   /**
+   * Stop the worker processes of the tasks a merged PR closed (T14805), with the
+   * same per-task `endTaskWorker` that `cleo complete` runs: the task's own recorded
+   * process group only, never another task's or lane's. Runs on every applied sweep,
+   * before any cleanup or session end. Returns the groups (or pids) signalled.
+   */
+  endTaskWorkers?(storeRoot: string, taskIds: string[]): Promise<number[]>;
+  /**
    * Whether this sweep may delete (T14142). Off by default: a sweep that
    * deletes on its own proves itself on a few releases first.
    */
@@ -1417,6 +1424,17 @@ async function applyMergedPrs(
     // T14142: clean up after the tasks this PR completed, only when opted in. A
     // `Refs:` (bound) task is still in progress: its worktree and branch stay.
     const closed = entry.outcomes.filter((o) => o.action === 'closed');
+    // T14805: the merged task's worker stops first, before its worktree or session goes
+    // (a session end releases the lease that records the worker's process group).
+    if (!dryRun && deps.endTaskWorkers && closed.length > 0) {
+      const signalled = await deps
+        .endTaskWorkers(
+          storeRoot,
+          closed.map((o) => o.taskId),
+        )
+        .catch(() => [] as number[]);
+      if (signalled.length > 0) hooks.workersEnded = [...(hooks.workersEnded ?? []), ...signalled];
+    }
     if (!dryRun && deps.cleanupMerged && deps.canCleanup?.() === true && closed.length > 0) {
       const cleaned = await deps
         .cleanupMerged(
@@ -2409,6 +2427,15 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
     const messages =
       (await defaultReviewDeps.prCommitMessages(storeRoot, prNumber).catch(() => null)) ?? [];
     return authorKeysFor(storeRoot, taskIds, messages);
+  },
+  async endTaskWorkers(storeRoot, taskIds) {
+    const { endTaskWorker } = await import('../orchestrate/worker-finish.js');
+    const signalled: number[] = [];
+    for (const taskId of taskIds) {
+      const ended = await endTaskWorker(taskId, storeRoot).catch(() => null);
+      if (ended !== null) signalled.push(...ended.signalled);
+    }
+    return signalled;
   },
   async cleanupMerged(storeRoot, taskIds) {
     const { cleanupMergedWork } = await import('../worktree/merged-cleanup.js');

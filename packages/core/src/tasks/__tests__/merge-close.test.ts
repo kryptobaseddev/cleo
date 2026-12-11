@@ -1350,6 +1350,34 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
     expect(cleanedFor).toEqual([[on.id]]);
   });
 
+  it("stops a closed task's worker through endTaskWorkers, never for a Refs: PR (T14805)", async () => {
+    const endedFor: string[][] = [];
+    const endTaskWorkers = async (_root: string, taskIds: string[]) => {
+      endedFor.push(taskIds);
+      return [4242];
+    };
+    const closedId = await seedTask(['only criterion']);
+    const closedRun = fakeDeps([pr(24, `Closes: ${closedId} AC1`)]);
+    const closed = await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...closedRun.deps, endTaskWorkers },
+    );
+    expect(endedFor).toEqual([[closedId]]);
+    expect(closed.hooks?.workersEnded).toEqual([4242]);
+
+    const boundId = await seedTask(['first', 'second']);
+    const boundRun = fakeDeps([pr(25, `Refs: ${boundId} AC1`)]);
+    const bound = await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...boundRun.deps, endTaskWorkers },
+    );
+    expect(bound.bound).toEqual([boundId]);
+    expect(endedFor).toEqual([[closedId]]);
+    expect(bound.hooks?.workersEnded).toBeUndefined();
+  });
+
   it('never cleans up after a Refs: PR: its task is still in progress (T14142)', async () => {
     const id = await seedTask(['first', 'second']);
     let called = false;

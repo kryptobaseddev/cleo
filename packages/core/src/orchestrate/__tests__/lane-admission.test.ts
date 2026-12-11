@@ -2,7 +2,8 @@
  * Lane admission (T14805): the per-lane session cap, the load queue, queue order and the
  * audited override, with a fake session count and a fake load.
  */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -11,10 +12,14 @@ import {
   DEFAULT_LOAD_QUEUE_THRESHOLD,
   DEFAULT_MAX_PER_LANE,
   dequeueLaneSpawn,
+  LANE_LOCK_STALE_MS,
   type LaneAdmissionDeps,
   type LaneLimits,
   laneQueuedMessage,
   QUEUE_ENTRY_TTL_MS,
+  RESERVATION_TTL_MS,
+  releaseLaneReservation,
+  withLaneLock,
 } from '../lane-admission.js';
 
 const LIMITS: LaneLimits = { maxPerLane: 2, loadQueueThreshold: 36 };
@@ -130,9 +135,112 @@ describe('admitLane (T14805)', () => {
   it('dequeueLaneSpawn removes a place and says whether there was one', () => {
     holders = ['A', 'B'];
     admitLane('T1', LIMITS, deps);
-    const queue = JSON.parse(readFileSync(deps.queueFile, 'utf8')) as { entries: unknown[] };
-    expect(queue.entries).toHaveLength(1);
-    expect(typeof dequeueLaneSpawn).toBe('function');
+    admitLane('T2', LIMITS, deps);
+    const read = () =>
+      (JSON.parse(readFileSync(deps.queueFile, 'utf8')) as { entries: Array<{ taskId: string }> })
+        .entries;
+    expect(read().map((e) => e.taskId)).toEqual(['T1', 'T2']);
+    expect(dequeueLaneSpawn('T1', '/unused', deps.queueFile)).toBe(true);
+    expect(read().map((e) => e.taskId)).toEqual(['T2']);
+    expect(dequeueLaneSpawn('T1', '/unused', deps.queueFile)).toBe(false);
+    expect(read().map((e) => e.taskId)).toEqual(['T2']);
+  });
+
+  it('a queued spawn that keeps retrying keeps its place past the entry lifetime', () => {
+    holders = ['A', 'B'];
+    admitLane('T1', LIMITS, deps);
+    admitLane('T2', LIMITS, deps);
+    for (let i = 0; i < 40; i++) {
+      clock += 30_000; // retries every 30s for 20 minutes
+      admitLane('T1', LIMITS, deps);
+    }
+    holders = ['A'];
+    // T2 stopped retrying long ago and lapsed; T1 kept its place and starts.
+    const adm = admitLane('T1', LIMITS, deps);
+    expect(adm.admitted).toBe(true);
+  });
+
+  it('parallel admissions against a cap of 2 admit exactly 2 before any lease exists; the rest queue', async () => {
+    // No lease is written during admission (the spawn writes it later), so only the
+    // reserved slots can stop the third spawn.
+    const results = await Promise.all(
+      ['P1', 'P2', 'P3', 'P4', 'P5', 'P6'].map(async (id) => {
+        await Promise.resolve();
+        return { id, adm: admitLane(id, LIMITS, deps) };
+      }),
+    );
+    const admitted = results.filter((r) => r.adm.admitted).map((r) => r.id);
+    const queued = results.filter((r) => !r.adm.admitted);
+    expect(admitted).toEqual(['P1', 'P2']);
+    expect(queued.map((r) => r.id)).toEqual(['P3', 'P4', 'P5', 'P6']);
+    for (const q of queued) {
+      if (!q.adm.admitted) {
+        expect(q.adm.why).toBe('lane-cap');
+        expect(q.adm.holders).toEqual(['P1', 'P2']);
+      }
+    }
+    const state = JSON.parse(readFileSync(deps.queueFile, 'utf8')) as {
+      entries: Array<{ taskId: string }>;
+      reservations: Array<{ taskId: string }>;
+    };
+    expect(state.reservations.map((r) => r.taskId)).toEqual(['P1', 'P2']);
+    expect(state.entries.map((e) => e.taskId)).toEqual(['P3', 'P4', 'P5', 'P6']);
+  });
+
+  it('a released reservation frees its slot for the next in line; a lapsed one frees it too', () => {
+    const a = admitLane('P1', LIMITS, deps);
+    admitLane('P2', LIMITS, deps);
+    expect(admitLane('P3', LIMITS, deps).admitted).toBe(false);
+    expect(a.admitted && a.reservation).toBeTruthy();
+    if (a.admitted && a.reservation) {
+      expect(releaseLaneReservation(a.reservation, '/unused', deps.queueFile)).toBe(true);
+      expect(releaseLaneReservation(a.reservation, '/unused', deps.queueFile)).toBe(false);
+    }
+    expect(admitLane('P3', LIMITS, deps).admitted).toBe(true);
+    expect(admitLane('P4', LIMITS, deps).admitted).toBe(false);
+    clock += RESERVATION_TTL_MS + 1;
+    expect(admitLane('P4', LIMITS, deps).admitted).toBe(true);
+  });
+
+  it('a task counts once when its lease and its reservation both exist', () => {
+    const a = admitLane('P1', LIMITS, deps);
+    holders = ['P1']; // its lease is now written too
+    expect(a.admitted).toBe(true);
+    expect(admitLane('P2', LIMITS, deps).admitted).toBe(true);
+    expect(admitLane('P3', LIMITS, deps).admitted).toBe(false);
+  });
+
+  it('admission waits for another process holding the lane lock', async () => {
+    const lock = deps.queueFile + '.lock';
+    mkdirSync(dir, { recursive: true });
+    // A separate process takes the lock, holds it 400ms, then lets it go.
+    const holder = spawn(
+      process.execPath,
+      [
+        '-e',
+        "const fs=require('fs');fs.writeFileSync(process.argv[1],'other',{flag:'wx'});process.stdout.write('held\\n');setTimeout(()=>fs.rmSync(process.argv[1]),400);",
+        lock,
+      ],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
+    );
+    await new Promise<void>((r) => holder.stdout?.once('data', () => r()));
+    const t0 = Date.now();
+    const adm = admitLane('T1', LIMITS, deps);
+    const waited = Date.now() - t0;
+    await new Promise<void>((r) =>
+      holder.exitCode !== null ? r() : holder.once('exit', () => r()),
+    );
+    expect(adm.admitted).toBe(true);
+    expect(waited).toBeGreaterThanOrEqual(250);
+  });
+
+  it('takes over a lock left behind by a crashed process', () => {
+    const lock = deps.queueFile + '.lock';
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(lock, 'crashed');
+    const old = (Date.now() - LANE_LOCK_STALE_MS - 1000) / 1000;
+    utimesSync(lock, old, old);
+    expect(withLaneLock(deps.queueFile, () => 'ran')).toBe('ran');
   });
 
   it('an override starts the spawn at the cap and under load, and writes an audit row', () => {
@@ -140,7 +248,10 @@ describe('admitLane (T14805)', () => {
     load = 80;
     const adm = admitLane('T9', LIMITS, deps, { reason: 'owner asked for a third worker' });
     expect(adm.admitted).toBe(true);
-    if (adm.admitted) expect(adm.overridden).toBe(true);
+    if (adm.admitted) {
+      expect(adm.overridden).toBe(true);
+      expect(adm.reservation).toEqual(expect.any(String));
+    }
     const rows = readFileSync(deps.auditFile, 'utf8')
       .trim()
       .split('\n')

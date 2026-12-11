@@ -2,12 +2,18 @@
  * Lane admission: cap the live agent sessions per lane and queue spawns while the
  * machine is loaded (T14805).
  *
- * A lane is a project: its live agent-session leases are its sessions. Two limits
- * apply to a spawn before anything is provisioned:
+ * A lane is a project: its live agent-session leases, plus the slots admitted spawns
+ * have reserved and not yet turned into a lease, are its sessions. Two limits apply to
+ * a spawn before anything is provisioned:
  *
  * - `orchestrate.maxPerLane` (default 2) live sessions in the lane;
  * - `orchestrate.loadQueueThreshold` (default 36): while the 1-minute load average is
  *   above it, every spawn waits.
+ *
+ * Admission is atomic: the lane's count, queue and reservations are read and written
+ * under one lock file, and an admitted spawn reserves its slot before the lock is let
+ * go, so parallel spawns can never admit more than the cap. The caller gives the
+ * reservation back when the spawn fails, or once its lease holds the slot.
  *
  * A spawn that cannot start is queued, not refused: it gets a place in the lane's
  * first-in-first-out queue and a retryable deferral that names the sessions holding
@@ -18,7 +24,19 @@
  * @task T14805
  */
 
-import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  appendFileSync,
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { loadavg } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { getCleoHome } from '@cleocode/paths';
@@ -27,14 +45,27 @@ import { getCleoHome } from '@cleocode/paths';
 export const DEFAULT_MAX_PER_LANE = 2;
 /** Default 1-minute load average above which spawns queue. */
 export const DEFAULT_LOAD_QUEUE_THRESHOLD = 36;
-/** A queued spawn that has not retried for this long drops out of the queue. */
+/**
+ * A queued spawn that has not retried for this long drops out of the queue. Measured
+ * from its last retry (`lastSeenMs`), not from when it first queued, so a spawn that
+ * keeps retrying keeps its place however long it waits.
+ */
 export const QUEUE_ENTRY_TTL_MS = 15 * 60_000;
+/**
+ * How long an admitted spawn's reserved slot lasts if its caller never gives it back
+ * (a crashed spawn): longer than the spawn budget (3 minutes).
+ */
+export const RESERVATION_TTL_MS = 5 * 60_000;
 /** Retry hint returned with a queued spawn. */
 export const LANE_RETRY_AFTER_MS = 30_000;
 /** Error code of a queued spawn (the engine maps it to the retryable deferral exit). */
 export const LANE_QUEUED_CODE = 'E_SPAWN_QUEUED' as const;
 /** The shortest reason an override accepts. */
 export const OVERRIDE_REASON_MIN_LENGTH = 10;
+/** The longest admission waits for the lane lock before it gives up (and fails open). */
+export const LANE_LOCK_WAIT_MS = 5_000;
+/** A lock file older than this was left by a crashed process and is taken over. */
+export const LANE_LOCK_STALE_MS = 10_000;
 
 /** The two limits. */
 export interface LaneLimits {
@@ -45,18 +76,33 @@ export interface LaneLimits {
 /** One queued spawn. */
 export interface QueuedSpawn {
   readonly taskId: string;
+  /** When it first queued: its place in line, kept across retries. */
   readonly queuedAtMs: number;
+  /** Its latest retry: the entry lapses `QUEUE_ENTRY_TTL_MS` after this. */
+  readonly lastSeenMs?: number;
+}
+
+/** A slot an admitted spawn holds until its lease is written or the spawn fails. */
+export interface LaneReservation {
+  readonly taskId: string;
+  readonly token: string;
+  readonly reservedAtMs: number;
+}
+
+interface LaneState {
+  entries: QueuedSpawn[];
+  reservations: LaneReservation[];
 }
 
 /** What the admission reads and writes; tests inject a fake session count and load. */
 export interface LaneAdmissionDeps {
-  /** Task ids holding a live session in the lane. */
+  /** Task ids holding a live session (lease) in the lane. */
   readonly holders: () => string[];
   /** The 1-minute load average. */
   readonly load1: () => number;
   /** The clock (epoch ms). */
   readonly now: () => number;
-  /** Where the lane's queue is kept. */
+  /** Where the lane's queue and reservations are kept. */
   readonly queueFile: string;
   /** Where an override is audited. */
   readonly auditFile: string;
@@ -69,6 +115,8 @@ export type LaneAdmission =
       readonly overridden: boolean;
       readonly holders: string[];
       readonly load1: number;
+      /** The reserved slot to give back (null for a resume, which already holds one). */
+      readonly reservation: string | null;
     }
   | {
       readonly admitted: false;
@@ -82,26 +130,93 @@ export type LaneAdmission =
       readonly retryAfterMs: number;
     };
 
-function readQueue(file: string): QueuedSpawn[] {
+function readState(file: string): LaneState {
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
-    const entries = (parsed as { entries?: unknown }).entries;
-    if (!Array.isArray(entries)) return [];
-    return entries.filter(
-      (e): e is QueuedSpawn =>
-        typeof (e as QueuedSpawn)?.taskId === 'string' &&
-        typeof (e as QueuedSpawn)?.queuedAtMs === 'number',
-    );
+    parsed = JSON.parse(readFileSync(file, 'utf8'));
   } catch {
-    return [];
+    return { entries: [], reservations: [] };
   }
+  const raw = parsed as { entries?: unknown; reservations?: unknown };
+  const entries = Array.isArray(raw.entries)
+    ? raw.entries.filter(
+        (e): e is QueuedSpawn =>
+          typeof (e as QueuedSpawn)?.taskId === 'string' &&
+          typeof (e as QueuedSpawn)?.queuedAtMs === 'number',
+      )
+    : [];
+  const reservations = Array.isArray(raw.reservations)
+    ? raw.reservations.filter(
+        (r): r is LaneReservation =>
+          typeof (r as LaneReservation)?.taskId === 'string' &&
+          typeof (r as LaneReservation)?.token === 'string' &&
+          typeof (r as LaneReservation)?.reservedAtMs === 'number',
+      )
+    : [];
+  return { entries, reservations };
 }
 
-function writeQueue(file: string, entries: readonly QueuedSpawn[]): void {
+function writeState(file: string, state: LaneState): void {
   mkdirSync(dirname(file), { recursive: true });
   const tmp = file + '.' + process.pid + '.tmp';
-  writeFileSync(tmp, JSON.stringify({ entries }) + '\n');
+  writeFileSync(tmp, JSON.stringify(state) + '\n');
   renameSync(tmp, file);
+}
+
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+function sleepMs(ms: number): void {
+  Atomics.wait(sleepCell, 0, 0, ms);
+}
+
+/**
+ * Run `fn` holding the lane's lock file (`<queueFile>.lock`, created exclusively). A lock
+ * left by a crashed process is taken over once it is `LANE_LOCK_STALE_MS` old. Throws
+ * when the lock cannot be had within `LANE_LOCK_WAIT_MS`; callers fail open.
+ *
+ * @param queueFile - The lane's queue file.
+ * @param fn - The read-decide-write step.
+ */
+export function withLaneLock<T>(queueFile: string, fn: () => T): T {
+  const lock = queueFile + '.lock';
+  mkdirSync(dirname(lock), { recursive: true });
+  const token = process.pid + ':' + randomUUID();
+  const deadline = Date.now() + LANE_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      const fd = openSync(lock, 'wx');
+      try {
+        writeSync(fd, token);
+      } finally {
+        closeSync(fd);
+      }
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > LANE_LOCK_STALE_MS) {
+          rmSync(lock, { force: true });
+          continue;
+        }
+      } catch {
+        continue; // released between the open and the stat
+      }
+      if (Date.now() > deadline) {
+        const timeout = new Error('lane lock busy for ' + LANE_LOCK_WAIT_MS + 'ms: ' + lock);
+        (timeout as NodeJS.ErrnoException).code = 'E_LANE_LOCK_TIMEOUT';
+        throw timeout;
+      }
+      sleepMs(10 + Math.floor(Math.random() * 15));
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (readFileSync(lock, 'utf8') === token) rmSync(lock, { force: true });
+    } catch {
+      // already gone (taken over as stale)
+    }
+  }
 }
 
 /**
@@ -127,7 +242,8 @@ export function laneQueuedMessage(adm: Extract<LaneAdmission, { admitted: false 
 /**
  * Ask to start a spawn in a lane. A task that already holds a session in the lane
  * is admitted (a resume); otherwise it needs a free slot, a place at the front of
- * the queue and a load at or under the threshold.
+ * the queue and a load at or under the threshold. The whole step runs under the
+ * lane lock, and an admitted spawn leaves holding a reserved slot.
  *
  * @param taskId - The task to spawn.
  * @param limits - The two limits.
@@ -140,14 +256,32 @@ export function admitLane(
   deps: LaneAdmissionDeps,
   override?: { readonly reason: string },
 ): LaneAdmission {
+  return withLaneLock(deps.queueFile, () => admitLaneLocked(taskId, limits, deps, override));
+}
+
+function admitLaneLocked(
+  taskId: string,
+  limits: LaneLimits,
+  deps: LaneAdmissionDeps,
+  override?: { readonly reason: string },
+): LaneAdmission {
   const now = deps.now();
   const load1 = deps.load1();
-  const holders = deps.holders();
+  const leaseHolders = deps.holders();
+  const state = readState(deps.queueFile);
+  const reservations = state.reservations.filter((r) => now - r.reservedAtMs < RESERVATION_TTL_MS);
+  // A task counts once, whether it holds a lease, a reservation or both.
+  const holders = [...new Set([...leaseHolders, ...reservations.map((r) => r.taskId)])];
   const others = holders.filter((h) => h !== taskId);
-  const queue = readQueue(deps.queueFile).filter(
-    (e) => now - e.queuedAtMs < QUEUE_ENTRY_TTL_MS && !holders.includes(e.taskId),
+  const queue = state.entries.filter(
+    (e) => now - (e.lastSeenMs ?? e.queuedAtMs) < QUEUE_ENTRY_TTL_MS && !holders.includes(e.taskId),
   );
   const without = queue.filter((e) => e.taskId !== taskId);
+  const reserve = (): string => {
+    const token = randomUUID();
+    reservations.push({ taskId, token, reservedAtMs: now });
+    return token;
+  };
 
   if (override !== undefined) {
     mkdirSync(dirname(deps.auditFile), { recursive: true });
@@ -163,20 +297,21 @@ export function admitLane(
         limits,
       }) + '\n',
     );
-    writeQueue(deps.queueFile, without);
-    return { admitted: true, overridden: true, holders: others, load1 };
+    const reservation = leaseHolders.includes(taskId) ? null : reserve();
+    writeState(deps.queueFile, { entries: without, reservations });
+    return { admitted: true, overridden: true, holders: others, load1, reservation };
   }
 
-  if (holders.includes(taskId)) {
-    writeQueue(deps.queueFile, without);
-    return { admitted: true, overridden: false, holders: others, load1 };
+  if (leaseHolders.includes(taskId)) {
+    writeState(deps.queueFile, { entries: without, reservations });
+    return { admitted: true, overridden: false, holders: others, load1, reservation: null };
   }
 
-  // Keep the original place of a task that is already queued.
+  // Keep the original place of a task that is already queued; refresh its last retry.
   const existing = queue.find((e) => e.taskId === taskId);
-  const entries = existing
-    ? queue.map((e) => (e.taskId === taskId ? { ...e, queuedAtMs: e.queuedAtMs } : e))
-    : [...queue, { taskId, queuedAtMs: now }];
+  const entries: QueuedSpawn[] = existing
+    ? queue.map((e) => (e.taskId === taskId ? { ...e, lastSeenMs: now } : e))
+    : [...queue, { taskId, queuedAtMs: now, lastSeenMs: now }];
   const position = entries.findIndex((e) => e.taskId === taskId);
   const free = Math.max(0, limits.maxPerLane - others.length);
 
@@ -208,13 +343,16 @@ export function admitLane(
   }
 
   if (why === null) {
-    writeQueue(
-      deps.queueFile,
-      entries.filter((e) => e.taskId !== taskId),
-    );
-    return { admitted: true, overridden: false, holders: others, load1 };
+    // A retry of a task whose reservation is still held keeps that one slot.
+    const held = reservations.find((r) => r.taskId === taskId);
+    const reservation = held !== undefined ? held.token : reserve();
+    writeState(deps.queueFile, {
+      entries: entries.filter((e) => e.taskId !== taskId),
+      reservations,
+    });
+    return { admitted: true, overridden: false, holders: others, load1, reservation };
   }
-  writeQueue(deps.queueFile, entries);
+  writeState(deps.queueFile, { entries, reservations });
   return {
     admitted: false,
     why,
@@ -235,19 +373,54 @@ export function laneQueueFile(projectRoot: string): string {
 }
 
 /**
- * Take a task off its lane's queue (it finished, or was cancelled).
+ * Give back a reserved slot: the spawn failed, or its lease now holds the slot.
+ * Idempotent.
+ *
+ * @param token - The reservation an admission returned.
+ * @param projectRoot - The lane.
+ * @param file - The queue file (tests).
+ * @returns True when a reservation was removed.
+ */
+export function releaseLaneReservation(
+  token: string,
+  projectRoot: string,
+  file: string = laneQueueFile(projectRoot),
+): boolean {
+  return withLaneLock(file, () => {
+    const state = readState(file);
+    const reservations = state.reservations.filter((r) => r.token !== token);
+    if (reservations.length === state.reservations.length) return false;
+    writeState(file, { entries: state.entries, reservations });
+    return true;
+  });
+}
+
+/**
+ * Take a task off its lane's queue and drop any slot it still reserves (it finished,
+ * or was cancelled).
  *
  * @param taskId - The task.
  * @param projectRoot - Its project root.
- * @returns True when an entry was removed.
+ * @param file - The queue file (tests).
+ * @returns True when a queue place or reservation was removed.
  */
-export function dequeueLaneSpawn(taskId: string, projectRoot: string): boolean {
-  const file = laneQueueFile(projectRoot);
-  const before = readQueue(file);
-  const after = before.filter((e) => e.taskId !== taskId);
-  if (after.length === before.length) return false;
-  writeQueue(file, after);
-  return true;
+export function dequeueLaneSpawn(
+  taskId: string,
+  projectRoot: string,
+  file: string = laneQueueFile(projectRoot),
+): boolean {
+  return withLaneLock(file, () => {
+    const before = readState(file);
+    const entries = before.entries.filter((e) => e.taskId !== taskId);
+    const reservations = before.reservations.filter((r) => r.taskId !== taskId);
+    if (
+      entries.length === before.entries.length &&
+      reservations.length === before.reservations.length
+    )
+      return false;
+    writeState(file, { entries, reservations });
+    return true;
+  });
 }
 
 /** The limits a project's config sets; unset or invalid values keep the defaults. */
@@ -266,6 +439,28 @@ export async function laneLimits(projectRoot: string): Promise<LaneLimits> {
     // config unavailable: the defaults hold
   }
   return { maxPerLane, loadQueueThreshold };
+}
+
+/** Where a lane's override and fail-open rows are audited. */
+export function laneAuditFile(projectRoot: string): string {
+  return join(resolve(projectRoot), '.cleo', 'audit', 'spawn-override.jsonl');
+}
+
+/**
+ * Append a row to the lane audit log, never throwing: a fail-open path must stay fast
+ * and must not fail because its audit could not be written.
+ *
+ * @param projectRoot - The lane.
+ * @param row - What happened.
+ */
+export function auditLaneEvent(projectRoot: string, row: Record<string, unknown>): void {
+  try {
+    const file = laneAuditFile(projectRoot);
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), ...row }) + '\n');
+  } catch {
+    // the logger warning already carries it
+  }
 }
 
 /**
@@ -293,7 +488,7 @@ export async function admitSpawnToLane(
       load1: () => loadavg()[0] ?? 0,
       now: () => Date.now(),
       queueFile: laneQueueFile(root),
-      auditFile: join(root, '.cleo', 'audit', 'spawn-override.jsonl'),
+      auditFile: laneAuditFile(root),
     },
     override,
   );

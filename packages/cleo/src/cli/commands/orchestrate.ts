@@ -823,6 +823,18 @@ const spawnExecuteCommand = defineCommand({
         'as `orchestrate spawn --base` does. A bad ref or a worktree on another base refuses ' +
         'the spawn; it never falls back to the project root.',
     },
+    override: {
+      type: 'boolean',
+      description:
+        'T14805: start the worker even when the lane already runs its cap of sessions ' +
+        '(orchestrate.maxPerLane, default 2) or the machine load is above ' +
+        'orchestrate.loadQueueThreshold (default 36). Needs --override-reason; audited to ' +
+        '.cleo/audit/spawn-override.jsonl.',
+    },
+    'override-reason': {
+      type: 'string',
+      description: 'T14805: why the lane cap and load queue are bypassed (10+ characters).',
+    },
   },
   async run({ args }) {
     await dispatchFromCli(
@@ -833,6 +845,14 @@ const spawnExecuteCommand = defineCommand({
         taskId: args.taskId,
         ...(args.adapter !== undefined ? { adapterId: args.adapter } : {}),
         ...(args.base !== undefined ? { baseRef: args.base } : {}),
+        ...(args.override === true
+          ? {
+              override: true,
+              ...(typeof args['override-reason'] === 'string'
+                ? { overrideReason: args['override-reason'] }
+                : {}),
+            }
+          : {}),
       },
       { command: 'orchestrate' },
     );

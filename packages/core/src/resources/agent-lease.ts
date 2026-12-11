@@ -42,6 +42,19 @@ export interface AgentSessionLease {
   readonly takenAtMs: number;
   /** When it lapses unless renewed (epoch ms). */
   readonly expiresAtMs: number;
+  /**
+   * T14805: the worker's process, once known: set at spawn when CLEO started it
+   * (spawn-execute), or by the worker's first heartbeat on a packet spawn. A finished
+   * task's cleanup signals only this process (or its own group), and only while its
+   * start time still matches `procStartedAtMs` (a reused pid is left alone).
+   */
+  readonly pid?: number | null;
+  /** The worker's own process group (set only when the worker leads it). */
+  readonly pgid?: number | null;
+  /** When the worker process started (epoch ms). */
+  readonly procStartedAtMs?: number | null;
+  /** True once a heartbeat looked for the worker process, found or not (probe once). */
+  readonly procProbed?: boolean;
 }
 
 /**
@@ -224,4 +237,26 @@ export function renewAgentLeasesForSession(sessionId: string, expiresAtMs: numbe
     renewed++;
   }
   return renewed;
+}
+
+/** A worker process to record on its task's leases (T14805). */
+export interface AgentLeaseProcess {
+  readonly pid: number | null;
+  readonly pgid: number | null;
+  readonly procStartedAtMs: number | null;
+}
+
+/**
+ * Record the worker process on a lease (T14805). Best-effort: a lease that lapsed or
+ * was released meanwhile is left alone.
+ *
+ * @param id - The lease id.
+ * @param proc - The worker process, or null when a probe found none.
+ * @returns True when the lease was updated.
+ */
+export function setAgentLeaseProcess(id: string, proc: AgentLeaseProcess | null): boolean {
+  const lease = liveAgentLeases().find((l) => l.id === id);
+  if (lease === undefined) return false;
+  writeAgentLease({ ...lease, ...(proc ?? {}), procProbed: true });
+  return true;
 }
