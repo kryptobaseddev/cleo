@@ -398,11 +398,14 @@ async function assertSignedOwnerMessage(source: string, run: MbxRunner): Promise
       fix: 'Relay only a message whose mbx header shows `authority: OWNER`, or leave the task parked for an owner-marked session.',
     });
   if (!MBX_ID.test(source))
+    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
     throw refuse(`--source ${JSON.stringify(source)} is not an mbx message id`);
   const r = await run(['read', source]);
   if (r.missing)
+    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
     throw refuse('agentmbx is not installed, so the source message cannot be verified');
   if (r.exitCode !== 0)
+    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
     throw refuse(
       `message ${source} could not be read (${(r.stderr.trim() || r.stdout.trim()).split('\n')[0] || 'exit ' + r.exitCode})`,
     );
@@ -410,9 +413,11 @@ async function assertSignedOwnerMessage(source: string, run: MbxRunner): Promise
   const end = lines.findIndex((l) => l.startsWith('--- message content '));
   const header = end < 0 ? [] : lines.slice(0, end);
   const idLine = header.find((l) => l.startsWith('id: '));
+  // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
   if (idLine?.split(/\s+/)[1] !== source) throw refuse(`agentmbx did not return message ${source}`);
   const trust = header.find((l) => l.startsWith('trust: '));
   if (trust === undefined || !/\bauthority: OWNER\b/.test(trust) || /authority: none/.test(trust))
+    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
     throw refuse(
       `message ${source} is not signed by the owner (its header shows no authority: OWNER)`,
     );
