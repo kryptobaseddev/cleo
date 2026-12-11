@@ -255,6 +255,10 @@ describe('publish nits from the #3074 review (T14808)', () => {
     expect(redactSecrets('unable to access https://user:p@ss@word@github.com/o/r.git/: x')).toBe(
       'unable to access https://***@github.com/o/r.git/: x',
     );
+    // The AC2 example from the T14808 review: the whole userinfo goes, split at the last @.
+    expect(redactSecrets('https://octocat:p@ss@github.com/o/r.git')).toBe(
+      'https://***@github.com/o/r.git',
+    );
     expect(redactSecrets('https://user:pa@ss@host.example/x')).not.toContain('ss');
     expect(redactSecrets('https://host.example/path@x')).toBe('https://host.example/path@x');
     expect(redactSecrets('fetch https://github.com/o/r.git failed')).toBe(
