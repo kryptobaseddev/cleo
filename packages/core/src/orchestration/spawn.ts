@@ -258,6 +258,13 @@ export interface ComposeSpawnPayloadOptions {
    */
   spawnCloneExclude?: readonly string[];
   /**
+   * T14775 AC3 - approved `--local-only` opt-out: the prompt tells the worker not to publish
+   * and names the reason. Passed through verbatim to {@link buildSpawnPrompt}.
+   *
+   * @task T14775
+   */
+  localOnly?: { reason: string };
+  /**
    * Per-step skill allowlist from a cantbook `agentic` node's `allowed_skills`
    * (T1947 · M4 cantbook done-gate).
    *
@@ -914,6 +921,7 @@ export async function composeSpawnPayload(
     docAttachments,
     ...(docBudgetChars !== undefined ? { docBudgetChars } : {}),
     spawnCloneExclude: options.spawnCloneExclude,
+    ...(options.localOnly ? { localOnly: options.localOnly } : {}),
   });
 
   // 8. Assemble the traceability envelope. `dedupSavedChars` only counts

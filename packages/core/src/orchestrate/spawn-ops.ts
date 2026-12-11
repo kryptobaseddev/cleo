@@ -134,6 +134,7 @@ import {
 /** A successful spawn-session resolution (session allocated, task claimed). */
 type SpawnSessionClaimed = Extract<SpawnSessionResolution, { ok: true }>;
 
+import { recordLocalOnlySpawn, validateLocalOnly } from '../spawn/publish-instruction.js';
 import {
   auditWorktreeLockReclaim,
   resolveLockSessionProbe,
@@ -689,6 +690,8 @@ export async function composeSpawnForTask(
      * @task T9226
      */
     spawnCloneExclude?: readonly string[];
+    /** T14775 AC3 — approved `--local-only` opt-out; the prompt tells the worker not to publish. */
+    localOnly?: { reason: string };
     /**
      * T9214 / T10430 atomicity waiver. When `'orchestrator-defer'`, flows
      * through to {@link composeSpawnPayload}'s `scope` option so the worker
@@ -745,6 +748,7 @@ export async function composeSpawnForTask(
       worktreeBranch: options.worktreeBranch,
       ...(leadMailbox ? { leadMailbox } : {}),
       spawnCloneExclude: options.spawnCloneExclude,
+      ...(options.localOnly ? { localOnly: options.localOnly } : {}),
       // T10430 — pass the atomicity waiver into the composer. When set to
       // 'orchestrator-defer', checkAtomicity grants the spawn for a worker
       // without declared files and stamps atomicity_waiver in the result.
@@ -1803,10 +1807,26 @@ export async function orchestrateSpawn(
    * ({@link buildDependencyIntegration}); same restrictions as `baseRef`.
    */
   includeDeps?: boolean,
+  /**
+   * T14775 AC3 — do not tell the worker to run `cleo worktree publish`. Needs
+   * {@link localOnlyReason}; the pair is audited to `.cleo/audit/spawn-local-only.jsonl`.
+   */
+  localOnly?: boolean,
+  /** T14775 AC3 — why the worker stays local (at least 10 characters). */
+  localOnlyReason?: string,
 ): Promise<EngineResult> {
   if (!taskId) {
     return engineError('E_INVALID_INPUT', 'taskId is required');
   }
+  const localOnlyCheck = validateLocalOnly(localOnly, localOnlyReason);
+  if (!localOnlyCheck.ok)
+    // @sync-invariant none:input-shape a --local-only without its reason is refused before any write
+    return engineError('E_INVALID_INPUT', localOnlyCheck.message, {
+      fix:
+        'cleo orchestrate spawn ' +
+        taskId +
+        ' --local-only --reason "<why this worker never publishes>"',
+    });
   if ((baseRef !== undefined || includeDeps) && (resume || noWorktree)) {
     const flag = baseRef !== undefined ? '--base' : '--include-deps';
     // @sync-invariant none:input-shape a contradictory flag set is refused before any write
@@ -2329,6 +2349,13 @@ export async function orchestrateSpawn(
     // T9545: bounded by the overall spawn budget — a stalled DB or composer
     // step now surfaces as E_TIMEOUT instead of wedging the parent.
     spawnLogger.info({ taskId, step: 'compose-prompt' }, 'generating spawn prompt');
+    // T14775 AC3: the opt-out from publishing is audited, never silent.
+    if (localOnlyCheck.localOnly)
+      recordLocalOnlySpawn(root, {
+        taskId,
+        reason: localOnlyCheck.localOnly.reason,
+        sessionId: activeSessionId,
+      });
     const payload = await raceAgainstAbort(
       composeSpawnForTask(taskId, root, {
         tier,
@@ -2340,6 +2367,7 @@ export async function orchestrateSpawn(
         worktreeBranch,
         ...(leadMailbox ? { leadMailbox } : {}),
         spawnCloneExclude: appliedWorktreeExcludePatterns,
+        ...(localOnlyCheck.localOnly ? { localOnly: localOnlyCheck.localOnly } : {}),
         // T10430 — forward the atomicity waiver into the composer's scope
         // option so workers without explicit AC.files can be spawned when
         // an orchestrator passes `--orchestrator-defer`.
