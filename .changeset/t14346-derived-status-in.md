@@ -1,7 +1,7 @@
 ---
 id: t14346-derived-status-in
 tasks: [T14346]
-kind: refactor
+kind: fix
 summary: "derivedStatusIn builds its live-lease predicate from the task-claim builder"
 ---
 
