@@ -104,6 +104,28 @@ describe('closure waivers (T14812)', () => {
     await env.cleanup();
   });
 
+  describe('--pr (T14820)', () => {
+    it('judges the waived blocker against the picked PR: pr-ambiguous without it, pr-unverified with it', async () => {
+      const blockerCodes = vi.fn(async (prNumber?: number) =>
+        prNumber === undefined ? ['pr-ambiguous'] : ['pr-unverified'],
+      );
+      const id = await seed('pre-Actions task cited by two PRs');
+      const input = {
+        blockerCodes,
+        taskId: id,
+        gate: 'pr-unverified',
+        approvedBy: 'owner',
+        reason: REASON,
+      };
+      await expect(recordClosureWaiver(input, env.tempDir, accessor)).rejects.toMatchObject({
+        message: expect.stringContaining('pr-ambiguous'),
+      });
+      const done = await recordClosureWaiver({ ...input, prNumber: 792 }, env.tempDir, accessor);
+      expect(done.waiver.gate).toBe('pr-unverified');
+      expect(blockerCodes).toHaveBeenLastCalledWith(792);
+    });
+  });
+
   describe('recording', () => {
     it('refuses every gate but pr-unverified and ac-mapping-needed', async () => {
       const id = await seed('gate scope');

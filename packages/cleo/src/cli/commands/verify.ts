@@ -125,7 +125,8 @@ export const verifyCommand = defineCommand({
     },
     pr: {
       type: 'string',
-      description: 'With --auto: the merged PR that implements the task',
+      description:
+        'With --auto or --waive: the merged PR that implements the task (a --waive judges its blocker against this PR, so a task two PRs cite can be waived)',
     },
     fresh: {
       type: 'boolean',
@@ -188,9 +189,22 @@ export const verifyCommand = defineCommand({
         '@cleocode/core/tasks/closure-waiver.js'
       );
       const { getProjectRoot } = await import('@cleocode/core/paths.js');
+      // T14820: the waiver's blocker is judged against the PR the task will close with.
+      const waivePr = typeof args.pr === 'string' && args.pr !== '' ? Number(args.pr) : undefined;
+      if (waivePr !== undefined && !(Number.isInteger(waivePr) && waivePr > 0)) {
+        cliError(
+          `--pr must be a positive PR number, got "${String(args.pr)}"`,
+          ExitCode.VALIDATION_ERROR,
+          { name: 'E_VALIDATION' },
+          { operation: 'check.gate.waive' },
+        );
+        process.exitCode = ExitCode.VALIDATION_ERROR;
+        return;
+      }
       try {
         const { waiver, alreadyRecorded } = await recordClosureWaiver(
           {
+            ...(waivePr !== undefined ? { prNumber: waivePr } : {}),
             taskId: args.taskId,
             gate: args.waive,
             approvedBy: typeof args['approved-by'] === 'string' ? args['approved-by'] : '',

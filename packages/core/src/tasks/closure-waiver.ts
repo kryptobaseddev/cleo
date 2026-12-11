@@ -44,13 +44,19 @@ export interface RecordClosureWaiverInput {
   reason: string;
   /** Who records it; defaults to `CLEO_AGENT_ID` or `cleo`. */
   recordedBy?: string;
+  /**
+   * The PR the task is being closed with (`cleo verify --waive --pr`, T14820): the done plan the
+   * waiver checks its blocker against is derived for that PR, so a task whose plan is
+   * `pr-ambiguous` without it (two merged PRs cite it) and `pr-unverified` with it can be waived.
+   */
+  prNumber?: number;
   /** Clock, for tests. */
   now?: () => Date;
   /**
    * The blocker codes the task has; the waived gate must be one of them. Defaults to the
    * blockers of the task's done plan. Tests inject it.
    */
-  blockerCodes?: () => Promise<readonly string[]>;
+  blockerCodes?: (prNumber?: number) => Promise<readonly string[]>;
 }
 
 /** The waivers on a task, oldest first. */
@@ -169,7 +175,9 @@ export async function recordClosureWaiver(
     // A waiver settles a blocker the task has; it is not a way to skip the gates of a task
     // that has none. The plan names the blockers; the one being waived must be among them.
     if (!checkedBlocker) {
-      const codes = await (input.blockerCodes ?? defaultBlockerCodes(input.taskId, root))();
+      const codes = await (input.blockerCodes ?? defaultBlockerCodes(input.taskId, root))(
+        input.prNumber,
+      );
       if (!codes.includes(gate)) {
         // @sync-invariant none:input-shape a waiver is refused before anything is written
         throw refuse(
@@ -259,10 +267,16 @@ export async function recordClosureWaiver(
 }
 
 /** The blocker codes the plan finds on a task, read before any waiver is on it. */
-function defaultBlockerCodes(taskId: string, root: string): () => Promise<string[]> {
-  return async () => {
+function defaultBlockerCodes(
+  taskId: string,
+  root: string,
+): (prNumber?: number) => Promise<string[]> {
+  return async (prNumber) => {
     const { planTaskDone } = await import('./done-plan.js');
-    const plan = await planTaskDone(taskId, { projectRoot: root });
+    const plan = await planTaskDone(taskId, {
+      projectRoot: root,
+      ...(prNumber !== undefined ? { prNumber } : {}),
+    });
     if (!plan.success) return [];
     return plan.data.blockers.map((b) => b.code);
   };
