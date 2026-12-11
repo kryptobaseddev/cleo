@@ -810,3 +810,48 @@ describe('a named reviewer holds the merge (rule 10, T14806)', () => {
     expect(stored.get(10)).toBeUndefined();
   });
 });
+
+describe('main judged on push checks (Axiom bug: main red when green)', () => {
+  const OLD = sha('1');
+  const NEW = sha('2');
+
+  it('a main push run whose PR-only required job is skipped is green, judged by the push checks', async () => {
+    github.addRun(
+      1,
+      MAIN,
+      [
+        { name: 'PR checks', conclusion: 'skipped' },
+        { name: 'Main full suite', conclusion: 'success' },
+      ],
+      { event: 'push' },
+    );
+    const d = deps();
+    d.requiredChecks = async (_r, event) => (event === 'push' ? ['Main full suite'] : ['PR checks']);
+    const r = await runMergeTrain(root, {}, d);
+    expect(r.main?.state).toBe('green');
+    expect(r.main?.sha).toBe(MAIN);
+  });
+
+  it('a skipped required job on main is not applicable, even when it is in the judged list', async () => {
+    github.addRun(
+      1,
+      MAIN,
+      [
+        { name: 'CI', conclusion: 'skipped' },
+        { name: 'Other', conclusion: 'success' },
+      ],
+      { event: 'push' },
+    );
+    const r = await runMergeTrain(root, {}, deps());
+    expect(r.main?.state).toBe('green');
+  });
+
+  it('newer unfinished main runs are pending and name their commit, not an older completed one', async () => {
+    github.addRun(1, OLD, [{ name: 'CI', conclusion: 'failure' }], { event: 'push' });
+    github.addRun(2, NEW, [{ name: 'CI' }], { event: 'push', status: 'in_progress' });
+    const r = await runMergeTrain(root, {}, deps());
+    expect(r.main?.state).toBe('unknown');
+    expect(r.main?.sha).toBe(NEW);
+    expect(r.main?.reason).toContain('pending');
+  });
+});
