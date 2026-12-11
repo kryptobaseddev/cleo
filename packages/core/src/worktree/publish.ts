@@ -89,6 +89,11 @@ export interface PublishTaskBranchOpts {
   base?: string;
   /** Push only; open no PR. */
   noPr?: boolean;
+  /**
+   * The task's acceptance criteria (T14775 AC2): named in the default PR body's
+   * Closes: line. Defaults to {@link loadTaskCriteria} for the task.
+   */
+  criteria?: string[];
   /** Report what would happen; push nothing, create nothing. */
   dryRun?: boolean;
   /** Timeout per push and per gh call. */
@@ -393,11 +398,8 @@ export async function publishTaskBranch(
   }
   const title =
     opts.title ?? taskId + ': ' + branch.replace(/^task\/T\d+[-/]?/i, '').replace(/-/g, ' ');
-  const body =
-    opts.body ??
-    'Draft opened by cleo worktree publish at the first commit (T14775).\n\nRefs: ' +
-      taskId +
-      ' AC1\n\nEdit the Closes:/Refs: line to name every criterion this PR delivers before marking it ready.';
+  const criteria = opts.body ? [] : (opts.criteria ?? (await loadTaskCriteria(taskId)));
+  const body = opts.body ?? defaultPrBody(taskId, criteria);
   let lastError = '';
   for (let attempt = 1; attempt <= PUBLISH_PR_CREATE_ATTEMPTS; attempt++) {
     const created = deps.gh(
@@ -460,6 +462,85 @@ export async function publishTaskBranch(
       lastError,
     'Run cleo worktree publish ' + taskId + ' again (it looks for an existing PR first).',
   );
+}
+
+/**
+ * The default draft PR body (T14775 AC2): a Closes: line naming the task and
+ * every criterion, so merge-close can bind the PR to them, then the criteria
+ * text. With no criteria known it names the task with Refs: only, never a
+ * blanket close.
+ *
+ * @param taskId - The task the branch belongs to.
+ * @param criteria - The task's acceptance criteria, in order.
+ * @returns The PR body.
+ * @example
+ * defaultPrBody('T14775', ['AC1: push', 'AC2: PR']); // 'Closes: T14775 AC1,AC2' in the body
+ */
+export function defaultPrBody(taskId: string, criteria: string[]): string {
+  const head = 'Draft opened by cleo worktree publish at the first commit (T14775).\n\n';
+  if (criteria.length === 0)
+    return (
+      head +
+      'Refs: ' +
+      taskId +
+      '\n\nThe criteria could not be read; change Refs: to a Closes: line naming the task and every criterion this PR delivers before marking it ready.'
+    );
+  const aliases = criteria.map(
+    (c, i) => /^AC\d+/i.exec(c.trim())?.[0].toUpperCase() ?? 'AC' + (i + 1),
+  );
+  return (
+    head +
+    'Closes: ' +
+    taskId +
+    ' ' +
+    aliases.join(',') +
+    '\n\n' +
+    criteria
+      .map((c, i) => '- ' + (/^AC\d+/i.test(c.trim()) ? c.trim() : aliases[i] + ': ' + c.trim()))
+      .join('\n') +
+    '\n\nTrim the Closes: line to the criteria this PR delivers before marking it ready.'
+  );
+}
+
+/**
+ * The text of one acceptance criterion: a free-text string, or a structured gate whose text is
+ * in `description` (older rows keep it in `text`). Anything else yields ''.
+ *
+ * @param item - One entry of a task's acceptance list.
+ * @returns The criterion text, trimmed.
+ * @example
+ * criterionText({ type: 'test', description: 'AC4: the suite passes' }); // 'AC4: the suite passes'
+ */
+export function criterionText(item: unknown): string {
+  if (typeof item === 'string') return item.trim();
+  if (item !== null && typeof item === 'object') {
+    const o = item as { description?: unknown; text?: unknown };
+    for (const v of [o.description, o.text])
+      if (typeof v === 'string' && v.trim() !== '') return v.trim();
+  }
+  return '';
+}
+
+/**
+ * Read a task's acceptance criteria for the PR body, string and gate criteria alike; a task
+ * that cannot be read yields no criteria and the body falls back to Refs:.
+ *
+ * @param taskId - The task id.
+ * @param read - Reads the task (tests); defaults to the task store.
+ * @returns The criteria texts in order, or [] when unreadable.
+ */
+export async function loadTaskCriteria(
+  taskId: string,
+  read?: (id: string) => Promise<{ acceptance?: unknown[] } | null | undefined>,
+): Promise<string[]> {
+  try {
+    const task = read
+      ? await read(taskId)
+      : await (await import('../store/tasks-sqlite.js')).getTask(taskId);
+    return (task?.acceptance ?? []).map(criterionText).filter((c) => c !== '');
+  } catch {
+    return [];
+  }
 }
 
 /**
