@@ -67,7 +67,12 @@ import {
 } from './affected-packages.js';
 import { type TaskMergeInfo, taskChangeMergeState } from './affected-scope.js';
 import { type ChangeSetDeps, deriveTaskChangeSet, dirtyTreeBlocker } from './change-set.js';
-import { blockerCodesClearedBy, closureWaiversOf, waivedGatesOf } from './closure-waiver.js';
+import {
+  blockerCodesClearedBy,
+  closureWaiversOf,
+  waivedGatesOf,
+  waivedPrOf,
+} from './closure-waiver.js';
 import {
   checkGateEvidenceMinimumDetailed,
   type classifyEvidenceTask,
@@ -1390,12 +1395,14 @@ export async function deriveTaskEvidence(
   const doneChildIds = (await accessor.getChildren(taskId))
     .filter((c) => c.status === 'done')
     .map((c) => c.id);
+  // T14820: a pr-unverified waiver recorded with --pr closes through that PR.
+  const pickedPr = opts.prNumber ?? waivedPrOf(task);
   const changeSet = await deriveTaskChangeSet(
     {
       task,
       storeRoot,
       cwd: opts.cwd,
-      prNumber: opts.prNumber,
+      prNumber: pickedPr,
       doneChildIds,
       ...(opts.commit !== undefined ? { commit: opts.commit } : {}),
     },
@@ -1630,7 +1637,7 @@ export async function deriveTaskEvidence(
     (changeSet.source === 'commit' && changeSet.commitSha
       ? ` --commit ${changeSet.commitSha}`
       : '') +
-    (opts.prNumber === undefined ? '' : ` --pr ${opts.prNumber}`) +
+    (pickedPr === undefined ? '' : ` --pr ${pickedPr}`) +
     (opts.runTyped ? ' --run-typed' : '') +
     (satisfiesFlag ? ` --satisfies ${shellQuote(satisfiesFlag)}` : '');
   const planned = [
@@ -1712,14 +1719,18 @@ export async function deriveTaskEvidence(
     changeSet.warnings.push(`${taskId} is already done; nothing is left to record.`);
   } else if (waivedGates.has('pr-unverified') && task.status !== 'cancelled') {
     // T14812: no PR evidence can be recorded; the waiver stands in and complete judges the rest.
-    commands.push(`${cd}cleo complete ${taskId}`);
+    commands.push(
+      pickedPr === undefined
+        ? `${cd}cleo complete ${taskId}`
+        : `${cd}cleo done ${taskId} --pr ${pickedPr}`,
+    );
   } else if (changeSet.implementedEvidence !== null || passed('implemented')) {
     // T13648: `cleo complete` has no --pr, so a plan judged through an
     // explicit PR finishes with `cleo done --pr`, which keeps that carrier.
     commands.push(
-      opts.prNumber === undefined
+      pickedPr === undefined
         ? `${cd}cleo complete ${taskId}`
-        : `${cd}cleo done ${taskId} --pr ${opts.prNumber}`,
+        : `${cd}cleo done ${taskId} --pr ${pickedPr}`,
     );
   }
   const next =

@@ -144,11 +144,15 @@ export async function approvePr(
       }
     }
   }
+  // T14830 (#3098): judge the same set `cleo review check` judges. Without --task the verdicts
+  // cover the criteria the body's Closes:/Refs: lines name, so the check requires only those and
+  // lists the rest as notClaimed; with --task every criterion of the named tasks was approved.
+  const fromBody = !(input.taskIds !== undefined && input.taskIds.length > 0);
   const checks = await checkPrReviews(
     projectRoot,
     input.prNumber,
     lines.map((l) => l.taskId),
-    { deps },
+    { deps, ...(fromBody ? { claimedFromBody: true } : {}) },
   );
   return { prNumber: input.prNumber, headSha, recorded, checks };
 }

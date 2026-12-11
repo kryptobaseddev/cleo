@@ -179,7 +179,7 @@ export interface ReviewDeps {
   prDiff(cwd: string, prNumber: number): Promise<string | null>;
   /** The full message of every commit on the PR, or null when they cannot be read; may throw gh's own error (T14718). */
   prCommitMessages(cwd: string, prNumber: number): Promise<string[] | null>;
-  /** The PR's body, or null when it cannot be read (T14825: `review approve` reads the tasks it names). */
+  /** The PR's body, or null when it cannot be read (T14825: `review approve` reads the tasks it names; T14830: its Closes: line says which criteria the PR claims). */
   prBody?(cwd: string, prNumber: number): Promise<string | null>;
 }
 
@@ -242,15 +242,15 @@ export function ghReviewDeps(run: GhRunner = runGh): ReviewDeps {
       const sha = out.trim();
       return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
     },
+    async prBody(cwd, prNumber) {
+      return gh(run, ['pr', 'view', String(prNumber), '--json', 'body', '-q', '.body'], cwd);
+    },
     async prDiff(cwd, prNumber) {
       return gh(
         run,
         ['pr', 'diff', String(prNumber), '--color', 'never', '--allow-escape-sequences'],
         cwd,
       );
-    },
-    async prBody(cwd, prNumber) {
-      return gh(run, ['pr', 'view', String(prNumber), '--json', 'body', '-q', '.body'], cwd);
     },
     async prCommitMessages(cwd, prNumber) {
       const out = gh(run, ['pr', 'view', String(prNumber), '--json', 'commits'], cwd);
@@ -947,6 +947,8 @@ export interface PrReviewCheck extends ReviewJudgement {
   taskId: string;
   /** Each `unmet` on the head a later `met` answered, and by whom (T14137). */
   answered: ReviewAnswer[];
+  /** The task's other criteria, which this PR does not claim (T14830): listed, never required here. */
+  notClaimed: string[];
   /** Shadow verdicts next to counted ones, when any shadow verdict is on the head (T14372). */
   shadow?: ReviewShadowComparison[];
 }
@@ -983,14 +985,16 @@ export function reviewAnswers(verdicts: readonly ReviewVerdict[], headSha: strin
  * @param projectRoot - Project root.
  * @param prNumber - The PR.
  * @param taskIds - The tasks the PR delivers.
- * @param opts - Narrow to these criteria (default: all of each task's), and GitHub access.
+ * @param opts - Narrow to these criteria (default: all of each task's), GitHub access, and
+ *   `claimedFromBody`: narrow to the criteria the PR body's `Closes:`/`Refs:` line names for the task
+ *   (T14830; no criteria on the line, or no readable body, requires them all).
  * @throws CleoError when the PR head cannot be read.
  */
 export async function checkPrReviews(
   projectRoot: string,
   prNumber: number,
   taskIds: readonly string[],
-  opts: { acs?: readonly string[]; deps?: ReviewDeps } = {},
+  opts: { acs?: readonly string[]; claimedFromBody?: boolean; deps?: ReviewDeps } = {},
 ): Promise<PrReviewCheck[]> {
   const deps = opts.deps ?? defaultReviewDeps;
   const headSha = await deps.prHead(projectRoot, prNumber);
@@ -1003,19 +1007,54 @@ export async function checkPrReviews(
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(projectRoot);
   const checks: PrReviewCheck[] = [];
+  // T14830: a partial PR (one of several that deliver a task) is judged on the criteria it claims.
+  let claimed: ReadonlyMap<string, readonly string[]> | undefined;
+  if (opts.acs === undefined && opts.claimedFromBody === true && deps.prBody) {
+    const body = await deps.prBody(projectRoot, prNumber);
+    if (body !== null) {
+      const { parseMergeDirectives } = await import('./merge-close.js');
+      const { directives, errors } = parseMergeDirectives(body);
+      if (errors.length === 0)
+        claimed = new Map(directives.filter((d) => d.acs.length > 0).map((d) => [d.taskId, d.acs]));
+    }
+  }
   for (const taskId of taskIds) {
     const all = [...(await accessor.getAcRows(taskId))]
       .sort((a, b) => a.ordinal - b.ordinal)
       .map((r) => `AC${r.ordinal}`);
-    const acs = opts.acs === undefined ? all : all.filter((a) => opts.acs?.includes(a));
+    const named = opts.acs ?? claimed?.get(taskId.toUpperCase());
+    // T14830 review: a named criterion the task does not have (AC9, AC0) is not a
+    // claim anyone can review, so the check requires every criterion instead.
+    const unknown = named?.some((a) => !all.includes(a));
+    const narrowTo = unknown ? undefined : named;
+    const acs = narrowTo === undefined ? all : all.filter((a) => narrowTo.includes(a));
     const verdicts = await reviewVerdictsFor(projectRoot, taskId, prNumber);
     const shadow = (await shadowVerdictsFor(projectRoot, taskId, prNumber)).filter(
       (v) => v.headSha === headSha,
     );
+    const judged = judgeReviewVerdicts(
+      verdicts,
+      acs,
+      headSha,
+      await currentAcTexts(projectRoot, taskId),
+    );
+    // T14830 review: nothing required means nothing was reviewed, so it is never ready.
+    if (acs.length === 0) {
+      judged.gaps.push({
+        ac: '*',
+        kind: 'missing',
+        reason:
+          taskId +
+          ' has no criterion to review on head ' +
+          headSha.slice(0, 7) +
+          '; an empty required set is never ready',
+      });
+    }
     checks.push({
       taskId,
-      ...judgeReviewVerdicts(verdicts, acs, headSha, await currentAcTexts(projectRoot, taskId)),
+      ...judged,
       answered: reviewAnswers(verdicts, headSha).filter((a) => acs.includes(a.ac)),
+      notClaimed: all.filter((a) => !acs.includes(a)),
       ...(shadow.length > 0
         ? {
             shadow: compareShadowVerdicts(

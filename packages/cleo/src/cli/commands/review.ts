@@ -35,6 +35,7 @@ import {
   recordReviewVerdict,
 } from '@cleocode/core/tasks/review-verdict.js';
 import { defineCommand } from '../lib/define-cli-command.js';
+import { startMergeSweep } from '../merge-sweep-spawn.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
 /** A positive PR number, or null. */
@@ -106,7 +107,8 @@ const verdictCommand = defineCommand({
     if ((args.met === true) === (args.unmet === true)) {
       return invalid('Give exactly one of --met or --unmet');
     }
-    const verdict = await recordReviewVerdict(getProjectRoot(), {
+    const root = getProjectRoot();
+    const verdict = await recordReviewVerdict(root, {
       prNumber: pr,
       taskId: String(args.task),
       ac: String(args.ac),
@@ -116,6 +118,14 @@ const verdictCommand = defineCommand({
       ...(typeof args.answers === 'string' && args.answers !== '' ? { answers: args.answers } : {}),
       ...(args.shadow === true ? { shadow: true } : {}),
     });
+    // T14817: a counted verdict changes what the PR's cleo/merge-close status says (and, on a
+    // merged PR, whether its task can close); refresh both now instead of at the next lazy sweep.
+    if (args.shadow !== true)
+      await startMergeSweep(root, {
+        throttled: false,
+        command: 'review',
+        prNumber: pr,
+      });
     cliOutput(verdict, { command: 'review', operation: 'review.verdict' });
   },
 });
@@ -146,11 +156,16 @@ const approveCommand = defineCommand({
       .split(',')
       .map((t) => t.trim())
       .filter((t) => t !== '');
-    const result = await approvePr(getProjectRoot(), {
+    const root = getProjectRoot();
+    const result = await approvePr(root, {
       prNumber: pr,
       reason: String(args.reason ?? ''),
       ...(taskIds.length > 0 ? { taskIds } : {}),
     });
+    // T14817: approve records counted met verdicts, so it refreshes the PR's cleo/merge-close
+    // status the same way `review verdict` does.
+    if (result.recorded.some((r) => r.acs.length > 0))
+      await startMergeSweep(root, { throttled: false, command: 'review', prNumber: pr });
     cliOutput(result, { command: 'review', operation: 'review.approve' });
     if (result.checks.some((c) => c.gaps.length > 0)) process.exitCode = 1;
   },
@@ -161,12 +176,16 @@ const checkCommand = defineCommand({
     name: 'check',
     description:
       "Before merge: each task criterion's review state on the PR's current head (met, or " +
-      'missing / unmet / stale with why); exits 1 when any criterion lacks a met verdict',
+      'missing / unmet / stale with why); exits 1 when a criterion this PR claims (its Closes: line; all, when it lists none) lacks a met verdict, and lists the rest as notClaimed',
   },
   args: {
     pr: prArg,
     task: { type: 'string', description: 'Task ids, comma-separated', required: true },
-    ac: { type: 'string', description: 'Only these criteria, comma-separated (default: all)' },
+    ac: {
+      type: 'string',
+      description:
+        "Only these criteria, comma-separated (default: the PR's Closes: line, else all)",
+    },
   },
   async run({ args }) {
     const pr = prOf(args.pr);
@@ -177,8 +196,9 @@ const checkCommand = defineCommand({
         .map((s) => s.trim())
         .filter((s) => s !== '');
     const acs = typeof args.ac === 'string' ? list(args.ac) : undefined;
+    // T14830: without --ac, only the criteria this PR's Closes: line names are required.
     const checks = await checkPrReviews(getProjectRoot(), pr, list(args.task), {
-      ...(acs !== undefined ? { acs } : {}),
+      ...(acs !== undefined ? { acs } : { claimedFromBody: true }),
     });
     const ready = checks.every((c) => c.gaps.length === 0);
     cliOutput({ prNumber: pr, ready, checks }, { command: 'review', operation: 'review.check' });
@@ -229,6 +249,10 @@ const requestCommand = defineCommand({
     } catch (err) {
       return invalid((err as Error).message);
     }
+    // T14817: the named reviewer shows as pending on the PR at once. T14827: a withdrawal
+    // leaves nothing pending, so it starts no refresh.
+    if (args.withdraw !== true)
+      await startMergeSweep(root, { throttled: false, command: 'review', prNumber: pr });
     cliOutput(
       { prNumber: pr, tasks: taskIds, named: await namedReviewersFor(root, taskIds, pr) },
       { command: 'review', operation: 'review.request' },

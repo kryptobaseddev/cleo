@@ -75,6 +75,16 @@ export const MERGE_SWEEP_INTERVAL_MS = 5 * 60_000;
 /** A detached sweep child exits after this long, so a hung `gh` leaves no process behind. */
 export const MERGE_SWEEP_CHILD_TIMEOUT_MS = 2 * 60_000;
 
+/** How long a verdict's one-PR refresh waits for a running sweep to release the lock (T14817). */
+export const MERGE_REFRESH_LOCK_WAIT_MS = 5 * 60_000;
+
+/** A refresh child lives long enough to wait for the lock and then judge its PR (T14817). */
+export const MERGE_REFRESH_CHILD_TIMEOUT_MS =
+  MERGE_REFRESH_LOCK_WAIT_MS + MERGE_SWEEP_CHILD_TIMEOUT_MS;
+
+/** How often a waiting refresh tries the lock again. */
+const MERGE_LOCK_POLL_MS = 2_000;
+
 /** The lock file, under `.cleo/`: held for the whole of one sweep. */
 const SWEEP_LOCK_FILE = 'merge-sweep.lock';
 
@@ -266,6 +276,8 @@ export interface MergeCloseDeps {
   rerunRun(root: string, runId: number): Promise<boolean>;
   /** The clock (ms), for the run cap, backoff and age-out; tests inject it. */
   now?(): number;
+  /** Wait `ms` (a refresh waiting for the sweep lock, T14817); tests inject it. */
+  sleep?(ms: number): Promise<void>;
   /**
    * Whether this sweep may rerun a cancelled merge-commit CI run. Opt-in:
    * since T14136 a rerun gets its own per-sha concurrency group, but only on a
@@ -333,6 +345,24 @@ async function workflowAbsent(
   const listed = await deps.listWorkflows?.(root);
   if (!listed?.ok) return false;
   return !listed.workflows.some((w) => w.name === workflow || basename(w.path) === workflow);
+}
+
+/** The width GitHub keeps of a commit status description. */
+const STATUS_DESCRIPTION_MAX = 140;
+
+/** `" (judged 2026-12-10 16:45Z)"`: when a status was judged, appended to its description (T14817). */
+const JUDGED_SUFFIX = / \(judged \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z\)$/;
+
+/** A status description with the time it was judged, within GitHub's width. */
+function withJudgedAt(base: string, atMs: number): string {
+  const stamp = new Date(atMs).toISOString().slice(0, 16).replace('T', ' ');
+  const suffix = ` (judged ${stamp}Z)`;
+  return base.slice(0, STATUS_DESCRIPTION_MAX - suffix.length) + suffix;
+}
+
+/** The description without its judged-at time: what decides whether the status changed. */
+function withoutJudgedAt(description: string): string {
+  return description.replace(JUDGED_SUFFIX, '');
 }
 
 /** The commit status the pre-merge verdict check sets on an open PR's head. */
@@ -984,7 +1014,14 @@ async function priorBindings(
   taskId: string,
   prNumber: number,
   mergeSha: string | null,
-): Promise<{ acs: Set<string>; applied: boolean; reported: Set<string> }> {
+): Promise<{
+  acs: Set<string>;
+  /** This PR already closed the task, or bound its criteria with a Refs: line. */
+  applied: boolean;
+  /** This PR already closed the task (a Refs: binding does not count). */
+  closedByPr: boolean;
+  reported: Set<string>;
+}> {
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(storeRoot);
   const rows: TaskAuditLogRow[] = await accessor.queryAuditLog({
@@ -994,11 +1031,13 @@ async function priorBindings(
   const acs = new Set<string>();
   const reported = new Set<string>();
   let applied = false;
+  let closedByPr = false;
   for (const row of rows) {
     const details = JSON.parse(row.detailsJson ?? '{}') as {
       prNumber?: number;
       mergeSha?: string | null;
       acs?: string[];
+      kind?: string;
       reason?: string;
       outcome?: 'refused' | 'waiting';
     };
@@ -1008,9 +1047,13 @@ async function priorBindings(
       continue;
     }
     for (const ac of details.acs ?? []) acs.add(ac);
-    if (samePr) applied = true;
+    if (samePr) {
+      applied = true;
+      // A row with no kind is an older closing row; only a Refs: row binds without closing.
+      if (details.kind !== 'refs') closedByPr = true;
+    }
   }
-  return { acs, applied, reported };
+  return { acs, applied, closedByPr, reported };
 }
 
 async function appendMergeAudit(
@@ -1158,8 +1201,18 @@ async function applyDirective(
   const task = await accessor.loadSingleTask(taskId);
   if (!task) return { ...base, action: 'unmapped', reason: unmappedReason(taskId) };
   const prior = await priorBindings(storeRoot, taskId, pr.number, pr.mergeCommitSha);
-  if (prior.applied)
-    return { ...base, action: 'already', reason: `PR #${pr.number} was already applied.` };
+  // T14820: a Refs: binding of this PR must not stand in for its Closes: line.
+  if (directive.kind === 'refs' ? prior.applied : prior.closedByPr)
+    return {
+      ...base,
+      action: 'already',
+      reason:
+        directive.kind === 'refs'
+          ? `PR #${pr.number} already bound these criteria with a Refs: line. Refs: lines bind and never close; ` +
+            `to close ${taskId}, record the reviewers' verdicts and run \`cleo done ${taskId} --satisfies ${acs.join(',')}\`, ` +
+            'or put the criteria on a Closes: line.'
+          : `PR #${pr.number} was already applied.`,
+    };
   if (task.status === 'done' || task.status === 'cancelled')
     return { ...base, action: 'already', reason: `${taskId} is already ${task.status}.` };
   const own = (await accessor.getAcRows(taskId))
@@ -1615,11 +1668,15 @@ async function checkOpenPrs(
   deps: MergeCloseDeps,
   dryRun: boolean,
   posted: Record<string, string>,
+  only?: ReadonlySet<number>,
 ): Promise<NonNullable<MergeSweepResult['openChecks']>> {
   const open = await deps.listOpenPrs(root);
   if (open === null) return [];
+  const nowMs = deps.now ?? Date.now;
   const checks: NonNullable<MergeSweepResult['openChecks']> = [];
   for (const pr of open) {
+    // T14817: a verdict refreshes only its own PR.
+    if (only !== undefined && !only.has(pr.number)) continue;
     const { directives, errors } = parseMergeDirectives(pr.body);
     if ((directives.length === 0 && errors.length === 0) || !pr.headRefOid) continue;
     // T14774: fail before merge with the exact rewrite first (the status keeps 140 chars).
@@ -1671,7 +1728,7 @@ async function checkOpenPrs(
       });
       const prior = posted[String(pr.number)];
       if (dryRun || prior === undefined) continue;
-      if (await deps.setStatus(root, pr.headRefOid, 'pending', description))
+      if (await deps.setStatus(root, pr.headRefOid, 'pending', withJudgedAt(description, nowMs())))
         delete posted[String(pr.number)];
       continue;
     }
@@ -1687,13 +1744,19 @@ async function checkOpenPrs(
     checks.push({ prNumber: pr.number, headSha: pr.headRefOid, state, description, ...mapped });
     const key = `${pr.headRefOid}:${state}:${description}`;
     if (dryRun) continue;
+    // T14817 AC5: the posted description says when it was judged; the time never decides
+    // whether the status changed (a re-judged, unchanged status is not posted again).
+    const judged = withJudgedAt(description, nowMs());
     if (posted[String(pr.number)] === key) {
       // The cache says posted; trust it only while GitHub still shows it (T14722).
       const remote = await deps.getStatus(root, pr.headRefOid).catch(() => null);
-      if (remote?.state === state && remote.description === description) continue;
+      if (
+        remote?.state === state &&
+        withoutJudgedAt(remote.description) === withoutJudgedAt(judged)
+      )
+        continue;
     }
-    if (await deps.setStatus(root, pr.headRefOid, state, description))
-      posted[String(pr.number)] = key;
+    if (await deps.setStatus(root, pr.headRefOid, state, judged)) posted[String(pr.number)] = key;
   }
   return checks;
 }
@@ -1764,7 +1827,17 @@ export async function sweepMergedClosures(
   if (!(await deps.ghAvailable()))
     return { ...empty, skippedReason: 'gh is not available or not authenticated' };
   // One sweep at a time per store, for the whole sweep (a dry run writes nothing).
-  const release = dryRun ? () => undefined : acquireMergeSweepLock(storeRoot, deps.now);
+  let release = dryRun ? () => undefined : acquireMergeSweepLock(storeRoot, deps.now);
+  // T14817: a verdict's refresh waits for the running sweep instead of being dropped.
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+  for (
+    let tries = Math.ceil((opts.waitForLockMs ?? 0) / MERGE_LOCK_POLL_MS);
+    release === null && tries > 0;
+    tries--
+  ) {
+    await sleep(MERGE_LOCK_POLL_MS);
+    release = acquireMergeSweepLock(storeRoot, deps.now);
+  }
   if (release === null) return { ...empty, skippedReason: 'another merge sweep is running' };
   try {
     return await runSweep(storeRoot, opts, deps, empty, targeted);
@@ -1963,6 +2036,10 @@ async function runSweep(
     };
   const statuses = { ...(state.statuses ?? {}) };
   const carried: number[] = [];
+  // T14817: a one-PR refresh of an open PR also refreshes that PR's status (and only that PR's);
+  // applying an open PR's lines stays a refusal ("has not merged").
+  const refreshOpen =
+    targeted && !dryRun ? new Set(prs.filter((p) => p.mergedAt === '').map((p) => p.number)) : null;
   const work = async (): Promise<MergeSweepHooks> => {
     const hooks = await applyMergedPrs(
       storeRoot,
@@ -1976,6 +2053,10 @@ async function runSweep(
       carried,
       clock,
     );
+    if (refreshOpen !== null && refreshOpen.size > 0) {
+      result.openChecks = await checkOpenPrs(storeRoot, root, deps, dryRun, statuses, refreshOpen);
+      writeSweepState(storeRoot, { ...readSweepState(storeRoot), statuses });
+    }
     if (!targeted) {
       result.openChecks = await checkOpenPrs(storeRoot, root, deps, dryRun, statuses);
       hooks.macosRegression = await syncMacosRegressionIssues(storeRoot, root, deps, dryRun);
