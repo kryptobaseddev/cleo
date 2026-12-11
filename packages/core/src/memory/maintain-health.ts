@@ -1,0 +1,307 @@
+/**
+ * Steward watchdog: is this project's BRAIN maintenance running?
+ * (D11255 deliverable 2, watchdog slice.)
+ *
+ * Reads the `cleo maintain` attempt rows (`background_jobs`, operation
+ * {@link MAINTAIN_OPERATION}) of one project store, plus the no-row failure
+ * record `maintain.ts` writes when a visit failed before it could write a row
+ * ({@link MAINTAIN_FAILURE_RECORD}), and reports the overdue age, the last
+ * attempt and the last named failure. `cleo briefing` shows one line when the
+ * project is overdue, failing or has no store, and nothing when it is
+ * healthy; `cleo doctor` shows the same as a check with the fix command.
+ * Whether the scheduler unit is installed is the steward unit's own report
+ * (`steward-unit.ts`, T14750), never re-derived here.
+ *
+ * A store with no complete attempt is overdue (never maintained), so a
+ * scheduler unit that never starts shows up within a day, not months later
+ * (the 2026-08-06 to 2026-12-06 silent gap).
+ *
+ * Read-only: the store is opened through the chokepoint's read-only snapshot
+ * open, never `getDb` (which creates, migrates or restores a store), so the
+ * briefing and doctor never write the store they report on.
+ *
+ * @task T14751
+ * @epic T14723
+ */
+
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+
+/** `background_jobs.operation` of a maintain attempt row (written by `maintain.ts`). */
+export const MAINTAIN_OPERATION = 'brain.maintain';
+
+/**
+ * File in the project's `.cleo` directory holding the last failure of a
+ * maintain visit that wrote no attempt row (`{ at, code, message }`). Written
+ * by `maintain.ts`, read here. Both constants live in this module so the
+ * watchdog (loaded by every `cleo doctor` and `cleo briefing`) does not load
+ * the maintain pass or the dream lock.
+ */
+export const MAINTAIN_FAILURE_RECORD = 'maintain-last-failure.json';
+
+/** A store with no complete maintain attempt newer than this is overdue. */
+export const MAINTAIN_OVERDUE_MS = 24 * 60 * 60 * 1000;
+
+/** Command that runs a maintenance pass now. */
+export const MAINTAIN_FIX_COMMAND = 'cleo maintain';
+
+/** Longest failure message carried into a briefing or doctor line. */
+const MESSAGE_MAX = 160;
+
+/** One attempt row, as the watchdog shows it. */
+export interface MaintainAttemptSummary {
+  /** Attempt row id. */
+  id: string;
+  /** Row status: `running`, `complete`, `failed`, ... */
+  status: string;
+  /** ISO-8601 start of the attempt. */
+  startedAt: string;
+  /** ISO-8601 end of the attempt, when it ended. */
+  completedAt?: string;
+}
+
+/** The last named failure of a maintain visit. */
+export interface MaintainFailureSummary {
+  /** ISO-8601 time of the failure. */
+  at: string;
+  /** Named failure code, e.g. `E_MAINTAIN_CONSOLIDATION_FAILED`. */
+  code: string;
+  /** Failure detail, shortened. */
+  message: string;
+  /** Attempt row of the failure; absent when the visit failed before writing one. */
+  attemptId?: string;
+}
+
+/** Maintenance health of one project store. */
+export interface MaintainHealth {
+  /**
+   * `healthy`; `overdue` (never maintained included); `failing` (the newest
+   * outcome failed); `no-store` (the project store is missing, empty or
+   * unreadable, so no attempt rows can be read).
+   */
+  state: 'healthy' | 'overdue' | 'failing' | 'no-store';
+  /** Why the store could not be read; set only for `no-store`. */
+  storeProblem?: string;
+  /** True when no complete attempt exists or the newest is older than {@link MAINTAIN_OVERDUE_MS}. */
+  overdue: boolean;
+  /** Milliseconds since the last complete attempt; null when never maintained. */
+  ageMs: number | null;
+  /** ISO-8601 end of the last complete attempt; null when never maintained. */
+  lastSuccessAt: string | null;
+  /** Newest attempt row of any status; null when none exists. */
+  lastAttempt: MaintainAttemptSummary | null;
+  /** Newest named failure, from a row or the no-row record; null when none. */
+  lastFailure: MaintainFailureSummary | null;
+  /** Command that runs a pass now. */
+  fix: string;
+}
+
+/** Options of {@link readMaintainHealth}. */
+export interface MaintainHealthOptions {
+  /** Clock, epoch ms; defaults to now. */
+  now?: number;
+}
+
+/** An attempt row as read. */
+interface AttemptRow {
+  id: string;
+  status: string;
+  started_at: number;
+  completed_at: number | null;
+  error: string | null;
+}
+
+/** Split `E_CODE: detail` into code and detail. */
+function splitError(error: string): { code: string; message: string } {
+  const match = /^(E_[A-Z0-9_]+):\s*([\s\S]*)$/.exec(error);
+  const code = match?.[1] ?? 'E_MAINTAIN_FAILED';
+  const message = match?.[2] ?? error;
+  return {
+    code,
+    message: message.length > MESSAGE_MAX ? `${message.slice(0, MESSAGE_MAX - 1)}…` : message,
+  };
+}
+
+/** The no-row failure record in the project's `.cleo` directory, or null. */
+function readNoRowFailure(cleoDir: string): MaintainFailureSummary | null {
+  try {
+    const raw = JSON.parse(readFileSync(join(cleoDir, MAINTAIN_FAILURE_RECORD), 'utf-8')) as {
+      at?: unknown;
+      code?: unknown;
+      message?: unknown;
+    };
+    if (typeof raw.at !== 'string' || typeof raw.code !== 'string') return null;
+    const { message } = splitError(`${raw.code}: ${String(raw.message ?? '')}`);
+    return { at: raw.at, code: raw.code, message };
+  } catch {
+    return null;
+  }
+}
+
+/** The newest maintain attempt row, of one status or any; none on a store without the table. */
+function newestAttempt(db: DatabaseSync, status?: 'complete' | 'failed'): AttemptRow | undefined {
+  try {
+    const sql = `SELECT id, status, started_at, completed_at, error FROM main.background_jobs WHERE operation = ?${status ? ' AND status = ?' : ''} ORDER BY started_at DESC LIMIT 1`;
+    const params = status ? [MAINTAIN_OPERATION, status] : [MAINTAIN_OPERATION];
+    return db.prepare(sql).get(...params) as AttemptRow | undefined;
+  } catch (err) {
+    // A store whose schema predates background_jobs has no attempt rows.
+    if (err instanceof Error && /no such table/i.test(err.message)) return undefined;
+    throw err;
+  }
+}
+
+/**
+ * Read one project store's maintenance health.
+ *
+ * @param db - A read-only handle on the project store, or null when there is
+ *   no readable store (`state: 'no-store'`).
+ * @param cleoDir - The project's `.cleo` directory (no-row failure record).
+ * @param options - Clock override.
+ * @param storeProblem - Why `db` is null, for the `no-store` report.
+ * @returns Overdue age, last attempt and last failure.
+ * @example
+ * ```ts
+ * const health = readMaintainHealth(snapshot.db, resolveCleoDir(root));
+ * if (health.state !== 'healthy') console.log(maintainHealthLine(health));
+ * ```
+ */
+export function readMaintainHealth(
+  db: DatabaseSync | null,
+  cleoDir: string,
+  options: MaintainHealthOptions = {},
+  storeProblem = 'no project store',
+): MaintainHealth {
+  const now = options.now ?? Date.now();
+  const last = db ? newestAttempt(db) : undefined;
+  const success = db ? newestAttempt(db, 'complete') : undefined;
+  const failedRow = db ? newestAttempt(db, 'failed') : undefined;
+
+  const lastSuccessMs = success ? (success.completed_at ?? success.started_at) : null;
+  const rowFailure: MaintainFailureSummary | null = failedRow
+    ? {
+        at: new Date(failedRow.completed_at ?? failedRow.started_at).toISOString(),
+        ...splitError(failedRow.error ?? ''),
+        attemptId: failedRow.id,
+      }
+    : null;
+  const noRowFailure = readNoRowFailure(cleoDir);
+  const lastFailure =
+    rowFailure && noRowFailure
+      ? Date.parse(noRowFailure.at) > Date.parse(rowFailure.at)
+        ? noRowFailure
+        : rowFailure
+      : (rowFailure ?? noRowFailure);
+
+  const ageMs = lastSuccessMs === null ? null : Math.max(0, now - lastSuccessMs);
+  const overdue = ageMs === null || ageMs > MAINTAIN_OVERDUE_MS;
+  // Failing: the newest outcome is a failure (a later success clears it).
+  const failing =
+    lastFailure !== null && (lastSuccessMs === null || Date.parse(lastFailure.at) > lastSuccessMs);
+
+  return {
+    state: db === null ? 'no-store' : failing ? 'failing' : overdue ? 'overdue' : 'healthy',
+    ...(db === null && { storeProblem }),
+    overdue,
+    ageMs,
+    lastSuccessAt: lastSuccessMs === null ? null : new Date(lastSuccessMs).toISOString(),
+    lastAttempt: last
+      ? {
+          id: last.id,
+          status: last.status,
+          startedAt: new Date(last.started_at).toISOString(),
+          ...(last.completed_at !== null && {
+            completedAt: new Date(last.completed_at).toISOString(),
+          }),
+        }
+      : null,
+    lastFailure,
+    fix: MAINTAIN_FIX_COMMAND,
+  };
+}
+
+/** `3d 4h`, `5h 2m` or `12m`. */
+function formatAge(ms: number): string {
+  const minutes = Math.floor(ms / 60_000);
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${minutes % 60}m`;
+  return `${minutes}m`;
+}
+
+/**
+ * One line describing an unhealthy maintenance state, for the briefing and
+ * doctor: overdue age, last attempt, last failure, fix.
+ *
+ * @param health - The health read by {@link readMaintainHealth}.
+ * @returns The line, or null when healthy.
+ */
+export function maintainHealthLine(health: MaintainHealth): string | null {
+  if (health.state === 'healthy') return null;
+  const parts = [
+    health.state === 'no-store'
+      ? `BRAIN maintenance cannot run: ${health.storeProblem ?? 'no project store'}`
+      : health.ageMs === null
+        ? 'BRAIN maintenance has never run for this project'
+        : health.overdue
+          ? `BRAIN maintenance overdue: last success ${formatAge(health.ageMs)} ago (${health.lastSuccessAt})`
+          : `BRAIN maintenance failing: last success ${formatAge(health.ageMs)} ago (${health.lastSuccessAt})`,
+  ];
+  if (health.lastAttempt)
+    parts.push(`last attempt ${health.lastAttempt.startedAt} ${health.lastAttempt.status}`);
+  else if (health.state !== 'no-store') parts.push('no attempt recorded');
+  if (health.lastFailure)
+    parts.push(
+      `last failure ${health.lastFailure.at} ${health.lastFailure.code}${health.lastFailure.message ? `: ${health.lastFailure.message}` : ''}`,
+    );
+  const code =
+    health.state === 'no-store' ? 'NO_STORE' : health.state === 'failing' ? 'FAILING' : 'OVERDUE';
+  return `W_MAINTENANCE_${code}: ${parts.join('; ')}. Fix: \`${health.fix}\``;
+}
+
+/**
+ * Read a project's maintenance health from its root, without writing the
+ * store: a missing or empty store file is reported `no-store` without being
+ * opened, and an existing one is opened read-only (the open is the probe; a
+ * file that is not a readable SQLite store is reported `no-store` too).
+ *
+ * @param projectRoot - Absolute project root.
+ * @param options - Clock override.
+ * @returns The health of the project's store.
+ */
+export async function readProjectMaintainHealth(
+  projectRoot: string,
+  options: MaintainHealthOptions = {},
+): Promise<MaintainHealth> {
+  const [{ resolveDualScopeDbPath }, { openCleoDbSnapshot }, { resolveCleoDir }] =
+    await Promise.all([
+      import('../store/dual-scope-db.js'),
+      import('../store/open-cleo-db.js'),
+      import('../paths.js'),
+    ]);
+  const cleoDir = resolveCleoDir(projectRoot);
+  const dbPath = resolveDualScopeDbPath('project', projectRoot);
+  if (!existsSync(dbPath))
+    return readMaintainHealth(null, cleoDir, options, `no project store at ${dbPath}`);
+  if (statSync(dbPath).size === 0)
+    return readMaintainHealth(null, cleoDir, options, `the project store at ${dbPath} is empty`);
+  let snapshot: ReturnType<typeof openCleoDbSnapshot>;
+  try {
+    snapshot = openCleoDbSnapshot(dbPath, { readOnly: true, applyPragmas: false });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return readMaintainHealth(
+      null,
+      cleoDir,
+      options,
+      `the project store at ${dbPath} is unreadable: ${reason}`,
+    );
+  }
+  try {
+    return readMaintainHealth(snapshot.db, cleoDir, options);
+  } finally {
+    snapshot.close();
+  }
+}

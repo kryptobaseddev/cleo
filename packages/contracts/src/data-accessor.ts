@@ -15,7 +15,7 @@
 
 import type { ArchivedTask } from './archive.js';
 import type { Session } from './session.js';
-import type { CancellationKind } from './status-registry.js';
+import type { CancellationKind, SessionStatus } from './status-registry.js';
 import type {
   Task,
   TaskClaim,
@@ -95,6 +95,19 @@ export interface TaskQueryFilters {
   label?: string;
   search?: string; // SQL LIKE on title+description
   excludeStatus?: TaskStatus | TaskStatus[];
+  /** Only the tasks with these ids (T14453): a targeted read, never the whole table. */
+  ids?: readonly string[];
+  /**
+   * Only strict descendants of this task (T14453), reached through non-archived
+   * tasks, so a briefing reads one subtree instead of every task.
+   */
+  descendantOf?: string;
+  /**
+   * Summary rows (T14682): leave out `description`, `notes`, `acceptance`,
+   * `files` and `verification` (returned empty), the text a ranking or a
+   * briefing never reads, so a capped open-task read stays small per row.
+   */
+  summary?: boolean;
   limit?: number;
   offset?: number;
   orderBy?: 'position' | 'createdAt' | 'updatedAt' | 'priority';
@@ -371,6 +384,11 @@ export interface TaskClaimGuard {
   now: string;
   /** A session whose live lease `acquire` may take over (spawn hand-off). */
   handoffFrom?: string | null;
+  /**
+   * The caller's agent (T14269): within one session, a lease recorded for a
+   * different named agent is not the caller's own.
+   */
+  agentId?: string | null;
 }
 
 /**
@@ -659,6 +677,34 @@ export interface TransactionAccessor {
   pruneOrphanAcBindings(): Promise<AcBindingRow[]>;
 }
 
+/**
+ * SQL-side filter for {@link DataAccessor.loadSessions} (T14453).
+ *
+ * Every field narrows the result; an omitted field does not filter. Callers
+ * still apply their own predicates to the returned rows, so an implementation
+ * that ignores the filter (a test double) stays correct, only unbounded.
+ */
+export interface SessionLoadFilter {
+  /** Only the session with this id. */
+  id?: string;
+  /** Only sessions in this lifecycle status. */
+  status?: SessionStatus;
+  /**
+   * Only sessions whose `scope.type` equals this value. A row whose scope JSON
+   * does not parse counts as global, as the row converter reads it.
+   */
+  scopeType?: string;
+  /** Only sessions carrying handoff or debrief JSON. */
+  withHandoff?: boolean;
+  /**
+   * Order by `endedAt` then `id`, newest first, skipping rows without an
+   * `endedAt`, and return at most `limit` rows strictly after the `before`
+   * cursor (the last row of the previous page). Keyset paging: equal `endedAt`
+   * values and rows removed between pages never make a page skip a row.
+   */
+  newestEnded?: { limit: number; before?: { endedAt: string; id: string } };
+}
+
 // Re-export AcRow at the module level for both transaction + outer accessor use.
 
 /**
@@ -682,8 +728,15 @@ export interface DataAccessor {
 
   // ---- Session data ----
 
-  /** Load all sessions from the store. Returns empty array if none exist. */
-  loadSessions(): Promise<Session[]>;
+  /**
+   * Load sessions from the store. Returns empty array if none exist.
+   *
+   * Without a filter this reads EVERY row, debrief and handoff JSON included —
+   * hundreds of MB on a store with thousands of sessions (T14453). Callers that
+   * need one session, the active ones, or the newest ended ones pass a
+   * {@link SessionLoadFilter} so the store applies it in SQL.
+   */
+  loadSessions(filter?: SessionLoadFilter): Promise<Session[]>;
 
   /** Save all sessions to the store atomically. */
   saveSessions(sessions: Session[]): Promise<void>;
@@ -803,6 +856,15 @@ export interface DataAccessor {
 
   /** Get full subtree rooted at taskId via WITH RECURSIVE CTE. Includes root. */
   getSubtree(rootId: string): Promise<Task[]>;
+
+  /**
+   * Count each root's non-archived descendants, and how many of them are done
+   * or cancelled, in one recursive query (T14453): epic completion without
+   * loading a single task row. Every requested root is in the result.
+   */
+  countSubtreeCompletion(
+    rootIds: readonly string[],
+  ): Promise<Map<string, { total: number; finished: number }>>;
 
   /** Get tasks that depend on (are blocked by) the given task. Reverse dep lookup. */
   getDependents(taskId: string): Promise<Task[]>;

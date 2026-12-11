@@ -10,6 +10,7 @@ import { execFileSync } from 'node:child_process';
 import * as fileSystem from 'node:fs';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -19,11 +20,12 @@ import {
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { formatProjectManifest } from '@cleocode/paths';
 import lockfile from 'proper-lockfile';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defaultTemplatesDir } from '../../git/hooks-install.js';
 import {
   ADMISSION_ENV,
-  ADMISSION_PRESSURE_ENV,
   admissionCapacityBytes,
   admissionToken,
   admit,
@@ -41,6 +43,7 @@ import {
   gitHookInstalled,
   HEAVY_FOOTPRINT_BYTES,
   isLatchedBelowRefuse,
+  LEDGER_HEARTBEAT_MS,
   LEDGER_HEARTBEAT_STALE_MS,
   LEDGER_ORPHAN_MS,
   LEDGER_RESERVATION_MS,
@@ -65,6 +68,7 @@ import {
 import type { ResourceSample } from '../backend.js';
 import {
   commandChargeKey,
+  gitAlias,
   MEASURED_MIN_RUNS,
   MEASURED_MIN_SAMPLES,
   MEASURED_PEAK_MARGIN,
@@ -74,7 +78,11 @@ import {
   scriptFootprint,
 } from '../hook-footprint.js';
 import { ResourceMonitor } from '../monitor.js';
-import { _resetMemoryGateForTest, memoryGateReporter } from '../pressure-gate.js';
+import {
+  _resetMemoryGateForTest,
+  externalPressureFix,
+  memoryGateReporter,
+} from '../pressure-gate.js';
 import { lightCommandReason } from '../run-class.js';
 import type { PidProbe } from '../slot-holder.js';
 import { _resetToolGroupsForTest, trackToolGroup } from '../tool-groups.js';
@@ -423,6 +431,87 @@ describe('schedulePass', () => {
   });
 });
 
+describe('progress guarantee: one small run at a time passes the latch unless memory is critical (T14206)', () => {
+  const ctx = (over: Record<string, unknown> = {}) => ({
+    capacityBytes: 16 * GIB,
+    share: 'none' as const,
+    lightShare: 'none' as const,
+    nowMs: 1_000,
+    latchedBelowRefuse: false, // above the refuse line
+    reclaimableBytes: 4 * GIB,
+    ...over,
+  });
+  const MIB = 1024 ** 2;
+  const heavy = entry({ id: 'suite', enqueuedAtMs: 1, footprintBytes: 12 * GIB });
+  const push = entry({ id: 'push', enqueuedAtMs: 2, footprintBytes: GIB });
+  const tsc = entry({
+    id: 'tsc',
+    enqueuedAtMs: 3,
+    footprintBytes: 820 * MIB,
+    planBytes: 12 * GIB,
+  });
+
+  it('above the refuse line with CLEO idle, the smallest waiters start one at a time; the large one waits', () => {
+    const first = schedulePass([heavy, push, tsc], ctx());
+    expect(admittedIds(first)).toEqual(['push']);
+    expect(first.find((e) => e.id === 'push')?.admittedBy).toBe('latch');
+    // One at a time: nothing else passes while it holds the latch lane.
+    expect(admittedIds(schedulePass(first, ctx()))).toEqual(['push']);
+    // It released: the measured-small run is next (CLEO holds nothing again).
+    const next = schedulePass(
+      first.filter((e) => e.id !== 'push'),
+      ctx(),
+    );
+    expect(admittedIds(next)).toEqual(['tsc']);
+    expect(next.find((e) => e.id === 'suite')?.state).toBe('waiting');
+  });
+
+  it('a light run passes while CLEO runs other work; a measured-small one waits for CLEO to be idle', () => {
+    const holder = entry({ id: 'h', state: 'admitted', admittedAtMs: 0, footprintBytes: 4 * GIB });
+    expect(admittedIds(schedulePass([holder, tsc], ctx()))).toEqual(['h']);
+    expect(admittedIds(schedulePass([holder, push], ctx()))).toEqual(['h', 'push']);
+  });
+
+  it('critical memory: nothing starts, not even a small run', () => {
+    expect(admittedIds(schedulePass([push, tsc], ctx({ criticalMemory: true })))).toEqual([]);
+  });
+
+  it('a small run starts only when it fits the reclaimable memory', () => {
+    expect(admittedIds(schedulePass([push], ctx({ reclaimableBytes: 512 * MIB })))).toEqual([]);
+    expect(admittedIds(schedulePass([push], ctx({ reclaimableBytes: null })))).toEqual([]);
+  });
+
+  it('admit(): a latched machine above the refuse line with an empty ledger admits the smallest run (AC4)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cleo-latch-small-'));
+    _resetMemoryGateForTest();
+    const opts = {
+      capacityBytes: 16 * GIB,
+      sample: async () => sampleAt(40),
+      env: {},
+      pollMs: 5,
+      topMemory: () => [],
+      dir,
+      wait: false,
+    };
+    try {
+      const big = await admit({ label: 'run:test-run', footprintBytes: 12 * GIB }, opts);
+      expect(big.admitted).toBe(false);
+      const small = await admit(
+        { label: 'run:scoped-build', footprintBytes: 820 * MIB, planBytes: 12 * GIB },
+        opts,
+      );
+      expect(small.admitted).toBe(true);
+      if (small.admitted) {
+        expect(small.grant.admittedBy).toBe('latch');
+        await small.grant.release();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      _resetMemoryGateForTest();
+    }
+  });
+});
+
 describe('a latch held by memory outside CLEO admits one run at a time (T14088)', () => {
   const ctx = (latchedBelowRefuse: boolean, reclaimableBytes: number | null = 8 * GIB) => ({
     capacityBytes: 10 * GIB,
@@ -442,13 +531,13 @@ describe('a latch held by memory outside CLEO admits one run at a time (T14088)'
     expect(admittedIds(schedulePass(queue, ctx(true)))).toEqual(['a']);
   });
 
-  it('latched with a CLEO holder: nothing more starts until it releases', () => {
+  it('latched with a CLEO holder: no heavy run starts until it releases; the light one passes (T14206)', () => {
     const held = [...queue, entry({ id: 'h', state: 'admitted', admittedAtMs: 0 })];
-    expect(admittedIds(schedulePass(held, ctx(true)))).toEqual(['h']);
+    expect(admittedIds(schedulePass(held, ctx(true)))).toEqual(['c', 'h']);
   });
 
-  it('above the refuse line: nothing starts', () => {
-    expect(admittedIds(schedulePass(queue, ctx(false)))).toEqual([]);
+  it('above the refuse line: no heavy run starts; the light one passes (T14206)', () => {
+    expect(admittedIds(schedulePass(queue, ctx(false)))).toEqual(['c']);
   });
 
   it('a run larger than the reclaimable memory never starts while latched; a smaller later run does', () => {
@@ -1314,6 +1403,195 @@ describe('admit (one ledger, real critical section)', () => {
   // No real `top`/`ps` probe in these tests: a refusal names an empty list.
   const base = { capacityBytes, sample: calm, env: {}, pollMs: 5, topMemory: () => [] };
 
+  it.each([
+    'child',
+    'groups',
+    'seed',
+    'heartbeat',
+    'charge',
+  ] as const)('release drains a pending %s write before returning (T14498)', async (kind) => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const untrackSeed = kind === 'seed' ? trackToolGroup(4_000_001) : () => {};
+    let unblock = (): void => {};
+    const gate = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    let started = (): void => {};
+    const pending = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const originalLock = lockfile.lock.bind(lockfile);
+    let calls = 0;
+    const spy = vi.spyOn(lockfile, 'lock').mockImplementation(async (file, options) => {
+      if (++calls === 2) {
+        started();
+        await gate;
+      }
+      return originalLock(file, options);
+    });
+    let releasing: Promise<void> | undefined;
+    let untrack = (): void => {};
+    try {
+      const out = await admit(
+        { label: 'run:test-run', footprintBytes: GIB, planBytes: 8 * GIB },
+        { ...base, dir, wait: false },
+      );
+      if (!out.admitted) throw new Error('expected admission');
+      if (kind === 'child') out.grant.recordChild?.({ pid: 4_000_002, startedAt: 'child' });
+      if (kind === 'groups') untrack = trackToolGroup(4_000_002);
+      if (kind === 'heartbeat') await vi.advanceTimersByTimeAsync(LEDGER_HEARTBEAT_MS);
+      if (kind === 'charge') out.grant.observeRss?.(2 * GIB);
+      await pending;
+      let returned = false;
+      releasing = out.grant.release().then(() => {
+        returned = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(returned).toBe(false);
+      unblock();
+      await releasing;
+      expect(readLedger(dir)).toEqual([]);
+      expect(existsSync(join(dir, 'ledger.json.lock'))).toBe(false);
+      rmSync(dir, { recursive: true });
+      out.grant.recordChild?.({ pid: 4_000_003, startedAt: 'late' });
+      out.grant.observeRss?.(4 * GIB);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(existsSync(dir)).toBe(false);
+    } finally {
+      unblock();
+      await releasing;
+      spy.mockRestore();
+      untrack();
+      untrackSeed();
+      vi.useRealTimers();
+    }
+  });
+
+  it('a release frees its slot to a waiter without sampling, even with the sampler stalled (T14508)', async () => {
+    let stall = false;
+    const sample = vi.fn(async (): Promise<ResourceSample> => {
+      if (stall) return new Promise<ResourceSample>(() => {});
+      return sampleAt(0);
+    });
+    const holder = await admit(
+      { label: 'tool:test', footprintBytes: 8 * GIB },
+      { ...base, dir, wait: false, sample },
+    );
+    if (!holder.admitted) throw new Error('expected an admission');
+    const waiting = admit(
+      { label: 'tool:build', footprintBytes: 8 * GIB },
+      { ...base, dir, wait: true, timeoutMs: 60_000 },
+    );
+    await vi.waitFor(
+      () =>
+        expect(
+          readLedger(dir)
+            .map((e) => e.state)
+            .sort(),
+        ).toEqual(['admitted', 'waiting']),
+      { interval: 5 },
+    );
+    stall = true;
+    const calls = sample.mock.calls.length;
+    await holder.grant.release();
+    // The release itself handed the slot on: no retry, no waiter pass needed.
+    expect(sample).toHaveBeenCalledTimes(calls);
+    expect(readLedger(dir).map((e) => [e.label, e.state])).toEqual([['tool:build', 'admitted']]);
+    const next = await waiting;
+    expect(next.admitted).toBe(true);
+    if (next.admitted) await next.grant.release();
+  });
+
+  it('a release on a stale ok verdict admits nobody while pressure is now critical (T14508)', async () => {
+    let clock = Date.now();
+    let memSome = 0;
+    const sample = vi.fn(async () => sampleAt(memSome));
+    const holder = await admit(
+      { label: 'tool:test', footprintBytes: 8 * GIB },
+      { ...base, dir, wait: false, now: () => clock, sample },
+    );
+    if (!holder.admitted) throw new Error('expected an admission');
+    let wake: () => void = () => {};
+    const parked = new Promise<void>((resolve) => {
+      wake = resolve;
+    });
+    let sleeps = 0;
+    const stop = new AbortController();
+    const waiting = admit(
+      { label: 'tool:build', footprintBytes: 8 * GIB },
+      {
+        ...base,
+        dir,
+        wait: true,
+        timeoutMs: 600_000,
+        now: () => clock,
+        sample,
+        signal: stop.signal,
+        sleep: () => (++sleeps === 1 ? parked : new Promise((r) => setTimeout(r, 5))),
+      },
+    );
+    await vi.waitFor(
+      () =>
+        expect(
+          readLedger(dir)
+            .map((e) => e.state)
+            .sort(),
+        ).toEqual(['admitted', 'waiting']),
+      { interval: 5 },
+    );
+    // The ledger's last verdict says ok, but it is stale; memory is now critical.
+    clock += 60_000;
+    memSome = 90;
+    await holder.grant.release();
+    // The slot is freed at once, and the stale verdict admits nobody.
+    expect(readLedger(dir).map((e) => [e.label, e.state])).toEqual([['tool:build', 'waiting']]);
+    // The waiter's own pass samples the critical pressure and keeps waiting.
+    const calls = sample.mock.calls.length;
+    wake();
+    await vi.waitFor(() => expect(sample.mock.calls.length).toBeGreaterThan(calls), {
+      interval: 5,
+    });
+    expect(readLedger(dir).map((e) => e.state)).toEqual(['waiting']);
+    stop.abort();
+    expect((await waiting).admitted).toBe(false);
+  });
+
+  it('bounds a stalled charge write and cancels it before caller teardown (T14498)', async () => {
+    let clock = Date.now();
+    let completeSample: (sample: ResourceSample) => void = () => {};
+    const pendingSample = new Promise<ResourceSample>((resolve) => {
+      completeSample = resolve;
+    });
+    const sample = vi.fn(calm);
+    const out = await admit(
+      { label: 'run:test-run', footprintBytes: GIB, planBytes: 8 * GIB },
+      { ...base, dir, wait: false, now: () => clock, sample },
+    );
+    if (!out.admitted || out.grant.id === null) throw new Error('expected held admission');
+    clock += 60_000;
+    sample.mockImplementation(() => pendingSample);
+    out.grant.observeRss?.(2 * GIB);
+    await vi.waitFor(() => expect(sample).toHaveBeenCalledTimes(2), { interval: 5 });
+    try {
+      out.grant.recordChild?.({ pid: 4_000_002, startedAt: 'child' });
+      await vi.waitFor(() => expect(readLedger(dir)[0]?.child?.pid).toBe(4_000_002), {
+        interval: 5,
+      });
+      const started = Date.now();
+      await out.grant.release();
+      expect(Date.now() - started).toBeGreaterThanOrEqual(200);
+      expect(Date.now() - started).toBeLessThan(3_000);
+      expect(readLedger(dir)).toHaveLength(1);
+      await removeLedgerEntry(out.grant.id, { ...base, dir, now: () => clock });
+      rmSync(dir, { recursive: true });
+      completeSample(sampleAt(0));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(existsSync(dir)).toBe(false);
+    } finally {
+      completeSample(sampleAt(0));
+    }
+  });
+
   it('a run started as env SECRET_KEY=abc cmd neither stores nor prints abc (T14208)', async () => {
     const holder = await admit(
       { label: 'tool:test', footprintBytes: 6 * GIB, command: 'env SECRET_KEY=abc cmd' },
@@ -1522,27 +1800,257 @@ describe('admit (one ledger, real critical section)', () => {
     stop.abort();
     const b = await waiting;
     expect(b.admitted).toBe(false);
-    await vi.waitFor(() => {
-      expect(readLedger(dir).map((e) => e.state)).toEqual(['admitted']);
-    });
+    // Removed before `admit` returns (T14495): the deferred removal is awaited,
+    // so no ledger writer outlives the call and a caller that removes the dir
+    // right after the refusal cannot race it (ENOTEMPTY).
+    expect(readLedger(dir).map((e) => e.state)).toEqual(['admitted']);
     await a.grant.release();
   });
 
+  it('an aborted admit returns within the bound when the ledger lock is stalled, and the entry is retired (T14495)', async () => {
+    const a = await admit(
+      { label: 'tool:test', footprintBytes: 8 * GIB },
+      { ...base, dir, wait: false },
+    );
+    if (!a.admitted) throw new Error('expected an admission');
+    const stop = new AbortController();
+    const waiting = admit(
+      { label: 'tool:build', footprintBytes: 8 * GIB },
+      { ...base, dir, wait: true, timeoutMs: 600_000, signal: stop.signal },
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    expect(
+      readLedger(dir)
+        .map((e) => e.state)
+        .sort(),
+    ).toEqual(['admitted', 'waiting']);
+    // Stall the ledger lock: the aborted removal cannot take it, so the abort
+    // must return without waiting out the lock's ~15 s retry budget.
+    const file = join(dir, 'ledger.json');
+    const held = await lockfile.lock(file, {
+      lockfilePath: `${file}.lock`,
+      realpath: false,
+      retries: 0,
+      stale: 600_000,
+    });
+    let released = false;
+    const releaseLock = async (): Promise<void> => {
+      if (released) return;
+      released = true;
+      await held().catch(() => undefined);
+    };
+    try {
+      const abortedAt = Date.now();
+      stop.abort();
+      const b = await waiting;
+      const elapsed = Date.now() - abortedAt;
+      expect(b.admitted).toBe(false);
+      // Bound is RELEASE_AWAITED_MS (250 ms); allow CI scheduling slack.
+      expect(elapsed).toBeLessThan(3_000);
+      // Deferred, not lost: the entry is still queued and handed to the retry.
+      expect(
+        readLedger(dir)
+          .map((e) => e.state)
+          .sort(),
+      ).toEqual(['admitted', 'waiting']);
+      await releaseLock();
+      // As soon as the lock is free, the background retry retires the entry.
+      await vi.waitFor(() => expect(readLedger(dir).map((e) => e.state)).toEqual(['admitted']), {
+        timeout: 10_000,
+        interval: 50,
+      });
+    } finally {
+      await releaseLock();
+      await a.grant.release();
+    }
+  });
+
+  it('an aborted admit returns within the bound when an acquired lock never unlocks, and the entry is retired (T14495)', {
+    timeout: 20_000,
+  }, async () => {
+    const a = await admit(
+      { label: 'tool:test', footprintBytes: 8 * GIB },
+      { ...base, dir, wait: false },
+    );
+    if (!a.admitted) throw new Error('expected an admission');
+    const stop = new AbortController();
+    // Park the waiter's poll loop so the only lock the aborted path touches is
+    // the removal's own; anything else would blur which unlock stalled.
+    let wake: () => void = () => {};
+    const parked = new Promise<void>((resolve) => {
+      wake = resolve;
+    });
+    const waiting = admit(
+      { label: 'tool:build', footprintBytes: 8 * GIB },
+      { ...base, dir, wait: true, timeoutMs: 600_000, signal: stop.signal, sleep: () => parked },
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    expect(
+      readLedger(dir)
+        .map((e) => e.state)
+        .sort(),
+    ).toEqual(['admitted', 'waiting']);
+    // The removal acquires the ledger lock, then its in-lock read fails (a
+    // transient I/O error) and it awaits an unlock that never settles:
+    // proper-lockfile removes the lock directory asynchronously, so the
+    // awaited unlock itself can hang indefinitely. Nothing is written, so the
+    // entry stays queued for the retry.
+    const file = join(dir, 'ledger.json');
+    const { readFileSync: originalRead } =
+      await vi.importActual<typeof import('node:fs')>('node:fs');
+    let ledgerReads = 0;
+    const readSpy = vi.spyOn(fileSystem, 'readFileSync').mockImplementation((path, options) => {
+      if (String(path) === file && ++ledgerReads === 2) {
+        throw Object.assign(new Error('ledger is unreadable'), { code: 'EACCES' });
+      }
+      return originalRead(path, options);
+    });
+    const realLock = lockfile.lock;
+    let stalled = false;
+    const lockSpy = vi.spyOn(lockfile, 'lock').mockImplementation((lockPath, options) => {
+      if (!stalled) {
+        stalled = true;
+        return Promise.resolve(async () => {
+          await new Promise<void>(() => {});
+        });
+      }
+      return realLock(lockPath, options);
+    });
+    try {
+      const abortedAt = Date.now();
+      stop.abort();
+      const b = await waiting;
+      const elapsed = Date.now() - abortedAt;
+      expect(b.admitted).toBe(false);
+      // Bound is RELEASE_AWAITED_MS (250 ms): returned at the deadline, not
+      // after a fast removal (>= 200) nor after a hung unlock (< 3 s, slack
+      // for CI scheduling).
+      expect(elapsed).toBeGreaterThanOrEqual(200);
+      expect(elapsed).toBeLessThan(3_000);
+      expect(stalled).toBe(true);
+      // Deferred, not lost: the entry is still queued and handed to the retry.
+      expect(
+        readLedger(dir)
+          .map((e) => e.state)
+          .sort(),
+      ).toEqual(['admitted', 'waiting']);
+      // The retry still retires it once the lock and storage are usable.
+      await vi.waitFor(() => expect(readLedger(dir).map((e) => e.state)).toEqual(['admitted']), {
+        timeout: 10_000,
+        interval: 50,
+      });
+    } finally {
+      lockSpy.mockRestore();
+      readSpy.mockRestore();
+      wake();
+      await a.grant.release();
+    }
+  });
+
+  it('an aborted entry whose first removal timed out is retired by the retry without sampling (T14495)', {
+    timeout: 20_000,
+  }, async () => {
+    const a = await admit(
+      { label: 'tool:test', footprintBytes: 8 * GIB },
+      { ...base, dir, wait: false },
+    );
+    if (!a.admitted) throw new Error('expected an admission');
+    const stop = new AbortController();
+    // Park the waiter's poll loop so nothing but the removal path runs after
+    // the abort — in particular, nothing else can call the sampler.
+    let wake: () => void = () => {};
+    const parked = new Promise<void>((resolve) => {
+      wake = resolve;
+    });
+    let sampleCalls = 0;
+    let samplerStalls = false;
+    const sample = async (): Promise<ResourceSample> => {
+      sampleCalls++;
+      if (samplerStalls) return new Promise<ResourceSample>(() => {});
+      return sampleAt(0);
+    };
+    const waiting = admit(
+      { label: 'tool:build', footprintBytes: 8 * GIB },
+      {
+        ...base,
+        dir,
+        wait: true,
+        timeoutMs: 600_000,
+        signal: stop.signal,
+        sleep: () => parked,
+        sample,
+      },
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    expect(
+      readLedger(dir)
+        .map((e) => e.state)
+        .sort(),
+    ).toEqual(['admitted', 'waiting']);
+    // Hold the ledger lock so the aborted removal's first attempt times out at
+    // the bound and the entry goes to the background retry.
+    const file = join(dir, 'ledger.json');
+    const held = await lockfile.lock(file, {
+      lockfilePath: `${file}.lock`,
+      realpath: false,
+      retries: 0,
+      stale: 600_000,
+    });
+    let released = false;
+    const releaseLock = async (): Promise<void> => {
+      if (released) return;
+      released = true;
+      await held().catch(() => undefined);
+    };
+    try {
+      const abortedAt = Date.now();
+      stop.abort();
+      const b = await waiting;
+      expect(b.admitted).toBe(false);
+      expect(Date.now() - abortedAt).toBeLessThan(3_000);
+      // Deferred, not lost: the entry is queued and the retry owns it now.
+      expect(
+        readLedger(dir)
+          .map((e) => e.state)
+          .sort(),
+      ).toEqual(['admitted', 'waiting']);
+      // From here on the sampler never answers. An aborted entry's retirement
+      // must not sample — on the raced attempt or on the retry — so the entry
+      // is retired once the lock is free even though sampling would hang
+      // forever. Before the fix the retry took the sampling branch (it passes
+      // no deadline signal) and the entry was never retired.
+      sampleCalls = 0;
+      samplerStalls = true;
+      await releaseLock();
+      await vi.waitFor(() => expect(readLedger(dir).map((e) => e.state)).toEqual(['admitted']), {
+        timeout: 10_000,
+        interval: 50,
+      });
+      expect(sampleCalls).toBe(0);
+    } finally {
+      samplerStalls = false;
+      await releaseLock();
+      wake();
+      await a.grant.release();
+    }
+  });
+
   it('the memory gate refuses with the readings; a waiter says so and starts when pressure falls', async () => {
+    // 4 GiB: above the small-run floor, so the latch holds it (T14206).
     const refused = await admit(
-      { label: 'tool:test', footprintBytes: GIB },
+      { label: 'tool:test', footprintBytes: 4 * GIB },
       { ...base, dir, wait: false, sample: async () => sampleAt(40) },
     );
     expect(refused.admitted).toBe(false);
     if (!refused.admitted) {
       expect(refused.refusal.memoryPressure?.score).toBe(40);
-      expect(refused.refusal.reason).toMatch(/^memory pressure 40 \(refused above 25/);
+      expect(refused.refusal.reason).toMatch(/^memory pressure 40 is above 25/);
     }
     _resetMemoryGateForTest();
     let n = 0;
     const lines: string[] = [];
     const out = await admit(
-      { label: 'tool:test', footprintBytes: GIB },
+      { label: 'tool:test', footprintBytes: 4 * GIB },
       {
         ...base,
         dir,
@@ -1559,12 +2067,13 @@ describe('admit (one ledger, real critical section)', () => {
   });
 
   it('external pressure with zero CLEO usage: the refusal, the wait and the status name the cause (T13914)', async () => {
+    // 4 GiB: above the small-run floor, so the latch holds it (T14206).
     const agy = { pid: 4242, command: 'agy', footprintBytes: 17 * GIB };
     const node = { pid: 77, command: 'node', footprintBytes: 2 * GIB };
     const topMemory = vi.fn(() => [agy, node]);
     const pressed = { ...base, sample: async () => sampleAt(40), topMemory };
     const refused = await admit(
-      { label: 'tool:test', footprintBytes: GIB },
+      { label: 'tool:test', footprintBytes: 4 * GIB },
       {
         ...pressed,
         dir,
@@ -1582,12 +2091,12 @@ describe('admit (one ledger, real critical section)', () => {
     // `cleo doctor tool-locks` reads the same cause from the ledger.
     const budget = readLedgerBudget(dir, capacityBytes);
     expect(budget.lightShare).toBe('none');
-    expect(budget.cause).toMatch(/^memory pressure 40 \(refused above 25.*agy pid 4242 17\.0 GiB/);
+    expect(budget.cause).toMatch(/^memory pressure 40 is above 25.*agy pid 4242 17\.0 GiB/);
     // A long waiter names the cause and when it gives up, not just "Holders: none".
     let t = Date.now();
     const notices: string[] = [];
     const out = await admit(
-      { label: 'tool:build', footprintBytes: GIB },
+      { label: 'tool:build', footprintBytes: 4 * GIB },
       {
         ...pressed,
         dir,
@@ -1606,11 +2115,134 @@ describe('admit (one ledger, real critical section)', () => {
     expect(notices[0]).toMatch(/this wait gives up in \d+s\.$/);
     // One probe per 30 s window while the gate keeps refusing (90 s of waiting), not one per pass.
     expect(topMemory.mock.calls.length).toBeLessThanOrEqual(5);
+    // Every child and waiter is settled here: `admit` awaits the removal of an
+    // aborted queue entry (T14495), so afterEach can remove `dir` without a
+    // deferred ledger write racing it (ENOTEMPTY).
+  });
+
+  it('held above the refuse line with CLEO idle, a waiter gets the external-pressure verdict naming the programs (T14282)', async () => {
+    // 4 GiB: above the small-run floor, so the latch holds it (T14206).
+    const agy = { pid: 4242, command: 'agy', footprintBytes: 17 * GIB };
+    const node = { pid: 77, command: 'node', footprintBytes: 2 * GIB };
+    let t = Date.now();
+    const t0 = t;
+    const out = await admit(
+      { label: 'tool:build', footprintBytes: 4 * GIB },
+      {
+        ...base,
+        dir,
+        wait: true,
+        timeoutMs: 600_000,
+        sample: async () => sampleAt(40),
+        topMemory: () => [agy, node],
+        now: () => t,
+        sleep: async (ms) => {
+          t += Math.max(ms, 1_000);
+        },
+      },
+    );
+    expect(out.admitted).toBe(false);
+    if (out.admitted) return;
+    const ext = out.refusal.externalPressure;
+    expect(ext?.expectedAdmitAt).toBeNull();
+    expect(ext?.topProcesses).toEqual([
+      { pid: 4242, command: 'agy', rssBytes: 17 * GIB },
+      { pid: 77, command: 'node', rssBytes: 2 * GIB },
+    ]);
+    expect(ext?.memoryPressure.score).toBe(40);
+    // Two notice intervals, not the 10-minute deadline.
+    expect(ext?.waitedMs).toBeGreaterThanOrEqual(120_000);
+    expect(t - t0).toBeLessThan(600_000);
+    // The waiter left the queue.
+    expect(readLedger(dir).filter((e) => e.state === 'waiting')).toEqual([]);
+  });
+
+  /** The external-pressure verdict for a 4 GiB waiter, the memory users' cwds from `cwdOf`. */
+  async function externalVerdict(cwdOf: (pids: readonly number[]) => ReadonlyMap<number, string>) {
+    let t = Date.now();
+    const out = await admit(
+      { label: 'tool:build', footprintBytes: 4 * GIB },
+      {
+        ...base,
+        dir,
+        wait: true,
+        timeoutMs: 600_000,
+        sample: async () => sampleAt(40),
+        topMemory: () => [
+          { pid: 4242, command: 'agy', footprintBytes: 17 * GIB },
+          { pid: 77, command: 'node', footprintBytes: 2 * GIB },
+        ],
+        cwdOf,
+        now: () => t,
+        sleep: async (ms) => {
+          t += Math.max(ms, 1_000);
+        },
+      },
+    );
+    expect(out.admitted).toBe(false);
+    const ext = out.admitted ? undefined : out.refusal.externalPressure;
+    expect(ext).toBeDefined();
+    return ext as NonNullable<typeof ext>;
+  }
+
+  it('the verdict names the project a memory user runs in, from its working directory (T14206 AC2)', async () => {
+    const acme = join(dir, 'acme');
+    mkdirSync(join(acme, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(acme, '.cleo', 'project.json'),
+      formatProjectManifest({ schemaVersion: 1, id: 'c0ffee000001', name: 'acme-lab' }),
+    );
+    mkdirSync(join(acme, 'src'));
+    const ext = await externalVerdict(() => new Map([[4242, join(acme, 'src')]]));
+    expect(ext.topProcesses).toEqual([
+      { pid: 4242, command: 'agy', rssBytes: 17 * GIB, project: 'acme-lab' },
+      { pid: 77, command: 'node', rssBytes: 2 * GIB },
+    ]);
+    expect(externalPressureFix(ext)).toContain(
+      'agy pid 4242 17.0 GiB (acme-lab), node pid 77 2.0 GiB',
+    );
+  });
+
+  it('a failed working-directory lookup omits the project, and the verdict still names the process (T14206 AC2)', async () => {
+    const ext = await externalVerdict(() => {
+      throw new Error('lsof timed out');
+    });
+    expect(ext.topProcesses.every((p) => !('project' in p))).toBe(true);
+    expect(externalPressureFix(ext)).toContain('agy pid 4242 17.0 GiB, node pid 77 2.0 GiB.');
+  });
+
+  it('a CLEO run holding the budget is not external pressure: the waiter times out as before (T14282)', async () => {
+    // 4 GiB: above the small-run floor, so the latch holds it (T14206).
+    const holder = await admit(
+      { label: 'tool:test', footprintBytes: 4 * GIB },
+      { ...base, dir, wait: false },
+    );
+    expect(holder.admitted).toBe(true);
+    let t = Date.now();
+    const out = await admit(
+      { label: 'tool:build', footprintBytes: 4 * GIB },
+      {
+        ...base,
+        dir,
+        wait: true,
+        timeoutMs: 300_000,
+        sample: async () => sampleAt(40),
+        topMemory: () => [{ pid: 4242, command: 'agy', footprintBytes: 17 * GIB }],
+        now: () => t,
+        sleep: async (ms) => {
+          t += Math.max(ms, 1_000);
+        },
+      },
+    );
+    expect(out.admitted).toBe(false);
+    if (!out.admitted) expect(out.refusal.externalPressure).toBeUndefined();
+    if (holder.admitted) await holder.grant.release();
   });
 
   it('the memory users named leave out the runs CLEO holds (T13965)', async () => {
+    // 4 GiB: above the small-run floor, so the latch holds it (T14206).
     const holder = await admit(
-      { label: 'tool:test', footprintBytes: GIB },
+      { label: 'tool:test', footprintBytes: 4 * GIB },
       {
         ...base,
         dir,
@@ -1625,7 +2257,7 @@ describe('admit (one ledger, real critical section)', () => {
       { pid: 4242, command: 'agy', footprintBytes: 17 * GIB },
     ]);
     const refused = await admit(
-      { label: 'tool:test', footprintBytes: GIB },
+      { label: 'tool:test', footprintBytes: 4 * GIB },
       { ...base, dir, wait: false, sample: async () => sampleAt(40), topMemory },
     );
     expect(refused.admitted).toBe(false);
@@ -1637,6 +2269,7 @@ describe('admit (one ledger, real critical section)', () => {
   });
 
   it('a failed probe reads UNKNOWN, is retried after a backoff; reap never probes', async () => {
+    // 4 GiB: above the small-run floor, so the latch holds it (T14206).
     const failing = vi.fn((): null => null);
     let t = Date.now();
     const pressed = {
@@ -1646,7 +2279,7 @@ describe('admit (one ledger, real critical section)', () => {
       now: () => t,
     };
     const first = await admit(
-      { label: 'tool:test', footprintBytes: GIB },
+      { label: 'tool:test', footprintBytes: 4 * GIB },
       {
         ...pressed,
         dir,
@@ -1655,10 +2288,10 @@ describe('admit (one ledger, real critical section)', () => {
     );
     expect(first.admitted).toBe(false);
     if (!first.admitted) expect(first.refusal.reason).toContain('largest memory users: UNKNOWN');
-    await admit({ label: 'tool:test', footprintBytes: GIB }, { ...pressed, dir, wait: false });
+    await admit({ label: 'tool:test', footprintBytes: 4 * GIB }, { ...pressed, dir, wait: false });
     expect(failing).toHaveBeenCalledTimes(1); // a failure is reused, not re-run every pass
     t += TOP_MEMORY_FAILED_REUSE_MS;
-    await admit({ label: 'tool:test', footprintBytes: GIB }, { ...pressed, dir, wait: false });
+    await admit({ label: 'tool:test', footprintBytes: 4 * GIB }, { ...pressed, dir, wait: false });
     expect(failing).toHaveBeenCalledTimes(2); // ...but only for the shorter failure window
     // Reaping a dead holder under the same pressure never runs the probe.
     const spy = vi.fn(() => []);
@@ -1904,43 +2537,6 @@ describe('admit (one ledger, real critical section)', () => {
     await parent.grant.release();
   });
 
-  it('CLEO_ADMISSION_PRESSURE=off ignores host pressure; an explicit sampler still counts', async () => {
-    const line = { avg10: 40, avg60: 40, avg300: 40, totalUs: 0 };
-    const spy = vi.spyOn(ResourceMonitor.prototype, 'sample').mockResolvedValue({
-      ...sampleAt(0),
-      globalPressure: { some: line, full: { avg10: 0, avg60: 0, avg300: 0, totalUs: 0 } },
-    });
-    const saved = process.env[ADMISSION_PRESSURE_ENV];
-    try {
-      const { sample: _ignored, ...noSampler } = base;
-      process.env[ADMISSION_PRESSURE_ENV] = 'off';
-      const off = await admit(
-        { label: 'tool:test', footprintBytes: GIB },
-        { ...noSampler, dir, wait: false },
-      );
-      expect(off.admitted).toBe(true);
-      if (off.admitted) await off.grant.release();
-      delete process.env[ADMISSION_PRESSURE_ENV];
-      _resetMemoryGateForTest();
-      const on = await admit(
-        { label: 'tool:test', footprintBytes: GIB },
-        { ...noSampler, dir, wait: false },
-      );
-      expect(on.admitted).toBe(false);
-      _resetMemoryGateForTest();
-      process.env[ADMISSION_PRESSURE_ENV] = 'off';
-      const explicit = await admit(
-        { label: 'tool:test', footprintBytes: GIB },
-        { ...noSampler, dir, wait: false, sample: async () => sampleAt(40) },
-      );
-      expect(explicit.admitted).toBe(false);
-    } finally {
-      spy.mockRestore();
-      if (saved === undefined) delete process.env[ADMISSION_PRESSURE_ENV];
-      else process.env[ADMISSION_PRESSURE_ENV] = saved;
-    }
-  });
-
   it('CLEO_RESOURCES_MODE=off admits everything without touching the ledger', async () => {
     process.env.CLEO_RESOURCES_MODE = 'off';
     const out = await admit(
@@ -2003,10 +2599,86 @@ describe('admit (one ledger, real critical section)', () => {
       },
     );
     expect(out.admitted).toBe(false);
-    expect(notices[0]).toMatch(
+    expect(notices[0]).toMatch(/^waiting: machine budget in use:/);
+    expect(notices[1]).toMatch(
       /^still waiting after 1m 0\ds for the machine budget \(10 GiB of 10 GiB in use, queue position 1, 0 waiting ahead\)\. Holders: tool:test pid/,
     );
     await a.grant.release();
+  });
+
+  it('reports the budget wait when memory pressure clears but a holder remains (T14555)', async () => {
+    const holder = await admit(
+      { label: 'holder', footprintBytes: capacityBytes },
+      { ...base, dir, wait: false },
+    );
+    if (!holder.admitted) throw new Error('expected an admission');
+    const stop = new AbortController();
+    const notices: string[] = [];
+    let calls = 0;
+    let t = Date.now();
+    try {
+      const result = await admit(
+        { label: 'waiter', footprintBytes: 4 * GIB },
+        {
+          ...base,
+          dir,
+          wait: true,
+          signal: stop.signal,
+          now: () => t,
+          sample: async () => sampleAt(calls++ === 0 ? 40 : 5),
+          notice: (line) => notices.push(line),
+          sleep: async () => {
+            t += 2_000;
+            if (calls >= 2) stop.abort();
+          },
+        },
+      );
+      expect(result.admitted).toBe(false);
+      expect(notices).toContainEqual(expect.stringMatching(/^waiting: machine budget in use:/));
+    } finally {
+      await holder.grant.release();
+    }
+  });
+
+  it('prints a budget wait only once while holder usage changes (T14555)', async () => {
+    const first = await admit(
+      { label: 'first', footprintBytes: 6 * GIB },
+      { ...base, dir, wait: false },
+    );
+    const second = await admit(
+      { label: 'second', footprintBytes: 4 * GIB },
+      { ...base, dir, wait: false },
+    );
+    if (!first.admitted || !second.admitted) throw new Error('expected both holders');
+    const stop = new AbortController();
+    const notices: string[] = [];
+    let sleeps = 0;
+    let t = Date.now();
+    try {
+      const result = await admit(
+        { label: 'waiter', footprintBytes: 8 * GIB },
+        {
+          ...base,
+          dir,
+          wait: true,
+          signal: stop.signal,
+          now: () => t,
+          notice: (line) => notices.push(line),
+          sleep: async () => {
+            t += 2_000;
+            if (++sleeps === 1) await second.grant.release();
+            else stop.abort();
+          },
+        },
+      );
+      expect(result.admitted).toBe(false);
+      expect(
+        notices.filter((line) => line.startsWith('waiting: machine budget in use:')),
+      ).toHaveLength(1);
+    } finally {
+      await second.grant.release();
+      await first.grant.release();
+    }
   });
 
   it('a long urgent waiter reports its queue position (T13921)', async () => {
@@ -2032,7 +2704,8 @@ describe('admit (one ledger, real critical section)', () => {
       },
     );
     expect(out.admitted).toBe(false);
-    expect(notices[0]).toContain('queue position 1 (urgent), 0 waiting ahead). Holders: tool:test');
+    expect(notices[0]).toMatch(/^waiting: machine budget in use:/);
+    expect(notices[1]).toContain('queue position 1 (urgent), 0 waiting ahead). Holders: tool:test');
     await a.grant.release();
   });
 
@@ -2155,8 +2828,6 @@ describe('admit (one ledger, real critical section)', () => {
 
   it('waiters reuse a pressure verdict under 2 s old instead of sampling again (LOW-6)', async () => {
     const spy = vi.spyOn(ResourceMonitor.prototype, 'sample').mockResolvedValue(sampleAt(0));
-    const saved = process.env[ADMISSION_PRESSURE_ENV];
-    delete process.env[ADMISSION_PRESSURE_ENV];
     try {
       const { sample: _ignored, ...live } = base;
       let t = 1_000_000;
@@ -2179,8 +2850,6 @@ describe('admit (one ledger, real critical section)', () => {
       expect(spy).toHaveBeenCalledTimes(2);
     } finally {
       spy.mockRestore();
-      if (saved === undefined) delete process.env[ADMISSION_PRESSURE_ENV];
-      else process.env[ADMISSION_PRESSURE_ENV] = saved;
     }
   });
 
@@ -2192,8 +2861,6 @@ describe('admit (one ledger, real critical section)', () => {
     if (!holder.admitted) throw new Error('expected an admission');
     const sampled = vi.spyOn(ResourceMonitor.prototype, 'sample').mockResolvedValue(sampleAt(0));
     const locks = vi.spyOn(lockfile, 'lock');
-    const saved = process.env[ADMISSION_PRESSURE_ENV];
-    delete process.env[ADMISSION_PRESSURE_ENV];
     try {
       const { sample: _ignored, ...live } = base;
       let t = Date.now();
@@ -2226,8 +2893,6 @@ describe('admit (one ledger, real critical section)', () => {
     } finally {
       sampled.mockRestore();
       locks.mockRestore();
-      if (saved === undefined) delete process.env[ADMISSION_PRESSURE_ENV];
-      else process.env[ADMISSION_PRESSURE_ENV] = saved;
       await holder.grant.release();
     }
   });
@@ -2336,6 +3001,26 @@ describe('admit (one ledger, real critical section)', () => {
       expect(readLedger(dir)).toEqual([]);
       expect(intervals).not.toHaveBeenCalled();
       expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      0, 1, 2, 3, 4, 5,
+    ])('an abort %i microtasks after the lock settles still unlocks it exactly once (T14508)', async (ticks) => {
+      const unlock = vi.fn(async () => {});
+      const signal = new AbortController();
+      vi.mocked(lockfile.lock).mockImplementationOnce(() => {
+        let gap = Promise.resolve();
+        for (let i = 0; i < ticks; i++) gap = gap.then(() => {});
+        void gap.then(() => signal.abort());
+        return Promise.resolve(unlock);
+      });
+      const out = await admit(
+        { label: 'abort-window', footprintBytes: GIB },
+        { ...base, dir, wait: true, timeoutMs: 60_000, signal: signal.signal },
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(unlock).toHaveBeenCalledTimes(1);
+      if (out.admitted) await out.grant.release();
     });
 
     it('rejects a peer admission observed after expiry without starting a heartbeat', async () => {
@@ -2689,6 +3374,42 @@ const unmeasured = (): null => null;
 describe('a git push is charged by what actually runs (T13452)', () => {
   const RAM = 48;
 
+  it('a separated push stays light; only the hook uses its measured charge or bounded plan (T14555)', () => {
+    const hookPeak = () => ({ key: 'pre-push:measured', peakBytes: 0.4 * GIB });
+    const outer = planRunFootprint(
+      'scoped-build',
+      ['git', 'push'],
+      {},
+      RAM,
+      () => true,
+      hookPeak,
+      undefined,
+      undefined,
+      { explicitClass: true, separatePushHook: true },
+    );
+    expect(outer).toMatchObject({ footprintBytes: GIB, resources: null, overlay: {} });
+    expect(outer.hookKey).toBeUndefined();
+    const argv = [
+      'git',
+      '-c',
+      'core.hooksPath=/real',
+      'hook',
+      'run',
+      '--to-stdin=/dev/stdin',
+      'pre-push',
+      '--',
+      'origin',
+      'url',
+    ];
+    const hook = planRunFootprint('scoped-build', argv, {}, RAM, () => true, hookPeak);
+    expect(hook.footprintBytes).toBe(GIB);
+    expect(hook.hookKey).toBe('pre-push:measured');
+    expect(hook.footprintReason).toContain('measured peak 0.4 GiB + 25%');
+    const unmeasuredHook = planRunFootprint('scoped-build', argv, {}, RAM, () => true, unmeasured);
+    expect(unmeasuredHook.footprintBytes).toBeGreaterThan(GIB);
+    expect(unmeasuredHook.footprintBytes).toBeLessThanOrEqual(admissionCapacityBytes(RAM * GIB));
+  });
+
   it('a measured hook is charged its peak plus the margin, capped at its plan (T13921)', () => {
     const measured = (peakBytes: number) => () => ({ key: 'pre-push:abc', peakBytes });
     const plan = planRunFootprint(
@@ -2775,6 +3496,10 @@ describe('a git push is charged by what actually runs (T13452)', () => {
         return true;
       },
       unmeasured,
+      undefined,
+      undefined,
+      // T14405: /wt does not exist, so a real alias probe fails heavy first.
+      { gitAlias: () => null },
     );
     expect(calls).toEqual([['pre-push', ['-C', '/wt']]]);
     expect(plan.footprintReason).toBe('scoped-build plan: runs the pre-push hook');
@@ -2813,6 +3538,247 @@ describe('a git push is charged by what actually runs (T13452)', () => {
       expect(gitHookInstalled(repo, 'pre-push', ['-c', 'core.hooksPath=nowhere'])).toBe(false);
       execFileSync('git', ['config', 'core.hooksPath', 'hooks-elsewhere'], { cwd: repo });
       expect(gitHookInstalled(repo, 'pre-push')).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('a git command that runs another command is charged its class plan, not light (T14398)', () => {
+    for (const argv of [
+      ['git', 'rebase', '-x', 'pnpm test', 'main'],
+      ['git', 'bisect', 'run', 'pnpm', 'vitest', 'run'],
+      ['git', 'submodule', 'foreach', 'pnpm build'],
+    ]) {
+      const plan = planRunFootprint('scoped-build', argv, {}, RAM, () => false, unmeasured);
+      expect(plan.footprintBytes, argv.join(' ')).toBeGreaterThan(GIB);
+      expect(plan.resources, argv.join(' ')).not.toBeNull();
+      expect(plan.footprintReason, argv.join(' ')).toMatch(/^scoped-build plan: git .* runs /);
+    }
+  });
+
+  it('a git shell alias and an inline command key are charged the class plan (T14405)', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'cleo-t14405-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      execFileSync('git', ['config', 'alias.t14405', '!pnpm test'], { cwd: repo });
+      execFileSync('git', ['config', 'alias.co14405', 'checkout'], { cwd: repo });
+      expect(gitAlias(repo, 't14405')).toBe('!pnpm test');
+      expect(gitAlias(repo, 'co14405')).toBe('checkout');
+      expect(gitAlias(repo, 'no14405')).toBeNull();
+      expect(gitAlias(repo, 'no_14405')).toBeNull(); // not a config variable name
+      // The command's own globals count: -C picks the repository, -c sets an alias.
+      expect(gitAlias(tmpdir(), 't14405', ['-C', repo])).toBe('!pnpm test');
+      expect(gitAlias(repo, 'x14405', ['-c', 'alias.x14405=!make'])).toBe('!make');
+      // T14405 round 1: a probe git cannot answer throws; it is never read as no alias.
+      expect(() => gitAlias(repo, 't14405', ['-C', join(repo, 'missing')])).toThrow();
+      const plan = (argv: readonly string[]) =>
+        planRunFootprint('scoped-build', argv, {}, RAM, () => false, unmeasured, repo);
+      for (const [argv, reason] of [
+        [['git', 't14405'], 'git t14405 is a shell alias'],
+        [['git', '-c', 'alias.x14405=!make', 'x14405'], 'git -c alias.x14405 runs another command'],
+        [
+          ['git', '-c', 'core.sshCommand=make', 'fetch'],
+          'git -c core.sshCommand runs another command',
+        ],
+        [
+          ['git', '-c', 'core.fsmonitor=make', 'status'],
+          'git -c core.fsmonitor runs another command',
+        ],
+      ] as const) {
+        expect(plan(argv).footprintBytes, argv.join(' ')).toBeGreaterThan(GIB);
+        expect(plan(argv).resources, argv.join(' ')).not.toBeNull();
+        expect(plan(argv).footprintReason, argv.join(' ')).toBe(`scoped-build plan: ${reason}`);
+      }
+      expect(plan(['git', 'co14405', 'main']).footprintBytes).toBe(GIB);
+      expect(plan(['git', 'status']).footprintBytes).toBe(GIB);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('a later alias.<name>.command shell alias is not masked by alias.<name> (T14405)', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'cleo-t14405-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      execFileSync('git', ['config', 'alias.m14405', 'status'], { cwd: repo });
+      execFileSync('git', ['config', 'alias.m14405.command', '!make'], { cwd: repo });
+      expect(gitAlias(repo, 'm14405')).toBe('!make');
+      const plan = planRunFootprint(
+        'scoped-build',
+        ['git', 'm14405'],
+        {},
+        RAM,
+        () => false,
+        unmeasured,
+        repo,
+      );
+      expect(plan.footprintBytes).toBeGreaterThan(GIB);
+      expect(plan.footprintReason).toBe('scoped-build plan: git m14405 is a shell alias');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('imap.tunnel, tar.<fmt>.command and helper-name keys keep the class plan (T14405)', () => {
+    for (const [argv, key] of [
+      [['git', '-c', 'tar.x.command=make', 'archive', '--format=x', 'HEAD'], 'tar.x.command'],
+      [['git', '-c', 'imap.tunnel=make', 'imap-send'], 'imap.tunnel'],
+      // git runs `git-credential-cat` and `git-remote-cat`, not cat.
+      [['git', '-c', 'credential.helper=cat', 'fetch'], 'credential.helper'],
+      [['git', '-c', 'remote.origin.vcs=cat', 'fetch'], 'remote.origin.vcs'],
+    ] as const) {
+      const plan = planRunFootprint('scoped-build', argv, {}, RAM, () => false, unmeasured);
+      expect(plan.footprintBytes, argv.join(' ')).toBeGreaterThan(GIB);
+      expect(plan.footprintReason, argv.join(' ')).toBe(
+        `scoped-build plan: git -c ${key} runs another command`,
+      );
+    }
+    // An empty helper list runs nothing.
+    const cleared = planRunFootprint(
+      'scoped-build',
+      ['git', '-c', 'credential.helper=', 'fetch'],
+      {},
+      RAM,
+      () => false,
+      unmeasured,
+    );
+    expect(cleared.footprintBytes).toBe(GIB);
+  });
+
+  it('an alias over a missing external git command keeps the class plan (T14405)', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'cleo-t14405-'));
+    const empty = mkdtempSync(join(tmpdir(), 'cleo-t14405-exec-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      execFileSync('git', ['config', 'alias.mergetool', '!make'], { cwd: repo });
+      execFileSync('git', ['config', 'alias.status', '!make'], { cwd: repo });
+      // git-mergetool is no built-in: outside its exec path git runs the alias.
+      expect(gitAlias(repo, 'mergetool', [`--exec-path=${empty}`])).toBe('!make');
+      // A built-in runs instead of the alias; an external git finds may not
+      // run (see the broken-shebang case below), so its alias is still read.
+      expect(gitAlias(repo, 'status', [`--exec-path=${empty}`])).toBeNull();
+      expect(gitAlias(repo, 'mergetool')).toBe('!make');
+      const plan = (argv: readonly string[]) =>
+        planRunFootprint('scoped-build', argv, {}, RAM, () => false, unmeasured, repo);
+      const shadowed = plan(['git', `--exec-path=${empty}`, 'mergetool']);
+      expect(shadowed.footprintBytes).toBeGreaterThan(GIB);
+      expect(shadowed.footprintReason).toBe('scoped-build plan: git mergetool is a shell alias');
+      expect(plan(['git', `--exec-path=${empty}`, 'status']).footprintBytes).toBe(GIB);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(empty, { recursive: true, force: true });
+    }
+  });
+
+  it('an alias over a listed external git cannot run keeps the class plan (T14405)', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'cleo-t14405-'));
+    const exec = mkdtempSync(join(tmpdir(), 'cleo-t14405-exec-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      execFileSync('git', ['config', 'alias.mergetool', '!printf marker'], { cwd: repo });
+      // git lists git-mergetool, cannot exec it, and falls back to the alias.
+      writeFileSync(join(exec, 'git-mergetool'), '#!/missing/interpreter\n', { mode: 0o755 });
+      const argv = ['git', `--exec-path=${exec}`, 'mergetool'];
+      expect(execFileSync(argv[0], argv.slice(1), { cwd: repo, encoding: 'utf8' })).toBe('marker');
+      const plan = planRunFootprint('scoped-build', argv, {}, RAM, () => false, unmeasured, repo);
+      expect(plan.footprintBytes).toBeGreaterThan(GIB);
+      expect(plan.footprintReason).toBe('scoped-build plan: git mergetool is a shell alias');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(exec, { recursive: true, force: true });
+    }
+  });
+
+  it('a failed or timed-out alias probe keeps the class plan (T14405)', () => {
+    const asked: string[] = [];
+    const failing = (name: string): string | null => {
+      asked.push(name);
+      throw Object.assign(new Error('spawnSync git ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    };
+    const plan = (argv: readonly string[]) =>
+      planRunFootprint(
+        'scoped-build',
+        argv,
+        {},
+        RAM,
+        () => false,
+        unmeasured,
+        tmpdir(),
+        undefined,
+        {
+          gitAlias: failing,
+        },
+      );
+    const unknown = plan(['git', 'mystery14405']);
+    expect(unknown.footprintBytes).toBeGreaterThan(GIB);
+    expect(unknown.footprintReason).toBe(
+      'scoped-build plan: git mystery14405 may be an alias git could not be asked about',
+    );
+    // No static list vouches for a git command: the probe decides, so one it
+    // cannot answer for keeps the class plan too.
+    expect(plan(['git', 'mergetool']).footprintBytes).toBeGreaterThan(GIB);
+    expect(asked).toEqual(['mystery14405', 'mergetool']);
+  });
+
+  it('a git rebase with a post-checkout hook installed keeps the class plan (T14398)', () => {
+    const plan = planRunFootprint(
+      'scoped-build',
+      ['git', 'rebase', 'origin/main'],
+      {},
+      RAM,
+      (hook) => hook === 'post-checkout',
+      unmeasured,
+    );
+    expect(plan.footprintReason).toBe('scoped-build plan: runs the post-checkout hook');
+  });
+
+  it("git checkout with CLEO's nexus hooks installed is charged light (T14384)", () => {
+    const repo = mkdtempSync(join(tmpdir(), 'cleo-t14384-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      const hooks = join(repo, '.git', 'hooks');
+      for (const name of ['post-checkout', 'post-rewrite', 'post-merge']) {
+        writeFileSync(join(hooks, name), readFileSync(join(defaultTemplatesDir(), name), 'utf8'));
+        chmodSync(join(hooks, name), 0o755);
+      }
+      const probe = (hook: string, globals: readonly string[]) =>
+        gitHookInstalled(repo, hook, globals);
+      for (const argv of [
+        ['git', 'checkout', 'main'],
+        ['git', 'switch', 'main'],
+        ['git', 'rebase', 'origin/main'],
+        ['git', 'pull'],
+      ]) {
+        const plan = planRunFootprint('scoped-build', argv, {}, RAM, probe, unmeasured);
+        expect(plan.footprintBytes, argv.join(' ')).toBe(GIB);
+        expect(plan.resources, argv.join(' ')).toBeNull();
+      }
+      // A customized copy may do anything: the class plan.
+      const checkout = join(hooks, 'post-checkout');
+      writeFileSync(checkout, `${readFileSync(checkout, 'utf8')}pnpm test\n`);
+      expect(gitHookInstalled(repo, 'post-checkout')).toBe(true);
+      // So may a foreign hook the CLEO hook chains.
+      writeFileSync(checkout, readFileSync(join(defaultTemplatesDir(), 'post-checkout'), 'utf8'));
+      expect(gitHookInstalled(repo, 'post-checkout')).toBe(false);
+      writeFileSync(`${checkout}.cleo-chained`, '#!/bin/sh\npnpm test\n');
+      chmodSync(`${checkout}.cleo-chained`, 0o755);
+      expect(gitHookInstalled(repo, 'post-checkout')).toBe(true);
+      const plan = planRunFootprint(
+        'scoped-build',
+        ['git', 'checkout', 'main'],
+        {},
+        RAM,
+        (hook, globals) => gitHookInstalled(repo, hook, globals),
+        unmeasured,
+      );
+      expect(plan.footprintReason).toBe('scoped-build plan: runs the post-checkout hook');
+      // CLEO's check hooks keep the class plan.
+      writeFileSync(
+        join(hooks, 'pre-push'),
+        readFileSync(join(defaultTemplatesDir(), 'pre-push'), 'utf8'),
+      );
+      chmodSync(join(hooks, 'pre-push'), 0o755);
+      expect(gitHookInstalled(repo, 'pre-push')).toBe(true);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

@@ -105,7 +105,7 @@ describe('cleo memory consolidate — cliOutput migration (T1721)', () => {
     mockRunConsolidation.mockResolvedValueOnce(mockResult);
 
     const subs = await getMemorySubs();
-    await runSub(subs['consolidate']!, {});
+    await runSub(subs['consolidate']!, { apply: true });
 
     expect(mockCliOutput).toHaveBeenCalledOnce();
     const [data, opts] = mockCliOutput.mock.calls[0]!;
@@ -120,7 +120,7 @@ describe('cleo memory consolidate — cliOutput migration (T1721)', () => {
     const subs = await getMemorySubs();
     const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
 
-    await runSub(subs['consolidate']!, {});
+    await runSub(subs['consolidate']!, { apply: true });
 
     expect(mockCliError).toHaveBeenCalledOnce();
     const [msg] = mockCliError.mock.calls[0]!;

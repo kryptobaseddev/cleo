@@ -1295,8 +1295,22 @@ describe('minCount refuses a counter summary embedded in output (T14132)', () =>
 describe('gate runner immutable lifetime and bounded evidence', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
     _forceSystemdRunAvailable(undefined);
   });
+
+  async function observeCaptureStart() {
+    const capture = await import('../../resources/spawn-wrapper.js');
+    const original = capture.captureWrapped;
+    const started = Promise.withResolvers<void>();
+    const spy = vi.spyOn(capture, 'captureWrapped').mockImplementationOnce((...args) => {
+      const pending = original(...args);
+      started.resolve();
+      return pending;
+    });
+    return { started: started.promise, spy };
+  }
 
   function execution(options: Parameters<typeof createOperationExecutionContext>[1] = {}) {
     return createOperationExecutionContext(
@@ -1311,12 +1325,161 @@ describe('gate runner immutable lifetime and bounded evidence', () => {
     );
   }
 
-  it('does not renew the shared deadline for subsequent gates', async () => {
+  it.each([
+    { budgetMs: 150, timeoutMs: 1_800_000, waitMs: 135 },
+    { budgetMs: 2_000, timeoutMs: 1_800_000, waitMs: 1_800 },
+    { budgetMs: 30_000, timeoutMs: 150, waitMs: 135 },
+    { budgetMs: 30_000, timeoutMs: 30_000, waitMs: 28_000 },
+    { budgetMs: 1, timeoutMs: 1, waitMs: 1 },
+  ])('bounds refused admission to $waitMs ms for a $budgetMs ms budget and $timeoutMs ms gate', async ({
+    budgetMs,
+    timeoutMs,
+    waitMs,
+  }) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const semaphore = await import('../tool-semaphore.js');
+    const refusal = new semaphore.AdmissionTimeoutError('lint', {
+      reason: 'memory budget is full',
+      retryAfterMs: 250,
+      memoryPressure: null,
+      ahead: 0,
+      holders: ['fixture holder'],
+    });
+    const acquire = vi.spyOn(semaphore, 'acquireGlobalSlot').mockRejectedValueOnce(refusal);
+    const capture = vi.spyOn(await import('../../resources/spawn-wrapper.js'), 'captureWrapped');
+    const context = execution({ budgetMs });
+    try {
+      const [result] = await runGates(
+        [
+          {
+            kind: 'command',
+            description: 'refused before launch',
+            cmd: process.execPath,
+            args: ['-e', 'process.exit(0)'],
+            timeoutMs,
+          },
+        ],
+        { projectRoot, execution: context },
+      );
+      expect(acquire).toHaveBeenCalledWith('lint', expect.objectContaining({ timeoutMs: waitMs }));
+      expect(result).toMatchObject({
+        result: 'error',
+        errorMessage: `E_GATE_ADMISSION_REFUSED: ${refusal.message}`,
+      });
+      expect(result?.execution).toBeUndefined();
+      expect(capture).not.toHaveBeenCalled();
+    } finally {
+      context.close();
+    }
+  });
+
+  /** Refusal whose wait runs its whole budget before the ledger gives up. */
+  async function refuseAfterFullWait() {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const semaphore = await import('../tool-semaphore.js');
+    const refusal = new semaphore.AdmissionTimeoutError('lint', {
+      reason: 'memory budget is full',
+      retryAfterMs: 250,
+      memoryPressure: null,
+      ahead: 0,
+      holders: ['fixture holder'],
+    });
+    const acquire = vi
+      .spyOn(semaphore, 'acquireGlobalSlot')
+      .mockImplementation(async (_canonical, opts) => {
+        vi.setSystemTime(Date.now() + (opts?.timeoutMs ?? 0));
+        throw refusal;
+      });
+    const capture = vi.spyOn(await import('../../resources/spawn-wrapper.js'), 'captureWrapped');
+    return { refusal, acquire, capture };
+  }
+
+  const lateGate = (description: string): AcceptanceGate => ({
+    kind: 'command',
+    description,
+    cmd: process.execPath,
+    args: ['-e', 'process.exit(0)'],
+    timeoutMs: 1_800_000,
+  });
+
+  it('keeps the batch reserve when a later gate in a batch is refused admission (T14536)', async () => {
+    const { refusal, acquire, capture } = await refuseAfterFullWait();
+    const context = execution({ budgetMs: 30_000 });
+    try {
+      const results = await runGates([lateGate('first'), lateGate('second')], {
+        projectRoot,
+        execution: context,
+      });
+      // T14534's per-call 10% reserve shrank to [27000, 2700], leaving 300 ms.
+      expect(acquire.mock.calls.map(([, opts]) => opts?.timeoutMs)).toEqual([28_000, 0]);
+      expect(results.map((result) => result.errorMessage)).toEqual([
+        `E_GATE_ADMISSION_REFUSED: ${refusal.message}`,
+        `E_GATE_ADMISSION_REFUSED: ${refusal.message}`,
+      ]);
+      expect(capture).not.toHaveBeenCalled();
+      expect(context.deadlineAt - Date.now()).toBeGreaterThanOrEqual(TYPED_GATE_BOOKKEEPING_MS);
+      expect(() => context.assertActive()).not.toThrow();
+    } finally {
+      context.close();
+    }
+  });
+
+  it('runTaskGates fixes one reserve for every gate it runs (T14536)', async () => {
+    const { refusal, acquire, capture } = await refuseAfterFullWait();
+    const task: Task = {
+      id: 'T14536',
+      title: 'late admission',
+      description: 'two gates refused admission under one shared deadline',
+      status: 'active',
+      type: 'task',
+      priority: 'medium',
+      createdAt: '2026-11-13T00:00:00.000Z',
+      acceptance: [lateGate('first'), lateGate('second')],
+    };
+    const rows: AcRow[] = buildFreshAcRows(task.id, task.acceptance).map((row) => ({
+      ...row,
+      kind: row.kind ?? 'text',
+      sourceKey: row.sourceKey ?? '',
+      projection: row.projection ?? 'legacy',
+      targetTaskId: row.targetTaskId ?? null,
+      contentHash: row.contentHash ?? null,
+      createdAt: task.createdAt,
+      updatedAt: null,
+    }));
+    const context = createOperationExecutionContext(
+      {
+        projectId: 'gate-fixture',
+        projectRoot,
+        actor: 'gate-test',
+        operation: 'check.gate.verify',
+        idempotencyKey: 'gate-fixture-late-admission',
+      },
+      { budgetMs: 30_000 },
+    );
+    try {
+      const results = await runTaskGates(task, rows, { execution: context });
+      expect(acquire.mock.calls.map(([, opts]) => opts?.timeoutMs)).toEqual([28_000, 0]);
+      expect(results.map((result) => result.errorMessage)).toEqual([
+        `E_GATE_ADMISSION_REFUSED: ${refusal.message}`,
+        `E_GATE_ADMISSION_REFUSED: ${refusal.message}`,
+      ]);
+      expect(capture).not.toHaveBeenCalled();
+      expect(context.deadlineAt - Date.now()).toBeGreaterThanOrEqual(TYPED_GATE_BOOKKEEPING_MS);
+      expect(() => context.assertActive()).not.toThrow();
+    } finally {
+      context.close();
+    }
+  });
+
+  it('does not renew the shared deadline for subsequent gates', { repeats: 29 }, async () => {
     _forceSystemdRunAvailable(false);
+    // Exercise interruption during capture, after worktree resolution and resource admission.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const capture = await observeCaptureStart();
     const context = execution({ budgetMs: 150 });
     const marker = join(projectRoot, 'late-deadline-marker');
     try {
-      const results = await runGates(
+      const pending = runGates(
         [
           {
             kind: 'command',
@@ -1335,8 +1498,13 @@ describe('gate runner immutable lifetime and bounded evidence', () => {
         ],
         { projectRoot, execution: context },
       );
+      await Promise.race([capture.started, pending]);
+      vi.setSystemTime(context.deadlineAt);
+      expect(context.remainingMs()).toBe(0);
+      const results = await pending;
       expect(results.map((result) => result.result)).toEqual(['error', 'error']);
       expect(results[0]?.execution?.stopped).toBe('deadline');
+      expect(capture.spy).toHaveBeenCalledTimes(1);
       await expect(readFile(marker)).rejects.toMatchObject({ code: 'ENOENT' });
     } finally {
       context.close();
@@ -1364,13 +1532,14 @@ describe('gate runner immutable lifetime and bounded evidence', () => {
     }
   });
 
-  it('retains cancellation as interruption and prevents later gates', async () => {
+  it('retains cancellation as interruption and prevents later gates', { repeats: 29 }, async () => {
     _forceSystemdRunAvailable(false);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const capture = await observeCaptureStart();
     const controller = new AbortController();
     const context = execution({ budgetMs: 2000, signal: controller.signal });
-    const timer = setTimeout(() => controller.abort(new Error('fixture cancellation')), 100);
     try {
-      const results = await runGates(
+      const pending = runGates(
         [
           {
             kind: 'command',
@@ -1382,10 +1551,13 @@ describe('gate runner immutable lifetime and bounded evidence', () => {
         ],
         { projectRoot, execution: context },
       );
+      await Promise.race([capture.started, pending]);
+      controller.abort(new Error('fixture cancellation'));
+      const results = await pending;
       expect(results.map((result) => result.result)).toEqual(['error', 'error']);
       expect(results[0]?.execution?.stopped).toBe('cancelled');
+      expect(capture.spy).toHaveBeenCalledTimes(1);
     } finally {
-      clearTimeout(timer);
       context.close();
     }
   });
@@ -2387,7 +2559,9 @@ describe('typed process gates admit through the machine ledger (T13573)', () => 
         ([result]) => result?.errorMessage ?? result?.result ?? '',
         (error: Error) => error.message,
       );
-      expect(outcome).toMatch(/Timed out waiting for admission of a 'test' run/);
+      expect(outcome).toMatch(
+        /^E_GATE_ADMISSION_REFUSED: Timed out waiting for admission of a 'test' run/,
+      );
       await expect(readFile(marker, 'utf8')).rejects.toThrow();
     } finally {
       await holder();

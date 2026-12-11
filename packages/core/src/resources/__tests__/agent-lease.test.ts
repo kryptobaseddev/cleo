@@ -22,17 +22,19 @@ import {
 } from '../agent-lease.js';
 import type { ResourceSample } from '../backend.js';
 import {
+  _resetAgentSessionConfigNoteForTest,
   _resetGovernorStateForTest,
   agentSessionBudgetConfig,
   computeClassBudget,
   ResourceGovernor,
   takeAgentSessionLease,
 } from '../governor.js';
+import { externalPressureFix } from '../pressure-gate.js';
 
 const GB = 1024 ** 3;
 const MB = 1024 ** 2;
 
-/** A calm host with room for exactly three 4 GiB agent sessions above the 2 GiB headroom. */
+/** A calm host. */
 const SAMPLE: ResourceSample = {
   sampledAtMs: 1,
   pressureAvailable: true,
@@ -44,7 +46,8 @@ const SAMPLE: ResourceSample = {
   slicePressure: null,
   walObservations: [],
 };
-const OPTS = { sample: SAMPLE, cpuCount: 16, totalMemBytes: 64 * GB } as const;
+/** A budget of three spawned sessions (T14283: a lease count, set by maxSessions). */
+const OPTS = { sample: SAMPLE, cpuCount: 16, totalMemBytes: 64 * GB, agentMaxSessions: 3 } as const;
 
 let home: string;
 beforeEach(() => {
@@ -208,14 +211,177 @@ describe('agent-session leases (T14133)', () => {
   });
 });
 
-describe('configurable agent-session budget (T14227)', () => {
-  /** Free memory for exactly one default (4 GiB) session above the default 2 GiB headroom. */
-  const LOW: ResourceSample = { ...SAMPLE, memAvailableBytes: 2048 * MB + 4096 * MB + 100 * MB };
-  const LOW_OPTS = { sample: LOW, cpuCount: 16, totalMemBytes: 64 * GB } as const;
+describe('the agent-session budget is a lease count; only critical memory vetoes (T14227, T14283)', () => {
+  const GIB = GB;
+  /** 30 GB held by programs outside CLEO: little free memory, but no hard danger. */
+  const SQUEEZED: ResourceSample = { ...SAMPLE, memAvailableBytes: 2 * GIB };
+  const CRITICAL: ResourceSample = {
+    ...SAMPLE,
+    globalPressure: {
+      some: { avg10: 40, avg60: 40, avg300: 40, totalUs: 0 },
+      full: { avg10: 12, avg60: 12, avg300: 12, totalUs: 0 },
+    },
+  };
+  const SWAP_HEAVY: ResourceSample = {
+    ...SAMPLE,
+    memAvailableBytes: 22.1 * GIB,
+    darwinMemory: {
+      pressureLevel: 1,
+      availablePercent: 52,
+      compressorBytes: 20.5 * GIB,
+      reclaimableBytes: 20.6 * GIB,
+      swapUsedBytes: 8.2 * GIB,
+      swapTotalBytes: 9 * GIB,
+      totalBytes: 48 * GIB,
+    },
+  };
 
-  it('a configured budget of 4 admits 4 leases while free memory alone would allow 1', async () => {
-    expect(computeClassBudget('agent-session', LOW, LOW_OPTS)).toBe(1);
-    const opts = { ...LOW_OPTS, agentMaxSessions: 4 };
+  it.each([
+    {
+      pressureLevel: 1,
+      reclaimableBytes: 64 * MB,
+      availableBytes: 64 * MB,
+      criterion: 'kernel level normal',
+    },
+    {
+      pressureLevel: 1,
+      reclaimableBytes: 64 * MB,
+      availableBytes: 22.1 * GIB,
+      criterion: 'kernel level normal',
+    },
+    {
+      pressureLevel: null,
+      reclaimableBytes: 20.6 * GIB,
+      availableBytes: 22.1 * GIB,
+      criterion: 'kernel level UNKNOWN',
+    },
+    {
+      pressureLevel: null,
+      reclaimableBytes: null,
+      availableBytes: null,
+      criterion: 'kernel level UNKNOWN',
+      pressureAvailable: false,
+    },
+    {
+      pressureLevel: 1,
+      reclaimableBytes: null,
+      availableBytes: null,
+      criterion: 'kernel level normal',
+    },
+    {
+      pressureLevel: 1,
+      reclaimableBytes: null,
+      availableBytes: 64 * MB,
+      criterion: 'kernel level normal',
+    },
+  ])('refuses full swap without proven normal-kernel headroom: $pressureLevel/$reclaimableBytes/$availableBytes', async ({
+    pressureLevel,
+    reclaimableBytes,
+    availableBytes,
+    criterion,
+    pressureAvailable = true,
+  }) => {
+    if (!SWAP_HEAVY.darwinMemory) throw new Error('expected darwin signals');
+    const taken = await takeAgentSessionLease('T1', home, 60_000, {
+      ...OPTS,
+      sample: {
+        ...SWAP_HEAVY,
+        pressureAvailable,
+        globalPressure: pressureAvailable ? SWAP_HEAVY.globalPressure : null,
+        memAvailableBytes: availableBytes,
+        darwinMemory: {
+          ...SWAP_HEAVY.darwinMemory,
+          pressureLevel,
+          reclaimableBytes,
+          swapUsedBytes: 8.91 * GIB,
+        },
+      },
+      topMemory: () => [],
+    });
+    if (!('deferral' in taken) || !taken.externalPressure)
+      throw new Error('expected memory deferral');
+    expect(taken.deferral.reason).toContain('99.0%) is at or above 90%');
+    expect(taken.deferral.reason).toContain(criterion);
+    expect(taken.deferral.reason).toContain('ample headroom threshold 12.0 GiB');
+    expect(externalPressureFix(taken.externalPressure)).toContain(criterion);
+    expect(liveAgentLeases()).toEqual([]);
+  });
+
+  it.each([
+    { reclaimableBytes: 12 * GIB, availableBytes: 64 * MB, admitted: true },
+    { reclaimableBytes: 12 * GIB - 1, availableBytes: 64 * MB, admitted: false },
+    { reclaimableBytes: null, availableBytes: 12 * GIB, admitted: true },
+    { reclaimableBytes: null, availableBytes: 12 * GIB - 1, admitted: false },
+  ])('normal-kernel swap exemption requires the headroom floor: $reclaimableBytes/$availableBytes', async ({
+    reclaimableBytes,
+    availableBytes,
+    admitted,
+  }) => {
+    if (!SWAP_HEAVY.darwinMemory) throw new Error('expected darwin signals');
+    const taken = await takeAgentSessionLease('T1', home, 60_000, {
+      ...OPTS,
+      sample: {
+        ...SWAP_HEAVY,
+        memAvailableBytes: availableBytes,
+        darwinMemory: { ...SWAP_HEAVY.darwinMemory, reclaimableBytes },
+      },
+      topMemory: () => [],
+    });
+    expect('lease' in taken).toBe(admitted);
+    expect(liveAgentLeases()).toHaveLength(admitted ? 1 : 0);
+  });
+
+  it.each([
+    0, 3.8, 8.9,
+  ])('admits old swap at normal kernel pressure with score %s and ample headroom (T14530)', async (score) => {
+    const sample: ResourceSample = {
+      ...SWAP_HEAVY,
+      globalPressure: {
+        some: { avg10: score, avg60: score, avg300: score, totalUs: 0 },
+        full: { avg10: 0, avg60: 0, avg300: 0, totalUs: 0 },
+      },
+    };
+    const topMemory = vi.fn(() => []);
+    const taken = await takeAgentSessionLease('T1', home, 60_000, {
+      ...OPTS,
+      sample,
+      topMemory,
+    });
+    expect('lease' in taken && taken.lease?.taskId).toBe('T1');
+    expect(liveAgentLeases()).toHaveLength(1);
+    expect(topMemory).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { pressureLevel: 4, criterion: 'kernel memory pressure level 4 (critical), threshold 4' },
+    {
+      pressureLevel: 2,
+      criterion: 'swap use 8.2 GiB of 9.0 GiB (91.1%) is at or above 90% with kernel level warning',
+    },
+  ])('names the critical criterion at kernel level $pressureLevel (T14530)', async ({
+    pressureLevel,
+    criterion,
+  }) => {
+    if (!SWAP_HEAVY.darwinMemory) throw new Error('expected darwin signals');
+    const taken = await takeAgentSessionLease('T1', home, 60_000, {
+      ...OPTS,
+      sample: {
+        ...SWAP_HEAVY,
+        darwinMemory: { ...SWAP_HEAVY.darwinMemory, pressureLevel },
+      },
+      topMemory: () => [],
+    });
+    if (!('deferral' in taken) || !taken.externalPressure)
+      throw new Error('expected memory deferral');
+    expect(taken.deferral.reason).toContain(criterion);
+    expect(externalPressureFix(taken.externalPressure)).toContain(criterion);
+    expect(taken.deferral.reason).not.toContain('pressure 0 stayed above 25');
+    expect(liveAgentLeases()).toEqual([]);
+  });
+
+  it('with 30 GB held outside CLEO and no hard danger, 4 spawns succeed when maxSessions = 4', async () => {
+    const opts = { sample: SQUEEZED, cpuCount: 16, totalMemBytes: 64 * GB, agentMaxSessions: 4 };
+    expect(computeClassBudget('agent-session', SQUEEZED, opts)).toBe(4);
     for (const id of ['T1', 'T2', 'T3', 'T4']) {
       const taken = await takeAgentSessionLease(id, home, 60_000, opts);
       if (!('lease' in taken)) throw new Error(`refused ${id}: ${taken.deferral.reason}`);
@@ -223,38 +389,55 @@ describe('configurable agent-session budget (T14227)', () => {
     expect(liveAgentLeases()).toHaveLength(4);
     const fifth = await takeAgentSessionLease('T5', home, 60_000, opts);
     if (!('deferral' in fifth)) throw new Error('a fifth lease was admitted');
-    // The refusal names the keys that raise the budget, with their current values.
+    expect(fifth.externalPressure).toBeUndefined();
+    // The refusal names the one key that raises the budget.
     expect(fifth.deferral.reason).toContain('resources.agentSession.maxSessions (now 4)');
-    expect(fifth.deferral.reason).toContain('resources.agentSession.estRamMb (now 4096 MB)');
-    expect(fifth.deferral.reason).toContain('resources.agentSession.headroomMb (now 2048 MB)');
+    expect(fifth.deferral.reason).not.toContain('estRamMb');
   });
 
-  it('unset keys keep the built-in budget; config keys are read and invalid values ignored', async () => {
+  it('unset, the budget is cpus - 2 whatever the free memory', () => {
+    const opts = { sample: SQUEEZED, cpuCount: 16, totalMemBytes: 64 * GB };
+    expect(computeClassBudget('agent-session', SQUEEZED, opts)).toBe(14);
+    expect(computeClassBudget('agent-session', SAMPLE, { ...opts, cpuCount: 2 })).toBe(1);
+  });
+
+  it('under critical memory a spawn defers with the external-pressure details, nothing written', async () => {
+    const taken = await takeAgentSessionLease('T1', home, 60_000, {
+      ...OPTS,
+      sample: CRITICAL,
+      topMemory: () => [{ pid: 4242, command: 'codex', footprintBytes: 13 * GIB }],
+    });
+    if (!('deferral' in taken)) throw new Error('expected a deferral');
+    expect(taken.externalPressure?.topProcesses).toEqual([
+      { pid: 4242, command: 'codex', rssBytes: 13 * GIB },
+    ]);
+    expect(taken.externalPressure?.expectedAdmitAt).toBeNull();
+    expect(taken.deferral.reason).toContain('memory is critical');
+    expect(taken.deferral.reason).toContain('memory full avg10 12 is above 10');
+    expect(liveAgentLeases()).toEqual([]);
+  });
+
+  it('maxSessions is read from config; estRamMb and headroomMb are ignored with one deprecation note', async () => {
     const project = mkdtempSync(join(tmpdir(), 'cleo-agent-budget-'));
+    _resetAgentSessionConfigNoteForTest();
     try {
       mkdirSync(join(project, '.cleo'), { recursive: true });
-      expect(await agentSessionBudgetConfig(project)).toEqual({});
-      expect(computeClassBudget('agent-session', SAMPLE, OPTS)).toBe(3);
-
+      const notes: string[] = [];
+      const note = (l: string) => notes.push(l);
+      expect(await agentSessionBudgetConfig(project, note)).toEqual({});
       const config = (resources: object) =>
         writeFileSync(join(project, '.cleo', 'config.json'), JSON.stringify({ resources }));
       config({ agentSession: { maxSessions: 6, estRamMb: 2048, headroomMb: 1024 } });
-      const configured = await agentSessionBudgetConfig(project);
-      expect(configured).toEqual({ agentMaxSessions: 6, agentEstRamMb: 2048, headroomMb: 1024 });
-      expect(computeClassBudget('agent-session', SAMPLE, { ...OPTS, ...configured })).toBe(6);
-
-      config({ agentSession: { estRamMb: 2048, headroomMb: 1024 } });
-      const formula = await agentSessionBudgetConfig(project);
-      // (2048 + 3*4096 - 1024) MiB free over 2 GiB sessions = 6, under cpus - 2 = 14.
-      expect(computeClassBudget('agent-session', SAMPLE, { ...OPTS, ...formula })).toBe(6);
-
-      // resources.headroomMb is the monitor's degraded-mode headroom, not this budget's.
-      config({ headroomMb: 256 });
-      expect(await agentSessionBudgetConfig(project)).toEqual({});
-
-      config({ agentSession: { maxSessions: 0, estRamMb: 'big', headroomMb: -1 } });
-      expect(await agentSessionBudgetConfig(project)).toEqual({});
+      expect(await agentSessionBudgetConfig(project, note)).toEqual({ agentMaxSessions: 6 });
+      expect(await agentSessionBudgetConfig(project, note)).toEqual({ agentMaxSessions: 6 });
+      expect(notes).toHaveLength(1);
+      expect(notes[0]).toContain(
+        'resources.agentSession.estRamMb and resources.agentSession.headroomMb are ignored',
+      );
+      config({ agentSession: { maxSessions: 0 } });
+      expect(await agentSessionBudgetConfig(project, note)).toEqual({});
     } finally {
+      _resetAgentSessionConfigNoteForTest();
       rmSync(project, { recursive: true, force: true });
     }
   });

@@ -8,7 +8,7 @@
  * never runs the heavy work; otherwise it proceeds and releases the slot.
  */
 
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Task } from '@cleocode/contracts';
@@ -44,13 +44,21 @@ function mkTickOpts(projectRoot: string, overrides: Partial<TickOptions> = {}): 
 
 describe('safeRunTick — db-heavy admission (T12001 AC3)', () => {
   let root: string;
+  let savedCleoDir: string | undefined;
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'cleo-tick-admission-'));
     await writeSentientState(join(root, SENTIENT_STATE_FILE), { ...DEFAULT_SENTIENT_STATE });
+    // T14748: safeRunTick refuses a project with no brain store; give this
+    // root one (an empty file is an empty SQLite store) and point CLEO_DIR at it.
+    savedCleoDir = process.env['CLEO_DIR'];
+    process.env['CLEO_DIR'] = join(root, '.cleo');
+    await writeFile(join(root, '.cleo', 'cleo.db'), '');
   });
 
   afterEach(async () => {
+    if (savedCleoDir === undefined) delete process.env['CLEO_DIR'];
+    else process.env['CLEO_DIR'] = savedCleoDir;
     vi.restoreAllMocks();
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
   });

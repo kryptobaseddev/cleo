@@ -24,7 +24,8 @@ import type {
   TaskReference,
 } from '@cleocode/contracts';
 import { pushWarning } from '@cleocode/lafs';
-import { EDGE_TYPES } from '../memory/edge-types.js';
+import { boundedExecOptions } from '@cleocode/paths';
+import { EDGE_TYPES, liveEdgeSql } from '../memory/edge-types.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { getNexusDb, getNexusNativeDb } from '../store/nexus-sqlite.js';
 import { typedAll, typedGet } from '../store/typed-query.js';
@@ -218,7 +219,7 @@ export async function getTasksForSymbol(
          weight,
          edge_type
        FROM brain_page_edges
-       WHERE to_id = ?
+       WHERE to_id = ? AND ${liveEdgeSql()}
          AND edge_type = ?
        ORDER BY weight DESC`),
       symbolId,
@@ -283,7 +284,7 @@ export async function getSymbolsForTask(
     // Query task_touches_symbol edges where from_id is the task
     const edgeRows = typedAll<{ to_id: string; weight: number }>(
       brainNative.prepare(`SELECT to_id, weight FROM brain_page_edges
-       WHERE from_id = ? AND edge_type = ?
+       WHERE from_id = ? AND edge_type = ? AND ${liveEdgeSql()}
        ORDER BY weight DESC
        LIMIT 1000`),
       taskNodeId,
@@ -442,16 +443,20 @@ export async function runGitLogTaskLinker(
         args.push(`${since}..HEAD`);
       }
 
-      gitLogOutput = execFileSync('git', args, {
-        cwd: projectRoot,
-        encoding: 'utf-8',
-        // T9771: capture stderr (pipe) so git's own diagnostics do NOT leak
-        // to the parent's stderr when running under JSON-emitting handlers.
-        // Without this, "fatal: not a git repository" from git would land in
-        // the user's terminal even though we route the failure through
-        // pushWarning() for envelope-only delivery.
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      gitLogOutput = execFileSync(
+        'git',
+        args,
+        boundedExecOptions({
+          cwd: projectRoot,
+          encoding: 'utf-8',
+          // T9771: capture stderr (pipe) so git's own diagnostics do NOT leak
+          // to the parent's stderr when running under JSON-emitting handlers.
+          // Without this, "fatal: not a git repository" from git would land in
+          // the user's terminal even though we route the failure through
+          // pushWarning() for envelope-only delivery.
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }),
+      );
     } catch {
       // T9771: git command failed — likely not a git repo; surface as
       // envelope warning instead of stderr so JSON consumers stay clean.

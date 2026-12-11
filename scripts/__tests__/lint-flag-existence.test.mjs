@@ -110,22 +110,76 @@ describe('registry-spread args (T13945)', () => {
   const registry = () => read('packages/contracts/src/dispatch/operations-registry.ts');
 
   it('resolves `...paramsToCittyArgs(getOperationParams(...))` to the registry params', () => {
-    // `cleo show --ivtr-history` is declared only in the tasks.show registry
-    // entry; before T13945 gates 14/23 called it unknown while the CLI took it.
+    // `cleo show --relations` is declared only in the tasks.show registry
+    // entry; before T13945 gates 14/23 called such flags unknown while the CLI
+    // took them. (`--ivtr-history`, the original example, was removed in T14311.)
     const flags = extractAcceptedFlags(showSrc(), 'show', registry());
-    expect(flags.has('--ivtr-history')).toBe(true);
-    expect(flags.has('--no-ivtr-history')).toBe(true);
+    expect(flags.has('--relations')).toBe(true);
+    expect(flags.has('--no-relations')).toBe(true);
+    expect(flags.has('--ivtr-history')).toBe(false);
     expect(flags.has('--history')).toBe(true);
     expect(flags.has('--full')).toBe(true);
     expect(flags.has('--no-such-show-flag')).toBe(false);
   });
 
   it('leaves registry-spread args unknown when no registry source is given', () => {
-    expect(extractAcceptedFlags(showSrc(), 'show').has('--ivtr-history')).toBe(false);
+    expect(extractAcceptedFlags(showSrc(), 'show').has('--relations')).toBe(false);
   });
 
   it('returns EMPTY for an operation the registry does not have', () => {
     expect(extractRegistryParamFlags(registry(), 'query', 'tasks', 'no-such-op').size).toBe(0);
+  });
+});
+
+describe('args the checker could not read before T14667', () => {
+  // Each shape returned an EMPTY accepted-set, which the checker treats as
+  // "unresolvable", so any flag on these commands passed gates 14, 31 and 42.
+  const bad = (text) => checker().check(extractInvocationsWithFlags(text)[0]);
+
+  it('`args: <const>` built by paramsToCittyArgs (cleo docs update)', () => {
+    // docs.ts: `const docsUpdateArgs = paramsToCittyArgs(getOperationParams('mutate', 'docs', 'update'))`,
+    // spread into `docsUpdateCliArgs`, passed as `args: docsUpdateCliArgs`.
+    expect(bad('cleo docs update my-slug --bogus-flag x')?.bad).toEqual(['--bogus-flag']);
+    expect(bad('cleo docs update my-slug --status superseded --superseded-by b --json')).toBeNull();
+  });
+
+  it('inline registry args (cleo check schema, T14671)', () => {
+    // check.ts: `args: paramsToCittyArgs(getOperationParams('query', 'check', 'schema'))`.
+    expect(bad('cleo check schema --bogus')?.bad).toEqual(['--bogus']);
+    expect(bad('cleo check schema --type todo')).toBeNull();
+  });
+
+  it('a sub-command defined in another module (cleo docs migrate)', () => {
+    expect(bad('cleo docs migrate --bogus')?.bad).toEqual(['--bogus']);
+    expect(bad('cleo docs migrate --dry-run --limit 5')).toBeNull();
+  });
+
+  it("a group root's own args (cleo doctor)", () => {
+    const v = bad('cleo doctor --bogus');
+    expect(v?.bad).toEqual(['--bogus']);
+    expect(v?.label).toBe('doctor');
+    expect(v?.guard).toBe('rejects');
+    expect(bad('cleo doctor --detailed')).toBeNull();
+  });
+});
+
+describe('commands resolve by their path, not the first meta.name match (T14673)', () => {
+  // deps.ts defines `cleo deps tree` (depsTreeCommand) BEFORE the top-level
+  // `cleo tree` (treeCommand); both carry `meta.name: 'tree'`.
+  const bad = (text) => checker().check(extractInvocationsWithFlags(text)[0]);
+
+  it('`cleo tree` reads treeCommand', () => {
+    expect(bad('cleo tree T1 --with-deps --blockers')).toBeNull();
+    // `--withDeps` is kept as an alias of `with-deps`.
+    expect(bad('cleo tree T1 --withDeps --blockers')).toBeNull();
+    const v = bad('cleo tree T1 --mermaid');
+    expect(v?.label).toBe('tree');
+    expect(v?.bad).toEqual(['--mermaid']);
+  });
+
+  it('`cleo deps tree` reads depsTreeCommand', () => {
+    expect(bad('cleo deps tree --epic T1 --mermaid')).toBeNull();
+    expect(bad('cleo deps tree --epic T1 --blockers')?.bad).toEqual(['--blockers']);
   });
 });
 
@@ -188,12 +242,9 @@ describe('the gate catches the defects that motivated it', () => {
 });
 
 describe('guard classification reflects the runtime, not an assumption', () => {
-  // Measured against the shipped 2026.9.3 binary:
-  //   cleo list --zzzbogus          -> E_UNKNOWN_FLAG rc=6
-  //   cleo memory find --zzzbogus   -> accepted rc=0
-  // `assertKnownFlags` is installed at the lazy-command chokepoint, which wraps
-  // MANIFEST entries and passes `meta.name`. citty dispatches a `verb sub`
-  // invocation to the sub-command's own run, which the wrapper never reaches.
+  // `validateCommandPath` in `packages/cleo/src/cli/lazy-command.ts` asserts
+  // the flags at every level of the command path (T14671), so a `verb sub`
+  // rejects an unknown flag with E_UNKNOWN_FLAG exactly as a root verb does.
   const at = (text) => findFlagViolations(text, checker());
 
   it('a ROOT verb is rejected at runtime', () => {
@@ -202,10 +253,11 @@ describe('guard classification reflects the runtime, not an assumption', () => {
     expect(v[0].reason).toContain('E_UNKNOWN_FLAG');
   });
 
-  it('a SUB-command is silently accepted and discarded', () => {
+  it('a SUB-command is rejected at runtime too, never silently discarded', () => {
     const v = at('cleo memory decision-find --epic X');
-    expect(v[0].guard).toBe('silent');
-    expect(v[0].reason).toContain('ACCEPTED AND DISCARDED');
+    expect(v[0].guard).toBe('rejects');
+    expect(v[0].reason).toContain('E_UNKNOWN_FLAG');
+    expect(v[0].reason).not.toContain('DISCARDED');
   });
 });
 

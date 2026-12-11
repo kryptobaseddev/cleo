@@ -268,6 +268,32 @@ function formatUuid(bytes: Buffer): string {
 }
 
 /**
+ * The slug a doc registry row takes when it yields its slug to another row in
+ * a sync collision (T12919): `<slug>-<last 8 hex of the row's uid>`. One
+ * recipe for the apply that renames the row and for the readers that
+ * recognise a renamed version row of a doc (T14565).
+ *
+ * @param slug - The contested slug.
+ * @param rowUid - The yielding row's uid.
+ * @returns The slug the yielding row carries afterwards.
+ */
+export function yieldedDocSlug(slug: string, rowUid: string): string {
+  return `${slug}-${rowUid.replaceAll('-', '').slice(-8)}`;
+}
+
+/**
+ * Whether a registry slug is the collision name derived from its own row uid.
+ * These rows retain version bytes and must not be adopted or listed as documents.
+ *
+ * @param slug - The registry row's slug.
+ * @param rowUid - The registry row's immutable uid.
+ * @returns True when the row carries its yielded collision name.
+ */
+export function isYieldedDocSlug(slug: string | null, rowUid: string | null): boolean {
+  return slug !== null && rowUid !== null && slug === yieldedDocSlug(slug.slice(0, -9), rowUid);
+}
+
+/**
  * A new uid for a row this build creates: a random UUIDv7.
  *
  * @param birthMs - The row's own birth, for a row imported with one (an

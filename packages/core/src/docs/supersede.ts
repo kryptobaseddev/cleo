@@ -27,8 +27,174 @@
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { and, eq, ne, or } from 'drizzle-orm';
+import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { CleoError } from '../errors.js';
+import { mirrorConduitDocMeta, resolveRegistryRowDocSlug } from '../store/conduit-doc-history.js';
+import { docsAttachments } from '../store/tasks-schema.js';
 import { assertTwinCollapseWritable } from '../store/twin-collapse.js';
+
+/**
+ * Move a doc's supersession edges with its slug, from the registry row that
+ * held the slug to the row that holds it now (T14565).
+ *
+ * `supersedes` / `superseded_by` name registry rows, and a registry row is one
+ * version of a doc: `docs update` (and its modernize undo) moves the slug onto
+ * another row. The edges belong to the doc, so every writer that moves a slug
+ * between rows calls this in the same transaction:
+ *
+ * 1. the row now holding the slug takes the outgoing `supersedes` pointer of
+ *    the row that held it;
+ * 2. a superseded doc stays superseded: when the row that held the slug is
+ *    `superseded`, the row holding it now takes that status and the successor
+ *    together (one merge group), so it is never left a draft with a successor;
+ *    otherwise it carries no successor;
+ * 3. every other row pointing at the old row points at the new one;
+ * 4. the old row gives its pointers up. It is a blob version now, with no
+ *    slug: a doc added later with the same bytes takes that row, and must not
+ *    inherit another doc's edges.
+ *
+ * A pointer is never set to the row it sits on. Call once per slug transfer.
+ *
+ * The caller mirrors the identity rows afterwards
+ * (`mirrorConduitDocMeta`): the new row's doc and each returned row's doc.
+ *
+ * @param db - The project store handle, or the caller's open transaction.
+ * @param fromRowId - `docs_attachments.id` of the row that held the slug.
+ * @param toRowId - `docs_attachments.id` of the row that holds it now.
+ * @returns The ids of the other rows whose pointer was moved.
+ * @task T14565
+ */
+// @sync-side-effect docs.supersession.follows-slug the edges of the row that held the slug move to the row that holds it now (a superseded doc keeps its status and successor together), every row naming the old one is re-pointed and the old row gives its pointers up, in the caller's transaction (T14565)
+export function rehomeSupersessionEdges(
+  db: NodeSQLiteDatabase,
+  fromRowId: string,
+  toRowId: string,
+): string[] {
+  if (fromRowId === toRowId) return [];
+  const edges = {
+    lifecycleStatus: docsAttachments.lifecycleStatus,
+    supersedes: docsAttachments.supersedes,
+    supersededBy: docsAttachments.supersededBy,
+  };
+  const rowOf = (id: string) =>
+    db.select(edges).from(docsAttachments).where(eq(docsAttachments.id, id)).get();
+  const held = rowOf(fromRowId);
+  const now = rowOf(toRowId);
+  if (!held || !now) return [];
+
+  const notSelf = (id: string | null): string | null => (id === toRowId ? null : id);
+  const supersedes = notSelf(held.supersedes ?? null);
+  // The status and its successor travel together (docs.lifecycle.transitions):
+  // a superseded doc stays superseded, with its successor, on the row that
+  // takes its slug.
+  const superseded = held.lifecycleStatus === 'superseded';
+  const lifecycleStatus = superseded ? 'superseded' : now.lifecycleStatus;
+  const supersededBy = superseded ? notSelf(held.supersededBy ?? null) : null;
+  if (
+    (now.supersedes ?? null) !== supersedes ||
+    (now.supersededBy ?? null) !== supersededBy ||
+    now.lifecycleStatus !== lifecycleStatus
+  ) {
+    db.update(docsAttachments)
+      .set({ supersedes, supersededBy, lifecycleStatus })
+      .where(eq(docsAttachments.id, toRowId))
+      .run();
+  }
+
+  const incoming = repointIncomingSupersessionEdges(db, fromRowId, toRowId);
+  if (held.supersedes != null || held.supersededBy != null) {
+    db.update(docsAttachments)
+      .set({ supersedes: null, supersededBy: null })
+      .where(eq(docsAttachments.id, fromRowId))
+      .run();
+  }
+  return incoming;
+}
+
+/**
+ * Repoint incoming supersession to an existing live row without changing its outgoing edges.
+ *
+ * @param db - The caller's transaction handle.
+ * @param fromRowId - The version row being retired or reused.
+ * @param toRowId - The existing row holding that document's live slug.
+ * @returns The ids of rows whose pointer moved; callers mirror their doc metadata.
+ * @internal
+ */
+// @sync-side-effect docs.supersession.follows-slug incoming edges keep naming the same document when its retired content row is reused (T14580)
+export function repointIncomingSupersessionEdges(
+  db: NodeSQLiteDatabase,
+  fromRowId: string,
+  toRowId: string,
+): string[] {
+  if (fromRowId === toRowId) return [];
+  const others = ne(docsAttachments.id, toRowId);
+  const incoming = db
+    .select({ id: docsAttachments.id })
+    .from(docsAttachments)
+    .where(
+      and(
+        others,
+        or(eq(docsAttachments.supersedes, fromRowId), eq(docsAttachments.supersededBy, fromRowId)),
+      ),
+    )
+    .all();
+  if (incoming.length > 0) {
+    db.update(docsAttachments)
+      .set({ supersedes: toRowId })
+      .where(and(others, eq(docsAttachments.supersedes, fromRowId)))
+      .run();
+    db.update(docsAttachments)
+      .set({ supersededBy: toRowId })
+      .where(and(others, eq(docsAttachments.supersededBy, fromRowId)))
+      .run();
+  }
+  return incoming.map((row) => row.id);
+}
+
+/**
+ * Preserve a content row's incoming supersession before giving it another doc's slug.
+ *
+ * Call before clearing the original doc's live slug, inside the writer's transaction.
+ * Unsafe reuse throws without changing any pointers; the caller rolls back the write.
+ *
+ * @param db - The caller's transaction handle.
+ * @param projectRoot - Absolute project root.
+ * @param rowId - The content row being reused.
+ * @param slug - The new doc slug that will name the content row.
+ * @internal
+ */
+export async function preserveIncomingSupersessionOnReuse(
+  db: NodeSQLiteDatabase,
+  projectRoot: string,
+  rowId: string,
+  slug: string,
+): Promise<void> {
+  const incoming = db
+    .select({ id: docsAttachments.id })
+    .from(docsAttachments)
+    .where(or(eq(docsAttachments.supersedes, rowId), eq(docsAttachments.supersededBy, rowId)))
+    .get();
+  if (!incoming) return;
+  const priorSlug = await resolveRegistryRowDocSlug(projectRoot, rowId);
+  const prior = priorSlug
+    ? db.select().from(docsAttachments).where(eq(docsAttachments.slug, priorSlug)).get()
+    : undefined;
+  if (!prior || prior.id === rowId) {
+    // @sync-invariant docs.supersession.follows-slug refusing unsafe reuse keeps incoming edges on their original document
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `Cannot reuse content for '${slug}': incoming supersession cannot be retained on its original document.`,
+      {
+        codeName: 'E_DOC_LINEAGE_AMBIGUOUS',
+        fix: `Use different content bytes for '${slug}'; incoming supersession requires a distinct, uniquely identified live row for the original document.`,
+      },
+    );
+  }
+  for (const id of repointIncomingSupersessionEdges(db, rowId, prior.id)) {
+    await mirrorConduitDocMeta(projectRoot, { rowId: id });
+  }
+}
 
 /** Row shape projected from `docs_attachments` during the supersede transaction. */
 interface AttachmentSupersedeRow {
@@ -124,8 +290,12 @@ export async function supersedeDoc(
   projectRoot: string,
   params: SupersedeDocParams,
 ): Promise<SupersedeDocResult> {
-  const { oldSlug, newSlug, reason } = params;
+  const { reason } = params;
   const cwd = projectRoot;
+  // T14288: either slug may be an old alias; resolve each to its doc's live slug.
+  const { resolveDocRef } = await import('./slug-rename.js');
+  const oldSlug = (await resolveDocRef(cwd, params.oldSlug))?.slug ?? params.oldSlug;
+  const newSlug = (await resolveDocRef(cwd, params.newSlug))?.slug ?? params.newSlug;
 
   if (oldSlug === newSlug) {
     throw new CleoError(
@@ -189,6 +359,11 @@ export async function supersedeDoc(
         oldRow.id,
         newRow.id,
       );
+
+      // T14288: both docs' identity rows carry the supersession, in this transaction.
+      const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
+      await mirrorConduitDocMeta(cwd, { rowId: oldRow.id });
+      await mirrorConduitDocMeta(cwd, { rowId: newRow.id });
 
       db.exec('COMMIT');
     } catch (txErr) {

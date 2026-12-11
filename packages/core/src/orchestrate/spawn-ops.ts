@@ -65,24 +65,42 @@ import type {
   AgentSpawnCapability,
   CLEOSpawnAdapter,
   CLEOSpawnContext,
+  CreateWorktreeFailure,
+  LeadDeniedTool,
+  LeadMode,
   SpawnResult,
+  SpawnWorkerSession,
   WorktreeHook,
 } from '@cleocode/contracts';
-import { RESOURCE_DEFERRED_CODE } from '@cleocode/contracts/resource-governor.js';
+import {
+  ORCA_LEAD_LAUNCH_REFUSAL,
+  type OrcaLeadTerminal,
+  type OrcaLeadTerminalLauncher,
+  type OrcaRoutingAdapter,
+} from '@cleocode/contracts/orca-execution.js';
+import {
+  RESOURCE_DEFERRED_CODE,
+  RESOURCE_EXTERNAL_PRESSURE_CODE,
+} from '@cleocode/contracts/resource-governor.js';
+import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import {
   acquireWorktreeTaskLock,
   destroyWorktree,
+  disposeOwnedWorktree,
   isWorktreeLockedError,
   releaseWorktreeTaskLock,
   runWorktreeHooks,
 } from '@cleocode/worktree';
 import { findLeastLoadedAgent } from '../agents/capacity.js';
 import { substituteCantAgentBody } from '../agents/variable-substitution.js';
-import { type EngineResult, engineError } from '../engine-result.js';
+import { type EngineErrorPayload, type EngineResult, engineError } from '../engine-result.js';
+import { CleoError } from '../errors.js';
+import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { selectHarnessSpawnProvider } from '../harness/spawn-provider-selection.js';
 import type { HarnessSpawnCapability } from '../harness/types.js';
 import { hooks } from '../hooks/registry.js';
 import { getLogger } from '../logger.js';
+import type { HarnessHint } from '../orchestration/harness-hint.js';
 import type { SpawnPayload } from '../orchestration/spawn.js';
 import { composeSpawnPayload } from '../orchestration/spawn.js';
 import { resolveEffectiveTier } from '../orchestration/tier-selector.js';
@@ -99,9 +117,14 @@ import {
   governor,
   takeAgentSessionLease,
 } from '../resources/governor.js';
+import { externalPressureFix } from '../resources/pressure-gate.js';
 import { provisionIsolatedShell } from '../sdk/isolation.js';
 import { spawnWorktree } from '../sentient/worktree-dispatch.js';
-import { initializeDefaultAdapters, spawnRegistry } from '../spawn/adapter-registry.js';
+import {
+  getSpawnAdapterFix,
+  initializeDefaultAdapters,
+  spawnRegistry,
+} from '../spawn/adapter-registry.js';
 import {
   abandonSpawnSession,
   requireSpawnSession,
@@ -117,9 +140,39 @@ import {
   resolveSpawnLockHolder,
 } from '../spawn/worktree-lock-holder.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { resolveBoundSession } from '../store/session-store.js';
+import { getTaskPipelineStageSource } from '../tasks/pipeline-stage.js';
+import { resolveLeadMailbox } from './agentmbx.js';
+import { isLeadWorkerV1Enabled, resolveIsolation } from './isolation-policy.js';
 import { openAgentRegistryDbForComposer } from './plan.js';
+import {
+  abandonWorkerRecord,
+  findOrcaWorker,
+  newWorkerInstanceId,
+  recordWorker,
+  settleWorkerAtSpawn,
+  type WorkerRecord,
+} from './worker-records.js';
 
 export type { EngineResult };
+
+/** Refuse every spawn entry point while an external attempt retains custody. */
+function orcaCustodyRefusal(record: WorkerRecord): EngineResult {
+  // @sync-invariant none:local-only an external editor may still run even after its launch CLI disappeared
+  return engineError(
+    'E_ORCA_ATTEMPT_FENCED',
+    `Task ${record.taskId} has a retained Orca execution attempt.`,
+    {
+      details: {
+        recordId: record.recordId,
+        state: record.execution?.state,
+        dispatchId: record.execution?.dispatchId,
+        runtimeId: record.execution?.context.runtimeId,
+      },
+      fix: 'Inspect the stored runtime, Dispatch and issued request; recover that exact attempt before dispatching another editor.',
+    },
+  );
+}
 
 // ---------------------------------------------------------------------------
 // T9545 — Spawn pipeline timeout supervisor
@@ -185,21 +238,32 @@ export interface TimeoutCleanupResult {
   branchDeleted: boolean;
   /** Captured error message when cleanup failed or exceeded its own budget. */
   error?: string;
+  /**
+   * Set when cleanup was skipped because the worktree or its task lock is no
+   * longer the one this spawn created: a newer spawn owns it (T14483).
+   */
+  notOwned?: boolean;
   /** Milliseconds the cleanup pass took. */
   elapsedMs: number;
 }
 
 /**
- * Best-effort, bounded cleanup of a partially-provisioned worktree after the
- * spawn supervisor fires. Idempotent: re-running against an absent worktree
- * returns `worktreeRemoved: true` without erroring. Wrapped in its own
- * `setTimeout` so cleanup itself can never wedge the timeout envelope.
+ * The worktree and per-task lock one spawn created, which
+ * {@link runTimeoutCleanup} may remove (T14483).
  *
- * @param projectRoot - Absolute path to the project root.
- * @param taskId      - Task ID whose worktree is being cleaned up.
- * @returns Structured cleanup outcome (never throws).
- * @task T9545
+ * @task T14483
  */
+export interface OwnedSpawnWorktree {
+  /** Absolute path of the worktree this spawn freshly created. */
+  worktreePath: string;
+  /** Branch this spawn created the worktree on. */
+  branch: string;
+  /** Project hash scoping the per-task lock. */
+  projectHash: string;
+  /** Token of the per-task lock acquisition this spawn holds. */
+  lockToken: string;
+}
+
 /**
  * Map a {@link SpawnResult} status onto the `SubagentStop` payload vocabulary.
  *
@@ -235,32 +299,85 @@ export function toSubagentStopStatus(
 }
 
 /**
- * Decide whether a failed `spawnWorktree` may be answered with
- * {@link runTimeoutCleanup} (T12506). Only a worktree the failing call itself
- * created (`freshWorktreeCreated === true`, set by `createWorktree`) is ours
- * to destroy; every other failure — including every lock error — is a
- * refusal that leaves the existing worktree untouched.
+ * The cleanup `createWorktree` already ran for a worktree its failed call
+ * freshly created (T12506). It runs there, while the per-task lock is still
+ * held: once the lock is released a concurrent re-spawn may own the path, so
+ * a failed provision is never cleaned up from here (T14407). Every other
+ * failure, including every lock error, carries none and left the existing
+ * worktree untouched.
  *
  * @param err - The error thrown by `spawnWorktree` / `createWorktree`.
- * @returns True only when cleanup is safe.
- * @task T12506
+ * @returns The cleanup outcome, or `undefined` when no worktree was created.
+ * @task T14407
  */
-export function shouldCleanUpFailedProvision(err: unknown): boolean {
-  if (isWorktreeLockedError(err)) return false;
-  return (
-    err !== null &&
-    typeof err === 'object' &&
-    (err as { freshWorktreeCreated?: unknown }).freshWorktreeCreated === true
-  );
+function failedProvisionCleanup(err: unknown): Omit<TimeoutCleanupResult, 'elapsedMs'> | undefined {
+  const cleanup = (err as Partial<CreateWorktreeFailure> | null)?.cleanup;
+  if (!cleanup) return undefined;
+  return {
+    attempted: true,
+    worktreeRemoved: cleanup.worktreeRemoved,
+    branchDeleted: cleanup.branchDeleted,
+    ...(cleanup.error !== undefined ? { error: cleanup.error } : {}),
+  };
 }
 
+/**
+ * Best-effort, bounded cleanup of a partially-provisioned worktree after the
+ * spawn supervisor fires. Idempotent: re-running against an absent worktree
+ * returns `worktreeRemoved: true` without erroring. Wrapped in its own
+ * `setTimeout` so cleanup itself can never wedge the timeout envelope.
+ *
+ * With `owned`, removal goes through `disposeOwnedWorktree`: nothing is
+ * removed unless, under the task lock's mutex, the lock still carries the
+ * token this spawn acquired and the task's checkout is the exact path and
+ * branch this spawn created (T14483). After a supervisor timeout or a session
+ * abandonment a newer spawn of the same task may have reclaimed the lock and
+ * now owns that checkout. The branch is kept.
+ *
+ * @param projectRoot - Absolute path to the project root.
+ * @param taskId      - Task ID whose worktree is being cleaned up.
+ * @param owned       - The exact worktree path and lock token this spawn created.
+ * @returns Structured cleanup outcome (never throws).
+ * @task T9545
+ * @task T14483
+ */
 export async function runTimeoutCleanup(
   projectRoot: string,
   taskId: string,
+  owned?: OwnedSpawnWorktree,
 ): Promise<TimeoutCleanupResult> {
   const startedAt = Date.now();
   let timer: NodeJS.Timeout | undefined;
   try {
+    if (owned) {
+      // T14483: token, canonical path, branch and removal are all checked
+      // under the task lock's mutex, so a re-spawn never loses its worktree.
+      const disposed = disposeOwnedWorktree({
+        projectHash: owned.projectHash,
+        taskId,
+        worktreePath: owned.worktreePath,
+        branch: owned.branch,
+        lockToken: owned.lockToken,
+        projectRoot,
+        reason: 'spawn-timeout-cleanup',
+        force: true,
+      });
+      return disposed.outcome === 'removed'
+        ? {
+            attempted: true,
+            worktreeRemoved: true,
+            branchDeleted: false,
+            elapsedMs: Date.now() - startedAt,
+          }
+        : {
+            attempted: false,
+            worktreeRemoved: false,
+            branchDeleted: false,
+            notOwned: true,
+            error: `Cleanup skipped: ${disposed.reason}; nothing was removed`,
+            elapsedMs: Date.now() - startedAt,
+          };
+    }
     const result = await Promise.race<TimeoutCleanupResult>([
       destroyWorktree(projectRoot, {
         taskId,
@@ -550,9 +667,15 @@ export async function composeSpawnForTask(
   options: {
     tier?: 0 | 1 | 2;
     sessionId?: string | null;
+    workerSession?: SpawnWorkerSession;
+    coordinatorSessionId?: string | null;
     role?: AgentSpawnCapability;
     protocol?: string;
+    /** Portable prompt composition when execution may rotate harnesses. */
+    harnessHint?: HarnessHint;
     skipAtomicityCheck?: boolean;
+    /** Compose only the atomicity verdict's inputs (T14552); the prompt is not for dispatch. */
+    verdictOnly?: boolean;
     /** Pre-provisioned worktree path — emits Worktree Setup section (T1140). */
     worktreePath?: string;
     /** Branch name for the worktree (T1140). */
@@ -600,18 +723,27 @@ export async function composeSpawnForTask(
       ? options.tier
       : resolveEffectiveTier(task, inferredRole ?? 'worker', undefined);
 
+  // Verdict-only prechecks have no report destination and omit the explicit dispatch mailbox.
+  const leadMailbox = options.verdictOnly
+    ? undefined
+    : await resolveLeadMailbox(root, options.leadMailbox);
   const db = await openAgentRegistryDbForComposer();
   try {
     return await composeSpawnPayload(db, task, {
       tier: effectiveTier,
       projectRoot: root,
       sessionId: options.sessionId ?? null,
+      workerSession: options.workerSession,
+      coordinatorSessionId: options.coordinatorSessionId,
       role: inferredRole,
       protocol: options.protocol,
+      harnessHint: options.harnessHint,
+      pipelineStageSource: await getTaskPipelineStageSource(task, accessor),
       skipAtomicityCheck: options.skipAtomicityCheck ?? false,
+      ...(options.verdictOnly ? { verdictOnly: true } : {}),
       worktreePath: options.worktreePath,
       worktreeBranch: options.worktreeBranch,
-      ...(options.leadMailbox ? { leadMailbox: options.leadMailbox } : {}),
+      ...(leadMailbox ? { leadMailbox } : {}),
       spawnCloneExclude: options.spawnCloneExclude,
       // T10430 — pass the atomicity waiver into the composer. When set to
       // 'orchestrator-defer', checkAtomicity grants the spawn for a worker
@@ -670,6 +802,10 @@ export async function orchestrateSpawnSelectProvider(
  * @task T9548
  */
 export interface OrchestrateSpawnExecuteOpts {
+  /** Host execution port supplied by product dispatch; absence preserves native SDK behavior. */
+  orca?: OrcaRoutingAdapter;
+  /** Exact account constraints refuse on Orca; its public launch API cannot enforce them. */
+  accountId?: string;
   /**
    * When `true` (default), auto-invoke {@link completeWorktreeForTask} after
    * a successful worker spawn returns. Idempotent — re-running on an already
@@ -687,6 +823,77 @@ export interface OrchestrateSpawnExecuteOpts {
    * project root.
    */
   baseRef?: string;
+  /**
+   * T14359 — AgentMBX mailbox of the spawning lead: printed in the worker's
+   * prompt and stored on its worker record.
+   */
+  leadMailbox?: string;
+  /**
+   * T14363 — spawn the agent as a no-hands lead (`cleo orchestrate lead`).
+   * The spawn context carries {@link LeadSpawnOptions.deniedTools}, which the
+   * spawn bridge forwards only to a provider that enforces the strip (T14357).
+   * A lead runs in the project root (it cannot write, so it needs no worktree),
+   * gets no worker record, and is never auto-integrated.
+   */
+  lead?: LeadSpawnOptions;
+}
+
+/**
+ * The stable code, optional repair, details and numeric exit code of a thrown coded refusal such
+ * as `LeadToolsUnstrippedError`; `null` for any other throw.
+ *
+ * @param error - What the spawn threw.
+ * @returns The code, optional exit code, repair command and details, or `null`.
+ * @task T14363
+ */
+function codedError(
+  error: unknown,
+): Pick<EngineErrorPayload, 'code' | 'exitCode' | 'fix' | 'details'> | null {
+  if (!(error instanceof Error) || !('code' in error)) return null;
+  const { code } = error;
+  if (typeof code !== 'string' || !code.startsWith('E_')) return null;
+  const exitCode = 'exitCode' in error ? error.exitCode : undefined;
+  const fix = 'fix' in error ? error.fix : undefined;
+  const details = 'details' in error ? error.details : undefined;
+  return {
+    code,
+    ...(typeof exitCode === 'number' ? { exitCode } : {}),
+    ...(typeof fix === 'string' ? { fix } : {}),
+    ...(details !== undefined ? { details } : {}),
+  };
+}
+
+/**
+ * How {@link orchestrateSpawnExecute} spawns a lead (T14363).
+ *
+ * @task T14363
+ */
+export interface LeadSpawnOptions {
+  /** Tools removed from the lead; normally `LEAD_DENIED_TOOLS`. */
+  readonly deniedTools: readonly LeadDeniedTool[];
+  /**
+   * Provider session id the lead runs under (`options.leadSessionId` on the
+   * spawn context), used to verify its mailbox after the provider starts.
+   */
+  readonly sessionId?: string;
+  /** Interactive (the caller's terminal) or detached. @defaultValue 'interactive' */
+  readonly mode?: LeadMode;
+  /** Mode-specific instructions appended to the lead's prompt. */
+  readonly promptAppendix?: string;
+  /**
+   * Called once the lead is admitted, before its first model turn
+   * (a native interactive lead's spawn only returns when it exits). A throw refuses
+   * the spawn. `cleo orchestrate lead` records the intended mailbox here;
+   * the running provider registers or claims it through its own MCP tools.
+   */
+  readonly onAdmitted?: (lead: {
+    readonly cleoSessionId: string;
+    readonly agentId: string | null;
+    /** Verified Orca owner terminal, persisted before the startup gate opens. */
+    readonly terminal?: OrcaLeadTerminal;
+  }) => Promise<void>;
+  /** Called with the lead process's pid once the provider started it. */
+  readonly onStarted?: (pid: number) => void;
 }
 
 /**
@@ -697,6 +904,8 @@ export interface OrchestrateSpawnExecuteOpts {
  * (`git merge --no-ff` per ADR-062) back into the project default branch
  * and pruned. The behaviour is idempotent and can be disabled by passing
  * `autoComplete: false` in {@link OrchestrateSpawnExecuteOpts}.
+ * A supplied Orca port selects supervised execution only after local context
+ * verification; those launches retain custody and never integrate at spawn.
  *
  * @param taskId - Task to spawn.
  * @param adapterId - Optional adapter id to use. Auto-selects if not provided.
@@ -717,7 +926,8 @@ export async function orchestrateSpawnExecute(
   opts: OrchestrateSpawnExecuteOpts = {},
 ): Promise<EngineResult> {
   const cwd = getProjectRoot(projectRoot);
-  const autoComplete = opts.autoComplete ?? true;
+  // T14363: a lead does no work of its own, so there is nothing to integrate.
+  const autoComplete = opts.lead === undefined && (opts.autoComplete ?? true);
 
   // T12000 (Never-OOM): acquire an `agent-session` grant BEFORE any worktree or
   // process is provisioned, so a denial under memory pressure leaves NO partial
@@ -730,7 +940,7 @@ export async function orchestrateSpawnExecute(
   // ownership is the supervisor-mode backend's job, T11998).
   // Fail open (#1777 R8-1): a governor that can't write its state (sandboxed or
   // read-only CLEO home) spawns ungated instead of deferring forever.
-  // T14227: the project's resources.agentSession / resources.headroomMb settings.
+  // T14227, T14283: the project's resources.agentSession.maxSessions.
   const budgetConfig = await agentSessionBudgetConfig(cwd);
   const { admission: admit, ungoverned } = await admitFailOpen('agent-session', () =>
     governor.tryAcquire('agent-session', budgetConfig),
@@ -755,26 +965,58 @@ export async function orchestrateSpawnExecute(
   /** T12502 — the task claim + session this spawn took; undone unless dispatched. */
   let execClaim: SpawnSessionClaimed | undefined;
   let dispatched = false;
+  /** T14359 — worker record written before spawn (only with `orchestrate.leadWorker.v1`). */
+  let pendingWorker: WorkerRecord | null = null;
   try {
+    const custodyBudget = new AbortController();
+    const custodyTimer = setTimeout(() => custodyBudget.abort(), SPAWN_BUDGET_MS);
+    const external = await raceAgainstAbort(
+      findOrcaWorker(taskId, cwd),
+      custodyBudget.signal,
+      'validate-readiness',
+    ).finally(() => clearTimeout(custodyTimer));
+    if (external) return orcaCustodyRefusal(external);
+    const leadInOrca = opts.lead !== undefined && opts.orca?.hasContextHints() === true;
+    if (leadInOrca && (!opts.orca?.startLead || (adapterId && adapterId !== 'claude-code'))) {
+      // @sync-invariant none:input-shape only the guarded Claude Code terminal route can host an Orca lead
+      return engineError(ORCA_LEAD_LAUNCH_REFUSAL.code, ORCA_LEAD_LAUNCH_REFUSAL.message, {
+        exitCode: 63,
+        fix: 'Use --adapter claude-code for the guarded Orca terminal route; keep orchestrate.leadWorker.v1 enabled.',
+      });
+    }
+    // Lead terminals reuse the native provider's guard builder, never worker-start or account rotation.
+    const orca = opts.lead === undefined ? await opts.orca?.discover(cwd) : null;
+    if ((orca || leadInOrca) && opts.accountId !== undefined) {
+      // @sync-invariant none:input-shape unsupported account placement cannot silently become the host's active account
+      return engineError(
+        'E_ORCA_ACCOUNT_UNSUPPORTED',
+        'Exact per-worker account placement is unavailable.',
+        {
+          exitCode: 63,
+          fix: 'Omit the account constraint to use Orca’s active account for an agent in orchestrate.orca.agents.',
+        },
+      );
+    }
     // Get spawn registry
-    await initializeDefaultAdapters();
+    if (!orca) await initializeDefaultAdapters();
 
     // Find adapter
     let adapter: CLEOSpawnAdapter | undefined;
-    if (adapterId) {
-      adapter = spawnRegistry.get(adapterId);
-    } else {
+    if (!orca && (adapterId || leadInOrca)) {
+      adapter = spawnRegistry.get(adapterId ?? 'claude-code');
+    } else if (!orca) {
       // Auto-select first capable adapter
       const capable = await spawnRegistry.listSpawnCapable();
       adapter = capable[0];
     }
 
-    if (!adapter) {
+    if (!orca && !adapter) {
       return {
         success: false,
         error: {
           code: 'E_SPAWN_NO_ADAPTER',
           message: 'No spawn adapter available for this provider',
+          fix: await getSpawnAdapterFix(),
           exitCode: 60,
         },
       };
@@ -782,7 +1024,7 @@ export async function orchestrateSpawnExecute(
 
     // Verify provider supports subagents using providerSupportsById
     const { providerSupportsById } = await import('@cleocode/caamp');
-    if (!providerSupportsById(adapter.providerId, 'spawn.supportsSubagents')) {
+    if (adapter && !providerSupportsById(adapter.providerId, 'spawn.supportsSubagents')) {
       return {
         success: false,
         error: {
@@ -802,6 +1044,7 @@ export async function orchestrateSpawnExecute(
     // orchestrateSpawn for the full rationale. T12500 — no fallback: a failed
     // allocation refuses the spawn with the REAL store error instead of handing
     // over the orchestrator's (newest active) session.
+    const coordinatorSessionId = (await resolveBoundSession(cwd))?.session.id ?? null;
     const spawnSession = await requireSpawnSession(cwd, taskId);
     if (!spawnSession.ok) {
       return {
@@ -822,11 +1065,21 @@ export async function orchestrateSpawnExecute(
     execClaim = spawnSession;
     const activeSessionId = spawnSession.identity.sessionId;
     const spawnAgentId = spawnSession.identity.agentId;
+    const workerSession: SpawnWorkerSession = {
+      ...spawnSession.identity,
+      role: opts.lead ? 'lead' : 'worker',
+    };
 
-    const payload = await composeSpawnForTask(taskId, cwd, {
+    let payload = await composeSpawnForTask(taskId, cwd, {
       tier,
       sessionId: activeSessionId,
+      workerSession,
+      coordinatorSessionId,
       protocol: protocolType,
+      ...(orca ? { harnessHint: 'generic' as const } : {}),
+      ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
+      // T14363 — a lead is told it is one: the ct-lead excerpt and dispatch rules load.
+      ...(opts.lead !== undefined ? { role: 'lead' as const } : {}),
     });
 
     // Atomicity violations short-circuit the spawn so the adapter never sees
@@ -851,14 +1104,17 @@ export async function orchestrateSpawnExecute(
     // Build CLEO spawn context from core spawn payload
     const { getSpawnCapableProviders } = await import('@cleocode/caamp');
     const providers = getSpawnCapableProviders();
-    const provider = providers.find((p: { id: string }) => p.id === adapter.providerId);
+    const provider = adapter
+      ? providers.find((p: { id: string }) => p.id === adapter.providerId)
+      : undefined;
 
-    if (!provider) {
+    if (adapter && !provider) {
       return {
         success: false,
         error: {
           code: 'E_SPAWN_NO_PROVIDER',
           message: `Provider ${adapter.providerId} not found`,
+          fix: await getSpawnAdapterFix(),
           exitCode: 60,
         },
       };
@@ -886,20 +1142,22 @@ export async function orchestrateSpawnExecute(
     // body was substituted (T1238), it is prepended to the composer prompt
     // so subagents receive the fully-resolved template alongside the
     // standard spawn context.
-    const rawPrompt = templateSubstitution.resolvedBody
-      ? `${templateSubstitution.resolvedBody}\n\n${payload.prompt}`
-      : payload.prompt;
-
     // T1759 — Worktree provisioning + centralized isolation.
     //
     // Provision a worktree for the task so the agent runs in its own isolated
     // branch. On success, `provisionIsolatedShell` computes the authoritative
-    // cwd, env-var block, and preamble from the single source of truth. On
-    // failure (non-git repo, git not installed, etc.) we degrade gracefully and
-    // fall back to the project root so spawn continues without isolation.
+    // cwd, env-var block, and preamble from the single source of truth.
+    // T14358 — `resolveIsolation` decides what a failure means: with
+    // `orchestrate.leadWorker.v1` on (or a `--base` asked for) the spawn is
+    // refused; otherwise it falls back to the project root without isolation.
     let agentWorkingDirectory = cwd;
-    let agentEnvOverride: Record<string, string> | undefined;
-    try {
+    let agentEnvOverride: Record<string, string> = {
+      CLEO_SESSION_ID: activeSessionId,
+      CLEO_AGENT_ID: spawnAgentId,
+      CLEO_AGENT_ROLE: opts.lead ? 'lead' : 'worker',
+    };
+    const leadWorkerV1 = await isLeadWorkerV1Enabled(cwd);
+    const provisionWorktree = async () => {
       const worktreeResult = await spawnWorktree(cwd, {
         taskId,
         holder: resolveSpawnLockHolder({ sessionId: activeSessionId, agentId: spawnAgentId }),
@@ -919,6 +1177,17 @@ export async function orchestrateSpawnExecute(
         ...(activeSessionId ? { sessionId: activeSessionId } : {}),
         ...(spawnAgentId ? { agentId: spawnAgentId } : {}),
       });
+      return { worktreeResult, isolation };
+    };
+    // T14363: a lead cannot write, so it runs in the project root, unprovisioned.
+    const isolationResolution =
+      opts.lead !== undefined
+        ? ({ kind: 'lead' } as const)
+        : await resolveIsolation(provisionWorktree, {
+            failClosed: Boolean(orca) || leadWorkerV1 || opts.baseRef !== undefined,
+          });
+    if (isolationResolution.kind === 'isolated') {
+      const { worktreeResult, isolation } = isolationResolution.result;
       agentWorkingDirectory = isolation.cwd;
       agentEnvOverride = isolation.env;
       if (worktreeResult.lock) {
@@ -927,7 +1196,18 @@ export async function orchestrateSpawnExecute(
           token: worktreeResult.lock.record.token,
         };
       }
-    } catch (wtErr) {
+      payload = await composeSpawnForTask(taskId, cwd, {
+        tier,
+        workerSession,
+        coordinatorSessionId,
+        protocol: protocolType,
+        ...(orca ? { harnessHint: 'generic' as const } : {}),
+        worktreePath: worktreeResult.path,
+        worktreeBranch: worktreeResult.branch,
+        ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
+      });
+    } else if (isolationResolution.kind === 'refused') {
+      const wtErr = isolationResolution.error;
       // T12506: a live holder owns this task's worktree. Degrading to the
       // project root would run a SECOND agent on the same task — refuse.
       if (isWorktreeLockedError(wtErr)) {
@@ -941,38 +1221,199 @@ export async function orchestrateSpawnExecute(
           },
         };
       }
+      const refusalCode = (wtErr as { code?: unknown } | null)?.code;
+      const code =
+        typeof refusalCode === 'string' && refusalCode.startsWith('E_')
+          ? refusalCode
+          : 'E_WORKTREE_PROVISION_FAILED';
+      const message = wtErr instanceof Error ? wtErr.message : String(wtErr);
+      // T14396: like orchestrateSpawn, report the removal of a worktree THIS
+      // call freshly created; any other failure left the worktree alone.
+      const cleanup = failedProvisionCleanup(wtErr);
+      const cleanupDetails = cleanup ? { cleanup } : {};
       // T14046: a bad --base ref or a worktree on another base. Running the
       // agent in the project root would ignore the base it was asked for.
       if (opts.baseRef !== undefined) {
-        const refusalCode = (wtErr as { code?: unknown } | null)?.code;
         // @sync-invariant none:input-shape an unusable --base refuses; the finally hands the claim back
-        return engineError(
-          typeof refusalCode === 'string' && refusalCode.startsWith('E_')
-            ? refusalCode
-            : 'E_WORKTREE_PROVISION_FAILED',
-          wtErr instanceof Error ? wtErr.message : String(wtErr),
-          {
-            details: { taskId, baseRef: opts.baseRef },
-            fix: `Check that '${opts.baseRef}' resolves to a commit and that no worktree or branch for ${taskId} exists on another base.`,
-          },
-        );
+        return engineError(code, message, {
+          details: { taskId, baseRef: opts.baseRef, ...cleanupDetails },
+          fix: `Check that '${opts.baseRef}' resolves to a commit and that no worktree or branch for ${taskId} exists on another base.`,
+        });
       }
+      if (orca) {
+        // @sync-invariant none:local-only a verified Orca context requires canonical isolation even with leadWorker.v1 off
+        return engineError(code, message, {
+          exitCode: 63,
+          details: { taskId, isolation: 'refused', ...cleanupDetails },
+          fix: `Repair canonical worktree provisioning for ${taskId}; the Orca backend requires its exact task checkout and lock.`,
+        });
+      }
+      // T14358: orchestrate.leadWorker.v1 is on — no agent runs in the project root.
+      // @sync-invariant none:local-only fail-closed isolation refuses; the finally hands the claim back
+      return engineError(code, message, {
+        details: {
+          taskId,
+          isolation: 'refused',
+          flag: 'orchestrate.leadWorker.v1',
+          ...cleanupDetails,
+        },
+        fix: `Fix worktree provisioning for ${taskId} (\`git worktree list\`, \`git branch --list task/${taskId}\`) and retry; orchestrate.leadWorker.v1 refuses to run a worker without isolation.`,
+      });
+    } else if (isolationResolution.kind === 'project-root') {
       // Worktree provisioning failure — spawn continues without isolation.
-      // This matches the graceful-degradation policy of orchestrateSpawn.
       getLogger('engine:orchestrate').warn(
         { taskId },
         'T1759 worktree provisioning failed in orchestrateSpawnExecute — spawning without isolation',
       );
     }
 
+    if (!payload.atomicity.allowed) return atomicityRefusal(taskId, payload);
+    const composedPrompt = templateSubstitution.resolvedBody
+      ? `${templateSubstitution.resolvedBody}\n\n${payload.prompt}`
+      : payload.prompt;
+    // A lead's mode-specific instructions follow the final bound prompt.
+    const rawPrompt = opts.lead?.promptAppendix
+      ? `${composedPrompt}\n\n${opts.lead.promptAppendix}`
+      : composedPrompt;
+    if (orca && opts.orca) {
+      const identity = readDeclaredProjectIdentity(cwd);
+      if (!identity || !execLock || isolationResolution.kind !== 'isolated') {
+        // @sync-invariant none:local-only Orca never creates another checkout or launches without canonical custody
+        return engineError(
+          'E_ORCA_WORKSPACE',
+          'The canonical CLEO project, worktree or lock is unproven.',
+          {
+            exitCode: 63,
+            fix: 'Repair the declared CLEO project identity and canonical task worktree before retrying this dispatch.',
+          },
+        );
+      }
+      try {
+        const { launchRoutedOrcaWorker } = await import('./orca-routing.js');
+        const record = await launchRoutedOrcaWorker(
+          {
+            projectId: identity.projectId,
+            projectRoot: cwd,
+            taskId,
+            workerSessionId: activeSessionId,
+            agentId: spawnAgentId,
+            role: 'worker',
+            protocol: protocolType ?? payload.meta.protocol,
+            worktreePath: agentWorkingDirectory,
+            worktreeBranch: isolationResolution.result.worktreeResult.branch,
+            projectHash: execLock.projectHash,
+            lockToken: execLock.token,
+            prompt: rawPrompt,
+            leadMailbox: (await resolveLeadMailbox(cwd, opts.leadMailbox)) ?? null,
+          },
+          orca,
+          opts.orca,
+          adapterId,
+        );
+        const execution = record.execution;
+        // @sync-invariant none:local-only admission requires the persisted external binding
+        if (!execution) throw new Error('The Orca worker has no durable execution binding.');
+        if (!['ready', 'turn_unobserved'].includes(execution.state)) {
+          // @sync-invariant none:local-only uncertain launch receipts retain their exact worker record and task claim
+          return engineError('E_ORCA_ATTEMPT_FENCED', `Orca launch remains ${execution.state}.`, {
+            exitCode: 63,
+            details: {
+              recordId: record.recordId,
+              state: execution.state,
+              dispatchId: execution.dispatchId,
+            },
+            fix: `Inspect cleo orchestrate worker show ${record.recordId}; recover its original issued request before dispatching another editor.`,
+          });
+        }
+        return {
+          success: true,
+          data: {
+            backend: 'orca',
+            instanceId: record.instanceId,
+            recordId: record.recordId,
+            status: execution.state === 'ready' ? 'running' : 'pending',
+            providerId: record.provider,
+            taskId,
+            agentId: spawnAgentId,
+            persona: payload.agentId,
+            role: payload.role,
+            tier: tier ?? null,
+            atomicity: payload.atomicity,
+            execution: {
+              runtimeId: execution.context.runtimeId,
+              runId: execution.runId,
+              orcaTaskId: execution.orcaTaskId,
+              dispatchId: execution.dispatchId,
+              workspaceId: execution.workspaceId,
+              state: execution.state,
+            },
+            meta: {
+              ...payload.meta,
+              autoComplete: { ran: false, reason: 'Orca launch is not worker completion' },
+            },
+          },
+        };
+      } catch (error) {
+        const retained = await findOrcaWorker(taskId, cwd);
+        if (retained) {
+          // @sync-invariant none:local-only every post-launch refusal must retain exact recovery addressing
+          return engineError(
+            'E_ORCA_ATTEMPT_FENCED',
+            error instanceof Error ? error.message : String(error),
+            {
+              exitCode: 63,
+              details: {
+                recordId: retained.recordId,
+                state: retained.execution?.state,
+                dispatchId: retained.execution?.dispatchId,
+              },
+              fix: `Inspect cleo orchestrate worker show ${retained.recordId}; preserve its claim and worktree while reconciling the original Run.`,
+            },
+          );
+        }
+        if (error instanceof CleoError) {
+          // @sync-invariant none:local-only routing refusals preserve the repair instruction and release only proven unsent custody
+          return engineError(error.toLAFSError().code, error.message, {
+            exitCode: error.code,
+            fix: error.fix,
+            details: error.details,
+          });
+        }
+        throw error;
+      } finally {
+        // A failure after persistence cannot release custody, even if receipt storage threw.
+        dispatched = true;
+        keepExecLock = true;
+        const retained = await findOrcaWorker(taskId, cwd);
+        dispatched = retained !== null;
+        keepExecLock = dispatched;
+      }
+    }
+    // @sync-invariant none:local-only native execution requires its previously selected provider and adapter
+    if (!adapter || !provider) throw new Error('The native spawn adapter is unavailable.');
+    const startOrcaLead = leadInOrca ? opts.orca?.startLead?.bind(opts.orca) : undefined;
+    const leadTerminalLauncher: OrcaLeadTerminalLauncher | undefined = startOrcaLead
+      ? (launch, onStarted) =>
+          startOrcaLead(launch, async (pid, terminal) => {
+            await opts.lead?.onAdmitted?.({
+              cleoSessionId: activeSessionId,
+              agentId: spawnAgentId ?? null,
+              ...(terminal ? { terminal } : {}),
+            });
+            await onStarted(pid);
+          })
+      : undefined;
     const cleoSpawnContext: CLEOSpawnContext = {
       taskId: payload.taskId,
       protocol: protocolType || payload.meta.protocol,
+      protocolResolution: payload.meta.protocolResolution,
+      workerSession,
+      coordinatorSessionId,
       prompt: rawPrompt,
       provider: provider.id,
       options: {
         prompt: rawPrompt,
-        ...(agentEnvOverride !== undefined ? { env: agentEnvOverride } : {}),
+        env: agentEnvOverride,
       },
       workingDirectory: agentWorkingDirectory,
       tokenResolution: {
@@ -980,7 +1421,24 @@ export async function orchestrateSpawnExecute(
         unresolved: [],
         totalTokens: 0,
       },
+      // T14363 — a lead spawn loses its denied tools; the bridge refuses a
+      // provider that cannot strip them (T14357).
+      ...(opts.lead !== undefined ? { leadDeniedTools: opts.lead.deniedTools } : {}),
+      ...(opts.lead?.onStarted ? { onLeadStarted: opts.lead.onStarted } : {}),
+      ...(leadTerminalLauncher ? { leadTerminalLauncher } : {}),
     };
+    if (opts.lead?.sessionId !== undefined) {
+      cleoSpawnContext.options = {
+        ...cleoSpawnContext.options,
+        leadSessionId: opts.lead.sessionId,
+      };
+    }
+    if (opts.lead !== undefined) {
+      cleoSpawnContext.options = {
+        ...cleoSpawnContext.options,
+        leadMode: opts.lead.mode ?? 'interactive',
+      };
+    }
 
     // Wave 6-C/D: Capacity-aware routing — find the least-loaded agent and
     // attach it as a preferred routing hint on the spawn options.
@@ -1016,6 +1474,42 @@ export async function orchestrateSpawnExecute(
       /* Hook registry unavailable — non-fatal */
     }
 
+    // T14359 — with `orchestrate.leadWorker.v1`, record the worker BEFORE
+    // spawning, under a pre-assigned instance id the adapter may adopt for
+    // its exit hook, so a worker that dies at once still finds its record.
+    const hookAgentId = cleoSpawnContext.options?.preferredAgent ?? `worker-${taskId}`;
+    if (opts.lead === undefined && leadWorkerV1) {
+      const workerInstanceId = newWorkerInstanceId(adapter.providerId);
+      try {
+        pendingWorker = await recordWorker(
+          {
+            taskId,
+            instanceId: workerInstanceId,
+            agentId: hookAgentId,
+            provider: adapter.providerId,
+            pid: null,
+            pgid: null,
+            worktree: agentWorkingDirectory,
+            leadMailbox: (await resolveLeadMailbox(cwd, opts.leadMailbox)) ?? null,
+            sessionId: activeSessionId,
+          },
+          cwd,
+        );
+        cleoSpawnContext.options = { ...cleoSpawnContext.options, workerInstanceId };
+      } catch (err) {
+        getLogger('engine:orchestrate').warn(
+          { taskId, err: err instanceof Error ? err.message : String(err) },
+          'T14359 worker record not stored — SubagentStop fires at spawn',
+        );
+      }
+    }
+
+    // T14363 — the lead is admitted (resource grant, task claim, prompt): let
+    // the caller record its mailbox before it starts. Orca defers this until its gate is ready.
+    if (opts.lead?.onAdmitted && !leadInOrca) {
+      await opts.lead.onAdmitted({ cleoSessionId: activeSessionId, agentId: spawnAgentId ?? null });
+    }
+
     // Execute spawn
     const result = await adapter.spawn(cleoSpawnContext);
     // T12502 — an adapter may REPORT a failure (status `failed`) instead of
@@ -1035,28 +1529,49 @@ export async function orchestrateSpawnExecute(
       /* Worktree hooks are best-effort — never block spawn */
     }
 
-    // Dispatch SubagentStop hook AFTER spawn returns — records completion
-    // status in brain and conduit (T555).
-    try {
-      await hooks
-        .dispatch('SubagentStop', cwd, {
-          timestamp: new Date().toISOString(),
-          taskId,
-          agentId: cleoSpawnContext.options?.preferredAgent ?? `worker-${taskId}`,
-          // T12071: `SpawnResult.status` and `SubagentStopPayload.status` are
-          // DIFFERENT vocabularies — 'completed' vs 'complete', and spawn also
-          // emits 'pending'/'running'/'cancelled', none of which the payload
-          // union admits. Every value this site ever sent was therefore outside
-          // the declared type; nothing caught it because `dispatch` did not
-          // relate the event to its payload.
-          status: toSubagentStopStatus(result.status),
-          metadata: { instanceId: result.instanceId },
-        })
-        .catch(() => {
-          /* Hooks are best-effort — never block spawn */
-        });
-    } catch {
-      /* Hook registry unavailable — non-fatal */
+    // T14359 — a tracked worker (record + observable exit) gets its
+    // SubagentStop when it exits. Every other spawn emits it here, as before.
+    let workerTracked = false;
+    if (pendingWorker) {
+      const record = pendingWorker;
+      pendingWorker = null;
+      try {
+        workerTracked = await settleWorkerAtSpawn(
+          record,
+          {
+            instanceId: result.instanceId,
+            running: keepExecLock,
+            ...(result.ownership ? { ownership: result.ownership } : {}),
+            stopStatus: toSubagentStopStatus(result.status),
+          },
+          cwd,
+        );
+      } catch (err) {
+        getLogger('engine:orchestrate').warn(
+          { taskId, err: err instanceof Error ? err.message : String(err) },
+          'T14359 worker record not settled after spawn',
+        );
+      }
+    } else {
+      try {
+        await hooks
+          .dispatch('SubagentStop', cwd, {
+            timestamp: new Date().toISOString(),
+            taskId,
+            agentId: hookAgentId,
+            // T12071: `SpawnResult.status` and `SubagentStopPayload.status` are
+            // DIFFERENT vocabularies — 'completed' vs 'complete', and spawn also
+            // emits 'pending'/'running'/'cancelled', none of which the payload
+            // union admits.
+            status: toSubagentStopStatus(result.status),
+            metadata: { instanceId: result.instanceId },
+          })
+          .catch(() => {
+            /* Hooks are best-effort — never block spawn */
+          });
+      } catch {
+        /* Hook registry unavailable — non-fatal */
+      }
     }
 
     // ---- T9548 — Auto-invoke worktree-complete post-success. --------------
@@ -1087,7 +1602,14 @@ export async function orchestrateSpawnExecute(
       './worktree-complete.js'
     );
     const envDisabled = integrationDisabledReason(false);
-    if (autoComplete && result.exitCode === 0 && envDisabled !== undefined) {
+    if (autoComplete && workerTracked) {
+      // T14359 — a tracked worker is still running (the adapter's exitCode
+      // is only a placeholder), so there is nothing to integrate yet.
+      autoCompleteOutcome = {
+        ran: false,
+        reason: 'worker still running — not integrated at spawn',
+      };
+    } else if (autoComplete && result.exitCode === 0 && envDisabled !== undefined) {
       recordAutoCompleteEnvSkip(taskId, cwd);
       autoCompleteOutcome = { ran: false, reason: envDisabled };
     } else if (autoComplete && result.exitCode === 0) {
@@ -1155,15 +1677,32 @@ export async function orchestrateSpawnExecute(
         persona: payload.agentId,
         role: payload.role,
         harnessHint: payload.harnessHint,
+        // T14423 — the MCP servers a lead spawn loaded.
+        ...(result.leadMcp ? { leadMcp: result.leadMcp } : {}),
+        // T14363 — a detached lead's temp dir, for its lead record.
+        ...(result.leadTempDir ? { leadTempDir: result.leadTempDir } : {}),
+        ...(result.leadTerminal ? { leadTerminal: result.leadTerminal } : {}),
       },
     };
   } catch (error) {
+    // T14359 — the spawn threw, so the pre-spawn record's worker never ran.
+    if (pendingWorker) await abandonWorkerRecord(pendingWorker, cwd).catch(() => undefined);
+    // T14490 — a thrown CleoError keeps its own code name, exit code and fix.
+    // The custody read opens the store before adapter preflight, so a store
+    // refusal (E_STORE_RESTORING, E_WORKTREE_BUILD_SCHEMA) reaches this catch:
+    // it must not collapse to E_SPAWN_FAILED with its fix dropped.
+    if (error instanceof CleoError) return cleoErrorToEngineResult(error);
+    // T14363 — keep a coded refusal's own code (e.g. E_LEAD_TOOLS_UNSTRIPPED).
+    const coded = codedError(error);
+    // @sync-invariant none:local-only the spawn threw before an agent ran; the finally hands the claim back
     return {
       success: false,
       error: {
-        code: 'E_SPAWN_FAILED',
+        code: coded?.code ?? 'E_SPAWN_FAILED',
         message: error instanceof Error ? error.message : 'Unknown spawn error',
-        exitCode: 60,
+        exitCode: coded?.exitCode ?? 60,
+        ...(coded?.fix ? { fix: coded.fix } : {}),
+        ...(coded?.details !== undefined ? { details: coded.details } : {}),
       },
     };
   } finally {
@@ -1331,10 +1870,30 @@ export async function orchestrateSpawn(
     // skip otherwise so we don't churn against absent state. destroyWorktree
     // is idempotent (returns worktreeRemoved=true when the path is already
     // gone) so repeated invocations are safe.
+    // T14483: `spawnLock` may no longer be ours. A session abandonment or a
+    // lock reclaim may have handed the task to a newer spawn while this one
+    // was stuck, so only the exact worktree, branch and lock token this spawn
+    // created are removed, checked under the lock (disposeOwnedWorktree).
     let cleanup: TimeoutCleanupResult | undefined;
     if (partialState.worktreePath && partialState.rootResolved) {
       try {
-        cleanup = await runTimeoutCleanup(partialState.rootResolved, taskId);
+        cleanup =
+          spawnLock && partialState.worktreeBranch
+            ? await runTimeoutCleanup(partialState.rootResolved, taskId, {
+                worktreePath: partialState.worktreePath,
+                branch: partialState.worktreeBranch,
+                projectHash: spawnLock.projectHash,
+                lockToken: spawnLock.token,
+              })
+            : {
+                attempted: false,
+                worktreeRemoved: false,
+                branchDeleted: false,
+                notOwned: true,
+                error:
+                  'Cleanup skipped: this spawn holds no task lock token or branch; nothing was removed',
+                elapsedMs: 0,
+              };
         spawnLogger.info({ taskId, cleanup }, 'T9545 auto-cleanup completed after spawn timeout');
       } catch (cleanupErr) {
         // runTimeoutCleanup never throws, but guard anyway so the envelope
@@ -1361,8 +1920,9 @@ export async function orchestrateSpawn(
           partial,
           ...(cleanup ? { cleanup } : {}),
         },
-        fix:
-          cleanup && !cleanup.worktreeRemoved
+        fix: cleanup?.notOwned
+          ? `Nothing was removed: the worktree for ${taskId} may belong to a newer spawn. Check \`cleo worktree list\` before retrying.`
+          : cleanup && !cleanup.worktreeRemoved
             ? 'Auto-cleanup did not remove the worktree — run `cleo worktree prune --taskId <id>` to force-remove the orphan, then retry the spawn.'
             : 'Auto-cleanup removed the partial worktree — safe to retry the spawn directly.',
       },
@@ -1371,6 +1931,12 @@ export async function orchestrateSpawn(
 
   try {
     const root = getProjectRoot(projectRoot);
+    const external = await raceAgainstAbort(
+      findOrcaWorker(taskId, root),
+      budgetCtrl.signal,
+      'validate-readiness',
+    );
+    if (external) return orcaCustodyRefusal(external);
     partialState.rootResolved = root;
     spawnLogger.info(
       { taskId, tier, noWorktree, budgetMs: SPAWN_BUDGET_MS },
@@ -1409,10 +1975,13 @@ export async function orchestrateSpawn(
     // a refused spawn leaves nothing behind. The verdict needs the composer's
     // role resolution, so this composes once without session or worktree
     // (no memory retrieval); the real prompt is composed after provisioning.
+    // T14552: verdict only, so no dashboard, attention digest or attachments:
+    // a spawn under --orchestrator-defer never spends its budget here.
     const precheck = await raceAgainstAbort(
       composeSpawnForTask(taskId, root, {
         tier,
         protocol: protocolType,
+        verdictOnly: true,
         ...(atomicityScope ? { atomicityScope } : {}),
       }),
       budgetCtrl.signal,
@@ -1479,6 +2048,14 @@ export async function orchestrateSpawn(
       taskClaimLeaseMs(),
       await agentSessionBudgetConfig(root),
     );
+    if ('deferral' in leased && leased.externalPressure !== undefined) {
+      // @sync-invariant none:local-only critical memory held outside CLEO; nothing is written
+      return engineError(RESOURCE_EXTERNAL_PRESSURE_CODE, leased.deferral.reason, {
+        exitCode: 75,
+        details: { ...leased.externalPressure, class: 'agent-session', taskId },
+        fix: externalPressureFix(leased.externalPressure),
+      });
+    }
     if ('deferral' in leased) {
       // @sync-invariant none:local-only the machine-wide agent-session budget is full; nothing is written
       return engineError(RESOURCE_DEFERRED_CODE, leased.deferral.reason, {
@@ -1494,6 +2071,7 @@ export async function orchestrateSpawn(
     spawnLease = leased.lease;
     spawnLeaseReused = leased.reused;
 
+    const coordinatorSessionId = (await resolveBoundSession(root))?.session.id ?? null;
     const spawnSession = await requireSpawnSession(root, taskId);
     if (!spawnSession.ok) {
       spawnLogger.error({ taskId, cause: spawnSession.cause }, 'spawn session allocation failed');
@@ -1513,8 +2091,8 @@ export async function orchestrateSpawn(
     // Worktrees are created by default for every spawn. The `--no-worktree`
     // flag opts out and logs an audit entry so the choice is traceable.
     //
-    // When provisioning fails (non-git repo, git not installed, etc.) we
-    // degrade gracefully — spawn continues without isolation, same as T1118.
+    // T1878 / T14358 — a failed provision refuses the spawn: this path calls
+    // `resolveIsolation` fail-closed, so no agent runs in the project root.
     //
     // T10078 — `--resume` skips provisioning entirely and attaches to an
     // existing locked worktree at the canonical XDG path.
@@ -1641,27 +2219,34 @@ export async function orchestrateSpawn(
       // T9545: the spawnWorktree call is the historical hang site — wrap it
       // in the budget supervisor so a wedged git child cannot block forever.
       spawnLogger.info({ taskId, step: 'provision-worktree' }, 'provisioning worktree');
-      try {
-        // T9226 — spawn-clone-exclude: exclude heavyweight artefacts to keep
-        // the worktree lean (T9337 removed per-task verifier exclusions).
-        const { SPAWN_CLONE_EXCLUDE_PATTERNS } = await import('../orchestration/spawn-prompt.js');
-        sdkWorktreeResult = await raceAgainstAbort(
-          spawnWorktree(root, {
-            taskId,
-            spawnCloneExclude: SPAWN_CLONE_EXCLUDE_PATTERNS,
-            ...(spawnScope ? { spawnScope } : {}),
-            // T12506 — recorded in the per-task worktree lock.
-            holder: resolveSpawnLockHolder({ sessionId: activeSessionId, agentId: spawnAgentId }),
-            // T13425 — an ended holder session releases the lock.
-            sessionProbe: await resolveLockSessionProbe(root, taskId),
-            ...(noInstall ? { skipInstall: true } : {}),
-            // T14027 — only the base commit differs from a normal spawn.
-            ...(worktreeBase !== undefined ? { baseRef: worktreeBase } : {}),
-          }),
-          budgetCtrl.signal,
-          'provision-worktree',
-        );
-        auditWorktreeLockReclaim(root, taskId, sdkWorktreeResult.path, sdkWorktreeResult.lock);
+      // T9226 — spawn-clone-exclude: exclude heavyweight artefacts to keep
+      // the worktree lean (T9337 removed per-task verifier exclusions).
+      const { SPAWN_CLONE_EXCLUDE_PATTERNS } = await import('../orchestration/spawn-prompt.js');
+      const isolationResolution = await resolveIsolation(
+        async () => {
+          const provisioned = await raceAgainstAbort(
+            spawnWorktree(root, {
+              taskId,
+              spawnCloneExclude: SPAWN_CLONE_EXCLUDE_PATTERNS,
+              ...(spawnScope ? { spawnScope } : {}),
+              // T12506 — recorded in the per-task worktree lock.
+              holder: resolveSpawnLockHolder({ sessionId: activeSessionId, agentId: spawnAgentId }),
+              // T13425 — an ended holder session releases the lock.
+              sessionProbe: await resolveLockSessionProbe(root, taskId),
+              ...(noInstall ? { skipInstall: true } : {}),
+              // T14027 — only the base commit differs from a normal spawn.
+              ...(worktreeBase !== undefined ? { baseRef: worktreeBase } : {}),
+            }),
+            budgetCtrl.signal,
+            'provision-worktree',
+          );
+          auditWorktreeLockReclaim(root, taskId, provisioned.path, provisioned.lock);
+          return provisioned;
+        },
+        { failClosed: true },
+      );
+      if (isolationResolution.kind === 'isolated') {
+        sdkWorktreeResult = isolationResolution.result;
         worktreePath = sdkWorktreeResult.path;
         worktreeBranch = sdkWorktreeResult.branch;
         // T9545 — record for the timeout supervisor so auto-cleanup can target
@@ -1685,20 +2270,21 @@ export async function orchestrateSpawn(
         appliedWorktreeExcludePatterns = extResult.appliedExcludePatterns ?? [
           ...SPAWN_CLONE_EXCLUDE_PATTERNS,
         ];
-      } catch (wtErr) {
+      } else {
+        const wtErr = isolationResolution.error;
         const message = wtErr instanceof Error ? wtErr.message : String(wtErr);
         getLogger('engine:orchestrate').error(
           { taskId, err: wtErr },
           `T1878 worktree provisioning failed for ${taskId}: ${message}`,
         );
 
-        // T12506 — cleanup runs ONLY for a worktree THIS invocation freshly
-        // created (createWorktree flags it). Every other failure — a lock
-        // refusal, a lock I/O error, a dirty branch, an invalid path, a
-        // failure while re-attaching — left a pre-existing, possibly live
-        // worktree behind, and destroyWorktree(force, deleteBranch) would
-        // delete its holder's work.
-        if (!shouldCleanUpFailedProvision(wtErr)) {
+        // T12506 — only a worktree THIS invocation freshly created is removed,
+        // by createWorktree itself under the task lock (T14407). Every other
+        // failure — a lock refusal, a lock I/O error, a dirty branch, an
+        // invalid path, a failure while re-attaching — left a pre-existing,
+        // possibly live worktree behind that holds its holder's work.
+        const cleanup = failedProvisionCleanup(wtErr);
+        if (cleanup === undefined) {
           const refusalCode = (wtErr as { code?: unknown } | null)?.code;
           const code =
             typeof refusalCode === 'string' && refusalCode.startsWith('E_')
@@ -1719,21 +2305,10 @@ export async function orchestrateSpawn(
           });
         }
 
-        // T10078 — best-effort cleanup of any partially-provisioned worktree.
-        // If createWorktree partially succeeded (e.g. git worktree add ran but
-        // a later step failed), an orphan worktree + task branch would remain.
-        // destroyWorktree is idempotent — it safely no-ops when nothing exists.
-        let cleanupNote: string | undefined;
-        try {
-          const cleanupResult = await runTimeoutCleanup(root, taskId);
-          cleanupNote = cleanupResult.worktreeRemoved
-            ? 'Orphan worktree cleaned up'
-            : cleanupResult.error
-              ? `Cleanup attempted but may be incomplete: ${cleanupResult.error}`
-              : 'No orphan worktree found';
-        } catch {
-          cleanupNote = 'Cleanup attempt failed';
-        }
+        // T10078 — an orphan worktree + task branch would otherwise remain.
+        const cleanupNote = cleanup.worktreeRemoved
+          ? 'Orphan worktree cleaned up'
+          : `Cleanup attempted but may be incomplete: ${cleanup.error ?? 'worktree kept'}`;
 
         return engineError('E_WORKTREE_PROVISION_FAILED', message, {
           details: { taskId, cause: message, cleanup: cleanupNote },
@@ -1758,6 +2333,8 @@ export async function orchestrateSpawn(
       composeSpawnForTask(taskId, root, {
         tier,
         sessionId: activeSessionId,
+        workerSession: spawnSession.identity,
+        coordinatorSessionId,
         protocol: protocolType,
         worktreePath,
         worktreeBranch,
@@ -1841,6 +2418,8 @@ export async function orchestrateSpawn(
         harnessHint: payload.harnessHint,
         atomicity: payload.atomicity,
         meta: payload.meta,
+        workerSession: spawnSession.identity,
+        coordinatorSessionId,
         // T1118 L1+L2 / T1140 — worktree binding for harness adapters.
         worktree: worktreeAdapterResult?.worktree ?? null,
         worktreeEnv: worktreeAdapterResult?.envVars ?? null,
@@ -1853,12 +2432,20 @@ export async function orchestrateSpawn(
           protocolType: protocolType || payload.meta.protocol,
           tier: payload.tier,
           prompt: finalPrompt,
+          workerSession: spawnSession.identity,
+          coordinatorSessionId,
+          protocolResolution: payload.meta.protocolResolution,
         },
         protocolType: protocolType || payload.meta.protocol,
         sessionId: activeSessionId,
       },
     };
   } catch (err: unknown) {
+    // T14490 — a thrown CleoError keeps its own code name, exit code and fix.
+    // The custody read opens the store before any pipeline step, so a store
+    // refusal (E_STORE_RESTORING, E_WORKTREE_BUILD_SCHEMA) reaches this catch:
+    // it must not surface as a bare numeric code with its fix dropped.
+    if (err instanceof CleoError) return cleoErrorToEngineResult(err);
     const code = (err as { code?: string }).code ?? 'E_GENERAL';
     // T9545 — when our budget supervisor aborts a step, the helper throws
     // an Error with `code === 'E_TIMEOUT'`. Surface a structured envelope
@@ -1872,7 +2459,7 @@ export async function orchestrateSpawn(
       const step = (stepMatch?.[1] ?? 'budget-exceeded') as SpawnPipelineStep;
       return await buildTimeoutEnvelope(step);
     }
-    return engineError(code, (err as Error).message);
+    return engineError(code, (err as Error).message, { fix: codedError(err)?.fix });
   } finally {
     // T9545 — always release the budget timer so the Node event loop can exit.
     clearTimeout(budgetTimer);

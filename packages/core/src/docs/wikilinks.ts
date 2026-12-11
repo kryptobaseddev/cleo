@@ -30,7 +30,6 @@ import { and, count, eq, getTableColumns, ne, or } from 'drizzle-orm';
 import { getProjectRoot } from '../paths.js';
 import { type DocsWikilinkRelation, docsWikilinks } from '../store/schema/attachments.js';
 import { getDb } from '../store/sqlite.js';
-import { attachments } from '../store/tasks-schema.js';
 
 /**
  * A single slug-addressed wikilink edge.
@@ -80,6 +79,29 @@ interface DerivationRow {
 }
 
 /**
+ * Read derived edges through the same document identities used by lineage.
+ *
+ * @param projectRoot - Absolute project root.
+ * @returns Supersession, task and topic edges, without writing the derived table.
+ * @internal
+ */
+export async function readDerivedDocWikilinks(projectRoot: string): Promise<WikilinkEdge[]> {
+  const { listDocRefs, supersessionSlugs } = await import('./slug-rename.js');
+  const slugged: DerivationRow[] = [];
+  for (const ref of await listDocRefs(projectRoot)) {
+    const links = await supersessionSlugs(projectRoot, ref);
+    slugged.push({
+      slug: ref.slug,
+      supersedesSlug: links.supersedes,
+      supersededBySlug: links.supersededBy,
+      relatedTasks: ref.meta.relatedTasks,
+      topics: ref.meta.topics,
+    });
+  }
+  return deriveWikilinkEdges(slugged);
+}
+
+/**
  * Idempotently rebuild the `docs_wikilinks` edge table from the provenance
  * columns on `attachments`.
  *
@@ -105,38 +127,7 @@ export async function rebuildDocsWikilinks(
   const projectRoot = opts.projectRoot ?? getProjectRoot();
   const db = await getDb(projectRoot);
 
-  // Read every attachment's id, slug and provenance columns in one pass, then
-  // resolve the supersession FK ids → slugs in JS via an id→slug map. (A
-  // correlated SQL subquery aliasing the same table is fragile across SQLite
-  // versions, so the resolution is done in memory.)
-  const allRows = await db
-    .select({
-      id: attachments.id,
-      slug: attachments.slug,
-      supersedes: attachments.supersedes,
-      supersededBy: attachments.supersededBy,
-      relatedTasks: attachments.relatedTasks,
-      topics: attachments.topics,
-    })
-    .from(attachments)
-    .all();
-
-  const slugById = new Map<string, string>();
-  for (const r of allRows) {
-    if (r.slug) slugById.set(r.id, r.slug);
-  }
-
-  const slugged: DerivationRow[] = allRows
-    .filter((r): r is typeof r & { slug: string } => typeof r.slug === 'string')
-    .map((r) => ({
-      slug: r.slug,
-      supersedesSlug: r.supersedes ? (slugById.get(r.supersedes) ?? null) : null,
-      supersededBySlug: r.supersededBy ? (slugById.get(r.supersededBy) ?? null) : null,
-      relatedTasks: r.relatedTasks,
-      topics: r.topics,
-    }));
-
-  const edges = deriveWikilinkEdges(slugged);
+  const edges = await readDerivedDocWikilinks(projectRoot);
 
   const nowIso = new Date().toISOString();
   // The node:sqlite driver is synchronous — drizzle's transaction callback must

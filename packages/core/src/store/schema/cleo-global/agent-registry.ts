@@ -64,8 +64,8 @@
  * @task T11361
  * @epic T11245
  * @saga T11242
- * @see docs/migration/sqlite-schema-canonical.md §1 (D1″ · global counts) · §3b · §4 · §5b
- * @see docs/migration/sqlite-schema-columns.json (per-column affinity SSoT)
+ * @see docs store `sqlite-schema-canonical` §1 (D1″ · global counts) · §3b · §4 · §5b
+ * @see docs store `sqlite-schema-columns-data` (per-column affinity SSoT)
  * @see ../agent-registry-schema.ts (the legacy bare-named runtime schema module)
  * @task T11622 (Signaldock → Agent Registry rename + runtime cutover; folds T11578 AC2)
  */
@@ -296,6 +296,12 @@ export const agentRegistryAgents = sqliteTable(
     cantPath: text('cant_path'),
     /** SHA-256 checksum of the .cant file at install time. */
     cantSha256: text('cant_sha256'),
+    /**
+     * SHA-256 of the packaged seed template as installed (T14654). Written only
+     * when a packaged template is installed, never by a hash refresh, so it
+     * proves whether the file on disk is still the unedited seed.
+     */
+    seedSha256: text('seed_sha256'),
     /** Installation provenance (seed / user / manual). */
     installedFrom: text('installed_from'),
     /** ISO-8601 UTC install instant (already canonical TEXT, §4). */

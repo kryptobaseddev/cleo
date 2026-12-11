@@ -144,9 +144,13 @@ function insideGitCheckout(dir: string): boolean {
 
 /**
  * Whether a {@link TEST_SANDBOX_MARKER} sits in `path` or an ancestor, outside
- * any git checkout (a marker inside a checkout is refused).
+ * any git checkout (a marker inside a checkout is refused). Also gates the
+ * test suite's resource-sample fixture (T14282).
+ *
+ * @param path - Any path; its directory and the ancestors are searched.
+ * @returns `true` when `path` is a test fixture.
  */
-function insideTestSandbox(path: string): boolean {
+export function insideTestSandbox(path: string): boolean {
   let dir = dirname(path);
   for (;;) {
     if (existsSync(join(dir, TEST_SANDBOX_MARKER))) return !insideGitCheckout(dir);
@@ -288,6 +292,9 @@ export function schemaWritesAllowed(nativeDb: DatabaseSync): boolean {
 export class WorktreeBuildSchemaError extends CleoError {
   constructor(message: string) {
     super(ExitCode.CONFIG_ERROR, `${E_WORKTREE_BUILD_SCHEMA}: ${message}`, {
+      // T14490: CONFIG_ERROR alone would surface this refusal in every caller's
+      // envelope as the generic config error; keep its own name.
+      codeName: E_WORKTREE_BUILD_SCHEMA,
       fix:
         'Use the released `cleo` for this store, run the build against a store inside its own ' +
         `worktree, or set ${ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV}=1 to accept the schema change.`,

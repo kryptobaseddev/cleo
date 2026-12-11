@@ -196,6 +196,17 @@ export interface Session {
    * @defaultValue undefined
    */
   lastActivity?: string | null;
+  /**
+   * CLEO-INJECTION protocol version this session acknowledged (T14327).
+   *
+   * Recorded when the session runs `cleo briefing`: the `Version:` of the
+   * installed global `CLEO-INJECTION.md` template. NULL until then, so a
+   * session that never read the briefing shows none. Written only by
+   * `setSessionInjectionVersion`; a whole-session upsert never touches it.
+   *
+   * @defaultValue undefined
+   */
+  injectionVersion?: string | null;
 }
 
 /**
@@ -209,6 +220,16 @@ export interface SessionStartResult {
   session: Session;
   /** Convenience alias for `session.id`. */
   sessionId: string;
+}
+
+/**
+ * Store-safety warnings `session start` returns beside the new session
+ * (T14549): for example, git tracks `.cleo` runtime files, with the fix.
+ * Absent when there is nothing to warn about.
+ */
+export interface SessionStartWarnings {
+  /** One line per finding, each naming the files and the fix. */
+  storeSafetyWarnings?: string[];
 }
 
 /**

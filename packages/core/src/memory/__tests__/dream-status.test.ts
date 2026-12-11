@@ -5,7 +5,7 @@
  * 1. Healthy state returns isOverdue=false
  * 2. Stale state (old consolidation + pending observations) returns isOverdue=true
  * 3. Never-consolidated but has observations returns isOverdue=true
- * 4. dreamInFlight reflected in status
+ * 4. dreamInFlight reflected in status (the store dream lock, T14747)
  * 5. Tick loop alive detection via mocked sentient state
  *
  * @task T1895
@@ -26,6 +26,11 @@ const { mockGetBrainDb, mockGetBrainNativeDb } = vi.hoisted(() => ({
 vi.mock('../../store/memory-sqlite.js', () => ({
   getBrainDb: mockGetBrainDb,
   getBrainNativeDb: mockGetBrainNativeDb,
+  // T14748: the dream entry points open the store through this helper.
+  openProjectBrainNativeDb: async (root: string) => {
+    await mockGetBrainDb(root);
+    return mockGetBrainNativeDb(root);
+  },
 }));
 
 const mockReadSentientState = vi.hoisted(() =>
@@ -55,7 +60,7 @@ vi.mock('node:path', async () => {
 // Import under test (after mocks)
 // ============================================================================
 
-import { _resetDreamState, getDreamStatus } from '../dream-cycle.js';
+import { getDreamStatus } from '../dream-cycle.js';
 
 // ============================================================================
 // Helpers
@@ -108,7 +113,6 @@ function buildDb(opts: {
 
 afterEach(() => {
   vi.clearAllMocks();
-  _resetDreamState();
   mockReadSentientState.mockResolvedValue({ lastTickAt: new Date().toISOString() });
 });
 
@@ -237,7 +241,8 @@ describe('getDreamStatus — T1895 liveness probe', () => {
 
     const status = await getDreamStatus(PROJECT_ROOT);
 
-    expect(status.lastError).toContain('brain.db unavailable');
+    // T14748: the store's own failure is reported, not a generic placeholder.
+    expect(status.lastError).toContain('DB not found');
     expect(status.isOverdue).toBe(false);
   });
 });

@@ -40,6 +40,7 @@ import type {
   TaskChangeSet,
 } from '@cleocode/contracts';
 import { PROFILE_GATE_EVIDENCE } from '@cleocode/contracts/evidence-atom-schema.js';
+import { boundedExecOptions } from '@cleocode/paths';
 import { resolveOriginDefault } from '../git/base-ref.js';
 import { ghQueryTimeoutMs } from '../release/github-pr.js';
 import type { PrAtomResolution } from '../release/pr-evidence.js';
@@ -182,12 +183,16 @@ export interface DeriveChangeSetInput {
 /** Run git read-only in `cwd`; `null` on any failure. */
 function git(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync('git', args, {
-      cwd,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: 64 * 1024 * 1024,
-    }).trimEnd();
+    return execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: 64 * 1024 * 1024,
+      }),
+    ).trimEnd();
   } catch {
     return null;
   }
@@ -489,19 +494,23 @@ export function hasPatchEquivalent(
     const patches = execFileSync(
       'git',
       ['log', '--no-walk=unsorted', '-p', '--format=commit %H', own, ...others],
-      {
+      boundedExecOptions({
         cwd: root,
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'ignore'],
         maxBuffer: 64 * 1024 * 1024,
-      },
+      }),
     );
-    ids = execFileSync('git', ['patch-id', '--stable'], {
-      cwd: root,
-      input: patches,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
+    ids = execFileSync(
+      'git',
+      ['patch-id', '--stable'],
+      boundedExecOptions({
+        cwd: root,
+        input: patches,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'ignore'],
+      }),
+    );
   } catch {
     return null;
   }
@@ -550,12 +559,12 @@ export async function defaultListMergedPrs(
       const out = execFileSync(
         'gh',
         ['pr', 'list', '--state', 'merged', ...query, '--json', fields, '--limit', '30'],
-        {
+        boundedExecOptions({
           cwd: executionRoot,
           encoding: 'utf-8',
           stdio: ['ignore', 'pipe', 'pipe'],
           timeout: opts.timeoutMs ?? ghQueryTimeoutMs(),
-        },
+        }),
       );
       const parsed: unknown = JSON.parse(out);
       if (!Array.isArray(parsed)) continue;
@@ -604,12 +613,16 @@ function toPrDetails(row: unknown): PrDetails | null {
 function ghJson(args: readonly string[], cwd: string): unknown {
   try {
     return JSON.parse(
-      execFileSync('gh', args, {
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: ghQueryTimeoutMs(),
-      }),
+      execFileSync(
+        'gh',
+        args,
+        boundedExecOptions({
+          cwd,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: ghQueryTimeoutMs(),
+        }),
+      ),
     );
   } catch {
     return null;
@@ -704,12 +717,12 @@ export async function defaultListPrsForCommit(
         '--jq',
         '[.[] | {number, mergedAt: .merged_at, baseRefName: .base.ref, mergeCommitSha: .merge_commit_sha}]',
       ],
-      {
+      boundedExecOptions({
         cwd: executionRoot,
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: ghQueryTimeoutMs(),
-      },
+      }),
     );
   } catch (err) {
     const stderr = String((err as { stderr?: unknown }).stderr ?? '');
@@ -1480,6 +1493,39 @@ function branchOwnPaths(root: string, baseRef: string, ref: string): Set<string>
   return paths;
 }
 
+/**
+ * Refuse tracked edits in the evidence checkout, allowing untracked worktree-include files.
+ *
+ * The remedy depends on what `implemented` cites. On the task's own branch the
+ * edits may be committed: the new tip becomes the change set. When it cites
+ * work that already landed (a merged PR or a landed commit), a local commit on
+ * top still passes the ancestry check, so the tools would measure unreviewed
+ * edits; the edits must be stashed or restored instead (T14523).
+ *
+ * @param root - Checkout where evidence tools run.
+ * @param landed - True when the evidence cites a merged PR or a landed commit.
+ * @returns The dirty-tree refusal when git reports tracked edits, otherwise null.
+ * @example
+ * const refusal = dirtyTreeBlocker('/path/to/checkout', true);
+ */
+export function dirtyTreeBlocker(root: string, landed = false): DonePlanBlocker | null {
+  if (!git(root, ['status', '--porcelain', '--untracked-files=no'])) return null;
+  const message = `${root} has uncommitted tracked changes; evidence must describe a commit.`;
+  if (landed)
+    return blocker(
+      'dirty-tree',
+      message,
+      `git -C '${root}' stash push -m "unreviewed edits"`,
+      'Stash (or git restore) the edits: the evidence cites reviewed, landed work, and a local commit on top would let the tools measure unreviewed edits.',
+    );
+  return blocker(
+    'dirty-tree',
+    message,
+    `git -C '${root}' commit -am "<message>"`,
+    'Commit (or stash) the changes so the recorded commit is the code under test.',
+  );
+}
+
 function deriveBranchChangeSet(cs: TaskChangeSet, taskId: string): boolean {
   const root = cs.executionRoot;
   const current = git(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
@@ -1518,17 +1564,8 @@ function deriveBranchChangeSet(cs: TaskChangeSet, taskId: string): boolean {
   // T14059: a root checked out at the commit by another ref (detached at the
   // task branch's tip) is the tree the tools measure, so it must be clean too.
   if (headRef === 'HEAD' || git(root, ['rev-parse', 'HEAD']) === commitSha) {
-    const dirty = git(root, ['status', '--porcelain', '--untracked-files=no']);
-    if (dirty) {
-      cs.blockers.push(
-        blocker(
-          'dirty-tree',
-          `${root} has uncommitted tracked changes; evidence must describe a commit.`,
-          `git -C '${root}' commit -am "<message>"`,
-          'Commit (or stash) the changes so the recorded commit is the code under test.',
-        ),
-      );
-    }
+    const dirty = dirtyTreeBlocker(root);
+    if (dirty) cs.blockers.push(dirty);
   }
   cs.implementedEvidence =
     files.length > 0

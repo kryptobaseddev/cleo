@@ -22,10 +22,10 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { migrateHierarchyDefaults, migrateLegacyConfigFile } from './config/legacy-keys.js';
 import { CleoError } from './errors.js';
 import { ensureGitHooks } from './hooks.js';
 import {
-  initAgentDefinition,
   initCoreSkills,
   initNexusRegistration,
   installGitHubTemplates,
@@ -33,7 +33,9 @@ import {
 } from './init.js';
 import { ensureInjection } from './injection.js';
 import { detectLegacyAgentOutputs, migrateAgentOutputs } from './migration/agent-outputs.js';
-import { getCleoHome, getProjectRoot, resolveCleoDir } from './paths.js';
+import type { MbxRunner } from './orchestrate/agentmbx.js';
+import { getCleoHome, getConfigPath, getProjectRoot, resolveCleoDir } from './paths.js';
+import { readProjectInfoAtDirectory } from './project-scope.js';
 import {
   createUpgradeFileJournal,
   type UpgradeFileChange,
@@ -128,6 +130,12 @@ export interface DiagnoseResult {
  * @param options.forceDetect  Force re-detection of project type (ignore staleness)
  * @param options.mapCodebase  Run full codebase analysis and store to brain.db
  * @param options.projectName  Rename the project (`.cleo/project.json`, registry and Nexus label — T12716)
+ * @param options.migrateHierarchyDefaults  Remove zero sibling caps with a backup and notice, restoring profile defaults
+ * @param options.agentMbxRunner  Runner for the `agentmbx` CLI used to record the lead mailbox (T14448).
+ *   Tests inject a fake; default is the real CLI.
+ * @param options.cantParses  Whether a `.cant` file parses with the current CANT grammar. Core does not
+ *   depend on `@cleocode/cant`, so the CLI supplies it; with it the agent registry sync reports
+ *   unparseable agents (D-007) and refreshes unedited seeds from their packaged templates (T14655).
  * @param options.cwd  Project directory override
  */
 export async function runUpgrade(
@@ -138,6 +146,9 @@ export async function runUpgrade(
     forceDetect?: boolean;
     mapCodebase?: boolean;
     projectName?: string;
+    migrateHierarchyDefaults?: boolean;
+    agentMbxRunner?: MbxRunner;
+    cantParses?: (cantPath: string) => Promise<boolean>;
     cwd?: string;
   } = {},
 ): Promise<UpgradeResult> {
@@ -624,6 +635,87 @@ export async function runUpgrade(
     }
   }
 
+  // ── Step 2c: Docs identity migration (T14288) ────────────────────
+  // Every legacy doc without a conduit identity gets its uid, its exact bytes
+  // as the head version and a receipt (`cleo docs migrate`, default all: one
+  // run, one backup). Upgrade is the owner-run convergence point; reads never
+  // migrate. A store with nothing left runs no step and writes no snapshot.
+  // The live store is `cleo.db` (the chokepoint's own path rule), never the
+  // `tasks.db` decoy, which a store that never ran the JSON migration lacks.
+  const { resolveDualScopeDbPath } = await import('./store/dual-scope-db.js');
+  if (existsSync(resolveDualScopeDbPath('project', options.cwd))) {
+    try {
+      const docsRoot = getProjectRoot(options.cwd);
+      const { getDb, getNativeDb } = await import('./store/sqlite.js');
+      await getDb(docsRoot);
+      const native = getNativeDb(docsRoot);
+      if (native) {
+        const { runLegacyDocMigration } = await import('./docs/legacy-doc-migration.js');
+        const run = await runLegacyDocMigration({
+          projectRoot: docsRoot,
+          db: native,
+          cwd: options.cwd ?? docsRoot,
+          dryRun: isDryRun,
+        });
+        // Moved docs come from the receipts (a dry run reports the plan).
+        const moved = isDryRun ? run.counts.toRekey : run.rekeyed.length;
+        const touched = run.counts.toCapture + run.counts.toMarkDangling + moved;
+        if (run.report.status !== 'completed') {
+          actions.push({
+            action: 'docs_migrate',
+            status: 'error',
+            details: `docs identity migration ${run.report.status}: ${run.report.failure ?? 'step failed'}`,
+            fix: 'Run `cleo docs migrate --dry-run`, then `cleo docs migrate`, and read its failure.',
+          });
+          errors.push(`docs migrate: ${run.report.failure ?? run.report.status}`);
+        } else if (touched > 0) {
+          actions.push({
+            action: 'docs_migrate',
+            status: isDryRun ? 'preview' : 'applied',
+            details:
+              `${isDryRun ? 'Would give' : 'Gave'} ${run.counts.toCapture} legacy doc(s) their identity and head ` +
+              `(${run.counts.versions} history rows, ${run.counts.toMarkDangling} recorded dangling); ` +
+              `${isDryRun ? 'would move' : 'moved'} ${moved} doc(s) onto the shared identity`,
+          });
+        }
+        // T14336: an old-recipe doc that cannot move is named, never left silent.
+        if (run.rekeySkipped.length > 0) {
+          actions.push({
+            action: 'docs_migrate_stuck',
+            status: 'skipped',
+            details:
+              `${run.rekeySkipped.length} doc(s) stay on the pre-T14332 identity: ` +
+              run.rekeySkipped
+                .map((d) => `${d.slug} (${d.reason}, held by ${d.holder})`)
+                .join('; '),
+            fix: 'Rename or retire the doc holding the shared identity, then run `cleo docs migrate`.',
+          });
+        }
+        // T14288: identity rows adopted before the metadata columns existed get
+        // their doc's metadata (deterministic, so every device writes the same).
+        if (!isDryRun && run.report.status === 'completed') {
+          const { mirrorUnmirroredConduitDocs } = await import('./store/conduit-doc-history.js');
+          const mirrored = await mirrorUnmirroredConduitDocs(docsRoot);
+          if (mirrored > 0) {
+            actions.push({
+              action: 'docs_identity_metadata',
+              status: 'applied',
+              details: `Mirrored the metadata of ${mirrored} doc(s) onto their identity`,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      actions.push({
+        action: 'docs_migrate',
+        status: 'error',
+        details: `docs identity migration failed: ${String(err)}`,
+        fix: 'Run `cleo docs migrate --dry-run` to inspect the plan.',
+      });
+      errors.push(`docs migrate: ${String(err)}`);
+    }
+  }
+
   // ── Step 3: Global ~/.cleo check ──────────────────────────────────
   if (options.includeGlobal) {
     try {
@@ -677,6 +769,25 @@ export async function runUpgrade(
     }
   } catch {
     // Gitignore repair is best-effort
+  }
+
+  // ── Step 4b: git-tracked .cleo runtime files (T14549) ─────────────
+  // Reported, never auto-untracked: untracking stages a deletion the owner
+  // commits, so the fix stays the explicit `cleo doctor --fix`.
+  try {
+    const { trackedCleoRuntimeWarning } = await import('./doctor/cleo-runtime-tracking.js');
+    const tracked = trackedCleoRuntimeWarning(getProjectRoot(options.cwd));
+    if (tracked) {
+      actions.push({
+        action: 'tracked_cleo_runtime',
+        status: 'skipped',
+        details: 'git tracks .cleo runtime files',
+        reason: tracked,
+        fix: 'cleo doctor --fix',
+      });
+    }
+  } catch {
+    // The check is advisory; `cleo doctor` reports the same finding.
   }
 
   // ── Step 5: Agent-outputs migration (delegated to migration utility)
@@ -796,6 +907,23 @@ export async function runUpgrade(
   }
 
   // ── Step 8: Structural maintenance ──────────────────────────────
+  if (options.migrateHierarchyDefaults) {
+    try {
+      const removed = await migrateHierarchyDefaults(getConfigPath(options.cwd), journal, isDryRun);
+      actions.push({
+        action: 'hierarchy_defaults',
+        status: removed.length === 0 ? 'skipped' : isDryRun ? 'preview' : 'applied',
+        details:
+          removed.length === 0
+            ? 'No zero-valued hierarchy sibling caps to remove'
+            : `${isDryRun ? 'Would remove' : 'Removed'} zero-valued ${removed.join(', ')}; profile defaults apply when these caps are unset. This includes intentional unlimited overrides; set a cap to 0 again to retain unlimited. ${isDryRun ? 'The config would be backed up before writing.' : `Previous config backed up under ${journal.backupDir}.`}`,
+      });
+    } catch (err) {
+      const details = `Failed to migrate hierarchy defaults: ${String(err)}`;
+      actions.push({ action: 'hierarchy_defaults', status: 'error', details });
+      errors.push(details);
+    }
+  }
   if (!isDryRun) {
     const projectRootForMaint = getProjectRoot(options.cwd);
 
@@ -844,6 +972,21 @@ export async function runUpgrade(
       /* best-effort */
     }
 
+    // One-time rename of legacy config keys (T14375): orchestrator.contextThresholds
+    // -> orchestrate.contextThresholds. Readers already accept the old key.
+    try {
+      const migratedKeys = await migrateLegacyConfigFile(getConfigPath(projectRootForMaint));
+      if (migratedKeys.length > 0) {
+        actions.push({
+          action: 'config_legacy_keys',
+          status: 'applied',
+          details: `Moved ${migratedKeys.join(', ')} under orchestrate`,
+        });
+      }
+    } catch {
+      /* best-effort */
+    }
+
     // Install/update git hooks
     try {
       const hooksResult = await ensureGitHooks(projectRootForMaint);
@@ -870,6 +1013,38 @@ export async function runUpgrade(
       }
     } catch {
       /* best-effort */
+    }
+
+    // T14448: with orchestrate.leadWorker.v1 on, record the project's lead
+    // AgentMBX mailbox. `cleo init` refuses on an initialized project, so
+    // `cleo upgrade` is the supported, non-destructive verb for it. An
+    // existing record is kept; without agentmbx the warning is surfaced, not
+    // swallowed.
+    try {
+      const { createAgentMbxClient, ensureLeadMailbox } = await import('./orchestrate/agentmbx.js');
+      const project = await readProjectInfoAtDirectory(projectRootForMaint, cleoDir);
+      const lead = await ensureLeadMailbox(
+        projectRootForMaint,
+        project,
+        createAgentMbxClient(options.agentMbxRunner),
+      );
+      if (lead.action === 'recorded') {
+        actions.push({
+          action: 'lead_mailbox',
+          status: 'applied',
+          details: `Recorded lead mailbox: ${lead.leadMailbox.name}`,
+        });
+      } else if (lead.action === 'skipped') {
+        actions.push({ action: 'lead_mailbox', status: 'skipped', details: lead.warning });
+      }
+    } catch (err) {
+      // T14448: a swallowed failure would report upgrade success with no
+      // mailbox and no warning — surface it instead.
+      actions.push({
+        action: 'lead_mailbox',
+        status: 'error',
+        details: `Lead mailbox: ${err instanceof Error ? err.message : String(err)}`,
+      });
     }
 
     // Install global schemas
@@ -1003,20 +1178,32 @@ export async function runUpgrade(
       /* best-effort */
     }
 
-    // Install cleo-subagent agent definition
+    // T14378: canonical lead + worker agent files for every detected provider.
+    // Replaced files are backed up through the journal; unsupported providers
+    // and user-owned files are reported, not skipped silently.
     try {
-      const agentCreated: string[] = [];
-      const agentWarnings: string[] = [];
-      await initAgentDefinition(agentCreated, agentWarnings);
-      if (agentCreated.length > 0) {
+      const { agentDefinitionReportLines, ensureAgentDefinitions } = await import(
+        './agents/ensure-agent-definitions.js'
+      );
+      const lines = agentDefinitionReportLines(
+        await ensureAgentDefinitions(projectRootForMaint, { journal }),
+      );
+      if (lines.applied.length > 0) {
         actions.push({
           action: 'agent_definition',
           status: 'applied',
-          details: agentCreated.join(', '),
+          details: lines.applied.join(', '),
         });
       }
-    } catch {
-      /* best-effort */
+      for (const details of lines.warnings) {
+        actions.push({ action: 'agent_definition', status: 'skipped', details });
+      }
+    } catch (err) {
+      actions.push({
+        action: 'agent_definition',
+        status: 'skipped',
+        details: `Agent definitions: ${err instanceof Error ? err.message : String(err)}`,
+      });
     }
 
     // Deploy starter CANT bundle (team + agents) to .cleo/cant/ if missing.
@@ -1071,7 +1258,11 @@ export async function runUpgrade(
         );
       }
       try {
-        const report = await buildDoctorReport(sdDb, { projectRoot: projectRootForMaint });
+        const doctorOptions = {
+          projectRoot: projectRootForMaint,
+          cantParses: options.cantParses,
+        };
+        const report = await buildDoctorReport(sdDb, doctorOptions);
         if (report.findings.length === 0) {
           actions.push({
             action: 'agent_registry_sync',
@@ -1090,6 +1281,21 @@ export async function runUpgrade(
               `repaired: ${reconciled.repaired.length > 0 ? reconciled.repaired.join(', ') : '(none)'}; ` +
               `skipped: ${reconciled.skipped.length > 0 ? reconciled.skipped.join(', ') : '(none)'}`,
           });
+          // T14655: an agent that still does not parse (edited, or no packaged
+          // template) was left alone; name it with the command that fixes it.
+          if (report.findings.some((f) => f.code === 'D-007' || f.code === 'D-012')) {
+            const after = await buildDoctorReport(sdDb, doctorOptions);
+            for (const f of after.findings) {
+              if (f.code !== 'D-007' && f.code !== 'D-012') continue;
+              actions.push({
+                action: 'agent_cant_parse',
+                status: 'skipped',
+                details: `[${f.code}] ${f.subject}: ${f.message}`,
+                reason: f.message,
+                ...(f.fixCommand ? { fix: f.fixCommand } : {}),
+              });
+            }
+          }
         }
       } finally {
         sdDb.close();
@@ -1334,7 +1540,10 @@ export async function runUpgrade(
         );
       }
       try {
-        const report = await buildDoctorReport(sdDb, { projectRoot: getProjectRoot(options.cwd) });
+        const report = await buildDoctorReport(sdDb, {
+          projectRoot: getProjectRoot(options.cwd),
+          cantParses: options.cantParses,
+        });
         actions.push({
           action: 'agent_registry_sync',
           status: 'preview',

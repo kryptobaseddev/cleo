@@ -31,6 +31,7 @@ import {
   tombstoneBlob,
 } from './blob-keep.js';
 import type { CleoBlobStore as CleoBlobStoreType } from './llmtxt-blob-adapter.js';
+import { isAttachmentLifecycleStatus } from './schema/attachments.js';
 import { getDb, getNativeTasksDb } from './sqlite.js';
 import { type AttachmentLifecycleStatus, attachmentRefs, attachments } from './tasks-schema.js';
 import { assertTwinCollapseWritable } from './twin-collapse.js';
@@ -343,6 +344,17 @@ export interface AttachmentStore {
   listByOwner(ownerType: string, ownerId: string, cwd?: string): Promise<AttachmentMetadata[]>;
 
   /**
+   * Every distinct owner id of one owner type that holds at least one
+   * attachment (T14453): lets a caller look up only those owners instead of
+   * scanning every task.
+   *
+   * @param ownerType - Entity type (e.g., `"task"`)
+   * @param cwd       - Optional working directory for path resolution
+   * @returns Owner ids, ascending
+   */
+  listOwnerIds(ownerType: string, cwd?: string): Promise<string[]>;
+
+  /**
    * List every owner bound to one attachment — the inverse of
    * {@link AttachmentStore.listByOwner}. One entry per `attachment_refs` row,
    * ordered by owner type then owner id so callers see a stable sequence.
@@ -501,7 +513,9 @@ async function deriveSlugSuggestions(db: DrizzleDb, base: string): Promise<strin
         .from(attachments)
         .where(eq(attachments.slug, candidate))
         .get();
-      if (!conflict) {
+      // T14288: a doc identity's live slug or an old alias is taken too.
+      const { isConduitDocSlug } = await import('./conduit-doc-history.js');
+      if (!conflict && !(await isConduitDocSlug(db, candidate))) {
         out.push(candidate);
         taken.add(candidate);
         break;
@@ -637,6 +651,8 @@ export function createAttachmentStore(): AttachmentStore {
       const derivedLinks = isScannableTextMime(attachmentMime)
         ? deriveDocLinks(buf.toString('utf-8'), fullAttachment.labels)
         : undefined;
+      // Module loading must finish before the supersession repair's write transaction.
+      if (slug !== undefined) await import('../docs/supersede.js');
 
       return withWriteLock(async () => {
         const db = await getDb(cwd);
@@ -681,7 +697,13 @@ export function createAttachmentStore(): AttachmentStore {
             .from(attachments)
             .where(eq(attachments.slug, slug))
             .get();
-          if (conflict && conflict.sha256 !== hash) {
+          // T14288: with no registry row, a doc identity answering to the slug
+          // (an old slug kept as an alias) holds it as well.
+          const { isConduitDocSlug } = await import('./conduit-doc-history.js');
+          if (
+            (conflict && conflict.sha256 !== hash) ||
+            (!conflict && (await isConduitDocSlug(db, slug)))
+          ) {
             const suggestions = await deriveSlugSuggestions(db, slug);
             throw new SlugCollisionError(slug, suggestions);
           }
@@ -740,6 +762,19 @@ export function createAttachmentStore(): AttachmentStore {
             const updates: Record<string, string | null> = {};
             if (slug !== undefined) updates.slug = slug;
             if (type !== undefined) updates.type = type;
+            if (slug !== undefined && existing.slug !== slug) {
+              const { getProjectRoot } = await import('../paths.js');
+              const { preserveIncomingSupersessionOnReuse } = await import('../docs/supersede.js');
+              await preserveIncomingSupersessionOnReuse(
+                db,
+                cwd ?? getProjectRoot(),
+                attachmentId,
+                slug,
+              );
+              // Retired version bytes never give a new document their outgoing lineage.
+              updates.supersedes = null;
+              updates.supersededBy = null;
+            }
             await db.update(attachments).set(updates).where(eq(attachments.id, attachmentId)).run();
           }
           // T13357: refresh derived provenance on an existing row whose bytes
@@ -753,6 +788,12 @@ export function createAttachmentStore(): AttachmentStore {
               })
               .where(eq(attachments.id, attachmentId))
               .run();
+          }
+          // T14288: the doc's identity row carries the re-put row's metadata.
+          if (existing && (type !== undefined || derivedLinks !== undefined)) {
+            const { mirrorConduitDocMeta } = await import('./conduit-doc-history.js');
+            const { getProjectRoot } = await import('../paths.js');
+            await mirrorConduitDocMeta(cwd ?? getProjectRoot(), { rowId: attachmentId });
           }
 
           // Insert ref. The (attachment_id, owner_type, owner_id) tuple is the
@@ -940,16 +981,21 @@ export function createAttachmentStore(): AttachmentStore {
     },
 
     async findBySlug(slug, cwd) {
-      const db = await getDb(cwd);
-      const row = await db.select().from(attachments).where(eq(attachments.slug, slug)).get();
-      if (!row) return null;
+      // T14288: slug (live or an alias) → the doc's identity → its head content
+      // and metadata; a doc with no identity yet resolves through its row.
+      const { resolveDocRef } = await import('../docs/slug-rename.js');
+      const { getProjectRoot } = await import('../paths.js');
+      const ref = await resolveDocRef(cwd ?? getProjectRoot(), slug, { quiet: true });
+      if (!ref) return null;
       return {
-        metadata: rowToMetadata(row),
-        slug: row.slug ?? slug,
-        type: row.type ?? null,
-        summary: row.summary ?? null,
-        lifecycleStatus: row.lifecycleStatus,
-        displayAlias: row.displayAlias ?? null,
+        metadata: { ...rowToMetadata(ref.ownRow), sha256: ref.sha256 },
+        slug: ref.slug,
+        type: ref.meta.docType,
+        summary: ref.meta.summary,
+        lifecycleStatus: isAttachmentLifecycleStatus(ref.meta.lifecycleStatus)
+          ? ref.meta.lifecycleStatus
+          : ref.ownRow.lifecycleStatus,
+        displayAlias: ref.meta.displayAlias,
       };
     },
 
@@ -1010,6 +1056,17 @@ export function createAttachmentStore(): AttachmentStore {
         });
       }
       return out;
+    },
+
+    async listOwnerIds(ownerType, cwd) {
+      const db = await getDb(cwd);
+      const rows = await db
+        .selectDistinct({ ownerId: attachmentRefs.ownerId })
+        .from(attachmentRefs)
+        .where(eq(attachmentRefs.ownerType, assertOwnerType(ownerType)))
+        .orderBy(attachmentRefs.ownerId)
+        .all();
+      return rows.map((row) => row.ownerId);
     },
 
     async listByOwner(ownerType, ownerId, cwd) {

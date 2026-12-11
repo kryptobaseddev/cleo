@@ -61,11 +61,11 @@
  * @saga T13339
  */
 
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import type { DocsMigrateRekeySkip } from '@cleocode/contracts/operations/docs.js';
 import { getCleoWorktreesRoot } from '@cleocode/paths';
 import { asc, eq, isNotNull } from 'drizzle-orm';
 import { getCleoDir } from '../paths.js';
@@ -74,7 +74,11 @@ import {
   findConduitDocMigration,
   importMigratedConduitDoc,
   importMigratedConduitVersion,
+  mirrorConduitDocMeta,
+  type OldMigrateRekeyReceipt,
+  planOldMigrateRekeys,
   recordConduitDocMigration,
+  rekeyOldMigrateConduitDoc,
   upsertConduitDocHead,
 } from '../store/conduit-doc-history.js';
 import {
@@ -84,8 +88,10 @@ import {
   type MigrationStepVerificationSpec,
   runMigrationSteps,
 } from '../store/migration-safety.js';
+import { isYieldedDocSlug } from '../store/row-identity.js';
 import { conduitAttachments } from '../store/schema/cleo-project/conduit.js';
 import { getDb } from '../store/sqlite.js';
+import { finishCaptureFrame, openCaptureFrame } from '../store/sync/capture.js';
 import { encodeHlc, PRE_HLC_REPLICA } from '../store/sync/hlc.js';
 import { docsAttachments } from '../store/tasks-schema.js';
 import { readAuditLog } from './docs-audit.js';
@@ -144,7 +150,13 @@ export interface LegacyMigrationPlan {
   readonly expectedDelta: Readonly<Record<string, number>>;
   /** Planned doc imports (for reporting/tests). */
   readonly docs: readonly PlannedDoc[];
+  /** Slugs of docs still on the pre-T14332 recipe that can move, re-keyed first (T14336). */
+  readonly rekeys: readonly string[];
+  /** Old-recipe docs that cannot move, each with its reason (T14336). */
+  readonly rekeySkipped: readonly DocsMigrateRekeySkip[];
   readonly counts: {
+    /** Docs the step would move off the pre-T14332 recipe (T14336); stuck docs are not counted. */
+    readonly toRekey: number;
     readonly toCapture: number;
     readonly toMarkDangling: number;
     /** Docs already receipted by an earlier run (idempotency skips). */
@@ -161,6 +173,18 @@ export interface LegacyMigrationPlan {
     readonly versions: number;
   };
 }
+
+/** Tables a re-key rewrites in place (T14336): counted, never hash-checked. */
+const REKEYED_TABLES: readonly string[] = [
+  'conduit_attachments',
+  'conduit_attachment_versions',
+  'conduit_attachment_approvals',
+  'conduit_attachment_contributors',
+  'conduit_doc_heads',
+  'conduit_doc_slug_aliases',
+  'conduit_doc_migration_ledger',
+  'section_crdt_states',
+];
 
 /** True when `absPath` is ephemeral — inside a CLEO/Claude worktree or tmp. */
 function isEphemeralPath(absPath: string): 'worktree' | 'tmp' | null {
@@ -185,10 +209,6 @@ function countTokens(bytes: Buffer): number {
     inWs = ws;
   }
   return count;
-}
-
-function sha256Hex(bytes: Buffer): string {
-  return createHash('sha256').update(bytes).digest('hex');
 }
 
 function parsePayload(raw: string): LegacyPayload | null {
@@ -249,6 +269,10 @@ export async function deriveLegacyDocMigrationPlan(
   let remaining = 0;
   for (const row of rows) {
     const slug = row.slug as string;
+    if (isYieldedDocSlug(slug, row.uid)) {
+      skipped += 1;
+      continue;
+    }
     // Idempotency: a doc already receipted (captured or dangling) is done.
     if ((await findConduitDocMigration(projectRoot, slug)) !== null) {
       skipped += 1;
@@ -442,23 +466,47 @@ export async function deriveLegacyDocMigrationPlan(
  *
  * @param opts.projectRoot - Absolute path to the CLEO project root.
  * @param opts.limit - At most this many docs, oldest first (T14329); unbounded when omitted.
+ * @param opts.onRekey - Receives one receipt per doc the step re-keys (T14336).
  * @returns The plan (step + declared deltas + per-doc decisions).
  * @task T13360
  */
 export async function planLegacyDocMigration(opts: {
   projectRoot: string;
   limit?: number;
+  onRekey?: (receipt: OldMigrateRekeyReceipt) => void;
 }): Promise<LegacyMigrationPlan> {
   const bound = opts.limit !== undefined ? { limit: opts.limit } : {};
   const derived = await deriveLegacyDocMigrationPlan(opts.projectRoot, bound);
+  // T14336: only docs that can move make work; a stuck doc is reported, not retried.
+  const { movable: rekeys, skipped: rekeySkipped } = await planOldMigrateRekeys(opts.projectRoot);
+  // A re-key moves rows without adding any: the counts hold, the bytes do not.
   const verify: MigrationStepVerificationSpec = {
     expectedDelta: derived.expectedDelta,
+    ...(rekeys.length > 0 ? { skipHash: REKEYED_TABLES } : {}),
   };
   const step: MigrationStep = {
     name: 'migrate-legacy-docs',
-    description: 'import legacy docs + history into the re-keyed conduit store (T13360, spec §5)',
+    description:
+      'move pre-T14332 migrated docs onto the shared identity (T14336), then import legacy docs + history into the re-keyed conduit store (T13360, spec §5)',
     verify,
-    run: async ({ db: _db, projectRoot, log }) => {
+    run: async ({ db, projectRoot, log }) => {
+      // T14336: docs the pre-T14332 recipe imported move onto the shared
+      // identity first, in one frame, so their K ops travel as one txn.
+      const { movable: slugs } = await planOldMigrateRekeys(projectRoot);
+      if (slugs.length > 0) {
+        db.exec('PRAGMA defer_foreign_keys = ON');
+        const frame = openCaptureFrame(db, 'rekey', null);
+        for (const slug of slugs) {
+          const receipt = await rekeyOldMigrateConduitDoc(projectRoot, slug);
+          if (receipt === null) continue;
+          opts.onRekey?.(receipt);
+          log(
+            `re-keyed: ${slug} ${receipt.oldUid} -> ${receipt.newUid} ` +
+              `(${receipt.versionsRepointed} version(s), ${receipt.versionsRekeyed} re-keyed)`,
+          );
+        }
+        finishCaptureFrame(db, frame);
+      }
       const plan = await deriveLegacyDocMigrationPlan(projectRoot, bound);
       for (const doc of plan.docs) {
         if (doc.status === 'dangling') {
@@ -474,18 +522,10 @@ export async function planLegacyDocMigration(opts: {
           log(`marked dangling: ${doc.slug} (${doc.reason})`);
           continue;
         }
-        const content = doc.content ?? Buffer.alloc(0);
-        const contentHash = sha256Hex(content);
         const { uid: docUid } = await importMigratedConduitDoc(projectRoot, {
           slug: doc.slug,
-          fromAgentId: doc.fromAgentId,
-          content,
-          contentHash,
-          format: doc.format,
-          ...(doc.title !== null ? { title: doc.title } : {}),
-          tokens: countTokens(content),
+          legacySha256: doc.legacySha256,
           createdAt: doc.createdAt,
-          versionCount: doc.versions.length,
         });
         let parentUid: string | null = null;
         let lastVersionUid = '';
@@ -534,6 +574,11 @@ export async function planLegacyDocMigration(opts: {
         });
         log(`captured: ${doc.slug} (${doc.versions.length} version(s))`);
       }
+      // T14288: supersession pointers name other docs' uids, so a doc imported
+      // before its successor is mirrored again once every identity exists.
+      for (const doc of plan.docs) {
+        if (doc.status === 'captured') await mirrorConduitDocMeta(projectRoot, { slug: doc.slug });
+      }
       log(
         `legacy docs migration applied: ${plan.docs.filter((d) => d.status === 'captured').length} captured, ` +
           `${plan.docs.filter((d) => d.status === 'dangling').length} dangling, ` +
@@ -545,7 +590,10 @@ export async function planLegacyDocMigration(opts: {
     step,
     expectedDelta: derived.expectedDelta,
     docs: derived.docs,
+    rekeys,
+    rekeySkipped,
     counts: {
+      toRekey: rekeys.length,
       toCapture: derived.docs.filter((d) => d.status === 'captured').length,
       toMarkDangling: derived.docs.filter((d) => d.status === 'dangling').length,
       toSkip: derived.skipped,
@@ -558,10 +606,20 @@ export async function planLegacyDocMigration(opts: {
 
 /** Result wrapper around the harness run report. */
 export interface LegacyMigrationRunResult {
-  /** The harness report (backup receipt, per-table verification, transaction). */
+  /**
+   * The harness report (backup receipt, per-table verification, transaction).
+   * A dry run, or a run whose plan touches no doc, runs no step: the report
+   * is `completed` with no steps, so no snapshot is written (T14331).
+   */
   readonly report: MigrationRunReport;
   /** Counts from the plan that built the step. */
   readonly counts: LegacyMigrationPlan['counts'];
+  /** True when the harness step did not run (a dry run, or nothing to migrate). */
+  readonly skippedStep: boolean;
+  /** One receipt per doc moved onto the shared identity (T14336); empty when none. */
+  readonly rekeyed: readonly OldMigrateRekeyReceipt[];
+  /** Old-recipe docs that cannot move, each with its reason (T14336); reported on every run. */
+  readonly rekeySkipped: readonly DocsMigrateRekeySkip[];
 }
 
 /**
@@ -575,6 +633,7 @@ export interface LegacyMigrationRunResult {
  * @param opts.cwd - Invocation directory (the restore path's worktree guard).
  * @param opts.limit - At most this many docs per run, oldest first (T14329);
  *   unbounded when omitted. `counts.remaining` says how many are left.
+ * @param opts.dryRun - Plan only (T14331): report the counts, write nothing.
  * @param opts.onStepReport - Optional per-step report sink.
  * @returns The harness report plus plan counts.
  * @task T13360
@@ -584,17 +643,38 @@ export async function runLegacyDocMigration(opts: {
   db: DatabaseSync;
   cwd: string;
   limit?: number;
+  dryRun?: boolean;
   onStepReport?: (report: MigrationStepReport) => void;
 }): Promise<LegacyMigrationRunResult> {
+  const rekeyed: OldMigrateRekeyReceipt[] = [];
   const plan = await planLegacyDocMigration({
     projectRoot: opts.projectRoot,
     ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    onRekey: (receipt) => rekeyed.push(receipt),
   });
+  // T14331: a dry run, or a plan that touches nothing, runs no step, so no
+  // pre-step snapshot (a full copy of the store) is written for a no-op.
+  if (opts.dryRun === true || (plan.docs.length === 0 && plan.rekeys.length === 0)) {
+    return {
+      report: { status: 'completed', steps: [], haltedStep: null, failure: null },
+      counts: plan.counts,
+      skippedStep: true,
+      rekeyed,
+      rekeySkipped: plan.rekeySkipped,
+    };
+  }
   const report = await runMigrationSteps([plan.step], {
     db: opts.db,
     projectRoot: opts.projectRoot,
     cwd: opts.cwd,
     onStepReport: opts.onStepReport,
   });
-  return { report, counts: plan.counts };
+  // A rolled-back step re-keyed nothing.
+  return {
+    report,
+    counts: plan.counts,
+    skippedStep: false,
+    rekeyed: report.status === 'completed' ? rekeyed : [],
+    rekeySkipped: plan.rekeySkipped,
+  };
 }

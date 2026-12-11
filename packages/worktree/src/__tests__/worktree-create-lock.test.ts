@@ -14,25 +14,96 @@
  */
 
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { WorktreeLockRecord } from '@cleocode/contracts';
 import { BRANCH_LOCK_ERROR_CODES, ExitCode } from '@cleocode/contracts';
 import { resolveWorktreeTaskLockPath } from '@cleocode/paths';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computeProjectHash, resolveTaskWorktreePath } from '../paths.js';
 import { createWorktree } from '../worktree-create.js';
 import { destroyWorktree } from '../worktree-destroy.js';
+import { disposeOwnedWorktree } from '../worktree-dispose.js';
 import {
   acquireWorktreeTaskLock,
+  heartbeatWorktreeTaskLock,
   isWorktreeLockedError,
   readProcessStartTime,
   readWorktreeTaskLock,
   releaseWorktreeTaskLock,
   releaseWorktreeTaskLocksForSession,
+  withWorktreeTaskLockHeld,
 } from '../worktree-lock.js';
+
+/**
+ * T14407: runs once, right before the next `disposeWorktree` does its work,
+ * or, for `disposeOwnedWorktree`, under the lock right before the removal (T14489).
+ */
+const beforeNextDispose = vi.hoisted(() => ({ run: null as (() => void) | null }));
+
+/**
+ * T14491: runs once, right after a file read returns text containing `marker`
+ * (the legacy holder read), before the reader's next step.
+ */
+const afterLegacyRead = vi.hoisted(() => ({
+  marker: null as string | null,
+  /** Matching reads to let pass before `run` fires. */
+  skip: 0,
+  run: null as (() => void) | null,
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const readFileSync = ((...args: Parameters<typeof actual.readFileSync>) => {
+    const out = actual.readFileSync(...args);
+    const { marker, run } = afterLegacyRead;
+    if (run !== null && marker !== null && String(out).includes(marker)) {
+      if (afterLegacyRead.skip > 0) {
+        afterLegacyRead.skip -= 1;
+      } else {
+        afterLegacyRead.run = null;
+        run();
+      }
+    }
+    return out;
+  }) as typeof actual.readFileSync;
+  return { ...actual, default: { ...actual, readFileSync }, readFileSync };
+});
+
+vi.mock('../worktree-dispose.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../worktree-dispose.js')>();
+  return {
+    ...actual,
+    disposeWorktree: (...args: Parameters<typeof actual.disposeWorktree>) => {
+      const run = beforeNextDispose.run;
+      beforeNextDispose.run = null;
+      run?.();
+      return actual.disposeWorktree(...args);
+    },
+    disposeOwnedWorktree: (opts: Parameters<typeof actual.disposeOwnedWorktree>[0]) =>
+      actual.disposeOwnedWorktree({
+        ...opts,
+        inUse: () => {
+          const run = beforeNextDispose.run;
+          beforeNextDispose.run = null;
+          run?.();
+          return opts.inUse ? opts.inUse() : null;
+        },
+      }),
+  };
+});
 
 function git(args: string[], cwd: string): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] });
@@ -346,6 +417,161 @@ describe('createWorktree — per-task lock (T12506)', () => {
     // Branch untouched.
     expect(git(['log', '--format=%s', 'task/T7006'], projectRoot)).toContain('orphan');
   });
+
+  it('a failed provision removes its fresh worktree before the lock goes, so a concurrent re-spawn is refused and its own worktree is never removed (T14407)', async () => {
+    writeFileSync(join(projectRoot, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
+    git(['add', 'pnpm-lock.yaml'], projectRoot);
+    git(['commit', '-m', 'lockfile'], projectRoot);
+    const projectHash = computeProjectHash(projectRoot);
+    const worktreePath = resolveTaskWorktreePath(projectHash, 'T7011');
+    const respawn = () =>
+      createWorktree(projectRoot, {
+        taskId: 'T7011',
+        lockWorktree: false,
+        skipInstall: true,
+        holder: { sessionId: 'ses_respawn', agentId: 'agent-respawn' },
+      });
+
+    // A re-spawn arrives while the failed call is cleaning up.
+    let duringCleanup: Promise<unknown> | undefined;
+    beforeNextDispose.run = () => {
+      expect(existsSync(worktreePath)).toBe(true);
+      duringCleanup = respawn().catch((e: unknown) => e);
+    };
+    const err = await createWorktree(projectRoot, {
+      taskId: 'T7011',
+      lockWorktree: false,
+      admitInstall: async () => {
+        throw new Error('admission failed');
+      },
+    }).catch((e: unknown) => e);
+
+    expect(err).toMatchObject({
+      message: 'admission failed',
+      freshWorktreeCreated: true,
+      cleanup: { worktreeRemoved: true },
+    });
+    // Refused, not re-attached to the worktree being removed.
+    expect(isWorktreeLockedError(await duringCleanup)).toBe(true);
+    expect(existsSync(worktreePath)).toBe(false);
+    expect(readWorktreeTaskLock(projectHash, 'T7011')).toBeNull();
+
+    // The retry gets its own fresh worktree, and no cleanup is left to remove it.
+    const second = await respawn();
+    expect(second.reused).toBe(false);
+    expect(existsSync(second.path)).toBe(true);
+    expect(readWorktreeTaskLock(projectHash, 'T7011')?.token).toBe(second.lock?.record.token);
+  });
+
+  it('a failed provision disposes under the lock, so a same-holder re-entry cannot take the worktree it is removing (T14489)', async () => {
+    writeFileSync(join(projectRoot, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
+    git(['add', 'pnpm-lock.yaml'], projectRoot);
+    git(['commit', '-m', 'lockfile'], projectRoot);
+    const projectHash = computeProjectHash(projectRoot);
+    const worktreePath = resolveTaskWorktreePath(projectHash, 'T7014');
+    const holder = { sessionId: 'ses_same', agentId: 'agent-same' };
+
+    // Between the ownership check and the removal, the same caller re-enters
+    // the lock. Without the mutex it would get a new token and the removal
+    // would still take the worktree its re-entered lock now owns.
+    let reentered: string | undefined;
+    let reentryErr: unknown;
+    const err = await createWorktree(projectRoot, {
+      taskId: 'T7014',
+      lockWorktree: false,
+      holder,
+      admitInstall: async () => {
+        beforeNextDispose.run = () => {
+          expect(existsSync(worktreePath)).toBe(true);
+          try {
+            reentered = acquireWorktreeTaskLock({ projectHash, taskId: 'T7014', holder }).status;
+          } catch (e) {
+            reentryErr = e;
+          }
+        };
+        throw new Error('admission failed');
+      },
+    }).catch((e: unknown) => e);
+
+    expect(reentered).toBeUndefined();
+    expect(isWorktreeLockedError(reentryErr)).toBe(true);
+    expect(err).toMatchObject({
+      message: 'admission failed',
+      freshWorktreeCreated: true,
+      cleanup: { worktreeRemoved: true, branchDeleted: true },
+    });
+    expect(existsSync(worktreePath)).toBe(false);
+    expect(readWorktreeTaskLock(projectHash, 'T7014')).toBeNull();
+  });
+
+  it('a failed provision keeps the worktree a same-holder retry re-attached meanwhile, and its lock (T14407)', async () => {
+    writeFileSync(join(projectRoot, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
+    git(['add', 'pnpm-lock.yaml'], projectRoot);
+    git(['commit', '-m', 'lockfile'], projectRoot);
+    const projectHash = computeProjectHash(projectRoot);
+    const holder = { sessionId: 'ses_same', agentId: 'agent-same' };
+
+    // While the first attempt waits on admission, the same caller retries,
+    // re-enters the lock (new token) and re-attaches the worktree.
+    let retry: Awaited<ReturnType<typeof createWorktree>> | undefined;
+    const err = await createWorktree(projectRoot, {
+      taskId: 'T7012',
+      lockWorktree: false,
+      holder,
+      admitInstall: async () => {
+        retry = await createWorktree(projectRoot, {
+          taskId: 'T7012',
+          lockWorktree: false,
+          skipInstall: true,
+          holder,
+        });
+        throw new Error('admission failed');
+      },
+    }).catch((e: unknown) => e);
+
+    expect(retry?.lock?.status).toBe('reentered');
+    expect(retry?.reused).toBe(true);
+    expect(err).toMatchObject({
+      message: 'admission failed',
+      freshWorktreeCreated: true,
+      cleanup: { worktreeRemoved: false, branchDeleted: false },
+    });
+    // The retry's checkout, branch and lock all survive the first attempt's failure.
+    expect(existsSync(retry?.path ?? '')).toBe(true);
+    expect(git(['branch', '--list', 'task/T7012'], projectRoot).trim()).not.toBe('');
+    expect(readWorktreeTaskLock(projectHash, 'T7012')?.token).toBe(retry?.lock?.record.token);
+  });
+
+  it('a failed provision removes exactly the worktree it created, never an older checkout of the task (T14407)', async () => {
+    writeFileSync(join(projectRoot, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
+    git(['add', 'pnpm-lock.yaml'], projectRoot);
+    git(['commit', '-m', 'lockfile'], projectRoot);
+    // An older checkout of the same task under another project hash and branch.
+    // `-` sorts before any hex hash, so git lists it first, as a task-id lookup would pick it.
+    const older = join(cleoHome, 'worktrees', '-olderhash', 'T7013');
+    mkdirSync(dirname(older), { recursive: true });
+    git(['worktree', 'add', '-b', 'task/T7013-older', older, 'main'], projectRoot);
+    const olderHead = commitIn(older, 'older.txt', 'older work\n');
+    const fresh = resolveTaskWorktreePath(computeProjectHash(projectRoot), 'T7013');
+
+    const err = await createWorktree(projectRoot, {
+      taskId: 'T7013',
+      lockWorktree: false,
+      admitInstall: async () => {
+        throw new Error('admission failed');
+      },
+    }).catch((e: unknown) => e);
+
+    expect(err).toMatchObject({
+      freshWorktreeCreated: true,
+      cleanup: { worktreeRemoved: true, branchDeleted: true },
+    });
+    expect(existsSync(fresh)).toBe(false);
+    expect(git(['branch', '--list', 'task/T7013'], projectRoot).trim()).toBe('');
+    // The older checkout and its branch are untouched.
+    expect(existsSync(join(older, 'older.txt'))).toBe(true);
+    expect(git(['rev-parse', 'task/T7013-older'], projectRoot).trim()).toBe(olderHead);
+  });
 });
 
 describe('acquireWorktreeTaskLock — holder liveness (T12506)', () => {
@@ -574,5 +800,433 @@ describe('acquireWorktreeTaskLock — holder liveness (T12506)', () => {
       expect(outcomes.filter((o) => o === 'E_WORKTREE_LOCKED')).toHaveLength(5);
     },
     20_000,
+  );
+});
+
+describe('disposeOwnedWorktree — dispose under the task lock (T14407)', () => {
+  let projectRoot: string;
+  let cleoHome: string;
+  let originalCleoHome: string | undefined;
+  let hash: string;
+  const children: ChildProcess[] = [];
+  const holder = { sessionId: 'ses_owner', agentId: 'agent-owner' };
+
+  beforeEach(() => {
+    projectRoot = initTempRepo();
+    cleoHome = mkdtempSync(join(tmpdir(), 'cleo-home-own-'));
+    originalCleoHome = process.env['CLEO_HOME'];
+    process.env['CLEO_HOME'] = cleoHome;
+    hash = computeProjectHash(projectRoot);
+  });
+
+  afterEach(() => {
+    for (const c of children.splice(0)) c.kill('SIGKILL');
+    if (originalCleoHome === undefined) delete process.env['CLEO_HOME'];
+    else process.env['CLEO_HOME'] = originalCleoHome;
+    rmSync(cleoHome, { recursive: true, force: true });
+    rmSync(projectRoot, { recursive: true, force: true });
+  });
+
+  /** Lock the task, then add its worktree on `task/<id>`, as createWorktree does. */
+  function provision(taskId: string): { path: string; branch: string; token: string } {
+    const lock = acquireWorktreeTaskLock({ projectHash: hash, taskId, holder });
+    const path = resolveTaskWorktreePath(hash, taskId);
+    const branch = `task/${taskId}`;
+    git(['worktree', 'add', '-b', branch, path, 'main'], projectRoot);
+    return { path, branch, token: lock.record.token };
+  }
+
+  it('a successor cannot re-enter between the check and the disposal', () => {
+    const { path, branch, token } = provision('T7101');
+    let successorErr: unknown;
+    let successorStatus: string | undefined;
+    const result = disposeOwnedWorktree({
+      projectHash: hash,
+      taskId: 'T7101',
+      worktreePath: path,
+      branch,
+      lockToken: token,
+      reason: 'failed-provision-cleanup',
+      force: true,
+      // Runs after the ownership check, right before the removal: the same
+      // caller re-spawns the task, 60 s later by its clock.
+      inUse: () => {
+        try {
+          successorStatus = acquireWorktreeTaskLock({
+            projectHash: hash,
+            taskId: 'T7101',
+            holder,
+            now: () => Date.now() + 60_000,
+          }).status;
+        } catch (err) {
+          successorErr = err;
+        }
+        return null;
+      },
+    });
+    expect(successorStatus).toBeUndefined();
+    expect(isWorktreeLockedError(successorErr)).toBe(true);
+    expect(result).toMatchObject({ outcome: 'removed', lockReleased: true });
+    expect(existsSync(path)).toBe(false);
+    expect(readWorktreeTaskLock(hash, 'T7101')).toBeNull();
+  });
+
+  it('keeps the worktree when the lock passed to another acquisition', () => {
+    const { path, branch, token } = provision('T7102');
+    releaseWorktreeTaskLock(hash, 'T7102', token);
+    const successor = acquireWorktreeTaskLock({ projectHash: hash, taskId: 'T7102', holder });
+    const result = disposeOwnedWorktree({
+      projectHash: hash,
+      taskId: 'T7102',
+      worktreePath: path,
+      branch,
+      lockToken: token,
+      reason: 'failed-provision-cleanup',
+      force: true,
+    });
+    expect(result).toMatchObject({ outcome: 'kept', lockReleased: false });
+    expect(result.reason).toContain('passed to another acquisition');
+    expect(existsSync(path)).toBe(true);
+    expect(readWorktreeTaskLock(hash, 'T7102')?.token).toBe(successor.record.token);
+  });
+
+  it('keeps the worktree on a path or branch mismatch', () => {
+    const { path, branch, token } = provision('T7103');
+    const base = { projectHash: hash, taskId: 'T7103', lockToken: token, reason: 'r', force: true };
+    const wrongPath = disposeOwnedWorktree({ ...base, worktreePath: projectRoot, branch });
+    expect(wrongPath.outcome).toBe('kept');
+    expect(wrongPath.reason).toContain("is not the task's worktree path");
+    const wrongBranch = disposeOwnedWorktree({ ...base, worktreePath: path, branch: 'task/other' });
+    expect(wrongBranch.outcome).toBe('kept');
+    expect(wrongBranch.reason).toContain("not 'task/other'");
+    expect(existsSync(path)).toBe(true);
+    expect(readWorktreeTaskLock(hash, 'T7103')?.token).toBe(token);
+  });
+
+  /** Plant an old-release file (CLEO v2026.11.1 holder format) naming `pid`. */
+  function plantLegacy(path: string, pid: number, token = 'old-release'): string {
+    const raw = JSON.stringify({
+      token,
+      pid,
+      processStartedAt: readProcessStartTime(pid),
+      threadId: 0,
+    });
+    writeFileSync(path, raw);
+    return raw;
+  }
+
+  /** `.reclaim` path of a task's lock. */
+  const reclaimOf = (taskId: string): string =>
+    `${resolveWorktreeTaskLockPath(hash, taskId)}.reclaim`;
+
+  /** A live process's pid (killed after the test). */
+  function livePid(): number {
+    const p = spawn('sleep', ['60'], { stdio: 'ignore' });
+    children.push(p);
+    if (p.pid === undefined) throw new Error('could not spawn');
+    return p.pid;
+  }
+
+  it('a live old-release .reclaim blocks a new-release transition and is never removed (T14491)', () => {
+    const { token } = provision('T7104');
+    const raw = plantLegacy(reclaimOf('T7104'), livePid());
+    let ran = false;
+    const hold = withWorktreeTaskLockHeld(hash, 'T7104', token, () => {
+      ran = true;
+    });
+    expect(hold).toMatchObject({ held: false });
+    expect(ran).toBe(false);
+    expect(readFileSync(reclaimOf('T7104'), 'utf-8')).toBe(raw);
+  });
+
+  it('a dead .reclaim is broken through the old breaker protocol, then the new release proceeds (T14491)', () => {
+    const { token } = provision('T7106b');
+    plantLegacy(reclaimOf('T7106b'), deadPid());
+    expect(heartbeatWorktreeTaskLock(hash, 'T7106b', token)?.token).toBe(token);
+    expect(existsSync(reclaimOf('T7106b'))).toBe(false);
+    expect(existsSync(`${reclaimOf('T7106b')}.break`)).toBe(false);
+  });
+
+  it('a live old-release breaker blocks the break: neither file is removed (T14491)', () => {
+    const { token } = provision('T7109');
+    // Old breaker B is mid-break of dead X (it compared X and is about to unlink it).
+    const deadX = plantLegacy(reclaimOf('T7109'), deadPid(), 'dead-x');
+    const breakerB = plantLegacy(`${reclaimOf('T7109')}.break`, livePid(), 'breaker-b');
+    expect(withWorktreeTaskLockHeld(hash, 'T7109', token, () => 1)).toMatchObject({
+      held: false,
+    });
+    expect(readFileSync(reclaimOf('T7109'), 'utf-8')).toBe(deadX);
+    expect(readFileSync(`${reclaimOf('T7109')}.break`, 'utf-8')).toBe(breakerB);
+    // B finishes its break (unlinks X, then its breaker): the new release proceeds,
+    // and B's earlier comparison was of X, never of a file the new release created.
+    rmSync(reclaimOf('T7109'));
+    rmSync(`${reclaimOf('T7109')}.break`);
+    expect(withWorktreeTaskLockHeld(hash, 'T7109', token, () => 1)).toMatchObject({
+      held: true,
+    });
+  });
+
+  it('a dead foreign breaker refuses with an actionable fix and both files are kept (T14491)', () => {
+    const lockPath = resolveWorktreeTaskLockPath(hash, 'T7110');
+    mkdirSync(dirname(lockPath), { recursive: true });
+    const deadX = plantLegacy(reclaimOf('T7110'), deadPid(), 'dead-x');
+    const deadB = plantLegacy(`${reclaimOf('T7110')}.break`, deadPid(), 'dead-b');
+    let caught: unknown;
+    try {
+      acquireWorktreeTaskLock({ projectHash: hash, taskId: 'T7110', holder });
+    } catch (err) {
+      caught = err;
+    }
+    expect(isWorktreeLockedError(caught)).toBe(true);
+    if (isWorktreeLockedError(caught)) {
+      expect(caught.reason).toBe('lock-unavailable');
+      expect(caught.fix).toContain(`rm '${reclaimOf('T7110')}.break'`);
+      expect(caught.fix).toContain('Stop every older CLEO process');
+    }
+    expect(readFileSync(reclaimOf('T7110'), 'utf-8')).toBe(deadX);
+    expect(readFileSync(`${reclaimOf('T7110')}.break`, 'utf-8')).toBe(deadB);
+  });
+
+  it('a live replacement of a dead .reclaim made after the dead check is never unlinked (T14491)', () => {
+    const { token } = provision('T7111');
+    plantLegacy(reclaimOf('T7111'), deadPid(), 'dead-x');
+    let liveZ = '';
+    // Right after the new release reads dead X: an old breaker breaks X and an
+    // old process creates live Z (a new inode) before the new release acts.
+    afterLegacyRead.marker = 'dead-x';
+    afterLegacyRead.skip = 0;
+    afterLegacyRead.run = () => {
+      rmSync(reclaimOf('T7111'));
+      liveZ = plantLegacy(reclaimOf('T7111'), livePid(), 'live-z');
+    };
+    expect(withWorktreeTaskLockHeld(hash, 'T7111', token, () => 1)).toMatchObject({
+      held: false,
+    });
+    expect(afterLegacyRead.run).toBeNull(); // the swap happened
+    expect(readFileSync(reclaimOf('T7111'), 'utf-8')).toBe(liveZ);
+    expect(existsSync(`${reclaimOf('T7111')}.break`)).toBe(false);
+  });
+
+  it('between the re-check under the breaker and the unlink, no old process can replace the dead .reclaim (T14491)', () => {
+    const { token } = provision('T7112');
+    plantLegacy(reclaimOf('T7112'), deadPid(), 'dead-x');
+    const attempts: string[] = [];
+    const oldTake = (path: string): void => {
+      try {
+        closeSync(openSync(path, 'wx'));
+        attempts.push(`created ${path}`);
+      } catch (err) {
+        attempts.push((err as NodeJS.ErrnoException).code ?? 'error');
+      }
+    };
+    // The second read of dead X is the re-check under this release's breaker;
+    // right after it, an old breaker and an old acquirer try their protocol steps.
+    afterLegacyRead.marker = 'dead-x';
+    afterLegacyRead.skip = 1;
+    afterLegacyRead.run = () => {
+      oldTake(`${reclaimOf('T7112')}.break`); // an old breaker
+      oldTake(reclaimOf('T7112')); // an old acquirer
+    };
+    expect(heartbeatWorktreeTaskLock(hash, 'T7112', token)?.token).toBe(token);
+    expect(afterLegacyRead.run).toBeNull();
+    expect(attempts).toEqual(['EEXIST', 'EEXIST']);
+  });
+
+  it('a new-release hold owns .reclaim the way an old release takes it, so an old release is refused (T14491)', () => {
+    const { token } = provision('T7108');
+    const legacyPath = reclaimOf('T7108');
+    let oldReleaseCode: string | undefined;
+    let held: WorktreeLockRecord | undefined;
+    let holderRaw = '';
+    const hold = withWorktreeTaskLockHeld(hash, 'T7108', token, (record) => {
+      held = record;
+      // What v2026.11.1 does to take its mutex: O_EXCL create.
+      try {
+        closeSync(openSync(legacyPath, 'wx'));
+      } catch (err) {
+        oldReleaseCode = (err as NodeJS.ErrnoException).code;
+      }
+      // ...and what it reads to judge the holder: this live pid and its start time.
+      holderRaw = readFileSync(legacyPath, 'utf-8');
+    });
+    expect(hold.held).toBe(true);
+    expect(held?.token).toBe(token);
+    expect(oldReleaseCode).toBe('EEXIST');
+    expect(holderRaw).toContain(`"pid":${process.pid}`);
+    expect(holderRaw).toContain(JSON.stringify(readProcessStartTime(process.pid)));
+    expect(existsSync(legacyPath)).toBe(false); // released with the hold
+  });
+
+  // T14491: the mutex is an OS lock on an open descriptor. These run a real
+  // second process: the BUILT package for the dispose, the native loader for
+  // the raw lock.
+  const distDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../dist');
+  const nativeLoader = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    '../../../../crates/worktree-napi/index.cjs',
+  );
+
+  it.skipIf(!existsSync(join(distDir, 'worktree-dispose.js')))(
+    'a holder killed mid-dispose frees the mutex at once: a successor acquires immediately (T14491)',
+    async () => {
+      const taskId = 'T7105';
+      const path = resolveTaskWorktreePath(hash, taskId);
+      const branch = `task/${taskId}`;
+      const script = `
+        import { execFileSync } from 'node:child_process';
+        import { acquireWorktreeTaskLock } from ${JSON.stringify(join(distDir, 'worktree-lock.js'))};
+        import { disposeOwnedWorktree } from ${JSON.stringify(join(distDir, 'worktree-dispose.js'))};
+        const lock = acquireWorktreeTaskLock({
+          projectHash: ${JSON.stringify(hash)},
+          taskId: ${JSON.stringify(taskId)},
+          holder: { sessionId: 'ses_dying', agentId: 'agent-dying' },
+        });
+        execFileSync('git', ['worktree', 'add', '-b', ${JSON.stringify(branch)}, ${JSON.stringify(path)}, 'main'], {
+          cwd: ${JSON.stringify(projectRoot)},
+          stdio: 'ignore',
+        });
+        disposeOwnedWorktree({
+          projectHash: ${JSON.stringify(hash)},
+          taskId: ${JSON.stringify(taskId)},
+          worktreePath: ${JSON.stringify(path)},
+          branch: ${JSON.stringify(branch)},
+          lockToken: lock.record.token,
+          reason: 'failed-provision-cleanup',
+          force: true,
+          // Mid-dispose, under the mutex: report, then hang until killed.
+          inUse: () => {
+            process.stdout.write('HOLDING');
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+            return null;
+          },
+        });`;
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        env: { ...process.env, CLEO_HOME: cleoHome },
+        stdio: ['ignore', 'pipe', 'inherit'],
+      });
+      children.push(child);
+      const exited = new Promise<void>((done) => child.on('exit', () => done()));
+      await new Promise<void>((done, fail) => {
+        let out = '';
+        child.stdout?.on('data', (d: Buffer) => {
+          out += d.toString();
+          if (out.includes('HOLDING')) done();
+        });
+        child.on('exit', (code) => fail(new Error(`holder exited early (${code}): ${out}`)));
+      });
+
+      // While the holder is mid-dispose, a successor is refused.
+      const successor = { sessionId: 'ses_next', agentId: 'agent-next' };
+      expect(() =>
+        acquireWorktreeTaskLock({ projectHash: hash, taskId, holder: successor }),
+      ).toThrow(expect.objectContaining({ code: BRANCH_LOCK_ERROR_CODES.E_WORKTREE_LOCKED }));
+
+      child.kill('SIGKILL');
+      await exited;
+      const started = Date.now();
+      const lock = acquireWorktreeTaskLock({ projectHash: hash, taskId, holder: successor });
+      // No stale-mutex wait: the OS freed the mutex when the holder died.
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(lock.status).toBe('reclaimed');
+      expect(lock.reclaimReason).toBe('pid-gone');
+      // The killed dispose never reached the removal.
+      expect(existsSync(path)).toBe(true);
+    },
+    30_000,
+  );
+
+  it.skipIf(!existsSync(nativeLoader))(
+    'two processes racing for one mutex: exactly one holds it (T14491)',
+    async () => {
+      const mutexPath = join(cleoHome, 'race.lock.flock');
+      const script = `
+        const { tryLockFile } = require(${JSON.stringify(nativeLoader)});
+        const start = Number(process.argv[1]);
+        while (Date.now() < start) {}
+        const handle = tryLockFile(${JSON.stringify(mutexPath)});
+        process.stdout.write(handle ? 'HELD' : 'BUSY');
+        setTimeout(() => handle?.release(), 3000);`;
+      const start = Date.now() + 1500;
+      const runs = Array.from({ length: 2 }, () => {
+        const child = spawn(process.execPath, ['-e', script, String(start)], {
+          stdio: ['ignore', 'pipe', 'inherit'],
+        });
+        children.push(child);
+        return new Promise<string>((done) => {
+          let out = '';
+          child.stdout?.on('data', (d: Buffer) => {
+            out += d.toString();
+            if (out === 'HELD' || out === 'BUSY') done(out);
+          });
+          child.on('exit', () => done(out));
+        });
+      });
+      const outcomes = await Promise.all(runs);
+      expect(outcomes.sort()).toEqual(['BUSY', 'HELD']);
+    },
+    20_000,
+  );
+
+  it('a session-end release cannot free the lock for a successor while a dispose holds it (T14407)', () => {
+    const { path, branch, token } = provision('T7106');
+    let released: WorktreeLockRecord[] | undefined;
+    let successorErr: unknown;
+    let successorToken: string | undefined;
+    const result = disposeOwnedWorktree({
+      projectHash: hash,
+      taskId: 'T7106',
+      worktreePath: path,
+      branch,
+      lockToken: token,
+      reason: 'failed-provision-cleanup',
+      force: true,
+      // Right before the removal: the owner's session ends, then another
+      // session spawns the task.
+      inUse: () => {
+        released = releaseWorktreeTaskLocksForSession(hash, holder.sessionId);
+        try {
+          successorToken = acquireWorktreeTaskLock({
+            projectHash: hash,
+            taskId: 'T7106',
+            holder: { sessionId: 'ses_next', agentId: 'agent-next' },
+          }).record.token;
+        } catch (err) {
+          successorErr = err;
+        }
+        return null;
+      },
+    });
+    expect(released).toEqual([]);
+    expect(successorToken).toBeUndefined();
+    expect(isWorktreeLockedError(successorErr)).toBe(true);
+    expect(result).toMatchObject({ outcome: 'removed', lockReleased: true });
+    expect(readWorktreeTaskLock(hash, 'T7106')).toBeNull();
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'an EACCES lookup keeps the worktree and its lock instead of reporting it gone (T14407)',
+    () => {
+      const { path, branch, token } = provision('T7107');
+      const parent = dirname(path);
+      chmodSync(parent, 0o000);
+      let result: ReturnType<typeof disposeOwnedWorktree>;
+      try {
+        result = disposeOwnedWorktree({
+          projectHash: hash,
+          taskId: 'T7107',
+          worktreePath: path,
+          branch,
+          lockToken: token,
+          reason: 'failed-provision-cleanup',
+          force: true,
+        });
+      } finally {
+        chmodSync(parent, 0o755);
+      }
+      expect(result).toMatchObject({ outcome: 'kept', lockReleased: false });
+      expect(result.reason).toContain('could not be looked up');
+      expect(existsSync(path)).toBe(true);
+      expect(readWorktreeTaskLock(hash, 'T7107')?.token).toBe(token);
+    },
   );
 });

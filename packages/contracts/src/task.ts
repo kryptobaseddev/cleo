@@ -74,6 +74,9 @@ export type TaskType = 'saga' | 'epic' | 'task' | 'subtask';
  */
 export type TaskKind = 'work' | 'research' | 'experiment' | 'bug' | 'spike' | 'release';
 
+/** Provenance of a stored pipeline stage; legacy rows without evidence are unknown. */
+export type TaskPipelineStageSource = 'explicit' | 'inherited' | 'default' | 'unknown';
+
 /**
  * Task scope axis — granularity of work. Orthogonal to {@link TaskType} and
  * {@link TaskKind}. Defaults to `'feature'`.
@@ -143,6 +146,40 @@ export type VerificationAgent =
   | 'cleanup'
   | 'security'
   | 'docs';
+
+/**
+ * The only blockers a closure waiver may clear (T14812): a PR the evidence
+ * check cannot verify, and criteria with no evidence link. No other gate, and
+ * no project-wide switch, can be waived this way.
+ */
+export const CLOSURE_WAIVER_GATES = ['pr-unverified', 'ac-mapping-needed'] as const;
+
+/** A blocker a closure waiver may clear. */
+export type ClosureWaiverGate = (typeof CLOSURE_WAIVER_GATES)[number];
+
+/** Shortest reason a closure waiver accepts, after trimming. */
+export const CLOSURE_WAIVER_MIN_REASON = 20;
+
+/**
+ * An approved closure waiver (T14812), recorded by
+ * `cleo verify <id> --waive <gate> --approved-by <name> --reason "<text>"`.
+ * The task still closes through `cleo complete`; the record marks it as
+ * closed-by-waiver. It is never evidence that the work was implemented.
+ */
+export interface ClosureWaiver {
+  /** Waiver id, the `waiver:<id>` evidence atom. */
+  id: string;
+  /** The blocker waived. */
+  gate: ClosureWaiverGate;
+  /** Who approved the waiver. */
+  approvedBy: string;
+  /** Why, in the approver's words. */
+  reason: string;
+  /** Who recorded it. */
+  recordedBy: string;
+  /** ISO 8601 time it was recorded. */
+  recordedAt: string;
+}
 
 /** Verification gate names. */
 export type VerificationGate =
@@ -704,6 +741,8 @@ export type EvidenceAtom =
        * vouches for a PR that was not itself green.
        */
       descendantPrHeadSha?: string;
+      /** Required PR-head check names when pull_request and push requirements differ (T14602). */
+      pullRequestChecks?: string[];
       /**
        * The merge commit's own run FAILED, but every failing job had already
        * failed on its nearest decided first-parent ancestor: the PR inherited
@@ -725,15 +764,38 @@ export type EvidenceAtom =
        */
       nonTestFailures?: Array<{ name: string; mergeRunId: number }>;
       /**
+       * The merge commit's own run FAILED on tests, but each failing test
+       * file was changed by a later merged PR whose task carries met reviewer
+       * verdicts on that PR's head and whose own text names the test by file
+       * and describe chain: the PR proved the test flaky and fixed it
+       * (T14696). `descendantSha` is a later green main run that includes
+       * that PR and passed the same test files. Each entry records the failing
+       * job's merge-commit run, the test (with its vitest project, when the
+       * run had projects) and the proving PR.
+       */
+      flakeFixedFailures?: Array<{
+        name: string;
+        mergeRunId: number;
+        project?: string;
+        file: string;
+        test: string;
+        proofPr: number;
+        proofTask: string;
+        proofMergeSha: string;
+      }>;
+      /**
        * The merge commit's own run FAILED, but every failing job failed with
-       * no failed test: its runner was cancelled (T14049) or a vitest worker
-       * crashed (T14074). `descendantSha` is the later green main run standing
-       * in. Each job records its failing merge-commit run and the cause.
+       * no failed test: its runner was cancelled (T14049), a vitest worker
+       * crashed (T14074), or the CI infrastructure ended it (T14693: the
+       * runner lost communication, the job exceeded its maximum execution
+       * time, or the runner shut down). `descendantSha` is the later green
+       * main run standing in. Each job records its failing merge-commit run
+       * and the cause.
        */
       untestedFailures?: Array<{
         name: string;
         mergeRunId: number;
-        cause: 'runner-cancel' | 'worker-crash';
+        cause: 'runner-cancel' | 'worker-crash' | 'runner-lost' | 'job-timeout' | 'runner-shutdown';
       }>;
       /**
        * Later default-branch runs the stand-in search looked past before
@@ -757,6 +819,17 @@ export type EvidenceAtom =
        * runs are re-checked.
        */
       workspaceWide?: string;
+      /**
+       * `descendantSha` is the default branch's head at verify time standing
+       * in for a SCOPED change (T14434, owner decision D11241): the merge
+       * commit's red or cancelled run was not the PR's, every required check
+       * was green on the PR head (`descendantPrHeadSha`), and every hunk the
+       * PR added was still there at `descendantSha` and at the head it was
+       * read from. Unlike the T12742 stand-in,
+       * `descendantRange` may hold commits that touched the PR's files or a
+       * CI definition.
+       */
+      currentHead?: boolean;
       /** Task the PR was verified to be linked to (T12634). */
       taskId?: string;
       /** Component PR the task is linked through; its CI ran as this integration PR's (T12671). */
@@ -967,6 +1040,11 @@ export interface TaskVerification {
    * @defaultValue undefined
    */
   initializedAt?: string | null;
+  /**
+   * Approved closure waivers (T14812). A task with any is closed by waiver:
+   * `cleo show` and `cleo verify` list them.
+   */
+  closedByWaiver?: ClosureWaiver[];
 }
 
 /** Task provenance tracking. */

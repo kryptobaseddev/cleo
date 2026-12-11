@@ -10,6 +10,25 @@
   ],
   "additionalProperties": false,
   "properties": {
+    "review": {
+      "type": "object",
+      "description": "Per-AC PR review settings (T14372).",
+      "additionalProperties": false,
+      "properties": {
+        "workers": {
+          "type": "object",
+          "description": "Dispatched reviewer workers (T14372).",
+          "additionalProperties": false,
+          "properties": {
+            "counted": {
+              "type": "boolean",
+              "default": false,
+              "description": "Owner decision only: let `cleo review dispatch --execute --counted` send reviewers whose verdicts count toward a merge. Off, every dispatch is shadow. Sealed by the owner in .cleo/owner-settings.json (`cleo config set review.workers.counted true`, T14403); a value here is ignored."
+            }
+          }
+        }
+      }
+    },
     "resources": {
       "type": "object",
       "description": "Resource governor and monitor settings (T11994). resources.agentSession sets the spawned agent-session budget (T14227).",
@@ -29,7 +48,7 @@
         "headroomMb": {
           "type": "integer",
           "minimum": 0,
-          "description": "Free-memory headroom in MiB for the resource monitor's degraded mode (PSI absent). Default 256. The agent-session budget uses resources.agentSession.headroomMb."
+          "description": "Free-memory headroom in MiB for the resource monitor's degraded mode (PSI absent). Default 256."
         },
         "heavyCommandHook": {
           "type": "string",
@@ -44,17 +63,17 @@
             "maxSessions": {
               "type": "integer",
               "minimum": 1,
-              "description": "Fixed agent-session budget; replaces the free-memory and CPU formula as a floor and a ceiling."
+              "description": "The agent-session budget: how many spawned sessions hold a lease at once (default max(1, cpus - 2)). Only critical memory stops a spawn (T14283)."
             },
             "estRamMb": {
               "type": "integer",
               "minimum": 1,
-              "description": "RAM one spawned agent session is assumed to use, in MiB (default 4096)."
+              "description": "Deprecated and ignored since T14283 (the budget is a lease count); accepted with a deprecation note for one release."
             },
             "headroomMb": {
               "type": "integer",
               "minimum": 0,
-              "description": "RAM kept free for the OS when the agent-session budget is computed, in MiB (default 2048). Separate from resources.headroomMb."
+              "description": "Deprecated and ignored since T14283 (the budget is a lease count); accepted with a deprecation note for one release."
             }
           }
         }
@@ -1066,11 +1085,63 @@
         }
       }
     },
-    "orchestrator": {
+    "orchestrate": {
       "type": "object",
-      "description": "Orchestrator agent configuration. Only contextThresholds.{warning,critical} are consumed (T109).",
+      "description": "Orchestration settings (T14356). contextThresholds moved here from the legacy orchestrator key (T14375).",
       "additionalProperties": false,
       "properties": {
+        "workerPolicy": {
+          "type": "object",
+          "description": "Project worker instructions and verification placement; explicit owner instructions win and evidence remains mandatory.",
+          "additionalProperties": false,
+          "properties": {
+            "verification": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["full", "local"],
+              "properties": {
+                "full": { "enum": ["local", "ci"], "description": "Where build, full tests, whole-project lint and typecheck run." },
+                "local": { "enum": ["single-file", "affected"], "description": "Scope of local iteration checks." }
+              }
+            },
+            "instructions": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "allOf": [
+                  { "pattern": "\\S" },
+                  { "pattern": "^(?!\\s*#)[^\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]+$" }
+                ]
+              }
+            }
+          }
+        },
+        "leadMailbox": {
+          "type": "object",
+          "description": "Project lead AgentMBX mailbox, recorded by cleo init with leadWorker.v1 on and agentmbx installed (T14379).",
+          "additionalProperties": false,
+          "required": ["name", "projectId", "cli"],
+          "properties": {
+            "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,39}$" },
+            "projectId": { "type": "string" },
+            "cli": { "type": "string", "description": "AgentMBX provider CLI the lead claims it from." }
+          }
+        },
+        "leadWorker": {
+          "type": "object",
+          "description": "Lead/worker split (epic T14351).",
+          "additionalProperties": false,
+          "properties": {
+            "v1": {
+              "type": "boolean",
+              "default": false,
+              "description": "Leads spawn with write and network tools stripped; workers return a WorkerReport with proof."
+            }
+          }
+        },
         "contextThresholds": {
           "type": "object",
           "description": "Context window usage thresholds that trigger orchestrator actions. Values are percentages of context window capacity.",

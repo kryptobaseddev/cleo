@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/studio",
-  "version": "2026.10.27",
+  "version": "2026.12.3",
   "description": "CLEO Studio — unified web portal for Nexus, Brain, and Tasks visualization",
   "type": "module",
   "private": false,
@@ -30,6 +30,7 @@
     "@cleocode/contracts": "workspace:*",
     "jsonc-parser": "^3.3.1",
     "@cleocode/core": "workspace:*",
+    "@cleocode/lafs": "workspace:*",
     "@cleocode/runtime": "workspace:*",
     "loro-crdt": "*",
     "llmtxt": "^2026.5.15",

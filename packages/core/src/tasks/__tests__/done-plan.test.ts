@@ -30,6 +30,7 @@ import {
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import type { EvidenceAtom, VerificationGate } from '@cleocode/contracts';
+import type { ProjectContext } from '@cleocode/contracts/project-context.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // T13964: scripted memory pressure must never run the host's real top/ps probe.
@@ -86,6 +87,15 @@ const deps: ChangeSetDeps = {
   listTaskDecisions: async () => [],
   env: {},
 };
+
+const retryFlagCases = [
+  { runTyped: false, satisfies: undefined, flags: '' },
+  { runTyped: true, satisfies: undefined, flags: ' --run-typed' },
+  { runTyped: false, satisfies: 'all', flags: ' --satisfies all' },
+  { runTyped: true, satisfies: 'all', flags: ' --run-typed --satisfies all' },
+  { runTyped: false, satisfies: ['AC1'], flags: ' --satisfies AC1' },
+  { runTyped: true, satisfies: ['AC1'], flags: ' --run-typed --satisfies AC1' },
+] as const;
 
 let env: TestDbEnv;
 let root: string;
@@ -325,16 +335,57 @@ describe('a checkout detached at the change-set commit measures the cited tree (
     expect(codes(plan)).not.toContain('dirty-tree');
   });
 
-  it('a checkout one commit behind the tip is refused with the switch remedy', async () => {
+  it.each(retryFlagCases)('a branch checkout remedy preserves flags "$flags"', async ({
+    runTyped,
+    satisfies,
+    flags,
+  }) => {
     const id = await seedTask(['Change src/a.ts to return 2']);
     commitOnTaskBranch(id);
     writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 3;\n');
     git(root, ['commit', '-q', '-am', `${id}: change a again`]);
     git(root, ['switch', '-q', '--detach', `task/${id}~1`]);
 
-    const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+    const plan = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      deps,
+      runTyped,
+      satisfies,
+    });
+    expect(plan.changeSet.source).toBe('branch');
     const refusal = plan.blockers.find((b) => b.code === 'checkout-required');
-    expect(refusal?.next?.command).toContain(`switch task/${id}`);
+    expect(refusal?.next?.command).toBe(
+      `git -C ${root} switch task/${id} && cd ${root} && cleo done ${id}${flags}`,
+    );
+    expect(plan.ready).toBe(false);
+  });
+
+  it.each(retryFlagCases)('a commit checkout remedy preserves flags "$flags"', async ({
+    runTyped,
+    satisfies,
+    flags,
+  }) => {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 2;\n');
+    git(root, ['commit', '-q', '-am', `${id}: land change`]);
+    git(root, ['push', '-q', 'origin', 'main']);
+    const sha = git(root, ['rev-parse', 'HEAD']);
+    git(root, ['switch', '-q', '--detach', 'HEAD~1']);
+
+    const plan = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      deps,
+      commit: sha,
+      runTyped,
+      satisfies,
+    });
+    expect(plan.changeSet.source).toBe('commit');
+    const refusal = plan.blockers.find((b) => b.code === 'checkout-required');
+    expect(refusal?.next?.command).toBe(
+      `git -C ${root} switch --detach origin/main && cd ${root} && cleo done ${id} --commit ${sha}${flags}`,
+    );
     expect(plan.ready).toBe(false);
   });
 
@@ -434,13 +485,17 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
     return deriveTaskEvidence(id, { projectRoot: root, cwd: root, satisfies: 'all', deps: prDeps });
   }
 
-  async function mergedPrSetup(optIn: boolean, prepare?: (id: string) => Promise<void>) {
+  async function mergedPrSetup(
+    optIn: boolean,
+    prepare?: (id: string) => Promise<void>,
+    mergeMode: '--squash' | '--no-ff' = '--squash',
+  ) {
     const id = await seedTask(['Change src/a.ts to return 2']);
     if (prepare) await prepare(id);
     commitOnTaskBranch(id);
     git(root, ['switch', '-q', 'main']);
-    git(root, ['merge', '-q', '--squash', `task/${id}`]);
-    git(root, ['commit', '-q', '-m', `${id}: squash (#42)`]);
+    git(root, ['merge', '-q', mergeMode, `task/${id}`, '-m', `${id}: merge (#42)`]);
+    if (mergeMode === '--squash') git(root, ['commit', '-q', '-m', `${id}: squash (#42)`]);
     const merge = git(root, ['rev-parse', 'HEAD']);
     const ctxPath = join(root, '.cleo', 'project-context.json');
     const ctx = JSON.parse(readFileSync(ctxPath, 'utf-8')) as Record<string, unknown>;
@@ -492,6 +547,46 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
     };
     return { id, prDeps };
   }
+
+  it.each([
+    'unstaged',
+    'staged',
+  ])('T14517: refuses a detached merge checkout with a %s tracked edit', async (edit) => {
+    const { id, prDeps } = await mergedPrSetup(false);
+    const merge = git(root, ['rev-parse', 'HEAD']);
+    git(root, ['switch', '-q', '--detach', merge]);
+    writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 4;\n');
+    if (edit === 'staged') git(root, ['add', 'src/a.ts']);
+
+    const plan = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      satisfies: 'all',
+      deps: prDeps,
+    });
+    expect(plan.changeSet).toMatchObject({ source: 'pr', mergeCommitSha: merge });
+    expect(plan.blockers.map((b) => b.code)).not.toContain('checkout-required');
+    const dirty = plan.blockers.find((b) => b.code === 'dirty-tree');
+    expect(dirty).toMatchObject({
+      message: expect.stringContaining('uncommitted tracked changes'),
+      // T14523: a local commit would still contain the merge, so the remedy
+      // stashes the unreviewed edits rather than committing them.
+      next: { command: expect.stringContaining('stash push') },
+    });
+    expect(dirty?.next?.command).not.toContain('commit');
+    expect(plan.ready).toBe(false);
+  });
+
+  it('T14517: allows untracked worktree-include files in a detached merge checkout', async () => {
+    const { id, prDeps } = await mergedPrSetup(false);
+    git(root, ['switch', '-q', '--detach', 'HEAD']);
+    writeFileSync(join(root, '.npmrc'), 'registry=https://registry.npmjs.org/\n');
+
+    const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps: prDeps });
+    expect(plan.changeSet.source).toBe('pr');
+    expect(plan.blockers.map((b) => b.code)).not.toContain('checkout-required');
+    expect(plan.blockers.map((b) => b.code)).not.toContain('dirty-tree');
+  });
 
   describe('T13495: a tree-pinned scoped testsPassed after the merge', () => {
     async function record(id: string, treeHash: string | null): Promise<void> {
@@ -817,6 +912,70 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
     }
   });
 
+  it.each([
+    '--squash',
+    '--no-ff',
+  ] as const)('T14512: a stale %s task worktree has one accepted checkout remedy from either tree', async (mergeMode) => {
+    const { id, prDeps } = await mergedPrSetup(true, undefined, mergeMode);
+    const merge = git(root, ['rev-parse', 'HEAD']);
+    const stale = `${root}-wt`;
+    git(root, ['worktree', 'add', '-q', stale, `task/${id}`]);
+    const before = process.cwd();
+    try {
+      await reqAdd(
+        root,
+        id,
+        {
+          kind: 'command',
+          cmd: 'git',
+          args: ['merge-base', '--is-ancestor', merge, 'HEAD'],
+          exitCode: 0,
+          description: 'The typed gate runs on the merged tree',
+          req: 'MERGED-TREE',
+        },
+        env.accessor,
+      );
+      const options = {
+        projectRoot: root,
+        satisfies: 'all' as const,
+        prNumber: 42,
+        runTyped: true,
+        deps: prDeps,
+        previewEvidence: async () => ({ ok: true as const }),
+      };
+      for (const cwd of [root, stale]) {
+        const plan = await deriveTaskEvidence(id, { ...options, cwd });
+        expect(plan.blockers.map((b) => b.code)).toEqual(['checkout-required']);
+        expect(plan.next?.command).toContain(`switch --detach ${merge}`);
+        expect(plan.next?.command).toContain(`cd ${stale} && cleo done ${id}`);
+        expect(plan.next?.command).toContain('--pr 42 --run-typed --satisfies all');
+      }
+      const discovered = await deriveTaskEvidence(id, {
+        ...options,
+        cwd: root,
+        prNumber: undefined,
+      });
+      expect(discovered.next?.command).not.toContain('--pr');
+
+      git(stale, ['switch', '-q', '--detach', merge]);
+      process.chdir(stale);
+      const result = await recordTaskDone(id, {
+        ...options,
+        cwd: stale,
+        steps: { write: async () => engineSuccess({ passed: true }) },
+      });
+      expect(result.success, JSON.stringify(result)).toBe(true);
+      if (result.success) {
+        expect(result.data.plan.changeSet.executionRoot).toBe(stale);
+        expect(result.data.typedGateCount).toBe(1);
+        expect(result.data.toolResults).toEqual([]);
+      }
+    } finally {
+      process.chdir(before);
+      git(root, ['worktree', 'remove', '--force', stale]);
+    }
+  });
+
   it('with evidence.ciSatisfies, testsPassed and qaPassed plan ci:<pr> and no tool runs', async () => {
     const plan = await mergedPrPlan(true);
     expect(plan.changeSet.source).toBe('pr');
@@ -824,6 +983,127 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
     const ev = Object.fromEntries(plan.gates.map((g) => [g.gate, g.evidence]));
     expect(ev['testsPassed']).toBe(`ci:42;satisfies:${plan.taskId}#AC1`);
     expect(ev['qaPassed']).toBe(`ci:42;satisfies:${plan.taskId}#AC1`);
+  });
+
+  it('per-event job lists plan ci:<pr> without falling back to local tool runs (T14577)', async () => {
+    const { id, prDeps } = await mergedPrSetup(true);
+    const ctxPath = join(root, '.cleo', 'project-context.json');
+    const ctx: ProjectContext = JSON.parse(readFileSync(ctxPath, 'utf-8'));
+    ctx.evidence = {
+      ciSatisfies: true,
+      ciChecks: {
+        tests: ['CI'],
+        qa: ['CI'],
+        jobs: {
+          tests: { pullRequest: ['PR affected tests*'], push: ['Full Suite*'] },
+          qa: { pullRequest: ['PR lint'], push: ['Main lint'] },
+        },
+      },
+    };
+    writeFileSync(ctxPath, JSON.stringify(ctx));
+    const plan = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      satisfies: 'all',
+      deps: prDeps,
+    });
+    expect(plan.toolRuns).toEqual([]);
+    expect(plan.gates.find((g) => g.gate === 'testsPassed')?.evidence).toBe(
+      `ci:42;satisfies:${id}#AC1`,
+    );
+    expect(plan.gates.find((g) => g.gate === 'qaPassed')?.evidence).toBe(
+      `ci:42;satisfies:${id}#AC1`,
+    );
+  });
+
+  it.each([
+    undefined,
+    42,
+  ])('a typed-gate fallback preserves caller --pr %s and multi-alias --satisfies', async (prNumber) => {
+    const { id, prDeps } = await mergedPrSetup(true);
+    await reqAdd(
+      root,
+      id,
+      {
+        kind: 'command',
+        cmd: 'node',
+        args: ['-e', '0'],
+        exitCode: 0,
+        description: 'The typed gate passes',
+        req: 'RETRY-1',
+      },
+      env.accessor,
+    );
+    const plan = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      prNumber,
+      satisfies: ['AC1', 'AC2'],
+      deps: prDeps,
+    });
+    expect(plan.changeSet.prNumber).toBe(42);
+    const blocker = plan.blockers.find((b) => b.code === 'typed-gate-not-run');
+    expect(blocker?.next.command).toBe(
+      `cleo verify ${id} --run && cleo done ${id}${prNumber === undefined ? '' : ' --pr 42'} --satisfies AC1,AC2`,
+    );
+  });
+
+  it.each(retryFlagCases)('a PR checkout remedy preserves flags "$flags"', async ({
+    runTyped,
+    satisfies,
+    flags,
+  }) => {
+    const { id, prDeps } = await mergedPrSetup(false);
+    const merge = git(root, ['rev-parse', 'HEAD']);
+    git(root, ['switch', '-q', '--detach', `task/${id}`]);
+    const plan = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      prNumber: 42,
+      runTyped,
+      satisfies,
+      deps: prDeps,
+    });
+    expect(plan.changeSet.source).toBe('pr');
+    const refusal = plan.blockers.find((b) => b.code === 'checkout-required');
+    expect(refusal?.next?.command).toBe(
+      `git -C ${root} switch --detach ${merge} && cleo done ${id} --pr 42${flags}`,
+    );
+  });
+
+  it.each(
+    retryFlagCases.flatMap((options) => [
+      { ...options, prNumber: undefined },
+      { ...options, prNumber: 42 },
+    ]),
+  )('the worktree redirect preserves --pr $prNumber and flags "$flags"', async ({
+    prNumber,
+    runTyped,
+    satisfies,
+    flags,
+  }) => {
+    const { id, prDeps } = await mergedPrSetup(false);
+    const merge = git(root, ['rev-parse', 'HEAD']);
+    git(root, ['branch', '-f', `task/${id}`, merge]);
+    const wt = `${root}-wt space`;
+    git(root, ['worktree', 'add', '-q', wt, `task/${id}`]);
+    try {
+      const plan = await deriveTaskEvidence(id, {
+        projectRoot: root,
+        cwd: root,
+        satisfies,
+        prNumber,
+        runTyped,
+        deps: prDeps,
+      });
+      expect(plan.changeSet.rootSource).toBe('task-worktree');
+      const refusal = plan.blockers.find((b) => b.code === 'run-from-worktree');
+      expect(refusal?.next?.command).toBe(
+        `cd '${wt}' && cleo done ${id}${prNumber === undefined ? '' : ' --pr 42'}${flags}`,
+      );
+    } finally {
+      git(root, ['worktree', 'remove', '--force', wt]);
+    }
   });
 
   it('after merge, an affected-scope testsPassed is superseded: re-planned from merged CI (T12635)', async () => {
@@ -1504,20 +1784,19 @@ describe('affected-scope test runs (T12635, D11150)', () => {
     }
   }, 30_000);
 
-  it('T13133: under memory pressure --plan reports pressure, not a busy budget', async () => {
+  /** The testsPassed run --plan derives while the host sample reads `some`/`full` avg10. */
+  async function planUnderPressure(some: number, full: number) {
     workspaceWithPackages();
     const id = await seedTask(['Change pkgs/a/i.ts']);
     git(root, ['switch', '-q', '-c', `task/${id}`]);
     writeFileSync(join(root, 'pkgs', 'a', 'i.ts'), 'export const x = 4;\n');
     git(root, ['commit', '-q', '-am', `${id}: a`]);
-    const saved = process.env['CLEO_ADMISSION_PRESSURE'];
-    delete process.env['CLEO_ADMISSION_PRESSURE'];
-    const line = { avg10: 40, avg60: 40, avg300: 40, totalUs: 0 };
+    const line = (avg10: number) => ({ avg10, avg60: avg10, avg300: avg10, totalUs: 0 });
     const spy = vi.spyOn(ResourceMonitor.prototype, 'sample').mockResolvedValue({
       sampledAtMs: 1,
       pressureAvailable: true,
       memAvailableBytes: 1024 ** 3,
-      globalPressure: { some: line, full: { avg10: 0, avg60: 0, avg300: 0, totalUs: 0 } },
+      globalPressure: { some: line(some), full: line(full) },
       slicePressure: null,
       walObservations: [],
     });
@@ -1528,17 +1807,28 @@ describe('affected-scope test runs (T12635, D11150)', () => {
         satisfies: 'all',
         deps,
       });
-      expect(plan.toolRuns.find((r) => r.gate === 'testsPassed')).toMatchObject({
-        tool: 'test-affected',
-        command: null,
-        reason: 'scope pending: memory pressure',
-      });
+      return plan.toolRuns.find((r) => r.gate === 'testsPassed');
     } finally {
       spy.mockRestore();
       _resetMemoryGateForTest();
-      if (saved === undefined) delete process.env['CLEO_ADMISSION_PRESSURE'];
-      else process.env['CLEO_ADMISSION_PRESSURE'] = saved;
     }
+  }
+
+  it('T13133: under critical memory pressure --plan reports pressure, not a busy budget', async () => {
+    // Full stall above 10 is critical (T14206): nothing passes the memory latch.
+    expect(await planUnderPressure(40, 20)).toMatchObject({
+      tool: 'test-affected',
+      command: null,
+      reason: 'scope pending: memory pressure',
+    });
+  }, 30_000);
+
+  it('T14206: under non-critical memory pressure the light scope probe passes the latch, so --plan names the command', async () => {
+    // Above the refuse line but no full stall: the one-process vitest config
+    // load is a light run, which the latch admits (T14206 AC3).
+    const run = await planUnderPressure(40, 0);
+    expect(run).toMatchObject({ tool: 'test-affected' });
+    expect(run?.command).toContain('--project @w/a');
   }, 30_000);
 
   it('T13647: a workspace-wide change would mean the full tool:test, so the plan refuses it', async () => {
@@ -2692,5 +2982,116 @@ describe('done --plan readiness matches cleo complete (T14036, T14037)', () => {
     expect(plan.changeSet.warnings.join(' ')).toContain('testsPassed no longer stands');
     const blocker = plan.blockers.find((b) => b.code === 'gate-not-derivable');
     expect(blocker?.message).toContain('its recorded evidence no longer stands');
+  });
+});
+
+describe('closure waivers clear exactly their own blocker (T14812)', () => {
+  const REASON = 'merged before CI existed; the owner confirmed the change shipped';
+  /** The pre-Actions shape: a merged PR cites the task, and the pr: check refuses it. */
+  const preActions = (id: string): ChangeSetDeps => ({
+    ...deps,
+    listMergedPrs: async () => ({
+      ok: true,
+      prs: [{ number: 41, title: `${id}: old change`, body: '', headRefName: 'feat/old' }],
+    }),
+    resolvePr: async () => ({
+      ok: false,
+      codeName: 'E_EVIDENCE_TESTS_FAILED',
+      reason: 'no required check ran on the merge commit',
+    }),
+  });
+
+  it('pr-unverified: the blocker and its derived gate blockers go, the waiver is listed, complete is next', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    const before = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      deps: preActions(id),
+    });
+    expect(before.blockers.map((b) => b.code)).toContain('pr-unverified');
+    expect(before.ready).toBe(false);
+
+    const { recordClosureWaiver } = await import('../closure-waiver.js');
+    const { waiver } = await recordClosureWaiver(
+      {
+        blockerCodes: async () =>
+          (
+            await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps: preActions(id) })
+          ).blockers.map((b) => b.code),
+        taskId: id,
+        gate: 'pr-unverified',
+        approvedBy: 'Keaton',
+        reason: REASON,
+      },
+      root,
+      env.accessor,
+    );
+    const after = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      deps: preActions(id),
+    });
+    expect(after.blockers.map((b) => b.code)).not.toContain('pr-unverified');
+    expect(after.waivers).toEqual([waiver]);
+    expect(after.commands.at(-1)).toBe(`cleo complete ${id}`);
+  });
+
+  it('a waiver on one gate leaves the other blockers standing', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    const { recordClosureWaiver } = await import('../closure-waiver.js');
+    await recordClosureWaiver(
+      {
+        blockerCodes: async () =>
+          (await deriveTaskEvidence(id, { projectRoot: root, cwd: root })).blockers.map(
+            (b) => b.code,
+          ),
+        taskId: id,
+        gate: 'ac-mapping-needed',
+        approvedBy: 'Keaton',
+        reason: REASON,
+      },
+      root,
+      env.accessor,
+    );
+    const plan = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      deps: preActions(id),
+    });
+    expect(plan.blockers.map((b) => b.code)).toContain('pr-unverified');
+  });
+
+  it('ac-mapping-needed on a cancelled task: the waiver settles it and the plan says closed by waiver', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2', 'Handles every edge case']);
+    commitOnTaskBranch(id);
+    await cacheTestPass();
+    await env.accessor.updateTaskFields(id, {
+      status: 'cancelled',
+      cancellationKind: 'abandoned',
+      cancellationReason: 'dropped',
+      pipelineStage: 'cancelled',
+    });
+    const before = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+    expect(before.blockers.map((b) => b.code)).toEqual(['ac-mapping-needed']);
+
+    const { recordClosureWaiver } = await import('../closure-waiver.js');
+    const { waiver } = await recordClosureWaiver(
+      {
+        blockerCodes: async () =>
+          (await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps })).blockers.map(
+            (b) => b.code,
+          ),
+        taskId: id,
+        gate: 'ac-mapping-needed',
+        approvedBy: 'Keaton',
+        reason: REASON,
+      },
+      root,
+      env.accessor,
+    );
+    const after = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+    expect(after.blockers).toEqual([]);
+    expect(after.waivers).toEqual([waiver]);
+    expect(after.readyReason).toContain(`cancelled and closed by waiver ${waiver.id}`);
   });
 });

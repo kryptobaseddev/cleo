@@ -30,7 +30,11 @@ import {
 } from 'node:path';
 import type { LocalFileAttachment } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { computeProjectHash, resolveWorktreeRootForHash } from '@cleocode/paths';
+import {
+  boundedExecOptions,
+  computeProjectHash,
+  resolveWorktreeRootForHash,
+} from '@cleocode/paths';
 import type { KnowledgeGraph, MessageInput } from 'llmtxt/graph';
 import type { ReconstructionResult, VersionDiffSummary, VersionEntry } from 'llmtxt/sdk';
 import type { SimilarityRankResult } from 'llmtxt/similarity';
@@ -1157,13 +1161,17 @@ async function canonicalWorktreeProjectDir(root: string, cwd: string): Promise<s
   if (dirname(checkout) !== base) return null;
   const common = (dir: string): string | null => {
     try {
-      return execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-        cwd: dir,
-        env: discoveryEnv(),
-        encoding: 'utf8',
-        timeout: 10000,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
+      return execFileSync(
+        'git',
+        ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+        boundedExecOptions({
+          cwd: dir,
+          env: discoveryEnv(),
+          encoding: 'utf8',
+          timeout: 10000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      ).trim();
     } catch {
       return null;
     }
@@ -1204,14 +1212,18 @@ async function validatedPublicationPath(
   const worktreeBase = resolveWorktreeRootForHash(computeProjectHash(canonicalRoot));
   const canonicalBase = await canonicalizePath(worktreeBase);
   const probe = (cwd: string, args: string[]): string =>
-    execFileSync('git', args, {
-      cwd,
-      env: discoveryEnv(),
-      encoding: 'utf8',
-      timeout: 10000,
-      maxBuffer: 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd,
+        env: discoveryEnv(),
+        encoding: 'utf8',
+        timeout: 10000,
+        maxBuffer: 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).trim();
   try {
     // Cold path only: ordinary project publication never loads the worktree barrel.
     const { parseWorktreePorcelain } = await import('@cleocode/worktree');
@@ -1327,9 +1339,16 @@ export async function publishDocs(opts: {
     // whose bytes were never mirrored/consolidated fails loudly instead of
     // silently publishing stale legacy bytes.
     const store = createAttachmentStore();
+    // T14288: a slug (live or alias) resolves to the doc's head content.
+    const bySlug = async (slug: string) => {
+      const { resolveDocRef } = await import('./slug-rename.js');
+      const ref = await resolveDocRef(root, slug).catch(() => null);
+      const meta = ref ? await store.getMetadata(ref.ownRow.id, root).catch(() => null) : null;
+      return ref && meta ? { ...meta, sha256: ref.sha256 } : undefined;
+    };
     const metadata = opts.attachmentId
       ? ((await store.getMetadata(opts.attachmentId, root).catch(() => null)) ??
-        (await store.findBySlug(opts.attachmentId, root).catch(() => null))?.metadata)
+        (await bySlug(opts.attachmentId)))
       : (await store.listByOwner('task', opts.ownerId, root).catch(() => [])).sort((a, b) =>
           b.createdAt.localeCompare(a.createdAt),
         )[0];
@@ -1716,15 +1735,24 @@ export interface DocsDriftItem {
   readonly blobName: string;
   /** Project-root-relative path the blob was published to. */
   readonly publishedPath: string;
-  /** SHA-256 of the blob in the manifest (the docs SSoT). */
+  /**
+   * SHA-256 of the blob THIS ledger row published (`lastBlobSha`). Two rows of
+   * one owner at different blobs show different values here (T14633).
+   */
   readonly blobSha: string;
+  /**
+   * SHA-256 of the doc's current head blob in the manifest (the docs SSoT),
+   * which drift is judged against. Equals {@link blobSha} when the row
+   * published the head; falls back to it when the manifest lacks the blob.
+   */
+  readonly headBlobSha: string;
   /** SHA-256 of the file at `publishedPath`, or `null` when missing. */
   readonly fileSha: string | null;
   /**
    * Drift classification:
-   *   - `in-sync`  — blobSha === fileSha
+   *   - `in-sync`  — headBlobSha === fileSha
    *   - `added`    — file exists on disk but no row in the manifest (rare; never set today)
-   *   - `modified` — blobSha !== fileSha and file is present
+   *   - `modified` — headBlobSha !== fileSha and file is present
    *   - `deleted`  — file is missing from disk and from the places below
    *   - `pending-merge` — missing here, present in a canonical CLEO worktree
    *     of the project that has not merged yet (T14135)
@@ -1790,8 +1818,9 @@ export async function statusDocs(opts?: {
 
   const { readFile, stat } = await import('node:fs/promises');
 
-  // Refresh blob shas from the manifest so the ledger drives WHICH paths to
-  // check but the latest manifest drives the authoritative SSoT sha.
+  // The ledger drives WHICH paths to check and reports the blob each row
+  // published; the latest manifest supplies the head sha drift is judged
+  // against (T14633: never report the head as a row's published blob).
   const ownerCache = new Map<string, Map<string, string>>();
   async function getBlobSha(ownerId: string, blobName: string, ledgerSha: string): Promise<string> {
     let perOwner = ownerCache.get(ownerId);
@@ -1808,7 +1837,7 @@ export async function statusDocs(opts?: {
   for (const row of ledger) {
     const filePath = resolvePublishedMirror(root, checkout, row.publishedPath);
 
-    const blobSha = await getBlobSha(row.ownerId, row.blobName, row.lastBlobSha);
+    const headBlobSha = await getBlobSha(row.ownerId, row.blobName, row.lastBlobSha);
 
     let fileSha: string | null = null;
     let exists = false;
@@ -1837,12 +1866,12 @@ export async function statusDocs(opts?: {
       } else if (elsewhere.kind === 'default-branch') {
         fileSha = elsewhere.sha256;
         source = elsewhere.source;
-        drift = fileSha === blobSha ? 'in-sync' : 'modified';
+        drift = fileSha === headBlobSha ? 'in-sync' : 'modified';
       } else {
         source = elsewhere.source;
         drift = 'pending-merge';
       }
-    } else if (fileSha === blobSha) {
+    } else if (fileSha === headBlobSha) {
       drift = 'in-sync';
     } else {
       drift = 'modified';
@@ -1852,7 +1881,8 @@ export async function statusDocs(opts?: {
       ownerId: row.ownerId,
       blobName: row.blobName,
       publishedPath: row.publishedPath,
-      blobSha,
+      blobSha: row.lastBlobSha,
+      headBlobSha,
       fileSha,
       drift,
       ...(source !== undefined ? { source } : {}),
@@ -1915,13 +1945,17 @@ async function locateUnpulledMirror(
   const repoRel = (sub === '' ? rel : join(sub, rel)).split(sep).join('/');
   for (const ref of gitDefaultBranchRefs(top)) {
     try {
-      const bytes = execFileSync('git', ['show', `${ref}:${repoRel}`], {
-        cwd: top,
-        env: discoveryEnv(),
-        timeout: 10000,
-        maxBuffer: 64 * 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
+      const bytes = execFileSync(
+        'git',
+        ['show', `${ref}:${repoRel}`],
+        boundedExecOptions({
+          cwd: top,
+          env: discoveryEnv(),
+          timeout: 10000,
+          maxBuffer: 64 * 1024 * 1024,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      );
       return {
         kind: 'default-branch',
         sha256: createHash('sha256').update(bytes).digest('hex'),

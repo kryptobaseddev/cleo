@@ -186,7 +186,6 @@ function humanRenderers(): Record<string, HumanRenderer> {
     'nexus-brain-anchors': r.renderNexusBrainAnchors,
     'nexus-why': r.renderNexusWhy,
     'nexus-impact-full': r.renderNexusImpactFull,
-    'nexus-conduit-scan': r.renderNexusConduitScan,
     'nexus-task-symbols': r.renderNexusTaskSymbols,
     'nexus-search-code': r.renderNexusSearchCode,
     'nexus-contracts-sync': r.renderNexusContractsSync,
@@ -848,6 +847,14 @@ export function cliError(
   meta?: Partial<CliMeta>,
   options?: CliErrorOptions,
 ): void {
+  if (
+    details?.name !== 'E_STORE_IN_USE' &&
+    /E_DB_CORRUPT|SQLITE_CORRUPT|database.*malformed|malformed.*(?:database|schema)/i.test(message)
+  ) {
+    code = 3;
+    // @sync-invariant none:local-only normalize local SQLite failure output without a row write
+    details = { ...details, name: 'E_DB_CORRUPT', fix: 'cleo doctor repair-store' };
+  }
   const ctx = getFormatContext();
   const outputMode = getOutputMode();
 

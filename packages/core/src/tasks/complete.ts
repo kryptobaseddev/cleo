@@ -9,6 +9,8 @@ import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   AcceptanceGate,
+  ClosureWaiver,
+  DisposeWorktreeResult,
   KnowledgeCoverage,
   Task,
   TaskRecord,
@@ -26,7 +28,6 @@ import { compactKnowledgeCoverage } from '../doctor/knowledge-summary.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
-import { getIvtrState, type IvtrPhase } from '../lifecycle/ivtr-loop.js';
 import { requiresStagedPipeline } from '../lifecycle/kind-requirements.js';
 import { getLogger } from '../logger.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
@@ -56,9 +57,11 @@ import {
 } from './ac-coverage-gate.js';
 import { type AcCoverageAccessor, completionCoverageAccessor } from './ac-table.js';
 import { assertCancelledChildrenWaived } from './cancelled-child-waiver.js';
+import { closureWaiversOf } from './closure-waiver.js';
+import type { MergedCiOutcome } from './complete-ci.js';
 import { buildRollupEvidence, isCoordinationParent } from './coordination-parent.js';
 import { createAcceptanceEnforcement } from './enforcement.js';
-import { stageGateModeFrom } from './epic-enforcement.js';
+import { epicStageBlockers, stageGateModeFrom, stageGateRemedy } from './epic-enforcement.js';
 import { revalidateEvidence, taskEvidenceKindReport } from './evidence.js';
 import { taskEvidenceAtoms } from './evidence-paths.js';
 import { readAllowCachedGates } from './gate-result-cache.js';
@@ -125,6 +128,8 @@ export interface CompleteTaskOptions {
    * @task T10509
    */
   waiveReason?: string;
+  /** Who approved the {@link waiveAc} waiver (T14812); recorded in the audit row. */
+  waiveApprovedBy?: string;
   /**
    * Reason for waiving the `E_CANCELLED_CHILD_NO_WAIVER` gate (PM-Core V2
    * design-point 4). When a parent has `cancelled` children, completion is
@@ -164,8 +169,8 @@ export interface CompleteTaskOptions {
    */
   expectedUpdatedAt?: string;
   /**
-   * Skip worktree integration (`cleo complete --no-integrate`): the task
-   * branch and worktree are left exactly as they are (T14053).
+   * Skip worktree merging (`cleo complete --no-integrate`). Terminal-task
+   * cleanup still releases locks and removes proven-safe worktrees, keeping branches.
    */
   noIntegrate?: boolean;
 }
@@ -210,6 +215,8 @@ export interface CompleteTaskResult {
    * when the integration helper could not load.
    */
   integration?: WorktreeIntegrationOutcome;
+  /** Terminal-task cleanup receipts; every branch is retained. */
+  worktreeRelease?: DisposeWorktreeResult[];
 }
 
 interface CompletionEnforcement {
@@ -336,6 +343,7 @@ async function enforceAcCoverageGate(
   options: CompleteTaskOptions,
   projectRoot: string,
   accessor: AcCoverageAccessor,
+  closureWaiver?: ClosureWaiver,
 ): Promise<void> {
   // 1. Validate `--waive-ac` arrives with a reason. Operators that pass
   //    `--waive-ac` alone get a hard rejection — the reason is the
@@ -394,6 +402,27 @@ async function enforceAcCoverageGate(
     return;
   }
 
+  // 3b. T14812: an approved ac-mapping-needed closure waiver stands in for the
+  //     per-criterion evidence on this task only. It is audited next to the
+  //     --waive-ac rows, and the task is marked closed-by-waiver.
+  if (closureWaiver) {
+    await appendAcWaiverAudit(
+      {
+        timestamp: new Date().toISOString(),
+        taskId: options.taskId,
+        waivedAcs: coverage.unsatisfied.map((u) => u.acId),
+        waivedAliases: coverage.unsatisfied.map((u) => u.alias),
+        reason: closureWaiver.reason,
+        actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        unresolvedTokens: [],
+        approvedBy: closureWaiver.approvedBy,
+        closureWaiverId: closureWaiver.id,
+      },
+      projectRoot,
+    );
+    return;
+  }
+
   // 4. Waiver path — resolve the tokens against the task's AC rows,
   //    subtract the waived set from the unsatisfied list, AND require
   //    the residual to be empty. Partial waivers that leave any AC
@@ -419,6 +448,7 @@ async function enforceAcCoverageGate(
         reason: (options.waiveReason ?? '').trim(),
         actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
         unresolvedTokens,
+        ...(options.waiveApprovedBy?.trim() ? { approvedBy: options.waiveApprovedBy.trim() } : {}),
       },
       projectRoot,
     );
@@ -648,6 +678,9 @@ export async function completeTask(
     const { satisfyGatesFromMergedCi } = await import('./complete-ci.js');
     // T13637: with `cleo done --pr <n>`, derive the change set through that PR
     // as the plan did, so plan and completion judge the same carrier.
+    // T14812: a pr-unverified closure waiver stands in for the PR evidence the task cannot
+    // have; merged CI is still read, and red or unfinished CI still refuses below.
+    const prWaiver = closureWaiversOf(task).find((w) => w.gate === 'pr-unverified');
     const derived =
       options.prNumber === undefined
         ? undefined
@@ -656,7 +689,7 @@ export async function completeTask(
             storeRoot: completionRoot,
             prNumber: options.prNumber,
           });
-    const mergedCi = await satisfyGatesFromMergedCi(
+    const mergedCi: MergedCiOutcome = await satisfyGatesFromMergedCi(
       task,
       completionRoot,
       requiredGates,
@@ -685,7 +718,9 @@ export async function completeTask(
       const reloaded = await acc.loadSingleTask(options.taskId);
       if (!reloaded?.verification) {
         // @sync-invariant none:local-only re-read of the row this completion just verified; a vanished row is a local race
-        throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
+        throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`, {
+          fix: 'cleo find "<title words>" --include-archive',
+        });
       }
       task = reloaded;
       verification = reloaded.verification;
@@ -694,7 +729,25 @@ export async function completeTask(
 
     const missingRequiredGates = findMissingRequiredGates(verification.gates, requiredGates);
 
-    if (missingRequiredGates.length > 0 || verification.passed !== true) {
+    // T14812: a waiver covers a gate that has no evidence (the PR cannot supply it). A gate
+    // recorded as failed, or a verification that failed with every gate set (a typed gate),
+    // is not missing evidence, so it still refuses.
+    // A gate reads false until evidence is recorded; it is failed only when a verify set it to
+    // false (the failure log says so) or a typed gate result failed.
+    const failedRequiredGates = requiredGates.filter(
+      (g) =>
+        verification.gates?.[g] === false &&
+        (verification.failureLog ?? []).some((f) =>
+          f.reason.startsWith('Gate ' + g + ' set to false'),
+        ),
+    );
+    const typedGateFailed = (verification.gateResults ?? []).some((r) => r.result === 'fail');
+    const refusedByGates = prWaiver
+      ? failedRequiredGates.length > 0 ||
+        typedGateFailed ||
+        (missingRequiredGates.length === 0 && verification.passed !== true)
+      : missingRequiredGates.length > 0 || verification.passed !== true;
+    if (refusedByGates) {
       const exitCode =
         enforcement.lifecycleMode === 'strict'
           ? ExitCode.LIFECYCLE_GATE_FAILED
@@ -702,7 +755,8 @@ export async function completeTask(
 
       throw new CleoError(
         exitCode,
-        `Task ${options.taskId} failed verification gates: ${missingRequiredGates.join(', ') || 'verification.passed=false'}` +
+        `Task ${options.taskId} failed verification gates: ${(prWaiver ? failedRequiredGates : missingRequiredGates).join(', ') || 'verification.passed=false'}` +
+          (prWaiver ? ' (a waiver covers missing evidence, not a failed gate)' : '') +
           (mergedCi.kind === 'skipped' && mergedCi.ciUnavailable
             ? ` (merged CI could not stand in: ${mergedCi.ciUnavailable})`
             : '') +
@@ -722,7 +776,7 @@ export async function completeTask(
     // T12656 (D11150): a scoped testsPassed counts before merge only;
     // T12965: a tree-bound test-run counts only while its tree stands. Merged
     // CI already replaced either above when it could.
-    if (mergedCi.kind === 'skipped' && mergedCi.testsPassedReason) {
+    if (!prWaiver && mergedCi.kind === 'skipped' && mergedCi.testsPassedReason) {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(
         enforcement.lifecycleMode === 'strict'
@@ -736,7 +790,7 @@ export async function completeTask(
     }
     // T13427: a qa-run receipt counts only while its tree stands; merged CI
     // already replaced it above when it could.
-    if (mergedCi.kind === 'skipped' && mergedCi.qaPassedReason) {
+    if (!prWaiver && mergedCi.kind === 'skipped' && mergedCi.qaPassedReason) {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(
         enforcement.lifecycleMode === 'strict'
@@ -1047,6 +1101,7 @@ export async function completeTask(
             throw new CleoError(
               ExitCode.CONCURRENT_MODIFICATION,
               'Typed completion task changed before acquiring the write transaction',
+              { fix: `cleo complete ${options.taskId}` },
             );
           await validateTypedCompletion(current, tx);
         }
@@ -1054,6 +1109,7 @@ export async function completeTask(
           options,
           completionRoot,
           completionCoverageAccessor(task, tx, (id) => acc.loadSingleTask(id), currentCriteria),
+          closureWaiversOf(task).find((w) => w.gate === 'ac-mapping-needed'),
         );
 
         // Auto-advance pipelineStage: IVTR execution stages → release (T719)
@@ -1106,6 +1162,15 @@ export async function completeTask(
         if (options.changeset) {
           if (!task.notes) task.notes = [];
           task.notes.push(`Changeset: ${options.changeset}`);
+        }
+
+        // T14812: a task closed over a waiver says so on its record.
+        const closedWaivers = closureWaiversOf(task);
+        if (closedWaivers.length > 0) {
+          if (!task.notes) task.notes = [];
+          task.notes.push(
+            `Closed by waiver (not by evidence): ${closedWaivers.map((w) => `${w.id} ${w.gate}, approved by ${w.approvedBy}`).join('; ')}`,
+          );
         }
 
         // Check if parent epic should auto-complete
@@ -1428,6 +1493,7 @@ export async function completeTask(
       const result = completeAgentWorktreeIntegration(options.taskId, projectRoot, {
         taskTitle: task.title,
         evidence: taskEvidenceAtoms(task),
+        retainWorktree: true,
       });
       integration = integrationOutcome(result);
       // T13696: a kept worktree is never silent — something still needs its files.
@@ -1471,6 +1537,9 @@ export async function completeTask(
       '[T9175] worktree integration helper unavailable — skipping',
     );
   }
+
+  const { releaseTaskWorktrees } = await import('../worktree/prune.js');
+  const worktreeRelease = await releaseTaskWorktrees(projectRoot, task);
 
   // NOTE: Memory bridge refresh is now handled by the onToolComplete hook
   // via memory-bridge-refresh.ts (T138). No direct call needed here.
@@ -1571,6 +1640,7 @@ export async function completeTask(
     ...(unblockedTasks.length > 0 && { unblockedTasks }),
     ...(receiptSummary ? { receipt: receiptSummary } : {}),
     ...(integration ? { integration } : {}),
+    ...(worktreeRelease.length > 0 ? { worktreeRelease } : {}),
   };
 }
 
@@ -1604,6 +1674,8 @@ interface CompleteEngineSuccess {
    * Absent when the task was already done (nothing ran).
    */
   integration?: WorktreeIntegrationOutcome;
+  /** Automatic cleanup receipts; unproven worktrees and every branch are retained. */
+  worktreeRelease?: DisposeWorktreeResult[];
   /**
    * `true` when the completed task was a focus pointer (the caller's session
    * key or the legacy global key) and that pointer was cleared (T12660).
@@ -1689,6 +1761,11 @@ export interface TaskCompleteEngineOptions {
    */
   waiveReason?: string;
   /**
+   * Who approved the {@link waiveAc} waiver (T14812); recorded in the audit row.
+   * @see CompleteTaskOptions.waiveApprovedBy
+   */
+  waiveApprovedBy?: string;
+  /**
    * Reason for waiving the `E_CANCELLED_CHILD_NO_WAIVER` gate.
    * @see CompleteTaskOptions.cancelledChildWaiverReason
    * @saga T10538 (PM-Core V2 agent-trust)
@@ -1753,6 +1830,7 @@ export async function taskComplete(
         acknowledgeRisk: opts.acknowledgeRisk,
         waiveAc: opts.waiveAc,
         waiveReason: opts.waiveReason,
+        waiveApprovedBy: opts.waiveApprovedBy,
         cancelledChildWaiverReason: opts.cancelledChildWaiverReason,
         waiveDependsReason: opts.waiveDependsReason,
         expectedUpdatedAt: opts.expectedUpdatedAt,
@@ -1779,7 +1857,8 @@ export async function taskComplete(
       });
     }
 
-    // T1222 / CLEO-VALID-27: stamp modified_by + session_id on every successful completion.
+    // T1222 / CLEO-VALID-27: stamp modified_by on every successful completion,
+    // and session_id when the task has none yet (T14718).
     // Best-effort — failure here must not roll back the completion that already landed.
     // T12503: the stamp advances the task version, so the returned task carries
     // the post-stamp `updatedAt` — the value a follow-up `--if-match` needs.
@@ -1793,7 +1872,14 @@ export async function taskComplete(
       // T12500: bound tiers only — an unbound caller stamps no session rather
       // than the newest active one (another agent's).
       const sessionId = await resolveBoundSessionId(projectRoot);
-      await accessor.updateTaskFields(taskId, { modifiedBy: agentId, sessionId });
+      // T14718: `session_id` is the session the task was created in. A
+      // completion fills it only when creation recorded none; it never
+      // replaces the filer's session.
+      const createdIn = result.task.provenance?.sessionId ?? null;
+      await accessor.updateTaskFields(
+        taskId,
+        createdIn === null ? { modifiedBy: agentId, sessionId } : { modifiedBy: agentId },
+      );
       const stamped = await accessor.loadSingleTask(taskId);
       if (stamped?.updatedAt) completedTask = { ...completedTask, updatedAt: stamped.updatedAt };
     } catch {
@@ -1806,6 +1892,7 @@ export async function taskComplete(
       ...(result.autoCompleted && { autoCompleted: result.autoCompleted }),
       ...(result.unblockedTasks && { unblockedTasks: result.unblockedTasks }),
       ...(result.integration && { integration: result.integration }),
+      ...(result.worktreeRelease && { worktreeRelease: result.worktreeRelease }),
       ...(await clearFinishedFocus(projectRoot, [taskId, ...(result.autoCompleted ?? [])])),
     });
   } catch (err: unknown) {
@@ -1821,14 +1908,16 @@ export async function taskComplete(
 }
 
 /**
- * Complete a task with strict IVTR + evidence-staleness enforcement.
+ * Complete a task with strict evidence-staleness enforcement.
  *
  * Enforcement path (T832 / ADR-051 Decision 3+8):
  * 1. Evidence staleness re-check: every verification.evidence record is re-validated.
- * 2. IVTR enforcement in strict mode: ivtr_state.currentPhase MUST be 'released'.
- * 3. Parent-epic stage gate (opt-in via `lifecycle.stageGate`, T13970): child task
+ * 2. Parent-epic stage gate (opt-in via `lifecycle.stageGate`, T13970): child task
  *    completion is blocked while the parent epic is still in a planning stage.
- * 4. Verification_json null check.
+ * 3. Verification_json null check.
+ *
+ * The IVTR completion gate (`E_IVTR_INCOMPLETE`) was deleted in T14311 with the
+ * retired `ivtr_state` column; exit code 83 stays reserved.
  *
  * @param projectRoot - Absolute path to the project root
  * @param taskId - Task identifier to complete
@@ -1857,8 +1946,8 @@ export async function completeTaskStrict(
       const task = await accessor.loadSingleTask(taskId);
       // T12102 (gh#1196): an already-done task short-circuits to the
       // idempotent success path BEFORE any strict pre-check. Without this a
-      // post-timeout retry could spuriously fail on E_EVIDENCE_STALE /
-      // E_IVTR_INCOMPLETE for a task that is legitimately finished.
+      // post-timeout retry could spuriously fail on E_EVIDENCE_STALE for a
+      // task that is legitimately finished.
       if (task?.status === 'done') {
         return taskComplete(projectRoot, taskId, opts);
       }
@@ -1913,51 +2002,7 @@ export async function completeTaskStrict(
       }
     }
 
-    // 2. IVTR enforcement only applies in strict mode.
-    if (lifecycleMode === 'strict') {
-      const ivtrState = await getIvtrState(taskId, { cwd: projectRoot });
-
-      if (ivtrState !== null && ivtrState.currentPhase !== 'released') {
-        const requiredPhases: Array<Exclude<IvtrPhase, 'released'>> = [
-          'implement',
-          'validate',
-          'test',
-        ];
-        const failedPhases: string[] = [];
-        for (const phase of requiredPhases) {
-          const hasPassed = ivtrState.phaseHistory.some(
-            (e) => e.phase === phase && e.passed === true,
-          );
-          if (!hasPassed) {
-            failedPhases.push(`Phase '${phase}' has no passing entry`);
-          }
-        }
-
-        const activeEntry = ivtrState.phaseHistory.findLast((e) => e.completedAt === null);
-        if (activeEntry) {
-          failedPhases.push(
-            `Phase '${activeEntry.phase}' is currently in-progress (not completed)`,
-          );
-        }
-
-        return engineError<{
-          task: TaskRecord;
-          autoCompleted?: string[];
-          unblockedTasks?: Array<{ id: string; title: string }>;
-        }>(
-          'E_IVTR_INCOMPLETE',
-          `Task ${taskId} IVTR loop is not complete — currentPhase='${ivtrState.currentPhase}', not 'released'`,
-          {
-            details: { taskId, currentPhase: ivtrState.currentPhase, failedPhases },
-            // T13945: nothing drives or clears ivtr_state since T11896 retired the
-            // IVTR loop, so the fix names what works: inspect, then escalate.
-            fix: `Task ${taskId} carries IVTR state from the retired IVTR loop (T11896); no command drives or clears it now. Inspect it with 'cleo show ${taskId} --ivtr-history' and report the task to your lead or the owner.`,
-          },
-        );
-      }
-    }
-
-    // 3. Parent-epic stage gate on child complete (T788 LOOM-04). T13970: it
+    // 2. Parent-epic stage gate on child complete (T788 LOOM-04). T13970: it
     // reads `lifecycle.stageGate` (default off), not `lifecycle.mode`, so the
     // strict default no longer strands an epic's children (T13969).
     const stageGate = stageGateModeFrom(config);
@@ -1998,15 +2043,14 @@ export async function completeTaskStrict(
                   epicStage,
                   requiredStages: ['implementation', 'validation', 'testing', 'release'],
                 },
-                // T13945/T13970: the RCASD lifecycle verbs are being retired, and with
-                // the stage gate on `cleo update --pipeline-stage` refuses while
-                // children sit at the epic's stage (T13969). The gate is opt-in, so a
-                // hit means someone chose strict: the fix escalates rather than
-                // telling the agent to undo that choice.
-                fix:
-                  `Parent epic ${task.parentId} is at the planning stage '${epicStage}', and this project set lifecycle.stageGate=strict, which blocks its children until the epic reaches implementation. ` +
-                  `'cleo update ${task.parentId} --pipeline-stage implementation' works only before children sit at '${epicStage}'. ` +
-                  `Report the epic to your lead or the owner with 'cleo show ${task.parentId}'; they decide on lifecycle.stageGate. Do not change that setting yourself or drive the RCASD lifecycle verbs.`,
+                // T14300: name the advance when it works; otherwise the gate and the
+                // epic's own advance refuse each other, and the owner decides.
+                fix: stageGateRemedy(
+                  taskId,
+                  task.parentId,
+                  epicStage,
+                  await epicStageBlockers(task.parentId, epicStage, accessor),
+                ),
               });
             }
             getLogger('engine:lifecycle').warn(
@@ -2018,7 +2062,7 @@ export async function completeTaskStrict(
       }
     }
 
-    // 4. T1222 / CLEO-VALID-26: verify verification_json is not NULL before delegating.
+    // 3. T1222 / CLEO-VALID-26: verify verification_json is not NULL before delegating.
     if (lifecycleMode === 'strict') {
       const accessor = await getTaskAccessor(projectRoot);
       const task = await accessor.loadSingleTask(taskId);
@@ -2042,7 +2086,7 @@ export async function completeTaskStrict(
       }
     }
 
-    // No IVTR state, or lifecycle not strict, or already released — delegate normally.
+    // Every strict pre-check passed — delegate normally.
     return taskComplete(projectRoot, taskId, opts);
   } catch (err: unknown) {
     // T10538: preserve CleoError LAFS codes/details on strict-path pre-check throws.

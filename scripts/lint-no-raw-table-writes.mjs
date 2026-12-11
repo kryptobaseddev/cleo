@@ -193,6 +193,13 @@ export const EXEMPT = {
     deriver_queue: { count: 5, reason: DERIVER_QUEUE },
   },
   'packages/core/src/doctor/knowledge.ts': { _nexus_meta: { count: 2, reason: NEXUS_META } },
+  'packages/core/src/docs/docs-fts.ts': {
+    docs_fts_rows: {
+      count: 1,
+      reason:
+        'T14558: derived doc-index row map is cleared with its contentless FTS index before the canonical docs indexer repopulates it',
+    },
+  },
   'packages/core/src/llm/catalog-seeder.ts': {
     __catalog_meta: {
       count: 1,
@@ -207,6 +214,13 @@ export const EXEMPT = {
   },
   'packages/core/src/memory/decision-cross-link.ts': {
     _nexus_meta: { count: 1, reason: NEXUS_META },
+  },
+  'packages/core/src/memory/nexus-plasticity.ts': {
+    nexus_schema_meta: {
+      count: 1,
+      reason:
+        'plasticity decay stamp (local-only, T14749): when THIS device last decayed nexus weights, so decay never compounds',
+    },
   },
   'packages/core/src/memory/surprisal-tree.ts': {
     brain_memory_trees: {
@@ -273,6 +287,13 @@ export const EXEMPT = {
   'packages/core/src/store/nexus-sqlite.ts': {
     nexus_schema_meta: { count: 1, reason: SCHEMA_STAMP },
     nexus_symbols_fts: { count: 5, reason: FTS5 },
+  },
+  'packages/core/src/store/recover-malformed-db.ts': {
+    _store_generation: {
+      count: 2,
+      reason:
+        'T14572 local checkpoint ancestry advances only at capture or staged repair, never a replicated user row',
+    },
   },
   'packages/core/src/store/snapshot-gate.ts': {
     tasks_schema_meta: { count: 1, reason: SCHEMA_STAMP },
@@ -659,6 +680,15 @@ export const STAGED_SNAPSHOT = {
         count: 1,
         reason:
           'blanks device-bound ciphertext in a staged backup snapshot; assertStagedCopy refuses a live store',
+      },
+    },
+  },
+  'packages/core/src/store/repair-store-salvage.ts': {
+    __drizzle_migrations: {
+      mergeRecoveredJournal: {
+        count: 1,
+        reason:
+          'T14548: preserves readable historical stamps in the staged snapshot only, after current-schema migration; canonical store and quarantine originals are refused',
       },
     },
   },

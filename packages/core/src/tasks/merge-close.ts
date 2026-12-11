@@ -36,8 +36,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type {
+  EngineResult,
   GhPrViewPayload,
   MacosRegressionSync,
   MergeAttributionReceipt,
@@ -51,9 +52,13 @@ import type {
   MergeSweepResult,
   MergeTaskOutcome,
   ReviewVerdict,
+  Task,
   TaskAuditLogRow,
 } from '@cleocode/contracts';
+import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
+import { captureProjectScope, worktreeScope } from '../project-scope.js';
+import type { RepoWorkflow } from '../release/ci-evidence.js';
 
 /** The audit action of an applied `Closes:` / `Refs:` line. */
 export const MERGE_CLOSE_AUDIT_ACTION = 'merge_close';
@@ -158,8 +163,8 @@ export interface MergeCloseDeps {
   viewPr(root: string, prNumber: number): Promise<MergedPrRecord | null>;
   /** Post a PR comment; false when it could not. */
   comment(root: string, prNumber: number, body: string): Promise<boolean>;
-  /** The required check names (`release.prRequiredWorkflows` tiers). */
-  requiredChecks(storeRoot: string): Promise<string[]>;
+  /** Required check names for the event (PR prechecks by default), including unscoped entries. */
+  requiredChecks(storeRoot: string, event?: 'pull_request' | 'push'): Promise<string[]>;
   /** Whether `gh` can run at all. */
   ghAvailable(): Promise<boolean>;
   /** Plan (`dryRun`) or record the task's gates from the PR, as `cleo done --pr`. */
@@ -218,34 +223,111 @@ export interface MergeCloseDeps {
    * `cleo review`). Unset: no verdicts, so nothing closes.
    */
   reviewVerdicts?(storeRoot: string, taskId: string, prNumber: number): Promise<ReviewVerdict[]>;
+  /** Stored and withdrawn reviewers (T14806); a throw holds the PR. Defaults to the store's audit log. */
+  reviewerState?(
+    storeRoot: string,
+    taskIds: readonly string[],
+    prNumber: number,
+  ): Promise<{ named: string[]; withdrawn: string[] }>;
+  /** The agents that authored the PR's tasks, as reviewer keys; a named reviewer among them is held (T14806 review). */
+  authorAgents?(storeRoot: string, prNumber: number, taskIds: readonly string[]): Promise<string[]>;
   /**
-   * The newest run of the required CI workflow on a commit, or null when there
-   * is none yet (or `gh` failed).
+   * The workflow whose push run on a merge commit stands for a required check
+   * (T14535): the `workflow` of the check's `release.prRequiredWorkflows`
+   * entry (a file's basename, or a workflow name unchanged), else the
+   * check name itself. A check is a job name; it names a workflow only when
+   * the two coincide. Unset: the check name.
+   */
+  requiredCheckWorkflow?(storeRoot: string, check: string): Promise<string>;
+  /**
+   * The newest run of `workflow` on a commit, null when there is none yet, or
+   * `{ error }` with `gh`'s message when the lookup itself failed (T14535).
    */
   mergeCiRun(
     root: string,
     sha: string,
     workflow: string,
-  ): Promise<{ runId: number; status: string; conclusion: string | null } | null>;
+  ): Promise<MergeCiRun | { error: string } | null>;
+  /**
+   * The repository's complete workflow list (T14540): an HTTP 404 from the run
+   * lookup means a missing workflow only when this list is readable and does
+   * not carry the workflow. A repo, permission or Actions-access 404 (a list
+   * that cannot be read) keeps waiting. Unset: a 404 keeps waiting.
+   */
+  listWorkflows?(
+    root: string,
+  ): Promise<{ ok: true; workflows: RepoWorkflow[] } | { ok: false; reason: string }>;
   /** Rerun a CI run; false when it could not. */
   rerunRun(root: string, runId: number): Promise<boolean>;
   /** The clock (ms), for the run cap, backoff and age-out; tests inject it. */
   now?(): number;
   /**
-   * Whether this sweep may rerun a cancelled merge-commit CI run. Off by
-   * default until T14136: a rerun of an old main push run joins main's live
-   * push concurrency group and cancels (or is cancelled by) main's newest run.
+   * Whether this sweep may rerun a cancelled merge-commit CI run. Opt-in:
+   * since T14136 a rerun gets its own per-sha concurrency group, but only on a
+   * commit whose own ci.yml carries it; a rerun of an older commit still joins
+   * main's live push group. No rerun is needed for the task to close: a green
+   * run on the default branch's head stands in (T14434).
    */
   canRerun(): boolean;
   /** Open PRs (one `gh` call), for the pre-merge verdict check; null when `gh` failed. */
   listOpenPrs(root: string): Promise<MergedPrRecord[] | null>;
-  /** Set the `cleo/merge-close` commit status on a head; false when it could not. */
+  /**
+   * The `cleo/merge-close` status GitHub holds on a head now (T14722), or
+   * null when there is none or it could not be read. Another store's sweep
+   * may have overwritten the status this store last posted.
+   */
+  getStatus(root: string, sha: string): Promise<{ state: string; description: string } | null>;
+  /**
+   * Set the `cleo/merge-close` commit status on a head; false when it could
+   * not. `pending` supersedes a verdict this store posted on a PR whose named
+   * tasks it no longer holds (T14711).
+   */
   setStatus(
     root: string,
     sha: string,
-    state: 'success' | 'failure',
+    state: 'success' | 'failure' | 'pending',
     description: string,
   ): Promise<boolean>;
+  /**
+   * The repository `gh` targets from `root` and the store's own `origin`
+   * remote, each as lowercase `owner/repo`, or null when it could not be
+   * resolved (T14711). The sweep refuses unless both resolve and agree.
+   */
+  repoTargets(
+    storeRoot: string,
+    root: string,
+  ): Promise<{ gh: string | null; store: string | null }>;
+}
+
+/** One workflow run on a merge commit, as {@link MergeCloseDeps.mergeCiRun} reads it. */
+export interface MergeCiRun {
+  /** The run's database id. */
+  runId: number;
+  /** `queued`, `in_progress`, `completed`, ... */
+  status: string;
+  /** The conclusion once completed, else null. */
+  conclusion: string | null;
+}
+
+/** `gh`'s answer when `--workflow` names no workflow of the repository. */
+const GH_NO_SUCH_WORKFLOW = /could not find any workflows named/i;
+
+/** `gh`'s HTTP 404: a missing workflow file only when the repository resolves (T14540). */
+const GH_HTTP_404 = /HTTP 404\b/i;
+
+/**
+ * Whether the repository's workflow list is readable and lacks `workflow`
+ * (a file basename or a workflow name), so `gh`'s 404 is a missing workflow
+ * rather than missing access (T14540).
+ */
+async function workflowAbsent(
+  root: string,
+  workflow: string,
+  deps: MergeCloseDeps,
+): Promise<boolean> {
+  const listed = await deps.listWorkflows?.(root);
+  if (!listed?.ok) return false;
+  return !listed.workflows.some((w) => w.name === workflow || basename(w.path) === workflow);
 }
 
 /** The commit status the pre-merge verdict check sets on an open PR's head. */
@@ -286,6 +368,108 @@ async function currentTexts(
 
 const DIRECTIVE_LINE = /^[ \t>*-]*(Closes|Refs)[ \t]*:[ \t]*(.*)$/gim;
 const DIRECTIVE_PAYLOAD = /^(T\d+)\s+(AC\d+(?:\s*,\s*AC\d+)*)\s*$/i;
+/**
+ * One loosely written task item (T14774): a task id, optional criteria
+ * (comma- or space-separated), an optional separator. Used only to build the
+ * exact rewrite of a malformed line; the stored grammar stays strict
+ * (council 2026-12-10, KEEP: one task per line, every criterion named).
+ */
+const LOOSE_ITEM = /^\s*(T\d+)\b(?:[\s:]+(AC\d+(?:\s*[,\s]\s*AC\d+)*)\b)?\s*(?:[,;&+]|\band\b)?/i;
+
+/** A task item read loosely from a CLEO line (T14774); `acs` is empty for a bare id. */
+export interface LooseDirectiveItem {
+  /** `closes` or `refs`, from the line's keyword. */
+  kind: MergeDirective['kind'];
+  /** The task the item names. */
+  taskId: string;
+  /** Criteria written for it, or empty when the line named none. */
+  acs: string[];
+}
+
+/** Read a payload's task items loosely (T14774); stops at the first non-item text. */
+function looseItems(kind: MergeDirective['kind'], payload: string): LooseDirectiveItem[] {
+  const items: LooseDirectiveItem[] = [];
+  let rest = payload;
+  for (;;) {
+    const match = LOOSE_ITEM.exec(rest);
+    if (!match || match[0].length === 0) break;
+    const acs = (match[2] ?? '')
+      .split(/[\s,]+/)
+      .filter((a) => a.length > 0)
+      .map((a) => a.toUpperCase());
+    items.push({ kind, taskId: (match[1] ?? '').toUpperCase(), acs: [...new Set(acs)] });
+    rest = rest.slice(match[0].length);
+  }
+  return items;
+}
+
+/**
+ * Every CLEO `Closes:` / `Refs:` task item in a body, read loosely and folded
+ * per task (T14774): `closes` wins over `refs`, criteria are unioned, and a
+ * bare id anywhere leaves the criteria empty (every criterion).
+ *
+ * @param body - The PR body.
+ * @returns One item per task, in first-seen order.
+ */
+export function looseMergeDirectives(body: string): LooseDirectiveItem[] {
+  const folded: LooseDirectiveItem[] = [];
+  const bare = new Set<string>();
+  for (const match of body.matchAll(DIRECTIVE_LINE)) {
+    const kind = (match[1] ?? '').toLowerCase() === 'closes' ? 'closes' : 'refs';
+    const payload = (match[2] ?? '').replace(/`/g, '').trim();
+    if (!/^T\d/i.test(payload)) continue;
+    for (const item of looseItems(kind, payload)) {
+      const prior = folded.find((f) => f.taskId === item.taskId);
+      if (item.acs.length === 0) bare.add(item.taskId);
+      if (!prior) {
+        folded.push({ ...item });
+        continue;
+      }
+      if (item.kind === 'closes') prior.kind = 'closes';
+      prior.acs = [...new Set([...prior.acs, ...item.acs])];
+    }
+  }
+  for (const f of folded) if (bare.has(f.taskId)) f.acs = [];
+  return folded;
+}
+
+/** Render one strict line; `acs` empty renders the `AC…` placeholder. */
+function strictLine(item: LooseDirectiveItem): string {
+  const keyword = item.kind === 'closes' ? 'Closes' : 'Refs';
+  return `${keyword}: ${item.taskId} ${item.acs.length > 0 ? item.acs.join(',') : 'AC…'}`;
+}
+
+/**
+ * The exact lines that replace a body's malformed `Closes:` / `Refs:` lines
+ * (T14774): one strict line per task, a bare id expanded to the task's own
+ * criteria from the store, a multi-task line split, a task named twice folded
+ * into one line. A task the store does not know keeps the `AC…` placeholder.
+ *
+ * @param storeRoot - The CLEO store.
+ * @param body - The PR body.
+ * @returns The rewrite, one strict line per task.
+ */
+export async function rewriteMergeDirectives(storeRoot: string, body: string): Promise<string[]> {
+  const items = looseMergeDirectives(body);
+  if (items.length === 0) return [];
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(storeRoot);
+  const lines: string[] = [];
+  for (const item of items) {
+    if (item.acs.length > 0) {
+      lines.push(strictLine(item));
+      continue;
+    }
+    const task = await accessor.loadSingleTask(item.taskId).catch(() => null);
+    const rows = task ? await accessor.getAcRows(item.taskId) : [];
+    const acs = [...rows]
+      .filter((row) => row.kind !== 'child_task')
+      .sort((a, b) => a.ordinal - b.ordinal)
+      .map((row) => `AC${row.ordinal}`);
+    lines.push(strictLine({ ...item, acs }));
+  }
+  return lines;
+}
 
 /**
  * Parse a PR body's `Closes:` / `Refs:` lines (T14101). A line whose payload
@@ -313,14 +497,27 @@ export function parseMergeDirectives(body: string): {
     if (!/^T\d/i.test(payload)) continue;
     const parsed = DIRECTIVE_PAYLOAD.exec(payload);
     if (!parsed) {
+      // T14774: say exactly what to write instead (one strict line per task).
+      const items = looseItems(keyword === 'Closes' ? 'closes' : 'refs', payload);
+      const rewrite = items.length > 0 ? ` rewrite as: ${items.map(strictLine).join(' | ')}` : '';
       errors.push(
-        `"${keyword}: ${payload}" is not "${keyword}: T#### AC1,AC2": name the task, then every criterion this PR delivers (no wildcard).`,
+        `"${keyword}: ${payload}" is not "${keyword}: T#### AC1,AC2": one task per line, then every criterion this PR delivers (no wildcard).${rewrite}`,
       );
       continue;
     }
     const taskId = (parsed[1] ?? '').toUpperCase();
-    if (directives.some((d) => d.taskId === taskId)) {
-      errors.push(`${taskId} is named on more than one Closes:/Refs: line; use one line per task.`);
+    const named = directives.find((d) => d.taskId === taskId);
+    if (named) {
+      const acs = [
+        ...new Set([
+          ...named.acs,
+          ...(parsed[2] ?? '').split(',').map((a) => a.trim().toUpperCase()),
+        ]),
+      ];
+      const kind = named.kind === 'closes' || keyword === 'Closes' ? 'closes' : 'refs';
+      errors.push(
+        `${taskId} is named on more than one Closes:/Refs: line; use one line per task: rewrite as: ${strictLine({ kind, taskId, acs })}`,
+      );
       continue;
     }
     const acs = [...new Set((parsed[2] ?? '').split(',').map((a) => a.trim().toUpperCase()))];
@@ -533,10 +730,33 @@ export function acquireMergeSweepLock(
   storeRoot: string,
   now: () => number = Date.now,
 ): (() => void) | null {
-  const lock = join(storeRoot, '.cleo', SWEEP_LOCK_FILE);
+  return acquireHeartbeatLock(
+    join(storeRoot, '.cleo', SWEEP_LOCK_FILE),
+    MERGE_SWEEP_LOCK_STALE_MS,
+    now,
+  );
+}
+
+/**
+ * Take an `O_EXCL` lock file held for a whole run, its mtime refreshed every
+ * 30 s while the run lasts (the lock behind {@link acquireMergeSweepLock};
+ * the worktree census uses it too, T14275). A lock whose heartbeat is older
+ * than `staleMs` is moved aside by `rename` (only one caller's rename
+ * succeeds) and taken. Null when another run holds it.
+ *
+ * @param lock - The lock file path.
+ * @param staleMs - Heartbeat age after which the lock is stale.
+ * @param now - Clock (ms).
+ * @returns The release function, or null.
+ */
+export function acquireHeartbeatLock(
+  lock: string,
+  staleMs: number,
+  now: () => number = Date.now,
+): (() => void) | null {
   let judged: string | null = null;
   try {
-    if (now() - statSync(lock).mtimeMs < MERGE_SWEEP_LOCK_STALE_MS) return null;
+    if (now() - statSync(lock).mtimeMs < staleMs) return null;
     judged = readFileSync(lock, 'utf-8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
@@ -646,9 +866,23 @@ export function stealStaleLock(lock: string, judged: string): boolean {
  * @returns True when this caller owns the sweep.
  */
 export function claimMergeSweep(storeRoot: string, now = Date.now()): boolean {
-  const claim = join(storeRoot, '.cleo', SWEEP_CLAIM_FILE);
+  return claimAtMostEvery(join(storeRoot, '.cleo', SWEEP_CLAIM_FILE), MERGE_SWEEP_INTERVAL_MS, now);
+}
+
+/**
+ * Claim a run that happens at most once per `intervalMs`, atomically (the
+ * claim behind {@link claimMergeSweep}; the daily worktree census uses it too,
+ * T14275): true for exactly one caller per interval. The claim file's mtime is
+ * the last claimed run.
+ *
+ * @param claim - The claim file path.
+ * @param intervalMs - Minimum time between claimed runs.
+ * @param now - Current time (ms).
+ * @returns True when this caller owns the run.
+ */
+export function claimAtMostEvery(claim: string, intervalMs: number, now = Date.now()): boolean {
   try {
-    if (now - statSync(claim).mtimeMs < MERGE_SWEEP_INTERVAL_MS) return false;
+    if (now - statSync(claim).mtimeMs < intervalMs) return false;
     const stale = `${claim}.${process.pid}.${now}`;
     renameSync(claim, stale);
     unlinkSync(stale);
@@ -658,6 +892,8 @@ export function claimMergeSweep(storeRoot: string, now = Date.now()): boolean {
   }
   try {
     closeSync(openSync(claim, 'wx'));
+    const claimedAt = new Date(now);
+    utimesSync(claim, claimedAt, claimedAt);
     return true;
   } catch {
     return false;
@@ -795,29 +1031,75 @@ async function appendMergeAudit(
  * when the refusal is real (T14101): the newest run of the required workflow
  * on the merge commit is missing, unfinished, cancelled or skipped. A
  * cancelled or skipped run is rerun once per merge commit, ever (an audit row
- * remembers it), and only where {@link MergeCloseDeps.canRerun} allows (off by
- * default until T14136); a failed run is never rerun and refuses.
+ * remembers it), and only where {@link MergeCloseDeps.canRerun} allows
+ * (opt-in). A failed run is never rerun: it waits while `refusal` says a green
+ * run on the default branch's head will stand in (T14434, owner decision
+ * D11241), and otherwise refuses, naming the commands that close the task.
  */
 async function mergeCiWait(
   storeRoot: string,
   root: string,
   pr: MergedPrRecord,
   taskId: string,
-  required: readonly string[],
   deps: MergeCloseDeps,
   dryRun: boolean,
+  refusal: string,
 ): Promise<{ reason: string; reran: boolean; final?: boolean } | null> {
   const sha = pr.mergeCommitSha;
   if (sha === null) return null;
-  const workflow = required[0] ?? 'CI';
+  const check = (await deps.requiredChecks(storeRoot, 'push'))[0];
+  if (check === undefined) return null;
+  // T14535: a required check is a job; its run is found by its workflow.
+  const workflow = deps.requiredCheckWorkflow
+    ? await deps.requiredCheckWorkflow(storeRoot, check)
+    : check;
   const run = await deps.mergeCiRun(root, sha, workflow);
   const short = sha.slice(0, 12);
+  if (run !== null && 'error' in run) {
+    const missing =
+      GH_NO_SUCH_WORKFLOW.test(run.error) ||
+      (GH_HTTP_404.test(run.error) && (await workflowAbsent(root, workflow, deps)));
+    if (missing)
+      return {
+        reason:
+          `cannot find the run of required check "${check}" on merge commit ${short}: ` +
+          `\`gh run list --workflow ${workflow}\` found no such workflow (${run.error.trim()}). ` +
+          `Fix: set release.prRequiredWorkflows[].workflow for that check in .cleo/project-context.json ` +
+          `to its workflow file or name, e.g. {"name":"${check}","workflow":".github/workflows/ci.yml"}, ` +
+          `then \`cleo done --from-merge ${pr.number}\``,
+        reran: false,
+        final: true,
+      };
+    return {
+      reason: `looking up the ${workflow} run on merge commit ${short} failed (${run.error.trim()}); retried next sweep`,
+      reran: false,
+    };
+  }
   if (run === null)
     return { reason: `no ${workflow} run on merge commit ${short} yet`, reran: false };
   if (run.status !== 'completed')
     return { reason: `${workflow} on merge commit ${short} is ${run.status}`, reran: false };
-  if (run.conclusion === 'failure' || run.conclusion === 'timed_out')
-    return { reason: `${workflow} failed on merge commit ${short}`, reran: false, final: true };
+  const { CURRENT_HEAD_STAND_IN_OPEN } = await import('../release/ci-evidence.js');
+  // T14434: the ci: refusal says so while only a green head run is missing.
+  const standInOpen = refusal.includes(CURRENT_HEAD_STAND_IN_OPEN);
+  const recheck = `re-checked every sweep; \`cleo done --from-merge ${pr.number}\` re-checks now`;
+  if (run.conclusion === 'failure' || run.conclusion === 'timed_out') {
+    if (standInOpen)
+      return {
+        reason: `${workflow} failed on merge commit ${short}; waiting for a green ${workflow} run on the default branch's head, which stands in (${recheck}): ${refusal}`,
+        reran: false,
+      };
+    // T14299, T14434: a failed run is never rerun. Name the commands that
+    // close the task, never `cleo done --plan`, which offers the refused ci:<pr>.
+    return {
+      reason:
+        `${workflow} failed on merge commit ${short} and no later run stands in. To close ${taskId}, on the default branch's head run ` +
+        `\`cleo verify ${taskId} --gate testsPassed --evidence tool:test-affected\` and ` +
+        `\`cleo verify ${taskId} --gate qaPassed --evidence "tool:lint;tool:typecheck"\`, then \`cleo complete ${taskId}\``,
+      reran: false,
+      final: true,
+    };
+  }
   if (run.conclusion !== 'cancelled' && run.conclusion !== 'skipped') return null;
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(storeRoot);
@@ -829,7 +1111,9 @@ async function mergeCiWait(
   if (already) return { reason: `${was}; its one rerun is done, waiting for it`, reran: false };
   if (dryRun || !deps.canRerun())
     return {
-      reason: `${was}; waiting (automatic reruns are off until T14136; rerun it by hand)`,
+      reason: standInOpen
+        ? `${was} yet; waiting for a green ${workflow} run on the default branch's head, which stands in (${recheck})`
+        : `${was}; waiting (\`gh run rerun ${run.runId}\` reruns it; CLEO_MERGE_SWEEP_RERUN=1 lets the sweep rerun it once)`,
       reran: false,
     };
   if (!(await deps.rerunRun(root, run.runId)))
@@ -856,7 +1140,6 @@ function headCiUnfinished(pr: MergedPrRecord): boolean {
 async function applyDirective(
   storeRoot: string,
   root: string,
-  required: readonly string[],
   pr: MergedPrRecord,
   receipt: MergeReceipt,
   directive: MergeDirective,
@@ -868,8 +1151,7 @@ async function applyDirective(
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(storeRoot);
   const task = await accessor.loadSingleTask(taskId);
-  if (!task)
-    return { ...base, action: 'refused', reason: `${taskId} is not a task in this store.` };
+  if (!task) return { ...base, action: 'unmapped', reason: unmappedReason(taskId) };
   const prior = await priorBindings(storeRoot, taskId, pr.number, pr.mergeCommitSha);
   if (prior.applied)
     return { ...base, action: 'already', reason: `PR #${pr.number} was already applied.` };
@@ -931,11 +1213,17 @@ async function applyDirective(
     };
   if (open)
     return { ...base, action: 'closed', reason: 'would close once it merges with green CI' };
-  const recorded = await deps.record(storeRoot, taskId, pr.number, [...union], dryRun);
+  const gateScope = {
+    ...captureProjectScope(storeRoot, worktreeScope.getStore()),
+    typedGateCommit: pr.mergeCommitSha ?? undefined,
+  };
+  const recorded = await worktreeScope.run(gateScope, () =>
+    deps.record(storeRoot, taskId, pr.number, [...union], dryRun),
+  );
   if (!recorded.ok) {
     // A merge whose own CI run was cancelled, skipped or unfinished, with no
     // later run standing in yet (ci-evidence's T12742 rule, unchanged), waits.
-    const wait = await mergeCiWait(storeRoot, root, pr, taskId, required, deps, dryRun);
+    const wait = await mergeCiWait(storeRoot, root, pr, taskId, deps, dryRun, recorded.reason);
     if (wait?.final)
       return { ...base, action: 'refused', reason: `${wait.reason}: ${recorded.reason}` };
     if (wait !== null)
@@ -943,7 +1231,9 @@ async function applyDirective(
     return { ...base, action: 'waiting', reason: recorded.reason };
   }
   if (dryRun) return { ...base, action: 'closed' };
-  const completed = await deps.complete(storeRoot, taskId, pr.number);
+  const completed = await worktreeScope.run(gateScope, () =>
+    deps.complete(storeRoot, taskId, pr.number),
+  );
   if (!completed.ok) {
     // A concurrent sweep (or agent) may have completed it first.
     const now = await accessor.loadSingleTask(taskId);
@@ -952,7 +1242,38 @@ async function applyDirective(
     return { ...base, action: 'waiting', reason: completed.reason };
   }
   await appendMergeAudit(storeRoot, MERGE_CLOSE_AUDIT_ACTION, taskId, audit);
-  return { ...base, action: 'closed' };
+  const flake = flakeStandInReason(await accessor.loadSingleTask(taskId));
+  return { ...base, action: 'closed', ...(flake ? { reason: flake } : {}) };
+}
+
+/**
+ * How a later run stood in for a merge commit whose failing tests a later PR
+ * proved flaky and fixed (T14696), from the task's recorded `ci:` atoms; null
+ * when no atom leaned on such a proof.
+ *
+ * @param task - The task as stored after the sweep recorded its gates.
+ * @returns The `closed` outcome's reason, naming each proving PR, or null.
+ * @task T14696
+ */
+export function flakeStandInReason(
+  task: { verification?: Task['verification'] } | null,
+): string | null {
+  for (const gate of Object.values(task?.verification?.evidence ?? {})) {
+    for (const atom of gate?.atoms ?? []) {
+      if (atom.kind !== 'ci' || !atom.flakeFixedFailures?.length) continue;
+      const tests = atom.flakeFixedFailures
+        .map(
+          (f) =>
+            `${f.file} > ${f.test} (proved flaky and fixed by PR #${f.proofPr}, ${f.proofTask})`,
+        )
+        .join('; ');
+      return (
+        `merge commit ${atom.mergeCommitSha.slice(0, 12)} failed only on tests a later PR fixed: ${tests}; ` +
+        `later green run ${atom.descendantSha?.slice(0, 12) ?? '?'} passed them and stood in`
+      );
+    }
+  }
+  return null;
 }
 
 /**
@@ -1048,20 +1369,17 @@ async function applyMergedPrs(
     if (receipt.directives.length === 0 || receipt.errors.length > 0) {
       // The CI job comments these; a PR naming no task is not this store's.
       if (receipt.closesNothing) entry.closesNothing = receipt.closesNothing;
+      // T14774: with the store at hand, name the exact lines to write instead.
+      if (receipt.errors.length > 0) {
+        const rewrite = await rewriteMergeDirectives(storeRoot, pr.body).catch(() => []);
+        if (rewrite.length > 0)
+          entry.closesNothing = `${entry.closesNothing ?? 'its Closes:/Refs: lines are malformed.'} Exact rewrite: ${rewrite.join(' | ')}`;
+      }
       result.prs.push(entry);
       continue;
     }
     for (const directive of receipt.directives) {
-      const applied = applyDirective(
-        storeRoot,
-        root,
-        required,
-        pr,
-        receipt,
-        directive,
-        deps,
-        dryRun,
-      );
+      const applied = applyDirective(storeRoot, root, pr, receipt, directive, deps, dryRun);
       const { reran, ciWait, ...outcome } = await applied.catch(
         (err: Error): MergeTaskOutcome & { reran?: boolean; ciWait?: boolean } => ({
           taskId: directive.taskId,
@@ -1126,13 +1444,156 @@ async function taskCriteria(storeRoot: string, taskId: string): Promise<string[]
     .map((row) => `AC${row.ordinal}`);
 }
 
+/** The mapping error for task ids this store does not hold (T14711). */
+function unmappedReason(taskIds: string): string {
+  return `mapping error: ${taskIds} is not a task in this store; the PR may belong to another CLEO project.`;
+}
+
+/**
+ * Why the checkout `gh` runs in at `root` is not this store's project
+ * (T14711), or null when it is not proven another's: the same directory,
+ * the same tracked id, or a checkout with no tracked id (a declared
+ * `evidence.gitRoot` or a parent-of-checkout store, gh#1462, whose child has
+ * no `.cleo/` of its own). The tracked `.cleo/project.json` (legacy
+ * `.cleo/project-id`) names a checkout's CLEO project, so a checkout naming
+ * another id holds another store's PRs: judging them here would post a
+ * failing `cleo/merge-close` status, or a refusal comment, on every one.
+ *
+ * @param storeRoot - CLEO store root.
+ * @param root - The checkout `gh` runs in.
+ * @returns The refusal reason, or null when the sweep may run.
+ * @example
+ * ```ts
+ * const why = storeRepoMismatch('/repo', '/repo/child');
+ * if (why !== null) console.warn(why); // nothing is posted
+ * ```
+ * @task T14711
+ */
+export function storeRepoMismatch(storeRoot: string, root: string): string | null {
+  if (root === storeRoot) return null;
+  const store = readPortableProjectId(storeRoot);
+  const repo = readPortableProjectId(root);
+  if (store.status !== 'valid' || repo.status !== 'valid') return null;
+  if (store.projectId === repo.projectId) return null;
+  return (
+    `refused: the repository at ${root} is CLEO project ${repo.projectId}, ` +
+    `not this store's project ${store.projectId}; run the sweep from that project's own store.`
+  );
+}
+
+/**
+ * Why the repository `gh` targets is not the store's own (T14711), or null
+ * when both resolve to the same `owner/repo`. An unresolved side refuses.
+ *
+ * @param targets - What {@link MergeCloseDeps.repoTargets} resolved.
+ * @returns The refusal reason, or null when the sweep may run.
+ * @example
+ * ```ts
+ * repoTargetMismatch({ gh: 'a/b', store: 'a/b' }); // null
+ * ```
+ * @task T14711
+ */
+export function repoTargetMismatch(targets: {
+  gh: string | null;
+  store: string | null;
+}): string | null {
+  if (targets.gh === null)
+    return 'refused: could not resolve the repository gh targets (gh repo view); nothing was posted.';
+  if (targets.store === null)
+    return "refused: could not resolve the store's own git remote (origin); nothing was posted.";
+  if (targets.gh === targets.store) return null;
+  return (
+    `refused: gh targets ${targets.gh}, not this store's repository ${targets.store}; ` +
+    'nothing was posted (check `gh repo set-default`).'
+  );
+}
+
+/**
+ * The environment every merge-sweep `gh` call runs with (T14711): the
+ * discovery environment without `GH_REPO` or `GH_HOST`, so `gh` targets the
+ * repository of the checkout it runs in, never one an ambient variable names.
+ *
+ * @param env - The process environment.
+ * @returns A copy with the ambient repository variables removed.
+ * @example
+ * ```ts
+ * ghEnv({ GH_REPO: 'other/repo', PATH: '/bin' }); // { PATH: '/bin' }
+ * ```
+ * @task T14711
+ */
+export function ghEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const copy = discoveryEnv(env);
+  delete copy['GH_REPO'];
+  delete copy['GH_HOST'];
+  return copy;
+}
+
+/**
+ * The named reviewers (T14806) of an open PR with no met verdict on its head:
+ * stored names plus body names not withdrawn, matched by agent id the same
+ * way the merge train matches them.
+ */
+async function namedReviewerProblems(
+  storeRoot: string,
+  deps: MergeCloseDeps,
+  prNumber: number,
+  body: string,
+  taskIds: readonly string[],
+  headSha: string,
+): Promise<string[]> {
+  const { parseNamedReviewers, unparseableReviewerLines } = await import('./merge-train.js');
+  const { resolveNamedReviewers, reviewerKey, reviewerStateFor } = await import(
+    './review-request.js'
+  );
+  // A line that looks like a Reviewer line but does not parse holds the PR (T14806 review).
+  const problems = unparseableReviewerLines(body).map(
+    (l) => `unparseable reviewer line ${JSON.stringify(l.slice(0, 50))}`,
+  );
+  if (taskIds.length === 0) return problems;
+  try {
+    // Never go green on a read error: a failed read holds the PR and the next sweep retries.
+    const state = await (deps.reviewerState ?? reviewerStateFor)(storeRoot, taskIds, prNumber);
+    const { named } = resolveNamedReviewers(
+      parseNamedReviewers(body),
+      state.named,
+      state.withdrawn,
+    );
+    if (named.length === 0) return problems;
+    const authors = new Set(
+      (deps.authorAgents ? await deps.authorAgents(storeRoot, prNumber, taskIds) : []).map(
+        reviewerKey,
+      ),
+    );
+    const have = new Set<string>();
+    for (const taskId of taskIds) {
+      const verdicts = deps.reviewVerdicts
+        ? await deps.reviewVerdicts(storeRoot, taskId, prNumber)
+        : [];
+      for (const v of verdicts)
+        if (v.headSha === headSha && v.verdict === 'met' && v.shadow !== true && v.reviewer.agentId)
+          have.add(reviewerKey(v.reviewer.agentId));
+    }
+    for (const who of named) {
+      if (authors.has(reviewerKey(who)))
+        problems.push(`named reviewer ${who} is an author of this change`);
+      else if (!have.has(reviewerKey(who))) problems.push(`waiting for named reviewer ${who}`);
+    }
+  } catch (err) {
+    problems.push(
+      `named reviewers could not be read (${err instanceof Error ? err.message : String(err)}); held, retried next sweep`,
+    );
+  }
+  return problems;
+}
+
 /**
  * The pre-merge check (T14122): for each open PR carrying Closes:/Refs:
  * lines, judge every named criterion against the store (a known task and
  * criterion, an independent `met` verdict on the PR's current head, and for
  * Closes: every criterion bound) and set the `cleo/merge-close` status on that
  * head, so a missing, unmet or stale verdict shows before merge. A status is
- * posted only when it changed since the last sweep.
+ * posted when it changed since the last sweep, or when the status GitHub holds
+ * differs from it (another store overwrote it, T14722).
  */
 async function checkOpenPrs(
   storeRoot: string,
@@ -1147,11 +1608,17 @@ async function checkOpenPrs(
   for (const pr of open) {
     const { directives, errors } = parseMergeDirectives(pr.body);
     if ((directives.length === 0 && errors.length === 0) || !pr.headRefOid) continue;
-    const problems = [...errors];
+    // T14774: fail before merge with the exact rewrite first (the status keeps 140 chars).
+    const rewrite =
+      errors.length > 0 ? await rewriteMergeDirectives(storeRoot, pr.body).catch(() => []) : [];
+    const problems = [...(rewrite.length > 0 ? [`write: ${rewrite.join(' | ')}`] : []), ...errors];
+    // T14711: a task this store does not know is a mapping error, never a
+    // failing verdict: the PR may belong to another CLEO project's store.
+    const unmapped: string[] = [];
     for (const d of directives) {
       const own = await taskCriteria(storeRoot, d.taskId);
       if (own === null) {
-        problems.push(`${d.taskId} is not a task in this store`);
+        unmapped.push(d.taskId);
         continue;
       }
       const unknown = d.acs.filter((ac) => !own.includes(ac));
@@ -1169,15 +1636,48 @@ async function checkOpenPrs(
         if (missing.length > 0) problems.push(`${d.taskId} ${missing.join(', ')} unbound`);
       }
     }
+    // T14806 AC2: a PR that names a reviewer waits for that reviewer's met verdict on this head.
+    const own = directives.map((d) => d.taskId).filter((id) => !unmapped.includes(id));
+    problems.push(
+      ...(await namedReviewerProblems(storeRoot, deps, pr.number, pr.body, own, pr.headRefOid)),
+    );
+    const held = directives.length - unmapped.length;
+    const note = unmapped.length > 0 ? unmappedReason(unmapped.join(', ')) : '';
+    const mapped = unmapped.length > 0 ? { unmapped } : {};
+    if (held === 0 && unmapped.length > 0) {
+      // No named task is this store's: no verdict. A status this store posted
+      // on the PR before the body changed is superseded, never left green.
+      const description = note.slice(0, 140);
+      checks.push({
+        prNumber: pr.number,
+        headSha: pr.headRefOid,
+        state: 'unmapped',
+        description,
+        ...mapped,
+      });
+      const prior = posted[String(pr.number)];
+      if (dryRun || prior === undefined) continue;
+      if (await deps.setStatus(root, pr.headRefOid, 'pending', description))
+        delete posted[String(pr.number)];
+      continue;
+    }
     const state = problems.length === 0 ? ('success' as const) : ('failure' as const);
-    const description = (
+    const description = [
       state === 'success'
-        ? `${directives.length} task(s): every criterion independently verified`
-        : problems.join('; ')
-    ).slice(0, 140);
-    checks.push({ prNumber: pr.number, headSha: pr.headRefOid, state, description });
+        ? `${held} task(s): every criterion independently verified`
+        : problems.join('; '),
+      ...(note ? [note] : []),
+    ]
+      .join('; ')
+      .slice(0, 140);
+    checks.push({ prNumber: pr.number, headSha: pr.headRefOid, state, description, ...mapped });
     const key = `${pr.headRefOid}:${state}:${description}`;
-    if (dryRun || posted[String(pr.number)] === key) continue;
+    if (dryRun) continue;
+    if (posted[String(pr.number)] === key) {
+      // The cache says posted; trust it only while GitHub still shows it (T14722).
+      const remote = await deps.getStatus(root, pr.headRefOid).catch(() => null);
+      if (remote?.state === state && remote.description === description) continue;
+    }
     if (await deps.setStatus(root, pr.headRefOid, state, description))
       posted[String(pr.number)] = key;
   }
@@ -1377,6 +1877,14 @@ async function runSweep(
   const dryRun = empty.dryRun;
   const { resolveEvidenceExecutionRoot } = await import('./evidence.js');
   const root = resolveEvidenceExecutionRoot(storeRoot);
+  // T14711: gh reads the PRs of the repository at `root`; when that checkout
+  // is another CLEO project, judge nothing, post nothing.
+  const mismatch =
+    storeRepoMismatch(storeRoot, root) ??
+    repoTargetMismatch(
+      await deps.repoTargets(storeRoot, root).catch(() => ({ gh: null, store: null })),
+    );
+  if (mismatch !== null) return { ...empty, skippedReason: mismatch };
   const state = readSweepState(storeRoot);
   const clock = deps.now ?? Date.now;
   const startedAt = new Date(clock()).toISOString();
@@ -1714,23 +2222,74 @@ function toMergedPr(row: unknown): MergedPrRecord | null {
   };
 }
 
-async function gh(args: string[], cwd: string): Promise<string | null> {
-  const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
+/**
+ * The newest `cleo/merge-close` status in `gh api --paginate --jq` output (one
+ * JSON object per line, newest first), or null when there is none (T14711).
+ *
+ * @param out - The command's stdout.
+ * @returns The status, or null.
+ * @example
+ * ```ts
+ * newestStatus('{"state":"success","description":"ok"}\n'); // { state: 'success', description: 'ok' }
+ * ```
+ */
+export function newestStatus(out: string): { state: string; description: string } | null {
+  const first = out.split('\n').find((line) => line.trim() !== '');
+  if (first === undefined) return null;
   try {
-    return execFileSync('gh', args, {
-      cwd,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: ghQueryTimeoutMs(),
-    });
+    const row = JSON.parse(first) as { state?: unknown; description?: unknown };
+    if (typeof row.state !== 'string') return null;
+    return {
+      state: row.state,
+      description: typeof row.description === 'string' ? row.description : '',
+    };
   } catch {
     return null;
   }
 }
 
+async function gh(args: string[], cwd: string): Promise<string | null> {
+  const result = await ghOrError(args, cwd);
+  return 'out' in result ? result.out : null;
+}
+
+/** Run `gh`: its stdout, or its stderr (else the error message) when it failed. */
+async function ghOrError(
+  args: string[],
+  cwd: string,
+): Promise<{ out: string } | { error: string }> {
+  const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
+  try {
+    return {
+      out: execFileSync(
+        'gh',
+        args,
+        boundedExecOptions({
+          cwd,
+          encoding: 'utf-8',
+          // T14711: gh targets the checkout's repository, never GH_REPO/GH_HOST's.
+          env: ghEnv(),
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: ghQueryTimeoutMs(),
+        }),
+      ),
+    };
+  } catch (err) {
+    const stderr =
+      err instanceof Error &&
+      'stderr' in err &&
+      (typeof err.stderr === 'string' || Buffer.isBuffer(err.stderr))
+        ? err.stderr.toString().trim()
+        : '';
+    return { error: stderr || (err instanceof Error ? err.message : String(err)) };
+  }
+}
+
 /** A step's engine result as a {@link StepResult}. */
-function stepOf(r: { success: boolean; error?: { message?: string } | null }): StepResult {
-  return r.success ? { ok: true } : { ok: false, reason: r.error?.message ?? 'refused' };
+function stepOf<T>(r: EngineResult<T>): StepResult {
+  return r.success
+    ? { ok: true }
+    : { ok: false, reason: `${r.error.message}${r.error.fix ? ` Run \`${r.error.fix}\`.` : ''}` };
 }
 
 /** The default {@link MergeCloseDeps}: `gh`, and the `cleo done --pr` record and complete path. */
@@ -1768,11 +2327,17 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   async comment(root, prNumber, body) {
     return (await gh(['pr', 'comment', String(prNumber), '--body', body], root)) !== null;
   },
-  async requiredChecks(storeRoot) {
+  async requiredChecks(storeRoot, event = 'pull_request') {
     const { loadProjectContext } = await import('../agents/variable-substitution.js');
-    const { resolveRequiredWorkflows } = await import('../release/pr-evidence.js');
+    const { readRequiredCheckPins, resolveRequiredWorkflows } = await import(
+      '../release/pr-evidence.js'
+    );
     const ctx = loadProjectContext(storeRoot);
-    return resolveRequiredWorkflows(process.env, ctx.loaded ? ctx.context : null);
+    const context = ctx.loaded ? ctx.context : null;
+    const pins = readRequiredCheckPins(context);
+    return resolveRequiredWorkflows(process.env, context).filter(
+      (name) => pins[name]?.event === undefined || pins[name]?.event === event,
+    );
   },
   async ghAvailable() {
     const { isGhCliAvailable } = await import('../release/github-pr.js');
@@ -1790,7 +2355,9 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
       });
       if (!plan.success) return stepOf(plan);
       const blocker = plan.data.blockers[0];
-      return blocker ? { ok: false, reason: blocker.message } : { ok: true };
+      return blocker
+        ? { ok: false, reason: `${blocker.message} Run \`${blocker.next.command}\`.` }
+        : { ok: true };
     }
     const { recordTaskDone } = await import('./done-record.js');
     const recorded = await recordTaskDone(taskId, {
@@ -1836,6 +2403,13 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
     const { reviewVerdictsFor } = await import('./review-verdict.js');
     return reviewVerdictsFor(storeRoot, taskId, prNumber);
   },
+  async authorAgents(storeRoot, prNumber, taskIds) {
+    const { authorKeysFor } = await import('./review-request.js');
+    const { defaultReviewDeps } = await import('./review-verdict.js');
+    const messages =
+      (await defaultReviewDeps.prCommitMessages(storeRoot, prNumber).catch(() => null)) ?? [];
+    return authorKeysFor(storeRoot, taskIds, messages);
+  },
   async cleanupMerged(storeRoot, taskIds) {
     const { cleanupMergedWork } = await import('../worktree/merged-cleanup.js');
     return cleanupMergedWork({ projectRoot: storeRoot, taskIds, dryRun: false });
@@ -1857,11 +2431,22 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   async closeIssue(root, url, comment) {
     return (await gh(['issue', 'close', url, '--comment', comment], root)) !== null;
   },
+  async requiredCheckWorkflow(storeRoot, check) {
+    const { loadProjectContext } = await import('../agents/variable-substitution.js');
+    const { readRequiredCheckPins, requiredWorkflowFile } = await import(
+      '../release/pr-evidence.js'
+    );
+    const ctx = loadProjectContext(storeRoot);
+    const workflow =
+      readRequiredCheckPins(ctx.loaded ? ctx.context : null)[check]?.workflow ?? check;
+    const file = requiredWorkflowFile(workflow);
+    return file ? basename(file) : workflow;
+  },
   async mergeCiRun(root, sha, workflow) {
     const args = ['run', 'list', '--commit', sha, '--workflow', workflow, '--limit', '1'];
-    const out = await gh([...args, '--json', 'databaseId,status,conclusion'], root);
-    if (out === null) return null;
-    const [run] = JSON.parse(out) as Array<{
+    const result = await ghOrError([...args, '--json', 'databaseId,status,conclusion'], root);
+    if ('error' in result) return result;
+    const [run] = JSON.parse(result.out) as Array<{
       databaseId?: number;
       status?: string;
       conclusion?: string | null;
@@ -1870,12 +2455,17 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
       ? null
       : { runId: run.databaseId, status: run.status ?? '', conclusion: run.conclusion ?? null };
   },
+  async listWorkflows(root) {
+    const { defaultListWorkflows } = await import('../release/ci-evidence.js');
+    return defaultListWorkflows(root);
+  },
   async rerunRun(root, runId) {
     return (await gh(['run', 'rerun', String(runId)], root)) !== null;
   },
   canRerun() {
-    // Disabled until T14136 gives reruns their own concurrency group; opt in
-    // with CLEO_MERGE_SWEEP_RERUN=1, and never inside a CI job.
+    // Opt-in with CLEO_MERGE_SWEEP_RERUN=1, and never inside a CI job: a rerun
+    // of a commit older than T14136's per-sha rerun group joins main's live
+    // push group. A green run on the default branch's head stands in without one.
     return process.env['CLEO_MERGE_SWEEP_RERUN'] === '1' && process.env['CI'] !== 'true';
   },
   async listOpenPrs(root) {
@@ -1891,6 +2481,55 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   async reconcile(root) {
     const { reconcileLatestRelease } = await import('../release/reconcile-latest.js');
     return reconcileLatestRelease(root);
+  },
+  async getStatus(root, sha) {
+    // Every status on the head, newest first, across all pages (a head can
+    // carry more contexts than one page); one line per status of ours.
+    const out = await gh(
+      [
+        'api',
+        '--paginate',
+        `repos/{owner}/{repo}/commits/${sha}/statuses?per_page=100`,
+        '--jq',
+        `.[] | select(.context == "${MERGE_CLOSE_STATUS_CONTEXT}") | {state, description}`,
+      ],
+      root,
+    );
+    return out === null ? null : newestStatus(out);
+  },
+  async repoTargets(storeRoot, root) {
+    const out = await gh(['repo', 'view', '--json', 'nameWithOwner'], root);
+    let target: string | null = null;
+    try {
+      const view = out === null ? null : (JSON.parse(out) as { nameWithOwner?: unknown });
+      if (typeof view?.nameWithOwner === 'string') target = view.nameWithOwner.toLowerCase();
+    } catch {
+      target = null;
+    }
+    // The store's own checkout when it is one. A store that is no checkout
+    // (declared gitRoot, gh#1462 parent) has only `root`'s remote: there both
+    // sides come from `root`, so this compares nothing but gh's default repo
+    // with root's origin (GH_REPO is already stripped).
+    const own = existsSync(join(storeRoot, '.git')) ? storeRoot : root;
+    let store: string | null = null;
+    try {
+      const remote = execFileSync(
+        'git',
+        ['remote', 'get-url', 'origin'],
+        boundedExecOptions({
+          cwd: own,
+          encoding: 'utf-8',
+          env: discoveryEnv(),
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      );
+      const { parseOwnerRepo } = await import('../release/reconcile.js');
+      const parsed = parseOwnerRepo(remote);
+      store = parsed === null ? null : `${parsed.owner}/${parsed.repo}`;
+    } catch {
+      store = null;
+    }
+    return { gh: target, store };
   },
   async setStatus(root, sha, state, description) {
     const args = [

@@ -218,6 +218,7 @@ export const DOCS_MODERNIZE_OPS = [
   'rekind',
   'reslug',
   'link-task',
+  'move-publication',
 ] as const;
 
 /** One of {@link DOCS_MODERNIZE_OPS}. */
@@ -245,6 +246,36 @@ export interface DocsModernizeOpPrior {
   readonly linkTargets?: readonly string[];
   /** `rekind`: the row's kind before the step. */
   readonly kind?: string | null;
+  /** `move-publication`: the ledger row that moved, by its natural key (T14610). */
+  readonly publication?: DocsModernizeMovedPublication;
+}
+
+/**
+ * A `docs_publications` row a tree run re-pointed at its file's new path
+ * (T14610), or removed because its mirror was merged or deleted (T14631).
+ */
+export interface DocsModernizeMovedPublication {
+  /** Attachment name the row publishes. */
+  readonly blobName: string;
+  /** `published_path` before the move, as recorded. */
+  readonly fromPath: string;
+  /** `published_path` after the move; null when the row was removed with its mirror (T14631). */
+  readonly toPath: string | null;
+  /** The row's `last_blob_sha`, carried unchanged. */
+  readonly lastBlobSha: string;
+  /** The row's `published_at`, carried unchanged so a rollback restores it exactly (T14631). */
+  readonly publishedAt?: string;
+  /**
+   * A row already sat at `toPath` before the move: it was kept as it was, and a
+   * rollback leaves it there (T14631). Absent on receipts written before T14631.
+   */
+  readonly targetExisted?: boolean;
+  /**
+   * The row was the last reference to its blob, so the blob was imported as a
+   * prior version of this doc before the row went (T14631). A rollback keeps
+   * that version: the import is additive and the restored row holds the blob too.
+   */
+  readonly archivedInto?: string;
 }
 
 /**
@@ -261,6 +292,9 @@ export interface DocsModernizeOpPrior {
  * - `rekind` — the row `attachmentId` changed kind; `prior.kind` holds the old one (T14118).
  * - `reslug` — `slug` was renamed to `target`; `slug` stays an alias (T14118).
  * - `link-task` — the row `attachmentId` gained a ref to task `ownerId` (T14118).
+ * - `move-publication` — the `docs_publications` row of `ownerId` for the file `path` moved
+ *   with it to `target`; `prior.publication` holds both keys (T14610). A merged or deleted
+ *   mirror's row is removed instead (`target` and `toPath` null, T14631).
  */
 export interface DocsModernizeReceiptOp {
   /** Step kind. */
@@ -334,7 +368,29 @@ const relPath = z.string().min(1).max(1024);
 export const docsModernizePlanSchema = z.object({
   root: z.string().min(1),
   generatedAt: z.string(),
-  mode: z.enum(['tree', 'store-only']),
+  // T14578: a reviewed `--store` plan (`storeRows`) is applied from a file too.
+  mode: z.enum(['tree', 'store-only', 'store']),
+  storeRows: z
+    .array(
+      z.object({
+        attachmentId: z.string().min(1),
+        sha256: z.string().regex(/^[0-9a-f]{64}$/),
+        slug: z
+          .string()
+          .regex(/^[a-z0-9][a-z0-9-]*$/)
+          .nullable(),
+        newSlug: z
+          .string()
+          .regex(/^[a-z0-9][a-z0-9-]*$/)
+          .nullable(),
+        kind: z.string().min(1).nullable(),
+        newKind: z.string().min(1),
+        ownerTasks: z.array(z.string().regex(/^[TD]\d+$/)),
+        reasons: z.array(z.string()),
+        judgments: z.array(judgmentSchema),
+      }),
+    )
+    .optional(),
   counts: z.record(z.enum(DOCS_MODERNIZE_DISPOSITIONS), z.number()),
   rows: z.array(
     z.object({
@@ -415,6 +471,17 @@ const receiptOpSchema = z.object({
       newAttachmentId: z.string().nullable().optional(),
       linkTargets: z.array(z.string()).optional(),
       kind: z.string().nullable().optional(),
+      publication: z
+        .object({
+          blobName: z.string(),
+          fromPath: z.string(),
+          toPath: z.string().nullable(),
+          lastBlobSha: z.string(),
+          publishedAt: z.string().optional(),
+          targetExisted: z.boolean().optional(),
+          archivedInto: z.string().optional(),
+        })
+        .optional(),
     })
     .optional(),
   base: z.literal('repo').optional(),

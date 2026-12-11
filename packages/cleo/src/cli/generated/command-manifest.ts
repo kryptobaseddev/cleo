@@ -57,7 +57,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'adrCommand',
     name: 'adr',
-    description: 'Manage and validate Architecture Decision Records in .cleo/adrs/',
+    description: 'Manage and validate Architecture Decision Records in docs/adr/',
     load: async () => (await import('../commands/adr.js')).adrCommand as CommandDef,
   },
   {
@@ -254,12 +254,6 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/compliance.js')).complianceCommand as CommandDef,
   },
   {
-    exportName: 'conduitCommand',
-    name: 'conduit',
-    description: 'Manage Conduit inter-agent messaging',
-    load: async () => (await import('../commands/conduit.js')).conduitCommand as CommandDef,
-  },
-  {
     exportName: 'configCommand',
     name: 'config',
     description:
@@ -448,6 +442,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       (await import('../commands/doctor-fk-check.js')).doctorFkCheckCommand as CommandDef,
   },
   {
+    exportName: 'doctorGateTextCommand',
+    name: 'gate-text',
+    description:
+      'List tasks whose stored text acceptance criteria are typed gate JSON (stored before ',
+    load: async () =>
+      (await import('../commands/doctor-gate-text.js')).doctorGateTextCommand as CommandDef,
+  },
+  {
     exportName: 'doctorGlobalDeliveryCommand',
     name: 'global-delivery',
     description:
@@ -571,6 +573,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () =>
       (await import('../commands/doctor-release-readiness.js'))
         .doctorReleaseReadinessCommand as CommandDef,
+  },
+  {
+    exportName: 'doctorRepairStoreCommand',
+    name: 'repair-store',
+    description: 'Losslessly repair a damaged cleo.db, preserving originals and a recovery receipt',
+    load: async () =>
+      (await import('../commands/doctor-repair-store.js')).doctorRepairStoreCommand as CommandDef,
   },
   {
     exportName: 'doctorRepairCommand',
@@ -927,6 +936,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/logout.js')).logoutCommand as CommandDef,
   },
   {
+    exportName: 'maintainCommand',
+    name: 'maintain',
+    description:
+      'Run one bounded BRAIN maintenance pass across every registered project: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
+    load: async () => (await import('../commands/maintain.js')).maintainCommand as CommandDef,
+  },
+  {
     exportName: 'manifestCommand',
     name: 'manifest',
     description: 'Manifest operations (pipeline_manifest table)',
@@ -944,6 +960,12 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     description:
       'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions)',
     load: async () => (await import('../commands/memory.js')).memoryCommand as CommandDef,
+  },
+  {
+    exportName: 'mergeCommand',
+    name: 'merge',
+    description: 'Merge open PRs that are green and reviewed on their exact head (train)',
+    load: async () => (await import('../commands/merge.js')).mergeCommand as CommandDef,
   },
   {
     exportName: 'migrateAgentsV2Command',
@@ -1133,7 +1155,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'reviewCommand',
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check)',
+      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | request | dispatch)',
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },
   {

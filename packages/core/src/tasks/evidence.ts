@@ -42,11 +42,12 @@ import {
   EvidenceParseError,
   GATE_EVIDENCE_REQUIREMENTS,
   type GateProfileName,
+  PROFILE_GATE_EVIDENCE,
   parseEvidenceString,
   validateEvidenceForGate,
 } from '@cleocode/contracts/evidence-atom-schema.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-
+import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import {
   brokenWorkTreeReason,
@@ -103,6 +104,7 @@ import {
 import { detectStaticVacuity, probeTscFileCount, VACUOUS_TOOL_FIX } from './tool-vacuity.js';
 import {
   classifyEvidenceTask,
+  dataReceiptRoute,
   declaredEvidenceKind,
   evidenceProfileOf,
   gateProfileOf,
@@ -1804,10 +1806,11 @@ async function runAffectedTests(
       stdoutTail: result.stdoutTail,
       scope: 'affected',
       scopeReason:
-        run.template.source === 'derived'
-          ? `${AFFECTED_SCOPE_BASIS}; the affected command was derived from the workspace test ` +
+        (run.fileLevel ? FILE_LEVEL_SCOPE_BASIS : AFFECTED_SCOPE_BASIS) +
+        (run.template.source === 'derived'
+          ? `; the affected command was derived from the workspace test ` +
             `command "${run.template.basis}" (declare testing.affectedCommand to pin it, T13125)`
-          : AFFECTED_SCOPE_BASIS,
+          : ''),
       affectedPackages: run.packages,
       affectedProjects: run.projects,
       ...(run.testFiles ? { affectedTestFiles: run.testFiles } : {}),
@@ -1826,6 +1829,11 @@ async function runAffectedTests(
  */
 const AFFECTED_SCOPE_BASIS =
   'changed packages plus their dependents from declared workspace package dependencies only';
+
+/** What a file-level affected scope rests on (T14366): static imports, read from the checkout. */
+const FILE_LEVEL_SCOPE_BASIS =
+  'the test files whose static import graph reaches a changed module, plus tests that read ' +
+  'source trees or spawn processes in an affected package';
 
 /**
  * Resolve the tree that evidence tools should RUN in, given the CLEO store
@@ -1902,13 +1910,17 @@ export function resolveEvidenceExecutionRoot(
   let toplevel: string | null = null;
   try {
     toplevel =
-      execFileSync('git', ['rev-parse', '--show-toplevel'], {
-        cwd,
-        encoding: 'utf-8',
-        // T13697: the cwd's own checkout, never an inherited GIT_DIR/GIT_WORK_TREE.
-        env: discoveryEnv(),
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim() || null;
+      execFileSync(
+        'git',
+        ['rev-parse', '--show-toplevel'],
+        boundedExecOptions({
+          cwd,
+          encoding: 'utf-8',
+          // T13697: the cwd's own checkout, never an inherited GIT_DIR/GIT_WORK_TREE.
+          env: discoveryEnv(),
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      ).trim() || null;
   } catch {
     toplevel = null; // not a git checkout — try the store root and its children
   }
@@ -2385,11 +2397,15 @@ async function typedGateInputs(
 /** Run git in `cwd`, returning trimmed stdout, or null on failure. */
 function gitOutput(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync('git', args, {
-      cwd,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    return execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).trim();
   } catch {
     return null;
   }
@@ -3431,7 +3447,9 @@ function creditRefusal(
       return `${id}#${criterion.alias} was written or edited at ${written}, after PR #${prNumber} merged at ${mergedAt}; a criterion changed after the merge cannot be credited by it.`;
     const paths = extractTaskAcFilesWithProvenance({ acceptance: [criterion.text] }).files ?? [];
     if (paths.length === 0)
-      return `${id}#${criterion.alias} names no file, so PR #${prNumber} cannot be shown to deliver it; credit only criteria that name the files the PR changed.`;
+      // T14299: name the supported route (T14259): the PR's Closes: line plus a
+      // non-author verdict links a criterion that names no file.
+      return `${id}#${criterion.alias} names no file, so PR #${prNumber} cannot be shown to deliver it. List ${id} ${criterion.alias} on the PR's Closes: line and have another session review it: \`cleo review packet ${prNumber} --task ${id}\`, then the merge sweep closes it.`;
     const missing = paths.filter((path) => !changed.has(normalizeEvidencePath(path)));
     if (missing.length > 0)
       return `PR #${prNumber} did not change ${missing.join(', ')}, which ${id}#${criterion.alias} names, so it cannot be credited with ${criterion.alias}.`;
@@ -4171,6 +4189,40 @@ function profileForAtoms(
 }
 
 /**
+ * Why a task's gate profile added nothing to `gate` for these atoms
+ * (T14557), or `null`: the profile's combinations apply only while every
+ * `files:` path is a document ({@link profileForAtoms}), and a refusal that
+ * listed only the base combinations hid that. Names the first non-document
+ * path and, for a data receipt, its supported route.
+ *
+ * @param taskId - The task being verified.
+ * @param gate - The refused gate.
+ * @param profile - The task's gate profile ({@link evidenceProfileOf}).
+ * @param atoms - The validated atoms.
+ * @returns The explanation, or `null` when the profile applied or adds nothing to `gate`.
+ * @task T14557
+ */
+export function droppedProfileNote(
+  taskId: string,
+  gate: VerificationGate,
+  profile: GateProfileName | null,
+  atoms: readonly EvidenceAtom[],
+): string | null {
+  if (profile === null || !PROFILE_GATE_EVIDENCE[profile][gate]?.length) return null;
+  if (profileForAtoms(profile, atoms) !== null) return null;
+  const path = atoms
+    .flatMap((atom) => (atom.kind === 'files' ? atom.files.map((f) => f.path) : []))
+    .find((p) => !isDocumentEvidencePath(p));
+  if (path === undefined) return null;
+  const route = dataReceiptRoute(taskId, `files:${path}`);
+  return (
+    `profile:${profile} adds its ${gate} combinations only while every files: path is a ` +
+    `document, and ${path} is not` +
+    (route === null ? '' : `. ${route}`)
+  );
+}
+
+/**
  * Check whether a set of validated atoms satisfies the minimum evidence
  * required for a given gate.
  *
@@ -4402,12 +4454,16 @@ export async function boundHeadGapReason(
   const root = resolveChangeSetRoot(projectRoot, task.id).root;
   const gitOut = (args: string[]): string | null => {
     try {
-      return execFileSync('git', args, {
-        cwd: root,
-        encoding: 'utf-8',
-        env: discoveryEnv(),
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
+      return execFileSync(
+        'git',
+        args,
+        boundedExecOptions({
+          cwd: root,
+          encoding: 'utf-8',
+          env: discoveryEnv(),
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      ).trim();
     } catch {
       return null;
     }
@@ -4416,11 +4472,15 @@ export async function boundHeadGapReason(
   let missing: string | null = null;
   const contains = (descendant: string, ancestor: string): boolean => {
     try {
-      execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], {
-        cwd: root,
-        env: discoveryEnv(),
-        stdio: 'ignore',
-      });
+      execFileSync(
+        'git',
+        ['merge-base', '--is-ancestor', ancestor, descendant],
+        boundedExecOptions({
+          cwd: root,
+          env: discoveryEnv(),
+          stdio: 'ignore',
+        }),
+      );
       return true;
     } catch (err) {
       const status = err instanceof Error && 'status' in err ? err.status : undefined;
@@ -4558,11 +4618,16 @@ export async function taskEvidenceKindReport(
   // T13474: a gate profile never covers code evidence, wherever it points.
   const profile = gateProfileOf(task);
   const codeAtom = profile === null ? null : implementedCodeEvidence(task);
-  if (profile !== null && codeAtom !== null)
+  if (profile !== null && codeAtom !== null) {
+    // T14557: a data receipt cited as a path is named with its supported route.
+    const route = dataReceiptRoute(task.id, codeAtom);
     return {
       kind: 'code',
-      reason: `profile:${profile} does not apply: implemented carries ${codeAtom}, and a code change owes its tests`,
+      reason:
+        `profile:${profile} does not apply: implemented carries ${codeAtom}, and a code change owes its tests` +
+        (route === null ? '' : `. ${route}`),
     };
+  }
   const code = (reason: string): TaskEvidenceKindReport =>
     undecided ? { kind: 'code' } : { kind: 'code', reason };
   const { resolveChangeSetRoot, taskOwnWorkPaths } = await import('./change-set.js');
@@ -4590,7 +4655,10 @@ export async function taskEvidenceKindReport(
   }
   if (undecided) return { kind: classifyEvidenceTask({ task, changedPaths: paths }) };
   const codePath = paths.find((path) => !isDocumentEvidencePath(path));
-  return codePath === undefined ? { kind } : code(`its work touches ${codePath}`);
+  if (codePath === undefined) return { kind };
+  // T14557: a data receipt is named with its supported route, for every kind.
+  const route = dataReceiptRoute(task.id, `files:${codePath}`);
+  return code(`its work touches ${codePath}${route === null ? '' : `. ${route}`}`);
 }
 
 /**
@@ -4756,7 +4824,10 @@ export async function revalidateEvidence(
     const { getTaskAccessor } = await import('../store/data-accessor.js');
     const accessor = await getTaskAccessor(resolveCanonicalProjectRoot(projectRoot));
     const task = await accessor.loadSingleTask(taskId);
-    if (!task) throw new CleoError(ExitCode.NOT_FOUND, `Evidence task ${taskId} is missing`);
+    if (!task)
+      throw new CleoError(ExitCode.NOT_FOUND, `Evidence task ${taskId} is missing`, {
+        fix: `cleo find "${taskId}"`,
+      });
     const context: EvidenceValidationContext = {
       task,
       gates: [gate],

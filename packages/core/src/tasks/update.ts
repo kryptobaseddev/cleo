@@ -24,6 +24,7 @@ import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
+import { resolveOrCwd } from '../paths.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -58,6 +59,7 @@ import { validatePipelineTransition } from './pipeline-stage.js';
 import { rankingAuditEntry, rankingSnapshot, resolveRankingActor } from './ranking-audit.js';
 import { prepareSignedSeverityAttestation } from './severity-attestation.js';
 import {
+  dataReceiptRoute,
   gateProfileLabelProblem,
   gateProfileOf,
   implementedCodeEvidence,
@@ -315,6 +317,43 @@ export async function updateTask(
   if (options.acceptance !== undefined) {
     options = { ...options, acceptance: normalizeAcceptance(options.acceptance) };
   }
+  // T14268 (owner decision D11230): `active` is a live claim lease, never a
+  // stored status, so `--status active` means `cleo start`. Every refusal
+  // the start can raise comes first (an unbound caller, unresolved
+  // dependencies, another holder's live lease), so a refused call writes
+  // nothing; then the other fields are written, then the lease is taken.
+  if (options.status === 'active') {
+    const { status: _active, ...rest } = options;
+    const others = Object.entries(rest).some(
+      ([key, value]) => key !== 'taskId' && value !== undefined,
+    );
+    const acc = accessor ?? (await getTaskAccessor(cwd));
+    const { assertTaskStartable, resolveClaimant, startTask } = await import(
+      '../task-work/index.js'
+    );
+    const { requireFocusSessionId } = await import('../sessions/focus-state-store.js');
+    await requireFocusSessionId(`start work on ${options.taskId}`, cwd);
+    const current = await acc.loadSingleTask(options.taskId);
+    // @sync-invariant none:input-shape an unknown task id is refused before anything is written
+    if (!current) throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
+    await assertTaskStartable(acc, options.taskId);
+    const claimant = await resolveClaimant(cwd);
+    const { claimAllows, claimClockNow, taskClaimedError } = await import('../store/task-claim.js');
+    const now = claimClockNow();
+    // The start's own compare-and-set also accepts a spawn-family hand-off;
+    // through `update` a live lease another session holds is refused here.
+    const held = current.claim;
+    if (held && !claimAllows(held, 'acquire', claimant.sessionId, now, [], claimant.agentId)) {
+      // @sync-invariant none:input-shape another holder's live lease is refused before anything is written
+      throw taskClaimedError(options.taskId, held, claimant, now, 'start');
+    }
+    const written = others ? await updateTask(rest, cwd, acc) : null;
+    await startTask(options.taskId, cwd, acc);
+    const task = await acc.loadSingleTask(options.taskId);
+    // @sync-invariant none:input-shape the task was read a moment earlier in this call; a vanished row is a not-found, not a rule
+    if (!task) throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
+    return { task, changes: [...(written?.changes ?? []), 'status'] };
+  }
   const acc = accessor ?? (await getTaskAccessor(cwd));
   const task = await acc.loadSingleTask(options.taskId);
   if (!task) {
@@ -433,7 +472,8 @@ export async function updateTask(
       task.completedAt = now;
       lifecycleEvent = 'task_completed';
     }
-    if ((options.status === 'pending' || options.status === 'active') && oldStatus === 'done') {
+    // T14268: `active` returned above (it starts the task), so a reopen is `pending`.
+    if (options.status === 'pending' && oldStatus === 'done') {
       lifecycleEvent = 'task_reopened';
     }
     if (options.status === 'pending' && oldStatus === 'cancelled') {
@@ -753,7 +793,12 @@ export async function updateTask(
         // @sync-invariant none:input-shape a gate profile over recorded code evidence is refused before the write
         throw new CleoError(
           ExitCode.VALIDATION_ERROR,
-          `profile:${profileAfter} cannot be declared on ${options.taskId}: its implemented evidence carries ${codeAtom}, and a code change owes its tests`,
+          `profile:${profileAfter} cannot be declared on ${options.taskId}: its implemented evidence carries ${codeAtom}, and a code change owes its tests` +
+            // T14557: a data receipt cited as a path is named with its supported route.
+            [dataReceiptRoute(options.taskId, codeAtom)]
+              .filter((route) => route !== null)
+              .map((route) => `. ${route}`)
+              .join(''),
           {
             fix: `Keep ${options.taskId} a code task and record testsPassed/qaPassed, or re-record implemented without code evidence first`,
             details: { field: 'labels', profile: profileAfter, codeEvidence: codeAtom },
@@ -904,6 +949,9 @@ export async function updateTask(
       details: {
         changes,
         title: written.title,
+        ...(options.pipelineStage !== undefined
+          ? { pipelineStage: { value: options.pipelineStage, source: 'explicit' } }
+          : {}),
         ...(severityAttestation
           ? { severityAttestation: { ...severityAttestation, status: 'committed' } }
           : {}),
@@ -917,6 +965,11 @@ export async function updateTask(
       after: { changes, title: written.title },
     });
   });
+
+  if (lifecycleEvent === 'task_cancelled') {
+    const { releaseTaskWorktrees } = await import('../worktree/prune.js');
+    await releaseTaskWorktrees(resolveOrCwd(cwd), written);
+  }
 
   // T12693: agents are asked for the why of a ranking change.
   if (rankingRecorded && rankingActor.actor !== 'human' && !options.reason?.trim()) {

@@ -153,6 +153,7 @@ async function ensureUsageLogTable(projectRoot: string): Promise<void> {
  * @param used        - Whether the agent actually used this entry
  * @param taskId      - Optional task ID for outcome correlation
  * @param outcome     - Optional task outcome; defaults to 'unknown' until correlated
+ * @throws {CleoError} `E_BRAIN_STORE_MISSING` when `projectRoot` has no brain store.
  */
 export async function trackMemoryUsage(
   projectRoot: string,
@@ -163,11 +164,10 @@ export async function trackMemoryUsage(
 ): Promise<void> {
   if (!memoryId?.trim()) return;
 
+  // T14748: write THIS project's store, and fail by name when it has none.
+  const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
+  const nativeDb = await openProjectBrainNativeDb(projectRoot);
   await ensureUsageLogTable(projectRoot);
-
-  const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
-  const nativeDb = getBrainNativeDb();
-  if (!nativeDb) return;
 
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
@@ -188,59 +188,22 @@ export async function trackMemoryUsage(
 // ============================================================================
 
 /**
- * Resolve the table name for a brain entry based on its ID prefix.
- */
-function tableForId(id: string): string | null {
-  if (id.startsWith('D-') || /^D\d/.test(id)) return 'brain_decisions';
-  if (id.startsWith('P-') || /^P\d/.test(id)) return 'brain_patterns';
-  if (id.startsWith('L-') || /^L\d/.test(id)) return 'brain_learnings';
-  if (id.startsWith('O-') || id.startsWith('CM-') || /^O/.test(id)) return 'brain_observations';
-  return null;
-}
-
-/**
- * Apply a quality delta (+0.05 or -0.05) to a brain entry, clamped to [0.0, 1.0].
- */
-function applyQualityDelta(
-  nativeDb: ReturnType<typeof import('../store/memory-sqlite.js')['getBrainNativeDb']>,
-  table: string,
-  id: string,
-  delta: number,
-  now: string,
-): void {
-  if (!nativeDb) return;
-  try {
-    nativeDb
-      .prepare(
-        `UPDATE ${table}
-         SET quality_score = MAX(0.0, MIN(1.0, COALESCE(quality_score, 0.5) + ?)),
-             updated_at    = ?
-         WHERE id = ?`,
-      )
-      .run(delta, now, id);
-  } catch {
-    // best-effort: column may differ in older schemas
-  }
-}
-
-/**
- * Analyse the retrieval log and usage log against task outcomes, then
- * adjust quality scores to reflect real-world utility.
+ * Analyse the usage log against task outcomes, then bring quality scores in
+ * line with real-world utility.
  *
  * Algorithm:
- *   1. Read brain_usage_log where outcome != 'unknown' — these are rows
- *      already tagged with a definitive outcome.
- *   2. For success rows: boost quality_score by +0.05 for each entry used.
- *   3. For failure rows: penalise quality_score by -0.05 for each entry used.
- *   4. Flag entries whose citation_count = 0 AND last retrieval (if any) is
- *      older than 30 days as prune candidates.
- *
- * This is designed to be idempotent — running it twice on the same data
- * applies the delta twice (small, intentional drift toward ground truth).
- * Callers should schedule it once per session end or per task batch.
+ *   1. Recompute the derived quality score of every live entry with used-in-task
+ *      feedback or a citation (`recomputeDerivedQualities`, the same
+ *      pass dream Step 2 runs): an entry used in a successful task scores
+ *      +0.05, one used in a failed task -0.05, on top of its other stored
+ *      inputs. The feedback is derived from `brain_usage_log`, never added to
+ *      the stored score, so running this twice changes nothing the second time.
+ *   2. Flag entries whose citation_count = 0 and that are older than 30 days as
+ *      prune candidates; an entry already flagged is not written again.
  *
  * @param projectRoot - Project root directory
- * @returns Summary of changes made
+ * @returns Summary of changes made: entries whose score changed with success
+ *   (boosted) or failure (penalized) feedback, and entries newly flagged
  */
 export async function correlateOutcomes(projectRoot: string): Promise<CorrelateOutcomesResult> {
   await ensureUsageLogTable(projectRoot);
@@ -255,47 +218,11 @@ export async function correlateOutcomes(projectRoot: string): Promise<CorrelateO
     return { boosted: 0, penalized: 0, flaggedForPruning: 0, ranAt };
   }
 
-  const now = ranAt.replace('T', ' ').slice(0, 19);
-  let boosted = 0;
-  let penalized = 0;
-
-  // ---- Step 1: apply quality adjustments from usage_log ----
-
-  interface UsageAggRow {
-    entry_id: string;
-    outcome: string;
-    used_count: number;
-  }
-
-  // Aggregate: for each (entry_id, outcome) pair sum the 'used' flags so we
-  // do a single UPDATE per entry rather than one per log row.
-  let usageRows: UsageAggRow[] = [];
-  try {
-    usageRows = typedAll<UsageAggRow>(
-      nativeDb.prepare(
-        `SELECT entry_id, outcome, SUM(used) AS used_count
-         FROM brain_usage_log
-         WHERE outcome IN ('success', 'failure')
-         GROUP BY entry_id, outcome`,
-      ),
-    );
-  } catch {
-    // brain_usage_log may not exist yet on this DB — treat as empty
-    usageRows = [];
-  }
-
-  for (const row of usageRows) {
-    const table = tableForId(row.entry_id);
-    if (!table) continue;
-
-    if (row.outcome === 'success' && row.used_count > 0) {
-      applyQualityDelta(nativeDb, table, row.entry_id, 0.05, now);
-      boosted++;
-    } else if (row.outcome === 'failure' && row.used_count > 0) {
-      applyQualityDelta(nativeDb, table, row.entry_id, -0.05, now);
-      penalized++;
-    }
-  }
+  // ---- Step 1: derived quality from usage feedback (T13059) ----
+  const { recomputeDerivedQualities } = await import('./quality-recompute.js');
+  const derived = recomputeDerivedQualities(nativeDb, Date.parse(ranAt));
+  const boosted = derived.boosted;
+  const penalized = derived.penalized;
 
   // ---- Step 2: flag stale entries for pruning ----
 
@@ -321,6 +248,7 @@ export async function correlateOutcomes(projectRoot: string): Promise<CorrelateO
           `UPDATE ${table}
            SET prune_candidate = 1
            WHERE COALESCE(citation_count, 0) = 0
+             AND COALESCE(prune_candidate, 0) = 0
              AND ${dateCol} < ?`,
         )
         .run(cutoffDate);

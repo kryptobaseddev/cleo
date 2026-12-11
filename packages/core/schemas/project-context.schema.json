@@ -7,6 +7,27 @@
   "type": "object",
   "required": ["schemaVersion", "detectedAt", "projectTypes"],
   "additionalProperties": false,
+  "definitions": {
+    "ciJobGlobs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1
+    },
+    "ciJobRequirements": {
+      "oneOf": [
+        { "$ref": "#/definitions/ciJobGlobs" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["pullRequest", "push"],
+          "properties": {
+            "pullRequest": { "$ref": "#/definitions/ciJobGlobs" },
+            "push": { "$ref": "#/definitions/ciJobGlobs" }
+          }
+        }
+      ]
+    }
+  },
   "properties": {
     "$schema": {
       "type": "string",
@@ -102,6 +123,11 @@
           "type": "array",
           "items": { "type": "string" },
           "description": "Globs, relative to the project root, of scripts that run heavy tools: `cleo run` charges them as heavy whatever their content shows (T14162)."
+        },
+        "outputPaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Globs (path.matchesGlob), relative to the project root, of build output beyond dist/, .turbo/, coverage/ and *.tsbuildinfo: ignored content at or under a match never blocks a worktree's disposal by itself, while any other ignored content still does (T14627). Only plain globs that start with a literal segment count: a wildcard first segment, a segment starting with '.', braces, brackets and extglobs are refused."
         }
       }
     },
@@ -254,6 +280,10 @@
                     "type": "string",
                     "minLength": 1,
                     "description": "Workflow file path that must produce this check."
+                  },
+                  "event": {
+                    "enum": ["pull_request", "push"],
+                    "description": "Require this check on the final PR head or main push, respectively. Omitted preserves legacy semantics."
                   }
                 }
               }
@@ -330,10 +360,10 @@
             "jobs": {
               "type": "object",
               "additionalProperties": false,
-              "description": "Job-name globs (* wildcard) that must each have run and succeeded in the pinned workflows before ci:<pr> attests a code task's gate.",
+              "description": "Job-name globs (* wildcard) that must each have run and succeeded in the pinned workflows before ci:<pr> attests a code task's gate. An array keeps the shared requirements; {pullRequest, push} requires separate lists on the final PR head and main (only push for a workflow-edited PR).",
               "properties": {
-                "tests": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
-                "qa": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }
+                "tests": { "$ref": "#/definitions/ciJobRequirements" },
+                "qa": { "$ref": "#/definitions/ciJobRequirements" }
               }
             },
             "covering": {

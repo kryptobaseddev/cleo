@@ -14,10 +14,9 @@
  *  - the required-check list comes from the SAME resolver `pr:` uses
  *    (env → `release.prRequiredWorkflows` → branch protection), and an
  *    undetermined list refuses rather than accepting vacuously;
- *  - each required name is judged on the merge commit's own check runs and
- *    workflow runs (GitHub REST, by SHA). A run whose `head_sha` is anything
- *    else — the PR head included — never counts, and a required check found
- *    only there is named as such.
+ *  - unscoped required names retain their merge-commit judgement; an explicit
+ *    `event` requires either the final PR head's `pull_request` checks or the
+ *    merge commit's `push` checks. Both configured sides must pass (T14602).
  *
  * Pending, failed, cancelled, skipped and missing required checks are each
  * refused with the check's name and state.
@@ -47,6 +46,22 @@
  * merge stands in, whatever the merge's own run concluded and whatever later
  * commits touched. See {@link findGreenCurrentHead}.
  *
+ * A fifth (T14434, owner decision D11241, extending D11192): the same
+ * current-head run stands in for a SCOPED change too, when the merge commit's
+ * red or cancelled run is not the PR's (the T12742, T13453, T13809 and T14049
+ * judgements), the PR head's own CI was green, and every hunk the PR added is
+ * still there at the stand-in. It runs today's CI definition: the owner
+ * accepted that a later change weakening a check also releases the tasks
+ * waiting behind it. A failure that is the PR's still refuses.
+ *
+ * A sixth (T14696, owner decision 2026-11-29): a merge commit whose run FAILED
+ * only on named tests may be stood in for when a later merged PR, whose task
+ * carries met non-author verdicts on that PR's head, changed each of those
+ * test files and names each test by file and describe chain in that task's
+ * own text or verdict reasons ({@link proveFlakeFixes}). Only a later green run that
+ * includes each proving PR and passed the same test files stands in; the
+ * current-head route is never opened by it. Anything else still refuses.
+ *
  * @task T12634
  */
 
@@ -54,6 +69,9 @@ import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EvidenceAtom, EvidenceValidationContext } from '@cleocode/contracts';
+import type { CiChecksConfig, CiJobRequirements } from '@cleocode/contracts/project-context.js';
+import { boundedExecOptions } from '@cleocode/paths';
+import { similarityScore } from '../docs/slug-similarity.js';
 import { isGitWorkTree } from '../git/work-tree.js';
 import type { ViewComponentPr } from '../tasks/component-pr.js';
 import {
@@ -70,9 +88,12 @@ import {
   type PrAtomResolution,
   type RequiredCheckPinSpec,
   readRequiredCheckPins,
+  requiredWorkflowFile,
   resolvePrEvidenceAtom,
   resolveRequiredWorkflowsDetailed,
 } from './pr-evidence.js';
+
+export type { CiChecksConfig } from '@cleocode/contracts/project-context.js';
 
 /** One check on a commit: a job (check run) or a whole workflow run. */
 export interface CommitCheck {
@@ -94,16 +115,26 @@ export interface CommitCheck {
   appId?: number;
   /** Workflow file that produced the run, when known. */
   workflowPath?: string;
+  /** Name of the workflow that produced the run, when known. */
+  workflowName?: string;
   /** Triggering event (`push`, `pull_request`, …), when known. */
   event?: string;
   /** Workflow attempt (1 = first run, above 1 = a re-run), when known (T14026). */
   runAttempt?: number;
   /** ISO 8601 time the run (or this attempt of it) started, when known (T14026). */
   startedAt?: string;
-  /** The workflow run a job belongs to, when read per attempt (T14253). */
+  /** The workflow run a job belongs to, resolved from its check suite or per-attempt API. */
   runId?: number;
   /** ISO 8601 time the job completed, when read per attempt (T14253). */
   completedAt?: string;
+}
+
+/** One workflow of the repository: its display name and file path (T14540). */
+export interface RepoWorkflow {
+  /** The workflow's `name:`, which need not be unique. */
+  name: string;
+  /** Repository path of the workflow file, e.g. `.github/workflows/ci.yml`. */
+  path: string;
 }
 
 /** A judged check: which run, on which commit, attests a required name. */
@@ -123,6 +154,8 @@ export type MergeCommitCheckResult =
 
 /** Options for {@link evaluateMergeCommitChecks}. */
 export interface EvaluateMergeCommitChecksOptions {
+  /** Final PR head for checks explicitly scoped to pull_request (T14602). */
+  prHeadSha?: string;
   /**
    * PR head whose `pull_request` runs tested exactly the merged tree (tree
    * equal AND the merge's first parent is an ancestor of it). Its runs stand
@@ -141,7 +174,8 @@ export interface EvaluateMergeCommitChecksOptions {
   /**
    * The merge commit's failures were not the PR's: all inherited from its
    * base (T13453), or only the flaky-quarantine budget with every test passing
-   * (T13809). The descendant may stand in for a FAILED required check too.
+   * (T13809), or tests a later merged PR proved flaky and fixed (T14696).
+   * The descendant may stand in for a FAILED required check too.
    */
   inheritedFailures?: boolean;
   /**
@@ -191,6 +225,17 @@ export const CI_DESCENDANT_MAX_CANDIDATES = 20;
 /** Latest committer time after the merge commit a stand-in may have (T12742): 7 days. */
 export const CI_DESCENDANT_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 
+/**
+ * What a `ci:` refusal says while the current-head stand-in is still open
+ * (T14032, T14434): nothing on the merge commit is the PR's to fix, and the
+ * task closes once the default branch's head has green CI. The merge sweep
+ * reads it to keep waiting instead of refusing.
+ *
+ * @task T14434
+ */
+export const CURRENT_HEAD_STAND_IN_OPEN =
+  'a green push run of the required checks on the default branch head will stand in';
+
 /** Merge-commit verdicts a later green main run may stand in for (T12742). */
 const SUPERSEDED_VERDICTS: ReadonlySet<string> = new Set(['cancelled', 'skipped']);
 
@@ -229,6 +274,13 @@ export interface ResolveCiEvidenceOptions {
     sha: string,
     cwd: string,
   ) => Promise<{ ok: true; checks: CommitCheck[] } | { ok: false; reason: string }>;
+  /**
+   * The repository's workflows, to resolve a pin given as a workflow NAME to
+   * its one file (T14540); defaults to the GitHub REST API via `gh`.
+   */
+  listWorkflows?: (
+    cwd: string,
+  ) => Promise<{ ok: true; workflows: RepoWorkflow[] } | { ok: false; reason: string }>;
   /** Parsed `.cleo/project-context.json`, for the required-check list and pins. */
   projectContext?: Record<string, unknown> | null;
   /** Tree SHA of a commit, or null when the object is not local; defaults to `git rev-parse`. */
@@ -292,6 +344,19 @@ export interface ResolveCiEvidenceOptions {
    * be read (T13809). Defaults to `gh api repos/{owner}/{repo}/actions/jobs/<id>/logs`.
    */
   fetchJobLog?: (jobId: number, cwd: string) => Promise<string | null>;
+  /**
+   * Merged-PR and verdict lookups proving a merge commit's failing tests flaky
+   * and fixed by a later PR (T14696). Defaults to {@link defaultFlakeFixProof}
+   * on the store root.
+   */
+  flakeFixProof?: FlakeFixProofDeps;
+  /**
+   * Messages of one Actions job's failure-level check-run annotations, or null
+   * when they cannot be read (T14693). GitHub records a lost runner or a job
+   * timeout there, often with no log at all. Defaults to
+   * `gh api repos/{owner}/{repo}/check-runs/<id>/annotations`.
+   */
+  fetchJobAnnotations?: (jobId: number, cwd: string) => Promise<string[] | null>;
   /**
    * The current head of the default-branch ref (T14032); null when unknown.
    * Defaults to GitHub's branch head via `gh`, else `git rev-parse <ref>`.
@@ -415,8 +480,17 @@ export function readCiChecks(projectRoot: string): CiChecksConfig {
     typeof jobs === 'object' && jobs !== null
       ? (jobs as { tests?: unknown; qa?: unknown })
       : undefined;
-  const jobTests = list(jobLists?.tests);
-  const jobQa = list(jobLists?.qa);
+  const jobList = (value: unknown): CiJobRequirements | undefined => {
+    const globs = list(value);
+    if (globs) return globs;
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+    return {
+      pullRequest: list('pullRequest' in value ? value.pullRequest : undefined) ?? [],
+      push: list('push' in value ? value.push : undefined) ?? [],
+    };
+  };
+  const jobTests = jobList(jobLists?.tests);
+  const jobQa = jobList(jobLists?.qa);
   return {
     ...(list(tests) ? { tests: list(tests) } : {}),
     ...(list(qa) ? { qa: list(qa) } : {}),
@@ -424,21 +498,6 @@ export function readCiChecks(projectRoot: string): CiChecksConfig {
       ? { jobs: { ...(jobTests ? { tests: jobTests } : {}), ...(jobQa ? { qa: jobQa } : {}) } }
       : {}),
   };
-}
-
-/** `evidence.ciChecks` as read from project context (T12634). */
-export interface CiChecksConfig {
-  /** Required checks attesting testsPassed. */
-  tests?: string[];
-  /** Required checks attesting qaPassed. */
-  qa?: string[];
-  /**
-   * Job-name globs (`*` wildcard) that must each match at least one job run by
-   * the pinned workflows of that gate's checks, all `success`, before a `code`
-   * task's gate is attested — an aggregate that counts skipped jobs as a pass
-   * is not enough.
-   */
-  jobs?: { tests?: string[]; qa?: string[] };
 }
 
 /**
@@ -500,6 +559,46 @@ export function jobNameMatches(re: RegExp, name: string): boolean {
   return expression > 0 && re.test(name.slice(0, expression).trimEnd());
 }
 
+/** Judge the newest workflow run before choosing exact names or matrix variants. */
+function matchingJobRuns(glob: string, checks: readonly CommitCheck[]): CommitCheck[] {
+  const latestRuns = new Map<string, number>();
+  for (const check of checks) {
+    const runId = check.source === 'workflow-run' ? check.id : check.runId;
+    if (runId !== undefined) {
+      const source = jobRunSource(check);
+      latestRuns.set(source, Math.max(latestRuns.get(source) ?? 0, runId));
+    }
+  }
+  const current = checks.filter(
+    (c) =>
+      c.source === 'check-run' &&
+      (c.runId === undefined || c.runId === latestRuns.get(jobRunSource(c))),
+  );
+  const re = globToRegExp(glob);
+  if (glob.includes('*')) return current.filter((c) => jobNameMatches(re, c.name));
+  const exact = current.filter((c) => c.name === glob);
+  if (exact.length > 0) return exact;
+  return current.filter((c) => jobNameMatches(re, c.name) || jobMatrixSuffixStart(re, c.name) > 0);
+}
+
+/** The configured base can contain parentheses, as can a matrix value. */
+function jobMatrixSuffixStart(re: RegExp, name: string): number {
+  if (!name.endsWith(')')) return -1;
+  for (let at = name.indexOf(' ('); at > 0; at = name.indexOf(' (', at + 2)) {
+    if (re.test(name.slice(0, at))) return at;
+  }
+  return -1;
+}
+
+/** Same-named jobs from different workflows, apps or events cannot replace one another. */
+function jobRunSource(check: CommitCheck): string {
+  return JSON.stringify([
+    check.event,
+    check.workflowPath ?? check.workflowName,
+    check.appSlug ?? check.appId,
+  ]);
+}
+
 /**
  * Judge a gate's required jobs as skipped by CI's own change filter (T14260):
  * accepted only for a diff entirely outside the {@link PACKAGE_CODE_ROOTS},
@@ -533,20 +632,17 @@ export function evaluateFilterSkippedJobs(
     };
   const inScope = checks.filter(
     (c) =>
-      c.source === 'check-run' &&
       c.headSha === sha &&
-      c.workflowPath !== undefined &&
-      scope.workflows.includes(c.workflowPath) &&
+      scope.workflows.some((workflow) => workflowMatch(c, workflow) === 'match') &&
       (scope.app === undefined ||
         (typeof scope.app === 'number' ? c.appId === scope.app : c.appSlug === scope.app)),
   );
   const ran: string[] = [];
   const skipped: string[] = [];
   for (const glob of globs) {
-    const re = globToRegExp(glob);
     const latest = new Map<string, CommitCheck>();
-    for (const c of inScope.filter((c) => jobNameMatches(re, c.name))) {
-      const key = `${c.name}\u0000${c.event ?? ''}`;
+    for (const c of matchingJobRuns(glob, inScope)) {
+      const key = `${c.name}\u0000${jobRunSource(c)}`;
       const prev = latest.get(key);
       if (!prev || c.id > prev.id) latest.set(key, c);
     }
@@ -578,8 +674,8 @@ const JOB_NOT_RUN = /^job .+: (not found in .+|skipped|cancelled) on [0-9a-f]{12
 
 /**
  * Judge job globs on one SHA: every glob must match at least one job (check
- * run) from the allowed workflows/app, and the latest run of each matched
- * (job, event) must be `success` — a `skipped` job is refused by name.
+ * run) from the allowed workflows/app in its newest workflow run, and the
+ * latest attempt of each matched job must be `success`; skips are refused.
  *
  * @param globs - Job-name globs for the gate.
  * @param checks - Every check reported for the commit.
@@ -598,43 +694,100 @@ export function evaluateJobs(
 ): { ok: true; jobs: string[] } | { ok: false; reasons: string[] } {
   const inScope = checks.filter(
     (c) =>
-      c.source === 'check-run' &&
       c.headSha === sha &&
       (onlyEvent === undefined || c.event === onlyEvent) &&
-      c.workflowPath !== undefined &&
-      scope.workflows.includes(c.workflowPath) &&
+      scope.workflows.some((workflow) => workflowMatch(c, workflow) === 'match') &&
       (scope.app === undefined ||
         (typeof scope.app === 'number' ? c.appId === scope.app : c.appSlug === scope.app)),
   );
   const reasons: string[] = [];
   const jobs: string[] = [];
   for (const glob of globs) {
-    const re = globToRegExp(glob);
-    const matched = inScope.filter((c) => jobNameMatches(re, c.name));
+    const matched = matchingJobRuns(glob, inScope);
     if (matched.length === 0) {
+      const closest = [
+        ...new Set(inScope.filter((c) => c.source === 'check-run').map((c) => c.name)),
+      ]
+        .map((name) => [name, similarityScore(glob, name)] as const)
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 3)
+        .map(([name]) => JSON.stringify(name));
       reasons.push(
-        `job ${glob}: not found in ${scope.workflows.join(', ')} on ${sha.slice(0, 12)}`,
+        `job ${glob}: not found in ${scope.workflows.join(', ')}${closest.length ? `; closest check-run names: ${closest.join(', ')}` : '; no check-run names seen in scope'} on ${sha.slice(0, 12)}`,
       );
       continue;
     }
     const latest = new Map<string, CommitCheck>();
     for (const c of matched) {
-      const key = `${c.name}\u0000${c.event ?? ''}`;
+      const key = `${c.name}\u0000${jobRunSource(c)}`;
       const prev = latest.get(key);
       if (!prev || c.id > prev.id) latest.set(key, c);
     }
-    const bad = [...latest.values()].find(
-      (c) => c.status !== 'completed' || c.conclusion !== 'success',
-    );
+    const runs = [...latest.values()];
+    const bad = runs.find((c) => c.status !== 'completed' || c.conclusion !== 'success');
     if (bad) {
       reasons.push(
         `job ${bad.name}: ${bad.status !== 'completed' ? `pending (${bad.status})` : bad.conclusion} on ${sha.slice(0, 12)}`,
       );
       continue;
     }
-    jobs.push(...new Set([...latest.values()].map((c) => c.name)));
+    jobs.push(...new Set(runs.map((c) => c.name)));
   }
   return reasons.length > 0 ? { ok: false, reasons } : { ok: true, jobs };
+}
+
+/** Match a workflow file against its path, or a workflow name against its name. */
+function workflowMatch(check: CommitCheck, workflow: string): 'match' | 'mismatch' | 'unknown' {
+  const file = requiredWorkflowFile(workflow);
+  const actual = file
+    ? check.workflowPath
+    : (check.workflowName ?? (check.source === 'workflow-run' ? check.name : undefined));
+  return actual === undefined ? 'unknown' : actual === (file ?? workflow) ? 'match' : 'mismatch';
+}
+
+/**
+ * Resolve each named check's workflow-NAME pin to the one workflow file that
+ * carries that name (T14540). Workflow names are not unique, so a name pin
+ * alone would let a second workflow of the same name (with a job named like
+ * the check) satisfy the gate; a name shared by several workflows, or by
+ * none, is refused with a fix to pin the workflow file. File pins and
+ * unpinned checks are returned unchanged. Pure.
+ *
+ * @param pins - Required-name to app/workflow pin.
+ * @param names - The required check names whose pins are judged.
+ * @param workflows - Every workflow of the repository.
+ * @returns The pins with each name pin replaced by its file, or the refusal.
+ * @task T14540
+ */
+export function resolveWorkflowNamePins(
+  pins: Record<string, RequiredCheckPinSpec>,
+  names: readonly string[],
+  workflows: readonly RepoWorkflow[],
+): { ok: true; pins: Record<string, RequiredCheckPinSpec> } | { ok: false; reason: string } {
+  const resolved: Record<string, RequiredCheckPinSpec> = { ...pins };
+  const reasons: string[] = [];
+  for (const name of names) {
+    const pin = pins[name];
+    if (pin?.workflow === undefined || requiredWorkflowFile(pin.workflow)) continue;
+    const files = workflows.filter((w) => w.name === pin.workflow).map((w) => w.path);
+    if (files.length === 1) {
+      resolved[name] = { ...pin, workflow: files[0] };
+      continue;
+    }
+    reasons.push(
+      files.length === 0
+        ? `check "${name}" is pinned to workflow name "${pin.workflow}", which no workflow of the repository carries`
+        : `check "${name}" is pinned to workflow name "${pin.workflow}", which ${files.length} workflows carry (${files.join(', ')}), so it is ambiguous`,
+    );
+  }
+  if (reasons.length === 0) return { ok: true, pins: resolved };
+  return {
+    ok: false,
+    reason:
+      `${reasons.join('; ')}. Fix: pin the workflow FILE in that check's release.prRequiredWorkflows entry ` +
+      'in .cleo/project-context.json, e.g. { "name": "<check>", "app": "github-actions", ' +
+      '"workflow": ".github/workflows/<file>.yml" }.',
+  };
 }
 
 /**
@@ -655,14 +808,17 @@ function pinMatch(
     else if (actual !== pin.app) return 'mismatch';
   }
   if (pin.workflow !== undefined) {
-    if (check.workflowPath === undefined) unknown = true;
-    else if (check.workflowPath !== pin.workflow) return 'mismatch';
+    const match = workflowMatch(check, pin.workflow);
+    if (match === 'unknown') unknown = true;
+    else if (match === 'mismatch') return 'mismatch';
   }
   return unknown ? 'unknown' : 'match';
 }
 
 function pinMatches(check: CommitCheck, pin: RequiredCheckPinSpec | undefined): boolean {
-  return pinMatch(check, pin) === 'match';
+  return (
+    pinMatch(check, pin) === 'match' && (pin?.event === undefined || check.event === pin.event)
+  );
 }
 
 /**
@@ -694,8 +850,9 @@ function describeApp(check: CommitCheck): string {
  * triggering event, and within a group only the LATEST attempt counts; every
  * group on the merge commit must be `completed`/`success`. A pinned name only
  * considers runs from its pinned app/workflow. When `treeEquivalentSha` is
- * given, that commit's `pull_request` runs (and only those) stand in for a
- * merge-commit verdict that failed or is missing.
+ * given, that commit's `pull_request` runs (and only those) stand in for an
+ * unscoped merge-commit verdict. Explicit event pins require the PR head's
+ * `pull_request` run or the merge/descendant's `push` run, respectively.
  *
  * @param required - Required check names.
  * @param checks - Every check reported for the commits involved.
@@ -722,12 +879,27 @@ export function evaluateMergeCommitChecks(
   for (const name of required) {
     const named = checks.filter((c) => c.name === name);
     const pinned = named.filter((c) => pinMatches(c, pins[name]));
-    const onMerge = judgeOnSha(pinned, mergeCommitSha);
+    const event = pins[name]?.event;
+    if (event === 'pull_request') {
+      const head = opts.prHeadSha;
+      const onHead = judgeOnSha(pinned, head ?? '', event);
+      if (onHead.ok && head) matched.push(judged(name, onHead.run, head));
+      else
+        reasons.push(
+          `${name}: ${onHead.ok ? 'missing' : onHead.verdict} on PR head ${head?.slice(0, 12) ?? '(unknown)'} (pull_request)`,
+        );
+      continue;
+    }
+    const onMerge = judgeOnSha(pinned, mergeCommitSha, event);
     if (onMerge.ok) {
       matched.push(judged(name, onMerge.run, mergeCommitSha));
       continue;
     }
-    if (treeEquivalentSha !== undefined && treeEquivalentSha !== mergeCommitSha) {
+    if (
+      event === undefined &&
+      treeEquivalentSha !== undefined &&
+      treeEquivalentSha !== mergeCommitSha
+    ) {
       const onHead = judgeOnSha(pinned, treeEquivalentSha, 'pull_request');
       if (onHead.ok) {
         matched.push(judged(name, onHead.run, treeEquivalentSha));
@@ -859,7 +1031,8 @@ function pinnedScope(
 /** Whether a run belongs to a required check or to a job of a pinned workflow. */
 function inPinnedScope(check: CommitCheck, scope: PinnedScope): boolean {
   if (scope.required.includes(check.name) && pinMatches(check, scope.pins[check.name])) return true;
-  if (check.workflowPath === undefined || !scope.workflows.has(check.workflowPath)) return false;
+  if (![...scope.workflows].some((workflow) => workflowMatch(check, workflow) === 'match'))
+    return false;
   if (scope.apps.size === 0) return true;
   return (
     (check.appSlug !== undefined && scope.apps.has(check.appSlug)) ||
@@ -965,11 +1138,7 @@ function neverRanInSupersededRun(
   if (pin?.workflow === undefined) return false;
   const runs = checks.filter(
     (c) =>
-      c.headSha === sha &&
-      c.source === 'workflow-run' &&
-      c.workflowPath === pin.workflow &&
-      c.event === 'push' &&
-      pinMatches(c, pin),
+      c.headSha === sha && c.source === 'workflow-run' && c.event === 'push' && pinMatches(c, pin),
   );
   if (runs.length === 0) return false;
   const latest = runs.reduce((a, b) => (b.id > a.id ? b : a));
@@ -1426,8 +1595,11 @@ export function isWorkerCrashOnlyLog(log: string): boolean {
   );
 }
 
-/** Why a failing job tested nothing of the change (T14049, T14074). */
-export type UntestedFailureCause = 'runner-cancel' | 'worker-crash';
+/** The CI infrastructure, not the job, ended a failing job (T14693). */
+export type InfraFailureCause = 'runner-lost' | 'job-timeout' | 'runner-shutdown';
+
+/** Why a failing job tested nothing of the change (T14049, T14074, T14693). */
+export type UntestedFailureCause = 'runner-cancel' | 'worker-crash' | InfraFailureCause;
 
 /**
  * Why a failing job's log shows no failed test, or `null` when it may have
@@ -1448,7 +1620,72 @@ export function untestedFailureCause(log: string): UntestedFailureCause | null {
 const UNTESTED_CAUSE_TEXT: Record<UntestedFailureCause, string> = {
   'runner-cancel': 'the runner was cancelled',
   'worker-crash': 'a test worker crashed',
+  'runner-lost': 'the runner lost communication with GitHub',
+  'job-timeout': 'the job exceeded its maximum execution time',
+  'runner-shutdown': 'the runner shut down',
 };
+
+/** GitHub's own annotations for a job the infrastructure ended (T14693). */
+const INFRA_ANNOTATIONS: ReadonlyArray<readonly [InfraFailureCause, RegExp]> = [
+  ['runner-lost', /^The (?:self-)?hosted runner\b.*\blost communication with the server\b/],
+  ['job-timeout', /^The job\b.*\bhas exceeded the maximum execution time of\b/],
+  ['runner-shutdown', /^The runner has received a shutdown signal\b/],
+];
+
+/** The {@link UntestedFailureCause}s the CI infrastructure produced (T14693). */
+const INFRA_CAUSES: ReadonlySet<UntestedFailureCause> = new Set<UntestedFailureCause>([
+  'runner-lost',
+  'job-timeout',
+  'runner-shutdown',
+]);
+
+/**
+ * The names of the jobs the CI infrastructure ended (T14693): a stand-in must
+ * have run each of them to success itself.
+ *
+ * @param untested - The merge commit's untested job failures.
+ * @returns Their job names, deduplicated.
+ * @task T14693
+ */
+export function infraClearedJobs(untested: readonly UntestedJobFailure[] | undefined): string[] {
+  return [...new Set((untested ?? []).filter((j) => INFRA_CAUSES.has(j.cause)).map((j) => j.name))];
+}
+
+/** The cancellation GitHub annotates beside an infrastructure stop (T14693). */
+const GITHUB_CANCEL_ANNOTATION = /^The operation was canceled\.\s*$/;
+
+/**
+ * Why the CI infrastructure, not the change, failed a job (T14693), or `null`
+ * when the job may have failed on the change. Every failure-level annotation
+ * must be GitHub's own: a lost runner, a job past its maximum execution time,
+ * or a runner shutdown (the cancellation notice beside one is allowed), and
+ * at least one must name the cause. A `timed_out` conclusion names a timeout
+ * by itself. A readable log must name no failed test; a timeout needs a
+ * readable log, since only its log shows that no test failed before the
+ * limit. A lost or shut-down runner usually uploads no log, and decided
+ * nothing, as a cancelled run did not.
+ *
+ * @param input - The job's conclusion, failure-level annotation messages (null: unreadable) and log (null: none).
+ * @returns The infrastructure cause, or `null`.
+ * @task T14693
+ */
+export function infraFailureCause(input: {
+  conclusion: string | null;
+  annotations: readonly string[] | null;
+  log: string | null;
+}): InfraFailureCause | null {
+  const notes = (input.annotations ?? []).map((n) => n.trim());
+  let cause: InfraFailureCause | null = null;
+  for (const note of notes) {
+    const found = INFRA_ANNOTATIONS.find(([, re]) => re.test(note))?.[0];
+    if (found) cause ??= found;
+    else if (!GITHUB_CANCEL_ANNOTATION.test(note)) return null;
+  }
+  if (cause === null && input.conclusion === 'timed_out') cause = 'job-timeout';
+  if (cause === null) return null;
+  if (input.log === null) return cause === 'job-timeout' ? null : cause;
+  return noTestFailedLog(input.log) ? cause : null;
+}
 
 /** One failing job that tested nothing of the change, and why (T14074). */
 export interface UntestedJobFailure {
@@ -1481,8 +1718,10 @@ export interface UntestedJobFailures {
  * The failing jobs of a pinned workflow on `sha` (the required aggregate and
  * workflow runs excluded) that failed without a failed test: a runner
  * cancellation (T14049) or a worker crash (T14074), by
- * {@link untestedFailureCause}. A pending job or an unreadable log is never
- * one, so `all` is then false.
+ * {@link untestedFailureCause}, or the CI infrastructure ending it (T14693),
+ * by {@link infraFailureCause} from its annotations. A pending job, or one
+ * neither its log nor its annotations clear, is never one, so `all` is then
+ * false.
  *
  * @param checks - Checks fetched for `sha`.
  * @param sha - The commit judged.
@@ -1490,9 +1729,11 @@ export interface UntestedJobFailures {
  * @param pins - Required-name to app/workflow pin.
  * @param fetchJobLog - Plain-text log of one job.
  * @param cwd - Repository work tree for `gh`.
+ * @param fetchJobAnnotations - Failure-level annotations of one job (T14693); omitted, none are read.
  * @returns Those jobs, and whether they are every failure.
  * @task T14049
  * @task T14074
+ * @task T14693
  */
 export async function untestedJobFailures(
   checks: readonly CommitCheck[],
@@ -1501,6 +1742,7 @@ export async function untestedJobFailures(
   pins: Record<string, RequiredCheckPinSpec>,
   fetchJobLog: NonNullable<ResolveCiEvidenceOptions['fetchJobLog']>,
   cwd: string,
+  fetchJobAnnotations?: ResolveCiEvidenceOptions['fetchJobAnnotations'],
 ): Promise<UntestedJobFailures> {
   const jobs: UntestedJobFailure[] = [];
   let all = true;
@@ -1511,8 +1753,16 @@ export async function untestedJobFailures(
       continue;
     }
     if (HARMLESS_CONCLUSIONS.has(c.conclusion ?? '')) continue;
-    const log = c.conclusion === 'failure' ? await fetchJobLog(c.id, cwd) : null;
-    const cause = log === null ? null : untestedFailureCause(log);
+    const failed = c.conclusion === 'failure' || c.conclusion === 'timed_out';
+    const log = failed ? await fetchJobLog(c.id, cwd) : null;
+    let cause: UntestedFailureCause | null = log === null ? null : untestedFailureCause(log);
+    if (cause === null && failed && fetchJobAnnotations) {
+      // T14693: a lost runner or a timeout is recorded in annotations, often with no log.
+      const annotations = await fetchJobAnnotations(c.id, cwd);
+      if (annotations !== null) {
+        cause = infraFailureCause({ conclusion: c.conclusion ?? null, annotations, log });
+      }
+    }
     if (cause) jobs.push({ name: c.name, mergeRunId: c.id, cause });
     else all = false;
   }
@@ -1582,6 +1832,356 @@ export function blockingTestIds(log: string): string[] {
   return [...ids].sort();
 }
 
+/** One test that failed a merge-commit job (T14696). */
+export interface FailingTest {
+  /** The failing job's name. */
+  job: string;
+  /** The failing job's check-run id on the merge commit. */
+  mergeRunId: number;
+  /** The vitest project label printed before the file, when the run has projects. */
+  project?: string;
+  /** The test file as vitest printed it (relative to its project root). */
+  file: string;
+  /** The test's title: its describe chain and name, joined by ` > `. */
+  title: string;
+}
+
+/** A failing test that a later merged, reviewer-verified PR proved flaky and fixed (T14696). */
+export interface FlakeFix extends FailingTest {
+  /** The PR that names the test and fixed it. */
+  proofPr: number;
+  /** That PR's task whose criteria carry met verdicts on the PR's head. */
+  proofTask: string;
+  /** The PR's merge commit on the default branch. */
+  proofMergeSha: string;
+}
+
+/** A PR merged into the default branch after the merge commit (T14696). */
+export interface LaterMergedPr {
+  /** PR number. */
+  number: number;
+  /** The first-parent commit it merged as. */
+  mergeCommitSha: string;
+  /** Its final head, which reviewer verdicts are bound to. */
+  headSha: string;
+  /** PR title. */
+  title: string;
+  /** PR body, with its `Closes:` / `Refs:` lines. */
+  body: string;
+  /** Repository paths the PR changed. */
+  files: string[];
+}
+
+/** I/O for the flake-fix proof (T14696); see {@link proveFlakeFixes}. */
+export interface FlakeFixProofDeps {
+  /** The PRs merged as these default-branch commits, oldest first; null when they cannot be read. */
+  listMergedPrsAt: (shas: readonly string[], cwd: string) => Promise<LaterMergedPr[] | null>;
+  /**
+   * The task's own description and criteria, and the reasons of its met
+   * verdicts, as one text when every criterion `acs` names carries a met
+   * non-author verdict on `pr.headSha`; null when it does not (or the task
+   * is unknown). Never the PR's title or body, which anyone can write.
+   */
+  verdictBackedTask: (
+    taskId: string,
+    pr: LaterMergedPr,
+    acs: readonly string[],
+  ) => Promise<string | null>;
+}
+
+/** Result of {@link proveFlakeFixes}. */
+export type FlakeFixResult = { ok: true; fixes: FlakeFix[] } | { ok: false; reason: string };
+
+/** `[<project>] <file> > <title>`, for a reason. */
+const describeTest = (t: FailingTest): string =>
+  `${t.project ? `${t.project} ` : ''}${t.file} > ${t.title}`;
+
+/**
+ * A log without GitHub's echo of its error annotations (T14696): each
+ * `##[error]` line and the untimestamped lines it continues on. The echo
+ * re-prints a failure's stack (` ❯ file:line`) after vitest's summary, where
+ * it would read as test output ({@link runSummary}).
+ */
+function withoutAnnotationEcho(text: string): string {
+  let echo = false;
+  return text
+    .split('\n')
+    .filter((line) => {
+      if (line.includes('##[error]')) echo = true;
+      else if (/^\d{4}-\d\d-\d\dT\S+Z/.test(line)) echo = false;
+      return !echo;
+    })
+    .join('\n');
+}
+
+/**
+ * The tests that failed a job and decided it (T14696), from its log: vitest's
+ * `FAIL  [<project>] <file> > <title>` lines after its re-run marker when it
+ * re-ran (T13145). Null unless the log is a clean test failure: the run's own
+ * summary block ({@link runSummary}) shows failed tests, no error escaped a
+ * test, no worker died, and the named tests and files match its counts.
+ *
+ * @param log - The job's plain-text log (ANSI colour codes allowed).
+ * @returns The failing tests, or null.
+ * @task T14696
+ */
+export function failingTestsInLog(
+  log: string,
+): Array<{ project?: string; file: string; title: string }> | null {
+  const text = withoutAnnotationEcho(log.replace(/\u001b\[[0-9;]*m/g, ''));
+  if (/Unhandled (Errors?|Rejection)|\bErrors\s{2,}\d/.test(text) || RUN_DIED.test(text))
+    return null;
+  const summary = runSummary(text);
+  if (summary === null || summary.failedTests === 0) return null;
+  const rerun = RERUN_MARKER.exec(text);
+  const decided = rerun ? text.slice(rerun.index) : text;
+  const failing = new Map<string, { project?: string; file: string; title: string }>();
+  for (const m of decided.matchAll(
+    /\bFAIL\s{2,}(?:(\S+)\s+)?(\S+\.(?:test|spec)\.[cm]?[jt]sx?) > (.+)$/gm,
+  )) {
+    // The same relative path can sit in two vitest projects: the project is part of the key.
+    const entry = {
+      ...(m[1] ? { project: m[1] } : {}),
+      file: m[2] ?? '',
+      title: (m[3] ?? '').replace(/\s+/g, ' ').trim(),
+    };
+    failing.set(`${entry.project ?? ''}\u0000${entry.file}\u0000${entry.title}`, entry);
+  }
+  if (failing.size !== summary.failedTests) return null;
+  const files = new Set([...failing.values()].map((f) => `${f.project ?? ''}\u0000${f.file}`));
+  if (files.size !== summary.failedFiles) return null;
+  return [...failing.values()];
+}
+
+/**
+ * Every test that failed the merge commit's run (T14696): each failing job of
+ * a pinned workflow (the required aggregate and workflow runs follow the jobs
+ * they need) must have failed on named tests alone ({@link failingTestsInLog}).
+ * A pending, cancelled or timed-out job, an unreadable log, or a failure that
+ * is not a clean test failure refuses.
+ *
+ * @param checks - Checks fetched for `sha`.
+ * @param sha - The merge commit.
+ * @param required - Required check names.
+ * @param pins - Required-name to app/workflow pin.
+ * @param fetchJobLog - Plain-text log of one job.
+ * @param cwd - Repository work tree for `gh`.
+ * @returns The failing tests, or why the run failed otherwise.
+ * @task T14696
+ */
+export async function failingTestsOn(
+  checks: readonly CommitCheck[],
+  sha: string,
+  required: readonly string[],
+  pins: Record<string, RequiredCheckPinSpec>,
+  fetchJobLog: NonNullable<ResolveCiEvidenceOptions['fetchJobLog']>,
+  cwd: string,
+): Promise<{ ok: true; tests: FailingTest[] } | { ok: false; reason: string }> {
+  const tests: FailingTest[] = [];
+  for (const c of latestRuns(checks, sha, pinnedScope(required, pins))) {
+    if (c.source === 'workflow-run' || required.includes(c.name)) continue;
+    if (c.status !== 'completed') return { ok: false, reason: `${c.name}: pending` };
+    if (c.conclusion === 'success' || c.conclusion === 'skipped') continue;
+    const log = c.conclusion === 'failure' ? await fetchJobLog(c.id, cwd) : null;
+    const failed = log === null ? null : failingTestsInLog(log);
+    if (failed === null)
+      return { ok: false, reason: `${c.name}: ${c.conclusion} without a clean test failure` };
+    tests.push(...failed.map((t) => ({ job: c.name, mergeRunId: c.id, ...t })));
+  }
+  return tests.length > 0
+    ? { ok: true, tests }
+    : { ok: false, reason: `no test failed on ${sha.slice(0, 12)}` };
+}
+
+/** Whitespace and ` > ` separators normalised, for matching a test's title in prose. */
+const normChain = (text: string): string =>
+  text
+    .replace(/\s*>\s*/g, ' > ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/** Whether `text` names the test: its file path and its full describe chain and name (T14696). */
+function namesTest(text: string, test: FailingTest): boolean {
+  const flat = normChain(text);
+  return flat.includes(test.file) && flat.includes(normChain(test.title));
+}
+
+/** Whether the PR changed the test file itself (T14696). */
+function changedTestFile(pr: LaterMergedPr, test: FailingTest): boolean {
+  return pr.files.some((path) => path === test.file || path.endsWith(`/${test.file}`));
+}
+
+/**
+ * Prove every failing test flaky and fixed by a later merged PR (T14696,
+ * owner decision 2026-11-29): a PR merged into the default branch after the
+ * merge commit that changed the test file itself, one of whose `Closes:` /
+ * `Refs:` tasks carries met non-author verdicts for every criterion the line
+ * names on the PR's head, and whose own description, criteria or met verdict
+ * reasons name the test by file and full describe chain. The PR's title and
+ * body never count: an unrelated PR could mention a flake it did not fix. A
+ * test no such PR proves refuses.
+ * The stand-in must then include each proving PR and pass the same test files
+ * (checked by {@link findGreenDescendant}).
+ *
+ * @param failing - The merge commit's failing tests ({@link failingTestsOn}).
+ * @param laterShas - First-parent default-branch commits after the merge, oldest first.
+ * @param deps - Merged-PR and verdict lookups.
+ * @param cwd - Repository work tree for `gh`.
+ * @returns A proving PR per failing test, or the tests left unproven.
+ * @task T14696
+ */
+export async function proveFlakeFixes(
+  failing: readonly FailingTest[],
+  laterShas: readonly string[],
+  deps: FlakeFixProofDeps,
+  cwd: string,
+): Promise<FlakeFixResult> {
+  const prs = laterShas.length > 0 ? await deps.listMergedPrsAt(laterShas, cwd) : [];
+  if (prs === null) return { ok: false, reason: 'the PRs merged after it could not be read' };
+  const { parseMergeDirectives } = await import('../tasks/merge-close.js');
+  const open = [...failing];
+  const fixes: FlakeFix[] = [];
+  for (const pr of prs) {
+    for (const line of parseMergeDirectives(pr.body).directives) {
+      if (open.length === 0) break;
+      const touched = open.filter((t) => changedTestFile(pr, t));
+      if (touched.length === 0) continue;
+      const taskText = await deps.verdictBackedTask(line.taskId, pr, line.acs);
+      if (taskText === null) continue;
+      for (const test of touched.filter((t) => namesTest(taskText, t))) {
+        fixes.push({
+          ...test,
+          proofPr: pr.number,
+          proofTask: line.taskId,
+          proofMergeSha: pr.mergeCommitSha,
+        });
+        open.splice(open.indexOf(test), 1);
+      }
+    }
+  }
+  return open.length === 0
+    ? { ok: true, fixes }
+    : {
+        ok: false,
+        reason:
+          `no later merged PR changed ${open.map(describeTest).join(', ')} with a task that names ` +
+          'the test and has met reviewer verdicts, so it is not shown flaky and fixed',
+      };
+}
+
+/**
+ * Why a stand-in does not show each flake fixed (T14696), or null when it
+ * does: the stand-in's latest run of the job that failed must have succeeded
+ * and its log must show the test file passing.
+ */
+async function flakeFixNotShown(
+  checks: readonly CommitCheck[],
+  sha: string,
+  fixes: readonly FlakeFix[],
+  scope: PinnedScope,
+  fetchJobLog: NonNullable<ResolveCiEvidenceOptions['fetchJobLog']>,
+  cwd: string,
+): Promise<string | null> {
+  const runs = latestRuns(checks, sha, scope);
+  for (const fix of fixes) {
+    const run = runs.find((c) => c.name === fix.job && c.source === 'check-run');
+    const log = run?.conclusion === 'success' ? await fetchJobLog(run.id, cwd) : null;
+    const esc = (v: string): string => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Keyed on the project too: the same relative path in another project is another file.
+    const project = fix.project ? `${esc(fix.project)}\\s+` : '';
+    const passed =
+      log !== null &&
+      new RegExp(`✓\\s+${project}${esc(fix.file)}\\s`).test(log.replace(/\u001b\[[0-9;]*m/g, ''));
+    if (!passed)
+      return (
+        `${describeTest(fix).split(' > ')[0]} did not pass in ${fix.job} on ${sha.slice(0, 12)}, ` +
+        `so it does not show the flake PR #${fix.proofPr} fixed as fixed`
+      );
+  }
+  return null;
+}
+
+/** Pages of a PR's changed files read (100 each; GitHub lists at most 3000). */
+const PR_FILES_MAX_PAGES = 30;
+
+/**
+ * The default {@link FlakeFixProofDeps} (T14696): merged PRs and their changed
+ * files via `gh api` (`commits/<sha>/pulls`, `pulls/<n>/files`), verdicts and
+ * task text from the store at `storeRoot`.
+ *
+ * @param storeRoot - Project root holding the task store.
+ * @param gh - One read-only `gh api` GET, null on failure; defaults to `gh api`.
+ * @returns The lookups.
+ * @task T14696
+ */
+export function defaultFlakeFixProof(
+  storeRoot: string,
+  gh: (path: string, cwd: string) => unknown = ghApi,
+): FlakeFixProofDeps {
+  /** Every changed path of a PR, or null when a page cannot be read. */
+  const changedFiles = (prNumber: number, cwd: string): string[] | null => {
+    const files: string[] = [];
+    for (let page = 1; page <= PR_FILES_MAX_PAGES; page++) {
+      const rows = gh(
+        `repos/{owner}/{repo}/pulls/${prNumber}/files?per_page=100&page=${page}`,
+        cwd,
+      );
+      if (!Array.isArray(rows)) return null;
+      for (const row of rows as Array<Record<string, unknown>>)
+        if (typeof row.filename === 'string') files.push(row.filename);
+      if (rows.length < 100) return files;
+    }
+    return files;
+  };
+  return {
+    async listMergedPrsAt(shas, cwd) {
+      const prs: LaterMergedPr[] = [];
+      for (const sha of shas) {
+        const pulls = gh(`repos/{owner}/{repo}/commits/${sha}/pulls`, cwd);
+        if (!Array.isArray(pulls)) return null;
+        for (const p of pulls as Array<Record<string, unknown>>) {
+          const head = p.head as { sha?: unknown } | undefined;
+          if (p.merge_commit_sha !== sha || typeof p.merged_at !== 'string') continue;
+          if (typeof p.number !== 'number' || typeof head?.sha !== 'string') continue;
+          const files = changedFiles(p.number, cwd);
+          if (files === null) return null;
+          prs.push({
+            number: p.number,
+            mergeCommitSha: sha,
+            headSha: head.sha,
+            title: typeof p.title === 'string' ? p.title : '',
+            body: typeof p.body === 'string' ? p.body : '',
+            files,
+          });
+        }
+      }
+      return prs;
+    },
+    async verdictBackedTask(taskId, pr, acs) {
+      const { unverifiedCriteria } = await import('../tasks/merge-close.js');
+      const { currentAcTexts, reviewVerdictsFor } = await import('../tasks/review-verdict.js');
+      const { getTaskAccessor } = await import('../store/data-accessor.js');
+      const task = await (await getTaskAccessor(storeRoot)).loadSingleTask(taskId);
+      if (!task) return null;
+      const verdicts = await reviewVerdictsFor(storeRoot, taskId, pr.number);
+      const gaps = await unverifiedCriteria(
+        verdicts,
+        acs,
+        pr.headSha,
+        await currentAcTexts(storeRoot, taskId),
+      );
+      if (gaps.length > 0) return null;
+      const criteria = (task.acceptance ?? []).map((ac) =>
+        typeof ac === 'string' ? ac : ac.description,
+      );
+      const reasons = verdicts
+        .filter((v) => v.verdict === 'met' && v.headSha === pr.headSha && acs.includes(v.ac))
+        .map((v) => v.reason);
+      return [task.description ?? '', ...criteria, ...reasons].join('\n');
+    },
+  };
+}
+
 /**
  * Whether a later commit's CI failed before any test ran (T13809): every
  * failing job's log is readable and failed in a setup action step
@@ -1621,6 +2221,8 @@ export async function failedBeforeAnyTest(
 export interface FindGreenDescendantInput {
   /** Required check names. */
   required: readonly string[];
+  /** Explicit PR-head checks; push-only names do not need PR runs (T14602). */
+  prRequired?: readonly string[];
   /** Checks already fetched for the merge commit (and a tree-equivalent PR head). */
   checks: readonly CommitCheck[];
   /** The merge commit. */
@@ -1633,8 +2235,8 @@ export interface FindGreenDescendantInput {
   changedPaths: readonly string[];
   /**
    * The PR's final head (`headRefOid`). Its latest `pull_request` runs must be
-   * green for every superseded check: a later main run never vouches for a
-   * PR that was not itself green.
+   * green for every superseded unscoped check and every `prRequired` check:
+   * a later main run never vouches for a PR that was not itself green.
    */
   prHeadSha?: string;
   /**
@@ -1661,6 +2263,10 @@ export interface FindGreenDescendantInput {
   firstParentOf?: NonNullable<ResolveCiEvidenceOptions['firstParentOf']>;
   /** Log of one job (T13809: the quarantine-budget check); absent = never classify. */
   fetchJobLog?: NonNullable<ResolveCiEvidenceOptions['fetchJobLog']>;
+  /** Proof that a failing test was a flake a later PR fixed (T14696); absent = never. */
+  flakeFixProof?: FlakeFixProofDeps;
+  /** Annotations of one job (T14693: a lost runner or timeout); absent = never read. */
+  fetchJobAnnotations?: NonNullable<ResolveCiEvidenceOptions['fetchJobAnnotations']>;
   /** When the next default-branch commit after the merge landed (T14026); absent = unknown. */
   nextMainCommitAt?: NonNullable<ResolveCiEvidenceOptions['nextMainCommitAt']>;
   /**
@@ -1686,12 +2292,12 @@ export interface JobScope {
  */
 function gateJobSpecs(
   gateLists: ReadonlyArray<{ key: 'tests' | 'qa'; list?: readonly string[] }>,
-  storeRoot: string,
+  jobs: CiChecksConfig['jobs'],
   pins: Record<string, RequiredCheckPinSpec>,
 ): Array<{ globs: readonly string[]; scope: JobScope }> {
-  const jobs = readCiChecks(storeRoot).jobs;
   return gateLists.flatMap((g) => {
-    const globs = jobs?.[g.key];
+    const configured = jobs?.[g.key];
+    const globs = Array.isArray(configured) ? configured : configured?.push;
     const workflows = (g.list ?? []).flatMap((n) =>
       pins[n]?.workflow ? [pins[n]!.workflow!] : [],
     );
@@ -1722,10 +2328,46 @@ export type FindGreenDescendantResult =
       nonTest?: Array<{ name: string; mergeRunId: number }>;
       /** The merge commit's failures tested nothing: runner cancellations or worker crashes (T14049, T14074). */
       untested?: UntestedJobFailure[];
+      /** The merge commit's failing tests a later merged PR proved flaky and fixed (T14696). */
+      flakeFixed?: FlakeFix[];
       /** Later runs the search looked past, and why (T14086). */
       passedOver?: PassedOverRun[];
+      /**
+       * What was proven before the walk (T14434), for the caller whose
+       * re-judgement with this stand-in still fails (a required check that
+       * never ran on the merge commit): the current-head stand-in may be tried.
+       * Absent for a flake fix (T14696), which only a stand-in that passed the
+       * fixed test files closes.
+       */
+      cleared?: ClearedMerge;
     }
-  | { ok: false; reason: string };
+  | {
+      ok: false;
+      reason: string;
+      /**
+       * Set when only the walk refused (T14434): the merge commit's run is not
+       * the PR's failure and the PR head's own CI was green, so the
+       * current-head stand-in may still be tried.
+       */
+      cleared?: ClearedMerge;
+    };
+
+/**
+ * A merge commit whose red or cancelled run is not the PR's, with a green PR
+ * head: what {@link findGreenDescendant} proved before it walked (T14434).
+ */
+export interface ClearedMerge {
+  /** The PR head whose `pull_request` runs were green; absent in `mainOnly` mode. */
+  prHeadSha?: string;
+  /** Checks fetched for that head. */
+  headChecks: CommitCheck[];
+  /** The merge commit's inherited failures (T13453). */
+  inherited?: InheritedFailure[];
+  /** The merge commit's quarantine-budget failures (T13809). */
+  nonTest?: Array<{ name: string; mergeRunId: number }>;
+  /** The merge commit's failures that tested nothing (T14049, T14074). */
+  untested?: UntestedJobFailure[];
+}
 
 /**
  * CI-definition paths no commit in a descendant range may touch (T12742): the
@@ -1738,7 +2380,8 @@ function ciDefinitionPaths(
   pins: Record<string, RequiredCheckPinSpec>,
 ): string[] {
   const paths = new Set<string>();
-  for (const name of required) paths.add(pins[name]?.workflow ?? '.github/workflows');
+  for (const name of required)
+    paths.add(requiredWorkflowFile(pins[name]?.workflow ?? '') ?? '.github/workflows');
   paths.add('.github/actions');
   return [...paths];
 }
@@ -1750,8 +2393,11 @@ function ciDefinitionPaths(
  * The stand-in's CI tested the DESCENDANT's tree, not the merge tree. It is
  * accepted only when that difference cannot matter to the PR:
  *  - the merge commit must be superseded, not failed ({@link supersededOnMerge}),
- *    unless its failures were inherited from main ({@link inheritedOnMerge}) or
- *    were only the flaky-quarantine budget ({@link nonTestFailuresOn}, T13809);
+ *    unless its failures were inherited from main ({@link inheritedOnMerge}),
+ *    were only the flaky-quarantine budget ({@link nonTestFailuresOn}, T13809),
+ *    or were tests a later merged PR proved flaky and fixed
+ *    ({@link proveFlakeFixes}, T14696): then only a candidate that includes
+ *    every proving PR and passed the same test files stands in;
  *  - the PR's own final head (`prHeadSha`) must have a green latest
  *    `pull_request` run for every superseded check — a later fix on main
  *    never rescues a broken PR;
@@ -1813,6 +2459,7 @@ export async function findGreenDescendant(
       pins,
       input.fetchJobLog,
       cwd,
+      input.fetchJobAnnotations,
     );
     untestedIds = found.ids;
     if (found.all) {
@@ -1868,6 +2515,34 @@ export async function findGreenDescendant(
       };
     }
   }
+  let flakeFixed: FlakeFix[] | undefined;
+  if (!superseded.ok && input.fetchJobLog && input.flakeFixProof) {
+    // T14696: every failing test may be a flake that a later merged PR,
+    // verified by a non-author reviewer, named and fixed.
+    const failing = await failingTestsOn(
+      input.checks,
+      merge,
+      required,
+      pins,
+      input.fetchJobLog,
+      cwd,
+    );
+    if (failing.ok) {
+      const later = (input.listDescendants(merge, input.ref, cwd) ?? []).filter(
+        (sha) => sha !== merge && input.isAncestor(merge, sha, cwd),
+      );
+      const proved = await proveFlakeFixes(failing.tests, later, input.flakeFixProof, cwd);
+      if (proved.ok) {
+        flakeFixed = proved.fixes;
+        superseded = { ok: true, names: unproven() };
+      } else {
+        superseded = {
+          ok: false,
+          reason: `${superseded.reason}; not a proven flake: ${proved.reason}`,
+        };
+      }
+    }
+  }
   if (!superseded.ok) return superseded;
   const supersededNames = superseded.names;
   if (input.changedPaths.length === 0) {
@@ -1886,22 +2561,35 @@ export async function findGreenDescendant(
     if (!onHead.ok) return { ok: false, reason: onHead.reason };
     headChecks = onHead.checks;
   }
-  for (const name of head ? supersededNames : []) {
-    const pinned = headChecks.filter((c) => c.name === name && pinMatches(c, pins[name]));
-    const verdict = judgeOnSha(pinned, head as string, 'pull_request');
-    if (!verdict.ok) {
-      return {
-        ok: false,
-        reason: `${name}: ${verdict.verdict === 'missing' ? 'no pull_request run' : verdict.verdict} on PR head ${(head as string).slice(0, 12)} — a later main run never stands in for a PR whose own CI was not green`,
-      };
-    }
+  const headRequired =
+    input.prRequired === undefined
+      ? supersededNames
+      : [...input.prRequired, ...supersededNames.filter((name) => pins[name]?.event === undefined)];
+  const redHead = head ? notGreenOnPrHead(headRequired, headChecks, head, pins) : null;
+  if (redHead !== null) {
+    return {
+      ok: false,
+      reason: `${redHead} — a later main run never stands in for a PR whose own CI was not green`,
+    };
   }
+  // T14434: from here only the walk can refuse; what was proven above lets the
+  // caller try the current-head stand-in.
+  const cleared: ClearedMerge = {
+    ...(head ? { prHeadSha: head } : {}),
+    headChecks,
+    ...(inherited ? { inherited } : {}),
+    ...(nonTest ? { nonTest } : {}),
+    ...(untested ? { untested } : {}),
+  };
+  // T14696: a flake fix closes only through a stand-in that passed the fixed files.
+  const refuse = (reason: string): FindGreenDescendantResult =>
+    flakeFixed ? { ok: false, reason } : { ok: false, reason, cleared };
   const candidates = input.listDescendants(merge, input.ref, cwd);
   if (candidates === null) {
-    return { ok: false, reason: `cannot list commits on ${input.ref} after ${merge.slice(0, 12)}` };
+    return refuse(`cannot list commits on ${input.ref} after ${merge.slice(0, 12)}`);
   }
   const scope = pinnedScope(required, pins);
-  const ciPaths = ciDefinitionPaths(required, pins);
+  const ciPaths = ciDefinitionPaths([...required, ...(input.prRequired ?? [])], pins);
   const guarded: ReadonlyArray<readonly [string, readonly string[]]> = [
     ["the PR's files", input.changedPaths],
     [`a CI definition (${ciPaths.join(', ')})`, ciPaths],
@@ -1910,35 +2598,39 @@ export async function findGreenDescendant(
   let lastUndecided: string | undefined;
   for (const sha of candidates.slice(0, CI_DESCENDANT_MAX_CANDIDATES)) {
     if (sha === merge || !input.isAncestor(merge, sha, cwd)) continue;
+    // T14696: a run before a proving PR merged never tested its fix.
+    if (
+      flakeFixed?.some(
+        (f) => f.proofMergeSha !== sha && !input.isAncestor(f.proofMergeSha, sha, cwd),
+      )
+    )
+      continue;
     const range = `${merge.slice(0, 12)}..${sha.slice(0, 12)}`;
     for (const [what, paths] of guarded) {
       const touching = input.touchingCommits(merge, sha, paths, cwd);
-      if (touching === null) return { ok: false, reason: `cannot read history ${range}` };
+      if (touching === null) return refuse(`cannot read history ${range}`);
       const first = touching[0];
       if (!first) continue;
       const by = `${first.parents > 1 ? 'merge' : 'commit'} ${first.sha.slice(0, 12)}`;
       if (paths !== input.changedPaths) {
-        return {
-          ok: false,
-          reason: `${what} changed on ${input.ref} by ${by} in ${range}, so a later run no longer tests what the PR merged`,
-        };
+        return refuse(
+          `${what} changed on ${input.ref} by ${by} in ${range}, so a later run no longer tests what the PR merged`,
+        );
       }
       // T14119: later edits elsewhere in the PR's files leave its change
       // standing; the run still tests it while every hunk it added is there.
       const missing = input.missingPrHunk(merge, sha, paths, cwd);
       if (missing !== null) {
-        return {
-          ok: false,
-          reason:
-            `the PR's change is no longer intact at ${sha.slice(0, 12)}: ${missing} (the PR's files ` +
+        return refuse(
+          `the PR's change is no longer intact at ${sha.slice(0, 12)}: ${missing} (the PR's files ` +
             `changed on ${input.ref} from ${by} in ${range}), so a later run no longer tests what ` +
             'the PR merged. Prove testsPassed on a main HEAD with tool:test-affected, or a ' +
             `test-run there covering ${TARGETED_RUN_COVERAGE}`,
-        };
+        );
       }
     }
     const fetched = await input.fetchChecks(sha, cwd);
-    if (!fetched.ok) return { ok: false, reason: fetched.reason };
+    if (!fetched.ok) return refuse(fetched.reason);
     const failedJob = firstRealFailure(fetched.checks, sha, scope);
     if (failedJob && input.fetchJobLog) {
       // T13809: a later run red only for the quarantine budget, cancelled with
@@ -1988,6 +2680,7 @@ export async function findGreenDescendant(
         pins,
         input.fetchJobLog,
         cwd,
+        input.fetchJobAnnotations,
       );
       if (untestedHere.all) {
         passedOver.push({
@@ -2001,17 +2694,39 @@ export async function findGreenDescendant(
       }
     }
     if (failedJob) {
-      return {
-        ok: false,
-        reason: `${failedJob.name}: ${failedJob.conclusion} on later ${input.ref} commit ${sha.slice(0, 12)}`,
-      };
+      return refuse(
+        `${failedJob.name}: ${failedJob.conclusion} on later ${input.ref} commit ${sha.slice(0, 12)}`,
+      );
     }
-    const verdict = judgeStandIn(fetched.checks, sha, supersededNames, pins, input.jobs, input.ref);
+    const verdict = judgeStandIn(
+      fetched.checks,
+      sha,
+      supersededNames,
+      pins,
+      input.jobs,
+      input.ref,
+      infraClearedJobs(untested),
+    );
     if ('undecided' in verdict) {
       lastUndecided ??= `${sha.slice(0, 12)}: ${verdict.undecided}`;
       continue;
     }
-    if (!verdict.ok) return verdict;
+    if (!verdict.ok) return refuse(verdict.reason);
+    if (flakeFixed && input.fetchJobLog) {
+      const notShown = await flakeFixNotShown(
+        fetched.checks,
+        sha,
+        flakeFixed,
+        scope,
+        input.fetchJobLog,
+        cwd,
+      );
+      // T14696: a run that skipped the job or the file decides nothing; look on.
+      if (notShown !== null) {
+        lastUndecided ??= `${sha.slice(0, 12)}: ${notShown}`;
+        continue;
+      }
+    }
     return {
       ok: true,
       sha,
@@ -2021,15 +2736,34 @@ export async function findGreenDescendant(
       ...(inherited ? { inherited } : {}),
       ...(nonTest ? { nonTest } : {}),
       ...(untested ? { untested } : {}),
+      ...(flakeFixed ? { flakeFixed } : { cleared }),
       ...(passedOver.length > 0 ? { passedOver } : {}),
     };
   }
-  return {
-    ok: false,
-    reason:
-      `no later ${input.ref} commit (first ${CI_DESCENDANT_MAX_CANDIDATES} within 7 days) has a completed push run of ${supersededNames.join(', ')}` +
+  return refuse(
+    `no later ${input.ref} commit (first ${CI_DESCENDANT_MAX_CANDIDATES} within 7 days) has a completed push run of ${supersededNames.join(', ')}` +
       (lastUndecided ? ` that ran the gates' jobs (first one passed over: ${lastUndecided})` : ''),
-  };
+  );
+}
+
+/**
+ * The first of `names` whose latest `pull_request` run on the PR head is not
+ * green, described; null when every one is (T12742, T14434).
+ */
+function notGreenOnPrHead(
+  names: readonly string[],
+  headChecks: readonly CommitCheck[],
+  head: string,
+  pins: Record<string, RequiredCheckPinSpec>,
+): string | null {
+  for (const name of names) {
+    const pinned = headChecks.filter((c) => c.name === name && pinMatches(c, pins[name]));
+    const verdict = judgeOnSha(pinned, head, 'pull_request');
+    if (!verdict.ok) {
+      return `${name}: ${verdict.verdict === 'missing' ? 'no pull_request run' : verdict.verdict} on PR head ${head.slice(0, 12)}`;
+    }
+  }
+  return null;
 }
 
 /**
@@ -2048,6 +2782,7 @@ function judgeStandIn(
   pins: Record<string, RequiredCheckPinSpec>,
   jobs: FindGreenDescendantInput['jobs'],
   ref: string,
+  rerun: readonly string[] = [],
 ): { ok: true } | { ok: false; reason: string } | Undecided {
   for (const name of names) {
     const pinned = checks.filter((c) => c.name === name && pinMatches(c, pins[name]));
@@ -2087,6 +2822,29 @@ function judgeStandIn(
     if (decisive) return { ok: false, reason: `${decisive} (later ${ref} commit)` };
     notRun.push(...onSha.reasons);
   }
+  // T14693: a job the infrastructure ended on the merge commit decided
+  // nothing, so the stand-in must have run that same job to success itself; a
+  // filter-skipped job there never re-ran what may have hung on the PR.
+  const scope = pinnedScope(names, pins);
+  for (const name of rerun) {
+    const runs = latestRuns(checks, sha, scope).filter(
+      (c) => c.name === name && c.source !== 'workflow-run' && (c.event ?? 'push') === 'push',
+    );
+    if (runs.some((c) => c.status !== 'completed')) {
+      return {
+        ok: false,
+        reason: `${name}: pending on later ${ref} commit ${sha.slice(0, 12)} — wait for ${sha.slice(0, 12)} to finish, then verify again`,
+      };
+    }
+    if (runs.length === 0 || !runs.every((c) => c.conclusion === 'success')) {
+      const seen = runs.find((c) => c.conclusion !== 'success')?.conclusion ?? 'no push run';
+      return {
+        undecided: `${name}, which the infrastructure ended on the merge commit, did not run to success (${seen} on ${sha.slice(0, 12)})`,
+        filterSkipped: false,
+        neverRan: false,
+      };
+    }
+  }
   if (notRun.length === 0) return { ok: true };
   return {
     undecided: `its required checks are green but the gates' jobs did not run (${notRun.join('; ')})`,
@@ -2123,6 +2881,8 @@ export interface FindGreenCurrentHeadInput {
   pins: Record<string, RequiredCheckPinSpec>;
   /** Job globs the gates need, as for {@link findGreenDescendant} (T13846). */
   jobs?: FindGreenDescendantInput['jobs'];
+  /** Jobs the infrastructure ended on the merge commit; each must succeed on the stand-in (T14693). */
+  rerunJobs?: readonly string[];
   /** Default-branch ref (`origin/main`). */
   ref: string;
   /** Repository work tree. */
@@ -2175,6 +2935,10 @@ export type FindGreenCurrentHeadResult =
  * runs (and the gates' jobs run, T13846) accepts; a failed or pending one
  * refuses; cancelled, skipped or missing runs move to the parent.
  *
+ * The same run stands in for a scoped change (T14434, owner decision D11241)
+ * once the caller has shown the merge commit's failure is not the PR's, the PR
+ * head's own CI was green and the PR's hunks are intact at the stand-in.
+ *
  * @param input - Required checks, pins, merge commit and injected I/O.
  * @returns The stand-in commit, its checks and the head, or the refusal reason.
  * @task T14032
@@ -2185,6 +2949,12 @@ export async function findGreenCurrentHead(
   const { mergeCommitSha: merge, ref, cwd } = input;
   const head = input.defaultBranchHead(ref, cwd);
   if (!head) return { ok: false, reason: `cannot read the current head of ${ref}` };
+  if (head === merge) {
+    return {
+      ok: false,
+      reason: `${ref} HEAD ${head.slice(0, 12)} is the merge commit itself, so no later push run exists yet`,
+    };
+  }
   let sha: string | null = head;
   // T14177: the first commit stepped past whose run decided nothing for a
   // reason other than CI's change filter skipping the gates' jobs.
@@ -2223,7 +2993,15 @@ export async function findGreenCurrentHead(
     }
     const fetched = await input.fetchChecks(sha, cwd);
     if (!fetched.ok) return { ok: false, reason: fetched.reason };
-    const verdict = judgeStandIn(fetched.checks, sha, input.required, input.pins, input.jobs, ref);
+    const verdict = judgeStandIn(
+      fetched.checks,
+      sha,
+      input.required,
+      input.pins,
+      input.jobs,
+      ref,
+      input.rerunJobs,
+    );
     if (!('undecided' in verdict)) {
       if (!verdict.ok) return verdict;
       return { ok: true, sha, checks: fetched.checks, range: `${merge}..${sha}`, head };
@@ -2346,12 +3124,16 @@ export function missingPrHunk(
 ): string | null {
   const read = (args: readonly string[]): string | null => {
     try {
-      return execFileSync('git', args, {
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        maxBuffer: 64 * 1024 * 1024,
-      });
+      return execFileSync(
+        'git',
+        args,
+        boundedExecOptions({
+          cwd,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          maxBuffer: 64 * 1024 * 1024,
+        }),
+      );
     } catch {
       return null;
     }
@@ -2462,7 +3244,12 @@ export function ghDefaultBranch(cwd: string): string | null {
     const name = execFileSync(
       'gh',
       ['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name'],
-      { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: ghQueryTimeoutMs() },
+      boundedExecOptions({
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: ghQueryTimeoutMs(),
+      }),
     ).trim();
     return /^[A-Za-z0-9._/-]+$/.test(name) ? name : null;
   } catch {
@@ -2528,11 +3315,15 @@ export function defaultFirstParentOf(sha: string, cwd: string): string | null {
 
 function gitRead(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync('git', args, {
-      cwd,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    return execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).trim();
   } catch {
     return null;
   }
@@ -2542,17 +3333,93 @@ function gitRead(cwd: string, args: readonly string[]): string | null {
 function ghApi(path: string, cwd: string): unknown {
   try {
     return JSON.parse(
-      execFileSync('gh', ['api', path], {
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        maxBuffer: 32 * 1024 * 1024,
-        timeout: ghQueryTimeoutMs(),
-      }),
+      execFileSync(
+        'gh',
+        ['api', path],
+        boundedExecOptions({
+          cwd,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          maxBuffer: 32 * 1024 * 1024,
+          timeout: ghQueryTimeoutMs(),
+        }),
+      ),
     );
   } catch {
     return null;
   }
+}
+
+/** Pages {@link listAllWorkflows} reads before it gives up as incomplete. */
+const WORKFLOW_LIST_MAX_PAGES = 50;
+
+/**
+ * Read EVERY page of the repository's workflow list (T14540). The listing
+ * fails closed: an unreadable page, a page cap reached before the last page,
+ * or fewer workflows than `total_count` reports is a failure, never a partial
+ * success, since a duplicate name on an unread page would escape the
+ * ambiguity check of {@link resolveWorkflowNamePins}.
+ *
+ * @param fetchPage - One `actions/workflows` page (100 per page), or null when it failed.
+ * @returns The workflows' names and paths, or why the listing is incomplete.
+ * @task T14540
+ */
+export async function listAllWorkflows(
+  fetchPage: (
+    page: number,
+  ) => Promise<{ total_count?: number; workflows?: Array<Record<string, unknown>> } | null>,
+): Promise<{ ok: true; workflows: RepoWorkflow[] } | { ok: false; reason: string }> {
+  const workflows: RepoWorkflow[] = [];
+  let read = 0;
+  for (let page = 1; page <= WORKFLOW_LIST_MAX_PAGES; page++) {
+    const body = await fetchPage(page);
+    if (body === null) return { ok: false, reason: `gh api actions/workflows page ${page} failed` };
+    const listed = body.workflows ?? [];
+    read += listed.length;
+    for (const w of listed) {
+      if (typeof w.name !== 'string' || typeof w.path !== 'string')
+        return {
+          ok: false,
+          reason: `gh api actions/workflows page ${page} lists a workflow without a name or path`,
+        };
+      workflows.push({ name: w.name, path: w.path });
+    }
+    if (listed.length < 100) {
+      if (typeof body.total_count === 'number' && read < body.total_count)
+        return {
+          ok: false,
+          reason: `gh api actions/workflows listed ${read} of ${body.total_count} workflows`,
+        };
+      return { ok: true, workflows };
+    }
+  }
+  return {
+    ok: false,
+    reason: `gh api actions/workflows has more than ${WORKFLOW_LIST_MAX_PAGES} pages; the listing is incomplete`,
+  };
+}
+
+/**
+ * Default {@link ResolveCiEvidenceOptions.listWorkflows}: every workflow of
+ * the repository via `gh api` (T14540), through {@link listAllWorkflows}.
+ *
+ * @param cwd - A work tree of the repository.
+ * @returns The workflows' names and paths, or why they could not all be listed.
+ * @task T14540
+ */
+export async function defaultListWorkflows(
+  cwd: string,
+): Promise<{ ok: true; workflows: RepoWorkflow[] } | { ok: false; reason: string }> {
+  if (!isGitWorkTree(cwd) || !isGhCliAvailable()) {
+    return { ok: false, reason: `gh cannot list workflows from ${cwd} (no work tree or gh CLI).` };
+  }
+  return listAllWorkflows(
+    async (page) =>
+      ghApi(`repos/{owner}/{repo}/actions/workflows?per_page=100&page=${page}`, cwd) as {
+        total_count?: number;
+        workflows?: Array<Record<string, unknown>>;
+      } | null,
+  );
 }
 
 /** Default {@link ResolveCiEvidenceOptions.fetchJobLog}: the job's plain-text log via `gh` (T13809). */
@@ -2565,16 +3432,47 @@ export async function defaultFetchJobLog(jobId: number, cwd: string): Promise<st
       '--allow-escape-sequences',
       `repos/{owner}/{repo}/actions/jobs/${jobId}/logs`,
     ];
-    return execFileSync('gh', args, {
-      cwd,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      maxBuffer: 64 * 1024 * 1024,
-      timeout: ghQueryTimeoutMs(),
-    });
+    return execFileSync(
+      'gh',
+      args,
+      boundedExecOptions({
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: ghQueryTimeoutMs(),
+      }),
+    );
   } catch {
     return null;
   }
+}
+
+/**
+ * Default {@link ResolveCiEvidenceOptions.fetchJobAnnotations}: the messages
+ * of a job's failure-level check-run annotations via `gh` (T14693), or null
+ * when they cannot be read.
+ *
+ * @param jobId - The job's check-run id.
+ * @param cwd - Repository work tree for `gh`.
+ * @returns The failure-level annotation messages, or null.
+ * @task T14693
+ */
+export async function defaultFetchJobAnnotations(
+  jobId: number,
+  cwd: string,
+): Promise<string[] | null> {
+  if (!isGitWorkTree(cwd) || !isGhCliAvailable()) return null;
+  const rows = ghApi(`repos/{owner}/{repo}/check-runs/${jobId}/annotations?per_page=100`, cwd);
+  // A full page may hide more annotations; fail closed rather than miss one.
+  if (!Array.isArray(rows) || rows.length >= 100) return null;
+  const messages: string[] = [];
+  for (const row of rows as Array<Record<string, unknown>>) {
+    if (row.annotation_level !== 'failure') continue;
+    if (typeof row.message !== 'string') return null;
+    messages.push(row.message);
+  }
+  return messages;
 }
 
 /**
@@ -2624,8 +3522,8 @@ export function withoutScheduledRuns(
 
 /**
  * Default {@link ResolveCiEvidenceOptions.fetchChecks}: check runs + workflow
- * runs for a SHA. Workflow runs carry their event and workflow file; a check
- * run inherits both from the workflow run of its check suite.
+ * runs for a SHA. Workflow runs carry their event, file and name; a check
+ * run inherits them from the workflow run of its check suite.
  */
 export async function defaultFetchChecks(
   sha: string,
@@ -2641,24 +3539,37 @@ export async function defaultFetchChecks(
   const checks: CommitCheck[] = [];
   const bySuite = new Map<
     number,
-    { event?: string; path?: string; attempt?: number; startedAt?: string }
+    Pick<
+      CommitCheck,
+      'event' | 'workflowPath' | 'workflowName' | 'runId' | 'runAttempt' | 'startedAt'
+    >
   >();
   for (const r of wf.workflow_runs ?? []) {
     const event = typeof r.event === 'string' ? r.event : undefined;
     const path = typeof r.path === 'string' ? r.path.replace(/@.*$/, '') : undefined;
+    const workflowName = typeof r.name === 'string' ? r.name : undefined;
     const attempt = typeof r.run_attempt === 'number' ? r.run_attempt : undefined;
     const startedAt = typeof r.run_started_at === 'string' ? r.run_started_at : undefined;
+    const runId = Number(r.id ?? 0);
     if (typeof r.check_suite_id === 'number')
-      bySuite.set(r.check_suite_id, { event, path, attempt, startedAt });
+      bySuite.set(r.check_suite_id, {
+        event,
+        workflowPath: path,
+        workflowName,
+        runId,
+        runAttempt: attempt,
+        startedAt,
+      });
     checks.push({
       name: String(r.name ?? ''),
       source: 'workflow-run',
       status: String(r.status ?? ''),
       conclusion: typeof r.conclusion === 'string' ? r.conclusion : null,
       headSha: String(r.head_sha ?? ''),
-      id: Number(r.id ?? 0),
+      id: runId,
       appSlug: 'github-actions',
       ...(path ? { workflowPath: path } : {}),
+      ...(workflowName ? { workflowName } : {}),
       ...(event ? { event } : {}),
       ...(attempt !== undefined ? { runAttempt: attempt } : {}),
       ...(startedAt ? { startedAt } : {}),
@@ -2678,11 +3589,11 @@ export async function defaultFetchChecks(
       const startedAt = typeof r.started_at === 'string' ? r.started_at : undefined;
       // A job started before its workflow's latest attempt belongs to an earlier one.
       const attempt =
-        origin?.attempt !== undefined &&
+        origin?.runAttempt !== undefined &&
         startedAt &&
         origin.startedAt &&
         Date.parse(startedAt) >= Date.parse(origin.startedAt)
-          ? origin.attempt
+          ? origin.runAttempt
           : undefined;
       checks.push({
         name: String(r.name ?? ''),
@@ -2693,8 +3604,10 @@ export async function defaultFetchChecks(
         id: Number(r.id ?? 0),
         ...(typeof app?.slug === 'string' ? { appSlug: app.slug } : {}),
         ...(typeof app?.id === 'number' ? { appId: app.id } : {}),
-        ...(origin?.path ? { workflowPath: origin.path } : {}),
+        ...(origin?.workflowPath ? { workflowPath: origin.workflowPath } : {}),
+        ...(origin?.workflowName ? { workflowName: origin.workflowName } : {}),
         ...(origin?.event ? { event: origin.event } : {}),
+        ...(origin?.runId !== undefined ? { runId: origin.runId } : {}),
         ...(attempt !== undefined ? { runAttempt: attempt } : {}),
         ...(startedAt ? { startedAt } : {}),
       });
@@ -2734,6 +3647,7 @@ export async function defaultFetchRunAttemptJobs(
     const runId = Number(run.id ?? 0);
     const attempts = typeof run.run_attempt === 'number' ? run.run_attempt : 1;
     const path = typeof run.path === 'string' ? run.path.replace(/@.*$/, '') : undefined;
+    const workflowName = typeof run.name === 'string' ? run.name : undefined;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       for (let page = 1; page <= 5; page++) {
         const body = ghApi(
@@ -2756,6 +3670,7 @@ export async function defaultFetchRunAttemptJobs(
             runId,
             runAttempt: typeof j.run_attempt === 'number' ? j.run_attempt : attempt,
             ...(path ? { workflowPath: path } : {}),
+            ...(workflowName ? { workflowName } : {}),
             ...(typeof j.started_at === 'string' ? { startedAt: j.started_at } : {}),
             ...(typeof j.completed_at === 'string' ? { completedAt: j.completed_at } : {}),
           });
@@ -2773,8 +3688,9 @@ export async function defaultFetchRunAttemptJobs(
  * adds a newer attempt that can go red. Every check judged on the
  * descendant is re-fetched and its latest `push` attempt (same app and
  * workflow) must still be `success`; each such check's latest
- * `pull_request` attempt on the recorded PR head must be too. Atoms without
- * `descendantSha` pass untouched.
+ * `pull_request` attempt on the recorded PR head must be too; for a
+ * `currentHead` atom (T14434) every required check on that head must be.
+ * Atoms without `descendantSha` pass untouched.
  *
  * @param atom - The recorded `ci:` atom.
  * @param cwd - Repository work tree for `gh`.
@@ -2817,7 +3733,17 @@ export async function recheckCiDescendantAtom(
         reason: `cannot re-check ci:${atom.prNumber} on ${sha.slice(0, 12)}: ${fetched.reason}`,
       };
     }
-    for (const c of stoodIn) {
+    // T14434: a current-head atom rests on every required check of the PR
+    // head, not only on those the head run stood in for.
+    const required =
+      event === 'push'
+        ? stoodIn
+        : atom.pullRequestChecks !== undefined
+          ? atom.checks.filter((c) => atom.pullRequestChecks?.includes(c.name))
+          : atom.currentHead
+            ? atom.checks
+            : stoodIn;
+    for (const c of required) {
       const verdict = judgeOnSha(
         fetched.checks.filter((run) => sameSource(run, c)),
         sha,
@@ -3022,11 +3948,14 @@ export async function resolveCiEvidenceAtom(
   }
   // Pins: branch protection's app ids when that tier supplied the list,
   // otherwise object entries of release.prRequiredWorkflows.
-  const pins = required.pins ?? readRequiredCheckPins(projectContext);
+  let pins = required.pins ?? readRequiredCheckPins(projectContext);
   // Round 2 (MEDIUM): a check that attests a gate must be pinned to the app
   // that posts it — an unpinned name would match a run from any app.
   const mapped = [...new Set(gateLists.flatMap((g) => g.list ?? []))];
-  const unpinned = mapped.filter((name) => pins[name]?.app === undefined);
+  const unpinned = required.workflows.filter(
+    (name) =>
+      (mapped.includes(name) || pins[name]?.event !== undefined) && pins[name]?.app === undefined,
+  );
   if (unpinned.length > 0) {
     return {
       ok: false,
@@ -3037,16 +3966,69 @@ export async function resolveCiEvidenceAtom(
         '"workflow": ".github/workflows/<file>.yml" } (or pin it in branch protection).',
     };
   }
+  // T14540: a workflow-NAME pin counts only when exactly one workflow carries
+  // that name; it is then judged as a pin to that workflow's file.
+  if (
+    required.workflows.some((name) => {
+      const workflow = pins[name]?.workflow;
+      return workflow !== undefined && !requiredWorkflowFile(workflow);
+    })
+  ) {
+    const listed = await (opts.listWorkflows ?? defaultListWorkflows)(roots.executionRoot);
+    if (!listed.ok) return { ok: false, reason: listed.reason, codeName: 'E_EVIDENCE_TOOL_FAILED' };
+    const byFile = resolveWorkflowNamePins(pins, required.workflows, listed.workflows);
+    if (!byFile.ok) {
+      return {
+        ok: false,
+        codeName: 'E_EVIDENCE_INSUFFICIENT',
+        reason: `ci:${prNumber} cannot trust a workflow-name pin: ${byFile.reason}`,
+      };
+    }
+    pins = byFile.pins;
+  }
   // Round 2: a pull_request run executes the PR's OWN edited workflow, so a PR
   // that touches a pinned workflow file cannot vouch for itself. T13174: it is
   // attested by default-branch `push` runs only — the merge commit's, or a
   // later main commit's under the T12742 rule — which run the workflow as it
   // stands on main after review. Its PR runs are never consulted.
+  const eventChecks = required.workflows.some((name) => pins[name]?.event !== undefined);
   const pinnedWorkflows = [
-    ...new Set(mapped.flatMap((name) => (pins[name]?.workflow ? [pins[name]!.workflow!] : []))),
+    ...new Set(
+      (eventChecks ? required.workflows : mapped).flatMap((name) =>
+        pins[name]?.workflow ? [pins[name]!.workflow!] : [],
+      ),
+    ),
   ];
-  const editedWorkflows = pinnedWorkflows.filter((w) => pr.changedPaths.includes(w));
+  const editedWorkflows = pr.changedPaths.filter((path) =>
+    pinnedWorkflows.some((workflow) => {
+      const file = requiredWorkflowFile(workflow);
+      return file ? path === file : path.startsWith('.github/workflows/');
+    }),
+  );
   const mainOnly = editedWorkflows.length > 0;
+  const prRequired = required.workflows.filter((name) => pins[name]?.event === 'pull_request');
+  const pushRequired = required.workflows.filter((name) => pins[name]?.event !== 'pull_request');
+  if (
+    eventChecks &&
+    ((!mainOnly && prRequired.length === 0) ||
+      !pushRequired.some((name) => pins[name]?.event === 'push'))
+  ) {
+    const missingEvent = !pushRequired.some((name) => pins[name]?.event === 'push')
+      ? 'push'
+      : 'pull_request';
+    // @sync-invariant none:input-shape event-scoped CI configuration must declare both sides
+    return {
+      ok: false,
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+      reason:
+        `ci:${prNumber}: release.prRequiredWorkflows[].event is missing a "${missingEvent}" required check; ` +
+        'both "pull_request" and "push" entries are needed (workflow edits require only "push"). ' +
+        `Fix: add the missing ${missingEvent} entry in .cleo/project-context.json, e.g. ` +
+        `{ "name": "${missingEvent === 'push' ? 'Main full suite' : 'PR checks'}", "app": "github-actions", ` +
+        `"workflow": ".github/workflows/ci.yml", "event": "${missingEvent}" }; keep the other event entry.`,
+    };
+  }
+  const judgedRequired = mainOnly ? pushRequired : required.workflows;
 
   const fetchChecks = refetchIncompleteIdentity(
     withoutScheduledRuns(opts.fetchChecks ?? defaultFetchChecks),
@@ -3079,13 +4061,37 @@ export async function resolveCiEvidenceAtom(
       ? head
       : undefined;
   let checks = fetched.checks;
-  if (treeEqualHead && treeEqualHead !== pr.mergeCommitSha) {
-    const onHead = await fetchChecks(treeEqualHead, cwd);
+  const eventJobKeys = gateLists.flatMap((g) => {
+    const jobs = ciChecks.jobs?.[g.key];
+    return jobs && !Array.isArray(jobs) ? [`evidence.ciChecks.jobs.${g.key}`] : [];
+  });
+  if (
+    !mainOnly &&
+    head &&
+    head !== pr.mergeCommitSha &&
+    (treeEqualHead || eventJobKeys.length > 0 || prRequired.length > 0)
+  ) {
+    const onHead = await fetchChecks(head, cwd);
     if (onHead.ok) checks = [...checks, ...onHead.checks];
   }
 
-  let judgedChecks = evaluateMergeCommitChecks(required.workflows, checks, pr.mergeCommitSha, {
+  const docsOnlyDiff = pr.changedPaths.length > 0 && pr.changedPaths.every(isCiDocumentPath);
+  const jobSpecs = docsOnlyDiff ? [] : gateJobSpecs(gateLists, ciChecks.jobs, pins);
+  const pushUnmet =
+    !docsOnlyDiff &&
+    gateJobSpecs(
+      gateLists.filter((g) => {
+        const jobs = ciChecks.jobs?.[g.key];
+        return jobs && !Array.isArray(jobs);
+      }),
+      ciChecks.jobs,
+      pins,
+    ).some((job) => !evaluateJobs(job.globs, checks, pr.mergeCommitSha, job.scope, 'push').ok);
+  // The push stand-in search must see superseded merge checks despite an equal PR tree.
+  const checkHead = pushUnmet ? undefined : treeEqualHead;
+  let judgedChecks = evaluateMergeCommitChecks(judgedRequired, checks, pr.mergeCommitSha, {
     ...(treeEqualHead ? { treeEquivalentSha: treeEqualHead } : {}),
+    ...(head && !mainOnly ? { prHeadSha: head } : {}),
     pins,
   });
   // T12742: a merge-commit push run cancelled by a concurrency group (merges
@@ -3101,22 +4107,24 @@ export async function resolveCiEvidenceAtom(
         inherited?: InheritedFailure[];
         nonTest?: Array<{ name: string; mergeRunId: number }>;
         untested?: UntestedJobFailure[];
+        flakeFixed?: FlakeFix[];
         passedOver?: PassedOverRun[];
       }
     | undefined;
   let descendantReason: string | undefined;
+  // T14434: set when only the walk refused, so the current-head run may stand in.
+  let cleared: ClearedMerge | undefined;
   // T13846: a code task's gates need their jobs to have run, so the stand-in
   // must be a later main run where they did — not merely the first one whose
   // required checks are green (a scripts-only merge skips the test jobs).
-  const docsOnlyDiff = pr.changedPaths.length > 0 && pr.changedPaths.every(isCiDocumentPath);
-  const jobSpecs = docsOnlyDiff ? [] : gateJobSpecs(gateLists, roots.storeRoot, pins);
-  if (!judgedChecks.ok && onDefault.ref !== null) {
+  if ((!judgedChecks.ok || pushUnmet) && onDefault.ref !== null) {
     const found = await findGreenDescendant({
       ...(jobSpecs.length > 0 ? { jobs: jobSpecs } : {}),
-      required: required.workflows,
+      required: pushRequired,
+      ...(eventChecks ? { prRequired } : {}),
       checks,
       mergeCommitSha: pr.mergeCommitSha,
-      ...(treeEqualHead ? { treeEquivalentSha: treeEqualHead } : {}),
+      ...(checkHead ? { treeEquivalentSha: checkHead } : {}),
       pins,
       changedPaths: pr.changedPaths,
       ...(pr.headRefOid ? { prHeadSha: pr.headRefOid } : {}),
@@ -3130,19 +4138,22 @@ export async function resolveCiEvidenceAtom(
       isAncestor: opts.isAncestor ?? defaultIsAncestor,
       firstParentOf: opts.firstParentOf ?? defaultFirstParentOf,
       fetchJobLog: opts.fetchJobLog ?? defaultFetchJobLog,
+      fetchJobAnnotations: opts.fetchJobAnnotations ?? defaultFetchJobAnnotations,
+      flakeFixProof: opts.flakeFixProof ?? defaultFlakeFixProof(roots.storeRoot),
       nextMainCommitAt: opts.nextMainCommitAt ?? defaultNextMainCommitAt,
     });
     if (found.ok) {
       const withDescendant = [...checks, ...found.checks];
       const rejudged = evaluateMergeCommitChecks(
-        required.workflows,
+        judgedRequired,
         withDescendant,
         pr.mergeCommitSha,
         {
-          ...(treeEqualHead ? { treeEquivalentSha: treeEqualHead } : {}),
+          ...(checkHead ? { treeEquivalentSha: checkHead } : {}),
+          ...(head && !mainOnly ? { prHeadSha: head } : {}),
           pins,
           descendantSha: found.sha,
-          ...(found.inherited || found.nonTest || found.untested
+          ...(found.inherited || found.nonTest || found.untested || found.flakeFixed
             ? { inheritedFailures: true }
             : {}),
         },
@@ -3157,13 +4168,16 @@ export async function resolveCiEvidenceAtom(
           ...(found.inherited ? { inherited: found.inherited } : {}),
           ...(found.nonTest ? { nonTest: found.nonTest } : {}),
           ...(found.untested ? { untested: found.untested } : {}),
+          ...(found.flakeFixed ? { flakeFixed: found.flakeFixed } : {}),
           ...(found.passedOver ? { passedOver: found.passedOver } : {}),
         };
       } else {
         descendantReason = `later commit ${found.sha.slice(0, 12)} was green, but re-judging with it still fails: ${rejudged.reasons.join('; ')}`;
+        cleared = found.cleared;
       }
     } else {
       descendantReason = found.reason;
+      cleared = found.cleared;
     }
   }
   // T14032 (owner decision D11192): a workspace-wide change, which only a full
@@ -3171,18 +4185,41 @@ export async function resolveCiEvidenceAtom(
   // check on the default branch's current head, descending from the merge,
   // whatever the merge's own run concluded and whatever later commits touched:
   // that run tested the merged change as it is now (as the T13673 test-run
-  // stand-in does). A scoped change keeps the T12742 rule alone.
+  // stand-in does).
+  // T14434 (owner decision D11241, extending D11192): the same run stands in
+  // for a scoped change too, when the walk above showed the merge commit's
+  // failure is not the PR's and the PR head's own CI was green (`cleared`),
+  // and every hunk the PR added is still there at the stand-in.
   let workspaceWide: string | undefined;
+  let currentHead = false;
   let currentHeadReason: string | undefined;
-  if (!judgedChecks.ok && onDefault.ref !== null && !docsOnlyDiff) {
-    const wide = await (opts.workspaceWideReason ?? defaultWorkspaceWideReason)(
-      cwd,
-      pr.changedPaths,
-    );
-    if (wide !== null) {
+  // Whether a later green head can still close this: the route applies and only its run is missing.
+  let standInOpen = false;
+  if (!judgedChecks.ok && onDefault.ref !== null) {
+    const wide = docsOnlyDiff
+      ? null
+      : await (opts.workspaceWideReason ?? defaultWorkspaceWideReason)(cwd, pr.changedPaths);
+    // D11241 asks that the PR head's own required CI was green: every required
+    // check there, not only those the walk stood in for. A main-only PR has no
+    // PR-head run to consult (T13174), so it never takes the scoped route.
+    const scopedHead = wide === null ? cleared?.prHeadSha : undefined;
+    const scoped = cleared && scopedHead ? { ...cleared, prHeadSha: scopedHead } : undefined;
+    const redHead = scoped
+      ? notGreenOnPrHead(
+          required.workflows.filter((name) => pins[name]?.event !== 'push'),
+          scoped.headChecks,
+          scoped.prHeadSha,
+          pins,
+        )
+      : null;
+    const scopedLead = `the merge commit's run is not the PR's failure, so a green push run of the required checks on the current ${onDefault.ref} HEAD would stand in (D11241), but `;
+    if (redHead !== null) {
+      currentHeadReason = `${scopedLead}${redHead}: the PR head's own required CI was not green`;
+    } else if (wide !== null || scoped) {
       const found = await findGreenCurrentHead({
         ...(jobSpecs.length > 0 ? { jobs: jobSpecs } : {}),
-        required: required.workflows,
+        required: pushRequired,
+        ...(cleared?.untested ? { rerunJobs: infraClearedJobs(cleared.untested) } : {}),
         mergeCommitSha: pr.mergeCommitSha,
         pins,
         ref: onDefault.ref,
@@ -3193,34 +4230,83 @@ export async function resolveCiEvidenceAtom(
         firstParentOf: opts.firstParentOf ?? defaultFirstParentOf,
         isAncestor: opts.isAncestor ?? defaultIsAncestor,
       });
-      const rejudged = found.ok
-        ? evaluateMergeCommitChecks(
-            required.workflows,
-            [...checks, ...found.checks],
-            pr.mergeCommitSha,
-            {
-              ...(treeEqualHead ? { treeEquivalentSha: treeEqualHead } : {}),
+      // The run that is accepted can sit on a parent of the tip (the tip
+      // differs from it only in documentation, or CI's filter skipped it): the
+      // PR's hunks must be intact at both.
+      let missing: { at: string; hunk: string } | null = null;
+      for (const at of found.ok && scoped ? new Set([found.sha, found.head]) : []) {
+        const hunk = (opts.missingPrHunk ?? missingPrHunk)(
+          pr.mergeCommitSha,
+          at,
+          pr.changedPaths,
+          cwd,
+        );
+        if (hunk !== null) {
+          missing = { at, hunk };
+          break;
+        }
+      }
+      const withHead = found.ok
+        ? [...checks, ...found.checks, ...(scoped?.headChecks ?? [])]
+        : checks;
+      const rejudged =
+        found.ok && missing === null
+          ? evaluateMergeCommitChecks(judgedRequired, withHead, pr.mergeCommitSha, {
+              ...(checkHead ? { treeEquivalentSha: checkHead } : {}),
+              ...(head && !mainOnly ? { prHeadSha: head } : {}),
               pins,
               descendantSha: found.sha,
               currentHead: true,
-            },
-          )
-        : null;
+            })
+          : null;
       if (found.ok && rejudged?.ok) {
-        checks = [...checks, ...found.checks];
+        checks = withHead;
         judgedChecks = rejudged;
-        descendant = { sha: found.sha, range: found.range };
-        workspaceWide = wide;
+        descendant = {
+          sha: found.sha,
+          range: found.range,
+          ...(scoped?.prHeadSha || (eventChecks && !mainOnly && head)
+            ? { prHeadSha: scoped?.prHeadSha ?? head }
+            : {}),
+          ...(scoped?.inherited ? { inherited: scoped.inherited } : {}),
+          ...(scoped?.nonTest ? { nonTest: scoped.nonTest } : {}),
+          ...(scoped?.untested ? { untested: scoped.untested } : {}),
+        };
+        if (wide !== null) workspaceWide = wide;
+        else currentHead = true;
       } else {
-        const why = found.ok
-          ? `${found.sha.slice(0, 12)} was green, but re-judging with it still fails: ${rejudged && !rejudged.ok ? rejudged.reasons.join('; ') : ''}`
-          : found.reason;
-        currentHeadReason = `the change is workspace-wide (${wide}), so a green push run of the required checks on the current ${onDefault.ref} HEAD would stand in (T14032), but ${why}`;
+        standInOpen = !found.ok;
+        const why = !found.ok
+          ? found.reason
+          : missing !== null
+            ? `the PR's change is no longer intact at ${missing.at.slice(0, 12)}: ${missing.hunk}`
+            : `${found.sha.slice(0, 12)} was green, but re-judging with it still fails: ${rejudged && !rejudged.ok ? rejudged.reasons.join('; ') : ''}`;
+        currentHeadReason =
+          (wide !== null
+            ? `the change is workspace-wide (${wide}), so a green push run of the required checks on the current ${onDefault.ref} HEAD would stand in (T14032), but `
+            : scopedLead) + why;
       }
     }
   }
   if (!judgedChecks.ok) {
-    const waiting = judgedChecks.reasons.some((r) => /pending|not found|missing/.test(r));
+    // T14434: a check "not found" beside one that finished red never ran, so
+    // only an unfinished run, or no run at all, is worth waiting for.
+    const waiting =
+      judgedChecks.reasons.some((r) => r.includes('pending')) ||
+      judgedChecks.reasons.every((r) => /pending|not found|missing/.test(r));
+    // T14434: name what still closes the task, never the atom just refused.
+    const targeted = gateLists
+      .map((g) =>
+        g.gate === 'testsPassed'
+          ? `a test-run covering ${TARGETED_RUN_COVERAGE}, for testsPassed`
+          : "a qa-run of typecheck and lint over the change's roots (or tool:lint;tool:typecheck) for qaPassed",
+      )
+      .join(' and ');
+    const next = waiting
+      ? ''
+      : standInOpen
+        ? ` Next: ${CURRENT_HEAD_STAND_IN_OPEN}; verify again once ${onDefault.ref} HEAD's CI is green.`
+        : ` Next: no later run stands in for it; on ${onDefault.ref} after the merge, record ${targeted}.`;
     const merge12 = pr.mergeCommitSha.slice(0, 12);
     // T14042: the decisive reason and the next step lead; the detail follows,
     // so a truncated refusal still says what to do.
@@ -3235,9 +4321,17 @@ export async function resolveCiEvidenceAtom(
       ok: false,
       codeName: 'E_EVIDENCE_TESTS_FAILED',
       reason:
-        `${lead}\n  Required checks (source: ${describeRequiredWorkflowsSource(required.source)}):\n  - ${judgedChecks.reasons.join('\n  - ')}` +
+        `${lead}${next}\n  Required checks (source: ${describeRequiredWorkflowsSource(required.source)}):\n  - ${judgedChecks.reasons.join('\n  - ')}` +
         (descendantReason ? `\n  No later main run stands in: ${descendantReason}` : '') +
-        (currentHeadReason ? `\n  No current-HEAD run stands in: ${currentHeadReason}` : ''),
+        (currentHeadReason ? `\n  No current-HEAD run stands in: ${currentHeadReason}` : '') +
+        '\n  When PR and main checks differ, set release.prRequiredWorkflows[].event to "pull_request" or "push" for each check.' +
+        (eventChecks
+          ? '\n  Event pins apply to check runs only; commit statuses carry no triggering event, so a status-only event pin is refused. Use a check run reporting the pinned event.' +
+            '\n  A cancelled merge run is refused unless a qualifying descendant exists under the T12742 descendant rule (or the applicable current-HEAD rule).'
+          : '') +
+        (eventJobKeys.length
+          ? `\n  Check the per-event job requirements: ${eventJobKeys.map((key) => `${key}.pullRequest and ${key}.push`).join('; ')}.`
+          : ''),
     };
   }
   // Round 2 (skipped tests): the aggregate counts skipped jobs as a pass. For a
@@ -3255,14 +4349,18 @@ export async function resolveCiEvidenceAtom(
   let mergeNonTest: NonTestFailuresResult | undefined;
   if (isCode) {
     for (const g of gateLists) {
-      const globs = readCiChecks(roots.storeRoot).jobs?.[g.key];
-      if (!globs || globs.length === 0) {
+      const configured = ciChecks.jobs?.[g.key];
+      const byEvent = configured && !Array.isArray(configured) ? configured : undefined;
+      const globs = Array.isArray(configured) ? configured : byEvent?.push;
+      const configKey = `evidence.ciChecks.jobs.${g.key}`;
+      if (!globs?.length || (byEvent && !mainOnly && !byEvent.pullRequest.length)) {
         return {
           ok: false,
           codeName: 'E_EVIDENCE_INSUFFICIENT',
           reason:
             `ci:${prNumber} cannot attest ${g.gate} for code task ${context.task.id}: set ` +
-            `evidence.ciChecks.jobs.${g.key} to the job names that must run (e.g. "Unit Tests*").`,
+            `${configKey}${byEvent ? (!globs?.length ? '.push' : '.pullRequest') : ''} to the job names that must run (e.g. "Unit Tests*"). ` +
+            `When PR and main jobs differ, set ${configKey}.pullRequest and ${configKey}.push separately.`,
         };
       }
       const scopeWorkflows = (g.list ?? []).flatMap((n) =>
@@ -3277,7 +4375,13 @@ export async function resolveCiEvidenceAtom(
         };
       }
       const scope = { ...(app !== undefined ? { app } : {}), workflows: scopeWorkflows };
-      let judgedJobs = evaluateJobs(globs, checks, pr.mergeCommitSha, scope);
+      let judgedJobs = evaluateJobs(
+        globs,
+        checks,
+        pr.mergeCommitSha,
+        scope,
+        byEvent ? 'push' : undefined,
+      );
       if (!judgedJobs.ok) {
         // T13809: a job red only on the quarantine budget ran every test and
         // they all passed; for this gate it ran and succeeded.
@@ -3294,19 +4398,25 @@ export async function resolveCiEvidenceAtom(
         if (mergeNonTest.ok) {
           const passed = new Set(mergeNonTest.jobs.map((j) => j.mergeRunId));
           const asRun = checks.map((c) => (passed.has(c.id) ? { ...c, conclusion: 'success' } : c));
-          const onMerge = evaluateJobs(globs, asRun, pr.mergeCommitSha, scope);
+          const onMerge = evaluateJobs(
+            globs,
+            asRun,
+            pr.mergeCommitSha,
+            scope,
+            byEvent ? 'push' : undefined,
+          );
           if (onMerge.ok) judgedJobs = onMerge;
         }
       }
-      if (!judgedJobs.ok && treeEqualHead && !mainOnly) {
+      if (!judgedJobs.ok && treeEqualHead && !mainOnly && !byEvent) {
         const onHead = evaluateJobs(globs, checks, treeEqualHead, scope, 'pull_request');
         if (onHead.ok) judgedJobs = onHead;
       }
       if (!judgedJobs.ok && descendant) {
         // T12742: the stand-in's jobs, and the PR head's own pull_request jobs.
         const onDescendant = evaluateJobs(globs, checks, descendant.sha, scope, 'push');
-        if (!descendant.prHeadSha) {
-          // T13174: main-only — the PR's own jobs are not consulted.
+        if (byEvent || !descendant.prHeadSha) {
+          // Per-event head jobs are checked below; main-only never consults them.
           if (onDescendant.ok) judgedJobs = onDescendant;
         } else {
           const onPrHead = evaluateJobs(globs, checks, descendant.prHeadSha, scope, 'pull_request');
@@ -3321,7 +4431,7 @@ export async function resolveCiEvidenceAtom(
         const skip = evaluateFilterSkippedJobs(
           globs,
           pr.changedPaths,
-          checks,
+          byEvent ? checks.filter((c) => c.event === 'push') : checks,
           descendant?.sha ?? pr.mergeCommitSha,
           scope,
         );
@@ -3330,14 +4440,48 @@ export async function resolveCiEvidenceAtom(
           filterSkipped[g.gate] = skip.skipped;
         } else skipNote = `\n  A filter skip does not stand in: ${skip.reason}`;
       }
+      let failedKey = byEvent ? `${configKey}.push` : configKey;
+      if (byEvent && !mainOnly) {
+        const onPrHead = evaluateJobs(
+          byEvent.pullRequest,
+          checks,
+          head ?? '',
+          scope,
+          'pull_request',
+        );
+        if (!onPrHead.ok) {
+          judgedJobs = onPrHead;
+          failedKey = `${configKey}.pullRequest`;
+        } else if (judgedJobs.ok) {
+          judgedJobs = { ok: true, jobs: [...onPrHead.jobs, ...judgedJobs.jobs] };
+        }
+      }
       if (!judgedJobs.ok) {
+        const pendingPush =
+          byEvent &&
+          failedKey.endsWith('.push') &&
+          (g.list ?? []).some((name) => {
+            const verdict = judgeOnSha(
+              checks.filter((c) => c.name === name && pinMatches(c, pins[name])),
+              descendant?.sha ?? pr.mergeCommitSha,
+              'push',
+            );
+            return !verdict.ok && verdict.verdict.startsWith('pending');
+          });
         return {
           ok: false,
           codeName: 'E_EVIDENCE_TESTS_FAILED',
           reason:
             `${g.gate} for code task ${context.task.id} needs its jobs to have run on PR #${prNumber}:\n  - ` +
             judgedJobs.reasons.join('\n  - ') +
-            skipNote,
+            skipNote +
+            `\n  Check ${failedKey}.` +
+            (byEvent && (pendingPush || judgedJobs.reasons.some((r) => r.includes(': pending (')))
+              ? `\n  The ${failedKey.endsWith('.pullRequest') ? 'PR-head pull_request' : 'main push'} run is pending; wait for it to finish, then verify again.`
+              : '') +
+            (!byEvent
+              ? ` When PR and main jobs differ, set ${configKey}.pullRequest and ${configKey}.push separately.`
+              : ''),
         };
       }
       jobsByGate[g.gate] = judgedJobs.jobs;
@@ -3345,7 +4489,10 @@ export async function resolveCiEvidenceAtom(
   }
   const gateChecks: { testsPassed?: string[]; qaPassed?: string[] } = {};
   for (const g of gateLists)
-    gateChecks[g.gate] = [...(g.list ?? []), ...(jobsByGate[g.gate] ?? [])];
+    gateChecks[g.gate] = [
+      ...(g.list ?? []).filter((name) => !mainOnly || pins[name]?.event !== 'pull_request'),
+      ...(jobsByGate[g.gate] ?? []),
+    ];
   return {
     ok: true,
     atom: {
@@ -3353,6 +4500,20 @@ export async function resolveCiEvidenceAtom(
       prNumber,
       mergeCommitSha: pr.mergeCommitSha,
       checks: judgedChecks.checks,
+      ...(eventChecks && !mainOnly
+        ? {
+            pullRequestChecks: [
+              ...prRequired,
+              ...judgedChecks.checks
+                .filter(
+                  (c) =>
+                    pins[c.name]?.event === undefined &&
+                    (currentHead || (!workspaceWide && c.sha === descendant?.sha)),
+                )
+                .map((c) => c.name),
+            ],
+          }
+        : {}),
       ...(mergeTree !== null ? { testedTree: mergeTree } : {}),
       ...(descendant
         ? {
@@ -3362,10 +4523,25 @@ export async function resolveCiEvidenceAtom(
             ...(descendant.inherited ? { inheritedFailures: descendant.inherited } : {}),
             ...(descendant.nonTest ? { nonTestFailures: descendant.nonTest } : {}),
             ...(descendant.untested ? { untestedFailures: descendant.untested } : {}),
+            ...(descendant.flakeFixed
+              ? {
+                  flakeFixedFailures: descendant.flakeFixed.map((f) => ({
+                    name: f.job,
+                    mergeRunId: f.mergeRunId,
+                    ...(f.project ? { project: f.project } : {}),
+                    file: f.file,
+                    test: f.title,
+                    proofPr: f.proofPr,
+                    proofTask: f.proofTask,
+                    proofMergeSha: f.proofMergeSha,
+                  })),
+                }
+              : {}),
             ...(descendant.passedOver ? { passedOverRuns: descendant.passedOver } : {}),
           }
         : {}),
       ...(workspaceWide ? { workspaceWide } : {}),
+      ...(currentHead ? { currentHead: true } : {}),
       ...(mainOnly ? { mainOnly: true } : {}),
       ...(Object.keys(filterSkipped).length > 0 ? { filterSkippedJobs: filterSkipped } : {}),
       requiredSource: required.source.tier,

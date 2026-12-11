@@ -60,6 +60,7 @@ import { basename, dirname, join, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { DbInventoryEntry, DbRole } from '@cleocode/contracts';
 import { DB_INVENTORY } from '@cleocode/contracts/db-inventory.js';
+import { getLogger } from '../logger.js';
 import { getCleoDir, getCleoHome, resolveOrCwd } from '../paths.js';
 import { getTelemetryDb, getTelemetryNativeDb } from '../telemetry/sqlite.js';
 import {
@@ -71,6 +72,7 @@ import { ensureConduitDb, getConduitNativeDb } from './conduit-sqlite.js';
 import { getGlobalSaltPath } from './global-salt.js';
 import { getBrainDb, getBrainNativeDb } from './memory-sqlite.js';
 import { getNexusDb, getNexusNativeDb } from './nexus-sqlite.js';
+import { snapshotRecoveryReason, stampStoreSnapshot } from './recover-malformed-db.js';
 import { getSkillsNativeDb, openSkillsDb } from './skills-db.js';
 import {
   readSnapshotGeneration,
@@ -91,7 +93,7 @@ const MAX_SNAPSHOTS = 10;
 
 /**
  * Minimal shape of the handle used by the snapshot pipeline — only `exec()`
- * is required to issue `PRAGMA wal_checkpoint(TRUNCATE)` + `VACUUM INTO`.
+ * is required to issue `PRAGMA wal_checkpoint(...)` + `VACUUM INTO`.
  */
 type SnapshotDbHandle = { exec: (sql: string) => void };
 
@@ -586,9 +588,15 @@ function snapshotPattern(prefix: string): RegExp {
  * @param backupDir - Snapshot directory.
  * @param prefix - Snapshot prefix to prune.
  * @param justWritten - Basename of the snapshot just written; never deleted.
+ * @param source - Live database path; consolidated snapshots with unrecovered rows stay pinned.
  * @task T12508 — replaces the newest-10 rotation that a burst could flush
  */
-function rotateSnapshots(backupDir: string, prefix: string, justWritten: string): void {
+function rotateSnapshots(
+  backupDir: string,
+  prefix: string,
+  justWritten: string,
+  source: string | null,
+): void {
   try {
     const pattern = snapshotPattern(prefix);
     const names = readdirSync(backupDir).filter((f) => pattern.test(f));
@@ -598,6 +606,16 @@ function rotateSnapshots(backupDir: string, prefix: string, justWritten: string)
     });
     for (const name of names) {
       if (keep.has(name)) continue;
+      if (source !== null && basename(source) === 'cleo.db') {
+        const reason = snapshotRecoveryReason(source, join(backupDir, name));
+        if (reason) {
+          getLogger('backup-rotation').warn(
+            { snapshot: join(backupDir, name), reason },
+            'Keeping recovery snapshot past time-spread retention',
+          );
+          continue;
+        }
+      }
       try {
         unlinkSync(join(backupDir, name));
       } catch {
@@ -636,6 +654,17 @@ function pruneLegacyProjectSnapshots(backupDir: string, prefixes: Iterable<strin
       const pattern = snapshotPattern(prefix);
       for (const name of names) {
         if (!pattern.test(name) || stampOf(name) >= oldestTasks) continue;
+        const reason = snapshotRecoveryReason(
+          join(backupDir, '..', '..', 'cleo.db'),
+          join(backupDir, name),
+        );
+        if (reason) {
+          getLogger('backup-rotation').warn(
+            { snapshot: join(backupDir, name), reason },
+            'Keeping legacy recovery snapshot',
+          );
+          continue;
+        }
         try {
           unlinkSync(join(backupDir, name));
         } catch {
@@ -759,7 +788,7 @@ async function snapshotProjectTargetsGated(
     async (prefix) => {
       const target = byPrefix.get(prefix);
       return target
-        ? snapshotOne(target, backupDir, writtenBySource, coveredByUnified, cwd)
+        ? snapshotOne(target, backupDir, writtenBySource, coveredByUnified, cwd, opts.mode)
         : 'absent';
     },
   );
@@ -920,7 +949,7 @@ async function freeSnapshotName(backupDir: string, prefix: string): Promise<stri
 /**
  * Create a VACUUM INTO snapshot of a single SQLite database.
  *
- * Runs `PRAGMA wal_checkpoint(TRUNCATE)` first to flush the WAL for a
+ * Checkpoints the WAL (PASSIVE for routine, TRUNCATE for required) before a
  * consistent snapshot, then issues `VACUUM INTO '<dest>'` which SQLite
  * implements as an atomic, fully defragmented clone.
  *
@@ -964,6 +993,7 @@ async function snapshotOne(
   writtenBySource: Map<string, string>,
   coveredByUnified: Set<string>,
   cwd?: string,
+  mode: SnapshotGateMode = 'routine',
 ): Promise<SnapshotOutcome> {
   if (target.strategy === 'skip-derived') {
     // Derived row — file is rebuildable from the blob CAS. Inventory row
@@ -1024,12 +1054,10 @@ async function snapshotOne(
   removeDeadTempSnapshots(backupDir);
 
   try {
-    // TRUNCATE checkpoint: flushes all WAL frames to the main DB and truncates
-    // the WAL file to zero bytes, ensuring a consistent DB state before the
-    // VACUUM INTO snapshot (ADR-013, section 3 point 7). For read-only opens
-    // of orphan files there is no WAL to truncate, but the pragma is a no-op
-    // in that case so we keep the call uniform.
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    // VACUUM INTO reads a consistent WAL snapshot. A routine backup of any
+    // tier (project, derived, global) must not wait for another writer to
+    // truncate it (T14553); required backups retain TRUNCATE.
+    db.exec(`PRAGMA wal_checkpoint(${mode === 'routine' ? 'PASSIVE' : 'TRUNCATE'})`);
 
     // VACUUM INTO a temp name, fsync, then rename: a process killed
     // mid-VACUUM leaves only `<name>.tmp-<pid>`, which no reader lists,
@@ -1038,6 +1066,8 @@ async function snapshotOne(
     try {
       // Escape single quotes in path (path is programmatic, but be safe).
       db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);
+      if (source !== null && basename(source) === 'cleo.db')
+        stampStoreSnapshot(db, tmp, source, mode === 'routine');
       commitSnapshotFile(tmp, dest);
     } catch (err) {
       rmSync(tmp, { force: true });
@@ -1045,7 +1075,7 @@ async function snapshotOne(
     }
 
     if (source !== null) writtenBySource.set(source, dest);
-    rotateSnapshots(backupDir, filePrefix, destName);
+    rotateSnapshots(backupDir, filePrefix, destName, source);
     if (filePrefix === 'tasks' && target.prefix !== 'tasks') coveredByUnified.add(target.prefix);
     return 'written';
   } finally {
@@ -1318,46 +1348,58 @@ export async function vacuumIntoGlobalBackup(
   const snapshotName = `${target.prefix}-${formatTimestamp(now)}.db`;
   const snapshotPath = join(backupDir, snapshotName);
 
-  // Collect files that will be rotated out before writing the new one.
+  const source = sourceFileOf(db);
   const rotated: string[] = [];
-  try {
-    const pattern = snapshotPattern(target.prefix);
-    const existing = readdirSync(backupDir)
-      .filter((f) => pattern.test(f))
-      .map((f) => ({
-        name: f,
-        path: join(backupDir, f),
-        mtimeMs: statSync(join(backupDir, f)).mtimeMs,
-      }))
-      .sort((a, b) => a.mtimeMs - b.mtimeMs); // oldest first
-
-    // Remove oldest until we have room for the new snapshot.
-    while (existing.length >= maxSnaps) {
-      const oldest = existing.shift();
-      if (!oldest) break;
-      try {
-        unlinkSync(oldest.path);
-        rotated.push(oldest.path);
-      } catch {
-        // non-fatal rotation failure
-      }
-    }
-  } catch {
-    // non-fatal — continue even if rotation enumeration fails
-  }
 
   removeDeadTempSnapshots(backupDir);
   try {
     // Checkpoint then VACUUM INTO a temp name, fsync, rename (T12508): a
-    // kill mid-VACUUM never leaves an empty file under a snapshot name.
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    // kill mid-VACUUM never leaves an empty file under a snapshot name. Global
+    // backups are routine: PASSIVE never waits on a held writer, and VACUUM
+    // INTO still reads a consistent WAL snapshot (T14553).
+    db.exec('PRAGMA wal_checkpoint(PASSIVE)');
     const tmp = tempSnapshotPath(snapshotPath);
     try {
       db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);
+      if (source !== null && basename(source) === 'cleo.db')
+        stampStoreSnapshot(db, tmp, source, true);
       commitSnapshotFile(tmp, snapshotPath);
     } catch (err) {
       rmSync(tmp, { force: true });
       throw err;
+    }
+    // A failed capture never costs a prior recovery point.
+    try {
+      const existing = readdirSync(backupDir)
+        .filter((name) => snapshotPattern(target.prefix).test(name) && name !== snapshotName)
+        .map((name) => ({
+          path: join(backupDir, name),
+          mtime: statSync(join(backupDir, name)).mtimeMs,
+        }))
+        .sort((a, b) => a.mtime - b.mtime);
+      while (existing.length > Math.max(0, maxSnaps - 1)) {
+        const oldest = existing.shift();
+        if (!oldest) break;
+        const reason =
+          source !== null && basename(source) === 'cleo.db'
+            ? snapshotRecoveryReason(source, oldest.path)
+            : undefined;
+        if (reason) {
+          getLogger('backup-rotation').warn(
+            { snapshot: oldest.path, reason },
+            'Keeping global recovery generation',
+          );
+          continue;
+        }
+        try {
+          unlinkSync(oldest.path);
+          rotated.push(oldest.path);
+        } catch {
+          // Continue rotating the remaining redundant snapshots.
+        }
+      }
+    } catch {
+      // Non-fatal enumeration failures keep the existing recovery points.
     }
   } finally {
     // Release ephemeral handle for raw-file-vacuum-readonly targets.

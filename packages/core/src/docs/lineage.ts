@@ -17,9 +17,14 @@ import type {
   SearchBrainCompactResult,
 } from '@cleocode/contracts/memory/search.js';
 import type { DocsLineage } from '@cleocode/contracts/operations/docs.js';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
+import {
+  conduitAttachments,
+  conduitAttachmentVersions,
+} from '../store/schema/cleo-project/conduit.js';
 import { getDb } from '../store/sqlite.js';
 import { attachmentRefs, attachments } from '../store/tasks-schema.js';
+import type { DocRef } from './slug-rename.js';
 
 /** Hops followed along `superseded_by` before giving up (a cycle guard). */
 export const DOC_LINEAGE_MAX_HOPS = 32;
@@ -38,6 +43,76 @@ function taskIdsOf(raw: string | null): string[] {
 }
 
 /**
+ * Every doc a resolved doc replaced (T14565): each doc whose `superseded_by`
+ * resolves to it, and the doc its own `supersedes` pointer names. The pointer
+ * holds one doc, so a doc that replaced several names only the latest there;
+ * the docs it replaced each name it, which is what this reads. A candidate
+ * counts only when its own lineage resolves to this doc, the way
+ * `supersededBy` is reported for it.
+ *
+ * @param projectRoot - Project root.
+ * @param ref - The resolved doc.
+ * @param supersedes - The slug its `supersedes` pointer resolves to, if any.
+ * @returns The live slugs of the docs it replaced, unique and sorted.
+ */
+async function predecessorsOf(
+  projectRoot: string,
+  ref: DocRef,
+  supersedes: string | null,
+): Promise<string[]> {
+  const db = await getDb(projectRoot);
+  const { resolveDocRef, supersessionSlugs } = await import('./slug-rename.js');
+  const candidates = new Set<string>();
+  if (ref.docUid !== null) {
+    const named = await db
+      .select({ slug: conduitAttachments.slug })
+      .from(conduitAttachments)
+      .where(eq(conduitAttachments.supersededByUid, ref.docUid))
+      .all();
+    for (const { slug } of named) if (slug) candidates.add(slug);
+  }
+  // A pointer names a registry row, one version of the doc: the row holding
+  // the slug, or (after a sync merge) another row of its version history.
+  const rowIds = [ref.ownRow.id];
+  if (ref.docUid !== null) {
+    const hashes = await db
+      .select({ hash: conduitAttachmentVersions.contentHash })
+      .from(conduitAttachmentVersions)
+      .where(eq(conduitAttachmentVersions.attachmentUid, ref.docUid))
+      .all();
+    if (hashes.length > 0) {
+      const versions = await db
+        .select({ id: attachments.id })
+        .from(attachments)
+        .where(
+          inArray(
+            attachments.sha256,
+            hashes.map((v) => v.hash),
+          ),
+        )
+        .all();
+      for (const { id } of versions) if (id !== ref.ownRow.id) rowIds.push(id);
+    }
+  }
+  const pointing = await db
+    .select({ slug: attachments.slug })
+    .from(attachments)
+    .where(inArray(attachments.supersededBy, rowIds))
+    .all();
+  for (const { slug } of pointing) if (slug) candidates.add(slug);
+
+  const out = new Set<string>();
+  if (supersedes) out.add(supersedes);
+  for (const slug of candidates) {
+    const other = await resolveDocRef(projectRoot, slug, { quiet: true });
+    if (other && (await supersessionSlugs(projectRoot, other)).supersededBy === ref.slug)
+      out.add(other.slug);
+  }
+  out.delete(ref.slug);
+  return [...out].sort();
+}
+
+/**
  * Read a doc's lineage by slug.
  *
  * @param projectRoot - Project root.
@@ -49,32 +124,23 @@ export async function readDocLineage(
   slug: string,
 ): Promise<DocsLineage | null> {
   const db = await getDb(projectRoot);
-  const row = await db.select().from(attachments).where(eq(attachments.slug, slug)).get();
-  if (!row) return null;
-  const slugOf = async (id: string | null): Promise<string | null> => {
-    if (!id) return null;
-    const hit = await db
-      .select({ slug: attachments.slug })
-      .from(attachments)
-      .where(eq(attachments.id, id))
-      .get();
-    return hit?.slug ?? null;
-  };
+  // T14288: slug (live or an alias) → the doc's identity → its head and metadata.
+  const { resolveDocRef, supersessionSlugs } = await import('./slug-rename.js');
+  const ref = await resolveDocRef(projectRoot, slug);
+  if (!ref) return null;
+  const row = ref.ownRow;
+  const links = await supersessionSlugs(projectRoot, ref);
 
   // Walk superseded_by to the doc that is current now.
-  let currentSlug = slug;
-  let next = row.supersededBy ?? null;
-  const seen = new Set<string>([row.id]);
+  let currentSlug = ref.slug;
+  let next = links.supersededBy;
+  const seen = new Set<string>([ref.slug]);
   for (let hop = 0; next && !seen.has(next) && hop < DOC_LINEAGE_MAX_HOPS; hop += 1) {
     seen.add(next);
-    const hit = await db
-      .select({ slug: attachments.slug, supersededBy: attachments.supersededBy })
-      .from(attachments)
-      .where(eq(attachments.id, next))
-      .get();
+    const hit = await resolveDocRef(projectRoot, next);
     if (!hit) break;
-    if (hit.slug) currentSlug = hit.slug;
-    next = hit.supersededBy ?? null;
+    currentSlug = hit.slug;
+    next = (await supersessionSlugs(projectRoot, hit)).supersededBy;
   }
 
   const owners = await db
@@ -85,12 +151,13 @@ export async function readDocLineage(
   const servesTasks = new Set<string>();
   for (const o of owners)
     if (o.ownerType === 'task' && /^T\d+$/.test(o.ownerId)) servesTasks.add(o.ownerId);
-  for (const t of taskIdsOf(row.relatedTasks ?? null)) servesTasks.add(t);
+  for (const t of taskIdsOf(ref.meta.relatedTasks)) servesTasks.add(t);
 
   return {
-    lifecycleStatus: row.lifecycleStatus,
-    supersedes: await slugOf(row.supersedes ?? null),
-    supersededBy: await slugOf(row.supersededBy ?? null),
+    lifecycleStatus: ref.meta.lifecycleStatus ?? row.lifecycleStatus,
+    supersedes: links.supersedes,
+    supersededBy: links.supersededBy,
+    predecessors: await predecessorsOf(projectRoot, ref, links.supersedes),
     currentSlug,
     servesTasks: [...servesTasks].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1))),
   };
@@ -234,7 +301,6 @@ export async function findCurrentDocs(
       return [];
     }
   }
-  const db = await getDb(projectRoot);
   const out: BrainCompactHit[] = [];
   for (const slug of slugs) {
     if (out.length >= limit) break;
@@ -248,21 +314,16 @@ export async function findCurrentDocs(
       if (current !== slug && existing.replaces === undefined) existing.replaces = slug;
       continue;
     }
-    const row = await db
-      .select({
-        createdAt: attachments.createdAt,
-        summary: attachments.summary,
-        status: attachments.lifecycleStatus,
-      })
-      .from(attachments)
-      .where(eq(attachments.slug, current))
-      .get();
-    if (!row || row.status === 'superseded') continue;
+    // T14288: the current doc's metadata through its identity.
+    const { resolveDocRef } = await import('./slug-rename.js');
+    const ref = await resolveDocRef(projectRoot, current);
+    const status = ref ? (ref.meta.lifecycleStatus ?? ref.ownRow.lifecycleStatus) : null;
+    if (!ref || status === 'superseded') continue;
     out.push({
       id: current,
       type: 'doc',
-      title: row.summary ?? current,
-      date: row.createdAt,
+      title: ref.meta.summary ?? current,
+      date: ref.ownRow.createdAt,
       rrfScore: 1 / (out.length + 1 + DOC_RRF_K),
       ...(current !== slug ? { replaces: slug } : {}),
       _next: { fetch: `cleo docs fetch ${current}` },

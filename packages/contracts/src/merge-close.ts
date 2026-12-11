@@ -59,12 +59,18 @@ export interface MergeTaskOutcome {
    * handled this PR for the task, or the task was already done. `refused`:
    * nothing recorded; `reason` says why. `waiting`: the merge commit's own CI
    * run was cancelled, skipped or has not finished and nothing stands in yet;
-   * the PR is re-judged every sweep.
+   * the PR is re-judged every sweep. `unmapped`: the task is not in this
+   * store, a mapping error (the PR may be another project's); nothing is
+   * recorded and nothing is posted on the PR (T14711).
    */
-  action: 'closed' | 'bound' | 'already' | 'refused' | 'waiting';
+  action: 'closed' | 'bound' | 'already' | 'refused' | 'waiting' | 'unmapped';
   /** The criteria the line named. */
   acs: string[];
-  /** Why, for `refused` and `already`; for a dry run of an open PR, what would happen. */
+  /**
+   * Why, for `refused` and `already`; for a dry run of an open PR, what would
+   * happen; for `closed`, how a later run stood in for a merge commit whose
+   * failing tests a later PR proved flaky and fixed, naming that PR (T14696).
+   */
   reason?: string;
 }
 
@@ -113,12 +119,32 @@ export interface MergeAttributionFailure {
   job: string;
   /** Test identities (`<project>:<file>`) that failed it and decided it. */
   tests: string[];
-  /** Non-test cause: `flaky-quarantine-budget`, `runner-cancel`, `worker-crash`, `setup`, or `step:<command>`. */
+  /**
+   * Non-test cause: `flaky-quarantine-budget`, `runner-cancel`, `worker-crash`,
+   * `runner-lost`, `job-timeout`, `runner-shutdown` (T14693), `setup`, or
+   * `step:<command>`.
+   */
   cause: string | null;
   /** This job's verdict. */
   verdict: MergeAttributionVerdict;
   /** Why, naming the parent observation. */
   reason: string;
+}
+
+/**
+ * The later main run that resolved an `unknown` receipt (T14255): every
+ * undecided job passed, without a rerun, on a main commit that contains the
+ * change.
+ */
+export interface MergeAttributionResolution {
+  /** What it proves. */
+  claim: 'holds-on-main';
+  /** The later main commit. */
+  sha: string;
+  /** How that commit contains the change: it descends from the merge, or carries the same patch. */
+  via: 'ancestry' | 'patch-id';
+  /** The run attempts judged on it. */
+  runs: MergeAttributionRunPin[];
 }
 
 /**
@@ -162,6 +188,21 @@ export interface MergeAttributionReceipt {
   parentRuns: MergeAttributionRunPin[];
   /** Failing merge-commit jobs, each attributed. */
   failures: MergeAttributionFailure[];
+  /**
+   * The open `main-over-budget` fix task per budget the PR crossed, filed or
+   * found (T14254); absent when it crossed none.
+   */
+  budgetTasks?: string[];
+  /** Why a crossed budget got no fix task (the PR names no task under an epic). */
+  budgetTaskSkipped?: string;
+  /**
+   * How an `unknown` receipt was later resolved (T14255): a completed green
+   * run of its undecided jobs on a later main commit containing the change.
+   * The verdict stays `unknown`; it never closes a task by itself.
+   */
+  resolution?: MergeAttributionResolution;
+  /** The last later main commit inspected without such a run; the next look starts after it. */
+  unresolvedThrough?: string;
   /** The PR's verdict: the most serious of its jobs'. */
   verdict: MergeAttributionVerdict;
   /** What the verdict proves: the change holds on main, or only the head was tested, or nothing. */
@@ -252,8 +293,15 @@ export interface MergeSweepResult {
   openChecks?: Array<{
     prNumber: number;
     headSha: string;
-    state: 'success' | 'failure';
+    /**
+     * `unmapped`: no named task is in this store, so no verdict was posted;
+     * a status this store posted earlier on the PR is superseded by a
+     * neutral `pending` one, never left standing (T14711).
+     */
+    state: 'success' | 'failure' | 'unmapped';
     description: string;
+    /** Named task ids this store does not hold: a mapping note, never a failure (T14711). */
+    unmapped?: string[];
   }>;
   /** The upkeep run in the same sweep, when any ran. */
   hooks?: MergeSweepHooks;

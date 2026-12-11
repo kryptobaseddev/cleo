@@ -46,7 +46,12 @@ import { spawn as nodeSpawn, type StdioOptions } from 'node:child_process';
 import type { EventEmitter } from 'node:events';
 import { setPriority } from 'node:os';
 import { isatty } from 'node:tty';
-import type { AdmissionResult, MemoryPressureReading, ResourceClass } from '@cleocode/contracts';
+import type {
+  AdmissionResult,
+  ExternalPressureDetails,
+  MemoryPressureReading,
+  ResourceClass,
+} from '@cleocode/contracts';
 import { detectTestRunner, GovernedRunInTestRunnerError } from '../tasks/tool-runner-guard.js';
 import {
   ADMISSION_ENV,
@@ -55,6 +60,7 @@ import {
   type AdmissionScope,
   type AdmitOptions,
   admit,
+  awaitAdmissionCleanup,
   describeAdmissionIoError,
   footprintForClass,
   gitHookInstalled,
@@ -67,7 +73,11 @@ import type { ResourceSample } from './backend.js';
 import { admitFailOpen, type GovernorIoError, governor } from './governor.js';
 import { COMMAND_KEY_PREFIX, chargesDir, recordRunPeak } from './hook-footprint.js';
 import { classifyPressure, type PressureState, pressureScore, ResourceMonitor } from './monitor.js';
-import { MEMORY_GATE_RETRY_AFTER_MS, memoryGateReporter } from './pressure-gate.js';
+import {
+  externalPressureFix,
+  MEMORY_GATE_RETRY_AFTER_MS,
+  memoryGateReporter,
+} from './pressure-gate.js';
 import {
   buildRunDeferral,
   decidePause,
@@ -285,6 +295,19 @@ export type RunGovernedResult =
       readonly reason: string;
       readonly details: RunDeferralDetails;
       readonly alternatives: RunAlternative[];
+      readonly fix: string;
+    }
+  | {
+      /**
+       * A `--wait` run gave up: memory pressure stayed above the refuse line
+       * while CLEO held nothing, so it is another program's (T14282). Nothing
+       * started; the details name the programs.
+       */
+      readonly kind: 'external-pressure';
+      readonly reason: string;
+      readonly class: ResourceClass;
+      readonly command: string;
+      readonly details: ExternalPressureDetails;
       readonly fix: string;
     }
   | {
@@ -530,6 +553,45 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   };
   let enclosing = detectEnclosing();
   let nested = enclosing !== null;
+  const pendingId = `${d.pid}-${t0}-waiting`;
+  let waitingReason = 'sampling resource pressure before admission';
+  let queueVisible = true;
+  let saidWaiting = false;
+  let waitingHeartbeat: NodeJS.Timeout | undefined;
+  let waitingNotice: NodeJS.Timeout | undefined;
+  const writeWaiting = (): void => {
+    if (!opts.wait || !queueVisible) return;
+    writeRunJob(
+      {
+        id: pendingId,
+        pid: d.pid,
+        runnerStart: d.start(d.pid),
+        childPid: null,
+        childStart: null,
+        class: opts.cls,
+        command,
+        cwd: opts.cwd,
+        startedAtMs: t0,
+        sessionId: opts.sessionId,
+        pausedAtMs: null,
+        pausable: false,
+        heartbeatAtMs: d.now(),
+        holdsSlot: false,
+        waitingReason,
+      },
+      d.jobsDir,
+    );
+  };
+  const waiting = (reason: string, report = false): void => {
+    if (!opts.wait || !queueVisible) return;
+    const changed = reason !== waitingReason;
+    waitingReason = reason;
+    writeWaiting();
+    if (changed && report) {
+      saidWaiting = true;
+      notice(`waiting: ${reason}`, 'warn');
+    }
+  };
   // Fail open (#1781 review, HIGH): when admission state cannot be written (Codex's
   // workspace-write sandbox, Claude Code's sandboxed Bash, a read-only CLEO home), run the command
   // ungoverned instead of failing a test that would have passed. Only filesystem errors; anything
@@ -564,18 +626,26 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
     if (opts.wait && d.now() >= deadline) queueAbort.abort();
     return queueAbort.signal.aborted;
   };
+  let pendingAdmission: Promise<void> = Promise.resolve();
+  let cleanupWrites: Promise<void> = Promise.resolve();
   const releaseLate = (release: () => Promise<void>): void => {
-    void release().catch((err) => {
+    const pending = release().catch((err) => {
       notice(
         `admission cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
         'warn',
       );
     });
+    cleanupWrites = Promise.all([cleanupWrites, pending]).then(() => {});
   };
   let waitingPressure: MemoryPressureReading | null = null;
-  const pressureReporter = memoryGateReporter((line) => notice(line, 'warn'), `${opts.cls} job`, {
-    now: d.now,
-  });
+  const pressureReporter = memoryGateReporter(
+    (line) => {
+      saidWaiting = true;
+      notice(line, 'warn');
+    },
+    `${opts.cls} job`,
+    { now: d.now },
+  );
   const endQueue = (): Promise<RunGovernedResult> =>
     queuedSignal !== null
       ? Promise.resolve(interrupted(queuedSignal))
@@ -585,7 +655,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
           `timed out after ${Math.round((d.now() - t0) / 1000)}s waiting for the machine budget` +
             (waitingPressure === null
               ? ''
-              : `; last reported memory pressure ${waitingPressure.score} (refused above ${waitingPressure.refuseAbove}, resumes at ${waitingPressure.resumeAtOrBelow} or below): ${memoryPressureCause(waitingPressure)}`),
+              : `; last reported ${waitingPressure.refusalReason ?? `memory pressure ${waitingPressure.score} (refused above ${waitingPressure.refuseAbove}, resumes at ${waitingPressure.resumeAtOrBelow} or below)`}: ${memoryPressureCause(waitingPressure)}`),
           waitingPressure === null ? 2_000 : MEMORY_GATE_RETRY_AFTER_MS,
           sample,
           null,
@@ -594,6 +664,17 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   let admission: RunAdmission;
   let queued = false;
   try {
+    writeWaiting();
+    if (opts.wait) {
+      waitingNotice = setTimeout(() => {
+        if (!saidWaiting) {
+          saidWaiting = true;
+          notice(`waiting: ${waitingReason}`, 'warn');
+        }
+      }, 1_000);
+      waitingHeartbeat = setInterval(writeWaiting, 15_000);
+      waitingHeartbeat.unref();
+    }
     if (queueEnded()) return endQueue();
     const initial = await Promise.race([d.sample(), queueStopped]);
     if (initial === null || queueEnded()) return endQueue();
@@ -611,7 +692,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
           `machine at backoff (${classifyPressure(sample).reason}); a run that is never paused ` +
           `(${neverPause}) starts only below backoff`;
         if (!opts.wait) return deferral(opts, d, reason, MEMORY_GATE_RETRY_AFTER_MS, sample, null);
-        if (!said) notice(`waiting: ${reason}`, 'warn');
+        if (!said) waiting(reason, true);
         said = true;
         await d.sleep(Math.min(opts.queuePollMs ?? 1000, deadline - d.now()), queueAbort.signal);
         if (queueEnded()) return endQueue();
@@ -621,6 +702,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
       }
     }
     if (isLedgerClass(opts.cls)) {
+      waiting('sampling memory pressure and acquiring the machine admission ledger');
       // T13133: one budget and one FIFO queue for every heavy run. Nested in an
       // admitted run's process tree (any class), it rides that admission; a
       // memory-pressure wait and, after a minute, the holders are warnings, so
@@ -649,6 +731,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
             memoryPressure: {
               waiting: (reading, waitedMs, remainingMs) => {
                 waitingPressure = reading;
+                waiting(reading.refusalReason ?? `memory pressure ${reading.score}`);
                 pressureReporter.waiting(reading, waitedMs, remainingMs);
               },
               admitted: (waitedMs, score) => {
@@ -656,7 +739,10 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
                 pressureReporter.admitted(waitedMs, score);
               },
             },
-            notice: (line) => notice(line, 'warn'),
+            notice: (line) => {
+              if (line.startsWith('waiting: ')) waiting(line.slice('waiting: '.length), true);
+              else notice(line, 'warn');
+            },
             // T14066: a waiter stops dead runners' orphaned children on every
             // pass, not only when a run starts, so their charge is freed.
             onPass: () => {
@@ -674,6 +760,10 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
           }
           return out;
         });
+      pendingAdmission = pending.then(
+        () => {},
+        () => {},
+      );
       const out = await Promise.race([pending, queueStopped]);
       if (out === null) return endQueue();
       if (queuedSignal !== null) {
@@ -682,6 +772,17 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
       }
       if (!out.admitted) {
         const { refusal } = out;
+        if (refusal.externalPressure !== undefined) {
+          const fix = externalPressureFix(refusal.externalPressure);
+          return {
+            kind: 'external-pressure',
+            reason: refusal.reason,
+            class: opts.cls,
+            command,
+            details: refusal.externalPressure,
+            fix,
+          };
+        }
         return deferral(
           opts,
           d,
@@ -732,6 +833,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
         );
         admission = { release: async () => {}, slot: -1, token: '', holdsShare: false };
       } else {
+        waiting(`acquiring the ${opts.cls} governor slot`);
         const tryAcquire = (s: ResourceSample): Promise<AdmissionResult | null> => {
           const pending = admitFailOpen(opts.cls, () => d.tryAcquire(opts.cls, s)).then((r) => {
             if (queueEnded()) {
@@ -742,11 +844,16 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
             if (r.ungoverned !== null) sayUngoverned(r.ungoverned);
             return r.admission;
           });
+          pendingAdmission = pending.then(
+            () => {},
+            () => {},
+          );
           return Promise.race([pending, queueStopped]);
         };
         let result = await tryAcquire(sample);
         let rideParent: RunJob | null = null;
         while (result?.deferred && opts.wait && !queueEnded()) {
+          waiting(result.reason, true);
           await d.sleep(Math.min(opts.queuePollMs ?? 1000, deadline - d.now()), queueAbort.signal);
           if (queueEnded()) return endQueue();
           if (enclosing === null && psFailed) {
@@ -808,9 +915,21 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
       return endQueue();
     }
   } finally {
+    queueVisible = false;
+    clearTimeout(waitingNotice);
+    clearInterval(waitingHeartbeat);
+    removeRunJob(pendingId, d.jobsDir);
     clearTimeout(queueTimer);
     // Every admission path, a throw or a nested ride included, drops the queue handler.
     uninstallQueue();
+    if (queueEnded()) {
+      // The aborted admit owns cancellation; drain its retirement and any late
+      // grant before returning, then leave unavailable storage to the reaper.
+      await awaitAdmissionCleanup(async () => {
+        await pendingAdmission;
+        await cleanupWrites;
+      });
+    }
   }
   const grant = admission;
   const waitedMs = d.now() - t0;
@@ -1068,7 +1187,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
       const { decision, reason } = decidePause({
         state,
         self: job,
-        jobs: listRunJobs(d.jobsDir, probesOf(d)),
+        jobs: listRunJobs(d.jobsDir, probesOf(d)).filter((j) => j.waitingReason === undefined),
         nowMs: now,
         pausedAtMs,
         capResumedAtMs,

@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -12,6 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Source tests exercise the real CAAMP leaf. Built export/install checks remain separate.
@@ -95,17 +97,23 @@ function complete() {
   for (const path of required) put(path);
 }
 
+/** `/proc/<pid>/stat` states of a process that has terminated: zombie and dead. */
+const TERMINATED_STATES = new Set(['Z', 'X', 'x']);
+
 /**
  * Whether the process `identity` names (PID plus its start time, field 22 of
- * `/proc/<pid>/stat`) still runs on Linux and is not a zombie. A process that
- * is gone reads as not running: the stat read fails with ENOENT, or with ESRCH
- * when it races the process's exit (T13130). Any other read error is thrown.
+ * `/proc/<pid>/stat`) still runs on Linux. A zombie (`Z`) or a process being
+ * reaped (`X`/`x`, dead: the kernel shows it between the zombie state and the
+ * removal of its /proc entry, T14695) has terminated and reads as not running.
+ * A process that is gone reads as not running too: the stat read fails with
+ * ENOENT, or with ESRCH when it races the process's exit (T13130). Any other
+ * read error is thrown.
  */
 function linuxOwnedRunning(identity, readStat = (path) => readFileSync(path, 'utf8')) {
   try {
     const stat = readStat(`/proc/${identity.pid}/stat`);
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    return fields[19] === identity.start && fields[0] !== 'Z';
+    return fields[19] === identity.start && !TERMINATED_STATES.has(fields[0]);
   } catch (error) {
     if (error.code === 'ENOENT' || error.code === 'ESRCH') return false;
     throw error;
@@ -124,8 +132,11 @@ describe('owned-process probe (T13130)', () => {
   it('reads a live process with the same start time as running', () => {
     expect(linuxOwnedRunning(identity, () => stat('S', '987654'))).toBe(true);
   });
-  it('reads a zombie, or a reused PID with another start time, as not running', () => {
+  it('reads a zombie, a dead process being reaped, or a reused PID as not running', () => {
     expect(linuxOwnedRunning(identity, () => stat('Z', '987654'))).toBe(false);
+    // Reaping moves a zombie to X before /proc drops it; Z then X must not read as alive (T14695).
+    expect(linuxOwnedRunning(identity, () => stat('X', '987654'))).toBe(false);
+    expect(linuxOwnedRunning(identity, () => stat('x', '987654'))).toBe(false);
     expect(linuxOwnedRunning(identity, () => stat('S', '111111'))).toBe(false);
   });
   it('reads a process gone mid-read (ESRCH) or already gone (ENOENT) as not running', () => {
@@ -219,6 +230,38 @@ describe('real npm inventory through release wrappers', { timeout: 60_000 }, () 
 });
 
 describe('packed operational execution', () => {
+  it('retains the failed attempt when the first Git probe cannot obtain hard limits', async () => {
+    const env = {
+      ...packedEnvironment(root),
+      CLEO_PACKED_EVIDENCE_DIR: root,
+      CLEO_PACKED_SYSTEMD_RUNTIME: join(root, 'unavailable-manager'),
+    };
+    await expect(
+      runPackedCommand(
+        process.execPath,
+        [fileURLToPath(new URL('../packed-install-smoke.mjs', import.meta.url))],
+        { cwd: root, env, timeout: 10000 },
+      ),
+    ).rejects.toMatchObject({ capture: { exitCode: 1, targetCloseObserved: true } });
+    const attempts = readdirSync(root).filter((name) => name.startsWith('cleo-packed-smoke-'));
+    expect(attempts).toHaveLength(1);
+    const attempt = join(root, attempts[0]);
+    const manifest = JSON.parse(readFileSync(join(attempt, 'manifest.json'), 'utf8'));
+    expect(manifest).toMatchObject({ status: 'failed', sourceRevision: null, packages: [] });
+    expect(manifest.scriptSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(manifest.lockSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(manifest.error).toContain('resource-limit');
+    expect(readFileSync(join(attempt, 'failure.log'), 'utf8')).toContain(manifest.error);
+    const receipts = readdirSync(join(attempt, 'command-receipts'));
+    expect(receipts).toHaveLength(1);
+    const command = JSON.parse(
+      readFileSync(join(attempt, 'command-receipts', receipts[0]), 'utf8'),
+    );
+    expect(command).toMatchObject({
+      command: 'git',
+      result: { started: false, stopped: 'resource-limit' },
+    });
+  });
   it('refuses resource escalation before capture admission', async () => {
     await expect(
       runPackedCommand(process.execPath, ['--version'], { memoryMaxMb: 8192 }),
@@ -318,10 +361,15 @@ describe('packed operational execution', () => {
       identity = JSON.parse(readFileSync(marker, 'utf8'));
       // Signal delivery is not completed cleanup. Observe the exact PID/start
       // identity for a separate bounded cleanup interval; never repeat the action.
+      // A terminated process never runs again, so the observation that ended the
+      // loop is the verdict; a second read could only race the reaper (T14695).
       const cleanupDeadline = Date.now() + 1000;
-      while (ownedRunning() && Date.now() < cleanupDeadline)
+      let running = ownedRunning();
+      while (running && Date.now() < cleanupDeadline) {
         await new Promise((done) => setTimeout(done, 10));
-      expect(ownedRunning()).toBe(false);
+        running = ownedRunning();
+      }
+      expect(running).toBe(false);
     } finally {
       if (!identity && existsSync(marker)) identity = JSON.parse(readFileSync(marker, 'utf8'));
       if (identity) {

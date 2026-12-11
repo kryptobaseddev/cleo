@@ -360,6 +360,34 @@ export const ERROR_CATALOG: ReadonlyMap<number, ErrorDefinition> = new Map<numbe
       ),
     ],
     [
+      ExitCode.SESSION_AMBIGUOUS,
+      def(
+        ExitCode.SESSION_AMBIGUOUS,
+        'SESSION_AMBIGUOUS',
+        'CONTRACT',
+        'Several agents share this harness session; the caller names none',
+        428,
+        true,
+        // @sync-invariant none:input-shape catalog entry for a refusal decided from the caller's identity before any write
+        'E_SESSION_AMBIGUOUS',
+        'Name the calling agent: export CLEO_AGENT_ID=<your agent name> (or CLEO_SESSION_ID=<your session id>), then retry.',
+      ),
+    ],
+    [
+      ExitCode.GATE_ADMISSION_REFUSED,
+      def(
+        ExitCode.GATE_ADMISSION_REFUSED,
+        'GATE_ADMISSION_REFUSED',
+        'CONFLICT',
+        'The machine-wide admission ledger refused to start a linked typed gate',
+        409,
+        true,
+        // @sync-invariant none:local-only catalog entry for a machine-wide admission refusal decided before any write
+        'E_GATE_ADMISSION_REFUSED',
+        'Wait for machine headroom, then run cleo verify <taskId> --run (or use ci:<pr> as evidence)',
+      ),
+    ],
+    [
       ExitCode.TASK_RENAMED,
       def(
         ExitCode.TASK_RENAMED,

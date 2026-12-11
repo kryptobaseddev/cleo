@@ -56,7 +56,9 @@ vi.mock('node:child_process', async (importOriginal) => {
   return {
     ...actual,
     execFileSync: vi.fn((_cmd: string, args?: readonly string[]) => {
-      const argv = (args ?? []) as readonly string[];
+      const raw = (args ?? []) as readonly string[];
+      // A git write runs as `node -e <supervisor> git …` (T14676): record git's argv.
+      const argv = raw[0] === '-e' && raw[2] === 'git' ? raw.slice(3) : raw;
       execCalls.push({ argv });
       const key = argv.join(' ');
       if (execThrowKeys.has(key)) {

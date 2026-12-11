@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.9.2
+version: 2.16.1
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.9.2
+  version: 2.16.1
   tier: core
   install: harness
   covers:
@@ -29,7 +29,7 @@ metadata:
     - packages/core/src/validation/protocols/cant/implementation.cant
     - packages/core/src/validation/protocols/protocols-markdown/implementation.md
   loomStage: implementation
-  lastReviewed: 2026-11-05
+  lastReviewed: 2026-11-14
   stability: stable
 ---
 
@@ -137,9 +137,14 @@ A database or service started for a test run must not outlive it. A `docker run`
 ### Post-Execution
 
 1. **Verify against criteria** - Check each acceptance criterion. `cleo verify <id> --run`
+   returns `E_GATE_RUN_FAILED` (exit 6) for error/fail results, with captured evidence
+   and per-failure recovery hints in `error.details`; advisory warn and manual skipped
+   results remain successful. Resolve the reported cause before retrying. This
    is the only command that executes the typed gates; evidence writes, `cleo done` and
    `cleo complete` read the cached passes and execute nothing (pass `--run-typed` to opt
-   in). `--run --req REQ-A,REQ-B` runs only those gates and leaves the other gates'
+   in; a linked gate the machine-wide ledger refused to start fails that write with
+   `E_GATE_ADMISSION_REFUSED`, exit 28, and records nothing: retry when the machine has
+   headroom, or use `ci:<pr>`). `--run --req REQ-A,REQ-B` runs only those gates and leaves the other gates'
    cached passes as they are. A typed gate whose command is wrong (an
    absolute path into a removed worktree, say) is fixed in place with
    `cleo req replace <id> <REQ-ID> --gate '<json>'`. Prefer a repo-relative command and
@@ -156,8 +161,20 @@ A database or service started for a test run must not outlive it. A `docker run`
    uncommitted tracked changes, and never pushes; a hand-made `task/<id>` branch is
    skipped. `cleo done <id> --plan` shows the decision under `integration`
    (`merge`/`skip`/`refuse` and why); `cleo complete --no-integrate` or
-   `CLEO_NO_AUTO_WORKTREE_COMPLETE=1` leaves branch and worktree untouched, and the
-   envelope's `integration` reports what happened.
+   `CLEO_NO_AUTO_WORKTREE_COMPLETE=1` skips merging, and the envelope's `integration`
+   reports what happened. Completion and cancellation release worktree locks and
+   automatically remove only worktrees the disposal engine proves safe, keeping
+   every branch; `worktreeRelease` and warnings report what was removed or kept.
+   The scheduled census also reaps the current project's proven-safe worktrees.
+   Preview with `cleo hygiene census --dry-run`; add `--all-projects` to include
+   every registered project, and pass `--apply` explicitly for manual removal.
+   The bare census stays report-only. Automatic cleanup selects only done or
+   cancelled tasks and requires no open worker record, live session lease,
+   process cwd or open file in the worktree; an unavailable probe keeps it.
+   A dead spawner never authorizes removal of a pending or active task's worktree.
+   `--ttl-days` and `--max-bytes` constrain the oldest-first
+   plan without overriding safety. Ignored build output is kept unless explicitly
+   allowed with `--include-build-output` for merged worktrees.
 
 ---
 
@@ -191,7 +208,7 @@ The routing prints a one-line info message to stderr (suppress with
 
 1. MUST record findings with `cleo docs add {{TASK_ID}} --content - --type note --slug {{TOPIC_SLUG}}` (never a raw file under `.cleo/agent-outputs/`)
 2. MUST record ONE manifest entry: `cleo manifest append --entry '<entry JSON>'` (the flat manifest file is retired, ADR-027)
-3. MUST return ONLY the compressed block: `Implementation complete. manifest:<entryId>` then `commits:`, `gates:` and `blocker: none` lines (T12521; the legacy one-liner "Implementation complete. Manifest appended to pipeline_manifest." is still accepted)
+3. MUST return ONLY the worker report, at most 100 words: `Implementation complete. manifest:<entryId>` then `conclusion:`, `blocker: none` and one `proof:` line per item (`<cmd> => exit <n>`, or a PR url, sha or file) (T14361; the lead's `cleo done --report` refuses a report without proof; the legacy one-liner "Implementation complete. Manifest appended to pipeline_manifest." is still accepted)
 4. MUST NOT return implementation details in response
 
 ---
@@ -224,6 +241,8 @@ Record it with `cleo docs add {{TASK_ID}} --content - --type note --slug {{TOPIC
 ## Acceptance Criteria Verification
 
 Record each criterion's changed artifacts and actual verification results. A merged PR closes the tasks its body names (`Closes:`) when `CI` is green on its exact head and an independent reviewer recorded `met` for each AC (`cleo review verdict`); the PR text alone never satisfies an AC (ADR-099). Hand-recorded atoms are for no-PR work: use `pr:<number>;files:<changed-path>` for implementation (`pr:<component>@<integration>` when your PR merged into an integration branch) and actual result atoms for test/review gates, with explicit `satisfies:T1234#AC1` links for canonical criteria. The PR must relate to the task; documentation-only changes cannot prove a code fix. Research and documentation tasks may use appropriately scoped documentary evidence: they owe `verification.requiredGatesByKind` (default: the required gates without `testsPassed`/`qaPassed`), but once their work touches any non-document path they owe the full code gates, whatever their kind or labels. Fetch the merge commit before claiming its artifact bytes were inspected. Criterion edits require fresh evidence. A criterion of a code task that an owner decision or a stored document meets is covered with a receipt, never a waiver: `cleo verify <id> --criterion --evidence 'decision:<id>;satisfies:<id>#AC<n>'` binds only that criterion and sets no gate; a criterion naming a code path is refused. A completed child does not establish that its parent's independent criteria were met. `cleo verify <id> --all` sets every required gate at once and still requires `--evidence`; bare `--all` is rejected with `E_EVIDENCE_MISSING`. A failing `tool:<name>` reason names the resolved command and its source, so check that command before retrying. To adopt a native typecheck or lint run for `qaPassed` without re-running it, record one `qa-run:<receipt.json>` per check (`cleo verify --help` lists the receipt shape). A change with unit and e2e tests can record both runs in one write, `test-run:<vitest.json>;test-run:<playwright.json>` (Playwright `--reporter=json`): their passing test files cover the change together. Rust and Python suites record `test-run:` from a JUnit XML report (cargo nextest, pytest `--junitxml`) or libtest JSON lines (`cargo test -- --format json`).
+
+A blocker no evidence can clear takes an approved closure waiver, never a global switch: `cleo verify <id> --waive <pr-unverified|ac-mapping-needed> --approved-by <name> --reason "<20+ characters>"`. `pr-unverified` is a PR the check cannot verify (merged before CI existed); `ac-mapping-needed` is criteria with no evidence link that none can be written for (a cancelled task, a merged head with no recordable review verdict). The waiver covers that one task and gate, is audited in `.cleo/audit/closure-waiver.jsonl` and a task note, marks the task closed-by-waiver (`waiver:<id>` counts toward no gate, so it never proves `implemented`), and is listed by `cleo verify` and `cleo done --plan`. Then `cleo complete <id>`; a cancelled task needs nothing more. Only an owner or reviewer approves one. `cleo complete --waive-ac` also takes `--approved-by`. It is accepted only when `cleo done <id> --plan` lists that blocker and the approver is not the recording agent; red merged CI, a failed gate and a failed typed gate still refuse completion.
 
 
 | Criterion | Status | Notes |
@@ -289,7 +308,7 @@ If all deliverables cannot be produced:
 3. Set manifest `"status": "partial"`
 4. Add blocking items to `needs_followup`
 5. Complete task (partial work is progress)
-6. Return the compressed block with `Implementation partial. manifest:<entryId>` and a `blocker:` line (≤12 words)
+6. Return the compressed block with `Implementation partial. manifest:<entryId>` and `conclusion:`, `blocker:` and `proof:` lines
 
 ### Blocked Execution
 
@@ -299,7 +318,7 @@ If work cannot proceed (missing dependencies, access issues, unclear requirement
 2. Set manifest `"status": "blocked"`
 3. Add blocker details to `needs_followup`
 4. Do NOT complete task
-5. Return the compressed block with `Implementation blocked. manifest:<entryId>` and a `blocker:` line (≤12 words)
+5. Return the compressed block with `Implementation blocked. manifest:<entryId>` and `conclusion:`, `blocker:` and `proof:` lines
 
 ### Acceptance Criteria Failure
 
@@ -334,11 +353,20 @@ cleo complete T1234 --if-match <updatedAt>
 task. If another session holds it, the start is refused with `E_TASK_CLAIMED`
 and nothing is written; `error.details` names the `holder` (session, agent,
 `leaseExpiresAt`), whether the lease has `expired`, and the `override` flag.
-Your mutations renew your leases; `cleo stop`, `cleo complete` and ending your
-session release them. The human `assignee` is a separate field.
+Your activity renews your leases (T14546): every mutation, a read once half the
+lease is gone, and, where the heavy-command hook is installed, the shell commands
+you run. The hook knows you by your process, never by your command text: a
+`CLEO_SESSION_ID` in your harness environment, else the task worktree you run in
+(its spawn lock), and only while you hold the claim. `cleo stop`, `cleo complete` and
+ending your session release them. The human `assignee` is a separate field.
+
+An expired lease on your own task is not a reason to stop. Renew it and carry
+on; while no other session has claimed the task, the renewal revives it. If the
+renewal is refused with `E_TASK_CLAIMED`, another session holds the task now:
+stop and report that holder to your orchestrator.
 
 ```bash
-cleo claim T1234 --renew        # extend your lease during a long step
+cleo claim T1234 --renew        # extend your lease, or revive your own expired one
 cleo start T1234 --take-over    # holder's lease EXPIRED (audited)
 cleo start T1234 --force-claim  # holder is LIVE: only with a clear reason (audited)
 ```
@@ -420,8 +448,8 @@ cleo session gc --max-age 1
 
 This skill binds to the **implementation** LOOM lifecycle stage. Governing ADRs:
 
-- [ADR-070 — three-tier orchestration](../../../../.cleo/adrs/ADR-070-three-tier-orchestration.md) — defines the Worker tier that ct-task-executor occupies.
-- [ADR-062 — worktree merge, not cherry-pick](../../../../.cleo/adrs/ADR-062-worktree-merge-not-cherry-pick.md) — defines the integration path that preserves the executor's commit SHAs end-to-end.
+- [ADR-070 — three-tier orchestration](../../../../docs/adr/adr-070-three-tier-orchestration.md) — defines the Worker tier that ct-task-executor occupies.
+- [ADR-062 — worktree merge, not cherry-pick](../../../../docs/adr/adr-062-worktree-merge-not-cherry-pick.md) — defines the integration path that preserves the executor's commit SHAs end-to-end.
 
 LOOM coverage matrix: [docs/reference/loom-coverage-matrix.md](../../../../docs/reference/loom-coverage-matrix.md).
 

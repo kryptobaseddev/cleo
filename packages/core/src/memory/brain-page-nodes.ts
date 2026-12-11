@@ -29,6 +29,7 @@ import { getNexusNativeDb } from '../store/nexus-sqlite.js';
 import type { BrainEdgeType, BrainNodeType } from '../store/schema/memory-schema.js';
 import { BRAIN_EDGE_TYPES } from '../store/schema/memory-schema.js';
 import { typedAll } from '../store/typed-query.js';
+import { liveEdgeSql } from './edge-types.js';
 import type { NodeContext, RelatedNode, TraceNode } from './graph-queries.js';
 import { contextBrainNode, relatedBrainNodes, traceBrainGraph } from './graph-queries.js';
 
@@ -226,7 +227,7 @@ export async function getImpact(
     }
 
     const edges = typedAll<RawEdgeRow>(
-      nativeDb.prepare(`SELECT from_id, to_id FROM brain_page_edges`),
+      nativeDb.prepare(`SELECT from_id, to_id FROM brain_page_edges WHERE ${liveEdgeSql()}`),
     );
 
     // BFS in requested direction
@@ -738,7 +739,7 @@ export async function queryGraphNodes(
     const allEdges = nativeDb
       .prepare(
         `SELECT from_id, to_id, edge_type, weight, created_at
-         FROM brain_page_edges`,
+         FROM brain_page_edges WHERE ${liveEdgeSql()}`,
       )
       .all() as unknown as RawEdge[];
 

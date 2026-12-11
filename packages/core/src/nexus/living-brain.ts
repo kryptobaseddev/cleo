@@ -41,7 +41,7 @@ import type {
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { reasonWhySymbol } from '../memory/brain-reasoning.js';
 import { isCurrentDecisionCodeEvidence } from '../memory/decision-cross-link.js';
-import { EDGE_TYPES } from '../memory/edge-types.js';
+import { EDGE_TYPES, liveEdgeSql } from '../memory/edge-types.js';
 import { graphMemoryAuthority, memoryEligibilityClause } from '../memory/eligibility.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { getNexusDb, getNexusNativeDb } from '../store/nexus-sqlite.js';
@@ -340,7 +340,7 @@ export async function getSymbolFullContext(
         brainNative.prepare(
           `SELECT from_id, to_id, edge_type, weight, provenance
            FROM brain_page_edges
-           WHERE to_id = ? AND edge_type IN (${placeholders})
+           WHERE to_id = ? AND edge_type IN (${placeholders}) AND ${liveEdgeSql()}
            LIMIT 100`,
         ),
         resolvedSymbolId,
@@ -352,7 +352,7 @@ export async function getSymbolFullContext(
         brainNative.prepare(
           `SELECT from_id, to_id, edge_type, weight, provenance
            FROM brain_page_edges
-           WHERE from_id = ? AND edge_type = ?
+           WHERE from_id = ? AND edge_type = ? AND ${liveEdgeSql()}
            LIMIT 100`,
         ),
         resolvedSymbolId,
@@ -706,7 +706,7 @@ export async function getTaskCodeImpact(
           brainNative.prepare(
             `SELECT from_id, to_id, edge_type, weight, provenance
              FROM brain_page_edges
-             WHERE from_id = ? AND edge_type = ?
+             WHERE from_id = ? AND edge_type = ? AND ${liveEdgeSql()}
              LIMIT 20`,
           ),
           fileNode.id,
@@ -718,7 +718,7 @@ export async function getTaskCodeImpact(
           brainNative.prepare(
             `SELECT from_id, to_id, edge_type, weight, provenance
              FROM brain_page_edges
-             WHERE to_id = ? AND edge_type = 'modified_by'
+             WHERE to_id = ? AND edge_type = 'modified_by' AND ${liveEdgeSql()}
              LIMIT 20`,
           ),
           fileNode.id,
@@ -884,7 +884,7 @@ export async function getBrainEntryCodeAnchors(
       brainNative.prepare(
         `SELECT from_id, to_id, edge_type, weight, provenance
          FROM brain_page_edges
-         WHERE from_id = ? AND edge_type IN (${placeholders})
+         WHERE from_id = ? AND edge_type IN (${placeholders}) AND ${liveEdgeSql()}
          LIMIT 100`,
       ),
       entryId,
@@ -1144,7 +1144,7 @@ export async function reasonImpactOfChange(
         brainNative.prepare(
           `SELECT from_id, to_id, edge_type, weight, provenance
            FROM brain_page_edges
-           WHERE to_id = ? AND edge_type IN (${placeholders})
+           WHERE to_id = ? AND edge_type IN (${placeholders}) AND ${liveEdgeSql()}
            LIMIT 50`,
         ),
         resolvedId,
@@ -1156,7 +1156,7 @@ export async function reasonImpactOfChange(
         brainNative.prepare(
           `SELECT from_id, to_id, edge_type, weight, provenance
            FROM brain_page_edges
-           WHERE from_id = ? AND edge_type = ?
+           WHERE from_id = ? AND edge_type = ? AND ${liveEdgeSql()}
            LIMIT 50`,
         ),
         resolvedId,

@@ -20,7 +20,8 @@
  *   - `readyToComplete` requires all required gates green, no blocking deps,
  *     and non-terminal status.
  *   - `nextAction` is derived via a priority ladder so agents always know what
- *     to do next without extra logic in the caller.
+ *     to do next without extra logic in the caller. Dependency execution hints
+ *     share the spawn policy; completion retains its separate cancellation policy.
  *
  * @task T943
  */
@@ -36,6 +37,7 @@ import type {
   TaskViewNextAction,
 } from '@cleocode/contracts';
 import { getNativeTasksDb } from '../store/sqlite.js';
+import { claimClockNow, LIVE_CLAIM_SQL } from '../store/task-claim.js';
 import { describeGateNotes, profileGateNotes } from './gate-notes.js';
 
 // =============================================================================
@@ -76,14 +78,16 @@ function fetchChildAggregates(
       COUNT(*)                                                        AS children_total,
       SUM(CASE WHEN status = 'done'    THEN 1 ELSE 0 END)            AS children_done,
       SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END)            AS children_blocked,
-      SUM(CASE WHEN status = 'active'  THEN 1 ELSE 0 END)            AS children_active
+      SUM(CASE WHEN ${LIVE_CLAIM_SQL} AND status IN ('pending', 'active') THEN 1 ELSE 0 END)
+                                                                      AS children_active
     FROM tasks_tasks
     WHERE parent_id IN (${placeholders})
       AND status != 'archived'
     GROUP BY parent_id
   `;
 
-  const rows = native.prepare(sqlText).all(...taskIds) as AggRow[];
+  // T14268: an in-progress child is one with a live claim lease, never a stored status.
+  const rows = native.prepare(sqlText).all(claimClockNow(), ...taskIds) as AggRow[];
   const map = new Map<string, { total: number; done: number; blocked: number; active: number }>();
 
   for (const row of rows) {
@@ -252,7 +256,7 @@ function deriveGatesStatus(task: Task): TaskViewGatesStatus {
  * Conditions (all must hold):
  *   1. Status is not already terminal.
  *   2. Required gates `implemented`, `testsPassed`, `qaPassed` are all `true`.
- *   3. No unresolved `depends` entries (all deps are `done` or `cancelled`).
+ *   3. No unresolved `depends` entries (all deps are `done`, `cancelled` or `archived`).
  */
 function deriveReadyToComplete(
   task: Task,
@@ -286,13 +290,12 @@ function deriveNextAction(
   gatesStatus: TaskViewGatesStatus,
   childRollup: TaskViewChildRollup,
   lifecycleProgress: TaskViewLifecycleProgress,
-  resolvedDeps: Set<string>,
+  unresolvedDeps: readonly string[],
 ): TaskViewNextAction {
   // 1. Terminal status — nothing to do.
   if (TERMINAL_STATUSES.has(task.status)) return 'already-complete';
 
   // 2. Blocked on dependencies.
-  const unresolvedDeps = (task.depends ?? []).filter((id) => !resolvedDeps.has(id));
   if (unresolvedDeps.length > 0) return 'blocked-on-deps';
 
   // 3. Awaiting children (epic-level task with active/pending children).
@@ -374,6 +377,7 @@ export async function computeTaskViews(
 ): Promise<TaskView[]> {
   if (taskIds.length === 0) return [];
 
+  const { getReadinessDependencyBlockers } = await import('./dependency-check.js');
   const loaded = await accessor.loadTasks(taskIds);
   const byId = new Map<string, Task>();
   for (const task of loaded) byId.set(task.id, task);
@@ -388,8 +392,12 @@ export async function computeTaskViews(
     for (const depId of task.depends ?? []) allDepIds.add(depId);
   }
   const depTasks = allDepIds.size > 0 ? await accessor.loadTasks(Array.from(allDepIds)) : [];
+  const dependencyLookup = new Map(depTasks.map((dependency) => [dependency.id, dependency]));
+  // Completion keeps its terminal cancellation policy; execution hints use the shared readiness rule.
   const resolvedDepIds = new Set(
-    depTasks.filter((t) => t.status === 'done' || t.status === 'cancelled').map((t) => t.id),
+    depTasks
+      .filter((t) => t.status === 'done' || t.status === 'cancelled' || t.status === 'archived')
+      .map((t) => t.id),
   );
 
   const views: TaskView[] = [];
@@ -415,7 +423,7 @@ export async function computeTaskViews(
       gatesStatus,
       childRollup,
       lifecycleProgress,
-      resolvedDepIds,
+      getReadinessDependencyBlockers(task.depends, dependencyLookup),
     );
 
     views.push({
@@ -439,14 +447,19 @@ export async function computeTaskViews(
 // ---------------------------------------------------------------------------
 
 async function buildViewFromTask(task: Task, accessor: DataAccessor): Promise<TaskView> {
+  const { getReadinessDependencyBlockers } = await import('./dependency-check.js');
   const childMap = fetchChildAggregates([task.id]);
   const lifecycleMap = fetchLifecycleProgress([task.id]);
 
   // Resolve dependency statuses.
   const depTasks =
     (task.depends ?? []).length > 0 ? await accessor.loadTasks(task.depends ?? []) : [];
+  const dependencyLookup = new Map(depTasks.map((dependency) => [dependency.id, dependency]));
+  // Completion keeps its terminal cancellation policy; execution hints use the shared readiness rule.
   const resolvedDepIds = new Set(
-    depTasks.filter((t) => t.status === 'done' || t.status === 'cancelled').map((t) => t.id),
+    depTasks
+      .filter((t) => t.status === 'done' || t.status === 'cancelled' || t.status === 'archived')
+      .map((t) => t.id),
   );
 
   const childRollup: TaskViewChildRollup = childMap.get(task.id) ?? {
@@ -467,7 +480,7 @@ async function buildViewFromTask(task: Task, accessor: DataAccessor): Promise<Ta
     gatesStatus,
     childRollup,
     lifecycleProgress,
-    resolvedDepIds,
+    getReadinessDependencyBlockers(task.depends, dependencyLookup),
   );
 
   return {

@@ -40,11 +40,12 @@ import {
   admissionIoError,
   admit,
   footprintForClass,
+  readLedger,
 } from '../admission-ledger.js';
 import type { ResourceSample } from '../backend.js';
 import { _resetGovernorStateForTest, governorSlotDir, ResourceGovernor } from '../governor.js';
 import { MEASURED_MIN_RUNS, readCountedPeak, readMeasuredPeak } from '../hook-footprint.js';
-import { type RunJob, writeRunJob } from '../run-admission.js';
+import { listRunJobs, type RunJob, runAdmissionEntries, writeRunJob } from '../run-admission.js';
 import {
   type GovernedChild,
   governedStdio,
@@ -596,6 +597,90 @@ describe('T13889 queue deadlines', () => {
     vi.useRealTimers();
   });
 
+  it.each([
+    ['test-run', 'sample'],
+    ['db-heavy', 'sample'],
+    ['test-run', 'admission'],
+    ['db-heavy', 'admission'],
+  ] as const)('keeps a %s waiter visible during a stalled %s and removes it on interruption (T14555)', async (cls, phase) => {
+    vi.useFakeTimers();
+    const h = harness({});
+    const notices: string[] = [];
+    const pending = (): Promise<never> => new Promise(() => {});
+    const running = runGoverned({
+      ...base(h, { cls, wait: true, timeoutMs: 120_000 }),
+      notice: (line) => notices.push(line),
+      deps: {
+        ...h.deps,
+        now: Date.now,
+        ...(phase === 'sample' ? { sample: pending } : { admit: pending, tryAcquire: pending }),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const entries = () =>
+      runAdmissionEntries(
+        [],
+        listRunJobs(join(dir, 'jobs'), {
+          now: Date.now,
+          start: (pid) => `start-${pid}`,
+        }),
+      );
+    expect(entries()).toMatchObject([
+      {
+        label: `run:${cls}`,
+        state: 'waiting',
+        footprintBytes: 0,
+        waitingReason: expect.stringMatching(/sampling|acquiring/),
+      },
+    ]);
+    expect(notices[0]).toMatch(/^waiting: .*\b(sampling|acquiring)\b/);
+    const [pendingJob] = listRunJobs(join(dir, 'jobs'), {
+      now: Date.now,
+      start: (pid) => `start-${pid}`,
+    });
+    if (pendingJob === undefined) throw new Error('missing pending run');
+    writeFileSync(
+      join(dir, 'jobs', `${pendingJob.id}.json`),
+      JSON.stringify({ ...pendingJob, waitingReason: 42 }),
+    );
+    expect(entries()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(entries()).toHaveLength(1);
+    h.forward('SIGTERM');
+    await vi.advanceTimersByTimeAsync(250);
+    expect(await running).toMatchObject({ kind: 'interrupted', signal: 'SIGTERM' });
+    expect(entries()).toEqual([]);
+    expect(h.spawned).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('publishes the db governor refusal and clears its waiter after admission (T14555)', async () => {
+    const notices: string[] = [];
+    const h = harness({
+      admissions: ['deny', 'grant'],
+      onSleep: (n, hh) => {
+        if (n === 1) {
+          expect(
+            listRunJobs(join(dir, 'jobs'), {
+              now: () => hh.clock.t,
+              start: (pid) => `start-${pid}`,
+            })[0]?.waitingReason,
+          ).toBe('no slot free');
+          expect(notices).toContain('waiting: no slot free');
+        } else hh.exit(0);
+      },
+    });
+    const result = await runGoverned(
+      base(h, {
+        cls: 'db-heavy',
+        wait: true,
+        notice: (line: string) => notices.push(line),
+      }),
+    );
+    expect(result).toMatchObject({ kind: 'exited', exitCode: 0 });
+    expect(readdirSync(join(dir, 'jobs'))).toEqual([]);
+  });
+
   it('bounds explicit repeated db deferrals with a non-divisible poll interval', async () => {
     const h = harness({ admissions: ['deny'] });
     const started = h.clock.t;
@@ -622,48 +707,106 @@ describe('T13889 queue deadlines', () => {
     await vi.advanceTimersByTimeAsync(1_799_999);
     expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(250);
     expect((await running).kind).toBe('deferred');
     expect(h.spawned).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
   });
 
   it.each([
-    false,
-    true,
-  ])('retains known pressure in a timer-driven timeout unless admitted clears it: %s', async (cleared) => {
+    { cleared: false, fullStall: false },
+    { cleared: true, fullStall: false },
+    { cleared: false, fullStall: true },
+  ])('retains known pressure in a timer-driven timeout: $cleared, full stall $fullStall', async ({
+    cleared,
+    fullStall,
+  }) => {
     vi.useFakeTimers();
     const h = harness({});
     const notices: string[] = [];
+    const reading: MemoryPressureReading = fullStall
+      ? {
+          ...PRESSURE_READING,
+          score: 0,
+          fullStall: 12,
+          refusalReason: 'memory full avg10 12 is above 10',
+        }
+      : PRESSURE_READING;
     const running = runGoverned({
       ...base(h, { wait: true, timeoutMs: 1001, notice: (line: string) => notices.push(line) }),
       deps: {
         ...h.deps,
         now: Date.now,
         admit: async (_req, opts) => {
-          opts.memoryPressure?.waiting(PRESSURE_READING, 0);
+          opts.memoryPressure?.waiting(reading, 0);
           if (cleared) opts.memoryPressure?.admitted(0, null);
           return new Promise(() => {});
         },
       },
     });
     await vi.advanceTimersByTimeAsync(1000);
-    expect(notices.some((line) => line.startsWith('waiting: memory pressure'))).toBe(true);
+    expect(notices).toContainEqual(
+      expect.stringContaining(
+        fullStall ? 'waiting: memory full avg10 12 is above 10' : 'waiting: memory pressure 40',
+      ),
+    );
     await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(250);
     const result = await running;
     expect(result.kind).toBe('deferred');
     if (result.kind !== 'deferred') throw new Error('expected timed-out admission');
-    expect(result.details.memoryPressure).toEqual(cleared ? null : PRESSURE_READING);
+    expect(result.details.memoryPressure).toEqual(cleared ? null : reading);
     expect(result.details.queuePosition).toBeNull();
     if (cleared) {
       expect(result.reason).not.toContain('last reported memory pressure');
       expect(result.fix).not.toContain('short of memory');
     } else {
-      expect(result.reason).toContain('last reported memory pressure 40');
+      expect(result.reason).toContain(
+        fullStall
+          ? 'last reported memory full avg10 12 is above 10'
+          : 'last reported memory pressure 40',
+      );
       expect(result.fix).toContain('short of memory');
       expect(result.details.retryAfterMs).toBe(10_000);
     }
     expect(h.spawned).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a wait held by pressure outside CLEO ends in the external-pressure verdict naming the programs (T14282)', async () => {
+    const h = harness({});
+    const details = {
+      topProcesses: [{ pid: 4242, command: 'codex', rssBytes: 13 * 1024 ** 3 }],
+      expectedAdmitAt: null,
+      waitedMs: 120_000,
+      memoryPressure: PRESSURE_READING,
+    };
+    const result = await runGoverned({
+      ...base(h, { wait: true, timeoutMs: 600_000 }),
+      deps: {
+        ...h.deps,
+        admit: async () => ({
+          admitted: false,
+          refusal: {
+            reason: 'memory pressure 40 (refused above 25)',
+            retryAfterMs: 10_000,
+            memoryPressure: PRESSURE_READING,
+            ahead: 0,
+            holders: [],
+            externalPressure: details,
+          },
+        }),
+      },
+    });
+    expect(result.kind).toBe('external-pressure');
+    if (result.kind !== 'external-pressure')
+      throw new Error('expected the external-pressure verdict');
+    expect(result.details).toEqual(details);
+    expect(result.details.topProcesses[0]?.rssBytes).toBeGreaterThan(0);
+    expect(result.details.expectedAdmitAt).toBeNull();
+    expect(result.fix).toContain('held outside CLEO by codex pid 4242 13.0 GiB');
+    expect(result.fix).not.toContain('CLEO_RESOURCES_MODE');
+    expect(h.spawned).toEqual([]);
   });
 
   it('bounds a stalled initial sample before admission', async () => {
@@ -707,6 +850,7 @@ describe('T13889 queue deadlines', () => {
     await vi.advanceTimersByTimeAsync(0);
     if (stop === 'signal') h.forward('SIGTERM');
     else await vi.advanceTimersByTimeAsync(1001);
+    await vi.advanceTimersByTimeAsync(250);
     expect((await running).kind).toBe(stop === 'signal' ? 'interrupted' : 'deferred');
     if (cls === 'test-run') {
       resolveLedger({
@@ -728,6 +872,72 @@ describe('T13889 queue deadlines', () => {
     expect(release).toHaveBeenCalledTimes(1);
     expect(h.spawned).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    'signal',
+    'deadline',
+  ] as const)('retires its real ledger waiter before returning after %s (T14498)', async (stop) => {
+    const ledgerDir = join(dir, 'admission');
+    const ledgerOpts = {
+      dir: ledgerDir,
+      capacityBytes: 10 * 1024 ** 3,
+      sample: async () => sampleOf('ok'),
+      env: {},
+      topMemory: () => [],
+    };
+    const holder = await admit(
+      { label: 'holder', footprintBytes: ledgerOpts.capacityBytes },
+      { ...ledgerOpts, wait: false },
+    );
+    if (!holder.admitted) throw new Error('expected holder');
+    const h = harness({});
+    const running = runGoverned({
+      ...base(h, { wait: true, timeoutMs: 500 }),
+      deps: {
+        ...h.deps,
+        now: Date.now,
+        admit: (req, opts) => admit(req, { ...opts, ...ledgerOpts }),
+      },
+    });
+    try {
+      await vi.waitFor(() => expect(readLedger(ledgerDir)).toHaveLength(2), { interval: 5 });
+      if (stop === 'signal') h.forward('SIGTERM');
+      expect((await running).kind).toBe(stop === 'signal' ? 'interrupted' : 'deferred');
+      expect(readLedger(ledgerDir).map((entry) => entry.label)).toEqual(['holder']);
+      expect(existsSync(join(ledgerDir, 'ledger.json.lock'))).toBe(false);
+      expect(h.spawned).toEqual([]);
+    } finally {
+      await holder.grant.release();
+    }
+  });
+
+  it('retires a late real ledger grant before returning (T14498)', async () => {
+    const ledgerDir = join(dir, 'admission');
+    const h = harness({});
+    const result = await runGoverned({
+      ...base(h, { wait: true }),
+      deps: {
+        ...h.deps,
+        now: Date.now,
+        admit: async (req, opts) => {
+          const out = await admit(req, {
+            ...opts,
+            dir: ledgerDir,
+            capacityBytes: 10 * 1024 ** 3,
+            sample: async () => sampleOf('ok'),
+            env: {},
+            topMemory: () => [],
+          });
+          h.forward('SIGTERM');
+          return out;
+        },
+      },
+    });
+    expect(result.kind).toBe('interrupted');
+    expect(readLedger(ledgerDir)).toEqual([]);
+    expect(existsSync(join(ledgerDir, 'ledger.json.lock'))).toBe(false);
+    expect(h.spawned).toEqual([]);
   });
 
   it.each([

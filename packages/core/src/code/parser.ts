@@ -140,7 +140,7 @@ function getParser(): NativeParser {
   if (!isTreeSitterAvailable() || _ParserClass === null) {
     throw new Error(
       'tree-sitter native module not available. ' +
-        'Run: pnpm install (tree-sitter is a bundled dependency)',
+        'Run: pnpm install (tree-sitter is an optional dependency, skipped where it cannot build)',
     );
   }
   _parserInstance = new _ParserClass();
@@ -281,7 +281,7 @@ const QUERY_PATTERNS: Record<string, string> = {
 (class_specifier name: (type_identifier) @name) @definition.class
 (struct_specifier name: (type_identifier) @name) @definition.struct
 (enum_specifier name: (type_identifier) @name) @definition.enum
-(namespace_definition name: (identifier) @name) @definition.module
+(namespace_definition name: (namespace_identifier) @name) @definition.module
 `,
 };
 
@@ -444,7 +444,7 @@ export function parseFile(filePath: string, projectRoot?: string): ParseResult {
       symbols: [],
       errors: [
         'tree-sitter native module not available. ' +
-          'Run: pnpm install (tree-sitter is a bundled dependency)',
+          'Run: pnpm install (tree-sitter is an optional dependency, skipped where it cannot build)',
       ],
     };
   }

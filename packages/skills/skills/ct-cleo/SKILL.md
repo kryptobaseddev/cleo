@@ -2,14 +2,14 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.26.0
+  version: 2.35.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/session.ts
     - packages/cleo/src/cli/commands/focus.ts
     - packages/cleo/src/cli/commands/sticky.ts
-  lastReviewed: 2026-11-02
+  lastReviewed: 2026-12-06
   stability: stable
 ---
 
@@ -117,7 +117,7 @@ Compact SDK list/find records also carry `_withheld`: omission names and origina
 
 List/find expose `data.population` with matched and returned counts, truncation, pagination, and archive eligibility. Count output equals emitted rows; use `--all` or `--limit 0` to enumerate all matches, and `--include-archive` to include archives under the same filters. Scalar/ID/table/summary modes preserve population facts on stderr. Do not treat a page as complete.
 
-Use `cleo backup inspect <snapshot> --record-id <id>` for read-only historical evidence; scoped absence or unknown provenance is not recovery authority.
+Use `cleo backup inspect <snapshot> --record-id <id>` for read-only historical evidence; scoped absence or unknown provenance is not recovery authority. `E_DB_CORRUPT` names `cleo doctor repair-store`: preserve its quarantine receipt and inspect unreadable ranges and unmerged rows before claiming full recovery.
 
 Code-graph answers (`cleo nexus impact`, `context`, `full-context`, `why`, `search-code`, `task-symbols`, `clusters`, `flows`) carry `meta._nexus.freshness`: stale file count and sample, whether the queried symbol's own file is stale, and the refresh command with an estimated cost. A query refreshes up to 25 stale files inline within a 60 s budget (`nexus.autoRefresh.maxFiles`/`budgetMs`/`enabled`) and discloses it in `freshness.autoRefresh`; beyond that it answers from the stale index with `W_NEXUS_INDEX_STALE`. `unknown` freshness is never fresh. `cleo nexus analyze` re-parses only changed files, re-resolves every file, and reports `mode`, `reason` and per-phase cost; it falls back to a full parse (and says why) when there is no parse cache, the extractor build changed, or over 30% of files changed. `--full` forces a rebuild.
 
@@ -137,8 +137,8 @@ Unattributed mutations warn on stderr; `session status` / `briefing` label a gue
   session Claude started can be ended from the tab.
 - Two Claude instances that each start a session stay isolated; a sibling tmux
   pane never sees another pane's session.
-- Agent-tool subagents inherit the parent's `CLAUDE_CODE_SESSION_ID` and act in
-  the parent's session; `cleo orchestrate spawn` gives workers their own.
+- Agent-tool subagents inherit the parent's `CLAUDE_CODE_SESSION_ID`; each sets
+  `CLEO_AGENT_ID` for its own session and claims (else `E_SESSION_AMBIGUOUS`).
 
 ## Typed decisions (`cleo decide`, T12491)
 
@@ -153,7 +153,7 @@ Unattributed mutations warn on stderr; `session status` / `briefing` label a gue
 | Find work | `cleo next` → `cleo focus <id>` |
 | Search tasks | `cleo find "query"` |
 | Complete task | PR: `Closes: T### AC1,AC2` in the body, merge on green; the sweep closes it. No PR: `cleo done T### --plan` → `cleo verify …` → `cleo complete T###` |
-| Run typed gates (the only command that executes them; writes read the cache) | `cleo verify T### --run [--req A,B]` |
+| Run typed gates (error/fail: E_GATE_RUN_FAILED, exit 6; warn/skipped stay successful; writes read the cache) | `cleo verify T### --run [--req A,B]` |
 | Save memory | `cleo memory observe "..." --title "..."` |
 | Spawn subagent | `cleo orchestrate spawn <taskId> --tier 2` |
 | Create a Saga | `cleo saga create --title "..." --acceptance "..."` |
@@ -184,8 +184,8 @@ canonical storage success, optional projection verification, and installed-provi
 Add, update, batch, and saga creation share one acceptance-input boundary. Pass
 arrays of strings in JSON parameters; `--acceptance` also accepts a JSON array
 string or the documented pipe-delimited form. Array entries keep literal pipes
-and quoted unions. Strings are trimmed and blank strings omitted; nonstring
-entries and malformed explicit JSON arrays reject the whole mutation. Bracketed
+and quoted unions. Strings are trimmed and blank strings omitted; nonstring entries, malformed
+explicit JSON arrays and typed gate JSON strings (fix: `cleo req add`) reject the whole mutation. Bracketed
 prose and the existing delimiter escaping rules retain their interpretation.
 
 On update, an explicit `[]` (including an all-blank string array) requests a clear;
@@ -239,7 +239,7 @@ This internal budget contract does not add a `--token-budget` flag to add/update
 | `references/memory.md` | recall or record BRAIN memory (progressive disclosure) |
 | `references/sticky-notes.md` | capture a thought before it is a task: `cleo sticky jot "..."`, then `cleo sticky convert <id> --to-task` |
 
-- Task hierarchy, Saga commands, add-batch decomposition, docs policy, and evidence detail live in the on-demand reference; emit `task-creation`, `documents`, and `evidence` when needed.
+- Task hierarchy, depth/sibling errors, shell quoting, Saga commands, add-batch decomposition, docs policy, and evidence detail live in the on-demand reference; emit `task-creation`, `documents`, and `evidence` when needed. Hierarchy profiles supply unset caps: no profile or `llm-agent-first` is unlimited (0/0), `human-cognitive` is 7 siblings / 3 active; explicit caps, including 0, win. Older scaffolded zero caps can be removed with `cleo upgrade --migrate-hierarchy-defaults` (preview with `--dry-run`); this backs up config and also removes intentional unlimited overrides.
 - For add-batch input, The top-level JSON MUST be an array of task objects, not an object wrapper like `{ "tasks": [...] }`.
 - Dry-run count semantics: `/data/count` and `/data/wouldCreate` predict writes; `/data/insertedCount` must be `0` for dry-run.
 - Mutation output paths: use `/data/created/0`, `/data/updated/0`, and `/data/deleted/0`; never parse legacy full records. `--output id` emits affected IDs once in created/updated/deleted order from these canonical arrays.
@@ -463,4 +463,4 @@ BRAIN ID going forward.
 
 ## Evidence must prove task criteria
 
-A merged PR closes its `Closes:` tasks once `CI` is green on its exact head and a non-author reviewer recorded `met` for each AC (`cleo review verdict`); the merge sweep records `pr:`, `ci:` and `satisfies:`, so no agent step follows the merge (ADR-099; preview with `cleo done --from-merge <pr> --dry-run`). No-PR work records its own results: plan with `cleo done <id> --plan` (it never plans a whole-suite `tool:test`, T13647), then the atoms in `cleo briefing inject --section evidence`, each linked with `satisfies:T1234#AC1`. Run tests, typechecks and builds one at a time through `cleo run --wait --class <test|build|full-build> -- <cmd>` (exit 75: not admitted yet, wait and retry); never wrap `cleo run` or `cleo verify` in another queue or wrapper, and never raise heap or worker counts (`NODE_OPTIONS`, `--maxWorkers`). A changed criterion invalidates its recorded proof. Completing a child preserves an open parent whose own criteria remain unproven; child waivers never transfer to parent criteria.
+A merged PR closes its `Closes:` tasks once `CI` is green on its exact head and a non-author reviewer recorded `met` for each AC (`cleo review verdict`); the merge sweep records `pr:`, `ci:` and `satisfies:`, so no agent step follows the merge (ADR-099; preview with `cleo done --from-merge <pr> --dry-run`). A merge whose own main run failed or was cancelled for a reason that is not the PR's closes once the default branch's head has green CI (D11241): the sweep waits for it, and a failure that is the PR's refuses with the `cleo verify` commands that close the task. No-PR work records its own results: plan with `cleo done <id> --plan` (it never plans a whole-suite `tool:test`, T13647), then the atoms in `cleo briefing inject --section evidence`, each linked with `satisfies:T1234#AC1`. Run tests, typechecks and builds one at a time through `cleo run --wait --class <test|build|full-build> -- <cmd>` (exit 75: not admitted yet, wait and retry); never wrap `cleo run` or `cleo verify` in another queue or wrapper, and never raise heap or worker counts (`NODE_OPTIONS`, `--maxWorkers`). A changed criterion invalidates its recorded proof. Completing a child preserves an open parent whose own criteria remain unproven; child waivers never transfer to parent criteria.

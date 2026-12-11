@@ -72,6 +72,7 @@ import {
   DOCS_UPDATE_LIFECYCLE_STATUS_LIST,
   isLifecycleStatus,
   docsUpdateMimeFromPath as mimeFromPath,
+  shellQuote,
 } from '@cleocode/core/docs/docs-update';
 import { buildDocsFetchResult } from '@cleocode/core/docs/fetch-result';
 import { createAttachmentStoreDocsAccessor } from '@cleocode/core/docs/import/attachment-store-accessor';
@@ -530,6 +531,7 @@ async function decisionLinkResponse(
       err.toLAFSError().code, // @sync-invariant docs.decision-adr-links.revoke-monotonic the accessor's refusal (re-link of a revoked pair, revoke of an unknown link) is surfaced unchanged
       err.message,
       op,
+      err.fix ?? 'cleo docs list --type adr',
     );
   }
 }
@@ -924,6 +926,18 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     const apply = params.apply === true;
     const repair = params.repair === true;
     const projectRoot = getProjectRoot();
+    // T14651: a named archive target is a pair; refuse half of one before the
+    // backup below is taken.
+    const publication = params.publication?.trim() ?? '';
+    const archiveInto = params.archiveInto?.trim() ?? '';
+    const named = publication !== '' || archiveInto !== '';
+    if (named && (publication === '' || archiveInto === '')) {
+      return lafsError(
+        'E_DOCS_DOCTOR_ARCHIVE_INTO_INVALID', // @sync-invariant none:input-shape an argument refusal before the backup and any repair write; nothing was written
+        'docs doctor: --publication <path> and --archive-into <slug> are given together',
+        'doctor',
+      );
+    }
 
     // T13447 — an apply/repair run must have a fresh backup. Create it through the
     // same core function `cleo backup add` dispatches to, then hand the
@@ -961,6 +975,8 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
           }
         : {}),
       ...(backupReceiptPath !== undefined ? { backupReceiptPath } : {}),
+      // T14651: a caller-named archive target (the pair is checked above).
+      ...(named ? { archiveInto: { publishedPath: publication, slug: archiveInto } } : {}),
       // T14188: mirrors and git come from the invoking checkout.
       checkoutRoot: resolveInvokingCheckout(),
     });
@@ -1000,18 +1016,37 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       db: native,
       cwd: projectRoot,
       ...(limit !== undefined ? { limit } : {}),
+      dryRun: params.dryRun === true,
     });
     const step = result.report.steps[0];
-    const summary =
-      result.report.status === 'completed'
-        ? `legacy docs migration: ${result.counts.toCapture} captured, ` +
-          `${result.counts.toMarkDangling} dangling, ${result.counts.toSkip} already migrated, ` +
-          `${result.counts.nativeConflicts} native-conflict skips ` +
-          `(${result.counts.versions} history rows)` +
-          (result.counts.remaining > 0
-            ? `; ${result.counts.remaining} left (limit ${limit}): run cleo docs migrate again`
-            : '')
-        : `legacy docs migration ${result.report.status}: ${result.report.failure ?? 'step failed'}`;
+    // T14336: moved docs come from the receipts (a dry run reports the plan).
+    const movedCount = params.dryRun === true ? result.counts.toRekey : result.rekeyed.length;
+    const moved =
+      (movedCount > 0
+        ? `; ${params.dryRun ? 'would move' : 'moved'} ${movedCount} doc(s) onto the shared identity`
+        : '') +
+      (result.rekeySkipped.length > 0
+        ? `; ${result.rekeySkipped.length} doc(s) cannot move (${result.rekeySkipped
+            .map((d) => `${d.slug}: ${d.reason}, held by ${d.holder}`)
+            .join('; ')})`
+        : '');
+    const left =
+      result.counts.remaining > 0
+        ? `; ${result.counts.remaining} left (limit ${limit}): run cleo docs migrate again`
+        : '';
+    const summary = params.dryRun
+      ? `legacy docs migration dry run: would capture ${result.counts.toCapture}, mark ` +
+        `${result.counts.toMarkDangling} dangling (${result.counts.versions} history rows); ` +
+        `${result.counts.toSkip} already migrated, ${result.counts.nativeConflicts} native-conflict skips${moved}${left}; nothing written`
+      : result.skippedStep
+        ? `legacy docs migration: nothing to migrate (${result.counts.toSkip} already migrated, ` +
+          `${result.counts.nativeConflicts} native-conflict skips${moved}); no snapshot written`
+        : result.report.status === 'completed'
+          ? `legacy docs migration: ${result.counts.toCapture} captured, ` +
+            `${result.counts.toMarkDangling} dangling, ${result.counts.toSkip} already migrated, ` +
+            `${result.counts.nativeConflicts} native-conflict skips ` +
+            `(${result.counts.versions} history rows)${moved}${left}`
+          : `legacy docs migration ${result.report.status}: ${result.report.failure ?? 'step failed'}`;
     return lafsSuccess<DocsMigrateResult>(
       {
         status: result.report.status,
@@ -1021,6 +1056,9 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         nativeConflicts: result.counts.nativeConflicts,
         versionsImported: result.counts.versions,
         remaining: result.counts.remaining,
+        rekeyed: movedCount,
+        rekeySkipped: result.rekeySkipped,
+        dryRun: params.dryRun === true,
         failure: result.report.failure,
         backupId: step?.backup?.backupId ?? null,
         transaction: step?.transaction ?? 'none',
@@ -1513,7 +1551,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 error: {
                   code: 'E_SLUG_RESERVED',
                   message: SLUG_COLLISION_GUIDANCE.replaceAll('{slug}', slug ?? ''),
-                  fix: `cleo docs update ${slug ?? '<slug>'} --file <your-file>`,
+                  fix: `cleo docs update ${slug ? shellQuote(slug) : '<slug>'} --file <your-file>`,
                   details: {
                     suggestions: reservation.suggestions,
                     aliases: ['E_SLUG_TAKEN'],
@@ -1629,7 +1667,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                   error: {
                     code: 'E_SLUG_RESERVED',
                     message: SLUG_COLLISION_GUIDANCE.replaceAll('{slug}', err.slug ?? ''),
-                    fix: `cleo docs update ${err.slug ?? '<slug>'} --file <your-file>`,
+                    fix: `cleo docs update ${err.slug ? shellQuote(err.slug) : '<slug>'} --file <your-file>`,
                     details: {
                       suggestions: err.suggestions,
                       aliases: ['E_SLUG_TAKEN'],
@@ -1782,7 +1820,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                   error: {
                     code: 'E_SLUG_RESERVED',
                     message: SLUG_COLLISION_GUIDANCE.replaceAll('{slug}', err.slug ?? ''),
-                    fix: `cleo docs update ${err.slug ?? '<slug>'} --content "..."`,
+                    fix: `cleo docs update ${err.slug ? shellQuote(err.slug) : '<slug>'} --content "..."`,
                     details: {
                       suggestions: err.suggestions,
                       aliases: ['E_SLUG_TAKEN'],
@@ -1896,7 +1934,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                   error: {
                     code: 'E_SLUG_RESERVED',
                     message: SLUG_COLLISION_GUIDANCE.replaceAll('{slug}', err.slug ?? ''),
-                    fix: `cleo docs update ${err.slug ?? '<slug>'} --file <your-file>`,
+                    fix: `cleo docs update ${err.slug ? shellQuote(err.slug) : '<slug>'} --file <your-file>`,
                     details: {
                       suggestions: err.suggestions,
                       aliases: ['E_SLUG_TAKEN'],
@@ -2056,7 +2094,12 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     const { slug: rawSlug, file: filePath, content: inlineContent, status: rawStatus } = params;
 
     if (typeof rawSlug !== 'string' || rawSlug.length === 0) {
-      return lafsError('E_INVALID_INPUT', 'slug is required', 'update');
+      return lafsError(
+        'E_INVALID_INPUT',
+        'slug is required',
+        'update',
+        'cleo docs update SLUG --file ./new.md',
+      );
     }
 
     // At most one of file or content; with neither, --status alone is a
@@ -2082,7 +2125,9 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         'Pipe the body with `cat new.md | cleo docs update <slug> --content -`, or use `--file ./new.md`.',
       );
     }
-    if (statusOnly && rawStatus === undefined) {
+    // T14660: a bare --superseded-by falls through to core, whose refusal
+    // names the full supersession command as its fix.
+    if (statusOnly && rawStatus === undefined && params.supersededBy === undefined) {
       return lafsError(
         'E_INVALID_INPUT',
         'Provide --file <path>, --content <text>, or --status <status> alone',
@@ -2097,6 +2142,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         'E_INVALID_INPUT',
         `status must be one of: ${DOCS_UPDATE_LIFECYCLE_STATUS_LIST} — got '${String(rawStatus)}'`,
         'update',
+        `cleo docs update ${shellQuote(rawSlug)} --status draft`,
       );
     }
 
@@ -2114,7 +2160,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         outcome.error.code,
         outcome.error.message,
         'update',
-        undefined,
+        outcome.error.fix,
         'details' in outcome.error ? outcome.error.details : undefined,
       );
     }
@@ -2164,7 +2210,11 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         attachmentId: outcome.result.attachmentId,
         sha256: outcome.result.sha256,
         previousSha256: outcome.result.previousSha256 ?? undefined,
-        summary: `Updated doc '${outcome.result.slug}'${outcome.result.lifecycleStatus ? ` (status: ${outcome.result.lifecycleStatus})` : ''}`,
+        // T14660 — a supersession records the successor as `docs supersede` did.
+        summary:
+          outcome.result.supersededBy !== undefined
+            ? `Superseded '${outcome.result.slug}' → '${outcome.result.supersededBy}'`
+            : `Updated doc '${outcome.result.slug}'${outcome.result.lifecycleStatus ? ` (status: ${outcome.result.lifecycleStatus})` : ''}`,
       });
     } catch {
       /* best-effort */
@@ -2233,6 +2283,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         'E_INVALID_INPUT', // @sync-invariant none:input-shape a missing ADR slug or decision id is refused before any write
         '<adrSlug> and <decisionId> are required',
         'link-decision',
+        'cleo docs link-decision <adrSlug> <decisionId>',
       );
     }
     return decisionLinkResponse('link-decision', async () => {
@@ -2240,11 +2291,15 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       // ends must exist before the write (T13598 review).
       if ((await createDocsReadModel().resolveLatest(adrSlug)) === null)
         // @sync-invariant none:input-shape a link to an unknown doc slug is refused before any write
-        throw new CleoError(ExitCode.NOT_FOUND, `no doc has the slug '${adrSlug}'`);
+        throw new CleoError(ExitCode.NOT_FOUND, `no doc has the slug '${adrSlug}'`, {
+          fix: 'cleo docs list --type adr',
+        });
       const { recallDecision } = await import('@cleocode/core/memory/decisions');
       if ((await recallDecision(getProjectRoot(), decisionId)) === null)
         // @sync-invariant none:input-shape a link to a decision missing from the ledger is refused before any write
-        throw new CleoError(ExitCode.NOT_FOUND, `no stored decision has the id '${decisionId}'`);
+        throw new CleoError(ExitCode.NOT_FOUND, `no stored decision has the id '${decisionId}'`, {
+          fix: 'cleo memory decision-find "<words>"',
+        });
       const { inserted } = await linkDecisionToAdr(getProjectRoot(), {
         decisionId,
         adrSlug,
@@ -2262,6 +2317,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         'E_INVALID_INPUT', // @sync-invariant none:input-shape a missing ADR slug or decision id is refused before any write
         '<adrSlug> and <decisionId> are required',
         'unlink-decision',
+        'cleo docs unlink-decision <adrSlug> <decisionId>',
       );
     }
     return decisionLinkResponse('unlink-decision', async () => {
@@ -2306,8 +2362,10 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       try {
         writeAuditEntry(getProjectRoot(), {
           op: 'docs.supersede',
-          slug: result.newSlug,
-          attachmentId: result.newAttachmentId,
+          // T14664: filed under the superseded slug, as `docs update
+          // --superseded-by` files it (see WriteAuditEntryParams.slug).
+          slug: result.oldSlug,
+          attachmentId: result.oldAttachmentId,
           summary: `Superseded '${result.oldSlug}' → '${result.newSlug}'${result.reason ? ` (reason: ${result.reason})` : ''}`,
         });
       } catch {

@@ -22,7 +22,7 @@
  * @task T11521 - E6-L1: route getDb through openDualScopeDb (SG-DB-SUBSTRATE-V2)
  */
 
-import { copyFileSync, existsSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { eq } from 'drizzle-orm';
 // T11280: `drizzle` is loaded LAZILY (see ./drizzle-node-sqlite.ts) rather than
@@ -57,6 +57,7 @@ import {
   tableExists,
 } from './migration-manager.js';
 import { lineageAtHead } from './migration-runner.js';
+import { type CleoDbSnapshotHandle, openCleoDbImmutable } from './open-cleo-db.js';
 // T12037: the tasks domain no longer owns a singleton — the path-keyed binding
 // registry does. This module contributes only `establishTasksSchema`.
 import {
@@ -1018,6 +1019,61 @@ export function getNativeDb(cwd?: string): DatabaseSync | null {
  */
 export function getNativeTasksDb(cwd?: string): DatabaseSync | null {
   return boundProjectNative('tasks', cwd);
+}
+
+/**
+ * Open a project's tasks store strictly read-only, for cross-project reads
+ * that must never write (T14440, census AC3).
+ *
+ * `getDb` restores, seeds and migrates on open — a write — so foreign stores
+ * are read through this instead: an IMMUTABLE snapshot from the store
+ * chokepoint that creates no `-wal`/`-shm` sidecars even on a WAL-mode
+ * database (sqlite.org/wal.html#read_only_databases). The caller closes the
+ * handle.
+ *
+ * Snapshots can omit committed rows still in the WAL. Display callers label
+ * that limitation; reaper liveness callers must keep the checkout on a
+ * nonempty WAL or failed read. The own project uses the normal accessor.
+ *
+ * @param projectRoot - Absolute path to the project whose store to read.
+ * @returns The immutable snapshot handle, or `null` when the store file does
+ *   not exist (definitive absence). A store that exists but cannot be opened
+ *   THROWS.
+ * @remarks Closing rejects the snapshot if the main file changed during the read;
+ *   callers must close before accepting any result and propagate close failures.
+ */
+export function openProjectTasksReadOnly(projectRoot: string): CleoDbSnapshotHandle | null {
+  let dbPath: string;
+  try {
+    dbPath = resolveDualScopeDbPath('project', projectRoot);
+  } catch {
+    // @sync-invariant none:local-only a cross-project read-only snapshot never writes a store
+    throw new Error(`Task store path could not be resolved for ${projectRoot}`);
+  }
+  if (!existsSync(dbPath)) return null;
+  const before = statSync(dbPath, { bigint: true });
+  const snapshot = openCleoDbImmutable(dbPath);
+  let closed = false;
+  return {
+    ...snapshot,
+    close() {
+      if (closed) return;
+      closed = true;
+      snapshot.close();
+      // A TRUNCATE checkpoint can empty the WAL again while rewriting the main file.
+      const after = statSync(dbPath, { bigint: true });
+      if (
+        before.dev !== after.dev ||
+        before.ino !== after.ino ||
+        before.size !== after.size ||
+        before.mtimeNs !== after.mtimeNs ||
+        before.ctimeNs !== after.ctimeNs
+      ) {
+        // @sync-invariant none:local-only changed foreign snapshots cannot authorize cleanup
+        throw new Error('Foreign task snapshot changed while reading');
+      }
+    },
+  };
 }
 
 export type { NodeSQLiteDatabase };

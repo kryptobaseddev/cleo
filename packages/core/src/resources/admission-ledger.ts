@@ -81,12 +81,15 @@ import {
 import { hostname, totalmem } from 'node:os';
 import { join, matchesGlob, relative, resolve } from 'node:path';
 import type {
+  ExternalPressureDetails,
   HeavyToolResourcePlan,
   MemoryConsumer,
   MemoryPressureReading,
   ResourceClass,
 } from '@cleocode/contracts';
+import { boundedExecOptions } from '@cleocode/paths';
 import lockfile from 'proper-lockfile';
+import { isDetachedCleoHook } from '../git/hooks-install.js';
 import { getLogger } from '../logger.js';
 import { getCleoHome } from '../paths.js';
 import {
@@ -106,6 +109,7 @@ import type { CanonicalTool } from '../tasks/tool-resolver.js';
 import type { ResourceSample } from './backend.js';
 import {
   commandChargeKey,
+  gitAlias,
   gitHookPath,
   hookFootprintKey,
   MEASURED_MIN_RUNS,
@@ -118,6 +122,8 @@ import {
 import { classifyPressure, pressureScore, ResourceMonitor } from './monitor.js';
 import {
   checkMemoryGate,
+  EXTERNAL_PRESSURE_AFTER_MS,
+  isCriticalMemory,
   MEMORY_GATE_RETRY_AFTER_MS,
   type MemoryGateReporter,
 } from './pressure-gate.js';
@@ -129,6 +135,7 @@ import {
 } from './run-admission.js';
 import {
   canonicalForClass,
+  type GitAliasLookup,
   gitHookFor,
   heavyScriptReason,
   lightCommandReason,
@@ -139,11 +146,14 @@ import {
 import { ownProcessStartedAt, type PidProbe, systemPidProbe } from './slot-holder.js';
 import { followToolGroups, isProbeableId } from './tool-groups.js';
 import {
+  type CwdLookup,
   memoryPressureCause,
+  processCwds,
   TOP_MEMORY_COUNT,
   TOP_MEMORY_FAILED_REUSE_MS,
   TOP_MEMORY_REUSE_MS,
   topMemoryConsumers,
+  withProjects,
 } from './top-memory.js';
 
 let _log: ReturnType<typeof getLogger> | null = null;
@@ -196,14 +206,6 @@ export const LEDGER_VERSION = 1;
  * old slot locks had the same 10-minute takeover as a backstop.
  */
 export const LEDGER_ORPHAN_MS = 600_000;
-
-/**
- * `CLEO_ADMISSION_PRESSURE=off`: admission ignores memory and CPU pressure
- * and admits on the byte budget alone (a CI runner whose PSI is noisy, and
- * the test suite, which must never depend on the host's load). An explicit
- * sampler passed to {@link admit} is still used.
- */
-export const ADMISSION_PRESSURE_ENV = 'CLEO_ADMISSION_PRESSURE';
 
 /** One GiB in bytes. */
 export const GIB = 1024 ** 3;
@@ -336,7 +338,9 @@ export function planFootprintBytes(
  * Whether a git client hook is installed for the repository at `cwd`
  * (T13452): `git rev-parse --git-path hooks/<name>` honours `core.hooksPath`,
  * and the file must exist and be executable. Any failure reads as installed,
- * which keeps the heavier charge.
+ * which keeps the heavier charge. CLEO's own detached NEXUS refresh hook
+ * ({@link isDetachedCleoHook}) reads as not installed: it does no heavy work
+ * in the git command, and the refresh is admitted separately (T14384).
  *
  * @param cwd - Where the command runs.
  * @param hook - Hook name (`pre-push`, `pre-commit`).
@@ -348,8 +352,9 @@ export function gitHookInstalled(
   globals: readonly string[] = [],
 ): boolean {
   try {
-    accessSync(gitHookPath(cwd, hook, globals), fsConstants.X_OK);
-    return true;
+    const file = gitHookPath(cwd, hook, globals);
+    accessSync(file, fsConstants.X_OK);
+    return !isDetachedCleoHook(hook, file);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     return code !== 'ENOENT' && code !== 'EACCES';
@@ -404,6 +409,8 @@ export interface ScriptPeak extends ScriptFootprint {
 
 /** What else `planRunFootprint` knows about the run (T14162). */
 export interface RunFootprintOptions {
+  /** The push's pre-push hook is wrapped in its own admission (T14555). */
+  readonly separatePushHook?: boolean;
   /**
    * The class was given explicitly (`cleo run --class build`): a script the
    * guess calls light is charged its class plan until a measurement lowers it.
@@ -420,6 +427,11 @@ export interface RunFootprintOptions {
    * @defaultValue reads the measured-charge store
    */
   readonly commandPeak?: (key: string) => number | null;
+  /**
+   * What a git alias expands to (T14405): a `!` shell alias keeps the class
+   * plan. @defaultValue asks git in the run's cwd
+   */
+  readonly gitAlias?: GitAliasLookup;
 }
 
 /**
@@ -505,7 +517,9 @@ export function planRunFootprint(
   },
   options: RunFootprintOptions = {},
 ): RunFootprintPlan {
-  let scope = cls === 'full-build' ? null : runFootprint(argv);
+  const aliasOf: GitAliasLookup =
+    options.gitAlias ?? ((name, globals) => gitAlias(cwd, name, globals));
+  let scope = cls === 'full-build' ? null : runFootprint(argv, aliasOf);
   const sized = cls === 'scoped-build' && scope?.size === 'class';
   // T14050: a node script that hosts a heavy tool (its path names one, or it
   // loads a compiler or test runner in-process) is never light. T14079: so
@@ -539,9 +553,8 @@ export function planRunFootprint(
     scope = { size: 'class', reason: `${run?.runner} ${script} hosts a heavy tool (${host})` };
   else if (guess !== null)
     scope = { size: 'class', reason: `--class given; not lowered by the guess that ${guess}` };
-  // T13452: a hooked git push/commit keeps the class plan, because whatever
-  // the hook runs (tests, a build) rides this admission.
-  const probe = scope?.size === 'light' ? gitHookFor(argv) : null;
+  // A hook keeps the class plan unless the push delegates it to its own admission.
+  const probe = scope?.size === 'light' && !options.separatePushHook ? gitHookFor(argv) : null;
   const hook = probe?.hooks.find((h) => hookInstalled(h, probe.globals));
   // T14162: every script run is measured, light ones included, so a peak above
   // its charge is recorded and raises the next run's charge.
@@ -705,6 +718,8 @@ export interface LedgerEntry {
   readonly footprintBytes: number;
   /** `waiting` in the queue, or `admitted` and holding its share. */
   readonly state: 'waiting' | 'admitted';
+  /** Why a pending run waits, attached by the diagnostic run-registry view. */
+  readonly waitingReason?: string;
   /** When it joined the queue (FIFO order). */
   readonly enqueuedAtMs: number;
   /** When it was admitted. */
@@ -752,7 +767,7 @@ export interface LedgerEntry {
    * `idle` when the idle rule admitted it (T14088, T14098): CLEO held nothing
    * while pressure outside CLEO kept the budget closed.
    */
-  readonly admittedBy?: 'idle';
+  readonly admittedBy?: 'idle' | 'latch';
   /**
    * The class plan, when a measured peak lowered `footprintBytes` below it
    * (T14281). Absent when the run is charged its plan.
@@ -858,6 +873,8 @@ interface CachedPressure {
   readonly backoff?: boolean;
   /** The sample's available or reclaimable memory, in bytes (T14098). */
   readonly memAvailableBytes?: number | null;
+  /** Memory was critical ({@link isCriticalMemory}, T14206). Absent in caches written before it. */
+  readonly critical?: boolean;
 }
 
 /** The ledger file, read. */
@@ -884,6 +901,7 @@ function isCachedPressure(v: unknown): v is CachedPressure {
       (typeof c.lightShare === 'string' && SHARES.has(c.lightShare))) &&
     typeof c.sampledAtMs === 'number' &&
     (c.backoff === undefined || typeof c.backoff === 'boolean') &&
+    (c.critical === undefined || typeof c.critical === 'boolean') &&
     (c.memAvailableBytes === undefined ||
       c.memAvailableBytes === null ||
       typeof c.memAvailableBytes === 'number') &&
@@ -1037,32 +1055,46 @@ async function lockLedger(file: string, signal?: AbortSignal): Promise<() => Pro
   });
   try {
     for (let attempt = 1; ; attempt++) {
+      // The lock call in flight. Exactly one path owns its unlock (T14508): the
+      // caller when it wins the race unaborted, the awaited unlock below when
+      // it wins and the signal fired since, or the abort handler registered
+      // synchronously in the catch when the abort wins. No microtask sits
+      // between the acquisition and the race, so no abort can fall between them.
+      let pending: Promise<() => Promise<void>> | null = null;
+      let won = false;
       try {
-        const pending = lockfile
-          .lock(file, {
-            lockfilePath: `${file}.lock`,
-            realpath: false,
-            stale: LEDGER_CRITICAL_STALE_MS,
-            retries: 0,
-            onCompromised: (err: Error) => {
-              log().warn({ err: err.message }, 'admission ledger lock compromised; continuing');
-            },
-          })
-          .then((unlock) => {
-            if (signal?.aborted) {
-              void unlock().catch(() => {});
-              signal.throwIfAborted();
-            }
-            return unlock;
-          });
+        pending = lockfile.lock(file, {
+          lockfilePath: `${file}.lock`,
+          realpath: false,
+          stale: LEDGER_CRITICAL_STALE_MS,
+          retries: 0,
+          onCompromised: (err: Error) => {
+            log().warn({ err: err.message }, 'admission ledger lock compromised; continuing');
+          },
+        });
         const unlock = await Promise.race([pending, aborted]);
+        won = true;
         if (signal?.aborted) {
-          void unlock().catch(() => {});
+          // Acquired, then aborted: unlock before rejecting, so the caller's
+          // own deadline race bounds the wait and no unlock outlives it.
+          await unlock().catch(() => {});
           signal.throwIfAborted();
         }
         return unlock;
       } catch (err) {
-        signal?.throwIfAborted();
+        if (signal?.aborted) {
+          // The abort won the race (or the lock failed after it): a lock that
+          // is still acquired is unlocked the moment it settles. Nobody awaits
+          // it — the caller left at its deadline — which is harmless: nothing
+          // is written, and an unlock failure is swallowed.
+          if (pending !== null && !won) {
+            void pending.then(
+              (unlock) => unlock().catch(() => {}),
+              () => {},
+            );
+          }
+          signal.throwIfAborted();
+        }
         const code = (err as NodeJS.ErrnoException | null)?.code;
         if (code !== 'ELOCKED' || attempt >= LOCK_ATTEMPTS) throw err;
         const backoff = Math.min(LOCK_BACKOFF_MS[1], LOCK_BACKOFF_MS[0] * 1.2 ** attempt);
@@ -1098,6 +1130,7 @@ async function withLedger<T>(
   signal?: AbortSignal,
   strictRead = false,
 ): Promise<T> {
+  signal?.throwIfAborted();
   mkdirSync(dir, { recursive: true });
   const file = ledgerFile(dir);
   const unlock = await lockLedger(file, signal);
@@ -1344,6 +1377,11 @@ export interface PassContext {
    * pressure could not pause it later.
    */
   readonly backoff?: boolean;
+  /**
+   * Memory is critical ({@link isCriticalMemory}, T14206): while the gate
+   * refuses, not even a small run starts through the latch.
+   */
+  readonly criticalMemory?: boolean;
 }
 
 /**
@@ -1411,6 +1449,53 @@ function admitOneWhenIdle(
   const started = opened.find((e) => e.id === fitting.id && e.state === 'admitted');
   return entries.map((e) =>
     e.id === started?.id ? { ...started, admittedBy: 'idle' as const } : e,
+  );
+}
+
+/**
+ * The progress guarantee while the memory gate refuses (T14206): one small
+ * run at a time passes the latch, in queue order, when its charge fits the
+ * reclaimable memory.
+ *
+ * - A light run (charged {@link LIGHT_FOOTPRINT_BYTES} or less, not lowered
+ *   from a heavier plan: a git push with no heavy hook, a global install,
+ *   biome on named paths) passes whatever else CLEO runs.
+ * - A run whose measured charge (T14281) is under {@link LIGHT_FOOTPRINT_BYTES}
+ *   passes only while CLEO holds nothing: the pressure is someone else's.
+ *
+ * Larger waiters keep waiting, and get the external-pressure verdict (T14282).
+ * The caller leaves this out while memory is critical.
+ *
+ * @param entries - the ledger.
+ * @param ctx - the pass context (capacity, clock, reclaimable memory).
+ */
+function admitSmallThroughLatch(entries: readonly LedgerEntry[], ctx: PassContext): LedgerEntry[] {
+  if (entries.some((e) => e.state === 'admitted' && e.admittedBy === 'latch')) return [...entries];
+  const idle = (ctx.foreign?.count ?? 0) === 0 && !entries.some((e) => e.state === 'admitted');
+  const light = (e: LedgerEntry): boolean =>
+    e.planBytes === undefined && e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
+  const measuredSmall = (e: LedgerEntry): boolean =>
+    e.planBytes !== undefined && e.footprintBytes < LIGHT_FOOTPRINT_BYTES;
+  const candidates = entries.filter(
+    (e) => e.state === 'waiting' && (light(e) || (idle && measuredSmall(e))),
+  );
+  const fitting = firstFittingWaiter(
+    candidates,
+    ctx.reclaimableBytes,
+    ctx.capacityBytes,
+    ctx.nowMs,
+  );
+  if (fitting === null) return [...entries];
+  return entries.map((e) =>
+    e.id === fitting.id
+      ? {
+          ...e,
+          state: 'admitted' as const,
+          admittedAtMs: ctx.nowMs,
+          heartbeatAtMs: ctx.nowMs,
+          admittedBy: 'latch' as const,
+        }
+      : e,
   );
 }
 
@@ -1511,10 +1596,10 @@ function latchCause(
 
 /** The memory gate's refusal in words, with its cause (T13914). */
 function gateCause(reading: MemoryPressureReading): string {
-  return (
-    `memory pressure ${reading.score} (refused above ${reading.refuseAbove}, resumes at ` +
-    `${reading.resumeAtOrBelow} or below): ${memoryPressureCause(reading)}`
-  );
+  const criterion =
+    reading.refusalReason ??
+    `memory pressure ${reading.score} (refused above ${reading.refuseAbove}, resumes at ${reading.resumeAtOrBelow} or below)`;
+  return `${criterion}: ${memoryPressureCause(reading)}`;
 }
 
 /**
@@ -1604,10 +1689,14 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
   const lightShare = ctx.lightShare ?? ctx.share;
   if (ctx.share === 'none' && lightShare === 'none') {
     // T14088: latched below the refuse line with nothing of CLEO's running: the
-    // pressure is someone else's, so the idle rule admits one run. Above the
-    // refuse line nothing starts.
-    if (ctx.latchedBelowRefuse !== true) return [...entries];
-    return admitOneWhenIdle(entries, ctx, entries);
+    // pressure is someone else's, so the idle rule admits one run.
+    if (ctx.latchedBelowRefuse === true) {
+      const idle = admitOneWhenIdle(entries, ctx, entries);
+      if (idle.some((e, i) => e !== entries[i])) return idle;
+    }
+    // T14206: a small run passes the latch, one at a time, unless memory is
+    // critical; above the refuse line that is all that starts.
+    return ctx.criticalMemory === true ? [...entries] : admitSmallThroughLatch(entries, ctx);
   }
   if (ctx.backoff === true) {
     // T14098: pressure cannot pause a never-paused run later, so at backoff it
@@ -2128,12 +2217,16 @@ function programOf(command: string): string | null {
 function processTable(): Map<number, { ppid: number; command: string }> | null {
   let out: string;
   try {
-    out = execFileSync('/bin/ps', ['-A', '-o', 'pid=,ppid=,command='], {
-      encoding: 'utf-8',
-      timeout: 2000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: { ...process.env, LC_ALL: 'C' },
-    });
+    out = execFileSync(
+      '/bin/ps',
+      ['-A', '-o', 'pid=,ppid=,command='],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: { ...process.env, LC_ALL: 'C' },
+      }),
+    );
   } catch {
     return null;
   }
@@ -2238,7 +2331,7 @@ export interface AdmitOptions {
    * One pressure sample; a throw counts as no signal. A sampler given here is
    * always called: it bypasses the verdict another process wrote to the
    * ledger in the last 2 s, which the default reuses.
-   * @defaultValue a ResourceMonitor sample, or none under `CLEO_ADMISSION_PRESSURE=off`
+   * @defaultValue a ResourceMonitor sample (in the test sandbox, `CLEO_RESOURCE_SAMPLE_FILE`'s fixture)
    */
   readonly sample?: () => Promise<ResourceSample>;
   /** The machine budget in bytes. @defaultValue {@link admissionCapacityBytes} */
@@ -2254,6 +2347,12 @@ export interface AdmitOptions {
    * (T13914). @defaultValue {@link topMemoryConsumers}
    */
   readonly topMemory?: () => readonly MemoryConsumer[] | null;
+  /**
+   * Working directories of the memory users named, to give each its project
+   * (T14206). @defaultValue {@link processCwds} for the default probe; none for
+   * an injected {@link topMemory}, whose pids are not real processes
+   */
+  readonly cwdOf?: CwdLookup;
   /** The ledger directory. @defaultValue {@link admissionDir} */
   readonly dir?: string;
   /** Process probes for re-entrancy (tests). */
@@ -2285,6 +2384,12 @@ export interface AdmitOptions {
    * {@link LEDGER_ORPHAN_MS} by a child nobody waits for. A throw is ignored.
    */
   readonly onPass?: () => void;
+  /**
+   * How long a waiter is held above the refuse line, with CLEO holding
+   * nothing, before it gets the external-pressure verdict (T14282).
+   * @defaultValue {@link EXTERNAL_PRESSURE_AFTER_MS}
+   */
+  readonly externalPressureAfterMs?: number;
 }
 
 /** An admission: the share is held until `release`. */
@@ -2302,14 +2407,18 @@ export interface AdmissionGrant {
   /** Bytes charged. */
   readonly footprintBytes: number;
   /** `idle` when the idle rule admitted it (T14088, T14098). */
-  readonly admittedBy?: 'idle';
+  readonly admittedBy?: 'idle' | 'latch';
   /**
    * Report the run's tree RSS (T14116, T14281): a climb past the measured
    * charge the run was admitted with restores its plan; a charge never falls
    * while held. Absent or a no-op on a pass-through grant.
    */
   observeRss?(rssBytes: number): void;
-  /** Give the share back. Idempotent. */
+  /**
+   * Drain queued updates and give the share back within the cleanup bound.
+   * On timeout the retry, or the reaper after process exit, owns retirement.
+   * Concurrent calls await the same cleanup. Idempotent.
+   */
   release(): Promise<void>;
   /**
    * Record the process the holder spawned, called right after the spawn
@@ -2331,6 +2440,12 @@ export interface AdmissionRefusal {
   readonly ahead: number;
   /** One line per admitted run. */
   readonly holders: readonly string[];
+  /**
+   * Set when a waiter gave up because the pressure is another program's: the
+   * memory gate refused above its refuse line while CLEO held nothing, for
+   * {@link AdmitOptions.externalPressureAfterMs} (T14282).
+   */
+  readonly externalPressure?: ExternalPressureDetails;
 }
 
 /** {@link admit}'s result. */
@@ -2427,9 +2542,6 @@ async function sampleShare(
   probeFor: readonly LedgerEntry[] | null = null,
 ): Promise<ShareVerdict> {
   if (!opts.sample) {
-    if (process.env[ADMISSION_PRESSURE_ENV] === 'off') {
-      return { share: 'full', lightShare: 'full', reading: null, sampled: null };
-    }
     if (cached !== null && isFresh(cached, nowMs)) {
       return {
         share: cached.share,
@@ -2465,6 +2577,7 @@ async function sampleShare(
       sampledAtMs: nowMs,
       backoff,
       memAvailableBytes: sample.memAvailableBytes,
+      critical: isCriticalMemory(sample),
     },
   };
 }
@@ -2497,7 +2610,10 @@ function withTopConsumers(
   }
   // Ask for more than are named: CLEO's own runs are left out (T13965).
   const probed = (opts.topMemory ?? (() => topMemoryConsumers(TOP_MEMORY_COUNT * 3)))();
-  const processes = probed === null ? null : outsideCleo(probed, cleoEntries, opts);
+  const outside = probed === null ? null : outsideCleo(probed, cleoEntries, opts);
+  const cwdOf = opts.cwdOf ?? (opts.topMemory === undefined ? processCwds : undefined);
+  const processes =
+    outside === null || cwdOf === undefined ? outside : withProjects(outside, cwdOf);
   return {
     ...reading,
     topConsumers:
@@ -2593,6 +2709,7 @@ function reapAndSchedule(
       latchedBelowRefuse,
       reclaimableBytes: reading?.memAvailableBytes ?? cached?.memAvailableBytes ?? null,
       backoff: cached?.backoff === true,
+      criticalMemory: cached?.critical === true,
     }),
     foreign,
     pressure: sampled ?? doc.pressure,
@@ -2791,14 +2908,18 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
   };
 
   const leave = async (): Promise<LedgerEntry | null> =>
-    withLedger(dir, (doc) => {
-      const mine = doc.entries.find((e) => e.id === entry.id) ?? null;
-      if (mine?.state === 'admitted') return { doc: null, result: mine };
-      return {
-        doc: { ...doc, entries: doc.entries.filter((e) => e.id !== entry.id) },
-        result: null,
-      };
-    });
+    withLedger(
+      dir,
+      (doc) => {
+        const mine = doc.entries.find((e) => e.id === entry.id) ?? null;
+        if (mine?.state === 'admitted') return { doc: null, result: mine };
+        return {
+          doc: { ...doc, entries: doc.entries.filter((e) => e.id !== entry.id) },
+          result: null,
+        };
+      },
+      stop.signal,
+    );
 
   const refusal = (doc: LedgerDoc, reading: MemoryPressureReading | null): AdmissionRefusal => {
     const nowMs = now();
@@ -2844,14 +2965,48 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
       return { admitted: false, refusal: refusal(first.doc, first.reading) };
     }
 
-    // T14098: say at once which rule holds a never-paused run at backoff.
-    const hold = first.reading === null ? neverPauseHold(first.doc, first.mine ?? entry) : null;
-    if (hold !== null) opts.notice?.(`waiting: ${hold}`);
+    let reportedState: string | null = null;
+    const reportWait = (): void => {
+      const reason = first.reading === null ? refusal(first.doc, first.reading).reason : null;
+      const state =
+        first.reading !== null
+          ? 'pressure'
+          : neverPauseHold(first.doc, first.mine ?? entry) !== null
+            ? 'backoff'
+            : entry.exclusive === true &&
+                first.doc.entries.some(
+                  (e) => e.id !== entry.id && e.state === 'admitted' && e.exclusive === true,
+                )
+              ? 'exclusive'
+              : 'budget';
+      if (reason !== null && state !== reportedState) opts.notice?.(`waiting: ${reason}`);
+      reportedState = state;
+    };
+    reportWait();
     let lastPassAt = now();
     let lastReportAt = t0;
     let lastKeepAliveAt = Number.NEGATIVE_INFINITY;
     let reading = first.reading;
+    let seenDoc = first.doc;
+    // T14282: since when the gate has refused above its refuse line while CLEO
+    // held nothing. The pressure is then another program's: say so and stop.
+    let externalSince: number | null = null;
+    const externalAfterMs = opts.externalPressureAfterMs ?? EXTERNAL_PRESSURE_AFTER_MS;
     for (;;) {
+      externalSince = externallyHeld(reading, seenDoc) ? (externalSince ?? now()) : null;
+      if (reading !== null && externalSince !== null && now() - externalSince >= externalAfterMs) {
+        const raced = await leave();
+        checkQueue();
+        if (raced !== null)
+          return { admitted: true, grant: holdGrant(raced, dir, now() - t0, opts) };
+        return {
+          admitted: false,
+          refusal: {
+            ...refusal(seenDoc, reading),
+            externalPressure: externalPressureDetails(reading, now() - t0),
+          },
+        };
+      }
       if (opts.keepAlive && now() - lastKeepAliveAt >= (opts.keepAliveMs ?? 300_000)) {
         lastKeepAliveAt = now();
         await opts.keepAlive().catch(() => undefined);
@@ -2873,6 +3028,7 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
       await sleep(Math.min(opts.pollMs ?? READ_POLL_MS, remaining));
       checkQueue();
       const seen = readLedgerDoc(dir);
+      seenDoc = seen;
       const mine = seen.entries.find((e) => e.id === entry.id);
       if (mine?.state === 'admitted') {
         opts.memoryPressure?.admitted(now() - t0, null);
@@ -2900,11 +3056,13 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
         first = await pass();
         checkQueue();
         reading = first.reading;
+        seenDoc = first.doc;
         if (first.mine?.state === 'admitted') {
           opts.memoryPressure?.admitted(now() - t0, null);
           checkQueue();
           return { admitted: true, grant: holdGrant(first.mine, dir, now() - t0, opts) };
         }
+        reportWait();
       }
     }
   };
@@ -2924,7 +3082,13 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
     opts.signal?.removeEventListener('abort', onAbort);
     if (stop.signal.aborted) {
       // A bounded deferral does not prove removal while the ledger is unavailable.
-      void releaseLedgerEntry(entry, dir, { ...opts, signal: stop.signal });
+      // Awaited (T14495): the removal writes the ledger, so no writer may outlive
+      // this call — a caller that removes the ledger dir after the refusal (a
+      // test tearing down its tmpdir) raced an un-awaited write and saw
+      // ENOTEMPTY. The first attempt is bounded (RELEASE_AWAITED_MS): a busy or
+      // stalled lock hands the entry to the background retry instead of holding
+      // an already-aborted admit for the lock's ~15 s retry budget.
+      await releaseLedgerEntry(entry, dir, { ...opts, signal: stop.signal });
     }
   }
 }
@@ -2946,6 +3110,42 @@ function passDue(
   if (sinceLastPassMs < PASS_EVERY_MS) return false;
   // An injected sampler never reads the cache, so it never waits on it either.
   return opts.sample !== undefined || pressure === null || !isFresh(pressure, nowMs);
+}
+
+/**
+ * Whether the memory gate holds the queue for a program outside CLEO
+ * (T14282): it refuses above its refuse line (not merely latched below it),
+ * and CLEO holds nothing — no admitted run, no entry of another CLEO version.
+ */
+function externallyHeld(reading: MemoryPressureReading | null, doc: LedgerDoc): boolean {
+  if (reading === null || isLatchedBelowRefuse(reading)) return false;
+  return doc.foreign.length === 0 && !doc.entries.some((e) => e.state === 'admitted');
+}
+
+/**
+ * The external-pressure verdict's details (T14282): the largest memory users
+ * outside CLEO (CLEO's own runs are already left out of the reading's list).
+ *
+ * @param reading - the gate's refusing reading.
+ * @param waitedMs - how long the run waited.
+ */
+export function externalPressureDetails(
+  reading: MemoryPressureReading,
+  waitedMs: number,
+): ExternalPressureDetails {
+  const top = reading.topConsumers?.processes;
+  return {
+    topProcesses: (Array.isArray(top) ? top : []).map((p) => ({
+      pid: p.pid,
+      command: p.command,
+      rssBytes: p.footprintBytes,
+      // Read back from the shared ledger file: only a string is a project.
+      ...(typeof p.project === 'string' && p.project !== '' ? { project: p.project } : {}),
+    })),
+    expectedAdmitAt: null,
+    waitedMs,
+    memoryPressure: reading,
+  };
 }
 
 /** What the admitted runs and foreign entries take from the budget. */
@@ -3030,6 +3230,58 @@ function holderReport(
 const RELEASE_RETRY_MS: readonly [number, number] = [1_000, LEDGER_HEARTBEAT_MS];
 
 /**
+ * How long admission cleanup may wait on
+ * **asynchronous** work (T14495): the lock acquisition (which retries for about
+ * 15 s, {@link LOCK_ATTEMPTS}), the awaited {@link lockLedger} unlock, and the
+ * pending grant updates and scheduling of the attempt itself.
+ *
+ * An abort that was already enqueued must not wait out a contended lock or a
+ * stalled unlock — proper-lockfile removes the lock directory asynchronously,
+ * so an awaited unlock can hang past the deadline. Past this bound the caller
+ * stops waiting and the attempt plus the background retry carry on until the
+ * entry is retired.
+ *
+ * The bound is cooperative, not absolute: the ledger is a plain file read and
+ * written synchronously ({@link readLedgerDoc}, {@link writeLedgerDoc}), and a
+ * synchronous read or write blocks the event loop, so the deadline timer
+ * cannot fire until it returns. A blocked or very slow filesystem therefore
+ * extends the caller's wait past this bound; only asynchronous waits are
+ * preemptible.
+ */
+const RELEASE_AWAITED_MS = 250;
+
+/**
+ * Await admission cleanup within one cooperative 250 ms deadline (T14498).
+ * Work must check the supplied signal before writing after an asynchronous wait.
+ * A timeout leaves retirement to the retry and, after process exit, the reaper;
+ * synchronous filesystem operations cannot be preempted by this deadline.
+ *
+ * @param work - Cleanup that observes cancellation before starting another write.
+ * @returns Whether cleanup finished before the deadline.
+ */
+export async function awaitAdmissionCleanup(
+  work: (signal: AbortSignal) => Promise<void>,
+): Promise<boolean> {
+  const attempt = new AbortController();
+  let deadline: NodeJS.Timeout | undefined;
+  const deadlineHit = new Promise<false>((resolve) => {
+    deadline = setTimeout(() => {
+      attempt.abort(new Error('admission cleanup deadline'));
+      resolve(false);
+    }, RELEASE_AWAITED_MS);
+    deadline.unref();
+  });
+  const running = Promise.resolve()
+    .then(() => work(attempt.signal))
+    .then(() => true);
+  try {
+    return await Promise.race([running, deadlineHit]);
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+/**
  * Change an admitted entry's charge and schedule in the same pass (T14116):
  * budget a lowered charge frees admits waiters at once. Best effort: a failed
  * write keeps the old charge, and the next measurement tries again.
@@ -3041,28 +3293,34 @@ async function rechargeLedgerEntry(
   dir: string,
   opts: AdmitOptions,
   patch: (e: LedgerEntry) => LedgerEntry,
+  signal: AbortSignal,
 ): Promise<boolean> {
   const now = opts.now ?? Date.now;
   try {
+    signal.throwIfAborted();
     const before = readLedgerDoc(dir);
     if (!before.entries.some((e) => e.id === entry.id && e.state === 'admitted')) return false;
     const nowMs = now();
     const { share, lightShare, sampled } = await sampleShare(opts, before.pressure, nowMs);
     const capacityBytes = opts.capacityBytes ?? admissionCapacityBytes();
-    return await withLedger(dir, (doc) => {
-      if (!doc.entries.some((e) => e.id === entry.id && e.state === 'admitted')) {
-        return { doc: null, result: false };
-      }
-      return {
-        doc: reapAndSchedule(
-          { ...doc, entries: doc.entries.map((e) => (e.id === entry.id ? patch(e) : e)) },
-          NO_DEAD,
-          { capacityBytes, share, lightShare, nowMs },
-          sampled,
-        ),
-        result: true,
-      };
-    });
+    return await withLedger(
+      dir,
+      (doc) => {
+        if (!doc.entries.some((e) => e.id === entry.id && e.state === 'admitted')) {
+          return { doc: null, result: false };
+        }
+        return {
+          doc: reapAndSchedule(
+            { ...doc, entries: doc.entries.map((e) => (e.id === entry.id ? patch(e) : e)) },
+            NO_DEAD,
+            { capacityBytes, share, lightShare, nowMs },
+            sampled,
+          ),
+          result: true,
+        };
+      },
+      signal,
+    );
   } catch (err) {
     log().warn(
       { err: err instanceof Error ? err.message : String(err), id: entry.id },
@@ -3072,15 +3330,32 @@ async function rechargeLedgerEntry(
   }
 }
 
-/** Retire an admission, retrying unavailable storage without keeping the runner alive. */
+/**
+ * Retire an admission, retrying unavailable storage without keeping the runner
+ * alive. Pending updates and removal share one {@link RELEASE_AWAITED_MS}
+ * deadline; a contended lock or unlock hands the entry to the retry and the
+ * reaper after process exit. Retirement never samples pressure, on the
+ * awaited attempt or on any retry (T14508): sampling can stall in the monitor
+ * under exactly the memory pressure that makes a freed slot matter. The slot
+ * is always freed at once; the queue is scheduled only on a verdict still
+ * within {@link PRESSURE_REUSE_MS}. A stale verdict never admits anyone
+ * (it could say "ok" during critical pressure): the waiters' next pass
+ * samples afresh and schedules.
+ */
 async function releaseLedgerEntry(
   entry: LedgerEntry,
   dir: string,
   opts: AdmitOptions,
+  settleWrites?: (signal: AbortSignal) => Promise<void>,
 ): Promise<void> {
   const now = opts.now ?? Date.now;
-  /** Remove the entry and schedule the queue. Only a successful read can establish absence. */
-  const removeOnce = async (): Promise<boolean> => {
+  /**
+   * Remove the entry and, on a fresh verdict, schedule the queue. Only a
+   * successful read can establish absence. `signal` bounds the attempt's
+   * asynchronous waits (the bounded attempt passes its deadline; the retry
+   * passes none and keeps retrying the lock).
+   */
+  const removeAttempt = async (signal?: AbortSignal): Promise<boolean> => {
     try {
       const before = readLedgerDoc(dir, true);
       if (
@@ -3088,41 +3363,36 @@ async function releaseLedgerEntry(
         !before.foreign.some((e) => e.id === entry.id)
       )
         return true;
-      if (opts.signal?.aborted) {
-        await withLedger(
-          dir,
-          (doc) => ({
-            doc: {
-              ...doc,
-              entries: doc.entries.filter((e) => e.id !== entry.id),
-              foreign: doc.foreign.filter((e) => e.id !== entry.id),
-            },
-            result: undefined,
-          }),
-          undefined,
-          true,
-        );
-        return true;
-      }
-      const nowMs = now();
-      const { share, lightShare, sampled } = await sampleShare(opts, before.pressure, nowMs);
       const capacityBytes = opts.capacityBytes ?? admissionCapacityBytes();
       await withLedger(
         dir,
-        (doc) => ({
-          doc: reapAndSchedule(
-            {
-              ...doc,
-              entries: doc.entries.filter((e) => e.id !== entry.id),
-              foreign: doc.foreign.filter((e) => e.id !== entry.id),
-            },
-            NO_DEAD,
-            { capacityBytes, share, lightShare, nowMs },
-            sampled,
-          ),
-          result: undefined,
-        }),
-        undefined,
+        (doc) => {
+          const removed: LedgerDoc = {
+            ...doc,
+            entries: doc.entries.filter((e) => e.id !== entry.id),
+            foreign: doc.foreign.filter((e) => e.id !== entry.id),
+          };
+          const nowMs = now();
+          const verdict = doc.pressure;
+          return {
+            doc:
+              verdict !== null && isFresh(verdict, nowMs)
+                ? reapAndSchedule(
+                    removed,
+                    NO_DEAD,
+                    {
+                      capacityBytes,
+                      share: verdict.share,
+                      lightShare: verdict.lightShare ?? verdict.share,
+                      nowMs,
+                    },
+                    null,
+                  )
+                : removed,
+            result: undefined,
+          };
+        },
+        signal,
         true,
       );
       return true;
@@ -3134,17 +3404,44 @@ async function releaseLedgerEntry(
       return false;
     }
   };
+  /**
+   * One removal attempt. Pending updates, lock acquisition and unlock are
+   * raced against a single {@link RELEASE_AWAITED_MS} deadline: a stalled lock
+   * or unlock (proper-lockfile's removal is asynchronous) must not hold an
+   * aborted admit past it. The race is installed before the attempt starts so
+   * no asynchronous step runs unwatched; the attempt's synchronous read and
+   * write are not preemptible and can outlast the deadline. A timed-out
+   * attempt cannot start another write after cancellation; an unlock already
+   * running still completes. `false` hands the entry to the retry, so no queue
+   * slot leaks. The retry itself is not bounded.
+   */
+  const removeOnce = async (boundedAttempt: boolean): Promise<boolean> => {
+    if (!boundedAttempt) return removeAttempt();
+    let removed = false;
+    const finished = await awaitAdmissionCleanup(async (signal) => {
+      await settleWrites?.(signal);
+      signal.throwIfAborted();
+      removed = await removeAttempt(signal);
+    });
+    if (!finished) {
+      log().warn(
+        { id: entry.id },
+        'admission release did not finish within its bound; the retry or reaper owns retirement',
+      );
+    }
+    return finished && removed;
+  };
   /** Keep trying in the background (never keeping the process alive) until removed. */
   const retry = (delayMs: number): void => {
     const t = setTimeout(() => {
-      void removeOnce().then((done) => {
+      void removeOnce(false).then((done) => {
         if (!done) retry(Math.min(delayMs * 2, RELEASE_RETRY_MS[1]));
       });
     }, delayMs);
     t.unref();
   };
 
-  if (!(await removeOnce())) retry(RELEASE_RETRY_MS[0]);
+  if (!(await removeOnce(true))) retry(RELEASE_RETRY_MS[0]);
 }
 
 /** Hold an admitted entry: heartbeat, follow tool groups, release. */
@@ -3154,16 +3451,32 @@ function holdGrant(
   waitedMs: number,
   opts: AdmitOptions,
 ): AdmissionGrant {
-  const update = (patch: (e: LedgerEntry) => LedgerEntry): Promise<void> =>
-    withLedger(dir, (doc) => {
-      if (!doc.entries.some((e) => e.id === entry.id)) return { doc: null, result: undefined };
-      return {
-        doc: { ...doc, entries: doc.entries.map((e) => (e.id === entry.id ? patch(e) : e)) },
-        result: undefined,
-      };
-    }).catch(() => {
-      // Best effort: a missed heartbeat only means the next probe asks ps.
-    });
+  let released = false;
+  let releasing: Promise<void> | undefined;
+  let writes: Promise<void> = Promise.resolve();
+  const updates = new Set<Promise<void>>();
+  const stopWrites = new AbortController();
+  const update = (patch: (e: LedgerEntry) => LedgerEntry): void => {
+    if (released) return;
+    const pending = withLedger(
+      dir,
+      (doc) => {
+        if (!doc.entries.some((e) => e.id === entry.id)) return { doc: null, result: undefined };
+        return {
+          doc: { ...doc, entries: doc.entries.map((e) => (e.id === entry.id ? patch(e) : e)) },
+          result: undefined,
+        };
+      },
+      stopWrites.signal,
+    )
+      .catch(() => {
+        // Best effort: a missed heartbeat only means the next probe asks ps.
+      })
+      .finally(() => {
+        updates.delete(pending);
+      });
+    updates.add(pending);
+  };
   const now = opts.now ?? Date.now;
   // T14116: what the run's tree measured, and the charge it holds now.
   let peakBytes = 0;
@@ -3175,20 +3488,16 @@ function holdGrant(
   // while held).
   let chargedBytes = entry.footprintBytes;
   let writtenBytes = entry.footprintBytes;
-  let writes: Promise<void> = Promise.resolve();
   const measured = (e: LedgerEntry): LedgerEntry =>
     samples > 0 ? { ...e, measuredPeakBytes: peakBytes } : e;
   const timer = setInterval(() => {
-    void update((e) => measured({ ...e, heartbeatAtMs: now() }));
+    update((e) => measured({ ...e, heartbeatAtMs: now() }));
   }, LEDGER_HEARTBEAT_MS);
   timer.unref();
   const following = followToolGroups((groups) => {
-    void update((e) => ({ ...e, toolGroups: [...groups] }));
+    update((e) => ({ ...e, toolGroups: [...groups] }));
   });
-  if (following.groups.length > 0)
-    void update((e) => ({ ...e, toolGroups: [...following.groups] }));
-
-  let released = false;
+  if (following.groups.length > 0) update((e) => ({ ...e, toolGroups: [...following.groups] }));
   return {
     id: entry.id,
     token: admissionToken(entry),
@@ -3210,20 +3519,30 @@ function holdGrant(
       const patch = (e: LedgerEntry): LedgerEntry => ({ ...measured(e), chargedBytes: next });
       chargedBytes = next;
       writes = writes.then(async () => {
-        if (await rechargeLedgerEntry(entry, dir, opts, patch)) writtenBytes = next;
+        if (await rechargeLedgerEntry(entry, dir, opts, patch, stopWrites.signal))
+          writtenBytes = next;
         // A failed write keeps the ledger's charge; the next measurement decides again.
         else if (chargedBytes === next) chargedBytes = writtenBytes;
       });
     },
     recordChild: (child) => {
-      void update((e) => ({ ...e, child }));
+      update((e) => ({ ...e, child }));
     },
-    release: async () => {
-      if (released) return;
+    release: () => {
+      if (releasing) return releasing;
       released = true;
       clearInterval(timer);
       following.stop();
-      await releaseLedgerEntry(entry, dir, opts);
+      releasing = releaseLedgerEntry(entry, dir, opts, async (signal) => {
+        const stop = (): void => stopWrites.abort(signal.reason);
+        signal.addEventListener('abort', stop, { once: true });
+        try {
+          await Promise.all([...updates, writes]);
+        } finally {
+          signal.removeEventListener('abort', stop);
+        }
+      });
+      return releasing;
     },
   };
 }

@@ -91,6 +91,50 @@ cleo --help   # command reference
 cleo login    # connect your Anthropic account
 ```
 
+## Background maintenance (the steward)
+
+`cleo init` and `cleo upgrade` install one scheduler unit per machine that runs
+`cleo maintain` every six hours: one bounded, locked BRAIN maintenance pass
+across every registered project. The unit pins the absolute path of the node
+binary and of the CLEO CLI that ran the init or upgrade, so a node switch
+(nvm, fnm) or a moved global install cannot break it through `PATH`: re-run
+`cleo upgrade` (or `cleo maintain --install-unit`) after switching node and the
+unit is re-pinned. Both commands report the outcome in `stewardUnit`.
+
+| Platform | Unit |
+|----------|------|
+| macOS | LaunchAgent `~/Library/LaunchAgents/io.cleocode.maintain.plist` (`gui/<uid>`) |
+| Linux / WSL | systemd user units `~/.config/systemd/user/cleo-maintain.service` and `cleo-maintain.timer` |
+| Windows | none installed; create the task by hand (below) |
+
+The unit is installed or re-pinned only by a global install (the CLI package
+under `npm root -g`, `pnpm root -g`, the running node's own
+`<prefix>/lib/node_modules` as with Homebrew, nvm, mise or fnm, or Volta's
+package dir; never inside the CLEO worktrees dir or a CLEO source checkout)
+running with your real `HOME`. A source checkout, a worktree build or a sandbox
+`HOME` reports `skipped` and leaves the machine's unit alone; so do a CI job
+(`CI=true`) and `CLEO_STEWARD_UNIT_DISABLE=1`. Every refusal is recorded with
+its reason: when a real install was refused (sandbox `HOME`, an off switch) and
+no unit is installed, `cleo briefing` shows `W_STEWARD_UNIT not-installed`; a dev
+checkout's refusal stays quiet. A machine where the unit cannot be installed
+(no systemd user manager, a failed `launchctl bootstrap`, Windows) is recorded,
+and `cleo briefing` shows a `W_STEWARD_UNIT` line with the fix; `W_STEWARD_UNIT stale-path` means the pinned node or CLI no longer exists
+(a pruned node version, a replaced install): run `cleo upgrade` again.
+`maintain.log` is rotated to `maintain.log.1` past 5 MB.
+
+**Uninstall:** `cleo maintain --uninstall-unit` unloads and removes the unit and
+records the opt-out, so later `cleo init` and `cleo upgrade` runs leave it off.
+`cleo maintain --install-unit` installs it again.
+
+**Windows (Task Scheduler):** in PowerShell, with the paths `cleo upgrade`
+reports in `stewardUnit.nodePath` and `stewardUnit.cliPath`:
+
+```powershell
+schtasks /Create /TN "CLEO\maintain" /SC HOURLY /MO 6 /TR "\"<nodePath>\" \"<cliPath>\" maintain" /F
+# after upgrading node or cleo, run the same command again to re-pin the paths
+schtasks /Delete /TN "CLEO\maintain" /F   # uninstall
+```
+
 ## Troubleshooting
 
 ### `cleo: command not found` after install

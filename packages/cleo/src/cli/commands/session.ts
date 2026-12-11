@@ -182,8 +182,41 @@ const endCommand = defineCommand({
       description:
         'Optional path to write a derived markdown VIEW of the handoff (one-way; never read back by CLEO). Source of truth remains tasks.db + brain.db. Use `cleo briefing` to resume context. (T1593)',
     },
+    stale: {
+      type: 'string',
+      description:
+        'Bulk-end every active session idle longer than this age (7d, 12h, 30m) instead of your own; records are kept, never deleted. Keeps (with its reason) your session (caller), one holding a live claim (live-claim), one a live worker or agent lease runs (live-agent), one with an unreleased Orca dispatch (orca-custody), one whose bound harness or shell process still runs (live-harness), and one whose terminal binding records no process to check, such as a Claude Code or Codex session id (liveness-unknown). Dry run unless --apply (T14708)',
+    },
+    'dry-run': {
+      type: 'boolean',
+      description:
+        'With --stale: list the sessions that would be ended and write nothing (default)',
+    },
+    apply: {
+      type: 'boolean',
+      description: 'With --stale: end the listed sessions, with one backup for the whole batch',
+    },
   },
   async run({ args }) {
+    if (args.stale !== undefined || args.apply || args['dry-run']) {
+      if (args.stale === undefined || (args.apply && args['dry-run'])) {
+        cliError(
+          'session end: --dry-run and --apply need --stale <age>, and only one of them.',
+          ExitCode.INVALID_INPUT,
+          { name: 'E_INVALID_INPUT', fix: 'cleo session end --stale 7d --dry-run' },
+          { operation: 'session.end' },
+        );
+        process.exit(ExitCode.INVALID_INPUT);
+      }
+      await dispatchFromCli(
+        'mutate',
+        'session',
+        'end',
+        { stale: args.stale, ...(args.apply ? { apply: true } : {}) },
+        { command: 'session', operation: 'session.end' },
+      );
+      return;
+    }
     const emitMarkdownPath = args['emit-markdown'] as string | undefined;
 
     if (emitMarkdownPath) {
@@ -438,7 +471,17 @@ const gcCommand = defineCommand({
   args: {
     'max-age': {
       type: 'string',
-      description: 'Max age in days for active sessions',
+      description:
+        'Max idle age in days for active sessions (a session active in the last hour is always kept)',
+    },
+    'dry-run': {
+      type: 'boolean',
+      description: 'List the sessions gc would orphan and remove, and write nothing',
+    },
+    workers: {
+      type: 'boolean',
+      description:
+        'Only spawned worker sessions whose worker pid and agent lease are gone; never a lead or human session, removes nothing',
     },
   },
   async run({ args }) {
@@ -448,6 +491,8 @@ const gcCommand = defineCommand({
       'gc',
       {
         maxAgeDays: args['max-age'] ? Number.parseInt(args['max-age'], 10) : undefined,
+        ...(args['dry-run'] ? { dryRun: true } : {}),
+        ...(args.workers ? { workers: true } : {}),
       },
       { command: 'session', operation: 'session.gc' },
     );

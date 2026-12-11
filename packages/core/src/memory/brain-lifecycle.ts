@@ -17,11 +17,13 @@
  * @epic T5149
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { getLogger } from '../logger.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { typedAll } from '../store/typed-query.js';
+import type { PruneSweepReceipt, PruneSweepResult } from './brain-maintenance.js';
 import type { BrainConsolidationObservationRow } from './brain-row-types.js';
+import type { PruneStaleHistoryResult } from './brain-stdp.js';
 import { EDGE_TYPES } from './edge-types.js';
 import { autoRowExclusionClause } from './eligibility.js';
 
@@ -94,7 +96,10 @@ export async function applyTemporalDecay(
 export interface ConsolidationResult {
   grouped: number;
   merged: number;
+  /** Originals superseded by a summary (T13061: content unchanged). */
   archived: number;
+  /** Rollback receipt of the run, when it superseded anything (T13061). */
+  receiptPath?: string;
 }
 
 /** Stop words excluded from keyword extraction. */
@@ -231,8 +236,10 @@ function keywordOverlap(a: Set<string>, b: Set<string>): number {
  *
  * Groups observations older than `olderThanDays` by FTS5 keyword overlap.
  * For groups with at least `minClusterSize` entries, creates one summary
- * observation and marks originals as archived (updated_at set, narrative
- * prefixed with [ARCHIVED]).
+ * observation and supersedes the originals by it (T13061): their content is
+ * unchanged, they gain `superseded_by` and `invalid_at`, their citations move
+ * to the summary, and a receipt makes the run reversible
+ * (`cleo memory supersede-rollback`).
  *
  * @param projectRoot - Project root directory for brain.db resolution
  * @param options - Consolidation configuration
@@ -263,7 +270,9 @@ export async function consolidateMemories(
     SELECT id, type, title, narrative, project, created_at
     FROM brain_observations
     WHERE created_at < ?
-      AND narrative NOT LIKE '[ARCHIVED]%'
+      AND superseded_by IS NULL
+      AND invalid_at IS NULL
+      AND COALESCE(narrative, '') NOT LIKE '[ARCHIVED]%'
     ORDER BY created_at DESC
   `);
   const oldObservations = typedAll<BrainConsolidationObservationRow>(stmt, cutoffDate);
@@ -305,53 +314,62 @@ export async function consolidateMemories(
     }
   }
 
-  let grouped = 0;
-  let merged = 0;
-  let archived = 0;
   const accessor = await getBrainAccessor(projectRoot);
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-  for (const cluster of clusters) {
-    grouped += cluster.length;
-
-    // Create summary observation from cluster
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 23);
+  const summaries = clusters.map((cluster) => {
+    // Summary of concatenated titles (unchanged); the originals keep their content.
     const titles = cluster.map((c) => c.title).join('; ');
-    const summaryTitle = `Consolidated: ${cluster[0]!.type} observations (${cluster.length} entries)`;
-    const summaryNarrative = `Merged from ${cluster.length} observations: ${titles.slice(0, 500)}`;
-    const contentHash = createHash('sha256')
-      .update(summaryTitle + summaryNarrative)
-      .digest('hex')
-      .slice(0, 16);
-    const id = `O-${Date.now().toString(36)}`;
+    const title = `Consolidated: ${cluster[0]!.type} observations (${cluster.length} entries)`;
+    const narrative = `Merged from ${cluster.length} observations: ${titles.slice(0, 500)}`;
+    return {
+      id: `O-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
+      cluster,
+      title,
+      narrative,
+      contentHash: createHash('sha256')
+        .update(title + narrative)
+        .digest('hex')
+        .slice(0, 16),
+    };
+  });
+  if (summaries.length === 0) return { grouped: 0, merged: 0, archived: 0 };
 
-    await accessor.addObservation({
-      id,
-      type: cluster[0]!
-        .type as typeof import('../store/schema/memory-schema.js').BRAIN_OBSERVATION_TYPES[number],
-      title: summaryTitle,
-      narrative: summaryNarrative,
-      contentHash,
-      project: cluster[0]!.project ?? null,
-      sourceType: 'agent',
-      createdAt: now,
-    });
-    merged++;
+  // T13061: originals are superseded by their summary (content unchanged,
+  // citations moved once) under a rollback receipt, never prefixed [ARCHIVED].
+  // Imported lazily: doctor loads this module, and its startup graph is budgeted (gate 39).
+  const { defaultSupersedeReceiptPath, supersedeWithReceipt } = await import(
+    './observation-supersede.js'
+  );
+  const receiptPath = defaultSupersedeReceiptPath(projectRoot, 'consolidate', now);
+  const receipt = await supersedeWithReceipt(nativeDb, {
+    kind: 'consolidate',
+    supersededAt: now,
+    links: summaries.flatMap((s) => s.cluster.map((obs) => ({ id: obs.id, survivorId: s.id }))),
+    created: summaries.map((s) => s.id),
+    receiptPath,
+    create: async () => {
+      for (const s of summaries) {
+        await accessor.addObservation({
+          id: s.id,
+          type: s.cluster[0]!
+            .type as typeof import('../store/schema/memory-schema.js').BRAIN_OBSERVATION_TYPES[number],
+          title: s.title,
+          narrative: s.narrative,
+          contentHash: s.contentHash,
+          project: s.cluster[0]!.project ?? null,
+          sourceType: 'agent',
+          createdAt: now,
+        });
+      }
+    },
+  });
 
-    // Archive originals by prefixing narrative
-    for (const obs of cluster) {
-      nativeDb
-        .prepare(`
-        UPDATE brain_observations
-        SET narrative = '[ARCHIVED] ' || COALESCE(narrative, ''),
-            updated_at = ?
-        WHERE id = ?
-      `)
-        .run(now, obs.id);
-      archived++;
-    }
-  }
-
-  return { grouped, merged, archived };
+  return {
+    grouped: summaries.reduce((n, s) => n + s.cluster.length, 0),
+    merged: summaries.length,
+    archived: receipt.applied?.length ?? 0,
+    receiptPath,
+  };
 }
 
 // ============================================================================
@@ -808,6 +826,21 @@ export interface AutoExtractMetrics {
   };
 }
 
+/** Options of {@link runConsolidation} (T14749). */
+export interface RunConsolidationOptions {
+  /**
+   * Run the steps that act on the global NEXUS store (Step 6c plasticity
+   * decay). Default true; a caller consolidating many stores in one pass sets
+   * false and runs them once itself.
+   */
+  includeGlobalSteps?: boolean;
+  /**
+   * Checked before each step: a non-null reason stops the run there, and the
+   * result's `stoppedBefore` names the step and the reason.
+   */
+  shouldStop?: () => string | null;
+}
+
 /** Extended result returned by runConsolidation. */
 export interface RunConsolidationResult {
   /** Entries merged by dedup pass. */
@@ -818,12 +851,30 @@ export interface RunConsolidationResult {
   tierPromotions: PromotionResult;
   /** Contradiction pairs found. */
   contradictions: number;
+  /**
+   * Contradiction pairs penalised by this run (T13060). A pair is penalised
+   * once; pairs an earlier run penalised are counted in `contradictions` only.
+   * `receiptPath` reverses the run (`cleo memory contradiction-rollback`).
+   */
+  contradictionPenalties?: {
+    penalised: Array<{
+      table: string;
+      entryAId: string;
+      entryBId: string;
+      contradictedId: string;
+      qualityBefore: number | null;
+      qualityAfter: number;
+    }>;
+    receiptPath?: string;
+  };
   /** Entries soft-evicted (low quality medium-term). */
   softEvicted: number;
   /** Graph edges strengthened (BRAIN brain_page_edges, Step 6). */
   edgesStrengthened: number;
   /** NEXUS nexus_relations edges strengthened by co-access (Step 6b, T998). */
   nexusEdgesStrengthened: number;
+  /** Set when `shouldStop` ended the run: the step not started and why (T14749). */
+  stoppedBefore?: { step: string; reason: string };
   /** NEXUS nexus_relations edges decayed by plasticity time-decay (Step 6c, T1072). */
   nexusEdgesDecayed?: number;
   /** Summary nodes generated. */
@@ -837,9 +888,15 @@ export interface RunConsolidationResult {
   autoExtractPromotion?: AutoExtractMetrics;
   /**
    * Pattern dedup result from Step 4b (T1896).
-   * Counts near-duplicate brain_patterns rows removed in this consolidation cycle.
+   * Counts near-duplicate brain_patterns rows invalidated (never deleted,
+   * T13062) in this consolidation cycle.
    */
   patternDeduped?: number;
+  /**
+   * Receipt of the Step 4b invalidations (T13062): the ids and the
+   * `invalid_at` written. Absent when nothing was invalidated.
+   */
+  patternDedupReceipt?: PruneSweepReceipt;
   /** R-STDP reward backfill result from step 9a (T681). */
   rewardBackfilled?: {
     rowsLabeled: number;
@@ -854,24 +911,22 @@ export interface RunConsolidationResult {
   };
   /**
    * Homeostatic decay result from step 9c (T690).
-   * Counts edges that had their weight reduced (decayed) and edges deleted (pruned).
+   * Counts edges that had their weight reduced (decayed) and edges pruned to
+   * weight 0 (kept, never deleted — T13062).
    */
   homeostaticDecay?: {
     edgesDecayed: number;
     edgesPruned: number;
   };
   /**
-   * Retention prune result from step 9d (T10348).
-   * Counts rows deleted from brain_plasticity_events and brain_weight_history.
-   * Populated when retention pruning ran. `skipped:true` indicates the
-   * operator-override env var (`CLEO_BRAIN_HISTORY_RETENTION_DAYS=0`)
-   * disabled the step.
+   * Retention report from step 9d (T10348 · T13062).
+   * The dream cycle never deletes history: this is a dry run counting the
+   * brain_plasticity_events and brain_weight_history rows past retention,
+   * which only the explicit `cleo brain compact --apply` removes. `skipped:true`
+   * indicates the operator-override env var
+   * (`CLEO_BRAIN_HISTORY_RETENTION_DAYS=0`) disabled the step.
    */
-  historyRetention?: {
-    plasticityEventsDeleted: number;
-    weightHistoryDeleted: number;
-    skipped: boolean;
-  };
+  historyRetention?: PruneStaleHistoryResult;
   /**
    * Outcome correlation result from Step 9a.5 (T994).
    * Populated when correlateOutcomes ran during consolidation.
@@ -887,21 +942,44 @@ export interface RunConsolidationResult {
    */
   sleepConsolidation?: {
     ran: boolean;
+    /**
+     * True when the run made model calls and none answered, so only the
+     * conservative structural fallback ran (T13063).
+     */
+    degraded: boolean;
+    /**
+     * True when prune had candidates but no usable model answer, so it kept
+     * them all; set even when another step's call was answered (T13063).
+     */
+    pruneDegraded: boolean;
+    /**
+     * True when merge proposed near-duplicate pairs but got no usable model
+     * answer, so it kept both rows of every pair (T13063).
+     */
+    mergeDegraded: boolean;
     merged: number;
+    /** Near-duplicate pair merges rolled back on failure (T14639). */
+    mergeFailed: number;
+    /**
+     * Near-duplicate pairs left unmerged because their `supersedes` edge
+     * already exists (T14640, T14648).
+     */
+    mergeSkipped: number;
+    /** Why the merge step failed, or its first rolled-back pair (T14639). */
+    mergeError?: string;
     pruned: number;
     patternsGenerated: number;
     insightsStored: number;
   };
   /**
-   * Hard-sweeper result from Step 9f (T995).
-   * Deletes confirmed noise: prune_candidate=1 AND quality<0.2 AND citations=0 AND age>30d.
+   * Prune sweep result from Step 9f (T995 · T13062).
+   * Invalidates (sets `invalid_at` on) confirmed noise: prune_candidate=1 AND
+   * quality<0.2 AND citations=0 AND age>30d; never deletes. Carries the
+   * receipt of invalidated ids, stored with this run in
+   * brain_consolidation_events (Step 9e).
    * Populated when the step ran (always in runConsolidation — best-effort).
    */
-  pruneSweep?: {
-    deleted: number;
-    wouldDelete: number;
-    dryRun: boolean;
-  };
+  pruneSweep?: PruneSweepResult;
   /**
    * Tier-2 attention consolidation result from Step 9g (T11382 · Epic T11289).
    *
@@ -941,10 +1019,16 @@ export interface RunConsolidationResult {
  *   9a. R-STDP reward backfill — assign reward_signal from task outcomes (T681)
  *   9a.5. Outcome correlation — correlateOutcomes quality adjustments (T994)
  *   9b. STDP timing-dependent plasticity — apply Δw using reward_signal (T679)
- *   9c. Homeostatic decay — synaptic scaling + pruning (T690)
- *   9d. History retention — prune brain_plasticity_events + brain_weight_history (T10348)
+ *   9c. Homeostatic decay — synaptic scaling; pruned edges drop to weight 0 (T690)
+ *   9d. History retention — report rows past retention; never deletes (T10348 · T13062)
  *   9e. Consolidation event log — INSERT into brain_consolidation_events (T694)
- *   9f. Hard-sweeper — DELETE prune_candidate=1 + quality<0.2 + citations=0 + age>30d (T995)
+ *   9f. Prune sweep — invalidate prune_candidate=1 + quality<0.2 + citations=0 + age>30d (T995)
+ *
+ * No step deletes memory (T13062): pruned rows are invalidated with a receipt,
+ * and purging is the explicit `cleo brain compact --apply`. The only DELETEs a
+ * dream may issue are on tables classified `derived` (local caches rebuilt from
+ * synced rows and never replicated, e.g. the surprisal tree in
+ * `brain_memory_trees`, rebuilt by Step 10).
  *
  * All steps are BEST-EFFORT — any step failure is caught and logged to console.warn.
  *
@@ -953,13 +1037,25 @@ export interface RunConsolidationResult {
  *   If null/undefined, Step 9a is a no-op (no task correlation available).
  * @param trigger - What triggered this consolidation run (for observability).
  *   Defaults to 'session_end'. Written to brain_consolidation_events.
+ * @param options - Global-step switch and a between-step stop check (T14749);
+ *   a stopped run returns early with `stoppedBefore` set.
  * @returns Aggregated counts from each consolidation step
+ * @throws {SleepMergeAbortedError} When a sleep merge rollback failed inside a
+ *   caller transaction: the caller must roll that transaction back (T14653).
+ * @throws {CleoError} `E_BRAIN_STORE_MISSING` before any step runs when the
+ *   project has no brain store (T14748).
  */
 export async function runConsolidation(
   projectRoot: string,
   sessionId?: string | null,
   trigger: 'session_end' | 'maintenance' | 'scheduled' | 'manual' = 'session_end',
+  options: RunConsolidationOptions = {},
 ): Promise<RunConsolidationResult> {
+  // T14748: fail before any step runs when the project has no store; the
+  // first step would otherwise create an empty one and every step report 0.
+  const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
+  await assertProjectBrainStore(projectRoot);
+
   const consolidationStartMs = Date.now();
 
   const result: RunConsolidationResult = {
@@ -973,6 +1069,15 @@ export async function runConsolidation(
     summariesGenerated: 0,
   };
 
+  // T14749: a budgeted caller stops the run between steps, never inside one.
+  const halt = (step: string): boolean => {
+    const reason = options.shouldStop?.() ?? null;
+    if (reason !== null) result.stoppedBefore = { step, reason };
+    return reason !== null;
+  };
+
+  if (halt('1')) return result;
+
   // Step 1: Deduplication (embedding-based when available)
   try {
     const deduped = await deduplicateByEmbedding(projectRoot);
@@ -980,6 +1085,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 1 deduplication failed:', err);
   }
+
+  if (halt('2')) return result;
 
   // Step 2: Quality recompute (age + citation factor)
   try {
@@ -989,12 +1096,16 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 2 quality recompute failed:', err);
   }
 
+  if (halt('3')) return result;
+
   // Step 3: Tier promotion
   try {
     result.tierPromotions = await runTierPromotion(projectRoot);
   } catch (err) {
     console.warn('[consolidation] Step 3 tier promotion failed:', err);
   }
+
+  if (halt('3b')) return result;
 
   // Step 3b: Fulfil promotion log — write promotion_log entries into brain_learnings/brain_patterns (T1903)
   // promoteObservationsToTyped (Step 3) only writes audit rows; this step performs the actual inserts.
@@ -1004,23 +1115,44 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 3b promotion fulfillment failed:', err);
   }
 
+  if (halt('4')) return result;
+
   // Step 4: Contradiction detection
   try {
     const { detectContradictions } = await import('./brain-consolidator.js');
-    const contradictions = await detectContradictions(projectRoot);
-    result.contradictions = contradictions.length;
+    const run = await detectContradictions(projectRoot);
+    result.contradictions = run.contradictions.length;
+    // T13060: pairs penalised this run (each once) and the rollback receipt.
+    result.contradictionPenalties = {
+      penalised: run.penalised.map((p) => ({
+        table: p.table,
+        entryAId: p.entryAId,
+        entryBId: p.entryBId,
+        contradictedId: p.contradictedId,
+        qualityBefore: p.qualityBefore,
+        qualityAfter: p.qualityAfter,
+      })),
+      ...(run.receiptPath ? { receiptPath: run.receiptPath } : {}),
+    };
   } catch (err) {
     console.warn('[consolidation] Step 4 contradiction detection failed:', err);
   }
 
+  if (halt('4b')) return result;
+
   // Step 4b: Pattern near-duplicate dedup (T1896)
-  // Collapse rows with identical normalized title + same peer_id within a 1hr window.
+  // Collapse rows with identical normalized title + same peer_id within a 1hr window;
+  // duplicates are invalidated, never deleted (T13062).
   try {
     const { dedupePatterns } = await import('./brain-consolidator.js');
-    result.patternDeduped = await dedupePatterns(projectRoot);
+    const dedup = await dedupePatterns(projectRoot);
+    result.patternDeduped = dedup.invalidated;
+    if (dedup.receipt) result.patternDedupReceipt = dedup.receipt;
   } catch (err) {
     console.warn('[consolidation] Step 4b pattern dedup failed:', err);
   }
+
+  if (halt('5')) return result;
 
   // Step 5: Soft eviction of low-quality medium-term entries
   try {
@@ -1030,6 +1162,8 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 5 soft eviction failed:', err);
   }
 
+  if (halt('6')) return result;
+
   // Step 6: Graph edge strengthening
   try {
     const strengthened = await strengthenCoRetrievedEdges(projectRoot);
@@ -1037,6 +1171,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 6 edge strengthening failed:', err);
   }
+
+  if (halt('6b')) return result;
 
   // Step 6b: NEXUS edge plasticity — co-access strengthening (T998)
   // Extracts co-retrieved node pairs from brain_retrieval_log and strengthens
@@ -1059,19 +1195,26 @@ export async function runConsolidation(
     result.nexusEdgesStrengthened = 0;
   }
 
+  if (halt('6c')) return result;
+
   // Step 6c: Plasticity decay (T1072)
   // Applies time-based weight reduction to nexus_relations edges based on
   // the plasticity half-life. Edges unused for the half-life period see their
   // weight halved. This implements the "cold symbol" detection mechanism that
   // identifies code that has become less relevant over time.
   try {
-    const { applyPlasticityDecay } = await import('./nexus-plasticity.js');
-    // nexus.db is global (resolved via getCleoHome()), not per-project
-    const decayResult = await applyPlasticityDecay();
-    result.nexusEdgesDecayed = decayResult.updated;
+    // nexus.db is global (resolved via getCleoHome()), not per-project. A
+    // multi-store caller runs this once per pass itself (T14749).
+    if (options.includeGlobalSteps !== false) {
+      const { applyPlasticityDecay } = await import('./nexus-plasticity.js');
+      const decayResult = await applyPlasticityDecay();
+      result.nexusEdgesDecayed = decayResult.updated;
+    }
   } catch (err) {
     console.warn('[consolidation] Step 6c plasticity decay failed:', err);
   }
+
+  if (halt('7')) return result;
 
   // Step 7: Summary generation from large observation clusters
   try {
@@ -1084,6 +1227,8 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 7 summary generation failed:', err);
   }
 
+  if (halt('8')) return result;
+
   // Step 8: Link memory nodes to code graph (graph-memory-bridge, T555)
   // Scans brain entries for entity references and creates code_reference
   // edges connecting memory to nexus-indexed symbols.
@@ -1094,6 +1239,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 8 graph memory bridge failed:', err);
   }
+
+  if (halt('9a')) return result;
 
   // Step 9a: R-STDP reward backfill (T681)
   // Derives reward_signal for brain_retrieval_log rows from task outcomes in tasks.db.
@@ -1106,6 +1253,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 9a reward backfill failed:', err);
   }
+
+  if (halt('9a.5')) return result;
 
   // Step 9a.5: Outcome correlation — quality feedback loop (T994)
   // Applies +0.05/-0.05 quality adjustments based on brain_usage_log outcomes,
@@ -1124,6 +1273,8 @@ export async function runConsolidation(
   } catch (err) {
     console.warn('[consolidation] Step 9a.5 outcome correlation failed:', err);
   }
+
+  if (halt('9b')) return result;
 
   // Step 9b: STDP timing-dependent plasticity (T626 phase 5)
   // Refines co_retrieved edge weights using retrieval temporal order.
@@ -1148,9 +1299,12 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 9b STDP plasticity failed:', err);
   }
 
+  if (halt('9c')) return result;
+
   // Step 9c: Homeostatic decay — synaptic scaling + pruning (T690)
   // Applies exponential weight decay to hebbian/stdp edges idle beyond grace period.
-  // Prunes edges whose post-decay weight falls below min_weight=0.05.
+  // Edges whose post-decay weight falls below min_weight=0.05 drop to weight 0
+  // (kept, never deleted — T13062).
   // Runs AFTER Step 9b so that fresh LTP events are never immediately decayed.
   try {
     const { applyHomeostaticDecay } = await import('./brain-stdp.js');
@@ -1160,37 +1314,36 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 9c homeostatic decay failed:', err);
   }
 
-  // Step 9d: History retention — bound brain_plasticity_events + brain_weight_history (T10348)
-  // Prevents unbounded growth of STDP-driven append-only event logs that, per the
-  // T10301 RCA, grew 19K → 3.57M rows (182×) in 19 days and pushed brain.db to 1.7 GB.
-  // Two-stage prune: (1) age-based (rows older than retentionDays), (2) row-cap fallback
-  // if the table is still over its hard cap. Operator-overridable via
-  // CLEO_BRAIN_HISTORY_RETENTION_DAYS=0 (disable) or any positive integer (override window).
+  if (halt('9d')) return result;
+
+  // Step 9d: History retention report — brain_plasticity_events + brain_weight_history (T10348)
+  // The T10301 RCA saw these append-only logs grow 19K → 3.57M rows in 19 days.
+  // The dream cycle makes only reversible changes (D11255, T13062), so this step
+  // is a dry run: it counts what `cleo brain compact --apply` would purge.
   // Best-effort — never blocks the pipeline.
   try {
     const { pruneStaleHistory } = await import('./brain-stdp.js');
-    const retentionResult = await pruneStaleHistory(projectRoot);
+    const retentionResult = await pruneStaleHistory(projectRoot, { dryRun: true });
     result.historyRetention = retentionResult;
   } catch (err) {
     console.warn('[consolidation] Step 9d history retention failed:', err); // json-stream-hygiene-allowed: matches Step 9a-9f best-effort console.warn pattern in this file
   }
 
-  // Step 9f: Hard-sweeper — autonomous DELETE for prune candidates (T995)
-  // Deletes rows satisfying ALL: prune_candidate=1 AND quality_score<0.2
-  // AND citation_count=0 AND age>30d. Runs BEFORE Step 9e so that the
-  // consolidation event log captures the sweep result in step_results_json.
+  if (halt('9f')) return result;
+
+  // Step 9f: Prune sweep — invalidate prune candidates (T995 · T13062)
+  // Sets invalid_at on rows satisfying ALL: prune_candidate=1 AND quality_score<0.2
+  // AND citation_count=0 AND age>30d; never deletes. Runs BEFORE Step 9e so that
+  // the consolidation event log captures the sweep result and its receipt.
   // Best-effort — never blocks.
   try {
     const { runPruneSweep } = await import('./brain-maintenance.js');
-    const sweepResult = await runPruneSweep(projectRoot);
-    result.pruneSweep = {
-      deleted: sweepResult.deleted,
-      wouldDelete: sweepResult.wouldDelete,
-      dryRun: sweepResult.dryRun,
-    };
+    result.pruneSweep = await runPruneSweep(projectRoot, { dryRun: false });
   } catch (err) {
     console.warn('[consolidation] Step 9f prune sweep failed:', err);
   }
+
+  if (halt('9g')) return result;
 
   // Step 9g: Tier-2 attention consolidation — review the brain_attention
   // working-memory buffer (T11382 · Epic T11289 · Saga T11283).
@@ -1214,6 +1367,8 @@ export async function runConsolidation(
   } catch (err) {
     getLogger('consolidation').warn({ err }, 'Step 9g attention consolidation failed');
   }
+
+  if (halt('9e')) return result;
 
   // Step 9e: Log this consolidation run to brain_consolidation_events (T694)
   // Captures trigger, session_id, per-step stats, duration for pipeline observability.
@@ -1251,17 +1406,27 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 9e consolidation event log failed:', err);
   }
 
+  if (halt('10')) return result;
+
   // Step 10: LLM-driven sleep consolidation (T734)
   // Runs the 4-step LLM pipeline: merge duplicates, prune stale, strengthen
-  // patterns, generate insights. Enabled by default when an LLM API key is
-  // available. Graceful no-op when disabled or LLM is unavailable — never
-  // blocks or throws.
+  // patterns, generate insights. Enabled by default. With no model answer the
+  // run is degraded: prune evicts nothing (T13063). Never blocks or throws,
+  // except a SleepMergeAbortedError (T14653).
   try {
     const { runSleepConsolidation } = await import('./sleep-consolidation.js');
     const sleepResult = await runSleepConsolidation(projectRoot);
     result.sleepConsolidation = {
       ran: sleepResult.ran,
+      degraded: sleepResult.degraded,
+      pruneDegraded: sleepResult.pruneStale.degraded === true,
+      mergeDegraded: sleepResult.mergeDuplicates.degraded === true,
       merged: sleepResult.mergeDuplicates.merged,
+      mergeFailed: sleepResult.mergeDuplicates.failed ?? 0,
+      mergeSkipped: sleepResult.mergeDuplicates.skipped ?? 0,
+      ...(sleepResult.mergeDuplicates.error !== undefined
+        ? { mergeError: sleepResult.mergeDuplicates.error }
+        : {}),
       pruned: sleepResult.pruneStale.pruned,
       patternsGenerated: sleepResult.strengthenPatterns.patternsGenerated,
       insightsStored: sleepResult.generateInsights.insightsStored,
@@ -1269,14 +1434,31 @@ export async function runConsolidation(
     if (sleepResult.ran) {
       // Roll up LLM-generated summaries into the top-level summariesGenerated
       // counter so that `cleo memory dream` output shows non-zero "Summaries gen"
-      // when the LLM pipeline ran successfully.
+      // when the LLM pipeline produced any.
       result.summariesGenerated +=
         sleepResult.strengthenPatterns.patternsGenerated +
         sleepResult.generateInsights.insightsStored;
-    } else {
-      console.warn('[consolidation] Step 10 sleep consolidation skipped (disabled or no LLM)');
+    }
+    const sleepNotice = !sleepResult.ran
+      ? 'skipped (disabled)'
+      : sleepResult.degraded
+        ? 'degraded: no usable model answer, merge and prune kept every candidate'
+        : sleepResult.mergeDuplicates.degraded === true || sleepResult.pruneStale.degraded === true
+          ? `step degraded (no usable model answer, candidates kept): ${[
+              sleepResult.mergeDuplicates.degraded === true ? 'merge' : '',
+              sleepResult.pruneStale.degraded === true ? 'prune' : '',
+            ]
+              .filter(Boolean)
+              .join(', ')}`
+          : null;
+    if (sleepNotice !== null) {
+      console.warn(`[consolidation] Step 10 sleep consolidation ${sleepNotice}`);
     }
   } catch (err) {
+    // A caller transaction holds a failed merge's partial writes: propagate
+    // so it is rolled back, never committed (T14653).
+    const { SleepMergeAbortedError } = await import('./sleep-consolidation.js');
+    if (err instanceof SleepMergeAbortedError) throw err;
     console.warn('[consolidation] Step 10 sleep consolidation failed:', err);
   }
 
@@ -1484,80 +1666,68 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
 // ============================================================================
 
 /**
- * Merge entries with high embedding similarity (> 0.85 cosine similarity).
+ * Supersede exact duplicates (same `content_hash`) by their best copy.
  *
- * For each pair above the threshold: keep the higher-quality entry, transfer
- * citationCount, and soft-evict the clone (set invalidAt). When embeddings
- * are unavailable, falls back to exact content-hash deduplication.
+ * The higher-quality entry survives; each clone keeps its content and gains
+ * `superseded_by` (the survivor) and `invalid_at`, and its citations move to
+ * the survivor once. The run writes a rollback receipt (T13061).
  *
  * @param projectRoot - Project root for brain.db resolution
  * @returns Count of merged/evicted duplicate entries
  */
-async function deduplicateByEmbedding(projectRoot: string): Promise<number> {
+export async function deduplicateByEmbedding(projectRoot: string): Promise<number> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return 0;
 
-  let merged = 0;
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-  // Exact content-hash dedup (always runs — fast, no embedding needed)
-  interface HashDupRow {
+  // Exact content-hash dedup (always runs — fast, no embedding needed).
+  // Within a hash group the best row survives; ties break on id so the
+  // survivor is stable across runs and devices.
+  interface DupRow {
+    id: string;
     content_hash: string;
-    cnt: number;
   }
-  const dupHashes = typedAll<HashDupRow>(
+  const dupes = typedAll<DupRow>(
     nativeDb.prepare(`
-      SELECT content_hash, COUNT(*) as cnt
+      SELECT id, content_hash
       FROM brain_observations
-      WHERE content_hash IS NOT NULL
+      WHERE content_hash IN (
+          SELECT content_hash FROM brain_observations
+          WHERE content_hash IS NOT NULL AND invalid_at IS NULL AND superseded_by IS NULL
+          GROUP BY content_hash HAVING COUNT(*) > 1
+        )
         AND invalid_at IS NULL
-      GROUP BY content_hash
-      HAVING cnt > 1
+        AND superseded_by IS NULL
+      ORDER BY content_hash, quality_score DESC, citation_count DESC, id
     `),
   );
 
-  for (const dup of dupHashes) {
-    interface DupRow {
-      id: string;
-      quality_score: number | null;
-      citation_count: number;
-    }
-    const dupes = typedAll<DupRow>(
-      nativeDb.prepare(`
-        SELECT id, quality_score, citation_count
-        FROM brain_observations
-        WHERE content_hash = ?
-          AND invalid_at IS NULL
-        ORDER BY quality_score DESC, citation_count DESC
-      `),
-      dup.content_hash,
-    );
-
-    if (dupes.length < 2) continue;
-
-    // Keep the best entry, evict the rest and transfer their citations
-    const [keeper, ...clones] = dupes;
-    if (!keeper) continue;
-
-    let totalCitations = keeper.citation_count;
-    for (const clone of clones) {
-      totalCitations += clone.citation_count;
-      nativeDb
-        .prepare(`UPDATE brain_observations SET invalid_at = ?, updated_at = ? WHERE id = ?`)
-        .run(now, now, clone.id);
-      merged++;
-    }
-
-    if (totalCitations !== keeper.citation_count) {
-      nativeDb
-        .prepare(`UPDATE brain_observations SET citation_count = ?, updated_at = ? WHERE id = ?`)
-        .run(totalCitations, now, keeper.id);
+  // T13061: each clone is superseded by its group's survivor (content
+  // unchanged, citations moved once) under a rollback receipt.
+  const links: Array<{ id: string; survivorId: string }> = [];
+  let survivor: DupRow | undefined;
+  for (const row of dupes) {
+    if (survivor?.content_hash === row.content_hash) {
+      links.push({ id: row.id, survivorId: survivor.id });
+    } else {
+      survivor = row;
     }
   }
+  if (links.length === 0) return 0;
 
-  return merged;
+  const supersededAt = new Date().toISOString().replace('T', ' ').slice(0, 23);
+  const { defaultSupersedeReceiptPath, supersedeWithReceipt } = await import(
+    './observation-supersede.js'
+  );
+  const receipt = await supersedeWithReceipt(nativeDb, {
+    kind: 'dedup',
+    supersededAt,
+    links,
+    created: [],
+    receiptPath: defaultSupersedeReceiptPath(projectRoot, 'dedup', supersededAt),
+  });
+  return receipt.applied?.length ?? 0;
 }
 
 // ============================================================================
@@ -1565,55 +1735,30 @@ async function deduplicateByEmbedding(projectRoot: string): Promise<number> {
 // ============================================================================
 
 /**
- * Recompute quality scores factoring in current citation count and age.
+ * Dream Step 2: recompute the quality score of every live entry with a dynamic
+ * input (a citation or used-in-task feedback) from its stored inputs (T13059).
  *
- * Applies a citation boost: +0.01 per citation, capped at +0.15.
- * Applies age decay only on episodic entries (observations, episodic learnings).
+ * Delegates to `recomputeDerivedQualities` (memory/quality-recompute), the same pass outcome
+ * correlation (Step 9a.5) runs: the score is a pure function of the row's
+ * content, `source_confidence`, `memory_tier`, `citation_count`, age,
+ * `verified`, its `brain_usage_log` feedback and its recorded, non-reversed
+ * contradiction penalties. It never builds on the stored score, and a row is
+ * written only when its score changes, so a second run writes nothing.
  *
  * @param projectRoot - Project root for brain.db resolution
- * @returns Count of entries updated
+ * @param nowMs - Reference time in epoch milliseconds (defaults to now)
+ * @returns Count of entries whose score changed
  */
-async function recomputeQualityScores(projectRoot: string): Promise<number> {
+export async function recomputeQualityScores(
+  projectRoot: string,
+  nowMs: number = Date.now(),
+): Promise<number> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return 0;
-
-  let updated = 0;
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-  // Update observation quality: base + citation boost, min 0.0, max 1.0
-  // Only update entries with citation_count > 0 (others unchanged)
-  try {
-    const stmt = nativeDb.prepare(`
-      UPDATE brain_observations
-      SET quality_score = MIN(1.0, COALESCE(quality_score, 0.5) + MIN(0.15, citation_count * 0.01)),
-          updated_at = ?
-      WHERE citation_count > 0
-        AND invalid_at IS NULL
-    `);
-    const r = stmt.run(now);
-    updated += typeof r.changes === 'number' ? r.changes : 0;
-  } catch {
-    /* table may not have all columns — best-effort */
-  }
-
-  // Same for learnings
-  try {
-    const stmt = nativeDb.prepare(`
-      UPDATE brain_learnings
-      SET quality_score = MIN(1.0, COALESCE(quality_score, 0.5) + MIN(0.15, citation_count * 0.01)),
-          updated_at = ?
-      WHERE citation_count > 0
-        AND invalid_at IS NULL
-    `);
-    const r = stmt.run(now);
-    updated += typeof r.changes === 'number' ? r.changes : 0;
-  } catch {
-    /* best-effort */
-  }
-
-  return updated;
+  const { recomputeDerivedQualities } = await import('./quality-recompute.js');
+  return recomputeDerivedQualities(nativeDb, nowMs).updated;
 }
 
 // ============================================================================
@@ -1781,10 +1926,15 @@ async function strengthenCoRetrievedEdges(projectRoot: string): Promise<number> 
     const nodeTo = `observation:${toId}`;
 
     try {
-      // Try to update existing edge — set plasticity_class='hebbian' on UPDATE (T693)
+      // Try to update existing edge — set plasticity_class='hebbian' on UPDATE (T693).
+      // A row Step 9c pruned (weight 0, kept since T13062) is revived as if
+      // freshly inserted: weight 0.3 and no reinforcement timestamp, so the
+      // next 9c pass does not decay it from its stale timestamp and prune it
+      // again (one more `prune` history row per run). SET reads the old row.
       const updateStmt = nativeDb.prepare(`
         UPDATE brain_page_edges
-        SET weight = MIN(1.0, weight + 0.1),
+        SET weight = CASE WHEN weight <= 0 THEN 0.3 ELSE MIN(1.0, weight + 0.1) END,
+            last_reinforced_at = CASE WHEN weight <= 0 THEN NULL ELSE last_reinforced_at END,
             plasticity_class = 'hebbian'
         WHERE from_id = ? AND to_id = ? AND edge_type = ?
       `);

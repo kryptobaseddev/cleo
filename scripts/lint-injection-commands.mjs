@@ -37,7 +37,7 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { isMain } from './lib/is-main.mjs';
 
 const REPO_ROOT = process.cwd();
@@ -526,30 +526,13 @@ export function findPointerViolations(markdown, contracts, sourceForVerb) {
 // existed is absorbed as a positional and nothing reports it —
 // `cleo init --yes` sat in `worktree-cleanup.yml` since PR #868 doing nothing.
 //
-// #1276 (T12139) installed `assertKnownFlags` at the lazy-command chokepoint,
-// which is often described as covering every command. Measured against the
-// SHIPPED 2026.9.3 binary, it does not:
-//
-//   cleo list --zzzbogus           -> E_UNKNOWN_FLAG rc=6
-//   cleo find --zzzbogus           -> E_UNKNOWN_FLAG rc=6
-//   cleo memory find --zzzbogus    -> accepted rc=0
-//   cleo worktree list --zzzbogus  -> accepted rc=0
-//   cleo backup list --zzzbogus    -> accepted rc=0
-//   cleo docs list-types --zzzbogus-> accepted rc=0
-//
-// The chokepoint wraps MANIFEST entries — root verbs — and passes `meta.name`.
-// citty dispatches a `verb sub` invocation to the sub-command's own `run`,
-// which the wrapper never reaches. So the runtime rejects a bad flag on a root
-// LEAF verb and silently ignores one on any `verb sub`, except the five
-// sub-commands inside `docs.ts` that call `assertKnownFlags` by hand (T10359).
-//
-// Both are defects in the call site; they are not the same defect, and this
-// gate must not claim otherwise:
-//
-//   guard: 'rejects' — hard failure the moment the caller upgrades.
-//   guard: 'silent'  — the flag is accepted and discarded, which is the
-//                      original `cleo list --severity P0` shape: a confident
-//                      unfiltered answer indistinguishable from a real one.
+// #1276 (T12139) installed `assertKnownFlags` at the lazy-command chokepoint.
+// It originally wrapped only MANIFEST root verbs, so `cleo memory find
+// --zzzbogus` was accepted on the shipped 2026.9.3 binary. The chokepoint now
+// walks the whole command path (`validateCommandPath` in `lazy-command.ts`)
+// and asserts each level's flags, so an unknown flag on a root verb AND on a
+// `verb sub` is rejected with E_UNKNOWN_FLAG before anything runs: a
+// documented bad flag is a hard failure the moment the caller upgrades.
 // ---------------------------------------------------------------------------
 
 /**
@@ -581,30 +564,6 @@ export function loadGlobalFlags(source) {
 }
 
 /**
- * Sub-commands that validate their own flags via a hand-wired
- * `assertKnownFlags(rawArgs, …, '<verb> <sub>')` call.
- *
- * Derived from the callsites rather than hardcoded, so a command that gains or
- * loses the guard changes this gate's verdict without anyone remembering to
- * edit a list.
- *
- * @param sources - iterable of command-module sources.
- * @returns set of `'<verb> <sub>'` labels.
- * @task T12191
- */
-export function extractHandWiredGuards(sources) {
-  const labels = new Set();
-  for (const source of sources) {
-    for (const m of source.matchAll(
-      /assertKnownFlags\([^)]*?'([a-z][\w-]*(?:\s+[a-z][\w-]*)?)'\s*\)/g,
-    )) {
-      labels.add(m[1]);
-    }
-  }
-  return labels;
-}
-
-/**
  * The full set of long flags a command accepts, mirroring the runtime's
  * `collectKnownLongFlags` in `strict-args.ts`.
  *
@@ -621,35 +580,129 @@ export function extractHandWiredGuards(sources) {
  * Args a command spreads in from the operations registry
  * (`...paramsToCittyArgs(getOperationParams('query', 'tasks', 'show'))`) are
  * resolved through {@link extractRegistryParamFlags} when `registrySource` is
- * given (T13945): `cleo show --ivtr-history` is declared only there.
+ * given (T13945): `cleo show --relations` is declared only there.
  *
  * @param source - the command module source.
  * @param name   - the command's `meta.name` (root verb or sub-verb).
  * @param registrySource - `operations-registry.ts` source, to resolve
  *   registry-spread args; omitted, those args stay unknown.
+ * @param ident - the identifier the command is bound to (`treeCommand`); the
+ *   search starts at its `defineCommand(`. Omitted or not found, the first
+ *   command named `name` in the module is used.
  * @returns accepted flag tokens with leading dashes; EMPTY when the `args`
  *   block could not be located, which callers must treat as "unknown", never
  *   as "accepts nothing".
  * @task T12191
  */
-export function extractAcceptedFlags(source, name, registrySource) {
+export function extractAcceptedFlags(source, name, registrySource, ident) {
+  // T14673: a module can define two commands with the same `meta.name`
+  // (`deps.ts` holds both `cleo deps tree` and the top-level `cleo tree`), so
+  // a caller that knows the command's binding resolves it from there.
+  const from = ident ? commandDefinitionAt(source, ident) : 0;
   const metaRe = new RegExp(`meta:\\s*\\{[^}]*name:\\s*'${name}'`);
-  const metaAt = source.search(metaRe);
-  if (metaAt === -1) return new Set();
+  const found = source.slice(from).search(metaRe);
+  if (found === -1) return new Set();
+  const metaAt = from + found;
 
-  const argsAt = source.indexOf('args: {', metaAt);
-  if (argsAt === -1) return new Set();
+  const argsMatch = /\bargs:\s*(\{|[A-Za-z_$][\w$]*)/g;
+  argsMatch.lastIndex = metaAt;
+  const m = argsMatch.exec(source);
+  if (!m) return new Set();
   const nextDefine = source.indexOf('defineCommand(', metaAt + 1);
-  if (nextDefine !== -1 && nextDefine < argsAt) return new Set();
+  if (nextDefine !== -1 && nextDefine < m.index) return new Set();
 
-  const bodyStart = argsAt + 'args: {'.length;
+  // T14671: `args: paramsToCittyArgs(getOperationParams(…))` written inline.
+  const inline = source.slice(m.index + m[0].length - m[1].length).match(REGISTRY_ARGS_CALL);
+  if (inline?.index === 0) {
+    return registrySource
+      ? extractRegistryParamFlags(registrySource, inline[1], inline[2], inline[3])
+      : new Set();
+  }
+  // T14667: `args: docsUpdateCliArgs` names a module const instead of an
+  // inline literal; resolve it the same way a spread of it is resolved.
+  if (m[1] !== '{') return argsConstFlags(source, m[1], registrySource, new Set());
+  return argsBodyFlags(
+    source,
+    balancedBody(source, m.index + m[0].length),
+    registrySource,
+    new Set(),
+  );
+}
+
+/**
+ * The text between the brace that opens at `start - 1` and its match.
+ *
+ * @param source - any source text.
+ * @param start - index just past an opening `{`.
+ * @returns the body, without the braces.
+ */
+function balancedBody(source, start) {
   let depth = 1;
-  let i = bodyStart;
+  let i = start;
   for (; i < source.length && depth > 0; i++) {
     if (source[i] === '{') depth++;
     else if (source[i] === '}') depth--;
   }
-  const body = source.slice(bodyStart, i - 1).replace(/\/\/[^\n]*/g, '');
+  return source.slice(start, i - 1);
+}
+
+/**
+ * Index of `const <ident> = defineCommand(` (exported or not, optionally
+ * type-annotated) in a command module.
+ *
+ * @param source - the command module source.
+ * @param ident - the command's binding name.
+ * @returns the index, or 0 when the module has no such definition.
+ * @task T14673
+ */
+function commandDefinitionAt(source, ident) {
+  const at = source.search(new RegExp(`\\bconst ${ident}(?:\\s*:[^=]+)?\\s*=\\s*defineCommand\\(`));
+  return at === -1 ? 0 : at;
+}
+
+/**
+ * Flags a module-level args const declares (T14667): `const X = { … }` is
+ * read as an args body, `const X = paramsToCittyArgs(getOperationParams(…))`
+ * through the operations registry. An unknown or cyclic name contributes
+ * nothing.
+ *
+ * @param source - the command module source.
+ * @param ident - the const's name.
+ * @param registrySource - `operations-registry.ts` source, or undefined.
+ * @param seen - names already being resolved (cycle guard).
+ * @returns accepted flag tokens.
+ */
+function argsConstFlags(source, ident, registrySource, seen) {
+  if (seen.has(ident)) return new Set();
+  seen.add(ident);
+  const decl = source.match(new RegExp(`\\bconst ${ident}(?:\\s*:[^=]+)?\\s*=\\s*`));
+  if (!decl) return new Set();
+  const at = decl.index + decl[0].length;
+  if (source[at] === '{')
+    return argsBodyFlags(source, balancedBody(source, at + 1), registrySource, seen);
+  const call = source.slice(at).match(REGISTRY_ARGS_CALL);
+  if (call?.index === 0 && registrySource) {
+    return extractRegistryParamFlags(registrySource, call[1], call[2], call[3]);
+  }
+  return new Set();
+}
+
+/** `paramsToCittyArgs(getOperationParams('<gateway>', '<domain>', '<op>'))`. */
+const REGISTRY_ARGS_CALL =
+  /paramsToCittyArgs\(\s*getOperationParams\(\s*'(query|mutate)',\s*'([\w.-]+)',\s*'([\w.-]+)'\s*\)\s*\)/;
+
+/**
+ * Flags an args object body declares: its own keys, registry spreads, and
+ * spreads of other consts in the same module (T14667).
+ *
+ * @param source - the command module source.
+ * @param rawBody - the text inside the args object's braces.
+ * @param registrySource - `operations-registry.ts` source, or undefined.
+ * @param seen - names already being resolved (cycle guard).
+ * @returns accepted flag tokens.
+ */
+function argsBodyFlags(source, rawBody, registrySource, seen) {
+  const body = rawBody.replace(/\/\/[^\n]*/g, '');
 
   const flags = new Set();
   for (const m of body.matchAll(/(?:^|[,{])\s*'?([a-z][\w-]*)'?\s*:\s*\{/gm)) {
@@ -677,11 +730,12 @@ export function extractAcceptedFlags(source, name, registrySource) {
     }
   }
   if (registrySource) {
-    const spreadRe =
-      /\.\.\.paramsToCittyArgs\(\s*getOperationParams\(\s*'(query|mutate)',\s*'([\w.-]+)',\s*'([\w.-]+)'\s*\)\s*\)/g;
-    for (const m of body.matchAll(spreadRe)) {
+    for (const m of body.matchAll(new RegExp(`\\.\\.\\.${REGISTRY_ARGS_CALL.source}`, 'g'))) {
       for (const f of extractRegistryParamFlags(registrySource, m[1], m[2], m[3])) flags.add(f);
     }
+  }
+  for (const [, ident] of body.matchAll(/\.\.\.([A-Za-z_$][\w$]*)\s*(?:,|$)/g)) {
+    for (const f of argsConstFlags(source, ident, registrySource, seen)) flags.add(f);
   }
   return flags;
 }
@@ -837,10 +891,123 @@ export function extractInvocationsWithFlags(text) {
 }
 
 /**
+ * Flags a command module takes from a sibling command's exported args object
+ * (`args: { ...completeCommandArgs, … }`, T14299): each `...<name>CommandArgs`
+ * spread is resolved through the module's `import { <name>CommandArgs } from
+ * './<module>.js'` to that module's `export const <name>CommandArgs = { … }`.
+ * A spread that cannot be resolved contributes nothing.
+ *
+ * @param source - the command module source.
+ * @param repoRoot - absolute repo root.
+ * @returns accepted flag tokens from the resolved spreads.
+ * @task T14299
+ */
+export function spreadCommandArgFlags(source, repoRoot) {
+  const flags = new Set();
+  for (const [, name] of source.matchAll(/\.\.\.(\w+CommandArgs)\b/g)) {
+    const from = source.match(
+      new RegExp(`import\\s*\\{[^}]*\\b${name}\\b[^}]*\\}\\s*from\\s*'\\./([\\w-]+)\\.js'`),
+    );
+    if (!from) continue;
+    let sibling;
+    try {
+      sibling = readFileSync(
+        join(repoRoot, 'packages/cleo/src/cli/commands', `${from[1]}.ts`),
+        'utf-8',
+      );
+    } catch {
+      continue;
+    }
+    const at = sibling.indexOf(`export const ${name} = {`);
+    if (at === -1) continue;
+    const start = at + `export const ${name} = {`.length;
+    let depth = 1;
+    let i = start;
+    for (; i < sibling.length && depth > 0; i++) {
+      if (sibling[i] === '{') depth++;
+      else if (sibling[i] === '}') depth--;
+    }
+    const body = sibling.slice(start, i - 1);
+    // The same key rules as a command's own args block.
+    const synthetic = `defineCommand({ meta: { name: '__spread__' }, args: {${body}} })`;
+    for (const flag of extractAcceptedFlags(synthetic, '__spread__')) flags.add(flag);
+  }
+  return flags;
+}
+
+/**
+ * The expression a group's root `subCommands` block binds a sub-verb to:
+ * `depsTreeCommand` for `tree: depsTreeCommand`, or a lazy `async () => …`.
+ *
+ * @param source - the group's module source.
+ * @param verb - the group's root verb.
+ * @param sub - the sub-command key.
+ * @returns the bound expression text, or null when the entry is absent.
+ * @task T14673
+ */
+export function subCommandBinding(source, verb, sub) {
+  const exportAt = source.search(new RegExp(`export const ${verb}Command\\s*[:=]`));
+  if (exportAt === -1) return null;
+  const blockAt = source.indexOf('subCommands: {', exportAt);
+  if (blockAt === -1) return null;
+  const block = balancedBody(source, blockAt + 'subCommands: {'.length);
+  const key = sub.replace(/[-]/g, '\\-');
+  return block.match(new RegExp(`(?:^|[,{\\s])'?${key}'?\\s*:\\s*([^,\\n]+)`))?.[1] ?? null;
+}
+
+/**
+ * @param binding - a {@link subCommandBinding} result.
+ * @returns the identifier it starts with, or undefined for a lazy import.
+ */
+function bindingIdent(binding) {
+  return binding.match(/^([A-Za-z_$][\w$]*)/)?.[1];
+}
+
+/**
+ * Source of the module that defines a group's sub-command when the group's
+ * own module only references it (T14667): `migrate: migrateCommand` resolves
+ * through `import { migrateCommand } from './docs/migrate.js'`, and
+ * `'gate-text': async () => (await import('./doctor-gate-text.js')).x`
+ * through its dynamic import.
+ *
+ * @param source - the group's module source.
+ * @param modulePath - that module's path under `packages/cleo/src/cli/commands`
+ *   without extension (from the command manifest).
+ * @param verb - the group's root verb.
+ * @param sub - the sub-command key.
+ * @param repoRoot - absolute repo root.
+ * @returns the defining module's source, or null when it cannot be located.
+ * @task T14667
+ */
+export function subCommandModuleSource(source, modulePath, verb, sub, repoRoot) {
+  if (!modulePath) return null;
+  const binding = subCommandBinding(source, verb, sub);
+  if (!binding) return null;
+
+  let rel = binding.match(/import\('(\.{1,2}\/[\w./-]+)\.js'\)/)?.[1];
+  if (!rel) {
+    const ident = bindingIdent(binding);
+    if (!ident) return null;
+    rel = source.match(
+      new RegExp(`import\\s*\\{[^}]*\\b${ident}\\b[^}]*\\}\\s*from\\s*'(\\.{1,2}/[\\w./-]+)\\.js'`),
+    )?.[1];
+  }
+  if (!rel) return null;
+  try {
+    return readFileSync(
+      join(repoRoot, 'packages/cleo/src/cli/commands', dirname(modulePath), `${rel}.ts`),
+      'utf-8',
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Build the flag checker shared by gates 14 and 15.
  *
  * Everything it compares against is read from SOURCE at call time — the global
- * flag list, the retired-flag map, the hand-wired guard labels and each
+ * flag list, the retired-flag map and each
  * command's `args` block. There is no second copy of any of them in this file,
  * because a gate whose allowlist drifts from the parser it models starts
  * rejecting flags the CLI accepts, which is worse than the silence it replaces.
@@ -856,10 +1023,13 @@ export function makeFlagChecker(repoRoot) {
     'utf-8',
   );
   const moduleByVerb = new Map();
+  // T14673: the export a verb loads (`cleo tree` → `treeCommand` in deps.ts).
+  const exportByVerb = new Map();
   for (const e of manifestSource.matchAll(
-    /name:\s*'([^']+)',[\s\S]{0,400}?import\('\.\.\/commands\/([^']+)\.js'\)/g,
+    /(?:exportName:\s*'([^']+)',\s*)?name:\s*'([^']+)',[\s\S]{0,400}?import\('\.\.\/commands\/([^']+)\.js'\)/g,
   )) {
-    moduleByVerb.set(e[1], e[2]);
+    moduleByVerb.set(e[2], e[3]);
+    if (e[1]) exportByVerb.set(e[2], e[1]);
   }
 
   const strictArgs = readFileSync(
@@ -901,9 +1071,7 @@ export function makeFlagChecker(repoRoot) {
     return source;
   };
 
-  const handWired = extractHandWiredGuards(
-    [...moduleByVerb.keys()].map(sourceForVerb).filter(Boolean),
-  );
+  const mod = (verb) => moduleByVerb.get(verb);
 
   /**
    * @param inv - one record from {@link extractInvocationsWithFlags}.
@@ -920,34 +1088,44 @@ export function makeFlagChecker(repoRoot) {
     const subs = extractRootSubCommands(source, inv.verb);
     const isGroup = subs.size > 0;
     // A group command's second token is only a sub-verb if it IS one; anything
-    // else is a positional, and the group itself declares no runnable args.
-    const target = isGroup ? (inv.sub && subs.has(inv.sub) ? inv.sub : null) : inv.verb;
-    if (target === null) return null;
+    // else is a positional or a flag, and the invocation runs the group's own
+    // root args (`cleo doctor --detailed`, T14667). A root without args stays
+    // unresolvable below.
+    const isSub = isGroup && inv.sub !== null && subs.has(inv.sub);
+    const target = isSub ? inv.sub : inv.verb;
 
-    const accepted = extractAcceptedFlags(source, target, registrySource);
+    // T14667: a sub-command defined in another module (`migrate: migrateCommand`
+    // imported from './docs/migrate.js') declares its args there.
+    // T14673: resolve the command by its path — the manifest export for a root
+    // verb, the group's `subCommands` binding for a sub-verb — never by the
+    // first `meta.name` match in the module.
+    const binding = isSub ? subCommandBinding(source, inv.verb, target) : null;
+    const ident = isSub ? binding && bindingIdent(binding) : exportByVerb.get(inv.verb);
+    let argsSource = source;
+    let accepted = extractAcceptedFlags(source, target, registrySource, ident);
+    if (accepted.size === 0 && isSub) {
+      argsSource = subCommandModuleSource(source, mod(inv.verb), inv.verb, target, repoRoot);
+      if (argsSource) accepted = extractAcceptedFlags(argsSource, target, registrySource, ident);
+    }
     if (accepted.size === 0) return null;
+    // T14299: `cleo done` spreads `...completeCommandArgs` from complete.ts;
+    // an imported sibling command's args object declares flags too.
+    for (const flag of spreadCommandArgFlags(argsSource, repoRoot)) accepted.add(flag);
 
-    const label = isGroup ? `${inv.verb} ${target}` : inv.verb;
+    const label = isSub ? `${inv.verb} ${target}` : inv.verb;
     const retired = retiredFlags.get(target) ?? new Set();
     const bad = inv.flags.filter((f) => !accepted.has(f) && !globalFlags.has(f) && !retired.has(f));
     if (bad.length === 0) return null;
 
-    // The runtime guard is installed at the lazy-command chokepoint, which
-    // wraps MANIFEST entries and so only ever sees the ROOT verb. A `verb sub`
-    // invocation is dispatched to the sub-command's own run, which the wrapper
-    // never reaches — measured on the shipped 2026.9.3 binary. The two cases
-    // are different defects and the report must not blur them.
-    const guard = isGroup ? (handWired.has(label) ? 'rejects' : 'silent') : 'rejects';
+    // The lazy-command chokepoint asserts flags along the whole command path
+    // (T14671), so a `verb sub` rejects an unknown flag exactly as a root verb.
     return {
       ...inv,
       label,
-      guard,
+      guard: 'rejects',
       bad,
       accepted: [...accepted].sort(),
-      reason:
-        guard === 'rejects'
-          ? `\`cleo ${label}\` has no flag ${bad.join(', ')} — the CLI rejects it with E_UNKNOWN_FLAG (exit 6)`
-          : `\`cleo ${label}\` has no flag ${bad.join(', ')} — citty parses non-strictly and no guard reaches a sub-command, so it is ACCEPTED AND DISCARDED`,
+      reason: `\`cleo ${label}\` has no flag ${bad.join(', ')} — the CLI rejects it with E_UNKNOWN_FLAG (exit 6)`,
     };
   };
 

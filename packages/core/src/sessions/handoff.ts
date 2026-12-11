@@ -27,9 +27,9 @@ import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { insertHandoffEntry } from '../store/session-store.js';
+import { findNewestEndedSession, insertHandoffEntry } from '../store/session-store.js';
 import { rankTasks } from '../task-tools/score-task-priority.js';
-import { loadRankingContext } from '../tasks/task-next.js';
+import { loadOpenScopeTasks, loadRankingContext } from '../tasks/task-next.js';
 import { getDecisionLog } from './decisions.js';
 
 const execFileAsync = promisify(execFile);
@@ -109,16 +109,27 @@ export async function computeHandoff(
 ): Promise<HandoffData> {
   const accessor = await getTaskAccessor(projectRoot);
 
-  // Load session data
-  const sessions = await accessor.loadSessions();
+  // Load the one session (T14680: never the whole table)
+  const sessions = await accessor.loadSessions({ id: options.sessionId });
 
   const session = sessions.find((s) => s.id === options.sessionId);
   if (!session) {
     throw new CleoError(ExitCode.SESSION_NOT_FOUND, `Session '${options.sessionId}' not found`);
   }
 
-  // Load tasks directly from SQLite via DataAccessor
-  const { tasks } = await accessor.queryTasks({});
+  // T14680: only the open tasks in the session's scope, never every task row.
+  // Every handoff field below reads only non-terminal in-scope tasks, and the
+  // ranking loads any dependency outside this set by id.
+  const { tasks } = await loadOpenScopeTasks(accessor, session.scope);
+  // Ranking leverage counts open dependents store-wide, as it did over every
+  // row (terminal rows never counted), so a scoped session ranks against all
+  // open tasks; a global one already holds them.
+  const rankingPopulation =
+    tasks.length > 0 &&
+    session.scope.type !== 'global' &&
+    (session.scope.rootTaskId ?? session.scope.epicId)
+      ? (await loadOpenScopeTasks(accessor, undefined)).tasks
+      : tasks;
 
   // Get decisions recorded during this session
   const decisions = await getDecisionLog(projectRoot, { sessionId: options.sessionId });
@@ -132,12 +143,11 @@ export async function computeHandoff(
     tasksCreated: session.tasksCreated ?? [],
     decisionsRecorded: decisions.length,
     nextSuggested: computeNextSuggested(
-      session,
       tasks,
-      (await loadRankingContext(accessor, tasks, { cwd: projectRoot })).ctx,
+      (await loadRankingContext(accessor, rankingPopulation, { cwd: projectRoot })).ctx,
     ),
-    openBlockers: findOpenBlockers(tasks, session),
-    openBugs: findOpenBugs(tasks, session),
+    openBlockers: tasks.filter((t) => t.status === 'blocked').map((t) => t.id),
+    openBugs: tasks.filter((t) => (t.labels ?? []).includes('bug')).map((t) => t.id),
     // GH #1277 — emitted unconditionally. `null` is a recorded answer; an
     // absent key is not, and `cleanHandoff` strips the empty arrays around it
     // so the remainder reads as a complete handoff either way.
@@ -151,102 +161,14 @@ export async function computeHandoff(
 }
 
 /**
- * Compute top-3 next suggested tasks: uncompleted tasks within the session
- * scope, in THE comparator's order (D11161, T12692).
+ * Compute top-3 next suggested tasks: the open in-scope tasks
+ * ({@link loadOpenScopeTasks}), in THE comparator's order (D11161, T12692).
  */
-function computeNextSuggested(
-  session: Session,
-  tasks: Task[],
-  ranking: ScoreTaskContext,
-): string[] {
-  // Filter to tasks in scope
-  const scopeTaskIds = getScopeTaskIds(session, tasks);
-
-  // Get uncompleted tasks in scope
-  const pendingTasks = tasks.filter(
-    (t) =>
-      scopeTaskIds.has(t.id) &&
-      t.status !== 'done' &&
-      t.status !== 'archived' &&
-      t.status !== 'cancelled',
-  );
-
+function computeNextSuggested(openTasks: Task[], ranking: ScoreTaskContext): string[] {
   // T12692: THE comparator (D11161) — band, severity, tiebreak, createdAt, id.
-  const ranked = rankTasks(pendingTasks, ranking).map((r) => r.task);
-
-  // Take top 3
-  return ranked.slice(0, 3).map((t) => t.id);
-}
-
-/**
- * Find tasks with blockers in the session scope.
- */
-function findOpenBlockers(tasks: Task[], session: Session): string[] {
-  const scopeTaskIds = getScopeTaskIds(session, tasks);
-
-  return tasks.filter((t) => scopeTaskIds.has(t.id) && t.status === 'blocked').map((t) => t.id);
-}
-
-/**
- * Find open bugs in the session scope.
- */
-function findOpenBugs(tasks: Task[], session: Session): string[] {
-  const scopeTaskIds = getScopeTaskIds(session, tasks);
-
-  return tasks
-    .filter(
-      (t) =>
-        scopeTaskIds.has(t.id) &&
-        (t.labels ?? []).includes('bug') &&
-        t.status !== 'done' &&
-        t.status !== 'archived' &&
-        t.status !== 'cancelled',
-    )
-    .map((t) => t.id);
-}
-
-/**
- * Get set of task IDs within the session scope.
- */
-function getScopeTaskIds(session: Session, tasks: Task[]): Set<string> {
-  const taskIds = new Set<string>();
-
-  if (session.scope.type === 'global') {
-    for (const t of tasks) {
-      taskIds.add(t.id);
-    }
-    return taskIds;
-  }
-
-  // Epic/task scope: root task and descendants
-  const rootId = session.scope.rootTaskId ?? session.scope.epicId;
-  if (!rootId) {
-    // No root ID, fall back to global
-    for (const t of tasks) {
-      taskIds.add(t.id);
-    }
-    return taskIds;
-  }
-
-  const addDescendants = (taskId: string) => {
-    taskIds.add(taskId);
-    for (const t of tasks) {
-      if (t.parentId === taskId) {
-        addDescendants(t.id);
-      }
-    }
-  };
-
-  addDescendants(rootId);
-
-  // Include explicitTaskIds if present in scope
-  if (session.scope.explicitTaskIds) {
-    for (const id of session.scope.explicitTaskIds) {
-      taskIds.add(id);
-    }
-  }
-
-  return taskIds;
+  return rankTasks(openTasks, ranking)
+    .map((r) => r.task.id)
+    .slice(0, 3);
 }
 
 /**
@@ -271,7 +193,7 @@ export async function persistHandoff(
   handoff: HandoffData,
 ): Promise<void> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await accessor.loadSessions();
+  const sessions = await accessor.loadSessions({ id: sessionId });
 
   // Verify session exists before attempting the INSERT.
   const session = sessions.find((s) => s.id === sessionId);
@@ -320,7 +242,8 @@ export async function getHandoff(
   sessionId: string,
 ): Promise<HandoffData | null> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await accessor.loadSessions();
+  // T14681: read the one row, never the whole table.
+  const sessions = await accessor.loadSessions({ id: sessionId });
 
   // Find session
   const session = sessions.find((s) => s.id === sessionId);
@@ -339,60 +262,55 @@ export async function getHandoff(
   return null;
 }
 
+/** The handoff an ended session carries: its handoffJson, else its debrief's handoff. */
+function readSessionHandoff(session: Session): HandoffData | null {
+  if (typeof session.handoffJson === 'string') {
+    try {
+      return JSON.parse(session.handoffJson) as HandoffData;
+    } catch {
+      // Skip invalid handoff data
+    }
+  }
+  // T4959: debriefJson is a superset containing handoff as a nested field
+  if (typeof session.debriefJson === 'string') {
+    try {
+      const debrief = JSON.parse(session.debriefJson);
+      if (debrief?.handoff) return debrief.handoff as HandoffData;
+    } catch {
+      // Skip invalid debrief data
+    }
+  }
+  return null;
+}
+
 /**
  * Get handoff data for the most recent ended session.
- * Filters by scope if provided.
+ * Filters by scope if provided. Pages through ended sessions (T14453) instead
+ * of loading the whole table.
  */
 export async function getLastHandoff(
   projectRoot: string,
   scope?: { type: string; epicId?: string; rootTaskId?: string },
 ): Promise<{ sessionId: string; handoff: HandoffData } | null> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await accessor.loadSessions();
-
-  // Filter to ended sessions
-  let endedSessions = sessions.filter((s) => s.status === 'ended' && s.endedAt);
-
-  // Filter by scope if provided
-  if (scope) {
-    endedSessions = endedSessions.filter((s) => {
-      if (scope.type === 'global') {
-        return s.scope.type === 'global';
-      }
-      // Match against both epicId and rootTaskId for cross-layer compatibility
-      const scopeRootId = scope.epicId ?? scope.rootTaskId;
-      const sessionRootId = s.scope.rootTaskId ?? s.scope.epicId;
-      return s.scope.type === scope.type && sessionRootId === scopeRootId;
-    });
-  }
-
-  // Sort by endedAt descending (most recent first)
-  endedSessions.sort((a, b) => new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime());
-
-  // Find first with handoff data (check handoffJson, then debriefJson fallback)
-  for (const session of endedSessions) {
-    if (typeof session.handoffJson === 'string') {
-      try {
-        const handoff = JSON.parse(session.handoffJson) as HandoffData;
-        return { sessionId: session.id, handoff };
-      } catch {
-        // Skip invalid handoff data
-      }
-    }
-    // T4959: debriefJson is a superset containing handoff as a nested field
-    if (typeof session.debriefJson === 'string') {
-      try {
-        const debrief = JSON.parse(session.debriefJson);
-        if (debrief?.handoff) {
-          return { sessionId: session.id, handoff: debrief.handoff as HandoffData };
+  const scopeRootId = scope?.epicId ?? scope?.rootTaskId;
+  return findNewestEndedSession(
+    accessor,
+    { withHandoff: true, ...(scope ? { scopeType: scope.type } : {}) },
+    (s) => {
+      if (scope) {
+        if (scope.type === 'global') {
+          if (s.scope.type !== 'global') return null;
+        } else {
+          // Match against both epicId and rootTaskId for cross-layer compatibility
+          const sessionRootId = s.scope.rootTaskId ?? s.scope.epicId;
+          if (s.scope.type !== scope.type || sessionRootId !== scopeRootId) return null;
         }
-      } catch {
-        // Skip invalid debrief data
       }
-    }
-  }
-
-  return null;
+      const handoff = readSessionHandoff(s);
+      return handoff ? { sessionId: s.id, handoff } : null;
+    },
+  );
 }
 
 // =============================================================================
@@ -557,30 +475,31 @@ async function computeChainPosition(
 ): Promise<{ position: number; length: number }> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const sessions = await accessor.loadSessions();
-
-    const sessionMap = new Map(sessions.map((s) => [s.id, s]));
+    // T14680: read each chain link by id, never the whole table.
+    const getSession = async (id: string): Promise<Session | undefined> =>
+      (await accessor.loadSessions({ id })).find((s) => s.id === id);
 
     // Walk backward to find chain start
     let current = sessionId;
     let position = 1;
     const visited = new Set<string>();
+    const startSession = await getSession(sessionId);
+    let session = startSession;
     while (true) {
       visited.add(current);
-      const session = sessionMap.get(current);
       if (!session?.previousSessionId || visited.has(session.previousSessionId)) break;
       current = session.previousSessionId;
       position++;
+      session = await getSession(current);
     }
 
     // Walk forward from chain start to count total length
     let length = position;
-    const startSession = sessionMap.get(sessionId);
     let fwd = startSession?.nextSessionId;
     while (fwd && !visited.has(fwd)) {
       visited.add(fwd);
       length++;
-      const s = sessionMap.get(fwd);
+      const s = await getSession(fwd);
       fwd = s?.nextSessionId ?? undefined;
     }
 

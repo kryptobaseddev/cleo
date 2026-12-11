@@ -12,31 +12,42 @@
  * @see ADR-054
  */
 
+import { existsSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { existsSync } from 'node:fs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 /**
  * Detect if we're running inside a pnpm workspace by walking up
- * from the current script location looking for pnpm-workspace.yaml.
+ * from the starting directory looking for pnpm-workspace.yaml.
+ *
+ * Stops when `dirname` no longer advances (handles POSIX `/`,
+ * Windows drive roots such as `C:\`, and Windows UNC roots).
  */
-function isInsideMonorepo() {
-  let current = __dirname;
-  const root = '/';
+export function isInsideMonorepo(
+  startDir = __dirname,
+  {
+    dirname: dirnameFn = dirname,
+    join: joinFn = join,
+    existsSync: existsSyncFn = existsSync,
+  } = {},
+) {
+  let current = startDir;
 
-  while (current !== root) {
-    const marker = join(current, 'pnpm-workspace.yaml');
-    if (existsSync(marker)) {
+  while (true) {
+    const marker = joinFn(current, 'pnpm-workspace.yaml');
+    if (existsSyncFn(marker)) {
       return true;
     }
-    current = dirname(current);
+    const parent = dirnameFn(current);
+    if (parent === current) {
+      return false;
+    }
+    current = parent;
   }
-
-  return false;
 }
 
 /**
@@ -48,7 +59,7 @@ function isCoreInstalled() {
     const req = createRequire(import.meta.url);
     req.resolve('@cleocode/core/package.json');
     return true;
-  } catch (err) {
+  } catch {
     // ENOTFOUND, MODULE_NOT_FOUND, etc. — core is not installed
     return false;
   }
@@ -103,7 +114,31 @@ function main() {
   }
 }
 
-main();
+/**
+ * Resolve a path through symlinks, falling back to `resolve()` if stat fails.
+ */
+function canonicalPath(p) {
+  const abs = resolve(p);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
 
-// Always exit 0 (non-fatal) — postinstall failures should not block npm install
-process.exit(0);
+/**
+ * True when this script is the process entry point (handles spaces,
+ * Windows drive letters/backslashes, and symlinked installs).
+ */
+function isEntryPoint() {
+  const invoked = process.argv[1];
+  if (!invoked) return false;
+  return canonicalPath(invoked) === canonicalPath(__filename);
+}
+
+if (isEntryPoint()) {
+  main();
+
+  // Always exit 0 (non-fatal) — postinstall failures should not block npm install
+  process.exit(0);
+}

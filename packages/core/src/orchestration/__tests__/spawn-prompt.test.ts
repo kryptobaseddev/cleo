@@ -266,10 +266,11 @@ describe('buildSpawnPrompt — return format contract (T12521)', () => {
     expect(result.prompt).toContain(
       'Implementation <complete|partial|blocked>. manifest:<entryId>',
     );
-    expect(result.prompt).toContain('commits: <sha7,sha7|none>');
-    expect(result.prompt).toContain('gates: <gate>=<pass|fail|skip> ...');
-    expect(result.prompt).toContain('blocker: <≤12 words|none>');
-    expect(result.prompt).toContain('No findings, no diffs, no prose.');
+    expect(result.prompt).toContain('conclusion: <result>');
+    expect(result.prompt).toContain('blocker: <none|why>');
+    expect(result.prompt).toContain('proof: <cmd> => exit <n>|<PR|sha|file>');
+    expect(result.prompt).toContain('≤100 words; no findings or diffs (detail → PR body).');
+    expect(result.prompt).toContain('No proof: line → `cleo done --report` refuses it.');
   });
 
   it('uses the protocol type word on line 1', () => {
@@ -384,6 +385,15 @@ describe('manifest example — one append, the same entry read back (T12521)', (
 });
 
 describe('buildSpawnPrompt — session linkage', () => {
+  it('the shared subagent startup recipe preserves the preallocated claim', () => {
+    const shared = readFileSync(
+      new URL('../../../../skills/skills/_shared/subagent-protocol-base.md', import.meta.url),
+      'utf8',
+    );
+    expect(shared).toContain('preallocated');
+    expect(shared).not.toContain('Always `cleo start` before work');
+    expect(shared).toContain('Do not start another session');
+  });
   it('embeds the session id when provided', () => {
     const result = buildSpawnPrompt({
       task: BASE_TASK,
@@ -392,7 +402,13 @@ describe('buildSpawnPrompt — session linkage', () => {
       sessionId: 'ses_20260417_abc123',
     });
     expect(result.prompt).toContain('ses_20260417_abc123');
-    expect(result.prompt).toContain('Orchestrator Session');
+    expect(result.prompt).toContain('Worker Session');
+    expect(result.prompt).toContain(
+      "export CLEO_SESSION_ID='ses_20260417_abc123' CLEO_AGENT_ID='agent-t9000'",
+    );
+    expect(result.prompt).toContain(
+      'Do not start another session, re-claim the task, or force-claim it',
+    );
   });
 
   it('surfaces a clear notice when no session is available', () => {
@@ -402,7 +418,64 @@ describe('buildSpawnPrompt — session linkage', () => {
       projectRoot: PROJECT_ROOT,
       sessionId: null,
     });
-    expect(result.prompt).toContain('No active orchestrator session');
+    const linkage = result.prompt.split('## Session Linkage')[1]?.split('## ')[0] ?? '';
+    expect(linkage).toContain('No allocated worker session');
+    expect(linkage).toContain('Return blocked to the coordinator');
+    expect(linkage).not.toContain('cleo session start');
+  });
+
+  it('quotes both identity values and preserves a lead role in the per-command export', () => {
+    const workerSession = { sessionId: "ses_'$(printf injected)", agentId: "agent'quoted" };
+    const result = buildSpawnPrompt({
+      task: BASE_TASK,
+      protocol: 'implementation',
+      projectRoot: PROJECT_ROOT,
+      tier: 0,
+      role: 'lead',
+      workerSession: { ...workerSession, role: 'lead' },
+    });
+    const binding = /\*\*Command binding\*\*:.*?`(export [^`]+)`/.exec(result.prompt)?.[1];
+    expect(binding).toBeDefined();
+    const run = spawnSync(
+      'sh',
+      ['-c', `${binding}\nprintf '%s\\n' "$CLEO_SESSION_ID" "$CLEO_AGENT_ID" "$CLEO_AGENT_ROLE"`],
+      { encoding: 'utf8' },
+    );
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(`${workerSession.sessionId}\n${workerSession.agentId}\nlead\n`);
+  });
+
+  it('keeps concurrent workers bound to their allocated identity, separately from the coordinator', () => {
+    for (const id of ['T9011', 'T9012']) {
+      const workerSession = { sessionId: `ses_${id}`, agentId: `allocated-${id}` };
+      const result = buildSpawnPrompt({
+        task: { ...BASE_TASK, id },
+        protocol: 'implementation',
+        tier: 0,
+        projectRoot: PROJECT_ROOT,
+        sessionId: 'legacy-session-must-not-win',
+        agentId: 'legacy-agent-must-not-win',
+        workerSession,
+        coordinatorSessionId: 'ses_coordinator',
+        worktreePath: `/worktrees/project/${id}`,
+      });
+      expect(result.prompt).toContain(`**Worker Session**: \`${workerSession.sessionId}\``);
+      expect(result.prompt).toContain(
+        '**Coordinator Session (reference only)**: `ses_coordinator`',
+      );
+      expect(result.prompt).toContain(
+        `CLEO_SESSION_ID='${workerSession.sessionId}' CLEO_AGENT_ID='${workerSession.agentId}'`,
+      );
+      expect(result.prompt).not.toContain('legacy-session-must-not-win');
+      expect(result.prompt).not.toContain('legacy-agent-must-not-win');
+      expect(result.prompt).not.toContain("CLEO_SESSION_ID='ses_coordinator'");
+      expect(result.prompt).toContain(
+        `If it still reads expired, renew it yourself and carry on: \`cleo claim ${id} --renew\``,
+      );
+      expect(result.prompt).toContain(
+        'Return blocked to the coordinator for handoff only when that renewal is refused',
+      );
+    }
   });
 });
 
@@ -451,6 +524,8 @@ describe('buildSpawnPrompt — agent coordination over AgentMBX (T13943)', () =>
       leadMailbox: 'lead-t9000',
     });
     expect(result.prompt).toContain("Your lead's mailbox: `lead-t9000`");
+    expect(result.prompt).toContain('worker_done --report-path');
+    expect(result.prompt).toContain('do not separately send it through AgentMBX');
     expect(result.prompt).not.toContain('No lead mailbox was given at spawn');
   });
 
@@ -462,6 +537,52 @@ describe('buildSpawnPrompt — agent coordination over AgentMBX (T13943)', () =>
       projectRoot: PROJECT_ROOT,
     });
     expect(result.prompt).not.toContain('## Agent Coordination (AgentMBX)');
+  });
+});
+
+describe('buildSpawnPrompt — tier-0 lead report line under leadWorker.v1 (T14429)', () => {
+  const LINE = '**Report to your lead:** `mbx_send` to `lead-t9000`';
+  const base = {
+    task: BASE_TASK,
+    protocol: 'implementation' as const,
+    projectRoot: PROJECT_ROOT,
+    leadMailbox: 'lead-t9000',
+  };
+  /** Prompt text without the header's per-call `Generated` timestamp. */
+  const build = (input: Parameters<typeof buildSpawnPrompt>[0]): string =>
+    buildSpawnPrompt(input).prompt.replace(/\*\*Generated\*\*: \S+/, '');
+
+  it('tier 0 with the flag on names the lead mailbox in one line', () => {
+    const prompt = build({ ...base, tier: 0, leadWorkerV1: true });
+    const lines = prompt.split('\n').filter((l) => l.includes('lead-t9000'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(LINE);
+    expect(lines[0]).toContain('at most 100 words: conclusion, blocker, proof');
+    expect(lines[0]).toContain('worker_done --report-path');
+    expect(lines[0]).toContain('do not separately send it through AgentMBX');
+    expect(prompt).not.toContain('## Agent Coordination (AgentMBX)');
+  });
+
+  it('tier 0 with the flag off is byte-identical to a prompt without the flag', () => {
+    const off = build({ ...base, tier: 0, leadWorkerV1: false });
+    const absent = build({ ...base, tier: 0 });
+    const noMailbox = build({ ...base, tier: 0, leadMailbox: undefined });
+    expect(off).toBe(absent);
+    expect(off).toBe(noMailbox);
+    expect(off).not.toContain('lead-t9000');
+  });
+
+  it('tier 0 with the flag on but no lead mailbox adds nothing', () => {
+    const on = build({ ...base, tier: 0, leadMailbox: undefined, leadWorkerV1: true });
+    const off = build({ ...base, tier: 0, leadMailbox: undefined });
+    expect(on).toBe(off);
+  });
+
+  it.each([1, 2] as const)('tier %i is unchanged by the flag', (tier) => {
+    const on = build({ ...base, tier, leadWorkerV1: true });
+    const off = build({ ...base, tier });
+    expect(on).toBe(off);
+    expect(on).not.toContain('**Report to your lead:**');
   });
 });
 

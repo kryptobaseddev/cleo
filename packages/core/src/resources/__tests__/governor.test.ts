@@ -82,15 +82,20 @@ describe('computeClassBudget (T11999)', () => {
     expect(computeClassBudget('test-run', makeSample({ someAvg10: 15 }), mac)).toBe(1);
   });
 
-  it('agent-session clamps by MemAvailable and cpus-2', () => {
-    // 60 GB avail, 2 GB headroom, 4 GB/agent → ⌊58/4⌋=14, clamped to cpus-2=14
+  it('agent-session is a lease count: maxSessions, default cpus-2, never free memory (T14283)', () => {
     expect(
       computeClassBudget('agent-session', makeSample({ memAvailableGb: 60 }), BUDGET_OPTS),
     ).toBe(14);
-    // 6 GB avail → ⌊4/4⌋=1
+    // Little free memory (held outside CLEO) no longer narrows it.
     expect(
       computeClassBudget('agent-session', makeSample({ memAvailableGb: 6 }), BUDGET_OPTS),
-    ).toBe(1);
+    ).toBe(14);
+    expect(
+      computeClassBudget('agent-session', makeSample({ memAvailableGb: 6 }), {
+        ...BUDGET_OPTS,
+        agentMaxSessions: 4,
+      }),
+    ).toBe(4);
   });
 
   it('db-heavy defers (0) under backoff-level pressure, else 1', () => {
@@ -356,7 +361,7 @@ describe('heavy classes go through the admission ledger (T13127, T13133)', () =>
     expect(r.deferred).toBe(true);
     if (!r.deferred) return;
     expect(r.memoryPressure).toMatchObject({ score: 40, refuseAbove: 25, resumeAtOrBelow: 15 });
-    expect(r.reason).toMatch(/^memory pressure 40 \(refused above 25, resumes at 15 or below\)/);
+    expect(r.reason).toMatch(/^memory pressure 40 is above 25/);
     expect(r.retryAfterMs).toBe(MEMORY_GATE_RETRY_AFTER_MS);
     expect(readLedger()).toEqual([]); // nothing was started or held
     expect(slotFileCount('test-run')).toBe(0); // and no slot dir exists any more
@@ -377,9 +382,9 @@ describe('heavy classes go through the admission ledger (T13127, T13133)', () =>
     expect(isResourceGrant(r)).toBe(true);
     if (isResourceGrant(r)) await r.release();
     // 40 and 30 refuse; 20 is still refused (latched: not yet down to 15, and
-    // the run does not fit the reclaimable memory); 12 admits; the release
-    // samples once more for its scheduling pass.
-    expect(calls()).toBe(5);
+    // the run does not fit the reclaimable memory); 12 admits. The release
+    // schedules with the last verdict and never samples (T14508).
+    expect(calls()).toBe(4);
     expect(
       lines.filter((l) => l.startsWith('waiting: memory pressure')).length,
     ).toBeGreaterThanOrEqual(3);

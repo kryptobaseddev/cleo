@@ -10,14 +10,20 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  statSync,
   symlinkSync,
+  unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,7 +31,13 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { computeProjectHash, resolveWorktreeRootForHash } from '../paths.js';
 import { destroyWorktree } from '../worktree-destroy.js';
-import { disposeWorktree, unpreservedCommits } from '../worktree-dispose.js';
+import {
+  declaredOutputPaths,
+  disposeWorktree,
+  refuseOutputPath,
+  unpreservedCommits,
+} from '../worktree-dispose.js';
+import { configureWorktreePnpmStore, pnpmProvisioningProbe } from '../worktree-pnpm.js';
 import { pruneWorktrees } from '../worktree-prune.js';
 
 function git(cwd: string, ...args: string[]): string {
@@ -78,6 +90,24 @@ afterEach(() => {
 });
 
 describe('disposeWorktree proof (T13924)', () => {
+  it('a report-only proof leaves the Git index unchanged when file metadata changes', () => {
+    const wt = worktree('T20');
+    const tracked = join(wt, 'a.ts');
+    const stat = statSync(tracked);
+    utimesSync(tracked, stat.atime, new Date(stat.mtimeMs - 60_000));
+    const index = git(wt, 'rev-parse', '--path-format=absolute', '--git-path', 'index');
+    const before = readFileSync(index);
+    const result = disposeWorktree({
+      worktreePath: wt,
+      taskId: 'T20',
+      reason: 'test',
+      dryRun: true,
+    });
+    expect(result).toEqual({ worktreePath: wt, removed: false });
+    expect(readFileSync(index)).toEqual(before);
+    expect(existsSync(wt)).toBe(true);
+  });
+
   it('removes a clean worktree whose commits are on another branch, node_modules and all', () => {
     const wt = worktree('T1');
     mkdirSync(join(wt, 'node_modules', 'dep'), { recursive: true });
@@ -142,6 +172,7 @@ describe('disposeWorktree proof (T13924)', () => {
     expect(r.removed).toBe(false);
     expect(r.unpreserved).toContain(clause);
     expect(r.keptReason).toContain('not proven preserved');
+    expect(r.indeterminate).toBeUndefined();
     expect(existsSync(wt)).toBe(true);
   });
 
@@ -192,6 +223,8 @@ describe('disposeWorktree proof (T13924)', () => {
     writeFileSync(join(dir, 'notes.txt'), 'only copy\n');
     const r = disposeWorktree({ worktreePath: dir, taskId: 'T5', reason: 'test' });
     expect(r.removed).toBe(false);
+    // T14274: a probe that could not answer is marked, so listing says `unknown`.
+    expect(r.indeterminate).toBe(true);
     expect(readFileSync(join(dir, 'notes.txt'), 'utf-8')).toBe('only copy\n');
     // With force too: nothing can be archived, so nothing is removed.
     expect(
@@ -241,6 +274,341 @@ describe('disposeWorktree proof (T13924)', () => {
     });
     expect(probe.archive).toBeUndefined();
     expect(existsSync(join(wt, 'new.ts'))).toBe(true);
+  });
+});
+
+describe("CLEO's pnpm provisioning is regenerable (T14552)", () => {
+  /** A finished worktree as spawn left it: store-dir `.npmrc` plus a store. */
+  function provisioned(taskId: string): string {
+    const wt = worktree(taskId);
+    expect(configureWorktreePnpmStore(wt)).toBe(join(wt, '.pnpm-store'));
+    const files = join(wt, '.pnpm-store', 'v10', 'files', '0a');
+    const index = join(wt, '.pnpm-store', 'v10', 'index', '2c');
+    mkdirSync(files, { recursive: true });
+    mkdirSync(index, { recursive: true });
+    // Real pnpm names: sha512 split 2/126 hex, index 2/62 hex + package.
+    writeFileSync(join(files, 'a'.repeat(126)), 'cached\n');
+    writeFileSync(join(files, `${'b'.repeat(126)}-exec`), 'cached\n');
+    writeFileSync(join(index, `${'c'.repeat(62)}-parseurl@1.3.3.json`), '{}\n');
+    mkdirSync(join(wt, '.pnpm-store', 'v10', 'projects'));
+    symlinkSync(wt, join(wt, '.pnpm-store', 'v10', 'projects', 'deadbeef'));
+    return wt;
+  }
+
+  it('provisioning leaves no untracked file: git status is clean', () => {
+    const wt = provisioned('T30');
+    expect(readFileSync(join(wt, '.npmrc'), 'utf-8')).toBe(
+      `store-dir=${join(wt, '.pnpm-store')}\n`,
+    );
+    expect(git(wt, 'status', '--porcelain')).toBe('');
+  });
+
+  it('a worktree holding only the store-dir .npmrc and its store is proven redundant', () => {
+    const wt = provisioned('T31');
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T31', reason: 'test', dryRun: true });
+    expect(r).toEqual({ worktreePath: wt, removed: false });
+    expect(r.keptReason).toBeUndefined();
+  });
+
+  it('a pre-T14552 untracked .npmrc (not excluded) is proven redundant too', () => {
+    const wt = worktree('T32');
+    writeFileSync(join(wt, '.npmrc'), `store-dir=${join(wt, '.pnpm-store')}\n`);
+    expect(git(wt, 'status', '--porcelain')).toContain('.npmrc');
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T32', reason: 'test', dryRun: true });
+    expect(r.keptReason).toBeUndefined();
+  });
+
+  it('seeded lines match the recorded bytes, even after the main checkout config changes', () => {
+    writeFileSync(join(repo, '.npmrc'), 'auto-install-peers=true\n');
+    const wt = worktree('T33');
+    writeFileSync(join(wt, '.npmrc'), 'auto-install-peers=true\n');
+    configureWorktreePnpmStore(wt);
+    writeFileSync(join(repo, '.npmrc'), 'strict-peer-dependencies=false\n');
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T33', reason: 'test', dryRun: true });
+    expect(r.keptReason).toBeUndefined();
+  });
+
+  it('keeps an unrecorded (pre-record) .npmrc with seeded lines, even when main matches it', () => {
+    writeFileSync(join(repo, '.npmrc'), 'auto-install-peers=true\n');
+    const wt = worktree('T37');
+    writeFileSync(
+      join(wt, '.npmrc'),
+      `auto-install-peers=true\nstore-dir=${join(wt, '.pnpm-store')}\n`,
+    );
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T37', reason: 'test', dryRun: true });
+    expect(r.keptReason).toContain('uncommitted or untracked changes');
+  });
+
+  it.each([
+    ['a blank line added', (store: string) => `\nstore-dir=${store}\n`],
+    ['a trailing blank line', (store: string) => `store-dir=${store}\n\n`],
+    ['the newline dropped', (store: string) => `store-dir=${store}`],
+    ['the store line duplicated', (store: string) => `store-dir=${store}\nstore-dir=${store}\n`],
+  ])('keeps a worktree whose .npmrc differs by %s', (_label, body) => {
+    const wt = provisioned('T38');
+    writeFileSync(join(wt, '.npmrc'), body(join(wt, '.pnpm-store')));
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T38', reason: 'test', dryRun: true });
+    expect(r.keptReason).toBeDefined();
+  });
+
+  it('keeps a worktree whose seeded .npmrc lines were reordered', () => {
+    const wt = worktree('T39');
+    writeFileSync(join(wt, '.npmrc'), 'a=1\nb=2\n');
+    configureWorktreePnpmStore(wt);
+    writeFileSync(join(wt, '.npmrc'), `b=2\na=1\nstore-dir=${join(wt, '.pnpm-store')}\n`);
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T39', reason: 'test', dryRun: true });
+    expect(r.keptReason).toBeDefined();
+  });
+
+  it('keeps a regular FILE named .pnpm-store (the only copy of its content)', () => {
+    const wt = worktree('T40');
+    configureWorktreePnpmStore(wt);
+    writeFileSync(join(wt, '.pnpm-store'), 'not a store: real notes\n');
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T40', reason: 'test', dryRun: true });
+    expect(r.keptReason).toContain('uncommitted or untracked changes');
+  });
+
+  it.each([
+    [
+      'a stray file at the store root',
+      (store: string) => writeFileSync(join(store, 'notes.md'), 'x\n'),
+    ],
+    [
+      'a stray file in a version dir',
+      (store: string) => writeFileSync(join(store, 'v10', 'plan.txt'), 'x\n'),
+    ],
+    [
+      'a foreign file under projects/',
+      (store: string) => {
+        mkdirSync(join(store, 'v10', 'projects', 'feedface'));
+        writeFileSync(join(store, 'v10', 'projects', 'feedface', 'notes.md'), 'x\n');
+      },
+    ],
+    [
+      'a regular file in place of a projects/ symlink',
+      (store: string) => writeFileSync(join(store, 'v10', 'projects', 'cafe'), 'x\n'),
+    ],
+    [
+      'a file left in tmp/',
+      (store: string) => {
+        mkdirSync(join(store, 'v10', 'tmp'));
+        writeFileSync(join(store, 'v10', 'tmp', 'partial'), 'x\n');
+      },
+    ],
+    [
+      'a directory where a content file belongs',
+      (store: string) => mkdirSync(join(store, 'v10', 'files', '0a', 'd'.repeat(126))),
+    ],
+    [
+      'a short hex name under files/',
+      (store: string) => writeFileSync(join(store, 'v10', 'files', '0a', '57539c3ea497'), 'x\n'),
+    ],
+    ['an unknown section', (store: string) => mkdirSync(join(store, 'v10', 'metadata'))],
+    [
+      'a non-hash name under files/',
+      (store: string) => writeFileSync(join(store, 'v10', 'files', '0a', 'draft.ts'), 'x\n'),
+    ],
+    [
+      'a symlink under tmp/',
+      (store: string) => {
+        mkdirSync(join(store, 'v10', 'tmp'));
+        symlinkSync(join(repo, 'a.ts'), join(store, 'v10', 'tmp', 'link'));
+      },
+    ],
+  ])('keeps a .pnpm-store holding %s', (_label, plant) => {
+    const wt = provisioned('T41');
+    plant(join(wt, '.pnpm-store'));
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T41', reason: 'test', dryRun: true });
+    expect(r.keptReason).toBeDefined();
+  });
+
+  it('the foreign file under projects/ survives a real (non-dry-run) disposal', () => {
+    const wt = provisioned('T43');
+    const notes = join(wt, '.pnpm-store', 'v10', 'projects', 'feedface', 'notes.md');
+    mkdirSync(join(wt, '.pnpm-store', 'v10', 'projects', 'feedface'));
+    writeFileSync(notes, 'unique notes\n');
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T43', reason: 'test' });
+    expect(r.removed).toBe(false);
+    expect(readFileSync(notes, 'utf-8')).toBe('unique notes\n');
+  });
+
+  /** The record provisioning wrote in the worktree's git admin dir. */
+  const recordOf = (wt: string) =>
+    join(git(wt, 'rev-parse', '--path-format=absolute', '--git-dir'), 'cleo-provisioned-npmrc');
+
+  it('keeps a .npmrc symlinked to the record, edited through the link', () => {
+    const wt = provisioned('T44');
+    const record = recordOf(wt);
+    expect(readFileSync(record, 'utf-8')).toBe(`store-dir=${join(wt, '.pnpm-store')}\n`);
+    unlinkSync(join(wt, '.npmrc'));
+    symlinkSync(record, join(wt, '.npmrc'));
+    const unique = `store-dir=${join(wt, '.pnpm-store')}\n//r.example/:_authToken=x\n`;
+    writeFileSync(join(wt, '.npmrc'), unique);
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T44', reason: 'test' });
+    expect(r.removed).toBe(false);
+    expect(readFileSync(join(wt, '.npmrc'), 'utf-8')).toBe(unique);
+  });
+
+  it('keeps a .npmrc hardlinked to the record, edited through the link', () => {
+    const wt = provisioned('T45');
+    const record = recordOf(wt);
+    unlinkSync(join(wt, '.npmrc'));
+    linkSync(record, join(wt, '.npmrc'));
+    writeFileSync(join(wt, '.npmrc'), 'registry=https://private.example/\n');
+    expect(readFileSync(record, 'utf-8')).toBe('registry=https://private.example/\n');
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T45', reason: 'test' });
+    expect(r.removed).toBe(false);
+    expect(readFileSync(join(wt, '.npmrc'), 'utf-8')).toBe('registry=https://private.example/\n');
+  });
+
+  it('keeps a worktree whose record was replaced by a symlink into the worktree', () => {
+    const wt = provisioned('T46');
+    const record = recordOf(wt);
+    unlinkSync(record);
+    symlinkSync(join(wt, '.npmrc'), record);
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T46', reason: 'test', dryRun: true });
+    expect(r.keptReason).toBeDefined();
+  });
+
+  /**
+   * Move the worktree's git admin dir to `<wt>/<rel>` (re-pointing `.git` and
+   * `commondir`), so `git rev-parse --git-dir` names a record inside the tree.
+   */
+  function moveAdminInto(wt: string, rel: string): string {
+    const admin = recordOf(wt).replace(/[\\/]cleo-provisioned-npmrc$/, '');
+    const common = git(wt, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+    const target = join(wt, rel);
+    mkdirSync(join(target, '..'), { recursive: true });
+    renameSync(admin, target);
+    writeFileSync(join(target, 'commondir'), `${common}\n`);
+    writeFileSync(join(wt, '.git'), `gitdir: ${target}\n`);
+    expect(recordOf(wt)).toBe(join(target, 'cleo-provisioned-npmrc'));
+    return target;
+  }
+
+  it("a record under a '..cache' directory is inside the worktree: the .npmrc is not proven", () => {
+    const wt = provisioned('T47');
+    moveAdminInto(wt, join('..cache', 'node_modules', 'admin'));
+    expect(pnpmProvisioningProbe(wt)('.npmrc')).toBe(false);
+  });
+
+  it('containment compares realpaths: an in-tree record reached through a symlinked parent', () => {
+    const wt = provisioned('T48');
+    moveAdminInto(wt, join('..cache', 'admin'));
+    const alias = join(base, 'alias');
+    symlinkSync(join(wt, '..'), alias);
+    expect(pnpmProvisioningProbe(join(alias, 'T48'))('.npmrc')).toBe(false);
+  });
+
+  it('a record outside the worktree still proves the .npmrc, through a symlinked parent too', () => {
+    const wt = provisioned('T49');
+    expect(pnpmProvisioningProbe(wt)('.npmrc')).toBe(true);
+    const alias = join(base, 'alias-out');
+    symlinkSync(join(wt, '..'), alias);
+    expect(pnpmProvisioningProbe(join(alias, 'T49'))('.npmrc')).toBe(true);
+  });
+
+  it('keeps a .pnpm-store that is a symlink to another directory', () => {
+    const wt = worktree('T42');
+    configureWorktreePnpmStore(wt);
+    const elsewhere = join(base, 'elsewhere');
+    mkdirSync(join(elsewhere, 'v10', 'files'), { recursive: true });
+    symlinkSync(elsewhere, join(wt, '.pnpm-store'));
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T42', reason: 'test', dryRun: true });
+    expect(r.keptReason).toBeDefined();
+  });
+
+  it('keeps a worktree with a real untracked file beside the provisioning', () => {
+    const wt = provisioned('T34');
+    writeFileSync(join(wt, 'wip.ts'), 'unsaved work\n');
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T34', reason: 'test', dryRun: true });
+    expect(r.keptReason).toContain('uncommitted or untracked changes');
+  });
+
+  it('keeps a worktree whose .npmrc carries a line CLEO did not write', () => {
+    const wt = provisioned('T35');
+    writeFileSync(
+      join(wt, '.npmrc'),
+      `store-dir=${join(wt, '.pnpm-store')}\n//registry.example/:_authToken=secret\n`,
+    );
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T35', reason: 'test', dryRun: true });
+    expect(r.keptReason).toBeDefined();
+    expect(existsSync(wt)).toBe(true);
+  });
+
+  it('a forced archive leaves out the store and the generated .npmrc, and keeps everything else (T14554)', () => {
+    const wt = provisioned('T60');
+    writeFileSync(join(wt, 'untracked.ts'), 'untracked\n');
+    writeFileSync(join(wt, '.env'), 'SECRET=1\n');
+
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T60', reason: 'manual', force: true });
+
+    expect(r.removed).toBe(true);
+    const a = r.archive;
+    if (a === undefined) throw new Error('no archive');
+    const names = git(repo, 'ls-tree', '-r', '--name-only', a.archiveSha).split('\n');
+    expect(names).toContain('untracked.ts');
+    expect(names).toContain('.env');
+    expect(names.filter((n) => n === '.npmrc' || n.startsWith('.pnpm-store/'))).toEqual([]);
+  });
+
+  it('a forced archive leaves out an untracked (pre-T14552) generated .npmrc and store (T14554)', () => {
+    const wt = worktree('T62');
+    writeFileSync(join(wt, '.npmrc'), `store-dir=${join(wt, '.pnpm-store')}\n`);
+    const files = join(wt, '.pnpm-store', 'v10', 'files', '0a');
+    mkdirSync(files, { recursive: true });
+    writeFileSync(join(files, 'a'.repeat(126)), 'cached\n');
+    writeFileSync(join(wt, 'untracked.ts'), 'untracked\n');
+    expect(git(wt, 'status', '--porcelain')).toContain('.npmrc');
+
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T62', reason: 'manual', force: true });
+
+    const a = r.archive;
+    if (a === undefined) throw new Error('no archive');
+    const names = git(repo, 'ls-tree', '-r', '--name-only', a.archiveSha).split('\n');
+    expect(names).toContain('untracked.ts');
+    expect(names.filter((n) => n === '.npmrc' || n.startsWith('.pnpm-store/'))).toEqual([]);
+  });
+
+  it('a forced archive keeps an edited TRACKED store file beside an untracked sibling (T14554)', () => {
+    const wt = worktree('T63');
+    const shard = join(wt, '.pnpm-store', 'v10', 'files', '0a');
+    mkdirSync(shard, { recursive: true });
+    const tracked = join(shard, 'a'.repeat(126));
+    writeFileSync(tracked, 'original\n');
+    git(wt, 'add', '-f', '.pnpm-store');
+    git(wt, 'commit', '-q', '-m', 'track a store file');
+    writeFileSync(tracked, 'edited\n');
+    writeFileSync(join(shard, 'b'.repeat(126)), 'cache\n');
+    const rel = `.pnpm-store/v10/files/0a/${'a'.repeat(126)}`;
+
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T63', reason: 'manual', force: true });
+
+    const a = r.archive;
+    if (a === undefined) throw new Error('no archive');
+    expect(git(repo, 'show', `${a.archiveSha}:${rel}`)).toBe('edited');
+    expect(git(repo, 'ls-tree', '-r', '--name-only', a.archiveSha)).not.toContain('b'.repeat(126));
+  });
+
+  it('a forced archive keeps an untracked .npmrc CLEO did not write, and an unprovisioned store (T14554)', () => {
+    const wt = worktree('T61');
+    writeFileSync(join(wt, '.npmrc'), 'registry=https://example.invalid/\n');
+    mkdirSync(join(wt, '.pnpm-store'));
+    writeFileSync(join(wt, '.pnpm-store', 'notes.txt'), 'mine\n');
+
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T61', reason: 'manual', force: true });
+
+    const a = r.archive;
+    if (a === undefined) throw new Error('no archive');
+    expect(git(repo, 'show', `${a.archiveSha}:.npmrc`)).toBe('registry=https://example.invalid/');
+    expect(git(repo, 'show', `${a.archiveSha}:.pnpm-store/notes.txt`)).toBe('mine');
+  });
+
+  it('keeps a worktree whose .npmrc names another store', () => {
+    const wt = worktree('T36');
+    writeFileSync(join(wt, '.npmrc'), 'store-dir=/shared/store\n');
+    const r = disposeWorktree({ worktreePath: wt, taskId: 'T36', reason: 'test', dryRun: true });
+    expect(r.keptReason).toContain('uncommitted or untracked changes');
   });
 });
 
@@ -331,5 +699,255 @@ describe('pruneWorktrees goes through the engine (T13924)', () => {
     expect(r.quarantinedPaths.sort()).toEqual([dirty, unpushed].sort());
     expect(existsSync(join(dirty, 'wip.ts'))).toBe(true);
     expect(existsSync(join(unpushed, 'w.ts'))).toBe(true);
+  });
+});
+
+describe('detached worktrees and declared build output (T14627)', () => {
+  /** A process-use probe that finds nothing (core supplies the real lsof probe). */
+  const idle = (): null => null;
+  /** Commit and push an ignore file, then add a detached worktree at main's pushed commit. */
+  function detached(name: string): string {
+    writeFileSync(join(repo, '.gitignore'), 'node_modules\n.env\ndist\nnapi/\nsecret/\ntemp/\n');
+    git(repo, 'commit', '-qam', 'ignore build output');
+    git(repo, 'push', '-q', 'origin', 'main');
+    const path = join(wtRoot, name);
+    git(repo, 'worktree', 'add', '-q', '--detach', path, 'main');
+    mkdirSync(join(path, 'dist'));
+    writeFileSync(join(path, 'dist', 'a.js'), 'built\n');
+    mkdirSync(join(path, 'napi'));
+    writeFileSync(join(path, 'napi', 'cant.node'), 'binary\n');
+    return path;
+  }
+
+  /** Declare build output in the main checkout's project context. */
+  function declare(outputPaths: string[]): void {
+    mkdirSync(join(repo, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(repo, '.cleo', 'project-context.json'),
+      JSON.stringify({ build: { outputPaths } }),
+    );
+  }
+
+  it('declared build output does not block disposal; undeclared ignored content does', () => {
+    const wt = detached('release-23');
+    const opts = { worktreePath: wt, taskId: null, reason: 'test', exemptRegenerable: true };
+    expect(disposeWorktree({ ...opts, dryRun: true }).keptReason).toBe(
+      'not proven preserved: ignored content not in the main checkout: napi',
+    );
+    declare(['napi']);
+    mkdirSync(join(wt, 'secret'));
+    writeFileSync(join(wt, 'secret', 'key.pem'), 'only here\n');
+    expect(disposeWorktree({ ...opts, dryRun: true }).keptReason).toBe(
+      'not proven preserved: ignored content not in the main checkout: secret',
+    );
+    // Without the exemption a declaration counts for nothing.
+    expect(
+      disposeWorktree({ ...opts, exemptRegenerable: false, dryRun: true }).keptReason,
+    ).toContain('ignored content not in the main checkout');
+    rmSync(join(wt, 'secret'), { recursive: true });
+    expect(disposeWorktree(opts)).toMatchObject({ removed: true });
+    expect(existsSync(wt)).toBe(false);
+  });
+
+  it('an ingested worker report alone in temp/ does not block disposal (T14688)', () => {
+    declare(['napi']);
+    const wt = detached('release-30');
+    const report = 'Implementation complete.\n';
+    const digest = createHash('sha256').update(report).digest('hex');
+    mkdirSync(join(wt, 'temp'));
+    writeFileSync(join(wt, 'temp', 'cleo-worker-report.txt'), report);
+    const opts = {
+      worktreePath: wt,
+      taskId: null,
+      reason: 'test',
+      exemptRegenerable: true,
+      ingestedReportDigests: [digest],
+    };
+    // Without exemptRegenerable the report keeps it, ingested or not.
+    expect(
+      disposeWorktree({ ...opts, exemptRegenerable: false, dryRun: true }).keptReason,
+    ).toContain('ignored content not in the main checkout');
+    // Anything else in temp/ keeps the whole directory strict.
+    writeFileSync(join(wt, 'temp', 'notes.md'), 'only here\n');
+    expect(disposeWorktree({ ...opts, dryRun: true }).keptReason).toBe(
+      'not proven preserved: ignored content not in the main checkout: temp',
+    );
+    rmSync(join(wt, 'temp', 'notes.md'));
+    // The report beside another ignored non-build file (.env) still keeps it.
+    writeFileSync(join(wt, '.env'), 'SECRET=only-here\n');
+    expect(disposeWorktree({ ...opts, dryRun: true }).keptReason).toBe(
+      'not proven preserved: ignored content not in the main checkout: .env',
+    );
+    rmSync(join(wt, '.env'));
+    expect(disposeWorktree(opts)).toMatchObject({ removed: true });
+    expect(existsSync(wt)).toBe(false);
+  });
+
+  it.each([
+    ['un-ingested (CLEO holds no report)', [] as string[]],
+    ['rejected or partial (CLEO holds another report)', ['0'.repeat(64)]],
+  ])('a %s worker report keeps the worktree (T14688)', (_case, ingested) => {
+    declare(['napi']);
+    const wt = detached('release-31');
+    mkdirSync(join(wt, 'temp'));
+    writeFileSync(join(wt, 'temp', 'cleo-worker-report.txt'), 'Implementation blocked.\n');
+    const r = disposeWorktree({
+      worktreePath: wt,
+      taskId: null,
+      reason: 'test',
+      exemptRegenerable: true,
+      ingestedReportDigests: ingested,
+    });
+    expect(r.removed).toBe(false);
+    expect(r.keptReason).toBe('not proven preserved: worker report not ingested by CLEO: temp');
+    expect(existsSync(join(wt, 'temp', 'cleo-worker-report.txt'))).toBe(true);
+  });
+
+  it('destroy --path disposes a detached worktree by its exact path', async () => {
+    declare(['napi']);
+    const wt = detached('review-hotfix-2');
+    const r = await destroyWorktree(repo, { worktreePath: wt, reason: 'test', inUse: idle });
+    expect(r).toMatchObject({ taskId: null, worktreeRemoved: true, branchDeleted: false });
+    expect(r.error).toBeUndefined();
+    expect(existsSync(wt)).toBe(false);
+  });
+
+  it('destroy --path keeps a detached worktree with unpushed commits', async () => {
+    declare(['napi']);
+    const wt = detached('p0caps-main');
+    commitIn(wt, 'b.ts', 'export const b = 2;\n');
+    const r = await destroyWorktree(repo, { worktreePath: wt, reason: 'test', inUse: idle });
+    expect(r.worktreeRemoved).toBe(false);
+    expect(r.error).toContain('commit(s) on no remote');
+    expect(existsSync(wt)).toBe(true);
+  });
+
+  it('destroy --path refuses the main checkout and an unregistered directory', async () => {
+    const main = await destroyWorktree(repo, { worktreePath: repo, reason: 'test', inUse: idle });
+    expect(main).toMatchObject({ worktreeRemoved: false });
+    expect(main.error).toContain('is the main checkout');
+    expect(existsSync(join(repo, 'a.ts'))).toBe(true);
+    const stray = join(wtRoot, 'stray');
+    mkdirSync(stray);
+    const r = await destroyWorktree(repo, {
+      worktreePath: stray,
+      reason: 'test',
+      inUse: idle,
+    });
+    expect(r.error).toContain('is not a worktree registered with this repository');
+    expect(existsSync(stray)).toBe(true);
+  });
+
+  it('destroy --path keeps a worktree without a process probe, or one the probe finds in use', async () => {
+    declare(['napi']);
+    const wt = detached('release-24');
+    const none = await destroyWorktree(repo, { worktreePath: wt, reason: 'test' });
+    expect(none.worktreeRemoved).toBe(false);
+    expect(none.error).toContain('in use: no process-use probe was supplied');
+    const probed: string[] = [];
+    const busy = await destroyWorktree(repo, {
+      worktreePath: wt,
+      reason: 'test',
+      inUse: (p) => {
+        probed.push(p);
+        return 'a process has its cwd or an open file in the worktree';
+      },
+    });
+    expect(busy.worktreeRemoved).toBe(false);
+    expect(busy.error).toContain('in use: a process has its cwd');
+    expect(probed).toContain(wt);
+    expect(existsSync(wt)).toBe(true);
+  });
+
+  it('destroy --path refuses a registered worktree outside the canonical root', async () => {
+    const sibling = join(base, 'sibling');
+    git(repo, 'worktree', 'add', '-q', '--detach', sibling, 'main');
+    const r = await destroyWorktree(repo, { worktreePath: sibling, reason: 'test', inUse: idle });
+    expect(r.worktreeRemoved).toBe(false);
+    expect(r.error).toContain("is not under this project's worktree root");
+    expect(existsSync(sibling)).toBe(true);
+  });
+
+  it('destroy --path refuses a task worktree and names the task-id command', async () => {
+    const byDir = worktree('T40');
+    const r = await destroyWorktree(repo, { worktreePath: byDir, reason: 'test', inUse: idle });
+    expect(r.error).toContain('cleo worktree destroy T40');
+    const byBranch = join(wtRoot, 'scratch');
+    git(repo, 'worktree', 'add', '-q', '-b', 'fix/T41-x', byBranch);
+    const b = await destroyWorktree(repo, { worktreePath: byBranch, reason: 'test', inUse: idle });
+    expect(b.error).toContain('cleo worktree destroy T41');
+    for (const p of [byDir, byBranch]) expect(existsSync(p)).toBe(true);
+  });
+
+  it('refuses build-output globs that can reach a dotfile, with a clear reason', () => {
+    for (const glob of [
+      '.*',
+      '**/.env',
+      '.env',
+      'packages/.cache',
+      '{.env,x}',
+      'a/[.]env',
+      '!(x)',
+      '@(x)',
+      '/abs/dist',
+      '../up',
+      'a//b',
+      '',
+    ]) {
+      expect(refuseOutputPath(glob), glob).not.toBeNull();
+    }
+    expect(refuseOutputPath('{.env,x}')).toContain('no braces, brackets or extglobs');
+    expect(refuseOutputPath('packages/.env')).toContain("a segment starting with '.' refused");
+    // A wildcard first segment reaches ignored content anywhere (local/key.pem).
+    for (const glob of ['**', '*', '*/dist', '**/__pycache__', 'out?']) {
+      expect(refuseOutputPath(glob), glob).toContain('the first segment must be a literal path');
+    }
+    for (const glob of [
+      'packages/cant/napi',
+      'packages/*/extensions/**/*.js',
+      'packages/**/__pycache__',
+      'packages/*/dist',
+      'dist',
+    ]) {
+      expect(refuseOutputPath(glob), glob).toBeNull();
+    }
+  });
+
+  it('a refused declaration exempts nothing and is named in the keep reason', () => {
+    declare(['napi', '.*', '{.env,x}']);
+    expect(declaredOutputPaths(repo)).toMatchObject({
+      globs: ['napi'],
+      refused: [{ glob: '.*' }, { glob: '{.env,x}' }],
+    });
+    const wt = detached('release-25');
+    writeFileSync(join(wt, '.env'), 'SECRET=only-here\n');
+    const r = disposeWorktree({
+      worktreePath: wt,
+      taskId: null,
+      reason: 'test',
+      exemptRegenerable: true,
+      dryRun: true,
+    });
+    expect(r.keptReason).toContain('ignored content not in the main checkout: .env');
+    expect(r.keptReason).toContain('refused build.outputPaths: .* (');
+    expect(existsSync(wt)).toBe(true);
+  });
+
+  it('a wildcard first-segment declaration never exempts an ignored local key', () => {
+    declare(['**', '*', '*/dist']);
+    expect(declaredOutputPaths(repo).globs).toEqual([]);
+    const wt = detached('release-27');
+    mkdirSync(join(wt, 'secret'));
+    writeFileSync(join(wt, 'secret', 'key.pem'), 'only here\n');
+    const r = disposeWorktree({
+      worktreePath: wt,
+      taskId: null,
+      reason: 'test',
+      exemptRegenerable: true,
+    });
+    expect(r.removed).toBe(false);
+    expect(r.keptReason).toContain('ignored content not in the main checkout');
+    expect(r.keptReason).toContain('the first segment must be a literal path');
+    expect(existsSync(join(wt, 'secret', 'key.pem'))).toBe(true);
   });
 });

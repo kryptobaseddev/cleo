@@ -70,6 +70,12 @@ export const completeCommandArgs = {
     type: 'string',
     description: 'Mandatory justification text for --waive-ac. Captured verbatim in the audit row.',
   },
+  // T14812 — who approved the AC waiver
+  'approved-by': {
+    type: 'string',
+    description:
+      'Who approved the --waive-ac waiver; recorded in .cleo/audit/ac-waiver.jsonl next to the reason.',
+  },
   // T10538 — cancelled-child waiver gate (PM-Core V2 agent-trust)
   'waive-cancelled-children': {
     type: 'string',
@@ -88,12 +94,12 @@ export const completeCommandArgs = {
     description:
       'Fail with E_CONFLICT unless the task updatedAt still equals this version (from cleo show). Guards against completing over a concurrent edit.',
   },
-  // T14053 — `--no-integrate` leaves the task branch and worktree untouched
+  // --no-integrate skips merging; terminal-task cleanup retains branches.
   integrate: {
     type: 'boolean',
     default: true,
     description:
-      'Merge a CLEO-provisioned task/<id> worktree into the local default branch on completion (never pushed). --no-integrate (or CLEO_NO_AUTO_WORKTREE_COMPLETE=1) leaves branch and worktree untouched; cleo done --plan shows the decision.',
+      'Merge a CLEO-provisioned task/<id> worktree into the local default branch on completion (never pushed). --no-integrate (or CLEO_NO_AUTO_WORKTREE_COMPLETE=1) skips merging; proven-safe worktree cleanup still runs and retains branches. cleo done --plan shows the decision.',
   },
 } as const;
 
@@ -119,6 +125,8 @@ export function completeDispatchParams(args: {
     // T10509 — AC-coverage gate waiver path
     waiveAc: str('waive-ac'),
     waiveReason: str('waive-reason'),
+    // T14812 — who approved the AC waiver
+    waiveApprovedBy: str('approved-by'),
     // T10538 — cancelled-child waiver (PM-Core V2 agent-trust)
     cancelledChildWaiverReason: str('waive-cancelled-children'),
     // T11954 (DHQ-071) — depends-edge waiver for stale/over-specified deps
@@ -212,6 +220,9 @@ export const completeCommand = defineCommand({
     // T14053 — the one worktree integration result (merge/skip/refuse).
     if (data?.integration && typeof data.integration === 'object') {
       output['integration'] = data.integration;
+    }
+    if (Array.isArray(data?.worktreeRelease) && data.worktreeRelease.length > 0) {
+      output['worktreeRelease'] = data.worktreeRelease;
     }
 
     cliOutput(output, { command: 'complete', operation: 'tasks.complete' });

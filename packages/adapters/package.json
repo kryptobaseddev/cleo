@@ -1,14 +1,22 @@
 {
   "name": "@cleocode/adapters",
-  "version": "2026.10.27",
+  "version": "2026.12.3",
   "description": "Unified provider adapters for CLEO (Claude Code, OpenCode, Cursor)",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
+    "./orca-execution": {
+      "types": "./dist/orca-execution.d.ts",
+      "import": "./dist/orca-execution.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./manifests": {
+      "types": "./src/manifests.ts",
+      "import": "./dist/manifests.js"
     },
     "./heavy-command-hook": {
       "types": "./dist/heavy-command-hook.d.ts",

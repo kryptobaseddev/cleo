@@ -34,7 +34,11 @@ import type {
   MergedCleanupOpts,
   MergedCleanupResult,
 } from '@cleocode/contracts';
-import { computeProjectHash, resolveWorktreeRootForHash } from '@cleocode/paths';
+import {
+  boundedExecOptions,
+  computeProjectHash,
+  resolveWorktreeRootForHash,
+} from '@cleocode/paths';
 import {
   disposeWorktree,
   napiRemoveDir,
@@ -45,8 +49,9 @@ import {
 } from '@cleocode/worktree';
 import { discoveryEnv } from '../git/work-tree.js';
 import { appendWorktreeAuditEntry, resolveWorktreeAuditActor } from './audit.js';
+import { ingestedWorkerReports, worktreeInUseProbe } from './in-use-probe.js';
 import { enumerateWorktrees } from './list.js';
-import { loadTaskEvidence, worktreeInUseProbe } from './prune.js';
+import { loadTaskEvidence } from './prune.js';
 
 /** `task/T123` or `task/T123-slug`: the task id a branch belongs to. */
 const TASK_BRANCH = /^task\/(T\d+)(?:[-/]|$)/;
@@ -60,14 +65,18 @@ const REMOTE_DELETE_BATCH = 50;
 /** Run git in `cwd`; stdout trimmed, or `null` on any failure. */
 function git(cwd: string, args: string[]): string | null {
   try {
-    return execFileSync('git', ['-C', cwd, ...args], {
-      // T14189: `-C` does not override an inherited GIT_DIR / GIT_INDEX_FILE.
-      env: discoveryEnv(),
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 120_000,
-      maxBuffer: 64 * 1024 * 1024,
-    }).trim();
+    return execFileSync(
+      'git',
+      ['-C', cwd, ...args],
+      boundedExecOptions({
+        // T14189: `-C` does not override an inherited GIT_DIR / GIT_INDEX_FILE.
+        env: discoveryEnv(),
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 120_000,
+        maxBuffer: 64 * 1024 * 1024,
+      }),
+    ).trim();
   } catch {
     return null;
   }
@@ -278,9 +287,16 @@ export async function cleanupMergedWork(
     registered = [];
   }
   const removedPaths = new Set<string>();
-  for (const wt of registered) {
+  // T14688: a worker's temp/ report counts as redundant only once CLEO holds it.
+  const canonicalTaskWorktrees = registered.filter(
+    (wt) => dirname(wt.path) === worktreeRoot && /^T\d+$/.test(basename(wt.path)),
+  );
+  const reports = await ingestedWorkerReports(
+    root,
+    canonicalTaskWorktrees.map((wt) => wt.path),
+  );
+  for (const wt of canonicalTaskWorktrees) {
     const taskId = basename(wt.path);
-    if (dirname(wt.path) !== worktreeRoot || !/^T\d+$/.test(taskId)) continue;
     if (!(await inScope(taskId))) continue;
     if (wt.locked) {
       keep(result.worktrees, wt.path, taskId, 'git-locked');
@@ -311,7 +327,8 @@ export async function cleanupMergedWork(
         evidence,
         // A merged, clean worktree may drop rebuildable output.
         exemptRegenerable: true,
-        inUse: worktreeInUseProbe(root, taskId),
+        ingestedReportDigests: reports(wt.path),
+        inUse: worktreeInUseProbe(readWorktreeTaskLock, root, taskId),
         dryRun,
         probe,
       });
@@ -591,8 +608,11 @@ function leasedRemoteDelete(root: string, items: readonly MergedCleanupItem[]): 
   for (const it of items) args.push(`:refs/heads/${it.target}`);
   // A rejected ref fails the push; its porcelain report is still on stdout.
   const out =
-    spawnSync('git', args, { encoding: 'utf8', timeout: 120_000, env: discoveryEnv() }).stdout ??
-    '';
+    spawnSync(
+      'git',
+      args,
+      boundedExecOptions({ encoding: 'utf8', timeout: 120_000, env: discoveryEnv() }),
+    ).stdout ?? '';
   const deleted = new Set<string>();
   for (const line of lines(out)) {
     const [flag, refs] = line.split('\t');
@@ -619,7 +639,12 @@ function openPrHeads(root: string): Set<string> | null {
         '--jq',
         '.[].headRefName',
       ],
-      { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 },
+      boundedExecOptions({
+        cwd: root,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60_000,
+      }),
     );
     return new Set(lines(out));
   } catch {

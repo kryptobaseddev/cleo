@@ -15,7 +15,7 @@
  */
 
 import type { WorktreeIntegrationPlan } from './branch-lock.js';
-import type { VerificationGate } from './task.js';
+import type { ClosureWaiver, VerificationGate } from './task.js';
 
 /**
  * Where a task's implemented change set was found, first match wins.
@@ -79,6 +79,12 @@ export type DonePlanBlockerCode =
   /** A `depends` edge points at a task that is not terminal; complete refuses (T14036). */
   | 'dependency-unresolved'
   | 'epic-rollup'
+  /**
+   * A cancelled child of the task needs an audited
+   * `--waive-cancelled-children "<reason>"` (or a done replacement) before the
+   * parent closes; the rollup itself counts it as settled (T14426, T14266).
+   */
+  | 'cancelled-child-waiver'
   | 'run-from-worktree'
   | 'checkout-required'
   | 'evidence-refused'
@@ -337,6 +343,8 @@ export interface DonePlan {
   needsSatisfies: string[];
   /** Blockers, ordered: the first is the one to clear first. */
   blockers: DonePlanBlocker[];
+  /** Closure waivers on the task (T14812); each cleared its blocker. */
+  waivers?: ClosureWaiver[];
   /**
    * D11151: `implemented` evidence (with its criterion links) for each of the
    * task's earlier own-branch PRs, recorded as separate attempts before the

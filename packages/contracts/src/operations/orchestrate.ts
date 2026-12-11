@@ -12,9 +12,7 @@
  * @task T890 — orchestrate.plan deterministic wave+worker plan
  */
 
-/**
- * Common orchestration types
- */
+import type { SpawnProtocolResolution, SpawnWorkerSession } from '../spawn-types.js';
 
 /**
  * A single execution wave grouping tasks by dependency depth.
@@ -554,6 +552,10 @@ export interface OrchestrateSpawnParams {
 export interface OrchestrateSpawnResult {
   /** Task ID the spawn is about (mirrors `task.id`). @task T963 */
   taskId: string;
+  /** Allocated worker identity, preserved for Orca and other execution backends. */
+  workerSession?: SpawnWorkerSession;
+  /** Coordinator session for correlation only, never a worker binding. */
+  coordinatorSessionId?: string | null;
   /**
    * Fully-resolved spawn prompt, copy-pastable into any LLM runtime
    * (Claude, GPT-4, Gemini, open-source). Primary payload every caller
@@ -577,7 +579,7 @@ export interface OrchestrateSpawnResult {
    * @task T13494
    */
   persona: string;
-  /** Role the agent will execute as (`orchestrator` | `lead` | `worker`). @task T963 */
+  /** Coordination role for guidance; execution privileges come from workerSession.role. @task T963 */
   role: string;
   /** Tier of the rendered prompt (0/1/2). @task T963 */
   tier: 0 | 1 | 2;
@@ -613,6 +615,8 @@ export interface OrchestrateSpawnResult {
     promptChars: number;
     /** Protocol phase the prompt was rendered for. @task T963 */
     protocol: string;
+    /** Protocol authority and conflicting task signals. */
+    protocolResolution?: SpawnProtocolResolution;
     /** ISO 8601 timestamp when the payload was generated. @task T963 */
     generatedAt: string;
     /** Pinned composer contract version. @task T963 */
@@ -625,8 +629,7 @@ export interface OrchestrateSpawnResult {
    */
   protocolType: string;
   /**
-   * Active session id threaded into the prompt, or `null` when the
-   * orchestrator had no active session at spawn time.
+   * Allocated worker session id, retained for legacy consumers.
    * @task T963
    */
   sessionId: string | null;
@@ -838,4 +841,503 @@ export interface OrchestrateReportResult {
     /** Total entries across all groups (before pagination). @task T10631 */
     totalEntries: number;
   };
+}
+
+// ---------------------------------------------------------------------------
+// Lead/worker split (epic T14351)
+//
+// A lead plans and delegates; workers do the work and report back. The lead's
+// write and network tools are stripped so it cannot do the work itself, and a
+// worker's report must carry proof the lead can check. Gated by the config key
+// `orchestrate.leadWorker.v1` (default off).
+// ---------------------------------------------------------------------------
+
+/**
+ * Tools a lead is denied under the lead/worker split: every tool that writes
+ * files, runs commands or reaches the network. A lead only reads, plans and
+ * delegates.
+ *
+ * @task T14356
+ * @epic T14351
+ */
+export const LEAD_DENIED_TOOLS = [
+  'Bash',
+  'Edit',
+  'Write',
+  'MultiEdit',
+  'NotebookEdit',
+  'WebFetch',
+  'WebSearch',
+] as const;
+
+/**
+ * One tool name a lead is denied. Member of {@link LEAD_DENIED_TOOLS}.
+ *
+ * @task T14356
+ */
+export type LeadDeniedTool = (typeof LEAD_DENIED_TOOLS)[number];
+
+/**
+ * Whether a provider can remove tools from a spawned lead.
+ *
+ * - `'enforced'` — the provider strips the denied tools; the lead cannot call them.
+ * - `'unsupported'` — the provider cannot strip them. Spawning a lead there with
+ *   the split on is refused with `E_LEAD_TOOLS_UNSTRIPPED`.
+ *
+ * @task T14356
+ */
+export type LeadToolStripSupport = 'enforced' | 'unsupported';
+
+/**
+ * How a lead runs (T14363, owner decision):
+ *
+ * - `interactive` (default): a Claude session in the caller's terminal
+ *   (stdio inherited, not detached). The owner types to it; it asks
+ *   decisions with `AskUserQuestion`.
+ * - `detached`: a background run. Owner decisions go to the owner's AgentMBX
+ *   mailbox as a structured `hitl.request`, and the lead waits there.
+ *
+ * @task T14363
+ */
+export type LeadMode = 'interactive' | 'detached';
+
+/**
+ * Built-in tool an interactive lead may use to ask the owner (T14363).
+ *
+ * @task T14363
+ */
+export const LEAD_ASK_TOOL = 'AskUserQuestion';
+
+/**
+ * A detached lead has no owner channel: the mbx MCP server is not configured
+ * or was refused, so it could never ask the owner and is refused (T14363).
+ *
+ * @task T14363
+ */
+export const E_LEAD_NO_OWNER_CHANNEL = 'E_LEAD_NO_OWNER_CHANNEL';
+
+/**
+ * AgentMBX recipient for owner decisions of a detached lead (T14363).
+ *
+ * @task T14363
+ */
+export const LEAD_OWNER_MAILBOX = 'owner';
+
+/**
+ * AgentMBX MCP server name a lead may load beside the runner (T14423).
+ *
+ * @task T14423
+ */
+export const LEAD_MAILBOX_MCP_SERVER = 'mbx';
+
+/**
+ * The MCP servers a lead spawn loaded (T14423). A lead loads ONLY the runner
+ * ({@link LEAD_RUNNER_MCP_SERVER}) and, when the user configured it, the
+ * AgentMBX server ({@link LEAD_MAILBOX_MCP_SERVER}); every other user MCP
+ * server is shut out, since one with shell or file tools would hand back
+ * what the tool strip removed.
+ *
+ * @task T14423
+ * @epic T14351
+ */
+export interface LeadMcpReport {
+  /** Server names the lead loads, the runner first. */
+  readonly servers: readonly string[];
+  /**
+   * `loaded` when the user-level mbx server was found, validated and passed;
+   * `not-configured` when there is none; `refused` when an entry failed the
+   * checks (not the agentmbx binary, a path inside the project, ...).
+   */
+  readonly mailbox: 'loaded' | 'not-configured' | 'refused';
+  /** Why the mbx entry was refused (with `mailbox: 'refused'`). */
+  readonly warning?: string;
+}
+
+/**
+ * Tool policy applied to a lead spawn under the lead/worker split.
+ *
+ * @task T14356
+ * @epic T14351
+ */
+export interface LeadToolPolicy {
+  /** Tools removed from the lead. Normally {@link LEAD_DENIED_TOOLS}. */
+  deniedTools: readonly LeadDeniedTool[];
+  /** Whether the spawning provider can enforce {@link LeadToolPolicy.deniedTools}. */
+  stripSupport: LeadToolStripSupport;
+}
+
+/**
+ * MCP server name of the lead command runner. The lead reaches it as
+ * {@link LEAD_RUNNER_TOOL}.
+ *
+ * @task T14374
+ */
+export const LEAD_RUNNER_MCP_SERVER = 'cleo-lead';
+
+/**
+ * Tool name the lead command runner serves.
+ *
+ * @task T14374
+ */
+export const LEAD_RUNNER_TOOL_NAME = 'cleo_run';
+
+/**
+ * Provider-qualified name of the lead command runner tool: the one way a lead
+ * without Bash runs a command. It takes an argv array, never a shell string.
+ *
+ * @task T14374
+ * @epic T14351
+ */
+export const LEAD_RUNNER_TOOL = `mcp__${LEAD_RUNNER_MCP_SERVER}__${LEAD_RUNNER_TOOL_NAME}` as const;
+
+/**
+ * Binary the lead command runner may execute.
+ *
+ * @task T14374
+ */
+export type LeadCommandBinary = 'cleo' | 'gh';
+
+/**
+ * How a lead-runner flag is parsed: `boolean` takes no value; `value` takes
+ * the next argv word (which must not start with `-`) or an inline
+ * `--flag=value`.
+ *
+ * @task T14374
+ */
+export type LeadFlagArity = 'boolean' | 'value';
+
+/**
+ * One allowed command, allow-only at every level: the full command path, the
+ * flags it accepts with their arity, how many positional words it takes, and
+ * the flags that must be set. Anything not listed is refused.
+ *
+ * @task T14374
+ */
+export interface LeadCommandRule {
+  /** Full command path after the binary, down to a leaf, e.g. `['review', 'verdict']`. */
+  readonly verb: readonly string[];
+  /** Flags the command accepts, keyed by their full token (`--json`), with arity. */
+  readonly flags?: Readonly<Record<string, LeadFlagArity>>;
+  /** Restrict values of listed value flags; absent entries impose no value restriction. */
+  readonly flagValues?: Readonly<Record<string, readonly string[]>>;
+  /** Most positional words allowed after the path. @defaultValue 0 */
+  readonly positionals?: number;
+  /**
+   * Positional words must be plain numbers (a PR number or run id), so a URL
+   * cannot point the command at another repository.
+   */
+  readonly numericPositionals?: boolean;
+  /** Flags the parse must show set (a boolean set true, a value flag given a value). */
+  readonly requireFlags?: readonly string[];
+}
+
+/**
+ * Global `cleo` output flags (parsed by the CLI entry for every command) that
+ * a lead may add after any allowed `cleo` command.
+ *
+ * @task T14374
+ */
+export const LEAD_CLEO_GLOBAL_FLAGS: Readonly<Record<string, LeadFlagArity>> = {
+  '--json': 'boolean',
+  '--human': 'boolean',
+  '--quiet': 'boolean',
+  '--full': 'boolean',
+  '--verbose': 'boolean',
+  '--summary': 'boolean',
+  '--describe': 'boolean',
+  '--field': 'value',
+  '--fields': 'value',
+  '--output': 'value',
+  '--mvi': 'value',
+};
+
+/**
+ * Commands a lead may run through {@link LEAD_RUNNER_TOOL}: read, plan,
+ * dispatch and review verbs, filing findings as tasks, plus `merge train`
+ * (T14371), which merges only PRs green on their exact head and reviewed per AC. Nothing here edits files,
+ * pushes or answers an owner gate; anything not listed is refused.
+ *
+ * Each rule names a leaf command with no subcommands (checked against the
+ * CLI command manifest), so neither a flag nor a flag value can select a
+ * different subcommand; `briefing` is absent because it has one (`inject`).
+ * `gh` positionals must be numbers, so a URL cannot reach another repo. `orchestrate` lists only its
+ * read/plan/dispatch sub-verbs: never `worktree-complete` (merges),
+ * `approve`/`reject` (owner gate), `lead-runner`, `prune`, `ivtr`,
+ * `bootstrap` or `conduit-*`. `gh` takes no `--repo`, `--web`, `--watch`,
+ * `--body-file`, `--edit-last` or `--delete-last`; a comment is `--body` text.
+ *
+ * @task T14374
+ * @epic T14351
+ */
+export const LEAD_COMMAND_ALLOWLIST: Readonly<
+  Record<LeadCommandBinary, readonly LeadCommandRule[]>
+> = {
+  cleo: [
+    { verb: ['orchestrate', 'start'], positionals: 1 },
+    {
+      verb: ['orchestrate', 'status'],
+      positionals: 1,
+      flags: { '--epic': 'value', '--merge-queue': 'boolean' },
+    },
+    { verb: ['orchestrate', 'dashboard'], flags: { '--window': 'value' } },
+    { verb: ['orchestrate', 'roll-up'], positionals: 1, flags: { '--wave': 'value' } },
+    {
+      verb: ['orchestrate', 'analyze'],
+      positionals: 1,
+      flags: { '--mode': 'value', '--tasks': 'value' },
+    },
+    {
+      verb: ['orchestrate', 'ready'],
+      positionals: 1,
+      flags: { '--ignore-deps-validate': 'boolean', '--via': 'value' },
+    },
+    {
+      verb: ['orchestrate', 'report'],
+      positionals: 1,
+      flags: { '--page': 'value', '--page-size': 'value' },
+    },
+    { verb: ['orchestrate', 'next'], positionals: 1 },
+    {
+      verb: ['orchestrate', 'waves'],
+      positionals: 1,
+      flags: { '--via': 'value', '--hide-completed': 'boolean' },
+    },
+    { verb: ['orchestrate', 'plan'], positionals: 1, flags: { '--tier': 'value' } },
+    {
+      verb: ['orchestrate', 'spawn'],
+      positionals: 1,
+      flags: {
+        '--protocol': 'value',
+        '--tier': 'value',
+        '--scope': 'value',
+        '--orchestrator-defer': 'boolean',
+        '--lead-mbx': 'value',
+        '--base': 'value',
+        '--include-deps': 'boolean',
+        '--resume': 'boolean',
+      },
+    },
+    {
+      verb: ['orchestrate', 'validate'],
+      positionals: 1,
+      flags: { '--file': 'value', '--manifest': 'boolean' },
+    },
+    { verb: ['orchestrate', 'context'], positionals: 1 },
+    { verb: ['orchestrate', 'parallel'], positionals: 2, flags: { '--wave': 'value' } },
+    { verb: ['orchestrate', 'unblock'] },
+    { verb: ['orchestrate', 'classify'], positionals: 1 },
+    { verb: ['orchestrate', 'fanout-status'], flags: { '--manifest-entry-id': 'value' } },
+    { verb: ['orchestrate', 'handoff'], positionals: 1, flags: { '--protocol': 'value' } },
+    {
+      verb: ['orchestrate', 'spawn-execute'],
+      positionals: 1,
+      flags: { '--base': 'value', '--adapter': 'value' },
+    },
+    { verb: ['orchestrate', 'fanout'], positionals: 1, flags: { '--tasks': 'value' } },
+    { verb: ['orchestrate', 'pending'] },
+    {
+      verb: ['add'],
+      positionals: 1,
+      flags: {
+        '--type': 'value',
+        '--parent': 'value',
+        '--description': 'value',
+        '--acceptance': 'value',
+      },
+      flagValues: { '--type': ['task'] },
+      requireFlags: ['--type', '--parent', '--acceptance'],
+    },
+    {
+      verb: ['show'],
+      positionals: 50,
+      flags: { '--history': 'boolean', '--relations': 'boolean' },
+    },
+    {
+      verb: ['find'],
+      positionals: 1,
+      flags: {
+        '--id': 'value',
+        '--exact': 'boolean',
+        '--fuzzy': 'boolean',
+        '--status': 'value',
+        '--in': 'value',
+        '--include-archive': 'boolean',
+        '--limit': 'value',
+        '--all': 'boolean',
+        '--offset': 'value',
+        '--kind': 'value',
+        '--urgent': 'boolean',
+        '--label': 'value',
+        '--parent': 'value',
+      },
+    },
+    {
+      verb: ['list'],
+      flags: {
+        '--include-archive': 'boolean',
+        '--parent': 'value',
+        '--status': 'value',
+        '--priority': 'value',
+        '--type': 'value',
+        '--severity': 'value',
+        '--kind': 'value',
+        '--phase': 'value',
+        '--label': 'value',
+        '--limit': 'value',
+        '--offset': 'value',
+        '--all': 'boolean',
+      },
+    },
+    { verb: ['review', 'packet'], positionals: 1, flags: { '--task': 'value' } },
+    { verb: ['review', 'check'], positionals: 1, flags: { '--task': 'value', '--ac': 'value' } },
+    {
+      verb: ['review', 'verdict'],
+      positionals: 1,
+      flags: {
+        '--task': 'value',
+        '--ac': 'value',
+        '--met': 'boolean',
+        '--unmet': 'boolean',
+        '--reason': 'value',
+        '--packet': 'value',
+        '--answers': 'value',
+      },
+    },
+    {
+      verb: ['done'],
+      flags: { '--from-merge': 'value', '--dry-run': 'boolean' },
+      requireFlags: ['--from-merge', '--dry-run'],
+    },
+    {
+      verb: ['memory', 'find'],
+      positionals: 1,
+      flags: {
+        '--type': 'value',
+        '--docs': 'boolean',
+        '--history': 'boolean',
+        '--pattern-type': 'value',
+        '--min-confidence': 'value',
+        '--actionable': 'boolean',
+        '--limit': 'value',
+        '--agent': 'value',
+      },
+    },
+    { verb: ['memory', 'fetch'], positionals: 50 },
+    { verb: ['session', 'status'] },
+    {
+      verb: ['decide', 'ask'],
+      flags: {
+        '--state': 'value',
+        '--question': 'value',
+        '--noul': 'value',
+        '--timeout-ms': 'value',
+        '--profile': 'value',
+      },
+    },
+    { verb: ['merge', 'train'], flags: { '--dry-run': 'boolean', '--execute': 'boolean' } },
+  ],
+  gh: [
+    {
+      verb: ['pr', 'view'],
+      positionals: 1,
+      numericPositionals: true,
+      flags: { '--json': 'value', '--jq': 'value', '--template': 'value', '--comments': 'boolean' },
+    },
+    {
+      verb: ['pr', 'list'],
+      flags: {
+        '--state': 'value',
+        '--limit': 'value',
+        '--search': 'value',
+        '--label': 'value',
+        '--author': 'value',
+        '--base': 'value',
+        '--head': 'value',
+        '--draft': 'boolean',
+        '--json': 'value',
+        '--jq': 'value',
+      },
+    },
+    {
+      verb: ['pr', 'checks'],
+      positionals: 1,
+      numericPositionals: true,
+      flags: { '--json': 'value', '--jq': 'value', '--required': 'boolean' },
+    },
+    {
+      verb: ['pr', 'diff'],
+      positionals: 1,
+      numericPositionals: true,
+      flags: { '--name-only': 'boolean', '--patch': 'boolean', '--color': 'value' },
+    },
+    {
+      verb: ['pr', 'comment'],
+      positionals: 1,
+      numericPositionals: true,
+      flags: { '--body': 'value' },
+      requireFlags: ['--body'],
+    },
+    {
+      verb: ['run', 'list'],
+      flags: {
+        '--branch': 'value',
+        '--workflow': 'value',
+        '--limit': 'value',
+        '--status': 'value',
+        '--commit': 'value',
+        '--event': 'value',
+        '--user': 'value',
+        '--json': 'value',
+        '--jq': 'value',
+      },
+    },
+    {
+      verb: ['run', 'view'],
+      positionals: 1,
+      numericPositionals: true,
+      flags: {
+        '--log': 'boolean',
+        '--log-failed': 'boolean',
+        '--job': 'value',
+        '--attempt': 'value',
+        '--verbose': 'boolean',
+        '--exit-status': 'boolean',
+        '--json': 'value',
+        '--jq': 'value',
+      },
+    },
+  ],
+};
+
+/**
+ * One piece of proof backing a worker's conclusion: a command it ran with its
+ * exit code, an artifact it produced (a PR url, a file path, a commit sha), or
+ * both. A proof entry with no field set proves nothing and is rejected with
+ * `E_WORKER_REPORT_PROOF`.
+ *
+ * @task T14356
+ */
+export interface WorkerProof {
+  /** Command the worker ran, verbatim. */
+  command?: string;
+  /** Exit code of {@link WorkerProof.command}. */
+  exitCode?: number;
+  /** Artifact the worker produced: a PR url, file path or commit sha. */
+  artifact?: string;
+}
+
+/**
+ * The report a worker returns to its lead: one conclusion, the blocker (or
+ * `null`), and the proof behind the conclusion.
+ *
+ * @task T14356
+ * @epic T14351
+ */
+export interface WorkerReport {
+  /** One-line result of the worker's task. */
+  conclusion: string;
+  /** What stopped the worker, or `null` when nothing did. */
+  blocker: string | null;
+  /** Proof for {@link WorkerReport.conclusion}. Checked by the lead (T14361). */
+  proof: WorkerProof[];
 }

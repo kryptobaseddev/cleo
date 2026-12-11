@@ -11,6 +11,7 @@ import type {
   Task,
   TaskKind,
   TaskPriority,
+  TaskProvenance,
   TaskScope,
   TaskSeverity,
   TaskSize,
@@ -28,7 +29,6 @@ import { CleoError } from '../errors.js';
 import { resolveOrCwd } from '../paths.js';
 import { allocateNextTaskId } from '../sequence/index.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
-import { trackBackgroundOp } from '../store/background-ops.js';
 import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.js';
 import {
   applyAcPlan,
@@ -896,6 +896,19 @@ async function hasNoTasks(cwd: string | undefined, accessor?: DataAccessor): Pro
 }
 
 /**
+ * The identity filing a task (T14718): the caller's bound CLEO session and its
+ * `CLEO_AGENT_ID`, or `null` when neither is known. Never the newest active
+ * session: an unbound caller is attributed to nobody (T12500).
+ */
+async function resolveFiler(cwd?: string): Promise<TaskProvenance | null> {
+  const { resolveBoundSessionId } = await import('../store/session-store.js');
+  const sessionId = await resolveBoundSessionId(cwd);
+  const agentId = process.env['CLEO_AGENT_ID'] || null;
+  if (sessionId === null && agentId === null) return null;
+  return { createdBy: agentId, modifiedBy: null, sessionId };
+}
+
+/**
  * Add a new task to the todo file.
  * @task T4460
  */
@@ -1718,6 +1731,13 @@ export async function addTask(
     task.completedAt = now;
   }
 
+  // T14718: record the filer. The session (and CLEO_AGENT_ID) that runs `add`
+  // is the task's author for review purposes (`reviewAuthors`), so a task a
+  // coordinator files and a worker delivers without claiming still has a
+  // provable author, and the filer can never review it.
+  const filer = await resolveFiler(cwd);
+  if (filer !== null) task.provenance = filer;
+
   // Auto-initialize verification metadata on task creation (T061).
   // Only for non-epic tasks when verification is enabled in config.
   // Epics are containers and do not go through verification gates themselves.
@@ -1750,6 +1770,8 @@ export async function addTask(
       }
     }
   }
+
+  const graph = await import('../memory/graph-auto-populate.js').catch(() => undefined);
 
   // Wrap all writes in a transaction for TOCTOU safety (T023)
   const createdAcceptanceCriteriaIds: string[] = [];
@@ -1867,10 +1889,19 @@ export async function addTask(
       action: 'task_created',
       taskId,
       actor: 'system',
+      ...(task.provenance?.sessionId ? { sessionId: task.provenance.sessionId } : {}),
       details: {
         title: options.title,
         status,
         priority,
+        pipelineStage: {
+          value: resolvedPipelineStage,
+          source: options.pipelineStage
+            ? 'explicit'
+            : resolvedParentForStage?.pipelineStage === resolvedPipelineStage
+              ? 'inherited'
+              : 'default',
+        },
         ...(severityAttestation
           ? { severityAttestation: { ...severityAttestation, status: 'committed' } }
           : {}),
@@ -1903,25 +1934,14 @@ export async function addTask(
         after: { profile },
       });
     }
-    // T945 Stage A — mint a `task:T###` brain graph node at creation, not at
-    // completion. Lazy registration defers execution until the actual outer commit,
-    // including batch transactions; rollback never starts these graph effects.
-    // Tracked (T10490) so the test harness can flush it before tearing down the
-    // shared SQLite singleton; production still runs it fully detached.
-    trackBackgroundOp(() =>
-      import('../memory/graph-auto-populate.js')
-        .then(({ ensureTaskNode }) =>
-          ensureTaskNode(resolveOrCwd(cwd), taskId, options.title, {
-            status,
-            priority,
-            type: taskType,
-            ...(parentId ? { parentId } : {}),
-          }),
-        )
-        .catch(() => {
-          /* Graph population is best-effort — never fail addTask. */
-        }),
-    );
+    // Commit the graph node with the task: a later writer cannot strand this
+    // projection after the success envelope, and outer rollback removes both.
+    await graph?.ensureTaskNode(resolveOrCwd(cwd), taskId, options.title, {
+      status,
+      priority,
+      type: taskType,
+      ...(parentId ? { parentId } : {}),
+    });
   });
 
   if (duplicateBypass) {

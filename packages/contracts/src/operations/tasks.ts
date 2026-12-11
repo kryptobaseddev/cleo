@@ -52,7 +52,7 @@ import type {
   TaskPlanResult,
   TaskTreeNode,
   TaskView,
-} from '../tasks.js';
+} from '../tasks/index.js';
 import type { DocsType } from './docs.js';
 import type { JsonSchema, OperationInputContract } from './input-contract.js';
 
@@ -236,13 +236,11 @@ export interface TasksCurrentResult {
   sessionId?: string;
 }
 
-// tasks.show (with optional history/ivtrHistory/relations flags)
+// tasks.show (with optional history/relations flags)
 export interface TasksShowParams {
   taskId: string;
   /** When true, include task change history. */
   history?: boolean;
-  /** When true, include IVTR phase history. */
-  ivtrHistory?: boolean;
   /** When true, include expanded relation/doc ID lists alongside compact counts. */
   relations?: boolean;
 }
@@ -1703,6 +1701,11 @@ export interface TasksCompleteQueryParams {
    * @task T10509
    */
   waiveReason?: string;
+  /**
+   * Who approved the {@link waiveAc} waiver (T14812); recorded in the audit row.
+   * Optional, so existing callers keep working.
+   */
+  waiveApprovedBy?: string;
   /**
    * Reason for waiving the `E_CANCELLED_CHILD_NO_WAIVER` gate (PM-Core V2
    * design-point 4). When the parent has `cancelled` children, completion is

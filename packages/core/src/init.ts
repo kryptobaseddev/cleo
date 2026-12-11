@@ -40,32 +40,26 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
-import {
-  appendFile,
-  copyFile,
-  lstat,
-  mkdir,
-  readFile,
-  symlink,
-  unlink,
-  writeFile,
-} from 'node:fs/promises';
-import { platform } from 'node:os';
+import { appendFile, copyFile, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { Provider } from '@cleocode/caamp';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { GitHookInstallOptions } from '@cleocode/contracts/git-hooks.js';
 import { isAbsolutePath } from '@cleocode/paths';
 import { classifyProject, type ProjectClassification } from './discovery.js';
+import {
+  scanTrackedCleoRuntimeFiles,
+  trackedCleoRuntimeWarning,
+} from './doctor/cleo-runtime-tracking.js';
 import { CleoError } from './errors.js';
 import { resolveGitDir, resolveHooksDir } from './git/hooks-install.js';
 import { ensureGitHooks, MANAGED_HOOKS } from './hooks.js';
 import { ensureInjection } from './injection.js';
 import { writeMemoryBridge } from './memory/memory-bridge.js';
 import { migrateAgentOutputs } from './migration/agent-outputs.js';
+import type { MbxRunner } from './orchestrate/agentmbx.js';
 import { pushWarning } from './output.js';
 import {
-  getAgentsHome,
   getCleoDir,
   getCleoDirAbsolute,
   getCleoHome,
@@ -76,7 +70,7 @@ import {
   resolveCleoDir,
   worktreeScope,
 } from './paths.js';
-import { captureProjectScope } from './project-scope.js';
+import { captureProjectScope, readProjectInfoAtDirectory } from './project-scope.js';
 // Shared utility imports
 import {
   ensureBrainDb,
@@ -121,6 +115,11 @@ export interface InitOptions extends Pick<GitHookInstallOptions, 'allowTrackedHo
    * an identity — neither is ever rewritten.
    */
   newIdentity?: boolean;
+  /**
+   * Runner for the `agentmbx` CLI used to record the lead mailbox (T14379).
+   * Tests inject a fake; default is the real CLI.
+   */
+  agentMbxRunner?: MbxRunner;
   /**
    * Point the registry row at this checkout even though its previous location
    * still exists on this device (T12470). Without it such a checkout is only a
@@ -263,21 +262,13 @@ export interface InitResult {
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
-/**
- * Symlink type for directory symlinks.
- * On Windows, use 'junction' (no admin privileges required).
- * On Unix, use 'dir'.
- */
-const DIR_SYMLINK_TYPE: 'junction' | 'dir' = platform() === 'win32' ? 'junction' : 'dir';
-
 // ── Init-specific operations ─────────────────────────────────────────
 
 /**
  * Resolve the absolute path to the bundled `seed-agents/` directory inside
  * the `@cleocode/agents` package.
  *
- * Mirrors the multi-candidate resolution pattern used by
- * {@link initAgentDefinition} so the same code path works across all layouts:
+ * Uses a multi-candidate resolution so the same code path works across all layouts:
  *   1. **npm install** — `require.resolve('@cleocode/agents/package.json')`
  *      finds the package under `node_modules/@cleocode/agents/`.
  *   2. **Workspace dev (bundled CLI)** — walks up from `getPackageRoot()`
@@ -430,6 +421,7 @@ export async function installTemplatesAtProjectTier(
         installedFrom: 'seed',
         projectRoot,
         force: true,
+        packagedSeed: true,
       });
       installed.push({
         agentId: result.agentId,
@@ -445,81 +437,6 @@ export async function installTemplatesAtProjectTier(
   }
 
   return { installed, failed, templatesDir };
-}
-
-/**
- * Install cleo-subagent agent definition to ~/.agents/agents/.
- * @task T4685
- */
-export async function initAgentDefinition(created: string[], warnings: string[]): Promise<void> {
-  // Resolve agents package via require.resolve, then workspace/bundled fallback
-  let agentSourceDir: string | null = null;
-  try {
-    const { createRequire } = await import('node:module');
-    const req = createRequire(import.meta.url);
-    const agentsPkgMain = req.resolve('@cleocode/agents/package.json');
-    const agentsPkgRoot = dirname(agentsPkgMain);
-    const candidate = join(agentsPkgRoot, 'cleo-subagent');
-    if (existsSync(candidate)) {
-      agentSourceDir = candidate;
-    }
-  } catch {
-    // Not resolvable via require.resolve — fall through to bundled path
-  }
-
-  if (!agentSourceDir) {
-    const packageRoot = getPackageRoot();
-    const bundled = join(packageRoot, 'agents', 'cleo-subagent');
-    if (existsSync(bundled)) {
-      agentSourceDir = bundled;
-    }
-  }
-
-  if (!agentSourceDir) {
-    warnings.push('agents/cleo-subagent/ not found in package, skipping agent definition install');
-    return;
-  }
-
-  const globalAgentsDir = join(getAgentsHome(), 'agents', 'cleo-subagent');
-  await mkdir(dirname(globalAgentsDir), { recursive: true });
-
-  try {
-    // Check if symlink already exists and points to correct target
-    try {
-      const stat = await lstat(globalAgentsDir);
-      if (stat.isSymbolicLink()) {
-        const { readlink } = await import('node:fs/promises');
-        const currentTarget = await readlink(globalAgentsDir);
-        if (currentTarget === agentSourceDir) {
-          return; // Symlink intact and pointing to correct location
-        }
-        // Stale symlink — remove and recreate
-        await unlink(globalAgentsDir);
-      } else if (stat.isDirectory()) {
-        return; // Copied dir, leave as-is
-      }
-    } catch {
-      // Doesn't exist, proceed to create
-    }
-
-    // Create symlink from ~/.agents/agents/cleo-subagent -> package agents/cleo-subagent/
-    await symlink(agentSourceDir, globalAgentsDir, DIR_SYMLINK_TYPE);
-    created.push('agent: cleo-subagent (symlinked)');
-  } catch (_err) {
-    // If symlink fails (e.g., permissions), try copying
-    try {
-      await mkdir(globalAgentsDir, { recursive: true });
-      const files = readdirSync(agentSourceDir);
-      for (const file of files) {
-        await copyFile(join(agentSourceDir, file), join(globalAgentsDir, file));
-      }
-      created.push('agent: cleo-subagent (copied)');
-    } catch (copyErr) {
-      warnings.push(
-        `Agent definition install: ${copyErr instanceof Error ? copyErr.message : String(copyErr)}`,
-      );
-    }
-  }
 }
 
 /**
@@ -1222,6 +1139,34 @@ function assertInitTargetAllowed(
   if (!alreadyInitialized || opts.force || additiveMapOnly) return;
 
   if (target.isCwd) {
+    // T14549: a clone whose git history tracks the store looks initialized.
+    // --force would re-initialize over it; the repair is to untrack instead.
+    const scan = scanTrackedCleoRuntimeFiles(root);
+    if (scan.state === 'incomplete') {
+      // @sync-invariant none:local-only refuses on an unreadable git index before any store write; never advises --force blind.
+      throw initRefusal(
+        INIT_ERROR_CODES.alreadyInitialized,
+        `Project already initialized at ${root}, and git could not read its index ` +
+          `(${scan.error}), so CLEO cannot tell whether git tracks the store. Repair git ` +
+          'first, then run cleo doctor; do not re-initialize with --force. Nothing was changed.',
+        'cleo doctor',
+        { resolvedRoot: root, gitError: scan.error },
+      );
+    }
+    const tracked = scan.state === 'ok' ? scan.value : [];
+    if (tracked.length > 0) {
+      // @sync-invariant none:local-only refuses on the checkout's git index (tracked .cleo runtime files), before any store write.
+      throw initRefusal(
+        INIT_ERROR_CODES.alreadyInitialized,
+        `Project at ${root} has .cleo runtime files tracked by git (${tracked.join(', ')}), ` +
+          'which a checkout or pull restored. A checkout or pull can replace the live ' +
+          'database while its WAL stays behind and corrupt the store (ADR-013 §9). Untrack ' +
+          'them (files stay on disk), commit, and use the project as is; do not re-initialize ' +
+          'with --force. Nothing was changed.',
+        'cleo doctor --fix',
+        { resolvedRoot: root, tracked },
+      );
+    }
     throw initRefusal(
       INIT_ERROR_CODES.alreadyInitialized,
       `Project already initialized at ${root}. DANGER ZONE: ${FORCE_RESETS}`,
@@ -1731,6 +1676,12 @@ async function scaffoldInitTarget(
     warnings.push(`Git hook installation: ${err instanceof Error ? err.message : String(err)}`);
   }
 
+  // T14549: git-tracked .cleo runtime files corrupt the store on checkout/pull.
+  {
+    const tracked = trackedCleoRuntimeWarning(projRoot);
+    if (tracked) warnings.push(tracked);
+  }
+
   // T4684: Project info (.cleo/project-info.json)
   // T12325 · T12716: a project with no tracked identity records its id in the
   // tracked write-once .cleo/project.json (+ the legacy .cleo/project-id
@@ -1769,6 +1720,21 @@ async function scaffoldInitTarget(
     warnings.push(
       `Project name "${basename(projRoot)}" is now ambiguous: ${retiredProjectId} was registered under the same name. Rename this one with \`cleo project rename <new-name>\`.`,
     );
+  }
+
+  // T14379: with orchestrate.leadWorker.v1 on, record the project's lead
+  // AgentMBX mailbox; without agentmbx, warn and write nothing.
+  try {
+    const { createAgentMbxClient, ensureLeadMailbox } = await import('./orchestrate/agentmbx.js');
+    const lead = await ensureLeadMailbox(
+      projRoot,
+      await readProjectInfoAtDirectory(projRoot, cleoDir),
+      createAgentMbxClient(opts.agentMbxRunner),
+    );
+    if (lead.action === 'recorded') created.push(`lead mailbox: ${lead.leadMailbox.name}`);
+    else if (lead.action === 'skipped') warnings.push(lead.warning);
+  } catch (err) {
+    warnings.push(`AgentMBX lead mailbox: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   // Project context detection (always run during init)
@@ -1832,8 +1798,17 @@ async function scaffoldInitTarget(
     warnings.push(`Contributor dev channel: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // T4685: Agent definition (cleo-subagent)
-  await initAgentDefinition(created, warnings);
+  // T14378: canonical lead + worker agent files for every detected provider.
+  try {
+    const { agentDefinitionReportLines, ensureAgentDefinitions } = await import(
+      './agents/ensure-agent-definitions.js'
+    );
+    const lines = agentDefinitionReportLines(await ensureAgentDefinitions(projRoot));
+    created.push(...lines.applied);
+    warnings.push(...lines.warnings);
+  } catch (err) {
+    warnings.push(`Agent definitions: ${err instanceof Error ? err.message : String(err)}`);
+  }
 
   // Note: Core skills installation is global-only (bootstrapGlobalCleo / installSkillsGlobally).
   // Skills are NOT installed during project-level init — they are installed once globally.

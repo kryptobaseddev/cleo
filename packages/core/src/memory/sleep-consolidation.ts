@@ -13,9 +13,29 @@
  * + credential come from `config.llm.roles.consolidation` →
  * `config.llm.default` → `config.llm.daemon` → implicit fallback, and the
  * matching transport (Anthropic Messages, OpenAI chat-completions, or any
- * future api-mode) is selected automatically. No credential = silent no-op
- * for LLM steps; structural steps still run. All errors are caught and
+ * future api-mode) is selected automatically. All errors are caught and
  * logged — nothing here may block session end.
+ *
+ * ## Structural fallback (no model answered)
+ *
+ * A model answer counts only when it parses into the shape its step expects;
+ * an empty, failed or malformed reply is no answer. When no credential
+ * resolves, or no call returns a usable answer, the run is conservative
+ * (T13063) and reports `degraded: true`. A run that needed no model call
+ * (nothing to judge) is not degraded:
+ *   - Merge duplicates (step 1) evicts nothing: embedding similarity at or
+ *     above the threshold only proposes pairs, and both rows of every pair are
+ *     kept. `mergeDuplicates.degraded` is set when pairs were proposed but no
+ *     usable answer came back. With an answer, only pairs the model marked
+ *     `merge: true` are merged (a `supersedes` chain with a rollback receipt,
+ *     T14639); a pair it did not judge is kept.
+ *   - Prune stale (step 2) evicts nothing: every candidate is kept, because
+ *     only a model may judge which low-quality entries are worth losing.
+ *     `pruneStale.degraded` is set when candidates were kept for this reason,
+ *     even when another step's call was answered. With an answer, only the
+ *     candidates sent to the model are evicted or preserved.
+ *   - Strengthen patterns (step 3) and generate insights (step 4) write
+ *     nothing without a usable answer.
  *
  * ## Configuration
  *
@@ -41,6 +61,7 @@ import type { TransportMessage } from '@cleocode/contracts/llm/normalized-respon
 import type { ContextEngine } from '@cleocode/contracts/memory/context-engine.js';
 import { executeForRole } from '../llm/role-executor.js';
 import { getBrainNativeDb } from '../store/memory-sqlite.js';
+import { brainPageEdges } from '../store/schema/memory-schema.js';
 import { typedAll } from '../store/typed-query.js';
 import { storeLearning } from './learnings.js';
 import { storePattern } from './patterns.js';
@@ -80,6 +101,17 @@ const MAX_RESPONSE_TOKENS = 1024;
 /** Source tag written to brain_observations for sleep-consolidation results. */
 const SLEEP_SOURCE = 'sleep-consolidation';
 
+/** Per-run counts of model calls (T13063). */
+interface LlmTracker {
+  /** Number of {@link callLlm} calls this run made. */
+  attempted: number;
+  /** Number of {@link callLlm} calls in this run that returned a usable (parsed) answer. */
+  answered: number;
+}
+
+/** Most prune candidates sent to the model in one call; only these are judged. */
+const PRUNE_JUDGE_BATCH = 20;
+
 // ============================================================================
 // Internal row types
 // ============================================================================
@@ -93,7 +125,8 @@ interface RawObsRow {
   citation_count: number;
   memory_tier: string | null;
   created_at: string | null;
-  embedding: Buffer | null;
+  /** Float32 vector from `brain_embeddings` (node:sqlite returns BLOBs as Uint8Array). */
+  embedding: Uint8Array | null;
 }
 
 /** Minimal learning row for synthesis queries. */
@@ -126,6 +159,75 @@ export interface MergeDuplicatesResult {
   merged: number;
   /** Number of LLM merge decisions made. */
   llmDecisions: number;
+  /**
+   * Pair merges that failed and were rolled back, leaving both entries
+   * unchanged (T14639).
+   */
+  failed: number;
+  /**
+   * Pairs left unmerged because a `supersedes` edge from the kept to the
+   * evicted observation already exists; its provenance is never overwritten
+   * (T14640).
+   */
+  skipped: number;
+  /**
+   * Why the step failed, or the first pair failure when pairs were rolled
+   * back (T14599, T14639). A failure such as a schema mismatch is reported
+   * here instead of reading as "nothing to merge".
+   */
+  error?: string;
+  /**
+   * True when near-duplicate pairs were proposed but no usable model answer
+   * came back, so both rows of every pair were kept (T13063).
+   */
+  degraded?: boolean;
+}
+
+/**
+ * `provenance` JSON of the `supersedes` edge a near-duplicate merge writes
+ * from the kept observation to the evicted one (T14639). It holds everything
+ * needed to reverse the merge: clear the evicted row's `invalid_at` (it equals
+ * {@link SleepMergeProvenance.invalidAt}), subtract
+ * {@link SleepMergeProvenance.citationsAdded} from the kept row's
+ * `citation_count`, and delete the edge.
+ */
+export interface SleepMergeProvenance {
+  /** Always `sleep-consolidation:merge`. */
+  source: typeof SLEEP_MERGE_PROVENANCE_SOURCE;
+  /** Cosine similarity of the pair's embeddings. */
+  similarity: number;
+  /** Citations moved from the evicted row onto the kept row. */
+  citationsAdded: number;
+  /** The `invalid_at` value set on the evicted row. */
+  invalidAt: string;
+}
+
+/** `source` of every {@link SleepMergeProvenance} record. */
+export const SLEEP_MERGE_PROVENANCE_SOURCE = 'sleep-consolidation:merge';
+
+/**
+ * Thrown when a pair merge failed and its savepoint could not be rolled back
+ * inside a caller's transaction (T14648, T14653). That transaction still holds
+ * the pair's partial writes and only the caller can discard them, so sleep
+ * consolidation runs no further step and this error propagates to the caller,
+ * which must roll its transaction back instead of committing.
+ */
+export class SleepMergeAbortedError extends Error {
+  /**
+   * The merge step's counts at the abort: `merged` is 0 because nothing
+   * committed, and `failed` counts the failed pairs (T14653).
+   */
+  readonly mergeDuplicates: MergeDuplicatesResult;
+
+  /**
+   * @param message - Why the merge aborted, naming the failed pair.
+   * @param mergeDuplicates - The merge step's counts at the abort.
+   */
+  constructor(message: string, mergeDuplicates: MergeDuplicatesResult) {
+    super(message);
+    this.name = 'SleepMergeAbortedError';
+    this.mergeDuplicates = mergeDuplicates;
+  }
 }
 
 /** Count of changes from the prune-stale step. */
@@ -134,6 +236,12 @@ export interface PruneStaleResult {
   pruned: number;
   /** Number of entries the LLM decided to preserve. */
   preserved: number;
+  /**
+   * True when stale candidates existed but no usable model answer came back
+   * (no credential, a failed call, or a malformed reply), so every candidate
+   * was kept and nothing was evicted (T13063).
+   */
+  degraded?: boolean;
 }
 
 /** Count of changes from the strengthen-patterns step. */
@@ -172,6 +280,14 @@ export interface DreamerUpgradeResult {
 export interface SleepConsolidationResult {
   /** Whether the run was enabled and fully attempted. */
   ran: boolean;
+  /**
+   * True when the run made at least one model call and none returned a usable answer
+   * (no credential, or every call failed or was malformed): only the conservative structural
+   * fallback ran (T13063). False when disabled, when a model answered, and when
+   * no step needed a model (nothing to judge). A step that got no usable answer
+   * while others did reports its own flag, such as `pruneStale.degraded`.
+   */
+  degraded: boolean;
   /** Step 1: merge duplicates. */
   mergeDuplicates: MergeDuplicatesResult;
   /** Step 2: prune stale entries. */
@@ -182,6 +298,11 @@ export interface SleepConsolidationResult {
   generateInsights: GenerateInsightsResult;
   /** Steps 5-7: Wave 6 dreamer upgrade (T1146 — surprisal + tree + specialists). */
   dreamerUpgrade?: DreamerUpgradeResult;
+  /**
+   * Why steps 5-7 did not finish, e.g. `E_BRAIN_STORE_MISSING: …` (T14748).
+   * Absent when they ran; `dreamerUpgrade` is then set.
+   */
+  dreamerUpgradeError?: string;
 }
 
 // ============================================================================
@@ -228,26 +349,36 @@ async function loadSleepConfig(projectRoot: string): Promise<SleepConsolidationC
  * 30-second hard deadline via {@link AbortSignal.timeout} prevents open network
  * handles from blocking test process teardown (T753 root cause).
  *
- * Returns `null` when no credential is available or the call fails — callers
- * fall back to structural heuristics.
+ * Returns `null` when no credential is available, the call fails, or the reply
+ * does not parse into a usable answer — callers then keep what they would
+ * have changed (T13063).
  *
+ * @param tracker - Run tracker; counts calls made and calls with a usable answer.
  * @param projectRoot - Project root for config + tier-5 credential lookup.
  * @param systemPrompt - System instruction for the LLM.
  * @param userContent - User message content.
+ * @param parse - Turns the reply into the step's answer, or `null` when it is
+ *   not usable; only a non-null result counts as answered.
  *
  * @task T9320
  */
-async function callLlm(
+async function callLlm<T>(
+  tracker: LlmTracker,
   projectRoot: string,
   systemPrompt: string,
   userContent: string,
-): Promise<string | null> {
+  parse: (raw: string) => T | null,
+): Promise<T | null> {
+  tracker.attempted++;
   const result = await executeForRole(SLEEP_ROLE, systemPrompt, userContent, {
     projectRoot,
     maxTokens: MAX_RESPONSE_TOKENS,
     signal: AbortSignal.timeout(30_000),
   });
-  return result?.content ?? null;
+  const content = result?.content;
+  const answer = content ? parse(content) : null;
+  if (answer !== null) tracker.answered++;
+  return answer;
 }
 
 /**
@@ -305,24 +436,28 @@ function parseJson<T>(text: string): T | null {
  * Compute cosine similarity between two Float32 embedding buffers.
  *
  * Returns 0 when either buffer is null, empty, or different lengths.
- * Embeddings are stored as raw Buffer of 4-byte floats (sqlite-vec format).
+ * Embeddings are stored as raw little-endian 4-byte floats (sqlite-vec format);
+ * node:sqlite returns them as a plain `Uint8Array`, so they are read through a
+ * `DataView` rather than `Buffer` methods.
  *
  * @param a - First embedding buffer.
  * @param b - Second embedding buffer.
  */
-function cosineSimilarity(a: Buffer | null, b: Buffer | null): number {
+function cosineSimilarity(a: Uint8Array | null, b: Uint8Array | null): number {
   if (!a || !b || a.length === 0 || a.length !== b.length) return 0;
 
   const floatCount = Math.floor(a.length / 4);
   if (floatCount === 0) return 0;
+  const viewA = new DataView(a.buffer, a.byteOffset, a.byteLength);
+  const viewB = new DataView(b.buffer, b.byteOffset, b.byteLength);
 
   let dot = 0;
   let normA = 0;
   let normB = 0;
 
   for (let i = 0; i < floatCount; i++) {
-    const va = a.readFloatLE(i * 4);
-    const vb = b.readFloatLE(i * 4);
+    const va = viewA.getFloat32(i * 4, true);
+    const vb = viewB.getFloat32(i * 4, true);
     dot += va * vb;
     normA += va * va;
     normB += vb * vb;
@@ -339,46 +474,76 @@ function cosineSimilarity(a: Buffer | null, b: Buffer | null): number {
 /**
  * Find near-duplicate entries using embedding cosine similarity > 0.85.
  *
- * For each pair above the threshold, asks the LLM whether to keep/merge.
- * The LLM confirms or overrides the merge decision. Kept entry gains the
- * evicted entry's citation count. Duplicates are soft-evicted (invalid_at set).
+ * For each pair above the threshold, asks the LLM whether to merge. Only a
+ * pair the model marks `merge: true` is merged: the kept entry (the model's
+ * `keep`, else the higher-quality one) gains the evicted entry's citation
+ * count, and the duplicate is soft-evicted (invalid_at set).
  *
- * Falls back to structural merge (keep higher quality) when no API key is
- * available or the LLM call fails.
+ * With no usable answer (no credential, a failed call, or a malformed reply)
+ * both rows of every pair are kept and the result is marked `degraded`
+ * (T13063).
+ *
+ * Vectors live in the `brain_embeddings` vec0 table, tagged by model; only
+ * vectors of the current provider's model are comparable (T13740). A query
+ * failure (for example a schema mismatch) propagates to the caller, which
+ * reports it in {@link MergeDuplicatesResult.error} (T14599).
+ *
+ * Each pair merges in one savepoint: the evicted row is invalidated, its
+ * citations move to the kept row, and a `supersedes` edge from the kept node
+ * to the evicted node records a {@link SleepMergeProvenance} from which the
+ * merge can be reversed. A failed pair rolls back, is counted in
+ * {@link MergeDuplicatesResult.failed}, and the first failure is reported in
+ * {@link MergeDuplicatesResult.error} (T14639). A pair whose edge already
+ * exists is left unmerged and counted in {@link MergeDuplicatesResult.skipped},
+ * so the earlier edge's provenance survives. If the rollback itself fails the
+ * step stops and reports the merges already committed (T14640); inside a
+ * caller's transaction nothing has committed, so it throws instead and the
+ * caller must roll its transaction back (T14648).
  *
  * @param projectRoot - Project root for brain.db resolution.
+ * @param tracker - Run tracker for model calls.
  */
-async function stepMergeDuplicates(projectRoot: string): Promise<MergeDuplicatesResult> {
+async function stepMergeDuplicates(
+  projectRoot: string,
+  tracker: LlmTracker,
+): Promise<MergeDuplicatesResult> {
   const { getBrainDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
-  if (!nativeDb) return { merged: 0, llmDecisions: 0 };
+  if (!nativeDb) return { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 };
 
   let merged = 0;
   let llmDecisions = 0;
+  let failed = 0;
+  let skipped = 0;
+  let firstFailure: string | undefined;
+  let rollbackFailure: string | undefined;
+  const drizzle = await getBrainDb(projectRoot);
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
-  // Fetch observations that have embeddings and are active
-  let rows: RawObsRow[];
-  try {
-    rows = typedAll<RawObsRow>(
-      nativeDb.prepare(
-        `
-        SELECT id, title, narrative, quality_score, citation_count, memory_tier, created_at, embedding
-        FROM brain_observations
-        WHERE embedding IS NOT NULL
-          AND invalid_at IS NULL
-          AND memory_tier = 'short'
-        ORDER BY quality_score DESC
-        LIMIT 200
-      `,
-      ),
-    );
-  } catch {
-    return { merged: 0, llmDecisions: 0 };
-  }
+  // `brain.embedding.enabled: false` means no vectors to compare (T13716).
+  const { ensureEmbeddingProvider, getEmbeddingProvider } = await import('./brain-embedding.js');
+  if (!(await ensureEmbeddingProvider(projectRoot)))
+    return { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 };
 
-  if (rows.length < 2) return { merged: 0, llmDecisions: 0 };
+  // Fetch active short-tier observations that have a current-model embedding.
+  const rows = typedAll<RawObsRow>(
+    nativeDb.prepare(
+      `
+      SELECT o.id, o.title, o.narrative, o.quality_score, o.citation_count, o.memory_tier,
+             o.created_at, e.embedding
+      FROM brain_observations o
+      JOIN brain_embeddings e ON e.id = o.id AND e.model = ?
+      WHERE o.invalid_at IS NULL
+        AND o.memory_tier = 'short'
+      ORDER BY o.quality_score DESC
+      LIMIT 200
+    `,
+    ),
+    getEmbeddingProvider()?.model ?? '',
+  );
+
+  if (rows.length < 2) return { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 };
 
   // Build candidate pairs above the similarity threshold
   const pairs: Array<{ a: RawObsRow; b: RawObsRow; similarity: number }> = [];
@@ -391,7 +556,7 @@ async function stepMergeDuplicates(projectRoot: string): Promise<MergeDuplicates
     }
   }
 
-  if (pairs.length === 0) return { merged: 0, llmDecisions: 0 };
+  if (pairs.length === 0) return { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 };
 
   // Ask the LLM for a batch merge decision (max 10 pairs per call)
   const pairBatch = pairs.slice(0, 10);
@@ -415,25 +580,24 @@ async function stepMergeDuplicates(projectRoot: string): Promise<MergeDuplicates
     keep: string;
   }
 
-  let decisions: MergeDecision[] = [];
-  const rawResponse = await callLlm(projectRoot, systemPrompt, userContent);
-  if (rawResponse) {
-    const parsed = parseJson<MergeDecision[]>(rawResponse);
-    if (Array.isArray(parsed)) {
-      decisions = parsed;
-      llmDecisions = decisions.filter((d) => d.merge).length;
-    }
-  }
+  const decisions = await callLlm(tracker, projectRoot, systemPrompt, userContent, (raw) => {
+    const parsed = parseJson<MergeDecision[]>(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  });
+  // Similarity only proposes pairs; without a usable answer both rows of every
+  // pair are kept (T13063).
+  if (decisions === null)
+    return { merged: 0, llmDecisions: 0, failed: 0, skipped: 0, degraded: true };
+  llmDecisions = decisions.filter((d) => d.merge).length;
 
-  // Apply decisions (structural fallback when LLM unavailable)
+  // Apply the model's decisions; a pair it did not judge is kept.
   const processedIds = new Set<string>();
   for (let idx = 0; idx < pairBatch.length; idx++) {
-    const { a, b } = pairBatch[idx]!;
+    const { a, b, similarity } = pairBatch[idx]!;
     if (processedIds.has(a.id) || processedIds.has(b.id)) continue;
 
     const decision = decisions.find((d) => d.pair === idx);
-    const shouldMerge = decision ? decision.merge : true; // default: merge near-duplicates
-    if (!shouldMerge) continue;
+    if (decision?.merge !== true) continue;
 
     // Determine which to keep: prefer LLM decision, fallback to higher quality
     let keepId: string;
@@ -448,30 +612,123 @@ async function stepMergeDuplicates(projectRoot: string): Promise<MergeDuplicates
       evictId = keepId === a.id ? b.id : a.id;
     }
 
-    const keepRow = a.id === keepId ? a : b;
     const evictRow = a.id === evictId ? a : b;
-    const combinedCitations = (keepRow.citation_count ?? 0) + (evictRow.citation_count ?? 0);
+    const citationsAdded = evictRow.citation_count ?? 0;
+    const provenance: SleepMergeProvenance = {
+      source: SLEEP_MERGE_PROVENANCE_SOURCE,
+      similarity: Math.round(similarity * 10_000) / 10_000,
+      citationsAdded,
+      invalidAt: now,
+    };
 
+    // One pair = one transaction (T14639): record the supersedes edge, evict
+    // and credit citations together, or roll all three back. An edge that
+    // already exists for the pair is never overwritten: its provenance may be
+    // the only record that reverses an earlier merge (T14640).
+    const startedInTransaction = nativeDb.isTransaction;
+    nativeDb.prepare('SAVEPOINT sleep_merge_pair').run();
     try {
-      nativeDb
-        .prepare(`UPDATE brain_observations SET invalid_at = ?, updated_at = ? WHERE id = ?`)
-        .run(now, now, evictId);
-
-      if (combinedCitations > (keepRow.citation_count ?? 0)) {
-        nativeDb
-          .prepare(`UPDATE brain_observations SET citation_count = ?, updated_at = ? WHERE id = ?`)
-          .run(combinedCitations, now, keepId);
+      const inserted = drizzle
+        .insert(brainPageEdges)
+        .values({
+          fromId: `observation:${keepId}`,
+          toId: `observation:${evictId}`,
+          edgeType: 'supersedes',
+          provenance: JSON.stringify(provenance),
+          weight: provenance.similarity,
+          createdAt: now,
+        })
+        .onConflictDoNothing({
+          target: [brainPageEdges.fromId, brainPageEdges.toId, brainPageEdges.edgeType],
+        })
+        .returning({ fromId: brainPageEdges.fromId })
+        .all();
+      if (inserted.length === 0) {
+        nativeDb.prepare('RELEASE sleep_merge_pair').run();
+        skipped++;
+        continue;
       }
 
+      const evicted = nativeDb
+        .prepare(
+          `UPDATE brain_observations SET invalid_at = ?, updated_at = ? WHERE id = ? AND invalid_at IS NULL`,
+        )
+        .run(now, now, evictId);
+      if (evicted.changes !== 1) {
+        throw new Error(`observation ${evictId} is no longer active`);
+      }
+
+      if (citationsAdded > 0) {
+        nativeDb
+          .prepare(
+            `UPDATE brain_observations SET citation_count = citation_count + ?, updated_at = ? WHERE id = ?`,
+          )
+          .run(citationsAdded, now, keepId);
+      }
+
+      nativeDb.prepare('RELEASE sleep_merge_pair').run();
       merged++;
       processedIds.add(a.id);
       processedIds.add(b.id);
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      failed++;
+      // Drizzle wraps the SQLite error as `cause` under a generic "Failed query".
+      const cause = err instanceof Error && err.cause instanceof Error ? err.cause : err;
+      firstFailure ??= `${keepId} <- ${evictId}: ${cause instanceof Error ? cause.message : String(cause)}`;
+      try {
+        nativeDb.prepare('ROLLBACK TO sleep_merge_pair').run();
+        nativeDb.prepare('RELEASE sleep_merge_pair').run();
+      } catch (rollbackErr) {
+        // The pair's partial writes cannot be undone by savepoint. Discard the
+        // transaction this pair opened (earlier pairs already committed on
+        // their RELEASE), stop merging, and report what did commit (T14640).
+        rollbackFailure = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+        if (startedInTransaction) {
+          // Inside a caller's transaction nothing here has committed: every
+          // RELEASE only folded a pair into the caller's transaction, which
+          // still holds this pair's partial writes. Only the caller can
+          // discard them, so rethrow instead of reporting merges (T14648).
+          const message =
+            `sleep merge rollback failed inside a caller transaction (${rollbackFailure}); ` +
+            `pair ${keepId} <- ${evictId} failed: ${firstFailure}; nothing committed, ` +
+            'roll back the caller transaction';
+          // @sync-invariant none:local-only the caller's open transaction still holds the uncommitted writes; nothing is committed
+          throw new SleepMergeAbortedError(message, {
+            merged: 0,
+            llmDecisions,
+            failed,
+            skipped,
+            error: message,
+          });
+        }
+        if (nativeDb.isTransaction) {
+          try {
+            nativeDb.exec('ROLLBACK');
+          } catch (abortErr) {
+            rollbackFailure += `; ROLLBACK failed: ${abortErr instanceof Error ? abortErr.message : String(abortErr)}`;
+          }
+        }
+        break;
+      }
     }
   }
 
-  return { merged, llmDecisions };
+  const errors: string[] = [];
+  if (firstFailure !== undefined) {
+    errors.push(`${failed} pair merge(s) rolled back; first: ${firstFailure}`);
+  }
+  if (rollbackFailure !== undefined) {
+    errors.push(
+      `rollback of the failed pair failed (${rollbackFailure}); stopped after ${merged} committed merge(s)`,
+    );
+  }
+  return {
+    merged,
+    llmDecisions,
+    failed,
+    skipped,
+    ...(errors.length > 0 ? { error: errors.join('; ') } : {}),
+  };
 }
 
 // ============================================================================
@@ -485,9 +742,16 @@ async function stepMergeDuplicates(projectRoot: string): Promise<MergeDuplicates
  * their low score. Preserved entries have their quality_score bumped to 0.5 so
  * they survive future prune passes.
  *
+ * With no model answer (no credential, a failed call, or an unparseable
+ * reply) nothing is evicted: every candidate is kept and the result is marked
+ * `degraded` (T13063). Only the first {@link PRUNE_JUDGE_BATCH} candidates are
+ * sent to the model, so only those can be evicted; the rest are kept for a
+ * later pass.
+ *
  * @param projectRoot - Project root for brain.db resolution.
+ * @param tracker - Run tracker for model calls.
  */
-async function stepPruneStale(projectRoot: string): Promise<PruneStaleResult> {
+async function stepPruneStale(projectRoot: string, tracker: LlmTracker): Promise<PruneStaleResult> {
   const { getBrainDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -524,8 +788,10 @@ async function stepPruneStale(projectRoot: string): Promise<PruneStaleResult> {
 
   if (candidates.length === 0) return { pruned: 0, preserved: 0 };
 
-  // Ask LLM which entries to preserve despite low quality
-  const candidateDescriptions = candidates.slice(0, 20).map((row) => ({
+  // Ask LLM which entries to preserve despite low quality. Only the rows sent
+  // are judged, so only they may be evicted (T13063).
+  const judged = candidates.slice(0, PRUNE_JUDGE_BATCH);
+  const candidateDescriptions = judged.map((row) => ({
     id: row.id,
     age_days: Math.round(
       (Date.now() - new Date(row.created_at ?? 0).getTime()) / (24 * 60 * 60 * 1000),
@@ -547,19 +813,19 @@ async function stepPruneStale(projectRoot: string): Promise<PruneStaleResult> {
     preserve: string[];
   }
 
-  let preserveIds = new Set<string>();
-  const rawResponse = await callLlm(projectRoot, systemPrompt, userContent);
-  if (rawResponse) {
-    const parsed = parseJson<PreserveDecision>(rawResponse);
-    if (parsed && Array.isArray(parsed.preserve)) {
-      preserveIds = new Set(parsed.preserve);
-    }
-  }
+  const parsed = await callLlm(tracker, projectRoot, systemPrompt, userContent, (raw) => {
+    const decision = parseJson<PreserveDecision>(raw);
+    return decision && Array.isArray(decision.preserve) ? decision : null;
+  });
+  // Only a model may judge what is worth losing: without a usable answer, keep
+  // every candidate (T13063).
+  if (parsed === null) return { pruned: 0, preserved: 0, degraded: true };
+  const preserveIds = new Set(parsed.preserve);
 
   let pruned = 0;
   let preserved = 0;
 
-  for (const row of candidates) {
+  for (const row of judged) {
     if (preserveIds.has(row.id)) {
       // Bump quality so it won't be pruned next pass
       try {
@@ -597,10 +863,12 @@ async function stepPruneStale(projectRoot: string): Promise<PruneStaleResult> {
  * source='sleep-consolidation'. The original learnings are left intact.
  *
  * @param projectRoot - Project root for brain.db resolution.
+ * @param tracker - Run tracker for model calls.
  * @param contextEngine - Optional engine used to compress oversized learning batches.
  */
 async function stepStrengthenPatterns(
   projectRoot: string,
+  tracker: LlmTracker,
   contextEngine?: ContextEngine,
 ): Promise<StrengthenPatternsResult> {
   const { getBrainDb } = await import('../store/memory-sqlite.js');
@@ -678,13 +946,11 @@ async function stepStrengthenPatterns(
     patterns: Array<{ pattern: string; context: string; impact?: string }>;
   }
 
-  const rawResponse = await callLlm(projectRoot, systemPrompt, userContent);
-  if (!rawResponse) return { synthesized: candidates.length, patternsGenerated: 0 };
-
-  const parsed = parseJson<SynthesisOutput>(rawResponse);
-  if (!parsed || !Array.isArray(parsed.patterns)) {
-    return { synthesized: candidates.length, patternsGenerated: 0 };
-  }
+  const parsed = await callLlm(tracker, projectRoot, systemPrompt, userContent, (raw) => {
+    const output = parseJson<SynthesisOutput>(raw);
+    return output && Array.isArray(output.patterns) ? output : null;
+  });
+  if (parsed === null) return { synthesized: candidates.length, patternsGenerated: 0 };
 
   let patternsGenerated = 0;
   for (const p of parsed.patterns) {
@@ -720,10 +986,12 @@ async function stepStrengthenPatterns(
  * and memory_tier='medium' (they represent synthesized knowledge).
  *
  * @param projectRoot - Project root for brain.db resolution.
+ * @param tracker - Run tracker for model calls.
  * @param contextEngine - Optional engine used to compress oversized cluster payloads.
  */
 async function stepGenerateInsights(
   projectRoot: string,
+  tracker: LlmTracker,
   contextEngine?: ContextEngine,
 ): Promise<GenerateInsightsResult> {
   const { getBrainDb } = await import('../store/memory-sqlite.js');
@@ -851,13 +1119,11 @@ async function stepGenerateInsights(
     insights: Array<{ cluster: number; insight: string; confidence: number }>;
   }
 
-  const rawResponse = await callLlm(projectRoot, systemPrompt, userContent);
-  if (!rawResponse) return { clustersProcessed: validClusters.length, insightsStored: 0 };
-
-  const parsed = parseJson<InsightOutput>(rawResponse);
-  if (!parsed || !Array.isArray(parsed.insights)) {
-    return { clustersProcessed: validClusters.length, insightsStored: 0 };
-  }
+  const parsed = await callLlm(tracker, projectRoot, systemPrompt, userContent, (raw) => {
+    const output = parseJson<InsightOutput>(raw);
+    return output && Array.isArray(output.insights) ? output : null;
+  });
+  if (parsed === null) return { clustersProcessed: validClusters.length, insightsStored: 0 };
 
   let insightsStored = 0;
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -917,17 +1183,22 @@ async function stepGenerateInsights(
  * Run the full sleep-time consolidation pipeline for CLEO BRAIN.
  *
  * This is the main entry point for LLM-driven background memory hygiene.
- * It is designed to run after session end (via setImmediate) and must never
- * throw — all errors are caught and logged.
+ * It is designed to run after session end (via setImmediate) and throws only
+ * {@link SleepMergeAbortedError}: a failed merge whose rollback failed inside
+ * a caller's transaction stops the pipeline and propagates, so the caller
+ * rolls back instead of committing partial writes (T14653). Every other error
+ * is caught and logged.
  *
  * Steps (in order):
- *   1. Merge duplicates — embedding-similarity-based dedup with LLM confirmation
+ *   1. Merge duplicates — embedding similarity proposes pairs; only the LLM's decision merges
  *   2. Prune stale — evict low-quality short-tier entries; LLM may preserve some
  *   3. Strengthen patterns — synthesize frequently-cited learnings into patterns
  *   4. Generate insights — extract cross-cutting insights from observation clusters
  *
- * Graceful degradation: when no Anthropic API key is available, LLM steps
- * silently skip their LLM call and fall back to structural heuristics.
+ * Graceful degradation: when no usable model answer comes back (no
+ * credential, or every call fails or is malformed), the run follows the
+ * conservative rules in the module header, evicts nothing, and reports
+ * `degraded: true` (T13063).
  *
  * @param projectRoot - Project root directory for brain.db resolution.
  * @param contextEngine - Optional context engine for LLM-backed compression of
@@ -936,6 +1207,8 @@ async function stepGenerateInsights(
  *   staying within the model's context window. When absent, raw payloads are
  *   used unchanged (the existing behaviour).
  * @returns Aggregated result counts from each step.
+ * @throws {SleepMergeAbortedError} When a merge rollback failed inside a caller
+ *   transaction; its `mergeDuplicates.failed` counts the failed pairs.
  */
 export async function runSleepConsolidation(
   projectRoot: string,
@@ -943,7 +1216,8 @@ export async function runSleepConsolidation(
 ): Promise<SleepConsolidationResult> {
   const empty: SleepConsolidationResult = {
     ran: false,
-    mergeDuplicates: { merged: 0, llmDecisions: 0 },
+    degraded: false,
+    mergeDuplicates: { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 },
     pruneStale: { pruned: 0, preserved: 0 },
     strengthenPatterns: { synthesized: 0, patternsGenerated: 0 },
     generateInsights: { clustersProcessed: 0, insightsStored: 0 },
@@ -961,9 +1235,11 @@ export async function runSleepConsolidation(
     return empty;
   }
 
+  const tracker: LlmTracker = { attempted: 0, answered: 0 };
   const result: SleepConsolidationResult = {
     ran: true,
-    mergeDuplicates: { merged: 0, llmDecisions: 0 },
+    degraded: false,
+    mergeDuplicates: { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 },
     pruneStale: { pruned: 0, preserved: 0 },
     strengthenPatterns: { synthesized: 0, patternsGenerated: 0 },
     generateInsights: { clustersProcessed: 0, insightsStored: 0 },
@@ -971,28 +1247,32 @@ export async function runSleepConsolidation(
 
   // Step 1: Merge duplicates
   try {
-    result.mergeDuplicates = await stepMergeDuplicates(projectRoot);
+    result.mergeDuplicates = await stepMergeDuplicates(projectRoot, tracker);
   } catch (err) {
+    // A doomed caller transaction: run no further step, so nothing more lands
+    // in it, and let the caller roll it back (T14653).
+    if (err instanceof SleepMergeAbortedError) throw err;
     console.warn('[sleep-consolidation] Step 1 (merge duplicates) failed:', err);
+    result.mergeDuplicates.error = err instanceof Error ? err.message : String(err);
   }
 
   // Step 2: Prune stale
   try {
-    result.pruneStale = await stepPruneStale(projectRoot);
+    result.pruneStale = await stepPruneStale(projectRoot, tracker);
   } catch (err) {
     console.warn('[sleep-consolidation] Step 2 (prune stale) failed:', err);
   }
 
   // Step 3: Strengthen patterns
   try {
-    result.strengthenPatterns = await stepStrengthenPatterns(projectRoot, contextEngine);
+    result.strengthenPatterns = await stepStrengthenPatterns(projectRoot, tracker, contextEngine);
   } catch (err) {
     console.warn('[sleep-consolidation] Step 3 (strengthen patterns) failed:', err);
   }
 
   // Step 4: Generate insights
   try {
-    result.generateInsights = await stepGenerateInsights(projectRoot, contextEngine);
+    result.generateInsights = await stepGenerateInsights(projectRoot, tracker, contextEngine);
   } catch (err) {
     console.warn('[sleep-consolidation] Step 4 (generate insights) failed:', err);
   }
@@ -1004,9 +1284,12 @@ export async function runSleepConsolidation(
     const dreamerResult = await runDreamerUpgrade(projectRoot);
     result.dreamerUpgrade = dreamerResult;
   } catch (err) {
+    // T14748: keep the reason (e.g. E_BRAIN_STORE_MISSING) on the result.
+    result.dreamerUpgradeError = err instanceof Error ? err.message : String(err);
     console.warn('[sleep-consolidation] Wave 6 dreamer upgrade failed:', err);
   }
 
+  result.degraded = tracker.attempted > 0 && tracker.answered === 0;
   return result;
 }
 
@@ -1045,7 +1328,7 @@ interface RawObsWithEmbedding {
  *
  * @task T1146
  */
-async function runDreamerUpgrade(_projectRoot: string): Promise<DreamerUpgradeResult> {
+async function runDreamerUpgrade(projectRoot: string): Promise<DreamerUpgradeResult> {
   const result: DreamerUpgradeResult = {
     surprisalScored: 0,
     treeNodesWritten: 0,
@@ -1063,25 +1346,26 @@ async function runDreamerUpgrade(_projectRoot: string): Promise<DreamerUpgradeRe
       import('./specialists.js'),
     ]);
 
-  const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
-  const nativeDb = getBrainNativeDb();
-
-  if (!nativeDb) {
-    console.warn('[dreamer-upgrade] No database available; skipping all steps.');
-    return result;
-  }
+  const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
+  // T13066: resolve THIS project's store; the ambient lookup is null (or
+  // another project's) when more than one project is open, e.g. the daemon.
+  // T14748: a missing store throws E_BRAIN_STORE_MISSING naming the project,
+  // which runSleepConsolidation records as `dreamerUpgradeError`, instead of
+  // returning all-zero counts.
+  const nativeDb = await openProjectBrainNativeDb(projectRoot);
 
   // Fetch recent observations (up to 100) with their current-model embeddings
   // (T13740: vectors of another model are not comparable). Registration is free.
   const { ensureEmbeddingProvider, getEmbeddingProvider } = await import('./brain-embedding.js');
-  await ensureEmbeddingProvider(_projectRoot);
+  await ensureEmbeddingProvider(projectRoot);
   const rawObs = nativeDb
     .prepare(
       `SELECT o.id, o.type, o.title, o.narrative, o.project, o.peer_id,
               o.source_session_id, e.embedding, o.created_at
        FROM brain_observations o
        LEFT JOIN brain_embeddings e ON e.id = o.id AND e.model = ?
-       WHERE o.level IS NULL OR o.level = 'explicit'
+       WHERE (o.level IS NULL OR o.level = 'explicit')
+         AND o.invalid_at IS NULL
        ORDER BY o.created_at DESC
        LIMIT 100`,
     )

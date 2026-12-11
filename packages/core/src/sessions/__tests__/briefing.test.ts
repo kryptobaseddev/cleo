@@ -29,8 +29,11 @@ vi.mock('../../lifecycle/pipeline.js', () => ({
   getPipeline: vi.fn().mockImplementation(() => Promise.resolve(mockPipeline)),
 }));
 
+import type { DataAccessor, TaskQueryFilters } from '@cleocode/contracts';
 import { getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
 import { computeBriefing } from '../briefing.js';
+import { subtreeCompletionFromFixture } from './helpers/subtree-completion-fixture.js';
+import { queryTasksFromFixture } from './helpers/task-query-fixture.js';
 
 // ---------------------------------------------------------------------------
 // Shared test data
@@ -148,7 +151,17 @@ function setupMockAccessor(tasks: unknown[] = makeMockTasks(), meta: Record<stri
     resolveCurrentSession: vi.fn().mockResolvedValue(null),
     upsertSingleSession: vi.fn().mockResolvedValue(undefined),
     removeSingleSession: vi.fn().mockResolvedValue(undefined),
-    queryTasks: vi.fn().mockImplementation(() => Promise.resolve({ tasks, total: tasks.length })),
+    queryTasks: vi.fn((filters?: TaskQueryFilters) =>
+      Promise.resolve(queryTasksFromFixture(tasks, filters)),
+    ),
+    // T14453: epic completion is one count query on the accessor.
+    countSubtreeCompletion: vi.fn(function (
+      this: Pick<DataAccessor, 'queryTasks'>,
+      ids: readonly string[],
+    ) {
+      return subtreeCompletionFromFixture(this, ids);
+    }),
+    loadTasks: vi.fn().mockResolvedValue([]),
     loadSingleTask: vi.fn((id: string) => Promise.resolve(tasks.find((t) => t.id === id) ?? null)),
     getMetaValue: vi
       .fn()
@@ -325,7 +338,16 @@ describe('computeBriefing scope filtering', () => {
       resolveCurrentSession: vi.fn().mockResolvedValue(null),
       upsertSingleSession: vi.fn().mockResolvedValue(undefined),
       removeSingleSession: vi.fn().mockResolvedValue(undefined),
-      queryTasks: vi.fn().mockImplementation(() => Promise.resolve({ tasks, total: tasks.length })),
+      queryTasks: vi.fn((filters?: TaskQueryFilters) =>
+        Promise.resolve(queryTasksFromFixture(tasks, filters)),
+      ),
+      // T14453: epic completion is one count query on the accessor.
+      countSubtreeCompletion: vi.fn(function (
+        this: Pick<DataAccessor, 'queryTasks'>,
+        ids: readonly string[],
+      ) {
+        return subtreeCompletionFromFixture(this, ids);
+      }),
       loadSingleTask: vi.fn((id: string) =>
         Promise.resolve(tasks.find((t) => t.id === id) ?? null),
       ),
@@ -365,7 +387,16 @@ describe('computeBriefing scope filtering', () => {
     const tasks = makeMockTasks();
     const mockAccessor = {
       loadSessions: vi.fn().mockResolvedValue([]),
-      queryTasks: vi.fn().mockResolvedValue({ tasks, total: tasks.length }),
+      queryTasks: vi.fn((filters?: TaskQueryFilters) =>
+        Promise.resolve(queryTasksFromFixture(tasks, filters)),
+      ),
+      // T14453: epic completion is one count query on the accessor.
+      countSubtreeCompletion: vi.fn(function (
+        this: Pick<DataAccessor, 'queryTasks'>,
+        ids: readonly string[],
+      ) {
+        return subtreeCompletionFromFixture(this, ids);
+      }),
       loadSingleTask: vi.fn((id: string) =>
         Promise.resolve(tasks.find((t) => t.id === id) ?? null),
       ),
@@ -454,5 +485,41 @@ describe('computeBriefing scope filtering', () => {
     // Real epics must still appear
     expect(epicIds).toContain('T100');
     expect(epicIds).toContain('T400');
+  });
+});
+
+describe('briefing retains canonical execution blockers', () => {
+  it.each([
+    ['done', false],
+    ['archived', false],
+    ['cancelled', true],
+  ] as const)('uses %s evidence outside the selection', async (status, blocked) => {
+    const tasks = makeMockTasks();
+    const dependency = tasks.find((task) => task.id === 'T200');
+    if (!dependency) throw new Error('Expected fixture prerequisite');
+    dependency.status = status;
+    dependency.parentId = 'T400';
+    const selectedChild = tasks.find((task) => task.id === 'T401');
+    if (!selectedChild) throw new Error('Expected selected epic child');
+    selectedChild.status = 'done';
+    const accessor = setupMockAccessor(tasks.filter((task) => task.id !== 'T200'));
+    accessor.loadTasks.mockResolvedValue([dependency]);
+    const briefing = await computeBriefing('/fake/project', { scope: 'global' });
+    expect(briefing.blockedTasks.some((task) => task.id === 'T500')).toBe(blocked);
+    expect(briefing.activeEpics.find((epic) => epic.id === 'T400')?.completionPercent).toBe(100);
+  });
+
+  it('does not hide a missing declared prerequisite', async () => {
+    setupMockAccessor(makeMockTasks().filter((task) => task.id !== 'T200'));
+    const briefing = await computeBriefing('/fake/project', { scope: 'global' });
+    expect(briefing.blockedTasks.find((task) => task.id === 'T500')?.blockedBy).toContain('T200');
+  });
+
+  it('propagates a failed required dependency read', async () => {
+    const accessor = setupMockAccessor(makeMockTasks().filter((task) => task.id !== 'T200'));
+    accessor.loadTasks.mockRejectedValue(new Error('required dependency read failed'));
+    await expect(computeBriefing('/fake/project', { scope: 'global' })).rejects.toThrow(
+      'required dependency read failed',
+    );
   });
 });

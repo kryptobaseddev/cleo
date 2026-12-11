@@ -12,12 +12,21 @@
  * @epic T1566
  */
 
-import type { Session, SessionSummaryInput, TaskWorkState } from '@cleocode/contracts';
+import { existsSync } from 'node:fs';
+import type {
+  Session,
+  SessionEndStaleResult,
+  SessionGcParams,
+  SessionGcResult,
+  SessionStartWarnings,
+  SessionSummaryInput,
+  TaskWorkState,
+} from '@cleocode/contracts';
 import type { GlobalInstructionRefreshReport } from '@cleocode/contracts/caamp-markers';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { SESSION_JOURNAL_SCHEMA_VERSION } from '@cleocode/contracts/session-journal.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
-import { exodusRefusalToEngineResult } from '../errors-to-engine.js';
+import { cleoErrorToEngineResult, exodusRefusalToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { paginate } from '../pagination.js';
 import { type ContextInjectionData, injectContext } from '../sessions/context-inject.js';
@@ -35,6 +44,7 @@ import {
   computeHandoff,
   type DebriefData,
   type DecisionRecord,
+  endStaleSessions,
   type FindSessionsParams,
   findSessions,
   gcSessions,
@@ -59,6 +69,7 @@ import { appendSessionJournalEntry } from '../sessions/session-journal.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
+  findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
   resolveBoundSession,
@@ -71,6 +82,7 @@ import {
   sessionUnboundMessage,
   unbindSessionTerminals,
 } from '../store/session-store.js';
+import { getDbPath } from '../store/sqlite.js';
 import { runWithWriteActorOp } from '../store/sync/write-actor.js';
 import {
   getTaskHistory,
@@ -527,7 +539,7 @@ export async function sessionStart(
      */
     agentHandle?: string;
   },
-): Promise<EngineResult<Session>> {
+): Promise<EngineResult<Session & SessionStartWarnings>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
 
@@ -554,7 +566,11 @@ export async function sessionStart(
     //   caller already owns (same terminal key, env or connection identity), or
     //   one nobody provably owns, blocks. A session another terminal started is
     //   that terminal's, so a second terminal starts its own without `--agent`.
-    const allActive = (await accessor.loadSessions()).filter((s: Session) => s.status === 'active');
+    // T14453: every read below is narrowed in SQL — a whole-table load per
+    // step exhausted a 1.5 GB heap on a store with thousands of sessions.
+    const allActive = (await accessor.loadSessions({ status: 'active' })).filter(
+      (s: Session) => s.status === 'active',
+    );
     const conflict = params.agentHandle
       ? { held: null, blocking: allActive.filter((s) => s.agentHandle === params.agentHandle) }
       : await findSessionStartConflicts(allActive, projectRoot);
@@ -571,25 +587,15 @@ export async function sessionStart(
     const sessionId = generateSessionId();
 
     // T4959: Chain linking — find most recent ended session for same scope
-    let previousSessionId: string | null = null;
-    {
-      const sessions = await accessor.loadSessions();
-      const sameScope = sessions
-        .filter(
-          (s: Session) =>
-            s.status === 'ended' &&
-            s.endedAt &&
-            s.scope?.type === scope.type &&
-            (scope.type === 'global' || s.scope?.rootTaskId === scope.rootTaskId),
-        )
-        .sort(
-          (a: Session, b: Session) =>
-            new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime(),
-        );
-      if (sameScope.length > 0) {
-        previousSessionId = sameScope[0].id;
-      }
-    }
+    const previousSessionId = await findNewestEndedSession(
+      accessor,
+      { scopeType: scope.type },
+      (s: Session) =>
+        s.scope?.type === scope.type &&
+        (scope.type === 'global' || s.scope?.rootTaskId === scope.rootTaskId)
+          ? s.id
+          : null,
+    );
 
     // T14213: an explicit `--agent` names the session's agent; the
     // environment's CLEO_AGENT_ID is only the fallback.
@@ -682,7 +688,7 @@ export async function sessionStart(
 
     // Now update predecessor's nextSessionId
     if (previousSessionId) {
-      const sessions = await accessor.loadSessions();
+      const sessions = await accessor.loadSessions({ id: previousSessionId });
       const pred = sessions.find((s: Session) => s.id === previousSessionId);
       if (pred) {
         pred.nextSessionId = sessionId;
@@ -709,12 +715,15 @@ export async function sessionStart(
       // Best-effort — briefing failure should not fail session start
     }
     const instructionDelivery = await deliveryPromise;
+    // T14549: git-tracked .cleo runtime files corrupt the store on checkout/pull.
+    const { trackedCleoRuntimeWarning } = await import('../doctor/cleo-runtime-tracking.js');
+    const storeSafetyWarning = trackedCleoRuntimeWarning(projectRoot);
 
     // Load predecessor debrief/handoff and mark consumed
     let previousHandoff: HandoffData | null = null;
     if (previousSessionId) {
       try {
-        const sessions2 = await accessor.loadSessions();
+        const sessions2 = await accessor.loadSessions({ id: previousSessionId });
         const pred = sessions2.find((s: Session) => s.id === previousSessionId);
         if (pred) {
           if (pred.debriefJson) {
@@ -737,6 +746,7 @@ export async function sessionStart(
       ...(previousDebrief && { previousDebrief }),
       ...(previousHandoff && { previousHandoff }),
       instructionDelivery,
+      ...(storeSafetyWarning ? { storeSafetyWarnings: [storeSafetyWarning] } : {}),
     };
 
     // T1263: Append session_start journal entry (best-effort, fire-and-forget)
@@ -751,7 +761,7 @@ export async function sessionStart(
       /* Journal write is best-effort — never block session start */
     });
 
-    return engineSuccess(enrichedSession as Session);
+    return engineSuccess(enrichedSession as Session & SessionStartWarnings);
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
@@ -800,7 +810,8 @@ export async function sessionEnd(
     // The orchestrator's most-recent active row is NEVER the implicit target.
     let activeSession: Session | null;
     if (params?.sessionId) {
-      const sessions = await accessor.loadSessions();
+      // T14680: read the one row, never the whole table.
+      const sessions = await accessor.loadSessions({ id: params.sessionId });
       activeSession = sessions.find((s: Session) => s.id === params.sessionId) ?? null;
       if (!activeSession) {
         return engineError(
@@ -907,7 +918,7 @@ export async function sessionEnd(
       const { loadConfig } = await import('../config.js');
       const config = await loadConfig(projectRoot);
       if (config.brain?.summarization?.enabled) {
-        const sessions = await accessor.loadSessions();
+        const sessions = await accessor.loadSessions({ id: sessionId });
         const endedSession = sessions.find((s: Session) => s.id === sessionId);
         if (endedSession?.debriefJson) {
           try {
@@ -1085,27 +1096,95 @@ export async function sessionResume(
 }
 
 /**
+ * Bulk-end stale sessions: `cleo session end --stale <age>` (T14708).
+ *
+ * Delegates selection and the write to the core {@link endStaleSessions}: an
+ * active session idle past `stale` is ended (its record kept) unless it is the
+ * caller's, holds a live claim lease, or a live agent still runs it. Without
+ * `apply` nothing is written; with it one backup is requested for the batch.
+ *
+ * @param projectRoot - Absolute path to the project root
+ * @param params - The idle age (`7d`, `12h`, `30m`) and `apply`
+ * @returns EngineResult with the ended (or would-end) and kept sessions
+ *
+ * @task T14708
+ */
+export async function sessionEndStale(
+  projectRoot: string,
+  params: { stale: string; apply?: boolean },
+): Promise<EngineResult<SessionEndStaleResult>> {
+  let staleAgeMs: number;
+  try {
+    const { parseDurationMs } = await import('../gc/transcript.js');
+    staleAgeMs = parseDurationMs(params.stale);
+  } catch (err) {
+    // @sync-invariant none:input-shape an unparseable --stale age is refused before any session is read or written
+    return engineError('E_INVALID_INPUT', (err as Error).message, {
+      fix: 'cleo session end --stale 7d --dry-run',
+    });
+  }
+  // Only a missing store is "not initialized"; any other failure keeps its own code.
+  if (!existsSync(getDbPath(projectRoot))) {
+    // @sync-invariant none:input-shape no task store exists, so no session was read or written
+    return engineError('E_NOT_INITIALIZED', 'Task database not initialized', {
+      fix: 'cleo init',
+    });
+  }
+  let result: SessionEndStaleResult;
+  try {
+    result = await endStaleSessions(projectRoot, {
+      stale: params.stale,
+      staleAgeMs,
+      apply: params.apply,
+    });
+  } catch (err) {
+    return (
+      exodusRefusalToEngineResult(err) ??
+      // @sync-invariant none:input-shape selection failed before any session was written; the error keeps its own code
+      cleoErrorToEngineResult(err, 'E_INTERNAL', 'Failed to end stale sessions')
+    );
+  }
+  if (result.failed) {
+    // A partial batch: name what was ended and the backup taken, not a blanket code.
+    // @sync-invariant none:input-shape reports a store write that already failed; the sessions ended before it stay ended
+    return engineError(
+      'E_INTERNAL',
+      `Ended ${result.ended.length} stale session(s), then failed on ${result.failed.sessionId}: ${result.failed.message}`,
+      {
+        fix: `cleo session end --stale ${params.stale} --dry-run`,
+        details: { ...result },
+      },
+    );
+  }
+  return engineSuccess(result);
+}
+
+/**
  * Garbage collect old sessions.
  *
  * Delegates to the core {@link gcSessions} SSoT (T12540), so the CLI shares
  * its rules: an active session is orphaned only when idle — measured from its
  * `lastActivity` heartbeat, else `startedAt` — for longer than `maxAgeDays`,
- * and never while it holds a live claim lease (T12502). Ended/orphaned
- * sessions older than 30 days are removed; journal retention runs afterwards.
+ * and never while it holds a live claim lease (T12502), is the caller's own
+ * session or was active in the last hour (T14690). Ended/orphaned sessions
+ * older than 30 days are removed; journal retention runs afterwards. A dry
+ * run writes nothing and skips journal retention.
  *
  * @param projectRoot - Absolute path to the project root
- * @param maxAgeDays - Maximum idle age in days before marking active sessions orphaned
- * @returns EngineResult with orphaned and removed session IDs
+ * @param params - Idle age in days, `dryRun`, and `workers` (spawned worker sweep)
+ * @returns EngineResult with orphaned and removed session IDs and released locks
  *
  * @task T1573
  * @task T12540
+ * @task T14690
  */
 export async function sessionGc(
   projectRoot: string,
-  maxAgeDays = 1,
-): Promise<EngineResult<{ orphaned: string[]; removed: string[] }>> {
+  params: SessionGcParams = {},
+): Promise<EngineResult<SessionGcResult>> {
   try {
-    const result = await gcSessions(projectRoot, { maxAgeDays });
+    const result = await gcSessions(projectRoot, params);
+    if (params.dryRun) return engineSuccess(result);
 
     // T1263: Apply session journal retention policy (best-effort)
     try {
@@ -1511,6 +1590,26 @@ async function refreshGlobalInstructionDelivery(): Promise<GlobalInstructionRefr
 }
 
 /**
+ * Record on `sessionId` the installed CLEO-INJECTION version (T14327).
+ * Best-effort: no template, or a failed write, records nothing.
+ *
+ * @param projectRoot - Project root.
+ * @param sessionId - The bound session that ran the briefing.
+ */
+async function recordInjectionVersion(projectRoot: string, sessionId: string): Promise<void> {
+  try {
+    // Loaded lazily: this module is on the startup path of `cleo show` (gate 39).
+    const { readInstalledInjectionVersion } = await import('../templates/registry.js');
+    const version = readInstalledInjectionVersion();
+    if (version === null) return;
+    const { setSessionInjectionVersion } = await import('../store/session-store.js');
+    await setSessionInjectionVersion(sessionId, version, projectRoot);
+  } catch {
+    // Best-effort — the briefing never fails on this record.
+  }
+}
+
+/**
  * Compute session briefing — composite view for session start.
  *
  * Aggregates data from handoff, current focus, next tasks, bugs, blockers, and epics.
@@ -1567,6 +1666,9 @@ export async function sessionBriefing(
         ),
       });
     }
+    // T14327: a bound session records the protocol version its briefing
+    // delivered (best-effort; a failed write never fails the briefing).
+    if (resolvedSessionId && !unbound) await recordInjectionVersion(projectRoot, resolvedSessionId);
     // T12500 — read-only: the briefing may describe the newest active session
     // for an unbound caller, but says so.
     return engineSuccess({
@@ -1603,7 +1705,7 @@ export async function sessionComputeDebrief(
 ): Promise<EngineResult<DebriefData>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const sessions = await accessor.loadSessions();
+    const sessions = await accessor.loadSessions({ id: sessionId });
     const session = sessions.find((s: Session) => s.id === sessionId);
 
     const debrief = await computeDebrief(projectRoot, {
@@ -1648,7 +1750,8 @@ export async function sessionDebriefShow(
 ): Promise<EngineResult<DebriefData | { handoff: unknown; fallback: true } | null>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const sessions = await accessor.loadSessions();
+    // T14681: read the one row, never the whole table.
+    const sessions = await accessor.loadSessions({ id: sessionId });
     const session = sessions.find((s: Session) => s.id === sessionId);
 
     if (!session) {
@@ -1710,10 +1813,20 @@ export async function sessionChainShow(
 > {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const sessions = await accessor.loadSessions();
-    const sessionMap = new Map(sessions.map((s: Session) => [s.id, s]));
+    // T14681: read each chain link by id (cached), never the whole table.
+    const sessionMap = new Map<string, Session | undefined>();
+    const getSession = async (id: string): Promise<Session | undefined> => {
+      if (!sessionMap.has(id)) {
+        const rows = await accessor.loadSessions({ id });
+        sessionMap.set(
+          id,
+          rows.find((s: Session) => s.id === id),
+        );
+      }
+      return sessionMap.get(id);
+    };
 
-    const target = sessionMap.get(sessionId);
+    const target = await getSession(sessionId);
     if (!target) {
       return engineError('E_NOT_FOUND', `Session '${sessionId}' not found`);
     }
@@ -1725,7 +1838,7 @@ export async function sessionChainShow(
     while (current && !visited.has(current)) {
       chain.unshift(current);
       visited.add(current);
-      const s = sessionMap.get(current);
+      const s = await getSession(current);
       current = s?.previousSessionId ?? undefined;
     }
 
@@ -1734,7 +1847,7 @@ export async function sessionChainShow(
     while (current && !visited.has(current)) {
       chain.push(current);
       visited.add(current);
-      const s = sessionMap.get(current);
+      const s = await getSession(current);
       current = s?.nextSessionId ?? undefined;
     }
 

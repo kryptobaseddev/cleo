@@ -21,7 +21,7 @@
  * @epic T889
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -107,7 +107,8 @@ async function makeTmpEnv(suffix: string): Promise<TmpEnv> {
     return {
       ...actual,
       getCleoHome: () => cleoHome,
-      getCleoGlobalAgentsDir: () => globalCantDir,
+      getCleoGlobalCantAgentsDir: () => globalCantDir,
+      getCleoLegacyGlobalAgentsDir: () => join(cleoHome, 'agents'),
     };
   });
 
@@ -430,5 +431,136 @@ describe('W2-3 installAgentFromCant — real sqlite + real .cant', () => {
     } finally {
       db.close();
     }
+  });
+
+  // T14654: a force install never loses the bytes it replaces.
+  it('keeps a backup of replaced bytes and restores them on rollback', async () => {
+    const { installAgentFromCant } = await import('../agent-install.js');
+    const db = env.openDb();
+    try {
+      const srcDir = join(env.projectRoot, 'sources');
+      const src = writeSource(srcDir, 'fixture-agent.cant', FIXTURE_MINIMAL_CANT);
+      const base = {
+        targetTier: 'global',
+        installedFrom: 'manual',
+        globalCantDir: env.globalCantDir,
+      } as const;
+      const { cantPath } = installAgentFromCant(db, { ...base, cantSource: src });
+      const userBytes = `${FIXTURE_MINIMAL_CANT}# user edit\n`;
+      writeFileSync(cantPath, userBytes);
+
+      const updated = writeSource(srcDir, 'fixture-agent.cant', `${FIXTURE_MINIMAL_CANT}# v2\n`);
+      installAgentFromCant(db, { ...base, cantSource: updated, force: true });
+      const backups = readdirSync(env.globalCantDir).filter((f) =>
+        f.startsWith('fixture-agent.cant.bak-'),
+      );
+      expect(backups).toHaveLength(1);
+      expect(readFileSync(join(env.globalCantDir, backups[0] ?? ''), 'utf8')).toBe(userBytes);
+
+      // A failing row write must put the previous bytes back.
+      writeFileSync(cantPath, userBytes);
+      db.exec(
+        "CREATE TEMP TRIGGER fail_update BEFORE UPDATE ON agent_registry_agents BEGIN SELECT RAISE(ABORT, 'boom'); END",
+      );
+      expect(() =>
+        installAgentFromCant(db, { ...base, cantSource: updated, force: true }),
+      ).toThrow();
+      expect(readFileSync(cantPath, 'utf8')).toBe(userBytes);
+    } finally {
+      db.close();
+    }
+  });
+
+  // T14655: pruning removes only old backups of packaged template bytes. A
+  // backup of edited content and a user's own `.bak-*` file are never removed.
+  it('prunes packaged-byte backups only, keeping edited backups and user files', async () => {
+    const { AGENT_CANT_BACKUPS_KEPT, installAgentFromCant } = await import('../agent-install.js');
+    const { resolveAgentTemplates } = await import('../../agents/resolveAgentTemplates.js');
+    const packaged = readFileSync(
+      join(resolveAgentTemplates() ?? '', 'project-code-worker.cant'),
+      'utf8',
+    );
+    const db = env.openDb();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const srcDir = join(env.projectRoot, 'sources');
+      const base = {
+        targetTier: 'global',
+        installedFrom: 'manual',
+        globalCantDir: env.globalCantDir,
+      } as const;
+      const edit = (n: number): string => `${packaged}# user edit ${n}\n`;
+      // Edited, then packaged, edited, packaged ...: every install replaces
+      // the previous bytes, so backups alternate edited / packaged content.
+      const versions = [edit(0)];
+      for (let n = 1; n <= AGENT_CANT_BACKUPS_KEPT + 2; n++) versions.push(packaged, edit(n));
+      versions.push(packaged);
+      let second = 0;
+      for (const [i, body] of versions.entries()) {
+        vi.setSystemTime(new Date(Date.UTC(2026, 10, 26, 0, 0, second++)));
+        const src = writeSource(srcDir, 'project-code-worker.cant', body);
+        installAgentFromCant(db, { ...base, cantSource: src, force: i > 0 });
+        if (i === 0) {
+          writeFileSync(join(env.globalCantDir, 'project-code-worker.cant.bak-notes'), 'mine');
+        }
+      }
+      const backups = readdirSync(env.globalCantDir)
+        .filter((f) => f.startsWith('project-code-worker.cant.bak-'))
+        .map((f) => readFileSync(join(env.globalCantDir, f), 'utf8'));
+      expect(backups.filter((b) => b === packaged)).toHaveLength(AGENT_CANT_BACKUPS_KEPT);
+      // The first edit survived every later replacement, as did each edit.
+      for (let n = 0; n <= AGENT_CANT_BACKUPS_KEPT + 2; n++) expect(backups).toContain(edit(n));
+      expect(
+        readFileSync(join(env.globalCantDir, 'project-code-worker.cant.bak-notes'), 'utf8'),
+      ).toBe('mine');
+    } finally {
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
+  // T14600: install --global, create --global, the seed and the resolver share
+  // one directory, so a globally installed agent resolves by id.
+  it('installs globally into the shared directory and resolves the agent by id', async () => {
+    const { installAgentFromCant } = await import('../agent-install.js');
+    const { resolveAgent } = await import('../agent-resolver.js');
+    const { resolvePersonaFromRegistry } = await import('../../orchestration/registry-resolver.js');
+    const src = writeSource(join(env.cleoHome, 'src'), 'fixture-agent.cant', FIXTURE_MINIMAL_CANT);
+    const db = env.openDb();
+    try {
+      // No globalCantDir override: the default destination is under test.
+      installAgentFromCant(db, { cantSource: src, targetTier: 'global', installedFrom: 'user' });
+      const expected = join(env.globalCantDir, 'fixture-agent.cant');
+
+      const byRegistry = resolveAgent(db, 'fixture-agent');
+      expect(byRegistry.tier).toBe('global');
+      expect(byRegistry.cantPath).toBe(expected);
+
+      const byScan = await resolvePersonaFromRegistry(
+        { title: 'fixture agent' },
+        { projectRoot: env.projectRoot, packagedSeedDir: join(env.cleoHome, 'no-seeds') },
+      );
+      expect(byScan).toMatchObject({
+        agentId: 'fixture-agent',
+        tier: 'global',
+        cantPath: expected,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('still finds an agent installed to the pre-T14600 <cleoHome>/agents directory', async () => {
+    const { resolvePersonaFromRegistry } = await import('../../orchestration/registry-resolver.js');
+    const legacy = writeSource(
+      join(env.cleoHome, 'agents'),
+      'legacy-helper.cant',
+      FIXTURE_MINIMAL_CANT,
+    );
+    const found = await resolvePersonaFromRegistry(
+      { title: 'legacy helper' },
+      { projectRoot: env.projectRoot, packagedSeedDir: join(env.cleoHome, 'no-seeds') },
+    );
+    expect(found).toMatchObject({ agentId: 'legacy-helper', tier: 'global', cantPath: legacy });
   });
 });

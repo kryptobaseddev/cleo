@@ -4,6 +4,9 @@
  * All git invocations use `execFileSync` / `execFile` with explicit arg
  * arrays (never shell interpolation) to prevent command injection.
  *
+ * T14676 — `gitSync`/`gitSilent` run through `execGitSync`: a timed-out
+ * write gets SIGTERM, a grace period, then SIGKILL, so git removes its locks.
+ *
  * T9545 — every helper now enforces a default per-subprocess timeout
  * (`DEFAULT_GIT_TIMEOUT_MS`) so a wedged git child can never block the
  * spawn pipeline indefinitely. Callers may override per-call.
@@ -12,8 +15,9 @@
  * @task T9545
  */
 
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { execGitSync } from '@cleocode/paths';
 
 const execFileAsync = promisify(execFile);
 
@@ -42,7 +46,7 @@ export const DEFAULT_GIT_TIMEOUT_MS = 180_000;
  * @task T9545
  */
 export function gitSync(args: string[], cwd: string, timeoutMs?: number): string {
-  return execFileSync('git', args, {
+  return execGitSync(args, {
     cwd,
     encoding: 'utf-8',
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -64,11 +68,7 @@ export function gitSync(args: string[], cwd: string, timeoutMs?: number): string
  */
 export function gitSilent(args: string[], cwd: string, timeoutMs?: number): boolean {
   try {
-    execFileSync('git', args, {
-      cwd,
-      stdio: 'pipe',
-      timeout: timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
-    });
+    execGitSync(args, { cwd, stdio: 'pipe', timeout: timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS });
     return true;
   } catch {
     return false;

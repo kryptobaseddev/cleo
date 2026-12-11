@@ -615,7 +615,7 @@ export interface SessionEndParams {
    * When provided, CLEO persists key learnings, decisions, patterns, and next actions.
    * @task T140 @epic T134
    */
-  sessionSummary?: import('../config.js').SessionSummaryInput;
+  sessionSummary?: import('../config/types.js').SessionSummaryInput;
   /**
    * Explicit session id to end (T11346 · Epic T11284).
    *
@@ -629,6 +629,51 @@ export interface SessionEndParams {
    * @task T12500
    */
   sessionId?: string;
+  /**
+   * Bulk-end mode (T14708): an idle age such as `7d` or `12h`. Every active
+   * session idle longer than this is selected instead of the caller's own
+   * session; `note`, `nextAction`, `sessionSummary` and `sessionId` are
+   * ignored. Nothing is written unless `apply` is true.
+   */
+  stale?: string;
+  /** With `stale`: end the selected sessions. Without it the call is a dry run. */
+  apply?: boolean;
+}
+/**
+ * Why a session idle past the `stale` age was still kept (T14708): the
+ * caller's own; a live claim lease; a live worker pid or agent lease; an
+ * unreleased Orca dispatch; a bound harness or shell process still running;
+ * or a terminal binding (such as a provider session id) that records no
+ * process, so nothing proves it gone.
+ */
+export type SessionEndStaleExclusion =
+  | 'caller'
+  | 'live-claim'
+  | 'live-agent'
+  | 'orca-custody'
+  | 'live-harness'
+  | 'liveness-unknown';
+/** Result of `session.end` in bulk-end mode (`stale`, T14708). */
+export interface SessionEndStaleResult {
+  /** The idle age the sessions were selected by. */
+  stale: string;
+  /** Sessions ended (in a dry run, that would be). Their records are kept. */
+  ended: string[];
+  /** Sessions idle past the age that were kept, with the reason. */
+  excluded: Array<{ sessionId: string; reason: SessionEndStaleExclusion }>;
+  /** Active sessions inside the age, never selected. */
+  recent: number;
+  /** Tasks whose worktree locks the ended sessions released. */
+  locksReleased: string[];
+  /** True when one backup snapshot was requested for the whole batch. */
+  backupRequested: boolean;
+  /** True when nothing was written. */
+  dryRun: boolean;
+  /**
+   * The session whose end failed, stopping the batch; `ended` lists the ones
+   * ended before it, and the backup is still requested.
+   */
+  failed?: { sessionId: string; message: string };
 }
 /** Result of `session.end`. */
 export interface SessionEndResult {
@@ -662,12 +707,27 @@ export type SessionSuspendResult = Session;
 // session.gc
 /** Parameters for `session.gc`. */
 export interface SessionGcParams {
+  /** Idle age, in days, past which an active session is orphaned. */
   maxAgeDays?: number;
+  /** Report what would be orphaned and removed without writing anything (T14690). */
+  dryRun?: boolean;
+  /**
+   * Sweep only spawned worker sessions whose worker process and agent lease
+   * are gone (T14690). Never selects a lead or human session, and removes
+   * no ended session.
+   */
+  workers?: boolean;
 }
 /** Result of `session.gc`. */
 export interface SessionGcResult {
+  /** Sessions orphaned (or, in a dry run, that would be). */
   orphaned: string[];
+  /** Old ended sessions removed (or, in a dry run, that would be). */
   removed: string[];
+  /** Tasks whose worktree locks the orphaned sessions released (T14690). */
+  locksReleased?: string[];
+  /** True when nothing was written. */
+  dryRun?: boolean;
 }
 
 // session.record.decision
@@ -793,7 +853,7 @@ export type SessionOps = {
   readonly 'handoff.show': readonly [SessionHandoffShowParams, SessionHandoffShowResult | null];
   readonly 'briefing.show': readonly [SessionBriefingShowParams, SessionBriefingShowResult];
   readonly start: readonly [SessionStartParams, SessionStartResult];
-  readonly end: readonly [SessionEndParams, SessionEndResult];
+  readonly end: readonly [SessionEndParams, SessionEndResult | SessionEndStaleResult];
   readonly resume: readonly [SessionResumeParams, SessionResumeResult];
   readonly suspend: readonly [SessionSuspendParams, SessionSuspendResult];
   readonly gc: readonly [SessionGcParams, SessionGcResult];

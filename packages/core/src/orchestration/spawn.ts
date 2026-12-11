@@ -36,8 +36,19 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import type { AgentSpawnCapability, AgentTier, ResolvedAgent, Task } from '@cleocode/contracts';
+import type {
+  AgentSpawnCapability,
+  AgentTier,
+  ResolvedAgent,
+  Task,
+  TaskPipelineStageSource,
+} from '@cleocode/contracts';
+import type { ProjectWorkerPolicy } from '@cleocode/contracts/config/worker-policy.js';
 import { ThinAgentViolationError } from '@cleocode/contracts/errors.js';
+import type {
+  SpawnProtocolResolution,
+  SpawnWorkerSession,
+} from '@cleocode/contracts/spawn-types.js';
 import { resolveOrCwd } from '../paths.js';
 import { resolveAgent } from '../store/agent-resolver.js';
 import { type AtomicityResult, checkAtomicity } from './atomicity.js';
@@ -49,7 +60,7 @@ import {
 } from './classify.js';
 import { collectOrchestrateDashboard, formatDashboardPromptSummary } from './dashboard.js';
 import { type HarnessHint, resolveHarnessHint } from './harness-hint.js';
-import { autoDispatch } from './index.js';
+import { resolveSpawnProtocol } from './index.js';
 import { effectiveLeanLevel } from './lean-change.js';
 import {
   buildSpawnPrompt,
@@ -63,6 +74,7 @@ import {
   type ThinAgentEnforcementMode,
   type ThinAgentResult,
 } from './thin-agent.js';
+import { resolveProjectWorkerPolicy } from './worker-policy.js';
 
 // ============================================================================
 // Types
@@ -86,7 +98,8 @@ export interface ComposeSpawnPayloadOptions {
   /** Force a specific tier. Default: auto-select from role. */
   tier?: SpawnTier;
   /**
-   * Force role. Default: resolved from `ResolvedAgent.orchLevel`.
+   * Force coordination role for guidance/tiering. Default: resolved from `ResolvedAgent.orchLevel`.
+   * Shell privileges come separately from the dispatch-bound workerSession.role.
    * Mirrors the `AgentSpawnCapability` taxonomy so the atomicity guard can
    * consume the role directly without remapping.
    */
@@ -125,6 +138,13 @@ export interface ComposeSpawnPayloadOptions {
    */
   skipAtomicityCheck?: boolean;
   /**
+   * Compose only what the atomicity verdict needs (T14552): skip the
+   * attention digest, document attachments and dashboard summary, so the
+   * returned prompt is NOT for dispatch. The spawn pre-check uses it to refuse
+   * before provisioning without paying for enrichment it throws away.
+   */
+  verdictOnly?: boolean;
+  /**
    * Atomicity scope declaration for the child worker.
    *
    * When set to `'orchestrator-defer'`, the composer passes the waiver flag
@@ -144,16 +164,22 @@ export interface ComposeSpawnPayloadOptions {
    */
   scope?: 'orchestrator-defer';
   /**
-   * Protocol phase to dispatch. Default: {@link autoDispatch} result for the
+   * Protocol phase to dispatch. Default: {@link resolveSpawnProtocol} result for the
    * task. Callers that have already dispatched externally can pin the
    * phase here to avoid a redundant classification.
    */
   protocol?: SpawnProtocolPhase | string;
+  /** Committed task-stage provenance; absent legacy evidence remains unknown. */
+  pipelineStageSource?: TaskPipelineStageSource;
   /**
-   * Orchestrator's active session id to thread into the prompt so the
-   * subagent logs every mutation against the caller's session.
+   * Allocated worker session id, retained for legacy callers.
+   * Prefer {@link workerSession} to bind the worker's agent identity as well.
    */
   sessionId?: string | null;
+  /** Allocated worker session and claim identity, distinct from its persona. */
+  workerSession?: SpawnWorkerSession;
+  /** Coordinator session for correlation only; never exported to the worker. */
+  coordinatorSessionId?: string | null;
   /**
    * CANT peer identifier for the spawned agent (T1260 PSYCHE E3).
    *
@@ -270,9 +296,13 @@ export interface ComposeSpawnPayloadOptions {
 export interface SpawnPayload {
   /** Task id the spawn is about (mirrors `task.id`). */
   taskId: string;
+  /** Allocated worker identity preserved for the execution backend. */
+  workerSession?: SpawnWorkerSession;
+  /** Coordinator session for correlation only. */
+  coordinatorSessionId?: string | null;
   /** Agent id the spawn is routed to. */
   agentId: string;
-  /** Role the agent will execute as. */
+  /** Coordination role for guidance; shell privileges come from workerSession.role. */
   role: AgentSpawnCapability;
   /** Tier of the rendered prompt. */
   tier: SpawnTier;
@@ -287,6 +317,8 @@ export interface SpawnPayload {
    * (Claude, GPT-4, Gemini) that accepts a system-prompt string.
    */
   prompt: string;
+  /** Resolved project worker rules shared by every execution backend. */
+  workerPolicy?: ProjectWorkerPolicy;
   /**
    * Memory retrieval bundle assembled by `buildRetrievalBundle` (T1260 PSYCHE E3).
    *
@@ -367,6 +399,8 @@ export interface SpawnPayloadMeta {
   promptChars: number;
   /** Protocol phase the prompt was rendered for. */
   protocol: string;
+  /** Protocol authority and disagreements, separate from persona classification. */
+  protocolResolution: SpawnProtocolResolution;
   /** ISO 8601 timestamp when the payload was generated. */
   generatedAt: string;
   /** Pinned composer contract version — bump on breaking changes. */
@@ -561,6 +595,8 @@ export async function composeSpawnPayload(
   options: ComposeSpawnPayloadOptions = {},
 ): Promise<SpawnPayload> {
   const projectRoot = resolveOrCwd(options.projectRoot);
+  const sessionId = options.workerSession?.sessionId ?? options.sessionId ?? null;
+  const workerPolicy = await resolveProjectWorkerPolicy(projectRoot);
 
   // 1. Agent id resolution.
   //
@@ -643,6 +679,8 @@ export async function composeSpawnPayload(
           typeof item === 'string' ? item : (item.description ?? ''),
         ),
         declaredFiles: task.files,
+        parentId: task.parentId,
+        taskType: task.type,
         scope: options.scope,
       });
 
@@ -703,13 +741,13 @@ export async function composeSpawnPayload(
   //     available. Best-effort: errors are silently swallowed so a broken brain.db
   //     never blocks spawn. The bundle may be empty until T1147 W7 (.132) sweeps.
   let retrievalBundle: import('@cleocode/contracts').RetrievalBundle | undefined;
-  if (tier >= 1 && options.sessionId) {
+  if (tier >= 1 && sessionId) {
     try {
       const { buildRetrievalBundle } = await import('../memory/brain-retrieval.js');
       retrievalBundle = await buildRetrievalBundle(
         {
           peerId: options.peerId ?? 'global',
-          sessionId: options.sessionId,
+          sessionId,
           passMask: { cold: true, warm: true, hot: true },
         },
         projectRoot,
@@ -724,7 +762,7 @@ export async function composeSpawnPayload(
   //         worker sees the epic/saga-scoped jots relevant to its assignment.
   //         Budget-bounded MVI lines; best-effort, never blocks spawn.
   let attentionDigestLines: readonly string[] | undefined;
-  if (tier >= 1) {
+  if (tier >= 1 && !options.verdictOnly) {
     try {
       const { buildAttentionDigest, renderAttentionDigestLines } = await import(
         '../memory/attention.js'
@@ -745,7 +783,9 @@ export async function composeSpawnPayload(
   let docAttachments: readonly TaskDocAttachment[] | undefined;
   try {
     const { blobList, blobRead } = await import('../store/blob-ops.js');
-    const blobEntries = await blobList(task.id, projectRoot).catch(() => []);
+    const blobEntries = options.verdictOnly
+      ? []
+      : await blobList(task.id, projectRoot).catch(() => []);
 
     if (blobEntries.length > 0) {
       // MIME types safe to inline as UTF-8 text — must match INLINEABLE_MIME_TYPES in spawn-prompt.ts.
@@ -806,10 +846,12 @@ export async function composeSpawnPayload(
   //     Best-effort and compact: one line only, tier-1/2 only. Failures must
   //     not block spawn, and tier-0 worker prompts stay lean.
   let dashboardSummary: string | undefined;
-  if (tier >= 1) {
+  if (tier >= 1 && !options.verdictOnly) {
     try {
+      // T14552: never the per-worktree disposal proof: it cost minutes on a
+      // project with 180+ worktrees and timed spawns out.
       dashboardSummary = formatDashboardPromptSummary(
-        await collectOrchestrateDashboard(projectRoot),
+        await collectOrchestrateDashboard(projectRoot, { proveWorktrees: false }),
       );
     } catch {
       // best-effort — dashboard aggregation reads audit/worktree state and may
@@ -817,28 +859,55 @@ export async function composeSpawnPayload(
     }
   }
 
+  // 6f. T14429 — tier-0 prompts name the lead mailbox only under
+  //     `orchestrate.leadWorker.v1`; read the flag only when it can matter.
+  let leadWorkerV1 = false;
+  if (tier === 0 && options.leadMailbox) {
+    // Same read as `isLeadWorkerV1Enabled` (orchestrate/isolation-policy.ts),
+    // without pulling the worktree package into the composer.
+    try {
+      const { getConfigValue } = await import('../config/registry.js');
+      leadWorkerV1 = (await getConfigValue('orchestrate.leadWorker.v1', { projectRoot })) === true;
+    } catch {
+      // best-effort — an unreadable config leaves tier 0 unchanged
+    }
+  }
+
   // 7. Build the prompt via the T882 engine. The engine is now the internal
   //    assembler; callers that previously imported buildSpawnPrompt directly
   //    continue to work unchanged.
-  const protocol = options.protocol ?? autoDispatch(task);
+  const protocolResolution = resolveSpawnProtocol(
+    task,
+    options.protocol,
+    options.pipelineStageSource,
+  );
+  const protocol = protocolResolution.protocol;
   const shouldEmbedInjection = options.embedInjection ?? harnessHint !== 'claude-code';
   const { level: leanLevel } = await effectiveLeanLevel({
     projectRoot,
-    sessionId: options.sessionId ?? null,
+    sessionId,
   });
   const promptResult = buildSpawnPrompt({
     task,
     protocol,
     tier,
+    // T14363: the resolved role reaches the prompt, so a tier-1 lead gets the
+    // ct-cleo + ct-lead excerpts (T9213) instead of a worker prompt.
+    role,
     projectRoot,
-    sessionId: options.sessionId ?? null,
+    sessionId,
+    workerSession: options.workerSession,
+    coordinatorSessionId: options.coordinatorSessionId,
+    protocolResolution,
     leanLevel,
+    workerPolicy,
     harnessHint,
     ...(options.askProviderId !== undefined ? { askProviderId: options.askProviderId } : {}),
     skipCleoInjectionEmbed: !shouldEmbedInjection,
     worktreePath: options.worktreePath,
     worktreeBranch: options.worktreeBranch,
     ...(options.leadMailbox ? { leadMailbox: options.leadMailbox } : {}),
+    ...(leadWorkerV1 ? { leadWorkerV1 } : {}),
     dashboardSummary,
     retrievalBundle,
     ...(attentionDigestLines !== undefined ? { attentionDigestLines } : {}),
@@ -858,6 +927,7 @@ export async function composeSpawnPayload(
     dedupSavedChars: effectiveDedup,
     promptChars: promptResult.prompt.length,
     protocol: promptResult.protocol,
+    protocolResolution,
     generatedAt: new Date().toISOString(),
     composerVersion: '3.0.0',
     classify: {
@@ -878,6 +948,8 @@ export async function composeSpawnPayload(
 
   return {
     taskId: task.id,
+    ...(options.workerSession ? { workerSession: options.workerSession } : {}),
+    ...(options.coordinatorSessionId ? { coordinatorSessionId: options.coordinatorSessionId } : {}),
     agentId: resolvedAgent.agentId,
     role,
     tier,
@@ -885,6 +957,7 @@ export async function composeSpawnPayload(
     resolvedAgent,
     atomicity,
     prompt: promptResult.prompt,
+    ...(workerPolicy ? { workerPolicy } : {}),
     ...(retrievalBundle !== undefined ? { retrievalBundle } : {}),
     effectiveSkills,
     ...(effectiveTools !== undefined ? { effectiveTools } : {}),

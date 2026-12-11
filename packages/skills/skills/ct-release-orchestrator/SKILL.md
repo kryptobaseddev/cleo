@@ -7,7 +7,7 @@ adrRefs:
   - ADR-063
   - ADR-065
 metadata:
-  version: 3.7.1
+  version: 3.12.0
   tier: on-demand
   install: harness
   covers:
@@ -17,7 +17,7 @@ metadata:
     - packages/core/src/release/cut.ts
     - packages/core/src/release/authorization.ts
   loomStage: release
-  lastReviewed: 2026-11-05
+  lastReviewed: 2026-11-14
   stability: stable
 ---
 
@@ -57,6 +57,8 @@ Owns the canonical 4-verb release pipeline established by SPEC-T9345 and finalis
 
 ## One-command release (default, T14102)
 
+Required checks may declare `event: pull_request` or `event: push` in `release.prRequiredWorkflows` (T14602). Release selection judges the push entries and unscoped entries only; PR-only aggregates do not gate a main push. For `ci:<pr>`, both explicit event lists must succeed; a cancelled merge needs a qualifying descendant under T12742 or the applicable current-HEAD rule. See the evidence section of `CLEO-REFERENCE.md` for configuration and preserved guards.
+
 ```bash
 cleo release cut v2026.10.28 --lead lead.md         # report: commit, notes, packages, migrations, task status, confirm command
 cleo release cut v2026.10.28 --sha <sha> --lead lead.md --yes   # the printed confirm command: tags that commit
@@ -75,6 +77,7 @@ cleo release cut v2026.10.28 --sha <sha> --lead lead.md --yes   # the printed co
 - **Commit:** the newest first-parent commit of `origin/main` whose `CI` check run concluded `success`; `--sha` pins one, which must itself be green. Nothing reruns the test suites: CI already passed that tree.
 - **Notes:** the changesets added since the previous release tag, led by `--lead` (stored as the tag annotation). A changeset no merged PR brought in is refused (`E_RELEASE_UNMERGED_CHANGESET`); no green commit is `E_RELEASE_NO_GREEN_COMMIT`.
 - **Docs rot (T14111):** the dry run shows `cleo docs rot` findings; a real stable cut refuses with `E_DOCS_ROT` before tagging while any stale, duplicate or orphaned doc remains; on a prerelease (canary) it is a warning only.
+- **Real-store smoke (T14250):** before a stable cut, check out the commit to cut and run `node scripts/release-mac-smoke.mjs --record <releaseEpicId>` (add `--project <dir>` once per extra project; each durability phase smokes this project and one other). It builds that commit and runs the built CLI on read-only copies of each real store in a sandboxed HOME: reads, a cancel cascade, `done --plan` on an epic with settled children, a docs fetch, an admission report and a session end, with the copy's test commands replaced so nothing starts a suite. `results.json` (commands, stores, CLI version, result) goes to `.cleo/release-smoke/<sha12>/` and is attached to the epic. A real stable cut reads that receipt and refuses with `E_RELEASE_SMOKE_MISSING` when it is missing, failed, or names another commit (the dry run shows it as `smoke`; a prerelease only warns). The fallback `cleo release open` applies the same gate to a stable version, against the dispatch branch head: fix forward and smoke the new commit.
 - **Provenance:** the merge sweep reconciles the newest stable tag automatically once its GitHub release exists (ADR-099); there is no manual reconcile step.
 - **Cleanup (T14142):** the report shows the plan for the release tasks' worktrees and `task/*` branches, plus nested repository copies proven redundant (clean, every ref on origin) only inside the worktrees of the release's done or cancelled tasks; a confirmed cut applies it after the tag. A cleanup failure never fails the cut, and changesets naming no task skip it.
 - **Which checkout (T14160):** `cut` runs every git and gh call, the docs-rot scan and `checkoutAtMain` in the checkout it is started from (a CLEO worktree, or the project root); it never runs git in another checkout. From a worktree the merge sweep and the cleanup, which work on the project checkout, are skipped and named in the report.
@@ -140,14 +143,18 @@ cleo release pr-status v2026.6.0
 node scripts/release-mac-smoke.mjs
 #    Builds it, snapshots the real stores into a sandbox (outside the backup
 #    rotation), runs the built CLI in a sandboxed HOME and writes evidence +
-#    SHA256SUMS to .cleo/release-smoke/<sha>/. Exit 0 = every command passed.
+#    SHA256SUMS to .cleo/release-smoke/<sha>/. Exit 0 = every step passed;
+#    non-zero blocks the tag. A stable `open` (step 2) also refuses without a
+#    passing receipt for the dispatch branch head, so for a stable version
+#    smoke that head before step 2 as well (T14250).
 
 # 5. After the release PR merges, tag explicitly (auto-tag is retired).
 git tag -a v2026.6.0 -m "Release v2026.6.0"
 git push origin v2026.6.0
 
-# 6. Reconcile — runs automatically inside release-publish.yml.
-#    Run manually only if backfilling a historical release.
+# 6. Reconcile. Every full merge sweep reconciles the newest stable tag on
+#    origin/main once its GitHub Release exists. Run it by hand for a
+#    prerelease, an older stable tag, a failed sweep attempt, or right away.
 cleo release reconcile v2026.6.0
 ```
 
@@ -169,7 +176,6 @@ Exit codes (canonical):
 - `54` — release-prepare workflow gate failed.
 - `56` — tag creation failed.
 - `82` — `E_PLAN_NOT_FOUND` (plan envelope missing for the requested version).
-- `83` — `E_IVTR_INCOMPLETE` (per-task IVTR loops not released).
 - `88` — artifact publish failed.
 
 ## Anti-Patterns
@@ -182,7 +188,7 @@ Exit codes (canonical):
 | Hand-editing `CHANGELOG.md` for the new version | Drift between the changeset directory and the changelog. | `cleo release plan` always auto-writes the section (T10105). Use `cleo changeset add` to author entries. |
 | Pasting one verb into another's workflow file | Multi-step orchestration belongs in `ship-e2e-smoke`. | Use `cleo release ship-e2e-smoke … --execute` for end-to-end validation. |
 | Running the pipeline on a dirty worktree | Release commit scoops up unrelated changes. | The clean-tree gate refuses to advance. |
-| Skipping `cleo release reconcile` after a successful tag push | 11 provenance tables stay empty; canon drift. | `release-publish.yml` runs reconcile automatically — verify it ran via `cleo release show <ver>`. |
+| Skipping `cleo release reconcile` after a successful tag push | 11 provenance tables stay empty; canon drift. | The merge sweep reconciles only the newest stable tag (after its GitHub Release exists); reconcile prereleases, older tags and failed attempts by hand. Verify with `cleo release show <ver>`. |
 
 ## Critical Rules Summary
 
@@ -191,30 +197,22 @@ Exit codes (canonical):
 3. CalVer (`YYYY.MM.patch`) is the only valid version scheme.
 4. `cleo release plan` always writes the CHANGELOG section unless `--no-changelog`.
 5. The tag is created explicitly after the release PR merges; `auto-tag-on-release-merge.yml` is retired (T10434, ADR-087).
-6. Provenance reconcile is invoked by `release-publish.yml`, not manually (unless backfilling).
+6. Provenance reconcile: every full merge sweep reconciles the newest stable tag merged into `origin/main` once its GitHub Release exists (`reconcileLatestRelease`). Run `cleo release reconcile <ver>` by hand for a prerelease, an older stable tag, after a failed sweep attempt, or to record it now. The shipped `release-publish.yml` consumer template also runs it.
 7. Per-task evidence gates use `cleo verify --gate --evidence` per ADR-051 — not the deleted batch verb.
 8. Use `cleo release ship-e2e-smoke` to validate the full pipeline before a real ship.
 9. A stable release reaches `latest` only through release.yml's release candidate gate (T13181). If the gate fails, the release is not shipped to users: re-run the failed Publish job or fix forward; never move `latest` by hand (there is no npm token).
 
 ## CI Job Inventory
 
-The authoritative reference for every job that runs in this repo's GitHub Actions pipeline — including which jobs run on PR-to-main vs push-to-main vs tag-push, branch-protection cross-check, and documented divergences — lives at:
-
-- [docs/reference/job-inventory.md](../../../../docs/reference/job-inventory.md) (T10106 · Saga T10099)
-
-Consult the inventory whenever:
-
-1. A release verb fails CI and you need to know which gate is blocking.
-2. Branch-protection required status checks need to be reconciled against actual workflow jobs.
-3. A new workflow is added or an existing trigger changes — regenerate the matrix per the "How this document is maintained" section at the bottom of the inventory.
+There is no maintained job inventory doc: the hand-kept `job-inventory.md` went stale and was retired in the T14108 docs census. Read the jobs and their triggers from `.github/workflows/ci.yml` and the release workflows themselves, and branch protection from `gh api repos/:owner/:repo/branches/main/protection` (see `docs/guide/branch-protection-setup.md`). The workflow classes and trigger policy are in `docs/spec/consumer-workflow-hook-contract.md`.
 
 ## See also / References
 
 This skill binds to the **release** LOOM lifecycle stage. Governing ADRs:
 
-- [ADR-053 — project-agnostic release pipeline](../../../../.cleo/adrs/ADR-053-project-agnostic-release-pipeline.md) — language-agnostic version bump → changelog → tag flow.
-- [ADR-063 — release pipeline](../../../../.cleo/adrs/ADR-063-release-pipeline.md) — original 12-step pipeline (historical; superseded by SPEC-T9345 §4).
-- [ADR-065 — PR-required release flow](../../../../.cleo/adrs/ADR-065-pr-required-release-flow.md) — direct pushes to `main` are prohibited.
+- [ADR-053 — project-agnostic release pipeline](../../../../docs/adr/adr-053-project-agnostic-release-pipeline.md) — language-agnostic version bump → changelog → tag flow.
+- [ADR-063 — release pipeline](../../../../docs/adr/adr-063-release-pipeline.md) — original 12-step pipeline (historical; superseded by SPEC-T9345 §4).
+- [ADR-065 — PR-required release flow](../../../../docs/adr/adr-065-pr-required-release-flow.md) — direct pushes to `main` are prohibited.
 
 Live verb matrix: [docs/reference/verb-matrix.md](../../../../docs/reference/verb-matrix.md) — the single source of truth for verb-to-state mapping.
 

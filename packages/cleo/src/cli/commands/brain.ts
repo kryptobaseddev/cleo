@@ -3,6 +3,7 @@
  *
  * Subcommands:
  *   cleo brain maintenance   — run temporal decay + consolidation + embedding backfill
+ *   cleo brain compact       — purge embeddings of invalidated memories + expired history (receipted)
  *   cleo brain backfill      — back-fill brain graph nodes/edges from typed tables
  *   cleo brain migrate-repo-ids — plan (or --apply) repo-qualified evidence ids in a multi-repo store
  *   cleo brain purge         — purge noise entries from brain.db
@@ -20,13 +21,17 @@
 
 import { backfillBrainGraph } from '@cleocode/core/memory/brain-backfill';
 import { exportBrainAsGexf, exportBrainAsJson } from '@cleocode/core/memory/brain-export';
-import { runBrainMaintenance } from '@cleocode/core/memory/brain-maintenance';
+import {
+  compactInvalidatedMemory,
+  runBrainMaintenance,
+} from '@cleocode/core/memory/brain-maintenance';
 import { purgeBrainNoise } from '@cleocode/core/memory/brain-purge';
 import { getPlasticityStats } from '@cleocode/core/memory/brain-stdp';
 import { migrateEvidenceRepoIds } from '@cleocode/core/memory/evidence-graph-links';
 import { getMemoryQualityReport } from '@cleocode/core/memory/quality-feedback';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { defineCommand, showUsage } from 'citty';
+import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
 import { cliError, cliOutput, humanInfo, humanProgress } from '../renderers/index.js';
 
 /** cleo brain maintenance — temporal decay, consolidation, and embedding backfill */
@@ -56,6 +61,11 @@ const maintenanceCommand = defineCommand({
       type: 'boolean',
       description: 'Skip the embedding backfill step (vector generation for observations)',
     },
+    'apply-prune': {
+      type: 'boolean',
+      description:
+        'Invalidate prune-sweep candidates (sets invalid_at, never deletes). Default: dry run that only counts them',
+    },
     json: { type: 'boolean', description: 'Output results as JSON' },
   },
   async run({ args }) {
@@ -63,6 +73,7 @@ const maintenanceCommand = defineCommand({
 
     try {
       const result = await runBrainMaintenance(root, {
+        pruneSweepDryRun: args['apply-prune'] !== true,
         skipDecay: !!args['skip-decay'],
         skipConsolidation: !!args['skip-consolidation'],
         skipReconciliation: !!args['skip-reconciliation'],
@@ -105,6 +116,7 @@ const maintenanceCommand = defineCommand({
       if (!args['skip-embeddings']) {
         data['embeddings'] = result.embeddings;
       }
+      data['pruneSweep'] = result.pruneSweep;
 
       cliOutput(data, {
         command: 'brain-maintenance',
@@ -113,13 +125,58 @@ const maintenanceCommand = defineCommand({
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      // T14748: keep a CleoError's code, name and fix (e.g. E_BRAIN_STORE_MISSING).
+      const typed = asCleoErrorLike(err);
       cliError(
         `Brain maintenance failed: ${message}`,
-        'E_INTERNAL',
-        { name: 'E_INTERNAL' },
+        typed ? typed.code : 'E_INTERNAL',
+        typed ? { name: cleoErrorCodeName(typed), fix: typed.fix } : { name: 'E_INTERNAL' },
         {
           operation: 'brain.maintenance',
         },
+      );
+      process.exit(typed ? typed.code : 1);
+    }
+  },
+});
+
+/** cleo brain compact — explicit, receipted purge of rows the dream cycle only retires (T13062) */
+const compactCommand = defineCommand({
+  meta: {
+    name: 'compact',
+    description:
+      'Purge the vector embeddings of memories invalidated more than 90 days ago and plasticity/weight history older than 90 days (never prune receipts). The dream cycle never deletes memory; this is the one explicit purge. Dry run by default; --apply deletes, after a receipt listing every purged id under .cleo/backups/brain-compact/.',
+  },
+  args: {
+    apply: { type: 'boolean', description: 'Delete for real (default: dry run)' },
+    json: { type: 'boolean', description: 'Output results as JSON' },
+  },
+  async run({ args }) {
+    const root = getProjectRoot();
+    try {
+      const result = await compactInvalidatedMemory(root, { apply: args.apply === true });
+      const embeddings = result.embeddingIds === null ? 'unavailable' : result.embeddingIds.length;
+      const history = result.history.plasticityEventsDeleted + result.history.weightHistoryDeleted;
+      cliOutput(
+        { ...result },
+        {
+          command: 'brain-compact',
+          operation: 'brain.compact',
+          message:
+            `${result.dryRun ? 'Would remove' : 'Removed'} ${embeddings} embedding(s) of invalidated memories ` +
+            `and ${history} history row(s)` +
+            (result.receiptPath
+              ? `; receipt ${result.receiptPath}`
+              : '; dry run, rerun with --apply'),
+        },
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      cliError(
+        `Brain compaction failed: ${message}`,
+        'E_INTERNAL',
+        { name: 'E_INTERNAL' },
+        { operation: 'brain.compact' },
       );
       process.exit(1);
     }
@@ -473,6 +530,7 @@ export const brainCommand = defineCommand({
   meta: { name: 'brain', description: 'Brain memory optimization operations' },
   subCommands: {
     maintenance: maintenanceCommand,
+    compact: compactCommand,
     backfill: backfillBrainCommand,
     'migrate-repo-ids': migrateRepoIdsCommand,
     purge: purgeCommand,
