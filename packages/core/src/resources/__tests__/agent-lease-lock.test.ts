@@ -13,9 +13,9 @@ import {
   renewAgentLeasesForSession,
   setAgentLeaseProcess,
   updateAgentLease,
+  withFileLock,
   writeAgentLease,
 } from '../agent-lease.js';
-import { withFileLock } from '../file-lock.js';
 
 describe('agent lease updates (T14805)', () => {
   let home: string;
@@ -75,7 +75,12 @@ describe('agent lease updates (T14805)', () => {
     const { stripTypeScriptTypes } = await import('node:module');
     writeFileSync(
       lockSource,
-      stripTypeScriptTypes(readFileSync(new URL('../file-lock.ts', import.meta.url), 'utf8')),
+      stripTypeScriptTypes(
+        readFileSync(new URL('../agent-lease.ts', import.meta.url), 'utf8'),
+      ).replace(
+        "import { getCleoHome } from '@cleocode/paths';",
+        "const getCleoHome = () => '/nonexistent';",
+      ),
     );
     const leaseFile = join(home, 'locks', 'resource-agent-session', 'leases', 'shared.json');
     const script = join(home, 'child.mjs');

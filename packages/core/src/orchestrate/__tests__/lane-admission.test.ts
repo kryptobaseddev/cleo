@@ -295,13 +295,16 @@ describe('lane lock across real processes (T14805)', () => {
   function writeChildModules(): void {
     const read = (rel: string): string => readFileSync(new URL(rel, import.meta.url), 'utf8');
     writeFileSync(
-      join(dir, 'file-lock.mjs'),
-      stripTypeScriptTypes(read('../../resources/file-lock.ts')),
+      join(dir, 'agent-lease.mjs'),
+      stripTypeScriptTypes(read('../../resources/agent-lease.ts')).replace(
+        "import { getCleoHome } from '@cleocode/paths';",
+        "const getCleoHome = () => '/nonexistent';",
+      ),
     );
     writeFileSync(
       join(dir, 'lane-admission.mjs'),
       stripTypeScriptTypes(read('../lane-admission.ts'))
-        .replace("'../resources/file-lock.js'", "'./file-lock.mjs'")
+        .replace("'../resources/agent-lease.js'", "'./agent-lease.mjs'")
         .replace(
           "import { getCleoHome } from '@cleocode/paths';",
           "const getCleoHome = () => '/nonexistent';",

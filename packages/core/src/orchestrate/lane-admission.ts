@@ -29,7 +29,7 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } fr
 import { loadavg } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { getCleoHome } from '@cleocode/paths';
-import { withFileLock } from '../resources/file-lock.js';
+import { withFileLock } from '../resources/agent-lease.js';
 
 /** Default live sessions per lane. */
 export const DEFAULT_MAX_PER_LANE = 2;

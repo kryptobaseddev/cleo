@@ -12,22 +12,25 @@
  * @task T14133
  */
 
+import { randomUUID } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 // The leaf resolver, not core's paths module: this module is loaded by the
 // store's session writers, so it must add nothing to the CLI's read paths
 // (gate 39) and needs no dynamic import (which deadlocked `cleo session end`).
 import { getCleoHome } from '@cleocode/paths';
-import { withFileLock } from './file-lock.js';
 
 /** One packet spawn's hold on an `agent-session` slot. */
 export interface AgentSessionLease {
@@ -301,4 +304,96 @@ export interface AgentLeaseProcess {
  */
 export function setAgentLeaseProcess(id: string, proc: AgentLeaseProcess | null): boolean {
   return updateAgentLease(id, (cur) => ({ ...cur, ...(proc ?? {}), procProbed: true })) !== null;
+}
+
+// ---- The file lock (T14805) ----
+// Kept in this module, not its own file: the lease store loads on every read path, and a
+// separate module would add one to the CLI's startup graph (gate 39).
+// Takeover of a stale lock is exclusive: only the process holding the sibling
+// <lock>.takeover guard (created with O_EXCL) removes it, after looking at its age again.
+
+/** How long to wait for a lock, and how old a lock must be to count as abandoned. */
+export interface FileLockOptions {
+  readonly waitMs: number;
+  readonly staleMs: number;
+}
+
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+function sleepMs(ms: number): void {
+  Atomics.wait(sleepCell, 0, 0, ms);
+}
+
+function ageMs(path: string): number | null {
+  try {
+    return Date.now() - statSync(path).mtimeMs;
+  } catch {
+    return null; // gone
+  }
+}
+
+/** Remove an abandoned lock, if this process wins the takeover guard and it is still stale. */
+function takeOverStale(lock: string, staleMs: number): void {
+  const guard = lock + '.takeover';
+  try {
+    closeSync(openSync(guard, 'wx'));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    const guardAge = ageMs(guard);
+    if (guardAge !== null && guardAge > staleMs) rmSync(guard, { force: true });
+    return;
+  }
+  try {
+    const age = ageMs(lock);
+    if (age !== null && age > staleMs) rmSync(lock, { force: true });
+  } finally {
+    rmSync(guard, { force: true });
+  }
+}
+
+/**
+ * Run `fn` holding the lock file `lock`. Throws (code `E_LOCK_TIMEOUT`) when the lock
+ * cannot be had within `opts.waitMs`; callers fail open.
+ *
+ * @param lock - The lock file path.
+ * @param fn - The read-modify-write step.
+ * @param opts - The wait and staleness limits.
+ */
+export function withFileLock<T>(lock: string, fn: () => T, opts: FileLockOptions): T {
+  mkdirSync(dirname(lock), { recursive: true });
+  const token = process.pid + ':' + randomUUID();
+  const deadline = Date.now() + opts.waitMs;
+  for (;;) {
+    try {
+      const fd = openSync(lock, 'wx');
+      try {
+        writeSync(fd, token);
+      } finally {
+        closeSync(fd);
+      }
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      const age = ageMs(lock);
+      if (age === null) continue; // released between the open and the stat
+      if (age > opts.staleMs) {
+        takeOverStale(lock, opts.staleMs);
+        continue;
+      }
+      if (Date.now() > deadline) {
+        const timeout = new Error('lock busy for ' + opts.waitMs + 'ms: ' + lock);
+        (timeout as NodeJS.ErrnoException).code = 'E_LOCK_TIMEOUT';
+        throw timeout;
+      }
+      sleepMs(10 + Math.floor(Math.random() * 15));
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (readFileSync(lock, 'utf8') === token) rmSync(lock, { force: true });
+    } catch {
+      // already gone (taken over as stale)
+    }
+  }
 }
