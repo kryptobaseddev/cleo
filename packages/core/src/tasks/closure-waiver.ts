@@ -64,6 +64,15 @@ export function closureWaiversOf(task: Pick<Task, 'verification'>): ClosureWaive
   return [...(task.verification?.closedByWaiver ?? [])];
 }
 
+/**
+ * The PR a task's `pr-unverified` waiver was judged against, if it names one (T14820).
+ * `cleo done` and `cleo complete` judge the task through that PR, so a task that
+ * two merged PRs cite closes with the PR the approver picked.
+ */
+export function waivedPrOf(task: Pick<Task, 'verification'>): number | undefined {
+  return closureWaiversOf(task).find((w) => w.gate === 'pr-unverified')?.prNumber;
+}
+
 /** The gates a task holds a waiver for. */
 export function waivedGatesOf(task: Pick<Task, 'verification'>): Set<ClosureWaiverGate> {
   return new Set(closureWaiversOf(task).map((w) => w.gate));
@@ -206,6 +215,7 @@ export async function recordClosureWaiver(
       reason,
       recordedBy,
       recordedAt,
+      ...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
     };
     const base: TaskVerification = task.verification ?? {
       passed: false,

@@ -222,7 +222,9 @@ export const verifyCommand = defineCommand({
             summary: describeClosureWaiver(waiver),
             next:
               waiver.gate === 'pr-unverified'
-                ? `cleo complete ${String(args.taskId)}`
+                ? waivePr !== undefined
+                  ? `cleo done ${String(args.taskId)} --pr ${waivePr}`
+                  : `cleo complete ${String(args.taskId)}`
                 : `cleo complete ${String(args.taskId)} (a cancelled task needs nothing more)`,
           },
           { command: 'verify', operation: 'check.gate.waive' },

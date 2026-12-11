@@ -102,6 +102,22 @@ describe('cleo verify --waive (T14812)', () => {
     expect(mockRecord.mock.calls[0]?.[0]).toMatchObject({ gate: 'pr-unverified', prNumber: 792 });
   });
 
+  it('names cleo done --pr as the next step when the waiver was judged against a PR (T14821)', async () => {
+    mockRecord.mockResolvedValue({
+      waiver: { id: 'W-abc', gate: 'pr-unverified', prNumber: 792 },
+      alreadyRecorded: false,
+    });
+    await run({
+      taskId: 'T242',
+      waive: 'pr-unverified',
+      'approved-by': 'owner',
+      reason: 'x'.repeat(30),
+      pr: '792',
+    });
+    expect(JSON.stringify(mockCliOutput.mock.calls[0]?.[0])).toContain('cleo done T242 --pr 792');
+    expect(JSON.stringify(mockCliOutput.mock.calls[0]?.[0])).not.toContain('cleo complete');
+  });
+
   it('refuses a --pr that is not a positive number and records nothing (T14820)', async () => {
     await run({
       waive: 'pr-unverified',
