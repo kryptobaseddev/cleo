@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.17.1
+version: 3.17.4
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.17.1
+  version: 3.17.4
   tier: core
   install: harness
   covers:
@@ -107,6 +107,10 @@ subject `initial: cleo init` (the empty commit `cleo init` makes so HEAD resolve
 only on a parentless first commit (T13582); a later commit with that subject, or any
 longer or different subject, still needs a task ID. A template change adds the
 previously shipped hash to `legacy-hashes.json` so installed copies refresh.
+A push to `rescue/*` skips the task-ID check (T14803: rescue commits are WIP); its project hooks
+still run, bounded by `CLEO_RESCUE_HOOK_TIMEOUT` seconds (default 30). A timeout lets the rescue through with
+the `NOT gated by project hooks` warning; an explicit project verdict (exit 1) still blocks. The merge-cleanup
+rescue pushes tracked changes only and keeps a worktree that holds an untracked, non-ignored file.
 commit-msg also stamps `Cleo-Session:` / `Cleo-Agent:` trailers from `CLEO_SESSION_ID` /
 `CLEO_AGENT_ID` (replacing them on an amend; T14718): a PR's commit trailers name its
 authors for `cleo review verdict`, alongside the task's claimants. Commit with your own
@@ -404,7 +408,7 @@ once and never rerun. The review is judged first: a head whose review check
 has gaps gets at most one infra rerun, and each decision states the review
 state (`review: ready` or `gaps: ...`) before the rerun decision. Nothing merges while main's latest push run is red except
 a PR labelled `main-fix`; `Merge-After: #<n>` holds a PR until PR n merged.
-A PR body line `Reviewer: <agent-id>` names who must review it: the train holds the PR until that agent has a `met` verdict on the current head, and another agent's verdict does not release it (a push makes the verdict stale).
+A PR body line `Reviewer: <agent-id>` names who must review it: the train and the pre-merge `cleo/merge-close` status hold the PR until that agent has a `met` verdict on the current head, and another agent's verdict does not release it (a push makes the verdict stale). Names match without case or separators, so `AxiomDev` is `axiom-dev`. The train stores a body-named reviewer the first time it sees the PR, even a draft or one with CI pending, so editing the body later does not drop them. To name a reviewer up front, run `cleo review request <pr> --task T#### --reviewer <agent>`. `--withdraw --reason "..."` releases one, is audited, and wins over a body line naming the same agent. The line is read as a plain line, a heading, bold, a whole line in backticks, inside an HTML comment, a checklist item (`- [ ] Reviewer: ...`), a `| Reviewer | <agent> |` table row, or with a fullwidth colon; a trailing note after the name is ignored. The train stores a body-named reviewer on its first execute run (a dry run writes nothing) and only when the body names a task (`Closes:` or `Refs:`); without a task it reads the body line each run. The reviewer may not be an author of the change (a claim holder, a `Cleo-Agent:` commit trailer or the task assignee, compared by agent name because all agents share one gh login): `cleo review request` refuses one, and a body line naming one holds the PR. A line that starts with `Reviewer` but cannot be read (`| Reviewer: x | y |`, `Reviewer = x`) holds the PR as an unparseable reviewer line; an HTML-escaped colon (`Reviewer&#58;`) is read as a colon. The `cleo/merge-close` status holds too when the stored reviewers cannot be read, and goes green only when they can.
 Once the merge commit has a completed push run, the train runs the merge sweep
 for the PR. One train runs per repository, and a train that stops says so.
 

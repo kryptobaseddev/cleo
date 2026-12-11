@@ -327,6 +327,25 @@ if (params.force !== undefined) {
 
 ---
 
+### 7.1 Closure Waivers (T14812)
+
+A task that no evidence can close takes an approved, audited waiver instead of a global switch or a `project-context.json` edit. Only two gates can be waived, one task and one gate at a time:
+
+```
+cleo verify <id> --waive pr-unverified     --approved-by <name> --reason "<20+ characters>"
+cleo verify <id> --waive ac-mapping-needed --approved-by <name> --reason "<20+ characters>"
+cleo complete <id>
+cleo complete <id> --waive-ac <csv> --waive-reason "<text>" --approved-by <name>
+```
+
+- `pr-unverified`: the PR cannot serve as evidence (for example it merged before CI existed).
+- `ac-mapping-needed`: criteria no evidence can link (a cancelled task, a merged head with no recordable verdict). A task cancelled with `cleo cancel <id> --kind abandoned|superseded|duplicate|obsolete` needs nothing more after the waiver.
+- Who approved it, why and when are written to `verification.closedByWaiver`, `.cleo/audit/closure-waiver.jsonl`, the task audit log (`verify.waiver`) and a task note. `cleo verify` and `cleo done --plan` list it.
+- `waiver:<id>` is its own atom kind. No gate counts it, so it never stands in for `implemented`; the task reads closed-by-waiver. Other blockers (dirty tree, red CI, failed typed gates) still stand.
+- A waiver is accepted only for a blocker the task has: `cleo done <id> --plan` must list `pr-unverified` or `ac-mapping-needed`, and the approver must be someone other than the recording agent. A waiver is not a way to skip the gates of a task without that blocker.
+- A `pr-unverified` waiver replaces only the PR evidence. Merged CI is still read (red or unfinished CI refuses), a required gate recorded as failed refuses, a failed typed gate refuses, and a gate with no evidence is covered by the waiver.
+- `--approved-by` on `--waive-ac` is recorded in `ac-waiver.jsonl`.
+
 ## 8. Migration Rules
 
 ### 8.1 Done Tasks

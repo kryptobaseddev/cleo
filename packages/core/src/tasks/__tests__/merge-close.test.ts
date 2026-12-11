@@ -1370,6 +1370,28 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
     expect(called).toBe(false);
     expect(result.hooks?.cleanup).toBeUndefined();
   });
+
+  it('ends the worker session of each task a merged PR closed, never for a Refs: PR (T14803)', async () => {
+    const endedFor: string[][] = [];
+    const closedId = await seedTask(['only criterion']);
+    const boundId = await seedTask(['first', 'second']);
+    const { deps } = fakeDeps([
+      pr(24, 'Closes: ' + closedId + ' AC1'),
+      pr(25, 'Refs: ' + boundId + ' AC1'),
+    ]);
+    await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        endTaskSessions: async (_root, taskIds) => {
+          endedFor.push(taskIds);
+          return taskIds.map((t) => 'ses-' + t);
+        },
+      },
+    );
+    expect(endedFor).toEqual([[closedId]]);
+  });
 });
 
 describe('a sweep never skips merged PRs past one page (T14101, council review)', () => {
@@ -1552,6 +1574,90 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     verdicts = [...verdicts, verdict(id, 33, 'AC2', head, 'met')];
     await sweepMergedClosures(root, { force: true }, sweep);
     expect(calls.statuses.map((c) => c.state)).toEqual(['failure', 'success']);
+  });
+
+  it('the pre-merge status waits for a reviewer the PR names; a withdrawal releases it (T14806 AC2)', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(35, `Closes: ${id} AC1\nReviewer: AxiomDev`, []), mergedAt: '' };
+    const head = open.headRefOid ?? '';
+    let verdicts: ReviewVerdict[] = [verdict(id, 35, 'AC1', head, 'met')];
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const sweep = { ...deps, reviewVerdicts: async () => verdicts };
+    const first = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(first.openChecks?.[0]).toMatchObject({ prNumber: 35, state: 'failure' });
+    expect(calls.statuses.at(-1)?.description).toMatch(/waiting for named reviewer axiomdev/);
+    // the named agent's own met verdict on the head releases it ("AxiomDev" matches axiom-dev)
+    verdicts = [
+      ...verdicts,
+      {
+        ...verdict(id, 35, 'AC1', head, 'met'),
+        id: 'v2',
+        reviewer: { sessionId: 's2', agentId: 'axiom-dev' },
+      },
+    ];
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses.at(-1)?.state).toBe('success');
+    // a withdrawal wins over the body line
+    verdicts = [verdict(id, 35, 'AC1', head, 'met')];
+    const { recordReviewRequest } = await import('../review-request.js');
+    await recordReviewRequest(root, {
+      taskId: id,
+      prNumber: 35,
+      reviewer: 'axiom-dev',
+      withdraw: true,
+      reason: 'reassigned',
+    });
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses.at(-1)?.state).toBe('success');
+  });
+
+  it('never goes green when stored reviewers cannot be read, or the line cannot be parsed, or the reviewer is the author (T14806 review)', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(36, `Closes: ${id} AC1\nReviewer: axiom-dev`, []), mergedAt: '' };
+    const head = open.headRefOid ?? '';
+    const met = [
+      verdict(id, 36, 'AC1', head, 'met'),
+      {
+        ...verdict(id, 36, 'AC1', head, 'met'),
+        id: 'v-axiom',
+        reviewer: { sessionId: 's2', agentId: 'axiom-dev' },
+      },
+    ];
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const base = { ...deps, reviewVerdicts: async () => met };
+    // a failing read of the stored reviewers holds the PR even though the body names a met reviewer
+    await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...base,
+        reviewerState: async () => {
+          throw new Error('audit log locked');
+        },
+      },
+    );
+    expect(calls.statuses.at(-1)?.state).toBe('failure');
+    expect(calls.statuses.at(-1)?.description).toMatch(/could not be read.*audit log locked/);
+    // readable again: the named reviewer's met verdict releases it
+    await sweepMergedClosures(root, { force: true }, base);
+    expect(calls.statuses.at(-1)?.state).toBe('success');
+    // the named reviewer is an author: held even with their met verdict
+    await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...base, authorAgents: async () => ['axiomdev'] },
+    );
+    expect(calls.statuses.at(-1)?.state).toBe('failure');
+    expect(calls.statuses.at(-1)?.description).toMatch(/is an author of this change/);
+    // an unparseable Reviewer line holds
+    const odd = { ...open, body: `Closes: ${id} AC1\nReviewer = axiom-dev` };
+    const oddDeps = fakeDeps([], [], [odd]);
+    await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...oddDeps.deps, reviewVerdicts: async () => met },
+    );
+    expect(oddDeps.calls.statuses.at(-1)?.description).toMatch(/unparseable reviewer line/);
   });
 
   it('re-posts a cached status that another store overwrote on GitHub (T14722)', async () => {

@@ -215,6 +215,11 @@ export interface MergeCloseDeps {
    */
   canCleanup?(): boolean;
   /**
+   * End the worker sessions bound to tasks a merged PR closed (T14803); returns
+   * the ended session ids. Idempotent: an ended session is skipped.
+   */
+  endTaskSessions?(storeRoot: string, taskIds: string[]): Promise<string[]>;
+  /**
    * Reconcile the newest published release's provenance (T14102).
    */
   reconcile?(storeRoot: string): Promise<MergeSweepReconcile>;
@@ -223,6 +228,14 @@ export interface MergeCloseDeps {
    * `cleo review`). Unset: no verdicts, so nothing closes.
    */
   reviewVerdicts?(storeRoot: string, taskId: string, prNumber: number): Promise<ReviewVerdict[]>;
+  /** Stored and withdrawn reviewers (T14806); a throw holds the PR. Defaults to the store's audit log. */
+  reviewerState?(
+    storeRoot: string,
+    taskIds: readonly string[],
+    prNumber: number,
+  ): Promise<{ named: string[]; withdrawn: string[] }>;
+  /** The agents that authored the PR's tasks, as reviewer keys; a named reviewer among them is held (T14806 review). */
+  authorAgents?(storeRoot: string, prNumber: number, taskIds: readonly string[]): Promise<string[]>;
   /**
    * The workflow whose push run on a merge commit stands for a required check
    * (T14535): the `workflow` of the check's `release.prRequiredWorkflows`
@@ -1409,6 +1422,15 @@ async function applyMergedPrs(
     // T14142: clean up after the tasks this PR completed, only when opted in. A
     // `Refs:` (bound) task is still in progress: its worktree and branch stay.
     const closed = entry.outcomes.filter((o) => o.action === 'closed');
+    // T14803: the merged task's worker session ends with its PR.
+    if (!dryRun && deps.endTaskSessions && closed.length > 0) {
+      await deps
+        .endTaskSessions(
+          storeRoot,
+          closed.map((o) => o.taskId),
+        )
+        .catch(() => []);
+    }
     if (!dryRun && deps.cleanupMerged && deps.canCleanup?.() === true && closed.length > 0) {
       const cleaned = await deps
         .cleanupMerged(
@@ -1521,6 +1543,64 @@ export function ghEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 }
 
 /**
+ * The named reviewers (T14806) of an open PR with no met verdict on its head:
+ * stored names plus body names not withdrawn, matched by agent id the same
+ * way the merge train matches them.
+ */
+async function namedReviewerProblems(
+  storeRoot: string,
+  deps: MergeCloseDeps,
+  prNumber: number,
+  body: string,
+  taskIds: readonly string[],
+  headSha: string,
+): Promise<string[]> {
+  const { parseNamedReviewers, unparseableReviewerLines } = await import('./merge-train.js');
+  const { resolveNamedReviewers, reviewerKey, reviewerStateFor } = await import(
+    './review-request.js'
+  );
+  // A line that looks like a Reviewer line but does not parse holds the PR (T14806 review).
+  const problems = unparseableReviewerLines(body).map(
+    (l) => `unparseable reviewer line ${JSON.stringify(l.slice(0, 50))}`,
+  );
+  if (taskIds.length === 0) return problems;
+  try {
+    // Never go green on a read error: a failed read holds the PR and the next sweep retries.
+    const state = await (deps.reviewerState ?? reviewerStateFor)(storeRoot, taskIds, prNumber);
+    const { named } = resolveNamedReviewers(
+      parseNamedReviewers(body),
+      state.named,
+      state.withdrawn,
+    );
+    if (named.length === 0) return problems;
+    const authors = new Set(
+      (deps.authorAgents ? await deps.authorAgents(storeRoot, prNumber, taskIds) : []).map(
+        reviewerKey,
+      ),
+    );
+    const have = new Set<string>();
+    for (const taskId of taskIds) {
+      const verdicts = deps.reviewVerdicts
+        ? await deps.reviewVerdicts(storeRoot, taskId, prNumber)
+        : [];
+      for (const v of verdicts)
+        if (v.headSha === headSha && v.verdict === 'met' && v.shadow !== true && v.reviewer.agentId)
+          have.add(reviewerKey(v.reviewer.agentId));
+    }
+    for (const who of named) {
+      if (authors.has(reviewerKey(who)))
+        problems.push(`named reviewer ${who} is an author of this change`);
+      else if (!have.has(reviewerKey(who))) problems.push(`waiting for named reviewer ${who}`);
+    }
+  } catch (err) {
+    problems.push(
+      `named reviewers could not be read (${err instanceof Error ? err.message : String(err)}); held, retried next sweep`,
+    );
+  }
+  return problems;
+}
+
+/**
  * The pre-merge check (T14122): for each open PR carrying Closes:/Refs:
  * lines, judge every named criterion against the store (a known task and
  * criterion, an independent `met` verdict on the PR's current head, and for
@@ -1570,6 +1650,11 @@ async function checkOpenPrs(
         if (missing.length > 0) problems.push(`${d.taskId} ${missing.join(', ')} unbound`);
       }
     }
+    // T14806 AC2: a PR that names a reviewer waits for that reviewer's met verdict on this head.
+    const own = directives.map((d) => d.taskId).filter((id) => !unmapped.includes(id));
+    problems.push(
+      ...(await namedReviewerProblems(storeRoot, deps, pr.number, pr.body, own, pr.headRefOid)),
+    );
     const held = directives.length - unmapped.length;
     const note = unmapped.length > 0 ? unmappedReason(unmapped.join(', ')) : '';
     const mapped = unmapped.length > 0 ? { unmapped } : {};
@@ -2332,14 +2417,41 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
     const { reviewVerdictsFor } = await import('./review-verdict.js');
     return reviewVerdictsFor(storeRoot, taskId, prNumber);
   },
+  async authorAgents(storeRoot, prNumber, taskIds) {
+    const { authorKeysFor } = await import('./review-request.js');
+    const { defaultReviewDeps } = await import('./review-verdict.js');
+    const messages =
+      (await defaultReviewDeps.prCommitMessages(storeRoot, prNumber).catch(() => null)) ?? [];
+    return authorKeysFor(storeRoot, taskIds, messages);
+  },
   async cleanupMerged(storeRoot, taskIds) {
     const { cleanupMergedWork } = await import('../worktree/merged-cleanup.js');
-    return cleanupMergedWork({ projectRoot: storeRoot, taskIds, dryRun: false });
+    // T14803: rescue unsaved work to rescue/<lane>/<task> before removal.
+    return cleanupMergedWork({ projectRoot: storeRoot, taskIds, dryRun: false, rescue: true });
   },
   canCleanup() {
-    // Off until it has proven itself on a few releases; opt in with
-    // CLEO_MERGE_SWEEP_CLEANUP=1, and never inside a CI job.
-    return process.env['CLEO_MERGE_SWEEP_CLEANUP'] === '1' && process.env['CI'] !== 'true';
+    // T14803 (charter 4b, 2026-12-10): on by default now that unsaved work is
+    // rescued first; opt out with CLEO_MERGE_SWEEP_CLEANUP=0. Never in CI.
+    return process.env['CLEO_MERGE_SWEEP_CLEANUP'] !== '0' && process.env['CI'] !== 'true';
+  },
+  async endTaskSessions(storeRoot, taskIds) {
+    const sessions = await import('../sessions/index.js');
+    const wanted = new Set(taskIds);
+    const active = await sessions.listSessions(storeRoot, { status: 'active' }).catch(() => []);
+    const ended: string[] = [];
+    for (const session of active) {
+      const taskId = session.taskWork?.taskId;
+      if (!taskId || !wanted.has(taskId)) continue;
+      const done = await sessions
+        .endSession(storeRoot, {
+          sessionId: session.id,
+          note: 'task ' + taskId + ' merged (T14803)',
+        })
+        .then(() => true)
+        .catch(() => false);
+      if (done) ended.push(session.id);
+    }
+    return ended;
   },
   async attribute(storeRoot, root, pr, taskId, required, dryRun) {
     const { attributeMergedPr } = await import('../release/merge-attribution.js');

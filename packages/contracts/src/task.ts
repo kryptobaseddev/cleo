@@ -147,6 +147,40 @@ export type VerificationAgent =
   | 'security'
   | 'docs';
 
+/**
+ * The only blockers a closure waiver may clear (T14812): a PR the evidence
+ * check cannot verify, and criteria with no evidence link. No other gate, and
+ * no project-wide switch, can be waived this way.
+ */
+export const CLOSURE_WAIVER_GATES = ['pr-unverified', 'ac-mapping-needed'] as const;
+
+/** A blocker a closure waiver may clear. */
+export type ClosureWaiverGate = (typeof CLOSURE_WAIVER_GATES)[number];
+
+/** Shortest reason a closure waiver accepts, after trimming. */
+export const CLOSURE_WAIVER_MIN_REASON = 20;
+
+/**
+ * An approved closure waiver (T14812), recorded by
+ * `cleo verify <id> --waive <gate> --approved-by <name> --reason "<text>"`.
+ * The task still closes through `cleo complete`; the record marks it as
+ * closed-by-waiver. It is never evidence that the work was implemented.
+ */
+export interface ClosureWaiver {
+  /** Waiver id, the `waiver:<id>` evidence atom. */
+  id: string;
+  /** The blocker waived. */
+  gate: ClosureWaiverGate;
+  /** Who approved the waiver. */
+  approvedBy: string;
+  /** Why, in the approver's words. */
+  reason: string;
+  /** Who recorded it. */
+  recordedBy: string;
+  /** ISO 8601 time it was recorded. */
+  recordedAt: string;
+}
+
 /** Verification gate names. */
 export type VerificationGate =
   | 'implemented'
@@ -1006,6 +1040,11 @@ export interface TaskVerification {
    * @defaultValue undefined
    */
   initializedAt?: string | null;
+  /**
+   * Approved closure waivers (T14812). A task with any is closed by waiver:
+   * `cleo show` and `cleo verify` list them.
+   */
+  closedByWaiver?: ClosureWaiver[];
 }
 
 /** Task provenance tracking. */

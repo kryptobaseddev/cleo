@@ -2811,6 +2811,16 @@ export { forceUnlockWorktree } from './worktree/force-unlock.js';
 export { worktreeProcessUse } from './worktree/in-use-probe.js';
 // Worktree listing — structured enumeration with status classification (T9546 / T9515)
 export { listWorktrees } from './worktree/list.js';
+/**
+ * Merged-work cleanup (T14142, T14803). Loaded on first call: a static re-export
+ * would add the sweep's modules to every CLI command's startup graph.
+ */
+export async function cleanupMergedWork(
+  ...args: Parameters<typeof import('./worktree/merged-cleanup.js').cleanupMergedWork>
+): ReturnType<typeof import('./worktree/merged-cleanup.js').cleanupMergedWork> {
+  const { cleanupMergedWork: run } = await import('./worktree/merged-cleanup.js');
+  return run(...args);
+}
 // Preserve stray worker reports as task attachments (T14694)
 export { preserveWorkerReports } from './worktree/preserve-reports.js';
 export { pruneOrphanedWorktreesByStatus } from './worktree/prune.js';

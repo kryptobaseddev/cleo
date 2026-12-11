@@ -1390,6 +1390,15 @@ export interface MergedCleanupOpts {
   dryRun?: boolean;
   /** Also delete merged task branches on `origin`. Default `true`. */
   remote?: boolean;
+  /**
+   * Before removing a merged worktree, commit its uncommitted work and push
+   * every commit on no remote to rescue/<lane>/<task>; a failed push keeps
+   * it. A rescued (or squash-merged, fully pushed) worktree then counts as
+   * merged. Default false (T14803).
+   */
+  rescue?: boolean;
+  /** Lane name in rescue branches; defaults to the project folder name (T14803). */
+  lane?: string;
 }
 
 /**
@@ -1435,4 +1444,6 @@ export interface MergedCleanupResult {
   bytesReclaimed: number;
   /** Why nothing was considered (the fetch failed, no base branch); absent when it ran. */
   skippedReason?: string;
+  /** Unsaved work pushed to a rescue branch before removal (T14803). */
+  rescued?: { taskId: string; worktreePath: string; branch: string; note?: string }[];
 }

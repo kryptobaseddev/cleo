@@ -1702,6 +1702,11 @@ export interface TasksCompleteQueryParams {
    */
   waiveReason?: string;
   /**
+   * Who approved the {@link waiveAc} waiver (T14812); recorded in the audit row.
+   * Optional, so existing callers keep working.
+   */
+  waiveApprovedBy?: string;
+  /**
    * Reason for waiving the `E_CANCELLED_CHILD_NO_WAIVER` gate (PM-Core V2
    * design-point 4). When the parent has `cancelled` children, completion is
    * blocked unless this waiver is supplied — a cancelled child is abandoned

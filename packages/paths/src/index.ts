@@ -122,9 +122,21 @@ export {
 } from './portable-project-id.js';
 export {
   computeProjectHash,
+  findNoindexWorktreeRootForHash,
   getCleoWorktreesRoot,
+  getCleoWorktreesRoots,
+  getNoindexWorktreesBase,
+  listProjectWorktreeRoots,
+  NOINDEX_WORKTREES_DIR,
+  projectWorktreeSlug,
+  resolveLegacyWorktreeRootForHash,
+  resolveNoindexWorktreeRoot,
   resolveTaskWorktreePath,
   resolveWorktreeIndexPath,
   resolveWorktreeRootForHash,
+  resolveWorktreeRootsForHash,
   resolveWorktreeTaskLockPath,
+  WORKTREE_ROOT_MARKER,
+  type WorktreeRootMarker,
+  worktreeOwnerFromPath,
 } from './worktree-paths.js';
