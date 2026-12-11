@@ -64,6 +64,7 @@ vi.mock('@cleocode/paths', async (importOriginal) => {
     resolveTaskWorktreePath: (hash: string, taskId: string) =>
       join(_fakeXdgWorktreesRoot, hash, taskId),
     resolveWorktreeRootForHash: (hash: string) => join(_fakeXdgWorktreesRoot, hash),
+    resolveWorktreeRootsForHash: (hash: string) => [join(_fakeXdgWorktreesRoot, hash)],
   };
 });
 

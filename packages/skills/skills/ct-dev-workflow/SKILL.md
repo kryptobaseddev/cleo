@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.17.3
+version: 3.17.4
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.17.3
+  version: 3.17.4
   tier: core
   install: harness
   covers:
@@ -107,6 +107,10 @@ subject `initial: cleo init` (the empty commit `cleo init` makes so HEAD resolve
 only on a parentless first commit (T13582); a later commit with that subject, or any
 longer or different subject, still needs a task ID. A template change adds the
 previously shipped hash to `legacy-hashes.json` so installed copies refresh.
+A push to `rescue/*` skips the task-ID check (T14803: rescue commits are WIP); its project hooks
+still run, bounded by `CLEO_RESCUE_HOOK_TIMEOUT` seconds (default 30). A timeout lets the rescue through with
+the `NOT gated by project hooks` warning; an explicit project verdict (exit 1) still blocks. The merge-cleanup
+rescue pushes tracked changes only and keeps a worktree that holds an untracked, non-ignored file.
 commit-msg also stamps `Cleo-Session:` / `Cleo-Agent:` trailers from `CLEO_SESSION_ID` /
 `CLEO_AGENT_ID` (replacing them on an amend; T14718): a PR's commit trailers name its
 authors for `cleo review verdict`, alongside the task's claimants. Commit with your own

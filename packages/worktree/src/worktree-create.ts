@@ -43,13 +43,14 @@ interface CreateWorktreeResultWithBootstrap extends CreateWorktreeResult {
 }
 
 import { BRANCH_LOCK_ERROR_CODES } from '@cleocode/contracts/branch-lock.js';
-import { getCleoWorktreesRoot, pathEnvKey, prependPathEntry } from '@cleocode/paths';
-import { countUnmergedCommits, getGitRoot, gitSilent, gitSync, resolveHeadRef } from './git.js';
 import {
-  computeProjectHash,
-  resolveTaskWorktreePath,
-  resolveWorktreeRootForHash,
-} from './paths.js';
+  getCleoWorktreesRoot,
+  getNoindexWorktreesBase,
+  pathEnvKey,
+  prependPathEntry,
+} from '@cleocode/paths';
+import { countUnmergedCommits, getGitRoot, gitSilent, gitSync, resolveHeadRef } from './git.js';
+import { computeProjectHash, resolveTaskWorktreePath } from './paths.js';
 import {
   addWorktreeToSentinelIndex,
   appendWorktreeAuditLog,
@@ -61,45 +62,56 @@ import { acquireWorktreeTaskLock, releaseWorktreeTaskLock } from './worktree-loc
 import { assertNoWorktreeConfigLeak, ensureWorktreeBuildReady } from './worktree-preflight.js';
 
 /**
- * Assert that `targetPath` sits inside the canonical XDG worktrees root
- * (`<cleoHome>/worktrees/`). Throws `E_WT_LOCATION_FORBIDDEN` if not.
+ * Assert that targetPath is a place CLEO may put a worktree. Throws
+ * E_WT_LOCATION_FORBIDDEN if not.
  *
- * Per AC4 / council verdict D009: there is NO escape hatch — not even a
- * `CLEO_FORCE_LOCATION` env var. Worktrees outside the canonical location
- * are unconditionally rejected.
+ * T14803 (2026-12-10, CLEO owner decision superseding the D009 root): new
+ * worktrees go only under ~/Worktrees.noindex/<project>/ (see
+ * getNoindexWorktreesBase). A worktree that already exists in the legacy root
+ * '<cleoHome>/worktrees/<hash>/' is still accepted, so a re-spawn reuses it;
+ * nothing is moved. As under D009 there is no escape hatch.
  *
- * @param targetPath - Absolute path that will be passed to `git worktree add`.
- * @throws Error with code `E_WT_LOCATION_FORBIDDEN` when outside canonical root.
+ * @param targetPath - Absolute path that will be passed to git worktree add.
+ * @throws Error with code E_WT_LOCATION_FORBIDDEN when outside both rules.
  *
  * @task T9809
  * @task T14300
+ * @task T14803
  */
 export function assertCanonicalWorktreeLocation(targetPath: string): void {
-  const canonicalRoot = getCleoWorktreesRoot();
-  // Normalise both paths to use forward slashes and ensure the root ends with
-  // a separator so we don't accidentally match a sibling path that shares a
-  // prefix (e.g. `/cleo-home/worktrees-other/` vs `/cleo-home/worktrees/`).
-  const normalRoot = canonicalRoot.endsWith('/') ? canonicalRoot : `${canonicalRoot}/`;
+  const withSlash = (p: string): string => {
+    const fwd = p.replaceAll('\\', '/');
+    return fwd.endsWith('/') ? fwd : fwd + '/';
+  };
   const normalTarget = targetPath.replaceAll('\\', '/');
-  const normalRootFwd = normalRoot.replaceAll('\\', '/');
-
-  if (!normalTarget.startsWith(normalRootFwd)) {
-    throw Object.assign(
-      new Error(
-        `E_WT_LOCATION_FORBIDDEN: worktree path "${targetPath}" is outside the ` +
-          `canonical worktree root "${canonicalRoot}" on this machine. ` +
-          `All worktrees MUST live under ${normalRoot}<projectHash>/<taskId>/. ` +
-          `There is no override — see Saga T9800 SG-WORKTREE-CANON and ADR decision D009.`,
-      ),
-      {
-        code: 'E_WT_LOCATION_FORBIDDEN',
-        targetPath,
-        canonicalRoot,
-        // T14300: the computed root, so the caller can place the worktree.
-        fix: `Create the worktree under ${normalRoot}<projectHash>/<taskId>/ (the computed root on this machine), not at "${targetPath}".`,
-      },
-    );
-  }
+  const newBase = getNoindexWorktreesBase();
+  const legacyRoot = getCleoWorktreesRoot();
+  // Prefix checks end in a separator so a sibling such as
+  // Worktrees.noindex-other/ never matches.
+  if (normalTarget.startsWith(withSlash(newBase))) return;
+  if (normalTarget.startsWith(withSlash(legacyRoot)) && existsSync(targetPath)) return;
+  throw Object.assign(
+    new Error(
+      'E_WT_LOCATION_FORBIDDEN: worktree path "' +
+        targetPath +
+        '" is outside the worktree root "' +
+        newBase +
+        '" on this machine. New worktrees MUST live under ' +
+        withSlash(newBase) +
+        '<project>/<taskId>/ (T14803, superseding the D009 root). There is no override.',
+    ),
+    {
+      code: 'E_WT_LOCATION_FORBIDDEN',
+      targetPath,
+      canonicalRoot: newBase,
+      fix:
+        'Create the worktree under ' +
+        withSlash(newBase) +
+        '<project>/<taskId>/ (the computed root on this machine), not at "' +
+        targetPath +
+        '".',
+    },
+  );
 }
 
 import { runProjectWorktreeHooks, runWorktreeHooks } from './worktree-hooks.js';
@@ -110,6 +122,7 @@ import {
   isNpmrcTracked,
   workerInstallCommand,
 } from './worktree-pnpm.js';
+import { ensureProjectWorktreeRoot } from './worktree-root.js';
 
 export { workerInstallCommand };
 
@@ -446,7 +459,10 @@ export async function createWorktree(
 
   const gitRoot = getGitRoot(projectRoot);
   const projectHash = computeProjectHash(projectRoot);
-  const worktreeRoot = resolveWorktreeRootForHash(projectHash);
+  // T14803: new worktrees live under ~/Worktrees.noindex/<project>/; creating
+  // the root writes .metadata_never_index and runs tmutil addexclusion on
+  // macOS (fail-open). Existing legacy worktrees stay where they are.
+  const worktreeRoot = ensureProjectWorktreeRoot(projectRoot).root;
   mkdirSync(worktreeRoot, { recursive: true });
 
   const branch = options.branchName ?? `task/${taskId}`;
@@ -460,7 +476,7 @@ export async function createWorktree(
 
   // AC1 / T9809: reject any path outside the canonical XDG worktrees root.
   // This check runs BEFORE any filesystem mutation so the error is always clean.
-  // There is NO escape hatch — per council verdict D009 the ban is absolute.
+  // T14803 supersedes the D009 root: the ban stays absolute, the root moved.
   assertCanonicalWorktreeLocation(worktreePath);
 
   // T11489 — DHQ-037/019: detect and auto-heal a leaked core.worktree key in
