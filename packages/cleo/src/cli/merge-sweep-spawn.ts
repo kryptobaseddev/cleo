@@ -78,13 +78,17 @@ export async function startMergeSweep(
       opts.deps.spawnChild(args, root, mergeSweepChildEnv(env));
     } else {
       const { spawn } = await import('node:child_process');
-      spawn(opts.deps?.execPath ?? process.execPath, args, {
+      const child = spawn(opts.deps?.execPath ?? process.execPath, args, {
         cwd: root,
         detached: true,
         stdio: 'ignore',
         // T14189: never the calling git hook's GIT_DIR / GIT_INDEX_FILE.
         env: mergeSweepChildEnv(env),
-      }).unref();
+      });
+      // T14827: an async spawn failure (ENOENT, EAGAIN) is an 'error' event; with no listener
+      // it would crash the review command that only wanted a best-effort refresh.
+      child.on('error', () => undefined);
+      child.unref();
     }
     return { started: true };
   } catch {

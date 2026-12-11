@@ -103,7 +103,8 @@ const verdictCommand = defineCommand({
     if ((args.met === true) === (args.unmet === true)) {
       return invalid('Give exactly one of --met or --unmet');
     }
-    const verdict = await recordReviewVerdict(getProjectRoot(), {
+    const root = getProjectRoot();
+    const verdict = await recordReviewVerdict(root, {
       prNumber: pr,
       taskId: String(args.task),
       ac: String(args.ac),
@@ -116,7 +117,7 @@ const verdictCommand = defineCommand({
     // T14817: a counted verdict changes what the PR's cleo/merge-close status says (and, on a
     // merged PR, whether its task can close); refresh both now instead of at the next lazy sweep.
     if (args.shadow !== true)
-      await startMergeSweep(getProjectRoot(), {
+      await startMergeSweep(root, {
         throttled: false,
         command: 'review',
         prNumber: pr,
@@ -198,8 +199,10 @@ const requestCommand = defineCommand({
     } catch (err) {
       return invalid((err as Error).message);
     }
-    // T14817: the named reviewer shows as pending on the PR at once.
-    await startMergeSweep(root, { throttled: false, command: 'review', prNumber: pr });
+    // T14817: the named reviewer shows as pending on the PR at once. T14827: a withdrawal
+    // leaves nothing pending, so it starts no refresh.
+    if (args.withdraw !== true)
+      await startMergeSweep(root, { throttled: false, command: 'review', prNumber: pr });
     cliOutput(
       { prNumber: pr, tasks: taskIds, named: await namedReviewersFor(root, taskIds, pr) },
       { command: 'review', operation: 'review.request' },
