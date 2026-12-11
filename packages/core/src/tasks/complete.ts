@@ -57,7 +57,7 @@ import {
 } from './ac-coverage-gate.js';
 import { type AcCoverageAccessor, completionCoverageAccessor } from './ac-table.js';
 import { assertCancelledChildrenWaived } from './cancelled-child-waiver.js';
-import { closureWaiversOf } from './closure-waiver.js';
+import { closureWaiversOf, waivedPrOf } from './closure-waiver.js';
 import type { MergedCiOutcome } from './complete-ci.js';
 import { buildRollupEvidence, isCoordinationParent } from './coordination-parent.js';
 import { createAcceptanceEnforcement } from './enforcement.js';
@@ -681,13 +681,15 @@ export async function completeTask(
     // T14812: a pr-unverified closure waiver stands in for the PR evidence the task cannot
     // have; merged CI is still read, and red or unfinished CI still refuses below.
     const prWaiver = closureWaiversOf(task).find((w) => w.gate === 'pr-unverified');
+    // T14820: the waiver's PR carries the closure when none is named.
+    const closingPr = options.prNumber ?? (prWaiver ? waivedPrOf(task) : undefined);
     const derived =
-      options.prNumber === undefined
+      closingPr === undefined
         ? undefined
         : await (await import('./change-set.js')).deriveTaskChangeSet({
             task,
             storeRoot: completionRoot,
-            prNumber: options.prNumber,
+            prNumber: closingPr,
           });
     const mergedCi: MergedCiOutcome = await satisfyGatesFromMergedCi(
       task,

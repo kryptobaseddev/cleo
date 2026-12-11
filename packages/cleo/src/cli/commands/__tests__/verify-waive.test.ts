@@ -88,6 +88,48 @@ describe('cleo verify --waive (T14812)', () => {
     expect(process.exitCode).toBe(6);
   });
 
+  it('passes --pr to the waiver so its blocker is judged against that PR (T14820)', async () => {
+    mockRecord.mockResolvedValue({
+      waiver: { id: 'W-abc', gate: 'pr-unverified' },
+      alreadyRecorded: false,
+    });
+    await run({
+      waive: 'pr-unverified',
+      'approved-by': 'owner',
+      reason: 'x'.repeat(30),
+      pr: '792',
+    });
+    expect(mockRecord.mock.calls[0]?.[0]).toMatchObject({ gate: 'pr-unverified', prNumber: 792 });
+  });
+
+  it('names cleo done --pr as the next step when the waiver was judged against a PR (T14821)', async () => {
+    mockRecord.mockResolvedValue({
+      waiver: { id: 'W-abc', gate: 'pr-unverified', prNumber: 792 },
+      alreadyRecorded: false,
+    });
+    await run({
+      taskId: 'T242',
+      waive: 'pr-unverified',
+      'approved-by': 'owner',
+      reason: 'x'.repeat(30),
+      pr: '792',
+    });
+    expect(JSON.stringify(mockCliOutput.mock.calls[0]?.[0])).toContain('cleo done T242 --pr 792');
+    expect(JSON.stringify(mockCliOutput.mock.calls[0]?.[0])).not.toContain('cleo complete');
+  });
+
+  it('refuses a --pr that is not a positive number and records nothing (T14820)', async () => {
+    await run({
+      waive: 'pr-unverified',
+      'approved-by': 'owner',
+      reason: 'x'.repeat(30),
+      pr: 'abc',
+    });
+    expect(mockRecord).not.toHaveBeenCalled();
+    expect(String(mockCliError.mock.calls[0]?.[0])).toContain('--pr must be a positive PR number');
+    expect(process.exitCode).toBe(6);
+  });
+
   it('prints the waiver and the next step on success, and passes the recording agent', async () => {
     mockRecord.mockResolvedValue({
       waiver: { id: 'W-abc', gate: 'pr-unverified' },

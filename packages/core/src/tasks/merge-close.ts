@@ -1014,7 +1014,14 @@ async function priorBindings(
   taskId: string,
   prNumber: number,
   mergeSha: string | null,
-): Promise<{ acs: Set<string>; applied: boolean; reported: Set<string> }> {
+): Promise<{
+  acs: Set<string>;
+  /** This PR already closed the task, or bound its criteria with a Refs: line. */
+  applied: boolean;
+  /** This PR already closed the task (a Refs: binding does not count). */
+  closedByPr: boolean;
+  reported: Set<string>;
+}> {
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(storeRoot);
   const rows: TaskAuditLogRow[] = await accessor.queryAuditLog({
@@ -1024,11 +1031,13 @@ async function priorBindings(
   const acs = new Set<string>();
   const reported = new Set<string>();
   let applied = false;
+  let closedByPr = false;
   for (const row of rows) {
     const details = JSON.parse(row.detailsJson ?? '{}') as {
       prNumber?: number;
       mergeSha?: string | null;
       acs?: string[];
+      kind?: string;
       reason?: string;
       outcome?: 'refused' | 'waiting';
     };
@@ -1038,9 +1047,13 @@ async function priorBindings(
       continue;
     }
     for (const ac of details.acs ?? []) acs.add(ac);
-    if (samePr) applied = true;
+    if (samePr) {
+      applied = true;
+      // A row with no kind is an older closing row; only a Refs: row binds without closing.
+      if (details.kind !== 'refs') closedByPr = true;
+    }
   }
-  return { acs, applied, reported };
+  return { acs, applied, closedByPr, reported };
 }
 
 async function appendMergeAudit(
@@ -1188,8 +1201,18 @@ async function applyDirective(
   const task = await accessor.loadSingleTask(taskId);
   if (!task) return { ...base, action: 'unmapped', reason: unmappedReason(taskId) };
   const prior = await priorBindings(storeRoot, taskId, pr.number, pr.mergeCommitSha);
-  if (prior.applied)
-    return { ...base, action: 'already', reason: `PR #${pr.number} was already applied.` };
+  // T14820: a Refs: binding of this PR must not stand in for its Closes: line.
+  if (directive.kind === 'refs' ? prior.applied : prior.closedByPr)
+    return {
+      ...base,
+      action: 'already',
+      reason:
+        directive.kind === 'refs'
+          ? `PR #${pr.number} already bound these criteria with a Refs: line. Refs: lines bind and never close; ` +
+            `to close ${taskId}, record the reviewers' verdicts and run \`cleo done ${taskId} --satisfies ${acs.join(',')}\`, ` +
+            'or put the criteria on a Closes: line.'
+          : `PR #${pr.number} was already applied.`,
+    };
   if (task.status === 'done' || task.status === 'cancelled')
     return { ...base, action: 'already', reason: `${taskId} is already ${task.status}.` };
   const own = (await accessor.getAcRows(taskId))
