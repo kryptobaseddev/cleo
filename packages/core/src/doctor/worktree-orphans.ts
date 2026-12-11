@@ -55,7 +55,12 @@ import type {
   PruneResult,
   WorktreeAnomaly,
 } from '@cleocode/contracts';
-import { boundedExecOptions, computeProjectHash, getCleoWorktreesRoot } from '@cleocode/paths';
+import {
+  boundedExecOptions,
+  computeProjectHash,
+  getCleoWorktreesRoot,
+  resolveWorktreeRootsForHash,
+} from '@cleocode/paths';
 import { create as tarCreate } from 'tar';
 
 /**
@@ -781,7 +786,9 @@ export async function auditWorktreeOrphansComprehensive(
   projectRoot: string,
 ): Promise<ComprehensiveAuditResult> {
   const projectHash = computeProjectHash(projectRoot);
-  const canonicalWorktreesRoot = join(getCleoWorktreesRoot(), projectHash);
+  // T14803: the ~/Worktrees.noindex root when created, else the legacy root.
+  const canonicalRoots = resolveWorktreeRootsForHash(projectHash);
+  const canonicalWorktreesRoot = canonicalRoots[0] ?? join(getCleoWorktreesRoot(), projectHash);
 
   const anomalies: WorktreeAnomaly[] = [];
 
@@ -834,11 +841,13 @@ export async function auditWorktreeOrphansComprehensive(
     }
 
     const isMainCheckout = wtResolved === projectRootResolved;
-    const isCanonicalXdg =
-      wtResolved === canonicalWorktreesRoot ||
-      wtResolved.startsWith(canonicalWorktreesRoot + sep) ||
-      wt === canonicalWorktreesRoot ||
-      wt.startsWith(canonicalWorktreesRoot + sep);
+    const isCanonicalXdg = canonicalRoots.some(
+      (root) =>
+        wtResolved === root ||
+        wtResolved.startsWith(root + sep) ||
+        wt === root ||
+        wt.startsWith(root + sep),
+    );
 
     if (!isMainCheckout && !isCanonicalXdg) {
       anomalies.push({

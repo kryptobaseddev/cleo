@@ -17,7 +17,7 @@
  */
 import { createHash } from 'node:crypto';
 import { isAbsolute, join, normalize, resolve } from 'node:path';
-import { getCleoWorktreesRoot } from '@cleocode/paths';
+import { getCleoWorktreesRoot, getCleoWorktreesRoots } from '@cleocode/paths';
 
 /**
  * Compute the canonical worktrees-by-project root used by CLEO.
@@ -58,14 +58,30 @@ export function resolveProjectWorktreeRoot(projectRoot: string): string {
  * @task T1591
  */
 export function isInsideWorktreesRoot(cwdPath: string): boolean {
-  const worktreesRoot = resolveCleoWorktreesRoot();
+  return matchingWorktreesRoot(cwdPath) !== null;
+}
+
+/**
+ * The worktree base (~/Worktrees.noindex or the legacy <XDG>/cleo/worktrees)
+ * holding a path, or null (T14803: both bases share the
+ * <base>/<project>/<taskId>/ layout).
+ *
+ * @param cwdPath - Absolute path to check.
+ * @returns The resolved base, or null.
+ * @task T14803
+ */
+export function matchingWorktreesRoot(cwdPath: string): string | null {
   const normalized = resolve(cwdPath);
-  const normalizedRoot = resolve(worktreesRoot);
-  return (
-    normalized === normalizedRoot ||
-    normalized.startsWith(`${normalizedRoot}/`) ||
-    normalized.startsWith(`${normalizedRoot}\\`)
-  );
+  for (const base of getCleoWorktreesRoots()) {
+    const normalizedRoot = resolve(base);
+    if (
+      normalized === normalizedRoot ||
+      normalized.startsWith(normalizedRoot + '/') ||
+      normalized.startsWith(normalizedRoot + '\\')
+    )
+      return normalizedRoot;
+  }
+  return null;
 }
 
 /**
@@ -80,9 +96,8 @@ export function isInsideWorktreesRoot(cwdPath: string): boolean {
  * @task T1591
  */
 export function extractTaskIdFromWorktreePath(cwdPath: string): string | null {
-  const worktreesRoot = resolveCleoWorktreesRoot();
   const normalized = resolve(cwdPath);
-  const normalizedRoot = resolve(worktreesRoot);
+  const normalizedRoot = matchingWorktreesRoot(cwdPath) ?? resolve(resolveCleoWorktreesRoot());
   if (
     !normalized.startsWith(`${normalizedRoot}/`) &&
     !normalized.startsWith(`${normalizedRoot}\\`)
@@ -125,7 +140,7 @@ export function resolveActiveWorktree(
   // Walk up from cwd until we find a path that matches the worktree layout.
   if (!isInsideWorktreesRoot(cwd)) return null;
 
-  const worktreesRoot = resolve(resolveCleoWorktreesRoot());
+  const worktreesRoot = matchingWorktreesRoot(cwd) ?? resolve(resolveCleoWorktreesRoot());
   let candidate = resolve(cwd);
   // Climb until parent is the projectHash directory (one level under worktreesRoot).
   while (

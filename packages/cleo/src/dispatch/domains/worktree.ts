@@ -380,6 +380,25 @@ export class WorktreeHandler implements DomainHandler {
             startTime,
           );
         }
+        case 'sweepMerged': {
+          const { cleanupMergedWork } = await import('@cleocode/core/internal');
+          const result = await cleanupMergedWork({
+            projectRoot: getProjectRoot(),
+            dryRun: params?.['dryRun'] === true,
+            rescue: true,
+            ...(params?.['remote'] === false ? { remote: false } : {}),
+            ...(typeof params?.['lane'] === 'string' && params['lane'].length > 0
+              ? { lane: params['lane'] as string }
+              : {}),
+          });
+          return wrapResult(
+            { success: true, data: result } as Parameters<typeof wrapResult>[0],
+            'mutate',
+            'worktree',
+            operation,
+            startTime,
+          );
+        }
         case 'publish': {
           const result = await publishTaskBranchOp({
             worktreePath:
@@ -424,7 +443,15 @@ export class WorktreeHandler implements DomainHandler {
   getSupportedOperations(): { query: string[]; mutate: string[] } {
     return {
       query: ['list'],
-      mutate: ['adopt', 'destroy', 'prune', 'forceUnlock', 'preserveReports', 'publish'],
+      mutate: [
+        'adopt',
+        'destroy',
+        'prune',
+        'forceUnlock',
+        'preserveReports',
+        'publish',
+        'sweepMerged',
+      ],
     };
   }
 }

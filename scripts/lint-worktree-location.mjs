@@ -54,6 +54,18 @@ function getCanonicalWorktreesRoot() {
 }
 
 /**
+ * The new base for worktrees (T14803, superseding the D009 root):
+ * CLEO_WORKTREE_BASE, else <CLEO_HOME>/Worktrees.noindex when CLEO_HOME is
+ * set, else ~/Worktrees.noindex. Mirrors getNoindexWorktreesBase in
+ * packages/paths.
+ */
+function getNoindexWorktreesBase() {
+  if (process.env.CLEO_WORKTREE_BASE) return process.env.CLEO_WORKTREE_BASE;
+  if (process.env.CLEO_HOME) return join(process.env.CLEO_HOME, 'Worktrees.noindex');
+  return join(homedir(), 'Worktrees.noindex');
+}
+
+/**
  * Run `git worktree list --porcelain` and return parsed entries.
  * Each entry: { worktree: string, bare: boolean, head?: string }
  */
@@ -108,6 +120,13 @@ const canonicalRoot = getCanonicalWorktreesRoot();
 const canonicalRootNorm = (
   canonicalRoot.endsWith('/') ? canonicalRoot : `${canonicalRoot}/`
 ).replaceAll('\\', '/');
+// T14803: new worktrees live under ~/Worktrees.noindex/<project>/; the legacy
+// root stays valid for existing ones.
+const noindexBase = getNoindexWorktreesBase();
+const noindexBaseNorm = (noindexBase.endsWith('/') ? noindexBase : noindexBase + '/').replaceAll(
+  '\\',
+  '/',
+);
 
 const violations = [];
 
@@ -117,10 +136,10 @@ const entries = listWorktrees(repoRoot);
 for (let i = 1; i < entries.length; i++) {
   const { worktree } = entries[i];
   const norm = worktree.replaceAll('\\', '/');
-  if (!norm.startsWith(canonicalRootNorm)) {
+  if (!norm.startsWith(canonicalRootNorm) && !norm.startsWith(noindexBaseNorm)) {
     violations.push(
       `RULE-1: git worktree at non-canonical path: "${worktree}"\n` +
-        `  Expected prefix: ${canonicalRoot}\n` +
+        `  Expected prefix: ${noindexBase} (or an existing worktree under ${canonicalRoot})\n` +
         `  Fix (owner, manual): preview with \`node scripts/migrate-rogue-worktrees.mjs --dry-run\`,\n` +
         `  then move with \`--apply\` once no agent is using it. This lint never moves anything.`,
     );
