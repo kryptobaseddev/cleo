@@ -109,6 +109,7 @@ import { getProjectRoot } from '../paths.js';
 import {
   type AgentSessionLease,
   releaseAgentLease,
+  updateAgentLease,
   writeAgentLease,
 } from '../resources/agent-lease.js';
 import {
@@ -802,6 +803,8 @@ export async function orchestrateSpawnSelectProvider(
  * @task T9548
  */
 export interface OrchestrateSpawnExecuteOpts {
+  /** T14805 — bypass the per-lane session cap and the load queue; the reason is audited. */
+  laneOverride?: { reason: string };
   /** Host execution port supplied by product dispatch; absence preserves native SDK behavior. */
   orca?: OrcaRoutingAdapter;
   /** Exact account constraints refuse on Orca; its public launch API cannot enforce them. */
@@ -928,7 +931,6 @@ export async function orchestrateSpawnExecute(
   const cwd = getProjectRoot(projectRoot);
   // T14363: a lead does no work of its own, so there is nothing to integrate.
   const autoComplete = opts.lead === undefined && (opts.autoComplete ?? true);
-
   // T12000 (Never-OOM): acquire an `agent-session` grant BEFORE any worktree or
   // process is provisioned, so a denial under memory pressure leaves NO partial
   // artifacts behind — the orchestrator gets a structured, retryable deferral
@@ -967,6 +969,9 @@ export async function orchestrateSpawnExecute(
   let dispatched = false;
   /** T14359 — worker record written before spawn (only with `orchestrate.leadWorker.v1`). */
   let pendingWorker: WorkerRecord | null = null;
+  /** T14805 — the lane slot this spawn reserved, and whether a running worker still needs it. */
+  let execReservation: string | null = null;
+  let keepExecReservation = false;
   try {
     const custodyBudget = new AbortController();
     const custodyTimer = setTimeout(() => custodyBudget.abort(), SPAWN_BUDGET_MS);
@@ -1044,6 +1049,12 @@ export async function orchestrateSpawnExecute(
     // orchestrateSpawn for the full rationale. T12500 — no fallback: a failed
     // allocation refuses the spawn with the REAL store error instead of handing
     // over the orchestrator's (newest active) session.
+    // T14805 — the lane cap and load queue, after the custody, adapter and capability
+    // refusals and before the task is claimed: an admitted spawn reserves its slot.
+    const lane = await laneAdmit(taskId, cwd, opts.laneOverride);
+    if ('refusal' in lane) return lane.refusal;
+    execReservation = lane.reservation;
+
     const coordinatorSessionId = (await resolveBoundSession(cwd))?.session.id ?? null;
     const spawnSession = await requireSpawnSession(cwd, taskId);
     if (!spawnSession.ok) {
@@ -1517,6 +1528,13 @@ export async function orchestrateSpawnExecute(
     // throw (the `finally` abandons the spawn session).
     dispatched = result.status !== 'failed';
     keepExecLock = result.status === 'running' || result.status === 'pending';
+    // T14805 — a running worker holds its lane slot through an agent-session lease
+    // that carries its process (whether or not orchestrate.leadWorker.v1 is on), so
+    // the lane counts it and its task's completion can end it. A lead is not a worker.
+    if (keepExecLock && opts.lead === undefined) {
+      const leased = await holdLaneLease(taskId, cwd, activeSessionId, result.ownership);
+      keepExecReservation = !leased;
+    }
 
     // Run declarative post-start worktree hooks after the agent is spawned.
     // Best-effort: never block the orchestration on hook failures.
@@ -1718,6 +1736,9 @@ export async function orchestrateSpawnExecute(
     await admit.release().catch(() => {
       /* Idempotent release — slot already reaped (e.g. stale recovery). */
     });
+    // T14805 — the lane slot: its lease holds it now, or the spawn ended; a running
+    // worker whose lease could not be written keeps the reservation until it lapses.
+    if (!keepExecReservation) await releaseLaneSlot(execReservation, cwd);
   }
 }
 
@@ -1803,6 +1824,11 @@ export async function orchestrateSpawn(
    * ({@link buildDependencyIntegration}); same restrictions as `baseRef`.
    */
   includeDeps?: boolean,
+  /**
+   * T14805 — bypass the per-lane session cap and the load queue, with the reason
+   * written to the audit log (`cleo orchestrate spawn --override --override-reason`).
+   */
+  laneOverride?: { reason: string },
 ): Promise<EngineResult> {
   if (!taskId) {
     return engineError('E_INVALID_INPUT', 'taskId is required');
@@ -1849,6 +1875,9 @@ export async function orchestrateSpawn(
   /** T14133 — the agent-session lease this spawn holds; a new one is given back on failure. */
   let spawnLease: AgentSessionLease | null = null;
   let spawnLeaseReused = false;
+  /** T14805 — the lane slot this spawn reserved; given back on failure or once leased. */
+  let laneReservation: string | null = null;
+  let laneLeaseHeld = false;
 
   /**
    * Build the E_TIMEOUT envelope AND run bounded auto-cleanup on the
@@ -2011,6 +2040,13 @@ export async function orchestrateSpawn(
         },
       );
     }
+
+    // T14805 — the lane cap and load queue, after the readiness checks (a task that
+    // is not ready never holds a queue place) and before anything is claimed or
+    // provisioned. An admitted spawn holds a reserved slot until its lease is written.
+    const lane = await laneAdmit(taskId, root, laneOverride);
+    if ('refusal' in lane) return lane.refusal;
+    laneReservation = lane.reservation;
 
     // T14045 — build the dependency integration commit before anything is
     // claimed or provisioned, so a refusal leaves nothing behind.
@@ -2402,7 +2438,16 @@ export async function orchestrateSpawn(
     if (spawnLease !== null) {
       // T14133: on success the lease ends with this session (its end or its
       // heartbeat finds it by id). A failed spawn never re-tags a reused lease.
-      writeAgentLease({ ...spawnLease, sessionId: activeSessionId });
+      const tagged = updateAgentLease(spawnLease.id, (cur) => ({
+        ...cur,
+        sessionId: activeSessionId,
+      }));
+      if (tagged === null) writeAgentLease({ ...spawnLease, sessionId: activeSessionId });
+    } else {
+      // T14805: no lease came from the governor (RESOURCES_MODE=off, or its state was not
+      // writable), yet the lane cap counts leases: write one now, so the running session
+      // holds the slot for its whole life and not only for the reservation's 5 minutes.
+      laneLeaseHeld = await holdLaneLease(taskId, root, activeSessionId, undefined);
     }
     spawnSucceeded = true;
     return {
@@ -2476,5 +2521,169 @@ export async function orchestrateSpawn(
     if (spawnLease !== null && !spawnLeaseReused && !spawnSucceeded) {
       releaseAgentLease(spawnLease.id);
     }
+    // T14805 — the lane slot: freed on failure, handed to the lease on success (the
+    // governor's, or the lane's own when the governor gave none). Only a lease that
+    // could not be written keeps the reservation, until it lapses.
+    if (laneReservation !== null && (!spawnSucceeded || spawnLease !== null || laneLeaseHeld)) {
+      await releaseLaneSlot(
+        laneReservation,
+        partialState.rootResolved ?? getProjectRoot(projectRoot),
+      );
+    }
+  }
+}
+
+/**
+ * T14805: admit a spawn to its lane, or queue it when the lane already runs its cap of
+ * sessions or the machine load is above the threshold. Nothing is provisioned for a
+ * queued spawn; the refusal names the sessions that hold the lane and its place in
+ * the queue, and tells the caller when to retry. An admitted spawn holds a reserved
+ * slot (`reservation`) the caller gives back with {@link releaseLaneSlot}.
+ *
+ * Fails open (hooks fail open, fast): a queue that cannot be read, written or locked
+ * never blocks a spawn, but the skip is logged and written to the lane audit log.
+ *
+ * @param taskId - The task to spawn.
+ * @param projectRoot - The project (lane) root.
+ * @param override - A reason that bypasses both limits.
+ * @returns The retryable refusal, or the reservation to go on with.
+ */
+async function laneAdmit(
+  taskId: string,
+  projectRoot: string | undefined,
+  override: { reason: string } | undefined,
+): Promise<{ readonly refusal: EngineResult } | { readonly reservation: string | null }> {
+  const { admitSpawnToLane, auditLaneEvent, laneQueuedMessage, LANE_QUEUED_CODE } = await import(
+    './lane-admission.js'
+  );
+  if (override !== undefined && override.reason.trim().length < 10) {
+    const message =
+      '--override needs --override-reason "<why>" of at least 10 characters; it is written to .cleo/audit/spawn-override.jsonl';
+    return {
+      // @sync-invariant none:input-shape a bypass without a stated reason is refused before any write
+      refusal: engineError('E_INVALID_INPUT', message),
+    };
+  }
+  const root = getProjectRoot(projectRoot);
+  let admission: Awaited<ReturnType<typeof admitSpawnToLane>>;
+  try {
+    admission = await admitSpawnToLane(taskId, root, override);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    getLogger('engine:orchestrate').warn(
+      { taskId, err: message },
+      'lane admission skipped: the spawn queue could not be read, written or locked; spawning ungated',
+    );
+    auditLaneEvent(root, { action: 'spawn.lane-admission-skipped', taskId, error: message });
+    return { reservation: null };
+  }
+  if (admission.admitted) return { reservation: admission.reservation };
+  return {
+    // @sync-invariant none:local-only a queued spawn writes only its place in the local lane queue
+    refusal: engineError(LANE_QUEUED_CODE, laneQueuedMessage(admission), {
+      exitCode: 75,
+      details: {
+        queued: true,
+        why: admission.why,
+        taskId,
+        holders: admission.holders,
+        queue: admission.queue,
+        position: admission.position,
+        load1: admission.load1,
+        maxPerLane: admission.limits.maxPerLane,
+        loadQueueThreshold: admission.limits.loadQueueThreshold,
+        retryAfterMs: admission.retryAfterMs,
+      },
+      fix: 'Retry after retryAfterMs; queued spawns start in order. To bypass: --override --override-reason "<why>".',
+    }),
+  };
+}
+
+/**
+ * T14805: give back a lane reservation (the spawn failed, or its lease now holds the
+ * slot). Best-effort: a reservation that cannot be given back lapses on its own.
+ *
+ * @param token - The reservation, or null when there is none.
+ * @param projectRoot - The lane.
+ */
+async function releaseLaneSlot(token: string | null, projectRoot: string): Promise<void> {
+  if (token === null) return;
+  try {
+    const { releaseLaneReservation } = await import('./lane-admission.js');
+    releaseLaneReservation(token, projectRoot);
+  } catch (err) {
+    getLogger('engine:orchestrate').warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      'lane reservation not released; it lapses on its own',
+    );
+  }
+}
+
+/**
+ * T14805: hold a running worker's lane slot with an agent-session lease, carrying its
+ * process when CLEO started it (spawn-execute), so the lane counts it while it runs and
+ * its task's completion can end it. A task that already holds a lease (a resume) keeps
+ * it, with the new process; the change is made under the lease's lock.
+ * Fails open: a lease that cannot be written is logged and audited.
+ *
+ * @returns True when the lease was written.
+ */
+async function holdLaneLease(
+  taskId: string,
+  projectRoot: string,
+  sessionId: string | null,
+  ownership: { readonly pid?: number; readonly pgid?: number } | undefined,
+): Promise<boolean> {
+  try {
+    const { resolve } = await import('node:path');
+    const { randomUUID } = await import('node:crypto');
+    const { liveAgentLeases } = await import('../resources/agent-lease.js');
+    const { taskClaimLeaseMs } = await import('../store/task-claim.js');
+    const root = resolve(projectRoot);
+    const now = Date.now();
+    const pid = typeof ownership?.pid === 'number' ? ownership.pid : null;
+    // Only a group CLEO started the worker in (it leads it) is the worker's own.
+    const pgid =
+      typeof ownership?.pgid === 'number' && (pid === null || ownership.pgid === pid)
+        ? ownership.pgid
+        : null;
+    // A packet spawn has no process to record yet: its first heartbeat probes for one.
+    const known = pid !== null || pgid !== null;
+    const proc = known ? { pid, pgid, procStartedAtMs: now, procProbed: true } : {};
+    const held = liveAgentLeases().find((l) => l.taskId === taskId && l.projectRoot === root);
+    const updated =
+      held === undefined
+        ? null
+        : updateAgentLease(held.id, (cur) => ({
+            ...cur,
+            ...proc,
+            sessionId: sessionId ?? cur.sessionId,
+            expiresAtMs: Math.max(cur.expiresAtMs, now + taskClaimLeaseMs()),
+          }));
+    if (updated === null) {
+      writeAgentLease({
+        id: randomUUID(),
+        taskId,
+        projectRoot: root,
+        sessionId,
+        takenAtMs: now,
+        expiresAtMs: now + taskClaimLeaseMs(),
+        ...proc,
+      });
+    }
+    return true;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    getLogger('engine:orchestrate').warn(
+      { taskId, err: message },
+      'spawn-execute worker lease not written; the lane does not count this worker',
+    );
+    try {
+      const { auditLaneEvent } = await import('./lane-admission.js');
+      auditLaneEvent(projectRoot, { action: 'spawn.lease-write-failed', taskId, error: message });
+    } catch {
+      // the warning carries it
+    }
+    return false;
   }
 }

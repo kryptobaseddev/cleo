@@ -6814,6 +6814,14 @@ export type MutateOrchestrateSpawnExecuteData = {
          * T14046: ref the task branch is created from instead of HEAD; a provisioning failure refuses the spawn
          */
         baseRef?: string;
+        /**
+         * T14805: bypass the lane session cap (orchestrate.maxPerLane) and the load queue; needs overrideReason and is audited
+         */
+        override?: boolean;
+        /**
+         * T14805: why the lane cap and load queue are bypassed (10+ characters)
+         */
+        overrideReason?: string;
     };
     path?: never;
     query?: never;

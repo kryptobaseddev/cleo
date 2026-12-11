@@ -1142,6 +1142,16 @@
             }
           }
         },
+        "maxPerLane": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Live agent sessions one lane (project) may run; a spawn above it queues (T14805). Default 2."
+        },
+        "loadQueueThreshold": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "1-minute load average above which every spawn queues (T14805). Default 36."
+        },
         "contextThresholds": {
           "type": "object",
           "description": "Context window usage thresholds that trigger orchestrator actions. Values are percentages of context window capacity.",

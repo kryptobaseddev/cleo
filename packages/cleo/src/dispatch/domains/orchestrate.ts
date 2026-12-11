@@ -203,6 +203,9 @@ interface OrchestrateSpawnParams {
   baseRef?: string;
   /** T14045 — base the task branch on a merge of its dependencies' branches. */
   includeDeps?: boolean;
+  /** T14805 — bypass the lane session cap and load queue; audited. */
+  override?: boolean;
+  overrideReason?: string;
   /** T9807 — sparse-checkout scope prefix (e.g. `packages/cleo`). */
   spawnScope?: string;
   /**
@@ -237,6 +240,9 @@ interface OrchestrateSpawnExecuteParams {
   tier?: 0 | 1 | 2;
   /** T14046 — ref the task branch is created from instead of HEAD. */
   baseRef?: string;
+  /** T14805 — bypass the lane session cap and load queue; audited. */
+  override?: boolean;
+  overrideReason?: string;
 }
 
 interface OrchestrateValidateParams {
@@ -448,6 +454,7 @@ async function orchestrateSpawnOp(params: OrchestrateSpawnParams) {
     params.leadMbx,
     params.baseRef,
     params.includeDeps,
+    params.override === true ? { reason: params.overrideReason ?? '' } : undefined,
   );
 }
 
@@ -478,6 +485,9 @@ async function orchestrateSpawnExecuteOp(params: OrchestrateSpawnExecuteParams) 
     params.tier,
     {
       ...(params.baseRef !== undefined ? { baseRef: params.baseRef } : {}),
+      ...(params.override === true
+        ? { laneOverride: { reason: params.overrideReason ?? '' } }
+        : {}),
       orca: new OrcaExecutionBackend(),
     },
   );
@@ -905,6 +915,14 @@ export class OrchestrateHandler implements DomainHandler {
             ...(leadMbx ? { leadMbx } : {}),
             ...(typeof params.baseRef === 'string' ? { baseRef: params.baseRef } : {}),
             ...(params.includeDeps === true ? { includeDeps: true } : {}),
+            ...(params.override === true
+              ? {
+                  override: true,
+                  ...(typeof params.overrideReason === 'string'
+                    ? { overrideReason: params.overrideReason }
+                    : {}),
+                }
+              : {}),
           };
           return wrapResult(await coreOps.spawn(p), 'mutate', 'orchestrate', operation, startTime);
         }
@@ -968,6 +986,14 @@ export class OrchestrateHandler implements DomainHandler {
             protocolType: params.protocolType as string | undefined,
             tier,
             ...(typeof params.baseRef === 'string' ? { baseRef: params.baseRef } : {}),
+            ...(params.override === true
+              ? {
+                  override: true,
+                  ...(typeof params.overrideReason === 'string'
+                    ? { overrideReason: params.overrideReason }
+                    : {}),
+                }
+              : {}),
           };
           return wrapResult(
             await coreOps['spawn.execute'](p),

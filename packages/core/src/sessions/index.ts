@@ -441,6 +441,18 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
     session.notes.push(params.note);
   }
 
+  // T14805: an explicit end stops the session's own worker process group, by the same
+  // checks as a finished task's, before the write below gives its lease back (the lease
+  // is what records the process). Never the caller's own group or ancestors. The raw
+  // status writes (orphan/abandon sweeps, bulk saves in db-helpers) deliberately do not
+  // signal: a session can be marked orphaned while its worker still works.
+  try {
+    const { endSessionWorker } = await import('../orchestrate/worker-finish.js');
+    await endSessionWorker(session.id, projectRoot);
+  } catch {
+    // Best-effort: the lease is given back by the write below either way.
+  }
+
   await accessor.upsertSingleSession(session);
 
   // T13425: free the worktree locks this session holds (never throws).

@@ -4165,6 +4165,19 @@ export const OPERATIONS: OperationDef[] = [
         description:
           'T14046: ref the task branch is created from instead of HEAD; a provisioning failure refuses the spawn',
       },
+      {
+        name: 'override',
+        type: 'boolean',
+        required: false,
+        description:
+          'T14805: bypass the lane session cap (orchestrate.maxPerLane) and the load queue; needs overrideReason and is audited',
+      },
+      {
+        name: 'overrideReason',
+        type: 'string',
+        required: false,
+        description: 'T14805: why the lane cap and load queue are bypassed (10+ characters)',
+      },
     ],
   },
   {
