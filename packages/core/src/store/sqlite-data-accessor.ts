@@ -34,6 +34,7 @@ import {
   getTableColumns,
   getTableName,
   inArray,
+  isNotNull,
   isNull,
   like,
   lte,
