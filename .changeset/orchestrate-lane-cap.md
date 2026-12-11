@@ -31,3 +31,13 @@ before the lane check, and a retried `complete` on an already-done task still en
 its worker. The merge-close sweep stops each closed task's worker through the same
 `endTaskWorker`, which signals only that task's own recorded process group, never
 another task's or lane's.
+
+Round two of review fixes: taking over a lane lock a crashed process left behind is
+exclusive (one taker, through an O_EXCL guard), agent-session lease changes now run
+under a per-lease lock, and a worker whose group leader already exited is still
+signalled while its group has live members. With `CLEO_RESOURCES_MODE=off` (or an
+unwritable governor state) a packet spawn writes its own lease, so the lane counts the
+running session and the 5-minute reservation is only a fallback. An explicit
+`cleo session end` stops that session's worker process group, by the same ownership
+checks; the raw status writes (orphan and abandon sweeps, bulk saves) deliberately do
+not signal, because a session can be marked orphaned while its worker still runs.

@@ -109,6 +109,7 @@ import { getProjectRoot } from '../paths.js';
 import {
   type AgentSessionLease,
   releaseAgentLease,
+  updateAgentLease,
   writeAgentLease,
 } from '../resources/agent-lease.js';
 import {
@@ -1531,7 +1532,7 @@ export async function orchestrateSpawnExecute(
     // that carries its process (whether or not orchestrate.leadWorker.v1 is on), so
     // the lane counts it and its task's completion can end it. A lead is not a worker.
     if (keepExecLock && opts.lead === undefined) {
-      const leased = await holdExecuteWorkerLease(taskId, cwd, activeSessionId, result.ownership);
+      const leased = await holdLaneLease(taskId, cwd, activeSessionId, result.ownership);
       keepExecReservation = !leased;
     }
 
@@ -1876,6 +1877,7 @@ export async function orchestrateSpawn(
   let spawnLeaseReused = false;
   /** T14805 — the lane slot this spawn reserved; given back on failure or once leased. */
   let laneReservation: string | null = null;
+  let laneLeaseHeld = false;
 
   /**
    * Build the E_TIMEOUT envelope AND run bounded auto-cleanup on the
@@ -2436,7 +2438,16 @@ export async function orchestrateSpawn(
     if (spawnLease !== null) {
       // T14133: on success the lease ends with this session (its end or its
       // heartbeat finds it by id). A failed spawn never re-tags a reused lease.
-      writeAgentLease({ ...spawnLease, sessionId: activeSessionId });
+      const tagged = updateAgentLease(spawnLease.id, (cur) => ({
+        ...cur,
+        sessionId: activeSessionId,
+      }));
+      if (tagged === null) writeAgentLease({ ...spawnLease, sessionId: activeSessionId });
+    } else {
+      // T14805: no lease came from the governor (RESOURCES_MODE=off, or its state was not
+      // writable), yet the lane cap counts leases: write one now, so the running session
+      // holds the slot for its whole life and not only for the reservation's 5 minutes.
+      laneLeaseHeld = await holdLaneLease(taskId, root, activeSessionId, undefined);
     }
     spawnSucceeded = true;
     return {
@@ -2510,9 +2521,10 @@ export async function orchestrateSpawn(
     if (spawnLease !== null && !spawnLeaseReused && !spawnSucceeded) {
       releaseAgentLease(spawnLease.id);
     }
-    // T14805 — the lane slot: freed on failure, handed to the lease on success. A spawn
-    // that took no lease (ungoverned) keeps its reservation until it lapses.
-    if (laneReservation !== null && (!spawnSucceeded || spawnLease !== null)) {
+    // T14805 — the lane slot: freed on failure, handed to the lease on success (the
+    // governor's, or the lane's own when the governor gave none). Only a lease that
+    // could not be written keeps the reservation, until it lapses.
+    if (laneReservation !== null && (!spawnSucceeded || spawnLease !== null || laneLeaseHeld)) {
       await releaseLaneSlot(
         laneReservation,
         partialState.rootResolved ?? getProjectRoot(projectRoot),
@@ -2545,12 +2557,11 @@ async function laneAdmit(
     './lane-admission.js'
   );
   if (override !== undefined && override.reason.trim().length < 10) {
-    // @sync-invariant none:input-shape a bypass without a stated reason is refused before any write
+    const message =
+      '--override needs --override-reason "<why>" of at least 10 characters; it is written to .cleo/audit/spawn-override.jsonl';
     return {
-      refusal: engineError(
-        'E_INVALID_INPUT',
-        '--override needs --override-reason "<why>" of at least 10 characters; it is written to .cleo/audit/spawn-override.jsonl',
-      ),
+      // @sync-invariant none:input-shape a bypass without a stated reason is refused before any write
+      refusal: engineError('E_INVALID_INPUT', message),
     };
   }
   const root = getProjectRoot(projectRoot);
@@ -2567,8 +2578,8 @@ async function laneAdmit(
     return { reservation: null };
   }
   if (admission.admitted) return { reservation: admission.reservation };
-  // @sync-invariant none:local-only a queued spawn writes only its place in the local lane queue
   return {
+    // @sync-invariant none:local-only a queued spawn writes only its place in the local lane queue
     refusal: engineError(LANE_QUEUED_CODE, laneQueuedMessage(admission), {
       exitCode: 75,
       details: {
@@ -2609,14 +2620,15 @@ async function releaseLaneSlot(token: string | null, projectRoot: string): Promi
 }
 
 /**
- * T14805: hold a spawn-execute worker's slot with an agent-session lease carrying its
- * process, so the lane counts it while it runs and its task's completion can end it.
- * A task that already holds a lease (a resume) keeps it, with the new process.
+ * T14805: hold a running worker's lane slot with an agent-session lease, carrying its
+ * process when CLEO started it (spawn-execute), so the lane counts it while it runs and
+ * its task's completion can end it. A task that already holds a lease (a resume) keeps
+ * it, with the new process; the change is made under the lease's lock.
  * Fails open: a lease that cannot be written is logged and audited.
  *
  * @returns True when the lease was written.
  */
-async function holdExecuteWorkerLease(
+async function holdLaneLease(
   taskId: string,
   projectRoot: string,
   sessionId: string | null,
@@ -2635,31 +2647,30 @@ async function holdExecuteWorkerLease(
       typeof ownership?.pgid === 'number' && (pid === null || ownership.pgid === pid)
         ? ownership.pgid
         : null;
-    const proc = {
-      pid,
-      pgid,
-      procStartedAtMs: pid !== null || pgid !== null ? now : null,
-      procProbed: true,
-    };
+    // A packet spawn has no process to record yet: its first heartbeat probes for one.
+    const known = pid !== null || pgid !== null;
+    const proc = known ? { pid, pgid, procStartedAtMs: now, procProbed: true } : {};
     const held = liveAgentLeases().find((l) => l.taskId === taskId && l.projectRoot === root);
-    writeAgentLease(
-      held !== undefined
-        ? {
-            ...held,
+    const updated =
+      held === undefined
+        ? null
+        : updateAgentLease(held.id, (cur) => ({
+            ...cur,
             ...proc,
-            sessionId: sessionId ?? held.sessionId,
-            expiresAtMs: Math.max(held.expiresAtMs, now + taskClaimLeaseMs()),
-          }
-        : {
-            id: randomUUID(),
-            taskId,
-            projectRoot: root,
-            sessionId,
-            takenAtMs: now,
-            expiresAtMs: now + taskClaimLeaseMs(),
-            ...proc,
-          },
-    );
+            sessionId: sessionId ?? cur.sessionId,
+            expiresAtMs: Math.max(cur.expiresAtMs, now + taskClaimLeaseMs()),
+          }));
+    if (updated === null) {
+      writeAgentLease({
+        id: randomUUID(),
+        taskId,
+        projectRoot: root,
+        sessionId,
+        takenAtMs: now,
+        expiresAtMs: now + taskClaimLeaseMs(),
+        ...proc,
+      });
+    }
     return true;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

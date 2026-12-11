@@ -4,6 +4,7 @@
  */
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -160,7 +161,7 @@ describe('admitLane (T14805)', () => {
     expect(adm.admitted).toBe(true);
   });
 
-  it('parallel admissions against a cap of 2 admit exactly 2 before any lease exists; the rest queue', async () => {
+  it('back-to-back admissions against a cap of 2 admit exactly 2 before any lease exists (reservations); the rest queue', async () => {
     // No lease is written during admission (the spawn writes it later), so only the
     // reserved slots can stop the third spawn.
     const results = await Promise.all(
@@ -281,4 +282,124 @@ describe('admitLane (T14805)', () => {
     holders = [];
     expect(admitLane('T1', one, deps).admitted).toBe(true);
   });
+});
+
+describe('lane lock across real processes (T14805)', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'lane-procs-'));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  /** The lock and admission modules with their types stripped, so a child process can import them. */
+  function writeChildModules(): void {
+    const read = (rel: string): string => readFileSync(new URL(rel, import.meta.url), 'utf8');
+    writeFileSync(
+      join(dir, 'file-lock.mjs'),
+      stripTypeScriptTypes(read('../../resources/file-lock.ts')),
+    );
+    writeFileSync(
+      join(dir, 'lane-admission.mjs'),
+      stripTypeScriptTypes(read('../lane-admission.ts'))
+        .replace("'../resources/file-lock.js'", "'./file-lock.mjs'")
+        .replace(
+          "import { getCleoHome } from '@cleocode/paths';",
+          "const getCleoHome = () => '/nonexistent';",
+        ),
+    );
+    writeFileSync(
+      join(dir, 'child.mjs'),
+      [
+        "import { appendFileSync, existsSync } from 'node:fs';",
+        "import { admitLane, withLaneLock } from './lane-admission.mjs';",
+        'const [, , mode, id] = process.argv;',
+        "const queueFile = new URL('./queue.json', import.meta.url).pathname;",
+        "const go = new URL('./go', import.meta.url).pathname;",
+        'const cell = new Int32Array(new SharedArrayBuffer(4));',
+        "process.stdout.write('ready\\n');",
+        'while (!existsSync(go)) Atomics.wait(cell, 0, 0, 2);',
+        "if (mode === 'admit') {",
+        '  const adm = admitLane(id, { maxPerLane: 2, loadQueueThreshold: 36 }, {',
+        '    holders: () => [], load1: () => 1, now: () => Date.now(), queueFile,',
+        "    auditFile: queueFile + '.audit',",
+        '  });',
+        "  process.stdout.write(JSON.stringify({ id, admitted: adm.admitted }) + '\\n');",
+        '} else {',
+        '  withLaneLock(queueFile, () => {',
+        "    const log = new URL('./cs.log', import.meta.url).pathname;",
+        "    appendFileSync(log, 'in ' + id + '\\n');",
+        '    Atomics.wait(cell, 0, 0, 40);',
+        "    appendFileSync(log, 'out ' + id + '\\n');",
+        '  });',
+        "  process.stdout.write(JSON.stringify({ id, done: true }) + '\\n');",
+        '}',
+      ].join('\n'),
+    );
+  }
+
+  /** Start one child per id; release them all at once when every one is ready. */
+  async function race(
+    mode: 'admit' | 'cs',
+    ids: string[],
+  ): Promise<Array<Record<string, unknown>>> {
+    const children = ids.map((id) => {
+      const child = spawn(process.execPath, [join(dir, 'child.mjs'), mode, id], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => (out += d));
+      child.stderr.on('data', (d) => (err += d));
+      const ready = new Promise<void>((resolve) => {
+        const timer = setInterval(() => {
+          if (out.includes('ready') || child.exitCode !== null) {
+            clearInterval(timer);
+            resolve();
+          }
+        }, 5);
+      });
+      const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+      return { ready, exited, result: () => ({ out, err }) };
+    });
+    await Promise.all(children.map((c) => c.ready));
+    writeFileSync(join(dir, 'go'), '');
+    await Promise.all(children.map((c) => c.exited));
+    return children.map((c) => {
+      const { out, err } = c.result();
+      const line = out.split('\n').find((l) => l.startsWith('{'));
+      if (line === undefined) throw new Error('child produced no result: ' + err);
+      return JSON.parse(line) as Record<string, unknown>;
+    });
+  }
+
+  it('6 separate processes racing for a cap of 2 admit exactly 2; the other 4 queue', async () => {
+    writeChildModules();
+    const results = await race('admit', ['P1', 'P2', 'P3', 'P4', 'P5', 'P6']);
+    expect(results.filter((r) => r['admitted'] === true)).toHaveLength(2);
+    expect(results.filter((r) => r['admitted'] === false)).toHaveLength(4);
+    const state = JSON.parse(readFileSync(join(dir, 'queue.json'), 'utf8')) as {
+      entries: unknown[];
+      reservations: unknown[];
+    };
+    expect(state.reservations).toHaveLength(2);
+    expect(state.entries).toHaveLength(4);
+  }, 30_000);
+
+  it('two takers of one stale lock never both hold it: 6 processes enter one at a time', async () => {
+    writeChildModules();
+    const lock = join(dir, 'queue.json.lock');
+    writeFileSync(lock, 'crashed');
+    const old = (Date.now() - LANE_LOCK_STALE_MS - 5000) / 1000;
+    utimesSync(lock, old, old);
+    const results = await race('cs', ['A', 'B', 'C', 'D', 'E', 'F']);
+    expect(results.every((r) => r['done'] === true)).toBe(true);
+    const rows = readFileSync(join(dir, 'cs.log'), 'utf8').trim().split('\n');
+    expect(rows).toHaveLength(12);
+    // Strictly in/out pairs of one id each: no two processes were inside at once.
+    for (let i = 0; i < rows.length; i += 2) {
+      const [inWord, inId] = (rows[i] ?? '').split(' ');
+      expect(inWord).toBe('in');
+      expect(rows[i + 1]).toBe('out ' + inId);
+    }
+  }, 30_000);
 });

@@ -27,6 +27,7 @@ import { isAbsolute, join } from 'node:path';
 // store's session writers, so it must add nothing to the CLI's read paths
 // (gate 39) and needs no dynamic import (which deadlocked `cleo session end`).
 import { getCleoHome } from '@cleocode/paths';
+import { withFileLock } from './file-lock.js';
 
 /** One packet spawn's hold on an `agent-session` slot. */
 export interface AgentSessionLease {
@@ -175,11 +176,53 @@ export function liveAgentLeases(nowMs: number = Date.now()): AgentSessionLease[]
  * @param lease - The lease.
  */
 export function writeAgentLease(lease: AgentSessionLease): void {
+  withLeaseLock(lease.id, () => writeLeaseFile(lease));
+}
+
+/** Lease locks are held for one read-modify-write, so a short wait and takeover will do. */
+const LEASE_LOCK_OPTS = { waitMs: 2_000, staleMs: 5_000 } as const;
+
+/** Run `fn` holding the lease's lock file (`<id>.json.lock`, not read as a lease). */
+function withLeaseLock<T>(id: string, fn: () => T): T {
+  mkdirSync(agentLeaseDir(), { recursive: true });
+  return withFileLock(`${leasePath(id)}.lock`, fn, LEASE_LOCK_OPTS);
+}
+
+function writeLeaseFile(lease: AgentSessionLease): void {
   mkdirSync(agentLeaseDir(), { recursive: true });
   // Tmp then rename: a reader never sees a torn lease.
   const tmp = `${leasePath(lease.id)}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(lease)}\n`);
   renameSync(tmp, leasePath(lease.id));
+}
+
+/**
+ * Change a lease under its lock (T14805): re-read it, let `change` return the new lease
+ * (or null to leave it), write it. A heartbeat, the process probe and a spawn finishing
+ * can all touch one lease; each sees the others' fields instead of overwriting them
+ * from a stale copy. A lease that is gone is not recreated.
+ *
+ * @param id - The lease id.
+ * @param change - Builds the new lease from the current one.
+ * @returns The lease as written, or null when it is gone or unchanged.
+ */
+export function updateAgentLease(
+  id: string,
+  change: (current: AgentSessionLease) => AgentSessionLease | null,
+): AgentSessionLease | null {
+  return withLeaseLock(id, () => {
+    let current: unknown;
+    try {
+      current = JSON.parse(readFileSync(leasePath(id), 'utf8'));
+    } catch {
+      return null;
+    }
+    if (!isLease(current)) return null;
+    const next = change(current);
+    if (next === null) return null;
+    writeLeaseFile(next);
+    return next;
+  });
 }
 
 /**
@@ -233,8 +276,10 @@ export function renewAgentLeasesForSession(sessionId: string, expiresAtMs: numbe
   for (const lease of liveAgentLeases()) {
     const capped = Math.min(expiresAtMs, lease.takenAtMs + AGENT_LEASE_MAX_LIFETIME_MS);
     if (lease.sessionId !== sessionId || lease.expiresAtMs >= capped) continue;
-    writeAgentLease({ ...lease, expiresAtMs: capped });
-    renewed++;
+    const next = updateAgentLease(lease.id, (cur) =>
+      cur.expiresAtMs >= capped ? null : { ...cur, expiresAtMs: capped },
+    );
+    if (next !== null) renewed++;
   }
   return renewed;
 }
@@ -255,8 +300,5 @@ export interface AgentLeaseProcess {
  * @returns True when the lease was updated.
  */
 export function setAgentLeaseProcess(id: string, proc: AgentLeaseProcess | null): boolean {
-  const lease = liveAgentLeases().find((l) => l.id === id);
-  if (lease === undefined) return false;
-  writeAgentLease({ ...lease, ...(proc ?? {}), procProbed: true });
-  return true;
+  return updateAgentLease(id, (cur) => ({ ...cur, ...(proc ?? {}), procProbed: true })) !== null;
 }

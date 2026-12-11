@@ -25,21 +25,11 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import {
-  appendFileSync,
-  closeSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-  writeSync,
-} from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { loadavg } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { getCleoHome } from '@cleocode/paths';
+import { withFileLock } from '../resources/file-lock.js';
 
 /** Default live sessions per lane. */
 export const DEFAULT_MAX_PER_LANE = 2;
@@ -163,60 +153,20 @@ function writeState(file: string, state: LaneState): void {
   renameSync(tmp, file);
 }
 
-const sleepCell = new Int32Array(new SharedArrayBuffer(4));
-function sleepMs(ms: number): void {
-  Atomics.wait(sleepCell, 0, 0, ms);
-}
-
 /**
  * Run `fn` holding the lane's lock file (`<queueFile>.lock`, created exclusively). A lock
- * left by a crashed process is taken over once it is `LANE_LOCK_STALE_MS` old. Throws
- * when the lock cannot be had within `LANE_LOCK_WAIT_MS`; callers fail open.
+ * left by a crashed process is taken over, by one process only, once it is
+ * `LANE_LOCK_STALE_MS` old (see `withFileLock`). Throws when the lock cannot be had within
+ * `LANE_LOCK_WAIT_MS`; callers fail open.
  *
  * @param queueFile - The lane's queue file.
  * @param fn - The read-decide-write step.
  */
 export function withLaneLock<T>(queueFile: string, fn: () => T): T {
-  const lock = queueFile + '.lock';
-  mkdirSync(dirname(lock), { recursive: true });
-  const token = process.pid + ':' + randomUUID();
-  const deadline = Date.now() + LANE_LOCK_WAIT_MS;
-  for (;;) {
-    try {
-      const fd = openSync(lock, 'wx');
-      try {
-        writeSync(fd, token);
-      } finally {
-        closeSync(fd);
-      }
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      try {
-        if (Date.now() - statSync(lock).mtimeMs > LANE_LOCK_STALE_MS) {
-          rmSync(lock, { force: true });
-          continue;
-        }
-      } catch {
-        continue; // released between the open and the stat
-      }
-      if (Date.now() > deadline) {
-        const timeout = new Error('lane lock busy for ' + LANE_LOCK_WAIT_MS + 'ms: ' + lock);
-        (timeout as NodeJS.ErrnoException).code = 'E_LANE_LOCK_TIMEOUT';
-        throw timeout;
-      }
-      sleepMs(10 + Math.floor(Math.random() * 15));
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      if (readFileSync(lock, 'utf8') === token) rmSync(lock, { force: true });
-    } catch {
-      // already gone (taken over as stale)
-    }
-  }
+  return withFileLock(queueFile + '.lock', fn, {
+    waitMs: LANE_LOCK_WAIT_MS,
+    staleMs: LANE_LOCK_STALE_MS,
+  });
 }
 
 /**
