@@ -4,6 +4,7 @@
  * Subcommands:
  *   cleo audit reconstruct <taskId>  — reconstruct git-log + release-tag
  *                                      lineage for a task and its children
+ *   cleo audit unsaved               — read-only sweep of unsaved local work (T14777)
  *
  * The `reconstruct` subcommand is the CLI surface for the
  * `reconstructLineage` SDK primitive in `packages/core/src/audit/reconstruct.ts`.
@@ -23,7 +24,9 @@
  * @adr ADR-051
  */
 
+import { join } from 'node:path';
 import { reconstructLineage } from '@cleocode/core/audit/reconstruct';
+import { lookupPrsWithGh, scanUnsaved, writeUnsavedSnapshot } from '@cleocode/core/audit/unsaved';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { renderAuditReconstruct } from '@cleocode/core/render/orchestration/audit-reconstruct';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
@@ -127,6 +130,67 @@ const reconstructCommand = defineCommand({
 });
 
 /**
+ * cleo audit unsaved — read-only sweep for work that exists only on this machine.
+ *
+ * @task T14777
+ */
+const unsavedCommand = defineCommand({
+  meta: {
+    name: 'unsaved',
+    description:
+      'Read-only sweep of work that exists only on this machine: unpushed branches, dirty worktrees, stashes, detached commits, and remote branches with no PR. Exits 1 when anything is unsaved.',
+  },
+  args: {
+    json: {
+      type: 'boolean',
+      description: 'Also write the snapshot file the Dev HQ snapshot reads (see --out)',
+      default: false,
+    },
+    'all-projects': {
+      type: 'boolean',
+      description: 'Sweep every project registered with nexus, not only this one',
+      default: false,
+    },
+    'repo-root': {
+      type: 'string',
+      description: 'Path inside the repository to sweep (defaults to the current project)',
+    },
+    out: {
+      type: 'string',
+      description: 'Snapshot path written with --json (default .cleo/audit/unsaved.json)',
+    },
+  },
+  async run({ args }) {
+    const roots: string[] = [];
+    if (args['all-projects']) {
+      const { nexusList } = await import('@cleocode/core/nexus/registry.js');
+      for (const p of await nexusList('', {})) roots.push(p.path);
+    } else {
+      roots.push(args['repo-root'] ?? getProjectRoot(process.cwd()) ?? process.cwd());
+    }
+    const reports = roots.map((root) => scanUnsaved(root, { prs: lookupPrsWithGh(root) }));
+    const total = reports.reduce((n, r) => n + r.rows.length, 0);
+    if (args.json) {
+      const out = args.out ?? join(roots[0] ?? process.cwd(), '.cleo', 'audit', 'unsaved.json');
+      writeUnsavedSnapshot(out, reports);
+    }
+    if (total > 0) process.exitCode = 1;
+    const summary = reports.flatMap((r) =>
+      r.rows.map((row) => row.kind + ' ' + row.ref + ' — ' + row.detail + ' → ' + row.save),
+    );
+    cliOutput(
+      { total, reports },
+      {
+        command: 'audit-unsaved',
+        operation: 'audit.unsaved',
+        message:
+          total === 0 ? 'Nothing unsaved.' : total + ' unsaved item(s):\n' + summary.join('\n'),
+      },
+    );
+  },
+});
+
+/**
  * Root `cleo audit` command group.
  *
  * Provides git-backed audit tooling. Independent re-verification of a task's
@@ -146,6 +210,7 @@ export const auditCommand = defineCommand({
   },
   subCommands: {
     reconstruct: reconstructCommand,
+    unsaved: unsavedCommand,
   },
   async run({ cmd, rawArgs }) {
     if (isSubCommandDispatch(rawArgs, cmd.subCommands)) return;
