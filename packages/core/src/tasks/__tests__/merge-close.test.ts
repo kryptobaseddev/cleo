@@ -1101,6 +1101,47 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
     expect(await mergeRows(id)).toHaveLength(1);
   });
 
+  it('a Refs: binding of a PR does not hide the Closes: line its body is edited to (T14820)', async () => {
+    const id = await seedTask(['first criterion', 'second criterion']);
+    const merged = pr(30, `Refs: ${id} AC1,AC2`);
+    const { deps, calls } = fakeDeps([merged]);
+    const first = await sweepMergedClosures(root, { force: true }, deps);
+    expect(first.bound).toEqual([id]);
+    expect(calls.complete).toHaveLength(0);
+    merged.body = `Closes: ${id} AC1,AC2`;
+    const second = await sweepMergedClosures(root, { force: true }, deps);
+    expect(second.closed).toEqual([id]);
+    expect(calls.complete).toEqual([id]);
+  });
+
+  it('a Refs:-only PR answers already with how to close, and a Refs: rerun binds nothing twice (T14820)', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls } = fakeDeps([pr(31, `Refs: ${id} AC1`)]);
+    await sweepMergedClosures(root, { force: true }, deps);
+    const again = await sweepMergedClosures(root, { force: true }, deps);
+    const outcome = again.prs[0]?.outcomes[0];
+    expect(outcome?.action).toBe('already');
+    expect(outcome?.reason).toMatch(/Refs: lines bind and never close/);
+    expect(outcome?.reason).toContain(`cleo done ${id} --satisfies AC1`);
+    expect(calls.complete).toHaveLength(0);
+    expect(await mergeRows(id)).toHaveLength(1);
+  });
+
+  it('a Closes: line that waits for verdicts is judged again and closes once they are recorded (T14820)', async () => {
+    const id = await seedTask(['only criterion']);
+    const merged = pr(32, `Closes: ${id} AC1`);
+    const { deps, calls } = fakeDeps([merged]);
+    let verdicts: ReviewVerdict[] = [];
+    const sweep = { ...deps, reviewVerdicts: async () => verdicts };
+    const first = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(first.prs[0]?.outcomes[0]?.action).toBe('waiting');
+    expect(await mergeRows(id)).toHaveLength(0);
+    verdicts = [verdict(id, 32, 'AC1', merged.headRefOid, 'met')];
+    const second = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(second.closed).toEqual([id]);
+    expect(calls.complete).toEqual([id]);
+  });
+
   it('a dry run reports the closure and writes, completes and comments nothing', async () => {
     const id = await seedTask(['only criterion']);
     const { deps, calls } = fakeDeps([pr(18, `Closes: ${id} AC1`)]);
