@@ -23,6 +23,7 @@
  */
 
 import { getProjectRoot } from '@cleocode/core/paths.js';
+import { ensureTaskAuthor } from '@cleocode/core/tasks/auto-author.js';
 import { runReviewDispatch } from '@cleocode/core/tasks/review-dispatch.js';
 import { namedReviewersFor, recordReviewRequest } from '@cleocode/core/tasks/review-request.js';
 import {
@@ -59,6 +60,13 @@ const packetCommand = defineCommand({
   async run({ args }) {
     const pr = prOf(args.pr);
     if (pr === null) return invalid('PR must be a positive number');
+    // T14814 AC5: a task with no author gets one from the PR trailers or the
+    // branch owner. The packet caller is usually the reviewer, so never from it.
+    await ensureTaskAuthor(getProjectRoot(), {
+      taskId: String(args.task),
+      prNumber: pr,
+      trigger: 'review-packet',
+    }).catch(() => undefined);
     cliOutput(await buildReviewPacket(getProjectRoot(), pr, String(args.task)), {
       command: 'review',
       operation: 'review.packet',
@@ -177,6 +185,16 @@ const requestCommand = defineCommand({
       .filter((t) => t !== '');
     if (taskIds.length === 0) return invalid('--task needs at least one task id');
     const root = getProjectRoot();
+    // T14814 AC5: a task with no author gets one before review starts.
+    if (args.withdraw !== true) {
+      for (const taskId of taskIds)
+        await ensureTaskAuthor(root, {
+          taskId,
+          prNumber: pr,
+          trigger: 'review-request',
+          namedReviewer: String(args.reviewer ?? ''),
+        }).catch(() => undefined);
+    }
     try {
       for (const taskId of taskIds)
         await recordReviewRequest(root, {

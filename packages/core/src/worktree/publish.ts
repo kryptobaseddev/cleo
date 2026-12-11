@@ -471,7 +471,23 @@ export async function publishTaskBranchOp(
   opts: PublishTaskBranchOpts,
 ): Promise<EngineResult<PublishTaskBranchResult>> {
   try {
-    return engineSuccess(await publishTaskBranch(opts));
+    const result = await publishTaskBranch(opts);
+    // T14814 AC5: a PR opened by CLEO records the delivering session as the
+    // task's author when the task has none, so review verdicts are not refused.
+    if (!result.dryRun && result.pr !== null && result.taskId) {
+      try {
+        const { ensureTaskAuthor } = await import('../tasks/auto-author.js');
+        const { getProjectRoot } = await import('../paths.js');
+        await ensureTaskAuthor(getProjectRoot(opts.worktreePath), {
+          taskId: result.taskId,
+          trigger: 'publish',
+          ...(result.pr.number !== null ? { prNumber: result.pr.number } : {}),
+        });
+      } catch {
+        // Best effort: publishing already succeeded.
+      }
+    }
+    return engineSuccess(result);
   } catch (err) {
     if (err instanceof PublishError)
       // @sync-invariant none:local-only push/PR failure, nothing written to the task store
