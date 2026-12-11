@@ -22,13 +22,11 @@
  * @task T14302
  */
 
-import { getProviderAskTool } from '@cleocode/caamp';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
-import { storeDecision } from '../memory/decisions.js';
+import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
-import { updateTask } from './update.js';
 
 /** Label that parks a task on an open owner question. */
 export const OWNER_DECISION_LABEL = 'owner-decision';
@@ -183,6 +181,7 @@ export async function callerAskTool(env: Env = process.env): Promise<string | nu
   const { TERMINAL_KEY_SOURCES } = await import('../sessions/terminal-identity.js');
   for (const row of TERMINAL_KEY_SOURCES) {
     if (row.kind !== 'provider' || !env[row.envVar]) continue;
+    const { getProviderAskTool } = await import('@cleocode/caamp');
     const tool = getProviderAskTool(row.origin);
     if (tool.status === 'native' && tool.toolName) return tool.toolName;
   }
@@ -219,6 +218,7 @@ export async function askOwner(
   const agent = env['CLEO_AGENT_ID'] ?? null;
   const askedAt = new Date().toISOString();
   const question = request.question.trim();
+  const { storeDecision } = await import('../memory/decisions.js');
   const stored = await storeDecision(projectRoot, {
     type: 'process',
     // The timestamp keeps a re-asked question a new row, not an update of the old one.
@@ -237,6 +237,7 @@ export async function askOwner(
     confirmationState: 'proposed',
     decidedBy: 'agent',
   });
+  const { updateTask } = await import('./update.js');
   await updateTask(
     {
       taskId,
@@ -265,6 +266,8 @@ export async function answerOwner(
   projectRoot: string,
   input: OwnerAnswerInput,
   env: Env = process.env,
+  /** Runs `agentmbx`; tests inject it. */
+  mbxRunner?: MbxRunner,
 ): Promise<AnswerOwnerResult> {
   const brain = await getBrainAccessor(projectRoot);
   const asked = await brain.getDecision(input.decisionId);
@@ -302,7 +305,15 @@ export async function answerOwner(
   const { resolveBoundSessionId, getSessionOwnerAuth } = await import('../store/session-store.js');
   const session = await resolveBoundSessionId(projectRoot, env);
   const agent = env['CLEO_AGENT_ID'] ?? null;
-  await assertMayAnswer(projectRoot, input, asked, session, env, getSessionOwnerAuth);
+  await assertMayAnswer(
+    projectRoot,
+    input,
+    asked,
+    session,
+    env,
+    getSessionOwnerAuth,
+    mbxRunner ?? (await import('../orchestrate/agentmbx.js')).runAgentMbx,
+  );
 
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
@@ -327,6 +338,7 @@ export async function answerOwner(
     input.source ? ` (source ${input.source})` : '',
     `, recorded by session ${session ?? 'none'}${agent ? ` (agent ${agent})` : ''}.`,
   ].join('');
+  const { storeDecision } = await import('../memory/decisions.js');
   const stored = await storeDecision(projectRoot, {
     type: asked.type,
     decision: `Owner answer to ${asked.id} on ${taskId}: ${chosen.label}`,
@@ -341,6 +353,13 @@ export async function answerOwner(
     confirmationState: 'accepted',
     decidedBy: 'owner',
   });
+  // storeDecision records the supersedes link but leaves the question as it was;
+  // close it here so it stops listing as open and cannot be answered twice.
+  await brain.updateDecision(asked.id, {
+    confirmationState: 'superseded',
+    supersededBy: stored.id,
+  });
+  const { updateTask } = await import('./update.js');
   await updateTask(
     {
       taskId,
@@ -357,6 +376,46 @@ export async function answerOwner(
     option: chosen.label,
     answeredBy: { via, session },
   };
+}
+
+/** Message ids are opaque tokens; anything else is never passed to `agentmbx`. */
+const MBX_ID = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$/;
+
+/**
+ * Refuse an mbx relay whose source is not a message AgentMBX shows as owner-signed (D11232).
+ *
+ * Reads `agentmbx read <id>` as the calling session and looks only at the header
+ * lines before the content boundary (a sender cannot forge those, T196), so a body
+ * that says "authority: OWNER" proves nothing. Anything unreadable is refused.
+ *
+ * @param source - The mbx message id given as `--source`.
+ * @param run - Runs `agentmbx`.
+ */
+async function assertSignedOwnerMessage(source: string, run: MbxRunner): Promise<void> {
+  const refuse = (why: string): CleoError =>
+    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
+    new CleoError(ExitCode.AUTONOMOUS_BOUNDARY, `--via mbx-owner: ${why}`, {
+      fix: 'Relay only a message whose mbx header shows `authority: OWNER`, or leave the task parked for an owner-marked session.',
+    });
+  if (!MBX_ID.test(source))
+    throw refuse(`--source ${JSON.stringify(source)} is not an mbx message id`);
+  const r = await run(['read', source]);
+  if (r.missing)
+    throw refuse('agentmbx is not installed, so the source message cannot be verified');
+  if (r.exitCode !== 0)
+    throw refuse(
+      `message ${source} could not be read (${(r.stderr.trim() || r.stdout.trim()).split('\n')[0] || 'exit ' + r.exitCode})`,
+    );
+  const lines = r.stdout.split('\n');
+  const end = lines.findIndex((l) => l.startsWith('--- message content '));
+  const header = end < 0 ? [] : lines.slice(0, end);
+  const idLine = header.find((l) => l.startsWith('id: '));
+  if (idLine?.split(/\s+/)[1] !== source) throw refuse(`agentmbx did not return message ${source}`);
+  const trust = header.find((l) => l.startsWith('trust: '));
+  if (trust === undefined || !/\bauthority: OWNER\b/.test(trust) || /authority: none/.test(trust))
+    throw refuse(
+      `message ${source} is not signed by the owner (its header shows no authority: OWNER)`,
+    );
 }
 
 /**
@@ -376,6 +435,7 @@ async function assertMayAnswer(
   session: string | null,
   env: Env,
   getOwnerAuth: (id: string, cwd?: string) => Promise<{ token: string | null } | null>,
+  runMbx: MbxRunner,
 ): Promise<void> {
   if (input.via === undefined) {
     const { isOwnerSessionMark } = await import('../security/owner-override-auth.js');
@@ -401,7 +461,7 @@ async function assertMayAnswer(
       // @sync-invariant none:input-shape an mbx relay without its message id is refused before anything is written
       throw new CleoError(ExitCode.VALIDATION_ERROR, '--via mbx-owner needs --source <message id>');
     }
-    return;
+    await assertSignedOwnerMessage(input.source.trim(), runMbx);
   }
   const askedBy = asked.rationale.match(new RegExp(`${ASKED_BY}(\\S+?)[ .]`))?.[1];
   if (askedBy === session && (await callerAskTool(env)) === null) {

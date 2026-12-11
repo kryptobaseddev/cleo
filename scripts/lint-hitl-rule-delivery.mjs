@@ -98,7 +98,7 @@ export const SURFACES = [
  * that `cleo ask` replaced (T14302, D11233).
  * @type {readonly string[]}
  */
-export const RETIRED = ['`hitl.request`'];
+export const RETIRED = ['emit one `hitl.request`'];
 
 /**
  * Check every surface under `root`.

@@ -215,7 +215,7 @@ describe('CLEO-INJECTION CLI-only template', () => {
           /goes through the ask tool \(`AskUserQuestion` or the provider equivalent\) with concrete selectable options, recommended first/,
           /Never ask in prose or bury a question in a response/,
           /Subagents never ask the human; they return the question and options to their orchestrator, which asks/,
-          /emit one LAFS `hitl\.request` envelope `\{question, options\[\{label, description\}\], recommended\}` and stop/,
+          /park it with `cleo ask <taskId> --request '<question JSON>'` and continue with `cleo next`/,
         ],
       },
     ])('retains $rule', ({ clauses }) => {

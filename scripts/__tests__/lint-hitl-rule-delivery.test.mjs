@@ -73,7 +73,7 @@ describe('lint-hitl-rule-delivery goes red per surface', () => {
       file,
       `${readFileSync(file, 'utf8')}\nNo ask tool: emit one \`hitl.request\` and stop.\n`,
     );
-    expect(findMissing(root)[0]?.missing).toEqual(['retired: `hitl.request`']);
+    expect(findMissing(root)[0]?.missing).toEqual(['retired: emit one `hitl.request`']);
   });
 
   it('fails when a surface file is missing', () => {
