@@ -123,6 +123,7 @@ describe('disposeWorktree proof (T13924)', () => {
     // A `node_modules/` ignore pattern misses a symlink: it shows as untracked.
     writeFileSync(join(repo, '.gitignore'), 'node_modules/\n.env\ndist\n');
     git(repo, 'commit', '-qam', 'dir-only ignore');
+    git(repo, 'push', '-q', 'origin', 'main'); // T14776: a local main alone no longer preserves a commit
     git(wt, 'merge', '-q', 'main');
     mkdirSync(join(repo, 'node_modules'));
     symlinkSync(join(repo, 'node_modules'), join(wt, 'node_modules'));
@@ -176,17 +177,45 @@ describe('disposeWorktree proof (T13924)', () => {
     expect(existsSync(wt)).toBe(true);
   });
 
-  it('a commit held only by a sibling task branch is kept; once on local main it may go', () => {
+  it('a commit held only by a sibling task branch is kept; local main alone does not save it while origin exists (T14776)', () => {
     const wt = worktree('T17');
     commitIn(wt, 'w.ts', 'w\n');
     git(repo, 'branch', 'task/T18', 'task/T17'); // a sibling task branch holds it too
-    expect(unpreservedCommits(wt)).toContain('not on the default branch');
+    expect(unpreservedCommits(wt)).toContain('not pushed to a remote');
     expect(disposeWorktree({ worktreePath: wt, taskId: 'T17', reason: 'test' }).removed).toBe(
       false,
     );
     git(repo, 'merge', '-q', '--no-ff', '-m', 'local integration', 'task/T17');
+    // The project has an origin, so main (never pushed) is not a safe place for the commit.
+    const unsaved = unpreservedCommits(wt);
+    expect(unsaved).toContain('not pushed to a remote');
+    expect(unsaved).toContain('cleo worktree publish');
+    expect(disposeWorktree({ worktreePath: wt, taskId: 'T17', reason: 'test' }).removed).toBe(
+      false,
+    );
+    // The old rule stays one option away: requirePushed: false.
+    expect(unpreservedCommits(wt, undefined, { requirePushed: false })).toBeNull();
+    expect(
+      disposeWorktree({ worktreePath: wt, taskId: 'T17', reason: 'test', requirePushed: false })
+        .removed,
+    ).toBe(true);
+  });
+
+  it('a project with no remote still preserves a commit integrated into local main (T14776 AC4)', () => {
+    const solo = join(base, 'solo');
+    mkdirSync(solo);
+    git(solo, 'init', '-q', '-b', 'main');
+    git(solo, 'config', 'user.email', 't@t');
+    git(solo, 'config', 'user.name', 't');
+    writeFileSync(join(solo, 'a.ts'), 'a\n');
+    git(solo, 'add', 'a.ts');
+    git(solo, 'commit', '-q', '-m', 'init');
+    const wt = join(wtRoot, 'solo-T1');
+    git(solo, 'worktree', 'add', '-q', '-b', 'task/T1', wt);
+    commitIn(wt, 'w.ts', 'w\n');
+    expect(unpreservedCommits(wt)).toContain('not on the default branch');
+    git(solo, 'merge', '-q', '--no-ff', '-m', 'local integration', 'task/T1');
     expect(unpreservedCommits(wt)).toBeNull();
-    expect(disposeWorktree({ worktreePath: wt, taskId: 'T17', reason: 'test' }).removed).toBe(true);
   });
 
   it('a commit integrated into the named default branch (core getDefaultBranch) is preserved', () => {
@@ -197,13 +226,16 @@ describe('disposeWorktree proof (T13924)', () => {
     git(repo, 'merge', '-q', '--no-ff', '-m', 'integrate', 'task/T19');
     git(repo, 'checkout', '-q', 'main');
     // Without the name, main is the default branch, and main lacks the commit.
-    expect(unpreservedCommits(wt)).toContain('not on the default branch');
-    expect(unpreservedCommits(wt, 'trunk')).toBeNull();
+    expect(unpreservedCommits(wt, undefined, { requirePushed: false })).toContain(
+      'not on the default branch',
+    );
+    expect(unpreservedCommits(wt, 'trunk', { requirePushed: false })).toBeNull();
     const r = disposeWorktree({
       worktreePath: wt,
       taskId: 'T19',
       reason: 'test',
       defaultBranch: 'trunk',
+      requirePushed: false,
     });
     expect(r.removed).toBe(true);
   });
@@ -818,7 +850,7 @@ describe('detached worktrees and declared build output (T14627)', () => {
     commitIn(wt, 'b.ts', 'export const b = 2;\n');
     const r = await destroyWorktree(repo, { worktreePath: wt, reason: 'test', inUse: idle });
     expect(r.worktreeRemoved).toBe(false);
-    expect(r.error).toContain('commit(s) on no remote');
+    expect(r.error).toContain('commit(s) not pushed to a remote');
     expect(existsSync(wt)).toBe(true);
   });
 
