@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.17.4
+version: 3.17.5
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.17.4
+  version: 3.17.5
   tier: core
   install: harness
   covers:
@@ -406,7 +406,7 @@ says nothing waits, is refused or is unmapped (a task id this store does not hol
 gets its failed jobs rerun, at most 3 times per head; a real red is reported
 once and never rerun. The review is judged first: a head whose review check
 has gaps gets at most one infra rerun, and each decision states the review
-state (`review: ready` or `gaps: ...`) before the rerun decision. Nothing merges while main's latest push run is red except
+state (`review: ready` or `gaps: ...`) before the rerun decision. Main is judged by its push-event required checks (a required job that skips on a push run, such as `PR checks`, is not red), and the verdict names the commit it judged; while the newest main commit's runs are still running the train reports main pending, never an older run's verdict. Nothing merges while main is red except
 a PR labelled `main-fix`; `Merge-After: #<n>` holds a PR until PR n merged.
 A PR body line `Reviewer: <agent-id>` names who must review it: the train and the pre-merge `cleo/merge-close` status hold the PR until that agent has a `met` verdict on the current head, and another agent's verdict does not release it (a push makes the verdict stale). Names match without case or separators, so `AxiomDev` is `axiom-dev`. The train stores a body-named reviewer the first time it sees the PR, even a draft or one with CI pending, so editing the body later does not drop them. To name a reviewer up front, run `cleo review request <pr> --task T#### --reviewer <agent>`. `--withdraw --reason "..."` releases one, is audited, and wins over a body line naming the same agent. The line is read as a plain line, a heading, bold, a whole line in backticks, inside an HTML comment, a checklist item (`- [ ] Reviewer: ...`), a `| Reviewer | <agent> |` table row, or with a fullwidth colon; a trailing note after the name is ignored. The train stores a body-named reviewer on its first execute run (a dry run writes nothing) and only when the body names a task (`Closes:` or `Refs:`); without a task it reads the body line each run. The reviewer may not be an author of the change (a claim holder, a `Cleo-Agent:` commit trailer or the task assignee, compared by agent name because all agents share one gh login): `cleo review request` refuses one, and a body line naming one holds the PR. A line that starts with `Reviewer` but cannot be read (`| Reviewer: x | y |`, `Reviewer = x`) holds the PR as an unparseable reviewer line; an HTML-escaped colon (`Reviewer&#58;`) is read as a colon. The `cleo/merge-close` status holds too when the stored reviewers cannot be read, and goes green only when they can.
 Once the merge commit has a completed push run, the train runs the merge sweep

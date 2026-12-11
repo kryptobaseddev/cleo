@@ -140,7 +140,7 @@ export interface MergeTrainDeps {
   /** GitHub. */
   github: MergeTrainGitHub;
   /** Required check names (`release.prRequiredWorkflows`). */
-  requiredChecks(root: string): Promise<string[]>;
+  requiredChecks(root: string, event?: 'pull_request' | 'push'): Promise<string[]>;
   /** `cleo review check` for the PR's tasks: each judgement names the head it was judged on. */
   reviewCheck(
     root: string,
@@ -421,6 +421,8 @@ async function judgeChecks(
   github: MergeTrainGitHub,
   runs: readonly TrainRun[],
   required: readonly string[],
+  /** Main push runs: a required job that was skipped did not apply to this event, so it is not red. */
+  skippedIsNeutral = false,
 ): Promise<CiState> {
   const newest = [...runs].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const jobsOf = new Map<number, TrainJob[]>();
@@ -442,7 +444,9 @@ async function judgeChecks(
     }
     const ok =
       byJob !== undefined
-        ? jobs.every((j) => j.conclusion === 'success')
+        ? jobs.every(
+            (j) => j.conclusion === 'success' || (skippedIsNeutral && j.conclusion === 'skipped'),
+          )
         : jobs.every((j) => j.conclusion === 'success' || j.conclusion === 'skipped') &&
           jobs.some((j) => j.conclusion === 'success');
     if (!ok) red.push({ name, run });
@@ -487,33 +491,62 @@ function writeState(root: string, state: TrainState): void {
   renameSync(tmp, path);
 }
 
-/** Main's latest completed push run, judged on the required checks. */
+/**
+ * Main's latest push run, judged on the required checks pinned to push.
+ *
+ * Runs come newest first. When the newest commit's runs are not all completed,
+ * main is pending: an older completed commit is never judged in its place. The
+ * judged commit is always named in the state.
+ */
 async function judgeMain(
   github: MergeTrainGitHub,
   branch: string,
   required: readonly string[],
 ): Promise<{ main: MergeTrainMainState; ci?: CiState; run?: TrainRun }> {
-  const runs = (await github.runs({ branch, event: 'push' })).filter(
-    (r) => r.event === 'push' && r.status === 'completed',
-  );
-  const bySha = new Map<string, TrainRun[]>();
-  for (const run of runs) bySha.set(run.headSha, [...(bySha.get(run.headSha) ?? []), run]);
-  // Newest commit first (runs come newest first); bounded so a quiet repo costs few calls.
-  for (const [sha, shaRuns] of [...bySha.entries()].slice(0, 3)) {
-    const ci = await judgeChecks(github, shaRuns, required);
-    if (ci.state === 'pending') continue;
-    const run = shaRuns[0];
-    const main: MergeTrainMainState = {
-      state: ci.state,
-      sha,
-      ...(run ? { runId: run.id } : {}),
-      ...(ci.state === 'red' ? { reason: `main ${sha.slice(0, 9)}: ${ci.reason}` } : {}),
+  const all = (await github.runs({ branch, event: 'push' })).filter((r) => r.event === 'push');
+  if (all.length === 0) {
+    return {
+      main: { state: 'unknown', reason: 'no push run on main carries the required checks' },
     };
-    return { main, ci, ...(run ? { run } : {}) };
   }
-  return {
-    main: { state: 'unknown', reason: 'no completed push run on main carries the required checks' },
+  const newestSha = all[0]!.headSha;
+  const shaRuns = all.filter((r) => r.headSha === newestSha);
+  const unfinished = shaRuns.filter((r) => r.status !== 'completed');
+  if (unfinished.length > 0) {
+    return {
+      main: {
+        state: 'unknown',
+        sha: newestSha,
+        runId: unfinished[0]!.id,
+        reason:
+          'main ' +
+          newestSha.slice(0, 9) +
+          ' is pending: ' +
+          unfinished.length +
+          ' newer push run(s) not finished',
+      },
+    };
+  }
+  const ci = await judgeChecks(github, shaRuns, required, true);
+  const run = shaRuns[0];
+  if (ci.state === 'pending') {
+    return {
+      main: {
+        state: 'unknown',
+        sha: newestSha,
+        ...(run ? { runId: run.id } : {}),
+        reason: 'main ' + newestSha.slice(0, 9) + ' is pending: ' + ci.reason,
+      },
+      ci,
+    };
+  }
+  const main: MergeTrainMainState = {
+    state: ci.state,
+    sha: newestSha,
+    ...(run ? { runId: run.id } : {}),
+    ...(ci.state === 'red' ? { reason: 'main ' + newestSha.slice(0, 9) + ': ' + ci.reason } : {}),
   };
+  return { main, ci, ...(run ? { run } : {}) };
 }
 
 /** Rerun main's infra-only red when its workflow makes that safe (rules 3 and 4). */
@@ -805,8 +838,10 @@ export async function runMergeTrain(
   try {
     const branch = await d.github.defaultBranch();
     const required = await d.requiredChecks(root);
+    // Main's push runs are judged by the checks pinned to push, not the PR ones.
+    const requiredPush = await d.requiredChecks(root, 'push');
     result.sweeps = await runSweeps(root, d, state, execute);
-    const judged = await judgeMain(d.github, branch, required);
+    const judged = await judgeMain(d.github, branch, requiredPush);
     result.main = judged.main;
     if (judged.ci?.state === 'red' && judged.run)
       result.mainRerun = await rerunMain(d.github, judged.ci, judged.run, state, execute);
@@ -995,7 +1030,7 @@ export async function defaultMergeTrainDeps(root: string): Promise<MergeTrainDep
   const { defaultMergeCloseDeps, sweepMergedClosures } = await import('./merge-close.js');
   return {
     github: ghMergeTrainGitHub(resolveEvidenceExecutionRoot(root)),
-    requiredChecks: (r) => defaultMergeCloseDeps.requiredChecks(r),
+    requiredChecks: (r, event) => defaultMergeCloseDeps.requiredChecks(r, event),
     async reviewCheck(r, prNumber, lines) {
       const { checkPrReviews } = await import('./review-verdict.js');
       const checks = [];
