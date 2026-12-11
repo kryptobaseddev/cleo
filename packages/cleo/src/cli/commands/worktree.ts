@@ -27,14 +27,14 @@
  *       worktree owned by the given task ID.
  *
  *   cleo worktree preserve-reports [--dry-run]
+ *     — store each worktree's `temp/cleo-worker-report.txt` on its task
+ *       (T14694); never deletes.
  *
  *   cleo worktree publish [taskId] [--path <dir>] [--base <branch>] [--no-pr] [--dry-run]
- *       Push the task branch and open its draft PR (T14775).
+ *     — push the task branch and open its draft PR (T14775).
  *
  *   cleo worktree sweep-merged [--dry-run] [--lane <name>] [--no-remote]
  *       Daily: rescue unsaved work, remove merged worktrees and branches (T14803).
- *     — store each worktree's `temp/cleo-worker-report.txt` on its task
- *       (T14694); never deletes.
  *
  * Dispatch equivalents:
  *   query({ domain: 'worktree', operation: 'list', params: { statusFilter?, staleDays? } })

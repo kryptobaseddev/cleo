@@ -1,0 +1,93 @@
+/**
+ * Start the detached merge sweep (T14101), shared by the lazy start on read commands
+ * and the refresh a recorded review verdict or request asks for (T14817).
+ *
+ * The sweep (`cleo done --from-merge all`) posts the `cleo/merge-close` status on every
+ * open PR and closes the tasks merged PRs name. Without a refresh, a verdict recorded
+ * after the last sweep leaves the status saying "no verdict" until some other command
+ * happens to start a sweep, hours later (Axiom #3090, #3086), and a merged PR whose
+ * last verdict arrives after the merge waits for the same chance.
+ *
+ * @task T14817
+ */
+
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+/** Why no sweep started, or null when one did. */
+export type MergeSweepSpawnResult = { started: true } | { started: false; reason: string };
+
+/** What the spawn reads and starts; tests inject fakes. */
+export interface MergeSweepSpawnOptions {
+  /** True: obey the 5-minute claim (the lazy start). False: start now (a recorded verdict). */
+  readonly throttled: boolean;
+  /** The CLI command running, for the worktree-build guard (release runs from worktrees are skipped). */
+  readonly command: string;
+  /** Refresh only this PR (a recorded verdict or request); unset sweeps every PR (the lazy start). */
+  readonly prNumber?: number;
+  /** Override for tests. */
+  readonly deps?: {
+    readonly spawnChild: (args: string[], cwd: string, env: NodeJS.ProcessEnv) => void;
+    readonly env: NodeJS.ProcessEnv;
+    readonly cwd: string;
+    readonly execPath: string;
+    readonly script: string;
+  };
+}
+
+/**
+ * Start the detached merge sweep for a project, when it applies. Never throws.
+ *
+ * Applies only in a project that takes merged CI as evidence (`evidence.ciSatisfies`),
+ * with `gh` credentials, outside CI, vitest and git hooks, and never from a CLI built in a
+ * worktree. The sweep itself takes the store's sweep lock, so two starts never run two
+ * sweeps.
+ *
+ * @param root - The project root.
+ * @param opts - Throttled or immediate start, and the command name.
+ * @returns Whether a sweep started, else why not.
+ */
+export async function startMergeSweep(
+  root: string,
+  opts: MergeSweepSpawnOptions,
+): Promise<MergeSweepSpawnResult> {
+  try {
+    const env = opts.deps?.env ?? process.env;
+    const context = JSON.parse(
+      readFileSync(join(root, '.cleo', 'project-context.json'), 'utf-8'),
+    ) as { evidence?: { ciSatisfies?: unknown } };
+    if (context.evidence?.ciSatisfies !== true)
+      return { started: false, reason: 'not a ciSatisfies project' };
+    const { claimMergeSweep, lazySweepBlockedReason, mergeSweepChildEnv, mergeSweepSpawnAllowed } =
+      await import('@cleocode/core/tasks/merge-close.js');
+    if (!mergeSweepSpawnAllowed(env)) return { started: false, reason: 'sweeps are off here' };
+    // T14168: never from a worktree-built CLI, never for release from a worktree.
+    const cwd = opts.deps?.cwd ?? process.cwd();
+    if ((await lazySweepBlockedReason(opts.command, cwd)) !== null)
+      return { started: false, reason: 'blocked for a worktree build' };
+    if (opts.throttled && !claimMergeSweep(root))
+      return { started: false, reason: 'swept within the last 5 minutes' };
+    const args = [
+      opts.deps?.script ?? process.argv[1] ?? '',
+      'done',
+      '--from-merge',
+      opts.prNumber === undefined ? 'all' : String(opts.prNumber),
+      '--quiet',
+    ];
+    if (opts.deps?.spawnChild) {
+      opts.deps.spawnChild(args, root, mergeSweepChildEnv(env));
+    } else {
+      const { spawn } = await import('node:child_process');
+      spawn(opts.deps?.execPath ?? process.execPath, args, {
+        cwd: root,
+        detached: true,
+        stdio: 'ignore',
+        // T14189: never the calling git hook's GIT_DIR / GIT_INDEX_FILE.
+        env: mergeSweepChildEnv(env),
+      }).unref();
+    }
+    return { started: true };
+  } catch {
+    return { started: false, reason: 'could not start' };
+  }
+}
