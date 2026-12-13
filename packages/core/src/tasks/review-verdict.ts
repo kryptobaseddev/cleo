@@ -711,6 +711,7 @@ export async function recordReviewVerdict(
     // delivered the change. The presumed assignee and filer are only a lower bound, so a
     // worker who delivered without claiming could be any other reviewer. The verdict is
     // refused until the delivering session claims the task, which records the real author.
+    // @sync-invariant none:input-shape a verdict on a task whose author is only presumed is refused before the verdict row is written
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
       `${input.taskId} has no proven author: no claim and no Cleo-Session/Cleo-Agent commit trailer names who delivered it, only its presumed ${authors.fallback === 'assignee' ? 'assignee and filer' : 'filer'}, so an independent review cannot be proven`,
