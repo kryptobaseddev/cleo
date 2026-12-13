@@ -156,3 +156,74 @@ describe('agentmbx/core transport seam', () => {
     expect(f.opened).toHaveLength(1);
   });
 });
+
+describe('agentmbx/core transport seam: async (stateless relay client) shape', () => {
+  /** A mailbox whose every method returns a promise, like the upcoming relay client. */
+  function asyncFake(
+    opts: { sendRejects?: unknown; inboxRejects?: unknown; openRejects?: unknown } = {},
+  ) {
+    const f = { sent: [] as AgentMbxCoreSendInput[], closed: 0, opened: 0 };
+    const open = async (): Promise<AgentMbxCoreMailbox> => {
+      f.opened += 1;
+      if (opts.openRejects) throw opts.openRejects;
+      return {
+        send: async (input) => {
+          if (opts.sendRejects) throw opts.sendRejects;
+          f.sent.push(input);
+          return { duplicate: false, id: 'm-async', receipt_token: 'rt-async' };
+        },
+        inbox: async () => {
+          if (opts.inboxRejects) throw opts.inboxRejects;
+          return [{ id: 'm-7', from: 'cleo-lead', subject: 'hi' }];
+        },
+        close: async () => {
+          f.closed += 1;
+        },
+      };
+    };
+    return { f, open };
+  }
+
+  it('awaits an async opener, send and close', async () => {
+    const { f, open } = asyncFake();
+    const t = createAgentMbxCoreTransport(open);
+    const res = await t.send({ as: 'cleo-worker', to: 'cleo-lead', subject: 's', body: 'b' });
+    expect(res).toEqual({
+      ok: true,
+      value: { id: 'm-async', receiptToken: 'rt-async', duplicate: false },
+    });
+    expect(f.sent).toHaveLength(1);
+    expect(f.closed).toBe(1);
+  });
+
+  it('awaits an async inbox and close', async () => {
+    const { f, open } = asyncFake();
+    const res = await createAgentMbxCoreTransport(open).inbox('cleo-worker');
+    expect(res).toEqual({ ok: true, value: [{ id: 'm-7', from: 'cleo-lead', subject: 'hi' }] });
+    expect(f.closed).toBe(1);
+  });
+
+  it('turns async rejections into warnings (no throw) and still closes', async () => {
+    const send = asyncFake({
+      sendRejects: Object.assign(new Error('relay down'), { code: 'RELAY' }),
+    });
+    const sent = await createAgentMbxCoreTransport(send.open).send({
+      as: 'cleo-worker',
+      to: 'cleo-lead',
+      subject: 's',
+      body: 'b',
+    });
+    expect(sent).toMatchObject({ ok: false });
+    if (!sent.ok) expect(sent.warning).toContain('RELAY: relay down');
+    expect(send.f.closed).toBe(1);
+
+    const inbox = asyncFake({ inboxRejects: new Error('x') });
+    const inboxRes = await createAgentMbxCoreTransport(inbox.open).inbox('cleo-worker');
+    expect(inboxRes).toMatchObject({ ok: false });
+    expect(inbox.f.closed).toBe(1);
+    const opened = asyncFake({ openRejects: new Error('no store') });
+    const res = await createAgentMbxCoreTransport(opened.open).inbox('cleo-worker');
+    expect(res).toMatchObject({ ok: false });
+    expect(opened.f.closed).toBe(0);
+  });
+});

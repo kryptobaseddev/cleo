@@ -820,15 +820,20 @@ export interface AgentMbxCoreInboxItem {
 
 /**
  * Structural subset of agentmbx/core `Mailbox` (from `openMailbox({ as, cli, session })`).
- * Its methods are synchronous and throw `MbxError` (`{ code }`) on failure.
+ * Each method may return its value directly (0.5.x, SQLite-backed) or a promise
+ * (the stateless relay client), and throws or rejects with `MbxError`
+ * (`{ code }`) on failure; the transport awaits either shape.
  */
 export interface AgentMbxCoreMailbox {
   /** Send one message as the bound identity. */
-  send(input: AgentMbxCoreSendInput): AgentMbxCoreSendResult;
+  send(input: AgentMbxCoreSendInput): AgentMbxCoreSendResult | Promise<AgentMbxCoreSendResult>;
   /** The bound identity's inbox (unread by default). */
-  inbox(opts?: { all?: boolean; limit?: number }): AgentMbxCoreInboxItem[];
+  inbox(opts?: {
+    all?: boolean;
+    limit?: number;
+  }): AgentMbxCoreInboxItem[] | Promise<AgentMbxCoreInboxItem[]>;
   /** Release the SQLite store handle. */
-  close(): void;
+  close(): void | Promise<void>;
 }
 
 /** Opens a mailbox for one selection; agentmbx/core `openMailbox` fits this shape. */
@@ -836,7 +841,7 @@ export type AgentMbxCoreOpener = (selection: {
   as: string;
   cli?: string;
   session?: string;
-}) => AgentMbxCoreMailbox;
+}) => AgentMbxCoreMailbox | Promise<AgentMbxCoreMailbox>;
 
 /**
  * The message transport CLEO's send and inbox paths need. The CLI client
@@ -878,8 +883,8 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
       if (to.length === 0) return { ok: false, warning: 'no recipient' };
       let mailbox: AgentMbxCoreMailbox | undefined;
       try {
-        mailbox = open({ as: input.as });
-        const sent = mailbox.send({
+        mailbox = await open({ as: input.as });
+        const sent = await mailbox.send({
           to: to.length === 1 ? to[0] : to,
           subject: input.subject,
           body: input.body,
@@ -900,7 +905,7 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
         return { ok: false, warning: coreWarning('send', err) };
       } finally {
         try {
-          mailbox?.close();
+          await mailbox?.close();
         } catch {
           // close is best-effort; the send outcome stands.
         }
@@ -920,12 +925,12 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
       }
       let mailbox: AgentMbxCoreMailbox | undefined;
       try {
-        mailbox = open({
+        mailbox = await open({
           as,
           ...(session ? { cli: session.cli } : {}),
           ...(session?.session ? { session: session.session } : {}),
         });
-        const items = mailbox.inbox();
+        const items = await mailbox.inbox();
         return {
           ok: true,
           value: items.map((m) => ({ id: m.id, from: m.from, subject: m.subject })),
@@ -934,7 +939,7 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
         return { ok: false, warning: coreWarning('inbox', err) };
       } finally {
         try {
-          mailbox?.close();
+          await mailbox?.close();
         } catch {
           // best-effort
         }

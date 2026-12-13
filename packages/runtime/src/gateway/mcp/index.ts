@@ -23,13 +23,20 @@
  */
 
 export {
+  CLEO_RPC_ERROR_MESSAGE,
   CLEO_RPC_IDEMPOTENCY_TTL_MS,
+  CLEO_RPC_MAX_CACHE_ENTRIES,
+  CLEO_RPC_REMOTE_OPERATIONS,
   CLEO_RPC_VERSION,
   CLEO_SCOPE_READ,
   CLEO_SCOPE_WRITE,
   type CleoRpcAsk,
+  type CleoRpcAuth,
   type CleoRpcCaller,
+  type CleoRpcConfirmClaims,
   type CleoRpcError,
+  type CleoRpcErrorRecord,
+  type CleoRpcGrantClaims,
   type CleoRpcHandler,
   type CleoRpcHandlerOptions,
   type CleoRpcMutationGrant,
@@ -38,6 +45,8 @@ export {
   type CleoRpcRefused,
   type CleoRpcRequest,
   type CleoRpcResponse,
+  type ConfirmTicketVerifier,
+  cleoRpcArgsSha256,
   createCleoRpcHandler,
   type MutationGrantVerifier,
   type ParseResult as CleoRpcParseResult,
@@ -58,5 +67,6 @@ export {
   buildToolsList,
   exposedOperations,
   operationToMcpTool,
+  stdioOperations,
 } from './tools-list.js';
 export type { McpContent, McpInputProperty, McpTool, McpToolResult } from './types.js';

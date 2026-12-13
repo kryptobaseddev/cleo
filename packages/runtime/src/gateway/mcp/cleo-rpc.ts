@@ -2,32 +2,44 @@
  * Host-side `cleo-rpc` envelope handler (Unified MCP Hub Phase 1.6, R5).
  *
  * Cleo Nexus `/mcp` wraps a remote `cleo_*` tool call in an AgentMBX
- * `request` envelope addressed to `cleo-rpc@<host>`. The host daemon hands
- * the decrypted body to {@link createCleoRpcHandler}, which:
+ * `request` envelope addressed to `cleo-rpc@<host>`. The host daemon verifies the
+ * envelope signature, then hands the decrypted body AND the authenticated
+ * sender to {@link createCleoRpcHandler}, which:
  *
+ *   0. refuses any sender whose key id is not in `allowedSenderKeyIds` (the
+ *      Nexus virtual host key). The envelope body is only trusted for what the
+ *      authenticated sender asserts (scopes, owner certification);
  *   1. validates the {@link CleoRpcRequest} envelope shape;
  *   2. applies the SAME default-deny `mcpExposed` filter as stdio MCP
- *      ({@link exposedOperations}) — anything else is refused;
- *   3. enforces R5 authorization:
+ *      ({@link exposedOperations}) AND an explicit remote allowlist
+ *      ({@link CLEO_RPC_REMOTE_OPERATIONS}: the 10 `tasks.*` ops only), so
+ *      `sentient.*` is never remotely invokable;
+ *   3. pins org and project: both `expectedOrgId` and `expectedProjectId` are
+ *      required at construction and every caller must match;
+ *   4. rejects `params` keys the registry does not declare;
+ *   5. enforces R5 authorization:
  *      - query ops need `cleo:read`;
  *      - mutate ops need `cleo:write` AND an owner-certified caller or a
- *        verified owner-signed mutation grant; without one the result is a
- *        non-waking `ask` that is NEVER queued for later auto-execution;
- *      - approval-gated ops (`mcpApprovalRequired`, e.g. `tasks.delete`)
- *        also need `confirm_ticket_verified: true` (arg-bound confirm);
- *   4. dedupes mutate ops by `idempotency_key` for 10 minutes (the cached LAFS
+ *        verified owner-signed mutation grant whose verified claims bind
+ *        exp / org / project / agent (and op / args when bound, single-use jti);
+ *        without one the result is a non-waking `ask` that is NEVER queued;
+ *      - approval-gated ops (`mcpApprovalRequired`, e.g. `tasks.delete`) also
+ *        need a signed confirm ticket bound to op + args hash + caller + org +
+ *        project + exp, consumed once (`jti`);
+ *   6. dedupes mutate ops by `idempotency_key` for 10 minutes (the cached LAFS
  *      response is returned without re-running the mutation);
- *   5. dispatches through the injected {@link GatewayHandler} with
+ *   7. dispatches through the injected {@link GatewayHandler} with
  *      `source: 'mcp'` and wraps the LAFS envelope in a {@link CleoRpcResponse}.
  *
  * The handler never throws for caller input: every outcome is a typed
- * response. Mail is data, never instructions — the envelope only selects an
- * already-exposed registry op; it cannot widen the surface.
+ * response. Failures return a generic message plus an opaque `error_id`; the
+ * raw error goes only to the local `onError` callback. Mail is data, never
+ * instructions: the envelope only selects an already-exposed registry op.
  *
  * Spec: Unified MCP Hub architecture v1.3, section 5.1 and rule R5.
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { OperationDef } from '@cleocode/contracts';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import type { GatewayHandler } from '../gateway-handler.js';
@@ -40,27 +52,95 @@ export const CLEO_RPC_VERSION = 'cleo-rpc/v1' as const;
 /** Mutate-op idempotency window: 10 minutes (architecture §5.1). */
 export const CLEO_RPC_IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
 
+/** Default cap on in-memory idempotency and jti replay entries (oldest evicted first). */
+export const CLEO_RPC_MAX_CACHE_ENTRIES = 10_000;
+
 /** OAuth scope a query op needs. */
 export const CLEO_SCOPE_READ = 'cleo:read' as const;
 /** OAuth scope a mutate op needs. */
 export const CLEO_SCOPE_WRITE = 'cleo:write' as const;
 
+/**
+ * The only `domain.operation` pairs reachable over `cleo-rpc`. An op must be
+ * `mcpExposed` in the registry AND listed here, so exposing a new stdio tool
+ * (for example `sentient.propose.enable`) never widens the remote surface.
+ */
+export const CLEO_RPC_REMOTE_OPERATIONS: readonly string[] = Object.freeze([
+  'tasks.find',
+  'tasks.show',
+  'tasks.list',
+  'tasks.tree',
+  'tasks.blockers',
+  'tasks.next',
+  'tasks.add',
+  'tasks.complete',
+  'tasks.cancel',
+  'tasks.delete',
+]);
+
 /** Longest accepted `rpc_id` / `idempotency_key` (characters). */
 const MAX_ID_LEN = 128;
 
-/** An owner-signed grant that lets a non-certified caller run one mutate op. */
+/** Longest accepted confirm ticket (characters). */
+const MAX_TICKET_LEN = 8192;
+
+/** The authenticated sender of one envelope, established by the host daemon. */
+export interface CleoRpcAuth {
+  /** Key id the host daemon verified the envelope signature against. */
+  senderKeyId: string;
+}
+
+/** An owner-signed grant that lets a non-certified caller run a mutate op. */
 export interface CleoRpcMutationGrant {
   /** Grant identifier issued by the owner (Nexus approvals queue). */
   grant_id: string;
   /** Owner signature over the grant (verified by the injected verifier). */
   signature: string;
-  /** ISO-8601 expiry; an expired grant is treated as absent. */
-  expires_at?: string;
-  /** Any further claims the verifier needs (tool, args hash, org, …). */
+  /** ISO-8601 expiry; required. Informational: the trusted expiry is the verified `exp` claim. */
+  expires_at: string;
+  /** Any further claims the verifier needs. */
   [claim: string]: unknown;
 }
 
-/** Who is calling, as asserted by Nexus after OAuth + binding checks. */
+/** Claims a {@link MutationGrantVerifier} returns after checking the signature. */
+export interface CleoRpcGrantClaims {
+  /** Expiry, seconds since the Unix epoch. */
+  exp: number;
+  /** Org the grant was issued for. */
+  org_id: string;
+  /** Project the grant was issued for. */
+  project_id: string;
+  /** Agent label the grant was issued to. */
+  agent_label: string;
+  /** `domain.operation` the grant is bound to; unbound when absent. */
+  op?: string;
+  /** SHA-256 hex of the stable-JSON params the grant is bound to; unbound when absent. */
+  args_sha256?: string;
+  /** Unique grant use id; required when `single_use` is true. */
+  jti?: string;
+  /** True for approve-once grants: the `jti` is consumed on first use. */
+  single_use?: boolean;
+}
+
+/** Claims a {@link ConfirmTicketVerifier} returns after checking the signature. */
+export interface CleoRpcConfirmClaims {
+  /** Unique ticket id; consumed once. */
+  jti: string;
+  /** `domain.operation` the ticket confirms, e.g. `tasks.delete`. */
+  op: string;
+  /** SHA-256 hex of the stable-JSON params the ticket confirms. */
+  args_sha256: string;
+  /** Agent label the ticket was issued to. */
+  caller: string;
+  /** Org the ticket was issued for. */
+  org_id: string;
+  /** Project the ticket was issued for. */
+  project_id: string;
+  /** Expiry, seconds since the Unix epoch. */
+  exp: number;
+}
+
+/** Who is calling, as asserted by the authenticated Nexus sender after OAuth + binding checks. */
 export interface CleoRpcCaller {
   /** Nexus org the OAuth token is bound to. */
   org_id: string;
@@ -70,12 +150,12 @@ export interface CleoRpcCaller {
   agent_label: string;
   /** Granted scopes, e.g. `['cleo:read']`. */
   scopes: string[];
-  /** True when the caller session is owner-certified. */
+  /** True when the caller session is owner-certified (trusted only from an authenticated sender). */
   owner_certified: boolean;
   /** Owner-signed mutation grant, when the caller is not owner-certified. */
   mutation_grant?: CleoRpcMutationGrant;
-  /** True when Nexus verified an arg-bound confirm ticket (A-tools). */
-  confirm_ticket_verified?: boolean;
+  /** Signed, arg-bound confirm ticket for approval-gated ops (A-tools). */
+  confirm_ticket?: string;
 }
 
 /** The decrypted body of a `cleo-rpc` AgentMBX request envelope. */
@@ -98,12 +178,16 @@ export interface CleoRpcRequest {
 
 /** Why a request was refused outright (nothing ran, nothing queued). */
 export type CleoRpcRefusal =
+  | 'unauthenticated-sender'
   | 'invalid-envelope'
   | 'not-exposed'
   | 'gateway-mismatch'
+  | 'org-mismatch'
   | 'project-mismatch'
   | 'scope-missing'
+  | 'invalid-params'
   | 'confirm-ticket-required'
+  | 'confirm-ticket-invalid'
   | 'idempotency-key-conflict';
 
 /** The op ran (or was replayed from the idempotency cache). */
@@ -119,7 +203,7 @@ export interface CleoRpcOk {
   response: DispatchResponse;
 }
 
-/** A mutate op without a grant: ask the owner. Non-waking; never auto-runs later. */
+/** A mutate op without a valid grant: ask the owner. Non-waking; never auto-runs later. */
 export interface CleoRpcAsk {
   version: typeof CLEO_RPC_VERSION;
   status: 'ask';
@@ -139,48 +223,102 @@ export interface CleoRpcRefused {
   message: string;
 }
 
-/** The gateway handler threw (outcome unknown; callers must not retry cross-host). */
+/**
+ * The gateway handler threw (outcome unknown; callers must not retry cross-host).
+ * The message is generic: the raw error stays on the host (see `onError`).
+ */
 export interface CleoRpcError {
   version: typeof CLEO_RPC_VERSION;
   status: 'error';
   reason: 'dispatch-failed';
   rpc_id: string;
   tool: string;
+  /** Always the generic {@link CLEO_RPC_ERROR_MESSAGE}. */
   message: string;
+  /** Opaque id that matches the host-local `onError` record. */
+  error_id: string;
 }
+
+/** Generic message returned for every dispatch failure. */
+export const CLEO_RPC_ERROR_MESSAGE = 'internal error; see host log for error_id' as const;
 
 /** Every outcome of {@link CleoRpcHandler.handle}. */
 export type CleoRpcResponse = CleoRpcOk | CleoRpcAsk | CleoRpcRefused | CleoRpcError;
 
-/** Verifies an owner-signed mutation grant for one request. */
+/**
+ * Verifies an owner-signed mutation grant. Return the verified claims, or
+ * `null` when the signature is invalid.
+ */
 export type MutationGrantVerifier = (
   grant: CleoRpcMutationGrant,
   request: CleoRpcRequest,
-) => boolean | Promise<boolean>;
+) => CleoRpcGrantClaims | null | Promise<CleoRpcGrantClaims | null>;
+
+/**
+ * Verifies a signed confirm ticket. Return the verified claims, or `null`
+ * when the signature is invalid.
+ */
+export type ConfirmTicketVerifier = (
+  ticket: string,
+  request: CleoRpcRequest,
+) => CleoRpcConfirmClaims | null | Promise<CleoRpcConfirmClaims | null>;
+
+/** Host-local record of a failed dispatch; never sent over the relay. */
+export interface CleoRpcErrorRecord {
+  /** The opaque id returned to the caller. */
+  errorId: string;
+  /** The request's rpc id. */
+  rpcId: string;
+  /** The generated tool name. */
+  tool: string;
+  /** The raw thrown value. */
+  error: unknown;
+}
 
 /** Options for {@link createCleoRpcHandler}. */
 export interface CleoRpcHandlerOptions {
+  /** Org this host serves. Required; every caller must match. */
+  expectedOrgId: string;
+  /** Project this host serves. Required; every caller must match. */
+  expectedProjectId: string;
+  /**
+   * Key ids the host daemon may authenticate as the sender (the Nexus virtual
+   * host key). Required and non-empty; any other sender is refused.
+   */
+  allowedSenderKeyIds: readonly string[];
   /** Clock (ms since epoch); injected in tests. */
   now?: () => number;
   /** Idempotency window; defaults to {@link CLEO_RPC_IDEMPOTENCY_TTL_MS}. */
   idempotencyTtlMs?: number;
+  /** Cap on idempotency and jti entries; defaults to {@link CLEO_RPC_MAX_CACHE_ENTRIES}. */
+  maxCacheEntries?: number;
   /**
    * Verifies owner-signed mutation grants. When absent, grants are never
    * accepted (fail closed) and only owner-certified callers may mutate.
    */
   verifyMutationGrant?: MutationGrantVerifier;
-  /** When set, refuse any request whose `caller.project_id` differs. */
-  expectedProjectId?: string;
+  /**
+   * Verifies signed confirm tickets. When absent, approval-gated ops are always
+   * refused (fail closed).
+   */
+  verifyConfirmTicket?: ConfirmTicketVerifier;
+  /** Receives the raw error for every failed dispatch (host-local logging). */
+  onError?: (record: CleoRpcErrorRecord) => void;
   /** Exposed-op source; defaults to the stdio MCP filter. Tests only. */
   exposed?: () => OperationDef[];
 }
 
 /** A host-side `cleo-rpc` handler. */
 export interface CleoRpcHandler {
-  /** Handle one decrypted envelope body. Never throws for caller input. */
-  handle(envelope: unknown): Promise<CleoRpcResponse>;
+  /**
+   * Handle one decrypted envelope body from an authenticated sender. Never
+   * throws for caller input.
+   */
+  handle(envelope: unknown, auth: CleoRpcAuth): Promise<CleoRpcResponse>;
   /** Live (unexpired) idempotency entries; for diagnostics and tests. */
   idempotencyEntries(): number;
+  /** Live consumed-jti entries (grants + confirm tickets); for diagnostics and tests. */
+  consumedJtiEntries(): number;
 }
 
 /** Result of {@link parseCleoRpcRequest}. */
@@ -236,13 +374,16 @@ export function parseCleoRpcRequest(input: unknown): ParseResult {
     if (!isRecord(g) || !isNonEmpty(g.grant_id) || !isNonEmpty(g.signature)) {
       return { ok: false, message: 'caller.mutation_grant needs grant_id and signature' };
     }
-    if (g.expires_at !== undefined && typeof g.expires_at !== 'string') {
-      return { ok: false, message: 'caller.mutation_grant.expires_at must be a string' };
+    if (!isNonEmpty(g.expires_at)) {
+      return { ok: false, message: 'caller.mutation_grant.expires_at is required' };
     }
     grant = g as CleoRpcMutationGrant;
   }
-  if (c.confirm_ticket_verified !== undefined && typeof c.confirm_ticket_verified !== 'boolean') {
-    return { ok: false, message: 'caller.confirm_ticket_verified must be a boolean' };
+  if (
+    c.confirm_ticket !== undefined &&
+    (!isNonEmpty(c.confirm_ticket) || c.confirm_ticket.length > MAX_TICKET_LEN)
+  ) {
+    return { ok: false, message: 'caller.confirm_ticket must be a non-empty string' };
   }
   return {
     ok: true,
@@ -260,16 +401,14 @@ export function parseCleoRpcRequest(input: unknown): ParseResult {
         scopes: [...(c.scopes as string[])],
         owner_certified: c.owner_certified,
         ...(grant ? { mutation_grant: grant } : {}),
-        ...(c.confirm_ticket_verified !== undefined
-          ? { confirm_ticket_verified: c.confirm_ticket_verified }
-          : {}),
+        ...(c.confirm_ticket !== undefined ? { confirm_ticket: c.confirm_ticket as string } : {}),
       },
     },
   };
 }
 
 /** Stable JSON (sorted keys) so the same args always fingerprint the same. */
-function stableJson(value: unknown): string {
+export function stableJson(value: unknown): string {
   if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
   if (isRecord(value)) {
     return (
@@ -284,31 +423,76 @@ function stableJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
+/**
+ * SHA-256 hex over the stable JSON of a params object. Nexus signs this value
+ * into confirm tickets and grants (`args_sha256`); the host recomputes it.
+ *
+ * @param params - The request params.
+ * @returns Lowercase hex digest.
+ */
+export function cleoRpcArgsSha256(params: Record<string, unknown>): string {
+  return createHash('sha256').update(stableJson(params)).digest('hex');
+}
+
 interface IdempotencyEntry {
   fingerprint: string;
   expiresAt: number;
   result: Promise<DispatchResponse>;
 }
 
+/** Insert into a Map and evict the oldest entries beyond `max`. */
+function setCapped<V>(map: Map<string, V>, key: string, value: V, max: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next();
+    if (oldest.done) break;
+    map.delete(oldest.value);
+  }
+}
+
+function requireNonBlank(name: string, v: unknown): string {
+  if (typeof v !== 'string' || v.trim().length === 0) {
+    throw new TypeError('createCleoRpcHandler: ' + name + ' is required (non-empty string)');
+  }
+  return v;
+}
+
 /**
  * Build a host-side `cleo-rpc` handler over a gateway handler.
  *
  * @param gateway - The transport-neutral gateway handler (same one stdio MCP uses).
- * @param opts - Clock, TTL, grant verifier and project pin.
+ * @param opts - Org/project pins, sender allowlist, verifiers, clock and caps.
  * @returns A {@link CleoRpcHandler}.
+ * @throws TypeError when `expectedOrgId`, `expectedProjectId` or
+ *   `allowedSenderKeyIds` is missing or blank.
  */
 export function createCleoRpcHandler(
   gateway: GatewayHandler,
-  opts: CleoRpcHandlerOptions = {},
+  opts: CleoRpcHandlerOptions,
 ): CleoRpcHandler {
+  const expectedOrgId = requireNonBlank('expectedOrgId', opts?.expectedOrgId);
+  const expectedProjectId = requireNonBlank('expectedProjectId', opts?.expectedProjectId);
+  const senderKeys = new Set<string>();
+  if (!Array.isArray(opts?.allowedSenderKeyIds) || opts.allowedSenderKeyIds.length === 0) {
+    throw new TypeError('createCleoRpcHandler: allowedSenderKeyIds is required (non-empty array)');
+  }
+  for (const k of opts.allowedSenderKeyIds)
+    senderKeys.add(requireNonBlank('allowedSenderKeyIds[]', k));
+
   const now = opts.now ?? Date.now;
   const ttl = opts.idempotencyTtlMs ?? CLEO_RPC_IDEMPOTENCY_TTL_MS;
+  const maxEntries = Math.max(1, opts.maxCacheEntries ?? CLEO_RPC_MAX_CACHE_ENTRIES);
   const exposedSource = opts.exposed ?? exposedOperations;
+  const remote = new Set(CLEO_RPC_REMOTE_OPERATIONS);
   const cache = new Map<string, IdempotencyEntry>();
+  /** Consumed jtis (grants and confirm tickets) → expiry in ms. */
+  const consumed = new Map<string, number>();
 
   const purge = (): void => {
     const t = now();
     for (const [k, e] of cache) if (e.expiresAt <= t) cache.delete(k);
+    for (const [k, exp] of consumed) if (exp <= t) consumed.delete(k);
   };
 
   const refuse = (
@@ -323,19 +507,74 @@ export function createCleoRpcHandler(
     message,
   });
 
-  const grantAccepted = async (req: CleoRpcRequest): Promise<boolean> => {
-    if (req.caller.owner_certified) return true;
+  /** True when `exp` (epoch seconds) is a finite number still in the future. */
+  const unexpired = (exp: unknown): exp is number =>
+    typeof exp === 'number' && Number.isFinite(exp) && exp * 1000 > now();
+
+  /**
+   * Check a mutation grant WITHOUT consuming it. Returns the jti to consume for
+   * a single-use grant, `null` for a valid reusable one, or `false` when the
+   * grant is unusable (the caller then gets a non-waking ask).
+   */
+  const checkGrant = async (
+    req: CleoRpcRequest,
+    def: OperationDef,
+  ): Promise<false | null | { jti: string; exp: number }> => {
     const grant = req.caller.mutation_grant;
     if (!grant || !opts.verifyMutationGrant) return false;
-    if (grant.expires_at !== undefined) {
-      const exp = Date.parse(grant.expires_at);
-      if (Number.isNaN(exp) || exp <= now()) return false;
-    }
+    const stated = Date.parse(grant.expires_at);
+    if (Number.isNaN(stated) || stated <= now()) return false;
+    let claims: CleoRpcGrantClaims | null;
     try {
-      return (await opts.verifyMutationGrant(grant, req)) === true;
+      claims = await opts.verifyMutationGrant(grant, req);
     } catch {
       return false;
     }
+    if (!claims || !unexpired(claims.exp)) return false;
+    const c = req.caller;
+    if (claims.org_id !== c.org_id || claims.org_id !== expectedOrgId) return false;
+    if (claims.project_id !== c.project_id || claims.project_id !== expectedProjectId) return false;
+    if (claims.agent_label !== c.agent_label) return false;
+    if (claims.op !== undefined && claims.op !== def.domain + '.' + def.operation) return false;
+    if (claims.args_sha256 !== undefined && claims.args_sha256 !== cleoRpcArgsSha256(req.params)) {
+      return false;
+    }
+    if (claims.single_use === true) {
+      if (!isNonEmpty(claims.jti)) return false;
+      if (consumed.has('grant:' + claims.jti)) return false;
+      return { jti: 'grant:' + claims.jti, exp: claims.exp };
+    }
+    return null;
+  };
+
+  /** Check a confirm ticket WITHOUT consuming it. */
+  const checkConfirm = async (
+    req: CleoRpcRequest,
+    def: OperationDef,
+  ): Promise<
+    | { ok: true; jti: string; exp: number }
+    | { ok: false; reason: 'confirm-ticket-required' | 'confirm-ticket-invalid' }
+  > => {
+    const ticket = req.caller.confirm_ticket;
+    if (!ticket || !opts.verifyConfirmTicket) {
+      return { ok: false, reason: 'confirm-ticket-required' };
+    }
+    let claims: CleoRpcConfirmClaims | null;
+    try {
+      claims = await opts.verifyConfirmTicket(ticket, req);
+    } catch {
+      return { ok: false, reason: 'confirm-ticket-invalid' };
+    }
+    const c = req.caller;
+    const bad = { ok: false, reason: 'confirm-ticket-invalid' } as const;
+    if (!claims || !isNonEmpty(claims.jti) || !unexpired(claims.exp)) return bad;
+    if (claims.op !== def.domain + '.' + def.operation) return bad;
+    if (claims.args_sha256 !== cleoRpcArgsSha256(req.params)) return bad;
+    if (claims.caller !== c.agent_label) return bad;
+    if (claims.org_id !== c.org_id || claims.org_id !== expectedOrgId) return bad;
+    if (claims.project_id !== c.project_id || claims.project_id !== expectedProjectId) return bad;
+    if (consumed.has('confirm:' + claims.jti)) return bad;
+    return { ok: true, jti: 'confirm:' + claims.jti, exp: claims.exp };
   };
 
   const dispatch = (req: CleoRpcRequest, def: OperationDef): Promise<DispatchResponse> => {
@@ -356,8 +595,21 @@ export function createCleoRpcHandler(
       return cache.size;
     },
 
-    async handle(envelope: unknown): Promise<CleoRpcResponse> {
+    consumedJtiEntries(): number {
       purge();
+      return consumed.size;
+    },
+
+    async handle(envelope: unknown, auth: CleoRpcAuth): Promise<CleoRpcResponse> {
+      purge();
+      // Nothing from an unauthenticated sender is read, echoed or acted on.
+      if (
+        !isRecord(auth) ||
+        typeof auth.senderKeyId !== 'string' ||
+        !senderKeys.has(auth.senderKeyId)
+      ) {
+        return refuse('unauthenticated-sender', null, 'sender is not an authorized Nexus host key');
+      }
       const parsed = parseCleoRpcRequest(envelope);
       if (!parsed.ok) {
         const id = isRecord(envelope) && isId(envelope.rpc_id) ? envelope.rpc_id : null;
@@ -365,26 +617,29 @@ export function createCleoRpcHandler(
       }
       const req = parsed.request;
 
-      // Default-deny: the exact stdio MCP filter.
+      // Default-deny: the exact stdio MCP filter, narrowed to the remote allowlist.
       const def = exposedSource().find(
         (op) =>
-          op.mcpExposed === true && op.domain === req.domain && op.operation === req.operation,
+          op.mcpExposed === true &&
+          op.domain === req.domain &&
+          op.operation === req.operation &&
+          remote.has(op.domain + '.' + op.operation),
       );
       if (!def) {
         return refuse(
           'not-exposed',
           req.rpc_id,
-          req.domain + '.' + req.operation + ' is not MCP-exposed',
+          req.domain + '.' + req.operation + ' is not remotely exposed',
         );
       }
       const tool = operationToToolName(def);
       if (def.gateway !== req.gateway) {
         return refuse('gateway-mismatch', req.rpc_id, tool + ' is a ' + def.gateway + ' op');
       }
-      if (
-        opts.expectedProjectId !== undefined &&
-        req.caller.project_id !== opts.expectedProjectId
-      ) {
+      if (req.caller.org_id !== expectedOrgId) {
+        return refuse('org-mismatch', req.rpc_id, 'caller.org_id does not match this host');
+      }
+      if (req.caller.project_id !== expectedProjectId) {
         return refuse('project-mismatch', req.rpc_id, 'caller.project_id does not match this host');
       }
 
@@ -393,23 +648,15 @@ export function createCleoRpcHandler(
         return refuse('scope-missing', req.rpc_id, tool + ' needs scope ' + needScope);
       }
 
-      if (def.gateway === 'mutate') {
-        if (!(await grantAccepted(req))) {
-          // Non-waking ask. Nothing is stored: a later grant needs a fresh call.
-          return {
-            version: CLEO_RPC_VERSION,
-            status: 'ask',
-            reason: 'mutation-grant-required',
-            rpc_id: req.rpc_id,
-            tool,
-            wake: false,
-          };
-        }
-        if (def.mcpApprovalRequired === true && req.caller.confirm_ticket_verified !== true) {
+      // Unknown keys are refused when the registry declares params for the op.
+      if (def.params !== undefined && def.params.length > 0) {
+        const declared = new Set(def.params.map((p) => p.name));
+        const unknown = Object.keys(req.params).filter((k) => !declared.has(k));
+        if (unknown.length > 0) {
           return refuse(
-            'confirm-ticket-required',
+            'invalid-params',
             req.rpc_id,
-            tool + ' needs a verified confirm ticket',
+            tool + ' does not accept param(s): ' + unknown.sort().join(', '),
           );
         }
       }
@@ -422,44 +669,126 @@ export function createCleoRpcHandler(
         replayed,
         response,
       });
-      const fail = (err: unknown): CleoRpcError => ({
-        version: CLEO_RPC_VERSION,
-        status: 'error',
-        reason: 'dispatch-failed',
-        rpc_id: req.rpc_id,
-        tool,
-        message: err instanceof Error ? err.message : String(err),
-      });
-
-      if (def.gateway === 'mutate' && req.idempotency_key !== undefined) {
-        const c = req.caller;
-        const key = [c.org_id, c.project_id, c.agent_label, req.idempotency_key].join('\u0000');
-        const fingerprint = createHash('sha256')
-          .update(tool + '\u0000' + stableJson(req.params))
-          .digest('hex');
-        const hit = cache.get(key);
-        if (hit) {
-          if (hit.fingerprint !== fingerprint) {
-            return refuse(
-              'idempotency-key-conflict',
-              req.rpc_id,
-              'idempotency_key was already used for a different tool or params',
-            );
-          }
-          try {
-            return ok(await hit.result, true);
-          } catch (err) {
-            return fail(err);
-          }
+      const fail = (err: unknown): CleoRpcError => {
+        const errorId = randomUUID();
+        try {
+          opts.onError?.({ errorId, rpcId: req.rpc_id, tool, error: err });
+        } catch {
+          // Logging must never change the outcome.
         }
+        return {
+          version: CLEO_RPC_VERSION,
+          status: 'error',
+          reason: 'dispatch-failed',
+          rpc_id: req.rpc_id,
+          tool,
+          message: CLEO_RPC_ERROR_MESSAGE,
+          error_id: errorId,
+        };
+      };
+
+      if (def.gateway === 'query') {
+        try {
+          return ok(await dispatch(req, def), false);
+        } catch (err) {
+          return fail(err);
+        }
+      }
+
+      // --- mutate ---------------------------------------------------------
+      const c = req.caller;
+      const idemKey =
+        req.idempotency_key !== undefined
+          ? [c.org_id, c.project_id, c.agent_label, req.idempotency_key].join('\u0000')
+          : undefined;
+      const fingerprint = createHash('sha256')
+        .update(tool + '\u0000' + stableJson(req.params))
+        .digest('hex');
+
+      // A retry of an already-authorized call (same caller, key and args) replays
+      // the cached response without re-spending a single-use grant or ticket.
+      const replay = async (hit: IdempotencyEntry): Promise<CleoRpcResponse> => {
+        if (hit.fingerprint !== fingerprint) {
+          return refuse(
+            'idempotency-key-conflict',
+            req.rpc_id,
+            'idempotency_key was already used for a different tool or params',
+          );
+        }
+        try {
+          return ok(await hit.result, true);
+        } catch (err) {
+          return fail(err);
+        }
+      };
+      if (idemKey !== undefined) {
+        const hit = cache.get(idemKey);
+        if (hit) return replay(hit);
+      }
+
+      let grantUse: null | { jti: string; exp: number } = null;
+      if (!c.owner_certified) {
+        const g = await checkGrant(req, def);
+        if (g === false) {
+          // Non-waking ask. Nothing is stored: a later grant needs a fresh call.
+          return {
+            version: CLEO_RPC_VERSION,
+            status: 'ask',
+            reason: 'mutation-grant-required',
+            rpc_id: req.rpc_id,
+            tool,
+            wake: false,
+          };
+        }
+        grantUse = g;
+      }
+
+      let confirmUse: { jti: string; exp: number } | null = null;
+      if (def.mcpApprovalRequired === true) {
+        const t = await checkConfirm(req, def);
+        if (!t.ok) {
+          const message =
+            t.reason === 'confirm-ticket-required'
+              ? tool + ' needs a signed confirm ticket'
+              : tool + ' confirm ticket is invalid, expired, mismatched or already used';
+          return refuse(t.reason, req.rpc_id, message);
+        }
+        confirmUse = t;
+      }
+
+      // The checks above awaited: a concurrent twin may have run meanwhile.
+      if (idemKey !== undefined) {
+        const hit = cache.get(idemKey);
+        if (hit) return replay(hit);
+      }
+      // Consume synchronously with the check below so two racing requests with
+      // the same single-use grant or ticket cannot both pass.
+      for (const use of [grantUse, confirmUse]) {
+        if (use && consumed.has(use.jti)) {
+          return use === grantUse
+            ? {
+                version: CLEO_RPC_VERSION,
+                status: 'ask',
+                reason: 'mutation-grant-required',
+                rpc_id: req.rpc_id,
+                tool,
+                wake: false,
+              }
+            : refuse('confirm-ticket-invalid', req.rpc_id, tool + ' confirm ticket already used');
+        }
+      }
+      if (grantUse) setCapped(consumed, grantUse.jti, grantUse.exp * 1000, maxEntries);
+      if (confirmUse) setCapped(consumed, confirmUse.jti, confirmUse.exp * 1000, maxEntries);
+
+      if (idemKey !== undefined) {
         const result = dispatch(req, def);
         const entry: IdempotencyEntry = { fingerprint, expiresAt: now() + ttl, result };
-        cache.set(key, entry);
+        setCapped(cache, idemKey, entry, maxEntries);
         try {
           return ok(await result, false);
         } catch (err) {
           // A thrown dispatch has no outcome to replay; let a retry run it.
-          if (cache.get(key) === entry) cache.delete(key);
+          if (cache.get(idemKey) === entry) cache.delete(idemKey);
           return fail(err);
         }
       }
