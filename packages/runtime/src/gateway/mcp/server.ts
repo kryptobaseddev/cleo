@@ -138,6 +138,20 @@ export async function callTool(
     };
   }
 
+  // Approval-gated ops (e.g. tasks.delete) need a signed, arg-bound confirm
+  // ticket that stdio cannot carry: refuse before the gateway ever sees them.
+  if (def.mcpApprovalRequired === true) {
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Tool requires approval and is not available over stdio MCP: ${toolName}`,
+        },
+      ],
+      isError: true,
+    };
+  }
+
   const request: DispatchRequest = {
     gateway: def.gateway,
     domain: key.domain,

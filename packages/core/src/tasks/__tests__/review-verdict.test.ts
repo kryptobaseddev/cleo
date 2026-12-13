@@ -20,6 +20,7 @@ import {
 } from '../../store/__tests__/test-db-helper.js';
 import { addTask } from '../add.js';
 import { checkPrTaskLinkage, reviewedDirectiveLinkage } from '../evidence.js';
+import { approvePr } from '../review-approve.js';
 import {
   acTextSha256,
   buildReviewPacket,
@@ -648,6 +649,114 @@ describe('the pre-merge check (T14122)', () => {
   });
 });
 
+describe('the pre-merge check scopes to the criteria a PR claims (T14830)', () => {
+  const withBody = (body: string | null): ReviewDeps => ({
+    ...stubGh([HEAD]),
+    prBody: async () => body,
+  });
+
+  async function reviewAc(ac: 'AC1' | 'AC2'): Promise<void> {
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    await recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac,
+        verdict: 'met',
+        reason: 'the diff delivers it',
+        packetSha256: packet.packetSha256,
+      },
+      { deps: stubGh([HEAD]) },
+    );
+  }
+
+  beforeEach(async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: null,
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+  });
+
+  it('a PR that closes AC1 only is ready with AC1 met, and AC2 is listed as notClaimed (the #3095 shape)', async () => {
+    await reviewAc('AC1');
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T001 AC1\n\nnotes'),
+    });
+    expect(check).toMatchObject({ met: ['AC1'], gaps: [], notClaimed: ['AC2'] });
+  });
+
+  it('a claimed criterion without a verdict is still a gap', async () => {
+    await reviewAc('AC1');
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T001 AC1,AC2'),
+    });
+    expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+    expect(check?.notClaimed).toEqual([]);
+  });
+
+  it('no AC list on the line, no readable body or an unparseable line requires every criterion', async () => {
+    await reviewAc('AC1');
+    for (const body of ['Refs: T001', 'nothing here', 'Closes: T001 AC1,*', null]) {
+      const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+        claimedFromBody: true,
+        deps: withBody(body),
+      });
+      expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+      expect(check?.notClaimed).toEqual([]);
+    }
+  });
+
+  it('a named criterion the task does not have (AC9, AC0) falls back to requiring every criterion (T14830 review)', async () => {
+    await reviewAc('AC1');
+    for (const body of ['Closes: T001 AC9', 'Closes: T001 AC0', 'Closes: T001 AC1,AC9']) {
+      const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+        claimedFromBody: true,
+        deps: withBody(body),
+      });
+      expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+      expect(check?.notClaimed).toEqual([]);
+    }
+    const [explicit] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      acs: ['AC9'],
+      deps: withBody(null),
+    });
+    expect(explicit?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+  });
+
+  it('a task with no criteria has an empty required set and is never ready (T14830 review)', async () => {
+    await seedTasks(env.accessor, [
+      {
+        id: 'T002',
+        title: 'no criteria',
+        type: 'task',
+        status: 'pending',
+        priority: 'medium',
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T002'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T002'),
+    });
+    expect(check?.met).toEqual([]);
+    expect(check?.gaps.map((g) => g.ac)).toEqual(['*']);
+  });
+
+  it('without claimedFromBody (and with an explicit --ac) the body is not read', async () => {
+    await reviewAc('AC1');
+    const deps = withBody('Closes: T001 AC1');
+    const [all] = await checkPrReviews(env.tempDir, 7, ['T001'], { deps });
+    expect(all?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+    const [explicit] = await checkPrReviews(env.tempDir, 7, ['T001'], { acs: ['AC1'], deps });
+    expect(explicit).toMatchObject({ gaps: [], notClaimed: ['AC2'] });
+  });
+});
+
 /**
  * AC5 proof (T14122): a reviewer agent with no other context was given only
  * this fixture's packet (the two criteria and the `src/list.ts` diff; the
@@ -901,5 +1010,194 @@ describe('the merge sweep linkage: a Closes: line plus non-author verdicts (T142
     expect(await link()).toBe(true);
     await rewrite('a negative or zero limit is rejected with E_VALIDATION');
     expect(await link()).toBe(false);
+  });
+});
+
+describe("a reviewer's later met supersedes their own earlier unmet (T14825)", () => {
+  const v = (
+    id: string,
+    verdict: 'met' | 'unmet',
+    n: number,
+    reviewer: { sessionId: string; agentId: string | null },
+  ): ReviewVerdict => ({
+    id,
+    taskId: 'T001',
+    ac: 'AC2',
+    acId: '',
+    prNumber: 7,
+    headSha: HEAD,
+    verdict,
+    reason: `${verdict} by ${id}`,
+    reviewer,
+    authors: { sessionIds: ['ses_author'], agentIds: [] },
+    packetSha256: '',
+    createdAt: `2026-10-28T1${n}:00:00Z`,
+  });
+  const alice = { sessionId: 'ses_alice', agentId: 'alice' };
+
+  it('the same session needs no --answers', () => {
+    const j = judgeReviewVerdicts(
+      [v('u1', 'unmet', 1, alice), v('m1', 'met', 2, alice)],
+      ['AC2'],
+      HEAD,
+    );
+    expect(j).toMatchObject({ met: ['AC2'], gaps: [] });
+  });
+
+  it('the same agent in a new session needs no --answers', () => {
+    const later = { sessionId: 'ses_alice_again', agentId: 'alice' };
+    const j = judgeReviewVerdicts(
+      [v('u1', 'unmet', 1, alice), v('m1', 'met', 2, later)],
+      ['AC2'],
+      HEAD,
+    );
+    expect(j).toMatchObject({ met: ['AC2'], gaps: [] });
+  });
+
+  it("another reviewer's met still does not clear it, and a later unmet from the same reviewer still counts", () => {
+    const bob = { sessionId: 'ses_bob', agentId: 'bob' };
+    const other = judgeReviewVerdicts(
+      [v('u1', 'unmet', 1, alice), v('m1', 'met', 2, bob)],
+      ['AC2'],
+      HEAD,
+    );
+    expect(other.met).toEqual([]);
+    expect(other.gaps[0]).toMatchObject({ kind: 'unmet' });
+    const reversed = judgeReviewVerdicts(
+      [v('m1', 'met', 1, alice), v('u1', 'unmet', 2, alice)],
+      ['AC2'],
+      HEAD,
+    );
+    expect(reversed.met).toEqual([]);
+  });
+
+  it('two reviewers with no agent id are told apart by session', () => {
+    const a = { sessionId: 'ses_a', agentId: null };
+    const b = { sessionId: 'ses_b', agentId: null };
+    expect(
+      judgeReviewVerdicts([v('u1', 'unmet', 1, a), v('m1', 'met', 2, b)], ['AC2'], HEAD).met,
+    ).toEqual([]);
+  });
+});
+
+describe('cleo review approve (T14825)', () => {
+  const body = (line: string): string => `Delivers the limit option.\n\n${line}\n`;
+  const gh = (prBody: string | null): ReviewDeps => ({
+    ...stubGh([HEAD]),
+    prHead: async () => HEAD,
+    prBody: async () => prBody,
+  });
+  const asReviewer = async (): Promise<void> => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+  };
+
+  it('records a met verdict for every criterion the Closes: line names, on the current head', async () => {
+    await asReviewer();
+    const result = await approvePr(
+      env.tempDir,
+      { prNumber: 7, reason: 'the diff adds the limit and the negative check' },
+      { deps: gh(body('Closes: T001 AC1,AC2')) },
+    );
+    expect(result.headSha).toBe(HEAD);
+    expect(result.recorded).toMatchObject([{ taskId: 'T001', acs: ['AC1', 'AC2'] }]);
+    expect(result.checks[0]).toMatchObject({ met: ['AC1', 'AC2'], gaps: [] });
+    const stored = await reviewVerdictsFor(env.tempDir, 'T001', 7);
+    expect(stored.map((x) => [x.ac, x.verdict, x.headSha])).toEqual([
+      ['AC1', 'met', HEAD],
+      ['AC2', 'met', HEAD],
+    ]);
+    expect(stored[0]?.reviewer.sessionId).toBe(BOUND_TEST_SESSION_ID);
+  });
+
+  it('a Refs: line approves only the criteria it names', async () => {
+    await asReviewer();
+    const result = await approvePr(
+      env.tempDir,
+      { prNumber: 7, reason: 'the limit option is implemented' },
+      { deps: gh(body('Refs: T001 AC1')) },
+    );
+    expect(result.recorded[0]?.acs).toEqual(['AC1']);
+    // T14830 (#3098): the check after approve judges what the PR claims, as `review check` does;
+    // AC2 is listed as not claimed, not reported as a gap.
+    expect(result.checks[0]?.gaps).toEqual([]);
+    expect(result.checks[0]?.notClaimed).toEqual(['AC2']);
+  });
+
+  it('--task approves every criterion of the named tasks without reading the body', async () => {
+    await asReviewer();
+    const result = await approvePr(
+      env.tempDir,
+      { prNumber: 7, reason: 'checked both criteria in the diff', taskIds: ['T001'] },
+      { deps: gh(null) },
+    );
+    expect(result.recorded[0]?.acs).toEqual(['AC1', 'AC2']);
+  });
+
+  it("refuses the task's own author and records nothing", async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: BOUND_TEST_SESSION_ID,
+      agentId: null,
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    await expect(
+      approvePr(
+        env.tempDir,
+        { prNumber: 7, reason: 'looks right to me, the author' },
+        { deps: gh(body('Closes: T001 AC1,AC2')) },
+      ),
+    ).rejects.toThrow(/is an author of T001.*nothing was recorded/s);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
+  });
+
+  it('refuses an empty reason, a PR that names no task, and a criterion the task lacks, with nothing recorded', async () => {
+    await asReviewer();
+    await expect(
+      approvePr(env.tempDir, { prNumber: 7, reason: '  ' }, { deps: gh(body('Closes: T001 AC1')) }),
+    ).rejects.toThrow(/needs --reason/);
+    await expect(
+      approvePr(
+        env.tempDir,
+        { prNumber: 7, reason: 'reviewed the whole diff' },
+        { deps: gh('just a refactor') },
+      ),
+    ).rejects.toThrow(/names no task/);
+    await expect(
+      approvePr(
+        env.tempDir,
+        { prNumber: 7, reason: 'reviewed the whole diff' },
+        { deps: gh(body('Closes: T001 AC1,AC9')) },
+      ),
+    ).rejects.toThrow(/T001 has no AC9/);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
+  });
+
+  it('a reviewer who found AC2 unmet and then approves needs no --answers', async () => {
+    await asReviewer();
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    await recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac: 'AC2',
+        verdict: 'unmet',
+        reason: 'no negative-limit check',
+        packetSha256: packet.packetSha256,
+      },
+      { deps: stubGh([HEAD]) },
+    );
+    const result = await approvePr(
+      env.tempDir,
+      { prNumber: 7, reason: 'the author fixed AC2; rechecked the diff' },
+      { deps: gh(body('Closes: T001 AC1,AC2')) },
+    );
+    expect(result.checks[0]).toMatchObject({ met: ['AC1', 'AC2'], gaps: [] });
   });
 });

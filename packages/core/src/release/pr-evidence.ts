@@ -90,6 +90,13 @@ import {
  *
  * @task T9764
  */
+/**
+ * What one required-check evaluation concluded when it refused (T14831):
+ * 'missing' when a required check was never found, 'pending' while one has
+ * not concluded, 'failed' when one concluded without success.
+ */
+export type RequiredChecksStatus = 'missing' | 'pending' | 'failed';
+
 export type PrAtomResolution =
   | {
       ok: true;
@@ -128,6 +135,12 @@ export type PrAtomResolution =
         | 'E_EVIDENCE_TESTS_FAILED'
         | 'E_EVIDENCE_TOOL_FAILED'
         | 'E_EVIDENCE_GIT_ROOT';
+      /**
+       * T14831: the structured status of each required-check evaluation that
+       * refused, in order: the PR head's, then the merge commit's when it was
+       * consulted. Absent when the refusal is not about required checks.
+       */
+      checksStatus?: RequiredChecksStatus[];
     };
 
 // ---------------------------------------------------------------------------
@@ -1228,7 +1241,9 @@ export function evaluateRollup(
     /** PR number, embedded in the missing-workflows rejection header. */
     readonly prNumber?: number;
   } = {},
-): { ok: true; successCount: number; totalChecks: number } | { ok: false; reason: string } {
+):
+  | { ok: true; successCount: number; totalChecks: number }
+  | { ok: false; reason: string; checksStatus: RequiredChecksStatus } {
   const totalChecks = rollup.length;
   let successCount = 0;
 
@@ -1325,6 +1340,7 @@ export function evaluateRollup(
     const prRef = opts.prNumber !== undefined ? `PR #${opts.prNumber}` : 'this PR';
     return {
       ok: false,
+      checksStatus: 'missing',
       reason:
         `Cannot accept pr atom for ${prRef} — required gates were not found on this PR.\n\n` +
         `  required workflows (source: ${opts.requiredSource ?? 'unknown'})\n` +
@@ -1342,6 +1358,7 @@ export function evaluateRollup(
   if (pending.length > 0) {
     return {
       ok: false,
+      checksStatus: 'pending',
       reason:
         `Required PR checks are still pending: ${pending.slice(0, 5).join(', ')}` +
         `${pending.length > 5 ? '…' : ''}. Re-run verify after CI completes.`,
@@ -1351,6 +1368,7 @@ export function evaluateRollup(
   if (failures.length > 0) {
     return {
       ok: false,
+      checksStatus: 'failed',
       reason:
         `Required PR checks failed: ${failures.slice(0, 5).join(', ')}` +
         `${failures.length > 5 ? '…' : ''}. Cannot accept pr atom — CI was not green.`,
@@ -1656,6 +1674,9 @@ export async function resolvePrEvidenceAtom(
   const pins = readRequiredCheckPins(opts.projectContext);
   const prRequired = required.workflows.filter((name) => pins[name]?.event !== 'push');
   let rollupResult = evaluateRollup(payload.statusCheckRollup, prRequired, rollupOptions);
+  // T14831: keep each evaluation's structured status, so a caller can tell
+  // "never found" from failed or pending without reading the joined text.
+  let checksStatus: RequiredChecksStatus[] = rollupResult.ok ? [] : [rollupResult.checksStatus];
   // T13611: the PR head's last run can stay red from a stale merge ref while
   // the merged change itself passed. Every required check green on the merge
   // commit's own (default-branch push) run proves the merged code; red or
@@ -1665,11 +1686,14 @@ export async function resolvePrEvidenceAtom(
     const merged = await fetchMerge(mergeCommitSha, executionRoot);
     const onMerge = merged.ok
       ? evaluateRollup(merged.checks, prRequired, rollupOptions)
-      : { ok: false as const, reason: merged.reason };
+      : // Unreadable merge-commit checks prove nothing either way: not "missing".
+        { ok: false as const, reason: merged.reason, checksStatus: 'failed' as const };
+    if (!onMerge.ok) checksStatus = [...checksStatus, onMerge.checksStatus];
     rollupResult = onMerge.ok
       ? onMerge
       : {
           ok: false,
+          checksStatus: onMerge.checksStatus,
           reason: `${rollupResult.reason} The merge commit ${mergeCommitSha.slice(0, 12)} does not prove it either: ${onMerge.reason}`,
         };
   }
@@ -1678,6 +1702,7 @@ export async function resolvePrEvidenceAtom(
       ok: false,
       reason: rollupResult.reason,
       codeName: 'E_EVIDENCE_TESTS_FAILED',
+      checksStatus,
     };
   }
 

@@ -203,6 +203,10 @@ interface OrchestrateSpawnParams {
   baseRef?: string;
   /** T14045 — base the task branch on a merge of its dependencies' branches. */
   includeDeps?: boolean;
+  /** T14775 AC3 — the worker is not told to publish; needs {@link localOnlyReason}. */
+  localOnly?: boolean;
+  /** T14775 AC3 — why the worker stays local. */
+  localOnlyReason?: string;
   /** T9807 — sparse-checkout scope prefix (e.g. `packages/cleo`). */
   spawnScope?: string;
   /**
@@ -448,6 +452,8 @@ async function orchestrateSpawnOp(params: OrchestrateSpawnParams) {
     params.leadMbx,
     params.baseRef,
     params.includeDeps,
+    params.localOnly,
+    params.localOnlyReason,
   );
 }
 
@@ -905,6 +911,10 @@ export class OrchestrateHandler implements DomainHandler {
             ...(leadMbx ? { leadMbx } : {}),
             ...(typeof params.baseRef === 'string' ? { baseRef: params.baseRef } : {}),
             ...(params.includeDeps === true ? { includeDeps: true } : {}),
+            ...(params.localOnly === true ? { localOnly: true } : {}),
+            ...(typeof params.localOnlyReason === 'string'
+              ? { localOnlyReason: params.localOnlyReason }
+              : {}),
           };
           return wrapResult(await coreOps.spawn(p), 'mutate', 'orchestrate', operation, startTime);
         }

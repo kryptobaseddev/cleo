@@ -44,6 +44,7 @@ import {
   resolveWorktreeRootForHash,
 } from '@cleocode/paths';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
+import { type LocalOnlySpawn, publishInstructionLines } from './publish-instruction.js';
 
 // ---------------------------------------------------------------------------
 // Re-exports from @cleocode/worktree
@@ -195,6 +196,7 @@ export function buildWorktreeSpawnResult(
   worktree: AgentWorktreeState,
   shim: string | GitShimInstall,
   identity: { sessionId?: string | null; agentId?: string | null } = {},
+  opts: { localOnly?: LocalOnlySpawn } = {},
 ): WorktreeSpawnResult {
   const pathKey = pathEnvKey();
   const shimDir = typeof shim === 'string' ? shim : shim.dir;
@@ -246,6 +248,9 @@ export function buildWorktreeSpawnResult(
       : 'No git shim could be installed for this worktree: these rules are NOT enforced, so follow them yourself.',
     `Your working directory is: ${worktree.path}`,
     'All your commits must land on YOUR branch only.',
+    '',
+    // T14775 AC3: the preamble, not the brief, tells the worker to publish.
+    ...publishInstructionLines(opts.localOnly),
     '',
   ].join('\n');
 
