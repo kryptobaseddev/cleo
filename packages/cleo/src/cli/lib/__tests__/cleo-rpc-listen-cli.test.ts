@@ -3,12 +3,17 @@
  * Pure functions only: nothing here opens a mailbox, a store or the network.
  */
 
+import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   agentMbxCoreCandidates,
+  agentMbxRelayCandidates,
   CLEO_RPC_HOST_MAILBOX,
   CloudListenError,
   parseCloudListenArgs,
+  readKeyPairFile,
 } from '../cleo-rpc-listen-cli.js';
 
 const url = (raw?: string) => raw ?? 'https://api.cleocode.dev';
@@ -170,5 +175,115 @@ describe('agentMbxCoreCandidates', () => {
     expect(agentMbxCoreCandidates({}, '/h', () => "AGENTMBX_ENTRY='rel/agentmbx.js'")).toEqual([
       'agentmbx/core',
     ]);
+  });
+});
+
+describe('relay-direct flags (Phase 1.7b)', () => {
+  const ENR = '01a27157-f5b0-7b68-a735-a8791561f9bf';
+  const base = {
+    org: 'acme',
+    project: 'cleo',
+    enrolment: ENR,
+    host: 'mini-cleo',
+    'host-key-file': '/k/host.key',
+    'enc-key-file': '/k/enc.key',
+  };
+
+  it('stays on the daemon path without --enrolment', () => {
+    expect(
+      parseCloudListenArgs({ org: 'acme', project: 'cleo' }, {}, url).relayDirect,
+    ).toBeUndefined();
+  });
+
+  it('reads the relay-direct flags, defaulting the relay project to --project and the relay to production', () => {
+    expect(parseCloudListenArgs(base, {}, url).relayDirect).toEqual({
+      enrolmentId: ENR,
+      host: 'mini-cleo',
+      relayUrl: 'https://relay.cleocode.dev',
+      relayProject: 'cleo',
+      hostKeyFile: '/k/host.key',
+      encKeyFile: '/k/enc.key',
+    });
+    expect(
+      parseCloudListenArgs(
+        { ...base, 'relay-url': 'https://relay-staging.cleocode.dev/', 'relay-pubkey': 'AGJl' },
+        {},
+        url,
+      ).relayDirect,
+    ).toMatchObject({ relayUrl: 'https://relay-staging.cleocode.dev', relayPubkey: 'AGJl' });
+  });
+
+  it('takes the env fallbacks', () => {
+    const cfg = parseCloudListenArgs(
+      { org: 'acme', project: 'cleo' },
+      {
+        CLEO_RPC_ENROLMENT_ID: ENR,
+        CLEO_RPC_HOST: 'h1',
+        CLEO_RPC_RELAY_URL: 'https://relay-staging.cleocode.dev',
+        CLEO_RPC_HOST_KEY_FILE: '/a',
+        CLEO_RPC_ENC_KEY_FILE: '/b',
+      },
+      url,
+    );
+    expect(cfg.relayDirect).toMatchObject({ host: 'h1', hostKeyFile: '/a', encKeyFile: '/b' });
+  });
+
+  it('refuses missing or invalid relay-direct flags', () => {
+    const bad = (args: Record<string, unknown>) => () => parseCloudListenArgs(args, {}, url);
+    expect(bad({ ...base, host: undefined })).toThrow(CloudListenError);
+    expect(bad({ ...base, 'host-key-file': undefined })).toThrow(/host-key-file/);
+    expect(bad({ ...base, 'enc-key-file': undefined })).toThrow(/enc-key-file/);
+    expect(bad({ ...base, enrolment: '../x' })).toThrow(/enrolment/);
+    expect(bad({ ...base, host: 'bad host' })).toThrow(/--host/);
+    expect(bad({ ...base, 'relay-url': 'http://relay.example.dev' })).toThrow(/https origin/);
+    expect(bad({ ...base, 'relay-url': 'https://relay.example.dev/p/cleo' })).toThrow(
+      /https origin/,
+    );
+    expect(bad({ ...base, project: 'Not_A_Slug' })).toThrow(/relay slug/);
+    expect(bad({ ...base, 'mbx-cli': 'claude' })).toThrow(/local daemon/);
+  });
+});
+
+describe('readKeyPairFile', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cleo-keyfile-'));
+  const write = (name: string, body: string, mode: number) => {
+    const p = join(dir, name);
+    writeFileSync(p, body);
+    chmodSync(p, mode);
+    return p;
+  };
+
+  it('reads a 0600 JSON key pair', () => {
+    const p = write('ok.key', JSON.stringify({ publicKey: 'pub', privateKey: 'priv' }), 0o600);
+    expect(readKeyPairFile(p)).toEqual({ publicKey: 'pub', privateKey: 'priv' });
+  });
+
+  it('refuses a key file others can read, a malformed file and a missing one', () => {
+    expect(() =>
+      readKeyPairFile(write('open.key', JSON.stringify({ privateKey: 'x' }), 0o644)),
+    ).toThrow(/readable by others/);
+    expect(() => readKeyPairFile(write('bad.key', 'not json', 0o600))).toThrow(
+      /publicKey, privateKey/,
+    );
+    expect(() => readKeyPairFile(join(dir, 'missing.key'))).toThrow(/cannot read/);
+  });
+});
+
+describe('agentMbxRelayCandidates', () => {
+  it('orders the override, the bare package, then the launcher package', () => {
+    const launcher =
+      "#!/bin/sh\nAGENTMBX_ENTRY='/opt/n/lib/node_modules/agentmbx/bin/agentmbx.js'\n";
+    expect(
+      agentMbxRelayCandidates(
+        { CLEO_AGENTMBX_RELAY: '/x/relay-stateless.js' },
+        '/home/u',
+        () => launcher,
+      ),
+    ).toEqual([
+      'file:///x/relay-stateless.js',
+      'agentmbx/relay',
+      'file:///opt/n/lib/node_modules/agentmbx/dist/relay-stateless.js',
+    ]);
+    expect(agentMbxRelayCandidates({}, '/home/u', () => null)).toEqual(['agentmbx/relay']);
   });
 });
