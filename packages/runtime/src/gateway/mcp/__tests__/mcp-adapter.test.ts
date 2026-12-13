@@ -76,6 +76,37 @@ const PHASE_1_6D_TOOL_NAMES = [
   'cleo_pipeline_stage_gate_fail',
 ] as const;
 
+/**
+ * Phase 1.6f (T14848): planning / structure parity (24 stdio tools). The 25th
+ * op, approval-gated pipeline.stage.reset, is cleo-rpc only.
+ */
+const PHASE_1_6F_TOOL_NAMES = [
+  'cleo_tasks_relates',
+  'cleo_tasks_relates_add',
+  'cleo_tasks_relates_add_batch',
+  'cleo_tasks_relates_remove',
+  'cleo_tasks_deps_validate',
+  'cleo_tasks_deps_tree',
+  'cleo_tasks_saga_create',
+  'cleo_tasks_saga_add',
+  'cleo_tasks_saga_detach',
+  'cleo_tasks_saga_list',
+  'cleo_tasks_saga_members',
+  'cleo_tasks_saga_rollup',
+  'cleo_tasks_req_list',
+  'cleo_tasks_rollup',
+  'cleo_tasks_frontier',
+  'cleo_tasks_label_list',
+  'cleo_tasks_add_batch',
+  'cleo_tasks_reparent',
+  'cleo_tasks_reorder',
+  'cleo_pipeline_stage_validate',
+  'cleo_pipeline_stage_history',
+  'cleo_pipeline_stage_guidance',
+  'cleo_pipeline_stage_record',
+  'cleo_pipeline_stage_skip',
+] as const;
+
 describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
   it('exposes ONLY operations that opt in via mcpExposed: true', () => {
     for (const op of exposedOperations()) {
@@ -83,14 +114,19 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     }
   });
 
-  it('generated tool SET is the sentient trio + 9 non-gated Phase 1.6 tools + 16 Phase 1.6d lifecycle tools (28 tools)', () => {
+  it('generated tool SET is the sentient trio + 9 Phase 1.6 + 16 Phase 1.6d + 24 Phase 1.6f tools (52 tools)', () => {
     const names = buildToolsList()
       .map((t) => t.name)
       .sort();
     expect(names).toEqual(
-      [...LEGACY_TOOL_NAMES, ...PHASE_1_6_TASK_TOOL_NAMES, ...PHASE_1_6D_TOOL_NAMES].sort(),
+      [
+        ...LEGACY_TOOL_NAMES,
+        ...PHASE_1_6_TASK_TOOL_NAMES,
+        ...PHASE_1_6D_TOOL_NAMES,
+        ...PHASE_1_6F_TOOL_NAMES,
+      ].sort(),
     );
-    expect(names).toHaveLength(28);
+    expect(names).toHaveLength(52);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {
@@ -118,11 +154,11 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     for (const n of names) expect(n).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
   });
 
-  it('only tasks.delete is approval-gated', () => {
+  it('only tasks.delete and pipeline.stage.reset are approval-gated', () => {
     const gated = exposedOperations()
       .filter((op) => op.mcpApprovalRequired === true)
       .map((op) => operationToToolName(op));
-    expect(gated).toEqual(['cleo_tasks_delete']);
+    expect(gated.sort()).toEqual(['cleo_pipeline_stage_reset', 'cleo_tasks_delete']);
   });
 
   it('tools/list never lists an approval-gated op (stdio cannot carry a confirm ticket)', () => {

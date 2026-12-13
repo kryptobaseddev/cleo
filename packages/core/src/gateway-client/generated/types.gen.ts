@@ -1366,6 +1366,18 @@ export type QueryTasksRelatesData = {
          * taskId parameter
          */
         taskId: string;
+        /**
+         * Relation direction: out (from taskId), in (to taskId) or both (default)
+         */
+        direction?: 'out' | 'in' | 'both';
+        /**
+         * Only return relations of this type
+         */
+        type?: string;
+        /**
+         * Also include depends edges
+         */
+        includeDependencies?: boolean;
     };
     path?: never;
     query?: never;
@@ -2621,7 +2633,16 @@ export type QueryMemorySearchHybridResponses = {
 export type QueryMemorySearchHybridResponse = QueryMemorySearchHybridResponses[keyof QueryMemorySearchHybridResponses];
 
 export type QueryPipelineStageValidateData = {
-    body?: never;
+    body: {
+        /**
+         * Epic (or task) whose lifecycle is checked
+         */
+        epicId: string;
+        /**
+         * Stage the epic wants to enter (prerequisites are validated)
+         */
+        targetStage: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.validate';
@@ -2682,7 +2703,12 @@ export type QueryPipelineStageStatusResponses = {
 export type QueryPipelineStageStatusResponse = QueryPipelineStageStatusResponses[keyof QueryPipelineStageStatusResponses];
 
 export type QueryPipelineStageHistoryData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task whose stage transition history is read
+         */
+        taskId: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.history';
@@ -2710,7 +2736,20 @@ export type QueryPipelineStageHistoryResponses = {
 export type QueryPipelineStageHistoryResponse = QueryPipelineStageHistoryResponses[keyof QueryPipelineStageHistoryResponses];
 
 export type QueryPipelineStageGuidanceData = {
-    body?: never;
+    body?: {
+        /**
+         * Stage to fetch guidance for; defaults to the epic active stage
+         */
+        stage?: string;
+        /**
+         * Epic whose active stage is used when stage is omitted
+         */
+        epicId?: string;
+        /**
+         * Guidance shape: markdown prompt (default) or json
+         */
+        format?: 'markdown' | 'json';
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.guidance';
@@ -5405,6 +5444,10 @@ export type MutateTasksReparentData = {
          * taskId parameter
          */
         taskId: string;
+        /**
+         * New parent task ID; omit or null to promote to top level
+         */
+        newParentId?: string;
     };
     path?: never;
     query?: never;
@@ -5671,6 +5714,14 @@ export type MutateTasksRelatesAddData = {
          * type parameter
          */
         type: string;
+        /**
+         * Target task ID of the relation (required by the handler; targetId is a legacy alias)
+         */
+        relatedId?: string;
+        /**
+         * Why the two tasks are related (audit)
+         */
+        reason?: string;
     };
     path?: never;
     query?: never;
@@ -8089,7 +8140,24 @@ export type MutateMemoryBackfillRollbackResponses = {
 export type MutateMemoryBackfillRollbackResponse = MutateMemoryBackfillRollbackResponses[keyof MutateMemoryBackfillRollbackResponses];
 
 export type MutatePipelineStageRecordData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Lifecycle stage to record
+         */
+        stage: string;
+        /**
+         * Stage status to record
+         */
+        status: string;
+        /**
+         * Notes for the stage record
+         */
+        notes?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.record';
@@ -8117,7 +8185,20 @@ export type MutatePipelineStageRecordResponses = {
 export type MutatePipelineStageRecordResponse = MutatePipelineStageRecordResponses[keyof MutatePipelineStageRecordResponses];
 
 export type MutatePipelineStageSkipData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Lifecycle stage to skip
+         */
+        stage: string;
+        /**
+         * Why the stage is skipped (audit)
+         */
+        reason: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.skip';
@@ -8145,7 +8226,20 @@ export type MutatePipelineStageSkipResponses = {
 export type MutatePipelineStageSkipResponse = MutatePipelineStageSkipResponses[keyof MutatePipelineStageSkipResponses];
 
 export type MutatePipelineStageResetData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Lifecycle stage to reset
+         */
+        stage: string;
+        /**
+         * Why the stage is reset (audit)
+         */
+        reason: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.reset';

@@ -655,7 +655,14 @@ export const queryMemorySearchHybrid = <ThrowOnError extends boolean = false>(op
 /**
  * pipeline.stage.validate (query) — absorbs stage.prerequisites in response
  */
-export const queryPipelineStageValidate = <ThrowOnError extends boolean = false>(options?: Options<QueryPipelineStageValidateData, ThrowOnError>): RequestResult<QueryPipelineStageValidateResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryPipelineStageValidateResponses, unknown, ThrowOnError>({ url: '/v1/pipeline/stage.validate', ...options });
+export const queryPipelineStageValidate = <ThrowOnError extends boolean = false>(options: Options<QueryPipelineStageValidateData, ThrowOnError>): RequestResult<QueryPipelineStageValidateResponses, unknown, ThrowOnError> => (options.client ?? client).post<QueryPipelineStageValidateResponses, unknown, ThrowOnError>({
+    url: '/v1/pipeline/stage.validate',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
 
 /**
  * pipeline.stage.status (query) — absorbs stage.gates via include param
@@ -672,12 +679,26 @@ export const queryPipelineStageStatus = <ThrowOnError extends boolean = false>(o
 /**
  * pipeline.stage.history (query)
  */
-export const queryPipelineStageHistory = <ThrowOnError extends boolean = false>(options?: Options<QueryPipelineStageHistoryData, ThrowOnError>): RequestResult<QueryPipelineStageHistoryResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryPipelineStageHistoryResponses, unknown, ThrowOnError>({ url: '/v1/pipeline/stage.history', ...options });
+export const queryPipelineStageHistory = <ThrowOnError extends boolean = false>(options: Options<QueryPipelineStageHistoryData, ThrowOnError>): RequestResult<QueryPipelineStageHistoryResponses, unknown, ThrowOnError> => (options.client ?? client).post<QueryPipelineStageHistoryResponses, unknown, ThrowOnError>({
+    url: '/v1/pipeline/stage.history',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
 
 /**
  * pipeline.stage.guidance (query) — stage-aware LLM prompt guidance (Phase 2). Pi extensions shell out to this on before_agent_start.
  */
-export const queryPipelineStageGuidance = <ThrowOnError extends boolean = false>(options?: Options<QueryPipelineStageGuidanceData, ThrowOnError>): RequestResult<QueryPipelineStageGuidanceResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryPipelineStageGuidanceResponses, unknown, ThrowOnError>({ url: '/v1/pipeline/stage.guidance', ...options });
+export const queryPipelineStageGuidance = <ThrowOnError extends boolean = false>(options?: Options<QueryPipelineStageGuidanceData, ThrowOnError>): RequestResult<QueryPipelineStageGuidanceResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryPipelineStageGuidanceResponses, unknown, ThrowOnError>({
+    url: '/v1/pipeline/stage.guidance',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options?.headers
+    }
+});
 
 /**
  * Show phase details by slug or current phase (query)
@@ -2004,17 +2025,38 @@ export const mutateMemoryBackfillRollback = <ThrowOnError extends boolean = fals
 /**
  * pipeline.stage.record (mutate)
  */
-export const mutatePipelineStageRecord = <ThrowOnError extends boolean = false>(options?: Options<MutatePipelineStageRecordData, ThrowOnError>): RequestResult<MutatePipelineStageRecordResponses, unknown, ThrowOnError> => (options?.client ?? client).post<MutatePipelineStageRecordResponses, unknown, ThrowOnError>({ url: '/v1/pipeline/stage.record', ...options });
+export const mutatePipelineStageRecord = <ThrowOnError extends boolean = false>(options: Options<MutatePipelineStageRecordData, ThrowOnError>): RequestResult<MutatePipelineStageRecordResponses, unknown, ThrowOnError> => (options.client ?? client).post<MutatePipelineStageRecordResponses, unknown, ThrowOnError>({
+    url: '/v1/pipeline/stage.record',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
 
 /**
  * pipeline.stage.skip (mutate)
  */
-export const mutatePipelineStageSkip = <ThrowOnError extends boolean = false>(options?: Options<MutatePipelineStageSkipData, ThrowOnError>): RequestResult<MutatePipelineStageSkipResponses, unknown, ThrowOnError> => (options?.client ?? client).post<MutatePipelineStageSkipResponses, unknown, ThrowOnError>({ url: '/v1/pipeline/stage.skip', ...options });
+export const mutatePipelineStageSkip = <ThrowOnError extends boolean = false>(options: Options<MutatePipelineStageSkipData, ThrowOnError>): RequestResult<MutatePipelineStageSkipResponses, unknown, ThrowOnError> => (options.client ?? client).post<MutatePipelineStageSkipResponses, unknown, ThrowOnError>({
+    url: '/v1/pipeline/stage.skip',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
 
 /**
  * pipeline.stage.reset (mutate)
  */
-export const mutatePipelineStageReset = <ThrowOnError extends boolean = false>(options?: Options<MutatePipelineStageResetData, ThrowOnError>): RequestResult<MutatePipelineStageResetResponses, unknown, ThrowOnError> => (options?.client ?? client).post<MutatePipelineStageResetResponses, unknown, ThrowOnError>({ url: '/v1/pipeline/stage.reset', ...options });
+export const mutatePipelineStageReset = <ThrowOnError extends boolean = false>(options: Options<MutatePipelineStageResetData, ThrowOnError>): RequestResult<MutatePipelineStageResetResponses, unknown, ThrowOnError> => (options.client ?? client).post<MutatePipelineStageResetResponses, unknown, ThrowOnError>({
+    url: '/v1/pipeline/stage.reset',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
 
 /**
  * pipeline.stage.gate.pass (mutate)
