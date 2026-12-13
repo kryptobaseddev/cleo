@@ -222,6 +222,7 @@ export const OPERATIONS: OperationDef[] = [
       },
       examples: [{ name: 'task', value: { taskId: 'T121' } }],
     },
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -406,6 +407,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Optional serialized expected direct rollup for stale-projection diagnostics',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -431,6 +433,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Optional assignee/role lane filter',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -669,6 +672,7 @@ export const OPERATIONS: OperationDef[] = [
         description: "Which tasks to include: 'all', 'open', or 'critical' (default: 'all')",
       },
     ],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -694,6 +698,7 @@ export const OPERATIONS: OperationDef[] = [
         description: "Output format: 'text', 'mermaid', or 'json' (default: 'text')",
       },
     ],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -921,7 +926,27 @@ export const OPERATIONS: OperationDef[] = [
         description: 'taskId parameter',
         cli: { positional: true },
       },
+      {
+        name: 'direction',
+        type: 'string',
+        required: false,
+        description: 'Relation direction: out (from taskId), in (to taskId) or both (default)',
+        enum: ['out', 'in', 'both'],
+      },
+      {
+        name: 'type',
+        type: 'string',
+        required: false,
+        description: 'Only return relations of this type',
+      },
+      {
+        name: 'includeDependencies',
+        type: 'boolean',
+        required: false,
+        description: 'Also include depends edges',
+      },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -986,6 +1011,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -1581,8 +1607,22 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: true,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['epicId', 'targetStage'],
+    params: [
+      {
+        name: 'epicId',
+        type: 'string',
+        required: true,
+        description: 'Epic (or task) whose lifecycle is checked',
+      },
+      {
+        name: 'targetStage',
+        type: 'string',
+        required: true,
+        description: 'Stage the epic wants to enter (prerequisites are validated)',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -1611,8 +1651,16 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: true,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Epic or task whose stage transition history is read',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -1624,7 +1672,28 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'stage',
+        type: 'string',
+        required: false,
+        description: 'Stage to fetch guidance for; defaults to the epic active stage',
+      },
+      {
+        name: 'epicId',
+        type: 'string',
+        required: false,
+        description: 'Epic whose active stage is used when stage is omitted',
+      },
+      {
+        name: 'format',
+        type: 'string',
+        required: false,
+        description: 'Guidance shape: markdown prompt (default) or json',
+        enum: ['markdown', 'json'],
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // stage.gates removed — merged into stage.status via include param (T5615)
   // stage.prerequisites removed — always returned in stage.validate response (T5615)
@@ -2869,6 +2938,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Validate and predict IDs without writing to the database',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     // T11784 (epic T11556 · E1-GATEWAY-CRUD) — the OperationDef.params used to
@@ -3311,7 +3381,14 @@ export const OPERATIONS: OperationDef[] = [
         description: 'taskId parameter',
         cli: { positional: true },
       },
+      {
+        name: 'newParentId',
+        type: 'string',
+        required: false,
+        description: 'New parent task ID; omit or null to promote to top level',
+      },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3337,6 +3414,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'position parameter',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // T11786 (epic T11556 · E1-GATEWAY-CRUD) — bulk task mutate ops the Studio
   // interactive Kanban (M6) binds to: within-column re-rank, atomic multi-move,
@@ -3481,7 +3559,21 @@ export const OPERATIONS: OperationDef[] = [
         required: true,
         description: 'type parameter',
       },
+      {
+        name: 'relatedId',
+        type: 'string',
+        required: false,
+        description:
+          'Target task ID of the relation (required by the handler; targetId is a legacy alias)',
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: false,
+        description: 'Why the two tasks are related (audit)',
+      },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     // T11575 — the handler (dispatch/domains/tasks.ts 'relates.add-batch') and
@@ -3527,6 +3619,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Explicit audit waiver text for edges without per-edge reasons',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3562,6 +3655,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'type' },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // === saga sub-domain (ADR-088 PM-Core V2 — canonical containment tier) ===
   {
@@ -3604,6 +3698,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'dry-run' },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3630,6 +3725,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { positional: true },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3663,6 +3759,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Human-readable reason recorded in the audit log entry',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -3674,6 +3771,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -3693,6 +3791,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { positional: true },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -3713,6 +3812,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { positional: true },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     // [LEGACY T10117] Detach I5-violating parentId and re-attach via task_relations
@@ -5000,8 +5100,34 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId', 'stage', 'status'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Epic or task ID',
+      },
+      {
+        name: 'stage',
+        type: 'string',
+        required: true,
+        description: 'Lifecycle stage to record',
+      },
+      {
+        name: 'status',
+        type: 'string',
+        required: true,
+        description: 'Stage status to record',
+      },
+      {
+        name: 'notes',
+        type: 'string',
+        required: false,
+        description: 'Notes for the stage record',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -5011,8 +5137,28 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId', 'stage', 'reason'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Epic or task ID',
+      },
+      {
+        name: 'stage',
+        type: 'string',
+        required: true,
+        description: 'Lifecycle stage to skip',
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: true,
+        description: 'Why the stage is skipped (audit)',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -5022,8 +5168,30 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId', 'stage', 'reason'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Epic or task ID',
+      },
+      {
+        name: 'stage',
+        type: 'string',
+        required: true,
+        description: 'Lifecycle stage to reset',
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: true,
+        description: 'Why the stage is reset (audit)',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+    // Rewinds recorded lifecycle progress: remote callers need a signed confirm ticket.
+    mcpApprovalRequired: true,
   },
   {
     gateway: 'mutate',

@@ -12,8 +12,8 @@
  *   1. validates the {@link CleoRpcRequest} envelope shape;
  *   2. applies the SAME default-deny `mcpExposed` filter as stdio MCP
  *      ({@link exposedOperations}) AND an explicit remote allowlist
- *      ({@link CLEO_RPC_REMOTE_OPERATIONS}: 26 `tasks` / `check` / `pipeline`
- *      lifecycle ops), so `sentient.*` is never remotely invokable;
+ *      ({@link CLEO_RPC_REMOTE_OPERATIONS}: 51 `tasks` / `check` / `pipeline`
+ *      lifecycle and planning ops), so `sentient.*` is never remotely invokable;
  *   3. pins org and project: both `expectedOrgId` and `expectedProjectId` are
  *      required at construction and every caller must match;
  *   4. rejects `params` keys the registry does not declare, params on
@@ -25,7 +25,8 @@
  *        verified owner-signed mutation grant whose verified claims bind
  *        exp / org / project / agent (and op / args when bound, single-use jti);
  *        without one the result is a non-waking `ask` that is NEVER queued;
- *      - approval-gated ops (`mcpApprovalRequired`, e.g. `tasks.delete`) also
+ *      - approval-gated ops (`mcpApprovalRequired`: `tasks.delete`,
+ *        `pipeline.stage.reset`) also
  *        need a signed confirm ticket bound to op + args hash + caller + org +
  *        project + exp, consumed once (`jti`);
  *   6. requires an `idempotency_key` on every mutate op and dedupes by it for 10 minutes (the cached LAFS
@@ -108,6 +109,34 @@ export const CLEO_RPC_REMOTE_OPERATIONS: readonly string[] = Object.freeze([
   'pipeline.stage.status',
   'pipeline.stage.gate.pass',
   'pipeline.stage.gate.fail',
+  // Phase 1.6f (T14848): planning / structure parity: relations, dependency
+  // checks, sagas, AC listing, WorkGraph views, bulk intake and RCASD stages.
+  'tasks.relates',
+  'tasks.relates.add',
+  'tasks.relates.add-batch',
+  'tasks.relates.remove',
+  'tasks.deps.validate',
+  'tasks.deps.tree',
+  'tasks.saga.create',
+  'tasks.saga.add',
+  'tasks.saga.detach',
+  'tasks.saga.list',
+  'tasks.saga.members',
+  'tasks.saga.rollup',
+  'tasks.req.list',
+  'tasks.rollup',
+  'tasks.frontier',
+  'tasks.label.list',
+  'tasks.add-batch',
+  'tasks.reparent',
+  'tasks.reorder',
+  'pipeline.stage.validate',
+  'pipeline.stage.history',
+  'pipeline.stage.guidance',
+  'pipeline.stage.record',
+  'pipeline.stage.skip',
+  // Approval-gated (mcpApprovalRequired): needs a signed confirm ticket.
+  'pipeline.stage.reset',
 ]);
 
 /**
@@ -118,6 +147,8 @@ const CLEO_RPC_PARAMLESS_OPERATIONS: ReadonlySet<string> = new Set([
   'tasks.stop',
   'tasks.plan',
   'tasks.current',
+  'tasks.saga.list',
+  'tasks.label.list',
 ]);
 
 /**
@@ -444,8 +475,12 @@ export interface CleoRpcHandlerOptions {
    * session per `org/project/agent_label`, created on first use). The id is
    * set as the dispatch `sessionId` and installed as the connection session
    * for the dispatch, so core resolves claims and focus to it. Required for
-   * {@link CLEO_RPC_SESSION_BOUND_OPERATIONS}; when absent, throwing or empty,
-   * those ops are refused with `session-unbound` and other ops run without one.
+   * {@link CLEO_RPC_SESSION_BOUND_OPERATIONS}; when absent or empty, those ops
+   * are refused with `session-unbound` and other ops run without one. A
+   * resolver that THROWS (or rejects) is treated like a stale session: EVERY op
+   * is refused with `session-unbound`, because "lookup failed" is not "this
+   * caller has no session", and running a non-bound op without one would let
+   * core attribute it to the host's ambient `CLEO_SESSION_ID` / terminal session.
    */
   resolveSession?: (
     caller: CleoRpcCaller,
@@ -804,7 +839,9 @@ export function createCleoRpcHandler(
     try {
       id = await opts.resolveSession(req.caller, opKey);
     } catch {
-      return { id: null, stale: false };
+      // Fail closed for every op (PR #3105 review nit): a resolver failure is
+      // not "no session", so never fall through to the host's ambient session.
+      return { id: null, stale: true };
     }
     if (typeof id !== 'string' || id.trim().length === 0) return { id: null, stale: false };
     try {

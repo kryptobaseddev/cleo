@@ -280,8 +280,10 @@ describe('cleo-rpc default-deny and the remote allowlist', () => {
     ['tasks', 'archive', 'mutate'],
     ['tasks', 'done', 'mutate'],
     ['check', 'compliance.record', 'mutate'],
-    ['pipeline', 'stage.reset', 'mutate'],
+    ['tasks', 'req.add', 'mutate'],
+    ['tasks', 'decompose', 'mutate'],
     ['session', 'start', 'mutate'],
+    ['session', 'status', 'query'],
     ['account', 'list', 'query'],
     ['provider', 'list', 'query'],
     ['sentient', 'propose.diff', 'query'],
@@ -302,7 +304,7 @@ describe('cleo-rpc default-deny and the remote allowlist', () => {
   it('keeps sentient.* off cleo-rpc even though stdio MCP exposes it', () => {
     const stdio = exposedOperations().map((o) => o.domain + '.' + o.operation);
     expect(stdio).toContain('sentient.propose.enable');
-    expect(CLEO_RPC_REMOTE_OPERATIONS).toHaveLength(26);
+    expect(CLEO_RPC_REMOTE_OPERATIONS).toHaveLength(51);
     for (const op of CLEO_RPC_REMOTE_OPERATIONS) {
       expect(['tasks', 'check', 'pipeline']).toContain(op.split('.')[0]);
       expect(stdio).toContain(op);
@@ -1330,7 +1332,7 @@ const withSession = (over: Partial<CleoRpcHandlerOptions> = {}) =>
   opts({ resolveSession: () => SES, isSessionLive: () => true, ...over });
 
 describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
-  it('exposes exactly the 10 Phase 1.6 ops plus the 16 lifecycle ops (26)', () => {
+  it('exposes exactly the 10 Phase 1.6 ops, the 16 lifecycle ops and the 25 Phase 1.6f ops (51)', () => {
     expect([...CLEO_RPC_REMOTE_OPERATIONS].sort()).toEqual(
       [
         'tasks.find',
@@ -1344,6 +1346,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         'tasks.cancel',
         'tasks.delete',
         ...NEW_OPS,
+        ...Object.keys(PHASE_1_6F),
       ].sort(),
     );
     expect(NEW_OPS).toHaveLength(16);
@@ -2019,5 +2022,350 @@ describe('polish 5: check.gate.set refuses a caller-supplied sessionId', () => {
     );
     expect(calls[0]?.sessionId).toBe(SES);
     expect(calls[0]?.params).not.toHaveProperty('sessionId');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 1.6f (T14848): planning / structure parity + resolveSession fail-closed
+// ---------------------------------------------------------------------------
+
+const PHASE_1_6F: Record<string, { gateway: 'query' | 'mutate'; params: Record<string, unknown> }> =
+  {
+    'tasks.relates': {
+      gateway: 'query',
+      params: { taskId: 'T1', direction: 'both', type: 'blocks', includeDependencies: true },
+    },
+    'tasks.relates.add': {
+      gateway: 'mutate',
+      params: { taskId: 'T1', relatedId: 'T2', type: 'related', reason: 'shared schema' },
+    },
+    'tasks.relates.add-batch': {
+      gateway: 'mutate',
+      params: { relations: [{ from: 'T1', to: 'T2', type: 'related', reason: 'x' }], dryRun: true },
+    },
+    'tasks.relates.remove': {
+      gateway: 'mutate',
+      params: { taskId: 'T1', relatedId: 'T2', type: 'related' },
+    },
+    'tasks.deps.validate': { gateway: 'query', params: { epicId: 'T1', scope: 'open' } },
+    'tasks.deps.tree': { gateway: 'query', params: { epicId: 'T1', format: 'json' } },
+    'tasks.saga.create': {
+      gateway: 'mutate',
+      params: { title: 'Saga', description: 'Cloud parity', acceptance: ['AC1'], dryRun: true },
+    },
+    'tasks.saga.add': { gateway: 'mutate', params: { sagaId: 'T1', epicId: 'T2' } },
+    'tasks.saga.detach': {
+      gateway: 'mutate',
+      params: { sagaId: 'T1', memberId: 'T2', reason: 'moved' },
+    },
+    'tasks.saga.list': { gateway: 'query', params: {} },
+    'tasks.saga.members': { gateway: 'query', params: { sagaId: 'T1' } },
+    'tasks.saga.rollup': { gateway: 'query', params: { sagaId: 'T1' } },
+    'tasks.req.list': { gateway: 'query', params: { taskId: 'T1' } },
+    'tasks.rollup': { gateway: 'query', params: { rootId: 'T1' } },
+    'tasks.frontier': { gateway: 'query', params: { rootId: 'T1', role: 'dev' } },
+    'tasks.label.list': { gateway: 'query', params: {} },
+    'tasks.add-batch': {
+      gateway: 'mutate',
+      params: { tasks: [{ title: 'a' }], defaultParent: 'T1', dryRun: true },
+    },
+    'tasks.reparent': { gateway: 'mutate', params: { taskId: 'T2', newParentId: 'T1' } },
+    'tasks.reorder': { gateway: 'mutate', params: { taskId: 'T2', position: '1' } },
+    'pipeline.stage.validate': {
+      gateway: 'query',
+      params: { epicId: 'T1', targetStage: 'implementation' },
+    },
+    'pipeline.stage.history': { gateway: 'query', params: { taskId: 'T1' } },
+    'pipeline.stage.guidance': { gateway: 'query', params: { epicId: 'T1', format: 'json' } },
+    'pipeline.stage.record': {
+      gateway: 'mutate',
+      params: { taskId: 'T1', stage: 'research', status: 'completed', notes: 'done' },
+    },
+    'pipeline.stage.skip': {
+      gateway: 'mutate',
+      params: { taskId: 'T1', stage: 'research', reason: 'covered upstream' },
+    },
+    'pipeline.stage.reset': {
+      gateway: 'mutate',
+      params: { taskId: 'T1', stage: 'research', reason: 'redo' },
+    },
+  };
+const F_OPS = Object.keys(PHASE_1_6F);
+const F_GATED = ['pipeline.stage.reset'];
+const F_UNGATED = F_OPS.filter((op) => !F_GATED.includes(op));
+const F_MUTATES = F_UNGATED.filter((k) => PHASE_1_6F[k]?.gateway === 'mutate');
+const F_QUERIES = F_OPS.filter((k) => PHASE_1_6F[k]?.gateway === 'query');
+
+/** A request for one of the Phase 1.6f ops, split into domain + operation. */
+function planReq(op: string, over: Partial<CleoRpcRequest> = {}): CleoRpcRequest {
+  const spec = PHASE_1_6F[op];
+  if (!spec) throw new Error('unknown op ' + op);
+  const dot = op.indexOf('.');
+  return req({
+    gateway: spec.gateway,
+    domain: op.slice(0, dot),
+    operation: op.slice(dot + 1),
+    params: spec.params,
+    ...over,
+  });
+}
+
+const defOf = (op: string) => exposedOperations().find((o) => o.domain + '.' + o.operation === op);
+
+describe('cleo-rpc Phase 1.6f planning / structure parity (T14848)', () => {
+  it('adds exactly 25 ops (13 query, 12 mutate) and only pipeline.stage.reset is gated', () => {
+    expect(F_OPS).toHaveLength(25);
+    expect(F_QUERIES).toHaveLength(13);
+    expect(F_MUTATES).toHaveLength(11);
+    for (const op of F_OPS) expect(CLEO_RPC_REMOTE_OPERATIONS).toContain(op);
+    expect(defOf('pipeline.stage.reset')?.mcpApprovalRequired).toBe(true);
+  });
+
+  it.each(F_OPS)('%s is mcpExposed with the expected gateway', (op) => {
+    const def = defOf(op);
+    expect(def?.mcpExposed).toBe(true);
+    expect(def?.gateway).toBe(PHASE_1_6F[op]?.gateway);
+    if (!F_GATED.includes(op)) expect(def?.mcpApprovalRequired).not.toBe(true);
+  });
+
+  it.each(F_OPS)('%s declares every param its handler reads (accurate schema)', (op) => {
+    const declared = (defOf(op)?.params ?? []).map((p) => p.name);
+    for (const k of Object.keys(PHASE_1_6F[op]?.params ?? {})) expect(declared).toContain(k);
+  });
+
+  it.each([
+    ['pipeline.stage.validate', ['epicId', 'targetStage']],
+    ['pipeline.stage.history', ['taskId']],
+    ['pipeline.stage.record', ['taskId', 'stage', 'status']],
+    ['pipeline.stage.skip', ['taskId', 'stage', 'reason']],
+    ['pipeline.stage.reset', ['taskId', 'stage', 'reason']],
+  ] as const)('%s requires %j (was params: [])', (op, required) => {
+    expect(defOf(op)?.requiredParams).toEqual(required);
+  });
+
+  it.each(F_UNGATED)('%s dispatches through the gateway as source:mcp', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(planReq(op), AUTH);
+    expect(res).toMatchObject({ status: 'ok', tool: 'cleo_' + op.replaceAll(/[.-]/g, '_') });
+    expect(calls).toHaveLength(1);
+    const dot = op.indexOf('.');
+    expect(calls[0]).toMatchObject({
+      source: 'mcp',
+      gateway: PHASE_1_6F[op]?.gateway,
+      domain: op.slice(0, dot),
+      operation: op.slice(dot + 1),
+      params: PHASE_1_6F[op]?.params,
+    });
+    // None of these ops is session-bound: no resolver, no sessionId.
+    expect(calls[0]?.sessionId).toBeUndefined();
+  });
+
+  it.each(F_QUERIES)('%s runs with cleo:read only and no grant', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      planReq(op, { caller: caller({ scopes: ['cleo:read'], owner_certified: false }) }),
+      AUTH,
+    );
+    expect(res.status).toBe('ok');
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each(F_QUERIES)('%s without cleo:read is refused (scope-missing)', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      planReq(op, { caller: caller({ scopes: ['cleo:write'] }) }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'scope-missing' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ...F_MUTATES,
+    ...F_GATED,
+  ])('%s with read-only scope is refused (scope-missing)', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      planReq(op, { caller: caller({ scopes: ['cleo:read'] }) }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'scope-missing' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([...F_MUTATES, ...F_GATED])('%s without an idempotency_key is refused', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      planReq(op, { idempotency_key: undefined }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'idempotency-key-required' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each(F_MUTATES)('%s from a non-owner without a grant is a non-waking ask', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      planReq(op, { caller: caller({ owner_certified: false }) }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'ask', reason: 'mutation-grant-required', wake: false });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each(F_MUTATES)('%s runs for a non-owner with a verified grant', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(
+      handler,
+      opts({ verifyMutationGrant: () => grantClaims() }),
+    ).handle(planReq(op, { caller: grantCaller() }), AUTH);
+    expect(res.status).toBe('ok');
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each(F_OPS)('%s refuses the other gateway (gateway-mismatch)', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const other = PHASE_1_6F[op]?.gateway === 'query' ? 'mutate' : 'query';
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      planReq(op, { gateway: other }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'gateway-mismatch' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each(['tasks.saga.list', 'tasks.label.list'])('%s is param-less over cleo-rpc', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      planReq(op, { params: { taskId: 'T1' } }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'invalid-params' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['tasks.relates', { taskId: 'T1', mode: 'semantic' }],
+    ['tasks.relates.add', { taskId: 'T1', targetId: 'T2', type: 'related' }],
+    ['tasks.reparent', { taskId: 'T2', to: 'T1' }],
+    ['pipeline.stage.record', { taskId: 'T1', stage: 'research', status: 'done', cwd: '/tmp' }],
+    ['pipeline.stage.guidance', { epicId: 'T1', projectRoot: '/etc' }],
+  ] as const)('%s refuses undeclared params %j', async (op, params) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      planReq(op, { params: { ...params } }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'invalid-params' });
+    expect(calls).toHaveLength(0);
+  });
+
+  describe('pipeline.stage.reset needs a signed confirm ticket', () => {
+    const PARAMS = PHASE_1_6F['pipeline.stage.reset']?.params ?? {};
+    const ticket = (over: Partial<CleoRpcConfirmClaims> = {}) =>
+      confirmClaims(PARAMS, { op: 'pipeline.stage.reset', ...over });
+
+    it('refuses without a ticket even for an owner-certified writer', async () => {
+      const { handler, calls } = fakeGateway();
+      const res = await createCleoRpcHandler(
+        handler,
+        opts({ verifyConfirmTicket: () => ticket() }),
+      ).handle(planReq('pipeline.stage.reset'), AUTH);
+      expect(res).toMatchObject({ status: 'refused', reason: 'confirm-ticket-required' });
+      expect(calls).toHaveLength(0);
+    });
+
+    it('refuses a ticket issued for tasks.delete', async () => {
+      const { handler, calls } = fakeGateway();
+      const res = await createCleoRpcHandler(
+        handler,
+        opts({ verifyConfirmTicket: () => ticket({ op: 'tasks.delete' }) }),
+      ).handle(
+        planReq('pipeline.stage.reset', { caller: caller({ confirm_ticket: 'tkt' }) }),
+        AUTH,
+      );
+      expect(res).toMatchObject({ status: 'refused', reason: 'confirm-ticket-invalid' });
+      expect(calls).toHaveLength(0);
+    });
+
+    it('control: runs with a matching ticket, and the ticket is single-use', async () => {
+      const { handler, calls } = fakeGateway();
+      const rpc = createCleoRpcHandler(handler, opts({ verifyConfirmTicket: () => ticket() }));
+      const call = () =>
+        rpc.handle(
+          planReq('pipeline.stage.reset', { caller: caller({ confirm_ticket: 'tkt' }) }),
+          AUTH,
+        );
+      expect(await call()).toMatchObject({ status: 'ok', tool: 'cleo_pipeline_stage_reset' });
+      expect(await call()).toMatchObject({ status: 'refused', reason: 'confirm-ticket-invalid' });
+      expect(calls).toHaveLength(1);
+    });
+  });
+});
+
+describe('resolveSession that throws fails closed for every op (PR #3105 nit)', () => {
+  const THROWERS = [
+    [
+      'throws',
+      () => {
+        throw new Error('session store down');
+      },
+    ],
+    ['rejects', () => Promise.reject(new Error('session store down'))],
+  ] as const;
+  const OPS: Array<[string, (over?: Partial<CleoRpcRequest>) => CleoRpcRequest]> = [
+    // session-bound
+    ['tasks.claim', (o) => lifecycleReq('tasks.claim', o)],
+    ['tasks.current', (o) => lifecycleReq('tasks.current', o)],
+    // NOT session-bound: previously these ran with no session, which let core
+    // attribute them to the host's ambient CLEO_SESSION_ID / terminal session.
+    ['tasks.assignee', (o) => lifecycleReq('tasks.assignee', o)],
+    ['tasks.plan', (o) => lifecycleReq('tasks.plan', o)],
+    ['check.gate.status', (o) => lifecycleReq('check.gate.status', o)],
+    ['tasks.saga.list', (o) => planReq('tasks.saga.list', o)],
+    ['tasks.relates.add', (o) => planReq('tasks.relates.add', o)],
+    ['pipeline.stage.record', (o) => planReq('pipeline.stage.record', o)],
+  ];
+
+  for (const [name, resolveSession] of THROWERS) {
+    it.each(OPS)(
+      '%s is refused session-unbound when resolveSession ' + name,
+      async (_op, build) => {
+        const { handler, calls } = fakeGateway();
+        const res = await createCleoRpcHandler(
+          handler,
+          opts({ resolveSession, isSessionLive: () => true }),
+        ).handle(build(), AUTH);
+        expect(res).toMatchObject({ status: 'refused', reason: 'session-unbound' });
+        expect(calls).toHaveLength(0);
+      },
+    );
+  }
+
+  it('a throwing resolver spends no single-use grant', async () => {
+    const { handler, calls } = fakeGateway();
+    const rpc = createCleoRpcHandler(
+      handler,
+      opts({
+        resolveSession: () => {
+          throw new Error('session store down');
+        },
+        verifyMutationGrant: () => grantClaims({ jti: 'j-throw', single_use: true }),
+      }),
+    );
+    const r = planReq('tasks.relates.add', { caller: grantCaller() });
+    expect(await rpc.handle(r, AUTH)).toMatchObject({ reason: 'session-unbound' });
+    expect(rpc.consumedJtiEntries()).toBe(0);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('control: a resolver that returns null still lets non-bound ops run without a session', async () => {
+    const { handler, calls } = fakeGateway();
+    const rpc = createCleoRpcHandler(handler, opts({ resolveSession: () => null }));
+    expect((await rpc.handle(planReq('tasks.saga.list'), AUTH)).status).toBe('ok');
+    expect(calls[0]?.sessionId).toBeUndefined();
+    expect(await rpc.handle(lifecycleReq('tasks.claim'), AUTH)).toMatchObject({
+      reason: 'session-unbound',
+    });
   });
 });
