@@ -27,7 +27,10 @@
  *        need a signed confirm ticket bound to op + args hash + caller + org +
  *        project + exp, consumed once (`jti`);
  *   6. dedupes mutate ops by `idempotency_key` for 10 minutes (the cached LAFS
- *      response is returned without re-running the mutation);
+ *      response is returned without re-running the mutation), but only after
+ *      the caller passes the same grant / confirm-ticket checks, so a guessed
+ *      key never leaks a cached result; single-use jtis are never evicted
+ *      while live (a full cache refuses with `replay-cache-full`);
  *   7. dispatches through the injected {@link GatewayHandler} with
  *      `source: 'mcp'` and wraps the LAFS envelope in a {@link CleoRpcResponse}.
  *
@@ -52,7 +55,12 @@ export const CLEO_RPC_VERSION = 'cleo-rpc/v1' as const;
 /** Mutate-op idempotency window: 10 minutes (architecture §5.1). */
 export const CLEO_RPC_IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
 
-/** Default cap on in-memory idempotency and jti replay entries (oldest evicted first). */
+/**
+ * Default cap on in-memory idempotency and jti replay entries. Expired entries
+ * are swept first; the idempotency cache then evicts its oldest entry, while
+ * the consumed-jti cache refuses new single-use ops (`replay-cache-full`)
+ * rather than forgetting a live jti and opening a replay window.
+ */
 export const CLEO_RPC_MAX_CACHE_ENTRIES = 10_000;
 
 /** OAuth scope a query op needs. */
@@ -188,7 +196,8 @@ export type CleoRpcRefusal =
   | 'invalid-params'
   | 'confirm-ticket-required'
   | 'confirm-ticket-invalid'
-  | 'idempotency-key-conflict';
+  | 'idempotency-key-conflict'
+  | 'replay-cache-full';
 
 /** The op ran (or was replayed from the idempotency cache). */
 export interface CleoRpcOk {
@@ -438,10 +447,29 @@ interface IdempotencyEntry {
   fingerprint: string;
   expiresAt: number;
   result: Promise<DispatchResponse>;
+  /** Single-use jtis (prefixed) the original call consumed; a retry may present them again. */
+  jtis: readonly string[];
 }
 
-/** Insert into a Map and evict the oldest entries beyond `max`. */
-function setCapped<V>(map: Map<string, V>, key: string, value: V, max: number): void {
+/** Delete every entry whose expiry (ms since epoch) is at or before `t`. */
+function sweepExpired<V>(map: Map<string, V>, expiryOf: (v: V) => number, t: number): void {
+  for (const [k, v] of map) if (expiryOf(v) <= t) map.delete(k);
+}
+
+/**
+ * Insert into a Map after sweeping expired entries, then evict the oldest
+ * entries beyond `max`. Only for caches where forgetting a live entry is
+ * safe (idempotency: a forgotten key just runs again, guarded by its grant).
+ */
+function setCapped<V>(
+  map: Map<string, V>,
+  key: string,
+  value: V,
+  max: number,
+  expiryOf: (v: V) => number,
+  t: number,
+): void {
+  sweepExpired(map, expiryOf, t);
   map.delete(key);
   map.set(key, value);
   while (map.size > max) {
@@ -519,6 +547,7 @@ export function createCleoRpcHandler(
   const checkGrant = async (
     req: CleoRpcRequest,
     def: OperationDef,
+    replayable: ReadonlySet<string>,
   ): Promise<false | null | { jti: string; exp: number }> => {
     const grant = req.caller.mutation_grant;
     if (!grant || !opts.verifyMutationGrant) return false;
@@ -541,8 +570,10 @@ export function createCleoRpcHandler(
     }
     if (claims.single_use === true) {
       if (!isNonEmpty(claims.jti)) return false;
-      if (consumed.has('grant:' + claims.jti)) return false;
-      return { jti: 'grant:' + claims.jti, exp: claims.exp };
+      const key = 'grant:' + claims.jti;
+      // Already spent, unless by the very call this idempotent retry replays.
+      if (consumed.has(key) && !replayable.has(key)) return false;
+      return { jti: key, exp: claims.exp };
     }
     return null;
   };
@@ -551,6 +582,7 @@ export function createCleoRpcHandler(
   const checkConfirm = async (
     req: CleoRpcRequest,
     def: OperationDef,
+    replayable: ReadonlySet<string>,
   ): Promise<
     | { ok: true; jti: string; exp: number }
     | { ok: false; reason: 'confirm-ticket-required' | 'confirm-ticket-invalid' }
@@ -573,8 +605,9 @@ export function createCleoRpcHandler(
     if (claims.caller !== c.agent_label) return bad;
     if (claims.org_id !== c.org_id || claims.org_id !== expectedOrgId) return bad;
     if (claims.project_id !== c.project_id || claims.project_id !== expectedProjectId) return bad;
-    if (consumed.has('confirm:' + claims.jti)) return bad;
-    return { ok: true, jti: 'confirm:' + claims.jti, exp: claims.exp };
+    const key = 'confirm:' + claims.jti;
+    if (consumed.has(key) && !replayable.has(key)) return bad;
+    return { ok: true, jti: key, exp: claims.exp };
   };
 
   const dispatch = (req: CleoRpcRequest, def: OperationDef): Promise<DispatchResponse> => {
@@ -707,6 +740,9 @@ export function createCleoRpcHandler(
 
       // A retry of an already-authorized call (same caller, key and args) replays
       // the cached response without re-spending a single-use grant or ticket.
+      // Replay is only reached AFTER the grant / confirm-ticket checks below, so a
+      // caller without valid authorization cannot read a cached result by
+      // guessing an idempotency_key (PR #3103 review nit 2).
       const replay = async (hit: IdempotencyEntry): Promise<CleoRpcResponse> => {
         if (hit.fingerprint !== fingerprint) {
           return refuse(
@@ -721,14 +757,16 @@ export function createCleoRpcHandler(
           return fail(err);
         }
       };
-      if (idemKey !== undefined) {
-        const hit = cache.get(idemKey);
-        if (hit) return replay(hit);
-      }
+      // jtis the cached original call consumed: presenting them again is a
+      // retry of that call, not a replay attack, so they stay acceptable.
+      const firstHit = idemKey !== undefined ? cache.get(idemKey) : undefined;
+      const replayable = new Set<string>(
+        firstHit && firstHit.fingerprint === fingerprint ? firstHit.jtis : [],
+      );
 
       let grantUse: null | { jti: string; exp: number } = null;
       if (!c.owner_certified) {
-        const g = await checkGrant(req, def);
+        const g = await checkGrant(req, def, replayable);
         if (g === false) {
           // Non-waking ask. Nothing is stored: a later grant needs a fresh call.
           return {
@@ -745,7 +783,7 @@ export function createCleoRpcHandler(
 
       let confirmUse: { jti: string; exp: number } | null = null;
       if (def.mcpApprovalRequired === true) {
-        const t = await checkConfirm(req, def);
+        const t = await checkConfirm(req, def, replayable);
         if (!t.ok) {
           const message =
             t.reason === 'confirm-ticket-required'
@@ -756,7 +794,9 @@ export function createCleoRpcHandler(
         confirmUse = t;
       }
 
-      // The checks above awaited: a concurrent twin may have run meanwhile.
+      // Authorized: replay a cached result (re-read, since the checks above
+      // awaited and a concurrent twin may have run meanwhile). Nothing new is
+      // consumed on a replay.
       if (idemKey !== undefined) {
         const hit = cache.get(idemKey);
         if (hit) return replay(hit);
@@ -777,13 +817,32 @@ export function createCleoRpcHandler(
             : refuse('confirm-ticket-invalid', req.rpc_id, tool + ' confirm ticket already used');
         }
       }
-      if (grantUse) setCapped(consumed, grantUse.jti, grantUse.exp * 1000, maxEntries);
-      if (confirmUse) setCapped(consumed, confirmUse.jti, confirmUse.exp * 1000, maxEntries);
+      // Never forget a live jti to make room (that would reopen a replay
+      // window): sweep expired ones, then refuse when still full.
+      const uses = [grantUse, confirmUse].filter(
+        (u): u is { jti: string; exp: number } => u !== null,
+      );
+      if (uses.length > 0) {
+        sweepExpired(consumed, (exp) => exp, now());
+        if (consumed.size + uses.length > maxEntries) {
+          return refuse(
+            'replay-cache-full',
+            req.rpc_id,
+            'host single-use replay cache is full; retry after outstanding grants or tickets expire',
+          );
+        }
+        for (const u of uses) consumed.set(u.jti, u.exp * 1000);
+      }
 
       if (idemKey !== undefined) {
         const result = dispatch(req, def);
-        const entry: IdempotencyEntry = { fingerprint, expiresAt: now() + ttl, result };
-        setCapped(cache, idemKey, entry, maxEntries);
+        const entry: IdempotencyEntry = {
+          fingerprint,
+          expiresAt: now() + ttl,
+          result,
+          jtis: uses.map((u) => u.jti),
+        };
+        setCapped(cache, idemKey, entry, maxEntries, (e) => e.expiresAt, now());
         try {
           return ok(await result, false);
         } catch (err) {
