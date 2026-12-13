@@ -40,6 +40,20 @@ const LEGACY_TOOL_NAMES = [
   'cleo_sentient_propose_enable',
 ] as const;
 
+/** Unified MCP Hub Phase 1.6 (§5.1): 6 reads, 3 writes, 1 approval-gated. */
+const PHASE_1_6_TASK_TOOL_NAMES = [
+  'cleo_tasks_find',
+  'cleo_tasks_show',
+  'cleo_tasks_list',
+  'cleo_tasks_tree',
+  'cleo_tasks_blockers',
+  'cleo_tasks_next',
+  'cleo_tasks_add',
+  'cleo_tasks_complete',
+  'cleo_tasks_cancel',
+  'cleo_tasks_delete',
+] as const;
+
 describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
   it('exposes ONLY operations that opt in via mcpExposed: true', () => {
     for (const op of exposedOperations()) {
@@ -47,11 +61,31 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     }
   });
 
-  it('generated tool SET is identical to the legacy standalone adapter (no behavior change)', () => {
+  it('generated tool SET is the legacy sentient trio + the Phase 1.6 tasks set (13 tools)', () => {
     const names = buildToolsList()
       .map((t) => t.name)
       .sort();
-    expect(names).toEqual([...LEGACY_TOOL_NAMES].sort());
+    expect(names).toEqual([...LEGACY_TOOL_NAMES, ...PHASE_1_6_TASK_TOOL_NAMES].sort());
+    expect(names).toHaveLength(13);
+  });
+
+  it('tool names are unique and MCP-safe (zero drift between ops and names)', () => {
+    const names = buildToolsList().map((t) => t.name);
+    expect(new Set(names).size).toBe(names.length);
+    for (const n of names) expect(n).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+  });
+
+  it('only tasks.delete is approval-gated', () => {
+    const gated = exposedOperations()
+      .filter((op) => op.mcpApprovalRequired === true)
+      .map((op) => operationToToolName(op));
+    expect(gated).toEqual(['cleo_tasks_delete']);
+  });
+
+  it('never exposes secret-bearing entity domains', () => {
+    for (const op of exposedOperations()) {
+      expect(['account', 'provider', 'model', 'profile']).not.toContain(op.domain);
+    }
   });
 
   it('each tool carries a description + an object inputSchema', () => {

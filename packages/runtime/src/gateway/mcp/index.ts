@@ -23,6 +23,27 @@
  */
 
 export {
+  CLEO_RPC_IDEMPOTENCY_TTL_MS,
+  CLEO_RPC_VERSION,
+  CLEO_SCOPE_READ,
+  CLEO_SCOPE_WRITE,
+  type CleoRpcAsk,
+  type CleoRpcCaller,
+  type CleoRpcError,
+  type CleoRpcHandler,
+  type CleoRpcHandlerOptions,
+  type CleoRpcMutationGrant,
+  type CleoRpcOk,
+  type CleoRpcRefusal,
+  type CleoRpcRefused,
+  type CleoRpcRequest,
+  type CleoRpcResponse,
+  createCleoRpcHandler,
+  type MutationGrantVerifier,
+  type ParseResult as CleoRpcParseResult,
+  parseCleoRpcRequest,
+} from './cleo-rpc.js';
+export {
   callTool,
   type McpServerOptions,
   startMcpServer,
