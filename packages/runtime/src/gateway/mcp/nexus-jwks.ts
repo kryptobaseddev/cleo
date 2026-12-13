@@ -24,21 +24,81 @@
  * `exp` / `nbf` / `iat`. The handler then binds the returned claims to the
  * request (op, args hash, caller, org, project, single-use jti).
  *
- * Zero dependencies: `node:crypto` Ed25519 and `fetch`. The verifiers never
- * throw; every failure is `null`, and unexpected errors (key fetch, crypto)
- * go only to the optional `onError` callback.
+ * Zero dependencies: `node:crypto` Ed25519 and `fetch`. Every rejection is
+ * `null`, and unexpected errors (key fetch, crypto) go only to the optional
+ * `onError` callback. The ONE thing the verifiers throw is
+ * {@link CleoRpcKeySourceUnavailableError}, when no usable key set is loaded
+ * (never fetched, or the last good set is past its stale-if-error window):
+ * that is a transient outage, not a bad token, so the handler re-throws it and
+ * the host listener retries the mail later instead of dropping it (PR #3107 B2).
+ *
+ * Sender keys ({@link NexusCleoRpcVerifiers.getSenderKeyIds}): Nexus signs its
+ * `cleo-rpc@nexus-<org slug>` request mail with the SAME relay key (cleo-nexus
+ * `apps/api/src/mcp/cleo-tools.ts` roundTrip: `signer_fp: signer.kid`,
+ * `sender_verification: 'cloud-delegated'`). A verified AgentMBX envelope
+ * names its signing key as `sig.key` = the AgentMBX fingerprint of the
+ * signing host's public key (agentmbx `src/crypto.ts` fingerprint: first 16
+ * hex chars of sha256(raw key), grouped `xxxx-xxxx-xxxx-xxxx`). Each published
+ * key therefore yields three accepted ids, all derived from its `x`: the kid,
+ * the Nexus fingerprint (first 16 base64url chars of sha256(raw key), the
+ * `nx-` / `dev-` kid suffix and the cloud-identity `signer_fp` format) and
+ * the AgentMBX fingerprint.
  *
  * @task T14846
  */
 
-import { createPublicKey, verify as edVerify, type KeyObject } from 'node:crypto';
-import type {
-  CleoRpcConfirmClaims,
-  CleoRpcGrantClaims,
-  CleoRpcMutationGrant,
-  ConfirmTicketVerifier,
-  MutationGrantVerifier,
+import { createHash, createPublicKey, verify as edVerify, type KeyObject } from 'node:crypto';
+import {
+  type CleoRpcConfirmClaims,
+  type CleoRpcGrantClaims,
+  CleoRpcKeySourceUnavailableError,
+  type CleoRpcMutationGrant,
+  type ConfirmTicketVerifier,
+  isCleoRpcKeySourceUnavailable,
+  type MutationGrantVerifier,
 } from './cleo-rpc.js';
+
+/**
+ * The Nexus signer fingerprint of a raw Ed25519 public key: the first 16
+ * base64url characters of its sha256 (cleo-nexus `signerFingerprint` in
+ * `services/cloud-identities.ts`, and the suffix of relay kids
+ * `nx-<fp>` / `dev-<fp>` in `services/relay-signing.ts`).
+ *
+ * @param raw - The 32-byte public key.
+ * @returns The 16-character fingerprint.
+ */
+export function nexusSignerFingerprint(raw: Uint8Array): string {
+  return createHash('sha256').update(raw).digest('base64url').slice(0, 16);
+}
+
+/**
+ * The AgentMBX key fingerprint of a raw public key, as a verified envelope
+ * carries it in `sig.key`: the first 16 hex characters of its sha256, grouped
+ * by four (agentmbx `src/crypto.ts` `fingerprint`).
+ *
+ * @param raw - The 32-byte public key.
+ * @returns E.g. `1a2b-3c4d-5e6f-7a8b`.
+ */
+export function agentMbxKeyFingerprint(raw: Uint8Array): string {
+  const h = createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  return [h.slice(0, 4), h.slice(4, 8), h.slice(8, 12), h.slice(12, 16)].join('-');
+}
+
+/**
+ * Every id one published relay key may appear as on request mail: its kid,
+ * its Nexus fingerprint and its AgentMBX fingerprint (all derived from `x`,
+ * so none can be claimed without the key).
+ *
+ * @param kid - The published kid.
+ * @param key - The Ed25519 public key.
+ * @returns The ids (deduplicated, kid first).
+ */
+export function nexusRelaySenderKeyIds(kid: string, key: KeyObject): string[] {
+  const x = key.export({ format: 'jwk' }).x;
+  if (typeof x !== 'string') return [kid];
+  const raw = Buffer.from(x, 'base64url');
+  return [...new Set([kid, nexusSignerFingerprint(raw), agentMbxKeyFingerprint(raw)])];
+}
 
 /** Where Nexus publishes its relay key set, relative to the API URL. */
 export const NEXUS_RELAY_KEYS_PATH = '/.well-known/nexus-relay-keys.json';
@@ -178,6 +238,17 @@ export interface NexusCleoRpcVerifiers {
    * relay kids are picked up from the cached key set without a host restart.
    */
   getAllowedSenderKeyIds(): Promise<string[]>;
+  /**
+   * Every accepted sender id of the currently published keys (active and
+   * retired): per key its kid, Nexus fingerprint and AgentMBX fingerprint
+   * ({@link nexusRelaySenderKeyIds}), for
+   * `allowedSenderKeyIds: () => nexus.getSenderKeyIds()`. Unlike
+   * {@link getAllowedSenderKeyIds} it THROWS
+   * {@link CleoRpcKeySourceUnavailableError} when no usable key set is loaded,
+   * so a key-set outage defers requests instead of refusing them. A key set
+   * that loaded with no usable keys yields `[]` (nobody is trusted).
+   */
+  getSenderKeyIds(): Promise<string[]>;
   /** Verify one compact JWS of the given `typ` (header, signature, iss, time claims). */
   verifyCompact(token: string, typ: NexusCleoRpcTyp): Promise<NexusJwsResult>;
   /** Force a key-set fetch now (still rate-limited). True when a fresh set was loaded. */
@@ -318,7 +389,8 @@ export function parseNexusRelayKeySet(body: unknown): Map<string, KeyObject> | n
  * @param options - Nexus URL, optional key-set URL, `fetch`, clock, cache and skew settings.
  * @returns Verifiers that plug into {@link createCleoRpcHandler}, plus key helpers.
  * @throws TypeError when `nexusApiUrl` or `keysUrl` is missing, not a URL, or not HTTPS
- *   (configuration errors only; verification never throws).
+ *   (configuration errors only; verification throws only
+ *   {@link CleoRpcKeySourceUnavailableError} when no key set is loaded).
  *
  * @example
  * const nexus = createNexusCleoRpcVerifiers({ nexusApiUrl: 'https://api.cleonexus.example' });
@@ -415,8 +487,21 @@ export function createNexusCleoRpcVerifiers(
     return keys;
   };
 
+  /** Like {@link currentKeys}, but throws when no usable key set is loaded (transient). */
+  const loadedKeys = async (): Promise<Map<string, KeyObject>> => {
+    if (loadedAt === null || now() - loadedAt >= ttl) await refresh();
+    if (loadedAt === null || now() - loadedAt >= ttl + maxStale) {
+      throw new CleoRpcKeySourceUnavailableError(
+        loadedAt === null
+          ? 'the Nexus relay key set has not been loaded yet'
+          : 'the Nexus relay key set is stale and could not be refreshed',
+      );
+    }
+    return keys;
+  };
+
   const keyFor = async (kid: string): Promise<KeyObject | null> => {
-    const set = await currentKeys();
+    const set = await loadedKeys();
     const hit = set.get(kid);
     if (hit) return hit;
     // Unknown kid: maybe a rotation we have not seen. One rate-limited refresh.
@@ -464,6 +549,7 @@ export function createNexusCleoRpcVerifiers(
       }
       return { ok: true, header: { alg: 'EdDSA', typ, kid: header.kid }, claims };
     } catch (error) {
+      if (isCleoRpcKeySourceUnavailable(error)) throw error;
       report({ stage: 'verify', error });
       return fail('malformed');
     }
@@ -538,6 +624,13 @@ export function createNexusCleoRpcVerifiers(
     refresh,
     async getAllowedSenderKeyIds(): Promise<string[]> {
       return [...(await currentKeys()).keys()];
+    },
+    async getSenderKeyIds(): Promise<string[]> {
+      const out = new Set<string>();
+      for (const [kid, key] of await loadedKeys()) {
+        for (const id of nexusRelaySenderKeyIds(kid, key)) out.add(id);
+      }
+      return [...out];
     },
   };
 }

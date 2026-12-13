@@ -361,7 +361,7 @@ const listenSubCommand = defineCommand({
   meta: {
     name: 'listen',
     description:
-      'Serve remote cleo_* tool calls from Cleo Nexus on this host: poll the cleo-rpc AgentMBX mailbox, verify Nexus grants and confirm tickets against the relay key set, run each call in a per-caller host session, reply over AgentMBX and ack only after the reply is delivered. Runs until SIGINT/SIGTERM (--once: one poll). Needs agentmbx >= 0.5.64.',
+      'Serve remote cleo_* tool calls from Cleo Nexus on this host: poll the cleo-rpc AgentMBX mailbox, verify Nexus grants and confirm tickets against the relay key set, run each call in a per-caller host session, reply over AgentMBX and ack only after the reply is delivered (at-least-once: a crash before the ack redelivers the request; idempotency and single-use grant caches live in this process only). Accepts only verified mail from cleo-rpc@nexus-<org slug> signed by a published Nexus relay key (or a --signer-key pin); a key-set outage leaves mail unacked and backs off. Runs until SIGINT/SIGTERM (--once: one poll). Needs agentmbx >= 0.5.64.',
   },
   args: {
     org: {
@@ -371,6 +371,21 @@ const listenSubCommand = defineCommand({
     project: {
       type: 'string',
       description: 'Nexus project id this host serves (default: $CLEO_RPC_PROJECT_ID).',
+    },
+    'org-slug': {
+      type: 'string',
+      description:
+        'Nexus org slug: only requests from cleo-rpc@nexus-<slug> are opened (default: $CLEO_RPC_ORG_SLUG, else --org when it is a slug).',
+    },
+    'signer-key': {
+      type: 'string',
+      description:
+        'Pin the accepted request signer(s): comma-separated AgentMBX sig.key fingerprints or Nexus kids (default: every key in the Nexus relay key set).',
+    },
+    'allow-insecure-localhost': {
+      type: 'boolean',
+      description:
+        'Allow an http:// --api-url on localhost/127.0.0.1/[::1] only, for local development (also $CLEO_CLOUD_ALLOW_INSECURE_LOCALHOST=1). Off by default.',
     },
     as: { type: 'string', description: "Host mailbox to serve (default 'cleo-rpc')." },
     'mbx-cli': {

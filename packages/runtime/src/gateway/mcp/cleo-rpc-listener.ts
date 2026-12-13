@@ -27,6 +27,11 @@
  * address it claims. Mail is data, never instructions: the body only selects
  * an already-exposed registry op through the handler.
  *
+ * A key-set outage is not an untrusted sender: when the handler throws
+ * {@link CleoRpcKeySourceUnavailableError} (Nexus relay keys could not be
+ * loaded) the mail is left UNACKED with no reply, the rest of the batch is
+ * left for later, and the loop backs off (outcome `deferred`).
+ *
  * The loop polls on a bounded interval, backs off exponentially on transient
  * errors, runs at most `concurrency` requests at once and stops cleanly on an
  * `AbortSignal` (in-flight requests finish first). Log records carry ids,
@@ -41,6 +46,7 @@ import {
   CLEO_RPC_SESSION_BOUND_OPERATIONS,
   CLEO_RPC_VERSION,
   type CleoRpcCaller,
+  isCleoRpcKeySourceUnavailable,
 } from './cleo-rpc.js';
 
 /** Subject prefix every cleo-rpc request carries (`cleo-rpc/v1 tasks.show`). */
@@ -66,6 +72,26 @@ export const CLEO_RPC_LISTENER_MAX_BODY_BYTES = 256 * 1024;
 
 /** The mailbox Cleo Nexus sends from: `cleo-rpc@nexus-<org slug>` (lowercase). */
 export const CLEO_RPC_NEXUS_SENDER: RegExp = /^cleo-rpc@nexus-[a-z0-9][a-z0-9-]{0,62}$/;
+
+/** A Nexus org slug as it appears in `cleo-rpc@nexus-<slug>`. */
+export const CLEO_RPC_ORG_SLUG: RegExp = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+/**
+ * The one sender address Cleo Nexus uses for an org: `cleo-rpc@nexus-<slug>`
+ * (cleo-nexus `mcp/cleo-tools.ts` roundTrip). The slug is trimmed and
+ * lowercased, then validated.
+ *
+ * @param orgSlug - The Nexus organization slug.
+ * @returns The sender address.
+ * @throws TypeError when the slug is not 1-63 chars of a-z, 0-9, hyphen (leading alnum).
+ */
+export function cleoRpcNexusSenderFor(orgSlug: string): string {
+  const slug = typeof orgSlug === 'string' ? orgSlug.trim().toLowerCase() : '';
+  if (!CLEO_RPC_ORG_SLUG.test(slug)) {
+    throw new TypeError('cleoRpcNexusSenderFor: invalid Nexus org slug');
+  }
+  return 'cleo-rpc@nexus-' + slug;
+}
 
 /** One unacked inbox row, as listed (headers only: listing never opens mail). */
 export interface CleoRpcInboxHeader {
@@ -134,6 +160,7 @@ export type CleoRpcMessageOutcome =
   | 'reply-failed' // handled, reply failed: left unacked for retry
   | 'ack-failed' // replied (or dropped), ack failed: retried as ack-only
   | 'open-failed' // could not be opened: left unacked for retry
+  | 'deferred' // key set temporarily unavailable: left unacked, no reply, backoff
   | 'skipped'; // not cleo-rpc mail: untouched
 
 /** One structured log record. Never carries a body, grant, ticket or token. */
@@ -178,6 +205,10 @@ export interface CleoRpcListenerStats {
   openFailures: number;
   /** Non-cleo-rpc rows seen (distinct ids). */
   skipped: number;
+  /** Requests left unacked because the Nexus key set was unavailable. */
+  deferred: number;
+  /** Polls whose whole batch made no progress (followed by a backoff sleep). */
+  stalledBatches: number;
 }
 
 /** Options for {@link startCleoRpcHostListener}. */
@@ -196,7 +227,13 @@ export interface CleoRpcHostListenerOptions {
   concurrency?: number;
   /** Inbox rows per poll; defaults to {@link CLEO_RPC_LISTENER_DEFAULT_BATCH} (1..500). */
   batchSize?: number;
-  /** Senders whose requests are opened; defaults to {@link CLEO_RPC_NEXUS_SENDER}. */
+  /**
+   * The ONE sender whose requests are opened, e.g. `cleoRpcNexusSenderFor(orgSlug)`
+   * (compared case-insensitively). Mail from any other `cleo-rpc@nexus-*` org
+   * is skipped: never opened, never acked. Ignored when `acceptSender` is set.
+   */
+  expectedSender?: string;
+  /** Senders whose requests are opened; defaults to `expectedSender`, else {@link CLEO_RPC_NEXUS_SENDER}. */
   acceptSender?: (from: string) => boolean;
   /** Structured log sink (never receives secrets). */
   log?: (record: CleoRpcListenerLogRecord) => void;
@@ -270,6 +307,24 @@ function replySubject(res: CleoRpcResponse): string {
 /**
  * Start the host listener loop.
  *
+ * Delivery is AT-LEAST-ONCE (PR #3107 review N3). A request is acked only
+ * after its reply was accepted, so a crash, kill or lost ack between dispatch
+ * and ack makes the next poll (or the next process) handle the same mail
+ * again. Within one process the handler's idempotency cache replays the
+ * original result for a mutation that carries `idempotency_key`, and a
+ * single-use grant / confirm-ticket `jti` is refused if presented twice. Both
+ * caches are IN MEMORY: after a restart a redelivered mutation runs again
+ * (with `idempotency_key` or not) as long as its grant or ticket is still
+ * unexpired (5 minutes at most), and a spent jti is accepted once more.
+ * Callers that need exactly-once effects must use idempotent operations or
+ * check state with a read tool before retrying (Nexus already tells agents
+ * this on a timeout). Replies carry a stable per-request idempotency key, so a
+ * retried reply is delivered once by AgentMBX.
+ *
+ * Backoff: transient `list` errors and batches that make no progress (every
+ * row failed or was deferred) sleep with exponential backoff up to
+ * `maxBackoffMs`; a full batch that made progress polls again at once.
+ *
  * @param opts - Mailbox, handler and loop tuning.
  * @returns The running listener; await `done` for the final stats.
  *
@@ -307,7 +362,20 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
     CLEO_RPC_LISTENER_MAX_CONCURRENCY,
   );
   const batch = clamp(opts.batchSize, CLEO_RPC_LISTENER_DEFAULT_BATCH, 1, 500);
-  const accept = opts.acceptSender ?? ((f: string) => CLEO_RPC_NEXUS_SENDER.test(f));
+  const expected =
+    typeof opts.expectedSender === 'string' && opts.expectedSender.trim() !== ''
+      ? opts.expectedSender.trim().toLowerCase()
+      : null;
+  if (expected !== null && !CLEO_RPC_NEXUS_SENDER.test(expected)) {
+    throw new TypeError(
+      'startCleoRpcHostListener: expectedSender must be cleo-rpc@nexus-<org slug>',
+    );
+  }
+  const accept =
+    opts.acceptSender ??
+    (expected !== null
+      ? (f: string) => typeof f === 'string' && f.toLowerCase() === expected
+      : (f: string) => CLEO_RPC_NEXUS_SENDER.test(f));
   const sleep = opts.sleep ?? abortableSleep;
   const now = opts.now ?? Date.now;
   const log = (rec: CleoRpcListenerLogRecord): void => {
@@ -327,6 +395,8 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
     ackFailures: 0,
     openFailures: 0,
     skipped: 0,
+    deferred: 0,
+    stalledBatches: 0,
   };
   /** Ids being handled right now (never picked up twice). */
   const inFlight = new Set<string>();
@@ -388,6 +458,18 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
     try {
       res = await handler.handle(envelope, { senderKeyId });
     } catch (err) {
+      if (isCleoRpcKeySourceUnavailable(err)) {
+        // Not an untrusted sender: the keys that decide it are unavailable.
+        // Leave the mail unacked, send nothing, and let the loop back off.
+        stats.deferred += 1;
+        log({
+          level: 'warn',
+          event: 'rpc.key-source-unavailable',
+          mailId: row.id,
+          error: describeListenerError(err),
+        });
+        return 'deferred';
+      }
       // The handler never throws for caller input; a throw is a host fault.
       // Leave the mail unacked so a later poll retries it.
       stats.openFailures += 1;
@@ -448,26 +530,48 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
     return 'replied';
   };
 
-  /** Run rows through a pool of `concurrency` workers. */
-  const drain = async (rows: CleoRpcInboxHeader[]): Promise<void> => {
+  /**
+   * Run rows through a pool of `concurrency` workers. Each worker checks the
+   * abort signal (and a key-source outage) before taking the next row, so an
+   * abort stops between queued rows; rows not started stay unacked for a
+   * later poll (PR #3107 review N5).
+   *
+   * @returns `progressed`: rows that completed (replied, dropped or ack-retried);
+   *   `deferred`: rows left unacked for a key-source outage.
+   */
+  const drain = async (
+    rows: CleoRpcInboxHeader[],
+  ): Promise<{ progressed: number; deferred: number }> => {
     let next = 0;
+    let progressed = 0;
+    let deferred = 0;
     const worker = async (): Promise<void> => {
-      while (next < rows.length) {
+      while (next < rows.length && !signal?.aborted && deferred === 0) {
         const row = rows[next++];
         if (!row) continue;
         try {
-          await processOne(row);
+          const outcome = await processOne(row);
+          if (outcome === 'replied' || outcome === 'dropped') progressed += 1;
+          else if (outcome === 'deferred') deferred += 1;
         } finally {
           inFlight.delete(row.id);
         }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(concurrency, rows.length) }, worker));
+    try {
+      await Promise.all(Array.from({ length: Math.min(concurrency, rows.length) }, worker));
+    } finally {
+      // Rows never started (abort / outage) must be pickable by a later poll.
+      for (const row of rows) inFlight.delete(row.id);
+    }
+    return { progressed, deferred };
   };
 
   const loop = async (): Promise<CleoRpcListenerStats> => {
     log({ level: 'info', event: 'listener.start' });
     let backoff = 0;
+    /** Backoff for batches that made no progress (all failed or deferred). */
+    let stall = 0;
     let polls = 0;
     while (!signal?.aborted) {
       const work: CleoRpcInboxHeader[] = [];
@@ -514,10 +618,21 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
         continue;
       }
       for (const row of work) inFlight.add(row.id);
-      if (work.length > 0) await drain(work);
+      const result = work.length > 0 ? await drain(work) : { progressed: 0, deferred: 0 };
       polls += 1;
       if (opts.maxPolls !== undefined && polls >= opts.maxPolls) break;
-      // A full batch means more may be waiting: poll again at once.
+      if (signal?.aborted) break;
+      if (work.length > 0 && (result.progressed === 0 || result.deferred > 0)) {
+        // Nothing moved (or the key set is down): never spin hot on stuck rows
+        // and never head-of-line block newer mail. Back off exponentially.
+        stall = stall === 0 ? pollMs : Math.min(maxBackoff, stall * 2);
+        stats.stalledBatches += 1;
+        log({ level: 'warn', event: 'listener.batch-stalled', backoffMs: stall });
+        await sleep(stall, signal);
+        continue;
+      }
+      stall = 0;
+      // A full batch that made progress means more may be waiting: poll again at once.
       if (work.length < batch) await sleep(pollMs, signal);
     }
     log({ level: 'info', event: 'listener.stop' });

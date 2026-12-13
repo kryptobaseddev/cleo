@@ -6,13 +6,32 @@
  * dependency on agentmbx: the CLI loads `agentmbx/core` at run time and passes the
  * opened mailbox here, and tests pass a double (no test ever opens `~/.agentmbx`).
  *
- * Sender authentication: the adapter only reports a `senderKeyId` the local
- * agentmbx node VERIFIED. A message counts as verified when its stored trust is
- * `verified` (the node checked the envelope signature on receipt) and its
- * envelope marks a `cloud-delegated` sender with a `signer_fp` (the Nexus
- * relay signing kid). Anything else yields `null`, so the handler refuses it as
- * an unauthenticated sender. Hosts on a transport that proves the signer some
- * other way pass `senderKeyIdOf`.
+ * Sender authentication (PR #3107 review B1): the adapter only reports a
+ * `senderKeyId` the local agentmbx node VERIFIED, read from the fields a real
+ * stored AgentMBX v3 envelope carries (agentmbx `src/envelope.ts` `Envelope`,
+ * `src/node.ts` receive):
+ *
+ *   - `trust === 'verified'`: the node checked `envelope.sig` on receipt
+ *     against the APPROVED paired host `sig.host` (receive refuses mail whose
+ *     `sig.host` is not the relaying peer or whose `from` is not `@sig.host`);
+ *   - `envelope.sig = { alg: 'ed25519', host, key, value }`, where `sig.key`
+ *     is the AgentMBX fingerprint of that host's public key (16 hex chars of
+ *     sha256, grouped `xxxx-xxxx-xxxx-xxxx`). This is the primary sender id,
+ *     and `envelope.from` must be an address at `sig.host`;
+ *   - `envelope.meta.sender_verification`, when present, must be
+ *     `cloud-delegated` (`unverified` / `leased` senders are refused). AgentMBX
+ *     main does not write `cloud-delegated` yet; absence is allowed because
+ *     the signature check above is what proves the signer.
+ *
+ * Only when a verified envelope has NO `sig` (a future relay path that
+ * verified a Nexus delegation itself) is `meta.signer_fp` used, and only with
+ * `sender_verification === 'cloud-delegated'`. When `sig` is present,
+ * `meta.signer_fp` is ignored: it is signed by the sending host, so any paired
+ * peer could otherwise claim the Nexus kid. Anything else yields `null` and the
+ * handler refuses it as an unauthenticated sender. The CLI matches the id
+ * against ids derived from the Nexus relay key set (`getSenderKeyIds`: kid,
+ * Nexus fingerprint, AgentMBX fingerprint). Hosts on a transport that proves
+ * the signer some other way pass `senderKeyIdOf`.
  *
  * @task T14849
  * @epic T11666
@@ -79,30 +98,69 @@ export interface AgentMbxCoreRpcMailboxOptions {
 /** AgentMBX idempotency keys are 1-100 characters. */
 const MAX_IDEMPOTENCY_KEY = 100;
 
+/** A verified signer: the key id and (when the envelope was transport-signed) its host. */
+export interface AgentMbxVerifiedSigner {
+  /** `sig.key` (AgentMBX fingerprint), or the delegated `meta.signer_fp`. */
+  keyId: string;
+  /** `sig.host`, e.g. `nexus-acme`; `null` for a delegated `signer_fp`. */
+  host: string | null;
+  /** Which field the key id came from. */
+  source: 'sig.key' | 'meta.signer_fp';
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const cleanId = (v: unknown): v is string =>
+  typeof v === 'string' && v.length > 0 && v.length <= 256 && v === v.trim();
+
 /**
- * The verified Nexus signer kid of a stored message, or `null`.
+ * The verified signer of a stored message, or `null` (see the module doc).
  *
- * @param row - The stored message.
- * @returns The `signer_fp` of a verified cloud-delegated envelope, else `null`.
+ * @param row - The stored message (`trust` and the stored envelope JSON).
+ * @returns The signer, else `null`.
  */
-export function verifiedCloudSignerKeyId(row: AgentMbxRpcMessageRow): string | null {
-  if (row.trust !== 'verified' || typeof row.envelope !== 'string') return null;
+export function verifiedCloudSigner(row: AgentMbxRpcMessageRow): AgentMbxVerifiedSigner | null {
+  if (!row || row.trust !== 'verified' || typeof row.envelope !== 'string') return null;
   let env: unknown;
   try {
     env = JSON.parse(row.envelope) as unknown;
   } catch {
     return null;
   }
-  if (typeof env !== 'object' || env === null) return null;
-  const meta = (env as { meta?: unknown }).meta;
-  if (typeof meta !== 'object' || meta === null) return null;
-  const m = meta as { sender_verification?: unknown; signer_fp?: unknown };
-  if (m.sender_verification !== 'cloud-delegated') return null;
-  return typeof m.signer_fp === 'string' &&
-    m.signer_fp.trim().length > 0 &&
-    m.signer_fp === m.signer_fp.trim()
-    ? m.signer_fp
-    : null;
+  if (!isObj(env)) return null;
+  const meta = isObj(env.meta) ? env.meta : {};
+  const sv = meta.sender_verification;
+  if (sv !== undefined && sv !== 'cloud-delegated') return null;
+  const sig = env.sig;
+  if (sig !== undefined && sig !== null) {
+    if (!isObj(sig)) return null;
+    if (sig.alg !== undefined && sig.alg !== 'ed25519') return null;
+    if (!cleanId(sig.key) || !cleanId(sig.host)) return null;
+    if (typeof sig.value !== 'string' || sig.value.length === 0) return null;
+    if (
+      env.from !== undefined &&
+      (typeof env.from !== 'string' || !env.from.endsWith('@' + sig.host))
+    ) {
+      return null;
+    }
+    return { keyId: sig.key, host: sig.host, source: 'sig.key' };
+  }
+  if (sv === 'cloud-delegated' && cleanId(meta.signer_fp)) {
+    return { keyId: meta.signer_fp, host: null, source: 'meta.signer_fp' };
+  }
+  return null;
+}
+
+/**
+ * The verified sender key id of a stored message, or `null`.
+ *
+ * @param row - The stored message.
+ * @returns `envelope.sig.key` of a verified envelope (or a delegated
+ *   `meta.signer_fp` when there is no `sig`), else `null`.
+ */
+export function verifiedCloudSignerKeyId(row: AgentMbxRpcMessageRow): string | null {
+  return verifiedCloudSigner(row)?.keyId ?? null;
 }
 
 /**

@@ -5,12 +5,14 @@
  * opens ~/.agentmbx, a mbx.db or a real CLEO store.
  */
 
+import { generateKeyPairSync } from 'node:crypto';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import { describe, expect, it } from 'vitest';
 import type { GatewayHandler } from '../../gateway-handler.js';
 import {
   type CleoRpcCaller,
   type CleoRpcHandlerOptions,
+  CleoRpcKeySourceUnavailableError,
   type CleoRpcRequest,
   type CleoRpcResponse,
   createCleoRpcHandler,
@@ -19,6 +21,7 @@ import {
   type AgentMbxRpcCoreMailbox,
   type AgentMbxRpcMessageRow,
   createAgentMbxCoreRpcMailbox,
+  verifiedCloudSigner,
   verifiedCloudSignerKeyId,
 } from '../cleo-rpc-agentmbx.js';
 import {
@@ -27,10 +30,17 @@ import {
   type CleoRpcListenerLogRecord,
   type CleoRpcListenerMailbox,
   type CleoRpcReplyInput,
+  cleoRpcNexusSenderFor,
   createCleoRpcSessionResolver,
   isCleoRpcRequestHeader,
   startCleoRpcHostListener,
 } from '../cleo-rpc-listener.js';
+import {
+  agentMbxKeyFingerprint,
+  createNexusCleoRpcVerifiers,
+  type NexusFetch,
+  nexusSignerFingerprint,
+} from '../nexus-jwks.js';
 
 const ORG = 'org-a';
 const PROJ = 'proj-1';
@@ -626,5 +636,420 @@ describe('agentmbx/core adapter', () => {
       failed: [{ id: 'm1', code: 'STORE_BUSY', message: 'busy' }],
     });
     await expect(createAgentMbxCoreRpcMailbox(mbx).ack('m1')).rejects.toThrow(/STORE_BUSY/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PR #3107 review fixes (B1, B2, N1, N2, N5)
+// ---------------------------------------------------------------------------
+
+/** A real Ed25519 relay key, published the way cleo-nexus relayKeySet does. */
+function relayKey(kidPrefix = 'nx') {
+  const { publicKey } = generateKeyPairSync('ed25519');
+  const x = publicKey.export({ format: 'jwk' }).x as string;
+  const raw = Buffer.from(x, 'base64url');
+  const fp = nexusSignerFingerprint(raw);
+  return {
+    x,
+    kid: kidPrefix + '-' + fp,
+    nexusFp: fp,
+    sigKey: agentMbxKeyFingerprint(raw),
+    jwk: {
+      kid: kidPrefix + '-' + fp,
+      kty: 'OKP',
+      crv: 'Ed25519',
+      alg: 'EdDSA',
+      use: 'sig',
+      x,
+      status: 'active',
+    },
+  };
+}
+
+/** A key-set fetch double: serves `keys`, or throws while `down` is set. */
+function jwksFetch(keys: unknown[]) {
+  const state = { down: false, calls: 0 };
+  const fetch: NexusFetch = async () => {
+    state.calls += 1;
+    if (state.down) throw new Error('ECONNREFUSED');
+    const text = JSON.stringify({ keys });
+    return { ok: true, status: 200, text: async () => text };
+  };
+  return { fetch, state };
+}
+
+/** A stored agentmbx row exactly as a v3 envelope from Nexus arrives (no meta.signer_fp). */
+function realRow(
+  sigKey: string,
+  over: Partial<AgentMbxRpcMessageRow> = {},
+  env: Record<string, unknown> = {},
+): AgentMbxRpcMessageRow {
+  return {
+    id: 'm1',
+    body: JSON.stringify(request()),
+    trust: 'verified',
+    thread: 't1',
+    envelope: JSON.stringify({
+      v: 3,
+      id: 'm1',
+      ts: '2026-12-12T00:00:00.000Z',
+      from: NEXUS,
+      to: ['cleo-rpc@mac-mini'],
+      thread: 't1',
+      reply_to: null,
+      kind: 'request',
+      subject: 'cleo-rpc/v1 tasks.show',
+      body: '',
+      needs_reply: true,
+      refs: [],
+      meta: {
+        mentions: [],
+        directives: [],
+        tags: [],
+        task_refs: [],
+        sender_verification: 'cloud-delegated',
+      },
+      authority: null,
+      enc: null,
+      sig: { alg: 'ed25519', host: 'nexus-acme', key: sigKey, value: 'c2lnbmF0dXJl' },
+      ...env,
+    }),
+    ...over,
+  };
+}
+
+/** An agentmbx/core mailbox double holding stored rows. */
+function coreBox(rows: AgentMbxRpcMessageRow[], from = NEXUS) {
+  const acked = new Set<string>();
+  const sent: { to: string; replyTo?: string }[] = [];
+  const mbx: AgentMbxRpcCoreMailbox = {
+    inbox: () =>
+      rows
+        .filter((r) => !acked.has(r.id))
+        .map((r) => ({ id: r.id, from, subject: 'cleo-rpc/v1 tasks.show', kind: 'request' })),
+    read: (id) => {
+      const message = rows.find((r) => r.id === id);
+      if (!message) throw new Error('no such message');
+      return { message };
+    },
+    send: (input) => {
+      sent.push(input);
+      return { id: 'reply-' + (input.replyTo ?? '') };
+    },
+    ack: (ids) => {
+      for (const id of ids) acked.add(id);
+      return { acked: ids, failed: [] };
+    },
+  };
+  return { mbx, acked, sent };
+}
+
+describe('B1: sender auth from real AgentMBX envelopes', () => {
+  const key = relayKey();
+
+  it('agentMbxKeyFingerprint matches the agentmbx format (16 hex, grouped by 4)', () => {
+    expect(key.sigKey).toMatch(/^[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}$/);
+    expect(key.nexusFp).toMatch(/^[A-Za-z0-9_-]{16}$/);
+  });
+
+  it.each([
+    [
+      'real verified envelope (sig.key, cloud-delegated, no meta.signer_fp)',
+      realRow(key.sigKey),
+      key.sigKey,
+    ],
+    [
+      'no sender_verification (agentmbx main today)',
+      realRow(key.sigKey, {}, { meta: { mentions: [] } }),
+      key.sigKey,
+    ],
+    [
+      'sig present: a sender-asserted meta.signer_fp is ignored',
+      realRow(
+        key.sigKey,
+        {},
+        { meta: { sender_verification: 'cloud-delegated', signer_fp: key.kid } },
+      ),
+      key.sigKey,
+    ],
+    ['local trust', realRow(key.sigKey, { trust: 'local' }), null],
+    ['legacy trust', realRow(key.sigKey, { trust: 'legacy' }), null],
+    [
+      'unverified sender',
+      realRow(key.sigKey, {}, { meta: { sender_verification: 'unverified' } }),
+      null,
+    ],
+    ['leased sender', realRow(key.sigKey, {}, { meta: { sender_verification: 'leased' } }), null],
+    [
+      'sig.host is not the from host',
+      realRow(key.sigKey, {}, { from: 'cleo-rpc@evil-host' }),
+      null,
+    ],
+    [
+      'non-ed25519 sig',
+      realRow(
+        key.sigKey,
+        {},
+        { sig: { alg: 'rsa', host: 'nexus-acme', key: key.sigKey, value: 'x' } },
+      ),
+      null,
+    ],
+    [
+      'sig without value',
+      realRow(key.sigKey, {}, { sig: { alg: 'ed25519', host: 'nexus-acme', key: key.sigKey } }),
+      null,
+    ],
+  ])('verifiedCloudSignerKeyId: %s', (_n, r, want) => {
+    expect(verifiedCloudSignerKeyId(r)).toBe(want);
+  });
+
+  it('reports the signing host and source', () => {
+    expect(verifiedCloudSigner(realRow(key.sigKey))).toEqual({
+      keyId: key.sigKey,
+      host: 'nexus-acme',
+      source: 'sig.key',
+    });
+  });
+
+  it('getSenderKeyIds derives kid, Nexus fp and AgentMBX fp from each published x', async () => {
+    const { fetch } = jwksFetch([key.jwk]);
+    const nexus = createNexusCleoRpcVerifiers({ nexusApiUrl: 'https://api.cleocode.dev', fetch });
+    expect(await nexus.getSenderKeyIds()).toEqual([key.kid, key.nexusFp, key.sigKey]);
+    // Back-compat: the grant/ticket kid list is unchanged.
+    expect(await nexus.getAllowedSenderKeyIds()).toEqual([key.kid]);
+  });
+
+  it('end to end: a real envelope signed by the published relay key is replied; a wrong key is dropped', async () => {
+    const other = relayKey();
+    const { fetch } = jwksFetch([key.jwk]);
+    const nexus = createNexusCleoRpcVerifiers({ nexusApiUrl: 'https://api.cleocode.dev', fetch });
+    const { handler, calls } = fakeGateway();
+    const good = realRow(key.sigKey, { id: 'good' });
+    const bad = realRow(other.sigKey, {
+      id: 'bad',
+      body: JSON.stringify(request({ rpc_id: 'rpc-bad' })),
+    });
+    const box = coreBox([good, bad]);
+    const stats = await startCleoRpcHostListener({
+      mailbox: createAgentMbxCoreRpcMailbox(box.mbx),
+      handler: rpcHandler(handler, { allowedSenderKeyIds: () => nexus.getSenderKeyIds() }),
+      expectedSender: NEXUS,
+      concurrency: 1,
+      maxPolls: 1,
+      sleep: noSleep,
+    }).done;
+    expect(stats).toMatchObject({ replied: 1, dropped: 1, deferred: 0 });
+    expect(calls).toHaveLength(1);
+    expect(box.sent).toHaveLength(1);
+    expect(box.sent[0]).toMatchObject({ to: NEXUS, replyTo: 'good' });
+    expect([...box.acked].sort()).toEqual(['bad', 'good']);
+  });
+});
+
+describe('B2: a key-set outage never acks and drops real requests', () => {
+  const key = relayKey();
+
+  it('JWKS fetch fails -> mail stays unacked, no reply, listener backs off', async () => {
+    const { fetch, state } = jwksFetch([key.jwk]);
+    state.down = true;
+    let t = 0;
+    const nexus = createNexusCleoRpcVerifiers({
+      nexusApiUrl: 'https://api.cleocode.dev',
+      fetch,
+      now: () => t,
+      minRefreshIntervalMs: 0,
+    });
+    const { handler, calls } = fakeGateway();
+    const box = coreBox([realRow(key.sigKey, { id: 'a' }), realRow(key.sigKey, { id: 'b' })]);
+    const sleeps: number[] = [];
+    const logs: CleoRpcListenerLogRecord[] = [];
+    const stats = await startCleoRpcHostListener({
+      mailbox: createAgentMbxCoreRpcMailbox(box.mbx),
+      handler: rpcHandler(handler, { allowedSenderKeyIds: () => nexus.getSenderKeyIds() }),
+      pollIntervalMs: 100,
+      maxBackoffMs: 1000,
+      concurrency: 1,
+      maxPolls: 3,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        t += ms;
+      },
+      log: (r) => logs.push(r),
+    }).done;
+    expect(calls).toHaveLength(0);
+    expect(box.sent).toHaveLength(0);
+    expect(box.acked.size).toBe(0);
+    // One deferral per poll: the rest of the batch waits for the keys.
+    expect(stats).toMatchObject({ deferred: 3, dropped: 0, replied: 0, stalledBatches: 2 });
+    expect(sleeps).toEqual([100, 200]);
+    expect(logs.some((l) => l.event === 'rpc.key-source-unavailable')).toBe(true);
+    expect(logs.some((l) => l.event === 'rpc.dropped')).toBe(false);
+
+    // Keys come back: the same mail is now served.
+    state.down = false;
+    const after = await startCleoRpcHostListener({
+      mailbox: createAgentMbxCoreRpcMailbox(box.mbx),
+      handler: rpcHandler(handler, { allowedSenderKeyIds: () => nexus.getSenderKeyIds() }),
+      maxPolls: 1,
+      sleep: noSleep,
+    }).done;
+    expect(after.replied).toBe(2);
+    expect(box.acked.size).toBe(2);
+  });
+
+  it('JWKS loaded, signer key not authorized -> acked and dropped, no reply', async () => {
+    const stranger = relayKey();
+    const { fetch } = jwksFetch([key.jwk]);
+    const nexus = createNexusCleoRpcVerifiers({ nexusApiUrl: 'https://api.cleocode.dev', fetch });
+    const { handler, calls } = fakeGateway();
+    const box = coreBox([realRow(stranger.sigKey, { id: 'x' })]);
+    const stats = await startCleoRpcHostListener({
+      mailbox: createAgentMbxCoreRpcMailbox(box.mbx),
+      handler: rpcHandler(handler, { allowedSenderKeyIds: () => nexus.getSenderKeyIds() }),
+      maxPolls: 1,
+      sleep: noSleep,
+    }).done;
+    expect(stats).toMatchObject({ dropped: 1, deferred: 0, replied: 0 });
+    expect(calls).toHaveLength(0);
+    expect(box.sent).toHaveLength(0);
+    expect(box.acked.has('x')).toBe(true);
+  });
+
+  it('the handler re-throws the outage from a grant verifier too (nothing consumed)', async () => {
+    const { handler, calls } = fakeGateway();
+    const h = rpcHandler(handler, {
+      verifyMutationGrant: async () => {
+        throw new CleoRpcKeySourceUnavailableError();
+      },
+    });
+    await expect(
+      h.handle(
+        request({
+          gateway: 'mutate',
+          operation: 'add',
+          params: { title: 'x' },
+          idempotency_key: 'idem-1',
+          caller: caller({
+            owner_certified: false,
+            mutation_grant: {
+              grant_id: 'g1',
+              expires_at: new Date(Date.now() + 60_000).toISOString(),
+              signature: 'a.b.c',
+            },
+          }),
+        }),
+        { senderKeyId: KID },
+      ),
+    ).rejects.toBeInstanceOf(CleoRpcKeySourceUnavailableError);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('N1: the expected sender is bound to the org slug', () => {
+  it('cleoRpcNexusSenderFor lowercases and validates', () => {
+    expect(cleoRpcNexusSenderFor(' My-Org ')).toBe('cleo-rpc@nexus-my-org');
+    expect(() => cleoRpcNexusSenderFor('bad slug')).toThrow(TypeError);
+  });
+
+  it('mail from cleo-rpc@nexus-other-org is never opened when listening for my-org', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    const foreign = m.add(request({ rpc_id: 'rpc-foreign' }), { from: 'cleo-rpc@nexus-other-org' });
+    const mine = m.add(request(), { from: 'cleo-rpc@nexus-my-org' });
+    const stats = await startCleoRpcHostListener({
+      mailbox: m.mailbox,
+      handler: rpcHandler(handler),
+      expectedSender: cleoRpcNexusSenderFor('my-org'),
+      maxPolls: 1,
+      sleep: noSleep,
+    }).done;
+    expect(m.log).not.toContain('open:' + foreign);
+    expect(m.log).not.toContain('ack:' + foreign);
+    expect(m.log).toContain('ack:' + mine);
+    expect(stats).toMatchObject({ replied: 1, skipped: 1 });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('refuses an expectedSender that is not a Nexus sender address', () => {
+    expect(() =>
+      startCleoRpcHostListener({
+        mailbox: memMailbox().mailbox,
+        handler: rpcHandler(fakeGateway().handler),
+        expectedSender: 'mallory@laptop',
+      }),
+    ).toThrow(/expectedSender/);
+  });
+});
+
+describe('N2: a full batch that makes no progress backs off instead of spinning', () => {
+  it('every row fails its reply -> exponential backoff, capped', async () => {
+    const m = memMailbox();
+    const { handler } = fakeGateway();
+    m.add(request({ rpc_id: 'rpc-a' }));
+    m.add(request({ rpc_id: 'rpc-b' }));
+    m.fail.reply = 1000;
+    const sleeps: number[] = [];
+    const stats = await startCleoRpcHostListener({
+      mailbox: m.mailbox,
+      handler: rpcHandler(handler),
+      batchSize: 2,
+      pollIntervalMs: 100,
+      maxBackoffMs: 300,
+      maxPolls: 5,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    }).done;
+    expect(sleeps).toEqual([100, 200, 300, 300]);
+    expect(stats.stalledBatches).toBe(4);
+    expect(stats.replied).toBe(0);
+  });
+
+  it('a full batch that made progress still polls again at once', async () => {
+    const m = memMailbox();
+    const { handler } = fakeGateway();
+    for (let i = 0; i < 4; i++) m.add(request({ rpc_id: 'rpc-' + i }));
+    const sleeps: number[] = [];
+    const stats = await startCleoRpcHostListener({
+      mailbox: m.mailbox,
+      handler: rpcHandler(handler),
+      batchSize: 2,
+      pollIntervalMs: 100,
+      maxPolls: 4,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    }).done;
+    expect(stats.replied).toBe(4);
+    // Two full batches with progress: no sleep between them.
+    expect(sleeps).toEqual([100]);
+  });
+});
+
+describe('N5: abort stops drain between queued rows', () => {
+  it('rows queued behind the in-flight one are not started after an abort', async () => {
+    const m = memMailbox();
+    const ac = new AbortController();
+    const calls: DispatchRequest[] = [];
+    const gateway: GatewayHandler = {
+      async handle(req) {
+        calls.push(req);
+        ac.abort();
+        return fakeGateway().handler.handle(req);
+      },
+    };
+    const ids = [0, 1, 2].map((i) => m.add(request({ rpc_id: 'rpc-' + i })));
+    const stats = await startCleoRpcHostListener({
+      mailbox: m.mailbox,
+      handler: rpcHandler(gateway),
+      signal: ac.signal,
+      concurrency: 1,
+      sleep: noSleep,
+    }).done;
+    expect(calls).toHaveLength(1);
+    expect(stats.replied).toBe(1);
+    expect(m.log).not.toContain('open:' + ids[1]);
+    expect(m.log).not.toContain('open:' + ids[2]);
+    expect(m.rows.filter((r) => !r.acked)).toHaveLength(2);
   });
 });

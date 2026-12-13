@@ -7,8 +7,17 @@
  *   - opens the host's `cleo-rpc` AgentMBX identity through `agentmbx/core`
  *     (agentmbx >= 0.5.64, loaded at run time: CLEO has no package dependency);
  *   - verifies Nexus mutation grants and confirm tickets against
- *     `<api-url>/.well-known/nexus-relay-keys.json` (`createNexusCleoRpcVerifiers`),
- *     whose kids are also the only accepted sender keys;
+ *     `<api-url>/.well-known/nexus-relay-keys.json` (`createNexusCleoRpcVerifiers`).
+ *     The same relay keys are the only accepted request signers: a request's
+ *     verified AgentMBX `envelope.sig.key` must equal the AgentMBX fingerprint
+ *     (or kid / Nexus fingerprint) of a published key (`getSenderKeyIds`), or
+ *     one of the `--signer-key` pins. A key-set outage defers requests (left
+ *     unacked, backoff); a loaded set without the signer drops them;
+ *   - opens only mail from `cleo-rpc@nexus-<org slug>` for THIS org
+ *     (`--org-slug`, default `--org` when it is already a slug);
+ *   - delivers at least once: a crash between dispatch and ack redelivers the
+ *     request; idempotency and single-use jti caches are per process (see
+ *     `startCleoRpcHostListener`);
  *   - runs each call through the daemon gateway (`createCliGatewayHandler`) in
  *     a host session created per remote caller (`org/project/agent_label`),
  *     never in this process's own `CLEO_SESSION_ID` (cleared at start);
@@ -28,6 +37,8 @@ import { pathToFileURL } from 'node:url';
 import type { CleoRpcCaller, CleoRpcListenerLogRecord } from '@cleocode/runtime/gateway/mcp';
 import {
   type AgentMbxRpcCoreMailbox,
+  CLEO_RPC_ORG_SLUG,
+  cleoRpcNexusSenderFor,
   createAgentMbxCoreRpcMailbox,
   createCleoRpcHandler,
   createCleoRpcSessionResolver,
@@ -49,13 +60,25 @@ export const CLEO_RPC_ORG_ENV = 'CLEO_RPC_ORG_ID';
 export const CLEO_RPC_PROJECT_ENV = 'CLEO_RPC_PROJECT_ID';
 /** Env override: a module specifier or file path for `agentmbx/core`. */
 export const CLEO_AGENTMBX_CORE_ENV = 'CLEO_AGENTMBX_CORE';
+/** Env fallback for `--org-slug`. */
+export const CLEO_RPC_ORG_SLUG_ENV = 'CLEO_RPC_ORG_SLUG';
+/** Env switch (`1`) for `--allow-insecure-localhost`. */
+export const CLEO_CLOUD_ALLOW_INSECURE_LOCALHOST_ENV = 'CLEO_CLOUD_ALLOW_INSECURE_LOCALHOST';
 
 /** A parsed, validated listen configuration. */
 export interface CloudListenConfig {
   orgId: string;
   projectId: string;
+  /** Lowercase Nexus org slug; requests are accepted only from `expectedSender`. */
+  orgSlug: string;
+  /** `cleo-rpc@nexus-<orgSlug>`. */
+  expectedSender: string;
   apiUrl: string;
   as: string;
+  /** Allow `http://` Nexus URLs on localhost only (off unless asked for). */
+  allowInsecureLocalhost: boolean;
+  /** Pinned request-signer key ids; replace the key-set-derived sender ids when set. */
+  signerKeys?: string[];
   mbxCli?: string;
   mbxSession?: string;
   pollMs?: number;
@@ -122,6 +145,19 @@ export function parseCloudListenArgs(
         ')',
     );
   }
+  const rawSlug = str(args, 'org-slug') ?? env[CLEO_RPC_ORG_SLUG_ENV]?.trim();
+  // Without an explicit slug, --org stands in only when it already IS a slug
+  // (never lowercase an opaque id into a guessed slug).
+  const orgSlug = rawSlug ? rawSlug.toLowerCase() : CLEO_RPC_ORG_SLUG.test(orgId) ? orgId : '';
+  if (!CLEO_RPC_ORG_SLUG.test(orgSlug)) {
+    throw new CloudListenError(
+      'E_VALIDATION',
+      rawSlug
+        ? 'invalid Nexus org slug: ' + rawSlug
+        : 'cleo cloud listen needs the Nexus org slug (requests come from cleo-rpc@nexus-<slug>)',
+      'pass --org-slug <slug> (1-63 chars of a-z, 0-9, hyphen) or set ' + CLEO_RPC_ORG_SLUG_ENV,
+    );
+  }
   const as = str(args, 'as') ?? CLEO_RPC_HOST_MAILBOX;
   if (!/^[a-z0-9][a-z0-9-]{1,39}$/.test(as)) {
     throw new CloudListenError(
@@ -134,11 +170,30 @@ export function parseCloudListenArgs(
   const mbxSession = str(args, 'mbx-session');
   const pollMs = int(args, 'poll-ms', 50, 3_600_000);
   const concurrency = int(args, 'concurrency', 1, 32);
+  const rawPins = str(args, 'signer-key');
+  let signerKeys: string[] | undefined;
+  if (rawPins) {
+    signerKeys = [...new Set(rawPins.split(',').map((k) => k.trim()))];
+    if (signerKeys.some((k) => k.length === 0 || k.length > 256 || /\s/.test(k))) {
+      throw new CloudListenError(
+        'E_VALIDATION',
+        '--signer-key must be a comma-separated list of key ids',
+        'pass --signer-key <sig.key>[,<sig.key>] (e.g. 1a2b-3c4d-5e6f-7a8b)',
+      );
+    }
+  }
+  const allowInsecureLocalhost =
+    args['allow-insecure-localhost'] === true ||
+    env[CLEO_CLOUD_ALLOW_INSECURE_LOCALHOST_ENV]?.trim() === '1';
   return {
     orgId,
     projectId,
+    orgSlug,
+    expectedSender: cleoRpcNexusSenderFor(orgSlug),
     apiUrl: resolveApiUrl(str(args, 'api-url')),
     as,
+    allowInsecureLocalhost,
+    ...(signerKeys ? { signerKeys } : {}),
     ...(mbxCli ? { mbxCli } : {}),
     ...(mbxSession ? { mbxSession } : {}),
     ...(pollMs !== undefined ? { pollMs } : {}),
@@ -233,7 +288,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   });
   const nexus = createNexusCleoRpcVerifiers({
     nexusApiUrl: cfg.apiUrl,
-    allowInsecureLocalhost: true,
+    allowInsecureLocalhost: cfg.allowInsecureLocalhost,
     onError: (r) =>
       writeLog({ level: 'warn', event: 'nexus.jwks-error', error: describeListenerError(r.error) }),
   });
@@ -269,7 +324,10 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   const handler = createCleoRpcHandler(createCliGatewayHandler(), {
     expectedOrgId: cfg.orgId,
     expectedProjectId: cfg.projectId,
-    allowedSenderKeyIds: () => nexus.getAllowedSenderKeyIds(),
+    // Pins replace the key-set-derived ids; otherwise every published relay key
+    // (kid, Nexus fp, AgentMBX fp). getSenderKeyIds throws on a key-set outage,
+    // which the listener turns into "leave unacked and back off".
+    allowedSenderKeyIds: cfg.signerKeys ?? (() => nexus.getSenderKeyIds()),
     verifyMutationGrant: nexus.verifyMutationGrant,
     verifyConfirmTicket: nexus.verifyConfirmTicket,
     resolveSession: (caller, op) => sessions.resolveSession(caller, op),
@@ -289,12 +347,24 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   const stop = (): void => ac.abort();
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
-  writeLog({ level: 'info', event: 'listener.config', reason: cfg.as + ' -> ' + cfg.apiUrl });
+  writeLog({
+    level: 'info',
+    event: 'listener.config',
+    reason:
+      cfg.as +
+      ' <- ' +
+      cfg.expectedSender +
+      ' via ' +
+      cfg.apiUrl +
+      (cfg.signerKeys ? ' (pinned signer keys)' : '') +
+      (cfg.allowInsecureLocalhost ? ' (insecure localhost allowed)' : ''),
+  });
   try {
     const listener = startCleoRpcHostListener({
       mailbox: createAgentMbxCoreRpcMailbox(mbx),
       handler,
       signal: ac.signal,
+      expectedSender: cfg.expectedSender,
       log: writeLog,
       ...(cfg.pollMs !== undefined ? { pollIntervalMs: cfg.pollMs } : {}),
       ...(cfg.concurrency !== undefined ? { concurrency: cfg.concurrency } : {}),

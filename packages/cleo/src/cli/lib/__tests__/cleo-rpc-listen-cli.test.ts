@@ -19,10 +19,62 @@ describe('parseCloudListenArgs', () => {
     expect(cfg).toEqual({
       orgId: 'org-a',
       projectId: 'proj-1',
+      orgSlug: 'org-a',
+      expectedSender: 'cleo-rpc@nexus-org-a',
       apiUrl: 'https://api.cleocode.dev',
       as: CLEO_RPC_HOST_MAILBOX,
+      allowInsecureLocalhost: false,
       once: false,
     });
+  });
+
+  it('N1: binds the expected sender to --org-slug (lowercased), else $CLEO_RPC_ORG_SLUG', () => {
+    expect(
+      parseCloudListenArgs({ org: 'OrgId_123', project: 'p', 'org-slug': 'My-Org' }, {}, url),
+    ).toMatchObject({ orgSlug: 'my-org', expectedSender: 'cleo-rpc@nexus-my-org' });
+    expect(
+      parseCloudListenArgs({ org: 'OrgId_123', project: 'p' }, { CLEO_RPC_ORG_SLUG: 'acme' }, url),
+    ).toMatchObject({ expectedSender: 'cleo-rpc@nexus-acme' });
+  });
+
+  it('N1: refuses an opaque --org without a slug, and an invalid slug', () => {
+    expect(() => parseCloudListenArgs({ org: 'OrgId_123', project: 'p' }, {}, url)).toThrow(
+      /org slug/,
+    );
+    expect(() =>
+      parseCloudListenArgs({ org: 'o', project: 'p', 'org-slug': 'bad slug!' }, {}, url),
+    ).toThrow(/invalid Nexus org slug/);
+  });
+
+  it('N4: insecure localhost is off by default; --allow-insecure-localhost or the env turns it on', () => {
+    const base = { org: 'o', project: 'p' };
+    expect(parseCloudListenArgs(base, {}, url).allowInsecureLocalhost).toBe(false);
+    expect(
+      parseCloudListenArgs(base, { CLEO_CLOUD_ALLOW_INSECURE_LOCALHOST: 'true' }, url)
+        .allowInsecureLocalhost,
+    ).toBe(false);
+    expect(
+      parseCloudListenArgs({ ...base, 'allow-insecure-localhost': true }, {}, url)
+        .allowInsecureLocalhost,
+    ).toBe(true);
+    expect(
+      parseCloudListenArgs(base, { CLEO_CLOUD_ALLOW_INSECURE_LOCALHOST: '1' }, url)
+        .allowInsecureLocalhost,
+    ).toBe(true);
+  });
+
+  it('B1: --signer-key pins are parsed (deduplicated) and validated', () => {
+    expect(
+      parseCloudListenArgs(
+        { org: 'o', project: 'p', 'signer-key': '1a2b-3c4d-5e6f-7a8b, nx-abc,1a2b-3c4d-5e6f-7a8b' },
+        {},
+        url,
+      ).signerKeys,
+    ).toEqual(['1a2b-3c4d-5e6f-7a8b', 'nx-abc']);
+    expect(() =>
+      parseCloudListenArgs({ org: 'o', project: 'p', 'signer-key': 'a,,b' }, {}, url),
+    ).toThrow(/signer-key/);
+    expect(parseCloudListenArgs({ org: 'o', project: 'p' }, {}, url).signerKeys).toBeUndefined();
   });
 
   it('falls back to CLEO_RPC_ORG_ID / CLEO_RPC_PROJECT_ID and passes every tuning flag', () => {
