@@ -767,3 +767,183 @@ export async function resolveLeadMailbox(
   );
   return undefined;
 }
+
+// ---------------------------------------------------------------------------
+// agentmbx/core transport seam (Unified MCP Hub Phase 1.6)
+// ---------------------------------------------------------------------------
+
+/**
+ * npm range of the in-process `agentmbx/core` API this seam targets.
+ * `agentmbx@0.5.64` publishes `exports["./core"]` (`openMailbox`, `Mailbox`).
+ * CLEO does not depend on it yet: the CLI runner stays the default, and a host
+ * that has the package passes `openMailbox` to {@link createAgentMbxCoreTransport}.
+ */
+export const AGENTMBX_CORE_TARGET = '^0.5.64';
+
+/** The subset of agentmbx/core `SendInput` this seam sends. */
+export interface AgentMbxCoreSendInput {
+  /** Recipient mailbox(es). */
+  to: string | string[];
+  /** Subject line. */
+  subject?: string;
+  /** Message body. */
+  body?: string;
+  /** Message kind. */
+  kind?: MbxKind;
+  /** Thread parent. */
+  replyTo?: string;
+  /** Delivery key (1-100 chars); a repeat answers with the original message. */
+  idempotencyKey?: string;
+  /** Ask for a receipt token. */
+  receiptToken?: boolean;
+}
+
+/** The subset of agentmbx/core `SendResult` this seam reads. */
+export interface AgentMbxCoreSendResult {
+  /** True when the idempotency key was already stored. */
+  duplicate: boolean;
+  /** Message id. */
+  id: string;
+  /** Delivery receipt token, when issued. */
+  receipt_token?: string;
+}
+
+/** The subset of agentmbx/core `InboxItem` this seam reads. */
+export interface AgentMbxCoreInboxItem {
+  /** Message id. */
+  id: string;
+  /** Sender mailbox. */
+  from: string;
+  /** Subject line. */
+  subject: string;
+}
+
+/**
+ * Structural subset of agentmbx/core `Mailbox` (from `openMailbox({ as, cli, session })`).
+ * Each method may return its value directly (0.5.x, SQLite-backed) or a promise
+ * (the stateless relay client), and throws or rejects with `MbxError`
+ * (`{ code }`) on failure; the transport awaits either shape.
+ */
+export interface AgentMbxCoreMailbox {
+  /** Send one message as the bound identity. */
+  send(input: AgentMbxCoreSendInput): AgentMbxCoreSendResult | Promise<AgentMbxCoreSendResult>;
+  /** The bound identity's inbox (unread by default). */
+  inbox(opts?: {
+    all?: boolean;
+    limit?: number;
+  }): AgentMbxCoreInboxItem[] | Promise<AgentMbxCoreInboxItem[]>;
+  /** Release the SQLite store handle. */
+  close(): void | Promise<void>;
+}
+
+/** Opens a mailbox for one selection; agentmbx/core `openMailbox` fits this shape. */
+export type AgentMbxCoreOpener = (selection: {
+  as: string;
+  cli?: string;
+  session?: string;
+}) => AgentMbxCoreMailbox | Promise<AgentMbxCoreMailbox>;
+
+/**
+ * The message transport CLEO's send and inbox paths need. The CLI client
+ * ({@link createAgentMbxClient}) and the in-process core adapter
+ * ({@link createAgentMbxCoreTransport}) both satisfy it, so a caller can swap
+ * one for the other without touching call sites.
+ */
+export type AgentMbxTransport = Pick<AgentMbxClient, 'send' | 'inbox'>;
+
+function coreWarning(op: string, err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code + ': '
+      : '';
+  const message = err instanceof Error ? err.message : String(err);
+  return 'agentmbx/core ' + op + ' failed: ' + code + message;
+}
+
+/**
+ * Adapt agentmbx/core into an {@link AgentMbxTransport}.
+ *
+ * Same contract as the CLI client: nothing throws, failures come back as
+ * `{ ok: false, warning }`, and every mailbox opened is closed again. Owner-grant
+ * inbox reads stay CLI-only and fail closed here.
+ *
+ * @param open - agentmbx/core `openMailbox` (or a test double).
+ * @returns A transport backed by in-process mailboxes.
+ */
+export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxTransport {
+  return {
+    async send(input: MbxSendInput): Promise<MbxOutcome<MbxSendResult>> {
+      if (!MBX_NAME.test(input.as)) {
+        return { ok: false, warning: 'invalid sender mailbox: ' + input.as };
+      }
+      const to = input.to
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (to.length === 0) return { ok: false, warning: 'no recipient' };
+      let mailbox: AgentMbxCoreMailbox | undefined;
+      try {
+        mailbox = await open({ as: input.as });
+        const sent = await mailbox.send({
+          to: to.length === 1 ? to[0] : to,
+          subject: input.subject,
+          body: input.body,
+          kind: input.kind ?? 'message',
+          ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+          ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+          receiptToken: true,
+        });
+        return {
+          ok: true,
+          value: {
+            id: sent.id,
+            receiptToken: sent.receipt_token ?? null,
+            duplicate: sent.duplicate,
+          },
+        };
+      } catch (err) {
+        return { ok: false, warning: coreWarning('send', err) };
+      } finally {
+        try {
+          await mailbox?.close();
+        } catch {
+          // close is best-effort; the send outcome stands.
+        }
+      }
+    },
+
+    async inbox(
+      as: string,
+      session?: MbxSession,
+      opts?: MbxInboxOptions,
+    ): Promise<MbxOutcome<MbxInboxMessage[]>> {
+      if (opts?.ownerGrant) {
+        return {
+          ok: false,
+          warning: 'owner-grant inbox reads are CLI-only (agentmbx inbox --owner-grant)',
+        };
+      }
+      let mailbox: AgentMbxCoreMailbox | undefined;
+      try {
+        mailbox = await open({
+          as,
+          ...(session ? { cli: session.cli } : {}),
+          ...(session?.session ? { session: session.session } : {}),
+        });
+        const items = await mailbox.inbox();
+        return {
+          ok: true,
+          value: items.map((m) => ({ id: m.id, from: m.from, subject: m.subject })),
+        };
+      } catch (err) {
+        return { ok: false, warning: coreWarning('inbox', err) };
+      } finally {
+        try {
+          await mailbox?.close();
+        } catch {
+          // best-effort
+        }
+      }
+    },
+  };
+}

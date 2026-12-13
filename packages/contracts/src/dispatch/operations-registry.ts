@@ -312,6 +312,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Expand relation/doc lists while preserving compact MVI counts',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -379,6 +380,7 @@ export const OPERATIONS: OperationDef[] = [
       { name: 'cursor', type: 'string', required: false, description: 'Opaque pagination cursor' },
       { name: 'limit', type: 'number', required: false, description: 'Maximum nodes to return' },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -567,6 +569,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Deprecated: request compact task rows for compatibility',
       },
     ],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -578,6 +581,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -600,6 +604,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -709,6 +714,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -2791,6 +2797,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'auto-decompose' },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3077,6 +3084,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'if-match' },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3108,6 +3116,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Optional human-readable cancellation reason stored on the task',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3139,6 +3148,8 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Archive all descendants with the selected task',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
+    mcpApprovalRequired: true,
   },
   {
     gateway: 'mutate',
