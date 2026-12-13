@@ -23,9 +23,11 @@
  */
 
 export {
+  CLEO_RPC_CALLER_BOUND_PARAMS,
   CLEO_RPC_ERROR_MESSAGE,
   CLEO_RPC_IDEMPOTENCY_TTL_MS,
   CLEO_RPC_MAX_CACHE_ENTRIES,
+  CLEO_RPC_REMOTE_DENIED_PARAMS,
   CLEO_RPC_REMOTE_OPERATIONS,
   CLEO_RPC_VERSION,
   CLEO_SCOPE_READ,
@@ -45,6 +47,7 @@ export {
   type CleoRpcRefused,
   type CleoRpcRequest,
   type CleoRpcResponse,
+  type CleoRpcSenderKeyIdsSource,
   type ConfirmTicketVerifier,
   cleoRpcArgsSha256,
   createCleoRpcHandler,
@@ -59,17 +62,21 @@ export {
   NEXUS_JWKS_DEFAULT_MAX_STALE_MS,
   NEXUS_JWKS_DEFAULT_MIN_REFRESH_MS,
   NEXUS_JWKS_DEFAULT_TTL_MS,
+  NEXUS_JWKS_MAX_BODY_BYTES,
   NEXUS_JWS_DEFAULT_SKEW_SECONDS,
   NEXUS_RELAY_KEYS_PATH,
+  type NexusBodyReader,
   type NexusCleoRpcTyp,
   type NexusCleoRpcVerifierOptions,
   type NexusCleoRpcVerifiers,
   type NexusFetch,
+  type NexusFetchResponse,
   type NexusJwksErrorRecord,
   type NexusJwsRejection,
   type NexusJwsResult,
   type NexusRelayJwk,
   parseNexusRelayKeySet,
+  readNexusBodyCapped,
 } from './nexus-jwks.js';
 export {
   callTool,

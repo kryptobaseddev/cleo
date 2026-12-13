@@ -945,7 +945,24 @@ export type QueryTasksBlockersResponses = {
 export type QueryTasksBlockersResponse = QueryTasksBlockersResponses[keyof QueryTasksBlockersResponses];
 
 export type QueryTasksDependsData = {
-    body?: never;
+    body?: {
+        /**
+         * Task to analyze (omit with action overview|cycles)
+         */
+        taskId?: string;
+        /**
+         * Dependency direction (default both)
+         */
+        direction?: 'upstream' | 'downstream' | 'both';
+        /**
+         * Return the transitive dependency tree
+         */
+        tree?: boolean;
+        /**
+         * Project-wide analysis instead of one task
+         */
+        action?: 'overview' | 'cycles';
+    };
     path?: never;
     query?: never;
     url: '/v1/tasks/depends';
@@ -2632,7 +2649,12 @@ export type QueryPipelineStageValidateResponses = {
 export type QueryPipelineStageValidateResponse = QueryPipelineStageValidateResponses[keyof QueryPipelineStageValidateResponses];
 
 export type QueryPipelineStageStatusData = {
-    body?: never;
+    body: {
+        /**
+         * Epic (or task) whose lifecycle stage status is read
+         */
+        epicId: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.status';
@@ -8151,7 +8173,24 @@ export type MutatePipelineStageResetResponses = {
 export type MutatePipelineStageResetResponse = MutatePipelineStageResetResponses[keyof MutatePipelineStageResetResponses];
 
 export type MutatePipelineStageGatePassData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Name of the stage gate to pass
+         */
+        gateName: string;
+        /**
+         * Agent that performed the gate check (default system)
+         */
+        agent?: string;
+        /**
+         * Notes for the gate pass
+         */
+        notes?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.gate.pass';
@@ -8179,7 +8218,20 @@ export type MutatePipelineStageGatePassResponses = {
 export type MutatePipelineStageGatePassResponse = MutatePipelineStageGatePassResponses[keyof MutatePipelineStageGatePassResponses];
 
 export type MutatePipelineStageGateFailData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Name of the stage gate to fail
+         */
+        gateName: string;
+        /**
+         * Why the gate failed
+         */
+        reason?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.gate.fail';
@@ -8566,7 +8618,60 @@ export type MutateCheckComplianceSyncResponses = {
 export type MutateCheckComplianceSyncResponse = MutateCheckComplianceSyncResponses[keyof MutateCheckComplianceSyncResponses];
 
 export type MutateCheckGateSetData = {
-    body?: never;
+    body: {
+        /**
+         * Task whose verification gates are set
+         */
+        taskId: string;
+        /**
+         * Gate name to set (e.g. implemented, testsPassed, qaPassed)
+         */
+        gate?: string;
+        /**
+         * Gate value (default true)
+         */
+        value?: boolean;
+        /**
+         * Agent recording the gate
+         */
+        agent?: string;
+        /**
+         * Set every gate
+         */
+        all?: boolean;
+        /**
+         * Reset gates to unset
+         */
+        reset?: boolean;
+        /**
+         * Evidence atoms (e.g. commit:<sha>;files:<path>;tool:<name>)
+         */
+        evidence?: string;
+        /**
+         * Session recording the gate
+         */
+        sessionId?: string;
+        /**
+         * Acknowledge evidence reuse across more than 3 tasks in one session
+         */
+        sharedEvidence?: boolean;
+        /**
+         * Serve typed gates from the result cache only; execute none
+         */
+        noRun?: boolean;
+        /**
+         * Execute uncached typed gates during this write (refused over cleo-rpc)
+         */
+        runTyped?: boolean;
+        /**
+         * Run and cache only these comma-separated typed-gate REQ-IDs
+         */
+        req?: string;
+        /**
+         * Record a per-criterion receipt from evidence instead of a gate
+         */
+        criterion?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/check/gate.set';

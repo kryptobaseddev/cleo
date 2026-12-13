@@ -12,11 +12,13 @@
  *   1. validates the {@link CleoRpcRequest} envelope shape;
  *   2. applies the SAME default-deny `mcpExposed` filter as stdio MCP
  *      ({@link exposedOperations}) AND an explicit remote allowlist
- *      ({@link CLEO_RPC_REMOTE_OPERATIONS}: the 10 `tasks.*` ops only), so
- *      `sentient.*` is never remotely invokable;
+ *      ({@link CLEO_RPC_REMOTE_OPERATIONS}: 26 `tasks` / `check` / `pipeline`
+ *      lifecycle ops), so `sentient.*` is never remotely invokable;
  *   3. pins org and project: both `expectedOrgId` and `expectedProjectId` are
  *      required at construction and every caller must match;
- *   4. rejects `params` keys the registry does not declare;
+ *   4. rejects `params` keys the registry does not declare, params on
+ *      param-less ops, remote-denied params (`check.gate.set` `runTyped`) and
+ *      agent-identity params that differ from `caller.agent_label`;
  *   5. enforces R5 authorization:
  *      - query ops need `cleo:read`;
  *      - mutate ops need `cleo:write` AND an owner-certified caller or a
@@ -26,12 +28,15 @@
  *      - approval-gated ops (`mcpApprovalRequired`, e.g. `tasks.delete`) also
  *        need a signed confirm ticket bound to op + args hash + caller + org +
  *        project + exp, consumed once (`jti`);
- *   6. dedupes mutate ops by `idempotency_key` for 10 minutes (the cached LAFS
+ *   6. requires an `idempotency_key` on every mutate op and dedupes by it for 10 minutes (the cached LAFS
  *      response is returned without re-running the mutation), but only after
  *      the caller passes the same grant / confirm-ticket checks, so a guessed
  *      key never leaks a cached result; single-use jtis are never evicted
  *      while live (a full cache refuses with `replay-cache-full`);
- *   7. dispatches through the injected {@link GatewayHandler} with
+ *   7. resolves the caller's host CLEO session (`resolveSession`) and runs the
+ *      dispatch inside it; session-bound ops (claim, unclaim, start, stop,
+ *      current) are refused with `session-unbound` when there is none;
+ *   8. dispatches through the injected {@link GatewayHandler} with
  *      `source: 'mcp'` and wraps the LAFS envelope in a {@link CleoRpcResponse}.
  *
  * The handler never throws for caller input: every outcome is a typed
@@ -45,6 +50,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { OperationDef } from '@cleocode/contracts';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
+import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-session-handle';
 import type { GatewayHandler } from '../gateway-handler.js';
 import { operationToToolName } from './tool-naming.js';
 import { exposedOperations } from './tools-list.js';
@@ -84,7 +90,70 @@ export const CLEO_RPC_REMOTE_OPERATIONS: readonly string[] = Object.freeze([
   'tasks.complete',
   'tasks.cancel',
   'tasks.delete',
+  // Phase 1.6d: full task + verification lifecycle parity.
+  'tasks.claim',
+  'tasks.unclaim',
+  'tasks.start',
+  'tasks.stop',
+  'tasks.update',
+  'tasks.assignee',
+  'tasks.plan',
+  'tasks.current',
+  'tasks.depends',
+  'tasks.completion.evaluate',
+  'check.gate.status',
+  'check.gate.set',
+  'check.verify.explain',
+  'pipeline.stage.status',
+  'pipeline.stage.gate.pass',
+  'pipeline.stage.gate.fail',
 ]);
+
+/**
+ * Remote ops that take no params at all: any params key is refused (the
+ * registry declares none, so the generic undeclared-key check cannot apply).
+ */
+const CLEO_RPC_PARAMLESS_OPERATIONS: ReadonlySet<string> = new Set([
+  'tasks.stop',
+  'tasks.plan',
+  'tasks.current',
+]);
+
+/**
+ * Ops that act as the caller's CLEO session (claim leases, the session's
+ * current task). Over cleo-rpc they need a host session resolved for the
+ * remote caller ({@link CleoRpcHandlerOptions.resolveSession}); without one
+ * they are refused (`session-unbound`) rather than silently running as the
+ * host daemon's own ambient session.
+ */
+export const CLEO_RPC_SESSION_BOUND_OPERATIONS: readonly string[] = Object.freeze([
+  'tasks.claim',
+  'tasks.unclaim',
+  'tasks.start',
+  'tasks.stop',
+  'tasks.current',
+]);
+
+/**
+ * Params refused over cleo-rpc even though stdio and the CLI accept them.
+ * `check.gate.set` `runTyped` would execute typed gate commands on the host;
+ * remote verification reads cached typed-gate passes only.
+ */
+export const CLEO_RPC_REMOTE_DENIED_PARAMS: Readonly<Record<string, readonly string[]>> =
+  Object.freeze({
+    'check.gate.set': Object.freeze(['runTyped']),
+  });
+
+/**
+ * Params that name the acting agent. When present they must equal the
+ * authenticated `caller.agent_label`, so a remote caller can never claim a
+ * task or record a gate as another agent.
+ */
+export const CLEO_RPC_CALLER_BOUND_PARAMS: Readonly<Record<string, string>> = Object.freeze({
+  'tasks.claim': 'agentId',
+  'check.gate.set': 'agent',
+  'pipeline.stage.gate.pass': 'agent',
+});
 
 /** Longest accepted `rpc_id` / `idempotency_key` (characters). */
 const MAX_ID_LEN = 128;
@@ -196,6 +265,8 @@ export type CleoRpcRefusal =
   | 'invalid-params'
   | 'confirm-ticket-required'
   | 'confirm-ticket-invalid'
+  | 'idempotency-key-required'
+  | 'session-unbound'
   | 'idempotency-key-conflict'
   | 'replay-cache-full';
 
@@ -284,6 +355,9 @@ export interface CleoRpcErrorRecord {
   error: unknown;
 }
 
+/** A live source of allowed sender key ids (sync or async). */
+export type CleoRpcSenderKeyIdsSource = () => readonly string[] | Promise<readonly string[]>;
+
 /** Options for {@link createCleoRpcHandler}. */
 export interface CleoRpcHandlerOptions {
   /** Org this host serves. Required; every caller must match. */
@@ -292,9 +366,12 @@ export interface CleoRpcHandlerOptions {
   expectedProjectId: string;
   /**
    * Key ids the host daemon may authenticate as the sender (the Nexus virtual
-   * host key). Required and non-empty; any other sender is refused.
+   * host key). Required: a non-empty array, or a getter re-read on every
+   * envelope so rotated relay kids are picked up without a restart, e.g.
+   * `() => nexus.getAllowedSenderKeyIds()`. Any other sender is refused; a
+   * getter that throws or yields no usable kid refuses every sender.
    */
-  allowedSenderKeyIds: readonly string[];
+  allowedSenderKeyIds: readonly string[] | CleoRpcSenderKeyIdsSource;
   /** Clock (ms since epoch); injected in tests. */
   now?: () => number;
   /** Idempotency window; defaults to {@link CLEO_RPC_IDEMPOTENCY_TTL_MS}. */
@@ -311,6 +388,18 @@ export interface CleoRpcHandlerOptions {
    * refused (fail closed).
    */
   verifyConfirmTicket?: ConfirmTicketVerifier;
+  /**
+   * Resolves the host CLEO session a remote caller acts in (for example one
+   * session per `org/project/agent_label`, created on first use). The id is
+   * set as the dispatch `sessionId` and installed as the connection session
+   * for the dispatch, so core resolves claims and focus to it. Required for
+   * {@link CLEO_RPC_SESSION_BOUND_OPERATIONS}; when absent, throwing or empty,
+   * those ops are refused with `session-unbound` and other ops run without one.
+   */
+  resolveSession?: (
+    caller: CleoRpcCaller,
+    op: string,
+  ) => string | null | undefined | Promise<string | null | undefined>;
   /** Receives the raw error for every failed dispatch (host-local logging). */
   onError?: (record: CleoRpcErrorRecord) => void;
   /** Exposed-op source; defaults to the stdio MCP filter. Tests only. */
@@ -501,18 +590,40 @@ export function createCleoRpcHandler(
 ): CleoRpcHandler {
   const expectedOrgId = requireNonBlank('expectedOrgId', opts?.expectedOrgId);
   const expectedProjectId = requireNonBlank('expectedProjectId', opts?.expectedProjectId);
-  const senderKeys = new Set<string>();
-  if (!Array.isArray(opts?.allowedSenderKeyIds) || opts.allowedSenderKeyIds.length === 0) {
-    throw new TypeError('createCleoRpcHandler: allowedSenderKeyIds is required (non-empty array)');
+  const allowed = opts?.allowedSenderKeyIds;
+  let staticSenderKeys: ReadonlySet<string> | null = null;
+  let senderKeySource: CleoRpcSenderKeyIdsSource | null = null;
+  if (typeof allowed === 'function') {
+    senderKeySource = allowed;
+  } else if (Array.isArray(allowed) && allowed.length > 0) {
+    const set = new Set<string>();
+    for (const k of allowed) set.add(requireNonBlank('allowedSenderKeyIds[]', k));
+    staticSenderKeys = set;
+  } else {
+    throw new TypeError(
+      'createCleoRpcHandler: allowedSenderKeyIds is required (non-empty array or getter)',
+    );
   }
-  for (const k of opts.allowedSenderKeyIds)
-    senderKeys.add(requireNonBlank('allowedSenderKeyIds[]', k));
+  /** True when `keyId` is currently allowed. A failing or empty getter allows nobody. */
+  const senderAllowed = async (keyId: string): Promise<boolean> => {
+    if (staticSenderKeys) return staticSenderKeys.has(keyId);
+    if (!senderKeySource) return false;
+    let live: unknown;
+    try {
+      live = await senderKeySource();
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(live)) return false;
+    return live.some((k) => typeof k === 'string' && k.trim().length > 0 && k === keyId);
+  };
 
   const now = opts.now ?? Date.now;
   const ttl = opts.idempotencyTtlMs ?? CLEO_RPC_IDEMPOTENCY_TTL_MS;
   const maxEntries = Math.max(1, opts.maxCacheEntries ?? CLEO_RPC_MAX_CACHE_ENTRIES);
   const exposedSource = opts.exposed ?? exposedOperations;
   const remote = new Set(CLEO_RPC_REMOTE_OPERATIONS);
+  const sessionBound = new Set(CLEO_RPC_SESSION_BOUND_OPERATIONS);
   const cache = new Map<string, IdempotencyEntry>();
   /** Consumed jtis (grants and confirm tickets) → expiry in ms. */
   const consumed = new Map<string, number>();
@@ -610,7 +721,22 @@ export function createCleoRpcHandler(
     return { ok: true, jti: key, exp: claims.exp };
   };
 
-  const dispatch = (req: CleoRpcRequest, def: OperationDef): Promise<DispatchResponse> => {
+  /** The caller's host session, or null when none is configured or resolvable. */
+  const sessionFor = async (req: CleoRpcRequest, opKey: string): Promise<string | null> => {
+    if (!opts.resolveSession) return null;
+    try {
+      const id = await opts.resolveSession(req.caller, opKey);
+      return typeof id === 'string' && id.trim().length > 0 ? id : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const dispatch = (
+    req: CleoRpcRequest,
+    def: OperationDef,
+    sessionId: string | null,
+  ): Promise<DispatchResponse> => {
     const dreq: DispatchRequest = {
       gateway: def.gateway,
       domain: def.domain,
@@ -618,8 +744,14 @@ export function createCleoRpcHandler(
       params: req.params,
       source: 'mcp',
       requestId: req.rpc_id,
+      ...(sessionId ? { sessionId } : {}),
     };
-    return gateway.handle(dreq);
+    if (!sessionId) return gateway.handle(dreq);
+    // Install the caller's session as this dispatch's connection session so
+    // core claim / focus resolution uses it, never the host's ambient one.
+    const connId =
+      'cleo-rpc:' + [req.caller.org_id, req.caller.project_id, req.caller.agent_label].join('/');
+    return runWithConnectionHandle(connId, () => gateway.handle(dreq), sessionId);
   };
 
   return {
@@ -639,7 +771,8 @@ export function createCleoRpcHandler(
       if (
         !isRecord(auth) ||
         typeof auth.senderKeyId !== 'string' ||
-        !senderKeys.has(auth.senderKeyId)
+        auth.senderKeyId.length === 0 ||
+        !(await senderAllowed(auth.senderKeyId))
       ) {
         return refuse('unauthenticated-sender', null, 'sender is not an authorized Nexus host key');
       }
@@ -681,6 +814,17 @@ export function createCleoRpcHandler(
         return refuse('scope-missing', req.rpc_id, tool + ' needs scope ' + needScope);
       }
 
+      const opKey = def.domain + '.' + def.operation;
+      if (CLEO_RPC_PARAMLESS_OPERATIONS.has(opKey)) {
+        const extra = Object.keys(req.params);
+        if (extra.length > 0) {
+          return refuse(
+            'invalid-params',
+            req.rpc_id,
+            tool + ' does not accept param(s): ' + extra.sort().join(', '),
+          );
+        }
+      }
       // Unknown keys are refused when the registry declares params for the op.
       if (def.params !== undefined && def.params.length > 0) {
         const declared = new Set(def.params.map((p) => p.name));
@@ -692,6 +836,38 @@ export function createCleoRpcHandler(
             tool + ' does not accept param(s): ' + unknown.sort().join(', '),
           );
         }
+      }
+
+      const denied = (CLEO_RPC_REMOTE_DENIED_PARAMS[opKey] ?? []).filter(
+        (k) => req.params[k] !== undefined && req.params[k] !== false,
+      );
+      if (denied.length > 0) {
+        return refuse(
+          'invalid-params',
+          req.rpc_id,
+          tool + ' does not accept param(s) over cleo-rpc: ' + denied.join(', '),
+        );
+      }
+      const bound = CLEO_RPC_CALLER_BOUND_PARAMS[opKey];
+      if (
+        bound !== undefined &&
+        req.params[bound] !== undefined &&
+        req.params[bound] !== req.caller.agent_label
+      ) {
+        return refuse(
+          'invalid-params',
+          req.rpc_id,
+          tool + ' param ' + bound + ' must equal caller.agent_label',
+        );
+      }
+      // Every remote mutation is deduplicable: a retry after a lost reply must
+      // never run it twice (architecture §5.1).
+      if (def.gateway === 'mutate' && req.idempotency_key === undefined) {
+        return refuse(
+          'idempotency-key-required',
+          req.rpc_id,
+          tool + ' is a mutate op and needs an idempotency_key',
+        );
       }
 
       const ok = (response: DispatchResponse, replayed: boolean): CleoRpcOk => ({
@@ -720,9 +896,18 @@ export function createCleoRpcHandler(
         };
       };
 
+      const unbound = (): CleoRpcRefused =>
+        refuse(
+          'session-unbound',
+          req.rpc_id,
+          tool + ' acts as a CLEO session; the host has no session for caller.agent_label',
+        );
+
       if (def.gateway === 'query') {
+        const sessionId = await sessionFor(req, opKey);
+        if (sessionBound.has(opKey) && !sessionId) return unbound();
         try {
-          return ok(await dispatch(req, def), false);
+          return ok(await dispatch(req, def, sessionId), false);
         } catch (err) {
           return fail(err);
         }
@@ -794,6 +979,11 @@ export function createCleoRpcHandler(
         confirmUse = t;
       }
 
+      // Resolved after authorization (an unauthorized caller never makes the
+      // host create a session) and before any jti is consumed.
+      const sessionId = await sessionFor(req, opKey);
+      if (sessionBound.has(opKey) && !sessionId) return unbound();
+
       // Authorized: replay a cached result (re-read, since the checks above
       // awaited and a concurrent twin may have run meanwhile). Nothing new is
       // consumed on a replay.
@@ -835,7 +1025,7 @@ export function createCleoRpcHandler(
       }
 
       if (idemKey !== undefined) {
-        const result = dispatch(req, def);
+        const result = dispatch(req, def, sessionId);
         const entry: IdempotencyEntry = {
           fingerprint,
           expiresAt: now() + ttl,
@@ -853,7 +1043,7 @@ export function createCleoRpcHandler(
       }
 
       try {
-        return ok(await dispatch(req, def), false);
+        return ok(await dispatch(req, def, sessionId), false);
       } catch (err) {
         return fail(err);
       }
