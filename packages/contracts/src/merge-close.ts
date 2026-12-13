@@ -221,8 +221,13 @@ export interface MergeSweepOptions {
   force?: boolean;
   /** Only PRs merged at or after this ISO time (default: the last sweep's high-water mark). */
   since?: string;
-  /** Only these PRs (implies `force`). */
+  /** Only these PRs (implies `force`). An open PR gets its `cleo/merge-close` status refreshed; a merged one is applied. */
   prNumbers?: number[];
+  /**
+   * When another sweep holds the lock, retry for up to this many ms instead of giving up (T14817).
+   * A recorded verdict's refresh sets it, so the refresh is never dropped.
+   */
+  waitForLockMs?: number;
 }
 
 /** What the sweep did with open `macos-regression` issues (T14104). */

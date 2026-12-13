@@ -945,7 +945,24 @@ export type QueryTasksBlockersResponses = {
 export type QueryTasksBlockersResponse = QueryTasksBlockersResponses[keyof QueryTasksBlockersResponses];
 
 export type QueryTasksDependsData = {
-    body?: never;
+    body?: {
+        /**
+         * Task to analyze (omit with action overview|cycles)
+         */
+        taskId?: string;
+        /**
+         * Dependency direction (default both)
+         */
+        direction?: 'upstream' | 'downstream' | 'both';
+        /**
+         * Return the transitive dependency tree
+         */
+        tree?: boolean;
+        /**
+         * Project-wide analysis instead of one task
+         */
+        action?: 'overview' | 'cycles';
+    };
     path?: never;
     query?: never;
     url: '/v1/tasks/depends';
@@ -1349,6 +1366,18 @@ export type QueryTasksRelatesData = {
          * taskId parameter
          */
         taskId: string;
+        /**
+         * Relation direction: out (from taskId), in (to taskId) or both (default)
+         */
+        direction?: 'out' | 'in' | 'both';
+        /**
+         * Only return relations of this type
+         */
+        type?: string;
+        /**
+         * Also include depends edges
+         */
+        includeDependencies?: boolean;
     };
     path?: never;
     query?: never;
@@ -2604,7 +2633,16 @@ export type QueryMemorySearchHybridResponses = {
 export type QueryMemorySearchHybridResponse = QueryMemorySearchHybridResponses[keyof QueryMemorySearchHybridResponses];
 
 export type QueryPipelineStageValidateData = {
-    body?: never;
+    body: {
+        /**
+         * Epic (or task) whose lifecycle is checked
+         */
+        epicId: string;
+        /**
+         * Stage the epic wants to enter (prerequisites are validated)
+         */
+        targetStage: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.validate';
@@ -2632,7 +2670,12 @@ export type QueryPipelineStageValidateResponses = {
 export type QueryPipelineStageValidateResponse = QueryPipelineStageValidateResponses[keyof QueryPipelineStageValidateResponses];
 
 export type QueryPipelineStageStatusData = {
-    body?: never;
+    body: {
+        /**
+         * Epic (or task) whose lifecycle stage status is read
+         */
+        epicId: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.status';
@@ -2660,7 +2703,12 @@ export type QueryPipelineStageStatusResponses = {
 export type QueryPipelineStageStatusResponse = QueryPipelineStageStatusResponses[keyof QueryPipelineStageStatusResponses];
 
 export type QueryPipelineStageHistoryData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task whose stage transition history is read
+         */
+        taskId: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.history';
@@ -2688,7 +2736,20 @@ export type QueryPipelineStageHistoryResponses = {
 export type QueryPipelineStageHistoryResponse = QueryPipelineStageHistoryResponses[keyof QueryPipelineStageHistoryResponses];
 
 export type QueryPipelineStageGuidanceData = {
-    body?: never;
+    body?: {
+        /**
+         * Stage to fetch guidance for; defaults to the epic active stage
+         */
+        stage?: string;
+        /**
+         * Epic whose active stage is used when stage is omitted
+         */
+        epicId?: string;
+        /**
+         * Guidance shape: markdown prompt (default) or json
+         */
+        format?: 'markdown' | 'json';
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.guidance';
@@ -5383,6 +5444,10 @@ export type MutateTasksReparentData = {
          * taskId parameter
          */
         taskId: string;
+        /**
+         * New parent task ID; omit or null to promote to top level
+         */
+        newParentId?: string;
     };
     path?: never;
     query?: never;
@@ -5649,6 +5714,14 @@ export type MutateTasksRelatesAddData = {
          * type parameter
          */
         type: string;
+        /**
+         * Target task ID of the relation (required by the handler; targetId is a legacy alias)
+         */
+        relatedId?: string;
+        /**
+         * Why the two tasks are related (audit)
+         */
+        reason?: string;
     };
     path?: never;
     query?: never;
@@ -8067,7 +8140,24 @@ export type MutateMemoryBackfillRollbackResponses = {
 export type MutateMemoryBackfillRollbackResponse = MutateMemoryBackfillRollbackResponses[keyof MutateMemoryBackfillRollbackResponses];
 
 export type MutatePipelineStageRecordData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Lifecycle stage to record
+         */
+        stage: string;
+        /**
+         * Stage status to record
+         */
+        status: string;
+        /**
+         * Notes for the stage record
+         */
+        notes?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.record';
@@ -8095,7 +8185,20 @@ export type MutatePipelineStageRecordResponses = {
 export type MutatePipelineStageRecordResponse = MutatePipelineStageRecordResponses[keyof MutatePipelineStageRecordResponses];
 
 export type MutatePipelineStageSkipData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Lifecycle stage to skip
+         */
+        stage: string;
+        /**
+         * Why the stage is skipped (audit)
+         */
+        reason: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.skip';
@@ -8123,7 +8226,20 @@ export type MutatePipelineStageSkipResponses = {
 export type MutatePipelineStageSkipResponse = MutatePipelineStageSkipResponses[keyof MutatePipelineStageSkipResponses];
 
 export type MutatePipelineStageResetData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Lifecycle stage to reset
+         */
+        stage: string;
+        /**
+         * Why the stage is reset (audit)
+         */
+        reason: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.reset';
@@ -8151,7 +8267,24 @@ export type MutatePipelineStageResetResponses = {
 export type MutatePipelineStageResetResponse = MutatePipelineStageResetResponses[keyof MutatePipelineStageResetResponses];
 
 export type MutatePipelineStageGatePassData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Name of the stage gate to pass
+         */
+        gateName: string;
+        /**
+         * Agent that performed the gate check (default system)
+         */
+        agent?: string;
+        /**
+         * Notes for the gate pass
+         */
+        notes?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.gate.pass';
@@ -8179,7 +8312,20 @@ export type MutatePipelineStageGatePassResponses = {
 export type MutatePipelineStageGatePassResponse = MutatePipelineStageGatePassResponses[keyof MutatePipelineStageGatePassResponses];
 
 export type MutatePipelineStageGateFailData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Name of the stage gate to fail
+         */
+        gateName: string;
+        /**
+         * Why the gate failed
+         */
+        reason?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.gate.fail';
@@ -8566,7 +8712,60 @@ export type MutateCheckComplianceSyncResponses = {
 export type MutateCheckComplianceSyncResponse = MutateCheckComplianceSyncResponses[keyof MutateCheckComplianceSyncResponses];
 
 export type MutateCheckGateSetData = {
-    body?: never;
+    body: {
+        /**
+         * Task whose verification gates are set
+         */
+        taskId: string;
+        /**
+         * Gate name to set (e.g. implemented, testsPassed, qaPassed)
+         */
+        gate?: string;
+        /**
+         * Gate value (default true)
+         */
+        value?: boolean;
+        /**
+         * Agent recording the gate
+         */
+        agent?: string;
+        /**
+         * Set every gate
+         */
+        all?: boolean;
+        /**
+         * Reset gates to unset
+         */
+        reset?: boolean;
+        /**
+         * Evidence atoms (e.g. commit:<sha>;files:<path>;tool:<name>)
+         */
+        evidence?: string;
+        /**
+         * Session recording the gate
+         */
+        sessionId?: string;
+        /**
+         * Acknowledge evidence reuse across more than 3 tasks in one session
+         */
+        sharedEvidence?: boolean;
+        /**
+         * Serve typed gates from the result cache only; execute none
+         */
+        noRun?: boolean;
+        /**
+         * Execute uncached typed gates during this write (refused over cleo-rpc)
+         */
+        runTyped?: boolean;
+        /**
+         * Run and cache only these comma-separated typed-gate REQ-IDs
+         */
+        req?: string;
+        /**
+         * Record a per-criterion receipt from evidence instead of a gate
+         */
+        criterion?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/check/gate.set';
