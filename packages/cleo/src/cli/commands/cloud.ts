@@ -28,7 +28,7 @@
 
 import { NEXUS_DEVICE_LIST_STATES } from '@cleocode/contracts/nexus-cloud.js';
 import { defineCommand } from '../lib/define-cli-command.js';
-import { NEXUS_API_URL_ARG } from '../lib/nexus-account-cli.js';
+import { emitNexusResult, failNexus, NEXUS_API_URL_ARG } from '../lib/nexus-account-cli.js';
 import {
   runCloudDevices,
   runCloudProjects,
@@ -352,6 +352,54 @@ const conflictsSubCommand = defineCommand({
 });
 
 /**
+ * `cleo cloud listen` — serve remote `cleo_*` calls from Cleo Nexus on this host
+ * over AgentMBX (`cleo-rpc/v1`, Unified MCP Hub Phase 1.7).
+ *
+ * @task T14849
+ */
+const listenSubCommand = defineCommand({
+  meta: {
+    name: 'listen',
+    description:
+      'Serve remote cleo_* tool calls from Cleo Nexus on this host: poll the cleo-rpc AgentMBX mailbox, verify Nexus grants and confirm tickets against the relay key set, run each call in a per-caller host session, reply over AgentMBX and ack only after the reply is delivered. Runs until SIGINT/SIGTERM (--once: one poll). Needs agentmbx >= 0.5.64.',
+  },
+  args: {
+    org: {
+      type: 'string',
+      description: 'Nexus org id this host serves (default: $CLEO_RPC_ORG_ID).',
+    },
+    project: {
+      type: 'string',
+      description: 'Nexus project id this host serves (default: $CLEO_RPC_PROJECT_ID).',
+    },
+    as: { type: 'string', description: "Host mailbox to serve (default 'cleo-rpc')." },
+    'mbx-cli': {
+      type: 'string',
+      description: 'AgentMBX lease provider for the mailbox (agentmbx --cli).',
+    },
+    'mbx-session': {
+      type: 'string',
+      description: 'AgentMBX lease session for the mailbox (agentmbx --session).',
+    },
+    'poll-ms': { type: 'string', description: 'Idle poll interval in ms (default 2000).' },
+    concurrency: { type: 'string', description: 'Calls handled at once, 1-32 (default 4).' },
+    once: { type: 'boolean', description: 'Poll once, handle what is waiting, then exit.' },
+    'api-url': NEXUS_API_URL_ARG,
+    json: JSON_ARG,
+  },
+  async run({ args }) {
+    try {
+      // Lazy: the listener pulls in the MCP gateway, which no other cloud verb needs at startup.
+      const { runCloudListen } = await import('../lib/cleo-rpc-listen-cli.js');
+      const result = await runCloudListen(args as Record<string, unknown>);
+      emitNexusResult(result, 'cleo cloud listen stopped', 'cloud', 'cloud.listen');
+    } catch (err) {
+      failNexus(err, 'cloud.listen');
+    }
+  },
+});
+
+/**
  * `cleo cloud` — read-only Cleo Nexus reads.
  *
  * @task T12871
@@ -360,7 +408,7 @@ export const cloudCommand = defineCommand({
   meta: {
     name: 'cloud',
     description:
-      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>].',
+      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX.',
   },
   subCommands: {
     status: statusSubCommand,
@@ -376,5 +424,6 @@ export const cloudCommand = defineCommand({
     verify: verifyVaultSubCommand,
     vault: vaultSubCommand,
     lease: leaseSubCommand,
+    listen: listenSubCommand,
   },
 });

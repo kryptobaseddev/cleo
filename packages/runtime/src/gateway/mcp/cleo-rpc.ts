@@ -36,7 +36,9 @@
  *      while live (a full cache refuses with `replay-cache-full`);
  *   7. resolves the caller's host CLEO session (`resolveSession`) and runs the
  *      dispatch inside it; session-bound ops (claim, unclaim, start, stop,
- *      current) are refused with `session-unbound` when there is none;
+ *      current, update, pipeline.stage.record / skip) are refused with
+ *      `session-unbound` when there is none; batch ops carry at most
+ *      {@link CLEO_RPC_MAX_BATCH_ENTRIES} entries;
  *   8. dispatches through the injected {@link GatewayHandler} with
  *      `source: 'mcp'` and wraps the LAFS envelope in a {@link CleoRpcResponse}.
  *
@@ -168,7 +170,27 @@ export const CLEO_RPC_SESSION_BOUND_OPERATIONS: readonly string[] = Object.freez
   // other update runs `requireActiveSession` against the bound session, so it
   // must never resolve to the host's ambient session either (T14847 B2).
   'tasks.update',
+  // RCASD stage writes read the bound session for attribution; without one core
+  // would fall back to the host's ambient CLEO_SESSION_ID (PR #3106 nit 2, T14849).
+  'pipeline.stage.record',
+  'pipeline.stage.skip',
 ]);
+
+/**
+ * Most entries one remote batch op may carry (PR #3106 nit 1, T14849). A larger
+ * batch is refused with `invalid-params` before any grant, ticket or
+ * idempotency slot is spent, so an oversized call cannot tie up the host.
+ */
+export const CLEO_RPC_MAX_BATCH_ENTRIES = 50;
+
+/**
+ * Batch ops and the array params whose combined length is capped at
+ * {@link CLEO_RPC_MAX_BATCH_ENTRIES} over cleo-rpc.
+ */
+export const CLEO_RPC_BATCH_PARAMS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  'tasks.add-batch': Object.freeze(['tasks']),
+  'tasks.relates.add-batch': Object.freeze(['relations', 'edges']),
+});
 
 /**
  * Params refused over cleo-rpc even though stdio and the CLI accept them.
@@ -1002,6 +1024,26 @@ export function createCleoRpcHandler(
             'remote-command-execution-forbidden',
             req.rpc_id,
             tool + ' refuses ' + verdict + ': evidence over cleo-rpc (it would run on the host)',
+          );
+        }
+      }
+      const batchKeys = CLEO_RPC_BATCH_PARAMS[opKey];
+      if (batchKeys !== undefined) {
+        let entries = 0;
+        for (const k of batchKeys) {
+          const v = req.params[k];
+          if (Array.isArray(v)) entries += v.length;
+        }
+        if (entries > CLEO_RPC_MAX_BATCH_ENTRIES) {
+          return refuse(
+            'invalid-params',
+            req.rpc_id,
+            tool +
+              ' accepts at most ' +
+              CLEO_RPC_MAX_BATCH_ENTRIES +
+              ' entries over cleo-rpc (got ' +
+              entries +
+              '); split the batch',
           );
         }
       }

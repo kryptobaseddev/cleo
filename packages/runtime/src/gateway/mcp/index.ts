@@ -23,10 +23,12 @@
  */
 
 export {
+  CLEO_RPC_BATCH_PARAMS,
   CLEO_RPC_CALLER_BOUND_PARAMS,
   CLEO_RPC_ERROR_MESSAGE,
   CLEO_RPC_FORBIDDEN_EVIDENCE_KINDS,
   CLEO_RPC_IDEMPOTENCY_TTL_MS,
+  CLEO_RPC_MAX_BATCH_ENTRIES,
   CLEO_RPC_MAX_CACHE_ENTRIES,
   CLEO_RPC_REMOTE_DENIED_PARAMS,
   CLEO_RPC_REMOTE_OPERATIONS,
@@ -57,6 +59,40 @@ export {
   type ParseResult as CleoRpcParseResult,
   parseCleoRpcRequest,
 } from './cleo-rpc.js';
+export {
+  type AgentMbxCoreRpcMailboxOptions,
+  type AgentMbxRpcCoreMailbox,
+  type AgentMbxRpcInboxItem,
+  type AgentMbxRpcMessageRow,
+  createAgentMbxCoreRpcMailbox,
+  verifiedCloudSignerKeyId,
+} from './cleo-rpc-agentmbx.js';
+export {
+  CLEO_RPC_LISTENER_DEFAULT_BATCH,
+  CLEO_RPC_LISTENER_DEFAULT_CONCURRENCY,
+  CLEO_RPC_LISTENER_DEFAULT_POLL_MS,
+  CLEO_RPC_LISTENER_MAX_BACKOFF_MS,
+  CLEO_RPC_LISTENER_MAX_BODY_BYTES,
+  CLEO_RPC_LISTENER_MAX_CONCURRENCY,
+  CLEO_RPC_NEXUS_SENDER,
+  CLEO_RPC_SUBJECT_PREFIX,
+  type CleoRpcHostListener,
+  type CleoRpcHostListenerOptions,
+  type CleoRpcInboxHeader,
+  type CleoRpcListenerLogRecord,
+  type CleoRpcListenerMailbox,
+  type CleoRpcListenerStats,
+  type CleoRpcMessageOutcome,
+  type CleoRpcOpenedMail,
+  type CleoRpcReplyInput,
+  type CleoRpcSessionResolver,
+  type CleoRpcSessionResolverOptions,
+  cleoRpcCallerKey,
+  createCleoRpcSessionResolver,
+  describeListenerError,
+  isCleoRpcRequestHeader,
+  startCleoRpcHostListener,
+} from './cleo-rpc-listener.js';
 export {
   CLEO_RPC_CONFIRM_TYP,
   CLEO_RPC_GRANT_TYP,

@@ -13,9 +13,12 @@ import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gate
 import { describe, expect, it } from 'vitest';
 import type { GatewayHandler } from '../../gateway-handler.js';
 import {
+  CLEO_RPC_BATCH_PARAMS,
   CLEO_RPC_ERROR_MESSAGE,
   CLEO_RPC_IDEMPOTENCY_TTL_MS,
+  CLEO_RPC_MAX_BATCH_ENTRIES,
   CLEO_RPC_REMOTE_OPERATIONS,
+  CLEO_RPC_SESSION_BOUND_OPERATIONS,
   type CleoRpcCaller,
   type CleoRpcConfirmClaims,
   type CleoRpcErrorRecord,
@@ -2095,6 +2098,8 @@ const F_GATED = ['pipeline.stage.reset'];
 const F_UNGATED = F_OPS.filter((op) => !F_GATED.includes(op));
 const F_MUTATES = F_UNGATED.filter((k) => PHASE_1_6F[k]?.gateway === 'mutate');
 const F_QUERIES = F_OPS.filter((k) => PHASE_1_6F[k]?.gateway === 'query');
+/** Phase 1.6f ops made session-bound by PR #3106 nit 2 (T14849). */
+const F_SESSION_BOUND = ['pipeline.stage.record', 'pipeline.stage.skip'];
 
 /** A request for one of the Phase 1.6f ops, split into domain + operation. */
 function planReq(op: string, over: Partial<CleoRpcRequest> = {}): CleoRpcRequest {
@@ -2145,7 +2150,11 @@ describe('cleo-rpc Phase 1.6f planning / structure parity (T14848)', () => {
 
   it.each(F_UNGATED)('%s dispatches through the gateway as source:mcp', async (op) => {
     const { handler, calls } = fakeGateway();
-    const res = await createCleoRpcHandler(handler, opts()).handle(planReq(op), AUTH);
+    const bound = F_SESSION_BOUND.includes(op);
+    const res = await createCleoRpcHandler(handler, bound ? withSession() : opts()).handle(
+      planReq(op),
+      AUTH,
+    );
     expect(res).toMatchObject({ status: 'ok', tool: 'cleo_' + op.replaceAll(/[.-]/g, '_') });
     expect(calls).toHaveLength(1);
     const dot = op.indexOf('.');
@@ -2156,8 +2165,10 @@ describe('cleo-rpc Phase 1.6f planning / structure parity (T14848)', () => {
       operation: op.slice(dot + 1),
       params: PHASE_1_6F[op]?.params,
     });
-    // None of these ops is session-bound: no resolver, no sessionId.
-    expect(calls[0]?.sessionId).toBeUndefined();
+    // Only the stage writes are session-bound (PR #3106 nit 2): they carry the
+    // resolved caller session; the rest run with no resolver and no sessionId.
+    if (bound) expect(calls[0]?.sessionId).toBe(SES);
+    else expect(calls[0]?.sessionId).toBeUndefined();
   });
 
   it.each(F_QUERIES)('%s runs with cleo:read only and no grant', async (op) => {
@@ -2217,7 +2228,9 @@ describe('cleo-rpc Phase 1.6f planning / structure parity (T14848)', () => {
     const { handler, calls } = fakeGateway();
     const res = await createCleoRpcHandler(
       handler,
-      opts({ verifyMutationGrant: () => grantClaims() }),
+      (F_SESSION_BOUND.includes(op) ? withSession : opts)({
+        verifyMutationGrant: () => grantClaims(),
+      }),
     ).handle(planReq(op, { caller: grantCaller() }), AUTH);
     expect(res.status).toBe('ok');
     expect(calls).toHaveLength(1);
@@ -2367,5 +2380,123 @@ describe('resolveSession that throws fails closed for every op (PR #3105 nit)', 
     expect(await rpc.handle(lifecycleReq('tasks.claim'), AUTH)).toMatchObject({
       reason: 'session-unbound',
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 1.7 (T14849): PR #3106 nits — batch caps + stage-write session guard
+// ---------------------------------------------------------------------------
+
+describe('PR #3106 nit 1: remote batch ops are capped at 50 entries', () => {
+  const titles = (n: number) => Array.from({ length: n }, (_, i) => ({ title: 't' + i }));
+  const edges = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      from: 'T1',
+      to: 'T' + (i + 2),
+      type: 'related',
+      reason: 'r',
+    }));
+
+  it('caps exactly tasks.add-batch (tasks) and tasks.relates.add-batch (relations + edges)', () => {
+    expect(CLEO_RPC_MAX_BATCH_ENTRIES).toBe(50);
+    expect(CLEO_RPC_BATCH_PARAMS).toEqual({
+      'tasks.add-batch': ['tasks'],
+      'tasks.relates.add-batch': ['relations', 'edges'],
+    });
+  });
+
+  it.each([
+    ['tasks.add-batch', (n: number) => ({ tasks: titles(n) })],
+    ['tasks.relates.add-batch', (n: number) => ({ relations: edges(n) })],
+    ['tasks.relates.add-batch', (n: number) => ({ edges: edges(n) })],
+  ] as const)('%s with 50 entries runs', async (op, params) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      planReq(op, { params: params(50) }),
+      AUTH,
+    );
+    expect(res.status).toBe('ok');
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each([
+    ['tasks.add-batch', (n: number) => ({ tasks: titles(n) })],
+    ['tasks.relates.add-batch', (n: number) => ({ relations: edges(n) })],
+    ['tasks.relates.add-batch', (n: number) => ({ relations: edges(25), edges: edges(n - 25) })],
+  ] as const)('%s with 51 entries is refused invalid-params, spending no grant', async (op, params) => {
+    const { handler, calls } = fakeGateway();
+    const rpc = createCleoRpcHandler(
+      handler,
+      opts({ verifyMutationGrant: () => grantClaims({ jti: 'j-batch', single_use: true }) }),
+    );
+    const res = await rpc.handle(
+      planReq(op, { params: params(51), caller: grantCaller(), idempotency_key: 'k-batch' }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'invalid-params' });
+    expect(res).toMatchObject({ message: expect.stringContaining('at most 50') });
+    expect(calls).toHaveLength(0);
+    expect(rpc.consumedJtiEntries()).toBe(0);
+    expect(rpc.idempotencyEntries()).toBe(0);
+    // The same grant still works for a batch inside the cap.
+    const ok = await rpc.handle(
+      planReq(op, { params: params(50), caller: grantCaller(), idempotency_key: 'k-batch-ok' }),
+      AUTH,
+    );
+    expect(ok.status).toBe('ok');
+    expect(rpc.consumedJtiEntries()).toBe(1);
+  });
+});
+
+describe('PR #3106 nit 2: stage writes are session-bound', () => {
+  it('pipeline.stage.record and pipeline.stage.skip are in CLEO_RPC_SESSION_BOUND_OPERATIONS', () => {
+    expect(CLEO_RPC_SESSION_BOUND_OPERATIONS).toContain('pipeline.stage.record');
+    expect(CLEO_RPC_SESSION_BOUND_OPERATIONS).toContain('pipeline.stage.skip');
+  });
+
+  it.each([
+    'pipeline.stage.record',
+    'pipeline.stage.skip',
+  ])('%s without a resolver is refused session-unbound', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(planReq(op), AUTH);
+    expect(res).toMatchObject({ status: 'refused', reason: 'session-unbound' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    'pipeline.stage.record',
+    'pipeline.stage.skip',
+  ])('%s with a resolver that returns null is refused session-unbound', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts({ resolveSession: () => null })).handle(
+      planReq(op),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'session-unbound' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    'pipeline.stage.record',
+    'pipeline.stage.skip',
+  ])('%s with a resolved id that is not live is refused session-unbound', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(
+      handler,
+      opts({ resolveSession: () => SES, isSessionLive: () => false }),
+    ).handle(planReq(op), AUTH);
+    expect(res).toMatchObject({ status: 'refused', reason: 'session-unbound' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    'pipeline.stage.record',
+    'pipeline.stage.skip',
+  ])('control: %s runs inside the live caller session', async (op) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, withSession()).handle(planReq(op), AUTH);
+    expect(res.status).toBe('ok');
+    expect(calls[0]?.sessionId).toBe(SES);
   });
 });
