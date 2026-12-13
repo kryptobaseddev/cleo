@@ -48,7 +48,8 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { type OperationDef, parseEvidenceString } from '@cleocode/contracts';
+import type { OperationDef } from '@cleocode/contracts';
+import { parseEvidenceString } from '@cleocode/contracts/evidence-atom-schema.js';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-session-handle';
 import type { GatewayHandler } from '../gateway-handler.js';
