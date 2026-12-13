@@ -492,17 +492,28 @@ export function reviewAuthors(
     }
   }
   if (fallback !== undefined && sessions.size === 0 && agents.size === 0) {
-    // T14850: nothing proves who delivered the task. Presume the assignee, else
-    // the filer, so a reviewer who is that identity is still refused and any
-    // other reviewer can proceed; the verdict records which one was presumed.
-    if (typeof task.assignee === 'string' && task.assignee !== '') {
-      agents.add(task.assignee);
-      return { sessionIds: [], agentIds: [...agents], fallback: 'assignee' };
-    }
+    // T14850: nothing proves who delivered the task. Presume the union of the
+    // assignee and the filer (never one instead of the other, so naming a
+    // placeholder assignee cannot drop the filer), so a reviewer who is either
+    // identity is refused. A presumed author set never lets a verdict through on
+    // its own: see recordReviewVerdict.
+    const presumedAssignee = typeof task.assignee === 'string' && task.assignee !== '';
+    if (presumedAssignee) agents.add(task.assignee as string);
     add({ sessionId: task.provenance?.sessionId, agentId: task.provenance?.createdBy });
-    for (const row of fallback.createdRows ?? []) add({ sessionId: row.sessionId });
+    for (const row of fallback.createdRows ?? []) {
+      add({ sessionId: row.sessionId });
+      // The creation row's actor is the filer's agent when one was recorded.
+      const actor = (row as { actor?: unknown }).actor;
+      if (typeof actor === 'string' && actor !== '' && actor !== 'system' && actor !== 'agent') {
+        agents.add(actor);
+      }
+    }
     if (sessions.size > 0 || agents.size > 0) {
-      return { sessionIds: [...sessions].sort(), agentIds: [...agents].sort(), fallback: 'filer' };
+      return {
+        sessionIds: [...sessions].sort(),
+        agentIds: [...agents].sort(),
+        fallback: presumedAssignee ? 'assignee' : 'filer',
+      };
     }
   }
   return { sessionIds: [...sessions].sort(), agentIds: [...agents].sort() };
@@ -515,7 +526,36 @@ export function reviewAuthors(
  */
 export interface ReviewAuthorFallback {
   /** The task's `task_created` audit rows: the filer of a task whose provenance was never stored. */
-  createdRows?: readonly Pick<TaskAuditLogRow, 'sessionId'>[];
+  createdRows?: readonly (Pick<TaskAuditLogRow, 'sessionId'> &
+    Partial<Pick<TaskAuditLogRow, 'actor'>>)[];
+}
+
+/**
+ * One identity key for the author/self-review comparison (T14850 B5): a trailing
+ * `@host` is dropped (`cleo-dev@mac-mini` is `cleo-dev`), then case and every
+ * non-alphanumeric character (`CleoDev`, `cleo-dev`, `Cleo Dev` are one identity).
+ * A leading `@` is not a host.
+ */
+export function identityKey(name: string): string {
+  const trimmed = name.trim();
+  const at = trimmed.indexOf('@');
+  const base = at > 0 ? trimmed.slice(0, at) : trimmed;
+  return base.toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+/** Whether `reviewer` is one of `authors`, by session or by agent, compared with {@link identityKey} (T14850 B5). */
+export function reviewerIsAuthor(
+  authors: Pick<ReviewAuthors, 'sessionIds' | 'agentIds'>,
+  reviewer: { sessionId: string | null; agentId: string | null },
+): boolean {
+  const sessions = new Set(authors.sessionIds.map(identityKey));
+  const agents = new Set(authors.agentIds.map(identityKey));
+  if (reviewer.sessionId !== null && sessions.has(identityKey(reviewer.sessionId))) return true;
+  if (reviewer.agentId !== null && reviewer.agentId !== '') {
+    const key = identityKey(reviewer.agentId);
+    if (agents.has(key) || sessions.has(key)) return true;
+  }
+  return false;
 }
 
 /** What {@link recordReviewVerdict} records. */
@@ -585,7 +625,12 @@ export async function recordReviewVerdict(
       },
     );
   }
-  const reviewer = { sessionId: bound.session.id, agentId: env['CLEO_AGENT_ID'] || null };
+  // T14850 B1: with CLEO_AGENT_ID unset, the reviewer's agent is the handle its bound session registered under.
+  const reviewer = {
+    sessionId: bound.session.id,
+    agentId:
+      env['CLEO_AGENT_ID'] || bound.session.agentHandle || bound.session.agentIdentifier || null,
+  };
 
   const packet = await buildReviewPacket(projectRoot, input.prNumber, input.taskId, opts.deps);
   const criterion = packet.acs.find((a) => a.alias === input.ac);
@@ -651,16 +696,26 @@ export async function recordReviewVerdict(
       },
     );
   }
-  if (
-    authors.sessionIds.includes(reviewer.sessionId) ||
-    (reviewer.agentId !== null && authors.agentIds.includes(reviewer.agentId))
-  ) {
+  if (reviewerIsAuthor(authors, reviewer)) {
     // @sync-invariant none:input-shape a reviewer who is an author is refused before the verdict row is written
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
       `The reviewer (session ${reviewer.sessionId}${reviewer.agentId ? `, agent ${reviewer.agentId}` : ''}) is an author of ${input.taskId}; a verdict must come from someone else`,
       {
         fix: 'Hand the packet to a reviewer agent that runs under its own CLEO session and agent id.',
+      },
+    );
+  }
+  if (authors.fallback !== undefined) {
+    // T14850 B4, fail closed: with no claim and no commit trailer, nobody can tell who
+    // delivered the change. The presumed assignee and filer are only a lower bound, so a
+    // worker who delivered without claiming could be any other reviewer. The verdict is
+    // refused until the delivering session claims the task, which records the real author.
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `${input.taskId} has no proven author: no claim and no Cleo-Session/Cleo-Agent commit trailer names who delivered it, only its presumed ${authors.fallback === 'assignee' ? 'assignee and filer' : 'filer'}, so an independent review cannot be proven`,
+      {
+        fix: `The session that delivered ${input.taskId} (never the reviewer) runs \`cleo claim ${input.taskId}\` (as \`CLEO_SESSION_ID=<author session id> cleo claim ${input.taskId}\` when that session is not the shell's own; it works while the task is blocked), then record the verdict again from the reviewer's own session.`,
       },
     );
   }
@@ -862,8 +917,7 @@ export function judgeReviewVerdicts(
 ): ReviewJudgement {
   const short = (sha: string): string => sha.slice(0, 7);
   const byAuthor = (v: ReviewVerdict): boolean =>
-    v.authors.sessionIds.includes(v.reviewer.sessionId) ||
-    (v.reviewer.agentId !== null && v.authors.agentIds.includes(v.reviewer.agentId));
+    reviewerIsAuthor(v.authors, v.reviewer) || v.authors.fallback !== undefined;
   const met: string[] = [];
   const gaps: ReviewGap[] = [];
   for (const ac of acs) {

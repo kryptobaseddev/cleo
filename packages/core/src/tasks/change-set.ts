@@ -186,12 +186,13 @@ export interface DeriveChangeSetInput {
 }
 
 /** Run git read-only in `cwd`; `null` on any failure. */
-function git(cwd: string, args: readonly string[]): string | null {
+function git(cwd: string, args: readonly string[], timeoutMs?: number): string | null {
   try {
     return execFileSync(
       'git',
       args,
       boundedExecOptions({
+        ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
         cwd,
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'ignore'],
@@ -905,9 +906,30 @@ function hasCommit(root: string, sha: string | null): boolean {
   return sha !== null && git(root, ['cat-file', '-e', `${sha}^{commit}`]) !== null;
 }
 
-/** The default {@link ChangeSetDeps.fetchOrigin}: `git fetch --quiet origin`, no prompts. */
+/** Upper bound on the one `git fetch origin` a change-set derivation may run (T14850). */
+const FETCH_ORIGIN_TIMEOUT_MS = 30_000;
+
+/** The default {@link ChangeSetDeps.fetchOrigin}: `git fetch --quiet origin`, no prompts, at most 30 s. */
 function fetchOriginDefault(root: string): boolean {
-  return git(root, ['fetch', '--quiet', 'origin']) !== null;
+  return git(root, ['fetch', '--quiet', 'origin'], FETCH_ORIGIN_TIMEOUT_MS) !== null;
+}
+
+/** Fetch state shared by every PR of one derivation, so origin is fetched at most once per run (T14850). */
+interface FetchOnce {
+  done: boolean;
+  ok: boolean;
+}
+
+const fetchRuns = new WeakMap<object, FetchOnce>();
+
+/** The fetch state of this derivation; the deps object is created once per {@link deriveTaskChangeSet}. */
+function fetchOnceFor(deps: object): FetchOnce {
+  let state = fetchRuns.get(deps);
+  if (state === undefined) {
+    state = { done: false, ok: false };
+    fetchRuns.set(deps, state);
+  }
+  return state;
 }
 
 /**
@@ -923,8 +945,12 @@ function hasCommitAfterFetch(
 ): boolean {
   if (hasCommit(root, sha)) return true;
   if (sha === null) return false;
-  const fetched = (deps.fetchOrigin ?? fetchOriginDefault)(root);
-  return fetched && hasCommit(root, sha);
+  const state = fetchOnceFor(deps);
+  if (!state.done) {
+    state.done = true;
+    state.ok = (deps.fetchOrigin ?? fetchOriginDefault)(root);
+  }
+  return state.ok && hasCommit(root, sha);
 }
 
 /** A GitHub revert PR: `Revert "…"` by default, `revert:` by convention. */
@@ -947,12 +973,15 @@ async function deriveStackedChangeSet(
   pr: PrDetails,
   defaultBranch: string,
   findPrByHead: NonNullable<ChangeSetDeps['findPrByHead']>,
+  deps: Pick<ChangeSetDeps, 'fetchOrigin'>,
 ): Promise<true> {
   const baseRef = pr.baseRefName;
   const basePr = await findPrByHead(baseRef, root);
   const baseLanded =
     basePr !== null && basePr.state === 'MERGED' && basePr.baseRefName === defaultBranch;
-  if (baseLanded && hasCommit(root, pr.mergeCommitSha) && hasCommit(root, basePr.headRefOid)) {
+  // T14850: fetch origin once when a commit the stacked path reads is not local yet.
+  const local = (sha: string | null): boolean => hasCommitAfterFetch(root, sha, deps);
+  if (baseLanded && local(pr.mergeCommitSha) && local(basePr.headRefOid)) {
     const contained =
       git(root, [
         'merge-base',
@@ -961,7 +990,7 @@ async function deriveStackedChangeSet(
         basePr.headRefOid as string,
       ]) !== null;
     const baseMerge = basePr.mergeCommitSha;
-    if (contained && baseMerge !== null && hasCommit(root, baseMerge)) {
+    if (contained && baseMerge !== null && local(baseMerge)) {
       // T12671/T12672: a component PR its integration PR landed is NOT
       // stacked — the integration PR is the provenance and CI, the component
       // PR the task link and the change (only its surviving files).
@@ -1402,7 +1431,7 @@ async function deriveOnePr(
     cs.mergeState = detail ? (detail.state === 'MERGED' ? 'merged' : 'unmerged') : 'unknown';
   }
   if (detail && defaultBranch && detail.baseRefName && detail.baseRefName !== defaultBranch) {
-    await deriveStackedChangeSet(cs, task.id, root, detail, defaultBranch, deps.findPrByHead);
+    await deriveStackedChangeSet(cs, task.id, root, detail, defaultBranch, deps.findPrByHead, deps);
     // T12710: a stacked component whose base PR never landed it (closed, or
     // merged elsewhere) may still have landed through an integration PR.
     if (
