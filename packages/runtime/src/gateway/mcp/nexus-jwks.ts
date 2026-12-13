@@ -58,8 +58,8 @@ export const NEXUS_JWS_DEFAULT_SKEW_SECONDS = 60;
 
 /** Longest accepted compact JWS (characters); matches the handler's ticket cap. */
 const MAX_TOKEN_LEN = 8192;
-/** Largest accepted key-set body (characters). */
-const MAX_KEYS_BODY = 64 * 1024;
+/** Largest accepted key-set body (bytes), enforced while streaming. */
+export const NEXUS_JWKS_MAX_BODY_BYTES = 64 * 1024;
 /** Most keys read from one key set. */
 const MAX_KEYS = 32;
 const SEGMENT = /^[A-Za-z0-9_-]+$/;
@@ -80,11 +80,30 @@ export interface NexusRelayJwk {
   status?: 'active' | 'retired';
 }
 
+/** The minimal readable-stream reader the key-set fetch consumes. */
+export interface NexusBodyReader {
+  read(): Promise<{ done: boolean; value?: Uint8Array }>;
+  cancel(reason?: unknown): Promise<void>;
+}
+
+/** The minimal `fetch` response the verifiers read. */
+export interface NexusFetchResponse {
+  ok: boolean;
+  status: number;
+  /**
+   * Streaming body. When present the 64 KiB cap is enforced chunk by chunk,
+   * before the whole body is buffered; when absent (simple mocks) `text()` is
+   * read and then checked.
+   */
+  body?: { getReader(): NexusBodyReader } | null;
+  text(): Promise<string>;
+}
+
 /** The minimal `fetch` the verifiers use; inject one in tests. */
 export type NexusFetch = (
   url: string,
   init: { signal: AbortSignal; redirect: 'error'; headers: Record<string, string> },
-) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
+) => Promise<NexusFetchResponse>;
 
 /** Host-local record of an unexpected failure; never sent to callers. */
 export interface NexusJwksErrorRecord {
@@ -154,7 +173,9 @@ export interface NexusCleoRpcVerifiers {
   /**
    * The kids of the currently published Ed25519 signing keys (active and
    * retired), for `CleoRpcHandlerOptions.allowedSenderKeyIds`. Empty when the
-   * key set cannot be loaded.
+   * key set cannot be loaded. Pass it as a getter
+   * (`allowedSenderKeyIds: () => nexus.getAllowedSenderKeyIds()`) so rotated
+   * relay kids are picked up from the cached key set without a host restart.
    */
   getAllowedSenderKeyIds(): Promise<string[]>;
   /** Verify one compact JWS of the given `typ` (header, signature, iss, time claims). */
@@ -212,6 +233,47 @@ function checkUrl(name: string, raw: string, allowInsecureLocalhost: boolean): U
 }
 
 /**
+ * Read a response body as UTF-8, refusing it once more than `maxBytes` arrive.
+ * Streams `res.body` when available so an oversized (or endless) body from a
+ * compromised host is cut off without being buffered.
+ *
+ * @param res - The fetch response.
+ * @param maxBytes - Largest accepted body in bytes.
+ * @returns The decoded body text.
+ * @throws Error when the body exceeds `maxBytes` or is not valid UTF-8.
+ */
+export async function readNexusBodyCapped(
+  res: NexusFetchResponse,
+  maxBytes: number = NEXUS_JWKS_MAX_BODY_BYTES,
+): Promise<string> {
+  const body = res.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel('key set body too large');
+        } catch {
+          // Cancelling is best effort; the body is refused either way.
+        }
+        throw new Error('key set body too large');
+      }
+      chunks.push(value);
+    }
+    return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, total));
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error('key set body too large');
+  return text;
+}
+
+/**
  * Parse a key-set body into kid → Ed25519 public key. Keys that are not
  * Ed25519 signing keys, are malformed, or repeat a kid are skipped.
  *
@@ -262,7 +324,7 @@ export function parseNexusRelayKeySet(body: unknown): Map<string, KeyObject> | n
  * const nexus = createNexusCleoRpcVerifiers({ nexusApiUrl: 'https://api.cleonexus.example' });
  * const rpc = createCleoRpcHandler(gateway, {
  *   expectedOrgId, expectedProjectId: relaySlug,
- *   allowedSenderKeyIds: await nexus.getAllowedSenderKeyIds(),
+ *   allowedSenderKeyIds: () => nexus.getAllowedSenderKeyIds(),
  *   verifyConfirmTicket: nexus.verifyConfirmTicket,
  *   verifyMutationGrant: nexus.verifyMutationGrant,
  * });
@@ -318,8 +380,7 @@ export function createNexusCleoRpcVerifiers(
         headers: { accept: 'application/json' },
       });
       if (!res.ok) throw new Error('key set fetch failed with HTTP ' + res.status);
-      const text = await res.text();
-      if (text.length > MAX_KEYS_BODY) throw new Error('key set body too large');
+      const text = await readNexusBodyCapped(res, NEXUS_JWKS_MAX_BODY_BYTES);
       const parsed = parseNexusRelayKeySet(JSON.parse(text) as unknown);
       if (!parsed) throw new Error('key set body is not { keys: [...] }');
       keys = parsed;
@@ -453,8 +514,8 @@ export function createNexusCleoRpcVerifiers(
     if (c.jti !== undefined && !isNonEmpty(c.jti)) return null;
     if (c.single_use !== undefined && typeof c.single_use !== 'boolean') return null;
     if (c.single_use === true && c.jti === undefined) return null;
-    // The signed grant_id must be the one the envelope names.
-    if (c.grant_id !== undefined && c.grant_id !== grant.grant_id) return null;
+    // Nexus always signs grant_id; it must be present and name this envelope's grant.
+    if (!isNonEmpty(c.grant_id) || c.grant_id !== grant.grant_id) return null;
     const claims: CleoRpcGrantClaims = {
       exp: c.exp,
       org_id: c.org_id,

@@ -615,7 +615,35 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Task to analyze (omit with action overview|cycles)',
+      },
+      {
+        name: 'direction',
+        type: 'string',
+        required: false,
+        description: 'Dependency direction (default both)',
+        enum: ['upstream', 'downstream', 'both'],
+      },
+      {
+        name: 'tree',
+        type: 'boolean',
+        required: false,
+        description: 'Return the transitive dependency tree',
+      },
+      {
+        name: 'action',
+        type: 'string',
+        required: false,
+        description: 'Project-wide analysis instead of one task',
+        enum: ['overview', 'cycles'],
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -727,6 +755,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -804,6 +833,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Related-task audit context depth',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -943,6 +973,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   // Label operations (dispatch migration)
   {
@@ -1561,8 +1592,16 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: true,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['epicId'],
+    params: [
+      {
+        name: 'epicId',
+        type: 'string',
+        required: true,
+        description: 'Epic (or task) whose lifecycle stage status is read',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -1814,6 +1853,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { positional: true },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // T12308: the typed-gate runner `cleo verify <id> --run`. A query — it
   // executes the gates and reports them, and records nothing. Documented as
@@ -3057,6 +3097,7 @@ export const OPERATIONS: OperationDef[] = [
     ] satisfies ParamDef[],
     inputSchema: tasksUpdateInputContract,
     outputSchema: OUTPUT_CONTRACTS['tasks.update'],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3388,6 +3429,7 @@ export const OPERATIONS: OperationDef[] = [
       },
     ] satisfies ParamDef[],
     outputSchema: OUTPUT_CONTRACTS['tasks.assignee'],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3792,6 +3834,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'force-claim' },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3803,6 +3846,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   // === tasks.sync sub-domain (provider-agnostic task reconciliation) ===
   {
@@ -3938,6 +3982,7 @@ export const OPERATIONS: OperationDef[] = [
         description: "Take over another session's LIVE lease (audited)",
       },
     ],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3963,6 +4008,7 @@ export const OPERATIONS: OperationDef[] = [
         description: "Release another session's lease (audited)",
       },
     ],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -4987,8 +5033,34 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId', 'gateName'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Epic or task ID',
+      },
+      {
+        name: 'gateName',
+        type: 'string',
+        required: true,
+        description: 'Name of the stage gate to pass',
+      },
+      {
+        name: 'agent',
+        type: 'string',
+        required: false,
+        description: 'Agent that performed the gate check (default system)',
+      },
+      {
+        name: 'notes',
+        type: 'string',
+        required: false,
+        description: 'Notes for the gate pass',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -4998,8 +5070,28 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId', 'gateName'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Epic or task ID',
+      },
+      {
+        name: 'gateName',
+        type: 'string',
+        required: true,
+        description: 'Name of the stage gate to fail',
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: false,
+        description: 'Why the gate failed',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // pipeline manifest mutate operations (T5241 — moved from memory)
   {
@@ -5206,8 +5298,88 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Task whose verification gates are set',
+      },
+      {
+        name: 'gate',
+        type: 'string',
+        required: false,
+        description: 'Gate name to set (e.g. implemented, testsPassed, qaPassed)',
+      },
+      {
+        name: 'value',
+        type: 'boolean',
+        required: false,
+        description: 'Gate value (default true)',
+      },
+      {
+        name: 'agent',
+        type: 'string',
+        required: false,
+        description: 'Agent recording the gate',
+      },
+      {
+        name: 'all',
+        type: 'boolean',
+        required: false,
+        description: 'Set every gate',
+      },
+      {
+        name: 'reset',
+        type: 'boolean',
+        required: false,
+        description: 'Reset gates to unset',
+      },
+      {
+        name: 'evidence',
+        type: 'string',
+        required: false,
+        description: 'Evidence atoms (e.g. commit:<sha>;files:<path>;tool:<name>)',
+      },
+      {
+        name: 'sessionId',
+        type: 'string',
+        required: false,
+        description: 'Session recording the gate',
+      },
+      {
+        name: 'sharedEvidence',
+        type: 'boolean',
+        required: false,
+        description: 'Acknowledge evidence reuse across more than 3 tasks in one session',
+      },
+      {
+        name: 'noRun',
+        type: 'boolean',
+        required: false,
+        description: 'Serve typed gates from the result cache only; execute none',
+      },
+      {
+        name: 'runTyped',
+        type: 'boolean',
+        required: false,
+        description: 'Execute uncached typed gates during this write (refused over cleo-rpc)',
+      },
+      {
+        name: 'req',
+        type: 'string',
+        required: false,
+        description: 'Run and cache only these comma-separated typed-gate REQ-IDs',
+      },
+      {
+        name: 'criterion',
+        type: 'boolean',
+        required: false,
+        description: 'Record a per-criterion receipt from evidence instead of a gate',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // T1006 — human-readable breakdown of why gates pass/fail for a task
   {
@@ -5228,6 +5400,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Task ID to explain verification state for (e.g. T1006)',
       },
     ],
+    mcpExposed: true,
   },
   {
     gateway: 'query',

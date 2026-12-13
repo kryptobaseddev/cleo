@@ -56,6 +56,26 @@ const PHASE_1_6_TASK_TOOL_NAMES = [
   'cleo_tasks_cancel',
 ] as const;
 
+/** Phase 1.6d (T14847): the full task + verification lifecycle (16 tools, none gated). */
+const PHASE_1_6D_TOOL_NAMES = [
+  'cleo_tasks_claim',
+  'cleo_tasks_unclaim',
+  'cleo_tasks_start',
+  'cleo_tasks_stop',
+  'cleo_tasks_update',
+  'cleo_tasks_assignee',
+  'cleo_tasks_plan',
+  'cleo_tasks_current',
+  'cleo_tasks_depends',
+  'cleo_tasks_completion_evaluate',
+  'cleo_check_gate_status',
+  'cleo_check_gate_set',
+  'cleo_check_verify_explain',
+  'cleo_pipeline_stage_status',
+  'cleo_pipeline_stage_gate_pass',
+  'cleo_pipeline_stage_gate_fail',
+] as const;
+
 describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
   it('exposes ONLY operations that opt in via mcpExposed: true', () => {
     for (const op of exposedOperations()) {
@@ -63,12 +83,33 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     }
   });
 
-  it('generated tool SET is the legacy sentient trio + the 9 non-gated Phase 1.6 tasks tools (12 tools)', () => {
+  it('generated tool SET is the sentient trio + 9 non-gated Phase 1.6 tools + 16 Phase 1.6d lifecycle tools (28 tools)', () => {
     const names = buildToolsList()
       .map((t) => t.name)
       .sort();
-    expect(names).toEqual([...LEGACY_TOOL_NAMES, ...PHASE_1_6_TASK_TOOL_NAMES].sort());
-    expect(names).toHaveLength(12);
+    expect(names).toEqual(
+      [...LEGACY_TOOL_NAMES, ...PHASE_1_6_TASK_TOOL_NAMES, ...PHASE_1_6D_TOOL_NAMES].sort(),
+    );
+    expect(names).toHaveLength(28);
+  });
+
+  it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {
+    const tools = new Map(buildToolsList().map((t) => [t.name, t]));
+    expect(tools.get('cleo_check_gate_set')?.inputSchema.required).toEqual(['taskId']);
+    expect(Object.keys(tools.get('cleo_check_gate_set')?.inputSchema.properties ?? {})).toEqual(
+      expect.arrayContaining(['taskId', 'gate', 'value', 'evidence', 'all', 'reset', 'criterion']),
+    );
+    for (const name of ['cleo_pipeline_stage_gate_pass', 'cleo_pipeline_stage_gate_fail']) {
+      expect(tools.get(name)?.inputSchema.required).toEqual(['taskId', 'gateName']);
+    }
+    expect(tools.get('cleo_pipeline_stage_gate_fail')?.inputSchema.properties.reason).toBeDefined();
+    expect(tools.get('cleo_pipeline_stage_gate_pass')?.inputSchema.properties.notes).toBeDefined();
+    expect(tools.get('cleo_pipeline_stage_status')?.inputSchema.required).toEqual(['epicId']);
+    expect(tools.get('cleo_tasks_depends')?.inputSchema.properties.direction?.enum).toEqual([
+      'upstream',
+      'downstream',
+      'both',
+    ]);
   });
 
   it('tool names are unique and MCP-safe (zero drift between ops and names)', () => {

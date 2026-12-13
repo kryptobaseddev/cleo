@@ -26,6 +26,7 @@ import {
   type NexusFetch,
   type NexusJwksErrorRecord,
   parseNexusRelayKeySet,
+  readNexusBodyCapped,
 } from '../nexus-jwks.js';
 
 const ISS = 'https://api.nexus.test';
@@ -548,6 +549,10 @@ describe('verifyConfirmTicket / verifyMutationGrant', () => {
         { single_use: 'yes' },
         { single_use: true, jti: undefined },
         { op: '' },
+        // PR #3104 nit 2: Nexus always signs grant_id, so it is required.
+        { grant_id: undefined },
+        { grant_id: '' },
+        { grant_id: 7 },
       ];
       for (const over of bad) {
         expect(
@@ -700,6 +705,7 @@ describe('end to end: Nexus-signed tokens through createCleoRpcHandler', () => {
   });
   const add = (c: CleoRpcCaller, rpc_id = 'rpc-add') => ({
     rpc_id,
+    idempotency_key: 'idem-' + rpc_id,
     gateway: 'mutate',
     domain: 'tasks',
     operation: 'add',
@@ -708,6 +714,7 @@ describe('end to end: Nexus-signed tokens through createCleoRpcHandler', () => {
   });
   const del = (c: CleoRpcCaller, rpc_id = 'rpc-del') => ({
     rpc_id,
+    idempotency_key: 'idem-' + rpc_id,
     gateway: 'mutate',
     domain: 'tasks',
     operation: 'delete',
@@ -825,5 +832,164 @@ describe('end to end: Nexus-signed tokens through createCleoRpcHandler', () => {
       });
     }
     expect(calls).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PR #3104 review nits (T14847)
+// ---------------------------------------------------------------------------
+
+/** A body stream that serves `chunk` up to `times` times (Infinity = endless). */
+function chunkStream(chunk: Uint8Array, times: number) {
+  const state = { pulled: 0, cancelled: false };
+  const stream = new ReadableStream<Uint8Array>({
+    pull(ctl) {
+      if (state.pulled >= times) {
+        ctl.close();
+        return;
+      }
+      state.pulled++;
+      ctl.enqueue(chunk);
+    },
+    cancel() {
+      state.cancelled = true;
+    },
+  });
+  return { stream, state };
+}
+
+describe('nit 1: the 64 KiB key-set cap is enforced while streaming', () => {
+  const k = makeKey('nx-stream');
+
+  it('stops reading an endless streamed body past 64 KiB without calling text()', async () => {
+    const { stream, state } = chunkStream(new Uint8Array(16 * 1024).fill(0x20), Infinity);
+    let textCalls = 0;
+    const errors: NexusJwksErrorRecord[] = [];
+    const v = createNexusCleoRpcVerifiers({
+      nexusApiUrl: ISS,
+      now: () => NOW_MS,
+      onError: (e) => errors.push(e),
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        body: stream,
+        text: async () => {
+          textCalls++;
+          return '';
+        },
+      }),
+    });
+    expect(
+      await v.verifyConfirmTicket(signJws(k, CLEO_RPC_CONFIRM_TYP, confirmClaims()), DUMMY_REQ),
+    ).toBeNull();
+    expect(textCalls).toBe(0);
+    // 4 x 16 KiB = 64 KiB is allowed; the 5th chunk trips the cap and the stream is cancelled.
+    expect(state.pulled).toBeLessThanOrEqual(6);
+    expect(state.cancelled).toBe(true);
+    expect(String((errors[0]?.error as Error)?.message)).toContain('too large');
+  });
+
+  it('accepts a streamed key set under the cap (split across chunks)', async () => {
+    const body = new TextEncoder().encode(JSON.stringify({ keys: [jwk(k)] }));
+    const mid = Math.floor(body.length / 2);
+    const stream = new ReadableStream<Uint8Array>({
+      start(ctl) {
+        ctl.enqueue(body.slice(0, mid));
+        ctl.enqueue(body.slice(mid));
+        ctl.close();
+      },
+    });
+    const v = createNexusCleoRpcVerifiers({
+      nexusApiUrl: ISS,
+      now: () => NOW_MS,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        body: stream,
+        text: async () => {
+          throw new Error('text() must not be used when body streams');
+        },
+      }),
+    });
+    expect(
+      await v.verifyConfirmTicket(signJws(k, CLEO_RPC_CONFIRM_TYP, confirmClaims()), DUMMY_REQ),
+    ).not.toBeNull();
+  });
+
+  it('readNexusBodyCapped counts bytes, not characters, on the text() fallback', async () => {
+    // 40k two-byte characters: under 64 Ki characters but 80 KB on the wire.
+    const wide = 'é'.repeat(40_000);
+    await expect(
+      readNexusBodyCapped({ ok: true, status: 200, text: async () => wide }),
+    ).rejects.toThrow('too large');
+    await expect(
+      readNexusBodyCapped({ ok: true, status: 200, body: null, text: async () => 'ok' }),
+    ).resolves.toBe('ok');
+  });
+
+  it('readNexusBodyCapped refuses a streamed body that is not UTF-8', async () => {
+    const { stream } = chunkStream(new Uint8Array([0xff, 0xfe, 0xfd]), 1);
+    await expect(
+      readNexusBodyCapped({ ok: true, status: 200, body: stream, text: async () => '' }),
+    ).rejects.toThrow();
+  });
+});
+
+describe('nit 3: allowedSenderKeyIds getter follows relay key rotation', () => {
+  it('a rotated relay kid is accepted from the refreshed key set without a host restart', async () => {
+    const k1 = makeKey('nx-rot-1');
+    const k2 = makeKey('nx-rot-2');
+    const clock = { t: NOW_MS };
+    const { v, server } = setup([jwk(k1)], { cacheTtlMs: 1000, minRefreshIntervalMs: 0 }, clock);
+    const calls: DispatchRequest[] = [];
+    const gateway: GatewayHandler = {
+      handle(r: DispatchRequest): Promise<DispatchResponse> {
+        calls.push(r);
+        return Promise.resolve({
+          meta: {
+            gateway: r.gateway,
+            domain: r.domain,
+            operation: r.operation,
+            timestamp: '2026-12-12T00:00:00.000Z',
+            duration_ms: 1,
+            source: r.source,
+            requestId: r.requestId,
+          },
+          success: true,
+          data: {},
+        });
+      },
+    };
+    const rpc = createCleoRpcHandler(gateway, {
+      expectedOrgId: ORG,
+      expectedProjectId: PROJ,
+      allowedSenderKeyIds: () => v.getAllowedSenderKeyIds(),
+      now: () => clock.t,
+    });
+    const show = {
+      rpc_id: 'rpc-show',
+      gateway: 'query',
+      domain: 'tasks',
+      operation: 'show',
+      params: { taskId: 'T1' },
+      caller: {
+        org_id: ORG,
+        project_id: PROJ,
+        agent_label: AGENT,
+        scopes: ['cleo:read'],
+        owner_certified: false,
+      },
+    };
+    expect((await rpc.handle(show, { senderKeyId: 'nx-rot-1' })).status).toBe('ok');
+    expect((await rpc.handle(show, { senderKeyId: 'nx-rot-2' })).status).toBe('refused');
+    // Nexus rotates: k2 active, k1 retired; then k1 is dropped.
+    server.state.body = { keys: [jwk(k2), jwk(k1, 'retired')] };
+    clock.t += 2000;
+    expect((await rpc.handle(show, { senderKeyId: 'nx-rot-2' })).status).toBe('ok');
+    expect((await rpc.handle(show, { senderKeyId: 'nx-rot-1' })).status).toBe('ok');
+    server.state.body = { keys: [jwk(k2)] };
+    clock.t += 2000;
+    expect((await rpc.handle(show, { senderKeyId: 'nx-rot-1' })).status).toBe('refused');
+    expect(calls).toHaveLength(3);
   });
 });

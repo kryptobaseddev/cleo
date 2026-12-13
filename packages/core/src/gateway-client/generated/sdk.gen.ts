@@ -204,7 +204,14 @@ export const queryTasksBlockers = <ThrowOnError extends boolean = false>(options
 /**
  * tasks.depends (query)
  */
-export const queryTasksDepends = <ThrowOnError extends boolean = false>(options?: Options<QueryTasksDependsData, ThrowOnError>): RequestResult<QueryTasksDependsResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryTasksDependsResponses, unknown, ThrowOnError>({ url: '/v1/tasks/depends', ...options });
+export const queryTasksDepends = <ThrowOnError extends boolean = false>(options?: Options<QueryTasksDependsData, ThrowOnError>): RequestResult<QueryTasksDependsResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryTasksDependsResponses, unknown, ThrowOnError>({
+    url: '/v1/tasks/depends',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options?.headers
+    }
+});
 
 /**
  * tasks.deps.validate (query) — validate dependency graph integrity for an epic or all tasks
@@ -653,7 +660,14 @@ export const queryPipelineStageValidate = <ThrowOnError extends boolean = false>
 /**
  * pipeline.stage.status (query) — absorbs stage.gates via include param
  */
-export const queryPipelineStageStatus = <ThrowOnError extends boolean = false>(options?: Options<QueryPipelineStageStatusData, ThrowOnError>): RequestResult<QueryPipelineStageStatusResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryPipelineStageStatusResponses, unknown, ThrowOnError>({ url: '/v1/pipeline/stage.status', ...options });
+export const queryPipelineStageStatus = <ThrowOnError extends boolean = false>(options: Options<QueryPipelineStageStatusData, ThrowOnError>): RequestResult<QueryPipelineStageStatusResponses, unknown, ThrowOnError> => (options.client ?? client).post<QueryPipelineStageStatusResponses, unknown, ThrowOnError>({
+    url: '/v1/pipeline/stage.status',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
 
 /**
  * pipeline.stage.history (query)
@@ -2005,12 +2019,26 @@ export const mutatePipelineStageReset = <ThrowOnError extends boolean = false>(o
 /**
  * pipeline.stage.gate.pass (mutate)
  */
-export const mutatePipelineStageGatePass = <ThrowOnError extends boolean = false>(options?: Options<MutatePipelineStageGatePassData, ThrowOnError>): RequestResult<MutatePipelineStageGatePassResponses, unknown, ThrowOnError> => (options?.client ?? client).post<MutatePipelineStageGatePassResponses, unknown, ThrowOnError>({ url: '/v1/pipeline/stage.gate.pass', ...options });
+export const mutatePipelineStageGatePass = <ThrowOnError extends boolean = false>(options: Options<MutatePipelineStageGatePassData, ThrowOnError>): RequestResult<MutatePipelineStageGatePassResponses, unknown, ThrowOnError> => (options.client ?? client).post<MutatePipelineStageGatePassResponses, unknown, ThrowOnError>({
+    url: '/v1/pipeline/stage.gate.pass',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
 
 /**
  * pipeline.stage.gate.fail (mutate)
  */
-export const mutatePipelineStageGateFail = <ThrowOnError extends boolean = false>(options?: Options<MutatePipelineStageGateFailData, ThrowOnError>): RequestResult<MutatePipelineStageGateFailResponses, unknown, ThrowOnError> => (options?.client ?? client).post<MutatePipelineStageGateFailResponses, unknown, ThrowOnError>({ url: '/v1/pipeline/stage.gate.fail', ...options });
+export const mutatePipelineStageGateFail = <ThrowOnError extends boolean = false>(options: Options<MutatePipelineStageGateFailData, ThrowOnError>): RequestResult<MutatePipelineStageGateFailResponses, unknown, ThrowOnError> => (options.client ?? client).post<MutatePipelineStageGateFailResponses, unknown, ThrowOnError>({
+    url: '/v1/pipeline/stage.gate.fail',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
 
 /**
  * pipeline.manifest.append (mutate) — append entry to pipeline_manifest (SQLite table per ADR-027)
@@ -2114,7 +2142,14 @@ export const mutateCheckComplianceSync = <ThrowOnError extends boolean = false>(
 /**
  * check.gate.set (mutate) — write path of former gate.verify; set/reset gates (T5615)
  */
-export const mutateCheckGateSet = <ThrowOnError extends boolean = false>(options?: Options<MutateCheckGateSetData, ThrowOnError>): RequestResult<MutateCheckGateSetResponses, unknown, ThrowOnError> => (options?.client ?? client).post<MutateCheckGateSetResponses, unknown, ThrowOnError>({ url: '/v1/check/gate.set', ...options });
+export const mutateCheckGateSet = <ThrowOnError extends boolean = false>(options: Options<MutateCheckGateSetData, ThrowOnError>): RequestResult<MutateCheckGateSetResponses, unknown, ThrowOnError> => (options.client ?? client).post<MutateCheckGateSetResponses, unknown, ThrowOnError>({
+    url: '/v1/check/gate.set',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
 
 /**
  * check.verify.explain (query) — show evidence atoms + gate state for a task in human-readable format (read-only)
