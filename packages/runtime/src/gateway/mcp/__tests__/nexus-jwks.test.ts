@@ -13,6 +13,7 @@ import { describe, expect, it } from 'vitest';
 import type { GatewayHandler } from '../../gateway-handler.js';
 import {
   type CleoRpcCaller,
+  CleoRpcKeySourceUnavailableError,
   type CleoRpcMutationGrant,
   type CleoRpcRequest,
   cleoRpcArgsSha256,
@@ -584,15 +585,22 @@ describe('verifyConfirmTicket / verifyMutationGrant', () => {
     });
   });
 
-  describe('key-set failures never throw', () => {
-    it('a fetch error yields null and reaches onError only', async () => {
+  // PR #3107 B2: an unavailable key set is a TRANSIENT outage, not a bad token:
+  // the verifiers throw CleoRpcKeySourceUnavailableError (the handler re-throws
+  // it and the listener retries the mail later) instead of returning null.
+  describe('key-set failures throw only CleoRpcKeySourceUnavailableError', () => {
+    it('a fetch error throws the transient error and reaches onError', async () => {
       const { v, server, errors } = setup(keys);
       server.state.fail = true;
       const tok = signJws(active, CLEO_RPC_CONFIRM_TYP, confirmClaims());
-      await expect(v.verifyConfirmTicket(tok, DUMMY_REQ)).resolves.toBeNull();
+      await expect(v.verifyConfirmTicket(tok, DUMMY_REQ)).rejects.toBeInstanceOf(
+        CleoRpcKeySourceUnavailableError,
+      );
       expect(errors).toHaveLength(1);
       expect(errors[0]?.stage).toBe('fetch-keys');
+      // Back-compat list stays fail-closed empty; the sender-id getter throws.
       expect(await v.getAllowedSenderKeyIds()).toEqual([]);
+      await expect(v.getSenderKeyIds()).rejects.toBeInstanceOf(CleoRpcKeySourceUnavailableError);
     });
 
     it.each([
@@ -614,15 +622,12 @@ describe('verifyConfirmTicket / verifyMutationGrant', () => {
           s.body = { keys: ['x'.repeat(70_000)] };
         },
       ],
-    ])('%s yields null', async (_n, mutate) => {
+    ])('%s throws the transient error', async (_n, mutate) => {
       const { v, server, errors } = setup(keys);
       mutate(server.state);
-      expect(
-        await v.verifyConfirmTicket(
-          signJws(active, CLEO_RPC_CONFIRM_TYP, confirmClaims()),
-          DUMMY_REQ,
-        ),
-      ).toBeNull();
+      await expect(
+        v.verifyConfirmTicket(signJws(active, CLEO_RPC_CONFIRM_TYP, confirmClaims()), DUMMY_REQ),
+      ).rejects.toBeInstanceOf(CleoRpcKeySourceUnavailableError);
       expect(errors.length).toBeGreaterThan(0);
     });
 
@@ -638,7 +643,20 @@ describe('verifyConfirmTicket / verifyMutationGrant', () => {
       clock.t += 5000;
       expect(await v.verifyConfirmTicket(tok, DUMMY_REQ)).not.toBeNull();
       clock.t += 10_000;
-      expect(await v.verifyConfirmTicket(tok, DUMMY_REQ)).toBeNull();
+      await expect(v.verifyConfirmTicket(tok, DUMMY_REQ)).rejects.toBeInstanceOf(
+        CleoRpcKeySourceUnavailableError,
+      );
+    });
+
+    it('a loaded key set that lacks the kid is a plain rejection (null), not an outage', async () => {
+      const { v } = setup(keys);
+      const stranger = makeKey('nx-stranger');
+      expect(
+        await v.verifyConfirmTicket(
+          signJws(stranger, CLEO_RPC_CONFIRM_TYP, confirmClaims()),
+          DUMMY_REQ,
+        ),
+      ).toBeNull();
     });
 
     it('a throwing onError never changes the outcome', async () => {
@@ -879,9 +897,9 @@ describe('nit 1: the 64 KiB key-set cap is enforced while streaming', () => {
         },
       }),
     });
-    expect(
-      await v.verifyConfirmTicket(signJws(k, CLEO_RPC_CONFIRM_TYP, confirmClaims()), DUMMY_REQ),
-    ).toBeNull();
+    await expect(
+      v.verifyConfirmTicket(signJws(k, CLEO_RPC_CONFIRM_TYP, confirmClaims()), DUMMY_REQ),
+    ).rejects.toBeInstanceOf(CleoRpcKeySourceUnavailableError);
     expect(textCalls).toBe(0);
     // 4 x 16 KiB = 64 KiB is allowed; the 5th chunk trips the cap and the stream is cancelled.
     expect(state.pulled).toBeLessThanOrEqual(6);
