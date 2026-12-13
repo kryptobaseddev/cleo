@@ -48,6 +48,12 @@ export interface ReviewAuthors {
   sessionIds: string[];
   /** Agent ids (`CLEO_AGENT_ID`, spawn handles). */
   agentIds: string[];
+  /**
+   * Set when no claim or commit trailer named an author and the identities
+   * above were presumed instead (T14850): the task's `assignee` (`assignee`),
+   * else the session and agent that filed it (`filer`). Absent for a proven author.
+   */
+  fallback?: 'assignee' | 'filer';
 }
 
 /** One reviewer's verdict on one criterion of one task, for one PR head. */

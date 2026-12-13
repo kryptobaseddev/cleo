@@ -156,6 +156,11 @@ export interface ChangeSetDeps {
   landing?: ComponentLandingDeps;
   /** Environment for declared git-root resolution. */
   env?: NodeJS.ProcessEnv;
+  /**
+   * `git fetch origin` in the execution root (T14850); true when it succeeded.
+   * Asked once, only when a PR's merge commit is not in the local object store.
+   */
+  fetchOrigin?: (executionRoot: string) => boolean;
 }
 
 /** Input to {@link deriveTaskChangeSet}. */
@@ -900,6 +905,28 @@ function hasCommit(root: string, sha: string | null): boolean {
   return sha !== null && git(root, ['cat-file', '-e', `${sha}^{commit}`]) !== null;
 }
 
+/** The default {@link ChangeSetDeps.fetchOrigin}: `git fetch --quiet origin`, no prompts. */
+function fetchOriginDefault(root: string): boolean {
+  return git(root, ['fetch', '--quiet', 'origin']) !== null;
+}
+
+/**
+ * Whether `sha` is in the local object store, fetching origin once first when
+ * it is not (T14850): right after `gh pr merge` the merge commit exists only
+ * on the remote, so a fresh `cleo done --pr` would block on it every time.
+ * A fetch that fails or still lacks the commit leaves the caller's blocker.
+ */
+function hasCommitAfterFetch(
+  root: string,
+  sha: string | null,
+  deps: Pick<ChangeSetDeps, 'fetchOrigin'>,
+): boolean {
+  if (hasCommit(root, sha)) return true;
+  if (sha === null) return false;
+  const fetched = (deps.fetchOrigin ?? fetchOriginDefault)(root);
+  return fetched && hasCommit(root, sha);
+}
+
 /** A GitHub revert PR: `Revert "…"` by default, `revert:` by convention. */
 function isRevertTitle(title: string): boolean {
   return /^revert\b/i.test(title.trim());
@@ -985,7 +1012,7 @@ async function deriveStackedChangeSet(
 type PrDeps = Required<
   Pick<ChangeSetDeps, 'listMergedPrs' | 'resolvePr' | 'viewPr' | 'findPrByHead'>
 > &
-  Pick<ChangeSetDeps, 'landing'>;
+  Pick<ChangeSetDeps, 'landing' | 'fetchOrigin'>;
 
 /**
  * A PR that did not itself land on the default branch — closed by hand after
@@ -1413,18 +1440,20 @@ async function deriveOnePr(
 
   cs.source = 'pr';
   cs.mergeCommitSha = pr.mergeCommitSha;
-  if (hasCommit(root, pr.mergeCommitSha) && detail && !isOwnBranch(detail.headRefName, task.id)) {
+  // T14850: one `git fetch origin` before blocking; both checks below share its result.
+  const mergeCommitLocal = hasCommitAfterFetch(root, pr.mergeCommitSha, deps);
+  if (mergeCommitLocal && detail && !isOwnBranch(detail.headRefName, task.id)) {
     // T12672: an integration PR records its component's files, not its own.
     const components = await landedComponents(detail, discovery, task.id, root, deps.viewPr);
     if (components.length > 0) {
       return deriveComponentChangeSet(cs, components, pr.mergeCommitSha, task);
     }
   }
-  if (!hasCommit(root, pr.mergeCommitSha)) {
+  if (!mergeCommitLocal) {
     cs.blockers.push(
       blocker(
         'merge-commit-missing',
-        `Merge commit ${pr.mergeCommitSha.slice(0, 12)} of PR #${prNumber} is not in the local object store, so its files cannot be read.`,
+        `Merge commit ${pr.mergeCommitSha.slice(0, 12)} of PR #${prNumber} is not in the local object store even after \`git fetch origin\`, so its files cannot be read.`,
         `git -C '${root}' fetch origin`,
         'Evidence bytes are read from the merge commit, never from the working tree.',
       ),
@@ -1925,6 +1954,7 @@ export async function deriveTaskChangeSet(
     viewPr: deps.viewPr ?? defaultViewPr,
     findPrByHead: deps.findPrByHead ?? defaultFindPrByHead,
     ...(deps.landing ? { landing: deps.landing } : {}),
+    ...(deps.fetchOrigin ? { fetchOrigin: deps.fetchOrigin } : {}),
   };
   if (await derivePrChangeSet(cs, input, roots, prDeps)) return cs;
   // A PR the pr: validator refused does not end the search: the task branch

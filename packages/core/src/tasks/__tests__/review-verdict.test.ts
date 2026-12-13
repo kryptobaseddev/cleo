@@ -299,7 +299,7 @@ describe('recording a verdict (T14122)', () => {
     await expect(record()).rejects.toThrow(/reviewer’s own CLEO session/);
   });
 
-  describe('authors are claimants and commit trailers, never the filer (T14718)', () => {
+  describe('authors are claimants and commit trailers; the filer only as a last resort (T14718, T14850)', () => {
     /** File a task through `cleo add` under `session` and `agent`. */
     const file = async (session: string, agent: string): Promise<string> => {
       await bindTestSession(env, session);
@@ -386,13 +386,96 @@ describe('recording a verdict (T14122)', () => {
       expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
     });
 
-    it('the filer alone is no author: with no claim and no trailer the verdict is refused with the cleo claim fix', async () => {
-      const id = await file('ses_sweep', 'cleo');
-      const refused = await verdictAs(id, 'ses_reviewer', 'agent-reviewer').catch(
+    it('T14850: a task filed in one session and reviewed from another agent’s session falls back to the filer, who is still refused', async () => {
+      const id = await file('ses_filer', 'cleo-dev');
+      // No claim, no trailer: the filer is presumed the author, recorded as such.
+      const v = await verdictAs(id, 'ses_reviewer', 'agent-reviewer');
+      expect(v.authors).toEqual({
+        sessionIds: ['ses_filer'],
+        agentIds: ['cleo-dev'],
+        fallback: 'filer',
+      });
+      expect(v.reviewer).toEqual({ sessionId: 'ses_reviewer', agentId: 'agent-reviewer' });
+      // Author != reviewer still holds against the presumed author: by session, and by agent id.
+      await expect(verdictAs(id, 'ses_filer', 'other')).rejects.toThrow(/is an author of/);
+      await expect(verdictAs(id, 'ses_elsewhere', 'cleo-dev')).rejects.toThrow(
+        /agent cleo-dev\) is an author of/,
+      );
+    });
+
+    it('T14850: the fallback never replaces a proven author, and an assignee outranks the filer', async () => {
+      const id = await file('ses_filer', 'cleo-dev');
+      await env.accessor.updateTaskFields(id, { assignee: 'agent-assignee' });
+      const byAssignee = await verdictAs(id, 'ses_reviewer', 'agent-reviewer');
+      expect(byAssignee.authors).toEqual({
+        sessionIds: [],
+        agentIds: ['agent-assignee'],
+        fallback: 'assignee',
+      });
+      // A trailer names the real author: the assignee and filer drop out and nothing is presumed.
+      const proven = await verdictAs(id, 'ses_filer', 'cleo-dev', [workerCommit]);
+      expect(proven.authors).toEqual({ sessionIds: ['ses_worker'], agentIds: ['agent-worker'] });
+    });
+
+    it('T14850: a legacy task with no provenance falls back to the session on its task_created audit row', async () => {
+      await env.accessor.appendLog({
+        id: 'log-legacy-created',
+        timestamp: new Date().toISOString(),
+        action: 'task_created',
+        taskId: 'T001',
+        actor: 'system',
+        sessionId: 'ses_legacy_filer',
+        details: { title: 'legacy' },
+      });
+      const v = await verdictAs('T001', 'ses_reviewer', 'agent-reviewer');
+      expect(v.authors).toEqual({
+        sessionIds: ['ses_legacy_filer'],
+        agentIds: [],
+        fallback: 'filer',
+      });
+      await expect(verdictAs('T001', 'ses_legacy_filer', 'x')).rejects.toThrow(/is an author of/);
+    });
+
+    it('T14850: a legacy task with no claim, trailer, assignee or filer is refused, and the fix names the exact commands', async () => {
+      // T001 is seeded with no provenance, no claim and no creation audit row.
+      const refused = await verdictAs('T001', 'ses_reviewer', 'agent-reviewer').catch(
         (err: unknown) => err,
       );
       expect(String(refused)).toMatch(/has no recorded author/);
-      expect(refused).toMatchObject({ fix: expect.stringContaining(`\`cleo claim ${id}\``) });
+      expect(refused).toMatchObject({
+        fix: expect.stringContaining('CLEO_SESSION_ID=<author session id> cleo claim T001'),
+      });
+      expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
+    });
+
+    it('T14850: cleo add records the bound session’s agent handle when CLEO_AGENT_ID is unset', async () => {
+      await bindTestSession(env, 'ses_handle');
+      await env.accessor.upsertSingleSession({
+        id: 'ses_handle',
+        name: 'bound-test-session',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date().toISOString(),
+        lastActivity: new Date().toISOString(),
+        agentHandle: 'handle-from-session',
+      });
+      vi.stubEnv('CLEO_AGENT_ID', '');
+      const { task } = await addTask(
+        {
+          title: 'Filed with no CLEO_AGENT_ID',
+          description: 'The filer agent comes from the session handle',
+          acceptance: ['the fix ships'],
+          skipContainmentInvariant: true,
+        },
+        env.tempDir,
+        env.accessor,
+      );
+      expect(task.provenance).toEqual({
+        createdBy: 'handle-from-session',
+        modifiedBy: null,
+        sessionId: 'ses_handle',
+      });
     });
 
     it('a PR whose commits cannot be read is refused', async () => {
@@ -512,6 +595,35 @@ describe('reviewAuthors (T14122)', () => {
       sessionIds: ['ses_before', 'ses_commit', 'ses_now'],
       agentIds: ['agent-before', 'agent-commit', 'agent-now'],
     });
+  });
+
+  it('T14850: presumes the assignee, else the filer, only when asked and only when nothing else names an author', () => {
+    const filed: Pick<Task, 'claim' | 'provenance' | 'assignee'> = {
+      claim: null,
+      provenance: { createdBy: 'cleo-dev', modifiedBy: null, sessionId: 'ses_filer' },
+    };
+    // Strict by default: dispatch and request routing never presume.
+    expect(reviewAuthors(filed, [], [])).toEqual({ sessionIds: [], agentIds: [] });
+    expect(reviewAuthors(filed, [], [], {})).toEqual({
+      sessionIds: ['ses_filer'],
+      agentIds: ['cleo-dev'],
+      fallback: 'filer',
+    });
+    expect(reviewAuthors({ ...filed, assignee: 'agent-a' }, [], [], {})).toEqual({
+      sessionIds: [],
+      agentIds: ['agent-a'],
+      fallback: 'assignee',
+    });
+    // A creation audit row names the filer of a task whose provenance was never stored.
+    expect(
+      reviewAuthors({ claim: null }, [], [], { createdRows: [{ sessionId: 'ses_row' }] }),
+    ).toEqual({ sessionIds: ['ses_row'], agentIds: [], fallback: 'filer' });
+    // A trailer is a proven author: nothing is presumed.
+    expect(reviewAuthors(filed, [], ['fix: T1\n\nCleo-Agent: agent-w'], {})).toEqual({
+      sessionIds: [],
+      agentIds: ['agent-w'],
+    });
+    expect(reviewAuthors({ claim: null }, [], [], {})).toEqual({ sessionIds: [], agentIds: [] });
   });
 });
 
