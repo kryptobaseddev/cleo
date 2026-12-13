@@ -53,6 +53,25 @@ export {
   parseCleoRpcRequest,
 } from './cleo-rpc.js';
 export {
+  CLEO_RPC_CONFIRM_TYP,
+  CLEO_RPC_GRANT_TYP,
+  createNexusCleoRpcVerifiers,
+  NEXUS_JWKS_DEFAULT_MAX_STALE_MS,
+  NEXUS_JWKS_DEFAULT_MIN_REFRESH_MS,
+  NEXUS_JWKS_DEFAULT_TTL_MS,
+  NEXUS_JWS_DEFAULT_SKEW_SECONDS,
+  NEXUS_RELAY_KEYS_PATH,
+  type NexusCleoRpcTyp,
+  type NexusCleoRpcVerifierOptions,
+  type NexusCleoRpcVerifiers,
+  type NexusFetch,
+  type NexusJwksErrorRecord,
+  type NexusJwsRejection,
+  type NexusJwsResult,
+  type NexusRelayJwk,
+  parseNexusRelayKeySet,
+} from './nexus-jwks.js';
+export {
   callTool,
   type McpServerOptions,
   startMcpServer,

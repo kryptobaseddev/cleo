@@ -925,8 +925,8 @@ describe('cleo-rpc 10-minute idempotency_key dedupe', () => {
     expect(calls).toHaveLength(4);
   });
 
-  it('cap: the consumed-jti cache is bounded too', async () => {
-    const { handler } = fakeGateway();
+  it('cap: the consumed-jti cache is bounded, and refuses rather than evicting live jtis', async () => {
+    const { handler, calls } = fakeGateway();
     let n = 0;
     const rpc = createCleoRpcHandler(
       handler,
@@ -935,8 +935,12 @@ describe('cleo-rpc 10-minute idempotency_key dedupe', () => {
         verifyMutationGrant: () => grantClaims({ single_use: true, jti: 'j' + n++ }),
       }),
     );
-    for (let i = 0; i < 5; i++) await rpc.handle(addReq({ rpc_id: 'r' + i }), AUTH);
+    const out = [];
+    for (let i = 0; i < 5; i++) out.push(await rpc.handle(addReq({ rpc_id: 'r' + i }), AUTH));
     expect(rpc.consumedJtiEntries()).toBe(2);
+    expect(out.map((r) => r.status)).toEqual(['ok', 'ok', 'refused', 'refused', 'refused']);
+    expect(out[2]).toMatchObject({ reason: 'replay-cache-full', rpc_id: 'r2' });
+    expect(calls).toHaveLength(2);
   });
 
   it('a thrown dispatch is not cached: error, then the retry runs', async () => {
@@ -1028,5 +1032,229 @@ describe('cleo-rpc error responses never leak host details', () => {
     );
     expect(JSON.stringify(res)).not.toContain('hunter2');
     expect(res).toMatchObject({ status: 'error', message: CLEO_RPC_ERROR_MESSAGE });
+  });
+});
+
+describe('cleo-rpc hardening (PR #3103 review nits)', () => {
+  it('nit 1: a full consumed-jti cache sweeps expired jtis first, then admits the new op', async () => {
+    let t = NOW_MS;
+    const { handler, calls } = fakeGateway();
+    let n = 0;
+    const exps = [NOW_S + 30, NOW_S + 600, NOW_S + 600];
+    const rpc = createCleoRpcHandler(
+      handler,
+      opts({
+        now: () => t,
+        maxCacheEntries: 2,
+        verifyMutationGrant: () => {
+          const i = n++;
+          return grantClaims({ single_use: true, jti: 'sj-' + i, exp: exps[i] ?? NOW_S + 600 });
+        },
+      }),
+    );
+    expect((await rpc.handle(addReq({ rpc_id: 'a' }), AUTH)).status).toBe('ok');
+    expect((await rpc.handle(addReq({ rpc_id: 'b' }), AUTH)).status).toBe('ok');
+    // Both live: a third single-use op is refused, nothing is evicted, nothing runs.
+    expect(await rpc.handle(addReq({ rpc_id: 'c' }), AUTH)).toMatchObject({
+      status: 'refused',
+      reason: 'replay-cache-full',
+    });
+    expect(calls).toHaveLength(2);
+    expect(rpc.consumedJtiEntries()).toBe(2);
+    // sj-0 expires; its slot is swept and the next single-use op runs.
+    t = NOW_MS + 31_000;
+    expect((await rpc.handle(addReq({ rpc_id: 'd' }), AUTH)).status).toBe('ok');
+    expect(calls).toHaveLength(3);
+    expect(rpc.consumedJtiEntries()).toBe(2);
+  });
+
+  it('nit 1: a live jti is never evicted, so its replay still asks under load', async () => {
+    const { handler, calls } = fakeGateway();
+    const rpc = createCleoRpcHandler(
+      handler,
+      opts({
+        maxCacheEntries: 1,
+        verifyMutationGrant: (g) => grantClaims({ single_use: true, jti: g.grant_id }),
+      }),
+    );
+    const withGrant = (id: string, rpcId: string) =>
+      addReq({
+        rpc_id: rpcId,
+        caller: grantCaller({
+          mutation_grant: {
+            grant_id: id,
+            signature: 'sig',
+            expires_at: new Date(NOW_MS + 300_000).toISOString(),
+          },
+        }),
+      });
+    expect((await rpc.handle(withGrant('g-old', 'r1'), AUTH)).status).toBe('ok');
+    expect((await rpc.handle(withGrant('g-new', 'r2'), AUTH)).status).toBe('refused');
+    // g-old was not evicted to make room, so replaying it is still caught.
+    expect((await rpc.handle(withGrant('g-old', 'r3'), AUTH)).status).toBe('ask');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('nit 1: the idempotency cache sweeps expired entries before evicting live ones', async () => {
+    let t = NOW_MS;
+    const { handler, calls } = fakeGateway();
+    const rpc = createCleoRpcHandler(
+      handler,
+      opts({ now: () => t, maxCacheEntries: 2, idempotencyTtlMs: 60_000 }),
+    );
+    const add = (rpcId: string, key: string) =>
+      req({
+        gateway: 'mutate',
+        operation: 'add',
+        rpc_id: rpcId,
+        params: { title: 'x' },
+        idempotency_key: key,
+      });
+    await rpc.handle(add('r1', 'k1'), AUTH);
+    t = NOW_MS + 30_000;
+    await rpc.handle(add('r2', 'k2'), AUTH);
+    t = NOW_MS + 61_000; // k1 expired, k2 live
+    await rpc.handle(add('r3', 'k3'), AUTH);
+    expect(rpc.idempotencyEntries()).toBe(2);
+    expect(await rpc.handle(add('r4', 'k2'), AUTH)).toMatchObject({ replayed: true });
+    expect(await rpc.handle(add('r5', 'k3'), AUTH)).toMatchObject({ replayed: true });
+    expect(calls).toHaveLength(3);
+  });
+
+  describe('nit 2: idempotency replay only after authorization', () => {
+    const KEYED = { idempotency_key: 'shared-key' };
+
+    it('a caller without a grant cannot read an owner-certified cached result', async () => {
+      const { handler, calls } = fakeGateway();
+      const rpc = createCleoRpcHandler(handler, opts({ verifyMutationGrant: () => null }));
+      const first = await rpc.handle(addReq({ ...KEYED, caller: caller() }), AUTH);
+      expect(first).toMatchObject({ status: 'ok', replayed: false });
+      const probe = await rpc.handle(
+        addReq({ ...KEYED, rpc_id: 'probe', caller: caller({ owner_certified: false }) }),
+        AUTH,
+      );
+      expect(probe).toMatchObject({ status: 'ask', wake: false });
+      expect(probe).not.toHaveProperty('response');
+      expect(calls).toHaveLength(1);
+    });
+
+    it('an expired grant cannot replay a cached result', async () => {
+      let t = NOW_MS;
+      const { handler, calls } = fakeGateway();
+      const rpc = createCleoRpcHandler(
+        handler,
+        opts({ now: () => t, verifyMutationGrant: () => grantClaims({ exp: NOW_S + 60 }) }),
+      );
+      const ok = await rpc.handle(
+        addReq({
+          ...KEYED,
+          caller: grantCaller({
+            mutation_grant: {
+              grant_id: 'g1',
+              signature: 'sig',
+              expires_at: new Date(NOW_MS + 60_000).toISOString(),
+            },
+          }),
+        }),
+        AUTH,
+      );
+      expect(ok.status).toBe('ok');
+      t = NOW_MS + 120_000; // grant expired, idempotency entry (10 min) still live
+      expect(rpc.idempotencyEntries()).toBe(1);
+      const retry = await rpc.handle(addReq({ ...KEYED, rpc_id: 'late' }), AUTH);
+      expect(retry).toMatchObject({ status: 'ask' });
+      expect(calls).toHaveLength(1);
+    });
+
+    it('a mismatched grant (other op) cannot replay a cached result', async () => {
+      const { handler, calls } = fakeGateway();
+      let op = 'tasks.add';
+      const rpc = createCleoRpcHandler(
+        handler,
+        opts({ verifyMutationGrant: () => grantClaims({ op }) }),
+      );
+      expect((await rpc.handle(addReq(KEYED), AUTH)).status).toBe('ok');
+      op = 'tasks.cancel';
+      expect(await rpc.handle(addReq({ ...KEYED, rpc_id: 'r2' }), AUTH)).toMatchObject({
+        status: 'ask',
+      });
+      expect(calls).toHaveLength(1);
+    });
+
+    it('tasks.delete: a retry without a valid confirm ticket cannot replay', async () => {
+      const { handler, calls } = fakeGateway();
+      let valid = true;
+      const rpc = createCleoRpcHandler(
+        handler,
+        opts({
+          verifyConfirmTicket: () => (valid ? confirmClaims({ taskId: 'T1' }) : null),
+        }),
+      );
+      const del = (rpcId: string, ticket?: string) =>
+        req({
+          gateway: 'mutate',
+          operation: 'delete',
+          rpc_id: rpcId,
+          params: { taskId: 'T1' },
+          ...KEYED,
+          caller: caller(ticket ? { confirm_ticket: ticket } : {}),
+        });
+      expect(await rpc.handle(del('r1', 'tkt'), AUTH)).toMatchObject({
+        status: 'ok',
+        replayed: false,
+      });
+      expect(await rpc.handle(del('r2'), AUTH)).toMatchObject({
+        status: 'refused',
+        reason: 'confirm-ticket-required',
+      });
+      valid = false;
+      expect(await rpc.handle(del('r3', 'forged'), AUTH)).toMatchObject({
+        status: 'refused',
+        reason: 'confirm-ticket-invalid',
+      });
+      // The legitimate retry with the same (already spent) ticket still replays.
+      valid = true;
+      expect(await rpc.handle(del('r4', 'tkt'), AUTH)).toMatchObject({
+        status: 'ok',
+        replayed: true,
+      });
+      expect(calls).toHaveLength(1);
+    });
+
+    it('a spent single-use jti replays only for its own idempotency_key and args', async () => {
+      const { handler, calls } = fakeGateway();
+      const rpc = createCleoRpcHandler(
+        handler,
+        opts({ verifyMutationGrant: () => grantClaims({ single_use: true, jti: 'once' }) }),
+      );
+      expect((await rpc.handle(addReq(KEYED), AUTH)).status).toBe('ok');
+      // Same key, same args: the retry replays without re-spending.
+      expect(await rpc.handle(addReq({ ...KEYED, rpc_id: 'r2' }), AUTH)).toMatchObject({
+        status: 'ok',
+        replayed: true,
+      });
+      // Same key, other args: the spent jti is not reusable, so the caller is asked.
+      expect(
+        await rpc.handle(addReq({ ...KEYED, rpc_id: 'r3', params: { title: 'y' } }), AUTH),
+      ).toMatchObject({ status: 'ask' });
+      // Other key: spent jti asks.
+      expect(
+        await rpc.handle(addReq({ idempotency_key: 'other', rpc_id: 'r4' }), AUTH),
+      ).toMatchObject({ status: 'ask' });
+      expect(calls).toHaveLength(1);
+    });
+
+    it('an authorized caller with a conflicting fingerprint still gets idempotency-key-conflict', async () => {
+      const { handler, calls } = fakeGateway();
+      const rpc = createCleoRpcHandler(handler, opts());
+      await rpc.handle(addReq({ ...KEYED, caller: caller() }), AUTH);
+      expect(
+        await rpc.handle(
+          addReq({ ...KEYED, rpc_id: 'r2', params: { title: 'z' }, caller: caller() }),
+          AUTH,
+        ),
+      ).toMatchObject({ status: 'refused', reason: 'idempotency-key-conflict' });
+      expect(calls).toHaveLength(1);
+    });
   });
 });
