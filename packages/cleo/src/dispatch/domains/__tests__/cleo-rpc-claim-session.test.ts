@@ -15,7 +15,7 @@ import {
   seedTasks,
   type TestDbEnv,
 } from '@cleocode/core/store/__tests__/test-db-helper';
-import { createSession } from '@cleocode/core/store/session-store';
+import { createSession, endSession } from '@cleocode/core/store/session-store';
 import { createGatewayHandler, type GatewayHandler } from '@cleocode/runtime/gateway/dispatch';
 import { type CleoRpcRequest, createCleoRpcHandler } from '@cleocode/runtime/gateway/mcp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -56,7 +56,7 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
       { id: 'T001', title: 'Remote claim target', status: 'pending', priority: 'medium' },
     ]);
     await session(SES_HOST, 'host-daemon');
-    await session(SES_REMOTE, 'kimi-dev');
+    await session(SES_REMOTE, 'session-handle-not-the-caller');
     // The host daemon's own ambient session: remote claims must never use it.
     vi.stubEnv('CLEO_SESSION_ID', SES_HOST);
     gateway = createGatewayHandler({ handlers: new Map([['tasks', new TasksHandler()]]) });
@@ -67,13 +67,17 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
     vi.unstubAllEnvs();
   });
 
-  const rpcReq = (operation: 'claim' | 'unclaim', key: string): CleoRpcRequest => ({
+  const rpcReq = (
+    operation: 'claim' | 'unclaim' | 'update',
+    key: string,
+    params: Record<string, unknown> = { taskId: 'T001' },
+  ): CleoRpcRequest => ({
     rpc_id: 'rpc-' + key,
     idempotency_key: key,
     gateway: 'mutate',
     domain: 'tasks',
     operation,
-    params: { taskId: 'T001' },
+    params,
     caller: {
       org_id: ORG,
       project_id: PROJ,
@@ -131,5 +135,89 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
     });
     const task = await env.accessor.loadSingleTask('T001');
     expect(task?.claim?.sessionId ?? null).toBeNull();
+  });
+
+  it('an omitted agentId claims as caller.agent_label, not the session handle or CLEO_AGENT_ID (polish 4)', async () => {
+    vi.stubEnv('CLEO_AGENT_ID', 'host-env-agent');
+    const claimed = await handler().handle(rpcReq('claim', 'k-agent'), AUTH);
+    expect(claimed.status).toBe('ok');
+    const leased = await env.accessor.loadSingleTask('T001');
+    expect(leased?.claim?.agentId).toBe('kimi-dev');
+    expect(leased?.claim?.sessionId).toBe(SES_REMOTE);
+  });
+
+  describe('B2b: a resolved session with no live row never falls back to the host session', () => {
+    const rpcWith = (resolveSession: () => string | null) =>
+      createCleoRpcHandler(gateway, {
+        expectedOrgId: ORG,
+        expectedProjectId: PROJ,
+        allowedSenderKeyIds: [KEY],
+        resolveSession,
+      });
+
+    it('a non-existent session id is refused (session-unbound), the host session is untouched', async () => {
+      // CLEO_SESSION_ID names a LIVE host session (beforeEach): core would fall back to it.
+      const res = await rpcWith(() => 'ses_20261212999999_nonexistent').handle(
+        rpcReq('claim', 'k-ghost'),
+        AUTH,
+      );
+      expect(res).toMatchObject({ status: 'refused', reason: 'session-unbound' });
+      const task = await env.accessor.loadSingleTask('T001');
+      expect(task?.claim?.sessionId ?? null).toBeNull();
+    });
+
+    it('an ended session id is refused (session-unbound)', async () => {
+      await endSession(SES_REMOTE, 'done', env.tempDir);
+      const res = await rpcWith(() => SES_REMOTE).handle(rpcReq('claim', 'k-ended'), AUTH);
+      expect(res).toMatchObject({ status: 'refused', reason: 'session-unbound' });
+      const task = await env.accessor.loadSingleTask('T001');
+      expect(task?.claim?.sessionId ?? null).toBeNull();
+    });
+
+    it('control: the same request with the live remote session claims for the remote session', async () => {
+      const res = await rpcWith(() => SES_REMOTE).handle(rpcReq('claim', 'k-live'), AUTH);
+      expect(res.status).toBe('ok');
+      expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(SES_REMOTE);
+    });
+  });
+
+  describe('B2a: tasks.update status:active takes the lease as the remote session', () => {
+    const active = { taskId: 'T001', status: 'active' };
+
+    it('with a resolved live session the lease lands on the remote session, not the host', async () => {
+      const res = await handler().handle(rpcReq('update', 'k-upd', active), AUTH);
+      expect(res.status).toBe('ok');
+      if (res.status === 'ok') expect(res.response.success).toBe(true);
+      const task = await env.accessor.loadSingleTask('T001');
+      expect(task?.claim?.sessionId).toBe(SES_REMOTE);
+      expect(task?.claim?.sessionId).not.toBe(SES_HOST);
+    });
+
+    it('without a session resolver it is refused before dispatch and no host lease is taken', async () => {
+      const rpc = createCleoRpcHandler(gateway, {
+        expectedOrgId: ORG,
+        expectedProjectId: PROJ,
+        allowedSenderKeyIds: [KEY],
+      });
+      expect(await rpc.handle(rpcReq('update', 'k-upd2', active), AUTH)).toMatchObject({
+        status: 'refused',
+        reason: 'session-unbound',
+      });
+      expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId ?? null).toBeNull();
+    });
+
+    it('a non-existent session for status:active is refused and does not claim as the host session', async () => {
+      const rpc = createCleoRpcHandler(gateway, {
+        expectedOrgId: ORG,
+        expectedProjectId: PROJ,
+        allowedSenderKeyIds: [KEY],
+        resolveSession: () => 'ses_20261212999999_nonexistent',
+      });
+      expect(await rpc.handle(rpcReq('update', 'k-upd3', active), AUTH)).toMatchObject({
+        status: 'refused',
+        reason: 'session-unbound',
+      });
+      expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId ?? null).toBeNull();
+    });
   });
 });

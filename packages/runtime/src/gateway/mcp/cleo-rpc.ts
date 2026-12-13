@@ -48,7 +48,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import type { OperationDef } from '@cleocode/contracts';
+import { type OperationDef, parseEvidenceString } from '@cleocode/contracts';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-session-handle';
 import type { GatewayHandler } from '../gateway-handler.js';
@@ -132,6 +132,10 @@ export const CLEO_RPC_SESSION_BOUND_OPERATIONS: readonly string[] = Object.freez
   'tasks.start',
   'tasks.stop',
   'tasks.current',
+  // `tasks.update` with `status: 'active'` is `cleo start` (a claim lease) and every
+  // other update runs `requireActiveSession` against the bound session, so it
+  // must never resolve to the host's ambient session either (T14847 B2).
+  'tasks.update',
 ]);
 
 /**
@@ -141,8 +145,53 @@ export const CLEO_RPC_SESSION_BOUND_OPERATIONS: readonly string[] = Object.freez
  */
 export const CLEO_RPC_REMOTE_DENIED_PARAMS: Readonly<Record<string, readonly string[]>> =
   Object.freeze({
-    'check.gate.set': Object.freeze(['runTyped']),
+    // `sessionId` feeds lead-authorship and owner-override lookups: a remote
+    // caller must not name a session (the host binds the resolved one).
+    'check.gate.set': Object.freeze(['runTyped', 'sessionId']),
   });
+
+/**
+ * Evidence atom kinds that run host commands or make host-side network calls
+ * from a caller-supplied payload: `tool:` spawns the host toolchain,
+ * `callsite-coverage:` spawns `rg`, `deploy:` probes a caller-supplied URL.
+ * They are refused over cleo-rpc (`remote-command-execution-forbidden`).
+ */
+export const CLEO_RPC_FORBIDDEN_EVIDENCE_KINDS: readonly string[] = Object.freeze([
+  'tool',
+  'callsite-coverage',
+  'deploy',
+]);
+
+/** Ops whose `evidence` param is screened for {@link CLEO_RPC_FORBIDDEN_EVIDENCE_KINDS}. */
+const CLEO_RPC_EVIDENCE_OPERATIONS: ReadonlySet<string> = new Set(['check.gate.set']);
+
+/** Same boundary the evidence parser splits on, case-insensitive (defense in depth). */
+const FORBIDDEN_EVIDENCE_PREFIX = /(?:^|;)\s*(?:tool|callsite-coverage|deploy)\s*:/i;
+
+/**
+ * Screen an `evidence` param. Returns `null` when it is safe to dispatch,
+ * `'invalid'` when it is not a parseable string, or the forbidden kind found.
+ */
+function screenEvidence(raw: unknown): null | 'invalid' | string {
+  if (raw === undefined) return null;
+  if (typeof raw !== 'string') return 'invalid';
+  const hit = FORBIDDEN_EVIDENCE_PREFIX.exec(raw);
+  if (hit)
+    return hit[0]
+      .replace(/^;?\s*/, '')
+      .replace(/\s*:$/, '')
+      .toLowerCase();
+  let atoms: ReadonlyArray<{ kind: string }>;
+  try {
+    atoms = parseEvidenceString(raw);
+  } catch {
+    // The handler would refuse it too; failing closed here keeps parser
+    // quirks from smuggling an atom past the screen.
+    return 'invalid';
+  }
+  const bad = atoms.find((a) => CLEO_RPC_FORBIDDEN_EVIDENCE_KINDS.includes(a.kind));
+  return bad ? bad.kind : null;
+}
 
 /**
  * Params that name the acting agent. When present they must equal the
@@ -267,6 +316,7 @@ export type CleoRpcRefusal =
   | 'confirm-ticket-invalid'
   | 'idempotency-key-required'
   | 'session-unbound'
+  | 'remote-command-execution-forbidden'
   | 'idempotency-key-conflict'
   | 'replay-cache-full';
 
@@ -400,6 +450,14 @@ export interface CleoRpcHandlerOptions {
     caller: CleoRpcCaller,
     op: string,
   ) => string | null | undefined | Promise<string | null | undefined>;
+  /**
+   * Confirms a session id from {@link CleoRpcHandlerOptions.resolveSession} names
+   * a LIVE (existing, active) host session. Core falls back to the env /
+   * terminal session when a connection session has no row, so an id that is not
+   * live must never be dispatched: the op is refused with `session-unbound`.
+   * Defaults to a lookup in the host session store; throwing means not live.
+   */
+  isSessionLive?: (sessionId: string) => boolean | Promise<boolean>;
   /** Receives the raw error for every failed dispatch (host-local logging). */
   onError?: (record: CleoRpcErrorRecord) => void;
   /** Exposed-op source; defaults to the stdio MCP filter. Tests only. */
@@ -426,8 +484,9 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+/** A 1-128 char id with no leading or trailing whitespace (so `"   "` is never an id). */
 function isId(v: unknown): v is string {
-  return typeof v === 'string' && v.length > 0 && v.length <= MAX_ID_LEN;
+  return typeof v === 'string' && v.length > 0 && v.length <= MAX_ID_LEN && v === v.trim();
 }
 
 function isNonEmpty(v: unknown): v is string {
@@ -721,15 +780,38 @@ export function createCleoRpcHandler(
     return { ok: true, jti: key, exp: claims.exp };
   };
 
-  /** The caller's host session, or null when none is configured or resolvable. */
-  const sessionFor = async (req: CleoRpcRequest, opKey: string): Promise<string | null> => {
-    if (!opts.resolveSession) return null;
+  const sessionLive =
+    opts.isSessionLive ??
+    (async (id: string): Promise<boolean> => {
+      // Lazy: the session store pulls in the whole DB layer, which pure
+      // envelope users (and tests that mock core) must not load.
+      const { getSession } = await import('@cleocode/core/store/session-store');
+      return (await getSession(id))?.status === 'active';
+    });
+
+  /**
+   * The caller's host session. `id: null` means none is configured or
+   * resolvable; `stale: true` means a session id was resolved but is not a
+   * live session row (never dispatched: core would fall back to the host's).
+   */
+  const sessionFor = async (
+    req: CleoRpcRequest,
+    opKey: string,
+  ): Promise<{ id: string | null; stale: boolean }> => {
+    if (!opts.resolveSession) return { id: null, stale: false };
+    let id: string | null | undefined;
     try {
-      const id = await opts.resolveSession(req.caller, opKey);
-      return typeof id === 'string' && id.trim().length > 0 ? id : null;
+      id = await opts.resolveSession(req.caller, opKey);
     } catch {
-      return null;
+      return { id: null, stale: false };
     }
+    if (typeof id !== 'string' || id.trim().length === 0) return { id: null, stale: false };
+    try {
+      if (!(await sessionLive(id))) return { id: null, stale: true };
+    } catch {
+      return { id: null, stale: true };
+    }
+    return { id, stale: false };
   };
 
   const dispatch = (
@@ -737,11 +819,19 @@ export function createCleoRpcHandler(
     def: OperationDef,
     sessionId: string | null,
   ): Promise<DispatchResponse> => {
+    // An omitted agent identity defaults to the authenticated caller, never to
+    // the host's CLEO_AGENT_ID or 'unknown'. Applied here, after the grant and
+    // idempotency checks, so signed args hashes still cover what the caller sent.
+    const agentParam = CLEO_RPC_CALLER_BOUND_PARAMS[def.domain + '.' + def.operation];
+    const params =
+      agentParam !== undefined && req.params[agentParam] === undefined
+        ? { ...req.params, [agentParam]: req.caller.agent_label }
+        : req.params;
     const dreq: DispatchRequest = {
       gateway: def.gateway,
       domain: def.domain,
       operation: def.operation,
-      params: req.params,
+      params,
       source: 'mcp',
       requestId: req.rpc_id,
       ...(sessionId ? { sessionId } : {}),
@@ -860,6 +950,23 @@ export function createCleoRpcHandler(
           tool + ' param ' + bound + ' must equal caller.agent_label',
         );
       }
+      if (CLEO_RPC_EVIDENCE_OPERATIONS.has(opKey)) {
+        const verdict = screenEvidence(req.params['evidence']);
+        if (verdict === 'invalid') {
+          return refuse(
+            'invalid-params',
+            req.rpc_id,
+            tool + ' evidence must be a parseable evidence string',
+          );
+        }
+        if (verdict !== null) {
+          return refuse(
+            'remote-command-execution-forbidden',
+            req.rpc_id,
+            tool + ' refuses ' + verdict + ': evidence over cleo-rpc (it would run on the host)',
+          );
+        }
+      }
       // Every remote mutation is deduplicable: a retry after a lost reply must
       // never run it twice (architecture §5.1).
       if (def.gateway === 'mutate' && req.idempotency_key === undefined) {
@@ -904,8 +1011,9 @@ export function createCleoRpcHandler(
         );
 
       if (def.gateway === 'query') {
-        const sessionId = await sessionFor(req, opKey);
-        if (sessionBound.has(opKey) && !sessionId) return unbound();
+        const session = await sessionFor(req, opKey);
+        const sessionId = session.id;
+        if ((sessionBound.has(opKey) || session.stale) && !sessionId) return unbound();
         try {
           return ok(await dispatch(req, def, sessionId), false);
         } catch (err) {
@@ -981,8 +1089,9 @@ export function createCleoRpcHandler(
 
       // Resolved after authorization (an unauthorized caller never makes the
       // host create a session) and before any jti is consumed.
-      const sessionId = await sessionFor(req, opKey);
-      if (sessionBound.has(opKey) && !sessionId) return unbound();
+      const session = await sessionFor(req, opKey);
+      const sessionId = session.id;
+      if ((sessionBound.has(opKey) || session.stale) && !sessionId) return unbound();
 
       // Authorized: replay a cached result (re-read, since the checks above
       // awaited and a concurrent twin may have run meanwhile). Nothing new is

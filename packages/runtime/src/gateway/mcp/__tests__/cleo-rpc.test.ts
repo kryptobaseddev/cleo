@@ -1294,7 +1294,7 @@ const PHASE_1_6D: Record<string, { gateway: 'query' | 'mutate'; params: Record<s
     'check.gate.status': { gateway: 'query', params: { taskId: 'T1' } },
     'check.gate.set': {
       gateway: 'mutate',
-      params: { taskId: 'T1', gate: 'testsPassed', evidence: 'tool:test', agent: 'grok-bot' },
+      params: { taskId: 'T1', gate: 'testsPassed', evidence: 'commit:abc1234', agent: 'grok-bot' },
     },
     'check.verify.explain': { gateway: 'query', params: { taskId: 'T1' } },
     'pipeline.stage.status': { gateway: 'query', params: { epicId: 'T1' } },
@@ -1327,7 +1327,7 @@ function lifecycleReq(op: string, over: Partial<CleoRpcRequest> = {}): CleoRpcRe
 }
 
 const withSession = (over: Partial<CleoRpcHandlerOptions> = {}) =>
-  opts({ resolveSession: () => SES, ...over });
+  opts({ resolveSession: () => SES, isSessionLive: () => true, ...over });
 
 describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
   it('exposes exactly the 10 Phase 1.6 ops plus the 16 lifecycle ops (26)', () => {
@@ -1592,7 +1592,14 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
   });
 
   describe('caller session binding', () => {
-    const BOUND = ['tasks.claim', 'tasks.unclaim', 'tasks.start', 'tasks.stop', 'tasks.current'];
+    const BOUND = [
+      'tasks.claim',
+      'tasks.unclaim',
+      'tasks.start',
+      'tasks.stop',
+      'tasks.current',
+      'tasks.update',
+    ];
 
     it.each(BOUND)('%s without resolveSession is refused (session-unbound)', async (op) => {
       const { handler, calls } = fakeGateway();
@@ -1612,10 +1619,10 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
       ],
     ])('tasks.claim is refused when resolveSession %s', async (_n, resolveSession) => {
       const { handler, calls } = fakeGateway();
-      const res = await createCleoRpcHandler(handler, opts({ resolveSession })).handle(
-        lifecycleReq('tasks.claim'),
-        AUTH,
-      );
+      const res = await createCleoRpcHandler(
+        handler,
+        opts({ resolveSession, isSessionLive: () => true }),
+      ).handle(lifecycleReq('tasks.claim'), AUTH);
       expect(res).toMatchObject({ status: 'refused', reason: 'session-unbound' });
       expect(calls).toHaveLength(0);
     });
@@ -1626,6 +1633,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
       const rpc = createCleoRpcHandler(
         handler,
         opts({
+          isSessionLive: () => true,
           resolveSession: async (c, op) => {
             seen.push(c.agent_label + ':' + op);
             return 'ses-' + c.agent_label;
@@ -1643,6 +1651,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
       const res = await createCleoRpcHandler(
         handler,
         opts({
+          isSessionLive: () => true,
           resolveSession: () => {
             resolved++;
             return SES;
@@ -1657,7 +1666,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
     it('non-session ops run without a resolver and carry no sessionId', async () => {
       const { handler, calls } = fakeGateway();
       expect(
-        (await createCleoRpcHandler(handler, opts()).handle(lifecycleReq('tasks.update'), AUTH))
+        (await createCleoRpcHandler(handler, opts()).handle(lifecycleReq('tasks.assignee'), AUTH))
           .status,
       ).toBe('ok');
       expect(calls[0]?.sessionId).toBeUndefined();
@@ -1723,5 +1732,292 @@ describe('cleo-rpc dynamic allowedSenderKeyIds (PR #3104 nit 3)', () => {
     expect(() =>
       createCleoRpcHandler(handler, opts({ allowedSenderKeyIds: 'kid' as unknown as string[] })),
     ).toThrow(TypeError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PR #3105 review fixes (T14847): B1, B2a, B2b and polish 3, 4, 5
+// ---------------------------------------------------------------------------
+
+describe('B1: check.gate.set refuses host-executing evidence over cleo-rpc', () => {
+  const gate = (evidence: unknown, extra: Record<string, unknown> = {}) =>
+    lifecycleReq('check.gate.set', {
+      params: { taskId: 'T1', gate: 'testsPassed', evidence, ...extra },
+    });
+
+  it.each([
+    ['single tool atom', 'tool:pnpm-test'],
+    ['mixed with commit', 'commit:abc1234;tool:vitest'],
+    ['tool first', 'tool:vitest;commit:abc1234'],
+    ['uppercase kind', 'TOOL:vitest'],
+    ['mixed case kind', 'commit:abc1234;Tool:vitest'],
+    ['space before colon', 'tool :vitest'],
+    ['leading whitespace', '   tool:vitest'],
+    ['space after separator', 'commit:abc1234;  tool:vitest'],
+    ['tab/newline before atom', 'commit:abc1234;\n\ttool:vitest'],
+    ['trailing separator', 'tool:vitest;'],
+    ['doubled separators', 'commit:abc1234;;tool:vitest'],
+    ['three atoms', 'commit:abc1234;files:a.ts,b.ts;tool:biome'],
+    ['hidden after a note', 'note:ran it;tool:vitest'],
+  ])('refuses %s', async (_n, evidence) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, withSession()).handle(gate(evidence), AUTH);
+    expect(res).toMatchObject({ status: 'refused', reason: 'remote-command-execution-forbidden' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['callsite-coverage', 'callsite-coverage:someSymbol@src/a.ts'],
+    ['deploy', 'deploy:railway/9f3c2a@1a2b3c4d|https://internal.example/health'],
+    [
+      'deploy after commit',
+      'commit:abc1234;DEPLOY:railway/9f3c2a@1a2b3c4d|http://169.254.169.254/',
+    ],
+  ])('refuses %s atoms (host-side exec or egress)', async (_n, evidence) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, withSession()).handle(gate(evidence), AUTH);
+    expect(res).toMatchObject({ status: 'refused', reason: 'remote-command-execution-forbidden' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['an array', ['tool:vitest']],
+    ['an object', { tool: 'vitest' }],
+    ['a number', 7],
+    ['an empty string', ''],
+    ['an unknown kind', 'bogus:abc'],
+    ['malformed', 'tool'],
+  ])('refuses evidence given as %s as invalid-params (fails closed)', async (_n, evidence) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, withSession()).handle(gate(evidence), AUTH);
+    expect(res).toMatchObject({ status: 'refused', reason: 'invalid-params' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    'commit:abc1234',
+    'commit:abc1234;files:a.ts,b.ts',
+    'note:the tool: was fine',
+    'pr:3105;state:MERGED',
+    'decision:D-arch-001',
+  ])('still allows non-executing evidence %s', async (evidence) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, withSession()).handle(gate(evidence), AUTH);
+    expect(res.status).toBe('ok');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('screens before any grant is spent or session resolved', async () => {
+    const { handler, calls } = fakeGateway();
+    let resolved = 0;
+    const res = await createCleoRpcHandler(
+      handler,
+      withSession({
+        resolveSession: () => {
+          resolved++;
+          return SES;
+        },
+      }),
+    ).handle(gate('tool:vitest', {}), AUTH);
+    expect(res).toMatchObject({ status: 'refused' });
+    expect(resolved).toBe(0);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('B2a: tasks.update binds the caller session, including status:active', () => {
+  it.each([
+    ['status active', { taskId: 'T1', status: 'active' }],
+    ['a plain field update', { taskId: 'T1', title: 'x' }],
+  ])('%s without a resolvable session is refused (session-unbound)', async (_n, params) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      lifecycleReq('tasks.update', { params }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'session-unbound' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('status:active dispatches with the resolved caller session', async () => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, withSession()).handle(
+      lifecycleReq('tasks.update', { params: { taskId: 'T1', status: 'active' } }),
+      AUTH,
+    );
+    expect(res.status).toBe('ok');
+    expect(calls[0]?.sessionId).toBe(SES);
+  });
+});
+
+describe('B2b: a resolved session id must be a live session', () => {
+  it.each([
+    ['not live (false)', () => false],
+    [
+      'liveness check throws',
+      () => {
+        throw new Error('db down');
+      },
+    ],
+    ['liveness check rejects', () => Promise.reject(new Error('db down'))],
+  ])('session-bound op is refused when the session is %s', async (_n, isSessionLive) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(
+      handler,
+      opts({ resolveSession: () => 'ses-gone', isSessionLive }),
+    ).handle(lifecycleReq('tasks.claim'), AUTH);
+    expect(res).toMatchObject({ status: 'refused', reason: 'session-unbound' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('a stale session id is refused even for ops that are not session-bound (no ambient fallback)', async () => {
+    const { handler, calls } = fakeGateway();
+    const rpc = createCleoRpcHandler(
+      handler,
+      opts({ resolveSession: () => 'ses-gone', isSessionLive: () => false }),
+    );
+    for (const op of ['check.gate.set', 'tasks.assignee', 'check.gate.status', 'tasks.plan']) {
+      expect(await rpc.handle(lifecycleReq(op), AUTH)).toMatchObject({
+        status: 'refused',
+        reason: 'session-unbound',
+      });
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('the liveness check receives the resolved id and spends no grant when it fails', async () => {
+    const { handler, calls } = fakeGateway();
+    const seen: string[] = [];
+    const rpc = createCleoRpcHandler(
+      handler,
+      opts({
+        resolveSession: () => 'ses-x',
+        isSessionLive: (id) => {
+          seen.push(id);
+          return false;
+        },
+        verifyMutationGrant: () => grantClaims({ jti: 'j-1', single_use: true }),
+      }),
+    );
+    const r = lifecycleReq('tasks.claim', { caller: grantCaller() });
+    expect(await rpc.handle(r, AUTH)).toMatchObject({ reason: 'session-unbound' });
+    expect(seen).toEqual(['ses-x']);
+    expect(rpc.consumedJtiEntries()).toBe(0);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('polish 3: idempotency_key and rpc_id reject whitespace', () => {
+  it.each([
+    ['"   "', '   '],
+    ['tab', '\t'],
+    ['leading space', ' key'],
+    ['trailing space', 'key '],
+    ['newline', 'key\n'],
+  ])('idempotency_key %s is an invalid-envelope', async (_n, key) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, withSession()).handle(
+      lifecycleReq('tasks.assignee', { idempotency_key: key }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'invalid-envelope' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('rpc_id of only spaces is an invalid-envelope too', async () => {
+    const { handler } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, withSession()).handle(
+      lifecycleReq('tasks.plan', { rpc_id: '  ' }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'invalid-envelope' });
+  });
+
+  it('parseCleoRpcRequest reports the key', () => {
+    const r = parseCleoRpcRequest({ ...lifecycleReq('tasks.assignee'), idempotency_key: '   ' });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.message).toContain('idempotency_key');
+  });
+});
+
+describe('polish 4: omitted agent identity defaults to caller.agent_label', () => {
+  it.each([
+    ['tasks.claim', 'agentId', { taskId: 'T1' }],
+    ['check.gate.set', 'agent', { taskId: 'T1', gate: 'testsPassed', evidence: 'commit:abc1234' }],
+    ['pipeline.stage.gate.pass', 'agent', { taskId: 'T1', gateName: 'review' }],
+  ])('%s injects %s = caller.agent_label when omitted', async (op, key, params) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, withSession()).handle(
+      lifecycleReq(op, { params }),
+      AUTH,
+    );
+    expect(res.status).toBe('ok');
+    expect(calls[0]?.params).toEqual({ ...params, [key]: 'grok-bot' });
+  });
+
+  it('an explicit matching value is passed through unchanged', async () => {
+    const { handler, calls } = fakeGateway();
+    await createCleoRpcHandler(handler, withSession()).handle(
+      lifecycleReq('tasks.claim', { params: { taskId: 'T1', agentId: 'grok-bot' } }),
+      AUTH,
+    );
+    expect(calls[0]?.params).toEqual({ taskId: 'T1', agentId: 'grok-bot' });
+  });
+
+  it('pipeline.stage.gate.fail declares no agent param, so none is injected', async () => {
+    const { handler, calls } = fakeGateway();
+    await createCleoRpcHandler(handler, withSession()).handle(
+      lifecycleReq('pipeline.stage.gate.fail'),
+      AUTH,
+    );
+    expect(Object.keys(calls[0]?.params ?? {})).not.toContain('agent');
+  });
+
+  it('injection does not change the grant args hash or the idempotency fingerprint', async () => {
+    const { handler, calls } = fakeGateway();
+    const params = { taskId: 'T1' };
+    const rpc = createCleoRpcHandler(
+      handler,
+      withSession({
+        verifyMutationGrant: () =>
+          grantClaims({ op: 'tasks.claim', args_sha256: cleoRpcArgsSha256(params) }),
+      }),
+    );
+    const r = lifecycleReq('tasks.claim', {
+      params,
+      caller: grantCaller(),
+      idempotency_key: 'k-inject',
+    });
+    expect((await rpc.handle(r, AUTH)).status).toBe('ok');
+    expect(await rpc.handle({ ...r, rpc_id: 'r2' }, AUTH)).toMatchObject({ replayed: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.params).toEqual({ taskId: 'T1', agentId: 'grok-bot' });
+  });
+});
+
+describe('polish 5: check.gate.set refuses a caller-supplied sessionId', () => {
+  it.each([
+    ['a foreign id', 'ses_other'],
+    ['the resolved id itself', SES],
+    ['blank', ' '],
+  ])('sessionId = %s is refused', async (_n, sessionId) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, withSession()).handle(
+      lifecycleReq('check.gate.set', { params: { taskId: 'T1', gate: 'testsPassed', sessionId } }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'invalid-params' });
+    expect(res).toMatchObject({ message: expect.stringContaining('sessionId') });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('the dispatch carries only the host-resolved session (as DispatchRequest.sessionId), never a param', async () => {
+    const { handler, calls } = fakeGateway();
+    await createCleoRpcHandler(handler, withSession()).handle(
+      lifecycleReq('check.gate.set', { params: { taskId: 'T1', gate: 'testsPassed' } }),
+      AUTH,
+    );
+    expect(calls[0]?.sessionId).toBe(SES);
+    expect(calls[0]?.params).not.toHaveProperty('sessionId');
   });
 });

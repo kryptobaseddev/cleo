@@ -28,3 +28,11 @@ Unified MCP Hub Phase 1.6d.
 - Nexus JWKS: the 64 KiB key-set cap is enforced while streaming `res.body`
   (bytes, with a `text()` fallback), and `cleo_rpc_grant_v1` requires a signed
   `grant_id` that matches the envelope.
+- Review hardening (PR 3105): `check.gate.set` refuses `tool:`, `callsite-coverage:` and
+  `deploy:` evidence over cleo-rpc (`remote-command-execution-forbidden`) and any
+  unparseable or non-string evidence, and refuses a caller-supplied `sessionId`;
+  `tasks.update` is session-bound (status `active` takes a claim lease); a resolved
+  session id must be a live, active session row (`isSessionLive`, default a store
+  lookup) or the op is refused with `session-unbound` instead of falling back to the host's
+  env or terminal session; an omitted `agentId` / `agent` defaults to
+  `caller.agent_label`; whitespace-only or padded `idempotency_key` / `rpc_id` are refused.
