@@ -506,6 +506,86 @@ describe('recording a verdict (T14122)', () => {
       await expect(verdictAs('T001', 'ses_legacy_filer', 'x')).rejects.toThrow(/is an author of/);
       expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
     });
+    it('T14850: a legacy task with no claim, trailer, assignee or filer is refused, and the fix names the exact commands', async () => {
+      // T001 is seeded with no provenance, no claim and no creation audit row.
+      const refused = await verdictAs('T001', 'ses_reviewer', 'agent-reviewer').catch(
+        (err: unknown) => err,
+      );
+      expect(String(refused)).toMatch(/has no recorded author/);
+      expect(refused).toMatchObject({
+        fix: expect.stringContaining('CLEO_SESSION_ID=<author session id> cleo claim T001'),
+      });
+      expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
+    });
+
+    it('T14850: cleo add records the bound session’s agent handle when CLEO_AGENT_ID is unset', async () => {
+      await bindTestSession(env, 'ses_handle');
+      await env.accessor.upsertSingleSession({
+        id: 'ses_handle',
+        name: 'bound-test-session',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date().toISOString(),
+        lastActivity: new Date().toISOString(),
+        agentHandle: 'handle-from-session',
+      });
+      vi.stubEnv('CLEO_AGENT_ID', '');
+      const { task } = await addTask(
+        {
+          title: 'Filed with no CLEO_AGENT_ID',
+          description: 'The filer agent comes from the session handle',
+          acceptance: ['the fix ships'],
+          skipContainmentInvariant: true,
+        },
+        env.tempDir,
+        env.accessor,
+      );
+      expect(task.provenance).toEqual({
+        createdBy: 'handle-from-session',
+        modifiedBy: null,
+        sessionId: 'ses_handle',
+      });
+    });
+
+    it('T14850: the recorded verdict names the reviewer agent from its bound session handle when CLEO_AGENT_ID is unset', async () => {
+      const id = await file('ses_lead', 'lead');
+      await env.accessor.claimTask(id, {
+        sessionId: 'ses_worker',
+        agentId: 'agent-worker',
+        mode: 'acquire',
+      });
+      await bindTestSession(env, 'ses_rev_handle');
+      await env.accessor.upsertSingleSession({
+        id: 'ses_rev_handle',
+        name: 'reviewer',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date().toISOString(),
+        lastActivity: new Date().toISOString(),
+        agentHandle: 'agentmbx-dev',
+      });
+      vi.stubEnv('CLEO_AGENT_ID', '');
+      const deps = stubGh([HEAD], DIFF, []);
+      const packet = await buildReviewPacket(env.tempDir, 7, id, deps);
+      const v = await recordReviewVerdict(
+        env.tempDir,
+        {
+          prNumber: 7,
+          taskId: id,
+          ac: 'AC1',
+          verdict: 'met',
+          reason: 'ok',
+          packetSha256: packet.packetSha256,
+        },
+        { deps },
+      );
+      expect(v.reviewer).toEqual({ sessionId: 'ses_rev_handle', agentId: 'agentmbx-dev' });
+      expect((await reviewVerdictsFor(env.tempDir, id, 7))[0]?.reviewer.agentId).toBe(
+        'agentmbx-dev',
+      );
+    });
     it('a PR whose commits cannot be read is refused', async () => {
       const id = await file('ses_lead', 'lead');
       await env.accessor.claimTask(id, { sessionId: 'ses_worker', agentId: null, mode: 'acquire' });
