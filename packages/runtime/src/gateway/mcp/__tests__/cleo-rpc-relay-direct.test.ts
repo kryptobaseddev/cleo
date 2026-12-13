@@ -5,7 +5,7 @@
  * ~/.agentmbx or a mbx.db.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   type AgentMbxRelayModule,
   createNexusHostGrantSource,
@@ -26,9 +26,20 @@ interface FakeItem {
   sigKey?: string;
   from?: string;
   body?: string;
+  /** Relay-authenticated sender key (default NEXUS_PUB). */
+  pub?: string;
 }
 
-function fakeRelay(items: FakeItem[], opts: { epoch?: string; sendStatus?: string } = {}) {
+function fakeRelay(
+  items: FakeItem[],
+  opts: {
+    epoch?: string;
+    sendStatus?: string;
+    /** Delay (ms) before ackThrough resolves, by through value. */
+    ackDelay?: (through: number) => number;
+    ackFails?: boolean;
+  } = {},
+) {
   const calls = {
     creates: [] as { grant?: string }[],
     pulls: [] as { after?: number; epoch?: string }[],
@@ -51,7 +62,7 @@ function fakeRelay(items: FakeItem[], opts: { epoch?: string; sendStatus?: strin
             seq: i.seq,
             kind: 'envelope',
             item_id: i.id,
-            sender_pubkey: NEXUS_PUB,
+            sender_pubkey: i.pub ?? NEXUS_PUB,
             wire_b64: 'e30=',
           }),
         );
@@ -73,7 +84,7 @@ function fakeRelay(items: FakeItem[], opts: { epoch?: string; sendStatus?: strin
         seq: f.seq,
         item_id: f.id,
         kind: 'envelope',
-        sender_pubkey: NEXUS_PUB,
+        sender_pubkey: f.pub ?? NEXUS_PUB,
         sender_fp: NEXUS_FP,
         sender_host: from.slice(from.lastIndexOf('@') + 1),
         sender_agent: from.slice(0, from.lastIndexOf('@')),
@@ -95,6 +106,9 @@ function fakeRelay(items: FakeItem[], opts: { epoch?: string; sendStatus?: strin
       };
     },
     async ackThrough(o) {
+      const delay = opts.ackDelay?.(o.through) ?? 0;
+      if (delay) await new Promise((r) => setTimeout(r, delay));
+      if (opts.ackFails) throw Object.assign(new Error('ack refused'), { code: 'E_RELAY_ACK' });
       calls.acks.push(o);
       return { acked_through: o.through };
     },
@@ -126,8 +140,13 @@ function fakeRelay(items: FakeItem[], opts: { epoch?: string; sendStatus?: strin
   return { relay, calls, setEpoch: (e: string) => (epoch = e) };
 }
 
-function mailbox(relay: AgentMbxRelayModule, grant = { grant: 'g1' }) {
+function mailbox(
+  relay: AgentMbxRelayModule,
+  grant = { grant: 'g1' },
+  extra: { onAckError?: (err: unknown) => void } = {},
+) {
   return createRelayDirectRpcMailbox({
+    ...extra,
     relay,
     relayUrl: 'https://relay.example.dev',
     project: 'cleo',
@@ -257,6 +276,68 @@ describe('createRelayDirectRpcMailbox', () => {
     expect((await mb.list({ limit: 10 })).map((h) => h.id)).toEqual(['A']);
   });
 
+  it('never seals a reply to a key learned from a host name the sender claimed (no hostKeys fallback)', async () => {
+    const ATTACKER_PUB = '`VRU`UNLRVItUFVCLUtFWS0zMi1CWVRFUy0wMDAw';
+    const r = fakeRelay([
+      // The attacker claims to be nexus-acme; the relay authenticated the attacker's own key.
+      { seq: 1, id: 'EVIL', from: 'cleo-rpc@nexus-acme', pub: ATTACKER_PUB },
+    ]);
+    const mb = mailbox(r.relay);
+    await mb.list({ limit: 10 });
+    // Epoch reset clears held: the request is no longer there to name its sender.
+    r.setEpoch('e2');
+    await mb.list({ limit: 10 });
+    expect(mb.stats()).toMatchObject({ epoch: 'e2', held: 0 });
+    await expect(
+      mb.reply({
+        to: 'cleo-rpc@nexus-acme',
+        inReplyTo: 'EVIL',
+        subject: 's',
+        body: 'b',
+        idempotencyKey: 'k-evil',
+      }),
+    ).rejects.toMatchObject({ code: 'E_REPLY_TARGET_UNKNOWN' });
+    // A reply naming a request id that was never held is refused too.
+    await expect(
+      mb.reply({
+        to: 'cleo-rpc@nexus-acme',
+        inReplyTo: 'NEVER',
+        subject: 's',
+        body: 'b',
+        idempotencyKey: 'k-never',
+      }),
+    ).rejects.toMatchObject({ code: 'E_REPLY_TARGET_UNKNOWN' });
+    expect(r.calls.sends).toEqual([]);
+  });
+
+  it('does not let a slow earlier ack lower ackedThrough', async () => {
+    const { relay, calls } = fakeRelay(
+      [
+        { seq: 1, id: 'A' },
+        { seq: 2, id: 'B' },
+      ],
+      { ackDelay: (through) => (through === 1 ? 40 : 0) },
+    );
+    const mb = mailbox(relay);
+    await mb.list({ limit: 10 });
+    const first = mb.ack('A'); // flush through 1, slow
+    await new Promise((r) => setTimeout(r, 5));
+    const second = mb.ack('B'); // flush through 2, fast
+    await Promise.all([first, second]);
+    expect(calls.acks.map((a) => a.through).sort()).toEqual([1, 2]);
+    expect(mb.stats().ackedThrough).toBe(2);
+  });
+
+  it('reports a failed ack of quarantined mail from list() instead of swallowing it', async () => {
+    const { relay } = fakeRelay([{ seq: 1, id: 'A', ok: false }], { ackFails: true });
+    const errors: unknown[] = [];
+    const mb = mailbox(relay, { grant: 'g1' }, { onAckError: (e) => errors.push(e) });
+    expect(await mb.list({ limit: 10 })).toEqual([]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ code: 'E_RELAY_ACK' });
+    expect(mb.stats().ackedThrough).toBe(0);
+  });
+
   it('recreates the relay client when the grant rotates', async () => {
     const r = fakeRelay([]);
     let g = { grant: 'g1' };
@@ -367,6 +448,64 @@ describe('createNexusHostGrantSource', () => {
     const err = await fresh.src.get().catch((e: unknown) => e);
     expect(err).toBeInstanceOf(NexusHostGrantError);
     expect(err).toMatchObject({ status: 403, reason: 'enrolment-revoked' });
+  });
+
+  it('never logs or echoes the grant, even when Nexus error bodies carry it', async () => {
+    const SECRET = 'grant-secret-value-do-not-log';
+    const logs: string[] = [];
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) =>
+      vi.spyOn(console, m).mockImplementation((...a: unknown[]) => {
+        logs.push(a.map(String).join(' '));
+      }),
+    );
+    try {
+      const okThenFail = source([
+        ok(SECRET),
+        {
+          status: 403,
+          body: { error: { code: 'forbidden', grant: SECRET, details: { reason: 'revoked' } } },
+        },
+      ]);
+      const g = await okThenFail.src.get();
+      expect(g.grant).toBe(SECRET);
+      okThenFail.advance(70_000);
+      // Still in date: the failed refresh keeps serving it.
+      expect((await okThenFail.src.get()).grant).toBe(SECRET);
+      const failing = source([
+        {
+          status: 401,
+          body: { error: { code: 'unauthorized', message: 'bad ' + SECRET, grant: SECRET } },
+        },
+      ]);
+      let caught: unknown;
+      try {
+        await failing.src.get(true);
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(NexusHostGrantError);
+      const shown =
+        String(caught) + ' ' + JSON.stringify(caught, Object.getOwnPropertyNames(caught as object));
+      expect(shown).not.toContain(SECRET);
+      // The mailbox hands the grant to the relay client and nowhere else.
+      const r = fakeRelay([{ seq: 1, id: 'A' }]);
+      const mb = mailbox(r.relay, { grant: SECRET });
+      await mb.list({ limit: 10 });
+      await mb.reply({
+        to: 'cleo-rpc@nexus-acme',
+        inReplyTo: 'A',
+        subject: 's',
+        body: 'b',
+        idempotencyKey: 'kg',
+      });
+      await mb.ack('A');
+      expect(JSON.stringify(mb.stats())).not.toContain(SECRET);
+      expect(JSON.stringify(r.calls.sends)).not.toContain(SECRET);
+      expect(JSON.stringify(r.calls.acks)).not.toContain(SECRET);
+    } finally {
+      for (const sp of spies) sp.mockRestore();
+    }
+    expect(logs.join('`')).not.toContain(SECRET);
   });
 
   it('refuses a malformed enrolment id', () => {

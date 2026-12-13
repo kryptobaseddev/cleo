@@ -26,6 +26,13 @@
  *     ack-through), so out-of-order completions never ack unfinished mail.
  *
  * Delivery stays at least once: a crash before ackThrough redelivers.
+ * Reply idempotency is per process, like the handler's mutation cache (see
+ * startCleoRpcHostListener): replies carry the stable key `cleo-rpc-reply:<id>`,
+ * so a reply re-sent after a restart is the same envelope id, and relay-cf
+ * answers a re-push of an id it already holds as duplicate (or conflict for a
+ * fresh seal), never as a second delivery. A mutation redelivered after a
+ * restart can run again within its grant's lifetime; that is the documented
+ * at-least-once contract, not something the reply map could prevent.
  *
  * @module gateway/mcp/cleo-rpc-relay-direct
  */
@@ -301,6 +308,8 @@ export interface RelayDirectRpcMailboxOptions {
   relayPubkey?: string;
   /** Pull page size (default 50). */
   pullLimit?: number;
+  /** Called when acking quarantined mail from list() fails; the error never carries the grant. */
+  onAckError?: (err: unknown) => void;
 }
 
 interface Held {
@@ -340,8 +349,6 @@ export function createRelayDirectRpcMailbox(
   const pending = new Map<number, boolean>();
   /** Reply idempotency: key -> sent item id. */
   const replies = new Map<string, string>();
-  /** Latest relay-authenticated key per Nexus host. */
-  const hostKeys = new Map<string, string>();
   let lastGrant: string | null = null;
   let client: RelayDirectClient | null = null;
 
@@ -381,7 +388,8 @@ export function createRelayDirectRpcMailbox(
     const c = await getClient();
     await c.ackThrough({ epoch, through });
     for (const s of seqs) if (s <= through) pending.delete(s);
-    ackedThrough = through;
+    // Monotonic: concurrent flushes can finish out of order.
+    ackedThrough = Math.max(ackedThrough, through);
   }
 
   function resetForEpoch(next: string): void {
@@ -415,8 +423,6 @@ export function createRelayDirectRpcMailbox(
         const env = r.envelope;
         const sigKey = env.sig && typeof env.sig.key === 'string' ? env.sig.key : null;
         pending.set(item.seq, false);
-        if (r.sender_host.startsWith('nexus-'))
-          hostKeys.set(r.sender_host.toLowerCase(), r.sender_pubkey);
         held.set(env.id, {
           seq: item.seq,
           senderPubkey: r.sender_pubkey,
@@ -436,7 +442,12 @@ export function createRelayDirectRpcMailbox(
         });
       }
       // Mail that is all quarantined still gets acked.
-      await flushAcks().catch(() => {});
+      try {
+        await flushAcks();
+      } catch (err) {
+        // Visible, and never carries the grant: only the error code/name.
+        o.onAckError?.(err);
+      }
       return [...held.values()]
         .sort((a, b) => a.seq - b.seq)
         .slice(0, Math.max(0, want))
@@ -454,9 +465,12 @@ export function createRelayDirectRpcMailbox(
       if (done) return { id: done };
       const at = input.to.lastIndexOf('@');
       const toHost = (at < 0 ? '' : input.to.slice(at + 1)).toLowerCase();
+      // Only the request itself names the reply target: its relay-authenticated sender key, and only while it is
+      // held. There is no host -> key fallback, because a host name inside an envelope is sender-claimed: after an
+      // epoch reset (held cleared) or for an unknown inReplyTo the reply is refused, never sealed to a guessed key.
       const req = held.get(input.inReplyTo);
       const hostPubkey =
-        req && req.senderHost.toLowerCase() === toHost ? req.senderPubkey : hostKeys.get(toHost);
+        req && req.senderHost.toLowerCase() === toHost ? req.senderPubkey : undefined;
       if (!hostPubkey) {
         throw Object.assign(new Error('no relay-authenticated key is known for host ' + toHost), {
           code: 'E_REPLY_TARGET_UNKNOWN',

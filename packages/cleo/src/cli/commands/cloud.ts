@@ -417,7 +417,7 @@ const listenSubCommand = defineCommand({
     'relay-pubkey': {
       type: 'string',
       description:
-        "Relay-direct: pin relay-cf's per-project accept key (base64); reply accepts must verify against it.",
+        "Relay-direct: pin relay-cf's per-project accept key (base64); reply accepts must verify against it. Strongly recommended: without it a reply accept is trusted on TLS alone, and the listener logs a warning.",
     },
     'host-key-file': {
       type: 'string',
