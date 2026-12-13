@@ -101,6 +101,17 @@ export {
   startCleoRpcHostListener,
 } from './cleo-rpc-listener.js';
 export {
+  type AgentMbxRelayModule,
+  createNexusHostGrantSource,
+  createRelayDirectRpcMailbox,
+  type NexusHostGrant,
+  NexusHostGrantError,
+  type NexusHostGrantSourceOptions,
+  type RelayDirectClient,
+  type RelayDirectKeyPair,
+  type RelayDirectRpcMailboxOptions,
+} from './cleo-rpc-relay-direct.js';
+export {
   agentMbxKeyFingerprint,
   CLEO_RPC_CONFIRM_TYP,
   CLEO_RPC_GRANT_TYP,

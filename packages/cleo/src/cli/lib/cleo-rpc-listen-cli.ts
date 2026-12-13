@@ -30,21 +30,26 @@
  * @task T14849
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { CleoRpcCaller, CleoRpcListenerLogRecord } from '@cleocode/runtime/gateway/mcp';
 import {
+  type AgentMbxRelayModule,
   type AgentMbxRpcCoreMailbox,
   CLEO_RPC_ORG_SLUG,
+  type CleoRpcListenerMailbox,
   cleoRpcNexusSenderFor,
   createAgentMbxCoreRpcMailbox,
   createCleoRpcHandler,
   createCleoRpcSessionResolver,
   createNexusCleoRpcVerifiers,
+  createNexusHostGrantSource,
+  createRelayDirectRpcMailbox,
   describeListenerError,
   exposedOperations,
+  type RelayDirectKeyPair,
   startCleoRpcHostListener,
 } from '@cleocode/runtime/gateway/mcp';
 
@@ -81,10 +86,42 @@ export interface CloudListenConfig {
   signerKeys?: string[];
   mbxCli?: string;
   mbxSession?: string;
+  /** Relay-direct mode (Nexus host grant, no local daemon); set when --enrolment is given. */
+  relayDirect?: CloudListenRelayDirectConfig;
   pollMs?: number;
   concurrency?: number;
   once: boolean;
 }
+
+/** Relay-direct settings (Phase 1.7b). */
+export interface CloudListenRelayDirectConfig {
+  /** Host enrolment id (POST /v1/host/enrolments). */
+  enrolmentId: string;
+  /** The enrolment's host_name. */
+  host: string;
+  /** relay-cf origin. */
+  relayUrl: string;
+  /** Relay project slug (default: --project). */
+  relayProject: string;
+  /** JSON {publicKey, privateKey} Ed25519 host key file (0600). */
+  hostKeyFile: string;
+  /** JSON {publicKey, privateKey} X25519 key file (0600). */
+  encKeyFile: string;
+  /** Optional relay accept key pin (base64). */
+  relayPubkey?: string;
+}
+
+/** Env fallbacks for the relay-direct flags. */
+export const CLEO_RPC_RELAY_DIRECT_ENV = {
+  enrolment: 'CLEO_RPC_ENROLMENT_ID',
+  host: 'CLEO_RPC_HOST',
+  relayUrl: 'CLEO_RPC_RELAY_URL',
+  hostKeyFile: 'CLEO_RPC_HOST_KEY_FILE',
+  encKeyFile: 'CLEO_RPC_ENC_KEY_FILE',
+} as const;
+
+/** Production relay-cf. */
+export const DEFAULT_RELAY_URL = 'https://relay.cleocode.dev';
 
 /** A listen-flag error (exit 6 via `cliError`). */
 export class CloudListenError extends Error {
@@ -185,6 +222,7 @@ export function parseCloudListenArgs(
   const allowInsecureLocalhost =
     args['allow-insecure-localhost'] === true ||
     env[CLEO_CLOUD_ALLOW_INSECURE_LOCALHOST_ENV]?.trim() === '1';
+  const relayDirect = parseRelayDirect(args, env, projectId, mbxCli ?? mbxSession);
   return {
     orgId,
     projectId,
@@ -196,10 +234,207 @@ export function parseCloudListenArgs(
     ...(signerKeys ? { signerKeys } : {}),
     ...(mbxCli ? { mbxCli } : {}),
     ...(mbxSession ? { mbxSession } : {}),
+    ...(relayDirect ? { relayDirect } : {}),
     ...(pollMs !== undefined ? { pollMs } : {}),
     ...(concurrency !== undefined ? { concurrency } : {}),
     once: args['once'] === true,
   };
+}
+
+const RELAY_SLUG = /^[a-z][a-z0-9-]{1,31}$/;
+const RELAY_HOST = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+
+/**
+ * The relay-direct settings, or undefined when --enrolment is not given
+ * (the listener then uses the local AgentMBX daemon, as before).
+ *
+ * @param args - Parsed args.
+ * @param env - Environment.
+ * @param projectId - The --project value (the relay slug when it is one).
+ * @param leaseFlag - Any --mbx-cli / --mbx-session value (daemon-only flags).
+ * @returns The settings.
+ * @throws {CloudListenError} On a missing or invalid flag.
+ */
+export function parseRelayDirect(
+  args: Args,
+  env: Readonly<Record<string, string | undefined>>,
+  projectId: string,
+  leaseFlag?: string,
+): CloudListenRelayDirectConfig | undefined {
+  const E = CLEO_RPC_RELAY_DIRECT_ENV;
+  const pick = (flag: string, envName: string): string | undefined =>
+    str(args, flag) ?? (env[envName]?.trim() || undefined);
+  const enrolmentId = pick('enrolment', E.enrolment);
+  if (!enrolmentId) return undefined;
+  const bad = (what: string, fix: string): never => {
+    throw new CloudListenError('E_VALIDATION', what, fix);
+  };
+  if (leaseFlag) {
+    bad(
+      '--mbx-cli / --mbx-session are for the local daemon, not --enrolment',
+      'drop them, or drop --enrolment',
+    );
+  }
+  if (!/^[0-9a-f-]{8,64}$/i.test(enrolmentId)) {
+    bad(
+      'invalid --enrolment: ' + enrolmentId,
+      'pass the enrolment_id POST /v1/host/enrolments returned',
+    );
+  }
+  const host =
+    pick('host', E.host) ??
+    bad(
+      'relay-direct mode needs --host (the enrolment host_name)',
+      'pass --host <host_name> or set ' + E.host,
+    );
+  if (!RELAY_HOST.test(host))
+    bad('invalid --host: ' + host, 'use the enrolment host_name (letters, digits, . _ -)');
+  const relayUrl = pick('relay-url', E.relayUrl) ?? DEFAULT_RELAY_URL;
+  let u: URL | null = null;
+  try {
+    u = new URL(relayUrl);
+  } catch {
+    u = null;
+  }
+  if (
+    !u ||
+    u.protocol !== 'https:' ||
+    u.username ||
+    u.password ||
+    (u.pathname !== '/' && u.pathname !== '') ||
+    u.search
+  ) {
+    bad(
+      '--relay-url must be an https origin: ' + relayUrl,
+      'pass e.g. --relay-url https://relay-staging.cleocode.dev',
+    );
+  }
+  const relayProject = str(args, 'relay-project') ?? projectId;
+  if (!RELAY_SLUG.test(relayProject)) {
+    bad(
+      'relay project must be a relay slug: ' + relayProject,
+      'pass --relay-project <slug> (e.g. cleo)',
+    );
+  }
+  const hostKeyFile =
+    pick('host-key-file', E.hostKeyFile) ??
+    bad(
+      'relay-direct mode needs --host-key-file',
+      'pass the enrolled Ed25519 key file (JSON {publicKey, privateKey}, mode 0600)',
+    );
+  const encKeyFile =
+    pick('enc-key-file', E.encKeyFile) ??
+    bad(
+      'relay-direct mode needs --enc-key-file',
+      'pass the enrolled X25519 key file (JSON {publicKey, privateKey}, mode 0600)',
+    );
+  const relayPubkey = str(args, 'relay-pubkey');
+  return {
+    enrolmentId,
+    host,
+    relayUrl: (u as URL).origin,
+    relayProject,
+    hostKeyFile,
+    encKeyFile,
+    ...(relayPubkey ? { relayPubkey } : {}),
+  };
+}
+
+/**
+ * Read a JSON {publicKey, privateKey} key file. Refuses a file group or world
+ * can read. Never logs the key.
+ *
+ * @param path - File path.
+ * @returns The key pair.
+ * @throws {CloudListenError} When unreadable, too open or malformed.
+ */
+export function readKeyPairFile(path: string): RelayDirectKeyPair {
+  let mode = 0;
+  let raw = '';
+  try {
+    mode = statSync(path).mode;
+    raw = readFileSync(path, 'utf8');
+  } catch {
+    throw new CloudListenError('E_VALIDATION', 'cannot read key file ' + path, 'check the path');
+  }
+  if ((mode & 0o077) !== 0) {
+    throw new CloudListenError(
+      'E_VALIDATION',
+      'key file ' + path + ' is readable by others',
+      'chmod 600 ' + path,
+    );
+  }
+  let j: unknown = null;
+  try {
+    j = JSON.parse(raw) as unknown;
+  } catch {
+    j = null;
+  }
+  const o = j as { publicKey?: unknown; privateKey?: unknown } | null;
+  if (
+    !o ||
+    typeof o.privateKey !== 'string' ||
+    (o.publicKey !== undefined && typeof o.publicKey !== 'string')
+  ) {
+    throw new CloudListenError(
+      'E_VALIDATION',
+      'key file ' + path + ' is not JSON {publicKey, privateKey}',
+      'use the key pair you enrolled',
+    );
+  }
+  return {
+    privateKey: o.privateKey,
+    ...(typeof o.publicKey === 'string' ? { publicKey: o.publicKey } : {}),
+  };
+}
+
+/**
+ * Candidate specifiers for `agentmbx/relay` (agentmbx >= 0.5.65), like
+ * {@link agentMbxCoreCandidates}: CLEO_AGENTMBX_RELAY, the bare package, then the
+ * package the agentmbx setup launcher runs.
+ *
+ * @param env - Environment.
+ * @param home - Home directory.
+ * @param read - Reads the launcher (tests inject).
+ * @returns Import specifiers.
+ */
+export function agentMbxRelayCandidates(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home: string = homedir(),
+  read: (path: string) => string | null = (p) => (existsSync(p) ? readFileSync(p, 'utf8') : null),
+): string[] {
+  const out: string[] = [];
+  const override = env['CLEO_AGENTMBX_RELAY']?.trim();
+  if (override) out.push(override.startsWith('/') ? pathToFileURL(override).href : override);
+  out.push('agentmbx/relay');
+  const launcher = read(join(home, '.local', 'share', 'agentmbx', 'bin', 'agentmbx'));
+  const entry = launcher?.match(/^AGENTMBX_ENTRY='([^']+)'$/m)?.[1];
+  if (entry?.startsWith('/')) {
+    out.push(pathToFileURL(join(dirname(dirname(entry)), 'dist', 'relay-stateless.js')).href);
+  }
+  return out;
+}
+
+/** Load agentmbx/relay from the first candidate that has the stateless client. */
+async function loadAgentMbxRelay(): Promise<AgentMbxRelayModule> {
+  for (const spec of agentMbxRelayCandidates()) {
+    try {
+      const mod = (await import(spec)) as Partial<AgentMbxRelayModule>;
+      if (
+        typeof mod.createStatelessRelayClient === 'function' &&
+        typeof mod.hostSigner === 'function'
+      ) {
+        return mod as AgentMbxRelayModule;
+      }
+    } catch {
+      // try the next candidate
+    }
+  }
+  throw new CloudListenError(
+    'E_AGENTMBX_RELAY_UNAVAILABLE',
+    'agentmbx/relay (agentmbx >= 0.5.65) could not be loaded',
+    'install agentmbx >= 0.5.65 (npm i -g agentmbx), or set CLEO_AGENTMBX_RELAY to its dist/relay-stateless.js',
+  );
 }
 
 /**
@@ -270,7 +505,7 @@ function writeLog(rec: CleoRpcListenerLogRecord): void {
 export async function runCloudListen(args: Args): Promise<Record<string, unknown>> {
   const { resolveNexusApiUrl } = await import('@cleocode/core/cloud/nexus-auth.js');
   const cfg = parseCloudListenArgs(args, process.env, resolveNexusApiUrl);
-  const core = await loadAgentMbxCore();
+  const core = cfg.relayDirect ? null : await loadAgentMbxCore();
   const { createCliGatewayHandler } = await import('../../dispatch/adapters/cli.js');
   const store = await import('@cleocode/core/store/session-store');
   const { generateSessionId } = await import('@cleocode/core/sessions/session-id');
@@ -281,11 +516,53 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
     writeLog({ level: 'warn', event: 'listener.cleared-ambient-session' });
   }
 
-  const mbx = core.openMailbox({
-    as: cfg.as,
-    ...(cfg.mbxCli ? { cli: cfg.mbxCli } : {}),
-    ...(cfg.mbxSession ? { session: cfg.mbxSession } : {}),
-  });
+  const mbx = core
+    ? core.openMailbox({
+        as: cfg.as,
+        ...(cfg.mbxCli ? { cli: cfg.mbxCli } : {}),
+        ...(cfg.mbxSession ? { session: cfg.mbxSession } : {}),
+      })
+    : null;
+  let mailbox: CleoRpcListenerMailbox;
+  if (mbx) {
+    mailbox = createAgentMbxCoreRpcMailbox(mbx);
+  } else {
+    const rd = cfg.relayDirect as CloudListenRelayDirectConfig;
+    const relay = await loadAgentMbxRelay();
+    const hostKey = readKeyPairFile(rd.hostKeyFile);
+    const encKey = readKeyPairFile(rd.encKeyFile);
+    const signer = relay.hostSigner(hostKey);
+    const grants = createNexusHostGrantSource({
+      apiUrl: cfg.apiUrl,
+      enrolmentId: rd.enrolmentId,
+      sign: (m) => signer.sign(m),
+    });
+    mailbox = createRelayDirectRpcMailbox({
+      relay,
+      relayUrl: rd.relayUrl,
+      project: rd.relayProject,
+      host: rd.host,
+      as: cfg.as,
+      hostKey,
+      encKey,
+      grant: (force) => grants.get(force),
+      ...(rd.relayPubkey ? { relayPubkey: rd.relayPubkey } : {}),
+      onAckError: (err) =>
+        writeLog({ level: 'warn', event: 'relay.ack-failed', error: describeListenerError(err) }),
+    });
+    if (!rd.relayPubkey) {
+      writeLog({
+        level: 'warn',
+        event: 'relay.accept-unverified',
+        reason:
+          'no --relay-pubkey: reply accepts from the relay are not checked against the relay key (TLS only). Pass --relay-pubkey <base64> from ' +
+          rd.relayUrl +
+          '/.well-known/relay-keys.json (kid project:' +
+          rd.relayProject +
+          ').',
+      });
+    }
+  }
   const nexus = createNexusCleoRpcVerifiers({
     nexusApiUrl: cfg.apiUrl,
     allowInsecureLocalhost: cfg.allowInsecureLocalhost,
@@ -356,12 +633,21 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       cfg.expectedSender +
       ' via ' +
       cfg.apiUrl +
+      (cfg.relayDirect
+        ? ' (relay-direct ' +
+          cfg.relayDirect.host +
+          ' at ' +
+          cfg.relayDirect.relayUrl +
+          '/p/' +
+          cfg.relayDirect.relayProject +
+          ')'
+        : '') +
       (cfg.signerKeys ? ' (pinned signer keys)' : '') +
       (cfg.allowInsecureLocalhost ? ' (insecure localhost allowed)' : ''),
   });
   try {
     const listener = startCleoRpcHostListener({
-      mailbox: createAgentMbxCoreRpcMailbox(mbx),
+      mailbox,
       handler,
       signal: ac.signal,
       expectedSender: cfg.expectedSender,
@@ -377,7 +663,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
     process.off('SIGTERM', stop);
     await sessions.endAll();
     try {
-      mbx.close();
+      mbx?.close();
     } catch {
       // best-effort
     }

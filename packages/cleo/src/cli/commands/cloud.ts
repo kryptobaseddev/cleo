@@ -396,6 +396,39 @@ const listenSubCommand = defineCommand({
       type: 'string',
       description: 'AgentMBX lease session for the mailbox (agentmbx --session).',
     },
+    enrolment: {
+      type: 'string',
+      description:
+        'Relay-direct mode: the Nexus host enrolment id. The listener then talks to relay-cf itself with the host grant_v1 it fetches from Nexus (host request signature) instead of the local AgentMBX daemon; needed where the relay admits CLEO hosts by Nexus grant only. Needs agentmbx >= 0.5.65 (default: $CLEO_RPC_ENROLMENT_ID).',
+    },
+    host: {
+      type: 'string',
+      description: 'Relay-direct: the enrolment host_name (default: $CLEO_RPC_HOST).',
+    },
+    'relay-url': {
+      type: 'string',
+      description:
+        'Relay-direct: relay-cf origin (default: $CLEO_RPC_RELAY_URL, else https://relay.cleocode.dev).',
+    },
+    'relay-project': {
+      type: 'string',
+      description: 'Relay-direct: relay project slug (default: --project).',
+    },
+    'relay-pubkey': {
+      type: 'string',
+      description:
+        "Relay-direct: pin relay-cf's per-project accept key (base64); reply accepts must verify against it. Strongly recommended: without it a reply accept is trusted on TLS alone, and the listener logs a warning.",
+    },
+    'host-key-file': {
+      type: 'string',
+      description:
+        'Relay-direct: the enrolled Ed25519 key, JSON {publicKey, privateKey}, mode 0600 (default: $CLEO_RPC_HOST_KEY_FILE).',
+    },
+    'enc-key-file': {
+      type: 'string',
+      description:
+        'Relay-direct: the enrolled X25519 key, JSON {publicKey, privateKey}, mode 0600 (default: $CLEO_RPC_ENC_KEY_FILE).',
+    },
     'poll-ms': { type: 'string', description: 'Idle poll interval in ms (default 2000).' },
     concurrency: { type: 'string', description: 'Calls handled at once, 1-32 (default 4).' },
     once: { type: 'boolean', description: 'Poll once, handle what is waiting, then exit.' },
