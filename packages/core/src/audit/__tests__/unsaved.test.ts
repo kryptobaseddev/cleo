@@ -12,6 +12,7 @@ import {
   parseUnsavedIgnore,
   scanUnsaved,
   UnsavedScanError,
+  unpushedSaveCommand,
   writeUnsavedSnapshot,
 } from '../unsaved.js';
 
@@ -236,5 +237,84 @@ describe('scanUnsaved review follow-ups (T14777)', () => {
     expect(text).toContain('unpushed-branch feat/h');
     expect(text).toContain('save: git push -u origin feat/h');
     expect(text).toContain('warning (');
+  });
+});
+
+/**
+ * Axiom fixtures (Axiom Dev and Chief of Staff Dev, Dev Team room, 2026-12-13 6:03 PM):
+ * the real stranded-work shapes found on the Mac mini, rebuilt in a temp repo.
+ * See /workspace/cleo-dev/research/unsaved-work-fixtures-2026-12-13.md.
+ */
+describe('scanUnsaved on the Axiom fixtures (T14777)', () => {
+  it('axiom-instrument-studio: local main 13 ahead of origin/main, task commits stranded, 3 stashes', () => {
+    for (let i = 0; i < 13; i++)
+      commit(repo, 's' + i + '.txt', i + '\n', i === 4 ? 'T3907' : 'T209 ' + i);
+    for (let i = 0; i < 3; i++) {
+      writeFileSync(join(repo, 'a.txt'), 'stash ' + i + '\n');
+      git(repo, 'stash', 'push', '-q', '-m', 'park ' + i);
+    }
+    writeFileSync(join(repo, 'untracked-only.log'), 'x\n');
+    const rows = scanUnsaved(repo, { prs: [] }).rows;
+    const main = rows.find((r) => r.kind === 'unpushed-branch' && r.ref === 'main');
+    expect(main?.detail).toContain('13');
+    expect(rows.filter((r) => r.kind === 'stash')).toHaveLength(3);
+  });
+
+  it('axiom-app #3002: a branch with an OPEN PR but 2 unpushed commits is still unsaved', () => {
+    git(repo, 'checkout', '-q', '-b', 'feat/coa-publish-unpublish');
+    commit(repo, 'c1.txt', '1\n', 'pushed');
+    git(repo, 'push', '-q', '-u', 'origin', 'feat/coa-publish-unpublish');
+    commit(repo, 'c2.txt', '2\n', '417a6b6954');
+    commit(repo, 'c3.txt', '3\n', '826b646a9a');
+    git(repo, 'checkout', '-q', 'main');
+    const rows = scanUnsaved(repo, {
+      prs: [{ headRefName: 'feat/coa-publish-unpublish', state: 'OPEN' }],
+    }).rows.filter((r) => r.ref === 'feat/coa-publish-unpublish');
+    expect(rows.map((r) => r.kind)).toEqual(['unpushed-branch']);
+    expect(rows[0]?.detail).toContain('2');
+  });
+
+  it('axiom-app #3091: a CLEO worker branch in its worktree with unpushed commits', () => {
+    const wt = join(base, 'T3892');
+    git(repo, 'worktree', 'add', '-q', '-b', 'cleo/T3892-pr', wt, 'main');
+    commit(wt, 'w1.txt', '1\n', '349c17adaa');
+    commit(wt, 'w2.txt', '2\n', 'ca855964e2');
+    const rows = scanUnsaved(repo, { prs: [] }).rows.filter((r) => r.ref === 'cleo/T3892-pr');
+    expect(rows.map((r) => r.kind)).toEqual(['unpushed-branch']);
+    // publish takes a task id, never a branch name (it used to print "publish cleo/T3892-pr").
+    expect(rows[0]?.save).toBe('cleo worktree publish T3892 --path ' + wt);
+  });
+
+  it('a non-task branch, or one not checked out, is saved with a plain push', () => {
+    expect(unpushedSaveCommand('feat/coa-publish-unpublish', '/wt/x')).toBe(
+      'git push -u origin feat/coa-publish-unpublish',
+    );
+    expect(unpushedSaveCommand('task/T14777-audit', undefined)).toBe(
+      'git push -u origin task/T14777-audit',
+    );
+    expect(unpushedSaveCommand('task/T14777-audit', '/wt/T14777')).toBe(
+      'cleo worktree publish T14777 --path /wt/T14777',
+    );
+  });
+
+  it('pushed branches with no PR: fix/lab-save-source-vial-refusal, opt/e2-typecheck-oom', () => {
+    for (const b of ['fix/lab-save-source-vial-refusal', 'opt/e2-typecheck-oom']) {
+      git(repo, 'checkout', '-q', '-b', b);
+      commit(repo, b.replace('/', '-') + '.txt', b + '\n', b);
+      git(repo, 'push', '-q', 'origin', b);
+      git(repo, 'checkout', '-q', 'main');
+      git(repo, 'branch', '-q', '-D', b);
+    }
+    const refs = scanUnsaved(repo, { prs: [] })
+      .rows.filter((r) => r.kind === 'remote-no-pr')
+      .map((r) => r.ref)
+      .sort();
+    expect(refs).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('fix/lab-save-source-vial-refusal'),
+        expect.stringContaining('opt/e2-typecheck-oom'),
+      ]),
+    );
+    expect(refs).toHaveLength(2);
   });
 });

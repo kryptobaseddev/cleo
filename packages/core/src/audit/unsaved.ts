@@ -133,6 +133,21 @@ function scanFailure(repo: string, args: readonly string[], r: GitRun): UnsavedS
   );
 }
 
+/**
+ * The save command for an unpushed branch. `cleo worktree publish` takes a task id (never a
+ * branch name), so it is offered only for a task branch checked out in a worktree; anything
+ * else is a plain push (T14777, Axiom fixture cleo/T3892-pr).
+ *
+ * @param branch - The branch.
+ * @param worktreePath - Where it is checked out, if anywhere.
+ */
+export function unpushedSaveCommand(branch: string, worktreePath: string | undefined): string {
+  const task = /(?:^|[^A-Za-z0-9])(T\d{2,})(?![0-9])/.exec(branch)?.[1];
+  if (worktreePath && branch !== 'main' && task)
+    return 'cleo worktree publish ' + task + ' --path ' + worktreePath;
+  return 'git push -u origin ' + branch;
+}
+
 /** A git read that must succeed; any failure throws {@link UnsavedScanError}. */
 function git(repo: string, args: readonly string[]): string {
   const r = runGit(repo, args);
@@ -279,10 +294,7 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
       kind: 'unpushed-branch',
       ref: b,
       detail: ahead + ' commit(s) on no remote',
-      save:
-        checkedOut.has(b) && b !== 'main'
-          ? 'cleo worktree publish ' + b
-          : 'git push -u origin ' + b,
+      save: unpushedSaveCommand(b, checkedOut.get(b)),
       repo,
     });
   }
