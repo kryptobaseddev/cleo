@@ -45,6 +45,7 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import { dirname, resolve as resolvePath } from 'node:path';
 import type { AgentSession, ContributionReceipt } from 'llmtxt/sdk';
 import { resolveOrCwd } from '../paths.js';
+import { resolveAuditActor } from './audit-actor.js';
 
 // ─── Public API ──────────────────────────────────────────────────────────────
 
@@ -155,7 +156,7 @@ export async function openAgentSession(
   options: AgentSessionAdapterOptions = {},
 ): Promise<AgentSessionHandle | null> {
   const projectRoot = resolveOrCwd(options.projectRoot);
-  const agentId = options.agentId ?? process.env.CLEO_AGENT_ID ?? 'cleo';
+  const agentId = options.agentId ?? resolveAuditActor();
 
   let createBackendFn: typeof import('llmtxt').createBackend;
   let AgentSessionCtor: typeof import('llmtxt/sdk').AgentSession;

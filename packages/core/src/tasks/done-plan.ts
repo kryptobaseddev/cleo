@@ -53,6 +53,7 @@ import { shellQuote } from '../lib/shell-quote.js';
 import { getProjectRoot } from '../paths.js';
 import { readProjectInfoAtDirectorySync, worktreeScope } from '../project-scope.js';
 import { isCiDocumentPath, readCiChecks, readCiSatisfies } from '../release/ci-evidence.js';
+import { resolveAuditActor } from '../sessions/audit-actor.js';
 import { createOperationExecutionContext } from '../store/background-ops.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import type { AcCoverageResult } from './ac-coverage-gate.js';
@@ -591,7 +592,7 @@ async function planTypedCache(
     {
       projectId,
       projectRoot,
-      actor: process.env.CLEO_AGENT_ID ?? 'cleo',
+      actor: resolveAuditActor(),
       operation: 'tasks.done.plan',
       idempotencyKey: `${task.id}:${randomUUID()}`,
     },
@@ -646,7 +647,7 @@ async function planTypedDrift(
     {
       projectId,
       projectRoot,
-      actor: process.env.CLEO_AGENT_ID ?? 'cleo',
+      actor: resolveAuditActor(),
       operation: 'tasks.done.plan',
       idempotencyKey: `${task.id}:${randomUUID()}`,
     },

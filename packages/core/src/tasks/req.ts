@@ -15,6 +15,7 @@ import { acceptanceGateSchema } from '@cleocode/contracts/acceptance-gate-schema
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { CleoError } from '../errors.js';
+import { resolveAuditActor } from '../sessions/audit-actor.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { enforceAcceptanceImmutability, recordAcceptanceMove } from './ac-immutability.js';
@@ -375,7 +376,7 @@ export async function reqReplace(
       timestamp: now,
       action: 'req_replaced',
       taskId,
-      actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+      actor: resolveAuditActor(),
       details: {
         req: reqId,
         index,
@@ -553,7 +554,7 @@ export async function reqMove(
       acceptanceJson: JSON.stringify(nextTarget),
       updatedAt: now,
     });
-    const actor = process.env['CLEO_AGENT_ID'] ?? 'cleo';
+    const actor = resolveAuditActor();
     const details = {
       criterion: alias,
       fromTaskId: taskId,
@@ -853,7 +854,7 @@ export async function reqConvertGateText(
       timestamp: now,
       action: 'req_gate_text_converted',
       taskId,
-      actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+      actor: resolveAuditActor(),
       details: {
         receipts: [...convertible].map(([index, { original, gate }]) => ({
           taskId,

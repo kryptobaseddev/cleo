@@ -51,6 +51,7 @@ import {
   readProjectInfoAtDirectorySync,
   worktreeScope,
 } from '../project-scope.js';
+import { resolveAuditActor } from '../sessions/audit-actor.js';
 import { createOperationExecutionContext } from '../store/background-ops.js';
 import { acquireLock } from '../store/lock.js';
 import { readAllowCachedGates } from '../tasks/gate-result-cache.js';
@@ -305,7 +306,7 @@ function createSagaTypedValidator(
         {
           projectId: info.projectId,
           projectRoot,
-          actor: process.env.CLEO_AGENT_ID ?? 'cleo',
+          actor: resolveAuditActor(),
           operation: 'tasks.saga.reconcile',
           idempotencyKey: `${task.id}:${randomUUID()}`,
         },

@@ -23,6 +23,7 @@ import type { Task } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { REPLACED_CANCELLATION_KINDS } from '@cleocode/contracts/status-registry.js';
 import { CleoError } from '../errors.js';
+import { resolveAuditActor } from '../sessions/audit-actor.js';
 
 /** A child as the waiver reads it. */
 export type WaiverChild = Pick<Task, 'id' | 'status' | 'cancellationKind' | 'replacedBy'>;
@@ -153,7 +154,7 @@ export async function assertCancelledChildrenWaived(
         cancelledChildIds: [...decision.cancelledChildIds],
         waiverReason: decision.waiverReason,
         timestamp: new Date().toISOString(),
-        agent: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        agent: resolveAuditActor(),
       },
       cwd,
     );

@@ -45,6 +45,7 @@ import { resolveParentSessionIdFromEnv } from './session-id.js';
 
 // Auto-register hook handlers
 import '../hooks/handlers/index.js';
+import { resolveAuditActor } from './audit-actor.js';
 
 /**
  * In-process registry of open llmtxt AgentSession handles, keyed by
@@ -251,7 +252,7 @@ export async function startSession(
   try {
     const handle = await openAgentSession({
       sessionId: session.id,
-      agentId: process.env.CLEO_AGENT_ID ?? 'cleo',
+      agentId: resolveAuditActor(),
       projectRoot,
       label: `session:${session.name}`,
     });

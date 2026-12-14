@@ -70,3 +70,13 @@ export function currentWriteActorJson(): string | null {
   const actor = actorScope.getStore();
   return actor ? canonicalJson(actor) : null;
 }
+
+/**
+ * The agent of the current write actor, or undefined outside
+ * {@link runWithWriteActor} or when the actor names none.
+ *
+ * @returns The agent handle, or undefined.
+ */
+export function currentWriteActorAgent(): string | undefined {
+  return actorScope.getStore()?.agent;
+}

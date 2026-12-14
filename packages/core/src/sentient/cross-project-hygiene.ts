@@ -41,6 +41,7 @@ import { getLogger } from '../logger.js';
 import { projectLastActivity } from '../nexus/project-activity.js';
 import { nexusList, nexusUnregister } from '../nexus/registry.js';
 import { getCleoHome } from '../paths.js';
+import { resolveAuditActor } from '../sessions/audit-actor.js';
 import { pruneOrphanedWorktrees } from '../spawn/branch-lock.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 
@@ -642,7 +643,7 @@ export async function runWorktreePrune(): Promise<WorktreePruneResult> {
             projectPath: proj.path,
             reason:
               'task store unreadable — skipping worktree prune to prevent data loss (T11996 fail-closed)',
-            agentId: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+            agentId: resolveAuditActor(),
           });
           appendFileSync(auditPath, `${entry}\n`, { encoding: 'utf-8' });
         } catch {
@@ -677,7 +678,7 @@ export async function runWorktreePrune(): Promise<WorktreePruneResult> {
             projectPath: proj.path,
             reason:
               'preserve set empty — skipping worktree prune to prevent mass-deletion (T11996 fail-closed)',
-            agentId: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+            agentId: resolveAuditActor(),
           });
           appendFileSync(auditPath, `${entry}\n`, { encoding: 'utf-8' });
         } catch {

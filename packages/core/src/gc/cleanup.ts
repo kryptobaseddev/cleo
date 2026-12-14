@@ -27,6 +27,7 @@ import type { Dirent } from 'node:fs';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { resolveAuditActor } from '../sessions/audit-actor.js';
 
 // ---------------------------------------------------------------------------
 // Shared CLEO temp-dir prefix registry
@@ -336,7 +337,7 @@ export async function pruneOrphanWorktrees(
           existingWorktreeCount: existingWorktrees.length,
           reason:
             'preserve set empty while worktrees exist — skipping to prevent mass-deletion (T11996 fail-closed)',
-          agentId: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+          agentId: resolveAuditActor(),
         });
         appendFileSync(auditPath, `${entry}\n`, { encoding: 'utf-8' });
       } catch {

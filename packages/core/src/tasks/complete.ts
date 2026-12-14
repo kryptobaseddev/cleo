@@ -40,6 +40,7 @@ import {
 } from '../project-scope.js';
 import { buildSagaAutoCloseEvidence, findSagasGroupingTask } from '../sagas/storage.js';
 import { wrapWithAgentSession } from '../sessions/agent-session-adapter.js';
+import { resolveAuditActor } from '../sessions/audit-actor.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import { createOperationExecutionContext, trackBackgroundOp } from '../store/background-ops.js';
 import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.js';
@@ -394,7 +395,7 @@ async function enforceAcCoverageGate(
         timestamp: new Date().toISOString(),
         taskId: options.taskId,
         reason: ownerReason,
-        actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        actor: resolveAuditActor(),
         unsatisfied: coverage.unsatisfied,
       },
       projectRoot,
@@ -413,7 +414,7 @@ async function enforceAcCoverageGate(
         waivedAcs: coverage.unsatisfied.map((u) => u.acId),
         waivedAliases: coverage.unsatisfied.map((u) => u.alias),
         reason: closureWaiver.reason,
-        actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        actor: resolveAuditActor(),
         unresolvedTokens: [],
         approvedBy: closureWaiver.approvedBy,
         closureWaiverId: closureWaiver.id,
@@ -446,7 +447,7 @@ async function enforceAcCoverageGate(
         waivedAcs: resolved.acIds,
         waivedAliases: resolved.aliases,
         reason: (options.waiveReason ?? '').trim(),
-        actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        actor: resolveAuditActor(),
         unresolvedTokens,
         ...(options.waiveApprovedBy?.trim() ? { approvedBy: options.waiveApprovedBy.trim() } : {}),
       },
@@ -619,7 +620,7 @@ export async function completeTask(
             unresolvedDeps,
             waiverReason,
             timestamp: new Date().toISOString(),
-            agent: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+            agent: resolveAuditActor(),
           },
           cwd,
         );
@@ -888,7 +889,7 @@ export async function completeTask(
         })),
         reason: options.acknowledgeRisk,
         timestamp: new Date().toISOString(),
-        agent: process.env.CLEO_AGENT_ID ?? 'cleo',
+        agent: resolveAuditActor(),
       });
     } catch (err) {
       console.warn(
@@ -935,7 +936,7 @@ export async function completeTask(
           pendingChildIds: pendingChildren.map((c) => c.id),
           overrideReason: options.overrideReason,
           timestamp: new Date().toISOString(),
-          agent: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+          agent: resolveAuditActor(),
         },
         cwd,
       );
@@ -1022,7 +1023,7 @@ export async function completeTask(
           {
             projectId: info.projectId,
             projectRoot: completionRoot,
-            actor: process.env.CLEO_AGENT_ID ?? 'cleo',
+            actor: resolveAuditActor(),
             operation: 'tasks.complete',
             idempotencyKey: `${options.taskId}:${randomUUID()}`,
           },
@@ -1073,7 +1074,7 @@ export async function completeTask(
         typeof process.env.CLEO_SESSION_ID === 'string' && process.env.CLEO_SESSION_ID.length > 0
           ? process.env.CLEO_SESSION_ID
           : undefined,
-      agentId: process.env.CLEO_AGENT_ID ?? 'cleo',
+      agentId: resolveAuditActor(),
       projectRoot: resolveOrCwd(cwd),
       label: `complete:${options.taskId}`,
     },
@@ -1884,7 +1885,7 @@ export async function taskComplete(
     // the post-stamp `updatedAt` — the value a follow-up `--if-match` needs.
     let completedTask = result.task as TaskRecord;
     try {
-      const agentId = process.env['CLEO_AGENT_ID'] ?? 'cleo';
+      const agentId = resolveAuditActor();
       // T11640 — stamp the CALLER's session (connection-handle → CLEO_SESSION_ID
       // → most-recent-active). This collapses the prior hand-rolled
       // "env-then-active-override" — which let the most-recent active row shadow
