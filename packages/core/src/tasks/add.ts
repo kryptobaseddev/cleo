@@ -39,11 +39,7 @@ import {
   childProjectionSourceKey,
 } from './ac-table.js';
 import { normalizeAcceptance } from './acceptance-input.js';
-import {
-  type AddRetryFlags,
-  buildAddRetryCommand,
-  findParentCandidates,
-} from './add-retry-command.js';
+import type { AddRetryFlags } from './add-retry-command.js';
 import type { DuplicateBypassAuditEntry } from './duplicate-bypass-audit.js';
 import { createAcceptanceEnforcement } from './enforcement.js';
 import {
@@ -56,6 +52,9 @@ import { exceedsMaxDepth, resolveHierarchyPolicy } from './hierarchy-policy.js';
 import { resolveDefaultPipelineStage, validatePipelineStage } from './pipeline-stage.js';
 import { prepareSignedSeverityAttestation } from './severity-attestation.js';
 import { GATE_PROFILES, gateProfileLabelProblem, gateProfileOf } from './verification-policy.js';
+
+/** T14870: loaded only on a refusal path, so the add/doctor startup graph stays within its module budget (arch gate 39). */
+const loadRetryCommand = () => import('./add-retry-command.js');
 
 export { normalizeAcceptance } from './acceptance-input.js';
 
@@ -956,8 +955,12 @@ export async function addTask(
   const normalizedAcceptance = normalizeAcceptance(options.acceptance);
   // Validate title (early-exit — can't proceed without a title)
   validateTitle(options.title);
+  const retryForWaiver =
+    options.priority === 'critical' || options.dependsWaiver !== undefined
+      ? (await loadRetryCommand()).buildAddRetryCommand
+      : undefined;
   validateDependencyWaiver(options.priority, options.dependsWaiver, options.depends ?? [], (c) =>
-    buildAddRetryCommand(options, c),
+    retryForWaiver ? retryForWaiver(options, c) : '',
   );
 
   /** Set when `autoDecompose` converted a text-AC leaf parent into a container. */
@@ -1016,6 +1019,7 @@ export async function addTask(
     // that could not be followed. Only a saga may be a root, so on an empty
     // project the honest next step is `cleo saga create`.
     const isFirstTask = await hasNoTasks(cwd, accessor);
+    const { buildAddRetryCommand, findParentCandidates } = await loadRetryCommand();
     // T14870: name the flag, offer real parents when CLEO can see them, and
     // hand back the caller's own add with --parent filled in.
     const candidates = isFirstTask
@@ -1404,6 +1408,7 @@ export async function addTask(
       const keepTypeParent = isRootTier
         ? null
         : `<id of ${describeLegalParents(childTypeForParent)}>`;
+      const { buildAddRetryCommand } = await loadRetryCommand();
       const asAcceptedType = buildAddRetryCommand(options, {
         type: acceptedChildType,
         parent: parentId,
