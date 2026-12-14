@@ -678,7 +678,7 @@ export function setSyncFlag(
     // @sync-invariant none:local-only a local operator cannot turn on an unfinished journal slice; a per-store setting, not synced rows
     throw Object.assign(
       new Error(
-        `E_SYNC_FLAG_UNRELEASED: ${flag} cannot be enabled until its slices land (T12343: S3b–S3d for sync.seal)`,
+        `E_SYNC_FLAG_UNRELEASED: ${flag} cannot be enabled while it is listed in UNRELEASED_FLAGS (T12343)`,
       ),
       { code: 'E_SYNC_FLAG_UNRELEASED' },
     );
