@@ -165,7 +165,11 @@ export async function namedReviewersFor(
  * dashes, so `AxiomDev`, `Axiom Dev` and `axiom-dev` are one reviewer.
  */
 export function reviewerKey(name: string): string {
-  return normalizeReviewerName(name).replace(/-/g, '');
+  // T14850 B5: a trailing `@host` is the machine, not the agent (`cleo-dev@mac-mini` is `cleo-dev`).
+  const trimmed = name.trim();
+  const at = trimmed.indexOf('@');
+  const base = at > 0 ? trimmed.slice(0, at) : trimmed;
+  return normalizeReviewerName(base).replace(/-/g, '');
 }
 
 /**
