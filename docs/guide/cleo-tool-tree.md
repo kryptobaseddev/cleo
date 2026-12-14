@@ -14,18 +14,22 @@ document (schema cleo.tool-tree/v1), so an agent can plan from the map instead o
 
 ## Detail levels and slices
 
-The full tree is large (about 880 KB), so the default is the cheapest complete inventory.
+The default is full detail, so one call answers "what does this take and where does it go".
+The whole full tree is large (about 880 KB): slice it, or ask for names when you only need the map.
 
 | detail | adds | size |
 |---|---|---|
-| names (default) | CLI paths with child names, operation keys, MCP tool names | about 70 KB |
+| names (opt-in minimal) | CLI paths with child names, operation keys, MCP tool names | about 70 KB |
 | index | one-line descriptions for top-level commands and operations, CLI links, remote flag | about 150 KB |
-| full | every arg, usage line, operation params and worked examples | about 880 KB |
+| full (default) | descriptions, tiers, CLI links, every arg, usage line, operation params and worked examples | about 880 KB |
 
 Slice with --domain <domain>, --command <name> (a top-level command and the operations it
 dispatches to) or --mcp-only (drops the CLI tree). A full tree of one command is a few KB:
 
-    cleo ops --tree --detail full --command review
+    cleo ops --tree --command review
+
+An unknown --domain or --command is an E_NOT_FOUND error with retryable:false and the closest
+match in details.suggestion, never a silent empty tree.
 
 ## What the document contains
 

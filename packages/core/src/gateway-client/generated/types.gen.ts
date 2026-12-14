@@ -10269,7 +10269,7 @@ export type QueryAdminToolTreeData = {
          */
         mcpOnly?: boolean;
         /**
-         * Detail level: names (default: paths, operation keys and MCP tool names), index (plus one-line descriptions and CLI links) or full (plus args, params, examples; large, slice it with domain or command)
+         * Detail level: full (default: descriptions, args, tiers, params, examples and CLI links), index (one-line descriptions and links) or names (paths, operation keys and MCP tool names only). Slice full with domain or command
          */
         detail?: 'names' | 'index' | 'full';
     };

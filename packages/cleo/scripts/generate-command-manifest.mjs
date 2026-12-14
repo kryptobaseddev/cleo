@@ -35,6 +35,7 @@ const CHECK_ONLY = process.argv.slice(2).includes('--check');
 const COMMANDS_DIR = join(PKG_ROOT, 'src', 'cli', 'commands');
 const OUTPUT_DIR = join(PKG_ROOT, 'src', 'cli', 'generated');
 const OUTPUT_FILE = join(OUTPUT_DIR, 'command-manifest.ts');
+const TOOL_INDEX_FILE = join(OUTPUT_DIR, 'command-dispatches.ts');
 
 /**
  * Match `export const fooCommand = defineCommand({` (with optional `as CommandDef`
@@ -69,30 +70,69 @@ function extractDispatches(block) {
   return [...keys].sort();
 }
 
+/**
+ * Top-level declarations of a command file, each spanning to the next one.
+ * Static and best effort: a const, let, var, function or class at column 0.
+ */
+const DECL_RE = /^(?:export\s+)?(?:const|let|var|async\s+function|function|class)\s+([A-Za-z_$][\w$]*)/gm;
+
+function declSpans(text) {
+  const found = [];
+  let m;
+  DECL_RE.lastIndex = 0;
+  while ((m = DECL_RE.exec(text)) !== null) found.push({ name: m[1], start: m.index });
+  return found.map((d, i) => ({
+    name: d.name,
+    start: d.start,
+    end: i + 1 < found.length ? found[i + 1].start : text.length,
+  }));
+}
+
+/**
+ * The dispatch keys a command reaches: its own declaration plus every top-level
+ * declaration it references, transitively (subcommands and helpers), so a command
+ * gets the dispatches of the code it actually wires in, not of whatever sits next
+ * to it in the file (T14857 review: docs.* were credited to llm-output).
+ */
+function dispatchesFor(text, spans, rootName) {
+  const byName = new Map(spans.map((sp) => [sp.name, sp]));
+  const seen = new Set();
+  const queue = [rootName];
+  const keys = new Set();
+  while (queue.length > 0) {
+    const name = queue.pop();
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const span = byName.get(name);
+    if (!span) continue;
+    const body = text.slice(span.start, span.end);
+    for (const k of extractDispatches(body)) keys.add(k);
+    for (const id of body.match(/[A-Za-z_$][\w$]*/g) ?? []) {
+      if (byName.has(id) && !seen.has(id)) queue.push(id);
+    }
+  }
+  return [...keys].sort();
+}
+
 function extractFromFile(file) {
   const text = readFileSync(file, 'utf8');
-  const found = [];
+  const spans = declSpans(text);
+  const results = [];
   let match;
   COMMAND_BLOCK_RE.lastIndex = 0;
   while ((match = COMMAND_BLOCK_RE.exec(text)) !== null) {
-    found.push({ index: match.index, exportName: match[1], metaBlock: match[2] });
-  }
-  const results = [];
-  found.forEach((f, i) => {
-    const nameMatch = f.metaBlock.match(NAME_RE);
-    const descMatch = f.metaBlock.match(DESC_RE);
-    if (!nameMatch) return; // skip if no name field
-    // A command's block runs from the previous export (or the file start, so
-    // helpers and nested subcommands declared above it count) to its own end.
-    const start = i === 0 ? 0 : f.index;
-    const end = i + 1 < found.length ? found[i + 1].index : text.length;
+    const exportName = match[1];
+    const metaBlock = match[2];
+    const nameMatch = metaBlock.match(NAME_RE);
+    const descMatch = metaBlock.match(DESC_RE);
+    if (!nameMatch) continue; // skip if no name field
     results.push({
-      exportName: f.exportName,
+      exportName,
       name: nameMatch[1],
       description: descMatch ? descMatch[2] : '',
-      dispatches: extractDispatches(text.slice(start, end)),
+      dispatches: dispatchesFor(text, spans, exportName),
     });
-  });
+  }
   return results;
 }
 
@@ -178,12 +218,6 @@ export interface CommandManifestEntry {
   readonly name: string;
   /** Short description shown in \`cleo --help\`. Matches \`meta.description\` in source. */
   readonly description: string;
-  /**
-   * \`domain.operation\` keys this command dispatches to, found by scanning its
-   * source for literal dispatch calls. Static and best effort; feeds
-   * \`cleo ops --tree\` (T14857).
-   */
-  readonly dispatches: readonly string[];
   /** Dynamic import — resolves to the full \`CommandDef\` only when invoked. */
   readonly load: () => Promise<CommandDef>;
 }
@@ -198,46 +232,88 @@ export interface CommandManifestEntry {
       `    name: '${e.name}',`,
       `    description: '${desc}',`,
       `    load: async () => (await import('${e.importPath}')).${e.exportName} as CommandDef,`,
-      // Last on purpose: lint scripts regex-scan name..import( within a short window.
-      `    dispatches: ${JSON.stringify(e.dispatches).replace(/"/g, "'")},`,
       `  },`,
     );
   }
   lines.push('] as const;', '');
 
-  const formatted = formatSource(lines.join('\n'));
-  const rel = OUTPUT_FILE.replace(`${PKG_ROOT}/`, '');
+  writeOrCheck(OUTPUT_FILE, formatSource(lines.join('\n')), entries.length);
 
+  // T14857: the dispatch table lives in its own module that only the tool tree
+  // imports, so the startup manifest (and index.js) stays as small as before.
+  const index = [
+    TOOL_INDEX_BANNER,
+    '',
+    'export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [',
+  ];
+  for (const e of entries) {
+    const desc = e.description.replace(/'/g, "\\'");
+    index.push(
+      '  {',
+      "    name: '" + e.name + "',",
+      "    description: '" + desc + "',",
+      '    dispatches: ' + JSON.stringify(e.dispatches).replace(/"/g, "'") + ',',
+      "    load: async () => (await import('" + e.importPath + "'))." + e.exportName + ' as CommandDef,',
+      '  },',
+    );
+  }
+  index.push('] as const;', '');
+  writeOrCheck(TOOL_INDEX_FILE, formatSource(index.join('\n')), entries.length);
+}
+
+const TOOL_INDEX_BANNER = ['/**',
+  ' * AUTO-GENERATED by packages/cleo/scripts/generate-command-manifest.mjs.',
+  ' * DO NOT EDIT MANUALLY: regenerate via pnpm --filter @cleocode/cleo run gen:manifest.',
+  ' *',
+  ' * The CLI-to-operation dispatch table for cleo ops --tree (T14857). Only the tool',
+  ' * tree imports it; the startup manifest does not, so no CLI call pays for it.',
+  ' */',
+  '',
+  "import type { CommandDef } from 'citty';",
+  '',
+  '/** One top-level CLI command and the registry operations it dispatches to. */',
+  'export interface CommandToolIndexEntry {',
+  '  /** The user-facing CLI name. */',
+  '  readonly name: string;',
+  '  /** Short description shown in cleo --help. */',
+  '  readonly description: string;',
+  '  /** domain.operation keys reached from the command and the code it wires in (static, best effort). */',
+  '  readonly dispatches: readonly string[];',
+  '  /** Dynamic import of the command definition. */',
+  '  readonly load: () => Promise<CommandDef>;',
+  '}',
+].join('\n');
+
+function writeOrCheck(file, formatted, count) {
+  const rel = file.replace(PKG_ROOT + '/', '');
   if (CHECK_ONLY) {
     let committed;
     try {
-      committed = readFileSync(OUTPUT_FILE, 'utf8');
+      committed = readFileSync(file, 'utf8');
     } catch {
       console.error(
-        `generate-command-manifest: ${rel} is MISSING.\n` +
+        'generate-command-manifest: ' + rel + ' is MISSING.\n' +
           '  Create it with: pnpm --filter @cleocode/cleo run gen:manifest',
       );
       process.exit(1);
     }
     if (committed === formatted) {
-      console.info(`generate-command-manifest: ${rel} is current (${entries.length} entries).`);
+      console.info('generate-command-manifest: ' + rel + ' is current (' + count + ' entries).');
       return;
     }
     console.error(
-      `\ngenerate-command-manifest: ${rel} is STALE.\n\n` +
-        '  The committed manifest does not match what its generator produces.\n' +
-        '  This check does NOT rewrite it — a typecheck or build must not mutate\n' +
-        '  tracked files (gh#1306): doing so dirties every agent\'s tree and changes\n' +
-        '  the evidence-cache fingerprint as a side effect of running a tool.\n\n' +
+      '\ngenerate-command-manifest: ' + rel + ' is STALE.\n\n' +
+        '  The committed file does not match what its generator produces.\n' +
+        '  This check does NOT rewrite it: a typecheck or build must not mutate\n' +
+        '  tracked files (gh#1306).\n\n' +
         '  FIX:  pnpm --filter @cleocode/cleo run gen:manifest\n' +
-        `        git add ${rel} && git commit\n`,
+        '        git add ' + rel + ' && git commit\n',
     );
     process.exit(1);
   }
-
   mkdirSync(OUTPUT_DIR, { recursive: true });
-  writeFileSync(OUTPUT_FILE, formatted, 'utf8');
-  console.info(`generate-command-manifest: wrote ${entries.length} entries to ${rel}`);
+  writeFileSync(file, formatted, 'utf8');
+  console.info('generate-command-manifest: wrote ' + count + ' entries to ' + rel);
 }
 
 /**

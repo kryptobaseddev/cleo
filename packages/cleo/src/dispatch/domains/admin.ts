@@ -950,6 +950,19 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
       });
       return lafsSuccess(tree, 'tool-tree');
     } catch (err) {
+      const { ToolTreeFilterError } = await import('../../cli/lib/tool-tree.js');
+      if (err instanceof ToolTreeFilterError) {
+        // @sync-invariant none:input-shape an unknown filter on a read-only query; it writes no synced row
+        return lafsError(
+          'E_NOT_FOUND',
+          err.message,
+          'tool-tree',
+          err.suggestion
+            ? 'cleo ops --tree --' + err.field + ' ' + err.suggestion
+            : 'cleo ops --tree --detail names   lists every domain and command',
+          { field: err.field, suggestion: err.suggestion ?? null, retryable: false },
+        );
+      }
       // @sync-invariant none:local-only the tool tree is built from local source; this report writes no synced row
       return lafsError('E_INTERNAL', err instanceof Error ? err.message : String(err), 'tool-tree');
     }

@@ -15,7 +15,8 @@
  * each command's source block (see generate-command-manifest.mjs).
  *
  * Detail levels keep the default small enough for an agent context:
- *   names  paths, operation keys and MCP tool names (about 70 KB; the default)
+ *   full   (the default) descriptions, args, tiers, params, examples and CLI-operation links
+ *   names  opt-in minimal mode: paths, operation keys and MCP tool names
  *   index  plus one-line descriptions and CLI links (about 150 KB)
  *   full   plus args, usage lines, params and worked examples (about 880 KB;
  *          slice it with domain or command)
@@ -29,7 +30,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ArgsDef, CommandDef } from 'citty';
 import { OPERATIONS } from '../../dispatch/registry.js';
-import { COMMAND_MANIFEST } from '../generated/command-manifest.js';
+// T14857: the dispatch table is its own generated module; the startup manifest
+// does not carry it, so importing it here adds nothing to any other command.
+import { COMMAND_TOOL_INDEX as COMMAND_MANIFEST } from '../generated/command-dispatches.js';
 
 /** Schema identifier carried by every tree. Bump on a breaking shape change. */
 export const TOOL_TREE_SCHEMA = 'cleo.tool-tree/v1';
@@ -140,7 +143,7 @@ export interface ToolTreeOptions {
   command?: string;
   /** Keep only MCP-exposed operations; drops the CLI tree. */
   mcpOnly?: boolean;
-  /** Detail level; defaults to 'names' (the cheapest complete inventory). */
+  /** Detail level; defaults to 'full' (descriptions, args, tier, params, links). */
   detail?: ToolTreeDetail;
   /** Version string stamped into the tree. */
   cleoVersion?: string;
@@ -253,6 +256,62 @@ async function walkCommand(
   }
 }
 
+/** Edit distance, for the closest-match suggestion. */
+function editDistance(a: string, b: string): number {
+  const row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0] ?? 0;
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cur = row[j] ?? 0;
+      row[j] = Math.min(cur + 1, (row[j - 1] ?? 0) + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = cur;
+    }
+  }
+  return row[b.length] ?? 0;
+}
+
+/** Thrown for an unknown --domain or --command filter. Not retryable as given. */
+export class ToolTreeFilterError extends Error {
+  /** The filter that did not match. */
+  readonly field: 'domain' | 'command';
+  /** The closest valid value, when one is close enough to suggest. */
+  readonly suggestion: string | undefined;
+  /** Never retryable unchanged: the same filter fails the same way. */
+  readonly retryable = false;
+  constructor(field: 'domain' | 'command', value: string, suggestion: string | undefined) {
+    super(
+      'Unknown ' +
+        field +
+        " '" +
+        value +
+        "'" +
+        (suggestion ? "; did you mean '" + suggestion + "'?" : ''),
+    );
+    this.name = 'ToolTreeFilterError';
+    this.field = field;
+    this.suggestion = suggestion;
+  }
+}
+
+function unknownFilter(
+  field: 'domain' | 'command',
+  value: string,
+  valid: readonly string[],
+): ToolTreeFilterError {
+  let best: string | undefined;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const v of valid) {
+    const d = v.startsWith(value) || value.startsWith(v) ? 0 : editDistance(value, v);
+    if (d < bestDistance) {
+      best = v;
+      bestDistance = d;
+    }
+  }
+  const close = best !== undefined && bestDistance <= Math.max(2, Math.floor(value.length / 2));
+  return new ToolTreeFilterError(field, value, close ? best : undefined);
+}
+
 /**
  * Build the whole tool tree.
  *
@@ -264,7 +323,7 @@ export async function buildToolTree(options: ToolTreeOptions = {}): Promise<Tool
   const { operationToToolName, CLEO_RPC_REMOTE_OPERATIONS } = await import(
     '@cleocode/runtime/gateway/mcp'
   );
-  const detail: ToolTreeDetail = options.detail ?? 'names';
+  const detail: ToolTreeDetail = options.detail ?? 'full';
   const remote = new Set<string>(CLEO_RPC_REMOTE_OPERATIONS);
 
   // CLI-to-operation links come from the generated manifest (top-level only).
@@ -324,6 +383,17 @@ export async function buildToolTree(options: ToolTreeOptions = {}): Promise<Tool
     seenIds.add(id);
     return true;
   });
+
+  // An unknown --domain or --command is an error with the closest match, not an
+  // empty tree an agent would read as "nothing here" (T14857 review).
+  if (options.domain) {
+    const domains: string[] = [...new Set(unique.map((o): string => o.op.domain))].sort();
+    if (!domains.includes(options.domain)) throw unknownFilter('domain', options.domain, domains);
+  }
+  if (options.command) {
+    const names = COMMAND_MANIFEST.map((e) => e.name).sort();
+    if (!names.includes(options.command)) throw unknownFilter('command', options.command, names);
+  }
 
   let kept = unique;
   if (options.domain) kept = kept.filter((o) => o.op.domain === options.domain);

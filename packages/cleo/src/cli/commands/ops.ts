@@ -46,7 +46,7 @@ export const opsCommand = defineCommand({
     detail: {
       type: 'string',
       description:
-        'With --tree: names (default: paths, operation keys, MCP tool names), index (plus one-line descriptions and CLI links) or full (plus args, params, examples; large, slice it with --domain or --command)',
+        'With --tree: full (default: descriptions, args, tiers, params, examples, CLI links; slice with --command or --domain), index (one-line descriptions and links) or names (paths, keys, MCP tool names only; slice it with --domain or --command)',
     },
     tier: {
       type: 'string',

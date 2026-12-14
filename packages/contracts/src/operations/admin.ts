@@ -1458,7 +1458,7 @@ export interface AdminToolTreeParams {
   command?: string;
   /** Keep only MCP-exposed operations and drop the CLI tree. */
   mcpOnly?: boolean;
-  /** Detail level: names (default), index or full. */
+  /** Detail level: full (default), index or names. */
   detail?: 'names' | 'index' | 'full';
 }
 

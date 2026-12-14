@@ -10,7 +10,8 @@ Agents looked up --help 747 times in a week of Mac mini transcripts. One call no
 - New operation admin.tool-tree (query, tier 0, mcpExposed, served over the hosted cleo-rpc
   allowlist). CLEO_RPC_REMOTE_OPERATIONS goes from 51 to 52, stdio tools/list from 52 to 53.
 - cleo ops --tree [--detail names|index|full] [--domain d] [--command c] [--mcp-only]; the default
-  names detail is about 70 KB, full is sliced with --command or --domain.
+  is full detail (descriptions, args, tiers, params, links); names is an opt-in ~70 KB map.
+  An unknown filter errors with retryable:false and a closest-match suggestion.
 - The command manifest records, per command, the registry operations it dispatches to
   (dispatches), so the tree links commands to operations and MCP tool names.
 - gaps lists commands with no operation, operations with no command, operations off MCP by domain

@@ -12,8 +12,8 @@
 
 import { describe, expect, it } from 'vitest';
 import { OPERATIONS } from '../../dispatch/registry.js';
-import { COMMAND_MANIFEST } from '../generated/command-manifest.js';
-import { buildToolTree, oneLine, TOOL_TREE_SCHEMA } from '../lib/tool-tree.js';
+import { COMMAND_TOOL_INDEX as COMMAND_MANIFEST } from '../generated/command-dispatches.js';
+import { buildToolTree, oneLine, TOOL_TREE_SCHEMA, ToolTreeFilterError } from '../lib/tool-tree.js';
 
 describe('buildToolTree', () => {
   it('stamps the schema and a version, and is byte-identical on a second call', async () => {
@@ -127,10 +127,11 @@ describe('buildToolTree', () => {
     expect(mcp.operations.every((o) => o.mcpTool !== undefined)).toBe(true);
   });
 
-  it('keeps the default small and the detail levels strictly nested', async () => {
-    const names = await buildToolTree();
+  it('defaults to full detail and keeps names as an opt-in minimal mode', async () => {
+    const def = await buildToolTree({ command: 'review' });
+    const names = await buildToolTree({ detail: 'names' });
     const index = await buildToolTree({ detail: 'index' });
-    const full = await buildToolTree({ detail: 'full', command: 'review' });
+    expect(def.detail).toBe('full');
     expect(names.detail).toBe('names');
     expect(names.cli[0]?.description).toBeUndefined();
     expect(names.operations[0]?.description).toBeUndefined();
@@ -140,10 +141,59 @@ describe('buildToolTree', () => {
     expect(top?.description).toBeTruthy();
     expect(top?.description?.length).toBeLessThanOrEqual(80);
     expect(index.cli.find((c) => c.path === 'review verdict')?.description).toBeUndefined();
-    // full: args and a usage line, with required flags marked.
-    const verdict = full.cli.find((c) => c.path === 'review verdict');
+    // default (full): args and a usage line, with required flags marked.
+    const verdict = def.cli.find((c) => c.path === 'review verdict');
     expect(verdict?.usage).toMatch(/^cleo review verdict/);
     expect(verdict?.args?.some((a) => a.name === 'task')).toBe(true);
+  });
+
+  it('the default tree carries descriptions, args, tiers, params and op links (AC1 coverage)', async () => {
+    const tree = await buildToolTree();
+    const ops = tree.operations;
+    const withDesc = ops.filter((o) => (o.description ?? '').length > 0).length;
+    const withTier = ops.filter((o) => typeof o.tier === 'number').length;
+    const withParams = ops.filter((o) => (o.params?.length ?? 0) > 0).length;
+    const withLinks = ops.filter((o) => (o.cli?.length ?? 0) > 0).length;
+    const cmdDesc = tree.cli.filter((c) => (c.description ?? '').length > 0).length;
+    const cmdArgs = tree.cli.filter((c) => (c.args?.length ?? 0) > 0).length;
+    for (const n of [withDesc, withTier, withParams, withLinks, cmdDesc, cmdArgs]) {
+      expect(n).toBeGreaterThan(0);
+    }
+    // Every operation has a tier and a description; the registry requires both.
+    expect(withTier).toBe(ops.length);
+    expect(withDesc).toBe(ops.length);
+  });
+
+  it('credits docs.* dispatches to the docs command, not the first command in docs.ts (AC2)', async () => {
+    const docs = COMMAND_MANIFEST.find((e) => e.name === 'docs');
+    expect(docs?.dispatches).toEqual(
+      expect.arrayContaining(['docs.add', 'docs.fetch', 'docs.list']),
+    );
+    const llm = COMMAND_MANIFEST.find((e) => e.name === 'llm-output');
+    expect(llm?.dispatches.some((k) => k === 'docs.add' || k === 'docs.list')).toBe(false);
+    const tree = await buildToolTree({ detail: 'names' });
+    expect(tree.gaps.cliWithoutOperation).not.toContain('docs');
+    const add = (await buildToolTree({ domain: 'docs' })).operations.find(
+      (o) => o.key === 'docs.add',
+    );
+    expect(add?.cli).toContain('docs');
+  });
+
+  it('rejects an unknown --domain or --command with retryable:false and the closest match', async () => {
+    await expect(buildToolTree({ domain: 'taks' })).rejects.toMatchObject({
+      name: 'ToolTreeFilterError',
+      field: 'domain',
+      suggestion: 'tasks',
+      retryable: false,
+    });
+    await expect(buildToolTree({ command: 'reviw' })).rejects.toMatchObject({
+      field: 'command',
+      suggestion: 'review',
+      retryable: false,
+    });
+    const err = await buildToolTree({ command: 'zzzzzzzzzzzz' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ToolTreeFilterError);
+    expect((err as ToolTreeFilterError).suggestion).toBeUndefined();
   });
 
   it('full detail carries params and worked examples for an operation', async () => {
