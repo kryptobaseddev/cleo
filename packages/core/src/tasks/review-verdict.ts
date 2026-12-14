@@ -530,6 +530,7 @@ export interface ReviewAuthorFallback {
     Partial<Pick<TaskAuditLogRow, 'actor'>>)[];
 }
 
+/**
  * One identity key for the author/self-review comparison (T14852): NFKC first (full-width
  * letters become ASCII), then a trailing `@host` is dropped (`cleo-dev@mac-mini` is `cleo-dev`),
  * lowercased, Cyrillic and Greek look-alikes folded to Latin, and every remaining
