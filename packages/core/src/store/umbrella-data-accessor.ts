@@ -24,6 +24,7 @@ import type {
   NexusAccessor,
   QueryTasksResult,
   Session,
+  SessionCountFilter,
   SessionLoadFilter,
   Task,
   TaskAuditLogQuery,
@@ -191,6 +192,10 @@ export class UmbrellaDataAccessor implements DataAccessor {
 
   async loadSessions(filter?: SessionLoadFilter): Promise<Session[]> {
     return (await this.tasks()).loadSessions(filter);
+  }
+
+  async countSessions(filter?: SessionCountFilter): Promise<number> {
+    return (await this.tasks()).countSessions(filter);
   }
 
   async saveSessions(sessions: Session[]): Promise<void> {
