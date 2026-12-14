@@ -138,7 +138,22 @@ export interface NexusRelayJwk {
   x: string;
   /** `retired` keys stay published (verify only) during a rotation overlap. */
   status?: 'active' | 'retired';
+  /**
+   * G11: the organization this key may sign for. `*` (or absent, an older Nexus) = the deployment's shared key, not
+   * org-bound. An organization id = a per-org host key, valid only for that org.
+   */
+  org_id?: string;
+  /** The org slug of a per-org key: it may only sign as the host `nexus-<org_slug>`. */
+  org_slug?: string;
 }
+
+/** G11: what a published key is bound to. `orgId === NEXUS_KEY_ANY_ORG` means not bound. */
+export interface NexusKeyOrgBinding {
+  orgId: string;
+  orgSlug?: string;
+}
+/** `org_id` of the deployment's shared (not org-bound) Nexus relay key. */
+export const NEXUS_KEY_ANY_ORG = '*';
 
 /** The minimal readable-stream reader the key-set fetch consumes. */
 export interface NexusBodyReader {
@@ -248,7 +263,13 @@ export interface NexusCleoRpcVerifiers {
    * so a key-set outage defers requests instead of refusing them. A key set
    * that loaded with no usable keys yields `[]` (nobody is trusted).
    */
-  getSenderKeyIds(): Promise<string[]>;
+  getSenderKeyIds(forOrg?: { orgId: string }): Promise<string[]>;
+  /**
+   * G11: the org binding of the published key an envelope's `sig.key` names (its kid, Nexus fp or AgentMBX fp), or
+   * `null` when no published key has that id. Throws {@link CleoRpcKeySourceUnavailableError} like
+   * {@link getSenderKeyIds}.
+   */
+  getSenderKeyBinding(senderKeyId: string): Promise<NexusKeyOrgBinding | null>;
   /** Verify one compact JWS of the given `typ` (header, signature, iss, time claims). */
   verifyCompact(token: string, typ: NexusCleoRpcTyp): Promise<NexusJwsResult>;
   /** Force a key-set fetch now (still rate-limited). True when a fresh set was loaded. */
@@ -384,6 +405,45 @@ export function parseNexusRelayKeySet(body: unknown): Map<string, KeyObject> | n
 }
 
 /**
+ * G11: the org binding of each published key, by kid. A key with no `org_id` (an older Nexus) is the shared key.
+ * A malformed binding (a non-string org_id, an org_slug that is not a host-safe slug) binds the key to nobody
+ * (`orgId: ''`), so it is trusted for no org.
+ *
+ * @param body - The decoded JSON body of `nexus-relay-keys.json`.
+ * @returns kid -> binding (keys that parseNexusRelayKeySet drops are still listed; callers join on kid).
+ */
+export function parseNexusRelayKeyBindings(body: unknown): Map<string, NexusKeyOrgBinding> {
+  const out = new Map<string, NexusKeyOrgBinding>();
+  if (!isRecord(body) || !Array.isArray(body.keys)) return out;
+  const dup = new Set<string>();
+  for (const k of body.keys.slice(0, MAX_KEYS)) {
+    if (!isRecord(k) || !isNonEmpty(k.kid)) continue;
+    if (out.has(k.kid)) dup.add(k.kid);
+    let orgId: string;
+    if (k.org_id === undefined) orgId = NEXUS_KEY_ANY_ORG;
+    else if (isNonEmpty(k.org_id) && k.org_id.length <= 64) orgId = k.org_id;
+    else orgId = '';
+    const slug = k.org_slug;
+    if (
+      slug !== undefined &&
+      !(typeof slug === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/.test(slug))
+    ) {
+      out.set(k.kid, { orgId: '' });
+      continue;
+    }
+    out.set(k.kid, { orgId, ...(typeof slug === 'string' ? { orgSlug: slug } : {}) });
+  }
+  for (const kid of dup) out.set(kid, { orgId: '' });
+  return out;
+}
+
+/** G11: may a key with this binding speak for the org this host serves? */
+export function nexusKeyBoundToOrg(b: NexusKeyOrgBinding | undefined, orgId: string): boolean {
+  if (!b || b.orgId === '') return false;
+  return b.orgId === NEXUS_KEY_ANY_ORG || b.orgId === orgId;
+}
+
+/**
  * Build Nexus-backed verifiers for `cleo-rpc` confirm tickets and mutation grants.
  *
  * @param options - Nexus URL, optional key-set URL, `fetch`, clock, cache and skew settings.
@@ -427,6 +487,7 @@ export function createNexusCleoRpcVerifiers(
   const skew = Math.max(0, options.clockSkewSeconds ?? NEXUS_JWS_DEFAULT_SKEW_SECONDS);
 
   let keys: Map<string, KeyObject> = new Map();
+  let bindings: Map<string, NexusKeyOrgBinding> = new Map();
   /** When the current key set was loaded; null before the first success. */
   let loadedAt: number | null = null;
   /** When the last fetch started; drives the refresh rate limit. */
@@ -453,9 +514,11 @@ export function createNexusCleoRpcVerifiers(
       });
       if (!res.ok) throw new Error('key set fetch failed with HTTP ' + res.status);
       const text = await readNexusBodyCapped(res, NEXUS_JWKS_MAX_BODY_BYTES);
-      const parsed = parseNexusRelayKeySet(JSON.parse(text) as unknown);
+      const decoded = JSON.parse(text) as unknown;
+      const parsed = parseNexusRelayKeySet(decoded);
       if (!parsed) throw new Error('key set body is not { keys: [...] }');
       keys = parsed;
+      bindings = parseNexusRelayKeyBindings(decoded);
       loadedAt = now();
       return true;
     } finally {
@@ -625,12 +688,21 @@ export function createNexusCleoRpcVerifiers(
     async getAllowedSenderKeyIds(): Promise<string[]> {
       return [...(await currentKeys()).keys()];
     },
-    async getSenderKeyIds(): Promise<string[]> {
+    async getSenderKeyIds(forOrg?: { orgId: string }): Promise<string[]> {
       const out = new Set<string>();
       for (const [kid, key] of await loadedKeys()) {
+        // G11: a key bound to another org is not a sender for this host's org.
+        if (forOrg && !nexusKeyBoundToOrg(bindings.get(kid), forOrg.orgId)) continue;
         for (const id of nexusRelaySenderKeyIds(kid, key)) out.add(id);
       }
       return [...out];
+    },
+    async getSenderKeyBinding(senderKeyId: string): Promise<NexusKeyOrgBinding | null> {
+      for (const [kid, key] of await loadedKeys()) {
+        if (nexusRelaySenderKeyIds(kid, key).includes(senderKeyId))
+          return bindings.get(kid) ?? null;
+      }
+      return null;
     },
   };
 }

@@ -4,11 +4,11 @@ Sessions track work context across agent interactions.
 
 ## Multi-Session Requirements
 
-**CRITICAL: Multi-session requires BOTH flags:**
+**Multi-session is scoped per agent handle (`--agent <handle>`).** `--scope` and `--name` are optional (T14864): `--scope` defaults to `global`, `--name` to the `--agent` handle (or `CLEO_AGENT_ID`), and `--note "<text>"` records a note on the session. Explicit values win.
 
 ```bash
-ct session start --scope epic:T001 --auto-focus --name "Name"
-#                ^^^^^^^^^^^^^^^^^ REQUIRED     ^^^^^^^^^^^^^ REQUIRED
+ct session start --agent worker-1 --note "picking up T001"
+ct session start --scope epic:T001 --auto-focus --name "Name"   # explicit scope and name still work
 ```
 
 ## CLI Session Protocol
@@ -67,6 +67,16 @@ dispatch released. It never selects a lead (named by a lead record, spawned
 for an epic or saga, or the spawner of other sessions) or a human session,
 and takes no backup snapshot. Every `session gc` skips the caller's own
 session and any session active in the last hour.
+
+When `cleo doctor` warns `store_size`, move old session debrief/handoff
+payloads out of `cleo.db` into a JSONL file; nothing is deleted and handoff
+entries are untouched:
+
+```bash
+cleo session archive --dry-run          # list only; writes nothing
+cleo session archive [--vacuum]         # ended sessions >30d old, keeps the newest 50
+cleo session archive-restore <file>     # undo: put the payloads back
+```
 
 To end many stale sessions of any kind without deleting them (`session gc`
 also removes old ended sessions), bulk-end by idle age:

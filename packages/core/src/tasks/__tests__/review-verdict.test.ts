@@ -8,7 +8,11 @@
  * @task T14122
  */
 
-import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { ReviewVerdict, Task } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -19,6 +23,11 @@ import {
   type TestDbEnv,
 } from '../../store/__tests__/test-db-helper.js';
 import { addTask } from '../add.js';
+import {
+  CONFUSABLES_DATA,
+  CONFUSABLES_SOURCE_SHA256,
+  CONFUSABLES_VERSION,
+} from '../confusables.generated.js';
 import { checkPrTaskLinkage, reviewedDirectiveLinkage } from '../evidence.js';
 import { approvePr } from '../review-approve.js';
 import {
@@ -1648,15 +1657,17 @@ describe('identityKey folding (T14859)', () => {
     expect(identityKey('')).toBe('');
   });
 
-  it('the table drops п г η γ, which are not look-alikes, and folds н to h', () => {
+  it('T14885: the generated UTS #39 table decides look-alikes, not a hand-picked list', () => {
+    // UTS #39 maps г→r, γ→y and η→n, so they fold; п maps to π, not n, so it does not.
+    expect(identityKey('\u0433')).toBe('r');
+    expect(identityKey('\u03B3')).toBe('y');
+    expect(identityKey('\u03B7')).toBe('n');
     expect(identityKey('\u043F')).not.toBe('n');
-    expect(identityKey('\u0433')).not.toBe('r');
-    expect(identityKey('\u03B7')).not.toBe('n');
-    expect(identityKey('\u03B3')).not.toBe('y');
     expect(identityKey('\u043F\u0433')).not.toBe('');
     expect(identityKey('\u043Deo')).toBe('heo');
     expect(identityKey('\u0441leo-dev')).toBe('cleodev');
   });
+
   it('a handle that keeps a non-Latin letter after folding is not reduced to its Latin letters or digits', () => {
     // Review of #3114: 全栈-1, 测试-1 and 1 all folded to '1'; иван folded to 'bah'.
     expect(identityKey('\u5168\u6808-1')).not.toBe('1');
@@ -1826,5 +1837,92 @@ describe('identityKey (T14850 B5)', () => {
     expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: 'CleoDev@mac' })).toBe(true);
     expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: null })).toBe(false);
     expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: 'agentmbx-dev' })).toBe(false);
+  });
+});
+
+describe('identityKey folds through the UTS #39 confusables table (T14885)', () => {
+  it('folds capital Greek Ι and Cyrillic І to i, like ASCII I, so a capital-I spoof is refused (T14885 review)', () => {
+    expect(identityKey('\u0399van-dev')).toBe(identityKey('Ivan-dev'));
+    expect(identityKey('\u0406van-dev')).toBe(identityKey('Ivan-dev'));
+    expect(identityKey('\u03B9van-dev')).toBe(identityKey('Ivan-dev'));
+    expect(identityKey('\u0456van-dev')).toBe(identityKey('Ivan-dev'));
+  });
+  it('folds look-alikes from scripts the old table missed', () => {
+    // Armenian օ, Cherokee Ꭺ, dotless ı, small-capital ᴄ, Latin alpha ɑ.
+    expect(identityKey('cle\u0585-dev')).toBe('cleodev');
+    expect(identityKey('\u13AAgent')).toBe('agent');
+    expect(identityKey('cl\u0131o')).toBe(identityKey('clio'));
+    expect(identityKey('\u1D04leo-dev')).toBe('cleodev');
+    expect(identityKey('\u0251gent')).toBe('agent');
+    // ʼ (a modifier letter) folds to an apostrophe, which the key drops.
+    expect(identityKey('cleo\u02BCdev')).toBe('cleodev');
+  });
+
+  it('strips the Hangul fillers and other default-ignorable characters as invisible', () => {
+    for (const filler of ['\u3164', '\u115F', '\u1160', '\uFFA0', '\u034F', '\uFE0F']) {
+      expect(identityKey('cleo' + filler + '-dev')).toBe('cleodev');
+    }
+    // A handle made only of fillers folds to nothing, so it can never match a reviewer.
+    expect(identityKey('\u3164\u3164')).toBe('');
+  });
+
+  it('a look-alike author spelled with the new characters is refused as reviewer', () => {
+    const authors = { sessionIds: ['ses_a'], agentIds: ['cleo-dev'] };
+    for (const spoof of ['cle\u0585-dev', '\u1D04leo-dev', 'cleo\u3164-dev', 'cleo\u02BC-dev']) {
+      expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: spoof })).toBe(true);
+    }
+    expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: 'agentmbx-dev' })).toBe(false);
+  });
+
+  it('the committed table is byte-for-byte the generator output for the vendored UTS #39 source (T14885 review nit)', async () => {
+    // The metadata above is only a format check. Regenerate from the vendored confusables.txt
+    // with the generator itself and compare, so a hand edit or a stale table fails here.
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const vendored = readFileSync(path.join(here, 'fixtures/confusables-uts39.txt'));
+    expect(createHash('sha256').update(vendored).digest('hex')).toBe(CONFUSABLES_SOURCE_SHA256);
+    const generator = path.resolve(here, '../../../../../scripts/generate-confusables.mjs');
+    const { renderConfusables } = (await import(pathToFileURL(generator).href)) as {
+      renderConfusables: (raw: Buffer) => string;
+    };
+    // The generator writes JSON double quotes; the committed file is what biome check --write
+    // makes of that output, so format a scratch copy beside it the same way before comparing.
+    const scratch = path.join(here, '../confusables.regen-check.generated.ts');
+    let formatted: string;
+    try {
+      writeFileSync(scratch, renderConfusables(vendored));
+      execFileSync('npx', ['biome', 'check', '--write', scratch], {
+        cwd: path.resolve(here, '../../../../..'),
+        stdio: 'pipe',
+      });
+      formatted = readFileSync(scratch, 'utf8');
+    } finally {
+      rmSync(scratch, { force: true });
+    }
+    const committed = readFileSync(path.join(here, '../confusables.generated.ts'), 'utf8');
+    expect(committed).toBe(formatted);
+  });
+
+  it('the table is the generated UTS #39 data, not a hand-picked list', () => {
+    expect(CONFUSABLES_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(CONFUSABLES_SOURCE_SHA256).toMatch(/^[0-9a-f]{64}$/);
+    expect(CONFUSABLES_DATA.split('\n').length).toBeGreaterThan(6000);
+  });
+
+  it('the generated table is typed as string, so its declaration does not repeat the 6,704 entries (Core Bundle Budget, T14885 review)', () => {
+    // Without the annotation tsc writes the whole literal into the .d.ts with non-ASCII
+    // characters escaped as \\uXXXX, which made the .d.ts 109 KB and put dist over 46 MB.
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const source = readFileSync(path.join(here, '../confusables.generated.ts'), 'utf8');
+    expect(source).toContain('export const CONFUSABLES_DATA: string =');
+    const generator = readFileSync(
+      path.resolve(here, '../../../../../scripts/generate-confusables.mjs'),
+      'utf8',
+    );
+    expect(generator).toContain('export const CONFUSABLES_DATA: string = ');
+    const dts = path.resolve(here, '../../../../dist/tasks/confusables.generated.d.ts');
+    if (existsSync(dts)) {
+      expect(readFileSync(dts, 'utf8')).toContain('CONFUSABLES_DATA: string;');
+      expect(statSync(dts).size).toBeLessThan(5000);
+    }
   });
 });

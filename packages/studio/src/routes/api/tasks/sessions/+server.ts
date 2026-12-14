@@ -19,6 +19,7 @@
 import { listSessions } from '@cleocode/core/sessions';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { json } from '@sveltejs/kit';
+import { parseSessionLimit } from '$lib/tasks/session-limit.js';
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = async ({ locals, url }) => {
@@ -27,7 +28,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     return json({ error: 'tasks.db unavailable' }, { status: 503 });
   }
 
-  const limit = Math.min(Number(url.searchParams.get('limit') ?? '50'), 200);
+  const limit = parseSessionLimit(url.searchParams.get('limit'));
 
   try {
     const sessions = await listSessions(ctx.projectPath, { limit });

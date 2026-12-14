@@ -311,6 +311,9 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         String(result.error?.code ?? 'E_INTERNAL'),
         result.error?.message ?? 'Unknown error',
         'show',
+        // T14856: keep the typed error's next step (e.g. the E_HEAP_PRESSURE archive fix).
+        result.error?.fix,
+        result.error?.details as Record<string, unknown> | undefined,
       );
     }
     // Non-debrief path: require data. Debrief returns opaque shape — no null check needed.
@@ -328,6 +331,9 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         String(result.error?.code ?? 'E_INTERNAL'),
         result.error?.message ?? 'Unknown error',
         'find',
+        // T14856: keep the typed error's next step (e.g. the E_HEAP_PRESSURE archive fix).
+        result.error?.fix,
+        result.error?.details as Record<string, unknown> | undefined,
       );
     }
     return lafsSuccess({ sessions: result.data ?? [] }, 'find');
@@ -358,9 +364,7 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
   // bindSession (process-scoped context, requires scope-string parsing) — ADR-058
   start: async (params: SessionOps['start'][0]) => {
     const projectRoot = getProjectRoot();
-    if (!params.scope) {
-      return lafsError('E_INVALID_INPUT', 'scope is required', 'start');
-    }
+    // T14864: scope defaults to global in the engine; nothing is required here.
     const result = await coreOps.start(params);
 
     if (!result.success) {
@@ -396,7 +400,7 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
 
     // T4959: Bind session to process-scoped context
     try {
-      const scopeParts = params.scope.split(':');
+      const scopeParts = (params.scope?.trim() ? params.scope.trim() : 'global').split(':');
       bindSession({
         sessionId,
         scope: {
@@ -570,6 +574,9 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         String(result.error?.code ?? 'E_INTERNAL'),
         result.error?.message ?? 'Unknown error',
         'adopt',
+        // T14856: keep the typed error's next step (e.g. the E_HEAP_PRESSURE archive fix).
+        result.error?.fix,
+        result.error?.details as Record<string, unknown> | undefined,
       );
     }
     if (!result.data) {

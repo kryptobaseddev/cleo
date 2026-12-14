@@ -54,6 +54,7 @@ import { create as tarCreate, extract as tarExtract } from 'tar';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decryptGlobal, encryptGlobal } from '../../crypto/credentials.js';
 import { _resetDeviceIdCacheForTests } from '../../llm/stable-device-id.js';
+import { getProjectRoot } from '../../project-scope.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -4009,6 +4010,35 @@ describe('cloud vault round 4 (#1773)', () => {
     expect(read(b, 'project-info.json')).toBe(info);
   });
 
+  it('a project restored with --into resolves as a project from that directory, and not from another one (T14901 AC3)', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    const { result } = await restoreOntoB(b);
+    expect(result.status).toBe('restored');
+    expect(path.resolve(result.target)).toBe(path.resolve(b.root));
+    const keep = { ...process.env };
+    try {
+      // A fresh process: no CLEO_DIR / CLEO_ROOT pin, only the working directory decides.
+      for (const k of ['CLEO_DIR', 'CLEO_ROOT', 'CLEO_PROJECT_ROOT']) delete process.env[k];
+      expect(path.resolve(getProjectRoot(result.target))).toBe(path.resolve(b.root));
+      expect(path.resolve(getProjectRoot(path.join(result.target, 'sub')))).toBe(
+        path.resolve(b.root),
+      );
+      const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'cleo-t14901-elsewhere-'));
+      try {
+        // The failure the "Next: cd" step exists for: any other directory is not the project.
+        expect(() => getProjectRoot(elsewhere)).toThrow(/Not inside a CLEO project/);
+      } finally {
+        fs.rmSync(elsewhere, { recursive: true, force: true });
+      }
+    } finally {
+      for (const k of ['CLEO_DIR', 'CLEO_ROOT', 'CLEO_PROJECT_ROOT']) {
+        if (keep[k] === undefined) delete process.env[k];
+        else process.env[k] = keep[k];
+      }
+    }
+  });
+
   it('R5PROBE-1: on a machine without git, an edit to a marked file is a local change (T13038)', async () => {
     const { a, b } = await twoMachines();
     write(a, 'adrs/tracked.md', 'v1\n');
@@ -4306,12 +4336,12 @@ describe('cloud vault on a stream the change journal writes (segment/v3, checkpo
     expect(behind.fix).toContain('cleo cloud pull');
     expect(behind.fix).toContain('change journal (`sync.push`)');
     expect(behind.fix).not.toContain('--force');
-    // This build has `sync.push` unreleased, so `cleo sync enable push` refuses here: the remedy
-    // names the upgrade, never the enable step it would refuse (T13851).
-    expect(UNRELEASED_FLAGS.has('sync.push')).toBe(true);
+    // This build ships `sync.push` (T13549), so the remedy names the enable step it can run and
+    // never a self-update that would loop (T13851, T13856).
+    expect(UNRELEASED_FLAGS.has('sync.push')).toBe(false);
     expect(behind.fix).not.toContain('cleo self-update');
-    expect(behind.fix).not.toContain('cleo sync enable push');
-    expect(behind.fix).toContain('no released CLEO can push to it yet');
+    expect(behind.fix).toContain('cleo sync enable push');
+    expect(behind.fix).not.toContain('no released CLEO can push to it yet');
     const refused = await failure(on(a, () => pushNexusVault(vopts(a, { force: true }))));
     expect(refused.code).toBe('E_NEXUS_VAULT_STREAM_UPGRADED');
     expect(refused.message).toContain('checkpoint/v3');
@@ -5006,6 +5036,8 @@ describe('guided first run against the fake server (T13102)', () => {
         consent: 'yes',
         deviceId: DEVICE_B,
         link: sameIdLinkResult(b),
+        // The restore alone; login's sync step (T13549) is covered in nexus-first-run.test.
+        readAutoSync: async () => false,
       }),
     );
     expect(result.state).toBe('restored');
@@ -5704,7 +5736,10 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
    * A machine whose project store is a real cleo.db with capture and seal on, bound and linked.
    * Device A by default; device B attaches to the project A registered.
    */
-  async function journalMachine(device: 'a' | 'b' = 'a'): Promise<{ m: Machine; dbPath: string }> {
+  async function journalMachine(
+    device: 'a' | 'b' = 'a',
+    { bare = false }: { bare?: boolean } = {},
+  ): Promise<{ m: Machine; dbPath: string }> {
     const m =
       device === 'a'
         ? await machine('a', DEVICE_A, REPLICA_A)
@@ -5727,8 +5762,10 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       db.prepare(
         `INSERT INTO ${ROW_IDENTITY_META_TABLE} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
       ).run(ROW_IDENTITY_RECIPE_KEY, ROW_IDENTITY_RECIPE);
-      setCaptureEnabled(db, 'project', true, { schemaRoot: SYNC_JOURNAL });
-      setSyncFlag(db, 'sync.seal', true, { schemaRoot: SYNC_JOURNAL, allowUnreleased: true });
+      if (!bare) {
+        setCaptureEnabled(db, 'project', true, { schemaRoot: SYNC_JOURNAL });
+        setSyncFlag(db, 'sync.seal', true, { schemaRoot: SYNC_JOURNAL, allowUnreleased: true });
+      }
       return ensureProjectReplica(db, { dbPath, mode: 'live' }).replicaId;
     });
     m.replicaId = replicaId;
@@ -5760,6 +5797,56 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     return { b, bDb };
   }
 
+  it('released (T13549): login leaves a linked project syncing on A, and a second device that logs in joins', async () => {
+    const { m: a, dbPath: aDb } = await journalMachine('a', { bare: true });
+    const ra = await on(a, () =>
+      runNexusFirstRun({ ...vopts(a), consent: 'unattended', deviceId: DEVICE_A }),
+    );
+    expect(ra.state).toBe('already-linked');
+    const projectSyncWarning = (r: typeof ra) =>
+      r.warnings.filter(
+        (w) => w.code === 'W_NEXUS_FIRST_RUN_SYNC' && /project store/.test(w.message),
+      );
+    expect(projectSyncWarning(ra)).toEqual([]);
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+    await on(a, async () => {
+      const db = await storeOf(aDb);
+      expect(genesisCutOf(db, STREAM)).toBeDefined();
+      expect(isSyncFlagOn(db, 'sync.push', {})).toBe(true);
+      expect(isSyncFlagOn(db, 'sync.pull', {})).toBe(true);
+    });
+    const { m: b, dbPath: bDb } = await journalMachine('b', { bare: true });
+    const rb = await on(b, () =>
+      runNexusFirstRun({ ...vopts(b), consent: 'unattended', deviceId: DEVICE_B }),
+    );
+    expect(rb.state).toBe('already-linked');
+    expect(projectSyncWarning(rb)).toEqual([]);
+    // One stream, one genesis: B joined A's checkpoint instead of cutting its own.
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+    await on(b, async () => {
+      const db = await storeOf(bDb);
+      expect(isSyncFlagOn(db, 'sync.push', {})).toBe(true);
+      expect(isSyncFlagOn(db, 'sync.pull', {})).toBe(true);
+    });
+  });
+
+  it('released (T13549): enable push on a store with no sync flag turns capture, seal, push and pull on with its cut', async () => {
+    const { m, dbPath } = await journalMachine('a', { bare: true });
+    await on(m, async () => {
+      expect(isSyncFlagOn(await storeOf(dbPath), 'sync.capture', {})).toBe(false);
+    });
+    const r = await on(m, () => enableSyncPush(vopts(m)));
+    expect(r.status).toBe('enabled');
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      expect(genesisCutOf(db, STREAM)).toBe(r.cut);
+      for (const flag of ['sync.capture', 'sync.seal', 'sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(true);
+      }
+    });
+  });
+
   it('cuts the store and pushes a checkpoint/v3 genesis the server accepts; push turns on and the vault steps aside', async () => {
     const { m, dbPath } = await journalMachine();
     const r = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
@@ -5787,9 +5874,11 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect((await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })))).status).toBe(
       'already',
     );
-    const vault = await failure(on(m, () => pushNexusVault(vopts(m))));
-    expect(vault.code).toBe('E_NEXUS_VAULT_STREAM_UPGRADED');
-    expect(s.checkpoints).toHaveLength(1);
+    // With sync.push released and on, a vault push checkpoints the journal, never a vault delta
+    // that would count the store's changes twice (T12999, T13549).
+    const cutBefore = await on(m, async () => genesisCutOf(await storeOf(dbPath), STREAM));
+    await on(m, () => pushNexusVault(vopts(m)));
+    expect(await on(m, async () => genesisCutOf(await storeOf(dbPath), STREAM))).toBe(cutBefore);
     // A store that holds the journal checkpoint but forgot its cut joins it, never with a
     // second genesis (T13312).
     await on(m, async () => {
@@ -5916,8 +6005,11 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(cut).toBeDefined();
     expect(fs.readdirSync(path.join(m.root, '.cleo', 'sync-genesis')).sort()).toHaveLength(2);
     // Cut but not yet checkpointed: the vault must not push this store's changes as a delta either.
+    // With sync.push on, a vault push would checkpoint the journal; the stream has no journal
+    // checkpoint yet, so it is refused and writes nothing (T12999, T13549).
     const vault = await failure(on(m, () => pushNexusVault(vopts(m))));
-    expect(vault.code).toBe('E_NEXUS_VAULT_STREAM_UPGRADED');
+    expect(vault.code).toBe('E_NEXUS_VAULT_REFUSED');
+    expect(vault.message).toContain('is not a journal checkpoint');
     expect(fake.stream(STREAM).checkpoints).toHaveLength(0);
     // A write after the cut: it is not in the saved bundle, and stays for the journal.
     await on(m, async () => {
@@ -6171,10 +6263,10 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     const { m } = await journalMachine();
     const refused = await failure(on(m, () => cloudSync(vopts(m, { scope: 'project' }))));
     expect(refused.code).toBe('E_SYNC_DISABLED');
-    // This build has sync.push unreleased, where `cleo sync enable push` refuses (T13856).
-    expect(UNRELEASED_FLAGS.has('sync.push')).toBe(true);
-    expect(refused.fix).toBe(syncDisabledRemedy(false));
-    expect(refused.fix).not.toContain('cleo sync enable push');
+    // This build ships sync.push (T13549), where `cleo sync enable push` is the remedy (T13856).
+    expect(UNRELEASED_FLAGS.has('sync.push')).toBe(false);
+    expect(refused.fix).toBe(syncDisabledRemedy(true));
+    expect(refused.fix).toContain('cleo sync enable push');
   });
 
   it('S5-1: a store that synced a vault snapshot from before the journal genesis refuses to pull across it (T13306)', async () => {
@@ -7552,11 +7644,8 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
   });
 
-  it('refuses without the unreleased opt-in, on a journaled stream, and when the store and link name different replicas', async () => {
+  it('refuses when the store and link name different replicas', async () => {
     const { m } = await journalMachine();
-    expect((await failure(on(m, () => enableSyncPush(vopts(m))))).code).toBe(
-      'E_NEXUS_SYNC_REFUSED',
-    );
     const realReplica = m.replicaId;
     m.replicaId = REPLICA_A;
     fake.addProject(REMOTE_PROJECT, { [REPLICA_A]: DEVICE_A });
