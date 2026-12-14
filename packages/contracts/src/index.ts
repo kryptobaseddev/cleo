@@ -2089,6 +2089,10 @@ export {
 // Re-exported at top level so CLI dispatch can import without the `ops.` namespace hop.
 export type {
   CheckOps,
+  CheckReviewCheckParams,
+  CheckReviewCheckResult,
+  CheckReviewPacketParams,
+  CheckReviewVerdictParams,
   ComplianceMetrics,
   ValidateArchiveStatsParams,
   ValidateArchiveStatsResult,
