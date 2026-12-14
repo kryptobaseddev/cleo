@@ -965,6 +965,39 @@ export interface GraphIndexFreshness {
     /** Why the refresh ran, was skipped, or failed. */
     reason: string;
   };
+  /**
+   * Set when the answer was given from an index the stale policy would have
+   * refused (T14868): too many commits behind HEAD, or a target missing from a
+   * stale index. The answer stands with a `W_NEXUS_INDEX_STALE` warning; only
+   * `--require-fresh` refuses.
+   */
+  staleAnswer?: NexusStaleAnswer;
+}
+
+/** A detached background refresh started so the next query is fresh (T14868). */
+export interface NexusBackgroundRefresh {
+  /** Whether this call started one. */
+  started: boolean;
+  /** Pid of the refresh this call started. */
+  pid?: number;
+  /** Why it was started, or why not (one already running, `--no-refresh`, spawn failed). */
+  reason: string;
+}
+
+/** Why an answer came from an index the stale policy would have refused (T14868). */
+export interface NexusStaleAnswer {
+  /** Why the policy would have refused. */
+  reason: string;
+  /** Commits on the checked-out HEAD the index has not seen. */
+  commitsBehindHead: number | null;
+  /** The `nexus.freshness.maxCommitsBehind` threshold. */
+  maxCommitsBehind: number;
+  /** Files that differ from the index. */
+  staleFileCount: number;
+  /** Why the inline refresh did not make the index fresh enough; `null` when none was attempted. */
+  autoRefresh: string | null;
+  /** The background refresh that will make the next query fresh. */
+  backgroundRefresh: NexusBackgroundRefresh;
 }
 
 /**
@@ -996,6 +1029,8 @@ export interface NexusAnswerFreshness {
   missingPaths: string[];
   /** Why the generation has no communities (a budgeted run skipped them); `null` otherwise (T14016). */
   communitiesSkipped: string | null;
+  /** Present when the answer came from an index the stale policy would have refused (T14868). */
+  staleAnswer?: NexusStaleAnswer;
 }
 
 // ---------------------------------------------------------------------------
