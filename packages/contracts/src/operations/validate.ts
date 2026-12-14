@@ -5,6 +5,8 @@
  * grade, canon, workflow-compliance, verify-explain, and all protocol subtypes.
  */
 
+import type { ReviewJudgement, ReviewPacket, ReviewVerdict } from '../review-verdict.js';
+
 export type ValidationSeverity = 'error' | 'warning' | 'info';
 
 export interface ValidationViolation {
@@ -381,6 +383,73 @@ export type ValidateComplianceSyncResult = Record<string, unknown>;
 // ---------------------------------------------------------------------------
 
 /**
+ * Params for check.review.packet: the review packet for one task on a PR (T14879).
+ *
+ * @task T14879
+ */
+export interface CheckReviewPacketParams {
+  /** The PR number. */
+  prNumber: number;
+  /** The task whose criteria are judged. */
+  taskId: string;
+}
+
+/**
+ * Params for check.review.check: each criterion's review state on the PR head (T14879).
+ *
+ * @task T14879
+ */
+export interface CheckReviewCheckParams {
+  /** The PR number. */
+  prNumber: number;
+  /** Task ids, comma-separated. */
+  taskIds: string;
+  /** Only these criteria, comma-separated (default: the PR's Closes: line, else all). */
+  acs?: string;
+}
+
+/** Result of check.review.check (T14879). */
+export interface CheckReviewCheckResult {
+  /** The PR number. */
+  prNumber: number;
+  /** True when every claimed criterion has a met verdict on the current head. */
+  ready: boolean;
+  /** One judgement per task. */
+  checks: Array<ReviewJudgement & { taskId: string }>;
+}
+
+/**
+ * Params for check.review.verdict: record the caller's verdict on one criterion,
+ * under the caller's own session and bound to the PR head (T14879).
+ *
+ * @task T14879
+ */
+export interface CheckReviewVerdictParams {
+  /** The PR number. */
+  prNumber: number;
+  /** The task. */
+  taskId: string;
+  /** The criterion alias (AC1, AC2, ...). */
+  ac: string;
+  /** Whether the diff implements the criterion. */
+  verdict: 'met' | 'unmet';
+  /** What in the diff does or does not implement it. */
+  reason: string;
+  /** packetSha256 of the packet reviewed. */
+  packetSha256: string;
+  /** With met: the id of the earlier unmet verdict on this head it answers. */
+  answers?: string;
+  /** Record a shadow verdict that never counts toward a merge. */
+  shadow?: boolean;
+  /**
+   * The reviewing agent's id. Over cleo-rpc this is the authenticated caller's
+   * label, so the verdict is attributed to the remote caller and never to the
+   * host process's `CLEO_AGENT_ID`.
+   */
+  agent?: string;
+}
+
+/**
  * Typed operation record for the check domain.
  *
  * Maps each operation name (as dispatched by the registry — no domain prefix)
@@ -421,4 +490,7 @@ export type CheckOps = {
     ValidateWorkflowComplianceResult,
   ];
   readonly protocol: readonly [ValidateProtocolParams, ValidateProtocolResult];
+  readonly 'review.packet': readonly [CheckReviewPacketParams, ReviewPacket];
+  readonly 'review.check': readonly [CheckReviewCheckParams, CheckReviewCheckResult];
+  readonly 'review.verdict': readonly [CheckReviewVerdictParams, ReviewVerdict];
 };

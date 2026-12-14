@@ -374,6 +374,45 @@ describe('a spawned task is in flight and its lease holds a slot (T14133)', () =
     expect(state.reservations).toEqual([]);
   });
 
+  it('a successful spawn reports its lane: holders, queue and limits (T14805 follow-up)', async () => {
+    const spawned = await orchestrateSpawn('T901', undefined, TEST_ROOT, 0, true);
+    expect(spawned.success).toBe(true);
+    if (!spawned.success) throw new Error('expected a spawn');
+    const lane = (spawned.data as { lane?: Record<string, unknown> }).lane;
+    expect(lane).toMatchObject({
+      overridden: false,
+      holders: [],
+      queue: [],
+      maxPerLane: 2,
+      loadQueueThreshold: expect.any(Number),
+      load1: expect.any(Number),
+    });
+  });
+
+  it('a lane lock that cannot be had refuses the spawn as retryable, nothing claimed (T14805 follow-up)', async () => {
+    const { laneQueueFile } = await import('../lane-admission.js');
+    const lock = laneQueueFile(TEST_ROOT) + '.lock';
+    mkdirSync(join(lock, '..'), { recursive: true });
+    // A live holder: fresh (not stale), so the 5 s wait runs out.
+    writeFileSync(lock, '999999:held-by-another-spawn');
+    const result = await orchestrateSpawn('T901', undefined, TEST_ROOT, 0, true);
+    expect(result.success).toBe(false);
+    if (result.success) throw new Error('expected a refusal, not an ungated spawn');
+    expect(result.error.code).toBe('E_SPAWN_LANE_UNAVAILABLE');
+    expect(result.error.exitCode).toBe(75);
+    expect(result.error.details).toMatchObject({
+      retryable: true,
+      retryAfterMs: 30_000,
+      lockFile: lock,
+    });
+    expect(result.error.fix).toContain('Retry after 30s');
+    expect(result.error.fix).toContain('--override');
+    const { getTaskAccessor } = await import('../../store/data-accessor.js');
+    expect(
+      (await (await getTaskAccessor(TEST_ROOT)).loadSingleTask('T901'))?.claim,
+    ).toBeUndefined();
+  }, 20_000);
+
   it('an override without a reason of 10 characters is refused (T14805)', async () => {
     const result = await orchestrateSpawn(
       'T901',

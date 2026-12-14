@@ -118,6 +118,12 @@ export const NEXUS_ACCOUNT_ERROR_CODES = [
   'E_NEXUS_PROJECT_NOT_FOUND',
   /** Several of the account's projects have that name or label; the error lists them. */
   'E_NEXUS_PROJECT_AMBIGUOUS',
+  // Device credential rotation (`cleo cloud rotate`, E8, T14873).
+  /**
+   * The current credential is no longer accepted and the pending one could not be checked (no answer);
+   * the pending credential is kept, never dropped while it may be the device's only live one (T14881).
+   */
+  'E_NEXUS_ROTATION_UNCONFIRMED',
 ] as const;
 
 /** One of {@link NEXUS_ACCOUNT_ERROR_CODES}. */
@@ -350,6 +356,38 @@ export interface NexusDeviceLogoutResult {
   /** The 9.24 session sign-out, when a leftover session was found for the origin. */
   session: NexusLogoutResult | null;
   /** Non-fatal problems: every non-`confirmed` row is named here. */
+  warnings: string[];
+}
+
+/**
+ * Result of `cleo cloud rotate` (E8, `POST /v1/devices/self/credential/rotate`,
+ * T14873). Holds no secret: only masked previews of the old and new credential.
+ */
+export interface NexusDeviceRotateResult {
+  /** API origin. */
+  apiUrl: string;
+  /** Nexus user id of the rotated entry. */
+  userId: string;
+  /** The device whose credential was rotated. */
+  deviceId: string;
+  /** Server id of the new (now current) credential. */
+  credentialId: string;
+  /** Masked preview of the new credential (`cnx_d1_…` plus its last 4 characters). */
+  credentialPreview: string;
+  /** Masked preview of the credential it replaced. */
+  previousPreview: string;
+  /** `true` when a pending credential from an interrupted run was replayed instead of minting one. */
+  resumed: boolean;
+  /** `true` when the server answered E8 as a replay of a rotation it had already applied. */
+  replayed: boolean;
+  /**
+   * `true` when the new credential was used once after promotion, which ends
+   * the old credential's grace window on the server.
+   */
+  previousEnded: boolean;
+  /** When the server stops accepting the old credential at the latest (ISO 8601). */
+  previousValidUntil: string;
+  /** Non-fatal problems. */
   warnings: string[];
 }
 

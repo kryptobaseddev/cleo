@@ -887,8 +887,10 @@ export type {
   InferredProvenance,
   KnowledgeGraph,
   NexusAnswerFreshness,
+  NexusBackgroundRefresh,
   NexusNodeInsertRow,
   NexusRelationInsertRow,
+  NexusStaleAnswer,
   ProcessNode,
   SymbolIndex,
 } from './graph.js';
@@ -2087,6 +2089,10 @@ export {
 // Re-exported at top level so CLI dispatch can import without the `ops.` namespace hop.
 export type {
   CheckOps,
+  CheckReviewCheckParams,
+  CheckReviewCheckResult,
+  CheckReviewPacketParams,
+  CheckReviewVerdictParams,
   ComplianceMetrics,
   ValidateArchiveStatsParams,
   ValidateArchiveStatsResult,
@@ -3240,6 +3246,7 @@ export type {
   NexusDeviceEndOutcome,
   NexusDeviceLogoutResult,
   NexusDeviceLogoutRow,
+  NexusDeviceRotateResult,
   NexusLoginDevice,
   NexusLoginResult,
   NexusLogoutResult,
