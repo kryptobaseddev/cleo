@@ -14,7 +14,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { ExitCode } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { locateTaskWorktree, unpreservedCommits } from '@cleocode/worktree';
 import { CleoError } from '../errors.js';
 import { discoveryEnv } from '../git/work-tree.js';
@@ -134,6 +134,7 @@ export function requireSavedTaskWork(
   if (override.abandon === true) {
     const reason = override.reason?.trim() ?? '';
     if (reason.length < ABANDON_LOCAL_MIN_REASON) {
+      // @sync-invariant none:input-shape saved gate refuses before any write; the worktree is local
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
         '--abandon-local needs --reason with at least ' + ABANDON_LOCAL_MIN_REASON + ' characters',
@@ -160,6 +161,7 @@ export function requireSavedTaskWork(
     return;
   }
   if (!unsaved) return;
+  // @sync-invariant none:input-shape saved gate refuses before any write; the worktree is local
   throw new CleoError(
     ExitCode.VALIDATION_ERROR,
     'Refusing to ' +
