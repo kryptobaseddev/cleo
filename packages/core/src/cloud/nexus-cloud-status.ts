@@ -559,6 +559,13 @@ export interface ServerStreamFacts {
   }>;
 }
 
+/** Narrows {@link withServerFacts}'s argument to its list form (T13717). */
+function isFactList(
+  facts: ServerStreamFacts | readonly ServerStreamFacts[],
+): facts is readonly ServerStreamFacts[] {
+  return Array.isArray(facts);
+}
+
 /**
  * The sync block with the server's facts filled in for the streams the server
  * reported (T13717): the head, the devices with their last sync, and a zero
@@ -575,7 +582,7 @@ export function withServerFacts(
   facts: ServerStreamFacts | readonly ServerStreamFacts[] | null,
 ): CloudStatusSync {
   const list: readonly ServerStreamFacts[] =
-    facts === null ? [] : Array.isArray(facts) ? facts : [facts as ServerStreamFacts];
+    facts === null ? [] : isFactList(facts) ? facts : [facts];
   if (list.length === 0) return sync;
   return {
     ...sync,
