@@ -362,12 +362,12 @@ describe('verdict carry-forward (T14908)', () => {
     const racing = new Proxy(real, {
       get(target, prop, receiver) {
         if (prop !== 'queryAuditLog') return Reflect.get(target, prop, receiver);
-        return async (q: { ids?: string[] }) => {
+        return async (q: Parameters<typeof target.queryAuditLog>[0]) => {
           if (q.ids !== undefined && !hidden) {
             hidden = true;
             return [];
           }
-          return target.queryAuditLog(q as never);
+          return target.queryAuditLog(q);
         };
       },
     });
@@ -377,6 +377,37 @@ describe('verdict carry-forward (T14908)', () => {
     expect(hidden).toBe(true);
     expect(c?.met).toEqual(['AC1']);
     expect(await carryRows()).toHaveLength(1);
+  });
+
+  it('a dry-run check reads the carry and writes no audit row', async () => {
+    const headB = mergeMainIn();
+    const [c] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      deps: depsAt(headB),
+      record: false,
+    });
+    expect(c?.met).toEqual(['AC1']);
+    expect(c?.carried).toHaveLength(1);
+    expect(await carryRows()).toHaveLength(0);
+  });
+
+  it('a verdict behind more than a page of newer verdicts on other PRs still counts', async () => {
+    const headB = mergeMainIn();
+    const [stored] = await reviewVerdictsFor(env.tempDir, 'T001', 7);
+    for (let i = 0; i < 150; i++)
+      await env.accessor.appendLog({
+        action: 'review.verdict',
+        taskId: 'T001',
+        actor: 'test',
+        timestamp: new Date(Date.now() + 1000 + i).toISOString(),
+        details: {
+          ...stored,
+          id: 'other-' + i,
+          prNumber: 8,
+          createdAt: new Date(Date.now() + 1000 + i).toISOString(),
+        },
+      });
+    const c = await check(headB);
+    expect(c?.met).toEqual(['AC1']);
   });
 
   it('does not carry when the audit row cannot be written', async () => {
@@ -489,6 +520,51 @@ describe('what the fingerprint sees (T14908)', () => {
           '--ignore-submodules=none',
         ]),
       );
+  });
+
+  it('a missing final newline is a different diff', () => {
+    git('checkout', '-q', 'main');
+    write('src/last.ts', 'old\n');
+    commit('last');
+    const withNl = branch('nl', () => write('src/last.ts', 'new\n'));
+    const withoutNl = branch('no-nl', () => write('src/last.ts', 'new'));
+    const a = gitPatchFingerprint(repo, 'main', withNl) as PatchFingerprint;
+    const b = gitPatchFingerprint(repo, 'main', withoutNl) as PatchFingerprint;
+    expect(a).not.toBeNull();
+    expect(b).not.toBeNull();
+    expect(b.contentSha256).not.toBe(a.contentSha256);
+  });
+
+  it('a pre-image that matches another place up to whitespace is ambiguous', () => {
+    const block = (indent: string): string =>
+      Array.from({ length: 6 }, (_, i) => indent + 'step(' + i + ');').join('\n');
+    git('checkout', '-q', 'main');
+    write(
+      'src/ws.ts',
+      'function a() {\n' + block('  ') + '\n}\nfunction b() {\n' + block('    ') + '\n}\n',
+    );
+    commit('ws blocks');
+    const inA = branch('ws-a', () =>
+      write(
+        'src/ws.ts',
+        'function a() {\n' +
+          block('  ').replace('step(2);', 'step(2);\n  kill();') +
+          '\n}\nfunction b() {\n' +
+          block('    ') +
+          '\n}\n',
+      ),
+    );
+    expect(gitPatchFingerprint(repo, 'main', inA)).toBeNull();
+  });
+
+  it('a path with a space is fingerprinted', () => {
+    const spaced = branch('spaced', () => write('src/with space.ts', LIST));
+    git('checkout', '-q', 'main');
+    write('src/with space.ts', LIST);
+    commit('spaced file on main');
+    const edit = branch('spaced-edit', () => write('src/with space.ts', change(10)));
+    expect(spaced).not.toBe('');
+    expect(gitPatchFingerprint(repo, 'main', edit)).not.toBeNull();
   });
 
   it('the same line in a different file is a different diff', () => {

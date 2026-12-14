@@ -1101,9 +1101,12 @@ async function verdictRows(
   action: string,
 ): Promise<ReviewVerdict[]> {
   const { getTaskAccessor } = await import('../store/data-accessor.js');
+  // Every row: the default page (100) could drop an older verdict on this PR behind newer verdicts
+  // on other PRs, and a dropped unmet would release the review (T14908).
   const rows = await (await getTaskAccessor(projectRoot)).queryAuditLog({
     taskIds: [taskId],
     actions: [action],
+    limit: Number.MAX_SAFE_INTEGER,
   });
   const byId = new Map<string, ReviewVerdict>();
   for (const row of rows) {
@@ -1327,7 +1330,13 @@ export async function checkPrReviews(
   projectRoot: string,
   prNumber: number,
   taskIds: readonly string[],
-  opts: { acs?: readonly string[]; claimedFromBody?: boolean; deps?: ReviewDeps } = {},
+  opts: {
+    acs?: readonly string[];
+    claimedFromBody?: boolean;
+    deps?: ReviewDeps;
+    /** `false`: a carried verdict is read without writing its audit row (a dry run, T14908). */
+    record?: boolean;
+  } = {},
 ): Promise<PrReviewCheck[]> {
   const deps = opts.deps ?? defaultReviewDeps;
   const headSha = await deps.prHead(projectRoot, prNumber);
@@ -1361,7 +1370,9 @@ export async function checkPrReviews(
     const unknown = named?.some((a) => !all.includes(a));
     const narrowTo = unknown ? undefined : named;
     const acs = narrowTo === undefined ? all : all.filter((a) => narrowTo.includes(a));
-    const verdicts = await reviewVerdictsCarriedTo(projectRoot, taskId, prNumber, headSha, deps);
+    const verdicts = await reviewVerdictsCarriedTo(projectRoot, taskId, prNumber, headSha, deps, {
+      ...(opts.record !== undefined ? { record: opts.record } : {}),
+    });
     const shadow = (await shadowVerdictsFor(projectRoot, taskId, prNumber)).filter(
       (v) => v.headSha === headSha,
     );

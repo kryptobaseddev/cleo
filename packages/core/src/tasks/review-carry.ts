@@ -8,9 +8,10 @@
  *
  * It fails closed. A diff that cannot be computed on either head, a binary change, an empty diff,
  * or any difference keeps the verdict stale. `git patch-id` ignores whitespace, so a second
- * fingerprint over the diff with ten lines of context (whitespace kept, no blob ids or line
- * numbers) must match too: a one-character whitespace edit inside a string is a different diff, and
- * the same line added to a different one of several identically framed blocks is too.
+ * fingerprint over the exact changed lines, byte for byte (no context), must match too: a
+ * one-character whitespace edit inside a string is a different diff. Neither fingerprint sees where a
+ * hunk sits, so a hunk whose pre-image (context and removed lines, whitespace folded as patch-id
+ * folds it) matches more than one place in its base file never carries.
  *
  * The stored verdict is never rewritten. The check reads it with `carriedFrom` set, and each carry
  * is written once as a `review.carry-forward` audit row; a carry whose row cannot be written is not
@@ -64,8 +65,11 @@ const gitSync: GitRunner = (args, cwd, input) =>
 
 const SHA = /^[0-9a-f]{40}$/;
 
-/** The diff lines that carry a change: file headers, modes, and every added or removed line. */
-const CHANGE_LINE = /^(diff --git |[+-]|new file mode|deleted file mode|old mode|new mode)/;
+/**
+ * The diff lines that carry a change: file headers, modes, every added or removed line, and the
+ * `\ No newline at end of file` marker (without it `new` and `new\n` read the same).
+ */
+const CHANGE_LINE = /^(diff --git |[+-]|\\|new file mode|deleted file mode|old mode|new mode)/;
 
 /** The flags every fingerprint diff is taken with: no drivers, no renames, submodules shown. */
 const DIFF_FLAGS = [
@@ -85,6 +89,9 @@ const DIFF_FLAGS = [
  * tell apart, so such a diff is never carried. A quoted (unusual) path also fails.
  */
 function hunksUnambiguous(diff: string, base: string, cwd: string, run: GitRunner): boolean {
+  // Compared as `git patch-id` compares them, with all whitespace removed: two places that differ
+  // only in whitespace give the same patch-id, so a pre-image matching both is ambiguous.
+  const fold = (l: string): string => l.replace(/\s+/g, '');
   const files = new Map<string, string[]>();
   let path: string | null = null;
   let pre: string[] | null = null;
@@ -92,12 +99,14 @@ function hunksUnambiguous(diff: string, base: string, cwd: string, run: GitRunne
     if (path === null || pre === null || pre.length === 0) return true;
     let text = files.get(path);
     if (text === undefined) {
-      text = run(['show', base + ':' + path], cwd).split('\n');
+      text = run(['show', base + ':' + path], cwd)
+        .split('\n')
+        .map(fold);
       files.set(path, text);
     }
     let found = 0;
     for (let i = 0; i + pre.length <= text.length && found < 2; i++)
-      if (pre.every((l, j) => text[i + j] === l)) found++;
+      if (pre.every((l, j) => text?.[i + j] === l)) found++;
     return found === 1;
   };
   for (const line of diff.split('\n')) {
@@ -106,7 +115,8 @@ function hunksUnambiguous(diff: string, base: string, cwd: string, run: GitRunne
       path = null;
       pre = null;
     } else if (line.startsWith('--- ') && pre === null) {
-      const name = line.slice(4);
+      // git ends a path that contains a space with a tab.
+      const name = line.slice(4).replace(/\t$/, '');
       if (name === '/dev/null') path = null;
       else if (name.startsWith('a/')) path = name.slice(2);
       else return false;
@@ -114,7 +124,7 @@ function hunksUnambiguous(diff: string, base: string, cwd: string, run: GitRunne
       if (!settle()) return false;
       pre = [];
     } else if (pre !== null && (line.startsWith(' ') || line.startsWith('-'))) {
-      pre.push(line.slice(1));
+      pre.push(fold(line.slice(1)));
     }
   }
   return settle();
