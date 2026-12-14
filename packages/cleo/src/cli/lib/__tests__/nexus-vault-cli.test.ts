@@ -470,11 +470,14 @@ describe('restore relink callback', () => {
 
 describe('cloudRestoreSummary (T13109)', () => {
   it('names the retired and the new replica after a placement', () => {
-    const line = cloudRestoreSummary({
-      ...restoreResult,
-      status: 'restored',
-      replica: { retired: 'r-old', current: 'r-new', reason: 'vault-restore' },
-    });
+    const line = cloudRestoreSummary(
+      {
+        ...restoreResult,
+        status: 'restored',
+        replica: { retired: 'r-old', current: 'r-new', reason: 'vault-restore' },
+      },
+      '/x',
+    );
     expect(line).toBe(
       'Restored project snapshot cp-1 into /x: 2 table(s) verified by count and hash; replica r-old retired → r-new.',
     );
@@ -493,6 +496,28 @@ describe('cloudRestoreSummary (T13109)', () => {
       replica: { retired: 'r-old', current: 'r-new', reason: 'foreign-device' },
     });
     expect(foreign).toContain('(foreign-device: it carried r-old from another device)');
+  });
+
+  it('prints the cd hint when a project was restored into another directory (T14901)', () => {
+    const line = cloudRestoreSummary({ ...restoreResult, status: 'restored' }, '/elsewhere');
+    expect(line.endsWith('. Next: cd /x')).toBe(true);
+  });
+
+  it('quotes a restored path that needs it in the cd hint (T14901)', () => {
+    const line = cloudRestoreSummary(
+      { ...restoreResult, status: 'restored', target: "/my proj/it's" },
+      '/elsewhere',
+    );
+    expect(line).toContain("Next: cd '/my proj/it'\\''s'");
+  });
+
+  it('prints no cd hint when already in the restored directory or for the global store (T14901)', () => {
+    expect(cloudRestoreSummary({ ...restoreResult, status: 'restored' }, '/x')).not.toContain(
+      'Next:',
+    );
+    expect(
+      cloudRestoreSummary({ ...restoreResult, status: 'restored', scope: 'global' }, '/elsewhere'),
+    ).not.toContain('Next:');
   });
 
   it('says nothing about replicas when the store had none', () => {

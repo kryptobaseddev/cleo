@@ -10,6 +10,7 @@
  * @epic T12322
  */
 
+import { resolve as resolvePath } from 'node:path';
 import type {
   CloudActivityResult,
   CloudConflictField,
@@ -260,7 +261,7 @@ async function runCloudRestoreLike(
  * @param r - Restore result.
  * @returns e.g. `Restored project snapshot cp-1 into /p: 12 table(s) verified by count and hash; replica r-1 retired → r-2.`
  */
-export function cloudRestoreSummary(r: CloudRestoreResult): string {
+export function cloudRestoreSummary(r: CloudRestoreResult, cwd: string = process.cwd()): string {
   if (r.status === 'up-to-date') {
     return `Up to date: this ${r.scope} store already holds snapshot ${r.snapshot?.checkpointId ?? 'none'}.`;
   }
@@ -278,7 +279,18 @@ export function cloudRestoreSummary(r: CloudRestoreResult): string {
     : carried
       ? `; this copy now has its own replica ${r.replica.current} (${r.replica.reason}: it carried ${r.replica.retired} ${carried})`
       : `; replica ${r.replica.retired} retired → ${r.replica.current}`;
-  return `Restored ${r.scope} snapshot ${r.snapshot?.checkpointId} into ${r.target}: ${r.tables} table(s) verified by count and hash${backup}${replica}.`;
+  // A project restored into another directory is only a project once the next command
+  // runs from there; say so (T14901).
+  const next =
+    r.scope === 'project' && resolvePath(r.target) !== resolvePath(cwd)
+      ? ` Next: cd ${shellQuoteArg(r.target)}`
+      : '';
+  return `Restored ${r.scope} snapshot ${r.snapshot?.checkpointId} into ${r.target}: ${r.tables} table(s) verified by count and hash${backup}${replica}.${next}`;
+}
+
+/** Quote a path for the shell only when it needs it. */
+function shellQuoteArg(path: string): string {
+  return /^[\w@%+=:,./-]+$/.test(path) ? path : `'${path.replace(/'/g, "'\\''")}'`;
 }
 
 /**
