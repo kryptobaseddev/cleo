@@ -419,6 +419,29 @@ describe('verdict carry-forward (T14908)', () => {
     expect(await carryRows()).toHaveLength(1);
   });
 
+  it('the default flaky-test proof writes no carry row when read-only, and one when not', async () => {
+    const headB = mergeMainIn();
+    const { defaultFlakeFixProof } = await import('../../release/ci-evidence.js');
+    const pr = {
+      number: 7,
+      mergeCommitSha: headB,
+      headSha: headB,
+      title: 'list --limit (T001)',
+      body: 'Closes: T001 AC1',
+      files: [],
+    };
+    const gh = () => null;
+    const readOnly = defaultFlakeFixProof(env.tempDir, gh, {
+      readOnly: true,
+      review: depsAt(headB),
+    });
+    expect(await readOnly.verdictBackedTask('T001', pr, ['AC1'])).not.toBeNull();
+    expect(await carryRows()).toHaveLength(0);
+    const live = defaultFlakeFixProof(env.tempDir, gh, { review: depsAt(headB) });
+    expect(await live.verdictBackedTask('T001', pr, ['AC1'])).not.toBeNull();
+    expect(await carryRows()).toHaveLength(1);
+  });
+
   it('a verdict behind more than a page of newer verdicts on other PRs still counts', async () => {
     const headB = mergeMainIn();
     const [stored] = await reviewVerdictsFor(env.tempDir, 'T001', 7);

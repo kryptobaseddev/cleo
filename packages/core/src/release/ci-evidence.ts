@@ -81,6 +81,7 @@ import {
   linkedPrChange,
   reviewedDirectiveLinkage,
 } from '../tasks/evidence.js';
+import type { ReviewDeps } from '../tasks/review-verdict.js';
 import { ghQueryTimeoutMs, isGhCliAvailable } from './github-pr.js';
 import {
   describeRequiredWorkflowsSource,
@@ -2114,12 +2115,15 @@ const PR_FILES_MAX_PAGES = 30;
  *
  * @param storeRoot - Project root holding the task store.
  * @param gh - One read-only `gh api` GET, null on failure; defaults to `gh api`.
+ * @param opts - `readOnly`: a carried verdict is read without writing its audit row (T14908);
+ *   `review`: the GitHub and git access the carry uses (tests inject one).
  * @returns The lookups.
  * @task T14696
  */
 export function defaultFlakeFixProof(
   storeRoot: string,
   gh: (path: string, cwd: string) => unknown = ghApi,
+  opts: { readOnly?: boolean; review?: ReviewDeps } = {},
 ): FlakeFixProofDeps {
   /** Every changed path of a PR, or null when a page cannot be read. */
   const changedFiles = (prNumber: number, cwd: string): string[] | null => {
@@ -2162,14 +2166,22 @@ export function defaultFlakeFixProof(
     },
     async verdictBackedTask(taskId, pr, acs) {
       const { unverifiedCriteria } = await import('../tasks/merge-close.js');
-      const { currentAcTexts, reviewVerdictsCarriedTo } = await import(
+      const { currentAcTexts, defaultReviewDeps, reviewVerdictsCarriedTo } = await import(
         '../tasks/review-verdict.js'
       );
       const { getTaskAccessor } = await import('../store/data-accessor.js');
       const task = await (await getTaskAccessor(storeRoot)).loadSingleTask(taskId);
       if (!task) return null;
-      // T14908: a verdict on an older head counts when the PR's net diff is unchanged.
-      const verdicts = await reviewVerdictsCarriedTo(storeRoot, taskId, pr.number, pr.headSha);
+      // T14908: a verdict on an older head counts when the PR's net diff is unchanged; a
+      // read-only validation writes no audit row for the carry.
+      const verdicts = await reviewVerdictsCarriedTo(
+        storeRoot,
+        taskId,
+        pr.number,
+        pr.headSha,
+        opts.review ?? defaultReviewDeps,
+        { record: opts.readOnly !== true },
+      );
       const gaps = await unverifiedCriteria(
         verdicts,
         acs,
@@ -4195,7 +4207,8 @@ export async function resolveCiEvidenceAtom(
       firstParentOf: opts.firstParentOf ?? defaultFirstParentOf,
       fetchJobLog: opts.fetchJobLog ?? defaultFetchJobLog,
       fetchJobAnnotations: opts.fetchJobAnnotations ?? defaultFetchJobAnnotations,
-      flakeFixProof: opts.flakeFixProof ?? defaultFlakeFixProof(roots.storeRoot),
+      flakeFixProof:
+        opts.flakeFixProof ?? defaultFlakeFixProof(roots.storeRoot, ghApi, { readOnly }),
       nextMainCommitAt: opts.nextMainCommitAt ?? defaultNextMainCommitAt,
     });
     if (found.ok) {
