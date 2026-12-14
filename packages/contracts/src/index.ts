@@ -1966,6 +1966,8 @@ export type {
   DepGraphIssue,
   DepsTreeEdge,
   DepsTreeNode,
+  TaskAddIdempotentMatch,
+  TaskAddWindowMatch,
   TaskShowAcRowEntry,
   TaskShowAttachmentEntry,
   TaskShowRelationsEntry,

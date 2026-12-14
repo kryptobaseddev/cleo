@@ -64,6 +64,8 @@ type _OperationDefShape = {
   description: string;
   tier: Tier;
   idempotent: boolean;
+  // T14871 — the handler honours `idempotencyKey` itself (tasks.add).
+  handlesIdempotencyKey?: boolean;
   sessionRequired: boolean;
   requiredParams: string[];
   params?: ParamDef[];

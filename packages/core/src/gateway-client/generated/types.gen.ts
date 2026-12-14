@@ -5131,6 +5131,7 @@ export type MutateTasksAddData = {
         severity?: 'P0' | 'P1' | 'P2' | 'P3';
         forceDuplicate?: boolean;
         autoDecompose?: boolean;
+        idempotencyKey?: string;
     };
     path?: never;
     query?: never;
