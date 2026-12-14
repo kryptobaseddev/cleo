@@ -2,7 +2,7 @@
  * Ending a finished task's worker (T14805): leases, queue place and process group, run
  * twice safely, never signalling the caller, an ancestor or a reused pid.
  */
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,7 +38,10 @@ function fakes(over: Partial<EndWorkerDeps> = {}) {
     otherTaskProcesses: () => new Set<number>(),
     callerPgid: () => null,
     groupAlive: () => false,
-    signal: (t, s) => signals.push([t, s]),
+    signal: (t, s) => {
+      signals.push([t, s]);
+      return true;
+    },
     now: () => STARTED_MS + 60_000,
     ...over,
   };
@@ -135,7 +138,10 @@ describe('endTaskWorker from the lease, with leadWorker.v1 off (T14805 AC3)', ()
     const res = await endTaskWorker('T1', '/proj', {
       ...noRecords,
       leaseProcesses: () => [{ pid: 7001, pgid: 7001, procStartedAtMs: STARTED_MS }],
-      signal: (t, s) => signals.push([t, s]),
+      signal: (t, s) => {
+        signals.push([t, s]);
+        return true;
+      },
     });
     expect(signals).toEqual([[-7001, 'SIGTERM']]);
     expect(res.signalled).toEqual([7001]);
@@ -147,7 +153,10 @@ describe('endTaskWorker from the lease, with leadWorker.v1 off (T14805 AC3)', ()
       ...noRecords,
       leaseProcesses: () => [{ pid: 7001, pgid: 7001, procStartedAtMs: STARTED_MS }],
       otherTaskProcesses: () => new Set([7001]),
-      signal: (t, s) => signals.push([t, s]),
+      signal: (t, s) => {
+        signals.push([t, s]);
+        return true;
+      },
     });
     expect(signals).toEqual([]);
   });
@@ -157,7 +166,10 @@ describe('endTaskWorker from the lease, with leadWorker.v1 off (T14805 AC3)', ()
     const res = await endTaskWorker('T1', '/proj', {
       ...noRecords,
       leaseProcesses: () => [{ pid: 7001, pgid: 100, procStartedAtMs: STARTED_MS }],
-      signal: (t, s) => signals.push([t, s]),
+      signal: (t, s) => {
+        signals.push([t, s]);
+        return true;
+      },
     });
     expect(signals).toEqual([]);
     expect(res.leftRunning).toEqual([100]);
@@ -169,7 +181,10 @@ describe('endTaskWorker from the lease, with leadWorker.v1 off (T14805 AC3)', ()
       ...noRecords,
       runningWorkers: async () => [{ instanceId: 'i1', pid: 7001, pgid: 7001, startedAt: STARTED }],
       leaseProcesses: () => [{ pid: 7001, pgid: 7001, procStartedAtMs: STARTED_MS }],
-      signal: (t, s) => signals.push([t, s]),
+      signal: (t, s) => {
+        signals.push([t, s]);
+        return true;
+      },
     });
     expect(signals).toEqual([[-7001, 'SIGTERM']]);
   });
@@ -279,7 +294,10 @@ describe('a group whose leader exited (T14805)', () => {
     const res = await endTaskWorker('T1', '/proj', {
       ...base,
       groupAlive: () => true,
-      signal: (t, s) => signals.push([t, s]),
+      signal: (t, s) => {
+        signals.push([t, s]);
+        return true;
+      },
     });
     expect(signals).toEqual([[-7001, 'SIGTERM']]);
     expect(res.signalled).toEqual([7001]);
@@ -290,7 +308,10 @@ describe('a group whose leader exited (T14805)', () => {
     await endTaskWorker('T1', '/proj', {
       ...base,
       groupAlive: () => false,
-      signal: (t, s) => signals.push([t, s]),
+      signal: (t, s) => {
+        signals.push([t, s]);
+        return true;
+      },
     });
     expect(signals).toEqual([]);
   });
@@ -301,13 +322,19 @@ describe('a group whose leader exited (T14805)', () => {
       ...base,
       groupAlive: () => true,
       callerPgid: () => 7001,
-      signal: (t, s) => signals.push([t, s]),
+      signal: (t, s) => {
+        signals.push([t, s]);
+        return true;
+      },
     });
     await endTaskWorker('T1', '/proj', {
       ...base,
       groupAlive: () => true,
       otherTaskProcesses: () => new Set([7001]),
-      signal: (t, s) => signals.push([t, s]),
+      signal: (t, s) => {
+        signals.push([t, s]);
+        return true;
+      },
     });
     expect(signals).toEqual([]);
   });
@@ -434,18 +461,26 @@ describe('signalling never reaches the caller or its group (T14906)', () => {
 
   describe.skipIf(process.platform === 'win32')('with a sentinel in the test process group', () => {
     // Any kill aimed at this group (0, -pgid, -1) would end the sentinel and the test runner
-    // with it; the spy turns such a call into a test failure instead of a group kill.
+    // with it. The spy decides with its OWN check, not the production isSafeSignalTarget: if
+    // that regresses, the spy swallows the kill and records it, and the assertions below fail
+    // cleanly instead of the runner dying (T14907).
     const realKill = process.kill.bind(process);
+    const testPgid = Number(
+      execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' }).trim(),
+    );
+    const forbidden = (pid: number): boolean =>
+      !Number.isInteger(pid) ||
+      Math.abs(pid) <= 1 ||
+      Math.abs(pid) === process.pid ||
+      Math.abs(pid) === testPgid;
+    let attempts: number[] = [];
     let spy: ReturnType<typeof vi.spyOn> | undefined;
     beforeEach(() => {
-      const pgid = ownProcessGroup();
+      attempts = [];
       spy = vi.spyOn(process, 'kill').mockImplementation(((pid: number, sig?: string | number) => {
-        if (
-          sig !== 0 &&
-          sig !== undefined &&
-          !isSafeSignalTarget(pid, { pid: process.pid, pgid })
-        ) {
-          throw new Error('test tried to signal its own group or a reserved pid: ' + pid);
+        if (sig !== 0 && sig !== undefined && forbidden(pid)) {
+          attempts.push(pid);
+          return true;
         }
         return realKill(pid, sig as NodeJS.Signals);
       }) as typeof process.kill);
@@ -492,6 +527,7 @@ describe('signalling never reaches the caller or its group (T14906)', () => {
           callerPgid: () => null,
           isCallerOrAncestor: () => false,
         });
+        expect(attempts, 'a kill aimed at the test group was attempted').toEqual([]);
         expect(res.signalled).toEqual([]);
         expect(res.leftRunning).toEqual([pgid]);
         await new Promise((r) => setTimeout(r, 200));
@@ -505,6 +541,29 @@ describe('signalling never reaches the caller or its group (T14906)', () => {
         rmSync(proj, { recursive: true, force: true });
       }
     }, 15_000);
+
+    it('a regressed guard fails the test cleanly: the spy records the group kill and the runner survives', async () => {
+      const pgid = ownProcessGroup() as number;
+      // A signal seam with no guard at all, as the code was before T14906.
+      const res = await endTaskWorker('T1', '/proj', {
+        runningWorkers: async () => [],
+        markExited: async () => undefined,
+        releaseLeases: () => 0,
+        dequeue: () => false,
+        processStartMs: () => STARTED_MS,
+        isCallerOrAncestor: () => false,
+        otherTaskProcesses: () => new Set<number>(),
+        callerPgid: () => null,
+        leaseProcesses: () => [{ pid: 7001, pgid, procStartedAtMs: STARTED_MS }],
+        signal: (target, sig) => {
+          process.kill(target, sig);
+          return true;
+        },
+      });
+      expect(attempts).toEqual([-pgid]);
+      expect(res.signalled).toEqual([pgid]);
+      expect(() => realKill(process.pid, 0)).not.toThrow();
+    });
   });
 });
 
@@ -536,7 +595,10 @@ describe('endSessionWorker: an explicit session end (T14805)', () => {
       },
       otherTaskProcesses: () => new Set([8002]),
       releaseLeases: () => 1,
-      signal: (t, s) => signals.push([t, s]),
+      signal: (t, s) => {
+        signals.push([t, s]);
+        return true;
+      },
     });
     expect(scopes).toEqual([{ sessionId: 'ses_a' }]);
     expect(signals).toEqual([[-8001, 'SIGTERM']]);
@@ -551,14 +613,20 @@ describe('endSessionWorker: an explicit session end (T14805)', () => {
       leaseProcesses: () => [lease('ses_a', 8002)],
       otherTaskProcesses: () => new Set([8002]),
       releaseLeases: () => 1,
-      signal: (t, s) => signals.push([t, s]),
+      signal: (t, s) => {
+        signals.push([t, s]);
+        return true;
+      },
     });
     await endSessionWorker('ses_a', '/proj', {
       ...common,
       leaseProcesses: () => [lease('ses_a', 100)],
       otherTaskProcesses: () => new Set<number>(),
       releaseLeases: () => 1,
-      signal: (t, s) => signals.push([t, s]),
+      signal: (t, s) => {
+        signals.push([t, s]);
+        return true;
+      },
     });
     expect(signals).toEqual([]);
   });
