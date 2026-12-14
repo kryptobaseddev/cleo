@@ -255,7 +255,7 @@ describe('log_file check reads the dated log files (T14641)', () => {
   });
 });
 
-describe('tasks wipe guard counts the live task table (T724)', () => {
+describe('tasks wipe guard counts the live task table (T14858)', () => {
   let projectRoot: string;
 
   beforeEach(async () => {
@@ -307,5 +307,37 @@ describe('tasks wipe guard counts the live task table (T724)', () => {
     const check = await guard();
     expect(check?.status).toBe('fail');
     expect(check?.message).toContain('WIPE ALERT');
+  });
+  it('raises the WIPE ALERT when tasks_tasks is empty but stale legacy rows remain and a backup exists', async () => {
+    seed(
+      "CREATE TABLE tasks(id TEXT PRIMARY KEY); INSERT INTO tasks VALUES ('T1'),('T2'); CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY);",
+    );
+    const check = await guard();
+    expect(check?.status).toBe('fail');
+    expect(check?.message).toContain('WIPE ALERT');
+  });
+
+  it('passes when tasks_tasks holds the tasks and the legacy table keeps stale rows', async () => {
+    seed(
+      "CREATE TABLE tasks(id TEXT PRIMARY KEY); INSERT INTO tasks VALUES ('T1'); CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY); INSERT INTO tasks_tasks VALUES ('T1'),('T2'),('T3');",
+    );
+    const check = await guard();
+    expect(check?.status).toBe('pass');
+    expect(check?.message).toContain('3 task(s) present');
+  });
+
+  it('raises the WIPE ALERT when neither task table exists and a backup does', async () => {
+    seed('CREATE TABLE other(id TEXT PRIMARY KEY);');
+    const check = await guard();
+    expect(check?.status).toBe('fail');
+    expect(check?.message).toContain('WIPE ALERT');
+  });
+
+  it('warns, without a WIPE ALERT, when the store has no tasks and no backup exists', async () => {
+    await rm(join(projectRoot, '.cleo', 'backups', 'sqlite', 'tasks-20261213-153604.db'));
+    seed('CREATE TABLE tasks(id TEXT PRIMARY KEY); CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY);');
+    const check = await guard();
+    expect(check?.status).toBe('warn');
+    expect(check?.message).not.toContain('WIPE ALERT');
   });
 });
