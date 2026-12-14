@@ -38,6 +38,7 @@
 
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { devNull } from 'node:os';
+import { killProcessGroup } from '../resources/safe-signal.js';
 import { registerTeardownAbort } from '../teardown-signal.js';
 import { discoveryEnv } from './work-tree.js';
 
@@ -223,8 +224,11 @@ const live = new Map<number, ChildProcess>();
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 const signalHandlers = new Map<NodeJS.Signals, () => void>();
 
-/** Kill one child's whole tree. `sync` is required inside an `exit` handler. */
-function killTree(child: ChildProcess, sync: boolean): void {
+/**
+ * Kill one child's whole tree. `sync` is required inside an `exit` handler. A pid that is not a
+ * safe group leader (0, 1, ours, our group) is refused (T14907). Exported for tests.
+ */
+export function killTree(child: ChildProcess, sync: boolean): void {
   const pid = child.pid;
   if (pid === undefined) return;
   try {
@@ -233,7 +237,7 @@ function killTree(child: ChildProcess, sync: boolean): void {
       if (sync) spawnSync('taskkill', args, { stdio: 'ignore', windowsHide: true });
       else spawn('taskkill', args, { stdio: 'ignore', windowsHide: true }).unref();
     } else {
-      process.kill(-pid, 'SIGKILL');
+      killProcessGroup(pid, 'SIGKILL');
     }
   } catch {
     // Already gone.
