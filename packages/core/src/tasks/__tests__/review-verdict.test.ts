@@ -278,6 +278,73 @@ describe('recording a verdict (T14122)', () => {
     expect(await reviewVerdictsFor(env.tempDir, 'T001', 8)).toEqual([]);
   });
 
+  it('T14865: recording the same verdict twice returns the first verdict and adds no row', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    const first = await record();
+    const again = await record({ reason: 'Said again after a retry.' });
+    expect(again.id).toBe(first.id);
+    expect(again.reason).toBe(first.reason);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([first]);
+  });
+
+  it('T14865: a different outcome or head still records a new verdict that supersedes', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    const unmet = await record();
+    const met = await record({ verdict: 'met', reason: 'The negative-limit check is in list().' });
+    expect(met.id).not.toBe(unmet.id);
+    // Flipping back to unmet after the met is a new verdict, not a repeat of the first one.
+    const unmetAgain = await record();
+    expect(unmetAgain.id).not.toBe(unmet.id);
+    expect((await reviewVerdictsFor(env.tempDir, 'T001', 7)).map((v) => v.id)).toEqual([
+      unmet.id,
+      met.id,
+      unmetAgain.id,
+    ]);
+    // A new head is a new packet and a new verdict.
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([NEXT]));
+    const onNext = await recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac: 'AC2',
+        verdict: 'unmet',
+        reason: 'The diff never checks for a negative limit.',
+        packetSha256: packet.packetSha256,
+      },
+      { deps: stubGh([NEXT]) },
+    );
+    expect(onNext.headSha).toBe(NEXT);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toHaveLength(4);
+  });
+
+  it('T14865: the same outcome from another reviewer session is its own verdict', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    const mine = await record();
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer-two');
+    const theirs = await record();
+    expect(theirs.id).not.toBe(mine.id);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toHaveLength(2);
+  });
+
   it('refuses the author as reviewer, by session or by agent id', async () => {
     await bindTestSession(env);
     await env.accessor.claimTask('T001', {
