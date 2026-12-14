@@ -487,6 +487,78 @@ export function reviewAuthors(
   return { sessionIds: [...sessions].sort(), agentIds: [...agents].sort() };
 }
 
+/**
+ * One identity key for the author/self-review comparison (T14852): NFKC first (full-width
+ * letters become ASCII), then a trailing `@host` is dropped (`cleo-dev@mac-mini` is `cleo-dev`),
+ * lowercased, Cyrillic and Greek look-alikes folded to Latin, and every remaining
+ * non-alphanumeric character removed (`CleoDev`, `cleo-dev`, `Cleo Dev` are one identity).
+ * A leading `@` is not a host.
+ */
+export function identityKey(name: string): string {
+  const trimmed = name.normalize('NFKC').trim();
+  const at = trimmed.indexOf('@');
+  const base = at > 0 ? trimmed.slice(0, at) : trimmed;
+  let folded = '';
+  for (const ch of base.toLowerCase()) folded += CONFUSABLES[ch] ?? ch;
+  return folded.replace(/[^a-z0-9]+/g, '');
+}
+
+/** Cyrillic and Greek letters that render like a Latin letter, mapped to that letter (T14852). */
+const CONFUSABLES: Readonly<Record<string, string>> = {
+  // Cyrillic
+  а: 'a',
+  в: 'b',
+  с: 'c',
+  ԁ: 'd',
+  е: 'e',
+  һ: 'h',
+  і: 'i',
+  ј: 'j',
+  к: 'k',
+  м: 'm',
+  о: 'o',
+  р: 'p',
+  ѕ: 's',
+  т: 't',
+  у: 'y',
+  х: 'x',
+  ԛ: 'q',
+  ԝ: 'w',
+  ӏ: 'l',
+  г: 'r',
+  п: 'n',
+  // Greek
+  α: 'a',
+  β: 'b',
+  ε: 'e',
+  η: 'n',
+  ι: 'i',
+  κ: 'k',
+  ν: 'v',
+  ο: 'o',
+  ρ: 'p',
+  τ: 't',
+  υ: 'u',
+  χ: 'x',
+  ζ: 'z',
+  γ: 'y',
+};
+
+/** Whether `reviewer` is one of `authors`, by session or by agent, compared with {@link identityKey} (T14852). */
+export function reviewerIsAuthor(
+  authors: Pick<ReviewAuthors, 'sessionIds' | 'agentIds'>,
+  reviewer: { sessionId: string | null; agentId: string | null },
+): boolean {
+  const sessions = new Set(authors.sessionIds.map(identityKey));
+  const agents = new Set(authors.agentIds.map(identityKey));
+  if (reviewer.sessionId !== null && sessions.has(identityKey(reviewer.sessionId))) return true;
+  if (reviewer.agentId !== null && reviewer.agentId !== '') {
+    const key = identityKey(reviewer.agentId);
+    if (agents.has(key) || sessions.has(key)) return true;
+  }
+  return false;
+}
+
 /** What {@link recordReviewVerdict} records. */
 export interface ReviewVerdictInput {
   /** The PR. */
@@ -554,7 +626,37 @@ export async function recordReviewVerdict(
       },
     );
   }
-  const reviewer = { sessionId: bound.session.id, agentId: env['CLEO_AGENT_ID'] || null };
+  // T14852: the reviewer's agent is the handle its bound session registered under; CLEO_AGENT_ID
+  // is only the fallback for a session that carries no handle. A caller sets CLEO_AGENT_ID freely,
+  // so a value that names a different agent than the session handle is refused, never trusted.
+  const envAgent = (env['CLEO_AGENT_ID'] ?? '').trim();
+  const sessionAgent = (bound.session.agentHandle || bound.session.agentIdentifier || '').trim();
+  if (
+    envAgent !== '' &&
+    sessionAgent !== '' &&
+    identityKey(envAgent) !== identityKey(sessionAgent)
+  ) {
+    // @sync-invariant none:input-shape a verdict whose CLEO_AGENT_ID disagrees with the session handle is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `CLEO_AGENT_ID=${envAgent} names a different agent than the bound session ${bound.session.id} (handle ${sessionAgent}); a review verdict is recorded as the session's own agent`,
+      {
+        fix: `Unset CLEO_AGENT_ID, or set it to ${sessionAgent}, and record the verdict again. To review as another agent, use that agent's own CLEO session.`,
+      },
+    );
+  }
+  const reviewerAgent = sessionAgent || envAgent;
+  if (reviewerAgent === '') {
+    // @sync-invariant none:input-shape a verdict from a reviewer with no resolvable agent identity is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `The bound session ${bound.session.id} has no agent handle and CLEO_AGENT_ID is unset, so the reviewer has no identity and an independent review cannot be proven`,
+      {
+        fix: 'Record the verdict with CLEO_AGENT_ID=<your agent id>, or from a session started under your agent handle.',
+      },
+    );
+  }
+  const reviewer = { sessionId: bound.session.id, agentId: reviewerAgent };
 
   const packet = await buildReviewPacket(projectRoot, input.prNumber, input.taskId, opts.deps);
   const criterion = packet.acs.find((a) => a.alias === input.ac);
@@ -614,10 +716,7 @@ export async function recordReviewVerdict(
       },
     );
   }
-  if (
-    authors.sessionIds.includes(reviewer.sessionId) ||
-    (reviewer.agentId !== null && authors.agentIds.includes(reviewer.agentId))
-  ) {
+  if (reviewerIsAuthor(authors, reviewer)) {
     // @sync-invariant none:input-shape a reviewer who is an author is refused before the verdict row is written
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
@@ -824,9 +923,7 @@ export function judgeReviewVerdicts(
   texts?: ReadonlyMap<string, string>,
 ): ReviewJudgement {
   const short = (sha: string): string => sha.slice(0, 7);
-  const byAuthor = (v: ReviewVerdict): boolean =>
-    v.authors.sessionIds.includes(v.reviewer.sessionId) ||
-    (v.reviewer.agentId !== null && v.authors.agentIds.includes(v.reviewer.agentId));
+  const byAuthor = (v: ReviewVerdict): boolean => reviewerIsAuthor(v.authors, v.reviewer);
   const met: string[] = [];
   const gaps: ReviewGap[] = [];
   for (const ac of acs) {

@@ -27,6 +27,7 @@ import {
   canonicalDiff,
   checkPrReviews,
   ghReviewDeps,
+  identityKey,
   judgeReviewVerdicts,
   type ReviewDeps,
   recordReviewVerdict,
@@ -479,6 +480,116 @@ describe('recording a verdict (T14122)', () => {
     await bindTestSession(env);
     await expect(record({ ac: 'AC9' })).rejects.toThrow(/has no criterion AC9 \(it has AC1, AC2\)/);
     await expect(record({ reason: '  ' })).rejects.toThrow(/needs a --reason/);
+  });
+});
+
+describe('review identity hardening (T14852)', () => {
+  const handleSession = async (id: string, handle: string | null): Promise<void> => {
+    await bindTestSession(env, id);
+    await env.accessor.upsertSingleSession({
+      id,
+      name: 'identity-test-session',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: new Date().toISOString(),
+      lastActivity: new Date().toISOString(),
+      ...(handle === null ? {} : { agentHandle: handle }),
+    });
+  };
+  /** A task claimed (and so authored) by agent-worker in ses_worker. */
+  const claimed = async (): Promise<string> => {
+    await bindTestSession(env, 'ses_lead');
+    vi.stubEnv('CLEO_AGENT_ID', 'lead');
+    const { task } = await addTask(
+      {
+        title: 'Claimed by agent-worker',
+        description: 'A task a worker claims and delivers',
+        acceptance: ['the fix ships'],
+        skipContainmentInvariant: true,
+      },
+      env.tempDir,
+      env.accessor,
+    );
+    await env.accessor.claimTask(task.id, {
+      sessionId: 'ses_worker',
+      agentId: 'agent-worker',
+      mode: 'acquire',
+    });
+    return task.id;
+  };
+  const record = async (taskId: string, reason = 'The diff ships the fix.') => {
+    const deps = stubGh([HEAD], DIFF, []);
+    const packet = await buildReviewPacket(env.tempDir, 7, taskId, deps);
+    return recordReviewVerdict(
+      env.tempDir,
+      { prNumber: 7, taskId, ac: 'AC1', verdict: 'met', reason, packetSha256: packet.packetSha256 },
+      { deps },
+    );
+  };
+  /** Verdict from a session whose handle is known (or absent), with CLEO_AGENT_ID set to agent. */
+  const verdictFrom = async (
+    taskId: string,
+    session: string,
+    handle: string | null,
+    agent: string | null,
+  ) => {
+    await handleSession(session, handle);
+    vi.stubEnv('CLEO_AGENT_ID', agent ?? '');
+    return record(taskId);
+  };
+
+  it('AC1: a claimed author cannot review by setting CLEO_AGENT_ID to another name', async () => {
+    const id = await claimed();
+    await expect(verdictFrom(id, 'ses_author', 'agent-worker', 'someone-else')).rejects.toThrow(
+      /names a different agent than the bound session/,
+    );
+    expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
+  });
+
+  it('AC1: the same agent spelled differently in CLEO_AGENT_ID and the handle is not a disagreement', async () => {
+    const id = await claimed();
+    const v = await verdictFrom(id, 'ses_rev', 'Reviewer-One', 'reviewer_one@mac-mini');
+    expect(v.reviewer).toEqual({ sessionId: 'ses_rev', agentId: 'Reviewer-One' });
+  });
+
+  it('AC1: a session with no handle falls back to CLEO_AGENT_ID, and the author is still refused', async () => {
+    const id = await claimed();
+    await expect(verdictFrom(id, 'ses_nohandle', null, 'agent-worker')).rejects.toThrow(
+      /is an author of/,
+    );
+  });
+
+  it('AC2: a reviewer with no session handle and no CLEO_AGENT_ID is refused', async () => {
+    const id = await claimed();
+    await expect(verdictFrom(id, 'ses_anon', null, null)).rejects.toThrow(/has no identity/);
+    expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
+  });
+
+  it('AC2: with CLEO_AGENT_ID unset, the verdict records the bound session handle', async () => {
+    const id = await claimed();
+    const v = await verdictFrom(id, 'ses_mbx', 'agentmbx-dev', null);
+    expect(v.reviewer).toEqual({ sessionId: 'ses_mbx', agentId: 'agentmbx-dev' });
+  });
+
+  it('AC3: identityKey folds NFKC, full-width letters and Cyrillic and Greek look-alikes', () => {
+    expect(identityKey('cleo-dev')).toBe('cleodev');
+    expect(identityKey('\uFF43\uFF4C\uFF45\uFF4F-\uFF44\uFF45\uFF56')).toBe('cleodev');
+    expect(identityKey('\u0441leo-dev')).toBe('cleodev');
+    expect(identityKey('cleo-d\u0435v')).toBe('cleodev');
+    expect(identityKey('\u03BFrca')).toBe('orca');
+    expect(identityKey('agen\u03C4')).toBe('agent');
+    expect(identityKey('Cleo Dev@mac-mini')).toBe('cleodev');
+  });
+
+  it('AC3: an author reviewing under a look-alike spelling of its name is refused', async () => {
+    const id = await claimed();
+    await expect(verdictFrom(id, 'ses_lookalike', null, '\u0430gent-worker')).rejects.toThrow(
+      /is an author of/,
+    );
+    await expect(verdictFrom(id, 'ses_fullwidth', null, '\uFF41gent-worker')).rejects.toThrow(
+      /is an author of/,
+    );
   });
 });
 
