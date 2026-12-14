@@ -52,6 +52,7 @@ import { subjectSlug } from '../docs/doc-name-rule.js';
 import { normalizeSlug } from '../docs/slug-normalize.js';
 import { provisionIsolatedShell } from '../sdk/isolation.js';
 import { resolveSkillLocation, resolveSkillPath } from '../skills/skill-paths.js';
+import { publishInstructionLines } from '../spawn/publish-instruction.js';
 import { buildLeanChangeBlock } from './lean-change.js';
 import {
   buildBudgetedPsycheMemoryBlock,
@@ -441,6 +442,8 @@ export interface BuildSpawnPromptInput {
    * @task T9226
    */
   spawnCloneExclude?: readonly string[];
+  /** T14775 AC3 — approved `--local-only` opt-out: the worker is told not to publish. */
+  localOnly?: { reason: string };
   /**
    * ORC-006 worker budget constraints injected into the spawn prompt.
    *
@@ -657,6 +660,7 @@ function buildWorktreeSetupBlock(
   worktreeBranch: string,
   taskId: string,
   identity: { sessionId?: string | null; agentId?: string | null } = {},
+  localOnly?: { reason: string },
 ): string {
   // Derive projectHash from the canonical path layout:
   //   ~/.local/share/cleo/worktrees/<projectHash>/<taskId>
@@ -697,6 +701,7 @@ function buildWorktreeSetupBlock(
     isolation.preamble.trimEnd(),
     '```',
     '',
+    ...[publishInstructionLines(localOnly).join(' '), ''],
     `**CRITICAL — WORKTREE ISOLATION**: commit only to \`${worktreeBranch}\`; the orchestrator integrates with \`git merge --no-ff\` (ADR-062). Forbidden: \`git checkout\`, \`git switch\`, \`git branch -b/-D\`, \`git reset --hard\`, \`git worktree add/remove\`, \`git rebase\`, \`git stash pop\`, \`git push --force\`.`,
   ].join('\n');
 }
@@ -1809,10 +1814,16 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
     // to the deterministic handle (mirrors `deriveAgentHandle`) so a prompt
     // built without an explicit handle still attributes to a stable agent.
     authoredSections.push(
-      buildWorktreeSetupBlock(worktreePath, worktreeBranch, taskId, {
-        sessionId,
-        agentId,
-      }),
+      buildWorktreeSetupBlock(
+        worktreePath,
+        worktreeBranch,
+        taskId,
+        {
+          sessionId,
+          agentId,
+        },
+        input.localOnly,
+      ),
     );
   }
   // Spawn-clone exclude filter (T9226) — emitted when the engine applied

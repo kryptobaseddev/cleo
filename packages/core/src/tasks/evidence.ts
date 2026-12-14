@@ -373,7 +373,13 @@ export function parseEvidence(raw: string): ParsedEvidence {
  */
 export type AtomValidation =
   | { ok: true; atom: EvidenceAtom }
-  | { ok: false; reason: string; codeName: string };
+  | {
+      ok: false;
+      reason: string;
+      codeName: string;
+      /** T14831: each refused required-check evaluation's status, for a ci:/pr: atom. */
+      checksStatus?: readonly ('missing' | 'pending' | 'failed')[];
+    };
 
 /**
  * The two roots an evidence atom may be about, named so an arm cannot inherit
@@ -592,7 +598,12 @@ export async function validateAtom(
       });
       return result.ok
         ? { ok: true, atom: result.atom }
-        : { ok: false, reason: result.reason, codeName: result.codeName };
+        : {
+            ok: false,
+            reason: result.reason,
+            codeName: result.codeName,
+            ...(result.checksStatus ? { checksStatus: result.checksStatus } : {}),
+          };
     }
     case 'ci-run': {
       // T14149: a repeat-run.yml run, read from GitHub in the repository. Its

@@ -206,6 +206,10 @@ interface OrchestrateSpawnParams {
   /** T14805 — bypass the lane session cap and load queue; audited. */
   override?: boolean;
   overrideReason?: string;
+  /** T14775 AC3 — the worker is not told to publish; needs {@link localOnlyReason}. */
+  localOnly?: boolean;
+  /** T14775 AC3 — why the worker stays local. */
+  localOnlyReason?: string;
   /** T9807 — sparse-checkout scope prefix (e.g. `packages/cleo`). */
   spawnScope?: string;
   /**
@@ -455,6 +459,8 @@ async function orchestrateSpawnOp(params: OrchestrateSpawnParams) {
     params.baseRef,
     params.includeDeps,
     params.override === true ? { reason: params.overrideReason ?? '' } : undefined,
+    params.localOnly,
+    params.localOnlyReason,
   );
 }
 
@@ -922,6 +928,10 @@ export class OrchestrateHandler implements DomainHandler {
                     ? { overrideReason: params.overrideReason }
                     : {}),
                 }
+              : {}),
+            ...(params.localOnly === true ? { localOnly: true } : {}),
+            ...(typeof params.localOnlyReason === 'string'
+              ? { localOnlyReason: params.localOnlyReason }
               : {}),
           };
           return wrapResult(await coreOps.spawn(p), 'mutate', 'orchestrate', operation, startTime);

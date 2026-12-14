@@ -179,6 +179,8 @@ export interface ClosureWaiver {
   recordedBy: string;
   /** ISO 8601 time it was recorded. */
   recordedAt: string;
+  /** The merged PR the waiver was judged against (`cleo verify --waive --pr`, T14820). */
+  prNumber?: number;
 }
 
 /** Verification gate names. */

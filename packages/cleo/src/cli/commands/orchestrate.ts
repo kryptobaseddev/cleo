@@ -467,6 +467,15 @@ const spawnCommand = defineCommand({
       description:
         'Skip worktree provisioning for this spawn. The opt-out is logged to the audit log (T1140).',
     },
+    'local-only': {
+      type: 'boolean',
+      description:
+        'T14775: do not tell the worker to run cleo worktree publish; needs --reason and is audited to .cleo/audit/spawn-local-only.jsonl',
+    },
+    reason: {
+      type: 'string',
+      description: 'With --local-only: why this worker never publishes (10+ characters)',
+    },
     'no-install': {
       type: 'boolean',
       description:
@@ -572,6 +581,10 @@ const spawnCommand = defineCommand({
                 ? { overrideReason: args['override-reason'] }
                 : {}),
             }
+          : {}),
+        ...(args['local-only'] === true ? { localOnly: true } : {}),
+        ...(typeof args.reason === 'string' && args.reason !== ''
+          ? { localOnlyReason: args.reason }
           : {}),
       },
       { command: 'orchestrate' },
