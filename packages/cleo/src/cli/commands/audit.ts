@@ -24,7 +24,6 @@
  * @adr ADR-051
  */
 
-import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { reconstructLineage } from '@cleocode/core/audit/reconstruct';
 import {
@@ -38,6 +37,7 @@ import {
 import { resolveOrCwd, resolveStoreCleoDir } from '@cleocode/core/paths.js';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { renderAuditReconstruct } from '@cleocode/core/render/orchestration/audit-reconstruct';
+import { execGitSync } from '@cleocode/paths';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
 import { isSubCommandDispatch } from '../lib/subcommand-guard.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -146,7 +146,8 @@ const reconstructCommand = defineCommand({
 /** --fetch: refresh origin's refs so a branch deleted there no longer looks pushed. */
 function fetchRemote(root: string): void {
   try {
-    execFileSync('git', ['-C', root, 'fetch', '--prune', '--quiet', 'origin'], {
+    // T14676: git writes go through the bounded wrapper (no SIGKILL-only path).
+    execGitSync(['-C', root, 'fetch', '--prune', '--quiet', 'origin'], {
       stdio: ['ignore', 'ignore', 'pipe'],
       timeout: 120_000,
     });
