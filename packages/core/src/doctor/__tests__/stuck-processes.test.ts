@@ -248,3 +248,13 @@ describe('stuckProcessesDoctorCheck (T14876)', () => {
     expect(partial.message).toContain('admission ledger unreadable');
   });
 });
+
+describe('NEXUS lock names (T14876)', () => {
+  it('match the modules that own the locks', async () => {
+    const own = await import('../stuck-processes.js');
+    const { INLINE_REFRESH_LOCK_FILE } = await import('../../nexus/freshness.js');
+    const { REINDEX_ON_MERGE_LOCK_FILE } = await import('../../nexus/reindex-on-merge.js');
+    expect(own.INLINE_REFRESH_LOCK_FILE).toBe(INLINE_REFRESH_LOCK_FILE);
+    expect(own.REINDEX_ON_MERGE_LOCK_FILE).toBe(REINDEX_ON_MERGE_LOCK_FILE);
+  });
+});

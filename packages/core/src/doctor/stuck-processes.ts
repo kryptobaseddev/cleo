@@ -34,12 +34,21 @@
 import { readFileSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import { INLINE_REFRESH_LOCK_FILE, REINDEX_ON_MERGE_LOCK_FILE } from '../nexus/lock-files.js';
 import type { WorkerRecord } from '../orchestrate/worker-records.js';
 import { getCleoDirAbsolute } from '../paths.js';
 import { type LedgerEntry, readLedger } from '../resources/admission-ledger.js';
 import { redactCommandLine } from '../resources/run-admission.js';
 import { type ProcessRow, parsePs, runReadOnly } from './system-health.js';
+
+/**
+ * The NEXUS pid lock files under `.cleo/` (T14014), named here rather than
+ * imported: importing nexus/freshness or nexus/reindex-on-merge would load the
+ * NEXUS pipeline into `cleo doctor` (gate 38) and a shared constants module
+ * costs `nexus status` a module (gate 39). A test pins both to their owners.
+ */
+export const INLINE_REFRESH_LOCK_FILE = 'nexus-inline-refresh.lock';
+/** See {@link INLINE_REFRESH_LOCK_FILE}. */
+export const REINDEX_ON_MERGE_LOCK_FILE = 'nexus-reindex.lock';
 
 const MINUTE_MS = 60_000;
 

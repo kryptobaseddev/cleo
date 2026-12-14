@@ -49,7 +49,6 @@ import {
   NEXUS_ALLOW_STALE_ENV,
   type NexusStalePolicy,
 } from './index-health.js';
-import { INLINE_REFRESH_LOCK_FILE } from './lock-files.js';
 import { releasePidLock, takePidLock } from './pid-lock.js';
 
 export {
@@ -716,7 +715,8 @@ function activeCooldown(
   return applies(filed) ?? applies(inProcessCooldown);
 }
 
-export { INLINE_REFRESH_LOCK_FILE };
+/** Lock file under `.cleo/`: one inline refresh at a time per project. */
+export const INLINE_REFRESH_LOCK_FILE = 'nexus-inline-refresh.lock';
 
 /**
  * Admits a heavy inline refresh without waiting; `{ refused }` when the machine

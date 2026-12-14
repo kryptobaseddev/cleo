@@ -487,7 +487,9 @@ export const PROBES = Object.freeze([
     // own status, memory/steward-unit.js (T14750), never re-derived.
     // T14803: +1, worktree/dist/worktree-root.js (the Spotlight / Time Machine exclusion
     // that makes the default worktree root; doctor loads the worktree package).
-    maxModules: 1018,
+    // T14876: +2 for the stuck_processes check: doctor/stuck-processes.js and the
+    // ps reader it shares with `cleo doctor system`, doctor/system-health.js.
+    maxModules: 1020,
     maxRssMb: 310,
   },
   {
