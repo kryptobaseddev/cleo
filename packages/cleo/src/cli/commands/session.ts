@@ -33,13 +33,15 @@ const startCommand = defineCommand({
   args: {
     scope: {
       type: 'string',
-      description: 'Session scope (epic:T### or global)',
-      required: true,
+      description: 'Session scope (epic:T### or global). Default: global',
     },
     name: {
       type: 'string',
-      description: 'Session name',
-      required: true,
+      description: 'Session name. Default: the --agent handle, then a generated name',
+    },
+    note: {
+      type: 'string',
+      description: 'Note recorded on the session when it starts',
     },
     'auto-start': {
       type: 'boolean',
@@ -96,7 +98,7 @@ const startCommand = defineCommand({
     // T1118 L4a — if --owner-auth is set, prompt for a password and derive the HMAC token.
     let ownerAuthToken: string | null | undefined;
     if (args['owner-auth']) {
-      ownerAuthToken = await promptOwnerAuthPassword(args.name ?? 'session');
+      ownerAuthToken = await promptOwnerAuthPassword(args.name ?? args.agent ?? 'session');
       if (!ownerAuthToken) {
         cliError(
           '--owner-auth: password prompt cancelled.',
@@ -115,6 +117,7 @@ const startCommand = defineCommand({
       {
         scope: args.scope,
         name: args.name,
+        note: args.note as string | undefined,
         autoStart: (args['auto-start'] || args['auto-focus']) as boolean | undefined,
         // CLI-level alias normalization: --focus and --start-task both map to startTask (ADR-057 D2)
         startTask: (args['start-task'] ?? args.focus) as string | undefined,
@@ -499,6 +502,83 @@ const gcCommand = defineCommand({
   },
 });
 
+/**
+ * cleo session archive — move old ended-session payloads (debriefs, handoff
+ * entries) out of cleo.db into a JSONL file, keeping every row (T14856).
+ */
+const archiveCommand = defineCommand({
+  meta: {
+    name: 'archive',
+    description:
+      'Move old ended-session debrief and handoff payloads to a JSONL archive file (rows are kept; undo with archive-restore)',
+  },
+  args: {
+    'older-than-days': {
+      type: 'string',
+      description: 'Archive sessions that ended more than this many days ago (default 30)',
+    },
+    keep: {
+      type: 'string',
+      description: 'Always keep the newest N ended sessions whole (default 50)',
+    },
+    'dry-run': { type: 'boolean', description: 'Report what would move and write nothing' },
+    vacuum: {
+      type: 'boolean',
+      description: 'Run VACUUM afterwards so cleo.db shrinks on disk (takes an exclusive lock)',
+    },
+  },
+  async run({ args }) {
+    const { getProjectRoot } = await import('@cleocode/core');
+    const { archiveSessionPayloads } = await import(
+      '@cleocode/core/sessions/session-payload-archive.js'
+    );
+    const olderThanDays = args['older-than-days']
+      ? Number.parseInt(String(args['older-than-days']), 10)
+      : undefined;
+    const keepNewest = args.keep ? Number.parseInt(String(args.keep), 10) : undefined;
+    for (const [flag, value] of [
+      ['--older-than-days', olderThanDays],
+      ['--keep', keepNewest],
+    ] as const) {
+      if (value !== undefined && (!Number.isFinite(value) || value < 0)) {
+        cliError(`${flag} must be a non-negative integer`, ExitCode.INVALID_INPUT);
+        process.exitCode = ExitCode.INVALID_INPUT;
+        return;
+      }
+    }
+    const result = await archiveSessionPayloads(await getProjectRoot(), {
+      olderThanDays,
+      keepNewest,
+      dryRun: args['dry-run'] === true,
+      vacuum: args.vacuum === true,
+    });
+    cliOutput(result, { command: 'session archive', operation: 'session.archive' });
+  },
+});
+
+/** cleo session archive-restore — put archived session payloads back (T14856). */
+const archiveRestoreCommand = defineCommand({
+  meta: {
+    name: 'archive-restore',
+    description: 'Restore session payloads from a file written by cleo session archive',
+  },
+  args: {
+    file: {
+      type: 'positional',
+      description: 'Archive file (.cleo/archive/session-payloads/sessions-*.jsonl)',
+      required: true,
+    },
+  },
+  async run({ args }) {
+    const { getProjectRoot } = await import('@cleocode/core');
+    const { restoreSessionPayloads } = await import(
+      '@cleocode/core/sessions/session-payload-archive.js'
+    );
+    const result = await restoreSessionPayloads(await getProjectRoot(), String(args.file));
+    cliOutput(result, { command: 'session archive-restore', operation: 'session.archive-restore' });
+  },
+});
+
 /** cleo session show — show full details for a session */
 const showCommand = defineCommand({
   meta: {
@@ -833,6 +913,8 @@ export const sessionCommand = defineCommand({
     find: findCommand,
     list: listCommand,
     gc: gcCommand,
+    archive: archiveCommand,
+    'archive-restore': archiveRestoreCommand,
     show: showCommand,
     'context-drift': contextDriftCommand,
     drift: driftCommand,

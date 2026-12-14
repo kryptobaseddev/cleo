@@ -55,12 +55,58 @@ import {
   createCleoRpcSessionResolver,
   createNexusCleoRpcVerifiers,
   createNexusHostGrantSource,
+  createNexusOrgSenderPolicy,
   createRelayDirectRpcMailbox,
   describeListenerError,
   exposedOperations,
+  type NexusOrgKeySource,
+  type NexusOrgSenderPolicy,
   type RelayDirectKeyPair,
   startCleoRpcHostListener,
 } from '@cleocode/runtime/gateway/mcp';
+
+/** G11: the sender wiring of one `cleo cloud listen` host (see {@link createNexusOrgSenderPolicy}). */
+export interface CloudListenSenderWiring {
+  policy: NexusOrgSenderPolicy;
+  /** Options for createAgentMbxCoreRpcMailbox: the live org + slug-host signer check. */
+  mailboxOptions: { senderKeyIdOf: NexusOrgSenderPolicy['senderKeyIdOf'] };
+  /** The handler's allowed sender key ids (pins, else org-filtered published keys). */
+  allowedSenderKeyIds: NexusOrgSenderPolicy['allowedSenderKeyIds'];
+}
+
+/**
+ * Build the org-bound sender wiring for a host. runCloudListen passes `mailboxOptions` to the mailbox and
+ * `allowedSenderKeyIds` to the handler, so the same org rules hold on both sides.
+ *
+ * @param cfg - The org this host serves and its pinned signer keys.
+ * @param nexus - The Nexus key source.
+ * @returns The wiring.
+ */
+export function cloudListenSenderWiring(
+  cfg: Pick<CloudListenConfig, 'orgId' | 'signerKeys'>,
+  nexus: NexusOrgKeySource,
+): CloudListenSenderWiring {
+  const policy = createNexusOrgSenderPolicy(nexus, { orgId: cfg.orgId, pins: cfg.signerKeys });
+  return {
+    policy,
+    mailboxOptions: { senderKeyIdOf: policy.senderKeyIdOf },
+    allowedSenderKeyIds: policy.allowedSenderKeyIds,
+  };
+}
+
+/** G11: wrap a mailbox so the sender key id it reports must be allowed for the host's org (a mailbox with no envelope). */
+export function withOrgBoundSender(
+  mailbox: CleoRpcListenerMailbox,
+  policy: NexusOrgSenderPolicy,
+): CleoRpcListenerMailbox {
+  return {
+    ...mailbox,
+    async open(id) {
+      const opened = await mailbox.open(id);
+      return { ...opened, senderKeyId: await policy.keyIdForOrg(opened.senderKeyId) };
+    },
+  };
+}
 
 /** Parsed citty args. */
 type Args = Readonly<Record<string, unknown>>;
@@ -548,10 +594,18 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
         ...(cfg.mbxSession ? { session: cfg.mbxSession } : {}),
       })
     : null;
+  const nexus = createNexusCleoRpcVerifiers({
+    nexusApiUrl: cfg.apiUrl,
+    allowInsecureLocalhost: cfg.allowInsecureLocalhost,
+    onError: (r) =>
+      writeLog({ level: 'warn', event: 'nexus.jwks-error', error: describeListenerError(r.error) }),
+  });
+  // G11: one org-bound sender policy for the mailbox (live signer check) and the handler (allowed key ids).
+  const wiring = cloudListenSenderWiring(cfg, nexus);
   let mailbox: CleoRpcListenerMailbox;
   let presenceSigner: ((m: string) => string | Promise<string>) | null = null;
   if (mbx) {
-    mailbox = createAgentMbxCoreRpcMailbox(mbx);
+    mailbox = createAgentMbxCoreRpcMailbox(mbx, wiring.mailboxOptions);
   } else {
     const rd = cfg.relayDirect as CloudListenRelayDirectConfig;
     const relay = await loadAgentMbxRelay();
@@ -577,6 +631,8 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       onAckError: (err) =>
         writeLog({ level: 'warn', event: 'relay.ack-failed', error: describeListenerError(err) }),
     });
+    // G11: a relay-direct sender key id is checked against the org too.
+    mailbox = withOrgBoundSender(mailbox, wiring.policy);
     if (!rd.relayPubkey) {
       writeLog({
         level: 'warn',
@@ -599,12 +655,6 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
     });
   }
   const presence = presenceSigner ? await startPresence(cfg, presenceSigner, ac.signal) : null;
-  const nexus = createNexusCleoRpcVerifiers({
-    nexusApiUrl: cfg.apiUrl,
-    allowInsecureLocalhost: cfg.allowInsecureLocalhost,
-    onError: (r) =>
-      writeLog({ level: 'warn', event: 'nexus.jwks-error', error: describeListenerError(r.error) }),
-  });
   const mutateOps = new Set(
     exposedOperations()
       .filter((op) => op.gateway === 'mutate')
@@ -638,9 +688,9 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
     expectedOrgId: cfg.orgId,
     expectedProjectId: cfg.projectId,
     // Pins replace the key-set-derived ids; otherwise every published relay key
-    // (kid, Nexus fp, AgentMBX fp). getSenderKeyIds throws on a key-set outage,
+    // (kid, Nexus fp, AgentMBX fp) not bound to another org (G11). getSenderKeyIds throws on a key-set outage,
     // which the listener turns into "leave unacked and back off".
-    allowedSenderKeyIds: cfg.signerKeys ?? (() => nexus.getSenderKeyIds()),
+    allowedSenderKeyIds: wiring.allowedSenderKeyIds,
     verifyMutationGrant: nexus.verifyMutationGrant,
     verifyConfirmTicket: nexus.verifyConfirmTicket,
     resolveSession: (caller, op) => sessions.resolveSession(caller, op),

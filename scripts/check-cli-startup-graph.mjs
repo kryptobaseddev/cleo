@@ -487,7 +487,9 @@ export const PROBES = Object.freeze([
     // own status, memory/steward-unit.js (T14750), never re-derived.
     // T14803: +1, worktree/dist/worktree-root.js (the Spotlight / Time Machine exclusion
     // that makes the default worktree root; doctor loads the worktree package).
-    maxModules: 1018,
+    // T14856: +2 for the store-size check: system/store-size-check.js and
+    // sessions/session-payload-archive.js (its read-only archive planner).
+    maxModules: 1020,
     maxRssMb: 310,
   },
   {

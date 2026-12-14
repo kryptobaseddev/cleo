@@ -3,18 +3,22 @@
  * Pure functions only: nothing here opens a mailbox, a store or the network.
  */
 
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { AgentMbxRpcMessageRow } from '@cleocode/runtime/gateway/mcp';
 import { describe, expect, it } from 'vitest';
 import {
   agentMbxCoreCandidates,
   agentMbxRelayCandidates,
   CLEO_RPC_HOST_MAILBOX,
   CloudListenError,
+  cloudListenSenderWiring,
   hostPresenceAgents,
   parseCloudListenArgs,
   readKeyPairFile,
+  withOrgBoundSender,
 } from '../cleo-rpc-listen-cli.js';
 
 const url = (raw?: string) => raw ?? 'https://api.cleocode.dev';
@@ -299,5 +303,82 @@ describe('hostPresenceAgents (T14884)', () => {
       if (prev === undefined) delete process.env['CLEO_AGENTMBX_DISABLE'];
       else process.env['CLEO_AGENTMBX_DISABLE'] = prev;
     }
+  });
+});
+
+describe('G11 cloud listen sender wiring (T14903)', () => {
+  type Binding = { orgId: string; orgSlug?: string } | null;
+  /** A Nexus key source double: key id -> binding. */
+  const source = (bindings: Record<string, Binding>) => ({
+    async getSenderKeyIds(forOrg?: { orgId: string }) {
+      return Object.entries(bindings)
+        .filter(([, b]) => b && (!forOrg || b.orgId === '*' || b.orgId === forOrg.orgId))
+        .map(([k]) => k);
+    },
+    async getSenderKeyBinding(id: string) {
+      return bindings[id] ?? null;
+    },
+  });
+  const row = (key: string, host = 'nexus-acme'): AgentMbxRpcMessageRow => ({
+    id: 'm1',
+    body: '{}',
+    trust: 'verified',
+    thread: null,
+    envelope: JSON.stringify({
+      from: 'cleo-rpc@' + host,
+      sig: { alg: 'ed25519', host, key, value: 'c2ln' },
+      meta: { sender_verification: 'cloud-delegated' },
+    }),
+  });
+  const keys = {
+    shared: { orgId: '*' },
+    a: { orgId: 'org-a' },
+    b: { orgId: 'org-b' },
+  } as const;
+
+  it('the handler key list is org-filtered, or exactly the pins', async () => {
+    const n = source(keys);
+    expect(await cloudListenSenderWiring({ orgId: 'org-a' }, n).allowedSenderKeyIds()).toEqual([
+      'shared',
+      'a',
+    ]);
+    expect(
+      await cloudListenSenderWiring({ orgId: 'org-a', signerKeys: ['b'] }, n).allowedSenderKeyIds(),
+    ).toEqual(['b']);
+  });
+
+  it('the mailbox option is the live check: it refuses a key bound to another org, pinned or not', async () => {
+    const n = source(keys);
+    const w = cloudListenSenderWiring({ orgId: 'org-a' }, n);
+    expect(await w.mailboxOptions.senderKeyIdOf(row('a'))).toBe('a');
+    expect(await w.mailboxOptions.senderKeyIdOf(row('shared'))).toBe('shared');
+    expect(await w.mailboxOptions.senderKeyIdOf(row('b'))).toBeNull();
+    const pinned = cloudListenSenderWiring({ orgId: 'org-a', signerKeys: ['b', 'a'] }, n);
+    expect(await pinned.mailboxOptions.senderKeyIdOf(row('b'))).toBeNull();
+    expect(await pinned.mailboxOptions.senderKeyIdOf(row('a'))).toBe('a');
+  });
+
+  it('withOrgBoundSender nulls a relay-direct sender key id that belongs to another org', async () => {
+    const w = cloudListenSenderWiring({ orgId: 'org-a' }, source(keys));
+    const inner = (senderKeyId: string | null) => ({
+      list: async () => [],
+      open: async () => ({ body: '{}', thread: null, senderKeyId }),
+      reply: async () => ({ id: 'r' }),
+      ack: async () => undefined,
+    });
+    expect((await withOrgBoundSender(inner('b'), w.policy).open('m')).senderKeyId).toBeNull();
+    expect((await withOrgBoundSender(inner('a'), w.policy).open('m')).senderKeyId).toBe('a');
+    expect((await withOrgBoundSender(inner(null), w.policy).open('m')).senderKeyId).toBeNull();
+  });
+
+  it('runCloudListen uses the wiring on both sides (mailbox options, handler list, relay-direct wrapper)', () => {
+    const src = readFileSync(
+      fileURLToPath(new URL('../cleo-rpc-listen-cli.ts', import.meta.url)),
+      'utf8',
+    );
+    expect(src).toContain('cloudListenSenderWiring(cfg, nexus)');
+    expect(src).toContain('createAgentMbxCoreRpcMailbox(mbx, wiring.mailboxOptions)');
+    expect(src).toContain('allowedSenderKeyIds: wiring.allowedSenderKeyIds');
+    expect(src).toContain('withOrgBoundSender(mailbox, wiring.policy)');
   });
 });
