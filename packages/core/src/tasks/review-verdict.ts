@@ -504,7 +504,8 @@ function dropHost(name: string): string {
  * `cleo-dev`), the rest is lowercased, Cyrillic and Greek look-alikes are folded to Latin, and
  * every remaining non-alphanumeric character is removed (`CleoDev`, `cleo-dev`, `Cleo Dev` are
  * one identity). A handle that keeps a letter outside a-z after folding (CJK, и, п, ...), or has no
- * Latin letter or digit left, falls back to its NFKC-lowercased raw string, so 全栈-1, 测试-1
+ * Latin letter or digit left, falls back to the folded string with punctuation dropped (letters of
+ * any script kept), so 全栈-1, 测试-1
  * and 1 stay distinct and two different such agents never share the empty key. A leading
  * `@` is not a host.
  */
@@ -517,6 +518,11 @@ export function identityKey(name: string): string {
   // stripping it would make 全栈-1, 测试-1 and 1 one key, and иван become bah (T14859).
   const keepsForeignLetter = /(?![a-z])\p{L}/u.test(folded);
   if (key !== '' && !keepsForeignLetter) return key;
+  // The fallback is the folded string itself (accents, zero-width characters and confusables
+  // already folded), keeping letters of any script and digits but dropping punctuation, so a
+  // look-alike letter still folds when the handle also has a foreign letter (T14859).
+  const kept = folded.replace(/[^\p{L}\p{N}]+/gu, '');
+  if (kept !== '') return kept;
   return dropHost(name.normalize('NFKC').replace(IGNORABLE, '')).toLowerCase();
 }
 

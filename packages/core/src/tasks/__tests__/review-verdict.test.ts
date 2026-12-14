@@ -32,6 +32,7 @@ import {
   type ReviewDeps,
   recordReviewVerdict,
   reviewAuthors,
+  reviewerIsAuthor,
   reviewVerdictsFor,
   withholdDiffPaths,
 } from '../review-verdict.js';
@@ -1382,6 +1383,40 @@ describe('identityKey folding (T14859)', () => {
     // The same handle, spelled with a different host or zero-width character, is still one key.
     expect(identityKey('\u5168\u6808-1@mac-mini')).toBe(identityKey('\u5168\u6808-1'));
     expect(identityKey('\u5168\u200B\u6808-1')).toBe(identityKey('\u5168\u6808-1'));
+  });
+
+  it('a look-alike letter still folds when the handle also has a foreign letter that is not a look-alike', () => {
+    // Review of #3114 at 3f9bc19c: the raw NFKC fallback skipped confusable and accent folding.
+    expect(identityKey('\u0441leo-\u0438')).toBe(identityKey('cleo-\u0438'));
+    expect(identityKey('\u0430lice\u0434')).toBe(identityKey('alice\u0434'));
+    expect(identityKey('\u03BFrca\u03BB')).toBe(identityKey('orca\u03BB'));
+    expect(identityKey('caf\u00E9\u0438')).toBe(identityKey('cafe\u0438'));
+    expect(
+      reviewerIsAuthor(
+        { sessionIds: [], agentIds: ['cleo-\u0438'] },
+        { sessionId: null, agentId: '\u0441leo-\u0438' },
+      ),
+    ).toBe(true);
+    expect(
+      reviewerIsAuthor(
+        { sessionIds: [], agentIds: ['alice\u0434'] },
+        { sessionId: null, agentId: '\u0430lice\u0434' },
+      ),
+    ).toBe(true);
+    expect(
+      reviewerIsAuthor(
+        { sessionIds: [], agentIds: ['orca\u03BB'] },
+        { sessionId: null, agentId: '\u03BFrca\u03BB' },
+      ),
+    ).toBe(true);
+    expect(
+      reviewerIsAuthor(
+        { sessionIds: [], agentIds: ['cafe\u0438'] },
+        { sessionId: null, agentId: 'caf\u00E9\u0438' },
+      ),
+    ).toBe(true);
+    // Different foreign letters stay different agents.
+    expect(identityKey('cleo-\u0438')).not.toBe(identityKey('cleo-\u0434'));
   });
 
   it('a handle whose letters all fold to a-z still folds as before', () => {
