@@ -82,6 +82,8 @@ if (!process.env.UV_THREADPOOL_SIZE) {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const cliPath = resolve(__dirname, '../dist/cli/index.js');
 const args = process.argv.slice(2);
+/** `cleo --version`: reads no store, so it runs in this process, never in a child (T14856). */
+const isVersionProbe = args.length === 1 && (args[0] === '--version' || args[0] === '-V');
 
 // T14856: the V8 old-space cap is chosen from the host's RAM in ./heap-cap.js
 // (a quarter of total RAM, 1536-4096 MB, shrinking under pressure but never
@@ -144,8 +146,11 @@ if (
     process.stderr.write('[cleo hook] project runner unavailable; operation allowed. Run cleo doctor hooks.\n');
     process.exitCode = 0;
   }
-} else if (process.execArgv.some((a) => a.startsWith('--max-old-space-size='))) {
+} else if (isVersionProbe || process.execArgv.some((a) => a.startsWith('--max-old-space-size='))) {
   // Our own re-exec child: single process, signals reach the CLI directly.
+  // A `--version` probe also runs here: it reads no store, so it needs no
+  // heap cap and no abort wrapper, and the packed-install smoke guards the
+  // probe against spawning any child process (T14856).
   await import(cliPath);
 } else if (heapCapApplied()) {
   // T14856: an operator's NODE_OPTIONS cap. Keep their cap (never lower it),

@@ -201,6 +201,35 @@ describe('bin/cleo.js re-exec (T14856)', () => {
     expect(mb).toBeLessThanOrEqual(HEAP_CAP_CEILING_MB);
   });
 
+  it.each([
+    ['with an operator cap in NODE_OPTIONS', { NODE_OPTIONS: '--max-old-space-size=2048' }],
+    ['with no cap anywhere', {}],
+  ])('a --version probe spawns no child process, %s (packed-install smoke guard)', (_label, extra) => {
+    // The packed smoke runs `cleo --version` under a guard that throws on any child_process
+    // spawn; the cap-aware child path must not apply to a probe that reads no store.
+    const shim = shimWithCli("process.stdout.write('1.2.3\\n');\n");
+    const guard = join(dir as string, 'guard.mjs');
+    writeFileSync(
+      guard,
+      "import child from 'node:child_process';\n" +
+        "import { syncBuiltinESMExports } from 'node:module';\n" +
+        "const denied = () => { throw new Error('spawn denied'); };\n" +
+        "for (const k of ['spawn','spawnSync','exec','execSync','execFile','execFileSync','fork']) child[k] = denied;\n" +
+        'syncBuiltinESMExports();\n',
+    );
+    const env = { ...process.env, ...extra } as Record<string, string | undefined>;
+    if (!('NODE_OPTIONS' in extra)) delete env.NODE_OPTIONS;
+    delete env.CLEO_MAX_OLD_SPACE_MB;
+    const run = spawnSync(process.execPath, ['--import', guard, shim, '--version'], {
+      env,
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    expect(run.stderr).not.toContain('spawn denied');
+    expect(run.status).toBe(0);
+    expect(run.stdout.trim()).toBe('1.2.3');
+  });
+
   it('reports a child abort as E_CLI_ABORTED with exit 1, not SIGABRT / 134', () => {
     const shim = shimWithCli("process.kill(process.pid, 'SIGABRT');\n");
     const run = runShim(shim);
