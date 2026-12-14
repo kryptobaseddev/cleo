@@ -140,7 +140,7 @@ export async function startSession(
   params: SessionStartParams,
 ): Promise<Session> {
   const accessor = await getTaskAccessor(projectRoot);
-  const scope = parseScope(params.scope);
+  const scope = parseScope(params.scope?.trim() ? params.scope.trim() : 'global');
   // T14453: only the active rows — the guard needs nothing else.
   const sessions = await accessor.loadSessions({ status: 'active' });
 

@@ -428,7 +428,7 @@
     "packages/cleo/src/dispatch/domains/service.ts :: E_NOT_FOUND": 1,
     "packages/cleo/src/dispatch/domains/session.ts :: E_CANON_INVALID": 1,
     "packages/cleo/src/dispatch/domains/session.ts :: E_INTERNAL": 7,
-    "packages/cleo/src/dispatch/domains/session.ts :: E_INVALID_INPUT": 6,
+    "packages/cleo/src/dispatch/domains/session.ts :: E_INVALID_INPUT": 5,
     "packages/cleo/src/dispatch/domains/session.ts :: E_NOT_FOUND": 3,
     "packages/cleo/src/dispatch/domains/sticky.ts :: E_CONVERT_FAILED": 3,
     "packages/cleo/src/dispatch/domains/sticky.ts :: E_INVALID_INPUT": 10,
