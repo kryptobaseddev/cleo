@@ -136,6 +136,7 @@ import type { LaneSpawnState } from './lane-admission.js';
 /** A successful spawn-session resolution (session allocated, task claimed). */
 type SpawnSessionClaimed = Extract<SpawnSessionResolution, { ok: true }>;
 
+import { hostPresenceEnrolled, registerWorkerPresence } from '../cloud/nexus-host-presence.js';
 import { recordLocalOnlySpawn, validateLocalOnly } from '../spawn/publish-instruction.js';
 import {
   auditWorktreeLockReclaim,
@@ -145,7 +146,7 @@ import {
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveBoundSession } from '../store/session-store.js';
 import { getTaskPipelineStageSource } from '../tasks/pipeline-stage.js';
-import { resolveLeadMailbox } from './agentmbx.js';
+import { harnessOfMbxCli, resolveLeadMailbox, workerMailboxName } from './agentmbx.js';
 import { isLeadWorkerV1Enabled, resolveIsolation } from './isolation-policy.js';
 import { openAgentRegistryDbForComposer } from './plan.js';
 import {
@@ -685,6 +686,8 @@ export async function composeSpawnForTask(
     worktreeBranch?: string;
     /** AgentMBX mailbox of the spawning lead, printed in the prompt (T13943). */
     leadMailbox?: string;
+    /** Mailbox the worker claims, printed in the prompt (T14884). */
+    workerMailbox?: string;
     /**
      * Glob patterns excluded from the worktree (T9226). When set, a
      * `## Worktree Scope` section is injected into the spawn prompt.
@@ -749,6 +752,9 @@ export async function composeSpawnForTask(
       worktreePath: options.worktreePath,
       worktreeBranch: options.worktreeBranch,
       ...(leadMailbox ? { leadMailbox } : {}),
+      ...(options.workerMailbox && !options.verdictOnly
+        ? { workerMailbox: options.workerMailbox }
+        : {}),
       spawnCloneExclude: options.spawnCloneExclude,
       ...(options.localOnly ? { localOnly: options.localOnly } : {}),
       // T10430 — pass the atomicity waiver into the composer. When set to
@@ -1088,6 +1094,10 @@ export async function orchestrateSpawnExecute(
       role: opts.lead ? 'lead' : 'worker',
     };
 
+    // T14884 AC3 — on a host with a presence enrolment, a worker gets a named
+    // mailbox: its prompt says to claim it, and spawn posts it to the hub directory.
+    const workerMailbox =
+      opts.lead === undefined && hostPresenceEnrolled() ? workerMailboxName(taskId) : null;
     let payload = await composeSpawnForTask(taskId, cwd, {
       tier,
       sessionId: activeSessionId,
@@ -1096,6 +1106,7 @@ export async function orchestrateSpawnExecute(
       protocol: protocolType,
       ...(orca ? { harnessHint: 'generic' as const } : {}),
       ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
+      ...(workerMailbox ? { workerMailbox } : {}),
       // T14363 — a lead is told it is one: the ct-lead excerpt and dispatch rules load.
       ...(opts.lead !== undefined ? { role: 'lead' as const } : {}),
     });
@@ -1223,6 +1234,7 @@ export async function orchestrateSpawnExecute(
         worktreePath: worktreeResult.path,
         worktreeBranch: worktreeResult.branch,
         ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
+        ...(workerMailbox ? { workerMailbox } : {}),
       });
     } else if (isolationResolution.kind === 'refused') {
       const wtErr = isolationResolution.error;
@@ -1543,6 +1555,22 @@ export async function orchestrateSpawnExecute(
     if (keepExecLock && opts.lead === undefined) {
       const leased = await holdLaneLease(taskId, cwd, activeSessionId, result.ownership);
       keepExecReservation = !leased;
+    }
+
+    // T14884 AC3 — list the started worker in the Nexus hub directory with its
+    // harness. Best effort and bounded: it never fails or blocks the spawn.
+    if (workerMailbox && dispatched) {
+      const presence = await registerWorkerPresence({
+        name: workerMailbox,
+        harness: harnessOfMbxCli(adapter.providerId),
+        status: 'online',
+      }).catch(() => ({ posted: false as const, reason: 'error' }));
+      if (!presence.posted) {
+        getLogger('engine:orchestrate').warn(
+          { taskId, mailbox: workerMailbox, reason: presence.reason },
+          'T14884 worker not posted to the Nexus hub directory',
+        );
+      }
     }
 
     // Run declarative post-start worktree hooks after the agent is spawned.

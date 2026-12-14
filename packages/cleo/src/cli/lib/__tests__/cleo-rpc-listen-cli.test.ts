@@ -15,6 +15,7 @@ import {
   CLEO_RPC_HOST_MAILBOX,
   CloudListenError,
   cloudListenSenderWiring,
+  hostPresenceAgents,
   parseCloudListenArgs,
   readKeyPairFile,
   withOrgBoundSender,
@@ -289,6 +290,19 @@ describe('agentMbxRelayCandidates', () => {
       'file:///opt/n/lib/node_modules/agentmbx/dist/relay-stateless.js',
     ]);
     expect(agentMbxRelayCandidates({}, '/home/u', () => null)).toEqual(['agentmbx/relay']);
+  });
+});
+
+describe('hostPresenceAgents (T14884)', () => {
+  it('fails (so the presence loop backs off) when agentmbx cannot be read, never posting an empty list', async () => {
+    const prev = process.env['CLEO_AGENTMBX_DISABLE'];
+    process.env['CLEO_AGENTMBX_DISABLE'] = '1';
+    try {
+      await expect(hostPresenceAgents()).rejects.toThrow('agentmbx is not installed');
+    } finally {
+      if (prev === undefined) delete process.env['CLEO_AGENTMBX_DISABLE'];
+      else process.env['CLEO_AGENTMBX_DISABLE'] = prev;
+    }
   });
 });
 
