@@ -1,5 +1,40 @@
 # Changelog
 
+## [2026.12.6] (2026-12-14)
+
+### Added
+
+- cleo audit unsaved is a read-only sweep of unpushed, dirty, stashed, detached and PR-less work, with .cleo/unsaved-ignore and a JSON snapshot _(provenance: [T14777](https://github.com/kryptobaseddev/cleo/search?q=T14777&type=commits))_
+- cleo cloud rotate rotates this machine's Cleo Nexus device credential through E8 _(provenance: [T14873](https://github.com/kryptobaseddev/cleo/search?q=T14873&type=commits))_
+- agents without the CLI can review PRs and read sessions, docs and memory over MCP and hosted cleo-rpc (22 more tools) _(provenance: [T14879](https://github.com/kryptobaseddev/cleo/search?q=T14879&type=commits))_
+- orchestrate spawn caps a lane at 2 live sessions, queues spawns above load 36, and ends a finished task's worker _(provenance: [T14805](https://github.com/kryptobaseddev/cleo/search?q=T14805&type=commits))_
+- Sync is released and on by default; cleo login nexus leaves a linked project syncing with no enable step _(provenance: [T13549](https://github.com/kryptobaseddev/cleo/search?q=T13549&type=commits))_
+
+### Fixed
+
+- nexus impact/context self-heal a stale index: refresh inline when too far behind HEAD (bounded, even with no recorded cost), else answer with W_NEXUS_INDEX_STALE plus one detached background refresh; exit 111 only with --require-fresh _(provenance: [T14868](https://github.com/kryptobaseddev/cleo/search?q=T14868&type=commits))_
+- cleo add refusals name the exact flag with an example value, and their fix is the caller's own add command with the missing --depends, --depends-waiver, --parent (real candidates when CLEO sees them) or --type added _(provenance: [T14870](https://github.com/kryptobaseddev/cleo/search?q=T14870&type=commits))_
+- docs fetch resolves every slug docs list shows (manifest-only blobs included, envelope, --content, view and MCP); a miss names up to 5 nearest slugs with a fix, a unique case-insensitive match resolves, and a file-path ref is named as one _(provenance: [T14872](https://github.com/kryptobaseddev/cleo/search?q=T14872&type=commits))_
+- cleo cloud rotate tries a pending credential first, sends E8 once, and reports a rotation-conflict as E_NEXUS_CREDENTIAL_COMPROMISED _(provenance: [T14881](https://github.com/kryptobaseddev/cleo/search?q=T14881&type=commits))_
+- cleo find 0852 resolves T852, and an exact bare-id hit reports its own match reason _(provenance: [T14862](https://github.com/kryptobaseddev/cleo/search?q=T14862&type=commits))_
+- cleo find T123 and cleo find 123 return that task as an id match instead of an empty list _(provenance: [T14862](https://github.com/kryptobaseddev/cleo/search?q=T14862&type=commits))_
+- cleo cloud listen trusts a Nexus relay key only for the org this host serves, on the live path too (G11) _(provenance: [T14903](https://github.com/kryptobaseddev/cleo/search?q=T14903&type=commits))_
+- A cancelled main CI run no longer blocks an earlier green main run that contains the merge commit from standing in _(provenance: [T14893](https://github.com/kryptobaseddev/cleo/search?q=T14893&type=commits))_
+- A reviewer handle with an accent or a zero-width character is still recognized as the task's author, non-Latin handles no longer collapse to one key, and the confusables table drops non-look-alikes _(provenance: [T14859](https://github.com/kryptobaseddev/cleo/search?q=T14859&type=commits))_
+- lane admission fails closed with a retryable E_SPAWN_LANE_UNAVAILABLE instead of spawning ungated, and a successful spawn reports its lane state _(provenance: [T14805](https://github.com/kryptobaseddev/cleo/search?q=T14805&type=commits))_
+- A review verdict is recorded as the bound session's own agent; CLEO_AGENT_ID cannot override it, unidentified reviewers are refused, and look-alike letters compare equal _(provenance: [T14852](https://github.com/kryptobaseddev/cleo/search?q=T14852&type=commits))_
+- review nits: a remote review verdict is attributed to the caller and its merge refresh is coalesced, unsaved --json snapshots carry partial failures, session.status and docs.status refuse params over cleo-rpc, memory.find keeps --agent _(provenance: [T14879](https://github.com/kryptobaseddev/cleo/search?q=T14879&type=commits), [T14890](https://github.com/kryptobaseddev/cleo/search?q=T14890&type=commits), [T14861](https://github.com/kryptobaseddev/cleo/search?q=T14861&type=commits), [T14777](https://github.com/kryptobaseddev/cleo/search?q=T14777&type=commits))_
+- Recording the same review verdict twice returns the first verdict and adds no row _(provenance: [T14865](https://github.com/kryptobaseddev/cleo/search?q=T14865&type=commits))_
+- cleo sizes its heap from the machine, reports heap pressure as a typed error instead of exit 134, flags bloated stores in doctor, and can archive old session payloads reversibly _(provenance: [T14856](https://github.com/kryptobaseddev/cleo/search?q=T14856&type=commits))_
+- cleo session list --limit 0 no longer dies on a large store; a negative limit is clamped; an unlimited list is ordered by the store _(provenance: [T14888](https://github.com/kryptobaseddev/cleo/search?q=T14888&type=commits))_
+- cleo session list pages, orders and counts in SQL, so listing sessions no longer loads every row on a large store _(provenance: [T14860](https://github.com/kryptobaseddev/cleo/search?q=T14860&type=commits))_
+- memory find prints ISO-8601 UTC dates on every device _(provenance: [T14900](https://github.com/kryptobaseddev/cleo/search?q=T14900&type=commits))_
+- In JSON mode the no-session-bound warning is a W_SESSION_UNBOUND entry in meta.warnings instead of a stderr line, so cleo output piped into jq with 2>&1 parses _(provenance: [T14866](https://github.com/kryptobaseddev/cleo/search?q=T14866&type=commits))_
+- cleo audit unsaved fails loudly when git worktree list fails, and --all-projects keeps the projects that succeeded _(provenance: [T14777](https://github.com/kryptobaseddev/cleo/search?q=T14777&type=commits))_
+- worker cleanup never signals pid 0, 1, itself or its own process group; the orphan test no longer reads an empty pid as 0 and SIGKILLs the shard 2 runner group _(provenance: [T14906](https://github.com/kryptobaseddev/cleo/search?q=T14906&type=commits))_
+- worktree-napi load errors name the rebuild command that runs; the fallback status test is deterministic _(provenance: [T14861](https://github.com/kryptobaseddev/cleo/search?q=T14861&type=commits))_
+- cleo doctor reports a stale worktree-napi addon (no tryLockFile) and names a rebuild command that runs _(provenance: [T14861](https://github.com/kryptobaseddev/cleo/search?q=T14861&type=commits))_
+
 ## [2026.12.3] (2026-12-09)
 
 ### Added
