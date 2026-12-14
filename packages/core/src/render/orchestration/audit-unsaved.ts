@@ -4,7 +4,9 @@
  *
  * @task T14777
  */
-import { formatUnsavedHuman, type UnsavedReport } from '../../audit/unsaved.js';
+
+import type { UnsavedReport } from '../../audit/unsaved.js';
+import { formatUnsavedHuman } from '../../audit/unsaved-format.js';
 
 /**
  * Render an unsaved sweep for people.
