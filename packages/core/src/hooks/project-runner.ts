@@ -18,6 +18,7 @@ import {
   ProjectHookVerdictSchema,
 } from '@cleocode/contracts/project-hooks.js';
 import { discoveryEnv } from '../git/work-tree.js';
+import { killProcessGroup } from '../resources/safe-signal.js';
 import { atomicWrite } from '../store/atomic.js';
 import {
   computeHookActivation,
@@ -302,8 +303,10 @@ async function executeOne(
       };
       const killGroup = (): void => {
         try {
-          if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
-          else child.kill('SIGKILL');
+          if (process.platform !== 'win32' && child.pid) {
+            // A refused group (never expected for a detached child) still stops the child itself.
+            if (!killProcessGroup(child.pid, 'SIGKILL')) child.kill('SIGKILL');
+          } else child.kill('SIGKILL');
         } catch {
           /* The child may already have exited. */
         }

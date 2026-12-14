@@ -19,6 +19,7 @@ import type {
 } from '@cleocode/contracts';
 import { memoryFindHitNext } from '../../mvi-helpers.js';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
+import { ISO_UTC_SQL_FORMAT, isoBound, toIsoUtc } from '../brain-dates.js';
 import { hybridSearch, recallEligibleDate, searchBrain } from '../brain-search.js';
 import { searchSimilar } from '../brain-similarity.js';
 import {
@@ -114,11 +115,14 @@ async function searchBrainCompactScoped(
       !(params.includeGlobal !== false && decision.peerId === 'global')
     )
       continue;
-    const date = decision.createdAt ?? '';
+    const date = toIsoUtc(decision.createdAt ?? '');
+    const histSince = isoBound(params.since);
+    const histStart = isoBound(params.dateStart);
+    const histEnd = isoBound(params.dateEnd);
     if (
-      (params.since && date < params.since) ||
-      (params.dateStart && date < params.dateStart) ||
-      (params.dateEnd && date > params.dateEnd)
+      (histSince && date < histSince) ||
+      (histStart && date < histStart) ||
+      (histEnd && date > histEnd)
     )
       continue;
     const existing = result.results.find(
@@ -151,16 +155,20 @@ async function searchBrainCompactCurrent(
     query,
     limit,
     tables,
-    dateStart,
-    dateEnd,
+    dateStart: rawDateStart,
+    dateEnd: rawDateEnd,
     agent,
     useRRF = true,
     peerId,
     includeGlobal,
     mode,
-    since,
+    since: rawSince,
     includeHistory = false,
   } = params;
+  // T14900: stored dates print as ISO-8601 UTC, so the bounds compare as ISO too.
+  const dateStart = isoBound(rawDateStart);
+  const dateEnd = isoBound(rawDateEnd);
+  const since = isoBound(rawSince);
 
   if (!query?.trim()) {
     return { results: [], total: 0, tokensEstimated: 0 };
@@ -199,14 +207,16 @@ async function searchBrainCompactCurrent(
       const dateColumn = table === 'patterns' ? 'extracted_at' : 'created_at';
       const filters: string[] = [];
       const values: string[] = [];
+      // A column holds SQLite-form (local) and ISO (synced) rows; compare them in one form.
+      const isoColumn = `COALESCE(strftime('${ISO_UTC_SQL_FORMAT}', ${dateColumn}), ${dateColumn})`;
       for (const lower of [since, dateStart]) {
         if (lower) {
-          filters.push(`${dateColumn} >= ?`);
+          filters.push(`${isoColumn} >= ?`);
           values.push(lower);
         }
       }
       if (dateEnd) {
-        filters.push(`${dateColumn} <= ?`);
+        filters.push(`${isoColumn} <= ?`);
         values.push(dateEnd);
       }
       const dates = filters.length ? ` AND ${filters.join(' AND ')}` : '';
@@ -234,7 +244,7 @@ async function searchBrainCompactCurrent(
                   ? 'learning'
                   : 'observation',
           title: row.title.slice(0, 80),
-          date: row.created_at,
+          date: toIsoUtc(row.created_at),
           relevance: 0,
         });
       }
@@ -294,7 +304,7 @@ async function searchBrainCompactCurrent(
           id: r.id,
           type: r.type as 'decision' | 'pattern' | 'learning' | 'observation',
           title: r.title.slice(0, 80),
-          date: r.date ?? '',
+          date: toIsoUtc(r.date ?? ''),
           relevance,
           rrfScore,
           bm25Score,
@@ -360,7 +370,7 @@ async function searchBrainCompactCurrent(
     id: hit.id,
     type: hit.type as BrainCompactHit['type'],
     title: hit.title.slice(0, 80),
-    date: hit.date,
+    date: toIsoUtc(hit.date),
   }));
 
   // Apply date filters client-side if provided (T1900: since also applied here)

@@ -59,6 +59,7 @@ export {
 // every disposal goes through `disposeWorktree` (T13924, arch gate 41).
 export type { WorktreeNapiStatus } from './napi-binding.js';
 export {
+  createTestFallbackNativeModule,
   integrateWorktree,
   missingWorktreeNapiBindings,
   provisionWorktree,

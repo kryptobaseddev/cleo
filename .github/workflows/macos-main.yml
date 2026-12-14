@@ -44,6 +44,7 @@ on:
       - 'scripts/__tests__/release-run.test.mjs'
       - 'scripts/compare-fingerprints.mjs'
       - 'scripts/fingerprint-store.mjs'
+      - 'scripts/generate-confusables.mjs'
       - 'scripts/heal-malformed-blob-attachments.mjs'
       - 'scripts/hooks/commit-msg-release-lint.mjs'
       - 'scripts/inject-consolidation-checks.mjs'

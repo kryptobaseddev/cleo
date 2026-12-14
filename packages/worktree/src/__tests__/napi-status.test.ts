@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  createTestFallbackNativeModule,
   missingWorktreeNapiBindings,
   REQUIRED_WORKTREE_NAPI_BINDINGS,
   WORKTREE_NAPI_REBUILD_COMMAND,
@@ -36,10 +37,18 @@ describe('worktree-napi staleness (T14861)', () => {
     expect(failed).toMatchObject({ loaded: false, missing: [], error: 'dlopen failed' });
   });
 
-  it('marks the test-runtime fallback as a fallback, not a stale addon', () => {
-    const status = worktreeNapiStatus();
-    if (status.testFallback) expect(status.missing).toEqual([]);
-    else expect(status.loaded || status.error !== undefined).toBe(true);
+  it('marks the test-runtime fallback as a fallback, not a stale addon (deterministic)', () => {
+    const status = worktreeNapiStatus(() => createTestFallbackNativeModule());
+    expect(status).toMatchObject({ loaded: false, testFallback: true, missing: [] });
+  });
+
+  it('index.cjs load errors name the rebuild command that runs, not the old napi CLI form', () => {
+    const loader = readFileSync(
+      join(__dirname, '..', '..', '..', '..', 'crates', 'worktree-napi', 'index.cjs'),
+      'utf8',
+    );
+    expect(loader).not.toContain('dlx @napi-rs/cli@3 build');
+    expect(loader.split(WORKTREE_NAPI_REBUILD_COMMAND).length - 1).toBe(2);
   });
 
   it('the rebuild command runs napi build with the pinned CLI and leaves tracked files alone', () => {

@@ -1532,6 +1532,27 @@ interface LocalRenameRecord {
  * `null` is the global scope, a non-object has no type. A bare `json_extract`
  * throws on malformed JSON, so one bad row would fail every filtered read.
  */
+/**
+ * Stored bytes an unfiltered session read would materialise: every debrief,
+ * handoff, notes and stats blob. `octet_length` reads the record header,
+ * not the overflow pages, so this costs milliseconds even on a 3 GB store.
+ *
+ * @task T14856
+ */
+async function wholeSessionReadBytes(db: Awaited<ReturnType<typeof getDb>>): Promise<number> {
+  const t = schema.sessions;
+  const row = await db
+    .select({
+      bytes: sql<number>`coalesce(sum(octet_length(${t.debriefJson})), 0)
+        + coalesce(sum(octet_length(${t.handoffJson})), 0)
+        + coalesce(sum(octet_length(${t.notesJson})), 0)
+        + coalesce(sum(octet_length(${t.statsJson})), 0)`,
+    })
+    .from(t)
+    .get();
+  return Number(row?.bytes ?? 0);
+}
+
 function sessionScopeTypeSql(scopeJson: typeof schema.sessions.scopeJson): SQL {
   return sql`(CASE WHEN ${scopeJson} IS NULL OR ${scopeJson} = '' OR NOT json_valid(${scopeJson}) THEN 'global' WHEN json_type(${scopeJson}) = 'null' THEN 'global' WHEN json_type(${scopeJson}) = 'object' THEN json_extract(${scopeJson}, '$.type') END)`;
 }
@@ -1577,6 +1598,23 @@ const SUMMARY_TASK_TEXT = {
   filesJson: null,
   verificationJson: null,
 } as const satisfies Partial<TaskRow>;
+
+/**
+ * Session columns without the debrief and handoff blobs (T14888): a list of
+ * every session read with them reached 779 MB on one store and died building
+ * the JSON string. Read back, the two blobs are null.
+ */
+const {
+  handoffJson: _handoffJson,
+  debriefJson: _debriefJson,
+  ...LEAN_SESSION_COLUMNS
+} = getTableColumns(schema.sessions);
+
+/** The left-out blobs of a lean session row, read back as absent. */
+const LEAN_SESSION_TEXT = { handoffJson: null, debriefJson: null } as const;
+
+/** Ids bound per query when reading a page of sessions by id. */
+const SESSION_ID_CHUNK = 500;
 
 function renameRecordKey(fromId: string): string {
   return `renamed_from:tasks_tasks:${fromId}`;
@@ -1946,7 +1984,21 @@ async function createOwnedSqliteDataAccessor(
 
     async loadSessions(filter?: SessionLoadFilter): Promise<Session[]> {
       const db = await getDb(cwd);
-      if (!filter) return (await db.select().from(schema.sessions).all()).map(rowToSession);
+      if (!filter) {
+        // T14856: a whole-table read on a bloated store used to grow the heap
+        // until V8 aborted (exit 134). Refuse it with a typed error first.
+        // Lazy: only the whole-table path pays for the guard module, which keeps
+        // `cleo show` and friends inside their startup module budgets (gate 39).
+        const { assertHeapHeadroom } = await import('../resources/heap-guard.js');
+        assertHeapHeadroom({
+          operation: 'Reading every session',
+          storedBytes: await wholeSessionReadBytes(db),
+          fix:
+            'Run "cleo doctor" to see the store size, then "cleo session archive" to move old ' +
+            'ended-session payloads out of the database (reversible with "cleo session archive-restore <file>").',
+        });
+        return (await db.select().from(schema.sessions).all()).map(rowToSession);
+      }
       // T14453: narrow in SQL — a whole-table read materialises every debrief
       // and handoff blob, which exhausted the heap on a 2.2 GB store.
       const t = schema.sessions;
@@ -1954,27 +2006,33 @@ async function createOwnedSqliteDataAccessor(
       const where = conditions.length > 0 ? and(...conditions) : undefined;
       if (filter.newestStarted) {
         // T14860: the newest-first window in SQL. Page on the id alone, then
-        // read only the page's rows, like newestEnded below.
+        // read only the page's rows, like newestEnded below. A window without
+        // a limit is an ordering of every matching row (SQLite: LIMIT -1).
         const { limit, offset } = filter.newestStarted;
         const startedPage = await db
           .select({ id: t.id })
           .from(t)
           .where(where)
           .orderBy(desc(t.startedAt), desc(t.id))
-          .limit(limit)
+          .limit(limit ?? -1)
           .offset(offset ?? 0)
           .all();
         if (startedPage.length === 0) return [];
         const startedIds = startedPage.map((row) => row.id);
-        const startedById = new Map(
-          (await db.select().from(t).where(inArray(t.id, startedIds)).all()).map((row) => [
-            row.id,
-            row,
-          ]),
-        );
+        const startedById = new Map<string, Session>();
+        // Chunked: an id list past SQLITE_MAX_VARIABLE_NUMBER cannot be bound.
+        for (let at = 0; at < startedIds.length; at += SESSION_ID_CHUNK) {
+          const chunk = startedIds.slice(at, at + SESSION_ID_CHUNK);
+          const rows = filter.lean
+            ? (await db.select(LEAN_SESSION_COLUMNS).from(t).where(inArray(t.id, chunk)).all()).map(
+                (row) => ({ ...row, ...LEAN_SESSION_TEXT }),
+              )
+            : await db.select().from(t).where(inArray(t.id, chunk)).all();
+          for (const row of rows) startedById.set(row.id, rowToSession(row));
+        }
         return startedIds.flatMap((id) => {
-          const row = startedById.get(id);
-          return row ? [rowToSession(row)] : [];
+          const session = startedById.get(id);
+          return session ? [session] : [];
         });
       }
       if (!filter.newestEnded)

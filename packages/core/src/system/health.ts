@@ -337,6 +337,9 @@ export async function getSystemHealth(
     checks.push(checkAuditLogAvailability(dbPath));
     const cycles = checkDependencyCycles(dbPath);
     if (cycles) checks.push(cycles);
+    // T14856: flag a bloated store before it aborts a command (read-only).
+    const { storeSizeHealthCheck } = await import('./store-size-check.js');
+    checks.push(await storeSizeHealthCheck(projectRoot));
   }
 
   // T724 safeguard: detect tasks.db wipe — zero tasks but backups exist indicates
@@ -1303,6 +1306,11 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
     } catch {
       // SQLite integrity check is best-effort
     }
+
+    // T14856: flag a bloated store before it aborts a command, with the
+    // reversible archive as the fix.
+    const { checkStoreSize } = await import('./store-size-check.js');
+    checks.push(await checkStoreSize(projectRoot));
   }
 
   const configPath = join(cleoDir, 'config.json');

@@ -99,6 +99,30 @@ export interface ReviewVerdict {
   shadow?: true;
   /** ISO-8601 time it was recorded. */
   createdAt: string;
+  /**
+   * Set only on a verdict the check read, never on one stored (T14908): the PR's net diff on the
+   * head being judged equals the diff this verdict reviewed on `carriedFrom.headSha`, so the verdict
+   * carries forward and `headSha` above reads as the head being judged. The stored row still names
+   * the head the reviewer judged.
+   */
+  carriedFrom?: { headSha: string; patchId: string; contentSha256: string };
+}
+
+/**
+ * One verdict that counts on a newer head because the PR's net diff did not change (T14908):
+ * the original head, the head it now counts on and the diff's patch-id.
+ */
+export interface ReviewCarry {
+  /** The criterion alias. */
+  ac: string;
+  /** The stored verdict that carries forward. */
+  verdictId: string;
+  /** The head the reviewer judged. */
+  fromHeadSha: string;
+  /** The head the verdict now counts on. */
+  toHeadSha: string;
+  /** The `git patch-id --stable` of the net diff, equal on both heads. */
+  patchId: string;
 }
 
 /** Why one criterion has no usable verdict on a head. */
@@ -137,6 +161,8 @@ export interface ReviewJudgement {
   met: string[];
   /** Criteria without a `met` verdict on `headSha`, each with why. */
   gaps: ReviewGap[];
+  /** Verdicts judged on `headSha` that were recorded on an older head with the same net diff (T14908). */
+  carried?: ReviewCarry[];
 }
 
 /**
@@ -222,6 +248,11 @@ export interface ReviewDispatchDecision {
   reason: string;
   /** The route, once the diff was read. */
   routing?: ReviewRouting;
+  /**
+   * Verdicts that count on this head because they were recorded on an older head with the same net
+   * diff (T14908): original head, new head and patch-id. Those criteria are not dispatched again.
+   */
+  carried?: ReviewCarry[];
   /** The dispatches recorded (or, on a dry run, that would be), one per task. */
   dispatches?: ReviewDispatch[];
   /** The brief to hand the reviewer agent, for `dispatch`. */

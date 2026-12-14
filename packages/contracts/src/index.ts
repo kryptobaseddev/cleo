@@ -2089,6 +2089,10 @@ export {
 // Re-exported at top level so CLI dispatch can import without the `ops.` namespace hop.
 export type {
   CheckOps,
+  CheckReviewCheckParams,
+  CheckReviewCheckResult,
+  CheckReviewPacketParams,
+  CheckReviewVerdictParams,
   ComplianceMetrics,
   ValidateArchiveStatsParams,
   ValidateArchiveStatsResult,
@@ -3359,6 +3363,7 @@ export {
   type CloudJournalTableOps,
   type CloudLeaseReleaseResult,
   type CloudPushResult,
+  type CloudRestoreNext,
   type CloudRestoreResult,
   type CloudSyncPushEnableResult,
   type CloudSyncResult,
@@ -3387,6 +3392,7 @@ export {
 export type {
   ReviewAnswer,
   ReviewAuthors,
+  ReviewCarry,
   ReviewDispatch,
   ReviewDispatchDecision,
   ReviewDispatchResult,
