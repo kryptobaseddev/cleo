@@ -1,7 +1,7 @@
 /**
  * Error recovery tables (T14867): every error says whether an unchanged retry
  * can work. The resolver that applies these tables is covered in
- * `packages/core/src/__tests__/error-recovery.test.ts`.
+ * `packages/core/src/__tests__/error-recovery-resolver.test.ts`.
  *
  * @task T14867
  */
