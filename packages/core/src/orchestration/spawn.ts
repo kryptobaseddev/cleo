@@ -250,6 +250,8 @@ export interface ComposeSpawnPayloadOptions {
    * @task T13943
    */
   leadMailbox?: string;
+  /** Mailbox the worker claims, named in its prompt (T14884). Passed through to {@link buildSpawnPrompt}. */
+  workerMailbox?: string;
   /**
    * Glob patterns excluded from the worktree via spawn-clone-exclude filter
    * (T9226). Passed through verbatim to {@link buildSpawnPrompt}.
@@ -914,6 +916,7 @@ export async function composeSpawnPayload(
     worktreePath: options.worktreePath,
     worktreeBranch: options.worktreeBranch,
     ...(options.leadMailbox ? { leadMailbox: options.leadMailbox } : {}),
+    ...(options.workerMailbox ? { workerMailbox: options.workerMailbox } : {}),
     ...(leadWorkerV1 ? { leadWorkerV1 } : {}),
     dashboardSummary,
     retrievalBundle,

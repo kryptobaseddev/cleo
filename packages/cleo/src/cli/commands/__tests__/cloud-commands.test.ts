@@ -564,3 +564,70 @@ describe('retired replica labels (T13109)', () => {
     expect(line).toContain('Devices: laptop (d-1, no presence yet).');
   });
 });
+
+describe('cleo cloud rotate (T14873)', () => {
+  const NEW_ID = '0198a1b2-0000-7000-8000-0000000000c2';
+  const ok = (data: unknown): Response =>
+    new Response(JSON.stringify({ success: true, data, meta: { requestId: 'r' } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  it('rotates and prints only masked previews and the new credential id', async () => {
+    await signIn();
+    // Once per request (E8, then the first use), so the default offline mock stays for later tests.
+    mockFetch
+      .mockImplementationOnce(async () =>
+        ok({
+          credential: { credentialId: NEW_ID, profile: 'device', scopes: ['account:read'] },
+          previousValidUntil: NOW,
+          replayed: false,
+        }),
+      )
+      .mockImplementationOnce(async () =>
+        ok({ user: { id: USER, email: 'dev@example.test' }, organizations: [] }),
+      );
+    const r = await run('rotate', {});
+    expect(r.exit).toBeNull();
+    expect(r.envelope.success).toBe(true);
+    expect(r.envelope.meta.operation).toBe('cloud.rotate');
+    expect(r.envelope.data.credentialId).toBe(NEW_ID);
+    expect(r.envelope.data.previousPreview).toBe(`cnx_d1_…${token.slice(-4)}`);
+    expect(mockFetch.mock.calls.map((c) => new URL(String(c[0])).pathname)).toEqual([
+      '/v1/devices/self/credential/rotate',
+      '/v1/account/me',
+    ]);
+    expect(r.out + r.err).not.toMatch(/cnx_d1_[A-Za-z0-9_-]{5,}/);
+  });
+
+  it('409 rotation-conflict: E_NEXUS_CREDENTIAL_COMPROMISED, exit 1 (T14881)', async () => {
+    await signIn();
+    mockFetch.mockImplementationOnce(
+      async () =>
+        new Response(
+          JSON.stringify({
+            success: false,
+            error: {
+              code: 'E_CONFLICT',
+              message: 'no',
+              requestId: 'r',
+              details: { reason: 'rotation-conflict' },
+            },
+          }),
+          { status: 409, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+    const r = await run('rotate', {});
+    expect(r.exit).toBe('__EXIT_1__');
+    expect(r.envelope.error.codeName).toBe('E_NEXUS_CREDENTIAL_COMPROMISED');
+    expect(r.out + r.err).not.toMatch(/cnx_d1_[A-Za-z0-9_-]{5,}/);
+  });
+
+  it('offline: E_NEXUS_UNREACHABLE, exit 1, no token printed', async () => {
+    await signIn();
+    const r = await run('rotate', {});
+    expect(r.exit).toBe('__EXIT_1__');
+    expect(r.envelope.error.codeName).toBe('E_NEXUS_UNREACHABLE');
+    expect(r.out + r.err).not.toMatch(/cnx_d1_[A-Za-z0-9_-]{5,}/);
+  });
+});

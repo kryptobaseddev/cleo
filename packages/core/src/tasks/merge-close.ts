@@ -51,6 +51,7 @@ import type {
   MergeSweepReconcile,
   MergeSweepResult,
   MergeTaskOutcome,
+  ReviewCarry,
   ReviewVerdict,
   Task,
   TaskAuditLogRow,
@@ -220,6 +221,13 @@ export interface MergeCloseDeps {
    */
   cleanupMerged?(storeRoot: string, taskIds: string[]): Promise<MergedCleanupResult>;
   /**
+   * Stop the worker processes of the tasks a merged PR closed (T14805), with the
+   * same per-task `endTaskWorker` that `cleo complete` runs: the task's own recorded
+   * process group only, never another task's or lane's. Runs on every applied sweep,
+   * before any cleanup or session end. Returns the groups (or pids) signalled.
+   */
+  endTaskWorkers?(storeRoot: string, taskIds: string[]): Promise<number[]>;
+  /**
    * Whether this sweep may delete (T14142). Off by default: a sweep that
    * deletes on its own proves itself on a few releases first.
    */
@@ -235,9 +243,17 @@ export interface MergeCloseDeps {
   reconcile?(storeRoot: string): Promise<MergeSweepReconcile>;
   /**
    * The independent reviewer verdicts recorded for a task's PR (T14122,
-   * `cleo review`). Unset: no verdicts, so nothing closes.
+   * `cleo review`). Unset: no verdicts, so nothing closes. Given the head being judged, a
+   * verdict on an older head whose net diff is unchanged reads as on it (T14908); `record: false`
+   * (a dry run) applies the carry without writing its audit row.
    */
-  reviewVerdicts?(storeRoot: string, taskId: string, prNumber: number): Promise<ReviewVerdict[]>;
+  reviewVerdicts?(
+    storeRoot: string,
+    taskId: string,
+    prNumber: number,
+    headSha?: string,
+    opts?: { record?: boolean },
+  ): Promise<ReviewVerdict[]>;
   /** Stored and withdrawn reviewers (T14806); a throw holds the PR. Defaults to the store's audit log. */
   reviewerState?(
     storeRoot: string,
@@ -1195,7 +1211,7 @@ async function applyDirective(
   dryRun: boolean,
 ): Promise<MergeTaskOutcome & { reran?: boolean; ciWait?: boolean }> {
   const { taskId, acs } = directive;
-  const base = { taskId, acs };
+  const base: { taskId: string; acs: string[]; carried?: ReviewCarry[] } = { taskId, acs };
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(storeRoot);
   const task = await accessor.loadSingleTask(taskId);
@@ -1240,8 +1256,16 @@ async function applyDirective(
   // T14122 (D11211): satisfies: comes only from an independent reviewer's
   // `met` verdict on the PR's final head, never from the author's line.
   const verdicts = deps.reviewVerdicts
-    ? await deps.reviewVerdicts(storeRoot, taskId, pr.number)
+    ? await deps.reviewVerdicts(storeRoot, taskId, pr.number, pr.headRefOid ?? undefined, {
+        record: !dryRun,
+      })
     : [];
+  // T14908: every outcome from here on shows the verdicts that count on this head by carry-forward.
+  if (pr.headRefOid) {
+    const { carriesOn } = await import('./review-carry.js');
+    const carried = carriesOn(verdicts, acs, pr.headRefOid);
+    if (carried.length > 0) base.carried = carried;
+  }
   const unverified = await unverifiedCriteria(
     verdicts,
     acs,
@@ -1475,6 +1499,17 @@ async function applyMergedPrs(
     // T14142: clean up after the tasks this PR completed, only when opted in. A
     // `Refs:` (bound) task is still in progress: its worktree and branch stay.
     const closed = entry.outcomes.filter((o) => o.action === 'closed');
+    // T14805: the merged task's worker stops first, before its worktree or session goes
+    // (a session end releases the lease that records the worker's process group).
+    if (!dryRun && deps.endTaskWorkers && closed.length > 0) {
+      const signalled = await deps
+        .endTaskWorkers(
+          storeRoot,
+          closed.map((o) => o.taskId),
+        )
+        .catch(() => [] as number[]);
+      if (signalled.length > 0) hooks.workersEnded = [...(hooks.workersEnded ?? []), ...signalled];
+    }
     // T14803: the merged task's worker session ends with its PR.
     if (!dryRun && deps.endTaskSessions && closed.length > 0) {
       await deps
@@ -1607,6 +1642,7 @@ async function namedReviewerProblems(
   body: string,
   taskIds: readonly string[],
   headSha: string,
+  dryRun = false,
 ): Promise<string[]> {
   const { parseNamedReviewers, unparseableReviewerLines } = await import('./merge-train.js');
   const { resolveNamedReviewers, reviewerKey, reviewerStateFor } = await import(
@@ -1634,7 +1670,7 @@ async function namedReviewerProblems(
     const have = new Set<string>();
     for (const taskId of taskIds) {
       const verdicts = deps.reviewVerdicts
-        ? await deps.reviewVerdicts(storeRoot, taskId, prNumber)
+        ? await deps.reviewVerdicts(storeRoot, taskId, prNumber, headSha, { record: !dryRun })
         : [];
       for (const v of verdicts)
         if (v.headSha === headSha && v.verdict === 'met' && v.shadow !== true && v.reviewer.agentId)
@@ -1695,7 +1731,9 @@ async function checkOpenPrs(
       const unknown = d.acs.filter((ac) => !own.includes(ac));
       if (unknown.length > 0) problems.push(`${d.taskId} has no ${unknown.join(', ')}`);
       const verdicts = deps.reviewVerdicts
-        ? await deps.reviewVerdicts(storeRoot, d.taskId, pr.number)
+        ? await deps.reviewVerdicts(storeRoot, d.taskId, pr.number, pr.headRefOid ?? undefined, {
+            record: !dryRun,
+          })
         : [];
       const texts = await currentTexts(storeRoot, d.taskId);
       for (const p of await unverifiedCriteria(verdicts, d.acs, pr.headRefOid, texts))
@@ -1710,7 +1748,15 @@ async function checkOpenPrs(
     // T14806 AC2: a PR that names a reviewer waits for that reviewer's met verdict on this head.
     const own = directives.map((d) => d.taskId).filter((id) => !unmapped.includes(id));
     problems.push(
-      ...(await namedReviewerProblems(storeRoot, deps, pr.number, pr.body, own, pr.headRefOid)),
+      ...(await namedReviewerProblems(
+        storeRoot,
+        deps,
+        pr.number,
+        pr.body,
+        own,
+        pr.headRefOid,
+        dryRun,
+      )),
     );
     const held = directives.length - unmapped.length;
     const note = unmapped.length > 0 ? unmappedReason(unmapped.join(', ')) : '';
@@ -2494,9 +2540,14 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
         : [];
     });
   },
-  async reviewVerdicts(storeRoot, taskId, prNumber) {
-    const { reviewVerdictsFor } = await import('./review-verdict.js');
-    return reviewVerdictsFor(storeRoot, taskId, prNumber);
+  async reviewVerdicts(storeRoot, taskId, prNumber, headSha, opts) {
+    const { defaultReviewDeps, reviewVerdictsCarriedTo, reviewVerdictsFor } = await import(
+      './review-verdict.js'
+    );
+    // T14908: a push that only merged main in leaves the verdicts on an older head standing.
+    return headSha === undefined
+      ? reviewVerdictsFor(storeRoot, taskId, prNumber)
+      : reviewVerdictsCarriedTo(storeRoot, taskId, prNumber, headSha, defaultReviewDeps, opts);
   },
   async authorAgents(storeRoot, prNumber, taskIds) {
     const { authorKeysFor } = await import('./review-request.js');
@@ -2504,6 +2555,15 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
     const messages =
       (await defaultReviewDeps.prCommitMessages(storeRoot, prNumber).catch(() => null)) ?? [];
     return authorKeysFor(storeRoot, taskIds, messages);
+  },
+  async endTaskWorkers(storeRoot, taskIds) {
+    const { endTaskWorker } = await import('../orchestrate/worker-finish.js');
+    const signalled: number[] = [];
+    for (const taskId of taskIds) {
+      const ended = await endTaskWorker(taskId, storeRoot).catch(() => null);
+      if (ended !== null) signalled.push(...ended.signalled);
+    }
+    return signalled;
   },
   async cleanupMerged(storeRoot, taskIds) {
     const { cleanupMergedWork } = await import('../worktree/merged-cleanup.js');

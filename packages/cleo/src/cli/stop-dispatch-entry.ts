@@ -44,6 +44,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
+import { killProcessGroup } from '@cleocode/core/resources/safe-signal';
 
 /** Harnesses `cleo hook stop` dispatches for. */
 export const STOP_DISPATCH_PROVIDERS = ['claude-code', 'codex'] as const;
@@ -422,7 +423,7 @@ export function runTickKillable(
     });
     const timer = setTimeout(() => {
       try {
-        if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
+        if (child.pid !== undefined) killProcessGroup(child.pid, 'SIGKILL');
       } catch {
         // Already gone.
       }

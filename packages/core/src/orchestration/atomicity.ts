@@ -351,7 +351,10 @@ export function checkAtomicity(input: AtomicityInput): AtomicityResult {
     return {
       allowed: false,
       code: 'E_ATOMICITY_NO_SCOPE',
-      message: `Worker role for task ${input.taskId} lacks file scope (AC.files). Workers MUST declare their files.`,
+      message:
+        `Worker role for task ${input.taskId} lacks file scope (AC.files). Workers MUST declare ` +
+        `their files: --files "<path,...>" (e.g. --files "packages/core/src/a.ts,packages/core/src/b.ts") ` +
+        `on cleo update ${input.taskId}, or on cleo add when filing the task.`,
       fixHint: `Child task ${input.taskId} has no file scope. Either declare files on the task (e.g. \`cleo update ${input.taskId} --files "path/a.ts,path/b.ts"\`), or pass \`--orchestrator-defer\` to \`cleo orchestrate spawn\` to let the worker declare scope at commit time (tier-1+ orchestrators only).`,
       meta: { fileCount: 0, hasScope: false },
     };

@@ -81,6 +81,7 @@ import {
   linkedPrChange,
   reviewedDirectiveLinkage,
 } from '../tasks/evidence.js';
+import type { ReviewDeps } from '../tasks/review-verdict.js';
 import { ghQueryTimeoutMs, isGhCliAvailable } from './github-pr.js';
 import {
   describeRequiredWorkflowsSource,
@@ -2114,12 +2115,15 @@ const PR_FILES_MAX_PAGES = 30;
  *
  * @param storeRoot - Project root holding the task store.
  * @param gh - One read-only `gh api` GET, null on failure; defaults to `gh api`.
+ * @param opts - `readOnly`: a carried verdict is read without writing its audit row (T14908);
+ *   `review`: the GitHub and git access the carry uses (tests inject one).
  * @returns The lookups.
  * @task T14696
  */
 export function defaultFlakeFixProof(
   storeRoot: string,
   gh: (path: string, cwd: string) => unknown = ghApi,
+  opts: { readOnly?: boolean; review?: ReviewDeps } = {},
 ): FlakeFixProofDeps {
   /** Every changed path of a PR, or null when a page cannot be read. */
   const changedFiles = (prNumber: number, cwd: string): string[] | null => {
@@ -2162,11 +2166,22 @@ export function defaultFlakeFixProof(
     },
     async verdictBackedTask(taskId, pr, acs) {
       const { unverifiedCriteria } = await import('../tasks/merge-close.js');
-      const { currentAcTexts, reviewVerdictsFor } = await import('../tasks/review-verdict.js');
+      const { currentAcTexts, defaultReviewDeps, reviewVerdictsCarriedTo } = await import(
+        '../tasks/review-verdict.js'
+      );
       const { getTaskAccessor } = await import('../store/data-accessor.js');
       const task = await (await getTaskAccessor(storeRoot)).loadSingleTask(taskId);
       if (!task) return null;
-      const verdicts = await reviewVerdictsFor(storeRoot, taskId, pr.number);
+      // T14908: a verdict on an older head counts when the PR's net diff is unchanged; a
+      // read-only validation writes no audit row for the carry.
+      const verdicts = await reviewVerdictsCarriedTo(
+        storeRoot,
+        taskId,
+        pr.number,
+        pr.headSha,
+        opts.review ?? defaultReviewDeps,
+        { record: opts.readOnly !== true },
+      );
       const gaps = await unverifiedCriteria(
         verdicts,
         acs,
@@ -2787,6 +2802,14 @@ function judgeStandIn(
   ref: string,
   rerun: readonly string[] = [],
 ): { ok: true } | { ok: false; reason: string } | Undecided {
+  let neverStarted = false;
+  // T14893: every required name and gate job is scanned before an undecided
+  // verdict is returned, so a cancelled check listed first never hides a
+  // failed or pending one listed later. `unproven` collects what decided
+  // nothing; `allSuperseded` stays true only while each of those was
+  // cancelled or skipped (never missing or not found).
+  const unproven: string[] = [];
+  let allSuperseded = true;
   for (const name of names) {
     const pinned = checks.filter((c) => c.name === name && pinMatches(c, pins[name]));
     const verdict = judgeOnSha(pinned, sha, 'push');
@@ -2798,11 +2821,12 @@ function judgeStandIn(
       };
     }
     if (verdict.verdict === 'missing' || SUPERSEDED_VERDICTS.has(verdict.verdict)) {
-      return {
-        undecided: `${name}: ${verdict.verdict === 'missing' ? 'no push run' : verdict.verdict} on ${sha.slice(0, 12)}`,
-        filterSkipped: false,
-        neverRan: verdict.verdict === 'missing',
-      };
+      unproven.push(
+        `${name}: ${verdict.verdict === 'missing' ? 'no push run' : verdict.verdict} on ${sha.slice(0, 12)}`,
+      );
+      if (!SUPERSEDED_VERDICTS.has(verdict.verdict)) allSuperseded = false;
+      if (verdict.verdict === 'missing') neverStarted = true;
+      continue;
     }
     return {
       ok: false,
@@ -2824,10 +2848,16 @@ function judgeStandIn(
     const decisive = onSha.reasons.find((r) => !JOB_NOT_RUN.test(r));
     if (decisive) return { ok: false, reason: `${decisive} (later ${ref} commit)` };
     notRun.push(...onSha.reasons);
+    // Only a gate job that was itself cancelled or skipped is superseded; a
+    // job not found never ran, so it may still start (T14893).
+    if (!onSha.reasons.every((r) => /: (cancelled|skipped) on [0-9a-f]{12}$/.test(r))) {
+      allSuperseded = false;
+    }
   }
   // T14693: a job the infrastructure ended on the merge commit decided
   // nothing, so the stand-in must have run that same job to success itself; a
   // filter-skipped job there never re-ran what may have hung on the PR.
+  const rerunUndecided: string[] = [];
   const scope = pinnedScope(names, pins);
   for (const name of rerun) {
     const runs = latestRuns(checks, sha, scope).filter(
@@ -2841,20 +2871,32 @@ function judgeStandIn(
     }
     if (runs.length === 0 || !runs.every((c) => c.conclusion === 'success')) {
       const seen = runs.find((c) => c.conclusion !== 'success')?.conclusion ?? 'no push run';
-      return {
-        undecided: `${name}, which the infrastructure ended on the merge commit, did not run to success (${seen} on ${sha.slice(0, 12)})`,
-        filterSkipped: false,
-        neverRan: false,
-      };
+      rerunUndecided.push(
+        `${name}, which the infrastructure ended on the merge commit, did not run to success (${seen} on ${sha.slice(0, 12)})`,
+      );
+      if (seen !== 'cancelled' && seen !== 'skipped') allSuperseded = false;
     }
   }
-  if (notRun.length === 0) return { ok: true };
+  if (unproven.length === 0 && rerunUndecided.length === 0 && notRun.length === 0) {
+    return { ok: true };
+  }
+  if (unproven.length > 0 || rerunUndecided.length > 0) {
+    const parts = [...unproven, ...rerunUndecided];
+    if (notRun.length > 0) parts.push(`the gates' jobs did not run (${notRun.join('; ')})`);
+    return {
+      undecided: parts.join('; '),
+      filterSkipped: false,
+      neverRan: neverStarted,
+      superseded: allSuperseded,
+    };
+  }
   return {
     undecided: `its required checks are green but the gates' jobs did not run (${notRun.join('; ')})`,
     // A push run's change filter diffs against the previous head, so a job it
     // skipped is CI's own verdict that this commit changed nothing it tests.
     filterSkipped: notRun.every((r) => r.endsWith(`: skipped on ${sha.slice(0, 12)}`)),
     neverRan: false,
+    superseded: allSuperseded,
   };
 }
 
@@ -2872,6 +2914,12 @@ interface Undecided {
   filterSkipped: boolean;
   /** A required check has no push run yet: it may still start. */
   neverRan: boolean;
+  /**
+   * T14893: every required check and gate job that decided nothing was
+   * cancelled or skipped (a later merge superseded it); none is missing,
+   * not found, failed or pending.
+   */
+  superseded: boolean;
 }
 
 /** Inputs of {@link findGreenCurrentHead}. */
@@ -2982,6 +3030,11 @@ export async function findGreenCurrentHead(
       const testInput = moved.find((p) => !isCiDocumentPath(p));
       // Every commit stepped past had its gates' jobs skipped by CI's own
       // change filter, so nothing it changed is a test input (T14177).
+      // T14893: a commit stepped past whose run was cancelled or skipped (a
+      // later merge superseded it) decided nothing and cannot go red, so an
+      // earlier green descendant still stands in even when the commits after
+      // it changed test inputs. A commit whose run has not started or is
+      // pending still blocks, as before.
       if (testInput && blocking) {
         const range = `${sha.slice(0, 12)}..${head.slice(0, 12)} changes ${testInput}, so an earlier run does not test HEAD${headSkipped(head, headWhy)}`;
         return {
@@ -3010,7 +3063,10 @@ export async function findGreenCurrentHead(
       return { ok: true, sha, checks: fetched.checks, range: `${merge}..${sha}`, head };
     }
     if (sha === head) headWhy = verdict;
-    if (!verdict.filterSkipped) blocking ??= { sha, why: verdict };
+    // T14893: a superseded commit (every undecided check or job cancelled or
+    // skipped) does not block an earlier green descendant. Any other
+    // undecided commit stepped past blocks, whichever one it is.
+    if (!verdict.filterSkipped && !verdict.superseded) blocking ??= { sha, why: verdict };
     sha = input.firstParentOf(sha, cwd);
   }
   return {
@@ -3889,6 +3945,9 @@ export async function resolveCiEvidenceAtom(
       pr.headRefOid,
       roots.storeRoot,
       context.task.id,
+      undefined,
+      // T14908: a read-only resolution writes no carry audit row.
+      { record: !readOnly },
     ));
   const unlinked = checkPrTaskLinkage(linked.prNumber, linked.pr, context, pr.mergedAt, reviewed);
   if (unlinked) {
@@ -4148,7 +4207,8 @@ export async function resolveCiEvidenceAtom(
       firstParentOf: opts.firstParentOf ?? defaultFirstParentOf,
       fetchJobLog: opts.fetchJobLog ?? defaultFetchJobLog,
       fetchJobAnnotations: opts.fetchJobAnnotations ?? defaultFetchJobAnnotations,
-      flakeFixProof: opts.flakeFixProof ?? defaultFlakeFixProof(roots.storeRoot),
+      flakeFixProof:
+        opts.flakeFixProof ?? defaultFlakeFixProof(roots.storeRoot, ghApi, { readOnly }),
       nextMainCommitAt: opts.nextMainCommitAt ?? defaultNextMainCommitAt,
     });
     if (found.ok) {

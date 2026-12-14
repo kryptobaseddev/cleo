@@ -67,6 +67,7 @@ export {
   type AgentMbxRpcCoreMailbox,
   type AgentMbxRpcInboxItem,
   type AgentMbxRpcMessageRow,
+  type AgentMbxSignerOrgCheck,
   type AgentMbxVerifiedSigner,
   createAgentMbxCoreRpcMailbox,
   verifiedCloudSigner,
@@ -121,6 +122,7 @@ export {
   NEXUS_JWKS_DEFAULT_TTL_MS,
   NEXUS_JWKS_MAX_BODY_BYTES,
   NEXUS_JWS_DEFAULT_SKEW_SECONDS,
+  NEXUS_KEY_ANY_ORG,
   NEXUS_RELAY_KEYS_PATH,
   type NexusBodyReader,
   type NexusCleoRpcTyp,
@@ -131,12 +133,20 @@ export {
   type NexusJwksErrorRecord,
   type NexusJwsRejection,
   type NexusJwsResult,
+  type NexusKeyOrgBinding,
   type NexusRelayJwk,
+  nexusKeyBoundToOrg,
   nexusRelaySenderKeyIds,
   nexusSignerFingerprint,
+  parseNexusRelayKeyBindings,
   parseNexusRelayKeySet,
   readNexusBodyCapped,
 } from './nexus-jwks.js';
+export {
+  createNexusOrgSenderPolicy,
+  type NexusOrgKeySource,
+  type NexusOrgSenderPolicy,
+} from './nexus-org-sender.js';
 export {
   callTool,
   type McpServerOptions,

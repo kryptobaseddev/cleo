@@ -1609,7 +1609,16 @@ export type QuerySessionListResponses = {
 export type QuerySessionListResponse = QuerySessionListResponses[keyof QuerySessionListResponses];
 
 export type QuerySessionShowData = {
-    body?: never;
+    body: {
+        /**
+         * Session id to show
+         */
+        sessionId: string;
+        /**
+         * Set to 'debrief' for the debrief instead of the raw session
+         */
+        include?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/show';
@@ -1693,7 +1702,12 @@ export type QuerySessionContextDriftResponses = {
 export type QuerySessionContextDriftResponse = QuerySessionContextDriftResponses[keyof QuerySessionContextDriftResponses];
 
 export type QuerySessionHandoffShowData = {
-    body?: never;
+    body?: {
+        /**
+         * 'global' or 'epic:<id>'
+         */
+        scope?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/handoff.show';
@@ -1721,7 +1735,32 @@ export type QuerySessionHandoffShowResponses = {
 export type QuerySessionHandoffShowResponse = QuerySessionHandoffShowResponses[keyof QuerySessionHandoffShowResponses];
 
 export type QuerySessionBriefingShowData = {
-    body?: never;
+    body?: {
+        /**
+         * Cap on next tasks
+         */
+        maxNextTasks?: number;
+        /**
+         * Cap on bugs
+         */
+        maxBugs?: number;
+        /**
+         * Cap on blocked tasks
+         */
+        maxBlocked?: number;
+        /**
+         * Cap on epics
+         */
+        maxEpics?: number;
+        /**
+         * Scope filter
+         */
+        scope?: string;
+        /**
+         * Fail on any contract violation
+         */
+        strict?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/briefing.show';
@@ -1749,7 +1788,24 @@ export type QuerySessionBriefingShowResponses = {
 export type QuerySessionBriefingShowResponse = QuerySessionBriefingShowResponses[keyof QuerySessionBriefingShowResponses];
 
 export type QuerySessionFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Filter by status
+         */
+        status?: string;
+        /**
+         * Filter by scope
+         */
+        scope?: string;
+        /**
+         * Match against the session name
+         */
+        query?: string;
+        /**
+         * Maximum sessions to return
+         */
+        limit?: number;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/find';
@@ -2160,9 +2216,37 @@ export type QueryOrchestrateUnblockOpportunitiesResponse = QueryOrchestrateUnblo
 export type QueryMemoryFindData = {
     body: {
         /**
+         * Search text
+         */
+        query: string;
+        /**
+         * Maximum results
+         */
+        limit?: number;
+        /**
+         * Memory tables to search
+         */
+        tables?: Array<string>;
+        /**
+         * Include superseded entries
+         */
+        includeHistory?: boolean;
+        /**
+         * ISO date lower bound
+         */
+        dateStart?: string;
+        /**
+         * ISO date upper bound
+         */
+        dateEnd?: string;
+        /**
          * Filter results to observations produced by the named agent (T418 mental models)
          */
         agent?: string;
+        /**
+         * Lessons only
+         */
+        lessons?: boolean;
     };
     path?: never;
     query?: never;
@@ -2257,7 +2341,24 @@ export type QueryMemoryFetchResponses = {
 export type QueryMemoryFetchResponse = QueryMemoryFetchResponses[keyof QueryMemoryFetchResponses];
 
 export type QueryMemoryDecisionFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Search text
+         */
+        query?: string;
+        /**
+         * Decisions linked to this task
+         */
+        taskId?: string;
+        /**
+         * Maximum results
+         */
+        limit?: number;
+        /**
+         * Include agent-dispatch decisions
+         */
+        includeAgentDispatch?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/memory/decision.find';
@@ -2285,7 +2386,28 @@ export type QueryMemoryDecisionFindResponses = {
 export type QueryMemoryDecisionFindResponse = QueryMemoryDecisionFindResponses[keyof QueryMemoryDecisionFindResponses];
 
 export type QueryMemoryPatternFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Pattern type
+         */
+        type?: string;
+        /**
+         * Pattern impact
+         */
+        impact?: string;
+        /**
+         * Search text
+         */
+        query?: string;
+        /**
+         * Minimum frequency
+         */
+        minFrequency?: number;
+        /**
+         * Maximum results
+         */
+        limit?: number;
+    };
     path?: never;
     query?: never;
     url: '/v1/memory/pattern.find';
@@ -2313,7 +2435,28 @@ export type QueryMemoryPatternFindResponses = {
 export type QueryMemoryPatternFindResponse = QueryMemoryPatternFindResponses[keyof QueryMemoryPatternFindResponses];
 
 export type QueryMemoryLearningFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Search text
+         */
+        query?: string;
+        /**
+         * Minimum confidence
+         */
+        minConfidence?: number;
+        /**
+         * Only actionable learnings
+         */
+        actionableOnly?: boolean;
+        /**
+         * Applicable type
+         */
+        applicableType?: string;
+        /**
+         * Maximum results
+         */
+        limit?: number;
+    };
     path?: never;
     query?: never;
     url: '/v1/memory/learning.find';
@@ -3215,6 +3358,149 @@ export type QueryCheckCoherenceResponses = {
 };
 
 export type QueryCheckCoherenceResponse = QueryCheckCoherenceResponses[keyof QueryCheckCoherenceResponses];
+
+export type QueryCheckReviewPacketData = {
+    body: {
+        /**
+         * PR number
+         */
+        prNumber: number;
+        /**
+         * Task id
+         */
+        taskId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/check/review.packet';
+};
+
+export type QueryCheckReviewPacketResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryCheckReviewPacketResponse = QueryCheckReviewPacketResponses[keyof QueryCheckReviewPacketResponses];
+
+export type QueryCheckReviewCheckData = {
+    body: {
+        /**
+         * PR number
+         */
+        prNumber: number;
+        /**
+         * Task ids, comma-separated
+         */
+        taskIds: string;
+        /**
+         * Only these criteria, comma-separated (default: the PR's Closes: line, else all)
+         */
+        acs?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/check/review.check';
+};
+
+export type QueryCheckReviewCheckResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryCheckReviewCheckResponse = QueryCheckReviewCheckResponses[keyof QueryCheckReviewCheckResponses];
+
+export type MutateCheckReviewVerdictData = {
+    body: {
+        /**
+         * PR number
+         */
+        prNumber: number;
+        /**
+         * Task id
+         */
+        taskId: string;
+        /**
+         * Criterion alias (AC1, AC2, ...)
+         */
+        ac: string;
+        /**
+         * met or unmet
+         */
+        verdict: 'met' | 'unmet';
+        /**
+         * What in the diff does or does not implement it
+         */
+        reason: string;
+        /**
+         * packetSha256 of the packet reviewed (from check.review.packet)
+         */
+        packetSha256: string;
+        /**
+         * With met: the id of the earlier unmet verdict on this head it answers
+         */
+        answers?: string;
+        /**
+         * Record a shadow verdict that never counts toward a merge
+         */
+        shadow?: boolean;
+        /**
+         * The reviewing agent's id. Over cleo-rpc it is the authenticated caller's label and must equal it; omitted, the verdict uses the bound session's own agent handle
+         */
+        agent?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/check/review.verdict';
+};
+
+export type MutateCheckReviewVerdictResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateCheckReviewVerdictResponse = MutateCheckReviewVerdictResponses[keyof MutateCheckReviewVerdictResponses];
 
 export type QueryCheckGateStatusData = {
     body: {
@@ -6887,6 +7173,14 @@ export type MutateOrchestrateSpawnExecuteData = {
          * T14046: ref the task branch is created from instead of HEAD; a provisioning failure refuses the spawn
          */
         baseRef?: string;
+        /**
+         * T14805: bypass the lane session cap (orchestrate.maxPerLane) and the load queue; needs overrideReason and is audited
+         */
+        override?: boolean;
+        /**
+         * T14805: why the lane cap and load queue are bypassed (10+ characters)
+         */
+        overrideReason?: string;
     };
     path?: never;
     query?: never;

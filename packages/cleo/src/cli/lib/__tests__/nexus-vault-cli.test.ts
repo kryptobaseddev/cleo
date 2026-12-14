@@ -43,6 +43,7 @@ vi.mock('@cleocode/core/cloud/nexus-cloud-status.js', () => ({
 }));
 
 const {
+  cloudRestoreNext,
   cloudRestoreSummary,
   cloudVerifySummary,
   deepVerifyClause,
@@ -493,6 +494,48 @@ describe('cloudRestoreSummary (T13109)', () => {
       replica: { retired: 'r-old', current: 'r-new', reason: 'foreign-device' },
     });
     expect(foreign).toContain('(foreign-device: it carried r-old from another device)');
+  });
+
+  it('prints the cd step from the result when a project was restored into another directory (T14901)', () => {
+    const next = cloudRestoreNext({ ...restoreResult, status: 'restored' }, '/elsewhere');
+    expect(next).toEqual({ cd: '/x', command: 'cd /x' });
+    const line = cloudRestoreSummary({ ...restoreResult, status: 'restored', next });
+    expect(line.endsWith('. Next: cd /x')).toBe(true);
+  });
+
+  it('puts the same next step in the JSON output of cloud restore, not only the summary line (T14901 AC1)', async () => {
+    // The mocked restore lands in /x, and the test process runs from elsewhere.
+    await runCloudRestore({ project: 'p', into: '/x' });
+    expect(written()).toMatch(/"next":\s*\{\s*"cd":\s*"\/x",\s*"command":\s*"cd \/x"\s*\}/);
+  });
+
+  it('cloud restore into the current directory has no next step in the output (T14901)', async () => {
+    restoreNexusVault.mockResolvedValueOnce({ ...restoreResult, target: process.cwd() });
+    await runCloudRestore({ project: 'p', into: process.cwd() });
+    expect(written()).not.toContain('"next"');
+  });
+
+  it('quotes a restored path that needs it, with the shared shell quoting (T14901)', () => {
+    const next = cloudRestoreNext(
+      { ...restoreResult, status: 'restored', target: "/my proj/it's" },
+      '/elsewhere',
+    );
+    expect(next?.cd).toBe("/my proj/it's");
+    expect(next?.command).toBe("cd '/my proj/it'\\''s'");
+    expect(
+      cloudRestoreSummary({ ...restoreResult, status: 'restored', target: "/my proj/it's", next }),
+    ).toContain("Next: cd '/my proj/it'\\''s'");
+  });
+
+  it('has no next step when already in the restored directory, for the global store, or when up to date (T14901)', () => {
+    expect(cloudRestoreNext({ ...restoreResult, status: 'restored' }, '/x')).toBeUndefined();
+    expect(
+      cloudRestoreNext({ ...restoreResult, status: 'restored', scope: 'global' }, '/elsewhere'),
+    ).toBeUndefined();
+    expect(
+      cloudRestoreNext({ ...restoreResult, status: 'up-to-date' }, '/elsewhere'),
+    ).toBeUndefined();
+    expect(cloudRestoreSummary({ ...restoreResult, status: 'restored' })).not.toContain('Next:');
   });
 
   it('says nothing about replicas when the store had none', () => {

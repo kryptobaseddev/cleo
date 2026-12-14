@@ -12,8 +12,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drainWarnings } from '../../output.js';
 import { runNexusAnalysis } from '../analyze-orchestrator.js';
 import {
+  answerFromNexusIndex,
   assessNexusFreshnessForQuery,
   assessNexusIndexFreshness,
+  BACKGROUND_REFRESH_LOCK_FILE,
   discloseNexusFreshness,
   ensureNexusIndexFresh,
   inlineRefreshFootprintBytes,
@@ -22,6 +24,7 @@ import {
   querySymbolFiles,
   runRefreshInChild,
   runRefreshInProcess,
+  startBackgroundNexusRefresh,
 } from '../freshness.js';
 
 vi.mock('../../store/nexus-sqlite.js', async () => ({
@@ -664,5 +667,189 @@ describe('probeNexusIndexHealth (T14021)', () => {
     expect(health).toMatchObject({ commitsBehindHead: 2, stale: true });
     expect(health.reason).toBe('2 commit(s) behind HEAD (max 1)');
     expect(health.indexedRevision).toMatch(/^[0-9a-f]{40}$/);
+  });
+});
+
+describe('a stale index answers instead of refusing (T14868)', () => {
+  const git = (...args: string[]): string =>
+    execFileSync('git', args, {
+      cwd: repo,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+
+  /** A git checkout of the fixture, analysed, then `commits` commits ahead of the index. */
+  async function behindHead(commits: number, edit: boolean): Promise<void> {
+    git('init', '-q');
+    git('config', 'user.name', 't');
+    git('config', 'user.email', 't@example.com');
+    git('config', 'commit.gpgsign', 'false');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'init');
+    await runNexusAnalysis({ repoPath: repo });
+    for (let n = 1; n <= commits; n++) {
+      if (edit) await put('src/a.ts', `export function alpha(): number { return ${10 + n}; }\n`);
+      git('commit', '-q', '--allow-empty', '-am', `c${n}`);
+    }
+  }
+
+  it('refreshes inline when HEAD is past maxCommitsBehind though no file differs', async () => {
+    await behindHead(2, false);
+    const before = await assessNexusIndexFreshness(repo);
+    expect(before).toMatchObject({ status: 'fresh', commitsBehindHead: 2 });
+    const { freshness } = await ensureNexusIndexFresh(
+      repo,
+      { ...ON, maxCommitsBehind: 1 },
+      runRefreshInProcess,
+    );
+    expect(freshness.autoRefresh?.reason).toMatch(/^unchanged: /);
+    expect(freshness.commitsBehindHead).toBe(0);
+  });
+
+  it('refreshes an index too far behind HEAD even with no recorded cost, within the budget', async () => {
+    await behindHead(2, true);
+    native.exec("DELETE FROM _nexus_meta WHERE key = 'graph_run_summary'");
+    const { freshness } = await ensureNexusIndexFresh(
+      repo,
+      { ...ON, maxCommitsBehind: 1 },
+      runRefreshInProcess,
+      admitAll,
+    );
+    expect(freshness.autoRefresh?.refreshed).toBe(true);
+    expect(freshness).toMatchObject({ status: 'fresh', commitsBehindHead: 0 });
+  });
+
+  /** Freshness of an index `behind` commits behind HEAD whose inline refresh was skipped. */
+  const stale = (behind: number): GraphIndexFreshness => ({
+    indexed: true,
+    status: 'stale',
+    lastIndexedAt: '2026-12-01T00:00:00.000Z',
+    commitsBehindHead: behind,
+    fileCount: 10,
+    staleFileCount: 3,
+    stalePaths: ['src/a.ts'],
+    refreshCommand: 'cleo nexus analyze',
+    refreshEstimate: 'unknown',
+    checkMs: 0,
+    autoRefresh: { refreshed: false, staleFiles: 3, durationMs: 0, reason: 'admission refused' },
+  });
+  const policy = { maxCommitsBehind: 50, allowStale: false };
+
+  it('answers past the threshold with the facts and one background refresh; --require-fresh refuses', async () => {
+    const assess = vi.fn(async () => ({ staleFiles: new Set<string>(), freshness: stale(198) }));
+    const startBackground = vi.fn(async () => ({ started: true, pid: 4242, reason: 'started' }));
+    const query = vi.fn(async () => ({ target: 'alpha' }));
+    const request = {
+      projectRoot: repo,
+      policy,
+      refresh: true,
+      requireFresh: false,
+      query,
+      isMissing: () => false,
+      assess,
+      startBackground,
+    };
+
+    const outcome = await answerFromNexusIndex(request);
+    expect(outcome.kind).toBe('answer');
+    if (outcome.kind !== 'answer') return;
+    expect(outcome.answer).toEqual({ target: 'alpha' });
+    expect(outcome.assessment.freshness.staleAnswer).toMatchObject({
+      commitsBehindHead: 198,
+      maxCommitsBehind: 50,
+      staleFileCount: 3,
+      autoRefresh: 'admission refused',
+      backgroundRefresh: { started: true, pid: 4242 },
+    });
+    expect(startBackground).toHaveBeenCalledTimes(1);
+    drainWarnings();
+    discloseNexusFreshness('nexus impact', outcome.assessment.freshness);
+    const warnings = drainWarnings() ?? [];
+    expect(warnings.map((w) => w.code)).toEqual(['W_NEXUS_INDEX_STALE']);
+    expect(warnings[0]?.message).toMatch(/198 commit\(s\) behind.*background refresh is running/);
+
+    // --no-refresh: the answer stands, but nothing starts in the background.
+    const quiet = await answerFromNexusIndex({ ...request, refresh: false });
+    expect(quiet.kind === 'answer' && quiet.assessment.freshness.staleAnswer).toMatchObject({
+      backgroundRefresh: { started: false },
+    });
+    expect(startBackground).toHaveBeenCalledTimes(1);
+
+    const refused = await answerFromNexusIndex({ ...request, requireFresh: true });
+    expect(refused.kind).toBe('refused');
+    expect(refused.kind === 'refused' && refused.refusal.code).toBe('E_NEXUS_INDEX_STALE');
+    // Even an accepted stale answer is refused when the caller requires a fresh one.
+    const strict = await answerFromNexusIndex({
+      ...request,
+      requireFresh: true,
+      policy: { ...policy, allowStale: true },
+    });
+    expect(strict.kind).toBe('refused');
+  });
+
+  it('a target missing from a stale index forces one refresh, then is a retryable not-found', async () => {
+    const assess = vi.fn(async () => ({ staleFiles: new Set<string>(), freshness: stale(3) }));
+    const startBackground = vi.fn(async () => ({ started: true, pid: 4242, reason: 'started' }));
+    const outcome = await answerFromNexusIndex({
+      projectRoot: repo,
+      policy,
+      refresh: true,
+      requireFresh: false,
+      query: async () => ({ targetNodeId: null }),
+      isMissing: (answer) => answer.targetNodeId === null,
+      assess,
+      startBackground,
+    });
+    expect(assess.mock.calls.map(([, options]) => options)).toEqual([
+      { refresh: true },
+      { refresh: true, force: true },
+    ]);
+    expect(outcome.kind).toBe('missing');
+    if (outcome.kind !== 'missing') return;
+    expect(outcome.notFound).toMatchObject({ code: 'E_NOT_FOUND', retryable: true });
+    expect(outcome.notFound.message).toMatch(
+      /stale for this checkout.*background refresh is running/,
+    );
+
+    // Found once the forced refresh makes the index fresh.
+    const fresh = { ...stale(0), status: 'fresh' as const, staleFileCount: 0 };
+    assess.mockResolvedValueOnce({ staleFiles: new Set(), freshness: stale(3) });
+    assess.mockResolvedValueOnce({ staleFiles: new Set(), freshness: fresh });
+    let calls = 0;
+    const found = await answerFromNexusIndex({
+      projectRoot: repo,
+      policy,
+      refresh: true,
+      requireFresh: false,
+      query: async () => ({ targetNodeId: calls++ === 0 ? null : 'src/a.ts::alpha' }),
+      isMissing: (answer) => answer.targetNodeId === null,
+      assess,
+      startBackground,
+    });
+    expect(found.kind === 'answer' && found.answer).toEqual({ targetNodeId: 'src/a.ts::alpha' });
+  });
+
+  it('starts one background refresh at a time, and none while a reindex runs', async () => {
+    const spawner = vi.fn(() => process.pid);
+    const first = await startBackgroundNexusRefresh(repo, spawner);
+    expect(first).toMatchObject({ started: true, pid: process.pid });
+    const second = await startBackgroundNexusRefresh(repo, spawner);
+    expect(second.started).toBe(false);
+    expect(second.reason).toMatch(/already running \(pid \d+\)/);
+    expect(spawner).toHaveBeenCalledTimes(1);
+
+    const { getCleoDirAbsolute } = await import('../../paths.js');
+    await unlink(join(getCleoDirAbsolute(repo), BACKGROUND_REFRESH_LOCK_FILE));
+    const reindexLock = join(getCleoDirAbsolute(repo), 'nexus-reindex.lock');
+    await writeFile(reindexLock, String(process.pid));
+    const busy = await startBackgroundNexusRefresh(repo, spawner);
+    expect(busy).toMatchObject({ started: false });
+    expect(busy.reason).toMatch(/reindex is already running/);
+    await unlink(reindexLock);
+
+    // A spawn that fails leaves the marker free for the next query.
+    const failed = await startBackgroundNexusRefresh(repo, () => undefined);
+    expect(failed.started).toBe(false);
+    expect((await startBackgroundNexusRefresh(repo, spawner)).started).toBe(true);
   });
 });

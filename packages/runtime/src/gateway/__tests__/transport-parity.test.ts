@@ -529,12 +529,13 @@ describe('R3-T9 MCP subset coverage', () => {
     ).map((f) => f.id);
     // The three sentient fixtures (status, propose.list, propose.enable) plus the
     // Phase 1.6 tasks reads (find, list, show) are the mcpExposed subset; the rest
-    // (other tasks ops, session, memory) are default-deny.
+    // (other tasks ops, session writes) are default-deny; T14879 also exposes session.status.
     expect(fixtureExposed.sort()).toEqual(
       [
         'sentient.propose.enable',
         'sentient.propose.list',
         'sentient.status',
+        'session.status',
         'tasks.find',
         'tasks.list',
         'tasks.show',

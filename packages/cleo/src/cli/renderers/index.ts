@@ -151,6 +151,7 @@ function humanRenderers(): Record<string, HumanRenderer> {
 
     // Audit subcommand renderers (T1729)
     'audit-reconstruct': r.renderAuditReconstruct,
+    'audit-unsaved': r.renderAuditUnsaved,
 
     // Schema command renderer (T1729)
     schema: r.renderSchemaCommand,
@@ -805,6 +806,8 @@ export interface CliErrorDetails {
   fix?: unknown;
   /** Alternative actions the caller can try. */
   alternatives?: Array<{ action: string; command: string }>;
+  /** Whether the same call can succeed later unchanged (T14884). */
+  retryable?: boolean;
 }
 
 /** Options for {@link cliError}. */
@@ -886,6 +889,7 @@ export function cliError(
 
   if (details?.name !== undefined) errorObj['codeName'] = details.name;
   if (details?.fix !== undefined) errorObj['fix'] = details.fix;
+  if (details?.retryable !== undefined) errorObj['retryable'] = details.retryable;
   if (details?.alternatives !== undefined) errorObj['alternatives'] = details.alternatives;
   if (details?.details !== undefined) errorObj['details'] = details.details;
 

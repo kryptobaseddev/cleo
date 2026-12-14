@@ -1023,6 +1023,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'query',
@@ -1049,6 +1050,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Skip this many sessions before returning results',
       },
     ],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'query',
@@ -1058,8 +1060,17 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: true,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['sessionId'],
+    params: [
+      { name: 'sessionId', type: 'string', required: true, description: 'Session id to show' },
+      {
+        name: 'include',
+        type: 'string',
+        required: false,
+        description: "Set to 'debrief' for the debrief instead of the raw session",
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'query',
@@ -1093,7 +1104,10 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      { name: 'scope', type: 'string', required: false, description: "'global' or 'epic:<id>'" },
+    ] satisfies ParamDef[],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'query',
@@ -1104,7 +1118,20 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      { name: 'maxNextTasks', type: 'number', required: false, description: 'Cap on next tasks' },
+      { name: 'maxBugs', type: 'number', required: false, description: 'Cap on bugs' },
+      { name: 'maxBlocked', type: 'number', required: false, description: 'Cap on blocked tasks' },
+      { name: 'maxEpics', type: 'number', required: false, description: 'Cap on epics' },
+      { name: 'scope', type: 'string', required: false, description: 'Scope filter' },
+      {
+        name: 'strict',
+        type: 'boolean',
+        required: false,
+        description: 'Fail on any contract violation',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   // T4959: Rich debrief removed — merged into session.show via include param (T5615)
   {
@@ -1116,7 +1143,18 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      { name: 'status', type: 'string', required: false, description: 'Filter by status' },
+      { name: 'scope', type: 'string', required: false, description: 'Filter by scope' },
+      {
+        name: 'query',
+        type: 'string',
+        required: false,
+        description: 'Match against the session name',
+      },
+      { name: 'limit', type: 'number', required: false, description: 'Maximum sessions to return' },
+    ] satisfies ParamDef[],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'query',
@@ -1346,6 +1384,17 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: ['query'],
     params: [
+      { name: 'query', type: 'string', required: true, description: 'Search text' },
+      { name: 'limit', type: 'number', required: false, description: 'Maximum results' },
+      { name: 'tables', type: 'array', required: false, description: 'Memory tables to search' },
+      {
+        name: 'includeHistory',
+        type: 'boolean',
+        required: false,
+        description: 'Include superseded entries',
+      },
+      { name: 'dateStart', type: 'string', required: false, description: 'ISO date lower bound' },
+      { name: 'dateEnd', type: 'string', required: false, description: 'ISO date upper bound' },
       {
         name: 'agent',
         type: 'string',
@@ -1354,7 +1403,9 @@ export const OPERATIONS: OperationDef[] = [
           'Filter results to observations produced by the named agent (T418 mental models)',
         cli: { flag: '--agent <name>' },
       },
+      { name: 'lessons', type: 'boolean', required: false, description: 'Lessons only' },
     ] satisfies ParamDef[],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'query',
@@ -1373,6 +1424,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'anchor parameter',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'query',
@@ -1391,6 +1443,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'ids parameter',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   // memory.stats, memory.contradictions, memory.superseded removed — dashboard-only (T5615)
   {
@@ -1402,7 +1455,23 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      { name: 'query', type: 'string', required: false, description: 'Search text' },
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Decisions linked to this task',
+      },
+      { name: 'limit', type: 'number', required: false, description: 'Maximum results' },
+      {
+        name: 'includeAgentDispatch',
+        type: 'boolean',
+        required: false,
+        description: 'Include agent-dispatch decisions',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'query',
@@ -1414,7 +1483,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      { name: 'type', type: 'string', required: false, description: 'Pattern type' },
+      { name: 'impact', type: 'string', required: false, description: 'Pattern impact' },
+      { name: 'query', type: 'string', required: false, description: 'Search text' },
+      { name: 'minFrequency', type: 'number', required: false, description: 'Minimum frequency' },
+      { name: 'limit', type: 'number', required: false, description: 'Maximum results' },
+    ] satisfies ParamDef[],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   // memory.pattern.stats removed — dashboard-only (T5615)
   {
@@ -1427,7 +1503,19 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      { name: 'query', type: 'string', required: false, description: 'Search text' },
+      { name: 'minConfidence', type: 'number', required: false, description: 'Minimum confidence' },
+      {
+        name: 'actionableOnly',
+        type: 'boolean',
+        required: false,
+        description: 'Only actionable learnings',
+      },
+      { name: 'applicableType', type: 'string', required: false, description: 'Applicable type' },
+      { name: 'limit', type: 'number', required: false, description: 'Maximum results' },
+    ] satisfies ParamDef[],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   // memory.learning.stats removed — dashboard-only (T5615)
   // memory — PageIndex graph queries (T5385)
@@ -1903,6 +1991,106 @@ export const OPERATIONS: OperationDef[] = [
   // Protocol validation operations (T5327) — protocol.consensus/contribution/decomposition/implementation/specification
   // removed — folded into check.protocol via protocolType param (T5615)
 
+  // T14879: PR review over MCP and cleo-rpc for agents without the CLI.
+  {
+    gateway: 'query',
+    domain: 'check',
+    operation: 'review.packet',
+    description:
+      'check.review.packet (query) — the review packet for one task on a PR: the diff at the PR head and the task criteria, with PR prose withheld, plus its packetSha256',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['prNumber', 'taskId'],
+    params: [
+      { name: 'prNumber', type: 'number', required: true, description: 'PR number' },
+      { name: 'taskId', type: 'string', required: true, description: 'Task id' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'check',
+    operation: 'review.check',
+    description:
+      "check.review.check (query) — each criterion's review state on the PR's current head (met, or missing / unmet / stale with why) and whether the PR is ready",
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['prNumber', 'taskIds'],
+    params: [
+      { name: 'prNumber', type: 'number', required: true, description: 'PR number' },
+      { name: 'taskIds', type: 'string', required: true, description: 'Task ids, comma-separated' },
+      {
+        name: 'acs',
+        type: 'string',
+        required: false,
+        description:
+          "Only these criteria, comma-separated (default: the PR's Closes: line, else all)",
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'mutate',
+    domain: 'check',
+    operation: 'review.verdict',
+    description:
+      "check.review.verdict (mutate) — record the caller's verdict on one criterion under the caller's own session, bound to the PR head; refused from an author of the task or on a changed packet",
+    tier: 1,
+    idempotent: false,
+    sessionRequired: true,
+    requiredParams: ['prNumber', 'taskId', 'ac', 'verdict', 'reason', 'packetSha256'],
+    params: [
+      { name: 'prNumber', type: 'number', required: true, description: 'PR number' },
+      { name: 'taskId', type: 'string', required: true, description: 'Task id' },
+      {
+        name: 'ac',
+        type: 'string',
+        required: true,
+        description: 'Criterion alias (AC1, AC2, ...)',
+      },
+      {
+        name: 'verdict',
+        type: 'string',
+        required: true,
+        description: 'met or unmet',
+        enum: ['met', 'unmet'],
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: true,
+        description: 'What in the diff does or does not implement it',
+      },
+      {
+        name: 'packetSha256',
+        type: 'string',
+        required: true,
+        description: 'packetSha256 of the packet reviewed (from check.review.packet)',
+      },
+      {
+        name: 'answers',
+        type: 'string',
+        required: false,
+        description: 'With met: the id of the earlier unmet verdict on this head it answers',
+      },
+      {
+        name: 'shadow',
+        type: 'boolean',
+        required: false,
+        description: 'Record a shadow verdict that never counts toward a merge',
+      },
+      {
+        name: 'agent',
+        type: 'string',
+        required: false,
+        description:
+          "The reviewing agent's id. Over cleo-rpc it is the authenticated caller's label and must equal it; omitted, the verdict uses the bound session's own agent handle",
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
   // gate.verify split into gate.status (query) + gate.set (mutate) (T5615)
   {
     gateway: 'query',
@@ -4322,6 +4510,19 @@ export const OPERATIONS: OperationDef[] = [
         description:
           'T14046: ref the task branch is created from instead of HEAD; a provisioning failure refuses the spawn',
       },
+      {
+        name: 'override',
+        type: 'boolean',
+        required: false,
+        description:
+          'T14805: bypass the lane session cap (orchestrate.maxPerLane) and the load queue; needs overrideReason and is audited',
+      },
+      {
+        name: 'overrideReason',
+        type: 'string',
+        required: false,
+        description: 'T14805: why the lane cap and load queue are bypassed (10+ characters)',
+      },
     ],
   },
   {
@@ -4886,6 +5087,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Filter by memory_tier (short, medium, long)',
       },
     ],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   // T1006 — read diary-typed observations (requires diary enum from T1005)
   {
@@ -4932,6 +5134,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Max lessons to return (default: 50)',
       },
     ],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   // T1006 — long-poll stream of recent brain writes (SSE-style polling stub)
   {
@@ -8250,6 +8453,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Filter by observation ID (e.g. O-abc)',
       },
     ],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'query',
@@ -8269,6 +8473,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Attachment ID (att_*) or SHA-256 hex',
       },
     ],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'mutate',
@@ -8394,6 +8599,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'query',
@@ -8455,6 +8661,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Document kind filter',
       },
     ],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'query',
@@ -8486,6 +8693,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Compare all document kinds',
       },
     ],
+    mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
     gateway: 'query',

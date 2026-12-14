@@ -338,6 +338,25 @@ describe('runReviewDispatch (T14372)', () => {
     });
   });
 
+  it('a counted verdict carried to the new head (same net diff) is shown and not dispatched again (T14908)', async () => {
+    const lead = await bindTestSession(env, 'ses_20261110000000_d0d0d0');
+    actAs(lead, 'agent-lead');
+    const met = await verdict('AC1', 'met', false);
+    actAs('', '');
+    const same = { patchId: 'p'.repeat(40), contentSha256: 'c'.repeat(64) };
+    const gh = stub({ head: NEXT, counted: true });
+    gh.review = {
+      ...gh.review,
+      prPatchIds: async (_cwd, _pr, shas) => new Map(shas.map((s) => [s, same])),
+    };
+    const r = await runReviewDispatch(env.tempDir, { counted: true }, gh);
+    expect(r.decisions[0]).toMatchObject({ headSha: NEXT, action: 'dispatch' });
+    expect(r.decisions[0]?.dispatches?.[0]?.acs).toEqual(['AC2']);
+    expect(r.decisions[0]?.carried).toEqual([
+      { ac: 'AC1', verdictId: met.id, fromHeadSha: HEAD, toHeadSha: NEXT, patchId: same.patchId },
+    ]);
+  });
+
   it('a dry run decides the same and records nothing', async () => {
     const r = await runReviewDispatch(env.tempDir, {}, stub({ head: HEAD }));
     expect(r).toMatchObject({ dryRun: true, ran: true });
@@ -391,7 +410,11 @@ describe('the dispatched reviewer (T14372)', () => {
     actAs(forger, 'reviewer-counted-pr7-aaaaaaa');
     await expect(verdict('AC1', 'met', false)).rejects.toThrow(/No dispatch of T001/);
     actAs(session, 'agent-lead');
-    await expect(verdict('AC1', 'met', false)).rejects.toThrow(/No dispatch of T001/);
+    // T14852: the dispatch session carries its own reviewer handle, so another CLEO_AGENT_ID is
+    // refused as a disagreement before the dispatch is even looked up.
+    await expect(verdict('AC1', 'met', false)).rejects.toThrow(
+      /names a different agent than the bound session/,
+    );
   });
 
   it('a shadow-dispatched reviewer cannot record a counted verdict, and the lead cannot record shadow ones', async () => {
