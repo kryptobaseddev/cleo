@@ -3242,6 +3242,7 @@ export type {
   NexusDeviceEndOutcome,
   NexusDeviceLogoutResult,
   NexusDeviceLogoutRow,
+  NexusDeviceRotateResult,
   NexusLoginDevice,
   NexusLoginResult,
   NexusLogoutResult,
