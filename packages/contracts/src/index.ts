@@ -1986,6 +1986,8 @@ export type {
   TasksCancelResult,
   TasksClaimParams,
   TasksClaimResult,
+  TasksClaimShowParams,
+  TasksClaimShowResult,
   TasksCompleteQueryParams,
   TasksCompleteQueryResult,
   TasksComplexityEstimateParams,

@@ -97,6 +97,7 @@ export const CLEO_RPC_REMOTE_OPERATIONS: readonly string[] = Object.freeze([
   // Phase 1.6d: full task + verification lifecycle parity.
   'tasks.claim',
   'tasks.unclaim',
+  'tasks.claim.show',
   'tasks.start',
   'tasks.stop',
   'tasks.update',

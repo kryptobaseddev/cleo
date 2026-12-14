@@ -4282,6 +4282,27 @@ export const OPERATIONS: OperationDef[] = [
     mcpExposed: true,
   },
   {
+    gateway: 'query',
+    domain: 'tasks',
+    operation: 'claim.show',
+    description:
+      'tasks.claim.show (query) — read the lease on a task (holder session and agent, expiry, live or expired) without changing anything',
+    tier: 0,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['taskId'],
+    mcpExposed: true,
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Task whose lease to read',
+        cli: { positional: true },
+      },
+    ],
+  },
+  {
     gateway: 'mutate',
     domain: 'tasks',
     operation: 'unclaim',

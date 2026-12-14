@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.17.0
+version: 2.18.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.17.0
+  version: 2.18.0
   tier: core
   install: harness
   covers:
@@ -375,6 +375,7 @@ stop and report that holder to your orchestrator.
 
 ```bash
 cleo claim T1234 --renew        # extend your lease, or revive your own expired one
+cleo claim show T1234          # read-only: holder, expiry, live or expired, heldByCaller (also: claim status)
 cleo start T1234 --take-over    # holder's lease EXPIRED (audited)
 cleo start T1234 --force-claim  # holder is LIVE: only with a clear reason (audited)
 ```

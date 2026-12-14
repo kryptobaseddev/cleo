@@ -23,7 +23,16 @@ export const claimCommand = defineCommand({
       "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
   },
   args: {
-    taskId: { type: 'positional', description: 'Task ID to claim', required: true },
+    taskId: {
+      type: 'positional',
+      description: "Task ID to claim, or 'show' / 'status' to read a lease (cleo claim show T123)",
+      required: true,
+    },
+    target: {
+      type: 'positional',
+      description: "With 'show' / 'status': the task whose lease to read (read-only)",
+      required: false,
+    },
     agent: {
       type: 'string',
       description:
@@ -44,6 +53,17 @@ export const claimCommand = defineCommand({
     },
   },
   async run({ args }) {
+    // T14863: cleo claim show T123 / claim status T123 reads the lease and never writes.
+    if (args.taskId === 'show' || args.taskId === 'status') {
+      await dispatchFromCli(
+        'query',
+        'tasks',
+        'claim.show',
+        { taskId: args.target as string },
+        { command: 'claim', operation: 'tasks.claim.show' },
+      );
+      return;
+    }
     await dispatchFromCli(
       'mutate',
       'tasks',
