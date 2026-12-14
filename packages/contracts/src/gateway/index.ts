@@ -132,8 +132,16 @@ export const dispatchErrorSchema = z.object({
   message: z.string(),
   /** Additional structured details. */
   details: z.record(z.string(), z.unknown()).optional(),
-  /** Copy-paste fix command. */
-  fix: z.string().optional(),
+  /**
+   * Copy-paste fix command; `null` when no fix is known. The runtime
+   * Dispatcher stamps it on every failed response (T14867).
+   */
+  fix: z.string().nullable().optional(),
+  /**
+   * Whether repeating the same request unchanged can succeed. The runtime
+   * Dispatcher stamps it on every failed response (T14867).
+   */
+  retryable: z.boolean().optional(),
   /** Alternative actions the caller can try. */
   alternatives: z.array(z.object({ action: z.string(), command: z.string() })).optional(),
   /** RFC 9457 Problem Details (populated from CleoError.toProblemDetails()). */

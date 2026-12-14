@@ -42,6 +42,7 @@ import {
   isJsonPointer,
   serializePointerValue,
 } from '@cleocode/core/dispatch/projection';
+import { resolveErrorRecovery } from '@cleocode/core/errors';
 import { drainWarnings, type FormatOptions, formatSuccess } from '@cleocode/core/output';
 import type * as CoreRender from '@cleocode/core/render/index';
 import type { CliEnvelope, CliMeta, Warning } from '@cleocode/lafs';
@@ -803,6 +804,11 @@ export interface CliErrorDetails {
   details?: unknown;
   /** Copy-paste fix hint for the operator or agent. */
   fix?: unknown;
+  /**
+   * Whether repeating the same command unchanged can succeed, when the
+   * raising code knows; otherwise resolved from the code tables (T14867).
+   */
+  retryable?: boolean;
   /** Alternative actions the caller can try. */
   alternatives?: Array<{ action: string; command: string }>;
 }
@@ -823,11 +829,13 @@ export interface CliErrorOptions {
  * In JSON format (default / agent mode): emits a canonical `CliEnvelope` error
  * envelope to stdout (to stderr with `options.stderr`). The envelope always
  * includes `meta` (ADR-039).
- * All optional fields (`codeName`, `fix`, `alternatives`, `details`) are
- * included only when they are actually present — no `undefined` keys are emitted.
+ * `error.retryable` (boolean) and `error.fix` (string, or `null` when none is
+ * known) are ALWAYS present (T14867). Other optional fields (`codeName`,
+ * `alternatives`, `details`) are included only when actually present — no
+ * `undefined` keys are emitted.
  *
- * In human format: prints a plain error line to stderr and, when
- * `details.fix` is a string, appends a `Fix: <hint>` line.
+ * In human format: prints a plain error line to stderr and, when a fix is
+ * known, a `Fix: <hint>` line carrying exactly the envelope's `error.fix`.
  *
  * @param message - Human-readable error message.
  * @param code    - Numeric exit code or string error code.
@@ -866,10 +874,19 @@ export function cliError(
     return;
   }
 
+  // T14867: every error says whether an unchanged retry can work and the exact
+  // next command; human text prints the same fix the JSON envelope carries.
+  const recovery = resolveErrorRecovery({
+    codeName: details?.name,
+    code,
+    retryable: details?.retryable,
+    fix: details?.fix,
+  });
+
   if (ctx.format === 'human') {
     process.stderr.write(`Error: ${message}${code ? ` (${code})` : ''}\n`);
-    if (typeof details?.fix === 'string') {
-      process.stderr.write(`Fix: ${details.fix}\n`);
+    if (recovery.fix !== null) {
+      process.stderr.write(`Fix: ${recovery.fix}\n`);
     }
     showPushedWarningsToHumans();
     return;
@@ -885,7 +902,13 @@ export function cliError(
   };
 
   if (details?.name !== undefined) errorObj['codeName'] = details.name;
-  if (details?.fix !== undefined) errorObj['fix'] = details.fix;
+  errorObj['retryable'] = recovery.retryable;
+  // A structured (non-string) fix keeps its shape; otherwise the resolved fix
+  // string, or null when none is known (T14867).
+  errorObj['fix'] =
+    details?.fix !== undefined && details.fix !== null && typeof details.fix !== 'string'
+      ? details.fix
+      : recovery.fix;
   if (details?.alternatives !== undefined) errorObj['alternatives'] = details.alternatives;
   if (details?.details !== undefined) errorObj['details'] = details.details;
 

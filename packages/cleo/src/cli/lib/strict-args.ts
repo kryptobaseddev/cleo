@@ -256,7 +256,12 @@ export class UnknownFlagError extends Error {
   readonly suggestions: readonly string[];
   /** The full list of known flags accepted by the command (long form + short). */
   readonly knownFlags: readonly string[];
-  /** Suggested fix string for {@link CliErrorDetails.fix}. */
+  /**
+   * Suggested fix for {@link CliErrorDetails.fix}: the caller's own command
+   * with the unknown flag replaced by the closest valid one (e.g.
+   * `cleo find --type task` for `cleo find --typ task`), or
+   * `cleo <command> --help` when no flag is close (T14867).
+   */
   readonly fix: string;
   /** Set when the flag was REMOVED rather than mistyped. @task T12139 */
   readonly retiredGuidance?: string;
@@ -277,6 +282,11 @@ export class UnknownFlagError extends Error {
      * @task T12139
      */
     retiredGuidance?: string;
+    /**
+     * The full invocation after `cleo` and the index of the unknown token in
+     * it, so the fix can be the caller's command rewritten (T14867).
+     */
+    invocation?: FlagInvocation;
   }) {
     const suggestionPart =
       input.suggestions.length > 0 ? ` Did you mean: ${input.suggestions.join(', ')}?` : '';
@@ -289,13 +299,60 @@ export class UnknownFlagError extends Error {
     this.suggestions = input.suggestions;
     this.knownFlags = input.knownFlags;
     this.retiredGuidance = input.retiredGuidance;
-    this.fix = input.retiredGuidance
-      ? input.retiredGuidance
-      : input.suggestions.length > 0
-        ? `Try one of: ${input.suggestions.join(', ')}. ` +
-          `Run \`cleo ${input.command} --help\` for the full flag list.`
-        : `Run \`cleo ${input.command} --help\` for the full flag list.`;
+    this.fix =
+      input.retiredGuidance ??
+      rewriteInvocation(input.invocation, input.flag, input.suggestions[0]) ??
+      `cleo ${input.command} --help`;
   }
+}
+
+/**
+ * Where an unknown flag sits in the caller's command: every argv token after
+ * `cleo` (command words included) and the offending token's index.
+ *
+ * @task T14867
+ */
+export interface FlagInvocation {
+  /** Every token after `cleo`, command words included. */
+  readonly argv: readonly string[];
+  /** Index in {@link FlagInvocation.argv} of the token holding the unknown flag. */
+  readonly index: number;
+}
+
+/** Tokens a POSIX shell reads literally; anything else is single-quoted. */
+const SHELL_SAFE_TOKEN = /^[A-Za-z0-9_@%+=:,./-]+$/;
+
+/** Quote one argv token so the rebuilt command runs as the caller's did. */
+function shellQuote(token: string): string {
+  if (SHELL_SAFE_TOKEN.test(token)) return token;
+  return `'${token.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * The caller's command with the unknown flag replaced by `suggestion`, or
+ * `undefined` when it cannot be rewritten exactly (no suggestion, no
+ * invocation, or a combined / value-attached short-flag token).
+ *
+ * @task T14867
+ */
+function rewriteInvocation(
+  invocation: FlagInvocation | undefined,
+  flag: string,
+  suggestion: string | undefined,
+): string | undefined {
+  if (!invocation || !suggestion) return undefined;
+  const token = invocation.argv[invocation.index];
+  if (token === undefined) return undefined;
+  let replaced: string;
+  if (token.startsWith('--') && (token === flag || token.startsWith(`${flag}=`))) {
+    replaced = `${suggestion}${token.slice(flag.length)}`;
+  } else if (token === flag) {
+    replaced = suggestion;
+  } else {
+    return undefined;
+  }
+  const argv = invocation.argv.map((t, i) => (i === invocation.index ? replaced : t));
+  return `cleo ${argv.map(shellQuote).join(' ')}`;
 }
 
 /**
@@ -385,6 +442,9 @@ function collectSuggestionCandidates(schema: Record<string, ArgDef>): string[] {
  * @param schema  - The command's `args:` schema (e.g. `addCommand.args`).
  * @param commandName - Human-readable command label for the error message
  *   (e.g. `'docs add'`).
+ * @param invocation - The full argv after `cleo` and the offset of `rawArgs[0]`
+ *   in it, when `rawArgs` is a slice; the unknown-flag fix rewrites this whole
+ *   command (default: `<commandName> <rawArgs>`, T14867).
  *
  * @throws {UnknownFlagError} when an unknown flag is found.
  *
@@ -404,8 +464,15 @@ export function assertKnownFlags(
   rawArgs: readonly string[] | undefined,
   schema: CittyArgsSchema,
   commandName: string,
+  invocation?: { readonly argv: readonly string[]; readonly offset: number },
 ): void {
   if (!rawArgs || rawArgs.length === 0) return;
+  // T14867: the fix rewrites the caller's whole command. By default the
+  // command is `<commandName> <rawArgs>`; a caller validating a slice of a
+  // longer argv passes the full argv and the slice's offset in it.
+  const argv = invocation?.argv ?? [...commandName.split(' '), ...rawArgs];
+  const offset = invocation?.offset ?? argv.length - rawArgs.length;
+  const at = (i: number): FlagInvocation => ({ argv, index: offset + i });
   if (schema === undefined) return;
 
   // Narrow the Resolvable<ArgsDef> shape to its plain-record form.
@@ -460,6 +527,7 @@ export function assertKnownFlags(
           command: commandName,
           suggestions: didYouMean(flagName, candidates, 3),
           knownFlags: [...known].sort(),
+          invocation: at(i),
         });
       }
     } else {
@@ -478,6 +546,7 @@ export function assertKnownFlags(
           command: commandName,
           suggestions: didYouMean(first, candidates, 3),
           knownFlags: [...known].sort(),
+          invocation: at(i),
         });
       }
       // If multi-letter combined form, check the remaining short flags.
@@ -496,6 +565,7 @@ export function assertKnownFlags(
                 command: commandName,
                 suggestions: didYouMean(short, candidates, 3),
                 knownFlags: [...known].sort(),
+                invocation: at(i),
               });
             }
           }

@@ -442,8 +442,9 @@ export function staleIndexRefusal(
     : NEXUS_REFRESH_COMMAND;
   return {
     code: 'E_NEXUS_INDEX_STALE',
-    message: `${reason}; this answer would describe code that has changed.`,
-    fix: `${reindex} (then repeat the query); to accept the stale answer, pass --allow-stale (nexus impact, nexus context) or set ${NEXUS_ALLOW_STALE_ENV}=1`,
+    // T14867: `fix` is the exact command to run next; the rest is guidance.
+    message: `${reason}; this answer would describe code that has changed. Reindex, then repeat the query; to accept the stale answer, pass --allow-stale (nexus impact, nexus context) or set ${NEXUS_ALLOW_STALE_ENV}=1.`,
+    fix: reindex,
     details: { ...answerFreshness(freshness), maxCommitsBehind: policy.maxCommitsBehind },
   };
 }

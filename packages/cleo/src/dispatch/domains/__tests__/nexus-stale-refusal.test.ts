@@ -93,7 +93,8 @@ describe('stale nexus answers (T14008)', () => {
     expect(result.success).toBe(false);
     expect(result.error?.code).toBe('E_NEXUS_INDEX_STALE');
     expect(result.error?.message).toContain('3239 commit(s) behind the checked-out HEAD');
-    expect(result.error?.fix).toContain(`cleo nexus analyze ${JSON.stringify(root.path)}`);
+    // T14867: the fix is exactly the runnable reindex command.
+    expect(result.error?.fix).toBe(`cleo nexus analyze ${JSON.stringify(root.path)}`);
     expect(result.error?.details).toMatchObject({ commitsBehind: 3239, maxCommitsBehind: 50 });
     expect(mockContext).not.toHaveBeenCalled();
   });
