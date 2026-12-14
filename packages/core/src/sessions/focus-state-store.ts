@@ -308,7 +308,8 @@ export async function writeFocusState(
 export function focusUnboundMessage(operation: string, stableTerminal = true): string {
   const why = stableTerminal
     ? 'no session is bound to this terminal'
-    : 'this shell has no stable terminal identity; prefix commands with ' +
+    : 'this shell has no stable terminal identity; run `cleo session start` from a linked ' +
+      'worktree (the worktree then names the session), or prefix commands with ' +
       'CLEO_SESSION_ID=<the id `cleo session start` printed>, or, in a multi-agent host, ' +
       'set CLEO_AGENT_ID per agent';
   return (

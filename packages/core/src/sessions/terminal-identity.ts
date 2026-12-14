@@ -57,17 +57,20 @@ import { join } from 'node:path';
 import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
 import { boundedExecOptions, getCleoStateDir } from '@cleocode/paths';
 import { isPidAlive } from '../store/pid-alive.js';
+import { linkedWorktreeRootOf } from '../store/worktree-build-guard.js';
 
 /**
  * Where a terminal key comes from. `agent` is a provider key qualified by
  * `CLEO_AGENT_ID` (T14269): one agent inside a harness session its teammates
- * share. `process` is a long-lived ancestor shell
+ * share. `worktree` is the linked git worktree the caller runs in (T14869):
+ * one agent's checkout, never the primary one many agents share. `process` is a long-lived ancestor shell
  * (tab tier) and `harness` one agent below it or anywhere (pane tier) — both
  * T12864; `ppid` is the pre-T12864 per-call fallback, never produced any more
  * and kept only so rows written before it still type-check.
  */
 export type TerminalKeyKind =
   | 'agent'
+  | 'worktree'
   | 'provider'
   | 'multiplexer'
   | 'terminal'
@@ -83,7 +86,7 @@ export interface TerminalKeySource {
   /** Environment variable carrying the identity value. */
   readonly envVar: string;
   /** Category of identity (drives precedence documentation only). */
-  readonly kind: Exclude<TerminalKeyKind, 'agent' | 'ppid' | 'process' | 'harness'>;
+  readonly kind: Exclude<TerminalKeyKind, 'agent' | 'worktree' | 'ppid' | 'process' | 'harness'>;
   /** Harness / terminal that exports the variable. */
   readonly origin: string;
   /**
@@ -275,9 +278,9 @@ export const INIT_PROCESSES: ReadonlySet<string> = new Set(['launchd', 'systemd'
 
 /** One resolved identity key for the calling terminal. */
 export interface TerminalKey {
-  /** Opaque, stable binding key (`env:<VAR>=<value>`, `proc:<pid>@<start>` or `harness:…`). */
+  /** Opaque, stable binding key (`env:<VAR>=<value>`, `proc:<pid>@<start>`, `harness:…` or `worktree:<root>`). */
   readonly key: string;
-  /** Environment variable name, or `'process'` for the harness-ancestor fallback. */
+  /** Environment variable name, `'process'` for the harness-ancestor fallback, or `'cwd'` for a worktree key. */
   readonly source: string;
   /** Identity category. */
   readonly kind: TerminalKeyKind;
@@ -311,6 +314,52 @@ export interface ResolveTerminalKeysOptions {
   readonly lookupProcess?: ProcessLookup;
   /** Command-line reader for shells (defaults to {@link readProcessArgs}). */
   readonly lookupArgs?: ProcessArgsLookup;
+  /**
+   * Directory the caller runs in, for the worktree key (T14869). Defaults to
+   * the directory registered with {@link setCallerDirectory}; `null` (or
+   * nothing registered) yields no worktree key.
+   */
+  readonly cwd?: string | null;
+}
+
+/**
+ * The calling process's working directory, registered by the CLI entry
+ * (T14869). `null` in every other host: a daemon or SDK host serves many
+ * callers, so its own cwd identifies none of them.
+ */
+let callerDirectory: string | null = null;
+
+/**
+ * Register the directory the CLI caller runs in, so {@link resolveTerminalKeys}
+ * can derive its worktree key (T14869). Only the CLI entry calls this; a host
+ * serving several callers never does.
+ *
+ * @param dir - The caller's working directory, or `null` to clear it.
+ * @example
+ * ```ts
+ * setCallerDirectory(process.cwd());
+ * ```
+ */
+export function setCallerDirectory(dir: string | null): void {
+  callerDirectory = dir;
+}
+
+/**
+ * The worktree identity key for `dir` (T14869): `worktree:<realpath root>`
+ * when `dir` (or an ancestor) is the root of a LINKED git worktree, else
+ * `null`. The primary checkout never yields one: many agents share it.
+ * Synchronous; reads only `.git` markers, never spawns git.
+ *
+ * @param dir - Any directory inside the checkout.
+ * @returns The worktree key, or `null`.
+ * @example
+ * ```ts
+ * worktreeKeyFor('/wt/T1/packages/core'); // { key: 'worktree:/wt/T1', source: 'cwd', kind: 'worktree' }
+ * ```
+ */
+export function worktreeKeyFor(dir: string): TerminalKey | null {
+  const root = linkedWorktreeRootOf(dir);
+  return root === null ? null : { key: `worktree:${root}`, source: 'cwd', kind: 'worktree' };
 }
 
 /** Non-empty trimmed value of `name` in `env`, or `null`. */
@@ -872,7 +921,9 @@ export function resolveOwnerProcess(
  * Resolve the calling terminal's identity keys, most specific first (T12499).
  *
  * Every {@link TERMINAL_KEY_SOURCES} row whose variable is set contributes one
- * key. The ancestor walk ({@link resolveAncestor}) then runs: with no env key
+ * key. A caller inside a linked git worktree ({@link worktreeKeyFor}, from
+ * `options.cwd` or the {@link setCallerDirectory} registration) gets a
+ * `worktree` key after any agent key and before the provider key (T14869). The ancestor walk ({@link resolveAncestor}) then runs: with no env key
  * its anchor is the only key; under env keys an agent-level anchor (a harness,
  * or `CLEO_AGENT_ID`) is appended as the most specific key. Under a provider
  * key only a {@link KNOWN_HARNESSES} anchor is appended, scoped to the key the
@@ -893,6 +944,17 @@ export function resolveOwnerProcess(
  * ```
  */
 export function resolveTerminalKeys(options: ResolveTerminalKeysOptions = {}): TerminalKey[] {
+  const keys = resolveEnvAndAncestorKeys(options);
+  const dir = options.cwd === undefined ? callerDirectory : options.cwd;
+  const worktree = dir === null ? null : worktreeKeyFor(dir);
+  if (!worktree) return keys;
+  // T14869: below an explicit agent key, above the shared provider key.
+  const at = keys[0]?.kind === 'agent' ? 1 : 0;
+  return [...keys.slice(0, at), worktree, ...keys.slice(at)];
+}
+
+/** {@link resolveTerminalKeys} without the worktree key: env keys and the ancestor anchor. */
+function resolveEnvAndAncestorKeys(options: ResolveTerminalKeysOptions): TerminalKey[] {
   const env = options.env ?? process.env;
   const keys: TerminalKey[] = [];
   for (const source of TERMINAL_KEY_SOURCES) {

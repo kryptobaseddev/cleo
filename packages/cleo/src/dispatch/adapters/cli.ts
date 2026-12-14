@@ -228,6 +228,24 @@ export async function prepareCoreFor(
   await ensureCaampLibrary();
 }
 
+/**
+ * Tell CORE which directory this CLI caller runs in (T14869), so a call from
+ * a linked git worktree resolves the session bound to that worktree with no
+ * `CLEO_SESSION_ID`. Only the CLI registers it: the daemon gateway serves
+ * many callers, and its own cwd identifies none of them.
+ */
+async function registerCliCaller(): Promise<void> {
+  let cwd: string;
+  try {
+    cwd = process.cwd();
+  } catch {
+    // A deleted cwd identifies no worktree.
+    return;
+  }
+  const { setCallerDirectory } = await import('@cleocode/core/sessions/terminal-identity');
+  setCallerDirectory(cwd);
+}
+
 let _dispatcher: Dispatcher | null = null;
 
 /**
@@ -355,7 +373,7 @@ export async function warnUnboundMutation(req: DispatchRequest): Promise<void> {
   process.stderr.write(
     `[cleo] warning: no session is bound to this terminal; ${req.domain}.${req.operation} ` +
       "is not attributed to any session (bind: 'cleo session start' | " +
-      "'cleo session resume <id>' | CLEO_SESSION_ID=<id>)\n",
+      "'cleo session resume <id>', from your worktree when you have one | CLEO_SESSION_ID=<id>)\n",
   );
 }
 
@@ -523,6 +541,7 @@ export async function dispatchFromCli(
   }
 
   await prepareCoreFor(gateway, domain, operation);
+  await registerCliCaller();
   const dispatcher = getCliDispatcher();
   const projectRoot = getProjectRoot();
   const dispatchStart = Date.now();
@@ -732,6 +751,7 @@ export async function dispatchRaw(
   params?: Record<string, unknown>,
 ): Promise<DispatchResponse> {
   await prepareCoreFor(gateway, domain, operation);
+  await registerCliCaller();
   const dispatcher = getCliDispatcher();
   const projectRoot = getProjectRoot();
   const dispatchStart = Date.now();

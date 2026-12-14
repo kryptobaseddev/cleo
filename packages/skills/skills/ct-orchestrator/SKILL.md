@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.27.1
+  version: 4.28.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-11-28
+  lastReviewed: 2026-12-13
   stability: stable
 ---
 
@@ -292,11 +292,13 @@ session and records your session as its spawner (`spawnedBySessionId`, written
 only by the spawn — a self-declared `CLEO_PARENT_SESSION_ID` does not count), so
 the lease moves between you and your worker without an override. A task another session holds refuses the
 spawn with `E_TASK_CLAIMED`; a failed spawn hands the lease back to you. The
-prompt tells the worker to begin every Bash call with
-`cd <worktree> && export CLEO_SESSION_ID=… CLEO_AGENT_ID=… CLEO_AGENT_ROLE=… || exit 1`,
-since harness shells keep neither cwd nor env between calls (the git shim reads
-`CLEO_AGENT_ROLE`). Do not strip that line. A spawn without a worktree gets the
-same identity line in its Session Linkage block: both `CLEO_SESSION_ID` and `CLEO_AGENT_ID`,
+spawn binds the worker's worktree to its session (T14869), so the prompt tells the worker
+to begin every Bash call with `cd <worktree> && export CLEO_AGENT_ROLE=… || exit 1`: inside
+the worktree, CLEO resolves the worker's session and agent with no `CLEO_SESSION_ID` or
+`CLEO_AGENT_ID` (harness shells keep no cwd between calls, and the git shim reads
+`CLEO_AGENT_ROLE`). Do not strip that line. The env pair stays only as the override for a
+host with no worktree (`ssh host 'cleo …'`). A spawn without a worktree gets the identity
+line in its Session Linkage block: both `CLEO_SESSION_ID` and `CLEO_AGENT_ID`,
 so teammates sharing one harness session keep separate claims and focus (T14269).
 The prompt names the allocated **Worker Session** and the separate **Coordinator Session**;
 workers preserve the preclaim and never start a session or re-claim. A worker's lease

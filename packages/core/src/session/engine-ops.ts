@@ -66,9 +66,11 @@ import {
 } from '../sessions/index.js';
 import { generateSessionId } from '../sessions/session-id.js';
 import { appendSessionJournalEntry } from '../sessions/session-journal.js';
+import type { TerminalKeyKind } from '../sessions/terminal-identity.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
+  bindCallingTerminalKinds,
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
@@ -148,6 +150,24 @@ const SESSION_LIST_DEFAULT_LIMIT = 10;
 // sessions barrel and task-work (hook registrations), which `cleo session
 // status` does not need (T13126).
 export { sessionStatus } from './status-op.js';
+
+/**
+ * How `session start` reached its caller (T14869): the identity keys now
+ * bound to the new session, and an env export only when none is.
+ */
+export interface SessionStartBinding {
+  /**
+   * Kinds of the caller's keys bound to the session, most specific first
+   * (`worktree`, `provider`, `terminal`, …). Later `cleo` calls from the same
+   * worktree / harness / terminal resolve the session with no env.
+   */
+  boundTo: TerminalKeyKind[];
+  /**
+   * `export CLEO_SESSION_ID=<id>`, present only when {@link boundTo} is empty:
+   * nothing identifies the caller, so its later calls must name the session.
+   */
+  exportCommand?: string;
+}
 
 /**
  * Rebind the calling shell's env to a specific session (T9975).
@@ -464,7 +484,7 @@ function sessionStartConflictError(
   blocking: readonly Session[],
   activeCount: number,
   agentHandle: string | undefined,
-): EngineResult<Session> {
+): EngineResult<Session & SessionStartWarnings & SessionStartBinding> {
   const counts = { activeSessionCount: activeCount, blockingSessionCount: blocking.length };
   if (held) {
     const id = held.session.id;
@@ -539,7 +559,7 @@ export async function sessionStart(
      */
     agentHandle?: string;
   },
-): Promise<EngineResult<Session & SessionStartWarnings>> {
+): Promise<EngineResult<Session & SessionStartWarnings & SessionStartBinding>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
 
@@ -684,7 +704,9 @@ export async function sessionStart(
     // T12499: bind this terminal / harness to the new session so its later
     // short-lived `cleo` calls resolve it before any newest-active fallback.
     // Runs before grade mode below exports CLEO_SESSION_ID into this process.
-    await bindCallingTerminal(sessionId, projectRoot);
+    // T14869: report what binds the caller; an env export is needed only
+    // when nothing does.
+    const boundTo = await bindCallingTerminalKinds(sessionId, projectRoot);
 
     // Now update predecessor's nextSessionId
     if (previousSessionId) {
@@ -747,6 +769,8 @@ export async function sessionStart(
       ...(previousHandoff && { previousHandoff }),
       instructionDelivery,
       ...(storeSafetyWarning ? { storeSafetyWarnings: [storeSafetyWarning] } : {}),
+      boundTo,
+      ...(boundTo.length === 0 ? { exportCommand: `export CLEO_SESSION_ID=${sessionId}` } : {}),
     };
 
     // T1263: Append session_start journal entry (best-effort, fire-and-forget)
@@ -761,7 +785,7 @@ export async function sessionStart(
       /* Journal write is best-effort — never block session start */
     });
 
-    return engineSuccess(enrichedSession as Session & SessionStartWarnings);
+    return engineSuccess(enrichedSession as Session & SessionStartWarnings & SessionStartBinding);
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
