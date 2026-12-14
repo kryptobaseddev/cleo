@@ -109,8 +109,9 @@ export interface TerminalKeySource {
  * Provider rows cover agent harnesses that export a per-session id to the shell
  * commands they run. Only variables whose export is documented upstream are
  * listed: `CLAUDE_CODE_SESSION_ID` (Claude Code), `CODEX_THREAD_ID` (Codex CLI,
- * `codex-rs/core/src/exec_env.rs`) and `GEMINI_SESSION_ID` (Gemini CLI; its docs
- * name it for the hook environment). The CAAMP provider definitions carry no
+ * `codex-rs/core/src/exec_env.rs`), `GEMINI_SESSION_ID` (Gemini CLI; its docs
+ * name it for the hook environment) and `CURSOR_CONVERSATION_ID` (Cursor /
+ * Grok Bot agent runs; observed, see its row). The CAAMP provider definitions carry no
  * session-id variable for any provider, and none is known for Kimi, so none is
  * invented here; add a row once one is confirmed.
  */
@@ -118,6 +119,13 @@ export const TERMINAL_KEY_SOURCES: readonly TerminalKeySource[] = [
   { envVar: 'CLAUDE_CODE_SESSION_ID', kind: 'provider', origin: 'claude-code' },
   { envVar: 'CODEX_THREAD_ID', kind: 'provider', origin: 'codex' },
   { envVar: 'GEMINI_SESSION_ID', kind: 'provider', origin: 'gemini-cli' },
+  // Cursor / Grok Bot agents: the desktop helper that runs every tool call in a
+  // fresh `zsh -c` hosts MANY agents, so the ancestor walk must not anchor on
+  // it, and the per-call shell dies after one command. Each agent run exports
+  // its own CURSOR_CONVERSATION_ID, stable across all its tool calls (observed
+  // on the Mac mini, 2026-12-13): without this row `session resume` bound only
+  // the dying shell and the next `cleo claim` was refused E_SESSION_UNBOUND.
+  { envVar: 'CURSOR_CONVERSATION_ID', kind: 'provider', origin: 'cursor-agent' },
   { envVar: 'TMUX_PANE', kind: 'multiplexer', origin: 'tmux', qualifierEnvVar: 'TMUX' },
   {
     envVar: 'ZELLIJ_PANE_ID',

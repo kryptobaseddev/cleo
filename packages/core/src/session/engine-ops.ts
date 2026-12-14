@@ -169,6 +169,14 @@ export interface SessionStartBinding {
   exportCommand?: string;
 }
 
+/** The {@link SessionStartBinding} a resume reports (T14869). */
+function resumeBinding(sessionId: string, boundTo: TerminalKeyKind[]): SessionStartBinding {
+  return {
+    boundTo,
+    ...(boundTo.length === 0 ? { exportCommand: `export CLEO_SESSION_ID=${sessionId}` } : {}),
+  };
+}
+
 /**
  * Rebind the calling shell's env to a specific session (T9975).
  *
@@ -1027,10 +1035,11 @@ export async function sessionEnd(
 export async function sessionResume(
   projectRoot: string,
   sessionId: string,
-): Promise<EngineResult<Session>> {
+): Promise<EngineResult<Session & SessionStartBinding>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const sessions = await accessor.loadSessions();
+    // T14853: read only the target row (whole-table reads exhausted the heap).
+    const sessions = await accessor.loadSessions({ id: sessionId });
     const session = sessions.find((s: Session) => s.id === sessionId);
 
     if (!session) {
@@ -1041,8 +1050,12 @@ export async function sessionResume(
       // T12500: resuming an already-active session is how a new terminal
       // adopts it — bind so its later mutations resolve this session instead
       // of failing with E_SESSION_UNBOUND.
-      await bindCallingTerminal(sessionId, projectRoot);
-      return engineSuccess(session);
+      // T14869: report what bound the caller, and the env export only when
+      // nothing did, so a resume that cannot reach later calls says so.
+      return engineSuccess({
+        ...session,
+        ...resumeBinding(sessionId, await bindCallingTerminalKinds(sessionId, projectRoot)),
+      });
     }
 
     if ((session.status as string) === 'archived') {
@@ -1084,7 +1097,7 @@ export async function sessionResume(
     await runWithWriteActorOp('session.resume', () => accessor.upsertSingleSession(session));
 
     // T12499: the terminal that resumes a session becomes bound to it.
-    await bindCallingTerminal(sessionId, projectRoot);
+    const boundTo = await bindCallingTerminalKinds(sessionId, projectRoot);
 
     // Wave 3B: Enrich resumed session with brain memory context (best-effort)
     let memoryContext:
@@ -1106,9 +1119,10 @@ export async function sessionResume(
     const enrichedSession = {
       ...session,
       ...(memoryContext && { memoryContext }),
+      ...resumeBinding(sessionId, boundTo),
     };
 
-    return engineSuccess(enrichedSession as Session);
+    return engineSuccess(enrichedSession as Session & SessionStartBinding);
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
