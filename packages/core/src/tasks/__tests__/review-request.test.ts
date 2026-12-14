@@ -25,7 +25,7 @@ vi.mock('../../store/data-accessor.js', () => ({
   }),
 }));
 
-const { namedReviewersFor, normalizeReviewerName, recordReviewRequest } = await import(
+const { namedReviewersFor, normalizeReviewerName, recordReviewRequest, reviewerKey } = await import(
   '../review-request.js'
 );
 
@@ -95,5 +95,14 @@ describe('review requests (T14806)', () => {
     await expect(
       recordReviewRequest('/p', { taskId: 'T1', prNumber: 5, reviewer: '  ' }, {}),
     ).rejects.toThrow(/empty/);
+  });
+});
+
+describe('reviewerKey (T14850 B5)', () => {
+  it('drops a trailing @host and ignores case and separators, so one agent is one key', () => {
+    expect(reviewerKey('cleo-dev@mac-mini')).toBe(reviewerKey('cleo-dev'));
+    expect(reviewerKey('CleoDev')).toBe(reviewerKey('cleo-dev'));
+    expect(reviewerKey('@cleo-dev')).toBe(reviewerKey('cleo-dev'));
+    expect(reviewerKey('agentmbx-dev')).not.toBe(reviewerKey('cleo-dev'));
   });
 });
