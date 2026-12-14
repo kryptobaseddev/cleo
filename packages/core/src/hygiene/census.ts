@@ -69,6 +69,7 @@ import {
   getCleoWorktreesRoot,
 } from '@cleocode/paths';
 import { gitDefaultBranchRefs } from '../git/work-tree.js';
+import { killProcessGroup } from '../resources/safe-signal.js';
 import { trackExitWorker } from '../shutdown-deadline.js';
 import { acquireHeartbeatLock, claimAtMostEvery } from '../tasks/merge-close.js';
 import { appendWorktreeAuditEntry, resolveWorktreeAuditActor } from '../worktree/audit.js';
@@ -434,11 +435,7 @@ export async function reportWorktreeCensus(
         });
         child.kill('SIGKILL');
       } else {
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-        } catch (error) {
-          if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error;
-        }
+        if (!killProcessGroup(child.pid, 'SIGKILL')) child.kill('SIGKILL');
       }
     };
     const cancel = () => stop('Census cancelled; scan incomplete.');

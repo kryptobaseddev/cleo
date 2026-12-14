@@ -87,6 +87,7 @@ import type {
 import { resolveSpawnInvocation } from '@cleocode/paths';
 import { z } from 'zod';
 import { registerTeardownAbort } from '../teardown-signal.js';
+import { canSignalGroup } from './safe-signal.js';
 
 // ---------------------------------------------------------------------------
 // Public types (cross-package shapes live in packages/contracts/; these are
@@ -833,7 +834,10 @@ export async function captureWrapped(
       if (child.pid) {
         try {
           if (process.platform === 'win32') child.kill('SIGKILL');
-          else {
+          else if (!canSignalGroup(child.pid)) {
+            child.kill('SIGKILL');
+            cleanupErrors.push('refused an unsafe process-group target: ' + String(child.pid));
+          } else {
             process.kill(-child.pid, 'SIGKILL');
             cleanupObservation = 'process-group-signalled';
           }
@@ -1143,7 +1147,7 @@ export function createParserExecutionPort(): ParserExecutionPort {
       const stop = async (): Promise<void> => {
         if (!exited && child.pid) {
           try {
-            if (process.platform === 'win32') child.kill('SIGKILL');
+            if (process.platform === 'win32' || !canSignalGroup(child.pid)) child.kill('SIGKILL');
             else process.kill(-child.pid, 'SIGKILL');
           } catch (error) {
             const code = error instanceof Error && 'code' in error ? error.code : undefined;
