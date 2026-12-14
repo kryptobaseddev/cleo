@@ -503,8 +503,9 @@ function dropHost(name: string): string {
  * (`Cléo-Dev` is `cleo-dev`), a trailing `@host` is dropped (`cleo-dev@mac-mini` is
  * `cleo-dev`), the rest is lowercased, Cyrillic and Greek look-alikes are folded to Latin, and
  * every remaining non-alphanumeric character is removed (`CleoDev`, `cleo-dev`, `Cleo Dev` are
- * one identity). A handle with no Latin letter or digit left (CJK-only, say) falls back to its
- * NFKC-lowercased raw string, so two different such agents never share the empty key. A leading
+ * one identity). A handle that keeps a letter outside a-z after folding (CJK, и, п, ...), or has no
+ * Latin letter or digit left, falls back to its NFKC-lowercased raw string, so 全栈-1, 测试-1
+ * and 1 stay distinct and two different such agents never share the empty key. A leading
  * `@` is not a host.
  */
 export function identityKey(name: string): string {
@@ -512,7 +513,10 @@ export function identityKey(name: string): string {
   let folded = '';
   for (const ch of decomposed.replace(/\p{M}/gu, '').toLowerCase()) folded += CONFUSABLES[ch] ?? ch;
   const key = folded.replace(/[^a-z0-9]+/g, '');
-  if (key !== '') return key;
+  // A letter that is still not a-z after folding (CJK, и, п, ...) carries identity of its own:
+  // stripping it would make 全栈-1, 测试-1 and 1 one key, and иван become bah (T14859).
+  const keepsForeignLetter = /(?![a-z])\p{L}/u.test(folded);
+  if (key !== '' && !keepsForeignLetter) return key;
   return dropHost(name.normalize('NFKC').replace(IGNORABLE, '')).toLowerCase();
 }
 
@@ -949,10 +953,16 @@ export function judgeReviewVerdicts(
     // across sessions. Requiring both would make that reviewer answer their own unmet by id again.
     // Both ids are compared as identityKey folds, so an accent, a zero-width character or a
     // look-alike letter does not make one reviewer two (T14859). A null id never matches, so
-    // two verdicts that both lack a session or agent are not one reviewer. The agent id a
+    // two verdicts that both lack a session or agent, or whose id folds to nothing (' ', a
+    // zero-width space), are not one reviewer. The agent id a
     // verdict records is the bound session's handle (T14852), not a caller-set value.
     const sameKey = (x: string | null, y: string | null): boolean =>
-      x !== null && y !== null && x !== '' && y !== '' && identityKey(x) === identityKey(y);
+      x !== null &&
+      y !== null &&
+      x !== '' &&
+      y !== '' &&
+      identityKey(x) !== '' &&
+      identityKey(x) === identityKey(y);
     const sameReviewer = (a: ReviewVerdict, b: ReviewVerdict): boolean =>
       sameKey(a.reviewer.sessionId, b.reviewer.sessionId) ||
       sameKey(a.reviewer.agentId, b.reviewer.agentId);

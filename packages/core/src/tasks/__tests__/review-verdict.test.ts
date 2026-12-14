@@ -1370,6 +1370,24 @@ describe('identityKey folding (T14859)', () => {
     expect(identityKey('\u043Deo')).toBe('heo');
     expect(identityKey('\u0441leo-dev')).toBe('cleodev');
   });
+  it('a handle that keeps a non-Latin letter after folding is not reduced to its Latin letters or digits', () => {
+    // Review of #3114: 全栈-1, 测试-1 and 1 all folded to '1'; иван folded to 'bah'.
+    expect(identityKey('\u5168\u6808-1')).not.toBe('1');
+    expect(identityKey('\u5168\u6808-1')).not.toBe(identityKey('\u6D4B\u8BD5-1'));
+    expect(identityKey('\u5168\u6808-1')).not.toBe(identityKey('\u5168\u6808'));
+    expect(identityKey('\u6D4B\u8BD5-1')).not.toBe('1');
+    expect(identityKey('\u0438\u0432\u0430\u043D')).not.toBe('bah');
+    expect(identityKey('\u0438\u0432\u0430\u043D')).not.toBe(identityKey('bah'));
+    expect(identityKey('\u043F1')).not.toBe('1');
+    // The same handle, spelled with a different host or zero-width character, is still one key.
+    expect(identityKey('\u5168\u6808-1@mac-mini')).toBe(identityKey('\u5168\u6808-1'));
+    expect(identityKey('\u5168\u200B\u6808-1')).toBe(identityKey('\u5168\u6808-1'));
+  });
+
+  it('a handle whose letters all fold to a-z still folds as before', () => {
+    expect(identityKey('\u0441leo-d\u0435v')).toBe('cleodev');
+    expect(identityKey('\u043Deo-dev')).toBe('heodev');
+  });
 });
 
 describe('judgeReviewVerdicts compares reviewers by folded key (T14859)', () => {
@@ -1434,5 +1452,44 @@ describe('judgeReviewVerdicts compares reviewers by folded key (T14859)', () => 
     expect(judge([v('u1', 'unmet', 1, a), v('m1', 'met', 2, other)]).met).toEqual([]);
     const sameAgain = { sessionId: 'ses_3', agentId: '\u5168\u6808' };
     expect(judge([v('u1', 'unmet', 1, a), v('m1', 'met', 2, sameAgain)]).met).toEqual(['AC2']);
+  });
+  it('a met from 测试-1 does not clear an unmet from 全栈-1, and a met from bah does not clear one from иван', () => {
+    const cjk = judge([
+      v('u1', 'unmet', 1, { sessionId: 'ses_1', agentId: '\u5168\u6808-1' }),
+      v('m1', 'met', 2, { sessionId: 'ses_2', agentId: '\u6D4B\u8BD5-1' }),
+    ]);
+    expect(cjk.met).toEqual([]);
+    expect(cjk.gaps[0]).toMatchObject({ kind: 'unmet' });
+    const digit = judge([
+      v('u1', 'unmet', 1, { sessionId: 'ses_1', agentId: '\u5168\u6808-1' }),
+      v('m1', 'met', 2, { sessionId: 'ses_2', agentId: '1' }),
+    ]);
+    expect(digit.met).toEqual([]);
+    const cyr = judge([
+      v('u1', 'unmet', 1, { sessionId: 'ses_1', agentId: '\u0438\u0432\u0430\u043D' }),
+      v('m1', 'met', 2, { sessionId: 'ses_2', agentId: 'bah' }),
+    ]);
+    expect(cyr.met).toEqual([]);
+    expect(cyr.gaps[0]).toMatchObject({ kind: 'unmet' });
+    // The same agent again is still one reviewer.
+    const again = judge([
+      v('u1', 'unmet', 1, { sessionId: 'ses_1', agentId: '\u5168\u6808-1' }),
+      v('m1', 'met', 2, { sessionId: 'ses_3', agentId: '\u5168\u6808-1' }),
+    ]);
+    expect(again.met).toEqual(['AC2']);
+  });
+
+  it("ids that fold to nothing (' ', a zero-width space) are never the same reviewer", () => {
+    const j = judge([
+      v('u1', 'unmet', 1, { sessionId: 'ses_1', agentId: ' ' }),
+      v('m1', 'met', 2, { sessionId: 'ses_2', agentId: '\u200B' }),
+    ]);
+    expect(j.met).toEqual([]);
+    expect(j.gaps[0]).toMatchObject({ kind: 'unmet' });
+    const sessions = judge([
+      v('u1', 'unmet', 1, { sessionId: ' ', agentId: null }),
+      v('m1', 'met', 2, { sessionId: '\u200B', agentId: null }),
+    ]);
+    expect(sessions.met).toEqual([]);
   });
 });
