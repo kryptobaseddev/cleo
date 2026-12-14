@@ -343,6 +343,18 @@ export function extractInlineFilters(options: FindTasksOptions): FindTasksOption
 }
 
 /**
+ * Normalise a query that is exactly one task id: "T123", "t123" or "123" become "T123".
+ *
+ * @param query - The raw search query.
+ * @returns The upper-case id, or undefined when the query is anything else.
+ * @task T14862
+ */
+export function bareTaskId(query: string | undefined): string | undefined {
+  const m = /^\s*T?(\d+)\s*$/i.exec(query ?? '');
+  return m ? 'T' + m[1] : undefined;
+}
+
+/**
  * Search tasks lexically, by explicit fuzzy matching, ID, exact title, or filters.
  * Returns minimal fields only (context-efficient).
  *
@@ -424,13 +436,27 @@ export async function findTasks(
   let searchType: FindTasksResult['searchType'];
   let queryStr: string;
 
-  if (options.id) {
-    // ID prefix search
+  // T14862: a query that IS a task id ("T123" or "123") resolves that task. Agents typed
+  // cleo find T852, got nothing, and fell back to listing 500 tasks. Only an EXACT id
+  // hit takes this path; any other query (including digits that match no task) is a
+  // normal text search, and --exact / --fuzzy / --field keep their text meaning.
+  const bareId =
+    !options.id && !options.exact && !options.fuzzy && !options.field
+      ? bareTaskId(options.query)
+      : undefined;
+  const bareIdHit = bareId !== undefined && allTasks.some((t) => t.id.toUpperCase() === bareId);
+
+  if (options.id || bareIdHit) {
+    // ID prefix search (--id), or the exact task a bare id names
     searchType = 'id';
-    queryStr = options.id;
-    const idQuery = options.id.toUpperCase();
+    queryStr = options.id ?? options.query ?? '';
+    const idQuery = (options.id ?? bareId ?? '').toUpperCase();
     results = allTasks
-      .filter((t) => t.id.toUpperCase().startsWith(idQuery) || t.id.toUpperCase().includes(idQuery))
+      .filter((t) =>
+        options.id
+          ? t.id.toUpperCase().startsWith(idQuery) || t.id.toUpperCase().includes(idQuery)
+          : t.id.toUpperCase() === idQuery,
+      )
       .map((t) => ({
         id: t.id,
         title: t.title,
