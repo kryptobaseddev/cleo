@@ -869,6 +869,9 @@ export async function endStaleSessions(
   if (!params.apply || stale.length === 0) return result;
 
   const { releaseSessionWorktreeLocks } = await import('../spawn/worktree-lock-holder.js');
+  // T14776 AC3: stale (lease-expired) sessions keep the locks of worktrees with unsaved work.
+  const { findUnsavedTaskWork } = await import('../worktree/unsaved-gate.js');
+  const keepUnsaved = (taskId: string) => findUnsavedTaskWork(projectRoot, taskId);
   const endedAt = new Date(now).toISOString();
   const writeSession = opts.writeSession ?? ((row: Session) => accessor.upsertSingleSession(row));
   result.ended = [];
@@ -885,7 +888,7 @@ export async function endStaleSessions(
     } catch {
       // Best-effort: resolution ignores bindings to non-active sessions anyway.
     }
-    result.locksReleased.push(...releaseSessionWorktreeLocks(projectRoot, s.id));
+    result.locksReleased.push(...releaseSessionWorktreeLocks(projectRoot, s.id, { keepUnsaved }));
   }
   const requestBackup =
     opts.requestBackup ?? (await import('./session-end-snapshot.js')).requestSessionEndSnapshot;

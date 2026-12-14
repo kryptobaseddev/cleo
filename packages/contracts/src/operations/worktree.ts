@@ -1065,7 +1065,11 @@ export type WorktreeLifecycleAction =
   | 'complete-conflict'
   | 'adopt'
   | 'lock-release'
-  | 'lock-reclaim';
+  | 'lock-reclaim'
+  /** T14776: `--abandon-local` let unclaim or complete leave unsaved work behind. */
+  | 'abandon-local'
+  /** T14776: a retired worker's lock was kept because its worktree holds unsaved work. */
+  | 'lock-kept-unsaved';
 
 /**
  * One append-only entry written to `.cleo/audit/worktree-lifecycle.jsonl` by

@@ -78,6 +78,12 @@ export const unclaimCommand = defineCommand({
       type: 'boolean',
       description: "Release another session's lease (audited)",
     },
+    'abandon-local': {
+      type: 'boolean',
+      description:
+        'Release even though the task worktree has unpushed commits or uncommitted tracked changes; needs --reason (audited, T14776)',
+    },
+    reason: { type: 'string', description: 'Why the unsaved local work may be left behind' },
   },
   async run({ args }) {
     await dispatchFromCli(
@@ -87,6 +93,8 @@ export const unclaimCommand = defineCommand({
       {
         taskId: args.taskId as string,
         ...(args['force-claim'] === true ? { forceClaim: true } : {}),
+        ...(args['abandon-local'] === true ? { abandonLocal: true } : {}),
+        ...(typeof args.reason === 'string' ? { reason: args.reason } : {}),
       },
       { command: 'unclaim', operation: 'tasks.unclaim' },
     );

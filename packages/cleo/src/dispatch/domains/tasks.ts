@@ -523,6 +523,9 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       cancelledChildWaiverReason: params.cancelledChildWaiverReason,
       // T11954 (DHQ-071) — depends-edge waiver for stale/over-specified deps
       waiveDependsReason: params.waiveDependsReason,
+      // T14776 — saved gate override
+      ...(params.abandonLocal === true ? { abandonLocal: true } : {}),
+      ...(params.abandonReason !== undefined ? { abandonReason: params.abandonReason } : {}),
       // T12503 — optimistic concurrency (--if-match)
       expectedUpdatedAt: params.expectedUpdatedAt,
       // T13637 — the PR `cleo done --pr` named
