@@ -2124,6 +2124,12 @@ jobs:
           path: ${{ runner.temp }}/shard-timings
       - name: Run unit tests (shard ${{ matrix.shard }}/${{ matrix.total }})
         shell: bash
+        # T14902: the step stops BEFORE the job does. A job killed by its 55-minute
+        # timeout lost its log (T14776 shard 6, T14864 shard 2: 55 min, no culprit); a
+        # step that times out leaves the job to upload its reports and finish. The
+        # wrapper's own hang watchdog (FLAKY_HANG_SILENCE_MS, 10 min of silence) fires
+        # long before this and names the test file; this is the backstop.
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && matrix.total <= 4 && 80 || 45 }}
         env:
           AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
           VITEST_SHARD_TIMINGS: ${{ runner.temp }}/shard-timings/shard-timings.json
@@ -2907,6 +2913,8 @@ jobs:
     name: ${{ github.event.pull_request.draft && 'CI (draft, lint only)' || 'CI' }}
     if: always()
     runs-on: ubuntu-latest
+    # T14902: every job is bounded; this one only reads the needs results.
+    timeout-minutes: 5
     needs:
       - changes
       - biome
