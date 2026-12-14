@@ -56,7 +56,7 @@ import {
 import { classifyTable, retiredSyncColumns } from '../table-classification.js';
 import { readSyncFlags, setSyncFlag, syncSetTables } from './flags.js';
 import { mergeGroupsOf } from './merge/rules.js';
-import { ensureSyncSchema, hasTable, healSyncSchema } from './schema.js';
+import { ensureSyncSchema, hasTable, healSyncSchema, streamStarted } from './schema.js';
 import { canonicalizeStoreTimestamps, timestampColumns } from './timestamps.js';
 import {
   atomicDdl,
@@ -705,7 +705,10 @@ export function installCaptureTriggers(db: DatabaseSync, scope: TableScope): Cap
     (have === undefined ? report.installed : report.replaced).push(t.name);
     return true;
   });
-  if (report.dropped.length + changes.length === 0) return report;
+  if (report.dropped.length + changes.length === 0) {
+    noteCoveredTables(db, scope);
+    return report;
+  }
   // Every capture trigger reads cleo_trigger_suspend (T13398): a store that
   // never ran the open pass's step 0 (a raw handle, or a global store from
   // before step 0 covered that scope) gets it before the triggers go in.
@@ -718,7 +721,63 @@ export function installCaptureTriggers(db: DatabaseSync, scope: TableScope): Cap
       db.exec(t.sql);
     }
   });
+  noteCoveredTables(db, scope);
   return report;
+}
+
+/** `_sync_meta` key prefix recording that a table has had capture triggers (T13810). */
+export const COVERED_KEY_PREFIX = 'covered:';
+
+/**
+ * Notice a sync-set table that has capture triggers for the first time on a
+ * store whose stream already started (T13810): a table that joins the journal
+ * in a later release (exempt then declared, or newly created). Rows written
+ * before its triggers existed were never captured, so no op or row meta
+ * covers them and a push could refuse or lose them. Such a table is marked
+ * `suspect:`; the repair diff then journals those rows as inserts.
+ *
+ * Each table is recorded once under `covered:<table>`. A store with no marker
+ * at all is seeded silently with the tables it has now: before this change
+ * there is no record of what was covered, and the repair diff is the remedy
+ * for anything older. Before the stream starts nothing is marked, because
+ * the genesis cut carries every row. Writes only `_sync_meta`, and only when
+ * a table is new.
+ *
+ * @param db - The store, capture triggers just installed.
+ * @param scope - Its scope.
+ * @returns The tables marked suspect.
+ */
+export function noteCoveredTables(db: DatabaseSync, scope: TableScope): string[] {
+  if (!hasTable(db, '_sync_meta')) return [];
+  const have = new Set(
+    (
+      db
+        .prepare("SELECT substr(key, ?) AS t FROM _sync_meta WHERE key LIKE 'covered:%'")
+        .all(COVERED_KEY_PREFIX.length + 1) as Array<{ t: string }>
+    ).map((r) => r.t),
+  );
+  const fresh = syncSetTables(scope).filter(
+    (t) => !have.has(t) && hasTable(db, t) && captureTableDef(db, scope, t) !== undefined,
+  );
+  if (fresh.length === 0) return [];
+  const started = have.size > 0 && streamStarted(db);
+  const stamp = new Date().toISOString();
+  const up = db.prepare(
+    'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+  );
+  const marked: string[] = [];
+  for (const t of fresh) {
+    up.run(`${COVERED_KEY_PREFIX}${t}`, stamp, stamp);
+    if (
+      started &&
+      db.prepare(`SELECT 1 FROM "${t.replaceAll('"', '""')}" LIMIT 1`).get() !== undefined
+    ) {
+      up.run(`suspect:${t}`, stamp, stamp);
+      marked.push(t);
+    }
+  }
+  return marked;
 }
 
 /** Drop every capture trigger. Returns their names. */
