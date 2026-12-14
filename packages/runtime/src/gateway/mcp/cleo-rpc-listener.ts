@@ -21,6 +21,10 @@
  *   5. acks the request ONLY after the reply was delivered. A failed reply
  *      leaves the request unacked, so the next poll retries it; the handler's
  *      idempotency cache returns the original result for a retried mutation.
+ *      A response over {@link CLEO_RPC_LISTENER_MAX_BODY_BYTES} is replaced by
+ *      a small `response-too-large` error, and a reply the transport refuses
+ *      for good (body validation) is logged `rpc.reply-dropped` and acked, so
+ *      one poison request never head-of-line blocks the inbox (T14886).
  *
  * Unauthenticated or unparseable mail (a response with no `rpc_id`) is acked
  * and dropped WITHOUT a reply: answering would reflect forged mail at whatever
@@ -41,7 +45,7 @@
  * @epic T11666
  */
 
-import type { CleoRpcHandler, CleoRpcResponse } from './cleo-rpc.js';
+import type { CleoRpcHandler, CleoRpcResponse, CleoRpcResponseTooLarge } from './cleo-rpc.js';
 import {
   CLEO_RPC_SESSION_BOUND_OPERATIONS,
   CLEO_RPC_VERSION,
@@ -67,7 +71,13 @@ export const CLEO_RPC_LISTENER_MAX_CONCURRENCY = 32;
 /** Default number of inbox rows read per poll. */
 export const CLEO_RPC_LISTENER_DEFAULT_BATCH = 20;
 
-/** Largest request body the listener will parse (bytes, UTF-8). */
+/**
+ * The relay body cap (bytes, UTF-8), in both directions: the largest request
+ * body the listener parses and the largest reply body it sends. Mirrors
+ * agentmbx's envelope `MAX_BODY` (256 KiB), which refuses a larger send with
+ * "body must be a string of at most 262144 bytes". A bigger reply is replaced
+ * by a {@link CleoRpcResponseTooLarge} (T14886).
+ */
 export const CLEO_RPC_LISTENER_MAX_BODY_BYTES = 256 * 1024;
 
 /** The mailbox Cleo Nexus sends from: `cleo-rpc@nexus-<org slug>` (lowercase). */
@@ -157,7 +167,8 @@ export interface CleoRpcListenerMailbox {
 export type CleoRpcMessageOutcome =
   | 'replied' // handled, replied, acked
   | 'dropped' // unauthenticated / unparseable: acked, no reply
-  | 'reply-failed' // handled, reply failed: left unacked for retry
+  | 'reply-failed' // handled, reply failed transiently: left unacked for retry
+  | 'reply-dropped' // handled, reply refused for good (non-retryable): acked, no reply
   | 'ack-failed' // replied (or dropped), ack failed: retried as ack-only
   | 'open-failed' // could not be opened: left unacked for retry
   | 'deferred' // key set temporarily unavailable: left unacked, no reply, backoff
@@ -185,6 +196,8 @@ export interface CleoRpcListenerLogRecord {
   backoffMs?: number;
   /** Error class and a short, single-line message (no stack, capped). */
   error?: string;
+  /** UTF-8 size of an oversized response that was replaced. */
+  responseBytes?: number;
 }
 
 /** Running totals. */
@@ -197,8 +210,12 @@ export interface CleoRpcListenerStats {
   replied: number;
   /** Unauthenticated / unparseable requests acked without a reply. */
   dropped: number;
-  /** Replies that failed (request left unacked). */
+  /** Replies that failed transiently (request left unacked). */
   replyFailures: number;
+  /** Replies refused for good (non-retryable): request acked without a reply. */
+  replyDropped: number;
+  /** Responses over the relay body cap, replaced by `response-too-large`. */
+  oversizedReplies: number;
   /** Acks that failed (retried ack-only). */
   ackFailures: number;
   /** Opens that failed. */
@@ -305,6 +322,52 @@ function replySubject(res: CleoRpcResponse): string {
 }
 
 /**
+ * The small error reply sent instead of a response over the relay body cap.
+ *
+ * @param res - The response that does not fit (must carry an `rpc_id`).
+ * @param bytes - Its UTF-8 size.
+ * @returns A `response-too-large` error naming the size, the cap and the fix.
+ */
+export function cleoRpcResponseTooLarge(
+  res: CleoRpcResponse & { rpc_id: string },
+  bytes: number,
+): CleoRpcResponseTooLarge {
+  const tool = 'tool' in res && typeof res.tool === 'string' ? res.tool : 'cleo-rpc';
+  return {
+    version: CLEO_RPC_VERSION,
+    status: 'error',
+    reason: 'response-too-large',
+    rpc_id: res.rpc_id,
+    tool,
+    response_bytes: bytes,
+    max_bytes: CLEO_RPC_LISTENER_MAX_BODY_BYTES,
+    message:
+      'the ' +
+      tool +
+      ' response is ' +
+      bytes +
+      ' bytes, over the ' +
+      CLEO_RPC_LISTENER_MAX_BODY_BYTES +
+      '-byte relay body cap, so it was not delivered; narrow the query (a smaller limit, ' +
+      'filters or a page) and call again. A mutation may have run: read its state before retrying.',
+  };
+}
+
+/**
+ * True when a reply failure is permanent: the transport refused the body
+ * itself (agentmbx "body must be a string of at most N bytes" / "body is over
+ * N KB"), so resending the same reply can never succeed. Anything else is
+ * treated as transient and retried on a later poll.
+ *
+ * @param err - What `mailbox.reply` threw.
+ * @returns Whether the reply should be dropped (and the request acked).
+ */
+export function isNonRetryableReplyError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  return /\bbody (?:must be a string of at most|is over|over) \d+/i.test(msg);
+}
+
+/**
  * Start the host listener loop.
  *
  * Delivery is AT-LEAST-ONCE (PR #3107 review N3). A request is acked only
@@ -392,6 +455,8 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
     replied: 0,
     dropped: 0,
     replyFailures: 0,
+    replyDropped: 0,
+    oversizedReplies: 0,
     ackFailures: 0,
     openFailures: 0,
     skipped: 0,
@@ -503,16 +568,50 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
       log({ level: 'warn', event: 'rpc.dropped', ...base, durationMs: now() - started });
       return 'dropped';
     }
+    let out: CleoRpcResponse = res;
+    let replyBody = JSON.stringify(res);
+    const bytes = Buffer.byteLength(replyBody, 'utf8');
+    if (bytes > CLEO_RPC_LISTENER_MAX_BODY_BYTES) {
+      // The relay refuses it for good; retrying would block the batch forever (T14886).
+      out = cleoRpcResponseTooLarge({ ...res, rpc_id: res.rpc_id }, bytes);
+      replyBody = JSON.stringify(out);
+      stats.oversizedReplies += 1;
+      log({ level: 'warn', event: 'rpc.reply-oversized', ...base, responseBytes: bytes });
+    }
     try {
       await mailbox.reply({
         to: row.from,
         inReplyTo: row.id,
         thread: opened.thread ?? null,
-        subject: replySubject(res),
-        body: JSON.stringify(res),
+        subject: replySubject(out),
+        body: replyBody,
         idempotencyKey: 'cleo-rpc-reply:' + row.id,
       });
     } catch (err) {
+      if (isNonRetryableReplyError(err)) {
+        // Resending cannot succeed: ack so the request never stalls the inbox.
+        stats.replyDropped += 1;
+        log({
+          level: 'error',
+          event: 'rpc.reply-dropped',
+          ...base,
+          error: describeListenerError(err),
+        });
+        try {
+          await mailbox.ack(row.id);
+        } catch (ackErr) {
+          ackPending.add(row.id);
+          stats.ackFailures += 1;
+          log({
+            level: 'warn',
+            event: 'rpc.ack-failed',
+            ...base,
+            error: describeListenerError(ackErr),
+          });
+          return 'ack-failed';
+        }
+        return 'reply-dropped';
+      }
       stats.replyFailures += 1;
       log({ level: 'warn', event: 'rpc.reply-failed', ...base, error: describeListenerError(err) });
       return 'reply-failed';
@@ -551,8 +650,9 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
         if (!row) continue;
         try {
           const outcome = await processOne(row);
-          if (outcome === 'replied' || outcome === 'dropped') progressed += 1;
-          else if (outcome === 'deferred') deferred += 1;
+          if (outcome === 'replied' || outcome === 'dropped' || outcome === 'reply-dropped') {
+            progressed += 1;
+          } else if (outcome === 'deferred') deferred += 1;
         } finally {
           inFlight.delete(row.id);
         }
