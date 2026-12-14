@@ -30,7 +30,7 @@ import {
   formatUnsavedHuman,
   lookupPrsWithGh,
   scanUnsaved,
-  type UnsavedReport,
+  sweepUnsavedProjects,
   UnsavedScanError,
   writeUnsavedSnapshot,
 } from '@cleocode/core/audit/unsaved';
@@ -200,20 +200,22 @@ const unsavedCommand = defineCommand({
     } else {
       roots.push(args['repo-root'] ?? getProjectRoot(resolveOrCwd()) ?? resolveOrCwd());
     }
-    let reports: UnsavedReport[];
-    try {
-      reports = roots.map((root) => {
-        if (args.fetch) fetchRemote(root);
-        return scanUnsaved(root, { prs: lookupPrsWithGh(root) });
-      });
-    } catch (err) {
-      // A sweep that could not look must never read as "nothing unsaved" (T14777).
-      if (err instanceof UnsavedScanError) {
-        process.exitCode = 2;
-        cliError(err.message, 2, { name: err.code, fix: err.fix }, { operation: 'audit.unsaved' });
-        return;
-      }
-      throw err;
+    // One failing project must not drop the others (--all-projects, T14777 review nit):
+    // its error is collected and reported beside the reports that succeeded.
+    const { reports, errors } = sweepUnsavedProjects(roots, (root) => {
+      if (args.fetch) fetchRemote(root);
+      return scanUnsaved(root, { prs: lookupPrsWithGh(root) });
+    });
+    // A sweep that could not look must never read as "nothing unsaved" (T14777).
+    if (errors.length > 0 && reports.length === 0) {
+      process.exitCode = 2;
+      cliError(
+        errors[0]?.message ?? 'unsaved sweep failed',
+        2,
+        { name: 'E_UNSAVED_SCAN_FAILED', fix: errors[0]?.fix },
+        { operation: 'audit.unsaved' },
+      );
+      return;
     }
     const total = reports.reduce((n, r) => n + r.rows.length, 0);
     if (args.json) {
@@ -221,13 +223,17 @@ const unsavedCommand = defineCommand({
         args.out ?? join(resolveStoreCleoDir(roots[0] ?? resolveOrCwd()), 'audit', 'unsaved.json');
       writeUnsavedSnapshot(out, reports);
     }
-    if (total > 0) process.exitCode = 1;
+    if (errors.length > 0) process.exitCode = 2;
+    else if (total > 0) process.exitCode = 1;
     cliOutput(
-      { total, reports },
+      { total, reports, ...(errors.length > 0 ? { errors } : {}) },
       {
         command: 'audit-unsaved',
         operation: 'audit.unsaved',
-        message: formatUnsavedHuman(reports).join('\n'),
+        message: [
+          ...formatUnsavedHuman(reports),
+          ...errors.map((e) => 'error (' + e.repo + '): ' + e.message + ' Fix: ' + e.fix),
+        ].join('\n'),
       },
     );
   },
