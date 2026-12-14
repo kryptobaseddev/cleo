@@ -15,6 +15,7 @@
 import { existsSync } from 'node:fs';
 import type {
   Session,
+  SessionCountFilter,
   SessionEndStaleResult,
   SessionGcParams,
   SessionGcResult,
@@ -25,11 +26,12 @@ import type {
 import type { GlobalInstructionRefreshReport } from '@cleocode/contracts/caamp-markers';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { SESSION_JOURNAL_SCHEMA_VERSION } from '@cleocode/contracts/session-journal.js';
+import type { LAFSPage } from '@cleocode/lafs';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult, exodusRefusalToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
-import { paginate } from '../pagination.js';
+import { createPage } from '../pagination.js';
 import { type ContextInjectionData, injectContext } from '../sessions/context-inject.js';
 import {
   readFocusState,
@@ -252,19 +254,19 @@ export async function sessionList(
 > {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const sessions = await accessor.loadSessions();
-    let result = sessions;
-
-    if (params?.status) {
-      result = result.filter((s: Session) => s.status === params.status);
-    } else if (params?.active === true) {
-      result = result.filter((s: Session) => s.status === 'active');
-    } else if (params?.active === false) {
-      result = result.filter((s: Session) => s.status !== 'active');
-    }
-
-    const total = sessions.length;
-    const filtered = result.length;
+    // T14860: the filter, the counts, the ordering and the page all run in SQL.
+    // Loading every row (debrief and handoff JSON included) and slicing after
+    // exhausted the heap on a 3 GB store, the same failure T14853 fixed for add.
+    const rowFilter: SessionCountFilter = params?.status
+      ? { status: params.status as Session['status'] }
+      : params?.active === true
+        ? { status: 'active' }
+        : params?.active === false
+          ? { excludeStatus: 'active' }
+          : {};
+    const total = await accessor.countSessions();
+    const filtered =
+      Object.keys(rowFilter).length === 0 ? total : await accessor.countSessions(rowFilter);
     // T12308: `--limit 0` means EVERY match on `list` and `find` (the CLI
     // output contract, fixed for tasks in gh#1302). This guard read `0` as
     // falsy and silently substituted the 10-row default, so the one documented
@@ -279,18 +281,23 @@ export async function sessionList(
           ? requested
           : SESSION_LIST_DEFAULT_LIMIT;
     const offset = typeof params?.offset === 'number' && params.offset > 0 ? params.offset : 0;
-    const pageResult = paginate(result, limit, offset);
-    const truncated = filtered !== pageResult.items.length || offset > 0;
+    const pageSessions =
+      filtered === 0
+        ? []
+        : await accessor.loadSessions({ ...rowFilter, newestStarted: { limit, offset } });
+    const page: LAFSPage =
+      filtered === 0 ? { mode: 'none' } : createPage({ total: filtered, limit, offset });
+    const truncated = filtered !== pageSessions.length || offset > 0;
 
     return {
       success: true,
       data: {
-        sessions: pageResult.items,
+        sessions: pageSessions,
         total,
         filtered,
         _meta: { truncated, total: filtered },
       },
-      page: pageResult.page,
+      page,
     };
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)

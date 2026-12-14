@@ -137,6 +137,7 @@ export const addCommand = defineCommand({
       type: 'string',
       description:
         'Pipe-separated acceptance criteria (e.g. "AC1|AC2|AC3")' +
+        ' A criterion may contain a pipe: escape it as \\| ("a\\|b"), quote the span around the pipe, give the list as a JSON array, or repeat --acceptance once per criterion.' +
         ' A value that starts with -- is a criterion unless it is a bare flag name (--files, --files=x); --my_flag and "--files only" are criteria, and a bare -- ends the flags.',
     },
     depends: {

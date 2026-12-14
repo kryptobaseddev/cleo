@@ -381,6 +381,7 @@ export type {
   DataAccessor,
   DataAccessorAgentInstance,
   QueryTasksResult,
+  SessionCountFilter,
   SessionLoadFilter,
   TaskAuditLogQuery,
   TaskAuditLogRow,
