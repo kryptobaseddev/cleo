@@ -30,7 +30,13 @@ describe('resolveHeapCapMb (T14856)', () => {
     [4, 3, 1536],
     [2, 1.5, 1024],
   ])('total %d GiB, free %d GiB -> %d MB', (total, free, expected) => {
-    const cap = resolveHeapCapMb({ totalBytes: total * GIB, freeBytes: free * GIB, env: {} });
+    const cap = resolveHeapCapMb({
+      limitBytes: 0,
+      limitUsedBytes: -1,
+      totalBytes: total * GIB,
+      freeBytes: free * GIB,
+      env: {},
+    });
     expect(cap).toMatchObject({ mb: expected, source: 'adaptive' });
   });
 
@@ -38,6 +44,8 @@ describe('resolveHeapCapMb (T14856)', () => {
     for (const total of [4, 6, 8, 12, 16, 24, 32, 64, 128, 512]) {
       for (const free of [0.1, 0.5, 1, 2, 4, 8, total]) {
         const { mb } = resolveHeapCapMb({
+          limitBytes: 0,
+          limitUsedBytes: -1,
           totalBytes: total * GIB,
           freeBytes: free * GIB,
           env: {},
@@ -49,21 +57,45 @@ describe('resolveHeapCapMb (T14856)', () => {
   });
 
   it('shrinks toward free RAM under pressure, but not below the floor', () => {
-    expect(resolveHeapCapMb({ totalBytes: 64 * GIB, freeBytes: 2 * GIB, env: {} }).mb).toBe(2048);
-    expect(resolveHeapCapMb({ totalBytes: 64 * GIB, freeBytes: 0.25 * GIB, env: {} }).mb).toBe(
-      1536,
-    );
+    expect(
+      resolveHeapCapMb({
+        limitBytes: 0,
+        limitUsedBytes: -1,
+        totalBytes: 64 * GIB,
+        freeBytes: 2 * GIB,
+        env: {},
+      }).mb,
+    ).toBe(2048);
+    expect(
+      resolveHeapCapMb({
+        limitBytes: 0,
+        limitUsedBytes: -1,
+        totalBytes: 64 * GIB,
+        freeBytes: 0.25 * GIB,
+        env: {},
+      }).mb,
+    ).toBe(1536);
   });
 
   it('honours CLEO_MAX_OLD_SPACE_MB as an optional override only', () => {
     const env = { CLEO_MAX_OLD_SPACE_MB: '6000' };
-    expect(resolveHeapCapMb({ totalBytes: 8 * GIB, freeBytes: 4 * GIB, env })).toMatchObject({
+    expect(
+      resolveHeapCapMb({
+        limitBytes: 0,
+        limitUsedBytes: -1,
+        totalBytes: 8 * GIB,
+        freeBytes: 4 * GIB,
+        env,
+      }),
+    ).toMatchObject({
       mb: 6000,
       source: 'env',
     });
     for (const bad of ['', 'abc', '0', '-5']) {
       expect(
         resolveHeapCapMb({
+          limitBytes: 0,
+          limitUsedBytes: -1,
           totalBytes: 8 * GIB,
           freeBytes: 4 * GIB,
           env: { CLEO_MAX_OLD_SPACE_MB: bad },
@@ -85,8 +117,13 @@ describe('resolveHeapCapMb (T14856)', () => {
     expect(cap.mb).toBe(1024);
     // A limit at or above host RAM changes nothing.
     expect(
-      resolveHeapCapMb({ totalBytes: 8 * GIB, freeBytes: 6 * GIB, limitBytes: 16 * GIB, env: {} })
-        .mb,
+      resolveHeapCapMb({
+        totalBytes: 8 * GIB,
+        freeBytes: 6 * GIB,
+        limitBytes: 16 * GIB,
+        limitUsedBytes: -1,
+        env: {},
+      }).mb,
     ).toBe(2048);
   });
 
@@ -98,8 +135,24 @@ describe('resolveHeapCapMb (T14856)', () => {
     }
   });
 
+  it('uses the container limit when the host RAM cannot be read, and the default only with no limit either (T14856)', () => {
+    // No host reading but a 4 GiB cgroup limit: the limit sizes the cap.
+    expect(
+      resolveHeapCapMb({
+        totalBytes: 0,
+        freeBytes: 0,
+        limitBytes: 4 * GIB,
+        limitUsedBytes: 1 * GIB,
+        env: {},
+      }),
+    ).toMatchObject({ source: 'adaptive', totalMb: 4096 });
+  });
+
   it('falls back to the old default when RAM cannot be read', () => {
-    expect(resolveHeapCapMb({ totalBytes: 0, freeBytes: 0, env: {} })).toMatchObject({
+    // The cgroup reading is injected as "no limit": a CI container's real limit must not leak in.
+    expect(
+      resolveHeapCapMb({ limitBytes: 0, limitUsedBytes: -1, totalBytes: 0, freeBytes: 0, env: {} }),
+    ).toMatchObject({
       mb: 1536,
       source: 'default',
     });

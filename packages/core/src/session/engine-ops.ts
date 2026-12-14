@@ -118,6 +118,7 @@ function typedSessionError<T>(
   const refusal = exodusRefusalToEngineResult<T>(err);
   if (refusal !== null) return refusal;
   if (fallbackCode === 'E_NOT_INITIALIZED' && fallbackMessage === 'Task database not initialized') {
+    // @sync-invariant none:local-only reports a failed session read as not-initialized; no session is written
     return engineError<T>(fallbackCode, fallbackMessage);
   }
   return toEngineError<T>(err, fallbackCode, fallbackMessage);
