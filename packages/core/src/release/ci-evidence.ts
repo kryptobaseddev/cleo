@@ -3933,6 +3933,9 @@ export async function resolveCiEvidenceAtom(
       pr.headRefOid,
       roots.storeRoot,
       context.task.id,
+      undefined,
+      // T14908: a read-only resolution writes no carry audit row.
+      { record: !readOnly },
     ));
   const unlinked = checkPrTaskLinkage(linked.prNumber, linked.pr, context, pr.mergedAt, reviewed);
   if (unlinked) {

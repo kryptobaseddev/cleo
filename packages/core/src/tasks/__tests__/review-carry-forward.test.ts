@@ -403,6 +403,22 @@ describe('verdict carry-forward (T14908)', () => {
     expect(await carryRows()).toHaveLength(0);
   });
 
+  it('the merge-sweep linkage check writes no carry row when read-only, and one when not', async () => {
+    const headB = mergeMainIn();
+    const { reviewedDirectiveLinkage } = await import('../evidence.js');
+    const body = 'Closes: T001 AC1';
+    expect(
+      await reviewedDirectiveLinkage(7, body, headB, env.tempDir, 'T001', depsAt(headB), {
+        record: false,
+      }),
+    ).toBe(true);
+    expect(await carryRows()).toHaveLength(0);
+    expect(await reviewedDirectiveLinkage(7, body, headB, env.tempDir, 'T001', depsAt(headB))).toBe(
+      true,
+    );
+    expect(await carryRows()).toHaveLength(1);
+  });
+
   it('a verdict behind more than a page of newer verdicts on other PRs still counts', async () => {
     const headB = mergeMainIn();
     const [stored] = await reviewVerdictsFor(env.tempDir, 'T001', 7);
