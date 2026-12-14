@@ -197,8 +197,9 @@ export interface CommandManifestEntry {
       `    exportName: '${e.exportName}',`,
       `    name: '${e.name}',`,
       `    description: '${desc}',`,
-      `    dispatches: ${JSON.stringify(e.dispatches).replace(/"/g, "'")},`,
       `    load: async () => (await import('${e.importPath}')).${e.exportName} as CommandDef,`,
+      // Last on purpose: lint scripts regex-scan name..import( within a short window.
+      `    dispatches: ${JSON.stringify(e.dispatches).replace(/"/g, "'")},`,
       `  },`,
     );
   }
