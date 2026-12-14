@@ -600,6 +600,29 @@ describe('cleo cloud rotate (T14873)', () => {
     expect(r.out + r.err).not.toMatch(/cnx_d1_[A-Za-z0-9_-]{5,}/);
   });
 
+  it('409 rotation-conflict: E_NEXUS_CREDENTIAL_COMPROMISED, exit 1 (T14881)', async () => {
+    await signIn();
+    mockFetch.mockImplementationOnce(
+      async () =>
+        new Response(
+          JSON.stringify({
+            success: false,
+            error: {
+              code: 'E_CONFLICT',
+              message: 'no',
+              requestId: 'r',
+              details: { reason: 'rotation-conflict' },
+            },
+          }),
+          { status: 409, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+    const r = await run('rotate', {});
+    expect(r.exit).toBe('__EXIT_1__');
+    expect(r.envelope.error.codeName).toBe('E_NEXUS_CREDENTIAL_COMPROMISED');
+    expect(r.out + r.err).not.toMatch(/cnx_d1_[A-Za-z0-9_-]{5,}/);
+  });
+
   it('offline: E_NEXUS_UNREACHABLE, exit 1, no token printed', async () => {
     await signIn();
     const r = await run('rotate', {});

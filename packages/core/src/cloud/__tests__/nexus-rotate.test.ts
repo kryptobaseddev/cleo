@@ -9,6 +9,7 @@
  * use ends it.
  *
  * @task T14873
+ * @task T14881
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -26,6 +27,7 @@ import {
   NexusDeviceEnrolment,
   type NexusDeviceEntry,
   NexusDeviceStore,
+  type NexusDeviceTransaction,
 } from '../nexus-device.js';
 import {
   hashNexusDeviceCredential,
@@ -94,7 +96,9 @@ function mockServer(initial: string) {
   const live = new Set([initial]);
   let rotatedTo: { hash: string; id: string; from: string } | null = null;
   let mode: 'ok' | 'network' | 'network-after-commit' | 'conflict' = 'ok';
+  let whoamiMode: 'ok' | 'network' = 'ok';
   const byHash = new Map<string, string>();
+  const initialId = uuidv7();
   const fetch: FetchLike = async (input, init) => {
     const url = new URL(input);
     const token = (new Headers(init?.headers).get('authorization') ?? '').replace(/^Bearer /, '');
@@ -138,6 +142,9 @@ function mockServer(initial: string) {
         },
       });
     }
+    if (url.pathname === '/v1/whoami' && whoamiMode === 'network') {
+      throw new TypeError('fetch failed');
+    }
     // Any other route: authenticate the bearer, ending the grace on the new token's first use.
     const hash = createHash('sha256').update(token).digest('hex');
     if (byHash.has(hash) && rotatedTo !== null) {
@@ -147,7 +154,12 @@ function mockServer(initial: string) {
     if (!live.has(token)) return fail(401, 'E_UNAUTHENTICATED', { reason: 'invalid' });
     return json(200, {
       success: true,
-      data: { user: { id: USER, email: 'a@example.test' }, organizations: [] },
+      data: {
+        user: { id: USER, email: 'a@example.test' },
+        organizations: [],
+        credential: { kind: 'device', credentialId: byHash.get(hash) ?? initialId },
+        device: null,
+      },
     });
   };
   return {
@@ -157,16 +169,33 @@ function mockServer(initial: string) {
     setMode: (m: typeof mode) => {
       mode = m;
     },
+    setWhoamiMode: (m: typeof whoamiMode) => {
+      whoamiMode = m;
+    },
+    /** The old credential's grace window ends without the new one being used. */
+    endGrace: () => {
+      if (rotatedTo !== null) live.delete(rotatedTo.from);
+    },
   };
 }
 
+/** A device store whose writes fail while `failWrites` is set (disk full, EIO). */
+class FlakyDeviceStore extends NexusDeviceStore {
+  failWrites = false;
+
+  override async update<R>(fn: (tx: NexusDeviceTransaction) => R | Promise<R>): Promise<R> {
+    if (this.failWrites) throw new Error('EIO: write failed');
+    return super.update(fn);
+  }
+}
+
 let dir: string;
-let store: NexusDeviceStore;
+let store: FlakyDeviceStore;
 let sessions: FileNexusTokenStore;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'nexus-rotate-'));
-  store = new NexusDeviceStore(join(dir, 'home', 'nexus-device.json'));
+  store = new FlakyDeviceStore(join(dir, 'home', 'nexus-device.json'));
   sessions = new FileNexusTokenStore(join(dir, 'home', 'nexus-credentials.json'));
 });
 
@@ -251,7 +280,9 @@ describe('cleo cloud rotate (E8)', () => {
     const api = mockServer(c0);
     api.setMode('conflict');
 
-    await expect(run(api.fetch)).rejects.toMatchObject({ code: 'E_NEXUS_ROTATION_CONFLICT' });
+    await expect(run(api.fetch)).rejects.toMatchObject({
+      code: 'E_NEXUS_CREDENTIAL_COMPROMISED',
+    });
 
     const after = await read();
     expect(after?.pending).toBeNull();
@@ -280,26 +311,108 @@ describe('cleo cloud rotate (E8)', () => {
     expect((await read())?.current?.token).toBe(pending);
   });
 
-  it('a lost 200 (server committed, answer lost) is answered as a replay on the next run', async () => {
+  it('E8 is sent once (maxAttempts 1); a lost 200 is settled by trying pending first', async () => {
     const c0 = mintToken();
     await seed(enrolled(c0));
     const api = mockServer(c0);
     api.setMode('network-after-commit');
 
-    // The Http retry replays inside the same run.
+    await expect(run(api.fetch)).rejects.toMatchObject({ code: 'E_NEXUS_UNREACHABLE' });
+    expect(rotateCalls(api.calls)).toHaveLength(1);
+    const pending = (await read())?.pending?.token ?? '';
+    expect(pending).toMatch(NEXUS_DEVICE_CREDENTIAL_PATTERN);
+
     const r = await run(api.fetch);
-    expect(r.replayed).toBe(true);
-    expect((await read())?.pending).toBeNull();
+    // The pending credential was tried first and worked: no second E8.
+    expect(rotateCalls(api.calls)).toHaveLength(1);
+    expect(api.calls.at(-1)).toMatchObject({ path: '/v1/whoami', token: pending });
+    const after = await read();
+    expect(after?.pending).toBeNull();
+    expect(after?.current?.token).toBe(pending);
+    expect(after?.current?.credentialId).toBe(r.credentialId);
+    expect(r).toMatchObject({ resumed: true, replayed: false, previousEnded: true });
+    expect(api.live.has(c0)).toBe(false);
   });
 
-  it('a 401 on a replay keeps the pending credential (it may be the only live one)', async () => {
+  it('a rerun after the grace window promotes pending instead of failing', async () => {
+    const c0 = mintToken();
+    await seed(enrolled(c0));
+    const api = mockServer(c0);
+    api.setMode('network-after-commit');
+    await expect(run(api.fetch)).rejects.toMatchObject({ code: 'E_NEXUS_UNREACHABLE' });
+    const pending = (await read())?.pending?.token ?? '';
+    // Ten minutes pass: the server stops accepting c0 although c1 was never used.
+    api.endGrace();
+
+    const r = await run(api.fetch);
+    expect(r.resumed).toBe(true);
+    expect((await read())?.current?.token).toBe(pending);
+    expect(rotateCalls(api.calls)).toHaveLength(1);
+  });
+
+  it('a 401 on a replay keeps pending when pending could not be checked', async () => {
+    const c0 = mintToken();
+    const c1 = mintToken();
+    await seed(applyPendingRotation(enrolled(c0), c1));
+    const api = mockServer(mintToken());
+    api.setWhoamiMode('network');
+
+    await expect(run(api.fetch)).rejects.toMatchObject({ code: 'E_NEXUS_ROTATION_UNCONFIRMED' });
+    expect((await read())?.pending?.token).toBe(c1);
+  });
+
+  it('drops pending when the server refuses both pending and current', async () => {
     const c0 = mintToken();
     const c1 = mintToken();
     await seed(applyPendingRotation(enrolled(c0), c1));
     const api = mockServer(mintToken());
 
-    await expect(run(api.fetch)).rejects.toMatchObject({ code: 'E_NEXUS_ROTATION_UNCONFIRMED' });
-    expect((await read())?.pending?.token).toBe(c1);
+    await expect(run(api.fetch)).rejects.toMatchObject({ code: 'E_NEXUS_NOT_SIGNED_IN' });
+    expect((await read())?.pending).toBeNull();
+    expect(api.calls.map((c) => [c.path, c.token === c1])).toEqual([
+      ['/v1/whoami', true],
+      [ROTATE, false],
+    ]);
+  });
+
+  it('a store write that fails before E8 sends nothing and changes nothing', async () => {
+    const c0 = mintToken();
+    await seed(enrolled(c0));
+    const api = mockServer(c0);
+    store.failWrites = true;
+
+    const err = await run(api.fetch).catch((e: unknown) => e);
+    expect(String((err as Error).message)).toMatch(/EIO/);
+    expect(rotateCalls(api.calls)).toHaveLength(0);
+    store.failWrites = false;
+    const after = await read();
+    expect(after?.pending).toBeNull();
+    expect(after?.current?.token).toBe(c0);
+  });
+
+  it('a store write that fails after E8 succeeded keeps pending, and the rerun promotes it', async () => {
+    const c0 = mintToken();
+    await seed(enrolled(c0));
+    const api = mockServer(c0);
+    const failAfterE8: FetchLike = async (input, init) => {
+      const res = await api.fetch(input, init);
+      if (new URL(input).pathname === ROTATE && res.ok) store.failWrites = true;
+      return res;
+    };
+
+    const err = await run(failAfterE8).catch((e: unknown) => e);
+    expect(String((err as Error).message)).toMatch(/EIO/);
+    expect(String((err as Error).message)).not.toMatch(/cnx_d1_[A-Za-z0-9_-]{5,}/);
+    store.failWrites = false;
+    const mid = await read();
+    const pending = mid?.pending?.token ?? '';
+    expect(pending).toMatch(NEXUS_DEVICE_CREDENTIAL_PATTERN);
+    expect(mid?.current?.token).toBe(c0);
+
+    const r = await run(api.fetch);
+    expect(r.resumed).toBe(true);
+    expect((await read())?.current?.token).toBe(pending);
+    expect(rotateCalls(api.calls)).toHaveLength(1);
   });
 
   it('a 401 on a fresh rotation drops the never-sent pending credential', async () => {
