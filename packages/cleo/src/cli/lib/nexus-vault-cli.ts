@@ -27,6 +27,7 @@ import type {
   CloudVerifyResult,
   NexusAccountErrorCode,
 } from '@cleocode/contracts';
+import type { SyncDisableResult } from '@cleocode/core/cloud/nexus-sync-switch.js';
 import { failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
 import { runCloudRead, stringArg } from './nexus-cloud-cli.js';
 import { terminalSafe } from './terminal-safe.js';
@@ -111,6 +112,35 @@ export async function runSyncEnablePush(args: Args): Promise<void> {
       r.status === 'already'
         ? `Push is already on for ${r.streamId} (genesis cut at capture ${r.cut}).`
         : `Push is on for ${r.streamId}: genesis cut at capture ${r.cut}, checkpoint ${r.snapshot?.checkpointId}${r.status === 'resumed' ? ' (resumed)' : ''}.`,
+  );
+}
+
+/**
+ * `cleo sync disable [<flag>] [--scope]`: turn the saved sync flags off, persistently (T14905).
+ * Local only: no sign-in and no network.
+ *
+ * @param args - Parsed args.
+ */
+export async function runSyncDisable(args: Args): Promise<void> {
+  await runCloudRead<SyncDisableResult>(
+    'sync.disable',
+    async () => {
+      const { disableSyncStore, parseDisableFlags } = await import(
+        /* webpackIgnore: true */ '@cleocode/core/cloud/nexus-sync-switch.js'
+      );
+      return disableSyncStore({
+        scope: scopeArg(args, 'sync.disable'),
+        flags: parseDisableFlags(stringArg(args, 'flag')),
+      });
+    },
+    (r) => {
+      const left = (['push', 'pull', 'seal', 'strict'] as const).filter(
+        (f) => r.flags[`sync.${f}`],
+      );
+      return r.changed.length === 0
+        ? `Sync was already off for the ${r.scope} store${left.length > 0 ? `; still on: ${left.join(', ')}` : ''}.`
+        : `Sync is off for the ${r.scope} store: turned off ${r.changed.map((f) => f.slice('sync.'.length)).join(', ')}${left.length > 0 ? `; still on: ${left.join(', ')}` : ''}. Capture keeps recording local changes; \`cleo sync enable push\` turns it back on.`;
+    },
   );
 }
 

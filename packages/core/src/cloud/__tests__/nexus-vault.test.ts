@@ -5817,6 +5817,31 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
   });
 
+  it('T14905: after cleo sync disable, enable push on the cut store turns seal, push and pull back on and says so', async () => {
+    const { m, dbPath } = await journalMachine('a', { bare: true });
+    const first = await on(m, () => enableSyncPush(vopts(m)));
+    expect(first.status).toBe('enabled');
+    await on(m, async () => {
+      const { disableSyncFlags } = await import('../../store/sync/disable.js');
+      const db = await storeOf(dbPath);
+      disableSyncFlags(db);
+      for (const flag of ['sync.seal', 'sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(false);
+      }
+      expect(isSyncFlagOn(db, 'sync.capture', {})).toBe(true);
+    });
+    const again = await on(m, () => enableSyncPush(vopts(m)));
+    expect(again.status).toBe('already');
+    expect(again.warnings.map((w) => w.code)).toContain('W_SYNC_REENABLED');
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      for (const flag of ['sync.capture', 'sync.seal', 'sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(true);
+      }
+    });
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+  });
+
   it('cuts the store and pushes a checkpoint/v3 genesis the server accepts; push turns on and the vault steps aside', async () => {
     const { m, dbPath } = await journalMachine();
     const r = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
