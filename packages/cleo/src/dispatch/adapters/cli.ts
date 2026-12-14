@@ -32,7 +32,7 @@ import { Dispatcher } from '../dispatcher.js';
 import { createLazyDomainHandlers } from '../domains/lazy.js';
 import { createAudit } from '../middleware/audit.js';
 import { createBudgetEnforcement } from '../middleware/budget-enforcement.js';
-import { createClaimHeartbeat } from '../middleware/claim-heartbeat.js';
+import { createClaimHeartbeat, isPureReadClaimOp } from '../middleware/claim-heartbeat.js';
 import { createFieldFilter } from '../middleware/field-filter.js';
 import { createIdempotency } from '../middleware/idempotency.js';
 import { createMutateMinimalEnvelope } from '../middleware/mutate-minimal-envelope.js';
@@ -297,10 +297,14 @@ export function createCliGatewayHandler(): GatewayHandler {
  * @task T12499
  * @task T12500
  */
-export async function lookupCliSession(): Promise<string | null> {
+export async function lookupCliSession(
+  req?: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation'>,
+): Promise<string | null> {
   try {
     const { resolveBoundSessionId } = await import('@cleocode/core/store/session-store');
-    return await resolveBoundSessionId();
+    // T14863: a pure-read claim op resolves its caller without writing a binding row.
+    const readOnly = req !== undefined && isPureReadClaimOp(req);
+    return await resolveBoundSessionId(undefined, undefined, readOnly ? { readOnly } : undefined);
   } catch {
     return null;
   }

@@ -898,7 +898,9 @@ export interface TerminalBinding {
 export async function resolveTerminalBinding(
   cwd?: string,
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
+  options: SessionResolveOptions = {},
 ): Promise<TerminalBinding | null> {
+  const readOnly = options.readOnly === true;
   const { agent, provider, pane, tab, harnessProcess } = splitTerminalKeys(keys);
   if (!agent && !provider && !pane && !tab) return null;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
@@ -931,7 +933,7 @@ export async function resolveTerminalBinding(
        * session stays judged live. Only on an owned binding, never an adopted one.
        */
       const recordHarness = async (sessionId: string): Promise<void> => {
-        if (!harnessProcess) return;
+        if (!harnessProcess || readOnly) return;
         try {
           if ((await readBinding(db, harnessProcess))?.sessionId !== sessionId) {
             upsertBinding(db, harnessProcess, sessionId, true);
@@ -967,7 +969,7 @@ export async function resolveTerminalBinding(
       }
       const session = await activeSession(row.sessionId);
       if (!session) return null;
-      if (provider) {
+      if (provider && !readOnly) {
         try {
           upsertBinding(db, provider, session.id, false);
         } catch {
@@ -1507,6 +1509,7 @@ export interface BoundSessionResolution {
 export async function resolveBoundSession(
   cwd?: string,
   env?: Readonly<Record<string, string | undefined>>,
+  options: SessionResolveOptions = {},
 ): Promise<BoundSessionResolution | null> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
@@ -1534,6 +1537,7 @@ export async function resolveBoundSession(
     const byTerminal = await resolveTerminalBinding(
       scope.worktreeRoot,
       env === undefined ? undefined : resolveTerminalKeys({ env }),
+      options,
     );
     if (byTerminal) {
       return {
@@ -1560,8 +1564,18 @@ export async function resolveBoundSession(
 export async function resolveBoundSessionId(
   cwd?: string,
   env?: Readonly<Record<string, string | undefined>>,
+  options: SessionResolveOptions = {},
 ): Promise<string | null> {
-  return (await resolveBoundSession(cwd, env))?.session.id ?? null;
+  return (await resolveBoundSession(cwd, env, options))?.session.id ?? null;
+}
+
+/** Options for session resolution (T14863). */
+export interface SessionResolveOptions {
+  /**
+   * Resolve without writing: skip the harness-process record (T14741) and the
+   * provider adoption row. For pure reads such as tasks.claim.show.
+   */
+  readonly readOnly?: boolean;
 }
 
 /** Result of a read-only session resolution (T12500). */

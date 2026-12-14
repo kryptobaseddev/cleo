@@ -520,7 +520,7 @@ export async function taskClaim(
  *
  * Agents had no read-only way to ask who holds a task or when the lease lapses;
  * cleo claim status T parsed "status" as a task id. Never writes, never needs a
- * bound session (heldByCaller is null without one).
+ * bound session (heldByCaller is null without one, or on an unclaimed task).
  *
  * @param projectRoot - Project root.
  * @param params - The task whose lease to read.
@@ -547,7 +547,10 @@ export async function taskClaimShow(
     const now = claimClockNow();
     const live = claim !== undefined && isLiveClaim(claim, now);
     // Read-only: resolveClaimant would ensure (create) an agent session.
-    const bound = await resolveBoundSession(projectRoot).catch(() => null);
+    // T14863: readOnly, so resolution writes no harness or adoption binding row.
+    const bound = await resolveBoundSession(projectRoot, undefined, { readOnly: true }).catch(
+      () => null,
+    );
     const caller = bound?.session.id ?? null;
     return engineSuccess({
       taskId,
@@ -558,7 +561,8 @@ export async function taskClaimShow(
         claim && live
           ? Math.max(0, Math.round((Date.parse(claim.leaseExpiresAt) - Date.parse(now)) / 1000))
           : 0,
-      heldByCaller: caller === null ? null : claim?.sessionId === caller,
+      // null when unbound or unclaimed: there is no holder to compare against.
+      heldByCaller: caller === null || claim === undefined ? null : claim.sessionId === caller,
       ...(claim ? { claim } : {}),
     });
   } catch (err: unknown) {

@@ -84,6 +84,11 @@ describe('tasks.claim.show (T14863)', () => {
     expect(r.data?.claim).toBeUndefined();
   });
 
+  it('heldByCaller is null on an unclaimed task, even for a bound caller (T14863 review)', async () => {
+    const r = await as(SES_A, () => taskClaimShow(env.tempDir, { taskId: 'T001' }));
+    expect(r.data).toMatchObject({ claimed: false, heldByCaller: null });
+  });
+
   it('shows the holder, expiry and heldByCaller for a live lease (AC1)', async () => {
     const claimed = await as(SES_A, () => taskClaim(env.tempDir, { taskId: 'T001' }));
     expect(claimed.success).toBe(true);

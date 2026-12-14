@@ -1950,7 +1950,7 @@ export interface TasksClaimShowResult {
   expired: boolean;
   /** Whole seconds until the lease lapses; 0 when expired or unclaimed. */
   secondsRemaining: number;
-  /** True when the caller's bound session holds the lease. Null when no session is bound. */
+  /** True when the caller's bound session holds the lease. Null when no session is bound or the task is unclaimed. */
   heldByCaller: boolean | null;
   /** The lease, absent when the task was never claimed or the claim was released. */
   claim?: TaskClaim;
