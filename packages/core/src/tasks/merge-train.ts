@@ -146,6 +146,7 @@ export interface MergeTrainDeps {
     root: string,
     prNumber: number,
     lines: ReadonlyArray<{ taskId: string; acs: string[] }>,
+    opts?: { record?: boolean },
   ): Promise<Array<ReviewJudgement & { taskId: string }>>;
   /**
    * The agent ids with a counted `met` verdict on `headSha` for any of the PR's tasks (T14806).
@@ -176,6 +177,7 @@ export interface MergeTrainDeps {
     prNumber: number,
     taskIds: readonly string[],
     headSha: string,
+    opts?: { record?: boolean },
   ): Promise<string[]>;
   /** `cleo done --from-merge <pr> --dry-run`. */
   closureDryRun(root: string, prNumber: number): Promise<MergeSweepResult>;
@@ -649,7 +651,8 @@ async function judgePr(
   if (ctx.mainRed && !pr.labels.includes(MAIN_FIX_LABEL))
     return skip(`main is red; only a PR labelled ${MAIN_FIX_LABEL} merges`);
   // Review before CI (T14389): the rerun budget depends on it.
-  const reviews = await deps.reviewCheck(root, pr.number, directives);
+  // T14908: a dry run reads carried verdicts without writing their audit rows.
+  const reviews = await deps.reviewCheck(root, pr.number, directives, { record: execute });
   const moved = reviews.find((r) => r.headSha !== pr.headSha);
   if (moved)
     return skip(`head moved to ${moved.headSha.slice(0, 9)} after it was judged; judge again`);
@@ -702,7 +705,11 @@ async function judgePr(
         `waiting for named reviewer(s) ${named.join(', ')}: verdicts cannot be read here`,
       );
     const have = new Set(
-      (await deps.reviewersWithMetVerdict(root, pr.number, taskIds, pr.headSha)).map(reviewerKey),
+      (
+        await deps.reviewersWithMetVerdict(root, pr.number, taskIds, pr.headSha, {
+          record: execute,
+        })
+      ).map(reviewerKey),
     );
     const missing = named.filter((n) => !have.has(reviewerKey(n)));
     if (missing.length > 0)
@@ -1031,11 +1038,16 @@ export async function defaultMergeTrainDeps(root: string): Promise<MergeTrainDep
   return {
     github: ghMergeTrainGitHub(resolveEvidenceExecutionRoot(root)),
     requiredChecks: (r, event) => defaultMergeCloseDeps.requiredChecks(r, event),
-    async reviewCheck(r, prNumber, lines) {
+    async reviewCheck(r, prNumber, lines, opts) {
       const { checkPrReviews } = await import('./review-verdict.js');
       const checks = [];
       for (const line of lines)
-        checks.push(...(await checkPrReviews(r, prNumber, [line.taskId], { acs: line.acs })));
+        checks.push(
+          ...(await checkPrReviews(r, prNumber, [line.taskId], {
+            acs: line.acs,
+            ...(opts?.record !== undefined ? { record: opts.record } : {}),
+          })),
+        );
       return checks;
     },
     async storedReviewers(r, prNumber, taskIds) {
@@ -1059,11 +1071,19 @@ export async function defaultMergeTrainDeps(root: string): Promise<MergeTrainDep
         (await defaultReviewDeps.prCommitMessages(r, prNumber).catch(() => null)) ?? [];
       return authorKeysFor(r, taskIds, messages);
     },
-    async reviewersWithMetVerdict(r, prNumber, taskIds, headSha) {
-      const { reviewVerdictsFor } = await import('./review-verdict.js');
+    async reviewersWithMetVerdict(r, prNumber, taskIds, headSha, opts) {
+      const { defaultReviewDeps, reviewVerdictsCarriedTo } = await import('./review-verdict.js');
       const agents: string[] = [];
+      // T14908: a named reviewer's met on an older head counts when the net diff is unchanged.
       for (const taskId of taskIds)
-        for (const v of await reviewVerdictsFor(r, taskId, prNumber))
+        for (const v of await reviewVerdictsCarriedTo(
+          r,
+          taskId,
+          prNumber,
+          headSha,
+          defaultReviewDeps,
+          opts,
+        ))
           if (
             v.headSha === headSha &&
             v.verdict === 'met' &&

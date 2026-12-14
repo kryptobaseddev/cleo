@@ -3392,6 +3392,7 @@ export {
 export type {
   ReviewAnswer,
   ReviewAuthors,
+  ReviewCarry,
   ReviewDispatch,
   ReviewDispatchDecision,
   ReviewDispatchResult,

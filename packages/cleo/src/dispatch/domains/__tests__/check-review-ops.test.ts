@@ -80,6 +80,7 @@ describe('check.review.* handlers (T14879)', () => {
     expect(res.success).toBe(true);
     expect(checkPrReviews).toHaveBeenCalledWith(expect.any(String), 7, ['T1', 'T2'], {
       acs: ['AC1'],
+      record: false,
     });
     expect((res.data as { ready: boolean }).ready).toBe(false);
   });
@@ -89,6 +90,8 @@ describe('check.review.* handlers (T14879)', () => {
     const res = await handler.query('review.check', { prNumber: 7, taskIds: 'T1' });
     expect(checkPrReviews).toHaveBeenCalledWith(expect.any(String), 7, ['T1'], {
       claimedFromBody: true,
+      // T14908: the query carries verdicts forward without writing the audit row.
+      record: false,
     });
     expect((res.data as { ready: boolean }).ready).toBe(true);
   });
