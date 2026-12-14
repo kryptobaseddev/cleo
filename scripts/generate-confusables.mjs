@@ -50,7 +50,7 @@ const out = [
   ' * One line per non-ASCII single-code-point source: the source character, then its prototype.',
   ' * Parsed lazily on first use, so the table costs nothing until a handle is folded.',
   ' */',
-  `export const CONFUSABLES_DATA = ${JSON.stringify(data)};`,
+  `export const CONFUSABLES_DATA: string = ${JSON.stringify(data)};`,
   '',
 ].join('\n');
 const target = join(

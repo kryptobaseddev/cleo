@@ -9,6 +9,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ReviewVerdict, Task } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -1874,5 +1877,23 @@ describe('identityKey folds through the UTS #39 confusables table (T14885)', () 
     expect(CONFUSABLES_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
     expect(CONFUSABLES_SOURCE_SHA256).toMatch(/^[0-9a-f]{64}$/);
     expect(CONFUSABLES_DATA.split('\n').length).toBeGreaterThan(6000);
+  });
+
+  it('the generated table is typed as string, so its declaration does not repeat the 6,704 entries (Core Bundle Budget, T14885 review)', () => {
+    // Without the annotation tsc writes the whole literal into the .d.ts with non-ASCII
+    // characters escaped as \\uXXXX, which made the .d.ts 109 KB and put dist over 46 MB.
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const source = readFileSync(path.join(here, '../confusables.generated.ts'), 'utf8');
+    expect(source).toContain('export const CONFUSABLES_DATA: string =');
+    const generator = readFileSync(
+      path.resolve(here, '../../../../../scripts/generate-confusables.mjs'),
+      'utf8',
+    );
+    expect(generator).toContain('export const CONFUSABLES_DATA: string = ');
+    const dts = path.resolve(here, '../../../../dist/tasks/confusables.generated.d.ts');
+    if (existsSync(dts)) {
+      expect(readFileSync(dts, 'utf8')).toContain('CONFUSABLES_DATA: string;');
+      expect(statSync(dts).size).toBeLessThan(5000);
+    }
   });
 });
