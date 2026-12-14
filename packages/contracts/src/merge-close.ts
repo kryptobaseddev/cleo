@@ -263,6 +263,11 @@ export interface MergeSweepHooks {
    * per applied PR (T14142). Off unless `CLEO_MERGE_SWEEP_CLEANUP=1`.
    */
   cleanup?: MergedCleanupResult[];
+  /**
+   * Worker process groups (or pids) signalled for the tasks a merged PR closed
+   * (T14805): the same per-task worker stop `cleo complete` runs.
+   */
+  workersEnded?: number[];
 }
 
 /** Result of `sweepMergedClosures` / `cleo done --from-merge`. */

@@ -42,6 +42,7 @@ import {
 import type { DocsPublicationRecord, DocsStatusResult } from './docs-ops.js';
 import { resolveDisplayNumber } from './numbering.js';
 import { readDocsPublications } from './publications-store.js';
+import { similarityScore } from './slug-similarity.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -125,9 +126,39 @@ export interface ResolvedDoc {
  * resolvable doc whose blob could not be read.
  */
 export type DecodedDocResult =
-  | { readonly ok: true; readonly doc: ResolvedDoc; readonly content: string }
-  | { readonly ok: false; readonly reason: 'not-found' }
+  | {
+      readonly ok: true;
+      readonly doc: ResolvedDoc;
+      readonly content: string;
+      /** Set when the ref resolved by a case-insensitive slug match (T14872). */
+      readonly note?: string;
+    }
+  | ({ readonly ok: false; readonly reason: 'not-found' } & DocRefMiss)
   | { readonly ok: false; readonly reason: 'no-content'; readonly doc: ResolvedDoc };
+
+/**
+ * Why a doc ref resolved nothing (T14872): the nearest existing slugs, best
+ * first, and whether the ref looks like a file path rather than a doc ref.
+ */
+export interface DocRefMiss {
+  /** Up to {@link MAX_DOC_REF_CANDIDATES} nearest listed slugs, best first. */
+  readonly candidates: readonly string[];
+  /** True when the ref is a file path (contains a path separator or starts with `~`). */
+  readonly isFilePath: boolean;
+}
+
+/**
+ * Result of {@link DocsReadModel.resolveRef} (T14872).
+ *
+ * The success arm carries a `note` when the ref matched a listed slug only
+ * case-insensitively; the failure arm carries the nearest-slug hints.
+ */
+export type DocRefResolution =
+  | { readonly ok: true; readonly doc: ResolvedDoc; readonly note?: string }
+  | ({ readonly ok: false } & DocRefMiss);
+
+/** The most nearest-slug candidates a doc-ref miss reports (T14872). */
+export const MAX_DOC_REF_CANDIDATES = 5;
 
 /**
  * Filters for {@link DocsReadModel.listProjectDocs}.
@@ -454,13 +485,67 @@ export class DocsReadModel {
    *     exists but its blob could not be read (e.g. purged or unpublished).
    */
   async fetchDecoded(ref: string): Promise<DecodedDocResult> {
-    const doc = (await this.resolveBySlug(ref)) ?? (await this.resolveByAttachmentId(ref));
-    if (!doc) return { ok: false, reason: 'not-found' };
+    const resolved = await this.resolveRef(ref);
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        reason: 'not-found',
+        candidates: resolved.candidates,
+        isFilePath: resolved.isFilePath,
+      };
+    }
+    const { doc } = resolved;
 
     const content = await this.fetchContent(doc);
     if (content === null) return { ok: false, reason: 'no-content', doc };
 
-    return { ok: true, doc, content };
+    return { ok: true, doc, content, ...(resolved.note ? { note: resolved.note } : {}) };
+  }
+
+  /**
+   * Resolve a doc reference the way every fetch surface does (T14872).
+   *
+   * Order: the doc registry by slug ({@link resolveBySlug}), then attachment
+   * ID / SHA-256 ({@link resolveByAttachmentId}). Only on a miss does it read
+   * {@link listProjectDocs}, so every slug `cleo docs list` shows resolves,
+   * including manifest-only blob entries with no registry row; a unique
+   * case-insensitive slug match resolves too, with a `note`. Otherwise it
+   * returns the nearest listed slugs.
+   *
+   * @param ref - Slug, attachment UUID, or 64-char hex SHA-256.
+   * @returns The resolved doc, or the miss with nearest-slug candidates.
+   */
+  async resolveRef(ref: string): Promise<DocRefResolution> {
+    const direct = (await this.resolveBySlug(ref)) ?? (await this.resolveByAttachmentId(ref));
+    if (direct) return { ok: true, doc: direct };
+
+    const listed = (await this.listProjectDocs()).filter(
+      (d): d is ResolvedDoc & { slug: string } => d.slug !== null,
+    );
+    const exact = listed.find((d) => d.slug === ref);
+    if (exact) return { ok: true, doc: exact };
+
+    const lower = ref.toLowerCase();
+    const folded = [
+      ...new Set(listed.filter((d) => d.slug.toLowerCase() === lower).map((d) => d.slug)),
+    ];
+    if (folded.length === 1) {
+      const slug = folded[0] as string;
+      const doc = (await this.resolveBySlug(slug)) ?? listed.find((d) => d.slug === slug);
+      if (doc) {
+        return { ok: true, doc, note: `resolved '${ref}' to slug '${slug}' (case-insensitive)` };
+      }
+    }
+
+    const isFilePath = isFilePathRef(ref);
+    return {
+      ok: false,
+      candidates: nearestDocSlugs(
+        isFilePath ? fileStem(ref) : ref,
+        listed.map((d) => d.slug),
+      ),
+      isFilePath,
+    };
   }
 
   /**
@@ -949,6 +1034,107 @@ function inferDocKind(name: string): DocKind | null {
   if (lower.startsWith('handoff')) return 'handoff' as DocKind;
   if (lower.startsWith('note-') || lower === 'notes.md') return 'note' as DocKind;
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// Doc-ref miss hints (T14872)
+// ---------------------------------------------------------------------------
+
+/** Minimum edit-distance similarity for a slug to count as a near match. */
+const NEAR_SLUG_MIN_SIMILARITY = 0.5;
+
+/** True when a doc ref is a file path: it has a path separator or starts with `~`. */
+function isFilePathRef(ref: string): boolean {
+  return /[\\/]/.test(ref) || ref.startsWith('~');
+}
+
+/** The last path segment of a file ref, without its extension. */
+function fileStem(ref: string): string {
+  const base = ref.split(/[\\/]/).pop() ?? ref;
+  return base.replace(/\.[^.]+$/, '');
+}
+
+/**
+ * Rank listed slugs by nearness to `query` (T14872): a case-insensitive exact
+ * match first, then containment either way (closest length first), then
+ * edit-distance similarity of at least {@link NEAR_SLUG_MIN_SIMILARITY}.
+ *
+ * @param query - The ref that resolved nothing.
+ * @param slugs - Every slug `docs list` shows.
+ * @returns Up to {@link MAX_DOC_REF_CANDIDATES} distinct slugs, best first.
+ */
+export function nearestDocSlugs(query: string, slugs: readonly string[]): string[] {
+  const q = query.toLowerCase();
+  if (q.length === 0) return [];
+  const scored: { slug: string; tier: number; score: number }[] = [];
+  for (const slug of new Set(slugs)) {
+    const s = slug.toLowerCase();
+    if (s === q) {
+      scored.push({ slug, tier: 0, score: 0 });
+    } else if (s.includes(q) || q.includes(s)) {
+      scored.push({ slug, tier: 1, score: Math.abs(s.length - q.length) });
+    } else {
+      const sim = similarityScore(q, s);
+      if (sim >= NEAR_SLUG_MIN_SIMILARITY) scored.push({ slug, tier: 2, score: 1 - sim });
+    }
+  }
+  scored.sort((a, b) => a.tier - b.tier || a.score - b.score || a.slug.localeCompare(b.slug));
+  return scored.slice(0, MAX_DOC_REF_CANDIDATES).map((c) => c.slug);
+}
+
+/** The message, fix and details a doc-ref miss reports (T14872). */
+export interface DocRefMissReport {
+  /** Human-readable refusal naming the nearest slugs. */
+  readonly message: string;
+  /** One command that fixes it. */
+  readonly fix: string;
+  /** Structured payload for `error.details`. */
+  readonly details: {
+    readonly ref: string;
+    readonly candidates: string[];
+    readonly isFilePath: boolean;
+  };
+}
+
+/**
+ * Describe a doc ref that resolved nothing (T14872), shared by every fetch
+ * surface (dispatch `docs.fetch`, CLI `docs fetch --content`).
+ *
+ * @param ref - The ref the caller passed.
+ * @param miss - The miss from {@link DocsReadModel.resolveRef}.
+ * @param opts.verb - The `cleo docs` verb the fix names (default `fetch`).
+ * @param opts.flags - Flags the caller passed, kept in the fix (e.g. `--content`).
+ * @returns The message, fix and details for an `E_NOT_FOUND` refusal.
+ */
+export function describeDocRefMiss(
+  ref: string,
+  miss: DocRefMiss,
+  opts: { readonly verb?: 'fetch' | 'view'; readonly flags?: string } = {},
+): DocRefMissReport {
+  const candidates = [...miss.candidates];
+  const details = { ref, candidates, isFilePath: miss.isFilePath };
+  const verb = opts.verb ?? 'fetch';
+  const flags = (opts.flags ?? '').trim() === '' ? '' : ` ${(opts.flags ?? '').trim()}`;
+  const near = candidates.length > 0 ? ` Nearest slugs: ${candidates.join(', ')}.` : '';
+  if (miss.isFilePath) {
+    return {
+      message: `'${ref}' is a file path, not a CLEO doc ref (slug, attachment ID or SHA-256).${near}`,
+      fix:
+        candidates.length > 0
+          ? `cleo docs ${verb} ${candidates[0]}${flags}`
+          : `Read the file directly, or import it with: cleo docs add <OWNER-ID> ${ref} --slug <kebab>`,
+      details,
+    };
+  }
+  const best = candidates[0];
+  return {
+    message: `Doc not found: ${ref}.${near}`,
+    fix:
+      best !== undefined
+        ? `cleo docs ${verb} ${best}${flags}`
+        : 'List available docs with: cleo docs list',
+    details,
+  };
 }
 
 // ---------------------------------------------------------------------------

@@ -531,19 +531,63 @@ export interface ReviewAuthorFallback {
 }
 
 /**
- * One identity key for the author/self-review comparison (T14850 B5): a trailing
- * `@host` is dropped (`cleo-dev@mac-mini` is `cleo-dev`), then case and every
- * non-alphanumeric character (`CleoDev`, `cleo-dev`, `Cleo Dev` are one identity).
+ * One identity key for the author/self-review comparison (T14852): NFKC first (full-width
+ * letters become ASCII), then a trailing `@host` is dropped (`cleo-dev@mac-mini` is `cleo-dev`),
+ * lowercased, Cyrillic and Greek look-alikes folded to Latin, and every remaining
+ * non-alphanumeric character removed (`CleoDev`, `cleo-dev`, `Cleo Dev` are one identity).
  * A leading `@` is not a host.
  */
 export function identityKey(name: string): string {
-  const trimmed = name.trim();
+  const trimmed = name.normalize('NFKC').trim();
   const at = trimmed.indexOf('@');
   const base = at > 0 ? trimmed.slice(0, at) : trimmed;
-  return base.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  let folded = '';
+  for (const ch of base.toLowerCase()) folded += CONFUSABLES[ch] ?? ch;
+  return folded.replace(/[^a-z0-9]+/g, '');
 }
 
-/** Whether `reviewer` is one of `authors`, by session or by agent, compared with {@link identityKey} (T14850 B5). */
+/** Cyrillic and Greek letters that render like a Latin letter, mapped to that letter (T14852). */
+const CONFUSABLES: Readonly<Record<string, string>> = {
+  // Cyrillic
+  а: 'a',
+  в: 'b',
+  с: 'c',
+  ԁ: 'd',
+  е: 'e',
+  һ: 'h',
+  і: 'i',
+  ј: 'j',
+  к: 'k',
+  м: 'm',
+  о: 'o',
+  р: 'p',
+  ѕ: 's',
+  т: 't',
+  у: 'y',
+  х: 'x',
+  ԛ: 'q',
+  ԝ: 'w',
+  ӏ: 'l',
+  г: 'r',
+  п: 'n',
+  // Greek
+  α: 'a',
+  β: 'b',
+  ε: 'e',
+  η: 'n',
+  ι: 'i',
+  κ: 'k',
+  ν: 'v',
+  ο: 'o',
+  ρ: 'p',
+  τ: 't',
+  υ: 'u',
+  χ: 'x',
+  ζ: 'z',
+  γ: 'y',
+};
+
+/** Whether `reviewer` is one of `authors`, by session or by agent, compared with {@link identityKey} (T14852). */
 export function reviewerIsAuthor(
   authors: Pick<ReviewAuthors, 'sessionIds' | 'agentIds'>,
   reviewer: { sessionId: string | null; agentId: string | null },
@@ -625,12 +669,37 @@ export async function recordReviewVerdict(
       },
     );
   }
-  // T14850 B1: with CLEO_AGENT_ID unset, the reviewer's agent is the handle its bound session registered under.
-  const reviewer = {
-    sessionId: bound.session.id,
-    agentId:
-      env['CLEO_AGENT_ID'] || bound.session.agentHandle || bound.session.agentIdentifier || null,
-  };
+  // T14852: the reviewer's agent is the handle its bound session registered under; CLEO_AGENT_ID
+  // is only the fallback for a session that carries no handle. A caller sets CLEO_AGENT_ID freely,
+  // so a value that names a different agent than the session handle is refused, never trusted.
+  const envAgent = (env['CLEO_AGENT_ID'] ?? '').trim();
+  const sessionAgent = (bound.session.agentHandle || bound.session.agentIdentifier || '').trim();
+  if (
+    envAgent !== '' &&
+    sessionAgent !== '' &&
+    identityKey(envAgent) !== identityKey(sessionAgent)
+  ) {
+    // @sync-invariant none:input-shape a verdict whose CLEO_AGENT_ID disagrees with the session handle is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `CLEO_AGENT_ID=${envAgent} names a different agent than the bound session ${bound.session.id} (handle ${sessionAgent}); a review verdict is recorded as the session's own agent`,
+      {
+        fix: `Unset CLEO_AGENT_ID, or set it to ${sessionAgent}, and record the verdict again. To review as another agent, use that agent's own CLEO session.`,
+      },
+    );
+  }
+  const reviewerAgent = sessionAgent || envAgent;
+  if (reviewerAgent === '') {
+    // @sync-invariant none:input-shape a verdict from a reviewer with no resolvable agent identity is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `The bound session ${bound.session.id} has no agent handle and CLEO_AGENT_ID is unset, so the reviewer has no identity and an independent review cannot be proven`,
+      {
+        fix: 'Record the verdict with CLEO_AGENT_ID=<your agent id>, or from a session started under your agent handle.',
+      },
+    );
+  }
+  const reviewer = { sessionId: bound.session.id, agentId: reviewerAgent };
 
   const packet = await buildReviewPacket(projectRoot, input.prNumber, input.taskId, opts.deps);
   const criterion = packet.acs.find((a) => a.alias === input.ac);

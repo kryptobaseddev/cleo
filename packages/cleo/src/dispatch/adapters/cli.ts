@@ -354,27 +354,43 @@ export async function heartbeatCliSession(req: DispatchRequest, sessionId: strin
 }
 
 /**
- * Warn on stderr when a CLI mutation runs with no bound session (T12500).
+ * Report a CLI mutation that runs with no bound session (T12500, T14866).
  *
  * Without a binding the mutation is attributed to NO session (audit row,
  * completion stamp, memory links) and the lifecycle epic-scope guard has no
- * session to check. That used to be silent. One line on stderr — never stdout,
- * which carries the single LAFS envelope (ADR-086) — and only when some
- * session IS active, i.e. when the old newest-row fallback would have
- * attributed the call to it. Suppressed by `--quiet`.
+ * session to check, so the caller must be told. Only when some session IS
+ * active, i.e. when the old newest-row fallback would have attributed the call.
+ *
+ * Where it goes (T14866): in JSON mode it is a W_SESSION_UNBOUND entry in the
+ * envelope's meta.warnings and nothing is written to stderr, so
+ * cleo add ... 2>&1 | jq still parses (stdout and stderr both carry only the
+ * one envelope). In human mode it stays one stderr line. --quiet drops it.
  *
  * @param req - The unattributed mutation request.
  * @task T12500
+ * @task T14866
  */
 export async function warnUnboundMutation(req: DispatchRequest): Promise<void> {
-  if (getFormatContext().quiet) return;
+  const ctx = getFormatContext();
+  if (ctx.quiet) return;
   const { hasActiveSession } = await import('@cleocode/core/store/session-store');
   if (!(await hasActiveSession())) return;
-  process.stderr.write(
-    `[cleo] warning: no session is bound to this terminal; ${req.domain}.${req.operation} ` +
-      "is not attributed to any session (bind: 'cleo session start' | " +
-      "'cleo session resume <id>', from your worktree when you have one | CLEO_SESSION_ID=<id>)\n",
-  );
+  const message =
+    'no session is bound to this terminal; ' +
+    req.domain +
+    '.' +
+    req.operation +
+    " is not attributed to any session (bind: 'cleo session start' | " +
+    "'cleo session resume <id>', from your worktree when you have one | CLEO_SESSION_ID=<id>)";
+  if (ctx.format === 'human') {
+    process.stderr.write('[cleo] warning: ' + message + '\n');
+    return;
+  }
+  pushWarning({
+    // @sync-invariant none:input-shape the warning only reports missing attribution; the mutation still runs and nothing is rejected
+    code: 'W_SESSION_UNBOUND',
+    message,
+  });
 }
 
 /**

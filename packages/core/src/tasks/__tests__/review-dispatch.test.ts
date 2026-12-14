@@ -391,7 +391,11 @@ describe('the dispatched reviewer (T14372)', () => {
     actAs(forger, 'reviewer-counted-pr7-aaaaaaa');
     await expect(verdict('AC1', 'met', false)).rejects.toThrow(/No dispatch of T001/);
     actAs(session, 'agent-lead');
-    await expect(verdict('AC1', 'met', false)).rejects.toThrow(/No dispatch of T001/);
+    // T14852: the dispatch session carries its own reviewer handle, so another CLEO_AGENT_ID is
+    // refused as a disagreement before the dispatch is even looked up.
+    await expect(verdict('AC1', 'met', false)).rejects.toThrow(
+      /names a different agent than the bound session/,
+    );
   });
 
   it('a shadow-dispatched reviewer cannot record a counted verdict, and the lead cannot record shadow ones', async () => {

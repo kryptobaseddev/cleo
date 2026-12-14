@@ -35,7 +35,7 @@ import {
   resolveWorktreeFilePath,
   resolveWorktreeRouting,
 } from '@cleocode/core/core-paths';
-import { createDocsReadModel } from '@cleocode/core/docs/docs-read-model';
+import { createDocsReadModel, describeDocRefMiss } from '@cleocode/core/docs/docs-read-model';
 import { CleoError } from '@cleocode/core/errors';
 import { pushWarning } from '@cleocode/core/output';
 import { getProjectRoot } from '@cleocode/core/project-scope';
@@ -710,9 +710,12 @@ const fetchCommand = defineCommand({
       const result = await model.fetchDecoded(ref);
       if (!result.ok) {
         if (result.reason === 'not-found') {
-          cliError(`Doc not found: ${ref}`, ExitCode.NOT_FOUND, {
+          // T14872 — nearest slugs and a fix that keeps --content.
+          const miss = describeDocRefMiss(ref, result, { flags: '--content' });
+          cliError(miss.message, ExitCode.NOT_FOUND, {
             name: 'E_NOT_FOUND',
-            fix: 'List available docs with: cleo docs list',
+            fix: miss.fix,
+            details: miss.details,
           });
         } else {
           cliError(`Content not retrievable: ${ref}`, ExitCode.NOT_FOUND, {
