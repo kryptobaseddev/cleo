@@ -22,7 +22,12 @@
  *     a host session created per remote caller (`org/project/agent_label`),
  *     never in this process's own `CLEO_SESSION_ID` (cleared at start);
  *   - stops on SIGINT / SIGTERM after in-flight calls finish, ending the
- *     caller sessions it created.
+ *     caller sessions it created;
+ *   - in relay-direct mode, posts host presence every 60 s (T14884): the
+ *     host's live local agentmbx mailboxes (name, harness, status only, from
+ *     `agentmbx identity list`) to `POST /v1/host/presence`, signed with the
+ *     enrolled host key. Failures back off and never stop the listener; a
+ *     stop posts nothing (the 180 s ttl expires the rows).
  *
  * Log lines go to stderr as JSON and never carry a body, grant, ticket or token.
  *
@@ -34,6 +39,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { HostPresenceAgent } from '@cleocode/core/cloud/nexus-host-presence.js';
 import type { CleoRpcCaller, CleoRpcListenerLogRecord } from '@cleocode/runtime/gateway/mcp';
 import {
   type AgentMbxRelayModule,
@@ -497,6 +503,46 @@ function writeLog(rec: CleoRpcListenerLogRecord): void {
 }
 
 /**
+ * The host's live local mailboxes for a presence post (T14884), through the
+ * agentmbx adapter (never `~/.agentmbx` or `mbx.db` directly). A failed read
+ * throws, so the loop backs off instead of posting an empty list.
+ *
+ * @returns Name, harness and status of each held or idle mailbox.
+ */
+export async function hostPresenceAgents(): Promise<HostPresenceAgent[]> {
+  const { listLiveMailboxes } = await import('@cleocode/core/orchestrate/agentmbx');
+  const live = await listLiveMailboxes();
+  if (!live.ok) throw new Error(live.warning);
+  return live.value;
+}
+
+/** Start the presence loop for a relay-direct listener. */
+async function startPresence(
+  cfg: CloudListenConfig,
+  sign: (m: string) => string | Promise<string>,
+  signal: AbortSignal,
+): Promise<{ done: Promise<void> }> {
+  const { startHostPresenceLoop } = await import('@cleocode/core/cloud/nexus-host-presence.js');
+  const rd = cfg.relayDirect as CloudListenRelayDirectConfig;
+  return startHostPresenceLoop({
+    apiUrl: cfg.apiUrl,
+    enrolmentId: rd.enrolmentId,
+    sign,
+    listAgents: hostPresenceAgents,
+    signal,
+    log: (rec) =>
+      writeLog({
+        level: rec.level,
+        event: rec.event,
+        ...(rec.status !== undefined ? { status: String(rec.status) } : {}),
+        ...(rec.reason !== undefined ? { reason: rec.reason } : {}),
+        ...(rec.agents !== undefined ? { reason: rec.agents + ' agent(s)' } : {}),
+        ...(rec.retryInMs !== undefined ? { backoffMs: rec.retryInMs } : {}),
+      }),
+  });
+}
+
+/**
  * Run the listener until SIGINT / SIGTERM (or one poll with `--once`).
  *
  * @param args - Parsed citty args.
@@ -524,6 +570,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       })
     : null;
   let mailbox: CleoRpcListenerMailbox;
+  let presenceSigner: ((m: string) => string | Promise<string>) | null = null;
   if (mbx) {
     mailbox = createAgentMbxCoreRpcMailbox(mbx);
   } else {
@@ -532,6 +579,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
     const hostKey = readKeyPairFile(rd.hostKeyFile);
     const encKey = readKeyPairFile(rd.encKeyFile);
     const signer = relay.hostSigner(hostKey);
+    presenceSigner = (m) => signer.sign(m);
     const grants = createNexusHostGrantSource({
       apiUrl: cfg.apiUrl,
       enrolmentId: rd.enrolmentId,
@@ -563,6 +611,15 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       });
     }
   }
+  const ac = new AbortController();
+  if (!presenceSigner) {
+    writeLog({
+      level: 'info',
+      event: 'presence.disabled',
+      reason: 'host presence needs --enrolment (relay-direct mode, the host key signs it)',
+    });
+  }
+  const presence = presenceSigner ? await startPresence(cfg, presenceSigner, ac.signal) : null;
   const nexus = createNexusCleoRpcVerifiers({
     nexusApiUrl: cfg.apiUrl,
     allowInsecureLocalhost: cfg.allowInsecureLocalhost,
@@ -620,7 +677,6 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       }),
   });
 
-  const ac = new AbortController();
   const stop = (): void => ac.abort();
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
@@ -661,6 +717,8 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   } finally {
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
+    ac.abort();
+    await presence?.done;
     await sessions.endAll();
     try {
       mbx?.close();
