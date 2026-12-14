@@ -30,8 +30,9 @@
  * 3. With exactly one, the original single-session advice is unchanged.
  */
 
-import type { Session } from '@cleocode/contracts';
+import type { Session, SessionLoadFilter } from '@cleocode/contracts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { applySessionFilter, countSessionRows } from './session-filter-double.js';
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -49,7 +50,10 @@ vi.mock('../../store/data-accessor.js', () => ({
   getAccessor: vi.fn(),
   getTaskAccessor: vi.fn().mockImplementation(() =>
     Promise.resolve({
-      loadSessions: mockLoadSessions,
+      loadSessions: async (filter?: SessionLoadFilter) =>
+        applySessionFilter(await mockLoadSessions(), filter),
+      countSessions: async (filter?: SessionLoadFilter) =>
+        countSessionRows(await mockLoadSessions(), filter),
       upsertSingleSession: mockUpsertSingleSession,
       removeSingleSession: mockRemoveSingleSession,
       getActiveSession: mockGetActiveSession,

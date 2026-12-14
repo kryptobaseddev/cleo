@@ -226,7 +226,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'cloudCommand',
     name: 'cloud',
     description:
-      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX.',
+      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX; rotate: rotate the device credential of this machine.',
     load: async () => (await import('../commands/cloud.js')).cloudCommand as CommandDef,
   },
   {

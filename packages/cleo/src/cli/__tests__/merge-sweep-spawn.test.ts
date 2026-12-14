@@ -52,6 +52,33 @@ describe('startMergeSweep (T14817)', () => {
     expect(calls[0]?.args).toEqual(['/cli/index.js', 'done', '--from-merge', '3090', '--quiet']);
   });
 
+  it('minIntervalMs coalesces refreshes of one PR and runs one trailing refresh (#3143 nit)', async () => {
+    withCiSatisfies(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] });
+    try {
+      const refresh = (pr: number) =>
+        startMergeSweep(root, {
+          throttled: false,
+          command: 'review',
+          prNumber: pr,
+          minIntervalMs: 15_000,
+          deps: deps({ GH_TOKEN: 'x' }),
+        });
+      expect(await refresh(5101)).toEqual({ started: true });
+      // Ten more calls inside the interval start nothing now...
+      for (let i = 0; i < 10; i++) expect((await refresh(5101)).started).toBe(false);
+      // ...another PR is not held back by it...
+      expect(await refresh(5102)).toEqual({ started: true });
+      expect(calls.map((c) => c.args[3])).toEqual(['5101', '5102']);
+      // ...and one trailing refresh runs when the interval ends, so the last verdict is reflected.
+      await vi.advanceTimersByTimeAsync(15_000);
+      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+      expect(calls.map((c) => c.args[3])).toEqual(['5101', '5102', '5101']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('starts a detached "done --from-merge all" sweep at once for a recorded verdict', async () => {
     withCiSatisfies(true);
     const res = await startMergeSweep(root, {

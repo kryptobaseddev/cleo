@@ -67,7 +67,7 @@ import { LLM_OUTPUT_MODES } from '@cleocode/contracts/operations/docs';
 import { parseChangesetFrontmatter } from '@cleocode/core/changesets/parse-frontmatter';
 import { resolveInvokingCheckout } from '@cleocode/core/core-paths';
 import { readAuditLog, verifyAuditTrail, writeAuditEntry } from '@cleocode/core/docs/docs-audit';
-import { createDocsReadModel } from '@cleocode/core/docs/docs-read-model';
+import { createDocsReadModel, describeDocRefMiss } from '@cleocode/core/docs/docs-read-model';
 import {
   DOCS_UPDATE_LIFECYCLE_STATUS_LIST,
   isLifecycleStatus,
@@ -879,11 +879,16 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     }
 
     // T11050 — route fetch through the canonical DocsReadModel
+    // T14872 — one resolution for every fetch surface: registry slug, then
+    // attachment id / sha, then any slug `docs list` shows (manifest-only
+    // blobs included); a miss names the nearest slugs.
     const model = createDocsReadModel();
-    const doc = (await model.resolveLatest(ref)) ?? (await model.resolveByAttachmentId(ref));
-    if (!doc) {
-      return lafsError('E_NOT_FOUND', `Attachment not found: ${ref}`, 'fetch');
+    const resolved = await model.resolveRef(ref);
+    if (!resolved.ok) {
+      const miss = describeDocRefMiss(ref, resolved);
+      return lafsError('E_NOT_FOUND', miss.message, 'fetch', miss.fix, miss.details);
     }
+    const { doc } = resolved;
 
     // Fetch content through the read model
     const content = await model.fetchContent(doc);
