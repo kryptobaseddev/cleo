@@ -574,8 +574,10 @@ export const MEMORY_FLOOR = Number(process.env.FLAKY_MEMORY_FLOOR) || 0.04;
 const MEMORY_POLLS = Number(process.env.FLAKY_MEMORY_POLLS) || 3;
 
 /**
- * MemAvailable / MemTotal from a /proc/meminfo-style file, or null where there is none
- * (macOS, Windows). FLAKY_MEMINFO_FILE names a stand-in, for tests.
+ * MemAvailable / MemTotal from a /proc/meminfo-style file (Linux), or null
+ * where there is none. FLAKY_MEMINFO_FILE names a stand-in, for tests.
+ *
+ * @param {string} [file]
  */
 export function freeMemoryFraction(file = process.env.FLAKY_MEMINFO_FILE || '/proc/meminfo') {
   try {
@@ -585,6 +587,94 @@ export function freeMemoryFraction(file = process.env.FLAKY_MEMINFO_FILE || '/pr
     return total > 0 && Number.isFinite(avail) ? avail / total : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * The free-memory fraction macOS reports as "System-wide memory free
+ * percentage: N%" (memory_pressure), or null when it is not in the output.
+ *
+ * @param {string} text
+ */
+export function parseMemoryPressure(text) {
+  const m = /System-wide memory free percentage:\s+(\d+(?:\.\d+)?)%/.exec(text);
+  return m ? Number(m[1]) / 100 : null;
+}
+
+/**
+ * The runner's free-memory fraction on Linux (/proc/meminfo) or macOS
+ * (memory_pressure; the OOM check did nothing on macOS before, T14902 nit 4),
+ * or null where neither is available. FLAKY_MEMORY_PRESSURE_COMMAND names a
+ * stand-in command (JSON array), for tests.
+ *
+ * @param {NodeJS.Platform} [platform]
+ */
+export function runnerFreeMemoryFraction(platform = process.platform) {
+  const linux = freeMemoryFraction();
+  if (linux !== null || platform !== 'darwin') return linux;
+  const override = process.env.FLAKY_MEMORY_PRESSURE_COMMAND;
+  const cmd = override ? JSON.parse(override) : ['memory_pressure'];
+  const r = spawnSync(cmd[0], cmd.slice(1), { encoding: 'utf8', timeout: 10_000 });
+  return r.status === 0 && r.stdout ? parseMemoryPressure(r.stdout) : null;
+}
+
+/**
+ * Every process descended from root (root included), from 'ps -eo pid=,ppid='.
+ * A process that left its parent's process group (pnpm 12 runs vitest in a
+ * group of its own) is still found this way (T14902 nit 2).
+ *
+ * @param {number} root
+ * @param {string} [psOutput] stand-in 'ps' output, for tests
+ */
+export function processTree(root, psOutput) {
+  const out = psOutput ?? spawnSync('ps', ['-eo', 'pid=,ppid='], { encoding: 'utf8' }).stdout ?? '';
+  /** @type {Map<number, number[]>} */
+  const kids = new Map();
+  for (const line of out.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)/.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    kids.set(ppid, [...(kids.get(ppid) ?? []), pid]);
+  }
+  const seen = new Set([root]);
+  const stack = [root];
+  while (stack.length > 0) {
+    const pid = /** @type {number} */ (stack.pop());
+    for (const k of kids.get(pid) ?? [])
+      if (!seen.has(k)) {
+        seen.add(k);
+        stack.push(k);
+      }
+  }
+  return [...seen];
+}
+
+/**
+ * Kill a hung vitest and everything it started: the process group, then every
+ * descendant by pid, children before parents are gone... descendants first so a
+ * parent cannot orphan them into a new group before they are listed.
+ *
+ * @param {import('node:child_process').ChildProcess} child
+ */
+function killHungTree(child) {
+  const tree = child.pid ? processTree(child.pid) : [];
+  for (const pid of tree.reverse()) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // already gone
+    }
+  }
+  try {
+    if (child.pid) process.kill(-child.pid, 'SIGKILL');
+    else child.kill('SIGKILL');
+  } catch {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // already gone
+    }
   }
 }
 
@@ -612,10 +702,15 @@ export function describeHang(stateFile, silentMs, reason = '') {
       );
     for (const r of running)
       lines.push(
-        'Still running after ' + Math.round((Date.now() - r.startedAt) / 1000) + 's: ' + r.file,
+        'Still running after ' +
+          Math.round((Date.now() - r.startedAt) / 1000) +
+          's' +
+          (r.phase === 'loading' ? ' (still loading)' : '') +
+          ': ' +
+          r.file,
       );
   } catch {
-    lines.push('No hang state was recorded (the reporter never saw a file start).');
+    lines.push('No hang state was recorded (the reporter never saw a file queued).');
   }
   const ps = spawnSync('ps', ['-eo', 'pid,ppid,etime,pcpu,rss,args', '--sort=-rss'], {
     encoding: 'utf8',
@@ -676,7 +771,7 @@ function runVitest(command, args, reportPath, log) {
     const watchdog = setInterval(() => {
       if (hung) return;
       const silent = Date.now() - lastOutput;
-      const free = freeMemoryFraction();
+      const free = runnerFreeMemoryFraction();
       lowMemory = free !== null && free < MEMORY_FLOOR ? lowMemory + 1 : 0;
       const starved = lowMemory >= MEMORY_POLLS;
       if (silent < HANG_SILENCE_MS && !starved) return;
@@ -694,13 +789,9 @@ function runVitest(command, args, reportPath, log) {
       );
       console.log('\n' + hangReport + '\n');
       sink?.write('\n' + hangReport + '\n');
-      try {
-        // The whole group: vitest's forked workers must not outlive it.
-        if (child.pid) process.kill(-child.pid, 'SIGKILL');
-        else child.kill('SIGKILL');
-      } catch {
-        child.kill('SIGKILL');
-      }
+      // The whole tree, not only the process group: vitest's workers and a vitest
+      // that pnpm put in its own group must not outlive it (T14902 nit 2).
+      killHungTree(child);
     }, HANG_POLL_MS);
     child.stdout.on('data', (chunk) => {
       lastOutput = Date.now();

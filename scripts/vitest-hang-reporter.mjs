@@ -7,8 +7,11 @@
  * this reporter and a state file (VITEST_HANG_STATE); when vitest is silent
  * for too long it reads the file and names every file still in flight.
  *
- * The state is rewritten on every module start and end, so it is always the
- * set of started-but-not-finished test files with their start times.
+ * A file is tracked from the moment it is QUEUED for a worker, not from when
+ * its tests start: vitest reports onTestModuleStart only after the file's
+ * module has loaded, so a hang while a file is still loading (a top-level
+ * await, an import that never resolves) was not named before (T14902 nit 3).
+ * A queued file is 'loading' until it starts, then 'running' until it ends.
  *
  * @task T14902
  */
@@ -17,19 +20,35 @@ import { writeFileSync } from 'node:fs';
 
 export default class HangStateReporter {
   constructor() {
-    /** @type {Map<string, number>} */
+    /** @type {Map<string, { startedAt: number, phase: string }>} */
     this.inFlight = new Map();
   }
 
   /** @param {{ moduleId?: string, relativeModuleId?: string }} mod */
+  name(mod) {
+    return mod.relativeModuleId ?? mod.moduleId ?? '?';
+  }
+
+  /** @param {{ moduleId?: string, relativeModuleId?: string }} mod */
+  onTestModuleQueued(mod) {
+    if (!this.inFlight.has(this.name(mod)))
+      this.inFlight.set(this.name(mod), { startedAt: Date.now(), phase: 'loading' });
+    this.flush();
+  }
+
+  /** @param {{ moduleId?: string, relativeModuleId?: string }} mod */
   onTestModuleStart(mod) {
-    this.inFlight.set(mod.relativeModuleId ?? mod.moduleId ?? '?', Date.now());
+    const prev = this.inFlight.get(this.name(mod));
+    this.inFlight.set(this.name(mod), {
+      startedAt: prev?.startedAt ?? Date.now(),
+      phase: 'running',
+    });
     this.flush();
   }
 
   /** @param {{ moduleId?: string, relativeModuleId?: string }} mod */
   onTestModuleEnd(mod) {
-    this.inFlight.delete(mod.relativeModuleId ?? mod.moduleId ?? '?');
+    this.inFlight.delete(this.name(mod));
     this.flush();
   }
 
@@ -37,7 +56,11 @@ export default class HangStateReporter {
     const file = process.env.VITEST_HANG_STATE;
     if (!file) return;
     try {
-      const running = [...this.inFlight].map(([name, startedAt]) => ({ file: name, startedAt }));
+      const running = [...this.inFlight].map(([name, s]) => ({
+        file: name,
+        startedAt: s.startedAt,
+        phase: s.phase,
+      }));
       writeFileSync(file, JSON.stringify({ running }));
     } catch {
       // best effort: a state file that cannot be written must not fail the run
