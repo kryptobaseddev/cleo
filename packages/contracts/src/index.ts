@@ -887,8 +887,10 @@ export type {
   InferredProvenance,
   KnowledgeGraph,
   NexusAnswerFreshness,
+  NexusBackgroundRefresh,
   NexusNodeInsertRow,
   NexusRelationInsertRow,
+  NexusStaleAnswer,
   ProcessNode,
   SymbolIndex,
 } from './graph.js';
@@ -3240,6 +3242,7 @@ export type {
   NexusDeviceEndOutcome,
   NexusDeviceLogoutResult,
   NexusDeviceLogoutRow,
+  NexusDeviceRotateResult,
   NexusLoginDevice,
   NexusLoginResult,
   NexusLogoutResult,
