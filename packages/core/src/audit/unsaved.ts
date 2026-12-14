@@ -5,6 +5,8 @@
  *
  * Every git call is a read (no fetch, no write, no gc). Patch-equivalent work
  * (already on the default branch under another sha) is skipped through `git cherry`.
+ * A git call that fails throws {@link UnsavedScanError}: a sweep that could not look
+ * never reports "nothing unsaved" (T14777 review).
  * Rows an operator has parked in `.cleo/unsaved-ignore` are hidden until they expire.
  *
  * @task T14777
@@ -12,7 +14,7 @@
  * @packageDocumentation
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { listRegisteredWorktrees } from '@cleocode/worktree';
 import { discoveryEnv } from '../git/work-tree.js';
@@ -74,18 +76,77 @@ export interface ScanUnsavedOptions {
   now?: Date;
 }
 
-function git(repo: string, args: readonly string[]): string {
+/** A git call the sweep needed failed, so its result cannot be trusted (T14777). */
+export class UnsavedScanError extends Error {
+  readonly code = 'E_UNSAVED_SCAN_FAILED';
+  constructor(
+    message: string,
+    readonly fix: string,
+  ) {
+    super(message);
+    this.name = 'UnsavedScanError';
+  }
+}
+
+interface GitRun {
+  ok: boolean;
+  status: number | null;
+  out: string;
+  err: string;
+  missing: boolean;
+}
+
+function runGit(repo: string, args: readonly string[]): GitRun {
   try {
-    return execFileSync('git', ['--no-optional-locks', '-C', repo, ...args], {
+    const out = execFileSync('git', ['--no-optional-locks', '-C', repo, ...args], {
       encoding: 'utf-8',
       env: discoveryEnv(),
-      stdio: ['ignore', 'pipe', 'ignore'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: 64 * 1024 * 1024,
       timeout: 30_000,
     }).trimEnd();
-  } catch {
-    return '';
+    return { ok: true, status: 0, out, err: '', missing: false };
+  } catch (e) {
+    const x = e as { status?: number | null; stdout?: string; stderr?: string; code?: string };
+    return {
+      ok: false,
+      status: typeof x.status === 'number' ? x.status : null,
+      out: String(x.stdout ?? '').trimEnd(),
+      err: String(x.stderr ?? '').trim(),
+      missing: x.code === 'ENOENT',
+    };
   }
+}
+
+function scanFailure(repo: string, args: readonly string[], r: GitRun): UnsavedScanError {
+  if (r.missing) {
+    return new UnsavedScanError(
+      'git is not on PATH, so nothing could be checked',
+      'install git or fix PATH, then run cleo audit unsaved again',
+    );
+  }
+  return new UnsavedScanError(
+    'git ' + args.join(' ') + ' failed in ' + repo + (r.err ? ': ' + r.err.split('\n')[0] : ''),
+    'fix the repository (or pass --repo-root inside a git repository), then run again',
+  );
+}
+
+/** A git read that must succeed; any failure throws {@link UnsavedScanError}. */
+function git(repo: string, args: readonly string[]): string {
+  const r = runGit(repo, args);
+  if (!r.ok) throw scanFailure(repo, args, r);
+  return r.out;
+}
+
+/**
+ * A git probe whose exit 1 means "no" (a missing ref): returns null then. Any other
+ * failure, including git missing, still throws.
+ */
+function gitProbe(repo: string, args: readonly string[]): string | null {
+  const r = runGit(repo, args);
+  if (r.ok) return r.out;
+  if (!r.missing && r.status === 1) return null;
+  throw scanFailure(repo, args, r);
 }
 
 function lines(text: string): string[] {
@@ -94,18 +155,41 @@ function lines(text: string): string[] {
 
 /** The remote default branch ref (for example origin/main), or null with no remote. */
 function remoteDefault(repo: string): string | null {
-  const head = git(repo, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']);
-  if (head) return head;
+  const head = gitProbe(repo, ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD']);
+  if (head) {
+    if (gitProbe(repo, ['rev-parse', '--verify', '--quiet', 'refs/remotes/' + head]) === null) {
+      throw new UnsavedScanError(
+        'refs/remotes/origin/HEAD points at ' + head + ', which does not exist',
+        'run git remote set-head origin --auto (or git fetch --prune), then run again',
+      );
+    }
+    return head;
+  }
   for (const c of ['origin/main', 'origin/master', 'origin/development']) {
-    if (git(repo, ['rev-parse', '--verify', '--quiet', 'refs/remotes/' + c])) return c;
+    if (gitProbe(repo, ['rev-parse', '--verify', '--quiet', 'refs/remotes/' + c])) return c;
   }
   return null;
 }
 
-/** True when every commit of `tip` has a patch-equivalent on `upstream`. */
+/**
+ * True when every commit of `tip` has a patch-equivalent on `upstream`. A cherry that
+ * fails throws: only a successful empty answer means "nothing to save" (T14777).
+ */
 function patchEquivalent(repo: string, upstream: string, tip: string): boolean {
   return !lines(git(repo, ['cherry', upstream, tip])).some((l) => l.startsWith('+'));
 }
+
+/** Hours since the last fetch (FETCH_HEAD mtime), or null when the repo was never fetched. */
+function hoursSinceFetch(repo: string, now: Date): number | null {
+  const gitDir = gitProbe(repo, ['rev-parse', '--git-common-dir']);
+  if (!gitDir) return null;
+  const fetchHead = join(resolve(repo, gitDir), 'FETCH_HEAD');
+  if (!existsSync(fetchHead)) return null;
+  return (now.getTime() - statSync(fetchHead).mtimeMs) / 3_600_000;
+}
+
+/** Remote refs older than this many hours draw a stale-refs warning. */
+export const STALE_FETCH_HOURS = 24;
 
 /**
  * Parse `.cleo/unsaved-ignore` text. One entry per line:
@@ -147,7 +231,23 @@ export function parseUnsavedIgnore(text: string): {
  */
 export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}): UnsavedReport {
   const now = options.now ?? new Date();
-  const repo = git(repoRoot, ['rev-parse', '--show-toplevel']) || resolve(repoRoot);
+  if (!existsSync(repoRoot)) {
+    throw new UnsavedScanError(
+      repoRoot + ' does not exist',
+      'pass --repo-root inside a git repository',
+    );
+  }
+  const top = runGit(repoRoot, ['rev-parse', '--show-toplevel']);
+  if (!top.ok || top.out === '') {
+    if (top.missing) throw scanFailure(repoRoot, ['rev-parse'], top);
+    throw new UnsavedScanError(
+      repoRoot +
+        ' is not inside a git repository' +
+        (top.err ? ' (' + top.err.split('\n')[0] + ')' : ''),
+      'pass --repo-root inside a git repository',
+    );
+  }
+  const repo = top.out;
   const upstream = remoteDefault(repo);
   const all: UnsavedRow[] = [];
 
@@ -164,7 +264,7 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
   for (const w of worktrees) if (w.branch) checkedOut.set(w.branch, w.path);
 
   for (const b of lines(git(repo, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']))) {
-    const ahead = Number(git(repo, ['rev-list', '--count', b, '--not', '--remotes']) || '0');
+    const ahead = Number(git(repo, ['rev-list', '--count', b, '--not', '--remotes']));
     if (ahead === 0) continue;
     if (upstream && patchEquivalent(repo, upstream, b)) continue;
     all.push({
@@ -181,35 +281,53 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
 
   // 2. Dirty or untracked files per worktree, and detached commits on no ref.
   for (const w of worktrees) {
-    if (!existsSync(w.path)) continue;
-    const status = lines(git(w.path, ['status', '--porcelain']));
+    // A worktree whose folder is gone (prunable) can still hold commits on no ref: its
+    // detached HEAD is checked below from the main repository (T14777).
+    const present = existsSync(w.path);
+    const status = present ? lines(git(w.path, ['status', '--porcelain'])) : [];
     if (status.length > 0) {
       const untracked = status.filter((s) => s.startsWith('??')).length;
       all.push({
         kind: 'dirty-worktree',
         ref: w.path,
         detail: status.length - untracked + ' modified, ' + untracked + ' untracked',
-        save:
-          'git -C ' +
-          w.path +
-          ' add -A && git -C ' +
-          w.path +
-          ' commit -m "wip" && git -C ' +
-          w.path +
-          ' push -u origin HEAD',
+        // A detached worktree has no branch to push: create one first (T14777).
+        save: w.detached
+          ? 'git -C ' +
+            w.path +
+            ' switch -c rescue/wip-' +
+            w.head.slice(0, 7) +
+            ' && git -C ' +
+            w.path +
+            ' add -A && git -C ' +
+            w.path +
+            ' commit -m "wip" && git -C ' +
+            w.path +
+            ' push -u origin rescue/wip-' +
+            w.head.slice(0, 7)
+          : 'git -C ' +
+            w.path +
+            ' add -A && git -C ' +
+            w.path +
+            ' commit -m "wip" && git -C ' +
+            w.path +
+            ' push -u origin HEAD',
         repo,
       });
     }
     if (w.detached && w.head) {
       const orphan = Number(
-        git(repo, ['rev-list', '--count', w.head, '--not', '--branches', '--remotes', '--tags']) ||
-          '0',
+        git(repo, ['rev-list', '--count', w.head, '--not', '--branches', '--remotes', '--tags']),
       );
       if (orphan > 0 && !(upstream && patchEquivalent(repo, upstream, w.head))) {
         all.push({
           kind: 'detached-commits',
           ref: w.head.slice(0, 12),
-          detail: orphan + ' commit(s) on no branch (' + w.path + ')',
+          detail:
+            orphan +
+            ' commit(s) on no branch (' +
+            w.path +
+            (present ? ')' : ', worktree folder missing; git worktree prune would drop them)'),
           save:
             'git branch rescue/' +
             w.head.slice(0, 7) +
@@ -273,6 +391,16 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
   );
   const today = now.toISOString().slice(0, 10);
   const warnings = [...parsed.warnings];
+  const since = upstream ? hoursSinceFetch(repo, now) : null;
+  if (upstream && (since === null || since > STALE_FETCH_HOURS)) {
+    warnings.push(
+      'remote refs ' +
+        (since === null
+          ? 'were never fetched'
+          : 'were last fetched ' + Math.round(since) + 'h ago') +
+        ': a branch deleted on origin still looks pushed. Run git fetch --prune (or --fetch) first.',
+    );
+  }
   const live = parsed.entries.filter((e) => {
     if (e.expires >= today) return true;
     warnings.push('unsaved-ignore entry for ' + e.kind + ' ' + e.ref + ' expired ' + e.expires);
@@ -307,9 +435,17 @@ export function writeUnsavedSnapshot(path: string, reports: readonly UnsavedRepo
  */
 export function lookupPrsWithGh(repo: string): UnsavedPr[] | undefined {
   try {
+    // Every page, not the newest N: a repo with more PRs than one page reported false
+    // remote-no-pr rows (T14777 review).
     const out = execFileSync(
       'gh',
-      ['pr', 'list', '--state', 'all', '--limit', '1000', '--json', 'headRefName,state'],
+      [
+        'api',
+        '--paginate',
+        'repos/{owner}/{repo}/pulls?state=all&per_page=100',
+        '--jq',
+        '.[] | [.head.ref, (if .merged_at != null then "MERGED" elif .state == "open" then "OPEN" else "CLOSED" end)] | @tsv',
+      ],
       {
         cwd: repo,
         encoding: 'utf-8',
@@ -318,12 +454,48 @@ export function lookupPrsWithGh(repo: string): UnsavedPr[] | undefined {
         maxBuffer: 64 * 1024 * 1024,
       },
     );
-    const parsed = JSON.parse(out) as Array<{ headRefName: string; state: string }>;
-    return parsed.map((p) => ({
-      headRefName: p.headRefName,
-      state: p.state === 'MERGED' ? 'MERGED' : p.state === 'OPEN' ? 'OPEN' : 'CLOSED',
-    }));
+    return parseGhPrTsv(out);
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Parse the tab-separated `head<TAB>STATE` lines {@link lookupPrsWithGh} reads.
+ *
+ * @param out - gh api output.
+ * @returns One PR per line.
+ */
+export function parseGhPrTsv(out: string): UnsavedPr[] {
+  return lines(out.trimEnd()).map((l) => {
+    const [head, state] = l.split('\t');
+    return {
+      headRefName: head ?? '',
+      state: state === 'MERGED' ? 'MERGED' : state === 'OPEN' ? 'OPEN' : 'CLOSED',
+    };
+  });
+}
+
+/**
+ * Human lines for a sweep: every row with its save command, then every warning (T14777).
+ *
+ * @param reports - Sweep results.
+ * @returns Lines to print.
+ */
+export function formatUnsavedHuman(reports: readonly UnsavedReport[]): string[] {
+  const out: string[] = [];
+  const total = reports.reduce((n, r) => n + r.rows.length, 0);
+  out.push(total === 0 ? 'Nothing unsaved.' : total + ' unsaved item(s):');
+  for (const r of reports) {
+    for (const row of r.rows) {
+      out.push('  ' + row.kind + ' ' + row.ref + ' — ' + row.detail);
+      out.push('    save: ' + row.save);
+    }
+    for (const w of r.warnings) out.push('  warning (' + r.repo + '): ' + w);
+    if (r.ignored.length > 0)
+      out.push('  ' + r.ignored.length + ' row(s) hidden by .cleo/unsaved-ignore');
+    if (r.remoteNoPr === 'skipped')
+      out.push('  note (' + r.repo + '): remote branches not checked (no origin default branch, or gh unavailable)');
+  }
+  return out;
 }

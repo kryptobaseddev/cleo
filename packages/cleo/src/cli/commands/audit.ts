@@ -24,9 +24,17 @@
  * @adr ADR-051
  */
 
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { reconstructLineage } from '@cleocode/core/audit/reconstruct';
-import { lookupPrsWithGh, scanUnsaved, writeUnsavedSnapshot } from '@cleocode/core/audit/unsaved';
+import {
+  formatUnsavedHuman,
+  lookupPrsWithGh,
+  scanUnsaved,
+  type UnsavedReport,
+  UnsavedScanError,
+  writeUnsavedSnapshot,
+} from '@cleocode/core/audit/unsaved';
 import { resolveOrCwd, resolveStoreCleoDir } from '@cleocode/core/paths.js';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { renderAuditReconstruct } from '@cleocode/core/render/orchestration/audit-reconstruct';
@@ -135,6 +143,22 @@ const reconstructCommand = defineCommand({
  *
  * @task T14777
  */
+/** --fetch: refresh origin's refs so a branch deleted there no longer looks pushed. */
+function fetchRemote(root: string): void {
+  try {
+    execFileSync('git', ['-C', root, 'fetch', '--prune', '--quiet', 'origin'], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      timeout: 120_000,
+    });
+  } catch (err) {
+    const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+    throw new UnsavedScanError(
+      'git fetch --prune origin failed in ' + root + (stderr ? ': ' + stderr.split('\n')[0] : ''),
+      'check the network and credentials for origin, or run without --fetch',
+    );
+  }
+}
+
 const unsavedCommand = defineCommand({
   meta: {
     name: 'unsaved',
@@ -160,6 +184,12 @@ const unsavedCommand = defineCommand({
       type: 'string',
       description: 'Snapshot path written with --json (default .cleo/audit/unsaved.json)',
     },
+    fetch: {
+      type: 'boolean',
+      description:
+        'Run git fetch --prune origin first, so a branch deleted on origin no longer looks pushed (the only write this command makes)',
+      default: false,
+    },
   },
   async run({ args }) {
     const roots: string[] = [];
@@ -169,7 +199,21 @@ const unsavedCommand = defineCommand({
     } else {
       roots.push(args['repo-root'] ?? getProjectRoot(resolveOrCwd()) ?? resolveOrCwd());
     }
-    const reports = roots.map((root) => scanUnsaved(root, { prs: lookupPrsWithGh(root) }));
+    let reports: UnsavedReport[];
+    try {
+      reports = roots.map((root) => {
+        if (args.fetch) fetchRemote(root);
+        return scanUnsaved(root, { prs: lookupPrsWithGh(root) });
+      });
+    } catch (err) {
+      // A sweep that could not look must never read as "nothing unsaved" (T14777).
+      if (err instanceof UnsavedScanError) {
+        process.exitCode = 2;
+        cliError(err.message, 2, { name: err.code, fix: err.fix }, { operation: 'audit.unsaved' });
+        return;
+      }
+      throw err;
+    }
     const total = reports.reduce((n, r) => n + r.rows.length, 0);
     if (args.json) {
       const out =
@@ -177,16 +221,12 @@ const unsavedCommand = defineCommand({
       writeUnsavedSnapshot(out, reports);
     }
     if (total > 0) process.exitCode = 1;
-    const summary = reports.flatMap((r) =>
-      r.rows.map((row) => row.kind + ' ' + row.ref + ' — ' + row.detail + ' → ' + row.save),
-    );
     cliOutput(
       { total, reports },
       {
         command: 'audit-unsaved',
         operation: 'audit.unsaved',
-        message:
-          total === 0 ? 'Nothing unsaved.' : total + ' unsaved item(s):\n' + summary.join('\n'),
+        message: formatUnsavedHuman(reports).join('\n'),
       },
     );
   },

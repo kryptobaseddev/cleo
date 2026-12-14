@@ -5,8 +5,15 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { parseUnsavedIgnore, scanUnsaved, writeUnsavedSnapshot } from '../unsaved.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  formatUnsavedHuman,
+  parseGhPrTsv,
+  parseUnsavedIgnore,
+  scanUnsaved,
+  UnsavedScanError,
+  writeUnsavedSnapshot,
+} from '../unsaved.js';
 
 let base: string;
 let repo: string;
@@ -140,5 +147,94 @@ describe('scanUnsaved (T14777)', () => {
     const doc = JSON.parse(readFileSync(out, 'utf-8'));
     expect(doc.schema).toBe('cleo.unsaved.v1');
     expect(doc.reports).toHaveLength(1);
+  });
+});
+
+describe('scanUnsaved never reports "nothing unsaved" when it could not look (T14777 review)', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('blocker 1: git missing from PATH throws instead of exiting clean', () => {
+    git(repo, 'checkout', '-q', '-b', 'feat/unpushed');
+    commit(repo, 'u.txt', 'u\n', 'unpushed work');
+    const empty = join(base, 'no-git-bin');
+    mkdirSync(empty);
+    vi.stubEnv('PATH', empty);
+    expect(() => scanUnsaved(repo, { prs: [] })).toThrow(UnsavedScanError);
+    vi.unstubAllEnvs();
+    expect(scanUnsaved(repo, { prs: [] }).rows.map((r) => r.ref)).toContain('feat/unpushed');
+  });
+
+  it('blocker 1: a --repo-root outside any git repository throws', () => {
+    const plain = mkdtempSync(join(tmpdir(), 'unsaved-plain-'));
+    try {
+      vi.stubEnv('GIT_CEILING_DIRECTORIES', tmpdir());
+      expect(() => scanUnsaved(plain)).toThrow(/not inside a git repository/);
+    } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
+
+  it('blocker 2: a prunable detached worktree whose folder is gone still reports its commits', () => {
+    const det = join(base, 'wt-gone');
+    git(repo, 'worktree', 'add', '-q', '--detach', det, 'main');
+    commit(det, 'g.txt', 'g\n', 'work in a folder about to vanish');
+    const sha = git(det, 'rev-parse', 'HEAD');
+    rmSync(det, { recursive: true, force: true });
+    const rows = scanUnsaved(repo, { prs: [] }).rows.filter((r) => r.kind === 'detached-commits');
+    expect(rows.map((r) => r.ref)).toEqual([sha.slice(0, 12)]);
+    expect(rows[0]?.detail).toContain('folder missing');
+    expect(rows[0]?.save).toContain('git branch rescue/');
+  });
+
+  it('blocker 3: a cherry that fails (dangling origin/HEAD) throws instead of hiding the branch', () => {
+    git(repo, 'checkout', '-q', '-b', 'feat/hidden');
+    commit(repo, 'h.txt', 'h\n', 'would be hidden');
+    git(repo, 'checkout', '-q', 'main');
+    git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/gone');
+    let caught: unknown;
+    try {
+      scanUnsaved(repo, { prs: [] });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(UnsavedScanError);
+    expect((caught as UnsavedScanError).message).toContain('origin/gone');
+    expect((caught as UnsavedScanError).fix).toContain('set-head origin');
+  });
+});
+
+describe('scanUnsaved review follow-ups (T14777)', () => {
+  it('a dirty detached worktree is saved on a new branch, never push -u origin HEAD', () => {
+    const det = join(base, 'wt-det-dirty');
+    git(repo, 'worktree', 'add', '-q', '--detach', det, 'main');
+    writeFileSync(join(det, 'wip.txt'), 'wip\n');
+    const row = scanUnsaved(repo).rows.find((r) => r.kind === 'dirty-worktree' && r.ref === det);
+    expect(row?.save).toContain('switch -c rescue/wip-');
+    expect(row?.save).not.toContain('push -u origin HEAD');
+  });
+
+  it('warns when remote refs were never fetched, and not after a fetch', () => {
+    expect(scanUnsaved(repo).warnings.join(' ')).toContain('never fetched');
+    git(repo, 'fetch', '-q', 'origin');
+    expect(scanUnsaved(repo).warnings.join(' ')).not.toContain('fetched');
+  });
+
+  it('parses every gh api page line into PRs', () => {
+    expect(parseGhPrTsv('a\tOPEN\nb\tMERGED\nc\tCLOSED\n')).toEqual([
+      { headRefName: 'a', state: 'OPEN' },
+      { headRefName: 'b', state: 'MERGED' },
+      { headRefName: 'c', state: 'CLOSED' },
+    ]);
+  });
+
+  it('human output prints every row, its save command and every warning', () => {
+    git(repo, 'checkout', '-q', '-b', 'feat/h');
+    commit(repo, 'h2.txt', 'h\n', 'h');
+    git(repo, 'checkout', '-q', 'main');
+    const report = scanUnsaved(repo);
+    const text = formatUnsavedHuman([report]).join('\n');
+    expect(text).toContain('unpushed-branch feat/h');
+    expect(text).toContain('save: git push -u origin feat/h');
+    expect(text).toContain('warning (');
   });
 });

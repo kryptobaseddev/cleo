@@ -151,6 +151,7 @@ function humanRenderers(): Record<string, HumanRenderer> {
 
     // Audit subcommand renderers (T1729)
     'audit-reconstruct': r.renderAuditReconstruct,
+    'audit-unsaved': r.renderAuditUnsaved,
 
     // Schema command renderer (T1729)
     schema: r.renderSchemaCommand,
