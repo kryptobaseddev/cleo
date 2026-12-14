@@ -39,7 +39,10 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { HostPresenceAgent } from '@cleocode/core/cloud/nexus-host-presence.js';
+import {
+  agentMbxRelayCandidates,
+  type HostPresenceAgent,
+} from '@cleocode/core/cloud/nexus-host-presence.js';
 import type { CleoRpcCaller, CleoRpcListenerLogRecord } from '@cleocode/runtime/gateway/mcp';
 import {
   type AgentMbxRelayModule,
@@ -394,32 +397,8 @@ export function readKeyPairFile(path: string): RelayDirectKeyPair {
   };
 }
 
-/**
- * Candidate specifiers for `agentmbx/relay` (agentmbx >= 0.5.65), like
- * {@link agentMbxCoreCandidates}: CLEO_AGENTMBX_RELAY, the bare package, then the
- * package the agentmbx setup launcher runs.
- *
- * @param env - Environment.
- * @param home - Home directory.
- * @param read - Reads the launcher (tests inject).
- * @returns Import specifiers.
- */
-export function agentMbxRelayCandidates(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  home: string = homedir(),
-  read: (path: string) => string | null = (p) => (existsSync(p) ? readFileSync(p, 'utf8') : null),
-): string[] {
-  const out: string[] = [];
-  const override = env['CLEO_AGENTMBX_RELAY']?.trim();
-  if (override) out.push(override.startsWith('/') ? pathToFileURL(override).href : override);
-  out.push('agentmbx/relay');
-  const launcher = read(join(home, '.local', 'share', 'agentmbx', 'bin', 'agentmbx'));
-  const entry = launcher?.match(/^AGENTMBX_ENTRY='([^']+)'$/m)?.[1];
-  if (entry?.startsWith('/')) {
-    out.push(pathToFileURL(join(dirname(dirname(entry)), 'dist', 'relay-stateless.js')).href);
-  }
-  return out;
-}
+/** Candidate specifiers for `agentmbx/relay`; moved to core with the spawn-time presence post (T14884). */
+export { agentMbxRelayCandidates };
 
 /** Load agentmbx/relay from the first candidate that has the stateless client. */
 async function loadAgentMbxRelay(): Promise<AgentMbxRelayModule> {

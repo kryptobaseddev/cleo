@@ -20,8 +20,20 @@
  * Only names, harness and status leave the host: never a session id, path,
  * description or key. No function here logs a signature, nonce or body.
  *
+ * {@link registerWorkerPresence} is the one-shot form `orchestrate spawn`
+ * uses for a worker it just started (AC3): signed with the same enrolled host
+ * key the listener uses, named by the listener's relay-direct env
+ * ({@link HOST_PRESENCE_ENROLMENT_ENV}, {@link HOST_PRESENCE_KEY_FILE_ENV}).
+ * Without that env it makes no call.
+ *
  * @task T14884
  */
+
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
 
 /** Cadence of a presence post. */
 export const HOST_PRESENCE_INTERVAL_MS = 60_000;
@@ -260,4 +272,208 @@ export function startHostPresenceLoop(o: HostPresenceLoopOptions): { done: Promi
   };
   void tick();
   return { done };
+}
+
+// ---- one-shot worker registration (orchestrate spawn, AC3) ---------------------------------------------------
+
+/** Host enrolment id env (`cleo cloud listen --enrolment`). */
+export const HOST_PRESENCE_ENROLMENT_ENV = 'CLEO_RPC_ENROLMENT_ID';
+
+/** Enrolled Ed25519 host key file env (`cleo cloud listen --host-key-file`). */
+export const HOST_PRESENCE_KEY_FILE_ENV = 'CLEO_RPC_HOST_KEY_FILE';
+
+/** Longest a spawn waits for its presence post. */
+export const WORKER_PRESENCE_TIMEOUT_MS = 3_000;
+
+/** Signs a UTF-8 message with the enrolled host key; returns base64 or base64url. */
+export type HostPresenceSigner = (message: string) => string | Promise<string>;
+
+/**
+ * Whether this host can post presence: its enrolment id and host key file are
+ * both set (the relay-direct listener's env).
+ *
+ * @param env - Environment.
+ * @returns True when both are set.
+ */
+export function hostPresenceEnrolled(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return Boolean(
+    env[HOST_PRESENCE_ENROLMENT_ENV]?.trim() && env[HOST_PRESENCE_KEY_FILE_ENV]?.trim(),
+  );
+}
+
+/**
+ * Candidate specifiers for `agentmbx/relay` (agentmbx >= 0.5.65):
+ * `CLEO_AGENTMBX_RELAY`, the bare package, then the package the agentmbx setup
+ * launcher runs.
+ *
+ * @param env - Environment.
+ * @param home - Home directory.
+ * @param read - Reads the launcher (tests inject).
+ * @returns Import specifiers.
+ */
+export function agentMbxRelayCandidates(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home: string = homedir(),
+  read: (path: string) => string | null = (p) => (existsSync(p) ? readFileSync(p, 'utf8') : null),
+): string[] {
+  const out: string[] = [];
+  const override = env['CLEO_AGENTMBX_RELAY']?.trim();
+  if (override) out.push(override.startsWith('/') ? pathToFileURL(override).href : override);
+  out.push('agentmbx/relay');
+  const launcher = read(join(home, '.local', 'share', 'agentmbx', 'bin', 'agentmbx'));
+  const entry = launcher?.match(/^AGENTMBX_ENTRY='([^']+)'$/m)?.[1];
+  if (entry?.startsWith('/')) {
+    out.push(pathToFileURL(join(dirname(dirname(entry)), 'dist', 'relay-stateless.js')).href);
+  }
+  return out;
+}
+
+/** The `agentmbx/relay` export this module signs with. */
+interface RelayHostSignerModule {
+  hostSigner(key: { privateKey: string; publicKey?: string }): {
+    sign(message: string): string | Promise<string>;
+  };
+}
+
+/**
+ * The enrolled host key's signer: the key file must be JSON
+ * `{privateKey, publicKey?}` readable only by its owner, signed through
+ * agentmbx's `hostSigner` (the listener's signer).
+ *
+ * @param keyFile - Host key file path.
+ * @param env - Environment (relay override).
+ * @returns The signer.
+ * @throws Error naming the failure (never the key) when the file or relay is unusable.
+ */
+export async function loadHostPresenceSigner(
+  keyFile: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<HostPresenceSigner> {
+  if ((statSync(keyFile).mode & 0o077) !== 0) {
+    // @sync-invariant none:local-only host key file check; registerWorkerPresence catches it
+    throw new Error('host key file is readable by others');
+  }
+  const parsed = JSON.parse(readFileSync(keyFile, 'utf8')) as {
+    privateKey?: unknown;
+    publicKey?: unknown;
+  } | null;
+  if (typeof parsed?.privateKey !== 'string') {
+    // @sync-invariant none:local-only host key file check; registerWorkerPresence catches it
+    throw new Error('host key file has no privateKey');
+  }
+  const key = {
+    privateKey: parsed.privateKey,
+    ...(typeof parsed.publicKey === 'string' ? { publicKey: parsed.publicKey } : {}),
+  };
+  for (const spec of agentMbxRelayCandidates(env)) {
+    try {
+      const mod = (await import(spec)) as Partial<RelayHostSignerModule>;
+      if (typeof mod.hostSigner === 'function') {
+        const signer = mod.hostSigner(key);
+        return (m) => signer.sign(m);
+      }
+    } catch {
+      // try the next candidate
+    }
+  }
+  // @sync-invariant none:local-only no relay signer; registerWorkerPresence catches it
+  throw new Error('agentmbx/relay is not installed');
+}
+
+/**
+ * The Nexus API origin a presence post goes to: `https:`, or `http:` on a
+ * loopback host, with no credentials (as `resolveNexusApiUrl` accepts).
+ *
+ * @param raw - API URL; default the production API.
+ * @returns The origin, or `null` when the URL is not acceptable.
+ */
+function presenceApiOrigin(raw: string | undefined): string | null {
+  try {
+    const u = new URL((raw ?? NEXUS_DEFAULT_API_URL).trim());
+    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+    if (u.username || u.password) return null;
+    return u.protocol === 'https:' || (u.protocol === 'http:' && loopback) ? u.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Options of {@link registerWorkerPresence}. */
+export interface WorkerPresenceOptions {
+  /** Environment; default `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>;
+  /** API URL; default `$CLEO_NEXUS_API_URL`, else the production API. */
+  apiUrl?: string;
+  /** Builds the host signer (tests inject); default {@link loadHostPresenceSigner}. */
+  loadSigner?: (keyFile: string) => Promise<HostPresenceSigner>;
+  fetch?: HostPresenceFetch;
+  /** Longest wait; default {@link WORKER_PRESENCE_TIMEOUT_MS}. */
+  timeoutMs?: number;
+}
+
+/** Outcome of {@link registerWorkerPresence}; carries no key, signature or body. */
+export type WorkerPresenceResult =
+  | { posted: true; name: string; harness?: string }
+  | { posted: false; reason: string; status?: number };
+
+/**
+ * Post one presence row for a worker `orchestrate spawn` just started, so the
+ * hub directory lists its mailbox with its harness before the listener's next
+ * 60-second post (which keeps it listed while the worker holds the mailbox).
+ * Best effort: never throws, and makes no call when the host has no presence
+ * enrolment ({@link hostPresenceEnrolled}).
+ *
+ * @param agent - Worker mailbox, harness and status.
+ * @param o - Environment and test overrides.
+ * @returns Whether the row was posted, or why not.
+ */
+export async function registerWorkerPresence(
+  agent: HostPresenceAgent,
+  o: WorkerPresenceOptions = {},
+): Promise<WorkerPresenceResult> {
+  const env = o.env ?? process.env;
+  if (!hostPresenceEnrolled(env)) return { posted: false, reason: 'no-host-enrolment' };
+  const body = buildHostPresenceBody([agent]);
+  const row = body.agents[0];
+  if (!row) return { posted: false, reason: 'invalid-name' };
+  const attempt = async (): Promise<WorkerPresenceResult> => {
+    const apiUrl = presenceApiOrigin(o.apiUrl ?? env['CLEO_NEXUS_API_URL']);
+    if (!apiUrl) return { posted: false, reason: 'api-url' };
+    let sign: HostPresenceSigner;
+    try {
+      const keyFile = (env[HOST_PRESENCE_KEY_FILE_ENV] ?? '').trim();
+      sign = await (o.loadSigner ?? ((f) => loadHostPresenceSigner(f, env)))(keyFile);
+    } catch {
+      return { posted: false, reason: 'host-key' };
+    }
+    const r = await postHostPresence(
+      {
+        apiUrl,
+        enrolmentId: (env[HOST_PRESENCE_ENROLMENT_ENV] ?? '').trim(),
+        sign,
+        ...(o.fetch ? { fetch: o.fetch } : {}),
+      },
+      body,
+    );
+    return r.ok
+      ? { posted: true, name: row.name, ...(row.harness ? { harness: row.harness } : {}) }
+      : { posted: false, reason: r.reason, status: r.status };
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<WorkerPresenceResult>((resolve) => {
+    timer = setTimeout(
+      () => resolve({ posted: false, reason: 'timeout' }),
+      o.timeoutMs ?? WORKER_PRESENCE_TIMEOUT_MS,
+    );
+  });
+  try {
+    return await Promise.race([
+      attempt().catch(() => ({ posted: false as const, reason: 'error' })),
+      timeout,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }

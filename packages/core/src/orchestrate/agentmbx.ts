@@ -577,6 +577,18 @@ export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<
 }
 
 /**
+ * The AgentMBX mailbox of the worker `orchestrate spawn` starts for a task
+ * (`t123-worker`): named in its prompt and posted to the hub directory (T14884).
+ *
+ * @param taskId - Task id.
+ * @returns A {@link MBX_NAME}, or `null` when the task id cannot form one.
+ */
+export function workerMailboxName(taskId: string): string | null {
+  const name = `${taskId.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-worker`.slice(0, 40);
+  return MBX_NAME.test(name) ? name : null;
+}
+
+/**
  * A registerable project or epic mailbox, capped at AgentMBX's 40 characters.
  * The hash covers untruncated inputs so normalization and truncation retain
  * distinct project/epic identities.
