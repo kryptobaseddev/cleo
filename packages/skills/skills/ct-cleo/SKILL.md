@@ -2,14 +2,14 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.34.0
+  version: 2.35.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/session.ts
     - packages/cleo/src/cli/commands/focus.ts
     - packages/cleo/src/cli/commands/sticky.ts
-  lastReviewed: 2026-12-06
+  lastReviewed: 2026-12-13
   stability: stable
 ---
 
@@ -150,6 +150,7 @@ Unattributed mutations warn on stderr; `session status` / `briefing` label a gue
 |------|---------|
 | Start session | `cleo session status` → `cleo briefing` |
 | End session (from another terminal) | `cleo session end --session <id>` |
+| Store too big (`cleo doctor` store_size warns) | `cleo session archive [--dry-run] [--vacuum]`; undo: `cleo session archive-restore <file>` |
 | Find work | `cleo next` → `cleo focus <id>` |
 | Search tasks | `cleo find "query"` |
 | Complete task | PR: `Closes: T### AC1,AC2` in the body, merge on green; the sweep closes it. No PR: `cleo done T### --plan` → `cleo verify …` → `cleo complete T###` |

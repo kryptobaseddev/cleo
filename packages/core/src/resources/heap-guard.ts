@@ -87,6 +87,7 @@ export function assertHeapHeadroom(input: {
   const headroom = heapHeadroom(input.storedBytes, input.reading);
   if (headroom.fits) return;
   const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
+  // @sync-invariant none:local-only a process heap limit is local; nothing is written
   throw new CleoError(
     ExitCode.GENERAL_ERROR,
     `${input.operation} would need about ${mb(headroom.projectedBytes)} MB of heap but only ` +

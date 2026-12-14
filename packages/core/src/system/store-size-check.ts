@@ -16,9 +16,9 @@
 
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { getTableName } from 'drizzle-orm';
 import { planSessionPayloadArchive } from '../sessions/session-payload-archive.js';
+import { type CleoDbSnapshotHandle, openCleoDbSnapshot } from '../store/open-cleo-db.js';
 import * as schema from '../store/tasks-schema.js';
 import type { DoctorCheck, HealthCheck } from './health.js';
 
@@ -61,9 +61,10 @@ export async function checkStoreSize(
   } catch {
     return { check: 'store_size', status: 'ok', message: 'No cleo.db yet' };
   }
-  let native: DatabaseSync | undefined;
+  let snapshot: CleoDbSnapshotHandle | undefined;
   try {
-    native = new DatabaseSync(dbPath, { readOnly: true });
+    snapshot = openCleoDbSnapshot(dbPath, { readOnly: true });
+    const native = snapshot.db;
     const S = getTableName(schema.sessions);
     const H = getTableName(schema.sessionHandoffEntries);
     const sessions = native
@@ -120,7 +121,7 @@ export async function checkStoreSize(
       message: `store size check failed: ${err instanceof Error ? err.message : String(err)}`,
     };
   } finally {
-    native?.close();
+    snapshot?.close();
   }
 }
 

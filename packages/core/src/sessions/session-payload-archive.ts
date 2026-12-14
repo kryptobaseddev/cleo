@@ -138,6 +138,7 @@ export async function archiveSessionPayloads(
 ): Promise<ArchiveSessionPayloadsResult> {
   await getDb(projectRoot);
   const native = getNativeTasksDb(projectRoot);
+  // @sync-invariant none:local-only a missing local handle; nothing has been written
   if (!native) throw new Error('cleo.db is not open for this project');
   const S = getTableName(schema.sessions);
   const now = options.now ?? new Date();
@@ -239,6 +240,7 @@ export async function restoreSessionPayloads(
 ): Promise<RestoreSessionPayloadsResult> {
   await getDb(projectRoot);
   const native = getNativeTasksDb(projectRoot);
+  // @sync-invariant none:local-only a missing local handle; nothing has been written
   if (!native) throw new Error('cleo.db is not open for this project');
   const S = getTableName(schema.sessions);
   const absFile = resolve(projectRoot, file);
