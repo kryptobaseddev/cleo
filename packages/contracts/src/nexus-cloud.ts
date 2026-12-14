@@ -518,6 +518,8 @@ export interface CloudStatusHolder {
   fresh: boolean;
   /** This machine's own device. */
   thisDevice: boolean;
+  /** When the replica last synced, or `null` (T13717); absent from older results. */
+  lastSyncAt?: string | null;
 }
 
 export interface CloudStatusResult {
@@ -721,6 +723,10 @@ export interface CloudStatusGlobalStore {
   presenceAt: string | null;
   /** Devices with a global store attached to the account. */
   devices: number;
+  /** The home stream's head, when the server reports it (T13717); absent or `null` otherwise. */
+  stream?: { streamId: string; headSeq: number } | null;
+  /** Each attached device's last sync, from the same list (T13717). */
+  deviceSync?: ReadonlyArray<{ deviceId: string; lastSyncAt: string | null }>;
 }
 
 /** `details` of the `E_NEXUS_UNREACHABLE` failure of `cleo cloud status` (§4.4 "Offline"). */

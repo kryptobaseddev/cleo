@@ -275,3 +275,45 @@ describe('cloud status sync block: live facts, no stale slice text (T13717)', ()
     expect(behind?.lag.known).toBe(false);
   });
 });
+
+describe('withServerFacts: several streams, devices and the home head (T13717)', () => {
+  type Sync = Parameters<typeof withServerFacts>[0];
+  const mk = (stream: string, scope: 'project' | 'global') =>
+    ({
+      scope,
+      stream,
+      unsentOps: { known: true as const, value: 0 },
+      lastPulledSeq: { known: true as const, value: 4 },
+      serverHeadSeq: { known: false as const, needs: 'server' as const, reason: 'x' },
+      devices: { known: false as const, needs: 'server' as const, reason: 'x' },
+      lag: { known: false as const, needs: 'server' as const, reason: 'x' },
+    }) as unknown as Sync['streams'][number];
+
+  it("fills the global store head and each stream's devices from its own facts", () => {
+    const sync = {
+      streams: [mk('project:p1', 'project'), mk('home:u1', 'global')],
+      partial: true,
+    } as unknown as Sync;
+    const out = withServerFacts(sync, [
+      { streamId: 'project:p1', headSeq: 6, devices: [{ deviceId: 'd1', lastSyncAt: 't1' }] },
+      { streamId: 'home:u1', headSeq: 4, devices: [{ deviceId: 'd1', lastSyncAt: null }] },
+    ]);
+    const [project, global] = out.streams;
+    expect(project?.serverHeadSeq).toEqual({ known: true, value: 6 });
+    expect(project?.lag.known).toBe(false);
+    expect(project?.devices).toEqual({
+      known: true,
+      value: [{ deviceId: 'd1', lastSyncAt: 't1' }],
+    });
+    expect(global?.serverHeadSeq).toEqual({ known: true, value: 4 });
+    expect(global?.lag).toEqual({ known: true, value: { ops: 0, ms: 0 } });
+    expect(global?.devices.known).toBe(true);
+  });
+
+  it('a stream with no server facts keeps its reasons', () => {
+    const sync = { streams: [mk('home:u1', 'global')], partial: true } as unknown as Sync;
+    const out = withServerFacts(sync, [{ streamId: 'project:p1', headSeq: 6 }]);
+    expect(out.streams[0]?.serverHeadSeq.known).toBe(false);
+    expect(out.streams[0]?.devices.known).toBe(false);
+  });
+});

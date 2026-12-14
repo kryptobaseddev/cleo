@@ -111,6 +111,7 @@ async function holdersOf(
         deviceName: r.deviceName,
         replicaId: r.replicaId,
         presenceAt: r.presenceAt,
+        lastSyncAt: r.lastSyncAt,
         fresh:
           r.presenceAt !== null &&
           nowMs - Date.parse(r.presenceAt) <= NEXUS_PRESENCE_FRESH_SECONDS * 1000,
@@ -547,34 +548,50 @@ export async function readStoreSyncStream(
   };
 }
 
+/** What the server reports about one stream, for {@link withServerFacts} (T13717). */
+export interface ServerStreamFacts {
+  readonly streamId: string;
+  readonly headSeq: number;
+  /** Each device's last sync, when the server listed them. */
+  readonly devices?: ReadonlyArray<{
+    readonly deviceId: string;
+    readonly lastSyncAt: string | null;
+  }>;
+}
+
 /**
- * The sync block with the server's facts filled in for the stream the server
- * reported (T13717): its head, and lag when this store has pulled up to it.
- * Other streams keep their reasons. Pure.
+ * The sync block with the server's facts filled in for the streams the server
+ * reported (T13717): the head, the devices with their last sync, and a zero
+ * lag when the store has pulled to the head with nothing unsent. Other
+ * streams keep their reasons. Pure.
  *
  * @param sync - The local block from {@link readCloudSyncStatus}.
- * @param stream - The server's stream facts, or `null`.
- * @returns The block with `serverHeadSeq` (and a zero `lag` at head) known.
+ * @param facts - The server's facts for one stream, several, or `null`.
+ * @returns The block with the known server facts filled in.
  * @task T13717
  */
 export function withServerFacts(
   sync: CloudStatusSync,
-  stream: { readonly streamId: string; readonly headSeq: number } | null,
+  facts: ServerStreamFacts | readonly ServerStreamFacts[] | null,
 ): CloudStatusSync {
-  if (stream === null) return sync;
+  const list: readonly ServerStreamFacts[] =
+    facts === null ? [] : Array.isArray(facts) ? facts : [facts as ServerStreamFacts];
+  if (list.length === 0) return sync;
   return {
     ...sync,
     streams: sync.streams.map((s) => {
-      if (s.stream !== stream.streamId) return s;
+      const f = list.find((x) => x.streamId === s.stream);
+      if (f === undefined) return s;
       const pulled = s.lastPulledSeq.known ? s.lastPulledSeq.value : 0;
       const nothingUnsent = s.unsentOps.known && s.unsentOps.value === 0;
       // Lag is known only when it is zero: pulled to the head with nothing
       // waiting to send. A non-zero lag needs the oldest op's age, which this
       // status does not read, so it keeps its reason.
-      const atHead = pulled >= stream.headSeq && nothingUnsent;
+      const atHead = pulled >= f.headSeq && nothingUnsent;
       return {
         ...s,
-        serverHeadSeq: { known: true, value: stream.headSeq },
+        serverHeadSeq: { known: true, value: f.headSeq },
+        devices: f.devices ? { known: true, value: f.devices.map((d) => ({ ...d })) } : s.devices,
         lag: atHead ? { known: true, value: { ops: 0, ms: 0 } } : s.lag,
       };
     }),
@@ -1015,13 +1032,36 @@ export async function getNexusCloudStatus(
             warnings,
           )
         : undefined;
+    const global = await globalStoreOf(conn, warnings);
+    const serverFacts: ServerStreamFacts[] = [];
+    if (remote.stream) {
+      serverFacts.push({
+        streamId: remote.stream.streamId,
+        headSeq: remote.stream.headSeq,
+        ...(holders
+          ? {
+              devices: holders.map((h) => ({
+                deviceId: h.deviceId,
+                lastSyncAt: h.lastSyncAt ?? null,
+              })),
+            }
+          : {}),
+      });
+    }
+    if (global.stream) {
+      serverFacts.push({
+        streamId: global.stream.streamId,
+        headSeq: global.stream.headSeq,
+        ...(global.deviceSync ? { devices: global.deviceSync } : {}),
+      });
+    }
     return {
       verdict,
       summary: summaryOf(remote, local, project, isLocal),
       local,
       remote,
-      global: await globalStoreOf(conn, warnings),
-      ...(sync === undefined ? {} : { sync: withServerFacts(sync, remote.stream ?? null) }),
+      global,
+      ...(sync === undefined ? {} : { sync: withServerFacts(sync, serverFacts) }),
       ...(holders !== undefined ? { holders } : {}),
       warnings,
     };
@@ -1072,6 +1112,11 @@ async function globalStoreOf(
       replicaId: mine?.replicaId ?? null,
       presenceAt: mine?.presenceAt ?? null,
       devices: new Set(list.replicas.map((r) => r.deviceId)).size,
+      stream: list.stream ?? null,
+      deviceSync: list.replicas.map((r) => ({
+        deviceId: r.deviceId,
+        lastSyncAt: r.lastSyncAt ?? null,
+      })),
     };
   } catch (err) {
     warnings.push({
