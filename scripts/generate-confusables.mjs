@@ -12,7 +12,27 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-// Only when run as a command, so the test can import renderConfusables.
+/**
+ * Quote a string the way biome formats it (single quotes unless that needs more escapes), so the
+ * generated module is already in its committed, formatted shape and needs no formatter pass.
+ *
+ * @param {string} value - The string to quote.
+ * @returns {string} The quoted literal.
+ */
+function quote(value) {
+  const singles = value.split("'").length - 1;
+  const doubles = value.split('"').length - 1;
+  const q = singles > doubles ? '"' : "'";
+  const body = JSON.stringify(value).slice(1, -1).replaceAll('"', '"');
+  return q + (q === "'" ? body.replaceAll("'", "'") : body.replaceAll('"', '"')) + q;
+}
+
+/** One export const line, wrapped after the equals sign when it is longer than biome's 100 columns. */
+function declaration(head, literal) {
+  const line = head + ' = ' + literal + ';';
+  return line.length > 100 ? head + ' =' + '\n' + '  ' + literal + ';' : line;
+}
+
 /**
  * Render the generated module for a confusables.txt (T14885). Exported so the test can
  * check the committed table is exactly this generator's output.
@@ -44,21 +64,22 @@ export function renderConfusables(raw) {
     `// Version: ${version}; Date: ${date}; sha256: ${sha256}; entries: ${pairs.length}`,
     '',
     '/** The UTS #39 confusables.txt version this table was generated from. */',
-    `export const CONFUSABLES_VERSION = ${JSON.stringify(version)};`,
+    declaration('export const CONFUSABLES_VERSION', quote(version)),
     '',
     '/** sha256 of the confusables.txt this table was generated from. */',
-    `export const CONFUSABLES_SOURCE_SHA256 = ${JSON.stringify(sha256)};`,
+    declaration('export const CONFUSABLES_SOURCE_SHA256', quote(sha256)),
     '',
     '/**',
     ' * One line per non-ASCII single-code-point source: the source character, then its prototype.',
     ' * Parsed lazily on first use, so the table costs nothing until a handle is folded.',
     ' */',
-    `export const CONFUSABLES_DATA: string = ${JSON.stringify(data)};`,
+    declaration('export const CONFUSABLES_DATA: string', quote(data)),
     '',
   ].join('\n');
   return out;
 }
 
+// Only when run as a command, so the test can import renderConfusables.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const source = process.argv[2];
   if (!source) {

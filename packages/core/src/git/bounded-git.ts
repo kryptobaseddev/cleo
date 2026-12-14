@@ -254,11 +254,32 @@ export function killTree(child: ChildProcess, sync: boolean): void {
       if (sync) spawnSync('taskkill', args, { stdio: 'ignore', windowsHide: true });
       else spawn('taskkill', args, { stdio: 'ignore', windowsHide: true }).unref();
     } else {
-      loadSafeSignal().killProcessGroup(pid, 'SIGKILL');
+      let guard: typeof import('../resources/safe-signal.js');
+      try {
+        guard = loadSafeSignal();
+      } catch (err) {
+        // The guard could not load (T14909): say so, and still stop the child itself. The group is
+        // not signalled without the guard, but the git child must not outlive the call.
+        reportGuardLoadFailure(err);
+        child.kill('SIGKILL');
+        return;
+      }
+      guard.killProcessGroup(pid, 'SIGKILL');
     }
   } catch {
     // Already gone.
   }
+}
+
+let guardLoadFailureReported = false;
+function reportGuardLoadFailure(err: unknown): void {
+  if (guardLoadFailureReported) return;
+  guardLoadFailureReported = true;
+  process.stderr.write(
+    '[cleo:bounded-git] safe-signal guard failed to load; killing the git child only, not its group: ' +
+      (err instanceof Error ? err.message : String(err)) +
+      '\n',
+  );
 }
 
 /**
@@ -314,8 +335,9 @@ function track(child: ChildProcess): void {
   if (process.platform !== 'win32') {
     try {
       loadSafeSignal();
-    } catch {
-      // retried at kill time
+    } catch (err) {
+      // Retried at kill time, where a second failure still stops the child.
+      reportGuardLoadFailure(err);
     }
   }
   installHooks();

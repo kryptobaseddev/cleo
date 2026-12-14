@@ -60,7 +60,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { timingsFromVitestReport } from './ci-duration-shards.mjs';
 
 /** Label of the issues that make up the quarantine. */
@@ -553,27 +553,131 @@ export const UNHANDLED_LINE = /Unhandled (Errors?|Rejection)|^\s*Errors\s+\d+\s+
 const plain = (/** @type {string} */ line) => line.replace(/\x1b\[[0-9;]*m/g, '');
 
 /**
- * Run vitest once; tee its output to `log` when given.
+ * Silence (ms) after which a vitest run is declared hung (T14902). Every test
+ * file prints a line when it finishes, and one file is bounded by testTimeout
+ * and hookTimeout (2 min each) per test, so ten quiet minutes is a hang. Before
+ * this a hung shard sat until the 55-minute job timeout, which also discarded
+ * the job log (T14776 shard 6, T14864 shard 2).
+ */
+export const HANG_SILENCE_MS = Number(process.env.FLAKY_HANG_SILENCE_MS) || 10 * 60_000;
+
+/** How often (ms) the watchdog looks at the clock. */
+/**
+ * Whether the group led by pid may be signalled (T14915): an integer above 1 that is not this
+ * process. The detached child leads its own group; anything else (an unset or stale pid) must not
+ * turn into a SIGKILL to the runner's own group. Mirrors canSignalGroup in core's safe-signal.ts,
+ * which a plain .mjs script cannot import.
  *
- * @param {readonly string[]} command - Executable and leading args (`pnpm exec vitest run`).
+ * @param {number | undefined} pid - The group leader's pid.
+ * @returns {boolean} Whether process.kill(-pid, sig) is safe to send.
+ */
+export function canSignalGroup(pid) {
+  return Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+}
+
+const HANG_POLL_MS = Number(process.env.FLAKY_HANG_POLL_MS) || 15_000;
+
+/** The reporter that names the test files in flight when vitest goes silent. */
+const HANG_REPORTER = fileURLToPath(new URL('./vitest-hang-reporter.mjs', import.meta.url));
+
+/** Free-memory fraction below which the runner is starved (T14902: "lost communication" shards). */
+export const MEMORY_FLOOR = Number(process.env.FLAKY_MEMORY_FLOOR) || 0.04;
+
+/** Consecutive low-memory polls before the run is killed. */
+const MEMORY_POLLS = Number(process.env.FLAKY_MEMORY_POLLS) || 3;
+
+/**
+ * MemAvailable / MemTotal from a /proc/meminfo-style file, or null where there is none
+ * (macOS, Windows). FLAKY_MEMINFO_FILE names a stand-in, for tests.
+ */
+export function freeMemoryFraction(file = process.env.FLAKY_MEMINFO_FILE || '/proc/meminfo') {
+  try {
+    const text = readFileSync(file, 'utf8');
+    const total = Number(/MemTotal:\s+(\d+)/.exec(text)?.[1]);
+    const avail = Number(/MemAvailable:\s+(\d+)/.exec(text)?.[1]);
+    return total > 0 && Number.isFinite(avail) ? avail / total : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What to print when vitest hung: the test files still running (from the hang
+ * reporter's state file) and the process table, so the log names the culprit.
+ *
+ * @param {string} stateFile
+ * @param {number} silentMs
+ */
+export function describeHang(stateFile, silentMs, reason = '') {
+  const lines = [
+    reason
+      ? '::error::vitest was killed as hung: ' + reason
+      : '::error::vitest printed nothing for ' +
+        Math.round(silentMs / 1000) +
+        's and was killed as hung.',
+  ];
+  try {
+    const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+    const running = Array.isArray(state.running) ? state.running : [];
+    if (running.length === 0)
+      lines.push(
+        'No test file was running (a hang outside any file: setup, teardown or the pool).',
+      );
+    for (const r of running)
+      lines.push(
+        'Still running after ' + Math.round((Date.now() - r.startedAt) / 1000) + 's: ' + r.file,
+      );
+  } catch {
+    lines.push('No hang state was recorded (the reporter never saw a file start).');
+  }
+  const ps = spawnSync('ps', ['-eo', 'pid,ppid,etime,pcpu,rss,args', '--sort=-rss'], {
+    encoding: 'utf8',
+  });
+  if (ps.status === 0)
+    lines.push(
+      'Process table (node/vitest/pnpm only):',
+      ...ps.stdout
+        .split('\n')
+        .filter((l, i) => i === 0 || /node|vitest|pnpm|git/.test(l))
+        .slice(0, 40)
+        .map((l) => l.slice(0, 200)),
+    );
+  return lines.join('\n');
+}
+
+/**
+ * Run vitest once; tee its output to 'log' when given. A run that prints
+ * nothing for {@link HANG_SILENCE_MS} is killed and reported as hung (T14902).
+ *
+ * @param {readonly string[]} command - Executable and leading args ('pnpm exec vitest run').
  * @param {readonly string[]} args
  * @param {string} reportPath
  * @param {string | undefined} log
- * @returns {Promise<{ code: number, unhandled: boolean }>} exit code (signals map to 1) and
- *   whether the output reported an error outside any test
+ * @returns {Promise<{ code: number, unhandled: boolean, hung: boolean, hangReport: string }>}
+ *   exit code (signals map to 1), whether the output reported an error outside any
+ *   test, and whether the watchdog killed a silent run
  */
 function runVitest(command, args, reportPath, log) {
+  const stateFile = reportPath + '.hang-state.json';
   const full = [
     ...command.slice(1),
     ...args,
     '--reporter=default',
     '--reporter=json',
-    `--outputFile.json=${reportPath}`,
+    '--reporter=' + HANG_REPORTER,
+    '--outputFile.json=' + reportPath,
   ];
   return new Promise((resolve) => {
-    const child = spawn(command[0], full, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command[0], full, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
+      env: { ...process.env, VITEST_HANG_STATE: stateFile },
+    });
     const sink = log ? createWriteStream(log) : null;
     let unhandled = false;
+    let hung = false;
+    let hangReport = '';
+    let lastOutput = Date.now();
     /** @type {Record<'out' | 'err', string>} */
     const partial = { out: '', err: '' };
     const scan = (/** @type {'out' | 'err'} */ which, /** @type {string} */ text) => {
@@ -581,27 +685,79 @@ function runVitest(command, args, reportPath, log) {
       partial[which] = lines.pop() ?? '';
       if (!unhandled && lines.some((l) => UNHANDLED_LINE.test(plain(l)))) unhandled = true;
     };
+    let lowMemory = 0;
+    const watchdog = setInterval(() => {
+      if (hung) return;
+      const silent = Date.now() - lastOutput;
+      const free = freeMemoryFraction();
+      lowMemory = free !== null && free < MEMORY_FLOOR ? lowMemory + 1 : 0;
+      const starved = lowMemory >= MEMORY_POLLS;
+      if (silent < HANG_SILENCE_MS && !starved) return;
+      hung = true;
+      hangReport = describeHang(
+        stateFile,
+        silent,
+        starved
+          ? 'the runner is out of memory (' +
+              Math.round((free ?? 0) * 1000) / 10 +
+              '% available for ' +
+              lowMemory +
+              ' checks); a starved runner drops the job ("lost communication") and its log'
+          : '',
+      );
+      console.log('\n' + hangReport + '\n');
+      sink?.write('\n' + hangReport + '\n');
+      try {
+        // The whole group: vitest's forked workers must not outlive it.
+        if (canSignalGroup(child.pid)) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch {
+        child.kill('SIGKILL');
+      }
+    }, HANG_POLL_MS);
     child.stdout.on('data', (chunk) => {
+      lastOutput = Date.now();
       process.stdout.write(chunk);
       sink?.write(chunk);
       scan('out', String(chunk));
     });
     child.stderr.on('data', (chunk) => {
+      lastOutput = Date.now();
       process.stdout.write(chunk);
       sink?.write(chunk);
       scan('err', String(chunk));
     });
     child.on('close', (code) => {
+      clearInterval(watchdog);
       for (const rest of Object.values(partial)) {
         if (!unhandled && UNHANDLED_LINE.test(plain(rest))) unhandled = true;
       }
-      const done = () => resolve({ code: code ?? 1, unhandled });
+      const done = () => resolve({ code: hung ? 124 : (code ?? 1), unhandled, hung, hangReport });
       // Wait for the log to flush: the caller may exit right after.
       if (sink) sink.end(done);
       else done();
     });
-    child.on('error', () => resolve({ code: 127, unhandled }));
+    child.on('error', () => {
+      clearInterval(watchdog);
+      resolve({ code: 127, unhandled, hung, hangReport });
+    });
   });
+}
+
+/** A hung run blocks: the files that were running are in the summary, and it is not retried. */
+function reportHang(/** @type {string} */ hangReport) {
+  summary(
+    '### Unit tests hung\n\nvitest was killed as hung (T14902): silent for ' +
+      Math.round(HANG_SILENCE_MS / 60_000) +
+      ' minutes, or the runner ran out of memory. It is not retried: a hang is not a flake. The test files still running:\n\n' +
+      '' +
+      hangReport
+        .split('\n')
+        .filter((l) => l.startsWith('Still running') || l.startsWith('No '))
+        .map((l) => '- ' + l)
+        .join('\n'),
+  );
+  return 1;
 }
 
 /** `pnpm exec vitest run`, or the JSON array in FLAKY_VITEST_COMMAND (tests). */
@@ -648,6 +804,8 @@ async function runCommand(/** @type {string[]} */ argv) {
     const files = timingsFromVitestReport(readFileSync(firstReport, 'utf8'), repoRoot);
     writeFileSync(timingsOut, `${JSON.stringify({ files })}\n`);
   }
+
+  if (firstRun.hung) return reportHang(firstRun.hangReport);
 
   const open = readOpenIssues();
   const quarantine = (open?.issues ?? []).flatMap((i) => (i.state ? [i.state] : []));
@@ -697,6 +855,7 @@ async function runCommand(/** @type {string[]} */ argv) {
   }
   const rerunReport = path.join(work, 'rerun.json');
   const rerunRun = await runVitest(command, [...kept, ...files], rerunReport, undefined);
+  if (rerunRun.hung) return reportHang(rerunRun.hangReport);
   if (rerunRun.unhandled) {
     summary(
       '### The re-run reported an error outside any test\n\nNot attributable to a test, so it blocks.',

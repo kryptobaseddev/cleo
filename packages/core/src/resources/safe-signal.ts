@@ -71,6 +71,24 @@ export function isSafeSignalTarget(
 }
 
 /**
+ * Whether the group led by pid may be signalled (T14909): an integer above 1 that is not this
+ * process, this process's own group, or init. For sites that keep their own error handling
+ * (ESRCH or EPERM mapping) around the signal and only need the guard.
+ *
+ * @param pid - The group leader's pid (positive; the group is -pid).
+ * @returns Whether a group signal to -pid is safe to send.
+ * @example
+ * ```ts
+ * if (canSignalGroup(pgid)) process.kill(-pgid, 'SIGTERM');
+ * ```
+ * @task T14909
+ */
+export function canSignalGroup(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  return isSafeSignalTarget(-pid, { pid: process.pid, pgid: ownProcessGroup() });
+}
+
+/**
  * Send a signal to the process group led by pid, unless the target is unsafe.
  *
  * Refuses (returns false, sends nothing) when {@link isSafeSignalTarget} does. A group already gone
@@ -86,8 +104,7 @@ export function isSafeSignalTarget(
  * @task T14907
  */
 export function killProcessGroup(pid: number, sig: NodeJS.Signals): boolean {
-  if (!Number.isInteger(pid) || pid <= 1) return false;
-  if (!isSafeSignalTarget(-pid, { pid: process.pid, pgid: ownProcessGroup() })) return false;
+  if (!canSignalGroup(pid)) return false;
   try {
     process.kill(-pid, sig);
   } catch (err) {
