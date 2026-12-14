@@ -179,6 +179,44 @@ describe('buildToolTree', () => {
     expect(add?.cli).toContain('docs');
   });
 
+  it('every operation a CLI command file dispatches to by literal name has a CLI link (T14857 review)', async () => {
+    // docs.ts passes the operation through the dispatchDocsRaw wrapper (a variable), which the
+    // generator once could not see: five docs.* operations had no link. Scan every command file for
+    // literal dispatches (direct and through a wrapper) and require a link for each.
+    const { readdirSync, readFileSync, statSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const root = join(__dirname, '..', 'commands');
+    const files: string[] = [];
+    const walk = (dir: string): void => {
+      for (const name of readdirSync(dir)) {
+        const full = join(dir, name);
+        if (statSync(full).isDirectory()) walk(full);
+        else if (full.endsWith('.ts') && !full.includes('__tests__')) files.push(full);
+      }
+    };
+    walk(root);
+    const direct =
+      /dispatch(?:FromCli|Raw)\(\s*['"](?:query|mutate)['"]\s*,\s*['"]([a-z]+)['"]\s*,\s*['"]([A-Za-z0-9._-]+)['"]/g;
+    const viaDocsWrapper =
+      /dispatchDocsRaw\(\s*['"](?:query|mutate)['"]\s*,\s*['"]([A-Za-z0-9._-]+)['"]/g;
+    const wanted = new Set<string>();
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8');
+      for (const m of text.matchAll(direct)) wanted.add(m[1] + '.' + m[2]);
+      for (const m of text.matchAll(viaDocsWrapper)) wanted.add('docs.' + m[1]);
+    }
+    expect(wanted.size).toBeGreaterThan(50);
+    const tree = await buildToolTree();
+    const byKey = new Map(tree.operations.map((o) => [o.key, o]));
+    const unlinked = [...wanted]
+      .filter((k) => byKey.has(k) && (byKey.get(k)?.cli?.length ?? 0) === 0)
+      .sort();
+    expect(unlinked).toEqual([]);
+    for (const k of ['docs.find', 'docs.rank', 'docs.search', 'docs.versions', 'docs.status']) {
+      expect(byKey.get(k)?.cli).toContain('docs');
+    }
+  });
+
   it('rejects an unknown --domain or --command with retryable:false and the closest match', async () => {
     await expect(buildToolTree({ domain: 'taks' })).rejects.toMatchObject({
       name: 'ToolTreeFilterError',

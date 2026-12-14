@@ -62,12 +62,37 @@ const DESC_RE = /description\s*:\s*(['"`])((?:\\.|[^\\])*?)\1/;
 const DISPATCH_RE =
   /dispatch(?:FromCli|Raw)\(\s*['"](?:query|mutate)['"]\s*,\s*['"]([a-z]+)['"]\s*,\s*['"]([A-Za-z0-9._-]+)['"]/g;
 
-function extractDispatches(block) {
+function extractDispatches(block, wrappers = new Map()) {
   const keys = new Set();
   let m;
   DISPATCH_RE.lastIndex = 0;
   while ((m = DISPATCH_RE.exec(block)) !== null) keys.add(m[1] + '.' + m[2]);
+  // A local wrapper that forwards its own operation argument (docs.ts dispatchDocsRaw):
+  // its call sites with a literal operation are dispatches of the wrapper's domain.
+  for (const [name, domain] of wrappers) {
+    const re = new RegExp('\\b' + name + '\\(\\s*[\'"](?:query|mutate)[\'"]\\s*,\\s*[\'"]([A-Za-z0-9._-]+)[\'"]', 'g');
+    while ((m = re.exec(block)) !== null) keys.add(domain + '.' + m[1]);
+  }
   return [...keys].sort();
+}
+
+/**
+ * Local wrapper functions that pass a variable operation to a literal domain:
+ * function w(gateway, operation, ...) { dispatchRaw(gateway, 'docs', operation, ...) }.
+ * Returns name -> domain so extractDispatches can credit the wrapper's call sites.
+ */
+const WRAPPER_BODY_RE =
+  /dispatch(?:FromCli|Raw)\(\s*[A-Za-z_$][\w$]*\s*,\s*['"]([a-z]+)['"]\s*,\s*[A-Za-z_$][\w$]*\s*[,)]/;
+
+function findWrappers(text, spans) {
+  const wrappers = new Map();
+  for (const sp of spans) {
+    const body = text.slice(sp.start, sp.end);
+    if (!/^(?:export\s+)?(?:async\s+)?function\b/.test(body)) continue;
+    const m = WRAPPER_BODY_RE.exec(body);
+    if (m) wrappers.set(sp.name, m[1]);
+  }
+  return wrappers;
 }
 
 /**
@@ -94,24 +119,68 @@ function declSpans(text) {
  * gets the dispatches of the code it actually wires in, not of whatever sits next
  * to it in the file (T14857 review: docs.* were credited to llm-output).
  */
-function dispatchesFor(text, spans, rootName) {
-  const byName = new Map(spans.map((sp) => [sp.name, sp]));
-  const seen = new Set();
-  const queue = [rootName];
+function dispatchesFor(text, spans, rootName, file) {
   const keys = new Set();
+  const seen = new Set();
+  const queue = [{ file, text, spans, name: rootName }];
   while (queue.length > 0) {
-    const name = queue.pop();
-    if (seen.has(name)) continue;
-    seen.add(name);
-    const span = byName.get(name);
+    const cur = queue.pop();
+    const id = cur.file + '#' + cur.name;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const wrappers = findWrappers(cur.text, cur.spans);
+    const byName = new Map(cur.spans.map((sp) => [sp.name, sp]));
+    const span = byName.get(cur.name);
     if (!span) continue;
-    const body = text.slice(span.start, span.end);
-    for (const k of extractDispatches(body)) keys.add(k);
-    for (const id of body.match(/[A-Za-z_$][\w$]*/g) ?? []) {
-      if (byName.has(id) && !seen.has(id)) queue.push(id);
+    const body = cur.text.slice(span.start, span.end);
+    for (const k of extractDispatches(body, wrappers)) keys.add(k);
+    const imports = importsOf(cur.text, cur.file);
+    for (const ident of body.match(/[A-Za-z_$][\w$]*/g) ?? []) {
+      if (byName.has(ident)) {
+        queue.push({ ...cur, name: ident });
+      } else if (imports.has(ident)) {
+        // A subcommand imported from a sibling command file (docs.ts -> docs/rot.ts).
+        const imp = imports.get(ident);
+        // Only command-tree files: a shared lib helper that happens to call an operation is not
+        // a link from every command that imports it.
+        const target = isCommandFile(imp.file) ? loadFile(imp.file) : null;
+        if (target) queue.push({ file: imp.file, ...target, name: imp.name });
+      }
     }
   }
   return [...keys].sort();
+}
+
+const fileCache = new Map();
+function isCommandFile(path) {
+  return path.includes('/src/cli/commands/') && !path.includes('/__tests__/');
+}
+function loadFile(path) {
+  if (fileCache.has(path)) return fileCache.get(path);
+  let entry = null;
+  try {
+    const text = readFileSync(path, 'utf8');
+    entry = { text, spans: declSpans(text) };
+  } catch {
+    entry = null;
+  }
+  fileCache.set(path, entry);
+  return entry;
+}
+
+/** Relative named imports of a file: local identifier -> { file, name } (static, best effort). */
+function importsOf(text, file) {
+  const out = new Map();
+  const re = /import\s*\{([^}]*)\}\s*from\s*['"](\.[^'"]+)['"]/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const target = resolve(dirname(file), m[2].replace(/\.js$/, '.ts'));
+    for (const part of m[1].split(',')) {
+      const [orig, alias] = part.trim().replace(/^type\s+/, '').split(/\s+as\s+/);
+      if (orig) out.set((alias ?? orig).trim(), { file: target, name: orig.trim() });
+    }
+  }
+  return out;
 }
 
 function extractFromFile(file) {
@@ -130,7 +199,7 @@ function extractFromFile(file) {
       exportName,
       name: nameMatch[1],
       description: descMatch ? descMatch[2] : '',
-      dispatches: dispatchesFor(text, spans, exportName),
+      dispatches: dispatchesFor(text, spans, exportName, file),
     });
   }
   return results;

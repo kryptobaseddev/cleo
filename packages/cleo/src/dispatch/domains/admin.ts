@@ -952,8 +952,8 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
     } catch (err) {
       const { ToolTreeFilterError } = await import('../../cli/lib/tool-tree.js');
       if (err instanceof ToolTreeFilterError) {
-        // @sync-invariant none:input-shape an unknown filter on a read-only query; it writes no synced row
         return lafsError(
+          // @sync-invariant none:input-shape an unknown filter on a read-only query; it writes no synced row
           'E_NOT_FOUND',
           err.message,
           'tool-tree',
