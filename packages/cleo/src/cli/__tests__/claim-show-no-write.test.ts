@@ -16,8 +16,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Session, Task } from '@cleocode/contracts';
+import { resolveTerminalKeys } from '@cleocode/core/sessions/terminal-identity';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
+import { bindTerminalToSession } from '@cleocode/core/store/session-store';
 import { closeAllDatabases, getDbPath } from '@cleocode/core/store/sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dispatchRaw, resetCliDispatcher } from '../../dispatch/adapters/cli.js';
@@ -128,6 +130,27 @@ describe('cleo claim show as the holder (T14863 AC1)', () => {
     });
     expect(await tableHashes()).toEqual(before);
     expect(await leaseExpiry()).toBe(new Date(expiredAt).toISOString());
+  });
+
+  it('a caller bound by terminal plus provider key (no CLEO_SESSION_ID) writes no adoption row', async () => {
+    // A human's tab holds the session; Claude Code in that tab would adopt it with a provider
+    // row on its first resolution. claim show / claim status must not be what writes it.
+    vi.stubEnv('CLEO_SESSION_ID', undefined);
+    vi.stubEnv('CLEO_AGENT_ID', undefined);
+    vi.stubEnv('TERM_SESSION_ID', 'tab-claim-show-1');
+    await bindTerminalToSession(
+      HOLDER,
+      root,
+      resolveTerminalKeys({ env: { TERM_SESSION_ID: 'tab-claim-show-1' } }),
+    );
+    await awaitBackgroundOps();
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-claim-show-1');
+    await leaseEndsAt(Date.now() + 10 * MINUTE);
+    const before = await tableHashes();
+    const res = await dispatchRaw('query', 'tasks', 'claim.show', { taskId: 'T001' });
+    expect(res.success).toBe(true);
+    expect(res.data).toMatchObject({ claimed: true, live: true, heldByCaller: true });
+    expect(await tableHashes()).toEqual(before);
   });
 
   it('control: another read by the holder still renews a stale lease (T14546 keeps working)', async () => {
