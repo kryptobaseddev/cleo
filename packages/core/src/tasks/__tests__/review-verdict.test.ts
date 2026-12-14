@@ -1770,6 +1770,12 @@ describe('identityKey (T14850 B5)', () => {
 });
 
 describe('identityKey folds through the UTS #39 confusables table (T14885)', () => {
+  it('folds capital Greek Ι and Cyrillic І to i, like ASCII I, so a capital-I spoof is refused (T14885 review)', () => {
+    expect(identityKey('\u0399van-dev')).toBe(identityKey('Ivan-dev'));
+    expect(identityKey('\u0406van-dev')).toBe(identityKey('Ivan-dev'));
+    expect(identityKey('\u03B9van-dev')).toBe(identityKey('Ivan-dev'));
+    expect(identityKey('\u0456van-dev')).toBe(identityKey('Ivan-dev'));
+  });
   it('folds look-alikes from scripts the old table missed', () => {
     // Armenian օ, Cherokee Ꭺ, dotless ı, small-capital ᴄ, Latin alpha ɑ.
     expect(identityKey('cle\u0585-dev')).toBe('cleodev');

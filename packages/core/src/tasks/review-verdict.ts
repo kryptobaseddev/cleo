@@ -619,7 +619,10 @@ function foldConfusable(ch: string): string {
   if (code < 0x80) return ch.toLowerCase();
   const cached = confusableCache.get(ch);
   if (cached !== undefined) return cached;
-  const candidates = [ch, ch.toUpperCase(), ch.toLowerCase()].map((c) => skeleton(c).toLowerCase());
+  // Lowercase first (T14885 review): UTS #39 maps Greek Ι U+0399 and Cyrillic І
+  // U+0406 to 'l', while ASCII I lowercases to i. The skeleton of the lowercased
+  // character keeps Ι/І folding to i, as the base did.
+  const candidates = [ch.toLowerCase(), ch, ch.toUpperCase()].map((c) => skeleton(c).toLowerCase());
   const folded = candidates.find((c) => /^[a-z0-9]+$/.test(c)) ?? candidates[0] ?? ch;
   confusableCache.set(ch, folded);
   return folded;
