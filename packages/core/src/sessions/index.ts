@@ -1007,6 +1007,18 @@ export {
 } from './session-manifest-mirror.js';
 export type { SessionBridgeData, SessionBridgeResult } from './session-memory-bridge.js';
 export { bridgeSessionToMemory } from './session-memory-bridge.js';
+export type {
+  ArchiveSessionPayloadsOptions,
+  ArchiveSessionPayloadsResult,
+  RestoreSessionPayloadsResult,
+} from './session-payload-archive.js';
+export {
+  archiveSessionPayloads,
+  DEFAULT_ARCHIVE_KEEP_NEWEST,
+  DEFAULT_ARCHIVE_OLDER_THAN_DAYS,
+  restoreSessionPayloads,
+  SESSION_PAYLOAD_ARCHIVE_DIR,
+} from './session-payload-archive.js';
 // Re-export extended session modules (engine-compatible)
 export { showSession } from './session-show.js';
 export type { SessionStatsResult } from './session-stats.js';

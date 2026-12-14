@@ -83,11 +83,11 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const cliPath = resolve(__dirname, '../dist/cli/index.js');
 const args = process.argv.slice(2);
 
-/** Default V8 old-space cap, in MB. Overridable via `CLEO_MAX_OLD_SPACE_MB`. */
-const DEFAULT_HEAP_CAP_MB = 1536;
-
-const requested = Number.parseInt(process.env.CLEO_MAX_OLD_SPACE_MB ?? '', 10);
-const heapCapMb = Number.isFinite(requested) && requested > 0 ? requested : DEFAULT_HEAP_CAP_MB;
+// T14856: the V8 old-space cap is chosen from the host's RAM in ./heap-cap.js
+// (a quarter of total RAM, 1536-4096 MB, shrinking under pressure but never
+// below the old 1536 MB default). CLEO_MAX_OLD_SPACE_MB is an optional
+// override, never a requirement. It is resolved only on the re-exec path below,
+// so the per-command hook fast path loads nothing extra.
 
 /**
  * Whether this process already runs under SOME deliberate old-space cap.
@@ -148,6 +148,8 @@ if (
   // Single-process path: signals reach the CLI directly, no child to orphan.
   await import(cliPath);
 } else {
+  const { resolveHeapCapMb } = await import('./heap-cap.js');
+  const heapCapMb = resolveHeapCapMb().mb;
   const child = spawn(
     process.execPath,
     [`--max-old-space-size=${heapCapMb}`, '--disable-warning=ExperimentalWarning', cliPath, ...args],
@@ -168,11 +170,22 @@ if (
       // the CLI, so the shim is the last place a cause and a remedy can be
       // named. The child's own report, printed just above, says which abort.
       if (signal === 'SIGABRT') {
-        process.stderr.write(
-          `cleo: E_CLI_ABORTED: the CLI process (pid ${child.pid}) aborted. If the output above ` +
-            `reads "Reached heap limit", it exhausted its ${heapCapMb} MB V8 heap cap; re-run ` +
-            `with CLEO_MAX_OLD_SPACE_MB=<MB> set higher (for example ${heapCapMb * 2}).\n`,
+        // T14856: never hand an agent a bare SIGABRT / exit 134. Name the cause
+        // and the next step in the same JSON envelope every other CLEO error
+        // uses, and exit 1 (GENERAL_ERROR) so callers see a normal failure.
+        const message =
+          `the CLI process (pid ${child.pid}) aborted. If the output above reads "Reached heap limit", ` +
+          `it exhausted its ${heapCapMb} MB V8 heap cap (chosen from this machine's RAM).`;
+        const fix =
+          'Run "cleo doctor" to check the project store size; if it reports a bloated store, ' +
+          'run "cleo session archive" to move old session payloads out of the database ' +
+          '(reversible with "cleo session archive-restore <file>"), then retry.';
+        process.stdout.write(
+          `${JSON.stringify({ success: false, error: { code: 1, codeName: 'E_CLI_ABORTED', message, fix } })}\n`,
         );
+        process.stderr.write(`cleo: E_CLI_ABORTED: ${message} ${fix}\n`);
+        process.exit(1);
+        return;
       }
       process.kill(process.pid, signal);
       return;
