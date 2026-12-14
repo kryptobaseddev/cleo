@@ -11,6 +11,7 @@
  * - `cleo cloud projects show [<id>]` — E14 (default: the current project).
  * - `cleo cloud restore <name>` — a project onto this machine by name, label
  *   or id (T13102).
+ * - `cleo cloud rotate` — rotate this machine's device credential (E8, T14873).
  * - `cleo cloud conflicts [resolve <id>]` — the store's recorded sync
  *   conflicts (T12344 PR-6) with both sides per field (T12997); local, plus
  *   the device-name lookup unless `--offline`.
@@ -28,7 +29,12 @@
 
 import { NEXUS_DEVICE_LIST_STATES } from '@cleocode/contracts/nexus-cloud.js';
 import { defineCommand } from '../lib/define-cli-command.js';
-import { emitNexusResult, failNexus, NEXUS_API_URL_ARG } from '../lib/nexus-account-cli.js';
+import {
+  emitNexusResult,
+  failNexus,
+  NEXUS_API_URL_ARG,
+  nexusApiUrlArg,
+} from '../lib/nexus-account-cli.js';
 import {
   runCloudDevices,
   runCloudProjects,
@@ -46,6 +52,7 @@ import {
   runCloudVault,
   runCloudVerify,
 } from '../lib/nexus-vault-cli.js';
+import { terminalSafe } from '../lib/terminal-safe.js';
 
 const JSON_ARG = { type: 'boolean', description: 'Output as JSON envelope' } as const;
 
@@ -447,6 +454,32 @@ const listenSubCommand = defineCommand({
   },
 });
 
+const rotateSubCommand = defineCommand({
+  meta: {
+    name: 'rotate',
+    description:
+      "Rotate this machine's Cleo Nexus device credential (E8): mint a new one locally, store it as pending, send only its hash, then make it current and end the old one's grace window. An interrupted run is resumed by running it again (the pending credential is replayed). Prints only masked previews and the new credential id.",
+  },
+  args: { 'api-url': NEXUS_API_URL_ARG, json: JSON_ARG },
+  async run({ args }) {
+    try {
+      const { rotateNexusDeviceCredential } = await import(
+        /* webpackIgnore: true */ '@cleocode/core/cloud/nexus-rotate.js'
+      );
+      const r = await rotateNexusDeviceCredential({ apiUrl: nexusApiUrlArg(args) });
+      for (const w of r.warnings) process.stderr.write(`warning: ${terminalSafe(w)}\n`);
+      emitNexusResult(
+        r,
+        `Rotated the device credential of device ${r.deviceId}: ${r.previousPreview} -> ${r.credentialPreview} (credential ${r.credentialId}${r.resumed ? ', resumed' : ''}${r.previousEnded ? '; the old credential no longer works' : `; the old credential works until ${r.previousValidUntil} at the latest`}).`,
+        'cloud',
+        'cloud.rotate',
+      );
+    } catch (err) {
+      failNexus(err, 'cloud.rotate');
+    }
+  },
+});
+
 /**
  * `cleo cloud` — read-only Cleo Nexus reads.
  *
@@ -456,7 +489,7 @@ export const cloudCommand = defineCommand({
   meta: {
     name: 'cloud',
     description:
-      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX.',
+      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX; rotate: rotate the device credential of this machine.',
   },
   subCommands: {
     status: statusSubCommand,
@@ -473,5 +506,6 @@ export const cloudCommand = defineCommand({
     vault: vaultSubCommand,
     lease: leaseSubCommand,
     listen: listenSubCommand,
+    rotate: rotateSubCommand,
   },
 });
