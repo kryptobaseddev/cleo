@@ -33,13 +33,15 @@ const startCommand = defineCommand({
   args: {
     scope: {
       type: 'string',
-      description: 'Session scope (epic:T### or global)',
-      required: true,
+      description: 'Session scope (epic:T### or global). Default: global',
     },
     name: {
       type: 'string',
-      description: 'Session name',
-      required: true,
+      description: 'Session name. Default: the --agent handle, then a generated name',
+    },
+    note: {
+      type: 'string',
+      description: 'Note recorded on the session when it starts',
     },
     'auto-start': {
       type: 'boolean',
@@ -96,7 +98,7 @@ const startCommand = defineCommand({
     // T1118 L4a — if --owner-auth is set, prompt for a password and derive the HMAC token.
     let ownerAuthToken: string | null | undefined;
     if (args['owner-auth']) {
-      ownerAuthToken = await promptOwnerAuthPassword(args.name ?? 'session');
+      ownerAuthToken = await promptOwnerAuthPassword(args.name ?? args.agent ?? 'session');
       if (!ownerAuthToken) {
         cliError(
           '--owner-auth: password prompt cancelled.',
@@ -115,6 +117,7 @@ const startCommand = defineCommand({
       {
         scope: args.scope,
         name: args.name,
+        note: args.note as string | undefined,
         autoStart: (args['auto-start'] || args['auto-focus']) as boolean | undefined,
         // CLI-level alias normalization: --focus and --start-task both map to startTask (ADR-057 D2)
         startTask: (args['start-task'] ?? args.focus) as string | undefined,

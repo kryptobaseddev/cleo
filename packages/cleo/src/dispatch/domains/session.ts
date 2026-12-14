@@ -364,9 +364,7 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
   // bindSession (process-scoped context, requires scope-string parsing) — ADR-058
   start: async (params: SessionOps['start'][0]) => {
     const projectRoot = getProjectRoot();
-    if (!params.scope) {
-      return lafsError('E_INVALID_INPUT', 'scope is required', 'start');
-    }
+    // T14864: scope defaults to global in the engine; nothing is required here.
     const result = await coreOps.start(params);
 
     if (!result.success) {
@@ -402,7 +400,7 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
 
     // T4959: Bind session to process-scoped context
     try {
-      const scopeParts = params.scope.split(':');
+      const scopeParts = (params.scope?.trim() ? params.scope.trim() : 'global').split(':');
       bindSession({
         sessionId,
         scope: {

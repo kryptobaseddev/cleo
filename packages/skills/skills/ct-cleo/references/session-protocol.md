@@ -4,11 +4,11 @@ Sessions track work context across agent interactions.
 
 ## Multi-Session Requirements
 
-**CRITICAL: Multi-session requires BOTH flags:**
+**Multi-session is scoped per agent handle (`--agent <handle>`).** `--scope` and `--name` are optional (T14864): `--scope` defaults to `global`, `--name` to the `--agent` handle (or `CLEO_AGENT_ID`), and `--note "<text>"` records a note on the session. Explicit values win.
 
 ```bash
-ct session start --scope epic:T001 --auto-focus --name "Name"
-#                ^^^^^^^^^^^^^^^^^ REQUIRED     ^^^^^^^^^^^^^ REQUIRED
+ct session start --agent worker-1 --note "picking up T001"
+ct session start --scope epic:T001 --auto-focus --name "Name"   # explicit scope and name still work
 ```
 
 ## CLI Session Protocol

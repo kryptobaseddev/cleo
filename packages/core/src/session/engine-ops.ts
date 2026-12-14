@@ -571,12 +571,16 @@ function sessionStartConflictError(
 export async function sessionStart(
   projectRoot: string,
   params: {
-    scope: string;
+    /** Session scope (`global` or `epic:T###`). Defaults to `global` (T14864). */
+    scope?: string;
+    /** Session name. Defaults to the agent handle, then `session-<id>` (T14864). */
     name?: string;
     autoStart?: boolean;
     startTask?: string;
     /** Enable full query+mutation audit logging for behavioral grading. */
     grade?: boolean;
+    /** Free-text note recorded on the session when it starts (T14864). */
+    note?: string;
     /**
      * Human-readable agent handle for multi-agent isolation (T9975).
      *
@@ -592,9 +596,10 @@ export async function sessionStart(
     const accessor = await getTaskAccessor(projectRoot);
 
     // Validate scope BEFORE auto-ending active session (prevents data loss on invalid input)
+    const scopeInput = params.scope?.trim() ? params.scope.trim() : 'global';
     let scope: ReturnType<typeof parseScope>;
     try {
-      scope = parseScope(params.scope);
+      scope = parseScope(scopeInput);
     } catch (err) {
       return toEngineError(err, 'E_INVALID_INPUT', 'Invalid scope');
     }
@@ -653,6 +658,11 @@ export async function sessionStart(
       process.env['CLEO_AGENT_ID'] ??
       null;
 
+    // T14864: an omitted --name takes the agent handle (explicit values win), then the
+    // generated id.
+    const sessionName = params.name?.trim() ? params.name : (agentIdentifier ?? null);
+    const startNote = params.note?.trim() ? params.note.trim() : null;
+
     const rootTaskId = scope.type !== 'global' ? scope.rootTaskId : undefined;
     const startingTaskId = params.startTask ?? (params.autoStart && rootTaskId ? rootTaskId : null);
 
@@ -663,7 +673,8 @@ export async function sessionStart(
     const newSession: Session = {
       id: sessionId,
       status: 'active',
-      name: params.name ?? `session-${sessionId}`,
+      name: sessionName ?? `session-${sessionId}`,
+      ...(startNote ? { notes: [startNote] } : {}),
       scope:
         scope.type === 'global'
           ? { type: 'global' }
@@ -697,8 +708,8 @@ export async function sessionStart(
       currentTask: null,
       currentPhase: null,
       blockedUntil: null,
-      sessionNote: null,
-      sessionNotes: [],
+      sessionNote: startNote,
+      sessionNotes: startNote ? [{ timestamp: now, note: startNote }] : [],
       nextAction: null,
       primarySession: sessionId,
     };
@@ -758,7 +769,7 @@ export async function sessionStart(
     // (bounded, non-fatal) and reports in the envelope.
     const deliveryPromise = refreshGlobalInstructionDelivery();
     try {
-      briefing = await computeBriefing(projectRoot, { scope: params.scope });
+      briefing = await computeBriefing(projectRoot, { scope: scopeInput });
     } catch {
       // Best-effort — briefing failure should not fail session start
     }
@@ -804,7 +815,7 @@ export async function sessionStart(
       sessionId,
       eventType: 'session_start',
       agentIdentifier: agentIdentifier ?? undefined,
-      scope: params.scope,
+      scope: scopeInput,
     }).catch(() => {
       /* Journal write is best-effort — never block session start */
     });
