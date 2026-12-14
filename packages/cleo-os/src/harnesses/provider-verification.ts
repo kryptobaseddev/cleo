@@ -11,6 +11,7 @@ import type {
   ProviderVerificationInvocation,
   ProviderVerificationProcessResult,
 } from '@cleocode/contracts/capabilities';
+import { killProcessGroup } from '@cleocode/core/resources/safe-signal';
 import { spawnWrapped } from '@cleocode/core/resources/spawn-wrapper';
 
 const WRITABLE_ROOTS = [
@@ -349,7 +350,10 @@ export async function runProviderVerification(
     if (!child.pid) return;
     try {
       if (process.platform === 'win32') child.kill('SIGKILL');
-      else process.kill(-child.pid, 'SIGKILL');
+      else if (!killProcessGroup(child.pid, 'SIGKILL'))
+        diagnostics.push(
+          'Cleanup signal refused: the child pid is not a safe process-group leader.',
+        );
     } catch (error) {
       if (!(error instanceof Error) || !('code' in error) || error.code !== 'ESRCH')
         diagnostics.push(`Cleanup signal failed: ${String(error)}`);
