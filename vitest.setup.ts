@@ -38,7 +38,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { afterAll, afterEach, beforeEach, expect } from 'vitest';
-import { sanitizeInheritedCleoEnv } from './vitest.env-sanitize.js';
+import { sanitizeInheritedCleoEnv } from './vitest.env-sanitize.ts';
 
 // Test forks must not inherit a live coordinator; offline fixtures opt in after setup.
 for (const key of ['ORCA_TERMINAL_HANDLE', 'ORCA_WORKTREE_ID', 'ORCA_WORKSPACE_ID', 'ORCA_RUNTIME_SOURCE_ID', 'ORCA_APP_VERSION']) {
