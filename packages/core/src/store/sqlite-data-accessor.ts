@@ -1578,6 +1578,23 @@ const SUMMARY_TASK_TEXT = {
   verificationJson: null,
 } as const satisfies Partial<TaskRow>;
 
+/**
+ * Session columns without the debrief and handoff blobs (T14876): a list of
+ * every session read with them reached 779 MB on one store and died building
+ * the JSON string. Read back, the two blobs are null.
+ */
+const {
+  handoffJson: _handoffJson,
+  debriefJson: _debriefJson,
+  ...LEAN_SESSION_COLUMNS
+} = getTableColumns(schema.sessions);
+
+/** The left-out blobs of a lean session row, read back as absent. */
+const LEAN_SESSION_TEXT = { handoffJson: null, debriefJson: null } as const;
+
+/** Ids bound per query when reading a page of sessions by id. */
+const SESSION_ID_CHUNK = 500;
+
 function renameRecordKey(fromId: string): string {
   return `renamed_from:tasks_tasks:${fromId}`;
 }
@@ -1954,27 +1971,33 @@ async function createOwnedSqliteDataAccessor(
       const where = conditions.length > 0 ? and(...conditions) : undefined;
       if (filter.newestStarted) {
         // T14860: the newest-first window in SQL. Page on the id alone, then
-        // read only the page's rows, like newestEnded below.
+        // read only the page's rows, like newestEnded below. A window without
+        // a limit is an ordering of every matching row (SQLite: LIMIT -1).
         const { limit, offset } = filter.newestStarted;
         const startedPage = await db
           .select({ id: t.id })
           .from(t)
           .where(where)
           .orderBy(desc(t.startedAt), desc(t.id))
-          .limit(limit)
+          .limit(limit ?? -1)
           .offset(offset ?? 0)
           .all();
         if (startedPage.length === 0) return [];
         const startedIds = startedPage.map((row) => row.id);
-        const startedById = new Map(
-          (await db.select().from(t).where(inArray(t.id, startedIds)).all()).map((row) => [
-            row.id,
-            row,
-          ]),
-        );
+        const startedById = new Map<string, Session>();
+        // Chunked: an id list past SQLITE_MAX_VARIABLE_NUMBER cannot be bound.
+        for (let at = 0; at < startedIds.length; at += SESSION_ID_CHUNK) {
+          const chunk = startedIds.slice(at, at + SESSION_ID_CHUNK);
+          const rows = filter.lean
+            ? (await db.select(LEAN_SESSION_COLUMNS).from(t).where(inArray(t.id, chunk)).all()).map(
+                (row) => ({ ...row, ...LEAN_SESSION_TEXT }),
+              )
+            : await db.select().from(t).where(inArray(t.id, chunk)).all();
+          for (const row of rows) startedById.set(row.id, rowToSession(row));
+        }
         return startedIds.flatMap((id) => {
-          const row = startedById.get(id);
-          return row ? [rowToSession(row)] : [];
+          const session = startedById.get(id);
+          return session ? [session] : [];
         });
       }
       if (!filter.newestEnded)
