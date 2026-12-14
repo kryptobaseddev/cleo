@@ -1032,6 +1032,8 @@ export {
 } from './session-manifest-mirror.js';
 export type { SessionBridgeData, SessionBridgeResult } from './session-memory-bridge.js';
 export { bridgeSessionToMemory } from './session-memory-bridge.js';
+// T14856: session-payload-archive is reached through the '@cleocode/core/sessions/*'
+// subpath, not re-exported here, so CLI startup does not load it (gate 39).
 // Re-export extended session modules (engine-compatible)
 export { showSession } from './session-show.js';
 export type { SessionStatsResult } from './session-stats.js';
