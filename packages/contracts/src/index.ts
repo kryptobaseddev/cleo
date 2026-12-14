@@ -3358,6 +3358,7 @@ export {
   type CloudJournalTableOps,
   type CloudLeaseReleaseResult,
   type CloudPushResult,
+  type CloudRestoreNext,
   type CloudRestoreResult,
   type CloudSyncPushEnableResult,
   type CloudSyncResult,

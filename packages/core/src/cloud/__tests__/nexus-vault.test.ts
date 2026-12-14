@@ -54,6 +54,7 @@ import { create as tarCreate, extract as tarExtract } from 'tar';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decryptGlobal, encryptGlobal } from '../../crypto/credentials.js';
 import { _resetDeviceIdCacheForTests } from '../../llm/stable-device-id.js';
+import { getProjectRoot } from '../../project-scope.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -4007,6 +4008,35 @@ describe('cloud vault round 4 (#1773)', () => {
       'restored',
     );
     expect(read(b, 'project-info.json')).toBe(info);
+  });
+
+  it('a project restored with --into resolves as a project from that directory, and not from another one (T14901 AC3)', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    const { result } = await restoreOntoB(b);
+    expect(result.status).toBe('restored');
+    expect(path.resolve(result.target)).toBe(path.resolve(b.root));
+    const keep = { ...process.env };
+    try {
+      // A fresh process: no CLEO_DIR / CLEO_ROOT pin, only the working directory decides.
+      for (const k of ['CLEO_DIR', 'CLEO_ROOT', 'CLEO_PROJECT_ROOT']) delete process.env[k];
+      expect(path.resolve(getProjectRoot(result.target))).toBe(path.resolve(b.root));
+      expect(path.resolve(getProjectRoot(path.join(result.target, 'sub')))).toBe(
+        path.resolve(b.root),
+      );
+      const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'cleo-t14901-elsewhere-'));
+      try {
+        // The failure the "Next: cd" step exists for: any other directory is not the project.
+        expect(() => getProjectRoot(elsewhere)).toThrow(/Not inside a CLEO project/);
+      } finally {
+        fs.rmSync(elsewhere, { recursive: true, force: true });
+      }
+    } finally {
+      for (const k of ['CLEO_DIR', 'CLEO_ROOT', 'CLEO_PROJECT_ROOT']) {
+        if (keep[k] === undefined) delete process.env[k];
+        else process.env[k] = keep[k];
+      }
+    }
   });
 
   it('R5PROBE-1: on a machine without git, an edit to a marked file is a local change (T13038)', async () => {
