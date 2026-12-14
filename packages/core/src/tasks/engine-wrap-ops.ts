@@ -532,11 +532,17 @@ export async function taskClaimShow(
   params: TasksClaimShowParams,
 ): Promise<EngineResult<TasksClaimShowResult>> {
   const { taskId } = params;
-  if (!taskId) return engineError('E_INVALID_INPUT', 'taskId is required');
+  if (!taskId) {
+    // @sync-invariant none:local-only a read-only lease view; it writes no synced row
+    return engineError('E_INVALID_INPUT', 'taskId is required');
+  }
   try {
     const acc = await getTaskAccessor(projectRoot);
     const task = await acc.loadSingleTask(taskId);
-    if (!task) return engineError('E_NOT_FOUND', 'Task ' + taskId + ' not found');
+    if (!task) {
+      // @sync-invariant none:local-only a read-only lease view; it writes no synced row
+      return engineError('E_NOT_FOUND', 'Task ' + taskId + ' not found');
+    }
     const claim = task.claim;
     const now = claimClockNow();
     const live = claim !== undefined && isLiveClaim(claim, now);
@@ -556,6 +562,7 @@ export async function taskClaimShow(
       ...(claim ? { claim } : {}),
     });
   } catch (err: unknown) {
+    // @sync-invariant none:local-only a read-only lease view; it writes no synced row
     return cleoErrorToEngineResult(err, 'E_INTERNAL', 'Failed to read task claim');
   }
 }
