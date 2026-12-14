@@ -1598,6 +1598,43 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     }
   });
 
+  it('a verdict carried from an older head shows in the sweep outcome with both heads and the patch-id (T14908)', async () => {
+    const id = await seedTask(['only criterion']);
+    const merged = pr(36, `Closes: ${id} AC1`);
+    const head = merged.headRefOid ?? '';
+    const old = 'e'.repeat(40);
+    const carried = {
+      ...verdict(id, 36, 'AC1', head, 'met'),
+      carriedFrom: { headSha: old, patchId: 'p'.repeat(40), contentSha256: 'c'.repeat(64) },
+    };
+    const { deps } = fakeDeps([merged]);
+    const asked: Array<{ record?: boolean } | undefined> = [];
+    const result = await sweepMergedClosures(
+      root,
+      { force: true, dryRun: true },
+      {
+        ...deps,
+        reviewVerdicts: async (_s, _t, _p, _h, opts) => {
+          asked.push(opts);
+          return [carried];
+        },
+      },
+    );
+    // A dry run reads carries without writing their audit rows.
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every((o) => o?.record === false)).toBe(true);
+    const outcome = result.prs.flatMap((p) => p.outcomes).find((o) => o.taskId === id);
+    expect(outcome?.carried).toEqual([
+      {
+        ac: 'AC1',
+        verdictId: carried.id,
+        fromHeadSha: old,
+        toHeadSha: head,
+        patchId: 'p'.repeat(40),
+      },
+    ]);
+  });
+
   it("a verdict by the task's own author does not count", async () => {
     const id = await seedTask(['only criterion']);
     const merged = pr(34, `Closes: ${id} AC1`);

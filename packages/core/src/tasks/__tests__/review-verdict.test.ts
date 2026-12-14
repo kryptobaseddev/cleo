@@ -8,9 +8,8 @@
  * @task T14122
  */
 
-import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { ReviewVerdict, Task } from '@cleocode/contracts';
@@ -1884,22 +1883,9 @@ describe('identityKey folds through the UTS #39 confusables table (T14885)', () 
     const { renderConfusables } = (await import(pathToFileURL(generator).href)) as {
       renderConfusables: (raw: Buffer) => string;
     };
-    // The generator writes JSON double quotes; the committed file is what biome check --write
-    // makes of that output, so format a scratch copy beside it the same way before comparing.
-    const scratch = path.join(here, '../confusables.regen-check.generated.ts');
-    let formatted: string;
-    try {
-      writeFileSync(scratch, renderConfusables(vendored));
-      execFileSync('npx', ['biome', 'check', '--write', scratch], {
-        cwd: path.resolve(here, '../../../../..'),
-        stdio: 'pipe',
-      });
-      formatted = readFileSync(scratch, 'utf8');
-    } finally {
-      rmSync(scratch, { force: true });
-    }
+    // The generator emits the committed, formatted shape itself, so no formatter pass or scratch file.
     const committed = readFileSync(path.join(here, '../confusables.generated.ts'), 'utf8');
-    expect(committed).toBe(formatted);
+    expect(committed).toBe(renderConfusables(vendored));
   });
 
   it('the table is the generated UTS #39 data, not a hand-picked list', () => {
@@ -1918,7 +1904,7 @@ describe('identityKey folds through the UTS #39 confusables table (T14885)', () 
       path.resolve(here, '../../../../../scripts/generate-confusables.mjs'),
       'utf8',
     );
-    expect(generator).toContain('export const CONFUSABLES_DATA: string = ');
+    expect(generator).toContain("'export const CONFUSABLES_DATA: string'");
     const dts = path.resolve(here, '../../../../dist/tasks/confusables.generated.d.ts');
     if (existsSync(dts)) {
       expect(readFileSync(dts, 'utf8')).toContain('CONFUSABLES_DATA: string;');

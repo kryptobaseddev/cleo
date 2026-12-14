@@ -118,6 +118,7 @@ import { writeRestoreMarker } from '../store/restore-marker.js';
 import { ROW_IDENTITY_EXEMPT } from '../store/row-identity-registry.js';
 import { FIRST_OPEN_LOCK_SUFFIX } from '../store/sqlite.js';
 import { setCaptureEnabled } from '../store/sync/capture.js';
+import { reenableSyncFlags } from '../store/sync/disable.js';
 import { isSyncFlagOn, setSyncFlag, UNRELEASED_FLAGS } from '../store/sync/flags.js';
 import {
   completeGenesis,
@@ -2223,7 +2224,14 @@ async function enableSyncPushImpl(
   const resuming = pendingCut && fs.existsSync(saved.bundle) && fs.existsSync(saved.meta);
   const base = { apiUrl: conn.apiUrl, scope: t.scope, streamId: t.streamId };
   if (cutBefore !== undefined && !pendingCut) {
-    if (!isSyncFlagOn(db, 'sync.pull')) setSyncFlag(db, 'sync.pull', true);
+    // T14905: a store taken off with `cleo sync disable` is turned back on here (seal, push, pull).
+    const reenabled = reenableSyncFlags(db).changed;
+    if (reenabled.length > 0) {
+      warnings.push({
+        code: 'W_SYNC_REENABLED',
+        message: 'turned sync back on: ' + reenabled.join(', '),
+      });
+    }
     return {
       ...base,
       status: 'already',

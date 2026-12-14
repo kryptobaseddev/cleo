@@ -564,8 +564,10 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
     }
     const { checkPrReviews } = await import('@cleocode/core/tasks/review-verdict.js');
     const acs = params.acs !== undefined ? list(params.acs) : undefined;
+    // T14908: a query writes nothing, so a verdict carried to the new head is read, not recorded.
     const checks = await checkPrReviews(getProjectRoot(), pr, taskIds, {
       ...(acs !== undefined ? { acs } : { claimedFromBody: true }),
+      record: false,
     });
     return lafsSuccess(
       { prNumber: pr, ready: checks.every((c) => c.gaps.length === 0), checks },
