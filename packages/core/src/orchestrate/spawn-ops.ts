@@ -2651,7 +2651,7 @@ async function laneAdmit(
             Math.round(LANE_RETRY_AFTER_MS / 1000) +
             's. If it keeps failing and no cleo spawn is running, check ' +
             lockFile +
-            ' (a lock older than 10s is taken over automatically); to bypass the lane: --override --override-reason "<why>".',
+            ' (a lock older than 10s is taken over automatically). --override does not help here: it needs the same lane lock and queue file. Retry.',
         },
       ),
     };

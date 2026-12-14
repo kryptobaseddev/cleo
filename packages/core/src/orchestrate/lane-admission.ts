@@ -138,12 +138,48 @@ export type LaneAdmission =
       readonly retryAfterMs: number;
     };
 
+/**
+ * A lane queue file that cannot be read or parsed (T14882). Admission turns it into the
+ * retryable `E_SPAWN_LANE_UNAVAILABLE` refusal; a release or dequeue leaves the file alone.
+ */
+export class LaneStateError extends Error {
+  readonly code = 'E_LANE_STATE_UNREADABLE';
+  readonly file: string;
+  constructor(file: string, message: string) {
+    super(message);
+    this.file = file;
+    this.name = 'LaneStateError';
+  }
+}
+
+function laneStateError(file: string, what: string, cause: unknown): LaneStateError {
+  const why = cause instanceof Error ? ': ' + cause.message : '';
+  // @sync-invariant none:local-only the lane queue is a local file; the failure is reported, nothing synced is written
+  return new LaneStateError(file, 'lane queue file ' + file + ' ' + what + why);
+}
+
 function readState(file: string): LaneState {
   let parsed: unknown;
+  let text: string;
   try {
-    parsed = JSON.parse(readFileSync(file, 'utf8'));
-  } catch {
-    return { entries: [], reservations: [] };
+    text = readFileSync(file, 'utf8');
+  } catch (err) {
+    // Only a missing file is an empty lane. Any other read failure (EACCES on a mode-000
+    // file, EISDIR, EIO) must not read as "nothing queued": that loses reservations and
+    // lets the cap be exceeded (T14882 review).
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { entries: [], reservations: [] };
+    // @sync-invariant none:local-only the lane queue is a local file; the failure is reported, nothing synced is written
+    throw laneStateError(file, 'could not be read', err);
+  }
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    // @sync-invariant none:local-only the lane queue is a local file; the failure is reported, nothing synced is written
+    throw laneStateError(file, 'is not valid JSON', err);
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    // @sync-invariant none:local-only the lane queue is a local file; the failure is reported, nothing synced is written
+    throw laneStateError(file, 'is not a lane queue object', undefined);
   }
   const raw = parsed as { entries?: unknown; reservations?: unknown };
   const entries = Array.isArray(raw.entries)
@@ -377,7 +413,13 @@ export function releaseLaneReservation(
   file: string = laneQueueFile(projectRoot),
 ): boolean {
   return withLaneLock(file, () => {
-    const state = readState(file);
+    let state: LaneState;
+    try {
+      state = readState(file);
+    } catch {
+      // Unreadable: leave it as it is (admission refuses until it is fixed); the slot lapses.
+      return false;
+    }
     const reservations = state.reservations.filter((r) => r.token !== token);
     if (reservations.length === state.reservations.length) return false;
     writeState(file, { entries: state.entries, reservations });
@@ -400,7 +442,13 @@ export function dequeueLaneSpawn(
   file: string = laneQueueFile(projectRoot),
 ): boolean {
   return withLaneLock(file, () => {
-    const before = readState(file);
+    let before: LaneState;
+    try {
+      before = readState(file);
+    } catch {
+      // Unreadable: never overwrite it with an empty lane (T14882 review).
+      return false;
+    }
     const entries = before.entries.filter((e) => e.taskId !== taskId);
     const reservations = before.reservations.filter((r) => r.taskId !== taskId);
     if (
