@@ -53,10 +53,10 @@ import { CleoError } from '../errors.js';
 import { CONFUSABLES_DATA } from './confusables.generated.js';
 import {
   carryVerdictsForward,
+  fetchPrRefs,
   type GitRunner,
   gitPatchFingerprint,
   type PatchFingerprint,
-  runGit,
 } from './review-carry.js';
 
 /** The audit action a verdict is recorded under. */
@@ -254,7 +254,7 @@ function gh(run: GhRunner, args: string[], cwd: string): string {
  * @returns The deps.
  * @task T14328
  */
-export function ghReviewDeps(run: GhRunner = runGh, git: GitRunner = runGit): ReviewDeps {
+export function ghReviewDeps(run: GhRunner = runGh, git?: GitRunner): ReviewDeps {
   return {
     async prHead(cwd, prNumber) {
       const out = gh(
@@ -283,13 +283,9 @@ export function ghReviewDeps(run: GhRunner = runGh, git: GitRunner = runGit): Re
       ).trim();
       const out = new Map<string, PatchFingerprint | null>();
       if (!/^[A-Za-z0-9._][A-Za-z0-9._/-]*$/.test(base)) return out;
-      try {
-        // The base and the PR's heads, so each head and its merge base are in this clone. A failed
-        // fetch leaves what is there: a head that is missing then has no fingerprint.
-        git(['fetch', '--no-tags', 'origin', base, 'refs/pull/' + prNumber + '/head'], cwd);
-      } catch {
-        // Offline or no remote: fall through to what the clone has.
-      }
+      // The base and the PR's heads, so each head and its merge base are in this clone. A failed
+      // fetch leaves what is there: a head that is missing then has no fingerprint.
+      fetchPrRefs(cwd, base, prNumber, git);
       for (const sha of shas) out.set(sha, gitPatchFingerprint(cwd, 'origin/' + base, sha, git));
       return out;
     },
@@ -915,9 +911,16 @@ export async function recordReviewVerdict(
   }
 
   if (input.answers !== undefined) {
-    const answered = (await reviewVerdictsFor(projectRoot, input.taskId, input.prNumber)).find(
-      (v) => v.id === input.answers,
-    );
+    // T14908: an unmet carried to this head (the net diff is unchanged) is answered on this head.
+    const answered = (
+      await reviewVerdictsCarriedTo(
+        projectRoot,
+        input.taskId,
+        input.prNumber,
+        packet.headSha,
+        opts.deps ?? defaultReviewDeps,
+      )
+    ).find((v) => v.id === input.answers);
     if (
       input.verdict !== 'met' ||
       answered === undefined ||

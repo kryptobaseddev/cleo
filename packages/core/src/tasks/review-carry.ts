@@ -8,8 +8,9 @@
  *
  * It fails closed. A diff that cannot be computed on either head, a binary change, an empty diff,
  * or any difference keeps the verdict stale. `git patch-id` ignores whitespace, so a second
- * fingerprint over the exact added and removed lines (no context, whitespace kept) must match too:
- * a one-character whitespace edit inside a string is a different diff.
+ * fingerprint over the diff with ten lines of context (whitespace kept, no blob ids or line
+ * numbers) must match too: a one-character whitespace edit inside a string is a different diff, and
+ * the same line added to a different one of several identically framed blocks is too.
  *
  * The stored verdict is never rewritten. The check reads it with `carriedFrom` set, and each carry
  * is written once as a `review.carry-forward` audit row; a carry whose row cannot be written is not
@@ -20,7 +21,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import type { ReviewVerdict } from '@cleocode/contracts';
+import type { ReviewCarry, ReviewVerdict } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
 
 /** The audit action a carry-forward is recorded under (T14908). */
@@ -30,15 +31,21 @@ export const REVIEW_CARRY_FORWARD_ACTION = 'review.carry-forward';
 export interface PatchFingerprint {
   /** `git patch-id --stable` of the net diff. */
   patchId: string;
-  /** sha256 of the exact added and removed lines, whitespace kept (`patch-id` ignores whitespace). */
+  /**
+   * sha256 of the diff with ten lines of context, whitespace kept (`patch-id` ignores whitespace),
+   * without the `index` blob ids and hunk line numbers that a main merge elsewhere in a file moves.
+   */
   contentSha256: string;
 }
 
 /** Runs `git` with arguments in a work tree and returns its stdout; throws on failure. */
 export type GitRunner = (args: string[], cwd: string, input?: string) => string;
 
-/** The default {@link GitRunner}: bounded `git` in the work tree. */
-export const runGit: GitRunner = (args, cwd, input) =>
+/**
+ * The default {@link GitRunner}: bounded, synchronous `git` in the work tree. Module-private: the
+ * atomic `runGit` primitive lives in `tools/shell.ts` (async, no stdin), and `patch-id` needs stdin.
+ */
+const gitSync: GitRunner = (args, cwd, input) =>
   execFileSync(
     'git',
     args,
@@ -54,8 +61,19 @@ export const runGit: GitRunner = (args, cwd, input) =>
 
 const SHA = /^[0-9a-f]{40}$/;
 
-/** The diff lines that carry a change: file headers, modes, and every added or removed line. */
-const CHANGE_LINE = /^(diff --git |[+-]|new file mode|deleted file mode|old mode|new mode)/;
+/** Context lines in the content fingerprint, so a hunk's place among identical blocks counts. */
+const CONTENT_CONTEXT = 10;
+
+/**
+ * The content fingerprint's view of one diff line: `index` lines (blob ids, which an unrelated
+ * main change to the same file moves) are dropped and a hunk header keeps only its `@@` marker
+ * (its line numbers move the same way). Everything else, mode lines included, is kept verbatim.
+ */
+function contentLine(line: string): string | null {
+  if (line.startsWith('index ')) return null;
+  if (line.startsWith('@@')) return '@@';
+  return line;
+}
 
 /**
  * The fingerprint of `sha`'s net diff against `baseRef`, or null when it cannot be computed
@@ -72,7 +90,7 @@ export function gitPatchFingerprint(
   cwd: string,
   baseRef: string,
   sha: string,
-  run: GitRunner = runGit,
+  run: GitRunner = gitSync,
 ): PatchFingerprint | null {
   try {
     if (!SHA.test(sha)) return null;
@@ -82,16 +100,21 @@ export function gitPatchFingerprint(
       '--no-color',
       '--no-ext-diff',
       '--no-renames',
+      '--no-textconv',
+      '--ignore-submodules=none',
       '--src-prefix=a/',
       '--dst-prefix=b/',
     ];
     const diff = run(['diff', ...flags, base, sha], cwd);
-    const exact = run(['diff', '-U0', ...flags, base, sha], cwd);
+    const exact = run(['diff', '-U' + CONTENT_CONTEXT, ...flags, base, sha], cwd);
     if (diff === '' || exact === '') return null;
     if (/^(GIT binary patch|Binary files )/m.test(diff + exact)) return null;
     const patchId = run(['patch-id', '--stable'], cwd, diff).split(/\s+/)[0] ?? '';
     if (!/^[0-9a-f]{40,64}$/.test(patchId)) return null;
-    const lines = exact.split('\n').filter((l) => CHANGE_LINE.test(l));
+    const lines = exact.split('\n').flatMap((l) => {
+      const kept = contentLine(l);
+      return kept === null ? [] : [kept];
+    });
     return {
       patchId,
       contentSha256: createHash('sha256').update(lines.join('\n')).digest('hex'),
@@ -99,6 +122,63 @@ export function gitPatchFingerprint(
   } catch {
     return null;
   }
+}
+
+/**
+ * Fetch a PR's base and head refs into the clone (T14908), so each head and its merge base can be
+ * fingerprinted. A failed fetch (offline, no remote) leaves what the clone has.
+ *
+ * @param cwd - A work tree of the repository.
+ * @param base - The PR's base branch name.
+ * @param prNumber - The PR.
+ * @param run - The `git` runner (tests inject one).
+ * @task T14908
+ */
+export function fetchPrRefs(
+  cwd: string,
+  base: string,
+  prNumber: number,
+  run: GitRunner = gitSync,
+): void {
+  try {
+    run(['fetch', '--no-tags', 'origin', base, 'refs/pull/' + prNumber + '/head'], cwd);
+  } catch {
+    // Offline or no remote: fall through to what the clone has.
+  }
+}
+
+/**
+ * The carries behind the verdicts that decide each criterion on `headSha` (T14908): for each
+ * criterion, the latest verdict reading on the head, when it was carried from an older head.
+ * The merge sweep and the review dispatch show these, as `review check` does.
+ *
+ * @param verdicts - Verdicts as read on `headSha` ({@link carryVerdictsForward}).
+ * @param acs - The criteria judged.
+ * @param headSha - The head judged.
+ * @returns One entry per criterion decided by a carried verdict.
+ * @task T14908
+ */
+export function carriesOn(
+  verdicts: readonly ReviewVerdict[],
+  acs: readonly string[],
+  headSha: string,
+): ReviewCarry[] {
+  const out: ReviewCarry[] = [];
+  for (const ac of acs) {
+    const latest = verdicts
+      .filter((v) => v.ac === ac && v.headSha === headSha)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .at(-1);
+    if (latest?.carriedFrom !== undefined)
+      out.push({
+        ac,
+        verdictId: latest.id,
+        fromHeadSha: latest.carriedFrom.headSha,
+        toHeadSha: headSha,
+        patchId: latest.carriedFrom.patchId,
+      });
+  }
+  return out;
 }
 
 /** One carried verdict, for the audit row and the output. */

@@ -14,6 +14,7 @@
  */
 
 import type { MergedCleanupResult } from './operations/worktree.js';
+import type { ReviewCarry } from './review-verdict.js';
 
 /** One `Closes:` / `Refs:` line of a PR body. */
 export interface MergeDirective {
@@ -72,6 +73,11 @@ export interface MergeTaskOutcome {
    * failing tests a later PR proved flaky and fixed, naming that PR (T14696).
    */
   reason?: string;
+  /**
+   * The verdicts on the PR's head that were recorded on an older head with the same net diff
+   * (T14908), one per criterion they decide: original head, new head and patch-id.
+   */
+  carried?: ReviewCarry[];
 }
 
 /** The sweep's result for one merged PR. */

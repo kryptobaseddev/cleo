@@ -51,6 +51,7 @@ import type {
   MergeSweepReconcile,
   MergeSweepResult,
   MergeTaskOutcome,
+  ReviewCarry,
   ReviewVerdict,
   Task,
   TaskAuditLogRow,
@@ -1208,7 +1209,7 @@ async function applyDirective(
   dryRun: boolean,
 ): Promise<MergeTaskOutcome & { reran?: boolean; ciWait?: boolean }> {
   const { taskId, acs } = directive;
-  const base = { taskId, acs };
+  const base: { taskId: string; acs: string[]; carried?: ReviewCarry[] } = { taskId, acs };
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(storeRoot);
   const task = await accessor.loadSingleTask(taskId);
@@ -1255,6 +1256,12 @@ async function applyDirective(
   const verdicts = deps.reviewVerdicts
     ? await deps.reviewVerdicts(storeRoot, taskId, pr.number, pr.headRefOid ?? undefined)
     : [];
+  // T14908: every outcome from here on shows the verdicts that count on this head by carry-forward.
+  if (pr.headRefOid) {
+    const { carriesOn } = await import('./review-carry.js');
+    const carried = carriesOn(verdicts, acs, pr.headRefOid);
+    if (carried.length > 0) base.carried = carried;
+  }
   const unverified = await unverifiedCriteria(
     verdicts,
     acs,

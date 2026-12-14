@@ -1060,10 +1060,11 @@ export async function defaultMergeTrainDeps(root: string): Promise<MergeTrainDep
       return authorKeysFor(r, taskIds, messages);
     },
     async reviewersWithMetVerdict(r, prNumber, taskIds, headSha) {
-      const { reviewVerdictsFor } = await import('./review-verdict.js');
+      const { reviewVerdictsCarriedTo } = await import('./review-verdict.js');
       const agents: string[] = [];
+      // T14908: a named reviewer's met on an older head counts when the net diff is unchanged.
       for (const taskId of taskIds)
-        for (const v of await reviewVerdictsFor(r, taskId, prNumber))
+        for (const v of await reviewVerdictsCarriedTo(r, taskId, prNumber, headSha))
           if (
             v.headSha === headSha &&
             v.verdict === 'met' &&

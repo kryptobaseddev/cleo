@@ -248,6 +248,11 @@ export interface ReviewDispatchDecision {
   reason: string;
   /** The route, once the diff was read. */
   routing?: ReviewRouting;
+  /**
+   * Verdicts that count on this head because they were recorded on an older head with the same net
+   * diff (T14908): original head, new head and patch-id. Those criteria are not dispatched again.
+   */
+  carried?: ReviewCarry[];
   /** The dispatches recorded (or, on a dry run, that would be), one per task. */
   dispatches?: ReviewDispatch[];
   /** The brief to hand the reviewer agent, for `dispatch`. */

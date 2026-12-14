@@ -8,7 +8,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,6 +19,7 @@ import {
   type TestDbEnv,
 } from '../../store/__tests__/test-db-helper.js';
 import {
+  carriesOn,
   gitPatchFingerprint,
   type PatchFingerprint,
   REVIEW_CARRY_FORWARD_ACTION,
@@ -302,8 +303,9 @@ describe('verdict carry-forward (T14908)', () => {
     const headN = git('rev-parse', 'HEAD');
     const was = gitPatchFingerprint(repo, 'main', headA) as PatchFingerprint;
     const now = gitPatchFingerprint(repo, 'main', headN) as PatchFingerprint;
-    expect(now.contentSha256).toBe(was.contentSha256);
+    // Both differ: the patch-id over three lines of context, the content hash over ten.
     expect(now.patchId).not.toBe(was.patchId);
+    expect(now.contentSha256).not.toBe(was.contentSha256);
     const c = await check(headN);
     expect(c?.gaps.map((g) => g.kind)).toEqual(['stale']);
   });
@@ -332,6 +334,161 @@ describe('verdict carry-forward (T14908)', () => {
     writeFileSync(join(repo, 'logo.bin'), Buffer.from([0, 1, 2, 255]));
     const head = commit('binary');
     expect(gitPatchFingerprint(repo, 'main', head)).toBeNull();
+  });
+});
+
+describe('what the fingerprint sees (T14908)', () => {
+  /** A branch off main with `edit` applied; returns its head. */
+  function branch(name: string, edit: () => void): string {
+    git('checkout', '-q', 'main');
+    git('checkout', '-q', '-b', name);
+    edit();
+    return commit(name);
+  }
+
+  it('an empty diff has no fingerprint', () => {
+    git('checkout', '-q', 'main');
+    git('checkout', '-q', '-b', 'nothing');
+    git('commit', '-q', '--allow-empty', '-m', 'empty');
+    expect(gitPatchFingerprint(repo, 'main', git('rev-parse', 'HEAD'))).toBeNull();
+  });
+
+  it('a pure rename is fingerprinted as a delete and an add, so the new name counts', () => {
+    const toX = branch('to-x', () => git('mv', 'src/other.ts', 'src/x.ts'));
+    const toY = branch('to-y', () => git('mv', 'src/other.ts', 'src/y.ts'));
+    const x = gitPatchFingerprint(repo, 'main', toX);
+    const y = gitPatchFingerprint(repo, 'main', toY);
+    // With rename detection a 100% rename has no hunk and patch-id prints nothing.
+    expect(x).not.toBeNull();
+    expect(y).not.toBeNull();
+    expect(x?.patchId).not.toBe(y?.patchId);
+    expect(x?.contentSha256).not.toBe(y?.contentSha256);
+  });
+
+  it('a mode change on top of the same edit is a different diff', () => {
+    const plain = branch('plain', () => write('src/list.ts', change(10)));
+    const exec = branch('exec', () => {
+      write('src/list.ts', change(10));
+      chmodSync(join(repo, 'src/list.ts'), 0o755);
+    });
+    const a = gitPatchFingerprint(repo, 'main', plain) as PatchFingerprint;
+    const b = gitPatchFingerprint(repo, 'main', exec) as PatchFingerprint;
+    expect(b.contentSha256).not.toBe(a.contentSha256);
+  });
+
+  it('the same line in a different file is a different diff', () => {
+    const inList = branch('in-list', () => write('src/list.ts', LIST + 'export const z = 0;\n'));
+    const inOther = branch('in-other', () =>
+      write('src/other.ts', 'export const o = 1;\nexport const z = 0;\n'),
+    );
+    const a = gitPatchFingerprint(repo, 'main', inList) as PatchFingerprint;
+    const b = gitPatchFingerprint(repo, 'main', inOther) as PatchFingerprint;
+    expect(b.patchId).not.toBe(a.patchId);
+    expect(b.contentSha256).not.toBe(a.contentSha256);
+  });
+
+  it('a textconv driver or a submodule setting in the clone does not change the fingerprint', () => {
+    const before = gitPatchFingerprint(repo, 'main', headA);
+    expect(before).not.toBeNull();
+    writeFileSync(join(repo, '.git', 'info', 'attributes'), '*.ts diff=upper\n');
+    git('config', 'diff.upper.textconv', 'tr a-z A-Z');
+    git('config', 'diff.ignoreSubmodules', 'all');
+    expect(gitPatchFingerprint(repo, 'main', headA)).toEqual(before);
+  });
+
+  it('the same line added to a different one of several identically framed blocks is a different diff', () => {
+    const body = Array.from({ length: 6 }, () => '  step();').join('\n');
+    const blocks = Array.from(
+      { length: 6 },
+      (_, i) => 'function f' + i + '() {\n' + body + '\n}\n',
+    );
+    const file = blocks.join('\n');
+    git('checkout', '-q', 'main');
+    write('src/blocks.ts', file);
+    commit('blocks');
+    /** Insert the kill in the middle of block `n`. */
+    const withKill = (n: number): string =>
+      blocks
+        .map((b, i) =>
+          i === n
+            ? b.replace(
+                '  step();\n  step();\n  step();\n',
+                '  step();\n  step();\n  step();\n  process.kill(pid, "SIGKILL");\n',
+              )
+            : b,
+        )
+        .join('\n');
+    const in3 = branch('kill-3', () => write('src/blocks.ts', withKill(3)));
+    const in4 = branch('kill-4', () => write('src/blocks.ts', withKill(4)));
+    const a = gitPatchFingerprint(repo, 'main', in3) as PatchFingerprint;
+    const b = gitPatchFingerprint(repo, 'main', in4) as PatchFingerprint;
+    // Three lines of context either side are identical, so patch-id cannot tell them apart.
+    expect(b.patchId).toBe(a.patchId);
+    expect(b.contentSha256).not.toBe(a.contentSha256);
+  });
+});
+
+describe('a carried verdict on the new head (T14908)', () => {
+  it('an unmet carried to the new head can be answered by id there by another reviewer', async () => {
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-two');
+    await bindTestSession(env, 'ses_20261110000000_b0b0b0');
+    const packetA = await buildReviewPacket(env.tempDir, 7, 'T001', depsAt(headA));
+    const unmet = await recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac: 'AC1',
+        verdict: 'unmet',
+        reason: 'no negative-limit check',
+        packetSha256: packetA.packetSha256,
+      },
+      { deps: depsAt(headA) },
+    );
+    const headB = mergeMainIn();
+    expect((await check(headB))?.gaps.map((g) => g.kind)).toEqual(['unmet']);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-three');
+    await bindTestSession(env, 'ses_20261110000000_c0c0c0');
+    const packetB = await buildReviewPacket(env.tempDir, 7, 'T001', depsAt(headB));
+    await recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac: 'AC1',
+        verdict: 'met',
+        reason: 'the check is there after all',
+        packetSha256: packetB.packetSha256,
+        answers: unmet.id,
+      },
+      { deps: depsAt(headB) },
+    );
+    expect((await check(headB))?.met).toEqual(['AC1']);
+  });
+
+  it('carriesOn lists the carry behind the latest verdict on the head, per criterion', () => {
+    const at = (id: string, ac: string, createdAt: string, from?: string) =>
+      ({
+        id,
+        ac,
+        headSha: 'b'.repeat(40),
+        createdAt,
+        ...(from ? { carriedFrom: { headSha: from, patchId: 'p', contentSha256: 'c' } } : {}),
+      }) as unknown as Parameters<typeof carriesOn>[0][number];
+    const verdicts = [
+      at('v1', 'AC1', '2026-12-01T00:00:00Z', 'a'.repeat(40)),
+      at('v2', 'AC2', '2026-12-01T00:00:00Z', 'a'.repeat(40)),
+      at('v3', 'AC2', '2026-12-02T00:00:00Z'),
+    ];
+    expect(carriesOn(verdicts, ['AC1', 'AC2'], 'b'.repeat(40))).toEqual([
+      {
+        ac: 'AC1',
+        verdictId: 'v1',
+        fromHeadSha: 'a'.repeat(40),
+        toHeadSha: 'b'.repeat(40),
+        patchId: 'p',
+      },
+    ]);
   });
 });
 
