@@ -70,6 +70,9 @@ function stubGh(heads: string[], diff = DIFF, commits: string[] = []): ReviewDep
 let env: TestDbEnv;
 
 beforeEach(async () => {
+  // T14852: a reviewer with no agent identity is refused, so the tests run as an identified
+  // reviewer unless a test sets its own CLEO_AGENT_ID (the Mac mini shell exports one; CI does not).
+  vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
   env = await createTestDb();
   await seedTasks(env.accessor, [
     {
