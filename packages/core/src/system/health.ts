@@ -31,6 +31,7 @@ import {
   resolveOrCwd,
 } from '../paths.js';
 import { getSystemInfo, type SystemInfo } from '../platform.js';
+import { checkDeployDrift } from '../release/deploy-drift.js';
 import {
   checkBrainDb,
   checkCleoStructure,
@@ -1399,6 +1400,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(mapCheckResult(checkAffectedTestScope(projectRoot)));
   // T13096: GitHub workflows but no evidence.ciSatisfies, with the block to add.
   checks.push(mapCheckResult(await checkCiSatisfies(projectRoot)));
+  // T14877: a deployed environment whose SHA trails origin/main, or is unknown.
+  checks.push(mapCheckResult(checkDeployDrift(projectRoot)));
 
   checks.push(mapCheckResult(checkInjection(projectRoot)));
 
