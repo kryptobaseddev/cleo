@@ -2261,6 +2261,19 @@ async function createOwnedSqliteDataAccessor(
       return task;
     },
 
+    async findTaskByIdempotencyKey(key: string): Promise<Task | null> {
+      // T14871: indexed by the UNIQUE uq_tasks_tasks_idempotency_key.
+      const db = await getDb(cwd);
+      const rows = await db
+        .select({ id: schema.tasks.id })
+        .from(schema.tasks)
+        .where(eq(schema.tasks.idempotencyKey, key))
+        .limit(1)
+        .all();
+      const id = rows[0]?.id;
+      return id ? accessor.loadSingleTask(id) : null;
+    },
+
     async getActiveSession(): Promise<Session | null> {
       const db = await getDb(cwd);
       const rows = await db

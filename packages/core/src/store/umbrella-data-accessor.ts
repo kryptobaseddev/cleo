@@ -257,6 +257,10 @@ export class UmbrellaDataAccessor implements DataAccessor {
     return (await this.tasks()).loadSingleTask(taskId);
   }
 
+  async findTaskByIdempotencyKey(key: string): Promise<Task | null> {
+    return (await (await this.tasks()).findTaskByIdempotencyKey?.(key)) ?? null;
+  }
+
   async addRelation(
     taskId: string,
     relatedTo: string,

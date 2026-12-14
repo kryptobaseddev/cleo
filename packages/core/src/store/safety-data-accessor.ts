@@ -205,6 +205,10 @@ export class SafetyDataAccessor implements DataAccessor {
     return this.inner.loadSingleTask(taskId);
   }
 
+  async findTaskByIdempotencyKey(key: string): Promise<Task | null> {
+    return (await this.inner.findTaskByIdempotencyKey?.(key)) ?? null;
+  }
+
   // ---- Relations (pass-through to inner, T5168) ----
 
   async addRelation(

@@ -9,6 +9,8 @@ import { randomBytes } from 'node:crypto';
 import type {
   ProjectMeta,
   Task,
+  TaskAddIdempotentMatch,
+  TaskAddWindowMatch,
   TaskKind,
   TaskPriority,
   TaskProvenance,
@@ -171,6 +173,19 @@ export interface AddTaskOptions {
    * @task T12298
    */
   autoDecompose?: boolean;
+  /**
+   * Retry key (T14871). Stored with the row in the insert transaction; a repeat
+   * with the same key returns the existing task and creates nothing. Reusing
+   * the key for a different title or parent is refused (`E_IDEMPOTENCY_KEY_REUSED`).
+   */
+  idempotencyKey?: string;
+  /**
+   * Keyless retry guard (T14871): return the task this session filed under the
+   * same parent with the same title within {@link ADD_RETRY_WINDOW_SECONDS}.
+   * Set only by the `tasks.add` entry point; batch and internal callers that
+   * legitimately repeat a title leave it off. `forceDuplicate` overrides it.
+   */
+  retryWindowDedup?: boolean;
 }
 
 /** Result of adding a task. */
@@ -185,6 +200,10 @@ export interface AddTaskResult {
   task: Task;
   duplicate?: boolean;
   dryRun?: boolean;
+  /** Set when the idempotency key matched an existing task; nothing was created (T14871). */
+  idempotent?: TaskAddIdempotentMatch;
+  /** Set when a keyless retry matched by the retry window; nothing was created (T14871). */
+  duplicateOf?: TaskAddWindowMatch;
   /** IDs created by this mutation, suitable for WorkGraph/projection consumers. */
   createdIds?: {
     tasks: string[];
@@ -862,6 +881,143 @@ export function findRecentDuplicate(
 }
 
 /**
+ * How long a keyless `cleo add` counts as a retry of the same session's
+ * earlier add with the same title and parent (T14871). A retry after a
+ * timeout or crash comes minutes later, past the 60-second
+ * {@link findRecentDuplicate} window.
+ */
+export const ADD_RETRY_WINDOW_SECONDS = 600;
+
+/** Longest accepted idempotency key (T14871). */
+export const IDEMPOTENCY_KEY_MAX_LENGTH = 200;
+
+/** Title compared for a retry: trimmed, inner whitespace collapsed, case folded. */
+function retryTitle(title: string): string {
+  return title.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/**
+ * The task a keyless retry of `cleo add` should return (T14871): same
+ * normalized title, same parent, filed by the same session within the window.
+ * The newest match wins.
+ *
+ * @param title - Title of the incoming add.
+ * @param parentId - Parent of the incoming add (`null` for a root).
+ * @param sessionId - Session running the incoming add.
+ * @param tasks - Candidate tasks (any order).
+ * @param windowSeconds - Retry window; defaults to {@link ADD_RETRY_WINDOW_SECONDS}.
+ * @param now - Current time in ms since the epoch.
+ * @returns The matching task, or null.
+ * @example
+ * ```ts
+ * const prior = findRetriedAdd('Fix login', 'T10', 'ses_1', candidates);
+ * ```
+ */
+export function findRetriedAdd(
+  title: string,
+  parentId: string | null,
+  sessionId: string,
+  tasks: readonly Task[],
+  windowSeconds: number = ADD_RETRY_WINDOW_SECONDS,
+  now: number = Date.now(),
+): Task | null {
+  const wanted = retryTitle(title);
+  const cutoff = now - windowSeconds * 1000;
+  let newest: Task | null = null;
+  for (const task of tasks) {
+    if (retryTitle(task.title) !== wanted) continue;
+    if ((task.parentId ?? null) !== parentId) continue;
+    if (task.provenance?.sessionId !== sessionId) continue;
+    const created = Date.parse(task.createdAt);
+    if (!(created > cutoff)) continue;
+    if (newest === null || created > Date.parse(newest.createdAt)) newest = task;
+  }
+  return newest;
+}
+
+/** Trim and bound a caller's idempotency key; undefined when none was given. */
+function normalizeIdempotencyKey(key: string | undefined): string | undefined {
+  if (key === undefined) return undefined;
+  const trimmed = typeof key === 'string' ? key.trim() : '';
+  if (trimmed.length === 0 || trimmed.length > IDEMPOTENCY_KEY_MAX_LENGTH) {
+    // @sync-invariant none:input-shape a malformed idempotency key is refused before anything is read or written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `Idempotency key must be 1-${IDEMPOTENCY_KEY_MAX_LENGTH} characters after trimming`,
+      {
+        fix: 'Pass a stable, non-empty --idempotency-key, e.g. a hash of the request',
+        details: { field: 'idempotencyKey' },
+      },
+    );
+  }
+  return trimmed;
+}
+
+/** The task stored with `key`, or null; refuses when the store cannot look keys up. */
+async function findTaskByKey(accessor: DataAccessor, key: string): Promise<Task | null> {
+  if (typeof accessor.findTaskByIdempotencyKey !== 'function') {
+    // @sync-invariant none:input-shape a key this store cannot honour is refused before anything is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      'This task store cannot look up idempotency keys, so the key was NOT applied',
+      {
+        fix: 'Query before retrying: cleo find "<title>" or cleo show <id> --full',
+        details: { field: 'idempotencyKey' },
+      },
+    );
+  }
+  return accessor.findTaskByIdempotencyKey(key);
+}
+
+/**
+ * The result for a repeated idempotency key (T14871): the existing task, or a
+ * refusal when the key was first used for a different title or parent.
+ */
+function idempotentReplay(
+  existing: Task,
+  key: string,
+  title: string,
+  parentId: string | null,
+): AddTaskResult {
+  const existingParent = existing.parentId ?? null;
+  if (retryTitle(existing.title) !== retryTitle(title) || existingParent !== parentId) {
+    // @sync-invariant none:input-shape a reused idempotency key is refused before anything is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `Idempotency key "${key}" already created ${existing.id} ("${existing.title}"` +
+        `${existingParent ? ` under ${existingParent}` : ''}); refusing to reuse it for a different ` +
+        `title or parent. Nothing was created.`,
+      {
+        codeName: 'E_IDEMPOTENCY_KEY_REUSED',
+        fix: `Inspect the existing task with cleo show ${existing.id} --full, or use a new --idempotency-key for different work`,
+        details: {
+          field: 'idempotencyKey',
+          key,
+          existingId: existing.id,
+          existingTitle: existing.title,
+          existingParentId: existingParent,
+          requestedTitle: title,
+          requestedParentId: parentId,
+        },
+      },
+    );
+  }
+  const note = `Task ${existing.id} already exists for this idempotency key; nothing created`;
+  return {
+    task: existing,
+    duplicate: true,
+    idempotent: {
+      matched: 'key',
+      key,
+      existingId: existing.id,
+      createdAt: existing.createdAt,
+      note,
+    },
+    warnings: [note],
+  };
+}
+
+/**
  * The first command on a project with no tasks: only a saga may be a root
  * (strict-spine containment, T11811), so the root saga comes first. Named in
  * the first `cleo add` refusal and in `cleo init`'s next steps (T14186).
@@ -1007,6 +1163,51 @@ export async function addTask(
   // Always use accessor (SQLite canonical storage per ADR-006)
   const dataAccessor =
     accessor ?? (await (await import('../store/data-accessor.js')).getTaskAccessor(cwd));
+
+  // T14871: a retried add returns the task the first call created. These run
+  // before the remaining validation so a retry is answered from the store even
+  // when the first add changed what that validation would now say.
+  const idempotencyKey = normalizeIdempotencyKey(options.idempotencyKey);
+  if (idempotencyKey !== undefined) {
+    const existing = await findTaskByKey(dataAccessor, idempotencyKey);
+    if (existing) return idempotentReplay(existing, idempotencyKey, options.title, parentId);
+  }
+  const filer = await resolveFiler(cwd);
+  if (
+    idempotencyKey === undefined &&
+    options.retryWindowDedup &&
+    !options.forceDuplicate &&
+    !options.dryRun &&
+    issues.length === 0 &&
+    filer?.sessionId
+  ) {
+    const { tasks: sameTitle } = await dataAccessor.queryTasks({
+      search: options.title,
+      parentId,
+      excludeStatus: ['cancelled', 'archived'],
+      summary: true,
+      limit: 50,
+    });
+    const prior = findRetriedAdd(options.title, parentId, filer.sessionId, sameTitle);
+    const existing = prior ? await dataAccessor.loadSingleTask(prior.id) : null;
+    if (existing) {
+      const note =
+        `Task ${existing.id} was filed by this session within the last ` +
+        `${ADD_RETRY_WINDOW_SECONDS / 60} minutes with the same title and parent; returned it ` +
+        `as a retried add and created nothing. Pass --force-duplicate to create another.`;
+      return {
+        task: existing,
+        duplicate: true,
+        duplicateOf: {
+          matched: 'window',
+          existingId: existing.id,
+          windowSeconds: ADD_RETRY_WINDOW_SECONDS,
+          note,
+        },
+        warnings: [note],
+      };
+    }
+  }
 
   // Resolve defaults — wrap normalizePriority to collect instead of throwing
   const status = options.status ?? 'pending';
@@ -1741,7 +1942,6 @@ export async function addTask(
   // is the task's author for review purposes (`reviewAuthors`), so a task a
   // coordinator files and a worker delivers without claiming still has a
   // provable author, and the filer can never review it.
-  const filer = await resolveFiler(cwd);
   if (filer !== null) task.provenance = filer;
 
   // Auto-initialize verification metadata on task creation (T061).
@@ -1782,7 +1982,7 @@ export async function addTask(
   // Wrap all writes in a transaction for TOCTOU safety (T023)
   const createdAcceptanceCriteriaIds: string[] = [];
   const reopenedAncestorIds: string[] = [];
-  await dataAccessor.transaction(async (tx: TransactionAccessor) => {
+  const writeTask = async (tx: TransactionAccessor): Promise<void> => {
     const severityAttestation =
       options.severity === undefined
         ? undefined
@@ -1804,7 +2004,8 @@ export async function addTask(
 
     // Insert the new task. Never an upsert: an id collision must fail loudly
     // with ID_COLLISION, not overwrite a different task (T12724).
-    await tx.insertNewTask(task);
+    // T14871: the idempotency key commits in the same INSERT as the row.
+    await tx.insertNewTask(task, idempotencyKey ? { origin: 'new', idempotencyKey } : undefined);
 
     // T10508 — DUAL WRITE: also persist AC rows into the new
     // task_acceptance_criteria table (T10502). The legacy
@@ -1948,7 +2149,19 @@ export async function addTask(
       type: taskType,
       ...(parentId ? { parentId } : {}),
     });
-  });
+  };
+  const racedKeyWinner = await dataAccessor.transaction(writeTask).then(
+    () => null,
+    // T14871: a concurrent add with the same key committed first, so the
+    // UNIQUE key refused this insert; answer with the winner's task.
+    async (err: Error) => {
+      const winner =
+        idempotencyKey === undefined ? null : await findTaskByKey(dataAccessor, idempotencyKey);
+      if (winner === null || idempotencyKey === undefined) throw err;
+      return idempotentReplay(winner, idempotencyKey, options.title, parentId);
+    },
+  );
+  if (racedKeyWinner) return racedKeyWinner;
 
   if (duplicateBypass) {
     // Compatibility mirror only; the task transaction contains authoritative evidence.

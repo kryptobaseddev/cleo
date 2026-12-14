@@ -187,6 +187,11 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     const tool = buildToolsList().find((t) => t.name === 'cleo_sentient_propose_list');
     expect(tool?.inputSchema.properties.limit).toBeDefined();
   });
+
+  it('tasks.add surfaces its `idempotencyKey` param in the inputSchema (T14871)', () => {
+    const tool = buildToolsList().find((t) => t.name === 'cleo_tasks_add');
+    expect(tool?.inputSchema.properties.idempotencyKey?.type).toBe('string');
+  });
 });
 
 describe('R3-T4 MCP tool-name mapping', () => {

@@ -2905,7 +2905,16 @@ export const OPERATIONS: OperationDef[] = [
           "Move the parent's text acceptance criteria onto a new first subtask when they would otherwise block this add (PM-Core V2 design-point 3) (T12298)",
         cli: { flag: 'auto-decompose' },
       },
+      {
+        // T14871: the CLI reads the global --idempotency-key flag; no per-command flag.
+        name: 'idempotencyKey',
+        type: 'string',
+        required: false,
+        description:
+          'Retry key: a repeat with the same key returns the task the first call created and creates nothing (T14871)',
+      },
     ] satisfies ParamDef[],
+    handlesIdempotencyKey: true,
     mcpExposed: true,
   },
   {

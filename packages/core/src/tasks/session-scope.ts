@@ -20,7 +20,12 @@
  * @adr ADR-051
  */
 
-import type { TaskRecord, TasksAddParams } from '@cleocode/contracts';
+import type {
+  TaskAddIdempotentMatch,
+  TaskAddWindowMatch,
+  TaskRecord,
+  TasksAddParams,
+} from '@cleocode/contracts';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -222,6 +227,10 @@ export async function addTaskWithSessionScope(
      */
     reopenedAncestors?: string[];
     autoDecomposed?: { childId: string; movedAcceptance: string[] };
+    /** The idempotency key matched an existing task; nothing was created (T14871). */
+    idempotent?: TaskAddIdempotentMatch;
+    /** A keyless retry matched by the retry window; nothing was created (T14871). */
+    duplicateOf?: TaskAddWindowMatch;
     /**
      * Present when the parent was NOT a plain explicit argument — an inference
      * fired, was declined as stale, or the session lookup failed.
@@ -254,6 +263,8 @@ export async function addTaskWithSessionScope(
         warnings?: string[];
         reopenedAncestors?: string[];
         autoDecomposed?: { childId: string; movedAcceptance: string[] };
+        idempotent?: TaskAddIdempotentMatch;
+        duplicateOf?: TaskAddWindowMatch;
       }>;
     }
 
@@ -262,6 +273,9 @@ export async function addTaskWithSessionScope(
       {
         ...toTaskAddOptions(params),
         parentId: resolvedParent,
+        // T14871: `cleo add` / MCP tasks.add answer a keyless retry with the
+        // task this session just filed (same title and parent).
+        retryWindowDedup: true,
         // T12136: so `E_CLEO_DEPTH_EXCEEDED` can say the parent was inherited
         // rather than named. The CLI may already have decided this upstream.
         parentSource:
@@ -277,6 +291,8 @@ export async function addTaskWithSessionScope(
       task: taskToRecord(result.task),
       duplicate: result.duplicate ?? false,
       dryRun: params.dryRun,
+      ...(result.idempotent && { idempotent: result.idempotent }),
+      ...(result.duplicateOf && { duplicateOf: result.duplicateOf }),
       // T12136: report the inference on the machine-readable channel.
       ...(inferenceNote ? { parentInference: { parentSource, note: inferenceNote } } : {}),
       ...(result.warnings?.length && { warnings: result.warnings }),

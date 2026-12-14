@@ -67,6 +67,13 @@ export interface OperationDef {
   tier: Tier;
   /** Whether the operation is safe to retry. */
   idempotent: boolean;
+  /**
+   * The handler itself honours an `idempotencyKey` param (T14871), persisting
+   * it with the write, so the dispatch idempotency middleware passes the key
+   * through instead of refusing it with `E_IDEMPOTENCY_UNSUPPORTED`. Only
+   * meaningful when {@link OperationDef.idempotent} is false.
+   */
+  handlesIdempotencyKey?: boolean;
   /** Whether this operation requires an active session. */
   sessionRequired: boolean;
   /** List of parameter keys that MUST be present in the request. */
