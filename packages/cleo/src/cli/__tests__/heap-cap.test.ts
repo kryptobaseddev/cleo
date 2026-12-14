@@ -128,5 +128,7 @@ describe('bin/cleo.js re-exec (T14856)', () => {
       error: { code: 1, codeName: 'E_CLI_ABORTED' },
     });
     expect(envelope.error.fix).toContain('cleo doctor');
+    // An unchanged retry aborts the same way: say so, so agents run the fix instead.
+    expect(envelope.error.retryable).toBe(false);
   });
 });

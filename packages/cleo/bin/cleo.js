@@ -181,7 +181,7 @@ if (
           'run "cleo session archive" to move old session payloads out of the database ' +
           '(reversible with "cleo session archive-restore <file>"), then retry.';
         process.stdout.write(
-          `${JSON.stringify({ success: false, error: { code: 1, codeName: 'E_CLI_ABORTED', message, fix } })}\n`,
+          `${JSON.stringify({ success: false, error: { code: 1, codeName: 'E_CLI_ABORTED', message, fix, retryable: false } })}\n`,
         );
         process.stderr.write(`cleo: E_CLI_ABORTED: ${message} ${fix}\n`);
         process.exit(1);

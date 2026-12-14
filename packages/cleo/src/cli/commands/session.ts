@@ -525,7 +525,10 @@ const archiveCommand = defineCommand({
     },
   },
   async run({ args }) {
-    const { archiveSessionPayloads, getProjectRoot } = await import('@cleocode/core');
+    const { getProjectRoot } = await import('@cleocode/core');
+    const { archiveSessionPayloads } = await import(
+      '@cleocode/core/sessions/session-payload-archive.js'
+    );
     const olderThanDays = args['older-than-days']
       ? Number.parseInt(String(args['older-than-days']), 10)
       : undefined;
@@ -564,7 +567,10 @@ const archiveRestoreCommand = defineCommand({
     },
   },
   async run({ args }) {
-    const { restoreSessionPayloads, getProjectRoot } = await import('@cleocode/core');
+    const { getProjectRoot } = await import('@cleocode/core');
+    const { restoreSessionPayloads } = await import(
+      '@cleocode/core/sessions/session-payload-archive.js'
+    );
     const result = await restoreSessionPayloads(await getProjectRoot(), String(args.file));
     cliOutput(result, { command: 'session archive-restore', operation: 'session.archive-restore' });
   },

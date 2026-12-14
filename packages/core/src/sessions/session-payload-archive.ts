@@ -25,7 +25,6 @@
 
 import { closeSync, createReadStream, fsyncSync, mkdirSync, openSync, writeSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import { createInterface } from 'node:readline';
 import type { DatabaseSync } from 'node:sqlite';
 import { getTableName } from 'drizzle-orm';
 import { getDb, getNativeTasksDb } from '../store/sqlite.js';
@@ -250,6 +249,7 @@ export async function restoreSessionPayloads(
   );
   let sessions = 0;
   // Line by line: an archive can be far larger than the heap.
+  const { createInterface } = await import('node:readline');
   const lines = createInterface({ input: createReadStream(absFile, 'utf8'), crlfDelay: Infinity });
   for await (const raw of lines) {
     if (!raw.trim()) continue;

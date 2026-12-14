@@ -52,7 +52,6 @@ import {
   type WorktreeScope,
   worktreeScope,
 } from '../project-scope.js';
-import { assertHeapHeadroom } from '../resources/heap-guard.js';
 import { acTextHash, buildAcRowId } from '../tasks/ac-identity.js';
 import {
   generateAuditLogId,
@@ -1950,6 +1949,9 @@ async function createOwnedSqliteDataAccessor(
       if (!filter) {
         // T14856: a whole-table read on a bloated store used to grow the heap
         // until V8 aborted (exit 134). Refuse it with a typed error first.
+        // Lazy: only the whole-table path pays for the guard module, which keeps
+        // `cleo show` and friends inside their startup module budgets (gate 39).
+        const { assertHeapHeadroom } = await import('../resources/heap-guard.js');
         assertHeapHeadroom({
           operation: 'Reading every session',
           storedBytes: await wholeSessionReadBytes(db),

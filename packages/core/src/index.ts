@@ -681,11 +681,9 @@ export {
 export type { DriftReport } from './sessions/index.js';
 // Sessions
 export {
-  archiveSessionPayloads,
   detectSessionDrift,
   endSession,
   listSessions,
-  restoreSessionPayloads,
   resumeSession,
   sessionStatus,
   startSession,
