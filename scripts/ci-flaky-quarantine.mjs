@@ -567,6 +567,27 @@ const HANG_POLL_MS = Number(process.env.FLAKY_HANG_POLL_MS) || 15_000;
 /** The reporter that names the test files in flight when vitest goes silent. */
 const HANG_REPORTER = fileURLToPath(new URL('./vitest-hang-reporter.mjs', import.meta.url));
 
+/** Free-memory fraction below which the runner is starved (T14902: "lost communication" shards). */
+export const MEMORY_FLOOR = Number(process.env.FLAKY_MEMORY_FLOOR) || 0.04;
+
+/** Consecutive low-memory polls before the run is killed. */
+const MEMORY_POLLS = Number(process.env.FLAKY_MEMORY_POLLS) || 3;
+
+/**
+ * MemAvailable / MemTotal from a /proc/meminfo-style file, or null where there is none
+ * (macOS, Windows). FLAKY_MEMINFO_FILE names a stand-in, for tests.
+ */
+export function freeMemoryFraction(file = process.env.FLAKY_MEMINFO_FILE || '/proc/meminfo') {
+  try {
+    const text = readFileSync(file, 'utf8');
+    const total = Number(/MemTotal:\s+(\d+)/.exec(text)?.[1]);
+    const avail = Number(/MemAvailable:\s+(\d+)/.exec(text)?.[1]);
+    return total > 0 && Number.isFinite(avail) ? avail / total : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * What to print when vitest hung: the test files still running (from the hang
  * reporter's state file) and the process table, so the log names the culprit.
@@ -574,11 +595,13 @@ const HANG_REPORTER = fileURLToPath(new URL('./vitest-hang-reporter.mjs', import
  * @param {string} stateFile
  * @param {number} silentMs
  */
-export function describeHang(stateFile, silentMs) {
+export function describeHang(stateFile, silentMs, reason = '') {
   const lines = [
-    '::error::vitest printed nothing for ' +
-      Math.round(silentMs / 1000) +
-      's and was killed as hung.',
+    reason
+      ? '::error::vitest was killed as hung: ' + reason
+      : '::error::vitest printed nothing for ' +
+        Math.round(silentMs / 1000) +
+        's and was killed as hung.',
   ];
   try {
     const state = JSON.parse(readFileSync(stateFile, 'utf8'));
@@ -594,7 +617,9 @@ export function describeHang(stateFile, silentMs) {
   } catch {
     lines.push('No hang state was recorded (the reporter never saw a file start).');
   }
-  const ps = spawnSync('ps', ['-eo', 'pid,ppid,etime,pcpu,rss,args'], { encoding: 'utf8' });
+  const ps = spawnSync('ps', ['-eo', 'pid,ppid,etime,pcpu,rss,args', '--sort=-rss'], {
+    encoding: 'utf8',
+  });
   if (ps.status === 0)
     lines.push(
       'Process table (node/vitest/pnpm only):',
@@ -647,11 +672,26 @@ function runVitest(command, args, reportPath, log) {
       partial[which] = lines.pop() ?? '';
       if (!unhandled && lines.some((l) => UNHANDLED_LINE.test(plain(l)))) unhandled = true;
     };
+    let lowMemory = 0;
     const watchdog = setInterval(() => {
+      if (hung) return;
       const silent = Date.now() - lastOutput;
-      if (silent < HANG_SILENCE_MS || hung) return;
+      const free = freeMemoryFraction();
+      lowMemory = free !== null && free < MEMORY_FLOOR ? lowMemory + 1 : 0;
+      const starved = lowMemory >= MEMORY_POLLS;
+      if (silent < HANG_SILENCE_MS && !starved) return;
       hung = true;
-      hangReport = describeHang(stateFile, silent);
+      hangReport = describeHang(
+        stateFile,
+        silent,
+        starved
+          ? 'the runner is out of memory (' +
+              Math.round((free ?? 0) * 1000) / 10 +
+              '% available for ' +
+              lowMemory +
+              ' checks); a starved runner drops the job ("lost communication") and its log'
+          : '',
+      );
       console.log('\n' + hangReport + '\n');
       sink?.write('\n' + hangReport + '\n');
       try {
@@ -694,9 +734,9 @@ function runVitest(command, args, reportPath, log) {
 /** A hung run blocks: the files that were running are in the summary, and it is not retried. */
 function reportHang(/** @type {string} */ hangReport) {
   summary(
-    '### Unit tests hung\n\nvitest printed nothing for ' +
+    '### Unit tests hung\n\nvitest was killed as hung (T14902): silent for ' +
       Math.round(HANG_SILENCE_MS / 60_000) +
-      ' minutes and was killed (T14902). It is not retried: a hang is not a flake. The test files still running:\n\n' +
+      ' minutes, or the runner ran out of memory. It is not retried: a hang is not a flake. The test files still running:\n\n' +
       '' +
       hangReport
         .split('\n')

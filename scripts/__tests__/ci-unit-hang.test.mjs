@@ -22,6 +22,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { freeMemoryFraction } from '../ci-flaky-quarantine.mjs';
 import HangStateReporter from '../vitest-hang-reporter.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -135,6 +136,62 @@ describe('ci-flaky-quarantine run on a vitest that hangs', () => {
     // The grandchild (a vitest worker fork) died with its parent.
     const pid = Number(readFileSync(path.join(dir, 'grandchild.pid'), 'utf8'));
     expect(() => process.kill(pid, 0)).toThrow();
+  });
+});
+
+describe('ci-flaky-quarantine run on a runner that runs out of memory', () => {
+  let dir;
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), 'hang-mem-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('reads MemAvailable over MemTotal, and null where there is no meminfo', () => {
+    const f = path.join(dir, 'meminfo');
+    writeFileSync(f, 'MemTotal:       1000 kB\nMemFree:  5 kB\nMemAvailable:    250 kB\n');
+    expect(freeMemoryFraction(f)).toBe(0.25);
+    expect(freeMemoryFraction(path.join(dir, 'missing'))).toBeNull();
+  });
+
+  it('kills a vitest that is still printing once the runner is starved, and names why', () => {
+    const meminfo = path.join(dir, 'meminfo');
+    writeFileSync(meminfo, 'MemTotal:       1000 kB\nMemAvailable:     10 kB\n');
+    const script = path.join(dir, 'chatty.mjs');
+    writeFileSync(script, 'setInterval(() => console.log("tick"), 100);\n');
+    const r = spawnSync(
+      process.execPath,
+      [
+        SCRIPT,
+        'run',
+        '--log',
+        path.join(dir, 'log'),
+        '--report',
+        path.join(dir, 'r.json'),
+        '--',
+        '--shard=1/8',
+      ],
+      {
+        cwd: dir,
+        encoding: 'utf8',
+        timeout: 60_000,
+        env: {
+          ...process.env,
+          FLAKY_VITEST_COMMAND: JSON.stringify([process.execPath, script]),
+          FLAKY_MEMINFO_FILE: meminfo,
+          FLAKY_MEMORY_POLLS: '2',
+          FLAKY_HANG_POLL_MS: '100',
+          FLAKY_QUARANTINE_GH: process.execPath,
+          GITHUB_STEP_SUMMARY: '',
+          GITHUB_EVENT_NAME: '',
+        },
+      },
+    );
+    const out = r.stdout + r.stderr;
+    expect(r.status).toBe(1);
+    expect(out).toContain('the runner is out of memory');
+    expect(out).toContain('Unit tests hung');
   });
 });
 
