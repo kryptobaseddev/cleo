@@ -26,6 +26,7 @@ import {
 } from '../cleo-rpc-agentmbx.js';
 import {
   CLEO_RPC_LISTENER_MAX_BODY_BYTES,
+  CLEO_RPC_LISTENER_MAX_REPLY_ATTEMPTS,
   CLEO_RPC_NEXUS_SENDER,
   type CleoRpcInboxHeader,
   type CleoRpcListenerLogRecord,
@@ -408,6 +409,47 @@ describe('startCleoRpcHostListener', () => {
     expect(stats).toMatchObject({ replyFailures: 1, replyDropped: 0, replied: 0 });
     expect(m.log).not.toContain('ack:' + id);
     expect(m.rows[0]?.acked).toBe(false);
+  });
+
+  it('a reply that always fails transiently is dropped and acked at the attempt cap (T14899)', async () => {
+    const m = memMailbox();
+    const { handler } = fakeGateway();
+    const id = m.add(request());
+    m.fail.reply = Number.POSITIVE_INFINITY;
+    m.fail.replyWith = Object.assign(new Error('relay timeout'), { code: 'E_RELAY_TIMEOUT' });
+    const logs: CleoRpcListenerLogRecord[] = [];
+    const stats = await startCleoRpcHostListener({
+      mailbox: m.mailbox,
+      handler: rpcHandler(handler),
+      maxPolls: CLEO_RPC_LISTENER_MAX_REPLY_ATTEMPTS + 3,
+      sleep: noSleep,
+      log: (r) => logs.push(r),
+    }).done;
+    expect(m.log.filter((l) => l === 'reply:' + id)).toHaveLength(
+      CLEO_RPC_LISTENER_MAX_REPLY_ATTEMPTS,
+    );
+    expect(stats).toMatchObject({
+      replyFailures: CLEO_RPC_LISTENER_MAX_REPLY_ATTEMPTS - 1,
+      replyDropped: 1,
+      replied: 0,
+    });
+    expect(logs.filter((r) => r.event === 'rpc.reply-dropped')).toEqual([
+      expect.objectContaining({ mailId: id, reason: 'retry-cap' }),
+    ]);
+    expect(m.rows[0]?.acked).toBe(true);
+  });
+
+  it('isNonRetryableReplyError decides on the error code, not the message (T14899)', () => {
+    // A code-bearing permanent refusal whose message says nothing about size.
+    expect(
+      isNonRetryableReplyError(
+        Object.assign(new Error('refused'), { code: 'E_REPLY_BODY_TOO_LARGE' }),
+      ),
+    ).toBe(true);
+    // A transient code wins over body-size wording in the message.
+    expect(
+      isNonRetryableReplyError(Object.assign(bodyCapError(), { code: 'E_RELAY_TIMEOUT' })),
+    ).toBe(false);
   });
 
   it('isNonRetryableReplyError matches only body-size refusals', () => {
