@@ -74,11 +74,18 @@ describe('DocsReadModel.fetchDecoded (T10970)', () => {
     const model = new DocsReadModel({ projectRoot: '/tmp/x' });
     vi.spyOn(model, 'resolveBySlug').mockResolvedValue(null);
     vi.spyOn(model, 'resolveByAttachmentId').mockResolvedValue(null);
+    // T14872: a miss consults the listed slugs for nearest-slug hints.
+    vi.spyOn(model, 'listProjectDocs').mockResolvedValue([makeDoc({ slug: 'missing-doc' })]);
     const fetchSpy = vi.spyOn(model, 'fetchContent');
 
     const result = await model.fetchDecoded('missing');
 
-    expect(result).toEqual({ ok: false, reason: 'not-found' });
+    expect(result).toEqual({
+      ok: false,
+      reason: 'not-found',
+      candidates: ['missing-doc'],
+      isFilePath: false,
+    });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 

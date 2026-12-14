@@ -519,14 +519,16 @@ export async function takeAgentSessionLease(
     }
 > {
   // Loaded here, not at module load: only spawns and admission read leases (gate 39).
-  const { liveAgentLeases, writeAgentLease } = await import('./agent-lease.js');
+  const { liveAgentLeases, updateAgentLease, writeAgentLease } = await import('./agent-lease.js');
   // T14154: leases store an absolute root, so a removed project can be detected.
   const root = resolve(projectRoot);
   const held = liveAgentLeases().find((l) => l.taskId === taskId && l.projectRoot === root);
   if (held !== undefined) {
-    const renewed = { ...held, expiresAtMs: Math.max(held.expiresAtMs, Date.now() + ttlMs) };
-    writeAgentLease(renewed);
-    return { lease: renewed, reused: true };
+    const renewed = updateAgentLease(held.id, (cur) => ({
+      ...cur,
+      expiresAtMs: Math.max(cur.expiresAtMs, Date.now() + ttlMs),
+    }));
+    return { lease: renewed ?? held, reused: true };
   }
   const sample = opts.sample ?? (await (opts.monitor ?? new ResourceMonitor()).sample());
   const reading = resolveGovernorMode() === 'off' ? null : criticalMemoryReading(sample);

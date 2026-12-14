@@ -326,7 +326,9 @@ export async function startSession(
  */
 export async function endSession(projectRoot: string, params: SessionEndParams): Promise<Session> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await readSessions(projectRoot, accessor);
+  // T14853: read only the target row. A whole-table read materialises every
+  // session's debrief and handoff blob and exhausted the heap on large stores.
+  const loadById = async (id: string): Promise<Session[]> => accessor.loadSessions({ id });
 
   // T12500: an explicit id, else the CALLER's bound session. The newest
   // active row is never the implicit target — from an unbound terminal it is
@@ -334,11 +336,13 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
   // E_SESSION_UNBOUND (ExitCode.SESSION_UNBOUND).
   let session: Session | undefined;
   if (params.sessionId) {
-    session = sessions.find((s: Session) => s.id === params.sessionId);
+    session = (await loadById(params.sessionId)).find((s: Session) => s.id === params.sessionId);
   } else {
     // Adopters (an agent in a human's tab session) may not end it implicitly.
     const bound = await requireOwnedSessionForEnd(projectRoot);
-    session = bound ? sessions.find((s: Session) => s.id === bound.id) : undefined;
+    session = bound
+      ? (await loadById(bound.id)).find((s: Session) => s.id === bound.id)
+      : undefined;
   }
 
   if (!session) {
@@ -441,6 +445,18 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
     session.notes.push(params.note);
   }
 
+  // T14805: an explicit end stops the session's own worker process group, by the same
+  // checks as a finished task's, before the write below gives its lease back (the lease
+  // is what records the process). Never the caller's own group or ancestors. The raw
+  // status writes (orphan/abandon sweeps, bulk saves in db-helpers) deliberately do not
+  // signal: a session can be marked orphaned while its worker still works.
+  try {
+    const { endSessionWorker } = await import('../orchestrate/worker-finish.js');
+    await endSessionWorker(session.id, projectRoot);
+  } catch {
+    // Best-effort: the lease is given back by the write below either way.
+  }
+
   await accessor.upsertSingleSession(session);
 
   // T13425: free the worktree locks this session holds (never throws).
@@ -503,15 +519,18 @@ export async function sessionStatus(
   // `(projectRoot, params)` Core API surface; the underscore prefix is the
   // documented TypeScript convention for an intentionally-unused parameter
   // required by an API contract (TS6133 honors `_`-prefix exemption).
-  const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await readSessions(projectRoot, accessor);
-
   // T12500: the caller's BOUND session first. Only when unbound does this fall
   // back to the newest active row — acceptable here because every caller is
   // read-only (SDK `sessions.status()`, `status`) or an existence check
   // (session enforcement: "is ANY session active?"). Mutations never use it.
   const bound = (await resolveBoundSession(projectRoot))?.session;
   if (bound?.status === 'active') return bound;
+  // T14853: only the active rows. This runs on EVERY mutation through session
+  // enforcement; the old whole-table read pulled every ended session's
+  // debrief/handoff JSON (780 MB on one store) and aborted `cleo add` with a
+  // V8 OOM (exit 134) before it could report its validation error.
+  const accessor = await getTaskAccessor(projectRoot);
+  const sessions = await accessor.loadSessions({ status: 'active' });
   const active = sessions
     .filter((s: Session) => s.status === 'active')
     // get-active-session-allowed: read-only / existence fallback for an UNBOUND caller (see above)
@@ -532,7 +551,8 @@ export async function resumeSession(
   params: SessionResumeParams,
 ): Promise<Session> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await readSessions(projectRoot, accessor);
+  // T14853: read only the target row (whole-table reads exhausted the heap).
+  const sessions = await accessor.loadSessions({ id: params.sessionId });
 
   const session = sessions.find((s: Session) => s.id === params.sessionId);
   if (!session) {
@@ -572,7 +592,10 @@ export async function listSessions(
   params: SessionListParams,
 ): Promise<Session[]> {
   const accessor = await getTaskAccessor(projectRoot);
-  let sessions = await readSessions(projectRoot, accessor);
+  // T14853: narrow in SQL when a status is given (whole-table reads exhausted the heap).
+  let sessions = params.status
+    ? await accessor.loadSessions({ status: params.status as Session['status'] })
+    : await readSessions(projectRoot, accessor);
 
   if (params.status) {
     sessions = sessions.filter((s: Session) => s.status === params.status);
@@ -807,7 +830,8 @@ export async function endStaleSessions(
   opts: EndStaleSessionsOptions = {},
 ): Promise<SessionEndStaleResult> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await readSessions(projectRoot, accessor);
+  // T14853: only active rows can go stale; never read the whole table.
+  const sessions = await accessor.loadSessions({ status: 'active' });
   const now = opts.now ?? Date.now();
   const maxAgeMs = Math.max(params.staleAgeMs, GC_RECENT_ACTIVITY_MS);
   let callerSessionId = opts.callerSessionId;

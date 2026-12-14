@@ -14,10 +14,14 @@
  * replaced, and a claim since released) plus the session and agent that made
  * the PR's commits, read from their `Cleo-Session:` / `Cleo-Agent:` trailers
  * (stamped by the managed commit-msg hook). Filing a task is not authoring
- * it: the filer recorded in the task's provenance is never an author, so a
- * lead that files a task can still record a verdict on it. Git identity
- * cannot serve, since every agent pushes under one GitHub account. A reviewer whose session or agent id is among them is
- * refused, and a task with no recorded author refuses every verdict.
+ * it: the filer recorded in the task's provenance is not an author while any
+ * claimant or trailer is, so a lead that files a task can still record a
+ * verdict on it. Only when nothing proves who delivered it (no claim, no
+ * trailer) does the verdict path presume the task's assignee, else its filer
+ * (T14850), and the verdict records that presumption in `authors.fallback`.
+ * Git identity cannot serve, since every agent pushes under one GitHub
+ * account. A reviewer whose session or agent id is among them is refused, and
+ * a task with no author at all (not even a filer) refuses every verdict.
  *
  * Verdicts are task audit rows (`review.verdict`), written only by
  * {@link recordReviewVerdict}; nothing parses PR text. The merge sweep
@@ -447,18 +451,21 @@ export async function buildReviewPacket(
  * every session that ever claimed it, including a claim since released or
  * refocused (T14213), every holder a hand-off or take-over replaced, and the
  * session and agent named by the `Cleo-Session:` / `Cleo-Agent:` trailers of
- * the PR's commits (T14718). The filer (the task's provenance) is never an
- * author: filing a task is not producing its change.
+ * the PR's commits (T14718). The filer (the task's provenance) is not an
+ * author while any of those exist: filing a task is not producing its change.
+ * With a `fallback` (T14850) and none of those, the assignee, else the filer, is presumed.
  *
  * @param task - The task.
  * @param claimRows - Its claim audit rows ({@link CLAIM_AUTHOR_ACTIONS}); a row's `action`, when given, keeps a forced release's releaser out (T14213).
  * @param commitMessages - The full messages of the PR's commits ({@link ReviewDeps.prCommitMessages}).
+ * @param fallback - Presume the assignee, else the filer, when nothing else names an author (T14850).
  */
 export function reviewAuthors(
-  task: Pick<Task, 'claim'>,
+  task: Pick<Task, 'claim'> & Partial<Pick<Task, 'assignee' | 'provenance'>>,
   claimRows: readonly (Pick<TaskAuditLogRow, 'beforeJson' | 'afterJson' | 'sessionId'> &
     Partial<Pick<TaskAuditLogRow, 'action'>>)[],
   commitMessages: readonly string[],
+  fallback: ReviewAuthorFallback | undefined = undefined,
 ): ReviewAuthors {
   const sessions = new Set<string>();
   const agents = new Set<string>();
@@ -484,7 +491,115 @@ export function reviewAuthors(
       add({ sessionId: row.sessionId });
     }
   }
+  if (fallback !== undefined && sessions.size === 0 && agents.size === 0) {
+    // T14850: nothing proves who delivered the task. Presume the union of the
+    // assignee and the filer (never one instead of the other, so naming a
+    // placeholder assignee cannot drop the filer), so a reviewer who is either
+    // identity is refused. A presumed author set never lets a verdict through on
+    // its own: see recordReviewVerdict.
+    const presumedAssignee = typeof task.assignee === 'string' && task.assignee !== '';
+    if (presumedAssignee) agents.add(task.assignee as string);
+    add({ sessionId: task.provenance?.sessionId, agentId: task.provenance?.createdBy });
+    for (const row of fallback.createdRows ?? []) {
+      add({ sessionId: row.sessionId });
+      // The creation row's actor is the filer's agent when one was recorded.
+      const actor = (row as { actor?: unknown }).actor;
+      if (typeof actor === 'string' && actor !== '' && actor !== 'system' && actor !== 'agent') {
+        agents.add(actor);
+      }
+    }
+    if (sessions.size > 0 || agents.size > 0) {
+      return {
+        sessionIds: [...sessions].sort(),
+        agentIds: [...agents].sort(),
+        fallback: presumedAssignee ? 'assignee' : 'filer',
+      };
+    }
+  }
   return { sessionIds: [...sessions].sort(), agentIds: [...agents].sort() };
+}
+
+/**
+ * Opt-in for {@link reviewAuthors} (T14850): when no claim or commit trailer
+ * names an author, presume the task's assignee, else its filer. Only the
+ * verdict path asks for it; dispatch and request routing keep the strict set.
+ */
+export interface ReviewAuthorFallback {
+  /** The task's `task_created` audit rows: the filer of a task whose provenance was never stored. */
+  createdRows?: readonly (Pick<TaskAuditLogRow, 'sessionId'> &
+    Partial<Pick<TaskAuditLogRow, 'actor'>>)[];
+}
+
+/**
+ * One identity key for the author/self-review comparison (T14852): NFKC first (full-width
+ * letters become ASCII), then a trailing `@host` is dropped (`cleo-dev@mac-mini` is `cleo-dev`),
+ * lowercased, Cyrillic and Greek look-alikes folded to Latin, and every remaining
+ * non-alphanumeric character removed (`CleoDev`, `cleo-dev`, `Cleo Dev` are one identity).
+ * A leading `@` is not a host.
+ */
+export function identityKey(name: string): string {
+  const trimmed = name.normalize('NFKC').trim();
+  const at = trimmed.indexOf('@');
+  const base = at > 0 ? trimmed.slice(0, at) : trimmed;
+  let folded = '';
+  for (const ch of base.toLowerCase()) folded += CONFUSABLES[ch] ?? ch;
+  return folded.replace(/[^a-z0-9]+/g, '');
+}
+
+/** Cyrillic and Greek letters that render like a Latin letter, mapped to that letter (T14852). */
+const CONFUSABLES: Readonly<Record<string, string>> = {
+  // Cyrillic
+  а: 'a',
+  в: 'b',
+  с: 'c',
+  ԁ: 'd',
+  е: 'e',
+  һ: 'h',
+  і: 'i',
+  ј: 'j',
+  к: 'k',
+  м: 'm',
+  о: 'o',
+  р: 'p',
+  ѕ: 's',
+  т: 't',
+  у: 'y',
+  х: 'x',
+  ԛ: 'q',
+  ԝ: 'w',
+  ӏ: 'l',
+  г: 'r',
+  п: 'n',
+  // Greek
+  α: 'a',
+  β: 'b',
+  ε: 'e',
+  η: 'n',
+  ι: 'i',
+  κ: 'k',
+  ν: 'v',
+  ο: 'o',
+  ρ: 'p',
+  τ: 't',
+  υ: 'u',
+  χ: 'x',
+  ζ: 'z',
+  γ: 'y',
+};
+
+/** Whether `reviewer` is one of `authors`, by session or by agent, compared with {@link identityKey} (T14852). */
+export function reviewerIsAuthor(
+  authors: Pick<ReviewAuthors, 'sessionIds' | 'agentIds'>,
+  reviewer: { sessionId: string | null; agentId: string | null },
+): boolean {
+  const sessions = new Set(authors.sessionIds.map(identityKey));
+  const agents = new Set(authors.agentIds.map(identityKey));
+  if (reviewer.sessionId !== null && sessions.has(identityKey(reviewer.sessionId))) return true;
+  if (reviewer.agentId !== null && reviewer.agentId !== '') {
+    const key = identityKey(reviewer.agentId);
+    if (agents.has(key) || sessions.has(key)) return true;
+  }
+  return false;
 }
 
 /** What {@link recordReviewVerdict} records. */
@@ -554,7 +669,37 @@ export async function recordReviewVerdict(
       },
     );
   }
-  const reviewer = { sessionId: bound.session.id, agentId: env['CLEO_AGENT_ID'] || null };
+  // T14852: the reviewer's agent is the handle its bound session registered under; CLEO_AGENT_ID
+  // is only the fallback for a session that carries no handle. A caller sets CLEO_AGENT_ID freely,
+  // so a value that names a different agent than the session handle is refused, never trusted.
+  const envAgent = (env['CLEO_AGENT_ID'] ?? '').trim();
+  const sessionAgent = (bound.session.agentHandle || bound.session.agentIdentifier || '').trim();
+  if (
+    envAgent !== '' &&
+    sessionAgent !== '' &&
+    identityKey(envAgent) !== identityKey(sessionAgent)
+  ) {
+    // @sync-invariant none:input-shape a verdict whose CLEO_AGENT_ID disagrees with the session handle is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `CLEO_AGENT_ID=${envAgent} names a different agent than the bound session ${bound.session.id} (handle ${sessionAgent}); a review verdict is recorded as the session's own agent`,
+      {
+        fix: `Unset CLEO_AGENT_ID, or set it to ${sessionAgent}, and record the verdict again. To review as another agent, use that agent's own CLEO session.`,
+      },
+    );
+  }
+  const reviewerAgent = sessionAgent || envAgent;
+  if (reviewerAgent === '') {
+    // @sync-invariant none:input-shape a verdict from a reviewer with no resolvable agent identity is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `The bound session ${bound.session.id} has no agent handle and CLEO_AGENT_ID is unset, so the reviewer has no identity and an independent review cannot be proven`,
+      {
+        fix: 'Record the verdict with CLEO_AGENT_ID=<your agent id>, or from a session started under your agent handle.',
+      },
+    );
+  }
+  const reviewer = { sessionId: bound.session.id, agentId: reviewerAgent };
 
   const packet = await buildReviewPacket(projectRoot, input.prNumber, input.taskId, opts.deps);
   const criterion = packet.acs.find((a) => a.alias === input.ac);
@@ -589,6 +734,10 @@ export async function recordReviewVerdict(
     taskIds: [input.taskId],
     actions: CLAIM_AUTHOR_ACTIONS,
   });
+  const createdRows = await accessor.queryAuditLog({
+    taskIds: [input.taskId],
+    actions: ['task_created'],
+  });
   const deps = opts.deps ?? defaultReviewDeps;
   const commitMessages = await deps.prCommitMessages(projectRoot, input.prNumber);
   if (commitMessages === null) {
@@ -599,7 +748,9 @@ export async function recordReviewVerdict(
       { fix: 'Check `gh auth status` and that the PR number belongs to this repository.' },
     );
   }
-  const authors = reviewAuthors(task, claimRows, commitMessages);
+  // T14850: a task filed with `cleo add` and delivered without `cleo claim` or commit
+  // trailers falls back to its assignee, then its filer, rather than refusing every reviewer.
+  const authors = reviewAuthors(task, claimRows, commitMessages, { createdRows });
   if (authors.sessionIds.length === 0 && authors.agentIds.length === 0) {
     // @sync-invariant none:input-shape a task with no recorded author is refused before the verdict row is written
     throw new CleoError(
@@ -610,20 +761,31 @@ export async function recordReviewVerdict(
       // refuses). It must run in the author's session: the reviewer who ran it
       // would become an author and be refused.
       {
-        fix: `The session that delivers ${input.taskId} (never the reviewer) runs \`cleo claim ${input.taskId}\`, which records it as the author even while the task is blocked; then record the verdict again from the reviewer's own session. (Commits made with CLEO_SESSION_ID or CLEO_AGENT_ID set carry ${COMMIT_SESSION_TRAILER}/${COMMIT_AGENT_TRAILER} trailers that name their author without a claim.)`,
+        fix: `No claim, commit trailer, assignee or filer names an author of ${input.taskId}. The session that delivers it (never the reviewer) runs \`cleo claim ${input.taskId}\` (as \`CLEO_SESSION_ID=<author session id> cleo claim ${input.taskId}\` when that session is not the shell's own; it works while the task is blocked), then record the verdict again from the reviewer's own session. (Commits made with CLEO_SESSION_ID or CLEO_AGENT_ID set carry ${COMMIT_SESSION_TRAILER}/${COMMIT_AGENT_TRAILER} trailers that name their author without a claim, and \`cleo add\` run under a bound session records its filer, which this check falls back to.)`,
       },
     );
   }
-  if (
-    authors.sessionIds.includes(reviewer.sessionId) ||
-    (reviewer.agentId !== null && authors.agentIds.includes(reviewer.agentId))
-  ) {
+  if (reviewerIsAuthor(authors, reviewer)) {
     // @sync-invariant none:input-shape a reviewer who is an author is refused before the verdict row is written
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
       `The reviewer (session ${reviewer.sessionId}${reviewer.agentId ? `, agent ${reviewer.agentId}` : ''}) is an author of ${input.taskId}; a verdict must come from someone else`,
       {
         fix: 'Hand the packet to a reviewer agent that runs under its own CLEO session and agent id.',
+      },
+    );
+  }
+  if (authors.fallback !== undefined) {
+    // T14850 B4, fail closed: with no claim and no commit trailer, nobody can tell who
+    // delivered the change. The presumed assignee and filer are only a lower bound, so a
+    // worker who delivered without claiming could be any other reviewer. The verdict is
+    // refused until the delivering session claims the task, which records the real author.
+    // @sync-invariant none:input-shape a verdict on a task whose author is only presumed is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `${input.taskId} has no proven author: no claim and no Cleo-Session/Cleo-Agent commit trailer names who delivered it, only its presumed ${authors.fallback === 'assignee' ? 'assignee and filer' : 'filer'}, so an independent review cannot be proven`,
+      {
+        fix: `The session that delivered ${input.taskId} (never the reviewer) runs \`cleo claim ${input.taskId}\` (as \`CLEO_SESSION_ID=<author session id> cleo claim ${input.taskId}\` when that session is not the shell's own; it works while the task is blocked), then record the verdict again from the reviewer's own session.`,
       },
     );
   }
@@ -825,8 +987,7 @@ export function judgeReviewVerdicts(
 ): ReviewJudgement {
   const short = (sha: string): string => sha.slice(0, 7);
   const byAuthor = (v: ReviewVerdict): boolean =>
-    v.authors.sessionIds.includes(v.reviewer.sessionId) ||
-    (v.reviewer.agentId !== null && v.authors.agentIds.includes(v.reviewer.agentId));
+    reviewerIsAuthor(v.authors, v.reviewer) || v.authors.fallback !== undefined;
   const met: string[] = [];
   const gaps: ReviewGap[] = [];
   for (const ac of acs) {
