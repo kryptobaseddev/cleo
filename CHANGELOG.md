@@ -1,5 +1,13 @@
 # Changelog
 
+## [2026.12.5] (2026-12-14)
+
+### Fixed
+
+- cleo doctor no longer raises a false WIPE ALERT on stores whose tasks live in tasks_tasks _(provenance: [T14858](https://github.com/kryptobaseddev/cleo/search?q=T14858&type=commits))_
+- A task filed but never claimed no longer refuses every reviewer; cleo done --pr fetches origin once before merge-commit-missing _(provenance: [T14850](https://github.com/kryptobaseddev/cleo/search?q=T14850&type=commits))_
+- cleo add (and every mutation) no longer aborts with exit 134 on large stores; session enforcement reads only bound or active session rows _(provenance: [T14853](https://github.com/kryptobaseddev/cleo/search?q=T14853&type=commits))_
+
 ## [2026.12.3] (2026-12-09)
 
 ### Added
