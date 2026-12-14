@@ -859,6 +859,17 @@ export async function recordReviewVerdict(
     }
   }
   const acRow = (await accessor.getAcRows(input.taskId)).find((r) => `AC${r.ordinal}` === input.ac);
+  // T14865: recording the same verdict again is idempotent. When this reviewer's latest
+  // verdict on this criterion and head already says the same thing about the same packet
+  // and criterion text, that verdict is returned and no row is added. A different outcome,
+  // head, packet, criterion text or --answers still records a new verdict that supersedes.
+  const repeat = await repeatedVerdict(projectRoot, input, {
+    headSha: packet.headSha,
+    packetSha256: packet.packetSha256,
+    acTextSha256: acRow ? acTextSha256(acRow.text) : undefined,
+    reviewer,
+  });
+  if (repeat !== undefined) return repeat;
   const verdict: ReviewVerdict = {
     id: randomUUID(),
     taskId: input.taskId,
@@ -885,6 +896,43 @@ export async function recordReviewVerdict(
     details: verdict,
   });
   return verdict;
+}
+
+/**
+ * This reviewer's latest verdict on the same criterion and head when it repeats the one
+ * being recorded (T14865): same outcome, packet, criterion text, --answers and kind
+ * (shadow or counted). Reviewer identity is the same session and the same agent id.
+ */
+async function repeatedVerdict(
+  projectRoot: string,
+  input: ReviewVerdictInput,
+  bound: {
+    headSha: string;
+    packetSha256: string;
+    acTextSha256: string | undefined;
+    reviewer: { sessionId: string; agentId: string | null };
+  },
+): Promise<ReviewVerdict | undefined> {
+  const prior = (
+    input.shadow === true
+      ? await shadowVerdictsFor(projectRoot, input.taskId, input.prNumber)
+      : await reviewVerdictsFor(projectRoot, input.taskId, input.prNumber)
+  ).filter(
+    (v) =>
+      v.ac === input.ac &&
+      v.headSha === bound.headSha &&
+      v.reviewer.sessionId === bound.reviewer.sessionId &&
+      (v.reviewer.agentId ?? null) === bound.reviewer.agentId,
+  );
+  const latest = prior.at(-1);
+  if (latest === undefined) return undefined;
+  const same =
+    latest.verdict === input.verdict &&
+    latest.packetSha256 === bound.packetSha256 &&
+    latest.acTextSha256 === bound.acTextSha256 &&
+    (latest.answers ?? undefined) === (input.answers ?? undefined) &&
+    (latest.shadow === true) === (input.shadow === true);
+  return same ? latest : undefined;
 }
 
 function isVerdict(v: unknown): v is ReviewVerdict {

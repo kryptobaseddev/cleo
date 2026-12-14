@@ -703,7 +703,24 @@ export interface SessionLoadFilter {
    * values and rows removed between pages never make a page skip a row.
    */
   newestEnded?: { limit: number; before?: { endedAt: string; id: string } };
+  /** Only sessions NOT in this lifecycle status (T14860: session list --active=false). */
+  excludeStatus?: SessionStatus;
+  /**
+   * Order by startedAt then id, newest first, skip offset rows and return at
+   * most limit rows (T14860). The ordering and the window run in SQL, so a
+   * list of the newest sessions never materialises the whole table.
+   */
+  newestStarted?: { limit: number; offset?: number };
 }
+
+/**
+ * Filter for {@link DataAccessor.countSessions}: the row-narrowing fields of
+ * {@link SessionLoadFilter}. Ordering and paging fields never apply to a count.
+ */
+export type SessionCountFilter = Pick<
+  SessionLoadFilter,
+  'id' | 'status' | 'excludeStatus' | 'scopeType' | 'withHandoff'
+>;
 
 // Re-export AcRow at the module level for both transaction + outer accessor use.
 
@@ -737,6 +754,12 @@ export interface DataAccessor {
    * {@link SessionLoadFilter} so the store applies it in SQL.
    */
   loadSessions(filter?: SessionLoadFilter): Promise<Session[]>;
+
+  /**
+   * Count the sessions matching filter in SQL, without reading any row
+   * (T14860). Counts every row when no filter is given.
+   */
+  countSessions(filter?: SessionCountFilter): Promise<number>;
 
   /** Save all sessions to the store atomically. */
   saveSessions(sessions: Session[]): Promise<void>;

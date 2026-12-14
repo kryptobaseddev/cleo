@@ -4,6 +4,7 @@
  * Subcommands:
  *   cleo audit reconstruct <taskId>  — reconstruct git-log + release-tag
  *                                      lineage for a task and its children
+ *   cleo audit unsaved               — read-only sweep of unsaved local work (T14777)
  *
  * The `reconstruct` subcommand is the CLI surface for the
  * `reconstructLineage` SDK primitive in `packages/core/src/audit/reconstruct.ts`.
@@ -23,9 +24,20 @@
  * @adr ADR-051
  */
 
+import { join } from 'node:path';
 import { reconstructLineage } from '@cleocode/core/audit/reconstruct';
+import {
+  formatUnsavedHuman,
+  lookupPrsWithGh,
+  scanUnsaved,
+  type UnsavedReport,
+  UnsavedScanError,
+  writeUnsavedSnapshot,
+} from '@cleocode/core/audit/unsaved';
+import { resolveOrCwd, resolveStoreCleoDir } from '@cleocode/core/paths.js';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { renderAuditReconstruct } from '@cleocode/core/render/orchestration/audit-reconstruct';
+import { execGitSync } from '@cleocode/paths';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
 import { isSubCommandDispatch } from '../lib/subcommand-guard.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -127,6 +139,101 @@ const reconstructCommand = defineCommand({
 });
 
 /**
+ * cleo audit unsaved — read-only sweep for work that exists only on this machine.
+ *
+ * @task T14777
+ */
+/** --fetch: refresh origin's refs so a branch deleted there no longer looks pushed. */
+function fetchRemote(root: string): void {
+  try {
+    // T14676: git writes go through the bounded wrapper (no SIGKILL-only path).
+    execGitSync(['-C', root, 'fetch', '--prune', '--quiet', 'origin'], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      timeout: 120_000,
+    });
+  } catch (err) {
+    const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+    throw new UnsavedScanError(
+      'git fetch --prune origin failed in ' + root + (stderr ? ': ' + stderr.split('\n')[0] : ''),
+      'check the network and credentials for origin, or run without --fetch',
+    );
+  }
+}
+
+const unsavedCommand = defineCommand({
+  meta: {
+    name: 'unsaved',
+    description:
+      'Read-only sweep of work that exists only on this machine: unpushed branches, dirty worktrees, stashes, detached commits, and remote branches with no PR. Exits 1 when anything is unsaved.',
+  },
+  args: {
+    json: {
+      type: 'boolean',
+      description: 'Also write the snapshot file the Dev HQ snapshot reads (see --out)',
+      default: false,
+    },
+    'all-projects': {
+      type: 'boolean',
+      description: 'Sweep every project registered with nexus, not only this one',
+      default: false,
+    },
+    'repo-root': {
+      type: 'string',
+      description: 'Path inside the repository to sweep (defaults to the current project)',
+    },
+    out: {
+      type: 'string',
+      description: 'Snapshot path written with --json (default .cleo/audit/unsaved.json)',
+    },
+    fetch: {
+      type: 'boolean',
+      description:
+        'Run git fetch --prune origin first, so a branch deleted on origin no longer looks pushed (the only write this command makes)',
+      default: false,
+    },
+  },
+  async run({ args }) {
+    const roots: string[] = [];
+    if (args['all-projects']) {
+      const { nexusList } = await import('@cleocode/core/nexus/registry.js');
+      for (const p of await nexusList('', {})) roots.push(p.path);
+    } else {
+      roots.push(args['repo-root'] ?? getProjectRoot(resolveOrCwd()) ?? resolveOrCwd());
+    }
+    let reports: UnsavedReport[];
+    try {
+      reports = roots.map((root) => {
+        if (args.fetch) fetchRemote(root);
+        return scanUnsaved(root, { prs: lookupPrsWithGh(root) });
+      });
+    } catch (err) {
+      // A sweep that could not look must never read as "nothing unsaved" (T14777).
+      if (err instanceof UnsavedScanError) {
+        process.exitCode = 2;
+        cliError(err.message, 2, { name: err.code, fix: err.fix }, { operation: 'audit.unsaved' });
+        return;
+      }
+      throw err;
+    }
+    const total = reports.reduce((n, r) => n + r.rows.length, 0);
+    if (args.json) {
+      const out =
+        args.out ?? join(resolveStoreCleoDir(roots[0] ?? resolveOrCwd()), 'audit', 'unsaved.json');
+      writeUnsavedSnapshot(out, reports);
+    }
+    if (total > 0) process.exitCode = 1;
+    cliOutput(
+      { total, reports },
+      {
+        command: 'audit-unsaved',
+        operation: 'audit.unsaved',
+        message: formatUnsavedHuman(reports).join('\n'),
+      },
+    );
+  },
+});
+
+/**
  * Root `cleo audit` command group.
  *
  * Provides git-backed audit tooling. Independent re-verification of a task's
@@ -146,6 +253,7 @@ export const auditCommand = defineCommand({
   },
   subCommands: {
     reconstruct: reconstructCommand,
+    unsaved: unsavedCommand,
   },
   async run({ cmd, rawArgs }) {
     if (isSubCommandDispatch(rawArgs, cmd.subCommands)) return;
