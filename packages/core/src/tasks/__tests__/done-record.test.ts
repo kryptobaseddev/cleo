@@ -670,7 +670,7 @@ describe('the tool tree must contain the change (T12625 review HIGH)', () => {
     expect(details.next.command).toContain(`switch --detach ${second}`);
   });
 
-  it('T13429: a merge commit this checkout has not fetched: the remedy fetches first', async () => {
+  it('T13429/T14850: a merge commit this checkout has not fetched: cleo done fetches it first, and the remedy only switches', async () => {
     const id = await seedTask(['Change src/a.ts to return 2']);
     commitOnTaskBranch(id);
     git(root, ['push', '-q', 'origin', `task/${id}`]);
@@ -726,10 +726,13 @@ describe('the tool tree must contain the change (T12625 review HIGH)', () => {
       if (r.success) return;
       const details = r.error.details as DoneBlockedDetails;
       expect(details.blocker, r.error.message).toBe('checkout-required');
+      // T14850: the merge commit was fetched by cleo done itself, so the remedy no longer fetches.
+      expect(git(root, ['cat-file', '-t', merge])).toBe('commit');
+      expect(details.next.command).not.toContain('fetch origin');
       expect(details.next.command).toMatch(
-        new RegExp(`fetch origin && git -C .* switch --detach ${merge} && cleo done ${id}`),
+        new RegExp(`^git -C .* switch --detach ${merge} && cleo done ${id}`),
       );
-      expect(r.error.message).toMatch(/not fetched into this checkout yet/);
+      expect(r.error.message).not.toMatch(/not fetched into this checkout yet/);
     } finally {
       rmSync(other, { recursive: true, force: true });
     }
