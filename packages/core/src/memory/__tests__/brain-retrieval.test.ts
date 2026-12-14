@@ -411,6 +411,74 @@ describe('Brain Retrieval', () => {
       }
     });
 
+    /** Three decisions whose stored dates mix the local (SQLite) and synced (ISO) forms. */
+    async function seedDatefmt(): Promise<void> {
+      const { closeBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+      const { resetFts5Cache } = await import('../brain-search.js');
+      const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+      closeBrainDb();
+      resetFts5Cache();
+      const accessor = await getBrainAccessor(tempDir);
+      for (const id of ['D901', 'D902', 'D903']) {
+        await accessor.addDecision({
+          id,
+          type: 'architecture',
+          decision: 'Datefmt token one format everywhere',
+          rationale: 'sync lesson',
+          confidence: 'high',
+        });
+      }
+      const db = getBrainNativeDb(tempDir);
+      const set = db?.prepare('UPDATE brain_decisions SET created_at = ? WHERE id = ?');
+      set?.run('2026-12-14 05:40:51', 'D901');
+      set?.run('2026-12-14T05:40:51.000Z', 'D902');
+      set?.run('2026-12-14 07:10:00', 'D903');
+    }
+
+    it('the FTS-only path (useRRF=false) prints ISO dates for a local-format row (T14900 AC1)', async () => {
+      const { searchBrainCompact } = await import('../brain-retrieval.js');
+      await seedDatefmt();
+      const r = await searchBrainCompact(tempDir, { query: 'Datefmt', useRRF: false });
+      const d901 = r.results.find((h) => h.id === 'D901');
+      expect(d901?.date).toBe('2026-12-14T05:40:51.000Z');
+    });
+
+    it('since / date-range bounds compare correctly in the SQLite form and the ISO form (T14900)', async () => {
+      const { searchBrainCompact } = await import('../brain-retrieval.js');
+      await seedDatefmt();
+      for (const mode of [undefined, 'recency' as const]) {
+        for (const useRRF of [true, false]) {
+          const ids = async (p: Record<string, string>) =>
+            (await searchBrainCompact(tempDir, { query: 'Datefmt', mode, useRRF, ...p })).results
+              .map((h) => h.id)
+              .sort();
+          // 05:00 is before D901/D902 (05:40) and D903 (07:10); 06:00 is between.
+          expect(await ids({ since: '2026-12-14 05:00:00' })).toEqual(['D901', 'D902', 'D903']);
+          expect(await ids({ since: '2026-12-14 06:00:00' })).toEqual(['D903']);
+          expect(await ids({ since: '2026-12-14T06:00:00.000Z' })).toEqual(['D903']);
+          expect(await ids({ dateEnd: '2026-12-14 06:00:00' })).toEqual(['D901', 'D902']);
+          expect(
+            await ids({ dateStart: '2026-12-14 05:40:51', dateEnd: '2026-12-14 05:40:51' }),
+          ).toEqual(['D901', 'D902']);
+        }
+      }
+    });
+
+    it('memory fetch and the timeline print the same ISO date as find for a local row (T14900 AC3)', async () => {
+      const { fetchBrainEntries, timelineBrain } = await import('../brain-retrieval.js');
+      await seedDatefmt();
+      const fetched = await fetchBrainEntries(tempDir, { ids: ['D901', 'D902'] });
+      expect(fetched.results.map((e) => (e.data as { createdAt: string }).createdAt)).toEqual([
+        '2026-12-14T05:40:51.000Z',
+        '2026-12-14T05:40:51.000Z',
+      ]);
+      const tl = await timelineBrain(tempDir, { anchor: 'D901', depthBefore: 1, depthAfter: 2 });
+      expect((tl.anchor?.data as { createdAt: string }).createdAt).toBe('2026-12-14T05:40:51.000Z');
+      const around = [...tl.before, ...tl.after].map((e) => e.date);
+      expect(around.length).toBeGreaterThan(0);
+      for (const d of around) expect(d).toMatch(/T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    });
+
     it('should return compact results from all table types', async () => {
       const { searchBrainCompact } = await import('../brain-retrieval.js');
       const { closeBrainDb } = await import('../../store/memory-sqlite.js');
