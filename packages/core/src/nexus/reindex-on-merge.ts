@@ -34,13 +34,13 @@ import {
   NEXUS_AUTO_REINDEX_GIT_KEY,
 } from '../git/hooks-install.js';
 import { getCleoDirAbsolute } from '../paths.js';
+import { REINDEX_ON_MERGE_LOCK_FILE } from './lock-files.js';
 import { releasePidLock, takePidLock } from './pid-lock.js';
 
 /** File under `.cleo/` holding the last real outcome (ran, deferred, failed). */
 export const REINDEX_ON_MERGE_OUTCOME_FILE = 'nexus-reindex-on-merge.json';
 
-/** Lock file under `.cleo/`; holds the pid of the running reindex. */
-export const REINDEX_ON_MERGE_LOCK_FILE = 'nexus-reindex.lock';
+export { REINDEX_ON_MERGE_LOCK_FILE };
 
 /**
  * File under `.cleo/` asking the running reindex for one more pass (T12349):
