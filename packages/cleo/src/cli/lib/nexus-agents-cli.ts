@@ -8,6 +8,12 @@
  */
 
 import type { NexusAgentsTool } from '@cleocode/core/cloud/nexus-agents.js';
+import {
+  writeDeviceCodeApproved,
+  writeDeviceCodeInterrupted,
+  writeDeviceCodePending,
+  writeDeviceCodePrompt,
+} from './device-code-prompt.js';
 import { emitNexusResult, failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
 import { terminalSafe } from './terminal-safe.js';
 
@@ -130,6 +136,45 @@ export async function runAgents(action: AgentsAction, args: Args): Promise<void>
     const data = await callNexusAgentsTool(call.tool, call.args, apiUrl ? { apiUrl } : {});
     emitNexusResult(data, agentsSummary(action, data), `agents ${action}`, operation);
   } catch (err) {
+    failNexus(err, operation);
+  }
+}
+
+/**
+ * Run `cleo agents login`: the RFC 8628 device grant for a Nexus harness
+ * token. The code and link go to stderr; stdout carries one secret-free
+ * envelope (label, scope, expiry, store path), never a token.
+ *
+ * @param args - Parsed citty args (`--label`, `--api-url`).
+ */
+export async function runAgentsLogin(args: Args): Promise<void> {
+  const operation = 'agents.login';
+  let prompted = false;
+  try {
+    const { loginNexusHarness } = await import('@cleocode/core/cloud/nexus-harness-token.js');
+    const apiUrl = nexusApiUrlArg(args);
+    const label = text(args, 'label');
+    const result = await loginNexusHarness({
+      ...(apiUrl ? { apiUrl } : {}),
+      ...(label ? { label } : {}),
+      onCode: (code) => {
+        prompted = true;
+        writeDeviceCodePrompt(code, 'Cleo Nexus');
+        process.stderr.write(
+          `  On the page, choose the agent label: ${terminalSafe(code.label)}\n\n`,
+        );
+      },
+      onPending: writeDeviceCodePending,
+    });
+    writeDeviceCodeApproved('Cleo Nexus');
+    emitNexusResult(
+      result,
+      `Signed in as agent ${result.label} (${result.scope}); token stored in ${result.location}.`,
+      'agents login',
+      operation,
+    );
+  } catch (err) {
+    if (prompted) writeDeviceCodeInterrupted();
     failNexus(err, operation);
   }
 }

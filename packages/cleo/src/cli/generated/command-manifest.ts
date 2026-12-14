@@ -78,7 +78,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'agentsCommand',
     name: 'agents',
     description:
-      'The Cleo Nexus hub agent directory: list, search, status, ping [--wake], heartbeat. Uses the device credential from `cleo login nexus`; addresses may be short <agent>@<handle>.',
+      'The Cleo Nexus hub agent directory: login, list, search, status, ping [--wake], heartbeat. Run `cleo agents login` once for the harness token; addresses may be short <agent>@<handle>.',
     load: async () => (await import('../commands/agents.js')).agentsCommand as CommandDef,
   },
   {

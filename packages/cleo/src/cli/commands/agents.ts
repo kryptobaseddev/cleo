@@ -2,7 +2,8 @@
  * `cleo agents` — the Cleo Nexus hub agent directory (T14884): who is in your
  * hub, their presence, a reachability ping and your own heartbeat. Calls the
  * Nexus MCP tools (agents_list, agents_search, agent_status, agent_ping,
- * agent_heartbeat) with this machine's device credential (`cleo login nexus`).
+ * agent_heartbeat) with the OAuth harness token `cleo agents login` stores
+ * (the Nexus mail and agent tools refuse the device credential).
  * Addresses: the short `<agent>@<handle>` or the canonical form; Nexus resolves
  * both. Not `cleo agent` (local agent registry).
  *
@@ -12,9 +13,28 @@
 
 import { defineCommand } from '../lib/define-cli-command.js';
 import { NEXUS_API_URL_ARG } from '../lib/nexus-account-cli.js';
-import { runAgents } from '../lib/nexus-agents-cli.js';
+import { runAgents, runAgentsLogin } from '../lib/nexus-agents-cli.js';
 
 const JSON_ARG = { type: 'boolean', description: 'Output as JSON envelope' } as const;
+
+const loginSubCommand = defineCommand({
+  meta: {
+    name: 'login',
+    description:
+      'Get the OAuth harness token the agent directory needs (RFC 8628 device grant): prints a link and code to approve on any device, then stores the token (0600) and refreshes it automatically. Scopes: nexus:read mbx:read mbx:send.',
+  },
+  args: {
+    label: {
+      type: 'string',
+      description: 'Agent label to choose on the approval page (default cleo-<host>).',
+    },
+    'api-url': { ...NEXUS_API_URL_ARG, alias: 'api' },
+    json: JSON_ARG,
+  },
+  async run({ args }) {
+    await runAgentsLogin(args as Record<string, unknown>);
+  },
+});
 
 const listSubCommand = defineCommand({
   meta: {
@@ -108,9 +128,10 @@ export const agentsCommand = defineCommand({
   meta: {
     name: 'agents',
     description:
-      'The Cleo Nexus hub agent directory: list, search, status, ping [--wake], heartbeat. Uses the device credential from `cleo login nexus`; addresses may be short <agent>@<handle>.',
+      'The Cleo Nexus hub agent directory: login, list, search, status, ping [--wake], heartbeat. Run `cleo agents login` once for the harness token; addresses may be short <agent>@<handle>.',
   },
   subCommands: {
+    login: loginSubCommand,
     list: listSubCommand,
     search: searchSubCommand,
     status: statusSubCommand,

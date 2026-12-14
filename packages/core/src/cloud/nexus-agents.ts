@@ -3,8 +3,9 @@
  * T151 / T161, design nexus-directory-presence-2026-12-13 §4).
  *
  * Each call is one stateless MCP `tools/call` on `<api>/mcp?toolsets=mail`
- * (Streamable HTTP, one JSON-RPC POST, one JSON answer) with this machine's
- * device credential, the credential `cleo cloud` uses:
+ * (Streamable HTTP, one JSON-RPC POST, one JSON answer) with the OAuth harness
+ * token `cleo agents login` stored (refreshed on expiry); Nexus refuses the
+ * CLI device credential on these tools:
  *
  * | CLI | tool |
  * |---|---|
@@ -22,11 +23,14 @@
  * @task T14884
  */
 
-import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
 import type { FetchLike } from './http.js';
 import { NexusAccountError, resolveNexusApiUrl } from './nexus-auth.js';
-import { assertNexusCloudDeviceMode, NEXUS_CLOUD_TIMEOUT_MS } from './nexus-cloud.js';
-import { ensureNexusDeviceCredential, type NexusDeviceCredentialOptions } from './nexus-enrol.js';
+import { NEXUS_CLOUD_TIMEOUT_MS } from './nexus-cloud.js';
+import {
+  NEXUS_HARNESS_SCOPES,
+  nexusAgentsLoginCommand,
+  nexusHarnessBearer,
+} from './nexus-harness-token.js';
 
 /** MCP protocol version sent (cleo-nexus `MCP_PROTOCOL_VERSIONS[0]`). */
 export const NEXUS_MCP_PROTOCOL_VERSION = '2025-11-25';
@@ -64,39 +68,32 @@ export class NexusAgentsError extends Error {
 }
 
 /** Options of {@link callNexusAgentsTool}. */
-export interface NexusAgentsOptions extends NexusDeviceCredentialOptions {
+export interface NexusAgentsOptions {
+  /** API URL; default `$CLEO_NEXUS_API_URL`, else the production API. */
+  apiUrl?: string;
+  /** `fetch` override (tests). */
+  fetch?: FetchLike;
   /** Per-request timeout; default {@link NEXUS_CLOUD_TIMEOUT_MS}. */
   timeoutMs?: number;
-  /** The bearer; default this machine's device credential (tests inject). */
+  /** The bearer; default the harness token from `cleo agents login` (tests inject). */
   bearer?: () => Promise<string>;
+  /** Harness token store path (tests). */
+  harnessPath?: string;
 }
 
-/** The login command for an origin. */
-export function nexusLoginCommand(apiUrl: string): string {
-  return apiUrl === NEXUS_DEFAULT_API_URL
-    ? 'cleo login nexus'
-    : `cleo login nexus --api-url ${apiUrl}`;
-}
-
-/** The device credential's bearer, or a non-retryable not-signed-in error. */
-async function deviceBearer(apiUrl: string, opts: NexusAgentsOptions): Promise<string> {
-  const login = nexusLoginCommand(apiUrl);
-  try {
-    assertNexusCloudDeviceMode();
-    const handle = await ensureNexusDeviceCredential({ ...opts, apiUrl });
-    const bearer = handle.device.currentBearer();
-    if (bearer !== null) return bearer;
-  } catch (err) {
-    if (err instanceof NexusAccountError && err.code !== 'E_NEXUS_NOT_SIGNED_IN') {
-      throw new NexusAgentsError(err.code, err.message, false, err.fix ?? `run \`${login}\``);
-    }
-    if (!(err instanceof NexusAccountError)) throw err;
-  }
+/** The harness bearer, or a non-retryable error naming `cleo agents login`. */
+async function harnessBearer(apiUrl: string, opts: NexusAgentsOptions): Promise<string> {
+  const bearer = await nexusHarnessBearer({
+    apiUrl,
+    ...(opts.fetch ? { fetch: opts.fetch } : {}),
+    ...(opts.harnessPath ? { path: opts.harnessPath } : {}),
+  });
+  if (bearer !== null) return bearer;
   throw new NexusAgentsError(
-    'E_NEXUS_NOT_SIGNED_IN',
-    `no Cleo Nexus credential for ${apiUrl}`,
+    'E_NEXUS_AGENTS_LOGIN_REQUIRED',
+    `no Nexus harness token for ${apiUrl}: the agent directory takes an OAuth harness token, not the device credential`,
     false,
-    `run \`${login}\`, then retry`,
+    `run \`${nexusAgentsLoginCommand(apiUrl)}\` and approve the code, then retry`,
   );
 }
 
@@ -130,7 +127,7 @@ function toolError(tool: string, structured: unknown, text: string | null): Nexu
     typeof e?.['fix'] === 'string'
       ? e['fix']
       : credential
-        ? 'this Nexus does not yet accept the CLI device credential for the agent directory; use an MCP connector with mbx:read/mbx:send, or update Nexus'
+        ? `run \`cleo agents login\` again and grant ${NEXUS_HARNESS_SCOPES.join(', ')} and an agent label`
         : 'check the arguments; `cleo agents list` shows the addresses in your hub';
   return new NexusAgentsError(
     credential ? 'E_NEXUS_AGENTS_CREDENTIAL' : 'E_NEXUS_AGENTS_REFUSED',
@@ -163,7 +160,7 @@ export async function callNexusAgentsTool(
     const fix = err instanceof NexusAccountError && err.fix ? err.fix : 'pass an https --api-url';
     throw new NexusAgentsError('E_NEXUS_INVALID_API_URL', (err as Error).message, false, fix);
   }
-  const bearer = await (opts.bearer ? opts.bearer() : deviceBearer(apiUrl, opts));
+  const bearer = await (opts.bearer ? opts.bearer() : harnessBearer(apiUrl, opts));
   const f: FetchLike = opts.fetch ?? ((input, init) => globalThis.fetch(input, init));
   let res: Response;
   try {
@@ -194,10 +191,10 @@ export async function callNexusAgentsTool(
   }
   if (res.status === 401) {
     throw new NexusAgentsError(
-      'E_NEXUS_NOT_SIGNED_IN',
-      'Cleo Nexus refused this machine’s credential',
+      'E_NEXUS_AGENTS_LOGIN_REQUIRED',
+      'Cleo Nexus refused the harness token (revoked or expired)',
       false,
-      `run \`${nexusLoginCommand(apiUrl)}\`, then retry`,
+      `run \`${nexusAgentsLoginCommand(apiUrl)}\`, then retry`,
     );
   }
   if (res.status === 429 || res.status >= 500) {
@@ -222,10 +219,10 @@ export async function callNexusAgentsTool(
     const unknownTool = /unknown tool/i.test(msg);
     throw new NexusAgentsError(
       unknownTool ? 'E_NEXUS_AGENTS_UNAVAILABLE' : 'E_PROTOCOL',
-      unknownTool ? `this Nexus does not offer ${tool} to this credential` : msg,
+      unknownTool ? `this Nexus does not offer ${tool}` : msg,
       false,
       unknownTool
-        ? 'this Nexus has no agent directory for the CLI credential yet; update Nexus or use an MCP connector'
+        ? 'this Nexus has no agent directory yet; update Cleo Nexus'
         : 'update CLEO and retry',
     );
   }
