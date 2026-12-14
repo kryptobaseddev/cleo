@@ -1,17 +1,20 @@
 /**
- * `cleo nexus impact` (the direct CLI path, not dispatch) refuses a stale index
- * with exit 111 and the reindex fix, answers a fresh index on a branch far
- * behind main, and treats a target missing from a stale index as stale
- * (T14008, T13922).
+ * `cleo nexus impact` (the direct CLI path, not dispatch) answers a stale
+ * index with a W_NEXUS_INDEX_STALE warning, the freshness facts and one
+ * background refresh, refusing with exit 111 only under --require-fresh
+ * (T14868; was an unconditional refusal in T14008). A target missing from a
+ * stale index is a retryable not-found, not exit 111 (T13922, T14868).
  *
  * @task T14008
+ * @task T14868
  */
 
 import type { GraphIndexFreshness } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { mockAssess, mockImpact, mockCliError, mockCliOutput } = vi.hoisted(() => ({
+const { mockAssess, mockBackground, mockImpact, mockCliError, mockCliOutput } = vi.hoisted(() => ({
   mockAssess: vi.fn(),
+  mockBackground: vi.fn(),
   mockImpact: vi.fn(),
   mockCliError: vi.fn(),
   mockCliOutput: vi.fn(),
@@ -20,6 +23,7 @@ const { mockAssess, mockImpact, mockCliError, mockCliOutput } = vi.hoisted(() =>
 vi.mock('@cleocode/core/nexus/freshness.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@cleocode/core/nexus/freshness.js')>()),
   assessNexusFreshnessForQuery: mockAssess,
+  startBackgroundNexusRefresh: mockBackground,
   readNexusStalePolicy: vi.fn(async (_root: string, options: { allowStale?: boolean }) => ({
     maxCommitsBehind: 50,
     allowStale: options.allowStale === true,
@@ -93,6 +97,8 @@ const affected = {
 
 beforeEach(() => {
   mockAssess.mockReset();
+  mockBackground.mockReset();
+  mockBackground.mockResolvedValue({ started: true, pid: 4242, reason: 'started' });
   mockImpact.mockReset();
   mockCliError.mockReset();
   mockCliOutput.mockReset();
@@ -103,11 +109,45 @@ afterEach(() => {
   process.exitCode = 0;
 });
 
-describe('cleo nexus impact on a stale index (T14008)', () => {
-  it('refuses an index far behind HEAD with exit 111 and the reindex command', async () => {
+describe('cleo nexus impact on a stale index (T14008 · T14868)', () => {
+  it('answers an index far behind HEAD with the facts and one background refresh (T14868)', async () => {
     mockAssess.mockResolvedValue(assessment(3239, 3239, 'stale'));
+    mockImpact.mockResolvedValue(affected);
 
     await impact();
+
+    expect(mockCliError).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(0);
+    expect(mockBackground).toHaveBeenCalledTimes(1);
+    expect(mockCliOutput.mock.calls[0]?.[0]).toMatchObject({
+      targetNodeId: 'src/a.ts::alpha',
+      freshness: {
+        commitsBehindHead: 3239,
+        staleAnswer: {
+          commitsBehindHead: 3239,
+          maxCommitsBehind: 50,
+          staleFileCount: 2,
+          backgroundRefresh: { started: true, pid: 4242 },
+        },
+      },
+    });
+  });
+
+  it('--no-refresh answers from the index as it stands, starting nothing', async () => {
+    mockAssess.mockResolvedValue(assessment(3239, 3239, 'stale'));
+    mockImpact.mockResolvedValue(affected);
+
+    await impact({ 'no-refresh': true });
+
+    expect(mockCliError).not.toHaveBeenCalled();
+    expect(mockBackground).not.toHaveBeenCalled();
+    expect(mockAssess.mock.calls[0]?.[1]).toMatchObject({ refresh: false });
+  });
+
+  it('--require-fresh refuses an index far behind HEAD with exit 111 and the reindex command', async () => {
+    mockAssess.mockResolvedValue(assessment(3239, 3239, 'stale'));
+
+    await impact({ 'require-fresh': true });
 
     expect(mockImpact).not.toHaveBeenCalled();
     expect(process.exitCode).toBe(111);
@@ -131,12 +171,16 @@ describe('cleo nexus impact on a stale index (T14008)', () => {
     });
   });
 
-  it('refuses a target missing from a stale index, not from a fresh one (T13922)', async () => {
+  it('a target missing from a stale index is a retryable not-found after a forced refresh (T13922 · T14868)', async () => {
     mockImpact.mockResolvedValue({ ...affected, targetNodeId: null, riskLevel: 'UNKNOWN' });
     mockAssess.mockResolvedValue(assessment(3, 3, 'stale'));
     await impact();
-    expect(process.exitCode).toBe(111);
-    expect(mockCliError.mock.calls[0]?.[2]).toMatchObject({ name: 'E_NEXUS_INDEX_STALE' });
+    expect(mockAssess.mock.calls[1]?.[1]).toMatchObject({ force: true });
+    expect(process.exitCode).toBe(4);
+    const [message, code, error] = mockCliError.mock.calls[0] ?? [];
+    expect(code).toBe(4);
+    expect(message).toContain('stale for this checkout');
+    expect(error).toMatchObject({ name: 'E_NOT_FOUND', details: { retryable: true } });
 
     mockCliError.mockReset();
     process.exitCode = 0;

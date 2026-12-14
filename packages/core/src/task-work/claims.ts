@@ -221,6 +221,23 @@ export async function heartbeatProjectSession(
   } catch {
     // Best-effort: the lease lapses with its TTL, as an idle claim does.
   }
+  // T14805: the worker's own first heartbeat records its harness process on its lease
+  // (once), so the task's completion can end a packet-spawned worker too.
+  try {
+    if (process.env['CLEO_SESSION_ID'] === sessionId) {
+      const { liveAgentLeases, setAgentLeaseProcess } = await import('../resources/agent-lease.js');
+      const unprobed = liveAgentLeases(nowMs).filter(
+        (l) => l.sessionId === sessionId && l.procProbed !== true && (l.pid ?? null) === null,
+      );
+      if (unprobed.length > 0) {
+        const { findSessionHarnessRoot } = await import('../orchestrate/worker-process.js');
+        const proc = findSessionHarnessRoot(sessionId);
+        for (const l of unprobed) setAgentLeaseProcess(l.id, proc);
+      }
+    }
+  } catch {
+    // Best-effort: without a recorded process the worker ends with its session.
+  }
   return { activityTouched, leasesRenewed };
 }
 

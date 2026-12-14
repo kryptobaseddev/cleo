@@ -25,6 +25,11 @@ import type {
   DependencySpec,
 } from '@cleocode/contracts';
 import { evaluateNodeVersion, findOnPath } from '@cleocode/paths';
+import {
+  WORKTREE_NAPI_REBUILD_COMMAND,
+  type WorktreeNapiStatus,
+  worktreeNapiStatus,
+} from '@cleocode/worktree';
 
 /** ESM-safe require function for loading native addons. */
 const _require = createRequire(import.meta.url);
@@ -138,6 +143,14 @@ const DEPENDENCY_SPECS: DependencySpec[] = [
       'Native LAFS validator (Rust/napi-rs) — accelerates envelope validation. Falls back to AJV when absent.',
     documentationUrl: 'https://github.com/kryptobaseddev/cleocode',
     installCommand: 'cargo build --release -p lafs-napi',
+  },
+  {
+    name: 'worktree-napi',
+    category: 'feature',
+    description:
+      'Worktree addon (Rust/napi-rs): worktree provisioning and the task lock spawn needs. A stale build without tryLockFile makes every spawn refuse with E_WORKTREE_LOCKED (T14861).',
+    documentationUrl: 'https://github.com/kryptobaseddev/cleocode',
+    installCommand: WORKTREE_NAPI_REBUILD_COMMAND,
   },
 ];
 
@@ -456,9 +469,43 @@ function checkLafsNapi(): DependencyCheckResult {
   };
 }
 
-// ============================================================================
-// Public API
-// ============================================================================
+/**
+ * Check the worktree-napi addon: loaded, and exporting every binding this build calls (T14861).
+ *
+ * A stale addon (built before T14491) loads but lacks `tryLockFile`, so every spawn and
+ * worktree lock refuses with E_WORKTREE_LOCKED. This names the rebuild command instead of
+ * leaving the operator to read a lock error.
+ *
+ * @param status - The addon status; the default loads this install's addon.
+ * @returns The dependency result.
+ */
+export function checkWorktreeNapi(
+  status: WorktreeNapiStatus = worktreeNapiStatus(),
+): DependencyCheckResult {
+  const base = { name: 'worktree-napi', category: 'feature' as const };
+  if (status.testFallback) {
+    return { ...base, installed: false, healthy: true, version: 'test-fallback' };
+  }
+  if (!status.loaded) {
+    return {
+      ...base,
+      installed: false,
+      healthy: false,
+      error: `worktree-napi addon not loaded: ${status.error ?? 'unknown error'}`,
+      suggestedFix: `Reinstall @cleocode/worktree; in a source checkout run from the repo root: ${status.fix}`,
+    };
+  }
+  if (status.missing.length > 0) {
+    return {
+      ...base,
+      installed: true,
+      healthy: false,
+      error: `worktree-napi addon is stale: it lacks ${status.missing.join(', ')}, so worktree locks and spawns refuse`,
+      suggestedFix: `In a source checkout run from the repo root: ${status.fix}; otherwise reinstall @cleocode/worktree`,
+    };
+  }
+  return { ...base, installed: true, healthy: true, version: 'native' };
+}
 
 /**
  * Return all registered dependency specifications.
@@ -510,6 +557,8 @@ export async function checkDependency(name: string): Promise<DependencyCheckResu
       return Promise.resolve(checkCantNapi());
     case 'lafs-napi':
       return Promise.resolve(checkLafsNapi());
+    case 'worktree-napi':
+      return Promise.resolve(checkWorktreeNapi());
     default:
       return Promise.resolve({
         name,
@@ -567,3 +616,6 @@ export async function checkAllDependencies(): Promise<DependencyReport> {
 
 // Re-export types for convenience of callers within core/
 export type { DependencyCategory, DependencyCheckResult, DependencyReport, DependencySpec };
+// ============================================================================
+// Public API
+// ============================================================================

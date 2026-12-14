@@ -19,7 +19,6 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import {
   ExitCode,
-  type GraphIndexFreshness,
   type NexusProjectsCleanResult,
   type NexusProjectsStatusResult,
   type NexusTaskSymbolsResult,
@@ -40,15 +39,15 @@ import {
 import { exportNexusGraph } from '@cleocode/core/nexus/export.js';
 import {
   answerFreshness,
+  answerFromNexusIndex,
   assessNexusFreshnessForQuery,
   assessNexusIndexFreshness,
   discloseNexusFreshness,
   judgeSymbolFiles,
-  type NexusStalePolicy,
   type NexusStaleRefusal,
   querySymbolFiles,
   readNexusStalePolicy,
-  staleIndexRefusal,
+  startBackgroundNexusRefresh,
   withNexusFreshnessMeta,
 } from '@cleocode/core/nexus/freshness.js';
 import { KnowledgeSymbolAmbiguityError } from '@cleocode/core/nexus/knowledge.js';
@@ -1111,7 +1110,13 @@ const contextCommand = defineCommand({
     'allow-stale': {
       type: 'boolean',
       description:
-        'Answer even when the index is more than nexus.freshness.maxCommitsBehind commits behind the checked-out HEAD (T14008)',
+        'Accept an answer from a stale index: skip the extra refresh when the symbol is missing (T14008)',
+      default: false,
+    },
+    'require-fresh': {
+      type: 'boolean',
+      description:
+        'Refuse (exit 111, E_NEXUS_INDEX_STALE) instead of answering from an index more than nexus.freshness.maxCommitsBehind commits behind HEAD (T14868)',
       default: false,
     },
   },
@@ -1133,14 +1138,20 @@ const contextCommand = defineCommand({
       content: showContent,
       ...(negatedFlag(args, 'refresh') ? { noRefresh: true } : {}),
       ...(args['allow-stale'] ? { allowStale: true } : {}),
+      ...(args['require-fresh'] ? { requireFresh: true } : {}),
       _legacyAliasFor: 'cleo graph context',
     });
     const durationMs = Date.now() - startTime;
     if (!response.success) {
       const msg = response.error?.message ?? 'Unknown error';
-      // T14008: a stale index refuses with its own exit code and the reindex command.
+      // T14008: a stale index refuses (only under --require-fresh, T14868) with
+      // its own exit code; a symbol missing from a stale index is a not-found.
       const exitCode =
-        response.error?.code === 'E_NEXUS_INDEX_STALE' ? ExitCode.NEXUS_INDEX_STALE : 1;
+        response.error?.code === 'E_NEXUS_INDEX_STALE'
+          ? ExitCode.NEXUS_INDEX_STALE
+          : response.error?.code === 'E_NOT_FOUND'
+            ? 4
+            : 1;
       cliError(
         msg,
         exitCode,
@@ -1215,7 +1226,13 @@ const impactCommand = defineCommand({
     'allow-stale': {
       type: 'boolean',
       description:
-        'Answer even when the index is more than nexus.freshness.maxCommitsBehind commits behind the checked-out HEAD (T14008)',
+        'Accept an answer from a stale index: skip the extra refresh when the symbol is missing (T14008)',
+      default: false,
+    },
+    'require-fresh': {
+      type: 'boolean',
+      description:
+        'Refuse (exit 111, E_NEXUS_INDEX_STALE) instead of answering from an index more than nexus.freshness.maxCommitsBehind commits behind HEAD (T14868)',
       default: false,
     },
   },
@@ -1228,40 +1245,51 @@ const impactCommand = defineCommand({
     const projectId = await resolveNexusQueryProjectId(repoPath, projectIdOverride);
     const maxDepth = Math.min(parseInt(args.depth as string, 10), 5);
     const symbolName = args.symbol as string;
-    let stalePolicy: NexusStalePolicy | undefined;
-    let staleAssessment: GraphIndexFreshness | undefined;
-    /** Refuse when the target is missing from a stale index (T14008); true when refused. */
-    const refusedAsMissing = (): boolean => {
-      if (!stalePolicy || !staleAssessment) return false;
-      const missing = staleIndexRefusal(staleAssessment, stalePolicy, {
-        projectRoot: repoPath,
-        targetMissing: true,
-      });
-      if (missing) refuseStaleImpact(missing, startTime);
-      return missing !== null;
-    };
     try {
-      // T12316: disclose how current the graph behind this answer is.
-      const assessment = await assessNexusFreshnessForQuery(repoPath, {
-        refresh: !negatedFlag(args, 'refresh'),
-      });
-      // T14008: an index too far behind the base branch answers nothing.
-      stalePolicy = await readNexusStalePolicy(repoPath, { allowStale: !!args['allow-stale'] });
-      staleAssessment = assessment.freshness;
-      const tooStale = staleIndexRefusal(assessment.freshness, stalePolicy, {
+      // T12316 · T14868: refresh a stale index (inline, else in the background)
+      // and answer with a warning; only --require-fresh refuses (T14008).
+      const outcome = await answerFromNexusIndex({
         projectRoot: repoPath,
+        policy: await readNexusStalePolicy(repoPath, { allowStale: !!args['allow-stale'] }),
+        refresh: !negatedFlag(args, 'refresh'),
+        requireFresh: !!args['require-fresh'],
+        query: () =>
+          getSymbolImpact(symbolName, projectId, repoPath, {
+            maxDepth,
+            why: whyFlag,
+            coverageDetail: !!args['coverage-detail'],
+          }).catch((error: Error & { code?: string }) => {
+            // A not-found is judged against the index's staleness below.
+            if (error.code === 'E_NOT_FOUND') return { notFound: error };
+            throw error;
+          }),
+        // T13922: a symbol absent from a stale index is not "no impact".
+        isMissing: (impact) => 'notFound' in impact || impact.targetNodeId === null,
+        assess: assessNexusFreshnessForQuery,
+        startBackground: startBackgroundNexusRefresh,
       });
-      if (tooStale) {
-        refuseStaleImpact(tooStale, startTime);
+      if (outcome.kind === 'refused') {
+        refuseStaleImpact(outcome.refusal, startTime);
         return;
       }
-      const result = await getSymbolImpact(symbolName, projectId, repoPath, {
-        maxDepth,
-        why: whyFlag,
-        coverageDetail: !!args['coverage-detail'],
-      });
-      // T13922: a symbol absent from a stale index is not "no impact".
-      if (result.targetNodeId === null && refusedAsMissing()) return;
+      if (outcome.kind === 'missing') {
+        discloseNexusFreshness('nexus impact', outcome.assessment.freshness);
+        const { notFound } = outcome;
+        cliError(
+          notFound.message,
+          4,
+          {
+            name: notFound.code,
+            fix: notFound.fix,
+            details: { ...notFound.details, retryable: notFound.retryable },
+          },
+          { operation: 'nexus.impact', duration_ms: Date.now() - startTime },
+        );
+        process.exitCode = 4;
+        return;
+      }
+      const { answer: result, assessment } = outcome;
+      if ('notFound' in result) throw result.notFound;
       const freshness = judgeSymbolFiles(assessment, querySymbolFiles(result));
       discloseNexusFreshness('nexus impact', freshness);
       const durationMs = Date.now() - startTime;
@@ -1304,7 +1332,6 @@ const impactCommand = defineCommand({
         return;
       }
       if (code === 'E_NOT_FOUND') {
-        if (refusedAsMissing()) return;
         cliError(
           msg,
           4,
