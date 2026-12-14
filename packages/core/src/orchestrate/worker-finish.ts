@@ -19,6 +19,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { liveAgentLeases, releaseAgentLease } from '../resources/agent-lease.js';
 import { dequeueLaneSpawn } from './lane-admission.js';
@@ -74,8 +75,11 @@ export interface EndWorkerDeps {
   readonly processStartMs: (pid: number) => number | null;
   /** Whether the pid is the caller or one of its ancestors. */
   readonly isCallerOrAncestor: (pid: number) => boolean;
-  /** Send a signal to a pid or, negated, a process group. */
-  readonly signal: (target: number, sig: NodeJS.Signals) => void;
+  /**
+   * Send a signal to a pid or, negated, a process group. Returns false when the target was
+   * refused as unsafe ({@link isSafeSignalTarget}); the process is then reported as left running.
+   */
+  readonly signal: (target: number, sig: NodeJS.Signals) => boolean | void;
   /** The clock. */
   readonly now: () => number;
 }
@@ -101,6 +105,50 @@ function psField(field: string, pid: number): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * This process's own group id (T14906): from /proc on Linux, else ps; null when unknown.
+ * Read independently of {@link EndWorkerDeps.callerPgid} so the signal guard holds even when
+ * that seam is faked or ps fails.
+ */
+export function ownProcessGroup(): number | null {
+  try {
+    const stat = readFileSync('/proc/self/stat', 'utf8');
+    // pid (comm) state ppid pgrp ...; comm may hold spaces, so split after its closing paren.
+    const pgrp = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
+    if (Number.isInteger(pgrp) && pgrp > 0) return pgrp;
+  } catch {
+    // not Linux
+  }
+  const n = Number(psField('pgid', process.pid));
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+/**
+ * Whether the worker cleanup may send a signal to target, a pid or a negated group (T14906).
+ *
+ * Never 0 or a non-integer (process.kill(0) signals the caller's whole group: one empty read
+ * turned into Number('') === 0 killed the CI runner step that ran the tests), never 1 or -1
+ * (init, and every process the user owns), never this process, and never this process's own
+ * group or its leader. A worker is always spawned as the leader of its own group, so a target
+ * in the caller's group is never a recorded worker.
+ *
+ * @param target - The pid, or the negated process group, about to be signalled.
+ * @param self - This process's pid and group (null when the group is unknown).
+ * @returns Whether the signal may be sent.
+ * @task T14906
+ */
+export function isSafeSignalTarget(
+  target: number,
+  self: { readonly pid: number; readonly pgid: number | null },
+): boolean {
+  if (!Number.isInteger(target)) return false;
+  const id = Math.abs(target);
+  if (id <= 1) return false;
+  if (id === self.pid) return false;
+  if (self.pgid !== null && id === self.pgid) return false;
+  return true;
 }
 
 const realDeps = (): EndWorkerDeps => ({
@@ -130,10 +178,7 @@ const realDeps = (): EndWorkerDeps => ({
     }
     return ids;
   },
-  callerPgid: () => {
-    const n = Number(psField('pgid', process.pid));
-    return Number.isInteger(n) && n > 0 ? n : null;
-  },
+  callerPgid: () => ownProcessGroup(),
   markExited: async (instanceId, projectRoot) => {
     const { markWorkerExited } = await import('./worker-records.js');
     await markWorkerExited({ instanceId }, undefined, projectRoot);
@@ -169,11 +214,13 @@ const realDeps = (): EndWorkerDeps => ({
     return cur === pid;
   },
   signal: (target, sig) => {
+    if (!isSafeSignalTarget(target, { pid: process.pid, pgid: ownProcessGroup() })) return false;
     try {
       process.kill(target, sig);
     } catch {
       // already gone
     }
+    return true;
   },
   now: () => Date.now(),
 });
@@ -249,7 +296,10 @@ async function endWorker(
       leftRunning.push(target);
       return;
     }
-    deps.signal(pgid !== null ? -pgid : target, 'SIGTERM');
+    if (deps.signal(pgid !== null ? -pgid : target, 'SIGTERM') === false) {
+      leftRunning.push(target);
+      return;
+    }
     signalled.push(target);
   };
 
