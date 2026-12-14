@@ -901,9 +901,15 @@ async function hasNoTasks(cwd: string | undefined, accessor?: DataAccessor): Pro
  * session: an unbound caller is attributed to nobody (T12500).
  */
 async function resolveFiler(cwd?: string): Promise<TaskProvenance | null> {
-  const { resolveBoundSessionId } = await import('../store/session-store.js');
-  const sessionId = await resolveBoundSessionId(cwd);
-  const agentId = process.env['CLEO_AGENT_ID'] || null;
+  const { resolveBoundSession } = await import('../store/session-store.js');
+  const bound = await resolveBoundSession(cwd);
+  const sessionId = bound?.session.id ?? null;
+  // T14850: CLEO_AGENT_ID first; else the handle the bound session registered under.
+  const agentId =
+    process.env['CLEO_AGENT_ID'] ||
+    bound?.session.agentHandle ||
+    bound?.session.agentIdentifier ||
+    null;
   if (sessionId === null && agentId === null) return null;
   return { createdBy: agentId, modifiedBy: null, sessionId };
 }
