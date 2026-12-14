@@ -1004,7 +1004,8 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'opsCommand',
     name: 'ops',
-    description: 'Show available operations filtered to disclosure tier',
+    description:
+      'Show available operations filtered to disclosure tier; --tree returns the whole CLI, operation and MCP tool tree as JSON',
     load: async () => (await import('../commands/ops.js')).opsCommand as CommandDef,
   },
   {

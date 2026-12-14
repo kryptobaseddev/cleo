@@ -84,6 +84,8 @@ export const CLEO_SCOPE_WRITE = 'cleo:write' as const;
  * (for example `sentient.propose.enable`) never widens the remote surface.
  */
 export const CLEO_RPC_REMOTE_OPERATIONS: readonly string[] = Object.freeze([
+  // Read-only discovery (T14857): the whole CLI + operation + MCP tool tree.
+  'admin.tool-tree',
   'tasks.find',
   'tasks.show',
   'tasks.list',

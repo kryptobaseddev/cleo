@@ -10,6 +10,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
       "dash",
       "help",
       "smoke",
+      "tool-tree",
     ],
   },
   "focus": {
@@ -88,7 +89,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — operation count snapshot > tier-0-operationCount 1`] = `45`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — operation count snapshot > tier-0-operationCount 1`] = `46`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — verbose operations snapshot (cost-hint surface) > tier-0-verboseOperations 1`] = `
 [
@@ -402,6 +403,13 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
   },
   {
     "costHint": "minimal",
+    "description": "admin.tool-tree (query) — the whole tool tree in one call: every CLI command and subcommand with args, every operation with params and examples, the MCP tool name of each exposed operation, and the gaps between the three surfaces",
+    "domain": "admin",
+    "gateway": "query",
+    "operation": "tool-tree",
+  },
+  {
+    "costHint": "minimal",
     "description": "focus.show (query) — single-envelope orientation for a task, epic, or saga. Aggregates identity + scope + members + blockers + readyWave + attachedDocs + recentActivity + brainContext into ≤ 1 500 tokens.",
     "domain": "focus",
     "gateway": "query",
@@ -472,6 +480,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "smoke",
       "smoke.provider",
       "hooks.matrix",
+      "tool-tree",
       "map",
     ],
   },
@@ -892,7 +901,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `345`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `346`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — domain-grouped operations snapshot > tier-2-groupedOperations 1`] = `
 {
@@ -955,6 +964,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "smoke",
       "smoke.provider",
       "hooks.matrix",
+      "tool-tree",
       "map",
     ],
   },
@@ -1534,4 +1544,4 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `470`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `471`;

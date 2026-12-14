@@ -6489,6 +6489,51 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query' as const,
     domain: 'admin',
+    operation: 'tool-tree',
+    description:
+      'admin.tool-tree (query) — the whole tool tree in one call: every CLI command and subcommand with args, every operation with params and examples, the MCP tool name of each exposed operation, and the gaps between the three surfaces',
+    tier: 0,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    mcpExposed: true,
+    params: [
+      {
+        name: 'domain',
+        type: 'string',
+        required: false,
+        description:
+          'Keep only operations of this domain (and the CLI commands that dispatch to it)',
+        cli: { flag: 'domain' },
+      },
+      {
+        name: 'command',
+        type: 'string',
+        required: false,
+        description: 'Keep only this top-level CLI command and the operations it dispatches to',
+        cli: { flag: 'command' },
+      },
+      {
+        name: 'mcpOnly',
+        type: 'boolean',
+        required: false,
+        description: 'Keep only MCP-exposed operations and drop the CLI tree',
+        cli: { flag: 'mcp-only' },
+      },
+      {
+        name: 'detail',
+        type: 'string',
+        required: false,
+        description:
+          'Detail level: full (default: descriptions, args, tiers, params, examples and CLI links), index (one-line descriptions and links) or names (paths, operation keys and MCP tool names only). Slice full with domain or command',
+        enum: ['names', 'index', 'full'],
+        cli: { flag: 'detail' },
+      },
+    ],
+  },
+  {
+    gateway: 'query' as const,
+    domain: 'admin',
     operation: 'map',
     description: 'admin.map (query) — analyze codebase structure, return structured mapping',
     tier: 1,
