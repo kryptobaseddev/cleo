@@ -3471,6 +3471,10 @@ export type MutateCheckReviewVerdictData = {
          * Record a shadow verdict that never counts toward a merge
          */
         shadow?: boolean;
+        /**
+         * The reviewing agent's id. Over cleo-rpc it is the authenticated caller's label and must equal it; omitted, the verdict uses the bound session's own agent handle
+         */
+        agent?: string;
     };
     path?: never;
     query?: never;

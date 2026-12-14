@@ -100,10 +100,38 @@ describe('check.review.* handlers (T14879)', () => {
     expect(recordReviewVerdict).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining(GOOD),
+      {},
     );
     expect(startMergeSweep).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ prNumber: 7 }),
+    );
+  });
+
+  it("the verdict is recorded as the caller: its agent reaches core as CLEO_AGENT_ID, never the host's (#3143 nit)", async () => {
+    const saved = process.env['CLEO_AGENT_ID'];
+    process.env['CLEO_AGENT_ID'] = 'host-daemon-agent';
+    try {
+      recordReviewVerdict.mockResolvedValue({ id: 'v3' });
+      await handler.mutate('review.verdict', { ...GOOD, agent: 'remote-reviewer' });
+      const opts = recordReviewVerdict.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv };
+      expect(opts.env?.['CLEO_AGENT_ID']).toBe('remote-reviewer');
+      // Without an agent (the local CLI-style call) the host's own environment applies as before.
+      recordReviewVerdict.mockClear();
+      await handler.mutate('review.verdict', GOOD);
+      expect(recordReviewVerdict.mock.calls[0]?.[2]).toEqual({});
+    } finally {
+      if (saved === undefined) delete process.env['CLEO_AGENT_ID'];
+      else process.env['CLEO_AGENT_ID'] = saved;
+    }
+  });
+
+  it('the merge-status refresh a remote verdict starts is coalesced per PR (#3143 nit)', async () => {
+    recordReviewVerdict.mockResolvedValue({ id: 'v4' });
+    await handler.mutate('review.verdict', GOOD);
+    expect(startMergeSweep).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ throttled: false, prNumber: 7, minIntervalMs: 15_000 }),
     );
   });
 
@@ -113,6 +141,7 @@ describe('check.review.* handlers (T14879)', () => {
     expect(recordReviewVerdict).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ shadow: true }),
+      {},
     );
     expect(startMergeSweep).not.toHaveBeenCalled();
   });

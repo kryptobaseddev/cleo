@@ -9,6 +9,8 @@
  * @task T14866
  */
 
+import { once } from 'node:events';
+import { Writable } from 'node:stream';
 import { drainWarnings } from '@cleocode/core/output';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setFormatContext } from '../../../cli/format-context.js';
@@ -95,17 +97,32 @@ describe('unbound-session warning placement (T14866)', () => {
     expect(drainWarnings()).toBeUndefined();
   });
 
-  it('the write mocks honour callback-style writes (T14890 nit 3)', () => {
-    let flushed = 0;
-    process.stderr.write('x', () => {
-      flushed++;
+  it('human mode delivers its one line, whole, through a real stream that flushes asynchronously (T14890 nit 3)', async () => {
+    // The product code writes to a real Writable (async flush, callback-style writes); a
+    // mock that records chunks would pass even if the line were split, doubled or lost.
+    const flushed: string[] = [];
+    const sink = new Writable({
+      write(chunk, _encoding, cb) {
+        setImmediate(() => {
+          flushed.push(String(chunk));
+          cb();
+        });
+      },
     });
-    process.stdout.write('y', 'utf8', () => {
-      flushed++;
-    });
-    expect(flushed).toBe(2);
-    expect(err.join('')).toBe('x');
-    expect(out.join('')).toBe('y');
+    vi.mocked(process.stderr.write).mockImplementation(((
+      chunk: string | Uint8Array,
+      encodingOrCb?: unknown,
+      cb?: unknown,
+    ) => sink.write(chunk, encodingOrCb as never, cb as never)) as never);
+    setFormatContext({ format: 'human', source: 'flag', quiet: false });
+    await warnUnboundMutation(req);
+    sink.end();
+    await once(sink, 'finish');
+    expect(flushed).toHaveLength(1);
+    expect(flushed[0]).toMatch(
+      /^\[cleo\] warning: no session is bound to this terminal; tasks\.add .*\n$/,
+    );
+    expect(drainWarnings()).toBeUndefined();
   });
 
   it('--quiet drops it in both places (AC3)', async () => {

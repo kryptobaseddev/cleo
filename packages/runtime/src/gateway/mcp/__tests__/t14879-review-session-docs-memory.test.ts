@@ -158,6 +158,10 @@ describe('T14879 registry exposure', () => {
       expect.arrayContaining(['prNumber', 'taskId', 'ac', 'verdict', 'reason', 'packetSha256']),
     );
     expect(byKey.get('memory.find')?.requiredParams).toEqual(['query']);
+    // memory.find kept its --agent flag when it gained the other params (#3143 nit).
+    expect(byKey.get('memory.find')?.params?.find((p) => p.name === 'agent')?.cli).toEqual({
+      flag: '--agent <name>',
+    });
     expect(byKey.get('session.show')?.requiredParams).toEqual(['sessionId']);
   });
 });
@@ -192,6 +196,44 @@ describe('T14879 over cleo-rpc', () => {
     );
     expect(res).toMatchObject({ status: 'refused', reason: 'invalid-params' });
     expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    'session.status',
+    'docs.status',
+  ])('%s takes no params over cleo-rpc: any param is refused (#3143 nit)', async (key) => {
+    const { handler, calls } = gateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      rpc(key, { taskId: 'T1' }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'invalid-params' });
+    expect(calls).toHaveLength(0);
+  });
+
+  describe('the verdict is attributed to the remote caller, not the host (#3143 nit)', () => {
+    const withSession = () =>
+      opts({ resolveSession: () => 'ses_20261213000001_aaaaaa', isSessionLive: () => true });
+
+    it('an omitted agent defaults to caller.agent_label, so the handler never falls back to the host CLEO_AGENT_ID', async () => {
+      const { handler, calls } = gateway();
+      const res = await createCleoRpcHandler(handler, withSession()).handle(
+        rpc(VERDICT, VERDICT_PARAMS),
+        AUTH,
+      );
+      expect(res.status).toBe('ok');
+      expect(calls[0]?.params).toEqual({ ...VERDICT_PARAMS, agent: 'grok-bot' });
+    });
+
+    it('an agent other than the authenticated caller is refused', async () => {
+      const { handler, calls } = gateway();
+      const res = await createCleoRpcHandler(handler, withSession()).handle(
+        rpc(VERDICT, { ...VERDICT_PARAMS, agent: 'someone-else' }),
+        AUTH,
+      );
+      expect(res).toMatchObject({ status: 'refused', reason: 'invalid-params' });
+      expect(calls).toHaveLength(0);
+    });
   });
 
   it('the verdict without a resolvable caller session is refused (session-unbound)', async () => {

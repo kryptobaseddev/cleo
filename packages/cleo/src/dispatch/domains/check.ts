@@ -585,20 +585,33 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
     }
     const root = getProjectRoot();
     const { recordReviewVerdict } = await import('@cleocode/core/tasks/review-verdict.js');
-    const verdict = await recordReviewVerdict(root, {
-      prNumber: pr,
-      taskId: String(params.taskId),
-      ac: String(params.ac),
-      verdict: params.verdict,
-      reason: String(params.reason ?? ''),
-      packetSha256: String(params.packetSha256 ?? ''),
-      ...(params.answers ? { answers: params.answers } : {}),
-      ...(params.shadow === true ? { shadow: true } : {}),
-    });
+    // The reviewer is the caller, not the host: over cleo-rpc `agent` is the authenticated
+    // caller's label, so a host-side CLEO_AGENT_ID never names who reviewed (T14879 nit).
+    const callerAgent = typeof params.agent === 'string' ? params.agent.trim() : '';
+    const verdict = await recordReviewVerdict(
+      root,
+      {
+        prNumber: pr,
+        taskId: String(params.taskId),
+        ac: String(params.ac),
+        verdict: params.verdict,
+        reason: String(params.reason ?? ''),
+        packetSha256: String(params.packetSha256 ?? ''),
+        ...(params.answers ? { answers: params.answers } : {}),
+        ...(params.shadow === true ? { shadow: true } : {}),
+      },
+      callerAgent === '' ? {} : { env: { ...process.env, CLEO_AGENT_ID: callerAgent } },
+    );
     // T14817: a counted verdict refreshes the PR's cleo/merge-close status, as the CLI does.
     if (params.shadow !== true) {
       const { startMergeSweep } = await import('../../cli/merge-sweep-spawn.js');
-      await startMergeSweep(root, { throttled: false, command: 'review', prNumber: pr });
+      // Coalesced per PR (15 s): a remote caller cannot start a detached child per call.
+      await startMergeSweep(root, {
+        throttled: false,
+        command: 'review',
+        prNumber: pr,
+        minIntervalMs: 15_000,
+      });
     }
     return lafsSuccess(verdict, 'review.verdict');
   },
