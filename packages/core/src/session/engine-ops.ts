@@ -26,6 +26,7 @@ import type { GlobalInstructionRefreshReport } from '@cleocode/contracts/caamp-m
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { SESSION_JOURNAL_SCHEMA_VERSION } from '@cleocode/contracts/session-journal.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
+import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult, exodusRefusalToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { paginate } from '../pagination.js';
@@ -91,6 +92,34 @@ import {
   stopTask,
   type TaskWorkHistoryEntry,
 } from '../task-work/index.js';
+
+/**
+ * Map a caught session read/write error, keeping every typed error as it is.
+ *
+ * T14856: the session list/find/resume/history/cleanup catches relabelled every
+ * non-migration error as E_NOT_INITIALIZED "Task database not initialized",
+ * and the show/adopt/suspend catches kept the message but replaced the code.
+ * A heap-pressure refusal (E_HEAP_PRESSURE) therefore never reached the agent
+ * with its code or its archive fix. A CleoError now keeps its own codeName
+ * (or LAFS code), message, exit code and fix.
+ *
+ * @internal
+ * @task T14856
+ */
+function typedSessionError<T>(
+  err: unknown,
+  fallbackCode: string,
+  fallbackMessage: string,
+): EngineResult<T> {
+  if (err instanceof CleoError)
+    return cleoErrorToEngineResult<T>(err, fallbackCode, fallbackMessage);
+  const refusal = exodusRefusalToEngineResult<T>(err);
+  if (refusal !== null) return refusal;
+  if (fallbackCode === 'E_NOT_INITIALIZED' && fallbackMessage === 'Task database not initialized') {
+    return engineError<T>(fallbackCode, fallbackMessage);
+  }
+  return toEngineError<T>(err, fallbackCode, fallbackMessage);
+}
 
 // ---------------------------------------------------------------------------
 // Private helpers
@@ -193,7 +222,7 @@ export async function sessionAdopt(
     const exportCommand = `export CLEO_SESSION_ID=${sessionId}`;
     return engineSuccess({ sessionId, exportCommand, envVar: 'CLEO_SESSION_ID' as const });
   } catch (err: unknown) {
-    return toEngineError(err, 'E_INTERNAL', 'Failed to adopt session');
+    return typedSessionError(err, 'E_INTERNAL', 'Failed to adopt session');
   }
 }
 
@@ -266,10 +295,7 @@ export async function sessionList(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 
@@ -295,10 +321,7 @@ export async function sessionFind(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 
@@ -319,7 +342,7 @@ export async function sessionShow(
     const result = await showSession(projectRoot, { sessionId });
     return engineSuccess(result);
   } catch (err: unknown) {
-    return toEngineError(err, 'E_NOT_INITIALIZED', 'Session not initialized');
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Session not initialized');
   }
 }
 
@@ -1088,10 +1111,7 @@ export async function sessionResume(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 
@@ -1224,7 +1244,7 @@ export async function sessionSuspend(
     const result = await suspendSession(projectRoot, { sessionId, reason });
     return engineSuccess(result);
   } catch (err: unknown) {
-    return toEngineError(err, 'E_NOT_INITIALIZED', 'Failed to end session');
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Failed to end session');
   }
 }
 
@@ -1260,10 +1280,7 @@ export async function sessionHistory(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 
@@ -1284,10 +1301,7 @@ export async function sessionCleanup(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 

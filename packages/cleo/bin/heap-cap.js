@@ -25,6 +25,7 @@
  * @task T14856
  */
 
+import { readFileSync } from 'node:fs';
 import { freemem, totalmem } from 'node:os';
 
 /** The old fixed cap, in MB. The adaptive cap never drops below it on a normal host. */
@@ -41,7 +42,7 @@ const MIB = 1024 * 1024;
 /**
  * Choose the CLI's V8 old-space cap.
  *
- * @param {{ totalBytes?: number, freeBytes?: number, env?: Record<string, string | undefined> }} [input]
+ * @param {{ totalBytes?: number, freeBytes?: number, limitBytes?: number, limitUsedBytes?: number, env?: Record<string, string | undefined> }} [input]
  *   Host readings; each defaults to a live reading, so tests pass mocked values.
  * @returns {{ mb: number, source: 'env' | 'adaptive' | 'default', totalMb: number, freeMb: number, floorMb: number }}
  *   The cap in MB and where it came from.
@@ -52,8 +53,18 @@ const MIB = 1024 * 1024;
  */
 export function resolveHeapCapMb(input = {}) {
   const env = input.env ?? process.env;
-  const totalMb = Math.floor((input.totalBytes ?? safe(totalmem)) / MIB);
-  const freeMb = Math.floor((input.freeBytes ?? safe(freemem)) / MIB);
+  const hostTotal = input.totalBytes ?? safe(totalmem);
+  // T14856: inside a container the cgroup limit, not the host's RAM, bounds us.
+  const limit = input.limitBytes ?? readCgroupLimitBytes();
+  const totalBytes = limit > 0 && (hostTotal <= 0 || limit < hostTotal) ? limit : hostTotal;
+  const totalMb = Math.floor(totalBytes / MIB);
+  let freeBytes = input.freeBytes ?? readAvailableBytes();
+  if (limit > 0 && totalBytes === limit) {
+    // Under a cgroup limit, free memory is the limit minus what the cgroup uses.
+    const used = input.limitUsedBytes ?? readCgroupUsedBytes();
+    if (used >= 0) freeBytes = Math.max(0, limit - used);
+  }
+  const freeMb = Math.floor(freeBytes / MIB);
 
   const requested = Number.parseInt(env.CLEO_MAX_OLD_SPACE_MB ?? '', 10);
   if (Number.isFinite(requested) && requested > 0) {
@@ -80,4 +91,54 @@ function safe(read) {
   } catch {
     return 0;
   }
+}
+
+/**
+ * Memory this process may actually use, in bytes: the larger of os.freemem()
+ * and Node's process.availableMemory() (free plus reclaimable cache, T14856).
+ * macOS reports most reclaimable memory as used, so os.freemem() alone can
+ * read under 100 MB on an idle 64 GB Mac and shrink the cap for no reason.
+ *
+ * @returns {number} bytes available, or 0 when neither reading works.
+ */
+export function readAvailableBytes() {
+  const free = safe(freemem);
+  const avail = typeof process.availableMemory === 'function' ? safe(() => process.availableMemory()) : 0;
+  return Math.max(free, avail);
+}
+
+function readCgroupFile(paths) {
+  for (const path of paths) {
+    try {
+      return readFileSync(path, 'utf8').trim();
+    } catch {
+      // not this cgroup version, or not Linux
+    }
+  }
+  return null;
+}
+
+/**
+ * The container memory limit in bytes (cgroup v2 memory.max, else v1
+ * memory.limit_in_bytes), or 0 when unlimited or not containerised.
+ * process.constrainedMemory() is used when it reports a limit.
+ *
+ * @returns {number} limit in bytes, or 0.
+ */
+export function readCgroupLimitBytes() {
+  const constrained =
+    typeof process.constrainedMemory === 'function' ? safe(() => process.constrainedMemory()) : 0;
+  if (constrained > 0) return constrained;
+  const raw = readCgroupFile(['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']);
+  if (raw === null || raw === 'max') return 0;
+  const value = Number(raw);
+  // cgroup v1 reports a huge sentinel when unlimited.
+  return Number.isFinite(value) && value > 0 && value < 2 ** 50 ? value : 0;
+}
+
+/** Bytes the cgroup currently uses, or -1 when unknown. */
+export function readCgroupUsedBytes() {
+  const raw = readCgroupFile(['/sys/fs/cgroup/memory.current', '/sys/fs/cgroup/memory/memory.usage_in_bytes']);
+  const value = Number(raw);
+  return raw !== null && Number.isFinite(value) && value >= 0 ? value : -1;
 }

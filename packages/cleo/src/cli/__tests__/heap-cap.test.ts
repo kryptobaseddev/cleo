@@ -7,11 +7,16 @@
 
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { freemem, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { HEAP_CAP_CEILING_MB, HEAP_CAP_FLOOR_MB, resolveHeapCapMb } from '../../../bin/heap-cap.js';
+import {
+  HEAP_CAP_CEILING_MB,
+  HEAP_CAP_FLOOR_MB,
+  readAvailableBytes,
+  resolveHeapCapMb,
+} from '../../../bin/heap-cap.js';
 
 const GIB = 1024 ** 3;
 const BIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../../bin');
@@ -64,6 +69,32 @@ describe('resolveHeapCapMb (T14856)', () => {
           env: { CLEO_MAX_OLD_SPACE_MB: bad },
         }).source,
       ).toBe('adaptive');
+    }
+  });
+
+  it('sizes the cap from a container memory limit, not the host RAM (T14856)', () => {
+    // 64 GiB host, 2 GiB cgroup limit, 1.5 GiB of it used: floor is half the limit.
+    const cap = resolveHeapCapMb({
+      totalBytes: 64 * GIB,
+      freeBytes: 32 * GIB,
+      limitBytes: 2 * GIB,
+      limitUsedBytes: 1.5 * GIB,
+      env: {},
+    });
+    expect(cap.totalMb).toBe(2048);
+    expect(cap.mb).toBe(1024);
+    // A limit at or above host RAM changes nothing.
+    expect(
+      resolveHeapCapMb({ totalBytes: 8 * GIB, freeBytes: 6 * GIB, limitBytes: 16 * GIB, env: {} })
+        .mb,
+    ).toBe(2048);
+  });
+
+  it('counts reclaimable memory as available, so macOS freemem dips do not shrink the cap (T14856)', () => {
+    const avail = readAvailableBytes();
+    expect(avail).toBeGreaterThanOrEqual(freemem());
+    if (typeof process.availableMemory === 'function') {
+      expect(avail).toBeGreaterThanOrEqual(process.availableMemory());
     }
   });
 
@@ -130,5 +161,40 @@ describe('bin/cleo.js re-exec (T14856)', () => {
     expect(envelope.error.fix).toContain('cleo doctor');
     // An unchanged retry aborts the same way: say so, so agents run the fix instead.
     expect(envelope.error.retryable).toBe(false);
+  });
+  it('reports an abort under an operator NODE_OPTIONS heap cap as E_CLI_ABORTED, exit 1 (T14856)', () => {
+    const shim = shimWithCli(
+      "process.stdout.write(JSON.stringify(process.execArgv) + '\\n');\nprocess.kill(process.pid, 'SIGABRT');\n",
+    );
+    const env = { ...process.env, NODE_OPTIONS: '--max-old-space-size=2048' };
+    delete env.CLEO_MAX_OLD_SPACE_MB;
+    const run = spawnSync(process.execPath, [shim, 'version'], {
+      env,
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(1);
+    const lines = run.stdout.trim().split('\n');
+    // The operator's own cap is kept, never replaced by the adaptive one.
+    // NODE_OPTIONS flags do not show in execArgv; none of our own cap flags may be added.
+    expect(
+      (JSON.parse(lines[0]) as string[]).filter((a) => a.startsWith('--max-old-space-size=')),
+    ).toEqual([]);
+    const envelope = JSON.parse(lines[lines.length - 1]);
+    expect(envelope).toMatchObject({ success: false, error: { codeName: 'E_CLI_ABORTED' } });
+    expect(envelope.error.message).toContain('2048 MB');
+  });
+
+  it('still runs a normal command under an operator NODE_OPTIONS heap cap (T14856)', () => {
+    const shim = shimWithCli("process.stdout.write('ok\\n');\n");
+    const env = { ...process.env, NODE_OPTIONS: '--max-old-space-size=2048' };
+    const run = spawnSync(process.execPath, [shim, 'version'], {
+      env,
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    expect(run.status).toBe(0);
+    expect(run.stdout.trim()).toBe('ok');
   });
 });

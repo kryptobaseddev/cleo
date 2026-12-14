@@ -144,18 +144,34 @@ if (
     process.stderr.write('[cleo hook] project runner unavailable; operation allowed. Run cleo doctor hooks.\n');
     process.exitCode = 0;
   }
-} else if (heapCapApplied()) {
-  // Single-process path: signals reach the CLI directly, no child to orphan.
+} else if (process.execArgv.some((a) => a.startsWith('--max-old-space-size='))) {
+  // Our own re-exec child: single process, signals reach the CLI directly.
   await import(cliPath);
+} else if (heapCapApplied()) {
+  // T14856: an operator's NODE_OPTIONS cap. Keep their cap (never lower it),
+  // but still run the CLI as a child so a V8 heap abort is reported as the
+  // E_CLI_ABORTED envelope with exit 1 instead of a bare SIGABRT / exit 134.
+  await runCliChild([]);
 } else {
   const { resolveHeapCapMb } = await import('./heap-cap.js');
-  const heapCapMb = resolveHeapCapMb().mb;
+  await runCliChild(['--max-old-space-size=' + resolveHeapCapMb().mb]);
+}
+
+/**
+ * Run the CLI in a child process and relay its exit. A child SIGABRT becomes
+ * the typed E_CLI_ABORTED envelope (exit 1), never exit 134 (T14856).
+ *
+ * @param {string[]} capArgs - heap-cap flags for the child (empty: inherit NODE_OPTIONS).
+ */
+async function runCliChild(capArgs) {
+  const heapCapMb = capArgs.length
+    ? capArgs[0].split('=')[1]
+    : ((process.env.NODE_OPTIONS ?? '').match(/--max-old-space-size=([0-9]+)/) ?? [])[1] ?? 'configured';
   const child = spawn(
     process.execPath,
-    [`--max-old-space-size=${heapCapMb}`, '--disable-warning=ExperimentalWarning', cliPath, ...args],
+    [...capArgs, '--disable-warning=ExperimentalWarning', cliPath, ...args],
     { stdio: 'inherit', cwd: process.cwd() },
   );
-
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(signal, () => {
       if (!child.killed) child.kill(signal);
