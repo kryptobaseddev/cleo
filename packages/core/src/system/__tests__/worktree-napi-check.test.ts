@@ -1,7 +1,28 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { checkDependency, checkWorktreeNapi, getDependencySpecs } from '../dependencies.js';
 
 const FIX = 'pnpm --package=@napi-rs/cli@3.10.5 dlx napi build --cwd crates/worktree-napi';
+
+describe('checkWorktreeNapi documentation (#3147 nit)', () => {
+  it('has one JSDoc block, attached to the function, carrying the rationale and the @param/@returns tags', () => {
+    const src = readFileSync(join(import.meta.dirname, '../dependencies.ts'), 'utf-8');
+    const at = src.indexOf('export function checkWorktreeNapi(');
+    expect(at).toBeGreaterThan(0);
+    // Nothing but whitespace may sit between the JSDoc's end and the function.
+    const before = src.slice(0, at);
+    const end = before.lastIndexOf('*/');
+    expect(before.slice(end + 2).trim()).toBe('');
+    const start = before.lastIndexOf('/**', end);
+    const doc = before.slice(start, end + 2);
+    // A second block directly above would leave the first one detached from the function.
+    expect(before.slice(0, start).trimEnd().endsWith('*/')).toBe(false);
+    expect(doc).toContain('stays a "feature" dependency on purpose');
+    expect(doc).toContain('@param status');
+    expect(doc).toContain('@returns');
+  });
+});
 
 describe('cleo doctor: worktree-napi (T14861)', () => {
   it('a stale addon without tryLockFile is unhealthy and names the rebuild command', () => {

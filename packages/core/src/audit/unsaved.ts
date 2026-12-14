@@ -16,7 +16,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { listRegisteredWorktrees } from '@cleocode/worktree';
+import { readWorktreePorcelain } from '@cleocode/worktree';
 import { discoveryEnv } from '../git/work-tree.js';
 
 /** The kinds of unsaved work this sweep reports. */
@@ -276,7 +276,21 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
 
   // 1. Local branches with commits no remote ref holds.
   const checkedOut = new Map<string, string>();
-  const worktrees = listRegisteredWorktrees(repo)
+  // readWorktreePorcelain throws when git fails; listRegisteredWorktrees would return [],
+  // silently dropping every worktree from the sweep (T14777 review nit).
+  let listed: ReturnType<typeof readWorktreePorcelain>;
+  try {
+    listed = readWorktreePorcelain(repo);
+  } catch (err) {
+    throw new UnsavedScanError(
+      'git worktree list failed in ' +
+        repo +
+        ': ' +
+        (err instanceof Error ? err.message : String(err)),
+      'fix the repository (git worktree list --porcelain), then run cleo audit unsaved again',
+    );
+  }
+  const worktrees = listed
     .filter((w) => !w.bare)
     .map((w) => ({
       path: w.path,
@@ -436,13 +450,30 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
   return { repo, generatedAt: now.toISOString(), rows, ignored, warnings, remoteNoPr };
 }
 
-/** Write a report (or several) as the snapshot file the Dev HQ snapshot reads. */
-export function writeUnsavedSnapshot(path: string, reports: readonly UnsavedReport[]): void {
+/**
+ * Write a report (or several) as the snapshot file the Dev HQ snapshot reads.
+ *
+ * @param path - The snapshot file.
+ * @param reports - The projects that were swept.
+ * @param errors - The projects that could not be swept (an `--all-projects` run that
+ *   partly failed). They are written under `errors` so a reader never takes the
+ *   snapshot for a complete sweep; the key is absent when every project succeeded.
+ */
+export function writeUnsavedSnapshot(
+  path: string,
+  reports: readonly UnsavedReport[],
+  errors: readonly UnsavedProjectError[] = [],
+): void {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(
     path,
     JSON.stringify(
-      { schema: 'cleo.unsaved.v1', generatedAt: new Date().toISOString(), reports },
+      {
+        schema: 'cleo.unsaved.v1',
+        generatedAt: new Date().toISOString(),
+        reports,
+        ...(errors.length > 0 ? { errors } : {}),
+      },
       null,
       2,
     ) + '\n',
@@ -498,3 +529,34 @@ export function parseGhPrTsv(out: string): UnsavedPr[] {
 
 // Pure formatter lives in its own module so renderers stay off the git/fs graph (gate 39).
 export { formatUnsavedHuman } from './unsaved-format.js';
+
+/** One project whose sweep failed (T14777 review nit: --all-projects keeps the others). */
+export interface UnsavedProjectError {
+  repo: string;
+  message: string;
+  fix: string;
+}
+
+/**
+ * Sweep several projects, keeping every report that succeeded and collecting the
+ * failures, so one failing project does not abort an --all-projects sweep.
+ *
+ * @param roots - Project roots.
+ * @param sweep - Sweeps one root; defaults to {@link scanUnsaved} with its PR lookup.
+ */
+export function sweepUnsavedProjects(
+  roots: readonly string[],
+  sweep: (root: string) => UnsavedReport,
+): { reports: UnsavedReport[]; errors: UnsavedProjectError[] } {
+  const reports: UnsavedReport[] = [];
+  const errors: UnsavedProjectError[] = [];
+  for (const root of roots) {
+    try {
+      reports.push(sweep(root));
+    } catch (err) {
+      if (!(err instanceof UnsavedScanError)) throw err;
+      errors.push({ repo: root, message: err.message, fix: err.fix });
+    }
+  }
+  return { reports, errors };
+}
