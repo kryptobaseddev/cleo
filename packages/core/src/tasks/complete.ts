@@ -1988,15 +1988,17 @@ export async function completeTaskStrict(
   const opts: TaskCompleteEngineOptions =
     typeof notesOrOptions === 'string' ? { notes: notesOrOptions } : (notesOrOptions ?? {});
   try {
-    // T14776 AC2: never finish a task whose worktree holds unsaved work, unless the caller
-    // passed --abandon-local --reason (audited). An already-done task skips it (idempotent).
+    // T14776 + T14875: one close gate. The task worktree must hold no unsaved work (unless
+    // --abandon-local --reason), and its branch must be pushed and held by an open or merged
+    // PR. An already-done task skips it (idempotent retry); done --from-merge closes through
+    // taskComplete and is not gated.
     {
       const current = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
       if (current && current.status !== 'done') {
-        const { requireSavedTaskWork } = await import('../worktree/unsaved-gate.js');
-        requireSavedTaskWork(projectRoot, taskId, 'complete', {
-          abandon: opts.abandonLocal === true,
-          ...(opts.abandonReason !== undefined ? { reason: opts.abandonReason } : {}),
+        const { requireTaskWorkSaved } = await import('./close-gate.js');
+        requireTaskWorkSaved(projectRoot, taskId, {
+          ...(opts.abandonLocal === true ? { abandonLocal: true } : {}),
+          ...(opts.abandonReason !== undefined ? { abandonReason: opts.abandonReason } : {}),
         });
       }
     }
