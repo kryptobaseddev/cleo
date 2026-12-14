@@ -328,6 +328,83 @@ interface WorktreeNapiModule {
  * @internal
  */
 let nativeBinding: WorktreeNapiModule | null = null;
+
+/**
+ * Rebuilds the worktree-napi addon in a source checkout, run from the repo root (T14861).
+ * Pinned to the same @napi-rs/cli as the other native builds; it writes only the gitignored
+ * .node (no JS loader, the generated .d.ts goes under target/), so the tree stays clean.
+ */
+export const WORKTREE_NAPI_REBUILD_COMMAND =
+  'pnpm --package=@napi-rs/cli@3.10.5 dlx napi build --cwd crates/worktree-napi --platform --release --no-js --dts ../../target/worktree-napi.d.ts';
+
+/** Bindings every current worktree-napi addon exports; an older addon lacks some (T14861). */
+export const REQUIRED_WORKTREE_NAPI_BINDINGS = [
+  'copyPathsParallel',
+  'destroyWorktree',
+  'readWorktreeInclude',
+  'applyInclude',
+  'listWorktrees',
+  'pruneWorktrees',
+  'removeDir',
+  'provisionWorktree',
+  'integrateWorktree',
+  'tryLockFile',
+] as const;
+
+/** Modules built by {@link createTestFallbackNativeModule}, not a real addon. */
+const testFallbackModules = new WeakSet<object>();
+
+/** What {@link worktreeNapiStatus} found about the loaded addon (T14861). */
+export interface WorktreeNapiStatus {
+  /** A real addon loaded (not the test-runtime fallback). */
+  loaded: boolean;
+  /** The test-runtime fallback stands in for the addon. */
+  testFallback: boolean;
+  /** Required bindings the loaded addon does not export: non-empty means it is stale. */
+  missing: string[];
+  /** Why the addon did not load, when it did not. */
+  error?: string;
+  /** The command that rebuilds it in a source checkout. */
+  fix: string;
+}
+
+/**
+ * Names the required bindings a loaded module lacks (T14861).
+ *
+ * @param native - The loaded module.
+ * @returns The missing binding names, in {@link REQUIRED_WORKTREE_NAPI_BINDINGS} order.
+ */
+export function missingWorktreeNapiBindings(native: object): string[] {
+  const rec = native as Record<string, unknown>;
+  return REQUIRED_WORKTREE_NAPI_BINDINGS.filter((name) => typeof rec[name] !== 'function');
+}
+
+/**
+ * Load the addon and report whether it is current, for cleo doctor (T14861).
+ *
+ * @param load - Loader to use; the default is this package's own.
+ * @returns Its status; never throws.
+ */
+export function worktreeNapiStatus(load: () => object = getNative): WorktreeNapiStatus {
+  try {
+    const native = load();
+    const testFallback = testFallbackModules.has(native);
+    return {
+      loaded: !testFallback,
+      testFallback,
+      missing: testFallback ? [] : missingWorktreeNapiBindings(native),
+      fix: WORKTREE_NAPI_REBUILD_COMMAND,
+    };
+  } catch (err) {
+    return {
+      loaded: false,
+      testFallback: false,
+      missing: [],
+      error: err instanceof Error ? err.message : String(err),
+      fix: WORKTREE_NAPI_REBUILD_COMMAND,
+    };
+  }
+}
 function getNative(): WorktreeNapiModule {
   if (nativeBinding !== null) return nativeBinding;
 
@@ -348,7 +425,7 @@ function getNative(): WorktreeNapiModule {
 
       throw new Error(
         `@cleocode/worktree: failed to load repo-local native loader at ${repoLocalNativeLoaderPath}. ` +
-          'Run `pnpm dlx @napi-rs/cli@3 build --release` inside `crates/worktree-napi/` for source-tree execution.',
+          `Rebuild it from the repo root: ${WORKTREE_NAPI_REBUILD_COMMAND}`,
       );
     }
   }
@@ -393,6 +470,12 @@ function isTestRuntime(): boolean {
 }
 
 function createTestFallbackNativeModule(): WorktreeNapiModule {
+  const fallback = createTestFallbackNativeModuleImpl();
+  testFallbackModules.add(fallback);
+  return fallback;
+}
+
+function createTestFallbackNativeModuleImpl(): WorktreeNapiModule {
   const copyPathsParallelFallback: WorktreeNapiModule['copyPathsParallel'] = (
     srcDir,
     destDir,
@@ -525,8 +608,9 @@ export function tryLockFile(path: string): FileLockHandleNapi | null {
   const native = getNative();
   if (typeof native.tryLockFile !== 'function') {
     throw new Error(
-      '@cleocode/worktree: the loaded worktree-napi addon has no tryLockFile (built before T14491); ' +
-        'rebuild crates/worktree-napi or reinstall @cleocode/worktree. Refusing to lock without it.',
+      '@cleocode/worktree: the loaded worktree-napi addon has no tryLockFile (built before T14491). ' +
+        `In a source checkout rebuild it from the repo root: ${WORKTREE_NAPI_REBUILD_COMMAND}; ` +
+        'otherwise reinstall @cleocode/worktree. Refusing to lock without it.',
     );
   }
   return native.tryLockFile(path);
