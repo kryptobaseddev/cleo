@@ -487,20 +487,33 @@ export function reviewAuthors(
   return { sessionIds: [...sessions].sort(), agentIds: [...agents].sort() };
 }
 
+/** Characters that carry no identity: format (zero-width, BOM, soft hyphen), control and whitespace (T14859). */
+const IGNORABLE = /[\p{Cf}\p{Cc}\s]/gu;
+
+/** Drop a trailing `@host` (a leading `@` is not a host). */
+function dropHost(name: string): string {
+  const at = name.indexOf('@');
+  return at > 0 ? name.slice(0, at) : name;
+}
+
 /**
- * One identity key for the author/self-review comparison (T14852): NFKC first (full-width
- * letters become ASCII), then a trailing `@host` is dropped (`cleo-dev@mac-mini` is `cleo-dev`),
- * lowercased, Cyrillic and Greek look-alikes folded to Latin, and every remaining
- * non-alphanumeric character removed (`CleoDev`, `cleo-dev`, `Cleo Dev` are one identity).
- * A leading `@` is not a host.
+ * One identity key for the author/self-review comparison (T14852, T14859): NFKD first (full-width
+ * letters become ASCII, accented letters split into base letter plus combining mark), then
+ * format/zero-width characters, control characters, whitespace and combining marks are removed
+ * (`Cléo-Dev` is `cleo-dev`), a trailing `@host` is dropped (`cleo-dev@mac-mini` is
+ * `cleo-dev`), the rest is lowercased, Cyrillic and Greek look-alikes are folded to Latin, and
+ * every remaining non-alphanumeric character is removed (`CleoDev`, `cleo-dev`, `Cleo Dev` are
+ * one identity). A handle with no Latin letter or digit left (CJK-only, say) falls back to its
+ * NFKC-lowercased raw string, so two different such agents never share the empty key. A leading
+ * `@` is not a host.
  */
 export function identityKey(name: string): string {
-  const trimmed = name.normalize('NFKC').trim();
-  const at = trimmed.indexOf('@');
-  const base = at > 0 ? trimmed.slice(0, at) : trimmed;
+  const decomposed = dropHost(name.normalize('NFKD').replace(IGNORABLE, ''));
   let folded = '';
-  for (const ch of base.toLowerCase()) folded += CONFUSABLES[ch] ?? ch;
-  return folded.replace(/[^a-z0-9]+/g, '');
+  for (const ch of decomposed.replace(/\p{M}/gu, '').toLowerCase()) folded += CONFUSABLES[ch] ?? ch;
+  const key = folded.replace(/[^a-z0-9]+/g, '');
+  if (key !== '') return key;
+  return dropHost(name.normalize('NFKC').replace(IGNORABLE, '')).toLowerCase();
 }
 
 /** Cyrillic and Greek letters that render like a Latin letter, mapped to that letter (T14852). */
@@ -512,6 +525,7 @@ const CONFUSABLES: Readonly<Record<string, string>> = {
   ԁ: 'd',
   е: 'e',
   һ: 'h',
+  н: 'h',
   і: 'i',
   ј: 'j',
   к: 'k',
@@ -525,13 +539,10 @@ const CONFUSABLES: Readonly<Record<string, string>> = {
   ԛ: 'q',
   ԝ: 'w',
   ӏ: 'l',
-  г: 'r',
-  п: 'n',
   // Greek
   α: 'a',
   β: 'b',
   ε: 'e',
-  η: 'n',
   ι: 'i',
   κ: 'k',
   ν: 'v',
@@ -541,7 +552,6 @@ const CONFUSABLES: Readonly<Record<string, string>> = {
   υ: 'u',
   χ: 'x',
   ζ: 'z',
-  γ: 'y',
 };
 
 /** Whether `reviewer` is one of `authors`, by session or by agent, compared with {@link identityKey} (T14852). */
@@ -937,11 +947,15 @@ export function judgeReviewVerdicts(
     // Why agent id counts as well as session: the session id is bound by CLEO, but a reviewer who
     // comes back in a new session has a new one, and the agent id is the only identity that carries
     // across sessions. Requiring both would make that reviewer answer their own unmet by id again.
-    // CLEO_AGENT_ID is set by the caller, so matching on it can be spoofed; hardening that is a
-    // separate change (the same id is already trusted for the author check).
+    // Both ids are compared as identityKey folds, so an accent, a zero-width character or a
+    // look-alike letter does not make one reviewer two (T14859). A null id never matches, so
+    // two verdicts that both lack a session or agent are not one reviewer. The agent id a
+    // verdict records is the bound session's handle (T14852), not a caller-set value.
+    const sameKey = (x: string | null, y: string | null): boolean =>
+      x !== null && y !== null && x !== '' && y !== '' && identityKey(x) === identityKey(y);
     const sameReviewer = (a: ReviewVerdict, b: ReviewVerdict): boolean =>
-      a.reviewer.sessionId === b.reviewer.sessionId ||
-      (a.reviewer.agentId !== null && a.reviewer.agentId === b.reviewer.agentId);
+      sameKey(a.reviewer.sessionId, b.reviewer.sessionId) ||
+      sameKey(a.reviewer.agentId, b.reviewer.agentId);
     const unanswered =
       onHead?.verdict === 'met' && !byAuthor(onHead)
         ? head.find(
