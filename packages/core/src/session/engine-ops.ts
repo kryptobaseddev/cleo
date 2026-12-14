@@ -148,7 +148,7 @@ const SESSION_LIST_DEFAULT_LIMIT = 10;
 
 /**
  * A page larger than this is read without each session's debrief and handoff
- * blobs (T14876). `--limit 0` used to load every blob and died building a
+ * blobs (T14888). `--limit 0` used to load every blob and died building a
  * multi-gigabyte JSON string ("Invalid string length"); the blobs stay on
  * `session show`. A page this small or smaller is returned in full, as before.
  */
@@ -260,7 +260,7 @@ export async function sessionList(
           ? requested
           : SESSION_LIST_DEFAULT_LIMIT;
     const offset = typeof params?.offset === 'number' && params.offset > 0 ? params.offset : 0;
-    // T14876: a big page (limit 0, or a limit past the threshold) leaves the blobs out.
+    // T14888: a big page (limit 0, or a limit past the threshold) leaves the blobs out.
     const lean = Math.min(limit, filtered) > SESSION_LIST_LEAN_ABOVE;
     const pageSessions =
       filtered === 0

@@ -713,7 +713,7 @@ export interface SessionLoadFilter {
   newestStarted?: { limit?: number; offset?: number };
   /**
    * With newestStarted: leave the debrief and handoff blobs out of each row
-   * (read back as null), so a list of thousands of sessions stays small (T14876).
+   * (read back as null), so a list of thousands of sessions stays small (T14888).
    */
   lean?: boolean;
 }

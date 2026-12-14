@@ -1579,7 +1579,7 @@ const SUMMARY_TASK_TEXT = {
 } as const satisfies Partial<TaskRow>;
 
 /**
- * Session columns without the debrief and handoff blobs (T14876): a list of
+ * Session columns without the debrief and handoff blobs (T14888): a list of
  * every session read with them reached 779 MB on one store and died building
  * the JSON string. Read back, the two blobs are null.
  */

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseSessionLimit } from '../session-limit.js';
 
-describe('parseSessionLimit (T14876)', () => {
+describe('parseSessionLimit (T14888)', () => {
   it('defaults to 50 when absent, empty, zero or not a number', () => {
     for (const raw of [null, undefined, '', '0', 'abc', 'NaN', 'Infinity']) {
       expect(parseSessionLimit(raw)).toBe(50);

@@ -1,5 +1,5 @@
 /**
- * Session list limits (T14876): the follow-ups AgentMBX Dev found reviewing #3122.
+ * Session list limits (T14888): the follow-ups AgentMBX Dev found reviewing #3122.
  *
  *  a. A negative limit is clamped to at least 1. SQLite reads a negative LIMIT
  *     as "no limit", so core `listSessions` with limit -1 (Studio's ?limit=-1) listed
@@ -12,13 +12,13 @@
  *     limit is read in chunks.
  *  d. The unfiltered newest-first page is served by idx_tasks_sessions_started_at.
  *
- * @task T14876
+ * @task T14888
  */
 
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { Session, SessionLoadFilter } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -79,7 +79,7 @@ function session(id: string, minute: number, status: 'ended' | 'active', padding
 }
 
 async function makeProject(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'cleo-t14876-'));
+  const dir = await mkdtemp(join(tmpdir(), 'cleo-t14888-'));
   const cleoDir = join(dir, '.cleo');
   await mkdir(join(cleoDir, 'backups', 'operational'), { recursive: true });
   await writeFile(
@@ -123,7 +123,7 @@ afterEach(async () => {
   );
 });
 
-describe('a negative limit is clamped, not read as no limit (T14876 a)', () => {
+describe('a negative limit is clamped, not read as no limit (T14888 a)', () => {
   it('normalizeSessionListLimit', () => {
     expect(normalizeSessionListLimit(-1)).toBe(1);
     expect(normalizeSessionListLimit(-0.5)).toBe(1);
@@ -147,7 +147,7 @@ describe('a negative limit is clamped, not read as no limit (T14876 a)', () => {
   });
 });
 
-describe('session list --limit 0 stays small (T14876 b)', () => {
+describe('session list --limit 0 stays small (T14888 b)', () => {
   it('a page past 50 rows leaves the blobs out and says so', async () => {
     const result = await sessionList(tempDir, { limit: 0 });
     if (!result.success) throw new Error('sessionList failed');
@@ -192,7 +192,7 @@ describe('session list --limit 0 stays small (T14876 b)', () => {
   });
 });
 
-describe('an unlimited list is ordered by the store (T14876 c)', () => {
+describe('an unlimited list is ordered by the store (T14888 c)', () => {
   it('asks for the newest-first window with no limit and returns it unsorted by JS', async () => {
     const accessor = await getTaskAccessor(tempDir);
     const tie = 9000;
@@ -212,24 +212,33 @@ describe('an unlimited list is ordered by the store (T14876 c)', () => {
     const dir = await makeProject();
     try {
       const accessor = await getTaskAccessor(dir);
+      // Past SQLITE_MAX_VARIABLE_NUMBER (32,766 on node:sqlite here and in CI): one
+      // id-in list over every id fails with "too many SQL variables", so this
+      // fails on the unchunked read and passes only when ids are read in chunks.
+      const count = bindLimit(dir) + 234;
+      expect(count).toBeGreaterThan(1300);
       const many: Session[] = [];
-      for (let i = 0; i < 1300; i++)
-        many.push(session('ses_m_' + String(i).padStart(5, '0'), i, 'ended'));
+      for (let i = 0; i < count; i++)
+        many.push(session('ses_m_' + String(i).padStart(6, '0'), i, 'ended'));
       await accessor.saveSessions(many);
+      const sid = (i: number) => 'ses_m_' + String(i).padStart(6, '0');
       const rows = await accessor.loadSessions({ newestStarted: {} });
-      expect(rows).toHaveLength(1300);
-      expect(rows[0]?.id).toBe('ses_m_01299');
-      expect(rows[1299]?.id).toBe('ses_m_00000');
+      expect(rows).toHaveLength(count);
+      expect(rows[0]?.id).toBe(sid(count - 1));
+      expect(rows[count - 1]?.id).toBe(sid(0));
       const page = await accessor.loadSessions({ newestStarted: { limit: 5, offset: 600 } });
       expect(page.map((s) => s.id)).toEqual([
-        'ses_m_00699',
-        'ses_m_00698',
-        'ses_m_00697',
-        'ses_m_00696',
-        'ses_m_00695',
+        sid(count - 601),
+        sid(count - 602),
+        sid(count - 603),
+        sid(count - 604),
+        sid(count - 605),
       ]);
       const lean = await accessor.loadSessions({ newestStarted: {}, lean: true });
-      expect(lean).toHaveLength(1300);
+      expect(lean).toHaveLength(count);
+      const listed = await listSessions(dir, {});
+      expect(listed).toHaveLength(count);
+      expect(listed[0]?.id).toBe(sid(count - 1));
     } finally {
       const { closeAllDatabases } = await import('../../store/sqlite.js');
       await closeAllDatabases();
@@ -237,16 +246,83 @@ describe('an unlimited list is ordered by the store (T14876 c)', () => {
         () => {},
       );
     }
-  });
+  }, 120_000);
 });
 
-describe('the newest-first page is served by the started_at indexes (T14876 d)', () => {
-  function plan(sql: string, ...params: (string | number)[]): string {
+/** The most bound parameters one statement accepts on this SQLite build. */
+function bindLimit(dir: string): number {
+  const db = new DatabaseSync(getDbPath(dir), { readOnly: true });
+  try {
+    const works = (n: number): boolean => {
+      try {
+        const stmt = db.prepare(`select 1 where 1 in (${Array(n).fill('?').join(',')})`);
+        Reflect.apply(stmt.all, stmt, new Array(n).fill(1));
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    let lo = 1;
+    let hi = 1_000_000;
+    if (works(hi)) return hi;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi + 1) / 2);
+      if (works(mid)) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  } finally {
+    db.close();
+  }
+}
+
+describe('the newest-first page is served by the started_at indexes (T14888 d)', () => {
+  type Captured = { sql: string; params: unknown[] };
+
+  /**
+   * Runs the read and returns every statement the accessor executed, captured at
+   * the node:sqlite boundary, so EXPLAIN QUERY PLAN runs on the accessor's own
+   * SQL and bound parameters rather than on hand-written SQL.
+   */
+  async function captureStatements(read: () => Promise<unknown>): Promise<Captured[]> {
+    const seen: Captured[] = [];
+    const sqlOf = new WeakMap<object, string>();
+    const dbProto = DatabaseSync.prototype as unknown as { prepare: (sql: string) => object };
+    const origPrepare = dbProto.prepare;
+    dbProto.prepare = function (sql: string) {
+      const stmt = origPrepare.call(this, sql);
+      sqlOf.set(stmt, sql);
+      return stmt;
+    };
+    const stmtProto = StatementSync.prototype as unknown as Record<
+      string,
+      (...args: unknown[]) => unknown
+    >;
+    const saved: Record<string, (...args: unknown[]) => unknown> = {};
+    for (const method of ['all', 'get', 'run']) {
+      saved[method] = stmtProto[method] as (...args: unknown[]) => unknown;
+      stmtProto[method] = function (this: object, ...args: unknown[]) {
+        seen.push({ sql: sqlOf.get(this) ?? '', params: args });
+        return (saved[method] as (...a: unknown[]) => unknown).apply(this, args);
+      };
+    }
+    try {
+      await read();
+    } finally {
+      dbProto.prepare = origPrepare;
+      for (const method of ['all', 'get', 'run']) {
+        stmtProto[method] = saved[method] as (...args: unknown[]) => unknown;
+      }
+    }
+    return seen;
+  }
+
+  function planOf(stmt: Captured): string {
     const db = new DatabaseSync(getDbPath(tempDir), { readOnly: true });
     try {
       return db
-        .prepare('EXPLAIN QUERY PLAN ' + sql)
-        .all(...params)
+        .prepare('EXPLAIN QUERY PLAN ' + stmt.sql)
+        .all(...(stmt.params as (string | number)[]))
         .map((r) => String((r as { detail: string }).detail))
         .join(' | ');
     } finally {
@@ -254,23 +330,31 @@ describe('the newest-first page is served by the started_at indexes (T14876 d)',
     }
   }
 
-  it('the unfiltered page scans idx_tasks_sessions_started_at', () => {
-    const detail = plan(
-      'select id from tasks_sessions order by started_at desc, id desc limit ? offset ?',
-      10,
-      0,
+  /** The accessor's statement that picks the page's session ids. */
+  async function idPageStatement(filter: SessionLoadFilter): Promise<Captured> {
+    const accessor = await getTaskAccessor(tempDir);
+    const seen = await captureStatements(() => accessor.loadSessions(filter));
+    const pages = seen.filter(
+      (c) => /^select "id" from "tasks_sessions"/.test(c.sql) && /order by/.test(c.sql),
     );
+    expect(pages).toHaveLength(1);
+    return pages[0] as Captured;
+  }
+
+  it('the unfiltered page scans idx_tasks_sessions_started_at', async () => {
+    const stmt = await idPageStatement({ newestStarted: { limit: 10, offset: 3 } });
+    expect(stmt.sql).toContain('order by "tasks_sessions"."started_at" desc');
+    expect(stmt.params).toEqual([10, 3]);
+    const detail = planOf(stmt);
     expect(detail).toContain('idx_tasks_sessions_started_at');
     expect(detail).not.toMatch(/SCAN tasks_sessions(?! USING)/);
   });
 
-  it('a status-filtered page searches idx_tasks_sessions_status_started_at', () => {
-    const detail = plan(
-      'select id from tasks_sessions where status = ? order by started_at desc, id desc limit ? offset ?',
-      'ended',
-      10,
-      0,
-    );
+  it('a status-filtered page searches idx_tasks_sessions_status_started_at', async () => {
+    const stmt = await idPageStatement({ newestStarted: { limit: 10 }, status: 'ended' });
+    expect(stmt.sql).toContain('"tasks_sessions"."status" = ?');
+    expect(stmt.params).toEqual(['ended', 10]);
+    const detail = planOf(stmt);
     expect(detail).toContain('idx_tasks_sessions_status_started_at');
   });
 });
