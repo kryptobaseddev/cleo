@@ -242,10 +242,7 @@ export function ensureSyncSchema(
       // vault bundle restored without `_sync_meta`) re-runs it: its ADD COLUMNs
       // must not fail on the columns it already has.
       db.exec(rerunnableSql(db, f.sql));
-      db.prepare(
-        'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
-          'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-      ).run(`${APPLIED_PREFIX}${f.name}`, f.hash, stamp);
+      putSyncMeta(db, `${APPLIED_PREFIX}${f.name}`, f.hash, stamp);
     }
     db.exec(nested ? 'RELEASE sync_schema' : 'COMMIT');
     return todo.map((f) => f.name);
@@ -253,6 +250,23 @@ export function ensureSyncSchema(
     db.exec(nested ? 'ROLLBACK TO sync_schema; RELEASE sync_schema' : 'ROLLBACK');
     throw err;
   }
+}
+
+/**
+ * The one sanctioned `_sync_meta` upsert of this module (Gate 28): the sync
+ * layer's own bookkeeping keys (an applied schema folder, a `covered:` or
+ * `suspect:` marker) are written here so no other file needs a raw write.
+ *
+ * @param db - The store; `_sync_meta` must exist.
+ * @param key - The bookkeeping key.
+ * @param value - Its value.
+ * @param at - The `updated_at` stamp (an ISO timestamp).
+ */
+export function putSyncMeta(db: DatabaseSync, key: string, value: string, at: string): void {
+  db.prepare(
+    'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+  ).run(key, value, at);
 }
 
 /** `ALTER TABLE <t> ADD [COLUMN] <c> …;`: the one non-idempotent statement a folder may hold. */

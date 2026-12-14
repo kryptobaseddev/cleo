@@ -700,16 +700,22 @@ describe('a table that joins the journal after the stream started is repaired (T
     expect(covered(db, 'tasks_tasks')).toBe(1);
   });
 
-  it('an empty table that joins later is recorded and not marked', async () => {
+  it('an empty table that joins later is recorded once and not marked, even when rows arrive after', async () => {
     const db = await store();
     startStream(db);
     unjoin(db);
     db.exec("DELETE FROM tasks_tasks WHERE id = 'OLD1'");
+    expect(covered(db, 'tasks_tasks')).toBe(0);
+    installCaptureTriggers(db, 'project');
+    expect(suspectKeys(db)).not.toContain('suspect:tasks_tasks');
+    // Recorded: without the marker the next pass would see a populated table with no record.
+    expect(covered(db, 'tasks_tasks')).toBe(1);
+    addTask(db, 'T2');
     installCaptureTriggers(db, 'project');
     expect(suspectKeys(db)).not.toContain('suspect:tasks_tasks');
   });
 
-  it('a started store with no markers at all is seeded silently, never mass-marked', async () => {
+  it('a started store from before the markers seeds the tables it already journaled, never mass-marked', async () => {
     const db = await store();
     addTask(db, 'T1');
     seal(db);
@@ -718,5 +724,20 @@ describe('a table that joins the journal after the stream started is repaired (T
     installCaptureTriggers(db, 'project');
     expect(covered(db, 'tasks_tasks')).toBe(1);
     expect(suspectKeys(db)).toEqual([]);
+  });
+
+  it('the first upgrade is covered: a marker-less started store marks a table whose triggers are new in this pass', async () => {
+    const db = await store();
+    addTask(db, 'T1');
+    seal(db);
+    startStream(db);
+    unjoin(db); // tasks_tasks loses its triggers and holds an uncaptured row
+    db.exec("DELETE FROM _sync_meta WHERE key LIKE 'covered:%'"); // as every store before this build
+    installCaptureTriggers(db, 'project');
+    expect(suspectKeys(db)).toEqual(['suspect:tasks_tasks']);
+    expect(covered(db, 'tasks_tasks')).toBe(1);
+    const r = repair(db);
+    expect(r.tables.find((t) => t.table === 'tasks_tasks')?.cleared).toBe(true);
+    expect(repairOps(db).map((o) => o.o + ':' + o.u)).toContain('I:uid-OLD1');
   });
 });

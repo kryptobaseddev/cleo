@@ -56,7 +56,13 @@ import {
 import { classifyTable, retiredSyncColumns } from '../table-classification.js';
 import { readSyncFlags, setSyncFlag, syncSetTables } from './flags.js';
 import { mergeGroupsOf } from './merge/rules.js';
-import { ensureSyncSchema, hasTable, healSyncSchema, streamStarted } from './schema.js';
+import {
+  ensureSyncSchema,
+  hasTable,
+  healSyncSchema,
+  putSyncMeta,
+  streamStarted,
+} from './schema.js';
 import { canonicalizeStoreTimestamps, timestampColumns } from './timestamps.js';
 import {
   atomicDdl,
@@ -698,6 +704,9 @@ export function installCaptureTriggers(db: DatabaseSync, scope: TableScope): Cap
   const live = liveCaptureTriggers(db);
   const report: CaptureInstallReport = { installed: [], replaced: [], dropped: [] };
   const wanted = new Set(want.map((t) => t.name));
+  // Tables that already carried capture triggers before this pass: they were
+  // journaled all along, whatever `covered:` markers the store has (T13810).
+  const hadTriggers = new Set(want.filter((t) => live.has(t.name)).map((t) => t.table));
   for (const [name] of live) if (!wanted.has(name)) report.dropped.push(name);
   const changes = want.filter((t) => {
     const have = live.get(t.name);
@@ -706,7 +715,7 @@ export function installCaptureTriggers(db: DatabaseSync, scope: TableScope): Cap
     return true;
   });
   if (report.dropped.length + changes.length === 0) {
-    noteCoveredTables(db, scope);
+    noteCoveredTables(db, scope, hadTriggers);
     return report;
   }
   // Every capture trigger reads cleo_trigger_suspend (T13398): a store that
@@ -721,7 +730,7 @@ export function installCaptureTriggers(db: DatabaseSync, scope: TableScope): Cap
       db.exec(t.sql);
     }
   });
-  noteCoveredTables(db, scope);
+  noteCoveredTables(db, scope, hadTriggers);
   return report;
 }
 
@@ -736,18 +745,25 @@ export const COVERED_KEY_PREFIX = 'covered:';
  * covers them and a push could refuse or lose them. Such a table is marked
  * `suspect:`; the repair diff then journals those rows as inserts.
  *
- * Each table is recorded once under `covered:<table>`. A store with no marker
- * at all is seeded silently with the tables it has now: before this change
- * there is no record of what was covered, and the repair diff is the remedy
- * for anything older. Before the stream starts nothing is marked, because
- * the genesis cut carries every row. Writes only `_sync_meta`, and only when
- * a table is new.
+ * Each table is recorded once under `covered:<table>`. A table that already
+ * had capture triggers before this pass was journaled all along, so on a
+ * store with no marker (every store from before this change) it is seeded as
+ * covered; a table whose triggers are new in this pass is not, so on the very
+ * release that adds it, a started stream marks it `suspect:` when it holds
+ * rows (the first upgrade is covered too). Before the stream starts nothing
+ * is marked, because the genesis cut carries every row. Writes only
+ * `_sync_meta` (through {@link putSyncMeta}), and only when a table is new.
  *
  * @param db - The store, capture triggers just installed.
  * @param scope - Its scope.
+ * @param hadTriggers - Tables that carried capture triggers before this pass.
  * @returns The tables marked suspect.
  */
-export function noteCoveredTables(db: DatabaseSync, scope: TableScope): string[] {
+export function noteCoveredTables(
+  db: DatabaseSync,
+  scope: TableScope,
+  hadTriggers: ReadonlySet<string> = new Set(),
+): string[] {
   if (!hasTable(db, '_sync_meta')) return [];
   const have = new Set(
     (
@@ -760,20 +776,17 @@ export function noteCoveredTables(db: DatabaseSync, scope: TableScope): string[]
     (t) => !have.has(t) && hasTable(db, t) && captureTableDef(db, scope, t) !== undefined,
   );
   if (fresh.length === 0) return [];
-  const started = have.size > 0 && streamStarted(db);
+  const started = streamStarted(db);
   const stamp = new Date().toISOString();
-  const up = db.prepare(
-    'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
-      'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-  );
   const marked: string[] = [];
   for (const t of fresh) {
-    up.run(`${COVERED_KEY_PREFIX}${t}`, stamp, stamp);
+    putSyncMeta(db, `${COVERED_KEY_PREFIX}${t}`, stamp, stamp);
     if (
       started &&
+      !hadTriggers.has(t) &&
       db.prepare(`SELECT 1 FROM "${t.replaceAll('"', '""')}" LIMIT 1`).get() !== undefined
     ) {
-      up.run(`suspect:${t}`, stamp, stamp);
+      putSyncMeta(db, `suspect:${t}`, stamp, stamp);
       marked.push(t);
     }
   }
