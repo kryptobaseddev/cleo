@@ -254,6 +254,31 @@ export interface DiagnosticsResult {
 }
 
 // SSoT-EXEMPT:engine-migration-T1571
+/**
+ * Count the tasks in an open store. Since E6-L1 (T11521) the rows live in
+ * tasks_tasks; the legacy tasks table is kept only on stores migrated from
+ * before that, where it is left empty. The wipe guard must count the live table,
+ * or every healthy migrated store with backups reads as wiped. A store mid-migration
+ * may hold rows in only one of the two, so the larger count wins: the guard fires
+ * only when both are empty.
+ */
+export function countStoredTasks(db: {
+  prepare(sql: string): { get(...args: unknown[]): unknown };
+}): number {
+  let count = 0;
+  for (const table of ['tasks_tasks', 'tasks'] as const) {
+    const exists = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
+      .get(table) as { name?: string } | undefined;
+    if (!exists?.name) continue;
+    const row = db.prepare('SELECT COUNT(*) as cnt FROM ' + table).get() as
+      | { cnt?: number }
+      | undefined;
+    count = Math.max(count, row?.cnt ?? 0);
+  }
+  return count;
+}
+
 /** Run system health checks (SQLite-first per ADR-006). */
 export async function getSystemHealth(
   projectRoot: string,
@@ -321,15 +346,7 @@ export async function getSystemHealth(
       const tasksDb = new databaseSyncCtor(dbPath, { readOnly: true });
       let taskCount = 0;
       try {
-        const tableExists = tasksDb
-          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'")
-          .get() as { name?: string } | undefined;
-        if (tableExists?.name) {
-          const countRow = tasksDb.prepare('SELECT COUNT(*) as cnt FROM tasks').get() as
-            | { cnt?: number }
-            | undefined;
-          taskCount = countRow?.cnt ?? 0;
-        }
+        taskCount = countStoredTasks(tasksDb);
       } finally {
         tasksDb.close();
       }

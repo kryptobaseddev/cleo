@@ -254,3 +254,58 @@ describe('log_file check reads the dated log files (T14641)', () => {
     expect(reportLog?.message).toMatch(dated);
   });
 });
+
+describe('tasks wipe guard counts the live task table (T724)', () => {
+  let projectRoot: string;
+
+  beforeEach(async () => {
+    projectRoot = await mkdtemp(join(tmpdir(), 'cleo-wipe-guard-'));
+    await mkdir(join(projectRoot, '.cleo', 'backups', 'sqlite'), { recursive: true });
+    await mkdir(join(projectRoot, '.git'), { recursive: true });
+    // A backup must exist for the guard to have anything to alarm about.
+    writeFileSync(join(projectRoot, '.cleo', 'backups', 'sqlite', 'tasks-20261213-153604.db'), 'x');
+  });
+
+  afterEach(async () => {
+    const { closeDb } = await import('../../store/sqlite.js');
+    closeDb();
+    await rm(projectRoot, { recursive: true, force: true });
+  });
+
+  function seed(sql: string): void {
+    const db = new DatabaseSync(join(projectRoot, '.cleo', 'cleo.db'));
+    db.exec(sql);
+    db.close();
+  }
+
+  async function guard() {
+    const result = await getSystemHealth(projectRoot);
+    return result.checks.find((c) => c.name === 'tasks_wipe_guard');
+  }
+
+  it('passes when tasks_tasks holds the tasks and the legacy tasks table is empty (the cleo-nexus false alarm)', async () => {
+    seed(
+      "CREATE TABLE tasks(id TEXT PRIMARY KEY); CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY); INSERT INTO tasks_tasks VALUES ('T1'),('T2');",
+    );
+    const check = await guard();
+    expect(check?.status).toBe('pass');
+    expect(check?.message).toContain('2 task(s) present');
+  });
+
+  it('passes when only the legacy tasks table has rows', async () => {
+    seed("CREATE TABLE tasks(id TEXT PRIMARY KEY); INSERT INTO tasks VALUES ('T1');");
+    expect((await guard())?.status).toBe('pass');
+  });
+
+  it('passes when tasks_tasks exists with rows and no legacy table', async () => {
+    seed("CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY); INSERT INTO tasks_tasks VALUES ('T1');");
+    expect((await guard())?.status).toBe('pass');
+  });
+
+  it('still raises the WIPE ALERT when both tables are empty and a backup exists', async () => {
+    seed('CREATE TABLE tasks(id TEXT PRIMARY KEY); CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY);');
+    const check = await guard();
+    expect(check?.status).toBe('fail');
+    expect(check?.message).toContain('WIPE ALERT');
+  });
+});
