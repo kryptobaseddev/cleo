@@ -39,7 +39,11 @@ import {
   childProjectionSourceKey,
 } from './ac-table.js';
 import { normalizeAcceptance } from './acceptance-input.js';
-
+import {
+  type AddRetryFlags,
+  buildAddRetryCommand,
+  findParentCandidates,
+} from './add-retry-command.js';
 import type { DuplicateBypassAuditEntry } from './duplicate-bypass-audit.js';
 import { createAcceptanceEnforcement } from './enforcement.js';
 import {
@@ -230,6 +234,8 @@ export function toTaskAddOptions(params: TasksAddParams): AddTaskOptions {
  * @param priority - Explicit requested priority; waivers require critical.
  * @param justification - Original reason, retained verbatim in transaction audit details.
  * @param dependencies - Effective dependencies after applying the requested changes.
+ * @param retry - Add path only (T14870): rebuilds the caller's `cleo add` with flags changed, so
+ *   the refusal's `fix` is that command with `--depends` (or `--depends-waiver`) added.
  * @throws CleoError for invalid waivers or critical mutations without dependencies.
  * @remarks Entry points share this boundary; CLI parsing does not establish authorization.
  * @example
@@ -241,6 +247,7 @@ export function validateDependencyWaiver(
   priority: string | undefined,
   justification: string | undefined,
   dependencies: readonly string[],
+  retry?: (changes: AddRetryFlags) => string,
 ): void {
   if (
     justification !== undefined &&
@@ -258,10 +265,29 @@ export function validateDependencyWaiver(
     );
   }
   if (priority === 'critical' && dependencies.length === 0 && justification === undefined) {
+    const message =
+      'Critical tasks must declare at least one dependency or supply a dependency waiver';
+    // T14870: on the add path, name the flags with example values and hand back
+    // the caller's own add with the missing flag appended.
+    const withDepends = retry?.({ depends: '<T### this waits on>' });
+    const withWaiver = retry?.({ 'depends-waiver': '<why it waits on nothing>' });
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
-      'Critical tasks must declare at least one dependency or supply a dependency waiver',
-      { details: { field: 'depends' }, fix: 'Supply --depends or a non-empty --depends-waiver' },
+      withDepends === undefined
+        ? message
+        : `${message}: add --depends T123 (the task this waits on) or ` +
+            `--depends-waiver "<why it waits on nothing>".`,
+      {
+        details: { field: 'depends' },
+        fix: withDepends ?? 'Supply --depends or a non-empty --depends-waiver',
+        ...(withDepends !== undefined &&
+          withWaiver !== undefined && {
+            alternatives: [
+              { action: 'Name the task this waits on', command: withDepends },
+              { action: 'Record why it waits on nothing', command: withWaiver },
+            ],
+          }),
+      },
     );
   }
 }
@@ -546,6 +572,8 @@ interface ValidationIssue {
   message: string;
   /** Suggested fix command or instruction. */
   fix?: string;
+  /** Other runnable commands that also resolve the issue (T14870). */
+  alternatives?: Array<{ action: string; command: string }>;
 }
 
 /**
@@ -582,8 +610,10 @@ function throwCombinedValidationError(issues: ValidationIssue[], options: AddTas
   if (options.phase) submittedParams.phase = options.phase;
   if (options.labels?.length) submittedParams.labels = options.labels;
 
+  const alternatives = issues.flatMap((i) => i.alternatives ?? []);
   throw new CleoError(ExitCode.VALIDATION_ERROR, summary, {
     fix: fixSummary,
+    ...(alternatives.length > 0 && { alternatives }),
     details: {
       field: issues.length === 1 ? issues[0].field : 'multiple',
       issues,
@@ -926,7 +956,9 @@ export async function addTask(
   const normalizedAcceptance = normalizeAcceptance(options.acceptance);
   // Validate title (early-exit — can't proceed without a title)
   validateTitle(options.title);
-  validateDependencyWaiver(options.priority, options.dependsWaiver, options.depends ?? []);
+  validateDependencyWaiver(options.priority, options.dependsWaiver, options.depends ?? [], (c) =>
+    buildAddRetryCommand(options, c),
+  );
 
   /** Set when `autoDecompose` converted a text-AC leaf parent into a container. */
   let autoDecomposed: AddTaskResult['autoDecomposed'];
@@ -984,6 +1016,25 @@ export async function addTask(
     // that could not be followed. Only a saga may be a root, so on an empty
     // project the honest next step is `cleo saga create`.
     const isFirstTask = await hasNoTasks(cwd, accessor);
+    // T14870: name the flag, offer real parents when CLEO can see them, and
+    // hand back the caller's own add with --parent filled in.
+    const candidates = isFirstTask
+      ? []
+      : await findParentCandidates(
+          effectiveRootType,
+          accessor ?? (await (await import('../store/data-accessor.js')).getTaskAccessor(cwd)),
+          cwd,
+        ).catch(() => []);
+    const candidateText =
+      candidates.length === 0
+        ? ''
+        : ` Candidates: ${candidates
+            .map(
+              (c) =>
+                `${c.id} "${c.title}" (${c.type}${c.reason === 'recent' ? '' : `, ${c.reason}`})`,
+            )
+            .join('; ')}.`;
+    const placeholder = `<id of ${describeLegalParents(effectiveRootType)}>`;
     issues.push({
       field: 'parentId',
       message: isFirstTask
@@ -992,15 +1043,24 @@ export async function addTask(
           `${ROOT_SAGA_COMMAND}. Then file epics under it ` +
           `(cleo add --type epic --parent <sagaId> --title "..." --acceptance "...") and tasks under those.`
         : `A ${effectiveRootType} must attach to a parent — only a saga may be a root ` +
-          `(strict-spine containment, T11811). Use --parent <id> to file it under the ` +
-          `correct container (saga→epic, epic→task, task→subtask).`,
+          `(strict-spine containment, T11811). Add --parent <id> to file it under ` +
+          `${describeLegalParents(effectiveRootType)} (e.g. --parent ${candidates[0]?.id ?? 'T123'}; ` +
+          `saga→epic, epic→task, task→subtask).${candidateText}`,
       fix: isFirstTask
         ? ROOT_SAGA_COMMAND
         : // T12136 (GH #1232) — was `cleo add "Task title" --parent T### …`, the
           // POSITIONAL-title form, contradicting the `--title` form used
           // throughout CLEO-INJECTION.md. A fix hint that disagrees with the
           // injected protocol makes the reader doubt both.
-          'cleo add --type task --parent T### --title "..." --acceptance "AC1|AC2|AC3"',
+          // T14870: the caller's own command, with --parent set to the best
+          // candidate, or a placeholder only when CLEO sees none.
+          buildAddRetryCommand(options, { parent: candidates[0]?.id ?? placeholder }),
+      ...(candidates.length > 1 && {
+        alternatives: candidates.map((c) => ({
+          action: `File it under ${c.type} ${c.id} "${c.title}"`,
+          command: buildAddRetryCommand(options, { parent: c.id }),
+        })),
+      }),
     });
   }
 
@@ -1336,24 +1396,50 @@ export async function addTask(
       const canSuggestType =
         acceptedChildType !== childTypeForParent &&
         isAllowedWorkGraphParentType(acceptedChildType, parentTypeForValidation);
-      const containment = 'Use Saga→Epic, Epic→Task, and Task→Subtask containment.';
+      // T14870: say which parent types this type allows, name both ways out
+      // (--type or --parent), and hand back the caller's own add, changed.
+      const isRootTier = !(['saga', 'epic', 'task', 'subtask'] as const).some((t) =>
+        isAllowedWorkGraphParentType(childTypeForParent, t),
+      );
+      const keepTypeParent = isRootTier
+        ? null
+        : `<id of ${describeLegalParents(childTypeForParent)}>`;
+      const asAcceptedType = buildAddRetryCommand(options, {
+        type: acceptedChildType,
+        parent: parentId,
+      });
+      const underOtherParent = buildAddRetryCommand(options, {
+        type: childTypeForParent,
+        parent: keepTypeParent,
+      });
+      const keepTypeHint = isRootTier
+        ? `a ${childTypeForParent} is a root tier: drop --parent`
+        : `--parent <id of ${describeLegalParents(childTypeForParent)}> to keep --type ${childTypeForParent}`;
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
-        `Invalid parent type for ${taskType}: parent ${parentId} has type '${parentTask.type}'.`,
+        `Invalid parent type for ${childTypeForParent}: parent ${parentId} has type ` +
+          `'${parentTypeForValidation}'. A ${childTypeForParent} may only be filed under ` +
+          `${describeLegalParents(childTypeForParent)}, and a ${parentTypeForValidation} holds ` +
+          `${acceptedChildType}s. ` +
+          (canSuggestType
+            ? `Use --type ${acceptedChildType} to file it under ${parentId}, or ${keepTypeHint}.`
+            : `Use ${keepTypeHint}.`),
         {
-          fix: canSuggestType
-            ? `Use --type ${acceptedChildType}: a ${parentTypeForValidation} holds ` +
-              `${acceptedChildType}s, so \`cleo add "<title>" --type ${acceptedChildType} ` +
-              `--parent ${parentId} --acceptance "<criteria>"\` files it here. ${containment}`
-            : containment,
-          ...(canSuggestType && {
-            alternatives: [
-              {
-                action: `File it as a ${acceptedChildType} under ${parentId}`,
-                command: `cleo add "<title>" --type ${acceptedChildType} --parent ${parentId} --acceptance "<criteria>"`,
-              },
-            ],
-          }),
+          fix: canSuggestType ? asAcceptedType : underOtherParent,
+          alternatives: [
+            ...(canSuggestType
+              ? [
+                  {
+                    action: `File it as a ${acceptedChildType} under ${parentId}`,
+                    command: asAcceptedType,
+                  },
+                ]
+              : []),
+            {
+              action: `Keep --type ${childTypeForParent} under ${describeLegalParents(childTypeForParent)}`,
+              command: underOtherParent,
+            },
+          ],
           details: {
             field: 'parentId',
             expected: 'saga->epic | epic->task | task->subtask',
