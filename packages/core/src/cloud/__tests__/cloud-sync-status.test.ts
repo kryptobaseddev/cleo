@@ -20,7 +20,7 @@ import {
 } from '../../store/sync/capture.js';
 import { setSyncFlag } from '../../store/sync/flags.js';
 import { sealPending } from '../../store/sync/sealer.js';
-import { readCloudSyncStatus } from '../nexus-cloud-status.js';
+import { readCloudSyncStatus, withServerFacts } from '../nexus-cloud-status.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../migrations/sync-journal');
 const REPLICA = '01929a3e-7f00-7000-8000-000000000001';
@@ -136,7 +136,13 @@ describe('cloud status sync block (T12998)', () => {
       'devices',
       'lag',
     ] as const) {
-      expect(project?.[field]).toMatchObject({ known: false, needs: 'S4' });
+      // T13717: S4 has shipped, so no reason may name it (or the outbox, T12343).
+      const fact = project?.[field];
+      expect(fact?.known).toBe(false);
+      if (fact && !fact.known) {
+        expect(['sync', 'server']).toContain(fact.needs);
+        expect(fact.reason).not.toMatch(/S4|T12343|lands|not built yet/);
+      }
     }
     // The apply's conflict log is local (T12997): known, and empty here.
     expect(project?.openConflicts).toEqual({ known: true, value: 0 });
@@ -208,5 +214,64 @@ describe('cloud status sync block (T12998)', () => {
   it('no store anywhere: no block', async () => {
     const warnings: CloudWarning[] = [];
     expect(await readCloudSyncStatus(null, null, warnings, home)).toBeUndefined();
+  });
+});
+
+describe('cloud status sync block: live facts, no stale slice text (T13717)', () => {
+  it('a store with no journal names its real state, never a shipped slice (S4/T12343)', async () => {
+    await store(false);
+    const { project } = await projectBlock();
+    for (const field of [
+      'unsentOps',
+      'lastPushedSeq',
+      'lastPulledSeq',
+      'serverHeadSeq',
+      'devices',
+      'openConflicts',
+      'lag',
+    ] as const) {
+      const fact = project?.[field];
+      expect(fact?.known).toBe(false);
+      if (fact && !fact.known) {
+        expect(fact.needs === 'S4' || fact.needs === 'T12343').toBe(false);
+        expect(fact.reason).not.toMatch(/S4|T12343|lands|not built yet/);
+      }
+    }
+  });
+
+  it('withServerFacts fills the head for the matching stream, and a zero lag once at head', async () => {
+    const db = await store(true);
+    addTask(db, 'T1');
+    seal(db);
+    const { sync } = await projectBlock();
+    expect(sync).toBeDefined();
+    if (!sync) return;
+    const filled = withServerFacts(sync, { streamId: 'project:p1', headSeq: 7 });
+    const project = filled.streams.find((s) => s.scope === 'project');
+    expect(project?.serverHeadSeq).toEqual({ known: true, value: 7 });
+    // One sealed op is still unsent, so lag is not zero and keeps its reason.
+    expect(project?.lag.known).toBe(false);
+    // Another stream is left alone.
+    const other = withServerFacts(sync, { streamId: 'project:other', headSeq: 7 });
+    expect(other.streams.find((s) => s.scope === 'project')?.serverHeadSeq.known).toBe(false);
+    expect(withServerFacts(sync, null)).toBe(sync);
+  });
+
+  it('withServerFacts reports a zero lag when nothing is unsent and the head is pulled', () => {
+    const base = {
+      scope: 'project' as const,
+      stream: 'project:p1',
+      unsentOps: { known: true as const, value: 0 },
+      lastPulledSeq: { known: true as const, value: 5 },
+      serverHeadSeq: { known: false as const, needs: 'server' as const, reason: 'x' },
+      lag: { known: false as const, needs: 'server' as const, reason: 'x' },
+    };
+    const sync = { streams: [base], partial: true } as unknown as Parameters<
+      typeof withServerFacts
+    >[0];
+    const out = withServerFacts(sync, { streamId: 'project:p1', headSeq: 5 }).streams[0];
+    expect(out?.lag).toEqual({ known: true, value: { ops: 0, ms: 0 } });
+    const behind = withServerFacts(sync, { streamId: 'project:p1', headSeq: 9 }).streams[0];
+    expect(behind?.lag.known).toBe(false);
   });
 });

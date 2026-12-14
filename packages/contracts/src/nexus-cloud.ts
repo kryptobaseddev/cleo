@@ -554,8 +554,14 @@ export interface CloudStatusResult {
  */
 export interface CloudSyncUnknown {
   readonly known: false;
-  /** What is missing: the transactional outbox (T12343) or segment push/pull (S4). */
-  readonly needs: 'T12343' | 'S4';
+  /**
+   * What is missing (T13717): `sync` while this store has not produced the
+   * fact yet (sync off, or nothing exchanged on the stream yet), `server`
+   * while it comes from Cleo Nexus and this status ran without it.
+   * `T12343` and `S4` are no longer emitted (both have shipped); they stay in
+   * the union so older readers' exhaustive checks keep compiling.
+   */
+  readonly needs: 'sync' | 'server' | 'T12343' | 'S4';
   /** One sentence for the operator. */
   readonly reason: string;
 }
@@ -697,8 +703,8 @@ export interface CloudStatusSync {
   /** One entry per store this machine holds (project, then global), when its file exists. */
   readonly streams: readonly CloudStatusSyncStream[];
   /**
-   * This build reads the local journal only; the server-side fields stay
-   * unknown until the outbox (T12343) and segment push/pull (S4) land.
+   * Some facts may still be unknown (each says why): the server's head and
+   * lag are filled only when the status reached Cleo Nexus (T13717).
    */
   readonly partial: true;
 }
