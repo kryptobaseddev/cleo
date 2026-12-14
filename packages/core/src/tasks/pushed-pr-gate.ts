@@ -117,7 +117,9 @@ export function assessPushedPr(
 
   // Where the branch is checked out: the push command runs there.
   let cwd = root;
-  const listed = git(root, ['worktree', 'list', '--porcelain']) ?? '';
+  // Read-only: any checkout of the branch, including worktrees CLEO did not create
+  // (listWorktrees sees only CLEO-managed ones).
+  const listed = git(root, ['worktree', 'list', '--porcelain']) ?? ''; // raw-git-worktree-ok: read-only lookup of where the task branch is checked out, CLEO-managed or not
   let path: string | null = null;
   for (const line of listed.split('\n')) {
     if (line.startsWith('worktree ')) path = line.slice('worktree '.length);
