@@ -70,6 +70,7 @@ revision, while current code and CLI help remain the implementation authority.
 - [CAAMP integration](../spec/caamp-integration.md) — provider capabilities, spawn adapters and hooks, including target features.
 - [Conduit protocol](../spec/cleo-conduit-protocol.md) — the planned agent relay contract and its implementation-status caveats.
 - [Creating custom agents](../guide/creating-custom-agents.md) — CANT definitions and agent-platform setup.
+- [Nexus hub directory for CLI agents](../guide/nexus-hub-cli-agents.md) — cleo agents login, host presence from cleo cloud listen, agent handles.
 - [Orchestration flow](orchestration-flow.md) — spawn layers, spawn execution, the lead tool strip and worker isolation.
 - [Orca report relay evidence](../note/orca-report-relay-live-evidence.md) — recorded throwaway AgentMBX unread-delivery and idempotency checks, with concurrency regression results and coverage limits.
 
