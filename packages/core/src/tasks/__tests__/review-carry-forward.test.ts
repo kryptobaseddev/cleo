@@ -242,6 +242,19 @@ describe('verdict carry-forward (T14908)', () => {
     expect(c?.gaps.map((g) => g.kind)).toEqual(['stale']);
   });
 
+  it('a different patch-id alone keeps the verdict stale', async () => {
+    const headB = mergeMainIn();
+    const c = await check(
+      headB,
+      depsAt(
+        headB,
+        async (_c, _p, shas) =>
+          new Map(shas.map((s) => [s, fingerprint(s === headB ? 'p2' : 'p1', 'same')])),
+      ),
+    );
+    expect(c?.gaps.map((g) => g.kind)).toEqual(['stale']);
+  });
+
   it('keeps the verdict stale when a fingerprint cannot be computed', async () => {
     const headB = mergeMainIn();
     const noOld = await check(
@@ -306,9 +319,9 @@ describe('verdict carry-forward (T14908)', () => {
     const headN = git('rev-parse', 'HEAD');
     const was = gitPatchFingerprint(repo, 'main', headA) as PatchFingerprint;
     const now = gitPatchFingerprint(repo, 'main', headN) as PatchFingerprint;
-    // The changed lines are the same; only patch-id (three lines of context) sees the change.
-    expect(now.contentSha256).toBe(was.contentSha256);
+    // The changed lines are the same; the context around them is not.
     expect(now.patchId).not.toBe(was.patchId);
+    expect(now.contentSha256).not.toBe(was.contentSha256);
     const c = await check(headN);
     expect(c?.gaps.map((g) => g.kind)).toEqual(['stale']);
   });
@@ -509,17 +522,86 @@ describe('what the fingerprint sees (T14908)', () => {
       return real(args, cwd, input);
     };
     expect(gitPatchFingerprint(repo, 'main', headA, spy)).not.toBeNull();
-    const diffs = seen.filter((a) => a[0] === 'diff');
-    expect(diffs.length).toBeGreaterThan(0);
+    const diffs = seen.filter((a) => a.includes('diff'));
+    expect(diffs.length).toBe(2);
+    expect(diffs.map((a) => a.find((x) => /^-U\d+$/.test(x)))).toEqual(['-U3', '-U0']);
     for (const args of diffs)
       expect(args).toEqual(
         expect.arrayContaining([
+          'diff.context=3',
+          'diff.suppressBlankEmpty=false',
+          '--diff-algorithm=myers',
+          '--inter-hunk-context=0',
           '--no-renames',
           '--no-textconv',
           '--no-ext-diff',
           '--ignore-submodules=none',
         ]),
       );
+  });
+
+  it('the same insertion after context lines split differently is a different diff', () => {
+    git('checkout', '-q', 'main');
+    const lines = [
+      'first',
+      'a',
+      'bc',
+      'd',
+      'e',
+      'f',
+      'g',
+      'next',
+      'ab',
+      'c',
+      'd',
+      'e',
+      'f',
+      'g',
+      'end',
+    ];
+    write('src/split.ts', lines.join('\n') + '\n');
+    commit('split');
+    const at = (n: number): string => {
+      const out = [...lines];
+      out.splice(n + 1, 0, 'insert');
+      return out.join('\n') + '\n';
+    };
+    const first = branch('split-1', () => write('src/split.ts', at(3)));
+    const second = branch('split-2', () => write('src/split.ts', at(10)));
+    const a = gitPatchFingerprint(repo, 'main', first);
+    const b = gitPatchFingerprint(repo, 'main', second);
+    // git patch-id drops the line breaks between context lines, so it cannot tell these apart.
+    expect(a?.patchId).toBe(b?.patchId);
+    expect(a).not.toEqual(b);
+  });
+
+  it('a clone configured with no diff context still tells an insertion at the top from one at the end', () => {
+    git('config', 'diff.context', '0');
+    const top = branch('top', () => write('src/list.ts', 'export const z = 0;\n' + LIST));
+    const end = branch('end', () => write('src/list.ts', LIST + 'export const z = 0;\n'));
+    const a = gitPatchFingerprint(repo, 'main', top);
+    const b = gitPatchFingerprint(repo, 'main', end);
+    expect(a).not.toBeNull();
+    expect(b).not.toBeNull();
+    expect(a?.patchId).not.toBe(b?.patchId);
+  });
+
+  it('a final newline does not count as an extra blank line when placing a hunk', async () => {
+    git('checkout', '-q', 'main');
+    const block = ['one', 'two', 'three', 'four', 'five'];
+    const text = [...block, '', ...block].join('\n') + '\n';
+    write('src/eof.ts', text);
+    commit('eof');
+    const pr = branch('eof-pr', () => write('src/eof.ts', text.replace('three\n', 'three\nadd\n')));
+    git('checkout', '-q', 'main');
+    write('src/other.ts', 'export const o = 3;\n');
+    commit('main moves again');
+    git('checkout', '-q', 'eof-pr');
+    git('merge', '-q', '--no-edit', 'main');
+    const merged = git('rev-parse', 'HEAD');
+    const a = gitPatchFingerprint(repo, 'main', pr);
+    expect(a).not.toBeNull();
+    expect(gitPatchFingerprint(repo, 'main', merged)).toEqual(a);
   });
 
   it('a missing final newline is a different diff', () => {

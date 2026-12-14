@@ -33,8 +33,9 @@ export interface PatchFingerprint {
   /** `git patch-id --stable` of the net diff (three lines of context, whitespace ignored). */
   patchId: string;
   /**
-   * sha256 of the exact changed lines: file headers, modes and every added or removed line, byte
-   * for byte (`patch-id` ignores whitespace; this does not).
+   * sha256 of the exact changed lines (file headers, modes, every added or removed line, byte for
+   * byte: `patch-id` ignores whitespace) and of the hunks' line boundaries (`patch-id` ignores the
+   * breaks between context lines too).
    */
   contentSha256: string;
 }
@@ -71,6 +72,25 @@ const SHA = /^[0-9a-f]{40}$/;
  */
 const CHANGE_LINE = /^(diff --git |[+-]|\\|new file mode|deleted file mode|old mode|new mode)/;
 
+/**
+ * Config pinned on every fingerprint diff, so the clone's settings cannot change a diff's shape:
+ * context width, hunk merging, algorithm, blank context lines, relative paths, prefixes.
+ */
+const DIFF_CONFIG = [
+  '-c',
+  'diff.context=3',
+  '-c',
+  'diff.interHunkContext=0',
+  '-c',
+  'diff.algorithm=myers',
+  '-c',
+  'diff.suppressBlankEmpty=false',
+  '-c',
+  'diff.relative=false',
+  '-c',
+  'diff.noprefix=false',
+];
+
 /** The flags every fingerprint diff is taken with: no drivers, no renames, submodules shown. */
 const DIFF_FLAGS = [
   '--no-color',
@@ -80,7 +100,13 @@ const DIFF_FLAGS = [
   '--ignore-submodules=none',
   '--src-prefix=a/',
   '--dst-prefix=b/',
+  '--diff-algorithm=myers',
+  '--inter-hunk-context=0',
+  '--no-relative',
 ];
+
+/** Whitespace removed, as `git patch-id` removes it from each line. */
+const fold = (l: string): string => l.replace(/\s+/g, '');
 
 /**
  * True when every hunk of `diff` sits at the one place in its base file that its pre-image (context
@@ -91,7 +117,6 @@ const DIFF_FLAGS = [
 function hunksUnambiguous(diff: string, base: string, cwd: string, run: GitRunner): boolean {
   // Compared as `git patch-id` compares them, with all whitespace removed: two places that differ
   // only in whitespace give the same patch-id, so a pre-image matching both is ambiguous.
-  const fold = (l: string): string => l.replace(/\s+/g, '');
   const files = new Map<string, string[]>();
   let path: string | null = null;
   let pre: string[] | null = null;
@@ -99,9 +124,9 @@ function hunksUnambiguous(diff: string, base: string, cwd: string, run: GitRunne
     if (path === null || pre === null || pre.length === 0) return true;
     let text = files.get(path);
     if (text === undefined) {
-      text = run(['show', base + ':' + path], cwd)
-        .split('\n')
-        .map(fold);
+      const raw = run(['cat-file', 'blob', base + ':' + path], cwd);
+      // A final newline ends the last line; it does not start an empty one.
+      text = (raw.endsWith('\n') ? raw.slice(0, -1) : raw).split('\n').map(fold);
       files.set(path, text);
     }
     let found = 0;
@@ -152,18 +177,31 @@ export function gitPatchFingerprint(
     if (!SHA.test(sha)) return null;
     const base = run(['merge-base', baseRef, sha], cwd).trim();
     if (!SHA.test(base)) return null;
-    const diff = run(['diff', ...DIFF_FLAGS, base, sha], cwd);
-    const exact = run(['diff', '-U0', ...DIFF_FLAGS, base, sha], cwd);
+    const diff = run([...DIFF_CONFIG, 'diff', '-U3', ...DIFF_FLAGS, base, sha], cwd);
+    const exact = run([...DIFF_CONFIG, 'diff', '-U0', ...DIFF_FLAGS, base, sha], cwd);
     if (diff === '' || exact === '') return null;
     if (/^(GIT binary patch|Binary files )/m.test(diff + exact)) return null;
     if (!hunksUnambiguous(diff, base, cwd, run)) return null;
     const patchId = run(['patch-id', '--stable'], cwd, diff).split(/\s+/)[0] ?? '';
     if (!/^[0-9a-f]{40,64}$/.test(patchId)) return null;
     const lines = exact.split('\n').filter((l) => CHANGE_LINE.test(l));
+    // patch-id also drops the line breaks between context lines (`a`,`bc` reads as `ab`,`c`); the
+    // hunks with their line boundaries, whitespace folded within each line, keep them apart.
+    const shape = diff
+      .split('\n')
+      .flatMap((l) =>
+        l.startsWith('index ')
+          ? []
+          : l.startsWith('@@')
+            ? ['@@']
+            : /^[ +-]/.test(l) && !/^(\+\+\+|---) /.test(l)
+              ? [l[0] + fold(l.slice(1))]
+              : [l],
+      );
     return {
       patchId,
       contentSha256: createHash('sha256')
-        .update(Buffer.from(lines.join('\n'), 'latin1'))
+        .update(Buffer.from(lines.join('\n') + '\n\0\n' + shape.join('\n'), 'latin1'))
         .digest('hex'),
     };
   } catch {

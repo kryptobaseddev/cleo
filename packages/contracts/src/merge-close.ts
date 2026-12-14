@@ -74,8 +74,8 @@ export interface MergeTaskOutcome {
    */
   reason?: string;
   /**
-   * The verdicts on the PR's head that were recorded on an older head with the same net diff
-   * (T14908), one per criterion they decide: original head, new head and patch-id.
+   * Every verdict on the PR's head that was recorded on an older head with the same net diff
+   * (T14908), in the order recorded: criterion, original head, new head and patch-id.
    */
   carried?: ReviewCarry[];
 }
