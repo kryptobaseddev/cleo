@@ -9,21 +9,28 @@
  *    earlier run) is replayed; otherwise a new `cnx_d1_` token (32 random
  *    bytes, base64url) is minted and persisted as `pending`
  *    ({@link applyPendingRotation}). The lock is released before any call.
- * 2. E8 is sent with the current credential and `newTokenHash`, the sha256
- *    hex of the new token, exactly as the server hashes it.
- * 3. On 200 (fresh or `replayed`), `pending` is promoted to `current` with the
+ * 2. A replayed `pending` is tried first (§2.5 "Using the credentials"): E2
+ *    (`GET /v1/whoami`) with it. When the server accepts it, the rotation went
+ *    through (even after the old credential's 10-minute grace window ended),
+ *    so it is promoted with the credential id E2 reports and E8 is skipped.
+ *    A 401 or no answer falls back to the current credential.
+ * 3. E8 is sent once (`maxAttempts: 1`, never retried automatically, §2.5
+ *    step 3) with the current credential and `newTokenHash`, the sha256 hex of
+ *    the new token, exactly as the server hashes it.
+ * 4. On 200 (fresh or `replayed`), `pending` is promoted to `current` with the
  *    returned credential id ({@link applyPromotePending}, compare-and-swap),
  *    then the new credential is used once (`GET /v1/account/me`), which ends
  *    the old credential's grace window on the server.
- * 4. On 409 `rotation-conflict`, `pending` is dropped and
- *    `E_NEXUS_ROTATION_CONFLICT` is thrown: another copy of this credential
- *    rotated it.
- * 5. On no answer (network, timeout, 5xx, 429), `pending` is kept, so the
+ * 5. On 409 `rotation-conflict`, `pending` is dropped, the current credential
+ *    is kept, and `E_NEXUS_CREDENTIAL_COMPROMISED` is thrown (§2.5 step 6):
+ *    another copy of this credential rotated it.
+ * 6. On no answer (network, timeout, 5xx, 429), `pending` is kept, so the
  *    next run replays the same token.
  *
  * No function here logs, and no result or error carries a token.
  *
  * @task T14873
+ * @task T14881
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -45,8 +52,6 @@ import { ensureNexusDeviceCredential, type NexusDeviceFlowOptions } from './nexu
 export interface NexusDeviceRotateOptions extends NexusDeviceFlowOptions {
   /** The Nexus user whose credential to rotate; default: the only one on the origin. */
   userId?: string;
-  /** Attempts for E8 on a network error, 5xx or 429 (E8 is replay-safe). Default 2. */
-  maxAttempts?: number;
   /** Random source for the new token (tests). */
   random?: (size: number) => Buffer;
 }
@@ -79,6 +84,12 @@ const rotateAnswerSchema = z.looseObject({
   replayed: z.boolean(),
 });
 
+/** The subset of E2 (`GET /v1/whoami`) the pending probe reads. */
+const whoamiAnswerSchema = z.looseObject({
+  serverTime: z.string().optional(),
+  credential: z.looseObject({ credentialId: z.string().uuid().nullable().optional() }),
+});
+
 /** What the locked prepare step read or wrote. Holds tokens: never print it. */
 interface Prepared {
   readonly deviceId: string;
@@ -92,11 +103,12 @@ interface Prepared {
  *
  * @param opts - API URL, account, stores and test overrides.
  * @returns The new credential id and masked previews; never a token.
- * @throws {NexusAccountError} `E_NEXUS_NOT_SIGNED_IN` without a credential,
- *   `E_NEXUS_ROTATION_CONFLICT` on 409 (pending dropped),
+ * @throws {NexusAccountError} `E_NEXUS_NOT_SIGNED_IN` without a credential
+ *   (or when both the current and the pending credential are refused),
+ *   `E_NEXUS_CREDENTIAL_COMPROMISED` on 409 rotation-conflict (pending dropped),
  *   `E_NEXUS_UNREACHABLE` when E8 got no answer (pending kept for a replay),
  *   `E_NEXUS_ROTATION_UNCONFIRMED` when the current credential is refused
- *   after an earlier run may have rotated it (pending kept).
+ *   and the pending one could not be checked (no answer; pending kept).
  */
 export async function rotateNexusDeviceCredential(
   opts: NexusDeviceRotateOptions = {},
@@ -145,17 +157,55 @@ export async function rotateNexusDeviceCredential(
       const entry = tx.get(apiUrl, userId);
       if (entry !== null) tx.set(apiUrl, userId, applyDropPending(entry, newToken));
     });
+  const promote = (credentialId: string) =>
+    devices.update((tx) => {
+      const entry = tx.get(apiUrl, userId);
+      if (entry === null) return false;
+      const next = applyPromotePending(entry, newToken, credentialId);
+      if (next === entry) return false;
+      tx.set(apiUrl, userId, next);
+      return true;
+    });
+  const changedWarning =
+    'the local device entry changed while the rotation was in flight (a login or logout?); the new credential was not stored as current';
 
-  // 2. E8 with the current credential and the new token's hash.
+  // 2. A replayed pending is tried first (§2.5): when the server accepts it,
+  // the rotation went through, and its first use already ended the old grace.
+  let pendingRefused = false;
+  if (prepared.resumed) {
+    let probe: z.infer<typeof whoamiAnswerSchema> | null = null;
+    try {
+      const http = new Http({ baseUrl: apiUrl, token: newToken, fetch, maxAttempts: 1 });
+      probe = await http.request('GET', '/v1/whoami', whoamiAnswerSchema);
+    } catch (err) {
+      // A 401 means the rotation has not reached the server; anything else
+      // (429, network, 5xx) teaches nothing. Either way, E8 with current next.
+      pendingRefused = err instanceof NexusError && err.status === 401;
+    }
+    const credentialId = probe?.credential.credentialId;
+    if (credentialId) {
+      const promoted = await promote(credentialId);
+      if (!promoted) warnings.push(changedWarning);
+      return {
+        apiUrl,
+        userId,
+        deviceId: prepared.deviceId,
+        credentialId,
+        credentialPreview: maskNexusDeviceCredential(newToken),
+        previousPreview: maskNexusDeviceCredential(currentToken),
+        resumed: true,
+        replayed: false,
+        previousEnded: true,
+        previousValidUntil: probe?.serverTime ?? now().toISOString(),
+        warnings,
+      };
+    }
+  }
+
+  // 3. E8 with the current credential and the new token's hash, sent once.
   let answer: z.infer<typeof rotateAnswerSchema>;
   try {
-    const http = new Http({
-      baseUrl: apiUrl,
-      token: currentToken,
-      fetch,
-      maxAttempts: opts.maxAttempts ?? 2,
-      ...(opts.sleep ? { sleep: opts.sleep } : {}),
-    });
+    const http = new Http({ baseUrl: apiUrl, token: currentToken, fetch, maxAttempts: 1 });
     answer = await http.request('POST', '/v1/devices/self/credential/rotate', rotateAnswerSchema, {
       newTokenHash: hashNexusDeviceCredential(newToken),
     });
@@ -163,22 +213,23 @@ export async function rotateNexusDeviceCredential(
     if (err instanceof NexusError && err.status === 409) {
       await dropPending();
       throw new NexusAccountError(
-        'E_NEXUS_ROTATION_CONFLICT',
-        `Cleo Nexus refused the rotation of device ${prepared.deviceId}: this credential was already rotated to another token (rotation-conflict), so another copy of it exists; the new credential was discarded`,
-        `revoke device ${prepared.deviceId} on cleocode.dev (Devices), then run \`cleo login nexus\``,
+        'E_NEXUS_CREDENTIAL_COMPROMISED',
+        `this device's credential was rotated by someone else, possibly used elsewhere (device ${prepared.deviceId}, rotation-conflict); the new credential was discarded and the current one kept`,
+        `revoke device ${prepared.deviceId} on cleocode.dev (Devices) and sign in again with \`cleo login nexus\``,
       );
     }
     if (err instanceof NexusError && err.status === 401) {
-      // A fresh token the server never saw can go; a replayed one may be the
-      // device's only live credential (an earlier run's lost 200), so it stays.
-      if (!prepared.resumed) {
+      // A fresh token the server never saw can go. A replayed one goes only
+      // when the server refused it too (§2.5: replay before dropping); after a
+      // probe that taught nothing it may be the device's only live credential.
+      if (!prepared.resumed || pendingRefused) {
         await dropPending();
         throw notSignedIn();
       }
       throw new NexusAccountError(
         'E_NEXUS_ROTATION_UNCONFIRMED',
-        `the current credential of device ${prepared.deviceId} is no longer accepted (${err.code}) and the rotation an earlier run started cannot be confirmed; the pending credential was kept`,
-        'run `cleo logout nexus`, then `cleo login nexus`',
+        `the current credential of device ${prepared.deviceId} is no longer accepted (${err.code}) and the rotation an earlier run started could not be checked (no answer for the pending credential); the pending credential was kept`,
+        'run `cleo cloud rotate` again; it tries the pending credential first',
       );
     }
     const detail =
@@ -196,22 +247,11 @@ export async function rotateNexusDeviceCredential(
     );
   }
 
-  // 3. Promote pending to current (CAS on the token).
-  const promoted = await devices.update((tx) => {
-    const entry = tx.get(apiUrl, userId);
-    if (entry === null) return false;
-    const next = applyPromotePending(entry, newToken, answer.credential.credentialId);
-    if (next === entry) return false;
-    tx.set(apiUrl, userId, next);
-    return true;
-  });
-  if (!promoted) {
-    warnings.push(
-      'the local device entry changed while the rotation was in flight (a login or logout?); the new credential was not stored as current',
-    );
-  }
+  // 4. Promote pending to current (CAS on the token).
+  const promoted = await promote(answer.credential.credentialId);
+  if (!promoted) warnings.push(changedWarning);
 
-  // 4. Use the new credential once, which ends the old one's grace window.
+  // 5. Use the new credential once, which ends the old one's grace window.
   let previousEnded = false;
   if (promoted) {
     try {

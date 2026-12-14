@@ -469,7 +469,8 @@ function isTestRuntime(): boolean {
   return process.env.NODE_ENV === 'test' || process.env.VITEST !== undefined;
 }
 
-function createTestFallbackNativeModule(): WorktreeNapiModule {
+/** The test-runtime stand-in, marked as a fallback (exported so its status can be tested deterministically, T14861 review). */
+export function createTestFallbackNativeModule(): WorktreeNapiModule {
   const fallback = createTestFallbackNativeModuleImpl();
   testFallbackModules.add(fallback);
   return fallback;

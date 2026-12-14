@@ -3,7 +3,15 @@
  * audited override, with a fake session count and a fake load.
  */
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +24,7 @@ import {
   LANE_LOCK_STALE_MS,
   type LaneAdmissionDeps,
   type LaneLimits,
+  LaneStateError,
   laneQueuedMessage,
   QUEUE_ENTRY_TTL_MS,
   RESERVATION_TTL_MS,
@@ -50,6 +59,18 @@ describe('admitLane (T14805)', () => {
   it('defaults are 2 sessions per lane and load 36', () => {
     expect(DEFAULT_MAX_PER_LANE).toBe(2);
     expect(DEFAULT_LOAD_QUEUE_THRESHOLD).toBe(36);
+  });
+
+  it('an admitted spawn carries the lane limits and the spawns still queued (T14805 follow-up)', () => {
+    holders = ['T1', 'T2'];
+    expect(admitLane('T3', LIMITS, deps).admitted).toBe(false);
+    expect(admitLane('T4', LIMITS, deps).admitted).toBe(false);
+    holders = ['T1'];
+    const adm = admitLane('T3', LIMITS, deps);
+    if (!adm.admitted) throw new Error('expected T3 admitted');
+    expect(adm.limits).toEqual(LIMITS);
+    expect(adm.queue).toEqual(['T4']);
+    expect(adm.holders).toEqual(['T1']);
   });
 
   it('admits a spawn while the lane has a free slot and the load is low', () => {
@@ -406,4 +427,67 @@ describe('lane lock across real processes (T14805)', () => {
       expect(rows[i + 1]).toBe('out ' + inId);
     }
   }, 30_000);
+});
+
+describe('lane queue file that cannot be read (T14882 review)', () => {
+  let dir: string;
+  let file: string;
+  let deps: LaneAdmissionDeps;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'lane-unreadable-'));
+    file = join(dir, 'queue.json');
+    deps = {
+      holders: () => [],
+      load1: () => 1,
+      now: () => 1_000_000,
+      queueFile: file,
+      auditFile: join(dir, 'audit', 'spawn-override.jsonl'),
+    };
+  });
+  afterEach(() => {
+    try {
+      chmodSync(file, 0o644);
+    } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const reserved = () =>
+    writeFileSync(
+      file,
+      JSON.stringify({
+        entries: [],
+        reservations: [{ taskId: 'TX', token: 'tok-tx', reservedAtMs: 1_000_000 }],
+      }) + '\n',
+    );
+
+  it('a missing queue file is an empty lane', () => {
+    expect(admitLane('T1', LIMITS, deps).admitted).toBe(true);
+  });
+
+  it('a mode-000 queue file holding a reservation refuses instead of admitting (fails closed)', () => {
+    reserved();
+    chmodSync(file, 0o000);
+    expect(() => admitLane('T1', LIMITS, deps)).toThrow(LaneStateError);
+    chmodSync(file, 0o644);
+    // The reservation is still there: nothing rewrote the file as an empty lane.
+    expect(JSON.parse(readFileSync(file, 'utf8')).reservations).toHaveLength(1);
+  });
+
+  it('corrupt JSON refuses, and is never rewritten as an empty lane', () => {
+    writeFileSync(file, '{ this is not json');
+    expect(() => admitLane('T1', LIMITS, deps)).toThrow(/is not valid JSON/);
+    expect(readFileSync(file, 'utf8')).toBe('{ this is not json');
+  });
+
+  it('JSON that is not a lane queue object refuses', () => {
+    writeFileSync(file, '[]');
+    expect(() => admitLane('T1', LIMITS, deps)).toThrow(LaneStateError);
+  });
+
+  it('release and dequeue leave an unreadable file alone instead of emptying it', () => {
+    writeFileSync(file, '{ broken');
+    expect(releaseLaneReservation('tok-tx', dir, file)).toBe(false);
+    expect(dequeueLaneSpawn('TX', dir, file)).toBe(false);
+    expect(readFileSync(file, 'utf8')).toBe('{ broken');
+  });
 });
