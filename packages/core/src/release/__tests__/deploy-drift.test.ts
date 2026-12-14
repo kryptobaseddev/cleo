@@ -192,7 +192,20 @@ describe('recorded deployments from the store (T14877)', () => {
     ]);
   });
 
+  it('cleo doctor passes deploy_drift in a project declaring no deploys', async () => {
+    rmSync(join(repo, '.cleo', 'project-context.json'), { force: true });
+    const report = await coreDoctorReport(repo);
+    const check = report.checks.find((c) => c.check === 'deploy_drift');
+    expect(check).toMatchObject({ status: 'ok' });
+    expect(check?.message).toMatch(/declares no deploy/);
+  });
+
   it('cleo doctor reports the deploy_drift check', async () => {
+    // deploy: evidence is accepted only for gates evidence.deploySatisfies lists.
+    writeFileSync(
+      join(repo, '.cleo', 'project-context.json'),
+      JSON.stringify({ evidence: { deploySatisfies: ['documented'] } }),
+    );
     const report = await coreDoctorReport(repo);
     const check = report.checks.find((c) => c.check === 'deploy_drift');
     expect(check).toMatchObject({ status: 'warning' });
