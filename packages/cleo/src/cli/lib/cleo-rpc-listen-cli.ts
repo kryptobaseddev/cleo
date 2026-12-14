@@ -602,9 +602,9 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
     expectedOrgId: cfg.orgId,
     expectedProjectId: cfg.projectId,
     // Pins replace the key-set-derived ids; otherwise every published relay key
-    // (kid, Nexus fp, AgentMBX fp). getSenderKeyIds throws on a key-set outage,
+    // (kid, Nexus fp, AgentMBX fp) not bound to another org (G11). getSenderKeyIds throws on a key-set outage,
     // which the listener turns into "leave unacked and back off".
-    allowedSenderKeyIds: cfg.signerKeys ?? (() => nexus.getSenderKeyIds()),
+    allowedSenderKeyIds: cfg.signerKeys ?? (() => nexus.getSenderKeyIds({ orgId: cfg.orgId })),
     verifyMutationGrant: nexus.verifyMutationGrant,
     verifyConfirmTicket: nexus.verifyConfirmTicket,
     resolveSession: (caller, op) => sessions.resolveSession(caller, op),

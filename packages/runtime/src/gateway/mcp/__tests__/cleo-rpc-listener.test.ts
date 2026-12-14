@@ -38,8 +38,11 @@ import {
 import {
   agentMbxKeyFingerprint,
   createNexusCleoRpcVerifiers,
+  NEXUS_KEY_ANY_ORG,
   type NexusFetch,
+  nexusKeyBoundToOrg,
   nexusSignerFingerprint,
+  parseNexusRelayKeyBindings,
 } from '../nexus-jwks.js';
 
 const ORG = 'org-a';
@@ -1051,5 +1054,123 @@ describe('N5: abort stops drain between queued rows', () => {
     expect(m.log).not.toContain('open:' + ids[1]);
     expect(m.log).not.toContain('open:' + ids[2]);
     expect(m.rows.filter((r) => !r.acked)).toHaveLength(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// G11: a Nexus relay key bound to an org is trusted only for that org
+// ---------------------------------------------------------------------------
+
+describe('G11 org-bound Nexus relay keys', () => {
+  const shared = relayKey('shared');
+  const acme = relayKey('acme');
+  const other = relayKey('other');
+  const bound = (k: ReturnType<typeof relayKey>, org_id: string, org_slug?: string) => ({
+    ...k.jwk,
+    org_id,
+    ...(org_slug ? { org_slug } : {}),
+  });
+  const keys = [shared.jwk, bound(acme, 'org-a', 'acme'), bound(other, 'org-b', 'other')];
+  const verifiers = () =>
+    createNexusCleoRpcVerifiers({
+      nexusApiUrl: 'https://api.cleocode.dev',
+      fetch: jwksFetch(keys).fetch,
+    });
+
+  it('parses org_id / org_slug; absent org_id is the shared key; malformed binds to nobody', () => {
+    const m = parseNexusRelayKeyBindings({
+      keys: [
+        { kid: 'a' },
+        { kid: 'b', org_id: 'org-a', org_slug: 'acme' },
+        { kid: 'c', org_id: 7 },
+        { kid: 'd', org_id: 'org-a', org_slug: 'Not A Slug!' },
+        { kid: 'e', org_id: '*' },
+        { kid: 'e', org_id: 'org-a' },
+      ],
+    });
+    expect(m.get('a')).toEqual({ orgId: NEXUS_KEY_ANY_ORG });
+    expect(m.get('b')).toEqual({ orgId: 'org-a', orgSlug: 'acme' });
+    expect(m.get('c')).toEqual({ orgId: '' });
+    expect(m.get('d')).toEqual({ orgId: '' });
+    expect(m.get('e')).toEqual({ orgId: '' }); // a duplicated kid is ambiguous
+    expect(nexusKeyBoundToOrg(m.get('a'), 'org-a')).toBe(true);
+    expect(nexusKeyBoundToOrg(m.get('b'), 'org-a')).toBe(true);
+    expect(nexusKeyBoundToOrg(m.get('b'), 'org-b')).toBe(false);
+    expect(nexusKeyBoundToOrg(m.get('c'), 'org-a')).toBe(false);
+    expect(nexusKeyBoundToOrg(undefined, 'org-a')).toBe(false);
+  });
+
+  it('getSenderKeyIds(org) lists shared + that org keys only; without an org it lists all (back-compat)', async () => {
+    const v = verifiers();
+    const a = await v.getSenderKeyIds({ orgId: 'org-a' });
+    expect(a).toEqual(expect.arrayContaining([shared.sigKey, acme.sigKey]));
+    expect(a).not.toContain(other.sigKey);
+    const b = await v.getSenderKeyIds({ orgId: 'org-b' });
+    expect(b).toContain(other.sigKey);
+    expect(b).not.toContain(acme.sigKey);
+    expect(await v.getSenderKeyIds()).toEqual(expect.arrayContaining([acme.sigKey, other.sigKey]));
+    expect(await v.getSenderKeyIds({ orgId: 'org-zzz' })).toEqual([
+      shared.kid,
+      shared.nexusFp,
+      shared.sigKey,
+    ]);
+  });
+
+  it('getSenderKeyBinding resolves a kid, Nexus fp or AgentMBX fp; unknown is null', async () => {
+    const v = verifiers();
+    for (const id of [acme.kid, acme.nexusFp, acme.sigKey]) {
+      expect(await v.getSenderKeyBinding(id)).toEqual({ orgId: 'org-a', orgSlug: 'acme' });
+    }
+    expect(await v.getSenderKeyBinding(shared.sigKey)).toEqual({ orgId: NEXUS_KEY_ANY_ORG });
+    expect(await v.getSenderKeyBinding('nope')).toBeNull();
+  });
+
+  it('verifiedCloudSigner(row, orgCheck): shared key ok anywhere; org key only for its org and host', async () => {
+    const v = verifiers();
+    const check = async (
+      k: ReturnType<typeof relayKey>,
+      expectedOrgId: string,
+      host = 'nexus-acme',
+    ) =>
+      verifiedCloudSigner(
+        realRow(k.sigKey, {}, { sig: { alg: 'ed25519', host, key: k.sigKey, value: 'c2ln' } }),
+        { expectedOrgId, keyBinding: await v.getSenderKeyBinding(k.sigKey) },
+      );
+    expect(await check(shared, 'org-a')).toMatchObject({ keyId: shared.sigKey });
+    expect(await check(acme, 'org-a')).toMatchObject({ keyId: acme.sigKey, host: 'nexus-acme' });
+    // org-b's key presented to an org-a host is refused.
+    expect(await check(other, 'org-a', 'nexus-other')).toBeNull();
+    // org-a's key, right org, but signing as another host is refused.
+    expect(await check(acme, 'org-a', 'nexus-evil')).toBeNull();
+    // A key no published entry names is refused when an org check is requested.
+    expect(
+      verifiedCloudSigner(realRow('unknown-fp'), { expectedOrgId: 'org-a', keyBinding: null }),
+    ).toBeNull();
+    // Without orgCheck the old behaviour is unchanged.
+    expect(verifiedCloudSigner(realRow(other.sigKey))).not.toBeNull();
+  });
+
+  it('end to end: an org-b key is dropped by an org-a listener, an org-a key and the shared key are replied', async () => {
+    const v = verifiers();
+    const { handler, calls } = fakeGateway();
+    const rows = [
+      realRow(acme.sigKey, { id: 'acme' }, { id: 'acme' }),
+      realRow(other.sigKey, { id: 'other' }, { id: 'other' }),
+      realRow(shared.sigKey, { id: 'shared' }, { id: 'shared' }),
+    ];
+    const box = coreBox(rows);
+    const stats = await startCleoRpcHostListener({
+      mailbox: createAgentMbxCoreRpcMailbox(box.mbx),
+      handler: rpcHandler(handler, {
+        allowedSenderKeyIds: () => v.getSenderKeyIds({ orgId: 'org-a' }),
+      }),
+      expectedSender: NEXUS,
+      concurrency: 1,
+      maxPolls: 1,
+      sleep: noSleep,
+    }).done;
+    expect(stats).toMatchObject({ replied: 2, dropped: 1 });
+    expect(calls).toHaveLength(2);
+    expect(box.sent.map((s) => s.replyTo).sort()).toEqual(['acme', 'shared']);
   });
 });

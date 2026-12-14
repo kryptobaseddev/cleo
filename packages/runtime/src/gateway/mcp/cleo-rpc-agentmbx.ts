@@ -115,12 +115,41 @@ const cleanId = (v: unknown): v is string =>
   typeof v === 'string' && v.length > 0 && v.length <= 256 && v === v.trim();
 
 /**
+ * G11: the org a Nexus-signed envelope must belong to. `keyBinding` is the published key's org binding
+ * (`getSenderKeyBinding`): `orgId '*'` is the deployment's shared key; an org id is a per-org key.
+ */
+export interface AgentMbxSignerOrgCheck {
+  /** The org this host serves. */
+  expectedOrgId: string;
+  /** The binding of the key that signed (null = no published key has that id: refuse). */
+  keyBinding: { orgId: string; orgSlug?: string } | null;
+}
+
+/**
  * The verified signer of a stored message, or `null` (see the module doc).
  *
+ * With `orgCheck` (G11) a signature made with a key bound to another org is refused, and so is a per-org key used on
+ * any host other than `nexus-<org_slug>`: one trusted Nexus key can no longer act for every org.
+ *
  * @param row - The stored message (`trust` and the stored envelope JSON).
+ * @param orgCheck - The org binding to enforce (omit for the pre-G11 behaviour).
  * @returns The signer, else `null`.
  */
-export function verifiedCloudSigner(row: AgentMbxRpcMessageRow): AgentMbxVerifiedSigner | null {
+export function verifiedCloudSigner(
+  row: AgentMbxRpcMessageRow,
+  orgCheck?: AgentMbxSignerOrgCheck,
+): AgentMbxVerifiedSigner | null {
+  const signer = verifiedCloudSignerUnbound(row);
+  if (!signer || !orgCheck) return signer;
+  const b = orgCheck.keyBinding;
+  if (!b || b.orgId === '') return null;
+  if (b.orgId === '*') return signer;
+  if (b.orgId !== orgCheck.expectedOrgId) return null;
+  if (b.orgSlug !== undefined && signer.host !== 'nexus-' + b.orgSlug) return null;
+  return signer;
+}
+
+function verifiedCloudSignerUnbound(row: AgentMbxRpcMessageRow): AgentMbxVerifiedSigner | null {
   if (!row || row.trust !== 'verified' || typeof row.envelope !== 'string') return null;
   let env: unknown;
   try {
