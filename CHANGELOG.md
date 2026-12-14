@@ -1,5 +1,40 @@
 # Changelog
 
+## [2026.12.4] (2026-12-13)
+
+### Added
+
+- AgentMBX adapter keeps receipt tokens, treats exit 5 as busy and retries it, waits under 2.5 s on claim and release, and adds inbox --owner-grant (0.5.62 or newer) _(provenance: [T14811](https://github.com/kryptobaseddev/cleo/search?q=T14811&type=commits))_
+- cleo verify --waive records an approved, audited closure waiver for pr-unverified and ac-mapping-needed; cleo complete --waive-ac takes --approved-by _(provenance: [T14812](https://github.com/kryptobaseddev/cleo/search?q=T14812&type=commits))_
+- cleo cloud listen --enrolment serves cleo_* over relay-cf directly with a Nexus host grant (no AgentMBX daemon) _(provenance: [T14851](https://github.com/kryptobaseddev/cleo/search?q=T14851&type=commits))_
+- MCP exposes 9 tasks tools over stdio (approval-gated tasks.delete is cleo-rpc only), a host-side cleo-rpc handler enforces R5 for remote Nexus calls behind an authenticated sender, signed confirm tickets and claim-bound grants, and an async-ready agentmbx/core transport seam lands _(provenance: [T14845](https://github.com/kryptobaseddev/cleo/search?q=T14845&type=commits))_
+- cleo-rpc gains built-in Nexus JWKS verifiers for cleo_rpc_confirm_v1 tickets and cleo_rpc_grant_v1 grants, consumed-jti caches never evict live jtis, and idempotency replays only after grant and ticket authorization _(provenance: [T14846](https://github.com/kryptobaseddev/cleo/search?q=T14846&type=commits))_
+- cleo-rpc and stdio MCP expose the full task + verification lifecycle (16 more ops: claim, unclaim, start, stop, update, assignee, plan, current, depends, completion.evaluate, check gates, pipeline stage gates) with caller-session binding, required idempotency keys and the PR 3104 JWKS nits _(provenance: [T14847](https://github.com/kryptobaseddev/cleo/search?q=T14847&type=commits))_
+- cleo-rpc and stdio MCP expose 25 planning and structure ops (relations, dependency checks, sagas, AC listing, WorkGraph views, bulk intake, RCASD stages) with real params, pipeline.stage.reset approval-gated, and a throwing resolveSession now fails closed for every op _(provenance: [T14848](https://github.com/kryptobaseddev/cleo/search?q=T14848&type=commits))_
+- cleo cloud listen serves remote cleo_* calls from Cleo Nexus on this host over AgentMBX (cleo-rpc/v1), acking a request only after its reply is delivered; remote batch ops are capped at 50 entries and pipeline.stage.record / skip need a live caller session _(provenance: [T14849](https://github.com/kryptobaseddev/cleo/search?q=T14849&type=commits))_
+- cleo review request names a PR's reviewer durably; the merge train keeps waiting even if the Reviewer: line is edited away, and reads headings, bold, backticks, no-break spaces and trailing notes _(provenance: [T14806](https://github.com/kryptobaseddev/cleo/search?q=T14806&type=commits))_
+- cleo merge train holds a PR that names a reviewer (a Reviewer: line in the PR body) until that reviewer has a met verdict on the current head _(provenance: [T14806](https://github.com/kryptobaseddev/cleo/search?q=T14806&type=commits))_
+- cleo review approve <pr> records a met verdict for every criterion the PR names, and a reviewer's later met supersedes their own earlier unmet _(provenance: [T14825](https://github.com/kryptobaseddev/cleo/search?q=T14825&type=commits))_
+- the spawn preamble tells workers to run cleo worktree publish; orchestrate spawn --local-only --reason is the audited opt-out _(provenance: [T14775](https://github.com/kryptobaseddev/cleo/search?q=T14775&type=commits))_
+
+### Fixed
+
+- cleo add and update keep an --acceptance value that starts with -- and add a repeated identical value once _(provenance: [T14813](https://github.com/kryptobaseddev/cleo/search?q=T14813&type=commits))_
+- cleo add and cleo update keep every repeated --acceptance value and refuse a stray positional argument instead of ignoring it _(provenance: [T14809](https://github.com/kryptobaseddev/cleo/search?q=T14809&type=commits))_
+- agentmbx adapter: a receipt_token_reissued flag counts only on a duplicate:true answer; a reissue that prints no token keeps the cached one; a busy (exit 5) retry keeps the old token _(provenance: [T14811](https://github.com/kryptobaseddev/cleo/search?q=T14811&type=commits))_
+- The runtime poller and heartbeat no longer call Conduit, a client: true project is fenced to its own AgentMBX mailbox namespace, and packages/nexus is documented as the Code Graph _(provenance: [T13933](https://github.com/kryptobaseddev/cleo/search?q=T13933&type=commits))_
+- cleo done --pr closes through a pr-unverified waiver when the PR's required checks were never found _(provenance: [T14831](https://github.com/kryptobaseddev/cleo/search?q=T14831&type=commits))_
+- merge-close no longer lets a Refs: binding hide a Closes: line of the same PR, and says how to close after a Refs-only PR _(provenance: [T14820](https://github.com/kryptobaseddev/cleo/search?q=T14820&type=commits))_
+- cleo merge train judges main by its push checks, treats a skipped required job as not applicable, and reports the newest main commit as pending instead of judging an older one _(provenance: [T14826](https://github.com/kryptobaseddev/cleo/search?q=T14826&type=commits))_
+- cleo worktree publish opens its draft PR with a Closes: line naming the task's criteria _(provenance: [T14775](https://github.com/kryptobaseddev/cleo/search?q=T14775&type=commits))_
+- worktree publish lists untracked paths and redacts credentials from git errors; a single timed-out worker report send is flagged UNDELIVERED and a spawn error is not retried as a timeout _(provenance: [T14808](https://github.com/kryptobaseddev/cleo/search?q=T14808&type=commits))_
+- redactSecrets leaves no tail of a URL password that contains a raw @; the worktree command doc comment lists preserve-reports and publish separately _(provenance: [T14808](https://github.com/kryptobaseddev/cleo/search?q=T14808&type=commits))_
+- cleo review check requires only the criteria the PR's Closes: line names _(provenance: [T14830](https://github.com/kryptobaseddev/cleo/search?q=T14830&type=commits))_
+- cleo review verdict and request refresh that PR's merge-close status at once, and the refresh waits for a running sweep instead of being dropped _(provenance: [T14817](https://github.com/kryptobaseddev/cleo/search?q=T14817&type=commits))_
+- the review sweep trigger starts nothing on --withdraw, reads the project root once, and survives a failed spawn _(provenance: [T14827](https://github.com/kryptobaseddev/cleo/search?q=T14827&type=commits))_
+- derivedStatusIn builds its live-lease predicate from the task-claim builder _(provenance: [T14346](https://github.com/kryptobaseddev/cleo/search?q=T14346&type=commits))_
+- cleo verify --waive takes --pr, so a task two merged PRs cite can be waived for the PR that was picked _(provenance: [T14821](https://github.com/kryptobaseddev/cleo/search?q=T14821&type=commits))_
+
 ## [2026.12.3] (2026-12-09)
 
 ### Added
