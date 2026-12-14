@@ -34,6 +34,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
+import { conduitFetch } from '../conduit/cloud-endpoint.js';
 
 /** Cadence of a presence post. */
 export const HOST_PRESENCE_INTERVAL_MS = 60_000;
@@ -167,7 +168,7 @@ export async function postHostPresence(
   o: Pick<HostPresenceLoopOptions, 'apiUrl' | 'enrolmentId' | 'sign' | 'fetch' | 'now' | 'nonce'>,
   body: HostPresenceBody,
 ): Promise<HostPresencePostResult> {
-  const f: HostPresenceFetch = o.fetch ?? ((url, init) => fetch(url, init));
+  const f: HostPresenceFetch = o.fetch ?? conduitFetch;
   try {
     const timestamp = String(Math.floor((o.now ?? Date.now)() / 1000));
     const nonce = (o.nonce ?? defaultNonce)();

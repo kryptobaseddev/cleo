@@ -23,6 +23,7 @@
  * @task T14884
  */
 
+import { conduitFetch } from '../conduit/cloud-endpoint.js';
 import type { FetchLike } from './http.js';
 import { NexusAccountError, resolveNexusApiUrl } from './nexus-auth.js';
 import { NEXUS_CLOUD_TIMEOUT_MS } from './nexus-cloud.js';
@@ -161,7 +162,7 @@ export async function callNexusAgentsTool(
     throw new NexusAgentsError('E_NEXUS_INVALID_API_URL', (err as Error).message, false, fix);
   }
   const bearer = await (opts.bearer ? opts.bearer() : harnessBearer(apiUrl, opts));
-  const f: FetchLike = opts.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  const f: FetchLike = opts.fetch ?? conduitFetch;
   let res: Response;
   try {
     res = await f(`${apiUrl}/mcp?toolsets=mail`, {

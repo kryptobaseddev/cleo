@@ -42,6 +42,7 @@ import { dirname, join } from 'node:path';
 import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
 import { resolveNexusCredentialsPath } from '@cleocode/paths';
 import { z } from 'zod';
+import { conduitFetch } from '../conduit/cloud-endpoint.js';
 import { withFileLock, writeJsonFileAtomic } from '../store/file-utils.js';
 import type { FetchLike } from './http.js';
 import { NexusAccountError, resolveNexusApiUrl } from './nexus-auth.js';
@@ -456,7 +457,7 @@ export async function loginNexusHarness(
       'use lowercase letters, digits, ".", "_" or "-" (at most 64), e.g. --label claude-dev',
     );
   }
-  const f: FetchLike = opts.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  const f: FetchLike = opts.fetch ?? conduitFetch;
   const now = opts.now ?? Date.now;
   const sleep = opts.sleep ?? realSleep;
   const path = opts.path ?? nexusHarnessTokensPath();
@@ -611,7 +612,7 @@ export async function nexusHarnessBearer(opts: NexusHarnessOptions = {}): Promis
   const current = readStore(path).tokens[apiUrl];
   if (!current) return null;
   if (fresh(current)) return current.accessToken;
-  const f: FetchLike = opts.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  const f: FetchLike = opts.fetch ?? conduitFetch;
   const login = nexusAgentsLoginCommand(apiUrl);
   return updateStore<string>(path, async (s) => {
     const t = s.tokens[apiUrl];
