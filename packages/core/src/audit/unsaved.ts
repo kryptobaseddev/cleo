@@ -120,11 +120,13 @@ function runGit(repo: string, args: readonly string[]): GitRun {
 
 function scanFailure(repo: string, args: readonly string[], r: GitRun): UnsavedScanError {
   if (r.missing) {
+    // @sync-invariant none:local-only read-only git scan; reports a failure, writes nothing synced
     return new UnsavedScanError(
       'git is not on PATH, so nothing could be checked',
       'install git or fix PATH, then run cleo audit unsaved again',
     );
   }
+  // @sync-invariant none:local-only read-only git scan; reports a failure, writes nothing synced
   return new UnsavedScanError(
     'git ' + args.join(' ') + ' failed in ' + repo + (r.err ? ': ' + r.err.split('\n')[0] : ''),
     'fix the repository (or pass --repo-root inside a git repository), then run again',
@@ -134,6 +136,7 @@ function scanFailure(repo: string, args: readonly string[], r: GitRun): UnsavedS
 /** A git read that must succeed; any failure throws {@link UnsavedScanError}. */
 function git(repo: string, args: readonly string[]): string {
   const r = runGit(repo, args);
+  // @sync-invariant none:local-only read-only git scan; reports a failure, writes nothing synced
   if (!r.ok) throw scanFailure(repo, args, r);
   return r.out;
 }
@@ -146,6 +149,7 @@ function gitProbe(repo: string, args: readonly string[]): string | null {
   const r = runGit(repo, args);
   if (r.ok) return r.out;
   if (!r.missing && r.status === 1) return null;
+  // @sync-invariant none:local-only read-only git scan; reports a failure, writes nothing synced
   throw scanFailure(repo, args, r);
 }
 
@@ -158,6 +162,7 @@ function remoteDefault(repo: string): string | null {
   const head = gitProbe(repo, ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD']);
   if (head) {
     if (gitProbe(repo, ['rev-parse', '--verify', '--quiet', 'refs/remotes/' + head]) === null) {
+      // @sync-invariant none:local-only read-only git scan; reports a failure, writes nothing synced
       throw new UnsavedScanError(
         'refs/remotes/origin/HEAD points at ' + head + ', which does not exist',
         'run git remote set-head origin --auto (or git fetch --prune), then run again',
@@ -232,6 +237,7 @@ export function parseUnsavedIgnore(text: string): {
 export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}): UnsavedReport {
   const now = options.now ?? new Date();
   if (!existsSync(repoRoot)) {
+    // @sync-invariant none:local-only read-only git scan; reports a failure, writes nothing synced
     throw new UnsavedScanError(
       repoRoot + ' does not exist',
       'pass --repo-root inside a git repository',
@@ -239,7 +245,9 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
   }
   const top = runGit(repoRoot, ['rev-parse', '--show-toplevel']);
   if (!top.ok || top.out === '') {
+    // @sync-invariant none:local-only read-only git scan; reports a failure, writes nothing synced
     if (top.missing) throw scanFailure(repoRoot, ['rev-parse'], top);
+    // @sync-invariant none:local-only read-only git scan; reports a failure, writes nothing synced
     throw new UnsavedScanError(
       repoRoot +
         ' is not inside a git repository' +
@@ -495,7 +503,11 @@ export function formatUnsavedHuman(reports: readonly UnsavedReport[]): string[] 
     if (r.ignored.length > 0)
       out.push('  ' + r.ignored.length + ' row(s) hidden by .cleo/unsaved-ignore');
     if (r.remoteNoPr === 'skipped')
-      out.push('  note (' + r.repo + '): remote branches not checked (no origin default branch, or gh unavailable)');
+      out.push(
+        '  note (' +
+          r.repo +
+          '): remote branches not checked (no origin default branch, or gh unavailable)',
+      );
   }
   return out;
 }
