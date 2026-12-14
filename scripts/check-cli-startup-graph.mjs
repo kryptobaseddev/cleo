@@ -458,7 +458,10 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 705,
+    // T14909: +1, resources/safe-signal.js (spawn-wrapper's two group kills go through the one guard
+    // that refuses 0, 1, this process and its own group; the module is 120 lines, node:fs and
+    // node:child_process only).
+    maxModules: 706,
     maxRssMb: 250,
   },
   {
@@ -489,7 +492,8 @@ export const PROBES = Object.freeze([
     // that makes the default worktree root; doctor loads the worktree package).
     // T14856: +2 for the store-size check: system/store-size-check.js and
     // sessions/session-payload-archive.js (its read-only archive planner).
-    maxModules: 1020,
+    // T14909: +1, resources/safe-signal.js (the shared group-kill guard; see nexus-status).
+    maxModules: 1021,
     maxRssMb: 310,
   },
   {
