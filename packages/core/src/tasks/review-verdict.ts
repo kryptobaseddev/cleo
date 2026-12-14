@@ -37,6 +37,7 @@ import { readFileSync } from 'node:fs';
 import type {
   ReviewAnswer,
   ReviewAuthors,
+  ReviewCarry,
   ReviewDispatch,
   ReviewGap,
   ReviewJudgement,
@@ -49,6 +50,13 @@ import type {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
+import {
+  carryVerdictsForward,
+  type GitRunner,
+  gitPatchFingerprint,
+  type PatchFingerprint,
+  runGit,
+} from './review-carry.js';
 
 /** The audit action a verdict is recorded under. */
 export const REVIEW_VERDICT_ACTION = 'review.verdict';
@@ -185,6 +193,16 @@ export interface ReviewDeps {
   prCommitMessages(cwd: string, prNumber: number): Promise<string[] | null>;
   /** The PR's body, or null when it cannot be read (T14825: `review approve` reads the tasks it names; T14830: its Closes: line says which criteria the PR claims). */
   prBody?(cwd: string, prNumber: number): Promise<string | null>;
+  /**
+   * The net-diff fingerprint of each PR head named, or null for a head it cannot compute one for
+   * (T14908). Unset: no verdict carries forward to a new head. It may throw; the check then keeps
+   * the verdicts stale.
+   */
+  prPatchIds?(
+    cwd: string,
+    prNumber: number,
+    shas: readonly string[],
+  ): Promise<ReadonlyMap<string, PatchFingerprint | null>>;
 }
 
 /** Runs `gh` with arguments in a work tree and returns its stdout; throws on failure. */
@@ -235,7 +253,7 @@ function gh(run: GhRunner, args: string[], cwd: string): string {
  * @returns The deps.
  * @task T14328
  */
-export function ghReviewDeps(run: GhRunner = runGh): ReviewDeps {
+export function ghReviewDeps(run: GhRunner = runGh, git: GitRunner = runGit): ReviewDeps {
   return {
     async prHead(cwd, prNumber) {
       const out = gh(
@@ -255,6 +273,24 @@ export function ghReviewDeps(run: GhRunner = runGh): ReviewDeps {
         ['pr', 'diff', String(prNumber), '--color', 'never', '--allow-escape-sequences'],
         cwd,
       );
+    },
+    async prPatchIds(cwd, prNumber, shas) {
+      const base = gh(
+        run,
+        ['pr', 'view', String(prNumber), '--json', 'baseRefName', '-q', '.baseRefName'],
+        cwd,
+      ).trim();
+      const out = new Map<string, PatchFingerprint | null>();
+      if (!/^[A-Za-z0-9._][A-Za-z0-9._/-]*$/.test(base)) return out;
+      try {
+        // The base and the PR's heads, so each head and its merge base are in this clone. A failed
+        // fetch leaves what is there: a head that is missing then has no fingerprint.
+        git(['fetch', '--no-tags', 'origin', base, 'refs/pull/' + prNumber + '/head'], cwd);
+      } catch {
+        // Offline or no remote: fall through to what the clone has.
+      }
+      for (const sha of shas) out.set(sha, gitPatchFingerprint(cwd, 'origin/' + base, sha, git));
+      return out;
     },
     async prCommitMessages(cwd, prNumber) {
       const out = gh(run, ['pr', 'view', String(prNumber), '--json', 'commits'], cwd);
@@ -1002,6 +1038,38 @@ export async function shadowVerdictsFor(
   return verdictRows(projectRoot, taskId, prNumber, REVIEW_SHADOW_VERDICT_ACTION);
 }
 
+/**
+ * The verdicts recorded for one task on one PR as they read on {@link headSha} (T14908): a verdict
+ * recorded on an older head whose net diff equals this head's (a push that only merged main in) reads
+ * as on this head, with `carriedFrom` set, and the carry is audited. The stored rows are not changed.
+ *
+ * @param projectRoot - Project root.
+ * @param taskId - The task.
+ * @param prNumber - The PR.
+ * @param headSha - The PR head being judged.
+ * @param deps - GitHub and git access.
+ * @param opts - `record: false` carries without the audit row (a dry run).
+ * @task T14908
+ */
+export async function reviewVerdictsCarriedTo(
+  projectRoot: string,
+  taskId: string,
+  prNumber: number,
+  headSha: string,
+  deps: ReviewDeps = defaultReviewDeps,
+  opts: { record?: boolean } = {},
+): Promise<ReviewVerdict[]> {
+  return carryVerdictsForward(
+    projectRoot,
+    prNumber,
+    taskId,
+    await reviewVerdictsFor(projectRoot, taskId, prNumber),
+    headSha,
+    deps,
+    opts,
+  );
+}
+
 async function verdictRows(
   projectRoot: string,
   taskId: string,
@@ -1058,6 +1126,7 @@ export function judgeReviewVerdicts(
     reviewerIsAuthor(v.authors, v.reviewer) || v.authors.fallback !== undefined;
   const met: string[] = [];
   const gaps: ReviewGap[] = [];
+  const carried: ReviewCarry[] = [];
   for (const ac of acs) {
     const mine = verdicts.filter((v) => v.ac === ac);
     const head = mine
@@ -1099,6 +1168,15 @@ export function judgeReviewVerdicts(
               ),
           )
         : undefined;
+    // T14908: a verdict that reads on this head from an older one shows where it came from.
+    if (onHead?.carriedFrom !== undefined)
+      carried.push({
+        ac,
+        verdictId: onHead.id,
+        fromHeadSha: onHead.carriedFrom.headSha,
+        toHeadSha: headSha,
+        patchId: onHead.carriedFrom.patchId,
+      });
     const current = texts?.get(ac);
     const edited =
       onHead?.acTextSha256 !== undefined &&
@@ -1143,7 +1221,7 @@ export function judgeReviewVerdicts(
       );
     }
   }
-  return { headSha, met, gaps };
+  return { headSha, met, gaps, ...(carried.length > 0 ? { carried } : {}) };
 }
 
 /**
@@ -1267,7 +1345,7 @@ export async function checkPrReviews(
     const unknown = named?.some((a) => !all.includes(a));
     const narrowTo = unknown ? undefined : named;
     const acs = narrowTo === undefined ? all : all.filter((a) => narrowTo.includes(a));
-    const verdicts = await reviewVerdictsFor(projectRoot, taskId, prNumber);
+    const verdicts = await reviewVerdictsCarriedTo(projectRoot, taskId, prNumber, headSha, deps);
     const shadow = (await shadowVerdictsFor(projectRoot, taskId, prNumber)).filter(
       (v) => v.headSha === headSha,
     );

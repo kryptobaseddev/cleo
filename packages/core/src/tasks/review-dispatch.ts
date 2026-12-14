@@ -229,8 +229,10 @@ async function criteriaToReview(
   prNumber: number,
   headSha: string,
   shadow: boolean,
+  review: ReviewDeps,
+  record: boolean,
 ): Promise<string[]> {
-  const { currentAcTexts, judgeReviewVerdicts, reviewVerdictsFor, shadowVerdictsFor } =
+  const { currentAcTexts, judgeReviewVerdicts, reviewVerdictsCarriedTo, shadowVerdictsFor } =
     await import('./review-verdict.js');
   if (shadow) {
     const done = new Set(
@@ -240,8 +242,10 @@ async function criteriaToReview(
     );
     return acs.filter((ac) => !done.has(ac));
   }
+  // T14908: a verdict on an older head counts when the PR's net diff is unchanged; a dry run
+  // writes no audit row for it.
   const judged = judgeReviewVerdicts(
-    await reviewVerdictsFor(root, taskId, prNumber),
+    await reviewVerdictsCarriedTo(root, taskId, prNumber, headSha, review, { record }),
     acs,
     headSha,
     await currentAcTexts(root, taskId),
@@ -359,6 +363,8 @@ async function judgePr(
       pr.number,
       pr.headSha,
       ctx.mode === 'shadow',
+      ctx.deps.review,
+      ctx.execute,
     );
     if (acs.length === 0) continue;
     dispatches.push({

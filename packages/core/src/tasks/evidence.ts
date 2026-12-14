@@ -74,6 +74,7 @@ import {
   readCommitRevalidationEntry,
   writeCommitRevalidationEntry,
 } from './revalidation-cache.js';
+import type { ReviewDeps } from './review-verdict.js';
 import {
   present,
   readTestReport,
@@ -3392,16 +3393,17 @@ export async function reviewedDirectiveLinkage(
   headSha: string | undefined,
   storeRoot: string,
   taskId: string,
+  deps?: ReviewDeps,
 ): Promise<boolean> {
   if (!headSha) return false;
   const { parseMergeDirectives } = await import('./merge-close.js');
   const line = parseMergeDirectives(body).directives.find((d) => d.taskId === taskId);
   if (line === undefined) return false;
-  const { currentAcTexts, judgeReviewVerdicts, reviewVerdictsFor } = await import(
-    './review-verdict.js'
-  );
+  const { currentAcTexts, defaultReviewDeps, judgeReviewVerdicts, reviewVerdictsCarriedTo } =
+    await import('./review-verdict.js');
+  // T14908: a verdict on an older head counts when the PR's net diff is unchanged.
   const judged = judgeReviewVerdicts(
-    await reviewVerdictsFor(storeRoot, taskId, prNumber),
+    await reviewVerdictsCarriedTo(storeRoot, taskId, prNumber, headSha, deps ?? defaultReviewDeps),
     line.acs,
     headSha,
     await currentAcTexts(storeRoot, taskId),

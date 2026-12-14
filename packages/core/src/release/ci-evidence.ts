@@ -2162,11 +2162,14 @@ export function defaultFlakeFixProof(
     },
     async verdictBackedTask(taskId, pr, acs) {
       const { unverifiedCriteria } = await import('../tasks/merge-close.js');
-      const { currentAcTexts, reviewVerdictsFor } = await import('../tasks/review-verdict.js');
+      const { currentAcTexts, reviewVerdictsCarriedTo } = await import(
+        '../tasks/review-verdict.js'
+      );
       const { getTaskAccessor } = await import('../store/data-accessor.js');
       const task = await (await getTaskAccessor(storeRoot)).loadSingleTask(taskId);
       if (!task) return null;
-      const verdicts = await reviewVerdictsFor(storeRoot, taskId, pr.number);
+      // T14908: a verdict on an older head counts when the PR's net diff is unchanged.
+      const verdicts = await reviewVerdictsCarriedTo(storeRoot, taskId, pr.number, pr.headSha);
       const gaps = await unverifiedCriteria(
         verdicts,
         acs,
