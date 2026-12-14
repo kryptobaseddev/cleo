@@ -147,4 +147,65 @@ describe('ensureTaskAuthor (T14814 AC5)', () => {
     expect(proven.agentIds).toEqual(['vida-dev']);
     expect(proven.sessionIds).toEqual(['ses_w']);
   });
+
+  it('never records the review-request caller as author when the task has only a presumed assignee (T14887 AC3)', async () => {
+    await env.accessor.updateTaskFields('T001', { assignee: 'axiom-dev' });
+    const r = await ensureTaskAuthor(
+      env.tempDir,
+      { taskId: 'T001', prNumber: 7, trigger: 'review-request', namedReviewer: 'agentmbx-dev' },
+      deps({ caller: async () => ({ sessionId: 'ses_lead', agentId: 'lead-dev' }) }),
+    );
+    expect(r).toMatchObject({ recorded: false, reason: 'no-source' });
+    const task = await env.accessor.loadSingleTask('T001');
+    const rows = await env.accessor.queryAuditLog({
+      taskIds: ['T001'],
+      actions: CLAIM_AUTHOR_ACTIONS,
+    });
+    expect(reviewAuthors(task!, rows, [], {}).fallback).toBe('assignee');
+  });
+
+  it('still records the caller for review request when nothing, not even an assignee or filer, names an author (T14887)', async () => {
+    await env.accessor.updateTaskFields('T001', { assignee: 'axiom-dev' });
+    const r = await ensureTaskAuthor(
+      env.tempDir,
+      { taskId: 'T001', prNumber: 7, trigger: 'review-request', namedReviewer: 'agentmbx-dev' },
+      deps({
+        caller: async () => ({ sessionId: 'ses_lead', agentId: 'lead-dev' }),
+        branchOwner: () => ({ sessionId: 'ses_owner', agentId: 'vida-dev' }),
+      }),
+    );
+    expect(r).toMatchObject({ recorded: true, source: 'branch-owner', agentId: 'vida-dev' });
+    const a = await authors();
+    expect(a.agentIds).toEqual(['vida-dev']);
+    expect(a.agentIds).not.toContain('lead-dev');
+  });
+
+  it('publish records the publishing session as author when the task has none (T14887 AC4)', async () => {
+    const r = await ensureTaskAuthor(
+      env.tempDir,
+      { taskId: 'T001', prNumber: 7, trigger: 'publish' },
+      deps({ caller: async () => ({ sessionId: 'ses_pub', agentId: 'vida-dev' }) }),
+    );
+    expect(r).toMatchObject({ recorded: true, source: 'caller', agentId: 'vida-dev' });
+  });
+
+  it('publish never records its caller when the task has only a presumed assignee (T14887 AC3)', async () => {
+    await env.accessor.updateTaskFields('T001', { assignee: 'axiom-dev' });
+    const r = await ensureTaskAuthor(
+      env.tempDir,
+      { taskId: 'T001', prNumber: 7, trigger: 'publish' },
+      deps({ caller: async () => ({ sessionId: 'ses_pub', agentId: 'lead-dev' }) }),
+    );
+    expect(r).toMatchObject({ recorded: false, reason: 'no-source' });
+  });
+
+  it('publish and the review CLI are wired to record the author (T14887 AC4)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const here = new URL('.', import.meta.url);
+    const publish = readFileSync(new URL('../../worktree/publish.ts', here), 'utf8');
+    expect(publish).toContain("trigger: 'publish'");
+    const cli = readFileSync(new URL('../../../../cleo/src/cli/commands/review.ts', here), 'utf8');
+    expect(cli).toContain("trigger: 'review-packet'");
+    expect(cli).toContain("trigger: 'review-request'");
+  });
 });

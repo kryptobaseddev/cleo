@@ -146,7 +146,20 @@ export async function ensureTaskAuthor(
     const owner = deps.branchOwner(projectRoot, input.taskId);
     if (owner !== null && !isReviewer(owner.agentId)) pick = { source: 'branch-owner', ...owner };
   }
-  if (pick === null && input.trigger !== 'review-packet') {
+  // The caller is the weakest source. When the task has a presumed assignee or
+  // filer (T14850), verdicts on it are refused, so recording whoever ran
+  // `review request` would turn that into a proven author and let the real
+  // assignee review its own work (T14887 AC3). Only the trailer or the branch
+  // owner may replace a presumption.
+  const presumed =
+    pick === null &&
+    reviewAuthors(task, rows, [], {
+      createdRows: await accessor.queryAuditLog({
+        taskIds: [input.taskId],
+        actions: ['task_created'],
+      }),
+    }).fallback !== undefined;
+  if (pick === null && input.trigger !== 'review-packet' && !presumed) {
     const me = await deps.caller(projectRoot, env);
     // The caller is only the author when it is not the reviewer being named.
     if (me !== null && !isReviewer(me.agentId) && !(reviewer !== null && me.agentId === null)) {
