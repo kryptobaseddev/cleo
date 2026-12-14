@@ -143,6 +143,11 @@ export {
   readNexusBodyCapped,
 } from './nexus-jwks.js';
 export {
+  createNexusOrgSenderPolicy,
+  type NexusOrgKeySource,
+  type NexusOrgSenderPolicy,
+} from './nexus-org-sender.js';
+export {
   callTool,
   type McpServerOptions,
   startMcpServer,

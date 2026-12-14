@@ -44,6 +44,7 @@ import {
   nexusSignerFingerprint,
   parseNexusRelayKeyBindings,
 } from '../nexus-jwks.js';
+import { createNexusOrgSenderPolicy } from '../nexus-org-sender.js';
 
 const ORG = 'org-a';
 const PROJ = 'proj-1';
@@ -1125,52 +1126,162 @@ describe('G11 org-bound Nexus relay keys', () => {
     expect(await v.getSenderKeyBinding('nope')).toBeNull();
   });
 
-  it('verifiedCloudSigner(row, orgCheck): shared key ok anywhere; org key only for its org and host', async () => {
-    const v = verifiers();
-    const check = async (
-      k: ReturnType<typeof relayKey>,
-      expectedOrgId: string,
-      host = 'nexus-acme',
-    ) =>
-      verifiedCloudSigner(
-        realRow(k.sigKey, {}, { sig: { alg: 'ed25519', host, key: k.sigKey, value: 'c2ln' } }),
-        { expectedOrgId, keyBinding: await v.getSenderKeyBinding(k.sigKey) },
-      );
-    expect(await check(shared, 'org-a')).toMatchObject({ keyId: shared.sigKey });
-    expect(await check(acme, 'org-a')).toMatchObject({ keyId: acme.sigKey, host: 'nexus-acme' });
-    // org-b's key presented to an org-a host is refused.
-    expect(await check(other, 'org-a', 'nexus-other')).toBeNull();
-    // org-a's key, right org, but signing as another host is refused.
-    expect(await check(acme, 'org-a', 'nexus-evil')).toBeNull();
-    // A key no published entry names is refused when an org check is requested.
-    expect(
-      verifiedCloudSigner(realRow('unknown-fp'), { expectedOrgId: 'org-a', keyBinding: null }),
-    ).toBeNull();
-    // Without orgCheck the old behaviour is unchanged.
-    expect(verifiedCloudSigner(realRow(other.sigKey))).not.toBeNull();
+  const sigRow = (k: ReturnType<typeof relayKey>, host: string, id = 'm1') =>
+    realRow(
+      k.sigKey,
+      { id },
+      { id, from: 'cleo-rpc@' + host, sig: { alg: 'ed25519', host, key: k.sigKey, value: 'c2ln' } },
+    );
+  // org-b key with no slug: only its org differs from the host this test serves.
+  const otherNoSlug = relayKey('other-noslug');
+  const keysIso = [shared.jwk, bound(acme, 'org-a', 'acme'), bound(otherNoSlug, 'org-b')];
+  const verifiersIso = () =>
+    createNexusCleoRpcVerifiers({
+      nexusApiUrl: 'https://api.cleocode.dev',
+      fetch: jwksFetch(keysIso).fetch,
+    });
+
+  it('verifiedCloudSigner org check: a key bound to another org is refused when nothing else is wrong', async () => {
+    const v = verifiersIso();
+    const row = sigRow(otherNoSlug, 'nexus-acme'); // from and sig.host agree, so the pre-G11 checks pass
+    expect(verifiedCloudSigner(row)).toMatchObject({
+      keyId: otherNoSlug.sigKey,
+      host: 'nexus-acme',
+    });
+    const keyBinding = await v.getSenderKeyBinding(otherNoSlug.sigKey);
+    expect(verifiedCloudSigner(row, { expectedOrgId: 'org-a', keyBinding })).toBeNull();
+    // Control: the same row for the key's own org is accepted, so the org is the only reason above.
+    expect(verifiedCloudSigner(row, { expectedOrgId: 'org-b', keyBinding })).toMatchObject({
+      keyId: otherNoSlug.sigKey,
+    });
   });
 
-  it('end to end: an org-b key is dropped by an org-a listener, an org-a key and the shared key are replied', async () => {
-    const v = verifiers();
-    const { handler, calls } = fakeGateway();
-    const rows = [
-      realRow(acme.sigKey, { id: 'acme' }, { id: 'acme' }),
-      realRow(other.sigKey, { id: 'other' }, { id: 'other' }),
-      realRow(shared.sigKey, { id: 'shared' }, { id: 'shared' }),
-    ];
+  it('verifiedCloudSigner slug-host check: a per-org key signing as another host is refused when nothing else is wrong', async () => {
+    const v = verifiersIso();
+    const keyBinding = await v.getSenderKeyBinding(acme.sigKey);
+    expect(keyBinding).toEqual({ orgId: 'org-a', orgSlug: 'acme' });
+    const evil = sigRow(acme, 'nexus-evil'); // from and sig.host agree, org matches
+    expect(verifiedCloudSigner(evil)).not.toBeNull();
+    expect(verifiedCloudSigner(evil, { expectedOrgId: 'org-a', keyBinding })).toBeNull();
+    // Control: the key's own host is accepted.
+    expect(
+      verifiedCloudSigner(sigRow(acme, 'nexus-acme'), { expectedOrgId: 'org-a', keyBinding }),
+    ).toMatchObject({ host: 'nexus-acme' });
+  });
+
+  it('verifiedCloudSigner: the shared key is ok for any org and host; an unpublished key (null binding) is refused', async () => {
+    const v = verifiersIso();
+    const keyBinding = await v.getSenderKeyBinding(shared.sigKey);
+    for (const org of ['org-a', 'org-zzz']) {
+      expect(
+        verifiedCloudSigner(sigRow(shared, 'nexus-anything'), { expectedOrgId: org, keyBinding }),
+      ).toMatchObject({ keyId: shared.sigKey });
+    }
+    expect(
+      verifiedCloudSigner(sigRow(shared, 'nexus-acme'), {
+        expectedOrgId: 'org-a',
+        keyBinding: null,
+      }),
+    ).toBeNull();
+  });
+
+  it('getSenderKeyIds(org) alone refuses the org-b key (the listener accepts what the list holds)', async () => {
+    const v = verifiersIso();
+    expect(await v.getSenderKeyIds()).toContain(otherNoSlug.sigKey); // unfiltered holds it
+    expect(await v.getSenderKeyIds({ orgId: 'org-a' })).not.toContain(otherNoSlug.sigKey);
+  });
+
+  it('policy.senderKeyIdOf is the live check: it refuses the org-b row, keeps shared and org-a rows', async () => {
+    const policy = createNexusOrgSenderPolicy(verifiersIso(), { orgId: 'org-a' });
+    expect(await policy.senderKeyIdOf(sigRow(otherNoSlug, 'nexus-acme'))).toBeNull();
+    expect(await policy.senderKeyIdOf(sigRow(acme, 'nexus-acme'))).toBe(acme.sigKey);
+    expect(await policy.senderKeyIdOf(sigRow(shared, 'nexus-acme'))).toBe(shared.sigKey);
+    expect(await policy.senderKeyIdOf(sigRow(acme, 'nexus-evil'))).toBeNull(); // slug host
+    expect(await policy.senderKeyIdOf(realRow('not-published-fp'))).toBeNull();
+  });
+
+  it('pins honour the org filter: a pinned key published for another org is refused; an unpublished pin is trusted; the list is the pins', async () => {
+    const stranger = relayKey('stranger');
+    const policy = createNexusOrgSenderPolicy(verifiersIso(), {
+      orgId: 'org-a',
+      pins: [otherNoSlug.sigKey, acme.sigKey, stranger.sigKey],
+    });
+    expect(await policy.allowedSenderKeyIds()).toEqual([
+      otherNoSlug.sigKey,
+      acme.sigKey,
+      stranger.sigKey,
+    ]);
+    expect(await policy.senderKeyIdOf(sigRow(otherNoSlug, 'nexus-acme'))).toBeNull();
+    expect(await policy.keyIdForOrg(otherNoSlug.sigKey)).toBeNull();
+    expect(await policy.senderKeyIdOf(sigRow(acme, 'nexus-acme'))).toBe(acme.sigKey);
+    expect(await policy.senderKeyIdOf(sigRow(stranger, 'nexus-acme'))).toBe(stranger.sigKey);
+    expect(await policy.keyIdForOrg(stranger.sigKey)).toBe(stranger.sigKey);
+    // An unpinned unpublished key is still refused.
+    expect(await policy.senderKeyIdOf(sigRow(relayKey('x'), 'nexus-acme'))).toBeNull();
+  });
+
+  it('a key-set outage while checking a pin throws (the mail is retried), it does not trust the pin unchecked', async () => {
+    const f = jwksFetch(keysIso);
+    const v = createNexusCleoRpcVerifiers({
+      nexusApiUrl: 'https://api.cleocode.dev',
+      fetch: f.fetch,
+    });
+    f.state.down = true;
+    const policy = createNexusOrgSenderPolicy(v, { orgId: 'org-a', pins: [acme.sigKey] });
+    await expect(policy.senderKeyIdOf(sigRow(acme, 'nexus-acme'))).rejects.toThrow();
+  });
+
+  const runListener = async (
+    rows: AgentMbxRpcMessageRow[],
+    o: { mailboxCheck: boolean; filteredList: boolean },
+  ) => {
+    const v = verifiersIso();
+    const policy = createNexusOrgSenderPolicy(v, { orgId: 'org-a' });
+    const { handler } = fakeGateway();
     const box = coreBox(rows);
     const stats = await startCleoRpcHostListener({
-      mailbox: createAgentMbxCoreRpcMailbox(box.mbx),
+      mailbox: createAgentMbxCoreRpcMailbox(
+        box.mbx,
+        o.mailboxCheck ? { senderKeyIdOf: policy.senderKeyIdOf } : {},
+      ),
       handler: rpcHandler(handler, {
-        allowedSenderKeyIds: () => v.getSenderKeyIds({ orgId: 'org-a' }),
+        allowedSenderKeyIds: o.filteredList
+          ? policy.allowedSenderKeyIds
+          : () => v.getSenderKeyIds(),
       }),
       expectedSender: NEXUS,
       concurrency: 1,
       maxPolls: 1,
       sleep: noSleep,
     }).done;
+    return { stats, replied: box.sent.map((s) => s.replyTo).sort() };
+  };
+  const e2eRows = () => [
+    sigRow(acme, 'nexus-acme', 'acme'),
+    sigRow(otherNoSlug, 'nexus-acme', 'other'),
+    sigRow(shared, 'nexus-acme', 'shared'),
+  ];
+
+  it('end to end, mailbox check only: the unfiltered key list holds the org-b key, so only the live check drops it', async () => {
+    const { stats, replied } = await runListener(e2eRows(), {
+      mailboxCheck: true,
+      filteredList: false,
+    });
     expect(stats).toMatchObject({ replied: 2, dropped: 1 });
-    expect(calls).toHaveLength(2);
-    expect(box.sent.map((s) => s.replyTo).sort()).toEqual(['acme', 'shared']);
+    expect(replied).toEqual(['acme', 'shared']);
+  });
+
+  it('end to end, key-list filter only: without the live check, the org-filtered list alone drops the org-b key', async () => {
+    const { stats, replied } = await runListener(e2eRows(), {
+      mailboxCheck: false,
+      filteredList: true,
+    });
+    expect(stats).toMatchObject({ replied: 2, dropped: 1 });
+    expect(replied).toEqual(['acme', 'shared']);
+  });
+
+  it('end to end, neither: the org-b key is replied (this is the hole G11 closes)', async () => {
+    const { stats } = await runListener(e2eRows(), { mailboxCheck: false, filteredList: false });
+    expect(stats).toMatchObject({ replied: 3, dropped: 0 });
   });
 });

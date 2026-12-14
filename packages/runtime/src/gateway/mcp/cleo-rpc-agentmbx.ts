@@ -92,7 +92,7 @@ export interface AgentMbxRpcCoreMailbox {
 /** Options for {@link createAgentMbxCoreRpcMailbox}. */
 export interface AgentMbxCoreRpcMailboxOptions {
   /** Override sender-key extraction (must return only a VERIFIED key id). */
-  senderKeyIdOf?: (row: AgentMbxRpcMessageRow) => string | null;
+  senderKeyIdOf?: (row: AgentMbxRpcMessageRow) => string | null | Promise<string | null>;
 }
 
 /** AgentMBX idempotency keys are 1-100 characters. */
@@ -219,7 +219,7 @@ export function createAgentMbxCoreRpcMailbox(
       return {
         body: typeof message.body === 'string' ? message.body : '',
         thread: message.thread ?? null,
-        senderKeyId: keyOf(message),
+        senderKeyId: await keyOf(message),
       };
     },
     async reply(input: CleoRpcReplyInput): Promise<{ id: string }> {
