@@ -31,7 +31,15 @@ vi.mock('node:v8', async (importOriginal) => {
 });
 
 import { getTaskAccessor } from '../../store/data-accessor.js';
-import { sessionFind, sessionList, sessionShow } from '../engine-ops.js';
+import {
+  sessionArchive,
+  sessionFind,
+  sessionGc,
+  sessionList,
+  sessionShow,
+  sessionStats,
+  sessionSwitch,
+} from '../engine-ops.js';
 
 const MB = 1024 * 1024;
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -109,6 +117,20 @@ describe('session commands keep E_HEAP_PRESSURE (T14856)', () => {
   it('session show returns E_HEAP_PRESSURE, not E_NOT_INITIALIZED', async () => {
     pressure();
     const r = (await sessionShow(tempDir, 'ses_t14856_cli_0003')) as unknown as Failed;
+    expect(r.success).toBe(false);
+    expect(r.error.code).toBe('E_HEAP_PRESSURE');
+    expect(r.error.fix).toContain('cleo session archive');
+  });
+
+  it.each([
+    ['session gc', (root: string) => sessionGc(root, { dryRun: true })],
+    ['session gc (apply)', (root: string) => sessionGc(root, {})],
+    ['session archive', (root: string) => sessionArchive(root)],
+    ['session stats', (root: string) => sessionStats(root)],
+    ['session switch', (root: string) => sessionSwitch(root, 'ses_t14856_cli_0003')],
+  ])('%s returns E_HEAP_PRESSURE with the archive fix', async (_name, call) => {
+    pressure();
+    const r = (await call(tempDir)) as unknown as Failed;
     expect(r.success).toBe(false);
     expect(r.error.code).toBe('E_HEAP_PRESSURE');
     expect(r.error.fix).toContain('cleo session archive');

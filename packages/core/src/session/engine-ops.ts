@@ -140,6 +140,9 @@ function toEngineError<T>(
 ): EngineResult<T> {
   if (typeof err === 'string') return engineError<T>(fallbackCode, err);
   if (err === null || typeof err !== 'object') return engineError<T>(fallbackCode, String(err));
+  // T14856: a CleoError keeps its own codeName (E_HEAP_PRESSURE, ...) and exit code.
+  if (err instanceof CleoError)
+    return cleoErrorToEngineResult<T>(err, fallbackCode, fallbackMessage);
 
   const e = err as {
     code?: number;
@@ -1225,10 +1228,7 @@ export async function sessionGc(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 
@@ -1526,10 +1526,7 @@ export async function sessionArchive(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 
