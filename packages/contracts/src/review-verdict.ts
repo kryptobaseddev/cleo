@@ -97,6 +97,12 @@ export interface ReviewVerdict {
    * `review.shadow-verdict`, and never counted toward a merge.
    */
   shadow?: true;
+  /**
+   * Set only on a verdict a review check carried to the current head (T14880): the head it was
+   * recorded on, when the PR has since only merged its base and its own diff is unchanged.
+   * Never stored; a check derives it.
+   */
+  carriedFrom?: string;
   /** ISO-8601 time it was recorded. */
   createdAt: string;
 }

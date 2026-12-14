@@ -185,7 +185,26 @@ export interface ReviewDeps {
   prCommitMessages(cwd: string, prNumber: number): Promise<string[] | null>;
   /** The PR's body, or null when it cannot be read (T14825: `review approve` reads the tasks it names; T14830: its Closes: line says which criteria the PR claims). */
   prBody?(cwd: string, prNumber: number): Promise<string | null>;
+  /**
+   * Every commit on the PR with its parents, or null when they cannot be read (T14880).
+   * Only {@link checkPrReviews} asks for it, to carry verdicts across a clean merge of the base.
+   */
+  prCommitGraph?(cwd: string, prNumber: number): Promise<PrCommit[] | null>;
 }
+
+/** One commit on a PR and its parents (T14880). */
+export interface PrCommit {
+  /** The commit sha. */
+  sha: string;
+  /** Its parent shas, first parent first. */
+  parents: string[];
+}
+
+/**
+ * GitHub lists at most 250 commits for a PR, so a PR at that size cannot prove its graph is
+ * whole and carries nothing forward (T14880).
+ */
+export const PR_COMMIT_GRAPH_LIMIT = 250;
 
 /** Runs `gh` with arguments in a work tree and returns its stdout; throws on failure. */
 export type GhRunner = (args: string[], cwd: string) => string;
@@ -255,6 +274,36 @@ export function ghReviewDeps(run: GhRunner = runGh): ReviewDeps {
         ['pr', 'diff', String(prNumber), '--color', 'never', '--allow-escape-sequences'],
         cwd,
       );
+    },
+    async prCommitGraph(cwd, prNumber) {
+      const out = gh(
+        run,
+        [
+          'api',
+          `repos/{owner}/{repo}/pulls/${prNumber}/commits?per_page=100`,
+          '--paginate',
+          '--jq',
+          '.[] | {sha: .sha, parents: [.parents[].sha]} | tojson',
+        ],
+        cwd,
+      );
+      const commits: PrCommit[] = [];
+      for (const line of out.split('\n')) {
+        if (line.trim() === '') continue;
+        try {
+          const c = JSON.parse(line) as { sha?: unknown; parents?: unknown };
+          if (
+            typeof c.sha !== 'string' ||
+            !Array.isArray(c.parents) ||
+            !c.parents.every((p) => typeof p === 'string')
+          )
+            return null;
+          commits.push({ sha: c.sha, parents: c.parents as string[] });
+        } catch {
+          return null;
+        }
+      }
+      return commits;
     },
     async prCommitMessages(cwd, prNumber) {
       const out = gh(run, ['pr', 'view', String(prNumber), '--json', 'commits'], cwd);
@@ -1033,8 +1082,103 @@ export function compareShadowVerdicts(
   });
 }
 
+/**
+ * Whether the only PR commits added between `fromHead` and `toHead` are merges of the base
+ * (T14880): `fromHead` is still on the PR and an ancestor of `toHead`, and every PR commit that
+ * is not an ancestor of `fromHead` is a merge commit with exactly one parent on the PR (its own
+ * side) and every other parent outside the PR (the base it merged in). Anything else, or a graph
+ * at {@link PR_COMMIT_GRAPH_LIMIT}, is false: the caller fails closed.
+ *
+ * @param commits - The PR's commits ({@link ReviewDeps.prCommitGraph}).
+ * @param fromHead - The head a verdict was recorded on.
+ * @param toHead - The PR's current head.
+ */
+export function onlyBaseMergesSince(
+  commits: readonly PrCommit[],
+  fromHead: string,
+  toHead: string,
+): boolean {
+  if (commits.length === 0 || commits.length >= PR_COMMIT_GRAPH_LIMIT) return false;
+  const bySha = new Map(commits.map((c) => [c.sha, c]));
+  if (fromHead === toHead || !bySha.has(fromHead) || !bySha.has(toHead)) return false;
+  const ancestorsOf = (start: string): Set<string> => {
+    const seen = new Set<string>();
+    const stack = [start];
+    while (stack.length > 0) {
+      const sha = stack.pop() as string;
+      if (seen.has(sha) || !bySha.has(sha)) continue;
+      seen.add(sha);
+      stack.push(...(bySha.get(sha)?.parents ?? []));
+    }
+    return seen;
+  };
+  const before = ancestorsOf(fromHead);
+  const now = ancestorsOf(toHead);
+  if (!now.has(fromHead)) return false;
+  const added = [...now].filter((sha) => !before.has(sha));
+  if (added.length === 0) return false;
+  return added.every((sha) => {
+    const parents = bySha.get(sha)?.parents ?? [];
+    if (parents.length < 2) return false;
+    const onPr = parents.filter((p) => bySha.has(p));
+    return onPr.length === 1 && parents.length - onPr.length >= 1;
+  });
+}
+
+/** A verdict carried from an earlier head to the current one ({@link checkPrReviews}, T14880). */
+export interface CarriedVerdict {
+  /** The criterion. */
+  ac: string;
+  /** The verdict id. */
+  verdictId: string;
+  /** The head it was recorded on. */
+  from: string;
+}
+
+/**
+ * The verdicts on earlier heads that still hold on `headSha` (T14880): those whose head is
+ * followed on the PR only by merges of the base ({@link onlyBaseMergesSince}) and whose
+ * packet, rebuilt now under the old head, hashes the same, so the PR's own merge-base diff
+ * and criteria are unchanged. They come back as copies on `headSha` with `carriedFrom`.
+ * Any read failure carries nothing.
+ */
+async function carriedVerdicts(
+  projectRoot: string,
+  prNumber: number,
+  taskId: string,
+  headSha: string,
+  verdicts: readonly ReviewVerdict[],
+  deps: ReviewDeps,
+  graph: () => Promise<PrCommit[] | null>,
+): Promise<ReviewVerdict[]> {
+  const older = [...new Set(verdicts.map((v) => v.headSha))].filter((h) => h !== headSha);
+  if (older.length === 0 || !deps.prCommitGraph) return [];
+  const commits = await graph();
+  if (commits === null) return [];
+  const heads = older.filter((h) => onlyBaseMergesSince(commits, h, headSha));
+  if (heads.length === 0) return [];
+  let packet: ReviewPacket;
+  try {
+    packet = await buildReviewPacket(projectRoot, prNumber, taskId, deps);
+  } catch {
+    return [];
+  }
+  if (packet.headSha !== headSha) return [];
+  const carried: ReviewVerdict[] = [];
+  for (const from of heads) {
+    const rebuilt = packetHash(from, taskId, packet.acs, packet.diff);
+    for (const v of verdicts) {
+      if (v.headSha !== from || v.packetSha256 !== rebuilt) continue;
+      carried.push({ ...v, headSha, carriedFrom: from });
+    }
+  }
+  return carried;
+}
+
 /** One task's review state on a PR head ({@link checkPrReviews}). */
 export interface PrReviewCheck extends ReviewJudgement {
+  /** Verdicts carried from an earlier head across a clean merge of the base (T14880). */
+  carried?: CarriedVerdict[];
   /** The task. */
   taskId: string;
   /** Each `unmet` on the head a later `met` answered, and by whom (T14137). */
@@ -1072,7 +1216,8 @@ export function reviewAnswers(verdicts: readonly ReviewVerdict[], headSha: strin
  * criteria a non-author verdict proves met on the PR's current head, and why
  * the rest are not (missing, unmet, or reviewed on an older head). A push
  * after review makes every verdict stale here, while the author can still
- * fix it in the same PR.
+ * fix it in the same PR, except a clean merge of the base that leaves the PR's own diff and
+ * criteria unchanged: those verdicts are carried forward and listed in `carried` (T14880).
  *
  * @param projectRoot - Project root.
  * @param prNumber - The PR.
@@ -1110,6 +1255,18 @@ export async function checkPrReviews(
         claimed = new Map(directives.filter((d) => d.acs.length > 0).map((d) => [d.taskId, d.acs]));
     }
   }
+  // T14880: read the PR's commit graph once, and only when some verdict is on an older head.
+  let graphRead: Promise<PrCommit[] | null> | undefined;
+  const graph = (): Promise<PrCommit[] | null> => {
+    graphRead ??= (async () => {
+      try {
+        return (await deps.prCommitGraph?.(projectRoot, prNumber)) ?? null;
+      } catch {
+        return null;
+      }
+    })();
+    return graphRead;
+  };
   for (const taskId of taskIds) {
     const all = [...(await accessor.getAcRows(taskId))]
       .sort((a, b) => a.ordinal - b.ordinal)
@@ -1120,7 +1277,17 @@ export async function checkPrReviews(
     const unknown = named?.some((a) => !all.includes(a));
     const narrowTo = unknown ? undefined : named;
     const acs = narrowTo === undefined ? all : all.filter((a) => narrowTo.includes(a));
-    const verdicts = await reviewVerdictsFor(projectRoot, taskId, prNumber);
+    const recorded = await reviewVerdictsFor(projectRoot, taskId, prNumber);
+    const carried = await carriedVerdicts(
+      projectRoot,
+      prNumber,
+      taskId,
+      headSha,
+      recorded,
+      deps,
+      graph,
+    );
+    const verdicts = [...recorded, ...carried];
     const shadow = (await shadowVerdictsFor(projectRoot, taskId, prNumber)).filter(
       (v) => v.headSha === headSha,
     );
@@ -1147,6 +1314,13 @@ export async function checkPrReviews(
       ...judged,
       answered: reviewAnswers(verdicts, headSha).filter((a) => acs.includes(a.ac)),
       notClaimed: all.filter((a) => !acs.includes(a)),
+      ...(carried.length > 0
+        ? {
+            carried: carried
+              .filter((v) => acs.includes(v.ac))
+              .map((v) => ({ ac: v.ac, verdictId: v.id, from: v.carriedFrom as string })),
+          }
+        : {}),
       ...(shadow.length > 0
         ? {
             shadow: compareShadowVerdicts(

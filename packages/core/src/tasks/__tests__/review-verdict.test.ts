@@ -29,6 +29,8 @@ import {
   ghReviewDeps,
   identityKey,
   judgeReviewVerdicts,
+  onlyBaseMergesSince,
+  type PrCommit,
   type ReviewDeps,
   recordReviewVerdict,
   reviewAuthors,
@@ -1434,5 +1436,157 @@ describe('identityKey (T14850 B5)', () => {
     expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: 'CleoDev@mac' })).toBe(true);
     expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: null })).toBe(false);
     expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: 'agentmbx-dev' })).toBe(false);
+  });
+});
+
+describe('verdicts carry forward across a clean merge of the base (T14880)', () => {
+  const BASE0 = '0'.repeat(40);
+  const MAIN1 = '1'.repeat(40);
+  const EXTRA = 'c'.repeat(40);
+  const REWRITTEN = 'd'.repeat(40);
+  const cleanMerge: PrCommit[] = [
+    { sha: HEAD, parents: [BASE0] },
+    { sha: NEXT, parents: [HEAD, MAIN1] },
+  ];
+  const withGraph = (
+    head: string,
+    graph: PrCommit[] | null | 'throws',
+    diff = DIFF,
+  ): ReviewDeps => ({
+    ...stubGh([head], diff),
+    prCommitGraph: async () => {
+      if (graph === 'throws') throw new Error('gh api failed');
+      return graph;
+    },
+  });
+  const reviewOnHead = async (): Promise<void> => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: null,
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    for (const [ac, verdict] of [
+      ['AC1', 'met'],
+      ['AC2', 'met'],
+    ] as const) {
+      await recordReviewVerdict(
+        env.tempDir,
+        {
+          prNumber: 7,
+          taskId: 'T001',
+          ac,
+          verdict,
+          reason: 'implemented',
+          packetSha256: packet.packetSha256,
+        },
+        { deps: stubGh([HEAD]) },
+      );
+    }
+  };
+
+  it('a merge of main that leaves the PR diff unchanged keeps the verdicts, marked carriedFrom', async () => {
+    await reviewOnHead();
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      deps: withGraph(NEXT, cleanMerge),
+    });
+    expect(check).toMatchObject({ headSha: NEXT, met: ['AC1', 'AC2'], gaps: [] });
+    expect(check?.carried?.map((c) => [c.ac, c.from])).toEqual([
+      ['AC1', HEAD],
+      ['AC2', HEAD],
+    ]);
+    // Nothing is written: the stored verdicts are still on the old head.
+    expect((await reviewVerdictsFor(env.tempDir, 'T001', 7)).every((v) => v.headSha === HEAD)).toBe(
+      true,
+    );
+  });
+
+  it('an ordinary commit after the merge leaves every verdict stale', async () => {
+    await reviewOnHead();
+    const graph = [...cleanMerge, { sha: EXTRA, parents: [NEXT] }];
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      deps: withGraph(EXTRA, graph),
+    });
+    expect(check?.met).toEqual([]);
+    expect(check?.gaps.map((g) => g.kind)).toEqual(['stale', 'stale']);
+    expect(check?.carried).toBeUndefined();
+  });
+
+  it('a merge whose resolution changes the PR diff leaves every verdict stale', async () => {
+    await reviewOnHead();
+    const changed = DIFF.replace('items.slice(0, opts.limit)', 'items.slice(0, opts.limit ?? 10)');
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      deps: withGraph(NEXT, cleanMerge, changed),
+    });
+    expect(check?.met).toEqual([]);
+    expect(check?.gaps.map((g) => g.kind)).toEqual(['stale', 'stale']);
+  });
+
+  it('a force-push that drops the verdict head leaves every verdict stale', async () => {
+    await reviewOnHead();
+    const rewritten: PrCommit[] = [
+      { sha: REWRITTEN, parents: [BASE0] },
+      { sha: NEXT, parents: [REWRITTEN, MAIN1] },
+    ];
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      deps: withGraph(NEXT, rewritten),
+    });
+    expect(check?.gaps.map((g) => g.kind)).toEqual(['stale', 'stale']);
+  });
+
+  it('an unreadable commit graph, or deps without one, fail closed', async () => {
+    await reviewOnHead();
+    for (const deps of [withGraph(NEXT, null), withGraph(NEXT, 'throws'), stubGh([NEXT])]) {
+      const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], { deps });
+      expect(check?.gaps.map((g) => g.kind)).toEqual(['stale', 'stale']);
+    }
+  });
+
+  it('an edited criterion is not carried', async () => {
+    await reviewOnHead();
+    // Rewriting a criterion changes the packet, so no verdict hashes the same under the old head.
+    await env.accessor.transaction(async (tx) => {
+      await tx.deleteAcRowsForTask('T001');
+      await tx.insertAcRows(
+        [
+          'list accepts a limit option and returns at most that many items',
+          'a negative limit is rejected with E_VALIDATION and a hint',
+        ].map((text, i) => ({
+          id: randomUUID(),
+          taskId: 'T001',
+          ordinal: i + 1,
+          text,
+          kind: 'text' as const,
+          sourceKey: `direct:${i + 1}`,
+          targetTaskId: null,
+          projection: 'legacy',
+        })),
+      );
+    });
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      acs: ['AC1', 'AC2'],
+      deps: withGraph(NEXT, cleanMerge),
+    });
+    expect(check?.carried).toBeUndefined();
+  });
+
+  it('onlyBaseMergesSince: only merges whose other parent is off the PR count', () => {
+    expect(onlyBaseMergesSince(cleanMerge, HEAD, NEXT)).toBe(true);
+    // A merge of another PR commit (both parents on the PR) is not a base merge.
+    const branchMerge: PrCommit[] = [
+      { sha: HEAD, parents: [BASE0] },
+      { sha: EXTRA, parents: [BASE0] },
+      { sha: NEXT, parents: [HEAD, EXTRA] },
+    ];
+    expect(onlyBaseMergesSince(branchMerge, HEAD, NEXT)).toBe(false);
+    expect(onlyBaseMergesSince(cleanMerge, NEXT, HEAD)).toBe(false);
+    expect(onlyBaseMergesSince(cleanMerge, HEAD, HEAD)).toBe(false);
+    expect(onlyBaseMergesSince([], HEAD, NEXT)).toBe(false);
+    const huge: PrCommit[] = Array.from({ length: 250 }, (_, i) => ({
+      sha: i.toString(16).padStart(40, 'e'),
+      parents: [],
+    }));
+    expect(onlyBaseMergesSince([...huge, ...cleanMerge], HEAD, NEXT)).toBe(false);
   });
 });
