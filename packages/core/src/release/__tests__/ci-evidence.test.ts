@@ -4021,7 +4021,10 @@ describe('resolveCiEvidenceAtom', () => {
         expect(fetched).toEqual(expect.arrayContaining([CUR, PREV]));
       });
 
-      it('a commit stepped past that was cancelled, not filter-skipped, refuses naming it and the route', async () => {
+      it('a commit stepped past that was cancelled, not filter-skipped, lets the earlier green descendant stand in (T14893)', async () => {
+        // Before T14893 this refused. A cancelled run decided nothing and
+        // cannot go red, so the green run on LATER, which contains the merge
+        // commit, stands in even though release.yml changed after it.
         const r = await onCurrentHead(
           {
             [CUR]: filterSkipped(CUR),
@@ -4030,27 +4033,17 @@ describe('resolveCiEvidenceAtom', () => {
           },
           { changedBetween: releaseOnly },
         ).run;
-        expect(r.ok).toBe(false);
-        expect(!r.ok && r.reason).toMatch(
-          /commit 888888888888 decided nothing: CI: cancelled on 888888888888; 777777777777\.\.999999999999 changes \.github\/workflows\/release\.yml.*tool:test-affected/,
-        );
-        expect(!r.ok && r.reason).not.toMatch(/wait for HEAD/);
-        // HEAD's own run is complete with its gate jobs skipped: waiting cannot help.
-        expect(!r.ok && r.reason).toMatch(
-          /HEAD 999999999999's push run is complete and its required checks are green but the gates' jobs did not run \(job Unit Tests \(ubuntu-latest, shard 1\): skipped on 999999999999.*so waiting for it will not help/,
-        );
+        expect(r.ok, JSON.stringify(r)).toBe(true);
+        expect(r.ok && r.atom.kind === 'ci' && r.atom.descendantSha).toBe(LATER);
       });
 
-      it('gate jobs cancelled on HEAD: the reason names them and the route, never "no completed push run"', async () => {
+      it('gate jobs cancelled on HEAD: the green parent stands in (T14893)', async () => {
         const r = await onCurrentHead(
           { [CUR]: filterSkipped(CUR, 'cancelled'), [PREV]: onSha(PREV) },
           { changedBetween: releaseOnly },
         ).run;
-        expect(r.ok).toBe(false);
-        expect(!r.ok && r.reason).toMatch(
-          /commit 999999999999 decided nothing: its required checks are green but the gates' jobs did not run \(job Unit Tests \(ubuntu-latest, shard 1\): cancelled on 999999999999.*tool:test-affected/,
-        );
-        expect(!r.ok && r.reason).not.toMatch(/no completed push run|wait for HEAD/);
+        expect(r.ok, JSON.stringify(r)).toBe(true);
+        expect(r.ok && r.atom.kind === 'ci' && r.atom.descendantSha).toBe(PREV);
       });
 
       it('a later run with its gate jobs skipped is named when the descendant walk finds no stand-in', async () => {
@@ -4453,6 +4446,65 @@ describe('resolveCiEvidenceAtom', () => {
       });
       expect(green).toEqual({ ok: true });
       expect(asked).toEqual([CUR, HEAD]);
+    });
+  });
+
+  describe('a later green main run that is not the tip stands in when the tip was cancelled (T14893)', () => {
+    const CI_WORKFLOW = '.github/workflows/ci.yml';
+    const LATER = '7'.repeat(40);
+    const CUR = '9'.repeat(40);
+    const scopedPr: PrAtomResolution = { ...merged, changedPaths: ['packages/a/src/x.ts'] };
+    const onSha = (sha: string, patch: Partial<CommitCheck> = {}) =>
+      allGreen.map((c) => ({ ...c, headSha: sha, event: 'push', ...patch }));
+    const cancelled = (sha: string) =>
+      onSha(sha).map((c) =>
+        c.workflowPath === CI_WORKFLOW ? { ...c, conclusion: 'cancelled' } : c,
+      );
+    const cancelledMerge = allGreen.map((c) =>
+      c.workflowPath === CI_WORKFLOW ? { ...c, conclusion: 'cancelled' } : c,
+    );
+    beforeEach(() => writeContext(optedIn));
+
+    function shape(
+      byCommit: Record<string, CommitCheck[]>,
+      descends: (sha: string) => boolean = (sha) => sha === LATER || sha === CUR,
+      extra: Partial<ResolveCiEvidenceOptions> = {},
+    ) {
+      return resolve({
+        context: context('T1', ['testsPassed', 'qaPassed']),
+        resolvePr: async () => scopedPr,
+        workspaceWideReason: async () => null,
+        fetchChecks: async (sha) => ({
+          ok: true,
+          checks: sha === MERGE ? cancelledMerge : sha === HEAD ? onHead : (byCommit[sha] ?? []),
+        }),
+        firstParentOf: (sha) => (sha === CUR ? LATER : sha === LATER ? MERGE : null),
+        listDescendants: () => [LATER, CUR],
+        isAncestor: (a, d) => a === MERGE && descends(d),
+        touchingCommits: () => [{ sha: CUR, parents: 2 }],
+        missingPrHunk: () => null,
+        defaultBranchHead: () => CUR,
+        // Later merges changed code, so the earlier run does not test the tip.
+        changedBetween: () => ['packages/b/src/y.ts'],
+        ...extra,
+      });
+    }
+
+    it('tip cancelled by a later merge, earlier descendant green, code changed since: accepted', async () => {
+      const r = await shape({ [CUR]: cancelled(CUR), [LATER]: onSha(LATER) });
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      const atom = r.ok && r.atom.kind === 'ci' ? r.atom : null;
+      expect(atom?.descendantSha).toBe(LATER);
+    });
+
+    it('every later run cancelled and none green: refused (fail closed)', async () => {
+      const r = await shape({ [CUR]: cancelled(CUR), [LATER]: cancelled(LATER) });
+      expect(r.ok).toBe(false);
+    });
+
+    it('a green later commit that does not contain the merge commit: refused', async () => {
+      const r = await shape({ [CUR]: cancelled(CUR), [LATER]: onSha(LATER) }, () => false);
+      expect(r.ok).toBe(false);
     });
   });
 

@@ -2982,7 +2982,14 @@ export async function findGreenCurrentHead(
       const testInput = moved.find((p) => !isCiDocumentPath(p));
       // Every commit stepped past had its gates' jobs skipped by CI's own
       // change filter, so nothing it changed is a test input (T14177).
-      if (testInput && blocking) {
+      // T14893: a commit stepped past whose run was cancelled or skipped (a
+      // later merge superseded it) decided nothing and cannot go red, so an
+      // earlier green descendant still stands in even when the commits after
+      // it changed test inputs. A commit whose run has not started or is
+      // pending still blocks, as before.
+      const steppedPastSuperseded =
+        blocking !== undefined && /: (cancelled|skipped) on /.test(blocking.why.undecided);
+      if (testInput && blocking && !steppedPastSuperseded) {
         const range = `${sha.slice(0, 12)}..${head.slice(0, 12)} changes ${testInput}, so an earlier run does not test HEAD${headSkipped(head, headWhy)}`;
         return {
           ok: false,
