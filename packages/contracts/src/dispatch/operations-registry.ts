@@ -1401,6 +1401,7 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description:
           'Filter results to observations produced by the named agent (T418 mental models)',
+        cli: { flag: '--agent <name>' },
       },
       { name: 'lessons', type: 'boolean', required: false, description: 'Lessons only' },
     ] satisfies ParamDef[],
@@ -2079,6 +2080,13 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description: 'Record a shadow verdict that never counts toward a merge',
+      },
+      {
+        name: 'agent',
+        type: 'string',
+        required: false,
+        description:
+          "The reviewing agent's id. Over cleo-rpc it is the authenticated caller's label and must equal it; omitted, the verdict uses the bound session's own agent handle",
       },
     ] satisfies ParamDef[],
     mcpExposed: true,

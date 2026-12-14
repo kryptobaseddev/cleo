@@ -119,11 +119,9 @@ export const NEXUS_ACCOUNT_ERROR_CODES = [
   /** Several of the account's projects have that name or label; the error lists them. */
   'E_NEXUS_PROJECT_AMBIGUOUS',
   // Device credential rotation (`cleo cloud rotate`, E8, T14873).
-  /** E8 answered 409 rotation-conflict: another copy of this credential already rotated it. */
-  'E_NEXUS_ROTATION_CONFLICT',
   /**
-   * The current credential is no longer accepted and the pending one cannot be confirmed through E8;
-   * the pending credential is kept, never dropped while it may be the device's only live one.
+   * The current credential is no longer accepted and the pending one could not be checked (no answer);
+   * the pending credential is kept, never dropped while it may be the device's only live one (T14881).
    */
   'E_NEXUS_ROTATION_UNCONFIRMED',
 ] as const;

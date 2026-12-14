@@ -221,7 +221,7 @@ const unsavedCommand = defineCommand({
     if (args.json) {
       const out =
         args.out ?? join(resolveStoreCleoDir(roots[0] ?? resolveOrCwd()), 'audit', 'unsaved.json');
-      writeUnsavedSnapshot(out, reports);
+      writeUnsavedSnapshot(out, reports, errors);
     }
     if (errors.length > 0) process.exitCode = 2;
     else if (total > 0) process.exitCode = 1;

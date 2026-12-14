@@ -476,14 +476,13 @@ function checkLafsNapi(): DependencyCheckResult {
  * worktree lock refuses with E_WORKTREE_LOCKED. This names the rebuild command instead of
  * leaving the operator to read a lock error.
  *
- * @param status - The addon status; the default loads this install's addon.
- * @returns The dependency result.
- */
-/**
  * worktree-napi stays a "feature" dependency on purpose (T14861 review): a stale or missing
  * addon is reported as a doctor warning with the rebuild command, never as a failed required
  * dependency, because only worktree locking needs it (those calls refuse with the same
  * command) and the rest of CLEO keeps working. Published packages ship the prebuilt addon.
+ *
+ * @param status - The addon status; the default loads this install's addon.
+ * @returns The dependency result.
  */
 export function checkWorktreeNapi(
   status: WorktreeNapiStatus = worktreeNapiStatus(),
