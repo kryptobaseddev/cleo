@@ -1724,6 +1724,10 @@ export interface TasksCompleteQueryParams {
    * @task T11954 (DHQ-071)
    */
   waiveDependsReason?: string;
+  /** T14776: complete even though the task worktree holds unsaved work (needs `abandonReason`, audited). */
+  abandonLocal?: boolean;
+  /** T14776: why the unsaved local work may be left behind. */
+  abandonReason?: string;
   /**
    * The PR `cleo done --pr <n>` named, so completion judges the change through
    * the same carrier the plan did (T13637).
@@ -1934,6 +1938,10 @@ export interface TasksUnclaimParams {
   taskId: string;
   /** Release a lease held by ANOTHER session (`--force-claim`, audited). */
   forceClaim?: boolean;
+  /** T14776: release even though the task worktree holds unsaved work (needs `reason`, audited). */
+  abandonLocal?: boolean;
+  /** T14776: why the unsaved local work may be left behind. */
+  reason?: string;
 }
 /**
  * Result of `tasks.unclaim` — agent release confirmation.

@@ -88,6 +88,16 @@ export const completeCommandArgs = {
     description:
       'Reason for completing a task whose own work is done but whose depends edges point at not-yet-terminal tasks (stale/over-specified). Audited to .cleo/audit/depends-waiver.jsonl.',
   },
+  // T14776 — saved gate override
+  'abandon-local': {
+    type: 'boolean',
+    description:
+      'Complete even though the task worktree has unpushed commits or uncommitted tracked changes; needs --reason (audited to .cleo/audit/worktree-lifecycle.jsonl)',
+  },
+  reason: {
+    type: 'string',
+    description: 'With --abandon-local: why the unsaved local work may be left behind',
+  },
   // T12503 — optimistic concurrency
   'if-match': {
     type: 'string',
@@ -131,6 +141,9 @@ export function completeDispatchParams(args: {
     cancelledChildWaiverReason: str('waive-cancelled-children'),
     // T11954 (DHQ-071) — depends-edge waiver for stale/over-specified deps
     waiveDependsReason: str('waive-depends'),
+    // T14776 — saved gate override
+    ...(args['abandon-local'] === true ? { abandonLocal: true } : {}),
+    ...(typeof args.reason === 'string' ? { abandonReason: args.reason } : {}),
     // T12503 — optimistic concurrency
     expectedUpdatedAt: str('if-match'),
     // T13637 — `cleo done --pr <n>`: complete through the PR the plan judged

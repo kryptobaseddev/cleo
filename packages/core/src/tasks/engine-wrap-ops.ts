@@ -530,6 +530,12 @@ export async function taskUnclaim(
   if (!taskId) return engineError('E_INVALID_INPUT', 'taskId is required');
   try {
     const claimant = await resolveClaimant(projectRoot);
+    // T14776 AC2: never release a task whose worktree holds unsaved work, unless told to.
+    const { requireSavedTaskWork } = await import('../worktree/unsaved-gate.js');
+    requireSavedTaskWork(projectRoot, taskId, 'unclaim', {
+      abandon: params.abandonLocal === true,
+      ...(params.reason !== undefined ? { reason: params.reason } : {}),
+    });
     const acc = await getTaskAccessor(projectRoot);
     const released = await acc.unclaimTask(taskId, {
       sessionId: claimant.sessionId,
