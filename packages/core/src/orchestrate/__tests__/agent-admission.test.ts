@@ -332,6 +332,69 @@ describe('a spawned task is in flight and its lease holds a slot (T14133)', () =
     ).toBe(3);
   });
 
+  it('a spawn in a lane that already runs its cap of sessions is queued, naming the holders (T14805)', async () => {
+    const { writeAgentLease } = await import('../../resources/agent-lease.js');
+    for (const id of ['a', 'b']) {
+      writeAgentLease({
+        id,
+        taskId: 'TL' + id,
+        projectRoot: TEST_ROOT,
+        sessionId: 'ses_' + id,
+        takenAtMs: Date.now(),
+        expiresAtMs: Date.now() + 3_600_000,
+      });
+    }
+    const result = await orchestrateSpawn('T901', undefined, TEST_ROOT, 0, true);
+    expect(result.success).toBe(false);
+    if (result.success) throw new Error('expected a queued spawn');
+    expect(result.error.code).toBe('E_SPAWN_QUEUED');
+    expect(result.error.message).toContain('TLa');
+    expect(result.error.message).toContain('--override');
+    const { getTaskAccessor } = await import('../../store/data-accessor.js');
+    expect(
+      (await (await getTaskAccessor(TEST_ROOT)).loadSingleTask('T901'))?.claim,
+    ).toBeUndefined();
+  });
+
+  it('with RESOURCES_MODE=off a spawned session still holds its lane slot through a lane lease (T14805)', async () => {
+    vi.stubEnv('CLEO_RESOURCES_MODE', 'off');
+    governorModule._resetGovernorStateForTest();
+    const { liveAgentLeases } = await import('../../resources/agent-lease.js');
+    const { laneQueueFile } = await import('../lane-admission.js');
+    const spawned = await orchestrateSpawn('T901', undefined, TEST_ROOT, 0, true);
+    expect(spawned.success).toBe(true);
+    // The governor gave no lease in off mode; the lane wrote its own, tied to the session.
+    const leases = liveAgentLeases().filter((l) => l.taskId === 'T901');
+    expect(leases).toHaveLength(1);
+    expect(leases[0]?.sessionId).toEqual(expect.any(String));
+    // Its reservation was handed over to that lease, not left to lapse after 5 minutes.
+    const state = JSON.parse(readFileSync(laneQueueFile(TEST_ROOT), 'utf8')) as {
+      reservations: unknown[];
+    };
+    expect(state.reservations).toEqual([]);
+  });
+
+  it('an override without a reason of 10 characters is refused (T14805)', async () => {
+    const result = await orchestrateSpawn(
+      'T901',
+      undefined,
+      TEST_ROOT,
+      0,
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { reason: 'short' },
+    );
+    expect(result.success).toBe(false);
+    if (result.success) throw new Error('expected a refusal');
+    expect(result.error.code).toBe('E_INVALID_INPUT');
+  });
+
   it('a packet spawn with no lease available is refused as retryable before any claim', async () => {
     const { writeAgentLease } = await import('../../resources/agent-lease.js');
     for (const id of ['a', 'b', 'c']) {
@@ -344,7 +407,23 @@ describe('a spawned task is in flight and its lease holds a slot (T14133)', () =
         expiresAtMs: Date.now() + 3_600_000,
       });
     }
-    const result = await orchestrateSpawn('T901', undefined, TEST_ROOT, 0, true);
+    // T14805: the lane cap (2) sits below the governor's slots, so this test bypasses it
+    // (audited) to reach the governor's own refusal.
+    const result = await orchestrateSpawn(
+      'T901',
+      undefined,
+      TEST_ROOT,
+      0,
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { reason: 'exercise the governor refusal below the lane cap' },
+    );
     expect(result.success).toBe(false);
     if (result.success) throw new Error('expected a deferral');
     expect(result.error.code).toBe('E_RESOURCE_DEFERRED');
