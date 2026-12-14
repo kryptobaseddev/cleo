@@ -509,7 +509,7 @@ describe('cloud status (E3, §4.4)', () => {
         }),
     });
     const result = await getNexusCloudStatus({ ...opts(server.fetch), now: () => new Date(NOW) });
-    expect(result.holders).toEqual([
+    expect(result.holders).toMatchObject([
       {
         deviceId: DEVICE,
         deviceName: 'laptop',
@@ -777,7 +777,7 @@ describe('cloud status (E3, §4.4)', () => {
     });
     const result = await getNexusCloudStatus(opts(server.fetch));
     expect(result.verdict).toBe('ok');
-    expect(result.global).toEqual({
+    expect(result.global).toMatchObject({
       supported: true,
       attached: true,
       replicaId: GLOBAL_REPLICA,
@@ -798,7 +798,7 @@ describe('cloud status (E3, §4.4)', () => {
         ok({ replicas: [{ replicaId: OTHER_GLOBAL_REPLICA, deviceId: OTHER_DEVICE }] }),
     });
     const result = await getNexusCloudStatus(opts(server.fetch));
-    expect(result.global).toEqual({
+    expect(result.global).toMatchObject({
       supported: true,
       attached: false,
       replicaId: null,
@@ -817,7 +817,7 @@ describe('cloud status (E3, §4.4)', () => {
     bindReplica();
     const server = mockServer({ '/v1/status': () => ok(remote) });
     const result = await getNexusCloudStatus(opts(server.fetch));
-    expect(result.global).toEqual({
+    expect(result.global).toMatchObject({
       supported: false,
       attached: false,
       replicaId: null,

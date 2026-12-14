@@ -518,6 +518,8 @@ export interface CloudStatusHolder {
   fresh: boolean;
   /** This machine's own device. */
   thisDevice: boolean;
+  /** When the replica last synced, or `null` (T13717); absent from older results. */
+  lastSyncAt?: string | null;
 }
 
 export interface CloudStatusResult {
@@ -554,8 +556,14 @@ export interface CloudStatusResult {
  */
 export interface CloudSyncUnknown {
   readonly known: false;
-  /** What is missing: the transactional outbox (T12343) or segment push/pull (S4). */
-  readonly needs: 'T12343' | 'S4';
+  /**
+   * What is missing (T13717): `sync` while this store has not produced the
+   * fact yet (sync off, or nothing exchanged on the stream yet), `server`
+   * while it comes from Cleo Nexus and this status ran without it.
+   * `T12343` and `S4` are no longer emitted (both have shipped); they stay in
+   * the union so older readers' exhaustive checks keep compiling.
+   */
+  readonly needs: 'sync' | 'server' | 'T12343' | 'S4';
   /** One sentence for the operator. */
   readonly reason: string;
 }
@@ -697,8 +705,8 @@ export interface CloudStatusSync {
   /** One entry per store this machine holds (project, then global), when its file exists. */
   readonly streams: readonly CloudStatusSyncStream[];
   /**
-   * This build reads the local journal only; the server-side fields stay
-   * unknown until the outbox (T12343) and segment push/pull (S4) land.
+   * Some facts may still be unknown (each says why): the server's head and
+   * lag are filled only when the status reached Cleo Nexus (T13717).
    */
   readonly partial: true;
 }
@@ -715,6 +723,10 @@ export interface CloudStatusGlobalStore {
   presenceAt: string | null;
   /** Devices with a global store attached to the account. */
   devices: number;
+  /** The home stream's head, when the server reports it (T13717); absent or `null` otherwise. */
+  stream?: { streamId: string; headSeq: number } | null;
+  /** Each attached device's last sync, from the same list (T13717). */
+  deviceSync?: ReadonlyArray<{ deviceId: string; lastSyncAt: string | null }>;
 }
 
 /** `details` of the `E_NEXUS_UNREACHABLE` failure of `cleo cloud status` (§4.4 "Offline"). */
