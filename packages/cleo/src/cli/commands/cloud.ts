@@ -28,6 +28,7 @@
  */
 
 import { NEXUS_DEVICE_LIST_STATES } from '@cleocode/contracts/nexus-cloud.js';
+import { pushWarning } from '@cleocode/core/output';
 import { defineCommand } from '../lib/define-cli-command.js';
 import {
   emitNexusResult,
@@ -467,7 +468,9 @@ const rotateSubCommand = defineCommand({
         /* webpackIgnore: true */ '@cleocode/core/cloud/nexus-rotate.js'
       );
       const r = await rotateNexusDeviceCredential({ apiUrl: nexusApiUrlArg(args) });
-      for (const w of r.warnings) process.stderr.write(`warning: ${terminalSafe(w)}\n`);
+      for (const w of r.warnings) {
+        pushWarning({ code: 'W_NEXUS_ROTATE', message: terminalSafe(w) });
+      }
       emitNexusResult(
         r,
         `Rotated the device credential of device ${r.deviceId}: ${r.previousPreview} -> ${r.credentialPreview} (credential ${r.credentialId}${r.resumed ? ', resumed' : ''}${r.previousEnded ? '; the old credential no longer works' : `; the old credential works until ${r.previousValidUntil} at the latest`}).`,
