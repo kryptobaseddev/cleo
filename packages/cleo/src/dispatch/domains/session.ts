@@ -311,6 +311,9 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         String(result.error?.code ?? 'E_INTERNAL'),
         result.error?.message ?? 'Unknown error',
         'show',
+        // T14856: keep the typed error's next step (e.g. the E_HEAP_PRESSURE archive fix).
+        result.error?.fix,
+        result.error?.details as Record<string, unknown> | undefined,
       );
     }
     // Non-debrief path: require data. Debrief returns opaque shape — no null check needed.
@@ -328,6 +331,9 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         String(result.error?.code ?? 'E_INTERNAL'),
         result.error?.message ?? 'Unknown error',
         'find',
+        // T14856: keep the typed error's next step (e.g. the E_HEAP_PRESSURE archive fix).
+        result.error?.fix,
+        result.error?.details as Record<string, unknown> | undefined,
       );
     }
     return lafsSuccess({ sessions: result.data ?? [] }, 'find');
@@ -570,6 +576,9 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         String(result.error?.code ?? 'E_INTERNAL'),
         result.error?.message ?? 'Unknown error',
         'adopt',
+        // T14856: keep the typed error's next step (e.g. the E_HEAP_PRESSURE archive fix).
+        result.error?.fix,
+        result.error?.details as Record<string, unknown> | undefined,
       );
     }
     if (!result.data) {

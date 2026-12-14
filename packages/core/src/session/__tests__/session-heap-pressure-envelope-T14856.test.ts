@@ -92,12 +92,10 @@ describe('session commands keep E_HEAP_PRESSURE (T14856)', () => {
     heap.reading = { used_heap_size: 4 * MB, heap_size_limit: 8 * MB };
   };
 
-  it('session list returns E_HEAP_PRESSURE with the archive fix', async () => {
+  it('session list stays bounded under the same pressure (T14860) and succeeds', async () => {
     pressure();
-    const r = (await sessionList(tempDir)) as unknown as Failed;
-    expect(r.success).toBe(false);
-    expect(r.error.code).toBe('E_HEAP_PRESSURE');
-    expect(r.error.fix).toContain('cleo session archive');
+    const r = (await sessionList(tempDir)) as unknown as { success: boolean };
+    expect(r.success).toBe(true);
   });
 
   it('session find returns E_HEAP_PRESSURE with the archive fix', async () => {
@@ -122,7 +120,7 @@ describe('session commands keep E_HEAP_PRESSURE (T14856)', () => {
   });
 
   it.skipIf(!existsSync(BIN))(
-    'CLI: cleo session list prints E_HEAP_PRESSURE and the archive fix',
+    'CLI: cleo session find and session show print E_HEAP_PRESSURE and the archive fix',
     async () => {
       const { closeAllDatabases } = await import('../../store/sqlite.js');
       await closeAllDatabases();
@@ -134,17 +132,22 @@ describe('session commands keep E_HEAP_PRESSURE (T14856)', () => {
       for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('CLEO_')) clean[k] = v;
       const home = join(tempDir, 'home');
       mkdirSync(home, { recursive: true });
-      const run = spawnSync(process.execPath, [BIN, 'session', 'list'], {
-        cwd: tempDir,
-        env: { ...clean, CLEO_HOME: home, XDG_DATA_HOME: home, CLEO_MAX_OLD_SPACE_MB: '700' },
-        encoding: 'utf8',
-        timeout: 120_000,
-      });
-      const out = (run.stdout ?? '') + (run.stderr ?? '');
-      expect(run.signal, out).toBeNull();
-      expect(out).toContain('E_HEAP_PRESSURE');
-      expect(out).toContain('cleo session archive');
-      expect(out).not.toContain('E_NOT_INITIALIZED');
+      for (const args of [
+        ['session', 'find'],
+        ['session', 'show', 'ses_t14856_cli_0003'],
+      ]) {
+        const run = spawnSync(process.execPath, [BIN, ...args], {
+          cwd: tempDir,
+          env: { ...clean, CLEO_HOME: home, XDG_DATA_HOME: home, CLEO_MAX_OLD_SPACE_MB: '700' },
+          encoding: 'utf8',
+          timeout: 120_000,
+        });
+        const out = (run.stdout ?? '') + (run.stderr ?? '');
+        expect(run.signal, out).toBeNull();
+        expect(out).toContain('E_HEAP_PRESSURE');
+        expect(out).toContain('cleo session archive');
+        expect(out).not.toContain('E_NOT_INITIALIZED');
+      }
     },
     180_000,
   );
