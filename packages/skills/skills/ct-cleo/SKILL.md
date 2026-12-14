@@ -150,7 +150,6 @@ Unattributed mutations warn on stderr; `session status` / `briefing` label a gue
 |------|---------|
 | Start session | `cleo session status` → `cleo briefing` |
 | End session (from another terminal) | `cleo session end --session <id>` |
-| Store too big (`cleo doctor` store_size warns) | `cleo session archive [--dry-run] [--vacuum]`; undo: `cleo session archive-restore <file>` |
 | Find work | `cleo next` → `cleo focus <id>` |
 | Search tasks | `cleo find "query"` |
 | Complete task | PR: `Closes: T### AC1,AC2` in the body, merge on green; the sweep closes it. No PR: `cleo done T### --plan` → `cleo verify …` → `cleo complete T###` |
