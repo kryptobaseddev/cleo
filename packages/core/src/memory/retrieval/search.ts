@@ -19,6 +19,7 @@ import type {
 } from '@cleocode/contracts';
 import { memoryFindHitNext } from '../../mvi-helpers.js';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
+import { toIsoUtc } from '../brain-dates.js';
 import { hybridSearch, recallEligibleDate, searchBrain } from '../brain-search.js';
 import { searchSimilar } from '../brain-similarity.js';
 import {
@@ -234,7 +235,7 @@ async function searchBrainCompactCurrent(
                   ? 'learning'
                   : 'observation',
           title: row.title.slice(0, 80),
-          date: row.created_at,
+          date: toIsoUtc(row.created_at),
           relevance: 0,
         });
       }
@@ -294,7 +295,7 @@ async function searchBrainCompactCurrent(
           id: r.id,
           type: r.type as 'decision' | 'pattern' | 'learning' | 'observation',
           title: r.title.slice(0, 80),
-          date: r.date ?? '',
+          date: toIsoUtc(r.date ?? ''),
           relevance,
           rrfScore,
           bm25Score,

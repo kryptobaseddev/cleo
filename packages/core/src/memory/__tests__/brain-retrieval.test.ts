@@ -378,6 +378,39 @@ describe('Brain Retrieval', () => {
       expect(result.tokensEstimated).toBe(result.results.length * 50);
     });
 
+    it('prints dates as ISO-8601 UTC for a local-format row and a synced-format row (T14900)', async () => {
+      const { searchBrainCompact } = await import('../brain-retrieval.js');
+      const { closeBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+      const { resetFts5Cache } = await import('../brain-search.js');
+      const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+      closeBrainDb();
+      resetFts5Cache();
+      const accessor = await getBrainAccessor(tempDir);
+      for (const id of ['D901', 'D902']) {
+        await accessor.addDecision({
+          id,
+          type: 'architecture',
+          decision: 'Datefmt token one format everywhere',
+          rationale: 'sync lesson',
+          confidence: 'high',
+        });
+      }
+      const db = getBrainNativeDb(tempDir);
+      db?.prepare(
+        "UPDATE brain_decisions SET created_at = '2026-12-14 05:40:51' WHERE id = 'D901'",
+      ).run();
+      db?.prepare(
+        "UPDATE brain_decisions SET created_at = '2026-12-14T05:40:51.000Z' WHERE id = 'D902'",
+      ).run();
+      for (const mode of [undefined, 'recency' as const]) {
+        const r = await searchBrainCompact(tempDir, { query: 'Datefmt', mode });
+        const dates = r.results
+          .filter((h) => h.id === 'D901' || h.id === 'D902')
+          .map((h) => h.date);
+        expect(dates).toEqual(['2026-12-14T05:40:51.000Z', '2026-12-14T05:40:51.000Z']);
+      }
+    });
+
     it('should return compact results from all table types', async () => {
       const { searchBrainCompact } = await import('../brain-retrieval.js');
       const { closeBrainDb } = await import('../../store/memory-sqlite.js');
