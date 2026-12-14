@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.16.2
+version: 2.17.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -359,6 +359,14 @@ you run. The hook knows you by your process, never by your command text: a
 `CLEO_SESSION_ID` in your harness environment, else the task worktree you run in
 (its spawn lock), and only while you hold the claim. `cleo stop`, `cleo complete` and
 ending your session release them. The human `assignee` is a separate field.
+
+Push your work before you let go of a task (T14776). `cleo unclaim`, `cleo complete` and
+`cleo done` refuse with `E_UNSAVED_WORK` while the task worktree holds commits no remote
+has or uncommitted changes to tracked files; run `cleo worktree publish` (or push the
+branch) and retry. Only when the local work is truly disposable, pass
+`--abandon-local --reason "<why>"` (10+ characters); it is audited as `abandon-local`.
+If your lease expires with unsaved work, CLEO keeps the worktree lock so no other
+worker takes the dirty worktree (audited `lock-kept-unsaved`).
 
 An expired lease on your own task is not a reason to stop. Renew it and carry
 on; while no other session has claimed the task, the renewal revives it. If the
