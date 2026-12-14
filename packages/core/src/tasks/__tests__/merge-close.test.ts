@@ -1608,11 +1608,21 @@ describe('satisfies comes only from an independent verdict on the merged head (T
       carriedFrom: { headSha: old, patchId: 'p'.repeat(40), contentSha256: 'c'.repeat(64) },
     };
     const { deps } = fakeDeps([merged]);
+    const asked: Array<{ record?: boolean } | undefined> = [];
     const result = await sweepMergedClosures(
       root,
       { force: true, dryRun: true },
-      { ...deps, reviewVerdicts: async () => [carried] },
+      {
+        ...deps,
+        reviewVerdicts: async (_s, _t, _p, _h, opts) => {
+          asked.push(opts);
+          return [carried];
+        },
+      },
     );
+    // A dry run reads carries without writing their audit rows.
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every((o) => o?.record === false)).toBe(true);
     const outcome = result.prs.flatMap((p) => p.outcomes).find((o) => o.taskId === id);
     expect(outcome?.carried).toEqual([
       {

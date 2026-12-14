@@ -20,7 +20,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { ReviewCarry, ReviewVerdict } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
 
@@ -29,16 +29,19 @@ export const REVIEW_CARRY_FORWARD_ACTION = 'review.carry-forward';
 
 /** What identifies a PR head's net diff (T14908). */
 export interface PatchFingerprint {
-  /** `git patch-id --stable` of the net diff. */
+  /** `git patch-id --stable` of the net diff (three lines of context, whitespace ignored). */
   patchId: string;
   /**
-   * sha256 of the diff with ten lines of context, whitespace kept (`patch-id` ignores whitespace),
-   * without the `index` blob ids and hunk line numbers that a main merge elsewhere in a file moves.
+   * sha256 of the exact changed lines: file headers, modes and every added or removed line, byte
+   * for byte (`patch-id` ignores whitespace; this does not).
    */
   contentSha256: string;
 }
 
-/** Runs `git` with arguments in a work tree and returns its stdout; throws on failure. */
+/**
+ * Runs `git` with arguments in a work tree and returns its stdout; throws on failure. Text in and
+ * out is latin1, one character per byte, so no byte of a diff is lost to decoding.
+ */
 export type GitRunner = (args: string[], cwd: string, input?: string) => string;
 
 /**
@@ -51,8 +54,8 @@ const gitSync: GitRunner = (args, cwd, input) =>
     args,
     boundedExecOptions({
       cwd,
-      encoding: 'utf-8',
-      ...(input !== undefined ? { input } : {}),
+      encoding: 'latin1',
+      ...(input !== undefined ? { input: Buffer.from(input, 'latin1') } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
       maxBuffer: 64 * 1024 * 1024,
       timeout: 60_000,
@@ -61,23 +64,66 @@ const gitSync: GitRunner = (args, cwd, input) =>
 
 const SHA = /^[0-9a-f]{40}$/;
 
-/** Context lines in the content fingerprint, so a hunk's place among identical blocks counts. */
-const CONTENT_CONTEXT = 10;
+/** The diff lines that carry a change: file headers, modes, and every added or removed line. */
+const CHANGE_LINE = /^(diff --git |[+-]|new file mode|deleted file mode|old mode|new mode)/;
+
+/** The flags every fingerprint diff is taken with: no drivers, no renames, submodules shown. */
+const DIFF_FLAGS = [
+  '--no-color',
+  '--no-ext-diff',
+  '--no-renames',
+  '--no-textconv',
+  '--ignore-submodules=none',
+  '--src-prefix=a/',
+  '--dst-prefix=b/',
+];
 
 /**
- * The content fingerprint's view of one diff line: `index` lines (blob ids, which an unrelated
- * main change to the same file moves) are dropped and a hunk header keeps only its `@@` marker
- * (its line numbers move the same way). Everything else, mode lines included, is kept verbatim.
+ * True when every hunk of `diff` sits at the one place in its base file that its pre-image (context
+ * and removed lines) matches. A hunk whose pre-image occurs more than once could be the same text
+ * applied in another, identically framed place, which neither patch-id nor the changed lines can
+ * tell apart, so such a diff is never carried. A quoted (unusual) path also fails.
  */
-function contentLine(line: string): string | null {
-  if (line.startsWith('index ')) return null;
-  if (line.startsWith('@@')) return '@@';
-  return line;
+function hunksUnambiguous(diff: string, base: string, cwd: string, run: GitRunner): boolean {
+  const files = new Map<string, string[]>();
+  let path: string | null = null;
+  let pre: string[] | null = null;
+  const settle = (): boolean => {
+    if (path === null || pre === null || pre.length === 0) return true;
+    let text = files.get(path);
+    if (text === undefined) {
+      text = run(['show', base + ':' + path], cwd).split('\n');
+      files.set(path, text);
+    }
+    let found = 0;
+    for (let i = 0; i + pre.length <= text.length && found < 2; i++)
+      if (pre.every((l, j) => text[i + j] === l)) found++;
+    return found === 1;
+  };
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      if (!settle()) return false;
+      path = null;
+      pre = null;
+    } else if (line.startsWith('--- ') && pre === null) {
+      const name = line.slice(4);
+      if (name === '/dev/null') path = null;
+      else if (name.startsWith('a/')) path = name.slice(2);
+      else return false;
+    } else if (line.startsWith('@@')) {
+      if (!settle()) return false;
+      pre = [];
+    } else if (pre !== null && (line.startsWith(' ') || line.startsWith('-'))) {
+      pre.push(line.slice(1));
+    }
+  }
+  return settle();
 }
 
 /**
- * The fingerprint of `sha`'s net diff against `baseRef`, or null when it cannot be computed
- * (T14908): an unknown commit, no merge base, a binary change, an empty diff or a git failure.
+ * The fingerprint of `sha`'s net diff against `baseRef`, or null when it cannot be computed or must
+ * not carry (T14908): an unknown commit, no merge base, a binary change, an empty diff, a hunk whose
+ * place in its file is ambiguous, or a git failure.
  *
  * @param cwd - A work tree of the repository.
  * @param baseRef - The PR's base ref (`origin/main`).
@@ -96,28 +142,19 @@ export function gitPatchFingerprint(
     if (!SHA.test(sha)) return null;
     const base = run(['merge-base', baseRef, sha], cwd).trim();
     if (!SHA.test(base)) return null;
-    const flags = [
-      '--no-color',
-      '--no-ext-diff',
-      '--no-renames',
-      '--no-textconv',
-      '--ignore-submodules=none',
-      '--src-prefix=a/',
-      '--dst-prefix=b/',
-    ];
-    const diff = run(['diff', ...flags, base, sha], cwd);
-    const exact = run(['diff', '-U' + CONTENT_CONTEXT, ...flags, base, sha], cwd);
+    const diff = run(['diff', ...DIFF_FLAGS, base, sha], cwd);
+    const exact = run(['diff', '-U0', ...DIFF_FLAGS, base, sha], cwd);
     if (diff === '' || exact === '') return null;
     if (/^(GIT binary patch|Binary files )/m.test(diff + exact)) return null;
+    if (!hunksUnambiguous(diff, base, cwd, run)) return null;
     const patchId = run(['patch-id', '--stable'], cwd, diff).split(/\s+/)[0] ?? '';
     if (!/^[0-9a-f]{40,64}$/.test(patchId)) return null;
-    const lines = exact.split('\n').flatMap((l) => {
-      const kept = contentLine(l);
-      return kept === null ? [] : [kept];
-    });
+    const lines = exact.split('\n').filter((l) => CHANGE_LINE.test(l));
     return {
       patchId,
-      contentSha256: createHash('sha256').update(lines.join('\n')).digest('hex'),
+      contentSha256: createHash('sha256')
+        .update(Buffer.from(lines.join('\n'), 'latin1'))
+        .digest('hex'),
     };
   } catch {
     return null;
@@ -148,14 +185,15 @@ export function fetchPrRefs(
 }
 
 /**
- * The carries behind the verdicts that decide each criterion on `headSha` (T14908): for each
- * criterion, the latest verdict reading on the head, when it was carried from an older head.
- * The merge sweep and the review dispatch show these, as `review check` does.
+ * Every verdict reading on `headSha` that was carried from an older head (T14908), per criterion in
+ * the order recorded, so a carried verdict that decides the outcome (a carried unmet that still
+ * blocks a later met, say) is always shown. `review check`, the merge sweep and the review dispatch
+ * all list these.
  *
  * @param verdicts - Verdicts as read on `headSha` ({@link carryVerdictsForward}).
  * @param acs - The criteria judged.
  * @param headSha - The head judged.
- * @returns One entry per criterion decided by a carried verdict.
+ * @returns One entry per carried verdict on the head.
  * @task T14908
  */
 export function carriesOn(
@@ -164,20 +202,18 @@ export function carriesOn(
   headSha: string,
 ): ReviewCarry[] {
   const out: ReviewCarry[] = [];
-  for (const ac of acs) {
-    const latest = verdicts
-      .filter((v) => v.ac === ac && v.headSha === headSha)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      .at(-1);
-    if (latest?.carriedFrom !== undefined)
-      out.push({
-        ac,
-        verdictId: latest.id,
-        fromHeadSha: latest.carriedFrom.headSha,
-        toHeadSha: headSha,
-        patchId: latest.carriedFrom.patchId,
-      });
-  }
+  for (const ac of acs)
+    for (const v of verdicts
+      .filter((x) => x.ac === ac && x.headSha === headSha && x.carriedFrom !== undefined)
+      .sort((x, y) => x.createdAt.localeCompare(y.createdAt)))
+      if (v.carriedFrom !== undefined)
+        out.push({
+          ac,
+          verdictId: v.id,
+          fromHeadSha: v.carriedFrom.headSha,
+          toHeadSha: headSha,
+          patchId: v.carriedFrom.patchId,
+        });
   return out;
 }
 
@@ -193,6 +229,17 @@ const carryKey = (verdictId: string, toHeadSha: string, patchId: string): string
   verdictId + '|' + toHeadSha + '|' + patchId;
 
 /**
+ * The audit row id of a carry: derived from verdict, new head and patch-id, so the row's primary key
+ * makes the carry unique (two concurrent checks cannot both record it, and no page limit hides it).
+ */
+export const carryRowId = (verdictId: string, toHeadSha: string, patchId: string): string =>
+  'log-carry-' +
+  createHash('sha256')
+    .update(carryKey(verdictId, toHeadSha, patchId))
+    .digest('hex')
+    .slice(0, 32);
+
+/**
  * Writes one `review.carry-forward` row per carry not yet recorded.
  *
  * @throws When the audit log cannot be read or written, so the caller does not apply the carry.
@@ -206,50 +253,38 @@ async function recordCarries(
 ): Promise<void> {
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(projectRoot);
-  const have = new Set<string>();
-  for (const row of await accessor.queryAuditLog({
-    taskIds: [taskId],
-    actions: [REVIEW_CARRY_FORWARD_ACTION],
-  })) {
-    try {
-      const d = JSON.parse(row.detailsJson ?? 'null') as {
-        verdictId?: unknown;
-        toHeadSha?: unknown;
-        patchId?: unknown;
-      } | null;
-      if (
-        typeof d?.verdictId === 'string' &&
-        typeof d.toHeadSha === 'string' &&
-        typeof d.patchId === 'string'
-      )
-        have.add(carryKey(d.verdictId, d.toHeadSha, d.patchId));
-    } catch {
-      // An unreadable row records nothing.
-    }
-  }
+  const recorded = async (id: string): Promise<boolean> =>
+    (await accessor.queryAuditLog({ ids: [id], limit: 1 })).length > 0;
   const env = process.env;
   for (const { verdict, from, fingerprint } of rows) {
-    if (have.has(carryKey(verdict.id, toHeadSha, fingerprint.patchId))) continue;
+    const id = carryRowId(verdict.id, toHeadSha, fingerprint.patchId);
+    if (await recorded(id)) continue;
     const createdAt = new Date().toISOString();
-    await accessor.appendLog({
-      action: REVIEW_CARRY_FORWARD_ACTION,
-      taskId,
-      actor: env['CLEO_AGENT_ID'] || env['CLEO_SESSION_ID'] || 'cleo',
-      sessionId: env['CLEO_SESSION_ID'] ?? null,
-      timestamp: createdAt,
-      details: {
-        id: randomUUID(),
+    try {
+      await accessor.appendLog({
+        id,
+        action: REVIEW_CARRY_FORWARD_ACTION,
         taskId,
-        prNumber,
-        verdictId: verdict.id,
-        ac: verdict.ac,
-        fromHeadSha: from,
-        toHeadSha,
-        patchId: fingerprint.patchId,
-        contentSha256: fingerprint.contentSha256,
-        createdAt,
-      },
-    });
+        actor: env['CLEO_AGENT_ID'] || env['CLEO_SESSION_ID'] || 'cleo',
+        sessionId: env['CLEO_SESSION_ID'] ?? null,
+        timestamp: createdAt,
+        details: {
+          id,
+          taskId,
+          prNumber,
+          verdictId: verdict.id,
+          ac: verdict.ac,
+          fromHeadSha: from,
+          toHeadSha,
+          patchId: fingerprint.patchId,
+          contentSha256: fingerprint.contentSha256,
+          createdAt,
+        },
+      });
+    } catch (err) {
+      // A concurrent check recorded the same carry first (primary-key conflict): recorded once.
+      if (!(await recorded(id))) throw err;
+    }
   }
 }
 

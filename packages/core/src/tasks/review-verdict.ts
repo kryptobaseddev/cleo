@@ -37,7 +37,6 @@ import { readFileSync } from 'node:fs';
 import type {
   ReviewAnswer,
   ReviewAuthors,
-  ReviewCarry,
   ReviewDispatch,
   ReviewGap,
   ReviewJudgement,
@@ -52,6 +51,7 @@ import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { CONFUSABLES_DATA } from './confusables.generated.js';
 import {
+  carriesOn,
   carryVerdictsForward,
   fetchPrRefs,
   type GitRunner,
@@ -1150,7 +1150,8 @@ export function judgeReviewVerdicts(
     reviewerIsAuthor(v.authors, v.reviewer) || v.authors.fallback !== undefined;
   const met: string[] = [];
   const gaps: ReviewGap[] = [];
-  const carried: ReviewCarry[] = [];
+  // T14908: every verdict that reads on this head from an older one shows where it came from.
+  const carried = carriesOn(verdicts, acs, headSha);
   for (const ac of acs) {
     const mine = verdicts.filter((v) => v.ac === ac);
     const head = mine
@@ -1192,15 +1193,6 @@ export function judgeReviewVerdicts(
               ),
           )
         : undefined;
-    // T14908: a verdict that reads on this head from an older one shows where it came from.
-    if (onHead?.carriedFrom !== undefined)
-      carried.push({
-        ac,
-        verdictId: onHead.id,
-        fromHeadSha: onHead.carriedFrom.headSha,
-        toHeadSha: headSha,
-        patchId: onHead.carriedFrom.patchId,
-      });
     const current = texts?.get(ac);
     const edited =
       onHead?.acTextSha256 !== undefined &&
