@@ -57,7 +57,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'adrCommand',
     name: 'adr',
-    description: 'Manage and validate Architecture Decision Records in .cleo/adrs/',
+    description: 'Manage and validate Architecture Decision Records in docs/adr/',
     load: async () => (await import('../commands/adr.js')).adrCommand as CommandDef,
   },
   {
@@ -219,7 +219,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'cloudCommand',
     name: 'cloud',
     description:
-      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>].',
+      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX.',
     load: async () => (await import('../commands/cloud.js')).cloudCommand as CommandDef,
   },
   {
@@ -245,12 +245,6 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     name: 'compliance',
     description: 'Monitor and report compliance metrics for orchestrator and agent outputs',
     load: async () => (await import('../commands/compliance.js')).complianceCommand as CommandDef,
-  },
-  {
-    exportName: 'conduitCommand',
-    name: 'conduit',
-    description: 'Manage Conduit inter-agent messaging',
-    load: async () => (await import('../commands/conduit.js')).conduitCommand as CommandDef,
   },
   {
     exportName: 'configCommand',
@@ -397,7 +391,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'doctorCredentialsCommand',
     name: 'credentials',
     description:
-      "Report project credentials still encrypted under the legacy path-bound key (moving the project would strand them) and agent registry keys that are not recoverable. --fix re-keys project credentials to the project's identity in place and flags unrecoverable agent keys requires_reauth. Idempotent; never deletes. Unrecoverable credentials are listed with their re-entry command.",
+      "Report project credentials still encrypted under the legacy path-bound key (moving the project would strand them), agent registry keys that are not recoverable, and a global config.json that group or others can read (it can hold provider keys). --fix re-keys project credentials to the project's identity in place, flags unrecoverable agent keys requires_reauth, and tightens the global config to 0600. Idempotent; never deletes. Unrecoverable credentials are listed with their re-entry command.",
     load: async () =>
       (await import('../commands/doctor-credentials.js')).doctorCredentialsCommand as CommandDef,
   },
@@ -441,6 +435,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       (await import('../commands/doctor-fk-check.js')).doctorFkCheckCommand as CommandDef,
   },
   {
+    exportName: 'doctorGateTextCommand',
+    name: 'gate-text',
+    description:
+      'List tasks whose stored text acceptance criteria are typed gate JSON (stored before ',
+    load: async () =>
+      (await import('../commands/doctor-gate-text.js')).doctorGateTextCommand as CommandDef,
+  },
+  {
     exportName: 'doctorGlobalDeliveryCommand',
     name: 'global-delivery',
     description:
@@ -448,6 +450,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () =>
       (await import('../commands/doctor-global-delivery.js'))
         .doctorGlobalDeliveryCommand as CommandDef,
+  },
+  {
+    exportName: 'doctorGoalRuntimeCommand',
+    name: 'goal-runtime',
+    description:
+      'Report the CLEO Goal runtime (cleo-goal): installed, version, status schema. --check-updates also asks npm for the latest version.',
+    load: async () =>
+      (await import('../commands/doctor-goal-runtime.js')).doctorGoalRuntimeCommand as CommandDef,
   },
   {
     exportName: 'doctorHeavyCommandHookCommand',
@@ -558,6 +568,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
         .doctorReleaseReadinessCommand as CommandDef,
   },
   {
+    exportName: 'doctorRepairStoreCommand',
+    name: 'repair-store',
+    description: 'Losslessly repair a damaged cleo.db, preserving originals and a recovery receipt',
+    load: async () =>
+      (await import('../commands/doctor-repair-store.js')).doctorRepairStoreCommand as CommandDef,
+  },
+  {
     exportName: 'doctorRepairCommand',
     name: 'repair',
     description: 'Detect malformed CLEO databases (PRAGMA quick_check) and restore each from its ',
@@ -637,6 +654,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       'Report the twin collapses (bare schema_meta / sticky_tags kept in step with their prefixed ',
     load: async () =>
       (await import('../commands/doctor-twin-collapse.js')).doctorTwinCollapseCommand as CommandDef,
+  },
+  {
+    exportName: 'doctorTypeMatrixCommand',
+    name: 'type-matrix',
+    description:
+      'Repair parent/child pairs that break the type matrix (dry run; --apply, --rollback <receipt>)',
+    load: async () =>
+      (await import('../commands/doctor-type-matrix.js')).doctorTypeMatrixCommand as CommandDef,
   },
   {
     exportName: 'doctorWorktreeStoresCommand',
@@ -745,14 +770,15 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'goCommand',
     name: 'go',
-    description: 'SG-AUTOPILOT: run one turn of briefing→sagaNext→ready→stage-branch→ivtr loop',
+    description:
+      'SG-AUTOPILOT: pick the next ready wave, draft its goal/v1 contract and hand it to the goal runtime (CLEO Goal), or say how to install it',
     load: async () => (await import('../commands/go.js')).goCommand as CommandDef,
   },
   {
     exportName: 'goalCommand',
     name: 'goal',
     description:
-      'DB-persisted, per-agent, evidence-gate-aware goal loop (set/status/advance/subgoal/append).',
+      'Goal protocol verbs for the goal runtime (CLEO Goal): draft a goal/v1 contract from task ACs, close a run from its outcome, install the runtime for a harness, show status.',
     load: async () => (await import('../commands/goal.js')).goalCommand as CommandDef,
   },
   {
@@ -777,7 +803,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'hookCommand',
     name: 'hook',
     description:
-      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command --provider claude-code|codex|kimi|opencode',
+      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start --provider <harness>',
     load: async () => (await import('../commands/hook.js')).hookCommand as CommandDef,
   },
   {
@@ -848,7 +874,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'leanCommand',
     name: 'lean',
     description:
-      'ct-lean (smallest complete change) levels and tools: cleo lean level [off|lite|full|ultra] [--session|--global] · cleo lean debt [--file-tasks --parent <epic>]',
+      'ct-lean (smallest complete change) levels and tools: cleo lean level [off|lite|full|ultra] [--session|--global] · cleo lean debt [--file-tasks --parent <epic>] · cleo lean gain',
     load: async () => (await import('../commands/lean.js')).leanCommand as CommandDef,
   },
   {
@@ -903,6 +929,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/logout.js')).logoutCommand as CommandDef,
   },
   {
+    exportName: 'maintainCommand',
+    name: 'maintain',
+    description:
+      'Run one bounded BRAIN maintenance pass across every registered project: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
+    load: async () => (await import('../commands/maintain.js')).maintainCommand as CommandDef,
+  },
+  {
     exportName: 'manifestCommand',
     name: 'manifest',
     description: 'Manifest operations (pipeline_manifest table)',
@@ -920,6 +953,12 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     description:
       'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions)',
     load: async () => (await import('../commands/memory.js')).memoryCommand as CommandDef,
+  },
+  {
+    exportName: 'mergeCommand',
+    name: 'merge',
+    description: 'Merge open PRs that are green and reviewed on their exact head (train)',
+    load: async () => (await import('../commands/merge.js')).mergeCommand as CommandDef,
   },
   {
     exportName: 'migrateAgentsV2Command',
@@ -1106,6 +1145,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/revert.js')).revertCommand as CommandDef,
   },
   {
+    exportName: 'reviewCommand',
+    name: 'review',
+    description:
+      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | request | dispatch)',
+    load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
+  },
+  {
     exportName: 'roadmapCommand',
     name: 'roadmap',
     description:
@@ -1116,7 +1162,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'runCommand',
     name: 'run',
     description:
-      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--passthrough] -- <command...>',
+      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>',
     load: async () => (await import('../commands/run.js')).runCommand as CommandDef,
   },
   {
@@ -1246,7 +1292,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'tasksCommand',
     name: 'tasks',
-    description: 'Task query namespace: show, find, next, current, plan, analyze, slice',
+    description: 'Task query namespace: show, find, next, current, plan, analyze, slice, changeset',
     load: async () => (await import('../commands/tasks.js')).tasksCommand as CommandDef,
   },
   {

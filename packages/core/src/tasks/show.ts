@@ -18,7 +18,6 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
-import { getIvtrState } from '../lifecycle/ivtr-loop.js';
 import { getLifecycleStatus } from '../lifecycle/status.js';
 import type { NextDirectives } from '../mvi-helpers.js';
 import { taskShowNext } from '../mvi-helpers.js';
@@ -28,12 +27,7 @@ import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { findHeldTask, SyncHeldError } from '../store/sync/held.js';
 import { computeTaskView } from './compute-task-view.js';
-import {
-  type IvtrHistoryEntry,
-  type LifecycleStageEntry,
-  taskToRecord,
-  toHistoryEntry,
-} from './engine-converters.js';
+import { type LifecycleStageEntry, taskToRecord } from './engine-converters.js';
 
 /**
  * Hydrated acceptance criterion row surfaced by `cleo show --verbose`.
@@ -182,6 +176,7 @@ export async function showTask(
     // Add dependency status
     if (task.depends?.length) {
       const depTasks = await acc.loadTasks(task.depends);
+      const { isReadinessDependencySatisfied } = await import('./dependency-check.js');
       detail.dependencyStatus = task.depends.map((depId) => {
         const dep = depTasks.find((t) => t.id === depId);
         return {
@@ -191,9 +186,9 @@ export async function showTask(
         };
       });
 
-      // Add unresolvedDeps: only unresolved dependencies (not done/cancelled)
+      // Execution blockers retain cancelled and missing prerequisite evidence.
       const unresolved = detail.dependencyStatus.filter(
-        (d) => d.status !== 'done' && d.status !== 'cancelled',
+        (dependency) => !isReadinessDependencySatisfied(dependency.status),
       );
       if (unresolved.length > 0) {
         detail.unresolvedDeps = unresolved;
@@ -331,7 +326,7 @@ function caughtToEngineError<T>(
 /**
  * Operation-shaped `tasks.show` wrapper used by dispatch.
  *
- * Handles the query-mode switches (`history`, `ivtrHistory`) and enriches the
+ * Handles the query-mode switches (`history`) and enriches the
  * standard show envelope with attachments and AC rows entirely inside Core.
  * Dispatch should only call this function and wrap its EngineResult.
  *
@@ -339,17 +334,8 @@ function caughtToEngineError<T>(
  */
 export async function taskShowOperation(
   projectRoot: string,
-  params: { taskId: string; history?: boolean; ivtrHistory?: boolean; relations?: boolean },
-): Promise<
-  EngineResult<
-    | TasksShowResult
-    | { task: TaskRecord; history?: LifecycleStageEntry[] }
-    | { ivtrHistory: IvtrHistoryEntry[] }
-  >
-> {
-  if (params.ivtrHistory) {
-    return taskShowIvtrHistory(projectRoot, params.taskId);
-  }
+  params: { taskId: string; history?: boolean; relations?: boolean },
+): Promise<EngineResult<TasksShowResult | { task: TaskRecord; history?: LifecycleStageEntry[] }>> {
   if (params.history) {
     return taskShowWithHistory(projectRoot, params.taskId, true);
   }
@@ -363,6 +349,7 @@ export async function taskShowOperation(
     const view = await computeTaskView(params.taskId, accessor);
     const task = await taskToShowRecord(projectRoot, detail, attachments);
     await noteRecoveredLegacyTasks(projectRoot, params.taskId);
+    await noteStaleGates(projectRoot, detail);
     return engineSuccess({
       task,
       view,
@@ -373,6 +360,49 @@ export async function taskShowOperation(
   } catch (err: unknown) {
     return caughtToEngineError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
+}
+
+/**
+ * Warn about each recorded gate whose evidence no longer stands (T14037),
+ * judged by the local rules `cleo complete` applies ({@link gateStaleness},
+ * offline: atom re-validation and a moved tree, never a `gh` merge lookup), so
+ * the read says so before complete refuses. The checks load only for a task
+ * with a recorded passed gate, so a plain show keeps its startup budget
+ * (gate 39). Advisory: the task is shown either way.
+ *
+ * @param projectRoot - Absolute path to the project root.
+ * @param task - The task being shown.
+ */
+async function noteStaleGates(projectRoot: string, task: TaskDetail): Promise<void> {
+  if (task.isArchived || task.status === 'done' || !hasRecordedPass(task)) return;
+  try {
+    const { gateStaleness } = await import('./gate-staleness.js');
+    const stale = await gateStaleness(task, projectRoot, undefined, { offline: true });
+    if (stale.length === 0) return;
+    const { pushWarning } = await import('../output.js');
+    for (const s of stale) {
+      pushWarning({
+        // @sync-invariant none:input-shape an advisory note on a read; it refuses nothing
+        code: 'W_GATE_STALE',
+        message:
+          `${s.gate} is recorded as passed but its evidence no longer stands: ${s.reason}. ` +
+          `cleo complete would refuse it; cleo done ${task.id} --plan gives the full verdict ` +
+          '(including the merge state) and names what to re-record.',
+      });
+    }
+  } catch {
+    // Advisory only: the task itself is shown either way.
+  }
+}
+
+/** Whether any gate of `task` is recorded as passed with evidence behind it. */
+function hasRecordedPass(task: Task): boolean {
+  const { gates, evidence } = task.verification ?? {};
+  if (!gates || !evidence) return false;
+  const passed = new Set(
+    Object.entries(gates).flatMap(([gate, ok]) => (ok === true ? [gate] : [])),
+  );
+  return Object.entries(evidence).some(([gate, ev]) => ev !== undefined && passed.has(gate));
 }
 
 /**
@@ -482,32 +512,6 @@ export async function taskShowWithHistory(
     return engineSuccess({ task, history });
   } catch (err: unknown) {
     return caughtToEngineError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
-  }
-}
-
-/**
- * Retrieve the IVTR phase history for a task.
- *
- * @param projectRoot - Absolute path to the project root
- * @param taskId - Task identifier (e.g. "T042")
- * @returns EngineResult with ivtrHistory array
- *
- * @task T1568
- * @epic T1566
- */
-export async function taskShowIvtrHistory(
-  projectRoot: string,
-  taskId: string,
-): Promise<EngineResult<{ ivtrHistory: IvtrHistoryEntry[] }>> {
-  try {
-    const ivtrState = await getIvtrState(taskId, { cwd: projectRoot });
-    if (!ivtrState) {
-      return engineSuccess({ ivtrHistory: [] });
-    }
-    const ivtrHistory: IvtrHistoryEntry[] = ivtrState.phaseHistory.map(toHistoryEntry);
-    return engineSuccess({ ivtrHistory });
-  } catch (err: unknown) {
-    return caughtToEngineError(err, 'E_NOT_INITIALIZED', 'Failed to read IVTR state');
   }
 }
 

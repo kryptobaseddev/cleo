@@ -23,6 +23,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import { boundedExecOptions } from '@cleocode/paths';
 
 /**
  * Error code for "no git work tree at or above the evidence execution root".
@@ -62,14 +63,25 @@ export const EVIDENCE_GIT_ROOT_ENV = 'CLEO_EVIDENCE_GIT_ROOT';
  * {@link resolveDeclaredEvidenceGitRoot}, rather than by hoping git's ambient
  * state happens to agree.
  *
+ * T14189: the full set git exports to hooks and receive-side quarantine that
+ * names a repository, an index or an object store, so a `cleo` call inside a
+ * hook (which inherits `GIT_INDEX_FILE`, `GIT_PREFIX`, …) never acts on the
+ * hook's repository.
+ *
  * @task T12308
+ * @task T14189
  */
-const GIT_AMBIENT_REPO_VARS = [
+export const GIT_AMBIENT_REPO_VARS = [
   'GIT_DIR',
   'GIT_WORK_TREE',
   'GIT_COMMON_DIR',
   'GIT_INDEX_FILE',
   'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE',
+  'GIT_PREFIX',
+  'GIT_SHALLOW_FILE',
+  'GIT_QUARANTINE_PATH',
 ] as const;
 
 /**
@@ -88,12 +100,16 @@ export function discoveryEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Proce
 /** Run a `git` probe in `dir`, returning trimmed stdout or `null` on any failure. */
 function gitProbe(dir: string, args: readonly string[]): string | null {
   try {
-    const out = execFileSync('git', [...args], {
-      cwd: dir,
-      encoding: 'utf-8',
-      env: discoveryEnv(),
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
+    const out = execFileSync(
+      'git',
+      ['--no-optional-locks', ...args],
+      boundedExecOptions({
+        cwd: dir,
+        encoding: 'utf-8',
+        env: discoveryEnv(),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    );
     return out.trim();
   } catch {
     return null;
@@ -125,6 +141,40 @@ export function isGitWorkTree(dir: string): boolean {
 }
 
 /**
+ * Why `root` looks like a checkout that git cannot open with the inherited
+ * repo pointers ignored, or `null` when it opens (or is plainly not a checkout).
+ *
+ * Evidence reads strip ambient `GIT_DIR`/`GIT_WORK_TREE` ({@link discoveryEnv}).
+ * A linked worktree whose `.git` link points at a moved main repository works
+ * for its owner only with those exported, so every evidence probe fails there
+ * and a freshness or coverage check would silently judge nothing (T13703). A
+ * root with no `.git` and no exported pointer is a genuine non-git root and
+ * returns `null`, keeping its no-binding behaviour.
+ *
+ * @param root - The resolved bind root.
+ * @param env - Environment whose exported pointers are reported. Defaults to `process.env`.
+ * @returns The refusal reason naming the remedy, or `null`.
+ * @task T13703
+ */
+export function brokenWorkTreeReason(
+  root: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (isGitWorkTree(root)) return null;
+  const link = join(root, '.git');
+  const hasLink = existsSync(link);
+  const exported = (['GIT_DIR', 'GIT_WORK_TREE'] as const).filter((k) => env[k]?.trim());
+  if (!hasLink && exported.length === 0) return null;
+  return (
+    `${root} is not a git work tree git can open on its own${hasLink ? ` (its .git does not resolve)` : ''}` +
+    `${exported.length > 0 ? `; ${exported.join(' and ')} ${exported.length > 1 ? 'are' : 'is'} exported, which evidence reads ignore` : ''}. ` +
+    'Exporting GIT_DIR or GIT_WORK_TREE does not make it usable: run `git worktree repair` in it ' +
+    '(or from the main checkout), or declare a working checkout with CLEO_EVIDENCE_GIT_ROOT or ' +
+    '`evidence.gitRoot` in .cleo/project-context.json.'
+  );
+}
+
+/**
  * Absolute toplevel of the checkout containing `dir`, or `null` when there is
  * none.
  *
@@ -134,6 +184,113 @@ export function isGitWorkTree(dir: string): boolean {
 export function gitToplevel(dir: string): string | null {
   const top = gitProbe(dir, ['rev-parse', '--show-toplevel']);
   return top === null || top.length === 0 ? null : canonical(top);
+}
+
+/**
+ * Absolute git common directory of the checkout containing `dir` — shared by a
+ * repository's main checkout and its linked worktrees — or `null` when none.
+ *
+ * @param dir - Directory to resolve from.
+ * @task T14012
+ */
+export function gitCommonDir(dir: string): string | null {
+  const common = gitProbe(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  return common === null || common.length === 0 ? null : canonical(common);
+}
+
+/**
+ * Raw `origin` remote URL of the checkout containing `dir`, or `null`.
+ *
+ * @param dir - Directory to resolve from.
+ * @task T14012
+ */
+export function gitOriginUrl(dir: string): string | null {
+  const url = gitProbe(dir, ['remote', 'get-url', 'origin']);
+  return url === null || url.length === 0 ? null : url;
+}
+
+/**
+ * True when `HEAD` of the checkout at `toplevel` contains `relPath` (a file or
+ * directory), i.e. the repository tracks something there.
+ *
+ * @param toplevel - Checkout toplevel.
+ * @param relPath - POSIX path relative to `toplevel`.
+ * @task T14012
+ */
+export function gitHeadHasPath(toplevel: string, relPath: string): boolean {
+  return gitProbe(toplevel, ['cat-file', '-e', `HEAD:${relPath}`]) !== null;
+}
+
+/**
+ * The default-branch refs of the checkout at `toplevel` that resolve:
+ * `origin/HEAD`'s target (e.g. `origin/main`) and the matching local branch,
+ * else whichever of local `main`/`master` exists. Empty when none resolves.
+ *
+ * Kept to plain git so callers outside the spawn/worktree graph can use it;
+ * `getDefaultBranch` in `spawn/branch-integration.ts` adds the config override.
+ *
+ * @param toplevel - Checkout toplevel.
+ * @task T14117
+ */
+export function gitDefaultBranchRefs(toplevel: string): string[] {
+  const refs: string[] = [];
+  const remoteHead = gitProbe(toplevel, ['rev-parse', '--abbrev-ref', 'origin/HEAD']);
+  if (remoteHead !== null && remoteHead.startsWith('origin/') && remoteHead !== 'origin/HEAD') {
+    refs.push(remoteHead);
+    const local = remoteHead.slice('origin/'.length);
+    if (gitProbe(toplevel, ['rev-parse', '--verify', '--quiet', `refs/heads/${local}`]) !== null) {
+      refs.push(local);
+    }
+    return refs;
+  }
+  for (const local of ['main', 'master']) {
+    if (gitProbe(toplevel, ['rev-parse', '--verify', '--quiet', `refs/heads/${local}`]) !== null) {
+      refs.push(local);
+      const remote = `origin/${local}`;
+      if (
+        gitProbe(toplevel, ['rev-parse', '--verify', '--quiet', `refs/remotes/${remote}`]) !== null
+      ) {
+        refs.push(remote);
+      }
+      break;
+    }
+  }
+  return refs;
+}
+
+/**
+ * Whether commit-ish `ref` of the checkout at `toplevel` tracks `relPath`.
+ *
+ * Returns `null` when `ref` does not resolve to a commit (or git cannot run),
+ * so callers can tell "absent" apart from "unknown".
+ *
+ * @param toplevel - Checkout toplevel.
+ * @param ref - Any commit-ish (`HEAD`, `main`, `origin/main`, a sha).
+ * @param relPath - POSIX path relative to `toplevel`.
+ * @task T14117
+ */
+export function gitRefHasPath(toplevel: string, ref: string, relPath: string): boolean | null {
+  if (gitProbe(toplevel, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]) === null) {
+    return null;
+  }
+  return gitProbe(toplevel, ['cat-file', '-e', `${ref}:${relPath}`]) !== null;
+}
+
+/**
+ * Toplevels of the submodules checked out below `toplevel`, recursively.
+ *
+ * @param toplevel - Superproject checkout toplevel.
+ * @returns Canonical absolute paths; empty when there are none.
+ * @task T14012
+ */
+export function gitSubmoduleToplevels(toplevel: string): string[] {
+  const out = gitProbe(toplevel, ['submodule', '--quiet', 'foreach', '--recursive', 'pwd']);
+  if (!out) return [];
+  return out
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map(canonical);
 }
 
 /**
@@ -200,13 +357,20 @@ export function findWorkTreeContainingCommit(
   candidates: readonly string[],
   sha: string,
 ): string | null {
-  if (!/^[0-9a-f]{7,40}$/i.test(sha)) return null;
-  const matches: string[] = [];
-  for (const candidate of candidates) {
-    if (gitProbe(candidate, ['cat-file', '-e', `${sha}^{commit}`]) !== null)
-      matches.push(candidate);
-  }
+  const matches = candidates.filter((candidate) => gitHasCommit(candidate, sha));
   return matches.length === 1 ? matches[0]! : null;
+}
+
+/**
+ * True when the checkout containing `dir` has commit `sha` (a 7–40 hex sha).
+ *
+ * @param dir - Checkout to probe.
+ * @param sha - Commit SHA.
+ * @task T14012
+ */
+export function gitHasCommit(dir: string, sha: string): boolean {
+  if (!/^[0-9a-f]{7,40}$/i.test(sha)) return false;
+  return gitProbe(dir, ['cat-file', '-e', `${sha}^{commit}`]) !== null;
 }
 
 /** An evidence git root the operator declared, and where the declaration came from. */

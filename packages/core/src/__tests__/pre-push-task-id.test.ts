@@ -85,10 +85,11 @@ function runHook(
   repoDir: string,
   stdinLine: string,
   args: [string, string] = ['origin', 'file:///dev/null'],
+  env: NodeJS.ProcessEnv = {},
 ): RunResult {
   const result = spawnSync('/bin/sh', [HOOK_PATH, ...args], {
     cwd: repoDir,
-    env: { ...process.env },
+    env: { ...process.env, ...env },
     input: stdinLine,
     encoding: 'utf-8',
   });
@@ -336,5 +337,95 @@ describe('T13577 — commit-msg accepts the cleo init commit by exact subject', 
     writeFileSync(file, 'initial: cleo init\n');
     const r = spawnSync('/bin/sh', [COMMIT_MSG, file], { cwd: dir, encoding: 'utf-8' });
     expect(r.status).toBe(1);
+  });
+
+  it('skips the task-ID check for a rescue/* push, and still checks other refs in the same push (T14803)', () => {
+    const { workDir } = makeRepoWithOrigin();
+    const initial = commit(workDir, 'T1: initial');
+    execFileSync('git', ['-C', workDir, 'push', '-q', '--no-verify', 'origin', 'main']);
+    const wip = commit(workDir, 'wip: unsaved work', 'b.txt');
+
+    const rescue = runHook(
+      workDir,
+      'refs/heads/main ' + wip + ' refs/heads/rescue/cleo/T12472 ' + ZERO_SHA + '\n',
+    );
+    expect(rescue.stderr).not.toMatch(/missing task IDs/);
+    expect(rescue.status).toBe(0);
+
+    const mixed = runHook(
+      workDir,
+      'refs/heads/main ' +
+        wip +
+        ' refs/heads/rescue/cleo/T12472 ' +
+        ZERO_SHA +
+        '\n' +
+        'refs/heads/main ' +
+        wip +
+        ' refs/heads/main ' +
+        initial +
+        '\n',
+    );
+    expect(mixed.status).toBe(1);
+    expect(mixed.stderr).toContain(wip);
+
+    // A ref that only contains "rescue" is not a rescue push.
+    const lookalike = runHook(
+      workDir,
+      'refs/heads/main ' + wip + ' refs/heads/task/rescue/T1 ' + ZERO_SHA + '\n',
+    );
+    expect(lookalike.status).toBe(1);
+  });
+
+  it('bounds the project hooks on a rescue push: a slow hook cannot stop the rescue, and the skip is reported (T14803)', () => {
+    const { workDir } = makeRepoWithOrigin();
+    commit(workDir, 'T1: initial');
+    const wip = commit(workDir, 'wip: unsaved work', 'b.txt');
+    const bin = mkdtempSync(join(tmpdir(), 'fake-cleo-'));
+    writeFileSync(
+      join(bin, 'cleo'),
+      '#!/bin/sh\n' +
+        'case "$*" in\n' +
+        '  *--probe*) echo CLEO_PROJECT_HOOK_EXEC ;;\n' +
+        '  *"hook run"*) exec sleep 20 ;;\n' +
+        '  *--version*) echo "{\\"version\\":\\"2026.12.3\\"}" ;;\n' +
+        'esac\n',
+      { mode: 0o755 },
+    );
+    const env = { PATH: bin + ':' + process.env['PATH'], CLEO_RESCUE_HOOK_TIMEOUT: '1' };
+    const started = Date.now();
+    const res = runHook(
+      workDir,
+      'refs/heads/main ' + wip + ' refs/heads/rescue/cleo/T9 ' + ZERO_SHA + '\n',
+      undefined,
+      env,
+    );
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/NOT gated by project hooks.*timed out after 1s on a rescue push/);
+    expect(Date.now() - started).toBeLessThan(15000);
+  });
+
+  it('an explicit project-hook verdict (exit 1) still blocks a rescue push (T14803)', () => {
+    const { workDir } = makeRepoWithOrigin();
+    commit(workDir, 'T1: initial');
+    const wip = commit(workDir, 'wip: unsaved work', 'b.txt');
+    const bin = mkdtempSync(join(tmpdir(), 'fake-cleo-'));
+    writeFileSync(
+      join(bin, 'cleo'),
+      '#!/bin/sh\n' +
+        'case "$*" in\n' +
+        '  *--probe*) echo CLEO_PROJECT_HOOK_EXEC ;;\n' +
+        '  *"hook run"*) exit 1 ;;\n' +
+        'esac\n',
+      { mode: 0o755 },
+    );
+    const res = runHook(
+      workDir,
+      'refs/heads/main ' + wip + ' refs/heads/rescue/cleo/T9 ' + ZERO_SHA + '\n',
+      undefined,
+      {
+        PATH: bin + ':' + process.env['PATH'],
+      },
+    );
+    expect(res.status).toBe(1);
   });
 });

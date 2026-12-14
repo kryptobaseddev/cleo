@@ -44,7 +44,8 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { updateJsonConfigFile } from '@cleocode/caamp';
 import type { HeavyCommandHookMode } from '@cleocode/contracts';
-import { CLEO_HOOK_MARKER, hookMap, isPlainObject } from './hook-config.js';
+import { boundedExecOptions } from '@cleocode/paths';
+import { appendHookEntry, CLEO_HOOK_MARKER, hookMap, isPlainObject } from './hook-config.js';
 
 /** Identifies the heavy-command hook among CLEO's hook commands. */
 export const HEAVY_COMMAND_HOOK_ID = 'cleo hook heavy-command';
@@ -460,44 +461,247 @@ export function isAskEnforceHookObject(hook: unknown): boolean {
   );
 }
 
+/** The command CLEO's Stop dispatcher runs (T13796); also its marker. */
+export const STOP_DISPATCH_HOOK_ID = 'cleo hook stop';
+
+/** Seconds a Stop dispatch may take: the goal tick (60 s at most) and ask-enforce. */
+export const STOP_DISPATCH_HOOK_TIMEOUT_SEC = 120;
+
+/** Claude Code's Stop command before T13796, which ended the session on its own. */
+export const LEGACY_SESSION_END_STOP_COMMAND = 'cleo session end --quiet # cleo-hook';
+
 /**
- * Add, refresh or (`install: false`) remove CLEO's ask-enforce Stop hook in a
- * JSON hook config (`hooks.Stop`), through CAAMP's locked atomic writer. Only
- * CLEO's own hook object is touched; a malformed file throws untouched.
+ * CLEO's one Stop hook object (T13796): goal tick → ask-enforce. It never ends
+ * the session (T13913); {@link sessionEndHookObject} does, on `SessionEnd`.
+ * Like the ask-enforce script, it forwards only a JSON answer and always exits
+ * 0, so a machine without `cleo` (or with an older one) is never blocked.
+ *
+ * @param provider - `claude-code` or `codex` (Codex runs hooks through the login shell).
+ */
+export function stopDispatchHookObject(provider: 'claude-code' | 'codex'): Record<string, unknown> {
+  const script = `command -v cleo >/dev/null 2>&1 || exit 0; out="$(${STOP_DISPATCH_HOOK_ID} --provider ${provider} 2>/dev/null)"; case "$out" in "{"*) printf '%s\\n' "$out";; esac; exit 0`;
+  const line = provider === 'codex' ? `/bin/sh -c ${shellWord(script)}` : script;
+  return {
+    type: 'command',
+    command: `${line} ${CLEO_HOOK_MARKER}`,
+    timeout: STOP_DISPATCH_HOOK_TIMEOUT_SEC,
+  };
+}
+
+/** Whether one hook object is CLEO's Stop dispatcher. */
+export function isStopDispatchHookObject(hook: unknown): boolean {
+  return (
+    isPlainObject(hook) &&
+    typeof hook.command === 'string' &&
+    hook.command.includes(CLEO_HOOK_MARKER) &&
+    hook.command.includes(`${STOP_DISPATCH_HOOK_ID} `)
+  );
+}
+
+/** The separate Stop hooks the dispatcher folds in: ask-enforce and the old session end. */
+function isFoldedStopHook(hook: unknown): boolean {
+  return (
+    isAskEnforceHookObject(hook) ||
+    (isPlainObject(hook) && hook.command === LEGACY_SESSION_END_STOP_COMMAND)
+  );
+}
+
+/**
+ * Leave exactly one CLEO Stop hook, the dispatcher (or, `install: false`,
+ * none), in a `hooks` map: the separate ask-enforce and legacy session-end
+ * Stop hooks are removed in place, user hooks stay.
+ *
+ * @param hooks - The config's `hooks` map (edited in place).
+ * @param provider - `claude-code` or `codex`.
+ * @param install - `false` removes the dispatcher too.
+ * @returns whether the map changed.
+ */
+export function applyStopDispatch(
+  hooks: Record<string, unknown>,
+  provider: 'claude-code' | 'codex',
+  install: boolean,
+): boolean {
+  const folded = placeHeavyHook(hooks, null, 'Stop', isFoldedStopHook).changed;
+  const desired = install ? stopDispatchHookObject(provider) : null;
+  const placed = placeHeavyHook(hooks, desired, 'Stop', isStopDispatchHookObject);
+  if (desired === null || placed.found) return folded || placed.changed;
+  appendHookEntry(hooks, 'Stop', { hooks: [desired] });
+  return true;
+}
+
+/**
+ * Sync CLEO's Stop dispatcher into a JSON hook config through CAAMP's locked
+ * atomic writer, folding the separate ask-enforce and session-end Stop hooks
+ * into it (T13796). A malformed file throws untouched.
  *
  * @param configPath - the config file (created when missing, unless removing).
  * @param provider - `claude-code` or `codex`.
- * @param install - `false` removes the hook.
+ * @param install - `false` removes the dispatcher.
  * @returns what changed.
  */
-export async function syncJsonAskEnforceHook(
+export async function syncJsonStopDispatchHook(
   configPath: string,
   provider: 'claude-code' | 'codex',
   install: boolean,
 ): Promise<HeavyHookSyncResult> {
-  const mine = (hook: unknown) => isAskEnforceHookObject(hook);
-  if (!install) {
-    if (!existsSync(configPath)) return 'unchanged';
-    const removed = await updateJsonConfigFile(configPath, (config) => {
-      if (config.hooks === undefined) return false;
-      return placeHeavyHook(hookMap(config), null, 'Stop', mine).changed;
-    });
-    return removed ? 'removed' : 'unchanged';
-  }
-  ensureParentDir(configPath);
+  if (!install && !existsSync(configPath)) return 'unchanged';
+  if (install) ensureParentDir(configPath);
   let result: HeavyHookSyncResult = 'unchanged';
   await updateJsonConfigFile(configPath, (config) => {
+    if (!install && config.hooks === undefined) return false;
     const hooks = hookMap(config);
-    const placed = placeHeavyHook(hooks, askEnforceHookObject(provider), 'Stop', mine);
-    if (placed.found) {
-      if (placed.changed) result = 'updated';
+    const stop = hooks.Stop;
+    const had =
+      Array.isArray(stop) &&
+      stop.some(
+        (g) => isPlainObject(g) && Array.isArray(g.hooks) && g.hooks.some(isStopDispatchHookObject),
+      );
+    if (!applyStopDispatch(hooks, provider, install)) return false;
+    result = !install ? 'removed' : had ? 'updated' : 'installed';
+    return true;
+  });
+  return result;
+}
+
+/** The command CLEO's SubagentStart lean hook runs (T13667); also its marker. */
+export const SUBAGENT_START_HOOK_ID = 'cleo hook subagent-start';
+
+/**
+ * CLEO's SubagentStart lean hook object (T13667), Claude Code only. Like the
+ * Stop dispatcher, it forwards only a JSON answer and always exits 0, so a
+ * machine without `cleo` (or with an older one) never breaks a subagent.
+ */
+export function subagentStartHookObject(): Record<string, unknown> {
+  const script = `command -v cleo >/dev/null 2>&1 || exit 0; out="$(${SUBAGENT_START_HOOK_ID} --provider claude-code 2>/dev/null)"; case "$out" in "{"*) printf '%s\\n' "$out";; esac; exit 0`;
+  return {
+    type: 'command',
+    command: `${script} ${CLEO_HOOK_MARKER}`,
+    timeout: HEAVY_COMMAND_HOOK_TIMEOUT_SEC,
+  };
+}
+
+/** Whether one hook object is CLEO's SubagentStart lean hook. */
+export function isSubagentStartHookObject(hook: unknown): boolean {
+  return (
+    isPlainObject(hook) &&
+    typeof hook.command === 'string' &&
+    hook.command.includes(CLEO_HOOK_MARKER) &&
+    hook.command.includes(`${SUBAGENT_START_HOOK_ID} `)
+  );
+}
+
+/**
+ * Add, refresh or (`install: false`) remove CLEO's SubagentStart lean hook
+ * (`hooks.SubagentStart`, T13667) through CAAMP's locked atomic writer. Claude
+ * Code only: Codex has no SubagentStart event, and CLEO-spawned agents get the
+ * rules from the spawn prompt. Only CLEO's own object is touched; a malformed
+ * file throws untouched.
+ *
+ * @param configPath - Claude Code's `.claude/settings.local.json`.
+ * @param install - `false` removes the hook.
+ * @returns what changed.
+ */
+export function syncJsonSubagentStartHook(
+  configPath: string,
+  install: boolean,
+): Promise<HeavyHookSyncResult> {
+  return syncJsonEventHook(
+    configPath,
+    'SubagentStart',
+    install ? subagentStartHookObject() : null,
+    isSubagentStartHookObject,
+  );
+}
+
+/** The command CLEO's SessionEnd hook runs (T13913); also its marker. */
+export const SESSION_END_HOOK_ID = 'cleo hook session-end';
+
+/** Seconds the SessionEnd hook may take: `cleo session end`, waited for at most 20 s, then detached. */
+export const SESSION_END_HOOK_TIMEOUT_SEC = 30;
+
+/**
+ * CLEO's SessionEnd hook object (T13913), Claude Code only: the harness
+ * session really ended, so the CLEO session ends. A turn's Stop no longer
+ * does. Prints nothing and always exits 0, so a machine without `cleo` (or
+ * with an older one) never breaks the exit.
+ */
+export function sessionEndHookObject(): Record<string, unknown> {
+  const script = `command -v cleo >/dev/null 2>&1 || exit 0; ${SESSION_END_HOOK_ID} --provider claude-code >/dev/null 2>&1; exit 0`;
+  return {
+    type: 'command',
+    command: `${script} ${CLEO_HOOK_MARKER}`,
+    timeout: SESSION_END_HOOK_TIMEOUT_SEC,
+  };
+}
+
+/** Whether one hook object is CLEO's SessionEnd hook. */
+export function isSessionEndHookObject(hook: unknown): boolean {
+  return (
+    isPlainObject(hook) &&
+    typeof hook.command === 'string' &&
+    hook.command.includes(CLEO_HOOK_MARKER) &&
+    hook.command.includes(`${SESSION_END_HOOK_ID} `)
+  );
+}
+
+/**
+ * Leave exactly one CLEO SessionEnd hook (T13913) in a `hooks` map, or
+ * (`install: false`) none; user hooks stay.
+ *
+ * @param hooks - The config's `hooks` map (edited in place).
+ * @param install - `false` removes it.
+ * @returns whether the map changed.
+ */
+export function applySessionEndHook(hooks: Record<string, unknown>, install: boolean): boolean {
+  const desired = install ? sessionEndHookObject() : null;
+  const placed = placeHeavyHook(hooks, desired, 'SessionEnd', isSessionEndHookObject);
+  if (desired === null || placed.found) return placed.changed;
+  appendHookEntry(hooks, 'SessionEnd', { hooks: [desired] });
+  return true;
+}
+
+/**
+ * Add, refresh or (`install: false`) remove CLEO's SessionEnd hook
+ * (`hooks.SessionEnd`, T13913) through CAAMP's locked atomic writer. Claude
+ * Code only: Codex has no session-end event. A malformed file throws
+ * untouched.
+ *
+ * @param configPath - Claude Code's `.claude/settings.local.json`.
+ * @param install - `false` removes the hook.
+ * @returns what changed.
+ */
+export function syncJsonSessionEndHook(
+  configPath: string,
+  install: boolean,
+): Promise<HeavyHookSyncResult> {
+  return syncJsonEventHook(
+    configPath,
+    'SessionEnd',
+    install ? sessionEndHookObject() : null,
+    isSessionEndHookObject,
+  );
+}
+
+/** Place one CLEO hook object on one event (null removes it), through CAAMP's locked writer. */
+async function syncJsonEventHook(
+  configPath: string,
+  event: string,
+  desired: Record<string, unknown> | null,
+  match: (hook: unknown) => boolean,
+): Promise<HeavyHookSyncResult> {
+  const install = desired !== null;
+  if (!install && !existsSync(configPath)) return 'unchanged';
+  if (install) ensureParentDir(configPath);
+  let result: HeavyHookSyncResult = 'unchanged';
+  await updateJsonConfigFile(configPath, (config) => {
+    if (!install && config.hooks === undefined) return false;
+    const hooks = hookMap(config);
+    const placed = placeHeavyHook(hooks, desired, event, match);
+    if (desired === null || placed.found) {
+      if (placed.changed) result = install ? 'updated' : 'removed';
       return placed.changed;
     }
-    const existing = hooks.Stop;
-    hooks.Stop = [
-      ...(Array.isArray(existing) ? existing : []),
-      { hooks: [askEnforceHookObject(provider)] },
-    ];
+    appendHookEntry(hooks, event, { hooks: [desired] });
     result = 'installed';
     return true;
   });
@@ -532,12 +736,16 @@ function gitOutput(
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
   try {
-    return execFileSync('git', ['-C', projectDir, ...args], {
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 5000,
-      env,
-    }).trim();
+    return execFileSync(
+      'git',
+      ['-C', projectDir, ...args],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5000,
+        env,
+      }),
+    ).trim();
   } catch {
     return null;
   }
@@ -795,11 +1003,15 @@ export function restoreCommittedCodexHooks(projectDir: string): boolean {
   let committed: string;
   let working: unknown;
   try {
-    committed = execFileSync('git', ['-C', projectDir, 'show', `HEAD:./${CODEX_HOOKS_FILE}`], {
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 5000,
-    });
+    committed = execFileSync(
+      'git',
+      ['-C', projectDir, 'show', `HEAD:./${CODEX_HOOKS_FILE}`],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5000,
+      }),
+    );
     working = JSON.parse(readFileSync(file, 'utf-8'));
   } catch {
     return false;

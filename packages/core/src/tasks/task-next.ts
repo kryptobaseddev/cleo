@@ -4,7 +4,8 @@
  * @epic T9834
  */
 
-import type { ProjectMeta, ScoreTaskContext, Task } from '@cleocode/contracts';
+import type { ProjectMeta, ScoreTaskContext, SessionScope, Task } from '@cleocode/contracts';
+import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { readFocusState, resolveFocusSessionId } from '../sessions/focus-state-store.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -33,8 +34,9 @@ import { depsReady } from './deps-ready.js';
  * Ranks through the shared {@link scoreTask} (via {@link rankReadyTasks}):
  * the lexicographic D11161 key — priority band, then attested severity (an
  * unset severity is unknown; nothing is imputed from `kind`), then a bounded
- * tiebreak (dependency readiness, phase alignment, leverage, age), then
- * `createdAt`, then id. BRAIN patterns are informational factors only.
+ * tiebreak (dependency readiness, phase alignment, leverage, age, and a
+ * staleness penalty past 90 days, T14713), then `createdAt`, then id. Only
+ * ready leaf tasks (task or subtask) are candidates; epics and sagas never are. BRAIN patterns are informational factors only.
  * `explain` returns every factor. The briefing's `nextTasks` uses the same ranking (T12661).
  * Candidates retain the active query population; a separate canonical lookup
  * resolves explicit dependencies, including archived records. Missing/cancelled
@@ -109,7 +111,15 @@ export async function resolveRankingPhase(
 }
 
 /**
- * Rank every READY task — pending, not cancelled, all dependencies satisfied
+ * Task types `cleo next` can suggest (T14713): leaf work only. An epic or saga
+ * is a container finished through its children, never picked up as work.
+ * A record with no type is a task.
+ */
+const LEAF_TASK_TYPES: ReadonlySet<string> = new Set(['task', 'subtask']);
+
+/**
+ * Rank every READY task — a pending leaf (task or subtask, never an epic or
+ * saga, T14713), not cancelled, all dependencies satisfied
  * under the canonical lookup (archived dependencies included) — through the
  * shared {@link scoreTask}. The single ranking behind `cleo next` and the
  * briefing's `nextTasks` (T12661).
@@ -141,6 +151,7 @@ export async function rankReadyTasks(
   const candidates = allTasks.filter(
     (t) =>
       t.status === 'pending' &&
+      LEAF_TASK_TYPES.has(t.type ?? 'task') &&
       !t.cancelledAt &&
       (!opts.scopeTaskIds || opts.scopeTaskIds.has(t.id)) &&
       depsReady(t.depends, dependencyLookup),
@@ -203,4 +214,96 @@ export async function loadRankingContext(
       : await resolveRankingPhase(accessor, opts?.cwd);
   const ctx = buildRankingContext(tasks, dependencyLookup, { currentPhase, nowMs: opts?.nowMs });
   return { ctx, dependencyLookup, population: tasks };
+}
+
+/** Terminal statuses, excluded in SQL by {@link loadOpenScopeTasks}. */
+const TERMINAL = [...TERMINAL_TASK_STATUSES];
+
+/**
+ * `queryTasks`' default order: position ascending (nulls first), then
+ * createdAt, then id (T14682: the id makes the cap's cut deterministic).
+ * Strings compare by code unit, as SQLite's BINARY collation does.
+ */
+function byPositionThenCreated(a: Task, b: Task): number {
+  const pa = a.position ?? null;
+  const pb = b.position ?? null;
+  if (pa !== pb) {
+    if (pa === null) return -1;
+    if (pb === null) return 1;
+    return pa - pb;
+  }
+  const ca = a.createdAt ?? '';
+  const cb = b.createdAt ?? '';
+  if (ca !== cb) return ca < cb ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/** What {@link loadOpenScopeTasks} read (T14682). */
+export interface OpenScopeTasks {
+  /** The open tasks in the scope, in `queryTasks`' default order, at most the cap. */
+  tasks: Task[];
+  /** How many open tasks the scope holds, before the cap. */
+  total: number;
+  /** True when `total` exceeds the rows returned: the cap cut the list. */
+  truncated: boolean;
+}
+
+/**
+ * The most open tasks {@link loadOpenScopeTasks} reads in one call (T14682).
+ * A store with more open tasks than this ranks and lists the first ones in
+ * `queryTasks`' default order; output is unchanged up to the cap.
+ */
+export const OPEN_SCOPE_TASK_CAP = 2000;
+
+/**
+ * Load the non-terminal tasks in a session scope (T14680 · T14682).
+ *
+ * `queryTasks({})` loads every task row; a caller that only ranks or lists the
+ * work still open in a scope reads it through this helper instead. Every read
+ * is filtered in SQL, returns summary rows (no description, notes, acceptance,
+ * files or verification) and stops at `cap` rows.
+ *
+ * A global scope, or one with no root, reads the non-terminal tasks. A rooted
+ * scope reads the open root and its open descendants, reached through
+ * non-archived tasks as `queryTasks({})` reached them (an open task under an
+ * archived parent is out of scope), plus its open `explicitTaskIds`. Rows come
+ * back in `queryTasks`' default order.
+ *
+ * @param accessor - Task store.
+ * @param scope - Session scope; undefined means global.
+ * @param cap - Most rows returned; {@link OPEN_SCOPE_TASK_CAP} by default.
+ * @returns The non-terminal tasks within the scope (at most `cap`), how many
+ *   the scope holds, and whether the cap cut the list, so a caller can say so.
+ * @example
+ * ```ts
+ * const { tasks, truncated } = await loadOpenScopeTasks(accessor, session.scope);
+ * ```
+ */
+export async function loadOpenScopeTasks(
+  accessor: Pick<DataAccessor, 'queryTasks'>,
+  scope: Pick<SessionScope, 'type' | 'rootTaskId' | 'epicId' | 'explicitTaskIds'> | undefined,
+  cap: number = OPEN_SCOPE_TASK_CAP,
+): Promise<OpenScopeTasks> {
+  const open = { excludeStatus: TERMINAL, summary: true, limit: cap } as const;
+  const rootId = scope && scope.type !== 'global' ? (scope.rootTaskId ?? scope.epicId) : undefined;
+  if (!rootId) {
+    const { tasks, total } = await accessor.queryTasks(open);
+    return { tasks, total, truncated: total > tasks.length };
+  }
+
+  const named = [rootId, ...(scope?.explicitTaskIds ?? [])];
+  const [subtree, listed, namedDescendants] = await Promise.all([
+    accessor.queryTasks({ ...open, descendantOf: rootId }),
+    accessor.queryTasks({ ...open, ids: named }),
+    // Named ids that are also descendants, counted once in the total.
+    accessor.queryTasks({ ...open, ids: named, descendantOf: rootId, limit: 0 }),
+  ]);
+  const byId = new Map<string, Task>();
+  for (const t of [...listed.tasks, ...subtree.tasks]) byId.set(t.id, t);
+  const tasks = [...byId.values()]
+    .filter((t) => !TERMINAL_TASK_STATUSES.has(t.status))
+    .sort(byPositionThenCreated)
+    .slice(0, cap);
+  const total = Math.max(tasks.length, subtree.total + listed.total - namedDescendants.total);
+  return { tasks, total, truncated: total > tasks.length };
 }

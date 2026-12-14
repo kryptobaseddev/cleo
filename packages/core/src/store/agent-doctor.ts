@@ -21,13 +21,26 @@
  *   that the `agent_skills` junction is missing (requires a parseable file).
  * - **D-006** `extra-skills`      — `agent_skills` binds a skill that is not
  *   present in the manifest's declared `skills[]`.
- * - **D-007** `cant-parse-error`  — the file on disk failed to parse.
+ * - **D-007** `cant-parse-error`  — the file on disk failed to read or, when the
+ *   caller supplies {@link BuildDoctorReportOptions.cantParses}, to parse. An
+ *   unedited seed (file digest equals `seed_sha256`, the digest recorded when
+ *   the packaged template was installed) with a packaged template of the same
+ *   name is refreshed from that template by {@link reconcileDoctor} (T14654).
  * - **D-008** `legacy-path`       — row uses the pre-T889 `.cleo/agents/`
  *   path instead of `.cleo/cant/agents/`.
  * - **D-009** `deprecated-live`   — a deprecated agent is still registered
  *   without an alias redirect row.
  * - **D-010** `legacy-json`       — discovered `~/.cleo/agent-registry.json`
  *   from a pre-T889 install.
+ * - **D-011** `shadowed-copy`     — a scanned `.cant` file is not the file its
+ *   registry row points at (e.g. a stale `<cleoHome>/agents/` copy left after
+ *   a reinstall to `<cleoHome>/cant/agents/`). Info only: no drift checks run
+ *   against it and no fix command installs it, so it cannot overwrite the
+ *   registered agent (T14600).
+ *   A seed installed before `seed_sha256` existed is proven unedited by
+ *   {@link HISTORICAL_SEED_SHA256} instead (T14655).
+ * - **D-012** `parser-unavailable` — {@link BuildDoctorReportOptions.cantParses}
+ *   threw, so the D-007 parse check was skipped for this run (T14654).
  *
  * The module is intentionally dependency-light and does NOT import
  * `@cleocode/cant` (a circular dependency) — skill-list extraction reuses
@@ -42,11 +55,16 @@
 import { createHash } from 'node:crypto';
 import { access, readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AgentDoctorCode, AgentDoctorFinding, DoctorReport } from '@cleocode/contracts';
+import { resolveAgentTemplates } from '../agents/resolveAgentTemplates.js';
 import { rerouteLegacyStarterBundlePaths } from '../agents/seed-install.js';
-import { getCleoGlobalCantAgentsDir } from '../paths.js';
+import { getCleoGlobalCantAgentsDir, getCleoLegacyGlobalAgentsDir } from '../paths.js';
+import { installAgentFromCant } from './agent-install.js';
+import { HISTORICAL_SEED_SHA256 } from './agent-seed-digests.js';
+
+export { HISTORICAL_SEED_SHA256 } from './agent-seed-digests.js';
 
 // ---------------------------------------------------------------------------
 // Public API shapes
@@ -72,10 +90,33 @@ export interface BuildDoctorReportOptions {
    */
   globalCantDir?: string;
   /**
+   * Override the legacy global agents directory (`<cleoHome>/agents/`, where
+   * `cleo agent install --global` wrote before T14600). Also scanned at the
+   * global tier after the canonical directory; defaults to
+   * {@link getCleoLegacyGlobalAgentsDir}.
+   */
+  legacyGlobalCantDir?: string;
+  /**
    * Override `~/` for the D-010 legacy-json probe. Tests pass a tmp path
    * here; production callers should leave it `undefined`.
    */
   homeDir?: string;
+  /**
+   * Whether a `.cant` file parses with the current CANT grammar. Core does not
+   * depend on `@cleocode/cant`, so the CLI supplies the real parser here. When
+   * omitted, or when it throws (parser unavailable), no parse check runs.
+   */
+  cantParses?: (cantPath: string) => Promise<boolean>;
+  /**
+   * Override the packaged agent templates directory consulted for D-007 seed
+   * refreshes; defaults to {@link resolveAgentTemplates}.
+   */
+  templatesDir?: string | null;
+  /**
+   * Override {@link HISTORICAL_SEED_SHA256}, the digests that prove a seed
+   * installed before `seed_sha256` was recorded is unedited (T14655).
+   */
+  historicalSeedDigests?: Readonly<Record<string, readonly string[]>>;
 }
 
 /**
@@ -105,6 +146,16 @@ export interface ReconcileDoctorOptions {
    * the registry from disk state that wasn't vetted.
    */
   rehydrateFromSeed?: boolean;
+  /**
+   * Override the packaged agent templates directory used to refresh an
+   * unparseable unedited seed (D-007); defaults to {@link resolveAgentTemplates}.
+   */
+  templatesDir?: string | null;
+  /**
+   * Override {@link HISTORICAL_SEED_SHA256}, the digests that prove a seed
+   * installed before `seed_sha256` was recorded is unedited (T14655).
+   */
+  historicalSeedDigests?: Readonly<Record<string, readonly string[]>>;
 }
 
 /**
@@ -133,6 +184,8 @@ interface DoctorAgentRow {
   cant_path: string | null;
   cant_sha256: string | null;
   skills: string | null;
+  installed_from?: string | null;
+  seed_sha256?: string | null;
 }
 
 /** Shape of the skill-join rows used to detect D-005 / D-006 drift. */
@@ -172,6 +225,51 @@ interface TierScan {
  */
 function sha256Hex(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+/**
+ * Resolve the packaged template a seed agent can be refreshed from, but only
+ * when refreshing loses nothing: the row came from a seed, the file on disk
+ * is byte-identical to the packaged seed that was installed (`seed_sha256`),
+ * and a template of the same name ships (T14654).
+ *
+ * @param row - Registry row of the agent.
+ * @param fileHash - SHA-256 of the file on disk.
+ * @param templatesDir - Packaged templates directory, or `null` when absent.
+ * @returns The template path, or `null` when the file must not be replaced.
+ */
+async function refreshableSeedTemplate(
+  row: Pick<DoctorAgentRow, 'agent_id' | 'installed_from' | 'seed_sha256'>,
+  fileHash: string,
+  templatesDir: string | null,
+  historicalDigests: Readonly<Record<string, readonly string[]>>,
+): Promise<string | null> {
+  if (row.installed_from !== 'seed') return null;
+  // seed_sha256, never cant_sha256: the D-003 repair rewrites cant_sha256 to an
+  // edited file's digest, so only seed_sha256 proves the bytes are the seed's.
+  // A seed installed before seed_sha256 existed (NULL) is proven unedited only
+  // by matching a packaged template version that once shipped (T14655).
+  const unedited = row.seed_sha256
+    ? row.seed_sha256 === fileHash
+    : (historicalDigests[row.agent_id] ?? []).includes(fileHash);
+  if (!unedited) return null;
+  return packagedTemplate(row.agent_id, templatesDir);
+}
+
+/**
+ * Path of the packaged template named after `agentId`, when one ships.
+ *
+ * @param agentId - Agent id (the template file is `<agentId>.cant`).
+ * @param templatesDir - Packaged templates directory, or `null` when absent.
+ * @returns The template path, or `null` when no such template ships.
+ */
+async function packagedTemplate(
+  agentId: string,
+  templatesDir: string | null,
+): Promise<string | null> {
+  if (!templatesDir) return null;
+  const template = join(templatesDir, `${agentId}.cant`);
+  return (await exists(template)) ? template : null;
 }
 
 /**
@@ -244,7 +342,12 @@ function extractCantSkills(raw: string): string[] {
  */
 function resolveTierDirs(options: BuildDoctorReportOptions): TierScan[] {
   const globalDir = options.globalCantDir ?? getCleoGlobalCantAgentsDir();
-  const scans: TierScan[] = [{ tier: 'global', dir: globalDir }];
+  const legacyDir = options.legacyGlobalCantDir ?? getCleoLegacyGlobalAgentsDir();
+  // The legacy dir holds agents installed globally before T14600.
+  const scans: TierScan[] = [
+    { tier: 'global', dir: globalDir },
+    { tier: 'global', dir: legacyDir },
+  ];
   if (options.projectRoot) {
     scans.push({
       tier: 'project',
@@ -312,6 +415,10 @@ export async function buildDoctorReport(
   }
 
   const scans = resolveTierDirs(options);
+  const templatesDir =
+    options.templatesDir !== undefined ? options.templatesDir : resolveAgentTemplates();
+  let cantParses = options.cantParses;
+  const historicalDigests = options.historicalSeedDigests ?? HISTORICAL_SEED_SHA256;
 
   // --- D-001 / D-003 / D-005 / D-006 / D-007: filesystem-driven walk -------
   for (const scan of scans) {
@@ -322,7 +429,7 @@ export async function buildDoctorReport(
 
       const row = db
         .prepare(
-          'SELECT id, agent_id, tier, cant_path, cant_sha256, skills FROM agent_registry_agents WHERE agent_id = ? AND tier = ?',
+          'SELECT id, agent_id, tier, cant_path, cant_sha256, skills, installed_from, seed_sha256 FROM agent_registry_agents WHERE agent_id = ? AND tier = ?',
         )
         .get(agentId, scan.tier) as DoctorAgentRow | undefined;
 
@@ -337,17 +444,33 @@ export async function buildDoctorReport(
         continue;
       }
 
+      // D-011 — this file is not the registered one. Never drift-check it or
+      // suggest installing it: `install --force` would copy a stale file over
+      // the agent the row points at.
+      if (row.cant_path && resolve(row.cant_path) !== resolve(path)) {
+        findings.push({
+          code: 'D-011',
+          severity: 'info',
+          subject: `${scan.tier}:${agentId}`,
+          message: `Shadowed copy: ${path} is not the registered file; the registry row points at ${row.cant_path}, which wins.`,
+        });
+        continue;
+      }
+
       // D-003 — sha256 drift
       let parsedSkills: string[] | null = null;
+      let actualHash = '';
+      let drifted = false;
       try {
         const buf = await readFile(path);
-        const actualHash = sha256Hex(buf);
+        actualHash = sha256Hex(buf);
         if (row.cant_sha256 && actualHash !== row.cant_sha256) {
+          drifted = true;
           findings.push({
             code: 'D-003',
             severity: 'error',
             subject: `${scan.tier}:${agentId}`,
-            message: `SHA256 mismatch: file=${actualHash.slice(0, HEX_SHORT)}..., registry=${row.cant_sha256.slice(0, HEX_SHORT)}...`,
+            message: `SHA256 mismatch in ${path}: file=${actualHash.slice(0, HEX_SHORT)}..., registry=${row.cant_sha256.slice(0, HEX_SHORT)}...`,
             fixCommand: `cleo agent install ${path} --force${scan.tier === 'global' ? ' --global' : ''}`,
           });
         }
@@ -357,8 +480,49 @@ export async function buildDoctorReport(
           code: 'D-007',
           severity: 'error',
           subject: `${scan.tier}:${agentId}`,
-          message: `Failed to read .cant file: ${readErr instanceof Error ? readErr.message : String(readErr)}`,
+          message: `Failed to read .cant file ${path}: ${readErr instanceof Error ? readErr.message : String(readErr)}`,
         });
+        continue;
+      }
+
+      // D-007 — the file does not parse with the current grammar (T14654).
+      let parses = true;
+      try {
+        if (cantParses) parses = await cantParses(path);
+      } catch (parseErr) {
+        // D-012 — the parser could not run: say so once, skip the check.
+        cantParses = undefined;
+        findings.push({
+          code: 'D-012',
+          severity: 'warn',
+          subject: 'cant-parser',
+          message: `CANT parser unavailable, so the D-007 parse check was skipped: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+        });
+      }
+      if (!parses) {
+        // A D-003 drift means the file was edited: never offer a refresh.
+        const template = drifted
+          ? null
+          : await refreshableSeedTemplate(row, actualHash, templatesDir, historicalDigests);
+        // Reinstalling the same broken bytes never parses: the fix installs the
+        // packaged template (the replaced bytes are kept as a .bak-<instant> that is
+        // never pruned when they hold edits) or,
+        // with none shipped, there is no command until the file is rewritten.
+        const packaged = template ? null : await packagedTemplate(agentId, templatesDir);
+        const tierFlag = scan.tier === 'global' ? ' --global' : '';
+        const finding: AgentDoctorFinding = {
+          code: 'D-007',
+          severity: 'error',
+          subject: `${scan.tier}:${agentId}`,
+          message: template
+            ? `${path} does not parse with the current CANT grammar. It is an unedited seed, so --repair refreshes it from the packaged template ${template}.`
+            : packaged
+              ? `${path} does not parse with the current CANT grammar and is not provably the unedited packaged seed (edited after install, or installed from bytes no packaged template ever shipped), so it is left alone. Port your changes to the current syntax, or run the fix command: it REPLACES this file, and your edits with it, by the packaged template ${packaged}. Your current bytes are first copied to ${path}.bak-<install instant>, and a backup of edited content is never pruned.`
+              : `${path} does not parse with the current CANT grammar and no packaged template named ${agentId}.cant ships, so it is left alone. Rewrite it in the current syntax, then run: cleo agent install ${path} --force${tierFlag}`,
+        };
+        if (template) finding.fixCommand = 'cleo agent doctor --repair';
+        else if (packaged) finding.fixCommand = `cleo agent install ${packaged} --force${tierFlag}`;
+        findings.push(finding);
         continue;
       }
 
@@ -385,7 +549,7 @@ export async function buildDoctorReport(
             code: 'D-005',
             severity: 'warn',
             subject: `${scan.tier}:${agentId}`,
-            message: `Missing junction: .cant declares '${slug}' but agent_skills lacks the row.`,
+            message: `Missing junction: ${path} declares '${slug}' but agent_skills lacks the row.`,
             fixCommand: `cleo agent install ${path} --force${scan.tier === 'global' ? ' --global' : ''}`,
           });
         }
@@ -396,7 +560,7 @@ export async function buildDoctorReport(
             code: 'D-006',
             severity: 'warn',
             subject: `${scan.tier}:${agentId}`,
-            message: `Stale junction: agent_skills binds '${slug}' but .cant no longer declares it.`,
+            message: `Stale junction: agent_skills binds '${slug}' but ${path} no longer declares it.`,
             fixCommand: `cleo agent install ${path} --force${scan.tier === 'global' ? ' --global' : ''}`,
           });
         }
@@ -543,9 +707,71 @@ export async function reconcileDoctor(
         }
         break;
       }
+      case 'D-007': {
+        // Refresh an unparseable seed from its packaged template, only when the
+        // file is byte-identical to the installed packaged seed and no D-003
+        // in this run says the file was edited (T14654).
+        const [tier, agentId] = finding.subject.split(':');
+        if (findings.some((f) => f.code === 'D-003' && f.subject === finding.subject)) {
+          skipped.push(finding.code);
+          break;
+        }
+        const row = db
+          .prepare(
+            'SELECT agent_id, cant_path, installed_from, seed_sha256 FROM agent_registry_agents WHERE agent_id = ? AND tier = ?',
+          )
+          .get(agentId ?? '', tier ?? '') as
+          | Pick<DoctorAgentRow, 'agent_id' | 'cant_path' | 'installed_from' | 'seed_sha256'>
+          | undefined;
+        let fileHash: string | null = null;
+        try {
+          if (row?.cant_path) fileHash = sha256Hex(await readFile(row.cant_path));
+        } catch {
+          // Unreadable file: nothing to refresh.
+        }
+        const templatesDir =
+          options.templatesDir !== undefined ? options.templatesDir : resolveAgentTemplates();
+        const template =
+          row?.cant_path && fileHash
+            ? await refreshableSeedTemplate(
+                row,
+                fileHash,
+                templatesDir,
+                options.historicalSeedDigests ?? HISTORICAL_SEED_SHA256,
+              )
+            : null;
+        const cantPath = row?.cant_path ? resolve(row.cant_path) : null;
+        // The install writes to <projectRoot>/.cleo/cant/agents/<id>.cant or
+        // <globalDir>/<id>.cant; derive both from the row so it lands in place.
+        const projectRoot = cantPath ? resolve(cantPath, '..', '..', '..', '..') : '';
+        const inPlace =
+          tier === 'global' ||
+          (tier === 'project' &&
+            cantPath === join(projectRoot, '.cleo', 'cant', 'agents', `${agentId}.cant`));
+        if (!template || !cantPath || !inPlace || (tier !== 'global' && tier !== 'project')) {
+          skipped.push(finding.code);
+          break;
+        }
+        try {
+          installAgentFromCant(db, {
+            cantSource: template,
+            targetTier: tier,
+            installedFrom: 'seed',
+            projectRoot,
+            globalCantDir: dirname(cantPath),
+            force: true,
+            packagedSeed: true,
+          });
+          repaired.push(finding.code);
+        } catch {
+          // installAgentFromCant restores its own file + row on failure.
+          skipped.push(finding.code);
+        }
+        break;
+      }
       default: {
         // D-001 (rehydrate-from-seed), D-004/D-005/D-006 (skill reconciliation),
-        // D-007 (cant parse), D-008 (path migration), D-009 (deprecated-live),
+        // D-007 (edited or template-less unparseable file), D-008 (path migration), D-009 (deprecated-live),
         // D-010 (legacy JSON import) all require explicit opt-in flags that
         // are validated by the CLI layer. Mark them as skipped so the caller
         // knows they weren't auto-repaired.

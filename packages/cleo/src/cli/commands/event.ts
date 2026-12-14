@@ -6,7 +6,7 @@
  *   cleo event tail     — stream events from the agent event log
  *
  * @see packages/core/src/events/event-bus.ts
- * @see .cleo/adrs/ADR-071-cleo-observability-event-bus.md
+ * @see docs/adr/adr-071-cleo-observability-event-bus.md
  * @task T1651
  * @task T1652
  */
@@ -52,7 +52,7 @@ function resolveProjectRoot(arg: string | undefined): string {
  * `cleo event append` — emit a structured lifecycle event from an agent.
  *
  * Accepts `--kind`, `--task`, `--agent`, and optional `--payload` (JSON string).
- * Transport is determined by `CLEO_EVENTS_TRANSPORT` env var (default: conduit).
+ * Transport is determined by `CLEO_EVENTS_TRANSPORT` env var (default: file, T13953).
  *
  * @task T1651
  */

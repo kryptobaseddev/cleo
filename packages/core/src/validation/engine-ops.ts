@@ -12,11 +12,13 @@
  * @epic T1566
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   AcceptanceGate,
+  AcRow,
   EvidenceAtom,
   EvidenceValidationContext,
   KnowledgeCoverage,
@@ -25,7 +27,7 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
-import { loadConfig } from '../config.js';
+import { compactKnowledgeCoverage } from '../doctor/knowledge-summary.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
@@ -43,29 +45,41 @@ import {
 } from '../store/background-ops.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
+  boundHeadGapReason,
   checkCallsiteCoverageAtom,
   checkEngineMigrationLocDrop,
   checkGateEvidenceMinimumDetailed,
   checkTaskEvidenceContext,
   composeGateEvidence,
-  DECISION_ONLY_INAPPLICABLE_GATES,
+  DECISION_ONLY_RELAXED_GATES,
+  decisionOnlyRouteNote,
+  droppedProfileNote,
   isDecisionOnlyImplementation,
   isHardAtom,
   type ParsedAtom,
   parseEvidence,
+  taskEvidenceKind,
   validateAtom,
 } from '../tasks/evidence.js';
+import { type EvidenceTree, resolveEvidenceTree } from '../tasks/evidence-tree.js';
 import { appendForceBypassLine, appendGateAuditLine } from '../tasks/gate-audit.js';
 import { describeGateNotes } from '../tasks/gate-notes.js';
 import { readAllowCachedGates } from '../tasks/gate-result-cache.js';
 import {
   createTaskGateReceipt,
+  GATE_ADMISSION_REFUSED_PREFIX,
   GATE_CACHE_INVALID_PREFIX,
   GATE_NOT_CACHED_PREFIX,
   revalidateTaskGateResults,
   runTaskGates,
   typedGateAdmissionMs,
 } from '../tasks/gate-runner.js';
+import {
+  evidenceProfileOf,
+  ignoredProfileReason,
+  loadVerificationGatePolicy,
+  requiredGatesFor,
+} from '../tasks/verification-policy.js';
 import {
   hasCallsiteCoverageLabel,
   hasEngineMigrationLabel,
@@ -142,35 +156,6 @@ function initVerification(): TaskVerification {
   };
 }
 
-/**
- * Evaluate CLEO_OWNER_OVERRIDE environment and return the override state +
- * reason. Documented in ADR-051 §7.4.
- *
- * T1118 L4b: If CLEO_AGENT_ROLE is a restricted role (worker|lead|subagent),
- * override is silently rejected here even if the env var is set. This prevents
- * agents from using CLEO_OWNER_OVERRIDE to bypass evidence gates.
- *
- * @task T832
- * @task T1118
- */
-function readOverrideState(): { override: boolean; reason: string } {
-  const raw = process.env['CLEO_OWNER_OVERRIDE'];
-  const override = raw === '1' || raw === 'true';
-  const reason = (process.env['CLEO_OWNER_OVERRIDE_REASON'] ?? '').trim() || 'unspecified';
-
-  // T1118 L4b — reject override for restricted agent roles.
-  if (override) {
-    const role = process.env['CLEO_AGENT_ROLE'];
-    const forbiddenRoles = new Set(['worker', 'lead', 'subagent']);
-    if (role && forbiddenRoles.has(role)) {
-      // Silently downgrade — the agent cannot use override.
-      return { override: false, reason: 'E_OVERRIDE_FORBIDDEN_AGENT_ROLE' };
-    }
-  }
-
-  return { override, reason };
-}
-
 function computePassed(
   verification: TaskVerification,
   requiredGates: VerificationGate[] = DEFAULT_REQUIRED_GATES,
@@ -186,6 +171,78 @@ function getMissingGates(
   requiredGates: VerificationGate[] = DEFAULT_REQUIRED_GATES,
 ): VerificationGate[] {
   return requiredGates.filter((g) => verification.gates[g] !== true);
+}
+
+/**
+ * The task's criteria a write names with `satisfies:<taskId>#…` (T14094), by
+ * `AC<n>` alias or UUID, each with its alias. A name that matches no row is
+ * left out here; the satisfies validator refuses it on its own. Their write
+ * times are returned as UTC ISO-8601 (`parseStoreTimestamp`: the store's
+ * zoneless `datetime('now')` text is UTC, never local time), or null when
+ * unreadable.
+ */
+async function creditedCriteriaOf(
+  atoms: readonly ParsedAtom[],
+  taskId: string,
+  rows: readonly AcRow[],
+): Promise<Array<Pick<AcRow, 'id' | 'text' | 'createdAt' | 'updatedAt'> & { alias: string }>> {
+  const named = atoms.flatMap((atom) =>
+    atom.kind === 'satisfies' && atom.targetTaskId === taskId ? [atom] : [],
+  );
+  if (named.length === 0) return [];
+  // Loaded only when criteria are credited, off the CLI startup graph (gate 39).
+  const { parseStoreTimestamp } = await import('../store/row-identity.js');
+  const utc = (text: string | null): string | null => {
+    const ms = parseStoreTimestamp(text);
+    return ms === null ? null : new Date(ms).toISOString();
+  };
+  return rows
+    .filter((row) =>
+      named.some(
+        (atom) =>
+          atom.targetAcId === row.id || atom.targetAcAlias?.toUpperCase() === `AC${row.ordinal}`,
+      ),
+    )
+    .map((row) => ({
+      id: row.id,
+      text: row.text,
+      createdAt: utc(row.createdAt) ?? '',
+      updatedAt: utc(row.updatedAt),
+      alias: `AC${row.ordinal}`,
+    }));
+}
+
+/** The `test-run:` paths of one evidence write, judged together for coverage (T14031). */
+function testRunPathsOf(atoms: readonly ParsedAtom[]): string[] {
+  return atoms.flatMap((atom) => (atom.kind === 'test-run' ? [atom.path] : []));
+}
+
+/**
+ * The `test-run:`/`qa-run:` reports of a write whose bytes changed after they
+ * were validated and hashed (T14056). `--run-typed` executes the typed gates
+ * after the evidence is validated, and a gate command can rewrite the very
+ * report the write cites: its recorded hash would then name bytes that no
+ * longer exist.
+ *
+ * @param atoms - The write's validated atoms.
+ * @returns The rewritten (or removed) reports' paths, as the write named them.
+ * @task T14056
+ */
+async function rewrittenReports(atoms: readonly EvidenceAtom[]): Promise<string[]> {
+  const rewritten: string[] = [];
+  for (const atom of atoms) {
+    if (atom.kind !== 'test-run' && atom.kind !== 'qa-run') continue;
+    let sha256: string | null;
+    try {
+      sha256 = createHash('sha256')
+        .update(await readFile(atom.resolvedPath ?? atom.path))
+        .digest('hex');
+    } catch {
+      sha256 = null; // removed: no longer the validated bytes either
+    }
+    if (sha256 !== atom.sha256) rewritten.push(atom.path);
+  }
+  return rewritten;
 }
 
 type SatisfiesEvidenceAtom = Extract<EvidenceAtom, { kind: 'satisfies' }>;
@@ -216,22 +273,6 @@ function buildSatisfiesAcBindingRows(
       },
     ];
   });
-}
-
-/** Load required gates from project config, falling back to hardcoded defaults. */
-async function loadRequiredGates(projectRoot: string): Promise<VerificationGate[]> {
-  try {
-    const config = await loadConfig(projectRoot);
-    const cfgGates = config.verification?.requiredGates;
-    if (Array.isArray(cfgGates) && cfgGates.length > 0) {
-      return cfgGates.filter((g): g is VerificationGate =>
-        DEFAULT_REQUIRED_GATES.includes(g as VerificationGate),
-      );
-    }
-  } catch {
-    // fallback
-  }
-  return [...DEFAULT_REQUIRED_GATES];
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +351,11 @@ export interface GateVerifyParams {
    */
   sharedEvidence?: boolean;
   /**
+   * Set only by the merge sweep (T14259): see
+   * {@link EvidenceValidationContext.reviewedLinkage}. Not a CLI flag.
+   */
+  reviewedLinkage?: boolean;
+  /**
    * `--no-run` (T12621). Since T13521 (owner decision) every write is
    * cache-only unless {@link GateVerifyParams.runTyped} is set, so this flag
    * only states that default explicitly; it refuses alongside `runTyped`.
@@ -352,6 +398,8 @@ export interface GateVerifyResult {
   verificationStatus: 'passed' | 'pending';
   passed: boolean;
   round: number;
+  /** Approved closure waivers on the task (T14812); absent when it has none. */
+  closedByWaiver?: NonNullable<TaskVerification['closedByWaiver']>;
   requiredGates: VerificationGate[];
   missingGates: VerificationGate[];
   action?: 'view' | 'set_gate' | 'set_all' | 'reset' | 'preview';
@@ -361,6 +409,11 @@ export interface GateVerifyResult {
   evidenceStored?: EvidenceAtom[];
   /** True when CLEO_OWNER_OVERRIDE bypassed evidence validation (T832). */
   override?: boolean;
+  /**
+   * The checkout this write's evidence was bound in and the tier that chose
+   * it ({@link resolveEvidenceTree}, T14058). Present when evidence was stored.
+   */
+  evidenceRoot?: EvidenceTree;
   /**
    * Actionable next-step hint emitted when all required gates become green
    * after a write (policy-b: verify never auto-completes, explicit complete
@@ -445,13 +498,17 @@ export async function validateGateVerify(
     // Validate task ID format
     const idPattern = /^T\d{3,}$/;
     if (!idPattern.test(taskId)) {
-      return engineError('E_INVALID_INPUT', `Invalid task ID format: ${taskId}`);
+      return engineError('E_INVALID_INPUT', `Invalid task ID format: ${taskId}`, {
+        fix: 'cleo find "<title words>" --include-archive',
+      });
     }
 
     const accessor = await getTaskAccessor(projectRoot);
     const task = await accessor.loadSingleTask(taskId);
     if (!task) {
-      return engineError('E_NOT_FOUND', `Task ${taskId} not found`);
+      return engineError('E_NOT_FOUND', `Task ${taskId} not found`, {
+        fix: 'cleo find "<title words>" --include-archive',
+      });
     }
 
     // Completed tasks are immutable w.r.t. verification (ADR-051 §11.1).
@@ -460,6 +517,7 @@ export async function validateGateVerify(
       return engineError(
         'E_ALREADY_DONE',
         `Task ${taskId} is already done — verification evidence cannot be added to completed tasks (ADR-051 §11.1)`,
+        { fix: `cleo show ${taskId} --full` },
       );
     }
 
@@ -480,6 +538,7 @@ export async function validateGateVerify(
         // @sync-invariant none:input-shape contradictory flags are refused before any read; nothing is written
         'E_INVALID_INPUT',
         '--no-run and --run-typed contradict each other: --run-typed executes typed gates on this write, --no-run forbids it',
+        { fix: `cleo verify ${taskId} --gate <gate> --evidence '<atoms>' --run-typed` },
       );
     const executeTyped = params.runTyped === true;
     // T12621: `evidence.allowCachedGates: false` disables reuse, so a
@@ -489,6 +548,7 @@ export async function validateGateVerify(
       return engineError(
         'E_GATE_CACHE_DISABLED',
         `this project sets evidence.allowCachedGates to false, so typed gates cannot be read from the cache; re-run the same command with --run-typed to execute them on this write`,
+        { fix: `cleo verify ${taskId} --gate <gate> --evidence '<atoms>' --run-typed` },
       );
     const initialAcRows = typedWrite ? await accessor.getAcRows(taskId) : [];
     let typedExecution: OperationExecutionContext | undefined;
@@ -537,7 +597,10 @@ export async function validateGateVerify(
           )
         : validateAtom(...args);
 
-    const configGates = await loadRequiredGates(projectRoot);
+    // T14001: the gates the task's kind requires, as cleo complete and
+    // cleo done --plan read them (a research task: its doc or decision).
+    const gatePolicy = await loadVerificationGatePolicy(projectRoot);
+    let configGates = requiredGatesFor(gatePolicy, await taskEvidenceKind(task, projectRoot));
 
     // T12625: a multi-gate write names its gates by the keys of gateEvidence.
     const multiTargets = params.gateEvidence
@@ -560,6 +623,7 @@ export async function validateGateVerify(
           unknown.length > 0
             ? `Invalid gate(s) in gateEvidence: ${unknown.join(', ')}. Valid: ${VALID_GATES.join(', ')}`
             : 'gateEvidence needs at least one gate and excludes gate, all, reset and evidence',
+          { fix: `cleo done ${taskId} --plan` },
         );
     }
 
@@ -579,6 +643,9 @@ export async function validateGateVerify(
         requiredGates: configGates,
         missingGates: missing,
         action: 'view',
+        ...(verification.closedByWaiver?.length
+          ? { closedByWaiver: verification.closedByWaiver }
+          : {}),
         ...gateNotesField(verification),
       });
     }
@@ -590,12 +657,13 @@ export async function validateGateVerify(
       value !== false &&
       !reset
     ) {
-      const { validateSpawnRequest } = await import('../lifecycle/ivtr-loop.js');
+      const { validateSpawnRequest } = await import('../lifecycle/lead-authorship.js');
       const spawnCheck = await validateSpawnRequest(taskId, 'implemented', sessionId);
       if (!spawnCheck.allowed) {
         return engineError(
           spawnCheck.code ?? 'E_LEAD_AUTHORSHIP_BYPASS',
           spawnCheck.message ?? 'Lead authorship bypass detected',
+          { fix: `cleo orchestrate spawn ${taskId}` },
         );
       }
     }
@@ -604,13 +672,29 @@ export async function validateGateVerify(
     // (value=false) and resets do NOT require evidence.
     const isWriteRequiringEvidence =
       (all || multiTargets !== null || (gate && value !== false)) && !reset;
-    const override = readOverrideState();
-    if (multiTargets && override.override)
+    const { isOwnerOverrideRequested, resolveOwnerOverride } = await import(
+      '../security/owner-override-authority.js'
+    );
+    if (multiTargets && isOwnerOverrideRequested())
       return engineError(
         'E_OVERRIDE_NOT_ACCEPTED',
         'CLEO_OWNER_OVERRIDE is not accepted by a derived multi-gate write (cleo done / verify --auto). ' +
           'Unset it, or record the gate with `cleo verify <id> --gate <gate> --evidence …`, which keeps the audited override path.',
+        { fix: `cleo verify ${taskId} --gate <gate> --evidence '<atoms>'` },
       );
+    // T13790 (owner decision 2026-10-16): only the owner — an owner-marked
+    // session on the owner's own terminal — may override; an agent without a
+    // CLEO_AGENT_ROLE is fenced like a worker. Refusals are audited.
+    const authority = isWriteRequiringEvidence
+      ? await resolveOwnerOverride(projectRoot, { surface: 'cleo verify', taskId, sessionId })
+      : { requested: false as const };
+    if (authority.requested && !authority.allowed) {
+      // @sync-invariant none:local-only a non-owner override is refused before any write; only the local audit log is appended
+      return engineError(authority.code, authority.message, { fix: `cleo done ${taskId} --plan` });
+    }
+    const override = authority.requested
+      ? { override: true, reason: authority.reason }
+      : { override: false, reason: 'unspecified' };
 
     // T1501 / P0-5 — per-session CLEO_OWNER_OVERRIDE cap.
     // Enforce before the write proceeds so the error surfaces early.
@@ -644,11 +728,25 @@ export async function validateGateVerify(
         }
       }
 
-      const capResult = checkAndIncrementOverrideCap(projectRoot, capSessionId, undefined, command);
+      // T13787: the cap is the owner's sealed evidence.overrideCapPerSession, else 10.
+      const { resolveOverrideCap } = await import('../security/override-cap-setting.js');
+      const capSetting = await resolveOverrideCap(projectRoot);
+      if (capSetting.warning) {
+        const { pushWarning } = await import('../output.js');
+        // @sync-invariant none:local-only a warning about the device-local cap seal; the write proceeds at the default cap
+        pushWarning({ code: 'W_OVERRIDE_CAP_SEAL_INVALID', message: capSetting.warning });
+      }
+      const capResult = checkAndIncrementOverrideCap(
+        projectRoot,
+        capSessionId,
+        capSetting.cap,
+        command,
+      );
       if (!capResult.allowed) {
         return engineError(
           capResult.errorCode ?? 'E_OVERRIDE_CAP_EXCEEDED',
           capResult.errorMessage ?? 'Per-session override cap exceeded.',
+          { fix: `cleo done ${taskId} --plan` },
         );
       }
       sessionOverrideOrdinal = capResult.sessionOverrideOrdinal;
@@ -676,6 +774,7 @@ export async function validateGateVerify(
         return engineError(
           seResult.errorCode ?? 'E_SHARED_EVIDENCE_FLAG_REQUIRED',
           seResult.errorMessage ?? 'Shared evidence flag required.',
+          { fix: `cleo verify ${taskId} --gate <gate> --evidence '<atoms>' --shared-evidence` },
         );
       }
       sharedEvidenceAcknowledged ||= seResult.acknowledged === true;
@@ -699,16 +798,19 @@ export async function validateGateVerify(
       // Determine target gates.
       const targets: VerificationGate[] =
         multiTargets ?? (all ? configGates : [gate as VerificationGate]);
+      const acRows = await accessor.getAcRows(taskId);
       const evidenceContext: EvidenceValidationContext = {
         task,
         gates: targets,
-        criteria: await accessor.getAcRows(taskId),
+        criteria: acRows,
+        ...(params.reviewedLinkage === true ? { reviewedLinkage: true } : {}),
       };
 
       if (!all && !multiTargets && !VALID_GATES.includes(gate as VerificationGate)) {
         return engineError(
           'E_INVALID_INPUT',
           `Invalid gate: ${gate}. Valid: ${VALID_GATES.join(', ')}`,
+          { fix: `cleo verify ${taskId}` },
         );
       }
 
@@ -726,7 +828,7 @@ export async function validateGateVerify(
           parsed = parseEvidence(evidence);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          return engineError('E_EVIDENCE_INVALID', message);
+          return engineError('E_EVIDENCE_INVALID', message, { fix: `cleo done ${taskId} --plan` });
         }
 
         // T12107 (gh#1195): a sibling `commit:` atom anchors `files:` paths —
@@ -734,6 +836,10 @@ export async function validateGateVerify(
         const siblingCommitSha = parsed.atoms.find(
           (a): a is Extract<ParsedAtom, { kind: 'commit' }> => a.kind === 'commit',
         )?.sha;
+        // T14031: test-run reports of one write cover the change together.
+        const testRunPaths = testRunPathsOf(parsed.atoms);
+        // T14094: the criteria this write credits, which may link another task's PR.
+        const creditedCriteria = await creditedCriteriaOf(parsed.atoms, taskId, acRows);
         for (const atom of parsed.atoms.toSorted(
           (a, b) => Number(b.kind === 'pr') - Number(a.kind === 'pr'),
         )) {
@@ -748,10 +854,18 @@ export async function validateGateVerify(
             ...evidenceContext,
             // T12848: every PR validated so far anchors its own changed files.
             artifactPrs: atoms.filter((a) => a.kind === 'pr'),
+            testRunPaths,
+            ...(creditedCriteria.length > 0 ? { creditedCriteria } : {}),
             ...(params.preview ? { readOnly: true } : {}),
           });
           if (!check.ok) {
-            return engineError(check.codeName, check.reason);
+            return engineError(check.codeName, check.reason, {
+              fix: `cleo done ${taskId} --plan`,
+              // T14831: carry the structured required-check statuses to cleo complete.
+              ...('checksStatus' in check && check.checksStatus
+                ? { details: { checksStatus: check.checksStatus } }
+                : {}),
+            });
           }
           atoms.push(check.atom);
         }
@@ -765,16 +879,25 @@ export async function validateGateVerify(
         // nothing to measure. Demanding them made correctly-evidenced audit and
         // review tasks uncompletable: tool:test is meaningless when nothing
         // changed, and the owner override is session-capped and rejected on
-        // critical gates. Satisfied by absence, as with the T12083
-        // `notApplicable` tool atom.
+        // critical gates. T12220: the gates are RELAXED, not satisfied: their
+        // evidence minimum is skipped, so a decision: atom stands in, and each
+        // gate is still verified explicitly.
         const decisionOnly = isDecisionOnlyImplementation(verification.evidence?.implemented);
         for (const targetGate of gates) {
-          if (decisionOnly && DECISION_ONLY_INAPPLICABLE_GATES.includes(targetGate)) continue;
-          const missing = checkGateEvidenceMinimumDetailed(targetGate, atoms);
+          if (decisionOnly && DECISION_ONLY_RELAXED_GATES.includes(targetGate)) continue;
+          // T14187: a profiled task with no code change also takes its
+          // profile's combinations (a stored document with a note).
+          const profile = evidenceProfileOf(task);
+          const missing = checkGateEvidenceMinimumDetailed(targetGate, atoms, profile);
           if (missing) {
-            return engineError('E_EVIDENCE_INSUFFICIENT', missing.message, {
-              fix: missing.hint,
-            });
+            // T12220: name the decision-only route, or what disqualifies it.
+            const route = decisionOnlyRouteNote(targetGate, verification.evidence?.implemented);
+            // T14193: a gate profile the task's record overrides is named, with the rule.
+            const ignored = targetGate === 'implemented' ? ignoredProfileReason(task) : null;
+            // T14557: so is a profile these atoms' non-document path set aside.
+            const dropped = droppedProfileNote(task.id, targetGate, profile, atoms);
+            const why = [missing.message, route, ignored, dropped].filter((part) => part !== null);
+            return engineError('E_EVIDENCE_INSUFFICIENT', why.join('. '), { fix: missing.hint });
           }
         }
 
@@ -786,7 +909,9 @@ export async function validateGateVerify(
         if (isImplementedTarget && hasEngineMigrationLabel(task.labels ?? [])) {
           const locDropError = checkEngineMigrationLocDrop(atoms);
           if (locDropError) {
-            return engineError('E_EVIDENCE_INSUFFICIENT', locDropError);
+            return engineError('E_EVIDENCE_INSUFFICIENT', locDropError, {
+              fix: `cleo done ${taskId} --plan`,
+            });
           }
         }
 
@@ -799,7 +924,9 @@ export async function validateGateVerify(
         if (isImplementedTarget && hasCallsiteCoverageLabel(task.labels ?? [])) {
           const callsiteError = checkCallsiteCoverageAtom(atoms);
           if (callsiteError) {
-            return engineError('E_EVIDENCE_INSUFFICIENT', callsiteError);
+            return engineError('E_EVIDENCE_INSUFFICIENT', callsiteError, {
+              fix: `cleo done ${taskId} --plan`,
+            });
           }
         }
         return atoms;
@@ -833,7 +960,9 @@ export async function validateGateVerify(
             parsed = parseEvidence(params.evidence);
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
-            return engineError('E_EVIDENCE_INVALID', message);
+            return engineError('E_EVIDENCE_INVALID', message, {
+              fix: `cleo done ${taskId} --plan`,
+            });
           }
           // T12107 (gh#1195): a sibling `commit:` atom anchors `files:` paths —
           // thread its sha so files are resolved against that commit's tree first.
@@ -846,9 +975,16 @@ export async function validateGateVerify(
             const check = await validateEvidenceAtom(atom, projectRoot, taskId, siblingCommitSha, {
               ...evidenceContext,
               artifactPrs: overrideAtoms.filter((a) => a.kind === 'pr'),
+              testRunPaths: testRunPathsOf(parsed.atoms),
             });
             if (!check.ok) {
-              return engineError(check.codeName, check.reason);
+              return engineError(check.codeName, check.reason, {
+                fix: `cleo done ${taskId} --plan`,
+                // T14831: carry the structured required-check statuses to cleo complete.
+                ...('checksStatus' in check && check.checksStatus
+                  ? { details: { checksStatus: check.checksStatus } }
+                  : {}),
+              });
             }
             overrideAtoms.push(check.atom);
           }
@@ -904,6 +1040,7 @@ export async function validateGateVerify(
               `Evidence is required. See ADR-051.\n` +
                 `Example: cleo verify ${taskId} --gate implemented --evidence commit:<sha>;files:<path>\n` +
                 `Or set CLEO_OWNER_OVERRIDE=1 with CLEO_OWNER_OVERRIDE_REASON=<reason> for emergency bypass (audited).`,
+              { fix: `cleo done ${taskId} --plan` },
             );
           }
           const checked = await validateEvidenceFor(params.evidence, targets);
@@ -926,14 +1063,21 @@ export async function validateGateVerify(
         for (const attempt of evidenceAttempts(params.gateEvidence?.[targetGate])) {
           const atoms = await validateEvidenceFor(attempt, [targetGate]);
           if (!Array.isArray(atoms)) return atoms;
-          const contextualFailure = checkTaskEvidenceContext(evidenceContext, targetGate, atoms);
+          const contextualFailure =
+            checkTaskEvidenceContext(evidenceContext, targetGate, atoms) ??
+            (await boundHeadGapReason(task, atoms, projectRoot));
           if (contextualFailure)
-            return engineError('E_EVIDENCE_CONTENT_MISMATCH', contextualFailure);
+            return engineError('E_EVIDENCE_CONTENT_MISMATCH', contextualFailure, {
+              fix: `cleo done ${taskId} --plan`,
+            });
           evidenceStored.push(...atoms);
           attempts.push(atoms);
         }
         const last = attempts[attempts.length - 1];
-        if (!last) return engineError('E_INVALID_INPUT', `gateEvidence.${targetGate} is empty`);
+        if (!last)
+          return engineError('E_INVALID_INPUT', `gateEvidence.${targetGate} is empty`, {
+            fix: `cleo done ${taskId} --plan`,
+          });
         perGateAtoms.set(targetGate, attempts);
         verification.gates[targetGate] = true;
         verification.evidence![targetGate] = composeGateEvidence(
@@ -951,8 +1095,12 @@ export async function validateGateVerify(
         const contextualFailure =
           override.override && targetGate !== 'implemented' && targetGate !== 'testsPassed'
             ? null
-            : checkTaskEvidenceContext(evidenceContext, targetGate, validatedAtoms);
-        if (contextualFailure) return engineError('E_EVIDENCE_CONTENT_MISMATCH', contextualFailure);
+            : (checkTaskEvidenceContext(evidenceContext, targetGate, validatedAtoms) ??
+              (await boundHeadGapReason(task, validatedAtoms, projectRoot)));
+        if (contextualFailure)
+          return engineError('E_EVIDENCE_CONTENT_MISMATCH', contextualFailure, {
+            fix: `cleo done ${taskId} --plan`,
+          });
         verification.gates[targetGate] = true;
         verification.evidence![targetGate] = composeGateEvidence(
           validatedAtoms,
@@ -989,6 +1137,7 @@ export async function validateGateVerify(
         return engineError(
           'E_INVALID_INPUT',
           `Invalid gate: ${gate}. Valid: ${VALID_GATES.join(', ')}`,
+          { fix: `cleo verify ${taskId}` },
         );
       }
 
@@ -1030,7 +1179,10 @@ export async function validateGateVerify(
           .filter((result) => result.errorMessage?.startsWith(prefix))
           .map((result) => result.errorMessage!.replace('<taskId>', taskId));
       const invalid = refusedFrom(GATE_CACHE_INVALID_PREFIX);
-      if (invalid.length > 0) return engineError('E_GATE_CACHE_INVALID', invalid.join('\n'));
+      if (invalid.length > 0)
+        return engineError('E_GATE_CACHE_INVALID', invalid.join('\n'), {
+          fix: `cleo verify ${taskId} --run`,
+        });
       // T13512: a cache-only write (the default since T13521) needs a cached
       // pass only for the typed gates whose
       // criteria this write links (`satisfies:`). A gate it does not link is
@@ -1043,18 +1195,52 @@ export async function validateGateVerify(
             : [],
         ),
       );
-      const notCached = results
-        .filter(
-          (result) =>
-            result.errorMessage?.startsWith(GATE_NOT_CACHED_PREFIX) &&
-            result.binding !== undefined &&
-            linked.has(result.binding.criterionId),
-        )
-        .map((result) => result.errorMessage!.replace('<taskId>', taskId));
-      if (notCached.length > 0) return engineError('E_GATE_NOT_CACHED', notCached.join('\n'));
+      const linkedRefusals = (prefix: string) =>
+        results
+          .filter(
+            (result) =>
+              result.errorMessage?.startsWith(prefix) &&
+              result.binding !== undefined &&
+              linked.has(result.binding.criterionId),
+          )
+          .map((result) => result.errorMessage!.replace('<taskId>', taskId));
+      const notCached = linkedRefusals(GATE_NOT_CACHED_PREFIX);
+      if (notCached.length > 0)
+        return engineError('E_GATE_NOT_CACHED', notCached.join('\n'), {
+          fix: `cleo verify ${taskId} --run`,
+        });
+      // T14536: a linked gate the machine-wide ledger refused to start has no
+      // verdict; the write is refused with that refusal, never recorded as an error.
+      const admissionRefused = linkedRefusals(GATE_ADMISSION_REFUSED_PREFIX);
+      if (admissionRefused.length > 0)
+        // @sync-invariant none:local-only machine-wide admission refused a typed gate before anything is written
+        return engineError('E_GATE_ADMISSION_REFUSED', admissionRefused.join('\n'), {
+          exitCode: ExitCode.GATE_ADMISSION_REFUSED,
+          fix: `cleo verify ${taskId} --run`,
+        });
+      // T14056: the gates just run may have rewritten a report this write
+      // validated; recording its old hash would point at bytes that are gone.
+      const rewritten = executeTyped ? await rewrittenReports(evidenceStored) : [];
+      if (rewritten.length > 0)
+        // @sync-invariant none:input-shape a report the typed gates rewrote is refused before anything is written
+        return engineError(
+          'E_EVIDENCE_STALE',
+          `The typed gates this write ran with --run-typed rewrote ${rewritten.join(', ')} after ` +
+            'it was validated, so its recorded hash would name bytes that no longer exist. Run the ' +
+            `typed gates first (cleo verify ${taskId} --run), then record this write without ` +
+            '--run-typed: it reads their cached passes and validates the report they wrote.',
+          { fix: `cleo verify ${taskId} --run` },
+        );
       typedExecution.assertActive();
       typedPhase = 'persisting the verification';
     }
+    // T14001: the gates owed follow the evidence just recorded: an
+    // implemented change that touches code owes the code gates, whatever the
+    // task's kind (review of #2413).
+    configGates = requiredGatesFor(
+      gatePolicy,
+      await taskEvidenceKind({ ...task, verification }, projectRoot),
+    );
     verification.passed =
       computePassed(verification, configGates) &&
       (task.acceptance ?? []).every(
@@ -1089,6 +1275,7 @@ export async function validateGateVerify(
             throw new CleoError(
               ExitCode.CONCURRENT_MODIFICATION,
               'Typed verification task, criteria or prior results changed during execution; rerun against the current record',
+              { fix: `cleo verify ${taskId}` },
             );
           await revalidateTaskGateResults(
             current,
@@ -1222,9 +1409,35 @@ export async function validateGateVerify(
       }
     }
 
+    // T13950: accepted evidence is the most reliable record of what the task
+    // touched; link its commits, files and decisions in the brain graph. The
+    // verification is already committed, so a graph failure only warns.
+    if ((action === 'set_gate' || action === 'set_all') && evidenceStored.length > 0) {
+      try {
+        const { linkVerifiedEvidence } = await import('../memory/evidence-graph-links.js');
+        const links = await linkVerifiedEvidence(projectRoot, taskId, evidenceStored);
+        if (links.skipped.length > 0) {
+          const { pushWarning } = await import('../output.js');
+          pushWarning({
+            // @sync-invariant none:local-only a warning; the verification already committed
+            code: 'W_EVIDENCE_GRAPH_LINK_FAILED',
+            message: `Evidence accepted; no graph node for paths outside the evidence repository: ${links.skipped.join(', ')}`,
+          });
+        }
+      } catch (err) {
+        const { pushWarning } = await import('../output.js');
+        pushWarning({
+          // @sync-invariant none:local-only a warning; the verification already committed
+          code: 'W_EVIDENCE_GRAPH_LINK_FAILED',
+          message: `Evidence accepted; graph linking failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+
     const missing = getMissingGates(verification, configGates);
     const result: GateVerifyResult = {
-      knowledgeCoverage: await assessKnowledgeCoverage(projectRoot),
+      // T14201: a bounded summary; `cleo doctor knowledge` has the full report.
+      knowledgeCoverage: compactKnowledgeCoverage(await assessKnowledgeCoverage(projectRoot)),
       taskId,
       title: task.title,
       status: task.status,
@@ -1247,6 +1460,7 @@ export async function validateGateVerify(
     if (evidenceStored.length > 0) {
       result.evidenceStored = evidenceStored;
       result.override = override.override;
+      result.evidenceRoot = resolveEvidenceTree(projectRoot, taskId);
     }
     Object.assign(result, gateNotesField(verification));
 
@@ -1256,7 +1470,7 @@ export async function validateGateVerify(
     // `cleo complete`.  Only emitted on write actions (not view/reset) when
     // all required gates are green.
     //
-    // Contract is documented at docs/specs/CLEO-TASKS-API-SPEC.md §7.1 and
+    // Contract is documented at docs/spec/cleo-tasks-api.md §7.1 and
     // reproduction-tested in packages/core/src/validation/__tests__/
     // gate-verify-hint.test.ts ("GH #94 reproduction").
     if (
@@ -1283,14 +1497,18 @@ export async function validateGateVerify(
     // T12621: a bare "Shared operation deadline reached" named neither the
     // phase that ran out nor the remedy, so agents grepped the dist bundle.
     if (err instanceof OperationExecutionError && err.code === 'E_OPERATION_DEADLINE')
-      return engineError('E_OPERATION_DEADLINE', typedDeadlineMessage(params.taskId, typedPhase));
+      return engineError('E_OPERATION_DEADLINE', typedDeadlineMessage(params.taskId, typedPhase), {
+        fix: `cleo verify ${params.taskId} --run`,
+      });
     const message =
       err instanceof Error
         ? [err.message, err.cause instanceof Error ? err.cause.message : undefined]
             .filter(Boolean)
             .join(': ')
         : String(err);
-    return engineError(err instanceof CleoError ? err.toLAFSError().code : 'E_GENERAL', message);
+    return engineError(err instanceof CleoError ? err.toLAFSError().code : 'E_GENERAL', message, {
+      fix: `cleo verify ${params.taskId} --explain`,
+    });
   } finally {
     ownedVerificationExecution?.close();
   }

@@ -45,6 +45,8 @@ function runCli(args: readonly string[], cwd: string): number | null {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     CLEO_HOME: cleoHome,
+    // Never install the machine's steward unit from a test (T14750).
+    CLEO_STEWARD_UNIT_DISABLE: '1',
     CLEO_OUTPUT_FORMAT: 'json',
   };
   for (const pinned of ['CLEO_ROOT', 'CLEO_DIR', 'CLEO_PROJECT_ROOT']) delete env[pinned];

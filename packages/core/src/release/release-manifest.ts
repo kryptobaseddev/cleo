@@ -35,6 +35,7 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { boundedExecOptions, execGitSync } from '@cleocode/paths';
 import { and, count, desc, eq, sql } from 'drizzle-orm';
 import { createPage } from '../pagination.js';
 import { getProjectRoot, resolveCleoDir } from '../paths.js';
@@ -153,7 +154,8 @@ async function getDb(cwd?: string): ReturnType<typeof import('../store/sqlite.js
  *
  * Consumers MUST handle both lifecycles. Code that needs to know which
  * pipeline owns a row can branch on `manifest.source` ('new' | 'legacy'),
- * derived from the row PK at read time.
+ * derived from `tasks_json` at read time, never from the id: a release's id
+ * is device-local (a release received by sync takes its uid, T12914).
  *
  * @task T9686
  */
@@ -836,11 +838,15 @@ export async function runReleaseGates(
     let workingTreeClean = true;
     let dirtyFiles: string[] = [];
     try {
-      const porcelain = execFileSync('git', ['status', '--porcelain'], {
-        cwd: projectRoot,
-        encoding: 'utf-8',
-        stdio: 'pipe',
-      });
+      const porcelain = execFileSync(
+        'git',
+        ['status', '--porcelain'],
+        boundedExecOptions({
+          cwd: projectRoot,
+          encoding: 'utf-8',
+          stdio: 'pipe',
+        }),
+      );
       dirtyFiles = porcelain
         .split('\n')
         .filter((l) => l.trim())
@@ -866,11 +872,15 @@ export async function runReleaseGates(
   const isPreRelease = normalizedVersion.includes('-');
   let currentBranch = '';
   try {
-    currentBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-      cwd: projectRoot,
-      encoding: 'utf-8',
-      stdio: 'pipe',
-    }).trim();
+    currentBranch = execFileSync(
+      'git',
+      ['rev-parse', '--abbrev-ref', 'HEAD'],
+      boundedExecOptions({
+        cwd: projectRoot,
+        encoding: 'utf-8',
+        stdio: 'pipe',
+      }),
+    ).trim();
   } catch {
     /* git not available — skip */
   }
@@ -994,7 +1004,21 @@ export async function cancelRelease(
     };
   }
 
-  await db.delete(schema.releases).where(eq(schema.releases.version, normalizedVersion)).run();
+  // T12914: the children go first, while the release still exists, so each
+  // child's delete is captured with the release's uid. A FK cascade captures
+  // them after the release is gone, without it (the id is device-local).
+  const releaseId = rows[0]!.id;
+  db.transaction((tx) => {
+    for (const child of [
+      schema.releaseCommits,
+      schema.releaseChanges,
+      schema.releaseChangesets,
+      schema.releaseArtifacts,
+    ]) {
+      tx.delete(child).where(eq(child.releaseId, releaseId)).run();
+    }
+    tx.delete(schema.releases).where(eq(schema.releases.id, releaseId)).run();
+  });
 
   return {
     success: true,
@@ -1178,12 +1202,16 @@ export async function pushRelease(
   // Check requireCleanTree
   // Untracked files (?? lines) are excluded — they do not affect push operations.
   if (pushPolicy?.requireCleanTree) {
-    const statusOutput = execFileSync('git', ['status', '--porcelain'], {
-      cwd: projectRoot,
-      timeout: 10000,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const statusOutput = execFileSync(
+      'git',
+      ['status', '--porcelain'],
+      boundedExecOptions({
+        cwd: projectRoot,
+        timeout: 10000,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }),
+    );
     const trackedDirty = statusOutput
       .split('\n')
       .filter((l) => l.trim() && !l.startsWith('?? '))
@@ -1197,12 +1225,16 @@ export async function pushRelease(
 
   // Check allowedBranches
   if (pushPolicy?.allowedBranches && pushPolicy.allowedBranches.length > 0) {
-    const currentBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-      cwd: projectRoot,
-      timeout: 10000,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    }).trim();
+    const currentBranch = execFileSync(
+      'git',
+      ['rev-parse', '--abbrev-ref', 'HEAD'],
+      boundedExecOptions({
+        cwd: projectRoot,
+        timeout: 10000,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }),
+    ).trim();
     if (!pushPolicy.allowedBranches.includes(currentBranch)) {
       throw new Error(
         `Current branch '${currentBranch}' is not in allowed branches: ${pushPolicy.allowedBranches.join(', ')} (config: release.push.allowedBranches).`,
@@ -1210,7 +1242,7 @@ export async function pushRelease(
     }
   }
 
-  execFileSync('git', ['push', targetRemote, '--follow-tags'], {
+  execGitSync(['push', targetRemote, '--follow-tags'], {
     cwd: projectRoot,
     timeout: 60000,
     encoding: 'utf-8',

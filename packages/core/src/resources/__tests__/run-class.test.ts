@@ -18,9 +18,12 @@ import {
   isWholeSuiteTestRun,
   looksHeavy,
   namedTestFileCount,
+  nodeScriptOf,
+  packageManagerOfScript,
   parseGitInvocation,
   resolveRunClass,
   runFootprint,
+  testPauseExemption,
 } from '../run-class.js';
 
 let dir: string;
@@ -29,6 +32,49 @@ beforeEach(() => {
 });
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
+});
+
+describe('a package manager run through node by path is that package manager (T14090)', () => {
+  const corepack = '/Users/u/.cache/node/corepack/v1/pnpm/10.34.5/bin/pnpm.cjs';
+
+  it('names the package manager of its entrypoint script, and nothing else', () => {
+    expect(packageManagerOfScript(corepack)).toBe('pnpm');
+    expect(packageManagerOfScript('/opt/pnpm/dist/pnpm.js')).toBe('pnpm');
+    expect(packageManagerOfScript('/usr/lib/node_modules/npm/bin/npm-cli.js')).toBe('npm');
+    expect(packageManagerOfScript('/x/yarn/bin/yarn.js')).toBe('yarn');
+    expect(packageManagerOfScript('.yarn/releases/yarn-4.5.0.cjs')).toBe('yarn');
+    expect(packageManagerOfScript('scripts/gen.mjs')).toBeNull();
+  });
+
+  it('commandTarget reads node <pnpm.cjs> install as pnpm install, node flags and wrappers included', () => {
+    const bare = commandTarget(['pnpm', 'install', '--frozen-lockfile']);
+    expect(
+      commandTarget(['/opt/homebrew/bin/node', corepack, 'install', '--frozen-lockfile']),
+    ).toEqual(bare);
+    expect(
+      commandTarget([
+        'env',
+        'CI=1',
+        'node',
+        '--no-warnings',
+        corepack,
+        'install',
+        '--frozen-lockfile',
+      ]),
+    ).toEqual(bare);
+    expect(commandTarget(['node', '/usr/lib/node_modules/npm/bin/npm-cli.js', 'ci'])).toEqual(
+      commandTarget(['npm', 'ci']),
+    );
+  });
+
+  it('is never a plain light node script; an ordinary node script still is', () => {
+    expect(nodeScriptOf(['node', corepack, 'install'])).toBeNull();
+    expect(nodeScriptOf(['node', '/x/npm-cli.js', 'ci'])).toBeNull();
+    expect(nodeScriptOf(['node', 'scripts/gen.mjs'])).toBe('scripts/gen.mjs');
+    expect(runFootprint(['node', corepack, 'install', '--frozen-lockfile'])).toEqual(
+      runFootprint(['pnpm', 'install', '--frozen-lockfile']),
+    );
+  });
 });
 
 describe('commandTarget', () => {
@@ -141,7 +187,39 @@ describe('isPausable', () => {
   it('cargo holds cache and target locks: never paused (L-6)', () => {
     expect(isPausable('test-run', ['cargo', 'test'])).toBe(false);
     expect(isPausable('scoped-build', ['cargo', 'build'])).toBe(false);
-    expect(isPausable('test-run', ['npx', 'vitest', 'run'])).toBe(true);
+    // T14093: a test run is never paused either; a build still is.
+    expect(isPausable('test-run', ['npx', 'vitest', 'run'])).toBe(false);
+    expect(isPausable('scoped-build', ['pnpm', 'run', 'build'])).toBe(true);
+  });
+});
+
+describe('a run that executes tests is never paused (T14093)', () => {
+  const noHook = () => false;
+  const hooked = (hook: string) => hook === 'pre-push';
+
+  it('vitest, pnpm test and node --test are never paused, whatever class they were given', () => {
+    for (const argv of [
+      ['npx', 'vitest', 'run', 'a.test.ts'],
+      ['pnpm', 'test'],
+      ['node', '--test', 'a.test.mjs'],
+    ]) {
+      expect(isPausable('scoped-build', argv, noHook), argv.join(' ')).toBe(false);
+      expect(testPauseExemption('scoped-build', argv, noHook), argv.join(' ')).toMatch(
+        /^it runs tests: its wall-clock test timeouts keep counting while it is stopped$/,
+      );
+    }
+    expect(testPauseExemption('test-run', ['make', 'check'], noHook)).toMatch(/^a test run: /);
+  });
+
+  it('a git push whose hook is installed is never paused; a hook-free push and a build still pause', () => {
+    expect(isPausable('scoped-build', ['git', 'push'], hooked)).toBe(false);
+    expect(testPauseExemption('scoped-build', ['git', 'push'], hooked)).toMatch(
+      /^it runs the pre-push hook, which may run tests/,
+    );
+    expect(isPausable('scoped-build', ['git', 'push'], noHook)).toBe(true);
+    expect(isPausable('scoped-build', ['git', 'push', '--no-verify'], hooked)).toBe(true);
+    expect(isPausable('scoped-build', ['pnpm', 'run', 'build'], hooked)).toBe(true);
+    expect(testPauseExemption('scoped-build', ['tsc', '-b'], hooked)).toBeNull();
   });
 });
 
@@ -365,7 +443,6 @@ describe('round 7 (R7-1): CLEO commands are never paused', () => {
 
   it('cleo as an argument, a path segment or a package name changes nothing', () => {
     for (const argv of [
-      ['npx', 'vitest', 'run', 'packages/cleo/src/cli/__tests__/run-command.test.ts'],
       ['pnpm', '--filter', '@cleocode/cleo', 'run', 'build'],
       ['node', 'scripts/build.mjs', 'cleo'],
       ['node', '-e', 'require("cleo")'],
@@ -736,6 +813,16 @@ describe('runFootprint sizes by real scope (T13367)', () => {
     expect(size('pnpm', '-F', 'core', 'exec', 'tsc', '--noEmit')).toBe('class');
   });
 
+  it('a package-manager install, add or update is one process (T13914)', () => {
+    expect(size('pnpm', 'install', '--lockfile-only')).toBe('single-process');
+    expect(size('pnpm', 'add', '-D', 'left-pad')).toBe('single-process');
+    expect(size('npm', 'ci')).toBe('single-process');
+    expect(size('pnpm', '--filter', 'core', 'install')).toBe('single-process');
+    expect(runFootprint(['pnpm', 'install']).reason).toBe(
+      'pnpm install (one package-manager process)',
+    );
+  });
+
   it('builds and test runs keep their class', () => {
     expect(size('pnpm', 'run', 'build')).toBe('class');
     expect(size('pnpm', 'run', 'typecheck')).toBe('class');
@@ -802,5 +889,114 @@ describe('git is charged light; its hook decides (T13452)', () => {
       expect(runFootprint(argv).size, argv.join(' ')).toBe('class');
     }
     expect(runFootprint(['git', '-C', '/repo', 'push']).reason).toBe('git push runs no heavy tool');
+  });
+
+  it('a git command that runs another command keeps its class (T14398)', () => {
+    for (const [argv, reason] of [
+      [['git', 'rebase', '-x', 'pnpm test', 'main'], 'git rebase --exec runs another command'],
+      [['git', 'rebase', '--exec', 'make', 'main'], 'git rebase --exec runs another command'],
+      [['git', 'rebase', '--exec=make', 'main'], 'git rebase --exec runs another command'],
+      [['git', 'rebase', '-ix', 'make', 'main'], 'git rebase --exec runs another command'],
+      [['git', 'rebase', '-xmake', 'main'], 'git rebase --exec runs another command'],
+      [['git', 'bisect', 'run', 'pnpm', 'vitest', 'run'], 'git bisect run runs another command'],
+      [['git', 'submodule', 'foreach', 'pnpm build'], 'git submodule foreach runs another command'],
+      [
+        ['git', '-C', '/r', 'submodule', '--quiet', 'foreach', 'make'],
+        'git submodule foreach runs another command',
+      ],
+      [
+        ['git', 'filter-branch', '--tree-filter', 'make'],
+        'git filter-branch runs its filter commands',
+      ],
+    ] as const) {
+      expect(runFootprint(argv), argv.join(' ')).toEqual({ size: 'class', reason });
+    }
+    for (const argv of [
+      ['git', 'rebase', '-i', 'main'],
+      ['git', 'rebase', '-X', 'theirs', 'main'],
+      ['git', 'bisect', 'start'],
+      ['git', 'submodule', 'update', '--init'],
+    ]) {
+      expect(runFootprint(argv).size, argv.join(' ')).toBe('light');
+    }
+  });
+
+  it('a git shell alias keeps its class, inline or configured (T14405)', () => {
+    expect(runFootprint(['git', '-c', 'alias.t=!pnpm test', 't'])).toEqual({
+      size: 'class',
+      reason: 'git -c alias.t runs another command',
+    });
+    // Configured: what git says the alias is, asked with the command's globals.
+    const configured = new Map([
+      ['t', '!pnpm test'],
+      ['co', 'checkout'],
+    ]);
+    const asked: Array<readonly string[]> = [];
+    const aliasOf = (name: string, globals: readonly string[]): string | null => {
+      asked.push([name, ...globals]);
+      return configured.get(name) ?? null;
+    };
+    expect(runFootprint(['git', '-C', '/r', 't'], aliasOf)).toEqual({
+      size: 'class',
+      reason: 'git t is a shell alias',
+    });
+    expect(asked).toEqual([['t', '-C', '/r']]);
+    // An alias for another git command, and no alias at all, stay light.
+    expect(runFootprint(['git', 'co', 'main'], aliasOf).size).toBe('light');
+    expect(runFootprint(['git', 'status'], aliasOf).size).toBe('light');
+    expect(runFootprint(['git', '-c', 'alias.co=checkout', 'co', 'main']).size).toBe('light');
+  });
+
+  it('an inline config key whose value git runs keeps its class (T14405)', () => {
+    for (const [globals, key] of [
+      [['-c', 'core.sshCommand=pnpm test'], 'core.sshCommand'],
+      [['-c', 'core.fsmonitor=pnpm build'], 'core.fsmonitor'],
+      [['-C', '/r', '-c', 'CORE.PAGER=less -R'], 'CORE.PAGER'],
+      [['-c', 'core.editor=code --wait'], 'core.editor'],
+      [['-c', 'sequence.editor=make'], 'sequence.editor'],
+      [['-c', 'pager.log=make'], 'pager.log'],
+      [['-c', 'diff.external=make'], 'diff.external'],
+      [['-c', 'credential.helper=!make'], 'credential.helper'],
+      [['-c', 'credential.https://x.dev.helper=make'], 'credential.https://x.dev.helper'],
+      [['-c', 'filter.lfs.smudge=make'], 'filter.lfs.smudge'],
+      [['-c', 'merge.ours.driver=make'], 'merge.ours.driver'],
+      [['-c', 'hook.t.command=make'], 'hook.t.command'],
+      [['-c', 'remote.origin.uploadpack=make'], 'remote.origin.uploadpack'],
+      [['-c', 'gpg.ssh.program=make'], 'gpg.ssh.program'],
+      [['-c', 'submodule.a.update=!make'], 'submodule.a.update'],
+      // --config-env: the value is not on the command line.
+      [['--config-env=core.sshCommand=CMD'], 'core.sshCommand'],
+      [['--config-env', 'alias.t=CMD'], 'alias.t'],
+    ] as const) {
+      expect(runFootprint(['git', ...globals, 'status']), globals.join(' ')).toEqual({
+        size: 'class',
+        reason: `git -c ${key} runs another command`,
+      });
+    }
+    // A key git runs nothing from, an empty value and a light utility stay light.
+    for (const globals of [
+      ['-c', 'user.name=x', '-c', 'core.hooksPath=.h'],
+      ['-c', 'core.fsmonitor=false'],
+      ['-c', 'core.fsmonitor'],
+      ['-c', 'core.editor=true'],
+      ['-c', 'core.pager=cat'],
+      ['-c', 'credential.helper='],
+      ['-c', 'submodule.a.update=rebase'],
+      ['-C', '-c', 'status'],
+    ]) {
+      expect(runFootprint(['git', ...globals, 'status']).size, globals.join(' ')).toBe('light');
+    }
+  });
+
+  it('git rebase may run the post-checkout hook (T14398)', () => {
+    expect(gitHookFor(['git', 'rebase', 'main'])?.hooks).toEqual([
+      'pre-rebase',
+      'post-checkout',
+      'post-rewrite',
+    ]);
+    expect(gitHookFor(['git', 'rebase', '--no-verify', 'main'])?.hooks).toEqual([
+      'post-checkout',
+      'post-rewrite',
+    ]);
   });
 });

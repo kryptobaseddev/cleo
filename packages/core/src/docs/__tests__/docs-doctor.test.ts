@@ -9,6 +9,7 @@
  * @task T13447 (Epic T13340 / Saga T13339)
  */
 
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -21,8 +22,9 @@ import {
 } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { dirname, join, relative } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let tempDir: string;
 
@@ -125,11 +127,18 @@ function makeStaleReceipt(): string {
 }
 
 async function doctor(
-  opts: { apply?: boolean; repair?: boolean; olderThanDays?: number; receipt?: string } = {},
+  opts: {
+    apply?: boolean;
+    repair?: boolean;
+    olderThanDays?: number;
+    receipt?: string;
+    only?: string[];
+  } = {},
 ) {
   const { runDocsDoctor } = await import('../doctor.js');
   return runDocsDoctor(tempDir, {
     ...(opts.apply !== undefined ? { apply: opts.apply } : {}),
+    ...(opts.only !== undefined ? { only: opts.only } : {}),
     ...(opts.repair !== undefined ? { repair: opts.repair } : {}),
     ...(opts.olderThanDays !== undefined ? { olderThanDays: opts.olderThanDays } : {}),
     ...(opts.receipt !== undefined ? { backupReceiptPath: opts.receipt } : {}),
@@ -590,11 +599,21 @@ describe('runDocsDoctor — legacy-blob-coverage backfill (T13653)', () => {
     removeBlobMirror(content); // simulate a pre-mirror write
     expect(blobStoreHas(content)).toBe(false);
 
-    const res = await doctor({ repair: true, receipt: makeReceipt() });
+    const receipt = makeReceipt();
+    const res = await doctor({ repair: true, receipt });
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(res.report.applied).toBe(true);
     expect(blobStoreHas(content)).toBe(true);
+    // The rollback point is named in a receipt field the backup byte cap reads (T14278).
+    const { DOCS_DOCTOR_REPAIR_AUDIT_FILE } = await import('../doctor.js');
+    const lines = readFileSync(join(tempDir, DOCS_DOCTOR_REPAIR_AUDIT_FILE), 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { op: string; backupReceiptPath: string | null });
+    expect(lines).toEqual([
+      expect.objectContaining({ op: 'docs.doctor.repair', backupReceiptPath: receipt }),
+    ]);
     // Post-repair envelope: the coverage diagnostic is clean …
     expect(diagnostic(res.report, 'legacy-blob-coverage').count).toBe(0);
     // … and a follow-up dry run agrees.
@@ -806,5 +825,754 @@ describe('backfillBlobStoreBytes crash-safety (T13654)', () => {
 
     expect(outcome).toBe('unverified');
     expect(existsSync(targetOf(sha))).toBe(false);
+  });
+});
+
+describe('runDocsDoctor — publication-ledger-drift (T14117)', () => {
+  const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
+  const PRUNE_AUDIT = (): string =>
+    join(tempDir, '.cleo', 'audit', 'docs-publications-prune.jsonl');
+
+  /** Run git in the temp project with a fixed identity. */
+  function git(...args: string[]): void {
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], {
+      cwd: tempDir,
+      stdio: 'ignore',
+    });
+  }
+
+  /** Record one ledger row through the canonical accessor. */
+  async function publish(
+    blobName: string,
+    publishedPath: string,
+    lastBlobSha: string,
+    ownerId = 'T9999',
+  ) {
+    const { upsertDocsPublication } = await import('../publications-store.js');
+    await upsertDocsPublication(tempDir, {
+      ownerId,
+      blobName,
+      publishedPath,
+      lastBlobSha,
+    });
+  }
+
+  async function ledgerPaths(): Promise<string[]> {
+    const { readDocsPublications } = await import('../publications-store.js');
+    return (await readDocsPublications(tempDir)).map((r) => r.publishedPath).sort();
+  }
+
+  /** Path of a mirror inside a (never-created) worktree under this device's worktrees root. */
+  async function deadWorktreeMirror(): Promise<string> {
+    const { getCleoWorktreesRoot } = await import('@cleocode/paths');
+    return relative(tempDir, join(getCleoWorktreesRoot(), 'feedface', 'T1', 'docs', 'wt.md'));
+  }
+
+  /**
+   * Seed a git project (branch main tracks docs/on-main.md; the checked-out
+   * branch `other` deleted it) and six ledger rows whose blob an attachments
+   * row still holds, except `orphan.md`, which is the only reference to its blob.
+   */
+  async function seedLedger(): Promise<{ deadWorktree: string; absolute: string }> {
+    git('init', '-q', '-b', 'main');
+    mkdirSync(join(tempDir, 'docs'), { recursive: true });
+    // The default branch tracks the published bytes; the checked-out branch
+    // dropped the file. Status reads main's copy (T14135), so the row is
+    // in-sync and never reaches the prune at all.
+    writeFileSync(join(tempDir, 'docs', 'on-main.md'), '# published\n');
+    git('add', 'docs/on-main.md');
+    git('commit', '-q', '-m', 'seed');
+    git('checkout', '-q', '-b', 'other');
+    git('rm', '-q', 'docs/on-main.md');
+    git('commit', '-q', '-m', 'drop on this branch');
+
+    await seedSlug('published-doc', '# published\n');
+    const held = sha('# published\n');
+    const deadWorktree = await deadWorktreeMirror();
+    const absolute = join(tmpdir(), 'another-device', 'docs', 'abs.md');
+    await publish('foreign.md', '../gone-worktree/docs/foreign.md', held);
+    await publish('abs.md', absolute, held);
+    await publish('wt.md', deadWorktree, held);
+    await publish('removed.md', 'docs/removed.md', held);
+    await publish('on-main.md', 'docs/on-main.md', held);
+    await publish('orphan.md', 'docs/orphan.md', sha('only the ledger knows me\n'));
+    // `git rm` of the only tracked file in docs/ removed the directory itself.
+    mkdirSync(join(tempDir, 'docs'), { recursive: true });
+    writeFileSync(join(tempDir, 'docs', 'edited.md'), '# edited by hand\n');
+    await publish('edited.md', 'docs/edited.md', held);
+    return { deadWorktree, absolute };
+  }
+
+  it('prunes only provably gone rows; foreign and absolute paths are report-only, a default-branch copy is in sync', async () => {
+    const { deadWorktree, absolute } = await seedLedger();
+    const result = await doctor();
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const diag = diagnostic(result.report, 'publication-ledger-drift');
+    expect(diag.count).toBe(6);
+    expect(diag.severity).toBe('warn');
+    const proposed = Object.fromEntries(diag.items.map((i) => [i['publishedPath'], i['proposed']]));
+    expect(proposed).toEqual({
+      '../gone-worktree/docs/foreign.md': 'report-only',
+      [absolute]: 'report-only',
+      [deadWorktree]: 'prune-publication',
+      'docs/removed.md': 'prune-publication',
+      'docs/orphan.md': 'republish-or-prune',
+      'docs/edited.md': 'reconcile-edit',
+    });
+  });
+
+  it('dry run plans the prune but deletes no ledger row and writes no audit', async () => {
+    await seedLedger();
+    const before = await ledgerPaths();
+    const result = await doctor();
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const prunes = result.report.repairs.filter((r) => r.action === 'prune-publication');
+    expect(prunes).toHaveLength(2);
+    expect(prunes.every((r) => !r.applied)).toBe(true);
+    expect(await ledgerPaths()).toEqual(before);
+    expect(existsSync(PRUNE_AUDIT())).toBe(false);
+  });
+
+  it('apply prunes only the provably gone, protected rows and audits each one first', async () => {
+    const { deadWorktree, absolute } = await seedLedger();
+    const result = await doctor({ apply: true, receipt: makeReceipt() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(await ledgerPaths()).toEqual(
+      [
+        '../gone-worktree/docs/foreign.md',
+        absolute,
+        'docs/edited.md',
+        'docs/on-main.md',
+        'docs/orphan.md',
+      ].sort(),
+    );
+    const audit = readFileSync(PRUNE_AUDIT(), 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { op: string; record: { publishedPath: string } });
+    expect(audit.map((a) => a.record.publishedPath).sort()).toEqual(
+      ['docs/removed.md', deadWorktree].sort(),
+    );
+    expect(audit.every((a) => a.op === 'docs.doctor.prune-publication')).toBe(true);
+    expect(diagnostic(result.report, 'publication-ledger-drift').count).toBe(4);
+  });
+
+  it('a missing relative mirror outside a git checkout is never pruned', async () => {
+    await seedSlug('published-doc', '# published\n');
+    await publish('removed.md', 'docs/removed.md', sha('# published\n'));
+    const result = await doctor({ apply: true, receipt: makeReceipt() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(await ledgerPaths()).toEqual(['docs/removed.md']);
+    expect(existsSync(PRUNE_AUDIT())).toBe(false);
+  });
+
+  /** Write a mirror file under docs/ in the temp project. */
+  function mirror(name: string, text: string): void {
+    mkdirSync(join(tempDir, 'docs'), { recursive: true });
+    writeFileSync(join(tempDir, 'docs', name), text);
+  }
+
+  async function ledgerBlobNames(): Promise<string[]> {
+    const { readDocsPublications } = await import('../publications-store.js');
+    return (await readDocsPublications(tempDir)).map((r) => r.blobName).sort();
+  }
+
+  it('prunes an older row superseded by a newer in-sync row of the same owner and path (T14504)', async () => {
+    await seedSlug('published-doc', '# published\n');
+    await seedSlug('renamed', '# current\n');
+    mirror('renamed.md', '# current\n');
+    await publish('renamed.md', 'docs/renamed.md', sha('# published\n'));
+    await publish('renamed', 'docs/renamed.md', sha('# current\n'));
+    const result = await doctor({ apply: true, receipt: makeReceipt() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(await ledgerBlobNames()).toEqual(['renamed']);
+    expect(readFileSync(PRUNE_AUDIT(), 'utf-8').trim().split('\n')).toHaveLength(1);
+  });
+
+  it('never prunes a row whose store head moved past its last publish (T14504)', async () => {
+    // Both rows published blob A; then the renamed doc's head moved to B with
+    // no republish. The old row matches disk A, but the renamed row is the
+    // ACTIVE one: B is a pending publication, not a superseded row.
+    await seedSlug('published-doc', '# published\n');
+    mirror('renamed.md', '# published\n');
+    await publish('renamed', 'docs/renamed.md', sha('# published\n'));
+    await publish('renamed.md', 'docs/renamed.md', sha('# published\n'));
+    const { CleoBlobStore } = await import('../../store/llmtxt-blob-adapter.js');
+    const blobs = new CleoBlobStore({ projectRoot: tempDir });
+    await blobs.open();
+    try {
+      await blobs.attach('T9999', 'renamed', new TextEncoder().encode('# B\n'), 'text/markdown');
+    } finally {
+      await blobs.close();
+    }
+    const result = await doctor({ apply: true, receipt: makeReceipt() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(await ledgerBlobNames()).toEqual(['renamed', 'renamed.md']);
+    expect(existsSync(PRUNE_AUDIT())).toBe(false);
+    const active = result.report.repairs.find((r) => r.detail.includes('store head moved on'));
+    expect(active?.action).toBe('republish');
+  });
+
+  it('keeps a row whose canonical head moved through updateDocBySlug, whatever the manifest says (T14504)', async () => {
+    // The ledger and blob manifest still name A0 for 'moving'; a newer row
+    // publishes A in sync at the same path. The doc's canonical head moved to
+    // B through the SDK update path, so 'moving' has a pending publication.
+    await seedSlug('moving', '# A0\n');
+    mirror('moving.md', '# A\n');
+    await publish('moving', 'docs/moving.md', sha('# A0\n'));
+    await publish('moving.md', 'docs/moving.md', sha('# A\n'));
+    const { updateDocBySlug } = await import('../docs-update.js');
+    const updated = await updateDocBySlug(tempDir, { slug: 'moving', content: '# B\n' });
+    expect(updated.ok).toBe(true);
+    const { resolveDocRef } = await import('../slug-rename.js');
+    expect((await resolveDocRef(tempDir, 'moving', { quiet: true }))?.sha256).toBe(sha('# B\n'));
+    const result = await doctor({ apply: true, receipt: makeReceipt() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(await ledgerBlobNames()).toEqual(['moving', 'moving.md']);
+    expect(existsSync(PRUNE_AUDIT())).toBe(false);
+  });
+
+  it('keeps a superseded-looking row whose doc head does not resolve (fail closed, T14504)', async () => {
+    await seedSlug('published-doc', '# published\n');
+    mirror('nameless.md', '# current\n');
+    await publish('nameless.md', 'docs/nameless.md', sha('# published\n'));
+    await publish('nameless', 'docs/nameless.md', sha('# current\n'));
+    const result = await doctor({ apply: true, receipt: makeReceipt() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(await ledgerBlobNames()).toEqual(['nameless', 'nameless.md']);
+    expect(existsSync(PRUNE_AUDIT())).toBe(false);
+  });
+
+  it('holds a gone row whose own blob is held when the manifest head has no survivor (T14633)', async () => {
+    git('init', '-q', '-b', 'main');
+    writeFileSync(join(tempDir, 'README.md'), 'seed\n');
+    git('add', 'README.md');
+    git('commit', '-q', '-m', 'seed');
+    // The row's own blob is held by an attachments row; the doc's manifest
+    // head moved to a blob nothing else references.
+    await seedSlug('published-doc', '# published\n');
+    await publish('removed.md', 'docs/removed.md', sha('# published\n'));
+    const { CleoBlobStore } = await import('../../store/llmtxt-blob-adapter.js');
+    const blobs = new CleoBlobStore({ projectRoot: tempDir });
+    await blobs.open();
+    try {
+      await blobs.attach(
+        'T9999',
+        'removed.md',
+        new TextEncoder().encode('# unheld head\n'),
+        'text/markdown',
+      );
+    } finally {
+      await blobs.close();
+    }
+    const result = await doctor({ apply: true, receipt: makeReceipt() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(await ledgerPaths()).toEqual(['docs/removed.md']);
+    expect(existsSync(PRUNE_AUDIT())).toBe(false);
+    const plan = result.report.repairs.find((r) => r.kind === 'publication-ledger-drift');
+    expect(plan?.action).not.toBe('prune-publication');
+  });
+
+  it('two prune candidates sharing their only blob never protect each other (T14504)', async () => {
+    const orphan = sha('only the ledger knows me\n');
+    // Heads resolve, so both stale rows are real prune candidates.
+    await seedSlug('a', '# a\n');
+    await seedSlug('b', '# b\n');
+    mirror('a.md', '# a\n');
+    mirror('b.md', '# b\n');
+    await publish('a.md', 'docs/a.md', orphan);
+    await publish('b.md', 'docs/b.md', orphan);
+    await publish('a', 'docs/a.md', sha('# a\n'));
+    await publish('b', 'docs/b.md', sha('# b\n'));
+    const result = await doctor({ apply: true, receipt: makeReceipt() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(await ledgerBlobNames()).toEqual(['a', 'a.md', 'b', 'b.md']);
+    expect(existsSync(PRUNE_AUDIT())).toBe(false);
+    const plans = result.report.repairs.filter((r) => r.kind === 'publication-ledger-drift');
+    expect(plans.map((r) => r.action)).toEqual(['republish-or-prune', 'republish-or-prune']);
+  });
+
+  /** Seed an attachment with no slug (what an old version row looks like after an update). */
+  async function seedSlugless(content: string): Promise<void> {
+    const { createAttachmentStore } = await import('../../store/attachment-store.js');
+    await createAttachmentStore().put(
+      Buffer.from(content, 'utf-8'),
+      { kind: 'blob', storageKey: '', mime: 'text/markdown', size: content.length },
+      'task',
+      'T9999',
+      'docs-doctor-test',
+      undefined,
+      { type: 'note' },
+    );
+  }
+
+  it('prunes a row named by an old file name once a newer same-owner row publishes a live doc there (T14108)', async () => {
+    await seedSlugless('# old\n');
+    await seedSlug('current', '# current\n');
+    mirror('current.md', '# current\n');
+    await publish('tmp-old-readme.md', 'docs/current.md', sha('# old\n'));
+    await publish('current', 'docs/current.md', sha('# current\n'));
+    const result = await doctor({ apply: true, receipt: makeReceipt() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(await ledgerBlobNames()).toEqual(['current']);
+    expect(readFileSync(PRUNE_AUDIT(), 'utf-8').trim().split('\n')).toHaveLength(1);
+  });
+
+  it('keeps a row held only by a slugless attachment when the live row has another owner (T14108)', async () => {
+    await seedSlugless('# old\n');
+    await seedSlug('current', '# current\n');
+    mirror('current.md', '# current\n');
+    await publish('tmp-old-readme.md', 'docs/current.md', sha('# old\n'));
+    await publish('current', 'docs/current.md', sha('# current\n'), 'T8888');
+    const result = await doctor({ apply: true, receipt: makeReceipt() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(await ledgerBlobNames()).toEqual(['current', 'tmp-old-readme.md']);
+    expect(existsSync(PRUNE_AUDIT())).toBe(false);
+  });
+
+  it('prunes a row whose slugged blob holder never moved, against a live row of another owner (T14108)', async () => {
+    await seedSlug('variant-2', '# old\n');
+    await seedSlug('current', '# current\n');
+    mirror('current.md', '# current\n');
+    await publish('ADR-OLD-name.md', 'docs/current.md', sha('# old\n'));
+    await publish('current', 'docs/current.md', sha('# current\n'), 'T8888');
+    const result = await doctor({ apply: true, receipt: makeReceipt() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(await ledgerBlobNames()).toEqual(['current']);
+    expect(readFileSync(PRUNE_AUDIT(), 'utf-8').trim().split('\n')).toHaveLength(1);
+  });
+
+  it('a pruned row is restorable from its audit line', async () => {
+    await seedLedger();
+    await doctor({ apply: true, receipt: makeReceipt() });
+    const line = readFileSync(PRUNE_AUDIT(), 'utf-8').split('\n')[0];
+    const { record } = JSON.parse(line ?? '') as {
+      record: { ownerId: string; blobName: string; publishedPath: string; lastBlobSha: string };
+    };
+    await publish(record.blobName, record.publishedPath, record.lastBlobSha);
+    expect(await ledgerPaths()).toContain(record.publishedPath);
+  });
+});
+
+describe('runDocsDoctor — scoped apply (--only, T14174)', () => {
+  /** A skewed doc, an empty-provenance doc and a dangling local-file row. */
+  async function seedThreeClasses(): Promise<void> {
+    await seedSlug('fix-skew', '# Doc\n\nv1.\n');
+    writeAuditLine('fix-skew', 2); // expected docVersion 3
+    await seedSlug('fix-prov', '# Note\n\nSee T12345 and T67890.\n');
+    await patchRow('fix-prov', { topics: null, relatedTasks: null });
+    await seedLocalFile('fix-gone', join(tempDir, 'deleted', 'gone.md'));
+  }
+
+  it('dry run lists per-class counts for every class when unscoped', async () => {
+    await seedThreeClasses();
+    const res = await doctor();
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.report.only).toBeNull();
+    expect(res.report.repairCounts).toMatchObject({
+      'dangling-pointers': { planned: 1, applied: 0 },
+      'doc-version-skew': { planned: 1, applied: 0 },
+      'empty-provenance': { planned: 2, applied: 0 },
+      'wikilinks-drift': { planned: 1, applied: 0 },
+    });
+  });
+
+  it('a scoped dry run plans only that class; diagnostics still cover every class', async () => {
+    await seedThreeClasses();
+    const res = await doctor({ only: ['doc-version-skew'] });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.report.only).toEqual(['doc-version-skew']);
+    expect(new Set(res.report.repairs.map((r) => r.kind))).toEqual(new Set(['doc-version-skew']));
+    expect(res.report.repairCounts).toEqual({ 'doc-version-skew': { planned: 1, applied: 0 } });
+    expect(diagnostic(res.report, 'dangling-pointers').count).toBe(1);
+    expect(res.report.summary).toMatch(/\(only: doc-version-skew\)/);
+  });
+
+  it('a scoped apply writes only its class and leaves the others untouched', async () => {
+    await seedThreeClasses();
+    const res = await doctor({ apply: true, receipt: makeReceipt(), only: ['doc-version-skew'] });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect((await rowBySlug('fix-skew'))?.docVersion).toBe(3);
+    const prov = await rowBySlug('fix-prov');
+    expect(prov?.relatedTasks).toBeNull();
+    expect((await rowBySlug('fix-gone'))?.lifecycleStatus).not.toBe('archived');
+    expect(res.report.repairCounts).toEqual({ 'doc-version-skew': { planned: 1, applied: 1 } });
+    // Post-repair diagnostics: the untouched classes still report.
+    expect(diagnostic(res.report, 'dangling-pointers').count).toBe(1);
+    expect(diagnostic(res.report, 'doc-version-skew').count).toBe(0);
+  });
+
+  it('a scoped apply still requires a fresh backup receipt', async () => {
+    await seedThreeClasses();
+    const res = await doctor({ apply: true, only: ['doc-version-skew'] });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.error.code).toBe('E_DOCS_DOCTOR_BACKUP_REQUIRED');
+    expect((await rowBySlug('fix-skew'))?.docVersion).not.toBe(3);
+  });
+
+  it('refuses an unknown class with the list of valid classes, and --only with --repair', async () => {
+    const unknown = await doctor({ only: ['ledger-prune'] });
+    expect(unknown.ok).toBe(false);
+    if (unknown.ok) return;
+    expect(unknown.error.code).toBe('E_DOCS_DOCTOR_UNKNOWN_CLASS');
+    expect(unknown.error.message).toMatch(/ledger-prune/);
+    expect(unknown.error.message).toMatch(/publication-ledger-drift/);
+    const conflict = await doctor({
+      repair: true,
+      receipt: makeReceipt(),
+      only: ['dangling-pointers'],
+    });
+    expect(conflict.ok).toBe(false);
+    if (conflict.ok) return;
+    expect(conflict.error.code).toBe('E_DOCS_DOCTOR_FLAG_CONFLICT');
+  });
+});
+
+/** The parts of gate 14's checker (`scripts/lint-injection-commands.mjs`) this suite uses. */
+interface CommandGate {
+  loadRegistry(
+    neededSubs: ReadonlySet<string>,
+    root: string,
+  ): ReadonlyMap<string, ReadonlySet<string>>;
+  findViolations(
+    text: string,
+    registry: ReadonlyMap<string, ReadonlySet<string>>,
+  ): ReadonlyArray<{ reason: string }>;
+  extractInvocationsWithFlags(
+    text: string,
+  ): ReadonlyArray<{ verb: string; sub: string | null; flags: readonly string[] }>;
+  extractRegistryParamFlags(
+    registrySource: string,
+    gateway: string,
+    domain: string,
+    operation: string,
+  ): ReadonlySet<string>;
+}
+
+describe('docs doctor repair commands resolve against the CLI manifest (T14650)', () => {
+  it('names a non-deprecated supersede route whose sub-command and flags exist', async () => {
+    const root = fileURLToPath(new URL('../../../../../', import.meta.url));
+    const gate = (await import(
+      pathToFileURL(join(root, 'scripts/lint-injection-commands.mjs')).href
+    )) as CommandGate;
+    const { docsDoctorArchiveCommand, docsSupersedeCommand } = await import('../doctor.js');
+    const supersede = docsSupersedeCommand('DUPLICATE', 'KEPT');
+    const archive = docsDoctorArchiveCommand('docs/ADR-1.md', 'SLUG');
+    const registry = gate.loadRegistry(new Set(['docs']), root);
+    expect(gate.findViolations(`\`${supersede}\`\n\`${archive}\``, registry)).toEqual([]);
+
+    // docs update takes its flags from the operations registry (docs.update).
+    const [inv] = gate.extractInvocationsWithFlags(supersede);
+    expect(inv).toMatchObject({ verb: 'docs', sub: 'update' });
+    const registrySource = readFileSync(
+      join(root, 'packages/contracts/src/dispatch/operations-registry.ts'),
+      'utf-8',
+    );
+    const accepted = gate.extractRegistryParamFlags(registrySource, 'mutate', 'docs', 'update');
+    for (const flag of inv?.flags ?? []) expect(accepted.has(flag)).toBe(true);
+
+    // The command it names is not one the CLI marks deprecated.
+    const docsCli = readFileSync(join(root, 'packages/cleo/src/cli/commands/docs.ts'), 'utf-8');
+    const deprecated = [...docsCli.matchAll(/deprecated: '([^']+)'/g)].map((m) => m[1]);
+    expect(deprecated).toContain('docs supersede');
+    expect(deprecated).not.toContain('docs update');
+  });
+});
+
+describe('runDocsDoctor — archive-publication (T14632)', () => {
+  const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
+  const OLD = '# ADR: renumbered doc\n\nbody\n';
+  const CURRENT = '# ADR-2: renumbered doc\n\nbody\n';
+
+  /**
+   * A renumbered doc: the (T9999, adr.md) blob stream was published as OLD to
+   * docs/ADR-1.md (now gone, tracked by no ref), then as CURRENT to
+   * docs/ADR-2.md (in sync). Only the gone row references OLD.
+   */
+  async function seedRenumbered(adopted: boolean): Promise<void> {
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: tempDir, stdio: 'ignore' });
+    execFileSync(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'seed'],
+      { cwd: tempDir, stdio: 'ignore' },
+    );
+    if (adopted) {
+      await seedSlug('adr-two', '# draft\n');
+      const { updateDocBySlug } = await import('../docs-update.js');
+      const updated = await updateDocBySlug(tempDir, { slug: 'adr-two', content: CURRENT });
+      expect(updated.ok).toBe(true);
+    } else {
+      await seedSlug('adr-two', CURRENT);
+    }
+    const { CleoBlobStore } = await import('../../store/llmtxt-blob-adapter.js');
+    const blobs = new CleoBlobStore({ projectRoot: tempDir });
+    await blobs.open();
+    try {
+      await blobs.attach('T9999', 'adr.md', new TextEncoder().encode(OLD), 'text/markdown');
+      await blobs.attach('T9999', 'adr.md', new TextEncoder().encode(CURRENT), 'text/markdown');
+    } finally {
+      await blobs.close();
+    }
+    mkdirSync(join(tempDir, 'docs'), { recursive: true });
+    writeFileSync(join(tempDir, 'docs', 'ADR-2.md'), CURRENT);
+    const { upsertDocsPublication } = await import('../publications-store.js');
+    const row = { ownerId: 'T9999', blobName: 'adr.md' };
+    await upsertDocsPublication(tempDir, {
+      ...row,
+      publishedPath: 'docs/ADR-1.md',
+      lastBlobSha: sha(OLD),
+    });
+    await upsertDocsPublication(tempDir, {
+      ...row,
+      publishedPath: 'docs/ADR-2.md',
+      lastBlobSha: sha(CURRENT),
+    });
+  }
+
+  async function ledgerPaths(): Promise<string[]> {
+    const { readDocsPublications } = await import('../publications-store.js');
+    return (await readDocsPublications(tempDir)).map((r) => r.publishedPath).sort();
+  }
+
+  function ledgerPlans(report: { repairs: ReadonlyArray<{ kind: string; action: string }> }) {
+    return report.repairs.filter((r) => r.kind === 'publication-ledger-drift');
+  }
+
+  it('archives an adopted doc’s only-held blob as a prior version, then prunes the row; GC keeps the blob', async () => {
+    await seedRenumbered(true);
+    const only = ['publication-ledger-drift'];
+
+    const archived = await doctor({ apply: true, receipt: makeReceipt(), only });
+    expect(archived.ok).toBe(true);
+    if (!archived.ok) return;
+    expect(ledgerPlans(archived.report)).toMatchObject([
+      { action: 'archive-publication', applied: true },
+    ]);
+    expect(await ledgerPaths()).toEqual(['docs/ADR-1.md', 'docs/ADR-2.md']);
+    const { listDocVersions } = await import('../docs-ops.js');
+    const versions = await listDocVersions({ ownerId: 'adr-two', projectRoot: tempDir });
+    expect(versions.versions.map((v) => v.sha256)).toContain(sha(OLD));
+    const { resolveDocRef } = await import('../slug-rename.js');
+    expect((await resolveDocRef(tempDir, 'adr-two', { quiet: true }))?.sha256).toBe(sha(CURRENT));
+
+    const planned = await doctor({ only });
+    expect(planned.ok).toBe(true);
+    if (!planned.ok) return;
+    expect(ledgerPlans(planned.report).map((r) => r.action)).toEqual(['prune-publication']);
+
+    const pruned = await doctor({ apply: true, receipt: makeReceipt(), only });
+    expect(pruned.ok).toBe(true);
+    if (!pruned.ok) return;
+    expect(await ledgerPaths()).toEqual(['docs/ADR-2.md']);
+
+    // Blob GC: put OLD's bytes where the sweep looks; no ledger row names them
+    // any more, so only the archived conduit version can keep them.
+    const { blobFilePath, readVerifiedBlobBytes } = await import('../../store/blob-keep.js');
+    const cleoDir = join(tempDir, '.cleo');
+    const swept = blobFilePath(cleoDir, sha(OLD), 'text/markdown');
+    mkdirSync(dirname(swept), { recursive: true });
+    writeFileSync(swept, OLD);
+    const { repairAttachmentStore } = await import('../../store/attachment-repair.js');
+    const gc = await repairAttachmentStore({ cwd: tempDir, gracePeriodMs: 0 });
+    expect(gc.actions.filter((a) => a.sha256 === sha(OLD)).map((a) => a.kind)).toEqual([
+      'skip-referenced-blob',
+    ]);
+    expect(existsSync(swept)).toBe(true);
+    expect(readVerifiedBlobBytes(cleoDir, sha(OLD))?.toString('utf-8')).toBe(OLD);
+  });
+
+  it('writes no audit line when the archive import fails (T14634)', async () => {
+    await seedRenumbered(true);
+    const { closeDb } = await import('../../store/sqlite.js');
+    closeDb();
+    vi.resetModules();
+    vi.doMock('../../store/conduit-doc-history.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../../store/conduit-doc-history.js')>()),
+      importMigratedConduitVersion: async (): Promise<never> => {
+        throw new Error('injected import failure');
+      },
+    }));
+    try {
+      await expect(
+        doctor({ apply: true, receipt: makeReceipt(), only: ['publication-ledger-drift'] }),
+      ).rejects.toThrow('injected import failure');
+    } finally {
+      vi.doUnmock('../../store/conduit-doc-history.js');
+      (await import('../../store/sqlite.js')).closeDb();
+      vi.resetModules();
+    }
+    expect(existsSync(join(tempDir, '.cleo', 'audit', 'docs-publications-prune.jsonl'))).toBe(
+      false,
+    );
+    const { listConduitHistorySha256Set } = await import('../../store/conduit-doc-history.js');
+    expect((await listConduitHistorySha256Set(tempDir)).has(sha(OLD))).toBe(false);
+  });
+
+  it('refuses as ambiguous when two adopted docs hold the same head (T14634)', async () => {
+    await seedRenumbered(true);
+    await seedSlug('adr-copy', '# copy draft\n');
+    const { updateDocBySlug } = await import('../docs-update.js');
+    expect((await updateDocBySlug(tempDir, { slug: 'adr-copy', content: CURRENT })).ok).toBe(true);
+    const { resolveDocRef } = await import('../slug-rename.js');
+    expect((await resolveDocRef(tempDir, 'adr-copy', { quiet: true }))?.sha256).toBe(sha(CURRENT));
+
+    const result = await doctor({
+      apply: true,
+      receipt: makeReceipt(),
+      only: ['publication-ledger-drift'],
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const [plan] = ledgerPlans(result.report);
+    expect(plan).toMatchObject({ action: 'republish-or-prune', applied: false });
+    expect(plan?.detail).toContain("archive target is ambiguous: docs 'adr-copy', 'adr-two'");
+    expect(plan?.detail).toContain(
+      'cleo docs update DUPLICATE --status superseded --superseded-by KEPT',
+    );
+    expect(await ledgerPaths()).toEqual(['docs/ADR-1.md', 'docs/ADR-2.md']);
+    const { listConduitHistorySha256Set } = await import('../../store/conduit-doc-history.js');
+    expect((await listConduitHistorySha256Set(tempDir)).has(sha(OLD))).toBe(false);
+
+    // The named fix resolves it: mark the duplicate superseded, and the blob archives.
+    const marked = await updateDocBySlug(tempDir, {
+      slug: 'adr-copy',
+      status: 'superseded',
+      supersededBy: 'adr-two',
+    });
+    expect(marked.ok).toBe(true);
+    const fixed = await doctor({
+      apply: true,
+      receipt: makeReceipt(),
+      only: ['publication-ledger-drift'],
+    });
+    expect(fixed.ok).toBe(true);
+    if (!fixed.ok) return;
+    expect(ledgerPlans(fixed.report)).toMatchObject([
+      { action: 'archive-publication', applied: true },
+    ]);
+    expect((await listConduitHistorySha256Set(tempDir)).has(sha(OLD))).toBe(true);
+  });
+
+  it('names the superseded doc and the archive route when it alone holds the head (T14650)', async () => {
+    await seedRenumbered(true);
+    const { updateDocBySlug } = await import('../docs-update.js');
+    expect((await updateDocBySlug(tempDir, { slug: 'adr-two', status: 'superseded' })).ok).toBe(
+      true,
+    );
+    const only = ['publication-ledger-drift'];
+    const { docsDoctorArchiveCommand, docsSupersedeCommand } = await import('../doctor.js');
+
+    const orphan = await doctor({ only });
+    expect(orphan.ok).toBe(true);
+    if (!orphan.ok) return;
+    const [plan] = ledgerPlans(orphan.report);
+    expect(plan).toMatchObject({ action: 'republish-or-prune' });
+    expect(plan?.detail).toContain("doc 'adr-two' is superseded, so it takes no archive");
+    expect(plan?.detail).toContain(docsSupersedeCommand('adr-two', 'SLUG'));
+    expect(plan?.detail).toContain(docsDoctorArchiveCommand('docs/ADR-1.md', 'SLUG'));
+  });
+
+  it('names the successor docs update --superseded-by recorded as the archive target (T14650, T14657)', async () => {
+    await seedRenumbered(true);
+    // An adopted successor with its own head: it holds no publication's blob,
+    // so only the superseded doc matches and the finding must name the route.
+    await seedSlug('adr-three', '# draft\n');
+    const { updateDocBySlug } = await import('../docs-update.js');
+    const successorBody = '# ADR-3: successor\n\nbody\n';
+    expect((await updateDocBySlug(tempDir, { slug: 'adr-three', content: successorBody })).ok).toBe(
+      true,
+    );
+    // T14657: the non-deprecated route records the successor link.
+    const linked = await updateDocBySlug(tempDir, {
+      slug: 'adr-two',
+      status: 'superseded',
+      supersededBy: 'adr-three',
+    });
+    expect(linked.ok).toBe(true);
+    const only = ['publication-ledger-drift'];
+    const { docsDoctorArchiveCommand } = await import('../doctor.js');
+
+    const planned = await doctor({ only });
+    expect(planned.ok).toBe(true);
+    if (!planned.ok) return;
+    const [plan] = ledgerPlans(planned.report);
+    expect(plan?.detail).toContain("doc 'adr-two' is superseded");
+    expect(plan?.detail).toContain(docsDoctorArchiveCommand('docs/ADR-1.md', 'adr-three'));
+
+    // The named route archives the blob into the successor.
+    const { runDocsDoctor } = await import('../doctor.js');
+    const archived = await runDocsDoctor(tempDir, {
+      apply: true,
+      only,
+      backupReceiptPath: makeReceipt(),
+      archiveInto: { publishedPath: 'docs/ADR-1.md', slug: 'adr-three' },
+    });
+    expect(archived.ok).toBe(true);
+    if (!archived.ok) return;
+    expect(ledgerPlans(archived.report)).toMatchObject([
+      { action: 'archive-publication', applied: true },
+    ]);
+    const { listConduitHistorySha256Set } = await import('../../store/conduit-doc-history.js');
+    expect((await listConduitHistorySha256Set(tempDir)).has(sha(OLD))).toBe(true);
+  });
+
+  it('keeps a committed archive in the report and warns when its audit append fails (T14634)', async () => {
+    await seedRenumbered(true);
+    // A directory at the audit file's path makes the append fail (EISDIR).
+    mkdirSync(join(tempDir, '.cleo', 'audit', 'docs-publications-prune.jsonl'), {
+      recursive: true,
+    });
+    const { drainWarnings } = await import('../../output.js');
+    drainWarnings();
+    const result = await doctor({
+      apply: true,
+      receipt: makeReceipt(),
+      only: ['publication-ledger-drift'],
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(ledgerPlans(result.report)).toMatchObject([
+      { action: 'archive-publication', applied: true },
+    ]);
+    const { listConduitHistorySha256Set } = await import('../../store/conduit-doc-history.js');
+    expect((await listConduitHistorySha256Set(tempDir)).has(sha(OLD))).toBe(true);
+    expect(drainWarnings()?.map((w) => w.code)).toContain('W_DOCS_DOCTOR_ARCHIVE_AUDIT_FAILED');
+  });
+
+  it('refuses an unadopted doc with no store change and names the migrate step', async () => {
+    await seedRenumbered(false);
+    const result = await doctor({
+      apply: true,
+      receipt: makeReceipt(),
+      only: ['publication-ledger-drift'],
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const [plan] = ledgerPlans(result.report);
+    expect(plan).toMatchObject({ action: 'republish-or-prune', applied: false });
+    expect(plan?.detail).toContain('cleo docs migrate');
+    expect(await ledgerPaths()).toEqual(['docs/ADR-1.md', 'docs/ADR-2.md']);
+    const { listConduitHistorySha256Set } = await import('../../store/conduit-doc-history.js');
+    expect((await listConduitHistorySha256Set(tempDir)).has(sha(OLD))).toBe(false);
+    expect(existsSync(join(tempDir, '.cleo', 'audit', 'docs-publications-prune.jsonl'))).toBe(
+      false,
+    );
   });
 });

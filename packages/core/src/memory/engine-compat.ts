@@ -14,7 +14,13 @@
  */
 
 import type { BrainEntrySummary, ContradictionDetail, SupersededEntry } from '@cleocode/contracts';
+import type {
+  BrainCompactHit,
+  SearchBrainCompactResult,
+} from '@cleocode/contracts/memory/search.js';
 import type { EngineResult } from '../engine-result.js';
+import { memoryFindHitNext } from '../mvi-helpers.js';
+import { pushWarning } from '../output.js';
 import { getProjectRoot } from '../paths.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 // BRAIN accessor for direct table queries (T5241)
@@ -31,12 +37,19 @@ import {
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
 import {
+  fetchGlobalBrain,
+  findGlobalBrain,
+  observeGlobalBrain,
+  storeGlobalDecision,
+} from './global-brain.js';
+import {
   learningStats,
   type SearchLearningParams,
   type StoreLearningParams,
   searchLearnings,
   storeLearning,
 } from './learnings.js';
+import { lessonRuleError, listLessons } from './lessons.js';
 // T419: async reinforcement queue for mental-model writes (ULTRAPLAN L5)
 import { isMentalModelObservation, mentalModelQueue } from './mental-model-queue.js';
 // BRAIN memory imports (T4770)
@@ -51,6 +64,36 @@ import {
 // ============================================================================
 // Internal helpers
 // ============================================================================
+/** A `scope` other than absent, `project` or `global` is an input error (T13720). */
+function invalidScope(scope: string | undefined): EngineResult | null {
+  if (scope === undefined || scope === 'project' || scope === 'global') return null;
+  // @sync-invariant none:input-shape an unknown scope is refused before any write
+  return {
+    success: false,
+    error: {
+      code: 'E_INVALID_INPUT',
+      message: `scope must be "project" or "global", got "${scope}"`,
+    },
+  };
+}
+
+/**
+ * Read the main brain for a project memory read. An unreadable global store
+ * warns and adds nothing, so project results still return (T13720).
+ */
+async function readGlobalBrain<T>(read: () => Promise<T[]>): Promise<T[]> {
+  try {
+    return await read();
+  } catch (error) {
+    pushWarning({
+      // @sync-invariant none:local-only a read-path warning; nothing is written
+      code: 'W_GLOBAL_BRAIN_UNAVAILABLE',
+      severity: 'warn',
+      message: `Global (main brain) memory skipped: ${error instanceof Error ? error.message : String(error)}`,
+    });
+    return [];
+  }
+}
 
 function resolveRoot(projectRoot?: string): string {
   return projectRoot || getProjectRoot();
@@ -407,9 +450,13 @@ export async function memoryDecisionStore(
     supersedes?: string | null;
     confirmationState?: 'proposed' | 'accepted' | 'superseded';
     decidedBy?: 'owner' | 'council' | 'agent';
+    /** T13720: `global` writes the main brain (global store); default `project`. */
+    scope?: string;
   },
   projectRoot?: string,
 ): Promise<EngineResult> {
+  const scopeError = invalidScope(params.scope);
+  if (scopeError) return scopeError;
   if (!params.decision) {
     return {
       success: false,
@@ -419,8 +466,22 @@ export async function memoryDecisionStore(
   if (!params.rationale) {
     return { success: false, error: { code: 'E_INVALID_INPUT', message: 'rationale is required' } };
   }
+  // Task links and supersession point at project rows; the main brain has neither.
+  if (params.scope === 'global' && (params.taskId || params.supersedes)) {
+    // @sync-invariant none:input-shape project-only links are refused before any global write
+    return {
+      success: false,
+      error: {
+        code: 'E_INVALID_INPUT',
+        message: '--linked-task and --supersedes are project-only; omit them with --scope global',
+      },
+    };
+  }
 
   try {
+    if (params.scope === 'global') {
+      return { success: true, data: await storeGlobalDecision(params) };
+    }
     const root = resolveRoot(projectRoot);
     // Route through storeDecision() so quality scoring and graph auto-population
     // (upsertGraphNode) run on every insert — fixes T545 regression where
@@ -494,6 +555,91 @@ export async function memoryDecisionStore(
 // ============================================================================
 
 /**
+ * Merge `memory find` doc hits into the project's BRAIN hits by RRF score
+ * (T14152). When a BRAIN hit has no RRF score (the BM25-only path) the scores
+ * are not comparable, so the doc hits follow the BRAIN hits instead.
+ *
+ * @param brain - Project BRAIN hits, best first.
+ * @param docs - Doc hits, best first, each with an RRF score.
+ * @returns One list, best first.
+ */
+function rankDocHitsWithBrain(
+  brain: BrainCompactHit[],
+  docs: BrainCompactHit[],
+): BrainCompactHit[] {
+  if (docs.length === 0) return brain;
+  if (brain.some((hit) => hit.rrfScore === undefined)) return [...brain, ...docs];
+  return [...brain, ...docs].sort((a, b) => (b.rrfScore ?? 0) - (a.rrfScore ?? 0));
+}
+
+/**
+ * The most hits `memory find --limit 0` returns (T14320): `0` means every
+ * match, the same promise `list` and `find` make, bounded only by this
+ * ceiling so the vector recall stays within its own limits.
+ *
+ * @task T14320
+ */
+export const MEMORY_FIND_ALL_LIMIT = 1000;
+
+/**
+ * A find limit as the searches take it (T14320): `0` asks for every match,
+ * which they would otherwise read as none.
+ *
+ * @param limit - The caller's `--limit`.
+ * @returns The limit to search with.
+ * @task T14320
+ */
+export function memoryFindLimit(limit: number | undefined): number | undefined {
+  return limit === 0 ? MEMORY_FIND_ALL_LIMIT : limit;
+}
+
+/** A query word naming the lesson type itself (`lesson`, `lessons`). */
+const LESSON_WORD = /^lessons?$/i;
+
+/**
+ * Lessons a find matches (T14321): lessons are observations whose rule and
+ * why rarely contain the word "lesson", so a query naming the type (or
+ * `--type lesson`) lists them, filtered by the query's other words over the
+ * rule and the why. Both brains are read; a store that fails is skipped.
+ *
+ * @param root - The project root.
+ * @param query - The find query.
+ * @param only - `--type lesson`: lessons are the whole result.
+ * @param limit - The most to return.
+ * @returns The lesson hits, newest first.
+ * @task T14321
+ */
+async function lessonHits(
+  root: string,
+  query: string,
+  only: boolean,
+  limit: number,
+): Promise<BrainCompactHit[]> {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!only && !words.some((w) => LESSON_WORD.test(w))) return [];
+  const terms = words.filter((w) => !LESSON_WORD.test(w));
+  const lessons = await listLessons(root, {
+    scope: 'all',
+    limit: MEMORY_FIND_ALL_LIMIT,
+    onStoreError: () => undefined,
+  }).catch(() => []);
+  return lessons
+    .filter((l) => {
+      const text = `${l.rule} ${l.why}`.toLowerCase();
+      return terms.every((t) => text.includes(t));
+    })
+    .slice(0, limit)
+    .map((l) => ({
+      id: l.id,
+      type: 'observation' as const,
+      title: l.rule.slice(0, 80),
+      date: l.createdAt,
+      _next: memoryFindHitNext(l.id),
+      ...(l.scope === 'global' ? { scope: 'global' as const } : {}),
+    }));
+}
+
+/**
  * Token-efficient brain search returning compact results.
  *
  * @param params - Search parameters including query string and limit
@@ -520,35 +666,99 @@ export async function memoryFind(
     dateEnd?: string;
     /** T418: filter results to observations produced by a specific agent. */
     agent?: string;
+    /** T14321: `--type lesson` — lessons only. */
+    lessons?: boolean;
   },
   projectRoot?: string,
 ): Promise<EngineResult> {
+  // T14320: `--limit 0` is every match, never none.
+  params = { ...params, limit: memoryFindLimit(params.limit) };
   try {
+    if (params.lessons === true) {
+      const hits = await lessonHits(
+        resolveRoot(projectRoot),
+        params.query,
+        true,
+        params.limit ?? 10,
+      );
+      return {
+        success: true,
+        data: { results: hits, total: hits.length, tokensEstimated: hits.length * 50 },
+      };
+    }
     if (
       params.tables?.some(
-        (table) => !['decisions', 'patterns', 'learnings', 'observations'].includes(table),
+        (table) => !['decisions', 'patterns', 'learnings', 'observations', 'docs'].includes(table),
       )
     ) {
       return {
         success: false,
         error: {
           code: 'E_INVALID_INPUT',
-          message: 'Unsupported memory table; use decisions, patterns, learnings, or observations.',
+          message:
+            'Unsupported memory table; use decisions, patterns, learnings, observations, or docs.',
         },
       };
     }
     const root = resolveRoot(projectRoot);
-    const result = await searchBrainCompact(root, {
-      query: params.query,
-      limit: params.limit,
-      tables: params.tables as
-        | Array<'decisions' | 'patterns' | 'learnings' | 'observations'>
-        | undefined,
-      dateStart: params.dateStart,
-      dateEnd: params.dateEnd,
-      agent: params.agent,
-      includeHistory: params.includeHistory,
-    });
+    // T14152: `docs` is a source beside the BRAIN tables, never a BRAIN table.
+    const withDocs = params.tables?.includes('docs') === true;
+    const brainTables = params.tables?.filter((table) => table !== 'docs') as
+      | Array<'decisions' | 'patterns' | 'learnings' | 'observations'>
+      | undefined;
+    const docsOnly = withDocs && brainTables?.length === 0;
+    const result: SearchBrainCompactResult = docsOnly
+      ? { results: [], total: 0, tokensEstimated: 0 }
+      : await searchBrainCompact(root, {
+          query: params.query,
+          limit: params.limit,
+          tables: brainTables,
+          dateStart: params.dateStart,
+          dateEnd: params.dateEnd,
+          agent: params.agent,
+          includeHistory: params.includeHistory,
+        });
+    if (withDocs) {
+      // T14197: docs are best-effort on a read; a docs store that cannot be
+      // read or indexed leaves the BRAIN hits standing alone.
+      const docs = await import('../docs/lineage.js')
+        .then(({ findCurrentDocs }) => findCurrentDocs(root, params.query, params.limit))
+        .catch(() => []);
+      result.results = rankDocHitsWithBrain(result.results, docs);
+      result.total += docs.length;
+      result.tokensEstimated += docs.length * 50;
+    }
+    // T13720: main-brain hits follow the project's, under their own limit, so a
+    // busy project never hides them. Agent provenance and date windows are
+    // project-only filters, so those searches stay project-only.
+    if (!docsOnly && params.agent === undefined && !params.dateStart && !params.dateEnd) {
+      const global = await readGlobalBrain(() =>
+        findGlobalBrain(params.query, {
+          limit: params.limit,
+          tables: params.tables,
+          includeHistory: params.includeHistory,
+        }),
+      );
+      result.results.push(...global);
+      result.total += global.length;
+      result.tokensEstimated += global.length * 50;
+    }
+    // T14321: a query naming the lesson type lists the lessons it matches.
+    if (!docsOnly && params.agent === undefined) {
+      const seen = new Set(result.results.map((h) => h.id));
+      const lessons = (await lessonHits(root, params.query, false, params.limit ?? 10)).filter(
+        (h) => !seen.has(h.id),
+      );
+      result.results.push(...lessons);
+      result.total += lessons.length;
+      result.tokensEstimated += lessons.length * 50;
+    }
+    // T14110: surface each decision's and task's CURRENT docs, never superseded
+    // ones. Loaded only when there is something to enrich (startup graph, gate 39).
+    if (/\bT\d{2,}\b/.test(params.query) || result.results.some((h) => h.type === 'decision')) {
+      const { attachCurrentDocs } = await import('../docs/lineage.js');
+      await attachCurrentDocs(root, params.query, result);
+    }
     return { success: true, data: result };
   } catch (error) {
     return {
@@ -623,6 +833,13 @@ export async function memoryFetch(
   try {
     const root = resolveRoot(projectRoot);
     const result = await fetchBrainEntries(root, { ids: params.ids });
+    // T13720: ids also resolve in the main brain; a project and a global row
+    // may share an id (D001), so both are returned, each with its scope.
+    const global = await readGlobalBrain(() => fetchGlobalBrain(params.ids));
+    result.results.push(...global);
+    const found = new Set(global.map((entry) => entry.id));
+    result.notFound = result.notFound.filter((id) => !found.has(id));
+    result.tokensEstimated += global.length * 500;
     return { success: true, data: result };
   } catch (error) {
     return {
@@ -668,10 +885,26 @@ export async function memoryObserve(
     attachmentRefs?: string[];
     /** T12494: opt in to a System One type choice when `type` is absent (interactive observe only). */
     askTypeDecision?: boolean;
+    /** T13720: `global` writes the main brain (global store); default `project`. */
+    scope?: string;
   },
   projectRoot?: string,
 ): Promise<EngineResult> {
+  const scopeError = invalidScope(params.scope);
+  if (scopeError) return scopeError;
+  if (params.type === 'lesson') {
+    const ruleError = lessonRuleError(params.title);
+    if (ruleError) {
+      // @sync-invariant none:input-shape a lesson without a one-line rule is refused before any write
+      return { success: false, error: { code: 'E_INVALID_INPUT', message: ruleError } };
+    }
+  }
+  // T13949: process lessons are cross-project, so they default to the main brain.
+  const scope = params.scope ?? (params.type === 'lesson' ? 'global' : undefined);
   try {
+    if (scope === 'global') {
+      return { success: true, data: await observeGlobalBrain(params) };
+    }
     const root = resolveRoot(projectRoot);
     const observeParams: ObserveBrainParams = {
       text: params.text,
@@ -769,7 +1002,7 @@ export async function memoryPatternFind(
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
-    const results = await searchPatterns(root, params);
+    const results = await searchPatterns(root, { ...params, limit: memoryFindLimit(params.limit) });
     return { success: true, data: { patterns: results, total: results.length } };
   } catch (error) {
     return {
@@ -871,7 +1104,10 @@ export async function memoryLearningFind(
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
-    const results = await searchLearnings(root, params);
+    const results = await searchLearnings(root, {
+      ...params,
+      limit: memoryFindLimit(params.limit),
+    });
     return { success: true, data: { learnings: results, total: results.length } };
   } catch (error) {
     return {

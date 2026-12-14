@@ -42,11 +42,14 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import type { MemoryPressureReading, ResourceClass } from '@cleocode/contracts';
+import { shellQuote } from '../lib/shell-quote.js';
 import { getCleoHome } from '../paths.js';
 import type { AdmissionScope, LedgerEntry } from './admission-ledger.js';
 import type { PressureState } from './monitor.js';
+import { memoryPressureCause } from './top-memory.js';
 
 // Class resolution lives in the dependency-free run-class module (the provider
 // hook imports it on every Bash call); re-exported here for existing callers.
@@ -63,35 +66,69 @@ export {
   resolveRunClass,
 } from './run-class.js';
 
+import { boundedExecOptions } from '@cleocode/paths';
+
 // ---------------------------------------------------------------------------
 // Redaction
 // ---------------------------------------------------------------------------
 
 const SECRET_NAME = '[A-Za-z0-9_-]*(?:token|secret|password|passwd|apikey|api-key|api_key|key)';
-const ASSIGNMENT = new RegExp(`\\b(${SECRET_NAME})=\\S+`, 'gi');
 const SECRET_FLAG = new RegExp(`^--?${SECRET_NAME}$`, 'i');
 
+/** What a redacted value is replaced with. */
+export const REDACTED = '<redacted>';
+
+/** An environment assignment token: `NAME=value`, the value quoted or not. */
+const ASSIGNMENT_TOKEN = /^([A-Za-z_][A-Za-z0-9_]*)=/;
+/** The same, inside a joined command line: at the start or after whitespace. */
+const ASSIGNMENT_IN_LINE = /(^|\s)([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"?|'[^']*'?|\S+)/g;
+/** A secret-looking flag and its value, `--token X` or `--token=X`. */
+const SECRET_FLAG_IN_LINE = new RegExp(
+  `(^|\\s)(--?${SECRET_NAME})(=|\\s+)(?!<redacted>)\\S+`,
+  'gi',
+);
+
 /**
- * The command line as recorded: secret-looking `name=value` pairs, the value
- * after a secret-looking flag (`--token X`), URL userinfo and bearer tokens
- * masked; truncated to 160 characters.
+ * A command line as CLEO records and shows it (T14208): every environment
+ * assignment (`NAME=value`, as a prefix or an `env NAME=value` argument,
+ * whatever the name) becomes `NAME=<redacted>`, as does the value after a
+ * secret-looking flag (`--token X`, `--api-key=X`); URL userinfo and bearer or
+ * basic credentials are masked; truncated to 160 characters. Idempotent, so a
+ * stored line can be redacted again on read.
+ *
+ * @param line - The command line.
+ * @returns The redacted line.
+ * @task T14208
+ */
+export function redactCommandLine(line: string): string {
+  const out = line
+    .replace(ASSIGNMENT_IN_LINE, `$1$2=${REDACTED}`)
+    .replace(SECRET_FLAG_IN_LINE, `$1$2$3${REDACTED}`)
+    .replace(/(\w+:\/\/)[^/\s@]+@/g, `$1${REDACTED}@`)
+    .replace(/\b(Bearer|Basic)\s+(?!<redacted>)\S+/gi, `$1 ${REDACTED}`);
+  return out.length > 160 ? `${out.slice(0, 157)}...` : out;
+}
+
+/**
+ * The command line of an argv as recorded: each `NAME=value` argument and the
+ * argument after a secret-looking flag are replaced whole, so a value holding
+ * spaces never survives the join; then {@link redactCommandLine}.
+ *
+ * @param argv - The command and its arguments.
+ * @returns The redacted line.
  */
 export function redactCommand(argv: readonly string[]): string {
   const out: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i] as string;
-    out.push(token);
+    const assignment = ASSIGNMENT_TOKEN.exec(token);
+    out.push(assignment ? `${assignment[1]}=${REDACTED}` : token);
     if (SECRET_FLAG.test(token) && i + 1 < argv.length) {
-      out.push('***');
+      out.push(REDACTED);
       i++;
     }
   }
-  const line = out
-    .join(' ')
-    .replace(ASSIGNMENT, '$1=***')
-    .replace(/(\w+:\/\/)[^/\s@]+@/g, '$1***@')
-    .replace(/\b(Bearer|Basic)\s+\S+/gi, '$1 ***');
-  return line.length > 160 ? `${line.slice(0, 157)}...` : line;
+  return redactCommandLine(out.join(' '));
 }
 
 // ---------------------------------------------------------------------------
@@ -117,12 +154,16 @@ export function isSignalablePid(pid: unknown): pid is number {
 export const processStart: ProcessStartFn = (pid) => {
   if (!isSignalablePid(pid)) return null;
   try {
-    const out = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
-      encoding: 'utf-8',
-      timeout: 2000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: PS_ENV,
-    }).trim();
+    const out = execFileSync(
+      '/bin/ps',
+      ['-o', 'lstart=', '-p', String(pid)],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: PS_ENV,
+      }),
+    ).trim();
     return out.length > 0 ? out : null;
   } catch {
     return null;
@@ -167,8 +208,10 @@ export function signalGroup(pid: number, signal: NodeJS.Signals): boolean {
 // Job registry
 // ---------------------------------------------------------------------------
 
-/** One running `cleo run` job, as recorded machine-wide. */
+/** One running or pending `cleo run` job, as recorded machine-wide. */
 export interface RunJob {
+  /** Present only before admission; explains a pending sample, ledger or governor wait. */
+  readonly waitingReason?: string;
   /** `<pid>-<startedAtMs>`, also the file name. */
   readonly id: string;
   /** The `cleo run` process. */
@@ -217,6 +260,18 @@ export interface RunJob {
   readonly overdueAtMs?: number | null;
   /** When the run was flagged hung (idle past the window), else null (T13563). */
   readonly hungAtMs?: number | null;
+  /**
+   * The last signal this runner forwarded to its child's whole process group,
+   * and when (T13002). A nested runner in that group got the same delivery, so
+   * it does not forward it to its own child a second time.
+   */
+  readonly forwardedSignal?: { readonly signal: NodeJS.Signals; readonly atMs: number };
+  /**
+   * Started with `cleo run --detach` (or `CLEO_RUN_DETACHED=1`): meant to
+   * outlive the process that started it, so its parent's exit does not stop
+   * it (T14080).
+   */
+  readonly detached?: boolean;
 }
 
 /**
@@ -339,6 +394,8 @@ function isJob(v: unknown): v is RunJob {
     typeof j === 'object' &&
     j !== null &&
     typeof j.id === 'string' &&
+    (j.waitingReason === undefined ||
+      (typeof j.waitingReason === 'string' && j.waitingReason.length > 0)) &&
     isSignalablePid(j.pid) &&
     (j.childPid === null || j.childPid === undefined || isSignalablePid(j.childPid)) &&
     typeof j.startedAtMs === 'number' &&
@@ -378,9 +435,59 @@ export function listRunJobs(
   const jobs: RunJob[] = [];
   for (const { job } of readRecords(dir)) {
     if (!job || heartbeatStale(job.heartbeatAtMs, p.now())) continue;
-    if (runnerState(job, p) === 'live') jobs.push(job);
+    // T14208: a record an older CLEO wrote is shown redacted.
+    if (runnerState(job, p) === 'live')
+      jobs.push({ ...job, command: redactCommandLine(job.command) });
   }
   return jobs.sort((a, b) => a.startedAtMs - b.startedAtMs || a.pid - b.pid);
+}
+
+/**
+ * Include pre-admission runs in the diagnostic ledger view without reserving
+ * memory or changing governor-slot admission. A run already in the ledger is
+ * shown once, with its pending reason attached only while it waits.
+ *
+ * @param entries - Actual budget entries.
+ * @param jobs - Live run records, including pending resource samples and governor waits.
+ * @returns Diagnostic entries for `doctor tool-locks`.
+ * @remarks These entries are a read-only view; governor waiters never reserve ledger memory.
+ * @example
+ * ```ts
+ * runAdmissionEntries([], listRunJobs()); // Pending runs, even before a budget entry exists.
+ * ```
+ */
+export function runAdmissionEntries(
+  entries: readonly LedgerEntry[],
+  jobs: readonly RunJob[],
+): LedgerEntry[] {
+  const waiting = jobs.filter((j) => j.waitingReason !== undefined);
+  return [
+    ...entries.map((e) => {
+      const reason = waiting.find((j) => j.pid === e.pid)?.waitingReason;
+      return e.state === 'waiting' && reason !== undefined ? { ...e, waitingReason: reason } : e;
+    }),
+    ...waiting
+      .filter((j) => !entries.some((e) => e.pid === j.pid))
+      .map(
+        (j): LedgerEntry => ({
+          id: j.id,
+          nonce: '',
+          pid: j.pid,
+          host: hostname(),
+          startedAt: j.runnerStart,
+          label: `run:${j.class}`,
+          command: j.command,
+          cwd: j.cwd,
+          footprintBytes: 0,
+          state: 'waiting',
+          enqueuedAtMs: j.startedAtMs,
+          admittedAtMs: null,
+          heartbeatAtMs: j.heartbeatAtMs,
+          toolGroups: [],
+          waitingReason: j.waitingReason,
+        }),
+      ),
+  ];
 }
 
 /**
@@ -429,17 +536,70 @@ export function reapOrphans(
 /** The process group a pid belongs to, from one `ps` exec; null when unknown. */
 export function processGroupOf(pid: number): number | null {
   try {
-    const out = execFileSync('/bin/ps', ['-o', 'pgid=', '-p', String(pid)], {
-      encoding: 'utf-8',
-      timeout: 2000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: PS_ENV,
-    }).trim();
+    const out = execFileSync(
+      '/bin/ps',
+      ['-o', 'pgid=', '-p', String(pid)],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: PS_ENV,
+      }),
+    ).trim();
     const n = Number.parseInt(out, 10);
     return Number.isInteger(n) && n > 0 ? n : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * The process groups of several pids from ONE `ps` exec (T13965); a pid that
+ * is gone or unreadable is absent from the map.
+ *
+ * Linux `ps` exits non-zero for a gone pid but still prints the others. macOS
+ * `ps` prints nothing at all when any pid is out of range ("process id too
+ * large"), so a failed exec that printed nothing falls back to one `ps` per
+ * pid ({@link processGroupOf}).
+ *
+ * @param pids - The pids to look up.
+ * @returns pid → process group.
+ */
+export function processGroupsOf(pids: readonly number[]): Map<number, number> {
+  const groups = new Map<number, number>();
+  if (pids.length === 0) return groups;
+  let out = '';
+  try {
+    out = execFileSync(
+      '/bin/ps',
+      ['-o', 'pid=,pgid=', '-p', pids.join(',')],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: PS_ENV,
+      }),
+    );
+  } catch (err) {
+    // Linux ps exits non-zero when any pid is gone, but still prints the others.
+    const stdout = err instanceof Error && 'stdout' in err ? err.stdout : undefined;
+    out = typeof stdout === 'string' ? stdout : '';
+    if (out.trim() === '' && pids.length > 1) {
+      for (const pid of pids) {
+        const pgid = processGroupOf(pid);
+        if (pgid !== null) groups.set(pid, pgid);
+      }
+      return groups;
+    }
+  }
+  for (const line of out.split('\n')) {
+    const [pid, pgid] = line
+      .trim()
+      .split(/\s+/)
+      .map((w) => Number.parseInt(w, 10));
+    if (pid !== undefined && pgid !== undefined && pgid > 0) groups.set(pid, pgid);
+  }
+  return groups;
 }
 
 /** CPU time and resident memory of a process and every descendant (T13563). */
@@ -450,6 +610,11 @@ export interface ProcessTreeUsage {
   readonly rssBytes: number;
   /** Processes in the tree. */
   readonly processes: number;
+  /**
+   * The tree's command lines, when the table carried them (T13972: whether a
+   * git hook is running in it).
+   */
+  readonly commands?: readonly string[];
 }
 
 /**
@@ -470,18 +635,23 @@ export function parsePsTime(value: string): number {
 }
 
 /**
- * The usage of `rootPid`'s tree from a `ps -A -o pid=,ppid=,time=,rss=` table
- * (rss in KiB); null when the root is not in it.
+ * The usage of `rootPid`'s tree from a `ps -A -o pid=,ppid=,time=,rss=[,command=]`
+ * table (rss in KiB); null when the root is not in it.
  *
  * @param table - The `ps` output.
  * @param rootPid - The tree's root.
  * @returns The summed usage.
  */
 export function treeUsageFromTable(table: string, rootPid: number): ProcessTreeUsage | null {
-  const rows = new Map<number, { ppid: number; cpuMs: number; rssKiB: number }>();
+  const rows = new Map<number, { ppid: number; cpuMs: number; rssKiB: number; command: string }>();
   for (const line of table.split('\n')) {
-    const [pid, ppid, time, rss] = line.trim().split(/\s+/);
-    const row = { ppid: Number(ppid), cpuMs: parsePsTime(time ?? ''), rssKiB: Number(rss) };
+    const [pid, ppid, time, rss, ...command] = line.trim().split(/\s+/);
+    const row = {
+      ppid: Number(ppid),
+      cpuMs: parsePsTime(time ?? ''),
+      rssKiB: Number(rss),
+      command: command.join(' '),
+    };
     if (Number.isInteger(Number(pid)) && Number.isFinite(row.cpuMs) && Number.isFinite(row.rssKiB))
       rows.set(Number(pid), row);
   }
@@ -491,6 +661,7 @@ export function treeUsageFromTable(table: string, rootPid: number): ProcessTreeU
   let cpuMs = 0;
   let rssKiB = 0;
   let processes = 0;
+  const commands: string[] = [];
   const seen = new Set<number>();
   const stack = [rootPid];
   while (stack.length > 0) {
@@ -502,9 +673,11 @@ export function treeUsageFromTable(table: string, rootPid: number): ProcessTreeU
     cpuMs += r.cpuMs;
     rssKiB += r.rssKiB;
     processes++;
+    if (r.command !== '') commands.push(r.command);
     stack.push(...(children.get(pid) ?? []));
   }
-  return { cpuMs, rssBytes: rssKiB * 1024, processes };
+  const named = commands.length > 0 ? { commands } : {};
+  return { cpuMs, rssBytes: rssKiB * 1024, processes, ...named };
 }
 
 /**
@@ -512,16 +685,24 @@ export function treeUsageFromTable(table: string, rootPid: number): ProcessTreeU
  * `ps` fails or the root is gone.
  *
  * @param rootPid - The run's child.
+ * @param withCommands - Also read every command line (T13972: a measured git
+ *   hook). The table is then much larger, so it is read only when asked.
  * @returns The summed usage.
  */
-export function processTreeUsage(rootPid: number): ProcessTreeUsage | null {
+export function processTreeUsage(rootPid: number, withCommands = false): ProcessTreeUsage | null {
   try {
-    const out = execFileSync('/bin/ps', ['-A', '-o', 'pid=,ppid=,time=,rss='], {
-      encoding: 'utf-8',
-      timeout: 2000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: PS_ENV,
-    });
+    const columns = withCommands ? 'pid=,ppid=,time=,rss=,command=' : 'pid=,ppid=,time=,rss=';
+    const out = execFileSync(
+      '/bin/ps',
+      ['-A', '-o', columns],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: PS_ENV,
+        maxBuffer: 32 * 1024 * 1024,
+      }),
+    );
     return treeUsageFromTable(out, rootPid);
   } catch {
     return null;
@@ -654,12 +835,16 @@ const MAX_ANCESTRY = 64;
 export function processAncestors(pid: number): number[] | null {
   let out: string;
   try {
-    out = execFileSync('/bin/ps', ['-A', '-o', 'pid=,ppid='], {
-      encoding: 'utf-8',
-      timeout: 2000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: PS_ENV,
-    });
+    out = execFileSync(
+      '/bin/ps',
+      ['-A', '-o', 'pid=,ppid='],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: PS_ENV,
+      }),
+    );
   } catch {
     return null;
   }
@@ -862,10 +1047,6 @@ export interface RunDeferralDetails {
   readonly running: readonly RunningEntry[];
 }
 
-function shellQuote(token: string): string {
-  return /^[\w@%+=:,./-]+$/.test(token) ? token : `'${token.replace(/'/g, `'\\''`)}'`;
-}
-
 /**
  * Merge live `cleo run` jobs and the admission ledger's other admitted runs
  * (evidence runs, probes) into one oldest-first list. A `cleo run` job's own
@@ -903,16 +1084,18 @@ export function runningEntries(
           ...(e.task !== undefined ? { task: e.task } : {}),
         };
   const entries: RunningEntry[] = [
-    ...jobs.map((j) => ({
-      source: 'run' as const,
-      class: j.class,
-      command: j.command,
-      cwd: j.cwd,
-      startedAtMs: j.startedAtMs,
-      sessionId: j.sessionId,
-      pausedAtMs: j.pausedAtMs,
-      ...ledgerFacts(admittedByPid.get(j.pid)),
-    })),
+    ...jobs
+      .filter((j) => j.waitingReason === undefined)
+      .map((j) => ({
+        source: 'run' as const,
+        class: j.class,
+        command: j.command,
+        cwd: j.cwd,
+        startedAtMs: j.startedAtMs,
+        sessionId: j.sessionId,
+        pausedAtMs: j.pausedAtMs,
+        ...ledgerFacts(admittedByPid.get(j.pid)),
+      })),
     ...ledger
       .filter((e) => e.state === 'admitted' && !jobPids.has(e.pid))
       .map((e) => ({
@@ -996,13 +1179,12 @@ function deferralFix(
 ): string {
   if (memory !== null) {
     return (
-      `The machine is short of memory (${memory.summary}); nothing was started. ` +
+      `The machine is short of memory (${memoryPressureCause(memory)}); nothing was started. ` +
       `Heavy work starts again once memory pressure falls to ${memory.resumeAtOrBelow} or below ` +
-      `(now ${memory.score}): continue other work, close memory-heavy apps, or re-run with --wait to start automatically ` +
-      '(CLEO_RESOURCES_MODE=off turns admission off).'
+      `(now ${memory.score}): continue other work, close memory-heavy apps, or re-run with --wait to start automatically: cleo run --wait -- <command>`
     );
   }
   return state === 'ok'
-    ? `The ${cls} class is at capacity; nothing was started. Continue other work, or re-run with --wait to queue.`
-    : `The machine is under pressure (${state}) and the ${cls} class is at capacity; nothing was started. Continue other work, or re-run with --wait to queue.`;
+    ? `The ${cls} class is at capacity; nothing was started. Continue other work, or re-run with --wait to queue: cleo run --wait -- <command>`
+    : `The machine is under pressure (${state}) and the ${cls} class is at capacity; nothing was started. Continue other work, or re-run with --wait to queue: cleo run --wait -- <command>`;
 }

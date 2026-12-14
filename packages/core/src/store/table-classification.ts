@@ -76,6 +76,7 @@
 
 import type {
   PendingTableClassification,
+  RetiredSyncColumn,
   TableClass,
   TableClassification,
   TablePatternRule,
@@ -85,6 +86,13 @@ import type {
 } from '@cleocode/contracts';
 
 const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
+  _store_generation: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'T14572',
+    note: 'bounded checkpoint ancestry for retained store snapshots; never a replicated user row',
+  },
+
   __drizzle_migrations: {
     class: 'local-only',
     status: 'draft',
@@ -386,6 +394,14 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
       reason:
         "draft §0.3 / §F.9: peer_scope is the per-row personal/project switch. The value→class map is pending: the column defaults to 'project' on every row today, so a value route would promote every memory",
     },
+    columns: [
+      {
+        column: 'prune_candidate',
+        class: 'local-only',
+        reason:
+          'T13719: a per-device curation flag; correlateOutcomes sets it from synced citation_count and its own clock, and each device sweeps by its own',
+      },
+    ],
   },
   brain_decisions_fts: {
     class: 'derived',
@@ -398,10 +414,10 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'table-classification-draft.md',
   },
   brain_embeddings: {
-    class: 'portable-personal',
-    status: 'needs-owner-call',
-    source: 'cleo-dev ruling 2026-09-28',
-    note: 'embeddings are NOT derived under the ruling (they cost money to regenerate). vec0 is a virtual table the session extension cannot capture, so it must ship as a content-addressed cache blob; its _rowids/_chunks/_vector_chunks/_info shadows stay derived by pattern',
+    class: 'derived',
+    status: 'resolved',
+    source: 'owner decision 2026-10-14 (T13729)',
+    note: 'memory-search vectors are a local cache rebuilt from the synced memory text on each machine (ADR-093 lists embeddings as derived); every vector carries its model tag and the backfill re-embeds missing or other-model rows (T13740). Supersedes the cleo-dev ruling of 2026-09-28 (portable-personal, shipped as a cache blob, T12918). Its _rowids/_chunks/_vector_chunks/_metadata*/_info shadows are derived by pattern',
   },
   brain_learnings: {
     class: 'portable-personal',
@@ -413,6 +429,14 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
       reason:
         "draft §0.3 / §F.9: peer_scope is the per-row personal/project switch. The value→class map is pending: the column defaults to 'project' on every row today, so a value route would promote every memory",
     },
+    columns: [
+      {
+        column: 'prune_candidate',
+        class: 'local-only',
+        reason:
+          'T13719: a per-device curation flag; correlateOutcomes sets it from synced citation_count and its own clock, and each device sweeps by its own',
+      },
+    ],
   },
   brain_learnings_fts: {
     class: 'derived',
@@ -453,6 +477,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
         class: 'strip',
         reason: '§F.10: points at derived brain_memory_trees (AI id); null it in ops and recompute',
       },
+      {
+        column: 'prune_candidate',
+        class: 'local-only',
+        reason:
+          'T13719: a per-device curation flag; correlateOutcomes sets it from synced citation_count and its own clock, and each device sweeps by its own',
+      },
     ],
   },
   brain_observations_fts: {
@@ -483,6 +513,14 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'resolved',
     source: 'cleo-dev ruling 2026-09-28',
     note: 'writer verified: memory/specialists.ts (LLM Induction/CodePattern specialists) and sleep-consolidation.ts',
+    columns: [
+      {
+        column: 'prune_candidate',
+        class: 'local-only',
+        reason:
+          'T13719: a per-device curation flag; correlateOutcomes sets it from synced citation_count and its own clock, and each device sweeps by its own',
+      },
+    ],
   },
   brain_patterns_fts: {
     class: 'derived',
@@ -714,6 +752,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'draft',
     source: 'table-classification-draft.md',
   },
+  docs_fts_rows: {
+    class: 'derived',
+    status: 'optional-transient',
+    source: 'T14197 (docs full-text index)',
+    note: 'the slug and sha256 each docs_fts rowid holds; syncDocsFts (docs/docs-fts.ts) rebuilds both tables from the synced docs_attachments rows and blob bodies, cheaply and without an LLM. Never captured, never replicated',
+  },
   docs_publications: {
     class: 'portable-project',
     status: 'resolved',
@@ -740,10 +784,10 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     note: 'ruling: manifests; source_file is written repo-relative (memory/manifest-ingestion.ts)',
   },
   docs_wikilinks: {
-    class: 'portable-project',
+    class: 'derived',
     status: 'resolved',
-    source: 'cleo-dev ruling 2026-09-28',
-    note: 'ruling: docs_*; parsed links are not in the narrow derived set',
+    source: 'T12919 (docs sync coverage)',
+    note: 'the 2026-09-28 ruling kept it portable as parsed links, but nothing parses bodies (T11826 AC4): rebuildDocsWikilinks (docs/wikilinks.ts) truncates and re-derives every edge from the supersedes/superseded_by/related_tasks/topics columns of the synced docs_attachments rows, cheaply and without an LLM. Syncing it would replay a full delete and re-insert on every docs write and make a second source of truth. Never captured, never replicated',
   },
   evidence_ac_bindings: {
     class: 'local-only',
@@ -859,10 +903,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     note: 'live bare twin; ruling: pipeline_manifest',
   },
   playbook_approvals: {
-    class: 'portable-project',
-    status: 'resolved',
-    source: 'cleo-dev ruling 2026-09-28 (round 2)',
-    note: 'both twins carry the ruling (the exodus map pairs playbook_approvals with tasks_playbook_approvals)',
+    class: 'local-only',
+    status: 'frozen-legacy',
+    source: 'T12535 (playbook twin collapse)',
+    dropTask: 'T12535',
+    liveTwin: 'tasks_playbook_approvals',
+    note: 'store/twin-collapse.ts carries its rows into the live twin at every open and freezes it (an older build writing it gets the upgrade message); nothing writes it',
     columns: [
       {
         column: 'token',
@@ -872,10 +918,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     ],
   },
   playbook_runs: {
-    class: 'portable-project',
-    status: 'resolved',
-    source: 'cleo-dev ruling 2026-09-28 (round 2)',
-    note: 'both twins carry the ruling (exodus map: playbook_runs ↔ tasks_playbook_runs)',
+    class: 'local-only',
+    status: 'frozen-legacy',
+    source: 'T12535 (playbook twin collapse)',
+    dropTask: 'T12535',
+    liveTwin: 'tasks_playbook_runs',
+    note: 'store/twin-collapse.ts carries its rows into the live twin at every open and freezes it (an older build writing it gets the upgrade message); nothing writes it',
   },
   pr_commits: {
     class: 'local-only',
@@ -1417,6 +1465,13 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
 };
 
 const GLOBAL_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
+  _store_generation: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'T14572',
+    note: 'bounded checkpoint ancestry for retained store snapshots; never a replicated user row',
+  },
+
   __catalog_meta: {
     class: 'local-only',
     status: 'optional-transient',
@@ -1680,6 +1735,12 @@ const GLOBAL_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
         reason: 'draft §3: device path or per-device counter',
       },
       {
+        column: 'seed_sha256',
+        class: 'local-only',
+        reason:
+          'digest of the packaged seed this device installed at cant_path; proves the local file is unedited (T14654)',
+      },
+      {
         column: 'messages_sent',
         class: 'local-only',
         reason: 'draft §3: device path or per-device counter',
@@ -1824,10 +1885,10 @@ const GLOBAL_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'draft §3 (same split as project §1.8)',
   },
   brain_embeddings: {
-    class: 'portable-personal',
+    class: 'derived',
     status: 'optional-transient',
-    source: 'cleo-dev ruling 2026-09-28 (round 2)',
-    note: 'no global binder creates the vec0 table today (store/memory-sqlite.ts initializeBrainVec runs for the project brain only), so this entry is pinned optional-transient by the Gate A test. It exists so a future global vec0 table is portable-personal like its project twin, never derived by a name pattern: embeddings cost money to regenerate',
+    source: 'owner decision 2026-10-14 (T13729)',
+    note: 'no global binder creates the vec0 table today (store/memory-sqlite.ts initializeBrainVec runs for the project brain only), so this entry is pinned optional-transient by the Gate A test. Like its project twin it is a local cache rebuilt per machine; supersedes the cleo-dev ruling of 2026-09-28 (round 2) that made it portable-personal',
   },
   brain_learnings: {
     class: 'portable-personal',
@@ -2208,6 +2269,8 @@ const FTS5_BASES = [
   'brain_observations_fts',
   'brain_patterns_fts',
   'conduit_messages_fts',
+  // T14197: the docs store's full-text index, rebuilt from `attachments` by syncDocsFts.
+  'docs_fts',
   'nexus_symbols_fts',
 ] as const;
 
@@ -2220,11 +2283,12 @@ const FTS5_RULE: TablePatternRule = {
 
 /**
  * The sqlite-vec (vec0) shadow tables of `brain_embeddings`, by their known
- * names. The `brain_embeddings` virtual table itself is an explicit
- * portable-personal entry in both scopes: embeddings are not derived.
+ * names (`metadata*` back the `model` metadata column, T13740). The `brain_embeddings` virtual table itself is an explicit
+ * derived entry in both scopes (owner decision 2026-10-14, T13729).
  */
 const VEC0_SHADOW_RULE: TablePatternRule = {
-  match: '^brain_embeddings_(chunks|info|rowids|vector_chunks[0-9]{2})$',
+  match:
+    '^brain_embeddings_(chunks|info|rowids|vector_chunks[0-9]{2}|metadatachunks[0-9]{2}|metadatatext[0-9]{2})$',
   class: 'derived',
   reason: 'sqlite-vec shadow table of brain_embeddings; rebuilt from the virtual table',
 };
@@ -2442,6 +2506,49 @@ export function isSnapshotStateTable(scope: TableScope, name: string): boolean {
 }
 
 /**
+ * Columns a migration dropped from a syncing table, per scope.
+ *
+ * The sync contract for a retired column: an op from a peer that has not run
+ * the migration yet may still name it in an image (an insert or delete image
+ * carries every non-NULL column). A receiver whose table no longer has the
+ * column drops it from the op's images and applies the rest
+ * (`withoutLocalColumns` in `store/sync/apply/applier.ts`), because a store
+ * that dropped a column never gains it back, so refusing the op as schema
+ * skew would hold the stream forever. A receiver whose table still has the
+ * column (not migrated yet) applies it as before. A column unknown to the
+ * receiver and absent from this list is still refused (`E_SCHEMA_AHEAD`).
+ *
+ * Every migration that drops a column of a syncing table adds an entry here
+ * in the same change; entries are never removed while an older build may
+ * still send the column.
+ *
+ * @task T14311
+ */
+export const RETIRED_SYNC_COLUMNS: Readonly<Record<TableScope, readonly RetiredSyncColumn[]>> = {
+  project: [
+    {
+      table: 'tasks_tasks',
+      column: 'ivtr_state',
+      retiredBy: 'T14311',
+      reason: 'the IVTR loop state was retired; its migration drops the column',
+    },
+  ],
+  global: [],
+};
+
+/**
+ * The retired columns of one table ({@link RETIRED_SYNC_COLUMNS}).
+ *
+ * @param scope - Which `cleo.db` the table lives in.
+ * @param table - The physical table name.
+ * @returns The names of the columns retired from the table, possibly empty.
+ * @task T14311
+ */
+export function retiredSyncColumns(scope: TableScope, table: string): readonly string[] {
+  return RETIRED_SYNC_COLUMNS[scope].filter((r) => r.table === table).map((r) => r.column);
+}
+
+/**
  * The keys of a `local-only` key/value table (column `key`) that describe the
  * database file's own data or schema, among keys that describe this machine.
  */
@@ -2466,8 +2573,9 @@ export interface FileStateKeyRule {
  *
  * - `tasks_row_identity_meta`: the uid recipe the rows were derived with, the
  *   "uids have left the device" marker and the canonical-timestamp rewrite
- *   marker describe the rows; the local rename records (`renamed_from:*`)
- *   are this store's history.
+ *   marker describe the rows, and so does the audit-secret scrub marker
+ *   (`audit_secret_scrub_v1`, T13864: the rows it vouches for are the file's);
+ *   the local rename records (`renamed_from:*`) are this store's history.
  * - `_sync_meta`: the sync-schema ledger (`schema:<folder>`) describes which
  *   sync tables the file has, and the suspect marks (`suspect:<table>`) name
  *   tables whose rows the file holds writes never captured, so its repair
@@ -2486,14 +2594,22 @@ export const FILE_STATE_KEYS: Readonly<
 > = {
   project: {
     tasks_row_identity_meta: {
-      exact: ['row_identity_recipe', 'row_identity_synced'],
+      exact: ['row_identity_recipe', 'row_identity_synced', 'audit_secret_scrub_v1'],
       prefixes: ['timestamp_canon_'],
       createIfAbsent: false,
     },
-    _sync_meta: { exact: [], prefixes: ['schema:', 'suspect:'], createIfAbsent: true },
+    _sync_meta: {
+      exact: ['audit_secret_scrub_v1'],
+      prefixes: ['schema:', 'suspect:'],
+      createIfAbsent: true,
+    },
   },
   global: {
-    _sync_meta: { exact: [], prefixes: ['schema:', 'suspect:'], createIfAbsent: true },
+    _sync_meta: {
+      exact: ['audit_secret_scrub_v1'],
+      prefixes: ['schema:', 'suspect:'],
+      createIfAbsent: true,
+    },
   },
 };
 

@@ -8,8 +8,9 @@
 // Auto-register hook handlers
 import '../hooks/handlers/index.js';
 
-import type { KnowledgeCoverage, TaskClaim, TaskWorkState } from '@cleocode/contracts';
+import type { KnowledgeCoverage, Task, TaskClaim, TaskWorkState } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { compactKnowledgeCoverage } from '../doctor/knowledge-summary.js';
 import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { resolveOrCwd } from '../paths.js';
@@ -24,7 +25,10 @@ import { trackBackgroundOp } from '../store/background-ops.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { logOperation } from '../tasks/add.js';
-import { getUnresolvedDeps } from '../tasks/dependency-check.js';
+import {
+  getReadinessDependencyBlockers,
+  loadReadinessDependencyLookup,
+} from '../tasks/dependency-check.js';
 import { isValidPipelineStage } from '../tasks/pipeline-stage.js';
 import {
   type ClaimOverrideFlags,
@@ -48,6 +52,7 @@ export {
   releaseSpawnClaim,
   renewClaimsForSession,
   renewProjectSessionClaims,
+  renewStaleSessionClaims,
   renewTaskClaim,
   resolveClaimant,
 } from './claims.js';
@@ -102,25 +107,47 @@ export interface TaskWorkHistoryEntry {
  *
  * @param acc - Task accessor.
  * @param taskId - The task about to be started.
- * @throws CleoError `DEPENDENCY_ERROR` naming the unresolved blockers.
+ * @returns The validated task, with done/archived prerequisite evidence resolved canonically.
+ * @throws CleoError for a missing task or unresolved blockers; required reads propagate.
  * @example
  * ```ts
  * await assertTaskStartable(acc, 'T2');
  * ```
  * @task T12502
  */
-export async function assertTaskStartable(acc: DataAccessor, taskId: string): Promise<void> {
-  const { tasks: allTasks } = await acc.queryTasks({});
-  const unresolvedDeps = getUnresolvedDeps(taskId, allTasks);
+export async function assertTaskStartable(acc: DataAccessor, taskId: string): Promise<Task> {
+  const task = await acc.loadSingleTask(taskId);
+  if (!task) {
+    throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${taskId}`, {
+      fix: `Use 'cleo find "${taskId}"' to search`,
+    });
+  }
+  const dependencyLookup = await loadReadinessDependencyLookup([task], acc);
+  const unresolvedDeps = getReadinessDependencyBlockers(task.depends, dependencyLookup);
   if (unresolvedDeps.length > 0) {
     throw new CleoError(
       ExitCode.DEPENDENCY_ERROR,
       `Task ${taskId} is blocked by unresolved dependencies: ${unresolvedDeps.join(', ')}`,
       {
-        fix: `Complete blockers first: ${unresolvedDeps.map((d) => `cleo complete ${d}`).join(', ')}`,
+        fix: unresolvedDeps
+          .map((id) => {
+            const dependency = dependencyLookup.get(id);
+            if (!dependency) {
+              return `Missing dependency ${id}: locate it with cleo find "${id}" --include-archive; restore the record or correct the dependency after verifying its identity`;
+            }
+            if (dependency.status === 'cancelled') {
+              return `Restore cancelled dependency ${id} with cleo restore task ${id} and finish its work, or review the dependency if cancellation is intentional`;
+            }
+            if (dependency.status === 'proposed') {
+              return `Review proposed dependency ${id} before accepting and finishing its work`;
+            }
+            return `Finish dependency ${id} (${dependency.status}), then run cleo complete ${id}`;
+          })
+          .join('; '),
       },
     );
   }
+  return task;
 }
 
 /**
@@ -153,16 +180,8 @@ export async function startTask(
 
   const acc = accessor ?? (await getTaskAccessor(cwd));
 
-  // Verify task exists
-  const task = await acc.loadSingleTask(taskId);
-  if (!task) {
-    throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${taskId}`, {
-      fix: `Use 'cleo find "${taskId}"' to search`,
-    });
-  }
-
-  // Block starting a task with unresolved dependencies
-  await assertTaskStartable(acc, taskId);
+  // Validate canonical prerequisite evidence before claims, pipeline or focus writes.
+  const task = await assertTaskStartable(acc, taskId);
 
   // Auto-advance pipelineStage: RCASD planning stages → implementation (T719)
   // Best-effort: if pipelineStage is in planning stages, advance to implementation.
@@ -204,9 +223,10 @@ export async function startTask(
       await acc.updateTaskFields(taskId, { pipelineStage: 'implementation' });
     }
     if (previousTask && previousTask !== taskId) {
-      await releaseOwnClaim(acc, previousTask, claimant.sessionId);
+      await releaseOwnClaim(acc, previousTask, claimant.sessionId, claimant.agentId);
     }
     await writeFocusState(acc, focusSessionId, focus);
+    await mirrorSessionTaskWork(focusSessionId, taskId, cwd);
     await logOperation(
       'task_start',
       taskId,
@@ -225,12 +245,35 @@ export async function startTask(
   });
 
   return {
-    knowledgeCoverage: await assessKnowledgeCoverage(resolveOrCwd(cwd)),
+    // T14201: a bounded summary; `cleo doctor knowledge` has the full report.
+    knowledgeCoverage: compactKnowledgeCoverage(await assessKnowledgeCoverage(resolveOrCwd(cwd))),
     taskId,
     taskTitle: task.title,
     previousTask,
     claim,
   };
+}
+
+/**
+ * Record the focus change on the session row too (T14165), so `session show`,
+ * `session status`, `memory observe` and handoffs read the task `cleo current`
+ * reports. Runs inside the caller's transaction (same connection), through the
+ * session store's task-work writers. A session that lives in another store has
+ * no row here to update.
+ *
+ * @param sessionId - The bound session whose focus changed.
+ * @param taskId - The task now in focus, or null when work stopped.
+ * @param cwd - Project root.
+ */
+async function mirrorSessionTaskWork(
+  sessionId: string,
+  taskId: string | null,
+  cwd?: string,
+): Promise<void> {
+  const sessions = await import('../store/session-store.js');
+  if (!(await sessions.getSession(sessionId, cwd))) return;
+  if (taskId) await sessions.startTask(sessionId, taskId, cwd);
+  else await sessions.stopTask(sessionId, cwd);
 }
 
 /**
@@ -270,6 +313,7 @@ export async function stopTask(
   await acc.transaction(async () => {
     if (taskId && claimant) await releaseOwnClaim(acc, taskId, claimant.sessionId);
     await writeFocusState(acc, focusSessionId, focus);
+    await mirrorSessionTaskWork(focusSessionId, null, cwd);
     await logOperation('task_stop', previousTask ?? 'none', { previousTask }, acc);
     if (taskId && task) {
       trackBackgroundOp(async () => {

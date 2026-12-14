@@ -44,7 +44,10 @@
  * A grant exports `CLEO_ADMISSION=<id>.<nonce>` to its children. A request
  * made inside an admitted run's process tree rides that grant (no new budget,
  * no queue), so a `cleo verify` under `cleo run`, or a `cleo run` under an
- * evidence run, never waits for the budget its own ancestor holds. The token
+ * evidence run, never waits for the budget its own ancestor holds. Only a
+ * heavy grant, or one at least as big as the request, carries it: under a
+ * light grant (a `node` script charged 1 GiB) a heavy run queues for its own
+ * footprint (T13452). The token
  * only says which grant to check: the caller must descend from the holder
  * (ancestry, or membership of a tool process group it started), with the
  * holder's start time matching, so the env var alone grants nothing. A wrapper
@@ -76,13 +79,17 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { hostname, totalmem } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { join, matchesGlob, relative, resolve } from 'node:path';
 import type {
+  ExternalPressureDetails,
   HeavyToolResourcePlan,
+  MemoryConsumer,
   MemoryPressureReading,
   ResourceClass,
 } from '@cleocode/contracts';
+import { boundedExecOptions } from '@cleocode/paths';
 import lockfile from 'proper-lockfile';
+import { isDetachedCleoHook } from '../git/hooks-install.js';
 import { getLogger } from '../logger.js';
 import { getCleoHome } from '../paths.js';
 import {
@@ -95,19 +102,59 @@ import {
   isHeavyTool,
   isMemoryBoundTool,
   planHeavyToolEnv,
+  projectSettingOverrides,
+  vitestWorkerCeiling,
 } from '../tasks/heavy-tool-env.js';
 import type { CanonicalTool } from '../tasks/tool-resolver.js';
 import type { ResourceSample } from './backend.js';
-import { pressureScore, ResourceMonitor } from './monitor.js';
+import {
+  commandChargeKey,
+  gitAlias,
+  gitHookPath,
+  hookFootprintKey,
+  MEASURED_MIN_RUNS,
+  MEASURED_PEAK_MARGIN,
+  readCountedPeak,
+  readMeasuredPeak,
+  type ScriptFootprint,
+  scriptFootprint,
+} from './hook-footprint.js';
+import { classifyPressure, pressureScore, ResourceMonitor } from './monitor.js';
 import {
   checkMemoryGate,
+  EXTERNAL_PRESSURE_AFTER_MS,
+  isCriticalMemory,
   MEMORY_GATE_RETRY_AFTER_MS,
   type MemoryGateReporter,
 } from './pressure-gate.js';
-import { processAncestors, processGroupOf } from './run-admission.js';
-import { canonicalForClass, gitHookFor, namedTestFileCount, runFootprint } from './run-class.js';
+import {
+  processAncestors,
+  processGroupOf,
+  processGroupsOf,
+  redactCommandLine,
+} from './run-admission.js';
+import {
+  canonicalForClass,
+  type GitAliasLookup,
+  gitHookFor,
+  heavyScriptReason,
+  lightCommandReason,
+  namedTestFileCount,
+  runFootprint,
+  scriptRunOf,
+} from './run-class.js';
 import { ownProcessStartedAt, type PidProbe, systemPidProbe } from './slot-holder.js';
 import { followToolGroups, isProbeableId } from './tool-groups.js';
+import {
+  type CwdLookup,
+  memoryPressureCause,
+  processCwds,
+  TOP_MEMORY_COUNT,
+  TOP_MEMORY_FAILED_REUSE_MS,
+  TOP_MEMORY_REUSE_MS,
+  topMemoryConsumers,
+  withProjects,
+} from './top-memory.js';
 
 let _log: ReturnType<typeof getLogger> | null = null;
 function log(): ReturnType<typeof getLogger> {
@@ -160,16 +207,38 @@ export const LEDGER_VERSION = 1;
  */
 export const LEDGER_ORPHAN_MS = 600_000;
 
-/**
- * `CLEO_ADMISSION_PRESSURE=off`: admission ignores memory and CPU pressure
- * and admits on the byte budget alone (a CI runner whose PSI is noisy, and
- * the test suite, which must never depend on the host's load). An explicit
- * sampler passed to {@link admit} is still used.
- */
-export const ADMISSION_PRESSURE_ENV = 'CLEO_ADMISSION_PRESSURE';
-
 /** One GiB in bytes. */
 export const GIB = 1024 ** 3;
+
+/** What {@link nextCharge} needs to know about an admitted run (T14116, T14281). */
+export interface ChargeObservation {
+  /** The class plan: the entry's `planBytes`, or its `footprintBytes` when not lowered. */
+  readonly planBytes: number;
+  /** The current charge: the measured charge it was admitted with, or the plan. */
+  readonly chargedBytes: number;
+  /** The tree RSS just measured. */
+  readonly rssBytes: number;
+}
+
+/**
+ * The charge an admitted run should hold now, or `null` to keep its current
+ * one (T14116, T14281). A run admitted at a measured charge whose tree climbs
+ * past it goes back to its plan. A charge never falls while a run holds it:
+ * the measured charge is decided before admission ({@link planRunFootprint}).
+ *
+ * @param o - the plan, the current charge and the measurement.
+ * @returns the new charge in bytes, or `null` when it stays.
+ *
+ * @example
+ * ```ts
+ * // Admitted at 1 GiB from three measured runs; this one climbs to 3 GiB.
+ * nextCharge({ planBytes: 12 * GIB, chargedBytes: GIB, rssBytes: 3 * GIB }); // 12 GiB
+ * ```
+ */
+export function nextCharge(o: ChargeObservation): number | null {
+  const plan = Math.max(0, o.planBytes);
+  return o.rssBytes > o.chargedBytes && o.chargedBytes < plan ? plan : null;
+}
 
 /** What a light run (audit, security scan) or a config probe is charged. */
 export const LIGHT_FOOTPRINT_BYTES = GIB;
@@ -269,7 +338,9 @@ export function planFootprintBytes(
  * Whether a git client hook is installed for the repository at `cwd`
  * (T13452): `git rev-parse --git-path hooks/<name>` honours `core.hooksPath`,
  * and the file must exist and be executable. Any failure reads as installed,
- * which keeps the heavier charge.
+ * which keeps the heavier charge. CLEO's own detached NEXUS refresh hook
+ * ({@link isDetachedCleoHook}) reads as not installed: it does no heavy work
+ * in the git command, and the refresh is admitted separately (T14384).
  *
  * @param cwd - Where the command runs.
  * @param hook - Hook name (`pre-push`, `pre-commit`).
@@ -281,19 +352,23 @@ export function gitHookInstalled(
   globals: readonly string[] = [],
 ): boolean {
   try {
-    // The command's own global options (`-C <dir>`, `-c core.hooksPath=…`)
-    // pick the repository and hooks directory it will use (T13458).
-    const path = execFileSync(
-      'git',
-      [...globals, 'rev-parse', '--path-format=absolute', '--git-path', `hooks/${hook}`],
-      { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 },
-    ).trim();
-    accessSync(isAbsolute(path) ? path : join(cwd, path), fsConstants.X_OK);
-    return true;
+    const file = gitHookPath(cwd, hook, globals);
+    accessSync(file, fsConstants.X_OK);
+    return !isDetachedCleoHook(hook, file);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     return code !== 'ENOENT' && code !== 'EACCES';
   }
+}
+
+/**
+ * Workers a scoped build plans for (T13759): half of {@link heavyToolWorkers},
+ * rounded up, so a run that was multi-process stays multi-process (and heavy).
+ * On a 64 GiB Mac that is 2 workers (12 GiB) instead of 4 (24 GiB), so two
+ * scoped builds fit a pressure-halved budget together.
+ */
+function scopedBuildWorkers(totalRamGib: number, env: NodeJS.ProcessEnv): number {
+  return Math.ceil(heavyToolWorkers(totalRamGib, env) / 2);
 }
 
 /** What a `cleo run` job is planned with and charged (T13367). */
@@ -308,6 +383,82 @@ export interface RunFootprintPlan {
   readonly footprintReason: string;
   /** Test files the run names, when it names them (T13132). */
   readonly namedFiles: number | null;
+  /**
+   * The charge key of this run (T13921 a hook, T14050 a script, T14281 any
+   * other command): record the run's measured peak under it so the next run
+   * is charged by it.
+   */
+  readonly hookKey?: string;
+  /** The class plan, when a measured peak lowered the charge below it (T14281). */
+  readonly planBytes?: number;
+}
+
+/** A hook's content key and its measured peak, when measured (T13921). */
+export interface HookPeak {
+  readonly key: string;
+  readonly peakBytes: number | null;
+}
+
+/** A `node` script's key, the heavy tool it loads, and its measured peak (T14050). */
+export interface ScriptPeak extends ScriptFootprint {
+  /** The peak once {@link MEASURED_MIN_RUNS} runs are measured (lowers a charge). */
+  readonly peakBytes: number | null;
+  /** The largest peak any counted run recorded (raises a charge, T14162). @defaultValue null */
+  readonly lastPeakBytes?: number | null;
+}
+
+/** What else `planRunFootprint` knows about the run (T14162). */
+export interface RunFootprintOptions {
+  /** The push's pre-push hook is wrapped in its own admission (T14555). */
+  readonly separatePushHook?: boolean;
+  /**
+   * The class was given explicitly (`cleo run --class build`): a script the
+   * guess calls light is charged its class plan until a measurement lowers it.
+   * @defaultValue false
+   */
+  readonly explicitClass?: boolean;
+  /**
+   * The project root, whose `.cleo/project-context.json` may declare heavy
+   * scripts (`build.heavyScripts`, globs relative to it). @defaultValue none
+   */
+  readonly projectRoot?: string;
+  /**
+   * A plain command's counted peak, by its {@link commandChargeKey} (T14281).
+   * @defaultValue reads the measured-charge store
+   */
+  readonly commandPeak?: (key: string) => number | null;
+  /**
+   * What a git alias expands to (T14405): a `!` shell alias keeps the class
+   * plan. @defaultValue asks git in the run's cwd
+   */
+  readonly gitAlias?: GitAliasLookup;
+}
+
+/**
+ * The project's declared heavy-script globs (`build.heavyScripts` in
+ * `.cleo/project-context.json`, T14162), or none when unset or unreadable.
+ *
+ * @param projectRoot - The project root.
+ */
+export function declaredHeavyScripts(projectRoot: string): string[] {
+  try {
+    const ctx = JSON.parse(
+      readFileSync(join(projectRoot, '.cleo', 'project-context.json'), 'utf8'),
+    ) as { build?: { heavyScripts?: unknown } };
+    const globs = ctx.build?.heavyScripts;
+    return Array.isArray(globs) ? globs.filter((g): g is string => typeof g === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Why a script is heavy because the project says so (T14162), or `null`. */
+function declaredHeavy(script: string, cwd: string, projectRoot?: string): string | null {
+  if (projectRoot === undefined) return null;
+  const rel = relative(projectRoot, resolve(cwd, script));
+  return declaredHeavyScripts(projectRoot).some((glob) => matchesGlob(rel, glob))
+    ? 'the project declares it heavy (build.heavyScripts)'
+    : null;
 }
 
 /**
@@ -315,14 +466,27 @@ export interface RunFootprintPlan {
  *
  * A formatter on named files is charged {@link LIGHT_FOOTPRINT_BYTES} with no
  * heap plan. A single Node linter on files, or a one-project `tsc -p`, is
- * charged one process. Anything else gets the class's heavy-run plan, with a
- * named-file test run capped at one worker per file (T13132). An explicit
- * `full-build` is never shrunk.
+ * charged one process. A scoped build of a command that runs no heavy tool
+ * (`node x.mjs`, a hook-free `git push`) is charged light (T13452), unless
+ * the script hosts a heavy tool: its path names a heavy job or it loads a
+ * compiler or test runner (T14050). Such a script, like a hook, is charged its
+ * measured peak once measured, and the class plan until then. Anything
+ * else gets the class's heavy-run plan, with a named-file test run capped at
+ * one worker per file (T13132) and a scoped build at half a heavy run's
+ * workers (T13759). A test run is also capped at the project's own vitest
+ * limit ({@link vitestWorkerCeiling}, T14033). An explicit `full-build` is
+ * never shrunk.
  *
  * @param cls - the resolved class.
  * @param argv - the command.
  * @param env - the environment the child would inherit. @defaultValue process.env
  * @param totalRamGib - total RAM in GiB, for tests. @defaultValue os.totalmem()
+ * @param hookInstalled - whether a git hook is installed. @defaultValue probes the cwd
+ * @param hookPeak - a hook's measured peak. @defaultValue reads the hook footprint store
+ * @param cwd - the directory the command runs in, read for the project's vitest
+ *   limit (T14033). @defaultValue process.cwd()
+ * @param scriptPeak - a `node` script's key, loaded heavy tool and measured
+ *   peak (T14050). @defaultValue reads the script and the footprint store
  *
  * @example
  * ```ts
@@ -336,12 +500,65 @@ export function planRunFootprint(
   totalRamGib: number = totalmem() / GIB,
   hookInstalled: (hook: string, globals: readonly string[]) => boolean = (hook, globals) =>
     gitHookInstalled(process.cwd(), hook, globals), // CWD-OK: cleo run runs the command in its own cwd
+  hookPeak: (hook: string, globals: readonly string[]) => HookPeak | null = (hook, globals) => {
+    const key = hookFootprintKey(process.cwd(), hook, globals, env); // CWD-OK: as above
+    return key === null ? null : { key, peakBytes: readCountedPeak(key) };
+  },
+  cwd: string = process.cwd(), // CWD-OK: cleo run runs the command in its own cwd
+  scriptPeak: (script: string) => ScriptPeak | null = (script) => {
+    const found = scriptFootprint(cwd, script);
+    return found === null
+      ? null
+      : {
+          ...found,
+          peakBytes: readCountedPeak(found.key),
+          lastPeakBytes: readMeasuredPeak(found.key),
+        };
+  },
+  options: RunFootprintOptions = {},
 ): RunFootprintPlan {
-  let scope = cls === 'full-build' ? null : runFootprint(argv);
-  // T13452: a hooked git push/commit keeps the class plan, because whatever
-  // the hook runs (tests, a build) rides this admission.
-  const probe = scope?.size === 'light' ? gitHookFor(argv) : null;
+  const aliasOf: GitAliasLookup =
+    options.gitAlias ?? ((name, globals) => gitAlias(cwd, name, globals));
+  let scope = cls === 'full-build' ? null : runFootprint(argv, aliasOf);
+  const sized = cls === 'scoped-build' && scope?.size === 'class';
+  // T14050: a node script that hosts a heavy tool (its path names one, or it
+  // loads a compiler or test runner in-process) is never light. T14079: so
+  // is a Python or shell script that runs one, or one that cannot be read.
+  const run = sized ? scriptRunOf(argv) : null;
+  const script = run?.script ?? null;
+  const scripted = script !== null ? scriptPeak(script) : null;
+  // T14162: a run measured above the light charge is heavy from its next run.
+  const lastPeak = scripted?.lastPeakBytes ?? null;
+  const raised =
+    lastPeak !== null && lastPeak * MEASURED_PEAK_MARGIN > LIGHT_FOOTPRINT_BYTES ? lastPeak : null;
+  const host =
+    script === null
+      ? null
+      : (heavyScriptReason(script) ??
+        declaredHeavy(script, cwd, options.projectRoot) ??
+        (scripted?.heavyTool
+          ? `it ${run?.runner === 'node' ? 'loads' : 'runs'} ${scripted.heavyTool}`
+          : run?.runner !== 'node' && scripted === null
+            ? 'it cannot be read'
+            : raised !== null
+              ? `a run measured ${gib(raised)}`
+              : null));
+  // T13452: a scoped build of a command that runs no heavy tool (`node x.mjs`,
+  // `ls`) is charged light. An explicit test run keeps its class plan.
+  // T14162: so does an explicit `--class build`, until a measurement lowers it.
+  const guess = sized && host === null ? lightCommandReason(argv) : null;
+  const light = guess !== null && options.explicitClass !== true ? guess : null;
+  if (light !== null) scope = { size: 'light', reason: light };
+  else if (host !== null)
+    scope = { size: 'class', reason: `${run?.runner} ${script} hosts a heavy tool (${host})` };
+  else if (guess !== null)
+    scope = { size: 'class', reason: `--class given; not lowered by the guess that ${guess}` };
+  // A hook keeps the class plan unless the push delegates it to its own admission.
+  const probe = scope?.size === 'light' && !options.separatePushHook ? gitHookFor(argv) : null;
   const hook = probe?.hooks.find((h) => hookInstalled(h, probe.globals));
+  // T14162: every script run is measured, light ones included, so a peak above
+  // its charge is recorded and raises the next run's charge.
+  const measured = hook !== undefined && probe !== null ? hookPeak(hook, probe.globals) : scripted;
   if (hook !== undefined) {
     scope = { size: 'class', reason: `runs the ${hook} hook` };
   }
@@ -352,37 +569,101 @@ export function planRunFootprint(
       footprintBytes: LIGHT_FOOTPRINT_BYTES,
       footprintReason: scope.reason,
       namedFiles: null,
+      ...(measured !== null ? { hookKey: measured.key } : {}),
     };
   }
   if (scope?.size === 'single-process') {
     const { overlay, resources } = planHeavyToolEnv('typecheck', env, totalRamGib);
     return {
       overlay,
-      resources,
+      resources: withProjectOverrides(resources, overlay, cwd),
       ...(resources !== null ? { footprintBytes: planFootprintBytes(resources) } : {}),
       footprintReason: scope.reason,
       namedFiles: null,
     };
   }
   const namedFiles = namedTestFileCount(cls, argv);
+  // T13759: a scoped build is one package; it plans half a heavy run's workers
+  // (and is spawned with them), so two fit where one whole-suite run would.
+  const cap =
+    namedFiles ?? (cls === 'scoped-build' ? scopedBuildWorkers(totalRamGib, env) : undefined);
+  // T14033: a test run never exceeds the project's own vitest limit, which
+  // VITEST_MAX_WORKERS would otherwise override.
+  const ceiling = cls === 'test-run' ? vitestWorkerCeiling(cwd, argv) : null;
+  const maxWorkers = ceiling === null ? cap : Math.min(cap ?? ceiling, ceiling);
   const { overlay, resources } = planHeavyToolEnv(
     canonicalForClass(cls),
     env,
     totalRamGib,
-    namedFiles ?? undefined,
+    maxWorkers,
   );
+  const reason =
+    namedFiles !== null
+      ? `${namedFiles} named test file${namedFiles === 1 ? '' : 's'}`
+      : scope?.size === 'class' && scope.reason !== 'sized by its class'
+        ? `${cls} plan: ${scope.reason}`
+        : `${cls} plan`;
+  const planned = resources !== null ? planFootprintBytes(resources) : undefined;
+  // T14281: any other command is measured too, keyed by project and argv.
+  const commandKey = measured === null ? commandChargeKey(options.projectRoot ?? cwd, argv) : null;
+  const commandPeak =
+    commandKey === null ? null : (options.commandPeak ?? ((k) => readCountedPeak(k)))(commandKey);
+  // T13921: a measured run is charged its peak plus a margin, never more than
+  // the plan it runs under (which still bounds its heap and workers).
+  // T14162: a raise needs one measured run; a lowering still waits for three.
+  const peak =
+    measured?.peakBytes ?? commandPeak ?? (host !== null && raised !== null ? raised : null);
+  const charged =
+    peak !== null && planned !== undefined
+      ? Math.min(planned, Math.max(LIGHT_FOOTPRINT_BYTES, Math.ceil(peak * MEASURED_PEAK_MARGIN)))
+      : planned;
   return {
     overlay,
-    resources,
-    ...(resources !== null ? { footprintBytes: planFootprintBytes(resources) } : {}),
+    resources: withProjectOverrides(resources, overlay, cwd),
+    ...(charged !== undefined ? { footprintBytes: charged } : {}),
     footprintReason:
-      namedFiles !== null
-        ? `${namedFiles} named test file${namedFiles === 1 ? '' : 's'}`
-        : scope?.size === 'class' && scope.reason !== 'sized by its class'
-          ? `${cls} plan: ${scope.reason}`
-          : `${cls} plan`,
+      peak !== null && charged !== planned
+        ? `${reason}, measured peak ${gib(peak)} + ${Math.round((MEASURED_PEAK_MARGIN - 1) * 100)}%`
+        : measured !== null && peak === null && scope?.size === 'class' && script !== null
+          ? `${reason}; charged the plan until ${MEASURED_MIN_RUNS} runs are measured`
+          : reason,
     namedFiles,
+    ...(measured !== null ? { hookKey: measured.key } : {}),
+    ...(commandKey !== null ? { hookKey: commandKey } : {}),
+    ...(charged !== undefined && planned !== undefined && charged < planned
+      ? { planBytes: planned }
+      : {}),
   };
+}
+
+/**
+ * The charge `cleo run` prints before admission (T14050): the bytes asked of
+ * the ledger and how they were derived.
+ *
+ * @param cls - the resolved class.
+ * @param plan - from {@link planRunFootprint}.
+ *
+ * @example
+ * ```ts
+ * describeCharge('scoped-build', plan); // '1.0 GiB: biome check on 2 named paths'
+ * ```
+ */
+export function describeCharge(
+  cls: ResourceClass,
+  plan: Pick<RunFootprintPlan, 'footprintBytes' | 'footprintReason'>,
+): string {
+  return `${gib(plan.footprintBytes ?? footprintForClass(cls))}: ${plan.footprintReason}`;
+}
+
+/** A plan with the project-file settings its overlay overrides (T14038). */
+function withProjectOverrides(
+  resources: HeavyToolResourcePlan | null,
+  overlay: Readonly<Record<string, string>>,
+  cwd: string,
+): HeavyToolResourcePlan | null {
+  if (resources === null) return null;
+  const projectOverrides = projectSettingOverrides(cwd, overlay);
+  return projectOverrides.length > 0 ? { ...resources, projectOverrides } : resources;
 }
 
 /** Governor classes whose admission is the ledger's. */
@@ -429,7 +710,7 @@ export interface LedgerEntry {
   readonly startedAt: string | null;
   /** What is running: `tool:test`, `run:test-run`, `probe:vitest-projects`. */
   readonly label: string;
-  /** The command line, redacted, for status and reports. */
+  /** The command line, redacted on write and on read (T14208), for status and reports. */
   readonly command: string;
   /** Working directory, when known. */
   readonly cwd: string | null;
@@ -437,14 +718,22 @@ export interface LedgerEntry {
   readonly footprintBytes: number;
   /** `waiting` in the queue, or `admitted` and holding its share. */
   readonly state: 'waiting' | 'admitted';
+  /** Why a pending run waits, attached by the diagnostic run-registry view. */
+  readonly waitingReason?: string;
   /** When it joined the queue (FIFO order). */
   readonly enqueuedAtMs: number;
   /** When it was admitted. */
   readonly admittedAtMs: number | null;
   /** Last proof of life. */
   readonly heartbeatAtMs: number;
-  /** Process groups of the tools the holder started while admitted. */
+  /** Process groups of the tools the holder started while admitted and that still run. */
   readonly toolGroups: readonly number[];
+  /**
+   * The process the holder spawned, recorded right after the spawn (T13046):
+   * a foreground or nested child leads no group, so without it a SIGKILLed
+   * holder's live child would hold no charge.
+   */
+  readonly child?: LedgerChild;
   /** How much of the project the run covers, when known (T13132). */
   readonly scope?: AdmissionScope;
   /** The CLEO task the run is evidence for, when known (T13132). */
@@ -456,6 +745,74 @@ export interface LedgerEntry {
    * admitted while it is (T13237). Set for the `full-build` class.
    */
   readonly exclusive?: boolean;
+  /**
+   * The admitted entry this run is nested in, when its grant was too small to
+   * carry it (T13452). Scheduling never makes it wait on that ancestor.
+   */
+  readonly parentId?: string;
+  /**
+   * `urgent` queues ahead of every routine waiter (T13921): a one-file fix for
+   * a red main does not wait behind routine pushes. It is still admitted only
+   * within the budget; nothing running is paused or displaced for it.
+   */
+  readonly priority?: 'urgent';
+  /**
+   * Never SIGSTOPped once running (`--no-pause`, a test run; T14075, T14093).
+   * While the machine is at backoff it starts only by the idle rule (T14098):
+   * one at a time, in queue order, when no CLEO run is admitted and its charge
+   * fits the reclaimable memory.
+   */
+  readonly neverPause?: boolean;
+  /**
+   * `idle` when the idle rule admitted it (T14088, T14098): CLEO held nothing
+   * while pressure outside CLEO kept the budget closed.
+   */
+  readonly admittedBy?: 'idle' | 'latch';
+  /**
+   * The class plan, when a measured peak lowered `footprintBytes` below it
+   * (T14281). Absent when the run is charged its plan.
+   */
+  readonly planBytes?: number;
+  /**
+   * The charge after the run's tree climbed past its measured charge: its
+   * plan (T14116, T14281). Absent while it holds `footprintBytes`.
+   */
+  readonly chargedBytes?: number;
+  /** The largest tree RSS measured while admitted (T14116). */
+  readonly measuredPeakBytes?: number;
+}
+
+/** A holder's child process: its pid and start time (`null` when `ps` could not say). */
+export interface LedgerChild {
+  readonly pid: number;
+  readonly startedAt: string | null;
+}
+
+/**
+ * A routine waiter that has waited this long ranks with urgent ones (T13921):
+ * a stream of urgent jobs can delay routine work, never starve it.
+ */
+export const URGENT_AGING_MS = 10 * 60_000;
+
+/**
+ * Queue order at `nowMs` (T13921): urgent entries, and routine ones that have
+ * waited {@link URGENT_AGING_MS}, first; then FIFO by `enqueuedAtMs`, then id.
+ * The comparator is negative when `a` is ahead of `b`.
+ *
+ * @param nowMs - the clock.
+ */
+function queueOrder(nowMs: number): (a: LedgerEntry, b: LedgerEntry) => number {
+  const rank = (e: LedgerEntry): number =>
+    e.priority === 'urgent' || nowMs - e.enqueuedAtMs >= URGENT_AGING_MS ? 0 : 1;
+  const byId = (a: LedgerEntry, b: LedgerEntry): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return (a, b) => rank(a) - rank(b) || a.enqueuedAtMs - b.enqueuedAtMs || byId(a, b);
+}
+
+/** Waiting entries queued ahead of `mine` at `nowMs` (its queue position is this plus one). */
+function waitingAhead(entries: readonly LedgerEntry[], mine: LedgerEntry, nowMs: number): number {
+  const order = queueOrder(nowMs);
+  return entries.filter((e) => e.state === 'waiting' && e.id !== mine.id && order(e, mine) < 0)
+    .length;
 }
 
 /**
@@ -495,7 +852,10 @@ function isEntry(v: unknown): v is LedgerEntry {
     (e.state === 'waiting' || e.state === 'admitted') &&
     typeof e.enqueuedAtMs === 'number' &&
     typeof e.heartbeatAtMs === 'number' &&
-    Array.isArray(e.toolGroups)
+    Array.isArray(e.toolGroups) &&
+    (e.chargedBytes === undefined ||
+      (typeof e.chargedBytes === 'number' && Number.isFinite(e.chargedBytes))) &&
+    (e.planBytes === undefined || (typeof e.planBytes === 'number' && Number.isFinite(e.planBytes)))
   );
 }
 
@@ -509,6 +869,12 @@ interface CachedPressure {
   readonly lightShare?: BudgetShare;
   readonly reading: MemoryPressureReading | null;
   readonly sampledAtMs: number;
+  /** The sample was at backoff (memory or CPU; T14098). Absent in caches written before it. */
+  readonly backoff?: boolean;
+  /** The sample's available or reclaimable memory, in bytes (T14098). */
+  readonly memAvailableBytes?: number | null;
+  /** Memory was critical ({@link isCriticalMemory}, T14206). Absent in caches written before it. */
+  readonly critical?: boolean;
 }
 
 /** The ledger file, read. */
@@ -534,11 +900,16 @@ function isCachedPressure(v: unknown): v is CachedPressure {
     (c.lightShare === undefined ||
       (typeof c.lightShare === 'string' && SHARES.has(c.lightShare))) &&
     typeof c.sampledAtMs === 'number' &&
+    (c.backoff === undefined || typeof c.backoff === 'boolean') &&
+    (c.critical === undefined || typeof c.critical === 'boolean') &&
+    (c.memAvailableBytes === undefined ||
+      c.memAvailableBytes === null ||
+      typeof c.memAvailableBytes === 'number') &&
     (c.reading === null || (typeof c.reading === 'object' && c.reading !== null))
   );
 }
 
-function readLedgerDoc(dir: string): LedgerDoc {
+function readLedgerDoc(dir: string, strictRead = false): LedgerDoc {
   const empty: LedgerDoc = {
     version: LEDGER_VERSION,
     entries: [],
@@ -549,27 +920,45 @@ function readLedgerDoc(dir: string): LedgerDoc {
   let raw: string;
   try {
     raw = readFileSync(ledgerFile(dir), 'utf-8');
-  } catch {
+  } catch (err) {
+    if (strictRead && (err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw err;
     return empty;
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch {
+  } catch (err) {
+    if (strictRead) throw err;
     return { ...empty, corrupt: true };
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    // @sync-invariant none:local-only admission cleanup must not replace an unreadable machine-local ledger
+    if (strictRead) throw new SyntaxError('admission ledger is not a valid document');
     return { ...empty, corrupt: true };
   }
   const o = parsed as Record<string, unknown>;
   const version =
     typeof o.version === 'number' && Number.isFinite(o.version) ? o.version : LEDGER_VERSION;
+  if (strictRead && version > LEDGER_VERSION) {
+    // @sync-invariant none:local-only admission cleanup cannot interpret a newer machine-local ledger
+    throw new LedgerVersionError(version, ledgerFile(dir));
+  }
+  if (strictRead && !Array.isArray(o.entries)) {
+    // @sync-invariant none:local-only admission cleanup needs a complete machine-local entry list
+    throw new SyntaxError('admission ledger entries are not an array');
+  }
   const entries: LedgerEntry[] = [];
   const foreign: ForeignEntry[] = [];
   for (const v of Array.isArray(o.entries) ? o.entries : []) {
-    if (isEntry(v)) entries.push(v);
+    // T14208: an entry an older CLEO stored unredacted is redacted on read, so
+    // it is never shown, and the next write persists the redacted form.
+    if (isEntry(v)) entries.push({ ...v, command: redactCommandLine(v.command) });
     else if (typeof v === 'object' && v !== null && !Array.isArray(v))
-      foreign.push(v as ForeignEntry);
+      foreign.push(redactForeignCommand(v as ForeignEntry));
+    else if (strictRead) {
+      // @sync-invariant none:local-only admission cleanup cannot discard malformed machine-local entries
+      throw new SyntaxError('admission ledger contains an invalid entry');
+    }
   }
   return {
     version,
@@ -600,6 +989,12 @@ export function readLedger(dir: string = admissionDir()): LedgerEntry[] {
  */
 export function readForeignEntries(dir: string = admissionDir()): ForeignEntry[] {
   return readLedgerDoc(dir).foreign;
+}
+
+/** A foreign entry kept verbatim except its `command`, which is redacted (T14208). */
+function redactForeignCommand(entry: ForeignEntry): ForeignEntry {
+  const command = entry.command;
+  return typeof command === 'string' ? { ...entry, command: redactCommandLine(command) } : entry;
 }
 
 function writeLedgerDoc(dir: string, doc: LedgerDoc): void {
@@ -651,26 +1046,73 @@ export class LedgerVersionError extends Error {
 }
 
 /** Take the ledger lock, retrying only while another process holds it. */
-async function lockLedger(file: string): Promise<() => Promise<void>> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await lockfile.lock(file, {
-        lockfilePath: `${file}.lock`,
-        realpath: false,
-        stale: LEDGER_CRITICAL_STALE_MS,
-        retries: 0,
-        onCompromised: (err: Error) => {
-          log().warn({ err: err.message }, 'admission ledger lock compromised; continuing');
-        },
-      });
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code !== 'ELOCKED' || attempt >= LOCK_ATTEMPTS) throw err;
-      const backoff = Math.min(LOCK_BACKOFF_MS[1], LOCK_BACKOFF_MS[0] * 1.2 ** attempt);
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, backoff * (1 + Math.random()));
-      });
+async function lockLedger(file: string, signal?: AbortSignal): Promise<() => Promise<void>> {
+  signal?.throwIfAborted();
+  let onAbort = (): void => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal?.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    for (let attempt = 1; ; attempt++) {
+      // The lock call in flight. Exactly one path owns its unlock (T14508): the
+      // caller when it wins the race unaborted, the awaited unlock below when
+      // it wins and the signal fired since, or the abort handler registered
+      // synchronously in the catch when the abort wins. No microtask sits
+      // between the acquisition and the race, so no abort can fall between them.
+      let pending: Promise<() => Promise<void>> | null = null;
+      let won = false;
+      try {
+        pending = lockfile.lock(file, {
+          lockfilePath: `${file}.lock`,
+          realpath: false,
+          stale: LEDGER_CRITICAL_STALE_MS,
+          retries: 0,
+          onCompromised: (err: Error) => {
+            log().warn({ err: err.message }, 'admission ledger lock compromised; continuing');
+          },
+        });
+        const unlock = await Promise.race([pending, aborted]);
+        won = true;
+        if (signal?.aborted) {
+          // Acquired, then aborted: unlock before rejecting, so the caller's
+          // own deadline race bounds the wait and no unlock outlives it.
+          await unlock().catch(() => {});
+          signal.throwIfAborted();
+        }
+        return unlock;
+      } catch (err) {
+        if (signal?.aborted) {
+          // The abort won the race (or the lock failed after it): a lock that
+          // is still acquired is unlocked the moment it settles. Nobody awaits
+          // it — the caller left at its deadline — which is harmless: nothing
+          // is written, and an unlock failure is swallowed.
+          if (pending !== null && !won) {
+            void pending.then(
+              (unlock) => unlock().catch(() => {}),
+              () => {},
+            );
+          }
+          signal.throwIfAborted();
+        }
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== 'ELOCKED' || attempt >= LOCK_ATTEMPTS) throw err;
+        const backoff = Math.min(LOCK_BACKOFF_MS[1], LOCK_BACKOFF_MS[0] * 1.2 ** attempt);
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, backoff * (1 + Math.random()));
+            }),
+            aborted,
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
     }
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -679,17 +1121,22 @@ async function lockLedger(file: string): Promise<() => Promise<void>> {
  * must be synchronous and do no I/O of its own; its `doc` (or `null` for no
  * change) is written back before the lock is released. A file of a newer
  * format throws {@link LedgerVersionError} and is left untouched; a corrupt
- * file is moved aside before it is replaced.
+ * file is moved aside before it is replaced. Cleanup uses a strict read so
+ * unavailable or malformed state is retried without replacing the ledger.
  */
 async function withLedger<T>(
   dir: string,
   fn: (doc: LedgerDoc) => { readonly doc: LedgerDoc | null; readonly result: T },
+  signal?: AbortSignal,
+  strictRead = false,
 ): Promise<T> {
+  signal?.throwIfAborted();
   mkdirSync(dir, { recursive: true });
   const file = ledgerFile(dir);
-  const unlock = await lockLedger(file);
+  const unlock = await lockLedger(file, signal);
   try {
-    const current = readLedgerDoc(dir);
+    signal?.throwIfAborted();
+    const current = readLedgerDoc(dir, strictRead);
     if (current.version > LEDGER_VERSION) {
       // @sync-invariant none:local-only the admission ledger is a machine-local file, not a store write
       throw new LedgerVersionError(current.version, file);
@@ -717,19 +1164,84 @@ async function withLedger<T>(
 // ---------------------------------------------------------------------------
 
 /**
- * Whether an entry's holder is still there.
+ * A liveness verdict and the evidence it rests on (T14066). Alive reasons:
+ * `pid-alive`, `heartbeat-fresh`, `child-alive:<pid>`, `group-alive:<pgid>`,
+ * `group-unknown:<pgid>` (the group probe failed), `unidentifiable` (no start
+ * time to tell the holder from a recycled pid) and `other-host:<host>`. Dead
+ * reasons: `pid-gone`, `pid-recycled`, `orphaned` (heartbeat
+ * {@link LEDGER_ORPHAN_MS} old) and `other-host-stale:<host>`.
+ */
+export interface LivenessVerdict {
+  readonly state: 'alive' | 'dead';
+  readonly reason: string;
+}
+
+/**
+ * Whether an entry's holder is still there, and why.
  *
  * - A pid that is provably gone (or recycled: alive with another start time,
- *   once the heartbeat is stale) is dead as soon as every tool group it
- *   started is gone too; a detached tool outlives a SIGKILLed cleo.
+ *   once the heartbeat is stale) is dead as soon as its recorded child and
+ *   every tool group it started are gone too; a detached tool outlives a
+ *   SIGKILLed cleo, and so does a foreground child (T13046).
  * - A fresh heartbeat, or a live pid whose start time matches the recorded
  *   one, is alive.
  * - A holder that cannot be identified (the probe fails, or no start time was
  *   recorded or can be read) is alive until its heartbeat is
- *   {@link LEDGER_ORPHAN_MS} old, and so is a gone holder whose tool group id
- *   still runs (a group id carries no start time, so it may be recycled).
- *   Past that bound both are dead: nothing holds the budget forever.
+ *   {@link LEDGER_ORPHAN_MS} old, and so is a gone holder whose child or tool
+ *   group id still runs (a group id carries no start time, so it may be
+ *   recycled). Past that bound both are dead: nothing holds the budget forever.
  * - An entry of another host is judged by its heartbeat alone.
+ *
+ * @param entry - the ledger entry.
+ * @param nowMs - the clock.
+ * @param probe - pid probe (tests inject one).
+ */
+export function entryVerdict(
+  entry: LedgerEntry,
+  nowMs: number,
+  probe: PidProbe = systemPidProbe,
+): LivenessVerdict {
+  const alive = (reason: string): LivenessVerdict => ({ state: 'alive', reason });
+  const dead = (reason: string): LivenessVerdict => ({ state: 'dead', reason });
+  const age = nowMs - entry.heartbeatAtMs;
+  if (entry.host !== hostname()) {
+    return age < LEDGER_HEARTBEAT_STALE_MS
+      ? alive(`other-host:${entry.host}`)
+      : dead(`other-host-stale:${entry.host}`);
+  }
+  const orphaned = age >= LEDGER_ORPHAN_MS;
+  /** What the holder left running: its child, then its tool groups. */
+  const survivor = (): string | null => {
+    const child = entry.child;
+    if (child !== undefined && isProbeableId(child.pid) && probe.liveness(child.pid) !== 'gone') {
+      const started = child.startedAt === null ? null : probe.startedAt(child.pid);
+      if (started === null || started === child.startedAt) return `child-alive:${child.pid}`;
+    }
+    for (const g of entry.toolGroups) {
+      const state = isProbeableId(g) ? probe.groupLiveness(g) : 'unknown';
+      if (state !== 'gone') return `group-${state}:${g}`;
+    }
+    return null;
+  };
+  const goneUnlessSurvivor = (reason: string): LivenessVerdict => {
+    if (orphaned) return dead('orphaned');
+    const left = survivor();
+    return left === null ? dead(reason) : alive(left);
+  };
+  const pid = probe.liveness(entry.pid);
+  if (pid === 'gone') return goneUnlessSurvivor('pid-gone');
+  if (age < LEDGER_HEARTBEAT_STALE_MS)
+    return alive(pid === 'alive' ? 'pid-alive' : 'heartbeat-fresh');
+  if (pid === 'alive' && entry.startedAt !== null) {
+    const startedAt = probe.startedAt(entry.pid);
+    if (startedAt === entry.startedAt) return alive('pid-alive');
+    if (startedAt !== null) return goneUnlessSurvivor('pid-recycled');
+  }
+  return orphaned ? dead('orphaned') : alive('unidentifiable');
+}
+
+/**
+ * Whether an entry's holder is still there: {@link entryVerdict}'s state.
  *
  * @param entry - the ledger entry.
  * @param nowMs - the clock.
@@ -740,22 +1252,7 @@ export function entryLiveness(
   nowMs: number,
   probe: PidProbe = systemPidProbe,
 ): 'alive' | 'dead' {
-  const age = nowMs - entry.heartbeatAtMs;
-  if (entry.host !== hostname()) return age < LEDGER_HEARTBEAT_STALE_MS ? 'alive' : 'dead';
-  const orphaned = age >= LEDGER_ORPHAN_MS;
-  const goneUnlessGroups = (): 'alive' | 'dead' =>
-    orphaned || entry.toolGroups.every((g) => isProbeableId(g) && probe.groupLiveness(g) === 'gone')
-      ? 'dead'
-      : 'alive';
-  const pid = probe.liveness(entry.pid);
-  if (pid === 'gone') return goneUnlessGroups();
-  if (age < LEDGER_HEARTBEAT_STALE_MS) return 'alive';
-  if (pid === 'alive' && entry.startedAt !== null) {
-    const startedAt = probe.startedAt(entry.pid);
-    if (startedAt === entry.startedAt) return 'alive';
-    if (startedAt !== null) return goneUnlessGroups(); // a recycled pid
-  }
-  return orphaned ? 'dead' : 'alive';
+  return entryVerdict(entry, nowMs, probe).state;
 }
 
 /**
@@ -833,6 +1330,17 @@ export function budgetShare(sample: ResourceSample, gateRefuses: boolean): Budge
   return 'full';
 }
 
+/** What some admitted entries hold, for leaving them out of a check. */
+interface Held {
+  readonly used: number;
+  readonly reserved: number;
+  readonly running: number;
+  readonly heavy: number;
+  readonly exclusive: number;
+}
+
+const NOTHING_HELD: Held = { used: 0, reserved: 0, running: 0, heavy: 0, exclusive: 0 };
+
 /** Inputs to one scheduling pass. */
 export interface PassContext {
   /** The machine-wide budget in bytes. */
@@ -850,10 +1358,153 @@ export interface PassContext {
   readonly reservationMs?: number;
   /** Entries of an unknown format, counted as admitted with their charge. */
   readonly foreign?: { readonly bytes: number; readonly count: number };
+  /**
+   * The memory gate is latched shut but pressure is at or below its refuse
+   * line (T14088): it is waiting for the resume line. With nothing of CLEO's
+   * admitted, refusing every run relieves nothing (the pressure is outside
+   * CLEO), so one run at a time is admitted in queue order.
+   */
+  readonly latchedBelowRefuse?: boolean;
+  /**
+   * Memory the gate's reading reports as available or reclaimable, in bytes
+   * (T14088). While {@link PassContext.latchedBelowRefuse}, only a run charged
+   * no more than this may start; `null` or absent starts nothing.
+   */
+  readonly reclaimableBytes?: number | null;
+  /**
+   * The machine is at backoff (T14098): a waiting run that is never paused
+   * ({@link LedgerEntry.neverPause}) starts only by the idle rule, since
+   * pressure could not pause it later.
+   */
+  readonly backoff?: boolean;
+  /**
+   * Memory is critical ({@link isCriticalMemory}, T14206): while the gate
+   * refuses, not even a small run starts through the latch.
+   */
+  readonly criticalMemory?: boolean;
+}
+
+/**
+ * The run a latched-below-refuse pass may start (T14088): the first waiting
+ * run in queue order whose charge fits the reclaimable memory, or `null`.
+ *
+ * @param entries - the ledger.
+ * @param reclaimableBytes - the reading's available or reclaimable bytes.
+ * @param capacityBytes - the machine budget.
+ * @param nowMs - the clock.
+ */
+function firstFittingWaiter(
+  entries: readonly LedgerEntry[],
+  reclaimableBytes: number | null | undefined,
+  capacityBytes: number,
+  nowMs: number,
+): LedgerEntry | null {
+  if (typeof reclaimableBytes !== 'number' || !(reclaimableBytes > 0)) return null;
+  return (
+    entries
+      .filter((e) => e.state === 'waiting' && charged(e, capacityBytes) <= reclaimableBytes)
+      .sort(queueOrder(nowMs))[0] ?? null
+  );
+}
+
+/**
+ * Whether a memory-gate reading is latched shut while pressure sits at or
+ * below the refuse line, waiting for the resume line (T14088).
+ *
+ * @param reading - the gate's refusing reading, or `null` while it admits.
+ */
+export function isLatchedBelowRefuse(reading: MemoryPressureReading | null | undefined): boolean {
+  return reading?.latched === true && reading.score <= reading.refuseAbove;
+}
+
+/**
+ * The idle rule (T14088, T14098): with nothing of CLEO's admitted, the
+ * pressure that keeps the budget closed is someone else's, so the first of
+ * `candidates` in queue order whose charge fits the reclaimable memory starts
+ * (never a whole-suite run into a nearly full swap). It holds the budget
+ * alone until it releases; nothing else starts beside it.
+ *
+ * @param entries - the ledger.
+ * @param ctx - the pass context (capacity, clock, reclaimable memory).
+ * @param candidates - the waiters the rule may start.
+ */
+function admitOneWhenIdle(
+  entries: readonly LedgerEntry[],
+  ctx: PassContext,
+  candidates: readonly LedgerEntry[],
+): LedgerEntry[] {
+  const idle = (ctx.foreign?.count ?? 0) === 0 && !entries.some((e) => e.state === 'admitted');
+  if (!idle) return [...entries];
+  const fitting = firstFittingWaiter(
+    candidates,
+    ctx.reclaimableBytes,
+    ctx.capacityBytes,
+    ctx.nowMs,
+  );
+  if (fitting === null) return [...entries];
+  const opened = schedulePass(
+    entries.filter((e) => e.state !== 'waiting' || e.id === fitting.id),
+    { ...ctx, share: 'one', lightShare: 'one', latchedBelowRefuse: false, backoff: false },
+  );
+  const started = opened.find((e) => e.id === fitting.id && e.state === 'admitted');
+  return entries.map((e) =>
+    e.id === started?.id ? { ...started, admittedBy: 'idle' as const } : e,
+  );
+}
+
+/**
+ * The progress guarantee while the memory gate refuses (T14206): one small
+ * run at a time passes the latch, in queue order, when its charge fits the
+ * reclaimable memory.
+ *
+ * - A light run (charged {@link LIGHT_FOOTPRINT_BYTES} or less, not lowered
+ *   from a heavier plan: a git push with no heavy hook, a global install,
+ *   biome on named paths) passes whatever else CLEO runs.
+ * - A run whose measured charge (T14281) is under {@link LIGHT_FOOTPRINT_BYTES}
+ *   passes only while CLEO holds nothing: the pressure is someone else's.
+ *
+ * Larger waiters keep waiting, and get the external-pressure verdict (T14282).
+ * The caller leaves this out while memory is critical.
+ *
+ * @param entries - the ledger.
+ * @param ctx - the pass context (capacity, clock, reclaimable memory).
+ */
+function admitSmallThroughLatch(entries: readonly LedgerEntry[], ctx: PassContext): LedgerEntry[] {
+  if (entries.some((e) => e.state === 'admitted' && e.admittedBy === 'latch')) return [...entries];
+  const idle = (ctx.foreign?.count ?? 0) === 0 && !entries.some((e) => e.state === 'admitted');
+  const light = (e: LedgerEntry): boolean =>
+    e.planBytes === undefined && e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
+  const measuredSmall = (e: LedgerEntry): boolean =>
+    e.planBytes !== undefined && e.footprintBytes < LIGHT_FOOTPRINT_BYTES;
+  const candidates = entries.filter(
+    (e) => e.state === 'waiting' && (light(e) || (idle && measuredSmall(e))),
+  );
+  const fitting = firstFittingWaiter(
+    candidates,
+    ctx.reclaimableBytes,
+    ctx.capacityBytes,
+    ctx.nowMs,
+  );
+  if (fitting === null) return [...entries];
+  return entries.map((e) =>
+    e.id === fitting.id
+      ? {
+          ...e,
+          state: 'admitted' as const,
+          admittedAtMs: ctx.nowMs,
+          heartbeatAtMs: ctx.nowMs,
+          admittedBy: 'latch' as const,
+        }
+      : e,
+  );
 }
 
 function charged(entry: LedgerEntry, capacityBytes: number): number {
-  return Math.min(Math.max(0, entry.footprintBytes), capacityBytes);
+  // T14281: the measured charge it was admitted with, raised to its plan when
+  // its tree climbed past it; never above the plan.
+  const asked = Math.max(0, entry.footprintBytes);
+  const plan = Math.max(asked, entry.planBytes ?? asked);
+  return Math.min(Math.max(asked, entry.chargedBytes ?? asked), plan, capacityBytes);
 }
 
 /**
@@ -887,10 +1538,19 @@ export interface LedgerBudget {
   readonly heavyBudgetBytes: number;
   /** When the pressure behind the shares was sampled (epoch ms), or null when none is cached. */
   readonly sampledAtMs: number | null;
+  /**
+   * Why the memory gate closed the budget, with the host's largest memory
+   * users and how to free them (T13914); null while it admits.
+   */
+  readonly cause: string | null;
 }
 
 /** {@link LedgerBudget} from a ledger doc's cached pressure verdict. */
-function ledgerBudget(pressure: CachedPressure | null, capacityBytes: number): LedgerBudget {
+function ledgerBudget(
+  pressure: CachedPressure | null,
+  capacityBytes: number,
+  entries: readonly LedgerEntry[] | null = null,
+): LedgerBudget {
   const share = pressure?.share ?? 'full';
   const lightShare = pressure?.lightShare ?? share;
   const lightBudgetBytes = shareBudgetBytes(lightShare, capacityBytes);
@@ -901,7 +1561,45 @@ function ledgerBudget(pressure: CachedPressure | null, capacityBytes: number): L
     lightBudgetBytes,
     heavyBudgetBytes: Math.min(lightBudgetBytes, shareBudgetBytes(share, capacityBytes)),
     sampledAtMs: pressure?.sampledAtMs ?? null,
+    cause: pressure?.reading ? latchCause(pressure.reading, entries, capacityBytes) : null,
   };
+}
+
+/**
+ * {@link gateCause}, and when CLEO holds nothing while the latch waits below
+ * the refuse line, that the memory is outside CLEO and one run at a time
+ * still starts (T14088).
+ *
+ * @param reading - the gate's refusing reading.
+ * @param entries - the ledger, when known.
+ */
+function latchCause(
+  reading: MemoryPressureReading,
+  entries: readonly LedgerEntry[] | null,
+  capacityBytes: number = admissionCapacityBytes(),
+  nowMs: number = Date.now(),
+): string {
+  const cause = gateCause(reading);
+  const cleoHoldsNothing = entries !== null && !entries.some((e) => e.state === 'admitted');
+  if (!cleoHoldsNothing || !isLatchedBelowRefuse(reading)) return cause;
+  const reclaimable = reading.memAvailableBytes;
+  const fitting = firstFittingWaiter(entries ?? [], reclaimable, capacityBytes, nowMs);
+  const reclaim = reclaimable === null ? 'unknown' : gib(reclaimable);
+  return (
+    `${cause}. CLEO holds nothing, so the latch is held by memory outside CLEO (the largest users above); ` +
+    `one run at a time that fits the reclaimable memory is still admitted, in queue order, until pressure resumes ` +
+    (fitting === null
+      ? `(largest fitting run: none; reclaimable ${reclaim})`
+      : `(next run that fits: ${fitting.label} ${gib(charged(fitting, capacityBytes))}; reclaimable ${reclaim})`)
+  );
+}
+
+/** The memory gate's refusal in words, with its cause (T13914). */
+function gateCause(reading: MemoryPressureReading): string {
+  const criterion =
+    reading.refusalReason ??
+    `memory pressure ${reading.score} (refused above ${reading.refuseAbove}, resumes at ${reading.resumeAtOrBelow} or below)`;
+  return `${criterion}: ${memoryPressureCause(reading)}`;
 }
 
 /**
@@ -916,24 +1614,29 @@ export function readLedgerBudget(
   dir: string = admissionDir(),
   capacityBytes: number = admissionCapacityBytes(),
 ): LedgerBudget {
-  return ledgerBudget(readLedgerDoc(dir).pressure, capacityBytes);
+  const doc = readLedgerDoc(dir);
+  return ledgerBudget(doc.pressure, capacityBytes, doc.entries);
 }
 
 /**
  * The budget a waiting entry is held to, in words: the capacity when no share
  * narrows it, else the narrowed budget with its share and the capacity, e.g.
  * `24 GiB light budget (light share half from memory pressure; capacity 48 GiB)`.
+ * When `usedBytes` is above it, the phrase says the budget was narrowed after
+ * those runs were admitted (T13967), so "48 GiB of 24 GiB" is not a puzzle.
  */
-function budgetPhrase(entry: LedgerEntry, budget: LedgerBudget): string {
+function budgetPhrase(entry: LedgerEntry, budget: LedgerBudget, usedBytes = 0): string {
   const heavy = isHeavy(entry);
   const share = heavy ? budget.share : budget.lightShare;
   const bytes = heavy ? budget.heavyBudgetBytes : budget.lightBudgetBytes;
   if (bytes >= budget.capacityBytes && share !== 'one') return gib(budget.capacityBytes);
   const kind = heavy ? 'heavy' : 'light';
   const cause = heavy ? 'memory or CPU pressure' : 'memory pressure';
+  const narrowed =
+    usedBytes > bytes ? '; narrowed after the running jobs were admitted, so they hold more' : '';
   return (
     `${gib(bytes)} ${kind} budget (${kind} share ${share}` +
-    `${share === 'one' ? ', one heavy run at a time' : ''} from ${cause}; capacity ${gib(budget.capacityBytes)})`
+    `${share === 'one' ? ', one heavy run at a time' : ''} from ${cause}; capacity ${gib(budget.capacityBytes)}${narrowed})`
   );
 }
 
@@ -941,7 +1644,8 @@ function budgetPhrase(entry: LedgerEntry, budget: LedgerBudget): string {
  * One scheduling pass: admit every waiting entry the budget and the queue
  * order allow. Pure.
  *
- * - FIFO by `enqueuedAtMs`. A later entry may be admitted ahead of an older
+ * - Urgent entries first (T13921), then FIFO by `enqueuedAtMs`
+ *   ({@link queueOrder}). A later entry may be admitted ahead of an older
  *   one that does not fit (backfill) until that older one has waited
  *   `reservationMs`; from then on nothing passes it.
  * - A footprint above the capacity is charged the capacity (it runs alone).
@@ -955,9 +1659,18 @@ function budgetPhrase(entry: LedgerEntry, budget: LedgerBudget): string {
  *   or less) that fit the memory budget (T13367). The lane is open only until
  *   the head has waited {@link TINY_LANE_WINDOWS} reservation windows, and
  *   never for a head that needs the whole budget (T13389).
+ * - A run nested in an admitted run (`parentId`, T13452) is considered first,
+ *   past any blocked head, and its ancestors are left out of every check: its
+ *   parent cannot finish until it runs, so it starts once it fits beside
+ *   everything else, or once nothing but its ancestors runs. Every left-out
+ *   ancestor is non-heavy (≤ {@link HEAVY_FOOTPRINT_BYTES}; a heavy grant is
+ *   ridden, never queued under), so the worst case runs depth × 6 GiB over
+ *   the budget, and over the capacity too.
  * - Up to {@link TINY_LANE_SLOTS} tiny runs are admitted from a reserve outside
  *   the pressure share, wherever they wait, while the capacity has room for
- *   them (T13587): their bytes do not count against the share budget, and
+ *   them, or, when holders admitted before the share narrowed hold more than
+ *   the narrowed budget, past the capacity unless an exclusive run holds the
+ *   machine (T13587, T13967): their bytes do not count against the share budget, and
  *   other runs never use the reserve. Like the tiny lane, the reserve closes
  *   while the oldest non-tiny run waits past {@link TINY_LANE_WINDOWS}
  *   reservation windows or needs the whole capacity (T13591). The memory gate
@@ -974,7 +1687,45 @@ function budgetPhrase(entry: LedgerEntry, budget: LedgerBudget): string {
  */
 export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext): LedgerEntry[] {
   const lightShare = ctx.lightShare ?? ctx.share;
-  if (ctx.share === 'none' && lightShare === 'none') return [...entries];
+  if (ctx.share === 'none' && lightShare === 'none') {
+    // T14088: latched below the refuse line with nothing of CLEO's running: the
+    // pressure is someone else's, so the idle rule admits one run.
+    if (ctx.latchedBelowRefuse === true) {
+      const idle = admitOneWhenIdle(entries, ctx, entries);
+      if (idle.some((e, i) => e !== entries[i])) return idle;
+    }
+    // T14206: a small run passes the latch, one at a time, unless memory is
+    // critical; above the refuse line that is all that starts.
+    return ctx.criticalMemory === true ? [...entries] : admitSmallThroughLatch(entries, ctx);
+  }
+  if (ctx.backoff === true) {
+    // T14098: pressure cannot pause a never-paused run later, so at backoff it
+    // starts only by the same idle rule. A nested one (its ancestors admitted)
+    // is never held: CLEO is never idle for it. Non-tiny runs queued behind
+    // the first one that fits keep their place, so a stream of pausable runs
+    // cannot starve it; the rest are scheduled as usual.
+    const held = entries.filter(
+      (e) => e.state === 'waiting' && e.neverPause === true && e.parentId === undefined,
+    );
+    if (held.length > 0) {
+      const heldIds = new Set(held.map((e) => e.id));
+      const head = firstFittingWaiter(held, ctx.reclaimableBytes, ctx.capacityBytes, ctx.nowMs);
+      const order = queueOrder(ctx.nowMs);
+      const waitsBehind = (e: LedgerEntry): boolean =>
+        head !== null && e.state === 'waiting' && !isTiny(e) && order(head, e) < 0;
+      const scheduled = new Map(
+        schedulePass(
+          entries.filter((e) => !heldIds.has(e.id) && !waitsBehind(e)),
+          { ...ctx, backoff: false },
+        ).map((e) => [e.id, e]),
+      );
+      return admitOneWhenIdle(
+        entries.map((e) => scheduled.get(e.id) ?? e),
+        ctx,
+        held,
+      );
+    }
+  }
   const reservationMs = ctx.reservationMs ?? LEDGER_RESERVATION_MS;
   const bytesFor = (share: BudgetShare): number => shareBudgetBytes(share, ctx.capacityBytes);
   // Light runs see the memory budget. Heavy runs see the narrower of it and
@@ -990,8 +1741,8 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
   // T13367: admitted tiny runs, for the tiny lane past a blocked head.
   let tinyRunning = 0;
   // T13587: up to TINY_LANE_SLOTS tiny runs sit in a reserve outside the
-  // pressure share (never beyond the capacity). Their bytes are not `used`, so
-  // a holder that fills a halved budget exactly cannot starve a formatter.
+  // pressure share. Their bytes are not `used`, so a holder that fills a
+  // halved budget exactly cannot starve a formatter.
   let reserved = 0;
   let reservedBytes = 0;
   const reserveTakes = (e: LedgerEntry, cost: number): boolean =>
@@ -999,6 +1750,16 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
     e.exclusive !== true &&
     reserved < TINY_LANE_SLOTS &&
     used + reservedBytes + cost <= ctx.capacityBytes;
+  // T13967: holders admitted before memory pressure narrowed the light share
+  // can hold the whole capacity, more than the narrowed budget allows; a
+  // two-file formatter must not wait behind them. Only then may a waiting
+  // tiny run take the reserve past the capacity (at most TINY_LANE_SLOTS
+  // gigabytes), and never beside an exclusive run. At a full share the
+  // capacity bounds the reserve as before (T13367), and the memory gate
+  // (`none`) still admits nothing.
+  const narrowedOverfull = (): boolean =>
+    lightBudget < ctx.capacityBytes && used > lightBudget && exclusiveRunning === 0;
+  const reservedIds = new Set<string>();
   for (const e of entries) {
     if (e.state === 'admitted') {
       const cost = charged(e, ctx.capacityBytes);
@@ -1009,6 +1770,7 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
       if (reserveTakes(e, cost)) {
         reserved++;
         reservedBytes += cost;
+        reservedIds.add(e.id);
         continue;
       }
       used += cost;
@@ -1016,24 +1778,56 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
       if (e.exclusive === true) exclusiveRunning++;
     }
   }
-  /** Whether `cost` more fits `budget`, and the capacity beside the tiny reserve. */
-  const within = (budget: number, cost: number): boolean =>
-    used + cost <= budget && used + reservedBytes + cost <= ctx.capacityBytes;
-  const fits = (w: LedgerEntry, cost: number): boolean => {
-    if (w.exclusive === true && exclusiveRunning > 0) return false;
-    if (!isHeavy(w)) return lightShare !== 'none' && within(lightBudget, cost);
-    if (ctx.share === 'none') return false;
-    if (ctx.share === 'one' && heavyRunning > 0) return false;
-    return within(heavyBudget, cost);
+  // T13452: what a nested entry's admitted ancestors hold. The ancestors wait
+  // on the nested run, so it is never held back by them: the budget, the `one`
+  // and exclusive rules and the idle rule all leave them out.
+  const byId = new Map(entries.map((e) => [e.id, e]));
+  const ancestorsHeld = (w: LedgerEntry): Held => {
+    const held = { used: 0, reserved: 0, running: 0, heavy: 0, exclusive: 0 };
+    const seen = new Set<string>();
+    let a = w.parentId === undefined ? undefined : byId.get(w.parentId);
+    while (a !== undefined && a.state === 'admitted' && !seen.has(a.id)) {
+      seen.add(a.id);
+      const cost = charged(a, ctx.capacityBytes);
+      held.running++;
+      if (reservedIds.has(a.id)) {
+        held.reserved += cost;
+      } else {
+        held.used += cost;
+        if (isHeavy(a)) held.heavy++;
+        if (a.exclusive === true) held.exclusive++;
+      }
+      a = a.parentId === undefined ? undefined : byId.get(a.parentId);
+    }
+    return held;
   };
-  const waiting = entries
-    .filter((e) => e.state === 'waiting')
-    .sort((a, b) => a.enqueuedAtMs - b.enqueuedAtMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  /** Whether `cost` more fits `budget`, and the capacity beside the tiny reserve. */
+  const within = (budget: number, cost: number, h: Held = NOTHING_HELD): boolean =>
+    used - h.used + cost <= budget &&
+    used - h.used + reservedBytes - h.reserved + cost <= ctx.capacityBytes;
+  const fits = (w: LedgerEntry, cost: number, h: Held = NOTHING_HELD): boolean => {
+    if (w.exclusive === true && exclusiveRunning - h.exclusive > 0) return false;
+    if (!isHeavy(w)) return lightShare !== 'none' && within(lightBudget, cost, h);
+    if (ctx.share === 'none') return false;
+    if (ctx.share === 'one' && heavyRunning - h.heavy > 0) return false;
+    return within(heavyBudget, cost, h);
+  };
+  /** Admissible now: it fits, or nothing but its own ancestors runs. */
+  const startable = (w: LedgerEntry, cost: number, h: Held): boolean =>
+    fits(w, cost, h) ||
+    (running - h.running === 0 && (isHeavy(w) ? ctx.share : lightShare) !== 'none');
+  const waiting = entries.filter((e) => e.state === 'waiting').sort(queueOrder(ctx.nowMs));
   // T13591: the reserve is bounded like the tiny lane (T13389). While the
   // oldest non-tiny run waits, it stays open only for TINY_LANE_WINDOWS
   // reservation windows, and never for a run charged the whole capacity: its
   // bytes would keep that run out, and steady tiny arrivals would starve it.
-  const oldestHead = waiting.find((w) => !isTiny(w));
+  // By enqueue time, not queue order: an urgent arrival never resets it (T13971).
+  const byAge = [...waiting].sort((a, b) => a.enqueuedAtMs - b.enqueuedAtMs);
+  const oldestHead = byAge.find((w) => !isTiny(w));
+  // The FIFO head: only it, or a routine waiter, may take the reservation. A
+  // young urgent run that does not fit never removes the reservation an older
+  // routine head has earned (T13971).
+  const fifoHeadId = byAge[0]?.id;
   const reserveOpen =
     oldestHead === undefined ||
     (charged(oldestHead, ctx.capacityBytes) < ctx.capacityBytes &&
@@ -1055,11 +1849,25 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
     if (w.exclusive === true) exclusiveRunning++;
     if (isTiny(w)) tinyRunning++;
   };
+  // T13452: a run nested in an admitted run goes first, past any blocked head:
+  // its parent cannot finish (and free its share) until it has run.
   for (const w of waiting) {
+    const held = ancestorsHeld(w);
+    if (held.running === 0) continue;
+    const cost = charged(w, ctx.capacityBytes);
+    if (startable(w, cost, held)) take(w, cost);
+  }
+  for (const w of waiting) {
+    if (admit.has(w.id)) continue;
     const cost = charged(w, ctx.capacityBytes);
     // T13587: the tiny reserve admits a tiny run wherever it waits; the memory
     // gate (`none`) still admits nothing.
-    if (reserveOpen && lightShare !== 'none' && reserveTakes(w, cost)) {
+    if (
+      reserveOpen &&
+      lightShare !== 'none' &&
+      (reserveTakes(w, cost) ||
+        (isTiny(w) && w.exclusive !== true && reserved < TINY_LANE_SLOTS && narrowedOverfull()))
+    ) {
       admit.add(w.id);
       reserved++;
       reservedBytes += cost;
@@ -1095,15 +1903,14 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
       }
       continue;
     }
-    const share = isHeavy(w) ? ctx.share : lightShare;
     // With nothing running, the oldest waiting run always starts (it is
     // charged at most the capacity), so pressure narrows but never stops work;
     // only the memory gate (`none`) stops it.
-    if (fits(w, cost) || (running === 0 && share !== 'none')) {
+    if (startable(w, cost, NOTHING_HELD)) {
       take(w, cost);
       continue;
     }
-    if (!blocked) {
+    if (!blocked && (w.priority !== 'urgent' || w.id === fifoHeadId)) {
       blocked = true;
       if (ctx.nowMs - w.enqueuedAtMs >= reservationMs) {
         // A heavy head blocked by bytes stops everything behind it. One blocked
@@ -1239,11 +2046,17 @@ export function enclosingGrant(
   if (admitted.length === 0) return null;
   const token = parseAdmissionToken(env[ADMISSION_ENV]);
   const hinted = token ? admitted.filter((e) => e.id === token.id && e.nonce === token.nonce) : [];
-  const ordered = [...hinted, ...admitted.filter((e) => !hinted.includes(e))];
-  let ancestors: readonly number[] | null | undefined;
+  const ancestors = facts.ancestorsOf(pid);
+  // T13452: unhinted candidates nearest ancestor first, so a scrubbed token
+  // finds the enclosing run, not an older one further up the tree.
+  const depth = (e: LedgerEntry): number => {
+    const at = ancestors?.indexOf(e.pid) ?? -1;
+    return at < 0 ? Number.POSITIVE_INFINITY : at;
+  };
+  const unhinted = admitted.filter((e) => !hinted.includes(e));
+  const ordered = [...hinted, ...unhinted.sort((a, b) => depth(a) - depth(b))];
   let group: number | null | undefined;
   for (const e of ordered) {
-    ancestors ??= facts.ancestorsOf(pid);
     group ??= facts.groupOf(pid);
     const byAncestry =
       ancestors?.includes(e.pid) === true &&
@@ -1294,18 +2107,75 @@ export function describeScope(e: Pick<LedgerEntry, 'scope' | 'task'>): string {
 }
 
 /**
- * One line per admitted run: label, scope and task, pid, command, directory and age.
+ * One line per admitted run: label, scope and task, pid and host, command,
+ * directory, charge and age, then its heartbeat age, child, tool groups and
+ * liveness verdict with the reason (T14066), so a waiter can tell a stale
+ * holder from a real one.
  *
  * @param entries - the ledger.
  * @param nowMs - the clock.
+ * @param probe - pid probe for the verdict (tests inject one).
  */
-export function describeHolders(entries: readonly LedgerEntry[], nowMs: number): string[] {
+export function describeHolders(
+  entries: readonly LedgerEntry[],
+  nowMs: number,
+  probe: PidProbe = systemPidProbe,
+): string[] {
   return entries
     .filter((e) => e.state === 'admitted')
-    .map(
-      (e) =>
-        `${e.label}${describeScope(e)} pid ${e.pid} (${e.command})${e.cwd ? ` in ${e.cwd}` : ''}, ${gib(e.footprintBytes)}${e.footprintReason ? ` (${e.footprintReason})` : ''}, for ${age(nowMs - (e.admittedAtMs ?? e.enqueuedAtMs))}`,
-    );
+    .map((e) => {
+      const verdict = entryVerdict(e, nowMs, probe);
+      const child = e.child !== undefined ? `, child ${e.child.pid}` : '';
+      const groups = e.toolGroups.length > 0 ? `, groups ${e.toolGroups.join(',')}` : '';
+      return (
+        `${e.label}${describeScope(e)} pid ${e.pid} on ${e.host} (${e.command})${e.cwd ? ` in ${e.cwd}` : ''}, ` +
+        `${describeHolderCharge(e)}, for ${age(nowMs - (e.admittedAtMs ?? e.enqueuedAtMs))}; ` +
+        `heartbeat ${age(nowMs - e.heartbeatAtMs)} ago${child}${groups}, ${verdict.state} (${verdict.reason})`
+      );
+    });
+}
+
+/** What a ledger entry is charged, for status (T14116, T14281). */
+export interface EntryCharge {
+  /**
+   * What it holds now: the measured charge it was admitted with, or its plan
+   * (unmeasured, or raised when its tree climbed past the measured charge).
+   */
+  readonly chargedBytes: number;
+  /** Its class plan (`planBytes`, else `footprintBytes`). */
+  readonly plannedBytes: number;
+  /** The largest tree RSS measured while admitted, or `null` before any. */
+  readonly measuredPeakBytes: number | null;
+}
+
+/**
+ * An entry's current charge, its plan and its measured peak (T14116). The
+ * current charge is never above the plan.
+ *
+ * @param e - a ledger entry.
+ */
+export function entryCharge(e: LedgerEntry): EntryCharge {
+  const asked = Math.max(0, e.footprintBytes);
+  const plannedBytes = Math.max(asked, e.planBytes ?? asked);
+  return {
+    chargedBytes: Math.min(Math.max(asked, e.chargedBytes ?? asked), plannedBytes),
+    plannedBytes,
+    measuredPeakBytes: e.measuredPeakBytes ?? null,
+  };
+}
+
+/**
+ * A holder's charge for status: the plan and its reason, and once the run is
+ * measured, the current charge, the plan and the measured peak (T14116).
+ */
+function describeHolderCharge(e: LedgerEntry): string {
+  const reason = e.footprintReason ? ` (${e.footprintReason})` : '';
+  const c = entryCharge(e);
+  if (c.measuredPeakBytes === null && c.chargedBytes === c.plannedBytes) {
+    return `${gib(c.plannedBytes)}${reason}`;
+  }
+  const peak = c.measuredPeakBytes === null ? '' : `; measured peak ${gib(c.measuredPeakBytes)}`;
+  return `charged ${gib(c.chargedBytes)} (planned ${gib(c.plannedBytes)}${reason}${peak})`;
 }
 
 /** Commands too generic to name a lock-taking wrapper. */
@@ -1347,12 +2217,16 @@ function programOf(command: string): string | null {
 function processTable(): Map<number, { ppid: number; command: string }> | null {
   let out: string;
   try {
-    out = execFileSync('/bin/ps', ['-A', '-o', 'pid=,ppid=,command='], {
-      encoding: 'utf-8',
-      timeout: 2000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: { ...process.env, LC_ALL: 'C' },
-    });
+    out = execFileSync(
+      '/bin/ps',
+      ['-A', '-o', 'pid=,ppid=,command='],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: { ...process.env, LC_ALL: 'C' },
+      }),
+    );
   } catch {
     return null;
   }
@@ -1435,15 +2309,21 @@ export interface AdmissionRequest {
   readonly task?: string;
   /** Why it is charged `footprintBytes`, for status (T13367). */
   readonly footprintReason?: string;
+  /** The class plan, when a measured peak lowered `footprintBytes` below it (T14281). */
+  readonly planBytes?: number;
   /** Take the machine-wide exclusive slot (T13237: a `full-build`). */
   readonly exclusive?: boolean;
+  /** Queue ahead of routine waiters, within the budget (T13921). */
+  readonly urgent?: boolean;
+  /** Never paused once running: at backoff it starts only by the idle rule (T14098). */
+  readonly neverPause?: boolean;
 }
 
 /** How to wait, and where to report. */
 export interface AdmitOptions {
   /** Wait in the queue (`true`) or return a deferral at once. */
   readonly wait: boolean;
-  /** Give up after this long. @defaultValue 60 min */
+  /** Give up after this long; zero attempts one pass without queueing. @defaultValue 60 min */
   readonly timeoutMs?: number;
   /** Re-read cadence while waiting. @defaultValue 250 ms */
   readonly pollMs?: number;
@@ -1451,7 +2331,7 @@ export interface AdmitOptions {
    * One pressure sample; a throw counts as no signal. A sampler given here is
    * always called: it bypasses the verdict another process wrote to the
    * ledger in the last 2 s, which the default reuses.
-   * @defaultValue a ResourceMonitor sample, or none under `CLEO_ADMISSION_PRESSURE=off`
+   * @defaultValue a ResourceMonitor sample (in the test sandbox, `CLEO_RESOURCE_SAMPLE_FILE`'s fixture)
    */
   readonly sample?: () => Promise<ResourceSample>;
   /** The machine budget in bytes. @defaultValue {@link admissionCapacityBytes} */
@@ -1462,6 +2342,17 @@ export interface AdmitOptions {
   readonly memoryPressure?: MemoryGateReporter;
   /** Where the holder report goes while waiting. */
   readonly notice?: (line: string) => void;
+  /**
+   * The host's largest memory users, probed when the memory gate refuses
+   * (T13914). @defaultValue {@link topMemoryConsumers}
+   */
+  readonly topMemory?: () => readonly MemoryConsumer[] | null;
+  /**
+   * Working directories of the memory users named, to give each its project
+   * (T14206). @defaultValue {@link processCwds} for the default probe; none for
+   * an injected {@link topMemory}, whose pids are not real processes
+   */
+  readonly cwdOf?: CwdLookup;
   /** The ledger directory. @defaultValue {@link admissionDir} */
   readonly dir?: string;
   /** Process probes for re-entrancy (tests). */
@@ -1487,6 +2378,18 @@ export interface AdmitOptions {
   readonly signal?: AbortSignal;
   /** Interval for {@link AdmitOptions.keepAlive}. @defaultValue 5 minutes */
   readonly keepAliveMs?: number;
+  /**
+   * Called before each pass probes the holders (T14066): `cleo run` stops a
+   * dead runner's orphaned children here, so a waiter is not held for up to
+   * {@link LEDGER_ORPHAN_MS} by a child nobody waits for. A throw is ignored.
+   */
+  readonly onPass?: () => void;
+  /**
+   * How long a waiter is held above the refuse line, with CLEO holding
+   * nothing, before it gets the external-pressure verdict (T14282).
+   * @defaultValue {@link EXTERNAL_PRESSURE_AFTER_MS}
+   */
+  readonly externalPressureAfterMs?: number;
 }
 
 /** An admission: the share is held until `release`. */
@@ -1503,8 +2406,26 @@ export interface AdmissionGrant {
   readonly waitedMs: number;
   /** Bytes charged. */
   readonly footprintBytes: number;
-  /** Give the share back. Idempotent. */
+  /** `idle` when the idle rule admitted it (T14088, T14098). */
+  readonly admittedBy?: 'idle' | 'latch';
+  /**
+   * Report the run's tree RSS (T14116, T14281): a climb past the measured
+   * charge the run was admitted with restores its plan; a charge never falls
+   * while held. Absent or a no-op on a pass-through grant.
+   */
+  observeRss?(rssBytes: number): void;
+  /**
+   * Drain queued updates and give the share back within the cleanup bound.
+   * On timeout the retry, or the reaper after process exit, owns retirement.
+   * Concurrent calls await the same cleanup. Idempotent.
+   */
   release(): Promise<void>;
+  /**
+   * Record the process the holder spawned, called right after the spawn
+   * (T13046): the share stays charged while that child runs, even when the
+   * holder dies without releasing. Absent or a no-op on a pass-through grant.
+   */
+  recordChild?(child: LedgerChild): void;
 }
 
 /** A refusal: nothing was started. */
@@ -1519,6 +2440,12 @@ export interface AdmissionRefusal {
   readonly ahead: number;
   /** One line per admitted run. */
   readonly holders: readonly string[];
+  /**
+   * Set when a waiter gave up because the pressure is another program's: the
+   * memory gate refused above its refuse line while CLEO held nothing, for
+   * {@link AdmitOptions.externalPressureAfterMs} (T14282).
+   */
+  readonly externalPressure?: ExternalPressureDetails;
 }
 
 /** {@link admit}'s result. */
@@ -1612,11 +2539,9 @@ async function sampleShare(
   opts: AdmitOptions,
   cached: CachedPressure | null,
   nowMs: number,
+  probeFor: readonly LedgerEntry[] | null = null,
 ): Promise<ShareVerdict> {
   if (!opts.sample) {
-    if (process.env[ADMISSION_PRESSURE_ENV] === 'off') {
-      return { share: 'full', lightShare: 'full', reading: null, sampled: null };
-    }
     if (cached !== null && isFresh(cached, nowMs)) {
       return {
         share: cached.share,
@@ -1636,13 +2561,93 @@ async function sampleShare(
   const gate = checkMemoryGate(sample, opts.now ? { now: opts.now } : {});
   const share = budgetShare(sample, gate.refuse);
   const lightShare = lightBudgetShare(sample, gate.refuse);
-  const reading = gate.refuse ? gate.reading : null;
+  const reading =
+    gate.refuse && gate.reading !== null
+      ? withTopConsumers(gate.reading, cached, nowMs, opts, probeFor)
+      : null;
+  const backoff = classifyPressure(sample).state === 'backoff';
   return {
     share,
     lightShare,
     reading,
-    sampled: { share, lightShare, reading, sampledAtMs: nowMs },
+    sampled: {
+      share,
+      lightShare,
+      reading,
+      sampledAtMs: nowMs,
+      backoff,
+      memAvailableBytes: sample.memAvailableBytes,
+      critical: isCriticalMemory(sample),
+    },
   };
+}
+
+/**
+ * A refusing reading with the host's largest memory users (T13914), reusing
+ * the last probe for {@link TOP_MEMORY_REUSE_MS} (a failed one for
+ * {@link TOP_MEMORY_FAILED_REUSE_MS}) so a long refusal costs one probe per
+ * window, not one per pass. Only a waiting admission probes (`probe`);
+ * release, reap and remove carry the last list forward and never run the
+ * probe (T13964).
+ */
+function withTopConsumers(
+  reading: MemoryPressureReading,
+  cached: CachedPressure | null,
+  nowMs: number,
+  opts: AdmitOptions,
+  cleoEntries: readonly LedgerEntry[] | null,
+): MemoryPressureReading {
+  const last = cached?.reading?.topConsumers;
+  if (last !== undefined) {
+    // A failure is reused for a shorter window, never every pass: a probe that
+    // hangs until its timeout must not block each waiter's event loop.
+    const window = last.failed === true ? TOP_MEMORY_FAILED_REUSE_MS : TOP_MEMORY_REUSE_MS;
+    const age = nowMs - last.sampledAtMs;
+    if (age >= 0 && age < window) return { ...reading, topConsumers: last };
+  }
+  if (cleoEntries === null) {
+    return last !== undefined ? { ...reading, topConsumers: last } : reading;
+  }
+  // Ask for more than are named: CLEO's own runs are left out (T13965).
+  const probed = (opts.topMemory ?? (() => topMemoryConsumers(TOP_MEMORY_COUNT * 3)))();
+  const outside = probed === null ? null : outsideCleo(probed, cleoEntries, opts);
+  const cwdOf = opts.cwdOf ?? (opts.topMemory === undefined ? processCwds : undefined);
+  const processes =
+    outside === null || cwdOf === undefined ? outside : withProjects(outside, cwdOf);
+  return {
+    ...reading,
+    topConsumers:
+      processes === null
+        ? { sampledAtMs: nowMs, processes: [], failed: true }
+        : { sampledAtMs: nowMs, processes },
+  };
+}
+
+/**
+ * The memory users outside CLEO's own runs (T13965): a ledger entry's pid,
+ * a process in one of its tool groups, and this process are CLEO's, so a
+ * wait names what else took the memory. At most {@link TOP_MEMORY_COUNT}.
+ */
+function outsideCleo(
+  processes: readonly MemoryConsumer[],
+  entries: readonly LedgerEntry[],
+  opts: AdmitOptions,
+): MemoryConsumer[] {
+  const pids = new Set([opts.pid ?? process.pid, ...entries.map((e) => e.pid)]);
+  const left = processes.filter((p) => !pids.has(p.pid));
+  const groups = new Set(entries.flatMap((e) => e.toolGroups));
+  if (groups.size === 0) return left.slice(0, TOP_MEMORY_COUNT);
+  // One `ps` for every candidate's group, never one per process (T13965).
+  const injected = opts.facts?.groupOf;
+  const batch = injected === undefined ? processGroupsOf(left.map((p) => p.pid)) : null;
+  const groupOf = (pid: number): number | undefined =>
+    batch !== null ? batch.get(pid) : (injected?.(pid) ?? undefined);
+  return left
+    .filter((p) => {
+      const g = groupOf(p.pid);
+      return g === undefined || !groups.has(g);
+    })
+    .slice(0, TOP_MEMORY_COUNT);
 }
 
 function isFresh(cached: CachedPressure, nowMs: number): boolean {
@@ -1693,9 +2698,19 @@ function reapAndSchedule(
 ): LedgerDoc {
   const live = doc.entries.filter((e) => dead.entries.get(e.id) !== e.heartbeatAtMs);
   const foreign = doc.foreign.filter((f) => !dead.foreign.has(JSON.stringify(f)));
+  const cached = sampled ?? doc.pressure;
+  const reading = cached?.reading;
+  const latchedBelowRefuse = isLatchedBelowRefuse(reading);
   return {
     ...doc,
-    entries: schedulePass(live, { ...ctx, foreign: foreignLoad(foreign, ctx.capacityBytes) }),
+    entries: schedulePass(live, {
+      ...ctx,
+      foreign: foreignLoad(foreign, ctx.capacityBytes),
+      latchedBelowRefuse,
+      reclaimableBytes: reading?.memAvailableBytes ?? cached?.memAvailableBytes ?? null,
+      backoff: cached?.backoff === true,
+      criticalMemory: cached?.critical === true,
+    }),
     foreign,
     pressure: sampled ?? doc.pressure,
   };
@@ -1754,11 +2769,43 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
   const timeoutMs = opts.timeoutMs ?? 3_600_000;
   const t0 = now();
 
-  // Re-entrant: a request inside an admitted run's tree rides its grant.
-  const parent = enclosingGrant(readLedger(dir), pid, env, opts.facts);
-  if (parent !== null) {
+  // Re-entrant: a request inside an admitted run's tree rides its grant, when
+  // that grant is a heavy run's or covers the request. Under a light or
+  // single-process grant a bigger run queues for itself (T13452), naming the
+  // parent: schedulePass never makes it wait on its own ancestors.
+  // T12994: note whether a `ps` probe failed, so a nested run whose first
+  // detection could not see its parent re-checks on every queue poll instead
+  // of waiting on its own parent until it times out.
+  const baseFacts = opts.facts ?? systemProcessFacts;
+  let factsFailed = false;
+  const facts: ProcessFacts = {
+    ancestorsOf: (p) => {
+      const a = baseFacts.ancestorsOf(p);
+      if (a === null) factsFailed = true;
+      return a;
+    },
+    groupOf: (p) => {
+      const g = baseFacts.groupOf(p);
+      if (g === null) factsFailed = true;
+      return g;
+    },
+    startedAt: (p) => {
+      const at = baseFacts.startedAt(p);
+      if (at === null) factsFailed = true;
+      return at;
+    },
+  };
+  const rides = (p: LedgerEntry): boolean => isHeavy(p) || p.footprintBytes >= req.footprintBytes;
+  const parent = enclosingGrant(readLedger(dir), pid, env, facts);
+  if (
+    parent !== null &&
+    rides(parent) &&
+    !opts.signal?.aborted &&
+    (!opts.wait || timeoutMs <= 0 || now() - t0 < timeoutMs)
+  ) {
     return { admitted: true, grant: passThrough(admissionToken(parent), true, null) };
   }
+  let parentUnknown = parent === null && factsFailed;
 
   const entry: LedgerEntry = {
     id: newId(pid, t0),
@@ -1767,9 +2814,14 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
     host: hostname(),
     startedAt: pid === process.pid ? ownProcessStartedAt() : probe.startedAt(pid),
     label: req.label,
-    command: req.command ?? process.argv.slice(1).join(' '),
+    // T14208: never persist an environment assignment or a secret.
+    command: redactCommandLine(req.command ?? process.argv.slice(1).join(' ')),
     cwd: req.cwd === undefined ? process.cwd() : req.cwd, // CWD-OK: display only — where the run was started, shown in status and reports
     footprintBytes: Math.max(0, req.footprintBytes),
+    ...(req.planBytes !== undefined && req.planBytes > req.footprintBytes
+      ? { planBytes: req.planBytes }
+      : {}),
+    ...(parent !== null ? { parentId: parent.id } : {}),
     state: 'waiting',
     enqueuedAtMs: t0,
     admittedAtMs: null,
@@ -1779,8 +2831,32 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
     ...(req.task !== undefined ? { task: req.task } : {}),
     ...(req.footprintReason !== undefined ? { footprintReason: req.footprintReason } : {}),
     ...(req.exclusive === true ? { exclusive: true } : {}),
+    ...(req.urgent === true ? { priority: 'urgent' as const } : {}),
+    ...(req.neverPause === true ? { neverPause: true } : {}),
   };
 
+  const deadline = t0 + timeoutMs;
+  const stop = new AbortController();
+  const onAbort = (): void => stop.abort();
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
+  if (opts.signal?.aborted) stop.abort();
+  let timer: NodeJS.Timeout | undefined;
+  const expire = (): void => {
+    const remaining = deadline - now();
+    if (remaining <= 0) stop.abort();
+    else timer = setTimeout(expire, Math.min(2_147_483_647, remaining));
+  };
+  // Zero is the existing one-pass contract used by captured gate executions.
+  if (opts.wait && timeoutMs > 0) expire();
+  const checkDeadline = (): void => {
+    if (opts.wait && timeoutMs > 0 && now() >= deadline) stop.abort();
+  };
+  const checkQueue = (): void => {
+    checkDeadline();
+    stop.signal.throwIfAborted();
+  };
+  let lastDoc = readLedgerDoc(dir);
+  let lastReading: MemoryPressureReading | null = null;
   /** One pass: reap, (re-)enqueue ourselves, schedule; returns our entry's state. */
   const pass = async (): Promise<{
     mine: LedgerEntry | null;
@@ -1788,44 +2864,66 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
     reading: MemoryPressureReading | null;
   }> => {
     const before = readLedgerDoc(dir);
+    lastDoc = before;
     const nowMs = now();
-    const { share, lightShare, reading, sampled } = await sampleShare(opts, before.pressure, nowMs);
-    const dead = findDead(before, nowMs, probe);
-    return withLedger(dir, (doc) => {
-      let entries = doc.entries;
-      const at = entries.findIndex((e) => e.id === entry.id);
-      if (at < 0) entries = [...entries, { ...entry, heartbeatAtMs: nowMs }];
-      else if (entries[at]?.state === 'waiting') {
-        entries = entries.map((e) => (e.id === entry.id ? { ...e, heartbeatAtMs: nowMs } : e));
-      }
-      const next = reapAndSchedule(
-        { ...doc, entries },
-        dead,
-        { capacityBytes, share, lightShare, nowMs },
-        sampled,
-      );
-      return {
-        doc: next,
-        result: { mine: next.entries.find((e) => e.id === entry.id) ?? null, doc: next, reading },
-      };
-    });
+    const { share, lightShare, reading, sampled } = await sampleShare(
+      opts,
+      before.pressure,
+      nowMs,
+      before.entries,
+    );
+    lastReading = reading;
+    checkQueue();
+    try {
+      opts.onPass?.();
+    } catch {
+      // Best effort: the orphan bound still frees what this could not.
+    }
+    const dead = findDead(before, now(), probe);
+    return withLedger(
+      dir,
+      (doc) => {
+        checkQueue();
+        const nowMs = now();
+        let entries = doc.entries;
+        const at = entries.findIndex((e) => e.id === entry.id);
+        if (at < 0) entries = [...entries, { ...entry, heartbeatAtMs: nowMs }];
+        else if (entries[at]?.state === 'waiting') {
+          entries = entries.map((e) => (e.id === entry.id ? { ...e, heartbeatAtMs: nowMs } : e));
+        }
+        const next = reapAndSchedule(
+          { ...doc, entries },
+          dead,
+          { capacityBytes, share, lightShare, nowMs },
+          sampled,
+        );
+        lastDoc = next;
+        return {
+          doc: next,
+          result: { mine: next.entries.find((e) => e.id === entry.id) ?? null, doc: next, reading },
+        };
+      },
+      stop.signal,
+    );
   };
 
   const leave = async (): Promise<LedgerEntry | null> =>
-    withLedger(dir, (doc) => {
-      const mine = doc.entries.find((e) => e.id === entry.id) ?? null;
-      if (mine?.state === 'admitted') return { doc: null, result: mine };
-      return {
-        doc: { ...doc, entries: doc.entries.filter((e) => e.id !== entry.id) },
-        result: null,
-      };
-    });
+    withLedger(
+      dir,
+      (doc) => {
+        const mine = doc.entries.find((e) => e.id === entry.id) ?? null;
+        if (mine?.state === 'admitted') return { doc: null, result: mine };
+        return {
+          doc: { ...doc, entries: doc.entries.filter((e) => e.id !== entry.id) },
+          result: null,
+        };
+      },
+      stop.signal,
+    );
 
   const refusal = (doc: LedgerDoc, reading: MemoryPressureReading | null): AdmissionRefusal => {
     const nowMs = now();
-    const ahead = doc.entries.filter(
-      (e) => e.state === 'waiting' && e.id !== entry.id && e.enqueuedAtMs <= entry.enqueuedAtMs,
-    ).length;
+    const ahead = waitingAhead(doc.entries, entry, nowMs);
     const load = budgetLoad(doc, capacityBytes);
     const exclusiveHolder =
       entry.exclusive === true
@@ -1833,70 +2931,164 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
             (e) => e.state === 'admitted' && e.exclusive === true && e.id !== entry.id,
           )
         : undefined;
+    const hold = neverPauseHold(doc, entry);
     const reason =
       reading !== null
-        ? `memory pressure ${reading.score} (refused above ${reading.refuseAbove}, resumes at ` +
-          `${reading.resumeAtOrBelow} or below): ${reading.summary}`
-        : exclusiveHolder !== undefined
-          ? `another full build holds the machine-wide full-build slot (${exclusiveHolder.label} pid ` +
-            `${exclusiveHolder.pid}); one runs at a time, whatever its size${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`
-          : `machine budget in use: ${gib(load.bytes)} of ${budgetPhrase(entry, ledgerBudget(doc.pressure, capacityBytes))} by ${load.runs} run(s); ` +
-            `this run needs ${gib(charged(entry, capacityBytes))}${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`;
+        ? latchCause(reading, doc.entries, capacityBytes, nowMs)
+        : hold !== null
+          ? `${hold}${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`
+          : exclusiveHolder !== undefined
+            ? `another full build holds the machine-wide full-build slot (${exclusiveHolder.label} pid ` +
+              `${exclusiveHolder.pid}); one runs at a time, whatever its size${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`
+            : `machine budget in use: ${gib(load.bytes)} of ${budgetPhrase(entry, ledgerBudget(doc.pressure, capacityBytes), load.bytes)} by ${load.runs} run(s); ` +
+              `this run needs ${gib(charged(entry, capacityBytes))}${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`;
     return {
       reason,
       retryAfterMs: reading !== null ? MEMORY_GATE_RETRY_AFTER_MS : 2_000,
       memoryPressure: reading,
       ahead,
-      holders: describeLoad(doc, nowMs),
+      holders: describeLoad(doc, nowMs, probe),
     };
   };
 
-  let first = await pass();
-  if (first.mine?.state === 'admitted') {
-    return { admitted: true, grant: holdGrant(first.mine, dir, now() - t0, opts) };
-  }
-  if (!opts.wait) {
-    const raced = await leave();
-    if (raced !== null) return { admitted: true, grant: holdGrant(raced, dir, now() - t0, opts) };
-    return { admitted: false, refusal: refusal(first.doc, first.reading) };
-  }
-
-  let lastPassAt = now();
-  let lastReportAt = t0;
-  let lastKeepAliveAt = Number.NEGATIVE_INFINITY;
-  let reading = first.reading;
-  for (;;) {
-    if (opts.keepAlive && now() - lastKeepAliveAt >= (opts.keepAliveMs ?? 300_000)) {
-      lastKeepAliveAt = now();
-      await opts.keepAlive().catch(() => undefined);
+  const attempt = async (): Promise<AdmissionOutcome> => {
+    checkQueue();
+    let first = await pass();
+    checkQueue();
+    if (first.mine?.state === 'admitted') {
+      return { admitted: true, grant: holdGrant(first.mine, dir, now() - t0, opts) };
     }
-    if (reading !== null) opts.memoryPressure?.waiting(reading, now() - t0);
-    if (now() - lastReportAt >= LEDGER_HOLDER_REPORT_MS && opts.notice) {
-      lastReportAt = now();
-      opts.notice(holderReport(first.doc, entry, pid, now() - t0, capacityBytes, now()));
-    }
-    const remaining = timeoutMs - (now() - t0);
-    if (remaining <= 0 || opts.signal?.aborted === true) {
+    if (!opts.wait) {
       const raced = await leave();
+      checkQueue();
       if (raced !== null) return { admitted: true, grant: holdGrant(raced, dir, now() - t0, opts) };
-      return { admitted: false, refusal: refusal(first.doc, reading) };
+      return { admitted: false, refusal: refusal(first.doc, first.reading) };
     }
-    await sleep(Math.min(opts.pollMs ?? READ_POLL_MS, remaining));
-    const seen = readLedgerDoc(dir);
-    const mine = seen.entries.find((e) => e.id === entry.id);
-    if (mine?.state === 'admitted') {
-      opts.memoryPressure?.admitted(now() - t0, null);
-      return { admitted: true, grant: holdGrant(mine, dir, now() - t0, opts) };
-    }
-    if (seen.pressure !== null && isFresh(seen.pressure, now())) reading = seen.pressure.reading;
-    if (passDue(mine === undefined, now() - lastPassAt, seen.pressure, now(), opts)) {
-      lastPassAt = now();
-      first = await pass();
-      reading = first.reading;
-      if (first.mine?.state === 'admitted') {
-        opts.memoryPressure?.admitted(now() - t0, null);
-        return { admitted: true, grant: holdGrant(first.mine, dir, now() - t0, opts) };
+
+    let reportedState: string | null = null;
+    const reportWait = (): void => {
+      const reason = first.reading === null ? refusal(first.doc, first.reading).reason : null;
+      const state =
+        first.reading !== null
+          ? 'pressure'
+          : neverPauseHold(first.doc, first.mine ?? entry) !== null
+            ? 'backoff'
+            : entry.exclusive === true &&
+                first.doc.entries.some(
+                  (e) => e.id !== entry.id && e.state === 'admitted' && e.exclusive === true,
+                )
+              ? 'exclusive'
+              : 'budget';
+      if (reason !== null && state !== reportedState) opts.notice?.(`waiting: ${reason}`);
+      reportedState = state;
+    };
+    reportWait();
+    let lastPassAt = now();
+    let lastReportAt = t0;
+    let lastKeepAliveAt = Number.NEGATIVE_INFINITY;
+    let reading = first.reading;
+    let seenDoc = first.doc;
+    // T14282: since when the gate has refused above its refuse line while CLEO
+    // held nothing. The pressure is then another program's: say so and stop.
+    let externalSince: number | null = null;
+    const externalAfterMs = opts.externalPressureAfterMs ?? EXTERNAL_PRESSURE_AFTER_MS;
+    for (;;) {
+      externalSince = externallyHeld(reading, seenDoc) ? (externalSince ?? now()) : null;
+      if (reading !== null && externalSince !== null && now() - externalSince >= externalAfterMs) {
+        const raced = await leave();
+        checkQueue();
+        if (raced !== null)
+          return { admitted: true, grant: holdGrant(raced, dir, now() - t0, opts) };
+        return {
+          admitted: false,
+          refusal: {
+            ...refusal(seenDoc, reading),
+            externalPressure: externalPressureDetails(reading, now() - t0),
+          },
+        };
       }
+      if (opts.keepAlive && now() - lastKeepAliveAt >= (opts.keepAliveMs ?? 300_000)) {
+        lastKeepAliveAt = now();
+        await opts.keepAlive().catch(() => undefined);
+        checkQueue();
+      }
+      // T13965: the first waiting line already says when the wait gives up.
+      if (reading !== null) {
+        opts.memoryPressure?.waiting(reading, now() - t0, timeoutMs - (now() - t0));
+      }
+      if (now() - lastReportAt >= LEDGER_HOLDER_REPORT_MS && opts.notice) {
+        lastReportAt = now();
+        opts.notice(
+          holderReport(first.doc, entry, pid, now() - t0, capacityBytes, now(), timeoutMs, probe),
+        );
+      }
+      const remaining = timeoutMs - (now() - t0);
+      if (remaining <= 0) stop.abort();
+      checkQueue();
+      await sleep(Math.min(opts.pollMs ?? READ_POLL_MS, remaining));
+      checkQueue();
+      const seen = readLedgerDoc(dir);
+      seenDoc = seen;
+      const mine = seen.entries.find((e) => e.id === entry.id);
+      if (mine?.state === 'admitted') {
+        opts.memoryPressure?.admitted(now() - t0, null);
+        checkQueue();
+        return { admitted: true, grant: holdGrant(mine, dir, now() - t0, opts) };
+      }
+      if (parentUnknown) {
+        // T12994: the first detection could not see the process tree; try again.
+        factsFailed = false;
+        const found = enclosingGrant(seen.entries, pid, env, facts);
+        parentUnknown = found === null && factsFailed;
+        if (found !== null && rides(found)) {
+          const raced = await leave();
+          checkQueue();
+          if (raced !== null) {
+            return { admitted: true, grant: holdGrant(raced, dir, now() - t0, opts) };
+          }
+          opts.memoryPressure?.admitted(now() - t0, null);
+          return { admitted: true, grant: passThrough(admissionToken(found), true, null) };
+        }
+      }
+      if (seen.pressure !== null && isFresh(seen.pressure, now())) reading = seen.pressure.reading;
+      if (passDue(mine === undefined, now() - lastPassAt, seen.pressure, now(), opts)) {
+        lastPassAt = now();
+        first = await pass();
+        checkQueue();
+        reading = first.reading;
+        seenDoc = first.doc;
+        if (first.mine?.state === 'admitted') {
+          opts.memoryPressure?.admitted(now() - t0, null);
+          checkQueue();
+          return { admitted: true, grant: holdGrant(first.mine, dir, now() - t0, opts) };
+        }
+        reportWait();
+      }
+    }
+  };
+  const aborted = new Promise<never>((_resolve, reject) => {
+    const rejectAbort = (): void => reject(stop.signal.reason);
+    if (stop.signal.aborted) rejectAbort();
+    else stop.signal.addEventListener('abort', rejectAbort, { once: true });
+  });
+  try {
+    return await Promise.race([attempt(), aborted]);
+  } catch (err) {
+    checkDeadline();
+    if (!stop.signal.aborted) throw err;
+    return { admitted: false, refusal: refusal(lastDoc, lastReading) };
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener('abort', onAbort);
+    if (stop.signal.aborted) {
+      // A bounded deferral does not prove removal while the ledger is unavailable.
+      // Awaited (T14495): the removal writes the ledger, so no writer may outlive
+      // this call — a caller that removes the ledger dir after the refusal (a
+      // test tearing down its tmpdir) raced an un-awaited write and saw
+      // ENOTEMPTY. The first attempt is bounded (RELEASE_AWAITED_MS): a busy or
+      // stalled lock hands the entry to the background retry instead of holding
+      // an already-aborted admit for the lock's ~15 s retry budget.
+      await releaseLedgerEntry(entry, dir, { ...opts, signal: stop.signal });
     }
   }
 }
@@ -1920,6 +3112,42 @@ function passDue(
   return opts.sample !== undefined || pressure === null || !isFresh(pressure, nowMs);
 }
 
+/**
+ * Whether the memory gate holds the queue for a program outside CLEO
+ * (T14282): it refuses above its refuse line (not merely latched below it),
+ * and CLEO holds nothing — no admitted run, no entry of another CLEO version.
+ */
+function externallyHeld(reading: MemoryPressureReading | null, doc: LedgerDoc): boolean {
+  if (reading === null || isLatchedBelowRefuse(reading)) return false;
+  return doc.foreign.length === 0 && !doc.entries.some((e) => e.state === 'admitted');
+}
+
+/**
+ * The external-pressure verdict's details (T14282): the largest memory users
+ * outside CLEO (CLEO's own runs are already left out of the reading's list).
+ *
+ * @param reading - the gate's refusing reading.
+ * @param waitedMs - how long the run waited.
+ */
+export function externalPressureDetails(
+  reading: MemoryPressureReading,
+  waitedMs: number,
+): ExternalPressureDetails {
+  const top = reading.topConsumers?.processes;
+  return {
+    topProcesses: (Array.isArray(top) ? top : []).map((p) => ({
+      pid: p.pid,
+      command: p.command,
+      rssBytes: p.footprintBytes,
+      // Read back from the shared ledger file: only a string is a project.
+      ...(typeof p.project === 'string' && p.project !== '' ? { project: p.project } : {}),
+    })),
+    expectedAdmitAt: null,
+    waitedMs,
+    memoryPressure: reading,
+  };
+}
+
 /** What the admitted runs and foreign entries take from the budget. */
 function budgetLoad(
   doc: LedgerDoc,
@@ -1934,8 +3162,8 @@ function budgetLoad(
 }
 
 /** {@link describeHolders}, plus a line for entries of another CLEO version. */
-function describeLoad(doc: LedgerDoc, nowMs: number): string[] {
-  const lines = describeHolders(doc.entries, nowMs);
+function describeLoad(doc: LedgerDoc, nowMs: number, probe: PidProbe): string[] {
+  const lines = describeHolders(doc.entries, nowMs, probe);
   if (doc.foreign.length > 0) {
     lines.push(
       `${doc.foreign.length} entr${doc.foreign.length === 1 ? 'y' : 'ies'} of another CLEO version`,
@@ -1944,7 +3172,28 @@ function describeLoad(doc: LedgerDoc, nowMs: number): string[] {
   return lines;
 }
 
-/** The holder report a long waiter prints. */
+/**
+ * Why a never-paused waiter is held at backoff (T14098), naming the rule, or
+ * `null` when that rule does not hold it.
+ */
+function neverPauseHold(doc: LedgerDoc, mine: LedgerEntry): string | null {
+  if (mine.neverPause !== true || mine.parentId !== undefined || doc.pressure?.backoff !== true) {
+    return null;
+  }
+  const admitted = doc.entries.filter((e) => e.state === 'admitted').length + doc.foreign.length;
+  const reclaimable = doc.pressure.memAvailableBytes;
+  return (
+    `machine at backoff; this run is never paused, so it starts only when no CLEO run is admitted ` +
+    `and its charge fits the reclaimable memory, one at a time in queue order (${admitted} CLEO run(s) admitted; ` +
+    `reclaimable ${typeof reclaimable === 'number' ? gib(reclaimable) : 'unknown'})`
+  );
+}
+
+/**
+ * The holder report a long waiter prints. When the memory gate closed the
+ * budget, it names the cause (the host's largest memory users, CLEO or not)
+ * and when the wait gives up (T13914).
+ */
 function holderReport(
   doc: LedgerDoc,
   mine: LedgerEntry,
@@ -1952,16 +3201,25 @@ function holderReport(
   waitedMs: number,
   capacityBytes: number,
   nowMs: number,
+  timeoutMs: number,
+  probe: PidProbe,
 ): string {
   const holders = doc.entries.filter((e) => e.state === 'admitted');
   const used = budgetLoad(doc, capacityBytes).bytes;
-  const ahead = doc.entries.filter(
-    (e) => e.state === 'waiting' && e.id !== mine.id && e.enqueuedAtMs <= mine.enqueuedAtMs,
-  ).length;
+  const ahead = waitingAhead(doc.entries, mine, nowMs);
   const lines = [
-    `still waiting after ${age(waitedMs)} for the machine budget (${gib(used)} of ${budgetPhrase(mine, ledgerBudget(doc.pressure, capacityBytes))} in use, ` +
-      `${ahead} waiting ahead). Holders: ${describeLoad(doc, nowMs).join('; ') || 'none'}.`,
+    `still waiting after ${age(waitedMs)} for the machine budget (${gib(used)} of ${budgetPhrase(mine, ledgerBudget(doc.pressure, capacityBytes), used)} in use, ` +
+      `queue position ${ahead + 1}${mine.priority === 'urgent' ? ' (urgent)' : ''}, ${ahead} waiting ahead). Holders: ${describeLoad(doc, nowMs, probe).join(' | ') || 'none'}.`,
   ];
+  const reading = doc.pressure?.reading ?? null;
+  const hold = reading === null ? neverPauseHold(doc, mine) : null;
+  if (hold !== null) lines.push(`Held by the backoff rule: ${hold}.`);
+  if (reading !== null) {
+    lines.push(
+      `The budget is closed by ${latchCause(reading, doc.entries, capacityBytes, nowMs)}. Admission resumes by itself; this wait ` +
+        `gives up in ${age(Math.max(0, timeoutMs - waitedMs))}.`,
+    );
+  }
   const table = holders.length > 0 ? processTable() : null;
   const cycle = table ? suspectCycle(pid, holders, table) : null;
   if (cycle) lines.push(cycle);
@@ -1971,55 +3229,174 @@ function holderReport(
 /** First and longest delay between attempts to remove a released entry that failed. */
 const RELEASE_RETRY_MS: readonly [number, number] = [1_000, LEDGER_HEARTBEAT_MS];
 
-/** Hold an admitted entry: heartbeat, follow tool groups, release. */
-function holdGrant(
+/**
+ * How long admission cleanup may wait on
+ * **asynchronous** work (T14495): the lock acquisition (which retries for about
+ * 15 s, {@link LOCK_ATTEMPTS}), the awaited {@link lockLedger} unlock, and the
+ * pending grant updates and scheduling of the attempt itself.
+ *
+ * An abort that was already enqueued must not wait out a contended lock or a
+ * stalled unlock — proper-lockfile removes the lock directory asynchronously,
+ * so an awaited unlock can hang past the deadline. Past this bound the caller
+ * stops waiting and the attempt plus the background retry carry on until the
+ * entry is retired.
+ *
+ * The bound is cooperative, not absolute: the ledger is a plain file read and
+ * written synchronously ({@link readLedgerDoc}, {@link writeLedgerDoc}), and a
+ * synchronous read or write blocks the event loop, so the deadline timer
+ * cannot fire until it returns. A blocked or very slow filesystem therefore
+ * extends the caller's wait past this bound; only asynchronous waits are
+ * preemptible.
+ */
+const RELEASE_AWAITED_MS = 250;
+
+/**
+ * Await admission cleanup within one cooperative 250 ms deadline (T14498).
+ * Work must check the supplied signal before writing after an asynchronous wait.
+ * A timeout leaves retirement to the retry and, after process exit, the reaper;
+ * synchronous filesystem operations cannot be preempted by this deadline.
+ *
+ * @param work - Cleanup that observes cancellation before starting another write.
+ * @returns Whether cleanup finished before the deadline.
+ */
+export async function awaitAdmissionCleanup(
+  work: (signal: AbortSignal) => Promise<void>,
+): Promise<boolean> {
+  const attempt = new AbortController();
+  let deadline: NodeJS.Timeout | undefined;
+  const deadlineHit = new Promise<false>((resolve) => {
+    deadline = setTimeout(() => {
+      attempt.abort(new Error('admission cleanup deadline'));
+      resolve(false);
+    }, RELEASE_AWAITED_MS);
+    deadline.unref();
+  });
+  const running = Promise.resolve()
+    .then(() => work(attempt.signal))
+    .then(() => true);
+  try {
+    return await Promise.race([running, deadlineHit]);
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+/**
+ * Change an admitted entry's charge and schedule in the same pass (T14116):
+ * budget a lowered charge frees admits waiters at once. Best effort: a failed
+ * write keeps the old charge, and the next measurement tries again.
+ *
+ * @returns whether the new charge was written.
+ */
+async function rechargeLedgerEntry(
   entry: LedgerEntry,
   dir: string,
-  waitedMs: number,
   opts: AdmitOptions,
-): AdmissionGrant {
-  const update = (patch: (e: LedgerEntry) => LedgerEntry): Promise<void> =>
-    withLedger(dir, (doc) => {
-      if (!doc.entries.some((e) => e.id === entry.id)) return { doc: null, result: undefined };
-      return {
-        doc: { ...doc, entries: doc.entries.map((e) => (e.id === entry.id ? patch(e) : e)) },
-        result: undefined,
-      };
-    }).catch(() => {
-      // Best effort: a missed heartbeat only means the next probe asks ps.
-    });
+  patch: (e: LedgerEntry) => LedgerEntry,
+  signal: AbortSignal,
+): Promise<boolean> {
   const now = opts.now ?? Date.now;
-  const timer = setInterval(() => {
-    void update((e) => ({ ...e, heartbeatAtMs: now() }));
-  }, LEDGER_HEARTBEAT_MS);
-  timer.unref();
-  const following = followToolGroups((groups) => {
-    void update((e) => ({ ...e, toolGroups: [...groups] }));
-  });
-  if (following.groups.length > 0)
-    void update((e) => ({ ...e, toolGroups: [...following.groups] }));
+  try {
+    signal.throwIfAborted();
+    const before = readLedgerDoc(dir);
+    if (!before.entries.some((e) => e.id === entry.id && e.state === 'admitted')) return false;
+    const nowMs = now();
+    const { share, lightShare, sampled } = await sampleShare(opts, before.pressure, nowMs);
+    const capacityBytes = opts.capacityBytes ?? admissionCapacityBytes();
+    return await withLedger(
+      dir,
+      (doc) => {
+        if (!doc.entries.some((e) => e.id === entry.id && e.state === 'admitted')) {
+          return { doc: null, result: false };
+        }
+        return {
+          doc: reapAndSchedule(
+            { ...doc, entries: doc.entries.map((e) => (e.id === entry.id ? patch(e) : e)) },
+            NO_DEAD,
+            { capacityBytes, share, lightShare, nowMs },
+            sampled,
+          ),
+          result: true,
+        };
+      },
+      signal,
+    );
+  } catch (err) {
+    log().warn(
+      { err: err instanceof Error ? err.message : String(err), id: entry.id },
+      'admission charge update failed; the old charge stands until the next measurement',
+    );
+    return false;
+  }
+}
 
-  /** Remove the entry and schedule the queue. True when done (or never possible here). */
-  const removeOnce = async (): Promise<boolean> => {
+/**
+ * Retire an admission, retrying unavailable storage without keeping the runner
+ * alive. Pending updates and removal share one {@link RELEASE_AWAITED_MS}
+ * deadline; a contended lock or unlock hands the entry to the retry and the
+ * reaper after process exit. Retirement never samples pressure, on the
+ * awaited attempt or on any retry (T14508): sampling can stall in the monitor
+ * under exactly the memory pressure that makes a freed slot matter. The slot
+ * is always freed at once; the queue is scheduled only on a verdict still
+ * within {@link PRESSURE_REUSE_MS}. A stale verdict never admits anyone
+ * (it could say "ok" during critical pressure): the waiters' next pass
+ * samples afresh and schedules.
+ */
+async function releaseLedgerEntry(
+  entry: LedgerEntry,
+  dir: string,
+  opts: AdmitOptions,
+  settleWrites?: (signal: AbortSignal) => Promise<void>,
+): Promise<void> {
+  const now = opts.now ?? Date.now;
+  /**
+   * Remove the entry and, on a fresh verdict, schedule the queue. Only a
+   * successful read can establish absence. `signal` bounds the attempt's
+   * asynchronous waits (the bounded attempt passes its deadline; the retry
+   * passes none and keeps retrying the lock).
+   */
+  const removeAttempt = async (signal?: AbortSignal): Promise<boolean> => {
     try {
-      const before = readLedgerDoc(dir);
-      const nowMs = now();
-      const { share, lightShare, sampled } = await sampleShare(opts, before.pressure, nowMs);
+      const before = readLedgerDoc(dir, true);
+      if (
+        !before.entries.some((e) => e.id === entry.id) &&
+        !before.foreign.some((e) => e.id === entry.id)
+      )
+        return true;
       const capacityBytes = opts.capacityBytes ?? admissionCapacityBytes();
-      await withLedger(dir, (doc) => ({
-        doc: reapAndSchedule(
-          { ...doc, entries: doc.entries.filter((e) => e.id !== entry.id) },
-          NO_DEAD,
-          { capacityBytes, share, lightShare, nowMs },
-          sampled,
-        ),
-        result: undefined,
-      }));
+      await withLedger(
+        dir,
+        (doc) => {
+          const removed: LedgerDoc = {
+            ...doc,
+            entries: doc.entries.filter((e) => e.id !== entry.id),
+            foreign: doc.foreign.filter((e) => e.id !== entry.id),
+          };
+          const nowMs = now();
+          const verdict = doc.pressure;
+          return {
+            doc:
+              verdict !== null && isFresh(verdict, nowMs)
+                ? reapAndSchedule(
+                    removed,
+                    NO_DEAD,
+                    {
+                      capacityBytes,
+                      share: verdict.share,
+                      lightShare: verdict.lightShare ?? verdict.share,
+                      nowMs,
+                    },
+                    null,
+                  )
+                : removed,
+            result: undefined,
+          };
+        },
+        signal,
+        true,
+      );
       return true;
     } catch (err) {
-      // State that cannot be written cannot be cleaned either: the entry is
-      // reaped once this process is gone.
-      if (admissionIoError(err) !== null) return true;
       log().warn(
         { err: err instanceof Error ? err.message : String(err), id: entry.id },
         'admission release failed; retrying in the background',
@@ -2027,17 +3404,100 @@ function holdGrant(
       return false;
     }
   };
+  /**
+   * One removal attempt. Pending updates, lock acquisition and unlock are
+   * raced against a single {@link RELEASE_AWAITED_MS} deadline: a stalled lock
+   * or unlock (proper-lockfile's removal is asynchronous) must not hold an
+   * aborted admit past it. The race is installed before the attempt starts so
+   * no asynchronous step runs unwatched; the attempt's synchronous read and
+   * write are not preemptible and can outlast the deadline. A timed-out
+   * attempt cannot start another write after cancellation; an unlock already
+   * running still completes. `false` hands the entry to the retry, so no queue
+   * slot leaks. The retry itself is not bounded.
+   */
+  const removeOnce = async (boundedAttempt: boolean): Promise<boolean> => {
+    if (!boundedAttempt) return removeAttempt();
+    let removed = false;
+    const finished = await awaitAdmissionCleanup(async (signal) => {
+      await settleWrites?.(signal);
+      signal.throwIfAborted();
+      removed = await removeAttempt(signal);
+    });
+    if (!finished) {
+      log().warn(
+        { id: entry.id },
+        'admission release did not finish within its bound; the retry or reaper owns retirement',
+      );
+    }
+    return finished && removed;
+  };
   /** Keep trying in the background (never keeping the process alive) until removed. */
   const retry = (delayMs: number): void => {
     const t = setTimeout(() => {
-      void removeOnce().then((done) => {
+      void removeOnce(false).then((done) => {
         if (!done) retry(Math.min(delayMs * 2, RELEASE_RETRY_MS[1]));
       });
     }, delayMs);
     t.unref();
   };
 
+  if (!(await removeOnce(true))) retry(RELEASE_RETRY_MS[0]);
+}
+
+/** Hold an admitted entry: heartbeat, follow tool groups, release. */
+function holdGrant(
+  entry: LedgerEntry,
+  dir: string,
+  waitedMs: number,
+  opts: AdmitOptions,
+): AdmissionGrant {
   let released = false;
+  let releasing: Promise<void> | undefined;
+  let writes: Promise<void> = Promise.resolve();
+  const updates = new Set<Promise<void>>();
+  const stopWrites = new AbortController();
+  const update = (patch: (e: LedgerEntry) => LedgerEntry): void => {
+    if (released) return;
+    const pending = withLedger(
+      dir,
+      (doc) => {
+        if (!doc.entries.some((e) => e.id === entry.id)) return { doc: null, result: undefined };
+        return {
+          doc: { ...doc, entries: doc.entries.map((e) => (e.id === entry.id ? patch(e) : e)) },
+          result: undefined,
+        };
+      },
+      stopWrites.signal,
+    )
+      .catch(() => {
+        // Best effort: a missed heartbeat only means the next probe asks ps.
+      })
+      .finally(() => {
+        updates.delete(pending);
+      });
+    updates.add(pending);
+  };
+  const now = opts.now ?? Date.now;
+  // T14116: what the run's tree measured, and the charge it holds now.
+  let peakBytes = 0;
+  let samples = 0;
+  // `chargedBytes` is the charge last decided; `writtenBytes` the one the
+  // ledger holds. A raise to the plan takes effect at once and its write runs
+  // after any earlier one, so a measurement taken while a write is in flight
+  // is judged against the charge already decided (T14281: a charge never falls
+  // while held).
+  let chargedBytes = entry.footprintBytes;
+  let writtenBytes = entry.footprintBytes;
+  const measured = (e: LedgerEntry): LedgerEntry =>
+    samples > 0 ? { ...e, measuredPeakBytes: peakBytes } : e;
+  const timer = setInterval(() => {
+    update((e) => measured({ ...e, heartbeatAtMs: now() }));
+  }, LEDGER_HEARTBEAT_MS);
+  timer.unref();
+  const following = followToolGroups((groups) => {
+    update((e) => ({ ...e, toolGroups: [...groups] }));
+  });
+  if (following.groups.length > 0) update((e) => ({ ...e, toolGroups: [...following.groups] }));
   return {
     id: entry.id,
     token: admissionToken(entry),
@@ -2045,12 +3505,44 @@ function holdGrant(
     ungoverned: null,
     waitedMs,
     footprintBytes: entry.footprintBytes,
-    release: async () => {
-      if (released) return;
+    ...(entry.admittedBy !== undefined ? { admittedBy: entry.admittedBy } : {}),
+    observeRss: (rssBytes) => {
+      if (released || !Number.isFinite(rssBytes) || rssBytes < 0) return;
+      samples++;
+      peakBytes = Math.max(peakBytes, rssBytes);
+      const next = nextCharge({
+        planBytes: entry.planBytes ?? entry.footprintBytes,
+        chargedBytes,
+        rssBytes,
+      });
+      if (next === null) return;
+      const patch = (e: LedgerEntry): LedgerEntry => ({ ...measured(e), chargedBytes: next });
+      chargedBytes = next;
+      writes = writes.then(async () => {
+        if (await rechargeLedgerEntry(entry, dir, opts, patch, stopWrites.signal))
+          writtenBytes = next;
+        // A failed write keeps the ledger's charge; the next measurement decides again.
+        else if (chargedBytes === next) chargedBytes = writtenBytes;
+      });
+    },
+    recordChild: (child) => {
+      update((e) => ({ ...e, child }));
+    },
+    release: () => {
+      if (releasing) return releasing;
       released = true;
       clearInterval(timer);
       following.stop();
-      if (!(await removeOnce())) retry(RELEASE_RETRY_MS[0]);
+      releasing = releaseLedgerEntry(entry, dir, opts, async (signal) => {
+        const stop = (): void => stopWrites.abort(signal.reason);
+        signal.addEventListener('abort', stop, { once: true });
+        try {
+          await Promise.all([...updates, writes]);
+        } finally {
+          signal.removeEventListener('abort', stop);
+        }
+      });
+      return releasing;
     },
   };
 }
@@ -2077,7 +3569,7 @@ function foreignId(f: ForeignEntry): string {
  * @returns the ids removed (entries of another CLEO version included).
  */
 export async function reapLedger(
-  opts: Pick<AdmitOptions, 'dir' | 'capacityBytes' | 'probe' | 'now' | 'sample'> = {},
+  opts: Pick<AdmitOptions, 'dir' | 'capacityBytes' | 'probe' | 'now' | 'sample' | 'topMemory'> = {},
 ): Promise<string[]> {
   const dir = opts.dir ?? admissionDir();
   const now = opts.now ?? Date.now;

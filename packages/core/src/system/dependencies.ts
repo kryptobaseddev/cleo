@@ -8,8 +8,8 @@
  * Relationship to other modules:
  *   - `platform.ts` — provides `commandExists()` and `PLATFORM` utilities.
  *   - `health.ts` — calls `checkAllDependencies()` inside `coreDoctorReport()`.
- *   - `code/parser.ts` — `isTreeSitterAvailable()` is delegated here for the
- *     `tree-sitter` dependency check.
+ *   - `@cleocode/nexus` — `isTreeSitterAvailable()` and `missingGrammars()`
+ *     back the `tree-sitter` dependency check.
  *
  * @task T507
  */
@@ -93,7 +93,7 @@ const DEPENDENCY_SPECS: DependencySpec[] = [
     name: 'tree-sitter',
     category: 'optional',
     description:
-      'Tree-sitter native Node module — enables cleo code outline, cleo code search, and AST analysis. Bundled as a regular dependency; re-run pnpm install if missing.',
+      'Tree-sitter native Node module — enables cleo code outline, cleo code search, and AST analysis. An optional dependency: npm skips it where it cannot build (T14629), and the features stay off.',
     documentationUrl: 'https://tree-sitter.github.io/tree-sitter/',
     installCommand: 'pnpm install',
   },
@@ -174,9 +174,45 @@ function checkNode(): DependencyCheckResult {
 }
 
 /**
+ * Lowest git CLEO runs on: diff-tree's `--diff-merges=first-parent` reads a
+ * merge's first-parent diff (T14166) and arrived in git 2.31.
+ *
+ * @task T14166
+ */
+export const MIN_GIT_VERSION = '2.31.0';
+
+/**
+ * Whether a `git --version` number meets {@link MIN_GIT_VERSION}.
+ *
+ * @param version - The version, e.g. `2.43.0` or `2.39.3 (Apple Git-146)`'s `2.39.3`.
+ * @returns True at or above the floor, false below it, null when the version
+ *   does not parse (it cannot be proven below the floor).
+ * @example
+ * ```ts
+ * gitMeetsFloor('2.30.2'); // false
+ * gitMeetsFloor('2.31.0'); // true
+ * gitMeetsFloor('');       // null
+ * ```
+ * @task T14166
+ */
+export function gitMeetsFloor(version: string): boolean | null {
+  const have = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(version);
+  if (!have) return null;
+  const floor = MIN_GIT_VERSION.split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    const a = Number(have[i + 1] ?? 0);
+    const b = floor[i] ?? 0;
+    if (a !== b) return a > b;
+  }
+  return true;
+}
+
+/**
  * Check git availability.
  *
- * Runs `git --version` to detect the installed version string.
+ * Runs `git --version` to detect the installed version string, and marks git
+ * below {@link MIN_GIT_VERSION} unhealthy (T14166); an unreadable version stays
+ * healthy with a note.
  */
 function checkGit(): DependencyCheckResult {
   const location = which('git');
@@ -196,26 +232,42 @@ function checkGit(): DependencyCheckResult {
   // "git version 2.43.0" -> "2.43.0"
   const version = raw.replace(/^git version\s*/i, '').split(/\s/)[0] ?? raw;
 
+  const meets = gitMeetsFloor(version);
+
   return {
     name: 'git',
     category: 'required',
     installed: true,
     version: version || undefined,
     location: location.split('\n')[0] ?? location, // `where` may return multiple lines on Windows
-    healthy: true,
+    // An unreadable version cannot be proven below the floor: stay healthy.
+    healthy: meets !== false,
+    ...(meets === null
+      ? { note: `git version unknown: the ${MIN_GIT_VERSION} floor was not checked` }
+      : {}),
+    ...(meets === false
+      ? {
+          error: `git ${version} is below the minimum ${MIN_GIT_VERSION}: CLEO reads merge diffs with --diff-merges=first-parent (T14166)`,
+          suggestedFix: `Upgrade git to >= ${MIN_GIT_VERSION}: https://git-scm.com/downloads`,
+        }
+      : {}),
   };
 }
 
 /**
- * Check tree-sitter native Node module availability.
+ * Check tree-sitter native Node module and grammar availability.
  *
- * Delegates to `isTreeSitterAvailable()` from `packages/core/src/code/parser.ts`
- * which probes whether the `tree-sitter` native module loads successfully.
- * No CLI binary on PATH is required — the module ships as a bundled dependency.
+ * Probes through `@cleocode/nexus`, the parser `cleo code` and the nexus
+ * passes use. No CLI binary on PATH is required — the module and its grammars
+ * are optional dependencies that npm skips where they cannot build (T14629).
+ * A grammar without a prebuild for this platform is skipped when no C++
+ * toolchain is present, so each one that does not load is named with its fix
+ * (T14665).
  */
 async function checkTreeSitter(): Promise<DependencyCheckResult> {
-  // Lazy import to avoid circular dependency and to keep this module lightweight
-  const { isTreeSitterAvailable } = await import('../code/parser.js');
+  // Lazy import to keep this module lightweight
+  const { isTreeSitterAvailable, missingGrammars, grammarPackage, TREE_SITTER_GRAMMAR_FIX } =
+    await import('@cleocode/nexus');
   const available = isTreeSitterAvailable();
 
   // Read the installed package version from its package.json if available
@@ -228,6 +280,7 @@ async function checkTreeSitter(): Promise<DependencyCheckResult> {
       version = undefined;
     }
   }
+  const missing = available ? missingGrammars() : [];
 
   return {
     name: 'tree-sitter',
@@ -237,13 +290,18 @@ async function checkTreeSitter(): Promise<DependencyCheckResult> {
     location: available ? 'node_modules/tree-sitter (native binding)' : undefined,
     // Optional: missing is healthy (feature simply disabled)
     healthy: true,
-    ...(available
-      ? {}
-      : {
+    ...(!available
+      ? {
           error:
             'tree-sitter native module not loaded — cleo code outline/search/unfold features are disabled',
           suggestedFix: 'pnpm install',
-        }),
+        }
+      : missing.length > 0
+        ? {
+            error: `grammars not loaded on ${process.platform}/${process.arch}, so these languages are not parsed: ${missing.map((language) => `${language} (${grammarPackage(language)})`).join(', ')}`,
+            suggestedFix: TREE_SITTER_GRAMMAR_FIX,
+          }
+        : {}),
   };
 }
 
@@ -487,8 +545,12 @@ export async function checkAllDependencies(): Promise<DependencyReport> {
   const allRequiredMet = requiredResults.every((r) => r.healthy);
 
   const warnings: string[] = [];
+  // A missing dependency, and an installed optional one that still reports a
+  // gap (tree-sitter grammars that did not load, T14665). A required dependency
+  // that is installed but unhealthy (node or git below its floor) is a failure,
+  // which the caller reports from `results`, so it is not repeated here.
   for (const result of results) {
-    if (!result.installed && result.error) {
+    if (result.error && (!result.installed || result.category !== 'required')) {
       warnings.push(result.error);
     }
   }

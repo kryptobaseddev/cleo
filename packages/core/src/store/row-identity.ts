@@ -86,6 +86,7 @@ import {
   rowIdentityColumns,
   rowIdentitySpec,
   UID_COLUMN,
+  uidMissingWhere,
 } from './row-identity-registry.js';
 import { readSyncFlags } from './sync/flags.js';
 import {
@@ -264,6 +265,32 @@ const MAX_UUID_MS = 2 ** 48 - 1;
 function formatUuid(bytes: Buffer): string {
   const h = bytes.toString('hex');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+}
+
+/**
+ * The slug a doc registry row takes when it yields its slug to another row in
+ * a sync collision (T12919): `<slug>-<last 8 hex of the row's uid>`. One
+ * recipe for the apply that renames the row and for the readers that
+ * recognise a renamed version row of a doc (T14565).
+ *
+ * @param slug - The contested slug.
+ * @param rowUid - The yielding row's uid.
+ * @returns The slug the yielding row carries afterwards.
+ */
+export function yieldedDocSlug(slug: string, rowUid: string): string {
+  return `${slug}-${rowUid.replaceAll('-', '').slice(-8)}`;
+}
+
+/**
+ * Whether a registry slug is the collision name derived from its own row uid.
+ * These rows retain version bytes and must not be adopted or listed as documents.
+ *
+ * @param slug - The registry row's slug.
+ * @param rowUid - The registry row's immutable uid.
+ * @returns True when the row carries its yielded collision name.
+ */
+export function isYieldedDocSlug(slug: string | null, rowUid: string | null): boolean {
+  return slug !== null && rowUid !== null && slug === yieldedDocSlug(slug.slice(0, -9), rowUid);
 }
 
 /**
@@ -590,6 +617,8 @@ function uidFromArgs(
       parts.push(value);
     } else parts.push(take());
   }
+  // T12914: a NULL in a nullable key column keeps the row local (no uid).
+  if (spec.localWhenNull?.some((c) => parts[spec.key.indexOf(c)] === null)) return null;
   if (!spec.symmetric) return naturalRowUid(scope, table, parts);
   const twinExists = Number(take()) === 1;
   const typeIndex = spec.key.indexOf(spec.symmetric.column);
@@ -882,6 +911,15 @@ export interface RowUidFillReport {
   readonly refill: 'none' | 'cleared' | 'refused';
 }
 
+/** Rows of a declared table that should carry a uid but lack one ({@link uidMissingWhere}). */
+function uidMissingCount(db: DatabaseSync, spec: RowIdentitySpec): number {
+  return (
+    db
+      .prepare(`SELECT count(*) AS n FROM main.${q(spec.table)} WHERE ${uidMissingWhere(spec)}`)
+      .get() as { n: number }
+  ).n;
+}
+
 /** Count of rows with a NULL value in `column`. */
 function nullCount(db: DatabaseSync, table: string, column: string): number {
   const row = db
@@ -926,8 +964,10 @@ function fillTable(
     db.exec('ROLLBACK TO SAVEPOINT row_uid_fill_table');
     db.exec('RELEASE SAVEPOINT row_uid_fill_table');
     if (!isUniqueViolation(error)) throw error;
+    // The first row of a shared natural key takes the uid (T13777): by its order columns.
+    const order = [...(spec.localUnlessFirst ?? []).map(q), 'rowid'].join(', ');
     const rowids = db
-      .prepare(`SELECT rowid AS r FROM ${table} WHERE ${q(UID_COLUMN)} IS NULL ORDER BY rowid`)
+      .prepare(`SELECT rowid AS r FROM ${table} WHERE ${q(UID_COLUMN)} IS NULL ORDER BY ${order}`)
       .all() as { r: number }[];
     const variants = spec.symmetric ? [0, 1] : [0];
     for (const { r } of rowids) {
@@ -1157,7 +1197,7 @@ export function fillRowUids(
     }
     for (const spec of order) {
       const left =
-        nullCount(db, spec.table, UID_COLUMN) +
+        uidMissingCount(db, spec) +
         (spec.kind === 'minted' ? nullCount(db, spec.table, BIRTH_FP_COLUMN) : 0);
       if (left > 0) unfilled[spec.table] = left;
     }
@@ -2334,7 +2374,8 @@ export function rowIdentityFillPending(db: DatabaseSync, scope: TableScope): str
     db.prepare(`SELECT 1 FROM main.${q(table)} WHERE ${where} LIMIT 1`).get() !== undefined;
   for (const spec of ROW_IDENTITY[scope]) {
     if (!hasTable(db, spec.table)) continue;
-    if (any(spec.table, `${q(UID_COLUMN)} IS NULL`)) pending.push(`uid:${spec.table}`);
+    // T12914, T13777: a row kept local (a NULL key column, or a later row of a shared key) is never pending.
+    if (any(spec.table, uidMissingWhere(spec))) pending.push(`uid:${spec.table}`);
     if (spec.kind === 'minted' && any(spec.table, `${q(BIRTH_FP_COLUMN)} IS NULL`)) {
       pending.push(`birth_fp:${spec.table}`);
     }
@@ -2464,6 +2505,24 @@ export function brainFtsUpdateTriggerSql(table: string): string {
 }
 
 /**
+ * The brain FTS update triggers still in their unscoped form, the ones
+ * {@link upgradeBrainFtsUpdateTriggers} rewrites (T14210: the open-time
+ * at-head read). Read-only.
+ *
+ * @param db - The store handle.
+ * @returns Their names.
+ * @task T14210
+ */
+export function unscopedBrainFtsUpdateTriggers(db: DatabaseSync): string[] {
+  const live = db
+    .prepare(
+      "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?, ?)",
+    )
+    .all(...BRAIN_FTS.map((f) => `${f.table}_au`)) as Array<{ name: string; sql: string }>;
+  return live.filter(({ sql }) => !/\bAFTER\s+UPDATE\s+OF\b/i.test(sql)).map(({ name }) => name);
+}
+
+/**
  * Rewrite every existing unscoped brain FTS update trigger to its scoped form.
  * A store without the trigger is left alone (the FTS tables are created
  * lazily by `ensureFts5Tables`). Idempotent; one `sqlite_master` read when
@@ -2473,14 +2532,8 @@ export function brainFtsUpdateTriggerSql(table: string): string {
  * @returns The triggers rewritten.
  */
 export function upgradeBrainFtsUpdateTriggers(db: DatabaseSync): string[] {
-  const live = db
-    .prepare(
-      "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?, ?)",
-    )
-    .all(...BRAIN_FTS.map((f) => `${f.table}_au`)) as Array<{ name: string; sql: string }>;
   const rewritten: string[] = [];
-  for (const { name, sql } of live) {
-    if (/\bAFTER\s+UPDATE\s+OF\b/i.test(sql)) continue;
+  for (const name of unscopedBrainFtsUpdateTriggers(db)) {
     const table = name.slice(0, -'_au'.length);
     db.exec('SAVEPOINT brain_fts_au');
     try {

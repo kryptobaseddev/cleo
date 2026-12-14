@@ -64,6 +64,14 @@ vi.mock('@cleocode/core', () => ({
   getProjectRoot: () => process.cwd(),
 }));
 
+// Operation envelopes contain no conversation insights and must never open stores.
+vi.mock('@cleocode/core/memory/dialectic-evaluator.js', () => ({
+  evaluateDialectic: vi.fn(async () => ({ globalTraits: [], peerInsights: [] })),
+  applyInsights: vi.fn(),
+}));
+vi.mock('@cleocode/core/store/nexus-sqlite.js', () => ({ getNexusDb: vi.fn() }));
+vi.mock('@cleocode/core/store/memory-sqlite.js', () => ({ getBrainDb: vi.fn() }));
+
 // T11640 — the RPC adapter binds connection→session via @cleocode/core/internal.
 // Stub it (bind/unbind are no-ops, runWithConnectionHandle runs inline) so the
 // parity suite stays off the full core runtime.
@@ -514,15 +522,24 @@ describe('R3-T9 cross-transport parity — golden fixtures × {CLI, MCP, RPC, HT
 // ---------------------------------------------------------------------------
 
 describe('R3-T9 MCP subset coverage', () => {
-  it('exactly the sentient fixtures are mcpExposed (matches the live tool surface)', () => {
+  it('exactly the sentient + Phase 1.6 tasks fixtures are mcpExposed (matches the live tool surface)', () => {
     const exposedKeys = new Set(exposedOperations().map((op) => `${op.domain}:${op.operation}`));
     const fixtureExposed = GOLDEN_FIXTURES.filter((f) =>
       exposedKeys.has(`${f.domain}:${f.operation}`),
     ).map((f) => f.id);
-    // The three sentient fixtures (status, propose.list, propose.enable) are the
-    // mcpExposed subset; the rest (tasks/session/memory) are default-deny.
+    // The three sentient fixtures (status, propose.list, propose.enable) plus the
+    // Phase 1.6 tasks reads (find, list, show) are the mcpExposed subset; the rest
+    // (other tasks ops, session, memory) are default-deny.
     expect(fixtureExposed.sort()).toEqual(
-      ['sentient.propose.enable', 'sentient.propose.list', 'sentient.status'].sort(),
+      [
+        'sentient.propose.enable',
+        'sentient.propose.list',
+        'sentient.status',
+        'tasks.find',
+        'tasks.list',
+        'tasks.show',
+        'tasks.show.not-found',
+      ].sort(),
     );
   });
 });
@@ -559,4 +576,28 @@ describe('R3-T9 HTTP SSE — envelope-as-stream-frame parity', () => {
     expect(recovered.kind).toBe('done');
     expect(parityBytes(recovered.data as DispatchResponse)).toBe(parityBytes(cli));
   });
+});
+
+it('successful session mutations do not schedule memory-store work from an operation envelope', async () => {
+  const fixture = GOLDEN_FIXTURES.find(
+    (candidate) => candidate.gateway === 'mutate' && candidate.payload.success,
+  );
+  if (!fixture) throw new Error('Missing successful mutation fixture');
+  const response = await HANDLER.handle({
+    gateway: fixture.gateway,
+    domain: fixture.domain,
+    operation: fixture.operation,
+    params: fixture.params,
+    source: 'cli',
+    sessionId: 'contention-regression',
+  });
+  expect(response.success).toBe(true);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await vi.dynamicImportSettled();
+  const { evaluateDialectic } = await import('@cleocode/core/memory/dialectic-evaluator.js');
+  const { getNexusDb } = await import('@cleocode/core/store/nexus-sqlite.js');
+  const { getBrainDb } = await import('@cleocode/core/store/memory-sqlite.js');
+  expect(evaluateDialectic).not.toHaveBeenCalled();
+  expect(getNexusDb).not.toHaveBeenCalled();
+  expect(getBrainDb).not.toHaveBeenCalled();
 });

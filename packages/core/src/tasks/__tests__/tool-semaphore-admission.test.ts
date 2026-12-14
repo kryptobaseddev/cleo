@@ -10,7 +10,7 @@
  *   holds.
  * - Under memory pressure a run waits, says "waiting: memory pressure" with
  *   the readings, and starts when it falls; lint is never refused by the gate
- *   except through the budget it shares; a 1 ms probe still gets a free share.
+ *   except through the budget it shares; a single-pass probe still gets a free share.
  *
  * @task T12963
  * @task T13127
@@ -21,6 +21,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// T13964: scripted memory pressure must never run the host's real top/ps probe.
+vi.mock('../../resources/top-memory.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../resources/top-memory.js')>()),
+  topMemoryConsumers: () => [],
+}));
 
 import {
   ADMISSION_ENV,
@@ -65,8 +71,6 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'cleo-home-admission-'));
   process.env.CLEO_HOME = home;
   delete process.env.CLEO_RESOURCES_MODE;
-  // These tests script the live sampler (ResourceMonitor), so it must be used.
-  delete process.env.CLEO_ADMISSION_PRESSURE;
   delete process.env[ADMISSION_ENV];
   for (const k of Object.keys(process.env)) {
     if (k.startsWith('CLEO_TOOL_CONCURRENCY_')) delete process.env[k];
@@ -78,7 +82,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   rmSync(home, { recursive: true, force: true });
-  for (const k of ['CLEO_HOME', 'CLEO_RESOURCES_MODE', 'CLEO_ADMISSION_PRESSURE', ADMISSION_ENV]) {
+  for (const k of ['CLEO_HOME', 'CLEO_RESOURCES_MODE', ADMISSION_ENV]) {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
   }
@@ -196,9 +200,7 @@ describe('evidence runs wait out memory pressure (T13127)', () => {
       notice: (l) => lines.push(l),
     });
     await release();
-    expect(lines[0]).toMatch(
-      /^waiting: memory pressure 40 \(refused above 25, resumes at 15 or below\): /,
-    );
+    expect(lines[0]).toMatch(/^waiting: memory pressure 40 is above 25: /);
     expect(lines[0]).toContain("The 'test' run starts when pressure falls");
     expect(lines.at(-1)).toMatch(
       /^memory pressure fell after waiting \d+s: admitting the 'test' run\.$/,
@@ -210,9 +212,10 @@ describe('evidence runs wait out memory pressure (T13127)', () => {
     await expect(
       acquireGlobalSlot('test', { ...MACHINE, timeoutMs: 80, notice: () => {} }),
     ).rejects.toThrow(
-      /admission of a 'test' run: memory pressure 50 \(refused above 25, resumes at 15 or below\): memory PSI some avg10 50\.0%/,
+      /admission of a 'test' run: memory pressure 50 is above 25: memory PSI some avg10 50\.0%/,
     );
-    expect(readLedger()).toEqual([]);
+    // Observe durable removal separately from the bounded refusal.
+    await vi.waitFor(() => expect(readLedger()).toEqual([]));
   });
 
   it('typecheck and lint are refused by the gate as well: everything in the ledger is heavy work', async () => {
@@ -222,7 +225,7 @@ describe('evidence runs wait out memory pressure (T13127)', () => {
     ).rejects.toThrow(/memory pressure 50/);
   });
 
-  it('a 1 ms probe still takes a free share after a slow sample (listVitestProjects)', async () => {
+  it('a zero-budget one-pass probe still takes a free share after a slow sample (listVitestProjects)', async () => {
     vi.spyOn(ResourceMonitor.prototype, 'sample').mockImplementation(async () => {
       await new Promise((r) => setTimeout(r, 20));
       return sampleAt(0);
@@ -230,8 +233,7 @@ describe('evidence runs wait out memory pressure (T13127)', () => {
     const release = await acquireGlobalSlot('test', {
       ...MACHINE,
       footprintBytes: GIB,
-      timeoutMs: 1,
-      pollMs: 1,
+      timeoutMs: 0,
       notice: () => {},
     });
     await release();

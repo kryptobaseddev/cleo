@@ -24,6 +24,7 @@ import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
+import { resolveOrCwd } from '../paths.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -40,7 +41,10 @@ import {
   validateTaskType,
   validateTitle,
 } from './add.js';
-import { assertNoActiveChildrenForTerminal } from './child-disposition.js';
+import {
+  assertNoActiveChildrenForTerminal,
+  assertParentNotIrreversiblyTerminal,
+} from './child-disposition.js';
 import { completeTask } from './complete.js';
 import { createAcceptanceEnforcement } from './enforcement.js';
 import { taskToRecord } from './engine-converters.js';
@@ -54,6 +58,12 @@ import { exceedsMaxDepth, resolveHierarchyPolicy } from './hierarchy-policy.js';
 import { validatePipelineTransition } from './pipeline-stage.js';
 import { rankingAuditEntry, rankingSnapshot, resolveRankingActor } from './ranking-audit.js';
 import { prepareSignedSeverityAttestation } from './severity-attestation.js';
+import {
+  dataReceiptRoute,
+  gateProfileLabelProblem,
+  gateProfileOf,
+  implementedCodeEvidence,
+} from './verification-policy.js';
 
 const NON_STATUS_DONE_FIELDS: Array<keyof Omit<UpdateTaskOptions, 'taskId' | 'status'>> = [
   'title',
@@ -307,6 +317,43 @@ export async function updateTask(
   if (options.acceptance !== undefined) {
     options = { ...options, acceptance: normalizeAcceptance(options.acceptance) };
   }
+  // T14268 (owner decision D11230): `active` is a live claim lease, never a
+  // stored status, so `--status active` means `cleo start`. Every refusal
+  // the start can raise comes first (an unbound caller, unresolved
+  // dependencies, another holder's live lease), so a refused call writes
+  // nothing; then the other fields are written, then the lease is taken.
+  if (options.status === 'active') {
+    const { status: _active, ...rest } = options;
+    const others = Object.entries(rest).some(
+      ([key, value]) => key !== 'taskId' && value !== undefined,
+    );
+    const acc = accessor ?? (await getTaskAccessor(cwd));
+    const { assertTaskStartable, resolveClaimant, startTask } = await import(
+      '../task-work/index.js'
+    );
+    const { requireFocusSessionId } = await import('../sessions/focus-state-store.js');
+    await requireFocusSessionId(`start work on ${options.taskId}`, cwd);
+    const current = await acc.loadSingleTask(options.taskId);
+    // @sync-invariant none:input-shape an unknown task id is refused before anything is written
+    if (!current) throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
+    await assertTaskStartable(acc, options.taskId);
+    const claimant = await resolveClaimant(cwd);
+    const { claimAllows, claimClockNow, taskClaimedError } = await import('../store/task-claim.js');
+    const now = claimClockNow();
+    // The start's own compare-and-set also accepts a spawn-family hand-off;
+    // through `update` a live lease another session holds is refused here.
+    const held = current.claim;
+    if (held && !claimAllows(held, 'acquire', claimant.sessionId, now, [], claimant.agentId)) {
+      // @sync-invariant none:input-shape another holder's live lease is refused before anything is written
+      throw taskClaimedError(options.taskId, held, claimant, now, 'start');
+    }
+    const written = others ? await updateTask(rest, cwd, acc) : null;
+    await startTask(options.taskId, cwd, acc);
+    const task = await acc.loadSingleTask(options.taskId);
+    // @sync-invariant none:input-shape the task was read a moment earlier in this call; a vanished row is a not-found, not a rule
+    if (!task) throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
+    return { task, changes: [...(written?.changes ?? []), 'status'] };
+  }
   const acc = accessor ?? (await getTaskAccessor(cwd));
   const task = await acc.loadSingleTask(options.taskId);
   if (!task) {
@@ -425,7 +472,8 @@ export async function updateTask(
       task.completedAt = now;
       lifecycleEvent = 'task_completed';
     }
-    if ((options.status === 'pending' || options.status === 'active') && oldStatus === 'done') {
+    // T14268: `active` returned above (it starts the task), so a reopen is `pending`.
+    if (options.status === 'pending' && oldStatus === 'done') {
       lifecycleEvent = 'task_reopened';
     }
     if (options.status === 'pending' && oldStatus === 'cancelled') {
@@ -458,6 +506,12 @@ export async function updateTask(
 
   if (options.type !== undefined) {
     validateTaskType(options.type);
+    // T12883 R4: a type change must keep the parent/child type matrix, both
+    // for this task under its parent and for every child under this task.
+    // The DB trigger checks only the row's own parent, never its children.
+    if (options.type !== (task.type ?? 'task')) {
+      await assertTypeChangeKeepsMatrix(acc, task, options.type, options.parentId === undefined);
+    }
     task.type = options.type;
     changes.push('type');
   }
@@ -622,6 +676,8 @@ export async function updateTask(
             details: { field: 'parentId', actual: newParentId },
           });
         }
+        // T12883 R1: never strand the moved task under a cancelled/archived parent.
+        assertParentNotIrreversiblyTerminal(newParent, options.taskId, 'move');
         const newParentType = newParent.type ?? 'task';
         const updatedType = childTypeForParentType(newParentType, task.type);
         if (!isAllowedWorkGraphParentType(updatedType, newParentType)) {
@@ -720,6 +776,35 @@ export async function updateTask(
     assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, baseline);
     written = rebaseTaskUpdate(current, task, changes, options, timestampedNote);
     written.updatedAt = nextTaskVersion(current, now);
+    // T13474: the resulting labels hold at most one known gate profile, and a
+    // profile is never added over recorded code evidence.
+    const profileBefore = gateProfileOf(current);
+    const profileAfter = gateProfileOf(written);
+    if (changes.includes('labels')) {
+      const problem = gateProfileLabelProblem(written.labels ?? []);
+      if (problem !== null)
+        // @sync-invariant none:input-shape an unknown or second gate profile label is refused before the write
+        throw new CleoError(ExitCode.VALIDATION_ERROR, problem, {
+          fix: `Remove the other profile label first (cleo update ${options.taskId} --remove-labels <label>)`,
+          details: { field: 'labels', actual: written.labels ?? [] },
+        });
+      const codeAtom = profileAfter !== null ? implementedCodeEvidence(written) : null;
+      if (profileAfter !== null && profileAfter !== profileBefore && codeAtom !== null)
+        // @sync-invariant none:input-shape a gate profile over recorded code evidence is refused before the write
+        throw new CleoError(
+          ExitCode.VALIDATION_ERROR,
+          `profile:${profileAfter} cannot be declared on ${options.taskId}: its implemented evidence carries ${codeAtom}, and a code change owes its tests` +
+            // T14557: a data receipt cited as a path is named with its supported route.
+            [dataReceiptRoute(options.taskId, codeAtom)]
+              .filter((route) => route !== null)
+              .map((route) => `. ${route}`)
+              .join(''),
+          {
+            fix: `Keep ${options.taskId} a code task and record testsPassed/qaPassed, or re-record implemented without code evidence first`,
+            details: { field: 'labels', profile: profileAfter, codeEvidence: codeAtom },
+          },
+        );
+    }
     // The waiver rule applies to the dependency set actually persisted.
     validateDependencyWaiver(options.priority, options.dependsWaiver, written.depends ?? []);
 
@@ -738,6 +823,24 @@ export async function updateTask(
           );
 
     await tx.upsertSingleTask(written);
+
+    // T13474: every gate profile change is audited in the same write.
+    if (gateProfileOf(current) !== gateProfileOf(written)) {
+      await tx.appendLog({
+        id: `log-${Math.floor(Date.now() / 1000)}-${(await import('node:crypto')).randomBytes(3).toString('hex')}`,
+        timestamp: new Date().toISOString(),
+        action: 'gate_profile_changed',
+        taskId: options.taskId,
+        actor: 'system',
+        details: {
+          before: gateProfileOf(current),
+          after: gateProfileOf(written),
+          ...(options.reason !== undefined ? { reason: options.reason } : {}),
+        },
+        before: { profile: gateProfileOf(current) },
+        after: { profile: gateProfileOf(written) },
+      });
+    }
 
     // T12693 (D11161): a ranking-input change is audited in the same write.
     const rankingEntry = rankingAuditEntry({
@@ -846,6 +949,9 @@ export async function updateTask(
       details: {
         changes,
         title: written.title,
+        ...(options.pipelineStage !== undefined
+          ? { pipelineStage: { value: options.pipelineStage, source: 'explicit' } }
+          : {}),
         ...(severityAttestation
           ? { severityAttestation: { ...severityAttestation, status: 'committed' } }
           : {}),
@@ -859,6 +965,11 @@ export async function updateTask(
       after: { changes, title: written.title },
     });
   });
+
+  if (lifecycleEvent === 'task_cancelled') {
+    const { releaseTaskWorktrees } = await import('../worktree/prune.js');
+    await releaseTaskWorktrees(resolveOrCwd(cwd), written);
+  }
 
   // T12693: agents are asked for the why of a ranking change.
   if (rankingRecorded && rankingActor.actor !== 'human' && !options.reason?.trim()) {
@@ -935,5 +1046,55 @@ export async function taskUpdate(
     // fall through to `E_INTERNAL`, never the misleading
     // `E_NOT_INITIALIZED` blanket label that the wrapper used before T9838-D.
     return cleoErrorToEngineResult(err, 'E_INTERNAL', 'Failed to update task');
+  }
+}
+
+/**
+ * Refuse a type change that breaks the parent/child type matrix
+ * (`PARENT_TYPE_MATRIX`, T12883 R4): the task under its current parent (unless
+ * the same update re-parents it, which checks the new parent itself), and each
+ * direct child under the task's new type.
+ */
+async function assertTypeChangeKeepsMatrix(
+  acc: DataAccessor,
+  task: Task,
+  newType: TaskType,
+  checkParent: boolean,
+): Promise<void> {
+  if (checkParent && task.parentId) {
+    const parent = await acc.loadSingleTask(task.parentId);
+    const parentType = parent?.type ?? 'task';
+    if (parent && !isAllowedWorkGraphParentType(newType, parentType)) {
+      // @sync-invariant task.parent.type-matrix
+      throw new CleoError(
+        ExitCode.INVALID_PARENT_TYPE,
+        `Cannot change ${task.id} to '${newType}': its parent ${parent.id} is a '${parentType}'.`,
+        {
+          fix: 'Use Saga→Epic, Epic→Task, and Task→Subtask containment; re-parent it first.',
+          details: {
+            field: 'type',
+            expected: 'saga->epic | epic->task | task->subtask',
+            actual: { parentType, childType: newType },
+          },
+        },
+      );
+    }
+  }
+  const children = await acc.getChildren(task.id);
+  const misfit = children.find((c) => !isAllowedWorkGraphParentType(c.type ?? 'task', newType));
+  if (misfit) {
+    // @sync-invariant task.parent.type-matrix
+    throw new CleoError(
+      ExitCode.INVALID_PARENT_TYPE,
+      `Cannot change ${task.id} to '${newType}': its child ${misfit.id} is a '${misfit.type ?? 'task'}', which a '${newType}' cannot contain.`,
+      {
+        fix: `Re-parent or re-type its children first (cleo update ${misfit.id} --parent <id>).`,
+        details: {
+          field: 'type',
+          expected: 'saga->epic | epic->task | task->subtask',
+          actual: { parentType: newType, childType: misfit.type ?? 'task' },
+        },
+      },
+    );
   }
 }

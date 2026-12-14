@@ -130,16 +130,29 @@ describe('resolveTerminalKeys — provider/terminal key map (T12499)', () => {
     expect(lookup).not.toHaveBeenCalledWith(10);
   });
 
-  it('does not walk the process table when a provider key identifies the agent', () => {
-    // T12864: a tab key alone still walks (a harness below the tab is more
-    // specific); a provider key already names one agent session.
-    const lookup = vi.fn(() => null);
-    resolveTerminalKeys({
-      env: { CLAUDE_CODE_SESSION_ID: 'c', TERM_SESSION_ID: 'x' },
+  it('under a provider key the walk only records a harness, never another identity (T14741)', () => {
+    // T12864: a provider key already names one agent session. T14741: the walk
+    // still runs, but only a known harness is appended, scoped to the provider
+    // key, as the process `session end --stale` judges the session by.
+    const env = { CLAUDE_CODE_SESSION_ID: 'c', TERM_SESSION_ID: 'x' };
+    const envKinds = ['provider', 'terminal'];
+    const shell = resolveTerminalKeys({
+      env,
       ppid: 40,
-      lookupProcess: lookup,
+      lookupProcess: (pid) =>
+        pid === 40 ? { pid: 40, ppid: 1, startedAt: 'S', command: 'zsh' } : null,
+      lookupArgs: () => '-zsh',
     });
-    expect(lookup).not.toHaveBeenCalled();
+    expect(shell.map((k) => k.kind)).toEqual(envKinds);
+    const harness = resolveTerminalKeys({
+      env,
+      ppid: 40,
+      lookupProcess: (pid) =>
+        pid === 40 ? { pid: 40, ppid: 1, startedAt: 'S', command: 'claude' } : null,
+      lookupArgs: () => 'claude',
+    });
+    expect(harness.map((k) => k.kind)).toEqual([...envKinds, 'harness']);
+    expect(harness[2]?.key).toBe('harness:claude:40@S|env:CLAUDE_CODE_SESSION_ID=c');
   });
 });
 

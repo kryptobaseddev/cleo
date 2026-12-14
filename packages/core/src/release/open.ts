@@ -20,7 +20,8 @@
  *   - R-070 .. R-071 — post-conditions (status='pr-opened', workflow_run_url
  *     is a valid gh run URL).
  *
- * All `gh` and `git` subprocesses run with a 60s timeout per task rules.
+ * All `gh` and `git` subprocesses run with a 60s timeout per task rules,
+ * except the `--watch` wait, bounded by {@link RELEASE_WATCH_TIMEOUT_MS}.
  *
  * @task T9530
  * @epic T9494
@@ -39,12 +40,13 @@ import {
   E_INVALID_STATE,
   E_PLAN_NOT_FOUND,
   E_RELEASE_PLAN_INVALID,
+  E_RELEASE_SMOKE_MISSING,
   E_WORKFLOW_NOT_FOUND,
   ExitCode,
 } from '@cleocode/contracts/exit-codes.js';
 import { safeParseReleasePlan } from '@cleocode/contracts/release/plan.js';
+import { boundedExecOptions } from '@cleocode/paths';
 import { and, eq, notInArray } from 'drizzle-orm';
-
 import { getLogger } from '../logger.js';
 import { getProjectRoot } from '../paths.js';
 import { RELEASE_STATUSES } from '../store/schema/provenance/releases.js';
@@ -52,7 +54,13 @@ import { getDb } from '../store/sqlite.js';
 import { RELEASE_ABSORBING_STATUSES } from '../store/sync/merge/rules.js';
 import { releases } from '../store/tasks-schema.js';
 import { runGitWithLockRetry } from './engine-ops.js';
-import { decidePreflightSkips, type PreflightSkipDecision } from './preflight-skip.js';
+import {
+  decidePreflightSkips,
+  PREFLIGHT_IN_FLIGHT_WAIT_MS,
+  type PreflightSkipDecision,
+  retargetPreflightSkips,
+} from './preflight-skip.js';
+import { releaseSmokeCheck, releaseSmokeFix } from './smoke-receipt.js';
 
 const log = getLogger('release:open');
 
@@ -62,6 +70,17 @@ const log = getLogger('release:open');
 
 /** Default subprocess timeout for git/gh calls (60s per task rules). */
 const SUBPROCESS_TIMEOUT_MS = 60_000;
+
+/**
+ * Default bound on `gh run watch` under `--watch` (T14684): 120 minutes.
+ *
+ * The 60s subprocess default SIGKILLed every watch of a healthy release.
+ * `release-prepare.yml`'s longest job chain is 93 minutes of job timeouts
+ * (dispatch-preconditions 3 + preflight-test 60 + prepare 20 +
+ * cleanup-on-failure 10); the rest is runner-queue margin. A hung watch is
+ * still killed at this bound.
+ */
+export const RELEASE_WATCH_TIMEOUT_MS = 120 * 60_000;
 
 /** Relative location of the plan file. */
 const PLAN_DIR_REL = '.cleo/release';
@@ -88,6 +107,11 @@ export interface ReleaseOpenOptions {
   workflow?: string;
   /** When true, poll `gh run watch` until the run reaches a terminal state. */
   watch?: boolean;
+  /**
+   * Bound on the `--watch` wait in milliseconds. Defaults to
+   * {@link RELEASE_WATCH_TIMEOUT_MS}; size it to the dispatched workflow.
+   */
+  watchTimeoutMs?: number;
   /**
    * When true, commit the plan file to the active branch before dispatching.
    *
@@ -121,6 +145,17 @@ export interface ReleaseOpenOptions {
    */
   tasks?: string;
   /**
+   * T13825: dispatch `release-prepare` on this branch instead of the default
+   * branch — the single release PR's `release/plan-<version>` branch, which
+   * holds the plan and CHANGELOG.md in one commit on top of the default
+   * branch's HEAD. The workflow cuts `release/<version>` from it, so the bump
+   * PR carries the plan too. Implies no local plan commit; the plan must
+   * already be on `origin/<ref>` with the local plan's exact bytes. Preflight
+   * skips carry over only when the branch adds release-plan files alone
+   * ({@link retargetPreflightSkips}).
+   */
+  ref?: string;
+  /**
    * Project root override. Defaults to the canonical project root resolved
    * via {@link getProjectRoot} (walks up from `process.cwd()` for monorepo
    * subdir invocations; honours `CLEO_ROOT` / `CLEO_PROJECT_ROOT`).
@@ -145,6 +180,12 @@ export interface ReleaseOpenResult {
   /** True iff this invocation was a no-op because status was already `pr-opened`. */
   idempotent?: boolean;
   /**
+   * The run already recorded for this version, when there was one (T14077):
+   * its status and conclusion as GitHub reports them, and whether this call
+   * dispatched a new run because it failed or was cancelled.
+   */
+  priorRun?: PriorReleaseRun;
+  /**
    * Plan file sha256. Forwarded as the workflow's `plan-blob-sha256` input
    * once the same bytes are verified on the dispatch branch (T12092, T13050);
    * a dispatch never goes out without it.
@@ -157,6 +198,30 @@ export interface ReleaseOpenResult {
    */
   preflight?: PreflightSkipDecision;
 }
+
+/**
+ * The release-prepare run already recorded for a version (T14077).
+ *
+ * @task T14077
+ */
+export interface PriorReleaseRun {
+  /** The recorded `workflow_run_url`. */
+  url: string;
+  /** `queued`, `in_progress`, `completed`, …; `null` when GitHub could not be asked. */
+  status: string | null;
+  /** `success`, `failure`, `cancelled`, …; `null` while running or when unknown. */
+  conclusion: string | null;
+  /** Whether this call dispatched a new run because the recorded one failed or was cancelled. */
+  redispatched: boolean;
+}
+
+/** Conclusions of a finished run that a re-invocation dispatches again (T14077). */
+const REDISPATCH_CONCLUSIONS: ReadonlySet<string> = new Set([
+  'failure',
+  'cancelled',
+  'timed_out',
+  'startup_failure',
+]);
 
 // ---------------------------------------------------------------------------
 // Helpers — subprocess wrappers (mockable in tests)
@@ -186,21 +251,29 @@ export interface ReleaseOpenRunner {
 function makeDefaultRunner(): ReleaseOpenRunner {
   return {
     runGh: (args, cwd, timeoutMs) =>
-      execFileSync('gh', [...args], {
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: timeoutMs ?? SUBPROCESS_TIMEOUT_MS,
-        maxBuffer: 16 * 1024 * 1024,
-      }).trim(),
-    checkGhAuth: (cwd) => {
-      try {
-        execFileSync('gh', ['auth', 'status'], {
+      execFileSync(
+        'gh',
+        [...args],
+        boundedExecOptions({
           cwd,
           encoding: 'utf-8',
           stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: SUBPROCESS_TIMEOUT_MS,
-        });
+          timeout: timeoutMs ?? SUBPROCESS_TIMEOUT_MS,
+          maxBuffer: 16 * 1024 * 1024,
+        }),
+      ).trim(),
+    checkGhAuth: (cwd) => {
+      try {
+        execFileSync(
+          'gh',
+          ['auth', 'status'],
+          boundedExecOptions({
+            cwd,
+            encoding: 'utf-8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: SUBPROCESS_TIMEOUT_MS,
+          }),
+        );
         return true;
       } catch {
         return false;
@@ -378,6 +451,35 @@ function resolveLatestRunUrl(
   return null;
 }
 
+/**
+ * The status and conclusion of a recorded run (T14077), from
+ * `gh run view <id> --json status,conclusion`; `null` when the URL names no
+ * run id or GitHub cannot be asked (then the caller stays idempotent).
+ *
+ * @internal
+ */
+function readRunState(
+  url: string,
+  cwd: string,
+  runner: ReleaseOpenRunner,
+): { status: string | null; conclusion: string | null } | null {
+  const id = /\/actions\/runs\/(\d+)/.exec(url)?.[1];
+  if (id === undefined) return null;
+  try {
+    const parsed: unknown = JSON.parse(
+      runner.runGh(['run', 'view', id, '--json', 'status,conclusion'], cwd, 15_000),
+    );
+    if (parsed === null || typeof parsed !== 'object') return null;
+    const field = (name: string): string | null => {
+      const v = (parsed as Record<string, unknown>)[name];
+      return typeof v === 'string' && v.length > 0 ? v : null;
+    };
+    return { status: field('status'), conclusion: field('conclusion') };
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Helpers — DB UPDATE
 // ---------------------------------------------------------------------------
@@ -521,12 +623,16 @@ function readPlanBlobOnRemote(relPath: string, projectRoot: string, branch: stri
   }
   try {
     // No `encoding`, so this is the raw blob: the workflow hashes bytes.
-    return execFileSync('git', ['cat-file', 'blob', `origin/${branch}:${relPath}`], {
-      cwd: projectRoot,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: SUBPROCESS_TIMEOUT_MS,
-      maxBuffer: 64 * 1024 * 1024,
-    });
+    return execFileSync(
+      'git',
+      ['cat-file', 'blob', `origin/${branch}:${relPath}`],
+      boundedExecOptions({
+        cwd: projectRoot,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: SUBPROCESS_TIMEOUT_MS,
+        maxBuffer: 64 * 1024 * 1024,
+      }),
+    );
   } catch {
     return null;
   }
@@ -565,7 +671,10 @@ function commitPlanFile(planPath: string, version: string, projectRoot: string):
  *
  * Idempotency: if the row is ALREADY at `status='pr-opened'` AND has a
  * non-null `workflow_run_url`, the verb is a no-op modulo `meta.idempotent=true`
- * (returns the existing URL without re-dispatching).
+ * (returns the existing URL without re-dispatching) while that run is queued,
+ * running or succeeded. When the recorded run finished with `failure`,
+ * `cancelled`, `timed_out` or `startup_failure`, it dispatches again (T14077).
+ * Either way `priorRun` reports the recorded run's status and conclusion.
  *
  * @example
  * ```ts
@@ -596,7 +705,10 @@ export async function releaseOpen(
   // The committed-plan branch is the one that can succeed, so it is now the
   // default. `--no-commit-plan` remains for a caller who has arranged the plan
   // some other way; it is opt-OUT of the working path rather than opt-in.
-  const commitPlan = opts.commitPlan !== false;
+  const ref = opts.ref !== undefined && opts.ref !== '' ? opts.ref : undefined;
+  // T13825: a plan branch already carries the plan; a local commit would only
+  // strand it on whatever branch this checkout has.
+  const commitPlan = ref === undefined && opts.commitPlan !== false;
   const runner: ReleaseOpenRunner = runnerOverride ?? makeDefaultRunner();
 
   // ── R-050: plan file must exist + parse + schema-validate ─────────────
@@ -604,11 +716,11 @@ export async function releaseOpen(
   // branch (merged through a plan PR), so a checkout that has not pulled it
   // reads that copy instead of refusing; the guard below still checks it.
   let planLoad = loadPlanForOpen(opts.version, projectRoot);
-  let dispatchBranch: string | null = null;
+  let dispatchBranch: string | null = ref ?? null;
   /** The dispatch branch's plan bytes, when the fallback read them (reused by the guard). */
   let remotePlan: Buffer | null = null;
   if (!planLoad.success && !commitPlan && planLoad.error.code === E_PLAN_NOT_FOUND) {
-    dispatchBranch = resolveDispatchBranch(runner, projectRoot);
+    dispatchBranch ??= resolveDispatchBranch(runner, projectRoot);
     const relPath = `${PLAN_DIR_REL}/${opts.version}.plan.json`;
     const remote =
       dispatchBranch === null ? null : readPlanBlobOnRemote(relPath, projectRoot, dispatchBranch);
@@ -653,22 +765,42 @@ export async function releaseOpen(
     );
   }
 
-  // Idempotency short-circuit: already opened.
+  // Idempotency short-circuit: already opened, unless the recorded run failed
+  // or was cancelled (T14077): then it is dispatched again.
+  let priorRun: PriorReleaseRun | undefined;
   if (current.status === 'pr-opened' && current.workflowRunUrl) {
-    log.info(
-      { version: opts.version, workflowRunUrl: current.workflowRunUrl },
-      'release.open: idempotent re-invocation; status already pr-opened',
+    const state = readRunState(current.workflowRunUrl, projectRoot, runner);
+    const failed =
+      state?.status === 'completed' &&
+      state.conclusion !== null &&
+      REDISPATCH_CONCLUSIONS.has(state.conclusion);
+    priorRun = {
+      url: current.workflowRunUrl,
+      status: state?.status ?? null,
+      conclusion: state?.conclusion ?? null,
+      redispatched: failed,
+    };
+    if (!failed) {
+      log.info(
+        { version: opts.version, priorRun },
+        'release.open: idempotent re-invocation; status already pr-opened',
+      );
+      return engineSuccess<ReleaseOpenResult>({
+        version: opts.version,
+        workflowRunUrl: current.workflowRunUrl,
+        watching: false,
+        idempotent: true,
+        planBlobSha256,
+        priorRun,
+      });
+    }
+    log.warn(
+      { version: opts.version, priorRun },
+      `release.open: the recorded run concluded ${priorRun.conclusion}; dispatching again`,
     );
-    return engineSuccess<ReleaseOpenResult>({
-      version: opts.version,
-      workflowRunUrl: current.workflowRunUrl,
-      watching: false,
-      idempotent: true,
-      planBlobSha256,
-    });
   }
 
-  if (current.status !== 'planned') {
+  if (current.status !== 'planned' && priorRun?.redispatched !== true) {
     return engineError<ReleaseOpenResult>(
       E_INVALID_STATE,
       `releases.status for '${opts.version}' is '${current.status}'; expected 'planned'`,
@@ -708,6 +840,44 @@ export async function releaseOpen(
         details: { hostname: 'github.com' },
       },
     );
+  }
+
+  // ── T14250: a stable release needs a passing real-store smoke of the head
+  // the workflow checks out; this fallback path is no bypass of `cut`'s gate.
+  if (!opts.version.includes('-')) {
+    const branch = ref ?? dispatchBranch ?? resolveDispatchBranch(runner, projectRoot);
+    let head = '';
+    try {
+      head =
+        branch === null
+          ? ''
+          : runner
+              .runGh(
+                ['api', `repos/{owner}/{repo}/git/ref/heads/${branch}`, '--jq', '.object.sha'],
+                projectRoot,
+                15_000,
+              )
+              .trim();
+    } catch {
+      // handled below: an unresolved head cannot be matched to a receipt
+    }
+    const smoke = /^[0-9a-f]{40}$/.test(head)
+      ? releaseSmokeCheck([projectRoot], head)
+      : {
+          receipt: '',
+          problem: `could not resolve the head of ${branch ?? 'the dispatch branch'}`,
+        };
+    if (smoke.problem !== null) {
+      return engineError<ReleaseOpenResult>(
+        E_RELEASE_SMOKE_MISSING,
+        `The release smoke does not clear ${opts.version}: ${smoke.problem}`,
+        {
+          exitCode: ExitCode.VALIDATION_ERROR,
+          fix: head === '' ? 'gh auth status; then re-run' : releaseSmokeFix(head),
+          details: { version: opts.version, branch, head, smoke },
+        },
+      );
+    }
   }
 
   // ── R-062 (optional): commit the plan file to the active branch ───────
@@ -838,35 +1008,78 @@ export async function releaseOpen(
 
   // Skip preflight test suites whose result GitHub already holds for the
   // commit the workflow will check out (main's HEAD): the Linux shards when
-  // main's push CI for that SHA is green, the macOS shards when the nightly
-  // macOS jobs for that SHA are green. The SHA rides along as `verified-sha`,
+  // main's push CI for that SHA is green. release-prepare runs no macOS
+  // shards (T14104). The SHA rides along as `verified-sha`,
   // and the workflow ignores every skip if it checks out a different commit.
-  // Any doubt (gh error, timeout, run in progress) means the tests run.
-  const preflightBranch = dispatchBranch ?? resolveDispatchBranch(runner, projectRoot);
-  const preflight: PreflightSkipDecision =
+  // A push run still in flight is waited for (bounded, T13823); any other
+  // doubt (gh error, timeout, a run still unfinished) means the tests run.
+  // The run that proved the Linux shards rides along as `reused-ci-run`, and
+  // the workflow re-verifies it before skipping.
+  // T13825: with a plan branch, the decision is made for the default branch
+  // (where main CI ran) and carried over only if the branch adds plan files alone.
+  const preflightBranch =
+    ref === undefined
+      ? (dispatchBranch ?? resolveDispatchBranch(runner, projectRoot))
+      : resolveDispatchBranch(runner, projectRoot);
+  let preflight: PreflightSkipDecision =
     preflightBranch === null
       ? {
           verifiedSha: null,
           skipTests: false,
           testedSha: null,
-          skipMacosTests: false,
+          testedRunId: null,
           reason: 'Could not determine the dispatch branch; running every preflight suite.',
         }
       : decidePreflightSkips(
           (args, cwd, timeoutMs) => runner.runGh(args, cwd, timeoutMs),
           projectRoot,
           preflightBranch,
+          { inFlightWaitMs: PREFLIGHT_IN_FLIGHT_WAIT_MS },
         );
+  if (ref !== undefined) {
+    const runGh = (args: readonly string[], cwd: string, timeoutMs: number): string =>
+      runner.runGh(args, cwd, timeoutMs);
+    let refSha = '';
+    try {
+      refSha = runGh(
+        ['api', `repos/{owner}/{repo}/commits/${ref}`, '--jq', '.sha'],
+        projectRoot,
+        15_000,
+      ).trim();
+    } catch {
+      // handled below: an unresolved ref dispatches with every suite running
+    }
+    preflight = /^[0-9a-f]{40}$/.test(refSha)
+      ? retargetPreflightSkips(preflight, runGh, projectRoot, ref, refSha)
+      : {
+          verifiedSha: null,
+          skipTests: false,
+          testedSha: null,
+          testedRunId: null,
+          reason: `Could not resolve the HEAD of ${ref}; running every preflight suite.`,
+        };
+  }
   if (preflight.verifiedSha !== null) {
-    if (preflight.skipTests) dispatchFields.push('--field', 'skip-tests=true');
-    if (preflight.skipMacosTests) dispatchFields.push('--field', 'skip-macos-tests=true');
+    if (preflight.skipTests && preflight.testedRunId !== null) {
+      dispatchFields.push('--field', 'skip-tests=true');
+      dispatchFields.push('--field', `reused-ci-run=${preflight.testedRunId}`);
+    }
     dispatchFields.push('--field', `verified-sha=${preflight.verifiedSha}`);
     dispatchFields.push('--field', `skip-reason=${preflight.reason}`);
   }
   log.info({ version: opts.version, preflight }, 'release.open: preflight test decision');
 
   try {
-    runner.runGh(['workflow', 'run', workflow, ...dispatchFields], projectRoot);
+    runner.runGh(
+      [
+        'workflow',
+        'run',
+        workflow,
+        ...(ref === undefined ? [] : ['--ref', ref]),
+        ...dispatchFields,
+      ],
+      projectRoot,
+    );
   } catch (err) {
     return engineError<ReleaseOpenResult>(
       E_GH_NOT_AUTHENTICATED,
@@ -900,7 +1113,12 @@ export async function releaseOpen(
   if (watch) {
     try {
       // Best-effort poll — non-fatal if the run terminates before we ask.
-      runner.runGh(['run', 'watch', '--exit-status', runUrl], projectRoot);
+      // Bounded by the workflow's own length, never the 60s default (T14684).
+      runner.runGh(
+        ['run', 'watch', '--exit-status', runUrl],
+        projectRoot,
+        opts.watchTimeoutMs ?? RELEASE_WATCH_TIMEOUT_MS,
+      );
     } catch (err) {
       log.warn(
         { err: err instanceof Error ? err.message : String(err), runUrl },
@@ -915,6 +1133,7 @@ export async function releaseOpen(
     watching: watch,
     planBlobSha256,
     preflight,
+    ...(priorRun !== undefined ? { priorRun } : {}),
   });
 }
 

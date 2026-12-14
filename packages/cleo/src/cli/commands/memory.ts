@@ -42,8 +42,9 @@
  * @epic T4763 T627
  */
 
-import { runConsolidation } from '@cleocode/core/memory/brain-lifecycle';
+import { existsSync, readFileSync } from 'node:fs';
 import { getDreamStatus, triggerManualDream } from '@cleocode/core/memory/dream-cycle';
+import { runLockedConsolidation } from '@cleocode/core/memory/dream-lock';
 import { importMemoryFiles } from '@cleocode/core/memory/import-from-provider.js';
 import { getTierStats, scanDuplicateEntries, setEntryTier } from '@cleocode/core/memory/public-api';
 import { streamMemoryWatchEvents } from '@cleocode/core/memory/watch-stream.js';
@@ -51,6 +52,8 @@ import { getProjectRoot } from '@cleocode/core/project-scope';
 import { getBrainDb } from '@cleocode/core/store/memory-sqlite';
 import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
+import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
+import { negatedFlag } from '../lib/negated-flag.js';
 import { CLEO_DIR_NAME, MIGRATE_MEMORY_HASHES_JSON } from '../paths.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
@@ -147,12 +150,32 @@ const storeCommand = defineCommand({
   },
 });
 
+/**
+ * `tables` for `memory find`: the `--type` table, or every BRAIN table, plus
+ * the docs store with `--docs` (`--type doc` is the docs store alone, T14152).
+ * With no `--type` the docs store is a default source (T14197: its full-text
+ * index answers in milliseconds); `--no-docs` leaves it out.
+ */
+function findTables(memType: string | undefined, docs: boolean): { tables?: string[] } {
+  const byType: Record<string, string> = {
+    decision: 'decisions',
+    pattern: 'patterns',
+    learning: 'learnings',
+    observation: 'observations',
+    doc: 'docs',
+  };
+  const tables = memType === undefined ? [] : [byType[memType] ?? memType];
+  if (!docs) return tables.length > 0 ? { tables } : {};
+  const brain = tables.length > 0 ? tables : ['decisions', 'patterns', 'learnings', 'observations'];
+  return { tables: [...new Set([...brain, 'docs'])] };
+}
+
 /** cleo memory find — search BRAIN memory (all tables, or filter by --type) */
 const findCommand = defineCommand({
   meta: {
     name: 'find',
     description:
-      'Search BRAIN memory (all tables, or filter by --type decision|pattern|learning|observation)',
+      'Search BRAIN memory (all tables, or filter by --type decision|pattern|learning|observation|lesson|doc); --docs adds current docs ranked with the BRAIN hits',
   },
   args: {
     query: {
@@ -163,7 +186,12 @@ const findCommand = defineCommand({
     type: {
       type: 'string',
       description:
-        'Filter by memory type: decision, pattern, learning, or observation (default: all)',
+        'Filter by memory type: decision, pattern, learning, observation, lesson (both brains), or doc (default: all BRAIN tables)',
+    },
+    docs: {
+      type: 'boolean',
+      description:
+        'Search the docs store too: current docs only (a superseded match surfaces its current doc), ranked with the BRAIN hits (T14152). On by default without --type or --agent; --no-docs leaves it out (T14197)',
     },
     history: {
       type: 'boolean',
@@ -183,7 +211,7 @@ const findCommand = defineCommand({
     },
     limit: {
       type: 'string',
-      description: 'Maximum results',
+      description: 'Maximum results (0 = every match)',
     },
     // T418: agent filter for per-agent mental model retrieval
     agent: {
@@ -201,10 +229,10 @@ const findCommand = defineCommand({
 
     if (
       memType !== undefined &&
-      !['decision', 'pattern', 'learning', 'observation'].includes(memType)
+      !['decision', 'pattern', 'learning', 'observation', 'lesson', 'doc'].includes(memType)
     ) {
       cliError(
-        `Unknown memory type: ${memType}. Use decision, pattern, learning, or observation.`,
+        `Unknown memory type: ${memType}. Use decision, pattern, learning, observation, lesson, or doc.`,
         'E_VALIDATION',
         { name: 'E_VALIDATION' },
       );
@@ -219,7 +247,20 @@ const findCommand = defineCommand({
       return;
     }
 
-    if (memType === 'pattern' && !args.history) {
+    if (memType === 'lesson') {
+      // T14321: lessons are observations in either brain, matched on rule and why.
+      await dispatchFromCli(
+        'query',
+        'memory',
+        'find',
+        {
+          query,
+          limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
+          lessons: true,
+        },
+        { command: 'memory', operation: 'memory.find' },
+      );
+    } else if (memType === 'pattern' && !args.history && !args.docs) {
       await dispatchFromCli(
         'query',
         'memory',
@@ -231,7 +272,7 @@ const findCommand = defineCommand({
         },
         { command: 'memory', operation: 'memory.find' },
       );
-    } else if (memType === 'learning' && !args.history) {
+    } else if (memType === 'learning' && !args.history && !args.docs) {
       await dispatchFromCli(
         'query',
         'memory',
@@ -254,10 +295,12 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           includeHistory: args.history,
-          ...(memType === 'pattern' && { tables: ['patterns'] }),
-          ...(memType === 'learning' && { tables: ['learnings'] }),
-          ...(memType === 'decision' && { tables: ['decisions'] }),
-          ...(memType === 'observation' && { tables: ['observations'] }),
+          // T14197: docs are a default source of an untyped, agent-free search.
+          ...findTables(
+            memType,
+            args.docs === true ||
+              (memType === undefined && args.agent === undefined && !negatedFlag(args, 'docs')),
+          ),
           // T418: forward agent filter when provided
           ...(args.agent !== undefined && { agent: args.agent }),
         },
@@ -315,7 +358,7 @@ const observeCommand = defineCommand({
     type: {
       type: 'string',
       description:
-        'Category: discovery (found something new), decision (choice made), bugfix (bug found/fixed), refactor (code restructured), feature (feature added), change (general change), diary (journal entry), session-summary (end-of-session recap auto-created by cleo session end)',
+        'Category: discovery (found something new), decision (choice made), bugfix (bug found/fixed), refactor (code restructured), feature (feature added), change (general change), diary (journal entry), session-summary (end-of-session recap auto-created by cleo session end), lesson (--title is the one-line rule, the text is why; defaults to --scope global)',
     },
     agent: {
       type: 'string',
@@ -332,6 +375,11 @@ const observeCommand = defineCommand({
       description:
         'SHA-256 of an attachment to link to this observation (comma-separated for multiple)',
     },
+    scope: {
+      type: 'string',
+      description:
+        'Store to write: project (default) or global (the main brain, synced across your devices)',
+    },
   },
   async run({ args }) {
     await dispatchFromCli(
@@ -346,6 +394,7 @@ const observeCommand = defineCommand({
         sourceType: (args['source-type'] as string | undefined) ?? 'manual',
         // T799: pass attachment refs
         ...(args.attach !== undefined && { attach: args.attach }),
+        ...(args.scope !== undefined && { scope: args.scope }),
       },
       { command: 'memory', operation: 'memory.observe' },
     );
@@ -519,6 +568,11 @@ const decisionStoreCommand = defineCommand({
       type: 'string',
       description: 'Who originated this decision: owner | council | agent (default: agent)',
     },
+    scope: {
+      type: 'string',
+      description:
+        'Store to write: project (default) or global (the main brain, synced across your devices)',
+    },
     json: {
       type: 'boolean',
       description: 'Output as JSON',
@@ -541,6 +595,7 @@ const decisionStoreCommand = defineCommand({
           confirmationState: args['confirmation-state'],
         }),
         ...(args['decided-by'] !== undefined && { decidedBy: args['decided-by'] }),
+        ...(args.scope !== undefined && { scope: args.scope }),
       },
       { command: 'memory', operation: 'memory.decision.store' },
     );
@@ -1070,40 +1125,78 @@ const codeForMemoryCommand = defineCommand({
   },
 });
 
-/** cleo memory consolidate — run the full brain consolidation pipeline on demand */
+/**
+ * cleo memory consolidate — run the full brain consolidation pipeline on
+ * demand. Destructive, so a bare run refuses and writes nothing; `--apply`
+ * runs it (T13058).
+ */
 const consolidateCommand = defineCommand({
   meta: {
     name: 'consolidate',
     description:
-      'Run the full brain consolidation pipeline: dedup, quality recompute, tier promotion, ' +
-      'contradiction detection, soft eviction, graph strengthening, summary generation. ' +
-      'Equivalent to the session-end sleep-time consolidation but triggered on demand.',
+      'DESTRUCTIVE: runs the full brain consolidation pipeline (Dream A) on the live BRAIN ' +
+      'store now: dedup, quality recompute, tier promotion, contradiction detection, ' +
+      'soft eviction, graph strengthening, summary generation. It deduplicates and evicts ' +
+      'memory rows (some hard-deleted, the deletions synced) and rewrites scores, tiers ' +
+      'and edges. Not undoable. A bare run refuses and writes nothing: pass --apply to ' +
+      'run it. Take `cleo backup add` first.',
   },
-  args: {},
-  async run() {
+  args: {
+    apply: {
+      type: 'boolean',
+      description:
+        'Run the destructive consolidation pipeline (deletes and evicts memory rows, ' +
+        'rewrites scores and edges). Without --apply the command refuses.',
+      default: false,
+    },
+  },
+  async run({ args }) {
     const root = getProjectRoot();
 
+    // T13058: consolidation deletes and rewrites live memory, so it never runs by default.
+    if (!args.apply) {
+      cliError(
+        'cleo memory consolidate is destructive: it deduplicates and evicts memory rows (some hard-deleted, the deletions synced) and rewrites scores, tiers and edges. Nothing was run. Pass --apply to run it (take `cleo backup add` first).',
+        'E_VALIDATION',
+        { name: 'E_VALIDATION' },
+      );
+      process.exitCode = 1;
+      return;
+    }
+
     try {
-      const result = await runConsolidation(root);
+      const result = await runLockedConsolidation(root, null, 'session_end');
       cliOutput(result, { command: 'memory-consolidate', operation: 'memory.consolidate' });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      cliError(`Memory consolidation failed: ${message}`, 'E_INTERNAL', { name: 'E_INTERNAL' });
-      process.exit(1);
+      // T14748: keep a CleoError's code, name and fix (e.g. E_BRAIN_STORE_MISSING).
+      const typed = asCleoErrorLike(err);
+      cliError(
+        `Memory consolidation failed: ${message}`,
+        typed ? typed.code : 'E_INTERNAL',
+        typed ? { name: cleoErrorCodeName(typed), fix: typed.fix } : { name: 'E_INTERNAL' },
+      );
+      process.exit(typed ? typed.code : 1);
     }
   },
 });
 
-/** cleo memory dream — manually trigger the full dream cycle including STDP plasticity (T628) */
+/**
+ * cleo memory dream — manually trigger the full dream cycle including STDP
+ * plasticity (T628). Destructive, so a bare run refuses: `--apply` runs it,
+ * `--status` only reads (T14237).
+ */
 const dreamCommand = defineCommand({
   meta: {
     name: 'dream',
     description:
-      'Manually trigger the full auto-dream cycle: consolidation pipeline including ' +
-      'R-STDP reward backfill (Step 9a), STDP plasticity (Step 9b), and homeostatic ' +
-      'decay (Step 9c). Equivalent to autonomous nightly consolidation but ' +
-      'triggered on demand. Idempotent — safe to run multiple times. ' +
-      'Use --status to check engine liveness without triggering consolidation.',
+      'DESTRUCTIVE: runs the full auto-dream consolidation cycle on the live BRAIN ' +
+      'store now, bypassing its thresholds and cooldown. It deduplicates and evicts ' +
+      'memory rows, hard-deleting some and syncing their deletions to other devices, ' +
+      'and rewrites quality scores, tiers and graph edge weights (R-STDP reward ' +
+      'backfill, STDP plasticity, homeostatic decay). Not undoable. A bare run refuses ' +
+      'and writes nothing: pass --apply to run it, or --status to check engine ' +
+      'liveness read-only. Take `cleo backup add` first.',
   },
   args: {
     status: {
@@ -1112,7 +1205,17 @@ const dreamCommand = defineCommand({
         'Return engine liveness status as JSON instead of triggering a dream cycle. ' +
         'Fields: lastConsolidatedAt, observationsSinceLastConsolidation, ' +
         'idleMinutesSinceLastRetrieval, tickLoopAlive, lastTickAt, dreamInFlight, ' +
-        'lastError, isOverdue. Exits with code 1 when isOverdue=true.',
+        'lastError, isOverdue, autoDreamEnabled (brain.dream.auto) and ' +
+        'autoDreamSkippedReason (why automatic runs are skipped, or null). Read-only: ' +
+        'exits 0 and reports an overdue cycle in isOverdue; exits 1 only when the ' +
+        'status cannot be read.',
+      default: false,
+    },
+    apply: {
+      type: 'boolean',
+      description:
+        'Run the destructive dream cycle (deletes and evicts memory rows, rewrites ' +
+        'scores and edges). Without --apply or --status the command refuses.',
       default: false,
     },
   },
@@ -1122,15 +1225,26 @@ const dreamCommand = defineCommand({
     if (args.status) {
       try {
         const status = await getDreamStatus(root);
+        // T13058: a status read reports overdue in the payload and exits 0; with
+        // brain.dream.auto off nothing consolidates on its own, so overdue is the
+        // expected state, not an error.
         cliOutput(status, { command: 'memory-dream-status', operation: 'memory.dream.status' });
-        if (status.isOverdue) {
-          process.exit(1);
-        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         cliError(`Dream status check failed: ${message}`, 'E_INTERNAL', { name: 'E_INTERNAL' });
         process.exit(1);
       }
+      return;
+    }
+
+    // T14237: the cycle deletes and rewrites live memory, so it never runs by default.
+    if (!args.apply) {
+      cliError(
+        'cleo memory dream is destructive: it deduplicates and evicts memory rows (some hard-deleted, the deletions synced) and rewrites scores, tiers and edges. Nothing was run. Pass --apply to run it (take `cleo backup add` first), or --status to check engine liveness.',
+        'E_VALIDATION',
+        { name: 'E_VALIDATION' },
+      );
+      process.exitCode = 1;
       return;
     }
 
@@ -1190,6 +1304,275 @@ const reflectCommand = defineCommand({
       const message = err instanceof Error ? err.message : String(err);
       cliError(`Reflect failed: ${message}`, 'E_INTERNAL', { name: 'E_INTERNAL' });
       process.exit(1);
+    }
+  },
+});
+
+/**
+ * `cleo memory quarantine-auto-rows` — reversible quarantine of auto-generated
+ * rows (dispatch traces, Doc attached records, task stubs) in the project and
+ * global brains (T13951, owner decision D11179).
+ *
+ * Dry run by default. `--apply` needs `--expect` with every count from the
+ * approved dry run; `--restore <receipt>` reverses an apply. See
+ * `packages/core/src/memory/auto-row-quarantine.ts` for the safety contract.
+ */
+const quarantineAutoRowsCommand = defineCommand({
+  meta: {
+    name: 'quarantine-auto-rows',
+    description:
+      'Report (default), quarantine (--apply --expect … --expect-digest …) or restore (--restore <receipt>) ' +
+      'auto-generated BRAIN rows: dispatch traces, Doc attached records and task stubs. ' +
+      'Sets invalid_at only; nothing is deleted.',
+  },
+  args: {
+    apply: {
+      type: 'boolean',
+      description: 'Quarantine the matched rows (requires --expect and --expect-digest)',
+    },
+    expect: {
+      type: 'string',
+      description:
+        'Counts from the approved dry run: project:patterns=N,project:observations=N,global:patterns=N,global:observations=N',
+    },
+    'expect-digest': {
+      type: 'string',
+      description: 'Id-set digest from the approved dry run',
+    },
+    restore: {
+      type: 'string',
+      description: 'Restore the rows recorded in this receipt file',
+    },
+  },
+  async run({ args }) {
+    const output = {
+      command: 'memory-quarantine-auto-rows',
+      operation: 'memory.quarantine-auto-rows',
+    };
+    const restore = typeof args.restore === 'string' ? args.restore : undefined;
+    const expectText = typeof args.expect === 'string' ? args.expect : undefined;
+    const expectDigest =
+      typeof args['expect-digest'] === 'string' ? args['expect-digest'] : undefined;
+    if (restore !== undefined && args.apply) {
+      cliError('--restore and --apply cannot be combined', 6, { name: 'E_INVALID_INPUT' });
+      return;
+    }
+    if (!args.apply && (expectText !== undefined || expectDigest !== undefined)) {
+      cliError('--expect and --expect-digest only apply with --apply', 6, {
+        name: 'E_INVALID_INPUT',
+      });
+      return;
+    }
+    const root = getProjectRoot();
+    const q = await import('@cleocode/core/memory/auto-row-quarantine');
+    const now = new Date();
+    const receiptPath = q.defaultQuarantineReceiptPath(root, now.toISOString());
+    try {
+      const stores = await q.openQuarantineStores(root);
+      if (restore !== undefined) {
+        const restored = await q.restoreAutoRowQuarantine(stores, restore);
+        cliOutput({ receipt: restore, restored }, output);
+        return;
+      }
+      if (!args.apply) {
+        const { counts, predicates, digest } = q.planAutoRowQuarantine(stores);
+        cliOutput({ dryRun: true, counts, digest, predicates }, output);
+        return;
+      }
+      if (expectText === undefined || expectDigest === undefined) {
+        cliError('--apply needs --expect and --expect-digest from the approved dry run', 6, {
+          name: 'E_INVALID_INPUT',
+        });
+        return;
+      }
+      const expect = q.parseQuarantineExpect(expectText);
+      const receipt = await q.applyAutoRowQuarantine(stores, expect, expectDigest, receiptPath, {
+        now,
+      });
+      cliOutput({ receipt: receiptPath, ...receipt, ids: undefined }, output);
+    } catch (err) {
+      const code = err instanceof q.AutoRowQuarantineError ? err.code : 'E_QUARANTINE';
+      // An interrupted apply leaves its receipt; name it so --restore needs no search.
+      const details = existsSync(receiptPath) ? { receiptPath } : undefined;
+      cliError(err instanceof Error ? err.message : String(err), 6, { name: code, details });
+    }
+  },
+});
+
+/**
+ * `cleo memory supersede-rollback <receipt>` — reverse a consolidation dedup or
+ * summary run from its receipt (T13061): superseded observations get their
+ * pre-run state back and the summaries the run created are deleted. See
+ * `packages/core/src/memory/observation-supersede.ts`.
+ */
+const supersedeRollbackCommand = defineCommand({
+  meta: {
+    name: 'supersede-rollback',
+    description:
+      'Reverse a consolidation dedup or summary run from its receipt (.cleo/backups/brain-supersede/*.json): ' +
+      'superseded observations get their pre-run state back and created summaries are deleted. Idempotent.',
+  },
+  args: {
+    receipt: {
+      type: 'positional',
+      description: 'Receipt file the run wrote',
+      required: true,
+    },
+  },
+  async run({ args }) {
+    const output = { command: 'memory-supersede-rollback', operation: 'memory.supersede-rollback' };
+    const s = await import('@cleocode/core/memory/observation-supersede');
+    try {
+      const result = await s.rollbackObservationSupersede(getProjectRoot(), String(args.receipt));
+      cliOutput({ receipt: String(args.receipt), ...result }, output);
+    } catch (err) {
+      const code = err instanceof s.ObservationSupersedeError ? err.code : 'E_SUPERSEDE';
+      cliError(err instanceof Error ? err.message : String(err), 6, { name: code });
+    }
+  },
+});
+
+/**
+ * `cleo memory contradiction-rollback <receipt>` — reverse a consolidation
+ * contradiction-penalty run from its receipt (T13060): each penalised pair's
+ * `contradicts` edges are marked reversed (kept, so the pair is never
+ * penalised again) and the penalised entry's quality comes
+ * back. See `packages/core/src/memory/contradiction-penalty.ts`.
+ */
+const contradictionRollbackCommand = defineCommand({
+  meta: {
+    name: 'contradiction-rollback',
+    description:
+      'Reverse a consolidation contradiction-penalty run from its receipt (.cleo/backups/brain-contradiction/*.json): ' +
+      "each pair's contradicts edges are marked reversed, so it is never penalised again, and the penalised entry's quality comes back. Idempotent.",
+  },
+  args: {
+    receipt: {
+      type: 'positional',
+      description: 'Receipt file the run wrote',
+      required: true,
+    },
+  },
+  async run({ args }) {
+    const output = {
+      command: 'memory-contradiction-rollback',
+      operation: 'memory.contradiction-rollback',
+    };
+    const c = await import('@cleocode/core/memory/contradiction-penalty');
+    try {
+      const result = await c.rollbackContradictionPenalties(getProjectRoot(), String(args.receipt));
+      cliOutput({ receipt: String(args.receipt), ...result }, output);
+    } catch (err) {
+      const code = err instanceof c.ContradictionPenaltyError ? err.code : 'E_CONTRADICTION';
+      cliError(err instanceof Error ? err.message : String(err), 6, { name: code });
+    }
+  },
+});
+
+/**
+ * `cleo memory import-lessons` — one-time import of a Claude Code memory
+ * directory as BRAIN lessons (T13949 part (c), owner decision D11181).
+ *
+ * Dry run by default: lists each lesson (rule, source file, content hash) and
+ * each skipped file with its reason, plus the plan digest. `--apply` needs
+ * `--expect-digest` from the approved dry run and writes a receipt first. See
+ * `packages/core/src/memory/lessons-import.ts`.
+ */
+const importLessonsCommand = defineCommand({
+  meta: {
+    name: 'import-lessons',
+    description:
+      'Plan (default) or apply (--apply --expect-digest …) a one-time import of a Claude Code memory directory ' +
+      'as lessons in the main brain: feedback and project memories become lessons (description = rule, body = why), ' +
+      'with source provenance per row. Never deletes or edits a source file.',
+  },
+  args: {
+    from: {
+      type: 'string',
+      description: 'Memory directory (default: ~/.claude/projects/<this project root>/memory)',
+    },
+    apply: {
+      type: 'boolean',
+      description: 'Write the planned lessons (requires --expect-digest)',
+    },
+    'expect-digest': {
+      type: 'string',
+      description: 'Plan digest from the approved dry run',
+    },
+    exclude: {
+      type: 'string',
+      description: 'Comma-separated memory file names to leave out (applied before the digest)',
+    },
+    'exclude-from': {
+      type: 'string',
+      description: 'File listing memory file names to leave out, one per line (# comments)',
+    },
+  },
+  async run({ args }) {
+    const output = { command: 'memory-import-lessons', operation: 'memory.import-lessons' };
+    const exclude = [
+      ...(typeof args.exclude === 'string' ? args.exclude.split(',') : []),
+      ...(typeof args['exclude-from'] === 'string'
+        ? readFileSync(args['exclude-from'], 'utf-8').split('\n')
+        : []),
+    ]
+      .map((line) => line.replace(/#.*$/, '').trim())
+      .filter((line) => line.length > 0);
+    const expectDigest =
+      typeof args['expect-digest'] === 'string' ? args['expect-digest'] : undefined;
+    if (!args.apply && expectDigest !== undefined) {
+      cliError('--expect-digest only applies with --apply', 6, { name: 'E_INVALID_INPUT' });
+      return;
+    }
+    const root = getProjectRoot();
+    const lessons = await import('@cleocode/core/memory/lessons-import');
+    const sourceDir =
+      typeof args.from === 'string' ? args.from : lessons.defaultLessonImportDir(root);
+    try {
+      if (!args.apply) {
+        const plan = lessons.planLessonImport(sourceDir, { exclude });
+        cliOutput(
+          {
+            dryRun: true,
+            sourceDir: plan.sourceDir,
+            digest: plan.digest,
+            excluded: exclude,
+            lessons: plan.candidates.length,
+            globalLessons: plan.candidates.filter((c) => c.scope === 'global').length,
+            projectLessons: plan.candidates.filter((c) => c.scope === 'project').length,
+            skipped: plan.skipped.length,
+            candidates: plan.candidates.map(({ text: _text, ...rest }) => rest),
+            skippedFiles: plan.skipped,
+          },
+          output,
+        );
+        return;
+      }
+      if (expectDigest === undefined) {
+        cliError('--apply needs --expect-digest from the approved dry run', 6, {
+          name: 'E_INVALID_INPUT',
+        });
+        return;
+      }
+      const now = new Date();
+      const receiptPath = lessons.defaultLessonImportReceiptPath(root, now.toISOString());
+      const receipt = await lessons.applyLessonImport(root, sourceDir, expectDigest, receiptPath, {
+        exclude,
+        now,
+      });
+      cliOutput(
+        {
+          receipt: receiptPath,
+          digest: receipt.digest,
+          stored: receipt.written.filter((w) => w.stored).length,
+          alreadyPresent: receipt.written.filter((w) => !w.stored).length,
+          written: receipt.written,
+        },
+        output,
+      );
+    } catch (err) {
+      const code = err instanceof lessons.LessonImportError ? err.code : 'E_LESSON_IMPORT';
+      cliError(err instanceof Error ? err.message : String(err), 6, { name: code });
     }
   },
 });
@@ -1335,7 +1718,9 @@ const dedupScanCommand = defineCommand({
     apply: {
       type: 'boolean',
       description:
-        'Run full consolidation to merge duplicates (calls cleo memory consolidate internally)',
+        'DESTRUCTIVE: run the full consolidation pipeline (cleo memory consolidate --apply) ' +
+        'to merge duplicates; it also evicts and hard-deletes memory rows. Without --apply ' +
+        'the scan only reports and writes nothing.',
     },
   },
   async run({ args }) {
@@ -1348,7 +1733,7 @@ const dedupScanCommand = defineCommand({
 
       // Optionally merge duplicates via the consolidation pipeline
       if (args.apply) {
-        const result = await runConsolidation(root);
+        const result = await runLockedConsolidation(root, null, 'session_end');
         cliOutput(
           {
             totalDuplicateRows,
@@ -1404,7 +1789,9 @@ const importCommand = defineCommand({
         projectRoot,
         cleoDirName: CLEO_DIR_NAME,
         hasheFileName: MIGRATE_MEMORY_HASHES_JSON,
-        dispatch: dispatchFromCli,
+        // dispatchRaw: one failing (or duplicate) entry must not print an
+        // envelope or exit the whole import (T13949).
+        dispatch: dispatchRaw,
       });
 
       cliOutput(
@@ -2128,6 +2515,36 @@ const diaryWriteCommand = makeMemorySubcommand({
 });
 
 /**
+ * cleo memory lessons — T13949 (D11181).
+ *
+ * The curated lessons index: current `lesson` observations (one-line rule plus
+ * why), newest first, superseded lessons hidden. Reads the project brain, the
+ * global main brain, or both.
+ */
+const lessonsCommand = makeMemorySubcommand({
+  name: 'lessons',
+  description:
+    'List lessons (one-line rule + why) newest first, superseded hidden. Write one with: cleo memory observe "<why>" --type lesson --title "<rule>"',
+  args: {
+    scope: {
+      type: 'string',
+      description: 'Store to read: project, global (the main brain) or all (default)',
+    },
+    limit: {
+      type: 'string',
+      description: 'Maximum number of lessons to return (default: 50).',
+    },
+  },
+  gateway: 'query',
+  operation: 'lessons',
+  output: { command: 'memory-lessons', operation: 'memory.lessons' },
+  paramBuilder: (args) => ({
+    ...(args['scope'] !== undefined && { scope: args['scope'] as string }),
+    ...(args['limit'] !== undefined && { limit: parseInt(args['limit'] as string, 10) }),
+  }),
+});
+
+/**
  * cleo memory diary — group command hosting read / write subcommands (T1006).
  */
 const diaryCommand = defineCommand({
@@ -2358,6 +2775,11 @@ export const memoryCommand = defineCommand({
     reflect: reflectCommand,
     'dedup-scan': dedupScanCommand,
     'prune-stubs': pruneStubsCommand,
+    lessons: lessonsCommand,
+    'quarantine-auto-rows': quarantineAutoRowsCommand,
+    'supersede-rollback': supersedeRollbackCommand,
+    'contradiction-rollback': contradictionRollbackCommand,
+    'import-lessons': importLessonsCommand,
     'prune-traits': pruneTraitsCommand,
     'set-trait-scope': setTraitScopeCommand,
     import: importCommand,

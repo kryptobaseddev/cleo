@@ -14,17 +14,19 @@
  * T527: Removed duplicate session observeBrain writes — session data already
  *       lives in the sessions table; writing it again to brain_observations
  *       was pure noise.
- * T549 Wave 3-E: Fire-and-forget sleep-time consolidation on session end.
- *       Priority 5.
- * T554: Fire-and-forget LLM reflector on session end. Runs at priority 4
- *       (after consolidation at priority 5) to synthesize final session knowledge.
+ * T549 Wave 3-E: Session-end sleep-time consolidation. T13058 (D11255)
+ *       removed it: it ran the destructive Dream A pipeline on every session
+ *       end, outside the `brain.dream.auto` switch. Consolidation now runs
+ *       only through `checkAndDream` (switch-gated) or the manual verbs.
+ * T554: Fire-and-forget LLM reflector on session end (priority 4).
  * T732: Write `transcript_pending_extraction` tombstone on session end (priority 3).
  *       Runs after reflector so it is the last scheduled operation. Records the
  *       session JSONL path so `cleo transcript scan --pending` can list queued work.
  * T1263: Append session journal entry at priority 2 (last in pipeline).
- *        Absorbs T1262 session-end hook: calls scanBrainNoise and embeds
- *        doctorSummary in each session_end journal entry.
  *        MUST use `await` (not setImmediate) — process exits after this hook.
+ *        T14120: it no longer runs scanBrainNoise (the T1262 absorption): the
+ *        scan's whole-graph query held session end for ~120 s on a 1.4 GB
+ *        store to fill `doctorSummary`, which nothing reads.
  */
 
 import { hooks } from '../registry.js';
@@ -98,37 +100,6 @@ export async function handleSessionEnd(
 }
 
 /**
- * Handle SessionEnd — fire-and-forget sleep-time memory consolidation.
- *
- * T549 Wave 3-E: Runs the full consolidation pipeline (dedup, quality recompute,
- * tier promotion, contradiction detection, soft eviction, graph strengthening,
- * summary generation) in the background.
- *
- * Uses setImmediate to yield control so the session end flow completes before
- * consolidation begins. Consolidation errors are caught and logged to console.warn
- * — they MUST NOT block session end or throw to callers.
- *
- * Registered at priority 5. Priorities order the handler list only; dispatch
- * runs all SessionEnd handlers concurrently (see the NOTE at registration).
- */
-export async function handleSessionEndConsolidation(
-  projectRoot: string,
-  _payload: SessionEndPayload,
-): Promise<void> {
-  // Schedule consolidation to run after the current event loop turn.
-  // This ensures the session end response reaches the caller before
-  // consolidation begins, matching the "sleep-time compute" pattern.
-  setImmediate(async () => {
-    try {
-      const { runConsolidation } = await import('../../memory/brain-lifecycle.js');
-      await runConsolidation(projectRoot);
-    } catch (err) {
-      console.warn('[consolidation] Session-end consolidation failed:', err);
-    }
-  });
-}
-
-/**
  * Handle SessionEnd — fire-and-forget LLM Observer compression.
  *
  * T740: GAP-6 fix — Observer was only triggered on task completion when
@@ -136,9 +107,9 @@ export async function handleSessionEndConsolidation(
  * never got compression. This hook runs Observer unconditionally at session end
  * with a threshold override of 1, ensuring even short sessions get compressed.
  *
- * Priority 4.5 (between consolidation at 5 and reflector at 4) so Observer
- * compresses the raw observations before Reflector synthesizes patterns/learnings
- * from them. This matches the intended pipeline order.
+ * Priority 4.5 (before the reflector at 4) so Observer compresses the raw
+ * observations before Reflector synthesizes patterns/learnings from them.
+ * This matches the intended pipeline order.
  *
  * Uses setImmediate to yield control before the LLM call. Errors are caught
  * and logged — they MUST NOT block session end or throw to callers.
@@ -162,13 +133,13 @@ export async function handleSessionEndObserver(
 /**
  * Handle SessionEnd — fire-and-forget LLM reflector synthesis.
  *
- * T554: Runs the Reflector after the consolidation pass (priority 5) to
- * synthesize session observations into durable patterns and learnings.
+ * T554: Runs the Reflector to synthesize session observations into durable
+ * patterns and learnings.
  *
  * Uses setImmediate to yield control before the LLM call. Errors are caught
  * and logged — they MUST NOT block session end or throw to callers.
  *
- * Priority 4 ensures this runs after consolidation (priority 5).
+ * Priority 4 orders it after the observer (4.5).
  */
 export async function handleSessionEndReflector(
   projectRoot: string,
@@ -230,14 +201,14 @@ export async function handleSessionEndTranscriptSchedule(
 /**
  * Handle SessionEnd — append a session journal entry to `.cleo/session-journals/`.
  *
- * T1263 PSYCHE E6: Writes a `session_end` JSONL entry capturing session metadata
- * and the compact result of `scanBrainNoise` (T1262 absorption).
+ * T1263 PSYCHE E6: Writes a `session_end` JSONL entry capturing session metadata.
+ * It runs no brain scan (T14120: the scan held session end for ~120 s).
  *
  * **MUST use synchronous `await`** — this hook runs at priority 2, immediately
  * before process.exit. Using `setImmediate` here would silently drop the write.
  *
  * Runs at priority 2 — the last synchronous hook in the session-end pipeline,
- * alongside consolidation, observer, reflector and transcript scheduling
+ * alongside observer, reflector and transcript scheduling
  * (dispatch runs SessionEnd handlers concurrently, so none is guaranteed to
  * have finished first).
  */
@@ -250,28 +221,6 @@ export async function handleSessionEndJournal(
       '@cleocode/contracts/session-journal.js'
     );
     const { appendSessionJournalEntry } = await import('../../sessions/session-journal.js');
-
-    // Run brain-noise scan (T1262 absorption) — best-effort
-    let doctorSummary:
-      | {
-          isClean: boolean;
-          findingsCount: number;
-          patterns: string[];
-          totalScanned: number;
-        }
-      | undefined;
-    try {
-      const { scanBrainNoise } = await import('../../memory/brain-doctor.js');
-      const scanResult = await scanBrainNoise(projectRoot);
-      doctorSummary = {
-        isClean: scanResult.isClean,
-        findingsCount: scanResult.findings.length,
-        patterns: scanResult.findings.map((f) => f.pattern),
-        totalScanned: scanResult.totalScanned,
-      };
-    } catch {
-      // scanBrainNoise failures must never block journal write
-    }
 
     // Detect agent identifier from environment
     const agentIdentifier =
@@ -286,7 +235,6 @@ export async function handleSessionEndJournal(
       providerId: payload.providerId,
       duration: payload.duration,
       tasksCompleted: payload.tasksCompleted,
-      ...(doctorSummary !== undefined ? { doctorSummary } : {}),
     });
   } catch {
     // Journal write must never block session end — silently swallow
@@ -313,15 +261,9 @@ hooks.register({
 // not execution — a handler can never rely on another having finished. The
 // session-end SQLite snapshot is therefore NOT a hook: `endSession` calls
 // `snapshotAfterSessionEnd` itself, after the session is persisted.
-hooks.register({
-  id: 'consolidation-session-end',
-  event: 'SessionEnd',
-  handler: handleSessionEndConsolidation,
-  priority: 5,
-});
+// T13058 (D11255): no SessionEnd handler runs consolidation (Dream A).
 
-// T740: Priority 4.5 runs AFTER consolidation (priority 5) and BEFORE
-// reflector (priority 4). Observer compresses raw observations so Reflector
+// T740: Priority 4.5 runs BEFORE reflector (priority 4). Observer compresses raw observations so Reflector
 // sees the compressed form, matching the intended pipeline order.
 // Threshold override = 1: Observer fires unconditionally (even < 10 obs).
 hooks.register({
@@ -353,7 +295,6 @@ hooks.register({
 
 // Priority 2 — T1263: append session journal entry LAST in the pipeline.
 // MUST use await (not setImmediate) — process exits after this hook fires.
-// Absorbs T1262 session-end doctor integration: embeds scanBrainNoise result.
 hooks.register({
   id: 'journal-session-end',
   event: 'SessionEnd',

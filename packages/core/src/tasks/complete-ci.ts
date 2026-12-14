@@ -30,7 +30,7 @@
 
 import type { AcRow, Task, VerificationGate } from '@cleocode/contracts';
 import type { EngineResult } from '../engine-result.js';
-import { readCiSatisfies } from '../release/ci-evidence.js';
+import { readCiSatisfies, TARGETED_RUN_COVERAGE } from '../release/ci-evidence.js';
 import type { GateVerifyParams, GateVerifyResult } from '../validation/engine-ops.js';
 import {
   type MergeProbeDeps,
@@ -94,6 +94,13 @@ export type MergedCiOutcome =
       kind: 'ci-red';
       /** Why the CI does not hold. */
       reason: string;
+      /**
+       * T14831: true when every required-check evaluation behind the refusal
+       * (the PR head's, and the merge commit's when consulted) found no
+       * required check at all. Structured, from the validators; never read
+       * from the reason text. A pr-unverified waiver may stand in only then.
+       */
+      requiredChecksMissing?: boolean;
     }
   | {
       /** Nothing recorded; the ordinary gate checks decide. */
@@ -104,6 +111,11 @@ export type MergedCiOutcome =
       qaPassedReason: string | null;
       /** Why merged CI could not stand in, when it was tried. */
       ciUnavailable?: string;
+      /**
+       * The manifest-only change testsPassed stood for through its lockfile
+       * importers (T14163); `cleo complete` records it on the gate.
+       */
+      testsPassedStandIn?: { mergeCommit: string; importers: string[] };
     };
 
 /**
@@ -183,12 +195,32 @@ function ciRefusal(reason: string): MergedCiOutcome {
  * if (ci.kind === 'wait-for-ci') throw new Error(ci.reason);
  * ```
  * @task T12960
+ * @task T14163
  */
 export async function satisfyGatesFromMergedCi(
   task: Task,
   storeRoot: string,
   requiredGates: readonly VerificationGate[],
   deps: MergedCiDeps = {},
+): Promise<MergedCiOutcome> {
+  // T14163: a manifest-only change that stood through its lockfile importers
+  // is reported with the outcome, so cleo complete records why.
+  let scoped: { mergeCommit: string; importers: string[] } | undefined;
+  const outcome = await mergedCiOutcome(task, storeRoot, requiredGates, deps, (s) => {
+    scoped = s;
+  });
+  return outcome.kind === 'skipped' && outcome.testsPassedReason === null && scoped
+    ? { ...outcome, testsPassedStandIn: scoped }
+    : outcome;
+}
+
+/** {@link satisfyGatesFromMergedCi}, telling `onManifestScoped` of a T14163 stand-in. */
+async function mergedCiOutcome(
+  task: Task,
+  storeRoot: string,
+  requiredGates: readonly VerificationGate[],
+  deps: MergedCiDeps,
+  onManifestScoped: (scoped: { mergeCommit: string; importers: string[] }) => void,
 ): Promise<MergedCiOutcome> {
   const ciGates = CI_GATES.filter((g) => requiredGates.includes(g));
   if (ciGates.length === 0)
@@ -205,6 +237,8 @@ export async function satisfyGatesFromMergedCi(
       ? await testsPassedSupersededReason(task.verification?.evidence?.testsPassed?.atoms ?? [], {
           mergeState: mergeInfo,
           currentTree: () => (deps.currentTree ?? defaultCurrentTree)(storeRoot, task.id),
+          root: () => resolveChangeSetRoot(storeRoot, task.id).root,
+          onManifestScoped,
         })
       : null;
   const qaAtoms = task.verification?.evidence?.qaPassed?.atoms ?? [];
@@ -215,6 +249,7 @@ export async function satisfyGatesFromMergedCi(
       ? await qaPassedSupersededReason(qaAtoms, {
           mergeState: mergeInfo,
           currentTree: () => (deps.currentTree ?? defaultCurrentTree)(storeRoot, task.id),
+          root: () => resolveChangeSetRoot(storeRoot, task.id).root,
         })
       : null;
   const needs = ciGates.filter(
@@ -228,33 +263,49 @@ export async function satisfyGatesFromMergedCi(
     return { kind: 'skipped', testsPassedReason, qaPassedReason };
   }
 
-  const { state, prRef, changeSet, unproven, lookupFailed } = await mergeInfo();
+  const { state, prRef, changeSet, landing, unproven, lookupFailed } = await mergeInfo();
   // T13623: merged CI concluded without proving the change. A targeted
   // test-run recorded on the default branch after the merge, covering the
   // change, stands in for testsPassed; the refusal says why one did not.
+  // T14026: judged against the same carry target testsPassedSupersededReason
+  // uses — a recorded pr: atom (or a landing with no merge commit) names it
+  // with no derived change set.
+  const target = landing ?? changeSet ?? null;
   const afterRedCi = async (refusal: MergedCiOutcome): Promise<MergedCiOutcome> => {
     if (refusal.kind !== 'ci-red') return refusal;
+    const missingFlag =
+      refusal.requiredChecksMissing === true ? { requiredChecksMissing: true as const } : {};
     let why = 'no testsPassed is on record';
     const qaNeed = qaPassedReason ?? 'a qa-run of this tree';
     if (needs.includes('testsPassed') && task.verification?.gates?.testsPassed === true) {
+      const { manifestScopedChange } = await import('./manifest-scope.js');
       const stands = scopedRunStandsAfterRedCi(
         task.verification?.evidence?.testsPassed?.atoms ?? [],
-        changeSet ?? null,
+        target,
         await (deps.currentTree ?? defaultCurrentTree)(storeRoot, task.id),
         deps.landed ?? isLandedOnOriginDefault,
+        'testsPassed',
+        manifestScopedChange,
       );
       const rest = needs.filter((g) => g !== 'testsPassed');
+      if (stands.ok && stands.manifestScoped && target?.mergeCommitSha)
+        onManifestScoped({ mergeCommit: target.mergeCommitSha, importers: stands.manifestScoped });
       if (stands.ok && rest.length === 0)
         return { kind: 'skipped', testsPassedReason: null, qaPassedReason: null };
       why = stands.ok ? `${rest.join(', ')} still needs evidence (${qaNeed})` : stands.why;
     } else if (!needs.includes('testsPassed')) {
       why = `${needs.join(', ')} still needs evidence (${qaNeed})`;
     }
+    // T14026: lead with why the recorded evidence does not stand (a stale
+    // test-run, say); the ci:<pr> fallback's result comes second.
+    const fallback = prRef === null ? 'The merged-CI fallback' : `The ci:${prRef} fallback`;
     return {
       kind: 'ci-red',
+      ...missingFlag,
       reason:
-        `${refusal.reason}. A targeted test-run recorded on the default branch after the merge, ` +
-        `covering every file of the change, can stand in for testsPassed (T13623), but ${why}`,
+        `${why}. ${fallback} also does not hold: ${refusal.reason.replace(/^ci:\S+ does not hold: /, '')}. ` +
+        'A targeted test-run recorded on the default branch after the merge stands in for ' +
+        `testsPassed (T13623) when it covers ${TARGETED_RUN_COVERAGE}`,
     };
   };
   if (state !== 'merged') return { kind: 'skipped', testsPassedReason, qaPassedReason };
@@ -314,8 +365,20 @@ export async function satisfyGatesFromMergedCi(
   if (written.success) return { kind: 'recorded', pr: prRef, gates: needs };
   const code = written.error?.code ?? 'E_INTERNAL';
   const message = written.error?.message ?? 'unknown error';
-  if (code === 'E_EVIDENCE_TESTS_FAILED')
-    return afterRedCi(ciRefusal(`ci:${prRef} does not hold: ${message}`));
+  if (code === 'E_EVIDENCE_TESTS_FAILED') {
+    const refusal = ciRefusal(`ci:${prRef} does not hold: ${message}`);
+    // T14831: structured statuses from the pr/ci validators, carried in the
+    // gate error's details. Missing only when every part is 'missing'.
+    const statuses = (written.error?.details as { checksStatus?: unknown } | undefined)
+      ?.checksStatus;
+    const requiredChecksMissing =
+      Array.isArray(statuses) && statuses.length > 0 && statuses.every((st) => st === 'missing');
+    return afterRedCi(
+      refusal.kind === 'ci-red' && requiredChecksMissing
+        ? { ...refusal, requiredChecksMissing: true }
+        : refusal,
+    );
+  }
   // T13516: complete's write is cache-only (T13515), so a typed-gate cache
   // refusal means the gates were never run here, not that the user passed
   // --no-run: name the command that runs them.

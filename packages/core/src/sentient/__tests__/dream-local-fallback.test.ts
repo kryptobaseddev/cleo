@@ -19,7 +19,7 @@
  * @task T12082
  */
 
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -103,11 +103,21 @@ function makeCluster(): CollectedObservation[] {
 describe('dream-cycle LLM fallback chain (T12081 · T12082)', () => {
   let root: string;
   let statePath: string;
+  let savedCleoDir: string | undefined;
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'cleo-dream-local-'));
     statePath = join(root, SENTIENT_STATE_FILE);
     await writeSentientState(statePath, { ...DEFAULT_SENTIENT_STATE });
+    // T13058: Dream B runs only with brain.dream.auto on. vitest.setup pins
+    // an absolute CLEO_DIR, so point config reads at root.
+    savedCleoDir = process.env['CLEO_DIR'];
+    process.env['CLEO_DIR'] = join(root, '.cleo');
+    await mkdir(join(root, '.cleo'), { recursive: true });
+    await writeFile(
+      join(root, '.cleo', 'config.json'),
+      JSON.stringify({ brain: { dream: { auto: true } } }),
+    );
 
     vi.clearAllMocks();
     buildTransportFromCredential.mockReturnValue({ complete });
@@ -117,6 +127,8 @@ describe('dream-cycle LLM fallback chain (T12081 · T12082)', () => {
   });
 
   afterEach(async () => {
+    if (savedCleoDir === undefined) delete process.env['CLEO_DIR'];
+    else process.env['CLEO_DIR'] = savedCleoDir;
     await rm(root, { recursive: true, force: true });
   });
 

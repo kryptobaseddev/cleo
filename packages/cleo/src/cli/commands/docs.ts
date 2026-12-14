@@ -20,7 +20,8 @@
  * @saga T10516
  */
 
-import { appendFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   DocKindConfigError,
@@ -35,11 +36,6 @@ import {
   resolveWorktreeRouting,
 } from '@cleocode/core/core-paths';
 import { createDocsReadModel } from '@cleocode/core/docs/docs-read-model';
-import {
-  checkSlugSimilarity,
-  DEFAULT_SIMILARITY_MODE,
-  DEFAULT_SIMILARITY_THRESHOLD,
-} from '@cleocode/core/docs/similarity-check';
 import { CleoError } from '@cleocode/core/errors';
 import { pushWarning } from '@cleocode/core/output';
 import { getProjectRoot } from '@cleocode/core/project-scope';
@@ -47,8 +43,8 @@ import { readJson } from '@cleocode/core/store/json';
 import { describeOperation } from '@cleocode/lafs';
 import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
-import { loadCanonRegistry } from '../../dispatch/domains/check/canon-docs.js';
 import { resolve as resolveOperation } from '../../dispatch/registry.js';
+import { diagnoseDocsAddSources, docsAddMissingFileError } from '../lib/docs-add-args.js';
 import { getOperationParams, paramsToCittyArgs } from '../lib/registry-args.js';
 import { assertKnownFlags, UnknownFlagError } from '../lib/strict-args.js';
 import { cliError, cliOutput, humanInfo } from '../renderers/index.js';
@@ -59,9 +55,12 @@ import { linkDecisionCommand, unlinkDecisionCommand } from './docs/decision-link
 import { graphCommand as provenanceGraphCommand } from './docs/graph.js';
 // T13360 — legacy docs migration into the re-keyed store (`migrate`, spec §5).
 import { migrateCommand } from './docs/migrate.js';
+// T14113 — messy docs folder → clean, linked CleoDocs (`modernize`).
+import { modernizeCommand } from './docs/modernize.js';
+// T13363 — per-project adoption metrics (`stats`, read-only).
+import { rotCommand } from './docs/rot.js';
 // T11875 — display-alias assignment verb (`set-alias <slug> <number>`).
 import { setAliasCommand } from './docs/set-alias.js';
-// T13363 — per-project adoption metrics (`stats`, read-only).
 import { statsCommand } from './docs/stats.js';
 // T13446 — docs.triage decision-site batch triage (`triage [--limit N] [--status S] [--record]`).
 import { triageCommand } from './docs/triage.js';
@@ -256,6 +255,10 @@ const addCommand = defineCommand({
   meta: {
     name: 'add',
     description:
+      'Usage: cleo docs add <OWNER-ID> [<file>] [--content <text> | --url <url>] [--slug <kebab>] [--type <kind>]\n' +
+      '  OWNER-ID is the FIRST positional; the file is the SECOND. Examples:\n' +
+      '    cleo docs add T123 ./docs/rfc.md --slug my-rfc --type spec\n' +
+      '    cleo docs add T123 --content "# Note" --slug my-note\n\n' +
       'Attach a local file or remote URL to a CLEO entity (task, session, observation). ' +
       'Owner type is inferred from the ID prefix: T### → task, ses_* → session, O-* → observation. ' +
       'Use --slug to set a human-friendly alias (unique per project) (T9636).\n\n' +
@@ -271,8 +274,8 @@ const addCommand = defineCommand({
       '  --slug <kebab>         Human-friendly alias, unique per project (T9636)\n' +
       '  --title <text>         Human-readable title — REQUIRED for --type adr when --slug is omitted (T10360)\n' +
       '  --type <kind>          Taxonomy classification — run `cleo docs schema` for kinds\n' +
-      '  --allow-similar        Bypass the slug-similarity warn — every bypass is audited\n' +
-      '                         to .cleo/audit/similar-bypass.jsonl (T10361)\n' +
+      '  --new-because <why>    Add a doc that resembles an existing one; the reason is\n' +
+      '                         recorded in .cleo/audit/docs-new-because.jsonl (T14109)\n' +
       '  --strict               Enforce body-schema (requiredSections) — fail with\n' +
       '                         E_DOC_SCHEMA_MISMATCH instead of warning (T10160)\n' +
       docsOutputFlagHelp +
@@ -280,7 +283,9 @@ const addCommand = defineCommand({
       'Validation behaviors:\n' +
       '  • Unknown flags → E_UNKNOWN_FLAG with did-you-mean suggestions (T10359)\n' +
       '  • Slug collision → E_SLUG_RESERVED + 3 alternative slugs (T10386)\n' +
-      '  • Near-duplicate slug → W_SLUG_SIMILAR warning unless --allow-similar (T10361)\n' +
+      '  • Likely duplicate (same content, or similar slug, title or text) → E_DOC_DUPLICATE,\n' +
+      '    naming the existing doc, `cleo docs fetch <slug>` and `cleo docs update <slug>`,\n' +
+      '    unless --new-because <why> (T14109)\n' +
       '  • For --type adr without --slug, slug auto-allocates as `adr-NNN-<kebab-title>` via the\n' +
       '    central allocator (T10360 — closes T10153). --title is required in this case.',
   },
@@ -336,12 +341,18 @@ const addCommand = defineCommand({
       description:
         'Taxonomy classification — run `cleo docs schema` to enumerate registered kinds (T9637 / T9788 / T11142)',
     },
+    'new-because': {
+      type: 'string',
+      description:
+        'Why this doc is new although it resembles an existing one (T14109). A likely ' +
+        'duplicate (same content, or a similar slug, title or text) is refused with ' +
+        'E_DOC_DUPLICATE and routed to `cleo docs update <slug>` unless this states the ' +
+        'reason (15+ characters); the reason is recorded in .cleo/audit/docs-new-because.jsonl.',
+    },
     'allow-similar': {
       type: 'boolean',
       description:
-        'Bypass the T10361 slug-similarity check. Use when you really do mean to ' +
-        'add a new doc with a near-duplicate slug (e.g. intentional fork). ' +
-        'Every bypass is logged to .cleo/audit/similar-bypass.jsonl.',
+        'Deprecated (T14109): needs --new-because <reason>, which is what lets a likely duplicate through.',
     },
     strict: {
       type: 'boolean',
@@ -379,19 +390,15 @@ const addCommand = defineCommand({
 
     // T10965 — inline authoring. Exactly one source must be supplied; the
     // three write distinct attachment kinds so they cannot be combined.
-    const sourceCount = (fileArg ? 1 : 0) + (url ? 1 : 0) + (contentArg !== undefined ? 1 : 0);
-    if (sourceCount === 0) {
-      cliError('provide a file path (positional), --url <url>, or --content <text>', 6, {
-        name: 'E_VALIDATION',
-        fix: 'Example: cleo docs add T123 docs/rfc.md --desc "RFC draft" — or — cleo docs add T123 --content "# Note" --slug my-note',
-      });
-      process.exit(6);
-    }
-    if (sourceCount > 1) {
-      cliError('the file positional, --url, and --content are mutually exclusive', 6, {
-        name: 'E_VALIDATION',
-        fix: 'Pass exactly one source: a file path, --url <url>, or --content <text>.',
-      });
+    // T13726 — the error names which positional each value bound to.
+    const sourceError = diagnoseDocsAddSources({
+      ownerId,
+      file: fileArg,
+      url,
+      content: contentArg,
+    });
+    if (sourceError) {
+      cliError(sourceError.message, 6, { name: 'E_VALIDATION', fix: sourceError.fix });
       process.exit(6);
     }
 
@@ -466,104 +473,27 @@ const addCommand = defineCommand({
       }
 
       resolvedFile = resolveWorktreeFilePath(String(fileArg), routing);
+      if (!existsSync(resolvedFile)) {
+        const missing = docsAddMissingFileError(ownerId, String(fileArg), resolvedFile);
+        cliError(missing.message, ExitCode.FILE_ERROR, { name: 'E_FILE_ERROR', fix: missing.fix });
+        process.exit(ExitCode.FILE_ERROR);
+      }
     }
 
-    // T10361 — slug similarity check. Fires only when BOTH --slug and
-    // --type are supplied AND the proposed slug fuzzy-matches an existing
-    // slug for the same kind (score >= threshold, < 1.0). Exact collisions
-    // fall through to the AttachmentStore's slug-collision path.
-    if (args.slug && args.type) {
-      const projectRoot = await getProjectRoot();
-      let warnThreshold = DEFAULT_SIMILARITY_THRESHOLD;
-      let mode: 'warn' | 'block' = DEFAULT_SIMILARITY_MODE;
-      try {
-        const canon = loadCanonRegistry(projectRoot);
-        if (canon?.similarity) {
-          warnThreshold = canon.similarity.warnThreshold;
-          mode = canon.similarity.mode;
-        }
-      } catch {
-        // canon.yml malformed — proceed with defaults rather than blocking
-        // the user-requested action. `cleo check canon docs` will surface
-        // the real diagnostic separately.
-      }
-
-      try {
-        const sim = await checkSlugSimilarity({
-          slug: args.slug,
-          type: args.type,
-          projectRoot,
-          threshold: warnThreshold,
-        });
-        if (sim.mostSimilarSlug !== null) {
-          const scoreFixed = sim.score.toFixed(2);
-          const hint =
-            `Similar to '${sim.mostSimilarSlug}' (score ${scoreFixed}) — ` +
-            `did you mean: cleo docs update ${sim.mostSimilarSlug}? ` +
-            `Pass --allow-similar to bypass.`;
-
-          if (mode === 'block' && !allowSimilar) {
-            cliError(hint, ExitCode.VALIDATION_ERROR, {
-              name: 'E_SLUG_SIMILARITY',
-              fix: `Use \`cleo docs update ${sim.mostSimilarSlug}\` if updating, or pass --allow-similar to add as a new doc.`,
-              alternatives: [
-                {
-                  action: `update '${sim.mostSimilarSlug}' instead`,
-                  command: `cleo docs update ${sim.mostSimilarSlug}`,
-                },
-                {
-                  action: 'bypass the similarity check',
-                  command: `cleo docs add ${ownerId} ${fileArg ?? `--url ${url}`} --slug ${args.slug} --type ${args.type} --allow-similar`,
-                },
-              ],
-              details: {
-                proposedSlug: args.slug,
-                mostSimilarSlug: sim.mostSimilarSlug,
-                score: sim.score,
-                threshold: warnThreshold,
-                kind: args.type,
-              },
-            });
-            process.exit(ExitCode.VALIDATION_ERROR);
-          }
-
-          // warn mode OR --allow-similar — print the hint, continue.
-          humanInfo(hint);
-
-          if (allowSimilar) {
-            // Audit-log the bypass (best-effort — never blocks the write).
-            const auditLine = `${JSON.stringify({
-              ts: new Date().toISOString(),
-              reason: 'allow-similar-bypass',
-              proposedSlug: args.slug,
-              mostSimilarSlug: sim.mostSimilarSlug,
-              score: sim.score,
-              threshold: warnThreshold,
-              kind: args.type,
-              ownerId,
-            })}\n`;
-            try {
-              await mkdir(join(projectRoot, '.cleo', 'audit'), { recursive: true });
-              await appendFile(
-                join(projectRoot, '.cleo', 'audit', 'similar-bypass.jsonl'),
-                auditLine,
-                'utf-8',
-              );
-            } catch {
-              // Audit log is best-effort — never block the user-requested action.
-            }
-          }
-        }
-      } catch (err) {
-        // Similarity check is a soft gate — DB-open failures, missing
-        // tables, etc. must NEVER block a docs add. Surface a debug hint
-        // and continue.
-        if (process.env['CLEO_DEBUG']) {
-          humanInfo(
-            `similarity check skipped: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
+    // T14109 (D11210): update before create. docs.add refuses a likely
+    // duplicate (slug, title or content) unless --new-because says why the
+    // doc is new. --allow-similar (T10361) now needs that reason too.
+    const newBecause = args['new-because'];
+    if (allowSimilar && typeof newBecause !== 'string') {
+      cliError(
+        '--allow-similar no longer bypasses the duplicate check on its own; say why this doc is new',
+        6,
+        {
+          name: 'E_VALIDATION',
+          fix: 'Pass --new-because "<why this is not the existing doc>" (recorded in .cleo/audit/docs-new-because.jsonl), or update the existing doc with cleo docs update <slug>.',
+        },
+      );
+      process.exit(6);
     }
 
     await dispatchFromCli(
@@ -582,6 +512,7 @@ const addCommand = defineCommand({
         ...(args.title ? { title: args.title } : {}),
         ...(args.type ? { type: args.type } : {}),
         ...(args.strict === true ? { strict: true } : {}),
+        ...(typeof newBecause === 'string' ? { newBecause } : {}),
       },
       { command: 'docs add' },
     );
@@ -786,7 +717,7 @@ const fetchCommand = defineCommand({
         } else {
           cliError(`Content not retrievable: ${ref}`, ExitCode.NOT_FOUND, {
             name: 'E_NOT_FOUND',
-            fix: 'The doc metadata exists but its bytes are not in the blob store. Try: cleo docs doctor --repair',
+            fix: 'The doc metadata exists but its bytes are not in the blob store. A doc synced from another device gets its bytes on the next `cleo cloud sync` (its warnings say why when they cannot travel); otherwise try: cleo docs doctor --repair',
           });
         }
         process.exit(ExitCode.NOT_FOUND);
@@ -1458,9 +1389,8 @@ function formatDocsUpdateContractHelp(): string {
  *      `.cleo/audit/docs-versioning.jsonl`. Updates for the same slug within
  *      a 5-minute window squash into the prior line (revisions[]).
  *
- * Pairs with `cleo docs supersede` (T10162) — supersede creates an explicit
- * lineage edge for major scope shifts; update is for minor edits that
- * shouldn't fragment the slug history.
+ * `--status superseded --superseded-by <slug>` (T14657) records the explicit
+ * lineage edge the deprecated `cleo docs supersede` (T10162) wrote.
  *
  * @task T10161 (Epic T10157 · Saga T9855 · E12.C4)
  */
@@ -1533,6 +1463,10 @@ const updateCommand = defineCommand({
         ...(inlineContent !== undefined ? { content: inlineContent } : {}),
         ...(typeof args.message === 'string' ? { message: args.message } : {}),
         ...(typeof args.status === 'string' ? { status: args.status } : {}),
+        // T14657: the successor a lifecycle-only --status superseded links.
+        ...(typeof args['superseded-by'] === 'string'
+          ? { supersededBy: args['superseded-by'] }
+          : {}),
         ...(args['dry-run'] === true ? { dryRun: true } : {}),
         ...(args.strict === true ? { strict: true } : {}),
         ...(typeof args['attached-by'] === 'string' ? { attachedBy: args['attached-by'] } : {}),
@@ -1558,12 +1492,15 @@ const versionsCommand = defineCommand({
     name: 'versions',
     description:
       'List all SHA-256 content-address versions of attachments for an entity. ' +
+      '--for accepts an owner id or a doc slug: an owner id (T###, ses_*, O-*) is listed as-is; ' +
+      'any other arg resolves as a doc slug to its owning task, whose blobs (sibling docs included) are listed. ' +
       'Use --name to filter by a specific filename.',
   },
   args: {
     for: {
       type: 'string',
-      description: 'Owner entity ID (T###, ses_*, O-*)',
+      description:
+        'Owner entity ID (T###, ses_*, O-*) or doc slug (T13725: a slug resolves to its owning task)',
       required: true,
     },
     name: {
@@ -1673,26 +1610,22 @@ const publishCommand = defineCommand({
     'dry-run': {
       type: 'boolean',
       description:
-        'Preview what would happen without side effects. Reports resolved target, mode, and parameters. No files are written and no git/gh commands are invoked.',
+        'Preview without side effects. --target file runs every check the real publish runs (owner, attachment, destination inside the project root or a registered worktree) and reports what would be written; --target pr reports the resolved parameters. No files are written and no git/gh commands are invoked.',
     },
     json: { type: 'boolean', description: 'Emit LAFS JSON envelope' },
   },
   async run({ args }) {
     const target = String(args.target ?? 'file');
     const dryRun = args['dry-run'] === true;
-    if (dryRun) {
+    // T13919: a file dry run goes through the same checks as the real run
+    // (below); only a PR dry run is a local preview.
+    if (dryRun && target === 'pr') {
       const details: Record<string, unknown> = { target, dryRun: true };
-      if (target === 'pr') {
-        details.slugOrId = String(args['slug-or-id'] ?? '');
-        if (args.slug) details.slug = String(args.slug);
-        if (args.type) details.type = String(args.type);
-        if (args.title) details.title = String(args.title);
-        if (args.task) details.taskId = String(args.task);
-      } else {
-        details.for = args.for ? String(args.for) : null;
-        details.to = args.to ? String(args.to) : null;
-        if (args.attachment) details.attachment = String(args.attachment);
-      }
+      details.slugOrId = String(args['slug-or-id'] ?? '');
+      if (args.slug) details.slug = String(args.slug);
+      if (args.type) details.type = String(args.type);
+      if (args.title) details.title = String(args.title);
+      if (args.task) details.taskId = String(args.task);
       cliOutput(details, { command: 'docs publish', operation: 'docs.publish' });
       return;
     }
@@ -1761,6 +1694,7 @@ const publishCommand = defineCommand({
         toPath: String(args.to),
         attachmentId: args.attachment ?? undefined,
         target: 'file',
+        ...(dryRun ? { dryRun: true } : {}),
       });
       cliOutput(result, { command: 'docs publish', operation: 'docs.publish' });
     } catch (err) {
@@ -1991,9 +1925,11 @@ const doctorCommand = defineCommand({
     description:
       'Docs store health diagnostics + safe repairs: dangling local-file pointers, ' +
       'docVersion skew vs the audit log, empty topics/related_tasks provenance, ' +
-      'docs_wikilinks drift, legacy store surfaces, blob-store coverage, stale drafts. ' +
+      'docs_wikilinks drift, legacy store surfaces, blob-store coverage, stale drafts, ' +
+      'publication-ledger drift (rows whose mirror is gone or stale; T14117). ' +
       'Dry-run by default; --apply executes repairs (a fresh backup is created automatically first); ' +
-      '--repair runs only the hash-verified legacy-bytes → blob-store backfill (T13653).',
+      '--repair runs only the hash-verified legacy-bytes → blob-store backfill (T13653); ' +
+      '--only <class,…> scopes the plan and --apply to those repair classes (T14174).',
   },
   args: {
     apply: {
@@ -2010,17 +1946,46 @@ const doctorCommand = defineCommand({
       type: 'string',
       description: 'Age threshold in days for the stale-drafts check (default 30)',
     },
+    only: {
+      type: 'string',
+      description:
+        'Comma-separated repair classes to plan and apply (T14174): dangling-pointers, ' +
+        'doc-version-skew, empty-provenance, wikilinks-drift, legacy-blob-coverage, ' +
+        'conduit-history-gaps, publication-ledger-drift. Other classes are left untouched.',
+    },
+    publication: {
+      type: 'string',
+      description:
+        'With --archive-into: the docs_publications path (as `cleo docs status` lists it) of a ' +
+        'gone row whose blob it references alone (T14651)',
+    },
+    'archive-into': {
+      type: 'string',
+      description:
+        'Archive the only-held blob of the --publication row into this adopted doc, so the next ' +
+        'run prunes the row (T14651): the route for a mirror cleo docs modernize merged or deleted',
+    },
     ...docsOutputArgs,
   },
   async run({ args }) {
     const apply = args.apply === true;
     const repair = args.repair === true;
     const olderThanDays = parseOlderThanDays(args['older-than-days']);
+    const only = typeof args.only === 'string' ? args.only : undefined;
+    const publication = typeof args.publication === 'string' ? args.publication : undefined;
+    const archiveInto = typeof args['archive-into'] === 'string' ? args['archive-into'] : undefined;
     await dispatchFromCli(
       apply || repair ? 'mutate' : 'query',
       'docs',
       'doctor',
-      { apply, repair, ...(olderThanDays !== undefined ? { olderThanDays } : {}) },
+      {
+        apply,
+        repair,
+        ...(olderThanDays !== undefined ? { olderThanDays } : {}),
+        ...(only !== undefined ? { only } : {}),
+        ...(publication !== undefined ? { publication } : {}),
+        ...(archiveInto !== undefined ? { archiveInto } : {}),
+      },
       { command: 'docs doctor' },
     );
   },
@@ -2465,8 +2430,12 @@ export const docsCommand = defineCommand({
     triage: triageCommand,
     // T13363 — docs.stats adoption metrics (read-only)
     stats: statsCommand,
+    // T14111 — docs.rot stale/duplicate/orphaned report (read-only, git only)
+    rot: rotCommand,
     // T13360 — docs.migrate legacy docs import (harness-bracketed, idempotent)
     migrate: migrateCommand,
+    // T14113 — docs.modernize (dry run / apply / rollback)
+    modernize: modernizeCommand,
     // Drift status — agent-facing, kept per cleodocs-rearch-design §6 (T13361 retired gap-check only)
     status: statusCommand,
     // T9645 reingest — retained: the docs-reingest workflow invokes `docs sync --from/--for/--name`

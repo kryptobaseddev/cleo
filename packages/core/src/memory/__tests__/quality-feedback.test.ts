@@ -114,6 +114,14 @@ describe('Memory Quality Feedback', () => {
       await getBrainDb(tempDir);
       const accessor = await getBrainAccessor(tempDir);
 
+      const { computeObservationQuality } = await import('../quality-scoring.js');
+      const base = computeObservationQuality({
+        text: 'Some observation text for boost test',
+        title: 'Test boost observation',
+        sourceConfidence: 'agent',
+        memoryTier: 'short',
+      });
+
       // Insert an observation with known quality score
       await accessor.addObservation({
         id: 'O-boost001',
@@ -125,7 +133,8 @@ describe('Memory Quality Feedback', () => {
         sourceSessionId: null,
         sourceType: 'agent',
         agent: null,
-        qualityScore: 0.6,
+        // T13059: seeded at its derived content score, so the change is the feedback alone
+        qualityScore: base,
         createdAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
         memoryTier: 'short',
         memoryType: 'episodic',
@@ -145,7 +154,14 @@ describe('Memory Quality Feedback', () => {
         .prepare('SELECT quality_score FROM brain_observations WHERE id = ?')
         .get('O-boost001') as { quality_score: number };
 
-      expect(row.quality_score).toBeCloseTo(0.65, 2);
+      expect(row.quality_score).toBeCloseTo(base + 0.05, 4);
+
+      // T13059: the feedback is derived, not added again on a second run
+      expect((await correlateOutcomes(tempDir)).boosted).toBe(0);
+      const again = nativeDb!
+        .prepare('SELECT quality_score FROM brain_observations WHERE id = ?')
+        .get('O-boost001') as { quality_score: number };
+      expect(again.quality_score).toBe(row.quality_score);
     });
 
     it('should penalise quality score for entries used in failed tasks', async () => {
@@ -155,6 +171,14 @@ describe('Memory Quality Feedback', () => {
 
       await getBrainDb(tempDir);
       const accessor = await getBrainAccessor(tempDir);
+
+      const { computeObservationQuality } = await import('../quality-scoring.js');
+      const base = computeObservationQuality({
+        text: 'Some observation for penalty test',
+        title: 'Test penalty observation',
+        sourceConfidence: 'agent',
+        memoryTier: 'short',
+      });
 
       await accessor.addObservation({
         id: 'O-penalise001',
@@ -166,7 +190,7 @@ describe('Memory Quality Feedback', () => {
         sourceSessionId: null,
         sourceType: 'agent',
         agent: null,
-        qualityScore: 0.6,
+        qualityScore: base,
         createdAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
         memoryTier: 'short',
         memoryType: 'episodic',
@@ -184,7 +208,7 @@ describe('Memory Quality Feedback', () => {
         .prepare('SELECT quality_score FROM brain_observations WHERE id = ?')
         .get('O-penalise001') as { quality_score: number };
 
-      expect(row.quality_score).toBeCloseTo(0.55, 2);
+      expect(row.quality_score).toBeCloseTo(base - 0.05, 4);
     });
 
     it('should clamp quality score between 0.0 and 1.0', async () => {

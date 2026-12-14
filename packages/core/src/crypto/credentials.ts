@@ -15,13 +15,13 @@
  * - **Global** (ADR-037 §5): `HMAC-SHA256(machine-key ‖ global-salt, id)`,
  *   version `0x01`, for project-independent credentials.
  *
- * @see docs/specs/SIGNALDOCK-UNIFIED-AGENT-REGISTRY.md Section 3.6
+ * @see docs store `signaldock-unified-agent-registry` (SignalDock is deprecated, D11176) Section 3.6
  * @module crypto/credentials
  */
 
 import { execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto';
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getCleoHome } from '../paths.js';
 import {
@@ -82,13 +82,34 @@ export interface CredentialKeyOptions {
 }
 
 /**
+ * Derive a purpose-bound key from this installation's private machine key.
+ * Creates the machine key exclusively on first use, with the same permission
+ * and length checks as credential encryption; never exports the machine key.
+ *
+ * @param purpose - Stable domain separator for the signing operation.
+ * @param options - The CLEO installation whose machine key to use.
+ * @returns A 32-byte HMAC key unique to this installation and purpose.
+ * @remarks Keep the derived key private; distinct purposes derive distinct keys.
+ * @example
+ * ```typescript
+ * const signingKey = deriveInstallationKey('playbook-approval');
+ * ```
+ */
+export function deriveInstallationKey(purpose: string, options: CredentialKeyOptions = {}): Buffer {
+  const key = readOrCreateMachineKey(options.cleoHome, true);
+  // @sync-invariant none:local-only installation keys are device-local credential material
+  if (key === null) throw new Error('machine key could not be created');
+  return createHmac('sha256', key).update(`cleo:installation-key:v1\0${purpose}`).digest();
+}
+
+/**
  * Read or auto-generate the machine key (32 random bytes).
  * Sets file permissions to 0600 (owner read/write only).
  *
  * @throws If the machine key exists but has wrong permissions (not 0600).
  */
 async function getMachineKey(cleoHome?: string): Promise<Buffer> {
-  const key = await readOrCreateMachineKey(cleoHome, true);
+  const key = readOrCreateMachineKey(cleoHome, true);
   if (key === null) throw new Error('machine key could not be created');
   return key;
 }
@@ -104,19 +125,16 @@ async function getMachineKey(cleoHome?: string): Promise<Buffer> {
  * @returns The key, or `null` when it does not exist and `create` is false.
  * @throws If the key exists with unsafe permissions or the wrong length.
  */
-async function readOrCreateMachineKey(
-  cleoHome: string | undefined,
-  create: boolean,
-): Promise<Buffer | null> {
+function readOrCreateMachineKey(cleoHome: string | undefined, create: boolean): Buffer | null {
   const keyPath = getMachineKeyPath(cleoHome);
   sweepStaleSecretTemps(keyPath);
   try {
-    return await readMachineKeyAt(keyPath);
-  } catch (err: unknown) {
+    return readMachineKeyAt(keyPath);
+  } catch (err) {
     if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) throw err;
   }
   if (!create) return null;
-  await mkdir(dirname(keyPath), { recursive: true });
+  mkdirSync(dirname(keyPath), { recursive: true });
   const created = createSecretFileExclusive(keyPath, randomBytes(KEY_LENGTH), 0o600);
   if (created && process.platform === 'win32') {
     // Lock down Windows ACLs: remove inherited permissions, grant only current user
@@ -140,9 +158,9 @@ async function readOrCreateMachineKey(
  * @throws An `ENOENT` error when it does not exist; an `Error` on unsafe
  *   permissions or the wrong length.
  */
-async function readMachineKeyAt(keyPath: string): Promise<Buffer> {
+function readMachineKeyAt(keyPath: string): Buffer {
   // Verify key file permissions
-  const stats = await stat(keyPath);
+  const stats = statSync(keyPath);
   if (process.platform === 'win32') {
     // Windows: use icacls to verify the key is not world-readable.
     try {
@@ -167,7 +185,7 @@ async function readMachineKeyAt(keyPath: string): Promise<Buffer> {
       );
     }
   }
-  const key = await readFile(keyPath);
+  const key = readFileSync(keyPath);
   // F-004: validate key length
   if (key.length !== KEY_LENGTH) {
     throw new Error(
@@ -508,11 +526,11 @@ export async function loadGlobalKeyMaterial(
 ): Promise<GlobalKeyMaterial | null> {
   const home = options.cleoHome ?? getCleoHome();
   if (!options.create) {
-    const machineKey = await readOrCreateMachineKey(home, false);
+    const machineKey = readOrCreateMachineKey(home, false);
     const globalSalt = readGlobalSaltAt(home);
     return machineKey === null || globalSalt === null ? null : { machineKey, globalSalt };
   }
-  const machineKey = await readOrCreateMachineKey(home, true);
+  const machineKey = readOrCreateMachineKey(home, true);
   if (machineKey === null) throw new Error('machine key could not be created');
   return { machineKey, globalSalt: loadGlobalSaltAt(home) };
 }
@@ -623,6 +641,36 @@ export async function decryptGlobal(
   id: string,
   options: CredentialKeyOptions = {},
 ): Promise<string> {
+  const parts = unframeGlobal(ciphertext);
+  return openGlobal(parts, await deriveGlobalKey(id, options.cleoHome));
+}
+
+/**
+ * Synchronous {@link decryptGlobal}, for read paths that cannot await (the
+ * LLM credential resolver, T13715). Never creates key material: a missing
+ * `machine-key` throws `ENOENT`, as no ciphertext can exist without it.
+ *
+ * @param ciphertext - Base64-encoded string from {@link encryptGlobal}.
+ * @param id - The identity used at encryption time.
+ * @param options - Key options (which CLEO home's machine-key + salt).
+ * @returns The original plaintext string.
+ * @throws If the key is missing or unsafe, or decryption fails.
+ * @task T13715
+ */
+export function decryptGlobalSync(
+  ciphertext: string,
+  id: string,
+  options: CredentialKeyOptions = {},
+): string {
+  const parts = unframeGlobal(ciphertext);
+  const home = options.cleoHome;
+  const machineKey = readMachineKeyAt(getMachineKeyPath(home));
+  const globalSalt = home === undefined ? getGlobalSalt() : loadGlobalSaltAt(home);
+  return openGlobal(parts, deriveGlobalKeyFromMaterial({ machineKey, globalSalt }, id));
+}
+
+/** Unframe a global ciphertext, refusing an unknown version. */
+function unframeGlobal(ciphertext: string): ReturnType<typeof unframe> {
   const parts = unframe(ciphertext);
   if (parts.version !== CIPHERTEXT_VERSION) {
     throw new Error(
@@ -630,7 +678,12 @@ export async function decryptGlobal(
         'Re-register agents to re-encrypt with the current format.',
     );
   }
-  const plaintext = openWithKey(parts, await deriveGlobalKey(id, options.cleoHome));
+  return parts;
+}
+
+/** Open unframed global ciphertext under `key`, throwing on a wrong key. */
+function openGlobal(parts: ReturnType<typeof unframe>, key: Buffer): string {
+  const plaintext = openWithKey(parts, key);
   if (plaintext === null) {
     throw new Error(
       'Cannot decrypt global credentials. Machine key / global-salt mismatch, ' +

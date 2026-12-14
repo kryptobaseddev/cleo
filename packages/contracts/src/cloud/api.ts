@@ -468,6 +468,22 @@ export const Manifest = z
       .record(z.string().regex(/^[a-z][a-z0-9_]{0,62}$/), z.number().int().positive())
       .optional(),
     replayPin: ReplayPin.optional(),
+    /**
+     * v3 only (cleocode T13777): tables this checkpoint's snapshot alone decides. They are portable but the
+     * change journal does not carry them, so no segment declares their rows and the row rule skips them, as it
+     * skips the vault's file and database keys. Sorted and unique; along a lineage the list only shrinks.
+     * A portable table that is neither journaled nor listed can never join it later (authoritative-grew), so a
+     * new portable table is journaled from its first release (T13801). Once one device sends the list, every
+     * device on the stream must run a client that sends it: an older client's push omits it and is refused
+     * (authoritative-omitted).
+     */
+    snapshotAuthoritative: z
+      .array(z.string().regex(/^[a-z][a-z0-9_]{0,62}$/))
+      .max(1000)
+      .optional(),
+  })
+  .refine((m) => m.snapshotAuthoritative === undefined || m.replayPin !== undefined, {
+    message: 'snapshotAuthoritative is a checkpoint/v3 field',
   })
   .refine(
     (m) => {
@@ -598,6 +614,58 @@ export const BlobDownload = z.object({
   expiresInSeconds: z.number().int().positive(),
 });
 export type BlobDownload = z.infer<typeof BlobDownload>;
+
+// ---------- stream attachments (cleo-nexus T13721, contract v2.29: E32-E34) ----------
+
+/**
+ * The stream-scoped handle of an attachment's bytes: HMAC-SHA256, under a key derived from the stream data
+ * key, of the plaintext sha256. Every member of the stream computes the same ref; the server learns nothing
+ * about the content from it.
+ */
+export const StreamAttachmentRef = Sha256Hex;
+
+/**
+ * E32 `PUT /v1/streams/:streamId/attachments/:ref`: records that the caller's verified `attachment` blob holds
+ * the stream-encrypted bytes behind `ref`. First writer wins: a ref already recorded keeps its blob, and the
+ * result names that blob with `created: false`.
+ */
+export const PutStreamAttachmentRequest = z.object({
+  blobSha256: Sha256Hex,
+  sizeBytes: z
+    .number()
+    .int()
+    .positive()
+    .max(5 * 1024 ** 3),
+});
+/** The E32 request body. */
+export type PutStreamAttachmentRequest = z.infer<typeof PutStreamAttachmentRequest>;
+
+/** The E32 result: the blob the ref names, and whether this call recorded it. */
+export const PutStreamAttachmentResult = z.object({
+  blobSha256: Sha256Hex,
+  sizeBytes: z.number().int().positive(),
+  created: z.boolean(),
+});
+/** The E32 result. */
+export type PutStreamAttachmentResult = z.infer<typeof PutStreamAttachmentResult>;
+
+/**
+ * E33 `GET /v1/streams/:streamId/attachments/:ref`: a download URL for the blob behind `ref`, or null when no
+ * member has recorded one yet. Any reader of the stream may fetch it, whoever uploaded it. An unknown ref is
+ * `download: null`, never 404, so a 404 means the server has no such route.
+ */
+export const GetStreamAttachmentResult = z.object({ download: BlobDownload.nullable() });
+/** The E33 result. */
+export type GetStreamAttachmentResult = z.infer<typeof GetStreamAttachmentResult>;
+
+/**
+ * E34 `DELETE /v1/streams/:streamId/attachments/:ref`: clears a ref so a holder of the real bytes can record them
+ * again (a ref squatted with junk, or recorded by a buggy client, otherwise never heals). Allowed for the user who
+ * recorded it and for a project owner. An unrecorded ref answers `deleted: false`, never 404.
+ */
+export const DeleteStreamAttachmentResult = z.object({ deleted: z.boolean() });
+/** The E34 result. */
+export type DeleteStreamAttachmentResult = z.infer<typeof DeleteStreamAttachmentResult>;
 
 // ---------- elected-writer leases (T12338) ----------
 

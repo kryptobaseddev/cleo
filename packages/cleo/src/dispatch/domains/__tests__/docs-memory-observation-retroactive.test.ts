@@ -1,10 +1,14 @@
 /**
  * Regression test for T10375 (Saga T10288 → Epic T10293 E5.5).
  *
- * Verifies that the T9976 docs->memory auto-emit fires correctly for the
- * specific class of slug shapes used during the retroactive-normalization
- * sweep performed by T10371 + T10373 — kebab-case task/ADR identifiers like
+ * Verifies that `cleo docs add` links documents correctly for the specific
+ * class of slug shapes used during the retroactive-normalization sweep
+ * performed by T10371 + T10373 — kebab-case task/ADR identifiers like
  * `t10268-saga-closeout`, `adr-085-cross-db-invariants`, and friends.
+ *
+ * T13985 (owner decision D11180) retired the "Doc attached" observation this
+ * suite used to pin: the link is now an `llmtxt:<sha> --documents--> owner`
+ * edge, and the cases assert that edge (and the absence of an observation).
  *
  * Real-world end-to-end confirmation (against the project brain.db) was
  * collected as part of this task's closeout — the test below pins the
@@ -14,17 +18,20 @@
  * Why a dedicated test: the existing `docs-memory-observation.test.ts`
  * exercises arbitrary slugs. This file specifically asserts:
  *
- *   1. The slug shapes used by the T10371/T10373 normalization sweep
- *      (`t<digits>-<kebab>`, `adr-<digits>-<kebab>`) flow through the
- *      auto-emit without surprise (FTS-friendly, no escaping issues).
- *   2. The {@link DocAttachmentObservationPayload} contract is preserved
- *      end-to-end: every required field lands in `brain_observations.narrative`
- *      with the exact shape consumers depend on.
+ *   1. The slug shapes normalization mints (`<subject-kebab>`,
+ *      `adr-<digits>-<kebab>`) flow through the auto-emit without surprise
+ *      (FTS-friendly, no escaping issues). The sweep's task-anchored shape
+ *      (`t<digits>-<kebab>`) is refused for new docs since T14129 (D11210);
+ *      the last case pins that refusal.
+ *   2. Each document is linked to its owner by an
+ *      `llmtxt:<sha> --documents--> task:<id>` edge.
  *   3. Both `type='adr'` and `type='note'` (the dominant retroactive types)
  *      round-trip correctly.
  *
  * Strategy: real tasks.db + real brain.db via temp CLEO_DIR, mirroring the
- * existing T9976 test suite so the same storage path is exercised.
+ * existing T9976 test suite so the same storage path is exercised. The
+ * projection is captured with a budget no loaded CI shard reaches (T14432):
+ * the two-second wall-clock default made these cases flake as `pending`.
  *
  * @task T10375
  * @saga T10288
@@ -34,8 +41,8 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { DocAttachmentObservationPayload } from '@cleocode/contracts';
 import type { DocsAddResult } from '@cleocode/contracts/operations/docs';
+import type * as Projection from '@cleocode/core/docs/projection';
 import {
   _resetBrainWriterForTests,
   shutdownBrainWriter,
@@ -43,6 +50,16 @@ import {
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DocsHandler } from '../docs.js';
+
+vi.mock('@cleocode/core/docs/projection', async (importOriginal) => {
+  const actual = await importOriginal<typeof Projection>();
+  return {
+    ...actual,
+    // A budget no loaded shard reaches: the cases never race the wall clock (T14432).
+    captureDocumentProjection: (root: string, actor: string, key: string) =>
+      actual.captureDocumentProjection(root, actor, key, 2 ** 31),
+  };
+});
 
 // ---------------------------------------------------------------------------
 // Helpers — mirrors the read-back helper in docs-memory-observation.test.ts so
@@ -115,8 +132,8 @@ afterEach(async () => {
 });
 
 // ---------------------------------------------------------------------------
-// Slug-shape table — covers both the task-ID and ADR-ID conventions used by
-// the T10371/T10373 retroactive sweep.
+// Slug-shape table — the subject and ADR-ID shapes. The sweep's task-anchored
+// shape (`t10268-saga-closeout`) can no longer be minted (T14129, D11210).
 // ---------------------------------------------------------------------------
 
 interface RetroactiveSlugCase {
@@ -132,14 +149,14 @@ interface RetroactiveSlugCase {
 
 const RETROACTIVE_SLUG_CASES: RetroactiveSlugCase[] = [
   {
-    label: 'task-anchored note slug (t10268-saga-closeout shape)',
-    slug: 't10999-retroactive-note-fixture',
+    label: 'subject note slug (saga-closeout shape)',
+    slug: 'retroactive-note-fixture',
     ownerId: 'T10999',
     type: 'note',
   },
   {
-    label: 'task-anchored long-form slug (t10292-e4-cli-verb-matrix shape)',
-    slug: 't10999-e4-cli-verb-matrix-fixture',
+    label: 'subject long-form slug (e4-cli-verb-matrix shape)',
+    slug: 'e4-cli-verb-matrix-fixture',
     ownerId: 'T10999',
     type: 'note',
   },
@@ -161,9 +178,9 @@ const RETROACTIVE_SLUG_CASES: RetroactiveSlugCase[] = [
 // Tests
 // ---------------------------------------------------------------------------
 
-describe('T10375 — auto-emit on retroactively-normalized docs (E5.5)', () => {
+describe('T10375/T13985 — documents link for retroactively-normalized docs (E5.5)', () => {
   for (const testCase of RETROACTIVE_SLUG_CASES) {
-    it(`emits a complete doc-attachment payload for ${testCase.label}`, async () => {
+    it(`links ${testCase.label} by a documents edge, with no observation`, async () => {
       const addResp = await docsHandler.mutate('add', {
         ownerId: testCase.ownerId,
         file: fixtureFile,
@@ -175,71 +192,37 @@ describe('T10375 — auto-emit on retroactively-normalized docs (E5.5)', () => {
       expect(
         (addResp.data as DocsAddResult).projection,
         JSON.stringify(addResp.data),
-      ).toMatchObject({ status: 'completed' });
-      const addData = addResp.data as DocsAddResult;
+      ).toMatchObject({ status: 'completed', receipt: { documents: true } });
 
-      const foundRow = await findDocObservationBySlug(testCase.slug);
+      // D11180 (T13985): no "Doc attached" observation, whatever the slug shape.
+      expect(await findDocObservationBySlug(testCase.slug)).toBeUndefined();
 
-      // Auto-emit landed.
-      expect(
-        foundRow,
-        `expected docs.add to emit a doc-attachment observation for slug '${testCase.slug}'`,
-      ).toBeDefined();
-      if (!foundRow) throw new Error('Completed projection lacks its observation');
-
-      // Title shape — what `cleo memory find '<slug>'` matches on via FTS.
-      expect(foundRow.title).toBe(`Doc attached: ${testCase.slug}`);
-
-      // Narrative — full structured payload.
-      expect(typeof foundRow.narrative).toBe('string');
-      if (!foundRow.narrative) throw new Error('Completed observation lacks its payload');
-      const payload = JSON.parse(foundRow.narrative) as DocAttachmentObservationPayload;
-
-      // Every required field of the contract must be present and correct.
-      expect(payload.kind).toBe('doc-attachment');
-      expect(payload.attachmentId).toBe(addData.attachmentId);
-      expect(payload.ownerId).toBe(testCase.ownerId);
-      expect(payload.slug).toBe(testCase.slug);
-      expect(payload.type).toBe(testCase.type);
-      expect(typeof payload.addedAt).toBe('string');
-      // addedAt must be ISO 8601 — the contract calls for it and `verify`
-      // round-tripping against the docs store depends on it.
-      expect(() => new Date(payload.addedAt).toISOString()).not.toThrow();
+      const { getBrainDb, getBrainNativeDb } = await import('@cleocode/core/internal');
+      await getBrainDb();
+      const edge = getBrainNativeDb()
+        ?.prepare(
+          "SELECT from_id FROM brain_page_edges WHERE to_id = ? AND edge_type = 'documents'",
+        )
+        .get(`task:${testCase.ownerId}`);
+      expect(edge?.from_id).toMatch(/^llmtxt:[a-f0-9]{64}$/);
     });
   }
 
-  it('payload shape stays stable across the retroactive batch (sanity check)', async () => {
-    // This is an explicit guard against silent contract-drift — if a future
-    // change drops a field from the payload, this test catches it without
-    // having to update every per-slug case above.
-    const slug = 't10999-shape-sanity-fixture';
+  it('refuses a task-anchored slug with E_DOC_NAME_RULE and a subject suggestion (T14129)', async () => {
     const addResp = await docsHandler.mutate('add', {
       ownerId: 'T10999',
       file: fixtureFile,
-      slug,
+      slug: 't10999-retroactive-note-fixture',
       type: 'note',
-      attachedBy: 'test-T10375',
+      attachedBy: 'test-T14129',
     });
-    expect(addResp.success).toBe(true);
-    expect((addResp.data as DocsAddResult).projection, JSON.stringify(addResp.data)).toMatchObject({
-      status: 'completed',
-    });
-
-    const foundRow = await findDocObservationBySlug(slug);
-
-    expect(foundRow).toBeDefined();
-    if (!foundRow?.narrative) throw new Error('Completed observation lacks its payload');
-    const payload = JSON.parse(foundRow.narrative) as DocAttachmentObservationPayload;
-
-    // Exact key set — extra keys are tolerated (forward-compatible) but
-    // every required key MUST be present.
-    expect(payload).toMatchObject({
-      kind: 'doc-attachment',
-      attachmentId: expect.any(String),
-      ownerId: 'T10999',
-      slug,
-      type: 'note',
-      addedAt: expect.any(String),
+    expect(addResp.success).toBe(false);
+    expect(addResp.error?.code).toBe('E_DOC_NAME_RULE');
+    expect(addResp.error?.message).toContain('carries a task id');
+    expect(addResp.error?.fix).toBe('cleo docs add ... --slug retroactive-note-fixture');
+    expect(addResp.error?.details).toMatchObject({
+      suggestion: 'retroactive-note-fixture',
+      reasons: ['task-id'],
     });
   });
 });

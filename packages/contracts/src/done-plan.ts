@@ -14,7 +14,8 @@
  * @task T12624
  */
 
-import type { VerificationGate } from './task.js';
+import type { WorktreeIntegrationPlan } from './branch-lock.js';
+import type { ClosureWaiver, VerificationGate } from './task.js';
 
 /**
  * Where a task's implemented change set was found, first match wins.
@@ -24,9 +25,11 @@ import type { VerificationGate } from './task.js';
  *   origin's default branch.
  * - `docs` — attached documents and linked decisions of a research, spike or
  *   documentation task.
+ * - `commit` — an explicit commit (`cleo done --commit <sha>`, T13799) that
+ *   landed on the default branch; files read from its first-parent diff.
  * - `none` — nothing references the task yet.
  */
-export type ChangeSetSource = 'pr' | 'branch' | 'docs' | 'none';
+export type ChangeSetSource = 'pr' | 'branch' | 'docs' | 'commit' | 'none';
 
 /**
  * How the repository the change set was read from was chosen.
@@ -71,7 +74,17 @@ export type DonePlanBlockerCode =
   | 'qa-run-needed'
   | 'ac-mapping-needed'
   | 'manual-gate'
+  /** A required gate is not passed and `cleo done` cannot derive its evidence (T14036). */
+  | 'gate-not-derivable'
+  /** A `depends` edge points at a task that is not terminal; complete refuses (T14036). */
+  | 'dependency-unresolved'
   | 'epic-rollup'
+  /**
+   * A cancelled child of the task needs an audited
+   * `--waive-cancelled-children "<reason>"` (or a done replacement) before the
+   * parent closes; the rollup itself counts it as settled (T14426, T14266).
+   */
+  | 'cancelled-child-waiver'
   | 'run-from-worktree'
   | 'checkout-required'
   | 'evidence-refused'
@@ -87,6 +100,8 @@ export interface DonePlanBlocker {
   next: DoneNextStep;
   /** Original evidence error code when the blocker wraps a validator refusal. */
   cause?: string;
+  /** The verification gate the blocker holds back, when it is one gate's (T13795). */
+  gate?: VerificationGate;
 }
 
 /** A merged PR that cites the task. */
@@ -140,7 +155,7 @@ export interface TaskChangeSet {
    * branch.
    */
   stackedOn?: { baseRef: string; basePrNumber?: number };
-  /** Branch tip commit (`source === 'branch'`). */
+  /** Branch tip commit (`source === 'branch'`), or the explicit commit (`source === 'commit'`). */
   commitSha?: string;
   /** Ref that was diffed (`HEAD` or `task/<id>`), for `source === 'branch'`. */
   headRef?: string;
@@ -249,8 +264,28 @@ export interface DonePlanTypedGate {
   kind: string;
   /** Requirement id, when the gate declares one. */
   req?: string;
-  /** Latest stored result; `not-run` when none is stored. */
-  status: 'pass' | 'fail' | 'not-run';
+  /**
+   * Latest stored result; `not-run` when none is stored, or when a stored pass
+   * would not stand. `cached` (T14138): nothing is stored, but the evidence
+   * cache holds a pass for this tree and environment (from `cleo verify
+   * --run`), which the next evidence write binds without running the gate.
+   */
+  status: 'pass' | 'fail' | 'not-run' | 'cached';
+  /** When the cached pass was recorded (`cached` only). */
+  cachedAt?: string;
+  /**
+   * Why a `not-run` gate's cache entry did not match: the key part that moved
+   * since the last cached pass (HEAD, dirty fingerprint, tree, inputs or
+   * environment), when a recent entry explains it (T14138).
+   */
+  cacheMiss?: string;
+  /**
+   * Why a stored pass is `not-run`: the refusal `cleo complete` would raise
+   * from this tree and environment (T14063).
+   */
+  reason?: string;
+  /** Command that re-binds that pass without re-running the test suite (T14063). */
+  fix?: string;
 }
 
 /**
@@ -308,6 +343,8 @@ export interface DonePlan {
   needsSatisfies: string[];
   /** Blockers, ordered: the first is the one to clear first. */
   blockers: DonePlanBlocker[];
+  /** Closure waivers on the task (T14812); each cleared its blocker. */
+  waivers?: ClosureWaiver[];
   /**
    * D11151: `implemented` evidence (with its criterion links) for each of the
    * task's earlier own-branch PRs, recorded as separate attempts before the
@@ -318,8 +355,25 @@ export interface DonePlan {
   commands: string[];
   /** True when no blocker remains and `commands` would succeed as planned. */
   ready: boolean;
+  /**
+   * Why the plan is not ready when no blocker says so (T14095): the task is
+   * already done, or there is no command to run. A plan with `ready: false`
+   * always carries a blocker or this reason.
+   */
+  readyReason?: string;
   /** The single next step: the first blocker's, or the first command. */
   next: DoneNextStep | null;
+  /**
+   * What completion will do with the task's worktree branch (T14053), decided
+   * by the same function `cleo complete` runs, from local refs only.
+   */
+  integration?: WorktreeIntegrationPlan;
+  /**
+   * Untracked files the change's evidence leaves out (T14125): scope is the
+   * task's commits against the base plus uncommitted tracked edits (staged
+   * and `git add -N` files included), never a stray file in the checkout.
+   */
+  untrackedSetAside?: string[];
 }
 
 /** One tool `cleo done` ran (or reused from the ADR-061 cache) before recording. */
@@ -370,4 +424,75 @@ export interface DoneBlockedDetails {
   recordedGates: VerificationGate[];
   /** The plan, for tooling. */
   plan: DonePlan;
+}
+
+/** A test file a covering test-run report must run, and why. */
+export interface OwedTestFile {
+  /** Repo-relative test file. */
+  file: string;
+  /** Why the binding requires it. */
+  reason: string;
+}
+
+/** An affected package a covering report must run at least one test file of. */
+export interface OwedTestPackage {
+  /** Workspace package name. */
+  name: string;
+  /** Changed itself, or depends on a changed package. */
+  reason: 'changed' | 'depends on a changed package';
+  /** Test files of this package the change adds or edits (the natural choice). */
+  changedTestFiles: string[];
+}
+
+/**
+ * The tests a task's change owes, as the `test-run:` binding and
+ * `cleo done --plan` enforce them (T13795).
+ *
+ * - `targeted`: a passing report of every `files` entry plus at least one test
+ *   file of every `packages` entry binds (config files and typecheck-only
+ *   dependents are owed their own results).
+ * - `full`: the change is workspace-wide; only `tool:test` (or `ci:<pr>`) binds.
+ * - `none`: no changed path to judge (no origin default branch, or no change).
+ */
+export interface TaskTestPlan {
+  /** Changed paths judged, or null when none could be read. */
+  changedPaths: string[] | null;
+  /** How the change can be tested. */
+  scope: 'targeted' | 'full' | 'none';
+  /** Why only a full run binds (`scope === 'full'`). */
+  reason?: string;
+  /** Exact test files a covering report must run. */
+  files: OwedTestFile[];
+  /** Packages a covering report must run at least one test file of. */
+  packages: OwedTestPackage[];
+  /** Affected packages with no test file at all. */
+  untestedPackages: string[];
+  /** CLEO config files the change edits, owed `tool:config-schema` instead of a test. */
+  configPaths: string[];
+  /** Typecheck-only dependent package dirs, owed a typecheck instead of a test. */
+  typecheckDirs: string[];
+  /**
+   * Whether the change has merged. A merged change is judged as `cleo complete`
+   * judges it: the task's own part of the landed change, and every test file it
+   * adds or edits owed by a test-run recorded on the default branch.
+   */
+  merged: boolean;
+  /** Whether the task already holds a standing testsPassed gate. */
+  gatePassed: boolean;
+  /** The testsPassed tool runs `cleo done` would use. */
+  toolRuns: DonePlanToolRun[];
+  /** The testsPassed blockers `cleo done --plan` reports. */
+  blockers: DonePlanBlocker[];
+}
+
+/** Result of `cleo tasks changeset <id> [--test-plan]` (T13795). */
+export interface TaskChangeSetReport {
+  /** Task id. */
+  taskId: string;
+  /** The change set `cleo done` derives. */
+  changeSet: TaskChangeSet;
+  /** Commits of the change, oldest first. */
+  commits: string[];
+  /** The tests owed (with `--test-plan`). */
+  testPlan?: TaskTestPlan;
 }

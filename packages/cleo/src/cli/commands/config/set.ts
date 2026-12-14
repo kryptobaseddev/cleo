@@ -101,6 +101,18 @@ export const configSetCommand = defineCommand({
     }
 
     const rawValue = String(args['value'] ?? '');
+    // T13787: the override cap is owner-only, sealed outside config.json.
+    if (key === 'evidence.overrideCapPerSession') {
+      const { runOwnerOverrideCapSet } = await import('../../lib/owner-override-cap.js');
+      await runOwnerOverrideCapSet(rawValue);
+      return;
+    }
+    // T14403: counted reviewer workers are owner-only, sealed outside config.json.
+    if (key === 'review.workers.counted') {
+      const { runOwnerReviewWorkersCountedSet } = await import('../../lib/owner-override-cap.js');
+      await runOwnerReviewWorkersCountedSet(rawValue);
+      return;
+    }
     const scope = parseWriteScope(args['scope'] as string | undefined);
     if (scope === null) {
       cliError(

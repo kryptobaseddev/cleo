@@ -11,7 +11,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type {
@@ -25,10 +25,11 @@ import type {
 } from '@cleocode/contracts';
 import type { GraphSourceRootAssessment } from '@cleocode/contracts/graph';
 import type { ScannedFile } from '@cleocode/nexus/pipeline';
+import { resolveProjectByCwd } from '@cleocode/paths';
 import { sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { z } from 'zod';
-import { worktreeScope } from '../paths.js';
+import { resolveCleoDir, worktreeScope } from '../paths.js';
 import { getProjectInfo } from '../project-info.js';
 import { createParserExecutionPort } from '../resources/spawn-wrapper.js';
 import { nexusNodes, nexusRelations } from '../store/schema/cleo-project/nexus-graph.js';
@@ -41,6 +42,7 @@ import {
   buildFileManifest,
   clearFileManifest,
   type GraphFileManifest,
+  readRunCost,
   writeFileManifest,
   writeRunCost,
 } from './graph-manifest.js';
@@ -129,9 +131,40 @@ export function readNexusParseCache(db: NodeSQLiteDatabase): GraphParseCacheEntr
     });
 }
 
+/** Upsert one parse-cache entry (inside the caller's transaction). */
+function upsertParseCacheEntry(tx: NodeSQLiteDatabase, entry: GraphParseCacheEntry): void {
+  tx.run(sql`INSERT INTO main._nexus_parse_cache (path, content_hash, fingerprint, generation, payload)
+    VALUES (${entry.path}, ${entry.contentHash}, ${entry.fingerprint}, ${entry.generation}, ${entry.payload})
+    ON CONFLICT(path) DO UPDATE SET content_hash = excluded.content_hash,
+      fingerprint = excluded.fingerprint, generation = excluded.generation, payload = excluded.payload`);
+}
+
+/**
+ * Persist a batch of parsed extractions outside the graph publication
+ * (T14009), so an aborted or killed analysis keeps its parse work. Entries are
+ * exact by path, content hash and extractor fingerprint; the next run reuses
+ * them, and the publication keeps only its own generation's files.
+ *
+ * @param db - Project graph database.
+ * @param entries - Extractions parsed since the last checkpoint.
+ */
+export function checkpointNexusParseCache(
+  db: NodeSQLiteDatabase,
+  entries: readonly GraphParseCacheEntry[],
+): void {
+  if (entries.length === 0) return;
+  db.transaction((tx) => {
+    for (const entry of entries) upsertParseCacheEntry(tx, entry);
+  });
+}
+
 /** Apply a parse-cache mutation inside the caller's publication transaction. */
 function applyParseCacheUpdate(tx: NodeSQLiteDatabase, update: GraphParseCacheUpdate): void {
   if (update.reset) tx.run(sql`DELETE FROM main._nexus_parse_cache`);
+  if (update.retainPaths)
+    tx.run(
+      sql`DELETE FROM main._nexus_parse_cache WHERE path NOT IN (SELECT value FROM json_each(${JSON.stringify(update.retainPaths)}))`,
+    );
   for (let offset = 0; offset < update.deletePaths.length; offset += 500) {
     const batch = update.deletePaths.slice(offset, offset + 500);
     tx.run(
@@ -144,10 +177,7 @@ function applyParseCacheUpdate(tx: NodeSQLiteDatabase, update: GraphParseCacheUp
   for (const entry of update.upserts) {
     if (entry.fingerprint !== update.fingerprint)
       throw new Error(`Parse cache entry ${entry.path} carries a foreign extractor fingerprint`);
-    tx.run(sql`INSERT INTO main._nexus_parse_cache (path, content_hash, fingerprint, generation, payload)
-      VALUES (${entry.path}, ${entry.contentHash}, ${entry.fingerprint}, ${entry.generation}, ${entry.payload})
-      ON CONFLICT(path) DO UPDATE SET content_hash = excluded.content_hash,
-        fingerprint = excluded.fingerprint, generation = excluded.generation, payload = excluded.payload`);
+    upsertParseCacheEntry(tx, entry);
   }
 }
 
@@ -480,6 +510,11 @@ function recordVerifiedProvenance(
 export interface NexusAnalysisParams {
   /** Per-file parser bounds and cancellation; native RSS containment is unverified. */
   parserLimits?: ParserExecutionLimits;
+  /**
+   * Epoch milliseconds at which the run's budget ends (T14016): uninterruptible
+   * phases start only when their estimate fits what is left.
+   */
+  deadlineAt?: number;
   /** Absolute path to the repository to analyze. */
   repoPath: string;
   /** Stable identity parent; defaults to repoPath and can differ from the analyzed source. */
@@ -548,6 +583,53 @@ export interface NexusAnalysisResult {
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+
+/** Where an analysis of a path would be written, when that is not the path's own project. */
+export interface AnalysisStoreMismatch {
+  /** The `.cleo/` whose store the analysis would write (the database's resolver). */
+  readonly storeDir: string;
+  /** The project the path belongs to (walk-up from it), or `null` when none. */
+  readonly pathProjectRoot: string | null;
+}
+
+/** `realpath` when the path exists, else the resolved path (comparison only). */
+function realOrResolved(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/**
+ * Whether analyzing `repoPath` would write the code graph into a store that is
+ * not `repoPath`'s own project store (T14153). The graph lives in the PROJECT
+ * `cleo.db`, opened through `resolveCleoDir(repoPath)`: under a `CLEO_DIR` pin
+ * that is the pinned store whatever the path, so analyzing another project's
+ * path would attribute its graph to the pinned project. With no pin the
+ * resolver walks up from the path itself, so a path inside a CLEO project
+ * writes that project's own store and is not a mismatch.
+ *
+ * Compares the store that would actually be written with the path's project,
+ * never merely whether a pin is set.
+ *
+ * @param repoPath - The path to analyze.
+ * @returns The mismatch, or `null` when the store written is the path's own.
+ * @task T14153
+ */
+export function analysisStoreMismatch(repoPath: string): AnalysisStoreMismatch | null {
+  let storeDir: string;
+  try {
+    storeDir = resolveCleoDir(repoPath);
+  } catch {
+    return { storeDir: '(unresolved)', pathProjectRoot: null };
+  }
+  const project = resolveProjectByCwd(repoPath);
+  if (project === null) return { storeDir, pathProjectRoot: null };
+  return realOrResolved(storeDir) === realOrResolved(join(project.projectRoot, '.cleo'))
+    ? null
+    : { storeDir, pathProjectRoot: project.projectRoot };
+}
 
 /**
  * Run the nexus code-intelligence pipeline on a repository.
@@ -738,13 +820,27 @@ async function runScopedNexusAnalysis(
     return currentFiles;
   };
 
+  // T14016: the last measured community phase, the estimate a budgeted run checks.
+  const previousCommunityMs = readRunCost(db)?.summary.phaseMs['communities'];
   const result = await runPipeline(repoPath, projectId, db, tables, onProgress, {
     parserExecution: createParserExecutionPort(),
     parserLimits: { ...params.parserLimits, signal },
+    ...(params.deadlineAt !== undefined
+      ? {
+          deadlineAt: params.deadlineAt,
+          communityEstimateMs: previousCommunityMs,
+        }
+      : {}),
     incremental: useIncremental,
     ...(fullReason ? { fullReason } : {}),
     ...(params.requireIncremental ? { requireIncremental: true } : {}),
     loadParseCache: () => readNexusParseCache(db),
+    // T14009: a rebuild resumes provably exact cached extractions (this build's
+    // fingerprint, same content hash) unless the owner asked for --full or the
+    // graph is being re-bound to a new root.
+    resumeParseCache: !full && !reboundFrom,
+    checkpointParseCache: (entries: readonly GraphParseCacheEntry[]) =>
+      checkpointNexusParseCache(db, entries),
     publishedFingerprint: publishedExtractorFingerprint(db),
     assessedRevision,
     sourceRoots,
@@ -810,8 +906,23 @@ async function runScopedNexusAnalysis(
   // can estimate a refresh before starting one (T12316).
   if (result.summary.mode !== 'unchanged') {
     try {
+      // T14016: a skipped community phase measured nothing; keep the last real
+      // measurement so the next budgeted run's estimate is not ~0.
+      const summary =
+        result.summary.communitiesSkipped && previousCommunityMs !== undefined
+          ? {
+              ...result.summary,
+              phaseMs: {
+                ...result.summary.phaseMs,
+                communities: Math.max(
+                  result.summary.phaseMs['communities'] ?? 0,
+                  previousCommunityMs,
+                ),
+              },
+            }
+          : result.summary;
       writeRunCost(db, {
-        summary: result.summary,
+        summary,
         durationMs: Date.now() - startTime,
         recordedAt: new Date().toISOString(),
       });
@@ -822,7 +933,7 @@ async function runScopedNexusAnalysis(
 
   // Best-effort: refresh nexus-bridge.md
   try {
-    const { refreshNexusBridge } = await import('@cleocode/core/internal' as string);
+    const { refreshNexusBridge } = await import('./nexus-bridge.js');
     await refreshNexusBridge(repoPath, projectId);
   } catch {
     // non-fatal
@@ -830,7 +941,7 @@ async function runScopedNexusAnalysis(
 
   // Best-effort: update multi-project registry
   try {
-    const { nexusUpdateIndexStats } = await import('@cleocode/core/internal' as string);
+    const { nexusUpdateIndexStats } = await import('./registry.js');
     await nexusUpdateIndexStats(repoPath, {
       nodeCount: result.nodeCount,
       relationCount: result.relationCount,

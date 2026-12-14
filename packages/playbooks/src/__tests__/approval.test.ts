@@ -7,11 +7,11 @@
  * @task T889 / T908 / W4-16
  */
 
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   approveGate,
@@ -23,6 +23,8 @@ import {
   getPlaybookSecret,
   rejectGate,
 } from '../approval.js';
+import { createPlaybookApproval } from '../state.js';
+import { applyPlaybookTwinSchema } from './twin-schema.js';
 
 const _require = createRequire(import.meta.url);
 type DatabaseSync = _DatabaseSyncType;
@@ -30,27 +32,9 @@ const { DatabaseSync } = _require('node:sqlite') as {
   DatabaseSync: new (...args: ConstructorParameters<typeof _DatabaseSyncType>) => DatabaseSync;
 };
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const MIGRATION_SQL = resolve(
-  __dirname,
-  '../../../core/migrations/drizzle-tasks/20260417220000_t889-playbook-tables/migration.sql',
-);
-
-function applyMigration(db: DatabaseSync, sql: string): void {
-  const statements = sql
-    .split(/--> statement-breakpoint/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  for (const stmt of statements) {
-    const lines = stmt.split('\n');
-    const hasSql = lines.some((l) => l.trim().length > 0 && !l.trim().startsWith('--'));
-    if (hasSql) db.exec(stmt);
-  }
-}
-
 function seedRun(db: DatabaseSync, runId: string): void {
   db.prepare(
-    `INSERT INTO playbook_runs (run_id, playbook_name, playbook_hash)
+    `INSERT INTO tasks_playbook_runs (run_id, playbook_name, playbook_hash)
      VALUES (?, 'rcasd', 'hash')`,
   ).run(runId);
 }
@@ -60,8 +44,8 @@ describe('W4-16: Resume-token generation', () => {
     const t1 = generateResumeToken('r1', 'n1', { a: 1, b: 2 }, 'secret');
     const t2 = generateResumeToken('r1', 'n1', { a: 1, b: 2 }, 'secret');
     expect(t1).toBe(t2);
-    expect(t1).toHaveLength(32);
-    expect(t1).toMatch(/^[0-9a-f]{32}$/);
+    expect(t1).toHaveLength(35);
+    expect(t1).toMatch(/^v2:[0-9a-f]{32}$/);
   });
 
   it('differs for different runIds', () => {
@@ -89,11 +73,30 @@ describe('W4-16: Resume-token generation', () => {
   });
 
   it('getPlaybookSecret reads CLEO_PLAYBOOK_SECRET from env override', () => {
-    const s = getPlaybookSecret({ CLEO_PLAYBOOK_SECRET: 'prod-secret' } as NodeJS.ProcessEnv);
+    const s = getPlaybookSecret({ CLEO_PLAYBOOK_SECRET: 'prod-secret' });
     expect(s).toBe('prod-secret');
-    const fallback = getPlaybookSecret({} as NodeJS.ProcessEnv);
-    expect(fallback.length).toBeGreaterThan(0);
-    expect(fallback).not.toBe('prod-secret');
+  });
+
+  it('persists a private secret per installation and produces different tokens across installations', () => {
+    const homeA = mkdtempSync(join(tmpdir(), 'playbook-key-a-'));
+    const homeB = mkdtempSync(join(tmpdir(), 'playbook-key-b-'));
+    try {
+      const a = getPlaybookSecret({ CLEO_HOME: homeA });
+      const key = readFileSync(join(homeA, 'machine-key'));
+      expect(key).toHaveLength(32);
+      if (process.platform !== 'win32')
+        expect(statSync(join(homeA, 'machine-key')).mode & 0o777).toBe(0o600);
+      expect(getPlaybookSecret({ CLEO_HOME: homeA })).toBe(a);
+      expect(readFileSync(join(homeA, 'machine-key'))).toEqual(key);
+      expect(getPlaybookSecret({ CLEO_HOME: homeA, CLEO_PLAYBOOK_SECRET: '' })).toBe(a);
+      const b = getPlaybookSecret({ CLEO_HOME: homeB });
+      expect(generateResumeToken('r', 'n', {}, a)).not.toBe(generateResumeToken('r', 'n', {}, b));
+      writeFileSync(join(homeA, 'machine-key'), 'corrupt');
+      expect(() => getPlaybookSecret({ CLEO_HOME: homeA })).toThrow(/invalid length/);
+    } finally {
+      rmSync(homeA, { recursive: true, force: true });
+      rmSync(homeB, { recursive: true, force: true });
+    }
   });
 });
 
@@ -103,7 +106,7 @@ describe('W4-16: Approval DB operations', () => {
   beforeEach(() => {
     db = new DatabaseSync(':memory:');
     db.exec('PRAGMA foreign_keys=ON');
-    applyMigration(db, readFileSync(MIGRATION_SQL, 'utf8'));
+    applyPlaybookTwinSchema(db);
     seedRun(db, 'run-1');
   });
 
@@ -143,7 +146,7 @@ describe('W4-16: Approval DB operations', () => {
     expect(approval.reason).toBe('auto-approve low-risk deterministic step');
 
     const row = db
-      .prepare('SELECT auto_passed FROM playbook_approvals WHERE approval_id = ?')
+      .prepare('SELECT auto_passed FROM tasks_playbook_approvals WHERE approval_id = ?')
       .get(approval.approvalId) as { auto_passed: number };
     expect(row.auto_passed).toBe(1);
   });
@@ -195,6 +198,57 @@ describe('W4-16: Approval DB operations', () => {
     expect(updated.approver).toBe('auditor');
     expect(updated.reason).toBe('contract violation');
     expect(updated.approvedAt).toBeTruthy();
+  });
+
+  it('refuses legacy approval but lets the owner clear a pending legacy gate by rejection', () => {
+    const gate = createApprovalGate(db, {
+      runId: 'run-1',
+      nodeId: 'legacy',
+      bindings: {},
+      secret: 'test-secret',
+    });
+    const legacyToken = 'a'.repeat(32);
+    db.prepare('UPDATE tasks_playbook_approvals SET token = ? WHERE approval_id = ?').run(
+      legacyToken,
+      gate.approvalId,
+    );
+    expect(() => approveGate(db, legacyToken, 'owner', 'reviewed')).toThrowError(
+      expect.objectContaining({
+        codeName: 'E_APPROVAL_TOKEN_LEGACY',
+        fix: expect.stringContaining('cleo orchestrate reject'),
+      }),
+    );
+    expect(getPendingApprovals(db)).toEqual([
+      expect.objectContaining({
+        approvalId: gate.approvalId,
+        token: legacyToken,
+        status: 'pending',
+      }),
+    ]);
+    expect(rejectGate(db, legacyToken, 'owner', 'clear legacy gate')).toMatchObject({
+      status: 'rejected',
+    });
+    expect(getPendingApprovals(db)).toEqual([]);
+  });
+
+  it('a resume trace can only be rejected to clear it from pending', () => {
+    const trace = createPlaybookApproval(db, {
+      runId: 'run-1',
+      nodeId: 'gate',
+      token: 'resume:legacy-token:1234',
+    });
+    expect(() => approveGate(db, trace.token, 'owner')).toThrowError(
+      expect.objectContaining({
+        codeName: 'E_APPROVAL_RESUME_TRACE',
+        fix: expect.stringContaining('cleo orchestrate reject <resumeToken>'),
+      }),
+    );
+    expect(getPendingApprovals(db)).toHaveLength(1);
+    expect(rejectGate(db, trace.token, 'owner', 'clear resume trace')).toMatchObject({
+      status: 'rejected',
+      reason: 'clear resume trace',
+    });
+    expect(getPendingApprovals(db)).toEqual([]);
   });
 
   it('rejectGate throws E_APPROVAL_ALREADY_DECIDED for already-rejected gate', () => {
@@ -266,7 +320,7 @@ describe('W4-16: Approval DB operations', () => {
 
     // Query by token round-trips the same approvalId
     const lookup = db
-      .prepare('SELECT approval_id FROM playbook_approvals WHERE token = ?')
+      .prepare('SELECT approval_id FROM tasks_playbook_approvals WHERE token = ?')
       .get(a.token) as { approval_id: string };
     expect(lookup.approval_id).toBe(a.approvalId);
 

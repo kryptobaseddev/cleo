@@ -1,0 +1,98 @@
+/**
+ * cleo update keeps every --acceptance value and refuses stray arguments (T14813, from the T14809 review).
+ *
+ * @task T14813
+ */
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { updateCommand } from '../update.js';
+
+const mockDispatch = vi.fn();
+const mockCliError = vi.fn();
+
+vi.mock('../../../dispatch/adapters/cli.js', () => ({
+  dispatchFromCli: (...args: unknown[]) => mockDispatch(...args),
+  maybeEmitDescribe: () => false,
+  handleRawError: vi.fn(),
+}));
+vi.mock('../../renderers/index.js', () => ({
+  cliOutput: vi.fn(),
+  cliError: (...args: unknown[]) => mockCliError(...args),
+}));
+
+async function run(args: Record<string, unknown>, rawArgs: string[]): Promise<void> {
+  const fn = updateCommand.run as (ctx: {
+    args: Record<string, unknown>;
+    rawArgs: string[];
+  }) => Promise<void>;
+  await fn({ args, rawArgs });
+}
+
+function acceptanceParam(): unknown {
+  const call = mockDispatch.mock.calls[0];
+  return (call?.[3] as { acceptance?: unknown } | undefined)?.acceptance;
+}
+
+describe('cleo update acceptance handling (T14813)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockDispatch.mockResolvedValue({
+      success: true,
+      data: { id: 'T001' },
+      _meta: {
+        gateway: 'mutate',
+        domain: 'tasks',
+        operation: 'update',
+        timestamp: '',
+        duration_ms: 0,
+        source: 'cli',
+        requestId: 'r',
+      },
+    });
+  });
+
+  it('a repeated --acceptance sets every criterion, not only the last', async () => {
+    await run({ taskId: 'T001', _: ['T001'], acceptance: 'AC2: second' }, [
+      'T001',
+      '--acceptance',
+      'AC1: first',
+      '--acceptance',
+      'AC2: second',
+    ]);
+    expect(acceptanceParam()).toEqual(['AC1: first', 'AC2: second']);
+  });
+
+  it('a repeated identical --acceptance is kept once', async () => {
+    await run({ taskId: 'T001', _: ['T001'], acceptance: 'AC1: first' }, [
+      'T001',
+      '--acceptance',
+      'AC1: first',
+      '--acceptance',
+      'AC1: first',
+    ]);
+    expect(acceptanceParam()).toEqual(['AC1: first']);
+  });
+
+  it('a criterion that starts with -- is kept, even when the parser read it as a flag', async () => {
+    await run({ taskId: 'T001', _: ['T001'], acceptance: '' }, [
+      'T001',
+      '--acceptance',
+      '--files only the named files',
+    ]);
+    expect(acceptanceParam()).toEqual(['--files only the named files']);
+  });
+
+  it('refuses an extra positional argument instead of ignoring it', async () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    await run({ taskId: 'T001', _: ['T001', 'AC2: second'], acceptance: 'AC1: first' }, [
+      'T001',
+      '--acceptance',
+      'AC1: first',
+      'AC2: second',
+    ]);
+    expect(mockDispatch).not.toHaveBeenCalled();
+    expect(mockCliError).toHaveBeenCalledOnce();
+    expect(String(mockCliError.mock.calls[0]?.[0])).toContain('"AC2: second"');
+    expect(exit).toHaveBeenCalledWith(6);
+    exit.mockRestore();
+  });
+});

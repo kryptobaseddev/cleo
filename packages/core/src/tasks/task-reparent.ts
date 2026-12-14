@@ -8,9 +8,15 @@ import { randomBytes } from 'node:crypto';
 import type { Task, TaskStatus } from '@cleocode/contracts';
 import { TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { isAllowedWorkGraphParentType } from '@cleocode/contracts/workgraph.js';
+import { loadConfig } from '../config.js';
+import type { TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import {
+  assertNoActiveChildrenForTerminal,
+  assertParentNotIrreversiblyTerminal,
+} from './child-disposition.js';
 import { childTypeForParentType } from './hierarchy.js';
-import { getHierarchyLimits } from './task-tree.js';
+import { countActiveChildren, resolveHierarchyPolicy } from './hierarchy-policy.js';
 
 /** Task record shape expected from the data layer. */
 type TaskRecord = Task;
@@ -28,7 +34,7 @@ function taskLogId(): string {
  * @returns Confirmation with old/new parent IDs, reopened ancestors, and the updated subtree IDs
  *
  * @remarks
- * Validates circular references, depth limits, sibling limits, and the PM-Core
+ * Validates circular references, resolved hierarchy limits, and the PM-Core
  * V2 parent/type matrix before writing. Reparenting moves the whole subtree;
  * Saga and Epic types are preserved while Task/Subtask descendants are adjusted
  * only when their new parent tier requires it.
@@ -45,6 +51,14 @@ export async function coreTaskReparent(
   projectRoot: string,
   taskId: string,
   newParentId: string | null,
+  options: {
+    /**
+     * Write through this caller-owned transaction instead of committing on its
+     * own, so a multi-task change (a cancel that reparents its children)
+     * commits as one unit (T14217).
+     */
+    tx?: TransactionAccessor;
+  } = {},
 ): Promise<{
   task: string;
   reparented: boolean;
@@ -65,7 +79,7 @@ export async function coreTaskReparent(
   const effectiveParentId = newParentId || null;
   const now = new Date().toISOString();
   const subtree = (await accessor.getSubtree(taskId)).filter((node) => node.id !== taskId);
-  const reparentLimits = getHierarchyLimits(projectRoot);
+  const reparentLimits = resolveHierarchyPolicy(await loadConfig(projectRoot));
 
   if (effectiveParentId === taskId) {
     throw new Error(`Moving '${taskId}' under itself would create circular reference`);
@@ -84,6 +98,8 @@ export async function coreTaskReparent(
     if (newParent.type === 'subtask') {
       throw new Error(`Cannot parent under subtask '${effectiveParentId}'`);
     }
+    // T12883 R1: never strand the moved subtree under a cancelled/archived parent.
+    assertParentNotIrreversiblyTerminal(newParent, taskId, 'move');
 
     // Check circular reference using subtree
     if (subtree.some((t: TaskRecord) => t.id === effectiveParentId)) {
@@ -97,11 +113,21 @@ export async function coreTaskReparent(
     parentDepth = newParentAncestors.length;
 
     // Check sibling limit (0 = unlimited)
-    const children = await accessor.getChildren(effectiveParentId);
-    const siblingCount = children.filter((t: TaskRecord) => t.id !== taskId).length;
+    const siblings = (await accessor.getChildren(effectiveParentId)).filter((t) => t.id !== taskId);
+    const siblingCount = reparentLimits.countDoneInLimit
+      ? siblings.length
+      : siblings.filter((t) => t.status !== 'done').length;
     if (reparentLimits.maxSiblings > 0 && siblingCount >= reparentLimits.maxSiblings) {
       throw new Error(
         `Cannot add child to ${effectiveParentId}: max siblings (${reparentLimits.maxSiblings}) exceeded`,
+      );
+    }
+
+    const activeCount = countActiveChildren(effectiveParentId, siblings);
+    if (reparentLimits.maxActiveSiblings > 0 && activeCount >= reparentLimits.maxActiveSiblings) {
+      // @sync-invariant none:input-shape active sibling caps are local placement policy, not synced-row validity
+      throw new Error(
+        `Parent ${effectiveParentId} already has ${activeCount} active children (maxActiveSiblings=${reparentLimits.maxActiveSiblings})`,
       );
     }
   }
@@ -193,14 +219,15 @@ export async function coreTaskReparent(
     }
   }
 
+  const writer = options.tx ?? accessor;
   for (const node of tasksToPersist) {
-    await accessor.upsertSingleTask(node);
+    await writer.upsertSingleTask(node);
   }
   for (const ancestor of affectedAncestors.values()) {
-    await accessor.upsertSingleTask(ancestor);
+    await writer.upsertSingleTask(ancestor);
   }
 
-  await accessor.appendLog({
+  await writer.appendLog({
     id: taskLogId(),
     timestamp: now,
     action: 'task_reparented',
@@ -604,6 +631,21 @@ export async function coreTaskBulkMove(
     }
     resolved.push(task);
   }
+  // T12883 R1: a terminal bulk status must not close a parent over live children.
+  if (status === 'done' || status === 'cancelled' || status === 'archived') {
+    const verb = status === 'done' ? 'complete' : status === 'archived' ? 'archive' : 'cancel';
+    for (const task of resolved) await assertNoActiveChildrenForTerminal(accessor, task.id, verb);
+  }
+  // T12883 R3: pipeline_stage only moves forward, as updateTask enforces.
+  if (pipelineStage) {
+    const { validatePipelineTransition } = await import('./pipeline-stage.js');
+    for (const task of resolved) validatePipelineTransition(task.pipelineStage, pipelineStage);
+  }
+  // T12883 R2: done only with every acceptance criterion covered.
+  if (status === 'done') {
+    const { assertAcCoveredForDone } = await import('./ac-coverage-gate.js');
+    for (const task of resolved) await assertAcCoveredForDone(task.id, accessor);
+  }
 
   const now = new Date().toISOString();
   const fields: { status?: TaskStatus; pipelineStage?: string; updatedAt: string } = {
@@ -725,6 +767,12 @@ export async function coreTaskRestore(
     );
   }
 
+  // T12883 R1: a child restored under a still-cancelled parent is stranded.
+  if (task.parentId) {
+    const parent = await accessor.loadSingleTask(task.parentId);
+    if (parent) assertParentNotIrreversiblyTerminal(parent, taskId, 'restore');
+  }
+
   const tasksToRestore: TaskRecord[] = [task];
   if (params?.cascade) {
     const findCancelledChildren = async (parentId: string): Promise<void> => {
@@ -745,6 +793,8 @@ export async function coreTaskRestore(
     t.status = 'pending';
     t.cancelledAt = undefined;
     t.cancellationReason = undefined;
+    t.cancellationKind = undefined;
+    t.replacedBy = undefined;
     t.updatedAt = now;
     // T871: when a task was cancelled, pipelineStage was advanced to the
     // terminal `cancelled` marker. On restore we re-enter the active chain
@@ -795,9 +845,11 @@ export async function coreTaskUnarchive(
 ): Promise<{ task: string; unarchived: boolean; title: string; status: string }> {
   const accessor = await getTaskAccessor(projectRoot);
 
-  // Check if task already exists in active tasks
-  const existingTask = await accessor.taskExists(taskId);
-  if (existingTask) {
+  // An archived task keeps its row (status 'archived'), so only a row in any
+  // other status means the task is already active (T12883: the old taskExists
+  // check refused every archived task, so unarchive could never succeed).
+  const existingTask = await accessor.loadSingleTask(taskId);
+  if (existingTask && existingTask.status !== 'archived') {
     throw new Error(`Task '${taskId}' already exists in active tasks`);
   }
 
@@ -813,6 +865,12 @@ export async function coreTaskUnarchive(
 
   const task = archive.archivedTasks[taskIndex]!;
 
+  // T12883 R1: a task unarchived under a cancelled/archived parent is stranded.
+  if (task.parentId) {
+    const parent = await accessor.loadSingleTask(task.parentId);
+    if (parent) assertParentNotIrreversiblyTerminal(parent, taskId, 'restore');
+  }
+
   // Remove archive metadata if present on the raw record
   if ('_archive' in task) {
     Reflect.deleteProperty(task, '_archive');
@@ -825,6 +883,13 @@ export async function coreTaskUnarchive(
     }
     // rawStatus is validated above as a member of TASK_STATUSES
     const targetStatus = rawStatus as TaskStatus;
+    // The requested status was validated but never written (T12883 audit).
+    task.status = targetStatus;
+    // T12883 R2: unarchiving straight to done needs its criteria covered.
+    if (targetStatus === 'done') {
+      const { assertAcCoveredForDone } = await import('./ac-coverage-gate.js');
+      await assertAcCoveredForDone(taskId, accessor);
+    }
     if (targetStatus !== 'done') {
       task.completedAt = undefined;
     }

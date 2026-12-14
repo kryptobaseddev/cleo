@@ -37,9 +37,10 @@ import type {
   ValidateVerifyExplainParams,
   ValidateWorkflowComplianceParams,
 } from '@cleocode/contracts';
-import { resolveWorktreeRouting } from '@cleocode/core/core-paths';
+import { resolveInvokingCheckout, resolveWorktreeRouting } from '@cleocode/core/core-paths';
 import { getLogger } from '@cleocode/core/logger';
 import { getProjectRoot } from '@cleocode/core/project-scope';
+import { joinCommandLine } from '@cleocode/core/tasks/command-line';
 import {
   checkComplianceRecord,
   checkComplianceSummary,
@@ -49,11 +50,43 @@ import {
   checkValidateManifest,
   checkValidateOutput,
 } from '@cleocode/core/validation/ops';
-import { defineTypedHandler, lafsError, lafsSuccess, typedDispatch } from '../adapters/typed.js';
+import {
+  defineTypedHandler,
+  lafsError,
+  lafsSuccess,
+  typedDispatch,
+  wrapCoreResult,
+} from '../adapters/typed.js';
 import type { DispatchResponse, DomainHandler } from '../types.js';
-import { handleErrorResult } from './_base.js';
+import { envelopeToEngineResult, handleErrorResult, wrapResult } from './_base.js';
 import { dispatchMeta } from './_meta.js';
 import { lazyOperation } from './lazy.js';
+
+/** Most evidence lines a `verify --run` fix hint quotes (T14528). */
+const GATE_EVIDENCE_FIX_LINES = 3;
+/** Most evidence characters a `verify --run` fix hint quotes (T14528). */
+const GATE_EVIDENCE_FIX_CHARS = 240;
+
+/**
+ * Bound a failing gate's raw evidence (often full tool stdout) for its fix
+ * hint: the first non-empty lines up to a character cap, plus a pointer to
+ * the full text in `error.details`, so the hint never inlines unbounded
+ * output (T14528).
+ */
+function summarizeGateEvidence(evidence: string, failureIndex: number): string {
+  const pointer = `error.details.failures[${failureIndex}].evidence`;
+  const lines = evidence
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const head = lines.slice(0, GATE_EVIDENCE_FIX_LINES).join(' | ');
+  if (head.length === 0) return `inspect ${pointer}`;
+  const clipped =
+    head.length > GATE_EVIDENCE_FIX_CHARS ? `${head.slice(0, GATE_EVIDENCE_FIX_CHARS)}…` : head;
+  return lines.length > GATE_EVIDENCE_FIX_LINES || clipped !== head
+    ? `${clipped} (full output in ${pointer})`
+    : clipped;
+}
 
 // CORE operations load on first call (T13126): a command loads its own
 // modules, not every operation's in this domain.
@@ -94,6 +127,9 @@ const previewTaskGates = lazyOperation(
 );
 const validateGateVerify = lazyOperation(
   async () => (await import('@cleocode/core/validation/engine-ops')).validateGateVerify,
+);
+const recordCriterionReceipt = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/criterion-receipt')).recordCriterionReceipt,
 );
 const validateProtocolArchitectureDecision = lazyOperation(
   async () =>
@@ -198,7 +234,7 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
   },
 
   output: async (params: ValidateOutputParams) => {
-    const projectRoot = getProjectRoot();
+    const projectRoot = resolveInvokingCheckout(); // T14183: repo files of the invoking checkout
     if (!params.filePath) {
       return lafsError('E_INVALID_INPUT', 'filePath is required', 'output');
     }
@@ -236,7 +272,7 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
   },
 
   test: async (params: ValidateTestStatusParams) => {
-    const projectRoot = getProjectRoot();
+    const projectRoot = resolveInvokingCheckout(); // T14183: repo files of the invoking checkout
 
     if (params?.format === 'coverage') {
       try {
@@ -515,10 +551,45 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
   'gate.run': async (params: ValidateGateParams) => {
     const projectRoot = getProjectRoot();
     if (!params.taskId) {
-      return lafsError('E_INVALID_INPUT', 'taskId is required', 'gate.run');
+      return lafsError(
+        'E_INVALID_INPUT',
+        'taskId is required',
+        'gate.run',
+        'Find the active task with cleo current, then pass its ID to verify --run.',
+      );
     }
     try {
       const preview = await previewTaskGates(projectRoot, params);
+      const failures = preview.results
+        .filter((result) => result.result === 'error' || result.result === 'fail')
+        .map((result, failureIndex) => {
+          const reason =
+            result.errorMessage ??
+            (result.evidence
+              ? summarizeGateEvidence(result.evidence, failureIndex)
+              : `inspect the ${result.kind} gate output`);
+          const rerun = joinCommandLine([
+            'cleo',
+            'verify',
+            params.taskId,
+            '--run',
+            ...(result.req ? ['--req', result.req] : []),
+          ]);
+          return {
+            ...result,
+            fix: `${result.result === 'error' ? 'Resolve the execution error' : 'Fix the failed check'}: ${reason}. Then run ${rerun}`,
+          };
+        });
+      if (failures.length > 0) {
+        return lafsError(
+          // @sync-invariant none:local-only previews report execution outcomes without recording verification
+          'E_GATE_RUN_FAILED',
+          `Typed gate(s) did not pass: ${failures.map((result) => `${result.req ?? `#${result.index}`} (${result.result}): ${result.errorMessage ?? result.result}`).join('; ')}`,
+          'gate.run',
+          failures.map((result) => result.fix).join('\n'),
+          { ...preview, failures },
+        );
+      }
       return lafsSuccess(preview, 'gate.run');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -526,6 +597,9 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
         message.includes('not found') ? 'E_NOT_FOUND' : 'E_INTERNAL',
         message,
         'gate.run',
+        message.includes('not found')
+          ? `Check the task ID with ${joinCommandLine(['cleo', 'find', params.taskId])}`
+          : `Resolve the execution error: ${message}. Then run ${joinCommandLine(['cleo', 'verify', params.taskId, '--run'])}`,
       );
     }
   },
@@ -597,14 +671,23 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
   },
 
   canon: async (_params: ValidateCanonParams) => {
-    const projectRoot = getProjectRoot();
-    const { runCanonCheck } = await import('./check/canon.js');
+    const projectRoot = resolveInvokingCheckout(); // T14183: repo files of the invoking checkout
+    const { canonFailure, runCanonCheck } = await import('./check/canon.js');
     const result = runCanonCheck({ projectRoot });
+    // T14591: drift must fail the CLI (and the CI step) — an error envelope
+    // maps E_CANON_VIOLATION to exit 1; the full result rides in `details`.
+    if (!result.passed) {
+      const failure = canonFailure(result);
+      // @sync-invariant none:local-only read-only canon drift report over repo files; nothing is written
+      return lafsError('E_CANON_VIOLATION', failure.message, 'canon', failure.fix, {
+        result: { ...result },
+      });
+    }
     return lafsSuccess(result, 'canon');
   },
 
   'canon.docs': async (params: ValidateCanonDocsParams) => {
-    const projectRoot = getProjectRoot();
+    const projectRoot = resolveInvokingCheckout(); // T14183: repo files of the invoking checkout
     const { runCanonDocsCheck } = await import('./check/canon-docs.js');
     try {
       const result = runCanonDocsCheck({
@@ -617,15 +700,11 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
       // structured `result` (including the violations array) is forwarded
       // via `details` so tooling can grep / parse it on stdout.
       if (!result.passed) {
-        const firstFix = result.violations[0]?.fix ?? 'cleo docs add ...';
-        const fileList = result.violations.map((v) => `${v.file} (kind=${v.kind})`).join(', ');
-        return lafsError(
-          'E_CANON_VIOLATION',
-          `Docs canon violation: ${result.violations.length} raw *.md addition(s) bypass the SSoT — ${fileList}`,
-          'canon.docs',
-          `Route through SSoT instead: ${firstFix}`,
-          { result: result as unknown as Record<string, unknown> },
-        );
+        const { canonDocsFailure } = await import('./check/canon-docs.js');
+        const failure = canonDocsFailure(result);
+        return lafsError('E_CANON_VIOLATION', failure.message, 'canon.docs', failure.fix, {
+          result: result as unknown as Record<string, unknown>,
+        });
       }
       return lafsSuccess(result, 'canon.docs');
     } catch (err) {
@@ -673,7 +752,7 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
   },
 
   'test.run': async (params: ValidateTestRunParams) => {
-    const projectRoot = getProjectRoot();
+    const projectRoot = resolveInvokingCheckout(); // T14183: repo files of the invoking checkout
     try {
       const result = checkTestRun(projectRoot, params);
       return lafsSuccess(result, 'test.run');
@@ -688,7 +767,7 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
     // and remains for backward compat with existing CLI surface; new typed
     // callers SHOULD prefer `test.coverage` which targets checkTestCoverage
     // directly.
-    const projectRoot = getProjectRoot();
+    const projectRoot = resolveInvokingCheckout(); // T14183: repo files of the invoking checkout
     try {
       const result = checkTestCoverage(projectRoot, params ?? {});
       return lafsSuccess(result, 'test.coverage');
@@ -721,7 +800,32 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
     // is inside an XDG secondary worktree/subdir.
     const projectRoot = resolveWorktreeRouting().canonicalRoot;
     if (!params.taskId) {
-      return lafsError('E_INVALID_INPUT', 'taskId is required', 'gate.set');
+      return lafsError(
+        'E_INVALID_INPUT',
+        'taskId is required',
+        'gate.set',
+        'cleo verify <taskId> --gate <gate> --evidence <atoms>',
+      );
+    }
+    // T14199: a per-criterion receipt binds one criterion and sets no gate.
+    if (params.criterion === true) {
+      if (params.gate || params.all || params.reset || !params.evidence)
+        // @sync-invariant none:input-shape contradictory receipt flags are refused before any read; nothing is written
+        return lafsError(
+          // @sync-invariant none:input-shape contradictory receipt flags are refused before any read; nothing is written
+          'E_INVALID_INPUT',
+          '--criterion records a receipt for one criterion: it takes --evidence and excludes --gate/--all/--reset',
+          'gate.set',
+          `cleo verify ${params.taskId} --criterion --evidence 'decision:<id>;satisfies:${params.taskId}#AC<n>'`,
+        );
+      const receipt = await recordCriterionReceipt(projectRoot, {
+        taskId: params.taskId,
+        evidence: params.evidence,
+        ...(params.agent ? { agent: params.agent } : {}),
+      });
+      return receipt.success
+        ? lafsSuccess(receipt.data, 'gate.set')
+        : lafsError(receipt.error.code, receipt.error.message, 'gate.set', receipt.error.fix);
     }
     const gateParams = {
       taskId: params.taskId,
@@ -746,17 +850,9 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
         // Quality tracking errors must never surface to the verify flow
       }
     });
-    if (!result.success) {
-      return lafsError(
-        String(result.error?.code ?? 'E_INTERNAL'),
-        result.error?.message ?? 'Unknown error',
-        'gate.set',
-      );
-    }
-    return lafsSuccess(
-      result.data ?? { taskId: params.taskId, gates: {}, passed: false },
-      'gate.set',
-    );
+    // T14299 + T14536: keep the verify refusal's own fix and exit code (e.g.
+    // E_GATE_ADMISSION_REFUSED, exit 28) through the re-wrap.
+    return wrapCoreResult(result, 'gate.set');
   },
 });
 
@@ -823,21 +919,8 @@ export class CheckHandler implements DomainHandler {
         operation as keyof CheckOps & string,
         params ?? {},
       );
-      // T1434: normalize the LAFS error shape (`code: string | number`)
-      // to the DispatchError shape (`code: string`).
-      return {
-        meta: dispatchMeta('mutate', 'check', operation, startTime),
-        success: envelope.success,
-        ...(envelope.success
-          ? { data: envelope.data as unknown }
-          : {
-              error: {
-                code:
-                  envelope.error?.code !== undefined ? String(envelope.error.code) : 'E_INTERNAL',
-                message: envelope.error?.message ?? 'Unknown error',
-              },
-            }),
-      };
+      // T14536: keep the engine's fix, details and exit code (E_GATE_ADMISSION_REFUSED → 28).
+      return wrapResult(envelopeToEngineResult(envelope), 'mutate', 'check', operation, startTime);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       getLogger('domain:check').error(

@@ -166,6 +166,8 @@ function cli(args: readonly string[], extraEnv: Record<string, string> = {}): Ru
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     CLEO_HOME: home,
+    // Never install the machine's steward unit from a test (T14750).
+    CLEO_STEWARD_UNIT_DISABLE: '1',
     CLEO_ROOT: project,
     CLEO_PROJECT_ROOT: project,
     CLEO_DIR: join(project, '.cleo'),

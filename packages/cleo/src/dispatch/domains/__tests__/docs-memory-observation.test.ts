@@ -2,16 +2,23 @@
  * Tests for T9976 — auto-emit memory observation on `cleo docs add`.
  *
  * Covers:
- *   - AC1: `cleo docs add` emits a structured O-doc-<slug> memory observation
- *          with payload `{slug, ownerId, type, attachmentId, addedAt, kind}`.
- *   - AC2: `cleo memory find '<slug>'` surfaces the observation.
- *   - AC3: `cleo memory verify <id>` round-trips and warns on missing attachment.
- *   - AC4: `cleo memory backfill-docs` sweeps existing attachments and emits
- *          observations for any not yet recorded.
+ *   - AC1/AC2: retired by T13985 (owner decision D11180): `cleo docs add`
+ *          records the link as an `llmtxt --documents--> owner` edge and no
+ *          longer writes a "Doc attached" observation.
+ *   - AC3: `cleo memory verify <id>` round-trips a legacy doc-attachment
+ *          observation and warns on a missing attachment.
+ *   - AC4: `cleo memory backfill-docs` sweeps existing attachments; since
+ *          T13985 it writes the missing `llmtxt --documents--> owner` edges.
  *
  * Strategy: real tasks.db + real brain.db via temp CLEO_DIR so FTS search
  * and brain writes exercise the actual storage layer without CLI overhead.
  * Each test suite gets an isolated temp directory.
+ *
+ * Foreground deadline (T14432): `docs add` observes its projection within a
+ * two-second wall-clock budget, and a loaded CI shard exceeded it, so the
+ * projection came back `pending` and the edge assertions flaked. The suite
+ * captures with a budget no shard load reaches; the deadline-exceeded path is
+ * covered by expiring an injected deadline on purpose.
  *
  * Note on memory.find search path: `searchBrainCompact` uses an RRF
  * fusion path by default that requires both FTS and vector hits. In fresh
@@ -29,6 +36,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DocAttachmentObservationPayload } from '@cleocode/contracts';
 import type { DocsAddResult } from '@cleocode/contracts/operations/docs';
+import type * as Projection from '@cleocode/core/docs/projection';
 import {
   _resetBrainWriterForTests,
   shutdownBrainWriter,
@@ -37,6 +45,33 @@ import { awaitBackgroundOps, pendingBackgroundOpCount } from '@cleocode/core/sto
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DocsHandler } from '../docs.js';
 import { MemoryHandler } from '../memory.js';
+
+/** When set, `docs add` observes its projection under an already-expired deadline (T14432). */
+const foreground = vi.hoisted(() => ({ expireAtProjection: false }));
+
+vi.mock('@cleocode/core/docs/projection', async (importOriginal) => {
+  const actual = await importOriginal<typeof Projection>();
+  const { createOperationExecutionContext } = await import('@cleocode/core/store/background-ops');
+  return {
+    ...actual,
+    // A budget no loaded shard reaches: the tests never race the wall clock.
+    captureDocumentProjection: (root: string, actor: string, key: string) =>
+      actual.captureDocumentProjection(root, actor, key, 2 ** 31),
+    projectDocumentAttachment: async (
+      context: Parameters<typeof Projection.projectDocumentAttachment>[0],
+      source: Parameters<typeof Projection.projectDocumentAttachment>[1],
+    ) => {
+      if (!foreground.expireAtProjection) return actual.projectDocumentAttachment(context, source);
+      // Injected deadline: the same captured identity with a zero budget.
+      const expired = createOperationExecutionContext(context.identity, { budgetMs: 0 });
+      try {
+        return await actual.projectDocumentAttachment(expired, source);
+      } finally {
+        expired.close();
+      }
+    },
+  };
+});
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -66,6 +101,41 @@ async function findDocObservationBySlug(
     )
     .get(likePattern, likePattern) as { id: string; narrative: string | null } | undefined;
   return row;
+}
+
+/** Seed a legacy (pre-T13985) Doc attached observation for `memory verify` round-trips. */
+async function seedLegacyDocObservation(
+  attachmentId: string,
+  slug: string,
+): Promise<{ id: string }> {
+  const { getBrainAccessor } = await import('@cleocode/core/internal');
+  const payload: DocAttachmentObservationPayload = {
+    kind: 'doc-attachment',
+    attachmentId,
+    ownerId: 'T9976',
+    addedAt: new Date().toISOString(),
+    slug,
+  };
+  const id = `O-doc-legacy-${slug}`;
+  await (await getBrainAccessor(tempDir)).addObservation({
+    id,
+    type: 'feature',
+    title: `Doc attached: ${slug}`,
+    narrative: JSON.stringify(payload),
+    sourceType: 'agent',
+  });
+  return { id };
+}
+
+/** `llmtxt --documents--> owner` edges pointing at an owner node (T13985). */
+async function documentsEdgesFor(ownerNodeId: string): Promise<Array<{ from_id: string }>> {
+  const { getBrainDb, getBrainNativeDb } = await import('@cleocode/core/internal');
+  await getBrainDb();
+  const db = getBrainNativeDb();
+  if (!db) return [];
+  return db
+    .prepare("SELECT from_id FROM brain_page_edges WHERE to_id = ? AND edge_type = 'documents'")
+    .all(ownerNodeId) as Array<{ from_id: string }>;
 }
 
 // ---------------------------------------------------------------------------
@@ -101,6 +171,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  foreground.expireAtProjection = false;
   await awaitBackgroundOps();
   await shutdownBrainWriter();
   _resetBrainWriterForTests();
@@ -111,12 +182,12 @@ afterEach(async () => {
 });
 
 // ---------------------------------------------------------------------------
-// AC1 + AC2 — docs.add emits observation; memory find surfaces it
+// AC1 + AC2 — retired by T13985 (D11180): docs.add writes a documents edge
 // ---------------------------------------------------------------------------
 
-describe('T9976 — docs.add emits memory observation (AC1 + AC2)', () => {
-  it('emits a doc-attachment observation after docs.add with slug', async () => {
-    const slug = 'my-t9976-spec';
+describe('T9976/T13985 — docs.add records the documents link', () => {
+  it('docs.add records a documents edge and no Doc attached observation (T13985)', async () => {
+    const slug = 'my-spec';
 
     const addResp = await docsHandler.mutate('add', {
       ownerId: 'T9976',
@@ -126,48 +197,15 @@ describe('T9976 — docs.add emits memory observation (AC1 + AC2)', () => {
       attachedBy: 'test',
     });
     expect(addResp.success, `docs.add failed: ${JSON.stringify(addResp.error)}`).toBe(true);
-    expect((addResp.data as DocsAddResult).projection, JSON.stringify(addResp.data)).toMatchObject({
-      status: 'completed',
-    });
-    const addData = addResp.data as DocsAddResult;
+    const projection = (addResp.data as DocsAddResult).projection;
+    expect(projection, JSON.stringify(addResp.data)).toMatchObject({ status: 'completed' });
+    expect(projection?.receipt).toMatchObject({ documents: true });
 
-    // Completed projection makes its persisted observation immediately readable.
-    const foundRow = await findDocObservationBySlug(slug);
-
-    expect(
-      foundRow,
-      `expected docs.add to emit an observation containing slug '${slug}'`,
-    ).toBeDefined();
-
-    // AC1: validate structured payload in the narrative
-    expect(typeof foundRow?.narrative).toBe('string');
-    if (foundRow?.narrative) {
-      const payload = JSON.parse(foundRow.narrative) as Partial<DocAttachmentObservationPayload>;
-      expect(payload.kind).toBe('doc-attachment');
-      expect(payload.attachmentId).toBe(addData.attachmentId);
-      expect(payload.slug).toBe(slug);
-      expect(payload.ownerId).toBe('T9976');
-      expect(payload.type).toBe('spec');
-      expect(typeof payload.addedAt).toBe('string');
-    }
-
-    // AC2: memory.find surfaces the entry (may use LIKE fallback in fresh DBs).
-    // Use `tables: ['observations']` to restrict search to observations table and
-    // avoid RRF cross-table fusion which requires vector index not present in tests.
-    const findResp = await memoryHandler.query('find', {
-      query: slug,
-      tables: ['observations'],
-    });
-    expect(findResp.success).toBe(true);
-    // The compact result uses `results` field per SearchBrainCompactResult contract.
-    const findData = findResp.data as { results?: Array<{ id: string; title: string }> };
-    const results = findData.results ?? [];
-    const hit = results.find((r) => r.title.includes(slug) || r.id === foundRow?.id);
-    expect(
-      hit,
-      `memory.find('${slug}', {tables: ['observations']}) did not surface the observation`,
-    ).toBeDefined();
-    expect(hit?.title).toContain(slug);
+    // D11180 retired T9976 AC1: the link is the edge, not an observation.
+    expect(await findDocObservationBySlug(slug)).toBeUndefined();
+    const edges = await documentsEdgesFor('task:T9976');
+    expect(edges).toHaveLength(1);
+    expect(edges[0]?.from_id).toMatch(/^llmtxt:[a-f0-9]{64}$/);
   });
 
   it('drains actual memory.find retrieval writes before fixture teardown', async () => {
@@ -185,18 +223,19 @@ describe('T9976 — docs.add emits memory observation (AC1 + AC2)', () => {
         finished.resolve();
       }
     });
-    const slug = 't12283-retrieval-lifetime';
+    const slug = 'retrieval-lifetime';
     let drain: Promise<void> | undefined;
     try {
-      const added = await docsHandler.mutate('add', {
-        ownerId: 'T9976',
-        file: fixtureFile,
-        slug,
-        attachedBy: 'test',
+      // A real observation: doc-attachment rows are excluded from recall (T13946).
+      const { getBrainAccessor } = await import('@cleocode/core/internal');
+      await (await getBrainAccessor(tempDir)).addObservation({
+        id: 'O-t12283',
+        type: 'discovery',
+        title: `Retrieval lifetime ${slug}`,
+        narrative: `memory find drains its retrieval log write ${slug}`,
+        sourceType: 'agent',
       });
-      expect(added.success).toBe(true);
-      expect((added.data as DocsAddResult).projection).toMatchObject({ status: 'completed' });
-      expect(await findDocObservationBySlug(slug)).toBeDefined();
+      await awaitBackgroundOps();
       const found = await memoryHandler.query('find', { query: slug, tables: ['observations'] });
       expect(found.success).toBe(true);
       await entered.promise;
@@ -216,7 +255,6 @@ describe('T9976 — docs.add emits memory observation (AC1 + AC2)', () => {
           ?.prepare('SELECT query FROM brain_retrieval_log WHERE query = ?')
           .get(slug),
       ).toMatchObject({ query: slug });
-      expect(await findDocObservationBySlug(slug)).toBeDefined();
     } finally {
       release.resolve();
       if (spy.mock.calls.length > 0) await finished.promise;
@@ -225,8 +263,8 @@ describe('T9976 — docs.add emits memory observation (AC1 + AC2)', () => {
     }
   });
 
-  it('emits a doc-attachment observation for URL attachments', async () => {
-    const slug = 't9976-url-slug';
+  it('writes no Doc attached observation for URL attachments (T13985)', async () => {
+    const slug = 'url-slug';
 
     const addResp = await docsHandler.mutate('add', {
       ownerId: 'T9976',
@@ -238,21 +276,50 @@ describe('T9976 — docs.add emits memory observation (AC1 + AC2)', () => {
     expect((addResp.data as DocsAddResult).projection, JSON.stringify(addResp.data)).toMatchObject({
       status: 'completed',
     });
-    const addData = addResp.data as DocsAddResult;
+    expect(await findDocObservationBySlug(slug)).toBeUndefined();
+  });
+});
 
-    const foundRow = await findDocObservationBySlug(slug);
+describe('T14432 — docs.add when the foreground deadline is exceeded', () => {
+  it('keeps the attachment, reports the projection pending, and backfill-docs restores the edge', async () => {
+    const slug = 'deadline-exceeded';
+    foreground.expireAtProjection = true;
 
-    expect(
-      foundRow,
-      `expected docs.add URL to emit an observation containing slug '${slug}'`,
-    ).toBeDefined();
+    const addResp = await docsHandler.mutate('add', {
+      ownerId: 'T9976',
+      file: fixtureFile,
+      slug,
+      type: 'spec',
+      attachedBy: 'test',
+    });
+    // The canonical attachment write is independent of the projection deadline.
+    expect(addResp.success, `docs.add failed: ${JSON.stringify(addResp.error)}`).toBe(true);
+    const added = addResp.data as DocsAddResult;
+    expect(added.attachmentId).toBeTruthy();
+    expect(added.projection, JSON.stringify(added)).toMatchObject({
+      status: 'pending',
+      coverage: 'missing',
+      deadlineExceeded: true,
+    });
+    expect(added.projection?.diagnostics).toContain(
+      'Foreground observation ended (E_OPERATION_DEADLINE); underlying outcome remains unresolved',
+    );
+    expect(added.projection?.receipt).toBeUndefined();
+    await awaitBackgroundOps();
+    expect(await documentsEdgesFor('task:T9976')).toHaveLength(0);
+    expect(await findDocObservationBySlug(slug)).toBeUndefined();
 
-    if (foundRow?.narrative) {
-      const payload = JSON.parse(foundRow.narrative) as Partial<DocAttachmentObservationPayload>;
-      expect(payload.kind).toBe('doc-attachment');
-      expect(payload.attachmentId).toBe(addData.attachmentId);
-      expect(payload.slug).toBe(slug);
-    }
+    // The missed edge is recoverable through the supported backfill.
+    foreground.expireAtProjection = false;
+    const backfill = await memoryHandler.mutate('backfill-docs', {});
+    expect(backfill.success, `backfill-docs failed: ${JSON.stringify(backfill.error)}`).toBe(true);
+    expect(backfill.data).toMatchObject({
+      written: 1,
+      writtenAttachmentIds: [added.attachmentId],
+    });
+    const edges = await documentsEdgesFor('task:T9976');
+    expect(edges).toHaveLength(1);
+    expect(edges[0]?.from_id).toMatch(/^llmtxt:[a-f0-9]{64}$/);
   });
 });
 
@@ -275,11 +342,12 @@ describe('T9976 — memory.verify round-trips against docs store (AC3)', () => {
       status: 'completed',
     });
 
-    // Verify the actual awaited projection, with no polling or missing-row skip.
-    const foundRow = await findDocObservationBySlug(slug);
-
-    expect(foundRow).toBeDefined();
-    if (!foundRow) throw new Error('Completed projection lacks its observation');
+    // Since T13985 docs add writes no observation; verify keeps its round-trip
+    // for the legacy Doc attached rows still in stores, so seed one.
+    const foundRow = await seedLegacyDocObservation(
+      (addResp.data as DocsAddResult).attachmentId,
+      slug,
+    );
 
     const verifyResp = await memoryHandler.mutate('verify', { id: foundRow.id });
     expect(verifyResp.success).toBe(true);
@@ -309,11 +377,7 @@ describe('T9976 — memory.verify round-trips against docs store (AC3)', () => {
       status: 'completed',
     });
     const addData = addResp.data as DocsAddResult;
-
-    const foundRow = await findDocObservationBySlug(slug);
-
-    expect(foundRow).toBeDefined();
-    if (!foundRow) throw new Error('Completed projection lacks its observation');
+    const foundRow = await seedLegacyDocObservation(addData.attachmentId, slug);
 
     // Remove the attachment so the next verify finds it missing
     const removeResp = await docsHandler.mutate('remove', {
@@ -343,45 +407,49 @@ describe('T9976 — memory.verify round-trips against docs store (AC3)', () => {
 // ---------------------------------------------------------------------------
 
 describe('T9976 — memory.backfill-docs sweeps existing attachments (AC4)', () => {
-  it('backfill-docs emits observations and is idempotent on re-run', async () => {
-    // Add an attachment without a slug (plain file attach)
+  it('backfill-docs writes missing documents edges and is idempotent (T13985)', async () => {
     const addA = await docsHandler.mutate('add', {
       ownerId: 'T9976',
       file: fixtureFile,
       attachedBy: 'test',
     });
     expect(addA.success).toBe(true);
-    expect((addA.data as DocsAddResult).projection, JSON.stringify(addA.data)).toMatchObject({
-      status: 'completed',
+    const added = addA.data as DocsAddResult;
+    expect(added.projection, JSON.stringify(added)).toMatchObject({ status: 'completed' });
+
+    // docs add already wrote the canonical edge, so the first backfill writes nothing.
+    const first = await memoryHandler.mutate('backfill-docs', {});
+    expect(first.success, `backfill-docs failed: ${JSON.stringify(first.error)}`).toBe(true);
+    const firstData = first.data as { total: number; written: number; skipped: number };
+    expect(firstData.total).toBeGreaterThanOrEqual(1);
+    expect(firstData.written).toBe(0);
+    expect(firstData.skipped).toBe(firstData.total);
+
+    // An attachment that lost (or predates) its edge gets it back, once.
+    const { getBrainNativeDb } = await import('@cleocode/core/internal');
+    const db = getBrainNativeDb(tempDir)!;
+    expect(await documentsEdgesFor('task:T9976')).toHaveLength(1);
+    db.prepare("DELETE FROM brain_page_edges WHERE edge_type = 'documents'").run();
+    const second = await memoryHandler.mutate('backfill-docs', {});
+    expect((second.data as { written: number; writtenAttachmentIds: string[] }).written).toBe(1);
+    expect(await documentsEdgesFor('task:T9976')).toHaveLength(1);
+    const third = await memoryHandler.mutate('backfill-docs', {});
+    expect((third.data as { written: number }).written).toBe(0);
+  });
+
+  it('docs add writes the documents edge even with brain.autoCapture off (T13985)', async () => {
+    await writeFile(
+      join(tempDir, '.cleo/config.json'),
+      JSON.stringify({ brain: { autoCapture: false } }),
+    );
+    const added = await docsHandler.mutate('add', {
+      ownerId: 'T9976',
+      file: fixtureFile,
+      slug: 'autocapture-off',
+      attachedBy: 'test',
     });
-
-    // First backfill retains the already verified attachment observation.
-    const backfillResp = await memoryHandler.mutate('backfill-docs', {});
-    expect(
-      backfillResp.success,
-      `backfill-docs failed: ${JSON.stringify(backfillResp.error)}`,
-    ).toBe(true);
-    const backfillData = backfillResp.data as {
-      total: number;
-      emitted: number;
-      skipped: number;
-      emittedAttachmentIds: string[];
-      hint: string;
-    };
-
-    expect(backfillData.total).toBeGreaterThanOrEqual(1);
-    // Conservation: emitted + skipped == total
-    expect(backfillData.emitted + backfillData.skipped).toBe(backfillData.total);
-    expect(typeof backfillData.hint).toBe('string');
-    expect(backfillData.hint.length).toBeGreaterThan(0);
-
-    // Existing attachment observations must make repeated backfill immediately idempotent.
-
-    // Second run must be fully idempotent — 0 emitted, all skipped
-    const backfill2 = await memoryHandler.mutate('backfill-docs', {});
-    expect(backfill2.success).toBe(true);
-    const backfill2Data = backfill2.data as { emitted: number; skipped: number; total: number };
-    expect(backfill2Data.emitted).toBe(0);
-    expect(backfill2Data.skipped).toBe(backfill2Data.total);
+    expect(added.success).toBe(true);
+    expect((added.data as DocsAddResult).projection).toMatchObject({ status: 'completed' });
+    expect(await documentsEdgesFor('task:T9976')).toHaveLength(1);
   });
 });

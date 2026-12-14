@@ -11,8 +11,8 @@
  *
  * History:
  *   v1: `let _DatabaseSyncCtor = null` lived in sqlite.ts. When Vitest eagerly
- *       traces the dynamic `import('../memory/dispatch-trace.js')` in
- *       agent-resolver.ts, it re-entered sqlite.ts before its module scope
+ *       traced the dynamic `import('../memory/dispatch-trace.js')` that
+ *       agent-resolver.ts had until T13946, it re-entered sqlite.ts before its module scope
  *       finished executing. The `let` is in TDZ → ReferenceError.
  *   v2: Moved the cache into sqlite-native.ts. Still had a static
  *       `import { getDbSyncConstructor }` in sqlite.ts → Vite SSR transforms
@@ -58,8 +58,11 @@ describe('sqlite-native.ts leaf module (T1331 v3)', () => {
     const { getDbSyncConstructor } = await import('../sqlite-native.js');
     const ctor = getDbSyncConstructor();
     expect(typeof ctor).toBe('function');
-    // Verify the constructor name matches the real node:sqlite export
-    expect(ctor.name).toBe('DatabaseSync');
+    // It is the real node:sqlite export. Compared by identity, not name:
+    // Node 26 makes `DatabaseSync` an alias of `Database`, so its name is
+    // 'Database' there and 'DatabaseSync' on Node 24 (T14068).
+    const sqlite = await vi.importActual<typeof import('node:sqlite')>('node:sqlite');
+    expect(ctor).toBe(sqlite.DatabaseSync);
   });
 
   it('getDbSyncConstructor() returns the memoized constructor on subsequent calls', async () => {

@@ -185,16 +185,76 @@ const askEnforceSubcommand = defineCommand({
   },
 });
 
+const stopSubcommand = defineCommand({
+  meta: {
+    name: 'stop',
+    description:
+      'Stop hook (T13796): ask the live goal runtime first (CLEO_GOAL_TICK_COMMAND, default `ocg tick`) and pass its block verbatim, else run ask-enforce. A turn end never ends the CLEO session (T13913). Fails open.',
+  },
+  args: {
+    provider: {
+      type: 'string',
+      description: 'Harness protocol to answer in: claude-code (default), codex',
+    },
+  },
+  async run({ args }) {
+    const { runHookCli } = await import('../hook-entry.js');
+    const provider = typeof args.provider === 'string' ? args.provider : 'claude-code';
+    process.exitCode = await runHookCli(['stop', '--provider', provider]);
+  },
+});
+
+const sessionEndSubcommand = defineCommand({
+  meta: {
+    name: 'session-end',
+    description:
+      'SessionEnd hook (T13913): the harness session really ended, so end the CLEO session (cleo session end, detached, waited for at most 20 s). Its stdin is not read; it prints nothing.',
+  },
+  args: {
+    provider: {
+      type: 'string',
+      description: 'Harness whose session ended: claude-code (default)',
+    },
+  },
+  async run({ args }) {
+    const { runHookCli } = await import('../hook-entry.js');
+    const provider = typeof args.provider === 'string' ? args.provider : 'claude-code';
+    process.exitCode = await runHookCli(['session-end', '--provider', provider]);
+  },
+});
+
+const subagentStartSubcommand = defineCommand({
+  meta: {
+    name: 'subagent-start',
+    description:
+      'SubagentStart hook (T13667): give harness-spawned subagents the ct-lean rules at the effective level (none at off). Reads the hook JSON on stdin; prints the harness answer.',
+  },
+  args: {
+    provider: {
+      type: 'string',
+      description: 'Harness protocol to answer in: claude-code (default)',
+    },
+  },
+  async run({ args }) {
+    const { runHookCli } = await import('../hook-entry.js');
+    const provider = typeof args.provider === 'string' ? args.provider : 'claude-code';
+    process.exitCode = await runHookCli(['subagent-start', '--provider', provider]);
+  },
+});
+
 /** cleo hook — agent-harness hooks (stdout is the harness protocol). */
 export const hookCommand = defineCommand({
   meta: {
     name: 'hook',
     description:
-      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command --provider claude-code|codex|kimi|opencode',
+      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start --provider <harness>',
   },
   subCommands: {
     'heavy-command': heavyCommandSubcommand,
     'ask-enforce': askEnforceSubcommand,
+    stop: stopSubcommand,
+    'session-end': sessionEndSubcommand,
+    'subagent-start': subagentStartSubcommand,
     sync: syncSubcommand,
     run: runSubcommand,
     check: checkSubcommand,

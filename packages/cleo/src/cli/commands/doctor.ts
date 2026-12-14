@@ -39,6 +39,7 @@ import { doctorExodusCommand } from './doctor-exodus.js';
 import { doctorExodusResidueCommand } from './doctor-exodus-residue.js';
 import { doctorFkCheckCommand } from './doctor-fk-check.js';
 import { doctorGlobalDeliveryCommand } from './doctor-global-delivery.js';
+import { doctorGoalRuntimeCommand } from './doctor-goal-runtime.js';
 import { doctorHeavyCommandHookCommand } from './doctor-heavy-command-hook.js';
 import { doctorHooksCommand } from './doctor-hooks.js';
 import { doctorKnowledgeSubcommand } from './doctor-knowledge.js';
@@ -54,6 +55,7 @@ import { runDoctorProjects } from './doctor-projects.js';
 import { doctorRegistryCommand } from './doctor-projects-registry.js';
 import { doctorReleaseReadinessCommand } from './doctor-release-readiness.js';
 import { doctorRepairCommand } from './doctor-repair.js';
+import { doctorRepairStoreCommand } from './doctor-repair-store.js';
 import { doctorRowIdentityCommand } from './doctor-row-identity.js';
 import { doctorSkillFixturesCommand } from './doctor-skill-fixtures.js';
 import { doctorSplitBrainCommand } from './doctor-split-brain.js';
@@ -63,6 +65,7 @@ import { doctorSyncTriggersCommand } from './doctor-sync-triggers.js';
 import { doctorSystemCommand } from './doctor-system.js';
 import { doctorToolLocksCommand } from './doctor-tool-locks.js';
 import { doctorTwinCollapseCommand } from './doctor-twin-collapse.js';
+import { doctorTypeMatrixCommand } from './doctor-type-matrix.js';
 import { doctorWorktreeStoresCommand } from './doctor-worktree-stores.js';
 import { readMigrationConflicts } from './migrate-agents-v2.js';
 
@@ -282,6 +285,7 @@ export const doctorCommand = defineCommand({
     // T13435 — machine + project health: ranked findings with exact remedies (read-only)
     system: doctorSystemCommand,
     // T13124 — the heavy-command hook per agent harness in use (+ --fix installs it)
+    'goal-runtime': doctorGoalRuntimeCommand,
     'heavy-command-hook': doctorHeavyCommandHookCommand,
     hooks: doctorHooksCommand,
     // T12353 · T12716 — tracked .cleo/project.json / project-id vs project-info.json (+ --resolve migrate / re-key)
@@ -304,8 +308,13 @@ export const doctorCommand = defineCommand({
     'acceptance-drift': doctorAcceptanceDriftCommand,
     // T12790 — evidence bindings whose AC row is gone (no FK): report + --fix (audited)
     'ac-bindings': doctorAcBindingsCommand,
+    // T14635 — text acceptance stored as typed gate JSON (dry run; --apply converts).
+    // Loaded on dispatch so it adds nothing to `cleo doctor`'s startup graph (gate 39).
+    'gate-text': async () => (await import('./doctor-gate-text.js')).doctorGateTextCommand,
     // T12886 — stored task dependency cycles + repair plan (read-only)
     'dep-cycles': doctorDepCyclesCommand,
+    // T14096 — parent/child type-matrix violations: plan, --apply with a receipt, --rollback
+    'type-matrix': doctorTypeMatrixCommand,
     // T12158 — tables nexus resolves by bare name must actually live where it assumes
     'nexus-residency': doctorNexusResidencyCommand,
     // T12113 (gh#1222) — evidence-tool semaphore holders + orphan reaping
@@ -320,6 +329,7 @@ export const doctorCommand = defineCommand({
     'fk-check': doctorFkCheckCommand,
     // T11829 / Saga T11242 / Epic T11833 — DHQ-060 malformed-DB repair entry point
     repair: doctorRepairCommand,
+    'repair-store': doctorRepairStoreCommand,
     // T10458 / Saga T10431 / Epic T10436 — Release-readiness preflight
     'release-readiness': doctorReleaseReadinessCommand,
   },
@@ -1090,6 +1100,8 @@ export const doctorCommand = defineCommand({
           { detailed: args.detailed },
           { command: 'doctor', operation: 'admin.health' },
         );
+
+        if (process.exitCode === 3) return;
 
         // MIGRATE-AGENTS-V2-CONFLICT diagnostic: surface any unresolved
         // agent migration conflicts logged by `cleo migrate agents-v2`.

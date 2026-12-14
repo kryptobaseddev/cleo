@@ -11,13 +11,23 @@
  * @task T9805
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   addWorktreeToSentinelIndex,
   appendWorktreeAuditLog,
+  isCleoProvisionedWorktree,
+  readWorktreeProvisioning,
   removeWorktreeFromSentinelIndex,
   resolveWorktreeIndexPath,
   WORKTREE_INDEX_RELATIVE_PATH,
@@ -84,6 +94,21 @@ describe('appendWorktreeAuditLog', () => {
     expect(typeof record['ts']).toBe('string');
     // ts must be a valid ISO-8601 date
     expect(() => new Date(record['ts'] as string).toISOString()).not.toThrow();
+  });
+
+  it('T10861: every row also carries the contract fields timestamp, actor and target', () => {
+    appendWorktreeAuditLog(
+      tmpDir,
+      { action: 'create', xdgPath: '/xdg/T10861', taskId: 'T10861', success: true },
+      auditLogPath,
+    );
+    const record = JSON.parse(readFileSync(auditLogPath, 'utf-8').trim()) as Record<
+      string,
+      unknown
+    >;
+    expect(record['timestamp']).toBe(record['ts']);
+    expect(record['actor']).toBe(record['agentId']);
+    expect(record['target']).toBe('/xdg/T10861');
   });
 
   it('appends a second line on subsequent calls (no overwrite)', () => {
@@ -283,5 +308,47 @@ describe('removeWorktreeFromSentinelIndex', () => {
 
   it('is a no-op when the index file does not exist', () => {
     expect(() => removeWorktreeFromSentinelIndex(tmpDir, 'T9999', indexPath)).not.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// isCleoProvisionedWorktree
+// ---------------------------------------------------------------------------
+
+describe('isCleoProvisionedWorktree', () => {
+  it('T14054: an adopt row recorded through a symlinked path counts as provisioned', () => {
+    const real = realpathSync(tmpDir);
+    const worktree = join(real, 'wt', 'T1');
+    mkdirSync(worktree, { recursive: true });
+    const link = join(real, 'link');
+    symlinkSync(real, link, 'dir');
+    // `cleo worktree adopt` (core's audit writer) records the path as `target`.
+    const log = join(tmpDir, WORKTREE_LIFECYCLE_AUDIT_FILE);
+    mkdirSync(dirname(log), { recursive: true });
+    const row = { action: 'adopt', taskId: 'T1', target: join(link, 'wt', 'T1'), success: true };
+    writeFileSync(log, `${JSON.stringify(row)}\n`);
+    expect(isCleoProvisionedWorktree(tmpDir, 'T1', worktree)).toBe(true);
+    // Either side may be the symlinked spelling.
+    expect(isCleoProvisionedWorktree(tmpDir, 'T1', join(link, 'wt', 'T1'))).toBe(true);
+    expect(isCleoProvisionedWorktree(tmpDir, 'T1', join(real, 'wt', 'T2'))).toBe(false);
+  });
+});
+
+describe('readWorktreeProvisioning (T10871)', () => {
+  it('returns the newest create/adopt action for the task, else null', () => {
+    const log = join(tmpDir, WORKTREE_LIFECYCLE_AUDIT_FILE);
+    mkdirSync(dirname(log), { recursive: true });
+    const wt = join(realpathSync(tmpDir), 'wt', 'T2');
+    expect(readWorktreeProvisioning(tmpDir, 'T2', wt)).toBeNull();
+    writeFileSync(
+      log,
+      [
+        { action: 'create', taskId: 'T2', xdgPath: wt, success: true },
+        { action: 'adopt', taskId: 'T2', target: wt, success: true },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n') + '\n',
+    );
+    expect(readWorktreeProvisioning(tmpDir, 'T2', wt)).toBe('adopt');
   });
 });

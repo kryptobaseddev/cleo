@@ -62,6 +62,7 @@ import { maybePromptFirstRun } from './lib/first-run-detection.js';
 import { isInteractiveInvocation } from './lib/interactive-commands.js';
 import { settleThenExit } from './lib/settle-then-exit.js';
 import { normalizeGlobalValueFlags } from './lib/strict-args.js';
+import { isSyncProbeInvocation } from './lib/sync-probe-commands.js';
 import { resolveFormat } from './middleware/output-format.js';
 import { installModuleResolveFastPath } from './module-resolve-fast-path.js';
 import { resolveOutputMode, setOutputMode } from './output-context.js';
@@ -309,14 +310,19 @@ async function startCli(): Promise<void> {
   }
 
   if (!isHelpOrVersion) {
-    // T9933 — propagate --quiet to the logger subsystem BEFORE startup
-    // maintenance so the pino fallback logger emits at level=silent instead
-    // of writing WARN-level entries to stderr during migration checks etc.
+    // T9933 — propagate --quiet to the logger subsystem BEFORE the file
+    // logger starts and before startup maintenance, so the logger's start-up
+    // warnings (T14644) and the pino fallback stay off stderr.
     // Only runs on the non-fast-path; --help/--version with --quiet stays cheap.
-    if (rawOpts['quiet'] === true) {
+    const quiet = rawOpts['quiet'] === true;
+    if (quiet) {
       const { setLoggerQuiet } = await import('@cleocode/core/logger');
       setLoggerQuiet(true);
     }
+    // T14605 — start the pino file logger (`.cleo/logs/cleo.log`) once per
+    // process, before anything logs. Without it every `getLogger()` returns
+    // the stderr warn fallback and info/debug lines are dropped.
+    await startCliFileLogger(quiet);
     // T13137 — tell an installed CLI that a newer release (or a hotfix) exists:
     // one stderr line from a cached dist-tags check that a detached child
     // refreshes daily. Never stdout, never waits on the network, never throws.
@@ -324,6 +330,8 @@ async function startCli(): Promise<void> {
     const { showUpdateNotice } = await import('./lib/update-notice.js');
     showUpdateNotice({ version: CLI_VERSION, argv, quiet: rawOpts['quiet'] === true });
     await runStartupMaintenance();
+    await maybeSpawnMergeSweep(argv[0]);
+    await maybeSpawnCensus(argv[0]);
   }
 
   // ---------------------------------------------------------------------------
@@ -553,9 +561,14 @@ async function runMainWithLafsEnvelope(
     // empty store there is still refused by the store guard.)
     const isDoctor = rawArgs.find((a) => !a.startsWith('-')) === 'doctor';
     if (isDoctor) setProjectMovedRefusal(false);
+    // T13852: `cloud verify`/`cloud status` compare the store with the cloud, so
+    // they write neither the encounter nor the heartbeat (both synced rows) first.
+    const syncProbe = isSyncProbeInvocation(rawArgs);
     try {
       // T12512: real use refreshes last_opened_at; `doctor` only inspects.
-      const outcome = await recordProjectEncounter(undefined, { markOpened: !isDoctor });
+      const outcome = syncProbe
+        ? 'skipped'
+        : await recordProjectEncounter(undefined, { markOpened: !isDoctor });
       if (process.env['CLEO_DEBUG'])
         process.stderr.write(`[cleo][debug] Project encounter: ${outcome}\n`);
     } catch (error) {
@@ -567,8 +580,9 @@ async function runMainWithLafsEnvelope(
     // T12510 — heartbeat this device into `nexus_devices`. Throttled to one
     // write per minute (a `stat` inside the interval); never fails the command.
     try {
-      const { heartbeatThisDevice } = await import('@cleocode/core/nexus/devices');
-      const outcome = await heartbeatThisDevice();
+      const outcome = syncProbe
+        ? 'skipped'
+        : await (await import('@cleocode/core/nexus/devices')).heartbeatThisDevice();
       if (process.env['CLEO_DEBUG'])
         process.stderr.write(`[cleo][debug] Device heartbeat: ${outcome}\n`);
     } catch (error) {
@@ -662,7 +676,7 @@ async function runMainWithLafsEnvelope(
       // LAFS envelope and returns, relying on the event loop draining so the
       // process exits rc:0. Process-lifetime worker threads (the BRAIN
       // single-writer worker behind `cleo memory observe` / brain.db writes, and
-      // the pino-roll log transport) own a `MessagePort` that keeps the loop
+      // the embedding queue) own a `MessagePort` that keeps the loop
       // alive forever — so without coordinated teardown the command printed its
       // success envelope and then HUNG (rc:124). Tear those down here, AFTER the
       // envelope has been written, so the loop drains and the process exits.
@@ -730,6 +744,95 @@ async function runMainWithLafsEnvelope(
  * `cleo show`, `cleo next`, and all memory commands no longer pay the cost
  * of opening two additional SQLite databases they never use.
  */
+/**
+ * Start the pino file logger (`.cleo/<logging.filePath>`, default
+ * `.cleo/logs/cleo.*.log`) for this process (T14605) through core's
+ * `startProjectFileLogger`, which reports its own failures on stderr.
+ * Outside a project nothing starts and `getLogger()` keeps its stderr warn
+ * fallback. Every module it loads is already on the command path (gate 39).
+ * Never throws: logging must not fail a command, but a failure is visible
+ * unless `--quiet` asked for a silent stderr.
+ *
+ * @param quiet - `--quiet` was passed: write no failure line.
+ */
+async function startCliFileLogger(quiet: boolean): Promise<void> {
+  try {
+    const { startProjectFileLogger } = await import('@cleocode/core/logger');
+    await startProjectFileLogger();
+  } catch (error) {
+    if (quiet) return;
+    process.stderr.write(
+      `[cleo] File logger not started: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+}
+
+/** Commands that start the lazy merge sweep (T14101): the ones agents already run. */
+const MERGE_SWEEP_COMMANDS = new Set(['briefing', 'next', 'current', 'show', 'release']);
+
+/**
+ * Lazy merge sweep (T14101): when an agent runs briefing, next, current, show
+ * or release in a project that takes merged CI as evidence
+ * (`evidence.ciSatisfies`), claim the sweep (atomic, at most every 5 minutes)
+ * and run `cleo done --from-merge all` in a detached child that exits within
+ * 2 minutes, so merged PRs close their tasks even when the daemon is down.
+ * Never in CI, under vitest, or without `gh` credentials; never from a CLI
+ * built in a worktree, nor for `release` run from a worktree (T14168). The merge-close
+ * module loads only past the project-context check, so read commands in a
+ * project without the opt-in load nothing new. Never throws.
+ *
+ * @param command - The command being run.
+ */
+async function maybeSpawnMergeSweep(command: string | undefined): Promise<void> {
+  if (!MERGE_SWEEP_COMMANDS.has(command ?? '')) return;
+  try {
+    const { getProjectRoot } = await import('@cleocode/core/project-scope');
+    const root = getProjectRoot();
+    // Cheap check first: a project that does not take merged CI as evidence (and every startup
+    // probe) never loads the sweep start module (the startup-graph budget counts it).
+    const context = JSON.parse(
+      readFileSync(join(root, '.cleo', 'project-context.json'), 'utf-8'),
+    ) as { evidence?: { ciSatisfies?: unknown } };
+    if (context.evidence?.ciSatisfies !== true) return;
+    const { startMergeSweep } = await import('./merge-sweep-spawn.js');
+    await startMergeSweep(root, { throttled: true, command: command ?? '' });
+  } catch {
+    // Never break the command over a background sweep.
+  }
+}
+
+/**
+ * Lazy worktree census (T14275): when an agent runs briefing, next, current or
+ * show, claim the machine's daily census (atomic, at most once per 24 h) and
+ * run a bounded detached census, automatically removing this project's
+ * proven-redundant worktrees and retaining every branch. Never in CI, under
+ * vitest, in a process git started (T14189), from a CLI built in a worktree
+ * (T14168), or while another census holds its lock (the child skips). Never
+ * throws.
+ *
+ * @param command - The command being run.
+ */
+async function maybeSpawnCensus(command: string | undefined): Promise<void> {
+  if (!MERGE_SWEEP_COMMANDS.has(command ?? '') || command === 'release') return;
+  // Cheap first: CI and vitest never load the census module (the built-CLI
+  // startup probes run with CI set, gate 39).
+  if (process.env['CI'] === 'true' || process.env['VITEST'] !== undefined) return;
+  try {
+    const { censusSpawnAllowed, startLazyCensus } = await import('@cleocode/core/hygiene/census');
+    if (!censusSpawnAllowed(process.env)) return;
+    const { lazySweepBlockedReason, mergeSweepChildEnv } = await import(
+      '@cleocode/core/tasks/merge-close.js'
+    );
+    if ((await lazySweepBlockedReason('', process.cwd())) !== null) return;
+    // Skips while a census holds its lock or today's run is claimed; the child
+    // is bounded (niced, a wall-clock budget, a partial record) and exits.
+    const { getProjectRoot } = await import('@cleocode/core/project-scope');
+    startLazyCensus(mergeSweepChildEnv(process.env), { projectRoot: getProjectRoot() });
+  } catch {
+    // Never break the command over a background census.
+  }
+}
+
 export async function runStartupMaintenance(): Promise<void> {
   // Narrow CORE modules, never the `@cleocode/core/internal` barrel (T13126):
   // this runs before every real command, read verbs included.

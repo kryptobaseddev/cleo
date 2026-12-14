@@ -48,6 +48,9 @@
 # T12716: project.json is the canonical {id, name}; project-id its legacy mirror.
 !project.json
 !project-id
+# T13787: the owner override enrollment and sealed cap. Tracked so a delete or
+# forge of the owner key shows in `git status` and PR diffs.
+!owner-settings.json
 !setup-otel.sh
 !DATA-SAFETY-IMPLEMENTATION-SUMMARY.md
 
@@ -55,10 +58,9 @@
 !adrs/
 !adrs/**
 
-# Step 5: Allow RCASD lifecycle provenance directory
-# Structure: rcasd/{epic#}/research/, consensus/, architecture/, specs/, contributions/
-!rcasd/
-!rcasd/**
+# Step 5 (T14277): .cleo/rcasd/ is NOT allowed. A lifecycle stage is recorded
+# in the store; new files under rcasd/ stay ignored, and the legacy files git
+# already tracks stay tracked (ignore rules never untrack a file).
 
 # Step 6: Allow agent-outputs directory
 !agent-outputs/
@@ -109,6 +111,9 @@ metrics/
 # Backups — NEVER track
 .backups/
 backups/
+
+# Quarantined rows and stores moved aside by repairs (T14549) — NEVER track
+quarantine/
 
 # Session journals — T1263 PSYCHE E6 (sensitive session data — task IDs, notes, agent IDs)
 # Retain locally for meta-agent training; never commit to project git.

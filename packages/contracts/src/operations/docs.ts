@@ -32,6 +32,8 @@
 
 import { z } from 'zod';
 import type { AttachmentKind } from '../attachment.js';
+import type { TaskPopulation } from '../data-accessor.js';
+import type { DocsModernizePlan, DocsModernizeReceipt } from '../docs/modernize.js';
 import { BUILTIN_DOC_KIND_VALUES, type BuiltinDocKind } from '../docs-taxonomy.js';
 import type {
   BackgroundJobStatus,
@@ -317,6 +319,12 @@ export interface DocsListResult {
    */
   totalCount?: number;
   /**
+   * How many attachments matched, how many this response returns, whether it
+   * left any out, and the window applied (`null`: every match, `--limit 0`).
+   * The same shape `cleo list` reports (T14115).
+   */
+  population: Pick<TaskPopulation, 'matched' | 'returned' | 'truncated' | 'limit'>;
+  /**
    * Effective limit applied to this response. Mirrored from the request
    * (or {@link DOCS_LIST_DEFAULT_LIMIT} when the request did not set one)
    * so consumers can paginate without re-deriving the default.
@@ -458,6 +466,47 @@ export interface DocsFetchResult {
    * ratifies.
    */
   linkedDecisions?: string[];
+  /**
+   * Where this doc sits in its supersession chain and what it serves
+   * (T14110). Present for slugged docs.
+   */
+  lineage?: DocsLineage;
+}
+
+/**
+ * A doc's supersession chain and the work it serves (T14110). Built from the
+ * existing `supersedes`/`superseded_by` pointers, task refs and
+ * `related_tasks`; nothing here is stored separately.
+ */
+export interface DocsLineage {
+  /** The doc's lifecycle status (`superseded` when replaced). */
+  readonly lifecycleStatus: string;
+  /**
+   * Slug of the doc this one replaced, when any: the one its `supersedes`
+   * pointer names, so the latest when it replaced several. Every doc it
+   * replaced is in {@link predecessors}.
+   */
+  readonly supersedes: string | null;
+  /** Slug of the doc that replaced this one, when any. */
+  readonly supersededBy: string | null;
+  /**
+   * Slugs of every doc this one replaced (T14565), sorted: each doc whose
+   * `supersededBy` is this doc, and the doc {@link supersedes} names. Empty
+   * when it replaced none.
+   */
+  readonly predecessors: readonly string[];
+  /**
+   * Slug of the current doc at the end of the `superseded_by` chain: this
+   * doc's own slug when it is current. Read this one instead.
+   */
+  readonly currentSlug: string;
+  /** Task ids the doc serves: its task owners and the tasks its body names. */
+  readonly servesTasks: readonly string[];
+  /**
+   * Decisions this doc supersedes: the `supersedes` of each decision it links
+   * (`docs link-decision`). Absent when it links none that supersede another.
+   */
+  readonly supersedesDecisions?: readonly string[];
 }
 
 // --------------------------------------------------------------------------
@@ -570,6 +619,12 @@ export interface DocsAddParams {
    * @saga T9855
    */
   strict?: boolean;
+  /**
+   * Why this doc is new although it resembles an existing one (T14109). A
+   * likely duplicate is refused unless this states the reason (at least 15
+   * characters); the reason is recorded in `.cleo/audit/docs-new-because.jsonl`.
+   */
+  newBecause?: string;
 }
 
 /** Canonical attachment and owner whose optional projections may be prepared. */
@@ -642,11 +697,17 @@ export const DOCS_PROJECTION_RECEIPT_SCHEMA = z
     version: z.literal(1),
     sourceHash: z.string().regex(/^[a-f0-9]{64}$/),
     graph: z.enum(['completed', 'disabled']),
-    observationId: z.string().min(1),
+    /** Legacy receipts (before T13985): the "Doc attached" observation the projection wrote. */
+    observationId: z.string().min(1).optional(),
+    /** T13985 (D11180): the canonical `llmtxt --documents--> owner` edge was written. */
+    documents: z.literal(true).optional(),
     verifiedAt: z.string().min(1),
     actor: z.string().min(1),
   })
-  .strict();
+  .strict()
+  .refine((receipt) => receipt.observationId !== undefined || receipt.documents === true, {
+    message: 'A projection receipt records its documents edge or, for legacy jobs, its observation',
+  });
 
 /** Domain verification record; this is not a cross-database atomic repair receipt. */
 export type DocsProjectionReceipt = z.infer<typeof DOCS_PROJECTION_RECEIPT_SCHEMA>;
@@ -749,6 +810,12 @@ export interface DocsAddResult {
    * @task T10360
    */
   adrNumber?: number;
+  /**
+   * The doc's head version uid (T14329): recorded by the add itself, so the
+   * expected-base fence (`docs update --base-version-uid`) works from the
+   * first edit. Absent for a slug-less attachment.
+   */
+  headVersionUid?: string;
 }
 
 // --------------------------------------------------------------------------
@@ -797,8 +864,8 @@ export { DOCS_LIFECYCLE_STATUSES, type DocsLifecycleStatus } from './docs-lifecy
  * Replaces the blob content for an existing slug — the slug is transferred
  * from the old `attachments` row to a new row carrying the new sha256, and
  * the old row remains reachable by attachment-id for history. Unlike
- * {@link DocsSupersedeParams}-style flows, NO supersession edge is created
- * (callers wanting an explicit lineage edge should use `cleo docs supersede`).
+ * {@link DocsSupersedeParams}-style flows, NO supersession edge is created,
+ * except by `status: 'superseded'` with `supersededBy` (T14657).
  *
  * At most one of `file` or `content` may be provided. With neither, `status`
  * is required and the update changes only the lifecycle status, keeping the
@@ -850,6 +917,14 @@ export interface DocsUpdateParams {
    * (no `file`/`content`), it changes only the lifecycle status.
    */
   status?: DocsLifecycleStatus;
+  /**
+   * Slug (or alias) of the doc that replaces this one (T14657). Requires
+   * `status: 'superseded'` with no `file`/`content`: it records the successor
+   * link the deprecated `docs.supersede` wrote — this doc's `superseded_by`
+   * and the successor's `supersedes` — in one transaction. A doc that is
+   * already superseded takes the new successor (latest wins).
+   */
+  supersededBy?: string;
   /** Validate/preflight only; do not mutate attachment rows, blob storage, or audit logs. */
   dryRun?: boolean;
   /** Fail body-schema diagnostics instead of surfacing advisory warnings. */
@@ -887,10 +962,9 @@ export interface DocsUpdateResult {
   /** ISO 8601 timestamp the new row was registered. */
   updatedAt: string;
   /**
-   * Best-effort 1-indexed version number for the slug (count of historical
-   * rows that ever carried this slug, including the current one). When the
-   * underlying store cannot enumerate history this falls back to `2` for the
-   * first update and increments by 1 thereafter.
+   * The doc's version count from its version DAG (T14288): every version row
+   * of the doc's uid, the new one included. A doc with no version history yet
+   * reports its registry row's `docVersion` counter.
    */
   version: number;
   /** CLEO release or owner version associated with the new row. */
@@ -1098,6 +1172,24 @@ export interface DocsDoctorParams {
   repair?: boolean;
   /** Age threshold (days) for the `stale-drafts` diagnostic. Default 30. */
   olderThanDays?: number;
+  /**
+   * Comma-separated repair classes to scope the run to (T14174), for example
+   * `publication-ledger-drift`. Only their repairs are planned and, with
+   * `apply`, written. Diagnostics still cover every class.
+   */
+  only?: string;
+  /**
+   * The ledger path whose only-held blob {@link archiveInto} names a doc for
+   * (T14651), exactly as `cleo docs status` lists it. Given together with
+   * `archiveInto`.
+   */
+  publication?: string;
+  /**
+   * Archive the only-held blob of the gone row at {@link publication} into this
+   * adopted doc (T14651): the route for a merged or deleted mirror, which has no
+   * in-sync sibling row to find its doc by. The next run prunes the row.
+   */
+  archiveInto?: string;
 }
 
 /**
@@ -1114,7 +1206,10 @@ export interface DocsDoctorDiagnostic {
     | 'wikilinks-drift'
     | 'legacy-store-present'
     | 'legacy-blob-coverage'
-    | 'stale-drafts';
+    | 'stale-drafts'
+    | 'conduit-history-gaps'
+    | 'publication-ledger-drift'
+    | 'old-identity-stuck';
   /** `error` should be fixed promptly; `info` is observational. */
   severity: 'info' | 'warn' | 'error';
   /** Total offenders found (may exceed `items.length`). */
@@ -1157,10 +1252,18 @@ export interface DocsDoctorResult {
   olderThanDays: number;
   /** Backup receipt that authorised this run (null on dry runs). */
   backupReceiptPath: string | null;
-  /** All seven diagnostics, in declaration order. */
+  /** All ten diagnostics, in declaration order. */
   diagnostics: readonly DocsDoctorDiagnostic[];
   /** Repair plan (dry run) or executed repairs (apply). */
   repairs: readonly DocsDoctorRepairAction[];
+  /** Repairs per class: planned entries and those written (T14174). */
+  repairCounts: Readonly<
+    Partial<
+      Record<DocsDoctorDiagnostic['kind'], { readonly planned: number; readonly applied: number }>
+    >
+  >;
+  /** The repair classes this run was scoped to, or null for every class (T14174). */
+  only: readonly DocsDoctorDiagnostic['kind'][] | null;
   /** One-line human summary. */
   summary: string;
 }
@@ -1235,6 +1338,87 @@ export interface DocsStatsResult {
   readonly summary: string;
 }
 
+/**
+ * Parameters for `docs.rot` — the docs-rot report (T14111).
+ *
+ * Read-only and git-only: it reads tracked markdown and git history, never
+ * the docs store, so it runs the same in CI and locally.
+ *
+ * @task T14111 (Epic T14106)
+ */
+export interface DocsRotParams {
+  /**
+   * Git revision range `<base>..<head>` of a merged change. When set, the
+   * report also lists the docs whose `covers:` globs match a file the range
+   * changed (and that the range did not update itself).
+   */
+  readonly changed?: string;
+}
+
+/**
+ * A doc whose declared `covers:` code changed without the doc changing.
+ *
+ * @task T14111
+ */
+export interface DocsRotCoverageHit {
+  /** Repo-relative path of the doc. */
+  readonly doc: string;
+  /** Covered files that changed (sorted, repo-relative). */
+  readonly files: readonly string[];
+}
+
+/**
+ * A group of docs that duplicate each other: identical bodies, or titles
+ * close enough that one is a fork of the other.
+ *
+ * @task T14111
+ */
+export interface DocsRotDuplicate {
+  /** Why the docs were grouped: `content` (same body) or `title`. */
+  readonly reason: 'content' | 'title';
+  /** Repo-relative paths of the duplicates (sorted). */
+  readonly docs: readonly string[];
+}
+
+/**
+ * A doc nothing ties to the repo: a `covers:` glob that matches no tracked
+ * file, or a `docs/` file no other tracked file references.
+ *
+ * @task T14111
+ */
+export interface DocsRotOrphan {
+  /** Repo-relative path of the doc. */
+  readonly doc: string;
+  /** `dead-covers` (globs listed in `globs`) or `unreferenced`. */
+  readonly reason: 'dead-covers' | 'unreferenced';
+  /** The covers globs that match nothing (only for `dead-covers`). */
+  readonly globs?: readonly string[];
+}
+
+/**
+ * Result of `docs.rot` — stale, duplicate and orphaned docs (T14111).
+ *
+ * @task T14111
+ */
+export interface DocsRotResult {
+  /** Tracked markdown docs scanned. */
+  readonly scanned: number;
+  /** Docs that declare `covers:`. */
+  readonly covering: number;
+  /** Docs whose covered code changed after the doc last changed on main. */
+  readonly stale: readonly DocsRotCoverageHit[];
+  /** Duplicate doc groups. */
+  readonly duplicates: readonly DocsRotDuplicate[];
+  /** Orphaned docs. */
+  readonly orphans: readonly DocsRotOrphan[];
+  /** Docs the `changed` range flags for update (empty without `changed`). */
+  readonly flagged: readonly DocsRotCoverageHit[];
+  /** Wall time of the scan in milliseconds. */
+  readonly durationMs: number;
+  /** One-line human summary. */
+  readonly summary: string;
+}
+
 // ============================================================================
 // Discriminated Union (DocsOps)
 // ============================================================================
@@ -1262,7 +1446,59 @@ export type DocsOps =
   | { op: 'docs.unlink-decision'; params: DocsDecisionLinkParams; result: DocsDecisionLinkResult }
   | { op: 'docs.doctor'; params: DocsDoctorParams; result: DocsDoctorResult }
   | { op: 'docs.migrate'; params: DocsMigrateParams; result: DocsMigrateResult }
-  | { op: 'docs.stats'; params: DocsStatsParams; result: DocsStatsResult };
+  | { op: 'docs.modernize'; params: DocsModernizeParams; result: DocsModernizeResult }
+  | { op: 'docs.stats'; params: DocsStatsParams; result: DocsStatsResult }
+  | { op: 'docs.rot'; params: DocsRotParams; result: DocsRotResult };
+
+/**
+ * Parameters for `docs.modernize` (T14113) — dry run by default.
+ */
+export interface DocsModernizeParams {
+  /** Folder to modernize, relative to the project root or absolute. Required unless `rollback`. */
+  readonly path?: string;
+  /** Execute the plan; without it the run is a dry run that writes nothing. */
+  readonly apply?: boolean;
+  /** Apply this saved plan JSON verbatim instead of re-planning. */
+  readonly planFile?: string;
+  /** Save the plan JSON here. */
+  readonly out?: string;
+  /** Roll back the apply run with this id. */
+  readonly rollback?: string;
+  /** Extra folder names to skip, comma-separated. */
+  readonly exclude?: string;
+  /** Path of a `DocsModernizeOverrides` JSON file keyed by root-relative path. */
+  readonly overrides?: string;
+  /** Use this kind for every file instead of classifying. */
+  readonly kind?: string;
+  /** Ingest every file into the store (task-owned, slugless) and leave the folder untouched. */
+  readonly storeOnly?: boolean;
+  /** Apply even when the root is not a clean git checkout. */
+  readonly allowDirty?: boolean;
+  /**
+   * Rewrite relative links to planned docs as `[[slug]]` wikilinks (opt-in).
+   * By default links stay markdown, re-pointed at the new paths (T14185).
+   */
+  readonly wikilinks?: boolean;
+  /** Modernize the docs already in the store (re-kind, re-slug with aliases, ADR numbers). */
+  readonly store?: boolean;
+}
+
+/**
+ * Result of `docs.modernize`: the plan (dry run, apply) and the receipt
+ * (apply, rollback).
+ */
+export interface DocsModernizeResult {
+  /** What ran. */
+  readonly mode: 'dry-run' | 'apply' | 'rollback';
+  /** The plan, or null for a rollback. */
+  readonly plan: DocsModernizePlan | null;
+  /** Where the plan was saved, when `out` was given. */
+  readonly planPath: string | null;
+  /** The receipt, or null for a dry run. */
+  readonly receipt: DocsModernizeReceipt | null;
+  /** One-line human summary. */
+  readonly summary: string;
+}
 
 /**
  * Parameters for `docs.migrate` — the T13360 legacy docs migration (spec §5).
@@ -1271,8 +1507,28 @@ export type DocsOps =
  * @task T13360 (Epic T13340 / Saga T13339)
  */
 export interface DocsMigrateParams {
-  /** Reserved for future options; currently unused. */
-  readonly _future?: never;
+  /**
+   * At most this many docs per run, oldest first (T14329); default all. Each
+   * run is one harness transaction with its own backup; run again to continue.
+   */
+  readonly limit?: number;
+  /** Report the plan's counts and write nothing (T14331). */
+  readonly dryRun?: boolean;
+}
+
+/**
+ * An old-recipe doc `docs migrate` cannot move onto the shared identity
+ * (T14336): another doc row already holds the shared uid (for example a doc
+ * renamed onto the slug the identity derives from). It stays listed until the
+ * owner resolves it; the step writes nothing for it.
+ */
+export interface DocsMigrateRekeySkip {
+  /** The stuck doc's slug. */
+  readonly slug: string;
+  /** Why it cannot move. */
+  readonly reason: 'shared-uid-taken';
+  /** The slug of the doc row holding the shared uid. */
+  readonly holder: string;
 }
 
 /**
@@ -1299,6 +1555,17 @@ export interface DocsMigrateResult {
   readonly nativeConflicts: number;
   /** History rows imported across all captured docs. */
   readonly versionsImported: number;
+  /** Docs left for a later run by the `limit` bound (T14329). */
+  readonly remaining: number;
+  /**
+   * Docs moved off the pre-T14332 recipe onto the shared identity, children
+   * included (T14336); on a dry run, the docs that would move.
+   */
+  readonly rekeyed: number;
+  /** Old-recipe docs that cannot move, each with its reason (T14336); empty when none. */
+  readonly rekeySkipped: readonly DocsMigrateRekeySkip[];
+  /** True for a dry run: the counts are the plan, nothing was written (T14331). */
+  readonly dryRun: boolean;
   /** First failure when halted/refused. */
   readonly failure: string | null;
   /** The harness pre-step backup id (null only when the backup itself failed). */
@@ -1329,4 +1596,6 @@ export type DocsOp =
   | 'docs.unlink-decision'
   | 'docs.doctor'
   | 'docs.migrate'
-  | 'docs.stats';
+  | 'docs.modernize'
+  | 'docs.stats'
+  | 'docs.rot';

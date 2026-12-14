@@ -30,8 +30,8 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, realpathSync } from 'node:fs';
-import { join, resolve as resolvePath } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   ChangeSetDoc,
   ChangeSetRootSource,
@@ -39,22 +39,20 @@ import type {
   Task,
   TaskChangeSet,
 } from '@cleocode/contracts';
-import { gitToplevel, resolveDeclaredEvidenceGitRoot } from '../git/work-tree.js';
+import { PROFILE_GATE_EVIDENCE } from '@cleocode/contracts/evidence-atom-schema.js';
+import { boundedExecOptions } from '@cleocode/paths';
+import { resolveOriginDefault } from '../git/base-ref.js';
 import { ghQueryTimeoutMs } from '../release/github-pr.js';
 import type { PrAtomResolution } from '../release/pr-evidence.js';
-import { enumerateWorktrees } from '../worktree/list.js';
 import {
   type ComponentLandingDeps,
   componentLandedChanges,
   findComponentLanding,
   landingCommitOn,
 } from './component-pr.js';
-import {
-  classifyEvidenceTask,
-  diffIntersectsAc,
-  type EvidenceRoots,
-  resolveEvidenceExecutionRoot,
-} from './evidence.js';
+import { classifyEvidenceTask, diffIntersectsAc, type EvidenceRoots } from './evidence.js';
+import { resolveEvidenceTree } from './evidence-tree.js';
+import { evidenceProfileOf } from './verification-policy.js';
 
 /** Task fields change-set derivation reads. */
 export type ChangeSetTask = Pick<Task, 'id' | 'kind' | 'labels' | 'files' | 'acceptance'> & {
@@ -73,6 +71,16 @@ export interface MergedPrSummary {
   headRefName: string;
   /** Merge time, when discovery reports it (orders a revert after its original). */
   mergedAt?: string | null;
+}
+
+/** A merged PR's head branch and merge commit (T14001). */
+export interface MergedPrHead {
+  /** PR number. */
+  number: number;
+  /** Head branch. */
+  headRefName: string;
+  /** Merge commit, or null when GitHub reported none. */
+  mergeCommitSha: string | null;
 }
 
 /** One PR as `gh pr view` reports it: where it merged, and its commits. */
@@ -120,6 +128,12 @@ export interface ChangeSetDeps {
   /** One PR's base branch, state and commits (`gh pr view`); null when unknown. */
   viewPr?: (prNumber: number, executionRoot: string) => Promise<PrDetails | null>;
   /**
+   * The most recent merged PRs with their head branch and merge commit
+   * (T14001): what {@link taskOwnWorkPaths} matches branch names against,
+   * which a `--search` of titles and bodies cannot. Null when `gh` failed.
+   */
+  listMergedPrHeads?: (executionRoot: string) => Promise<MergedPrHead[] | null>;
+  /**
    * PRs GitHub associates with a commit, whatever they cite (T12959): empty
    * when GitHub has none (or does not know the commit), null when the lookup
    * failed.
@@ -154,17 +168,31 @@ export interface DeriveChangeSetInput {
   cwd?: string;
   /** Explicit PR (`--pr <n>`); replaces candidate selection (discovery still runs, to find reverts). */
   prNumber?: number;
+  /**
+   * IDs of the task's children that are done (T13785). A merged PR that cites
+   * the task AND one of them is part of the task's own work split across its
+   * children, so several such PRs are not ambiguous.
+   */
+  doneChildIds?: readonly string[] /**
+   * Explicit commit (`--commit <sha>`, T13799): work that landed on the default
+   * branch with no PR or branch citing the task. Verified, never trusted.
+   */;
+  commit?: string;
 }
 
 /** Run git read-only in `cwd`; `null` on any failure. */
 function git(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync('git', args, {
-      cwd,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: 64 * 1024 * 1024,
-    }).trimEnd();
+    return execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: 64 * 1024 * 1024,
+      }),
+    ).trimEnd();
   } catch {
     return null;
   }
@@ -252,8 +280,7 @@ export function taskCarryScope<T extends CarryTarget>(
       '--no-commit-id',
       '--name-only',
       '-r',
-      '-m',
-      '--first-parent',
+      '--diff-merges=first-parent',
       '--root',
       sha,
     ]);
@@ -269,12 +296,67 @@ export function taskCarryScope<T extends CarryTarget>(
   return files.length + deletedFiles.length > 0 ? { ...target, files, deletedFiles } : target;
 }
 
-function canonical(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return resolvePath(path);
+/**
+ * A body line that declares what the PR implements: `Closes T1`, `Fixes: T1`,
+ * `Implements T1, T2`, `Task: T1`, `Tasks: T1, T2` (optionally a list item or
+ * bold), never prose that merely names an id.
+ */
+const DECLARING_LINE =
+  /^\s*(?:[-*]\s+)?(?:\*\*)?(?:(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|implement(?:s|ed)?|complete[sd]?)\b(?:\*\*)?[\s:#*-]+|tasks?(?:\s*[:#-]|:?\*\*:?)[\s*]*)(.+)$/gim;
+
+/**
+ * The merged PRs that are the task's implementation, of those citing its id
+ * anywhere (T14087): the title or head branch names it, a body line declares
+ * it ({@link DECLARING_LINE}), a `.changeset/*.md` the PR adds lists it in
+ * `tasks:`, or (T13785) the PR also cites one of its done children. A PR that
+ * only mentions the id in prose is dropped with a warning naming it. An
+ * explicit `--pr` is judged by the existing linkage check instead.
+ */
+async function declaringPrs(
+  citing: MergedPrSummary[],
+  cs: TaskChangeSet,
+  input: DeriveChangeSetInput,
+  roots: EvidenceRoots,
+  resolvePr: NonNullable<ChangeSetDeps['resolvePr']>,
+): Promise<MergedPrSummary[]> {
+  if (input.prNumber !== undefined) return citing;
+  const id = input.task.id;
+  const declares = (pr: MergedPrSummary): boolean =>
+    citesTask(pr.title, id) ||
+    citesTask(pr.headRefName, id) ||
+    [...pr.body.matchAll(DECLARING_LINE)].some((m) => citesTask(m[1] ?? '', id)) ||
+    (input.doneChildIds ?? []).some((child) => citesTask(`${pr.title}\n${pr.body}`, child));
+  const kept = citing.filter(declares);
+  // A PR that declares the task outranks mere mentions, as the own-branch
+  // narrowing always did; only when none does are the mentions inspected.
+  if (kept.length > 0) return kept;
+  for (const pr of citing) {
+    if (await changesetDeclares(pr.number, id, roots, resolvePr)) kept.push(pr);
+    else
+      cs.warnings.push(
+        `PR #${pr.number} only mentions ${id} (not in its title, branch, a Closes/Implements/Task line or a changeset's tasks), so it is not taken as ${id}'s implementation; pass --pr ${pr.number} if it is.`,
+      );
   }
+  return kept;
+}
+
+/** Whether a `.changeset/*.md` the merged PR changed lists `taskId` in `tasks:` (T14087). */
+async function changesetDeclares(
+  prNumber: number,
+  taskId: string,
+  roots: EvidenceRoots,
+  resolvePr: NonNullable<ChangeSetDeps['resolvePr']>,
+): Promise<boolean> {
+  const pr = await resolvePr(prNumber, roots);
+  if (!pr.ok) return false;
+  const { parseChangesetFrontmatter } = await import('../changesets/parse-frontmatter.js');
+  for (const path of pr.changedPaths.filter((p) => /^\.changeset\/[^/]+\.md$/.test(p))) {
+    const raw = git(roots.executionRoot, ['show', `${pr.mergeCommitSha}:${path}`]);
+    const parsed = raw === null ? null : parseChangesetFrontmatter(raw);
+    if (parsed?.ok && parsed.entry.tasks.some((t) => t.toUpperCase() === taskId.toUpperCase()))
+      return true;
+  }
+  return false;
 }
 
 /** `(^|non-alnum)T123(non-alnum|$)` — T123 never matches inside T1234. */
@@ -293,12 +375,15 @@ function blocker(
 }
 
 /**
- * Resolve the repository a task's change set is read from.
+ * Resolve the repository a task's change set is read from: the shared
+ * evidence tree ({@link resolveEvidenceTree}, T14058), which typed gates run
+ * in too.
  *
- * Order: declared git root → the invocation's own worktree of this project →
- * the task's registered worktree (only when invoked from the main checkout)
- * → the store root or its single child checkout, as
- * {@link resolveEvidenceExecutionRoot} already decides.
+ * Order: declared git root — the invocation's linked worktree of it, a
+ * declared linked worktree, the task's worktree of it (T13926), the declared
+ * tree — else the invocation's own worktree of this project → the task's
+ * registered worktree → the store root or its single child checkout, as
+ * `resolveEvidenceExecutionRoot` already decides.
  *
  * @param storeRoot - CLEO store root.
  * @param taskId - Task whose registered worktree to look for.
@@ -306,6 +391,7 @@ function blocker(
  * @param env - Environment for the declared-root tier.
  * @returns The execution root and why it was chosen.
  * @task T12624
+ * @task T14058
  */
 export function resolveChangeSetRoot(
   storeRoot: string,
@@ -313,64 +399,29 @@ export function resolveChangeSetRoot(
   cwd: string = process.cwd(), // CWD-OK: the invocation dir is the subject (gh#1220)
   env: NodeJS.ProcessEnv = process.env,
 ): { root: string; source: ChangeSetRootSource } {
-  const declared = resolveDeclaredEvidenceGitRoot(storeRoot, env);
-  if (declared !== null) {
-    return { root: gitToplevel(declared.path) ?? declared.path, source: 'declared' };
-  }
-  const base = resolveEvidenceExecutionRoot(storeRoot, cwd);
-  const mainCheckout = git(base, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-  const isLinkedWorktree =
-    mainCheckout !== null &&
-    canonical(join(base, '.git')) !== canonical(mainCheckout) &&
-    canonical(base) !== canonical(storeRoot);
-  if (isLinkedWorktree) return { root: base, source: 'invocation-worktree' };
-
-  let worktrees: ReturnType<typeof enumerateWorktrees> = [];
-  try {
-    worktrees = enumerateWorktrees(base);
-  } catch {
-    worktrees = [];
-  }
-  const own = worktrees.find(
-    (entry) =>
-      (entry.branch === `task/${taskId}` || entry.branch.startsWith(`task/${taskId}-`)) &&
-      existsSync(entry.path) &&
-      canonical(entry.path) !== canonical(base),
-  );
-  if (own) return { root: own.path, source: 'task-worktree' };
-  return { root: base, source: 'store' };
+  return resolveEvidenceTree(storeRoot, taskId, cwd, env);
 }
 
-/** Split `git diff --name-status --no-renames` output into kept and deleted paths. */
+/**
+ * Split `git diff --name-status --no-renames` output into kept and deleted
+ * paths, each listed once (T14040: `diff-tree -m` listed a merge commit's
+ * diff against every parent; T14166 diffs the first parent only).
+ */
 function parseNameStatus(output: string): { files: string[]; deleted: string[] } {
-  const files: string[] = [];
-  const deleted: string[] = [];
+  const files = new Set<string>();
+  const deleted = new Set<string>();
   for (const line of output.split('\n')) {
     const [status, ...rest] = line.split('\t');
     const path = rest.join('\t');
     if (!status || !path) continue;
-    if (status.startsWith('D')) deleted.push(path);
-    else files.push(path);
+    if (status.startsWith('D')) deleted.add(path);
+    else files.add(path);
   }
-  return { files, deleted };
+  return { files: [...files], deleted: [...deleted] };
 }
 
-/**
- * `origin/<default>` from `origin/HEAD`, never from a possibly stale local branch.
- *
- * @param root - Repository to ask.
- * @returns The remote-tracking ref (e.g. `origin/main`), or null when none exists.
- * @task T12624
- */
-export function resolveOriginDefault(root: string): string | null {
-  const symbolic = git(root, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
-  if (symbolic) return symbolic.replace(/^refs\/remotes\//, '');
-  for (const candidate of ['origin/main', 'origin/master']) {
-    if (git(root, ['rev-parse', '--verify', '--quiet', `refs/remotes/${candidate}`]) !== null)
-      return candidate;
-  }
-  return null;
-}
+// T14007: one home for origin's default branch (git/base-ref.ts); re-exported for callers.
+export { resolveOriginDefault };
 
 /**
  * Whether `sha` has landed on origin's default branch in `root`.
@@ -443,19 +494,23 @@ export function hasPatchEquivalent(
     const patches = execFileSync(
       'git',
       ['log', '--no-walk=unsorted', '-p', '--format=commit %H', own, ...others],
-      {
+      boundedExecOptions({
         cwd: root,
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'ignore'],
         maxBuffer: 64 * 1024 * 1024,
-      },
+      }),
     );
-    ids = execFileSync('git', ['patch-id', '--stable'], {
-      cwd: root,
-      input: patches,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
+    ids = execFileSync(
+      'git',
+      ['patch-id', '--stable'],
+      boundedExecOptions({
+        cwd: root,
+        input: patches,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'ignore'],
+      }),
+    );
   } catch {
     return null;
   }
@@ -504,12 +559,12 @@ export async function defaultListMergedPrs(
       const out = execFileSync(
         'gh',
         ['pr', 'list', '--state', 'merged', ...query, '--json', fields, '--limit', '30'],
-        {
+        boundedExecOptions({
           cwd: executionRoot,
           encoding: 'utf-8',
           stdio: ['ignore', 'pipe', 'pipe'],
           timeout: opts.timeoutMs ?? ghQueryTimeoutMs(),
-        },
+        }),
       );
       const parsed: unknown = JSON.parse(out);
       if (!Array.isArray(parsed)) continue;
@@ -558,16 +613,47 @@ function toPrDetails(row: unknown): PrDetails | null {
 function ghJson(args: readonly string[], cwd: string): unknown {
   try {
     return JSON.parse(
-      execFileSync('gh', args, {
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: ghQueryTimeoutMs(),
-      }),
+      execFileSync(
+        'gh',
+        args,
+        boundedExecOptions({
+          cwd,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: ghQueryTimeoutMs(),
+        }),
+      ),
     );
   } catch {
     return null;
   }
+}
+
+/** How many merged PRs {@link defaultListMergedPrHeads} reads, newest first. */
+const MERGED_PR_HEADS_LIMIT = 200;
+
+/**
+ * Default {@link ChangeSetDeps.listMergedPrHeads}: the newest
+ * {@link MERGED_PR_HEADS_LIMIT} merged PRs (`gh pr list --json headRefName`).
+ *
+ * @param executionRoot - Repository `gh` runs in.
+ * @returns The PRs, or null when `gh` failed.
+ * @task T14001
+ */
+export async function defaultListMergedPrHeads(
+  executionRoot: string,
+): Promise<MergedPrHead[] | null> {
+  const fields = 'number,headRefName,mergeCommit';
+  const limit = String(MERGED_PR_HEADS_LIMIT);
+  const args = ['pr', 'list', '--state', 'merged', '--limit', limit, '--json', fields];
+  const rows = ghJson(args, executionRoot);
+  if (!Array.isArray(rows)) return null;
+  return rows.flatMap((row) => {
+    const pr = toPrDetails(row);
+    return pr
+      ? [{ number: pr.number, headRefName: pr.headRefName, mergeCommitSha: pr.mergeCommitSha }]
+      : [];
+  });
 }
 
 /**
@@ -631,12 +717,12 @@ export async function defaultListPrsForCommit(
         '--jq',
         '[.[] | {number, mergedAt: .merged_at, baseRefName: .base.ref, mergeCommitSha: .merge_commit_sha}]',
       ],
-      {
+      boundedExecOptions({
         cwd: executionRoot,
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: ghQueryTimeoutMs(),
-      },
+      }),
     );
   } catch (err) {
     const stderr = String((err as { stderr?: unknown }).stderr ?? '');
@@ -804,8 +890,7 @@ function mergeCommitChanges(root: string, sha: string): { files: string[]; delet
       '-r',
       '--name-status',
       '--no-renames',
-      '-m',
-      '--first-parent',
+      '--diff-merges=first-parent',
       sha,
     ]) ?? '',
   );
@@ -1005,8 +1090,14 @@ async function derivePrChangeSet(
     cs.prDiscoveryFailed = true;
     cs.mergeState = 'unknown';
   }
-  const citing = (listed.ok ? listed.prs : []).filter((pr) =>
-    citesTask(`${pr.title}\n${pr.body}\n${pr.headRefName}`, task.id),
+  const citing = await declaringPrs(
+    (listed.ok ? listed.prs : []).filter((pr) =>
+      citesTask(`${pr.title}\n${pr.body}\n${pr.headRefName}`, task.id),
+    ),
+    cs,
+    input,
+    roots,
+    deps.resolvePr,
   );
   const reverts = citing.filter((pr) => isRevertTitle(pr.title));
   const originals = citing.filter((pr) => !isRevertTitle(pr.title));
@@ -1027,10 +1118,22 @@ async function derivePrChangeSet(
     const head = cs.candidates.find((c) => c.prNumber === n)?.headRefName ?? '';
     return head === `task/${task.id}` || head.startsWith(`task/${task.id}-`);
   };
+  // T13785: a PR that also cites a done child is the parent's work, split
+  // across that child (VidaPeps T1305: six child PRs cite the parent).
+  const childPr = (n: number): boolean => {
+    const pr = originals.find((o) => o.number === n);
+    const text = pr ? `${pr.title}\n${pr.body}\n${pr.headRefName}` : '';
+    return text !== '' && (input.doneChildIds ?? []).some((id) => citesTask(text, id));
+  };
   // D11151: a task shipped across several of its OWN PRs (every candidate
-  // merged from task/<id> or task/<id>-…) records one implemented attempt per
-  // PR. Candidates that merely mention the id stay ambiguous.
-  if (numbers.length > 1 && input.prNumber === undefined && numbers.every(ownBranch)) {
+  // merged from task/<id> or task/<id>-…, or citing a done child, T13785)
+  // records one implemented attempt per PR. Candidates that merely mention the
+  // id stay ambiguous.
+  if (
+    numbers.length > 1 &&
+    input.prNumber === undefined &&
+    numbers.every((n) => ownBranch(n) || childPr(n))
+  ) {
     return deriveMultiPrChangeSet(
       cs,
       numbers,
@@ -1355,6 +1458,74 @@ async function deriveOnePr(
 }
 
 /** Step 2 — the unmerged task branch or worktree. */
+/**
+ * The paths a branch's own commits changed since `baseRef` (T14191): its
+ * first-parent, non-merge commits, plus what its own merge commits added
+ * beyond every parent. A merge of the default branch into the task branch
+ * (GitHub's "update branch") brings the default branch's commits in through
+ * its second parent; when the local default-branch ref is older than that
+ * merge, a merge-base diff lists them as the branch's work. They never are.
+ * A conflict resolution that keeps one side changes nothing new, but one that
+ * writes new content is the task's own edit, and `git diff-tree --cc` lists
+ * exactly those paths.
+ *
+ * @returns The paths, or null when git cannot list them.
+ */
+function branchOwnPaths(root: string, baseRef: string, ref: string): Set<string> | null {
+  const range = `${baseRef}..${ref}`;
+  const commits = git(root, [
+    'log',
+    '--first-parent',
+    '--no-merges',
+    '--no-renames',
+    '--format=',
+    '--name-only',
+    range,
+  ]);
+  const merges = git(root, ['rev-list', '--first-parent', '--merges', range]);
+  if (commits === null || merges === null) return null;
+  const paths = new Set(commits.split('\n').filter(Boolean));
+  for (const merge of merges.split('\n').filter(Boolean)) {
+    const edited = git(root, ['diff-tree', '--cc', '-r', '--name-only', '--no-commit-id', merge]);
+    if (edited === null) return null;
+    for (const path of edited.split('\n').filter(Boolean)) paths.add(path);
+  }
+  return paths;
+}
+
+/**
+ * Refuse tracked edits in the evidence checkout, allowing untracked worktree-include files.
+ *
+ * The remedy depends on what `implemented` cites. On the task's own branch the
+ * edits may be committed: the new tip becomes the change set. When it cites
+ * work that already landed (a merged PR or a landed commit), a local commit on
+ * top still passes the ancestry check, so the tools would measure unreviewed
+ * edits; the edits must be stashed or restored instead (T14523).
+ *
+ * @param root - Checkout where evidence tools run.
+ * @param landed - True when the evidence cites a merged PR or a landed commit.
+ * @returns The dirty-tree refusal when git reports tracked edits, otherwise null.
+ * @example
+ * const refusal = dirtyTreeBlocker('/path/to/checkout', true);
+ */
+export function dirtyTreeBlocker(root: string, landed = false): DonePlanBlocker | null {
+  if (!git(root, ['status', '--porcelain', '--untracked-files=no'])) return null;
+  const message = `${root} has uncommitted tracked changes; evidence must describe a commit.`;
+  if (landed)
+    return blocker(
+      'dirty-tree',
+      message,
+      `git -C '${root}' stash push -m "unreviewed edits"`,
+      'Stash (or git restore) the edits: the evidence cites reviewed, landed work, and a local commit on top would let the tools measure unreviewed edits.',
+    );
+  return blocker(
+    'dirty-tree',
+    message,
+    `git -C '${root}' commit -am "<message>"`,
+    'Commit (or stash) the changes so the recorded commit is the code under test.',
+  );
+}
+
 function deriveBranchChangeSet(cs: TaskChangeSet, taskId: string): boolean {
   const root = cs.executionRoot;
   const current = git(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
@@ -1373,33 +1544,269 @@ function deriveBranchChangeSet(cs: TaskChangeSet, taskId: string): boolean {
   const mergeBase = git(root, ['merge-base', baseRef, headRef]);
   if (!commitSha || !mergeBase || commitSha === mergeBase) return false;
 
+  const diff = parseNameStatus(
+    git(root, ['diff', '--name-status', '--no-renames', mergeBase, commitSha]) ?? '',
+  );
+  // T14191: only what the branch's own commits changed, never the default
+  // branch's commits a later merge brought in past a stale base ref.
+  const own = branchOwnPaths(root, baseRef, commitSha);
+  const files = own === null ? diff.files : diff.files.filter((f) => own.has(f));
+  const deleted = own === null ? diff.deleted : diff.deleted.filter((f) => own.has(f));
+  // A branch whose only commits are merges of the default branch has no work.
+  if (own !== null && files.length === 0 && deleted.length === 0) return false;
   cs.source = 'branch';
   cs.headRef = headRef;
   cs.baseRef = baseRef;
   cs.mergeBase = mergeBase;
   cs.commitSha = commitSha;
-  const { files, deleted } = parseNameStatus(
-    git(root, ['diff', '--name-status', '--no-renames', mergeBase, commitSha]) ?? '',
-  );
   cs.files = files;
   cs.deletedFiles = deleted;
-  if (headRef === 'HEAD') {
-    const dirty = git(root, ['status', '--porcelain', '--untracked-files=no']);
-    if (dirty) {
-      cs.blockers.push(
-        blocker(
-          'dirty-tree',
-          `${root} has uncommitted tracked changes; evidence must describe a commit.`,
-          `git -C '${root}' commit -am "<message>"`,
-          'Commit (or stash) the changes so the recorded commit is the code under test.',
-        ),
-      );
-    }
+  // T14059: a root checked out at the commit by another ref (detached at the
+  // task branch's tip) is the tree the tools measure, so it must be clean too.
+  if (headRef === 'HEAD' || git(root, ['rev-parse', 'HEAD']) === commitSha) {
+    const dirty = dirtyTreeBlocker(root);
+    if (dirty) cs.blockers.push(dirty);
   }
   cs.implementedEvidence =
     files.length > 0
       ? `commit:${commitSha};files:${files.join(',')}`
       : `commit:${commitSha};note:${atomSafe(`removes ${deleted.length} file(s): ${deleted.join(' ')}`)}`;
+  return true;
+}
+
+/** What {@link taskOwnWorkPaths} found, or why it could not know. */
+export type TaskOwnWork = { ok: true; paths: string[] } | { ok: false; reason: string };
+
+/**
+ * Every path a task's own work changed, whatever its evidence cites (T14001,
+ * reviews of #2413), found the way the planner finds a change set:
+ *
+ * 1. the checked-out branch citing the task (step 2 of
+ *    {@link deriveTaskChangeSet}), with its uncommitted tracked edits;
+ * 2. every other local or `origin/` branch whose name cites the task
+ *    (`task/`, `feat/`, `fix/`, …), diffed from its merge-base with origin's
+ *    default branch;
+ * 3. first-parent commits on origin's default branch whose subject cites the
+ *    task, case-insensitively: merge commits of its branches, squash merges
+ *    (`feat(T…): … (#n)`) and direct commits, each read first-parent;
+ * 4. for a GitHub origin, recent merged PRs whose head branch cites the task
+ *    ({@link defaultListMergedPrHeads}), read at their merge commits: a squash
+ *    whose title does not cite it.
+ *
+ * It fails closed: when nothing was found but the search could not finish
+ * (no origin default branch, or the GitHub lookup failed), or a commit git
+ * cannot read, the answer is not ok, with the reason. A store outside git has
+ * no history to search and answers no paths. An answer is reused for a
+ * minute in the same process while HEAD stays put (T14006).
+ *
+ * @param storeRoot - CLEO store root.
+ * @param taskId - Task whose work to list.
+ * @param cwd - Invocation directory, which locates the task's worktree.
+ * @param deps - Merged-PR discovery (tests inject; defaults to `gh`).
+ * @returns The paths, or why they are unknown.
+ * @task T14001
+ */
+export async function taskOwnWorkPaths(
+  storeRoot: string,
+  taskId: string,
+  cwd?: string,
+  deps: Pick<ChangeSetDeps, 'listMergedPrHeads'> = {},
+): Promise<TaskOwnWork> {
+  const { root, source } = resolveChangeSetRoot(storeRoot, taskId, cwd);
+  const head = git(root, ['rev-parse', 'HEAD']);
+  if (head === null) return { ok: true, paths: [] };
+  // T14006: one search per task per checkout state, reused for a minute in
+  // this process (verify asks twice; release plan asks for every task).
+  // Injected discovery (tests) always searches afresh.
+  if (deps.listMergedPrHeads !== undefined) return searchOwnWork(root, source, taskId, deps);
+  const key = `${root}\0${taskId}\0${head}`;
+  const now = Date.now();
+  const hit = ownWorkCache.get(key);
+  if (hit && now - hit.at < OWN_WORK_TTL_MS) return hit.work;
+  const work = searchOwnWork(root, source, taskId, deps);
+  ownWorkCache.set(key, { at: now, work });
+  work.catch(() => ownWorkCache.delete(key));
+  return work;
+}
+
+/** How long {@link taskOwnWorkPaths} reuses an answer in one process (T14006). */
+const OWN_WORK_TTL_MS = 60_000;
+
+/** {@link taskOwnWorkPaths} answers by store root, task and HEAD (T14006). */
+const ownWorkCache = new Map<string, { at: number; work: Promise<TaskOwnWork> }>();
+
+/**
+ * Forget every cached {@link taskOwnWorkPaths} answer (tests).
+ *
+ * @task T14006
+ */
+export function resetTaskOwnWorkCache(): void {
+  ownWorkCache.clear();
+}
+
+/** The uncached search behind {@link taskOwnWorkPaths}. */
+async function searchOwnWork(
+  root: string,
+  source: ChangeSetRootSource,
+  taskId: string,
+  deps: Pick<ChangeSetDeps, 'listMergedPrHeads'>,
+): Promise<TaskOwnWork> {
+  const cites = (text: string): boolean => citesTask(text.toUpperCase(), taskId.toUpperCase());
+  const paths = new Set<string>();
+  const unreadable = (what: string): TaskOwnWork => ({
+    ok: false,
+    reason: `git cannot read ${what} in ${root}`,
+  });
+  /** Add each line of a git answer; false when git failed. */
+  const add = (text: string | null): boolean => {
+    if (text === null) return false;
+    for (const line of text.split('\n').filter(Boolean)) paths.add(line);
+    return true;
+  };
+  const commitFiles = (sha: string): string | null =>
+    git(root, [
+      'diff-tree',
+      '--root',
+      '--no-commit-id',
+      '-r',
+      '--name-only',
+      '--diff-merges=first-parent',
+      sha,
+    ]);
+  /** Nothing found and the search could not finish: unknown, so not ok. */
+  const incomplete = (reason: string): TaskOwnWork =>
+    paths.size > 0 ? { ok: true, paths: [...paths] } : { ok: false, reason };
+
+  const cs = emptyChangeSet(root, source);
+  if (deriveBranchChangeSet(cs, taskId)) {
+    for (const path of [...cs.files, ...cs.deletedFiles]) paths.add(path);
+    if (cs.headRef === 'HEAD' && !add(git(root, ['diff', '--name-only', '--no-renames', 'HEAD']))) {
+      return unreadable('the uncommitted changes');
+    }
+  }
+  const baseRef = resolveOriginDefault(root);
+  if (baseRef === null) {
+    return incomplete(`${root} has no origin default branch to search for ${taskId}'s work`);
+  }
+  // Local branches and origin's (T14006: a pushed branch with no local copy).
+  const refs = git(root, [
+    'for-each-ref',
+    '--format=%(refname:short)',
+    'refs/heads',
+    'refs/remotes/origin',
+  ]);
+  if (refs === null) return unreadable('its branches');
+  for (const ref of refs.split('\n').filter(cites)) {
+    // T14191: the branch's own commits, not a merge-base diff that a stale
+    // base ref widens to the default branch's work merged into the branch.
+    const own = branchOwnPaths(root, baseRef, ref);
+    if (own === null) return unreadable(`the commits of ${ref}`);
+    for (const path of own) paths.add(path);
+  }
+  const log = git(root, [
+    'log',
+    baseRef,
+    '--first-parent',
+    '-i',
+    `--grep=${taskId}`,
+    '--format=%H%x00%s',
+  ]);
+  if (log === null) return unreadable(`the history of ${baseRef}`);
+  for (const [sha, subject] of log.split('\n').map((line) => line.split('\0'))) {
+    if (sha && subject !== undefined && cites(subject) && !add(commitFiles(sha))) {
+      return unreadable(`commit ${sha}`);
+    }
+  }
+  // Only a GitHub origin has PRs to find.
+  if (!/github\.com[:/]/.test(git(root, ['remote', 'get-url', 'origin']) ?? '')) {
+    return { ok: true, paths: [...paths] };
+  }
+  const heads = await (deps.listMergedPrHeads ?? defaultListMergedPrHeads)(root);
+  if (heads === null) {
+    return incomplete(`the GitHub lookup of merged PRs for ${taskId} failed (gh pr list)`);
+  }
+  for (const pr of heads.filter((p) => cites(p.headRefName))) {
+    if (!pr.mergeCommitSha || !add(commitFiles(pr.mergeCommitSha))) {
+      return unreadable(`PR #${pr.number}'s merge commit (fetch origin)`);
+    }
+  }
+  return { ok: true, paths: [...paths] };
+}
+
+/**
+ * An explicit commit as the change set (T13799). A client may not name an
+ * unrelated commit to dodge the change set, so the commit must exist, have a
+ * parent, have landed on origin's default branch, and be tied to the task (its
+ * message cites the task, or its diff touches the task's declared files); the
+ * change set is then its own first-parent diff.
+ * Returns whether the commit became the change set (else a blocker says why).
+ */
+function deriveCommitChangeSet(
+  cs: TaskChangeSet,
+  task: Pick<ChangeSetTask, 'id' | 'files'>,
+  commit: string,
+): boolean {
+  const root = cs.executionRoot;
+  const taskId = task.id;
+  const refuse = (message: string, why: string): false => {
+    cs.blockers.push(blocker('no-change-set', message, `cleo done ${taskId}`, why));
+    return false;
+  };
+  const sha = git(root, ['rev-parse', '--verify', '--quiet', `${commit}^{commit}`]);
+  if (!sha)
+    return refuse(
+      `--commit ${commit} is not a commit in ${root}.`,
+      'Name a commit that exists here (git fetch first).',
+    );
+  const parent = git(root, ['rev-parse', '--verify', '--quiet', `${sha}^1`]);
+  if (!parent)
+    return refuse(
+      `--commit ${sha.slice(0, 12)} has no parent, so it has no diff to record.`,
+      'Name the commit that made the change.',
+    );
+  const baseRef = resolveOriginDefault(root);
+  if (baseRef === null || !isAncestorCommit(root, sha, baseRef)) {
+    return refuse(
+      `--commit ${sha.slice(0, 12)} has not landed on ${baseRef ?? "origin's default branch"}.`,
+      'Unmerged work is recorded from its task branch or PR; --commit names a commit already on the default branch.',
+    );
+  }
+  const { files, deleted } = parseNameStatus(
+    git(root, ['diff', '--name-status', '--no-renames', parent, sha]) ?? '',
+  );
+  if (files.length + deleted.length === 0)
+    return refuse(
+      `--commit ${sha.slice(0, 12)} changes no file.`,
+      'Name the commit that made the change.',
+    );
+  // Tied to the task, as PR selection ties a PR: its message cites the task,
+  // or its diff touches the task's declared files. Any other landed commit
+  // would let a client swap in an unrelated change set (T13799 review).
+  const message = git(root, ['log', '-1', '--format=%B', sha]) ?? '';
+  const declared = task.files ?? [];
+  if (
+    !citesTask(message.toUpperCase(), taskId.toUpperCase()) &&
+    !(declared.length > 0 && diffIntersectsAc([...files, ...deleted], declared))
+  ) {
+    return refuse(
+      `--commit ${sha.slice(0, 12)} neither cites ${taskId} in its message nor touches its declared files.`,
+      `Name the commit that implements ${taskId} (its message cites ${taskId}), or declare the task's files.`,
+    );
+  }
+  cs.source = 'commit';
+  cs.commitSha = sha;
+  // The commit landed directly: it is its own merge commit for carry checks.
+  cs.mergeCommitSha = sha;
+  cs.headRef = sha;
+  cs.baseRef = baseRef;
+  cs.mergeBase = parent;
+  cs.mergeState = 'merged';
+  cs.files = files;
+  cs.deletedFiles = deleted;
+  cs.implementedEvidence =
+    files.length > 0
+      ? `commit:${sha};files:${files.join(',')}`
+      : `commit:${sha};note:${atomSafe(`removes ${deleted.length} file(s): ${deleted.join(' ')}`)}`;
   return true;
 }
 
@@ -1409,15 +1816,9 @@ async function deriveDocsChangeSet(
   input: DeriveChangeSetInput,
   deps: Required<Pick<ChangeSetDeps, 'listTaskDocs' | 'listTaskDecisions'>>,
 ): Promise<boolean> {
-  const { task, storeRoot } = input;
+  const { task } = input;
   if (classifyEvidenceTask({ task }) === 'code') return false;
-  const refs = await deps.listTaskDocs(storeRoot, task.id);
-  const docs: ChangeSetDoc[] = [];
-  for (const ref of refs) {
-    const path = locateDocBytes(storeRoot, ref.sha256);
-    if (path && !docs.some((d) => d.path === path)) docs.push({ id: ref.id, slug: ref.slug, path });
-  }
-  const decisions = await deps.listTaskDecisions(storeRoot, task.id);
+  const { docs, decisions } = await taskRecords(input, deps);
   if (docs.length === 0 && decisions.length === 0) return false;
 
   cs.source = 'docs';
@@ -1431,10 +1832,19 @@ async function deriveDocsChangeSet(
     cs.implementedEvidence = `decision:${decisions[0]}${files};${note}`;
     return true;
   }
-  // GATE_EVIDENCE_REQUIREMENTS.implemented has no files+note alternative: a
-  // task with no commit proves `implemented` through a decision. Say so rather
-  // than plan an atom set the validator will refuse.
   cs.implementedEvidence = `${files.slice(1)};${note}`;
+  // T14187: an ops, census or audit task is proven by its stored document
+  // with a note (PROFILE_GATE_EVIDENCE, the table the gate reads too).
+  const profile = evidenceProfileOf(task);
+  const docProof = profile
+    ? (PROFILE_GATE_EVIDENCE[profile].implemented ?? []).some(
+        (combo) => combo.length === 2 && combo.includes('files') && combo.includes('note'),
+      )
+    : false;
+  if (docProof) return true;
+  // Otherwise GATE_EVIDENCE_REQUIREMENTS.implemented has no files+note
+  // alternative: a task with no commit proves `implemented` through a
+  // decision. Say so rather than plan an atom set the validator will refuse.
   cs.blockers.push(
     blocker(
       'decision-missing',
@@ -1444,6 +1854,20 @@ async function deriveDocsChangeSet(
     ),
   );
   return true;
+}
+
+/** The documents attached to a task (as owner) and the decisions linked to it. */
+async function taskRecords(
+  input: DeriveChangeSetInput,
+  deps: Required<Pick<ChangeSetDeps, 'listTaskDocs' | 'listTaskDecisions'>>,
+): Promise<{ docs: ChangeSetDoc[]; decisions: string[] }> {
+  const { task, storeRoot } = input;
+  const docs: ChangeSetDoc[] = [];
+  for (const ref of await deps.listTaskDocs(storeRoot, task.id)) {
+    const path = locateDocBytes(storeRoot, ref.sha256);
+    if (path && !docs.some((d) => d.path === path)) docs.push({ id: ref.id, slug: ref.slug, path });
+  }
+  return { docs, decisions: await deps.listTaskDecisions(storeRoot, task.id) };
 }
 
 /**
@@ -1472,6 +1896,10 @@ export async function deriveTaskChangeSet(
     deps.env ?? process.env,
   );
   const cs = emptyChangeSet(root, source);
+  if (input.commit !== undefined) {
+    deriveCommitChangeSet(cs, input.task, input.commit);
+    return cs;
+  }
   const roots: EvidenceRoots = { storeRoot: input.storeRoot, executionRoot: root };
   const docsDeps = {
     listTaskDocs: deps.listTaskDocs ?? defaultListTaskDocs,
@@ -1532,6 +1960,14 @@ export async function deriveTaskChangeSet(
   if (!docsFirst && (await deriveDocsChangeSet(cs, input, docsDeps))) return cs;
 
   const id = input.task.id;
+  // T14180: a code-class task's attached records and linked decisions do not
+  // prove it, but the planner names them, so the remedy it gives is the gate
+  // profile a no-code task declares, not "attach a record" again.
+  if (classifyEvidenceTask({ task: input.task }) === 'code') {
+    const records = await taskRecords(input, docsDeps);
+    cs.docs = records.docs;
+    cs.decisions = records.decisions;
+  }
   cs.blockers.push(
     blocker(
       'no-change-set',

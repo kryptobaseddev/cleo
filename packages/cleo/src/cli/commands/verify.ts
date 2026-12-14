@@ -87,7 +87,12 @@ export const verifyCommand = defineCommand({
     evidence: {
       type: 'string',
       description:
-        'Evidence for the gate (T832/ADR-051). Semicolon-separated atoms: \'commit:<sha>\', \'files:<p1,p2>\', \'test-run:<report.json>\' (a runner\'s JSON report with test counts: vitest --reporter=json / jest --json numTotalTests,numPassedTests,numFailedTests; or a runner\'s summary {total,passed,failed,skipped}, e.g. {"total":43,"passed":42,"failed":0,"skipped":1}; or node --test {tests,pass,fail,skipped}; counts must be non-negative integers that add up to the total, and any failure refuses. It proves only what the file says: tool:test or ci:<pr> prove the run), \'qa-run:<receipt.json>\' (qaPassed without re-running, one per check: {"kind":"typecheck"|"lint","command":[...],"exitCode":0,"diagnostics":{"errors":0},"roots":["src"],"startTime":<epoch ms>}; bound to the change like test-run), \'tool:<name>\' (e.g. tool:test, tool:test-affected, tool:lint), \'url:<url>\', \'note:<text>\', \'ci:<pr>\' (required CI green on the merged PR\'s merge commit; testsPassed/qaPassed, opt-in via evidence.ciSatisfies).',
+        'Evidence for the gate (T832/ADR-051). Semicolon-separated atoms: \'commit:<sha>\', \'files:<p1,p2>\', \'test-run:<report.json>\' (a runner\'s JSON report with test counts: vitest --reporter=json / jest --json numTotalTests,numPassedTests,numFailedTests; or a runner\'s summary {total,passed,failed,skipped}, e.g. {"total":43,"passed":42,"failed":0,"skipped":1}; or node --test {tests,pass,fail,skipped}; or a Playwright --reporter=json report, whose suites[].file are the files run; or a JUnit XML report (cargo nextest, pytest --junitxml) or libtest JSON lines (cargo test --format json); counts must be non-negative integers that add up to the total, and any failure refuses. Several test-run: atoms in one write cover the change together, e.g. a vitest and a Playwright report. It proves only what the file says: tool:test or ci:<pr> prove the run), \'qa-run:<receipt.json>\' (qaPassed without re-running, one per check: {"kind":"typecheck"|"lint","command":[...],"exitCode":0,"diagnostics":{"errors":0},"roots":["src"],"startTime":<epoch ms>}; bound to the change like test-run), \'tool:<name>\' (e.g. tool:test, tool:test-affected, tool:lint), \'url:<url>\', \'note:<text>\', \'ci:<pr>\' (required CI green on the merged PR\'s merge commit; testsPassed/qaPassed, opt-in via evidence.ciSatisfies), \'ci-run:<runId>\' (a green run of .github/workflows/repeat-run.yml, dispatched on the default branch, that ran one test file N times; checked on GitHub and against its uploaded report; the test file must be one the task changed or one a linked criterion names, and the run commit must contain the change; links criteria that need a heavy or repeated run, never testsPassed on its own), \'deploy:<provider>/<deploymentId>@<sha>|<probe-url>\' (CLEO GETs the probe URL: it must return 2xx and name the deployed SHA in an X-Commit/X-Version header or the body, and that SHA must contain the implemented commits; satisfies only the gates listed in evidence.deploySatisfies, none by default).',
+    },
+    criterion: {
+      type: 'boolean',
+      description:
+        "Record a per-criterion receipt instead of a gate (T14199): --evidence takes one satisfies:<id>#AC<n> naming this task's criterion and a decision:<id> or a files: atom naming stored documents. It covers only that criterion in the AC-coverage gate and never sets implemented, testsPassed or qaPassed. Refused for a criterion that names a code path.",
     },
     explain: {
       type: 'boolean',
@@ -97,12 +102,12 @@ export const verifyCommand = defineCommand({
     run: {
       type: 'boolean',
       description:
-        "Execute the task's typed acceptance gates and report the results. Records no verification, so use `--evidence` to attest (T12308); passing results are cached so the attesting write reuses them instead of re-running (T12621). With a write, `--no-run` executes no typed gate and uses only cached passes, refusing with E_GATE_NOT_CACHED when one is missing.",
+        "Execute the task's typed acceptance gates and report the results. A fail or error returns E_GATE_RUN_FAILED (exit 6), with results, evidence and per-failure recovery hints in error.details; advisory warn and manual skipped results remain successful. Records no verification, so use `--evidence` to attest (T12308); passing results are cached so the attesting write reuses them instead of re-running (T12621). With a write, `--no-run` executes no typed gate and uses only cached passes, refusing with E_GATE_NOT_CACHED when one is missing.",
     },
     'run-typed': {
       type: 'boolean',
       description:
-        "With a write (--gate/--all/--evidence) or --auto: execute the task's uncached typed gates during this write. Without it a write executes no typed gate command: it reads passes cached by `cleo verify --run` and refuses a linked gate that has none (T13521).",
+        "With a write (--gate/--all/--evidence) or --auto: execute the task's uncached typed gates during this write. Without it a write executes no typed gate command: it reads passes cached by `cleo verify --run` and refuses a linked gate that has none (T13521). A linked gate the machine-wide admission ledger refused to start fails the write with E_GATE_ADMISSION_REFUSED (exit 28) and records nothing (T14536).",
     },
     req: {
       type: 'string',
@@ -120,12 +125,26 @@ export const verifyCommand = defineCommand({
     },
     pr: {
       type: 'string',
-      description: 'With --auto: the merged PR that implements the task',
+      description:
+        'With --auto or --waive: the merged PR that implements the task (a --waive judges its blocker against this PR, so a task two PRs cite can be waived)',
     },
     fresh: {
       type: 'boolean',
       description:
         'Bypass the ADR-061 tool cache and re-run every tool: atom (same as CLEO_EVIDENCE_FRESH=1, which still works). Use only when a cached result is suspect, e.g. after adding an untracked file (T12964).',
+    },
+    waive: {
+      type: 'string',
+      description:
+        'Record an approved closure waiver (T14812) for one blocker: pr-unverified (the PR cannot serve as evidence) or ac-mapping-needed (criteria no evidence can link, e.g. a cancelled task). Needs --approved-by and --reason (20+ characters). Scoped to this task; no gate is relaxed anywhere else. The task is then marked closed-by-waiver; finish with cleo complete (not for a cancelled task).',
+    },
+    'approved-by': {
+      type: 'string',
+      description: 'With --waive: who approved the waiver (required).',
+    },
+    reason: {
+      type: 'string',
+      description: 'With --waive: why the blocker cannot be cleared by evidence (required).',
     },
     'shared-evidence': {
       type: 'boolean',
@@ -139,7 +158,89 @@ export const verifyCommand = defineCommand({
       return;
     }
 
-    const isWrite = !!(args.gate || args.all || args.reset);
+    const isWrite = !!(args.gate || args.all || args.reset || args.criterion);
+
+    // T14812: `--waive` records an approved closure waiver and nothing else.
+    if (
+      typeof args.waive === 'string' ||
+      args['approved-by'] !== undefined ||
+      args.reason !== undefined
+    ) {
+      if (
+        typeof args.waive !== 'string' ||
+        isWrite ||
+        args.auto === true ||
+        args.run === true ||
+        args.evidence
+      ) {
+        cliError(
+          '--waive <gate> --approved-by <name> --reason "<text>" go together and cannot be combined with --gate/--all/--reset/--criterion/--evidence/--auto/--run',
+          ExitCode.VALIDATION_ERROR,
+          {
+            name: 'E_VALIDATION',
+            fix: `cleo verify ${String(args.taskId)} --waive pr-unverified --approved-by <name> --reason "<why>"`,
+          },
+          { operation: 'check.gate.waive' },
+        );
+        process.exitCode = ExitCode.VALIDATION_ERROR;
+        return;
+      }
+      const { recordClosureWaiver, describeClosureWaiver } = await import(
+        '@cleocode/core/tasks/closure-waiver.js'
+      );
+      const { getProjectRoot } = await import('@cleocode/core/paths.js');
+      // T14820: the waiver's blocker is judged against the PR the task will close with.
+      const waivePr = typeof args.pr === 'string' && args.pr !== '' ? Number(args.pr) : undefined;
+      if (waivePr !== undefined && !(Number.isInteger(waivePr) && waivePr > 0)) {
+        cliError(
+          `--pr must be a positive PR number, got "${String(args.pr)}"`,
+          ExitCode.VALIDATION_ERROR,
+          { name: 'E_VALIDATION' },
+          { operation: 'check.gate.waive' },
+        );
+        process.exitCode = ExitCode.VALIDATION_ERROR;
+        return;
+      }
+      try {
+        const { waiver, alreadyRecorded } = await recordClosureWaiver(
+          {
+            ...(waivePr !== undefined ? { prNumber: waivePr } : {}),
+            taskId: args.taskId,
+            gate: args.waive,
+            approvedBy: typeof args['approved-by'] === 'string' ? args['approved-by'] : '',
+            reason: typeof args.reason === 'string' ? args.reason : '',
+            ...(args.agent ? { recordedBy: args.agent as string } : {}),
+          },
+          getProjectRoot(),
+        );
+        cliOutput(
+          {
+            taskId: args.taskId,
+            closedByWaiver: true,
+            waiver,
+            alreadyRecorded,
+            summary: describeClosureWaiver(waiver),
+            next:
+              waiver.gate === 'pr-unverified'
+                ? waivePr !== undefined
+                  ? `cleo done ${String(args.taskId)} --pr ${waivePr}`
+                  : `cleo complete ${String(args.taskId)}`
+                : `cleo complete ${String(args.taskId)} (a cancelled task needs nothing more)`,
+          },
+          { command: 'verify', operation: 'check.gate.waive' },
+        );
+      } catch (err) {
+        const e = err as { message?: string; code?: number; fix?: string; details?: unknown };
+        cliError(
+          e.message ?? String(err),
+          typeof e.code === 'number' ? e.code : ExitCode.VALIDATION_ERROR,
+          { name: 'E_VALIDATION', fix: e.fix, details: e.details as never },
+          { operation: 'check.gate.waive' },
+        );
+        process.exitCode = typeof e.code === 'number' ? e.code : ExitCode.VALIDATION_ERROR;
+      }
+      return;
+    }
 
     // T12964: `--fresh` is the flag form of CLEO_EVIDENCE_FRESH=1. Dispatch runs
     // in this process, so setting the variable reaches every runToolCached call;
@@ -251,6 +352,7 @@ export const verifyCommand = defineCommand({
           evidence: args.evidence as string | undefined,
           ...(typeof args.req === 'string' ? { req: args.req } : {}),
           sharedEvidence: (args['shared-evidence'] as boolean | undefined) ?? false,
+          ...(args.criterion === true ? { criterion: true } : {}),
           // T12621: citty turns `--no-run` into `run: false`; read it through the helper.
           ...(isWrite && negatedFlag(args, 'run') ? { noRun: true } : {}),
           ...(isWrite && args['run-typed'] === true ? { runTyped: true } : {}),

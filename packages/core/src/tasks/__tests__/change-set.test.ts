@@ -28,8 +28,10 @@ import {
   deriveTaskChangeSet,
   type MergedPrSummary,
   type PrDetails,
+  resolveChangeSetRoot,
 } from '../change-set.js';
-import { parseEvidence, validateAtom } from '../evidence.js';
+import { boundHeadGapReason, parseEvidence, validateAtom } from '../evidence.js';
+import { coveredTestFiles } from '../test-run-binding.js';
 
 function git(dir: string, args: string[]): string {
   return execFileSync('git', args, { cwd: dir, encoding: 'utf-8' }).trim();
@@ -259,6 +261,289 @@ describe('worktrees and declared git roots (AC4)', () => {
     expect(declared.executionRoot).toBe(appB);
     expect(declared.commitSha).toBe(headB);
   });
+
+  it('a linked worktree of the declared repo is the root, and a report run there covers its tests (T13926)', async () => {
+    // The axiom layout: the CLEO root parents the git repo, declared as evidence.gitRoot.
+    const store = join(base, 'store-nested');
+    mkdirSync(join(store, '.cleo'), { recursive: true });
+    const app = repoWithOrigin(store, 'app');
+    writeFileSync(
+      join(store, '.cleo', 'project-context.json'),
+      JSON.stringify({ evidence: { gitRoot: 'app' } }),
+    );
+    const wt = join(base, 'wt-T907');
+    git(app, ['worktree', 'add', '-q', '-b', 'task/T907', wt]);
+    const head = commitTaskWork(wt, 'T907');
+    const deps = { listMergedPrs: noPrs, ...noDocs, env: {} };
+
+    // Invoked inside the worktree: that checkout, not the declared main one.
+    const here = await deriveTaskChangeSet({ task: task('T907'), storeRoot: store, cwd: wt }, deps);
+    expect(here.rootSource).toBe('invocation-worktree');
+    expect(here.executionRoot).toBe(realpathSync(wt));
+    expect(here.commitSha).toBe(head);
+    // Invoked from the CLEO root: the task's registered worktree of the declared repo.
+    const fromStore = await deriveTaskChangeSet(
+      { task: task('T907'), storeRoot: store, cwd: store },
+      deps,
+    );
+    expect(fromStore.rootSource).toBe('task-worktree');
+    expect(fromStore.executionRoot).toBe(realpathSync(wt));
+    // A report written by a run in that worktree names its test files there.
+    const report = {
+      testResults: [
+        {
+          name: join(realpathSync(wt), 'src', 'a.test.ts'),
+          assertionResults: [{ status: 'passed' }],
+        },
+      ],
+    };
+    expect(coveredTestFiles(report, here.executionRoot)).toEqual(['src/a.test.ts']);
+    // Another repository's worktree never stands in for the declared one.
+    const other = repoWithOrigin(base, 'other');
+    const elsewhere = await deriveTaskChangeSet(
+      { task: task('T907'), storeRoot: store, cwd: other },
+      deps,
+    );
+    expect(elsewhere.rootSource).toBe('task-worktree');
+  });
+
+  it('T14004: cwd = the declared main checkout, and an ambient GIT_WORK_TREE, resolve the same way', () => {
+    const store = join(base, 'store-env');
+    mkdirSync(join(store, '.cleo'), { recursive: true });
+    const app = repoWithOrigin(store, 'app');
+    writeFileSync(
+      join(store, '.cleo', 'project-context.json'),
+      JSON.stringify({ evidence: { gitRoot: 'app' } }),
+    );
+    // No task worktree yet: invoked from the declared main checkout, it is the root.
+    expect(resolveChangeSetRoot(store, 'T908', app)).toEqual({
+      root: realpathSync(app),
+      source: 'declared',
+    });
+    const wt = join(base, 'wt-T908');
+    git(app, ['worktree', 'add', '-q', '-b', 'task/T908', wt]);
+    // From the main checkout, the task's registered worktree.
+    expect(resolveChangeSetRoot(store, 'T908', app).root).toBe(realpathSync(wt));
+    // An exported GIT_DIR / GIT_WORK_TREE naming the main checkout is ignored:
+    // the invocation's own worktree still wins.
+    const env = {
+      ...process.env,
+      GIT_DIR: join(app, '.git'),
+      GIT_WORK_TREE: app,
+    };
+    const saved = { dir: process.env.GIT_DIR, tree: process.env.GIT_WORK_TREE };
+    process.env.GIT_DIR = env.GIT_DIR;
+    process.env.GIT_WORK_TREE = env.GIT_WORK_TREE;
+    try {
+      expect(resolveChangeSetRoot(store, 'T908', wt, env)).toEqual({
+        root: realpathSync(wt),
+        source: 'invocation-worktree',
+      });
+    } finally {
+      if (saved.dir === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = saved.dir;
+      if (saved.tree === undefined) delete process.env.GIT_WORK_TREE;
+      else process.env.GIT_WORK_TREE = saved.tree;
+    }
+  });
+
+  it('T13003: a run on a rebased checkout carries the implemented commit; one missing it does not', async () => {
+    const repo = repoWithOrigin(base, 'repo-rebase');
+    git(repo, ['switch', '-q', '-c', 'task/T911']);
+    const fix = commitTaskWork(repo, 'T911');
+    const task = {
+      id: 'T911',
+      verification: {
+        passed: false,
+        round: 1,
+        gates: {},
+        lastAgent: null,
+        lastUpdated: null,
+        failureLog: [],
+        evidence: {
+          implemented: {
+            atoms: [{ kind: 'commit' as const, sha: fix }],
+            capturedAt: '2026-10-27T00:00:00Z',
+            capturedBy: 'test',
+          },
+        },
+      },
+    };
+    const run = (headSha: string): EvidenceAtom => ({
+      kind: 'test-run',
+      path: '/tmp/r.json',
+      sha256: 'x',
+      passCount: 1,
+      failCount: 0,
+      skipCount: 0,
+      headSha,
+    });
+    // main moves on; the task branch is rebased onto it: new SHA, same patch.
+    git(repo, ['switch', '-q', 'main']);
+    writeFileSync(join(repo, 'other.ts'), 'export const o = 1;\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'main moves on']);
+    const mainTip = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['switch', '-q', 'task/T911']);
+    git(repo, ['rebase', '-q', 'main']);
+    const rebased = git(repo, ['rev-parse', 'HEAD']);
+    expect(rebased).not.toBe(fix);
+    expect(await boundHeadGapReason(task, [run(rebased)], repo)).toBeNull();
+    // A checkout missing the fix commit (main without it) never saw the work.
+    expect(await boundHeadGapReason(task, [run(mainTip)], repo)).toMatch(/never saw/);
+  });
+
+  it('T14004: a run bound in the checkout of another task is not evidence for this one', async () => {
+    const repo = repoWithOrigin(base, 'repo-heads');
+    git(repo, ['switch', '-q', '-c', 'task/T909']);
+    const mine = commitTaskWork(repo, 'T909');
+    git(repo, ['switch', '-q', 'main']);
+    git(repo, ['switch', '-q', '-c', 'task/T910']);
+    // T13003: another task's own patch, so it is not patch-equivalent to T909's.
+    writeFileSync(join(repo, 't910.ts'), 'export const t910 = 1;\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'T910: work']);
+    const other = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['switch', '-q', 'task/T909']);
+    const task = {
+      id: 'T909',
+      verification: {
+        passed: false,
+        round: 1,
+        gates: {},
+        lastAgent: null,
+        lastUpdated: null,
+        failureLog: [],
+        evidence: {
+          implemented: {
+            atoms: [{ kind: 'commit' as const, sha: mine }],
+            capturedAt: '2026-10-24T00:00:00Z',
+            capturedBy: 'test',
+          },
+        },
+      },
+    };
+    const run = (headSha: string): EvidenceAtom => ({
+      kind: 'test-run',
+      path: '/tmp/r.json',
+      sha256: 'x',
+      passCount: 1,
+      failCount: 0,
+      skipCount: 0,
+      headSha,
+    });
+    const branchBase = git(repo, ['rev-parse', 'main']);
+    expect(await boundHeadGapReason(task, [run(mine)], repo)).toBeNull();
+    // Two implemented commits: a run that saw only the first never saw the work.
+    const both = {
+      ...task,
+      verification: {
+        ...task.verification,
+        evidence: {
+          implemented: {
+            ...task.verification.evidence.implemented,
+            atoms: [
+              { kind: 'commit' as const, sha: mine },
+              { kind: 'commit' as const, sha: other },
+            ],
+          },
+        },
+      },
+    };
+    expect(await boundHeadGapReason(both, [run(mine)], repo)).not.toBeNull();
+    expect(await boundHeadGapReason(task, [run(other)], repo)).toMatch(
+      /never saw T909's implemented commit/,
+    );
+    // The branch base is an ancestor of the work, but a run there never saw it.
+    expect(await boundHeadGapReason(task, [run(branchBase)], repo)).toMatch(/never saw/);
+    // A commit git lacks is named as such, still refused.
+    expect(await boundHeadGapReason(task, [run('f'.repeat(40))], repo)).toMatch(
+      /git cannot read .* shallow clone/,
+    );
+    // T13003: a message-only amend keeps the patch, so the run saw the work.
+    git(repo, ['commit', '-q', '--amend', '-m', 'T909: work, reworded']);
+    const reworded = git(repo, ['rev-parse', 'HEAD']);
+    expect(await boundHeadGapReason(task, [run(reworded)], repo)).toBeNull();
+    // An amend that changes the patch is this task's own, newer history.
+    writeFileSync(join(repo, 'a.ts'), 'export const a = 22;\n');
+    git(repo, ['commit', '-q', '-a', '--amend', '-m', 'T909: work, amended']);
+    const amended = git(repo, ['rev-parse', 'HEAD']);
+    expect(await boundHeadGapReason(task, [run(amended)], repo)).toMatch(
+      /rebased, amended or squash-merged.*Re-record implemented/,
+    );
+    // T13003: tool: runs record the HEAD they measured and are judged the same way.
+    const tool = (headSha: string): EvidenceAtom => ({
+      kind: 'tool',
+      tool: 'test',
+      exitCode: 0,
+      treeHash: 't',
+      headSha,
+    });
+    expect(await boundHeadGapReason(task, [tool(mine)], repo)).toBeNull();
+    expect(await boundHeadGapReason(task, [tool(branchBase)], repo)).toMatch(
+      /tool:test ran at .*never saw T909's implemented commit/,
+    );
+
+    /** T909's implemented evidence as one `pr:` atom. */
+    const viaPr = (mergeCommitSha: string, headSha?: string) => ({
+      ...task,
+      verification: {
+        ...task.verification,
+        evidence: {
+          implemented: {
+            ...task.verification.evidence.implemented,
+            atoms: [
+              {
+                kind: 'pr' as const,
+                prNumber: 1,
+                mergeCommitSha,
+                ...(headSha !== undefined ? { headSha } : {}),
+                mergedAt: '2026-10-24T00:00:00Z',
+                successCount: 1,
+                totalChecks: 1,
+              },
+            ],
+          },
+        },
+      },
+    });
+    git(repo, ['switch', '-q', 'main']);
+    git(repo, ['merge', '-q', '--no-ff', '-m', 'Merge task/T909', mine]);
+    const merge = git(repo, ['rev-parse', 'HEAD']);
+    // A merge: its branch side saw the work, its first parent did not.
+    expect(await boundHeadGapReason(viaPr(merge), [run(merge)], repo)).toBeNull();
+    expect(await boundHeadGapReason(viaPr(merge), [run(mine)], repo)).toBeNull();
+    expect(await boundHeadGapReason(viaPr(merge), [run(branchBase)], repo)).toMatch(/never saw/);
+    // A squash: only the PR's recorded head ties the branch run to it.
+    git(repo, ['switch', '-q', '-c', 'squashed', branchBase]);
+    git(repo, ['merge', '-q', '--squash', mine]);
+    git(repo, ['commit', '-q', '-m', 'squash (#1)']);
+    const squash = git(repo, ['rev-parse', 'HEAD']);
+    // T13003: the branch commit carries the squash's patch, so its run saw the work.
+    expect(await boundHeadGapReason(viaPr(squash), [run(mine)], repo)).toBeNull();
+    expect(await boundHeadGapReason(viaPr(squash, mine), [run(mine)], repo)).toBeNull();
+    // A two-commit branch: a run on its first commit never saw the second.
+    git(repo, ['switch', '-q', '-c', 'two', branchBase]);
+    writeFileSync(join(repo, 'one.ts'), 'export const one = 1;\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'part one']);
+    const partOne = git(repo, ['rev-parse', 'HEAD']);
+    writeFileSync(join(repo, 'two.ts'), 'export const two = 2;\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'part two']);
+    const partTwo = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['switch', '-q', 'main']);
+    git(repo, ['merge', '-q', '--no-ff', '-m', 'Merge two', partTwo]);
+    const twoMerge = git(repo, ['rev-parse', 'HEAD']);
+    expect(await boundHeadGapReason(viaPr(twoMerge), [run(partOne)], repo)).toMatch(/never saw/);
+    expect(await boundHeadGapReason(viaPr(twoMerge, partTwo), [run(partOne)], repo)).toMatch(
+      /never saw/,
+    );
+    expect(await boundHeadGapReason(viaPr(twoMerge), [run(partTwo)], repo)).toBeNull();
+    // An empty recorded head matches nothing. (T13003: `mine` carries the
+    // squash's patch, so the check uses a head without it.)
+    expect(await boundHeadGapReason(viaPr(squash, ''), [run(partOne)], repo)).not.toBeNull();
+  });
 });
 
 describe('merged PR (AC1, AC5)', () => {
@@ -306,6 +591,40 @@ describe('merged PR (AC1, AC5)', () => {
     expect(cs.deletedFiles).toEqual(['old.ts']);
     expect(cs.implementedEvidence).toBe('pr:42;files:a.ts,new.ts');
     expect(cs.blockers).toEqual([]);
+  });
+
+  /** escapeplan T740: a path both merged commits changed was listed twice (T14040). */
+  it('lists a path changed against both parents of a merge commit once', async () => {
+    const repo = repoWithOrigin(base, 'repo');
+    git(repo, ['switch', '-q', '-c', 'task/T940']);
+    writeFileSync(join(repo, 'a.ts'), 'export const a = 2;\n');
+    git(repo, ['commit', '-q', '-am', 'T940: change a']);
+    git(repo, ['switch', '-q', 'main']);
+    writeFileSync(join(repo, 'a.ts'), 'export const a = 3;\n');
+    git(repo, ['commit', '-q', '-am', 'main: change a']);
+    try {
+      git(repo, ['merge', '-q', '--no-ff', 'task/T940', '-m', 'Merge T940']);
+    } catch {
+      // The conflict is the point: the resolution differs from both parents.
+    }
+    writeFileSync(join(repo, 'a.ts'), 'export const a = 4;\n');
+    git(repo, ['add', 'a.ts']);
+    git(repo, ['commit', '-q', '--no-edit']);
+    const merge = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['push', '-q', 'origin', 'main']);
+
+    const cs = await deriveTaskChangeSet(
+      { task: task('T940'), storeRoot: repo, cwd: repo },
+      {
+        listMergedPrs: async () => ({ ok: true, prs: [pr(44, 'T940: change a')] }),
+        ...onMain,
+        resolvePr: async (n) => prResolution(n, merge, ['a.ts']),
+        ...noDocs,
+        env: {},
+      },
+    );
+    expect(cs.files).toEqual(['a.ts']);
+    expect(cs.implementedEvidence).toBe('pr:44;files:a.ts');
   });
 
   it('a task shipped across several of its OWN PRs: the latest is primary, the rest are extra implemented attempts (D11151)', async () => {
@@ -415,6 +734,79 @@ describe('merged PR (AC1, AC5)', () => {
     );
     expect(cs.prNumber).toBe(42);
     expect(cs.blockers).toEqual([]);
+  });
+
+  describe('a PR that only mentions the task is not its implementation (T14087)', () => {
+    /** One merged PR #42 whose body names `id` in prose only. */
+    function mentioning(repo: string, id: string, extraPaths: string[] = []) {
+      const squash = squashMerge(repo, 'T999');
+      return deriveTaskChangeSet(
+        { task: task(id), storeRoot: repo, cwd: repo },
+        {
+          listMergedPrs: async () => ({
+            ok: true,
+            prs: [
+              {
+                number: 42,
+                title: 'fix(T999): the scoped run stands in',
+                body: `Cases this unblocks: ${id} and others.`,
+                headRefName: 'task/T999',
+              },
+            ],
+          }),
+          ...onMain,
+          resolvePr: async (n) => prResolution(n, squash, ['a.ts', 'new.ts', ...extraPaths]),
+          ...noDocs,
+          env: {},
+        },
+      );
+    }
+
+    it('a citing-only body is rejected, and the plan says which PR and why', async () => {
+      const repo = repoWithOrigin(base, 'repo');
+      const cs = await mentioning(repo, 'T915');
+      expect(cs.source).not.toBe('pr');
+      expect(cs.prNumber ?? null).toBeNull();
+      expect(cs.warnings.join('\n')).toMatch(
+        /PR #42 only mentions T915 .*not taken as T915's implementation; pass --pr 42/,
+      );
+    });
+
+    it("a changeset whose tasks list the id makes the PR the task's implementation", async () => {
+      const repo = repoWithOrigin(base, 'repo');
+      mkdirSync(join(repo, '.changeset'), { recursive: true });
+      writeFileSync(
+        join(repo, '.changeset', 'x.md'),
+        '---\nid: x\ntasks: [T999, T916]\nkind: fix\nsummary: "x"\n---\n\nBody.\n',
+      );
+      git(repo, ['add', '-A']);
+      git(repo, ['commit', '-q', '-m', 'changeset']);
+      const cs = await mentioning(repo, 'T916', ['.changeset/x.md']);
+      expect(cs.prNumber).toBe(42);
+      expect(cs.warnings.join('\n')).not.toMatch(/only mentions/);
+    });
+
+    it('a branch name or a Closes/Task line still names the implementation', async () => {
+      const repo = repoWithOrigin(base, 'repo');
+      const squash = squashMerge(repo, 'T917');
+      for (const prs of [
+        [{ number: 42, title: 'fix', body: '', headRefName: 'task/T917' }],
+        [{ number: 42, title: 'fix', body: 'Closes T917', headRefName: 'feat/x' }],
+        [{ number: 42, title: 'fix', body: '- **Task:** T917', headRefName: 'feat/x' }],
+      ]) {
+        const cs = await deriveTaskChangeSet(
+          { task: task('T917'), storeRoot: repo, cwd: repo },
+          {
+            listMergedPrs: async () => ({ ok: true, prs }),
+            ...onMain,
+            resolvePr: async (n) => prResolution(n, squash, ['a.ts', 'new.ts', 'old.ts']),
+            ...noDocs,
+            env: {},
+          },
+        );
+        expect(cs.prNumber, JSON.stringify(prs)).toBe(42);
+      }
+    });
   });
 
   it('declared task.files narrow several candidates to the one that touched them', async () => {

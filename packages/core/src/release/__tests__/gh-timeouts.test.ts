@@ -10,8 +10,10 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { boundedExecOptions } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { defaultViewComponentPr } from '../../tasks/component-pr.js';
+import { isGhTimeout } from '../github-pr.js';
 import {
   defaultFetchGhBranchProtection,
   defaultFetchGhPrFilesPage,
@@ -88,5 +90,31 @@ describe('the gh availability probe is bounded (T12689)', () => {
     const started = Date.now();
     expect(isGhCliAvailable()).toBe(false);
     expect(Date.now() - started).toBeLessThan(4000);
+  });
+});
+
+describe('isGhTimeout (T14676)', () => {
+  /** The error a bounded sync exec of `args` throws. */
+  function execError(args: string[], timeout: number): unknown {
+    try {
+      execFileSync('sh', args, boundedExecOptions({ stdio: 'ignore', timeout }));
+    } catch (err) {
+      return err;
+    }
+    throw new Error('expected the exec to fail');
+  }
+
+  it('is true for a bounded exec deadline (ETIMEDOUT, killed by SIGKILL)', () => {
+    const err = execError(['-c', 'sleep 5'], 200);
+    expect(err).toMatchObject({ code: 'ETIMEDOUT', signal: 'SIGKILL' });
+    expect(isGhTimeout(err)).toBe(true);
+  });
+
+  it('is false for a SIGKILL or SIGTERM from another killer, a plain failure and a non-error', () => {
+    expect(isGhTimeout(execError(['-c', 'kill -9 $$'], 5_000))).toBe(false);
+    expect(isGhTimeout(execError(['-c', 'kill -TERM $$'], 5_000))).toBe(false);
+    expect(isGhTimeout(execError(['-c', 'exit 1'], 5_000))).toBe(false);
+    expect(isGhTimeout(null)).toBe(false);
+    expect(isGhTimeout('ETIMEDOUT')).toBe(false);
   });
 });

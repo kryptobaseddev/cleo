@@ -8,6 +8,7 @@
  * @task T12656
  * @task T12965
  * @task T13644
+ * @task T14026
  */
 
 import { execFileSync } from 'node:child_process';
@@ -32,7 +33,7 @@ const mergeOverride = vi.hoisted(() => ({
   value: null as null | TaskMergeInfo,
 }));
 const standsOverride = vi.hoisted(() => ({
-  value: null as null | { ok: true } | { ok: false; why: string },
+  value: null as null | { ok: true; manifestScoped?: string[] } | { ok: false; why: string },
 }));
 
 vi.mock('../affected-scope.js', async (importOriginal) => {
@@ -325,6 +326,23 @@ describe('satisfyGatesFromMergedCi', () => {
       expect(w.calls).toHaveLength(1);
     });
 
+    it('reports a manifest-scoped stand-in with its merge commit and importers (T14163)', async () => {
+      merged();
+      standsOverride.value = { ok: true, manifestScoped: ['packages/app'] };
+      const out = await satisfyGatesFromMergedCi(
+        task({ tests: [afterMerge], qa: true }),
+        '/nonexistent',
+        REQUIRED,
+        deps({ recordGates: red().recordGates }),
+      );
+      expect(out).toEqual({
+        kind: 'skipped',
+        testsPassedReason: null,
+        qaPassedReason: null,
+        testsPassedStandIn: { mergeCommit: 'a'.repeat(40), importers: ['packages/app'] },
+      });
+    });
+
     it('stays ci-red and says why the run cannot stand in', async () => {
       merged();
       standsOverride.value = { ok: false, why: 'the test-run did not run src/a.test.ts' };
@@ -336,7 +354,7 @@ describe('satisfyGatesFromMergedCi', () => {
       );
       expect(out.kind).toBe('ci-red');
       expect(out.kind === 'ci-red' && out.reason).toMatch(
-        /CI: failure\. A targeted test-run recorded on the default branch after the merge.*can stand in for testsPassed \(T13623\), but the test-run did not run src\/a\.test\.ts/s,
+        /^the test-run did not run src\/a\.test\.ts\. The ci:42 fallback also does not hold: Required CI on PR #42's merge commit is not green:.*CI: failure\. A targeted test-run recorded on the default branch after the merge stands in for testsPassed \(T13623\) when it covers every affected package that has tests — each changed package and each package that depends on one, the set tool:test-affected runs$/s,
       );
     });
 
@@ -349,7 +367,7 @@ describe('satisfyGatesFromMergedCi', () => {
         REQUIRED,
         deps({ recordGates: red().recordGates }),
       );
-      expect(out.kind === 'ci-red' && out.reason).toMatch(/but qaPassed still needs evidence/);
+      expect(out.kind === 'ci-red' && out.reason).toMatch(/^qaPassed still needs evidence/);
     });
   });
 
@@ -720,7 +738,7 @@ describe('satisfyGatesFromMergedCi', () => {
         );
         expect(out.kind).toBe('ci-red');
         expect(out.kind === 'ci-red' && out.reason).toMatch(
-          /CI: cancelled.*qaPassed still needs evidence \(qaPassed rests on qa-run receipts.*qa-run:typecheck\.json was recorded at \w+, which does not descend from merge commit/s,
+          /^qaPassed still needs evidence \(qaPassed rests on qa-run receipts.*qa-run:typecheck\.json was recorded at \w+, which does not descend from merge commit.*The ci:42 fallback also does not hold: .*CI: cancelled/s,
         );
       } finally {
         rmSync(c.root, { recursive: true, force: true });
@@ -769,6 +787,280 @@ describe('satisfyGatesFromMergedCi', () => {
     });
   });
 
+  describe('T14026: pr: + test-run + tool:lint, red merge CI (the T740 / PR #160 shape)', () => {
+    /**
+     * T740: implemented rests on a recorded pr:160 atom alone (no commit
+     * atoms, so no change set is derived), CI on merge commit 7e517edf5464 is
+     * red, and testsPassed is a test-run recorded on the default branch after
+     * the merge, qaPassed a tool:lint run.
+     */
+    function landed() {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-t14026-')));
+      const git = (...a: string[]): string =>
+        execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@e.x', ...a], {
+          cwd: root,
+          encoding: 'utf-8',
+        }).trim();
+      git('init', '-q', '-b', 'main');
+      mkdirSync(join(root, 'src'));
+      writeFileSync(join(root, 'package.json'), '{"name":"x","type":"module"}\n');
+      writeFileSync(join(root, 'src/a.ts'), 'export const a = 1;\n');
+      writeFileSync(join(root, 'src/a.test.ts'), "import './a.js';\n");
+      writeFileSync(join(root, 'src/b.test.ts'), 'export {};\n');
+      git('add', '.');
+      git('commit', '-q', '-m', 'init');
+      git('switch', '-q', '-c', 'task/T9001');
+      writeFileSync(join(root, 'src/a.ts'), 'export const a = 2;\n');
+      writeFileSync(join(root, 'src/a.test.ts'), "import './a.js'; // 2\n");
+      git('commit', '-q', '-am', 'T9001');
+      git('switch', '-q', 'main');
+      git('merge', '-q', '--no-ff', '-m', 'Merge pull request #160', 'task/T9001');
+      const merge = git('rev-parse', 'HEAD');
+      // A later PR edits a.ts again, so byte-identity carry fails and only the
+      // later-main stand-in can hold.
+      writeFileSync(join(root, 'src/a.ts'), 'export const a = 3;\n');
+      git('commit', '-q', '-am', 'a later PR');
+      const head = git('rev-parse', 'HEAD');
+      const tree = git('rev-parse', 'HEAD^{tree}');
+      git('update-ref', 'refs/remotes/origin/main', head);
+      const pr: EvidenceAtom = {
+        kind: 'pr',
+        prNumber: 160,
+        mergeCommitSha: merge,
+        mergedAt: now,
+        successCount: 1,
+        totalChecks: 2,
+        changedPaths: ['src/a.test.ts', 'src/a.ts'],
+      };
+      return { root, head, tree, pr };
+    }
+    const testRun = (
+      headSha: string,
+      treeHash: string,
+      testFiles = ['src/a.test.ts'],
+    ): EvidenceAtom => ({
+      kind: 'test-run',
+      path: 'r.json',
+      sha256: 'c'.repeat(64),
+      passCount: 1,
+      failCount: 0,
+      skipCount: 0,
+      headSha,
+      treeHash,
+      testFiles,
+    });
+    const lint: EvidenceAtom = { kind: 'tool', tool: 'lint', exitCode: 0 };
+    const red = () =>
+      recorder(
+        engineError<GateVerifyResult>(
+          'E_EVIDENCE_TESTS_FAILED',
+          "Required CI on PR #160's merge commit is not green:\n  - Doppler secrets (dev): failure",
+        ),
+      );
+
+    it('a covering test-run on main after the merge and tool:lint stand: complete never re-derives ci:<pr>', async () => {
+      const c = landed();
+      try {
+        const w = red();
+        const out = await satisfyGatesFromMergedCi(
+          task({ implemented: [c.pr], tests: [testRun(c.head, c.tree)], qa: [lint] }),
+          c.root,
+          REQUIRED,
+          deps({
+            recordGates: w.recordGates,
+            currentTree: () => c.tree,
+            merge: { executionRoot: c.root },
+          }),
+        );
+        expect(out).toEqual({ kind: 'skipped', testsPassedReason: null, qaPassedReason: null });
+        expect(w.calls).toHaveLength(0);
+      } finally {
+        rmSync(c.root, { recursive: true, force: true });
+      }
+    });
+
+    it('a run that cannot stand in is refused with its own reason, judged at the merge the pr: atom names', async () => {
+      const c = landed();
+      try {
+        const w = red();
+        const out = await satisfyGatesFromMergedCi(
+          task({
+            implemented: [c.pr],
+            tests: [testRun(c.head, c.tree, ['src/b.test.ts'])],
+            qa: [lint],
+          }),
+          c.root,
+          REQUIRED,
+          deps({
+            recordGates: w.recordGates,
+            currentTree: () => c.tree,
+            merge: { executionRoot: c.root },
+          }),
+        );
+        expect(w.calls).toHaveLength(1);
+        expect(out.kind).toBe('ci-red');
+        const reason = out.kind === 'ci-red' ? out.reason : '';
+        expect(reason).not.toMatch(/merge commit is not known here/);
+        expect(reason).toMatch(
+          /^test-run report does not run the change.*src\/a\.test\.ts.*\. The ci:160 fallback also does not hold: .*Doppler secrets \(dev\): failure\./s,
+        );
+      } finally {
+        rmSync(c.root, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("T14026: the escapeplan PR #160 history (later merges edit the PR's files)", () => {
+    /**
+     * PR #160 (T740) adds form primitives, two test files and a changeset to
+     * the escapeplan-web app of a pnpm workspace. Later PRs (#169, #172, #188,
+     * #202, #226) edit five of its files again before the test-run is
+     * recorded on the development HEAD, so byte-identity carry fails.
+     */
+    const FORM = 'apps/web/src/lib/components/form';
+    function history() {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-t14026-ep-')));
+      const git = (...a: string[]): string =>
+        execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@e.x', ...a], {
+          cwd: root,
+          encoding: 'utf-8',
+        }).trim();
+      const write = (path: string, body: string): void => {
+        mkdirSync(join(root, path, '..'), { recursive: true });
+        writeFileSync(join(root, path), body);
+      };
+      const mergePr = (n: number, branch: string, edit: () => void, subject: string): string => {
+        git('switch', '-q', '-c', branch);
+        edit();
+        git('add', '.');
+        git('commit', '-q', '-m', subject);
+        git('switch', '-q', 'development');
+        git('merge', '-q', '--no-ff', '-m', `Merge pull request #${n} from o/${branch}`, branch);
+        return git('rev-parse', 'HEAD');
+      };
+      git('init', '-q', '-b', 'development');
+      write('package.json', '{"name":"escapeplan","private":true}\n');
+      write('pnpm-workspace.yaml', 'packages:\n  - apps/*\n  - packages/*\n');
+      write('apps/web/package.json', '{"name":"escapeplan-web","type":"module"}\n');
+      write('apps/web/src/app.css', ':root{}\n');
+      write('packages/contracts/package.json', '{"name":"@escapeplan/contracts"}\n');
+      write('packages/contracts/src/index.ts', 'export {};\n');
+      git('add', '.');
+      git('commit', '-q', '-m', 'init');
+      const merge = mergePr(
+        160,
+        'feat/T733-form-fields',
+        () => {
+          write('.changeset/t733-form-fields.md', '---\n---\nform fields\n');
+          write('apps/web/src/app.css', ':root{--a:1}\n');
+          for (const f of ['FieldShell.svelte', 'TextField.svelte', 'form.css', 'index.ts'])
+            write(`${FORM}/${f}`, `// ${f} v1\n`);
+          write(`${FORM}/format.ts`, 'export const f = 1;\n');
+          write(`${FORM}/format.test.ts`, "import './format.js';\n");
+          write(`${FORM}/fields.test.ts`, "import './index.js';\n");
+          write('apps/web/src/routes/dev/forms/+page.svelte', '<p>v1</p>\n');
+        },
+        'feat(T9001): floating-label form field primitives',
+      );
+      const changed = git('diff', '--name-only', `${merge}^1`, merge).split('\n');
+      let n = 169;
+      for (const f of [
+        'apps/web/src/app.css',
+        `${FORM}/FieldShell.svelte`,
+        `${FORM}/form.css`,
+        `${FORM}/index.ts`,
+        'apps/web/src/routes/dev/forms/+page.svelte',
+      ])
+        mergePr(
+          n,
+          `feat/T7${n}`,
+          () => write(f, `// later edit by #${n}\n`),
+          `feat(T7${n++}): later`,
+        );
+      const head = git('rev-parse', 'HEAD');
+      const tree = git('rev-parse', 'HEAD^{tree}');
+      git('update-ref', 'refs/remotes/origin/development', head);
+      git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/development');
+      const pr: EvidenceAtom = {
+        kind: 'pr',
+        prNumber: 160,
+        mergeCommitSha: merge,
+        mergedAt: now,
+        successCount: 1,
+        totalChecks: 2,
+        changedPaths: changed,
+      };
+      return { root, git, write, head, tree, pr };
+    }
+    const testRun = (headSha: string, treeHash: string): EvidenceAtom => ({
+      kind: 'test-run',
+      path: '/tmp/vitest.json',
+      sha256: 'c'.repeat(64),
+      passCount: 9,
+      failCount: 0,
+      skipCount: 0,
+      headSha,
+      treeHash,
+      testFiles: [`${FORM}/fields.test.ts`, `${FORM}/format.test.ts`],
+    });
+    const lint: EvidenceAtom = { kind: 'tool', tool: 'lint', exitCode: 0 };
+    const red = () =>
+      recorder(
+        engineError<GateVerifyResult>(
+          'E_EVIDENCE_TESTS_FAILED',
+          "Required CI on PR #160's merge commit is not green:\n  - Doppler secrets (dev): failure",
+        ),
+      );
+
+    it("a run of the PR's test files on the development HEAD stands in, though later merges edited its files", async () => {
+      const c = history();
+      try {
+        const w = red();
+        const out = await satisfyGatesFromMergedCi(
+          task({ implemented: [c.pr], tests: [testRun(c.head, c.tree)], qa: [lint] }),
+          c.root,
+          REQUIRED,
+          deps({
+            recordGates: w.recordGates,
+            currentTree: () => c.tree,
+            merge: { executionRoot: c.root },
+          }),
+        );
+        expect(out).toEqual({ kind: 'skipped', testsPassedReason: null, qaPassedReason: null });
+        expect(w.calls).toHaveLength(0);
+      } finally {
+        rmSync(c.root, { recursive: true, force: true });
+      }
+    });
+
+    it("a run recorded before a later merge edited the PR's files no longer stands, and says which file moved", async () => {
+      const c = history();
+      try {
+        c.write(`${FORM}/FieldShell.svelte`, '// edited after the run by #230\n');
+        c.git('commit', '-q', '-am', 'feat(T7230): after the run');
+        const now2 = c.git('rev-parse', 'HEAD');
+        const tree2 = c.git('rev-parse', 'HEAD^{tree}');
+        c.git('update-ref', 'refs/remotes/origin/development', now2);
+        const out = await satisfyGatesFromMergedCi(
+          task({ implemented: [c.pr], tests: [testRun(c.head, c.tree)], qa: [lint] }),
+          c.root,
+          REQUIRED,
+          deps({
+            recordGates: red().recordGates,
+            currentTree: () => tree2,
+            merge: { executionRoot: c.root },
+          }),
+        );
+        expect(out.kind).toBe('ci-red');
+        expect(out.kind === 'ci-red' && out.reason).toMatch(
+          /^testsPassed rests on test-run:\/tmp\/vitest\.json, but the change's files.*differ between the tree it was recorded on .*FieldShell\.svelte.*\. The ci:160 fallback also does not hold: Required CI on PR #160's merge commit is not green:.*Doppler secrets \(dev\): failure\./s,
+        );
+      } finally {
+        rmSync(c.root, { recursive: true, force: true });
+      }
+    });
+  });
+
   it('T13516: a typed-gate cache refusal names cleo verify --run, not --no-run', async () => {
     const out = await satisfyGatesFromMergedCi(
       task({}),
@@ -804,5 +1096,158 @@ describe('satisfyGatesFromMergedCi', () => {
       }),
     );
     expect(out).toEqual({ kind: 'skipped', testsPassedReason: null, qaPassedReason: null });
+  });
+});
+
+describe('D11205 / T14071: a pre-merge scoped run carries only while its whole scope is unchanged at the merge', () => {
+  /**
+   * A workspace with packages a and b (b depends on a), a lockfile, and a
+   * task that edits a. The scoped run is recorded on the task branch's tree;
+   * then `other` (another PR) lands on main before the task's squash merge.
+   */
+  function workspace(other: (root: string) => void) {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-t14071-')));
+    const git = (...a: string[]): string =>
+      execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@e.x', ...a], {
+        cwd: root,
+        encoding: 'utf-8',
+      }).trim();
+    const write = (path: string, body: string): void => {
+      mkdirSync(join(root, path, '..'), { recursive: true });
+      writeFileSync(join(root, path), body);
+    };
+    git('init', '-q', '-b', 'main');
+    write('package.json', '{"name":"root","private":true}\n');
+    write('pnpm-workspace.yaml', 'packages:\n  - "packages/*"\n');
+    write('pnpm-lock.yaml', 'lockfileVersion: 9\n');
+    write('packages/a/package.json', '{"name":"@x/a","scripts":{"test":"vitest run"}}\n');
+    write('packages/a/src/a.ts', 'export const a = 1;\n');
+    write('packages/a/src/a.test.ts', "import { a } from './a';\n");
+    write(
+      'packages/b/package.json',
+      '{"name":"@x/b","scripts":{"test":"vitest run"},"dependencies":{"@x/a":"workspace:*"}}\n',
+    );
+    write('packages/b/src/b.ts', 'export const b = 1;\n');
+    write('docs/notes.md', 'notes\n');
+    git('add', '.');
+    git('commit', '-q', '-m', 'init');
+    git('switch', '-q', '-c', 'task/T9001');
+    write('packages/a/src/a.ts', 'export const a = 2;\n');
+    git('commit', '-q', '-am', 'T9001');
+    const tested = git('rev-parse', 'HEAD^{tree}');
+    git('switch', '-q', 'main');
+    other(root);
+    git('add', '.');
+    git('commit', '-q', '-m', 'another PR');
+    git('merge', '-q', '--squash', 'task/T9001');
+    git('commit', '-q', '-m', 'T9001 (#42)');
+    const merge = git('rev-parse', 'HEAD');
+    mergeOverride.value = {
+      state: 'merged',
+      prRef: '42',
+      changeSet: changeSet({
+        source: 'pr',
+        prNumber: 42,
+        mergeState: 'merged',
+        mergeCommitSha: merge,
+        executionRoot: root,
+        files: ['packages/a/src/a.ts'],
+      }),
+    };
+    return { root, tested };
+  }
+
+  const testRun = (treeHash: string): EvidenceAtom => ({
+    kind: 'test-run',
+    path: 'r.json',
+    sha256: 'c'.repeat(64),
+    passCount: 1,
+    failCount: 0,
+    skipCount: 0,
+    treeHash,
+    testFiles: ['packages/a/src/a.test.ts'],
+    testFileCount: 1,
+  });
+  const affectedRun = (treeHash: string): EvidenceAtom => ({
+    kind: 'tool',
+    tool: 'test',
+    exitCode: 0,
+    scope: 'affected',
+    affectedPackages: ['@x/a', '@x/b'],
+    treeHash,
+  });
+  const full: EvidenceAtom = { kind: 'tool', tool: 'lint', exitCode: 0 };
+  const offCi = (tree: string) => deps({ ciSatisfies: () => false, currentTree: () => tree });
+
+  it('carries when another PR touched only files outside the scope (ciSatisfies off)', async () => {
+    const { root, tested } = workspace((r) => writeFileSync(join(r, 'docs/notes.md'), 'more\n'));
+    try {
+      const out = await satisfyGatesFromMergedCi(
+        task({ tests: [testRun(tested)], qa: [full] }),
+        root,
+        ['implemented', 'testsPassed'],
+        offCi(tested),
+      );
+      expect(out).toEqual({ kind: 'skipped', testsPassedReason: null, qaPassedReason: null });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not carry when another PR changed the lockfile at the merge, and names it and the routes', async () => {
+    const { root, tested } = workspace((r) =>
+      writeFileSync(join(r, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n# bumped\n'),
+    );
+    try {
+      const out = await satisfyGatesFromMergedCi(
+        task({ tests: [testRun(tested)], qa: [full] }),
+        root,
+        ['implemented', 'testsPassed'],
+        offCi(tested),
+      );
+      expect(out.kind).toBe('skipped');
+      expect(out.kind === 'skipped' && out.testsPassedReason).toMatch(
+        /\): pnpm-lock\.yaml.*test-run on the default branch after the merge.*\(T13673\), or tool:test/,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not carry a tool:test-affected run when another PR changed a dependent it tested', async () => {
+    const { root, tested } = workspace((r) =>
+      writeFileSync(join(r, 'packages/b/src/b.ts'), 'export const b = 2;\n'),
+    );
+    try {
+      const out = await satisfyGatesFromMergedCi(
+        task({ tests: [affectedRun(tested)], qa: [full] }),
+        root,
+        ['implemented', 'testsPassed'],
+        offCi(tested),
+      );
+      expect(out.kind === 'skipped' && out.testsPassedReason).toMatch(
+        /\): packages\/b\/src\/b\.ts/,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('with ciSatisfies on, a scope that changed still goes to merged CI as before', async () => {
+    const { root, tested } = workspace((r) =>
+      writeFileSync(join(r, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n# bumped\n'),
+    );
+    try {
+      const w = recorder(ok);
+      const out = await satisfyGatesFromMergedCi(
+        task({ tests: [testRun(tested)], qa: [full] }),
+        root,
+        ['implemented', 'testsPassed'],
+        deps({ recordGates: w.recordGates, currentTree: () => tested }),
+      );
+      expect(out).toEqual({ kind: 'recorded', pr: '42', gates: ['testsPassed'] });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

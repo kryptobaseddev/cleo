@@ -22,12 +22,15 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { join } from 'node:path';
 import type { DoneBlockedDetails } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { prCacheEntryPath, prRepoIdentity } from '../../release/pr-evidence.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { validateGateVerify } from '../../validation/engine-ops.js';
 import { addTask } from '../add.js';
 import type { ChangeSetDeps } from '../change-set.js';
+import { recordClosureWaiver, waivedPrOf } from '../closure-waiver.js';
 import { completeTask } from '../complete.js';
+import { deriveTaskEvidence } from '../done-plan.js';
 import {
   type RecordTaskDoneOptions,
   recordTaskDone as recordTaskDoneUncached,
@@ -279,6 +282,36 @@ describe('slow work finishes before the write (AC2)', () => {
     ]);
   });
 
+  it('T14072: --shared-evidence is passed to the gate write, as cleo verify --shared-evidence does', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    commitOnTaskBranch(id);
+    const seen: Array<boolean | undefined> = [];
+    const run = (sharedEvidence: boolean | undefined) =>
+      recordTaskDone(
+        id,
+        opts({
+          ...(sharedEvidence === undefined ? {} : { sharedEvidence }),
+          steps: {
+            runTool: async () => ({
+              exitCode: 0,
+              cacheHit: false,
+              durationMs: 1,
+              timedOut: false,
+              tail: '',
+            }),
+            write: async (_root, params) => {
+              seen.push(params.sharedEvidence);
+              return { success: true, data: { passed: true } };
+            },
+          },
+        }),
+      );
+    const first = await run(true);
+    expect(first.success, JSON.stringify(first)).toBe(true);
+    expect((await run(undefined)).success).toBe(true);
+    expect(seen).toEqual([true, undefined]);
+  });
+
   it('T13521: without --run-typed, cleo done executes no typed gate and names cleo verify --run when one is uncached', async () => {
     const id = await seedTask(['Change src/a.ts to return 2']);
     commitOnTaskBranch(id);
@@ -287,7 +320,8 @@ describe('slow work finishes before the write (AC2)', () => {
       id,
       {
         kind: 'command',
-        cmd: 'node -e 0',
+        cmd: 'node',
+        args: ['-e', '0'],
         exitCode: 0,
         description: 'Harness passes',
         req: 'R13521',
@@ -329,7 +363,7 @@ describe('slow work finishes before the write (AC2)', () => {
     // T13655: the plan already sees the uncached typed gate (as completion
     // would refuse it), so cleo done stops before any write.
     expect(details.blocker).toBe('typed-gate-not-run');
-    expect(details.next.command).toBe(`cleo verify ${id} --run && cleo done ${id}`);
+    expect(details.next.command).toBe(`cleo verify ${id} --run && cleo done ${id} --satisfies all`);
   });
 
   it('a failing tool stops before test and before any write', async () => {
@@ -366,6 +400,36 @@ describe('slow work finishes before the write (AC2)', () => {
     expect(details.next.command).toContain('node -e 0');
     expect(log).not.toContain('test');
     expect(log).not.toContain('write');
+  });
+});
+
+describe('a killed tool run is reported as a kill (T13013)', () => {
+  it('cleo done names E_EVIDENCE_TOOL_KILLED and the kill, not failing tests', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    commitOnTaskBranch(id);
+    const killed = 'tool:lint (eslint) RAN for 40s in /repo and was KILLED by SIGKILL.';
+    const r = await recordTaskDone(
+      id,
+      opts({
+        steps: {
+          runTool: async (tool) => ({
+            exitCode: tool === 'lint' ? null : 0,
+            cacheHit: false,
+            durationMs: 1,
+            timedOut: false,
+            tail: '',
+            ...(tool === 'lint' ? { killed } : {}),
+          }),
+          write: async () => ({ success: true, data: { passed: true } }),
+        },
+      }),
+    );
+    expect(r.success).toBe(false);
+    if (r.success) return;
+    const details = r.error.details as DoneBlockedDetails;
+    expect(details.blocker).toBe('tool-failed');
+    expect(details.cause).toBe('E_EVIDENCE_TOOL_KILLED');
+    expect(r.error.message).toBe(killed);
   });
 });
 
@@ -991,6 +1055,93 @@ describe('typed results verified in a worktree complete from main after merge (T
   });
 });
 
+describe('typed results are revalidated, not carried, in the tree that verified them (T14063)', () => {
+  const saved = { PATH: process.env['PATH'], input: process.env['T14063_INPUT'] };
+  afterEach(() => {
+    process.env['PATH'] = saved.PATH;
+    if (saved.input === undefined) delete process.env['T14063_INPUT'];
+    else process.env['T14063_INPUT'] = saved.input;
+  });
+
+  /** Typed gate `node check-a.mjs` (resolved on PATH), recorded from `root` by `cleo done`. */
+  async function verifiedHere(envKeys?: string[]): Promise<string> {
+    commitCheckScript();
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    await reqAdd(
+      root,
+      id,
+      parseGateJson(
+        JSON.stringify({
+          kind: 'command',
+          cmd: 'node',
+          args: ['check-a.mjs'],
+          req: 'R1',
+          description: 'a returns 2',
+          ...(envKeys ? { envKeys } : {}),
+        }),
+      ),
+      env.accessor,
+    );
+    commitOnTaskBranch(id);
+    const r = await recordTaskDone(id, opts());
+    expect(r.success, JSON.stringify(r.success ? r.data.recordedGates : r.error)).toBe(true);
+    return id;
+  }
+
+  async function completeHere(id: string): Promise<{ message?: string; fix?: string } | null> {
+    try {
+      await completeTask({ taskId: id }, root, env.accessor);
+      return null;
+    } catch (error) {
+      return error as { message?: string; fix?: string };
+    }
+  }
+
+  it('an extra PATH entry at completion still completes (AC4)', async () => {
+    const id = await verifiedHere();
+    process.env['PATH'] = `${join(root, 'no-such-bin')}:${saved.PATH}`;
+    const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+    expect(plan.typedGates.map((g) => g.status)).toEqual(['pass']);
+    expect(await completeHere(id)).toBeNull();
+    expect((await env.accessor.loadSingleTask(id))?.status).toBe('done');
+  });
+
+  it('a changed envKeys variable is refused by name with the re-bind command (AC2, AC4)', async () => {
+    process.env['T14063_INPUT'] = 'one';
+    const id = await verifiedHere(['T14063_INPUT']);
+    process.env['T14063_INPUT'] = 'two';
+    const error = await completeHere(id);
+    expect(error?.message).toMatch(
+      /Typed requirement R1 environment changed \(T14063_INPUT\) since verification/,
+    );
+    expect(error?.message).not.toMatch(/inputs changed since verification/);
+    expect(error?.fix).toMatch(
+      new RegExp(
+        `cleo verify ${id} --gate implemented --evidence '.*commit:[0-9a-f]+.*' --run-typed$`,
+      ),
+    );
+    expect((await env.accessor.loadSingleTask(id))?.status).not.toBe('done');
+  });
+
+  it('done --plan reports the pass complete would refuse as not-run, with its reason (AC3)', async () => {
+    process.env['T14063_INPUT'] = 'one';
+    const id = await verifiedHere(['T14063_INPUT']);
+    process.env['T14063_INPUT'] = 'two';
+    const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+    expect(plan.typedGates).toEqual([
+      expect.objectContaining({
+        status: 'not-run',
+        reason: 'environment changed (T14063_INPUT) since verification',
+        fix: expect.stringContaining('--run-typed'),
+      }),
+    ]);
+    expect(plan.ready).toBe(false);
+    const blocker = plan.blockers.find((b) => b.code === 'typed-gate-not-run');
+    expect(blocker?.message).toMatch(/environment changed \(T14063_INPUT\)/);
+    expect(blocker?.next?.command).toBe(plan.typedGates[0]?.fix);
+  });
+});
+
 describe('cleo done --if-match (T12503 review MED)', () => {
   it('a stale --if-match returns E_CONFLICT before anything is recorded', async () => {
     const id = await seedTask(['Change src/a.ts to return 2']);
@@ -1034,8 +1185,10 @@ describe('batch close: several tasks shipped by one PR (T12628)', () => {
   function seedPrCache(prNumber: number, title: string, merge: string, paths: string[]): void {
     const mergedAt = '2026-09-28T00:00:00Z';
     mkdirSync(join(root, '.cleo', 'cache', 'evidence'), { recursive: true });
+    // T13912: the cache is per repository.
+    const repo = prRepoIdentity(root);
     writeFileSync(
-      join(root, '.cleo', 'cache', 'evidence', `pr-${prNumber}.json`),
+      prCacheEntryPath(root, prNumber, repo),
       JSON.stringify({
         schemaVersion: 2,
         title,
@@ -1043,7 +1196,8 @@ describe('batch close: several tasks shipped by one PR (T12628)', () => {
         headRefName: 'feat/batch',
         changedPaths: paths,
         changedFileCount: paths.length,
-        key: `pr-${prNumber}@${mergedAt}`,
+        key: `pr-${repo}#${prNumber}@${mergedAt}`,
+        repo,
         prNumber,
         mergeCommitSha: merge,
         mergedAt,
@@ -1145,6 +1299,134 @@ describe('batch close: several tasks shipped by one PR (T12628)', () => {
     }
     // ADR-059: batch close never pre-acknowledges shared evidence.
     expect(writes.every((w) => !('sharedEvidence' in w))).toBe(true);
+  });
+
+  /**
+   * T13785 (VidaPeps T1305): a parent whose work was split across three
+   * children, each merged as its own PR citing the child and the parent.
+   */
+  async function splitParent(childrenDone: boolean) {
+    const parent = await seedTask(['Change src/a.ts to return 2'], 'Split parent T13785');
+    const children: string[] = [];
+    const prs: Array<{ number: number; title: string; body: string; headRefName: string }> = [];
+    const merges = new Map<number, { sha: string; path: string }>();
+    for (const [i, name] of ['b', 'c', 'd'].entries()) {
+      // The first child moves the parent's own text criterion into a child of
+      // its own (PM-Core V2 design-point 3): the parent is a pure container.
+      const added = await addTask(
+        {
+          title: `Split child ${name} of the parent`,
+          description: `seeded child ${name} for the split-parent path`,
+          acceptance: [`Add src/${name}.ts`],
+          parentId: parent,
+          autoDecompose: true,
+          skipContainmentInvariant: true,
+        },
+        root,
+        env.accessor,
+      );
+      const child = added.task.id;
+      if (added.autoDecomposed?.childId)
+        await env.accessor.updateTaskFields(added.autoDecomposed.childId, {
+          status: 'done',
+          pipelineStage: 'contribution',
+        });
+      children.push(child);
+      const branch = `task/${child}`;
+      git(root, ['switch', '-q', '-c', branch]);
+      writeFileSync(join(root, 'src', `${name}.ts`), `export const ${name} = 1;\n`);
+      if (name === 'b') writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 2;\n');
+      git(root, ['add', '.']);
+      git(root, ['commit', '-q', '-m', `${child}: part ${name}`]);
+      git(root, ['switch', '-q', 'main']);
+      git(root, ['merge', '-q', '--squash', branch]);
+      const number = 50 + i;
+      const title = `fix(${child}): part ${name} of ${parent} (#${number})`;
+      git(root, ['commit', '-q', '-m', title]);
+      const sha = git(root, ['rev-parse', 'HEAD']);
+      const path = name === 'b' ? 'src/a.ts,src/b.ts' : `src/${name}.ts`;
+      seedPrCache(number, title, sha, path.split(','));
+      merges.set(number, { sha, path });
+      prs.push({ number, title, body: '', headRefName: branch });
+      if (childrenDone || name !== 'd')
+        await env.accessor.updateTaskFields(child, {
+          status: 'done',
+          pipelineStage: 'contribution',
+        });
+    }
+    const prDeps: ChangeSetDeps = {
+      ...deps,
+      listMergedPrs: async () => ({ ok: true, prs }),
+      viewPr: async (n) => ({
+        number: n,
+        title: prs.find((p) => p.number === n)?.title ?? '',
+        headRefName: prs.find((p) => p.number === n)?.headRefName ?? '',
+        baseRefName: 'main',
+        state: 'MERGED',
+        mergedAt: '2026-09-28T00:00:00Z',
+        headRefOid: null,
+        mergeCommitSha: merges.get(n)?.sha ?? null,
+      }),
+      findPrByHead: async () => null,
+      resolvePr: async (n) => {
+        const paths = (merges.get(n)?.path ?? '').split(',');
+        return {
+          ok: true,
+          prNumber: n,
+          mergeCommitSha: merges.get(n)?.sha ?? '',
+          mergedAt: '2026-09-28T00:00:00Z',
+          successCount: 1,
+          totalChecks: 1,
+          cacheHit: true,
+          title: prs.find((p) => p.number === n)?.title ?? '',
+          body: '',
+          headRefName: prs.find((p) => p.number === n)?.headRefName ?? '',
+          changedPaths: paths,
+          changedFileCount: paths.length,
+        };
+      },
+    };
+    return { parent, children, prDeps };
+  }
+
+  it('T13785: a parent with three done children, each citing a PR, plans and completes without pr-ambiguous', async () => {
+    const { parent, prDeps } = await splitParent(true);
+    const writes: Array<Record<string, unknown>> = [];
+    const r = await recordTaskDone(
+      parent,
+      opts({
+        deps: prDeps,
+        steps: {
+          runTool: async () => ({
+            exitCode: 0,
+            cacheHit: false,
+            durationMs: 0,
+            timedOut: false,
+            tail: '',
+          }),
+          write: async (store, params) => {
+            writes.push(params);
+            const v = await validateGateVerify(store, params);
+            return v.success ? { success: true, data: { passed: v.data.passed } } : v;
+          },
+        },
+      }),
+    );
+    expect(r.success, JSON.stringify(r.success ? '' : r.error)).toBe(true);
+    const implemented = (writes[0]?.['gateEvidence'] as Record<string, string[]>)['implemented'];
+    expect(implemented?.map((ev) => ev.split(';satisfies:')[0])).toEqual([
+      'pr:50;files:src/a.ts,src/b.ts',
+      'pr:51;files:src/c.ts',
+      'pr:52;files:src/d.ts',
+    ]);
+    await completeTask({ taskId: parent }, root, env.accessor);
+    expect((await env.accessor.loadSingleTask(parent))?.status).toBe('done');
+  });
+
+  it('T13785: a PR of a child that is not done keeps the candidates ambiguous', async () => {
+    const { parent, prDeps } = await splitParent(false);
+    const r = await recordTaskDone(parent, opts({ deps: prDeps }));
+    expect(!r.success && (r.error.details as DoneBlockedDetails).blocker).toBe('pr-ambiguous');
   });
 
   it('a task shipped in two own-branch PRs records one implemented attempt per PR, the earlier first (D11151)', async () => {
@@ -1354,5 +1636,98 @@ describe('batch close: several tasks shipped by one PR (T12628)', () => {
     expect(stored?.atoms.find((a) => a.kind === 'commit')).toMatchObject({ sha: c2 });
     const lines = gatesJsonl().trim().split('\n');
     expect(lines).toHaveLength(2);
+  });
+});
+
+describe('a closure waiver on a task two merged PRs cite (T14821; VidaPeps T242, T660, T741)', () => {
+  /** Two merged PRs that cite the task from branches it does not own; the first fails provenance. */
+  function twoPrDeps(id: string): ChangeSetDeps {
+    return {
+      ...deps,
+      listMergedPrs: async () => ({
+        ok: true,
+        prs: [
+          { number: 41, title: id + ': first half (#41)', body: '', headRefName: 'feat/first' },
+          { number: 42, title: id + ': second half (#42)', body: '', headRefName: 'feat/second' },
+        ],
+      }),
+      viewPr: async (n) => ({
+        number: n,
+        title: id,
+        headRefName: '',
+        baseRefName: 'main',
+        state: 'MERGED',
+        mergedAt: '2026-09-28T00:00:00Z',
+        headRefOid: null,
+        mergeCommitSha: null,
+      }),
+      findPrByHead: async () => null,
+      resolvePr: async (n) => ({
+        ok: false as const,
+        reason:
+          'Cannot accept pr atom for PR #' + n + ' — required gates were not found on this PR.',
+        codeName: 'E_EVIDENCE_TESTS_FAILED',
+      }),
+    };
+  }
+
+  it('is pr-ambiguous until --pr is named; the waiver keeps that PR and the plan then ends in cleo done --pr', async () => {
+    const id = await seedTask(
+      ['Change src/a.ts to return 2'],
+      'Pre-Actions task split over two PRs',
+    );
+    const prDeps = twoPrDeps(id);
+    const plan = (prNumber?: number) =>
+      deriveTaskEvidence(id, {
+        projectRoot: root,
+        cwd: root,
+        deps: prDeps,
+        satisfies: 'all',
+        ...(prNumber !== undefined ? { prNumber } : {}),
+      });
+    // The blockers are the real plan's, not a list handed to the waiver.
+    const blockersOf = async (prNumber?: number) =>
+      (await plan(prNumber)).blockers.map((b) => b.code);
+
+    expect(await blockersOf()).toContain('pr-ambiguous');
+    expect(await blockersOf(41)).toContain('pr-unverified');
+
+    // Without --pr the waiver is refused: the plan has no pr-unverified blocker to waive.
+    await expect(
+      recordClosureWaiver(
+        {
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'Keaton',
+          reason: 'x'.repeat(30),
+          blockerCodes: blockersOf,
+        },
+        root,
+        env.accessor,
+      ),
+    ).rejects.toMatchObject({ message: expect.stringContaining('pr-ambiguous') });
+
+    const { waiver } = await recordClosureWaiver(
+      {
+        taskId: id,
+        gate: 'pr-unverified',
+        approvedBy: 'Keaton',
+        reason: 'merged before CI existed; the owner confirmed PR 41 shipped it',
+        prNumber: 41,
+        blockerCodes: blockersOf,
+      },
+      root,
+      env.accessor,
+    );
+    expect(waiver.prNumber).toBe(41);
+    expect(waivedPrOf((await env.accessor.loadSingleTask(id))!)).toBe(41);
+
+    // Planned with no --pr, the plan judges through the waiver's PR and no longer blocks.
+    await cacheTestResult(root);
+    const after = await plan();
+    expect(after.blockers.map((b) => b.code)).not.toContain('pr-ambiguous');
+    expect(after.blockers.map((b) => b.code)).not.toContain('pr-unverified');
+    expect(after.commands.at(-1)).toBe('cleo done ' + id + ' --pr 41');
+    expect(after.commands.some((c) => c === 'cleo complete ' + id)).toBe(false);
   });
 });

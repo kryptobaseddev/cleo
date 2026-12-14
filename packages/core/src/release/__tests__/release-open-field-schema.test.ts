@@ -178,6 +178,16 @@ async function seedReleaseRow(version: string): Promise<void> {
     .run();
 }
 
+/** The dispatch branch head the stub reports (T14250). */
+const SMOKE_HEAD = 'a'.repeat(40);
+
+/** Write the receipt the release smoke (`release-mac-smoke`) leaves for `sha` (T14250). */
+function writeSmokeReceipt(sha: string, passed: boolean): void {
+  const dir = join(testDir, '.cleo', 'release-smoke', sha.slice(0, 12));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'results.json'), JSON.stringify({ sha, cliVersion: 'test', passed }));
+}
+
 function makeStubRunner(): ReleaseOpenRunner & {
   calls: Array<{ cmd: string; args: readonly string[] }>;
 } {
@@ -191,6 +201,8 @@ function makeStubRunner(): ReleaseOpenRunner & {
     runGh: (args) => {
       calls.push({ cmd: 'gh', args });
       if (args[0] === 'workflow' && args[1] === 'run') return '';
+      // T14250: the head a stable release's smoke receipt must match.
+      if (args[0] === 'api' && String(args[1]).includes('/git/ref/heads/')) return SMOKE_HEAD;
       if (args[0] === 'repo' && args[1] === 'view') return 'main';
       if (args[0] === 'run' && args[1] === 'list') {
         return JSON.stringify([
@@ -237,6 +249,7 @@ beforeEach(async () => {
   execFileSync('git', ['-C', testDir, 'config', 'user.email', 'test@example.com']);
   execFileSync('git', ['-C', testDir, 'config', 'user.name', 'Test']);
   execFileSync('git', ['-C', testDir, 'config', 'commit.gpgsign', 'false']);
+  writeSmokeReceipt(SMOKE_HEAD, true);
   resetDbState();
 });
 
@@ -341,6 +354,7 @@ describe('releaseOpen — workflow input schema parity (T10105)', () => {
         if (args[0] === 'api') {
           base.calls.push({ cmd: 'gh', args });
           if (endpoint.includes('/commits/main')) return sha;
+          if (endpoint.includes('/git/ref/heads/')) return SMOKE_HEAD;
           const run = (id: number, event: string) => ({
             id,
             head_sha: sha,
@@ -353,10 +367,6 @@ describe('releaseOpen — workflow input schema parity (T10105)', () => {
           if (endpoint.includes('/actions/workflows/ci.yml/runs')) {
             return JSON.stringify({ workflow_runs: [run(1, 'push')] });
           }
-          if (endpoint.includes('/actions/runs?head_sha=')) {
-            // Every run of the commit: the push run and the nightly.
-            return JSON.stringify({ workflow_runs: [run(1, 'push'), run(2, 'schedule')] });
-          }
           if (endpoint.includes('/actions/runs/1/jobs')) {
             // A green push run skips Linux tests only if its Linux Unit Tests
             // shards actually ran (a docs-only push is green with none).
@@ -365,11 +375,6 @@ describe('releaseOpen — workflow input schema parity (T10105)', () => {
                 { name: 'Unit Tests (ubuntu-latest, shard 1)', conclusion: 'success' },
                 { name: 'Unit Tests (ubuntu-latest, shard 2)', conclusion: 'success' },
               ],
-            });
-          }
-          if (endpoint.includes('/actions/runs/2/jobs')) {
-            return JSON.stringify({
-              jobs: [{ name: 'Unit Tests (macos-latest, shard 1)', conclusion: 'success' }],
             });
           }
           return JSON.stringify({ jobs: [] });
@@ -383,7 +388,6 @@ describe('releaseOpen — workflow input schema parity (T10105)', () => {
     expect(result.data?.preflight).toMatchObject({
       verifiedSha: sha,
       skipTests: true,
-      skipMacosTests: true,
     });
 
     const dispatched = runner.calls.find((c) => c.args[0] === 'workflow' && c.args[1] === 'run');
@@ -397,7 +401,8 @@ describe('releaseOpen — workflow input schema parity (T10105)', () => {
       }
     }
     expect(passed.get('skip-tests')).toBe('true');
-    expect(passed.get('skip-macos-tests')).toBe('true');
+    // T14104: release-prepare has no macOS shards, so nothing about macOS is sent.
+    expect(passed.has('skip-macos-tests')).toBe(false);
     expect(passed.get('verified-sha')).toBe(sha);
     expect(passed.get('skip-reason')).toContain('Linux tests skipped');
 

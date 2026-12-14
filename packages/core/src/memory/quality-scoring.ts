@@ -255,3 +255,96 @@ export function computeObservationQuality(params: ObservationQualityInput): numb
 function clamp(score: number): number {
   return Math.min(1.0, Math.max(0.0, score));
 }
+
+// ============================================================================
+// Derived quality (dream Step 2 and outcome correlation)
+// ============================================================================
+
+/** Citation boost per citation in the derived score. */
+const CITATION_BOOST_PER_CITATION = 0.01;
+/** Maximum total citation boost in the derived score. */
+const CITATION_BOOST_CAP = 0.15;
+/** Age penalty per full 30 days for unverified entries in the derived score. */
+const AGE_PENALTY_PER_MONTH = 0.01;
+/** Maximum total age penalty in the derived score. */
+const AGE_PENALTY_CAP = 0.1;
+/** Milliseconds in the 30-day age step. */
+const AGE_STEP_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Quality an entry gains (success) or loses (failure) from used-in-task feedback. */
+export const USAGE_FEEDBACK_DELTA = 0.05;
+
+/** Quality lowered from the contradicted entry of a pair, once per pair (T13060). */
+export const CONTRADICTION_PENALTY = 0.15;
+
+/** Stored inputs of the derived quality score (T13059). */
+export interface RecomputedQualityInput {
+  /** Content score from the insert-time formula for the row's table. */
+  baseScore: number;
+  /** Stored `citation_count`. */
+  citationCount: number;
+  /** Stored `created_at` (`extracted_at` for patterns), SQLite `YYYY-MM-DD HH:MM:SS` UTC or ISO 8601. */
+  createdAt: string | null;
+  /** Stored `verified` flag. */
+  verified: boolean;
+  /** `brain_usage_log` holds a used row with outcome `success` for the entry. */
+  usedInSuccess: boolean;
+  /** `brain_usage_log` holds a used row with outcome `failure` for the entry. */
+  usedInFailure: boolean;
+  /**
+   * Recorded, non-reversed contradiction penalties against the entry: its
+   * `contradicts` edges with provenance `consolidation:contradiction:penalised`.
+   */
+  contradictionPenalties: number;
+}
+
+/**
+ * Derive the quality score of an entry from its stored inputs (T13059).
+ *
+ * The score is a pure function of stored inputs and `now`, so recomputing
+ * it yields the same value and writes nothing:
+ *
+ *   score = clamp(baseScore + citationBoost - agePenalty + feedback - contradiction)
+ *
+ * - `baseScore`: the insert-time content formula for the table
+ *   ({@link computeObservationQuality}, {@link computeLearningQuality},
+ *   {@link computeDecisionQuality}, {@link computePatternQuality}) over the
+ *   row's stored content, `source_confidence` and `memory_tier`.
+ * - `citationBoost`: +0.01 per citation, capped at +0.15.
+ * - `agePenalty`: 0 for verified entries; otherwise -0.01 per full 30 days
+ *   since `createdAt`, capped at -0.10. An unparseable date counts as age 0.
+ * - `feedback`: +{@link USAGE_FEEDBACK_DELTA} when `brain_usage_log` records
+ *   the entry used in a successful task, -{@link USAGE_FEEDBACK_DELTA} when
+ *   used in a failed one (both cancel).
+ * - `contradiction`: {@link CONTRADICTION_PENALTY} per recorded, non-reversed
+ *   contradiction penalty against the entry.
+ *
+ * The result is rounded to 4 decimals so float noise never reads as a change.
+ *
+ * @param input - Stored inputs of the row
+ * @param now - Reference time in epoch milliseconds
+ * @returns Score in [0.0, 1.0]
+ */
+export function computeRecomputedQuality(input: RecomputedQualityInput, now: number): number {
+  const citationBoost = Math.min(
+    CITATION_BOOST_CAP,
+    Math.max(0, input.citationCount) * CITATION_BOOST_PER_CITATION,
+  );
+  let agePenalty = 0;
+  if (!input.verified && input.createdAt) {
+    const iso = input.createdAt.includes('T')
+      ? input.createdAt
+      : `${input.createdAt.replace(' ', 'T')}Z`;
+    const created = Date.parse(iso);
+    if (Number.isFinite(created) && now > created) {
+      const months = Math.floor((now - created) / AGE_STEP_MS);
+      agePenalty = Math.min(AGE_PENALTY_CAP, months * AGE_PENALTY_PER_MONTH);
+    }
+  }
+  const feedback =
+    (input.usedInSuccess ? USAGE_FEEDBACK_DELTA : 0) -
+    (input.usedInFailure ? USAGE_FEEDBACK_DELTA : 0);
+  const contradiction = Math.max(0, input.contradictionPenalties) * CONTRADICTION_PENALTY;
+  const score = input.baseScore + citationBoost - agePenalty + feedback - contradiction;
+  return Math.round(clamp(score) * 10_000) / 10_000;
+}

@@ -27,9 +27,13 @@ export type {
   CreateWorktreeResult,
   DestroyWorktreeOptions,
   DestroyWorktreeResult,
+  DisposeWorktreeOptions,
+  DisposeWorktreeResult,
   ListWorktreesOptions,
   PruneWorktreesOptions,
   PruneWorktreesResult,
+  WorktreeArchiveReceipt,
+  WorktreeDependentsScan,
   WorktreeDisposalBlockers,
   WorktreeHook,
   WorktreeHookResult,
@@ -47,12 +51,13 @@ export {
   getGitRoot,
   gitSilent,
   gitSync,
+  pruneWorktreeRegistry,
   removeTransientWorktree,
+  unlockWorktree,
 } from './git.js';
-// NAPI bindings (sync, direct to Rust) — for callers that need raw
-// worktree lifecycle without the hooks/audit/dirty-detection wrapper.
+// NAPI bindings (sync, direct to Rust). The raw destroy is not exported:
+// every disposal goes through `disposeWorktree` (T13924, arch gate 41).
 export {
-  destroyWorktree as napiDestroyWorktree,
   integrateWorktree,
   provisionWorktree,
   provisionWorktree as napiProvisionWorktree,
@@ -65,13 +70,16 @@ export type { WorktreeAuditPayload } from './worktree-audit.js';
 export {
   addWorktreeToSentinelIndex,
   appendWorktreeAuditLog,
+  isCleoProvisionedWorktree,
+  readWorktreeProvisioning,
   removeWorktreeFromSentinelIndex,
   resolveWorktreeIndexPath,
   WORKTREE_INDEX_RELATIVE_PATH,
   WORKTREE_LIFECYCLE_AUDIT_FILE,
 } from './worktree-audit.js';
-export { createWorktree } from './worktree-create.js';
+export { buildWorktreeEnvVars, createWorktree } from './worktree-create.js';
 export {
+  createWorktreeDependentsScan,
   describeDisposalBlockers,
   findDisposalBlockers,
   findUnrecoverableEvidence,
@@ -81,6 +89,29 @@ export {
   readKeepMarker,
 } from './worktree-dependents.js';
 export { destroyWorktree } from './worktree-destroy.js';
+export {
+  archiveWorktree,
+  type CompareBudget,
+  type DisposeOwnedWorktreeOptions,
+  type DisposeOwnedWorktreeResult,
+  /**
+   * Remove a worktree only while the caller's lock token still holds the task
+   * lock: token, exact path and branch are checked and the worktree removed
+   * under the lock's mutex, then the lock is released with that token. A
+   * re-entered or successor lock's worktree is always kept (T14407 · T14489).
+   */
+  disposeOwnedWorktree,
+  disposeWorktree,
+  isRegenerable,
+  newCompareBudget,
+  /** Read a checkout's `temp/cleo-worker-report.txt` under the disposal proof's rule (T14694). */
+  readWorkerReport,
+  type UnprovenContentOptions,
+  unpreservedCommits,
+  unprovenContent,
+  /** A worker report's path relative to its checkout root (T14694). */
+  WORKER_REPORT_PATH,
+} from './worktree-dispose.js';
 export { runProjectWorktreeHooks, runWorktreeHooks } from './worktree-hooks.js';
 export { applyIncludePatterns, loadWorktreeIncludePatterns } from './worktree-include.js';
 export {
@@ -116,11 +147,15 @@ export {
   migrateAllWorktreeIdentities,
   migrateWorktreeIdentity,
 } from './worktree-migrate.js';
-export { configureWorktreePnpmStore, installWorktreeDependencies } from './worktree-pnpm.js';
+export {
+  configureWorktreePnpmStore,
+  installWorktreeDependencies,
+  workerInstallCommand,
+} from './worktree-pnpm.js';
 export type { CoreWorktreeLeakResult, InstallStatus } from './worktree-preflight.js';
 export {
   assertNoWorktreeConfigLeak,
   detectAndHealCoreWorktreeLeak,
   ensureWorktreeBuildReady,
 } from './worktree-preflight.js';
-export { pruneWorktrees } from './worktree-prune.js';
+export { buildGitAwarePrunePlan, pruneWorktrees } from './worktree-prune.js';

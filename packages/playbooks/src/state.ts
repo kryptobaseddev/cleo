@@ -1,5 +1,5 @@
 /**
- * State layer for playbook runtime — CRUD against playbook_runs + playbook_approvals.
+ * State layer for playbook runtime — CRUD against tasks_playbook_runs + tasks_playbook_approvals.
  * Uses node:sqlite DatabaseSync for consistency with rest of CLEO.
  *
  * All JSON-shaped columns (`bindings`, `iteration_counts`) are serialized to
@@ -20,6 +20,9 @@ import type {
   PlaybookRun,
   PlaybookRunStatus,
 } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { CleoError } from '@cleocode/core/errors';
+import { assertCurrentApprovalToken, E_APPROVAL_ALREADY_CONSUMED } from './approval.js';
 
 // ---------------------------------------------------------------------------
 // Row shapes (snake_case — mirror of SQLite PRAGMA table_info output)
@@ -111,7 +114,7 @@ function parseJsonColumn<T>(raw: string, column: string, runId: string): T {
 }
 
 /**
- * Maps a snake_case `playbook_runs` row to the contract-shaped
+ * Maps a snake_case `tasks_playbook_runs` row to the contract-shaped
  * {@link PlaybookRun}. Performs strict JSON parsing and validates the status
  * column against the enum.
  */
@@ -140,7 +143,7 @@ function rowToPlaybookRun(row: PlaybookRunRow): PlaybookRun {
 }
 
 /**
- * Maps a snake_case `playbook_approvals` row to the contract-shaped
+ * Maps a snake_case `tasks_playbook_approvals` row to the contract-shaped
  * {@link PlaybookApproval}. Converts the integer `auto_passed` column to a
  * boolean at the boundary.
  */
@@ -174,7 +177,7 @@ export function createPlaybookRun(db: DatabaseSync, input: CreatePlaybookRunInpu
   const bindingsJson = JSON.stringify(input.initialBindings ?? {});
 
   const insert = db.prepare(
-    `INSERT INTO playbook_runs (
+    `INSERT INTO tasks_playbook_runs (
        run_id, playbook_name, playbook_hash, bindings, status,
        iteration_counts, epic_id, session_id
      ) VALUES (?, ?, ?, ?, 'running', '{}', ?, ?)`,
@@ -188,7 +191,7 @@ export function createPlaybookRun(db: DatabaseSync, input: CreatePlaybookRunInpu
     input.sessionId ?? null,
   );
 
-  const row = db.prepare('SELECT * FROM playbook_runs WHERE run_id = ?').get(runId) as
+  const row = db.prepare('SELECT * FROM tasks_playbook_runs WHERE run_id = ?').get(runId) as
     | PlaybookRunRow
     | undefined;
 
@@ -203,7 +206,7 @@ export function createPlaybookRun(db: DatabaseSync, input: CreatePlaybookRunInpu
  * does not exist. Never throws on missing rows.
  */
 export function getPlaybookRun(db: DatabaseSync, runId: string): PlaybookRun | null {
-  const row = db.prepare('SELECT * FROM playbook_runs WHERE run_id = ?').get(runId) as
+  const row = db.prepare('SELECT * FROM tasks_playbook_runs WHERE run_id = ?').get(runId) as
     | PlaybookRunRow
     | undefined;
   return row ? rowToPlaybookRun(row) : null;
@@ -273,7 +276,7 @@ export function updatePlaybookRun(
 
   db.exec('BEGIN');
   try {
-    const stmt = db.prepare(`UPDATE playbook_runs SET ${sets.join(', ')} WHERE run_id = ?`);
+    const stmt = db.prepare(`UPDATE tasks_playbook_runs SET ${sets.join(', ')} WHERE run_id = ?`);
     values.push(runId);
     const result = stmt.run(...values);
     if (result.changes === 0) {
@@ -285,7 +288,7 @@ export function updatePlaybookRun(
     throw err;
   }
 
-  const row = db.prepare('SELECT * FROM playbook_runs WHERE run_id = ?').get(runId) as
+  const row = db.prepare('SELECT * FROM tasks_playbook_runs WHERE run_id = ?').get(runId) as
     | PlaybookRunRow
     | undefined;
   if (!row) {
@@ -316,19 +319,28 @@ export function listPlaybookRuns(
   const limitClause = typeof opts.limit === 'number' ? 'LIMIT ?' : '';
   if (limitClause) values.push(opts.limit ?? 0);
 
-  const sql = `SELECT * FROM playbook_runs ${where} ORDER BY started_at DESC ${limitClause}`;
+  const sql = `SELECT * FROM tasks_playbook_runs ${where} ORDER BY started_at DESC ${limitClause}`;
   const rows = db.prepare(sql).all(...values) as unknown as PlaybookRunRow[];
   return rows.map(rowToPlaybookRun);
 }
 
 /**
- * Deletes a playbook run by primary key. Returns `true` if a row was removed.
- * CASCADE wipes all associated approvals via the foreign-key constraint on
- * `playbook_approvals.run_id`.
+ * Deletes a playbook run by primary key, with its approvals, in one
+ * transaction. Returns `true` if the run was removed. `tasks_playbook_approvals`
+ * has no foreign key to the run (the bare twin cascaded), so the approvals are
+ * deleted first, explicitly: each delete is then a captured op of its own.
  */
 export function deletePlaybookRun(db: DatabaseSync, runId: string): boolean {
-  const result = db.prepare('DELETE FROM playbook_runs WHERE run_id = ?').run(runId);
-  return Number(result.changes) > 0;
+  db.exec('BEGIN');
+  try {
+    db.prepare('DELETE FROM tasks_playbook_approvals WHERE run_id = ?').run(runId);
+    const result = db.prepare('DELETE FROM tasks_playbook_runs WHERE run_id = ?').run(runId);
+    db.exec('COMMIT');
+    return Number(result.changes) > 0;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -336,7 +348,7 @@ export function deletePlaybookRun(db: DatabaseSync, runId: string): boolean {
 // ---------------------------------------------------------------------------
 
 /**
- * Inserts a new approval record with a freshly generated UUID, `status='pending'`,
+ * Inserts a new approval record with a freshly generated UUID, pending unless auto-passed,
  * and the caller-supplied opaque token. Returns the hydrated
  * {@link PlaybookApproval} so callers see the server-defaulted `requested_at`.
  */
@@ -348,13 +360,20 @@ export function createPlaybookApproval(
   const autoPassed = input.autoPassed ? 1 : 0;
 
   db.prepare(
-    `INSERT INTO playbook_approvals (
+    `INSERT INTO tasks_playbook_approvals (
        approval_id, run_id, node_id, token, status, auto_passed
-     ) VALUES (?, ?, ?, ?, 'pending', ?)`,
-  ).run(approvalId, input.runId, input.nodeId, input.token, autoPassed);
+     ) VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(
+    approvalId,
+    input.runId,
+    input.nodeId,
+    input.token,
+    autoPassed ? 'approved' : 'pending',
+    autoPassed,
+  );
 
   const row = db
-    .prepare('SELECT * FROM playbook_approvals WHERE approval_id = ?')
+    .prepare('SELECT * FROM tasks_playbook_approvals WHERE approval_id = ?')
     .get(approvalId) as PlaybookApprovalRow | undefined;
   if (!row) {
     throw new Error(`playbook state: failed to read back approval ${approvalId} after insert`);
@@ -370,10 +389,62 @@ export function getPlaybookApprovalByToken(
   db: DatabaseSync,
   token: string,
 ): PlaybookApproval | null {
-  const row = db.prepare('SELECT * FROM playbook_approvals WHERE token = ?').get(token) as
+  const row = db.prepare('SELECT * FROM tasks_playbook_approvals WHERE token = ?').get(token) as
     | PlaybookApprovalRow
     | undefined;
   return row ? rowToPlaybookApproval(row) : null;
+}
+
+/**
+ * Consume an approved gate once, under SQLite's writer lock, before execution.
+ * A durable receipt also refuses retries after a crash or an older timestamped trace.
+ *
+ * @param db - Open playbook store, outside another transaction.
+ * @param token - Current-version token of the approved, currently paused gate.
+ * @throws A {@link CleoError} when the gate is consumed or is no longer resumable.
+ * @remarks A committed receipt is retained even if later execution fails.
+ * @example
+ * ```typescript
+ * consumePlaybookApproval(db, approval.token);
+ * ```
+ * @internal
+ */
+export function consumePlaybookApproval(db: DatabaseSync, token: string): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const approval = getPlaybookApprovalByToken(db, token);
+    const run = approval ? getPlaybookRun(db, approval.runId) : null;
+    const receiptToken = `resume:${token}`;
+    if (
+      approval?.status !== 'approved' ||
+      run?.status !== 'paused' ||
+      run.currentNode !== approval.nodeId ||
+      listPlaybookApprovals(db, approval.runId).some(
+        (row) => row.token === receiptToken || row.token.startsWith(`${receiptToken}:`),
+      )
+    ) {
+      // @sync-invariant playbook.approval.once a decided approval authorizes only one resume, recorded by a durable receipt
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        'This approval was consumed or is no longer the paused gate.',
+        {
+          codeName: E_APPROVAL_ALREADY_CONSUMED,
+          fix: 'Do not replay post-gate steps. The owner must review the run and request a fresh gate with cleo playbook run <name> before retrying; earlier steps will rerun.',
+        },
+      );
+    }
+    assertCurrentApprovalToken(approval.token);
+    createPlaybookApproval(db, {
+      runId: approval.runId,
+      nodeId: approval.nodeId,
+      token: receiptToken,
+      autoPassed: true,
+    });
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 /**
@@ -418,7 +489,7 @@ export function updatePlaybookApproval(
     // same guard transitionGate applies): a peer would refuse the move, so
     // the origin refuses it too (T12944).
     const current = db
-      .prepare('SELECT status FROM playbook_approvals WHERE approval_id = ?')
+      .prepare('SELECT status FROM tasks_playbook_approvals WHERE approval_id = ?')
       .get(approvalId) as { status: string } | undefined;
     if (current && current.status !== 'pending' && current.status !== patch.status) {
       // @sync-invariant playbook.approval.once a decided gate keeps its decision locally, as every peer's merge keeps it
@@ -436,7 +507,7 @@ export function updatePlaybookApproval(
 
   if (sets.length === 0) {
     const row = db
-      .prepare('SELECT * FROM playbook_approvals WHERE approval_id = ?')
+      .prepare('SELECT * FROM tasks_playbook_approvals WHERE approval_id = ?')
       .get(approvalId) as PlaybookApprovalRow | undefined;
     if (!row) {
       throw new Error(`playbook state: approval ${approvalId} not found for update`);
@@ -447,7 +518,7 @@ export function updatePlaybookApproval(
   db.exec('BEGIN');
   try {
     const stmt = db.prepare(
-      `UPDATE playbook_approvals SET ${sets.join(', ')} WHERE approval_id = ?`,
+      `UPDATE tasks_playbook_approvals SET ${sets.join(', ')} WHERE approval_id = ?`,
     );
     values.push(approvalId);
     const result = stmt.run(...values);
@@ -461,7 +532,7 @@ export function updatePlaybookApproval(
   }
 
   const row = db
-    .prepare('SELECT * FROM playbook_approvals WHERE approval_id = ?')
+    .prepare('SELECT * FROM tasks_playbook_approvals WHERE approval_id = ?')
     .get(approvalId) as PlaybookApprovalRow | undefined;
   if (!row) {
     throw new Error(`playbook state: approval ${approvalId} disappeared after update`);
@@ -476,7 +547,7 @@ export function updatePlaybookApproval(
 export function listPlaybookApprovals(db: DatabaseSync, runId: string): PlaybookApproval[] {
   const rows = db
     .prepare(
-      'SELECT * FROM playbook_approvals WHERE run_id = ? ORDER BY requested_at ASC, approval_id ASC',
+      'SELECT * FROM tasks_playbook_approvals WHERE run_id = ? ORDER BY requested_at ASC, approval_id ASC',
     )
     .all(runId) as unknown as PlaybookApprovalRow[];
   return rows.map(rowToPlaybookApproval);

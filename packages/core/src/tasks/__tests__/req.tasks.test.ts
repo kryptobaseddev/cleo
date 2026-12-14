@@ -1,12 +1,13 @@
 /** Independent durability and validation oracles for typed requirement gates. */
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { AcceptanceGate, AcRow, Task } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CleoError } from '../../errors.js';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
 import { _forceSystemdRunAvailable } from '../../resources/spawn-wrapper.js';
 import { awaitBackgroundOps, createOperationExecutionContext } from '../../store/background-ops.js';
@@ -15,6 +16,7 @@ import { closeDb, getNativeTasksDb } from '../../store/sqlite.js';
 import { createSqliteDataAccessor } from '../../store/sqlite-data-accessor.js';
 import { validateGateVerify } from '../../validation/engine-ops.js';
 import { buildFreshAcRows } from '../ac-table.js';
+import { splitCommandLine } from '../command-line.js';
 import { previewTaskGates } from '../gate-preview.js';
 import {
   buildGateCacheEntryBody,
@@ -332,6 +334,205 @@ describe('typed requirement persistence', () => {
     expect(persisted(root, "SELECT id FROM tasks_tasks WHERE id='T404'")).toBe('[]');
   });
 
+  describe('minCount test gate needs a countable reporter (T14526)', () => {
+    const test = (
+      command: string,
+      req = 'TEST-1',
+      args?: string[],
+      description = 'tests pass',
+    ): AcceptanceGate => ({
+      kind: 'test',
+      command,
+      ...(args ? { args } : {}),
+      expect: 'pass',
+      minCount: 2,
+      description,
+      req,
+    });
+    const vitest =
+      'pnpm exec vitest run packages/core/src/tasks/__tests__/done-plan.test.ts -t T14512';
+    /** The refusal a write threw; any other outcome fails the test. */
+    const refusalOf = async (write: Promise<object>): Promise<CleoError> => {
+      try {
+        await write;
+      } catch (err) {
+        if (err instanceof CleoError) return err;
+        throw err;
+      }
+      throw new Error('expected the write to be refused');
+    };
+    /** The gate the refusal's fix names, read back the way a shell would split it. */
+    const suggested = (refusal: CleoError): AcceptanceGate => {
+      const fix = refusal.fix ?? '';
+      const [flag, json] = splitCommandLine(fix.slice(fix.indexOf('--gate ')));
+      expect(flag).toBe('--gate');
+      return parseGateJson(json ?? '');
+    };
+
+    it('add and replace refuse a vitest command without --reporter=json, naming the corrected gate, and write nothing', async () => {
+      await reqAdd(root, 'T121', gate(), accessor);
+      const before = persisted(root, 'SELECT acceptance_json,updated_at FROM tasks_tasks');
+      const refusal = await refusalOf(reqAdd(root, 'T121', test(vitest), accessor));
+      expect(refusal.message).toMatch(
+        /minCount 2 cannot be proved: .*names no machine-readable reporter/,
+      );
+      expect(suggested(refusal)).toEqual(test(`${vitest} --reporter=json`));
+      await expect(
+        reqReplace(root, 'T121', 'PARTNER-121', test(vitest, 'PARTNER-121'), { accessor }),
+      ).rejects.toThrow(/Add --reporter=json to the gate's command/);
+      expect(persisted(root, 'SELECT acceptance_json,updated_at FROM tasks_tasks')).toBe(before);
+    });
+
+    it('judges the argv that runs: args replace an inline reporter, a quoted reporter counts', async () => {
+      const bypass = test('pnpm exec vitest run --reporter=json', 'TEST-1', [
+        'exec',
+        'vitest',
+        'run',
+        'a.test.ts',
+      ]);
+      const refusal = await refusalOf(reqAdd(root, 'T121', bypass, accessor));
+      expect(refusal.message).toContain('args (they replace');
+      expect(suggested(refusal)).toEqual({
+        ...bypass,
+        args: ['exec', 'vitest', 'run', 'a.test.ts', '--reporter=json'],
+      });
+      await reqAdd(root, 'T121', test(`${vitest} "--reporter=json"`), accessor);
+      expect((await reqList(root, 'T121', accessor)).gates.map((item) => item.req)).toEqual([
+        'TEST-1',
+      ]);
+    });
+
+    it('accepts a reporter in args, a gate without minCount, and opaque package scripts', async () => {
+      await reqAdd(
+        root,
+        'T121',
+        test('pnpm', 'TEST-2', ['exec', 'vitest', 'run', '--reporter', 'json']),
+        accessor,
+      );
+      await reqAdd(
+        root,
+        'T121',
+        { kind: 'test', command: vitest, expect: 'pass', description: 'tests pass', req: 'TEST-3' },
+        accessor,
+      );
+      await reqAdd(root, 'T121', test('pnpm test', 'TEST-4'), accessor);
+      await reqAdd(root, 'T121', test('pnpm run test:vitest', 'TEST-5'), accessor);
+      expect((await reqList(root, 'T121', accessor)).gates.map((item) => item.req)).toEqual([
+        'TEST-2',
+        'TEST-3',
+        'TEST-4',
+        'TEST-5',
+      ]);
+    });
+
+    it('names the runner the executable is, not a substring of a file name', async () => {
+      const refusal = await refusalOf(
+        reqAdd(root, 'T121', test('pnpm exec vitest run jest-compat.test.ts'), accessor),
+      );
+      expect(refusal.message).toContain('Add --reporter=json');
+      expect(refusal.message).not.toContain('--json');
+      const jest = await refusalOf(
+        reqAdd(root, 'T121', test('npx jest vitest-compat.test.ts'), accessor),
+      );
+      expect(suggested(jest)).toEqual(test('npx jest vitest-compat.test.ts --json'));
+    });
+
+    it("quotes the suggested gate so a description with a ' survives the shell", async () => {
+      const refusal = await refusalOf(
+        reqAdd(root, 'T121', test(vitest, 'TEST-1', undefined, "Owner's tests"), accessor),
+      );
+      expect(suggested(refusal)).toEqual(
+        test(`${vitest} --reporter=json`, 'TEST-1', undefined, "Owner's tests"),
+      );
+    });
+
+    it('puts the node:test reporter beside --test, before the file arguments', async () => {
+      const refusal = await refusalOf(
+        reqAdd(root, 'T121', test('node --test a.test.js'), accessor),
+      );
+      expect(suggested(refusal)).toEqual(test('node --test --test-reporter=tap a.test.js'));
+    });
+  });
+
+  describe('command gate cmd is one executable (T14155)', () => {
+    const command = (cmd: string, req = 'CMD-1'): AcceptanceGate => ({
+      kind: 'command',
+      cmd,
+      exitCode: 0,
+      description: 'command exits 0',
+      req,
+    });
+
+    it('add and replace refuse a cmd carrying its arguments, naming the split, and write nothing', async () => {
+      await reqAdd(root, 'T121', gate(), accessor);
+      const before = persisted(root, 'SELECT acceptance_json,updated_at FROM tasks_tasks');
+      const message =
+        /cmd is one executable; put its arguments in args \(e\.g\. "cmd":"node","args":\["-e","0"\]\)/;
+      await expect(reqAdd(root, 'T121', command('node -e 0'), accessor)).rejects.toThrow(message);
+      await expect(
+        reqReplace(root, 'T121', 'PARTNER-121', command('node -e 0', 'PARTNER-121'), { accessor }),
+      ).rejects.toThrow(message);
+      expect(persisted(root, 'SELECT acceptance_json,updated_at FROM tasks_tasks')).toBe(before);
+    });
+
+    it('accepts cmd plus args, and a cmd naming an existing executable whose path has a space', async () => {
+      await mkdir(join(root, 'tool dir'));
+      await writeFile(join(root, 'tool dir', 'run.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      await reqAdd(root, 'T121', { ...command('node'), args: ['-e', '0'] }, accessor);
+      await reqAdd(root, 'T121', command('tool dir/run.sh', 'CMD-2'), accessor);
+      expect((await reqList(root, 'T121', accessor)).gates.map((item) => item.req)).toEqual([
+        'CMD-1',
+        'CMD-2',
+      ]);
+    });
+
+    it('reads and parses a stored legacy gate, and running it reports the fix instead of ENOENT', async () => {
+      const legacy = command('node -e 0', 'LEGACY-1');
+      // The same project seed verificationFixture writes; the gate preview needs it.
+      await writeFile(
+        join(root, '.cleo/project-info.json'),
+        JSON.stringify({ projectId: 'requirement-verifier', projectHash: 'fixture-path' }),
+      );
+      await writeFile(
+        join(root, '.cleo/config.json'),
+        JSON.stringify({
+          enforcement: { session: { requiredForMutate: false }, acceptance: { mode: 'off' } },
+          verification: { enabled: true, requiredGates: ['cleanupDone'] },
+          lifecycle: { mode: 'off' },
+        }),
+      );
+      expect(parseGateJson(JSON.stringify(legacy))).toEqual(legacy);
+      const task = (await accessor.loadSingleTask('T121'))!;
+      await accessor.transaction(async (tx) => {
+        await tx.upsertSingleTask({ ...task, acceptance: [...original, legacy] });
+      });
+      const listed = (await reqList(root, 'T121', accessor)).gates;
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({ req: 'LEGACY-1', kind: 'command' });
+      expect((await accessor.loadSingleTask('T121'))!.acceptance).toContainEqual(legacy);
+      const preview = await previewTaskGates(root, { taskId: 'T121' });
+      expect(preview.results).toHaveLength(1);
+      expect(preview.results[0]).toMatchObject({ req: 'LEGACY-1', result: 'error' });
+      expect(preview.results[0]!.errorMessage).toContain(
+        'cmd is one executable; put its arguments in args',
+      );
+      expect(preview.results[0]!.errorMessage).not.toContain('ENOENT');
+    });
+
+    it('migrate proposes the executable in cmd and its arguments in args', async () => {
+      const task = (await accessor.loadSingleTask('T121'))!;
+      await accessor.transaction(async (tx) => {
+        await tx.upsertSingleTask({ ...task, acceptance: ['pnpm run check returns exit 0'] });
+      });
+      const preview = await reqMigrate(root, 'T121', false, accessor);
+      expect(preview.proposals[0]!.proposed).toMatchObject({
+        kind: 'command',
+        cmd: 'pnpm',
+        args: ['run', 'check'],
+      });
+    });
+  });
+
   it('keeps migration preview read-only and preserves existing requirement identities on apply', async () => {
     await reqAdd(root, 'T121', gate('MIGRATED-001'), accessor);
     const before = persisted(root, 'SELECT acceptance_json,updated_at FROM tasks_tasks');
@@ -378,6 +579,49 @@ describe('typed requirement persistence', () => {
       accessor,
     );
   }
+
+  /**
+   * VidaPeps T2344: `--run-typed` validated and hashed a test-run report, then
+   * the typed gate rewrote that same file, so the recorded hash named bytes
+   * that no longer existed (T14056).
+   */
+  it('refuses a --run-typed write whose typed gate rewrote the test-run report it cites (T14056)', async () => {
+    const reportPath = join(root, 'report.json');
+    const counts = (passed: number) =>
+      JSON.stringify({ total: passed, passed, failed: 0, skipped: 0 });
+    await writeFile(reportPath, counts(1));
+    const write = () =>
+      validateGateVerify(root, {
+        runTyped: true,
+        taskId: 'T121',
+        gate: 'cleanupDone',
+        value: true,
+        agent: 'implementer',
+        evidence: `note:typed gate writes the report;test-run:${reportPath}`,
+      });
+
+    await verificationFixture(
+      'rewrites-report.mjs',
+      `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(reportPath)}, ${JSON.stringify(counts(2))});`,
+    );
+    const refused = await write();
+    expect(refused.success).toBe(false);
+    expect(!refused.success && refused.error.code).toBe('E_EVIDENCE_STALE');
+    expect(!refused.success && refused.error.message).toContain(reportPath);
+    expect(!refused.success && refused.error.message).toContain('cleo verify T121 --run');
+    expect((await accessor.loadSingleTask('T121'))?.verification?.gates?.cleanupDone).not.toBe(
+      true,
+    );
+
+    // The report the gate wrote is now on disk; a gate that leaves it alone records it.
+    await writeFile(join(root, 'rewrites-report.mjs'), 'process.exit(0);');
+    const recorded = await write();
+    expect(recorded.success, recorded.success ? undefined : recorded.error.message).toBe(true);
+    const stored = (await accessor.loadSingleTask('T121'))?.verification?.evidence?.cleanupDone;
+    expect(stored?.atoms.find((atom) => atom.kind === 'test-run')).toMatchObject({
+      sha256: createHash('sha256').update(counts(2)).digest('hex'),
+    });
+  });
 
   it('canonical verify runs the real harness and commits exact bound result plus receipt in a fresh process', async () => {
     await verificationFixture('verified.mjs', 'process.exit(0);');
@@ -680,6 +924,7 @@ describe('typed requirement persistence', () => {
       },
       { deadlineAt: Date.now() + 100 },
     );
+    const startedAt = Date.now();
     try {
       const result = await worktreeScope.run(
         captureProjectScope(root, { ...captureProjectScope(root, undefined), execution: context }),
@@ -695,9 +940,16 @@ describe('typed requirement persistence', () => {
       );
       expect(result.success).toBe(false);
       // T12621: the deadline names the phase that ran out and the remedy.
+      // T14082: which phase it is depends on the runner's speed (a slow macOS
+      // runner ran out before the gate started), so the test asserts what
+      // retention means instead: the admitted 100 ms lifetime ended the write
+      // long before the 10 s gate could finish, never its 30 min timeout.
       if (result.success) throw new Error('expected a deadline refusal');
       expect(result.error.code).toBe('E_OPERATION_DEADLINE');
-      expect(result.error.message).toContain('during typed gate execution');
+      expect(result.error.message).toMatch(
+        /reached its operation deadline during (task and evidence validation|typed gate execution)\./,
+      );
+      expect(Date.now() - startedAt).toBeLessThan(9_000);
       expect(result.error.message).toContain('timeoutMs');
       expect(result.error.message).toContain('cleo verify T121 --run');
       expect(persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks')).toBe(before);
@@ -1010,6 +1262,62 @@ describe('typed requirement persistence', () => {
         expect(runs()).toBe(1);
       });
 
+      it('T14147: a pass cached under another environment misses; a write linking it refuses and persists nothing', async () => {
+        // `cleo done --plan` may report `cached` (T14138) and the environment
+        // can drift before the write. LANG is a hashed gate input (T14034), so
+        // the write's cache-only lookup misses: the linked gate refuses the
+        // whole write rather than recording a bare satisfies: link.
+        await cachedGateFixture('process.exit(0);');
+        await previewTaskGates(root, { taskId: 'T121' });
+        expect(runs()).toBe(1);
+        const before = persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks');
+        const saved = process.env.LANG;
+        process.env.LANG = 'xx_T14147.UTF-8';
+        try {
+          const refused = await plain();
+          expect(refused.success).toBe(false);
+          if (refused.success) throw new Error('expected a refusal');
+          expect(refused.error.code).toBe('E_GATE_NOT_CACHED');
+          expect(runs()).toBe(1);
+          expect(persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks')).toBe(
+            before,
+          );
+        } finally {
+          if (saved === undefined) delete process.env.LANG;
+          else process.env.LANG = saved;
+        }
+      });
+
+      it('T14536: a --run-typed write whose linked gate the ledger refused is E_GATE_ADMISSION_REFUSED and persists nothing', async () => {
+        await cachedGateFixture('process.exit(0);');
+        const semaphore = await import('../tool-semaphore.js');
+        const refusal = new semaphore.AdmissionTimeoutError('test', {
+          reason: 'memory budget is full',
+          retryAfterMs: 250,
+          memoryPressure: null,
+          ahead: 0,
+          holders: ['fixture holder'],
+        });
+        const acquire = vi.spyOn(semaphore, 'acquireGlobalSlot').mockRejectedValue(refusal);
+        const before = persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks');
+        try {
+          const refused = await write();
+          expect(acquire).toHaveBeenCalled();
+          expect(refused.success).toBe(false);
+          if (refused.success) throw new Error('expected a refusal');
+          expect(refused.error.code).toBe('E_GATE_ADMISSION_REFUSED');
+          expect(refused.error.exitCode).toBe(28);
+          expect(refused.error.message).toContain(`E_GATE_ADMISSION_REFUSED: ${refusal.message}`);
+          expect(refused.error.fix).toBe('cleo verify T121 --run');
+          expect(runs()).toBe(0);
+          expect(persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks')).toBe(
+            before,
+          );
+        } finally {
+          acquire.mockRestore();
+        }
+      });
+
       it('--run-typed executes on the write; it contradicts --no-run', async () => {
         await cachedGateFixture('process.exit(0);');
         const ran = await write();
@@ -1199,7 +1507,7 @@ describe('typed requirement persistence', () => {
       );
       try {
         const inputsHash = await captureGateInputsHash(task, gate, execution);
-        const state = (await captureGateCacheState(root))!;
+        const state = (await captureGateCacheState(root, undefined, 'T121'))!;
         const body = buildGateCacheEntryBody(gate, state, inputsHash, {
           index: 0,
           req: 'COUNTED-121',

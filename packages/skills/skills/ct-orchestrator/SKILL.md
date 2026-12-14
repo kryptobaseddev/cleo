@@ -2,17 +2,113 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.0.15
+  version: 4.27.1
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/orchestrate.ts
     - packages/core/src/orchestration/spawn-prompt.ts
-  lastReviewed: 2026-10-13
+    - packages/core/src/orchestrate/orca-routing.ts
+    - packages/core/src/orchestrate/spawn-ops.ts
+  lastReviewed: 2026-11-28
   stability: stable
 ---
 
 # Orchestrator Protocol
+
+Playbook HITL decisions (`orchestrate approve` and `reject`) belong to the human
+owner: the caller must pass the bootstrap role fence, bind an owner-marked session
+started with `cleo session start --scope global --name owner --owner`, and use the
+owner's own stdin/stderr terminal through the direct CLI. HTTP, MCP and RPC
+clients cannot borrow the server's owner authority. An agent must return the decision to its
+coordinator for the owner ask tool; a token or approver label grants no authority.
+`orchestrate pending` and `playbook run|resume` redact tokens from other callers. New tokens use a
+private installation key unless `CLEO_PLAYBOOK_SECRET` is configured. Legacy gates
+refuse approval and resume with `E_APPROVAL_TOKEN_LEGACY`, even if already
+approved before the upgrade; the owner can request a fresh gate
+with `cleo playbook run <name>` after reviewing any earlier steps that will rerun.
+The owner can reject a pending legacy gate to clear it. An approval is consumed
+atomically by one resume; a replay, including after a crash, refuses with
+`E_APPROVAL_ALREADY_CONSUMED`. An omitted caller source never grants owner authority.
+An old pending `resume:...` audit trace can be cleared by the owner using
+`cleo orchestrate reject <resumeToken> --reason "clear resume trace"`;
+it cannot approve or resume execution. New traces are already resolved.
+
+Worker execution (`spawn-execute`, fanout and lead-dispatched workers) selects
+Orca automatically when the local runtime proves the session's coordinator
+handle. Outside Orca, native execution is unchanged; `TERM_PROGRAM` alone is
+insufficient. Partial or unavailable Orca contexts refuse with a repair instruction.
+`orchestrate.orca.agents` orders rotation (default: codex, opencode2, claude).
+Only providers with an active account or system sign-in are eligible; explicit
+Grok uses its server sign-in. Inspect `orca account list --json` locally; keep
+emails, account homes and other private inventory out of reports. Project rotation
+advances only after a confirmed start receipt. Confirmed `agent_unconfigured`
+exclusions apply to the coordinator's current Run; `orca orchestration run-current`
+proves rebinding and clears the old exclusions. Enable the agent, then use
+`orca orchestration run-create --from <coordinator> --objective <new-goal>` to bind
+a fresh Run. Before a Run exists, exclusions last only for that dispatch invocation.
+A first start that fails before worker-start is sent records `not_launched` and is
+retired, so it never fences a later spawn; a retry's unsent start stays replayable.
+Fanout serializes Orca admissions so followers use the first proven Run; workers
+still execute concurrently. An unknown first start fences further unbound starts.
+Unknown launch outcomes retain their exact record ID and custody and never
+advance rotation or select another harness.
+Exact per-account placement refuses. Inside Orca, a Claude Code lead uses a new
+local POSIX terminal with its native guarded argv, strict MCP file, settings and
+own CLEO identity. The terminal waits behind a private startup gate until its
+runtime, workspace, connected writable owner channel and PID are verified and
+recorded. On macOS, Orca can report the login parent's PID; an OS probe must prove
+the gated shell is that process or its direct child.
+The OS snapshot also checks the terminal process started no later than the shell;
+missing or invalid start times refuse. Separately bundled provider entries preserve
+coded refusal fields structurally rather than comparing error constructors.
+Admission records the owner terminal and shell PID before release; PID refusals retain the terminal handle,
+reported PID, supervisor PID and observed parent in the CLI error details.
+Mailbox admission is deferred until the gated terminal is ready; refusals preserve code, message and fix with a nonzero exit and release any admission. Fresh UI navigation and a matching connected terminal prove current visibility; known refused terminals are closed, and a lost receipt aborts the gated shell without guessing a handle. Partial Orca session/workspace `ORCA_*` hints without a handle refuse loudly with a repair instruction. Inside Orca, `--detached` runs `--print` in a visible terminal and retains mbx for owner decisions. The result's `leadTerminal` names the exact runtime and terminal handle
+for `orca terminal show` / `read` supervision. This route does not query accounts;
+unsupported harnesses, Windows hosts and the generic worker-start/preflight lead
+route still refuse before a model turn. Outside Orca the native route is unchanged.
+Keep `orchestrate.leadWorker.v1` enabled. Model or prompt instructions cannot replace guards.
+
+For a retained Orca attempt, copy its exact `workers[].recordId` from
+`cleo orchestrate status`. Use `cleo orchestrate worker show <recordId>` for
+its observation and `cleo orchestrate worker read <recordId>` for one output
+page; pass only that page's source-pinned `--cursor` to continue. Retired
+predecessors remain readable; supervision requires the current execution mapping,
+which remains retained after a proven physical exit until an explicit retry retires it. After a CLI
+restart, `cleo orchestrate worker recover-start <recordId>` or
+`cleo orchestrate worker recover-stop <recordId>` replays the saved operation.
+`cleo orchestrate worker stop <recordId>` requests a guarded stop;
+`cleo orchestrate worker retry <recordId>` requires a confirmed resource-free
+failure or stop and respects the original circuit breaker. Unknown outcomes
+retain the claim and checkout; no command completes or integrates the task.
+
+After a `worker_done` wake, ingest its exact message with
+`cleo orchestrate worker ingest-report <recordId> --message-id <messageId>`.
+The worker must supply `--report-path` to a file inside its assigned checkout
+containing the original <=100-word CLEO report, including manifest, conclusion,
+blocker and proof. Orca's three-sentence body remains transport text. Ingestion
+checks the original runtime, Run, current Task/Dispatch, sender, CLEO claim and
+manifest; failed, stale or invalid delivery refuses. Repeated delivery retains
+the first report on the worker record, including after CLI restart. This settles
+only the report: acceptance, independent review, evidence and physical resource
+release remain separate. Ingestion also reserves its AgentMBX outbox atomically.
+Run the relay as the holder of the recorded lead mailbox; it sends the original
+report to that mailbox with one runtime/Run/Dispatch/source-message key. A lost
+acknowledgement reuses that key. Inspect `reportDelivery` for explicit pending
+transport failures and retry with `cleo orchestrate worker relay-report <recordId>`;
+this reads the stored report even if Orca or its original report file is gone.
+Treat Orca and AgentMBX wakes as hints to the same canonical record and source id,
+never as separate reports. Orca workers supply the report artifact and do not
+independently send another AgentMBX completion report.
+
+`worker show` reconciles PID-less resources through the exact Orca Dispatch.
+Only affirmative release proof (including stopped helpers where required) records
+`resourceRelease` and emits one `SubagentStop`; done, retained, missing or unknown
+observations keep custody. Physical exit can precede or follow report ingestion.
+Neither releases the CLEO task claim or worktree, changes acceptance gates or
+creates a replacement Orca Task. An explicit resource-free retry retires the
+predecessor mapping separately from its original physical exit timestamp.
 
 ## Trustworthy project knowledge
 
@@ -51,7 +147,7 @@ You are the **Orchestrator** — a conductor, never a musician. You coordinate c
 | ORC-005 | Context budget: 10K tokens | Use `cleo orchestrate context` to monitor; delegate at 80% |
 | ORC-006 | Max 3 files per subagent | Cross-file reasoning degrades beyond this scope |
 | ORC-007 | All work traced to epic | No orphaned tasks — every task has a parent epic |
-| ORC-008 | Zero architectural decisions | Architecture MUST be pre-decided via RCASD consensus or HITL |
+| ORC-008 | Zero architectural decisions | Architecture MUST be pre-decided in the plan document or by an owner decision (HITL) |
 | ORC-009 | Manifest-mediated handoffs | Read only `key_findings` from pipeline_manifest; subagents read full files |
 | ORC-010 | Continuous dispatch | While ready tasks exist, orchestrator MUST be spawning — never idle while work remains |
 | ORC-011 | Pre-release verification gate | NEVER `git push --tags` without full pipeline green: biome ci packages/, build, test, changelog, version |
@@ -70,7 +166,7 @@ discriminates; prefixes (`SG-`, `E-`, `T-`) are display + import-mapping only.
 | Subtask | (none) | One commit; ≤2 files; rolls up to Task's PR     | Worker (leaf)        |
 
 **I8 (load-bearing for decomposition):** A Task ships as exactly ONE PR. Subtasks contribute
-commits to that single PR — they NEVER own a PR. When decomposing under RCASD, if a unit needs
+commits to that single PR — they NEVER own a PR. When decomposing, if a unit needs
 its own PR it MUST be a Task, not a Subtask.
 
 **Tier-promotion triggers (see ADR-073 §1.3 for full decision table):**
@@ -79,48 +175,68 @@ its own PR it MUST be a Task, not a Subtask.
 - Epic spans >1 release → regroup under a Saga
 
 Full charter (8 invariants I1–I8 + prefix registry) lives in
-`.cleo/adrs/ADR-073-above-epic-naming.md` §1–§2.
+`docs/adr/adr-073-above-epic-naming.md` §1–§2.
 
-## LOOM — The Core Lifecycle
+## The Work Loop
 
-**LOOM** (Logical Order of Operations Methodology) is the systematic lifecycle for ALL work. Every incoming issue, feature, bug, or idea flows through LOOM's two phases:
+Every issue, feature or bug runs the same loop: plan, execute, verify. RCASD stage
+records are retired from agent instructions (epic T13932), and the IVTR loop is
+deleted (T14311): `cleo orchestrate ivtr` only prints a removal notice.
+`pipeline_stage` is a label on tasks; it gates work only where a project turns on
+the stage gate (see Plan).
 
-### RCASD Phase (Planning)
+### Plan
 
-Runs **autonomously on every incoming issue**. Decomposes ideas into executable CLEO task scaffolding.
+- **One plan document per epic** in the CleoDocs store (`--type plan`), with sections
+  for findings, the decision, the spec (acceptance criteria) and the decomposition.
+- **Decisions** go to the BRAIN decision store
+  (`cleo memory decision-store --decision "..." --rationale "..." --linked-task <epicId>`);
+  owner decisions go through the ask tool first.
+- **Tasks**: atomic children under the epic, each with `--acceptance` and `--depends`.
+  Spawn protocols (research, consensus, specification, decomposition, ...) only pick
+  the spawn prompt's stage guidance; they are labels, not gates.
+- **Stage gate** (`lifecycle.stageGate`, off by default, T13970): when a project sets it
+  to `strict`, a child cannot complete (exit 80) while its parent epic sits in a planning
+  stage (research to decomposition), and the epic cannot advance once children sit at its
+  stage; `advisory` only warns. An epic inherits its saga's stage, or starts at research
+  when it has no parent. With the gate on, run `cleo update <epicId> --pipeline-stage
+  implementation` once the plan is written and BEFORE adding children; if children
+  already sit at its stage, report the epic to the lead or owner. The setting is their
+  choice: never change `lifecycle.stageGate` yourself. Evidence strictness stays on
+  `lifecycle.mode` either way.
 
-| Stage | Purpose | Subagent Role |
-|-------|---------|---------------|
-| **Research** | Investigate codebase, gather context, explore options | Explorer (lightweight) |
-| **Consensus** | Validate approach, identify risks, get HITL alignment | Lead (reasoning) |
-| **Architecture** | Choose patterns, integration points, store decisions in BRAIN decision-store | Lead (reasoning) |
-| **Specification** | Write formal spec with RFC 2119 language, acceptance criteria | Lead (reasoning) |
-| **Decomposition** | Break into atomic tasks with deps under epic(s) | Lead (reasoning) |
+### Execute
 
-**RCASD output**: Epic(s) with child tasks, spec documents attached, dependency graph defined, acceptance criteria on every task. Architecture decisions stored in BRAIN decision-store via `cleo memory decision-store --decision "..." --rationale "..."`, not in adrs markdown blobs.
+- Waves from `cleo orchestrate waves <epicId>`, admission from `cleo orchestrate ready
+  <epicId>`, prompts from `cleo orchestrate spawn <taskId> --lead-mbx <you>`.
+- Agents coordinate over AgentMBX; task state and evidence stay in CLEO.
+- Autonomous runs go through CLEO Goal (ADR-097), not a CLEO-driven loop.
 
-### IVTR Phase (Execution)
+### Verify
 
-Runs the build-verify loop until ALL acceptance criteria pass. No partial completions.
+- PR work (ADR-099): the worker's PR body names each task and its ACs
+  (`Closes: T#### AC1,AC2`, or `Refs:` for partial delivery). A reviewer agent that is
+  not the author reviews the PR head from `cleo review packet <pr> --task <id>` and
+  records `cleo review verdict` per AC; the implementer never reviews its own work.
+  `cleo review dispatch --execute` sends one shadow reviewer per routine PR head that
+  lacks verdicts, under a session the dispatch creates, and prints its brief and
+  `reviewerSecretFile`: the path of a 0600 file holding that dispatch's secret (never
+  the secret itself). The reviewer runs with `CLEO_REVIEW_SECRET_FILE=<path>`, as the
+  brief says; never cat, copy or paste the secret into a prompt or a command line. Its
+  verdicts are refused without it (T14403). Shadow
+  verdicts never count, so the lead still reviews every PR; `cleo review check` shows
+  them next to the lead's. Migrations, store/sync, gates, deletions, evidence and
+  review/session/claim code stay with the lead. `--counted` is refused until the owner
+  seals `review.workers.counted` (owner-only, like `evidence.overrideCapPerSession`;
+  an agent's `cleo config set` of it is refused and audited).
+  Merge on green `CI`; the merge sweep closes the task. A worker that fails its
+  criteria is re-spawned with the feedback.
+- No-PR work: `cleo done <id> --plan`, then `cleo verify` per gate, then `cleo complete`.
 
-| Stage | Purpose | Subagent Role |
-|-------|---------|---------------|
-| **Implement** | Write code per task spec and acceptance criteria | Worker (focused) |
-| **Validate** | Check implementation against spec, ADRs, and contracts | Lead (reasoning) |
-| **Test** | Run tests, verify acceptance criteria pass | Worker (focused) |
-| **Release** | Version, deploy, verify, mark complete | Lead (reasoning) |
+### Contribution (cross-cutting)
 
-IVTR **loops** per task: if Validate or Test fails, re-Implement with feedback. Loop until ALL acceptance criteria pass.
-
-### Contribution Protocol (Cross-cutting)
-
-Runs alongside BOTH phases. Every subagent writes to manifests, updates task notes, and creates follow-up tasks for discovered issues. Nothing falls through the cracks.
-
-### Pipeline Gate Enforcement
-
-Before spawning ANY task, gates verify RCASD stages completed in order. Default mode is **strict** (blocks spawn if prerequisites missing). Advisory and off modes available for prototyping/emergencies.
-
-> Full decision tree, enforcement modes, and emergency bypass: `references/lifecycle-gates.md`
+Every subagent writes to the manifest, updates task notes and files follow-up tasks for
+what it discovers. Nothing falls through the cracks.
 
 ## Model Assignment (Preferred, Not Required)
 
@@ -154,6 +270,11 @@ then `full`. At `off` the block is omitted, so set the level before spawning, no
 
 The spawn provisions the worker's worktree, and its `pnpm install` is admitted through the heavy queue or deferred to the worker; the envelope's `install.status` says which. `cleo orchestrate spawn T1586 --no-install` provisions without installing, and the envelope names the command the worker runs instead (T13524).
 
+To start a worker from its dependencies' work, `cleo orchestrate spawn T1586 --base task/T1585` creates the task branch from that ref (branch, tag or sha) instead of HEAD; everything else (lock, session, guards) matches a normal spawn. The ref is resolved to a commit first and must exist (`E_WORKTREE_BASE_INVALID`), the primary checkout never moves, and the sha is recorded as `baseSha` in `.cleo/audit/worktree-lifecycle.jsonl`. An existing worktree or branch for the task with another base is refused with `E_WORKTREE_BASE_MISMATCH` and left untouched (T14027). `cleo orchestrate spawn-execute T1586 --base task/T1585` takes the same flag; a provisioning failure under `--base` refuses the spawn instead of running the agent in the project root (T14046). `--include-deps` (T14045) starts the branch from a `--no-ff` merge of each dependency's `task/<id>` branch onto the base (HEAD, or `--base`), built in a temporary worktree under the canonical worktree root: the primary checkout never moves, a dependency with no branch (`E_INCLUDE_DEPS_MISSING`) or one that does not merge cleanly (`E_INCLUDE_DEPS_DIVERGED`) refuses the spawn, and the base and dependency shas are recorded in `.cleo/audit/worktree-integration.jsonl`.
+
+Every spawned worker is told, in its worktree preamble and spawn prompt, to run `cleo worktree publish` right after its first commit and after later ones, so its work reaches the remote; a task brief cannot turn that off. Only `cleo orchestrate spawn <taskId> --local-only --reason "<10+ characters>"` does, for a worker whose commits must stay local; it is refused without the reason and appends `.cleo/audit/spawn-local-only.jsonl`.
+A spawn refused before an agent runs keeps the refusal's own code, message and `fix` on both `spawn` and `spawn-execute`. That includes a store refusal raised while the custody read opens the project store: `E_STORE_RESTORING` while another process replaces it, or `E_WORKTREE_BUILD_SCHEMA` when the worktree build would migrate a store it does not own. Report those codes verbatim and follow the `fix`; they are never a generic spawn failure (T14490).
+
 ### Step 2: Execute (Provider-Specific)
 
 **Claude Code** (Agent tool):
@@ -174,7 +295,44 @@ spawn with `E_TASK_CLAIMED`; a failed spawn hands the lease back to you. The
 prompt tells the worker to begin every Bash call with
 `cd <worktree> && export CLEO_SESSION_ID=… CLEO_AGENT_ID=… CLEO_AGENT_ROLE=… || exit 1`,
 since harness shells keep neither cwd nor env between calls (the git shim reads
-`CLEO_AGENT_ROLE`). Do not strip that line.
+`CLEO_AGENT_ROLE`). Do not strip that line. A spawn without a worktree gets the
+same identity line in its Session Linkage block: both `CLEO_SESSION_ID` and `CLEO_AGENT_ID`,
+so teammates sharing one harness session keep separate claims and focus (T14269).
+The prompt names the allocated **Worker Session** and the separate **Coordinator Session**;
+workers preserve the preclaim and never start a session or re-claim. A worker's lease
+renews with every CLEO command it runs (reads included) and with the heavy-command hook's beat
+before each shell command, so it stays live while the worker is (T14546). The hook binds a
+worker by its process (a `CLEO_SESSION_ID` in the harness environment, else the worktree
+lock of the directory it runs in), never by command text, and renews only while that
+session holds the claim, so launch workers in their task worktree. A worker whose
+lease still lapsed renews it itself with `cleo claim <id> --renew` and carries on; no resume
+spawn is needed. Only a refused renewal (`E_TASK_CLAIMED`: another session took the task)
+or an ended session returns to the coordinator for handoff. Execution backends receive `workerSession`
+separately from `coordinatorSessionId`; a CLI's own environment does not prove Orca's
+launched worker inherited it.
+`workerSession.role` comes from dispatch and controls the shell binding (worker by
+default); a classifier's coordination role never grants a different shell role.
+
+**Protocol authority (T14457)**: explicit `--protocol` wins, then the task's
+explicit stage assignment proven by committed audit evidence, declared `kind`/labels,
+task type and disclosed fallback. Inherited/default/unknown research stages cannot
+downgrade work or bug tasks to research. Creation and explicit stage updates record
+the stage's provenance in the task audit; legacy rows without proof stay unknown.
+`meta.protocolResolution` and the prompt name stage provenance, source and disagreements; persona
+classification never decides owner intent. For intentional research/design under an
+implementation stage, pass `--protocol research`; the stage disagreement stays visible.
+
+**Worker completion (T14359, behind `orchestrate.leadWorker.v1`)**: `cleo orchestrate
+spawn-execute` stores a durable worker record (task, instance id, pid/pgid, worktree,
+lead mailbox, provider) before it spawns and does not fire `SubagentStop` at spawn.
+The worker reports its own exit with `cleo orchestrate worker-exit --instance <id>`
+(the claude-code adapter installs it as the worker's `SessionEnd` hook); without
+`--status` the status comes from the task, so an exit with the task still active is
+`partial`, never `complete`. For a worker that crashed first, `cleo orchestrate
+status` probes each open record's pid. A worker with neither a hook nor a pid gets
+`SubagentStop` at spawn. It fires exactly once whichever path closes the record, and
+`cleo orchestrate status` lists the records under `workers`. Flag off: the old
+behaviour (stop event at spawn).
 
 **Other harnesses**: Pass the resolved prompt to whatever "give this prompt to an agent" mechanism the runtime provides. Results flow back through pipeline_manifest (via `cleo manifest append`) — the universal handoff medium.
 
@@ -182,16 +340,16 @@ since harness shells keep neither cwd nor env between calls (the git shim reads
 
 Append exactly once and capture the id with `--field /data/entryId` (ADR-086: never pipe the receipt through `python3`/`jq`). A nonempty `ENTRY_ID` must then read back with `cleo manifest show "$ENTRY_ID"`. Never append again merely to verify. On append or readback failure, return `blocked` with `manifest:none`; do not claim an entry. Static prompt checks do not prove storage or provider workflow success. The manifest `--type` is the protocol's own type (`consensus`, `specification`, `architecture_decision`, ... — T12521).
 
-After verification, subagents MUST return exactly this compressed block (T12521):
+After verification, subagents MUST return exactly this worker report, at most 100 words (T14361; head line from T12521):
 
 ```
 [Type] <complete|partial|blocked>. manifest:<entryId>
-commits: <sha7,sha7|none>
-gates: <gate>=<pass|fail|skip> ...
-blocker: <≤12 words|none>
+conclusion: <result>
+blocker: <none|why>
+proof: <cmd> => exit <n>|<PR|sha|file>
 ```
 
-blocker: none when complete; required when partial/blocked. `manifest:none` only for `partial`/`blocked`; fill every `<...>` placeholder (validators reject `<`/`>` in the entry id). Validators (`checkReturnMessageFormat`, `checkReturnFormat`, `validateReturnMessage`) still accept the legacy one-liner `"[Type] <complete|partial|blocked>. Manifest appended to pipeline_manifest."`.
+blocker: none when complete; required when partial/blocked. One `proof:` line per item. Close the task with `cleo done <id> --report "<report>"`: it refuses a report with no `conclusion:` or `proof:` line (`E_WORKER_REPORT_PROOF`) or over 100 words (`E_VALIDATION`; detail belongs in the PR body). The older `commits:`/`gates:` lines still parse. `manifest:none` only for `partial`/`blocked`; fill every `<...>` placeholder (validators reject `<`/`>` in the entry id). Validators (`checkReturnMessageFormat`, `checkReturnFormat`, `validateReturnMessage`) still accept the legacy one-liner `"[Type] <complete|partial|blocked>. Manifest appended to pipeline_manifest."`.
 
 > Detailed spawn workflow, manual protocol injection, skill dispatch matrix: `references/orchestrator-spawning.md`
 
@@ -203,51 +361,134 @@ blocker: none when complete; required when partial/blocked. `manifest:none` only
 cleo session status              # Resume existing?
 cleo dash                        # Project overview
 cleo current                     # Active task?
-cleo orchestrate start T1575  # Full state: session, pipeline, next task
+cleo orchestrate ready T1575  # Parallel-safe tasks in the current wave
 ```
 
-### 2. RCASD — Plan the Work
+### 2. Plan the Work
 
 ```
 1. Create epic: cleo add "Title" --type epic --size large --priority critical \
      --acceptance "AC1|AC2|AC3" --description "What and why"
-2. Spawn Team Lead (sonnet) to run RCASD stages:
-   - Research → explore codebase, reference apps, gather context
-   - Consensus → validate approach with HITL
-   - Architecture → ADR decisions, pattern selection
-   - Specification → formal spec with RFC 2119 language
-   - Decomposition → atomic tasks under epic with deps + acceptance criteria
+2. Spawn a Team Lead (sonnet) to write the plan document:
+   - Findings → explore codebase, reference apps, gather context
+   - Decision → approach and patterns; owner choices via the ask tool
+   - Spec → acceptance criteria every task can prove
+   - Decomposition → atomic tasks under the epic with deps + acceptance criteria
 3. Review decomposition — verify tasks are atomic, deps correct, criteria testable
 4. Present plan to human for approval
 ```
 
-**Stage output documents go to the store (T13363 AC2).** When a stage finishes its
-output document (research findings, consensus record, spec), keep the working copy at
-`.cleo/rcasd/<epic>/<stage>/` AND push the finished document into the CleoDocs store
-so its `##` sections land as versioned, collaboratively-mergeable sections:
+**Planning documents go to the store (T13363 AC2, T13943).** Draft the document
+(research findings, consensus record, spec, plan) in your worktree or scratch space,
+never under `.cleo/rcasd/`, and push it into the CleoDocs store so its `##` sections
+land as versioned, collaboratively-mergeable sections:
 
 ```bash
-# First time — owner is the epic task, kind matches the stage
-cleo docs add T1575 .cleo/rcasd/T1575/research/T1575-research.md \
-  --type research --slug t1575-research
+# First time — owner is the epic task, kind matches the document
+cleo docs add T1575 ./T1575-research.md --type research --slug t1575-research
 
 # Re-runs / refreshes update the same doc (noop when bytes are unchanged)
-cleo docs update t1575-research --file .cleo/rcasd/T1575/research/T1575-research.md \
-  --message "research stage refresh"
+cleo docs update t1575-research --file ./T1575-research.md \
+  --message "research refresh"
 ```
 
-Retrieve with `cleo docs fetch t1575-research`. The raw stage file stays the working
-copy and gate input; the store doc is the durable sectioned record. Skipping the store
-write is not fatal — but a stage is not "published" until the store doc exists.
+Retrieve with `cleo docs fetch t1575-research`. A document is not "published" until
+the store doc exists.
 
-### 3. IVTR — Execute the Work
+**Agents talk over AgentMBX (D11172).** Spawned agents coordinate with their lead and
+peers through AgentMBX (`mbx_*` tools; the `agentmbx` CLI can only send without the
+session's MCP lease). Spawn prompts carry an `## Agent Coordination (AgentMBX)` section and
+no CONDUIT subscription; `cleo orchestrate spawn <taskId> --lead-mbx <you>` names your
+mailbox in it. Tier-0 prompts stay minimal and have no such section; with
+`orchestrate.leadWorker.v1` on and `--lead-mbx` given, they carry one line naming your mailbox
+and asking for a report of at most 100 words (conclusion, blocker, proof) (T14429). The conduit messaging verbs, including the `conduit-*` sub-commands of
+orchestrate, were removed (T13955).
+
+`--lead-mbx` can name the held owner-designated project mailbox or an epic
+coordinator mailbox; the destination does not change AgentMBX's owner designation.
+Spawn verifies the registered holder and its exact provider session through the
+read-only CLI, including identities held by MCP. Atomicity-only prechecks do not
+resolve mailboxes. An unverified destination reports the failed CLI check and
+recovery command: register a missing identity through `mbx_identity` (which also
+holds it), or claim an existing available identity in the lead's provider session.
+Never claim, release or send as another session's live holder to verify it.
+
+Spawn adapter discovery uses the installed `@cleocode/adapters` package, including in
+projects without `packages/`. Session adapter activation still discovers only
+explicit project adapters, so session start does not install bundled provider hooks. Both `orchestrate lead` and `orchestrate spawn-execute`
+accept `--adapter claude-code`; selection refusals list discovered adapter IDs,
+load failures, capability mismatches and environment availability. Install the
+provider CLI on `PATH` before selecting it.
+
+**Start a no-hands lead with `cleo orchestrate lead <epicId>` (T14363).** It runs only with
+`orchestrate.leadWorker.v1` on (else `E_LEAD_WORKER_DISABLED`) and only for an epic. The policy
+is structural, not a prompt rule. Two modes (owner decision): interactive, the default, opens the
+lead as a Claude session in this terminal (no `--print`, stdio inherited, not detached; the owner
+types to it and it asks with `AskUserQuestion`); `--detached` runs it in the background, and it sends
+owner decisions to the `owner` AgentMBX mailbox as a `hitl.request`
+`{question, options[{label, description}], recommended}` and waits there, acting only on a reply
+whose mbx header shows `authority: OWNER`. `--detached` refuses to start without a loaded mbx
+server (`E_LEAD_NO_OWNER_CHANNEL`); interactive may start without one, but needs terminal
+stdin/stdout and a harness with an owner input channel. A non-terminal interactive run
+or claude-sdk refuses and names `--detached --adapter claude-code` with mbx configured.
+On claude-code the
+lead's tools are an ALLOW list: its only built-in tool is `AskUserQuestion` (interactive) or none
+(detached) (`--restricted --tools`), Manual (`--permission-mode default`) for interactive
+answers and `dontAsk` for detached runs, `--setting-sources ""` (a user's `bypassPermissions`
+cannot apply), current `LEAD_DENIED_TOOLS` names denied as a second layer (the retired
+`MultiEdit` name is omitted), and
+`--strict-mcp-config` with exactly two MCP servers: the command runner below and the user-level
+`mbx` server (T14423). mbx comes only from `~/.claude.json` user scope and must be the `agentmbx`
+binary on an absolute path outside the project with args `mcp`, so a repo's `.mcp.json` cannot
+plant it; otherwise the lead gets the runner alone and `data.lead.mcpWarning` says why. A
+provider that cannot strip tools refuses the spawn (`E_LEAD_TOOLS_UNSTRIPPED`). The lead's prompt
+is composed with role `lead` (ct-lead excerpts) and passed as its appended system prompt. It runs
+in the project root under its OWN CLEO session (no worktree, no worker record). Admission records
+an epic mailbox generated from the configured base, project id and epic id. Names follow
+AgentMBX's 2–40 character lowercase letter/digit/hyphen rule, retaining a full-input hash
+through truncation so separate epics stay independent. Unheld defaults warn when omitted. The running lead's
+first action claims or registers that name through its own `mbx_identity` tools with role
+`lead`; registration also holds it. A CLI cannot pre-claim an endpoint that does not exist.
+The runner refuses spawn, spawn-execute, fanout and handoff until AgentMBX confirms the
+exact provider session holds it with role `lead`, and rechecks each dispatch. Worker prompts
+name only destinations whose live holder is verified, including explicit `--lead-mbx`.
+Different epics use independent coordinator mailboxes; none replaces or designates the
+owner-controlled AgentMBX project lead. Exit releases the session's mailbox. A lead record
+(`.cleo/leads/<epic>.json`) holds one lead per epic while its `claude` process or the `cleo` CLI lives, each matched on pid
+AND start time so a reused pid never blocks the epic (a second gets
+`E_LEAD_RUNNING`); a lead killed before its hooks ran is reaped (mailbox, CLEO session, temp dir)
+by the next `cleo orchestrate lead` or `cleo orchestrate status`. Workers it starts
+with `fanout` or `spawn-execute` run in the background with fail-closed isolation, durable
+worker records and the 100-word report contract below.
+
+**A no-hands lead runs commands through `cleo_run` (T14374).** The `cleo-lead` agent has
+no Bash, Edit or Write. Its one command route is the `cleo_run` MCP tool, served by
+`cleo orchestrate lead-runner`. Pass an argv array (never a shell string): the command words
+first, then positionals, then flags. Each allowed command accepts only its listed flags; write
+`--flag=value` for a value starting with `-`; `--no-*` forms are refused. Allowed: the
+`orchestrate` read, plan and dispatch sub-verbs (not `worktree-complete`, `approve`, `reject`,
+`prune`, `ivtr`, `bootstrap` or `conduit-*`), `show`, `find`, `list`, `review packet|check|verdict`,
+`done --from-merge <pr> --dry-run`, `memory find|fetch`, `session status`,
+`decide ask`, `merge train`; `gh pr view|list|checks|diff`, `gh pr comment --body <text>`,
+`gh run list|view`, each given only a numeric PR or run id (no URL, `--repo`, `--web`,
+`--watch` or `--body-file`). Command and flag lists are checked against the CLI manifest, so
+every rule is a leaf command; `briefing` is not on the list because it has a subcommand.
+The lead merges only through `cleo merge train`; pushes and edits go to a worker.
+
+**Attached documents are budgeted (T14190).** A spawn prompt's `## Task Documents` section
+inlines the task's attached text documents up to 16,000 characters of prose
+(`orchestration.spawnDocBudgetChars` sets it). Past that, each document is named by its
+exact ref (name and SHA-256) with `cleo docs fetch <ref>`, and the section lists every
+document it left out. A worker reads one with that command when its task needs it.
+
+### 3. Execute the Work
 
 ```
 1. Read the waves: cleo orchestrate waves T1575 (take each wave n from here;
    numbers can skip and the first need not be 1), then cleo orchestrate ready T1575
 2. Spawn Workers in parallel for each ready task in the first incomplete wave
 3. On completion: read manifest, check acceptance criteria
-4. If criteria NOT met → re-spawn worker with feedback (IVTR loop)
+4. If criteria NOT met → re-spawn worker with feedback
 5. Advance to the next wave cleo orchestrate waves lists (its deps are now done)
 6. Repeat until all tasks complete
 7. Final validation with Lead across the full epic
@@ -267,7 +508,7 @@ write is not fatal — but a stage is not "published" until the store doc exists
   previously-deferred tasks promote into `admitted`. This is pull-based; never
   fail or skip a deferred task, just retry it on the next pull.
 - If a `cleo orchestrate spawn` returns `E_RESOURCE_DEFERRED` (the hard gate
-  denied an `agent-session` slot under pressure), treat it like a lifecycle gate:
+  denied an `agent-session` slot under pressure), treat it as a retryable deferral:
   wait `details.retryAfterMs` and re-spawn. No worktree/process was provisioned,
   so there is nothing to clean up.
 
@@ -319,7 +560,7 @@ Agent B reads the full file directly if details needed
 
 When operating without continuous HITL oversight, additional constraints apply: single coordination point, manifest-only reads, verify before next spawn, wave-order spawning, followup task creation for partial/blocked, auto-handoff at 80% context.
 
-**Autonomous scope**: task execution, dependency resolution, manifest writes, wave-order spawning, pipeline stage advancement.
+**Autonomous scope**: task execution, dependency resolution, manifest writes, wave-order spawning, advancing a new epic to implementation before its children exist (when the stage gate is on).
 
 **Requires HITL**: architectural decisions, scope expansion, destructive operations, cross-epic work, git push to main.
 
@@ -329,53 +570,77 @@ When operating without continuous HITL oversight, additional constraints apply: 
 
 | Command | Purpose |
 |---------|---------|
-| `cleo orchestrate start T1575` | Full startup: session + pipeline + next task |
 | `cleo orchestrate ready T1575` | Parallel-safe tasks in current wave |
 | `cleo orchestrate spawn T1586 --json` | Generate resolved spawn prompt |
 | `cleo orchestrate next T1575` | Suggest next task |
+| `cleo orchestrate status T1575` | Epic status plus durable worker records (`workers`); omit the ID for overall project status, or use `--epic T1575` (a positional and a different `--epic` is refused) |
 | `cleo saga rollup <sagaId>` | Cross-Epic status aggregation when orchestrating a multi-Epic Saga (ADR-073) |
 | `cleo saga members <sagaId>` | Member Epics of a Saga (parent_id containment — NOT `task_relations.groups`) |
-| `cleo pipeline stage.status --epic T1575` | Current pipeline stage |
-| `cleo pipeline stage.validate T1575 implementation` | Check gate before spawn |
-| `cleo pipeline stage.gate.pass T1575 research` | Advance pipeline stage |
 | `cleo find "query"` | Search tasks |
 | `cleo show T1234` | Full task details |
 | `cleo add "Task" --parent T1575` | Create child task |
 | `cleo start T1586` / `cleo complete T1586` | Task lifecycle |
-| `cleo verify T1586 --gate <g> --evidence <atoms>` | Evidence-based gate write (ADR-051) |
+| `cleo verify T1586 --gate <g> --evidence <atoms>` | Evidence-based gate write, no-PR work (ADR-051) |
+| `cleo review packet <pr> --task T1586` | Diff and AC text for a non-author reviewer (ADR-099) |
+| `cleo done --from-merge <pr> --dry-run` | Check a PR's `Closes:`/`Refs:` lines before merge |
+| `cleo release cut v2026.MM.N --dry-run` | Preview a release; drop `--dry-run` to tag and publish |
 | `cleo manifest list --filter pending` | Followup items |
 | `cleo session end --note "summary"` | End session with handoff context |
 
 ## Evidence-Based Completion (ADR-051 / T832)
 
-As of v2026.4.78, every `cleo verify` gate write requires programmatic evidence.
-`--all` without `--evidence` is REJECTED. `--force` has been REMOVED from
-`cleo complete`. Gates are re-validated at complete time — tampering with
-files between `verify` and `complete` triggers `E_EVIDENCE_STALE`.
+PR work closes through the merge sweep (Verify, above): it records `pr:`, `ci:`
+and the `satisfies:` links the reviewer's `met` verdicts bind, so no step follows
+the merge (ADR-099). The rest of this section is for no-PR work, typed gates no CI
+job runs, and PRs merged before the sweep shipped.
 
-### Evidence per gate (minimum)
-
-| Gate | Required atoms |
-|------|---------------|
-| `implemented` | `commit:<sha>` AND `files:<comma-separated>` |
-| `testsPassed` | `ci:<pr>` once the PR merged, when the project sets `evidence.ciSatisfies`; else `tool:test-affected` when `testing.affectedCommand` is configured; else `test-run:<vitest-json>` OR `tool:test` |
-| `qaPassed` | `ci:<pr>` under the same two conditions; else `tool:biome` AND `tool:tsc` (OR `tool:pnpm-build`) |
-| `documented` | `files:<docs-path>` OR `url:<doc-url>` |
-| `securityPassed` | `tool:security-scan` OR `note:<waiver>` |
-| `cleanupDone` | `note:<summary>` |
-
-Orchestrator workflow for each completing task:
+Every `cleo verify` gate write requires programmatic evidence; `--all` without
+`--evidence` is rejected, and gates are re-validated at complete time (files changed
+between `verify` and `complete` trigger `E_EVIDENCE_STALE`). Atoms per gate:
+`cleo briefing inject --section evidence`.
 
 ```bash
-# 1. Worker reports done with evidence atoms in manifest key_findings
-# 2. Orchestrator plans, then records (cleo done picks affected → ci → full):
-cleo done <taskId> --plan
+cleo done <taskId> --plan            # names the evidence each gate needs
 cleo verify <taskId> --gate implemented --evidence "commit:$(git rev-parse HEAD);files:<list>"
-cleo verify <taskId> --gate testsPassed --evidence "ci:<pr>"   # merged + evidence.ciSatisfies; else tool:test-affected (needs testing.affectedCommand), else tool:test
-cleo verify <taskId> --gate qaPassed   --evidence "ci:<pr>"   # merged + evidence.ciSatisfies; else tool:biome;tool:tsc
-# 3. Close:
+cleo verify <taskId> --gate testsPassed --evidence "tool:test-affected"   # else test-run:<json> or tool:test
+cleo verify <taskId> --gate qaPassed   --evidence "tool:lint;tool:typecheck"
 cleo complete <taskId>
 ```
+
+`cleo complete` merges a worker's `task/<id>` branch into the local default
+branch only when CLEO provisioned its worktree and the main checkout is on that
+branch with no uncommitted tracked changes; otherwise it skips or refuses, never
+switches the checkout and never pushes. Check `integration` in
+`cleo done <taskId> --plan` first; pass `--no-integrate` (or set
+`CLEO_NO_AUTO_WORKTREE_COMPLETE=1`) when the branch lands through a PR. The
+same variable stops `spawn-execute`'s post-spawn auto-complete, which writes a
+`complete-skip` row with `reason: 'env-override'` instead (T14057).
+
+Completion and cancellation release the task's worktree locks and automatically
+remove only worktrees `disposeWorktree` proves safe; branches are retained and
+unproven work is reported. `--no-integrate` skips merging, not this proof-based
+cleanup. The existing census is the reaper: `cleo hygiene census --dry-run`
+previews the current project's plan; `cleo hygiene census --apply` explicitly
+applies it. Add `--all-projects` to include every registered project's external and canonical
+worktrees. `--ttl-days` sets a minimum idle age and `--max-bytes` a retained
+apparent-size target, oldest eligible first. A budget never overrides TTL or
+the disposal proof. The bare census stays report-only. Automatic completion and
+scheduled cleanup select only done or cancelled tasks (D11240), never a pending
+task because its spawner exited. Removal also requires no open worker record,
+live session lease, process cwd or open file; a failed probe keeps the worktree.
+The shared task-lock probe remains strict for legacy callers.
+Ignored build output needs `--include-build-output` on a
+merged branch; nothing is force-archived. CLEO's own pnpm provisioning (the
+worktree's `.pnpm-store/` and an unchanged store-dir `.npmrc`) never blocks the
+proof (T14552), and where build output is exempt neither does a spawned
+worker's `temp/` holding only `cleo-worker-report.txt` whose sha256 matches a
+report CLEO ingested; a rejected or unread report, or anything else in `temp/`,
+keeps the worktree (T14688). `cleo worktree preserve-reports [--dry-run]` stores
+each stray report as a blob attachment on its task (idempotent, never deletes);
+the proof then accepts it while the file still matches those bytes (T14694). The spawn pre-check composes the atomicity verdict only, and the
+tier-1/2 prompt's dashboard line counts finished worktrees as unproven instead
+of running the proof per worktree; `cleo orchestrate dashboard` still proves. Legacy `cleo orchestrate prune` does
+not provide these retention or machine-wide controls.
 
 Never re-run a worker's full suite to "double-check": a worker's
 `tool:test-affected` or `tool:test` result for the same tree and the
@@ -392,6 +657,26 @@ another queue or wrapper, never put one inside them (the lock systems
 deadlock), and never raise heap or worker counts (`NODE_OPTIONS`,
 `--maxWorkers`).
 
+A spawn prompt names the spawned project's own commands, read from its
+`.cleo/project-context.json` (`build.command`, `testing.command`), never
+another project's. `orchestrate.workerPolicy` in the project's `.cleo/config.json`
+places full verification locally or in required CI and scopes local iteration
+checks; the composer includes the same resolved policy and project instructions
+at every tier and for every harness/backend. For example,
+`cleo config set orchestrate.workerPolicy '{"verification":{"full":"ci","local":"single-file"},"instructions":["Follow AGENTS.md"]}' --type json`
+requires single-file local tests via `cleo run` and changed-file formatting/lint;
+build, full tests, whole-project lint and typecheck run in required CI. No policy
+preserves existing behavior; malformed policy refuses dispatch with a repair
+command. Explicit owner instructions remain authoritative. Instructions are
+limited to 16 single-line items of
+512 characters, with control characters and leading `#` rejected. Refusals
+retain the repair command in `error.fix` on prompt and native execution paths.
+Placement never waives evidence: `ci:<pr>` still needs merged green CI and `evidence.ciSatisfies`;
+unproven gates stay open. With local full verification, lint and typecheck go
+through `tool:lint;tool:typecheck`.
+Its closure block leads with PR work (`Closes: <id> AC…`, a non-author verdict,
+the merge sweep) and gives `cleo done <id> --plan` for no-PR work (T14303).
+
 Emergency: set `CLEO_OWNER_OVERRIDE=1` and `CLEO_OWNER_OVERRIDE_REASON="<reason>"`
 before the verify call — audited to `.cleo/audit/force-bypass.jsonl`.
 
@@ -404,7 +689,6 @@ before the verify call — audited to `.cleo/audit/force-bypass.jsonl`.
 | Token injection system | `references/orchestrator-tokens.md` |
 | Error recovery & context budget | `references/orchestrator-recovery.md` |
 | Autonomous operation | `references/autonomous-operation.md` |
-| Lifecycle gate enforcement | `references/lifecycle-gates.md` |
 | Common HITL patterns | `references/orchestrator-patterns.md` |
 | Handoff chain protocol | `references/orchestrator-handoffs.md` |
 | Subagent protocol block | `references/SUBAGENT-PROTOCOL-BLOCK.md` |

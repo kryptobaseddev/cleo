@@ -21,7 +21,7 @@
  * @epic T991
  */
 
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Task } from '@cleocode/contracts';
@@ -76,11 +76,17 @@ function mkTickOpts(projectRoot: string, overrides: Partial<TickOptions> = {}): 
 describe('dream-tick integration (T996)', () => {
   let root: string;
   let prevResourcesMode: string | undefined;
+  let savedCleoDir: string | undefined;
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'cleo-dream-tick-'));
     const statePath = join(root, SENTIENT_STATE_FILE);
     await writeSentientState(statePath, { ...DEFAULT_SENTIENT_STATE });
+    // T14748: safeRunTick refuses a project with no brain store; give this
+    // root one (an empty file is an empty SQLite store) and point CLEO_DIR at it.
+    savedCleoDir = process.env['CLEO_DIR'];
+    process.env['CLEO_DIR'] = join(root, '.cleo');
+    await writeFile(join(root, '.cleo', 'cleo.db'), '');
     _resetDreamTickState();
     // T12035: safeRunTick gates through governor.tryAcquire('db-heavy').
     // Disable the governor for unit tests so admission is deterministic
@@ -91,6 +97,8 @@ describe('dream-tick integration (T996)', () => {
   });
 
   afterEach(async () => {
+    if (savedCleoDir === undefined) delete process.env['CLEO_DIR'];
+    else process.env['CLEO_DIR'] = savedCleoDir;
     _resetDreamTickState();
     process.env.CLEO_RESOURCES_MODE = prevResourcesMode;
     _resetGovernorStateForTest();

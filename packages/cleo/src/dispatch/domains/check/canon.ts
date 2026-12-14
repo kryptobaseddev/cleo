@@ -4,8 +4,8 @@
  * Compares structural claims in canonical docs against live code:
  *   - CANONICAL_DOMAINS length from packages/cleo/src/dispatch/types.ts
  *   - OPERATIONS count from packages/cleo/src/dispatch/registry.ts
- *   - Phrase assertions in CLEO-ARCHITECTURE-GUIDE.md, CLEO-VISION.md,
- *     and CLEO-OPERATION-CONSTITUTION.md
+ *   - Phrase assertions in docs/concept/cleo-architecture-guide.md and
+ *     docs/spec/cleo-operation-constitution.md (the vision doc was retired by T14108)
  *
  * Returns a structured result with per-file pass/fail and exit-non-zero
  * when any drift is detected.
@@ -16,6 +16,7 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ARCHITECTURE_GUIDE_DOC, OPERATION_CONSTITUTION_DOC } from '../../../cli/paths.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -69,17 +70,6 @@ const FORBIDDEN_PHRASES: readonly string[] = [
   'Circle of Ten',
   'exactly 10 domains',
   'exactly ten domains',
-];
-
-/**
- * Historical narrative files excluded per ADR-044.
- * These are story/manifesto files that may reference superseded counts.
- */
-const EXCLUDED_FILENAMES: readonly string[] = [
-  'CLEO-CANT.md',
-  'CLEO-AWAKENING-STORY.md',
-  'CLEO-FOUNDING-STORY.md',
-  'CLEO-MANIFESTO.md',
 ];
 
 // ---------------------------------------------------------------------------
@@ -173,8 +163,9 @@ export interface CanonCheckParams {
  * Run the full canon drift check.
  *
  * Reads live code from `packages/cleo/src/dispatch/types.ts` and
- * `packages/cleo/src/dispatch/registry.ts`, then audits the three
- * canonical doc files for forbidden phrases and required assertions.
+ * `packages/cleo/src/dispatch/registry.ts`, then audits the
+ * architecture guide and the operation constitution for forbidden phrases
+ * and required assertions.
  *
  * @param params - Check parameters (projectRoot required).
  * @returns Structured result with violations, assertions, and pass/fail flag.
@@ -187,22 +178,15 @@ export function runCanonCheck(params: CanonCheckParams): CanonCheckResult {
   // Resolve paths
   const typesFile = join(projectRoot, 'packages/cleo/src/dispatch/types.ts');
   const registryFile = join(projectRoot, 'packages/cleo/src/dispatch/registry.ts');
-  const archGuide = join(projectRoot, 'docs/concepts/CLEO-ARCHITECTURE-GUIDE.md');
-  const visionDoc = join(projectRoot, 'docs/concepts/CLEO-VISION.md');
-  const constitution = join(projectRoot, 'docs/specs/CLEO-OPERATION-CONSTITUTION.md');
+  const archGuide = join(projectRoot, ARCHITECTURE_GUIDE_DOC);
+  const constitution = join(projectRoot, OPERATION_CONSTITUTION_DOC);
 
   // Read code sources
   const domainsInCode = countCanonicalDomains(typesFile);
   const operationsInCode = countOperations(registryFile);
 
-  // Determine excluded basenames (ADR-044)
-  const excludedSet = new Set(EXCLUDED_FILENAMES);
-
-  // Docs to audit — only non-excluded files
-  const auditedDocs = [archGuide, visionDoc, constitution].filter((f) => {
-    const basename = f.split('/').pop() ?? '';
-    return !excludedSet.has(basename);
-  });
+  // Docs to audit. The ADR-044 narrative files it once excluded were retired (T14108).
+  const auditedDocs = [archGuide, constitution];
 
   // Scan forbidden phrases
   const allViolations: CanonViolation[] = [];
@@ -214,7 +198,7 @@ export function runCanonCheck(params: CanonCheckParams): CanonCheckResult {
   // Required positive assertions
   const assertions: CanonDocAssertion[] = [];
 
-  // CLEO-ARCHITECTURE-GUIDE.md must contain "Six Great Systems" + "Circle of Eleven"
+  // The architecture guide must contain "Six Great Systems" + "Circle of Eleven"
   const archLines = readLines(archGuide);
   const archText = archLines.join('\n');
   assertions.push({
@@ -228,20 +212,7 @@ export function runCanonCheck(params: CanonCheckParams): CanonCheckResult {
     passed: archText.includes('Circle of Eleven'),
   });
 
-  // CLEO-VISION.md must contain at least one reference to "six systems"
-  const visionLines = readLines(visionDoc);
-  const visionText = visionLines.join('\n');
-  assertions.push({
-    file: visionDoc,
-    assertion: 'Contains reference to six systems',
-    passed:
-      visionText.includes('six systems') ||
-      visionText.includes('Six systems') ||
-      visionText.includes('6 systems') ||
-      visionText.includes('six canonical systems'),
-  });
-
-  // CLEO-OPERATION-CONSTITUTION.md must reference 11 canonical domains
+  // The operation constitution must reference 11 canonical domains
   const constLines = readLines(constitution);
   const constText = constLines.join('\n');
   assertions.push({
@@ -260,5 +231,36 @@ export function runCanonCheck(params: CanonCheckParams): CanonCheckResult {
     violations: allViolations,
     assertions,
     passed,
+  };
+}
+
+/**
+ * Build the error message and fix for a failed {@link runCanonCheck} result,
+ * so `cleo check canon` reports the drift and exits non-zero (T14591).
+ *
+ * @param result - A canon check result whose `passed` is `false`.
+ * @returns The human-readable message naming every violation and failed
+ *   assertion, and the fix to apply.
+ *
+ * @task T14591
+ */
+export function canonFailure(result: CanonCheckResult): { message: string; fix: string } {
+  const parts: string[] = [];
+  if (result.violations.length > 0)
+    parts.push(
+      `${result.violations.length} forbidden phrase(s) — ${result.violations
+        .map((v) => `"${v.phrase}" at ${v.file}:${v.line}`)
+        .join(', ')}`,
+    );
+  const failed = result.assertions.filter((a) => !a.passed);
+  if (failed.length > 0)
+    parts.push(
+      `${failed.length} required assertion(s) failed — ${failed
+        .map((a) => `${a.file}: ${a.assertion}`)
+        .join(', ')}`,
+    );
+  return {
+    message: `Canon drift: ${parts.join('; ')}`,
+    fix: 'Restore the required phrases and remove the forbidden ones in the audited docs, then rerun cleo check canon',
   };
 }

@@ -8,10 +8,12 @@
 
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
+import { devNull, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { parseCLI } from 'vitest/node';
 import { parse as parseYaml } from 'yaml';
 import {
   bodyOf,
@@ -24,12 +26,13 @@ import {
   parseVitestReport,
   planExpiry,
   planFiling,
+  rerunArgs,
   rowsFromGraphql,
   titleOf,
   trustedIssues,
   UNHANDLED_LINE,
+  VITEST_OPTIONS,
   WHOLE_FILE,
-  withoutShard,
 } from '../ci-flaky-quarantine.mjs';
 
 /** The author `gh issue list --json author` reports for an issue GitHub Actions filed. */
@@ -81,30 +84,65 @@ describe('parseVitestReport', () => {
     expect(parsed?.messages.get(keyOf(A))).toBe('Error: boom');
   });
 
+  it('an all-skipped file vitest calls passed is no pass of the whole file (T14521)', () => {
+    const raw = JSON.stringify({
+      testResults: [
+        {
+          name: path.join(ROOT, B.file),
+          status: 'passed',
+          assertionResults: [{ fullName: B.test, title: B.test, status: 'skipped' }],
+        },
+        {
+          name: path.join(ROOT, A.file),
+          status: 'passed',
+          assertionResults: [{ fullName: A.test, title: A.test, status: 'passed' }],
+        },
+      ],
+    });
+    expect(parseVitestReport(raw, ROOT)?.passed).toEqual([A, { file: A.file, test: WHOLE_FILE }]);
+  });
+
   it('returns null for anything that is not a vitest report', () => {
     expect(parseVitestReport('not json', ROOT)).toBeNull();
     expect(parseVitestReport('{"numTotalTests":1}', ROOT)).toBeNull();
   });
 });
 
+/** A re-run outcome: `failures` failed, `passed` passed. */
+const again = (failures, passed = []) => ({ failures, passed });
+
 describe('classify', () => {
   it('a failure that passes on the re-run is a flake; one that fails again blocks', () => {
-    expect(classify([A, B], [], [B])).toMatchObject({ flaky: [A], blocking: [B], quarantined: [] });
+    expect(classify([A, B], [], again([B], [A]))).toMatchObject({
+      flaky: [A],
+      blocking: [B],
+      quarantined: [],
+    });
+  });
+
+  it('a failure the re-run did not report as passed is never a flake (T14521)', () => {
+    // A re-run that skipped or filtered the test out reports no failure, and no pass.
+    expect(classify([A], [], again([], []))).toMatchObject({ flaky: [], blocking: [A] });
+    expect(classify([A], [], again([], [B]))).toMatchObject({ flaky: [], blocking: [A] });
   });
 
   it('a quarantined test that fails its re-run too does not block; one that passes on it is a flake', () => {
-    expect(classify([A, B], [A], [A])).toMatchObject({
+    expect(classify([A, B], [A], again([A], [B]))).toMatchObject({
       quarantined: [A],
       flaky: [B],
       blocking: [],
     });
-    expect(classify([A], [A], [])).toMatchObject({ quarantined: [], flaky: [A], blocking: [] });
+    expect(classify([A], [A], again([], [A]))).toMatchObject({
+      quarantined: [],
+      flaky: [A],
+      blocking: [],
+    });
   });
 
   it('a whole-file entry excuses only a whole-file failure, never a test added to that file', () => {
     const whole = { file: B.file, test: WHOLE_FILE };
-    expect(classify([B], [whole], [B])).toMatchObject({ blocking: [B], quarantined: [] });
-    expect(classify([whole], [whole], [whole])).toMatchObject({
+    expect(classify([B], [whole], again([B]))).toMatchObject({ blocking: [B], quarantined: [] });
+    expect(classify([whole], [whole], again([whole]))).toMatchObject({
       blocking: [],
       quarantined: [whole],
     });
@@ -119,14 +157,74 @@ describe('classify', () => {
   });
 
   it('a test that fails only in the re-run blocks', () => {
-    expect(classify([A], [], [B]).blocking).toEqual([B]);
+    expect(classify([A], [], again([B], [A])).blocking).toEqual([B]);
   });
 });
 
 describe('helpers', () => {
-  it('withoutShard drops both spellings of --shard', () => {
-    expect(withoutShard(['--shard=2/4', '--retry=2'])).toEqual(['--retry=2']);
-    expect(withoutShard(['--shard', '2/4', '--retry=2'])).toEqual(['--retry=2']);
+  it('rerunArgs drops both spellings of --shard', () => {
+    expect(rerunArgs(['--shard=2/4', '--retry=2'])).toEqual(['--retry=2']);
+    expect(rerunArgs(['--shard', '2/4', '--retry=2'])).toEqual(['--retry=2']);
+  });
+
+  it('rerunArgs keeps space-separated option values and drops only positional files (T14521)', () => {
+    expect(
+      rerunArgs([
+        '--retry',
+        '2',
+        '--testNamePattern',
+        'a b',
+        '-t',
+        'x.test.ts',
+        '--project=@cleocode/core',
+        'packages/a/src/x.test.ts',
+      ]),
+    ).toEqual([
+      '--retry',
+      '2',
+      '--testNamePattern',
+      'a b',
+      '-t',
+      'x.test.ts',
+      '--project=@cleocode/core',
+    ]);
+  });
+
+  it('rerunArgs refuses an argument it cannot split safely (T14521)', () => {
+    expect(() => rerunArgs(['--bogus', 'a.test.ts'])).toThrow(/not a known option shape/);
+    expect(() => rerunArgs(['-tx', 'a.test.ts'])).toThrow(/not a known option shape/);
+    expect(() => rerunArgs(['--', 'a.test.ts'])).toThrow(/not a known option shape/);
+    expect(() => rerunArgs(['--passWithNoTests=true'])).toThrow(/not a known option shape/);
+    expect(() => rerunArgs(['--retry'])).toThrow(/has no value/);
+    expect(() => rerunArgs(['-t', '--retry=2'])).toThrow(/has no value/);
+  });
+
+  it("VITEST_OPTIONS agrees with vitest's own parser on which options take a value", () => {
+    for (const opt of VITEST_OPTIONS.value) {
+      const shard = opt === '--shard' ? '1/1' : '7';
+      expect(parseCLI(['vitest', 'run', opt, shard, 'f.test.ts']).filter, opt).toEqual([
+        'f.test.ts',
+      ]);
+    }
+    for (const opt of VITEST_OPTIONS.flag) {
+      expect(parseCLI(['vitest', 'run', opt, 'f.test.ts']).filter, opt).toEqual(['f.test.ts']);
+    }
+  });
+
+  it('rerunArgs drops the first run file filters and keeps --project scoping (T14521)', () => {
+    // File-level affected selection passes hundreds of test paths; keeping them
+    // made one flake re-run the whole affected set unsharded on one runner.
+    expect(
+      rerunArgs([
+        '--shard=3/8',
+        'packages/a/src/x.test.ts',
+        'packages/b/src/y.test.ts',
+        '--passWithNoTests',
+      ]),
+    ).toEqual(['--passWithNoTests']);
+    expect(
+      rerunArgs(['--shard=1/8', '--retry=2', '--project', '@cleocode/core', '--passWithNoTests']),
+    ).toEqual(['--retry=2', '--project', '@cleocode/core', '--passWithNoTests']);
   });
 
   it('an issue body carries its state, and titles are bounded', () => {
@@ -388,21 +486,23 @@ if (process.argv[2] === 'api' && process.argv[3] === 'graphql') process.stdout.w
       : [];
   const attempts = () => Number(readFileSync(path.join(dir, 'attempts'), 'utf8'));
 
-  function run(vitest, issues = [], extraEnv = {}) {
+  function run(vitest, issues = [], extraEnv = {}, subcommand = 'run') {
     const out = path.join(dir, 'flaky.json');
     const r = spawnSync(
       process.execPath,
-      [
-        SCRIPT,
-        'run',
-        '--log',
-        path.join(dir, 'log'),
-        '--report',
-        out,
-        '--',
-        '--shard=1/4',
-        '--retry=2',
-      ],
+      subcommand === 'run'
+        ? [
+            SCRIPT,
+            'run',
+            '--log',
+            path.join(dir, 'log'),
+            '--report',
+            out,
+            '--',
+            '--shard=1/4',
+            '--retry=2',
+          ]
+        : [SCRIPT, subcommand],
       {
         cwd: dir,
         encoding: 'utf8',
@@ -534,7 +634,7 @@ if (process.argv[2] === 'api' && process.argv[3] === 'graphql') process.stdout.w
     expect(r.out).toContain('failed on the re-run too');
   });
 
-  it(`fails when more than ${MAX_QUARANTINE} tests are quarantined, even on a green run`, () => {
+  it(`over ${MAX_QUARANTINE} quarantined tests, a green shard passes and the budget subcommand fails on main (T14257)`, () => {
     const issues = Array.from({ length: MAX_QUARANTINE + 1 }, (_, i) => {
       const t = { file: `f${i}.test.ts`, test: 't' };
       const state = {
@@ -545,18 +645,24 @@ if (process.argv[2] === 'api' && process.argv[3] === 'graphql') process.stdout.w
       };
       return { number: i + 1, title: titleOf(t), body: bodyOf(state, 'x'), author: BOT };
     });
-    const r = run(fakeVitest([{ code: 0, report: rep([], [A]) }]), issues, {
+    // The shard reports test outcomes only, on main too.
+    const shard = run(fakeVitest([{ code: 0, report: rep([], [A]) }]), issues, {
       GITHUB_EVENT_NAME: 'push',
     });
-    expect(r.code).toBe(1);
-    expect(r.out).toContain('over budget');
-    // A pull request only warns, so one bad day on main does not block every PR.
-    rmSync(path.join(dir, 'attempts'));
-    const pr = run(fakeVitest([{ code: 0, report: rep([], [A]) }]), issues, {
-      GITHUB_EVENT_NAME: 'pull_request',
-    });
+    expect(shard.code).toBe(0);
+    expect(shard.out).not.toContain('over budget');
+    // The budget is its own check: it fails on main's own runs ...
+    const main = run('', issues, { GITHUB_EVENT_NAME: 'push' }, 'budget');
+    expect(main.code).toBe(1);
+    expect(main.out).toContain('over budget');
+    // ... and a pull request only warns, so one bad day on main never reads as its fault.
+    const pr = run('', issues, { GITHUB_EVENT_NAME: 'pull_request' }, 'budget');
     expect(pr.code).toBe(0);
     expect(pr.out).toContain('Warning only');
+    // Within budget it passes everywhere.
+    expect(
+      run('', issues.slice(0, MAX_QUARANTINE), { GITHUB_EVENT_NAME: 'push' }, 'budget').code,
+    ).toBe(0);
   });
 
   it('an error outside any test blocks, even when the failing test is a flake', () => {
@@ -656,6 +762,126 @@ if (process.argv[2] === 'api' && process.argv[3] === 'graphql') process.stdout.w
   });
 });
 
+describe('the run subcommand against a real vitest (T14521)', () => {
+  const VITEST_BIN = path.join(
+    path.dirname(createRequire(import.meta.url).resolve('vitest/package.json')),
+    'vitest.mjs',
+  );
+  let dir;
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), 'flaky-real-vitest-'));
+    writeFileSync(
+      path.join(dir, 'vitest.config.mjs'),
+      'export default { test: { globals: true } };\n',
+    );
+    writeFileSync(
+      path.join(dir, 'broken.test.mjs'),
+      "test('broken fails', () => { throw new Error('a real failure'); });\ntest('broken other', () => {});\n",
+    );
+    writeFileSync(path.join(dir, 'fine.test.mjs'), "test('fine passes', () => {});\n");
+    // Fails on its first run only: a flake.
+    writeFileSync(
+      path.join(dir, 'flaky.test.mjs'),
+      `import { existsSync, writeFileSync } from 'node:fs';
+test('flaky once', () => {
+  const seen = ${JSON.stringify(path.join(dir, 'seen'))};
+  if (!existsSync(seen)) { writeFileSync(seen, ''); throw new Error('first run'); }
+});
+`,
+    );
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  function run(vitestArgs) {
+    const out = path.join(dir, 'flaky.json');
+    const r = spawnSync(
+      process.execPath,
+      [SCRIPT, 'run', '--log', path.join(dir, 'log'), '--report', out, '--', ...vitestArgs],
+      {
+        cwd: dir,
+        encoding: 'utf8',
+        timeout: 120_000,
+        env: {
+          ...process.env,
+          FLAKY_VITEST_COMMAND: JSON.stringify([process.execPath, VITEST_BIN, 'run']),
+          FLAKY_QUARANTINE_GH: path.join(dir, 'no-gh'),
+          GITHUB_STEP_SUMMARY: '',
+          GITHUB_EVENT_NAME: '',
+        },
+      },
+    );
+    return {
+      code: r.status,
+      out: r.stdout + r.stderr,
+      report: existsSync(out) ? JSON.parse(readFileSync(out, 'utf8')) : null,
+    };
+  }
+
+  const files = ['broken.test.mjs', 'fine.test.mjs'];
+  it.each([
+    ['--testNamePattern <pattern>', ['--testNamePattern', 'fails']],
+    ['-t <pattern>', ['-t', 'fails']],
+    ['--retry <n>', ['--retry', '2']],
+    ['--testNamePattern=<pattern>', ['--testNamePattern=fails']],
+  ])(
+    'a real failure under %s fails its re-run too and blocks, never a flake',
+    (_, opts) => {
+      const r = run(['--shard=1/1', ...opts, ...files]);
+      expect(r.out).toContain('Re-running 1 file(s)');
+      expect(r.out).toContain('failed on the re-run too');
+      expect(r.code).toBe(1);
+      expect(r.report).toBeNull();
+    },
+    120_000,
+  );
+
+  it('a real flake under -t <pattern> passes its re-run and is reported flaky', () => {
+    const r = run(['--shard=1/1', '-t', 'once', 'flaky.test.mjs', 'fine.test.mjs']);
+    expect(r.code).toBe(0);
+    expect(r.report.observations).toEqual([
+      expect.objectContaining({ kind: 'flaky', file: 'flaky.test.mjs', test: 'flaky once' }),
+    ]);
+  }, 120_000);
+
+  /** A file that throws at import on its first run, then defines `body` (T14521). */
+  function collectFailsOnce(body) {
+    writeFileSync(
+      path.join(dir, 'collect.test.mjs'),
+      `import { existsSync, writeFileSync } from 'node:fs';
+const seen = ${JSON.stringify(path.join(dir, 'collect-seen'))};
+if (!existsSync(seen)) { writeFileSync(seen, ''); throw new Error('import failed'); }
+${body}
+`,
+    );
+  }
+
+  it('a collection failure whose re-run skips every test blocks, never a flake', () => {
+    collectFailsOnce("test.skip('collect skipped', () => {});\ntest('collect other', () => {});");
+    // -t matches nothing in collect.test.mjs: the re-run executes no test there.
+    const r = run(['--shard=1/1', '-t', 'skipped', 'collect.test.mjs', 'fine.test.mjs']);
+    expect(r.out).toContain('Re-running 1 file(s)');
+    expect(r.out).toContain('failed on the re-run too');
+    expect(r.code).toBe(1);
+    expect(r.report).toBeNull();
+  }, 120_000);
+
+  it('a collection failure whose re-run passes a test is a flake', () => {
+    collectFailsOnce("test('collect passes', () => {});");
+    const r = run(['--shard=1/1', 'collect.test.mjs', 'fine.test.mjs']);
+    expect(r.code).toBe(0);
+    expect(r.report.observations).toEqual([
+      expect.objectContaining({ kind: 'flaky', file: 'collect.test.mjs', test: WHOLE_FILE }),
+    ]);
+  }, 120_000);
+
+  it('an argument the re-run cannot split blocks instead of guessing', () => {
+    const r = run(['--shard=1/1', '--sequence.shuffle', ...files]);
+    expect(r.out).toContain('could not be re-run');
+    expect(r.code).toBe(1);
+    expect(r.report).toBeNull();
+  }, 120_000);
+});
+
 describe('ci.yml wiring (T13145)', () => {
   const ci = parseYaml(
     readFileSync(path.resolve(path.dirname(SCRIPT), '../.github/workflows/ci.yml'), 'utf8'),
@@ -686,6 +912,54 @@ describe('ci.yml wiring (T13145)', () => {
         s.uses?.startsWith('actions/upload-artifact') && s.with?.name?.startsWith('flaky-report-'),
     );
     expect(upload?.if).toBe('always()');
+  });
+
+  it('runs no budget step inside a Unit Tests or Build job (T14257)', () => {
+    const budgetStep = (s) =>
+      typeof s.run === 'string' &&
+      (s.run.includes('ci-flaky-quarantine.mjs budget') ||
+        s.run.includes('check-core-bundle-budget.mjs'));
+    for (const id of ['unit-tests', 'build', 'build-verify'])
+      expect(ci.jobs[id].steps.filter(budgetStep), id).toEqual([]);
+    expect(ci.jobs['flaky-quarantine-budget'].steps.some(budgetStep)).toBe(true);
+    expect(ci.jobs['core-bundle-budget'].steps.some(budgetStep)).toBe(true);
+  });
+
+  it.each([
+    ['failure', 0],
+    ['cancelled', 0],
+    ['success', 0],
+  ])('the CI aggregate does not gate on the budget jobs (%s), but does on unit tests', (result, expected) => {
+    const aggregate = ci.jobs.ci.steps.find((step) => step.env?.NEEDS_JSON);
+    for (const budget of ['flaky-quarantine-budget', 'core-bundle-budget'])
+      expect(ci.jobs.ci.needs).toContain(budget);
+    const execute = (overrides) => {
+      const needs = Object.fromEntries(
+        ci.jobs.ci.needs.map((name) => [name, { result: overrides[name] ?? 'success' }]),
+      );
+      return spawnSync('bash', ['-e', '-o', 'pipefail', '-c', aggregate.run], {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: {
+          PATH: process.env.PATH,
+          RESULTS: Object.values(needs)
+            .map((entry) => entry.result)
+            .join(','),
+          NEEDS_JSON: JSON.stringify(needs),
+          ADVISORY_RESULT: 'success',
+          GITHUB_STEP_SUMMARY: devNull,
+        },
+      });
+    };
+    const budgets = execute({
+      'flaky-quarantine-budget': result,
+      'core-bundle-budget': result,
+    });
+    expect(budgets.status, budgets.stdout + budgets.stderr).toBe(expected);
+    if (result !== 'success') expect(budgets.stdout).toContain('Main health');
+    const tests = execute({ 'flaky-quarantine-budget': result, 'unit-tests': 'failure' });
+    expect(tests.status).toBe(1);
+    expect(tests.stdout).toContain('unit-tests');
   });
 
   it('files only from main, may write issues, and is gated by the CI aggregate', () => {

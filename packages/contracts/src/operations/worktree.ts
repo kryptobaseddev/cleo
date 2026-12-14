@@ -231,7 +231,15 @@ export type WorktreeLockSessionProbe = (sessionId: string) => WorktreeLockSessio
 export interface CreateWorktreeOptions {
   /** The task ID that will own this worktree. */
   taskId: string;
-  /** The base ref to branch from (default: current HEAD). */
+  /**
+   * The base ref to branch from (default: current HEAD). An explicit ref is
+   * resolved to a commit before anything is created and must exist
+   * (`E_WORKTREE_BASE_INVALID`); the branch is created from that sha. An
+   * existing worktree or branch for the task is reused only when its base is
+   * that commit, else `E_WORKTREE_BASE_MISMATCH` and it is left untouched.
+   *
+   * @task T14027
+   */
   baseRef?: string;
   /** Explicit branch name. Defaults to `task/<taskId>`. */
   branchName?: string;
@@ -384,7 +392,7 @@ export interface CreateWorktreeResult {
   path: string;
   /** Branch name created for this worktree (format: `task/<taskId>`). */
   branch: string;
-  /** Base ref the branch was created from. */
+  /** Base ref the branch was created from (the resolved sha for an explicit base, T14027). */
   baseRef: string;
   /** Task ID that owns this worktree. */
   taskId: string;
@@ -456,8 +464,24 @@ export interface CreateWorktreeResult {
  * @adr ADR-062
  */
 export interface DestroyWorktreeOptions {
-  /** Task ID whose worktree to destroy. */
-  taskId: string;
+  /** Task ID whose worktree to destroy. Give it or {@link worktreePath}, never both. */
+  taskId?: string;
+  /**
+   * Exact path of the worktree to destroy (T14627), for a checkout no task id
+   * names (a detached HEAD). Accepted only for a linked worktree git has
+   * registered for the repository, under the project's canonical worktree
+   * root, that no task's directory name or branch names (that one is refused
+   * with the `cleo worktree destroy <taskId>` to run); never the main
+   * checkout. Its own branch (none when detached) is the one `deleteBranch`
+   * considers. Requires {@link inUse}: without it the worktree is kept.
+   */
+  worktreePath?: string;
+  /**
+   * The process-use probe for a {@link worktreePath} destroy (T14627): the
+   * reason the worktree is in use (a process with its cwd or an open file in
+   * it), or `null` when nothing is. A throw counts as in use.
+   */
+  inUse?: (worktreePath: string) => string | null;
   /**
    * When true, delete the associated git branch after removing the worktree.
    *
@@ -475,7 +499,10 @@ export interface DestroyWorktreeOptions {
    */
   forceDeleteUnmergedBranch?: boolean;
   /**
-   * When true, force destruction even if the worktree has uncommitted changes.
+   * When true, a worktree whose content or commits are not proven preserved
+   * is archived first (an archive ref plus a patch, with a receipt) and then
+   * removed; without it such a worktree is kept (T13924). Nothing that still
+   * links into the worktree, or evidence found only there, is overridden.
    *
    * @default false
    */
@@ -496,6 +523,38 @@ export interface DestroyWorktreeOptions {
    * the worktree (T13696).
    */
   evidence?: readonly EvidenceAtom[];
+}
+
+/**
+ * One checkout read by the dependents scan (T14554): its real path, and each
+ * symlink it could link into another worktree through with the link's
+ * resolved target (`null` when the target does not resolve). `links` stays
+ * unset until a disposal needs it.
+ *
+ * @task T14554
+ */
+export interface WorktreeScannedCheckout {
+  /** The checkout's real path, or `null` when it does not resolve. */
+  real: string | null;
+  /** Its candidate symlinks, read at most once per scan. */
+  links?: ReadonlyArray<{ path: string; target: string | null }>;
+}
+
+/**
+ * A memo shared by the dry-run disposal proofs of one listing (T14554), so
+ * finding a worktree's dependents reads every other checkout once per listing
+ * instead of once per proven worktree. Honoured only by dry runs: a removal
+ * always rescans the disk.
+ *
+ * @task T14554
+ */
+export interface WorktreeDependentsScan {
+  /** The other checkouts per scanned directory and git root. */
+  checkouts: Map<string, readonly string[]>;
+  /** Each checkout read so far, by path. */
+  scanned: Map<string, WorktreeScannedCheckout>;
+  /** How many checkouts had their links read (bounded by the checkout count). */
+  linkScans: number;
 }
 
 /**
@@ -540,8 +599,8 @@ export interface WorktreeKeepMarker {
  * @task T1161
  */
 export interface DestroyWorktreeResult {
-  /** Task ID that was destroyed. */
-  taskId: string;
+  /** Task ID that was destroyed, or `null` for a path-named worktree without one (T14627). */
+  taskId: string | null;
   /** Whether the worktree directory was successfully removed. */
   worktreeRemoved: boolean;
   /** Whether the task branch was deleted. */
@@ -556,6 +615,143 @@ export interface DestroyWorktreeResult {
   hookResults?: WorktreeHookResult[];
   /** Set when the worktree was kept because something still needs its files (T13696). */
   kept?: WorktreeDisposalBlockers;
+  /** The archive a forced destroy wrote before removing unpreserved work (T13924). */
+  archive?: WorktreeArchiveReceipt;
+}
+
+/**
+ * What `createWorktree` attaches to the error it rethrows.
+ *
+ * @task T12506
+ * @task T14407
+ */
+export interface CreateWorktreeFailure {
+  /** True when the failing call itself created the worktree directory. */
+  freshWorktreeCreated: boolean;
+  /**
+   * The removal of that fresh worktree, run while the per-task lock was still
+   * held. Absent when the call created none. Callers must not clean up again:
+   * the lock is released by then, so a concurrent re-spawn may own the path.
+   */
+  cleanup?: DestroyWorktreeResult;
+}
+
+/**
+ * Receipt of a worktree archived before removal (T13924): every commit and
+ * every uncommitted change it held, as a ref in the repository and a patch on
+ * disk. Written beside the patch as `<name>.json`.
+ *
+ * @task T13924
+ */
+export interface WorktreeArchiveReceipt {
+  /** The worktree that was archived. */
+  worktreePath: string;
+  /** Owning task, when known. */
+  taskId: string | null;
+  /** The disposal that archived it. */
+  reason: string;
+  /** Branch checked out in the worktree, or `null` when detached. */
+  branch: string | null;
+  /** The worktree's HEAD commit, or `null` for an unborn branch. */
+  head: string | null;
+  /** Ref holding the archive commit, under `refs/cleo/archive/`. */
+  archiveRef: string;
+  /** Archive commit: HEAD as parent, the tracked, untracked and ignored content (bar `node_modules` and build output) as its tree. */
+  archiveSha: string;
+  /** Patch from HEAD to the archive commit (`git diff --binary`). */
+  patchPath: string;
+  /** Path of this receipt. */
+  receiptPath: string;
+  /** ISO-8601 time the archive was written. */
+  createdAt: string;
+  /** Command that restores the archive into a new worktree. */
+  restore: string;
+}
+
+/**
+ * Options for the one worktree disposal engine (T13924, `disposeWorktree`).
+ *
+ * @task T13924
+ */
+export interface DisposeWorktreeOptions {
+  /** Worktree directory to dispose. */
+  worktreePath: string;
+  /** Repository root the worktree belongs to; read from the worktree when omitted. */
+  gitRoot?: string;
+  /** Main checkout untracked and ignored content is compared against, and the archive's home; the repository's main worktree when omitted. */
+  projectRoot?: string;
+  /** Owning task, when known. */
+  taskId: string | null;
+  /** Why the worktree is disposed (audit and archive receipt). */
+  reason: string;
+  /** The task's recorded evidence atoms (T13696). */
+  evidence?: readonly EvidenceAtom[];
+  /**
+   * The project's default branch (core `getDefaultBranch`, which honours
+   * `git.defaultBranch`). When omitted: `origin/HEAD`, then `main`, `master`,
+   * `develop`, `trunk`.
+   */
+  defaultBranch?: string;
+  /**
+   * Ignored build output (the built-in output directories and the project's
+   * declared `build.outputPaths`, T14627) counts as redundant. The commit proof
+   * still applies, so the source that rebuilds it is always preserved.
+   */
+  exemptRegenerable?: boolean;
+  /**
+   * sha256 digests of the canonical worker reports CLEO stored on worker
+   * records for this checkout (T14688). With {@link exemptRegenerable}, a
+   * `temp/` holding only `cleo-worker-report.txt` counts as redundant when
+   * the file's digest is one of them; otherwise it keeps the worktree.
+   */
+  ingestedReportDigests?: readonly string[];
+  /**
+   * Archive unpreserved work, then remove (`destroy --force` only). The
+   * dependents and evidence guard still keeps the worktree.
+   */
+  force?: boolean;
+  /** Report what would happen; never write, archive or remove. */
+  dryRun?: boolean;
+  /**
+   * Decide only: run the proof and record a keep marker when the guard keeps
+   * it (as a real disposal does), but never archive or remove. Callers that
+   * act between deciding and removing (hooks, a re-check) use it.
+   */
+  probe?: boolean;
+  /**
+   * Whether something still uses the worktree (a live task lock or claim):
+   * a reason when it does, `null` when not. A probe that throws counts as in use.
+   */
+  inUse?: () => string | null;
+  /**
+   * A dependents scan shared across one listing's proofs (T14554). Used only
+   * with `dryRun`; any other disposal scans afresh.
+   */
+  dependentsScan?: WorktreeDependentsScan;
+}
+
+/**
+ * Outcome of {@link DisposeWorktreeOptions | disposeWorktree}.
+ *
+ * @task T13924
+ */
+export interface DisposeWorktreeResult {
+  /** The worktree considered. */
+  worktreePath: string;
+  /** Whether the directory is gone (a dry run reports `false`). */
+  removed: boolean;
+  /** Why it was kept, when it was; absent when removed or removable. */
+  keptReason?: string;
+  /** Set when the dependents and evidence guard kept it (T13696). */
+  kept?: WorktreeDisposalBlockers;
+  /** The preservation clause that failed, when one did (dirty, untracked, ignored content, unpreserved commits, a failed probe). */
+  unpreserved?: string;
+  /** The archive written before a forced removal. */
+  archive?: WorktreeArchiveReceipt;
+  /** Set when the removal (or the archive before it) was attempted and failed: an error, not a proof result. */
+  failed?: string;
+  /** True when a probe could not answer (a git or read error), so the worktree was kept unproven (T14274). */
+  indeterminate?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -641,9 +837,9 @@ export interface PruneWorktreesResult {
   removed: number;
   /** Absolute paths that were removed. */
   removedPaths: string[];
-  /** Number of worktrees quarantined (dirty/unpushed — preserved, not deleted). */
+  /** Number of worktrees kept because their content or commits are not proven preserved (T13924). */
   quarantined: number;
-  /** Absolute paths of quarantined worktrees. */
+  /** Absolute paths of those kept worktrees, left on disk untouched. */
   quarantinedPaths: string[];
   /** Entries that failed to remove (with reasons). */
   errors: Array<{ path: string; reason: string }>;
@@ -662,25 +858,26 @@ export interface PruneWorktreesResult {
 // ---------------------------------------------------------------------------
 
 /**
- * Mutually-exclusive worktree status category assigned by orphan-detection
- * heuristics in {@link WorktreeInfo}.
+ * Mutually-exclusive worktree status category: what the one disposal proof
+ * (`disposeWorktree`, T13924) says about the worktree (T14274).
  *
- * Resolution precedence (first match wins):
- *  1. `active` — primary worktree guard: the canonical project checkout
- *     (the directory containing `.git/`, not a `git worktree add` derivative)
- *     is ALWAYS active, regardless of merge state. Without this guard the
- *     `main` branch would classify as `merged` (it is trivially its own
- *     ancestor) and `cleo worktree prune --orphaned` would offer to delete
- *     the project root. (T9686-D)
- *  2. `locked` — git porcelain reports the worktree is locked.
- *  3. `orphan` — owning task is cancelled OR the branch has been deleted.
- *  4. `merged` — the branch is reachable from `main` (already integrated).
- *  5. `stale`  — no commits in N days AND (task=done OR no live owner).
- *  6. `active` — everything else (default).
+ * - `active` — in use: the primary checkout (T9686-D), a worktree whose task
+ *   is open, or one with no (stored) task that was active within the stale
+ *   window. Never pruned.
+ * - `redundant` — its task is done or cancelled (or it has no task and has
+ *   been idle past the stale window) and the proof holds: nothing in it would
+ *   be lost. `cleo worktree prune --orphaned` acts only on these.
+ * - `keep` — same candidacy, but the proof fails; {@link WorktreeInfo.keepReason}
+ *   names the failing clause (uncommitted changes, unpreserved commits,
+ *   something linking into it, a task lock held, …).
+ * - `unknown` — a probe could not answer (a git or read error); never redundant.
+ *
+ * Staleness is an annotation ({@link WorktreeInfo.isStale}), not a category.
  *
  * @task T9546
+ * @task T14274
  */
-export type WorktreeStatusCategory = 'active' | 'stale' | 'merged' | 'orphan' | 'locked';
+export type WorktreeStatusCategory = 'active' | 'redundant' | 'keep' | 'unknown';
 
 /**
  * Source classifier for a worktree entry.
@@ -751,7 +948,7 @@ export interface WorktreeInfo {
    * @task T9546
    */
   lockState: 'locked' | 'unlocked';
-  /** Whether the worktree is stale: no activity > N days AND (task done/cancelled OR branch merged). */
+  /** Annotation: no activity for more than the stale window AND (task done/cancelled OR branch merged). */
   isStale: boolean;
   /** Whether the branch is reachable from `main` (already integrated). */
   isMerged: boolean;
@@ -759,6 +956,8 @@ export interface WorktreeInfo {
   owningTaskStatus: string | null;
   /** Mutually-exclusive status category — see {@link WorktreeStatusCategory}. */
   statusCategory: WorktreeStatusCategory;
+  /** For `keep` and `unknown`: the proof clause that failed, or the probe that could not answer (T14274). */
+  keepReason?: string;
   /**
    * Origin of this worktree entry.
    *
@@ -785,6 +984,8 @@ export interface WorktreeInfo {
  * @task T9546
  */
 export interface ListWorktreesOpts {
+  /** Limit enrichment and disposal proofs to this task (terminal lifecycle cleanup). */
+  taskId?: string;
   /**
    * Absolute path to the project root (used to compute the project hash
    * and resolve the canonical worktrees directory).
@@ -803,6 +1004,8 @@ export interface ListWorktreesOpts {
    * @default 7
    */
   staleDays?: number;
+  /** Whether ignored build output may be regenerated (default: true; T14627: merged or not, the commit proof holds). */
+  exemptRegenerable?: boolean;
 }
 
 /**
@@ -1018,6 +1221,83 @@ export interface ForceUnlockWorktreeResult {
 }
 
 // ---------------------------------------------------------------------------
+// Preserve worker reports (T14694)
+// ---------------------------------------------------------------------------
+
+/**
+ * Options for `preserveWorkerReports` — the SDK primitive behind
+ * `cleo worktree preserve-reports`.
+ *
+ * @task T14694
+ */
+export interface PreserveWorkerReportsOpts {
+  /** Absolute path to the project root whose worktrees are scanned. */
+  projectRoot: string;
+  /** Report what would be preserved; write nothing. */
+  dryRun?: boolean;
+  /** Agent identity recorded on each attachment ref. */
+  actor?: string;
+}
+
+/**
+ * What happened to one worktree's `temp/cleo-worker-report.txt`.
+ *
+ * - `preserved` — stored as a blob attachment on its task (or would be, on a dry run).
+ * - `already-preserved` — CLEO already held these exact bytes for the task.
+ * - `skipped` — not stored; {@link PreservedWorkerReport.reason} says why.
+ *
+ * @task T14694
+ */
+export type PreservedWorkerReportStatus = 'preserved' | 'already-preserved' | 'skipped';
+
+/**
+ * One worktree's report outcome from `preserveWorkerReports`.
+ *
+ * @task T14694
+ */
+export interface PreservedWorkerReport {
+  /** Absolute worktree path. */
+  worktreePath: string;
+  /** Owning task, from the worktree directory name; `null` when it names none. */
+  taskId: string | null;
+  /** Outcome. */
+  status: PreservedWorkerReportStatus;
+  /** sha256 of the report bytes. */
+  sha256: string;
+  /** Report size in bytes. */
+  size: number;
+  /** Attachment holding the bytes, once stored. */
+  attachmentId?: string;
+  /** Why the report was skipped (`unknown task` when the task store lacks the task). */
+  reason?: string;
+  /**
+   * Set when identical bytes were already stored from another worktree: the
+   * shared, content-addressed row keeps that worktree in its description, so
+   * this worktree is recorded only by this entry and its task ref.
+   */
+  note?: string;
+}
+
+/**
+ * Result of `preserveWorkerReports`. Nothing is ever deleted: disposal stays
+ * with `cleo worktree prune`.
+ *
+ * @task T14694
+ */
+export interface PreserveWorkerReportsResult {
+  /** One entry per worktree holding a worker report. */
+  reports: PreservedWorkerReport[];
+  /** Reports stored by this run (or that a dry run would store). */
+  preservedCount: number;
+  /** Reports CLEO already held. */
+  alreadyPreservedCount: number;
+  /** Reports not stored. */
+  skippedCount: number;
+  /** Whether {@link PreserveWorkerReportsOpts.dryRun} was set. */
+  dryRun: boolean;
+}
+
+// ---------------------------------------------------------------------------
 // Adopt operation (T9804 — Claude Code Agent isolation:worktree bridge)
 // ---------------------------------------------------------------------------
 
@@ -1089,4 +1369,81 @@ export interface AdoptWorktreeResult {
    * `skipped` when the adopting project has none to copy.
    */
   projectInfo: 'seeded' | 'present' | 'skipped';
+}
+
+/**
+ * Options for `cleanupMergedWork` (T14142): remove what merged work left
+ * behind, after proving each item redundant.
+ *
+ * @task T14142
+ */
+export interface MergedCleanupOpts {
+  /** Project root (the main checkout; its hash names the canonical worktree root). */
+  projectRoot: string;
+  /**
+   * Tasks whose work merged (the sweep's merged PR, or a release's tasks).
+   * Either way a task is in scope only while stored `done` or `cancelled`:
+   * an open task (more PRs to come) keeps its worktree and branches.
+   */
+  taskIds?: readonly string[];
+  /** List everything without deleting. Default `true`: deleting is opt-in. */
+  dryRun?: boolean;
+  /** Also delete merged task branches on `origin`. Default `true`. */
+  remote?: boolean;
+  /**
+   * Before removing a merged worktree, commit its uncommitted work and push
+   * every commit on no remote to rescue/<lane>/<task>; a failed push keeps
+   * it. A rescued (or squash-merged, fully pushed) worktree then counts as
+   * merged. Default false (T14803).
+   */
+  rescue?: boolean;
+  /** Lane name in rescue branches; defaults to the project folder name (T14803). */
+  lane?: string;
+}
+
+/**
+ * One item the cleanup considered: removed (or, on a dry run, removable), or
+ * kept with the reason.
+ *
+ * @task T14142
+ */
+export interface MergedCleanupItem {
+  /** Worktree or nested-copy path, or branch name. */
+  target: string;
+  /** Owning task, when the target names one. */
+  taskId: string | null;
+  /** Branch tip (branches only): what a restore pushes back. */
+  sha?: string;
+  /** True when removed (dry run: when it would be removed). */
+  removed: boolean;
+  /** Why it was kept, or what proved it redundant. */
+  reason: string;
+  /** Bytes on disk (worktrees and nested copies; 0 for branches). */
+  bytes: number;
+}
+
+/**
+ * Result of `cleanupMergedWork` (T14142).
+ *
+ * @task T14142
+ */
+export interface MergedCleanupResult {
+  /** Whether nothing was deleted. */
+  dryRun: boolean;
+  /** The default branch merges were proven against (`origin/<name>`). */
+  base: string;
+  /** Canonical task worktrees. */
+  worktrees: MergedCleanupItem[];
+  /** Local `task/*` branches. */
+  localBranches: MergedCleanupItem[];
+  /** `origin` `task/*` branches. */
+  remoteBranches: MergedCleanupItem[];
+  /** Repository copies nested inside worktrees. */
+  nestedCopies: MergedCleanupItem[];
+  /** Bytes removed (dry run: that would be removed). */
+  bytesReclaimed: number;
+  /** Why nothing was considered (the fetch failed, no base branch); absent when it ran. */
+  skippedReason?: string;
+  /** Unsaved work pushed to a rescue branch before removal (T14803). */
+  rescued?: { taskId: string; worktreePath: string; branch: string; note?: string }[];
 }

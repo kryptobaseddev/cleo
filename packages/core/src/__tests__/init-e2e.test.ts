@@ -15,9 +15,16 @@ import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/p
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { loadConfig, setConfigValue } from '../config.js';
 import { CLEO_HOOK_NAMES, defaultTemplatesDir } from '../git/hooks-install.js';
 import { initProject } from '../init.js';
+import {
+  getCleoCantWorkflowsDir,
+  getCleoGlobalRecipesDir,
+  getCleoPiExtensionsDir,
+} from '../paths.js';
 import { showSequence } from '../sequence/index.js';
+import { resolveHierarchyPolicy } from '../tasks/hierarchy-policy.js';
 
 async function fileExists(path: string): Promise<boolean> {
   try {
@@ -85,10 +92,41 @@ describe('E2E: cleo init in fresh project (T4694)', () => {
     }
   });
 
+  it('does not scaffold the CleoOS hub into the global home (T13994, ADR-098)', async () => {
+    const cleoHome = join(testDir, 'cleo-home');
+    const saved = process.env['CLEO_HOME'];
+    process.env['CLEO_HOME'] = cleoHome;
+    try {
+      const result = await initProject({ name: 'test-project' });
+      expect(result.created.some((entry) => entry.startsWith('cleoos-hub'))).toBe(false);
+      for (const dir of [
+        getCleoPiExtensionsDir(),
+        getCleoCantWorkflowsDir(),
+        getCleoGlobalRecipesDir(),
+      ]) {
+        expect(dir.startsWith(cleoHome), dir).toBe(true);
+        expect(existsSync(dir), dir).toBe(false);
+      }
+    } finally {
+      if (saved === undefined) delete process.env['CLEO_HOME'];
+      else process.env['CLEO_HOME'] = saved;
+    }
+  });
+
   it('creates .cleo/ directory', async () => {
     const result = await initProject({ name: 'test-project' });
     expect(result.initialized).toBe(true);
     expect(existsSync(join(testDir, '.cleo'))).toBe(true);
+  });
+
+  it('tells a new user the first step is the root saga (T14186)', async () => {
+    const { ROOT_SAGA_COMMAND } = await import('../tasks/add.js');
+    const result = await initProject({ name: 'test-project' });
+    expect(result.nextSteps?.some((step) => step.command === ROOT_SAGA_COMMAND)).toBe(true);
+    // No step may name a command the CLI refuses on a fresh project.
+    expect(result.nextSteps?.some((step) => /^cleo add (?!.*--parent)/.test(step.command))).toBe(
+      false,
+    );
   });
 
   it('creates tasks.db (SQLite database)', async () => {
@@ -131,7 +169,21 @@ describe('E2E: cleo init in fresh project (T4694)', () => {
     expect(content.output.defaultFormat).toBe('json');
     expect(content.hierarchy).toBeDefined();
     expect(content.hierarchy.maxDepth).toBe(3);
-    expect(content.hierarchy.maxSiblings).toBe(0);
+    expect(content.hierarchy).not.toHaveProperty('maxSiblings');
+    expect(content.hierarchy).not.toHaveProperty('maxActiveSiblings');
+    expect((await loadConfig(testDir)).hierarchy).toMatchObject({
+      maxSiblings: 0,
+      maxActiveSiblings: 0,
+    });
+  });
+
+  it('applies human-cognitive caps when selected after init', async () => {
+    await initProject({ name: 'test-project' });
+    await setConfigValue('hierarchy.enforcementProfile', 'human-cognitive', testDir);
+    expect(resolveHierarchyPolicy(await loadConfig(testDir))).toMatchObject({
+      maxSiblings: 7,
+      maxActiveSiblings: 3,
+    });
   });
 
   it('initializes sequence state in SQLite metadata', async () => {

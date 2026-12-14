@@ -1,11 +1,31 @@
 {
   "name": "@cleocode/worktree",
-  "version": "2026.10.13",
+  "version": "2026.12.3",
   "private": false,
   "type": "module",
   "description": "Native CLEO worktree backend SDK",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./worktree-locate.js": {
+      "types": "./dist/worktree-locate.d.ts",
+      "import": "./dist/worktree-locate.js",
+      "default": "./dist/worktree-locate.js"
+    },
+    "./worktree-pnpm.js": {
+      "types": "./dist/worktree-pnpm.d.ts",
+      "import": "./dist/worktree-pnpm.js",
+      "default": "./dist/worktree-pnpm.js"
+    },
+    "./native/*": "./native/*",
+    "./dist/*": "./dist/*",
+    "./package.json": "./package.json"
+  },
   "files": [
     "dist/",
     "native/",

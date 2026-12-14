@@ -1,0 +1,15 @@
+{
+  "files": [
+    "docs/adr/ADR-068-per-worktree-handoff.md",
+    "docs/adr/ADR-072-nexus-db-split.md",
+    "docs/adr/ADR-076-canonical-docs-ssot.md",
+    "docs/adr/ADR-077-worktreeinclude-canonical-location.md",
+    "docs/adr/ADR-078-boundary-registry.md",
+    "docs/adr/ADR-086-nested-nexus-disposition.md",
+    "docs/adr/ADR-087-worktree-ffi-topology.md",
+    "docs/adr/ADR-088-pm-core-v2-workgraph-relations-completion-criteria.md",
+    "docs/adr/ADR-088-release-pipeline-coherence.md",
+    "docs/adr/ADR-089-cleo-daemon-native-dispatch.md",
+    "docs/adr/ADR-097-goal-protocol-ocg-runtime.md"
+  ]
+}

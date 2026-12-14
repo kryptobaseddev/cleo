@@ -26,7 +26,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { getBrainNativeDb } from '../store/memory-sqlite.js';
+import { getEmbeddingProvider } from './brain-embedding.js';
 
 // ============================================================================
 // Constants
@@ -72,8 +72,12 @@ export interface EmbeddableObservation {
 
 /** Options for {@link computeSurprisalScore}. */
 export interface SurprisalOptions {
-  /** Inject a DatabaseSync for testing. */
-  db?: DatabaseSync | null;
+  /**
+   * The project's brain store. Required: the caller resolves it for its own
+   * project; an ambient lookup is null (or another project's store) when more
+   * than one project is open, e.g. in the daemon (T13066). `null` degrades.
+   */
+  db: DatabaseSync | null;
   /** Project root (used to scope prior observations). */
   project?: string | null;
   /** Peer ID for memory isolation. Default 'global'. */
@@ -168,10 +172,17 @@ function fetchPriorEmbeddings(
        JOIN brain_observations o ON o.id = e.id
        WHERE e.id != ?
          AND e.embedding IS NOT NULL
+         AND e.model = ?
+         AND o.invalid_at IS NULL
        ORDER BY o.created_at DESC
        LIMIT ?`,
     )
-    .all(excludeObsId, MAX_PRIOR_EMBEDDINGS) as unknown as RawEmbeddingRow[];
+    // Only vectors of the current model are comparable (T13740).
+    .all(
+      excludeObsId,
+      getEmbeddingProvider()?.model ?? '',
+      MAX_PRIOR_EMBEDDINGS,
+    ) as unknown as RawEmbeddingRow[];
 
   return rows
     .filter((r) => r.embedding !== null && r.embedding.byteLength > 0)
@@ -198,17 +209,16 @@ function fetchPriorEmbeddings(
  * returns NEUTRAL_SURPRISAL (0.5) with a console.warn, never throws.
  *
  * @param observation - The observation to score (must include embedding if available).
- * @param options     - Scope, db injection for tests.
+ * @param options     - Scope and the project's brain store.
  * @returns SurprisalResult with score and diagnostics.
  *
  * @task T1146
  */
 export function computeSurprisalScore(
   observation: EmbeddableObservation,
-  options: SurprisalOptions = {},
+  options: SurprisalOptions,
 ): SurprisalResult {
-  const { db: injectedDb, project = null, peerId = 'global' } = options;
-  const nativeDb = injectedDb !== undefined ? injectedDb : getBrainNativeDb();
+  const { db: nativeDb, project = null, peerId = 'global' } = options;
 
   // Graceful degrade: no observation embedding
   if (!observation.embedding || observation.embedding.length === 0) {
@@ -305,14 +315,14 @@ export function computeSurprisalScore(
  * by the dreamer first (bypass normal rate limit).
  *
  * @param observations - Batch to score.
- * @param options      - Scope, db injection.
+ * @param options      - Scope and the project's brain store.
  * @returns Sorted array with highest surprisal first.
  *
  * @task T1146
  */
 export function computeSurprisalBatch(
   observations: EmbeddableObservation[],
-  options: SurprisalOptions = {},
+  options: SurprisalOptions,
 ): SurprisalResult[] {
   const results = observations.map((obs) => computeSurprisalScore(obs, options));
   return results.sort((a, b) => b.score - a.score);

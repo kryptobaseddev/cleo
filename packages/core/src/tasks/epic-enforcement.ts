@@ -28,7 +28,7 @@
  * @epic T056
  */
 
-import type { DataAccessor, Task } from '@cleocode/contracts';
+import type { CleoConfig, DataAccessor, Task } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { loadConfig } from '../config.js';
 import { CleoError } from '../errors.js';
@@ -85,6 +85,51 @@ export async function getLifecycleMode(cwd?: string): Promise<LifecycleMode> {
   if (process.env.VITEST) return 'off';
   const config = await loadConfig(cwd);
   return config.lifecycle?.mode ?? 'strict';
+}
+
+/**
+ * Read `lifecycle.stageGate` from config. Falls back to "off" when unset: the
+ * pipeline-stage checks (child stage ceiling, epic stage advancement, and the
+ * parent-epic check in `completeTaskStrict`) are opt-in, because together they
+ * can strand an epic's children (T13969). `lifecycle.mode` keeps governing
+ * epic creation and evidence strictness.
+ *
+ * @remarks
+ * In VITEST environments, returns "off" like {@link getLifecycleMode}.
+ *
+ * @param cwd - Working directory for config resolution
+ * @returns The resolved stage-gate mode
+ *
+ * @example
+ * ```ts
+ * const mode = await getStageGateMode();
+ * // => 'off' unless lifecycle.stageGate is set
+ * ```
+ *
+ * @task T13970
+ */
+export async function getStageGateMode(cwd?: string): Promise<LifecycleMode> {
+  if (process.env.VITEST) return 'off';
+  return stageGateModeFrom(await loadConfig(cwd));
+}
+
+/**
+ * Resolve `lifecycle.stageGate` from an already-loaded config: the one place
+ * the "unset means off" default lives. {@link getStageGateMode} and
+ * `completeTaskStrict` (which has its config loaded already) both use it.
+ *
+ * @param config - Loaded CLEO config (only `lifecycle` is read).
+ * @returns The stage-gate mode, `off` when unset.
+ *
+ * @example
+ * ```ts
+ * stageGateModeFrom({ lifecycle: { mode: 'strict' } }); // => 'off'
+ * ```
+ *
+ * @task T13970
+ */
+export function stageGateModeFrom(config: Pick<CleoConfig, 'lifecycle'>): LifecycleMode {
+  return config.lifecycle?.stageGate ?? 'off';
 }
 
 // =============================================================================
@@ -204,7 +249,7 @@ export async function validateChildStageCeiling(
   accessor: DataAccessor,
   cwd?: string,
 ): Promise<EpicEnforcementResult> {
-  const mode = await getLifecycleMode(cwd);
+  const mode = await getStageGateMode(cwd);
   if (mode === 'off') return { valid: true };
 
   const epic = await accessor.loadSingleTask(options.epicId);
@@ -275,6 +320,58 @@ export async function findEpicAncestor(
 // =============================================================================
 
 /**
+ * The epic's unfinished children that sit at `stage` (T14300): while any
+ * does, the epic cannot advance past `stage` under `lifecycle.stageGate`.
+ *
+ * @param epicId - The epic.
+ * @param stage - Its current pipeline stage.
+ * @param accessor - DataAccessor for task lookups.
+ * @returns Their ids.
+ * @task T14300
+ */
+export async function epicStageBlockers(
+  epicId: string,
+  stage: string,
+  accessor: DataAccessor,
+): Promise<string[]> {
+  return (await accessor.getChildren(epicId))
+    .filter(
+      (child) =>
+        child.status !== 'done' &&
+        child.status !== 'cancelled' &&
+        child.status !== 'archived' &&
+        child.pipelineStage === stage,
+    )
+    .map((child) => child.id);
+}
+
+/**
+ * The remedy for a child refused by the strict stage gate (T14300): when no
+ * unfinished child sits at the epic's stage, advancing the epic works, so
+ * name that command; otherwise the gate and the epic's own advance refuse each
+ * other, and only the owner's `lifecycle.stageGate` decision clears it.
+ *
+ * @param taskId - The child that could not complete.
+ * @param epicId - Its epic.
+ * @param epicStage - The epic's stage.
+ * @param blockers - {@link epicStageBlockers} of the epic at that stage.
+ * @returns A remedy that runs as written.
+ * @task T14300
+ */
+export function stageGateRemedy(
+  taskId: string,
+  epicId: string,
+  epicStage: string,
+  blockers: readonly string[],
+): string {
+  // T13970: a hit means someone chose strict; never tell the agent to undo it.
+  const escalate = `report the epic to your lead or the owner with cleo show ${epicId}; they decide on lifecycle.stageGate, so do not change that setting yourself.`;
+  if (blockers.length === 0)
+    return `Advance the epic, then complete ${taskId} again: cleo update ${epicId} --pipeline-stage implementation. If advancing it is not yours to do, ${escalate}`;
+  return `Epic ${epicId} cannot advance either: its children ${blockers.join(', ')} are still at '${epicStage}', and lifecycle.stageGate=strict blocks them until it does. Only the owner clears this: ${escalate}`;
+}
+
+/**
  * Validate that an epic can advance its pipeline stage.
  *
  * An epic is **blocked** from advancing to a later stage when it has at least
@@ -320,7 +417,7 @@ export async function validateEpicStageAdvancement(
   accessor: DataAccessor,
   cwd?: string,
 ): Promise<EpicEnforcementResult> {
-  const mode = await getLifecycleMode(cwd);
+  const mode = await getStageGateMode(cwd);
   if (mode === 'off') return { valid: true };
 
   const { epicId, currentStage, newStage } = options;
@@ -338,18 +435,10 @@ export async function validateEpicStageAdvancement(
     return { valid: true };
   }
 
-  // Find all children whose stage equals the current epic stage and are not done
-  const children = await accessor.getChildren(epicId);
-  const blockers = children.filter((child) => {
-    if (child.status === 'done' || child.status === 'cancelled' || child.status === 'archived') {
-      return false;
-    }
-    return child.pipelineStage === currentStage;
-  });
-
+  const blockers = await epicStageBlockers(epicId, currentStage, accessor);
   if (blockers.length === 0) return { valid: true };
 
-  const blockerIds = blockers.map((t) => t.id).join(', ');
+  const blockerIds = blockers.join(', ');
   const message =
     `Epic ${epicId} cannot advance from "${currentStage}" to "${newStage}" — ` +
     `${blockers.length} child task(s) are still in-flight at stage "${currentStage}": ${blockerIds}. ` +

@@ -7,7 +7,14 @@
  * @epic T1041
  */
 
+import { execFileSync } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { CleoError } from '../../errors.js';
 
 // ─── Module mocks (hoisted) ───────────────────────────────────────────────────
 
@@ -28,6 +35,34 @@ vi.mock('llmtxt/graph', () => ({
 vi.mock('../../store/blob-ops.js', () => ({
   blobList: vi.fn(),
   blobRead: vi.fn(),
+}));
+
+const conduitHistoryMocks = vi.hoisted(() => ({
+  resolveConduitDocUid: vi.fn(async () => null),
+  listConduitAttachmentVersions: vi.fn(async () => []),
+  findConduitAttachmentByUid: vi.fn(async () => null),
+}));
+
+vi.mock('../../store/conduit-doc-history.js', () => ({
+  resolveConduitDocUid: conduitHistoryMocks.resolveConduitDocUid,
+  listConduitAttachmentVersions: conduitHistoryMocks.listConduitAttachmentVersions,
+  findConduitAttachmentByUid: conduitHistoryMocks.findConduitAttachmentByUid,
+}));
+
+const attachmentStoreMocks = vi.hoisted(() => ({
+  findBySlug: vi.fn(),
+  listRefs: vi.fn(async () => []),
+  getMetadata: vi.fn(async () => null),
+  listByOwner: vi.fn(async () => []),
+}));
+
+vi.mock('../../store/attachment-store.js', () => ({
+  createAttachmentStore: () => ({
+    findBySlug: attachmentStoreMocks.findBySlug,
+    listRefs: attachmentStoreMocks.listRefs,
+    getMetadata: attachmentStoreMocks.getMetadata,
+    listByOwner: attachmentStoreMocks.listByOwner,
+  }),
 }));
 
 vi.mock('../../paths.js', () => ({
@@ -56,6 +91,9 @@ const mockBlobs = [
   { name: 'spec.md', sha256: 'aabb', sizeBytes: 1024, mimeType: 'text/markdown', uploadedAt: 1000 },
   { name: 'design.png', sha256: 'ccdd', sizeBytes: 4096, mimeType: 'image/png', uploadedAt: 2000 },
 ];
+
+/** Slug used by the T13727 conduit-routing tests below. */
+const SLUG_FOR_CONDUIT_TEST = 't13727-conduit-doc';
 
 // ─── searchDocs ───────────────────────────────────────────────────────────────
 
@@ -260,7 +298,18 @@ describe('rankDocs', () => {
 
 describe('listDocVersions', () => {
   beforeEach(() => {
+    vi.mocked(blobOps.blobList).mockClear();
     vi.mocked(blobOps.blobList).mockResolvedValue(mockBlobs);
+    attachmentStoreMocks.findBySlug.mockReset();
+    attachmentStoreMocks.findBySlug.mockResolvedValue(null);
+    attachmentStoreMocks.listRefs.mockReset();
+    attachmentStoreMocks.listRefs.mockResolvedValue([]);
+    conduitHistoryMocks.resolveConduitDocUid.mockReset();
+    conduitHistoryMocks.resolveConduitDocUid.mockResolvedValue(null);
+    conduitHistoryMocks.listConduitAttachmentVersions.mockReset();
+    conduitHistoryMocks.listConduitAttachmentVersions.mockResolvedValue([]);
+    conduitHistoryMocks.findConduitAttachmentByUid.mockReset();
+    conduitHistoryMocks.findConduitAttachmentByUid.mockResolvedValue(null);
   });
 
   it('returns all blobs when no name filter given', async () => {
@@ -270,6 +319,7 @@ describe('listDocVersions', () => {
     expect(result.nameFilter).toBeUndefined();
     expect(result.versions).toHaveLength(2);
     expect(result.versions[0].sha256).toBe('aabb');
+    expect(attachmentStoreMocks.findBySlug).not.toHaveBeenCalled();
   });
 
   it('filters by name when name option provided', async () => {
@@ -286,6 +336,170 @@ describe('listDocVersions', () => {
     const result = await listDocVersions({ ownerId: 'T999' });
 
     expect(result.versions).toHaveLength(0);
+  });
+
+  it('throws E_NOT_FOUND when the arg is neither an owner with blobs nor a known slug (T13725)', async () => {
+    vi.mocked(blobOps.blobList).mockResolvedValue([]);
+    attachmentStoreMocks.findBySlug.mockResolvedValue(null);
+
+    const err = await listDocVersions({ ownerId: 't999-no-such-doc' }).catch((e: Error) => e);
+
+    expect(err).toBeInstanceOf(CleoError);
+    expect((err as CleoError).code).toBe(ExitCode.NOT_FOUND);
+    expect(err.message).toContain("no doc or owner found for 't999-no-such-doc'");
+  });
+
+  it('resolves a doc slug to its owning task and lists that owner’s blobs (T13725)', async () => {
+    vi.mocked(blobOps.blobList).mockImplementation((ownerId: string) =>
+      Promise.resolve(ownerId === 'T777' ? mockBlobs : []),
+    );
+    attachmentStoreMocks.findBySlug.mockResolvedValue({
+      metadata: { id: 'att-doc-1' },
+      slug: 't777-my-doc',
+    });
+    attachmentStoreMocks.listRefs.mockResolvedValue([{ ownerType: 'task', ownerId: 'T777' }]);
+
+    const result = await listDocVersions({ ownerId: 't777-my-doc' });
+
+    expect(result.ownerId).toBe('T777');
+    expect(result.versions).toHaveLength(2);
+    expect(result.versions[0].sha256).toBe('aabb');
+  });
+
+  it('returns an empty list when the slug resolves to a doc whose owners have no mirrored blobs (T13725)', async () => {
+    vi.mocked(blobOps.blobList).mockResolvedValue([]);
+    attachmentStoreMocks.findBySlug.mockResolvedValue({
+      metadata: { id: 'att-doc-2' },
+      slug: 't778-legacy-doc',
+    });
+    attachmentStoreMocks.listRefs.mockResolvedValue([{ ownerType: 'task', ownerId: 'T778' }]);
+
+    const result = await listDocVersions({ ownerId: 't778-legacy-doc' });
+
+    expect(result.ownerId).toBe('t778-legacy-doc');
+    expect(result.versions).toHaveLength(0);
+  });
+
+  it('prefers conduit history over the manifest when the slug has conduit version rows (T13727)', async () => {
+    const conduitRows = [
+      {
+        uid: 'v-3',
+        contentHash: 'hash-v3',
+        versionNumber: 1,
+        originalSize: 30,
+        createdAt: '2026-10-16T10:00:00.000Z',
+        slug: null,
+      },
+      {
+        uid: 'v-2',
+        contentHash: 'hash-v2',
+        versionNumber: 2,
+        originalSize: 20,
+        createdAt: '2026-10-15T10:00:00.000Z',
+        slug: SLUG_FOR_CONDUIT_TEST,
+      },
+      {
+        uid: 'v-1',
+        contentHash: 'hash-v1',
+        versionNumber: 1,
+        originalSize: 10,
+        createdAt: '2026-10-14T10:00:00.000Z',
+        slug: SLUG_FOR_CONDUIT_TEST,
+      },
+    ];
+    conduitHistoryMocks.resolveConduitDocUid.mockResolvedValue('doc-uid-1');
+    conduitHistoryMocks.findConduitAttachmentByUid.mockResolvedValue({
+      uid: 'doc-uid-1',
+      slug: SLUG_FOR_CONDUIT_TEST,
+    });
+    conduitHistoryMocks.listConduitAttachmentVersions.mockResolvedValue(conduitRows);
+    // The manifest ALSO has entries for this arg — conduit must win.
+    vi.mocked(blobOps.blobList).mockImplementation((ownerId: string) =>
+      Promise.resolve(ownerId === SLUG_FOR_CONDUIT_TEST ? mockBlobs : []),
+    );
+
+    const result = await listDocVersions({ ownerId: SLUG_FOR_CONDUIT_TEST });
+
+    expect(result.ownerId).toBe(SLUG_FOR_CONDUIT_TEST);
+    // Newest createdAt first; every version listed with its content hash.
+    expect(result.versions.map((v) => v.sha256)).toEqual(['hash-v3', 'hash-v2', 'hash-v1']);
+    expect(result.versions.map((v) => v.docVersion)).toEqual([1, 2, 1]);
+    // Read-time display ordinals 1..N (chronological, uid tiebreak) — the
+    // stored ordinals repeat across the seam (1,2,1) but the display cannot.
+    expect(result.versions.map((v) => v.version)).toEqual([3, 2, 1]);
+    expect(result.versions.map((v) => v.storedVersionNumber)).toEqual([1, 2, 1]);
+    for (const entry of result.versions) {
+      expect(entry.name).toBe(SLUG_FOR_CONDUIT_TEST);
+      expect(entry.attachmentId).toBe(entry.sha256);
+    }
+    expect(blobOps.blobList).not.toHaveBeenCalled();
+  });
+
+  it('honours --name against the conduit doc slug (T13727)', async () => {
+    conduitHistoryMocks.resolveConduitDocUid.mockResolvedValue('doc-uid-1');
+    conduitHistoryMocks.findConduitAttachmentByUid.mockResolvedValue({
+      uid: 'doc-uid-1',
+      slug: SLUG_FOR_CONDUIT_TEST,
+    });
+    conduitHistoryMocks.listConduitAttachmentVersions.mockResolvedValue([
+      {
+        uid: 'v-3',
+        contentHash: 'hash-v3',
+        versionNumber: 1,
+        originalSize: 30,
+        createdAt: '2026-10-16T10:00:00.000Z',
+        slug: null,
+      },
+    ]);
+
+    const miss = await listDocVersions({ ownerId: SLUG_FOR_CONDUIT_TEST, name: 'other.md' });
+    expect(miss.versions).toHaveLength(0);
+    expect(miss.nameFilter).toBe('other.md');
+
+    const hit = await listDocVersions({
+      ownerId: SLUG_FOR_CONDUIT_TEST,
+      name: SLUG_FOR_CONDUIT_TEST,
+    });
+    expect(hit.versions).toHaveLength(1);
+  });
+
+  it('falls back to the manifest when the doc has a conduit row but zero version rows (T13727)', async () => {
+    conduitHistoryMocks.resolveConduitDocUid.mockResolvedValue('doc-uid-1');
+    conduitHistoryMocks.findConduitAttachmentByUid.mockResolvedValue({
+      uid: 'doc-uid-1',
+      slug: 't779-adopted-no-history',
+    });
+    conduitHistoryMocks.listConduitAttachmentVersions.mockResolvedValue([]);
+    vi.mocked(blobOps.blobList).mockImplementation((ownerId: string) =>
+      Promise.resolve(ownerId === 'T779' ? mockBlobs : []),
+    );
+    attachmentStoreMocks.findBySlug.mockResolvedValue({
+      metadata: { id: 'att-doc-3' },
+      slug: 't779-adopted-no-history',
+    });
+    attachmentStoreMocks.listRefs.mockResolvedValue([{ ownerType: 'task', ownerId: 'T779' }]);
+
+    const result = await listDocVersions({ ownerId: 't779-adopted-no-history' });
+
+    expect(result.ownerId).toBe('T779');
+    expect(result.versions).toHaveLength(2);
+    // Manifest-fallback entries carry no stored version sequence — the
+    // display/stored ordinal fields are honestly absent, not fabricated.
+    for (const entry of result.versions) {
+      expect(entry.version).toBeUndefined();
+      expect(entry.storedVersionNumber).toBeUndefined();
+    }
+  });
+
+  it('falls back to the manifest when conduit resolution fails (T13727)', async () => {
+    conduitHistoryMocks.resolveConduitDocUid.mockRejectedValue(new Error('store unreachable'));
+
+    const slugResult = await listDocVersions({ ownerId: SLUG_FOR_CONDUIT_TEST });
+
+    // The manifest lists the arg verbatim (it owns blobs in this mock); the
+    // command must not fail because the store was unreachable.
+    expect(slugResult.versions).toHaveLength(2);
+    expect(slugResult.versions[0]!.sha256).toBe('aabb');
   });
 });
 
@@ -376,6 +590,93 @@ describe('publishDocs', () => {
         toPath: '../../escape.md',
       }),
     ).rejects.toThrow(/outside projectRoot/);
+  });
+
+  // T13919 / T12583 — dry-run and execute run the same checks and refuse an
+  // outside-root destination with the same typed code; nothing is created.
+  it('T13919: dry-run and execute refuse an outside-root destination alike, creating nothing', async () => {
+    const outside = join(tmpdir(), `cleo-t13919-${process.pid}-${Date.now()}`, 'admin', 'x.md');
+    for (const dryRun of [true, false]) {
+      const err = await publishDocs({ ownerId: 'T123', toPath: outside, dryRun }).catch(
+        (e: unknown) => e,
+      );
+      expect(err, `dryRun=${dryRun}`).toMatchObject({
+        name: 'CleoError',
+        code: 6,
+        message: expect.stringMatching(/outside projectRoot/),
+        fix: expect.stringMatching(/registered canonical task worktree/),
+      });
+      expect(String((err as Error).message)).not.toMatch(/allowOutsideRoot/);
+      expect(existsSync(dirname(dirname(outside))), `dryRun=${dryRun}`).toBe(false);
+    }
+  });
+
+  it('T14081: a linked non-canonical worktree is refused naming the canonical path and both routes', async () => {
+    // An empty GIT_DIR is invalid on Linux git: inherit the environment as
+    // publish-smoke's T13376 fixture does, from a realpath'd temp root.
+    const root = realpathSync(await mkdtemp(join(tmpdir(), 'cleo-t14081-root-')));
+    const linked = `${root}-linked`;
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+      git(root, 'init', '-q');
+      git(
+        root,
+        '-c',
+        'user.email=t@t',
+        '-c',
+        'user.name=t',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-q',
+        '--allow-empty',
+        '-m',
+        'init',
+      );
+      git(root, 'worktree', 'add', '-q', linked);
+      for (const dryRun of [true, false]) {
+        const err = await publishDocs({
+          ownerId: 'T123',
+          toPath: join(linked, 'docs', 'x.md'),
+          projectRoot: root,
+          dryRun,
+        }).catch((e: unknown) => e);
+        expect(err, `dryRun=${dryRun}`).toMatchObject({
+          code: 6,
+          message: expect.stringMatching(
+            /linked worktree .*only the canonical CLEO worktree path .*T13376/,
+          ),
+          fix: expect.stringMatching(
+            /Only canonical CLEO worktrees are publication targets \(T13376\).*store's project root.*CLEO-created worktree \(cleo orchestrate spawn/,
+          ),
+        });
+        expect(existsSync(join(linked, 'docs')), `dryRun=${dryRun}`).toBe(false);
+      }
+    } finally {
+      await rm(linked, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('T13919: a dry run inside the root reports what would be written and writes nothing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cleo-t13919-root-'));
+    try {
+      const result = await publishDocs({
+        ownerId: 'T123',
+        toPath: 'docs/out/spec.md',
+        projectRoot: root,
+        dryRun: true,
+      });
+      expect(result).toMatchObject({
+        dryRun: true,
+        relativePath: join('docs', 'out', 'spec.md'),
+        bytes: 5,
+      });
+      expect(existsSync(join(root, 'docs'))).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   // ── T11042 regression: publish default selects latest owner version ────────

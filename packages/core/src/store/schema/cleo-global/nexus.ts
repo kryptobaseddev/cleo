@@ -61,16 +61,24 @@
  * @epic T11245 · T11535 (nexus residency)
  * @saga T11242
  * @see ../cleo-project/nexus-graph.ts (the PROJECT-scope home of the 4 graph tables)
- * @see docs/migration/sqlite-schema-canonical.md §1 (D1″ · global counts) · §4 · §5b
- * @see docs/migration/sqlite-schema-columns.json (per-column affinity SSoT)
+ * @see docs store `sqlite-schema-canonical` §1 (D1″ · global counts) · §4 · §5b
+ * @see docs store `sqlite-schema-columns-data` (per-column affinity SSoT)
  * @see ../nexus-schema.ts · ../code-index.ts (the runtime source modules)
  * @see cleo docs fetch adr-090-nexus-graph-residency-split
  */
 
 import { USER_PROFILE_SCOPES } from '@cleocode/contracts/operations/nexus-user-profile.js';
 import { sql } from 'drizzle-orm';
-import { index, integer, primaryKey, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
-import { makeSchemaMetaTable } from '../schema-utils.js';
+import {
+  index,
+  integer,
+  primaryKey,
+  real,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from 'drizzle-orm/sqlite-core';
+import { makeSchemaMetaTable, redactedText } from '../schema-utils.js';
 
 // ---------------------------------------------------------------------------
 // E10 §5b — enum const arrays minted in-module (no cross-package contracts SSoT)
@@ -429,11 +437,14 @@ export const nexusAuditLog = sqliteTable(
     /** Wall-clock duration in milliseconds. */
     durationMs: integer('duration_ms'),
     /** JSON detail blob (serialized TEXT). */
-    detailsJson: text('details_json').default('{}'),
+    detailsJson: redactedText('nexus_audit_log', 'details_json').default('{}'),
     /** Error message when the operation failed. */
-    errorMessage: text('error_message'),
+    errorMessage: redactedText('nexus_audit_log', 'error_message'),
+    /** Row uid (T13777): a UUIDv8 over the audit id, filled at open or by the uid trigger. */
+    uid: text('uid'),
   },
   (table) => [
+    uniqueIndex('uq_nexus_audit_log_uid').on(table.uid),
     index('idx_nexus_audit_timestamp').on(table.timestamp),
     index('idx_nexus_audit_action').on(table.action),
     index('idx_nexus_audit_project_hash').on(table.projectHash),

@@ -87,17 +87,6 @@ const ALLOWLIST_PREFIXES = [
  * Format: `[relPath, reason]` tuples.
  */
 const FILE_ALLOWLIST = [
-  // T9984: SDK primitives implementing the worktree observability /
-  // diagnostics surface (list / prune / force-unlock). These functions
-  // ARE the canonical core-side wrappers that the rest of the codebase
-  // consumes; promoting them into `packages/worktree/` is a separate
-  // package-boundary epic.
-  ['packages/core/src/worktree/list.ts', 'T9984 SDK list primitive — promotion follow-up'],
-  ['packages/core/src/worktree/prune.ts', 'T9984 SDK prune primitive — promotion follow-up'],
-  [
-    'packages/core/src/worktree/force-unlock.ts',
-    'T9984 SDK force-unlock primitive — promotion follow-up',
-  ],
   // T9984: doctor uses `git worktree list --porcelain` as a forensic scan
   // input. The doctor command intentionally bypasses the worktree SDK so it
   // can detect anomalies the SDK doesn't know about (orphan `.cleo/` dirs,

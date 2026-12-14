@@ -44,7 +44,8 @@ import {
   RELEASE_PERSISTED_CHANNEL,
   safeParseReleasePlan,
 } from '@cleocode/contracts/release/plan.js';
-import { eq, inArray } from 'drizzle-orm';
+import { boundedExecOptions } from '@cleocode/paths';
+import { and, eq, inArray } from 'drizzle-orm';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { getLogger } from '../logger.js';
 import { getProjectRoot } from '../paths.js';
@@ -52,6 +53,7 @@ import { getProjectHashKey } from '../project-info.js';
 import { getDb, getNativeDb } from '../store/sqlite.js';
 import * as schema from '../store/tasks-schema.js';
 import { filesAtomPathProblem, resolveCommitPresenceInTag } from './commit-presence.js';
+import { githubReleaseState } from './release-published.js';
 import { normalizeVersion } from './version.js';
 
 // ─── Tag-reconcile plan synthesis (T11977 · DHQ-080) ─────────────────────────
@@ -107,24 +109,38 @@ export interface SynthesizedPlanReport {
 /**
  * Infer the previous git tag by listing all tags sorted by creator-date
  * (annotated + lightweight, oldest-first) and returning the entry
- * immediately before `version`. Returns `null` when `version` is the
- * oldest tag or no tags exist.
+ * immediately before `version`, skipping a tag whose GitHub Release never
+ * published (T14173: a failed canary). A tag `gh` cannot judge is kept.
+ * Returns `null` when `version` is the oldest tag or no tags exist.
  */
-function inferPrevTag(version: string, projectRoot: string): string | null {
+function inferPrevTag(
+  version: string,
+  projectRoot: string,
+  releaseState: (tag: string) => boolean | null,
+): string | null {
   try {
-    const raw = execFileSync('git', ['tag', '--list', '--sort=creatordate'], {
-      cwd: projectRoot,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: SUBPROCESS_TIMEOUT_MS,
-    }).trim();
+    const raw = execFileSync(
+      'git',
+      ['tag', '--list', '--sort=creatordate'],
+      boundedExecOptions({
+        cwd: projectRoot,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: SUBPROCESS_TIMEOUT_MS,
+      }),
+    ).trim();
     const tags = raw
       .split('\n')
       .map((t) => t.trim())
       .filter((t) => t.length > 0);
     const idx = tags.indexOf(version);
     if (idx <= 0) return null;
-    return tags[idx - 1] ?? null;
+    return (
+      tags
+        .slice(0, idx)
+        .reverse()
+        .find((t) => releaseState(t) !== false) ?? null
+    );
   } catch {
     return null;
   }
@@ -193,13 +209,17 @@ function extractTokensFromGitLog(
 ): { taskIds: string[]; prNumbers: number[] } {
   try {
     const range = prevTag ? `${prevTag}..${tag}` : tag;
-    const logOut = execFileSync('git', ['log', '--pretty=format:%s%n%b%n---COMMIT---', range], {
-      cwd: projectRoot,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: SUBPROCESS_TIMEOUT_MS,
-      maxBuffer: 64 * 1024 * 1024,
-    }).trim();
+    const logOut = execFileSync(
+      'git',
+      ['log', '--pretty=format:%s%n%b%n---COMMIT---', range],
+      boundedExecOptions({
+        cwd: projectRoot,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: SUBPROCESS_TIMEOUT_MS,
+        maxBuffer: 64 * 1024 * 1024,
+      }),
+    ).trim();
 
     SYNTH_TASK_TOKEN_RE.lastIndex = 0;
     const taskIds = new Set<string>();
@@ -276,6 +296,8 @@ function synthCcToTaskKind(
  *
  * @param version   — Version tag to synthesise a plan for (e.g. `v2026.6.14`).
  * @param projectRoot — Absolute project root.
+ * @param releaseState — GitHub Release state of a tag (default: `gh api`); a
+ *   `false` tag is skipped as the previous tag (T14173).
  * @returns `SynthesizedPlanReport` with the in-memory plan + derivation metadata.
  *
  * @task T11977
@@ -283,8 +305,21 @@ function synthCcToTaskKind(
 export async function synthesizePlanForReconcile(
   version: string,
   projectRoot: string,
+  releaseState: (tag: string) => boolean | null = (tag) =>
+    githubReleaseState(tag, (args) =>
+      execFileSync(
+        'gh',
+        [...args],
+        boundedExecOptions({
+          cwd: projectRoot,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: SUBPROCESS_TIMEOUT_MS,
+        }),
+      ),
+    ),
 ): Promise<SynthesizedPlanReport> {
-  const prevTag = inferPrevTag(version, projectRoot);
+  const prevTag = inferPrevTag(version, projectRoot, releaseState);
 
   // (a) CHANGELOG.md section
   const changelogResult = parseChangelogSection(version, projectRoot);
@@ -329,12 +364,16 @@ export async function synthesizePlanForReconcile(
     // Fall back to first commit subject CC type.
     try {
       const range = prevTag ? `${prevTag}..${version}` : version;
-      const firstSubject = execFileSync('git', ['log', '--pretty=format:%s', '--reverse', range], {
-        cwd: projectRoot,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: SUBPROCESS_TIMEOUT_MS,
-      })
+      const firstSubject = execFileSync(
+        'git',
+        ['log', '--pretty=format:%s', '--reverse', range],
+        boundedExecOptions({
+          cwd: projectRoot,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: SUBPROCESS_TIMEOUT_MS,
+        }),
+      )
         .trim()
         .split('\n')[0];
       if (firstSubject) seedKind = synthCcToTaskKind(firstSubject);
@@ -635,13 +674,17 @@ interface ParsedPR {
  * "tag not found") MUST wrap with their own try/catch.
  */
 function runGit(args: readonly string[], cwd: string): string {
-  return execFileSync('git', [...args], {
-    cwd,
-    encoding: 'utf-8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: SUBPROCESS_TIMEOUT_MS,
-    maxBuffer: 64 * 1024 * 1024,
-  }).trim();
+  return execFileSync(
+    'git',
+    [...args],
+    boundedExecOptions({
+      cwd,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: SUBPROCESS_TIMEOUT_MS,
+      maxBuffer: 64 * 1024 * 1024,
+    }),
+  ).trim();
 }
 
 /**
@@ -649,13 +692,17 @@ function runGit(args: readonly string[], cwd: string): string {
  * throws on non-zero exit.
  */
 function runGh(args: readonly string[], cwd: string): string {
-  return execFileSync('gh', [...args], {
-    cwd,
-    encoding: 'utf-8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: SUBPROCESS_TIMEOUT_MS,
-    maxBuffer: 64 * 1024 * 1024,
-  }).trim();
+  return execFileSync(
+    'gh',
+    [...args],
+    boundedExecOptions({
+      cwd,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: SUBPROCESS_TIMEOUT_MS,
+      maxBuffer: 64 * 1024 * 1024,
+    }),
+  ).trim();
 }
 
 // ─── Helpers — plan / tag / staleness validation ────────────────────────────
@@ -779,9 +826,11 @@ function revalidateEvidenceStaleness(
   plan: ReleasePlan,
   tag: string,
   projectRoot: string,
+  ownerAllowed: boolean,
 ): EngineResult<true> {
+  // T13790: the override counts only for the owner (resolveOwnerOverride).
   const ownerOverride =
-    process.env['CLEO_OWNER_OVERRIDE'] === '1' &&
+    ownerAllowed &&
     typeof process.env['CLEO_OWNER_OVERRIDE_REASON'] === 'string' &&
     process.env['CLEO_OWNER_OVERRIDE_REASON'].length > 0;
 
@@ -1146,14 +1195,19 @@ function fetchPR(prNumber: number, projectRoot: string): ParsedPR | null {
   }
 }
 
-/** Parse `owner/repo` from an HTTPS or SSH GitHub remote URL. */
-function parseOwnerRepo(remote: string): { owner: string; repo: string } | null {
+/**
+ * Parse `owner/repo` from an HTTPS or SSH GitHub remote URL, lowercased:
+ * GitHub names are case-insensitive, and the repo URL built from them is part
+ * of a PR's row identity (T12914), so a remote spelled with another case must
+ * not make a second PR row.
+ */
+export function parseOwnerRepo(remote: string): { owner: string; repo: string } | null {
   const trimmed = remote.trim();
-  const https = trimmed.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?$/);
-  if (https) return { owner: https[1], repo: https[2] };
-  const ssh = trimmed.match(/^git@github\.com:([^/]+)\/([^/]+?)(?:\.git)?$/);
-  if (ssh) return { owner: ssh[1], repo: ssh[2] };
-  return null;
+  const m =
+    trimmed.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?$/i) ??
+    trimmed.match(/^git@github\.com:([^/]+)\/([^/]+?)(?:\.git)?$/i);
+  if (!m?.[1] || !m[2]) return null;
+  return { owner: m[1].toLowerCase(), repo: m[2].toLowerCase() };
 }
 
 // ─── Helpers — plan archive ──────────────────────────────────────────────────
@@ -1232,10 +1286,46 @@ async function emitBrainObservation(
     const parsed = JSON.parse(stdout) as { data?: { id?: string } };
     return parsed.data?.id ?? null;
   } catch (err) {
+    // T13949: a re-run observes the same text; observe exits non-zero with
+    // E_OBSERVE_NOT_STORED and names the entry already holding it.
+    const existing = existingObservationId(err);
+    if (existing) return existing;
     log.warn(
       { err: err instanceof Error ? err.message : String(err), version },
       'BRAIN observation auto-emit failed — non-fatal',
     );
+    return null;
+  }
+}
+
+/**
+ * The existing entry id from a `cleo memory observe` that refused a duplicate
+ * (`E_OBSERVE_NOT_STORED` with `gateAction: 'merged'`), read from the error
+ * envelope on the failed subprocess's stdout. A deferred or rejected write
+ * carries no real id and yields `null`.
+ *
+ * @param err - The error `execFile` rejected with (its `stdout` holds the envelope).
+ * @returns The existing observation id, or `null`.
+ * @example
+ * ```ts
+ * const id = existingObservationId(err); // 'O-abc' after a duplicate
+ * ```
+ * @task T13988
+ */
+export function existingObservationId(err: unknown): string | null {
+  const stdout =
+    typeof err === 'object' && err !== null && 'stdout' in err && typeof err.stdout === 'string'
+      ? err.stdout
+      : '';
+  try {
+    const parsed = JSON.parse(stdout) as {
+      error?: { codeName?: string; details?: { id?: unknown; gateAction?: unknown } };
+    };
+    const details = parsed.error?.details;
+    if (parsed.error?.codeName !== 'E_OBSERVE_NOT_STORED') return null;
+    if (details?.gateAction !== 'merged') return null;
+    return typeof details.id === 'string' ? details.id : null;
+  } catch {
     return null;
   }
 }
@@ -1529,7 +1619,14 @@ export async function releaseReconcileV2(
   // T11977: synthesised plans have no evidence atoms to validate — also skip.
   // Production publish flows still pass through this check.
   if (!opts.backfill && synthReport === null) {
-    const stalenessRes = revalidateEvidenceStaleness(plan, version, projectRoot);
+    const { resolveOwnerOverride } = await import('../security/owner-override-authority.js');
+    const owner = await resolveOwnerOverride(projectRoot, { surface: 'cleo release reconcile' });
+    const stalenessRes = revalidateEvidenceStaleness(
+      plan,
+      version,
+      projectRoot,
+      owner.requested && owner.allowed,
+    );
     if (!stalenessRes.success) return stalenessRes;
   }
 
@@ -1796,9 +1893,24 @@ export async function releaseReconcileV2(
       // set; if absent we either set the FK column to NULL (pullRequests)
       // or skip the row entirely (prCommits — NOT NULL FK can't be NULLed).
       const insertedShas = new Set<string>(commits.map((c) => c.sha));
+      // T12914: a PR is one row per (repo, number) on every device; its id is
+      // device-local (a PR received by sync takes its uid), so reuse the
+      // stored id before minting `<projectHash>:<number>`.
+      const prIds = new Map<number, string>();
       try {
         for (const pr of fetchedPRs) {
-          const prId = `${projectHash}:${pr.prNumber}`;
+          const storedPr = await db
+            .select({ id: schema.pullRequests.id })
+            .from(schema.pullRequests)
+            .where(
+              and(
+                eq(schema.pullRequests.repoUrl, pr.repoUrl),
+                eq(schema.pullRequests.prNumber, pr.prNumber),
+              ),
+            )
+            .get();
+          const prId = storedPr?.id ?? `${projectHash}:${pr.prNumber}`;
+          prIds.set(pr.prNumber, prId);
           const isBumpPr = !!plan.prUrl && plan.prUrl.endsWith(`/pull/${pr.prNumber}`);
           // Sanitise FK references — see `sanitisePrShasForFk` for the why.
           const safePr = sanitisePrShasForFk(pr, insertedShas);
@@ -1902,7 +2014,7 @@ export async function releaseReconcileV2(
         const bumpPrId = (() => {
           if (!plan.prUrl) return null;
           const m = plan.prUrl.match(/\/pull\/(\d+)/);
-          return m ? `${projectHash}:${m[1]}` : null;
+          return m ? (prIds.get(Number(m[1])) ?? `${projectHash}:${m[1]}`) : null;
         })();
         // FK safety (C3): releasesNew.mergeCommitSha is a soft FK to
         // commits.sha (ON DELETE SET NULL). If the plan references a
@@ -2006,17 +2118,35 @@ export async function releaseReconcileV2(
         for (let i = 0; i < plan.tasks.length; i++) {
           const task = plan.tasks[i];
           const changeType = classifyChangeType(task, plan);
-          // Build deterministic ID so re-running upserts the same row.
-          const idSeed = `${releaseId}|${task.id}|${changeType}`;
-          const id = createHash('sha256').update(idSeed).digest('hex').slice(0, 32);
-          // FK safety (DHQ-051 · T11659): `release_changes.task_id` FKs the bare
-          // `tasks` table (ON DELETE SET NULL, nullable). NULL the column when
-          // the FK parent cannot resolve the id; the change row still records
-          // the summary/impact, just without the dangling task linkage.
+          // A change links its task only when the task is in the runtime
+          // store: verifyProvenance requires every release_changes.task_id to
+          // resolve or be NULL. A NULL-task row stays local (localWhenNull,
+          // T12914), so two absent tasks never fold into one synced row.
           const safeTaskId = fkResolvableTaskIds.has(task.id) ? task.id : null;
           if (safeTaskId === null && validTaskIds.has(task.id)) {
             skippedTaskRefs.add(task.id);
           }
+          // T12914: a linked change is one row per (release, task, change type)
+          // on every device, and its id is device-local (a change received by
+          // sync takes its uid): reuse the stored one, else mint the
+          // deterministic id so a re-run upserts.
+          const storedChange =
+            safeTaskId === null
+              ? undefined
+              : await db
+                  .select({ id: schema.releaseChanges.id })
+                  .from(schema.releaseChanges)
+                  .where(
+                    and(
+                      eq(schema.releaseChanges.releaseId, releaseId),
+                      eq(schema.releaseChanges.taskId, safeTaskId),
+                      eq(schema.releaseChanges.changeType, changeType),
+                    ),
+                  )
+                  .get();
+          const idSeed = `${releaseId}|${task.id}|${changeType}`;
+          const id =
+            storedChange?.id ?? createHash('sha256').update(idSeed).digest('hex').slice(0, 32);
           await db
             .insert(schema.releaseChanges)
             .values({

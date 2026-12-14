@@ -86,6 +86,24 @@ EOF
 fi
 
 # -----------------------------------------------------------------------
+# T14718: record the committing CLEO identity as trailers, so a review can
+# name the session and agent that produced a PR's commits as its authors
+# (`Cleo-Session:` / `Cleo-Agent:`). Taken from CLEO_SESSION_ID and
+# CLEO_AGENT_ID only; an id with characters outside [A-Za-z0-9._:-] is
+# skipped. An amend replaces the trailer rather than adding a second one.
+# -----------------------------------------------------------------------
+for pair in "Cleo-Session=${CLEO_SESSION_ID:-}" "Cleo-Agent=${CLEO_AGENT_ID:-}"; do
+  key=${pair%%=*}
+  value=${pair#*=}
+  [ -n "$value" ] || continue
+  case "$value" in
+    *[!A-Za-z0-9._:-]*) continue ;;
+  esac
+  git interpret-trailers --in-place --if-exists replace \
+    --trailer "$key: $value" "$MSG_FILE" 2>/dev/null || true
+done
+
+# -----------------------------------------------------------------------
 # T1608: diff-scope validation (warning-only — exits 0 on all paths below)
 # -----------------------------------------------------------------------
 # Extract the first T-ID from the subject (e.g. "feat(T1608): ..." → T1608).

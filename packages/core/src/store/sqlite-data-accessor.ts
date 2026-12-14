@@ -15,8 +15,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { resolve } from 'node:path';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import type {
+  AcRow,
   ArchiveReasonValue,
   Session,
+  SessionLoadFilter,
   Task,
   TaskClaim,
   TaskInsertIdentity,
@@ -27,13 +29,17 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { ARCHIVE_REASON_TOMBSTONE } from '@cleocode/contracts/tasks/archive.js';
 import {
   and,
+  desc,
   eq,
   getTableColumns,
+  getTableName,
   inArray,
+  isNotNull,
   isNull,
   like,
   lte,
   ne,
+  not,
   notInArray,
   or,
   type SQL,
@@ -73,10 +79,14 @@ import type {
 import type { ArchiveFields } from './db-helpers.js';
 import {
   batchUpdateDependencies,
+  dropEndedSessionLeases,
+  flushEndedSessionLeases,
   insertNewTask,
   loadDependenciesForTasks,
   loadRelationsForTasks,
+  noteSessionStatusWritten,
   parseLabels,
+  taskWriteError,
   updateDependencies,
   updateTaskLabels,
   upsertSession,
@@ -99,10 +109,13 @@ import { clearCaptureFrame, finishCaptureFrame, openCaptureFrame } from './sync/
 import { currentWriteActorJson } from './sync/write-actor.js';
 import {
   claimAllows,
+  claimClockNow,
   claimColumnsOf,
   claimFromColumns,
+  derivedStatusSqlParts,
   isClaimExpired,
   leaseExpiresAtFrom,
+  liveClaimSqlParts,
   type TaskClaimColumns,
   taskClaimedError,
   taskClaimLeaseMs,
@@ -113,6 +126,7 @@ import {
   taskConflictError,
   taskVersion,
 } from './task-version.js';
+import type { TaskRow } from './tasks-schema.js';
 import * as schema from './tasks-schema.js';
 import { assertTwinCollapseWritable, bareCounterOf, mirrorCounterToBare } from './twin-collapse.js';
 import { runHeartbeatWrite, withWriteRetry } from './with-retry.js';
@@ -124,6 +138,53 @@ import { runHeartbeatWrite, withWriteRetry } from './with-retry.js';
  * BEGIN IMMEDIATE/COMMIT/ROLLBACK (depth = 0).
  */
 let _txSavepointCounter = 0;
+
+/**
+ * AC rows of the given tasks from `task_acceptance_criteria`, ordered by task
+ * then ordinal: one query for `getAcRows` (one task) and `getAcRowsForTasks`
+ * (a chunk of tasks, T12883).
+ */
+async function selectAcRows(
+  db: Awaited<ReturnType<typeof getDb>>,
+  taskIds: readonly string[],
+): Promise<AcRow[]> {
+  if (taskIds.length === 0) return [];
+  const rows = await db
+    .select({
+      id: schema.taskAcceptanceCriteria.id,
+      taskId: schema.taskAcceptanceCriteria.taskId,
+      ordinal: schema.taskAcceptanceCriteria.ordinal,
+      kind: schema.taskAcceptanceCriteria.kind,
+      sourceKey: schema.taskAcceptanceCriteria.sourceKey,
+      targetTaskId: schema.taskAcceptanceCriteria.targetTaskId,
+      projection: schema.taskAcceptanceCriteria.projection,
+      text: schema.taskAcceptanceCriteria.text,
+      createdAt: schema.taskAcceptanceCriteria.createdAt,
+      updatedAt: schema.taskAcceptanceCriteria.updatedAt,
+      contentHash: schema.taskAcceptanceCriteria.contentHash,
+      uid: schema.taskAcceptanceCriteria.uid,
+      birthFp: schema.taskAcceptanceCriteria.birthFp,
+    })
+    .from(schema.taskAcceptanceCriteria)
+    .where(inArray(schema.taskAcceptanceCriteria.taskId, [...taskIds]))
+    .orderBy(schema.taskAcceptanceCriteria.taskId, schema.taskAcceptanceCriteria.ordinal)
+    .all();
+  return rows.map((r) => ({
+    id: r.id,
+    taskId: r.taskId,
+    ordinal: r.ordinal,
+    kind: r.kind,
+    sourceKey: r.sourceKey ?? `text:${r.ordinal}`,
+    targetTaskId: r.targetTaskId ?? null,
+    projection: r.projection,
+    text: r.text,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt ?? null,
+    contentHash: r.contentHash ?? null,
+    uid: r.uid ?? null,
+    birthFp: r.birthFp ?? null,
+  }));
+}
 
 /**
  * Evidence bindings for a set of CURRENT AC ids (T12341).
@@ -307,6 +368,42 @@ export interface TaskReferenceColumn {
   readonly table: string;
   readonly column: string;
   readonly jsonArray: boolean;
+}
+
+/**
+ * SQL for the status a task reads with (T14268): `pending` / `active` from the
+ * claim lease, every other status as stored. The drizzle form of
+ * `DERIVED_STATUS_SQL`, for a `GROUP BY` or a select, built from the same
+ * builder in `task-claim.ts` with `now` bound (T14343).
+ *
+ * @param now - ISO-8601 UTC instant for the lease comparison.
+ * @returns The expression.
+ */
+export function derivedStatusSql(now: string): SQL<string> {
+  const [before, after] = derivedStatusSqlParts(getTableName(schema.tasks));
+  return sql<string>`${sql.raw(before)}${now}${sql.raw(after)}`;
+}
+
+/**
+ * SQL for "the task reads with one of `statuses`" (T14268, owner decision
+ * D11230): `active` and `pending` are derived from the claim lease, the mirror
+ * of `rowToTask`; every other status is the stored one.
+ *
+ * @param statuses - Statuses as a task reads them.
+ * @param now - ISO-8601 UTC instant for the lease comparison.
+ * @returns The condition.
+ */
+export function derivedStatusIn(statuses: readonly TaskStatus[], now: string): SQL {
+  const open = inArray(schema.tasks.status, ['pending', 'active']);
+  // T14346: the live-lease predicate from the task-claim builder, now bound.
+  const [before, after] = liveClaimSqlParts(getTableName(schema.tasks));
+  const live = sql`${sql.raw(before)}${now}${sql.raw(after)}`;
+  const parts: SQL[] = [];
+  const stored = statuses.filter((s) => s !== 'pending' && s !== 'active');
+  if (stored.length > 0) parts.push(inArray(schema.tasks.status, stored));
+  if (statuses.includes('active')) parts.push(and(open, live) as SQL);
+  if (statuses.includes('pending')) parts.push(and(open, not(live)) as SQL);
+  return parts.length === 0 ? sql`0` : (or(...parts) as SQL);
 }
 
 /**
@@ -1428,6 +1525,38 @@ interface LocalRenameRecord {
   readonly at: string;
 }
 
+/**
+ * A session row's `scope.type` in SQL, read the way {@link rowToSession} reads
+ * `scope_json` (T14453): JSON that does not parse, an empty value or JSON
+ * `null` is the global scope, a non-object has no type. A bare `json_extract`
+ * throws on malformed JSON, so one bad row would fail every filtered read.
+ */
+function sessionScopeTypeSql(scopeJson: typeof schema.sessions.scopeJson): SQL {
+  return sql`(CASE WHEN ${scopeJson} IS NULL OR ${scopeJson} = '' OR NOT json_valid(${scopeJson}) THEN 'global' WHEN json_type(${scopeJson}) = 'null' THEN 'global' WHEN json_type(${scopeJson}) = 'object' THEN json_extract(${scopeJson}, '$.type') END)`;
+}
+
+/**
+ * `queryTasks({ summary: true })` columns (T14682): every task column but the
+ * free text a ranking or a briefing never reads.
+ */
+const {
+  description: _description,
+  notesJson: _notesJson,
+  acceptanceJson: _acceptanceJson,
+  filesJson: _filesJson,
+  verificationJson: _verificationJson,
+  ...SUMMARY_TASK_COLUMNS
+} = getTableColumns(schema.tasks);
+
+/** The left-out text of a summary row, read back as empty. */
+const SUMMARY_TASK_TEXT = {
+  description: null,
+  notesJson: null,
+  acceptanceJson: null,
+  filesJson: null,
+  verificationJson: null,
+} as const satisfies Partial<TaskRow>;
+
 function renameRecordKey(fromId: string): string {
   return `renamed_from:tasks_tasks:${fromId}`;
 }
@@ -1529,7 +1658,18 @@ function assertClaimAllowed(
   allowedHolders: readonly string[],
 ): void {
   const stored = claimFromColumns(row);
-  if (claimAllows(stored, guard.mode, guard.sessionId, guard.now, allowedHolders)) return;
+  if (
+    claimAllows(
+      stored,
+      guard.mode,
+      guard.sessionId,
+      guard.now,
+      allowedHolders,
+      guard.agentId ?? null,
+    )
+  ) {
+    return;
+  }
   if (!stored) {
     throw new CleoError(
       ExitCode.NOT_FOUND,
@@ -1537,7 +1677,14 @@ function assertClaimAllowed(
       { fix: `Take the claim first: cleo claim ${taskId}` },
     );
   }
-  throw taskClaimedError(taskId, stored, { sessionId: guard.sessionId, agentId: null }, guard.now);
+  throw taskClaimedError(
+    taskId,
+    stored,
+    { sessionId: guard.sessionId, agentId: guard.agentId ?? null },
+    guard.now,
+    'start',
+    guard.mode === 'renew',
+  );
 }
 
 /**
@@ -1776,10 +1923,43 @@ async function createOwnedSqliteDataAccessor(
 
     // ---- loadSessions ----
 
-    async loadSessions(): Promise<Session[]> {
+    async loadSessions(filter?: SessionLoadFilter): Promise<Session[]> {
       const db = await getDb(cwd);
-      const sessionRows = await db.select().from(schema.sessions).all();
-      return sessionRows.map(rowToSession);
+      if (!filter) return (await db.select().from(schema.sessions).all()).map(rowToSession);
+      // T14453: narrow in SQL — a whole-table read materialises every debrief
+      // and handoff blob, which exhausted the heap on a 2.2 GB store.
+      const t = schema.sessions;
+      const conditions: SQL[] = [];
+      if (filter.id !== undefined) conditions.push(eq(t.id, filter.id));
+      if (filter.status !== undefined) conditions.push(eq(t.status, filter.status));
+      if (filter.scopeType !== undefined)
+        conditions.push(sql`${sessionScopeTypeSql(t.scopeJson)} = ${filter.scopeType}`);
+      if (filter.withHandoff)
+        conditions.push(or(isNotNull(t.handoffJson), isNotNull(t.debriefJson))!);
+      if (filter.newestEnded) conditions.push(isNotNull(t.endedAt));
+      const before = filter.newestEnded?.before;
+      if (before) conditions.push(sql`(${t.endedAt}, ${t.id}) < (${before.endedAt}, ${before.id})`);
+      const where = conditions.length > 0 ? and(...conditions) : undefined;
+      if (!filter.newestEnded)
+        return (await db.select().from(t).where(where).all()).map(rowToSession);
+      // Page on the id alone, then read only the page's rows: ordering a
+      // `SELECT *` reads every row's debrief overflow pages (T14453).
+      const page = await db
+        .select({ id: t.id })
+        .from(t)
+        .where(where)
+        .orderBy(desc(t.endedAt), desc(t.id))
+        .limit(filter.newestEnded.limit)
+        .all();
+      if (page.length === 0) return [];
+      const ids = page.map((row) => row.id);
+      const byId = new Map(
+        (await db.select().from(t).where(inArray(t.id, ids)).all()).map((row) => [row.id, row]),
+      );
+      return ids.flatMap((id) => {
+        const row = byId.get(id);
+        return row ? [rowToSession(row)] : [];
+      });
     },
 
     // ---- saveSessions ----
@@ -1804,8 +1984,11 @@ async function createOwnedSqliteDataAccessor(
         }
 
         // Upsert all sessions
+        const native = getNativeTasksDb(cwd);
         for (const session of sessions) {
           await upsertSession(db, session);
+          // T14151: released after COMMIT, in one lease-dir scan for the batch.
+          await noteSessionStatusWritten(native, session.id, session.status);
         }
       });
     },
@@ -1982,42 +2165,16 @@ async function createOwnedSqliteDataAccessor(
     // ---- AC rows (T10508) ----
 
     async getAcRows(taskId: string) {
+      return selectAcRows(await getDb(cwd), [taskId]);
+    },
+
+    async getAcRowsForTasks(taskIds: readonly string[]) {
       const db = await getDb(cwd);
-      const rows = await db
-        .select({
-          id: schema.taskAcceptanceCriteria.id,
-          taskId: schema.taskAcceptanceCriteria.taskId,
-          ordinal: schema.taskAcceptanceCriteria.ordinal,
-          kind: schema.taskAcceptanceCriteria.kind,
-          sourceKey: schema.taskAcceptanceCriteria.sourceKey,
-          targetTaskId: schema.taskAcceptanceCriteria.targetTaskId,
-          projection: schema.taskAcceptanceCriteria.projection,
-          text: schema.taskAcceptanceCriteria.text,
-          createdAt: schema.taskAcceptanceCriteria.createdAt,
-          updatedAt: schema.taskAcceptanceCriteria.updatedAt,
-          contentHash: schema.taskAcceptanceCriteria.contentHash,
-          uid: schema.taskAcceptanceCriteria.uid,
-          birthFp: schema.taskAcceptanceCriteria.birthFp,
-        })
-        .from(schema.taskAcceptanceCriteria)
-        .where(eq(schema.taskAcceptanceCriteria.taskId, taskId))
-        .orderBy(schema.taskAcceptanceCriteria.ordinal)
-        .all();
-      return rows.map((r) => ({
-        id: r.id,
-        taskId: r.taskId,
-        ordinal: r.ordinal,
-        kind: r.kind,
-        sourceKey: r.sourceKey ?? `text:${r.ordinal}`,
-        targetTaskId: r.targetTaskId ?? null,
-        projection: r.projection,
-        text: r.text,
-        createdAt: r.createdAt,
-        updatedAt: r.updatedAt ?? null,
-        contentHash: r.contentHash ?? null,
-        uid: r.uid ?? null,
-        birthFp: r.birthFp ?? null,
-      }));
+      const out: AcRow[] = [];
+      for (let i = 0; i < taskIds.length; i += 500) {
+        out.push(...(await selectAcRows(db, taskIds.slice(i, i + 500))));
+      }
+      return out;
     },
 
     // ---- AC bindings (T10509 — AC-coverage gate) ----
@@ -2128,6 +2285,8 @@ async function createOwnedSqliteDataAccessor(
       return accessor.transaction(async () => {
         const db = await getDb(cwd);
         await upsertSession(db, session);
+        // T14133/T14151: an ended session's leases are given back after COMMIT.
+        await noteSessionStatusWritten(getNativeTasksDb(cwd), session.id, session.status);
       });
     },
 
@@ -2152,16 +2311,31 @@ async function createOwnedSqliteDataAccessor(
         if (!statuses.includes('archived')) {
           conditions.push(ne(schema.tasks.status, 'archived'));
         }
-        conditions.push(inArray(schema.tasks.status, statuses));
+        conditions.push(derivedStatusIn(statuses, claimClockNow()));
       } else if (filters.excludeStatus) {
         const excluded = Array.isArray(filters.excludeStatus)
           ? filters.excludeStatus
           : [filters.excludeStatus];
-        for (const s of excluded) {
-          conditions.push(ne(schema.tasks.status, s));
-        }
+        conditions.push(not(derivedStatusIn(excluded, claimClockNow())));
       } else {
         conditions.push(ne(schema.tasks.status, 'archived'));
+      }
+
+      // T14453: targeted reads, so a caller never loads every task to pick a few.
+      if (filters.ids !== undefined)
+        conditions.push(
+          filters.ids.length > 0 ? inArray(schema.tasks.id, [...filters.ids]) : sql`0`,
+        );
+      if (filters.descendantOf !== undefined) {
+        const t = schema.tasks;
+        // UNION (not UNION ALL) ends a cyclic parent chain (T12307).
+        conditions.push(
+          sql`${t.id} IN (WITH RECURSIVE subtree(id) AS (
+            SELECT ${t.id} FROM ${t} WHERE ${t.parentId} = ${filters.descendantOf} AND ${t.status} != 'archived'
+            UNION
+            SELECT ${t.id} FROM ${t} JOIN subtree ON ${t.parentId} = subtree.id WHERE ${t.status} != 'archived'
+          ) SELECT id FROM subtree)`,
+        );
       }
 
       if (filters.priority) conditions.push(eq(schema.tasks.priority, filters.priority));
@@ -2241,20 +2415,33 @@ async function createOwnedSqliteDataAccessor(
           break;
         }
         default:
-          // position ASC, createdAt ASC (default)
-          orderClause = sql`${schema.tasks.position} ASC, ${schema.tasks.createdAt} ASC`;
+          // position ASC, createdAt ASC, id ASC (default; T14682: the id makes a
+          // capped read's cut deterministic)
+          orderClause = sql`${schema.tasks.position} ASC, ${schema.tasks.createdAt} ASC, ${schema.tasks.id} ASC`;
       }
 
-      let query = db.select().from(schema.tasks).where(where).orderBy(orderClause);
-
-      if (filters.limit !== undefined) {
-        query = query.limit(filters.limit) as typeof query;
-      }
-      if (filters.offset !== undefined) {
-        query = query.offset(filters.offset) as typeof query;
-      }
-
-      const rows = await query.all();
+      // SQLite reads LIMIT -1 as "no limit", so both projections page alike.
+      const limit = filters.limit ?? -1;
+      const offset = filters.offset ?? 0;
+      const rows: TaskRow[] = filters.summary
+        ? (
+            await db
+              .select(SUMMARY_TASK_COLUMNS)
+              .from(schema.tasks)
+              .where(where)
+              .orderBy(orderClause)
+              .limit(limit)
+              .offset(offset)
+              .all()
+          ).map((row) => ({ ...row, ...SUMMARY_TASK_TEXT }))
+        : await db
+            .select()
+            .from(schema.tasks)
+            .where(where)
+            .orderBy(orderClause)
+            .limit(limit)
+            .offset(offset)
+            .all();
       const tasks = rows.map(rowToTask);
 
       // Load dependencies and relations with full ID set for cross-task refs
@@ -2276,7 +2463,7 @@ async function createOwnedSqliteDataAccessor(
 
       if (filters?.status) {
         const statuses = Array.isArray(filters.status) ? filters.status : [filters.status];
-        conditions.push(inArray(schema.tasks.status, statuses));
+        conditions.push(derivedStatusIn(statuses, claimClockNow()));
       } else {
         conditions.push(ne(schema.tasks.status, 'archived'));
       }
@@ -2420,6 +2607,36 @@ async function createOwnedSqliteDataAccessor(
         await loadRelationsForTasks(db, tasks);
       }
       return tasks;
+    },
+
+    async countSubtreeCompletion(
+      rootIds: readonly string[],
+    ): Promise<Map<string, { total: number; finished: number }>> {
+      const counts = new Map<string, { total: number; finished: number }>(
+        rootIds.map((id) => [id, { total: 0, finished: 0 }]),
+      );
+      if (rootIds.length === 0) return counts;
+      const nativeDb = await requireNativeDb();
+      const placeholders = rootIds.map(() => '?').join(', ');
+      // UNION (not UNION ALL) dedupes on (root, id), ending a cyclic chain (T12307).
+      const rows = nativeDb
+        .prepare(
+          `WITH RECURSIVE subtree(root, id) AS (
+            SELECT parent_id, id FROM tasks_tasks
+            WHERE parent_id IN (${placeholders}) AND status != 'archived'
+            UNION
+            SELECT subtree.root, t.id FROM tasks_tasks t
+            JOIN subtree ON t.parent_id = subtree.id
+            WHERE t.status != 'archived'
+          )
+          SELECT subtree.root AS root, COUNT(*) AS total,
+                 SUM(CASE WHEN t.status IN ('done', 'cancelled') THEN 1 ELSE 0 END) AS finished
+          FROM subtree JOIN tasks_tasks t ON t.id = subtree.id
+          GROUP BY subtree.root`,
+        )
+        .all(...rootIds) as Array<{ root: string; total: number; finished: number }>;
+      for (const row of rows) counts.set(row.root, { total: row.total, finished: row.finished });
+      return counts;
     },
 
     async getDependents(taskId: string): Promise<Task[]> {
@@ -2598,6 +2815,8 @@ async function createOwnedSqliteDataAccessor(
         }
         const updateRow = {
           ...fields,
+          // T14268: `active` is derived from the lease on read and never stored.
+          ...(fields.status === 'active' ? { status: 'pending' as const } : {}),
           updatedAt:
             fields.updatedAt ?? (guard?.keepVersion ? current.updatedAt : nextTaskVersion(current)),
         };
@@ -2620,9 +2839,15 @@ async function createOwnedSqliteDataAccessor(
         // gh#391: this is the chokepoint for `cleo update <id> --add-labels`.
         // Parallel invocations from a single shell used to lose ~50% of writes
         // to SQLITE_BUSY; withWriteRetry recovers them.
-        const result = await withWriteRetry(() =>
-          db.update(schema.tasks).set(updateRow).where(where).run(),
-        );
+        // T14218: a refused write reports its SQLite cause, not a bare E_INTERNAL.
+        const runUpdate = () => db.update(schema.tasks).set(updateRow).where(where).run();
+        let result: Awaited<ReturnType<typeof runUpdate>>;
+        try {
+          result = await withWriteRetry(runUpdate);
+        } catch (err) {
+          // @sync-invariant task.parent.type-matrix the guard triggers' refusal (matrix, parent cycle, T877 status/pipeline) reported with its SQLite cause
+          throw taskWriteError(err, taskId);
+        }
         if (Number(result.changes) !== 1) {
           const stored = await accessor.loadSingleTask(taskId);
           if (!stored) throw new Error(`Task not found: ${taskId}`);
@@ -3090,6 +3315,9 @@ async function createOwnedSqliteDataAccessor(
               if (isOuter) {
                 finishCaptureFrame(nativeDb, frame);
                 nativeDb.prepare('COMMIT').run();
+                // T14151: committed, so the sessions it ended give back their
+                // agent-session leases now, awaited by the caller.
+                await flushEndedSessionLeases(nativeDb);
               } else {
                 nativeDb.prepare(`RELEASE SAVEPOINT ${spName}`).run();
               }
@@ -3099,6 +3327,8 @@ async function createOwnedSqliteDataAccessor(
               try {
                 if (isOuter) {
                   nativeDb.prepare('ROLLBACK').run();
+                  // T14151: the sessions it ended did not end; they keep their leases.
+                  dropEndedSessionLeases(nativeDb);
                 } else {
                   nativeDb.prepare(`ROLLBACK TO SAVEPOINT ${spName}`).run();
                   nativeDb.prepare(`RELEASE SAVEPOINT ${spName}`).run();
@@ -3171,6 +3401,7 @@ async function createOwnedSqliteDataAccessor(
         mode: request.mode,
         now,
         handoffFrom: request.handoffFrom ?? null,
+        agentId: request.agentId,
       };
       return accessor.transaction(async () => {
         const task = await accessor.loadSingleTask(taskId);
@@ -3235,6 +3466,18 @@ async function createOwnedSqliteDataAccessor(
             before: replaced,
             after: lease,
           });
+        } else if (!before) {
+          // T14213: a fresh claim names the task's author in the audit log, so
+          // review independence survives the claim's later release or refocus.
+          await accessor.appendLog({
+            action: 'task_claimed',
+            taskId,
+            actor: request.agentId ?? request.sessionId,
+            sessionId: request.sessionId,
+            timestamp: now,
+            details: { mode: request.mode },
+            after: lease,
+          });
         }
         return lease;
       });
@@ -3266,6 +3509,18 @@ async function createOwnedSqliteDataAccessor(
             sessionId: release.sessionId,
             timestamp: now,
             details: { mode: 'force', leaseExpired: held.leaseExpiresAt <= now },
+            before: held,
+          });
+        } else {
+          // T14213: the holder's own release (cleo stop, a refocus onto another
+          // task) keeps a record of who held it.
+          await accessor.appendLog({
+            action: 'task_claim_released',
+            taskId,
+            actor: held.agentId ?? held.sessionId,
+            sessionId: held.sessionId,
+            timestamp: now,
+            details: { mode: 'release' },
             before: held,
           });
         }

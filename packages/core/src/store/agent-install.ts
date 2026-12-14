@@ -32,12 +32,21 @@
  * @epic T889
  */
 
-import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
-import { basename, extname, join } from 'node:path';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, extname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AgentRegistryExtendedFields, AgentSkillSource, AgentTier } from '@cleocode/contracts';
-import { getCleoGlobalAgentsDir } from '../paths.js';
+import { getCleoGlobalCantAgentsDir } from '../paths.js';
+import { isPackagedSeedDigest } from './agent-seed-digests.js';
 
 // ---------------------------------------------------------------------------
 // Public API shapes
@@ -51,16 +60,22 @@ import { getCleoGlobalAgentsDir } from '../paths.js';
 export interface InstallAgentFromCantInput {
   /** Absolute path to the source `.cant` file to install. */
   cantSource: string;
-  /** Target tier: `'global'` writes to {@link getCleoGlobalAgentsDir}; `'project'` writes to `<projectRoot>/.cleo/cant/agents/`. */
+  /** Target tier: `'global'` writes to {@link getCleoGlobalCantAgentsDir}; `'project'` writes to `<projectRoot>/.cleo/cant/agents/`. */
   targetTier: Extract<AgentTier, 'global' | 'project'>;
   /** Provenance tag written to `agents.installed_from`. */
   installedFrom: 'seed' | 'user' | 'manual';
   /** Absolute path to the project root (required when `targetTier === 'project'`). */
   projectRoot?: string;
-  /** Override the destination directory for `'global'` installs (defaults to {@link getCleoGlobalAgentsDir}). */
+  /** Override the destination directory for `'global'` installs (defaults to {@link getCleoGlobalCantAgentsDir}). */
   globalCantDir?: string;
   /** When `true`, overwrite an existing row/file instead of throwing. */
   force?: boolean;
+  /**
+   * `true` only when `cantSource` is a packaged seed template (T14654). Its
+   * digest is then recorded in `seed_sha256`, the proof `cleo agent doctor`
+   * needs before it refreshes the file. Other installs leave that column as is.
+   */
+  packagedSeed?: boolean;
 }
 
 /**
@@ -248,13 +263,80 @@ function parseSkillsValue(raw: string): string[] {
  */
 function resolveDestinationPath(input: InstallAgentFromCantInput, agentId: string): string {
   if (input.targetTier === 'global') {
-    const dir = input.globalCantDir ?? getCleoGlobalAgentsDir();
+    const dir = input.globalCantDir ?? getCleoGlobalCantAgentsDir();
     return join(dir, `${agentId}.cant`);
   }
   if (!input.projectRoot) {
     throw new Error("installAgentFromCant: 'projectRoot' is required when targetTier='project'");
   }
   return join(input.projectRoot, '.cleo', 'cant', 'agents', `${agentId}.cant`);
+}
+
+/**
+ * Write `bytes` to `path` through a temp file and a rename, so the path never
+ * holds a partial file.
+ *
+ * @param path - Destination file.
+ * @param bytes - Content to write.
+ */
+function writeBytesAtomic(path: string, bytes: Buffer): void {
+  const tmp = join(dirname(path), `.${basename(path)}.${randomBytes(6).toString('hex')}.tmp`);
+  writeFileSync(tmp, bytes);
+  try {
+    renameSync(tmp, path);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // best-effort cleanup; do not mask the original error
+    }
+    throw err;
+  }
+}
+
+/**
+ * How many `<agent>.cant.bak-<instant>` copies holding packaged template bytes
+ * an install keeps; older ones are removed (T14655). A backup holding any
+ * other bytes (possibly the user's edits) is never removed.
+ */
+export const AGENT_CANT_BACKUPS_KEPT = 3;
+
+/**
+ * The backup name this module writes for `fileName`: `<fileName>.bak-` plus
+ * the ISO-8601 instant with `:` and `.` replaced by `-`.
+ *
+ * @param fileName - Base name of the installed `.cant` file.
+ * @returns An anchored pattern matching only those backup names.
+ */
+function backupNamePattern(fileName: string): RegExp {
+  const escaped = fileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escaped}\\.bak-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-\\d{3}Z$`);
+}
+
+/**
+ * Remove all but the newest {@link AGENT_CANT_BACKUPS_KEPT} backups of `path`
+ * that hold packaged template bytes. Only names this module writes are
+ * considered (a user's `<file>.bak-notes` is never touched), and a backup
+ * whose bytes match no shipped template may hold edits, so it is kept. The
+ * instant is an ISO-8601 stamp, so name order is age order. Best-effort: a
+ * failure leaves extra backups, never loses the file.
+ *
+ * @param path - The installed `.cant` file whose backups to prune.
+ */
+function pruneBackups(path: string): void {
+  const dir = dirname(path);
+  const pattern = backupNamePattern(basename(path));
+  try {
+    const packaged = readdirSync(dir)
+      .filter((name) => pattern.test(name))
+      .filter((name) => isPackagedSeedDigest(sha256Hex(readFileSync(join(dir, name)))))
+      .sort();
+    for (const name of packaged.slice(0, -AGENT_CANT_BACKUPS_KEPT)) {
+      unlinkSync(join(dir, name));
+    }
+  } catch {
+    // best-effort: extra backups are harmless
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -359,18 +441,25 @@ export function installAgentFromCant(
   // `agent_registry_agent_skills` attached_at are TEXT ISO-8601 (GLOB CHECK).
   const nowIso = new Date().toISOString();
 
-  // 9. Atomic transaction: copy file, INSERT/UPDATE agent_registry_agents, sync agent_skills.
-  //    On ANY failure roll back the DB AND (if we own the destination file)
-  //    unlink it, restoring pre-call state.
-  const destinationExistedBefore = existsSync(destinationPath);
-  let didCopyFile = false;
+  // 9. Atomic transaction: write file, INSERT/UPDATE agent_registry_agents, sync agent_skills.
+  //    A file with different bytes is first kept as `<dest>.bak-<instant>`
+  //    (T14654). On ANY failure roll back the DB AND restore the destination
+  //    file's previous bytes (or remove it when this call created it).
+  const previousBytes = existsSync(destinationPath) ? readFileSync(destinationPath) : null;
+  const seedSha256 = input.packagedSeed === true ? cantSha256 : null;
+  let didWriteFile = false;
   db.exec('BEGIN IMMEDIATE TRANSACTION');
   try {
     if (!existsSync(destinationDir)) {
       mkdirSync(destinationDir, { recursive: true });
     }
-    copyFileSync(input.cantSource, destinationPath);
-    didCopyFile = true;
+    if (previousBytes === null || !previousBytes.equals(sourceBytes)) {
+      if (previousBytes !== null) {
+        writeBytesAtomic(`${destinationPath}.bak-${nowIso.replace(/[:.]/g, '-')}`, previousBytes);
+      }
+      didWriteFile = true;
+      writeBytesAtomic(destinationPath, sourceBytes);
+    }
 
     const agentUuid = existingRow?.id ?? randomUUID();
     const inserted = !existingRow;
@@ -383,12 +472,12 @@ export function installAgentFromCant(
           transport_type, api_base_url, transport_config, is_active,
           status, created_at, updated_at, requires_reauth,
           tier, can_spawn, orch_level, reports_to,
-          cant_path, cant_sha256, installed_from, installed_at
+          cant_path, cant_sha256, installed_from, installed_at, seed_sha256
         ) VALUES (?, ?, ?, 'custom', 'public', '[]', ?, 'http',
           'local', '{}', 1,
           'online', ?, ?, 0,
           ?, ?, ?, ?,
-          ?, ?, ?, ?)`,
+          ?, ?, ?, ?, ?)`,
       ).run(
         agentUuid,
         agentId,
@@ -404,13 +493,15 @@ export function installAgentFromCant(
         cantSha256,
         input.installedFrom,
         nowIso,
+        seedSha256,
       );
     } else {
       db.prepare(
         `UPDATE agent_registry_agents SET
            skills = ?, updated_at = ?,
            tier = ?, can_spawn = ?, orch_level = ?, reports_to = ?,
-           cant_path = ?, cant_sha256 = ?, installed_from = ?, installed_at = ?
+           cant_path = ?, cant_sha256 = ?, installed_from = ?, installed_at = ?,
+           seed_sha256 = COALESCE(?, seed_sha256)
          WHERE agent_id = ?`,
       ).run(
         JSON.stringify(parsed.skills),
@@ -423,6 +514,7 @@ export function installAgentFromCant(
         cantSha256,
         input.installedFrom,
         nowIso,
+        seedSha256,
         agentId,
       );
     }
@@ -441,6 +533,7 @@ export function installAgentFromCant(
     }
 
     db.exec('COMMIT');
+    if (didWriteFile) pruneBackups(destinationPath);
 
     // Populate an AgentRegistryExtendedFields-shaped view for observability
     // (currently consumed only by callers that log install events).
@@ -467,11 +560,12 @@ export function installAgentFromCant(
     };
   } catch (err) {
     db.exec('ROLLBACK');
-    if (didCopyFile && !destinationExistedBefore) {
+    if (didWriteFile) {
       try {
-        unlinkSync(destinationPath);
+        if (previousBytes === null) unlinkSync(destinationPath);
+        else writeBytesAtomic(destinationPath, previousBytes);
       } catch {
-        // best-effort cleanup; do not mask the original error
+        // best-effort restore; the .bak copy still holds the previous bytes
       }
     }
     throw err;

@@ -164,6 +164,9 @@ export async function strengthenNexusCoAccess(
 // Plasticity decay (time-based weight reduction)
 // ---------------------------------------------------------------------------
 
+/** `nexus_schema_meta` key holding the instant of the last plasticity decay (T14749). */
+export const PLASTICITY_LAST_DECAY_KEY = 'plasticity_last_decay_at';
+
 /**
  * Apply temporal decay to nexus_relations plasticity weights.
  *
@@ -181,11 +184,19 @@ export async function strengthenNexusCoAccess(
  * Only updates rows where `last_accessed_at` is not NULL — new edges
  * with no access record are left unchanged.
  *
+ * Idempotent (T14749): each call decays only the time since the later of the
+ * edge's last access and the previous decay, read from the
+ * {@link PLASTICITY_LAST_DECAY_KEY} stamp in `nexus_schema_meta`, and moves
+ * that stamp to `now` in the same transaction. Decay therefore compounds to
+ * `0.5 ^ (daysSinceAccess / halfLife)` however often it runs, and a second
+ * call at the same instant changes nothing.
+ *
  * Operates on the GLOBAL nexus.db (resolved via `getCleoHome()` through the
  * singleton `getNexusNativeDb()`), not a per-project database. The function
  * takes no arguments intentionally — nexus.db spans all projects in a
  * CLEO installation and decay is applied globally.
  *
+ * @param now - Decay instant; defaults to the current time.
  * @returns Decay result including row count and parameters used
  *
  * @example
@@ -194,7 +205,7 @@ export async function strengthenNexusCoAccess(
  * console.log(`Decayed ${result.updated} edges with ${result.halfLifeDays}-day half-life`);
  * ```
  */
-export async function applyPlasticityDecay(): Promise<PlasticityDecayResult> {
+export async function applyPlasticityDecay(now: Date = new Date()): Promise<PlasticityDecayResult> {
   const { getNexusNativeDb } = await import('../store/nexus-sqlite.js');
   const nativeDb = getNexusNativeDb();
   if (!nativeDb) {
@@ -234,21 +245,46 @@ export async function applyPlasticityDecay(): Promise<PlasticityDecayResult> {
   }
 
   // T11545: decay operates on the partitioned `nexus_relation_weights` table.
-  // Apply decay to all edges with a non-NULL last_accessed_at.
-  // SQLite's julianday('now') - julianday(last_accessed_at) gives days since access.
-  // decay_factor = 0.5 ^ (days / halfLifeDays) = 2 ^ (-days / halfLifeDays)
-  // This is implemented as: weight * EXP(LN(0.5) * julianday(...) / halfLifeDays)
-  const stmt = nativeDb.prepare(`
-    UPDATE nexus_relation_weights
-    SET weight = MAX(0.0, weight * EXP(LN(0.5) * (julianday('now') - julianday(last_accessed_at)) / ?))
-    WHERE last_accessed_at IS NOT NULL AND weight > 0.001
-  `);
-
+  // Each edge decays from the later of its last access and the previous decay
+  // (T14749), so repeated calls compound to exactly
+  // 0.5 ^ (days since access / halfLifeDays) and never decay twice.
+  const nowIso = now.toISOString();
+  const ownsTransaction = !nativeDb.isTransaction;
   try {
-    const result = stmt.run(halfLifeDays);
+    if (ownsTransaction) nativeDb.exec('BEGIN IMMEDIATE');
+    let lastDecayAt: string | null = null;
+    try {
+      const row = nativeDb
+        .prepare('SELECT value FROM nexus_schema_meta WHERE key = ?')
+        .get(PLASTICITY_LAST_DECAY_KEY) as { value: string } | undefined;
+      lastDecayAt = row?.value ?? null;
+    } catch {
+      // No meta table (pre-migration store): decay from last access only.
+    }
+    const result = nativeDb
+      .prepare(`
+        UPDATE nexus_relation_weights
+        SET weight = MAX(0.0, weight * EXP(LN(0.5) * (julianday(:now) -
+          MAX(julianday(last_accessed_at), COALESCE(julianday(:last), 0))) / :halfLife))
+        WHERE last_accessed_at IS NOT NULL AND weight > 0.001
+          AND julianday(:now) > MAX(julianday(last_accessed_at), COALESCE(julianday(:last), 0))
+      `)
+      .run({ now: nowIso, last: lastDecayAt, halfLife: halfLifeDays });
+    try {
+      nativeDb
+        .prepare(
+          `INSERT INTO nexus_schema_meta (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .run(PLASTICITY_LAST_DECAY_KEY, nowIso);
+    } catch {
+      // No meta table (pre-migration store): nothing to stamp.
+    }
+    if (ownsTransaction) nativeDb.exec('COMMIT');
     const updated = typeof result.changes === 'number' ? result.changes : 0;
     return { updated, halfLifeDays, decayPerDay };
   } catch {
+    if (ownsTransaction && nativeDb.isTransaction) nativeDb.exec('ROLLBACK');
     // Best-effort: if the query fails, return zeros
     return { updated: 0, halfLifeDays, decayPerDay };
   }

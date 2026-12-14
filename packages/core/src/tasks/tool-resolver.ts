@@ -201,11 +201,13 @@ const PROJECT_CONTEXT_KEY_MAP: Record<CanonicalTool, string[] | null> = {
 /**
  * `tool:<name>` payloads that are valid evidence but not resolvable through
  * {@link resolveToolCommand}: `test-affected` plans its command from the branch
- * diff (`planAffectedTestRun`) and runs under the canonical `test` class.
+ * diff (`planAffectedTestRun`) and runs under the canonical `test` class;
+ * `config-schema` is CLEO's own schema check of changed CLEO config (T13758).
  *
  * @task T12964
+ * @task T13758
  */
-const PLANNED_TOOLS = ['test-affected'] as const;
+const PLANNED_TOOLS = ['test-affected', 'config-schema'] as const;
 
 /**
  * Set of all valid `tool:<name>` payloads — canonical names, legacy aliases,
@@ -560,6 +562,13 @@ interface ResolveOptions {
    * @task T12633
    */
   executionRoot?: string;
+  /**
+   * The project context to read declared commands from, in place of the
+   * working copy: evidence passes the default-branch copy when a change edits
+   * it (`evidenceProjectContext`, T13779), so a change cannot relax its own
+   * checks. `null` means none.
+   */
+  projectContext?: Record<string, unknown> | null;
 }
 
 /**
@@ -639,7 +648,10 @@ export function resolveToolCommand(
   const isAlias = canonical !== toolName;
 
   // Step 2 — project-context overrides
-  const ctx = loadProjectContext(projectRoot).context;
+  const ctx =
+    opts.projectContext !== undefined
+      ? opts.projectContext
+      : loadProjectContext(projectRoot).context;
 
   const pcKey = PROJECT_CONTEXT_KEY_MAP[canonical];
   if (pcKey) {
@@ -781,6 +793,40 @@ function readNestedString(ctx: Record<string, unknown> | null, path: string[]): 
     cursor = (cursor as Record<string, unknown>)[segment];
   }
   return typeof cursor === 'string' && cursor.length > 0 ? cursor : null;
+}
+
+/**
+ * Why each command a project-context declares cannot run as written (T14039):
+ * every tool command of {@link PROJECT_CONTEXT_KEY_MAP} plus
+ * `testing.affectedCommand`, split as {@link resolveToolCommand} splits them.
+ * A command using shell syntax (`a && b`) is named with the operator and the
+ * package-script remedy, so `tool:config-schema` refuses the config before a
+ * tool run trips on it.
+ *
+ * @param ctx - A parsed project-context.json (anything else declares no command).
+ * @returns One message per unrunnable command; empty when all can run.
+ * @task T14039
+ */
+export function projectContextCommandProblems(ctx: unknown): string[] {
+  const context = isPlainRecord(ctx) ? ctx : null;
+  const keys = [
+    ...Object.values(PROJECT_CONTEXT_KEY_MAP).filter((key): key is string[] => key !== null),
+    ['testing', 'affectedCommand'],
+  ];
+  return keys.flatMap((key) => {
+    const raw = readNestedString(context, key);
+    if (raw === null) return [];
+    try {
+      splitCommandLine(raw, key.join('.'));
+      return [];
+    } catch (error) {
+      return [error instanceof Error ? error.message : String(error)];
+    }
+  });
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**

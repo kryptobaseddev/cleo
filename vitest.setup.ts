@@ -39,6 +39,11 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { afterAll, afterEach, beforeEach, expect } from 'vitest';
 
+// Test forks must not inherit a live coordinator; offline fixtures opt in after setup.
+for (const key of ['ORCA_TERMINAL_HANDLE', 'ORCA_WORKTREE_ID', 'ORCA_WORKSPACE_ID', 'ORCA_RUNTIME_SOURCE_ID', 'ORCA_APP_VERSION']) {
+  delete process.env[key];
+}
+
 // We must patch the CommonJS `child_process` module object so every importer
 // (ESM and CJS) sees the wrapped functions. The ESM namespace object is
 // read-only, so we use createRequire to reach the underlying CJS export.
@@ -233,11 +238,33 @@ writeFileSync(join(sandbox, '.cleo-test-sandbox'), 'vitest fork sandbox (T12687)
 delete process.env.CLEO_TEST_ALLOW_PROJECT_DB;
 process.env.CLEO_TEST_ALLOWED_DB_ROOTS = sandbox;
 process.env.CLEO_DISABLE_LOCAL_INFERENCE = '1';
-// T13133: admission never samples the HOST's memory or CPU pressure in a test,
-// so a loaded dev machine or a PSI-noisy runner cannot turn a test's admission
-// into a refusal. Tests of pressure behaviour pass their own sampler, or
-// delete this in their own setup.
-process.env.CLEO_ADMISSION_PRESSURE = 'off';
+// T12349: a test's `git commit` in a repo with CLEO hooks never starts a real
+// background NEXUS reindex. Hook tests that need it unset this per spawn.
+process.env.CLEO_NEXUS_AUTO_REINDEX = 'off';
+// T14379: the default AgentMBX client acts as if agentmbx is absent, so no
+// test reaches a real install. Tests that need it inject a fake runner.
+process.env.CLEO_AGENTMBX_DISABLE = '1';
+// T13133, T14282: admission never samples the HOST's memory or CPU pressure in
+// a test, so a loaded dev machine or a PSI-noisy runner cannot turn a test's
+// admission into a refusal. It reads a calm fixture instead, through the real
+// admission logic; the fixture is honoured only below the sandbox marker
+// written above. Tests of pressure behaviour pass their own sampler, point
+// this at a hot fixture, or delete it in their own setup.
+const calmSample = join(sandbox, 'calm-resource-sample.json');
+const calmPsi = { avg10: 0, avg60: 0, avg300: 0, totalUs: 0 };
+writeFileSync(
+  calmSample,
+  JSON.stringify({
+    sampledAtMs: 0,
+    pressureAvailable: true,
+    memAvailableBytes: 64 * 1024 ** 3,
+    globalPressure: { some: calmPsi, full: calmPsi },
+    slicePressure: null,
+    cpuPressure: null,
+    walObservations: [],
+  }),
+);
+process.env.CLEO_RESOURCE_SAMPLE_FILE = calmSample;
 // Heavy runs plan for half the budget in every test fork, CI runner or not
 // (T13132): `CI` would otherwise switch the per-run share to the whole budget.
 // Tests of the CI mode pass their own environment.

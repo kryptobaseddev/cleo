@@ -39,6 +39,11 @@ export interface AcceptanceGateRunOptions
   extends Pick<ProcessCaptureOptions, 'memoryMaxMb' | 'tasksMax'> {
   /** Explicit project root, or the captured operation's project root. */
   projectRoot?: string;
+  /**
+   * Task whose `task/<id>` worktree may be the tree the gates run in (T14058);
+   * absent skips that tier of `resolveTypedGateRoot`.
+   */
+  taskId?: string;
   /** Manual gates remain skipped and never become machine proof. */
   skipManual?: boolean;
   /** Original admitted operation, including project identity, deadline and cancellation. */
@@ -117,6 +122,15 @@ export interface GateBase {
    * covers only the surrounding bookkeeping, never a gate (T12621).
    */
   timeoutMs?: number;
+
+  /**
+   * Name of an evidence repository the project declares in
+   * `.cleo/project-context.json` (`evidence.repositories`, T14078): the gate
+   * runs in that checkout, its inputs are captured there and it is
+   * revalidated there. A name the project does not declare is refused.
+   * Absent, the gate runs in the task's evidence tree.
+   */
+  repo?: string;
 }
 
 // ─── Variants ────────────────────────────────────────────────────────────────
@@ -127,9 +141,10 @@ export interface GateBase {
  *
  * A positive `minCount` additionally requires the gate's OWN command to emit a
  * machine-readable report satisfying `testCountReportSchema` (e.g. by adding
- * `--reporter=json`). A run that emits none is an error, never a pass: an exit
- * code carries no count, and a report file written by some other invocation is
- * not bound to this execution.
+ * `--reporter=json`), a `testCountSummarySchema` last stdout line, or node:test
+ * TAP (`--test-reporter=tap`, T14051). A run that emits none is an error,
+ * never a pass: an exit code carries no count, and a report file written by
+ * some other invocation is not bound to this execution.
  */
 export interface TestGate extends GateBase {
   kind: 'test';
@@ -155,6 +170,17 @@ export interface TestGate extends GateBase {
   cwd?: string;
   /** Environment variable overrides. Keys must match `/^[A-Z_][A-Z0-9_]*$/`. */
   env?: Record<string, string>;
+  /**
+   * Inherited environment variable names this gate's cached pass depends on,
+   * e.g. `DATABASE_URL` (T14034). A pass is cached against the gate's `env`
+   * keys, these names and a fixed tool-input set (`NODE_OPTIONS`, the
+   * heavy-run overlay, `CI`, `LANG`, `LC_*`, and the resolved path of the
+   * gate's executable); any other variable (`PWD`, `SHLVL`, harness ids) can
+   * differ between the `--run` shell and the write. `PATH` itself is not
+   * hashed (T14063): list it here to make the whole search path an input.
+   * The gate still launches with the whole environment.
+   */
+  envKeys?: string[];
 }
 
 /**
@@ -233,6 +259,17 @@ export interface CommandGate extends GateBase {
   cwd?: string;
   /** Environment variable overrides. */
   env?: Record<string, string>;
+  /**
+   * Inherited environment variable names this gate's cached pass depends on,
+   * e.g. `DATABASE_URL` (T14034). A pass is cached against the gate's `env`
+   * keys, these names and a fixed tool-input set (`NODE_OPTIONS`, the
+   * heavy-run overlay, `CI`, `LANG`, `LC_*`, and the resolved path of the
+   * gate's executable); any other variable (`PWD`, `SHLVL`, harness ids) can
+   * differ between the `--run` shell and the write. `PATH` itself is not
+   * hashed (T14063): list it here to make the whole search path an input.
+   * The gate still launches with the whole environment.
+   */
+  envKeys?: string[];
 }
 
 /**
@@ -403,6 +440,8 @@ export interface AcceptanceGateCacheInputs {
   environmentHash: string | null;
   /** The captured input files. */
   artifacts: readonly AcceptanceGateArtifact[];
+  /** Captured invocation, when comparing an authenticated pass across checkouts. */
+  invocation?: AcceptanceGateInvocation;
 }
 
 /**
@@ -441,6 +480,19 @@ export interface AcceptanceGateInvocation {
   cwd: string;
   /** SHA-256 of the canonically ordered effective environment. */
   environmentHash: string;
+  /**
+   * Real path of the executable `command` resolved to on the gate's `PATH`
+   * (T14063); absent when it resolves to nothing. Part of `environmentHash`,
+   * which no longer hashes `PATH` wholesale.
+   */
+  executable?: string;
+  /**
+   * SHA-256 of each `[name, value]` entry `environmentHash` covers, keyed by
+   * variable name (T14063), so a refusal can name the variables that changed.
+   * Absent on receipts recorded before T14063, whose `environmentHash` still
+   * covers `PATH`.
+   */
+  environmentKeys?: Record<string, string>;
 }
 
 /**
@@ -496,6 +548,10 @@ export interface AcceptanceGateBinding {
 export interface AcceptanceGateTreeBinding {
   /** HEAD commit of the tree the gate ran in. */
   headSha: string;
+  /** Immutable git tree object captured with the pass; absent on legacy receipts. */
+  treeHash?: string;
+  /** Merge commit this carried pass was accepted for. */
+  mergeSha?: string;
   /** True when that tree had no uncommitted tracked changes. */
   clean: boolean;
   /** Gate working directory, relative to the tree root (`.` for the root). */

@@ -41,12 +41,12 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { getLogger } from '../logger.js';
-import type { WorktreeIntegrationResult } from '../spawn/branch-lock.js';
+import type { WorktreeLifecycleState } from '@cleocode/contracts';
 import {
   completeAgentWorktreeIntegration,
-  resolveAgentWorktreeRoot,
-} from '../spawn/branch-lock.js';
+  type WorktreeIntegrationResult,
+} from '../spawn/branch-integration.js';
+import { readWorktreeLifecycleState } from '../spawn/branch-lock.js';
 import {
   appendWorktreeAuditEntry,
   resolveWorktreeAuditActor,
@@ -123,6 +123,8 @@ export interface CompleteWorktreeForTaskResult {
   outcome: 'merged' | 'noop' | 'manual' | 'conflict';
   /** Underlying integration result when an auto-merge was attempted. */
   integration: WorktreeIntegrationResult | null;
+  /** The task's worktree as completion saw it before acting (T10871). */
+  state: WorktreeLifecycleState;
   /** Human-readable reason — surfaced in CLI envelopes and audit rows. */
   reason: string;
   /**
@@ -252,8 +254,11 @@ export function completeWorktreeForTask(
 ): CompleteWorktreeForTaskResult {
   const resolve = opts.resolve ?? 'auto';
   const actor = resolveWorktreeAuditActor();
-  const worktreeRoot = resolveAgentWorktreeRoot(projectRoot);
-  const worktreePath = join(worktreeRoot, taskId);
+  // T10871: one typed read of the worktree (path, branch, provisioning, lock,
+  // dirt); audit rows and recovery steps name the worktree git actually has.
+  const state = readWorktreeLifecycleState(projectRoot, taskId);
+  const worktreePath = state.path;
+  // The integration merges `task/<id>`, so audit rows name that branch.
   const branch = `task/${taskId}`;
 
   // ---- Manual resolve: write audit row and return. -----------------------
@@ -273,6 +278,7 @@ export function completeWorktreeForTask(
     );
     return {
       taskId,
+      state,
       outcome: 'manual',
       integration: null,
       reason: 'Worktree marked as manually-handled (--resolve manual).',
@@ -296,6 +302,7 @@ export function completeWorktreeForTask(
     );
     return {
       taskId,
+      state,
       outcome: 'noop',
       integration: null,
       reason: `Worktree for ${taskId} already integrated (audit log shows prior merge).`,
@@ -326,6 +333,7 @@ export function completeWorktreeForTask(
     );
     return {
       taskId,
+      state,
       outcome: 'merged',
       integration,
       reason: `Merged ${integration.commitCount} commits into ${integration.targetBranch}.`,
@@ -359,11 +367,74 @@ export function completeWorktreeForTask(
     );
     return {
       taskId,
+      state,
       outcome: 'noop',
       integration,
       reason: integration.landedUpstream
         ? `${branch} already landed upstream — nothing to integrate locally. ${integration.hint ?? ''}`.trim()
         : `No worktree or task branch for ${taskId} — nothing to integrate (task was not worked on a task branch).`,
+    };
+  }
+
+  // ---- Not provisioned by CLEO: never merged (T14053). --------------------
+  if (integration.notProvisioned) {
+    appendWorktreeAuditEntry(
+      projectRoot,
+      {
+        actor,
+        action: 'complete-skip',
+        target: worktreePath,
+        branch,
+        taskId,
+        reason: `'${branch}' not provisioned by CLEO — not merged (T14053)`,
+        success: true,
+      },
+      opts.lifecycleAuditPath,
+    );
+    return {
+      taskId,
+      state,
+      outcome: 'noop',
+      integration,
+      reason: integration.hint ?? `'${branch}' was not provisioned by CLEO, so it is not merged.`,
+    };
+  }
+
+  // ---- Main checkout would be disturbed: refused before any merge. -------
+  //
+  // T14053 — the merge checks out the default branch in the main checkout, so
+  // a checkout on another branch or with uncommitted tracked changes is left
+  // alone. Nothing was switched or merged; the worktree is preserved.
+  if (integration.rootRefused) {
+    appendWorktreeAuditEntry(
+      projectRoot,
+      // @sync-invariant none:local-only the main checkout's git state on this machine; an audit-file row, never replicated
+      {
+        actor,
+        action: 'complete-conflict',
+        target: worktreePath,
+        branch,
+        taskId,
+        reason: 'main checkout not mergeable as-is — local merge refused (T14053)',
+        success: false,
+        error: integration.error,
+      },
+      opts.lifecycleAuditPath,
+    );
+    return {
+      taskId,
+      state,
+      outcome: 'conflict',
+      integration,
+      reason: `Local merge refused: ${integration.error ?? 'the main checkout cannot take it'}`,
+      recovery: {
+        worktreePath,
+        branch,
+        steps: [
+          `git -C ${JSON.stringify(projectRoot)} status   # needs '${integration.targetBranch}' checked out, no uncommitted changes`,
+          `cleo orchestrate worktree-complete ${taskId}`,
+        ],
+      },
     };
   }
 
@@ -390,6 +461,7 @@ export function completeWorktreeForTask(
     );
     return {
       taskId,
+      state,
       outcome: 'conflict',
       integration,
       reason:
@@ -425,6 +497,7 @@ export function completeWorktreeForTask(
 
   return {
     taskId,
+    state,
     outcome: 'conflict',
     integration,
     reason: integration.error ?? 'Auto-merge failed; worktree preserved for manual resolution.',
@@ -447,13 +520,13 @@ export function completeWorktreeForTask(
 export { WORKTREE_LIFECYCLE_AUDIT_FILE };
 
 // ---------------------------------------------------------------------------
-// Auto-invoke wrapper for cleo complete <taskId> (Saga T10176 · D010)
+// Integration opt-out for cleo complete <taskId> (T9548 · T14053)
 // ---------------------------------------------------------------------------
 
 /**
  * Environment variable that, when set to a truthy value (`'1'`, `'true'`,
- * any non-empty string other than `'0'` / `'false'`), disables the
- * auto-invoke wrapper {@link maybeAutoCompleteWorktreeForTask}.
+ * any non-empty string other than `'0'` / `'false'`), switches off the worktree
+ * integration `cleo complete` runs, like `--no-integrate` (T14053).
  *
  * Use this for manual flows where the operator wants to inspect the worktree
  * before integration, or for CI smoke tests that exercise `cleo complete`
@@ -462,38 +535,6 @@ export { WORKTREE_LIFECYCLE_AUDIT_FILE };
  * @task T9548
  */
 export const AUTO_WORKTREE_COMPLETE_ENV = 'CLEO_NO_AUTO_WORKTREE_COMPLETE';
-
-/**
- * Diagnostic envelope returned by {@link maybeAutoCompleteWorktreeForTask}.
- *
- * Surfaced on the `cleo complete` engine result under
- * `data.worktreeAutoComplete` so the CLI can render an informative summary
- * to the operator (e.g. "merged 3 commits into main" or "conflict — worktree
- * preserved at <path>").
- *
- * @task T9548
- */
-export interface AutoCompleteWorktreeResult {
-  /** Whether the integration attempt actually ran. */
-  ran: boolean;
-  /**
-   * Why the wrapper skipped, or what outcome the inner SDK produced:
-   *
-   *  - `'env-disabled'`     — `CLEO_NO_AUTO_WORKTREE_COMPLETE=1` was set.
-   *  - `'no-worktree'`      — no CLEO worktree exists for the task.
-   *  - `'merged'`           — auto-merge succeeded.
-   *  - `'noop'`             — idempotent skip (already integrated).
-   *  - `'manual'`           — `resolve: 'manual'` was passed.
-   *  - `'conflict'`         — merge conflict; worktree preserved.
-   *  - `'sdk-threw'`        — `completeWorktreeForTask` threw — best-effort
-   *                            wrapper caught and surfaced the message here.
-   */
-  outcome: 'env-disabled' | 'no-worktree' | 'merged' | 'noop' | 'manual' | 'conflict' | 'sdk-threw';
-  /** Human-readable explanation of the outcome. */
-  reason: string;
-  /** Underlying SDK envelope when {@link ran} is true. */
-  integration?: CompleteWorktreeForTaskResult;
-}
 
 /**
  * Read the env-var skip toggle. Treats `'0'`, `'false'`, `''`, and an absent
@@ -513,96 +554,58 @@ export function isAutoWorktreeCompleteDisabled(env: NodeJS.ProcessEnv = process.
 }
 
 /**
- * Best-effort wrapper that auto-invokes {@link completeWorktreeForTask} from
- * the `cleo complete <taskId>` path.
+ * Why completion leaves the task's worktree branch alone, or `undefined` when
+ * it integrates: `--no-integrate` first, then {@link AUTO_WORKTREE_COMPLETE_ENV}.
+ * `cleo complete` and `cleo done --plan` share it, so both say the same (T14053).
  *
- * Behaviour:
+ * @param noIntegrate - Whether `--no-integrate` was passed.
+ * @param env - Environment to read (defaults to `process.env`).
+ * @returns The skip reason, or `undefined`.
  *
- * 1. **Env skip** — when {@link AUTO_WORKTREE_COMPLETE_ENV} is set, the
- *    wrapper returns `outcome: 'env-disabled'` and NEVER touches git or the
- *    audit log. No `complete` audit row is written.
- * 2. **Worktree absence** — when no CLEO worktree exists for the task
- *    (under {@link resolveAgentWorktreeRoot}), the wrapper returns
- *    `outcome: 'no-worktree'` immediately. Idempotent: re-running a second
- *    time produces the same envelope. The wrapper writes NO audit row in
- *    this case — the absence of a worktree is the natural identity element
- *    for "already complete".
- * 3. **SDK invoke** — otherwise the wrapper calls
- *    {@link completeWorktreeForTask} and maps its outcome into the
- *    diagnostic envelope. The SDK itself owns audit-row emission for every
- *    real lifecycle event (`complete`, `complete-skip`, `complete-conflict`,
- *    `complete-manual`).
- * 4. **Never throw** — the SDK call is wrapped in `try/catch`. A throw is
- *    surfaced as `outcome: 'sdk-threw'` with the message in `reason`, so the
- *    parent `cleo complete` envelope is never derailed by an auto-merge
- *    hiccup. The task completion has already landed — the worktree integration
- *    is strictly a best-effort post-step.
- *
- * @param taskId       - Task ID whose worktree should be integrated.
- * @param projectRoot  - Absolute path to the project root (canonical, NOT the
- *                       worktree path — `getProjectRoot()` already walks up
- *                       from a worktree gitlink to the main repo, see T9092).
- * @param opts         - Optional pass-through to {@link CompleteWorktreeForTaskOpts}
- *                       (used by tests to override audit paths + skip fetch).
- * @returns Diagnostic envelope describing what happened.
- *
- * @task T9548
+ * @example
+ * ```ts
+ * integrationDisabledReason(true); // '--no-integrate was passed; …'
+ * ```
+ * @task T14053
  */
-export function maybeAutoCompleteWorktreeForTask(
+export function integrationDisabledReason(
+  noIntegrate: boolean | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (noIntegrate)
+    return '--no-integrate was passed; the task branch and worktree are left as they are';
+  if (isAutoWorktreeCompleteDisabled(env)) {
+    return `${AUTO_WORKTREE_COMPLETE_ENV} is set; the task branch and worktree are left as they are`;
+  }
+  return undefined;
+}
+
+/**
+ * Audit a spawn auto-complete skipped by {@link AUTO_WORKTREE_COMPLETE_ENV}:
+ * a `complete-skip` row with `reason: 'env-override'` in the lifecycle audit
+ * log (worktree-lifecycle MUST-19). The worktree and branch are untouched.
+ *
+ * @param taskId - Task whose auto-complete was skipped.
+ * @param projectRoot - Absolute path to the project root.
+ * @param lifecycleAuditPath - Override for the lifecycle audit log (tests).
+ * @task T14057
+ */
+export function recordAutoCompleteEnvSkip(
   taskId: string,
   projectRoot: string,
-  opts: CompleteWorktreeForTaskOpts = {},
-): AutoCompleteWorktreeResult {
-  const log = getLogger('orchestrate:auto-complete');
-
-  // 1. Env-var skip.
-  if (isAutoWorktreeCompleteDisabled()) {
-    log.debug(
-      { taskId, env: AUTO_WORKTREE_COMPLETE_ENV },
-      'auto-worktree-complete disabled via env-var — skipping',
-    );
-    return {
-      ran: false,
-      outcome: 'env-disabled',
-      reason: `${AUTO_WORKTREE_COMPLETE_ENV} is set — auto-merge skipped`,
-    };
-  }
-
-  // 2. Worktree absence check.
-  const worktreeRoot = resolveAgentWorktreeRoot(projectRoot);
-  const worktreePath = join(worktreeRoot, taskId);
-  if (!existsSync(worktreePath)) {
-    log.debug({ taskId, worktreePath }, 'no CLEO worktree found for task — skipping auto-complete');
-    return {
-      ran: false,
-      outcome: 'no-worktree',
-      reason: `No CLEO worktree at ${worktreePath} — nothing to integrate`,
-    };
-  }
-
-  // 3. Invoke the SDK. Catch any throw so task-completion is never derailed.
-  try {
-    const integration = completeWorktreeForTask(taskId, projectRoot, opts);
-    log.info(
-      { taskId, outcome: integration.outcome, reason: integration.reason },
-      'auto-worktree-complete invoked from cleo complete',
-    );
-    return {
-      ran: true,
-      outcome: integration.outcome,
-      reason: integration.reason,
-      integration,
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log.warn(
-      { taskId, err: message },
-      'auto-worktree-complete SDK threw — task completion preserved',
-    );
-    return {
-      ran: false,
-      outcome: 'sdk-threw',
-      reason: `completeWorktreeForTask threw: ${message}`,
-    };
-  }
+  lifecycleAuditPath?: string,
+): void {
+  appendWorktreeAuditEntry(
+    projectRoot,
+    {
+      actor: resolveWorktreeAuditActor(),
+      action: 'complete-skip',
+      target: readWorktreeLifecycleState(projectRoot, taskId).path,
+      branch: `task/${taskId}`,
+      taskId,
+      reason: 'env-override',
+      success: true,
+    },
+    lifecycleAuditPath,
+  );
 }

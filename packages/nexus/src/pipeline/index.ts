@@ -112,10 +112,11 @@ export {
   computeExtractorFingerprint,
   decodeParseCacheEntry,
   encodeParseCacheEntry,
+  parseCacheFingerprint,
 } from './parse-cache.js';
 // Parse loop (T534, T536)
 export type { ParseLoopOptions, ParseLoopResult } from './parse-loop.js';
-export { runParseLoop } from './parse-loop.js';
+export { isParseablePath, runParseLoop } from './parse-loop.js';
 // Process detection (T538)
 export type {
   ProcessDetectionConfig,
@@ -184,7 +185,7 @@ import {
 } from './import-processor.js';
 import type { KnowledgeGraph, NexusDbInsert, NexusTables } from './knowledge-graph.js';
 import { createKnowledgeGraph } from './knowledge-graph.js';
-import { computeExtractorFingerprint } from './parse-cache.js';
+import { computeExtractorFingerprint, parseCacheFingerprint } from './parse-cache.js';
 import { oversizedFileCoverage, runParseLoop } from './parse-loop.js';
 import { detectProcesses } from './process-processor.js';
 import { resolveAccesses } from './processors/access-processor.js';
@@ -202,6 +203,14 @@ import { processStructure } from './structure-processor.js';
 export interface PipelineOptions {
   /** Per-file parser bounds and cancellation propagated into isolated execution. */
   parserLimits?: ParserExecutionLimits;
+  /**
+   * Epoch milliseconds at which the run's budget ends (T14016). Synchronous
+   * phases that cannot be interrupted (community detection) start only when
+   * their estimate fits what is left, and are skipped otherwise.
+   */
+  deadlineAt?: number;
+  /** The previous run's community phase duration, the measured estimate for {@link deadlineAt}. */
+  communityEstimateMs?: number;
   /** Existing runtime process launcher; required for isolated production parsing. */
   parserExecution?: ParserExecutionPort;
   /**
@@ -239,6 +248,28 @@ export interface PipelineOptions {
    * incremental reuse; without it an incremental request parses every file.
    */
   loadParseCache?: () => GraphParseCacheEntry[] | Promise<GraphParseCacheEntry[]>;
+  /**
+   * Let a full rebuild reuse cache entries that are provably exact (same path,
+   * content hash and extractor fingerprint), such as those an earlier aborted
+   * run checkpointed (T14009). The owner sets it unless the rebuild was
+   * explicitly requested (`--full`) or the graph is being re-bound.
+   *
+   * @default false
+   */
+  resumeParseCache?: boolean;
+  /**
+   * Persist parsed extractions outside the graph publication, so an aborted or
+   * killed run keeps its parse work (T14009). Writes run on a timer, never
+   * inside a parse-result callback (T14016). A throw disables checkpointing for
+   * the rest of the run; the publication still carries every entry.
+   */
+  checkpointParseCache?: (entries: readonly GraphParseCacheEntry[]) => void;
+  /**
+   * Milliseconds between checkpoint writes (T14016).
+   *
+   * @default PARSE_CHECKPOINT_INTERVAL_MS
+   */
+  checkpointIntervalMs?: number;
   /**
    * Extractor fingerprint recorded with the published generation (`null` when
    * none was recorded). An unchanged tree is reported `unchanged` only when it
@@ -373,6 +404,22 @@ export interface PipelineResult {
 
 /** Default share of changed files above which an incremental run rebuilds fully. */
 export const DEFAULT_MAX_INCREMENTAL_CHANGE_RATIO = 0.3;
+
+/**
+ * Milliseconds between parse-cache checkpoint writes (T14016). A write is one
+ * synchronous transaction, so it runs on a timer, off the parse-result path;
+ * a kill loses at most this much parse work.
+ */
+export const PARSE_CHECKPOINT_INTERVAL_MS = 2_000;
+
+/**
+ * Pending extractions that schedule an early checkpoint (T14016), bounding the
+ * memory a slow timer can hold. The write itself is still deferred.
+ */
+const PARSE_CHECKPOINT_MAX_PENDING = 2_048;
+
+/** Resolution sites between abort checks (T14009). */
+const ABORT_CHECK_EVERY = 256;
 
 // ---------------------------------------------------------------------------
 // getIndexStats
@@ -641,7 +688,10 @@ export async function runPipeline(
 
   // Mode decision (T12315). Extraction is reused only where it is provably what
   // re-parsing would produce; everything downstream of extraction always reruns.
-  const fingerprint = options?.publishGraph ? computeExtractorFingerprint() : null;
+  // T14016: the cache identity includes the parser limits that decide whether a file extracts.
+  const fingerprint = options?.publishGraph
+    ? parseCacheFingerprint(computeExtractorFingerprint(), options.parserLimits)
+    : null;
   let mode: 'incremental' | 'full' = 'full';
   let reason = options?.fullReason ?? 'full rebuild requested';
   let changedFiles = 0;
@@ -670,7 +720,7 @@ export async function runPipeline(
       reason = 'no previous index to reuse';
     } else if (differing === 0 && !currentBuild) {
       reason = fingerprint
-        ? 'no source changed, but the published generation was produced by a different extractor build'
+        ? 'no source changed, but the published generation was produced by a different extractor build or parser limits'
         : 'no source changed, but the extractor build could not be fingerprinted to prove the published generation current';
     } else if (differing === 0) {
       process.stderr.write(
@@ -731,7 +781,7 @@ export async function runPipeline(
         reason = 'no parse cache was committed with the previous generation';
       } else if (matching.length === 0) {
         reason =
-          'the extractor build changed since the cached parse, so no cached extraction is current';
+          'the extractor build or parser limits changed since the cached parse, so no cached extraction is current';
       } else {
         // Decoded lazily, one file at a time, by the parse loop (T13656).
         for (const entry of matching) {
@@ -753,6 +803,22 @@ export async function runPipeline(
   }
   if (options?.requireIncremental && mode === 'full')
     throw new Error(`a full rebuild is required (${reason}); run cleo nexus analyze`);
+  // T14009: a full rebuild still reuses extractions that are provably exact
+  // (this build's fingerprint and the file's content hash), e.g. those an
+  // earlier run checkpointed before it was aborted, whatever build produced
+  // the published graph: entries from an older build never match.
+  if (mode === 'full' && options?.resumeParseCache && fingerprint && options.loadParseCache) {
+    const entries = await options.loadParseCache();
+    cachedPaths = entries.map((entry) => entry.path);
+    for (const entry of entries) {
+      if (entry.fingerprint !== fingerprint) continue;
+      const scanned = scannedFiles.get(entry.path);
+      if (scanned?.contentHash && scanned.contentHash === entry.contentHash)
+        reusableEntries.set(entry.path, entry);
+    }
+    if (reusableEntries.size > 0)
+      reason += `; resumed ${reusableEntries.size} cached extraction(s) from an earlier run`;
+  }
 
   // Phase 2: Build File + Folder nodes with CONTAINS edges
   // Include all files so the replacement graph has complete structure.
@@ -789,15 +855,28 @@ export async function runPipeline(
   // resolve imports and barrels over the MERGED extraction of every file.
   process.stderr.write('[nexus] Phase 3: Parsing files...\n');
   const cacheUpserts: GraphParseCacheEntry[] = [];
-  const {
-    allHeritage,
-    allCalls,
-    allAccesses,
-    barrelMap,
-    parsedFileCount,
-    reusedFileCount,
-    reusedPaths,
-  } = await runParseLoop(files, graph, symbolTable, importCtx, repoPath, {
+  // T14009: checkpoint parsed extractions as they arrive.
+  const checkpoint = fingerprint ? options?.checkpointParseCache : undefined;
+  let checkpointing = checkpoint !== undefined;
+  const checkpointed = new Set<string>();
+  let pendingCheckpoint: GraphParseCacheEntry[] = [];
+  let earlyFlush = false;
+  const flushCheckpoint = (): void => {
+    earlyFlush = false;
+    if (!checkpointing || !checkpoint || pendingCheckpoint.length === 0) return;
+    const batch = pendingCheckpoint;
+    pendingCheckpoint = [];
+    try {
+      checkpoint(batch);
+      for (const entry of batch) checkpointed.add(entry.path);
+    } catch (error) {
+      checkpointing = false;
+      process.stderr.write(
+        `[nexus] Parse checkpointing stopped (${error instanceof Error ? error.message : String(error)}); the publication still carries every extraction.\n`,
+      );
+    }
+  };
+  const parseLoop = runParseLoop(files, graph, symbolTable, importCtx, repoPath, {
     tsconfigPaths,
     namedImportMap,
     publicationGeneration,
@@ -818,6 +897,24 @@ export async function runPipeline(
             });
         }
       : undefined,
+    onFileParsed: checkpoint
+      ? (path, payload) => {
+          const contentHash = scannedFiles.get(path)?.contentHash;
+          if (!checkpointing || !contentHash || !fingerprint) return;
+          pendingCheckpoint.push({
+            path,
+            contentHash,
+            fingerprint,
+            generation: publicationGeneration,
+            payload,
+          });
+          // T14016: never write here; a full buffer only brings the write forward.
+          if (pendingCheckpoint.length >= PARSE_CHECKPOINT_MAX_PENDING && !earlyFlush) {
+            earlyFlush = true;
+            setImmediate(flushCheckpoint);
+          }
+        }
+      : undefined,
     onFileReport: (report) => {
       const file = scannedFiles.get(report.path);
       reports.set(report.path, {
@@ -828,12 +925,44 @@ export async function runPipeline(
       });
     },
   });
+  const checkpointTimer = checkpoint
+    ? setInterval(flushCheckpoint, options?.checkpointIntervalMs ?? PARSE_CHECKPOINT_INTERVAL_MS)
+    : undefined;
+  checkpointTimer?.unref();
+  let parsed: Awaited<typeof parseLoop>;
+  try {
+    parsed = await parseLoop;
+  } finally {
+    clearInterval(checkpointTimer);
+    // An aborted parse keeps what it finished.
+    flushCheckpoint();
+  }
+  const {
+    allHeritage,
+    allCalls,
+    allAccesses,
+    barrelMap,
+    parsedFileCount,
+    reusedFileCount,
+    reusedPaths,
+    reuseDecodeMs,
+    missingGrammars,
+  } = parsed;
   if (mode === 'incremental') {
     process.stderr.write(
       `[nexus] Incremental: parsed ${parsedFileCount} file(s), reused ${reusedFileCount} cached extraction(s); resolving all ${parsedFileCount + reusedFileCount} against the merged symbol table\n`,
     );
   }
   endPhase('parse');
+  // T14014: decoding reused extractions is not parsing; report it apart so a
+  // cost estimate's per-file parse rate counts parsing only.
+  if (reuseDecodeMs > 0) {
+    phaseMs['parse'] = Math.max(0, (phaseMs['parse'] ?? 0) - reuseDecodeMs);
+    phaseMs['reuseDecode'] = reuseDecodeMs;
+  }
+  // T14009: the budget is honoured between and inside the whole-graph phases.
+  const abortSignal = options?.parserLimits?.signal;
+  abortSignal?.throwIfAborted();
 
   // Phase 3c: Heritage resolution — emit EXTENDS + IMPLEMENTS edges
   // Uses resolutionCtx (fully populated after parse loop) for parent type lookup.
@@ -860,7 +989,9 @@ export async function runPipeline(
     type: 'calls' | 'accesses',
     sites: Iterable<T>,
   ): Generator<T> {
+    let seen = 0;
     for (const site of sites) {
+      if (++seen % ABORT_CHECK_EVERY === 0) abortSignal?.throwIfAborted();
       syntaxScopes.set(`${type}\0${site.sourceId}`, site.filePath);
       yield site;
     }
@@ -879,6 +1010,8 @@ export async function runPipeline(
   process.stderr.write(
     `[nexus] Class members: has_method=${callResult.hasMethodCount}, has_property=${callResult.hasPropertyCount}\n`,
   );
+
+  abortSignal?.throwIfAborted();
 
   // Phase 3f: Access resolution — emit ACCESSES edges (T1837)
   // Runs after call resolution so the SymbolTable is fully populated with all
@@ -905,10 +1038,16 @@ export async function runPipeline(
     );
   }
   endPhase('resolve');
+  abortSignal?.throwIfAborted();
 
   // Phase 5: Community detection (Louvain)
   process.stderr.write('[nexus] Phase 5: Detecting communities...\n');
-  const communityResult = await detectCommunities(graph);
+  const communityResult = await detectCommunities(graph, abortSignal, {
+    ...(options?.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
+    ...(options?.communityEstimateMs !== undefined
+      ? { estimateMs: options.communityEstimateMs }
+      : {}),
+  });
   process.stderr.write(
     `[nexus] Communities: ${communityResult.stats.totalCommunities} detected, modularity=${communityResult.stats.modularity.toFixed(3)}, nodes=${communityResult.stats.nodesProcessed}\n`,
   );
@@ -916,7 +1055,8 @@ export async function runPipeline(
 
   // Phase 6: Process (execution flow) detection
   process.stderr.write('[nexus] Phase 6: Detecting execution flows...\n');
-  const processResult = await detectProcesses(graph, communityResult.memberships);
+  abortSignal?.throwIfAborted();
+  const processResult = await detectProcesses(graph, communityResult.memberships, {}, abortSignal);
   process.stderr.write(
     `[nexus] Processes: ${processResult.stats.totalProcesses} flows, cross-community=${processResult.stats.crossCommunityCount}, avg-steps=${processResult.stats.avgStepCount}\n`,
   );
@@ -940,21 +1080,28 @@ export async function runPipeline(
     const failed = [...reports.values()].filter((report) => report.status === 'failed');
     if (failed.length > 0) {
       const ratio = failed.length / Math.max(1, reports.size);
+      // T14665: a missing grammar is named once with its package and fix, not
+      // once per file; the other failures are still listed per file.
+      const grammarPaths = new Set(missingGrammars.flatMap((gap) => gap.paths));
+      const causes = [
+        ...missingGrammars.map((gap) => `${gap.paths.length} file(s) not parsed. ${gap.message}`),
+        ...failed
+          .filter((report) => !grammarPaths.has(report.path))
+          .map((report) => `${report.path}: ${report.reason}`),
+      ];
       // A systemic failure differs in kind from a few awkward files: if most of
       // the repository will not parse, the generation would misrepresent it.
       if (ratio > UNPARSED_FILE_REFUSAL_RATIO) {
         throw new Error(
           `Index generation failed for ${failed.length} of ${reports.size} file(s) — more than ` +
             `${Math.round(UNPARSED_FILE_REFUSAL_RATIO * 100)}% of the repository, so the ` +
-            `generation would misrepresent it and the previous graph is retained: ${failed
-              .map((report) => `${report.path}: ${report.reason}`)
-              .join('; ')}`,
+            `generation would misrepresent it and the previous graph is retained: ${causes.join('; ')}`,
         );
       }
       process.stderr.write(
         `[nexus] ${failed.length} of ${reports.size} file(s) could not be parsed and are ABSENT ` +
           `from this index; every other file was indexed. Symbols defined in them will not be ` +
-          `found:\n${failed.map((report) => `  ${report.path}: ${report.reason}`).join('\n')}\n`,
+          `found:\n${causes.map((cause) => `  ${cause}`).join('\n')}\n`,
       );
     }
     // Refuse a generation built from files edited, removed, or renamed while
@@ -1003,6 +1150,7 @@ export async function runPipeline(
       cacheUpserts,
       reusedPaths,
       cachedPaths,
+      checkpointing ? checkpointed : undefined,
     );
     publication.references = storedReferences;
     options.parserLimits?.signal?.throwIfAborted();
@@ -1047,6 +1195,7 @@ export async function runPipeline(
       reusedFiles: reusedFileCount,
       resolvedFiles: parsedFileCount + reusedFileCount,
       phaseMs,
+      ...(communityResult.skipped ? { communitiesSkipped: communityResult.skipped } : {}),
     },
   };
 }
@@ -1054,11 +1203,14 @@ export async function runPipeline(
 /**
  * Derive the parse-cache mutation to commit with a generation.
  *
- * A full rebuild replaces the cache wholesale. An incremental run upserts what
+ * A full rebuild that reused nothing replaces the cache wholesale. An
+ * incremental run, or a full rebuild that resumed cached entries, upserts what
  * it parsed and deletes every previously cached path it neither reused nor
  * re-parsed successfully (deleted files, files that now fail, entries from an
- * older extractor build), so the committed cache describes exactly this
- * generation's successfully extracted files.
+ * older extractor build). A checkpointing run (T14009) has already stored what
+ * it parsed, so it writes only the rest and keeps exactly this run's files
+ * (`retainPaths`). Either way the committed cache describes exactly this
+ * generation's successfully extracted files and its `E_PARSE_SYNTAX` failures (T12350).
  */
 function buildParseCacheUpdate(
   fingerprint: string | null,
@@ -1066,10 +1218,23 @@ function buildParseCacheUpdate(
   upserts: GraphParseCacheEntry[],
   reused: ReadonlySet<string>,
   cachedPaths: readonly string[],
+  checkpointed?: ReadonlySet<string>,
 ): GraphParseCacheUpdate {
   // Without a fingerprint nothing can be proven current; clear rather than keep.
   if (!fingerprint) return { fingerprint: '', reset: true, upserts: [], deletePaths: [] };
-  if (mode === 'full') return { fingerprint, reset: true, upserts, deletePaths: [] };
+  // T14009: checkpointed entries are already stored; keep exactly this run's
+  // files and write only what was not checkpointed.
+  if (checkpointed)
+    return {
+      fingerprint,
+      reset: false,
+      upserts: upserts.filter((entry) => !checkpointed.has(entry.path)),
+      deletePaths: [],
+      retainPaths: [...new Set([...reused, ...upserts.map((entry) => entry.path)])],
+    };
+  // A full rebuild that resumed cached entries keeps them.
+  if (mode === 'full' && reused.size === 0)
+    return { fingerprint, reset: true, upserts, deletePaths: [] };
   const written = new Set(upserts.map((entry) => entry.path));
   return {
     fingerprint,

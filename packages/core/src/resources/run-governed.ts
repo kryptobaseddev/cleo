@@ -42,10 +42,16 @@
  * @epic T12978
  */
 
-import { spawn as nodeSpawn } from 'node:child_process';
+import { spawn as nodeSpawn, type StdioOptions } from 'node:child_process';
 import type { EventEmitter } from 'node:events';
 import { setPriority } from 'node:os';
-import type { AdmissionResult, MemoryPressureReading, ResourceClass } from '@cleocode/contracts';
+import { isatty } from 'node:tty';
+import type {
+  AdmissionResult,
+  ExternalPressureDetails,
+  MemoryPressureReading,
+  ResourceClass,
+} from '@cleocode/contracts';
 import { detectTestRunner, GovernedRunInTestRunnerError } from '../tasks/tool-runner-guard.js';
 import {
   ADMISSION_ENV,
@@ -54,16 +60,24 @@ import {
   type AdmissionScope,
   type AdmitOptions,
   admit,
+  awaitAdmissionCleanup,
   describeAdmissionIoError,
   footprintForClass,
+  gitHookInstalled,
   isLedgerClass,
+  type LedgerChild,
   type LedgerEntry,
   readLedger,
 } from './admission-ledger.js';
 import type { ResourceSample } from './backend.js';
 import { admitFailOpen, type GovernorIoError, governor } from './governor.js';
+import { COMMAND_KEY_PREFIX, chargesDir, recordRunPeak } from './hook-footprint.js';
 import { classifyPressure, type PressureState, pressureScore, ResourceMonitor } from './monitor.js';
-import { memoryGateReporter } from './pressure-gate.js';
+import {
+  externalPressureFix,
+  MEMORY_GATE_RETRY_AFTER_MS,
+  memoryGateReporter,
+} from './pressure-gate.js';
 import {
   buildRunDeferral,
   decidePause,
@@ -91,7 +105,9 @@ import {
   watchRun,
   writeRunJob,
 } from './run-admission.js';
+import { testPauseExemption } from './run-class.js';
 import { trackToolGroup } from './tool-groups.js';
+import { memoryPressureCause } from './top-memory.js';
 
 /** Niceness applied to the command (children inherit it). */
 export const RUN_NICENESS = 10;
@@ -142,6 +158,12 @@ export interface RunGovernedDeps {
   readonly jobsDir: string;
   /** The runner's parent pid, recorded with a signal the runner received (T13680). */
   readonly ppid: number;
+  /**
+   * The runner's parent pid now (T14080). When it no longer equals
+   * {@link RunGovernedDeps.ppid}, the parent died (a wrapper shell SIGKILLed
+   * by a harness) and the runner stops its child. @defaultValue process.ppid
+   */
+  readonly currentPpid: () => number;
   /** The admission ledger's entries (for the `running[]` of a deferral). */
   readonly ledger: () => readonly LedgerEntry[];
   readonly pid: number;
@@ -150,11 +172,32 @@ export interface RunGovernedDeps {
   /** Ancestors of a pid, nearest first (one `ps` of the process table), or null when unknown. */
   readonly ancestorsOf: (pid: number) => readonly number[] | null;
   /** CPU time and resident memory of a pid's process tree (one `ps`), or null when unknown (T13563). */
-  readonly treeUsage: (pid: number) => ProcessTreeUsage | null;
+  readonly treeUsage: (pid: number, withCommands?: boolean) => ProcessTreeUsage | null;
+  /** Whether the runner's stdin is a terminal (T14169). @defaultValue isatty(0) */
+  readonly stdinIsTty?: () => boolean;
+  /** Where measured charges are kept (T13921, T14281). @defaultValue `<cleoHome>/run` */
+  readonly chargesDir: string;
+  /**
+   * Whether a git hook is installed for the run's checkout (T14093).
+   * @defaultValue probes `opts.cwd` with `gitHookInstalled`
+   */
+  readonly hookInstalled?: (hook: string, globals: readonly string[]) => boolean;
 }
 
 /** How often the watchdog measures the child's process tree (T13563). */
 export const TREE_SAMPLE_MS = 30_000;
+
+/** How often a run that measures its hook's peak samples its tree (T13921). */
+export const HOOK_SAMPLE_MS = 5_000;
+
+/**
+ * How recently an enclosing runner must have forwarded a signal to its child's
+ * group for a nested runner to treat the same signal as that delivery (T13002).
+ */
+export const GROUP_SIGNAL_WINDOW_MS = 2_000;
+
+/** How long a run whose parent died gets after SIGTERM before SIGKILL (T14080). */
+export const PARENT_GONE_KILL_MS = 10_000;
 
 /** Options for {@link runGoverned}. */
 export interface RunGovernedOptions {
@@ -193,10 +236,38 @@ export interface RunGovernedOptions {
    * (`planFootprintBytes`, T13132). @defaultValue the class's default footprint
    */
   readonly footprintBytes?: number;
+  /** The class plan, when a measured peak lowered `footprintBytes` below it (T14281). */
+  readonly planBytes?: number;
   /** Why the run is charged `footprintBytes`, for the ledger and status (T13367). */
   readonly footprintReason?: string;
   /** How much of the project the run covers, for status (T13132). */
   readonly scope?: AdmissionScope;
+  /** Queue ahead of routine waiters, still within the budget (T13921). @defaultValue false */
+  readonly urgent?: boolean;
+  /**
+   * Never SIGSTOP this run (`cleo run --no-pause`, T14075): a test with
+   * wall-clock deadlines (an external database, a child timeout) fails if it
+   * is frozen mid-run. It is admitted and charged like any run of its class,
+   * and since pressure cannot pause it later, at `backoff` the ledger starts
+   * it only by the idle rule (T14098): one at a time, in queue order, while no
+   * CLEO run is admitted and its charge fits the reclaimable memory. Otherwise
+   * it waits (with `wait`) or is deferred.
+   * @defaultValue false
+   */
+  readonly noPause?: boolean;
+  /**
+   * The run is meant to outlive the process that started it (`nohup`, a
+   * launcher script that exits): it is exempt from the parent-death stop
+   * (T14080) and keeps running when its parent exits. @defaultValue false
+   */
+  readonly detach?: boolean;
+  /**
+   * The charge key the command carries (`planRunFootprint`'s `hookKey`): a
+   * git hook (T13921), a script (T14050) or any other command (T14281). Its
+   * tree is sampled every {@link HOOK_SAMPLE_MS} and the peak is recorded under
+   * this key, so the next run is charged by it.
+   */
+  readonly hookKey?: string;
   readonly deps?: Partial<RunGovernedDeps>;
 }
 
@@ -227,6 +298,19 @@ export type RunGovernedResult =
       readonly fix: string;
     }
   | {
+      /**
+       * A `--wait` run gave up: memory pressure stayed above the refuse line
+       * while CLEO held nothing, so it is another program's (T14282). Nothing
+       * started; the details name the programs.
+       */
+      readonly kind: 'external-pressure';
+      readonly reason: string;
+      readonly class: ResourceClass;
+      readonly command: string;
+      readonly details: ExternalPressureDetails;
+      readonly fix: string;
+    }
+  | {
       readonly kind: 'exited';
       readonly class: ResourceClass;
       readonly command: string;
@@ -252,6 +336,11 @@ export type RunGovernedResult =
       readonly runnerSignal: RunnerSignal | null;
       /** True exactly when the run waited in the queue and said "admitted after" (T13681). */
       readonly queued: boolean;
+      /**
+       * Why the run was never paused under pressure, when it may not be
+       * (T14093): `--no-pause`, or it runs tests on wall-clock deadlines.
+       */
+      readonly notPausable?: string;
     };
 
 /** What admission handed the run: how to give it back, and what to tell the child. */
@@ -263,6 +352,10 @@ interface RunAdmission {
   readonly token: string;
   /** Whether this run holds a share or slot of its own (not riding an enclosing one). */
   readonly holdsShare: boolean;
+  /** Record the spawned child on the ledger entry (T13046); absent for governor slots. */
+  readonly recordChild?: (child: LedgerChild) => void;
+  /** Report the child tree's RSS, so the ledger charge follows it (T14116); ledger shares only. */
+  readonly observeRss?: (rssBytes: number) => void;
 }
 
 // The classifier moved to the governor, which every admission shares (R8-1).
@@ -285,9 +378,35 @@ export const spawnGovernedChild: RunGovernedDeps['spawn'] = (file, args, opts) =
   nodeSpawn(file, [...args], {
     cwd: opts.cwd,
     env: opts.env,
-    stdio: opts.passthrough ? 'inherit' : ['inherit', 2, 2],
+    stdio: governedStdio(opts, isatty(0)),
     detached: opts.detached,
   });
+
+/**
+ * The stdio a governed child is spawned with (T14169). Unless passed through,
+ * its stdout goes to stderr. A detached child runs in its own session (setsid)
+ * with no controlling terminal, so it never inherits a terminal on stdin: an
+ * inherited `/dev/tty` there makes `tcgetattr` fail with EIO, and Node 26
+ * aborts at startup (`node.cc:621`, VidaPeps). Such a child gets /dev/null on
+ * stdin. A pipe or file on stdin is still passed on, and a child kept in the
+ * runner's session (`--foreground`) keeps the terminal.
+ *
+ * @param opts - Whether the child is detached and whether it is passed through.
+ * @param stdinIsTty - Whether the runner's stdin is a terminal.
+ * @returns The child's stdio.
+ *
+ * @example
+ * ```ts
+ * governedStdio({ detached: true, passthrough: false }, true); // ['ignore', 2, 2]
+ * ```
+ */
+export function governedStdio(
+  opts: { readonly detached: boolean; readonly passthrough: boolean },
+  stdinIsTty: boolean,
+): StdioOptions {
+  const stdin = opts.detached && stdinIsTty ? 'ignore' : 'inherit';
+  return opts.passthrough ? [stdin, 'inherit', 'inherit'] : [stdin, 2, 2];
+}
 
 function defaultDeps(): RunGovernedDeps {
   const monitor = new ResourceMonitor();
@@ -333,11 +452,13 @@ function defaultDeps(): RunGovernedDeps {
     },
     jobsDir: runJobsDir(),
     ppid: process.ppid,
+    currentPpid: () => process.ppid,
     ledger: () => readLedger(),
     pid: process.pid,
     groupOf: processGroupOf,
     ancestorsOf: processAncestors,
     treeUsage: processTreeUsage,
+    chargesDir: chargesDir(),
   };
 }
 
@@ -351,11 +472,11 @@ async function deferral(
   d: RunGovernedDeps,
   reason: string,
   retryAfterMs: number,
-  sample: ResourceSample,
+  sample: ResourceSample | null,
   queuePosition: number | null,
   memoryPressure: MemoryPressureReading | null = null,
 ): Promise<RunGovernedResult> {
-  const pressure = classifyPressure(sample);
+  const pressure = sample === null ? null : classifyPressure(sample);
   const built = buildRunDeferral({
     cls: opts.cls,
     argv: opts.argv,
@@ -364,10 +485,10 @@ async function deferral(
     queuePosition,
     memoryPressure,
     pressure: {
-      state: pressure.state,
-      score: Number(pressureScore(sample).toFixed(1)),
-      reason: pressure.reason,
-      memAvailableBytes: sample.memAvailableBytes,
+      state: pressure?.state ?? 'hold',
+      score: sample === null ? 0 : Number(pressureScore(sample).toFixed(1)),
+      reason: pressure?.reason ?? 'resource sample unavailable',
+      memAvailableBytes: sample?.memAvailableBytes ?? null,
     },
     running: runningEntries(listRunJobs(d.jobsDir, probesOf(d)), d.ledger()),
   });
@@ -388,13 +509,20 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
     if (marker !== null) throw new GovernedRunInTestRunnerError(command, marker);
   }
   const d: RunGovernedDeps = { ...defaultDeps(), ...opts.deps };
+  // T14093: a run is never paused when asked (`--no-pause`, T14075) or when it
+  // runs tests on wall-clock deadlines (a test run, a hooked push or commit).
+  const hookInstalled =
+    d.hookInstalled ??
+    ((hook: string, globals: readonly string[]) => gitHookInstalled(opts.cwd, hook, globals));
+  const neverPause: string | null =
+    opts.noPause === true ? '--no-pause' : testPauseExemption(opts.cls, opts.argv, hookInstalled);
   const notice = opts.notice ?? (() => {});
   const t0 = d.now();
 
   // ---- 1. admission -------------------------------------------------------
   // Reap what dead runners left behind (never on an unreadable `ps`).
   reapOrphans(d.jobsDir, probesOf(d));
-  let sample = await d.sample();
+  let sample: ResourceSample | null = null;
 
   // A nested run (a script under `cleo run` that itself calls `cleo run`)
   // runs inside its enclosing job's process tree. Of the SAME class it rides
@@ -402,14 +530,68 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   // its own slot (round 4, MED-1). Either way its child stays in the
   // enclosing group, is never paused on its own, and is signalled by pid
   // (round 5, N1). See {@link parentRunJob} for why this can't be forged.
-  const enclosing = parentRunJob({
-    pid: d.pid,
-    jobsDir: d.jobsDir,
-    probes: probesOf(d),
-    groupOf: d.groupOf,
-    ancestorsOf: d.ancestorsOf,
-  });
-  const nested = enclosing !== null;
+  // T12994: note whether `ps` failed, so a nested run that could not see its
+  // enclosing job re-checks on every queue poll instead of waiting on it.
+  let psFailed = false;
+  const detectEnclosing = (): RunJob | null => {
+    psFailed = false;
+    return parentRunJob({
+      pid: d.pid,
+      jobsDir: d.jobsDir,
+      probes: probesOf(d),
+      groupOf: (pid) => {
+        const g = d.groupOf(pid);
+        if (g === null) psFailed = true;
+        return g;
+      },
+      ancestorsOf: (pid) => {
+        const a = d.ancestorsOf(pid);
+        if (a === null) psFailed = true;
+        return a;
+      },
+    });
+  };
+  let enclosing = detectEnclosing();
+  let nested = enclosing !== null;
+  const pendingId = `${d.pid}-${t0}-waiting`;
+  let waitingReason = 'sampling resource pressure before admission';
+  let queueVisible = true;
+  let saidWaiting = false;
+  let waitingHeartbeat: NodeJS.Timeout | undefined;
+  let waitingNotice: NodeJS.Timeout | undefined;
+  const writeWaiting = (): void => {
+    if (!opts.wait || !queueVisible) return;
+    writeRunJob(
+      {
+        id: pendingId,
+        pid: d.pid,
+        runnerStart: d.start(d.pid),
+        childPid: null,
+        childStart: null,
+        class: opts.cls,
+        command,
+        cwd: opts.cwd,
+        startedAtMs: t0,
+        sessionId: opts.sessionId,
+        pausedAtMs: null,
+        pausable: false,
+        heartbeatAtMs: d.now(),
+        holdsSlot: false,
+        waitingReason,
+      },
+      d.jobsDir,
+    );
+  };
+  const waiting = (reason: string, report = false): void => {
+    if (!opts.wait || !queueVisible) return;
+    const changed = reason !== waitingReason;
+    waitingReason = reason;
+    writeWaiting();
+    if (changed && report) {
+      saidWaiting = true;
+      notice(`waiting: ${reason}`, 'warn');
+    }
+  };
   // Fail open (#1781 review, HIGH): when admission state cannot be written (Codex's
   // workspace-write sandbox, Claude Code's sandboxed Bash, a read-only CLEO home), run the command
   // ungoverned instead of failing a test that would have passed. Only filesystem errors; anything
@@ -430,44 +612,177 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
         queueAbort.abort();
       })
     : () => {};
+  const queueStopped = new Promise<null>((resolve) => {
+    queueAbort.signal.addEventListener('abort', () => resolve(null), { once: true });
+  });
+  let queueTimer: NodeJS.Timeout | undefined;
+  const expireQueue = (): void => {
+    const remaining = deadline - d.now();
+    if (remaining <= 0) queueAbort.abort();
+    else queueTimer = setTimeout(expireQueue, Math.min(2_147_483_647, remaining));
+  };
+  if (opts.wait) expireQueue();
+  const queueEnded = (): boolean => {
+    if (opts.wait && d.now() >= deadline) queueAbort.abort();
+    return queueAbort.signal.aborted;
+  };
+  let pendingAdmission: Promise<void> = Promise.resolve();
+  let cleanupWrites: Promise<void> = Promise.resolve();
+  const releaseLate = (release: () => Promise<void>): void => {
+    const pending = release().catch((err) => {
+      notice(
+        `admission cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+        'warn',
+      );
+    });
+    cleanupWrites = Promise.all([cleanupWrites, pending]).then(() => {});
+  };
+  let waitingPressure: MemoryPressureReading | null = null;
+  const pressureReporter = memoryGateReporter(
+    (line) => {
+      saidWaiting = true;
+      notice(line, 'warn');
+    },
+    `${opts.cls} job`,
+    { now: d.now },
+  );
+  const endQueue = (): Promise<RunGovernedResult> =>
+    queuedSignal !== null
+      ? Promise.resolve(interrupted(queuedSignal))
+      : deferral(
+          opts,
+          d,
+          `timed out after ${Math.round((d.now() - t0) / 1000)}s waiting for the machine budget` +
+            (waitingPressure === null
+              ? ''
+              : `; last reported ${waitingPressure.refusalReason ?? `memory pressure ${waitingPressure.score} (refused above ${waitingPressure.refuseAbove}, resumes at ${waitingPressure.resumeAtOrBelow} or below)`}: ${memoryPressureCause(waitingPressure)}`),
+          waitingPressure === null ? 2_000 : MEMORY_GATE_RETRY_AFTER_MS,
+          sample,
+          null,
+          waitingPressure,
+        );
   let admission: RunAdmission;
   let queued = false;
   try {
+    writeWaiting();
+    if (opts.wait) {
+      waitingNotice = setTimeout(() => {
+        if (!saidWaiting) {
+          saidWaiting = true;
+          notice(`waiting: ${waitingReason}`, 'warn');
+        }
+      }, 1_000);
+      waitingHeartbeat = setInterval(writeWaiting, 15_000);
+      waitingHeartbeat.unref();
+    }
+    if (queueEnded()) return endQueue();
+    const initial = await Promise.race([d.sample(), queueStopped]);
+    if (initial === null || queueEnded()) return endQueue();
+    sample = initial;
+    // T14075: a run that may never be paused starts only below backoff, so
+    // pressure keeps it queued instead of freezing it mid-run. A nested run
+    // rides its enclosing admission and is never paused on its own anyway.
+    // T14093: so is a run that executes tests on wall-clock deadlines.
+    // T14098: a ledger class is held by the ledger instead, whose idle rule
+    // starts it while CLEO holds nothing (the pressure is someone else's).
+    if (neverPause !== null && !nested && !isLedgerClass(opts.cls)) {
+      let said = false;
+      while (classifyPressure(sample).state === 'backoff') {
+        const reason =
+          `machine at backoff (${classifyPressure(sample).reason}); a run that is never paused ` +
+          `(${neverPause}) starts only below backoff`;
+        if (!opts.wait) return deferral(opts, d, reason, MEMORY_GATE_RETRY_AFTER_MS, sample, null);
+        if (!said) waiting(reason, true);
+        said = true;
+        await d.sleep(Math.min(opts.queuePollMs ?? 1000, deadline - d.now()), queueAbort.signal);
+        if (queueEnded()) return endQueue();
+        const next = await Promise.race([d.sample(), queueStopped]);
+        if (next === null || queueEnded()) return endQueue();
+        sample = next;
+      }
+    }
     if (isLedgerClass(opts.cls)) {
+      waiting('sampling memory pressure and acquiring the machine admission ledger');
       // T13133: one budget and one FIFO queue for every heavy run. Nested in an
       // admitted run's process tree (any class), it rides that admission; a
       // memory-pressure wait and, after a minute, the holders are warnings, so
       // --passthrough shows them.
-      const out = await d.admit(
-        {
-          label: `run:${opts.cls}`,
-          footprintBytes: opts.footprintBytes ?? footprintForClass(opts.cls),
-          ...(opts.footprintReason !== undefined ? { footprintReason: opts.footprintReason } : {}),
-          ...(opts.scope !== undefined ? { scope: opts.scope } : {}),
-          // T13237: one full-build machine-wide, whatever its footprint.
-          ...(opts.cls === 'full-build' ? { exclusive: true } : {}),
-          command,
-          cwd: opts.cwd,
-        },
-        {
-          wait: opts.wait === true,
-          timeoutMs: Math.max(1, deadline - d.now()),
-          ...(opts.queuePollMs !== undefined ? { pollMs: opts.queuePollMs } : {}),
-          memoryPressure: memoryGateReporter((line) => notice(line, 'warn'), `${opts.cls} job`, {
+      const pending = d
+        .admit(
+          {
+            label: `run:${opts.cls}`,
+            footprintBytes: opts.footprintBytes ?? footprintForClass(opts.cls),
+            ...(opts.planBytes !== undefined ? { planBytes: opts.planBytes } : {}),
+            ...(opts.footprintReason !== undefined
+              ? { footprintReason: opts.footprintReason }
+              : {}),
+            ...(opts.scope !== undefined ? { scope: opts.scope } : {}),
+            // T13237: one full-build machine-wide, whatever its footprint.
+            ...(opts.cls === 'full-build' ? { exclusive: true } : {}),
+            ...(opts.urgent === true ? { urgent: true } : {}),
+            ...(neverPause !== null && !nested ? { neverPause: true } : {}),
+            command,
+            cwd: opts.cwd,
+          },
+          {
+            wait: opts.wait === true,
+            timeoutMs: Math.max(1, deadline - d.now()),
+            ...(opts.queuePollMs !== undefined ? { pollMs: opts.queuePollMs } : {}),
+            memoryPressure: {
+              waiting: (reading, waitedMs, remainingMs) => {
+                waitingPressure = reading;
+                waiting(reading.refusalReason ?? `memory pressure ${reading.score}`);
+                pressureReporter.waiting(reading, waitedMs, remainingMs);
+              },
+              admitted: (waitedMs, score) => {
+                waitingPressure = null;
+                pressureReporter.admitted(waitedMs, score);
+              },
+            },
+            notice: (line) => {
+              if (line.startsWith('waiting: ')) waiting(line.slice('waiting: '.length), true);
+              else notice(line, 'warn');
+            },
+            // T14066: a waiter stops dead runners' orphaned children on every
+            // pass, not only when a run starts, so their charge is freed.
+            onPass: () => {
+              reapOrphans(d.jobsDir, probesOf(d));
+            },
             now: d.now,
-          }),
-          notice: (line) => notice(line, 'warn'),
-          now: d.now,
-          sleep: (ms) => d.sleep(ms, queueAbort.signal),
-          signal: queueAbort.signal,
-        },
+            sleep: (ms) => d.sleep(ms, queueAbort.signal),
+            signal: queueAbort.signal,
+          },
+        )
+        .then((out) => {
+          if (out.admitted && queueEnded()) {
+            releaseLate(() => out.grant.release());
+            return null;
+          }
+          return out;
+        });
+      pendingAdmission = pending.then(
+        () => {},
+        () => {},
       );
+      const out = await Promise.race([pending, queueStopped]);
+      if (out === null) return endQueue();
       if (queuedSignal !== null) {
-        if (out.admitted) await out.grant.release();
+        if (out.admitted) releaseLate(() => out.grant.release());
         return interrupted(queuedSignal);
       }
       if (!out.admitted) {
         const { refusal } = out;
+        if (refusal.externalPressure !== undefined) {
+          const fix = externalPressureFix(refusal.externalPressure);
+          return {
+            kind: 'external-pressure',
+            reason: refusal.reason,
+            class: opts.cls,
+            command,
+            details: refusal.externalPressure,
+            fix,
+          };
+        }
         return deferral(
           opts,
           d,
@@ -481,9 +796,20 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
         );
       }
       const { grant } = out;
+      if (queueEnded()) {
+        releaseLate(() => grant.release());
+        return endQueue();
+      }
       if (grant.ungoverned) sayUngoverned(grant.ungoverned);
       if (grant.nested) {
         notice('nested in an admitted run: riding its admission, inside its process tree', 'info');
+      } else if (grant.admittedBy === 'idle') {
+        queued = grant.waitedMs >= 1_000 && opts.wait === true;
+        notice(
+          'admitted by the idle rule: no CLEO run was admitted and its charge fits the reclaimable ' +
+            'memory, so it starts while pressure outside CLEO keeps the budget closed (one at a time)',
+          'warn',
+        );
       } else if (grant.waitedMs >= 1_000 && opts.wait) {
         queued = true;
         notice(`admitted after ${Math.round(grant.waitedMs / 1000)}s in the queue`, 'warn');
@@ -493,6 +819,8 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
         slot: grant.id === null ? -1 : 0,
         token: grant.token,
         holdsShare: grant.id !== null,
+        recordChild: (child) => grant.recordChild?.(child),
+        observeRss: (rssBytes) => grant.observeRss?.(rssBytes),
       };
     } else {
       // Classes outside the ledger (db-heavy) keep their governor slots. A run
@@ -505,44 +833,103 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
         );
         admission = { release: async () => {}, slot: -1, token: '', holdsShare: false };
       } else {
-        const tryAcquire = async (s: ResourceSample): Promise<AdmissionResult> => {
-          const r = await admitFailOpen(opts.cls, () => d.tryAcquire(opts.cls, s));
-          if (r.ungoverned !== null) sayUngoverned(r.ungoverned);
-          return r.admission;
+        waiting(`acquiring the ${opts.cls} governor slot`);
+        const tryAcquire = (s: ResourceSample): Promise<AdmissionResult | null> => {
+          const pending = admitFailOpen(opts.cls, () => d.tryAcquire(opts.cls, s)).then((r) => {
+            if (queueEnded()) {
+              const acquired = r.admission;
+              if (!acquired.deferred) releaseLate(() => acquired.release());
+              return null;
+            }
+            if (r.ungoverned !== null) sayUngoverned(r.ungoverned);
+            return r.admission;
+          });
+          pendingAdmission = pending.then(
+            () => {},
+            () => {},
+          );
+          return Promise.race([pending, queueStopped]);
         };
         let result = await tryAcquire(sample);
-        while (result.deferred && opts.wait && d.now() < deadline && queuedSignal === null) {
-          await d.sleep(opts.queuePollMs ?? 1000, queueAbort.signal);
-          sample = await d.sample();
+        let rideParent: RunJob | null = null;
+        while (result?.deferred && opts.wait && !queueEnded()) {
+          waiting(result.reason, true);
+          await d.sleep(Math.min(opts.queuePollMs ?? 1000, deadline - d.now()), queueAbort.signal);
+          if (queueEnded()) return endQueue();
+          if (enclosing === null && psFailed) {
+            // T12994: the first detection could not read the process tree; a
+            // nested run must not wait for its own enclosing job's slot.
+            const found = detectEnclosing();
+            if (found !== null) {
+              enclosing = found;
+              nested = true;
+              if (found.class === opts.cls) {
+                rideParent = found;
+                break;
+              }
+            }
+          }
+          const next = await Promise.race([d.sample(), queueStopped]);
+          if (next === null || queueEnded()) return endQueue();
+          sample = next;
           result = await tryAcquire(sample);
         }
-        if (queuedSignal !== null) {
-          if (!result.deferred) await result.release();
-          return interrupted(queuedSignal);
-        }
-        if (result.deferred) {
-          return deferral(
-            opts,
-            d,
-            result.reason,
-            result.retryAfterMs,
-            sample,
-            null,
-            result.memoryPressure ?? null,
+        if (rideParent !== null) {
+          // T12994: nested in a job of the same class after all: ride its slot.
+          notice(
+            `nested in a running ${rideParent.class} job (${rideParent.command}): running on its slot`,
+            'info',
           );
+          admission = { release: async () => {}, slot: -1, token: '', holdsShare: false };
+        } else {
+          if (result === null || queueEnded()) {
+            if (result !== null && !result.deferred) {
+              const acquired = result;
+              releaseLate(() => acquired.release());
+            }
+            return endQueue();
+          }
+          if (result.deferred) {
+            return deferral(
+              opts,
+              d,
+              result.reason,
+              result.retryAfterMs,
+              sample,
+              null,
+              result.memoryPressure ?? null,
+            );
+          }
+          const granted = result;
+          admission = {
+            release: () => granted.release(),
+            slot: granted.slot,
+            token: '',
+            holdsShare: true,
+          };
         }
-        const granted = result;
-        admission = {
-          release: () => granted.release(),
-          slot: granted.slot,
-          token: '',
-          holdsShare: true,
-        };
       }
     }
+    if (queueEnded()) {
+      releaseLate(admission.release);
+      return endQueue();
+    }
   } finally {
+    queueVisible = false;
+    clearTimeout(waitingNotice);
+    clearInterval(waitingHeartbeat);
+    removeRunJob(pendingId, d.jobsDir);
+    clearTimeout(queueTimer);
     // Every admission path, a throw or a nested ride included, drops the queue handler.
     uninstallQueue();
+    if (queueEnded()) {
+      // The aborted admit owns cancellation; drain its retirement and any late
+      // grant before returning, then leave unavailable storage to the reaper.
+      await awaitAdmissionCleanup(async () => {
+        await pendingAdmission;
+        await cleanupWrites;
+      });
+    }
   }
   const grant = admission;
   const waitedMs = d.now() - t0;
@@ -552,8 +939,14 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   // A nested job lives in its enclosing job's group, a foreground job in its
   // terminal's: neither leads a group, so neither is ever paused on its own.
   const leadsGroup = !nested && opts.foreground !== true;
-  // Ungoverned, it holds no slot and keeps no reliable record: never paused either.
-  const pausable = leadsGroup && ungoverned === null && isPausable(opts.cls, opts.argv);
+  // Ungoverned, it holds no slot and keeps no reliable record: never paused
+  // either. T14075: nor is a run that asked not to be (`--no-pause`).
+  const pausable =
+    leadsGroup &&
+    ungoverned === null &&
+    neverPause === null &&
+    isPausable(opts.cls, opts.argv, hookInstalled);
+  if (neverPause !== null && leadsGroup) notice(`never paused: ${neverPause}`, 'info');
   const [file, ...args] = opts.argv as [string, ...string[]];
   // No inherited grant marker (#1777 round 2): every nested `cleo run` is
   // admitted on its own; verify joins the same budgets with #1775 (T12963).
@@ -582,6 +975,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
     parentJob: enclosing?.id ?? null,
     holdsSlot: grant.holdsShare,
     leadsGroup,
+    ...(opts.detach === true ? { detached: true } : {}),
   };
   writeRunJob(job, d.jobsDir);
 
@@ -593,6 +987,13 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   let pausedTotalMs = 0;
   let pauses = 0;
 
+  // T14169: a detached child gets /dev/null, not the runner's terminal, on stdin.
+  if (leadsGroup && (d.stdinIsTty ?? (() => isatty(0)))()) {
+    notice(
+      'stdin is a terminal: the command runs in its own session and gets /dev/null on stdin (--foreground keeps the terminal)',
+      'info',
+    );
+  }
   let child: GovernedChild;
   try {
     child = d.spawn(file, args, {
@@ -615,20 +1016,25 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
       );
     },
   );
+  // T12963: the slot this runner holds lists the child's group, so a SIGKILLed
+  // runner's slot stays held while the child runs. A nested or foreground
+  // child leads no group of its own. T13046: tracked before anything else
+  // runs after the spawn, so no window leaves a live child unlisted.
+  const childPid = child.pid;
+  const untrackGroup = leadsGroup ? trackToolGroup(childPid) : () => {};
+
   void exit.then(() => {
     exited = true;
   });
 
-  const childPid = child.pid;
   if (childPid !== undefined) {
+    const childStart = d.start(childPid);
+    // T13046: a non-leader child is listed too, so its charge outlives a dead runner.
+    grant.recordChild?.({ pid: childPid, startedAt: childStart });
     d.renice(childPid);
-    job = { ...job, childPid, childStart: d.start(childPid) };
+    job = { ...job, childPid, childStart };
     if (!exited) writeRunJob(job, d.jobsDir);
   }
-  // T12963: the slot this runner holds lists the child's group, so a SIGKILLed
-  // runner's slot stays held while the child runs. A nested or foreground
-  // child leads no group of its own.
-  const untrackGroup = leadsGroup ? trackToolGroup(childPid) : () => {};
 
   // A nested or foreground child is not a group leader (it lives in the
   // enclosing job's or the terminal's group): signal the process itself, or
@@ -642,6 +1048,17 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
     // included: forwarding it would deliver a second SIGINT, which some
     // runners treat as force-quit (#1777 R8). SIGTERM and SIGHUP still go.
     if (opts.foreground === true && signal === 'SIGINT') return;
+    // T13002: a nested child shares this runner's group. When the enclosing
+    // runner just forwarded this signal to that whole group, or the enclosing
+    // job runs in a terminal's foreground group that a Ctrl-C reached, the
+    // child already got it: forwarding again would deliver it twice. A signal
+    // sent to this runner alone still goes to its child.
+    if (nested && enclosing !== null && groupAlreadyDelivered(signal, enclosing)) return;
+    if (leadsGroup) {
+      // T13002: tell nested runners in the child's group this delivery reached them.
+      job = { ...job, forwardedSignal: { signal, atMs: d.now() } };
+      if (!exited) writeRunJob(job, d.jobsDir);
+    }
     notice(
       `runner received ${signal} (its parent pid ${d.ppid}); forwarding it to pid ${childPid}`,
       'warn',
@@ -656,10 +1073,30 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   const limits = runWatchLimits(opts.cls);
   let watch: RunWatchState = RUN_WATCH_START;
   let treeSampledAtMs = Number.NEGATIVE_INFINITY;
+  let peakRssBytes = 0;
+  let treeSamples = 0;
+  // T13972: a sample counts toward the hook's measurement only while the hook
+  // itself runs in the tree (a no-op push or a disabled hook never does).
+  // T14281: a plain command's key names no process; its whole tree counts.
+  const keyName = opts.hookKey?.split(':')[0];
+  const hookName = keyName === COMMAND_KEY_PREFIX ? undefined : keyName;
+  const hookInTree = (commands: readonly string[] | undefined): boolean =>
+    keyName === COMMAND_KEY_PREFIX ||
+    (hookName !== undefined &&
+      (commands ?? []).some((c) =>
+        c.split(/\s+/).some((w) => w === hookName || w.endsWith(`/${hookName}`)),
+      ));
+  const treeSampleMs = opts.hookKey !== undefined ? HOOK_SAMPLE_MS : TREE_SAMPLE_MS;
   const watchdog = (now: number): void => {
-    if (childPid === undefined || now - treeSampledAtMs < TREE_SAMPLE_MS) return;
+    if (childPid === undefined || now - treeSampledAtMs < treeSampleMs) return;
     treeSampledAtMs = now;
-    const usage = d.treeUsage(childPid);
+    const usage = d.treeUsage(childPid, hookName !== undefined);
+    if (usage && hookInTree(usage.commands)) {
+      treeSamples++;
+      peakRssBytes = Math.max(peakRssBytes, usage.rssBytes);
+    }
+    // T14116, T14281: a tree climbing past its measured charge restores the plan.
+    if (usage) admission.observeRss?.(usage.rssBytes);
     // A pause still in progress is not run time either (T13570).
     const pausedMs = pausedTotalMs + (pausedAtMs !== null ? now - pausedAtMs : 0);
     const step = watchRun(
@@ -690,6 +1127,42 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
       hungAtMs: watch.hungAtMs,
     };
   };
+  /**
+   * T13002: whether a signal this nested runner received was a group delivery
+   * its child got too: the enclosing runner recorded forwarding it to the group
+   * moments ago, or it is a SIGINT in an enclosing foreground (terminal) group.
+   */
+  function groupAlreadyDelivered(signal: NodeJS.Signals, parent: RunJob): boolean {
+    if (signal === 'SIGINT' && parent.leadsGroup === false && (parent.parentJob ?? null) === null) {
+      return true;
+    }
+    const current = listRunJobs(d.jobsDir, probesOf(d)).find((j) => j.id === parent.id);
+    const sent = current?.forwardedSignal;
+    return (
+      sent !== undefined && sent.signal === signal && d.now() - sent.atMs <= GROUP_SIGNAL_WINDOW_MS
+    );
+  }
+
+  // T14080: the runner's parent died (a wrapper shell SIGKILLed by a harness
+  // TaskStop): nothing will wait for this run, so stop its child. SIGTERM
+  // first, SIGKILL after a grace; the exit path then releases the charge.
+  let parentGoneAtMs: number | null = null;
+  const checkParent = (now: number): void => {
+    if (childPid === undefined || exited || opts.detach === true) return;
+    if (parentGoneAtMs === null) {
+      if (d.currentPpid() === d.ppid) return;
+      parentGoneAtMs = now;
+      notice(
+        `its parent process (pid ${d.ppid}) is gone; stopping the command (pid ${childPid}) and releasing its reservation`,
+        'warn',
+      );
+      forwardTo(childPid, 'SIGCONT');
+      forwardTo(childPid, 'SIGTERM');
+    } else if (now - parentGoneAtMs >= PARENT_GONE_KILL_MS) {
+      forwardTo(childPid, 'SIGKILL');
+    }
+  };
+
   const stopTimers = new AbortController();
   void exit.then(() => stopTimers.abort());
   const supervise = async (): Promise<void> => {
@@ -699,6 +1172,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
         exit.then(() => 'exit' as const),
       ]);
       if (woke === 'exit' || exited || childPid === undefined) return;
+      checkParent(d.now());
       // Before the pressure sample: a failed sample must not hide a hung run.
       watchdog(d.now());
       let s: ResourceSample;
@@ -713,7 +1187,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
       const { decision, reason } = decidePause({
         state,
         self: job,
-        jobs: listRunJobs(d.jobsDir, probesOf(d)),
+        jobs: listRunJobs(d.jobsDir, probesOf(d)).filter((j) => j.waitingReason === undefined),
         nowMs: now,
         pausedAtMs,
         capResumedAtMs,
@@ -750,6 +1224,31 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   if (pausedAtMs !== null) pausedTotalMs += d.now() - pausedAtMs;
   removeRunJob(job.id, d.jobsDir);
   await grant.release();
+  // T13921/T13972: only a hooked run that exited 0, with its hook seen in the
+  // tree at MEASURED_MIN_SAMPLES samples, is a measurement (recordRunPeak decides).
+  // T14162: a run whose peak exceeded its charge is reported and recorded
+  // whatever its exit code: the excess is evidence in the safe direction, and
+  // the next run of the command is charged from it.
+  const charged = opts.footprintBytes ?? footprintForClass(opts.cls);
+  const exceeded = opts.hookKey !== undefined && peakRssBytes > charged;
+  if (exceeded) {
+    notice(
+      `measured peak ${(peakRssBytes / 1024 ** 3).toFixed(1)} GiB exceeded its ${(charged / 1024 ** 3).toFixed(1)} GiB charge; the next run of this command is charged from the measured peak`,
+      'warn',
+    );
+  }
+  // A failed run's excess is kept apart: it raises the next charge, never
+  // counts toward the runs a lowering needs.
+  if (opts.hookKey !== undefined && (result.code === 0 || exceeded)) {
+    await recordRunPeak(
+      opts.hookKey,
+      peakRssBytes,
+      treeSamples,
+      d.chargesDir,
+      d.now(),
+      result.code === 0,
+    );
+  }
   return exitedResult(result.error ? result.error.message : null, result.code, result.signal);
 
   function exitedResult(
@@ -772,6 +1271,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
       ungoverned,
       runnerSignal,
       queued,
+      ...(neverPause !== null ? { notPausable: neverPause } : {}),
     };
   }
 

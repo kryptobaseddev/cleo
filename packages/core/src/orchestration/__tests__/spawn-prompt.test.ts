@@ -10,7 +10,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Task } from '@cleocode/contracts';
@@ -81,14 +81,14 @@ describe('buildSpawnPrompt — core contract', () => {
     expect(result.prompt).toContain('**Tier**: 2');
   });
 
-  it('includes lint-changesets in quality gates (T10448)', () => {
+  it("quality gates carry no other project's commands (T14303)", () => {
     const result = buildSpawnPrompt({
       task: BASE_TASK,
       protocol: 'implementation',
       projectRoot: PROJECT_ROOT,
     });
-    expect(result.prompt).toContain('lint-changesets');
-    expect(result.prompt).toContain('T10448');
+    expect(result.prompt).not.toMatch(/lint-changesets|pnpm biome|pnpm run build/);
+    expect(result.prompt).toContain('tool:lint;tool:typecheck');
   });
 
   it('includes every required section in tier 1 prompts', () => {
@@ -104,7 +104,7 @@ describe('buildSpawnPrompt — core contract', () => {
     expect(p).toContain('## File Paths');
     expect(p).toContain('## Session Linkage');
     expect(p).toContain('## Stage-Specific Guidance');
-    expect(p).toContain('## Evidence-Based Gate Ritual');
+    expect(p).toContain('## Closing the Task');
     expect(p).toContain('## Quality Gates');
     expect(p).toContain('## Return Format Contract');
   });
@@ -185,8 +185,8 @@ describe('buildSpawnPrompt — protocol phase matrix', () => {
         expect(result.prompt).toContain('T9000');
         expect(result.prompt).toContain('Stage-Specific Guidance');
         expect(result.prompt).toContain('Return Format Contract');
-        // Evidence gate always present
-        expect(result.prompt).toContain('Evidence-Based Gate Ritual');
+        // The closure block is always present
+        expect(result.prompt).toContain('Closing the Task');
         expect(result.prompt).toMatch(/cleo verify T9000/);
       });
     }
@@ -194,13 +194,14 @@ describe('buildSpawnPrompt — protocol phase matrix', () => {
 });
 
 describe('buildSpawnPrompt — stage-specific guidance', () => {
-  it('research stage points at the rcasd/research folder', () => {
+  it('research stage stores its document with cleo docs, not under .cleo/rcasd (T13943)', () => {
     const result = buildSpawnPrompt({
       task: BASE_TASK,
       protocol: 'research',
       projectRoot: PROJECT_ROOT,
     });
-    expect(normalizePromptPaths(result.prompt)).toContain('.cleo/rcasd/T9000/research/');
+    expect(result.prompt).toContain('--type research');
+    expect(normalizePromptPaths(result.prompt)).not.toContain('.cleo/rcasd');
     expect(result.prompt).toContain('Gather information and evidence');
   });
 
@@ -213,22 +214,23 @@ describe('buildSpawnPrompt — stage-specific guidance', () => {
     expect(result.prompt).toContain('RFC-2119');
   });
 
-  it('implementation stage explicitly forbids any/unknown', () => {
+  it("implementation stage holds the work to the project's own code-quality rules (T14303)", () => {
     const result = buildSpawnPrompt({
       task: BASE_TASK,
       protocol: 'implementation',
       projectRoot: PROJECT_ROOT,
     });
-    expect(result.prompt).toContain('`any`');
+    // The any/unknown rule is cleocode's; another project's rules come from its AGENTS.md.
+    expect(result.prompt).toContain("The project's code-quality rules (its AGENTS.md) hold");
   });
 
-  it('release stage mentions CalVer + CI green gating', () => {
+  it("release stage gates on green CI and the project's own version scheme (T14303)", () => {
     const result = buildSpawnPrompt({
       task: BASE_TASK,
       protocol: 'release',
       projectRoot: PROJECT_ROOT,
     });
-    expect(result.prompt).toContain('CalVer');
+    expect(result.prompt).toContain("the project's own scheme");
     expect(result.prompt).toContain('CI must be GREEN');
   });
 
@@ -264,10 +266,11 @@ describe('buildSpawnPrompt — return format contract (T12521)', () => {
     expect(result.prompt).toContain(
       'Implementation <complete|partial|blocked>. manifest:<entryId>',
     );
-    expect(result.prompt).toContain('commits: <sha7,sha7|none>');
-    expect(result.prompt).toContain('gates: <gate>=<pass|fail|skip> ...');
-    expect(result.prompt).toContain('blocker: <≤12 words|none>');
-    expect(result.prompt).toContain('No findings, no diffs, no prose.');
+    expect(result.prompt).toContain('conclusion: <result>');
+    expect(result.prompt).toContain('blocker: <none|why>');
+    expect(result.prompt).toContain('proof: <cmd> => exit <n>|<PR|sha|file>');
+    expect(result.prompt).toContain('≤100 words; no findings or diffs (detail → PR body).');
+    expect(result.prompt).toContain('No proof: line → `cleo done --report` refuses it.');
   });
 
   it('uses the protocol type word on line 1', () => {
@@ -382,6 +385,15 @@ describe('manifest example — one append, the same entry read back (T12521)', (
 });
 
 describe('buildSpawnPrompt — session linkage', () => {
+  it('the shared subagent startup recipe preserves the preallocated claim', () => {
+    const shared = readFileSync(
+      new URL('../../../../skills/skills/_shared/subagent-protocol-base.md', import.meta.url),
+      'utf8',
+    );
+    expect(shared).toContain('preallocated');
+    expect(shared).not.toContain('Always `cleo start` before work');
+    expect(shared).toContain('Do not start another session');
+  });
   it('embeds the session id when provided', () => {
     const result = buildSpawnPrompt({
       task: BASE_TASK,
@@ -390,7 +402,13 @@ describe('buildSpawnPrompt — session linkage', () => {
       sessionId: 'ses_20260417_abc123',
     });
     expect(result.prompt).toContain('ses_20260417_abc123');
-    expect(result.prompt).toContain('Orchestrator Session');
+    expect(result.prompt).toContain('Worker Session');
+    expect(result.prompt).toContain(
+      "export CLEO_SESSION_ID='ses_20260417_abc123' CLEO_AGENT_ID='agent-t9000'",
+    );
+    expect(result.prompt).toContain(
+      'Do not start another session, re-claim the task, or force-claim it',
+    );
   });
 
   it('surfaces a clear notice when no session is available', () => {
@@ -400,7 +418,64 @@ describe('buildSpawnPrompt — session linkage', () => {
       projectRoot: PROJECT_ROOT,
       sessionId: null,
     });
-    expect(result.prompt).toContain('No active orchestrator session');
+    const linkage = result.prompt.split('## Session Linkage')[1]?.split('## ')[0] ?? '';
+    expect(linkage).toContain('No allocated worker session');
+    expect(linkage).toContain('Return blocked to the coordinator');
+    expect(linkage).not.toContain('cleo session start');
+  });
+
+  it('quotes both identity values and preserves a lead role in the per-command export', () => {
+    const workerSession = { sessionId: "ses_'$(printf injected)", agentId: "agent'quoted" };
+    const result = buildSpawnPrompt({
+      task: BASE_TASK,
+      protocol: 'implementation',
+      projectRoot: PROJECT_ROOT,
+      tier: 0,
+      role: 'lead',
+      workerSession: { ...workerSession, role: 'lead' },
+    });
+    const binding = /\*\*Command binding\*\*:.*?`(export [^`]+)`/.exec(result.prompt)?.[1];
+    expect(binding).toBeDefined();
+    const run = spawnSync(
+      'sh',
+      ['-c', `${binding}\nprintf '%s\\n' "$CLEO_SESSION_ID" "$CLEO_AGENT_ID" "$CLEO_AGENT_ROLE"`],
+      { encoding: 'utf8' },
+    );
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(`${workerSession.sessionId}\n${workerSession.agentId}\nlead\n`);
+  });
+
+  it('keeps concurrent workers bound to their allocated identity, separately from the coordinator', () => {
+    for (const id of ['T9011', 'T9012']) {
+      const workerSession = { sessionId: `ses_${id}`, agentId: `allocated-${id}` };
+      const result = buildSpawnPrompt({
+        task: { ...BASE_TASK, id },
+        protocol: 'implementation',
+        tier: 0,
+        projectRoot: PROJECT_ROOT,
+        sessionId: 'legacy-session-must-not-win',
+        agentId: 'legacy-agent-must-not-win',
+        workerSession,
+        coordinatorSessionId: 'ses_coordinator',
+        worktreePath: `/worktrees/project/${id}`,
+      });
+      expect(result.prompt).toContain(`**Worker Session**: \`${workerSession.sessionId}\``);
+      expect(result.prompt).toContain(
+        '**Coordinator Session (reference only)**: `ses_coordinator`',
+      );
+      expect(result.prompt).toContain(
+        `CLEO_SESSION_ID='${workerSession.sessionId}' CLEO_AGENT_ID='${workerSession.agentId}'`,
+      );
+      expect(result.prompt).not.toContain('legacy-session-must-not-win');
+      expect(result.prompt).not.toContain('legacy-agent-must-not-win');
+      expect(result.prompt).not.toContain("CLEO_SESSION_ID='ses_coordinator'");
+      expect(result.prompt).toContain(
+        `If it still reads expired, renew it yourself and carry on: \`cleo claim ${id} --renew\``,
+      );
+      expect(result.prompt).toContain(
+        'Return blocked to the coordinator for handoff only when that renewal is refused',
+      );
+    }
   });
 });
 
@@ -412,11 +487,102 @@ describe('buildSpawnPrompt — file path resolution', () => {
       projectRoot: '/abs/proj',
     });
     expect(result.prompt).toContain(join('/abs/proj', '.cleo', 'agent-outputs'));
-    expect(result.prompt).toContain(join('/abs/proj', '.cleo', 'rcasd', 'T9000'));
+    expect(result.prompt).not.toContain(join('/abs/proj', '.cleo', 'rcasd'));
     expect(result.prompt).toContain(join('/abs/proj', '.cleo', 'test-runs'));
     // ADR-027 / T1096: no flat-file manifest path is rendered.
     // ADR-027: flat-file manifest sink was retired; verify it's not referenced in generated prompts
     expect(result.prompt).not.toContain(['MANIFEST', 'jsonl'].join('.'));
+  });
+});
+
+describe('buildSpawnPrompt — agent coordination over AgentMBX (T13943)', () => {
+  it('tier 1 points coordination at AgentMBX and never at CONDUIT', () => {
+    const result = buildSpawnPrompt({
+      task: BASE_TASK,
+      protocol: 'implementation',
+      tier: 1,
+      projectRoot: PROJECT_ROOT,
+    });
+    expect(result.prompt).toContain('## Agent Coordination (AgentMBX)');
+    expect(result.prompt).toContain('mbx_whoami');
+    expect(result.prompt).toContain('mbx_inbox');
+    // The CLI can only send without the MCP lease, and send needs a body flag.
+    expect(result.prompt).toContain('-m "<message>"');
+    expect(result.prompt).not.toMatch(/agentmbx (inbox|read|ack)/);
+    expect(result.prompt).not.toContain('CONDUIT');
+    expect(result.prompt).not.toMatch(/cleo conduit|createConduit/);
+    // No lead mailbox given: the worker is told where to look.
+    expect(result.prompt).toContain('No lead mailbox was given at spawn');
+  });
+
+  it('names the lead mailbox when the spawn passes one', () => {
+    const result = buildSpawnPrompt({
+      task: BASE_TASK,
+      protocol: 'implementation',
+      tier: 1,
+      projectRoot: PROJECT_ROOT,
+      leadMailbox: 'lead-t9000',
+    });
+    expect(result.prompt).toContain("Your lead's mailbox: `lead-t9000`");
+    expect(result.prompt).toContain('worker_done --report-path');
+    expect(result.prompt).toContain('do not separately send it through AgentMBX');
+    expect(result.prompt).not.toContain('No lead mailbox was given at spawn');
+  });
+
+  it('tier 0 stays minimal: no coordination block', () => {
+    const result = buildSpawnPrompt({
+      task: BASE_TASK,
+      protocol: 'implementation',
+      tier: 0,
+      projectRoot: PROJECT_ROOT,
+    });
+    expect(result.prompt).not.toContain('## Agent Coordination (AgentMBX)');
+  });
+});
+
+describe('buildSpawnPrompt — tier-0 lead report line under leadWorker.v1 (T14429)', () => {
+  const LINE = '**Report to your lead:** `mbx_send` to `lead-t9000`';
+  const base = {
+    task: BASE_TASK,
+    protocol: 'implementation' as const,
+    projectRoot: PROJECT_ROOT,
+    leadMailbox: 'lead-t9000',
+  };
+  /** Prompt text without the header's per-call `Generated` timestamp. */
+  const build = (input: Parameters<typeof buildSpawnPrompt>[0]): string =>
+    buildSpawnPrompt(input).prompt.replace(/\*\*Generated\*\*: \S+/, '');
+
+  it('tier 0 with the flag on names the lead mailbox in one line', () => {
+    const prompt = build({ ...base, tier: 0, leadWorkerV1: true });
+    const lines = prompt.split('\n').filter((l) => l.includes('lead-t9000'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(LINE);
+    expect(lines[0]).toContain('at most 100 words: conclusion, blocker, proof');
+    expect(lines[0]).toContain('worker_done --report-path');
+    expect(lines[0]).toContain('do not separately send it through AgentMBX');
+    expect(prompt).not.toContain('## Agent Coordination (AgentMBX)');
+  });
+
+  it('tier 0 with the flag off is byte-identical to a prompt without the flag', () => {
+    const off = build({ ...base, tier: 0, leadWorkerV1: false });
+    const absent = build({ ...base, tier: 0 });
+    const noMailbox = build({ ...base, tier: 0, leadMailbox: undefined });
+    expect(off).toBe(absent);
+    expect(off).toBe(noMailbox);
+    expect(off).not.toContain('lead-t9000');
+  });
+
+  it('tier 0 with the flag on but no lead mailbox adds nothing', () => {
+    const on = build({ ...base, tier: 0, leadMailbox: undefined, leadWorkerV1: true });
+    const off = build({ ...base, tier: 0, leadMailbox: undefined });
+    expect(on).toBe(off);
+  });
+
+  it.each([1, 2] as const)('tier %i is unchanged by the flag', (tier) => {
+    const on = build({ ...base, tier, leadWorkerV1: true });
+    const off = build({ ...base, tier });
+    expect(on).toBe(off);
+    expect(on).not.toContain('**Report to your lead:**');
   });
 });
 
@@ -1011,43 +1177,70 @@ describe('buildSpawnPrompt — task documents section (T1614)', () => {
   });
 });
 
-describe('buildSpawnPrompt — changeset lint inline in Quality Gates (T10448 → T10452 → T10485)', () => {
-  it('includes the inlined lint-changesets.mjs check in all tiers Quality Gates', () => {
-    for (const tier of [0, 1, 2] as SpawnTier[]) {
-      const result = buildSpawnPrompt({
-        task: BASE_TASK,
-        protocol: 'implementation',
-        tier,
-        projectRoot: PROJECT_ROOT,
-      });
-      expect(result.prompt).toContain('## Quality Gates');
-      expect(result.prompt).toContain('lint-changesets.mjs');
+describe("buildSpawnPrompt — the project's own commands and ADR-099 closure (T14303)", () => {
+  /** A non-cleocode project: npm, its own build, no changesets. */
+  function fixtureProject(): string {
+    const root = mkdtempSync(join(tmpdir(), 'spawn-prompt-npm-'));
+    mkdirSync(join(root, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(root, '.cleo', 'project-context.json'),
+      JSON.stringify({
+        schemaVersion: '1.0.0',
+        testing: { framework: 'jest', command: 'npm test' },
+        build: { command: 'npm run build' },
+      }),
+    );
+    return root;
+  }
+
+  it('a fixture project gets its own test and build commands, branch and Closes: grammar, and no cleocode constants', () => {
+    const root = fixtureProject();
+    try {
+      for (const tier of [0, 1, 2] as SpawnTier[]) {
+        const p = buildSpawnPrompt({
+          task: BASE_TASK,
+          protocol: 'implementation',
+          tier,
+          projectRoot: root,
+          worktreePath: join(root, 'wt'),
+          worktreeBranch: 'feature/T9000-example',
+        }).prompt;
+        expect(p).toContain('`npm test`');
+        expect(p).toContain('cleo run --wait --class full-build -- npm run build');
+        expect(p).toContain('feature/T9000-example');
+        expect(p).toContain('`Closes: T9000 AC1,AC2`');
+        expect(p).toContain('`Refs: T9000 AC…`');
+        expect(p).not.toMatch(
+          /pnpm biome|pnpm run build|lint-changesets|kryptobaseddev\/cleocode|packages\/<pkg>|CalVer|npm publish/,
+        );
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it('places the inlined lint check inside Quality Gates (after Evidence Gate)', () => {
-    const result = buildSpawnPrompt({
+  it('the PR path (Closes: and the merge sweep) comes before the no-PR gate path', () => {
+    const p = buildSpawnPrompt({
       task: BASE_TASK,
       protocol: 'implementation',
       projectRoot: PROJECT_ROOT,
-    });
-    const evidenceIdx = result.prompt.indexOf('## Evidence-Based Gate Ritual');
-    const qualityIdx = result.prompt.indexOf('## Quality Gates');
-    const lintIdx = result.prompt.indexOf('lint-changesets.mjs');
-    expect(evidenceIdx).toBeGreaterThan(-1);
-    expect(qualityIdx).toBeGreaterThan(-1);
-    expect(lintIdx).toBeGreaterThan(-1);
-    expect(evidenceIdx).toBeLessThan(qualityIdx);
-    expect(qualityIdx).toBeLessThan(lintIdx);
+    }).prompt;
+    const closes = p.indexOf('Closes: T9000');
+    const sweep = p.indexOf('merge sweep');
+    const plan = p.indexOf('cleo done T9000 --plan');
+    expect(closes).toBeGreaterThan(-1);
+    expect(sweep).toBeGreaterThan(closes);
+    expect(plan).toBeGreaterThan(sweep);
+    expect(p).not.toMatch(/--gate implemented[^\n]*commit:/);
   });
 
-  it('produces zero unresolved tokens', () => {
-    const result = buildSpawnPrompt({
+  it('a project with no testing.command is told cleo done --plan names what to run', () => {
+    const p = buildSpawnPrompt({
       task: BASE_TASK,
       protocol: 'implementation',
       projectRoot: PROJECT_ROOT,
-    });
-    expect(result.unresolvedTokens).toHaveLength(0);
+    }).prompt;
+    expect(p).toMatch(/declares no `testing\.command`|This project's test command is/);
   });
 });
 

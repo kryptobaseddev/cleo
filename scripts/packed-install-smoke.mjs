@@ -3,6 +3,14 @@
  * Retained packed-install CLI smoke (T12273). Workspace packages come from local
  * tarballs; third-party dependencies may use npm's registry. Studio task readback and local embedding require actual installed execution.
  * Provider workflows and publication remain unassessed.
+ * `--install-only` (T14629) stops after the installed `cleo --version` check and,
+ * since T14637, a `cleo code outline` tree-sitter parse of every grammar.
+ * `--toolchain-free-image=<image>` (T14665, implies `--install-only`) runs the npm
+ * install and the installed CLI inside that container image, which must have no
+ * C++ toolchain; each grammar must then parse or be reported missing with its fix,
+ * and at least one source-built grammar must have been dropped and reported.
+ * `--toolchain-image=<image>` then reinstalls in that image, which has the
+ * toolchain, and requires every dropped grammar to come back and parse.
  */
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -20,7 +28,15 @@ import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parse as parseYaml } from 'yaml';
 import { captureWrapped } from '../packages/core/dist/resources/spawn-wrapper.js';
+import {
+  assertDroppedGrammarsReported,
+  containerCommand,
+  GRAMMAR_SAMPLES,
+  judgeGrammarOutline,
+  TOOLCHAIN_EXECUTABLES,
+} from './lib/packed-grammars.mjs';
 import { sandboxEnvironment } from './lib/sandbox-env.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -136,6 +152,69 @@ export function packedInstallFailure(error) {
     stdout: error.stdout,
     stderr: error.stderr,
   });
+}
+
+/** Attempts at the packed `npm install` before a fault counts (T14145). */
+export const PACKED_INSTALL_ATTEMPTS = 3;
+
+/** Waits before the second and third attempt (ms). */
+export const PACKED_INSTALL_BACKOFF_MS = [5_000, 15_000];
+
+/**
+ * Why a failed packed `npm install` is worth retrying, or null when it is not
+ * (T14145). Network-class faults (ETIMEDOUT, ECONNRESET, EAI_AGAIN,
+ * ENETUNREACH, an npm E5xx) and an ETARGET/E404 that names one of the
+ * just-built local tarballs (a registry hiccup on our own package, not a
+ * missing dependency) retry. A real missing dependency never does:
+ * ERR_MODULE_NOT_FOUND, or an ETARGET/E404 naming any other package.
+ * @param {{stdout?: string, stderr?: string}} error - Failure raised by {@link runPackedCommand}.
+ * @param {ReadonlySet<string>} localPackages - Names of the packages installed from local tarballs.
+ * @returns {string | null} The retryable code, or null.
+ */
+export function packedInstallRetryable(error, localPackages) {
+  const output = `${error.stdout ?? ''}\n${error.stderr ?? ''}`;
+  if (/\bERR_MODULE_NOT_FOUND\b/.test(output)) return null;
+  const resolution = /\b(ETARGET|E404)\b/.exec(output);
+  if (resolution) {
+    const named = [
+      ...output.matchAll(/No matching version found for ((?:@[^/\s]+\/)?[^@\s]+)@/g),
+      ...output.matchAll(/'((?:@[^/\s]+\/)?[^@\s']+)@[^']*' is not in (?:this|the npm) registry/g),
+      ...output.matchAll(/404 Not Found - GET \S+\/((?:@[^%/\s]+%2[fF])?[^/\s]+)\s/g),
+    ].map((m) => decodeURIComponent(m[1] ?? ''));
+    return named.length > 0 && named.every((name) => localPackages.has(name))
+      ? resolution[1]
+      : null;
+  }
+  const network = /\b(ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENETUNREACH|E5\d\d)\b/.exec(output);
+  return network ? network[1] : null;
+}
+
+/**
+ * Run the packed `npm install`, retrying a {@link packedInstallRetryable} fault
+ * up to {@link PACKED_INSTALL_ATTEMPTS} times with backoff and logging each
+ * retry (T14145). A fault that persists, or one that is not retryable, is
+ * rethrown unchanged, so {@link packedInstallFailure} classifies it as before.
+ * @param {() => Promise<string>} install - One install attempt.
+ * @param {ReadonlySet<string>} localPackages - Names of the packages installed from local tarballs.
+ * @param {{log?: (line: string) => void, sleep?: (ms: number) => Promise<void>}} [options] - Test seams.
+ * @returns {Promise<string>} The successful attempt's output.
+ */
+export async function installPackedWithRetry(install, localPackages, options = {}) {
+  const log = options.log ?? ((line) => process.stderr.write(`${line}\n`));
+  const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await install();
+    } catch (error) {
+      const code = packedInstallRetryable(error, localPackages);
+      if (code === null || attempt >= PACKED_INSTALL_ATTEMPTS) throw error;
+      const wait = PACKED_INSTALL_BACKOFF_MS[attempt - 1] ?? 15_000;
+      log(
+        `packed-install-smoke: npm install attempt ${attempt}/${PACKED_INSTALL_ATTEMPTS} failed with ${code} (a registry or network fault); retrying in ${wait} ms`,
+      );
+      await sleep(wait);
+    }
+  }
 }
 
 /**
@@ -736,6 +815,175 @@ export function assertPackedVersion(output, expected) {
 }
 
 /**
+ * The workspace packages whose resolved runtime dependencies are compared with
+ * the lockfile (T14062), by lockfile importer.
+ */
+export const LOCK_CHECKED_PACKAGES = {
+  '@cleocode/contracts': 'packages/contracts',
+  '@cleocode/core': 'packages/core',
+};
+
+/**
+ * Whether a resolved dependency the lockfile never tested fails the smoke
+ * (T14062): every runtime dependency of the contracts package, whose schemas
+ * every consumer parses with, and zod wherever it is one (T14061: zod 4.6
+ * rejected every count summary while the lockfile tested 4.3.6). Other drift
+ * is recorded in the manifest as an untested resolution.
+ * @param {string} pkgName - The workspace package.
+ * @param {string} dependency - Its runtime dependency.
+ * @returns {boolean} True when drift must fail the smoke.
+ */
+export function lockDriftFails(pkgName, dependency) {
+  return pkgName === '@cleocode/contracts' || dependency === 'zod';
+}
+
+/**
+ * The third-party runtime dependency versions the lockfile tested for one
+ * workspace package (T14062). Workspace links are omitted and a peer suffix
+ * (`3.25.2(zod@4.3.6)`) is dropped.
+ * @param {string} lockText - `pnpm-lock.yaml` contents.
+ * @param {string} importer - Lockfile importer, e.g. `packages/contracts`.
+ * @returns {Record<string, string>} Dependency name to locked version.
+ */
+export function lockedRuntimeVersions(lockText, importer) {
+  const entries = parseYaml(lockText)?.importers?.[importer]?.dependencies;
+  if (!entries) throw new Error(`pnpm-lock.yaml has no dependencies for ${importer}.`);
+  const locked = {};
+  for (const [name, entry] of Object.entries(entries)) {
+    const version = String(entry?.version ?? '');
+    if (!version || version.startsWith('link:') || version.startsWith('file:')) continue;
+    locked[name] = version.replace(/\(.*$/, '');
+  }
+  return locked;
+}
+
+/**
+ * The version Node resolution finds for `dependency` from an installed
+ * package: the nearest `node_modules/<dependency>` walking up to `stopAt`.
+ * @param {string} packageRoot - The installed package directory.
+ * @param {string} dependency - Dependency name.
+ * @param {string} stopAt - The install root, searched last.
+ * @returns {string | null} The installed version, or null when none resolves.
+ */
+export function installedDependencyVersion(packageRoot, dependency, stopAt) {
+  for (let dir = packageRoot; ; dir = dirname(dir)) {
+    const manifest = join(dir, 'node_modules', dependency, 'package.json');
+    if (existsSync(manifest)) return JSON.parse(readFileSync(manifest, 'utf8')).version ?? null;
+    if (dir === stopAt || dirname(dir) === dir) return null;
+  }
+}
+
+/**
+ * Compare a packed package's resolved runtime dependencies with the lockfile
+ * (T14062). Only the packed manifest's third-party `dependencies` are read.
+ * @param {string} pkgName - The workspace package.
+ * @param {Record<string, string>} packedDependencies - The packed `package.json` dependencies.
+ * @param {Record<string, string>} locked - {@link lockedRuntimeVersions} for its importer.
+ * @param {(dependency: string) => string | null} resolve - The installed version of a dependency.
+ * @returns {{ failures: string[], untested: string[] }} Drift that fails, and drift recorded only.
+ */
+export function packedLockDrift(pkgName, packedDependencies, locked, resolve) {
+  const failures = [];
+  const untested = [];
+  for (const dependency of Object.keys(packedDependencies ?? {}).sort()) {
+    if (dependency.startsWith('@cleocode/')) continue;
+    const tested = locked[dependency];
+    const resolved = resolve(dependency);
+    if (tested === resolved) continue;
+    const line = `${pkgName} -> ${dependency}: installed ${resolved ?? 'nothing'}, lockfile tested ${tested ?? 'nothing'}`;
+    (lockDriftFails(pkgName, dependency) ? failures : untested).push(line);
+  }
+  return { failures, untested };
+}
+
+/**
+ * The fixtures the installed contracts package must parse as CI does (T14062,
+ * T14061): an acceptance gate, a bare count summary (no `testResults`)
+ * accepted, and a summary carrying `testResults` rejected. Run as a module in
+ * the install directory, so `@cleocode/contracts` and its zod are the ones
+ * npm resolved there.
+ */
+export const PACKED_SCHEMA_PROBE = `import { acceptanceGateSchema, testCountSummarySchema } from '@cleocode/contracts';
+const checks = [
+  ['acceptance gate', acceptanceGateSchema.safeParse({ kind: 'test', description: 'packed gate', command: 'pnpm test', expect: 'pass', minCount: 1 }), true],
+  ['count summary without testResults', testCountSummarySchema.safeParse({ numPassedTests: 13, numFailedTests: 0 }), true],
+  ['count summary with testResults', testCountSummarySchema.safeParse({ numPassedTests: 1, testResults: [] }), false],
+];
+const wrong = checks.filter(([, result, accepted]) => result.success !== accepted).map(([name, result, accepted]) => ({ name, expected: accepted ? 'accepted' : 'rejected', issues: result.error?.issues ?? [] }));
+process.stdout.write(JSON.stringify({ checked: checks.map(([name]) => name), wrong }));
+`;
+
+/**
+ * Parse the {@link PACKED_SCHEMA_PROBE} fixtures through the installed
+ * contracts package (T14062).
+ * @param {string} app - The install directory.
+ * @param {Record<string, string>} env - Sandbox environment.
+ * @param {object} [options] - `systemdControl` for the bounded capture.
+ * @returns {Promise<string[]>} The fixtures checked; throws naming any parsed wrongly.
+ */
+export async function verifyPackedSchemas(app, env, options = {}) {
+  const output = await runPackedCommand(
+    process.execPath,
+    ['--input-type=module', '--eval', PACKED_SCHEMA_PROBE],
+    { cwd: app, env, timeout: 30_000, ...options },
+  );
+  const result = JSON.parse(output);
+  if (result.wrong.length > 0)
+    throw new Error(
+      `Installed @cleocode/contracts parses fixtures unlike CI: ${JSON.stringify(result.wrong)}`,
+    );
+  return result.checked;
+}
+
+/**
+ * Select Claude Code through the installed CLI dependency graph in a plain project.
+ * The executable fixture is only an availability marker; no provider is launched.
+ * @param {string} app - Fresh npm installation containing the CLI.
+ * @param {string} root - Owned evidence directory.
+ * @param {NodeJS.ProcessEnv} env - Isolated child environment.
+ * @param {object} [options] - Bounded process capture options.
+ * @returns {Promise<object>} Actual installed harness selection.
+ */
+export async function verifyPackedSpawnAdapter(app, root, env, options = {}) {
+  const project = join(root, 'adapter-project');
+  const bin = join(root, 'adapter-bin');
+  mkdirSync(join(project, '.cleo'), { recursive: true });
+  mkdirSync(join(project, '.git'), { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(project, '.cleo', 'config.json'), '{}');
+  writeFileSync(join(bin, process.platform === 'win32' ? 'claude.cmd' : 'claude'), '', {
+    mode: 0o755,
+  });
+  const probe = `import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const appRequire = createRequire(pathToFileURL(resolve('package.json')));
+const cliRequire = createRequire(appRequire.resolve('@cleocode/cleo'));
+const { selectHarnessSpawnProvider } = await import(pathToFileURL(cliRequire.resolve('@cleocode/core/harness')).href);
+const result = await selectHarnessSpawnProvider(['supportsSubagents']);
+if (!result.success || result.data.adapterId !== 'claude-code') throw new Error(JSON.stringify(result));
+process.stdout.write(JSON.stringify(result.data));
+`;
+  const output = await runPackedCommand(
+    process.execPath,
+    ['--input-type=module', '--eval', probe],
+    {
+      cwd: app,
+      env: {
+        ...env,
+        CLEO_ROOT: project,
+        CLEO_PROJECT_ROOT: project,
+        CLEO_DIR: join(project, '.cleo'),
+        PATH: `${bin}${process.platform === 'win32' ? ';' : ':'}${env.PATH ?? ''}`,
+      },
+      timeout: 30_000,
+      ...options,
+    },
+  );
+  return JSON.parse(output);
+}
+
+/**
  * Verify an API task list against canonical CLI-created identity and title.
  * @param {object} body - Parsed Studio tasks response.
  * @param {string} taskId - Exact identity returned by canonical CLI creation.
@@ -1203,8 +1451,16 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
     writeFileSync(modelGuard, MODEL_GUARD);
     const modelCache = join(root, 'model-cache');
     mkdirSync(modelCache, { recursive: true });
+    // T13716: model downloads are opt-in; this probe proves the opted-in path.
+    const modelHome = join(root, 'model-cleo-home');
+    mkdirSync(modelHome, { recursive: true });
+    writeFileSync(
+      join(modelHome, 'config.json'),
+      JSON.stringify({ brain: { embedding: { allowModelDownload: true } } }),
+    );
     const modelEnv = {
       ...env,
+      CLEO_HOME: modelHome,
       NODE_OPTIONS: `--max-old-space-size=2048 --import=${modelGuard}`,
       CLEO_TEST_MODEL_RECEIPT: join(root, 'model-network.jsonl'),
       OMP_NUM_THREADS: '2',
@@ -1267,7 +1523,18 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
   return receipt;
 }
 
-async function main() {
+/**
+ * Pack every published workspace package, install the CLI from the tarballs and verify it.
+ * @param {{installOnly?: boolean}} [options] - `installOnly` (T14629) stops after the
+ *   installed `cleo --version` check: the cross-platform install smoke for runners where
+ *   the Linux x64 runtime stages (Studio, embedding, git shim) are not the subject.
+ * @returns {Promise<void>} Resolves once every selected stage passed.
+ */
+async function main({
+  installOnly = false,
+  toolchainFreeImage = null,
+  toolchainImage = null,
+} = {}) {
   const evidenceParent = resolve(
     process.env.CLEO_PACKED_EVIDENCE_DIR ?? (process.platform === 'win32' ? tmpdir() : '/tmp'),
   );
@@ -1283,6 +1550,19 @@ async function main() {
           : {}),
       }
     : undefined;
+  // T14665: the install and the installed CLI run in a toolchain-free image when
+  // one is given; packing and the byte checks stay on the host.
+  const runInImage = (image) => (command, args, options) =>
+    runPackedCommand(
+      'docker',
+      containerCommand(image, command, args, {
+        cwd: resolve(options.cwd ?? REPO_ROOT),
+        env: options.env ?? env,
+        mount: root,
+      }),
+      { ...options, env: { PATH: process.env.PATH, HOME: env.HOME } },
+    );
+  const runInstalled = toolchainFreeImage ? runInImage(toolchainFreeImage) : runPackedCommand;
   const tarballs = join(root, 'tarballs');
   const app = join(root, 'app');
   mkdirSync(tarballs);
@@ -1292,9 +1572,7 @@ async function main() {
     nodeVersion: process.version,
     platform: process.platform,
     architecture: process.arch,
-    sourceRevision: (
-      await runPackedCommand('git', ['rev-parse', 'HEAD'], { env, systemdControl })
-    ).trim(),
+    sourceRevision: null,
     lockSha256: sha256(readFileSync(join(REPO_ROOT, 'pnpm-lock.yaml'))),
     packages: [],
     status: 'running',
@@ -1304,6 +1582,9 @@ async function main() {
       studio: 'not-assessed',
       embedding: 'not-assessed',
       providers: 'not-assessed',
+      adapterSelection: 'not-assessed',
+      dependencies: 'not-assessed',
+      schemas: 'not-assessed',
     },
     limitations: [
       'Third-party dependencies may use npm registry.',
@@ -1315,6 +1596,9 @@ async function main() {
   save();
   console.log(`[packed-smoke] Retaining evidence at ${root}`);
   try {
+    manifest.sourceRevision = (
+      await runPackedCommand('git', ['rev-parse', 'HEAD'], { env, systemdControl })
+    ).trim();
     const overrides = {};
     for (const directory of PUBLISHED_PKGS) {
       const cwd = join(REPO_ROOT, 'packages', directory);
@@ -1376,10 +1660,16 @@ async function main() {
     writeFileSync(join(app, 'package.json'), JSON.stringify(appManifest, null, 2) + '\n');
     let installed;
     try {
-      installed = await runPackedCommand(
-        'npm',
-        ['install', '--no-audit', '--no-fund', '--loglevel=warn'],
-        { cwd: app, env, systemdControl, timeout: 300_000 },
+      // T14145: a registry or network fault retries; a real missing dependency does not.
+      installed = await installPackedWithRetry(
+        () =>
+          runInstalled('npm', ['install', '--no-audit', '--no-fund', '--loglevel=warn'], {
+            cwd: app,
+            env,
+            systemdControl,
+            timeout: 300_000,
+          }),
+        new Set(Object.keys(overrides)),
       );
     } catch (error) {
       throw packedInstallFailure(error);
@@ -1405,9 +1695,42 @@ async function main() {
       pkg.verifiedFileCount = pkg.files.length;
     }
     save();
-    manifest.git = await verifyPackedGit(app, root, env, { systemdControl });
-    manifest.coverage.git = 'verified-installed-version-and-initialization';
-    save();
+    // T14062: the dependencies the published packages resolve are the ones CI tested.
+    const lockText = readFileSync(join(REPO_ROOT, 'pnpm-lock.yaml'), 'utf8');
+    const lockFailures = [];
+    manifest.untestedResolutions = [];
+    for (const [name, importer] of Object.entries(LOCK_CHECKED_PACKAGES)) {
+      const installedRoot = join(app, 'node_modules', name);
+      if (!existsSync(installedRoot)) throw new Error(`${name} is not installed by the CLI.`);
+      const packed = JSON.parse(readFileSync(join(installedRoot, 'package.json'), 'utf8'));
+      const drift = packedLockDrift(
+        name,
+        packed.dependencies,
+        lockedRuntimeVersions(lockText, importer),
+        (dependency) => installedDependencyVersion(installedRoot, dependency, app),
+      );
+      lockFailures.push(...drift.failures);
+      manifest.untestedResolutions.push(...drift.untested);
+    }
+    for (const line of manifest.untestedResolutions)
+      console.log(`[packed-smoke] untested resolution: ${line}`);
+    if (lockFailures.length > 0)
+      throw new Error(
+        `Packed install resolves dependency versions the lockfile never tested: ${lockFailures.join('; ')}`,
+      );
+    manifest.coverage.dependencies = 'verified-lockfile-versions';
+    if (!installOnly) {
+      manifest.coverage.schemas = await verifyPackedSchemas(app, env, { systemdControl });
+      save();
+      manifest.adapterSelection = await verifyPackedSpawnAdapter(app, root, env, {
+        systemdControl,
+      });
+      manifest.coverage.adapterSelection = 'verified-installed-claude-code-selection';
+      save();
+      manifest.git = await verifyPackedGit(app, root, env, { systemdControl });
+      manifest.coverage.git = 'verified-installed-version-and-initialization';
+      save();
+    }
     const binary = join(app, 'node_modules', '.bin', 'cleo');
     if (!existsSync(binary)) throw new Error('Installed CLI entry is missing.');
     const guard = join(root, 'runtime-guard.mjs');
@@ -1428,7 +1751,7 @@ syncBuiltinESMExports();
 `,
     );
     const version = (
-      await runPackedCommand(process.execPath, ['--import', guard, binary, '--version'], {
+      await runInstalled(process.execPath, ['--import', guard, binary, '--version'], {
         cwd: env.CLEO_ROOT,
         env,
         timeout: 30_000,
@@ -1438,6 +1761,108 @@ syncBuiltinESMExports();
     writeFileSync(join(root, 'version.txt'), version + '\n');
     assertPackedVersion(version, expected);
     manifest.coverage.cliVersion = 'verified';
+    if (installOnly) {
+      // T14629: the native optional dependencies may be skipped on this platform;
+      // record which ones the install kept so a skip is visible, never silent.
+      // T14637: npm may nest a dependency under @cleocode/core (a grammar's peer
+      // pulls another tree-sitter to the root), so look where core resolves it.
+      const core = join(app, 'node_modules', '@cleocode', 'core');
+      manifest.optionalNative = Object.fromEntries(
+        Object.keys(
+          JSON.parse(readFileSync(join(core, 'package.json'), 'utf8')).optionalDependencies ?? {},
+        ).map((name) => [
+          name,
+          [core, app].some((dir) => existsSync(join(dir, 'node_modules', name, 'package.json'))),
+        ]),
+      );
+      // T14637: tree-sitter@0.25.1 ships a linux-arm64 prebuild; cpp, java, ruby and
+      // typescript (and the c@0.23 and javascript@0.23 they pull in) ship x86-64 files
+      // under linux-arm64 and build from source there, which needs a C++ toolchain.
+      // With a toolchain a skipped one is a regression. Without one (T14665) tree-sitter
+      // must still load, and each grammar must parse or be reported with its fix.
+      const skipped = Object.entries(manifest.optionalNative)
+        .filter(([name, installed]) => name.startsWith('tree-sitter') && !installed)
+        .map(([name]) => name);
+      if (toolchainFreeImage) {
+        const probe = `const {existsSync}=require('node:fs');const {join}=require('node:path');const dirs=(process.env.PATH||'').split(':');process.stdout.write(JSON.stringify(${JSON.stringify(TOOLCHAIN_EXECUTABLES)}.filter((t)=>dirs.some((d)=>existsSync(join(d,t))))));`;
+        const found = JSON.parse(
+          await runInstalled(process.execPath, ['-e', probe], { cwd: root, env, systemdControl }),
+        );
+        if (found.length)
+          throw new Error(`${toolchainFreeImage} is not toolchain-free: ${found.join(', ')}`);
+        manifest.toolchain = { image: toolchainFreeImage, absent: TOOLCHAIN_EXECUTABLES };
+        if (skipped.includes('tree-sitter'))
+          throw new Error('tree-sitter was skipped although it ships a prebuild for this platform');
+      } else if (skipped.length)
+        throw new Error(`Optional native dependencies skipped: ${skipped.join(', ')}`);
+      const outline = (run, sample) => {
+        const file = join(root, 'code-parse', sample[1]);
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, sample[3]);
+        return run(process.execPath, [binary, '--human', 'code', 'outline', file], {
+          cwd: root,
+          env,
+          timeout: 60_000,
+          systemdControl,
+        }).then(
+          (output) => ({ ok: true, output }),
+          (error) => ({ ok: false, output: `${error.stdout ?? ''}\n${error.stderr ?? ''}` }),
+        );
+      };
+      manifest.grammars = {};
+      for (const sample of GRAMMAR_SAMPLES) {
+        const [language, , pkg] = sample;
+        manifest.grammars[language] = judgeGrammarOutline(
+          sample,
+          await outline(runInstalled, sample),
+          {
+            installed: manifest.optionalNative[pkg] === true,
+            toolchainFree: Boolean(toolchainFreeImage),
+          },
+        );
+        save();
+      }
+      if (toolchainFreeImage) {
+        // T14665: an image that can build every grammar would pass vacuously.
+        manifest.droppedGrammars = assertDroppedGrammarsReported(
+          manifest.optionalNative,
+          manifest.grammars,
+        );
+        save();
+        if (toolchainImage) {
+          // The fix the message names: reinstall with a toolchain present.
+          const withToolchain = runInImage(toolchainImage);
+          await withToolchain('npm', ['install', '--no-audit', '--no-fund', '--loglevel=warn'], {
+            cwd: app,
+            env,
+            systemdControl,
+            timeout: 600_000,
+          });
+          const restored = {};
+          for (const sample of GRAMMAR_SAMPLES) {
+            const [language, , pkg] = sample;
+            if (!manifest.droppedGrammars.includes(pkg)) continue;
+            if (
+              ![core, app].some((dir) => existsSync(join(dir, 'node_modules', pkg, 'package.json')))
+            )
+              throw new Error(`Reinstalling in ${toolchainImage} did not restore ${pkg}`);
+            restored[language] = judgeGrammarOutline(sample, await outline(withToolchain, sample), {
+              installed: true,
+              toolchainFree: false,
+            });
+          }
+          manifest.reinstall = { image: toolchainImage, grammars: restored };
+          save();
+        }
+      }
+      manifest.coverage.codeParse = 'verified-tree-sitter-outline';
+      manifest.status = 'verified-packed-install';
+      save();
+      console.log(
+        `[packed-smoke] Installed CLI version verified on ${process.platform}/${process.arch}${toolchainFreeImage ? ` in toolchain-free ${toolchainFreeImage}` : ''} (${version}); optional native: ${JSON.stringify(manifest.optionalNative)}; grammars: ${JSON.stringify(manifest.grammars)}; dropped: ${JSON.stringify(manifest.droppedGrammars ?? [])}; reinstall: ${JSON.stringify(manifest.reinstall ?? null)}. Evidence: ${root}`,
+      );
+      return;
+    }
     manifest.runtime = await verifyPackedRuntime(app, root, env, { systemdControl });
     manifest.coverage.health = manifest.runtime.health;
     manifest.coverage.studio = 'verified-canonical-task-readback';
@@ -1478,7 +1903,20 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
             (receipt) => process.stdout.write(JSON.stringify(receipt)),
           );
         })()
-      : main();
+      : (() => {
+          const flag = (name) =>
+            process.argv.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3) ||
+            null;
+          const image = flag('toolchain-free-image');
+          const toolchainImage = flag('toolchain-image');
+          if (toolchainImage && !image)
+            return Promise.reject(new Error('--toolchain-image needs --toolchain-free-image'));
+          return main({
+            installOnly: Boolean(image) || process.argv.includes('--install-only'),
+            toolchainFreeImage: image,
+            toolchainImage,
+          });
+        })();
   operation.catch((error) => {
     console.error(`[packed-smoke] FAILED: ${error.message}`);
     process.exitCode = 1;

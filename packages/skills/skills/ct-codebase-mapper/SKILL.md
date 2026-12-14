@@ -1,6 +1,6 @@
 ---
 name: ct-codebase-mapper
-version: 2.2.1
+version: 2.4.0
 description: Orient in an unfamiliar or large codebase with CLEO's code-intelligence graph (cleo nexus) and project map (cleo map). Use before planning or editing unfamiliar code, for brownfield onboarding, to find what a change would break, or to map a project's structure, communities and execution flows. Triggers on "map the codebase", "understand this project", "what calls X", "what would break", "brownfield analysis", "project structure".
 protocol: null
 dependencies: []
@@ -17,13 +17,13 @@ triggers:
   - project structure
   - blast radius
 metadata:
-  version: 2.2.1
+  version: 2.4.0
   tier: on-demand
   install: harness
   covers:
     - packages/cleo/src/cli/commands/nexus.ts
     - packages/cleo/src/cli/commands/map.ts
-  lastReviewed: 2026-10-11
+  lastReviewed: 2026-11-09
   stability: stable
 ---
 
@@ -44,11 +44,25 @@ Two instruments, used together:
 cleo nexus status
 ```
 
-Read `nodeCount`, `lastIndexedAt` and `staleFileCount` against `fileCount`.
-Queries auto-refresh up to 25 stale files; beyond that they warn
-`W_NEXUS_INDEX_STALE`. Refresh with `cleo nexus analyze` (incremental; `--full`
+Read `nodeCount`, `lastIndexedAt` and `staleFileCount` against `fileCount`,
+and `freshness.commitsBehind` (commits on `freshness.baseRef` the index has
+not seen) with `freshness.ageDays`.
+Queries refresh a stale index inline when the last run's cost, scaled to the
+repository and the stale set, fits `nexus.autoRefresh.budgetMs`; otherwise they
+warn `W_NEXUS_INDEX_STALE`. `freshness.changedFilesSinceIndex` is a quick
+git-diff count of tracked files changed since the indexed revision. Refresh with `cleo nexus analyze` (incremental; `--full`
 rebuilds). An empty or stale index gives confident-looking but incomplete
 answers — say which you relied on.
+
+`registry` counts the registered projects by recorded health. When
+`registry.unreachable` is above zero, `registry.cleanCommand` is the dry run
+(`cleo nexus projects clean --orphans --dry-run`) that shows which rows are
+really gone; report it, and leave removal to the owner. `registry.otherHost`
+counts rows whose project lives on another machine sharing the store (a live
+location on another device); `projects clean` never removes those and lists
+them under `otherHost`. A legacy row with no location record is judged only by
+its path root, so a same-username path from another machine stays removable:
+read the dry run before removing.
 
 `assessment.referenceCount` is how many static references the graph could not
 resolve, so known callers are incomplete. Inspect them a page at a time:
@@ -77,6 +91,8 @@ cleo map --focus concerns     # one area: stack | architecture | structure |
                               #   conventions | testing | integrations | concerns
 cleo map --store              # same survey, findings stored to BRAIN
                               #   (tagged source: 'codebase-map')
+cleo map --brief              # one line per folder of exported names (nexus graph,
+                              #   else git-tracked walk), --budget N chars (default 2000)
 ```
 
 ## 3. Find the structure
@@ -102,10 +118,51 @@ caller, so an empty footprint alone never establishes that a change is safe.
 When a symbol name is ambiguous, pass the qualified candidate the command
 returns and confirm against the source.
 
-On a stale index, `impact` and `context` refresh it inline only when the last
-analysis recorded a cost that bounds the run; otherwise they answer from the
-stale index and say so. `--no-refresh` (or `CLEO_NEXUS_AUTO_REFRESH=false`)
+`impact` judges `coverage` by the files its answer rests on: the target's file
+and every traversed caller's file. A file that failed extraction elsewhere
+makes the answer `partial` (one reason counts those files; callers in them may
+be missing) instead of hiding the callers it found; a failed target or caller
+file makes it `failed`. Any status short of `current` gives `UNKNOWN`. The
+reply carries a bounded coverage sample (`reasonCount`, `detailsCommand`);
+`--coverage-detail` returns every reason and limitation, including unrelated
+files.
+
+## 5. Which tests a change reaches
+
+```bash
+cleo nexus affected --base origin/main   # test files, vitest projects and changed symbols
+```
+
+It walks the static import graph of the checkout (not the NEXUS index, so it
+is never stale): from each changed module through its importers, re-exports
+followed by name, to the test files that reach it. `mode: full` with a
+`reason` means the graph cannot speak for the change (a migration, fixture or
+template, a root config, a module no test reaches); select by package or run
+the full suite then. PR CI's unit shards and `tool:test-affected` use the same
+selection.
+
+On a stale index, `impact` and `context` refresh it inline when the size-scaled
+cost estimate fits the budget: one refresh at a time per project, a larger one
+only when `cleo run` admits it, and none for 30 minutes after one fails or is
+aborted (`freshness.refreshCooldownUntil`; the next `cleo nexus analyze` ends
+the pause). An aborted refresh keeps its parse work for the next run. Otherwise
+they answer from the stale index and say so. `--no-refresh` (or `CLEO_NEXUS_AUTO_REFRESH=false`)
 always answers from the index as it stands.
+
+Every graph answer carries `data.freshness` (`indexedRevision`, `baseRef`,
+`commitsBehind` to the base branch, `commitsBehindHead`, `ageDays`). When the
+index is more than `nexus.freshness.maxCommitsBehind` (default 50) commits
+behind the checked-out HEAD, or the symbol is missing from an index that is
+stale for this checkout, the query fails with
+`E_NEXUS_INDEX_STALE` (exit 111) and `error.fix` names the reindex command. Run
+it, then repeat the query. `--allow-stale` (`impact`, `context`) or
+`CLEO_NEXUS_ALLOW_STALE=1` accepts the stale answer; say that you did.
+
+`cleo nexus reindex-on-merge --enable` opts a project into a background
+reindex after each merge into the base branch (the CLEO `post-merge` hook; it
+waits for idle `cleo run` admission and gives up after 300s). `cleo nexus
+status` shows the last real outcome as `reindexOnMerge` (ran, deferred or
+failed, with the reason); skips are not recorded.
 
 ## 5. Across projects: where each one lives, and its state
 
@@ -129,6 +186,7 @@ concluding "none".
 | Planning an epic in unfamiliar code | `cleo map --focus architecture`, `cleo nexus clusters` |
 | About to change a function or type | `cleo nexus impact <symbol>` |
 | "Who calls this / what does this call?" | `cleo nexus context <symbol>` |
+| "Which tests does my change reach?" | `cleo nexus affected --base origin/main` |
 | Tech-debt review | `cleo map --focus concerns` |
 | "Which machines hold this project, and is it pushed?" | `cleo nexus projects status` |
 

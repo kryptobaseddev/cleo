@@ -76,31 +76,50 @@ import {
 } from './exodus/abort-events.js';
 import type { ExodusOnOpenPreparation } from './exodus/on-open.js';
 import { installExodusWriteGuard, peekExodusWriteGuard } from './exodus/write-guard.js';
-import { ForeignKeysNotRestoredError, migrateBracketed } from './migration-runner.js';
+import {
+  ForeignKeysNotRestoredError,
+  lineageAtHead,
+  migrateBracketed,
+} from './migration-runner.js';
+import { snapshotBeforePendingMigrations } from './pre-repair-snapshot.js';
 import { assertStoreNotRelocated } from './relocated-store-guard.js';
 import {
   resolveConsolidatedJournalSiblings,
   resolveCorePackageMigrationsFolder,
 } from './resolve-migrations-folder.js';
-import { awaitStoreWritable, openUnlessRestoring } from './restore-marker.js';
+import {
+  awaitStoreWritable,
+  isStoreCorruption,
+  openUnlessRestoring,
+  storeCorruptError,
+} from './restore-marker.js';
 import {
   healRowIdentitySchema,
   missingRowIdentitySchema,
   ROW_IDENTITY,
   registerRowUidFunction,
   rowIdentityFillPending,
+  unscopedBrainFtsUpdateTriggers,
   upgradeBrainFtsUpdateTriggers,
 } from './row-identity.js';
 import { rowUidFillEnabled } from './row-identity-flag.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
-import { syncCaptureOpenPass } from './sync/capture.js';
+import { captureOpenPassReadOnly, syncCaptureOpenPass } from './sync/capture.js';
 import { anySyncFlagOn } from './sync/flags.js';
 import { prepareRowIdentityUnderCapture } from './sync/identity-fill.js';
 import { syncMigrationHooks } from './sync/migration-hooks.js';
-import { ensureTriggerSuspendTable, verifyOwnedTriggers } from './sync/trigger-classes.js';
+import { auditScrubPending } from './sync/schema.js';
+import {
+  ensureTriggerSuspendTable,
+  hasTriggerSuspendTable,
+  verifyOwnedTriggers,
+} from './sync/trigger-classes.js';
 import { assertWriterVersion } from './sync/writer-version.js';
 import { explainSchemaWriteDenial, installSchemaWriteGuard } from './worktree-build-guard.js';
-import { assertStorePathIsNotWorktreeResident } from './worktree-isolation-guard.js';
+import {
+  assertStorePathIsNotWorktreeResident,
+  invocationDirectory,
+} from './worktree-isolation-guard.js';
 import {
   makeWriterLeaseIdentity,
   registerDbIdentity,
@@ -198,6 +217,8 @@ export function getDualScopeNativeDb(handle: DualScopeDbHandle): DatabaseSync {
  * @task T11782 (FIX D — dedicated migrate connection)
  */
 export interface OpenDualScopeAtPathOptions {
+  /** Prevent a failed retry from recursively repairing the same store. @internal */
+  readonly repairOnCorruption?: boolean;
   /** Captured operation lifetime; defaults to the existing async routing scope when present. */
   readonly execution?: OperationExecutionContext;
   /**
@@ -228,6 +249,53 @@ export interface OpenDualScopeAtPathOptions {
 
 /** How a chokepoint open treats sync: see {@link OpenDualScopeAtPathOptions.syncMode}. */
 export type StoreSyncMode = 'live' | 'off';
+
+/** Retry a corrupt canonical store only after the lossless repair proves exclusive access. */
+async function recoverCorruptOpen(
+  scope: DualScope,
+  path: string,
+  cwd: string | undefined,
+  options: OpenDualScopeAtPathOptions | undefined,
+  cause: Error,
+): Promise<DualScopeDbHandle> {
+  const root = cwd ?? dirname(dirname(path));
+  const canonical =
+    scope === 'project'
+      ? resolveDualScopeDbPath('project', root)
+      : resolveDualScopeDbPath('global');
+  if (options?.repairOnCorruption === false || path !== canonical)
+    // @sync-invariant none:local-only corrupt local store opening or recovery was refused
+    throw storeCorruptError(path, cause);
+  try {
+    const { repairStore } = await import('./repair-store.js');
+    const receipt = await repairStore({
+      scope,
+      projectRoot: root,
+      cwd: invocationDirectory(undefined),
+      openTime: true,
+      onPhase: () => options?.execution?.assertActive(),
+    });
+    // @sync-invariant none:local-only corrupt local store opening or recovery was refused
+    if (!receipt.integrityOK || receipt.status === 'absent') throw storeCorruptError(path, cause);
+    const { pushWarning } = await import('../output.js');
+    pushWarning({
+      // @sync-invariant none:local-only reports the local recovery receipt; no replicated write rejection
+      code: 'W_DB_REPAIRED',
+      severity: 'warn',
+      message: `Repaired ${path}; receipt: ${receipt.quarantineDir ?? 'concurrent repair'}`,
+      context: { receipt },
+    });
+    const retry = { ...options, repairOnCorruption: false };
+    return scope === 'project'
+      ? await openDualScopeDbAtPath('project', path, cwd, retry)
+      : await openDualScopeDbAtPath('global', path, cwd, retry);
+  } catch (error) {
+    if (error instanceof CleoError && /E_WT_STORE_REWRITE/.test(error.message)) throw error;
+    if (error instanceof CleoError && error.codeName === 'E_STORE_IN_USE') throw error;
+    // @sync-invariant none:local-only corrupt local store opening or recovery was refused
+    throw storeCorruptError(path, error instanceof Error ? error : cause);
+  }
+}
 
 /**
  * Whether `normalizedPath` is a canonical store file: the global store at
@@ -861,7 +929,22 @@ async function migrateScopeSchema(
     existenceTable(scope),
     `dual-scope-db[${scope}]`,
     resolveConsolidatedJournalSiblings(migrationsSetName(scope)),
-    syncMigrationHooks(nativeDb, scope),
+    scope === 'project'
+      ? {
+          ...syncMigrationHooks(nativeDb, scope),
+          // T14268: a project store is snapshotted before its first pending
+          // migration, inside this cold-open lease (one snapshot per upgrade).
+          beforePendingMigrations: (d, pending) => {
+            const outcome = snapshotBeforePendingMigrations(d, sync.dbPath, pending);
+            if (outcome.kind === 'snapshot') {
+              log.info(
+                { scope, snapshot: outcome.path },
+                'pre-migration snapshot written (T14268)',
+              );
+            }
+          },
+        }
+      : syncMigrationHooks(nativeDb, scope),
   );
   // NEW-6: the handle leaves the schema pass in its configured FK mode.
   assertHandleForeignKeys(nativeDb);
@@ -909,6 +992,16 @@ async function migrateScopeSchema(
       'capture triggers dropped: sync.capture is off (T12343)',
     );
   }
+  // T13857: one-time local scrub of secrets written to audit rows before
+  // T13855, with capture suspended. The module loads only while its marker is
+  // absent, so later opens pay one indexed read.
+  if (auditScrubPending(nativeDb)) {
+    const { scrubAuditSecrets } = await import('./sync/audit-scrub.js');
+    const scrub = scrubAuditSecrets(nativeDb);
+    if (scrub.status === 'done' && Object.keys(scrub.rewritten).length > 0) {
+      log.info({ scope, rewritten: scrub.rewritten }, 'audit secrets scrubbed (T13857)');
+    }
+  }
   // §1.5 (T13336): the replica bind of a canonical open. With every sync.*
   // flag off it reads only the flags, so the module loads only when one is on.
   if (anySyncFlagOn(nativeDb)) {
@@ -938,6 +1031,57 @@ async function migrateScopeSchema(
         );
       }
     }
+  }
+}
+
+/**
+ * Whether the cold-open schema pass ({@link migrateScopeSchema} and the
+ * row-identity fill) would write nothing on this store (T14210), decided by
+ * reads from the same sources the pass uses:
+ *
+ * - step 0: `cleo_trigger_suspend` exists and is empty;
+ * - the scope's lineage is at head ({@link lineageAtHead}), so its migration
+ *   bracket is skipped;
+ * - no row-identity schema to heal ({@link identityWorkOnOpen}) and no
+ *   unscoped brain FTS update trigger;
+ * - project: every owned trigger matches its owned DDL ({@link verifyOwnedTriggers});
+ * - a live-sync open: the capture step only reads, no audit scrub is pending
+ *   and every sync flag is off;
+ * - the identity fill has nothing pending ({@link rowIdentityFillPending}).
+ *
+ * The writer-version check, the per-connection uid triggers and function, and
+ * the exodus assessment run in the pass itself on both paths. Any doubt, or a
+ * throw, answers false. Read-only.
+ */
+function openSchemaAtHead(
+  scope: DualScope,
+  nativeDb: DatabaseSync,
+  migrationsFolder: string,
+  syncMode: StoreSyncMode,
+): boolean {
+  try {
+    if (
+      !hasTriggerSuspendTable(nativeDb) ||
+      nativeDb.prepare('SELECT 1 AS held FROM main.cleo_trigger_suspend LIMIT 1').get() !==
+        undefined
+    )
+      return false;
+    if (!lineageAtHead(nativeDb, migrationsFolder)) return false;
+    if (identityWorkOnOpen(nativeDb, scope)) return false;
+    if (unscopedBrainFtsUpdateTriggers(nativeDb).length > 0) return false;
+    if (scope === 'project' && verifyOwnedTriggers(nativeDb).length > 0) return false;
+    if (
+      syncMode !== 'off' &&
+      (!captureOpenPassReadOnly(nativeDb) || auditScrubPending(nativeDb) || anySyncFlagOn(nativeDb))
+    )
+      return false;
+    if (rowUidFillEnabled() && ROW_IDENTITY[scope].length > 0) {
+      registerRowUidFunction(nativeDb, scope);
+      if (rowIdentityFillPending(nativeDb, scope).length > 0) return false;
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -1234,7 +1378,20 @@ export async function openDualScopeDbAtPath(
   const syncMode = resolveStoreSyncMode(scope, normalizedPath, options);
 
   if (dedicated) {
-    return openDedicatedDualScopeDb(scope, normalizedPath, log, syncMode, execution);
+    try {
+      return await openDedicatedDualScopeDb(scope, normalizedPath, log, syncMode, execution);
+    } catch (error) {
+      if (error instanceof Error && isStoreCorruption(error)) {
+        return recoverCorruptOpen(
+          scope,
+          normalizedPath,
+          exodusCwd,
+          { ...options, execution },
+          error,
+        );
+      }
+      throw error;
+    }
   }
 
   // Create a placeholder entry so concurrent callers wait for the same init.
@@ -1345,157 +1502,160 @@ export async function openDualScopeDbAtPath(
       // and `runExodusMigrate` CLOSES + re-opens the scope handles, which would
       // close the very handle the lease row lives on mid-section. Releasing first is
       // both correct (exodus is already serialized) and necessary (no close-under-lease).
-      const handle = await withColdOpenLease(
-        scope,
-        nativeDb,
-        async (): Promise<DualScopeDbHandle> => {
-          // Reconcile the migration journal (handles WAL/journal divergence across
-          // SQLite version upgrades — same pattern as sqlite.ts / memory-sqlite.ts).
-          // T11829: pass the OTHER lineages that share this scope's consolidated cleo.db
-          // journal so their rows are not deleted as cross-lineage orphans (the confirmed
-          // OOM root cause: each lineage previously deleted the others' rows so the shared
-          // journal never converged).
-          execution?.assertActive();
-          // The schema pass also heals the identity schema (T12878), on every
-          // open, flag or not, before capture is installed.
-          await migrateScopeSchema(
-            scope,
-            nativeDb,
-            db,
-            migrationsFolder,
-            log,
-            { mode: syncMode, dbPath: normalizedPath },
-            execution,
-          );
+      const coldOpen = async (): Promise<DualScopeDbHandle> => {
+        // Reconcile the migration journal (handles WAL/journal divergence across
+        // SQLite version upgrades — same pattern as sqlite.ts / memory-sqlite.ts).
+        // T11829: pass the OTHER lineages that share this scope's consolidated cleo.db
+        // journal so their rows are not deleted as cross-lineage orphans (the confirmed
+        // OOM root cause: each lineage previously deleted the others' rows so the shared
+        // journal never converged).
+        execution?.assertActive();
+        // The schema pass also heals the identity schema (T12878), on every
+        // open, flag or not, before capture is installed.
+        await migrateScopeSchema(
+          scope,
+          nativeDb,
+          db,
+          migrationsFolder,
+          log,
+          { mode: syncMode, dbPath: normalizedPath },
+          execution,
+        );
 
-          // T12341 (on unless CLEO_ROW_UID_FILL=0, T13305): fill every NULL row uid
-          // deterministically, inside this lease so two processes never fill at
-          // once, and arm this connection's uid triggers. Never throws.
-          execution?.assertActive();
-          if (rowUidFillEnabled() && ROW_IDENTITY[scope].length > 0) {
-            const pending = await prepareFillWriters(nativeDb, scope);
-            // A derived rewrite: uncaptured, its tables marked suspect (S2).
-            prepareRowIdentityUnderCapture(nativeDb, scope, { pending });
+        // T12341 (on unless CLEO_ROW_UID_FILL=0, T13305): fill every NULL row uid
+        // deterministically, inside this lease so two processes never fill at
+        // once, and arm this connection's uid triggers. Never throws.
+        execution?.assertActive();
+        if (rowUidFillEnabled() && ROW_IDENTITY[scope].length > 0) {
+          const pending = await prepareFillWriters(nativeDb, scope);
+          // A derived rewrite: uncaptured, its tables marked suspect (S2).
+          prepareRowIdentityUnderCapture(nativeDb, scope, { pending });
+        }
+
+        execution?.assertActive();
+        log.debug({ scope, dbPath: normalizedPath }, 'dual-scope cleo.db ready');
+
+        const identity = makeWriterLeaseIdentity(scope, normalizedPath);
+        registerDbIdentity(db, identity);
+
+        const built: DualScopeDbHandle = {
+          db,
+          scope,
+          dbPath: normalizedPath,
+          identity,
+          get isOpen() {
+            return nativeDb.isOpen;
+          },
+          // T13158 / T13167: the marker is the connection's write guard, so
+          // every in-process holder sees a deferral or abort set (or lifted)
+          // after publication.
+          get exodusAbort() {
+            return peekExodusWriteGuard(nativeDb)?.detail;
+          },
+          close() {
+            // Identity-guarded deletion: only evict from the singleton cache
+            // when the current entry still references THIS exact handle. A stale
+            // store close after a replacement was opened leaves the replacement
+            // intact. The native connection is always closed regardless.
+            const entry = _cache.get(key);
+            if (entry?.handle === built) {
+              _cache.delete(key);
+            }
+            try {
+              nativeDb.close();
+            } catch {
+              // Idempotent — ignore double-close errors.
+            }
+          },
+        };
+
+        // T13158: never publish an unguarded handle for a store that still
+        // owes a migration. Publication hands this connection to every
+        // concurrent in-process open, and an INSERT through it before the
+        // migration (or its guard) would make the store look populated and
+        // strand the legacy rows. So assess first, and when a migration is
+        // pending, guard the connection before anyone else can see it.
+        // Populated stores cost one COUNT(*) here.
+        if (
+          exodusCwd !== undefined &&
+          normalizedPath === resolveDualScopeDbPath(scope, exodusCwd)
+        ) {
+          try {
+            execution?.assertActive();
+            const { prepareExodusOnOpen } = await import('./exodus/on-open.js');
+            execution?.assertActive();
+            exodusState.preparation = await prepareExodusOnOpen(
+              scope,
+              normalizedPath,
+              nativeDb,
+              exodusCwd,
+            );
+          } catch (err) {
+            execution?.assertActive();
+            exodusState.preparation = null;
+            log.warn({ err, scope }, 'exodus-on-open assessment unavailable (non-fatal)');
           }
-
-          execution?.assertActive();
-          log.debug({ scope, dbPath: normalizedPath }, 'dual-scope cleo.db ready');
-
-          const identity = makeWriterLeaseIdentity(scope, normalizedPath);
-          registerDbIdentity(db, identity);
-
-          const built: DualScopeDbHandle = {
-            db,
-            scope,
-            dbPath: normalizedPath,
-            identity,
-            get isOpen() {
-              return nativeDb.isOpen;
-            },
-            // T13158 / T13167: the marker is the connection's write guard, so
-            // every in-process holder sees a deferral or abort set (or lifted)
-            // after publication.
-            get exodusAbort() {
-              return peekExodusWriteGuard(nativeDb)?.detail;
-            },
-            close() {
-              // Identity-guarded deletion: only evict from the singleton cache
-              // when the current entry still references THIS exact handle. A stale
-              // store close after a replacement was opened leaves the replacement
-              // intact. The native connection is always closed regardless.
-              const entry = _cache.get(key);
-              if (entry?.handle === built) {
-                _cache.delete(key);
-              }
-              try {
-                nativeDb.close();
-              } catch {
-                // Idempotent — ignore double-close errors.
-              }
-            },
-          };
-
-          // T13158: never publish an unguarded handle for a store that still
-          // owes a migration. Publication hands this connection to every
-          // concurrent in-process open, and an INSERT through it before the
-          // migration (or its guard) would make the store look populated and
-          // strand the legacy rows. So assess first, and when a migration is
-          // pending, guard the connection before anyone else can see it.
-          // Populated stores cost one COUNT(*) here.
-          if (
-            exodusCwd !== undefined &&
-            normalizedPath === resolveDualScopeDbPath(scope, exodusCwd)
-          ) {
+          // An abort decided at assessment (unreadable marker, plan mismatch,
+          // assessment failure) owes the same protection before publication
+          // as a pending migration (#1839 review HIGH): the post-lease abort
+          // branch would guard only after concurrent opens could write.
+          const preparation = exodusState.preparation;
+          const stranded =
+            preparation?.kind === 'pending'
+              ? { kind: 'deferred' as const, reason: 'its migration has not run yet' }
+              : preparation?.kind === 'decided' && preparation.result.outcome === 'aborted'
+                ? { kind: 'aborted' as const, reason: preparation.result.reason }
+                : null;
+          if (stranded !== null) {
             try {
               execution?.assertActive();
-              const { prepareExodusOnOpen } = await import('./exodus/on-open.js');
-              execution?.assertActive();
-              exodusState.preparation = await prepareExodusOnOpen(
+              await guardStrandedStore(
+                nativeDb,
                 scope,
                 normalizedPath,
-                nativeDb,
                 exodusCwd,
+                stranded.kind,
+                stranded.reason,
               );
             } catch (err) {
               execution?.assertActive();
-              exodusState.preparation = null;
-              log.warn({ err, scope }, 'exodus-on-open assessment unavailable (non-fatal)');
-            }
-            // An abort decided at assessment (unreadable marker, plan mismatch,
-            // assessment failure) owes the same protection before publication
-            // as a pending migration (#1839 review HIGH): the post-lease abort
-            // branch would guard only after concurrent opens could write.
-            const preparation = exodusState.preparation;
-            const stranded =
-              preparation?.kind === 'pending'
-                ? { kind: 'deferred' as const, reason: 'its migration has not run yet' }
-                : preparation?.kind === 'decided' && preparation.result.outcome === 'aborted'
-                  ? { kind: 'aborted' as const, reason: preparation.result.reason }
-                  : null;
-            if (stranded !== null) {
-              try {
-                execution?.assertActive();
-                await guardStrandedStore(
-                  nativeDb,
-                  scope,
-                  normalizedPath,
-                  exodusCwd,
-                  stranded.kind,
-                  stranded.reason,
-                );
-              } catch (err) {
-                execution?.assertActive();
-                // A failed guard must cost neither the migration nor the
-                // protection (#1836 review LOW-a): the preparation stays
-                // pending, so the migration still runs after the lease, and the
-                // anchor table is guarded at the least. If even that fails, the
-                // open is refused (E_EXODUS_GUARD_FAILED, T13171).
-                log.warn(
-                  { err, scope },
-                  'exodus-on-open: the store could not be fully guarded before its migration',
-                );
-                guardAnchorOnly(nativeDb, scope, normalizedPath, stranded.kind, stranded.reason);
-              }
+              // A failed guard must cost neither the migration nor the
+              // protection (#1836 review LOW-a): the preparation stays
+              // pending, so the migration still runs after the lease, and the
+              // anchor table is guarded at the least. If even that fails, the
+              // open is refused (E_EXODUS_GUARD_FAILED, T13171).
+              log.warn(
+                { err, scope },
+                'exodus-on-open: the store could not be fully guarded before its migration',
+              );
+              guardAnchorOnly(nativeDb, scope, normalizedPath, stranded.kind, stranded.reason);
             }
           }
+        }
 
-          execution?.assertActive();
-          // Update the cache entry to mark init complete.
-          const entry = _cache.get(key);
-          if (!entry || entry.initPromise !== initPromise) {
-            throw new Error('Database initialization lost its cache ownership before publication');
-          }
-          if (entry) {
-            entry.initPromise = null;
-            entry.handle = built;
-            entry.nativeDb = nativeDb;
-            published = true;
-          }
+        execution?.assertActive();
+        // Update the cache entry to mark init complete.
+        const entry = _cache.get(key);
+        if (!entry || entry.initPromise !== initPromise) {
+          throw new Error('Database initialization lost its cache ownership before publication');
+        }
+        if (entry) {
+          entry.initPromise = null;
+          entry.handle = built;
+          entry.nativeDb = nativeDb;
+          published = true;
+        }
 
-          return built;
-        },
-        { execution },
-      );
+        return built;
+      };
+      // T14210: the lease serialises the schema pass's WRITES. A store this
+      // scope reads as already at head gets none, so the same pass runs without
+      // claiming the lease (its claim is a BEGIN IMMEDIATE that made every open,
+      // read commands included, wait behind any other writer). Any doubt, and
+      // every store owing schema work, takes the lease.
+      const handle = openSchemaAtHead(scope, nativeDb, migrationsFolder, syncMode)
+        ? await coldOpen()
+        : await withColdOpenLease(scope, nativeDb, coldOpen, { execution });
 
       // ── Exodus-on-open (E6 · T11553) — runs AFTER the cold-open lease releases ──
       // Data-continuity safety net: on a canonical open where the consolidated
@@ -1689,6 +1849,23 @@ export async function openDualScopeDbAtPath(
         if (!published && openingNative?.isOpen) openingNative.close();
       } catch (closeError) {
         log.warn({ closeError }, 'failed to close unpublished database initializer');
+      }
+      if (!published && explained instanceof Error && isStoreCorruption(explained)) {
+        if (_cache.get(key)?.initPromise === initPromise) _cache.delete(key);
+        try {
+          initResolve!(
+            await recoverCorruptOpen(
+              scope,
+              normalizedPath,
+              exodusCwd,
+              { ...options, execution },
+              explained,
+            ),
+          );
+        } catch (recoveryError) {
+          initReject!(recoveryError);
+        }
+        return;
       }
       initReject!(explained);
     }

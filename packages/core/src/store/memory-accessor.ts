@@ -9,10 +9,12 @@
  * @task T5128
  */
 
+import type { DatabaseSync } from 'node:sqlite';
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
 import type { SQL } from 'drizzle-orm';
 import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
+import { type AutoRowRuleId, autoRowGuard } from '../memory/auto-row-rules.js';
 import { memoryEligibilityClause } from '../memory/eligibility.js';
 import { assertOperationWriteFence } from './background-jobs.js';
 import { getBrainDb } from './memory-sqlite.js';
@@ -51,6 +53,529 @@ import type {
 } from './schema/memory-schema.js';
 import * as brainSchema from './schema/memory-schema.js';
 import { assertTwinCollapseWritable } from './twin-collapse.js';
+
+/**
+ * Upsert computed embeddings into `brain_embeddings` on the given handle,
+ * tagged with the model that produced them (T13740).
+ *
+ * Lives with the brain accessor because it is a raw write on a brain table
+ * (gate 28). Callers must be the brain single-writer chokepoint: the `embed` write op's
+ * handler (`brain-writer-handlers.ts`, worker or inline under the lease and
+ * mutex) and the host's write-time embed, which runs inside the writer.
+ *
+ * @param nativeDb - The writer's brain handle.
+ * @param model - `EmbeddingProvider.model` of the provider that computed the vectors.
+ * @param rows - Memory row ids and their vectors.
+ * @returns Rows written.
+ * @task T13218
+ * @task T13740
+ */
+export function upsertEmbeddingRowsNative(
+  nativeDb: DatabaseSync,
+  model: string,
+  rows: ReadonlyArray<{ id: string; vector: Float32Array }>,
+): number {
+  // vec0 rejects both UPSERT and REPLACE on its primary key, so a re-embed
+  // (model change, edited row) deletes the old vector first.
+  const del = nativeDb.prepare('DELETE FROM brain_embeddings WHERE id = ?');
+  const ins = nativeDb.prepare(
+    'INSERT INTO brain_embeddings (id, embedding, model) VALUES (?, ?, ?)',
+  );
+  // One transaction per batch: a failure leaves no row deleted but not re-inserted.
+  nativeDb.prepare('SAVEPOINT embed_upsert').run();
+  let written = 0;
+  try {
+    for (const row of rows) {
+      del.run(row.id);
+      ins.run(
+        row.id,
+        Buffer.from(row.vector.buffer, row.vector.byteOffset, row.vector.byteLength),
+        model,
+      );
+      written++;
+    }
+    nativeDb.prepare('RELEASE embed_upsert').run();
+  } catch (err) {
+    nativeDb.prepare('ROLLBACK TO embed_upsert').run();
+    nativeDb.prepare('RELEASE embed_upsert').run();
+    throw err;
+  }
+  return written;
+}
+
+/** One retired observation and the row that replaces it (T13061). */
+export interface ObservationSupersedeLink {
+  /** The retired observation; its content is never changed. */
+  id: string;
+  /** The survivor (dedup) or summary (consolidation) it now points at. */
+  survivorId: string;
+}
+
+/** The columns a supersede changes on one observation, as they were before it (T13061). */
+export interface ObservationSupersedeImage {
+  /** Observation id. */
+  id: string;
+  /** `superseded_by` before the run. */
+  supersededBy: string | null;
+  /** `invalid_at` before the run. */
+  invalidAt: string | null;
+  /** `citation_count` before the run. */
+  citationCount: number;
+  /** `updated_at` before the run. */
+  updatedAt: string | null;
+}
+
+/** Native row shape of {@link ObservationSupersedeImage}. */
+type SupersedeImageRow = {
+  id: string;
+  superseded_by: string | null;
+  invalid_at: string | null;
+  citation_count: number;
+  updated_at: string | null;
+};
+
+/**
+ * Read the supersede-relevant columns of listed observations (T13061).
+ *
+ * @param nativeDb - The project brain handle.
+ * @param ids - Observation ids; missing ids are left out.
+ * @returns One image per existing row.
+ * @example
+ * ```ts
+ * const before = readObservationSupersedeImages(nativeDb, ['O-1', 'O-2']);
+ * ```
+ */
+export function readObservationSupersedeImages(
+  nativeDb: DatabaseSync,
+  ids: readonly string[],
+): ObservationSupersedeImage[] {
+  const read = nativeDb.prepare(
+    'SELECT id, superseded_by, invalid_at, citation_count, updated_at FROM main.brain_observations WHERE id = ?',
+  );
+  const images: ObservationSupersedeImage[] = [];
+  for (const id of new Set(ids)) {
+    const row = read.get(id) as SupersedeImageRow | undefined;
+    if (!row) continue;
+    images.push({
+      id: row.id,
+      supersededBy: row.superseded_by,
+      invalidAt: row.invalid_at,
+      citationCount: row.citation_count,
+      updatedAt: row.updated_at,
+    });
+  }
+  return images;
+}
+
+/** Run `body` inside a savepoint: all of it commits, or none of it. */
+function inSavepoint<T>(nativeDb: DatabaseSync, name: string, body: () => T): T {
+  nativeDb.prepare(`SAVEPOINT ${name}`).run();
+  try {
+    const result = body();
+    nativeDb.prepare(`RELEASE ${name}`).run();
+    return result;
+  } catch (err) {
+    nativeDb.prepare(`ROLLBACK TO ${name}`).run();
+    nativeDb.prepare(`RELEASE ${name}`).run();
+    throw err;
+  }
+}
+
+/**
+ * Supersede observations in one transaction (T13061): each retired row gains
+ * `superseded_by` and `invalid_at`, and its citations move to the survivor.
+ * Content columns are never written.
+ *
+ * A link applies only while both rows are current (no `superseded_by`, no
+ * `invalid_at`), so citations move exactly once: a repeated call is a no-op.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param links - Retired rows and their survivors, applied in order.
+ * @param at - Timestamp written to `invalid_at` and `updated_at`; rollback matches on it.
+ * @returns The links that applied.
+ * @example
+ * ```ts
+ * supersedeObservationsNative(nativeDb, [{ id: 'O-dup', survivorId: 'O-keep' }], at);
+ * ```
+ */
+export function supersedeObservationsNative(
+  nativeDb: DatabaseSync,
+  links: readonly ObservationSupersedeLink[],
+  at: string,
+): ObservationSupersedeLink[] {
+  const current = nativeDb.prepare(
+    'SELECT citation_count FROM main.brain_observations WHERE id = ? AND superseded_by IS NULL AND invalid_at IS NULL',
+  );
+  const write = nativeDb.prepare(
+    'UPDATE main.brain_observations SET superseded_by = ?, invalid_at = ?, citation_count = ?, updated_at = ? WHERE id = ?',
+  );
+  return inSavepoint(nativeDb, 'observation_supersede', () => {
+    const applied: ObservationSupersedeLink[] = [];
+    for (const link of links) {
+      if (link.id === link.survivorId) continue;
+      const retired = current.get(link.id) as { citation_count: number } | undefined;
+      const survivor = current.get(link.survivorId) as { citation_count: number } | undefined;
+      if (!retired || !survivor) continue;
+      write.run(null, null, survivor.citation_count + retired.citation_count, at, link.survivorId);
+      write.run(link.survivorId, at, 0, at, link.id);
+      applied.push(link);
+    }
+    return applied;
+  });
+}
+
+/**
+ * Reverse a supersede run (T13061): restore each retired row's pre-run image,
+ * take its moved citations back from the survivor, and delete the rows the run
+ * created (consolidation summaries). One transaction.
+ *
+ * A retired row is restored only while it still carries the run's pointer and
+ * timestamp, so a repeated rollback changes nothing and a later invalidation
+ * is never undone. A survivor keeps citations it gained after the run.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param links - The links the run applied.
+ * @param before - Pre-run images of the retired rows and survivors.
+ * @param created - Rows the run inserted.
+ * @param at - The run's timestamp.
+ * @returns Rows restored and rows deleted.
+ * @example
+ * ```ts
+ * restoreObservationSupersedesNative(nativeDb, receipt.applied, receipt.before, receipt.created, receipt.supersededAt);
+ * ```
+ */
+export function restoreObservationSupersedesNative(
+  nativeDb: DatabaseSync,
+  links: readonly ObservationSupersedeLink[],
+  before: readonly ObservationSupersedeImage[],
+  created: readonly string[],
+  at: string,
+): { restored: number; deleted: number } {
+  const images = new Map(before.map((image) => [image.id, image]));
+  const read = nativeDb.prepare(
+    'SELECT id, superseded_by, invalid_at, citation_count, updated_at FROM main.brain_observations WHERE id = ?',
+  );
+  const write = nativeDb.prepare(
+    'UPDATE main.brain_observations SET superseded_by = ?, invalid_at = ?, citation_count = ?, updated_at = ? WHERE id = ?',
+  );
+  const remove = nativeDb.prepare('DELETE FROM main.brain_observations WHERE id = ?');
+  return inSavepoint(nativeDb, 'observation_supersede_restore', () => {
+    let restored = 0;
+    for (const link of [...links].reverse()) {
+      const image = images.get(link.id);
+      const row = read.get(link.id) as SupersedeImageRow | undefined;
+      if (!image || !row || row.superseded_by !== link.survivorId || row.invalid_at !== at) {
+        continue;
+      }
+      write.run(image.supersededBy, image.invalidAt, image.citationCount, image.updatedAt, link.id);
+      restored++;
+      const survivor = read.get(link.survivorId) as SupersedeImageRow | undefined;
+      if (!survivor) continue;
+      const survivorImage = images.get(link.survivorId);
+      write.run(
+        survivor.superseded_by,
+        survivor.invalid_at,
+        Math.max(0, survivor.citation_count - image.citationCount),
+        survivor.updated_at === at && survivorImage ? survivorImage.updatedAt : survivor.updated_at,
+        link.survivorId,
+      );
+    }
+    let deleted = 0;
+    for (const id of created) deleted += Number(remove.run(id).changes);
+    return { restored, deleted };
+  });
+}
+
+/** Tables the contradiction detector penalises (T13060). */
+export const CONTRADICTION_PENALTY_TABLES = [
+  'brain_observations',
+  'brain_learnings',
+  'brain_patterns',
+  'brain_decisions',
+] as const;
+
+/** A table the contradiction detector penalises (T13060). */
+export type ContradictionPenaltyTable = (typeof CONTRADICTION_PENALTY_TABLES)[number];
+
+/** Provenance of the `contradicts` edges that record a penalised pair (T13060). */
+export const CONTRADICTION_EDGE_PROVENANCE = 'consolidation:contradiction';
+
+/**
+ * Provenance a rollback gives a penalised pair's edges (T13060): the pair stays
+ * recorded, so it is never penalised again, and the edges weigh 0.
+ */
+export const CONTRADICTION_EDGE_REVERSED_PROVENANCE = 'consolidation:contradiction:reversed';
+
+/**
+ * Provenance of the `contradicts` edge that leaves the entry a penalty lowered
+ * (T13059). Its twin edge back carries {@link CONTRADICTION_EDGE_PROVENANCE}.
+ * The derived quality score counts these edges, so a recompute keeps the
+ * penalty; a rollback marks both edges reversed, which drops it.
+ */
+export const CONTRADICTION_EDGE_PENALISED_PROVENANCE = 'consolidation:contradiction:penalised';
+
+/**
+ * One contradiction penalty (T13060): the pair, the entry whose quality was
+ * lowered, and its quality before and after. The pair's two `contradicts`
+ * edges are the durable record that the penalty applied, so a pair is
+ * penalised once.
+ */
+export interface ContradictionPenalty {
+  /** Table both entries live in. */
+  table: ContradictionPenaltyTable;
+  /** First entry of the pair. */
+  entryAId: string;
+  /** Second entry of the pair. */
+  entryBId: string;
+  /** The entry whose quality was lowered (the lower-quality one). */
+  contradictedId: string;
+  /** Graph node id of entry A. */
+  nodeA: string;
+  /** Graph node id of entry B. */
+  nodeB: string;
+  /** `quality_score` before the penalty (null = unset, read as 0.5). */
+  qualityBefore: number | null;
+  /** `quality_score` after the penalty. */
+  qualityAfter: number;
+  /** `updated_at` before the penalty. */
+  updatedAtBefore: string | null;
+}
+
+/**
+ * Whether a pair already carries a detector `contradicts` edge in either
+ * direction, i.e. its penalty was applied by an earlier run (T13060).
+ *
+ * @param nativeDb - The project brain handle.
+ * @param nodeA - Graph node id of one entry.
+ * @param nodeB - Graph node id of the other entry.
+ * @returns True when the pair is already recorded.
+ * @example
+ * ```ts
+ * if (!hasContradictionEdgeNative(nativeDb, 'observation:O-1', 'observation:O-2')) { … }
+ * ```
+ */
+export function hasContradictionEdgeNative(
+  nativeDb: DatabaseSync,
+  nodeA: string,
+  nodeB: string,
+): boolean {
+  const row = nativeDb
+    .prepare(
+      `SELECT 1 AS hit FROM main.brain_page_edges
+       WHERE edge_type = 'contradicts' AND provenance IN (?, ?, ?)
+         AND ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
+       LIMIT 1`,
+    )
+    .get(
+      CONTRADICTION_EDGE_PROVENANCE,
+      CONTRADICTION_EDGE_PENALISED_PROVENANCE,
+      CONTRADICTION_EDGE_REVERSED_PROVENANCE,
+      nodeA,
+      nodeB,
+      nodeB,
+      nodeA,
+    );
+  return row !== undefined;
+}
+
+/**
+ * Apply planned contradiction penalties in one transaction (T13060): each
+ * pair gains its two `contradicts` edges (created at `at`) and the
+ * contradicted entry's `quality_score` becomes the planned `qualityAfter`.
+ *
+ * A pair already recorded by an edge is skipped, so a repeated call applies
+ * no further penalty.
+ *
+ * @sync-side-effect ref.soft-orphans the pair's contradicts edges and the contradicted entry's quality change together in one transaction; the edges reference the pair's memory nodes (T13060)
+ *
+ * @param nativeDb - The project brain handle.
+ * @param penalties - Planned penalties, applied in order.
+ * @param at - Timestamp written to the edges and `updated_at`; rollback matches on it.
+ * @returns The penalties that applied.
+ * @example
+ * ```ts
+ * const applied = applyContradictionPenaltiesNative(nativeDb, plan, at);
+ * ```
+ */
+export function applyContradictionPenaltiesNative(
+  nativeDb: DatabaseSync,
+  penalties: readonly ContradictionPenalty[],
+  at: string,
+): ContradictionPenalty[] {
+  const edge = nativeDb.prepare(
+    `INSERT INTO main.brain_page_edges (from_id, to_id, edge_type, weight, provenance, created_at)
+     VALUES (?, ?, 'contradicts', 0.8, ?, ?)
+     ON CONFLICT (from_id, to_id, edge_type) DO NOTHING`,
+  );
+  return inSavepoint(nativeDb, 'contradiction_penalty', () => {
+    const applied: ContradictionPenalty[] = [];
+    for (const penalty of penalties) {
+      if (!CONTRADICTION_PENALTY_TABLES.includes(penalty.table)) continue;
+      if (hasContradictionEdgeNative(nativeDb, penalty.nodeA, penalty.nodeB)) continue;
+      // The edge leaving the contradicted entry records who was penalised (T13059).
+      const [penalisedNode, otherNode] =
+        penalty.contradictedId === penalty.entryAId
+          ? [penalty.nodeA, penalty.nodeB]
+          : [penalty.nodeB, penalty.nodeA];
+      edge.run(penalisedNode, otherNode, CONTRADICTION_EDGE_PENALISED_PROVENANCE, at);
+      edge.run(otherNode, penalisedNode, CONTRADICTION_EDGE_PROVENANCE, at);
+      nativeDb
+        .prepare(`UPDATE main.${penalty.table} SET quality_score = ?, updated_at = ? WHERE id = ?`)
+        .run(penalty.qualityAfter, at, penalty.contradictedId);
+      applied.push(penalty);
+    }
+    return applied;
+  });
+}
+
+/**
+ * Reverse contradiction penalties (T13060), last first, in one transaction:
+ * the pair's edges created at `at` are kept but marked reversed
+ * ({@link CONTRADICTION_EDGE_REVERSED_PROVENANCE}, weight 0), so the pair stays
+ * recorded and a later run never penalises it again. Only when they were
+ * marked (so a repeated rollback changes nothing) the entry's quality comes back. An entry
+ * still at `qualityAfter` gets its exact pre-penalty quality and `updated_at`;
+ * one changed since gets the penalty added back, keeping the later change.
+ *
+ * @sync-side-effect ref.soft-orphans the run's contradicts edges are marked reversed (never deleted) and the entry's quality comes back in one transaction (T13060)
+ *
+ * @param nativeDb - The project brain handle.
+ * @param penalties - The penalties the run planned or applied.
+ * @param at - The run's timestamp.
+ * @returns Penalties reversed.
+ * @example
+ * ```ts
+ * restoreContradictionPenaltiesNative(nativeDb, receipt.applied, receipt.penalisedAt);
+ * ```
+ */
+export function restoreContradictionPenaltiesNative(
+  nativeDb: DatabaseSync,
+  penalties: readonly ContradictionPenalty[],
+  at: string,
+): number {
+  const reverseEdge = nativeDb.prepare(
+    `UPDATE main.brain_page_edges SET provenance = ?, weight = 0
+     WHERE from_id = ? AND to_id = ? AND edge_type = 'contradicts'
+       AND provenance IN (?, ?) AND created_at = ?`,
+  );
+  const reverse = (from: string, to: string): number =>
+    Number(
+      reverseEdge.run(
+        CONTRADICTION_EDGE_REVERSED_PROVENANCE,
+        from,
+        to,
+        CONTRADICTION_EDGE_PROVENANCE,
+        CONTRADICTION_EDGE_PENALISED_PROVENANCE,
+        at,
+      ).changes,
+    );
+  return inSavepoint(nativeDb, 'contradiction_penalty_restore', () => {
+    let restored = 0;
+    for (const penalty of [...penalties].reverse()) {
+      if (!CONTRADICTION_PENALTY_TABLES.includes(penalty.table)) continue;
+      const reversed =
+        reverse(penalty.nodeA, penalty.nodeB) + reverse(penalty.nodeB, penalty.nodeA);
+      if (reversed === 0) continue;
+      const row = nativeDb
+        .prepare(`SELECT quality_score FROM main.${penalty.table} WHERE id = ?`)
+        .get(penalty.contradictedId) as { quality_score: number | null } | undefined;
+      if (!row) continue;
+      if (row.quality_score === penalty.qualityAfter) {
+        nativeDb
+          .prepare(
+            `UPDATE main.${penalty.table} SET quality_score = ?, updated_at = ? WHERE id = ?`,
+          )
+          .run(penalty.qualityBefore, penalty.updatedAtBefore, penalty.contradictedId);
+      } else {
+        const delta = (penalty.qualityBefore ?? 0.5) - penalty.qualityAfter;
+        nativeDb
+          .prepare(
+            `UPDATE main.${penalty.table}
+             SET quality_score = MIN(1.0, MAX(0.0, COALESCE(quality_score, 0.5) + ?)) WHERE id = ?`,
+          )
+          .run(delta, penalty.contradictedId);
+      }
+      restored++;
+    }
+    return restored;
+  });
+}
+
+/**
+ * Delete `brain_embeddings` rows by id, all or none (T13062).
+ *
+ * Lives with the brain accessor because it is a raw write on a brain table
+ * (gate 28). The only caller is the explicit, receipted compaction
+ * (`compactInvalidatedMemory`), which writes its receipt first.
+ *
+ * @param nativeDb - The brain handle.
+ * @param ids - Memory row ids whose vectors to delete.
+ * @returns Rows deleted.
+ * @task T13062
+ */
+export function deleteEmbeddingRowsNative(nativeDb: DatabaseSync, ids: readonly string[]): number {
+  const del = nativeDb.prepare('DELETE FROM brain_embeddings WHERE id = ?');
+  return inSavepoint(nativeDb, 'embed_delete', () => {
+    let deleted = 0;
+    for (const id of ids) deleted += Number(del.run(id).changes);
+    return deleted;
+  });
+}
+
+/** Tables whose live entries carry a derived quality score (T13059). */
+export const DERIVED_QUALITY_TABLES = [
+  'brain_observations',
+  'brain_learnings',
+  'brain_decisions',
+  'brain_patterns',
+] as const;
+
+/** A table whose live entries carry a derived quality score. */
+export type DerivedQualityTable = (typeof DERIVED_QUALITY_TABLES)[number];
+
+/** One derived quality score to store (T13059). */
+export interface DerivedQualityWrite {
+  /** Table the entry lives in. */
+  table: DerivedQualityTable;
+  /** Entry id. */
+  id: string;
+  /** Derived score. */
+  score: number;
+}
+
+/**
+ * Store derived quality scores in one transaction (T13059). The caller
+ * (`memory/quality-recompute.ts`) passes only entries whose derived score
+ * differs from the stored one, so an unchanged entry is never written.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param writes - Scores to store.
+ * @param at - Timestamp written to `updated_at`.
+ * @returns Rows written.
+ * @example
+ * ```ts
+ * writeDerivedQualitiesNative(nativeDb, [{ table: 'brain_observations', id: 'O-1', score: 0.5 }], at);
+ * ```
+ */
+export function writeDerivedQualitiesNative(
+  nativeDb: DatabaseSync,
+  writes: readonly DerivedQualityWrite[],
+  at: string,
+): number {
+  if (writes.length === 0) return 0;
+  return inSavepoint(nativeDb, 'derived_quality', () => {
+    let written = 0;
+    for (const w of writes) {
+      if (!DERIVED_QUALITY_TABLES.includes(w.table)) continue;
+      written += Number(
+        nativeDb
+          .prepare(`UPDATE main.${w.table} SET quality_score = ?, updated_at = ? WHERE id = ?`)
+          .run(w.score, at, w.id).changes,
+      );
+    }
+    return written;
+  });
+}
 
 export class BrainDataAccessor {
   constructor(private db: NodeSQLiteDatabase) {}
@@ -494,6 +1019,45 @@ export class BrainDataAccessor {
       .update(brainSchema.brainObservations)
       .set({ ...updates, updatedAt: new Date().toISOString().replace('T', ' ').slice(0, 19) })
       .where(eq(brainSchema.brainObservations.id, id));
+  }
+
+  /**
+   * Set or clear `invalid_at` on listed rows of one memory table, changing only
+   * rows whose current `invalid_at` equals `expected` (T13951 auto-row
+   * quarantine). Nothing else on the row is written.
+   *
+   * @param table - `patterns` or `observations`.
+   * @param ids - Row ids, written in one transaction.
+   * @param invalidAt - New value: the quarantine timestamp, or `null` to restore.
+   * @param expected - Required current value: `null` to quarantine, the timestamp to restore.
+   * @param guardRules - Optional auto-row rule ids; a row must still match one of them,
+   *   current and unverified, in the same statement (a row that stopped matching is skipped).
+   * @returns Ids of the rows that changed.
+   * @example
+   * ```ts
+   * await accessor.setInvalidAtWhere('patterns', ['P-1'], quarantinedAt, null);
+   * ```
+   */
+  async setInvalidAtWhere(
+    table: 'patterns' | 'observations',
+    ids: readonly string[],
+    invalidAt: string | null,
+    expected: string | null,
+    guardRules?: readonly AutoRowRuleId[],
+  ): Promise<string[]> {
+    if (ids.length === 0) return [];
+    const guard = guardRules ? sql.raw(`(${autoRowGuard(table, guardRules)})`) : undefined;
+    const target = table === 'patterns' ? brainSchema.brainPatterns : brainSchema.brainObservations;
+    const current = expected === null ? isNull(target.invalidAt) : eq(target.invalidAt, expected);
+    return this.db.transaction((tx) =>
+      tx
+        .update(target)
+        .set({ invalidAt })
+        .where(and(inArray(target.id, [...ids]), current, guard))
+        .returning({ id: target.id })
+        .all()
+        .map((row) => row.id),
+    );
   }
 
   // =========================================================================
@@ -1123,6 +1687,184 @@ export class BrainDataAccessor {
 export async function getBrainAccessor(cwd?: string): Promise<BrainDataAccessor> {
   const db = await getBrainDb(cwd);
   return new BrainDataAccessor(db);
+}
+
+// ============================================================================
+// GLOBAL (MAIN BRAIN) WRITERS (T13720)
+//
+// Raw SQL rather than BrainDataAccessor: the global store's brain tables carry
+// the consolidated column set only (no drizzle-brain `expired_at` / `network`),
+// and drizzle names every schema column in an INSERT.
+// ============================================================================
+
+/** The columns a main-brain observation is written with. */
+export interface GlobalObservationInsert {
+  id: string;
+  type: string;
+  title: string;
+  narrative: string;
+  contentHash: string;
+  sourceType: string;
+  agent: string | null;
+  sourceConfidence: string;
+  verified: boolean;
+  qualityScore: number;
+  createdAt: string;
+}
+
+/** The columns a main-brain decision is written with (its id is allocated in SQL). */
+export interface GlobalDecisionInsert {
+  type: string;
+  decision: string;
+  rationale: string;
+  confidence: string;
+  outcome: string;
+  alternativesJson: string | null;
+  adrPath: string | null;
+  confirmationState: string;
+  decidedBy: string;
+  createdAt: string;
+}
+
+/**
+ * Run one write on the global store inside `BEGIN IMMEDIATE` and one capture
+ * frame, so the sealer seals it as one transaction (no frame when capture is off).
+ */
+async function inGlobalCaptureFrame<T>(write: (db: DatabaseSync) => T): Promise<T> {
+  const { getDualScopeNativeDb, openDualScopeDb } = await import('./dual-scope-db.js');
+  const { finishCaptureFrame, openCaptureFrame } = await import('./sync/capture.js');
+  const { currentWriteActorJson } = await import('./sync/write-actor.js');
+  const db = getDualScopeNativeDb(await openDualScopeDb('global'));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const frame = openCaptureFrame(db, 'write', currentWriteActorJson());
+    const out = write(db);
+    finishCaptureFrame(db, frame);
+    db.exec('COMMIT');
+    return out;
+  } catch (err) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+/**
+ * Insert one observation into the global store's `brain_observations`, unless a
+ * current observation of the same type with the same content hash already exists
+ * there. The type is part of the match, so a lesson whose text also lives as a
+ * plain observation is still stored as a lesson (T13988).
+ *
+ * The check and the insert run in one `BEGIN IMMEDIATE` transaction, so two
+ * writers observing the same text cannot both insert (T13949).
+ *
+ * @param row - The observation's columns.
+ * @returns The id of the existing duplicate (nothing inserted), or `null` when
+ *   the row was inserted.
+ * @task T13720
+ * @task T13949
+ */
+export async function addGlobalObservation(row: GlobalObservationInsert): Promise<string | null> {
+  // @sync-invariant none:input-shape the content_hash read only refuses a duplicate insert
+  return inGlobalCaptureFrame((db) => {
+    const existing = db
+      .prepare(
+        `SELECT id FROM main.brain_observations
+         WHERE content_hash = ? AND type = ? AND invalid_at IS NULL LIMIT 1`,
+      )
+      .get(row.contentHash, row.type);
+    if (existing) return String(existing.id);
+    db.prepare(
+      `INSERT INTO main.brain_observations
+         (id, type, title, narrative, content_hash, source_type, agent,
+          source_confidence, verified, quality_score, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row.id,
+      row.type,
+      row.title,
+      row.narrative,
+      row.contentHash,
+      row.sourceType,
+      row.agent,
+      row.sourceConfidence,
+      row.verified ? 1 : 0,
+      row.qualityScore,
+      row.createdAt,
+    );
+    return null;
+  });
+}
+
+/**
+ * Set or clear `invalid_at` on listed rows of one main-brain memory table,
+ * changing only rows whose current `invalid_at` equals `expected` (T13951).
+ * Runs in one capture frame so the change syncs as one transaction.
+ *
+ * @param table - `patterns` or `observations`.
+ * @param ids - Row ids.
+ * @param invalidAt - New value: the quarantine timestamp, or `null` to restore.
+ * @param expected - Required current value: `null` to quarantine, the timestamp to restore.
+ * @param guardRules - Optional auto-row rule ids; a row must still match one of them,
+ *   current and unverified, in the same statement (a row that stopped matching is skipped).
+ * @returns Ids of the rows that changed.
+ * @task T13951
+ */
+export async function setGlobalInvalidAtWhere(
+  table: 'patterns' | 'observations',
+  ids: readonly string[],
+  invalidAt: string | null,
+  expected: string | null,
+  guardRules?: readonly AutoRowRuleId[],
+): Promise<string[]> {
+  if (ids.length === 0) return [];
+  const placeholders = ids.map(() => '?').join(',');
+  const recheck = guardRules ? ` AND (${autoRowGuard(table, guardRules)})` : '';
+  return inGlobalCaptureFrame((db) =>
+    db
+      .prepare(
+        `UPDATE main.brain_${table} SET invalid_at = ?
+         WHERE id IN (${placeholders}) AND invalid_at IS ?${recheck} RETURNING id`,
+      )
+      .all(invalidAt, ...ids, expected)
+      .map((row) => String(row.id)),
+  );
+}
+
+/**
+ * Insert one decision into the global store's `brain_decisions`, allocating
+ * the next `Dnnn` id inside the INSERT (race-free, as
+ * {@link BrainDataAccessor.addDecisionWithSequentialId}).
+ *
+ * @param row - The decision's columns.
+ * @returns The allocated decision id.
+ * @task T13720
+ */
+export async function addGlobalDecision(row: GlobalDecisionInsert): Promise<string> {
+  return inGlobalCaptureFrame((db) => {
+    const inserted = db
+      .prepare(
+        `INSERT INTO main.brain_decisions
+           (id, type, decision, rationale, confidence, outcome, alternatives_json,
+            adr_path, confirmation_state, decided_by, created_at)
+         VALUES ('D' || printf('%03d', COALESCE((SELECT MAX(CAST(substr(id, 2) AS INTEGER))
+                   FROM main.brain_decisions WHERE id GLOB 'D[0-9]*'), 0) + 1),
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING id`,
+      )
+      .get(
+        row.type,
+        row.decision,
+        row.rationale,
+        row.confidence,
+        row.outcome,
+        row.alternativesJson,
+        row.adrPath,
+        row.confirmationState,
+        row.decidedBy,
+        row.createdAt,
+      ) as { id: string };
+    return inserted.id;
+  });
 }
 
 // ============================================================================

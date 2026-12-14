@@ -8,7 +8,7 @@
  * @epic T4654
  */
 
-import type { AcceptanceItem, TaskVerification } from './task.js';
+import type { AcceptanceItem, TaskClaim, TaskVerification } from './task.js';
 
 /** Omitted source fields and their UTF-8 serialized sizes on partial records. */
 export interface RecordProjectionDisclosure {
@@ -96,6 +96,10 @@ export interface TaskRecord extends RecordProjectionDisclosure {
   /** Compact counts for relationships and docs, kept in default MVI projection. */
   relationCounts?: TaskRecordRelationCounts;
   cancellationReason?: string;
+  /** Why the task was cancelled (T14267). */
+  cancellationKind?: string;
+  /** The task that replaced this cancelled one (T14267). */
+  replacedBy?: string;
   /** RCASD-IVTR+C pipeline stage. @task T060 */
   pipelineStage?: string | null;
   /**
@@ -119,6 +123,11 @@ export interface TaskRecord extends RecordProjectionDisclosure {
    * @task T944
    */
   severity?: string | null;
+  /**
+   * The agent work lease held on this task (T12502); absent when unclaimed.
+   * Surfaced so `cleo show` reads back what `cleo claim` wrote (T14165).
+   */
+  claim?: TaskClaim;
 }
 
 /**

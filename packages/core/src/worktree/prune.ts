@@ -2,8 +2,8 @@
  * SDK primitive for the `cleo worktree prune --orphaned` command (T9547).
  *
  * Exposes {@link pruneOrphanedWorktreesByStatus} — picks up the T9546
- * structured listing, filters to orphan/merged worktrees, and removes each
- * one via the NAPI destroyWorktree binding (T11123). Every action is
+ * structured listing, filters to orphan/merged worktrees, and disposes of
+ * each one through the worktree package's `disposeWorktree` engine (T13924). Every action is
  * recorded in `.cleo/audit/worktree-lifecycle.jsonl` via
  * {@link appendWorktreeAuditEntry}.
  *
@@ -22,25 +22,114 @@
  * @epic T9515
  */
 
-import { existsSync } from 'node:fs';
 import type {
+  DisposeWorktreeResult,
   EngineResult,
   EvidenceAtom,
   PrunedWorktreeOutcome,
   PruneOrphanedWorktreesOpts,
   PruneOrphanedWorktreesResult,
+  Task,
   WorktreeInfo,
 } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
+import { computeProjectHash } from '@cleocode/paths';
 import {
-  describeDisposalBlockers,
+  disposeWorktree,
   gitSilent,
-  guardWorktreeDisposal,
-  napiDestroyWorktree,
+  readWorktreeTaskLock,
+  releaseWorktreeTaskLock,
+  unlockWorktree,
 } from '@cleocode/worktree';
+import { pushWarning } from '../output.js';
 import { taskEvidenceAtoms } from '../tasks/evidence-paths.js';
 import { appendWorktreeAuditEntry, resolveWorktreeAuditActor } from './audit.js';
+import {
+  ingestedWorkerReports,
+  worktreeInUseProbe,
+  worktreeReaperInUseProbe,
+} from './in-use-probe.js';
 import { isPrimaryWorktree, listWorktrees, resolvePrimaryWorktreePath } from './list.js';
+
+/**
+ * Release a terminal task's locks and automatically dispose of its proven-safe
+ * worktrees, retaining every branch. Unproven work is kept and reported; no
+ * ignored build output is exempted and nothing is force-archived.
+ *
+ * @param projectRoot - The task's project.
+ * @param task - The committed terminal task, including its verification evidence.
+ * @returns The disposal receipt for each worktree belonging to this task.
+ */
+export async function releaseTaskWorktrees(
+  projectRoot: string,
+  task: Task,
+): Promise<DisposeWorktreeResult[]> {
+  if (task.status !== 'done' && task.status !== 'cancelled') return [];
+  const outcomes: DisposeWorktreeResult[] = [];
+  try {
+    const hash = computeProjectHash(projectRoot);
+    const lock = readWorktreeTaskLock(hash, task.id);
+    if (lock !== null) releaseWorktreeTaskLock(hash, task.id, lock.token);
+    const listed = await listWorktrees({ projectRoot, taskId: task.id, exemptRegenerable: false });
+    if (!listed.success) {
+      pushWarning({
+        // @sync-invariant none:local-only unavailable git enumeration only defers local cleanup
+        code: 'W_WORKTREE_KEPT',
+        message: `Worktree release for ${task.id} could not enumerate: ${listed.error.message}. Run cleo hygiene census --report.`,
+      });
+      return outcomes;
+    }
+    const primary = resolvePrimaryWorktreePath(projectRoot);
+    for (const worktree of listed.data.worktrees) {
+      if (
+        worktree.taskId !== task.id ||
+        isPrimaryWorktree(worktree.path, primary) ||
+        isPrimaryWorktree(worktree.path, projectRoot)
+      )
+        continue;
+      if (worktree.owningTaskStatus !== task.status) continue;
+      const unlocked = !worktree.isLocked || unlockWorktree(projectRoot, worktree.path);
+      const outcome = unlocked
+        ? disposeWorktree({
+            worktreePath: worktree.path,
+            projectRoot,
+            taskId: task.id,
+            reason: task.status,
+            evidence: taskEvidenceAtoms(task),
+            inUse: await worktreeReaperInUseProbe(projectRoot, task.id, worktree.path),
+          })
+        : { worktreePath: worktree.path, removed: false, keptReason: 'git worktree unlock failed' };
+      outcomes.push(outcome);
+      appendWorktreeAuditEntry(projectRoot, {
+        actor: resolveWorktreeAuditActor(),
+        action: 'prune',
+        target: worktree.path,
+        taskId: task.id,
+        branch: worktree.branch,
+        reason: `task-${task.status}`,
+        success: outcome.removed,
+        ...(outcome.keptReason !== undefined ? { error: outcome.keptReason } : {}),
+      });
+      if (outcome.kept) {
+        const { warnWorktreeKept } = await import('../sentient/worktree-dispatch.js');
+        await warnWorktreeKept(task.id, outcome.kept, outcome.keptReason);
+      } else if (!outcome.removed)
+        pushWarning({
+          // @sync-invariant none:local-only failed disposal of a local worktree, never a task-state refusal
+          code: 'W_WORKTREE_KEPT',
+          message: `Worktree ${worktree.path} kept: ${outcome.keptReason ?? 'not proven preserved'}. Branch retained; run cleo hygiene census --report.`,
+          context: { taskId: task.id, worktreePath: worktree.path },
+        });
+    }
+  } catch (err) {
+    pushWarning({
+      // @sync-invariant none:local-only local cleanup failure never rolls back the committed terminal task
+      code: 'W_WORKTREE_KEPT',
+      message: `Worktree release for ${task.id} failed: ${err instanceof Error ? err.message : String(err)}. Run cleo hygiene census --report.`,
+    });
+  }
+  return outcomes;
+}
 
 /**
  * Drive the orphan / merged worktree prune flow used by
@@ -49,15 +138,15 @@ import { isPrimaryWorktree, listWorktrees, resolvePrimaryWorktreePath } from './
  * Steps:
  *  1. Re-use {@link listWorktrees} to enumerate every worktree with full
  *     status classification (T9546). No raw porcelain re-parsing here.
- *  2. Filter to entries whose `statusCategory` is `orphan` or `merged`. The
- *     lifecycle command intentionally excludes `stale` and `locked` — those
- *     are handled by future T9515 follow-ups (T9548 auto-invoke, force-unlock).
+ *  2. Filter to entries whose `statusCategory` is `redundant` (T14274): the
+ *     disposal proof held when listed. `active`, `keep` and `unknown` rows are
+ *     never touched.
  *  3. When the caller passes `opts.paths`, intersect the candidate set with
  *     it so the CLI can render per-orphan Y/N prompts and then call this
  *     primitive with the user-confirmed subset.
- *  4. For each candidate, invoke the NAPI destroyWorktree binding (T11123) for
- *     atomic unlock+force-remove via Rust worktrunk-core. On failure, falls
- *     back to gitSilent worktree prune for administrative cleanup.
+ *  4. For each candidate, call {@link disposeWorktree} (T13924): removed only
+ *     with proof nothing in it is lost (guard, in use, content, commits);
+ *     otherwise kept with the failing clause in the outcome.
  *  5. When the prune succeeded AND the branch is reachable from `main` (the
  *     T9546 `isMerged` flag), also drop the local `task/<id>` branch via
  *     `git branch -D <branch>`. We never delete unmerged branches here —
@@ -87,12 +176,10 @@ export async function pruneOrphanedWorktreesByStatus(
     );
   }
 
-  // Candidates: any worktree the T9546 classifier labelled `orphan` or `merged`.
+  // Candidates: only rows the classifier proved `redundant` (T14274).
   const primaryWorktreePath = resolvePrimaryWorktreePath(opts.projectRoot);
   const allCandidates = listResult.data.worktrees.filter(
-    (w) =>
-      (w.statusCategory === 'orphan' || w.statusCategory === 'merged') &&
-      !isPrimaryWorktree(w.path, primaryWorktreePath),
+    (w) => w.statusCategory === 'redundant' && !isPrimaryWorktree(w.path, primaryWorktreePath),
   );
 
   const allowedPaths =
@@ -104,19 +191,42 @@ export async function pruneOrphanedWorktreesByStatus(
   const errors: Array<{ path: string; error: string }> = [];
   let prunedCount = 0;
 
+  // T14688: a worker's temp/ report counts as redundant only once CLEO holds it.
+  const reports = await ingestedWorkerReports(
+    opts.projectRoot,
+    candidates.map((wt) => wt.path),
+  );
   for (const wt of candidates) {
     const reason = reasonForStatus(wt);
-
-    // T13700: the same guard as complete/cancel — dependents, evidence and the keep marker.
-    const kept = guardWorktreeDisposal(wt.path, {
+    // T13924: the one disposal engine — guard, in-use, content and commit proof.
+    const disposal = disposeWorktree({
+      worktreePath: wt.path,
+      projectRoot: opts.projectRoot,
       taskId: wt.taskId,
       reason,
-      projectRoot: opts.projectRoot,
       evidence: await loadTaskEvidence(opts.projectRoot, wt.taskId),
+      // T14627: as the listing proved it; the commit proof still holds.
+      exemptRegenerable: true,
+      ingestedReportDigests: reports(wt.path),
+      inUse: worktreeInUseProbe(readWorktreeTaskLock, opts.projectRoot, wt.taskId, wt.path),
       dryRun,
     });
-    if (kept !== null) {
-      const error = describeDisposalBlockers(wt.path, kept);
+    if (dryRun && disposal.keptReason === undefined) {
+      outcomes.push({
+        path: wt.path,
+        branch: wt.branch,
+        taskId: wt.taskId,
+        reason,
+        pruned: false,
+        branchDeleted: false,
+      });
+      continue;
+    }
+    if (!disposal.removed) {
+      const error = disposal.kept
+        ? (disposal.keptReason ?? '')
+        : `Worktree ${wt.path} kept: ${disposal.unpreserved ?? disposal.keptReason ?? 'not proven preserved'}.`;
+      if (disposal.failed !== undefined) errors.push({ path: wt.path, error });
       outcomes.push({
         path: wt.path,
         branch: wt.branch,
@@ -125,7 +235,7 @@ export async function pruneOrphanedWorktreesByStatus(
         pruned: false,
         branchDeleted: false,
         error,
-        kept,
+        ...(disposal.kept ? { kept: disposal.kept } : {}),
       });
       if (!dryRun) {
         appendWorktreeAuditEntry(
@@ -147,69 +257,33 @@ export async function pruneOrphanedWorktreesByStatus(
       continue;
     }
 
-    if (dryRun) {
-      outcomes.push({
-        path: wt.path,
-        branch: wt.branch,
-        taskId: wt.taskId,
+    prunedCount += 1;
+    // Branch cleanup — only a branch whose tip is reachable from main.
+    const branchDeleted =
+      wt.isMerged && wt.branch !== null && wt.branch !== 'HEAD'
+        ? gitSilent(['branch', '-D', wt.branch], opts.projectRoot)
+        : false;
+    outcomes.push({
+      path: wt.path,
+      branch: wt.branch,
+      taskId: wt.taskId,
+      reason,
+      pruned: true,
+      branchDeleted,
+    });
+    appendWorktreeAuditEntry(
+      opts.projectRoot,
+      {
+        actor,
+        action: 'prune',
+        target: wt.path,
+        ...(wt.branch ? { branch: wt.branch } : {}),
+        ...(wt.taskId ? { taskId: wt.taskId } : {}),
         reason,
-        pruned: false,
-        branchDeleted: false,
-      });
-      continue;
-    }
-
-    const removalResult = removeWorktreeFromDisk(wt, opts.projectRoot);
-
-    if (removalResult.success) {
-      prunedCount += 1;
-      outcomes.push({
-        path: wt.path,
-        branch: wt.branch,
-        taskId: wt.taskId,
-        reason,
-        pruned: true,
-        branchDeleted: removalResult.branchDeleted,
-      });
-      appendWorktreeAuditEntry(
-        opts.projectRoot,
-        {
-          actor,
-          action: 'prune',
-          target: wt.path,
-          ...(wt.branch ? { branch: wt.branch } : {}),
-          ...(wt.taskId ? { taskId: wt.taskId } : {}),
-          reason,
-          success: true,
-        },
-        opts.auditLogPath,
-      );
-    } else {
-      errors.push({ path: wt.path, error: removalResult.error });
-      outcomes.push({
-        path: wt.path,
-        branch: wt.branch,
-        taskId: wt.taskId,
-        reason,
-        pruned: false,
-        branchDeleted: false,
-        error: removalResult.error,
-      });
-      appendWorktreeAuditEntry(
-        opts.projectRoot,
-        {
-          actor,
-          action: 'prune',
-          target: wt.path,
-          ...(wt.branch ? { branch: wt.branch } : {}),
-          ...(wt.taskId ? { taskId: wt.taskId } : {}),
-          reason,
-          success: false,
-          error: removalResult.error,
-        },
-        opts.auditLogPath,
-      );
-    }
+        success: true,
+      },
+      opts.auditLogPath,
+    );
   }
 
   const skippedCount = outcomes.filter((o) => !o.pruned).length;
@@ -227,8 +301,14 @@ export async function pruneOrphanedWorktreesByStatus(
 // Internal helpers — exported for tests only.
 // ---------------------------------------------------------------------------
 
-/** The owning task's recorded evidence, or `[]` when there is no task or the store is unreadable. */
-async function loadTaskEvidence(
+/**
+ * The owning task's recorded evidence, or `[]` when there is no task or the store is unreadable.
+ *
+ * @param projectRoot - Project root whose task store is read.
+ * @param taskId - Owning task, or `null`.
+ * @returns The task's evidence atoms.
+ */
+export async function loadTaskEvidence(
   projectRoot: string,
   taskId: string | null,
 ): Promise<EvidenceAtom[]> {
@@ -244,88 +324,13 @@ async function loadTaskEvidence(
 }
 
 /**
- * Map a {@link WorktreeInfo} entry's `statusCategory` to a short human-readable
- * reason string used in audit logs + envelope outcomes.
+ * The audit and outcome reason for pruning a `redundant` worktree (T14274):
+ * `redundant-done`, `redundant-cancelled`, or `redundant-taskless` (no stored
+ * task, idle past the stale window). Any other category maps to itself.
  */
 export function reasonForStatus(wt: WorktreeInfo): string {
-  switch (wt.statusCategory) {
-    case 'orphan':
-      if (wt.owningTaskStatus === 'cancelled') return 'orphan-cancelled';
-      if (wt.taskId !== null && wt.owningTaskStatus === null) return 'orphan-missing-task';
-      return 'orphan';
-    case 'merged':
-      return 'orphaned-merged';
-    case 'stale':
-      return 'stale';
-    case 'locked':
-      return 'locked';
-    case 'active':
-      return 'active';
-    default:
-      return wt.statusCategory;
-  }
-}
-
-/**
- * Remove a single worktree from disk + clean up its branch when safe.
- *
- * T11123: Uses the NAPI destroyWorktree binding (Rust worktrunk-core) for
- * atomic unlock+force-remove, retiring the raw git worktree remove/unlock
- * shell-outs. The NAPI binding handles both unlock and directory removal
- * atomically.
- *
- * Steps:
- *  1. Invoke `napiDestroyWorktree({ repoRoot, worktreePath, force: true })`
- *     — atomic unlock + force-remove via Rust worktrunk-core.
- *  2. Fallback to gitSilent worktree prune if NAPI fails (administrative
- *     cleanup for stale entries).
- *  3. When the worktree was `isMerged`, delete the local `task/<id>` branch
- *     with `git branch -D <branch>` — safe because the branch tip is
- *     already reachable from `main`.
- *
- * Never throws — failures are reported in the returned object.
- */
-export function removeWorktreeFromDisk(
-  wt: WorktreeInfo,
-  projectRoot: string,
-): { success: true; branchDeleted: boolean } | { success: false; error: string } {
-  // T11123: NAPI destroyWorktree handles unlock+force-remove atomically.
-  let removed = false;
-  try {
-    const result = napiDestroyWorktree({
-      repoRoot: projectRoot,
-      worktreePath: wt.path,
-      force: true,
-    });
-    removed = result.removed;
-    // T11033 — NAPI may report success even when untracked directories
-    // survive inside the worktree. Verify on-disk reality.
-    if (removed && existsSync(wt.path)) {
-      removed = false;
-    }
-  } catch {
-    // NAPI failed — fall back to git admin cleanup.
-  }
-
-  if (!removed) {
-    // Best-effort administrative cleanup for stale git worktree entries.
-    gitSilent(['worktree', 'prune'], projectRoot);
-    if (existsSync(wt.path)) {
-      return {
-        success: false,
-        error: `Failed to remove worktree directory: ${wt.path}`,
-      };
-    }
-    // Directory already gone (race or prior cleanup) — treat as success.
-  }
-
-  // Branch cleanup — only safe to delete merged branches.
-  let branchDeleted = false;
-  if (wt.isMerged && wt.branch && wt.branch !== 'HEAD') {
-    if (gitSilent(['branch', '-D', wt.branch], projectRoot)) {
-      branchDeleted = true;
-    }
-  }
-
-  return { success: true, branchDeleted };
+  if (wt.statusCategory !== 'redundant') return wt.statusCategory;
+  return wt.owningTaskStatus === 'done' || wt.owningTaskStatus === 'cancelled'
+    ? `redundant-${wt.owningTaskStatus}`
+    : 'redundant-taskless';
 }

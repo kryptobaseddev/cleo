@@ -134,6 +134,14 @@ describe('operation envelope registry snapshots (T10615)', () => {
             },
             {
               "cli": {
+                "flag": "superseded-by",
+              },
+              "name": "supersededBy",
+              "required": false,
+              "type": "string",
+            },
+            {
+              "cli": {
                 "flag": "dry-run",
               },
               "name": "dryRun",
@@ -224,12 +232,6 @@ describe('operation envelope registry snapshots (T10615)', () => {
             {
               "cli": undefined,
               "name": "history",
-              "required": false,
-              "type": "boolean",
-            },
-            {
-              "cli": undefined,
-              "name": "ivtr-history",
               "required": false,
               "type": "boolean",
             },

@@ -28,7 +28,7 @@
  * @see ADR-058 — Dispatch type inference
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { BlobAttachment } from '@cleocode/contracts';
@@ -52,6 +52,8 @@ import type {
   DocsLlmOutputResult,
   DocsMigrateParams,
   DocsMigrateResult,
+  DocsModernizeParams,
+  DocsModernizeResult,
   DocsRemoveParams,
   DocsRemoveResult,
   DocsSupersedeParams,
@@ -63,11 +65,14 @@ import type {
 } from '@cleocode/contracts/operations/docs';
 import { LLM_OUTPUT_MODES } from '@cleocode/contracts/operations/docs';
 import { parseChangesetFrontmatter } from '@cleocode/core/changesets/parse-frontmatter';
+import { resolveInvokingCheckout } from '@cleocode/core/core-paths';
 import { readAuditLog, verifyAuditTrail, writeAuditEntry } from '@cleocode/core/docs/docs-audit';
 import { createDocsReadModel } from '@cleocode/core/docs/docs-read-model';
 import {
   DOCS_UPDATE_LIFECYCLE_STATUS_LIST,
   isLifecycleStatus,
+  docsUpdateMimeFromPath as mimeFromPath,
+  shellQuote,
 } from '@cleocode/core/docs/docs-update';
 import { buildDocsFetchResult } from '@cleocode/core/docs/fetch-result';
 import { createAttachmentStoreDocsAccessor } from '@cleocode/core/docs/import/attachment-store-accessor';
@@ -118,6 +123,12 @@ const allocateAdrSlug = lazyOperation(
 );
 const allocateAutoSlugForDispatch = lazyOperation(
   async () => (await import('@cleocode/core/docs/numbering')).allocateAutoSlugForDispatch,
+);
+const docNameViolation = lazyOperation(
+  async () => (await import('@cleocode/core/docs/doc-name-rule')).docNameViolation,
+);
+const describeDocNameViolation = lazyOperation(
+  async () => (await import('@cleocode/core/docs/doc-name-rule')).describeDocNameViolation,
 );
 const exportDocument = lazyOperation(
   async () => (await import('@cleocode/core/docs/export-document')).exportDocument,
@@ -173,6 +184,12 @@ const triageDocs = lazyOperation(
 );
 const computeDocsStats = lazyOperation(
   async () => (await import('@cleocode/core/docs/stats')).computeDocsStats,
+);
+const runDocsModernize = lazyOperation(
+  async () => (await import('@cleocode/core/docs/modernize/index')).runDocsModernize,
+);
+const scanDocsRot = lazyOperation(
+  async () => (await import('@cleocode/core/docs/rot')).scanDocsRot,
 );
 const runLegacyDocMigration = lazyOperation(
   async () => (await import('@cleocode/core/docs/legacy-doc-migration')).runLegacyDocMigration,
@@ -263,6 +280,34 @@ function registeredKindValues(): readonly string[] {
     .map((d) => d.kind);
 }
 
+/**
+ * Record a just-added doc's identity, first version and head (T14329) and
+ * return its head version uid. The doc is already stored, so a failure is a
+ * warning, never a failed add: the projection is one transaction, so nothing
+ * half-written stays, and `cleo docs migrate` records the head later.
+ */
+async function recordAddedDocHead(
+  projectRoot: string,
+  slug: string,
+  attachedBy: string,
+  bytes: Buffer,
+): Promise<string | undefined> {
+  try {
+    const { recordNewDocIdentity } = await import('@cleocode/core/docs/docs-update');
+    return (await recordNewDocIdentity(projectRoot, { slug, authorAgentId: attachedBy, bytes }))
+      .headVersionUid;
+  } catch (err) {
+    pushWarning({
+      // @sync-invariant none:input-shape the warning only reports that the head was not recorded; the add already committed and nothing is rejected
+      code: 'W_DOC_HEAD_DEFERRED',
+      message:
+        `doc '${slug}' was added, but its version head could not be recorded ` +
+        `(${err instanceof Error ? err.message : String(err)}); run \`cleo docs migrate\` to record it.`,
+    });
+    return undefined;
+  }
+}
+
 async function currentAttachmentBackend(): Promise<AttachmentBackend> {
   return resolveAttachmentBackend();
 }
@@ -299,6 +344,7 @@ type DocsTypedOps = {
   readonly 'unlink-decision': readonly [DocsDecisionLinkParams, DocsDecisionLinkResult];
   readonly doctor: readonly [DocsDoctorParams, DocsDoctorResult];
   readonly migrate: readonly [DocsMigrateParams, DocsMigrateResult];
+  readonly modernize: readonly [DocsModernizeParams, DocsModernizeResult];
 };
 
 // ─── Owner type inference ─────────────────────────────────────────────────────
@@ -340,31 +386,6 @@ function parseLabels(raw: unknown): string[] | undefined {
     .split(',')
     .map((l) => l.trim())
     .filter(Boolean);
-}
-
-/**
- * Detect MIME type from a file extension.
- *
- * Minimal set — falls back to 'application/octet-stream'.
- *
- * @param filePath - Absolute or relative path to the file
- */
-function mimeFromPath(filePath: string): string {
-  const lower = filePath.toLowerCase();
-  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown';
-  if (lower.endsWith('.txt')) return 'text/plain';
-  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html';
-  if (lower.endsWith('.json')) return 'application/json';
-  if (lower.endsWith('.pdf')) return 'application/pdf';
-  if (lower.endsWith('.zip')) return 'application/zip';
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  if (lower.endsWith('.gif')) return 'image/gif';
-  if (lower.endsWith('.svg')) return 'image/svg+xml';
-  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return 'text/plain';
-  if (lower.endsWith('.js')) return 'text/javascript';
-  if (lower.endsWith('.css')) return 'text/css';
-  return 'application/octet-stream';
 }
 
 // ─── Slug helpers (T9636) ────────────────────────────────────────────────────
@@ -510,6 +531,7 @@ async function decisionLinkResponse(
       err.toLAFSError().code, // @sync-invariant docs.decision-adr-links.revoke-monotonic the accessor's refusal (re-link of a revoked pair, revoke of an unknown link) is surfaced unchanged
       err.message,
       op,
+      err.fix ?? 'cleo docs list --type adr',
     );
   }
 }
@@ -576,15 +598,14 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
 
     if (isProjectScope) {
       // Project-scoped: use the read model's listProjectDocs
-      const docs = await model.listProjectDocs({
-        kind: typeFilter,
-        limit: Number.isFinite(effectiveLimit) ? effectiveLimit : undefined,
-      });
+      // T14115: read every match, then apply the window, so the envelope can
+      // say how many matched and whether this page left any out.
+      const docs = await model.listProjectDocs({ kind: typeFilter });
 
       const totalCount = docs.length;
 
       // Build the wire projection from ResolvedDoc[] — match DocsListResult shape
-      const projected = docs.map((doc) => ({
+      const allProjected = docs.map((doc) => ({
         id: doc.id,
         // Full content hash — a SHA-256 field in a machine envelope must be the
         // real digest, never a display-truncated form (T11294: the per-doc
@@ -608,12 +629,15 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         ownerType: doc.ownerType as AttachmentRef['ownerType'],
       }));
 
-      projected.sort((a, b) =>
+      allProjected.sort((a, b) =>
         comparator(
           { sha256: a.sha256, slug: a.slug, createdAt: a.createdAt },
           { sha256: b.sha256, slug: b.slug, createdAt: b.createdAt },
         ),
       );
+      const projected = Number.isFinite(effectiveLimit)
+        ? allProjected.slice(0, effectiveLimit)
+        : allProjected;
 
       const truncated = totalCount > projected.length;
       if (truncated) {
@@ -630,6 +654,12 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
           ...(typeFilter !== undefined ? { type: typeFilter } : {}),
           count: projected.length,
           ...(truncated ? { totalCount } : {}),
+          population: {
+            matched: totalCount,
+            returned: projected.length,
+            truncated,
+            limit: Number.isFinite(effectiveLimit) ? effectiveLimit : null,
+          },
           limit: Number.isFinite(effectiveLimit) ? effectiveLimit : 0,
           orderBy,
           ...(hintParts.length > 0 ? { hint: hintParts.join(' ') } : {}),
@@ -688,6 +718,12 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         ...(typeFilter !== undefined ? { type: typeFilter } : {}),
         count: slicedOwner.length,
         ...(truncatedOwner ? { totalCount: totalCountOwner } : {}),
+        population: {
+          matched: totalCountOwner,
+          returned: slicedOwner.length,
+          truncated: truncatedOwner,
+          limit: Number.isFinite(effectiveLimit) ? effectiveLimit : null,
+        },
         limit: Number.isFinite(effectiveLimit) ? effectiveLimit : 0,
         orderBy,
         ...(hintParts.length > 0 ? { hint: hintParts.join(' ') } : {}),
@@ -890,6 +926,18 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     const apply = params.apply === true;
     const repair = params.repair === true;
     const projectRoot = getProjectRoot();
+    // T14651: a named archive target is a pair; refuse half of one before the
+    // backup below is taken.
+    const publication = params.publication?.trim() ?? '';
+    const archiveInto = params.archiveInto?.trim() ?? '';
+    const named = publication !== '' || archiveInto !== '';
+    if (named && (publication === '' || archiveInto === '')) {
+      return lafsError(
+        'E_DOCS_DOCTOR_ARCHIVE_INTO_INVALID', // @sync-invariant none:input-shape an argument refusal before the backup and any repair write; nothing was written
+        'docs doctor: --publication <path> and --archive-into <slug> are given together',
+        'doctor',
+      );
+    }
 
     // T13447 — an apply/repair run must have a fresh backup. Create it through the
     // same core function `cleo backup add` dispatches to, then hand the
@@ -918,7 +966,19 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       apply,
       repair,
       ...(params.olderThanDays !== undefined ? { olderThanDays: params.olderThanDays } : {}),
+      ...(typeof params.only === 'string'
+        ? {
+            only: params.only
+              .split(',')
+              .map((c) => c.trim())
+              .filter((c) => c.length > 0),
+          }
+        : {}),
       ...(backupReceiptPath !== undefined ? { backupReceiptPath } : {}),
+      // T14651: a caller-named archive target (the pair is checked above).
+      ...(named ? { archiveInto: { publishedPath: publication, slug: archiveInto } } : {}),
+      // T14188: mirrors and git come from the invoking checkout.
+      checkoutRoot: resolveInvokingCheckout(),
     });
     if (!result.ok) {
       return lafsError(result.error.code, result.error.message, 'doctor');
@@ -928,8 +988,17 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
 
   // ── docs.migrate (T13360 — spec §5 honest legacy docs import) ─────────────
 
-  migrate: async (_params) => {
+  migrate: async (params) => {
     const projectRoot = getProjectRoot();
+    // T14329: every un-migrated doc by default (one run, one backup); --limit batches.
+    const limit = params.limit;
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      return lafsError(
+        'E_INVALID_INPUT', // @sync-invariant none:input-shape a non-positive or fractional --limit is refused before the store is opened
+        `--limit must be a positive integer (got ${String(params.limit)})`,
+        'migrate',
+      );
+    }
     // The T13448 harness needs the live native handle; opening through the
     // chokepoint also ensures migrations are reconciled before we read.
     const { getDb, getNativeDb } = await sqliteForMigration();
@@ -946,15 +1015,38 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       projectRoot,
       db: native,
       cwd: projectRoot,
+      ...(limit !== undefined ? { limit } : {}),
+      dryRun: params.dryRun === true,
     });
     const step = result.report.steps[0];
-    const summary =
-      result.report.status === 'completed'
-        ? `legacy docs migration: ${result.counts.toCapture} captured, ` +
-          `${result.counts.toMarkDangling} dangling, ${result.counts.toSkip} already migrated, ` +
-          `${result.counts.nativeConflicts} native-conflict skips ` +
-          `(${result.counts.versions} history rows)`
-        : `legacy docs migration ${result.report.status}: ${result.report.failure ?? 'step failed'}`;
+    // T14336: moved docs come from the receipts (a dry run reports the plan).
+    const movedCount = params.dryRun === true ? result.counts.toRekey : result.rekeyed.length;
+    const moved =
+      (movedCount > 0
+        ? `; ${params.dryRun ? 'would move' : 'moved'} ${movedCount} doc(s) onto the shared identity`
+        : '') +
+      (result.rekeySkipped.length > 0
+        ? `; ${result.rekeySkipped.length} doc(s) cannot move (${result.rekeySkipped
+            .map((d) => `${d.slug}: ${d.reason}, held by ${d.holder}`)
+            .join('; ')})`
+        : '');
+    const left =
+      result.counts.remaining > 0
+        ? `; ${result.counts.remaining} left (limit ${limit}): run cleo docs migrate again`
+        : '';
+    const summary = params.dryRun
+      ? `legacy docs migration dry run: would capture ${result.counts.toCapture}, mark ` +
+        `${result.counts.toMarkDangling} dangling (${result.counts.versions} history rows); ` +
+        `${result.counts.toSkip} already migrated, ${result.counts.nativeConflicts} native-conflict skips${moved}${left}; nothing written`
+      : result.skippedStep
+        ? `legacy docs migration: nothing to migrate (${result.counts.toSkip} already migrated, ` +
+          `${result.counts.nativeConflicts} native-conflict skips${moved}); no snapshot written`
+        : result.report.status === 'completed'
+          ? `legacy docs migration: ${result.counts.toCapture} captured, ` +
+            `${result.counts.toMarkDangling} dangling, ${result.counts.toSkip} already migrated, ` +
+            `${result.counts.nativeConflicts} native-conflict skips ` +
+            `(${result.counts.versions} history rows)${moved}${left}`
+          : `legacy docs migration ${result.report.status}: ${result.report.failure ?? 'step failed'}`;
     return lafsSuccess<DocsMigrateResult>(
       {
         status: result.report.status,
@@ -963,6 +1055,10 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         skipped: result.counts.toSkip,
         nativeConflicts: result.counts.nativeConflicts,
         versionsImported: result.counts.versions,
+        remaining: result.counts.remaining,
+        rekeyed: movedCount,
+        rekeySkipped: result.rekeySkipped,
+        dryRun: params.dryRun === true,
         failure: result.report.failure,
         backupId: step?.backup?.backupId ?? null,
         transaction: step?.transaction ?? 'none',
@@ -970,6 +1066,48 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       },
       'migrate',
     );
+  },
+
+  // ── docs.modernize (T14113 — messy docs folder → linked CleoDocs) ─────────
+
+  modernize: async (params) => {
+    let result: Awaited<ReturnType<typeof runDocsModernize>>;
+    try {
+      result = await runDocsModernize(
+        getProjectRoot(),
+        {
+          ...params,
+          exclude: params.exclude
+            ?.split(',')
+            .map((e) => e.trim())
+            .filter(Boolean),
+        },
+        // T14188: the folder and plan files are the invoking checkout's.
+        { checkoutRoot: resolveInvokingCheckout() },
+      );
+    } catch (err) {
+      const code = err instanceof Error && 'code' in err ? String(err.code) : '';
+      // @sync-invariant none:input-shape modernize refusals (stale plan, missing root, unknown receipt) happen before the step they guard
+      if (!code.startsWith('E_MODERNIZE')) throw err;
+      return lafsError(
+        code, // @sync-invariant none:input-shape a stale plan, missing root or unknown receipt is refused; the receipt holds any earlier step
+        err instanceof Error ? err.message : code,
+        'modernize',
+      );
+    }
+    const counts = result.plan?.counts;
+    const summary =
+      result.mode === 'rollback'
+        ? `rolled back ${result.receipt?.runId} (${result.receipt?.ops.length ?? 0} steps reversed)`
+        : (result.plan?.mode === 'store'
+            ? `${result.plan.storeRows?.length ?? 0} stored docs to re-kind or re-slug`
+            : `${result.plan?.rows.length ?? 0} files: ${counts?.keep ?? 0} keep, ${counts?.rename ?? 0} rename, ` +
+              `${counts?.['merge-into'] ?? 0} merge, ${counts?.delete ?? 0} delete, ` +
+              `${result.plan?.linkFixes?.length ?? 0} link-fix`) +
+          (result.receipt
+            ? `; applied as ${result.receipt.runId} (${result.receipt.ops.length} steps, ${result.receipt.edgeCount} graph edges)`
+            : '; dry run, nothing written');
+    return lafsSuccess<DocsModernizeResult>({ ...result, summary }, 'modernize');
   },
 
   // ── docs.add ───────────────────────────────────────────────────────────────
@@ -987,6 +1125,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       title: rawTitle,
       type: rawType,
       strict: strictMode,
+      newBecause,
     } = params;
     if (!ownerId) {
       return lafsError('E_INVALID_INPUT', 'ownerId is required', 'add');
@@ -1296,6 +1435,89 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
             }
           }
 
+          // T14129 (D11210) — a NEW slug names the doc's subject: no task id,
+          // session id or date. Legacy docs keep their names; only add refuses.
+          if (slug !== undefined) {
+            const nameCheck = await docNameViolation(slug, type);
+            if (nameCheck !== null) {
+              if (adrNumber !== undefined) releaseReservedSlug(slug);
+              return lafsError(
+                'E_DOC_NAME_RULE', // @sync-invariant none:input-shape a slug that breaks the doc naming rule is refused before anything is written
+                await describeDocNameViolation(slug, nameCheck),
+                'add',
+                `cleo docs add ... --slug ${nameCheck.suggestion}`,
+                { suggestion: nameCheck.suggestion, reasons: nameCheck.reasons },
+              );
+            }
+          }
+
+          // T14109 (D11210): update before create. A doc that likely
+          // duplicates an existing one is refused and routed to
+          // `cleo docs update <slug>`, unless --new-because says why it is new.
+          {
+            const reason = typeof newBecause === 'string' ? newBecause.trim() : undefined;
+            const dup = await import('@cleocode/core/docs/duplicate-check');
+            if (reason !== undefined && reason.length < dup.NEW_BECAUSE_MIN_LENGTH) {
+              if (adrNumber !== undefined && slug !== undefined) releaseReservedSlug(slug);
+              return lafsError(
+                'E_INVALID_INPUT', // @sync-invariant none:input-shape a too-short --new-because reason is refused before anything is written
+                `--new-because needs a reason of at least ${dup.NEW_BECAUSE_MIN_LENGTH} characters saying why this is not an existing doc`,
+                'add',
+              );
+            }
+            const bytes =
+              typeof inlineContent === 'string'
+                ? Buffer.from(inlineContent, 'utf-8')
+                : filePath
+                  ? await readFile(resolve(String(filePath))).catch(() => null)
+                  : null;
+            const text = bytes?.toString('utf-8');
+            const title =
+              (typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle : null) ??
+              (text ? dup.markdownTitle(text) : null);
+            // Only canonical docs (typed) are compared; an untyped attachment
+            // may share a blob with another owner by design.
+            const match =
+              type === undefined
+                ? null
+                : dup.findDuplicateDoc(
+                    {
+                      ...(slug !== undefined ? { slug } : {}),
+                      ...(type !== undefined ? { kind: type } : {}),
+                      ...(title !== null ? { title } : {}),
+                      ...(text !== undefined ? { content: text } : {}),
+                      ...(bytes
+                        ? { sha256: createHash('sha256').update(bytes).digest('hex') }
+                        : {}),
+                    },
+                    await dup.loadDuplicateCandidates(projectRoot, { kind: type }),
+                    await dup.readDuplicateThresholds(projectRoot),
+                  );
+            if (match && reason === undefined) {
+              if (adrNumber !== undefined && slug !== undefined) releaseReservedSlug(slug);
+              const { message, fix } = dup.describeDuplicate(match);
+              return lafsError(
+                'E_DOC_DUPLICATE', // @sync-invariant none:input-shape a likely duplicate doc is refused before anything is written
+                message,
+                'add',
+                fix,
+                {
+                  existing: { slug: match.slug, kind: match.kind, title: match.title },
+                  rule: match.rule,
+                  score: match.score,
+                },
+              );
+            }
+            if (match && reason !== undefined) {
+              await dup.recordNewBecause(projectRoot, {
+                slug: slug ?? null,
+                kind: type ?? null,
+                resembles: match,
+                reason,
+              });
+            }
+          }
+
           // T10386 (Saga T10288 · Epic T10289) — central slug-allocator chokepoint.
           //
           // Every writer that intends to attach a slug MUST call reserveSlug()
@@ -1329,7 +1551,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 error: {
                   code: 'E_SLUG_RESERVED',
                   message: SLUG_COLLISION_GUIDANCE.replaceAll('{slug}', slug ?? ''),
-                  fix: `cleo docs update ${slug ?? '<slug>'} --file <your-file>`,
+                  fix: `cleo docs update ${slug ? shellQuote(slug) : '<slug>'} --file <your-file>`,
                   details: {
                     suggestions: reservation.suggestions,
                     aliases: ['E_SLUG_TAKEN'],
@@ -1445,7 +1667,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                   error: {
                     code: 'E_SLUG_RESERVED',
                     message: SLUG_COLLISION_GUIDANCE.replaceAll('{slug}', err.slug ?? ''),
-                    fix: `cleo docs update ${err.slug ?? '<slug>'} --file <your-file>`,
+                    fix: `cleo docs update ${err.slug ? shellQuote(err.slug) : '<slug>'} --file <your-file>`,
                     details: {
                       suggestions: err.suggestions,
                       aliases: ['E_SLUG_TAKEN'],
@@ -1461,6 +1683,10 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
             // the auto-allocated slug would otherwise leak in the in-process
             // reservedSlugs set indefinitely. Consume defensively here.
             if (adrNumber !== undefined && slug !== undefined) consumeReservedSlug(slug);
+            const headVersionUid =
+              slug !== undefined
+                ? await recordAddedDocHead(projectRoot, slug, attachedBy, bytes)
+                : undefined;
 
             // T947 Wave C — llmtxt mirror is now the canonical blob storage path.
             // The legacy store write above remains for slug/refcount/lifecycle
@@ -1519,6 +1745,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 ...(slug !== undefined ? { slug } : {}),
                 ...(type !== undefined ? { type } : {}),
                 ...(adrNumber !== undefined ? { adrNumber } : {}),
+                ...(headVersionUid !== undefined ? { headVersionUid } : {}),
               },
               'add',
             );
@@ -1593,7 +1820,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                   error: {
                     code: 'E_SLUG_RESERVED',
                     message: SLUG_COLLISION_GUIDANCE.replaceAll('{slug}', err.slug ?? ''),
-                    fix: `cleo docs update ${err.slug ?? '<slug>'} --content "..."`,
+                    fix: `cleo docs update ${err.slug ? shellQuote(err.slug) : '<slug>'} --content "..."`,
                     details: {
                       suggestions: err.suggestions,
                       aliases: ['E_SLUG_TAKEN'],
@@ -1605,6 +1832,10 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
             }
 
             if (adrNumber !== undefined && slug !== undefined) consumeReservedSlug(slug);
+            const headVersionUid =
+              slug !== undefined
+                ? await recordAddedDocHead(projectRoot, slug, attachedBy, bytes)
+                : undefined;
 
             // T947 Wave C — manifest.db blob mirror. Use the slug (or sha prefix)
             // as the blob name so `blobList`/`publishDocs` see a stable handle.
@@ -1662,6 +1893,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 ...(slug !== undefined ? { slug } : {}),
                 ...(type !== undefined ? { type } : {}),
                 ...(adrNumber !== undefined ? { adrNumber } : {}),
+                ...(headVersionUid !== undefined ? { headVersionUid } : {}),
               },
               'add',
             );
@@ -1702,7 +1934,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                   error: {
                     code: 'E_SLUG_RESERVED',
                     message: SLUG_COLLISION_GUIDANCE.replaceAll('{slug}', err.slug ?? ''),
-                    fix: `cleo docs update ${err.slug ?? '<slug>'} --file <your-file>`,
+                    fix: `cleo docs update ${err.slug ? shellQuote(err.slug) : '<slug>'} --file <your-file>`,
                     details: {
                       suggestions: err.suggestions,
                       aliases: ['E_SLUG_TAKEN'],
@@ -1715,6 +1947,10 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
 
             // T10360 — consume the auto-allocated reservation (see file-path branch).
             if (adrNumber !== undefined && slug !== undefined) consumeReservedSlug(slug);
+            const headVersionUid =
+              slug !== undefined
+                ? await recordAddedDocHead(projectRoot, slug, attachedBy, urlBytes)
+                : undefined;
 
             const backend: AttachmentBackend = await currentAttachmentBackend();
             const projection =
@@ -1758,6 +1994,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 ...(slug !== undefined ? { slug } : {}),
                 ...(type !== undefined ? { type } : {}),
                 ...(adrNumber !== undefined ? { adrNumber } : {}),
+                ...(headVersionUid !== undefined ? { headVersionUid } : {}),
               },
               'add',
             );
@@ -1857,7 +2094,12 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     const { slug: rawSlug, file: filePath, content: inlineContent, status: rawStatus } = params;
 
     if (typeof rawSlug !== 'string' || rawSlug.length === 0) {
-      return lafsError('E_INVALID_INPUT', 'slug is required', 'update');
+      return lafsError(
+        'E_INVALID_INPUT',
+        'slug is required',
+        'update',
+        'cleo docs update SLUG --file ./new.md',
+      );
     }
 
     // At most one of file or content; with neither, --status alone is a
@@ -1883,7 +2125,9 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         'Pipe the body with `cat new.md | cleo docs update <slug> --content -`, or use `--file ./new.md`.',
       );
     }
-    if (statusOnly && rawStatus === undefined) {
+    // T14660: a bare --superseded-by falls through to core, whose refusal
+    // names the full supersession command as its fix.
+    if (statusOnly && rawStatus === undefined && params.supersededBy === undefined) {
       return lafsError(
         'E_INVALID_INPUT',
         'Provide --file <path>, --content <text>, or --status <status> alone',
@@ -1898,6 +2142,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         'E_INVALID_INPUT',
         `status must be one of: ${DOCS_UPDATE_LIFECYCLE_STATUS_LIST} — got '${String(rawStatus)}'`,
         'update',
+        `cleo docs update ${shellQuote(rawSlug)} --status draft`,
       );
     }
 
@@ -1915,7 +2160,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         outcome.error.code,
         outcome.error.message,
         'update',
-        undefined,
+        outcome.error.fix,
         'details' in outcome.error ? outcome.error.details : undefined,
       );
     }
@@ -1965,7 +2210,11 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         attachmentId: outcome.result.attachmentId,
         sha256: outcome.result.sha256,
         previousSha256: outcome.result.previousSha256 ?? undefined,
-        summary: `Updated doc '${outcome.result.slug}'${outcome.result.lifecycleStatus ? ` (status: ${outcome.result.lifecycleStatus})` : ''}`,
+        // T14660 — a supersession records the successor as `docs supersede` did.
+        summary:
+          outcome.result.supersededBy !== undefined
+            ? `Superseded '${outcome.result.slug}' → '${outcome.result.supersededBy}'`
+            : `Updated doc '${outcome.result.slug}'${outcome.result.lifecycleStatus ? ` (status: ${outcome.result.lifecycleStatus})` : ''}`,
       });
     } catch {
       /* best-effort */
@@ -2034,6 +2283,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         'E_INVALID_INPUT', // @sync-invariant none:input-shape a missing ADR slug or decision id is refused before any write
         '<adrSlug> and <decisionId> are required',
         'link-decision',
+        'cleo docs link-decision <adrSlug> <decisionId>',
       );
     }
     return decisionLinkResponse('link-decision', async () => {
@@ -2041,11 +2291,15 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       // ends must exist before the write (T13598 review).
       if ((await createDocsReadModel().resolveLatest(adrSlug)) === null)
         // @sync-invariant none:input-shape a link to an unknown doc slug is refused before any write
-        throw new CleoError(ExitCode.NOT_FOUND, `no doc has the slug '${adrSlug}'`);
+        throw new CleoError(ExitCode.NOT_FOUND, `no doc has the slug '${adrSlug}'`, {
+          fix: 'cleo docs list --type adr',
+        });
       const { recallDecision } = await import('@cleocode/core/memory/decisions');
       if ((await recallDecision(getProjectRoot(), decisionId)) === null)
         // @sync-invariant none:input-shape a link to a decision missing from the ledger is refused before any write
-        throw new CleoError(ExitCode.NOT_FOUND, `no stored decision has the id '${decisionId}'`);
+        throw new CleoError(ExitCode.NOT_FOUND, `no stored decision has the id '${decisionId}'`, {
+          fix: 'cleo memory decision-find "<words>"',
+        });
       const { inserted } = await linkDecisionToAdr(getProjectRoot(), {
         decisionId,
         adrSlug,
@@ -2063,6 +2317,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         'E_INVALID_INPUT', // @sync-invariant none:input-shape a missing ADR slug or decision id is refused before any write
         '<adrSlug> and <decisionId> are required',
         'unlink-decision',
+        'cleo docs unlink-decision <adrSlug> <decisionId>',
       );
     }
     return decisionLinkResponse('unlink-decision', async () => {
@@ -2107,8 +2362,10 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       try {
         writeAuditEntry(getProjectRoot(), {
           op: 'docs.supersede',
-          slug: result.newSlug,
-          attachmentId: result.newAttachmentId,
+          // T14664: filed under the superseded slug, as `docs update
+          // --superseded-by` files it (see WriteAuditEntryParams.slug).
+          slug: result.oldSlug,
+          attachmentId: result.oldAttachmentId,
           summary: `Superseded '${result.oldSlug}' → '${result.newSlug}'${result.reason ? ` (reason: ${result.reason})` : ''}`,
         });
       } catch {
@@ -2238,7 +2495,20 @@ const QUERY_OPS = new Set<string>([
   'doctor',
   'triage',
   'stats',
+  'rot',
 ]);
+const syncDocsFts = lazyOperation(
+  async () => (await import('@cleocode/core/docs/docs-fts')).syncDocsFts,
+);
+
+/**
+ * Keep the docs full-text index in step after a docs mutation (T14197).
+ * Best-effort: the next search re-syncs whatever this misses.
+ */
+async function syncDocsIndex(projectRoot: string): Promise<void> {
+  await syncDocsFts(projectRoot).catch(() => undefined);
+}
+
 const MUTATE_OPS = new Set<string>([
   'add',
   'remove',
@@ -2252,6 +2522,7 @@ const MUTATE_OPS = new Set<string>([
   'import',
   'doctor',
   'migrate',
+  'modernize',
 ]);
 
 async function dispatchDocsLegacyQuery(
@@ -2316,8 +2587,9 @@ async function dispatchDocsLegacyQuery(
       }
       return readAuditLog(projectRoot, params['slug']);
     case 'status': {
+      // T14188: the store is project-scoped; the mirrors are the invoking checkout's.
       const model = createDocsReadModel();
-      return model.status(projectRoot);
+      return model.status(projectRoot, resolveInvokingCheckout());
     }
     case 'triage':
       return triageDocs({
@@ -2328,6 +2600,12 @@ async function dispatchDocsLegacyQuery(
       });
     case 'stats':
       return computeDocsStats({ projectRoot });
+    case 'rot':
+      // T14183: rot reads the git work tree, so the invoking checkout's.
+      return scanDocsRot({
+        projectRoot: resolveInvokingCheckout(),
+        ...(typeof params['changed'] === 'string' ? { changed: params['changed'] } : {}),
+      });
     default:
       throw new Error(`Unsupported docs query operation: ${operation}`);
   }
@@ -2353,7 +2631,12 @@ async function dispatchDocsLegacyMutate(
         attachmentId:
           typeof params['attachmentId'] === 'string' ? params['attachmentId'] : undefined,
         projectRoot,
+        // T14135: run from a canonical CLEO worktree, a relative --to lands in it.
+        cwd: process.cwd(),
+        // T13919: a dry run runs the real checks and writes nothing.
+        ...(params['dryRun'] === true ? { dryRun: true } : {}),
       });
+      if (result.dryRun === true) return result;
       try {
         await recordPublication({
           ownerId: result.ownerId,
@@ -2557,13 +2840,17 @@ export class DocsHandler implements DomainHandler {
               operation as keyof DocsTypedOps & string,
               params ?? {},
             );
-            return docsEnvelopeToResponse(envelope, 'mutate', operation, startTime);
+            const response = docsEnvelopeToResponse(envelope, 'mutate', operation, startTime);
+            if (response.success) await syncDocsIndex(projectRoot);
+            return response;
           }
 
+          const data = await dispatchDocsLegacyMutate(operation, params ?? {});
+          await syncDocsIndex(projectRoot);
           return {
             meta: dispatchMeta('mutate', 'docs', operation, startTime),
             success: true,
-            data: await dispatchDocsLegacyMutate(operation, params ?? {}),
+            data,
           };
         },
       );
@@ -2595,6 +2882,7 @@ export class DocsHandler implements DomainHandler {
         'doctor',
         'triage',
         'stats',
+        'rot',
       ],
       mutate: [
         'add',
@@ -2609,6 +2897,7 @@ export class DocsHandler implements DomainHandler {
         'import',
         'doctor',
         'migrate',
+        'modernize',
       ],
     };
   }

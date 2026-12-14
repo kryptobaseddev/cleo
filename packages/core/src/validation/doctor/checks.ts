@@ -12,9 +12,16 @@ import { execFileSync } from 'node:child_process';
 import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { getCleoPlatformPaths, getCleoWorktreesRoot } from '@cleocode/paths';
+import { boundedExecOptions, getCleoPlatformPaths, getCleoWorktreesRoot } from '@cleocode/paths';
 import { listRegisteredWorktrees } from '@cleocode/worktree';
 import { CORE_PROTECTED_FILES } from '../../constants.js';
+import {
+  checkRuntimeFileHistory,
+  checkTrackedCleoRuntime,
+  isCleoRuntimePath,
+  runtimeDenyPatterns,
+} from '../../doctor/cleo-runtime-tracking.js';
+import { checkCloudSyncedProject } from '../../doctor/cloud-sync-folder.js';
 import { inspectProjectIdentity, inspectProjectNameDrift } from '../../doctor/project-identity.js';
 import { detectLegacyAgentOutputs } from '../../migration/agent-outputs.js';
 import {
@@ -511,10 +518,14 @@ export function checkVitalFilesTracked(projectRoot?: string): CheckResult {
     if (!existsSync(fullPath)) continue; // file doesn't exist, that's fine
 
     try {
-      execFileSync('git', ['ls-files', '--error-unmatch', file], {
-        cwd: root,
-        stdio: 'pipe',
-      });
+      execFileSync(
+        'git',
+        ['ls-files', '--error-unmatch', file],
+        boundedExecOptions({
+          cwd: root,
+          stdio: 'pipe',
+        }),
+      );
     } catch {
       untracked.push(file);
     }
@@ -537,6 +548,126 @@ export function checkVitalFilesTracked(projectRoot?: string): CheckResult {
     status: 'passed',
     message: `All vital CLEO files are tracked by git (engine: ${engine})`,
     details: { engine, checkedFiles: vitalFiles },
+    fix: null,
+  };
+}
+
+// ============================================================================
+// Check: CLEO runtime state staged at any path (T14189)
+// ============================================================================
+
+/** Database basenames (and their SQLite sidecars) that are never committed. */
+const STAGED_STATE_DB_NAMES = new Set(
+  ['cleo.db', 'brain.db', 'tasks.db'].flatMap((db) => [
+    db,
+    `${db}-wal`,
+    `${db}-shm`,
+    `${db}-journal`,
+  ]),
+);
+
+/**
+ * Staged paths that carry CLEO runtime state, at ANY path: the rule the managed
+ * pre-commit hook (`templates/git-hooks/pre-commit` §3 and §4) enforces. A
+ * database by name; a `.cleo/` path the EXPLICIT DENY block of the shipped
+ * `.cleo/.gitignore` template names (T14549); `project-info.json` whose staged content
+ * names a `"projectId"`; a `config.json` at `.cleo/config.json` or
+ * byte-identical to it.
+ *
+ * @param root - Repository root.
+ * @returns The offending staged paths, or `null` when git cannot be read.
+ * @task T14189
+ */
+export function stagedCleoStatePaths(root: string): string[] | null {
+  const git = (args: string[]): string =>
+    execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd: root,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    );
+  let raw: string;
+  try {
+    raw = git([
+      'diff',
+      '--cached',
+      '--raw',
+      '-z',
+      '--no-abbrev',
+      '--no-renames',
+      '--diff-filter=d',
+    ]);
+  } catch {
+    return null;
+  }
+  const configPath = join(root, '.cleo', 'config.json');
+  let configBlob: string | null = null;
+  const leaked: string[] = [];
+  // T14549: the shipped deny rules — the hook's §4 embeds the same list.
+  const denyPatterns = runtimeDenyPatterns();
+  // -z: `:<modes> <old> <new> <status>\0<path>\0` per entry.
+  const fields = raw.split('\0');
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const blob = fields[i]?.split(' ')[3] ?? '';
+    const path = fields[i + 1] ?? '';
+    const name = path.slice(path.lastIndexOf('/') + 1);
+    if (STAGED_STATE_DB_NAMES.has(name) || isCleoRuntimePath(path, denyPatterns)) {
+      leaked.push(path);
+    } else if (name === 'project-info.json') {
+      if (git(['cat-file', '-p', blob]).includes('"projectId"')) leaked.push(path);
+    } else if (name === 'config.json') {
+      if (path === '.cleo/config.json') {
+        leaked.push(path);
+      } else if (existsSync(configPath)) {
+        configBlob ??= git(['hash-object', configPath]).trim();
+        if (blob === configBlob) leaked.push(path);
+      }
+    }
+  }
+  return leaked;
+}
+
+/**
+ * Check that the index stages no CLEO runtime state (T14189): databases,
+ * project identity or a copy of `.cleo/config.json`, at any path.
+ *
+ * @param projectRoot - Project root (defaults to the resolved root).
+ * @returns The check result, naming the paths and the `git reset` that unstages them.
+ * @task T14189
+ */
+export function checkStagedCleoState(projectRoot?: string): CheckResult {
+  // The index of the checkout named, as the pre-commit hook sees it.
+  const root = projectRoot ?? getProjectRoot();
+  const leaked = existsSync(join(root, '.git')) ? stagedCleoStatePaths(root) : null;
+  if (leaked === null) {
+    return {
+      id: 'staged_cleo_state',
+      category: 'configuration',
+      status: 'info',
+      message: 'Not a git repository (skipping staged runtime-state check)',
+      details: {},
+      fix: null,
+    };
+  }
+  if (leaked.length > 0) {
+    return {
+      id: 'staged_cleo_state',
+      category: 'configuration',
+      status: 'failed',
+      message: `${leaked.length} CLEO runtime file(s) staged for commit: ${leaked.join(', ')}`,
+      details: { staged: leaked },
+      fix: `git reset -q -- ${leaked.join(' ')}`,
+    };
+  }
+  return {
+    id: 'staged_cleo_state',
+    category: 'configuration',
+    status: 'passed',
+    message: 'No CLEO runtime state is staged',
+    details: {},
     fix: null,
   };
 }
@@ -574,10 +705,14 @@ export function checkCoreFilesNotIgnored(projectRoot?: string): CheckResult {
     if (!existsSync(fullPath)) continue;
 
     try {
-      execFileSync('git', ['check-ignore', '-q', relPath], {
-        cwd: root,
-        stdio: 'pipe',
-      });
+      execFileSync(
+        'git',
+        ['check-ignore', '-q', relPath],
+        boundedExecOptions({
+          cwd: root,
+          stdio: 'pipe',
+        }),
+      );
       // Exit code 0 means the file IS ignored
       ignoredFiles.push(relPath);
     } catch {
@@ -648,10 +783,14 @@ export function checkSqliteNotTracked(projectRoot?: string): CheckResult {
   }
 
   try {
-    execFileSync('git', ['ls-files', '--error-unmatch', sqliteFile], {
-      cwd: root,
-      stdio: 'pipe',
-    });
+    execFileSync(
+      'git',
+      ['ls-files', '--error-unmatch', sqliteFile],
+      boundedExecOptions({
+        cwd: root,
+        stdio: 'pipe',
+      }),
+    );
     // Exit code 0 means the file IS tracked — that's the problem
     return {
       id: 'sqlite_not_tracked',
@@ -745,11 +884,15 @@ export function checkSharedWorktreeStashes(projectRoot?: string): CheckResult {
   const worktrees = sharedWorktreeCount(root);
   let entries: string[];
   try {
-    entries = execFileSync('git', ['stash', 'list', '--pretty=%H %gd %gs'], {
-      cwd: root,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    })
+    entries = execFileSync(
+      'git',
+      ['stash', 'list', '--pretty=%H %gd %gs'],
+      boundedExecOptions({
+        cwd: root,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    )
       .split('\n')
       .filter((l) => l.trim().length > 0);
   } catch {
@@ -865,11 +1008,15 @@ export function checkSharedGitIdentity(projectRoot?: string): CheckResult {
 
   const gitValue = (args: readonly string[]): string | null => {
     try {
-      const out = execFileSync('git', [...args], {
-        cwd: root,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
+      const out = execFileSync(
+        'git',
+        [...args],
+        boundedExecOptions({
+          cwd: root,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      ).trim();
       return out.length > 0 ? out : null;
     } catch {
       return null;
@@ -1723,8 +1870,15 @@ export async function checkJsonSchemaIntegrity(projectDir: string): Promise<Chec
     (f) => f.status === 'version_mismatch' || f.status === 'schema_not_found',
   );
 
+  // T14260: a deprecated key is still valid; it warns once, naming the key.
+  const deprecations = report.files.flatMap((f) => f.deprecations ?? []);
   const details: Record<string, unknown> = {
-    files: report.files.map((f) => ({ label: f.label, status: f.status, errors: f.errors })),
+    files: report.files.map((f) => ({
+      label: f.label,
+      status: f.status,
+      errors: f.errors,
+      ...(f.deprecations ? { deprecations: f.deprecations } : {}),
+    })),
     sqliteVersion: report.sqliteVersion,
   };
 
@@ -1746,9 +1900,20 @@ export async function checkJsonSchemaIntegrity(projectDir: string): Promise<Chec
       id: 'json_schema_integrity',
       category: 'data',
       status: 'warning',
-      message: `JSON schema integrity warnings: ${messages.join('; ')}`,
+      message: `JSON schema integrity warnings: ${[...messages, ...deprecations].join('; ')}`,
       details,
       fix: 'cleo upgrade',
+    };
+  }
+
+  if (deprecations.length > 0) {
+    return {
+      id: 'json_schema_integrity',
+      category: 'data',
+      status: 'warning',
+      message: `Deprecated config keys: ${deprecations.join('; ')}`,
+      details,
+      fix: 'Follow each message: remove an ignored key, or run cleo upgrade to rewrite a moved one (T14375).',
     };
   }
 
@@ -1999,6 +2164,42 @@ export function checkAffectedTestScope(projectRoot?: string): CheckResult {
       'Declare testing.affectedCommand in .cleo/project-context.json, e.g. "pnpm exec vitest run {projects}" ' +
       '(vitest projects) or "pnpm {filters} run test" (per-package test scripts)' +
       (ci ? '' : ', or set evidence.ciSatisfies so merged-PR CI carries testsPassed'),
+  };
+}
+
+/**
+ * Check that a project with GitHub workflows opts in to merged-PR CI as
+ * `testsPassed`/`qaPassed` evidence (`evidence.ciSatisfies`, T13096). Without
+ * it, a task whose PR merged after a scoped run can only complete on a full
+ * local suite. The warning's fix is the ready-to-paste `evidence` block with
+ * the default branch's required checks ({@link ciSatisfiesRemedy}).
+ *
+ * @param projectRoot - Project root; defaults to the resolved current project.
+ * @returns `passed` when the setting is on or there are no workflows; else `warning`.
+ * @task T13096
+ */
+export async function checkCiSatisfies(projectRoot?: string): Promise<CheckResult> {
+  const root = projectRoot ?? getProjectRoot();
+  const { ciSatisfiesRemedy } = await import('../../release/ci-evidence.js');
+  const remedy = await ciSatisfiesRemedy(root);
+  const base = { id: 'ci_satisfies', category: 'configuration' } as const;
+  if (remedy === null)
+    return {
+      ...base,
+      status: 'passed',
+      message:
+        'evidence.ciSatisfies is set, or the project has no GitHub workflows: merged-PR CI evidence needs nothing more.',
+      details: {},
+      fix: null,
+    };
+  return {
+    ...base,
+    status: 'warning',
+    message:
+      'GitHub workflows are present but evidence.ciSatisfies is not set: after a PR merges, a scoped ' +
+      'testsPassed only stands on a full local suite.',
+    details: { workflows: true, ciSatisfies: false },
+    fix: remedy,
   };
 }
 
@@ -2268,8 +2469,13 @@ export function runAllGlobalChecks(cleoHome?: string, projectRoot?: string): Che
     checkAffectedTestScope(projectRoot),
     checkWorktreeInclude(projectRoot),
     checkVitalFilesTracked(projectRoot),
+    checkStagedCleoState(projectRoot),
     checkCoreFilesNotIgnored(projectRoot),
     checkSqliteNotTracked(projectRoot),
+    // Store-corruption causes: tracked runtime files, their history, file sync (T14549)
+    checkTrackedCleoRuntime(getProjectRoot(projectRoot)),
+    checkRuntimeFileHistory(getProjectRoot(projectRoot)),
+    checkCloudSyncedProject(getProjectRoot(projectRoot)),
     checkLegacyAgentOutputs(projectRoot),
     // ADR-045 canonical paths check (T708)
     checkCanonicalRcasdPaths(projectRoot),

@@ -515,6 +515,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "import",
       "doctor",
       "migrate",
+      "modernize",
       "update",
     ],
     "query": [
@@ -531,6 +532,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "doctor",
       "triage",
       "stats",
+      "rot",
       "generate",
       "llm-output",
     ],
@@ -588,6 +590,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "digest",
       "recent",
       "diary",
+      "lessons",
       "watch",
       "backfill.list",
     ],
@@ -634,10 +637,6 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
   },
   "orchestrate": {
     "mutate": [
-      "ivtr.start",
-      "ivtr.next",
-      "ivtr.release",
-      "ivtr.loop-back",
       "start",
       "spawn",
       "handoff",
@@ -648,7 +647,6 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
     ],
     "query": [
       "status",
-      "ivtr.status",
       "next",
       "ready",
       "analyze",
@@ -718,15 +716,14 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
   },
   "release": {
     "mutate": [
-      "gate",
-      "ivtr-suggest",
       "plan",
       "open",
       "reconcile",
+      "cut",
+      "write-changelog",
     ],
     "query": [
-      "gate",
-      "ivtr-suggest",
+      "verify-tag",
       "validate-changelog",
     ],
   },
@@ -769,6 +766,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
     "mutate": [
       "req.add",
       "req.replace",
+      "req.move",
       "req.migrate",
       "projection.repair",
       "add",
@@ -869,6 +867,9 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
     "mutate": [
       "prune",
       "forceUnlock",
+      "preserveReports",
+      "publish",
+      "sweepMerged",
       "adopt",
       "destroy",
     ],
@@ -879,7 +880,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `340`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `341`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — domain-grouped operations snapshot > tier-2-groupedOperations 1`] = `
 {
@@ -982,20 +983,6 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "verify.explain",
     ],
   },
-  "conduit": {
-    "mutate": [
-      "start",
-      "stop",
-      "send",
-      "publish",
-      "subscribe",
-    ],
-    "query": [
-      "status",
-      "peek",
-      "listen",
-    ],
-  },
   "diagnostics": {
     "mutate": [
       "enable",
@@ -1020,6 +1007,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "import",
       "doctor",
       "migrate",
+      "modernize",
       "update",
     ],
     "query": [
@@ -1036,6 +1024,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "doctor",
       "triage",
       "stats",
+      "rot",
       "generate",
       "llm-output",
     ],
@@ -1118,6 +1107,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "digest",
       "recent",
       "diary",
+      "lessons",
       "watch",
       "backfill.list",
     ],
@@ -1142,7 +1132,6 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "transfer",
       "contracts-sync",
       "contracts-link-tasks",
-      "conduit-scan",
       "profile.import",
       "profile.export",
       "profile.reinforce",
@@ -1201,10 +1190,6 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
   },
   "orchestrate": {
     "mutate": [
-      "ivtr.start",
-      "ivtr.next",
-      "ivtr.release",
-      "ivtr.loop-back",
       "start",
       "spawn",
       "handoff",
@@ -1222,7 +1207,6 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
     "query": [
       "status",
       "events",
-      "ivtr.status",
       "next",
       "ready",
       "analyze",
@@ -1312,15 +1296,14 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
   },
   "release": {
     "mutate": [
-      "gate",
-      "ivtr-suggest",
       "plan",
       "open",
       "reconcile",
+      "cut",
+      "write-changelog",
     ],
     "query": [
-      "gate",
-      "ivtr-suggest",
+      "verify-tag",
       "validate-changelog",
     ],
   },
@@ -1402,6 +1385,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
     "mutate": [
       "req.add",
       "req.replace",
+      "req.move",
       "req.migrate",
       "projection.repair",
       "add",
@@ -1521,6 +1505,9 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
     "mutate": [
       "prune",
       "forceUnlock",
+      "preserveReports",
+      "publish",
+      "sweepMerged",
       "adopt",
       "destroy",
     ],
@@ -1531,4 +1518,4 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `474`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `466`;

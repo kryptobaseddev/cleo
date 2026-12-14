@@ -32,7 +32,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { closeDb, getDb, getNativeDb, resetDbState } from '../../store/sqlite.js';
 import * as schema from '../../store/tasks-schema.js';
-import { DEFAULT_OPEN_WORKFLOW, type ReleaseOpenRunner, releaseOpen } from '../open.js';
+import {
+  DEFAULT_OPEN_WORKFLOW,
+  RELEASE_WATCH_TIMEOUT_MS,
+  type ReleaseOpenRunner,
+  releaseOpen,
+} from '../open.js';
 
 // Explicit project roots belong to each synthetic fixture, not the setup pin.
 beforeEach(() => {
@@ -150,24 +155,42 @@ async function seedReleaseRow(version: string, status: schema.ReleaseStatus): Pr
     .run();
 }
 
+/** The dispatch branch head the stub reports (T14250). */
+const SMOKE_HEAD = 'a'.repeat(40);
+
+/** Write the receipt the release smoke (`release-mac-smoke`) leaves for `sha` (T14250). */
+function writeSmokeReceipt(sha: string, passed: boolean): void {
+  const dir = join(testDir, '.cleo', 'release-smoke', sha.slice(0, 12));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'results.json'), JSON.stringify({ sha, cliVersion: 'test', passed }));
+}
+
 /** Construct a {@link ReleaseOpenRunner} that records calls. */
 function makeStubRunner(opts?: {
   authOk?: boolean;
   runListResponse?: string;
   workflowRunThrows?: Error;
   defaultBranch?: string;
+  /** `gh run view <id> --json status,conclusion` output (T14077). */
+  runViewResponse?: string;
+  /** Thrown by `gh run watch`, as when the bound kills a hung watch (T14684). */
+  watchThrows?: Error;
 }): ReleaseOpenRunner & {
   calls: Array<{ cmd: string; args: readonly string[] }>;
+  /** The `timeoutMs` each `gh run watch` call was given (T14684). */
+  watchTimeouts: Array<number | undefined>;
 } {
   const calls: Array<{ cmd: string; args: readonly string[] }> = [];
+  const watchTimeouts: Array<number | undefined> = [];
   const authOk = opts?.authOk !== false;
   return {
     calls,
+    watchTimeouts,
     checkGhAuth: () => {
       calls.push({ cmd: 'gh', args: ['auth', 'status'] });
       return authOk;
     },
-    runGh: (args) => {
+    runGh: (args, _cwd, timeoutMs) => {
       calls.push({ cmd: 'gh', args });
       if (args[0] === 'workflow' && args[1] === 'run') {
         if (opts?.workflowRunThrows) throw opts.workflowRunThrows;
@@ -186,8 +209,15 @@ function makeStubRunner(opts?: {
         );
       }
       if (args[0] === 'run' && args[1] === 'watch') {
+        watchTimeouts.push(timeoutMs);
+        if (opts?.watchThrows) throw opts.watchThrows;
         return '';
       }
+      if (args[0] === 'run' && args[1] === 'view') {
+        return opts?.runViewResponse ?? '';
+      }
+      // T14250: the head a stable release's smoke receipt must match.
+      if (args[0] === 'api' && String(args[1]).includes('/git/ref/heads/')) return SMOKE_HEAD;
       // gh#1375: the guard asks GitHub which branch workflow_dispatch checks out.
       if (args[0] === 'repo' && args[1] === 'view') {
         return `${opts?.defaultBranch ?? 'main'}\n`;
@@ -260,6 +290,7 @@ beforeEach(async () => {
   execFileSync('git', ['-C', testDir, 'config', 'user.email', 'test@example.com']);
   execFileSync('git', ['-C', testDir, 'config', 'user.name', 'Test']);
   execFileSync('git', ['-C', testDir, 'config', 'commit.gpgsign', 'false']);
+  writeSmokeReceipt(SMOKE_HEAD, true);
   resetDbState();
 });
 
@@ -554,6 +585,41 @@ describe('releaseOpen — gh#1375: the plan must be on the dispatch branch', () 
     expect(dispatched?.args.some((a) => a.startsWith('plan-blob-sha256='))).toBe(true);
   });
 
+  it('T13825: --ref dispatches on the plan branch, verified there, with no local commit', async () => {
+    const version = 'v2026.6.0';
+    const planPath = writePlanFile(version, makePlan(version));
+    writeWorkflowFile();
+    await seedReleaseRow(version, 'planned');
+    attachRemote();
+    const planBranch = `release/plan-${version}`;
+    execFileSync('git', ['-C', testDir, 'checkout', '-q', '-b', planBranch]);
+    execFileSync('git', ['-C', testDir, 'add', '-f', planPath]);
+    execFileSync('git', ['-C', testDir, 'commit', '-q', '-m', 'release: plan']);
+    execFileSync('git', ['-C', testDir, 'push', '-q', 'origin', planBranch]);
+    execFileSync('git', ['-C', testDir, 'checkout', '-q', 'main']);
+    const mainHead = execFileSync('git', ['-C', testDir, 'rev-parse', 'HEAD'], {
+      encoding: 'utf-8',
+    });
+
+    const runner = makeStubRunner();
+    const result = await releaseOpen({ version, projectRoot: testDir, ref: planBranch }, runner);
+
+    expect(result.success).toBe(true);
+    const dispatched = dispatchOf(runner);
+    expect(dispatched?.args.slice(0, 5)).toEqual([
+      'workflow',
+      'run',
+      'release-prepare.yml',
+      '--ref',
+      planBranch,
+    ]);
+    expect(dispatched?.args.some((a) => a.startsWith('plan-blob-sha256='))).toBe(true);
+    // No local plan commit on the operator's branch.
+    expect(execFileSync('git', ['-C', testDir, 'rev-parse', 'HEAD'], { encoding: 'utf-8' })).toBe(
+      mainHead,
+    );
+  });
+
   it('REFUSES when origin holds a DIFFERENT plan, naming both hashes, and does not dispatch', async () => {
     const version = 'v2026.6.0';
     const planPath = writePlanFile(version, makePlan(version));
@@ -646,5 +712,165 @@ describe('releaseOpen — T13050: --no-commit-plan verifies and forwards the mer
     if (result.success) throw new Error('unreachable');
     expect(result.error.code).toBe(E_PLAN_NOT_FOUND);
     expect(dispatchOf(runner)).toBeUndefined();
+  });
+});
+
+// =============================================================================
+// T14077 — a failed or cancelled recorded run is dispatched again
+// =============================================================================
+
+describe('releaseOpen — re-invocation over a recorded run (T14077)', () => {
+  const dispatches = (runner: ReturnType<typeof makeStubRunner>): number =>
+    runner.calls.filter((c) => c.args[0] === 'workflow' && c.args[1] === 'run').length;
+
+  /** Open once (recording run 12345), then re-open while GitHub reports `state`. */
+  async function reopen(state: { status: string; conclusion: string }) {
+    const version = 'v2026.6.0';
+    pushPlanAfterRemote(writePlanFile(version, makePlan(version)));
+    writeWorkflowFile();
+    await seedReleaseRow(version, 'planned');
+    const first = await releaseOpen(
+      { version, projectRoot: testDir, commitPlan: false },
+      makeStubRunner(),
+    );
+    expect(first.success).toBe(true);
+    const runner = makeStubRunner({
+      runViewResponse: JSON.stringify(state),
+      runListResponse: JSON.stringify([
+        { url: 'https://github.com/cleocode/cleo/actions/runs/67890', databaseId: 67890 },
+      ]),
+    });
+    const second = await releaseOpen({ version, projectRoot: testDir, commitPlan: false }, runner);
+    if (!second.success) throw new Error(`unexpected failure: ${second.error.message}`);
+    expect(runner.calls).toContainEqual({
+      cmd: 'gh',
+      args: ['run', 'view', '12345', '--json', 'status,conclusion'],
+    });
+    return { data: second.data, dispatched: dispatches(runner) };
+  }
+
+  it.each([
+    'failure',
+    'cancelled',
+  ])('a run that concluded %s is dispatched again, and says so', async (conclusion) => {
+    const { data, dispatched } = await reopen({ status: 'completed', conclusion });
+    expect(dispatched).toBe(1);
+    expect(data.idempotent).toBeUndefined();
+    expect(data.workflowRunUrl).toBe('https://github.com/cleocode/cleo/actions/runs/67890');
+    expect(data.priorRun).toEqual({
+      url: 'https://github.com/cleocode/cleo/actions/runs/12345',
+      status: 'completed',
+      conclusion,
+      redispatched: true,
+    });
+  });
+
+  it.each([
+    { status: 'in_progress', conclusion: '' },
+    { status: 'completed', conclusion: 'success' },
+  ])('a run that is $status ($conclusion) stays idempotent and reports its state', async (state) => {
+    const { data, dispatched } = await reopen(state);
+    expect(dispatched).toBe(0);
+    expect(data.idempotent).toBe(true);
+    expect(data.workflowRunUrl).toBe('https://github.com/cleocode/cleo/actions/runs/12345');
+    expect(data.priorRun).toEqual({
+      url: 'https://github.com/cleocode/cleo/actions/runs/12345',
+      status: state.status,
+      conclusion: state.conclusion === '' ? null : state.conclusion,
+      redispatched: false,
+    });
+  });
+});
+
+// =============================================================================
+// T14250: a stable release needs a passing smoke of the dispatch head
+// =============================================================================
+
+describe('releaseOpen — release smoke gate (T14250)', () => {
+  it('refuses a stable version without a passing smoke of the head, before dispatching', async () => {
+    const version = 'v2026.6.0';
+    const planPath = writePlanFile(version, makePlan(version));
+    writeWorkflowFile();
+    await seedReleaseRow(version, 'planned');
+    pushPlanAfterRemote(planPath);
+    const smokeDir = join(testDir, '.cleo', 'release-smoke');
+
+    rmSync(smokeDir, { recursive: true, force: true });
+    const missingRunner = makeStubRunner();
+    const missing = await releaseOpen(
+      { version, projectRoot: testDir, commitPlan: false },
+      missingRunner,
+    );
+    expect(!missing.success && missing.error.code).toBe('E_RELEASE_SMOKE_MISSING');
+    expect(!missing.success && missing.error.fix).toContain(`--sha ${SMOKE_HEAD}`);
+    expect(dispatchOf(missingRunner)).toBeUndefined();
+
+    writeSmokeReceipt(SMOKE_HEAD, false);
+    const failedRunner = makeStubRunner();
+    const failed = await releaseOpen(
+      { version, projectRoot: testDir, commitPlan: false },
+      failedRunner,
+    );
+    expect(!failed.success && failed.error.message).toContain('FAILED');
+    expect(dispatchOf(failedRunner)).toBeUndefined();
+
+    writeSmokeReceipt(SMOKE_HEAD, true);
+    const passedRunner = makeStubRunner();
+    const passed = await releaseOpen(
+      { version, projectRoot: testDir, commitPlan: false },
+      passedRunner,
+    );
+    expect(passed.success).toBe(true);
+    expect(dispatchOf(passedRunner)).toBeDefined();
+  });
+});
+
+// =============================================================================
+// --watch bound (T14684)
+// =============================================================================
+
+describe('releaseOpen — --watch bound (T14684)', () => {
+  async function openWithWatch(
+    runner: ReturnType<typeof makeStubRunner>,
+    watchTimeoutMs?: number,
+  ): Promise<Awaited<ReturnType<typeof releaseOpen>>> {
+    const version = 'v2026.6.0';
+    const planPath = writePlanFile(version, makePlan(version));
+    writeWorkflowFile();
+    await seedReleaseRow(version, 'planned');
+    attachRemote();
+    pushPlan(planPath);
+    return releaseOpen(
+      { version, projectRoot: testDir, commitPlan: false, watch: true, watchTimeoutMs },
+      runner,
+    );
+  }
+
+  it('waits past 60s: the watch bound covers the release workflow, not the 60s default', async () => {
+    const runner = makeStubRunner();
+    const result = await openWithWatch(runner);
+
+    expect(result.success).toBe(true);
+    expect(runner.watchTimeouts).toEqual([RELEASE_WATCH_TIMEOUT_MS]);
+    // release-prepare.yml's longest job chain is 93 minutes of job timeouts.
+    expect(RELEASE_WATCH_TIMEOUT_MS).toBeGreaterThanOrEqual(93 * 60_000);
+  });
+
+  it('honours a caller-sized bound', async () => {
+    const runner = makeStubRunner();
+    await openWithWatch(runner, 5 * 60_000);
+    expect(runner.watchTimeouts).toEqual([5 * 60_000]);
+  });
+
+  it('a hung watch is still bounded: the bound is finite and its kill does not fail the open', async () => {
+    const runner = makeStubRunner({ watchThrows: new Error('spawnSync gh ETIMEDOUT') });
+    const result = await openWithWatch(runner);
+
+    expect(runner.watchTimeouts).toHaveLength(1);
+    expect(Number.isFinite(runner.watchTimeouts[0])).toBe(true);
+    expect(result.success).toBe(true);
+    if (!result.success) throw new Error('unreachable');
+    expect(result.data.watching).toBe(true);
+    expect(result.data.workflowRunUrl).toContain('actions/runs/');
   });
 });

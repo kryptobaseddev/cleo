@@ -19,10 +19,13 @@
  * @task T1538 — OpsFromCore migration per ADR-058
  */
 
+import type { GatewaySource } from '@cleocode/contracts/gateway';
 import type { EngineResult } from '@cleocode/core';
 import { CleoError } from '@cleocode/core/errors';
 import { getLogger } from '@cleocode/core/logger';
+import type { DispatchWorkerResult } from '@cleocode/core/orchestrate/dispatch-workers';
 import { getProjectRoot } from '@cleocode/core/project-scope';
+import { requireOwnerAuthority } from '@cleocode/core/security/owner-override-authority';
 import { sessionContextInject } from '@cleocode/core/session/engine-ops';
 import { CLEO_DIR_NAME, WORKFLOWS_SUBDIR } from '@cleocode/runtime/gateway/dispatch';
 import type { OpsFromCore } from '../adapters/typed.js';
@@ -30,7 +33,6 @@ import type { DispatchResponse, DomainHandler } from '../types.js';
 import { errorResult, handleErrorResult, wrapResult } from './_base.js';
 import { dispatchMeta } from './_meta.js';
 import { routeByParam } from './_routing.js';
-import { IvtrHandler } from './ivtr.js';
 import { lazyOperation } from './lazy.js';
 import {
   acquirePlaybookDb,
@@ -77,6 +79,9 @@ const orchestrateSpawn = lazyOperation(
 const orchestrateSpawnExecute = lazyOperation(
   async () => (await import('@cleocode/core/orchestrate/spawn-ops')).orchestrateSpawnExecute,
 );
+const dispatchWorkers = lazyOperation(
+  async () => (await import('@cleocode/core/orchestrate/dispatch-workers')).dispatchWorkers,
+);
 const orchestrateStartup = lazyOperation(
   async () => (await import('@cleocode/core/orchestrate/lifecycle-ops')).orchestrateStartup,
 );
@@ -102,9 +107,6 @@ const sessionEnd = lazyOperation(
 const sessionStatus = lazyOperation(
   async () => (await import('@cleocode/core/session/status-op')).sessionStatus,
 );
-
-/** Shared IvtrHandler instance for ivtr.* sub-operations (T811). */
-const ivtrHandler = new IvtrHandler();
 
 // ---------------------------------------------------------------------------
 // Local param types for OpsFromCore wrapper functions
@@ -182,11 +184,6 @@ interface OrchestrateBootstrapParams {
 
 type OrchestrateUnblockParams = Record<string, never>;
 
-interface OrchestrateIvtrStatusParams {
-  taskId?: string;
-  [key: string]: unknown;
-}
-
 type OrchestratePendingParams = Record<string, never>;
 
 interface OrchestrateStartParams {
@@ -200,6 +197,16 @@ interface OrchestrateSpawnParams {
   noWorktree?: boolean;
   /** T13524 — provision without installing dependencies. */
   noInstall?: boolean;
+  /** T13943 — AgentMBX mailbox of the spawning lead, named in the prompt. */
+  leadMbx?: string;
+  /** T14027 — ref the task branch is created from instead of HEAD. */
+  baseRef?: string;
+  /** T14045 — base the task branch on a merge of its dependencies' branches. */
+  includeDeps?: boolean;
+  /** T14775 AC3 — the worker is not told to publish; needs {@link localOnlyReason}. */
+  localOnly?: boolean;
+  /** T14775 AC3 — why the worker stays local. */
+  localOnlyReason?: string;
   /** T9807 — sparse-checkout scope prefix (e.g. `packages/cleo`). */
   spawnScope?: string;
   /**
@@ -232,6 +239,8 @@ interface OrchestrateSpawnExecuteParams {
   adapterId?: string;
   protocolType?: string;
   tier?: 0 | 1 | 2;
+  /** T14046 — ref the task branch is created from instead of HEAD. */
+  baseRef?: string;
 }
 
 interface OrchestrateValidateParams {
@@ -305,27 +314,8 @@ interface ClassifyResult {
   reasoning: string;
 }
 
-/** Single fanout item shape. */
-interface FanoutItem {
-  /** Team name to route the task to. */
-  team: string;
-  /** Task ID to spawn. */
-  taskId: string;
-  /** Optional skill to inject into the spawn context. */
-  skill?: string;
-}
-
-/** Result for a single fanout item. */
-interface FanoutItemResult {
-  /** Task ID. */
-  taskId: string;
-  /** Outcome status. */
-  status: 'spawned' | 'failed';
-  /** Adapter instance ID returned by the spawn adapter, when available. */
-  instanceId?: string;
-  /** Error message if status is failed. */
-  error?: string;
-}
+/** An AgentMBX mailbox name accepted for `orchestrate spawn --lead-mbx` (T13943). */
+const MBX_NAME = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
 
 /** Maximum number of fanout manifest entries retained in memory. */
 const FANOUT_MANIFEST_MAX_SIZE = 64;
@@ -333,7 +323,7 @@ const FANOUT_MANIFEST_MAX_SIZE = 64;
 const fanoutManifestStore = new Map<
   string,
   {
-    results: FanoutItemResult[];
+    results: DispatchWorkerResult[];
     completedAt: string;
   }
 >();
@@ -440,10 +430,6 @@ async function orchestrateUnblockOp(_params: OrchestrateUnblockParams) {
   return orchestrateUnblockOpportunities(getProjectRoot());
 }
 
-async function orchestrateIvtrStatusOp(params: OrchestrateIvtrStatusParams) {
-  return ivtrHandler.query('status', params);
-}
-
 async function orchestratePendingOp(_params: OrchestratePendingParams) {
   return Promise.resolve({ success: true, data: {} }); // sentinel — handled inline
 }
@@ -463,6 +449,11 @@ async function orchestrateSpawnOp(params: OrchestrateSpawnParams) {
     params.atomicityScope,
     params.resume,
     params.noInstall,
+    params.leadMbx,
+    params.baseRef,
+    params.includeDeps,
+    params.localOnly,
+    params.localOnlyReason,
   );
 }
 
@@ -484,12 +475,17 @@ async function orchestrateHandoffOp(params: OrchestrateHandoffParams) {
 }
 
 async function orchestrateSpawnExecuteOp(params: OrchestrateSpawnExecuteParams) {
+  const { OrcaExecutionBackend } = await import('@cleocode/adapters/orca-execution');
   return orchestrateSpawnExecute(
     params.taskId,
     params.adapterId,
     params.protocolType,
     getProjectRoot(),
     params.tier,
+    {
+      ...(params.baseRef !== undefined ? { baseRef: params.baseRef } : {}),
+      orca: new OrcaExecutionBackend(),
+    },
   );
 }
 
@@ -550,7 +546,18 @@ async function orchestrateParallelOp(params: OrchestrateParallelParams) {
 }
 
 async function orchestrateFanoutOp(params: OrchestrateFanoutParams) {
-  return orchestrateFanoutImpl(params.items, getProjectRoot());
+  const { OrcaExecutionBackend } = await import('@cleocode/adapters/orca-execution');
+  const result = await dispatchWorkers(params.items, getProjectRoot(), {
+    orca: new OrcaExecutionBackend(),
+  });
+  if (result.success) {
+    fanoutManifestStore.set(result.data.manifestEntryId, {
+      results: result.data.results,
+      completedAt: new Date().toISOString(),
+    });
+    evictFanoutManifest();
+  }
+  return result;
 }
 
 async function orchestrateApproveOp(params: OrchestrateApproveParams) {
@@ -583,7 +590,6 @@ const coreOps = {
   plan: orchestratePlanOp,
   bootstrap: orchestrateBootstrapOp,
   'unblock.opportunities': orchestrateUnblockOp,
-  'ivtr.status': orchestrateIvtrStatusOp,
   pending: orchestratePendingOp,
   start: orchestrateStartOp,
   spawn: orchestrateSpawnOp,
@@ -611,12 +617,18 @@ export type OrchestrateDispatchOps = OpsFromCore<typeof coreOps>;
 // OrchestrateHandler
 // ---------------------------------------------------------------------------
 
+/** Dispatch orchestration operations, enforcing owner authority for approval decisions. */
 export class OrchestrateHandler implements DomainHandler {
   // -----------------------------------------------------------------------
   // DomainHandler interface
   // -----------------------------------------------------------------------
 
-  async query(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
+  /** @inheritdoc */
+  async query(
+    operation: string,
+    params?: Record<string, unknown>,
+    source?: GatewaySource,
+  ): Promise<DispatchResponse> {
     const startTime = Date.now();
 
     try {
@@ -807,11 +819,8 @@ export class OrchestrateHandler implements DomainHandler {
             startTime,
           );
 
-        case 'ivtr.status':
-          return ivtrHandler.query('status', params);
-
         case 'pending':
-          return handlePendingApprovals(startTime);
+          return handlePendingApprovals(startTime, source);
 
         default:
           return errorResult(
@@ -832,7 +841,12 @@ export class OrchestrateHandler implements DomainHandler {
     }
   }
 
-  async mutate(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
+  /** @inheritdoc */
+  async mutate(
+    operation: string,
+    params?: Record<string, unknown>,
+    source?: GatewaySource,
+  ): Promise<DispatchResponse> {
     const startTime = Date.now();
 
     try {
@@ -871,6 +885,18 @@ export class OrchestrateHandler implements DomainHandler {
           const atomicityScopeRaw = params.atomicityScope;
           const atomicityScope: 'orchestrator-defer' | undefined =
             atomicityScopeRaw === 'orchestrator-defer' ? 'orchestrator-defer' : undefined;
+          // T13943 — the lead mailbox is printed into the prompt, so accept
+          // only a plain mailbox name (no markdown or whitespace).
+          const leadMbx = params.leadMbx;
+          if (leadMbx !== undefined && !(typeof leadMbx === 'string' && MBX_NAME.test(leadMbx)))
+            return errorResult(
+              'mutate',
+              'orchestrate',
+              operation,
+              'E_INVALID_INPUT', // @sync-invariant none:input-shape a malformed lead mailbox name is refused before any write
+              'leadMbx must be an AgentMBX mailbox name (letters, digits, . _ - @ :)',
+              startTime,
+            );
           const p: OrchestrateSpawnParams = {
             taskId: params.taskId as string,
             protocolType: params.protocolType as string | undefined,
@@ -882,6 +908,13 @@ export class OrchestrateHandler implements DomainHandler {
             // normal provisioning path (and hit the worktree lock).
             ...(params.resume === true ? { resume: true } : {}),
             ...(params.noInstall === true ? { noInstall: true } : {}),
+            ...(leadMbx ? { leadMbx } : {}),
+            ...(typeof params.baseRef === 'string' ? { baseRef: params.baseRef } : {}),
+            ...(params.includeDeps === true ? { includeDeps: true } : {}),
+            ...(params.localOnly === true ? { localOnly: true } : {}),
+            ...(typeof params.localOnlyReason === 'string'
+              ? { localOnlyReason: params.localOnlyReason }
+              : {}),
           };
           return wrapResult(await coreOps.spawn(p), 'mutate', 'orchestrate', operation, startTime);
         }
@@ -944,6 +977,7 @@ export class OrchestrateHandler implements DomainHandler {
             adapterId: params.adapterId as string | undefined,
             protocolType: params.protocolType as string | undefined,
             tier,
+            ...(typeof params.baseRef === 'string' ? { baseRef: params.baseRef } : {}),
           };
           return wrapResult(
             await coreOps['spawn.execute'](p),
@@ -1159,19 +1193,10 @@ export class OrchestrateHandler implements DomainHandler {
           );
         }
 
-        case 'ivtr.start':
-          return ivtrHandler.mutate('start', params);
-        case 'ivtr.next':
-          return ivtrHandler.mutate('next', params);
-        case 'ivtr.release':
-          return ivtrHandler.mutate('release', params);
-        case 'ivtr.loop-back':
-          return ivtrHandler.mutate('loop-back', params);
-
         case 'approve':
-          return handleApproveGate(params, startTime);
+          return handleApproveGate(params, startTime, source);
         case 'reject':
-          return handleRejectGate(params, startTime);
+          return handleRejectGate(params, startTime, source);
 
         default:
           return errorResult(
@@ -1206,7 +1231,6 @@ export class OrchestrateHandler implements DomainHandler {
         'unblock.opportunities',
         'classify',
         'fanout.status',
-        'ivtr.status',
         'pending',
       ],
       mutate: [
@@ -1218,10 +1242,6 @@ export class OrchestrateHandler implements DomainHandler {
         'pivot',
         'parallel',
         'fanout',
-        'ivtr.start',
-        'ivtr.next',
-        'ivtr.release',
-        'ivtr.loop-back',
         'approve',
         'reject',
         'worktree.complete',
@@ -1439,78 +1459,6 @@ async function orchestrateClassify(
 }
 
 /**
- * T409 / T433 — Fan out N spawn requests via Promise.allSettled.
- */
-async function orchestrateFanoutImpl(
-  items: FanoutItem[],
-  projectRoot: string,
-): Promise<{ success: boolean; data?: unknown; error?: { code: string; message: string } }> {
-  const manifestEntryId = `fanout-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-  try {
-    const settled = await Promise.allSettled(
-      items.map(async (item): Promise<FanoutItemResult> => {
-        const spawnResult = await orchestrateSpawnExecute(
-          item.taskId,
-          undefined,
-          undefined,
-          projectRoot,
-          undefined,
-        );
-        if (!spawnResult.success) {
-          return {
-            taskId: item.taskId,
-            status: 'failed',
-            error: spawnResult.error?.message ?? `Spawn failed for task ${item.taskId}`,
-          };
-        }
-        const data = spawnResult.data as Record<string, unknown> | undefined;
-        return {
-          taskId: item.taskId,
-          status: 'spawned',
-          instanceId: typeof data?.instanceId === 'string' ? data.instanceId : undefined,
-        };
-      }),
-    );
-
-    const results: FanoutItemResult[] = settled.map((outcome, i) => {
-      if (outcome.status === 'fulfilled') return outcome.value;
-      return {
-        taskId: items[i]!.taskId,
-        status: 'failed',
-        error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
-      };
-    });
-
-    fanoutManifestStore.set(manifestEntryId, { results, completedAt: new Date().toISOString() });
-    evictFanoutManifest();
-
-    return {
-      success: true,
-      data: {
-        manifestEntryId,
-        results,
-        total: items.length,
-        spawned: results.filter((r) => r.status === 'spawned').length,
-        failed: results.filter((r) => r.status === 'failed').length,
-      },
-    };
-  } catch (error) {
-    getLogger('domain:orchestrate').error(
-      { operation: 'fanout', err: error },
-      error instanceof Error ? error.message : String(error),
-    );
-    return {
-      success: false,
-      error: {
-        code: 'E_FANOUT_FAILED',
-        message: error instanceof Error ? error.message : String(error),
-      },
-    };
-  }
-}
-
-/**
  * T410 — Analyze a list of tasks for parallel safety.
  */
 async function orchestrateAnalyzeParallelSafety(
@@ -1703,10 +1651,26 @@ async function handleWorktreePrune(
     );
     if (taskId) {
       const result = pruneWorktree(taskId, projectRoot);
-      return { success: true, data: result };
+      return {
+        success: true,
+        data: {
+          ...result,
+          coverage: 'Legacy single-task cleanup; no TTL, size budget or machine-wide scan.',
+          reaperCommand: 'cleo hygiene census --all-projects --dry-run',
+        },
+      };
     }
     const result = pruneOrphanedWorktrees(projectRoot, undefined);
-    return { success: true, data: { ...result, mode: 'bulk' } };
+    return {
+      success: true,
+      data: {
+        ...result,
+        mode: 'bulk',
+        coverage:
+          'Legacy project cleanup does not select completed tasks or scan other projects. Use the worktree census reaper.',
+        reaperCommand: 'cleo hygiene census --all-projects --dry-run',
+      },
+    };
   } catch (error) {
     getLogger('domain:orchestrate').error(
       { operation: 'worktree.prune', taskId, err: error },
@@ -1726,9 +1690,23 @@ async function handleWorktreePrune(
 // T935 — HITL approval gate handlers
 // ---------------------------------------------------------------------------
 
-async function handlePendingApprovals(startTime: number): Promise<DispatchResponse> {
+async function handlePendingApprovals(
+  startTime: number,
+  source?: GatewaySource,
+): Promise<DispatchResponse> {
   try {
-    const approvals = await listPendingApprovalsForDispatch();
+    const pending = await listPendingApprovalsForDispatch();
+    let approvals = pending.map(({ token: _token, ...approval }) => approval);
+    try {
+      await requireOwnerAuthority(getProjectRoot(), undefined, source);
+      approvals = pending;
+    } catch (error) {
+      if (
+        !(error instanceof CleoError) ||
+        !['E_OVERRIDE_NOT_OWNER', 'E_OVERRIDE_FORBIDDEN_AGENT_ROLE'].includes(error.codeName ?? '')
+      )
+        throw error;
+    }
     return {
       meta: dispatchMeta('query', 'orchestrate', 'pending', startTime),
       success: true,
@@ -1746,6 +1724,7 @@ async function handlePendingApprovals(startTime: number): Promise<DispatchRespon
 async function handleApproveGate(
   params: Record<string, unknown> | undefined,
   startTime: number,
+  source?: GatewaySource,
 ): Promise<DispatchResponse> {
   const resumeToken = params?.resumeToken as string | undefined;
   if (!resumeToken)
@@ -1765,6 +1744,7 @@ async function handleApproveGate(
   const reason = typeof params?.reason === 'string' ? params.reason : undefined;
 
   try {
+    await requireOwnerAuthority(getProjectRoot(), undefined, source);
     const existing = await lookupApprovalByTokenForDispatch(resumeToken);
     if (existing === null)
       return errorResult(
@@ -1776,6 +1756,8 @@ async function handleApproveGate(
         startTime,
       );
 
+    const { approveGate, assertCurrentApprovalToken } = await import('@cleocode/playbooks');
+    assertCurrentApprovalToken(existing.token);
     if (existing.status === 'approved') {
       return {
         meta: dispatchMeta('mutate', 'orchestrate', 'approve', startTime),
@@ -1794,7 +1776,6 @@ async function handleApproveGate(
       );
 
     const db = await acquirePlaybookDb();
-    const { approveGate } = await import('@cleocode/playbooks');
     const updated = approveGate(db, resumeToken, approver, reason);
     return {
       meta: dispatchMeta('mutate', 'orchestrate', 'approve', startTime),
@@ -1829,6 +1810,7 @@ async function handleApproveGate(
 async function handleRejectGate(
   params: Record<string, unknown> | undefined,
   startTime: number,
+  source?: GatewaySource,
 ): Promise<DispatchResponse> {
   const resumeToken = params?.resumeToken as string | undefined;
   if (!resumeToken)
@@ -1858,6 +1840,7 @@ async function handleRejectGate(
       : 'cli-user';
 
   try {
+    await requireOwnerAuthority(getProjectRoot(), undefined, source);
     const existing = await lookupApprovalByTokenForDispatch(resumeToken);
     if (existing === null)
       return errorResult(
@@ -1869,6 +1852,8 @@ async function handleRejectGate(
         startTime,
       );
 
+    const { rejectGate, assertCurrentApprovalToken } = await import('@cleocode/playbooks');
+    assertCurrentApprovalToken(existing.token, 'rejected');
     if (existing.status === 'rejected') {
       return {
         meta: dispatchMeta('mutate', 'orchestrate', 'reject', startTime),
@@ -1887,7 +1872,6 @@ async function handleRejectGate(
       );
 
     const db = await acquirePlaybookDb();
-    const { rejectGate } = await import('@cleocode/playbooks');
     const updated = rejectGate(db, resumeToken, approver, reason);
     return {
       meta: dispatchMeta('mutate', 'orchestrate', 'reject', startTime),

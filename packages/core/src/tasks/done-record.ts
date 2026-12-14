@@ -48,7 +48,8 @@ import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getProjectRoot } from '../paths.js';
 import { type DeriveTaskEvidenceOptions, deriveTaskEvidence, shellQuote } from './done-plan.js';
-import { resolveToolCommand } from './tool-resolver.js';
+import type { ToolRunResult } from './tool-cache.js';
+import { type CanonicalTool, resolveToolCommand } from './tool-resolver.js';
 
 /** A tool run as `recordTaskDone` needs it; injectable for tests. */
 export type DoneToolRunner = (
@@ -61,6 +62,11 @@ export type DoneToolRunner = (
   durationMs: number;
   timedOut: boolean;
   tail: string;
+  /**
+   * Why the run is a kill, not a result (T13013): the `E_EVIDENCE_TOOL_KILLED`
+   * message, set when it was killed by a signal or for resources.
+   */
+  killed?: string;
 }>;
 
 /** Typed-gate execution before the write; injectable for tests. */
@@ -77,6 +83,8 @@ export type DoneGateWriter = (
     gateEvidence: Partial<Record<VerificationGate, string | readonly string[]>>;
     /** Execute uncached typed gates in the write (`--run-typed` with the cache off). */
     runTyped?: boolean;
+    /** `--shared-evidence`: acknowledge an atom reused across >3 tasks (T14072). */
+    sharedEvidence?: boolean;
     sessionId?: string;
     agent?: string;
   },
@@ -108,6 +116,13 @@ export interface RecordTaskDoneOptions extends DeriveTaskEvidenceOptions {
    * by `cleo verify --run` and refuses a linked gate that has none.
    */
   runTyped?: boolean;
+  /**
+   * `cleo done --shared-evidence` (T14072): acknowledge that an evidence atom
+   * (`ci:<pr>`, `pr:<n>`) is applied to more than three tasks in the session,
+   * exactly as `cleo verify --shared-evidence` does. Without it the write warns
+   * `W_EVIDENCE_AUDIT_MISS`, or refuses under `CLEO_STRICT_EVIDENCE=1`.
+   */
+  sharedEvidence?: boolean;
 }
 
 /**
@@ -129,6 +144,7 @@ async function versionConflict(
     assertTaskVersion(taskId, task, expectedUpdatedAt);
     return null;
   } catch (err) {
+    // @sync-invariant none:input-shape a stale --if-match version is refused before any gate is recorded
     return cleoErrorToEngineResult<DoneRecordResult>(err, 'E_CONFLICT', 'Task version conflict');
   }
 }
@@ -153,17 +169,19 @@ export const defaultRunTool: DoneToolRunner = async (tool, storeRoot, executionR
     }
     const { runToolCached } = await import('./tool-cache.js');
     const r = await runToolCached(affected.command, storeRoot, { executionRoot });
-    return {
-      exitCode: r.exitCode,
-      cacheHit: r.cacheHit,
-      durationMs: r.cacheHit ? 0 : r.durationMs,
-      timedOut: r.timedOut,
-      tail: (r.stderrTail || r.stdoutTail).trim().slice(-400),
-    };
+    return toolOutcome(
+      r,
+      `tool:test-affected (affected: ${affected.command.cmd})`,
+      affected.command.canonical,
+    );
   }
   // T12964: package.json scripts and tsconfig describe the code under test,
   // so they are read in the execution root, exactly as `validateTool` does.
-  const resolved = resolveToolCommand(tool, storeRoot, { executionRoot });
+  const { evidenceProjectContext } = await import('./affected-packages.js');
+  const resolved = resolveToolCommand(tool, storeRoot, {
+    executionRoot,
+    projectContext: evidenceProjectContext(storeRoot, executionRoot),
+  });
   if (!resolved.ok) {
     return {
       exitCode: null,
@@ -175,14 +193,26 @@ export const defaultRunTool: DoneToolRunner = async (tool, storeRoot, executionR
   }
   const { runToolCached } = await import('./tool-cache.js');
   const r = await runToolCached(resolved.command, storeRoot, { executionRoot });
+  return toolOutcome(r, `tool:${tool} (${resolved.command.cmd})`, resolved.command.canonical);
+};
+
+/** A cached tool run as {@link DoneToolRunner} returns it, with its kill (T13013). */
+async function toolOutcome(
+  r: ToolRunResult,
+  label: string,
+  canonical: CanonicalTool,
+): Promise<Awaited<ReturnType<DoneToolRunner>>> {
+  const { killedValidation } = await import('./evidence.js');
+  const killed = r.timedOut ? null : killedValidation(label, canonical, r);
   return {
     exitCode: r.exitCode,
     cacheHit: r.cacheHit,
     durationMs: r.cacheHit ? 0 : r.durationMs,
     timedOut: r.timedOut,
     tail: (r.stderrTail || r.stdoutTail).trim().slice(-400),
+    ...(killed !== null ? { killed: killed.reason } : {}),
   };
-};
+}
 
 /** Default typed-gate runner: `previewTaskGates`, which caches each pass (T12621). */
 const defaultRunTypedGates: DoneTypedGateRunner = async (storeRoot, taskId) => {
@@ -216,6 +246,7 @@ function blocked(
     recordedGates,
     plan,
   };
+  // @sync-invariant task.done.evidence a gate whose evidence the plan cannot prove stops cleo done before the verification write and the completion
   return engineError('E_DONE_BLOCKED', blocker.message, { details, fix: blocker.next.command });
 }
 
@@ -254,17 +285,45 @@ async function runPlannedTools(
           code: 'tool-failed',
           message: out.timedOut
             ? `tool:${run.tool} exceeded its deadline in ${root}.`
-            : `tool:${run.tool} failed (exit ${out.exitCode}) in ${root}: ${out.tail}`,
+            : (out.killed ??
+              `tool:${run.tool} failed (exit ${out.exitCode}) in ${root}: ${out.tail}`),
           next: {
             command: `cd ${shellQuote(root)} && ${run.command ?? `cleo done ${plan.taskId}`}`,
             why: `${run.gate} needs a passing ${run.tool} run on the recorded tree.`,
           },
-          cause: out.timedOut ? 'E_EVIDENCE_TOOL_TIMEOUT' : 'E_EVIDENCE_TOOL_FAILED',
+          cause: out.timedOut
+            ? 'E_EVIDENCE_TOOL_TIMEOUT'
+            : out.killed !== undefined
+              ? 'E_EVIDENCE_TOOL_KILLED'
+              : 'E_EVIDENCE_TOOL_FAILED',
         },
       };
     }
   }
   return { results };
+}
+
+/**
+ * Give a legacy task that holds acceptance but no criterion rows at all (OCG
+ * T091: a REQ-only acceptance, no rows) its rows, built exactly as `cleo add`
+ * builds them, so its typed gates can run and their results link to a
+ * criterion (T13799). A task with any row is left alone: a mismatch stays a
+ * refusal, never a silent repair. The zero-row check and the insert share one
+ * transaction, so a concurrent acceptance edit (which writes its own rows)
+ * wins. The rows are kept even if the done that follows is refused: they are
+ * the normalized form of acceptance the task already has, which every other
+ * writer maintains.
+ */
+async function backfillMissingAcRows(storeRoot: string, taskId: string): Promise<void> {
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const { buildFreshAcRows } = await import('./ac-table.js');
+  const accessor = await getTaskAccessor(storeRoot);
+  const task = await accessor.loadSingleTask(taskId);
+  if (!task?.acceptance?.length) return;
+  const rows = buildFreshAcRows(taskId, task.acceptance);
+  await accessor.transaction(async (tx) => {
+    if ((await tx.getAcRows(taskId)).length === 0) await tx.insertAcRows(rows);
+  });
 }
 
 /**
@@ -290,6 +349,7 @@ export async function recordTaskDone(
   const storeRoot = opts.projectRoot ?? getProjectRoot();
   const staleOnEntry = await versionConflict(storeRoot, taskId, opts.expectedUpdatedAt);
   if (staleOnEntry) return staleOnEntry;
+  await backfillMissingAcRows(storeRoot, taskId);
   let plan: DonePlan;
   try {
     // It will run the tests anyway, so it may queue for the test slot.
@@ -299,6 +359,7 @@ export async function recordTaskDone(
       waitForTestSlot: true,
     });
   } catch (err) {
+    // @sync-invariant task.done.evidence without a derived plan there is no proven evidence, so nothing is recorded or completed
     return cleoErrorToEngineResult<DoneRecordResult>(err, 'E_DONE_FAILED', 'cleo done failed');
   }
   // T12672: every plan-visible refusal (worktree, checkout, evidence the
@@ -356,6 +417,8 @@ export async function recordTaskDone(
       // The write itself is cache-only; with --run-typed and the cache turned
       // off, the gates must execute in the write (nothing was cached above).
       ...(opts.runTyped === true && !readAllowCachedGates(storeRoot) ? { runTyped: true } : {}),
+      ...(opts.sharedEvidence === true ? { sharedEvidence: true } : {}),
+      ...(opts.reviewedLinkage === true ? { reviewedLinkage: true } : {}),
       ...(sessionId ? { sessionId } : {}),
       ...(opts.agent ? { agent: opts.agent } : {}),
     });
@@ -447,6 +510,7 @@ export async function recordTasksDone(
 ): Promise<BatchDoneEntry[]> {
   // T12503: one version cannot describe several tasks.
   if (opts.expectedUpdatedAt !== undefined && taskIds.length > 1) {
+    // @sync-invariant none:input-shape one --if-match version for several tasks is refused before anything is written
     throw new CleoError(
       ExitCode.INVALID_INPUT,
       '--if-match applies to one task; it cannot be used with several task ids',

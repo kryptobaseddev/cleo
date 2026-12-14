@@ -15,8 +15,10 @@
  *     coalesces onto one row (gate 37 declaration in
  *     `row-identity-registry.ts`).
  *   - {@link upsertDocsPublication} refreshes `last_blob_sha` /
- *     `published_at` on conflict (latest-publish-wins); nothing is ever
- *     DELETEd here.
+ *     `published_at` on conflict (latest-publish-wins). The only DELETE is
+ *     {@link deleteDocsPublication}, used by the `cleo docs doctor` ledger
+ *     prune (T14117) under its backup gate and by the `cleo docs modernize`
+ *     row move and removal (T14610, T14631).
  *   - {@link readDocsPublications} carries a one-time, idempotent migration
  *     shim: when the store table is empty and the legacy
  *     `.cleo/docs-publications.json` still holds entries, they are seeded
@@ -31,6 +33,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { and, eq } from 'drizzle-orm';
 import { naturalRowUid } from '../store/row-identity.js';
 import { docsPublications } from '../store/schema/cleo-project/docs.js';
 import { getDb } from '../store/sqlite.js';
@@ -85,13 +88,17 @@ function readLegacyLedger(projectRoot: string): DocsPublicationRecord[] {
 }
 
 /**
- * Insert one publication row, coalescing on the natural triple key.
+ * Insert one publication row exactly as given, leaving any row already at the
+ * natural (ownerId, blobName, publishedPath) key untouched.
+ *
+ * Callers: the legacy JSON seed shim, and `cleo docs modernize`, which moves
+ * a row to its mirror's new path and restores it on rollback with its
+ * original `publishedAt` (T14631).
  *
  * @param projectRoot - Absolute path to the CLEO project root.
- * @param record - The publication facts (publishedAt is taken as given — the
- *   shim preserves the legacy timestamp, the live path stamps `now`).
+ * @param record - The publication facts; `publishedAt` is taken as given.
  */
-async function insertPublicationRow(
+export async function insertDocsPublication(
   projectRoot: string,
   record: DocsPublicationRecord,
 ): Promise<void> {
@@ -191,7 +198,7 @@ export async function readDocsPublications(projectRoot: string): Promise<DocsPub
   if (legacy.length === 0) return [];
 
   for (const record of legacy) {
-    await insertPublicationRow(projectRoot, record);
+    await insertDocsPublication(projectRoot, record);
   }
   try {
     writeFileSync(markerPath, `${new Date().toISOString()}\n`, 'utf-8');
@@ -217,4 +224,36 @@ export async function readDocsPublicationSha256Set(projectRoot: string): Promise
     .from(docsPublications)
     .all();
   return new Set(rows.map((r) => r.lastBlobSha).filter((sha) => /^[0-9a-f]{64}$/i.test(sha)));
+}
+
+/**
+ * Delete one publication row by its natural (ownerId, blobName, publishedPath)
+ * key.
+ *
+ * Two callers: the `cleo docs doctor` ledger prune (T14117), after its
+ * backup gate passed and after it appended the full row to its audit log, so
+ * a pruned row can be re-inserted with {@link upsertDocsPublication}; and
+ * `cleo docs modernize`, which moves a row to its mirror's new path (or
+ * removes it with a merged or deleted mirror) and journals the full row so a
+ * rollback restores it exactly (T14610, T14631).
+ *
+ * @param projectRoot - Absolute path to the CLEO project root.
+ * @param key - The natural key of the row to delete.
+ * @task T14117
+ */
+export async function deleteDocsPublication(
+  projectRoot: string,
+  key: Pick<DocsPublicationRecord, 'ownerId' | 'blobName' | 'publishedPath'>,
+): Promise<void> {
+  const db = await getDb(projectRoot);
+  await db
+    .delete(docsPublications)
+    .where(
+      and(
+        eq(docsPublications.ownerId, key.ownerId),
+        eq(docsPublications.blobName, key.blobName),
+        eq(docsPublications.publishedPath, key.publishedPath),
+      ),
+    )
+    .run();
 }

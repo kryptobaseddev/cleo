@@ -6,6 +6,15 @@ import type { HookJsonValue } from './heavy-command-hook.js';
 export const HookSourceSchema = z.enum(['agent', 'git', 'worktree', 'direct', 'ci']);
 /** Shared invocation origin. */
 export type HookSource = z.infer<typeof HookSourceSchema>;
+/** Native provenance supplied by the harness payload, never guessed from the working directory. */
+export const HookNativeSessionSchema = z
+  .object({
+    sessionId: z.string().min(1).max(256),
+    harness: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/),
+  })
+  .strict();
+/** Session and provider carried from a native agent event into its redacted receipt. */
+export type HookNativeSession = z.infer<typeof HookNativeSessionSchema>;
 /** A checkout-relative path; runtime validation also resolves symlinks. */
 export const ProjectHookPathSchema = z
   .string()
@@ -41,6 +50,8 @@ export const ProjectHookDefinitionSchema = z
   .strict();
 /** Validated project checker configuration. Handler is executable's first argument. */
 export type ProjectHookDefinition = z.infer<typeof ProjectHookDefinitionSchema>;
+/** One source/event binding, shared by retained-receipt selectors. */
+export type ProjectHookBinding = ProjectHookDefinition['bindings'][number];
 /** Tracked single source of truth; array order defines execution order. */
 export const ProjectHooksManifestSchema = z
   .object({
@@ -88,6 +99,8 @@ export interface HookInvocation {
   source: HookSource;
   /** Canonical event name. */
   event: string;
+  /** Optional native harness identity; absent inputs stay unverified. */
+  nativeSession?: HookNativeSession;
   /** Optional remote name and URL/path as Git supplies them. */
   remote?: { name: string; location: string };
   /** All pushed ref updates in original order. */
@@ -141,6 +154,18 @@ export const HookActivationSchema = z
     manifestHash: z.string().regex(/^[a-f0-9]{64}$/),
     files: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)),
     executables: z.record(z.string(), z.string()),
+    /** Approved bindings by hook ID, so drift still enforces a removed or rebound hook (T13742). */
+    bindings: z
+      .record(
+        z.string(),
+        z.array(z.object({ source: HookSourceSchema, event: z.string().min(1).max(128) }).strict()),
+      )
+      .optional(),
+    /** SHA-256 of the serialized bindings; a mismatch treats them as absent (T13742). */
+    bindingsHash: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     activatedAt: z.string(),
   })
   .strict();
@@ -156,7 +181,7 @@ export const ProjectHooksLocalStateSchema = z
 /** Local activation settings stored independently of tracked project configuration. */
 export type ProjectHooksLocalState = z.infer<typeof ProjectHooksLocalStateSchema>;
 /** Bounded last execution metadata; contains no input or arbitrary output. */
-export interface HookExecutionReceipt {
+export interface HookExecutionReceipt extends Partial<HookNativeSession> {
   /** Receipt format version. */
   schemaVersion: 1;
   /** Activated source digest. */
@@ -174,6 +199,7 @@ export interface HookExecutionReceipt {
 export const HookExecutionReceiptSchema = z
   .object({
     schemaVersion: z.literal(1),
+    ...HookNativeSessionSchema.partial().shape,
     manifestHash: z.string().regex(/^[a-f0-9]{64}$/),
     source: HookSourceSchema,
     event: z.string().max(128),

@@ -46,7 +46,8 @@ function sandboxEnv(home: string): NodeJS.ProcessEnv {
   for (const [k, v] of Object.entries(process.env)) {
     if (!k.startsWith('CLEO_') && k !== 'VITEST' && !k.startsWith('VITEST_')) clean[k] = v;
   }
-  return { ...clean, CLEO_HOME: home, XDG_DATA_HOME: home };
+  // CLEO_STEWARD_UNIT_DISABLE: never install the machine's steward unit from a test (T14750).
+  return { ...clean, CLEO_HOME: home, XDG_DATA_HOME: home, CLEO_STEWARD_UNIT_DISABLE: '1' };
 }
 
 /** Run the built CLI synchronously in the sandbox project. */

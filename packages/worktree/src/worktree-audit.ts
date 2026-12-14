@@ -19,6 +19,7 @@
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { WorktreeLifecycleAction } from '@cleocode/contracts';
+import { canonicalizePath } from '@cleocode/paths';
 
 /** Relative path within the project root for the worktree lifecycle audit log. */
 export const WORKTREE_LIFECYCLE_AUDIT_FILE = '.cleo/audit/worktree-lifecycle.jsonl';
@@ -55,6 +56,10 @@ export interface WorktreeAuditPayload {
   agentId?: string;
   /** Free-form reason string (e.g. `pr-merged`, `idle-timeout`, `manual`). */
   reason?: string;
+  /** Base ref the branch was created from, as the caller named it (T14027). */
+  baseRef?: string;
+  /** Commit {@link baseRef} resolved to when the branch was created (T14027). */
+  baseSha?: string;
   /** Whether the action succeeded. */
   success: boolean;
   /** Error message when {@link success} is false. */
@@ -104,14 +109,25 @@ export function appendWorktreeAuditLog(
         ? auditLogPathOverride
         : join(projectRoot, WORKTREE_LIFECYCLE_AUDIT_FILE);
     mkdirSync(dirname(filePath), { recursive: true });
+    const ts = payload.timestamp ?? new Date().toISOString();
+    const agentId = payload.agentId ?? process.env['CLEO_AGENT_ID'] ?? 'cleo';
+    // T10861: `timestamp`, `actor` and `target` are the contract's
+    // WorktreeLifecycleAuditEntry fields, which core's writer emits; they sit
+    // beside this writer's legacy `ts`, `agentId` and `xdgPath`, so every row
+    // in the shared log satisfies the contract and existing readers still work.
     const record = {
-      ts: payload.timestamp ?? new Date().toISOString(),
+      ts,
+      timestamp: ts,
+      actor: agentId,
       action: payload.action,
+      target: payload.xdgPath,
       xdgPath: payload.xdgPath,
       ...(payload.taskId !== undefined ? { taskId: payload.taskId } : {}),
       ...(payload.branch !== undefined ? { branch: payload.branch } : {}),
-      agentId: payload.agentId ?? process.env['CLEO_AGENT_ID'] ?? 'cleo',
+      agentId,
       ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
+      ...(payload.baseRef !== undefined ? { baseRef: payload.baseRef } : {}),
+      ...(payload.baseSha !== undefined ? { baseSha: payload.baseSha } : {}),
       success: payload.success,
       ...(payload.error !== undefined ? { error: payload.error } : {}),
     };
@@ -119,6 +135,114 @@ export function appendWorktreeAuditLog(
   } catch {
     // Intentionally swallowed — audit writes must never block lifecycle ops.
   }
+}
+
+/**
+ * The newest successful lifecycle-audit row for `taskId` at `xdgPath` whose
+ * action is one of `actions`, or `null` (none, or an unreadable log).
+ */
+function findWorktreeAuditRow(
+  projectRoot: string,
+  taskId: string,
+  xdgPath: string,
+  actions: readonly WorktreeLifecycleAction[],
+): Partial<Record<'action' | 'taskId' | 'xdgPath' | 'target' | 'baseSha', string>> | null {
+  let lines: string[];
+  try {
+    lines = readFileSync(join(projectRoot, WORKTREE_LIFECYCLE_AUDIT_FILE), 'utf-8').split('\n');
+  } catch {
+    return null;
+  }
+  const wanted = canonicalizePath(xdgPath);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line?.includes(taskId) || !actions.some((a) => line.includes(`"${a}"`))) continue;
+    try {
+      const row = JSON.parse(line) as Partial<
+        Record<'action' | 'taskId' | 'xdgPath' | 'target' | 'baseSha', string>
+      > & { success?: boolean };
+      // `cleo worktree adopt` (core audit writer) records the path as `target`.
+      // Compared by realpath: a row recorded through a symlink (/tmp vs
+      // /private/tmp, a symlinked CLEO home) names the same worktree (T14054).
+      const rowPath = row.xdgPath ?? row.target;
+      if (
+        actions.includes(row.action as WorktreeLifecycleAction) &&
+        row.taskId === taskId &&
+        rowPath !== undefined &&
+        canonicalizePath(rowPath) === wanted &&
+        row.success !== false
+      ) {
+        return row;
+      }
+    } catch {
+      // A torn line is skipped; older entries still count.
+    }
+  }
+  return null;
+}
+
+/**
+ * The base commit recorded when a task's worktree branch was created: the
+ * `baseSha` of the newest `create` entry for `taskId` at `xdgPath` in the
+ * lifecycle audit log (T14027). `null` when none was recorded (a worktree
+ * created before bases were recorded, or an unreadable log).
+ *
+ * @param projectRoot - Absolute path to the CLEO project root.
+ * @param taskId - Task whose worktree is looked up.
+ * @param xdgPath - The task's canonical worktree path.
+ * @returns The recorded base sha, or `null`.
+ *
+ * @task T14027
+ */
+export function readRecordedWorktreeBase(
+  projectRoot: string,
+  taskId: string,
+  xdgPath: string,
+): string | null {
+  return findWorktreeAuditRow(projectRoot, taskId, xdgPath, ['create'])?.baseSha ?? null;
+}
+
+/**
+ * How CLEO provisioned the task's worktree at `xdgPath`: the action of the
+ * newest successful `create` or `adopt` lifecycle row, or `null` when there is
+ * none (T10871).
+ *
+ * @param projectRoot - Absolute path to the CLEO project root.
+ * @param taskId - Task whose worktree is looked up.
+ * @param xdgPath - The task's worktree path.
+ * @returns `'create'`, `'adopt'` or `null`.
+ *
+ * @task T10871
+ */
+export function readWorktreeProvisioning(
+  projectRoot: string,
+  taskId: string,
+  xdgPath: string,
+): 'create' | 'adopt' | null {
+  const action = findWorktreeAuditRow(projectRoot, taskId, xdgPath, ['create', 'adopt'])?.action;
+  return action === 'create' || action === 'adopt' ? action : null;
+}
+
+/**
+ * Whether CLEO provisioned the task's worktree at `xdgPath`: the lifecycle
+ * audit log records a `create` (new branch), or an `adopt` (an existing
+ * branch reused at spawn, or `cleo worktree adopt <path> --task-id <id>`) for
+ * it. A `task/<id>` branch made by hand has no such row, so completion never
+ * merges it (T14053).
+ *
+ * @param projectRoot - Absolute path to the CLEO project root.
+ * @param taskId - Task whose worktree is looked up.
+ * @param xdgPath - The task's canonical worktree path.
+ * @returns `true` when a provisioning row exists.
+ *
+ * @task T14053
+ */
+export function isCleoProvisionedWorktree(
+  projectRoot: string,
+  taskId: string,
+  xdgPath: string,
+): boolean {
+  return findWorktreeAuditRow(projectRoot, taskId, xdgPath, ['create', 'adopt']) !== null;
 }
 
 /**

@@ -10,9 +10,10 @@
  */
 
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type {
   AcceptanceGate,
   AcRow,
@@ -39,7 +40,11 @@ import {
   TYPED_GATE_BOOKKEEPING_MS,
   typedGateAdmissionMs,
 } from '../gate-runner.js';
-import { admissionCapacityBytes } from '../heavy-tool-env.js';
+import {
+  admissionCapacityBytes,
+  planHeavyToolEnv,
+  vitestWorkerCeiling,
+} from '../heavy-tool-env.js';
 import { acquireGlobalSlot } from '../tool-semaphore.js';
 
 // ─── Setup ────────────────────────────────────────────────────────────────
@@ -736,11 +741,576 @@ describe('minimum test count from a structured report (T12308)', () => {
   });
 });
 
+/**
+ * A structured report decides the verdict; the text heuristic never reads a
+ * test NAME (T13752). VidaPeps saw an 11/11 passing vitest-shaped run fail
+ * because a test was named "...activation failure diagnostics...".
+ */
+describe('structured counts decide the verdict over the text heuristic (T13752)', () => {
+  const names = [
+    'surfaces activation failure diagnostics',
+    'reports failing gates',
+    'throws Error: on a bad input',
+  ];
+  function fullReport(failed: number): string {
+    const assertions = names.map((fullName, i) => ({
+      fullName,
+      status: i < failed ? 'failed' : 'passed',
+    }));
+    return JSON.stringify({
+      numTotalTests: names.length,
+      numPassedTests: names.length - failed,
+      numFailedTests: failed,
+      numPendingTests: 0,
+      numTodoTests: 0,
+      numTotalTestSuites: 1,
+      numPassedTestSuites: failed > 0 ? 0 : 1,
+      numFailedTestSuites: failed > 0 ? 1 : 0,
+      numPendingTestSuites: 0,
+      success: failed === 0,
+      testResults: [
+        {
+          name: 'a.test.ts',
+          status: failed > 0 ? 'failed' : 'passed',
+          assertionResults: assertions,
+        },
+      ],
+    });
+  }
+  const run = async (stdout: string) =>
+    (
+      await runGates(
+        [
+          {
+            kind: 'test',
+            description: 'structured verdict',
+            command: process.execPath,
+            args: ['-e', `process.stdout.write(${JSON.stringify(stdout)})`],
+            expect: 'pass',
+          },
+        ],
+        { projectRoot },
+      )
+    )[0];
+
+  it('a passing report whose test names say failure passes', async () => {
+    const progress = names.map((n) => ` ✓ a.test.ts > ${n}`).join('\n');
+    const result = await run(`${progress}\n${fullReport(0)}`);
+    expect(result?.result, result?.errorMessage).toBe('pass');
+  });
+
+  it('a report counting a failed test fails on the counts even with exit 0', async () => {
+    const result = await run(fullReport(1));
+    expect(result?.result).toBe('fail');
+    expect(result?.errorMessage).toMatch(/Structured report counts 1 failing/);
+  });
+
+  it('with no report, passing-test lines naming failure do not fail the run', async () => {
+    const result = await run(
+      ' ✓ a.test.ts > reports failing gates\n ✓ a.test.ts > throws Error: on a bad input\n' +
+        'ok 3 - surfaces 2 failures\n      Tests  3 passed (3)',
+    );
+    expect(result?.result, result?.errorMessage).toBe('pass');
+  });
+
+  it.each([
+    ['a FAIL line', ' FAIL  a.test.ts > adds\n ✓ a.test.ts > other'],
+    ['TAP not ok', 'not ok 1 - adds\n# fail 1'],
+  ])('with no report, %s still fails', async (_label, out) => {
+    expect(outputReportsFailure(out)).toBe(true);
+  });
+});
+
+/**
+ * A minCount gate runs a non-runner command like any other and reads a count
+ * summary from its last stdout line (T13753). VidaPeps: a python wrapper
+ * printing `{"numPassedTests":13,...}` recorded exitCode null and no output.
+ */
+describe('minCount with a non-runner wrapper command (T13753)', () => {
+  const wrapper = (line: string, exit = 0) => ({
+    kind: 'test' as const,
+    description: 'wrapper with minCount',
+    command: process.execPath,
+    args: [
+      '-e',
+      `console.log('running wrapped suite'); console.log(${JSON.stringify(line)}); process.exit(${exit})`,
+    ],
+    expect: 'pass' as const,
+    minCount: 8,
+  });
+
+  it('passes on a count summary in the last stdout line', async () => {
+    const [result] = await runGates(
+      [wrapper(JSON.stringify({ numPassedTests: 13, numFailedTests: 0, numTotalTests: 13 }))],
+      { projectRoot },
+    );
+    expect(result?.result, result?.errorMessage).toBe('pass');
+    expect(result?.execution?.exitCode).toBe(0);
+  });
+
+  it('passes on a summary line after a pretty-printed report (T14061)', async () => {
+    const summary = JSON.stringify({
+      numPassedTests: 13,
+      numFailedTests: 0,
+      numTotalTests: 13,
+      success: true,
+    });
+    const gate = {
+      ...wrapper(summary),
+      args: [
+        '-e',
+        `console.log(JSON.stringify({ numPassedTests: 13, testResults: [] }, null, 2)); console.log(${JSON.stringify(summary)})`,
+      ],
+    };
+    const [result] = await runGates([gate], { projectRoot });
+    expect(result?.result, result?.errorMessage).toBe('pass');
+  });
+
+  it('fails a summary below the minimum', async () => {
+    const [result] = await runGates([wrapper(JSON.stringify({ numPassedTests: 5 }))], {
+      projectRoot,
+    });
+    expect(result?.result).toBe('fail');
+    expect(result?.errorMessage).toContain('below the required minimum of 8');
+  });
+
+  it('an unprovable count is an error that keeps the real run record', async () => {
+    const [result] = await runGates([wrapper('13 tests passed')], { projectRoot });
+    expect(result?.result).toBe('error');
+    expect(result?.errorMessage).toMatch(/minCount 8 cannot be proved/);
+    expect(result?.execution?.exitCode).toBe(0);
+    expect(result?.execution?.stdout).toContain('running wrapped suite');
+  });
+
+  it('a summary contradicting itself proves nothing', async () => {
+    const [result] = await runGates(
+      [wrapper(JSON.stringify({ numPassedTests: 13, numFailedTests: 0, numTotalTests: 2 }))],
+      { projectRoot },
+    );
+    expect(result?.result).toBe('error');
+  });
+});
+
+/**
+ * A JSON reporter redirected to a file (vitest `outputFile`, VidaPeps T2027:
+ * `.vitest/json/output.json`) still yields this run's counts, and only this
+ * run's: a report the run did not write is never read (T13782).
+ */
+describe('minCount reads a JSON report file this run wrote (T13782)', () => {
+  const rel = join('.vitest', 'json', 'output.json');
+  function report(passing: number, startTime: number): string {
+    return JSON.stringify({
+      startTime,
+      numTotalTests: passing,
+      numPassedTests: passing,
+      numFailedTests: 0,
+      numPendingTests: 0,
+      numTodoTests: 0,
+      numTotalTestSuites: 1,
+      numPassedTestSuites: 1,
+      numFailedTestSuites: 0,
+      numPendingTestSuites: 0,
+      success: true,
+      testResults: [
+        {
+          name: 'a.test.ts',
+          status: 'passed',
+          assertionResults: Array.from({ length: passing }, (_, i) => ({
+            fullName: `t${i}`,
+            status: 'passed',
+          })),
+        },
+      ],
+    });
+  }
+  /** A gate whose command writes `body()` (evaluated in the child) to `target`. */
+  const gate = (source: string, args: string[] = []) => ({
+    kind: 'test' as const,
+    description: 'vitest json redirected to a file',
+    command: process.execPath,
+    args: ['-e', source, ...args],
+    expect: 'pass' as const,
+    minCount: 3,
+  });
+  const writer = (target: string, startTime: string) =>
+    `const fs=require('node:fs');const p=require('node:path');const t=${target};` +
+    `fs.mkdirSync(p.dirname(t),{recursive:true});` +
+    `fs.writeFileSync(t, JSON.stringify(Object.assign(${report(3, 0)},{startTime:${startTime}})));`;
+
+  beforeEach(() => rm(join(projectRoot, '.vitest'), { recursive: true, force: true }));
+
+  it('passes on the redirected report the run wrote, with its counts', async () => {
+    const [result] = await runGates([gate(writer(JSON.stringify(rel), 'Date.now()'))], {
+      projectRoot,
+    });
+    expect(result?.result, result?.errorMessage).toBe('pass');
+  });
+
+  it('reads the file a --outputFile argument names', async () => {
+    const [result] = await runGates(
+      [
+        gate(writer('process.argv.at(-1).split("=")[1]', 'Date.now()'), [
+          '--',
+          '--outputFile=out/r.json',
+        ]),
+      ],
+      { projectRoot },
+    );
+    expect(result?.result, `${result?.errorMessage} ${result?.execution?.stderr}`).toBe('pass');
+  });
+
+  it('red: a report left by an earlier run is never read', async () => {
+    await mkdir(join(projectRoot, '.vitest', 'json'), { recursive: true });
+    await writeFile(join(projectRoot, rel), report(3, Date.now() - 60_000));
+    const [result] = await runGates([gate('process.exit(0)')], { projectRoot });
+    expect(result?.result).toBe('error');
+    expect(result?.errorMessage).toMatch(/minCount 3 cannot be proved/);
+  });
+
+  it('red: rewriting the same stale bytes does not make them this run\u2019s', async () => {
+    const stale = report(3, Date.now() - 60_000);
+    await mkdir(join(projectRoot, '.vitest', 'json'), { recursive: true });
+    await writeFile(join(projectRoot, rel), stale);
+    const [result] = await runGates(
+      [gate(`require('node:fs').writeFileSync(${JSON.stringify(rel)}, ${JSON.stringify(stale)})`)],
+      { projectRoot },
+    );
+    expect(result?.result).toBe('error');
+  });
+
+  it('red: a freshly copied report whose run started before this one is refused', async () => {
+    const [result] = await runGates([gate(writer(JSON.stringify(rel), 'Date.now() - 60000'))], {
+      projectRoot,
+    });
+    expect(result?.result).toBe('error');
+  });
+
+  /**
+   * vitest 5 behind `pnpm --filter <pkg> exec`: the report lands under the
+   * package (the child's cwd), and vitest names it on stdout (T13874).
+   */
+  const fromPackage = (dir: string, startTime: string) =>
+    `process.chdir(${JSON.stringify(dir)});` +
+    writer(`require('node:path').resolve(${JSON.stringify(rel)})`, startTime) +
+    `console.log('JSON report written to ' + t);`;
+
+  it('reads the report vitest wrote under the package it ran in (T13874)', async () => {
+    const pkg = join(projectRoot, 'lib', 'db');
+    await mkdir(pkg, { recursive: true });
+    try {
+      const [result] = await runGates([gate(fromPackage(pkg, 'Date.now()'))], { projectRoot });
+      expect(result?.result, result?.errorMessage).toBe('pass');
+    } finally {
+      await rm(join(projectRoot, 'lib'), { recursive: true, force: true });
+    }
+  });
+
+  it('red: an announced report from before the run is refused (T13874)', async () => {
+    const pkg = join(projectRoot, 'lib', 'db');
+    await mkdir(pkg, { recursive: true });
+    try {
+      const [result] = await runGates([gate(fromPackage(pkg, 'Date.now() - 60000'))], {
+        projectRoot,
+      });
+      expect(result?.result).toBe('error');
+    } finally {
+      await rm(join(projectRoot, 'lib'), { recursive: true, force: true });
+    }
+  });
+
+  it('red: an in-project symlink to a fresh report outside is never read (T13883)', async () => {
+    const outside = await mkdtemp(join(tmpdir(), 'cleo-gate-outside-'));
+    const link = join(projectRoot, 'lib', 'db', rel);
+    await mkdir(dirname(link), { recursive: true });
+    await symlink(join(outside, 'output.json'), link);
+    try {
+      const source =
+        writer(JSON.stringify(join(outside, 'output.json')), 'Date.now()') +
+        `console.log('JSON report written to ' + ${JSON.stringify(link)});`;
+      const [result] = await runGates([gate(source)], { projectRoot });
+      expect(result?.result).toBe('error');
+    } finally {
+      await rm(join(projectRoot, 'lib'), { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('red: an earlier fabricated announcement loses to the last one (T13883)', async () => {
+    const pkg = join(projectRoot, 'lib', 'db');
+    await mkdir(pkg, { recursive: true });
+    const fake = join(projectRoot, 'fake-report.json');
+    // The fabricated report proves 3; vitest's own (announced last) proves 1.
+    const source =
+      writer(JSON.stringify(fake), 'Date.now()') +
+      `console.log('JSON report written to ' + ${JSON.stringify(fake)});` +
+      `const real=${JSON.stringify(join(pkg, rel))};` +
+      `fs.mkdirSync(p.dirname(real),{recursive:true});` +
+      `fs.writeFileSync(real, JSON.stringify(Object.assign(${report(1, 0)},{startTime:Date.now()})));` +
+      `console.log('JSON report written to ' + real);`;
+    try {
+      const [result] = await runGates([gate(source)], { projectRoot });
+      expect(result?.result).toBe('fail');
+    } finally {
+      await rm(join(projectRoot, 'lib'), { recursive: true, force: true });
+      await rm(fake, { force: true });
+    }
+  });
+
+  it('red: an announced report outside the project is never read (T13874)', async () => {
+    const outside = await mkdtemp(join(tmpdir(), 'cleo-gate-outside-'));
+    try {
+      const [result] = await runGates([gate(fromPackage(outside, 'Date.now()'))], { projectRoot });
+      expect(result?.result).toBe('error');
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * node:test ships no JSON reporter, so a minCount gate on `node --test` or
+ * `tsx --test` was uncountable (T14051, VidaPeps). Its TAP output is counted
+ * from this run's own stdout: the top-level `1..N` plan plus the `# tests`,
+ * `# pass` and `# fail` summary. Fixtures are real Node 24.21 TAP output.
+ */
+describe('minCount counts node:test TAP output (T14051)', () => {
+  const fixture = (name: string) =>
+    fileURLToPath(new URL(`./fixtures/node24-tap/${name}.tap`, import.meta.url));
+  /** A gate replaying `tap` (fixture text) on stdout, then exiting `exit`. */
+  const replay = (tap: string, exit = 0, minCount = 2) => ({
+    kind: 'test' as const,
+    description: 'node:test TAP replay',
+    command: process.execPath,
+    args: ['-e', `process.stdout.write(${JSON.stringify(tap)}); process.exitCode = ${exit};`],
+    expect: 'pass' as const,
+    minCount,
+  });
+  const run = async (gate: TestGate) => (await runGates([gate], { projectRoot }))[0];
+
+  it('AC1: counts pass, fail and total from a passing node 24 run', async () => {
+    const result = await run(replay(await readFile(fixture('pass'), 'utf-8')));
+    expect(result?.result, result?.errorMessage).toBe('pass');
+  });
+
+  it('AC1: a count below minCount fails with the TAP pass count', async () => {
+    const result = await run(replay(await readFile(fixture('pass'), 'utf-8'), 0, 3));
+    expect(result?.result).toBe('fail');
+    expect(result?.errorMessage).toContain('counts 2 passing tests');
+  });
+
+  it('AC1: a failing node 24 run fails on its # fail count', async () => {
+    const result = await run(replay(await readFile(fixture('fail'), 'utf-8'), 0, 1));
+    expect(result?.result).toBe('fail');
+    expect(result?.errorMessage).toMatch(/Structured report counts 1 failing/);
+  });
+
+  it('AC1: counts a live node --test --test-reporter=tap run of this invocation', async () => {
+    const file = join(projectRoot, 'live.test.mjs');
+    await writeFile(
+      file,
+      "import { test } from 'node:test';\ntest('a', () => {});\ntest('b', () => {});\n",
+    );
+    try {
+      const result = await run({
+        ...replay(''),
+        args: ['--test', '--test-reporter=tap', file],
+      });
+      expect(result?.result, result?.errorMessage).toBe('pass');
+    } finally {
+      await rm(file, { force: true });
+    }
+  });
+
+  it('AC2: a node 24 run that matched zero tests is refused', async () => {
+    const result = await run(replay(await readFile(fixture('zero'), 'utf-8'), 0, 1));
+    expect(result?.result).toBe('error');
+    expect(result?.errorMessage).toContain('reports zero tests');
+  });
+
+  it('AC2: a bail-out is refused even with a summary', async () => {
+    const tap = (await readFile(fixture('pass'), 'utf-8')).replace(
+      '# Subtest: top level',
+      'Bail out! database unreachable\n# Subtest: top level',
+    );
+    const result = await run(replay(tap));
+    expect(result?.result).toBe('error');
+    expect(result?.errorMessage).toContain('Bail out!');
+  });
+
+  it('AC2: TAP cut off before its summary is refused', async () => {
+    const tap = (await readFile(fixture('pass'), 'utf-8')).split('# tests')[0]!;
+    const result = await run(replay(tap));
+    expect(result?.result).toBe('error');
+    expect(result?.errorMessage).toMatch(/no "# tests", "# pass" and "# fail" summary/);
+  });
+
+  it('AC2: summary lines a test printed before the plan cannot forge counts', async () => {
+    const tap = 'TAP version 13\n# tests 9\n# pass 9\n# fail 0\nok 1 - a\n';
+    const result = await run(replay(tap));
+    expect(result?.result).toBe('error');
+    expect(result?.errorMessage).toContain('no top-level 1..N plan');
+  });
+
+  it.each([
+    ['node --test', 'node', ['--test', 'a.test.mjs']],
+    ['pnpm exec tsx --test', 'pnpm', ['exec', 'tsx', '--test', 'a.test.ts']],
+  ])('AC3: the remediation for %s names --test-reporter=tap', async (_label, command, args) => {
+    const result = await run({
+      ...replay(''),
+      command: process.execPath,
+      args: ['-e', 'process.exit(0)', '--', command, ...args],
+    });
+    expect(result?.result).toBe('error');
+    expect(result?.errorMessage).toContain('--test-reporter=tap');
+    expect(result?.errorMessage).not.toContain('--reporter=json');
+  });
+});
+
+/**
+ * A report that parsed but failed schema validation was reported as "no
+ * machine-readable report" (T14060, VidaPeps): the refusal now names the
+ * candidate and its first failing rule, and documents the accepted shapes.
+ */
+describe('a refused report is named with its first failing rule (T14060)', () => {
+  const report = {
+    numTotalTests: 1,
+    numPassedTests: 1,
+    numFailedTests: 0,
+    numPendingTests: 0,
+    numTotalTestSuites: 1,
+    numPassedTestSuites: 1,
+    numFailedTestSuites: 0,
+    numPendingTestSuites: 0,
+    success: true,
+    testResults: [
+      {
+        name: 'a.test.ts',
+        status: 'passed',
+        assertionResults: [{ fullName: 'a', status: 'passed' }],
+      },
+    ],
+  };
+  const gate = (source: string) => ({
+    kind: 'test' as const,
+    description: 'refused report',
+    command: process.execPath,
+    args: ['-e', source],
+    expect: 'pass' as const,
+    minCount: 1,
+  });
+
+  it('AC1+AC3: a stdout report missing numTodoTests names that field', async () => {
+    const [result] = await runGates(
+      [gate(`console.log('RUN v4'); console.log(${JSON.stringify(JSON.stringify(report))})`)],
+      { projectRoot },
+    );
+    expect(result?.result).toBe('error');
+    expect(result?.errorMessage).toContain('a JSON report in its output');
+    expect(result?.errorMessage).toContain('numTodoTests');
+  });
+
+  it('AC1: a bare summary line failing its schema names the last stdout line', async () => {
+    const line = JSON.stringify({ numPassedTests: '7', success: true });
+    const [result] = await runGates([gate(`console.log(${JSON.stringify(line)})`)], {
+      projectRoot,
+    });
+    expect(result?.result).toBe('error');
+    expect(result?.errorMessage).toContain('the last stdout line is not a count summary');
+    expect(result?.errorMessage).toContain('numPassedTests');
+  });
+
+  it('AC1+AC3: a report file this run wrote names its path and numTodoTests', async () => {
+    const rel = join('.vitest', 'json', 'output.json');
+    await rm(join(projectRoot, '.vitest'), { recursive: true, force: true });
+    const source =
+      `const fs=require('node:fs');fs.mkdirSync(${JSON.stringify(dirname(rel))},{recursive:true});` +
+      `fs.writeFileSync(${JSON.stringify(rel)}, ${JSON.stringify(JSON.stringify(report))});`;
+    try {
+      const [result] = await runGates([gate(source)], { projectRoot });
+      expect(result?.result).toBe('error');
+      expect(result?.errorMessage).toContain(rel);
+      expect(result?.errorMessage).toContain('numTodoTests');
+    } finally {
+      await rm(join(projectRoot, '.vitest'), { recursive: true, force: true });
+    }
+  });
+
+  it('AC2: the remediation documents both shapes and the minimal summary line', async () => {
+    const [result] = await runGates([gate('process.exit(0)')], { projectRoot });
+    expect(result?.errorMessage).toContain('emitted no machine-readable test report');
+    expect(result?.errorMessage).toContain('a full Vitest/Jest JSON report');
+    expect(result?.errorMessage).toContain('{"numPassedTests":N}');
+  });
+});
+
+/**
+ * T14132: the shared reader (T14124) made the gate's in-output JSON search
+ * accept any counter summary, so a test printing `{"total":5,"passed":5}`
+ * could satisfy minCount. A summary counts only as the whole stdout or as the
+ * gate's own report file; a full vitest/jest report embedded in progress
+ * output still counts ("finds the report after the runner's progress output").
+ */
+describe('minCount refuses a counter summary embedded in output (T14132)', () => {
+  const gate = (source: string, minCount = 5) => ({
+    kind: 'test' as const,
+    description: 'embedded summary',
+    command: process.execPath,
+    args: ['-e', source],
+    expect: 'pass' as const,
+    minCount,
+  });
+  const summary = JSON.stringify({ total: 5, passed: 5, failed: 0, skipped: 0 });
+
+  it('a summary inside noisy output is refused, naming why', async () => {
+    const source = `console.log('RUN suite'); console.log(${JSON.stringify(summary)}); console.log('done');`;
+    const [result] = await runGates([gate(source)], { projectRoot });
+    expect(result?.result).toBe('error');
+    expect(result?.errorMessage).toContain('inside its output is not counted');
+    expect(result?.errorMessage).toContain("Make the summary the command's entire stdout");
+    expect(result?.errorMessage).toContain('--outputFile');
+  });
+
+  it('the same summary as the whole stdout counts', async () => {
+    const [result] = await runGates([gate(`process.stdout.write(${JSON.stringify(summary)});`)], {
+      projectRoot,
+    });
+    expect(result?.result, result?.errorMessage).toBe('pass');
+  });
+
+  it("the same summary in the gate's report file counts", async () => {
+    const rel = join('.vitest', 'json', 'output.json');
+    await rm(join(projectRoot, '.vitest'), { recursive: true, force: true });
+    const source =
+      `const fs=require('node:fs');fs.mkdirSync(${JSON.stringify(dirname(rel))},{recursive:true});` +
+      `fs.writeFileSync(${JSON.stringify(rel)}, ${JSON.stringify(summary)}); console.log('wrote it');`;
+    try {
+      const [result] = await runGates([gate(source)], { projectRoot });
+      expect(result?.result, result?.errorMessage).toBe('pass');
+    } finally {
+      await rm(join(projectRoot, '.vitest'), { recursive: true, force: true });
+    }
+  });
+});
+
 describe('gate runner immutable lifetime and bounded evidence', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
     _forceSystemdRunAvailable(undefined);
   });
+
+  async function observeCaptureStart() {
+    const capture = await import('../../resources/spawn-wrapper.js');
+    const original = capture.captureWrapped;
+    const started = Promise.withResolvers<void>();
+    const spy = vi.spyOn(capture, 'captureWrapped').mockImplementationOnce((...args) => {
+      const pending = original(...args);
+      started.resolve();
+      return pending;
+    });
+    return { started: started.promise, spy };
+  }
 
   function execution(options: Parameters<typeof createOperationExecutionContext>[1] = {}) {
     return createOperationExecutionContext(
@@ -755,12 +1325,161 @@ describe('gate runner immutable lifetime and bounded evidence', () => {
     );
   }
 
-  it('does not renew the shared deadline for subsequent gates', async () => {
+  it.each([
+    { budgetMs: 150, timeoutMs: 1_800_000, waitMs: 135 },
+    { budgetMs: 2_000, timeoutMs: 1_800_000, waitMs: 1_800 },
+    { budgetMs: 30_000, timeoutMs: 150, waitMs: 135 },
+    { budgetMs: 30_000, timeoutMs: 30_000, waitMs: 28_000 },
+    { budgetMs: 1, timeoutMs: 1, waitMs: 1 },
+  ])('bounds refused admission to $waitMs ms for a $budgetMs ms budget and $timeoutMs ms gate', async ({
+    budgetMs,
+    timeoutMs,
+    waitMs,
+  }) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const semaphore = await import('../tool-semaphore.js');
+    const refusal = new semaphore.AdmissionTimeoutError('lint', {
+      reason: 'memory budget is full',
+      retryAfterMs: 250,
+      memoryPressure: null,
+      ahead: 0,
+      holders: ['fixture holder'],
+    });
+    const acquire = vi.spyOn(semaphore, 'acquireGlobalSlot').mockRejectedValueOnce(refusal);
+    const capture = vi.spyOn(await import('../../resources/spawn-wrapper.js'), 'captureWrapped');
+    const context = execution({ budgetMs });
+    try {
+      const [result] = await runGates(
+        [
+          {
+            kind: 'command',
+            description: 'refused before launch',
+            cmd: process.execPath,
+            args: ['-e', 'process.exit(0)'],
+            timeoutMs,
+          },
+        ],
+        { projectRoot, execution: context },
+      );
+      expect(acquire).toHaveBeenCalledWith('lint', expect.objectContaining({ timeoutMs: waitMs }));
+      expect(result).toMatchObject({
+        result: 'error',
+        errorMessage: `E_GATE_ADMISSION_REFUSED: ${refusal.message}`,
+      });
+      expect(result?.execution).toBeUndefined();
+      expect(capture).not.toHaveBeenCalled();
+    } finally {
+      context.close();
+    }
+  });
+
+  /** Refusal whose wait runs its whole budget before the ledger gives up. */
+  async function refuseAfterFullWait() {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const semaphore = await import('../tool-semaphore.js');
+    const refusal = new semaphore.AdmissionTimeoutError('lint', {
+      reason: 'memory budget is full',
+      retryAfterMs: 250,
+      memoryPressure: null,
+      ahead: 0,
+      holders: ['fixture holder'],
+    });
+    const acquire = vi
+      .spyOn(semaphore, 'acquireGlobalSlot')
+      .mockImplementation(async (_canonical, opts) => {
+        vi.setSystemTime(Date.now() + (opts?.timeoutMs ?? 0));
+        throw refusal;
+      });
+    const capture = vi.spyOn(await import('../../resources/spawn-wrapper.js'), 'captureWrapped');
+    return { refusal, acquire, capture };
+  }
+
+  const lateGate = (description: string): AcceptanceGate => ({
+    kind: 'command',
+    description,
+    cmd: process.execPath,
+    args: ['-e', 'process.exit(0)'],
+    timeoutMs: 1_800_000,
+  });
+
+  it('keeps the batch reserve when a later gate in a batch is refused admission (T14536)', async () => {
+    const { refusal, acquire, capture } = await refuseAfterFullWait();
+    const context = execution({ budgetMs: 30_000 });
+    try {
+      const results = await runGates([lateGate('first'), lateGate('second')], {
+        projectRoot,
+        execution: context,
+      });
+      // T14534's per-call 10% reserve shrank to [27000, 2700], leaving 300 ms.
+      expect(acquire.mock.calls.map(([, opts]) => opts?.timeoutMs)).toEqual([28_000, 0]);
+      expect(results.map((result) => result.errorMessage)).toEqual([
+        `E_GATE_ADMISSION_REFUSED: ${refusal.message}`,
+        `E_GATE_ADMISSION_REFUSED: ${refusal.message}`,
+      ]);
+      expect(capture).not.toHaveBeenCalled();
+      expect(context.deadlineAt - Date.now()).toBeGreaterThanOrEqual(TYPED_GATE_BOOKKEEPING_MS);
+      expect(() => context.assertActive()).not.toThrow();
+    } finally {
+      context.close();
+    }
+  });
+
+  it('runTaskGates fixes one reserve for every gate it runs (T14536)', async () => {
+    const { refusal, acquire, capture } = await refuseAfterFullWait();
+    const task: Task = {
+      id: 'T14536',
+      title: 'late admission',
+      description: 'two gates refused admission under one shared deadline',
+      status: 'active',
+      type: 'task',
+      priority: 'medium',
+      createdAt: '2026-11-13T00:00:00.000Z',
+      acceptance: [lateGate('first'), lateGate('second')],
+    };
+    const rows: AcRow[] = buildFreshAcRows(task.id, task.acceptance).map((row) => ({
+      ...row,
+      kind: row.kind ?? 'text',
+      sourceKey: row.sourceKey ?? '',
+      projection: row.projection ?? 'legacy',
+      targetTaskId: row.targetTaskId ?? null,
+      contentHash: row.contentHash ?? null,
+      createdAt: task.createdAt,
+      updatedAt: null,
+    }));
+    const context = createOperationExecutionContext(
+      {
+        projectId: 'gate-fixture',
+        projectRoot,
+        actor: 'gate-test',
+        operation: 'check.gate.verify',
+        idempotencyKey: 'gate-fixture-late-admission',
+      },
+      { budgetMs: 30_000 },
+    );
+    try {
+      const results = await runTaskGates(task, rows, { execution: context });
+      expect(acquire.mock.calls.map(([, opts]) => opts?.timeoutMs)).toEqual([28_000, 0]);
+      expect(results.map((result) => result.errorMessage)).toEqual([
+        `E_GATE_ADMISSION_REFUSED: ${refusal.message}`,
+        `E_GATE_ADMISSION_REFUSED: ${refusal.message}`,
+      ]);
+      expect(capture).not.toHaveBeenCalled();
+      expect(context.deadlineAt - Date.now()).toBeGreaterThanOrEqual(TYPED_GATE_BOOKKEEPING_MS);
+      expect(() => context.assertActive()).not.toThrow();
+    } finally {
+      context.close();
+    }
+  });
+
+  it('does not renew the shared deadline for subsequent gates', { repeats: 29 }, async () => {
     _forceSystemdRunAvailable(false);
+    // Exercise interruption during capture, after worktree resolution and resource admission.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const capture = await observeCaptureStart();
     const context = execution({ budgetMs: 150 });
     const marker = join(projectRoot, 'late-deadline-marker');
     try {
-      const results = await runGates(
+      const pending = runGates(
         [
           {
             kind: 'command',
@@ -779,8 +1498,13 @@ describe('gate runner immutable lifetime and bounded evidence', () => {
         ],
         { projectRoot, execution: context },
       );
+      await Promise.race([capture.started, pending]);
+      vi.setSystemTime(context.deadlineAt);
+      expect(context.remainingMs()).toBe(0);
+      const results = await pending;
       expect(results.map((result) => result.result)).toEqual(['error', 'error']);
       expect(results[0]?.execution?.stopped).toBe('deadline');
+      expect(capture.spy).toHaveBeenCalledTimes(1);
       await expect(readFile(marker)).rejects.toMatchObject({ code: 'ENOENT' });
     } finally {
       context.close();
@@ -808,13 +1532,14 @@ describe('gate runner immutable lifetime and bounded evidence', () => {
     }
   });
 
-  it('retains cancellation as interruption and prevents later gates', async () => {
+  it('retains cancellation as interruption and prevents later gates', { repeats: 29 }, async () => {
     _forceSystemdRunAvailable(false);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const capture = await observeCaptureStart();
     const controller = new AbortController();
     const context = execution({ budgetMs: 2000, signal: controller.signal });
-    const timer = setTimeout(() => controller.abort(new Error('fixture cancellation')), 100);
     try {
-      const results = await runGates(
+      const pending = runGates(
         [
           {
             kind: 'command',
@@ -826,10 +1551,13 @@ describe('gate runner immutable lifetime and bounded evidence', () => {
         ],
         { projectRoot, execution: context },
       );
+      await Promise.race([capture.started, pending]);
+      controller.abort(new Error('fixture cancellation'));
+      const results = await pending;
       expect(results.map((result) => result.result)).toEqual(['error', 'error']);
       expect(results[0]?.execution?.stopped).toBe('cancelled');
+      expect(capture.spy).toHaveBeenCalledTimes(1);
     } finally {
-      clearTimeout(timer);
       context.close();
     }
   });
@@ -1261,6 +1989,59 @@ describe('task-bound explicit gate verification (T12292)', () => {
     }
   });
 
+  it('T14063: a receipt recorded before T14063 still revalidates from its own environment', async () => {
+    const script = 'legacy-receipt.mjs';
+    await writeFile(join(projectRoot, script), 'process.exit(0);');
+    const { task, rows } = taskAndRows(script);
+    const execution = admitted();
+    try {
+      const options = { execution, env: { PATH: process.env.PATH, PROOF_ENV: 'original' } };
+      const results = await runTaskGates(task, rows, options);
+      // The 2026.10.24 wire format, pinned: the hashed entries plus the whole
+      // PATH, no executable, no per-key digests.
+      const legacy = (env: NodeJS.ProcessEnv): typeof results => {
+        return results.map((result) => {
+          const invocation = result.binding?.invocation;
+          if (!invocation) return result;
+          const argv = [invocation.command, ...invocation.args];
+          const heavy = planHeavyToolEnv(
+            'test',
+            env,
+            undefined,
+            vitestWorkerCeiling(invocation.cwd, argv) ?? undefined,
+          ).overlay;
+          const effective: NodeJS.ProcessEnv = { ...env, ...heavy };
+          const keys = new Set(['PATH', 'NODE_OPTIONS', 'CI', 'LANG', ...Object.keys(heavy)]);
+          const environmentHash = createHash('sha256')
+            .update(
+              JSON.stringify(
+                Object.entries(effective)
+                  .filter(([k, v]) => v !== undefined && (keys.has(k) || k.startsWith('LC_')))
+                  .sort(([a], [b]) => a.localeCompare(b)),
+              ),
+            )
+            .digest('hex');
+          const { command, args, cwd } = invocation;
+          return {
+            ...result,
+            binding: { ...result.binding!, invocation: { command, args, cwd, environmentHash } },
+          };
+        });
+      };
+      await expect(
+        revalidateTaskGateResults(task, rows, legacy(options.env), options),
+      ).resolves.toBeUndefined();
+      await expect(
+        revalidateTaskGateResults(task, rows, legacy(options.env), {
+          ...options,
+          env: { ...options.env, PATH: `${options.env.PATH}:/changed` },
+        }),
+      ).rejects.toThrow('environment changed (verified before T14063');
+    } finally {
+      execution.close();
+    }
+  });
+
   it('does not launch with incoherent JSON/AC rows, missing context or mismatched project', async () => {
     const { task, rows } = taskAndRows('must-not-run.mjs');
     const execution = admitted();
@@ -1285,12 +2066,20 @@ describe('task-bound explicit gate verification (T12292)', () => {
     try {
       const options = { execution, env: { PATH: process.env.PATH, PROOF_ENV: 'original' } };
       const results = await runTaskGates(task, rows, options);
+      // T14063: PATH is not hashed wholesale; the executable it resolves is.
       await expect(
         revalidateTaskGateResults(task, rows, results, {
           ...options,
-          env: { ...options.env, PROOF_ENV: 'changed' },
+          env: { ...options.env, PATH: `${options.env.PATH}:/changed` },
         }),
-      ).rejects.toThrow('environment changed');
+      ).resolves.toBeUndefined();
+      // T14034: only hashed keys count; T14063: the refusal names them.
+      await expect(
+        revalidateTaskGateResults(task, rows, results, {
+          ...options,
+          env: { ...options.env, LANG: 'C' },
+        }),
+      ).rejects.toThrow('environment changed (LANG) since verification');
       await expect(
         revalidateTaskGateResults(task, rows, [...results, ...results], options),
       ).rejects.toThrow('unique verified');
@@ -1377,7 +2166,7 @@ describe('task-bound explicit gate verification (T12292)', () => {
       expect(results).toHaveLength(2);
       expect(results[0]).toMatchObject({ index: 1, result: 'pass' });
       expect(results[1]).toMatchObject({ index: 2, result: 'error', checkedBy: 'bound-agent' });
-      expect(results[1]!.errorMessage).toMatch(/shell syntax \(&\).*sh -c/);
+      expect(results[1]!.errorMessage).toMatch(/shell syntax \(&&\).*sh -c/);
       expect(results[1]!.binding).toBeDefined();
       expect(results[1]!.binding!.invocation).toBeUndefined();
       // The recorded batch persists: revalidation and the receipt accept it.
@@ -1770,7 +2559,9 @@ describe('typed process gates admit through the machine ledger (T13573)', () => 
         ([result]) => result?.errorMessage ?? result?.result ?? '',
         (error: Error) => error.message,
       );
-      expect(outcome).toMatch(/Timed out waiting for admission of a 'test' run/);
+      expect(outcome).toMatch(
+        /^E_GATE_ADMISSION_REFUSED: Timed out waiting for admission of a 'test' run/,
+      );
       await expect(readFile(marker, 'utf8')).rejects.toThrow();
     } finally {
       await holder();

@@ -572,13 +572,13 @@ describe('releasePlan — hooks-v1 gate opened by source (T13555)', () => {
     });
   });
 
-  it('parses the real release-gate.ts: hooks-v1 unreleased and hooksV1Released found', () => {
+  it('parses the real release-gate.ts: hooks-v1 released (T13776) and hooksV1Released found', () => {
     const real = readFileSync(
       fileURLToPath(new URL('../../hooks/release-gate.ts', import.meta.url)),
       'utf-8',
     );
     const shape = parseHooksV1Gate(real);
-    expect(shape.unreleased).toBe(true);
+    expect(shape.unreleased).toBe(false);
     expect(shape.released).toMatch(/^export function hooksV1Released\(/);
   });
 
@@ -686,6 +686,23 @@ describe('releasePlan — a shipped version is immutable (T13619)', () => {
       projectRoot: testDir,
     });
     expect(result.success).toBe(true);
+  });
+
+  it('a row synced from another device keeps its id; the upsert hands that id to the changesets (T12914)', async () => {
+    await seedEpicWithChildren('T9999', 1);
+    const result = await releasePlan({
+      version: 'v2026.6.0',
+      epicId: 'T9999',
+      channel: 'latest',
+      scheme: 'calver',
+      projectRoot: testDir,
+    });
+    if (!result.success) throw new Error('unreachable');
+    const plan = parseReleasePlan(JSON.parse(readFileSync(result.data.planPath, 'utf-8')));
+    // A release received by sync takes its uid as its local id.
+    const db = await getDb(testDir);
+    await db.update(schema.releases).set({ id: 'uid-from-peer', status: 'planned' }).run();
+    expect(await planInternals.upsertReleasesRow(plan, 'latest', testDir)).toBe('uid-from-peer');
   });
 });
 
@@ -831,6 +848,67 @@ describe('releasePlan — error envelopes', () => {
     if (result.success) throw new Error('unreachable');
     expect(result.error.code).toBe(E_EVIDENCE_INSUFFICIENT);
     expect(result.error.details).toBeDefined();
+  });
+
+  it('T14001: a spike whose implemented evidence touches code still owes testsPassed', async () => {
+    writeFileSync(
+      join(testDir, '.cleo', 'config.json'),
+      JSON.stringify({
+        enforcement: { session: { requiredForMutate: false } },
+        lifecycle: { mode: 'off' },
+        verification: { enabled: true, requiredGates: ['implemented', 'testsPassed'] },
+      }),
+    );
+    const accessor = await createSqliteDataAccessor(testDir);
+    try {
+      await accessor.setMetaValue('schema_version', '2.10.0');
+      await accessor.upsertSingleTask(makeTask({ id: 'T9999', type: 'epic', title: 'Epic' }));
+      const implementedOnly = (id: string, path: string) =>
+        makeTask({
+          id,
+          parentId: 'T9999',
+          status: 'active',
+          kind: 'spike',
+          verification: {
+            passed: true,
+            round: 1,
+            gates: { implemented: true },
+            evidence: {
+              implemented: {
+                atoms: [{ kind: 'files', files: [{ path, sha256: 'f'.repeat(64) }] }],
+                capturedAt: new Date().toISOString(),
+                capturedBy: 'test-agent',
+              },
+            },
+            lastAgent: null,
+            lastUpdated: new Date().toISOString(),
+            failureLog: [],
+          },
+        });
+      await accessor.upsertSingleTask(implementedOnly('T10003', 'src/x.ts'));
+      await accessor.upsertSingleTask(implementedOnly('T10004', 'docs/findings.md'));
+    } finally {
+      await accessor.close();
+    }
+    // An origin default branch to search: without one a non-code task fails closed.
+    execFileSync('git', ['-C', testDir, 'commit', '-q', '--allow-empty', '-m', 'init']);
+    execFileSync('git', ['-C', testDir, 'update-ref', 'refs/remotes/origin/main', 'HEAD']);
+    const result = await releasePlan({
+      version: 'v2026.6.0',
+      epicId: 'T9999',
+      channel: 'latest',
+      scheme: 'calver',
+      projectRoot: testDir,
+    });
+    expect(result.success).toBe(false);
+    if (result.success) throw new Error('unreachable');
+    const details = result.error.details as {
+      tasks: Array<{ id: string; missingGates: string[] }>;
+    };
+    // The code-touching spike blocks on testsPassed; the doc-only spike does not.
+    expect(details.tasks).toEqual([
+      expect.objectContaining({ id: 'T10003', missingGates: ['testsPassed'] }),
+    ]);
   });
 
   it('refuses when a task carries atoms but its implemented gate is false (T12359)', async () => {

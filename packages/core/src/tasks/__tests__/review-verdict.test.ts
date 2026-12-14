@@ -1,0 +1,1203 @@
+/**
+ * Independent per-AC review (T14122): the packet withholds the author's
+ * account, a verdict is refused from an author or on a moved head, and the
+ * judgement names missing, unmet and stale criteria.
+ *
+ * GitHub is a stub; the task store is a real temp store.
+ *
+ * @task T14122
+ */
+
+import { randomUUID } from 'node:crypto';
+import type { ReviewVerdict, Task } from '@cleocode/contracts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  BOUND_TEST_SESSION_ID,
+  bindTestSession,
+  createTestDb,
+  seedTasks,
+  type TestDbEnv,
+} from '../../store/__tests__/test-db-helper.js';
+import { addTask } from '../add.js';
+import { checkPrTaskLinkage, reviewedDirectiveLinkage } from '../evidence.js';
+import { approvePr } from '../review-approve.js';
+import {
+  acTextSha256,
+  buildReviewPacket,
+  canonicalDiff,
+  checkPrReviews,
+  ghReviewDeps,
+  judgeReviewVerdicts,
+  type ReviewDeps,
+  recordReviewVerdict,
+  reviewAuthors,
+  reviewVerdictsFor,
+  withholdDiffPaths,
+} from '../review-verdict.js';
+
+const HEAD = 'a'.repeat(40);
+const NEXT = 'b'.repeat(40);
+
+/** A diff that implements AC1 (a limit option) and not AC2 (an error on a negative limit). */
+const DIFF = [
+  'diff --git a/src/list.ts b/src/list.ts',
+  '--- a/src/list.ts',
+  '+++ b/src/list.ts',
+  '@@ -1,3 +1,4 @@',
+  ' export function list(items: string[], opts: { limit?: number } = {}) {',
+  '-  return items;',
+  '+  return opts.limit === undefined ? items : items.slice(0, opts.limit);',
+  ' }',
+  'diff --git a/.changeset/list-limit.md b/.changeset/list-limit.md',
+  '--- /dev/null',
+  '+++ b/.changeset/list-limit.md',
+  '@@ -0,0 +1,2 @@',
+  '+Closes: T001 AC1,AC2',
+  '+Adds --limit and rejects a negative limit.',
+  '',
+].join('\n');
+
+function stubGh(heads: string[], diff = DIFF, commits: string[] = []): ReviewDeps {
+  let i = 0;
+  return {
+    prHead: async () => heads[Math.min(i++, heads.length - 1)] ?? null,
+    prDiff: async () => diff,
+    prCommitMessages: async () => commits,
+  };
+}
+
+let env: TestDbEnv;
+
+beforeEach(async () => {
+  env = await createTestDb();
+  await seedTasks(env.accessor, [
+    {
+      id: 'T001',
+      title: 'list --limit',
+      type: 'task',
+      // T14268: not in progress until an author starts it (a seeded `active` carries a lease).
+      status: 'pending',
+      priority: 'medium',
+      createdAt: new Date().toISOString(),
+    },
+  ]);
+  await env.accessor.transaction(async (tx) => {
+    await tx.insertAcRows(
+      [
+        'list accepts a limit option and returns at most that many items',
+        'a negative limit is rejected with E_VALIDATION',
+      ].map((text, i) => ({
+        id: randomUUID(),
+        taskId: 'T001',
+        ordinal: i + 1,
+        text,
+        kind: 'text' as const,
+        sourceKey: `direct:${i + 1}`,
+        targetTaskId: null,
+        projection: 'legacy',
+      })),
+    );
+  });
+});
+
+afterEach(async () => {
+  await env.cleanup();
+  vi.unstubAllEnvs();
+});
+
+describe('the review packet (T14122)', () => {
+  it('carries the diff and the criteria only: no changeset, PR body or Closes: line', async () => {
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    expect(packet).toMatchObject({
+      prNumber: 7,
+      headSha: HEAD,
+      taskId: 'T001',
+      acs: [
+        { alias: 'AC1', text: 'list accepts a limit option and returns at most that many items' },
+        { alias: 'AC2', text: 'a negative limit is rejected with E_VALIDATION' },
+      ],
+      withheldPaths: ['.changeset/list-limit.md'],
+    });
+    expect(packet.diff).toContain('opts.limit');
+    expect(JSON.stringify(packet)).not.toMatch(/Closes:|rejects a negative limit/);
+    expect(packet.packetSha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('refuses a head that moved while the diff was read', async () => {
+    await expect(buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD, NEXT]))).rejects.toThrow(
+      /moved from aaaaaaa to bbbbbbb/,
+    );
+  });
+
+  it('a diff carrying terminal escapes builds a stable packet with no raw escape byte (T14328)', async () => {
+    const escaped = DIFF.replace(
+      '+  return opts.limit',
+      '+  // \u001b[31mred\u001b[0m in a CI log fixture\n+  return opts.limit',
+    );
+    const first = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD], escaped));
+    const again = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD], escaped));
+    expect(first.diff).not.toContain('\u001b');
+    expect(first.diff).toContain('\\x1b[31mred\\x1b[0m');
+    expect(again.packetSha256).toBe(first.packetSha256);
+  });
+
+  it("gh is asked for the diff verbatim, and a gh failure reports gh's own error (T14328)", async () => {
+    const calls: string[][] = [];
+    const ok = ghReviewDeps((args) => {
+      calls.push(args);
+      return args[1] === 'view' ? `${HEAD}\n` : DIFF;
+    });
+    await buildReviewPacket(env.tempDir, 7, 'T001', ok);
+    expect(calls.find((a) => a[1] === 'diff')).toEqual([
+      'pr',
+      'diff',
+      '7',
+      '--color',
+      'never',
+      '--allow-escape-sequences',
+    ]);
+    const failing = ghReviewDeps(() => {
+      throw Object.assign(new Error('Command failed: gh pr view 7'), {
+        stderr:
+          'GraphQL: Could not resolve to a PullRequest with the number of 7. (repository.pullRequest)\n',
+      });
+    });
+    await expect(buildReviewPacket(env.tempDir, 7, 'T001', failing)).rejects.toThrow(
+      /gh pr view 7 failed: GraphQL: Could not resolve to a PullRequest/,
+    );
+  });
+
+  it('two diffs differing only in index-line abbreviation length hash to the same packet (T14325)', async () => {
+    const abbreviated = (len: number): string =>
+      DIFF.replace(
+        '--- a/src/list.ts',
+        `index ${'1a2b3c4d5e6f'.slice(0, len)}..${'6f5e4d3c2b1a'.slice(0, len)} 100644\n--- a/src/list.ts`,
+      );
+    const ten = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD], abbreviated(10)));
+    const nine = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD], abbreviated(9)));
+    expect(nine.packetSha256).toBe(ten.packetSha256);
+    expect(ten.diff).toContain('index 100644\n--- a/src/list.ts');
+    expect(canonicalDiff('index 1a2b3c4..6f5e4d3\n')).toBe('index\n');
+    // A real change still moves the packet.
+    const changed = await buildReviewPacket(
+      env.tempDir,
+      7,
+      'T001',
+      stubGh([HEAD], abbreviated(10).replace('items.slice(0, opts.limit)', 'items')),
+    );
+    expect(changed.packetSha256).not.toBe(ten.packetSha256);
+  });
+
+  it('withholdDiffPaths keeps every other file whole', () => {
+    const { diff, withheldPaths } = withholdDiffPaths(DIFF);
+    expect(withheldPaths).toEqual(['.changeset/list-limit.md']);
+    expect(diff.startsWith('diff --git a/src/list.ts')).toBe(true);
+    expect(diff).not.toContain('.changeset');
+  });
+});
+
+describe('recording a verdict (T14122)', () => {
+  const record = async (
+    over: Partial<Parameters<typeof recordReviewVerdict>[1]> = {},
+    heads = [HEAD],
+  ): Promise<ReviewVerdict> => {
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    return recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac: 'AC2',
+        verdict: 'unmet',
+        reason: 'The diff never checks for a negative limit.',
+        packetSha256: packet.packetSha256,
+        ...over,
+      },
+      { deps: stubGh(heads) },
+    );
+  };
+
+  it('a verdict on a packet fetched seconds earlier is not stale when only the index abbreviation changed (T14325)', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    const withIndex = (ids: string): string =>
+      DIFF.replace('--- a/src/list.ts', `index ${ids} 100644\n--- a/src/list.ts`);
+    const packet = await buildReviewPacket(
+      env.tempDir,
+      7,
+      'T001',
+      stubGh([HEAD], withIndex('1a2b3c4d5e..6f5e4d3c2b')),
+    );
+    const v = await recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac: 'AC2',
+        verdict: 'unmet',
+        reason: 'The diff never checks for a negative limit.',
+        packetSha256: packet.packetSha256,
+      },
+      { deps: stubGh([HEAD], withIndex('1a2b3c4d5..6f5e4d3c2')) },
+    );
+    expect(v).toMatchObject({ headSha: HEAD, verdict: 'unmet' });
+  });
+
+  it('records an unmet verdict under the reviewer’s session, bound to the head, with the authors', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    const v = await record();
+    expect(v).toMatchObject({
+      taskId: 'T001',
+      ac: 'AC2',
+      prNumber: 7,
+      headSha: HEAD,
+      verdict: 'unmet',
+      reviewer: { sessionId: BOUND_TEST_SESSION_ID, agentId: 'agent-reviewer' },
+    });
+    expect(v.authors.sessionIds).toContain('ses_author');
+    expect(v.authors.agentIds).toEqual(['agent-author']);
+    // T14259: the verdict binds the criterion text it judged.
+    expect(v.acTextSha256).toBe(acTextSha256('a negative limit is rejected with E_VALIDATION'));
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([v]);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 8)).toEqual([]);
+  });
+
+  it('refuses the author as reviewer, by session or by agent id', async () => {
+    await bindTestSession(env);
+    await env.accessor.claimTask('T001', {
+      sessionId: BOUND_TEST_SESSION_ID,
+      agentId: null,
+      mode: 'acquire',
+    });
+    await expect(record()).rejects.toThrow(/is an author of T001/);
+    await env.accessor.unclaimTask('T001', { sessionId: BOUND_TEST_SESSION_ID });
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-x',
+      mode: 'acquire',
+    });
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-x');
+    await expect(record()).rejects.toThrow(/agent agent-x\) is an author of T001/);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
+  });
+
+  it('refuses a task with no recorded author, and an unbound reviewer', async () => {
+    await bindTestSession(env);
+    await expect(record()).rejects.toThrow(/has no recorded author/);
+    vi.stubEnv('CLEO_SESSION_ID', '');
+    await expect(record()).rejects.toThrow(/reviewer’s own CLEO session/);
+  });
+
+  describe('authors are claimants and commit trailers, never the filer (T14718)', () => {
+    /** File a task through `cleo add` under `session` and `agent`. */
+    const file = async (session: string, agent: string): Promise<string> => {
+      await bindTestSession(env, session);
+      vi.stubEnv('CLEO_AGENT_ID', agent);
+      const { task } = await addTask(
+        {
+          title: `Filed by ${agent}`,
+          description: `A task ${agent} files for someone else to deliver`,
+          acceptance: ['the fix ships'],
+          skipContainmentInvariant: true,
+        },
+        env.tempDir,
+        env.accessor,
+      );
+      // The filer is kept as provenance, and on the creation audit row.
+      expect(task.provenance).toEqual({ createdBy: agent, modifiedBy: null, sessionId: session });
+      const created = await env.accessor.queryAuditLog({
+        taskIds: [task.id],
+        actions: ['task_created'],
+      });
+      expect(created.map((r) => r.sessionId)).toEqual([session]);
+      return task.id;
+    };
+    /** Record a verdict on AC1 as `session`/`agent`, the PR's commits carrying `commits`. */
+    const verdictAs = async (
+      taskId: string,
+      session: string,
+      agent: string,
+      commits: string[] = [],
+    ): Promise<ReviewVerdict> => {
+      await bindTestSession(env, session);
+      vi.stubEnv('CLEO_AGENT_ID', agent);
+      const deps = stubGh([HEAD], DIFF, commits);
+      const packet = await buildReviewPacket(env.tempDir, 7, taskId, deps);
+      return recordReviewVerdict(
+        env.tempDir,
+        {
+          prNumber: 7,
+          taskId,
+          ac: 'AC1',
+          verdict: 'met',
+          reason: 'The diff ships the fix.',
+          packetSha256: packet.packetSha256,
+        },
+        { deps },
+      );
+    };
+    const workerCommit = 'fix: T9 the fix\n\nCleo-Session: ses_worker\nCleo-Agent: agent-worker';
+
+    it('(i) the lead files, a worker claims and implements, the lead records the verdict: allowed', async () => {
+      const id = await file('ses_lead', 'lead');
+      await env.accessor.claimTask(id, {
+        sessionId: 'ses_worker',
+        agentId: 'agent-worker',
+        mode: 'acquire',
+      });
+      const v = await verdictAs(id, 'ses_lead', 'lead', [workerCommit]);
+      expect(v.reviewer).toEqual({ sessionId: 'ses_lead', agentId: 'lead' });
+      expect(v.authors).toEqual({ sessionIds: ['ses_worker'], agentIds: ['agent-worker'] });
+    });
+
+    it('(ii) a coordinator files, an unclaimed worker implements and pushes: the worker is the author and its own verdict is refused', async () => {
+      const id = await file('ses_coordinator', 'coordinator');
+      await expect(verdictAs(id, 'ses_worker', 'agent-worker', [workerCommit])).rejects.toThrow(
+        /is an author of/,
+      );
+      // From another session, the worker's agent id still names it.
+      await expect(verdictAs(id, 'ses_other', 'agent-worker', [workerCommit])).rejects.toThrow(
+        /agent agent-worker\) is an author of/,
+      );
+      const v = await verdictAs(id, 'ses_reviewer', 'agent-reviewer', [workerCommit]);
+      expect(v.authors).toEqual({ sessionIds: ['ses_worker'], agentIds: ['agent-worker'] });
+      expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([v]);
+    });
+
+    it('(iii) the implementer verdicts its own claimed task: refused', async () => {
+      const id = await file('ses_lead', 'lead');
+      await env.accessor.claimTask(id, {
+        sessionId: 'ses_worker',
+        agentId: 'agent-worker',
+        mode: 'acquire',
+      });
+      await expect(verdictAs(id, 'ses_worker', 'agent-worker')).rejects.toThrow(/is an author of/);
+      expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
+    });
+
+    it('the filer alone is no author: with no claim and no trailer the verdict is refused with the cleo claim fix', async () => {
+      const id = await file('ses_sweep', 'cleo');
+      const refused = await verdictAs(id, 'ses_reviewer', 'agent-reviewer').catch(
+        (err: unknown) => err,
+      );
+      expect(String(refused)).toMatch(/has no recorded author/);
+      expect(refused).toMatchObject({ fix: expect.stringContaining(`\`cleo claim ${id}\``) });
+    });
+
+    it('a PR whose commits cannot be read is refused', async () => {
+      const id = await file('ses_lead', 'lead');
+      await env.accessor.claimTask(id, { sessionId: 'ses_worker', agentId: null, mode: 'acquire' });
+      await bindTestSession(env, 'ses_reviewer');
+      const deps: ReviewDeps = { ...stubGh([HEAD]), prCommitMessages: async () => null };
+      const packet = await buildReviewPacket(env.tempDir, 7, id, deps);
+      await expect(
+        recordReviewVerdict(
+          env.tempDir,
+          {
+            prNumber: 7,
+            taskId: id,
+            ac: 'AC1',
+            verdict: 'met',
+            reason: 'ok',
+            packetSha256: packet.packetSha256,
+          },
+          { deps },
+        ),
+      ).rejects.toThrow(/commits of PR #7 could not be read/);
+    });
+  });
+
+  it('the no-author fix runs as written: the delivering session claims a BLOCKED task, then the reviewer records (T14300)', async () => {
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    await env.accessor.updateTaskFields('T001', { status: 'blocked' });
+    const refused = await record().catch((err: unknown) => err);
+    expect(refused).toMatchObject({ fix: expect.stringContaining('`cleo claim T001`') });
+    expect(String((refused as { fix?: string }).fix)).toMatch(/never the reviewer/);
+    // `cleo claim T001` from the delivering session (tasks.claim → claimTask).
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    const v = await record();
+    expect(v.authors.sessionIds).toContain('ses_author');
+    expect(v.reviewer.sessionId).toBe(BOUND_TEST_SESSION_ID);
+  });
+
+  it('a claim released by a refocus still names its author: the author is refused, another reviewer accepted (T14213)', async () => {
+    // Session A (the bound test session) claims T001, then refocuses onto
+    // other work, which releases the claim.
+    await bindTestSession(env);
+    await env.accessor.claimTask('T001', {
+      sessionId: BOUND_TEST_SESSION_ID,
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await env.accessor.unclaimTask('T001', { sessionId: BOUND_TEST_SESSION_ID });
+    expect((await env.accessor.loadSingleTask('T001'))?.claim ?? null).toBeNull();
+    await expect(record()).rejects.toThrow(/is an author of T001/);
+
+    // Session B, another agent, records the verdict.
+    await bindTestSession(env, 'ses_20261103000000_b1b1b1');
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    const v = await record();
+    expect(v.reviewer.sessionId).toBe('ses_20261103000000_b1b1b1');
+    expect(v.authors.sessionIds).toContain(BOUND_TEST_SESSION_ID);
+    expect(v.authors.agentIds).toEqual(['agent-author']);
+  });
+
+  it('refuses a stale packet: the head moved since the reviewer read it', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: null,
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    await expect(record({}, [NEXT])).rejects.toThrow(
+      /changed since it was reviewed \(now head bbbbbbb\)/,
+    );
+  });
+
+  it('refuses an unknown criterion and an empty reason', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: null,
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    await expect(record({ ac: 'AC9' })).rejects.toThrow(/has no criterion AC9 \(it has AC1, AC2\)/);
+    await expect(record({ reason: '  ' })).rejects.toThrow(/needs a --reason/);
+  });
+});
+
+describe('reviewAuthors (T14122)', () => {
+  it('collects the claim holder, replaced holders and the commit trailers, never the filer (T14718)', () => {
+    // The filer's provenance rides along and must not count.
+    const task: Pick<Task, 'claim' | 'provenance'> = {
+      claim: {
+        sessionId: 'ses_now',
+        agentId: 'agent-now',
+        claimedAt: '',
+        leaseExpiresAt: '',
+      },
+      provenance: { createdBy: 'lead', modifiedBy: null, sessionId: 'ses_created' },
+    };
+    const authors = reviewAuthors(
+      task,
+      [
+        {
+          sessionId: 'ses_now',
+          beforeJson: JSON.stringify({ sessionId: 'ses_before', agentId: 'agent-before' }),
+          afterJson: null,
+        },
+      ],
+      [
+        'fix: T1 a\n\nbody\n\nCleo-Session: ses_commit\ncleo-agent: agent-commit',
+        'fix: T1 b\n\nmentions Cleo-Session: ses_prose inline',
+      ],
+    );
+    expect(authors).toEqual({
+      sessionIds: ['ses_before', 'ses_commit', 'ses_now'],
+      agentIds: ['agent-before', 'agent-commit', 'agent-now'],
+    });
+  });
+});
+
+describe('judgeReviewVerdicts (T14122)', () => {
+  const v = (ac: string, verdict: 'met' | 'unmet', headSha: string, at: string): ReviewVerdict => ({
+    id: `${ac}-${at}`,
+    taskId: 'T001',
+    ac,
+    acId: '',
+    prNumber: 7,
+    headSha,
+    verdict,
+    reason: verdict === 'met' ? 'implemented' : 'not implemented',
+    reviewer: { sessionId: 'ses_r', agentId: null },
+    authors: { sessionIds: ['ses_a'], agentIds: [] },
+    packetSha256: '',
+    createdAt: at,
+  });
+
+  it('counts only the latest verdict on the head, and names missing, unmet and stale criteria', () => {
+    const verdicts = [
+      v('AC1', 'unmet', HEAD, '2026-10-28T10:00:00Z'),
+      // T14128: a met clears the earlier unmet only by answering it.
+      { ...v('AC1', 'met', HEAD, '2026-10-28T11:00:00Z'), answers: 'AC1-2026-10-28T10:00:00Z' },
+      v('AC2', 'unmet', HEAD, '2026-10-28T11:00:00Z'),
+      v('AC3', 'met', NEXT, '2026-10-28T09:00:00Z'),
+    ];
+    expect(judgeReviewVerdicts(verdicts, ['AC1', 'AC2', 'AC3', 'AC4'], HEAD)).toEqual({
+      headSha: HEAD,
+      met: ['AC1'],
+      gaps: [
+        {
+          ac: 'AC2',
+          kind: 'unmet',
+          reason:
+            'AC2: reviewed unmet on head aaaaaaa (verdict AC2-2026-10-28T11:00:00Z): not implemented',
+        },
+        {
+          ac: 'AC3',
+          kind: 'stale',
+          reason: 'AC3: no verdict on head aaaaaaa (latest is for bbbbbbb)',
+        },
+        { ac: 'AC4', kind: 'missing', reason: 'AC4: no verdict on head aaaaaaa' },
+      ],
+    });
+  });
+
+  it('a verdict binds its criterion text: an edit after it invalidates it, whitespace does not, a legacy verdict is judged as before (T14259)', () => {
+    const bound = {
+      ...v('AC1', 'met', HEAD, '2026-10-28T11:00:00Z'),
+      acTextSha256: acTextSha256('list accepts a limit option'),
+    };
+    const legacy = v('AC2', 'met', HEAD, '2026-10-28T11:00:00Z');
+    const judge = (ac1: string) =>
+      judgeReviewVerdicts(
+        [bound, legacy],
+        ['AC1', 'AC2'],
+        HEAD,
+        new Map([
+          ['AC1', ac1],
+          ['AC2', 'edited, but this verdict predates the binding'],
+        ]),
+      );
+    expect(judge('list accepts a limit option').met).toEqual(['AC1', 'AC2']);
+    expect(judge('  list accepts   a limit\noption ').met).toEqual(['AC1', 'AC2']);
+    expect(judge('list accepts a limit option of at most 100').gaps).toEqual([
+      {
+        ac: 'AC1',
+        kind: 'edited',
+        reason:
+          'AC1: edited after verdict AC1-2026-10-28T11:00:00Z on head aaaaaaa; review it again',
+      },
+    ]);
+  });
+
+  it('a verdict whose reviewer is among its recorded authors counts for nothing', () => {
+    const own = {
+      ...v('AC1', 'met', HEAD, '2026-10-28T11:00:00Z'),
+      reviewer: { sessionId: 'ses_a', agentId: null },
+    };
+    expect(judgeReviewVerdicts([own], ['AC1'], HEAD)).toEqual({
+      headSha: HEAD,
+      met: [],
+      gaps: [
+        {
+          ac: 'AC1',
+          kind: 'author',
+          reason: "AC1: reviewed by the task's own author on head aaaaaaa; review independently",
+        },
+      ],
+    });
+  });
+});
+
+describe('the pre-merge check (T14122)', () => {
+  it('reports each criterion on the current head; a push after review makes the verdicts stale', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: null,
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    for (const [ac, verdict] of [
+      ['AC1', 'met'],
+      ['AC2', 'unmet'],
+    ] as const) {
+      await recordReviewVerdict(
+        env.tempDir,
+        {
+          prNumber: 7,
+          taskId: 'T001',
+          ac,
+          verdict,
+          reason: verdict === 'met' ? 'list slices to the limit' : 'no negative-limit check',
+          packetSha256: packet.packetSha256,
+        },
+        { deps: stubGh([HEAD]) },
+      );
+    }
+    const [onHead] = await checkPrReviews(env.tempDir, 7, ['T001'], { deps: stubGh([HEAD]) });
+    expect(onHead).toMatchObject({
+      taskId: 'T001',
+      met: ['AC1'],
+      gaps: [{ ac: 'AC2', kind: 'unmet' }],
+    });
+    const [pushed] = await checkPrReviews(env.tempDir, 7, ['T001'], { deps: stubGh([NEXT]) });
+    expect(pushed?.met).toEqual([]);
+    expect(pushed?.gaps.map((g) => g.kind)).toEqual(['stale', 'stale']);
+    const [narrowed] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      acs: ['AC1'],
+      deps: stubGh([HEAD]),
+    });
+    expect(narrowed).toMatchObject({ met: ['AC1'], gaps: [] });
+  });
+});
+
+describe('the pre-merge check scopes to the criteria a PR claims (T14830)', () => {
+  const withBody = (body: string | null): ReviewDeps => ({
+    ...stubGh([HEAD]),
+    prBody: async () => body,
+  });
+
+  async function reviewAc(ac: 'AC1' | 'AC2'): Promise<void> {
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    await recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac,
+        verdict: 'met',
+        reason: 'the diff delivers it',
+        packetSha256: packet.packetSha256,
+      },
+      { deps: stubGh([HEAD]) },
+    );
+  }
+
+  beforeEach(async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: null,
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+  });
+
+  it('a PR that closes AC1 only is ready with AC1 met, and AC2 is listed as notClaimed (the #3095 shape)', async () => {
+    await reviewAc('AC1');
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T001 AC1\n\nnotes'),
+    });
+    expect(check).toMatchObject({ met: ['AC1'], gaps: [], notClaimed: ['AC2'] });
+  });
+
+  it('a claimed criterion without a verdict is still a gap', async () => {
+    await reviewAc('AC1');
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T001 AC1,AC2'),
+    });
+    expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+    expect(check?.notClaimed).toEqual([]);
+  });
+
+  it('no AC list on the line, no readable body or an unparseable line requires every criterion', async () => {
+    await reviewAc('AC1');
+    for (const body of ['Refs: T001', 'nothing here', 'Closes: T001 AC1,*', null]) {
+      const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+        claimedFromBody: true,
+        deps: withBody(body),
+      });
+      expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+      expect(check?.notClaimed).toEqual([]);
+    }
+  });
+
+  it('a named criterion the task does not have (AC9, AC0) falls back to requiring every criterion (T14830 review)', async () => {
+    await reviewAc('AC1');
+    for (const body of ['Closes: T001 AC9', 'Closes: T001 AC0', 'Closes: T001 AC1,AC9']) {
+      const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+        claimedFromBody: true,
+        deps: withBody(body),
+      });
+      expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+      expect(check?.notClaimed).toEqual([]);
+    }
+    const [explicit] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      acs: ['AC9'],
+      deps: withBody(null),
+    });
+    expect(explicit?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+  });
+
+  it('a task with no criteria has an empty required set and is never ready (T14830 review)', async () => {
+    await seedTasks(env.accessor, [
+      {
+        id: 'T002',
+        title: 'no criteria',
+        type: 'task',
+        status: 'pending',
+        priority: 'medium',
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T002'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T002'),
+    });
+    expect(check?.met).toEqual([]);
+    expect(check?.gaps.map((g) => g.ac)).toEqual(['*']);
+  });
+
+  it('without claimedFromBody (and with an explicit --ac) the body is not read', async () => {
+    await reviewAc('AC1');
+    const deps = withBody('Closes: T001 AC1');
+    const [all] = await checkPrReviews(env.tempDir, 7, ['T001'], { deps });
+    expect(all?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+    const [explicit] = await checkPrReviews(env.tempDir, 7, ['T001'], { acs: ['AC1'], deps });
+    expect(explicit).toMatchObject({ gaps: [], notClaimed: ['AC2'] });
+  });
+});
+
+/**
+ * AC5 proof (T14122): a reviewer agent with no other context was given only
+ * this fixture's packet (the two criteria and the `src/list.ts` diff; the
+ * changeset with the author's `Closes: T001 AC1,AC2` withheld) and returned
+ * these verdicts verbatim on 2026-10-28. Recorded under the reviewer's own
+ * session, the check finds AC2 unmet: the reviewer caught the criterion the
+ * diff does not implement.
+ */
+const REVIEWER_VERDICTS = [
+  {
+    ac: 'AC1',
+    verdict: 'met',
+    reason:
+      'The diff adds an optional `limit` to `opts` and returns `items.slice(0, opts.limit)` when it is set, so the result has at most `limit` items for any non-negative limit.',
+  },
+  {
+    ac: 'AC2',
+    verdict: 'unmet',
+    reason:
+      'The diff never checks for a negative limit and never raises E_VALIDATION, so a negative value goes straight to `slice(0, n)` and silently drops items from the end.',
+  },
+] as const;
+
+describe('AC5 proof: an independent reviewer catches the unmet criterion (T14122)', () => {
+  it('records the reviewer agent’s verdicts and the check reports AC2 unmet', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    expect(packet.diff).not.toContain('Closes:');
+    for (const v of REVIEWER_VERDICTS) {
+      await recordReviewVerdict(
+        env.tempDir,
+        { prNumber: 7, taskId: 'T001', ...v, packetSha256: packet.packetSha256 },
+        { deps: stubGh([HEAD]) },
+      );
+    }
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], { deps: stubGh([HEAD]) });
+    expect(check?.met).toEqual(['AC1']);
+    expect(check?.gaps).toEqual([
+      {
+        ac: 'AC2',
+        kind: 'unmet',
+        reason: expect.stringMatching(
+          /^AC2: reviewed unmet on head aaaaaaa \(verdict [0-9a-f-]{36}\): /,
+        ),
+      },
+    ]);
+  });
+});
+
+describe('review-shopping guard (T14128)', () => {
+  const at = (n: number): string => `2026-10-28T1${n}:00:00Z`;
+  const v = (
+    id: string,
+    verdict: 'met' | 'unmet',
+    n: number,
+    over: Partial<ReviewVerdict> = {},
+  ): ReviewVerdict => ({
+    id,
+    taskId: 'T001',
+    ac: 'AC2',
+    acId: '',
+    prNumber: 7,
+    headSha: HEAD,
+    verdict,
+    reason: `${verdict} by ${id}`,
+    reviewer: { sessionId: `ses_${id}`, agentId: null },
+    authors: { sessionIds: ['ses_author'], agentIds: [] },
+    packetSha256: '',
+    createdAt: at(n),
+    ...over,
+  });
+
+  it('a later met that does not answer a non-author unmet leaves the criterion unmet, naming the verdict', () => {
+    const j = judgeReviewVerdicts([v('u1', 'unmet', 1), v('m1', 'met', 2)], ['AC2'], HEAD);
+    expect(j.met).toEqual([]);
+    expect(j.gaps).toEqual([
+      {
+        ac: 'AC2',
+        kind: 'unmet',
+        reason: 'AC2: a later met on head aaaaaaa does not answer unmet verdict u1: unmet by u1',
+      },
+    ]);
+  });
+
+  it('a met that answers the unmet by id clears it', () => {
+    const j = judgeReviewVerdicts(
+      [v('u1', 'unmet', 1), v('m1', 'met', 2, { answers: 'u1' })],
+      ['AC2'],
+      HEAD,
+    );
+    expect(j).toMatchObject({ met: ['AC2'], gaps: [] });
+  });
+
+  it("an unmet from the task's own author is ignored, like any author verdict", () => {
+    const own = v('u0', 'unmet', 1, { reviewer: { sessionId: 'ses_author', agentId: null } });
+    expect(judgeReviewVerdicts([own, v('m1', 'met', 2)], ['AC2'], HEAD)).toMatchObject({
+      met: ['AC2'],
+      gaps: [],
+    });
+  });
+
+  it('recordReviewVerdict records --answers, and refuses one naming no unmet verdict on this head', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: null,
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    const base = {
+      prNumber: 7,
+      taskId: 'T001',
+      ac: 'AC2',
+      packetSha256: packet.packetSha256,
+    };
+    const deps = { deps: stubGh([HEAD]) };
+    const unmet = await recordReviewVerdict(
+      env.tempDir,
+      { ...base, verdict: 'unmet', reason: 'no negative-limit check' },
+      deps,
+    );
+    await expect(
+      recordReviewVerdict(
+        env.tempDir,
+        { ...base, verdict: 'met', reason: 'fine', answers: 'no-such-id' },
+        deps,
+      ),
+    ).rejects.toThrow(/--answers no-such-id names no unmet verdict on AC2 of T001/);
+    await expect(
+      recordReviewVerdict(
+        env.tempDir,
+        { ...base, verdict: 'unmet', reason: 'still no', answers: unmet.id },
+        deps,
+      ),
+    ).rejects.toThrow(/or the new verdict is not met/);
+    // A second reviewer answers the first one's finding (T14137 reports the pair).
+    await bindTestSession(env, 'ses_20260930000000_c1c1c1');
+    const answer = await recordReviewVerdict(
+      env.tempDir,
+      {
+        ...base,
+        verdict: 'met',
+        reason: `answers ${unmet.id}: the negative-limit check exists in list()`,
+        answers: unmet.id,
+      },
+      deps,
+    );
+    expect(answer.answers).toBe(unmet.id);
+    expect((await reviewVerdictsFor(env.tempDir, 'T001', 7)).map((x) => x.id)).toEqual([
+      unmet.id,
+      answer.id,
+    ]);
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      acs: ['AC2'],
+      deps: stubGh([HEAD]),
+    });
+    expect(check).toMatchObject({ met: ['AC2'], gaps: [] });
+    // T14137: the check shows who answered whose finding, and both reviewers.
+    expect(answer.reviewer.sessionId).not.toBe(unmet.reviewer.sessionId);
+    expect(check?.answered).toEqual([
+      {
+        ac: 'AC2',
+        unmet: { id: unmet.id, reviewer: unmet.reviewer },
+        met: { id: answer.id, reviewer: answer.reviewer },
+      },
+    ]);
+  });
+});
+
+describe('the merge sweep linkage: a Closes: line plus non-author verdicts (T14259)', () => {
+  /** The #1062/T11791 shape: a child delivered by its parent's PR, declaring files the PR never touched. */
+  const parentPr = {
+    title: 'feat(M6): the parent epic delivers its children',
+    body: 'Parent work.\n\nCloses: T001 AC1,AC2',
+    headRefName: 'task/T999-parent',
+    changedPaths: ['packages/parent/src/a.ts'],
+    changedFileCount: 1,
+  };
+  const child = {
+    task: {
+      id: 'T001',
+      kind: 'work' as const,
+      labels: [],
+      files: ['packages/child/src/only.ts'],
+      acceptance: [],
+    },
+    gates: ['implemented' as const],
+    criteria: [],
+  };
+
+  it('the old rule refuses the child; the line and the verdicts link it', () => {
+    expect(checkPrTaskLinkage(7, parentPr, child)?.codeName).toBe('E_EVIDENCE_CONTENT_MISMATCH');
+    expect(checkPrTaskLinkage(7, parentPr, child, undefined, true)).toBeNull();
+  });
+
+  it('closes with met verdicts on every named criterion; an edit after the verdicts refuses, whitespace does not', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    const link = (body = parentPr.body) =>
+      reviewedDirectiveLinkage(7, body, HEAD, env.tempDir, 'T001');
+    expect(await link()).toBe(false);
+    for (const ac of ['AC1', 'AC2']) {
+      const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+      await recordReviewVerdict(
+        env.tempDir,
+        {
+          prNumber: 7,
+          taskId: 'T001',
+          ac,
+          verdict: 'met',
+          reason: 'The parent PR delivers it.',
+          packetSha256: packet.packetSha256,
+        },
+        { deps: stubGh([HEAD]) },
+      );
+    }
+    expect(await link()).toBe(true);
+    // No line naming the task links nothing, whatever the verdicts.
+    expect(await link('Parent work, no lines.')).toBe(false);
+    expect(await link('Closes: T002 AC1')).toBe(false);
+    const rewrite = async (text: string) => {
+      const row = (await env.accessor.getAcRows('T001')).find((r) => r.ordinal === 2);
+      if (row === undefined) throw new Error('AC2 row missing');
+      await env.accessor.transaction(async (tx) => {
+        await tx.updateAcRows([
+          {
+            id: row.id,
+            taskId: 'T001',
+            ordinal: 2,
+            text,
+            kind: 'text',
+            sourceKey: 'direct:2',
+            targetTaskId: null,
+            projection: 'legacy',
+          },
+        ]);
+      });
+    };
+    await rewrite('  a negative limit is rejected   with E_VALIDATION ');
+    expect(await link()).toBe(true);
+    await rewrite('a negative or zero limit is rejected with E_VALIDATION');
+    expect(await link()).toBe(false);
+  });
+});
+
+describe("a reviewer's later met supersedes their own earlier unmet (T14825)", () => {
+  const v = (
+    id: string,
+    verdict: 'met' | 'unmet',
+    n: number,
+    reviewer: { sessionId: string; agentId: string | null },
+  ): ReviewVerdict => ({
+    id,
+    taskId: 'T001',
+    ac: 'AC2',
+    acId: '',
+    prNumber: 7,
+    headSha: HEAD,
+    verdict,
+    reason: `${verdict} by ${id}`,
+    reviewer,
+    authors: { sessionIds: ['ses_author'], agentIds: [] },
+    packetSha256: '',
+    createdAt: `2026-10-28T1${n}:00:00Z`,
+  });
+  const alice = { sessionId: 'ses_alice', agentId: 'alice' };
+
+  it('the same session needs no --answers', () => {
+    const j = judgeReviewVerdicts(
+      [v('u1', 'unmet', 1, alice), v('m1', 'met', 2, alice)],
+      ['AC2'],
+      HEAD,
+    );
+    expect(j).toMatchObject({ met: ['AC2'], gaps: [] });
+  });
+
+  it('the same agent in a new session needs no --answers', () => {
+    const later = { sessionId: 'ses_alice_again', agentId: 'alice' };
+    const j = judgeReviewVerdicts(
+      [v('u1', 'unmet', 1, alice), v('m1', 'met', 2, later)],
+      ['AC2'],
+      HEAD,
+    );
+    expect(j).toMatchObject({ met: ['AC2'], gaps: [] });
+  });
+
+  it("another reviewer's met still does not clear it, and a later unmet from the same reviewer still counts", () => {
+    const bob = { sessionId: 'ses_bob', agentId: 'bob' };
+    const other = judgeReviewVerdicts(
+      [v('u1', 'unmet', 1, alice), v('m1', 'met', 2, bob)],
+      ['AC2'],
+      HEAD,
+    );
+    expect(other.met).toEqual([]);
+    expect(other.gaps[0]).toMatchObject({ kind: 'unmet' });
+    const reversed = judgeReviewVerdicts(
+      [v('m1', 'met', 1, alice), v('u1', 'unmet', 2, alice)],
+      ['AC2'],
+      HEAD,
+    );
+    expect(reversed.met).toEqual([]);
+  });
+
+  it('two reviewers with no agent id are told apart by session', () => {
+    const a = { sessionId: 'ses_a', agentId: null };
+    const b = { sessionId: 'ses_b', agentId: null };
+    expect(
+      judgeReviewVerdicts([v('u1', 'unmet', 1, a), v('m1', 'met', 2, b)], ['AC2'], HEAD).met,
+    ).toEqual([]);
+  });
+});
+
+describe('cleo review approve (T14825)', () => {
+  const body = (line: string): string => `Delivers the limit option.\n\n${line}\n`;
+  const gh = (prBody: string | null): ReviewDeps => ({
+    ...stubGh([HEAD]),
+    prHead: async () => HEAD,
+    prBody: async () => prBody,
+  });
+  const asReviewer = async (): Promise<void> => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+  };
+
+  it('records a met verdict for every criterion the Closes: line names, on the current head', async () => {
+    await asReviewer();
+    const result = await approvePr(
+      env.tempDir,
+      { prNumber: 7, reason: 'the diff adds the limit and the negative check' },
+      { deps: gh(body('Closes: T001 AC1,AC2')) },
+    );
+    expect(result.headSha).toBe(HEAD);
+    expect(result.recorded).toMatchObject([{ taskId: 'T001', acs: ['AC1', 'AC2'] }]);
+    expect(result.checks[0]).toMatchObject({ met: ['AC1', 'AC2'], gaps: [] });
+    const stored = await reviewVerdictsFor(env.tempDir, 'T001', 7);
+    expect(stored.map((x) => [x.ac, x.verdict, x.headSha])).toEqual([
+      ['AC1', 'met', HEAD],
+      ['AC2', 'met', HEAD],
+    ]);
+    expect(stored[0]?.reviewer.sessionId).toBe(BOUND_TEST_SESSION_ID);
+  });
+
+  it('a Refs: line approves only the criteria it names', async () => {
+    await asReviewer();
+    const result = await approvePr(
+      env.tempDir,
+      { prNumber: 7, reason: 'the limit option is implemented' },
+      { deps: gh(body('Refs: T001 AC1')) },
+    );
+    expect(result.recorded[0]?.acs).toEqual(['AC1']);
+    // T14830 (#3098): the check after approve judges what the PR claims, as `review check` does;
+    // AC2 is listed as not claimed, not reported as a gap.
+    expect(result.checks[0]?.gaps).toEqual([]);
+    expect(result.checks[0]?.notClaimed).toEqual(['AC2']);
+  });
+
+  it('--task approves every criterion of the named tasks without reading the body', async () => {
+    await asReviewer();
+    const result = await approvePr(
+      env.tempDir,
+      { prNumber: 7, reason: 'checked both criteria in the diff', taskIds: ['T001'] },
+      { deps: gh(null) },
+    );
+    expect(result.recorded[0]?.acs).toEqual(['AC1', 'AC2']);
+  });
+
+  it("refuses the task's own author and records nothing", async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: BOUND_TEST_SESSION_ID,
+      agentId: null,
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    await expect(
+      approvePr(
+        env.tempDir,
+        { prNumber: 7, reason: 'looks right to me, the author' },
+        { deps: gh(body('Closes: T001 AC1,AC2')) },
+      ),
+    ).rejects.toThrow(/is an author of T001.*nothing was recorded/s);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
+  });
+
+  it('refuses an empty reason, a PR that names no task, and a criterion the task lacks, with nothing recorded', async () => {
+    await asReviewer();
+    await expect(
+      approvePr(env.tempDir, { prNumber: 7, reason: '  ' }, { deps: gh(body('Closes: T001 AC1')) }),
+    ).rejects.toThrow(/needs --reason/);
+    await expect(
+      approvePr(
+        env.tempDir,
+        { prNumber: 7, reason: 'reviewed the whole diff' },
+        { deps: gh('just a refactor') },
+      ),
+    ).rejects.toThrow(/names no task/);
+    await expect(
+      approvePr(
+        env.tempDir,
+        { prNumber: 7, reason: 'reviewed the whole diff' },
+        { deps: gh(body('Closes: T001 AC1,AC9')) },
+      ),
+    ).rejects.toThrow(/T001 has no AC9/);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
+  });
+
+  it('a reviewer who found AC2 unmet and then approves needs no --answers', async () => {
+    await asReviewer();
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    await recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac: 'AC2',
+        verdict: 'unmet',
+        reason: 'no negative-limit check',
+        packetSha256: packet.packetSha256,
+      },
+      { deps: stubGh([HEAD]) },
+    );
+    const result = await approvePr(
+      env.tempDir,
+      { prNumber: 7, reason: 'the author fixed AC2; rechecked the diff' },
+      { deps: gh(body('Closes: T001 AC1,AC2')) },
+    );
+    expect(result.checks[0]).toMatchObject({ met: ['AC1', 'AC2'], gaps: [] });
+  });
+});

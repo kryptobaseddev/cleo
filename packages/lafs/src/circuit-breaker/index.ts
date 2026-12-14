@@ -144,6 +144,9 @@ export class CircuitBreaker {
   /** Timestamp of the most recent failure. */
   private lastFailureTime?: Date;
 
+  /** Epoch timestamp (ms) when the circuit entered the OPEN state. */
+  private openedAt?: number;
+
   /** Consecutive successes since the last failure. */
   private consecutiveSuccesses = 0;
 
@@ -203,7 +206,7 @@ export class CircuitBreaker {
     }
 
     if (this.state === 'HALF_OPEN') {
-      if (this.halfOpenCalls >= (this.config.halfOpenMaxCalls || 3)) {
+      if (this.halfOpenCalls >= (this.config.halfOpenMaxCalls ?? 3)) {
         throw new CircuitBreakerError(
           `Circuit breaker '${this.config.name}' is HALF_OPEN (max calls reached)`,
         );
@@ -312,7 +315,7 @@ export class CircuitBreaker {
     this.consecutiveSuccesses++;
 
     if (this.state === 'HALF_OPEN') {
-      if (this.consecutiveSuccesses >= (this.config.successThreshold || 2)) {
+      if (this.consecutiveSuccesses >= (this.config.successThreshold ?? 2)) {
         this.transitionTo('CLOSED');
         this.reset();
       }
@@ -327,44 +330,57 @@ export class CircuitBreaker {
 
     if (this.state === 'HALF_OPEN') {
       this.transitionTo('OPEN');
-      this.scheduleReset();
     } else if (this.state === 'CLOSED') {
-      if (this.failures >= (this.config.failureThreshold || 5)) {
+      if (this.failures >= (this.config.failureThreshold ?? 5)) {
         this.transitionTo('OPEN');
-        this.scheduleReset();
       }
     }
   }
 
-  /** Transitions the circuit to the given state, resetting HALF_OPEN call count when entering HALF_OPEN. */
+  /** Transitions the circuit to the given state, managing open timestamps, reset timers, and HALF_OPEN counters. */
   private transitionTo(newState: CircuitState): void {
     console.log(`Circuit breaker '${this.config.name}': ${this.state} -> ${newState}`);
     this.state = newState;
 
-    if (newState === 'HALF_OPEN') {
+    if (newState === 'OPEN') {
+      this.openedAt = Date.now();
+      this.scheduleReset();
+    } else if (newState === 'HALF_OPEN') {
       this.halfOpenCalls = 0;
+      this.openedAt = undefined;
+      this.clearResetTimer();
+    } else {
+      this.openedAt = undefined;
     }
   }
 
-  /** Returns `true` if enough time has elapsed since the last failure to attempt a reset. */
+  /** Returns `true` if enough time has elapsed since the circuit opened to attempt a reset. */
   private shouldAttemptReset(): boolean {
-    if (!this.lastFailureTime) return true;
+    if (this.openedAt === undefined) return false;
 
-    const elapsed = Date.now() - this.lastFailureTime.getTime();
-    return elapsed >= (this.config.resetTimeout || 30000);
+    const elapsed = Date.now() - this.openedAt;
+    return elapsed >= (this.config.resetTimeout ?? 30000);
   }
 
   /** Schedules a timer to transition from OPEN to HALF_OPEN after the configured reset timeout. */
   private scheduleReset(): void {
-    if (this.resetTimer) {
-      clearTimeout(this.resetTimer);
-    }
+    this.clearResetTimer();
 
     this.resetTimer = setTimeout(() => {
+      this.resetTimer = undefined;
       if (this.state === 'OPEN') {
         this.transitionTo('HALF_OPEN');
       }
-    }, this.config.resetTimeout || 30000);
+    }, this.config.resetTimeout ?? 30000);
+    this.resetTimer.unref?.();
+  }
+
+  /** Clears any pending reset timer. */
+  private clearResetTimer(): void {
+    if (this.resetTimer) {
+      clearTimeout(this.resetTimer);
+      this.resetTimer = undefined;
+    }
   }
 
   /** Resets all failure/success counters and clears the pending reset timer. */
@@ -372,11 +388,8 @@ export class CircuitBreaker {
     this.failures = 0;
     this.consecutiveSuccesses = 0;
     this.halfOpenCalls = 0;
-
-    if (this.resetTimer) {
-      clearTimeout(this.resetTimer);
-      this.resetTimer = undefined;
-    }
+    this.openedAt = undefined;
+    this.clearResetTimer();
   }
 }
 

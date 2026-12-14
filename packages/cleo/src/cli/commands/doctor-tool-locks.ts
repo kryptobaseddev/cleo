@@ -7,6 +7,8 @@
  * killed, its entry stays until admission sees the holder pid and every tool
  * group it started are gone; this command shows the ledger and why a run is
  * waiting. It replaced the per-tool slot listing of gh#1222.
+ * Pending resource samples and governor-slot waits come from the run registry
+ * and reserve no bytes in this diagnostic view.
  *
  * Read-only by default. `--reap` drops entries whose holder is provably gone;
  * `--remove <id>` drops one entry whatever its liveness, for a holder the
@@ -14,23 +16,28 @@
  *
  * Each `cleo run` holder also shows what it measures against what it is
  * charged, how long it has run and idled, and whether it is overdue or hung
- * (T13563).
+ * (T13563). Its charge is what it holds now: the measured charge it was
+ * admitted with (its command's recent peaks plus a margin), or its plan, never
+ * above the plan (T14116, T14281).
  *
  * @task T12113 (gh#1222)
  * @task T13133
  * @task T13563
+ * @task T14116
+ * @task T14227
  */
 
 import {
   admissionCapacityBytes,
-  entryLiveness,
+  entryCharge,
+  entryVerdict,
   readForeignEntries,
   readLedger,
   readLedgerBudget,
   reapLedger,
   removeLedgerEntry,
 } from '@cleocode/core/resources/admission-ledger.js';
-import { listRunJobs } from '@cleocode/core/resources/run-admission.js';
+import { listRunJobs, runAdmissionEntries } from '@cleocode/core/resources/run-admission.js';
 import { CANONICAL_TOOLS } from '@cleocode/core/tasks/tool-resolver.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { cliOutput } from '../renderers/index.js';
@@ -49,8 +56,10 @@ export const doctorToolLocksCommand = defineCommand({
     name: 'tool-locks',
     description:
       'Inspect the machine-wide admission ledger: which heavy runs hold the memory budget or ' +
-      'wait for it, by which pid, and whether that pid is still alive. Read-only; --reap drops ' +
-      'entries whose holder is provably gone; --remove <id> drops one entry.',
+      'wait for it, by which pid, and whether that pid is still alive; and the agent-session ' +
+      'budget (resources.agentSession.maxSessions, default cpus - 2; deprecated memory keys it ignores) ' +
+      'and live leases. Read-only; --reap drops entries whose holder is ' +
+      'provably gone; --remove <id> drops one entry.',
   },
   args: {
     reap: {
@@ -92,19 +101,23 @@ export const doctorToolLocksCommand = defineCommand({
     const now = Date.now();
     // T13563: the runner's own record carries the measured tree and the watchdog's verdicts.
     const runs = new Map(listRunJobs().map((j) => [j.pid, j]));
-    const entries = readLedger()
+    const entries = runAdmissionEntries(readLedger(), [...runs.values()])
       .filter((e) => requested === null || e.label === `tool:${requested}`)
       .map((e) => {
-        const alive = entryLiveness(e, now) === 'alive';
+        const verdict = entryVerdict(e, now);
+        const alive = verdict.state === 'alive';
         return {
           id: e.id,
           label: e.label,
           state: e.state,
+          waitingReason: e.waitingReason ?? null,
           pid: e.pid,
           host: e.host,
           command: e.command,
           cwd: e.cwd,
           footprintBytes: e.footprintBytes,
+          // T14116: the charge it holds now, its plan and its measured peak.
+          ...entryCharge(e),
           // T13367: why the run is charged that much (its real scope).
           footprintReason: e.footprintReason ?? null,
           // T13132: what the run covers (`full` = a whole-suite run) and its task.
@@ -113,6 +126,10 @@ export const doctorToolLocksCommand = defineCommand({
           enqueuedAt: new Date(e.enqueuedAtMs).toISOString(),
           admittedAt: e.admittedAtMs === null ? null : new Date(e.admittedAtMs).toISOString(),
           toolGroups: e.toolGroups,
+          // T13046/T14066: the spawned child, the heartbeat age and why it counts as alive or dead.
+          child: e.child ?? null,
+          heartbeatAgeMs: now - e.heartbeatAtMs,
+          liveness: verdict.reason,
           alive,
           orphaned: !alive,
           run: ((r) =>
@@ -121,7 +138,8 @@ export const doctorToolLocksCommand = defineCommand({
               : {
                   sessionId: r.sessionId,
                   childPid: r.childPid,
-                  chargedBytes: e.footprintBytes,
+                  chargedBytes: entryCharge(e).chargedBytes,
+                  plannedBytes: entryCharge(e).plannedBytes,
                   measuredRssBytes: r.measuredRssBytes ?? null,
                   cpuMs: r.cpuMs ?? null,
                   elapsedMs: now - r.startedAtMs,
@@ -135,13 +153,19 @@ export const doctorToolLocksCommand = defineCommand({
     const held = entries.filter((e) => e.state === 'admitted');
     // Entries a newer CLEO wrote: kept verbatim and charged, shown as found.
     const foreignEntries = requested === null ? readForeignEntries() : [];
+    // T14227: the spawned-session budget, its inputs (config or default) and its leases.
+    const [{ agentSessionBudgetStatus }, { getProjectRoot }] = await Promise.all([
+      import('@cleocode/core/resources/governor.js'),
+      import('@cleocode/core/paths.js'),
+    ]);
+    const agentSession = await agentSessionBudgetStatus(getProjectRoot());
 
     cliOutput(
       {
         capacityBytes: admissionCapacityBytes(),
         // T13572: the share pressure leaves and the light/heavy budgets it sets.
         budget: readLedgerBudget(),
-        usedBytes: held.reduce((n, e) => n + e.footprintBytes, 0),
+        usedBytes: held.reduce((n, e) => n + e.chargedBytes, 0),
         entries,
         heldCount: held.length,
         waitingCount: entries.length - held.length,
@@ -149,6 +173,7 @@ export const doctorToolLocksCommand = defineCommand({
         overdueCount: entries.filter((e) => e.run?.overdue === true).length,
         hungCount: entries.filter((e) => e.run?.hung === true).length,
         foreignEntries,
+        agentSession,
         reaped,
         reapApplied: args.reap === true,
         ...(removeId === null ? {} : { removeId, removed }),

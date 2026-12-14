@@ -92,6 +92,10 @@
                     "exclusiveMinimum": 0,
                     "maximum": 9007199254740991
                   },
+                  "repo": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                  },
                   "kind": {
                     "type": "string",
                     "const": "test"
@@ -129,6 +133,13 @@
                     "additionalProperties": {
                       "type": "string"
                     }
+                  },
+                  "envKeys": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                    }
                   }
                 },
                 "required": [
@@ -156,6 +167,10 @@
                     "type": "integer",
                     "exclusiveMinimum": 0,
                     "maximum": 9007199254740991
+                  },
+                  "repo": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
                   },
                   "kind": {
                     "type": "string",
@@ -337,6 +352,10 @@
                     "exclusiveMinimum": 0,
                     "maximum": 9007199254740991
                   },
+                  "repo": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                  },
                   "kind": {
                     "type": "string",
                     "const": "command"
@@ -373,6 +392,13 @@
                     "additionalProperties": {
                       "type": "string"
                     }
+                  },
+                  "envKeys": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                    }
                   }
                 },
                 "required": [
@@ -399,6 +425,10 @@
                     "type": "integer",
                     "exclusiveMinimum": 0,
                     "maximum": 9007199254740991
+                  },
+                  "repo": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
                   },
                   "kind": {
                     "type": "string",
@@ -457,6 +487,10 @@
                     "type": "integer",
                     "exclusiveMinimum": 0,
                     "maximum": 9007199254740991
+                  },
+                  "repo": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
                   },
                   "kind": {
                     "type": "string",
@@ -527,6 +561,10 @@
                     "type": "integer",
                     "exclusiveMinimum": 0,
                     "maximum": 9007199254740991
+                  },
+                  "repo": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
                   },
                   "kind": {
                     "type": "string",

@@ -38,19 +38,27 @@ import {
   type AdmissionRequest,
   type AdmitOptions,
   admissionIoError,
+  admit,
   footprintForClass,
+  readLedger,
 } from '../admission-ledger.js';
 import type { ResourceSample } from '../backend.js';
 import { _resetGovernorStateForTest, governorSlotDir, ResourceGovernor } from '../governor.js';
-import { type RunJob, writeRunJob } from '../run-admission.js';
-import { type GovernedChild, type RunGovernedDeps, runGoverned } from '../run-governed.js';
+import { MEASURED_MIN_RUNS, readCountedPeak, readMeasuredPeak } from '../hook-footprint.js';
+import { listRunJobs, type RunJob, runAdmissionEntries, writeRunJob } from '../run-admission.js';
+import {
+  type GovernedChild,
+  governedStdio,
+  type RunGovernedDeps,
+  runGoverned,
+} from '../run-governed.js';
 import {
   assessGovernorHolder,
   lockSlot,
   readGovernorHolder,
   writeHolderRecord,
 } from '../slot-holder.js';
-import { _resetToolGroupsForTest } from '../tool-groups.js';
+import { _resetToolGroupsForTest, activeToolGroups } from '../tool-groups.js';
 
 type Level = 'ok' | 'hold' | 'backoff';
 
@@ -296,6 +304,7 @@ function harness(opts: {
     groupOf: opts.groupOf ?? (() => null),
     ancestorsOf: opts.ancestorsOf ?? (() => []),
     treeUsage: opts.treeUsage ?? (() => null),
+    chargesDir: join(dir, 'hooks'),
   };
   return h;
 }
@@ -322,6 +331,12 @@ function olderJob(): RunJob {
   };
 }
 
+/**
+ * A pausable command (T14093: a test run is never paused), for the tests of
+ * the pause machinery itself.
+ */
+const BUILD = { cls: 'scoped-build' as const, argv: ['pnpm', 'run', 'build'] };
+
 const base = (h: Harness, over: Record<string, unknown> = {}) => ({
   argv: ['npx', 'vitest', 'run', 'a.test.ts'],
   cls: 'test-run' as const,
@@ -331,6 +346,161 @@ const base = (h: Harness, over: Record<string, unknown> = {}) => ({
   pollMs: 5000,
   deps: h.deps,
   ...over,
+});
+
+describe('a hooked run records its measured peak (T13921)', () => {
+  const MIB = 1024 ** 2;
+  /** One hooked push: the tree reads `rssMb` per sample; it exits `code` after `ticks` polls. */
+  const push = async (rssMb: number, code: number, ticks: number, hookSeen = true) => {
+    const commands = ['git push', ...(hookSeen ? ['/bin/sh .git/hooks/pre-push'] : [])];
+    const h = harness({
+      treeUsage: () => ({ cpuMs: 1, rssBytes: rssMb * MIB, processes: 2, commands }),
+      onSleep: (n, hh) => {
+        if (n === ticks) hh.exit(code);
+      },
+    });
+    await runGoverned(
+      base(h, { argv: ['git', 'push'], cls: 'scoped-build', hookKey: 'pre-push:k' }),
+    );
+  };
+  const hooks = () => join(dir, 'hooks');
+
+  it('counts exit-0 runs sampled twice, and charges only after enough of them', async () => {
+    await push(9000, 1, 4); // a failed push: not a measurement
+    await push(100, 0, 1); // "Everything up-to-date": one sample at most, not counted
+    await push(100, 0, 8, false); // the hook never ran in the tree (HUSKY=0, a slow network)
+    expect(readCountedPeak('pre-push:k', hooks())).toBeNull();
+    for (let i = 0; i < MEASURED_MIN_RUNS - 1; i++) await push(3000, 0, 4);
+    expect(readCountedPeak('pre-push:k', hooks())).toBeNull(); // not enough counted runs yet
+    await push(500, 0, 4); // a light counted run never lowers the peak
+    expect(readCountedPeak('pre-push:k', hooks())).toBe(3000 * MIB);
+  });
+
+  it('a plain command key counts every tree sample, whatever the tree runs (T14281)', async () => {
+    const key = 'cmd:abc';
+    for (let i = 0; i < MEASURED_MIN_RUNS; i++) {
+      const h = harness({
+        // No process in the tree is named after the key.
+        treeUsage: () => ({ cpuMs: 1, rssBytes: 800 * MIB, processes: 2, commands: ['node tsc'] }),
+        onSleep: (n, hh) => {
+          if (n === 4) hh.exit(0);
+        },
+      });
+      await runGoverned(base(h, { ...BUILD, hookKey: key }));
+    }
+    expect(readCountedPeak(key, hooks())).toBe(800 * MIB);
+  });
+});
+
+describe("the ledger charge follows the run's measured tree (T14116)", () => {
+  it('every tree measurement of an admitted run reaches the ledger grant', async () => {
+    const MIB = 1024 ** 2;
+    const seen: number[] = [];
+    const h = harness({
+      treeUsage: () => ({ cpuMs: 1, rssBytes: 170 * MIB, processes: 2, commands: ['git push'] }),
+      onSleep: (n, hh) => n === 4 && hh.exit(0),
+    });
+    const admitted = h.deps.admit;
+    h.deps = {
+      ...h.deps,
+      admit: async (req, o) => {
+        const out = await admitted?.(req, o);
+        if (out === undefined || !out.admitted) throw new Error('expected a grant');
+        return { admitted: true, grant: { ...out.grant, observeRss: (b: number) => seen.push(b) } };
+      },
+    };
+    await runGoverned(base(h, { ...BUILD, hookKey: 'pre-push:k' }));
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(seen)).toEqual(new Set([170 * MIB]));
+  });
+});
+
+describe('a run over its charge is reported and recorded (T14162)', () => {
+  it('a light-charged script that peaks above its charge warns and records the peak, even on a non-zero exit', async () => {
+    const MIB = 1024 ** 2;
+    const notices: Array<[string, string]> = [];
+    const h = harness({
+      treeUsage: () => ({
+        cpuMs: 1,
+        rssBytes: 3000 * MIB,
+        processes: 3,
+        commands: [
+          'node scripts/audit/emit-route-guards.cjs',
+          'node scripts/typecheck/full-program.cjs',
+        ],
+      }),
+      onSleep: (n, hh) => n === 4 && hh.exit(1),
+    });
+    await runGoverned(
+      base(h, {
+        ...BUILD,
+        argv: ['node', 'scripts/audit/emit-route-guards.cjs', '--check'],
+        hookKey: 'emit-route-guards.cjs:abc',
+        footprintBytes: 1024 * MIB,
+        notice: (m: string, l: string) => notices.push([l, m]),
+      }),
+    );
+    expect(notices).toContainEqual([
+      'warn',
+      expect.stringMatching(
+        /^measured peak 2\.9 GiB exceeded its 1\.0 GiB charge; the next run of this command is charged from the measured peak$/,
+      ),
+    ]);
+    expect(readMeasuredPeak('emit-route-guards.cjs:abc', join(dir, 'hooks'))).toBe(3000 * MIB);
+  });
+});
+
+/**
+ * VidaPeps (mbx 01M677ZWTK6Y43MQGZ40SWE8BG, 10.27): a Node 26 grandchild aborted
+ * at node.cc:621 because a detached (setsid) child inherited /dev/tty on stdin,
+ * where tcgetattr fails with EIO. A matched run with </dev/null exited 0 (T14169).
+ */
+describe('a detached child never inherits a terminal on stdin (T14169)', () => {
+  it('governedStdio: /dev/null on stdin only when detached and the stdin is a terminal', () => {
+    expect(governedStdio({ detached: true, passthrough: false }, true)).toEqual(['ignore', 2, 2]);
+    expect(governedStdio({ detached: true, passthrough: true }, true)).toEqual([
+      'ignore',
+      'inherit',
+      'inherit',
+    ]);
+    // A pipe or file on stdin is passed on (--passthrough relies on it).
+    expect(governedStdio({ detached: true, passthrough: false }, false)).toEqual(['inherit', 2, 2]);
+    expect(governedStdio({ detached: true, passthrough: true }, false)).toEqual([
+      'inherit',
+      'inherit',
+      'inherit',
+    ]);
+    // A child in the runner's session (--foreground) keeps the terminal.
+    expect(governedStdio({ detached: false, passthrough: false }, true)).toEqual(['inherit', 2, 2]);
+    expect(governedStdio({ detached: false, passthrough: true }, true)).toEqual([
+      'inherit',
+      'inherit',
+      'inherit',
+    ]);
+  });
+
+  it('says when it withholds the terminal, and --foreground keeps it', async () => {
+    const run = async (over: Record<string, unknown>) => {
+      const notices: Array<[string, string]> = [];
+      const h = harness({ onSample: (n, hh) => n === 2 && hh.exit(0) });
+      h.deps = { ...h.deps, stdinIsTty: () => true };
+      await runGoverned(
+        base(h, { ...over, notice: (m: string, l: string) => notices.push([l, m]) }),
+      );
+      return { notices, detached: h.spawned[0]?.detached };
+    };
+    const detached = await run({});
+    expect(detached.detached).toBe(true);
+    expect(detached.notices).toContainEqual([
+      'info',
+      'stdin is a terminal: the command runs in its own session and gets /dev/null on stdin (--foreground keeps the terminal)',
+    ]);
+    const foreground = await run({ foreground: true });
+    expect(foreground.detached).toBe(false);
+    expect(foreground.notices.map(([, m]) => m)).not.toContainEqual(
+      expect.stringMatching(/gets \/dev\/null on stdin/),
+    );
+  });
 });
 
 describe('the hung/overdue watchdog (T13563)', () => {
@@ -389,7 +559,7 @@ describe('the hung/overdue watchdog (T13563)', () => {
         }
       },
     });
-    await runGoverned(base(h, { notice: (line: string) => notices.push(line) }));
+    await runGoverned(base(h, { ...BUILD, notice: (line: string) => notices.push(line) }));
     expect(h.signals.some(([, s]) => s === 'SIGSTOP')).toBe(true);
     expect(notices.some((l) => l.startsWith('overdue:'))).toBe(false);
     expect(seen?.overdueAtMs ?? null).toBeNull();
@@ -422,6 +592,373 @@ describe('the hung/overdue watchdog (T13563)', () => {
   });
 });
 
+describe('T13889 queue deadlines', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ['test-run', 'sample'],
+    ['db-heavy', 'sample'],
+    ['test-run', 'admission'],
+    ['db-heavy', 'admission'],
+  ] as const)('keeps a %s waiter visible during a stalled %s and removes it on interruption (T14555)', async (cls, phase) => {
+    vi.useFakeTimers();
+    const h = harness({});
+    const notices: string[] = [];
+    const pending = (): Promise<never> => new Promise(() => {});
+    const running = runGoverned({
+      ...base(h, { cls, wait: true, timeoutMs: 120_000 }),
+      notice: (line) => notices.push(line),
+      deps: {
+        ...h.deps,
+        now: Date.now,
+        ...(phase === 'sample' ? { sample: pending } : { admit: pending, tryAcquire: pending }),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const entries = () =>
+      runAdmissionEntries(
+        [],
+        listRunJobs(join(dir, 'jobs'), {
+          now: Date.now,
+          start: (pid) => `start-${pid}`,
+        }),
+      );
+    expect(entries()).toMatchObject([
+      {
+        label: `run:${cls}`,
+        state: 'waiting',
+        footprintBytes: 0,
+        waitingReason: expect.stringMatching(/sampling|acquiring/),
+      },
+    ]);
+    expect(notices[0]).toMatch(/^waiting: .*\b(sampling|acquiring)\b/);
+    const [pendingJob] = listRunJobs(join(dir, 'jobs'), {
+      now: Date.now,
+      start: (pid) => `start-${pid}`,
+    });
+    if (pendingJob === undefined) throw new Error('missing pending run');
+    writeFileSync(
+      join(dir, 'jobs', `${pendingJob.id}.json`),
+      JSON.stringify({ ...pendingJob, waitingReason: 42 }),
+    );
+    expect(entries()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(entries()).toHaveLength(1);
+    h.forward('SIGTERM');
+    await vi.advanceTimersByTimeAsync(250);
+    expect(await running).toMatchObject({ kind: 'interrupted', signal: 'SIGTERM' });
+    expect(entries()).toEqual([]);
+    expect(h.spawned).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('publishes the db governor refusal and clears its waiter after admission (T14555)', async () => {
+    const notices: string[] = [];
+    const h = harness({
+      admissions: ['deny', 'grant'],
+      onSleep: (n, hh) => {
+        if (n === 1) {
+          expect(
+            listRunJobs(join(dir, 'jobs'), {
+              now: () => hh.clock.t,
+              start: (pid) => `start-${pid}`,
+            })[0]?.waitingReason,
+          ).toBe('no slot free');
+          expect(notices).toContain('waiting: no slot free');
+        } else hh.exit(0);
+      },
+    });
+    const result = await runGoverned(
+      base(h, {
+        cls: 'db-heavy',
+        wait: true,
+        notice: (line: string) => notices.push(line),
+      }),
+    );
+    expect(result).toMatchObject({ kind: 'exited', exitCode: 0 });
+    expect(readdirSync(join(dir, 'jobs'))).toEqual([]);
+  });
+
+  it('bounds explicit repeated db deferrals with a non-divisible poll interval', async () => {
+    const h = harness({ admissions: ['deny'] });
+    const started = h.clock.t;
+    const result = await runGoverned(
+      base(h, { cls: 'db-heavy', wait: true, timeoutMs: 1001, queuePollMs: 400 }),
+    );
+    expect(result.kind).toBe('deferred');
+    expect(h.clock.t - started).toBe(1001);
+    expect(h.acquires).toBe(3);
+    expect(h.spawned).toEqual([]);
+  });
+
+  it('applies the default thirty-minute deadline to a pending admission', async () => {
+    vi.useFakeTimers();
+    const h = harness({});
+    let settled = false;
+    const running = runGoverned({
+      ...base(h, { wait: true }),
+      deps: { ...h.deps, now: Date.now, admit: () => new Promise(() => {}) },
+    }).then((result) => {
+      settled = true;
+      return result;
+    });
+    await vi.advanceTimersByTimeAsync(1_799_999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(250);
+    expect((await running).kind).toBe('deferred');
+    expect(h.spawned).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    { cleared: false, fullStall: false },
+    { cleared: true, fullStall: false },
+    { cleared: false, fullStall: true },
+  ])('retains known pressure in a timer-driven timeout: $cleared, full stall $fullStall', async ({
+    cleared,
+    fullStall,
+  }) => {
+    vi.useFakeTimers();
+    const h = harness({});
+    const notices: string[] = [];
+    const reading: MemoryPressureReading = fullStall
+      ? {
+          ...PRESSURE_READING,
+          score: 0,
+          fullStall: 12,
+          refusalReason: 'memory full avg10 12 is above 10',
+        }
+      : PRESSURE_READING;
+    const running = runGoverned({
+      ...base(h, { wait: true, timeoutMs: 1001, notice: (line: string) => notices.push(line) }),
+      deps: {
+        ...h.deps,
+        now: Date.now,
+        admit: async (_req, opts) => {
+          opts.memoryPressure?.waiting(reading, 0);
+          if (cleared) opts.memoryPressure?.admitted(0, null);
+          return new Promise(() => {});
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(notices).toContainEqual(
+      expect.stringContaining(
+        fullStall ? 'waiting: memory full avg10 12 is above 10' : 'waiting: memory pressure 40',
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(250);
+    const result = await running;
+    expect(result.kind).toBe('deferred');
+    if (result.kind !== 'deferred') throw new Error('expected timed-out admission');
+    expect(result.details.memoryPressure).toEqual(cleared ? null : reading);
+    expect(result.details.queuePosition).toBeNull();
+    if (cleared) {
+      expect(result.reason).not.toContain('last reported memory pressure');
+      expect(result.fix).not.toContain('short of memory');
+    } else {
+      expect(result.reason).toContain(
+        fullStall
+          ? 'last reported memory full avg10 12 is above 10'
+          : 'last reported memory pressure 40',
+      );
+      expect(result.fix).toContain('short of memory');
+      expect(result.details.retryAfterMs).toBe(10_000);
+    }
+    expect(h.spawned).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a wait held by pressure outside CLEO ends in the external-pressure verdict naming the programs (T14282)', async () => {
+    const h = harness({});
+    const details = {
+      topProcesses: [{ pid: 4242, command: 'codex', rssBytes: 13 * 1024 ** 3 }],
+      expectedAdmitAt: null,
+      waitedMs: 120_000,
+      memoryPressure: PRESSURE_READING,
+    };
+    const result = await runGoverned({
+      ...base(h, { wait: true, timeoutMs: 600_000 }),
+      deps: {
+        ...h.deps,
+        admit: async () => ({
+          admitted: false,
+          refusal: {
+            reason: 'memory pressure 40 (refused above 25)',
+            retryAfterMs: 10_000,
+            memoryPressure: PRESSURE_READING,
+            ahead: 0,
+            holders: [],
+            externalPressure: details,
+          },
+        }),
+      },
+    });
+    expect(result.kind).toBe('external-pressure');
+    if (result.kind !== 'external-pressure')
+      throw new Error('expected the external-pressure verdict');
+    expect(result.details).toEqual(details);
+    expect(result.details.topProcesses[0]?.rssBytes).toBeGreaterThan(0);
+    expect(result.details.expectedAdmitAt).toBeNull();
+    expect(result.fix).toContain('held outside CLEO by codex pid 4242 13.0 GiB');
+    expect(result.fix).not.toContain('CLEO_RESOURCES_MODE');
+    expect(h.spawned).toEqual([]);
+  });
+
+  it('bounds a stalled initial sample before admission', async () => {
+    vi.useFakeTimers();
+    const h = harness({});
+    const running = runGoverned({
+      ...base(h, { wait: true, timeoutMs: 1001 }),
+      deps: { ...h.deps, now: Date.now, sample: () => new Promise(() => {}) },
+    });
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(await running).toMatchObject({
+      kind: 'deferred',
+      details: { pressure: { reason: 'resource sample unavailable' } },
+    });
+    expect(h.acquires).toBe(0);
+    expect(h.spawned).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ['test-run', 'deadline'],
+    ['test-run', 'signal'],
+    ['db-heavy', 'deadline'],
+    ['db-heavy', 'signal'],
+  ] as const)('rejects a late %s grant after %s and releases it exactly once', async (cls, stop) => {
+    vi.useFakeTimers();
+    const h = harness({});
+    let resolveLedger: (out: AdmissionOutcome) => void = () => {};
+    let resolveSlot: (out: AdmissionResult) => void = () => {};
+    const ledger = new Promise<AdmissionOutcome>((resolve) => {
+      resolveLedger = resolve;
+    });
+    const slot = new Promise<AdmissionResult>((resolve) => {
+      resolveSlot = resolve;
+    });
+    const release = vi.fn(async () => {});
+    const running = runGoverned({
+      ...base(h, { cls, wait: true, timeoutMs: 1001 }),
+      deps: { ...h.deps, now: Date.now, admit: () => ledger, tryAcquire: () => slot },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    if (stop === 'signal') h.forward('SIGTERM');
+    else await vi.advanceTimersByTimeAsync(1001);
+    await vi.advanceTimersByTimeAsync(250);
+    expect((await running).kind).toBe(stop === 'signal' ? 'interrupted' : 'deferred');
+    if (cls === 'test-run') {
+      resolveLedger({
+        admitted: true,
+        grant: {
+          id: 'late',
+          token: 'late.token',
+          nested: false,
+          ungoverned: null,
+          waitedMs: 1001,
+          footprintBytes: 1,
+          release,
+        },
+      });
+    } else {
+      resolveSlot({ deferred: false, class: cls, slot: 0, acquiredAtMs: Date.now(), release });
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(h.spawned).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    'signal',
+    'deadline',
+  ] as const)('retires its real ledger waiter before returning after %s (T14498)', async (stop) => {
+    const ledgerDir = join(dir, 'admission');
+    const ledgerOpts = {
+      dir: ledgerDir,
+      capacityBytes: 10 * 1024 ** 3,
+      sample: async () => sampleOf('ok'),
+      env: {},
+      topMemory: () => [],
+    };
+    const holder = await admit(
+      { label: 'holder', footprintBytes: ledgerOpts.capacityBytes },
+      { ...ledgerOpts, wait: false },
+    );
+    if (!holder.admitted) throw new Error('expected holder');
+    const h = harness({});
+    const running = runGoverned({
+      ...base(h, { wait: true, timeoutMs: 500 }),
+      deps: {
+        ...h.deps,
+        now: Date.now,
+        admit: (req, opts) => admit(req, { ...opts, ...ledgerOpts }),
+      },
+    });
+    try {
+      await vi.waitFor(() => expect(readLedger(ledgerDir)).toHaveLength(2), { interval: 5 });
+      if (stop === 'signal') h.forward('SIGTERM');
+      expect((await running).kind).toBe(stop === 'signal' ? 'interrupted' : 'deferred');
+      expect(readLedger(ledgerDir).map((entry) => entry.label)).toEqual(['holder']);
+      expect(existsSync(join(ledgerDir, 'ledger.json.lock'))).toBe(false);
+      expect(h.spawned).toEqual([]);
+    } finally {
+      await holder.grant.release();
+    }
+  });
+
+  it('retires a late real ledger grant before returning (T14498)', async () => {
+    const ledgerDir = join(dir, 'admission');
+    const h = harness({});
+    const result = await runGoverned({
+      ...base(h, { wait: true }),
+      deps: {
+        ...h.deps,
+        now: Date.now,
+        admit: async (req, opts) => {
+          const out = await admit(req, {
+            ...opts,
+            dir: ledgerDir,
+            capacityBytes: 10 * 1024 ** 3,
+            sample: async () => sampleOf('ok'),
+            env: {},
+            topMemory: () => [],
+          });
+          h.forward('SIGTERM');
+          return out;
+        },
+      },
+    });
+    expect(result.kind).toBe('interrupted');
+    expect(readLedger(ledgerDir)).toEqual([]);
+    expect(existsSync(join(ledgerDir, 'ledger.json.lock'))).toBe(false);
+    expect(h.spawned).toEqual([]);
+  });
+
+  it.each([
+    'immediate',
+    'nested',
+    'fail-open',
+  ] as const)('preserves %s admission and lets the child run past its queue deadline', async (mode) => {
+    const h = harness({
+      ledgerNested: mode === 'nested',
+      ...(mode === 'fail-open'
+        ? { acquireThrows: Object.assign(new Error('permission denied'), { code: 'EACCES' }) }
+        : {}),
+      onSample: (n, hh) => n === 2 && hh.exit(0),
+    });
+    const result = await runGoverned(base(h, { wait: true, timeoutMs: 10, pollMs: 5000 }));
+    expect(result).toMatchObject({ kind: 'exited', exitCode: 0, durationMs: 5000 });
+    expect(h.spawned).toHaveLength(1);
+    expect(h.released).toBe(mode === 'fail-open' ? 0 : 1);
+  });
+});
+
 describe('runGoverned', () => {
   it('runs an admitted command and cleans up', async () => {
     const h = harness({ onSample: (n, hh) => n === 2 && hh.exit(0) });
@@ -438,6 +975,50 @@ describe('runGoverned', () => {
     expect(h.released).toBe(1);
     expect(h.signals).toEqual([]);
     expect(readdirSync(join(dir, 'jobs'))).toEqual([]);
+  });
+
+  it('tracks the child group and records the child right after the spawn, and reaps orphans while queued (T13046, T14066)', async () => {
+    _resetToolGroupsForTest();
+    const h = harness({ onSample: (n, hh) => n === 2 && hh.exit(0) });
+    const jobs = join(dir, 'jobs');
+    const recorded: Array<{ pid: number; startedAt: string | null }> = [];
+    const admitInner = h.deps.admit;
+    if (admitInner === undefined) throw new Error('harness has no admit');
+    h.deps.admit = async (req, o) => {
+      // A runner SIGKILLed while this one queued: its orphaned child group is
+      // stopped on the waiter's next pass, not only when a run starts.
+      writeRunJob(
+        {
+          ...olderJob(),
+          id: 'dead-runner',
+          pid: 4_000_001,
+          runnerStart: 'gone',
+          childPid: 4_000_002,
+          childStart: 'c',
+          leadsGroup: true,
+        },
+        jobs,
+      );
+      o.onPass?.();
+      const out = await admitInner(req, o);
+      return out.admitted
+        ? { ...out, grant: { ...out.grant, recordChild: (c) => recorded.push(c) } }
+        : out;
+    };
+    const groupsAtStart: number[][] = [];
+    h.deps.start = (pid) => {
+      if (pid === 500) groupsAtStart.push(activeToolGroups());
+      return `start-${pid}`;
+    };
+    await runGoverned(base(h));
+    expect(h.signals).toEqual([
+      [4_000_002, 'SIGCONT'],
+      [4_000_002, 'SIGTERM'],
+    ]);
+    // The group was tracked before the first thing done after the spawn.
+    expect(groupsAtStart[0]).toEqual([500]);
+    expect(recorded).toEqual([{ pid: 500, startedAt: 'start-500' }]);
+    expect(activeToolGroups()).toEqual([]);
   });
 
   it('T13237: a full-build asks the ledger for the exclusive slot; other classes do not', async () => {
@@ -500,7 +1081,7 @@ describe('runGoverned', () => {
       levels: ['ok', 'backoff', 'backoff', 'ok', 'ok'],
       onSample: (n, hh) => n === 5 && hh.exit(0),
     });
-    const r = await runGoverned(base(h));
+    const r = await runGoverned(base(h, BUILD));
     expect(h.signals).toEqual([
       [500, 'SIGSTOP'],
       [500, 'SIGCONT'],
@@ -534,12 +1115,176 @@ describe('runGoverned', () => {
       levels: ['ok', 'backoff'],
       onSleep: (n, hh) => n === 2 && hh.exit(null, 'SIGKILL'),
     });
-    const r = await runGoverned(base(h));
+    const r = await runGoverned(base(h, BUILD));
     expect(h.signals).toEqual([
       [500, 'SIGSTOP'],
       [500, 'SIGCONT'],
     ]);
     expect(r).toMatchObject({ kind: 'exited', signal: 'SIGKILL', pauses: 1 });
+  });
+
+  /**
+   * T14075 (axiom-qa): a Postgres integration test was SIGSTOPped 9 min and
+   * its 60 s verifier timed out. --no-pause runs are never paused; pressure
+   * keeps them queued before admission instead.
+   */
+  it('--no-pause: the ledger is told it is never paused, and it is never SIGSTOPped at backoff', async () => {
+    writeRunJob(olderJob(), join(dir, 'jobs'));
+    const h = harness({
+      levels: ['backoff', 'backoff', 'backoff'],
+      onSample: (n, hh) => n === 3 && hh.exit(0),
+    });
+    const r = await runGoverned(base(h, { noPause: true, wait: true }));
+    expect(h.requests).toEqual([
+      expect.objectContaining({ label: 'run:test-run', neverPause: true }),
+    ]);
+    expect(h.signals.filter(([, s]) => s === 'SIGSTOP')).toEqual([]);
+    expect(r).toMatchObject({ kind: 'exited', pauses: 0 });
+  });
+
+  it('--no-pause outside the ledger (db-heavy) without --wait is deferred at backoff, with nothing started', async () => {
+    const h = harness({ levels: ['backoff'] });
+    const r = await runGoverned(
+      base(h, { cls: 'db-heavy', argv: ['node', 'migrate.js'], noPause: true }),
+    );
+    expect(r.kind).toBe('deferred');
+    expect(r.kind === 'deferred' && r.reason).toMatch(
+      /never paused \(--no-pause\) starts only below backoff/,
+    );
+    expect(h.acquires).toBe(0);
+    expect(h.spawned).toEqual([]);
+  });
+
+  /**
+   * T14098: macOS main CI on d603f57f4 sat at backoff from load outside CLEO,
+   * and a never-paused test run deferred while CLEO held nothing. The real
+   * ledger, CPU-saturated (backoff while the memory gate admits), decides.
+   */
+  describe('a non-pausable run at backoff, on the real ledger (T14098)', () => {
+    const GIB = 1024 ** 3;
+    const cpuBackoff = (): ResourceSample => ({
+      ...sampleOf('ok'),
+      cpuPressure: { some: { avg10: 60, avg60: 60, avg300: 60, totalUs: 0 }, full: null },
+    });
+    const ledgerOpts = (ledgerDir: string) => ({
+      dir: ledgerDir,
+      capacityBytes: 10 * GIB,
+      sample: async () => cpuBackoff(),
+      env: {},
+      topMemory: () => [],
+      now: Date.now,
+    });
+    const onLedger = (h: Harness, ledgerDir: string): void => {
+      h.deps = {
+        ...h.deps,
+        admit: (req: AdmissionRequest, o: AdmitOptions) => {
+          h.requests.push(req);
+          return admit(req, { ...o, ...ledgerOpts(ledgerDir) });
+        },
+      };
+    };
+
+    it('CLEO idle: admitted by the idle rule, and the notice names it', async () => {
+      const ledgerDir = join(dir, 'admission');
+      const notices: Array<[string, string]> = [];
+      const h = harness({
+        levels: ['backoff', 'backoff'],
+        onSample: (n, hh) => n === 2 && hh.exit(0),
+      });
+      onLedger(h, ledgerDir);
+      const r = await runGoverned(
+        base(h, {
+          footprintBytes: 2 * GIB, // fits the 8 GiB reclaimable; the class default may not
+          notice: (m: string, l: string) => notices.push([l, m]),
+        }),
+      );
+      expect(r).toMatchObject({ kind: 'exited', pauses: 0 });
+      expect(h.requests).toEqual([expect.objectContaining({ neverPause: true })]);
+      expect(notices).toContainEqual([
+        'warn',
+        expect.stringMatching(/^admitted by the idle rule: no CLEO run was admitted/),
+      ]);
+    });
+
+    it('a CLEO run admitted: held, deferred with the rule named, nothing started', async () => {
+      const ledgerDir = join(dir, 'admission');
+      const holder = await admit(
+        { label: 'run:scoped-build', footprintBytes: 2 * GIB },
+        { ...ledgerOpts(ledgerDir), wait: false },
+      );
+      expect(holder.admitted).toBe(true);
+      try {
+        const h = harness({ levels: ['backoff'] });
+        onLedger(h, ledgerDir);
+        const r = await runGoverned(base(h, { footprintBytes: 2 * GIB }));
+        expect(r.kind).toBe('deferred');
+        expect(r.kind === 'deferred' && r.reason).toMatch(
+          /machine at backoff; this run is never paused, so it starts only when no CLEO run is admitted/,
+        );
+        expect(h.spawned).toEqual([]);
+      } finally {
+        if (holder.admitted) await holder.grant.release();
+      }
+    });
+  });
+
+  it('T14093: a hooked git push is never paused like --no-pause, and says why', async () => {
+    writeRunJob(olderJob(), join(dir, 'jobs'));
+    const notices: Array<[string, string]> = [];
+    const h = harness({
+      levels: ['backoff', 'backoff', 'ok', 'backoff', 'backoff'],
+      onSample: (n, hh) => n === 5 && hh.exit(0),
+    });
+    h.deps = { ...h.deps, hookInstalled: (hook) => hook === 'pre-push' };
+    const r = await runGoverned(
+      base(h, {
+        cls: 'scoped-build',
+        argv: ['git', 'push'],
+        wait: true,
+        notice: (m: string, l: string) => notices.push([l, m]),
+      }),
+    );
+    expect(h.signals.filter(([, s]) => s === 'SIGSTOP')).toEqual([]);
+    expect(r).toMatchObject({
+      kind: 'exited',
+      pauses: 0,
+      notPausable: expect.stringMatching(/^it runs the pre-push hook, which may run tests/),
+    });
+    expect(h.requests).toEqual([expect.objectContaining({ neverPause: true })]);
+    expect(notices).toContainEqual([
+      'info',
+      expect.stringMatching(/^never paused: it runs the pre-push hook/),
+    ]);
+  });
+
+  it('T14093: vitest and pnpm test are never paused; a hook-free push and a build still pause', async () => {
+    const paused = async (over: Record<string, unknown>): Promise<boolean> => {
+      rmSync(join(dir, 'jobs'), { recursive: true, force: true });
+      writeRunJob(olderJob(), join(dir, 'jobs'));
+      const h = harness({
+        levels: ['ok', 'backoff', 'backoff'],
+        onSample: (n, hh) => n === 3 && hh.exit(0),
+      });
+      h.deps = { ...h.deps, hookInstalled: () => false };
+      await runGoverned(base(h, over));
+      return h.signals.some(([, s]) => s === 'SIGSTOP');
+    };
+    expect(await paused({ cls: 'test-run', argv: ['npx', 'vitest', 'run', 'a.test.ts'] })).toBe(
+      false,
+    );
+    expect(await paused({ cls: 'scoped-build', argv: ['pnpm', 'test'] })).toBe(false);
+    expect(await paused({ cls: 'scoped-build', argv: ['git', 'push'] })).toBe(true);
+    expect(await paused(BUILD)).toBe(true);
+  });
+
+  it('the default is unchanged: the same younger run at backoff is paused (T14075)', async () => {
+    writeRunJob(olderJob(), join(dir, 'jobs'));
+    const h = harness({
+      levels: ['ok', 'backoff', 'backoff'],
+      onSample: (n, hh) => n === 3 && hh.exit(0),
+    });
+    await runGoverned(base(h, { ...BUILD, wait: true }));
+    expect(h.signals).toContainEqual([500, 'SIGSTOP']);
   });
 
   it('never pauses an install, even when younger at backoff', async () => {
@@ -890,7 +1635,7 @@ describe('--passthrough and a terminal in the foreground (#1777 R7)', () => {
       levels: ['ok', 'backoff', 'backoff'],
       onSample: (n, hh) => n === 3 && hh.exit(0),
     });
-    await runGoverned(base(h, { passthrough: true }));
+    await runGoverned(base(h, { ...BUILD, passthrough: true }));
     expect(h.spawned[0]).toMatchObject({ passthrough: true, detached: true });
     expect(h.signals).toEqual([
       [500, 'SIGSTOP'],
@@ -943,7 +1688,7 @@ describe('--passthrough and a terminal in the foreground (#1777 R7)', () => {
         }
       },
     });
-    await runGoverned(base(h));
+    await runGoverned(base(h, BUILD));
     expect(record).toMatchObject({ leadsGroup: true, pausable: true });
   });
 
@@ -1036,7 +1781,9 @@ describe('notice levels (#1777 R7: --passthrough prints only warnings)', () => {
       levels: ['ok', 'backoff', 'backoff', 'ok', 'ok'],
       onSample: (n, hh) => n === 5 && hh.exit(0),
     });
-    await runGoverned(base(h, { notice: (m: string, l: string) => notices.push([l, m]) }));
+    await runGoverned(
+      base(h, { ...BUILD, notice: (m: string, l: string) => notices.push([l, m]) }),
+    );
     expect(notices.map(([l, m]) => [l, m.split(':')[0]])).toEqual([
       ['warn', 'paused'],
       ['warn', 'resumed.'],
@@ -1049,7 +1796,9 @@ describe('notice levels (#1777 R7: --passthrough prints only warnings)', () => {
       acquireThrows: Object.assign(new Error('EROFS'), { code: 'EROFS' }),
       onSample: (n, hh) => n === 2 && hh.exit(0),
     });
-    await runGoverned(base(h, { notice: (m: string, l: string) => notices.push([l, m]) }));
+    await runGoverned(
+      base(h, { ...BUILD, notice: (m: string, l: string) => notices.push([l, m]) }),
+    );
     expect(notices).toEqual([['warn', expect.stringContaining('running ungoverned')]]);
   });
 
@@ -1061,6 +1810,7 @@ describe('notice levels (#1777 R7: --passthrough prints only warnings)', () => {
     });
     const qr = await runGoverned(
       base(q, {
+        ...BUILD,
         wait: true,
         queuePollMs: 1000,
         timeoutMs: 60_000,
@@ -1081,6 +1831,7 @@ describe('notice levels (#1777 R7: --passthrough prints only warnings)', () => {
     });
     const sr = await runGoverned(
       base(s0, {
+        ...BUILD,
         wait: true,
         timeoutMs: 60_000,
         notice: (m: string, l: string) => slow.push([l, m]),
@@ -1100,7 +1851,7 @@ describe('notice levels (#1777 R7: --passthrough prints only warnings)', () => {
       ledgerNested: true,
       onSample: (n, hh) => n === 2 && hh.exit(0),
     });
-    await runGoverned(base(h, { notice: (m: string, l: string) => nested.push([l, m]) }));
+    await runGoverned(base(h, { ...BUILD, notice: (m: string, l: string) => nested.push([l, m]) }));
     expect(nested).toEqual([['info', expect.stringContaining('nested in an admitted run')]]);
   });
 });
@@ -1178,5 +1929,145 @@ describe('a SIGKILLed runner whose child still runs keeps its slot (T12963)', ()
     expect(seen.groups).toEqual([CHILD]);
     expect(seen.whileLive).toBeNull();
     expect(seen.onceGone).toBe('dead');
+  });
+});
+
+describe("cleo run's child lifecycle (T14080, T13002, T12994)", () => {
+  it('T14080: when its parent dies it stops the child group, escalates to SIGKILL, and releases the charge', async () => {
+    let parentAlive = true;
+    const h = harness({
+      onSample: (n) => {
+        if (n === 2) parentAlive = false;
+      },
+    });
+    h.deps = { ...h.deps, currentPpid: () => (parentAlive ? 4242 : 1), ppid: 4242 };
+    const signal = h.deps.signal;
+    h.deps = {
+      ...h.deps,
+      signal: (pid, sig) => {
+        // The child ignores SIGTERM and dies only on SIGKILL.
+        if (sig === 'SIGKILL') setImmediate(() => h.exit(null, 'SIGKILL'));
+        return signal?.(pid, sig) ?? true;
+      },
+    };
+    const notices: string[] = [];
+    const r = await runGoverned(base(h, { pollMs: 5_000, notice: (m: string) => notices.push(m) }));
+    expect(r).toMatchObject({ kind: 'exited', signal: 'SIGKILL' });
+    expect(h.signals).toEqual([
+      [500, 'SIGCONT'],
+      [500, 'SIGTERM'],
+      [500, 'SIGKILL'],
+    ]);
+    expect(notices).toContainEqual(
+      expect.stringContaining('its parent process (pid 4242) is gone'),
+    );
+    // The exit path released the ledger charge and removed the job record.
+    expect(h.released).toBe(1);
+    expect(readdirSync(join(dir, 'jobs'))).toEqual([]);
+  });
+
+  it('T14080: a run started with --detach survives its parent exiting', async () => {
+    let parentAlive = true;
+    const h = harness({
+      onSample: (n, hh) => {
+        if (n === 2) parentAlive = false; // the launcher exits on purpose
+        if (n === 5) hh.exit(0); // the run finishes on its own, later
+      },
+    });
+    h.deps = { ...h.deps, currentPpid: () => (parentAlive ? 4242 : 1), ppid: 4242 };
+    let record: RunJob | null = null;
+    const start = h.deps.start;
+    h.deps = {
+      ...h.deps,
+      start: (pid) => {
+        // Called first for the runner (before the record exists), then for the child.
+        const jobs = join(dir, 'jobs');
+        const [file] = existsSync(jobs) ? readdirSync(jobs) : [];
+        if (file) record = JSON.parse(readFileSync(join(jobs, file), 'utf8')) as RunJob;
+        return start?.(pid) ?? null;
+      },
+    };
+    const r = await runGoverned(base(h, { detach: true }));
+    expect(r).toMatchObject({ kind: 'exited', exitCode: 0 });
+    expect(h.signals).toEqual([]);
+    expect(record).toMatchObject({ detached: true });
+  });
+
+  it('T14080: a run whose parent lives is never stopped', async () => {
+    const h = harness({ onSample: (n, hh) => n === 3 && hh.exit(0) });
+    h.deps = { ...h.deps, currentPpid: () => 4242, ppid: 4242 };
+    await runGoverned(base(h));
+    expect(h.signals).toEqual([]);
+  });
+
+  it('T13002: a group-wide signal the enclosing runner just forwarded reaches the nested child once', async () => {
+    const outer: RunJob = { ...olderJob(), id: 'outer', childPid: 777, childStart: 'start-777' };
+    writeRunJob(outer, join(dir, 'jobs'));
+    const h = harness({
+      groupOf: () => 777,
+      onSample: (n, hh) => {
+        if (n === 2) {
+          // The outer runner records the SIGINT it sends to its child's whole group.
+          writeRunJob(
+            { ...outer, forwardedSignal: { signal: 'SIGINT', atMs: hh.clock.t } },
+            join(dir, 'jobs'),
+          );
+          hh.forward('SIGINT'); // that group delivery: the nested child already has it
+          hh.forward('SIGTERM'); // sent to this runner alone: still forwarded
+          hh.exit(null, 'SIGTERM');
+        }
+      },
+    });
+    await runGoverned(base(h));
+    expect(h.signals).toEqual([
+      [500, 'pid:SIGCONT'],
+      [500, 'pid:SIGTERM'],
+    ]);
+  });
+
+  it('T13002: a runner that forwards to its child group records it for nested runners', async () => {
+    const recorded: unknown[] = [];
+    const h = harness({
+      onSample: (n, hh) => {
+        if (n === 2) {
+          hh.forward('SIGTERM');
+          hh.exit(null, 'SIGTERM');
+        }
+      },
+    });
+    const signal = h.deps.signal;
+    h.deps = {
+      ...h.deps,
+      signal: (pid, sig) => {
+        const [file] = readdirSync(join(dir, 'jobs'));
+        if (file)
+          recorded.push(JSON.parse(readFileSync(join(dir, 'jobs', file), 'utf8')).forwardedSignal);
+        return signal?.(pid, sig) ?? true;
+      },
+    };
+    await runGoverned(base(h));
+    expect(recorded[0]).toEqual({ signal: 'SIGTERM', atMs: expect.any(Number) });
+  });
+
+  it('T12994: a nested db-heavy run whose first ps failed rides its parent on a later poll', async () => {
+    writeRunJob(
+      { ...olderJob(), id: 'outer', class: 'db-heavy', childPid: 777, childStart: 'start-777' },
+      join(dir, 'jobs'),
+    );
+    let psCalls = 0;
+    const h = harness({
+      admissions: ['deny'],
+      groupOf: () => (++psCalls === 1 ? null : 777),
+      ancestorsOf: () => null,
+      onSample: (n, hh) => n >= 3 && hh.exit(0),
+    });
+    const r = await runGoverned(
+      base(h, { cls: 'db-heavy', wait: true, timeoutMs: 600_000, queuePollMs: 1000 }),
+    );
+    expect(r).toMatchObject({ kind: 'exited', exitCode: 0, slot: -1 });
+    // It rode the parent: no self-wait, never detached into its own group.
+    expect(h.spawned[0]?.detached).toBe(false);
+    expect(h.clock.t - 1_000_000).toBeLessThan(600_000);
+    expect(h.acquires).toBe(1);
   });
 });

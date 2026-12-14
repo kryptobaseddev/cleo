@@ -7,14 +7,23 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { EvidenceAtom } from '@cleocode/contracts';
+import { fileURLToPath } from 'node:url';
+import type { EvidenceAtom, EvidenceValidationContext } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { testRunTreeMismatchReason } from '../affected-scope.js';
 import { validateAtom } from '../evidence.js';
-import { reportFreshness } from '../test-run-binding.js';
+import { reportFreshness, testRunCoversChange } from '../test-run-binding.js';
 import { captureTreeHash } from '../tool-cache.js';
 
 function git(dir: string, args: string[], env: NodeJS.ProcessEnv = {}): string {
@@ -293,6 +302,45 @@ describe('a report must be fresher than the change and cover it (T12965 review)'
     });
   });
 
+  describe('main moving on after a run on the default branch (T13784)', () => {
+    /** Run at t0+10s on main; then main gains an unrelated commit at t0+20s (a pull). */
+    function pullAfterRun(landOnOrigin: boolean) {
+      const t0 = Date.now();
+      const before = git(root, ['rev-parse', 'HEAD']);
+      git(root, ['update-ref', 'refs/remotes/origin/main', before]);
+      const path = report([join(root, 'src', 'a.test.ts')], t0 + 10_000);
+      mkdirSync(join(root, 'tooling'), { recursive: true });
+      writeFileSync(join(root, 'tooling', 'print-bridge.mjs'), 'export {};\n');
+      touch(join(root, 'tooling', 'print-bridge.mjs'), t0 + 15_000);
+      git(root, ['add', '.']);
+      commitAt(root, 'print-bridge: unrelated', t0 + 20_000);
+      const after = git(root, ['rev-parse', 'HEAD']);
+      if (landOnOrigin) git(root, ['update-ref', 'refs/remotes/origin/main', after]);
+      return { path, before, after };
+    }
+
+    it('green: a landed commit after the run does not stale it; HEAD as of the run is recorded', async () => {
+      const { path, before, after } = pullAfterRun(true);
+      const r = await validateAtom({ kind: 'test-run', path }, root);
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      expect(r.ok && r.atom).toMatchObject({ headSha: after, runHeadSha: before });
+    });
+
+    it('red: a commit after the run that is not on origin is the change, and stales it', async () => {
+      const { path } = pullAfterRun(false);
+      const r = await validateAtom({ kind: 'test-run', path }, root);
+      expect(!r.ok && r.codeName, JSON.stringify(r)).toBe('E_EVIDENCE_STALE');
+    });
+
+    it('red: a qa-run receipt keeps the strict rule (test-run only)', () => {
+      const { path } = pullAfterRun(true);
+      expect(reportFreshness(undefined, path, root, 'qa-run')).toMatchObject({
+        ok: false,
+        codeName: 'E_EVIDENCE_STALE',
+      });
+    });
+  });
+
   describe('relevance in a workspace with an origin', () => {
     const pkgTest = (name: string): string =>
       join(root, 'packages', name, 'src', `${name}.test.ts`);
@@ -443,6 +491,104 @@ describe('a report must be fresher than the change and cover it (T12965 review)'
       const path = report([pkgTest('a'), pkgTest('c')], Date.now() + 5_000);
       const r = await validateAtom({ kind: 'test-run', path }, root);
       expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({ untestedPackages: ['@x/d'] });
+    });
+
+    describe('a change outside every package, in a directory with tests (T13754)', () => {
+      const tool = (f: string): string => join(root, 'tooling', 'bridge', f);
+      beforeEach(() => {
+        // The tool and its tests are on main; the task branch edits the tool
+        // and one of its tests (VidaPeps T2063: tooling/print-bridge/*).
+        git(root, ['switch', '-q', 'main']);
+        mkdirSync(join(root, 'tooling', 'bridge'), { recursive: true });
+        writeFileSync(tool('bridge.mjs'), 'export const b = 1;\n');
+        writeFileSync(tool('bridge.test.mjs'), 'export {};\n');
+        writeFileSync(tool('queue.test.mjs'), 'export {};\n');
+        git(root, ['add', '.']);
+        git(root, ['commit', '-q', '-m', 'tooling']);
+        git(root, ['push', '-q', 'origin', 'main']);
+        git(root, ['switch', '-q', '-c', 'task/T3']);
+        writeFileSync(tool('bridge.mjs'), 'export const b = 2;\n');
+        writeFileSync(tool('bridge.test.mjs'), 'export const t = 2;\n');
+        git(root, ['commit', '-q', '-am', 'T3: change the bridge']);
+      });
+
+      it('green: a report passing every test file of the directory stands', async () => {
+        const path = report([tool('bridge.test.mjs'), tool('queue.test.mjs')], Date.now() + 5_000);
+        const r = await validateAtom({ kind: 'test-run', path }, root);
+        expect(r.ok, JSON.stringify(r)).toBe(true);
+      });
+
+      it('red: running only the edited test file leaves the directory uncovered', async () => {
+        const path = report([tool('bridge.test.mjs')], Date.now() + 5_000);
+        const r = await validateAtom({ kind: 'test-run', path }, root);
+        expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+          /does not run tooling\/bridge\/queue\.test\.mjs.*outside every workspace package/,
+        );
+      });
+
+      it('red: a mixed change must also cover the changed package', async () => {
+        writeFileSync(join(root, 'packages', 'a', 'src', 'index.ts'), 'export const x = 2;\n');
+        git(root, ['commit', '-q', '-am', 'T3: change a too']);
+        const tooling = [tool('bridge.test.mjs'), tool('queue.test.mjs')];
+        const short = await validateAtom(
+          { kind: 'test-run', path: report(tooling, Date.now() + 5_000) },
+          root,
+        );
+        expect(!short.ok && short.reason).toMatch(/covers no test file of @x\/a \(changed\)/);
+        const full = await validateAtom(
+          {
+            kind: 'test-run',
+            path: report([...tooling, pkgTest('a'), pkgTest('c')], Date.now() + 5_000),
+          },
+          root,
+        );
+        expect(full.ok, JSON.stringify(full)).toBe(true);
+      });
+
+      it('red (review of #2283): a sibling test beside a shared module does not skip its consumers', async () => {
+        // bridge.test.mjs imports ../shared/util.mjs; a trivial util.test.mjs
+        // added beside it must not narrow the owed run to tooling/shared.
+        mkdirSync(join(root, 'tooling', 'shared'), { recursive: true });
+        writeFileSync(join(root, 'tooling', 'shared', 'util.mjs'), 'export const u = 1;\n');
+        writeFileSync(tool('bridge.test.mjs'), "import '../shared/util.mjs';\n");
+        git(root, ['add', '.']);
+        git(root, ['commit', '-q', '-m', 'T3: shared util']);
+        writeFileSync(join(root, 'tooling', 'shared', 'util.mjs'), 'export const u = 2;\n');
+        writeFileSync(join(root, 'tooling', 'shared', 'util.test.mjs'), 'export {};\n');
+        git(root, ['add', '.']);
+        git(root, ['commit', '-q', '-m', 'T3: change util, add a trivial test']);
+        const changed = ['tooling/shared/util.mjs', 'tooling/shared/util.test.mjs'];
+        const narrow = testRunCoversChange(root, changed, ['tooling/shared/util.test.mjs']);
+        expect(!narrow.ok && narrow.reason, JSON.stringify(narrow)).toMatch(
+          /does not run tooling\/bridge\/bridge\.test\.mjs/,
+        );
+        const whole = testRunCoversChange(root, changed, [
+          'tooling/bridge/bridge.test.mjs',
+          'tooling/bridge/queue.test.mjs',
+          'tooling/shared/util.test.mjs',
+        ]);
+        expect(whole.ok, JSON.stringify(whole)).toBe(true);
+      });
+
+      it('the post-merge stand-in rule judges the same coverage', () => {
+        const changed = ['tooling/bridge/bridge.mjs', 'tooling/bridge/bridge.test.mjs'];
+        expect(
+          testRunCoversChange(root, changed, [
+            'tooling/bridge/bridge.test.mjs',
+            'tooling/bridge/queue.test.mjs',
+          ]).ok,
+        ).toBe(true);
+        expect(testRunCoversChange(root, changed, ['tooling/bridge/bridge.test.mjs']).ok).toBe(
+          false,
+        );
+        expect(
+          testRunCoversChange(
+            root,
+            ['pnpm-lock.yaml', ...changed],
+            ['tooling/bridge/bridge.test.mjs', 'tooling/bridge/queue.test.mjs'],
+          ).ok,
+        ).toBe(false);
+      });
     });
 
     describe('a workspace-wide change needs tool:test (T12965 review)', () => {
@@ -642,6 +788,388 @@ describe('relevance in a standalone single-package project (T13403)', () => {
     );
     expect(!none.ok && none.reason, JSON.stringify(none)).toMatch(
       /covers no test file of solo \(changed\)/,
+    );
+  });
+});
+
+/**
+ * A real Playwright 1.59 JSON report (`fixtures/playwright-json`), re-rooted at
+ * this checkout's `e2e/` and stamped as run at `startTime`.
+ */
+function playwrightReport(name: string, startTime: number, edit?: (r: PwReport) => void): string {
+  const fixture = fileURLToPath(
+    new URL(`./fixtures/playwright-json/${name}.json`, import.meta.url),
+  );
+  const parsed: PwReport = JSON.parse(readFileSync(fixture, 'utf-8'));
+  parsed.config.rootDir = join(root, 'e2e');
+  parsed.stats.startTime = new Date(startTime).toISOString();
+  edit?.(parsed);
+  mkdirSync(join(root, 'reports'), { recursive: true });
+  const path = join(root, 'reports', `playwright-${name}.json`);
+  writeFileSync(path, JSON.stringify(parsed));
+  return path;
+}
+
+/** The fields of a Playwright JSON report these tests rewrite. */
+interface PwReport {
+  config: { rootDir: string };
+  stats: { startTime: string; expected: number };
+}
+
+/**
+ * EscapePlan T732: a change adding an e2e spec could never prove testsPassed,
+ * because only vitest/jest reports were read (T14031).
+ */
+describe('Playwright JSON reports are test-run evidence (T14031)', () => {
+  it('AC1: files from suites[].file, counts from spec results, time from stats.startTime', async () => {
+    const r = await validateAtom(
+      { kind: 'test-run', path: playwrightReport('pass', Date.now() + 5_000) },
+      root,
+    );
+    expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({
+      testFiles: ['e2e/density.spec.mjs', 'e2e/venue.spec.mjs'],
+      passCount: 3,
+      failCount: 0,
+      skipCount: 1,
+    });
+  });
+
+  it('AC1: a run that started before the change is stale by stats.startTime', async () => {
+    const r = await validateAtom(
+      { kind: 'test-run', path: playwrightReport('pass', Date.now() - 60_000) },
+      root,
+    );
+    expect(!r.ok && r.codeName, JSON.stringify(r)).toBe('E_EVIDENCE_STALE');
+  });
+
+  it('AC2: a failing run is refused', async () => {
+    const r = await validateAtom(
+      { kind: 'test-run', path: playwrightReport('fail', Date.now() + 5_000) },
+      root,
+    );
+    expect(!r.ok && r.codeName, JSON.stringify(r)).toBe('E_EVIDENCE_TESTS_FAILED');
+    expect(!r.ok && r.reason).toMatch(/numFailedTests = 1/);
+  });
+
+  it('AC2: a skipped-only run is refused', async () => {
+    const r = await validateAtom(
+      { kind: 'test-run', path: playwrightReport('skipped', Date.now() + 5_000) },
+      root,
+    );
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(/no passed tests/);
+  });
+
+  it('AC2: a vacuous run (no tests found) is refused', async () => {
+    const r = await validateAtom(
+      { kind: 'test-run', path: playwrightReport('none', Date.now() + 5_000) },
+      root,
+    );
+    expect(!r.ok && r.codeName, JSON.stringify(r)).toBe('E_EVIDENCE_TESTS_FAILED');
+    expect(!r.ok && r.reason).toMatch(/No tests found/);
+  });
+
+  it('AC2: stats that disagree with the spec results are refused', async () => {
+    const path = playwrightReport('pass', Date.now() + 5_000, (r) => {
+      r.stats.expected = 9;
+    });
+    const r = await validateAtom({ kind: 'test-run', path }, root);
+    expect(!r.ok && r.codeName, JSON.stringify(r)).toBe('E_EVIDENCE_INVALID');
+    expect(!r.ok && r.reason).toMatch(/stats\.expected is 9, but its spec results count 3/);
+  });
+
+  it('a test that passed on retry (flaky) counts as passed', async () => {
+    const r = await validateAtom(
+      { kind: 'test-run', path: playwrightReport('flaky', Date.now() + 5_000) },
+      root,
+    );
+    expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({ passCount: 2, failCount: 0 });
+  });
+
+  describe('AC3: a vitest and a Playwright report of one write cover the change together', () => {
+    const file = (rel: string): string => join(root, rel);
+    const context = (paths: string[]): EvidenceValidationContext => ({
+      task: {
+        id: 'T1',
+        kind: 'work',
+        labels: [],
+        files: [],
+        acceptance: ['unit and e2e tests pass'],
+        verification: undefined,
+      },
+      gates: ['testsPassed'],
+      criteria: [],
+      testRunPaths: paths,
+    });
+
+    beforeEach(() => {
+      writeFileSync(join(root, '.gitignore'), 'reports/\n.cleo/\n');
+      writeFileSync(
+        join(root, 'package.json'),
+        JSON.stringify({ name: 'solo', scripts: { test: 'vitest run' } }),
+      );
+      writeFileSync(file('src/a.test.ts'), 'export {};\n');
+      git(root, ['add', '.']);
+      git(root, ['commit', '-q', '-m', 'solo']);
+      const origin = `${root}-origin.git`;
+      execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+      git(root, ['remote', 'add', 'origin', origin]);
+      git(root, ['push', '-q', '-u', 'origin', 'main']);
+      git(root, ['remote', 'set-head', 'origin', 'main']);
+      git(root, ['switch', '-q', '-c', 'task/T1']);
+      writeFileSync(file('src/a.ts'), 'export const a = 2;\n');
+      writeFileSync(file('src/a.test.ts'), 'export const t = 1;\n');
+      mkdirSync(file('e2e'), { recursive: true });
+      writeFileSync(file('e2e/density.spec.mjs'), 'export {};\n');
+      git(root, ['add', '.']);
+      git(root, ['commit', '-q', '-m', 'T1: change a, its test and an e2e spec']);
+    });
+    afterEach(() => rmSync(`${root}-origin.git`, { recursive: true, force: true }));
+
+    it('red: either report alone misses the other half of the change', async () => {
+      const unit = report([file('src/a.test.ts')], Date.now() + 5_000);
+      const e2e = playwrightReport('pass', Date.now() + 5_000);
+      const alone = await validateAtom({ kind: 'test-run', path: unit }, root);
+      expect(!alone.ok && alone.reason, JSON.stringify(alone)).toMatch(
+        /does not run the changed test file\(s\) e2e\/density\.spec\.mjs/,
+      );
+      const e2eAlone = await validateAtom({ kind: 'test-run', path: e2e }, root);
+      expect(!e2eAlone.ok && e2eAlone.reason, JSON.stringify(e2eAlone)).toMatch(
+        /does not run the changed test file\(s\) src\/a\.test\.ts/,
+      );
+    });
+
+    it('green: together each report stands and records its own files', async () => {
+      const unit = report([file('src/a.test.ts')], Date.now() + 5_000);
+      const e2e = playwrightReport('pass', Date.now() + 5_000);
+      const both = context([unit, e2e]);
+      const u = await validateAtom(
+        { kind: 'test-run', path: unit },
+        root,
+        undefined,
+        undefined,
+        both,
+      );
+      expect(u.ok && u.atom, JSON.stringify(u)).toMatchObject({ testFiles: ['src/a.test.ts'] });
+      const e = await validateAtom(
+        { kind: 'test-run', path: e2e },
+        root,
+        undefined,
+        undefined,
+        both,
+      );
+      expect(e.ok && e.atom, JSON.stringify(e)).toMatchObject({
+        testFiles: ['e2e/density.spec.mjs', 'e2e/venue.spec.mjs'],
+      });
+    });
+  });
+});
+
+/**
+ * T14084: Rust and Python projects had no test-run route (21 audited owner
+ * overrides): cargo nextest and pytest write JUnit XML, cargo test writes
+ * libtest JSON lines.
+ */
+describe('JUnit XML and libtest JSON reports are test-run evidence (T14084)', () => {
+  function write(name: string, text: string): string {
+    mkdirSync(join(root, 'reports'), { recursive: true });
+    const path = join(root, 'reports', name);
+    writeFileSync(path, text);
+    return path;
+  }
+
+  const stamp = (): string => new Date(Date.now() + 5_000).toISOString();
+
+  /** A pytest-style JUnit report: one suite, testcases with `file` attributes. */
+  function junit(cases: string, totals = 'tests="3" failures="0" errors="0" skipped="1"'): string {
+    return write(
+      'junit.xml',
+      `<?xml version="1.0" encoding="utf-8"?>\n<testsuites><testsuite name="pytest" ${totals} timestamp="${stamp()}">\n${cases}\n</testsuite></testsuites>\n`,
+    );
+  }
+
+  const passing =
+    '<testcase classname="tests.test_a" name="test_one" file="tests/test_a.py" time="0.01"/>\n' +
+    '<testcase classname="tests.test_a" name="test_two" file="tests/test_a.py" time="0.01"></testcase>\n' +
+    '<testcase classname="tests.test_b" name="test_skip" file="tests/test_b.py"><skipped message="later"/></testcase>';
+
+  it('a passing JUnit report binds like a vitest report: HEAD, tree and covered files', async () => {
+    const r = await validateAtom({ kind: 'test-run', path: junit(passing) }, root);
+    expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({
+      kind: 'test-run',
+      passCount: 2,
+      failCount: 0,
+      skipCount: 1,
+      headSha: git(root, ['rev-parse', 'HEAD']),
+      treeHash: git(root, ['rev-parse', 'HEAD^{tree}']),
+      testFiles: ['tests/test_a.py'],
+    });
+  });
+
+  it('a JUnit report with a failure or an error is refused', async () => {
+    const failing = passing.replace(
+      '<skipped message="later"/>',
+      '<failure message="assert 1 == 2">trace &lt;here&gt;</failure>',
+    );
+    const r = await validateAtom(
+      {
+        kind: 'test-run',
+        path: junit(failing, 'tests="3" failures="1" errors="0" skipped="0"'),
+      },
+      root,
+    );
+    expect(!r.ok && r.codeName, JSON.stringify(r)).toBe('E_EVIDENCE_TESTS_FAILED');
+  });
+
+  it('JUnit totals that disagree with the testcases are refused', async () => {
+    const r = await validateAtom(
+      { kind: 'test-run', path: junit(passing, 'tests="9" failures="0" errors="0" skipped="1"') },
+      root,
+    );
+    expect(!r.ok && r.codeName, JSON.stringify(r)).toBe('E_EVIDENCE_INVALID');
+    expect(!r.ok && r.reason).toMatch(/states 9 tests .* but its testcases count 3/);
+  });
+
+  /** cargo test / nextest libtest JSON lines. */
+  function libtest(events: object[]): string {
+    return write('libtest.json', `${events.map((e) => JSON.stringify(e)).join('\n')}\n`);
+  }
+
+  it('passing libtest JSON lines bind, grouped by binary', async () => {
+    const r = await validateAtom(
+      {
+        kind: 'test-run',
+        path: libtest([
+          { type: 'suite', event: 'started', test_count: 3 },
+          { type: 'test', event: 'started', name: 'parser::tests::reads' },
+          { type: 'test', event: 'ok', name: 'parser::tests::reads' },
+          { type: 'test', event: 'ok', name: 'parser::tests::writes' },
+          { type: 'test', event: 'ignored', name: 'parser::tests::slow' },
+          { type: 'suite', event: 'ok', passed: 2, failed: 0, ignored: 1, measured: 0 },
+        ]),
+      },
+      root,
+    );
+    expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({
+      kind: 'test-run',
+      passCount: 2,
+      failCount: 0,
+      skipCount: 1,
+      headSha: git(root, ['rev-parse', 'HEAD']),
+    });
+  });
+
+  it('a failed libtest test, or a summary that disagrees with the events, is refused', async () => {
+    const failed = await validateAtom(
+      {
+        kind: 'test-run',
+        path: libtest([
+          { type: 'test', event: 'ok', name: 'a::one' },
+          { type: 'test', event: 'failed', name: 'a::two', stdout: 'panicked' },
+          { type: 'suite', event: 'failed', passed: 1, failed: 1, ignored: 0 },
+        ]),
+      },
+      root,
+    );
+    expect(!failed.ok && failed.codeName, JSON.stringify(failed)).toBe('E_EVIDENCE_TESTS_FAILED');
+    const lying = await validateAtom(
+      {
+        kind: 'test-run',
+        path: libtest([
+          { type: 'test', event: 'ok', name: 'a::one' },
+          { type: 'suite', event: 'ok', passed: 5, failed: 0, ignored: 0 },
+        ]),
+      },
+      root,
+    );
+    expect(!lying.ok && lying.codeName, JSON.stringify(lying)).toBe('E_EVIDENCE_INVALID');
+    expect(!lying.ok && lying.reason).toMatch(/summary states 5 passed/);
+  });
+
+  /** A JUnit fixture with its timestamps moved to just after the change. */
+  function fixture(name: string): string {
+    const text = readFileSync(
+      fileURLToPath(new URL(`./fixtures/junit/${name}.xml`, import.meta.url)),
+      'utf-8',
+    ).replace(/timestamp="[^"]*"/g, `timestamp="${stamp()}"`);
+    return write(`${name}.xml`, text);
+  }
+
+  it("pytest's <testsuites> wrapper: counts and files from each testcase", async () => {
+    const r = await validateAtom({ kind: 'test-run', path: fixture('pytest') }, root);
+    expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({
+      passCount: 3,
+      failCount: 0,
+      skipCount: 1,
+      testFiles: ['tests/test_parser.py', 'tests/test_writer.py'],
+    });
+  });
+
+  it("nextest's one suite per binary: every suite's tests are counted", async () => {
+    const r = await validateAtom({ kind: 'test-run', path: fixture('nextest') }, root);
+    expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({
+      passCount: 3,
+      failCount: 0,
+      skipCount: 0,
+    });
+  });
+
+  it('nested <testsuite> elements are refused with the reason, never undercounted', async () => {
+    const r = await validateAtom({ kind: 'test-run', path: fixture('nested') }, root);
+    expect(!r.ok && r.codeName, JSON.stringify(r)).toBe('E_EVIDENCE_INVALID');
+    expect(!r.ok && r.reason).toMatch(/nests <testsuite> elements/);
+  });
+
+  it('a killed cargo test run (a suite started, never finished) is refused as truncated', async () => {
+    const killed = readFileSync(
+      fileURLToPath(new URL('./fixtures/libtest/killed.jsonl', import.meta.url)),
+      'utf-8',
+    );
+    const r = await validateAtom({ kind: 'test-run', path: write('killed.jsonl', killed) }, root);
+    expect(!r.ok && r.codeName, JSON.stringify(r)).toBe('E_EVIDENCE_INVALID');
+    expect(!r.ok && r.reason).toMatch(
+      /the libtest report is truncated \(a suite started but never finished\): the run did not complete/,
+    );
+    const short = await validateAtom(
+      {
+        kind: 'test-run',
+        path: libtest([
+          { type: 'suite', event: 'started', test_count: 3 },
+          { type: 'test', event: 'ok', name: 'a::one' },
+          { type: 'suite', event: 'ok', passed: 1, failed: 0, ignored: 0 },
+        ]),
+      },
+      root,
+    );
+    expect(!short.ok && short.reason, JSON.stringify(short)).toMatch(
+      /test_count 3 but reported 1 finished tests/,
+    );
+  });
+
+  it('nextest libtest-json-plus: interleaved suites of two binaries are tracked per binary', async () => {
+    const text = readFileSync(
+      fileURLToPath(new URL('./fixtures/libtest/nextest-plus-interleaved.jsonl', import.meta.url)),
+      'utf-8',
+    );
+    const r = await validateAtom(
+      { kind: 'test-run', path: write('nextest-plus.jsonl', text) },
+      root,
+    );
+    expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({ passCount: 3, failCount: 0 });
+    // The same stream cut before the parser binary's suite finished is truncated.
+    const cut = text.split('\n').filter(Boolean).slice(0, 8).join('\n');
+    const killed = await validateAtom(
+      { kind: 'test-run', path: write('nextest-plus-killed.jsonl', cut) },
+      root,
+    );
+    expect(!killed.ok && killed.reason, JSON.stringify(killed)).toMatch(
+      /truncated .*parser::parser has no ok or failed event/,
+    );
+  });
+
+  it('text that is none of the formats is refused by name', async () => {
+    const r = await validateAtom({ kind: 'test-run', path: write('junk.txt', 'ok 1\n') }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /not valid JSON, JUnit XML or libtest JSON lines/,
     );
   });
 });

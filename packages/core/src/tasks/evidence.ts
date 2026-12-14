@@ -10,7 +10,8 @@
  *   - {@link resolveToolCommand} maps `tool:<name>` to a runnable command
  *     using `.cleo/project-context.json` and per-`primaryType` fallbacks.
  *   - {@link runToolCached} memoises results per
- *     `(canonical, cmd, args, treeHash, envFingerprint)` and serialises
+ *     `(canonical, cmd, args, treeHash, envFingerprint, resourceEnv)` (the
+ *     heap and worker limits the run gets, T12989) and serialises
  *     concurrent identical runs via a cross-process lock,
  *     preventing the resource thrash observed when multiple `cleo verify`
  *     invocations spawned full toolchains in parallel.
@@ -34,19 +35,24 @@ import type {
   GateEvidence,
   HeavyToolResourcePlan,
   EvidenceAtomInput as ParsedEvidenceAtom,
+  Task,
   VerificationGate,
 } from '@cleocode/contracts';
 import {
   EvidenceParseError,
   GATE_EVIDENCE_REQUIREMENTS,
+  type GateProfileName,
+  PROFILE_GATE_EVIDENCE,
   parseEvidenceString,
   validateEvidenceForGate,
 } from '@cleocode/contracts/evidence-atom-schema.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-
+import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import {
+  brokenWorkTreeReason,
   describeUnusableEvidenceGitRoot,
+  discoveryEnv,
   E_EVIDENCE_GIT_ROOT,
   findNestedGitWorkTrees,
   findWorkTreeContainingCommit,
@@ -57,21 +63,29 @@ import {
 import { pushWarning } from '../output.js';
 import { getEffectiveHead } from '../worktree/effective-head.js';
 import type { AffectedTestRun } from './affected-packages.js';
+import type { ChangeSetDeps } from './change-set.js';
 import type { ViewComponentPr } from './component-pr.js';
 import { loadRecordedProjectRoots, rebaseLegacyEvidencePath } from './evidence-paths.js';
 import { HEAVY_HEAP_ENV, HEAVY_WORKERS_ENV, isHeavyTool } from './heavy-tool-env.js';
 import { DISABLE_ENV, describeMemoryLimit } from './heavy-tool-limit.js';
-import { qaRunUnionGapReason } from './qa-run-binding.js';
+import { qaRunUnionGapReason, typecheckCoverageGap } from './qa-run-binding.js';
 import {
   computeCommitRevalidationKey,
   readCommitRevalidationEntry,
   writeCommitRevalidationEntry,
 } from './revalidation-cache.js';
 import {
+  present,
+  readTestReport,
+  TEST_RUN_SHAPE_HINT,
+  type TestRunCounts,
+  type TestRunReportJson,
+} from './test-report-counts.js';
+import {
   bindTestRunReport,
+  configSchemaCompositionGap,
   coveredTestFiles,
   TEST_RUN_MAX_RECORDED_FILES,
-  type TestRunReport,
 } from './test-run-binding.js';
 import {
   captureHead,
@@ -88,6 +102,17 @@ import {
   resolveToolCommand,
 } from './tool-resolver.js';
 import { detectStaticVacuity, probeTscFileCount, VACUOUS_TOOL_FIX } from './tool-vacuity.js';
+import {
+  classifyEvidenceTask,
+  dataReceiptRoute,
+  declaredEvidenceKind,
+  evidenceProfileOf,
+  gateProfileOf,
+  ignoredProfileReason,
+  implementedCodeEvidence,
+  isDocumentArtifact,
+  isDocumentEvidencePath,
+} from './verification-policy.js';
 
 /**
  * Valid tool names recognised by the `tool:<name>` evidence atom.
@@ -231,6 +256,8 @@ export type ParsedAtom =
       prNumber: number;
       /** Component PR the integration PR landed (`pr:<component>@<integration>`, T12671). */
       componentPrNumber?: number;
+      /** `pr:<owner>/<repo>#<n>`: the lowercased repository the number belongs to (T13912). */
+      repo?: string;
     }
   | {
       /**
@@ -244,6 +271,27 @@ export type ParsedAtom =
       prNumber: number;
       /** Component PR the integration PR landed (`ci:<component>@<integration>`, T12671). */
       componentPrNumber?: number;
+      /** `ci:<owner>/<repo>#<n>`: the lowercased repository the number belongs to (T13912). */
+      repo?: string;
+    }
+  | {
+      /**
+       * A green repeat-run.yml run (T14149): `ci-run:<runId>`. Links criteria
+       * that need a heavy or repeated run; never `testsPassed` on its own.
+       */
+      kind: 'ci-run';
+      runId: number;
+    }
+  | {
+      /**
+       * Probed deployment (T14083): `deploy:<provider>/<deploymentId>@<sha>|<probe-url>`.
+       * Accepted only for the gates in `evidence.deploySatisfies`.
+       */
+      kind: 'deploy';
+      provider: string;
+      deploymentId: string;
+      sha: string;
+      probeUrl: string;
     }
   | {
       /**
@@ -325,7 +373,13 @@ export function parseEvidence(raw: string): ParsedEvidence {
  */
 export type AtomValidation =
   | { ok: true; atom: EvidenceAtom }
-  | { ok: false; reason: string; codeName: string };
+  | {
+      ok: false;
+      reason: string;
+      codeName: string;
+      /** T14831: each refused required-check evaluation's status, for a ci:/pr: atom. */
+      checksStatus?: readonly ('missing' | 'pending' | 'failed')[];
+    };
 
 /**
  * The two roots an evidence atom may be about, named so an arm cannot inherit
@@ -350,6 +404,27 @@ export type AtomValidation =
  *
  * @task T12238 (gh#1365)
  */
+/**
+ * Repo paths a task's change touches, for judging a `ci-run:` test file's
+ * relevance (T14149): its declared files and the files its recorded
+ * `implemented` evidence names (`files:` paths and `pr:` changed paths).
+ */
+function taskChangePaths(context: EvidenceValidationContext): string[] {
+  const implemented = context.task.verification?.evidence?.implemented?.atoms ?? [];
+  return [
+    ...new Set([
+      ...(context.task.files ?? []),
+      ...implemented.flatMap((atom) =>
+        atom.kind === 'files'
+          ? atom.files.map((file) => file.path)
+          : atom.kind === 'pr'
+            ? (atom.changedPaths ?? [])
+            : [],
+      ),
+    ]),
+  ].map(normalizeEvidencePath);
+}
+
 export interface EvidenceRoots {
   /**
    * Where CLEO keeps its own state — `.cleo/`, the BRAIN db, project context,
@@ -432,23 +507,63 @@ export async function validateAtom(
     storeRoot: projectRoot,
     executionRoot: resolveEvidenceExecutionRoot(projectRoot, undefined, executionRootHints),
   };
+  // T13912: `pr:<owner>/<repo>#<n>` names the repository the number belongs
+  // to; it must be the evidence git root's origin, never another repo's PR #n.
+  if ((parsed.kind === 'pr' || parsed.kind === 'ci') && parsed.repo !== undefined) {
+    const { originRepoSlug } = await import('../release/pr-evidence.js');
+    const origin = originRepoSlug(roots.executionRoot);
+    if (origin !== parsed.repo) {
+      return {
+        ok: false,
+        codeName: 'E_EVIDENCE_INVALID',
+        reason:
+          `${parsed.kind}:${parsed.repo}#${parsed.prNumber} names ${parsed.repo}, but the evidence ` +
+          `git root (${roots.executionRoot}) has origin ${origin ?? 'none on GitHub'}. Run it from ` +
+          "that repository's checkout, or declare it with CLEO_EVIDENCE_GIT_ROOT / evidence.gitRoot.",
+      };
+    }
+    const { repo, ...bare } = parsed;
+    const named = await validateAtom(bare, projectRoot, taskId, siblingCommitSha, context);
+    if (named.ok && (named.atom.kind === 'pr' || named.atom.kind === 'ci')) {
+      return { ...named, atom: { ...named.atom, repo } };
+    }
+    return named;
+  }
   switch (parsed.kind) {
     case 'commit':
       return validateCommit(parsed.sha, roots, taskId);
-    case 'files':
-      return validateFiles(
+    case 'files': {
+      const result = await validateFiles(
         parsed.paths,
         roots,
         taskId,
         anchorFor,
         Boolean(artifactPrs ?? context?.artifactCommitSha),
+        (path) =>
+          artifactPrs?.find((pr) =>
+            pr.deletedPaths?.some(
+              (deleted) => normalizeEvidencePath(deleted) === normalizeEvidencePath(path),
+            ),
+          ),
       );
+      if (!result.ok || result.atom.kind !== 'files' || (artifactPrs?.length ?? 0) < 2)
+        return result;
+      return {
+        ok: true,
+        atom: await creditCarriedHunks(result.atom, artifactPrs ?? [], roots.executionRoot),
+      };
+    }
     case 'test-run':
-      return validateTestRun(parsed.path, roots, taskId ?? context?.task.id);
+      return validateTestRun(
+        parsed.path,
+        roots,
+        taskId ?? context?.task.id,
+        context?.testRunPaths ?? [],
+      );
     case 'qa-run':
       return validateQaRun(parsed.path, roots, taskId ?? context?.task.id);
     case 'tool':
-      return validateTool(parsed.tool, roots, context);
+      return validateTool(parsed.tool, roots, context, siblingCommitSha);
     case 'url':
       return validateUrl(parsed.url);
     case 'note':
@@ -480,6 +595,46 @@ export async function validateAtom(
           ? { componentPrNumber: parsed.componentPrNumber }
           : {}),
         ...(context?.readOnly ? { readOnly: true } : {}),
+      });
+      return result.ok
+        ? { ok: true, atom: result.atom }
+        : {
+            ok: false,
+            reason: result.reason,
+            codeName: result.codeName,
+            ...(result.checksStatus ? { checksStatus: result.checksStatus } : {}),
+          };
+    }
+    case 'ci-run': {
+      // T14149: a repeat-run.yml run, read from GitHub in the repository. Its
+      // test file must be one the task changed or one a linked criterion names.
+      const owner = taskId ?? context?.task.id;
+      if (owner === undefined || context === undefined)
+        return {
+          ok: false,
+          reason: 'ci-run evidence needs the task context to judge which test file is relevant',
+          codeName: 'E_EVIDENCE_INVALID',
+        };
+      const { resolveCiRunEvidenceAtom } = await import('../release/ci-run-evidence.js');
+      const result = await resolveCiRunEvidenceAtom(parsed.runId, roots, {
+        taskId: owner,
+        changedPaths: taskChangePaths(context),
+        criteriaTexts: (context.creditedCriteria ?? []).map((criterion) => criterion.text),
+      });
+      return result.ok
+        ? { ok: true, atom: result.atom }
+        : { ok: false, reason: result.reason, codeName: result.codeName };
+    }
+    case 'deploy': {
+      // T14083: the project context is CLEO's own record (storeRoot); the
+      // deployed commit is resolved in the repository (executionRoot).
+      const { resolveDeployEvidenceAtom } = await import('../release/deploy-evidence.js');
+      const { loadProjectContext } = await import('../agents/variable-substitution.js');
+      const ctx = loadProjectContext(roots.storeRoot);
+      const owner = taskId ?? context?.task.id;
+      const result = await resolveDeployEvidenceAtom(parsed, roots, {
+        projectContext: ctx.loaded ? ctx.context : null,
+        ...(owner !== undefined ? { taskId: owner } : {}),
       });
       return result.ok
         ? { ok: true, atom: result.atom }
@@ -1090,8 +1245,10 @@ export function extractTaskAcFilesWithProvenance(task: {
 /**
  * Return the list of file paths a commit touched (added, modified, or deleted).
  *
- * Uses `git diff-tree --no-commit-id -r --name-only -m --first-parent` which
- * correctly handles **merge commits** by diffing against the first parent only.
+ * Uses `git diff-tree --no-commit-id -r --name-only --diff-merges=first-parent`
+ * (git 2.31+), which diffs a **merge commit** against its first parent only.
+ * `-m --first-parent` listed the diff against EVERY parent, since
+ * `--first-parent` limits a revision walk, not diff-tree (T14166).
  * The legacy `git show --name-only` approach returned an empty list for merge
  * commits because show without `--first-parent` produces a combined diff that
  * `--name-only` cannot meaningfully summarise, causing the content-intersect
@@ -1104,11 +1261,25 @@ export function extractTaskAcFilesWithProvenance(task: {
  * @internal
  * @task T9245
  * @task T11959 (DHQ-083 companion b — merge-commit first-parent diff)
+ * @task T14166
  */
 async function gitShowFiles(sha: string, projectRoot: string): Promise<string[]> {
-  // diff-tree with --first-parent gives a clean single-parent diff for both
+  return (await commitFilesOrNull(sha, projectRoot)) ?? [];
+}
+
+/**
+ * {@link gitShowFiles}, but null when git fails, so a caller can tell an
+ * unreadable commit from one that touched nothing (T14001, review of #2413).
+ *
+ * @param sha - Commit SHA to inspect.
+ * @param projectRoot - Working directory for git operations.
+ * @returns File paths touched by the commit, or null on git failure.
+ * @task T14001
+ */
+async function commitFilesOrNull(sha: string, projectRoot: string): Promise<string[] | null> {
+  // --diff-merges=first-parent gives a clean single-parent diff for both
   // regular commits and merge commits (compares merge result to first parent,
-  // i.e. the branch tip before the PR was merged).
+  // i.e. the branch tip before the PR was merged; T14166).
   //
   // --root: Without this flag, git diff-tree returns EMPTY output for the
   // repository's initial (root) commit because there is no parent to diff
@@ -1118,10 +1289,18 @@ async function gitShowFiles(sha: string, projectRoot: string): Promise<string[]>
   // evidence commit happens to be the very first commit in the repo (T11959).
   const r = await runCommand(
     'git',
-    ['diff-tree', '--root', '--no-commit-id', '-r', '--name-only', '-m', '--first-parent', sha],
+    [
+      'diff-tree',
+      '--root',
+      '--no-commit-id',
+      '-r',
+      '--name-only',
+      '--diff-merges=first-parent',
+      sha,
+    ],
     projectRoot,
   );
-  if (r.exitCode !== 0) return [];
+  if (r.exitCode !== 0) return null;
   return r.stdout
     .split('\n')
     .map((s) => s.trim())
@@ -1147,7 +1326,13 @@ async function gitShowFiles(sha: string, projectRoot: string): Promise<string[]>
 export function diffIntersectsAc(diffFiles: string[], acFiles: string[]): boolean {
   const norm = (s: string): string => s.replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase();
   const acSet = new Set(acFiles.map(norm));
-  const acPrefixes = acFiles.map(norm).filter((p) => !p.includes('.') || p.endsWith('/'));
+  // A directory entry: declared with a trailing slash, or whose last segment
+  // has no extension. Judged on the raw entry and its last segment (T14073):
+  // the old test ran on the normalised path, whose trailing slash is already
+  // stripped, so any dot earlier in it (`.cleo/rcasd/T1/`) hid the directory.
+  const acPrefixes = acFiles
+    .filter((raw) => /\/\s*$/.test(raw) || !(norm(raw).split('/').pop() ?? '').includes('.'))
+    .map(norm);
   for (const f of diffFiles) {
     const nf = norm(f);
     if (acSet.has(nf)) return true;
@@ -1378,9 +1563,9 @@ async function gitShowFileContent(
   // taskId get this order; `cleo complete` passes none.
   const refs = [`task/${taskId}`, 'main', 'master', 'HEAD'];
   for (const ref of refs) {
-    const r = await runCommand('git', ['show', `${ref}:${norm}`], projectRoot);
+    const r = await runCommandRaw('git', ['show', `${ref}:${norm}`], projectRoot);
     if (r.exitCode === 0 && r.stdout.length > 0) {
-      return Buffer.from(r.stdout, 'binary');
+      return r.stdout;
     }
   }
   return null;
@@ -1415,9 +1600,9 @@ async function gitShowFileContentAtCommit(
 ): Promise<Buffer | null> {
   // Normalise the path: strip leading "./" so git pathspec works correctly.
   const norm = relPath.replace(/^\.\//, '');
-  const r = await runCommand('git', ['cat-file', 'blob', `${sha}:${norm}`], projectRoot);
+  const r = await runCommandRaw('git', ['cat-file', 'blob', `${sha}:${norm}`], projectRoot);
   if (r.exitCode !== 0) return null;
-  return Buffer.from(r.stdout, 'binary');
+  return r.stdout;
 }
 
 /**
@@ -1449,6 +1634,8 @@ async function gitShowFileContentAtCommit(
  *   enables the commit-tree-first check (T12107).
  * @param requireCommitArtifact - Refuse when the anchor tree lacks the path
  *   (a PR merge anchor: checkout bytes cannot substitute).
+ * @param deletedBy - The PR of the write that deleted a path, if any: such a
+ *   path is refused by name rather than as an unfetched merge (T14030).
  * @returns Validated atom on success, error on failure.
  *
  * @internal
@@ -1462,6 +1649,7 @@ async function validateFiles(
   taskId: string | undefined,
   commitShaFor: (path: string) => string | undefined,
   requireCommitArtifact = false,
+  deletedBy: (path: string) => EvidenceMergeAnchor | undefined = () => undefined,
 ): Promise<AtomValidation> {
   const { storeRoot: projectRoot, executionRoot } = roots;
   if (paths.length === 0) {
@@ -1490,6 +1678,17 @@ async function validateFiles(
       content = await gitShowFileContentAtCommit(p, commitSha, executionRoot);
     }
     if (requireCommitArtifact && content === null) {
+      const deleter = deletedBy(p);
+      if (deleter !== undefined)
+        // @sync-invariant none:input-shape a files: path the PR deleted is refused before anything is written
+        return {
+          ok: false,
+          codeName: 'E_EVIDENCE_INVALID',
+          reason:
+            `${p} was deleted by ${deleter.prNumber !== undefined ? `PR #${deleter.prNumber}` : 'the PR'}, ` +
+            `so its merge ${deleter.mergeCommitSha} holds no bytes to inspect. Leave it out of files: ` +
+            '(name the deletion in note: if it matters); files: lists artifacts the PR changed and kept.',
+        };
       return {
         ok: false,
         codeName: 'E_EVIDENCE_INSUFFICIENT',
@@ -1548,143 +1747,6 @@ async function validateFiles(
   return { ok: true, atom: { kind: 'files', files } };
 }
 
-/** A parsed `test-run:` report: the binding's fields plus whatever counters it carries. */
-type TestRunReportJson = TestRunReport & Readonly<Record<string, unknown>>;
-
-/**
- * The counter sets a `test-run:` report may carry (gh#1804), tried in order;
- * the first whose total key is present is read. `failed` and `notRun` sum
- * their keys, and an absent count is 0.
- *
- * | Shape | Total | Passed | Failed | Skipped / todo |
- * |---|---|---|---|---|
- * | vitest `--reporter=json`, jest `--json` | `numTotalTests` | `numPassedTests` | `numFailedTests` | `numPendingTests`, `numTodoTests` |
- * | a runner's summary output (bun test, tsx --test) | `total` | `passed` | `failed` | `skipped`, `todo` |
- * | node --test summary (`# tests`, `# pass`, ...) | `tests` | `pass` | `fail`, `cancelled` | `skipped`, `todo` |
- *
- * Integrity (T13136 review): every count is a non-negative integer;
- * passed + failed + skipped/todo equals the total; a failure under ANY key
- * ({@link TEST_RUN_FAILURE_KEYS}) refuses, whichever set supplied the total;
- * a report's `exit` / `exitCode` must be a number, and a non-zero one is
- * refused. A `test-run:` atom proves only what its file says; `tool:test` and
- * `ci:<pr>` are what prove the run. `cleo verify --help` documents the same
- * sets.
- *
- * @task T13136
- */
-const TEST_RUN_COUNTER_SHAPES = [
-  {
-    name: 'vitest/jest',
-    total: 'numTotalTests',
-    passed: 'numPassedTests',
-    failed: ['numFailedTests'],
-    notRun: ['numPendingTests', 'numTodoTests'],
-  },
-  {
-    name: 'summary',
-    total: 'total',
-    passed: 'passed',
-    failed: ['failed'],
-    notRun: ['skipped', 'todo'],
-  },
-  {
-    name: 'node --test',
-    total: 'tests',
-    passed: 'pass',
-    failed: ['fail', 'cancelled'],
-    notRun: ['skipped', 'todo'],
-  },
-] as const;
-
-/** The keys of each counter set, as the refusals name them. */
-const TEST_RUN_SHAPE_HINT = TEST_RUN_COUNTER_SHAPES.map(
-  (s) => `${[s.total, s.passed, ...s.failed, ...s.notRun].join('/')} (${s.name})`,
-).join(', ');
-
-/** The counts a `test-run:` report states, and the counter set they came from. */
-interface TestRunCounts {
-  readonly shape: (typeof TEST_RUN_COUNTER_SHAPES)[number];
-  readonly total: number;
-  readonly passed: number;
-  readonly failed: number;
-  readonly notRun: number;
-}
-
-/**
- * Keys that name failures in any counter set, plus jest/vitest suite failures
- * and the mocha / JUnit spellings: a positive value under any of them refuses
- * the report, whichever set supplied the total.
- */
-const TEST_RUN_FAILURE_KEYS = [
-  'numFailedTests',
-  'numFailedTestSuites',
-  'numRuntimeErrorTestSuites',
-  'failed',
-  'fail',
-  'cancelled',
-  'failures',
-  'errors',
-] as const;
-
-/** A refusal while reading a report's counts. */
-interface TestRunCountsRefusal {
-  readonly reason: string;
-  readonly codeName: 'E_EVIDENCE_INVALID' | 'E_EVIDENCE_TESTS_FAILED';
-}
-
-/** A present, non-null JSON value. */
-const present = (value: unknown): boolean => value !== undefined && value !== null;
-
-/** A non-negative integer, or `undefined` when the value is anything else. */
-const countOf = (value: unknown): number | undefined =>
-  typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
-
-/**
- * Read a report's counts from the first counter set it carries, enforcing
- * their integrity; `null` when it carries none.
- */
-function testRunCounts(report: TestRunReportJson): TestRunCounts | TestRunCountsRefusal | null {
-  const shape = TEST_RUN_COUNTER_SHAPES.find((s) => present(report[s.total]));
-  if (shape === undefined) return null;
-  const invalid = (key: string): TestRunCountsRefusal => ({
-    reason: `test-run report's "${key}" is ${JSON.stringify(report[key])}; every count must be a non-negative integer`,
-    codeName: 'E_EVIDENCE_INVALID',
-  });
-  const read = (key: string): number | TestRunCountsRefusal => {
-    if (!present(report[key])) return 0;
-    return countOf(report[key]) ?? invalid(key);
-  };
-  const total = read(shape.total);
-  if (typeof total !== 'number') return total;
-  const keys = [shape.passed, ...shape.failed, ...shape.notRun];
-  const values: number[] = [];
-  for (const key of keys) {
-    const v = read(key);
-    if (typeof v !== 'number') return v;
-    values.push(v);
-  }
-  for (const key of TEST_RUN_FAILURE_KEYS) {
-    if (!present(report[key])) continue;
-    const v = countOf(report[key]);
-    if (v === undefined) return invalid(key);
-    if (v > 0) {
-      return { reason: `test-run reports ${key} = ${v}`, codeName: 'E_EVIDENCE_TESTS_FAILED' };
-    }
-  }
-  const [passed = 0, ...rest] = values;
-  const failed = rest.slice(0, shape.failed.length).reduce((a, b) => a + b, 0);
-  const notRun = rest.slice(shape.failed.length).reduce((a, b) => a + b, 0);
-  if (passed + failed + notRun !== total) {
-    return {
-      reason:
-        `test-run report's counts do not add up: ${shape.total} is ${total}, but ` +
-        `${shape.passed} + ${[...shape.failed, ...shape.notRun].join(' + ')} = ${passed + failed + notRun}`,
-      codeName: 'E_EVIDENCE_INVALID',
-    };
-  }
-  return { shape, total, passed, failed, notRun };
-}
-
 /**
  * What the evidence under validation reveals about which repository it belongs
  * to, used only to break a tie between sibling checkouts.
@@ -1728,18 +1790,22 @@ async function runAffectedTests(
   taskId: string | undefined,
 ): Promise<AtomValidation> {
   const { storeRoot, executionRoot } = roots;
+  const foreign = await workspaceResolutionRefusal(executionRoot);
+  if (foreign !== null) return foreign;
   // T13132: status shows what holds the budget — the scope and the task.
   const result = await runToolCached(run.command, storeRoot, {
     executionRoot,
     semaphoreOptions: { scope: 'affected', ...(taskId !== undefined ? { task: taskId } : {}) },
   });
+  const label = `tool:${tool} (affected: ${[run.command.cmd, ...run.command.args].join(' ')})`;
+  // T13013: an OOM or signal kill is reported as a kill, never as failing tests.
+  const killed = result.timedOut ? null : killedValidation(label, run.command.canonical, result);
+  if (killed !== null) return killed;
   if (result.exitCode !== 0) {
     return {
       ok: false,
       codeName: result.timedOut ? 'E_EVIDENCE_TOOL_TIMEOUT' : 'E_EVIDENCE_TOOL_FAILED',
-      reason:
-        `tool:${tool} (affected: ${[run.command.cmd, ...run.command.args].join(' ')}) exited ${result.exitCode}: ${(result.stderrTail || result.stdoutTail).trim().slice(-300)}` +
-        (result.signal !== null || result.resourceKill !== null ? resourcePlanNote(result) : ''),
+      reason: `${label} exited ${result.exitCode}: ${(result.stderrTail || result.stdoutTail).trim().slice(-300)}`,
     };
   }
   return {
@@ -1751,14 +1817,18 @@ async function runAffectedTests(
       stdoutTail: result.stdoutTail,
       scope: 'affected',
       scopeReason:
-        run.template.source === 'derived'
-          ? `${AFFECTED_SCOPE_BASIS}; the affected command was derived from the workspace test ` +
+        (run.fileLevel ? FILE_LEVEL_SCOPE_BASIS : AFFECTED_SCOPE_BASIS) +
+        (run.template.source === 'derived'
+          ? `; the affected command was derived from the workspace test ` +
             `command "${run.template.basis}" (declare testing.affectedCommand to pin it, T13125)`
-          : AFFECTED_SCOPE_BASIS,
+          : ''),
       affectedPackages: run.packages,
       affectedProjects: run.projects,
+      ...(run.testFiles ? { affectedTestFiles: run.testFiles } : {}),
+      ...(run.configPaths ? { configPaths: run.configPaths } : {}),
       ...(run.untested.length > 0 ? { untestedPackages: run.untested } : {}),
-      ...toolRunAtomFields(result),
+      ...(run.untrackedSetAside ? { untrackedSetAside: run.untrackedSetAside } : {}),
+      ...(await toolRunAtomFields(result)),
     },
   };
 }
@@ -1770,6 +1840,11 @@ async function runAffectedTests(
  */
 const AFFECTED_SCOPE_BASIS =
   'changed packages plus their dependents from declared workspace package dependencies only';
+
+/** What a file-level affected scope rests on (T14366): static imports, read from the checkout. */
+const FILE_LEVEL_SCOPE_BASIS =
+  'the test files whose static import graph reaches a changed module, plus tests that read ' +
+  'source trees or spawn processes in an affected package';
 
 /**
  * Resolve the tree that evidence tools should RUN in, given the CLEO store
@@ -1846,11 +1921,17 @@ export function resolveEvidenceExecutionRoot(
   let toplevel: string | null = null;
   try {
     toplevel =
-      execFileSync('git', ['rev-parse', '--show-toplevel'], {
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim() || null;
+      execFileSync(
+        'git',
+        ['rev-parse', '--show-toplevel'],
+        boundedExecOptions({
+          cwd,
+          encoding: 'utf-8',
+          // T13697: the cwd's own checkout, never an inherited GIT_DIR/GIT_WORK_TREE.
+          env: discoveryEnv(),
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      ).trim() || null;
   } catch {
     toplevel = null; // not a git checkout — try the store root and its children
   }
@@ -1892,18 +1973,27 @@ export function resolveEvidenceExecutionRoot(
   return projectRoot;
 }
 
-async function validateTestRun(
+/** A `test-run:` report read from disk: where it was found, its bytes, the report and its counts. */
+interface ReadTestRunReport {
+  readonly ok: true;
+  readonly abs: string;
+  readonly content: Buffer;
+  /** The report in the vitest shape (adapted from JUnit, libtest, TAP, Playwright or Node event JSON). */
+  readonly parsed: TestRunReportJson;
+  /** Its counts, read by the reader typed gates share (T14124). */
+  readonly counts: TestRunCounts;
+}
+
+/**
+ * Resolve, read and parse a `test-run:` report. gh#1226: a relative path
+ * names a report the caller just wrote, in the caller's tree, so the
+ * execution root is tried before the store root.
+ */
+async function readTestRunReport(
   path: string,
   roots: EvidenceRoots,
-  taskId?: string,
-): Promise<AtomValidation> {
+): Promise<ReadTestRunReport | Extract<AtomValidation, { ok: false }>> {
   const { storeRoot: projectRoot, executionRoot } = roots;
-  // gh#1226: a relative test-run path names a report the caller just wrote,
-  // in the caller's tree. Resolving it against the shared store root made a
-  // report written in a worktree report "file does not exist". Try the
-  // execution root first, then fall back to the store root so an absolute or
-  // store-relative path keeps working. gh#1365: the root arrives as a
-  // parameter now; it is NOT re-resolved here.
   let abs: string;
   if (isAbsolute(path)) {
     abs = path;
@@ -1930,51 +2020,114 @@ async function validateTestRun(
       codeName: 'E_EVIDENCE_INVALID',
     };
   }
-  const sha256 = createHash('sha256').update(content).digest('hex');
-
-  let parsed: TestRunReportJson;
-  try {
-    parsed = JSON.parse(content.toString('utf-8'));
-  } catch (err) {
-    return {
-      ok: false,
-      reason: `test-run file is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
-      codeName: 'E_EVIDENCE_INVALID',
-    };
-  }
-
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return {
-      ok: false,
-      reason: `test-run file is not a JSON object. Expected test counts: ${TEST_RUN_SHAPE_HINT}`,
-      codeName: 'E_EVIDENCE_INVALID',
-    };
-  }
-  if (
-    present(parsed.testResults) &&
-    (!Array.isArray(parsed.testResults) ||
-      parsed.testResults.some((tr) => tr === null || typeof tr !== 'object' || Array.isArray(tr)))
-  ) {
-    return {
-      ok: false,
-      reason: 'test-run report\'s "testResults" must be an array of objects',
-      codeName: 'E_EVIDENCE_INVALID',
-    };
-  }
-  const counts = testRunCounts(parsed);
-  if (counts !== null && !('shape' in counts)) {
-    return { ok: false, reason: counts.reason, codeName: counts.codeName };
-  }
-  if (counts === null) {
+  // T14124: one reader for every format, shared with typed gates' minCount.
+  // T14161: a TAP report's file names resolve in the caller's tree.
+  const text = content.toString('utf-8');
+  const read = readTestReport(text, { cwd: executionRoot });
+  if (read === null) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      return {
+        ok: false,
+        reason:
+          'test-run file is not valid JSON, JUnit XML or libtest JSON lines (or node:test TAP): ' +
+          `${err instanceof Error ? err.message : String(err)}`,
+        codeName: 'E_EVIDENCE_INVALID',
+      };
+    }
     return {
       ok: false,
       reason:
-        `test-run report has no test counts. Expected one of: ${TEST_RUN_SHAPE_HINT}; ` +
-        "e.g. vitest's --reporter=json --outputFile, or " +
-        '{"total":43,"passed":42,"failed":0,"skipped":1}',
+        parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)
+          ? `test-run file is not a JSON object. Expected test counts: ${TEST_RUN_SHAPE_HINT}`
+          : `test-run report has no test counts. Expected one of: ${TEST_RUN_SHAPE_HINT}; ` +
+            "e.g. vitest's --reporter=json --outputFile, Playwright's --reporter=json, or " +
+            '{"total":43,"passed":42,"failed":0,"skipped":1}',
       codeName: 'E_EVIDENCE_INVALID',
     };
   }
+  if (!read.ok) return { ok: false, reason: read.reason, codeName: read.codeName };
+  return { ok: true, abs, content, parsed: read.report, counts: read.counts };
+}
+
+/**
+ * T14097: refuse a test run in a checkout whose workspace packages resolve
+ * into another checkout (its tests would run that checkout's build) or whose
+ * dist was built from other source (T14123), and warn when a dependency's
+ * build is borrowed from a checkout with identical source. Null when the run
+ * may proceed.
+ *
+ * @param root - The tree the run is about (any directory inside the checkout).
+ * @param testFiles - Test files the run names, to scope the check; all packages when empty.
+ */
+async function workspaceResolutionRefusal(
+  root: string,
+  testFiles: readonly string[] = [],
+): Promise<AtomValidation | null> {
+  const {
+    borrowedBuildWarning,
+    checkoutRootOf,
+    checkWorkspaceResolution,
+    packagesNamedByTestArgs,
+    UNSTAMPED_DIST_FIX,
+    unstampedDistWarning,
+    workspaceResolutionError,
+  } = await import('./workspace-resolution.js');
+  const checkout = checkoutRootOf(root) ?? root;
+  const report = checkWorkspaceResolution(
+    checkout,
+    packagesNamedByTestArgs(checkout, checkout, testFiles),
+  );
+  const refused = workspaceResolutionError(report);
+  // @sync-invariant none:input-shape a test run against another checkout's build, or a dist built from other source, is refused before anything is written
+  if (refused !== null) return { ok: false, reason: refused.message, codeName: refused.codeName };
+  const borrowed = borrowedBuildWarning(report);
+  if (borrowed !== null)
+    pushWarning({
+      // @sync-invariant none:input-shape a warning only; nothing is refused or written
+      code: 'W_WORKSPACE_BORROWED_BUILD',
+      severity: 'warn',
+      message: borrowed,
+      context: { root: checkout },
+    });
+  const unstamped = unstampedDistWarning(report);
+  if (unstamped !== null)
+    pushWarning({
+      // @sync-invariant none:input-shape a warning only; nothing is refused or written
+      code: 'W_WORKSPACE_UNSTAMPED_DIST',
+      severity: 'warn',
+      message: unstamped,
+      context: { root: checkout, fix: UNSTAMPED_DIST_FIX },
+    });
+  return null;
+}
+
+/**
+ * Validate a `test-run:` report: its counts, then bound to the change.
+ * `siblings` are every `test-run:` path of the same evidence write (T14031):
+ * the change's coverage is judged over the test files all of them passed, so
+ * a vitest report and a Playwright report together cover unit and e2e files.
+ * Each sibling is still validated on its own by its own atom.
+ */
+async function validateTestRun(
+  path: string,
+  roots: EvidenceRoots,
+  taskId?: string,
+  siblings: readonly string[] = [],
+): Promise<AtomValidation> {
+  const { storeRoot: projectRoot, executionRoot } = roots;
+  const read = await readTestRunReport(path, roots);
+  if (!read.ok) return read;
+  const { abs, content, parsed, counts } = read;
+  const sha256 = createHash('sha256').update(content).digest('hex');
+  if (counts.failure !== undefined)
+    return {
+      ok: false,
+      reason: `test-run reports ${counts.failure}`,
+      codeName: 'E_EVIDENCE_TESTS_FAILED',
+    };
   const { total, failed, passed, notRun: pending } = counts;
   // Both spellings are checked: a report carrying exit 0 and exitCode 1 failed
   // (T13136 review).
@@ -2047,7 +2200,22 @@ async function validateTestRun(
   const bindRoot = taskId
     ? (await import('./change-set.js')).resolveChangeSetRoot(projectRoot, taskId).root
     : executionRoot;
+  // T13703: a checkout git cannot open with GIT_* ignored would judge nothing.
+  const broken = brokenWorkTreeReason(bindRoot);
+  // @sync-invariant none:input-shape a bind root git cannot open is refused before anything is written
+  if (broken) return { ok: false, reason: broken, codeName: E_EVIDENCE_GIT_ROOT };
   const testFiles = coveredTestFiles(parsed, bindRoot);
+  // T14097: never record a receipt from a checkout testing another one's build.
+  const foreign = await workspaceResolutionRefusal(bindRoot, testFiles);
+  if (foreign !== null) return foreign;
+  // T14031: the other reports of this write cover the change with this one.
+  const siblingFiles: string[] = [];
+  for (const sibling of siblings) {
+    if (sibling === path) continue;
+    const other = await readTestRunReport(sibling, roots);
+    if (!other.ok) continue;
+    siblingFiles.push(...coveredTestFiles(other.parsed, bindRoot));
+  }
   // The tree hash is the tool cache's (T12958), so a bound test-run and a
   // cached tool run of the same content agree.
   const capture = await captureTree(bindRoot, await typedGateInputs(projectRoot, taskId, bindRoot));
@@ -2057,10 +2225,23 @@ async function validateTestRun(
   const headSha = treeHash ? await captureHead(bindRoot) : null;
   const identity = treeHash && headSha ? { treeHash, headSha } : null;
   let untestedPackages: string[] = [];
+  let runHeadSha: string | undefined;
+  let configPaths: string[] = [];
+  let typecheckDirs: string[] = [];
+  let untrackedSetAside: string[] = [];
   if (identity) {
-    const binding = bindTestRunReport(parsed, abs, bindRoot, testFiles);
+    const binding = bindTestRunReport(
+      parsed,
+      abs,
+      bindRoot,
+      siblingFiles.length > 0 ? [...new Set([...testFiles, ...siblingFiles])].sort() : testFiles,
+    );
     if (!binding.ok) return { ok: false, reason: binding.reason, codeName: binding.codeName };
     untestedPackages = binding.untestedPackages;
+    runHeadSha = binding.runHeadSha;
+    configPaths = binding.configPaths ?? [];
+    typecheckDirs = binding.typecheckDirs ?? [];
+    untrackedSetAside = binding.untrackedSetAside ?? [];
   }
   return {
     ok: true,
@@ -2076,6 +2257,7 @@ async function validateTestRun(
       failCount: failed,
       skipCount: pending,
       ...(identity ? { headSha: identity.headSha, treeHash: identity.treeHash } : {}),
+      ...(runHeadSha ? { runHeadSha } : {}),
       ...(testFiles.length > 0
         ? {
             testFiles: testFiles.slice(0, TEST_RUN_MAX_RECORDED_FILES),
@@ -2083,9 +2265,12 @@ async function validateTestRun(
           }
         : {}),
       ...(untestedPackages.length > 0 ? { untestedPackages } : {}),
+      ...(configPaths.length > 0 ? { configPaths } : {}),
+      ...(typecheckDirs.length > 0 ? { typecheckDirs } : {}),
       ...(capture.runtimeExcluded.length > 0
         ? { runtimeExcluded: [...capture.runtimeExcluded] }
         : {}),
+      ...(untrackedSetAside.length > 0 ? { untrackedSetAside } : {}),
     },
   };
 }
@@ -2139,12 +2324,23 @@ async function validateQaRun(
   const bindRoot = taskId
     ? (await import('./change-set.js')).resolveChangeSetRoot(projectRoot, taskId).root
     : executionRoot;
+  // T13703: a checkout git cannot open with GIT_* ignored would judge nothing.
+  const brokenRoot = brokenWorkTreeReason(bindRoot);
+  // @sync-invariant none:input-shape a bind root git cannot open is refused before anything is written
+  if (brokenRoot) return { ok: false, reason: brokenRoot, codeName: E_EVIDENCE_GIT_ROOT };
   const capture = await captureTree(bindRoot, await typedGateInputs(projectRoot, taskId, bindRoot));
   // @sync-invariant none:input-shape a runtime-path declaration covering a protected input is refused before anything is written
   if (capture.refusal) return { ok: false, ...capture.refusal };
   const treeHash = capture.tree;
   const headSha = treeHash ? await captureHead(bindRoot) : null;
-  let gaps: { uncovered: string[]; uncoveredPackages: string[] } | null = null;
+  let gaps: {
+    uncovered: string[];
+    uncoveredPackages: string[];
+    nonCodeChange?: boolean;
+    configPaths?: string[];
+    untrackedSetAside?: string[];
+    owedChecks?: { typecheck: string[]; lint: string[] };
+  } | null = null;
   if (treeHash && headSha) {
     const binding = bindQaRunReceipt(receipt, abs, bindRoot);
     if (!binding.ok) return { ok: false, reason: binding.reason, codeName: binding.codeName };
@@ -2171,6 +2367,10 @@ async function validateQaRun(
       ...(gaps && gaps.uncoveredPackages.length > 0
         ? { uncoveredPackages: gaps.uncoveredPackages }
         : {}),
+      ...(gaps?.nonCodeChange ? { nonCodeChange: true } : {}),
+      ...(gaps?.configPaths ? { configPaths: gaps.configPaths } : {}),
+      ...(gaps?.untrackedSetAside ? { untrackedSetAside: gaps.untrackedSetAside } : {}),
+      ...(gaps?.owedChecks ? { owedChecks: gaps.owedChecks } : {}),
     },
   };
 }
@@ -2205,11 +2405,233 @@ async function typedGateInputs(
   }
 }
 
+/** Run git in `cwd`, returning trimmed stdout, or null on failure. */
+function gitOutput(cwd: string, args: readonly string[]): string | null {
+  try {
+    return execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).trim();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The task's own merged change at `sha` (T13781, review of #2302): `sha` must
+ * be the merge commit of a `pr:` atom, or one of the `commit:` atoms, recorded
+ * on the task's `implemented` gate. A PR's change is its changed paths, read at
+ * its merge; the commits' change is the union of their own diffs, read at the
+ * newest. Any other commit is refused, however its diff looks.
+ */
+function taskOwnChange(
+  root: string,
+  context: EvidenceValidationContext | undefined,
+  sha: string,
+): { ok: true; files: string[]; read: string } | { ok: false; reason: string } {
+  const implemented = context?.task.verification?.evidence?.implemented?.atoms ?? [];
+  const pr = implemented.find(
+    (a): a is Extract<EvidenceAtom, { kind: 'pr' }> =>
+      a.kind === 'pr' && a.mergeCommitSha === sha && (a.changedPaths?.length ?? 0) > 0,
+  );
+  if (pr) return { ok: true, files: [...(pr.changedPaths ?? [])].sort(), read: sha };
+  const commits = implemented.flatMap((a) => (a.kind === 'commit' ? [a.sha] : []));
+  if (!commits.includes(sha))
+    return {
+      ok: false,
+      reason:
+        `tool:config-schema judges a merged change only at the task's own commit: ${sha.slice(0, 12)} ` +
+        "is neither a commit: nor a pr: merge recorded on this task's implemented gate. Record " +
+        'implemented first, then name one of its commit:/pr: atoms with tool:config-schema.',
+    };
+  const files = new Set<string>();
+  for (const commit of commits) {
+    const diff = gitOutput(root, ['diff', '--name-only', '--no-renames', `${commit}^1`, commit]);
+    if (diff === null)
+      return {
+        ok: false,
+        reason: `tool:config-schema cannot read the change of ${commit.slice(0, 12)} in ${root}.`,
+      };
+    for (const path of diff.split('\n').filter(Boolean)) files.add(path);
+  }
+  const newest = gitOutput(root, ['rev-list', '-1', '--date-order', ...commits]);
+  if (!newest)
+    return { ok: false, reason: `tool:config-schema cannot order the task's commits in ${root}.` };
+  return { ok: true, files: [...files].sort(), read: newest };
+}
+
+/**
+ * `tool:config-schema` (T13758): CLEO validates each changed CLEO-owned config
+ * file against its CLEO schema, pinned to the tree like a qa-run receipt.
+ *
+ * On a change that also touches other paths (T13778) it validates the config
+ * files and records the rest as `otherPaths`; the gate then requires another
+ * result for them (`checkTaskEvidenceContext`). With no change against the
+ * default branch (already merged, T13781) it judges the merge commit(s) of the
+ * write's `pr:` atoms, else its `commit:` atom, reading each file at that
+ * commit, and records `configSchemaCommit` instead of a tree pin.
+ */
+async function validateConfigSchema(
+  roots: EvidenceRoots,
+  context?: EvidenceValidationContext,
+  siblingCommitSha?: string,
+): Promise<AtomValidation> {
+  const { cleoConfigSchemaFor, scopedChangedPaths } = await import('./affected-packages.js');
+  const root = context?.task.id
+    ? (await import('./change-set.js')).resolveChangeSetRoot(roots.storeRoot, context.task.id).root
+    : roots.executionRoot;
+  let changed = scopedChangedPaths(root)?.paths ?? [];
+  // T13781: a merged change is judged at the commit(s) the write names, and
+  // only when they are the task's OWN change (review of #2302): the change is
+  // what the task merged, never an arbitrary commit's diff.
+  const prs = (context?.artifactPrs ?? []).filter((p) => (p.changedPaths?.length ?? 0) > 0);
+  let anchors: string[] = [];
+  let commitOf = (_path: string): string | undefined => undefined;
+  if (changed.length === 0 && prs.length > 0) {
+    // pr: atoms of this write: the gate refuses one not linked to the task.
+    anchors = prs.map((p) => p.mergeCommitSha);
+    changed = [...new Set(prs.flatMap((p) => p.changedPaths ?? []))].sort();
+    commitOf = (path) => prMergeCommitForPath(prs, path);
+  } else if (changed.length === 0 && siblingCommitSha) {
+    const own = taskOwnChange(root, context, siblingCommitSha);
+    if (!own.ok) return { ok: false, codeName: 'E_EVIDENCE_INSUFFICIENT', reason: own.reason };
+    anchors = [own.read];
+    changed = own.files;
+    commitOf = () => own.read;
+  }
+  const config = changed.filter((p) => cleoConfigSchemaFor(p) !== null);
+  if (config.length === 0) {
+    return {
+      ok: false,
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+      reason:
+        changed.length === 0
+          ? 'tool:config-schema needs a change to judge: no change against the default branch was found. ' +
+            'For an already-merged change, name it in the same write: --evidence "commit:<sha>;tool:config-schema" or "pr:<n>;tool:config-schema".'
+          : `tool:config-schema validates CLEO config (.cleo/project-context.json, .cleo/config.json); this change touches none (${changed.slice(0, 5).join(', ')}).`,
+    };
+  }
+  const { resolveSchemaPath } = await import('../schema-management.js');
+  const { checkSchema } = await import('../json-schema-validator.js');
+  const failures: string[] = [];
+  for (const path of config) {
+    const schemaName = cleoConfigSchemaFor(path) as string;
+    const schemaPath = resolveSchemaPath(schemaName);
+    if (!schemaPath)
+      return {
+        ok: false,
+        codeName: 'E_EVIDENCE_TOOL_UNAVAILABLE',
+        reason: `tool:config-schema cannot find CLEO's ${schemaName} to validate ${path}.`,
+      };
+    let data: unknown;
+    try {
+      const at = anchors.length > 0 ? commitOf(path) : undefined;
+      const text = at
+        ? gitOutput(root, ['show', `${at}:${path}`])
+        : await readFile(resolvePath(root, path), 'utf-8');
+      if (text === null) {
+        failures.push(`${path}: not readable at ${at?.slice(0, 12)}`);
+        continue;
+      }
+      data = JSON.parse(text);
+    } catch (err) {
+      failures.push(`${path}: ${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
+    const schema = JSON.parse(await readFile(schemaPath, 'utf-8')) as Record<string, unknown>;
+    for (const error of checkSchema(data, schema)) failures.push(`${path}: ${error}`);
+    // T14039: a tool command that cannot run without a shell is a config error.
+    if (schemaName === 'project-context.schema.json') {
+      const { projectContextCommandProblems } = await import('./tool-resolver.js');
+      for (const problem of projectContextCommandProblems(data))
+        failures.push(`${path}: ${problem}`);
+    }
+  }
+  if (failures.length > 0)
+    return {
+      ok: false,
+      codeName: 'E_EVIDENCE_TOOL_FAILED',
+      reason: `tool:config-schema: CLEO's schema check failed:\n  - ${failures.join('\n  - ')}`,
+    };
+  const otherPaths = changed.filter((p) => cleoConfigSchemaFor(p) === null);
+  const rest = otherPaths.length > 0 ? { otherPaths } : {};
+  if (anchors.length > 0)
+    return {
+      ok: true,
+      atom: {
+        kind: 'tool',
+        tool: 'config-schema',
+        exitCode: 0,
+        configSchema: config,
+        configSchemaCommit: anchors.at(-1)!,
+        ...rest,
+      },
+    };
+  const treeHash = (await captureTree(root)).tree;
+  if (!treeHash)
+    return {
+      ok: false,
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+      reason: `tool:config-schema cannot pin its result: the tree of ${root} cannot be computed.`,
+    };
+  return {
+    ok: true,
+    atom: {
+      kind: 'tool',
+      tool: 'config-schema',
+      exitCode: 0,
+      configSchema: config,
+      treeHash,
+      ...rest,
+    },
+  };
+}
+
 async function validateTool(
   tool: string,
   roots: EvidenceRoots,
   context?: EvidenceValidationContext,
+  siblingCommitSha?: string,
 ): Promise<AtomValidation> {
+  if (tool === 'config-schema') return validateConfigSchema(roots, context, siblingCommitSha);
+  // T13745: no test reads a non-code-only change (docs, editor settings), so
+  // the gate is satisfied by absence, recorded with the paths, never by a
+  // suite. Pinned to the tree like a test-run: once the tree moves (code
+  // added after verify), testsPassedSupersededReason refuses it at complete.
+  if (tool === 'test' || tool === 'test-affected') {
+    const { isNonCodeOnlyChange, scopedChangedPaths } = await import('./affected-packages.js');
+    const root = context?.task.id
+      ? (await import('./change-set.js')).resolveChangeSetRoot(roots.storeRoot, context.task.id)
+          .root
+      : roots.executionRoot;
+    const scoped = scopedChangedPaths(root);
+    const changed = scoped?.paths ?? [];
+    const treeHash = isNonCodeOnlyChange(changed) ? (await captureTree(root)).tree : null;
+    if (treeHash) {
+      return {
+        ok: true,
+        atom: {
+          kind: 'tool',
+          tool,
+          exitCode: 0,
+          notApplicable: true,
+          nonCodeChange: true,
+          treeHash,
+          // T14125: a stray untracked code file is not this change; once one
+          // is committed, `cleo complete` refuses this result.
+          ...(scoped && scoped.untrackedSetAside.length > 0
+            ? { untrackedSetAside: scoped.untrackedSetAside }
+            : {}),
+          reason: `no test reads this change: it touches only non-code files (${changed.join(', ')})`,
+        },
+      };
+    }
+  }
   if (tool === 'test-affected') return validateAffectedTests(roots, context?.task.id);
   // T12959: `tool:test` runs the affected packages first when a template is
   // declared; the full suite runs only when that scope cannot be trusted, and
@@ -2246,7 +2668,12 @@ async function validateTool(
   const { storeRoot: projectRoot, executionRoot } = roots;
   // T12633: project-context lives in the store; package.json scripts and
   // tsconfig describe the code under test, so they are read where it runs.
-  const resolution = resolveToolCommand(tool, projectRoot, { executionRoot });
+  // T13779: a change that edits project-context.json is judged by the default branch's commands.
+  const { evidenceProjectContext } = await import('./affected-packages.js');
+  const resolution = resolveToolCommand(tool, projectRoot, {
+    executionRoot,
+    projectContext: evidenceProjectContext(projectRoot, executionRoot),
+  });
 
   // T12083: the project has no such toolchain. This is a fact about the
   // project, not a failure of the work — a plain JavaScript project cannot
@@ -2270,8 +2697,9 @@ async function validateTool(
     return {
       ok: false,
       reason: resolution.reason,
+      // T14039: a declared command with shell syntax is a config error, not a missing tool.
       codeName:
-        resolution.codeName === 'E_TOOL_UNKNOWN'
+        resolution.codeName === 'E_TOOL_UNKNOWN' || resolution.codeName === 'E_TOOL_COMMAND_INVALID'
           ? 'E_EVIDENCE_INVALID'
           : 'E_EVIDENCE_TOOL_UNAVAILABLE',
     };
@@ -2297,6 +2725,10 @@ async function validateTool(
   // T13132: a heavy tool here runs the whole project (the affected scope
   // returned above); status marks it scope=full with its task.
   const taskId = context?.task.id;
+  if (resolution.command.canonical === 'test') {
+    const foreign = await workspaceResolutionRefusal(executionRoot);
+    if (foreign !== null) return foreign;
+  }
   const result = await runToolCached(resolution.command, projectRoot, {
     executionRoot,
     semaphoreOptions: {
@@ -2339,52 +2771,13 @@ async function validateTool(
     };
   }
 
-  // gh#1381: a tool KILLED after it started is a different fact from a tool
-  // that never started, and until the signal was bound in `spawnCmd` the two
-  // arrived here as the same `exitCode: null`. The message below used to say
-  // "binary missing or spawn error" for both — so an OOM-killed 41-minute test
-  // suite sent three separate operators hunting a binary that was present, and
-  // the one diagnostic that would have helped (you exceeded the memory
-  // ceiling) was the one fact discarded.
-  if (result.signal !== null) {
-    const limit = describeMemoryLimit(resolution.command.canonical);
-    return {
-      ok: false,
-      reason:
-        `Tool "${tool}" → ${resolution.command.cmd} ${resolution.command.args.join(' ')} ` +
-        `RAN for ${Math.round(result.durationMs / 1000)}s in ${result.executionRoot} and was ` +
-        `KILLED by ${result.signal}. The binary is present and the command started — ` +
-        `this is not a resolution problem.${limit}${resourcePlanNote(result)} ` +
-        `Nothing was cached, so a retry re-runs the tool from scratch and will be killed ` +
-        `identically unless the cause is addressed.` +
-        (result.stdoutTail || result.stderrTail
-          ? ` Last output before the kill: ${tailString(`${result.stdoutTail}\n${result.stderrTail}`, 512)}`
-          : ''),
-      codeName: 'E_EVIDENCE_TOOL_KILLED',
-    };
-  }
-
-  // T12989: killed for resources with no signal reaching CLEO — a wrapper
-  // (`sh`, `pnpm`) reported the kill as exit 128 + n, or the runner caught a
-  // worker's heap OOM and exited 1. Reported as a failing suite, and cached
-  // as one, it replayed a 3 GB OOM to a retry given 6 GB.
-  if (result.resourceKill !== null) {
-    return {
-      ok: false,
-      reason:
-        `Tool "${tool}" → ${resolution.command.cmd} ${resolution.command.args.join(' ')} ` +
-        `RAN for ${Math.round(result.durationMs / 1000)}s in ${result.executionRoot} and was ` +
-        `KILLED for resources (${result.resourceKill}). This is not a verdict on the code, ` +
-        `and nothing was cached.${resourcePlanNote(result)} Raise the heap with ` +
-        `${HEAVY_HEAP_ENV}=<MiB> (an inherited NODE_OPTIONS heap above the run's budget is ` +
-        `clamped, T13122) or lower the worker count with ${HEAVY_WORKERS_ENV}=<n>, and verify ` +
-        `again — both are part of the cache key, so the retry runs fresh.` +
-        (result.stdoutTail || result.stderrTail
-          ? ` Last output: ${tailString(`${result.stdoutTail}\n${result.stderrTail}`, 512)}`
-          : ''),
-      codeName: 'E_EVIDENCE_TOOL_KILLED',
-    };
-  }
+  // gh#1381 / T12989: killed after it started, for resources or by a signal.
+  const killed = killedValidation(
+    `Tool "${tool}" → ${resolution.command.cmd} ${resolution.command.args.join(' ')}`,
+    resolution.command.canonical,
+    result,
+  );
+  if (killed !== null) return killed;
 
   // gh#1397: CLEO wraps `test` and `build` in a systemd scope of its own
   // making (T12116). When that wrapper cannot start, `systemd-run` exits 1
@@ -2457,7 +2850,7 @@ async function validateTool(
       tool,
       exitCode: 0,
       stdoutTail: result.stdoutTail,
-      ...toolRunAtomFields(result),
+      ...(await toolRunAtomFields(result)),
       ...(fullScopeReason !== undefined
         ? { scope: 'full' as const, ...(fullScopeReason ? { scopeReason: fullScopeReason } : {}) }
         : {}),
@@ -2471,14 +2864,19 @@ async function validateTool(
  * needed its one full retry — the `flaky` files, so a flaky pass stays
  * visible to gates instead of reading as a clean one.
  */
-function toolRunAtomFields(result: ToolRunResult): {
+async function toolRunAtomFields(result: ToolRunResult): Promise<{
   treeHash?: string;
+  headSha?: string;
   cacheHit: boolean;
   flaky?: string[];
   resources?: HeavyToolResourcePlan;
-} {
+}> {
+  // T13003: the HEAD the run measured, so boundHeadGapReason can refuse a run
+  // on a checkout that lacks the task's implemented commits.
+  const headSha = result.treeHash ? await captureHead(result.executionRoot) : null;
   return {
     ...(result.treeHash ? { treeHash: result.treeHash } : {}),
+    ...(headSha ? { headSha } : {}),
     cacheHit: result.cacheHit,
     ...(result.flaky ? { flaky: result.flaky } : {}),
     // T13122: the heap and worker count the run got, and why — including an
@@ -2491,7 +2889,64 @@ function toolRunAtomFields(result: ToolRunResult): {
  * One sentence naming the heap and worker plan a memory-bound tool ran under
  * (T13122), for a message about a kill; `''` for any other tool.
  */
-function resourcePlanNote(result: ToolRunResult): string {
+/**
+ * The `E_EVIDENCE_TOOL_KILLED` validation for a tool run that started and was
+ * killed, by a signal or for resources (a wrapper's exit 128 + n, a heap OOM
+ * the runner caught), else `null` (T13013). One message for every path that
+ * runs a tool (`tool:<name>`, the affected-tests run, `cleo done`), naming the
+ * systemd memory ceiling when one applies ({@link describeMemoryLimit}) and
+ * where the heap is really set.
+ *
+ * gh#1381: a tool killed after it started is a different fact from a tool
+ * that never started; "binary missing" sent operators hunting a binary that
+ * was present.
+ *
+ * @param label - How the run is named: `Tool "test" → pnpm run test`.
+ * @param canonical - The canonical tool, for the memory ceiling.
+ * @param result - The run.
+ * @returns The failed validation, or `null` when the run was not killed.
+ *
+ * @task T13013
+ */
+export function killedValidation(
+  label: string,
+  canonical: CanonicalTool,
+  result: Pick<
+    ToolRunResult,
+    | 'signal'
+    | 'resourceKill'
+    | 'durationMs'
+    | 'executionRoot'
+    | 'stdoutTail'
+    | 'stderrTail'
+    | 'resources'
+  >,
+): Extract<AtomValidation, { ok: false }> | null {
+  const how =
+    result.signal !== null
+      ? `by ${result.signal}`
+      : result.resourceKill !== null
+        ? `for resources (${result.resourceKill})`
+        : null;
+  if (how === null) return null;
+  const output = `${result.stdoutTail}\n${result.stderrTail}`.trim();
+  return {
+    ok: false,
+    reason:
+      `${label} RAN for ${Math.round(result.durationMs / 1000)}s in ${result.executionRoot} and was ` +
+      `KILLED ${how}. The command started, so this is not a resolution problem and not a ` +
+      `verdict on the code; nothing was cached.${describeMemoryLimit(canonical)}` +
+      `${resourcePlanNote(result)} Raise the heap with ${HEAVY_HEAP_ENV}=<MiB> or lower the ` +
+      `worker count with ${HEAVY_WORKERS_ENV}=<n> (both are in the cache key, so the retry ` +
+      `runs fresh). A heap set by the test config (a vitest execArgv such as ` +
+      `--max-old-space-size in vitest.memory-safe) binds each worker and NODE_OPTIONS does ` +
+      `not override it: raise it there.` +
+      (output ? ` Last output: ${tailString(output, 512)}` : ''),
+    codeName: 'E_EVIDENCE_TOOL_KILLED',
+  };
+}
+
+function resourcePlanNote(result: Pick<ToolRunResult, 'resources'>): string {
   return result.resources ? ` It ran with ${result.resources.summary}.` : '';
 }
 
@@ -2859,11 +3314,21 @@ async function validateDecision(decisionId: string, roots: EvidenceRoots): Promi
  * task in its title, body or head branch, or its diff intersects the task's
  * declared files — and when files are declared, the diff MUST intersect them.
  *
+ * T14094: a task with no declared files may also credit a PR merged under
+ * another task, through the criteria the same write names with
+ * `satisfies:<task>#AC…` ({@link creditRefusal}).
+ *
  * @param prNumber - The PR being linked.
  * @param pr - The verified PR (title, body, head branch, changed files).
  * @param context - The task the evidence is being recorded for.
+ * @param mergedAt - When the PR merged, for the credited-criteria edit check.
+ * @param reviewed - The merge sweep proved the linkage from the PR's
+ *   `Closes:`/`Refs:` line and non-author verdicts (T14259,
+ *   {@link reviewedDirectiveLinkage}); only the file-inventory check remains.
  * @returns The refusal, or null when the PR is linked to the task.
  * @task T12634
+ * @task T14094
+ * @task T14259
  */
 export function checkPrTaskLinkage(
   prNumber: number,
@@ -2876,6 +3341,8 @@ export function checkPrTaskLinkage(
     changedFilesError?: string;
   },
   context: EvidenceValidationContext,
+  mergedAt?: string,
+  reviewed = false,
 ): { ok: false; reason: string; codeName: string } | null {
   if (pr.changedFileCount !== pr.changedPaths.length || pr.changedPaths.length === 0) {
     return {
@@ -2884,17 +3351,119 @@ export function checkPrTaskLinkage(
       reason: `PR #${prNumber} changed-file coverage is incomplete or empty (${pr.changedPaths.length}/${pr.changedFileCount})${pr.changedFilesError ? ` — ${pr.changedFilesError}` : ''}; inspect the full diff before recording evidence.`,
     };
   }
+  if (reviewed) return null;
   const declaredFiles = context.task.files ?? [];
   const taskMention = new RegExp(`(^|[^A-Za-z0-9])${context.task.id}([^A-Za-z0-9]|$)`);
   const explicitlyLinked = taskMention.test(`${pr.title}\n${pr.body}\n${pr.headRefName}`);
   const scopeIntersects =
     declaredFiles.length > 0 && diffIntersectsAc(pr.changedPaths, declaredFiles);
-  if ((!explicitlyLinked && !scopeIntersects) || (declaredFiles.length > 0 && !scopeIntersects)) {
+  if (declaredFiles.length > 0 && !scopeIntersects) {
     return {
       ok: false,
       codeName: 'E_EVIDENCE_CONTENT_MISMATCH',
-      reason: `PR #${prNumber} does not establish a relationship to task ${context.task.id}. Changed artifacts: ${pr.changedPaths.join(', ')}. Declare task files or cite the exact task in the PR; declared scope must intersect the diff.`,
+      reason: `PR #${prNumber} changes none of task ${context.task.id}'s declared files (${declaredFiles.join(', ')}). Changed artifacts: ${pr.changedPaths.join(', ')}.`,
     };
+  }
+  if (explicitlyLinked || scopeIntersects) return null;
+  const refusal = creditRefusal(prNumber, pr.changedPaths, context, mergedAt);
+  return refusal === null
+    ? null
+    : { ok: false, codeName: 'E_EVIDENCE_CONTENT_MISMATCH', reason: refusal };
+}
+
+/**
+ * Whether the merge sweep's linkage holds for a PR and a task (T14259): the
+ * PR's body names the task on a `Closes:`/`Refs:` line, and a non-author
+ * `met` verdict covers every criterion that line names on the PR head, each
+ * bound to the criterion's current text. A child task named on its parent's
+ * PR links this way whatever its declared files or its criteria's paths.
+ *
+ * @param prNumber - The PR.
+ * @param body - Its body.
+ * @param headSha - Its head (`headRefOid`), or undefined when unknown.
+ * @param storeRoot - The CLEO store (verdicts and criteria).
+ * @param taskId - The task.
+ * @returns True when the line and the verdicts link the PR to the task.
+ * @task T14259
+ */
+export async function reviewedDirectiveLinkage(
+  prNumber: number,
+  body: string,
+  headSha: string | undefined,
+  storeRoot: string,
+  taskId: string,
+): Promise<boolean> {
+  if (!headSha) return false;
+  const { parseMergeDirectives } = await import('./merge-close.js');
+  const line = parseMergeDirectives(body).directives.find((d) => d.taskId === taskId);
+  if (line === undefined) return false;
+  const { currentAcTexts, judgeReviewVerdicts, reviewVerdictsFor } = await import(
+    './review-verdict.js'
+  );
+  const judged = judgeReviewVerdicts(
+    await reviewVerdictsFor(storeRoot, taskId, prNumber),
+    line.acs,
+    headSha,
+    await currentAcTexts(storeRoot, taskId),
+  );
+  return judged.gaps.length === 0 && judged.met.length === line.acs.length;
+}
+
+/**
+ * Why a PR that neither cites a task nor declares its files cannot be credited
+ * to it, or null when it can (T14094: work shipped under another task). The
+ * write must name criteria with `satisfies:<task>#AC…`; each must name at
+ * least one repo path, the PR must have changed every one of them, and none
+ * may have been edited after the PR merged, so a criterion cannot be made to
+ * match after the fact. The refusal names that one route, and for a task the
+ * other task fully covers, the duplicate close.
+ *
+ * @param prNumber - The PR being credited.
+ * @param changedPaths - Its complete changed-file list.
+ * @param context - The task, with the criteria the write credits.
+ * @param mergedAt - When the PR merged; unknown refuses any credit.
+ * @returns The refusal, or null.
+ * @task T14094
+ */
+function creditRefusal(
+  prNumber: number,
+  changedPaths: readonly string[],
+  context: EvidenceValidationContext,
+  mergedAt: string | undefined,
+): string | null {
+  const id = context.task.id;
+  const credited = context.creditedCriteria ?? [];
+  if (credited.length === 0)
+    return (
+      `PR #${prNumber} does not cite task ${id} and ${id} declares no files, so it is not ${id}'s work. ` +
+      `To credit a PR merged under another task, name the criteria it delivers in the same write ` +
+      `(satisfies:${id}#AC<n>); each must name the files the PR changed. If another task fully covers ${id}, ` +
+      `close it with cleo cancel ${id} --reason "covered by T<n>" and cleo relates add ${id} T<n> duplicates "<reason>". ` +
+      `Changed artifacts: ${changedPaths.join(', ')}.`
+    );
+  // Credit is for merged PRs only; without the merge time the edit check below cannot run.
+  // Times here are zoned ISO-8601 (GitHub's mergedAt; criteria normalised to
+  // UTC by the writer), so Date.parse reads them exactly.
+  const mergedMs = mergedAt ? Date.parse(mergedAt) : Number.NaN;
+  if (Number.isNaN(mergedMs))
+    return `PR #${prNumber}'s merge time is unknown, so its credited criteria cannot be checked for later edits.`;
+  const changed = new Set(changedPaths.map(normalizeEvidencePath));
+  for (const criterion of credited) {
+    // An edit gives a criterion a new row, so its creation time counts too.
+    const written = criterion.updatedAt ?? criterion.createdAt;
+    const writtenMs = written ? Date.parse(written) : Number.NaN;
+    if (Number.isNaN(writtenMs))
+      return `${id}#${criterion.alias} has no readable write time, so it cannot be shown to predate PR #${prNumber}'s merge.`;
+    if (writtenMs > mergedMs)
+      return `${id}#${criterion.alias} was written or edited at ${written}, after PR #${prNumber} merged at ${mergedAt}; a criterion changed after the merge cannot be credited by it.`;
+    const paths = extractTaskAcFilesWithProvenance({ acceptance: [criterion.text] }).files ?? [];
+    if (paths.length === 0)
+      // T14299: name the supported route (T14259): the PR's Closes: line plus a
+      // non-author verdict links a criterion that names no file.
+      return `${id}#${criterion.alias} names no file, so PR #${prNumber} cannot be shown to deliver it. List ${id} ${criterion.alias} on the PR's Closes: line and have another session review it: \`cleo review packet ${prNumber} --task ${id}\`, then the merge sweep closes it.`;
+    const missing = paths.filter((path) => !changed.has(normalizeEvidencePath(path)));
+    if (missing.length > 0)
+      return `PR #${prNumber} did not change ${missing.join(', ')}, which ${id}#${criterion.alias} names, so it cannot be credited with ${criterion.alias}.`;
   }
   return null;
 }
@@ -2952,20 +3521,60 @@ async function validatePrAtom(
   // T12671: `pr:<component>@<integration>` — the integration PR is the
   // provenance (merge commit, required workflows); the component PR is the
   // task's link and its change. Both are verified, both are recorded.
-  const linked = await linkedPrChange(prNumber, result, roots, componentPrNumber);
+  const linked = await linkedPrChange(
+    prNumber,
+    result,
+    roots,
+    componentPrNumber,
+    undefined,
+    context.task.id,
+  );
   if (!linked.ok) return linked;
-  const unlinked = checkPrTaskLinkage(linked.prNumber, linked.pr, context);
+  // T14259: on the merge sweep's path, the PR's Closes:/Refs: line and the
+  // non-author verdicts are the whole linkage rule.
+  const reviewed =
+    context.reviewedLinkage === true &&
+    (await reviewedDirectiveLinkage(
+      prNumber,
+      result.body,
+      result.headRefOid,
+      roots.storeRoot,
+      context.task.id,
+    ));
+  const unlinked = checkPrTaskLinkage(
+    linked.prNumber,
+    linked.pr,
+    context,
+    result.mergedAt,
+    reviewed,
+  );
   if (unlinked) return unlinked;
   const changedPaths = linked.pr.changedPaths;
+  // T14024: a PR merged straight into its base records its deletions too, so
+  // a deletion-only PR implements with `pr:<n>;note:<deleted paths>`.
+  let deletedPaths = linked.pr.deletedPaths ?? [];
+  let restoredPaths: string[] = [];
+  if (componentPrNumber === undefined && context.gates.includes('implemented')) {
+    const { directMergeDeletions } = await import('./component-pr.js');
+    const direct = directMergeDeletions(roots.executionRoot, result.mergeCommitSha, changedPaths);
+    deletedPaths = direct.deleted;
+    restoredPaths = direct.restored;
+  }
   if (
     context.gates.includes('implemented') &&
-    classifyEvidenceTask(context) === 'code' &&
+    classifyEvidenceTask({ ...context, changedPaths }) === 'code' &&
     changedPaths.every(isDocumentArtifact)
   ) {
+    // T14065: name the supported reclassifications, not just the refusal.
     return {
       ok: false,
       codeName: 'E_EVIDENCE_CONTENT_MISMATCH',
-      reason: `PR #${linked.prNumber} changes only documentation and cannot implement code task ${context.task.id}. Changed artifacts: ${changedPaths.join(', ')}.`,
+      reason:
+        `PR #${linked.prNumber} changes only documentation and cannot implement code task ${context.task.id}. ` +
+        `Changed artifacts: ${changedPaths.join(', ')}. If ${context.task.id} is a documentation task, ` +
+        `declare its documents with \`cleo update ${context.task.id} --files ${changedPaths.join(',')}\` ` +
+        `(declared documents decide), or label it with \`cleo update ${context.task.id} --add-labels docs\` ` +
+        'when it is not a bug and no declared file or acceptance criterion names code; then re-verify.',
     };
   }
   return {
@@ -2974,13 +3583,17 @@ async function validatePrAtom(
       kind: 'pr',
       prNumber: result.prNumber,
       mergeCommitSha: result.mergeCommitSha,
+      ...(componentPrNumber === undefined && result.headRefOid
+        ? { headSha: result.headRefOid }
+        : {}),
       mergedAt: result.mergedAt,
       successCount: result.successCount,
       totalChecks: result.totalChecks,
       changedPaths,
       taskId: context.task.id,
       ...(componentPrNumber !== undefined ? { componentPrNumber } : {}),
-      ...(linked.pr.deletedPaths?.length ? { deletedPaths: linked.pr.deletedPaths } : {}),
+      ...(deletedPaths.length > 0 ? { deletedPaths } : {}),
+      ...(restoredPaths.length > 0 ? { restoredPaths } : {}),
     },
   };
 }
@@ -3005,10 +3618,16 @@ type LinkedPr = {
  * @param prNumber - The (integration) PR the atom names.
  * @param landing - Its verified resolution.
  * @param roots - Evidence roots (git runs in the execution root).
+ * Without a component, a PR that does not name the task itself is linked
+ * through a merge commit on it that names the task (T14164), carrying that
+ * merge's own landed change only, never the whole PR's files.
+ *
  * @param componentPrNumber - Component PR, when the atom names one.
  * @param view - Component PR reader (tests inject; defaults to `gh pr view`).
+ * @param taskId - The task the evidence is for, to find a merge that names it.
  * @returns The linkage subject, or the refusal.
  * @task T12671
+ * @task T14164
  */
 export async function linkedPrChange(
   prNumber: number,
@@ -3025,10 +3644,35 @@ export async function linkedPrChange(
   roots: EvidenceRoots,
   componentPrNumber?: number,
   view?: ViewComponentPr,
+  taskId?: string,
 ): Promise<
   { ok: true; prNumber: number; pr: LinkedPr } | { ok: false; reason: string; codeName: string }
 > {
-  if (componentPrNumber === undefined) return { ok: true, prNumber, pr: landing };
+  if (componentPrNumber === undefined) {
+    if (
+      taskId === undefined ||
+      new RegExp(`(^|[^A-Za-z0-9])${taskId}([^A-Za-z0-9]|$)`).test(
+        `${landing.title}\n${landing.body}\n${landing.headRefName}`,
+      )
+    )
+      return { ok: true, prNumber, pr: landing };
+    const { taskMergesInLanding } = await import('./component-pr.js');
+    const merged = taskMergesInLanding(roots.executionRoot, taskId, landing);
+    if (merged === null) return { ok: true, prNumber, pr: landing };
+    const changedPaths = [...merged.files, ...merged.deleted];
+    return {
+      ok: true,
+      prNumber,
+      pr: {
+        title: merged.merges.map((m) => m.subject).join('\n'),
+        body: '',
+        headRefName: landing.headRefName,
+        changedPaths,
+        changedFileCount: changedPaths.length,
+        ...(merged.deleted.length > 0 ? { deletedPaths: merged.deleted } : {}),
+      },
+    };
+  }
   const { resolveComponentPr } = await import('./component-pr.js');
   const c = await resolveComponentPr(
     componentPrNumber,
@@ -3058,43 +3702,9 @@ export async function linkedPrChange(
   };
 }
 
-/**
- * Whether a path is a documentation artifact (`.md`/`.mdx`/`.rst`/`.adoc`/`.txt`,
- * README, LICENSE, CHANGELOG) — the rule `pr:` uses to refuse a docs-only PR
- * as implementation of a code task.
- *
- * @param path - Repo-relative path.
- * @returns True for a documentation artifact.
- */
-export function isDocumentArtifact(path: string): boolean {
-  return (
-    /\.(md|mdx|rst|adoc|txt)$/i.test(path) ||
-    /(?:^|\/)(README|LICENSE|CHANGELOG)(?:\.[^/]*)?$/i.test(path)
-  );
-}
-
-/**
- * Classify a task for evidence purposes: `research` (research/spike kind),
- * `documentation` (docs-only declared files or a docs label) or `code`.
- *
- * Exported so the read-only `cleo done --plan` planner chooses the same
- * documentary path the validators accept — one classification, not two.
- *
- * @param context - Task context; only `task` is read.
- * @returns The evidence classification.
- * @task T12624
- */
-export function classifyEvidenceTask(
-  context: Pick<EvidenceValidationContext, 'task'>,
-): 'code' | 'documentation' | 'research' {
-  if (context.task.kind === 'research' || context.task.kind === 'spike') return 'research';
-  if (context.task.files?.length && context.task.files.every(isDocumentArtifact))
-    return 'documentation';
-  if (context.task.kind === 'bug') return 'code';
-  if (context.task.labels?.some((label) => label === 'docs' || label === 'documentation'))
-    return 'documentation';
-  return 'code';
-}
+// T14001: the evidence kind and the document rule live with the gate policy,
+// which every gate reader (verify, done --plan, complete, release plan) shares.
+export { classifyEvidenceTask, isDocumentArtifact };
 
 /**
  * Normalise an evidence path for comparison with PR changed paths: strip a
@@ -3143,6 +3753,74 @@ export function prMergeCommitForPath(
 }
 
 /**
+ * Credit earlier PRs of a multi-PR write whose own hunks a listed file still
+ * carries where it is read (T14025). A file several cited PRs changed is read
+ * at the latest of their merges ({@link prMergeCommitForPath}); each earlier
+ * PR whose first-parent change to it that version still carries — identical
+ * bytes, or hunks that reverse-apply and do not re-apply, the T12689 rule for
+ * components — is recorded in the entry's `carries`, so the file proves that PR
+ * as well. Hunks a later change rewrote or reverted credit nothing.
+ *
+ * @param atom - The validated `files:` atom.
+ * @param prs - Verified PR anchors of the write.
+ * @param root - Git checkout holding the merge commits.
+ * @returns The atom, with `carries` on each entry that proves an earlier PR.
+ * @task T14025
+ */
+async function creditCarriedHunks(
+  atom: Extract<EvidenceAtom, { kind: 'files' }>,
+  prs: ReadonlyArray<EvidenceMergeAnchor>,
+  root: string,
+): Promise<Extract<EvidenceAtom, { kind: 'files' }>> {
+  const { changesCarriedBy } = await import('./component-pr.js');
+  const files = atom.files.map((file) => {
+    const path = normalizeEvidencePath(file.path);
+    const read = prMergeCommitForPath(prs, path);
+    if (read === undefined || isAbsolute(path)) return file;
+    const carries = prs
+      .filter(
+        (pr) =>
+          pr.mergeCommitSha !== read &&
+          pr.changedPaths?.some((changed) => normalizeEvidencePath(changed) === path) &&
+          changesCarriedBy(root, pr.mergeCommitSha, read, [path]).length > 0,
+      )
+      .map((pr) => pr.mergeCommitSha);
+    return carries.length > 0 ? { ...file, carries } : file;
+  });
+  return { ...atom, files };
+}
+
+/**
+ * Why a PR of a multi-PR write is not proven by its listed files (T14025):
+ * each file, the PR whose merge it is read at, and only the fixes that exist —
+ * a file no later cited PR changed is suggested only when the PR has one.
+ */
+function unprovenPrReason(
+  atom: Extract<EvidenceAtom, { kind: 'pr' }>,
+  prAtoms: ReadonlyArray<Extract<EvidenceAtom, { kind: 'pr' }>>,
+  ownFiles: readonly string[],
+): string {
+  const readAt = (path: string): string => {
+    const sha = prMergeCommitForPath(prAtoms, path);
+    const pr = prAtoms.find((candidate) => candidate.mergeCommitSha === sha);
+    return pr ? `PR #${pr.prNumber}` : (sha?.slice(0, 12) ?? 'an unknown commit');
+  };
+  const deleted = new Set((atom.deletedPaths ?? []).map(normalizeEvidencePath));
+  const ownMerge = (atom.changedPaths ?? []).filter(
+    (path) =>
+      !deleted.has(normalizeEvidencePath(path)) &&
+      prMergeCommitForPath(prAtoms, path) === atom.mergeCommitSha,
+  );
+  const listed = ownFiles.map((path) => `${path} (read at ${readAt(path)}'s merge)`).join(', ');
+  const separately = `record PR #${atom.prNumber} in its own cleo verify write, which reads its files at its own merge ${atom.mergeCommitSha.slice(0, 12)}`;
+  const fix =
+    ownMerge.length > 0
+      ? `List a file PR #${atom.prNumber} changed that no later PR you cited changed (${ownMerge.slice(0, 5).join(', ')}${ownMerge.length > 5 ? ', …' : ''}), or ${separately}.`
+      : `No file PR #${atom.prNumber} changed is free of a later cited PR, so ${separately}.`;
+  return `PR #${atom.prNumber} is not proven by this write: every file it changed that you listed is read at a later PR's merge, and that version no longer carries PR #${atom.prNumber}'s own hunks (a later change rewrote or reverted them): ${listed}. ${fix}`;
+}
+
+/**
  * A PR whose every change is a deletion that stays deleted (T12689): its
  * receipt pins the deleted paths, and there are no bytes to hash, so
  * `files:` cannot be required of it.
@@ -3150,6 +3828,42 @@ export function prMergeCommitForPath(
 function isDeletionOnlyPr(atom: Extract<EvidenceAtom, { kind: 'pr' }>): boolean {
   const deleted = atom.deletedPaths ?? [];
   return deleted.length > 0 && (atom.changedPaths ?? []).every((path) => deleted.includes(path));
+}
+
+/**
+ * Check the `note:` a deletion-only PR merged directly into its base
+ * implements with (T14024). The note is a comma-separated list of paths,
+ * optionally after a `label:` prefix (up to its first `:`): at least one path,
+ * and every listed path one the PR deleted that does not exist again at HEAD.
+ * The component form keeps its free-form note: its deletions are already
+ * pinned to the landing commit.
+ *
+ * @param atom - The deletion-only direct-merge PR atom.
+ * @param notes - Every `note:` of the evidence write.
+ * @returns A refusal quoting the parsed paths, otherwise null.
+ */
+function deletionNoteRefusal(
+  atom: Extract<EvidenceAtom, { kind: 'pr' }>,
+  notes: readonly string[],
+): string | null {
+  const pr = `PR #${atom.prNumber}`;
+  const deleted = atom.deletedPaths ?? [];
+  const listed = notes
+    .flatMap((note) => note.slice(note.indexOf(':') + 1).split(','))
+    .map((path) => normalizeEvidencePath(path.trim()))
+    .filter(Boolean);
+  const parsed = `parsed note paths: ${listed.map((path) => `"${path}"`).join(', ') || 'none'}`;
+  const restoredSet = new Set((atom.restoredPaths ?? []).map(normalizeEvidencePath));
+  const restored = listed.filter((path) => restoredSet.has(path));
+  if (restored.length > 0)
+    return `${pr} deleted ${restored.join(', ')}, but it exists again at HEAD: a restored path is not a deletion that implements the task (${parsed}).`;
+  const deletedSet = new Set(deleted.map(normalizeEvidencePath));
+  const stray = listed.filter((path) => !deletedSet.has(path));
+  if (stray.length > 0)
+    return `${pr} did not delete ${stray.join(', ')}: note:[label:]<path>,<path> may list only the paths ${pr} deleted (${deleted.join(', ')}; ${parsed}).`;
+  if (listed.length === 0)
+    return `${pr} only deleted files: list them as note:[label:]<path>,<path> (${deleted.join(', ')}).`;
+  return null;
 }
 
 /**
@@ -3169,17 +3883,23 @@ export function checkTaskEvidenceContext(
   gate: VerificationGate,
   atoms: EvidenceAtom[],
 ): string | null {
-  const filePaths = atoms.flatMap((atom) =>
-    atom.kind === 'files' ? atom.files.map((file) => file.path) : [],
-  );
+  const fileEntries = atoms.flatMap((atom) => (atom.kind === 'files' ? atom.files : []));
+  const filePaths = fileEntries.map((file) => file.path);
   // T12634: a `ci:` result is bound to the task it was validated for, like `pr:`.
   if (atoms.some((atom) => atom.kind === 'ci' && atom.taskId !== context.task.id))
     return 'CI evidence lacks verified task linkage; re-verify with current task context.';
+  // T14083: a probed deployment is bound to the task it was verified for.
+  if (atoms.some((atom) => atom.kind === 'deploy' && atom.taskId !== context.task.id))
+    return 'Deploy evidence lacks verified task linkage; re-verify with current task context.';
+  // T14149: a repeat-run is judged relevant to the task it was verified for.
+  if (atoms.some((atom) => atom.kind === 'ci-run' && atom.taskId !== context.task.id))
+    return 'ci-run evidence lacks verified task linkage; re-verify with current task context.';
   // T12848: several PRs in one write are unambiguous — each `files:` path is
   // pinned to the merge of the PR that changed it (prMergeCommitForPath), and
   // every PR must be proven by an artifact it changed that was READ AT ITS OWN
   // merge. A file two PRs changed is read at the later merge only, so it
-  // proves the later PR, never the earlier one.
+  // proves the earlier PR only while that version still carries the earlier
+  // PR's own hunks (T14025, recorded in the entry's `carries`).
   const prAtoms = atoms.filter((atom) => atom.kind === 'pr');
   for (const atom of prAtoms) {
     if (atom.taskId !== context.task.id || !atom.changedPaths?.length)
@@ -3189,12 +3909,24 @@ export function checkTaskEvidenceContext(
       const ownFiles = filePaths.filter((path) => changed.has(normalizeEvidencePath(path)));
       if (ownFiles.length === 0)
         return `PR #${atom.prNumber} requires files evidence for an artifact actually changed by that PR.`;
-      if (!ownFiles.some((path) => prMergeCommitForPath(prAtoms, path) === atom.mergeCommitSha))
-        return `PR #${atom.prNumber} has no listed file read at its own merge commit: every file it changed that you listed (${ownFiles.join(', ')}) is read at a later PR's merge. List a file PR #${atom.prNumber} changed last, or record PR #${atom.prNumber} in a separate attempt.`;
+      const proven = fileEntries.some(
+        (file) =>
+          changed.has(normalizeEvidencePath(file.path)) &&
+          (prMergeCommitForPath(prAtoms, file.path) === atom.mergeCommitSha ||
+            file.carries?.includes(atom.mergeCommitSha) === true),
+      );
+      if (!proven) return unprovenPrReason(atom, prAtoms, ownFiles);
+    }
+    if (gate === 'implemented' && atom.componentPrNumber === undefined && isDeletionOnlyPr(atom)) {
+      const refusal = deletionNoteRefusal(
+        atom,
+        atoms.flatMap((a) => (a.kind === 'note' ? [a.note] : [])),
+      );
+      if (refusal) return refusal;
     }
     if (
       gate === 'implemented' &&
-      classifyEvidenceTask(context) === 'code' &&
+      classifyEvidenceTask({ ...context, changedPaths: atom.changedPaths }) === 'code' &&
       atom.changedPaths.every(isDocumentArtifact)
     )
       return 'Documentation-only PR evidence cannot implement the current code task.';
@@ -3208,10 +3940,24 @@ export function checkTaskEvidenceContext(
         atom.kind === 'test-run' ||
         atom.kind === 'qa-run' ||
         atom.kind === 'ci' ||
-        (atom.kind === 'tool' && !atom.notApplicable),
+        (atom.kind === 'deploy' && atom.satisfiesGates.includes(gate)) ||
+        (atom.kind === 'tool' && (!atom.notApplicable || atom.nonCodeChange === true)),
     )
   ) {
     return `Code task ${context.task.id} requires an actual verification result for ${gate}; absence of a toolchain is not a passing result.`;
+  }
+  // T13778: CLEO config and the rest of a change are each covered by their own result.
+  if (gate === 'testsPassed' || gate === 'qaPassed') {
+    const gap = configSchemaCompositionGap(atoms);
+    if (gap !== null) return gap;
+  }
+  // T13783: generated-client dependents a test-run left to a typecheck need one.
+  if (gate === 'testsPassed' && !atoms.some((atom) => atom.kind === 'ci')) {
+    const dirs = atoms.flatMap((atom) =>
+      atom.kind === 'test-run' ? (atom.typecheckDirs ?? []) : [],
+    );
+    const gap = typecheckCoverageGap(atoms, dirs);
+    if (gap !== null) return gap;
   }
   // T13427: qa-run receipts stand for qaPassed only as a pair — a typecheck
   // and a lint, each by receipt or by a tool: atom (a not-applicable tool:
@@ -3221,16 +3967,35 @@ export function checkTaskEvidenceContext(
     atoms.some((atom) => atom.kind === 'qa-run') &&
     !atoms.some((atom) => atom.kind === 'ci')
   ) {
-    const missing = (['typecheck', 'lint'] as const).filter(
-      (check) =>
-        !atoms.some(
-          (atom) =>
-            (atom.kind === 'qa-run' && atom.check === check) ||
-            (atom.kind === 'tool' && canonicalToolName(atom.tool) === check),
-        ),
-    );
-    if (missing.length > 0)
-      return `qaPassed with qa-run receipts needs a typecheck and a lint result; missing ${missing.join(' and ')}: add qa-run:<${missing[0]}-receipt.json> or tool:${missing[0]}.`;
+    // T13745: a non-code-only change has no TypeScript to typecheck.
+    const nonCode = atoms.some((atom) => atom.kind === 'qa-run' && atom.nonCodeChange === true);
+    // T14089: a check is owed only for the changed paths it reads, as the
+    // receipts judged them at bind time. A receipt bound without that
+    // judgement (older, or nothing judged) owes both, as before.
+    const receipts = atoms.flatMap((atom) => (atom.kind === 'qa-run' ? [atom] : []));
+    const owedPaths = (check: 'typecheck' | 'lint'): string[] | null =>
+      receipts.some((r) => r.owedChecks === undefined)
+        ? null
+        : [...new Set(receipts.flatMap((r) => r.owedChecks?.[check] ?? []))];
+    const missing = (['typecheck', 'lint'] as const).filter((check) => {
+      if (nonCode && check === 'typecheck') return false;
+      const paths = owedPaths(check);
+      if (paths !== null && paths.length === 0) return false;
+      return !atoms.some(
+        (atom) =>
+          (atom.kind === 'qa-run' && atom.check === check) ||
+          (atom.kind === 'tool' && canonicalToolName(atom.tool) === check),
+      );
+    });
+    if (missing.length > 0) {
+      const named = missing.map((check) => {
+        const paths = owedPaths(check);
+        return paths === null
+          ? check
+          : `${check} (it reads ${paths.slice(0, 5).join(', ')}${paths.length > 5 ? `, … (${paths.length})` : ''})`;
+      });
+      return `qaPassed with qa-run receipts needs a result for each check that reads the changed paths; missing ${named.join(' and ')}: add qa-run:<${missing[0]}-receipt.json> or tool:${missing[0]}.`;
+    }
     // T13580: receipts of one kind cover the change together; a check also
     // recorded as a whole-project tool: run needs no receipt coverage.
     const gap = qaRunUnionGapReason(
@@ -3240,6 +4005,13 @@ export function checkTaskEvidenceContext(
           !atoms.some(
             (other) => other.kind === 'tool' && canonicalToolName(other.tool) === atom.check,
           ),
+      ),
+      // T13698: a whole-project run also speaks for paths neither check reads.
+      atoms.some(
+        (atom) =>
+          atom.kind === 'tool' &&
+          !atom.notApplicable &&
+          (canonicalToolName(atom.tool) === 'lint' || canonicalToolName(atom.tool) === 'typecheck'),
       ),
     );
     if (gap !== null) return gap;
@@ -3267,8 +4039,13 @@ export function checkTaskEvidenceContext(
     gate === 'implemented' &&
     atoms.some((atom) => atom.kind === 'decision') &&
     !atoms.some((atom) => atom.kind === 'commit' || atom.kind === 'pr')
-  )
-    return 'A research decision alone cannot implement a code-fix task.';
+  ) {
+    // T14193: when a gate profile was overridden, say which rule decided code.
+    const ignored = ignoredProfileReason(context.task);
+    return ignored === null
+      ? 'A research decision alone cannot implement a code-fix task.'
+      : `A research decision alone cannot implement a code-fix task: ${ignored}`;
+  }
   return null;
 }
 
@@ -3339,22 +4116,122 @@ export function isDecisionOnlyImplementation(
 }
 
 /**
- * Gates that a decision-only task satisfies by absence.
- *
- * `testsPassed` and `qaPassed` measure the effect of a code change. With no
- * code change there is nothing for them to measure, and demanding them makes
- * the task uncompletable rather than well-verified.
+ * Gates whose evidence minimum a decision-only task skips (T12220): they are
+ * RELAXED, not satisfied. `testsPassed` and `qaPassed` measure the effect of a
+ * code change; with none, a `decision:` atom (with a `note:`) is accepted in
+ * place of a test or QA result, but each gate is still verified explicitly
+ * (`cleo verify <id> --gate testsPassed --evidence "decision:<id>;note:<why>"`).
+ * Nothing is satisfied by absence.
  *
  * @task T12125 (gh#1215)
+ * @task T12220
  */
-export const DECISION_ONLY_INAPPLICABLE_GATES: readonly VerificationGate[] = Object.freeze([
+export const DECISION_ONLY_RELAXED_GATES: readonly VerificationGate[] = Object.freeze([
   'testsPassed',
   'qaPassed',
 ]);
 
+/**
+ * What a `testsPassed`/`qaPassed` refusal adds about the routes for work with
+ * no code change (T12220), or `null` for any other gate: the decision-only
+ * route (each relaxed gate verified explicitly with `decision:`+`note:`, and
+ * that re-verifying a gate REPLACES its atoms), and the gate profiles
+ * (T13474) that make the gates not owed at all. When `implemented` carries a
+ * `commit:`/`pr:` atom it says only that the change is code and needs a test
+ * or QA result: it never explains how to strip code evidence.
+ *
+ * @param gate - The refused gate.
+ * @param implemented - The task's recorded `implemented` evidence, if any.
+ * @returns The note, or `null`.
+ * @task T12220
+ */
+export function decisionOnlyRouteNote(
+  gate: VerificationGate,
+  implemented: { atoms: readonly EvidenceAtom[] } | undefined,
+): string | null {
+  if (!DECISION_ONLY_RELAXED_GATES.includes(gate)) return null;
+  const code = implemented?.atoms.find(
+    (a): a is Extract<EvidenceAtom, { kind: 'commit' | 'pr' }> =>
+      a.kind === 'commit' || a.kind === 'pr',
+  );
+  const replace = 'Re-verifying a gate replaces its atoms; it never appends to them.';
+  if (code !== undefined)
+    return (
+      `The decision-only route does not apply: implemented carries ` +
+      `${code.kind === 'commit' ? `commit:${code.sha}` : `pr:${code.prNumber}`}, a code change, so ` +
+      `${gate} needs a test or QA result.`
+    );
+  return (
+    'A task that changed no code may instead take the decision-only route: record implemented ' +
+    `as decision:<id>;note:<why> (no commit: or pr:), then verify ${DECISION_ONLY_RELAXED_GATES.join(' and ')} ` +
+    `each explicitly with decision:<id>;note:<why>. ${replace} Or declare a gate profile ` +
+    '(--add-labels profile:ops, profile:decision, profile:census or profile:audit) so they are not owed.'
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Gate minimum evaluation
 // ---------------------------------------------------------------------------
+
+/**
+ * Whether a probed `deploy:` atom stands for `gate` (T14083): only for the
+ * gates the project listed in `evidence.deploySatisfies` when it was verified.
+ * Static gate requirements never name `deploy`, so no gate takes one by default.
+ */
+function deploySatisfiesGate(gate: VerificationGate, atoms: readonly EvidenceAtom[]): boolean {
+  return atoms.some((atom) => atom.kind === 'deploy' && atom.satisfiesGates.includes(gate));
+}
+
+/**
+ * The profile whose extra combinations apply to these atoms (T14187): the
+ * task's, while every `files:` path is a document. A code path keeps the base
+ * requirements, so a profiled change that touched code still owes a commit
+ * or PR.
+ */
+function profileForAtoms(
+  profile: GateProfileName | null | undefined,
+  atoms: readonly EvidenceAtom[],
+): GateProfileName | null {
+  if (!profile) return null;
+  const paths = atoms.flatMap((atom) =>
+    atom.kind === 'files' ? atom.files.map((f) => f.path) : [],
+  );
+  return paths.every(isDocumentEvidencePath) ? profile : null;
+}
+
+/**
+ * Why a task's gate profile added nothing to `gate` for these atoms
+ * (T14557), or `null`: the profile's combinations apply only while every
+ * `files:` path is a document ({@link profileForAtoms}), and a refusal that
+ * listed only the base combinations hid that. Names the first non-document
+ * path and, for a data receipt, its supported route.
+ *
+ * @param taskId - The task being verified.
+ * @param gate - The refused gate.
+ * @param profile - The task's gate profile ({@link evidenceProfileOf}).
+ * @param atoms - The validated atoms.
+ * @returns The explanation, or `null` when the profile applied or adds nothing to `gate`.
+ * @task T14557
+ */
+export function droppedProfileNote(
+  taskId: string,
+  gate: VerificationGate,
+  profile: GateProfileName | null,
+  atoms: readonly EvidenceAtom[],
+): string | null {
+  if (profile === null || !PROFILE_GATE_EVIDENCE[profile][gate]?.length) return null;
+  if (profileForAtoms(profile, atoms) !== null) return null;
+  const path = atoms
+    .flatMap((atom) => (atom.kind === 'files' ? atom.files.map((f) => f.path) : []))
+    .find((p) => !isDocumentEvidencePath(p));
+  if (path === undefined) return null;
+  const route = dataReceiptRoute(taskId, `files:${path}`);
+  return (
+    `profile:${profile} adds its ${gate} combinations only while every files: path is a ` +
+    `document, and ${path} is not` +
+    (route === null ? '' : `. ${route}`)
+  );
+}
 
 /**
  * Check whether a set of validated atoms satisfies the minimum evidence
@@ -3362,15 +4239,20 @@ export const DECISION_ONLY_INAPPLICABLE_GATES: readonly VerificationGate[] = Obj
  *
  * @param gate - The gate being verified
  * @param atoms - Validated atoms
+ * @param profile - The task's gate profile ({@link evidenceProfileOf}); its
+ *   extra combinations apply while every `files:` path is a document (T14187).
  * @returns null when satisfied; otherwise the reason message
  *
  * @task T832
+ * @task T14187
  * @adr ADR-051 §2.3
  */
 export function checkGateEvidenceMinimum(
   gate: VerificationGate,
   atoms: EvidenceAtom[],
+  profile?: GateProfileName | null,
 ): string | null {
+  if (deploySatisfiesGate(gate, atoms)) return null;
   // Delegate to the SSoT in @cleocode/contracts (T10337). validateEvidenceForGate
   // only inspects `.kind`; the post-validation EvidenceAtom union includes the
   // `override` kind which is never present here (override-evidence flows skip
@@ -3385,7 +4267,7 @@ export function checkGateEvidenceMinimum(
     const kind: ParsedEvidenceAtom['kind'] = atom.kind;
     projected.push({ kind });
   }
-  const result = validateEvidenceForGate(gate, projected);
+  const result = validateEvidenceForGate(gate, projected, profileForAtoms(profile, atoms));
   return result.ok ? null : result.message;
 }
 
@@ -3400,22 +4282,26 @@ export function checkGateEvidenceMinimum(
  *
  * @param gate - The gate being verified
  * @param atoms - Validated atoms
+ * @param profile - The task's gate profile, as for {@link checkGateEvidenceMinimum} (T14187).
  * @returns `null` when satisfied; `{ message, hint }` when not
  *
  * @task T9949
+ * @task T14187
  * @adr ADR-051 §2.3
  */
 export function checkGateEvidenceMinimumDetailed(
   gate: VerificationGate,
   atoms: EvidenceAtom[],
+  profile?: GateProfileName | null,
 ): { message: string; hint: string } | null {
+  if (deploySatisfiesGate(gate, atoms)) return null;
   const projected: Array<{ kind: ParsedEvidenceAtom['kind'] }> = [];
   for (const atom of atoms) {
     if (atom.kind === 'override') continue;
     const kind: ParsedEvidenceAtom['kind'] = atom.kind;
     projected.push({ kind });
   }
-  const result = validateEvidenceForGate(gate, projected);
+  const result = validateEvidenceForGate(gate, projected, profileForAtoms(profile, atoms));
   return result.ok ? null : { message: result.message, hint: result.hint };
 }
 
@@ -3482,7 +4368,8 @@ export function composeGateEvidence(
       return atom.kind === 'tool' ||
         atom.kind === 'test-run' ||
         atom.kind === 'qa-run' ||
-        atom.kind === 'ci'
+        atom.kind === 'ci' ||
+        atom.kind === 'ci-run'
         ? [index]
         : [];
     });
@@ -3520,6 +4407,288 @@ export function composeGateEvidence(
 export interface RevalidationResult {
   stillValid: boolean;
   failedAtoms: Array<{ atom: EvidenceAtom; reason: string }>;
+}
+
+/**
+ * Why a `test-run:`/`qa-run:` result, or a `tool:` run (T13003), does not
+ * describe this task's work (T14004), or null. The binding records the HEAD it
+ * was bound to (a tool run, the HEAD it measured), and that HEAD must have seen
+ * the task's `implemented` work:
+ *
+ * - `commit:` — the run head is that commit or contains it. An older commit
+ *   (the branch base, main before the work) never saw the work.
+ * - `pr:` — the run head is, or contains, the merge commit or the PR's final
+ *   head: its recorded `headSha` (a squash merge too), else the merge's second
+ *   parent. An earlier branch commit never saw the whole change.
+ *
+ * "Seen" also holds when the HEAD carries a patch-equivalent commit
+ * (`git cherry`): a rebase or a message-only amend keeps the patch, not the
+ * SHA (T13003).
+ *
+ * Evidence bound in another task's worktree is refused even when `cleo
+ * complete` runs from that same worktree. A commit git cannot read (a shallow
+ * clone) is refused and said so. Skipped while no implemented commit is
+ * recorded, or for an atom with no HEAD.
+ *
+ * @param task - The task (its recorded `implemented` evidence is read).
+ * @param atoms - The gate's atoms.
+ * @param projectRoot - The CLEO store root (the task's checkout is resolved from it).
+ * @returns The refusal, or null.
+ * @task T14004
+ * @task T13003
+ */
+export async function boundHeadGapReason(
+  task: Pick<Task, 'id' | 'verification'>,
+  atoms: readonly EvidenceAtom[],
+  projectRoot: string,
+): Promise<string | null> {
+  // T14083: a probed deployment is bound to the commit it serves.
+  // T14149: a repeat-run is bound to the commit it tested.
+  const runs = atoms.filter(
+    (
+      a,
+    ): a is Extract<EvidenceAtom, { kind: 'test-run' | 'qa-run' | 'tool' | 'deploy' | 'ci-run' }> =>
+      (a.kind === 'test-run' ||
+        a.kind === 'qa-run' ||
+        a.kind === 'tool' ||
+        a.kind === 'deploy' ||
+        a.kind === 'ci-run') &&
+      typeof a.headSha === 'string',
+  );
+  if (runs.length === 0) return null;
+  const implemented = (task.verification?.evidence?.implemented?.atoms ?? []).filter(
+    (a): a is Extract<EvidenceAtom, { kind: 'commit' | 'pr' }> =>
+      a.kind === 'commit' || a.kind === 'pr',
+  );
+  if (implemented.length === 0) return null;
+  const { resolveChangeSetRoot } = await import('./change-set.js');
+  const root = resolveChangeSetRoot(projectRoot, task.id).root;
+  const gitOut = (args: string[]): string | null => {
+    try {
+      return execFileSync(
+        'git',
+        args,
+        boundedExecOptions({
+          cwd: root,
+          encoding: 'utf-8',
+          env: discoveryEnv(),
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      ).trim();
+    } catch {
+      return null;
+    }
+  };
+  // Exit 1 is "not an ancestor"; anything else (128) is an object git lacks.
+  let missing: string | null = null;
+  const contains = (descendant: string, ancestor: string): boolean => {
+    try {
+      execFileSync(
+        'git',
+        ['merge-base', '--is-ancestor', ancestor, descendant],
+        boundedExecOptions({
+          cwd: root,
+          env: discoveryEnv(),
+          stdio: 'ignore',
+        }),
+      );
+      return true;
+    } catch (err) {
+      const status = err instanceof Error && 'status' in err ? err.status : undefined;
+      if (status !== 1) missing ??= `${ancestor}..${descendant}`;
+      return false;
+    }
+  };
+  // A prefix match needs at least 7 hex characters on both sides: '' matches everything.
+  const sameCommit = (a: string, b: string): boolean =>
+    a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a));
+  // T13003: a rebased or amended copy of the commit (same patch) in the run's
+  // history. `git cherry` marks each commit of `sha^..sha` with `-` when the
+  // head has its patch; every one must be marked (merges have no patch).
+  const patchEquivalent = (head: string, sha: string): boolean => {
+    const marks = (gitOut(['cherry', head, sha, `${sha}^`]) ?? '').split('\n').filter(Boolean);
+    return marks.length > 0 && marks.every((line) => line.startsWith('-'));
+  };
+  const reached = (head: string, sha: string): boolean =>
+    sameCommit(head, sha) || contains(head, sha) || patchEquivalent(head, sha);
+  // Only positive checks accept: the run head is, or contains, the work's tip.
+  const sawWork = (head: string, atom: (typeof implemented)[number]): boolean => {
+    if (atom.kind === 'commit') return reached(head, atom.sha);
+    const merge = atom.mergeCommitSha;
+    if (reached(head, merge)) return true;
+    // The PR's final head; a legacy atom without it falls back to the merge's
+    // second parent. An ancestor of either (an earlier branch commit) never
+    // saw the whole change.
+    const tip = atom.headSha ?? gitOut(['rev-parse', '--verify', '--quiet', `${merge}^2`]);
+    return tip !== null && tip !== '' && reached(head, tip);
+  };
+  const shas = implemented
+    .map((a) => (a.kind === 'commit' ? a.sha : a.mergeCommitSha).slice(0, 12))
+    .join(', ');
+  for (const run of runs) {
+    const head = run.headSha as string;
+    missing = null;
+    if (implemented.every((atom) => sawWork(head, atom))) continue;
+    const bound =
+      run.kind === 'tool'
+        ? `tool:${run.tool} ran at ${head.slice(0, 12)}`
+        : run.kind === 'deploy'
+          ? `deploy:${run.provider}/${run.deploymentId} serves ${head.slice(0, 12)}`
+          : run.kind === 'ci-run'
+            ? `ci-run:${run.runId} (${run.test} x${run.runs}) tested ${head.slice(0, 12)}`
+            : `${run.kind}:${run.path} was bound at ${head.slice(0, 12)}`;
+    if (missing !== null) {
+      return (
+        `${bound}, and git cannot read the commits that relate it to ${task.id}'s implemented ` +
+        `commit ${shas} (missing object, or a shallow clone: ${missing}). ` +
+        'Fetch the full history (git fetch --unshallow) and verify again.'
+      );
+    }
+    // A head carrying this task's own work, but not the recorded commit: the
+    // implemented evidence went stale (a rebase, an amend, or a squash merge
+    // recorded before the PR head was).
+    const message = gitOut(['log', '-n', '20', '--format=%B', head]) ?? '';
+    if (new RegExp(`\\b${task.id}\\b`).test(message)) {
+      return (
+        `${bound}, which carries ${task.id}'s work but not its implemented commit ${shas}: ` +
+        'the branch was rebased, amended or squash-merged after implemented was recorded. ' +
+        `Re-record implemented (cleo verify ${task.id} --gate implemented ...), then the run.`
+      );
+    }
+    if (run.kind === 'ci-run') {
+      return (
+        `${bound}, which does not contain ${task.id}'s implemented commit ${shas}: dispatch ` +
+        'repeat-run.yml on the default branch after the change merged, and record that run.'
+      );
+    }
+    if (run.kind === 'deploy') {
+      return (
+        `${bound}, which does not contain ${task.id}'s implemented commit ${shas} (neither an ` +
+        'ancestor nor a patch-equivalent copy): that deployment predates or excludes the change. ' +
+        'Deploy a build that contains it and probe that deployment.'
+      );
+    }
+    return (
+      `${bound}, which never saw ${task.id}'s implemented commit ${shas}: it tested other ` +
+      "work (another task's checkout, or a commit before the change). Run the tests on this " +
+      "task's checkout and record that report."
+    );
+  }
+  return null;
+}
+
+/**
+ * The evidence kind whose gates a task owes now, and why a non-code kind was
+ * raised to `code` (T14001, reviews of #2413).
+ *
+ * @task T14001
+ */
+export interface TaskEvidenceKindReport {
+  /** The kind to read {@link requiredGatesFor} with. */
+  kind: ReturnType<typeof classifyEvidenceTask>;
+  /** Why a research or documentation task owes the code gates, when it does. */
+  reason?: string;
+}
+
+/**
+ * The evidence kind whose gates a task owes now (T14001, reviews of #2413):
+ * {@link classifyEvidenceTask}, raised to `code` when its recorded
+ * `implemented` evidence or `extraPaths` (a change set) touch any
+ * non-document path — `files:` paths, a `pr:` atom's changed paths, a
+ * `commit:` atom's diff (merge and root commits included) — or when the
+ * task's own work does ({@link taskOwnWorkPaths}: branches citing it, commits
+ * on the default branch whose subject cites it, and its merged PRs). A kind
+ * or label set by any agent never lets a code change skip its tests, and
+ * work that cannot be inspected fails closed to `code`, with the reason.
+ * A task {@link declaredEvidenceKind} leaves undecided is classified by that
+ * same change set (T14048): documents only make it documentation.
+ *
+ * @param task - The task (kind, files, labels and recorded evidence are read).
+ * @param projectRoot - The CLEO store root (commits are read in the task's checkout).
+ * @param extraPaths - Further paths the work touched (a derived change set).
+ * @param cwd - Invocation directory, which locates the task's worktree.
+ * @param deps - Merged-PR discovery (tests inject; defaults to `gh`).
+ * @returns The kind, and the reason when a non-code kind owes the code gates.
+ * @task T14001
+ */
+export async function taskEvidenceKindReport(
+  task: Pick<Task, 'id' | 'kind' | 'files' | 'labels' | 'acceptance' | 'verification'>,
+  projectRoot: string,
+  extraPaths: readonly string[] = [],
+  cwd?: string,
+  deps: Pick<ChangeSetDeps, 'listMergedPrHeads'> = {},
+): Promise<TaskEvidenceKindReport> {
+  const kind = classifyEvidenceTask({ task });
+  // T14048: a task its record leaves undecided is classified by what it changed.
+  const undecided = kind === 'code' && declaredEvidenceKind(task) === null;
+  if (kind === 'code' && !undecided) {
+    // T14193: a profile the record overrides is named, with the deciding rule.
+    const ignored = ignoredProfileReason(task);
+    return ignored === null ? { kind } : { kind, reason: ignored };
+  }
+  // T13474: a gate profile never covers code evidence, wherever it points.
+  const profile = gateProfileOf(task);
+  const codeAtom = profile === null ? null : implementedCodeEvidence(task);
+  if (profile !== null && codeAtom !== null) {
+    // T14557: a data receipt cited as a path is named with its supported route.
+    const route = dataReceiptRoute(task.id, codeAtom);
+    return {
+      kind: 'code',
+      reason:
+        `profile:${profile} does not apply: implemented carries ${codeAtom}, and a code change owes its tests` +
+        (route === null ? '' : `. ${route}`),
+    };
+  }
+  const code = (reason: string): TaskEvidenceKindReport =>
+    undecided ? { kind: 'code' } : { kind: 'code', reason };
+  const { resolveChangeSetRoot, taskOwnWorkPaths } = await import('./change-set.js');
+  // The task's own branches, commits and merged PRs, whatever its evidence
+  // cites: a spike that commits code and records `decision:` owes tests.
+  const ownWork = await taskOwnWorkPaths(projectRoot, task.id, cwd, deps);
+  if (!ownWork.ok) return code(`its work could not be inspected: ${ownWork.reason}`);
+  const paths: string[] = [...extraPaths, ...ownWork.paths];
+  const atoms = task.verification?.evidence?.implemented?.atoms ?? [];
+  const root = resolveChangeSetRoot(projectRoot, task.id, cwd).root;
+  for (const atom of atoms) {
+    if (atom.kind === 'files') paths.push(...atom.files.map((f) => f.path));
+    // A legacy `pr:` atom without its changed paths proves nothing about documents.
+    else if (atom.kind === 'pr') {
+      if (atom.changedPaths === undefined) {
+        return code(`pr:${atom.prNumber} was recorded without its changed files`);
+      }
+      paths.push(...atom.changedPaths);
+    } else if (atom.kind === 'commit') {
+      // An unreadable commit proves nothing about documents: owe the code gates.
+      const files = await commitFilesOrNull(atom.sha, root);
+      if (files === null) return code(`git cannot read commit:${atom.sha} in ${root}`);
+      paths.push(...files);
+    }
+  }
+  if (undecided) return { kind: classifyEvidenceTask({ task, changedPaths: paths }) };
+  const codePath = paths.find((path) => !isDocumentEvidencePath(path));
+  if (codePath === undefined) return { kind };
+  // T14557: a data receipt is named with its supported route, for every kind.
+  const route = dataReceiptRoute(task.id, `files:${codePath}`);
+  return code(`its work touches ${codePath}${route === null ? '' : `. ${route}`}`);
+}
+
+/**
+ * {@link taskEvidenceKindReport}'s kind alone.
+ *
+ * @param task - The task (kind, files, labels and recorded evidence are read).
+ * @param projectRoot - The CLEO store root.
+ * @param extraPaths - Further paths the work touched (a derived change set).
+ * @param cwd - Invocation directory, which locates the task's worktree.
+ * @returns The kind to read {@link requiredGatesFor} with.
+ * @task T14001
+ */
+export async function taskEvidenceKind(
+  task: Pick<Task, 'id' | 'kind' | 'files' | 'labels' | 'acceptance' | 'verification'>,
+  projectRoot: string,
+  extraPaths: readonly string[] = [],
+  cwd?: string,
+): Promise<ReturnType<typeof classifyEvidenceTask>> {
+  return (await taskEvidenceKindReport(task, projectRoot, extraPaths, cwd)).kind;
 }
 
 /**
@@ -3666,22 +4835,27 @@ export async function revalidateEvidence(
     const { getTaskAccessor } = await import('../store/data-accessor.js');
     const accessor = await getTaskAccessor(resolveCanonicalProjectRoot(projectRoot));
     const task = await accessor.loadSingleTask(taskId);
-    if (!task) throw new CleoError(ExitCode.NOT_FOUND, `Evidence task ${taskId} is missing`);
+    if (!task)
+      throw new CleoError(ExitCode.NOT_FOUND, `Evidence task ${taskId} is missing`, {
+        fix: `cleo find "${taskId}"`,
+      });
     const context: EvidenceValidationContext = {
       task,
       gates: [gate],
       criteria: await accessor.getAcRows(taskId),
     };
     let reason = checkTaskEvidenceContext(context, gate, evidence.atoms);
+    // T14004: a run bound in another task's checkout is not this task's evidence.
+    reason ??= await boundHeadGapReason(task, evidence.atoms, projectRoot);
     if (
       !reason &&
       !(
         classifyEvidenceTask(context) !== 'code' &&
         isDecisionOnlyImplementation(task.verification?.evidence?.implemented) &&
-        DECISION_ONLY_INAPPLICABLE_GATES.includes(gate)
+        DECISION_ONLY_RELAXED_GATES.includes(gate)
       )
     ) {
-      reason = checkGateEvidenceMinimum(gate, evidence.atoms);
+      reason = checkGateEvidenceMinimum(gate, evidence.atoms, evidenceProfileOf(task));
     }
     if (!reason && evidence.scope) {
       if (evidence.scope.taskId !== taskId || evidence.scope.gate !== gate)
@@ -3832,9 +5006,18 @@ export async function revalidateEvidence(
           }
           const sha256 = createHash('sha256').update(content).digest('hex');
           if (sha256 !== f.sha256) {
+            // T13738: builds before the fix hashed git blobs after a lossy text
+            // decode. Name that cause so the remedy (re-verify) is clear; the
+            // old hash is never accepted.
+            const lossy = createHash('sha256')
+              .update(Buffer.from(content.toString('utf-8'), 'binary'))
+              .digest('hex');
             failed.push({
               atom,
-              reason: `File modified since verify: ${f.path} (expected ${f.sha256.slice(0, 8)}, got ${sha256.slice(0, 8)})`,
+              reason:
+                lossy === f.sha256
+                  ? `Recorded hash for ${f.path} likely came from a build that mis-hashed non-ASCII content (T13738); check the file, then re-run \`cleo verify\` to record the correct hash.`
+                  : `File modified since verify: ${f.path} (expected ${f.sha256.slice(0, 8)}, got ${sha256.slice(0, 8)})`,
             });
             break;
           }
@@ -3930,6 +5113,19 @@ export async function revalidateEvidence(
         if (!recheck.ok) failed.push({ atom, reason: recheck.reason });
         break;
       }
+      case 'ci-run': {
+        // T14149: a re-run of the repeat-run that went red, or a run that moved
+        // to another commit, no longer stands; containment is re-checked above.
+        const { recheckCiRunAtom } = await import('../release/ci-run-evidence.js');
+        const recheck = recheckCiRunAtom(atom, resolveEvidenceExecutionRoot(projectRoot));
+        if (!recheck.ok) failed.push({ atom, reason: recheck.reason });
+        break;
+      }
+      case 'deploy':
+        // T14083: the probe is not re-run (the deployment may have moved on
+        // since); the SHA containment it carries is re-checked above, through
+        // boundHeadGapReason.
+        break;
       case 'pr':
         // PR atoms capture (prNumber, mergedAt, mergeCommitSha) at verify
         // time. A merged PR's mergedAt is immutable, so the atom is trusted
@@ -4034,23 +5230,38 @@ interface CommandResult {
   stderr: string;
 }
 
-function runCommand(cmd: string, args: string[], cwd: string): Promise<CommandResult> {
+/** {@link CommandResult} with stdout kept as the raw bytes the child wrote. */
+interface RawCommandResult {
+  exitCode: number | null;
+  stdout: Buffer;
+  stderr: string;
+}
+
+async function runCommand(cmd: string, args: string[], cwd: string): Promise<CommandResult> {
+  const r = await runCommandRaw(cmd, args, cwd);
+  return { ...r, stdout: r.stdout.toString('utf-8') };
+}
+
+/**
+ * Run a command and keep stdout as raw bytes. Use it when the output is hashed
+ * (git blobs): decoding to text first replaces invalid UTF-8 and loses bytes
+ * (T13738).
+ */
+function runCommandRaw(cmd: string, args: string[], cwd: string): Promise<RawCommandResult> {
   return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
     const child = spawn(cmd, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
-    child.stdout?.on('data', (d) => {
-      stdout += d.toString('utf-8');
-    });
-    child.stderr?.on('data', (d) => {
-      stderr += d.toString('utf-8');
-    });
-    child.on('error', () => {
-      resolve({ exitCode: null, stdout, stderr });
-    });
-    child.on('close', (code) => {
-      resolve({ exitCode: code, stdout, stderr });
-    });
+    child.stdout?.on('data', (d: Buffer) => stdout.push(d));
+    child.stderr?.on('data', (d: Buffer) => stderr.push(d));
+    const done = (exitCode: number | null): void =>
+      resolve({
+        exitCode,
+        stdout: Buffer.concat(stdout),
+        stderr: Buffer.concat(stderr).toString('utf-8'),
+      });
+    child.on('error', () => done(null));
+    child.on('close', (code) => done(code));
   });
 }
 

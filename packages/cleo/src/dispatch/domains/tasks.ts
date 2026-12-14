@@ -26,6 +26,7 @@ import type { tasks as coreTasks } from '@cleocode/core';
 import { TASKS_SUGGESTED_NEXT_BUILDERS } from '@cleocode/core/dispatch/suggested-next';
 import { getLogger } from '@cleocode/core/logger';
 import { getProjectRoot } from '@cleocode/core/project-scope';
+import { trackBackgroundOp } from '@cleocode/core/store/background-ops';
 import {
   defineTypedHandler,
   lafsError,
@@ -78,6 +79,7 @@ const taskWorkHistory = lazyOperation(
 );
 const reqAdd = lazyOperation(async () => (await import('@cleocode/core/tasks/req')).reqAdd);
 const reqReplace = lazyOperation(async () => (await import('@cleocode/core/tasks/req')).reqReplace);
+const reqMove = lazyOperation(async () => (await import('@cleocode/core/tasks/req')).reqMove);
 const reqList = lazyOperation(async () => (await import('@cleocode/core/tasks/req')).reqList);
 const reqMigrate = lazyOperation(async () => (await import('@cleocode/core/tasks/req')).reqMigrate);
 const tasksAddBatchOp = lazyOperation(
@@ -515,6 +517,8 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       // T10509 — AC-coverage gate waiver path
       waiveAc: params.waiveAc,
       waiveReason: params.waiveReason,
+      // T14812 — who approved the AC waiver
+      waiveApprovedBy: params.waiveApprovedBy,
       // T10538 — cancelled-child waiver (PM-Core V2 agent-trust)
       cancelledChildWaiverReason: params.cancelledChildWaiverReason,
       // T11954 (DHQ-071) — depends-edge waiver for stale/over-specified deps
@@ -523,17 +527,23 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       expectedUpdatedAt: params.expectedUpdatedAt,
       // T13637 — the PR `cleo done --pr` named
       prNumber: params.prNumber,
+      // T14053 — `--no-integrate`
+      noIntegrate: params.noIntegrate,
     });
-    // T994: Track memory usage on task completion (fire-and-forget; must not block).
-    // SSoT-EXEMPT: fire-and-forget side-effect that must not block the complete flow
-    setImmediate(async () => {
-      try {
-        const { trackMemoryUsage } = await import('@cleocode/core/memory/quality-feedback');
-        await trackMemoryUsage(projectRoot, params.taskId, true, params.taskId, 'success');
-      } catch {
-        // Quality tracking errors must never surface to the complete flow
-      }
-    });
+    // T994: Track memory usage on task completion; it must not block the
+    // complete flow. T12217: tracked, so teardown waits for its brain write
+    // instead of closing the store under it (an untracked setImmediate ran
+    // after teardown began and kept the process alive until the backstop).
+    void trackBackgroundOp(
+      (async () => {
+        try {
+          const { trackMemoryUsage } = await import('@cleocode/core/memory/quality-feedback');
+          await trackMemoryUsage(projectRoot, params.taskId, true, params.taskId, 'success');
+        } catch {
+          // Quality tracking errors must never surface to the complete flow
+        }
+      })(),
+    );
     return wrapCoreResult(result, 'complete');
   },
 
@@ -547,6 +557,8 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
         force: params.force,
         cascadeThreshold: params.cascadeThreshold,
         allowCascade: params.allowCascade,
+        kind: params.kind,
+        replacedBy: params.replacedBy,
       }),
       'cancel',
     );
@@ -845,6 +857,7 @@ const MUTATE_OPS = new Set<string>([
   'saga.reconcile',
   'req.add',
   'req.replace',
+  'req.move',
   'req.migrate',
 ]);
 
@@ -1157,7 +1170,12 @@ export class TasksHandler implements DomainHandler {
 
     // Saga sub-domain mutate ops (ADR-073) — handled outside typed handler.
     try {
-      if (operation === 'req.add' || operation === 'req.replace' || operation === 'req.migrate') {
+      if (
+        operation === 'req.add' ||
+        operation === 'req.replace' ||
+        operation === 'req.move' ||
+        operation === 'req.migrate'
+      ) {
         if (typeof params?.taskId !== 'string' || !params.taskId.trim()) {
           return errorResult(
             'mutate',
@@ -1205,6 +1223,31 @@ export class TasksHandler implements DomainHandler {
           const data = await reqReplace(getProjectRoot(), params.taskId, params.req, gate, {
             ...(typeof params.reason === 'string' ? { reason: params.reason } : {}),
           });
+          return wrapResult({ success: true, data }, 'mutate', 'tasks', operation, startTime);
+        }
+        if (operation === 'req.move') {
+          if (
+            typeof params.criterion !== 'string' ||
+            !params.criterion.trim() ||
+            typeof params.to !== 'string' ||
+            !params.to.trim()
+          ) {
+            return errorResult(
+              'mutate',
+              'tasks',
+              operation,
+              // @sync-invariant none:input-shape a missing criterion or target is refused before any read; nothing is written
+              'E_INVALID_INPUT',
+              'criterion (AC<n>) and to (target task) are required; use req move <task> <ACn> --to <task>',
+              startTime,
+            );
+          }
+          const data = await reqMove(
+            getProjectRoot(),
+            params.taskId,
+            params.criterion,
+            params.to.trim(),
+          );
           return wrapResult({ success: true, data }, 'mutate', 'tasks', operation, startTime);
         }
         if (params.apply !== true) {
@@ -1374,6 +1417,7 @@ export class TasksHandler implements DomainHandler {
         'saga.reconcile',
         'req.add',
         'req.replace',
+        'req.move',
         'req.migrate',
       ],
     };

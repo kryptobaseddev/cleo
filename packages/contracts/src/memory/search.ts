@@ -19,6 +19,16 @@
  * @see Layer 3: {@link ./fetch.ts}
  */
 
+// ── MemoryScope ─────────────────────────────────────────────────────
+
+/**
+ * Which store a BRAIN entry lives in: the project `cleo.db`, or the global
+ * `cleo.db` (the main brain, synced on the account's `home:<user>` stream).
+ *
+ * @task T13720
+ */
+export type MemoryScope = 'project' | 'global';
+
 // ── BrainCompactHit ─────────────────────────────────────────────────
 
 /**
@@ -34,8 +44,8 @@ export interface BrainCompactHit {
   matchedHistoricalIds?: string[];
   /** Entry identifier (e.g. `D-arch-001`, `P-feat-042`). */
   id: string;
-  /** Source BRAIN table that produced the hit. */
-  type: 'decision' | 'pattern' | 'learning' | 'observation';
+  /** Source that produced the hit: a BRAIN table, or `doc` for the docs store (T14152). */
+  type: 'decision' | 'pattern' | 'learning' | 'observation' | 'doc';
   /** Display title for the entry. */
   title: string;
   /** ISO 8601 creation date. */
@@ -62,6 +72,18 @@ export interface BrainCompactHit {
    * by `@cleocode/core`'s `mvi-helpers`.
    */
   _next?: Record<string, string>;
+  /** Store the hit came from; absent means the project store (T13720). */
+  scope?: MemoryScope;
+  /**
+   * Current docs linked to this decision (`docs link-decision`), each resolved
+   * past any supersession; never a superseded doc (T14110).
+   */
+  docs?: string[];
+  /**
+   * On a `doc` hit: slug of the superseded doc the query matched, which this
+   * current doc replaces (T14152).
+   */
+  replaces?: string;
 }
 
 // ── SearchBrainCompactParams ────────────────────────────────────────
@@ -146,4 +168,9 @@ export interface SearchBrainCompactResult {
   total: number;
   /** Approximate token cost of the returned payload (~chars/4). */
   tokensEstimated: number;
+  /**
+   * For each task the query names (or a decision hit's task), the task's
+   * current docs; superseded docs are replaced by their current doc (T14110).
+   */
+  taskDocs?: Array<{ taskId: string; docs: string[] }>;
 }

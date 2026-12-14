@@ -76,8 +76,11 @@ import {
 } from '../store/tasks-schema.js';
 import { resolveToolCommand } from '../tasks/tool-resolver.js';
 import {
+  classifyEvidenceTask,
+  type EvidenceTaskKind,
   loadVerificationGatePolicy,
   missingRequiredGates,
+  requiredGatesFor,
   type VerificationGatePolicy,
 } from '../tasks/verification-policy.js';
 import { aggregateChangesetsForRelease } from './changesets-aggregator.js';
@@ -740,6 +743,10 @@ function serializeAtom(atom: EvidenceAtom): string | null {
           : `${atom.prNumber}`;
       return `${atom.kind}:${ref}`;
     }
+    case 'ci-run':
+      return `ci-run:${atom.runId}`;
+    case 'deploy':
+      return `deploy:${atom.provider}/${atom.deploymentId}@${atom.headSha}|${atom.probeUrl}`;
     default:
       return null;
   }
@@ -759,6 +766,8 @@ function serializeAtom(atom: EvidenceAtom): string | null {
  * @param gatesApplyToEpics - True in leaf-Epic mode, where the Epic itself is
  *   the shipped unit; container epics are otherwise exempt from gates, as in
  *   `cleo complete`.
+ * @param kind - The task's evidence kind as `cleo complete` reads it
+ *   (`taskEvidenceKind`, T14001): code whenever its work touched code.
  * @internal
  */
 function assessTaskGateState(
@@ -766,9 +775,11 @@ function assessTaskGateState(
   evidenceAtoms: string[],
   policy: VerificationGatePolicy,
   gatesApplyToEpics: boolean,
+  kind: EvidenceTaskKind,
 ): ReleasePlanTaskGateState {
   const gates = task.verification?.gates ?? {};
-  const missingGates = missingRequiredGates(gates, policy.requiredGates);
+  // T14001: the gates the task's kind requires, as cleo complete reads them.
+  const missingGates = missingRequiredGates(gates, requiredGatesFor(policy, kind));
   const base = { id: task.id, status: task.status, gates, missingGates, evidenceAtoms };
   if (task.status === 'done') {
     return { ...base, verdict: 'grandfathered', reasons: [] };
@@ -1014,7 +1025,7 @@ async function resolvePreviousVersion(
 const RELEASE_TAG = /^v\d+(\.\d+){1,3}(-.*)?$/;
 
 /**
- * The newest release tag reachable from HEAD (`git tag --merged HEAD`), by
+ * The newest release tag reachable from `ref` (`git tag --merged <ref>`), by
  * version, below the version being planned (T13543: a back-dated or hotfix
  * plan never names a newer tag). Only version-shaped tags count
  * ({@link RELEASE_TAG}; a stray `vv2026.5.106` or `vendor-2099.1` does not);
@@ -1022,16 +1033,31 @@ const RELEASE_TAG = /^v\d+(\.\d+){1,3}(-.*)?$/;
  * highest version, which `git describe` would leave ambiguous. `null` when
  * there is none or git fails.
  *
+ * @param projectRoot - Git checkout to read tags from.
+ * @param plannedVersion - Version being released; only lower tags count.
+ * @param channel - `latest` skips prerelease tags.
+ * @param ref - Commit the tags must be reachable from (T14102: the cut sha).
+ * @param published - When given, only a tag it accepts counts (T14173: a tag
+ *   whose release never published is skipped).
+ * @returns The tag, or `null`.
+ *
+ * @example
+ * ```ts
+ * newestReachableReleaseTag(root, 'v2026.10.28', 'latest', 'abc123'); // 'v2026.10.27'
+ * ```
+ *
  * @task T13536
  */
-function newestReachableReleaseTag(
+export function newestReachableReleaseTag(
   projectRoot: string,
   plannedVersion: string,
   channel: string,
+  ref = 'HEAD',
+  published?: (tag: string) => boolean,
 ): string | null {
   let raw: string;
   try {
-    raw = runGitWithLockRetry(['tag', '--merged', 'HEAD', '--list', 'v*'], {
+    raw = runGitWithLockRetry(['tag', '--merged', ref, '--list', 'v*'], {
       cwd: projectRoot,
       encoding: 'utf-8',
       stdio: 'pipe',
@@ -1046,7 +1072,7 @@ function newestReachableReleaseTag(
     .filter((t) => RELEASE_TAG.test(t) && compareVersionStrings(t, plannedVersion) < 0)
     .filter((t) => channel !== 'latest' || !t.includes('-'));
   tags.sort((a, b) => compareVersionStrings(b, a));
-  return tags[0] ?? null;
+  return tags.find((t) => !published || published(t)) ?? null;
 }
 
 /**
@@ -1225,10 +1251,17 @@ const EMPTY_CHANGELOG_PLACEHOLDER =
  * Returns the absolute path to the file and a `written` flag that is `false`
  * iff the resulting contents matched what was already on disk (no-op case).
  *
- * @internal
+ * @param args - Target path, version, header date and the notes markdown.
+ * @returns The CHANGELOG path and whether it changed.
+ *
+ * @example
+ * ```ts
+ * await writeChangelogSection({ changelogPath, version: 'v2026.10.28', date: '2026-10-28', notesMarkdown });
+ * ```
+ *
  * @task T9838
  */
-async function writeChangelogSection(args: {
+export async function writeChangelogSection(args: {
   changelogPath: string;
   version: string;
   date: string;
@@ -1407,13 +1440,16 @@ function escapeChangelogRegex(str: string): string {
  * written directly — the DHQ-051 FK-parent shim and its NULL-on-unresolvable
  * fallback are retired.
  *
+ * @returns The id of the stored row for the version: a row synced from
+ *   another device keeps its own id there (T12914), as a row planned from a
+ *   worktree does (T13176), so the caller must not re-derive it.
  * @internal
  */
 async function upsertReleasesRow(
   plan: ReleasePlan,
   dbChannel: 'latest' | 'beta' | 'dev' | 'hotfix',
   projectRoot: string,
-): Promise<void> {
+): Promise<string> {
   const db = await getDb(projectRoot);
   // T12557: one key for plan, reconcile and the manifest writers.
   const projectHash = getProjectHashKey(projectRoot);
@@ -1462,6 +1498,12 @@ async function upsertReleasesRow(
       ),
     })
     .run();
+  const stored = await db
+    .select({ id: releases.id })
+    .from(releases)
+    .where(eq(releases.version, plan.resolvedVersion))
+    .get();
+  return stored?.id ?? id;
 }
 
 /**
@@ -1851,8 +1893,22 @@ export async function releasePlan(
   const gatePolicy = await loadVerificationGatePolicy(projectRoot);
   // Already-done tasks are grandfathered (ADR-051 §11.1 blocks adding
   // evidence to completed tasks) — reported, never blocking.
+  const { taskEvidenceKind } = await import('../tasks/evidence.js');
+  // T14006: a done task is grandfathered, so its declared kind is enough; only
+  // open tasks pay for the git and GitHub search of their own work.
+  const kinds = await Promise.all(
+    tasks.map((t) =>
+      t.status === 'done' ? classifyEvidenceTask({ task: t }) : taskEvidenceKind(t, projectRoot),
+    ),
+  );
   const taskGates: ReleasePlanTaskGateState[] = tasks.map((t, i) =>
-    assessTaskGateState(t, planTasks[i]?.evidenceAtoms ?? [], gatePolicy, leafEpicMode),
+    assessTaskGateState(
+      t,
+      planTasks[i]?.evidenceAtoms ?? [],
+      gatePolicy,
+      leafEpicMode,
+      kinds[i] ?? 'code',
+    ),
   );
   const unverifiedTasks = taskGates.filter((g) => g.verdict === 'unverified');
   const evidenceComplete = unverifiedTasks.length === 0;
@@ -2043,12 +2099,11 @@ export async function releasePlan(
         changes: hooksGateChanges,
       });
     planPath = writePlanFile(plan, projectRoot);
-    await upsertReleasesRow(plan, dbChannel, projectRoot);
     // T9753: persist parsed changeset entries linked to the release row.
     // Runs AFTER the releases UPSERT so the FK is satisfied. Errors here are
     // logged but non-fatal — the plan file itself is the canonical source of
     // truth; release_changesets is the structured side-table.
-    const releaseId = `${getProjectHashKey(projectRoot)}:${plan.resolvedVersion}`;
+    const releaseId = await upsertReleasesRow(plan, dbChannel, projectRoot);
     try {
       await persistReleaseChangesets(releaseId, scopedChangesets.scoped, projectRoot);
     } catch (err: unknown) {

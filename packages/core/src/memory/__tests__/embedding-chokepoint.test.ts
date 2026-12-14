@@ -36,15 +36,12 @@ vi.mock('../brain-writer-thread.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../brain-writer-thread.js')>();
   return {
     ...actual,
-    enqueueBrainWrite: async (
-      op: Parameters<typeof actual.enqueueBrainWrite>[0],
-      execution?: Parameters<typeof actual.enqueueBrainWrite>[1],
-    ) => {
+    enqueueBrainWrite: async (op: Parameters<typeof actual.enqueueBrainWrite>[0]) => {
       recorder.ops.push({ kind: op.kind, rows: op.kind === 'embed' ? op.rows.length : 0 });
-      if (recorder.forward) return actual.enqueueBrainWrite(op, execution);
+      if (recorder.forward) return actual.enqueueBrainWrite(op);
       return op.kind === 'embed'
         ? { kind: 'embed' as const, written: op.rows.length }
-        : actual.enqueueBrainWrite(op, execution);
+        : actual.enqueueBrainWrite(op);
     },
   };
 });
@@ -52,6 +49,7 @@ vi.mock('../brain-writer-thread.js', async (importOriginal) => {
 vi.mock('../embedding-local.js', () => ({
   LocalEmbeddingProvider: class {
     readonly dimensions = 384;
+    readonly model = 'test-model';
     isAvailable() {
       return true;
     }
@@ -81,6 +79,7 @@ beforeEach(async () => {
   await getDb(tempDir);
   setEmbeddingProvider({
     dimensions: EMBEDDING_DIMENSIONS,
+    model: 'test-model',
     isAvailable: () => true,
     embed: async (text: string) => {
       const v = new Float32Array(EMBEDDING_DIMENSIONS).fill(0);

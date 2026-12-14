@@ -19,11 +19,14 @@ import type {
   AcProjectionAuditFinding,
   AcProjectionAuditResult,
   AcRow,
+  DataAccessor,
+  Task,
   TransactionAccessor,
 } from '@cleocode/contracts';
 import { acceptanceGateSchema } from '@cleocode/contracts/acceptance-gate-schema.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
+import { childProjectionTarget } from './ac-coverage-gate.js';
 import { acTextHash, buildAcRowId, canonicalizeAcText } from './ac-identity.js';
 
 // The identity helpers live in `./ac-identity.js`, a leaf without zod: the store
@@ -326,13 +329,6 @@ function acceptanceFromRows(rows: readonly AcInsertRow[]): AcceptanceItem[] {
     });
 }
 
-function childIdForProjectionRow(row: AcRow): string | null {
-  if (row.targetTaskId !== null && row.targetTaskId.length > 0) return row.targetTaskId;
-  if (row.sourceKey.startsWith('child:')) return row.sourceKey.slice('child:'.length);
-  const match = /^Complete child ([^:]+): /.exec(row.text);
-  return match?.[1] ?? null;
-}
-
 function acFinding(finding: Omit<AcProjectionAuditFinding, 'dirty'>): AcProjectionAuditFinding {
   return { ...finding, dirty: true };
 }
@@ -357,7 +353,7 @@ export function auditChildProjectionAcRows(
   const actualByChild = new Map<string, AcRow[]>();
 
   for (const row of actualRows) {
-    const childId = childIdForProjectionRow(row);
+    const childId = childProjectionTarget(row);
     if (childId === null) continue;
     const bucket = actualByChild.get(childId) ?? [];
     bucket.push(row);
@@ -437,7 +433,7 @@ export function auditChildProjectionAcRows(
   }
 
   for (const row of actualRows) {
-    const childId = childIdForProjectionRow(row);
+    const childId = childProjectionTarget(row);
     if (childId !== null && expectedByChild.has(childId)) continue;
     findings.push(
       acFinding({
@@ -788,6 +784,76 @@ export function replaceAcRowPlan(
 }
 
 /**
+ * Plan converting legacy text rows that hold a typed gate's JSON into typed
+ * (`evidence_bound`) rows, in place (T14635, `cleo doctor gate-text`). Every
+ * other row is kept exactly; each converted row keeps its ordinal and uid, so
+ * its evidence bindings survive and go stale on the gate text. The superseded
+ * text is kept as a history row, reason `convert`.
+ *
+ * @param taskId - Task whose rows are converted.
+ * @param existing - Current AC rows.
+ * @param conversions - Zero-based acceptance index → the gate parsed from that row's text.
+ * @returns A full-set plan for {@link applyAcPlan}.
+ * @throws CleoError when a target row is not a text row projecting the acceptance entry.
+ * @task T14635
+ */
+export function convertGateTextRowsPlan(
+  taskId: string,
+  existing: readonly AcRow[],
+  conversions: ReadonlyMap<number, { original: string; gate: AcceptanceGate }>,
+): AcUpdatePlan {
+  const sorted = [...existing].sort((a, b) => a.ordinal - b.ordinal);
+  const inserts: AcInsertRow[] = [];
+  const history: AcUpdatePlan['history'] = [];
+  for (const [index, row] of sorted.entries()) {
+    const conversion = conversions.get(index);
+    if (!conversion) {
+      inserts.push({
+        id: row.id,
+        taskId,
+        ordinal: row.ordinal,
+        text: row.text,
+        kind: row.kind,
+        sourceKey: row.sourceKey,
+        targetTaskId: row.targetTaskId,
+        projection: row.projection,
+        contentHash: row.contentHash,
+        ...carriedIdentity(row),
+      });
+      continue;
+    }
+    if (row.kind !== 'text' || row.text !== conversion.original.trim()) {
+      // @sync-invariant none:input-shape a gate-text row that does not match its acceptance entry is refused before any write; nothing is written
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `Acceptance criterion ${index + 1} of ${taskId} does not match its stored text row; refusing to convert it`,
+        { fix: `cleo show ${taskId} --full  # check the acceptance array and its AC rows agree` },
+      );
+    }
+    inserts.push({
+      ...buildInsertRow(taskId, conversion.gate, row.ordinal),
+      ...carriedIdentity(row),
+    });
+    history.push({
+      acId: row.id,
+      ...(row.uid ? { acUid: row.uid } : {}),
+      previousText: row.text,
+      reason: 'convert',
+    });
+  }
+  if (history.length !== conversions.size) {
+    // @sync-invariant none:input-shape a conversion index past the stored rows is refused before any write; nothing is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `${taskId} has fewer AC rows than acceptance entries; refusing to convert gate text`,
+      { fix: `cleo doctor acceptance-drift  # the two acceptance stores disagree for ${taskId}` },
+    );
+  }
+  assertUniqueGeneratedRows(taskId, inserts);
+  return { inserts, history, fullDelete: true };
+}
+
+/**
  * Plan removal of a parent-owned child projection row while preserving the
  * remaining AC UUIDs, ordinals, kind/source metadata, and bindings.
  */
@@ -936,4 +1002,46 @@ function acRowDiffers(current: AcRow, next: AcInsertRow): boolean {
     current.projection !== (next.projection ?? 'legacy') ||
     current.contentHash !== (next.contentHash ?? null)
   );
+}
+
+/** The reads AC coverage takes: criteria, their bindings and the task's children. */
+export type AcCoverageAccessor = Pick<
+  DataAccessor,
+  'getAcRows' | 'getAcBindings' | 'getChildren' | 'loadSingleTask'
+>;
+
+/**
+ * The criteria AC coverage counts for `task`, as `cleo complete` checks them:
+ * every row except an explicitly advisory typed gate (validated before this
+ * runs). `cleo done --plan` reads coverage through the same accessor, so the
+ * plan and complete agree on which criteria owe a binding (T14198).
+ *
+ * @param task - The task whose acceptance marks advisory gates.
+ * @param accessor - Where rows, bindings and children are read (a transaction
+ *   accessor in `cleo complete`).
+ * @param loadTask - Reads a replacement task by id (T14267): a superseded or
+ *   duplicate child is covered once its replacement is done.
+ * @param capturedRows - Rows already read in the completing transaction.
+ * @returns A coverage accessor for `computeAcCoverage`.
+ */
+export function completionCoverageAccessor(
+  task: Pick<Task, 'acceptance'>,
+  accessor: Omit<AcCoverageAccessor, 'loadSingleTask'>,
+  loadTask: AcCoverageAccessor['loadSingleTask'],
+  capturedRows?: readonly AcRow[],
+): AcCoverageAccessor {
+  const optional = new Map(
+    (task.acceptance ?? []).flatMap((item, index) =>
+      typeof item !== 'string' && item.advisory ? [[index, acItemToText(item)] as const] : [],
+    ),
+  );
+  return {
+    getAcRows: async (taskId) =>
+      (capturedRows ? [...capturedRows] : await accessor.getAcRows(taskId))
+        .sort((a, b) => a.ordinal - b.ordinal)
+        .filter((row, index) => optional.get(index) !== row.text),
+    getAcBindings: (ids) => accessor.getAcBindings(ids),
+    getChildren: (parentId) => accessor.getChildren(parentId),
+    loadSingleTask: loadTask,
+  };
 }

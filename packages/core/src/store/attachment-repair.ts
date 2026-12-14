@@ -41,7 +41,7 @@ import { join, relative } from 'node:path';
 import { eq } from 'drizzle-orm';
 import { resolveCleoDir } from '../paths.js';
 import { collectBlobGarbage, isTombstoned, restoreBlob, unpinBlob } from './blob-keep.js';
-import { listConduitHistorySha256Set } from './conduit-doc-history.js';
+import { listConduitHistorySha256Set, mirrorConduitDocMeta } from './conduit-doc-history.js';
 import { getDb, getNativeTasksDb } from './sqlite.js';
 import { attachments } from './tasks-schema.js';
 import { assertTwinCollapseWritable } from './twin-collapse.js';
@@ -171,9 +171,10 @@ async function readPublicationsSha256Set(cwd: string): Promise<Set<string> | nul
  * A file at that path means the manifest store has this blob — checking the path is
  * lighter than opening the SQLite manifest.db and avoids a hard CleoBlobStore dependency.
  */
-function isInBlobManifest(sha256: string, projectRoot: string): boolean {
-  // BlobFsAdapter convention: bytes at .cleo/blobs/blobs/<full-sha256-hex>
-  const blobFile = join(projectRoot, '.cleo', 'blobs', 'blobs', sha256);
+function isInBlobManifest(sha256: string, cleoDir: string): boolean {
+  // BlobFsAdapter convention: bytes at <store .cleo>/blobs/blobs/<full-sha256-hex>.
+  // T14134: `cleoDir` is the resolved store (a worktree's parent project).
+  const blobFile = join(cleoDir, 'blobs', 'blobs', sha256);
   return existsSync(blobFile);
 }
 
@@ -293,6 +294,7 @@ export async function repairAttachmentStore(opts?: RepairOptions): Promise<Repai
           })
           .where(eq(attachments.id, row.id))
           .run();
+        await mirrorConduitDocMeta(cwd, { rowId: row.id }); // T14288
 
         await appendAuditLine(cwd, {
           ts: new Date().toISOString(),
@@ -414,7 +416,7 @@ export async function repairAttachmentStore(opts?: RepairOptions): Promise<Repai
         }
 
         // Check blobs manifest.db (llmtxt)
-        const inManifest = isInBlobManifest(sha256, cwd);
+        const inManifest = isInBlobManifest(sha256, cleoDir);
         if (inManifest) {
           referencedSkipCount++;
           const action: RepairAction = {

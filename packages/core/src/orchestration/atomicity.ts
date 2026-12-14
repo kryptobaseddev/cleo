@@ -20,8 +20,159 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 /**
  * Maximum number of files a worker-role task may declare before it must be
  * split into subtasks with each child owning at most this many files.
+ *
+ * Test files that accompany a declared source file do not count toward it
+ * (see {@link countScopedFiles} and {@link ATOMIC_SCOPE_RULE}).
  */
 export const MAX_WORKER_FILES = 3;
+
+/**
+ * The worker file-scope rule in one sentence, stated in every refusal so the
+ * caller sees which files counted.
+ *
+ * @task T14633
+ */
+export const ATOMIC_SCOPE_RULE =
+  `A worker task may declare at most ${MAX_WORKER_FILES} counted files. A test file ` +
+  '(`*.test.*`, `*.spec.*`, or under `__tests__/`) that pairs with a declared source file ' +
+  'by name stem in the directory it tests does not count: a sibling (`src/foo.test.ts`), a ' +
+  '`__tests__/` tree (`src/__tests__/sub/foo.test.ts` with `src/sub/foo.ts`), or a `tests/` or ' +
+  '`test/` tree mirroring `src/` (`pkg/tests/sub/foo.test.ts` with `pkg/src/sub/foo.ts` or ' +
+  '`pkg/sub/foo.ts`; a `unit/` or `integration/` layer directory under it is skipped, so ' +
+  '`pkg/tests/unit/sub/foo.test.ts` pairs the same way). The source must be a code file, so a test never pairs with `foo.json`. ' +
+  'Every source file and every unpaired test file counts.';
+
+/**
+ * Whether a declared path is a test file under {@link ATOMIC_SCOPE_RULE}.
+ *
+ * @param path - A declared file path.
+ * @returns True for `*.test.*`, `*.spec.*` and anything under `__tests__/`.
+ * @task T14633
+ */
+export function isAtomicScopeTestFile(path: string): boolean {
+  const normalized = path.replace(/\\/g, '/');
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1);
+  return /\.(test|spec)\.[^/]+$/.test(base) || /(^|\/)__tests__\//.test(normalized);
+}
+
+/**
+ * Extensions of the code files a test may pair with. A declared data or
+ * config file (`foo.json`, `foo.md`) never absorbs a test.
+ */
+const ATOMIC_SCOPE_CODE_EXTENSIONS: ReadonlySet<string> = new Set([
+  'ts',
+  'tsx',
+  'mts',
+  'cts',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+  'svelte',
+  'vue',
+  'py',
+  'rs',
+  'go',
+  'rb',
+  'java',
+  'php',
+  'cs',
+]);
+
+/**
+ * Normalise a declared path for pairing: `/` separators, no duplicate
+ * slashes, no leading `./` (`.\\src//foo.ts` → `src/foo.ts`).
+ */
+function normalizeScopePath(path: string): string {
+  return path
+    .replace(/\\/g, '/')
+    .replace(/\/{2,}/g, '/')
+    .replace(/^(\.\/)+/, '');
+}
+
+/** Split a normalised path into its directory (with trailing `/`) and basename. */
+function splitScopePath(path: string): { dir: string; base: string } {
+  const slash = path.lastIndexOf('/');
+  return { dir: path.slice(0, slash + 1), base: path.slice(slash + 1) };
+}
+
+/**
+ * The key a declared source file pairs on: its normalised directory and name
+ * stem (`./src/foo.ts` → `src/|foo`), or null when it is not a code file.
+ */
+function sourcePairKey(path: string): string | null {
+  const { dir, base } = splitScopePath(normalizeScopePath(path));
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0 || !ATOMIC_SCOPE_CODE_EXTENSIONS.has(base.slice(dot + 1).toLowerCase())) {
+    return null;
+  }
+  return `${dir}|${base.slice(0, dot)}`;
+}
+
+/**
+ * The keys a test file may pair on: its stem (without `.test`/`.spec`) in each
+ * directory it can test. Those are its own directory; for a `__tests__/`
+ * segment, the parent joined with the path below it
+ * (`src/__tests__/sub/foo.test.ts` → `src/sub/`); and for a `tests/` or `test/`
+ * segment, `<root>/src/<rel>/` and `<root>/<rel>/`, where a leading `unit/` or
+ * `integration/` layer directory of `<rel>` is also skipped
+ * (`pkg/tests/unit/sub/foo.test.ts` → `pkg/src/sub/` and `pkg/sub/` too).
+ * @task T14662
+ */
+function testPairKeys(path: string): string[] {
+  const { dir, base } = splitScopePath(normalizeScopePath(path));
+  const dot = base.lastIndexOf('.');
+  const stem = (dot > 0 ? base.slice(0, dot) : base).replace(/\.(test|spec)$/, '');
+  const dirs = new Set([dir]);
+  const segments = dir.split('/').slice(0, -1);
+  segments.forEach((segment, i) => {
+    const root = segments
+      .slice(0, i)
+      .map((s) => `${s}/`)
+      .join('');
+    const rel = segments
+      .slice(i + 1)
+      .map((s) => `${s}/`)
+      .join('');
+    if (segment === '__tests__') dirs.add(root + rel);
+    if (segment === 'tests' || segment === 'test') {
+      dirs.add(`${root}src/${rel}`);
+      dirs.add(root + rel);
+      const layer = segments[i + 1];
+      if (layer === 'unit' || layer === 'integration') {
+        const below = rel.slice(layer.length + 1);
+        dirs.add(`${root}src/${below}`);
+        dirs.add(root + below);
+      }
+    }
+  });
+  return [...dirs].map((d) => `${d}|${stem}`);
+}
+
+/**
+ * Count the files of a worker scope that count toward {@link MAX_WORKER_FILES}.
+ *
+ * Applies {@link ATOMIC_SCOPE_RULE}: every source file counts, and a test file
+ * counts unless a declared code file has its stem in a directory it tests (see
+ * {@link ATOMIC_SCOPE_RULE}). Paths are normalised first. So a scope of test
+ * files only, an orphan test, or same-stem tests in unrelated directories
+ * count in full.
+ *
+ * @param files - The declared files.
+ * @returns The counted-file total.
+ * @task T14633
+ * @task T14636
+ * @task T14661
+ * @task T14662
+ */
+export function countScopedFiles(files: readonly string[]): number {
+  const sources = files.filter((file) => !isAtomicScopeTestFile(file));
+  const sourceKeys = new Set(sources.map(sourcePairKey).filter((key) => key !== null));
+  const unpairedTests = files.filter(
+    (file) => isAtomicScopeTestFile(file) && !testPairKeys(file).some((key) => sourceKeys.has(key)),
+  );
+  return sources.length + unpairedTests.length;
+}
 
 /**
  * Stable LAFS error codes emitted by {@link checkAtomicity}.
@@ -61,6 +212,16 @@ export interface AtomicityInput {
   declaredFiles?: readonly string[];
   /** Alias for {@link declaredFiles} — matches AC.files casing. */
   acFiles?: readonly string[];
+  /**
+   * The task's parent (usually its epic), named in the refusal's sibling-task
+   * route. Omitted for a root task.
+   */
+  parentId?: string | null;
+  /**
+   * The task's type. A `subtask` cannot hold children, so its refusal omits
+   * the convert-to-children route.
+   */
+  taskType?: string;
   /**
    * Structured waiver that allows a tier-1+ orchestrator to defer file-scope
    * declaration to the spawned worker at commit time.
@@ -111,6 +272,8 @@ export interface AtomicityResult {
   meta?: {
     /** Number of declared files (AC.files) observed. */
     fileCount: number;
+    /** Files counted toward {@link MAX_WORKER_FILES} under {@link ATOMIC_SCOPE_RULE}. */
+    countedFileCount?: number;
     /** Whether an explicit file-scope declaration was present. */
     hasScope: boolean;
   };
@@ -194,18 +357,58 @@ export function checkAtomicity(input: AtomicityInput): AtomicityResult {
     };
   }
 
-  if (files.length > MAX_WORKER_FILES) {
-    const splitCount = Math.ceil(files.length / MAX_WORKER_FILES);
+  const countedFileCount = countScopedFiles(files);
+  if (countedFileCount > MAX_WORKER_FILES) {
+    const id = input.taskId;
+    const fixHint = buildScopeFixHint(id, input.parentId ?? null, input.taskType !== 'subtask');
     return {
       allowed: false,
       code: 'E_ATOMICITY_VIOLATION',
-      message: `Task ${input.taskId} declares ${files.length} files (max ${MAX_WORKER_FILES} per atomic scope). Split into subtasks — each child owns ≤${MAX_WORKER_FILES} files.`,
-      fixHint: `Split task ${input.taskId} into ${splitCount} subtasks. Example:\ncleo add "Subtask 1: files a,b,c" --parent ${input.taskId} --files "path/a.ts,path/b.ts,path/c.ts" --acceptance "Acceptance criteria here"\ncleo add "Subtask 2: files d,e,f" --parent ${input.taskId} --files "path/d.ts,path/e.ts,path/f.ts" --acceptance "Acceptance criteria here"`,
-      meta: { fileCount: files.length, hasScope: true },
+      message:
+        `Task ${id} declares ${files.length} files, ${countedFileCount} of which count toward the ` +
+        `atomic scope (max ${MAX_WORKER_FILES}). Rule: ${ATOMIC_SCOPE_RULE}`,
+      fixHint,
+      meta: { fileCount: files.length, countedFileCount, hasScope: true },
     };
   }
 
-  return { allowed: true, meta: { fileCount: files.length, hasScope: true } };
+  return { allowed: true, meta: { fileCount: files.length, countedFileCount, hasScope: true } };
+}
+
+/**
+ * The three routes out of an over-scoped worker task, each a command that
+ * works whether or not the task carries its own text acceptance criteria.
+ *
+ * Plain `cleo add --parent <task>` is never offered: `addTask` refuses a child
+ * under a task with text ACs (PM-Core V2 design-point 3), so the route that
+ * splits under the task itself carries `--auto-decompose`.
+ *
+ * @param taskId - The refused task.
+ * @param parentId - Its parent, for the sibling route; null for a root task.
+ * @param canHoldChildren - False for a subtask, which drops the third route.
+ * @returns The fix text.
+ * @task T14633
+ */
+function buildScopeFixHint(
+  taskId: string,
+  parentId: string | null,
+  canHoldChildren: boolean,
+): string {
+  const siblingParent = parentId ? ` --parent ${parentId}` : '';
+  const narrowAndSibling =
+    `Pick one route:\n` +
+    `1. Narrow the scope to ≤${MAX_WORKER_FILES} source files (accompanying tests do not count): ` +
+    `cleo update ${taskId} --files "path/a.ts,path/a.test.ts"\n` +
+    `2. File the remaining work as sibling tasks${parentId ? ` under ${parentId}` : ''}, then narrow ${taskId} as in route 1: ` +
+    `cleo add "<title>"${siblingParent} --relates ${taskId} --files "path/d.ts,path/e.ts" --acceptance "<criteria>"`;
+  if (!canHoldChildren) return narrowAndSibling;
+  return (
+    `${narrowAndSibling}\n` +
+    `3. Convert ${taskId}'s acceptance criteria into child tasks and spawn each child: ` +
+    `cleo add "<title>" --type subtask --parent ${taskId} --auto-decompose --files "path/a.ts,path/b.ts" --acceptance "<criteria>"` +
+    ` (the child that receives the moved criteria, data.autoDecomposed.childId, needs its own ` +
+    `\`cleo update <childId> --files "..."\` before it can spawn)`
+  );
 }
 
 /**

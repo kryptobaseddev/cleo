@@ -161,6 +161,48 @@ export const OPERATIONS: OperationDef[] = [
     },
   },
   {
+    gateway: 'mutate',
+    domain: 'tasks',
+    operation: 'req.move',
+    description:
+      'Move one acceptance criterion to another open task as its next AC<n>, keeping its uid and history; audited on both tasks (T14200)',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: true,
+    requiredParams: ['taskId', 'criterion', 'to'],
+    params: [
+      { ...requirementTaskParam, description: 'Task the criterion leaves' },
+      {
+        name: 'criterion',
+        type: 'string',
+        required: true,
+        description: 'The criterion to move, as AC<n>',
+        cli: { positional: true },
+      },
+      {
+        name: 'to',
+        type: 'string',
+        required: true,
+        description: 'Task that gains the criterion',
+        cli: { flag: 'to' },
+      },
+    ],
+    inputSchema: {
+      operation: 'tasks.req.move',
+      schema: {
+        type: 'object',
+        required: ['taskId', 'criterion', 'to'],
+        additionalProperties: false,
+        properties: {
+          taskId: { type: 'string', minLength: 1 },
+          criterion: { type: 'string', minLength: 1 },
+          to: { type: 'string', minLength: 1 },
+        },
+      },
+      examples: [{ name: 'move', value: { taskId: 'T121', criterion: 'AC2', to: 'T122' } }],
+    },
+  },
+  {
     gateway: 'query',
     domain: 'tasks',
     operation: 'req.list',
@@ -180,6 +222,7 @@ export const OPERATIONS: OperationDef[] = [
       },
       examples: [{ name: 'task', value: { taskId: 'T121' } }],
     },
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -264,18 +307,13 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Include lifecycle stage history in the response',
       },
       {
-        name: 'ivtr-history',
-        type: 'boolean',
-        required: false,
-        description: 'Include IVTR phase chain history in the response',
-      },
-      {
         name: 'relations',
         type: 'boolean',
         required: false,
         description: 'Expand relation/doc lists while preserving compact MVI counts',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -343,6 +381,7 @@ export const OPERATIONS: OperationDef[] = [
       { name: 'cursor', type: 'string', required: false, description: 'Opaque pagination cursor' },
       { name: 'limit', type: 'number', required: false, description: 'Maximum nodes to return' },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -368,6 +407,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Optional serialized expected direct rollup for stale-projection diagnostics',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -393,6 +433,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Optional assignee/role lane filter',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -531,6 +572,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Deprecated: request compact task rows for compatibility',
       },
     ],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -542,6 +584,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -564,6 +607,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -574,7 +618,35 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Task to analyze (omit with action overview|cycles)',
+      },
+      {
+        name: 'direction',
+        type: 'string',
+        required: false,
+        description: 'Dependency direction (default both)',
+        enum: ['upstream', 'downstream', 'both'],
+      },
+      {
+        name: 'tree',
+        type: 'boolean',
+        required: false,
+        description: 'Return the transitive dependency tree',
+      },
+      {
+        name: 'action',
+        type: 'string',
+        required: false,
+        description: 'Project-wide analysis instead of one task',
+        enum: ['overview', 'cycles'],
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -600,6 +672,7 @@ export const OPERATIONS: OperationDef[] = [
         description: "Which tasks to include: 'all', 'open', or 'critical' (default: 'all')",
       },
     ],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -625,6 +698,7 @@ export const OPERATIONS: OperationDef[] = [
         description: "Output format: 'text', 'mermaid', or 'json' (default: 'text')",
       },
     ],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -673,6 +747,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -685,6 +760,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -762,6 +838,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Related-task audit context depth',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -849,7 +926,27 @@ export const OPERATIONS: OperationDef[] = [
         description: 'taskId parameter',
         cli: { positional: true },
       },
+      {
+        name: 'direction',
+        type: 'string',
+        required: false,
+        description: 'Relation direction: out (from taskId), in (to taskId) or both (default)',
+        enum: ['out', 'in', 'both'],
+      },
+      {
+        name: 'type',
+        type: 'string',
+        required: false,
+        description: 'Only return relations of this type',
+      },
+      {
+        name: 'includeDependencies',
+        type: 'boolean',
+        required: false,
+        description: 'Also include depends edges',
+      },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -901,6 +998,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   // Label operations (dispatch migration)
   {
@@ -913,6 +1011,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -1072,114 +1171,6 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description:
           'Maximum number of event frames to emit before the terminal `done` frame (default: open-ended until client disconnect)',
-      },
-    ] satisfies ParamDef[],
-  },
-  // T811 — IVTR multi-agent enforcement
-  {
-    gateway: 'query',
-    domain: 'orchestrate',
-    operation: 'ivtr.status',
-    description: 'orchestrate.ivtr.status (query) — current IVTR phase + history',
-    tier: 1,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: ['taskId'],
-    params: [
-      {
-        name: 'taskId',
-        type: 'string',
-        required: true,
-        description: 'taskId parameter',
-        cli: { positional: true },
-      },
-    ] satisfies ParamDef[],
-  },
-  {
-    gateway: 'mutate',
-    domain: 'orchestrate',
-    operation: 'ivtr.start',
-    description: 'orchestrate.ivtr.start (mutate) — begin Implement phase',
-    tier: 1,
-    idempotent: false,
-    sessionRequired: true,
-    requiredParams: ['taskId'],
-    params: [
-      {
-        name: 'taskId',
-        type: 'string',
-        required: true,
-        description: 'taskId parameter',
-        cli: { positional: true },
-      },
-    ] satisfies ParamDef[],
-  },
-  {
-    gateway: 'mutate',
-    domain: 'orchestrate',
-    operation: 'ivtr.next',
-    description: 'orchestrate.ivtr.next (mutate) — advance to next phase (requires prior evidence)',
-    tier: 1,
-    idempotent: false,
-    sessionRequired: true,
-    requiredParams: ['taskId'],
-    params: [
-      {
-        name: 'taskId',
-        type: 'string',
-        required: true,
-        description: 'taskId parameter',
-        cli: { positional: true },
-      },
-    ] satisfies ParamDef[],
-  },
-  {
-    gateway: 'mutate',
-    domain: 'orchestrate',
-    operation: 'ivtr.release',
-    description: 'orchestrate.ivtr.release (mutate) — final gate, requires I+V+T evidence',
-    tier: 1,
-    idempotent: false,
-    sessionRequired: true,
-    requiredParams: ['taskId'],
-    params: [
-      {
-        name: 'taskId',
-        type: 'string',
-        required: true,
-        description: 'taskId parameter',
-        cli: { positional: true },
-      },
-    ] satisfies ParamDef[],
-  },
-  {
-    gateway: 'mutate',
-    domain: 'orchestrate',
-    operation: 'ivtr.loop-back',
-    description: 'orchestrate.ivtr.loop-back (mutate) — rewind to phase on failure',
-    tier: 1,
-    idempotent: false,
-    sessionRequired: true,
-    requiredParams: ['taskId', 'phase', 'reason'],
-    params: [
-      {
-        name: 'taskId',
-        type: 'string',
-        required: true,
-        description: 'taskId parameter',
-        cli: { positional: true },
-      },
-      {
-        name: 'phase',
-        type: 'string',
-        required: true,
-        description: 'phase parameter',
-      },
-      {
-        name: 'reason',
-        type: 'string',
-        required: true,
-        description: 'reason parameter',
       },
     ] satisfies ParamDef[],
   },
@@ -1616,8 +1607,22 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: true,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['epicId', 'targetStage'],
+    params: [
+      {
+        name: 'epicId',
+        type: 'string',
+        required: true,
+        description: 'Epic (or task) whose lifecycle is checked',
+      },
+      {
+        name: 'targetStage',
+        type: 'string',
+        required: true,
+        description: 'Stage the epic wants to enter (prerequisites are validated)',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -1627,8 +1632,16 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: true,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['epicId'],
+    params: [
+      {
+        name: 'epicId',
+        type: 'string',
+        required: true,
+        description: 'Epic (or task) whose lifecycle stage status is read',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -1638,8 +1651,16 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: true,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Epic or task whose stage transition history is read',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -1651,7 +1672,28 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'stage',
+        type: 'string',
+        required: false,
+        description: 'Stage to fetch guidance for; defaults to the epic active stage',
+      },
+      {
+        name: 'epicId',
+        type: 'string',
+        required: false,
+        description: 'Epic whose active stage is used when stage is omitted',
+      },
+      {
+        name: 'format',
+        type: 'string',
+        required: false,
+        description: 'Guidance shape: markdown prompt (default) or json',
+        enum: ['markdown', 'json'],
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // stage.gates removed — merged into stage.status via include param (T5615)
   // stage.prerequisites removed — always returned in stage.validate response (T5615)
@@ -1880,6 +1922,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { positional: true },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // T12308: the typed-gate runner `cleo verify <id> --run`. A query — it
   // executes the gates and reports them, and records nothing. Documented as
@@ -2863,6 +2906,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'auto-decompose' },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -2894,6 +2938,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Validate and predict IDs without writing to the database',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     // T11784 (epic T11556 · E1-GATEWAY-CRUD) — the OperationDef.params used to
@@ -3122,6 +3167,7 @@ export const OPERATIONS: OperationDef[] = [
     ] satisfies ParamDef[],
     inputSchema: tasksUpdateInputContract,
     outputSchema: OUTPUT_CONTRACTS['tasks.update'],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3149,6 +3195,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'if-match' },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3180,6 +3227,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Optional human-readable cancellation reason stored on the task',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3211,6 +3259,8 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Archive all descendants with the selected task',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
+    mcpApprovalRequired: true,
   },
   {
     gateway: 'mutate',
@@ -3331,7 +3381,14 @@ export const OPERATIONS: OperationDef[] = [
         description: 'taskId parameter',
         cli: { positional: true },
       },
+      {
+        name: 'newParentId',
+        type: 'string',
+        required: false,
+        description: 'New parent task ID; omit or null to promote to top level',
+      },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3357,6 +3414,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'position parameter',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // T11786 (epic T11556 · E1-GATEWAY-CRUD) — bulk task mutate ops the Studio
   // interactive Kanban (M6) binds to: within-column re-rank, atomic multi-move,
@@ -3449,6 +3507,7 @@ export const OPERATIONS: OperationDef[] = [
       },
     ] satisfies ParamDef[],
     outputSchema: OUTPUT_CONTRACTS['tasks.assignee'],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3500,7 +3559,21 @@ export const OPERATIONS: OperationDef[] = [
         required: true,
         description: 'type parameter',
       },
+      {
+        name: 'relatedId',
+        type: 'string',
+        required: false,
+        description:
+          'Target task ID of the relation (required by the handler; targetId is a legacy alias)',
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: false,
+        description: 'Why the two tasks are related (audit)',
+      },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     // T11575 — the handler (dispatch/domains/tasks.ts 'relates.add-batch') and
@@ -3546,6 +3619,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Explicit audit waiver text for edges without per-edge reasons',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3581,6 +3655,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'type' },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // === saga sub-domain (ADR-088 PM-Core V2 — canonical containment tier) ===
   {
@@ -3623,6 +3698,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'dry-run' },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3649,6 +3725,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { positional: true },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3682,6 +3759,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Human-readable reason recorded in the audit log entry',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -3693,6 +3771,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -3712,6 +3791,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { positional: true },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -3732,6 +3812,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { positional: true },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     // [LEGACY T10117] Detach I5-violating parentId and re-attach via task_relations
@@ -3853,6 +3934,7 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'force-claim' },
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -3864,6 +3946,7 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+    mcpExposed: true,
   },
   // === tasks.sync sub-domain (provider-agnostic task reconciliation) ===
   {
@@ -3999,6 +4082,7 @@ export const OPERATIONS: OperationDef[] = [
         description: "Take over another session's LIVE lease (audited)",
       },
     ],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -4024,6 +4108,7 @@ export const OPERATIONS: OperationDef[] = [
         description: "Release another session's lease (audited)",
       },
     ],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -4230,6 +4315,13 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Progressive disclosure tier (0-2)',
       },
+      {
+        name: 'baseRef',
+        type: 'string',
+        required: false,
+        description:
+          'T14046: ref the task branch is created from instead of HEAD; a provisioning failure refuses the spawn',
+      },
     ],
   },
   {
@@ -4331,6 +4423,12 @@ export const OPERATIONS: OperationDef[] = [
         description: 'text parameter',
         cli: { positional: true },
       },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store to write: project (default) or global, the synced main brain (T13720)',
+      },
     ] satisfies ParamDef[],
   },
   {
@@ -4355,6 +4453,12 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string',
         required: true,
         description: 'rationale parameter',
+      },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store to write: project (default) or global, the synced main brain (T13720)',
       },
     ] satisfies ParamDef[],
   },
@@ -4803,6 +4907,32 @@ export const OPERATIONS: OperationDef[] = [
       },
     ],
   },
+  // T13949 — curated lessons index (D11181)
+  {
+    gateway: 'query',
+    domain: 'memory',
+    operation: 'lessons',
+    description:
+      "memory.lessons (query) — list current type='lesson' observations (one-line rule + why), newest first, superseded hidden",
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store to read: project, global (the main brain) or all (default)',
+      },
+      {
+        name: 'limit',
+        type: 'number',
+        required: false,
+        description: 'Max lessons to return (default: 50)',
+      },
+    ],
+  },
   // T1006 — long-poll stream of recent brain writes (SSE-style polling stub)
   {
     gateway: 'query',
@@ -4970,8 +5100,34 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId', 'stage', 'status'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Epic or task ID',
+      },
+      {
+        name: 'stage',
+        type: 'string',
+        required: true,
+        description: 'Lifecycle stage to record',
+      },
+      {
+        name: 'status',
+        type: 'string',
+        required: true,
+        description: 'Stage status to record',
+      },
+      {
+        name: 'notes',
+        type: 'string',
+        required: false,
+        description: 'Notes for the stage record',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -4981,8 +5137,28 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId', 'stage', 'reason'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Epic or task ID',
+      },
+      {
+        name: 'stage',
+        type: 'string',
+        required: true,
+        description: 'Lifecycle stage to skip',
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: true,
+        description: 'Why the stage is skipped (audit)',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -4992,8 +5168,30 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId', 'stage', 'reason'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Epic or task ID',
+      },
+      {
+        name: 'stage',
+        type: 'string',
+        required: true,
+        description: 'Lifecycle stage to reset',
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: true,
+        description: 'Why the stage is reset (audit)',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+    // Rewinds recorded lifecycle progress: remote callers need a signed confirm ticket.
+    mcpApprovalRequired: true,
   },
   {
     gateway: 'mutate',
@@ -5003,8 +5201,34 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId', 'gateName'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Epic or task ID',
+      },
+      {
+        name: 'gateName',
+        type: 'string',
+        required: true,
+        description: 'Name of the stage gate to pass',
+      },
+      {
+        name: 'agent',
+        type: 'string',
+        required: false,
+        description: 'Agent that performed the gate check (default system)',
+      },
+      {
+        name: 'notes',
+        type: 'string',
+        required: false,
+        description: 'Notes for the gate pass',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'mutate',
@@ -5014,8 +5238,28 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId', 'gateName'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Epic or task ID',
+      },
+      {
+        name: 'gateName',
+        type: 'string',
+        required: true,
+        description: 'Name of the stage gate to fail',
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: false,
+        description: 'Why the gate failed',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // pipeline manifest mutate operations (T5241 — moved from memory)
   {
@@ -5222,8 +5466,88 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: [],
-    params: [],
+    requiredParams: ['taskId'],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Task whose verification gates are set',
+      },
+      {
+        name: 'gate',
+        type: 'string',
+        required: false,
+        description: 'Gate name to set (e.g. implemented, testsPassed, qaPassed)',
+      },
+      {
+        name: 'value',
+        type: 'boolean',
+        required: false,
+        description: 'Gate value (default true)',
+      },
+      {
+        name: 'agent',
+        type: 'string',
+        required: false,
+        description: 'Agent recording the gate',
+      },
+      {
+        name: 'all',
+        type: 'boolean',
+        required: false,
+        description: 'Set every gate',
+      },
+      {
+        name: 'reset',
+        type: 'boolean',
+        required: false,
+        description: 'Reset gates to unset',
+      },
+      {
+        name: 'evidence',
+        type: 'string',
+        required: false,
+        description: 'Evidence atoms (e.g. commit:<sha>;files:<path>;tool:<name>)',
+      },
+      {
+        name: 'sessionId',
+        type: 'string',
+        required: false,
+        description: 'Session recording the gate',
+      },
+      {
+        name: 'sharedEvidence',
+        type: 'boolean',
+        required: false,
+        description: 'Acknowledge evidence reuse across more than 3 tasks in one session',
+      },
+      {
+        name: 'noRun',
+        type: 'boolean',
+        required: false,
+        description: 'Serve typed gates from the result cache only; execute none',
+      },
+      {
+        name: 'runTyped',
+        type: 'boolean',
+        required: false,
+        description: 'Execute uncached typed gates during this write (refused over cleo-rpc)',
+      },
+      {
+        name: 'req',
+        type: 'string',
+        required: false,
+        description: 'Run and cache only these comma-separated typed-gate REQ-IDs',
+      },
+      {
+        name: 'criterion',
+        type: 'boolean',
+        required: false,
+        description: 'Record a per-criterion receipt from evidence instead of a gate',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // T1006 — human-readable breakdown of why gates pass/fail for a task
   {
@@ -5244,6 +5568,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Task ID to explain verification state for (e.g. T1006)',
       },
     ],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -5753,7 +6078,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'admin',
     operation: 'adr.sync',
     description:
-      'admin.adr.sync (mutate) — sync .cleo/adrs/ markdown files into architecture_decisions DB table; absorbs adr.validate via validate flag',
+      'admin.adr.sync (mutate) — sync docs/adr/ markdown files into architecture_decisions DB table; absorbs adr.validate via validate flag',
     tier: 2,
     idempotent: true,
     sessionRequired: false,
@@ -6761,18 +7086,6 @@ export const OPERATIONS: OperationDef[] = [
       },
     ],
   },
-  {
-    gateway: 'mutate' as const,
-    domain: 'nexus',
-    operation: 'conduit-scan',
-    description:
-      'nexus.conduit-scan (mutate) — scan conduit messages for symbol mentions and write conduit_mentions_symbol edges to brain_page_edges; gracefully no-ops when conduit.db or nexus.db is absent',
-    tier: 2,
-    idempotent: false,
-    sessionRequired: false,
-    requiredParams: [],
-    params: [],
-  },
 
   // ---------------------------------------------------------------------------
   // T1080 — nexus.profile — user identity / preference profile (PSYCHE Wave 1)
@@ -7675,222 +7988,6 @@ export const OPERATIONS: OperationDef[] = [
   // orchestrate — Wave 7a: analyze parallel-safety mode (T410)
   // Note: orchestrate.analyze already registered above; this documents the new
   // mode="parallel-safety" variant via the existing analyze operation's params.
-  // conduit — agent-to-agent messaging operations
-  // T964: promoted to first-class canonical domain (supersedes ADR-042 Decision 1).
-  // CONDUIT is semantically disjoint from ORCHESTRATE — it carries live
-  // agent-to-agent messages via pluggable transports (Local/HTTP/SSE) and
-  // persists to conduit.db. ORCHESTRATE handles wave planning + spawn-prompt
-  // generation. The 10-domain invariant that justified the fold has lapsed.
-  {
-    gateway: 'query' as const,
-    domain: 'conduit',
-    operation: 'status',
-    description: 'conduit.status (query) — check agent connection status and unread count',
-    tier: 2,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: [],
-    params: [
-      {
-        name: 'agentId',
-        type: 'string' as const,
-        required: false,
-        description: 'Agent ID to check (defaults to active agent)',
-      },
-    ],
-  },
-  {
-    gateway: 'query' as const,
-    domain: 'conduit',
-    operation: 'peek',
-    description: 'conduit.peek (query) — one-shot poll for new messages without acking',
-    tier: 2,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: [],
-    params: [
-      {
-        name: 'agentId',
-        type: 'string' as const,
-        required: false,
-        description: 'Agent ID to poll as (defaults to active agent)',
-      },
-      {
-        name: 'limit',
-        type: 'number' as const,
-        required: false,
-        description: 'Max messages to fetch (default: 20)',
-      },
-    ],
-  },
-  {
-    gateway: 'mutate' as const,
-    domain: 'conduit',
-    operation: 'start',
-    description: 'conduit.start (mutate) — start continuous message polling for the active agent',
-    tier: 2,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: [],
-    params: [
-      {
-        name: 'agentId',
-        type: 'string' as const,
-        required: false,
-        description: 'Agent ID to poll as (defaults to active agent)',
-      },
-      {
-        name: 'pollIntervalMs',
-        type: 'number' as const,
-        required: false,
-        description: 'Poll interval in milliseconds (default: 5000)',
-      },
-      {
-        name: 'groupConversationIds',
-        type: 'array' as const,
-        required: false,
-        description: 'Group conversation IDs to monitor for @mentions',
-      },
-    ],
-  },
-  {
-    gateway: 'mutate' as const,
-    domain: 'conduit',
-    operation: 'stop',
-    description: 'conduit.stop (mutate) — stop the active polling loop',
-    tier: 2,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: [],
-    params: [],
-  },
-  {
-    gateway: 'mutate' as const,
-    domain: 'conduit',
-    operation: 'send',
-    description: 'conduit.send (mutate) — send a message to an agent or conversation',
-    tier: 2,
-    idempotent: false,
-    sessionRequired: false,
-    requiredParams: ['content'],
-    params: [
-      {
-        name: 'to',
-        type: 'string' as const,
-        required: false,
-        description: 'Target agent ID (required if no conversationId)',
-      },
-      {
-        name: 'conversationId',
-        type: 'string' as const,
-        required: false,
-        description: 'Target conversation ID (required if no to)',
-      },
-      {
-        name: 'content',
-        type: 'string' as const,
-        required: true,
-        description: 'Message content to send',
-      },
-      {
-        name: 'agentId',
-        type: 'string' as const,
-        required: false,
-        description: 'Send as this agent (defaults to active agent)',
-      },
-    ],
-  },
-  {
-    gateway: 'mutate' as const,
-    domain: 'conduit',
-    operation: 'publish',
-    description: 'conduit.publish (mutate) — publish message to a topic (A2A, T1252)',
-    tier: 2,
-    idempotent: false,
-    sessionRequired: false,
-    requiredParams: ['topicName', 'payload'],
-    params: [
-      {
-        name: 'topicName',
-        type: 'string' as const,
-        required: true,
-        description: 'Topic to publish to',
-      },
-      {
-        name: 'payload',
-        type: 'string' as const,
-        required: true,
-        description: 'Message payload (JSON-stringified object)',
-      },
-      {
-        name: 'agentId',
-        type: 'string' as const,
-        required: false,
-        description: 'Publish as this agent (defaults to active agent)',
-      },
-    ],
-  },
-  {
-    gateway: 'mutate' as const,
-    domain: 'conduit',
-    operation: 'subscribe',
-    description: 'conduit.subscribe (mutate) — subscribe agent to a topic (A2A, T1252)',
-    tier: 2,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: ['topicName'],
-    params: [
-      {
-        name: 'topicName',
-        type: 'string' as const,
-        required: true,
-        description: 'Topic to subscribe to',
-      },
-      {
-        name: 'agentId',
-        type: 'string' as const,
-        required: false,
-        description: 'Agent to subscribe (defaults to active agent)',
-      },
-      {
-        name: 'filter',
-        type: 'string' as const,
-        required: false,
-        description: 'Optional filter expression (JSON-stringified) for subscription',
-      },
-    ],
-  },
-  {
-    gateway: 'query' as const,
-    domain: 'conduit',
-    operation: 'listen',
-    description: 'conduit.listen (query) — one-shot poll for topic messages (A2A, T1252)',
-    tier: 2,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: ['topicName'],
-    params: [
-      {
-        name: 'topicName',
-        type: 'string' as const,
-        required: true,
-        description: 'Topic to poll',
-      },
-      {
-        name: 'agentId',
-        type: 'string' as const,
-        required: false,
-        description: 'Agent to poll as (defaults to active agent)',
-      },
-      {
-        name: 'max',
-        type: 'number' as const,
-        required: false,
-        description: 'Max messages to return (default: 20)',
-      },
-    ],
-  },
-
   // ===========================================================================
   // intelligence — Predictive Quality Intelligence (query-only)
   // ===========================================================================
@@ -8682,6 +8779,27 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Age threshold in days for the stale-drafts check (default 30)',
       },
+      {
+        name: 'only',
+        type: 'string' as const,
+        required: false,
+        description:
+          'Comma-separated repair classes to scope the plan (and apply) to, e.g. publication-ledger-drift (T14174)',
+      },
+      {
+        name: 'publication',
+        type: 'string' as const,
+        required: false,
+        description:
+          'With archiveInto: the docs_publications path of a gone row whose blob it alone references (T14651)',
+      },
+      {
+        name: 'archiveInto',
+        type: 'string' as const,
+        required: false,
+        description:
+          'Archive the only-held blob of the publication row into this adopted doc; the next run prunes the row (T14651)',
+      },
     ],
   },
   // ── docs.triage (T13446 — Epic T13340 / Saga T13339) ──────────────────────
@@ -8735,6 +8853,29 @@ export const OPERATIONS: OperationDef[] = [
     requiredParams: [],
     params: [],
   },
+  // ── docs.rot (T14111 — Epic T14106) ──────────────────────────────────────
+  {
+    gateway: 'query',
+    domain: 'docs',
+    operation: 'rot',
+    description:
+      'docs.rot (query) — docs-rot report from git alone: docs whose covers: code changed ' +
+      'after them (stale), duplicate docs, and orphaned docs (dead covers globs, ' +
+      'unreferenced docs/ files). changed:<base>..<head> also lists the docs that merged ' +
+      'change left stale. Read-only.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'changed',
+        type: 'string' as const,
+        required: false,
+        description: 'Git range <base>..<head> of a merged change to flag docs for',
+      },
+    ],
+  },
   {
     gateway: 'mutate',
     domain: 'docs',
@@ -8771,6 +8912,27 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Age threshold in days for the stale-drafts check (default 30)',
       },
+      {
+        name: 'only',
+        type: 'string' as const,
+        required: false,
+        description:
+          'Comma-separated repair classes to scope the plan (and apply) to, e.g. publication-ledger-drift (T14174)',
+      },
+      {
+        name: 'publication',
+        type: 'string' as const,
+        required: false,
+        description:
+          'With archiveInto: the docs_publications path of a gone row whose blob it alone references (T14651)',
+      },
+      {
+        name: 'archiveInto',
+        type: 'string' as const,
+        required: false,
+        description:
+          'Archive the only-held blob of the publication row into this adopted doc; the next run prunes the row (T14651)',
+      },
     ],
   },
   // ── docs.migrate (T13360 — Epic T13340 / Saga T13339) ─────────────────────
@@ -8789,7 +8951,112 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'limit',
+        type: 'number' as const,
+        required: false,
+        description:
+          'At most this many docs per run, oldest first (T14329); default all. Run again to continue',
+      },
+      {
+        name: 'dryRun',
+        type: 'boolean' as const,
+        required: false,
+        description: 'Report the plan counts and write nothing (T14331)',
+      },
+    ],
+  },
+  // ── docs.modernize (T14113 — Epic T14106) ─────────────────────────────────
+  {
+    gateway: 'mutate',
+    domain: 'docs',
+    operation: 'modernize',
+    description:
+      'docs.modernize (mutate) — turn a messy docs folder into clean, linked CleoDocs. Dry run ' +
+      'by default: proposes per file a kind, a stable slug (no task, session or date tokens) ' +
+      'and keep/rename/merge-into/delete with reasons and any System One judgment. --apply ' +
+      'stores, merges, supersedes, moves files and writes wikilink edges with a receipt; ' +
+      '--rollback <runId> reverses a run.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'path',
+        type: 'string' as const,
+        required: false,
+        description: 'Folder to modernize (required unless --rollback)',
+      },
+      {
+        name: 'apply',
+        type: 'boolean' as const,
+        required: false,
+        description: 'Execute the plan (default: dry run, nothing written)',
+      },
+      {
+        name: 'planFile',
+        type: 'string' as const,
+        required: false,
+        description: 'Apply this saved plan JSON verbatim',
+      },
+      {
+        name: 'out',
+        type: 'string' as const,
+        required: false,
+        description: 'Save the plan JSON to this path',
+      },
+      {
+        name: 'rollback',
+        type: 'string' as const,
+        required: false,
+        description: 'Roll back the apply run with this id',
+      },
+      {
+        name: 'exclude',
+        type: 'string' as const,
+        required: false,
+        description: 'Extra folder names to skip, comma-separated',
+      },
+      {
+        name: 'overrides',
+        type: 'string' as const,
+        required: false,
+        description: 'Reviewer decisions JSON keyed by path (DocsModernizeOverrides)',
+      },
+      {
+        name: 'kind',
+        type: 'string' as const,
+        required: false,
+        description: 'Use this kind for every file instead of classifying',
+      },
+      {
+        name: 'storeOnly',
+        type: 'boolean' as const,
+        required: false,
+        description: 'Ingest every file into the store and leave the folder untouched',
+      },
+      {
+        name: 'allowDirty',
+        type: 'boolean' as const,
+        required: false,
+        description: 'Apply even when the root is not a clean git checkout',
+      },
+      {
+        name: 'wikilinks',
+        type: 'boolean' as const,
+        required: false,
+        description:
+          'Rewrite relative links to planned docs as [[slug]] wikilinks (default: keep markdown links, re-pointed at the new paths)',
+      },
+      {
+        name: 'store',
+        type: 'boolean' as const,
+        required: false,
+        description: 'Modernize the docs already in the store instead of a folder',
+      },
+    ],
   },
   // ── docs.generate (T798) ─────────────────────────────────────────────────
   {
@@ -8865,7 +9132,7 @@ export const OPERATIONS: OperationDef[] = [
     description:
       'docs.update (mutate) — replace blob content for an existing slug while preserving the slug. ' +
       'New sha256 + new attachment row; the old row stays reachable by ID for history. ' +
-      'NO supersession edge (use `cleo docs supersede` for that). ' +
+      'A supersession edge is written only by --status superseded with --superseded-by. ' +
       'Audit log entry appended to .cleo/audit/docs-versioning.jsonl (squashed within a 5-min window).',
     tier: 1,
     idempotent: false,
@@ -8928,6 +9195,15 @@ export const OPERATIONS: OperationDef[] = [
           'Override the new lifecycle status. Defaults to "draft" on every update. ' +
           'Alone (no file or content) it changes only the lifecycle status. ' +
           `Valid: ${DOCS_LIFECYCLE_STATUSES.join('|')}.`,
+      },
+      {
+        name: 'supersededBy',
+        type: 'string' as const,
+        required: false,
+        description:
+          'Slug of the doc that replaces this one (T14657). Use with --status superseded and no file or content: ' +
+          "records the successor link (this doc's superseded_by, the successor's supersedes) that `cleo docs supersede` wrote.",
+        cli: { flag: 'superseded-by' },
       },
       {
         name: 'dryRun',
@@ -9446,107 +9722,10 @@ export const OPERATIONS: OperationDef[] = [
   // Release domain — T1726 SDK surface parity
   //
   // Release ops dispatched via ReleaseHandler (registered under 'release' in
-  // the DomainHandler map) were absent from OPERATIONS. Adding gate +
-  // ivtr-suggest (the two ops ReleaseHandler serves) plus the canonical
-  // 4-step pipeline ops (start, verify, publish, reconcile) introduced by
-  // T1597 / ADR-063 that route through the core release module directly.
+  // the DomainHandler map). The IVTR-only ops `release.gate` and
+  // `release.ivtr-suggest` were deleted in T14311 with the retired
+  // `ivtr_state` column.
   // ---------------------------------------------------------------------------
-
-  // release query: gate
-  {
-    gateway: 'query',
-    domain: 'release',
-    operation: 'gate',
-    description:
-      'release.gate (query) — check all IVTR loops in a release epic have reached the released phase before allowing release.ship (T820 RELEASE-03)',
-    tier: 1,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: ['epicId'],
-    params: [
-      {
-        name: 'epicId',
-        type: 'string',
-        required: true,
-        description: 'Epic ID whose child tasks should be inspected',
-      },
-      {
-        name: 'force',
-        type: 'boolean',
-        required: false,
-        description: 'Bypass the IVTR gate — requires explicit owner confirmation',
-      },
-    ] satisfies ParamDef[],
-  },
-
-  // release mutate: gate
-  {
-    gateway: 'mutate',
-    domain: 'release',
-    operation: 'gate',
-    description:
-      'release.gate (mutate) — same IVTR gate check as query.gate; safe in both gateways (no DB writes)',
-    tier: 1,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: ['epicId'],
-    params: [
-      {
-        name: 'epicId',
-        type: 'string',
-        required: true,
-        description: 'Epic ID whose child tasks should be inspected',
-      },
-      {
-        name: 'force',
-        type: 'boolean',
-        required: false,
-        description: 'Bypass the IVTR gate — requires explicit owner confirmation',
-      },
-    ] satisfies ParamDef[],
-  },
-
-  // release query: ivtr-suggest
-  {
-    gateway: 'query',
-    domain: 'release',
-    operation: 'ivtr-suggest',
-    description:
-      'release.ivtr-suggest (query) — check if all epic tasks are released and suggest cleo release ship (T820 RELEASE-07)',
-    tier: 1,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: ['taskId'],
-    params: [
-      {
-        name: 'taskId',
-        type: 'string',
-        required: true,
-        description: 'Task ID that just reached the released phase',
-      },
-    ] satisfies ParamDef[],
-  },
-
-  // release mutate: ivtr-suggest
-  {
-    gateway: 'mutate',
-    domain: 'release',
-    operation: 'ivtr-suggest',
-    description:
-      'release.ivtr-suggest (mutate) — same auto-suggest as query.ivtr-suggest; safe in both gateways (no DB writes)',
-    tier: 1,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: ['taskId'],
-    params: [
-      {
-        name: 'taskId',
-        type: 'string',
-        required: true,
-        description: 'Task ID that just reached the released phase',
-      },
-    ] satisfies ParamDef[],
-  },
 
   // release.start / release.verify / release.publish removed in T9540
   // (Phase 6 of T9499) — backing functions in
@@ -9693,6 +9872,14 @@ export const OPERATIONS: OperationDef[] = [
         description:
           'Comma-separated task IDs forwarded as the plan scope for a task-scoped release',
       },
+      // T13825: the single release PR's plan branch.
+      {
+        name: 'ref',
+        type: 'string',
+        required: false,
+        description:
+          'Branch to dispatch release-prepare on (release/plan-<version>: the plan + CHANGELOG commit on top of the default branch), so the bump PR carries the plan too',
+      },
     ] satisfies ParamDef[],
   },
 
@@ -9725,6 +9912,113 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description: 'Reconcile a rollback rather than a publish (deferred to T9528)',
+      },
+    ] satisfies ParamDef[],
+  },
+
+  // release mutate: cut (T14102 — one-command release from the newest green
+  // default-branch commit; replaces plan → open → bump-PR → hand tag).
+  {
+    gateway: 'mutate',
+    domain: 'release',
+    operation: 'cut',
+    description:
+      'release.cut (mutate) — tag the newest default-branch commit with green CI as v<version> once confirmed with --yes (D11211/D11212); release.yml writes the CHANGELOG from changesets and publishes. Without --yes it reports the commit, notes, packages and task status and prints the confirm command (T14102).',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['version'],
+    params: [
+      {
+        name: 'version',
+        type: 'string',
+        required: true,
+        description: 'Release version (accepts v2026.10.28 or 2026.10.28)',
+        cli: { positional: true },
+      },
+      {
+        name: 'sha',
+        type: 'string',
+        required: false,
+        description: 'Pin the commit instead of the newest green one; it must itself be green',
+      },
+      {
+        name: 'lead',
+        type: 'string',
+        required: false,
+        description: 'Markdown file that leads the notes (Update now + Highlights)',
+      },
+      {
+        name: 'dryRun',
+        type: 'boolean',
+        required: false,
+        description: 'Report the commit, notes, packages and tasks without creating the tag',
+      },
+      {
+        name: 'yes',
+        type: 'boolean',
+        required: false,
+        description:
+          'Create the tag (D11212): the version typed on the controlling terminal (/dev/tty), or a standing release authorization (T14141), allows it. Without it the cut only reports and prints the confirm command',
+      },
+      {
+        name: 'allowInFlight',
+        type: 'boolean',
+        required: false,
+        description:
+          "Cut even while a lower tag's release.yml run is still in progress; its entries repeat in these notes (T14184)",
+      },
+    ] satisfies ParamDef[],
+  },
+
+  // release mutate: write-changelog (T14102 — CHANGELOG section from the
+  // changesets since the previous tag; run by release.yml on the tagged checkout).
+  {
+    gateway: 'mutate',
+    domain: 'release',
+    operation: 'write-changelog',
+    description:
+      'release.write-changelog (mutate) — write the ## [VERSION] CHANGELOG.md section from the changesets added since the previous release tag, led by the tag annotation; leaves an existing section untouched (T14102).',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['version'],
+    params: [
+      {
+        name: 'version',
+        type: 'string',
+        required: true,
+        description: 'Release version (accepts v2026.10.28 or 2026.10.28)',
+        cli: { positional: true },
+      },
+      {
+        name: 'ref',
+        type: 'string',
+        required: false,
+        description: 'Commit the release was cut from (default: tag v<version>, else HEAD)',
+      },
+    ] satisfies ParamDef[],
+  },
+
+  // release query: verify-tag (T14102 — release.yml refuses to publish a tag
+  // that is not a green first-parent commit of the default branch).
+  {
+    gateway: 'query',
+    domain: 'release',
+    operation: 'verify-tag',
+    description:
+      'release.verify-tag (query) — refuse a release tag whose commit is not a first-parent commit of origin/main with every required check (release.prRequiredWorkflows, app-pinned) green on its push run. Run by release.yml before publishing (T14102).',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['version'],
+    params: [
+      {
+        name: 'version',
+        type: 'string',
+        required: true,
+        description: 'Release version whose tag is checked (accepts v2026.10.28 or 2026.10.28)',
+        cli: { positional: true },
       },
     ] satisfies ParamDef[],
   },
@@ -10153,7 +10447,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'worktree',
     operation: 'list',
     description:
-      'worktree.list (query) — enumerate git worktrees with 5 status categories (active|stale|merged|orphan|locked). Reads tasks.db for owning-task status. 60s git timeout (T9546).',
+      'worktree.list (query) — enumerate git worktrees with 4 status categories (active|redundant|keep|unknown) from the disposal proof (T14274). Reads tasks.db for owning-task status. 60s git timeout (T9546).',
     tier: 1,
     idempotent: true,
     sessionRequired: false,
@@ -10217,6 +10511,98 @@ export const OPERATIONS: OperationDef[] = [
       },
     ] satisfies ParamDef[],
   },
+  // T14694 — preserve stray worker reports so report-only worktrees become disposable
+  {
+    gateway: 'mutate',
+    domain: 'worktree',
+    operation: 'preserveReports',
+    description:
+      'worktree.preserveReports (mutate) — store every worktree temp/cleo-worker-report.txt as a content-addressed blob attachment on its task, idempotently, so the disposal proof treats an unchanged report as preserved. Never deletes (T14694).',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'dryRun',
+        type: 'boolean',
+        required: false,
+        description: 'Report what would be preserved without writing',
+      },
+    ] satisfies ParamDef[],
+  },
+  // T14775 — push a task branch and open its draft PR at the first commit
+  {
+    gateway: 'mutate',
+    domain: 'worktree',
+    operation: 'publish',
+    description:
+      'worktree.publish (mutate) — push the task branch (fast-forward only, no prompt, gh credential helper per command, timeout) and open a draft PR if none is open, looking for one before every create retry. Reports commits on no remote before the push. Never pushes main, never force-pushes (T14775).',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Task id; derived from the task/T#### branch when omitted',
+      },
+      {
+        name: 'path',
+        type: 'string',
+        required: false,
+        description: 'Task worktree; defaults to the current directory',
+      },
+      {
+        name: 'base',
+        type: 'string',
+        required: false,
+        description: 'PR base branch; defaults to origin default branch',
+      },
+      { name: 'title', type: 'string', required: false, description: 'PR title' },
+      { name: 'noPr', type: 'boolean', required: false, description: 'Push only; open no PR' },
+      {
+        name: 'dryRun',
+        type: 'boolean',
+        required: false,
+        description: 'Report what would happen without pushing',
+      },
+    ] satisfies ParamDef[],
+  },
+  // T14803 — daily sweep: rescue unsaved work, remove merged worktrees and branches
+  {
+    gateway: 'mutate',
+    domain: 'worktree',
+    operation: 'sweepMerged',
+    description:
+      'worktree.sweepMerged (mutate) — for every worktree whose task merged (stored done or cancelled): commit uncommitted work and push unpushed commits to rescue/<lane>/<task>, then remove the worktree and delete the merged local branch. A failed rescue push keeps the worktree. Run daily (T14803).',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'dryRun',
+        type: 'boolean',
+        required: false,
+        description: 'List what would be rescued and removed without touching anything',
+      },
+      {
+        name: 'lane',
+        type: 'string',
+        required: false,
+        description: 'Lane name for rescue branches (default: project folder name)',
+      },
+      {
+        name: 'remote',
+        type: 'boolean',
+        required: false,
+        description: 'Also delete merged task branches on origin (default true)',
+      },
+    ] satisfies ParamDef[],
+  },
   // T9804 — Claude Code Agent isolation:worktree bridge (adopt)
   {
     gateway: 'mutate',
@@ -10267,14 +10653,23 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: true,
     sessionRequired: false,
-    requiredParams: ['taskId'],
+    requiredParams: [],
     params: [
       {
         name: 'taskId',
         type: 'string',
-        required: true,
-        description: 'Task ID whose XDG worktree should be destroyed (e.g. T9805).',
+        required: false,
+        description:
+          'Task ID whose XDG worktree should be destroyed (e.g. T9805). Give it or worktreePath, not both.',
         cli: { positional: true },
+      },
+      {
+        name: 'worktreePath',
+        type: 'string',
+        required: false,
+        description:
+          'Exact path of a registered linked worktree to destroy, for one no task id names such as a detached HEAD (T14627). CLI: --path.',
+        cli: { flag: 'path' },
       },
       {
         name: 'force',

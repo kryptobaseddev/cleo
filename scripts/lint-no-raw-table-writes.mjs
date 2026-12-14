@@ -193,6 +193,13 @@ export const EXEMPT = {
     deriver_queue: { count: 5, reason: DERIVER_QUEUE },
   },
   'packages/core/src/doctor/knowledge.ts': { _nexus_meta: { count: 2, reason: NEXUS_META } },
+  'packages/core/src/docs/docs-fts.ts': {
+    docs_fts_rows: {
+      count: 1,
+      reason:
+        'T14558: derived doc-index row map is cleared with its contentless FTS index before the canonical docs indexer repopulates it',
+    },
+  },
   'packages/core/src/llm/catalog-seeder.ts': {
     __catalog_meta: {
       count: 1,
@@ -208,6 +215,13 @@ export const EXEMPT = {
   'packages/core/src/memory/decision-cross-link.ts': {
     _nexus_meta: { count: 1, reason: NEXUS_META },
   },
+  'packages/core/src/memory/nexus-plasticity.ts': {
+    nexus_schema_meta: {
+      count: 1,
+      reason:
+        'plasticity decay stamp (local-only, T14749): when THIS device last decayed nexus weights, so decay never compounds',
+    },
+  },
   'packages/core/src/memory/surprisal-tree.ts': {
     brain_memory_trees: {
       count: 2,
@@ -218,13 +232,14 @@ export const EXEMPT = {
   'packages/core/src/nexus/analyze-orchestrator.ts': {
     _nexus_meta: { count: 4, reason: NEXUS_META },
     _nexus_parse_cache: {
-      count: 3,
-      reason: 'nexus parse cache (local-only): keyed by file stat on this checkout',
+      count: 4,
+      reason:
+        'nexus parse cache (local-only): keyed by file stat on this checkout; T14009 adds the retain-only prune',
     },
     nexus_symbols_fts: { count: 1, reason: FTS5 },
   },
   'packages/core/src/nexus/assessment-store.ts': { _nexus_meta: { count: 3, reason: NEXUS_META } },
-  'packages/core/src/nexus/graph-manifest.ts': { _nexus_meta: { count: 3, reason: NEXUS_META } },
+  'packages/core/src/nexus/graph-manifest.ts': { _nexus_meta: { count: 4, reason: NEXUS_META } },
   'packages/core/src/nexus/tasks-bridge.ts': { _nexus_meta: { count: 1, reason: NEXUS_META } },
   'packages/core/src/sentient/ingesters/nexus-ingester.ts': {
     nexus_schema_meta: { count: 2, reason: SCHEMA_STAMP },
@@ -273,10 +288,17 @@ export const EXEMPT = {
     nexus_schema_meta: { count: 1, reason: SCHEMA_STAMP },
     nexus_symbols_fts: { count: 5, reason: FTS5 },
   },
+  'packages/core/src/store/recover-malformed-db.ts': {
+    _store_generation: {
+      count: 2,
+      reason:
+        'T14572 local checkpoint ancestry advances only at capture or staged repair, never a replicated user row',
+    },
+  },
   'packages/core/src/store/snapshot-gate.ts': {
     tasks_schema_meta: { count: 1, reason: SCHEMA_STAMP },
   },
-  'packages/core/src/store/sqlite.ts': { tasks_schema_meta: { count: 2, reason: SCHEMA_STAMP } },
+  'packages/core/src/store/sqlite.ts': { tasks_schema_meta: { count: 1, reason: SCHEMA_STAMP } },
   'packages/core/src/store/sync/apply/write-api.ts': {
     agent_registry_agent_capabilities: {
       count: 2,
@@ -324,9 +346,9 @@ export const EXEMPT = {
   },
   'packages/core/src/store/sync/inbox.ts': {
     _sync_inbox: {
-      count: 2,
+      count: 3,
       reason:
-        'receive inbox (local-only): received transactions staged in stream order with their apply status (T12344)',
+        'receive inbox (local-only): received transactions staged in stream order with their apply status (T12344); refused-schema rows re-opened per apply (T13719)',
     },
   },
   'packages/core/src/store/sync/capture.ts': {
@@ -338,6 +360,20 @@ export const EXEMPT = {
     _sync_clock: { count: 1, reason: SYNC_BOOKKEEPING },
   },
   'packages/core/src/store/sync/flags.ts': { _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING } },
+  'packages/core/src/store/sync/audit-scrub.ts': {
+    _sync_meta: {
+      count: 1,
+      reason:
+        'audit-scrub marker (local-only): records that the one-time audit secret scrub ran on THIS store; the key is not carried by a restore (T13857)',
+    },
+  },
+  'packages/core/src/cloud/doc-bytes.ts': {
+    _sync_meta: {
+      count: 1,
+      reason:
+        'doc-bytes bookkeeping (local-only): which doc bodies THIS store has put on or taken from a stream (T13721)',
+    },
+  },
   'packages/core/src/store/sync/writer-version.ts': {
     _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING },
   },
@@ -618,6 +654,13 @@ const MARKER_RE = /\/\/\s*gate-28:\s*staged-snapshot\s+([A-Za-z_$][\w$]*)/;
  */
 export const STAGED_SNAPSHOT = {
   'packages/core/src/store/credential-transfer.ts': {
+    accounts: {
+      redactCredentialCiphertexts: {
+        count: 1,
+        reason:
+          'blanks device-bound ciphertext in a staged backup snapshot; assertStagedCopy refuses a live store',
+      },
+    },
     agent_registry_agents: {
       redactCredentialCiphertexts: {
         count: 1,
@@ -637,6 +680,15 @@ export const STAGED_SNAPSHOT = {
         count: 1,
         reason:
           'blanks device-bound ciphertext in a staged backup snapshot; assertStagedCopy refuses a live store',
+      },
+    },
+  },
+  'packages/core/src/store/repair-store-salvage.ts': {
+    __drizzle_migrations: {
+      mergeRecoveredJournal: {
+        count: 1,
+        reason:
+          'T14548: preserves readable historical stamps in the staged snapshot only, after current-schema migration; canonical store and quarantine originals are refused',
       },
     },
   },

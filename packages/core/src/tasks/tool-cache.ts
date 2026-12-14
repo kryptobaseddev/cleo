@@ -25,10 +25,15 @@
  *      fail (T12961, see `tool-cache-failed-first.ts`). A failing run is
  *      re-run in full once; a pass then is recorded as `flaky`.
  *   5. **Resource kills are not results** — a run killed by a signal, an
- *      exit of 128 + a kill signal, or a heap OOM is returned but never
- *      cached, and the key includes the heap and worker limits the run was
- *      given, so a retry with more memory always runs (T12989, see
- *      {@link resourceKillReason}).
+ *      exit of 128 + a kill signal, a heap OOM or worker crash its output
+ *      reports, or (on Linux) an OOM kill in its systemd scope is returned but
+ *      never cached, and the key includes the heap and worker limits the run
+ *      was given, so a retry with more memory always runs (T12989, see
+ *      {@link resourceKillReason}). Limitation (T13011): where no scope
+ *      confines the run (macOS, Windows, no user systemd), a kill that a
+ *      wrapper reports as a plain exit 1 with no marker in the output (pnpm
+ *      12+ `-r` does this) cannot be told from a failing test and is cached
+ *      as an ordinary red.
  *
  * Cache layout (under `<projectRoot>/.cleo/cache/evidence/`):
  *
@@ -63,7 +68,9 @@ import { join, matchesGlob, resolve } from 'node:path';
 
 import type { HeavyToolResourcePlan } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
+import { discoveryEnv } from '../git/work-tree.js';
 import { ADMISSION_ENV, planFootprintBytes } from '../resources/admission-ledger.js';
 import { activeToolGroups, trackToolGroup } from '../resources/tool-groups.js';
 import { isLocked, withLock } from '../store/lock.js';
@@ -71,11 +78,14 @@ import { declaredEvidencePatterns, originDefaultMergeBase } from './affected-pac
 import {
   type HeavyToolSpawnPlan,
   planHeavyToolEnv,
+  vitestWorkerCeiling,
   withoutNpmEnvConfigWarnings,
 } from './heavy-tool-env.js';
 import {
   confinementStartupFailure,
   isSystemdRunCommand,
+  type LimitedCommand,
+  scopeOomKilled,
   withMemoryLimit,
 } from './heavy-tool-limit.js';
 import { captureEnvFingerprint, captureResourceEnv } from './tool-cache-env.js';
@@ -830,11 +840,16 @@ const KILL_SIGNALS = [
  * of a pool worker that vanished — what the kernel OOM-killing one fork looks
  * like from the pool, which then exits 1 like a failing assertion.
  *
- * Matched as literal substrings, and only on a NON-ZERO exit. A false match
- * (a failing test that happens to print one of these) costs a re-run, never a
+ * Jest's reports of a worker the OS killed (T13012) are included: it writes
+ * them to stderr at the end of the run, with no V8 message.
+ *
+ * Matched as literal substrings, and only on a NON-ZERO exit, anywhere in the
+ * streamed output (T13012), not only the captured tail. A false match (a
+ * failing test that happens to print one of these) costs a re-run, never a
  * wrong verdict: the exit code is still reported, just not cached.
  *
  * @task T12989
+ * @task T13012
  */
 const RESOURCE_KILL_MARKERS: readonly string[] = [
   'JavaScript heap out of memory',
@@ -845,7 +860,37 @@ const RESOURCE_KILL_MARKERS: readonly string[] = [
   'Worker exited unexpectedly',
   'ENOMEM',
   'Cannot allocate memory',
+  'was terminated by another process',
+  'child process exceptions, exceeding retry limit',
 ];
+
+/** Characters kept from one chunk to find a marker split across chunks (T13012). */
+const MARKER_OVERLAP = Math.max(...RESOURCE_KILL_MARKERS.map((m) => m.length)) - 1;
+
+/**
+ * Watch one output stream for a {@link RESOURCE_KILL_MARKERS} marker (T13012).
+ * Each chunk is scanned with the end of the previous one prepended, so a
+ * marker split across chunks is found; the first marker found sticks.
+ * Decoded as latin1 (one char per byte): the markers are ASCII, and a
+ * multi-byte character split across chunks cannot hide one.
+ *
+ * @returns `scan` for each chunk and `seen` for the marker found, or `null`.
+ *
+ * @internal Exported for tests.
+ */
+export function killMarkerScanner(): { scan(chunk: Buffer): void; seen(): string | null } {
+  let carry = '';
+  let found: string | null = null;
+  return {
+    scan(chunk) {
+      if (found !== null) return;
+      const text = carry + chunk.toString('latin1');
+      found = RESOURCE_KILL_MARKERS.find((m) => text.includes(m)) ?? null;
+      carry = text.slice(-MARKER_OVERLAP);
+    },
+    seen: () => found,
+  };
+}
 
 /**
  * Why a finished run was killed for resources, or `null` when its outcome is
@@ -856,15 +901,20 @@ const RESOURCE_KILL_MARKERS: readonly string[] = [
  *   1. a terminating `signal` — the process did not exit on its own;
  *   2. an exit code of `128 + n` for a {@link KILL_SIGNALS} signal — the same
  *      kill, reported by a wrapper (`sh` exits 137 for a `SIGKILL`ed child);
- *   3. a non-zero exit whose output carries a {@link RESOURCE_KILL_MARKERS}
- *      marker — vitest catches a worker's heap OOM and exits 1.
+ *   3. a non-zero exit in a systemd scope the kernel OOM-killed in (Linux,
+ *      T13011) — `pnpm -r` 12+ reports a SIGKILLed child as plain exit 1;
+ *   4. a non-zero exit whose output carries a {@link RESOURCE_KILL_MARKERS}
+ *      marker — vitest catches a worker's heap OOM and exits 1. The marker
+ *      may be anywhere in the stream (`killMarker`, T13012), not only in the
+ *      captured tail.
  *
  * Exit 0 is always a result, and so is a plain non-zero exit such as a failing
  * assertion's 1: that red stays cacheable for failed-first reruns. A run that
  * never started (`exitCode` and `signal` both null) is not a kill; it is
  * reported, and refused by {@link isEntryUsable}, as an unknown outcome.
  *
- * @param run - The finished run's exit code, signal and captured output.
+ * @param run - The finished run's exit code, signal, captured output, the
+ *   marker its stream scan saw and the systemd scope the kernel OOM-killed in.
  * @returns A short reason, e.g. `exit 137 (128 + SIGKILL)`, or `null`.
  *
  * @example
@@ -875,12 +925,16 @@ const RESOURCE_KILL_MARKERS: readonly string[] = [
  * ```
  *
  * @task T12989
+ * @task T13011
+ * @task T13012
  */
 export function resourceKillReason(run: {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
+  killMarker?: string | null;
+  oomKilledScope?: string | null;
 }): string | null {
   if (run.signal !== null) return `killed by ${run.signal}`;
   if (run.exitCode === null || run.exitCode === 0) return null;
@@ -889,9 +943,37 @@ export function resourceKillReason(run: {
       return `exit ${run.exitCode} (128 + ${name})`;
     }
   }
+  if (run.oomKilledScope) {
+    return `the kernel OOM-killed a process in ${run.oomKilledScope} (exit ${run.exitCode})`;
+  }
   const output = `${run.stdout}\n${run.stderr}`;
-  const marker = RESOURCE_KILL_MARKERS.find((m) => output.includes(m));
+  const marker = run.killMarker ?? RESOURCE_KILL_MARKERS.find((m) => output.includes(m));
   return marker === undefined ? null : `output reports "${marker}"`;
+}
+
+/**
+ * {@link resourceKillReason} for a run spawned as `limited`: a non-zero exit
+ * with no other kill evidence asks the run's systemd scope whether the kernel
+ * OOM-killed in it (T13011), since `pnpm -r` 12+ reports that kill as exit 1.
+ *
+ * @param run - The finished run.
+ * @param limited - How it was spawned ({@link withMemoryLimit}).
+ * @param oomKilled - The scope probe (tests inject one). @defaultValue {@link scopeOomKilled}
+ * @returns The kill reason, or `null` for a real result.
+ *
+ * @task T13011
+ */
+export function runKillReason(
+  run: CommandResult,
+  limited: Pick<LimitedCommand, 'confined' | 'unitName'>,
+  oomKilled: (unitName: string) => boolean = scopeOomKilled,
+): string | null {
+  const reason = resourceKillReason(run);
+  if (reason !== null || !limited.confined || limited.unitName === null) return reason;
+  if (run.exitCode === null || run.exitCode === 0) return null;
+  return oomKilled(limited.unitName)
+    ? resourceKillReason({ ...run, oomKilledScope: limited.unitName })
+    : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,6 +1097,21 @@ type TerminationSignal = (typeof TERMINATION_SIGNALS)[number];
 
 let terminationCleanupInstalled = false;
 
+/**
+ * How long a re-raised signal waits for best-effort drains (T13018): longer
+ * than their own 2 s deadline (brain writer, embedding and mental-model
+ * queues).
+ */
+const SIGNAL_DRAIN_GRACE_MS = 2_500;
+
+/** Signals that had a `process.once` drain listener when the cleanup was installed. */
+const drainsAtInstall = new Set<TerminationSignal>();
+
+/** Whether a `process.once` listener (a best-effort drain) is registered for `signal`. */
+function hasDrainListener(signal: TerminationSignal): boolean {
+  return process.rawListeners(signal).some((l) => 'listener' in l);
+}
+
 /** SIGTERM every tool group this process started that is still running. */
 function terminateActiveToolGroups(): void {
   for (const pgid of activeToolGroups()) killProcessTree(pgid, 'SIGTERM');
@@ -1034,7 +1131,9 @@ function onTerminationSignal(signal: NodeJS.Signals): void {
 function setTerminationCleanup(on: boolean): void {
   if (on === terminationCleanupInstalled) return;
   terminationCleanupInstalled = on;
+  drainsAtInstall.clear();
   for (const signal of TERMINATION_SIGNALS) {
+    if (on && hasDrainListener(signal)) drainsAtInstall.add(signal);
     if (on) process.on(signal, onTerminationSignal);
     else process.off(signal, onTerminationSignal);
   }
@@ -1061,15 +1160,28 @@ function syncTerminationCleanup(): void {
  * `signal-exit` then releases its locks and the process dies by the signal.
  * Another listener of the signal sees it twice.
  *
+ * T13018: best-effort drains (brain writer, embedding and mental-model
+ * queues) listen with `process.once` and finish within 2 s. Re-raised at once,
+ * the signal found them consumed and `signal-exit` ended the process mid-drain.
+ * When such a listener was registered at install time or is still pending,
+ * the re-raise waits {@link SIGNAL_DRAIN_GRACE_MS} on a timer that keeps the
+ * process alive; a drain that calls `process.exit` first ends it sooner.
+ *
  * @param signal - The signal received.
  *
  * @internal Exported for tests.
  * @task T12963
+ * @task T13018
  */
 export function terminateToolGroupsOnSignal(signal: TerminationSignal): void {
   terminateActiveToolGroups();
+  const drains = drainsAtInstall.has(signal) || hasDrainListener(signal);
   setTerminationCleanup(false);
-  process.kill(process.pid, signal);
+  if (!drains) {
+    process.kill(process.pid, signal);
+    return;
+  }
+  setTimeout(() => process.kill(process.pid, signal), SIGNAL_DRAIN_GRACE_MS);
 }
 
 /**
@@ -1112,6 +1224,7 @@ function spawnCmd(
   cwd: string,
   spawnTimeoutMs?: number,
   envOverlay?: Readonly<Record<string, string>>,
+  baseEnv: NodeJS.ProcessEnv = process.env,
 ): Promise<CommandResult> {
   return new Promise((resolve) => {
     const stdoutBuf = new TailBuffer(STREAM_TAIL_CAP_BYTES);
@@ -1124,7 +1237,7 @@ function spawnCmd(
       // because a consuming project cannot be relied on to bound its own test
       // runner — and CLEO's semaphore counts this whole tree as a single slot
       // even when it fans out across a workspace.
-      env: envOverlay === undefined ? process.env : { ...process.env, ...envOverlay },
+      env: envOverlay === undefined ? baseEnv : { ...baseEnv, ...envOverlay },
       // T12025: detached creates a new process group on POSIX so that
       // killProcessTree can signal every descendant. Without this a
       // tool like `pnpm test` that forks worker processes inheriting
@@ -1136,11 +1249,17 @@ function spawnCmd(
     // even if cleo dies first, and a terminating signal is passed on to it.
     const untrackGroup = trackToolGroup(child.pid);
     syncTerminationCleanup();
+    // T13012: a kill marker is looked for in every chunk, so one that later
+    // output pushes out of the 64 KiB tail still marks the run.
+    const stdoutMarker = killMarkerScanner();
+    const stderrMarker = killMarkerScanner();
     child.stdout?.on('data', (d: Buffer) => {
       stdoutBuf.append(d);
+      stdoutMarker.scan(d);
     });
     child.stderr?.on('data', (d: Buffer) => {
       stderrBuf.append(d);
+      stderrMarker.scan(d);
     });
 
     let timedOut = false;
@@ -1171,6 +1290,7 @@ function spawnCmd(
         stderr: spawnError !== null && stderr === '' ? spawnError : stderr,
         timedOut,
         spawnError,
+        killMarker: stdoutMarker.seen() ?? stderrMarker.seen(),
       });
     };
 
@@ -1214,7 +1334,15 @@ function spawnCmd(
  * @task T1534
  */
 export async function captureHead(projectRoot: string): Promise<string | null> {
-  const r = await spawnCmd('git', ['rev-parse', 'HEAD'], projectRoot);
+  // T13695: the HEAD of `projectRoot` itself, never of an inherited GIT_DIR.
+  const r = await spawnCmd(
+    'git',
+    ['rev-parse', 'HEAD'],
+    projectRoot,
+    undefined,
+    undefined,
+    discoveryEnv(),
+  );
   if (r.exitCode !== 0) return null;
   return r.stdout.trim() || null;
 }
@@ -1309,7 +1437,12 @@ const FINGERPRINT_PATHSPEC: readonly string[] = [
 function hashGitStdout(args: readonly string[], cwd: string): Promise<string | null> {
   return new Promise((resolve) => {
     const hash = createHash('sha256');
-    const child = spawn('git', [...args], { cwd, stdio: ['ignore', 'pipe', 'ignore'] });
+    // T13695: fingerprint `cwd`'s own tree, never an inherited GIT_DIR/GIT_WORK_TREE.
+    const child = spawn('git', [...args], {
+      cwd,
+      env: discoveryEnv(),
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
     child.stdout?.on('data', (chunk: Buffer) => hash.update(chunk));
     child.on('error', () => resolve(null));
     child.on('close', (code) => {
@@ -1414,12 +1547,17 @@ function resolveRuntimePaths(root: string, protectedInputs: readonly string[]): 
   const mergeBase = originDefaultMergeBase(root);
   const globs = mergeBase ? declaredEvidencePatterns(root, mergeBase, 'runtimePaths') : [];
   if (globs.length === 0) return { globs: [], files: [] };
-  const files = execFileSync('git', ['ls-files', '-z', '--', ...globs.map((g) => `:(glob)${g}`)], {
-    cwd: root,
-    encoding: 'utf-8',
-    maxBuffer: 64 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  })
+  const files = execFileSync(
+    'git',
+    ['ls-files', '-z', '--', ...globs.map((g) => `:(glob)${g}`)],
+    boundedExecOptions({
+      cwd: root,
+      encoding: 'utf-8',
+      maxBuffer: 64 * 1024 * 1024,
+      env: discoveryEnv(),
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }),
+  )
     .split('\0')
     .filter((p) => p !== '');
   const inputs = new Set(protectedInputs);
@@ -1528,7 +1666,17 @@ export async function captureTree(
   // `--absolute-git-dir`, not `--git-path index`: the latter answers with an
   // inherited `GIT_INDEX_FILE` (e.g. inside a git hook), which is not this
   // checkout's index.
-  const gitDir = await spawnCmd('git', ['rev-parse', '--absolute-git-dir'], root);
+  // T13697: every read below names `root`'s own repository, never an inherited
+  // GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE (the temp index is set explicitly).
+  const base = discoveryEnv();
+  const gitDir = await spawnCmd(
+    'git',
+    ['rev-parse', '--absolute-git-dir'],
+    root,
+    undefined,
+    undefined,
+    base,
+  );
   if (gitDir.exitCode !== 0) return none();
   const realIndex = join(gitDir.stdout.trim(), 'index');
   let tmpDir: string | null = null;
@@ -1546,9 +1694,9 @@ export async function captureTree(
     } else {
       // No index yet: seed from HEAD. An unborn HEAD leaves the index empty,
       // which is correct — nothing is tracked.
-      await spawnCmd('git', ['read-tree', 'HEAD'], root, undefined, env);
+      await spawnCmd('git', ['read-tree', 'HEAD'], root, undefined, env, base);
     }
-    const tracked = await spawnCmd('git', ['add', '-u', '--', '.'], root, undefined, env);
+    const tracked = await spawnCmd('git', ['add', '-u', '--', '.'], root, undefined, env, base);
     if (tracked.exitCode !== 0) return none();
     // T13554: declared runtime files keep their HEAD content.
     runtime = resolveRuntimePaths(root, protectedInputs);
@@ -1557,6 +1705,9 @@ export async function captureTree(
         'git',
         ['diff', '--name-only', '-z', 'HEAD', '--', ...runtime.files],
         root,
+        undefined,
+        undefined,
+        base,
       );
       runtimeExcluded =
         dirty.exitCode === 0 ? dirty.stdout.split('\0').filter((p) => p !== '') : [];
@@ -1566,17 +1717,22 @@ export async function captureTree(
         root,
         undefined,
         env,
+        base,
       );
       if (reset.exitCode !== 0) return none(runtime.refusal);
     }
 
-    const listed = execFileSync('git', ['ls-files', '-o', '--exclude-standard', '-z', '--', '.'], {
-      cwd: root,
-      encoding: 'utf-8',
-      maxBuffer: 256 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: { ...process.env, ...env },
-    });
+    const listed = execFileSync(
+      'git',
+      ['ls-files', '-o', '--exclude-standard', '-z', '--', '.'],
+      boundedExecOptions({
+        cwd: root,
+        encoding: 'utf-8',
+        maxBuffer: 256 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: { ...base, ...env },
+      }),
+    );
     const untracked = listed.split('\0').filter((p) => {
       if (p === '' || isUntrackedRuntimeOutput(p)) return false;
       // A protected input is never runtime, tracked or not (review of #2129).
@@ -1586,15 +1742,19 @@ export async function captureTree(
       return st?.isFile() === true && st.size <= MAX_UNTRACKED_HASH_BYTES;
     });
     if (untracked.length > 0) {
-      execFileSync('git', ['update-index', '--add', '-z', '--stdin'], {
-        cwd: root,
-        input: `${untracked.join('\0')}\0`,
-        stdio: ['pipe', 'ignore', 'ignore'],
-        env: { ...process.env, ...env },
-      });
+      execFileSync(
+        'git',
+        ['update-index', '--add', '-z', '--stdin'],
+        boundedExecOptions({
+          cwd: root,
+          input: `${untracked.join('\0')}\0`,
+          stdio: ['pipe', 'ignore', 'ignore'],
+          env: { ...base, ...env },
+        }),
+      );
     }
 
-    const tree = await spawnCmd('git', ['write-tree'], root, undefined, env);
+    const tree = await spawnCmd('git', ['write-tree'], root, undefined, env, base);
     if (tree.exitCode !== 0) return none(runtime.refusal);
     return {
       tree: tree.stdout.trim() || null,
@@ -1619,6 +1779,70 @@ export async function captureTree(
  */
 export function cacheEntryPath(projectRoot: string, key: string): string {
   return join(projectRoot, '.cleo', 'cache', 'evidence', `${key}.json`);
+}
+
+/** What a resource-killed run leaves for the waiters on its key (T13014). */
+interface KilledRunMarker {
+  readonly key: string;
+  /** {@link resourceKillReason} of the killed run. */
+  readonly resourceKill: string;
+  /** When the kill was recorded (epoch ms). */
+  readonly atMs: number;
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly stdoutTail: string;
+  readonly stderrTail: string;
+  readonly durationMs: number;
+}
+
+/**
+ * Where a key's killed-run marker lives (T13014): beside its entry, never
+ * matched as one (`<key>.killed.json`).
+ *
+ * @param projectRoot - Store root.
+ * @param key - Cache key.
+ */
+function killedMarkerPath(projectRoot: string, key: string): string {
+  return join(projectRoot, '.cleo', 'cache', 'evidence', `${key}.killed.json`);
+}
+
+/** Record a resource kill for the waiters on its key; best effort (T13014). */
+function writeKilledMarker(projectRoot: string, marker: KilledRunMarker): void {
+  try {
+    const path = killedMarkerPath(projectRoot, marker.key);
+    const tmp = `${path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(marker), 'utf-8');
+    renameSync(tmp, path);
+  } catch {
+    // Not recorded: a waiter reruns, as before T13014.
+  }
+}
+
+/**
+ * The kill recorded for `key` since `sinceMs`, or `null` (T13014). Callers pass
+ * the moment they began waiting on the key's holder, so only that holder's
+ * kill counts: it ran at the same limits (the key carries the heap and
+ * workers). A call that never waited runs again, so a retry after memory
+ * frees up is never refused.
+ */
+function readKilledMarker(
+  projectRoot: string,
+  key: string,
+  sinceMs: number,
+): KilledRunMarker | null {
+  try {
+    const m = JSON.parse(
+      readFileSync(killedMarkerPath(projectRoot, key), 'utf-8'),
+    ) as Partial<KilledRunMarker>;
+    return m.key === key &&
+      typeof m.resourceKill === 'string' &&
+      typeof m.atMs === 'number' &&
+      m.atMs >= sinceMs
+      ? (m as KilledRunMarker)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function ensureCacheDir(projectRoot: string): string {
@@ -1775,7 +1999,7 @@ async function runFocused(
     if (result.timedOut) return { kind: 'timedOut', result, durationMs, cwd: run.cwd };
     const harnessFailure = confinementStartupFailure(result.stderr, limited.confined);
     if (harnessFailure !== null) return { kind: 'harness', result, durationMs, harnessFailure };
-    if (result.exitCode === null || resourceKillReason(result) !== null) {
+    if (result.exitCode === null || runKillReason(result, limited) !== null) {
       return { kind: 'inconclusive' };
     }
     if (result.exitCode !== 0) {
@@ -1792,12 +2016,17 @@ async function runFocused(
  */
 function listTrackedFiles(root: string): string[] {
   try {
-    return execFileSync('git', ['ls-files', '-z'], {
-      cwd: root,
-      encoding: 'utf-8',
-      maxBuffer: 64 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    })
+    return execFileSync(
+      'git',
+      ['ls-files', '-z'],
+      boundedExecOptions({
+        cwd: root,
+        encoding: 'utf-8',
+        maxBuffer: 64 * 1024 * 1024,
+        env: discoveryEnv(),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    )
       .split('\0')
       .filter(Boolean);
   } catch {
@@ -1851,7 +2080,17 @@ export async function runToolCached(
   // T12989 / T13122: the overlay is planned ONCE and both spawned with and
   // keyed on, so the key describes the heap and worker limits the run actually
   // got; the plan behind it rides on every result, hit or miss.
-  const spawnPlan = planHeavyToolEnv(command.canonical);
+  // T14033: a test run never exceeds the project's own vitest worker limit.
+  const ceiling =
+    command.canonical === 'test'
+      ? vitestWorkerCeiling(projectRoot, [command.cmd, ...command.args])
+      : null;
+  const spawnPlan = planHeavyToolEnv(
+    command.canonical,
+    process.env,
+    undefined,
+    ceiling ?? undefined,
+  );
   const result = await runToolCachedWithPlan(command, projectRoot, opts, spawnPlan);
   return spawnPlan.resources === null ? result : { ...result, resources: spawnPlan.resources };
 }
@@ -1865,6 +2104,10 @@ async function runToolCachedWithPlan(
 ): Promise<ToolRunResult> {
   const toolEnv = spawnPlan.overlay;
   const callStartedAt = Date.now();
+  // T13014: when this call first found another caller holding the key's lock.
+  // Only such a waiter reports a kill instead of running: a call that never
+  // waited (a fresh retry, even within the same millisecond as the kill) runs.
+  let waitedSince: number | null = null;
   const tailBytes = opts.tailBytes ?? 512;
   const lockStaleMs = opts.lockStaleMs ?? 600_000;
   // T12105 / gh#1193: an explicit opts value (tests) wins; otherwise the
@@ -2008,6 +2251,31 @@ async function runToolCachedWithPlan(
     }),
   });
 
+  // T13014: the run this caller waited on was killed for resources at the same
+  // limits: report that kill instead of rerunning into it.
+  const killedResult = (m: KilledRunMarker): ToolRunResult => ({
+    exitCode: m.exitCode,
+    signal: m.signal,
+    stdoutTail: m.stdoutTail,
+    stderrTail: m.stderrTail,
+    durationMs: m.durationMs,
+    cacheHit: false,
+    timedOut: false,
+    lockBusy: false,
+    executionRoot,
+    treeHash,
+    harnessFailure: null,
+    resourceKill: `${m.resourceKill}, in the run this one waited on at the same heap and workers (not rerun)`,
+    entry: makeEntry({
+      exitCode: m.exitCode,
+      signal: m.signal,
+      stdoutTail: m.stdoutTail,
+      stderrTail: m.stderrTail,
+      durationMs: m.durationMs,
+      resourceKill: m.resourceKill,
+    }),
+  });
+
   // Fast path — fresh cache hit
   if (!bypassCache) {
     const existing = readCacheEntry(projectRoot, key);
@@ -2045,6 +2313,8 @@ async function runToolCachedWithPlan(
       const fresh = readCacheEntry(projectRoot, key);
       if (fresh) return hit(fresh);
     }
+    const killed = waitedSince === null ? null : readKilledMarker(projectRoot, key, waitedSince);
+    if (killed !== null) return killedResult(killed);
     sweepLegacyEntriesOnce(projectRoot);
 
     const failedFirstEnabled = FAILED_FIRST_TOOLS.has(command.canonical);
@@ -2189,7 +2459,7 @@ async function runToolCachedWithPlan(
     // same limits under the same pressure doubles the cost of the kill), not
     // recorded for failed-first (the unknown outcome leaves the pointer) and
     // not cached (`isEntryUsable` refuses `resourceKill`).
-    const resourceKill = resourceKillReason(result);
+    const resourceKill = runKillReason(result, limited);
     let failedTestFiles: string[] | undefined;
     let flaky: string[] | undefined;
     let flakyFailureTail: string | undefined;
@@ -2215,7 +2485,7 @@ async function runToolCachedWithPlan(
         if (
           !retry.result.timedOut &&
           harnessOf(retry.result) === null &&
-          resourceKillReason(retry.result) === null
+          runKillReason(retry.result, limited) === null
         ) {
           if (retry.result.exitCode === 0) {
             flaky = files.length > 0 ? files : ['<unknown>'];
@@ -2282,6 +2552,19 @@ async function runToolCachedWithPlan(
     // other way.
     if (isEntryUsable(entry)) {
       writeCacheEntry(projectRoot, entry);
+    } else if (resourceKill !== null) {
+      // T13014: written under the lock, so every waiter on this key reads it
+      // when the lock is released and reports the kill instead of rerunning.
+      writeKilledMarker(projectRoot, {
+        key,
+        resourceKill,
+        atMs: Date.now(),
+        exitCode: entry.exitCode,
+        signal: entry.signal ?? null,
+        stdoutTail: entry.stdoutTail,
+        stderrTail: entry.stderrTail,
+        durationMs: entry.durationMs,
+      });
     }
 
     return {
@@ -2312,7 +2595,9 @@ async function runToolCachedWithPlan(
   // waiter does not occupy a slot a different key could use.
   //
   // When the holder releases without a usable entry (timeout, harness
-  // failure, resource kill, crash) the waiter loops and runs the tool itself. The total wait
+  // failure, crash) the waiter loops and runs the tool itself. A resource
+  // kill is reported instead (T13014): the waiter has the same key, so the
+  // same heap and workers, and would only run into the same kill. The total wait
   // is bounded by `lockWaitMs`; past it the caller gets `lockBusy`.
   // The holder's worst case is a focused rerun, the normal command and its
   // one flake retry — three spawn deadlines — plus slack.
@@ -2350,6 +2635,7 @@ async function runToolCachedWithPlan(
           ? (err.cause as { code?: string } | undefined)?.code
           : undefined;
       if (causeCode !== 'ELOCKED') throw err;
+      waitedSince ??= Date.now();
     } finally {
       if (releaseSemaphore) await releaseSemaphore();
     }
@@ -2363,6 +2649,8 @@ async function runToolCachedWithPlan(
     }
     const done = readCacheEntry(projectRoot, key);
     if (done && acceptable(done)) return hit(done);
+    const killed = readKilledMarker(projectRoot, key, waitedSince ?? callStartedAt);
+    if (killed !== null) return killedResult(killed);
     if (Date.now() >= waitDeadline) {
       // T12025: a typed, actionable result so callers surface
       // E_EVIDENCE_TOOL_BUSY instead of a generic error.

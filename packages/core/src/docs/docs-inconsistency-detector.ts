@@ -31,7 +31,9 @@ import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { eq, sql } from 'drizzle-orm';
 import { getProjectRoot } from '../paths.js';
+import { resolveStoreOwnerRoot } from '../project-scope.js';
 import { CleoBlobStore } from '../store/llmtxt-blob-adapter.js';
+import { isAttachmentLifecycleStatus } from '../store/schema/attachments.js';
 import { getDb } from '../store/sqlite.js';
 import {
   type AttachmentLifecycleStatus,
@@ -117,7 +119,7 @@ const PUBLISHED_LIFECYCLE_STATES: ReadonlySet<AttachmentLifecycleStatus> =
 function _legacyBlobPath(projectRoot: string, sha256: string): string {
   const prefix = sha256.slice(0, 2);
   const rest = sha256.slice(2);
-  return join(projectRoot, '.cleo', 'attachments', 'sha256', prefix, rest);
+  return join(resolveStoreOwnerRoot(projectRoot), '.cleo', 'attachments', 'sha256', prefix, rest);
 }
 
 /**
@@ -126,7 +128,7 @@ function _legacyBlobPath(projectRoot: string, sha256: string): string {
  * Pattern: `.cleo/blobs/blobs/<sha256>`
  */
 function newBlobPath(projectRoot: string, sha256: string): string {
-  return join(projectRoot, '.cleo', 'blobs', 'blobs', sha256);
+  return join(resolveStoreOwnerRoot(projectRoot), '.cleo', 'blobs', 'blobs', sha256);
 }
 
 /**
@@ -139,7 +141,7 @@ function newBlobPath(projectRoot: string, sha256: string): string {
 function findLegacyBlobWithExt(projectRoot: string, sha256: string): string | null {
   const prefix = sha256.slice(0, 2);
   const rest = sha256.slice(2);
-  const dir = join(projectRoot, '.cleo', 'attachments', 'sha256', prefix);
+  const dir = join(resolveStoreOwnerRoot(projectRoot), '.cleo', 'attachments', 'sha256', prefix);
   try {
     const entries: Dirent[] = readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
@@ -186,22 +188,21 @@ export async function checkDocsConsistency(
   }>;
 
   try {
-    const db = await getDb();
-    const rows = db
-      .select({
-        id: attachments.id,
-        sha256: attachments.sha256,
-        slug: attachments.slug,
-        type: attachments.type,
-        lifecycleStatus: attachments.lifecycleStatus,
-        refCount: attachments.refCount,
-      })
-      .from(attachments)
-      .all();
-
-    publishedAttachments = rows.filter(
-      (r) => r.slug !== null && PUBLISHED_LIFECYCLE_STATES.has(r.lifecycleStatus),
-    );
+    // T14288: every doc through its identity: its head content and lifecycle
+    // (a legacy doc through its registry row).
+    const { listDocRefs } = await import('./slug-rename.js');
+    publishedAttachments = (await listDocRefs(root))
+      .map((r) => ({
+        id: r.ownRow.id,
+        sha256: r.sha256,
+        slug: r.slug,
+        type: r.meta.docType,
+        lifecycleStatus: isAttachmentLifecycleStatus(r.meta.lifecycleStatus)
+          ? r.meta.lifecycleStatus
+          : r.ownRow.lifecycleStatus,
+        refCount: r.row.refCount,
+      }))
+      .filter((r) => PUBLISHED_LIFECYCLE_STATES.has(r.lifecycleStatus));
   } catch (err) {
     findings.push({
       kind: 'missing-blob-manifest',

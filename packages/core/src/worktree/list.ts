@@ -6,15 +6,23 @@
  *
  * For each worktree returned by `git worktree list --porcelain`, the function
  * resolves:
- *  - `taskId` (regex match against the branch name `task/T####`).
+ *  - `taskId` (the task adopt recorded in the sentinel index, else the branch
+ *    name `task|feat|fix|test|chore/T####[-slug]`, else a `T####[-slug]`
+ *    directory name; T14236).
  *  - `owningTaskStatus` (read from the project cleo.db tasks SSoT via `getDb`).
- *  - `lastActivity` (newest commit on the branch, falling back to dir mtime).
+ *  - `lastActivity` (the worktree's own HEAD commit, falling back to dir mtime).
  *  - `isLocked` (porcelain `locked` line).
- *  - `isMerged` (`git merge-base --is-ancestor <branch> main`, exit-0 ⇒ merged).
- *  - `isStale`  (no commits in >N days AND (task done/cancelled OR merged)).
- *  - `owningAgent` (best-effort from `.git/worktree.json` if present).
- *  - `statusCategory` — one of `locked|orphan|merged|stale|active`, resolved
- *    by precedence in {@link classifyStatus}.
+ *  - `isMerged` (the worktree's own HEAD is reachable from main and is not a
+ *    commit on main's first-parent line, i.e. it carried commits of its own
+ *    that were merged; a fresh branch at a main commit is never merged; T14236).
+ *  - `isStale`  (annotation: no commits in >N days AND (task done/cancelled OR merged)).
+ *  - `owningAgent` (the sentinel index's `adoptedBy`, else null).
+ *  - `statusCategory` — `active|redundant|keep|unknown` (T14274): a worktree
+ *    whose task is done or cancelled, or that has no stored task and has been
+ *    idle past the stale window, is classified by the one disposal proof
+ *    (`disposeWorktree`, dry run): `redundant` when nothing in it would be
+ *    lost, `keep` naming the failing clause, `unknown` when a probe could not
+ *    answer. Everything else is `active` ({@link classifyStatus}).
  *  - `source` — origin of the worktree: `cleo-spawn`, `claude-agent`, `manual`,
  *                or `adopted`. Set by consulting the sentinel index at
  *                `<projectRoot>/.cleo/worktrees.json` (T9804).
@@ -39,20 +47,35 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, join, resolve as resolvePath } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import {
+  basename,
+  isAbsolute as isAbsolutePath,
+  join,
+  relative as relativePath,
+  resolve as resolvePath,
+} from 'node:path';
 import type {
+  DisposeWorktreeResult,
   EngineResult,
   ListWorktreesOpts,
   ListWorktreesResult,
   WorktreeInfo,
   WorktreeSource,
-  WorktreeStatusCategory,
 } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
+import {
+  boundedExecOptions,
+  computeProjectHash,
+  resolveWorktreeRootsForHash,
+} from '@cleocode/paths';
+import { readWorktreePorcelain } from '@cleocode/worktree/worktree-locate.js';
 import { resolveOrCwd } from '../paths.js';
-import { readSentinelIndex } from './sentinel-index.js';
+import { claimClockNow, DERIVED_STATUS_SQL } from '../store/task-claim.js';
+import { ingestedWorkerReports, worktreeInUseProbe } from './in-use-probe.js';
+import { readSentinelIndex, taskIdFromBranch, taskIdFromWorktreeDir } from './sentinel-index.js';
+
+export { taskIdFromBranch } from './sentinel-index.js';
 
 /** Default staleness threshold — branches/worktrees idle longer than this are stale candidates. */
 const DEFAULT_STALE_DAYS = 7;
@@ -72,6 +95,13 @@ interface PorcelainEntry {
   path: string;
   branch: string;
   locked: boolean;
+  /** The worktree's own HEAD commit, or null when git did not report one (T14236). */
+  head: string | null;
+}
+
+/** The task a worktree names: its branch, else its directory (T14236). */
+function taskIdOf(branch: string, path: string): string | null {
+  return taskIdFromBranch(branch) ?? taskIdFromWorktreeDir(path);
 }
 
 /**
@@ -79,6 +109,7 @@ interface PorcelainEntry {
  * by activity / merge / lock / orphan state, and return a structured envelope.
  *
  * @param opts - Listing options including project root, filter, and stale-days threshold.
+ * @param loadTaskStatuses - When false, skip task-store reads and disposal proofs (census metadata only).
  * @returns EngineResult containing a {@link ListWorktreesResult} on success.
  *
  * @example
@@ -93,13 +124,41 @@ interface PorcelainEntry {
  */
 export async function listWorktrees(
   opts: ListWorktreesOpts = {},
+  loadTaskStatuses = true,
 ): Promise<EngineResult<ListWorktreesResult>> {
   const projectRoot = resolveOrCwd(opts.projectRoot);
   const staleDays = opts.staleDays ?? DEFAULT_STALE_DAYS;
   const staleThresholdMs = staleDays * 24 * 60 * 60 * 1000;
   const nowMs = Date.now();
   // Lazy: keeps @cleocode/worktree out of this module's static graph (T13696).
-  const { readKeepMarker } = await import('@cleocode/worktree');
+  const { createWorktreeDependentsScan, disposeWorktree, readKeepMarker, readWorktreeTaskLock } =
+    await import('@cleocode/worktree');
+  // T14554: one dependents scan for the whole listing, so each other checkout
+  // is read once, not once per proven worktree (O(n), not O(n^2)).
+  const dependentsScan = createWorktreeDependentsScan();
+  // T14688: a worker's temp/ report counts as redundant only once CLEO holds it.
+  // Loaded below, once the checkouts are known (T14687: none opens no store).
+  let reports: (worktreePath: string) => string[] = () => [];
+  /**
+   * T14274: what the one disposal proof says, for a disposal candidate. A dry
+   * run: nothing is written, archived or removed (prune re-proves with the
+   * task's evidence, and a fresh scan, before it acts).
+   */
+  const proveRedundant = (path: string, taskId: string | null) =>
+    disposeWorktree({
+      worktreePath: path,
+      projectRoot,
+      taskId,
+      reason: 'list',
+      // T14627: ignored build output never blocks by itself. The commit proof
+      // still holds (HEAD on a remote or the default branch), so the source
+      // that rebuilds it survives: a detached checkout of a main commit too.
+      exemptRegenerable: opts.exemptRegenerable !== false,
+      ingestedReportDigests: reports(path),
+      inUse: worktreeInUseProbe(readWorktreeTaskLock, projectRoot, taskId, path),
+      dryRun: true,
+      dependentsScan,
+    });
 
   let porcelainEntries: PorcelainEntry[];
   try {
@@ -117,7 +176,11 @@ export async function listWorktrees(
   // worktrees. We build a path → source map so each git-native entry can be
   // labelled accurately, and we track which sentinel paths are NOT in the
   // porcelain output so we can append them as sentinel-only entries below.
-  const sentinelEntries = readSentinelIndex(projectRoot);
+  const sentinelEntries = readSentinelIndex(projectRoot).filter(
+    (entry) =>
+      opts.taskId === undefined ||
+      (entry.taskId ?? taskIdOf(entry.branch, entry.path)) === opts.taskId,
+  );
   const sentinelByPath = new Map(sentinelEntries.map((e) => [e.path, e]));
   // Track paths from porcelain so we can detect sentinel-only entries later.
   const porcelainPaths = new Set(porcelainEntries.map((e) => e.path));
@@ -125,22 +188,41 @@ export async function listWorktrees(
   // Resolve unique task IDs once, then batch-load their statuses through the
   // ADR-068 chokepoint. We open the project cleo.db via getDb() so the command
   // picks up the SSoT pragma set (T9189) — never via raw DatabaseSync.
-  const branchToTaskId = new Map<string, string | null>();
+  // T14165: the task adopt recorded for a path wins over the branch name.
+  const taskIdByPath = new Map<string, string | null>();
   for (const entry of porcelainEntries) {
-    branchToTaskId.set(entry.branch, taskIdFromBranch(entry.branch));
+    taskIdByPath.set(
+      entry.path,
+      sentinelByPath.get(entry.path)?.taskId ?? taskIdOf(entry.branch, entry.path),
+    );
   }
   // Also seed task IDs for sentinel-only entries so they can be batch-loaded.
   for (const sentinel of sentinelEntries) {
     if (!porcelainPaths.has(sentinel.path)) {
-      branchToTaskId.set(sentinel.branch, sentinel.taskId ?? taskIdFromBranch(sentinel.branch));
+      taskIdByPath.set(sentinel.path, sentinel.taskId ?? taskIdOf(sentinel.branch, sentinel.path));
     }
   }
-  const taskIds = Array.from(branchToTaskId.values()).filter((id): id is string => id !== null);
-  const taskStatusByid = await loadOwningTaskStatuses(taskIds, projectRoot);
+  if (opts.taskId !== undefined)
+    porcelainEntries = porcelainEntries.filter(
+      (entry) => taskIdByPath.get(entry.path) === opts.taskId,
+    );
+  const taskIds = Array.from(taskIdByPath.values()).filter(
+    (id): id is string => id !== null && (opts.taskId === undefined || id === opts.taskId),
+  );
+  const taskStatusResult = loadTaskStatuses
+    ? await loadOwningTaskStatuses(taskIds, projectRoot)
+    : engineSuccess(new Map<string, string>());
+  const taskStatusByid = taskStatusResult.success
+    ? taskStatusResult.data
+    : new Map<string, string>();
 
   // Pre-resolve the default upstream branch presence — if `main` is absent,
   // `branchIsMergedToMain` would otherwise spuriously throw for every entry.
   const mainBranch = resolveMainBranch(projectRoot);
+  // T14236: main's first-parent line, read once. A worktree whose own HEAD is
+  // ON it carries no commits of its own (a fresh branch, or a detached
+  // checkout of a main commit), so it is never "merged".
+  const mainLine = mainBranch ? readFirstParentLine(projectRoot, mainBranch) : new Set<string>();
 
   // Pre-resolve the primary worktree path. The primary worktree is the
   // canonical project checkout (NOT a `git worktree add` derivative) — it
@@ -149,6 +231,18 @@ export async function listWorktrees(
   // this guard, `cleo worktree prune --orphaned` would offer to delete the
   // project root.
   const primaryWorktreePath = resolvePrimaryWorktreePath(projectRoot);
+  if (loadTaskStatuses) {
+    reports = await ingestedWorkerReports(
+      projectRoot,
+      [
+        ...porcelainEntries.map((entry) => entry.path),
+        ...sentinelEntries.map((entry) => entry.path).filter((path) => !porcelainPaths.has(path)),
+      ].filter((path) => !isPrimaryWorktree(path, primaryWorktreePath)),
+    );
+  }
+  // T14627: a taskless detached checkout is a candidate only under this root.
+  // T14803: both the ~/Worktrees.noindex root and the legacy root.
+  const canonicalRoots = resolveWorktreeRootsForHash(computeProjectHash(projectRoot));
 
   // Pre-resolve the git common dir so `createdAt` can stat the per-worktree
   // admin file `<gitCommonDir>/worktrees/<basename(path)>/HEAD`, which is
@@ -162,32 +256,42 @@ export async function listWorktrees(
 
   // --- Build WorktreeInfo entries from git-native porcelain output ---
   const worktrees: WorktreeInfo[] = porcelainEntries.map((entry) => {
-    const taskId = branchToTaskId.get(entry.branch) ?? null;
+    const taskId = taskIdByPath.get(entry.path) ?? null;
+    // T14236: every git test uses the worktree's OWN HEAD. A detached entry's
+    // branch is the literal 'HEAD', which from projectRoot named the primary
+    // checkout's commit.
     const lastActivityMs =
-      getLastCommitTimestampMs(entry.branch, projectRoot) ?? mtimeMs(entry.path);
+      (entry.head ? getLastCommitTimestampMs(entry.head, projectRoot) : null) ??
+      mtimeMs(entry.path);
     const lastActivity = new Date(lastActivityMs).toISOString();
     const isPrimary = isPrimaryWorktree(entry.path, primaryWorktreePath);
-    const isMerged = mainBranch
-      ? branchIsMergedToMain(entry.branch, projectRoot, mainBranch)
-      : false;
+    const isMerged =
+      mainBranch !== null && entry.head !== null
+        ? headIsMergedWork(entry.head, projectRoot, mainBranch, mainLine)
+        : false;
     const owningTaskStatus = taskId ? (taskStatusByid.get(taskId) ?? null) : null;
-    const owningAgent = readOwningAgent(entry.path);
+    const owningAgent = sentinelByPath.get(entry.path)?.adoptedBy ?? null;
 
     const idleMs = nowMs - lastActivityMs;
     const idleOlderThanThreshold = idleMs > staleThresholdMs;
     const ownerTerminal = owningTaskStatus === 'done' || owningTaskStatus === 'cancelled';
-    const isOrphan =
-      owningTaskStatus === 'cancelled' || (taskId !== null && owningTaskStatus === null);
-    // Stale = idle longer than threshold AND (owner is terminal OR branch already integrated).
+    // Stale (an annotation) = idle longer than threshold AND (owner is terminal OR branch already integrated).
     const isStale = idleOlderThanThreshold && (ownerTerminal || isMerged);
 
-    const statusCategory = classifyStatus({
+    const candidate = isDisposalCandidate({
       isPrimary,
-      isLocked: entry.locked,
-      isOrphan,
-      isMerged,
-      isStale,
+      owningTaskStatus,
+      // At or past the window: a zero-day window makes every taskless worktree a candidate.
+      idlePastWindow: idleMs >= staleThresholdMs,
+      detachedOutsideRoot:
+        taskId === null &&
+        entry.branch === 'HEAD' &&
+        !canonicalRoots.some((root) => isUnderWorktreeRoot(root, entry.path)),
     });
+    const classified =
+      taskId !== null && !taskStatusResult.success
+        ? { statusCategory: 'unknown' as const, keepReason: 'owning task state unavailable' }
+        : classifyStatus(candidate && loadTaskStatuses ? proveRedundant(entry.path, taskId) : null);
 
     // T9804: look up source from sentinel index. A git-native entry whose path
     // is present in the sentinel index was adopted (or registered externally);
@@ -218,7 +322,7 @@ export async function listWorktrees(
       isStale,
       isMerged,
       owningTaskStatus,
-      statusCategory,
+      ...classified,
       source,
       ...keptField(entry.path, readKeepMarker),
     };
@@ -232,29 +336,33 @@ export async function listWorktrees(
   for (const sentinel of sentinelEntries) {
     if (porcelainPaths.has(sentinel.path)) continue; // Already in git output.
 
-    const taskId = sentinel.taskId ?? taskIdFromBranch(sentinel.branch);
+    const taskId = sentinel.taskId ?? taskIdOf(sentinel.branch, sentinel.path);
     const owningTaskStatus = taskId ? (taskStatusByid.get(taskId) ?? null) : null;
     const lastActivityMs = mtimeMs(sentinel.path);
     const lastActivity = new Date(lastActivityMs).toISOString();
-    const ownerTerminal = owningTaskStatus === 'done' || owningTaskStatus === 'cancelled';
     const idleMs = nowMs - lastActivityMs;
-    const isStale = idleMs > staleThresholdMs && (ownerTerminal || true);
-    const isOrphan =
-      owningTaskStatus === 'cancelled' || (taskId !== null && owningTaskStatus === null);
-
-    const statusCategory = classifyStatus({
+    const isStale = idleMs > staleThresholdMs;
+    const candidate = isDisposalCandidate({
       isPrimary: false,
-      isLocked: false,
-      isOrphan,
-      isMerged: false,
-      isStale,
+      owningTaskStatus,
+      idlePastWindow: idleMs >= staleThresholdMs,
+      detachedOutsideRoot:
+        taskId === null &&
+        (sentinel.branch === 'HEAD' || sentinel.branch === '') &&
+        !canonicalRoots.some((root) => isUnderWorktreeRoot(root, sentinel.path)),
     });
+    const classified =
+      taskId !== null && !taskStatusResult.success
+        ? { statusCategory: 'unknown' as const, keepReason: 'owning task state unavailable' }
+        : classifyStatus(
+            candidate && loadTaskStatuses ? proveRedundant(sentinel.path, taskId) : null,
+          );
 
     worktrees.push({
       path: sentinel.path,
       branch: sentinel.branch,
       taskId,
-      owningAgent: null,
+      owningAgent: sentinel.adoptedBy,
       lastActivity,
       // For sentinel-only entries the canonical creation moment is the
       // adopt time (the directory may have been mtime-touched arbitrarily
@@ -265,7 +373,7 @@ export async function listWorktrees(
       isStale,
       isMerged: false,
       owningTaskStatus,
-      statusCategory,
+      ...classified,
       source: sentinel.source,
       ...keptField(sentinel.path, readKeepMarker),
     });
@@ -293,82 +401,78 @@ function keptField(
 // ---------------------------------------------------------------------------
 
 /**
- * Parse `git worktree list --porcelain` into structured rows.
- *
- * The porcelain grammar is documented at
- * https://git-scm.com/docs/git-worktree#_porcelain_format — each record is
- * separated by a blank line and may contain `worktree <path>`, `HEAD <sha>`,
- * `branch refs/heads/<name>` and `locked [<reason>]` lines.
+ * The worktrees git has registered for `projectRoot`, read through the
+ * `@cleocode/worktree` facade's light locate subpath (T10866). A detached
+ * worktree reports branch `'HEAD'` so downstream filters see something
+ * deterministic (detached worktrees yield `taskId=null`); a bare repository
+ * entry is skipped.
  *
  * @param projectRoot - Absolute path to the project root.
- * @returns Parsed porcelain rows, one per worktree.
+ * @returns One row per registered worktree.
+ * @throws Error when git cannot list the worktrees.
  * @internal Exported for tests only.
  */
 export function enumerateWorktrees(projectRoot: string): PorcelainEntry[] {
-  const stdout = execFileSync('git', ['worktree', 'list', '--porcelain'], {
-    cwd: projectRoot,
-    encoding: 'utf-8',
-    timeout: GIT_TIMEOUT_MS,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-
-  const entries: PorcelainEntry[] = [];
-  let current: Partial<PorcelainEntry> & { locked?: boolean } = {};
-
-  const flush = (): void => {
-    if (current.path && current.branch) {
-      entries.push({
-        path: current.path,
-        branch: current.branch,
-        locked: current.locked === true,
-      });
-    }
-    current = {};
-  };
-
-  for (const rawLine of stdout.split('\n')) {
-    const line = rawLine.trimEnd();
-    if (line === '') {
-      flush();
-      continue;
-    }
-    if (line.startsWith('worktree ')) {
-      // New record begins — flush any in-progress entry first.
-      if (current.path) flush();
-      current.path = line.slice('worktree '.length);
-      continue;
-    }
-    if (line.startsWith('branch ')) {
-      const ref = line.slice('branch '.length);
-      current.branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
-      continue;
-    }
-    if (line === 'detached') {
-      // Detached HEAD has no branch — represent as 'HEAD' so downstream
-      // filters still see something deterministic. Tests assert that
-      // detached worktrees yield taskId=null.
-      current.branch = current.branch ?? 'HEAD';
-      continue;
-    }
-    if (line === 'locked' || line.startsWith('locked ')) {
-      current.locked = true;
-    }
-  }
-  flush();
-
-  return entries;
+  return readWorktreePorcelain(projectRoot)
+    .filter((entry) => entry.bare !== true)
+    .map((entry) => ({
+      path: entry.path,
+      branch: entry.branch ?? 'HEAD',
+      locked: entry.locked,
+      head: entry.head ?? null,
+    }));
 }
 
 /**
- * Extract a task ID from a branch name following the `task/T####` convention.
+ * The commits on `mainBranch`'s first-parent line (T14236). Empty when git
+ * fails, which makes {@link headIsMergedWork} answer "not merged".
  *
- * @param branch - Git branch name.
- * @returns The task ID string, or null if the branch does not match the convention.
+ * @param projectRoot - Project root for the git invocation.
+ * @param mainBranch - Upstream branch.
+ * @returns The set of full commit shas.
  * @internal Exported for tests only.
  */
-export function taskIdFromBranch(branch: string): string | null {
-  const match = branch.match(/^task\/(T\d+)$/);
-  return match ? (match[1] ?? null) : null;
+export function readFirstParentLine(projectRoot: string, mainBranch: string): Set<string> {
+  try {
+    const out = execFileSync(
+      'git',
+      ['rev-list', '--first-parent', mainBranch],
+      boundedExecOptions({
+        cwd: projectRoot,
+        encoding: 'utf-8',
+        timeout: GIT_TIMEOUT_MS,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        maxBuffer: 256 * 1024 * 1024,
+      }),
+    );
+    return new Set(out.split('\n').filter(Boolean));
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * Whether a worktree's HEAD is work that has been merged into main (T14236):
+ * reachable from main AND not itself a commit on main's first-parent line.
+ * A fresh branch, or a detached checkout of a main commit, has no commits of
+ * its own and is never merged; a HEAD not reachable from main never is.
+ * Fails closed: an unknown answer is "not merged".
+ *
+ * @param head - The worktree's own HEAD sha.
+ * @param projectRoot - Project root for the git invocation.
+ * @param mainBranch - Upstream branch.
+ * @param mainLine - {@link readFirstParentLine} of `mainBranch`.
+ * @returns true only for merged work.
+ * @internal Exported for tests only.
+ */
+export function headIsMergedWork(
+  head: string,
+  projectRoot: string,
+  mainBranch: string,
+  mainLine: ReadonlySet<string>,
+): boolean {
+  if (mainLine.size === 0 || mainLine.has(head)) return false;
+  return branchIsMergedToMain(head, projectRoot, mainBranch);
 }
 
 /**
@@ -384,12 +488,16 @@ export function taskIdFromBranch(branch: string): string | null {
  */
 export function getLastCommitTimestampMs(branch: string, projectRoot: string): number | null {
   try {
-    const iso = execFileSync('git', ['log', '-1', '--format=%cI', branch], {
-      cwd: projectRoot,
-      encoding: 'utf-8',
-      timeout: GIT_TIMEOUT_MS,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    }).trim();
+    const iso = execFileSync(
+      'git',
+      ['log', '-1', '--format=%cI', branch],
+      boundedExecOptions({
+        cwd: projectRoot,
+        encoding: 'utf-8',
+        timeout: GIT_TIMEOUT_MS,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }),
+    ).trim();
     if (!iso) return null;
     const ms = Date.parse(iso);
     return Number.isNaN(ms) ? null : ms;
@@ -417,11 +525,15 @@ export function branchIsMergedToMain(
   mainBranch: string = DEFAULT_MAIN_BRANCH,
 ): boolean {
   try {
-    execFileSync('git', ['merge-base', '--is-ancestor', branch, mainBranch], {
-      cwd: projectRoot,
-      timeout: GIT_TIMEOUT_MS,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    execFileSync(
+      'git',
+      ['merge-base', '--is-ancestor', branch, mainBranch],
+      boundedExecOptions({
+        cwd: projectRoot,
+        timeout: GIT_TIMEOUT_MS,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }),
+    );
     return true;
   } catch {
     return false;
@@ -429,101 +541,123 @@ export function branchIsMergedToMain(
 }
 
 /**
- * Apply orphan/merged/stale/locked precedence to produce the single
- * mutually-exclusive `statusCategory` field. See the {@link WorktreeStatusCategory}
- * docstring for the resolution order.
+ * Whether a worktree is a disposal candidate at all (T14274): not the primary
+ * checkout (T9686-D), and its task is done or cancelled, or it has no stored
+ * task and has been idle past the stale window. A detached checkout that names
+ * no task is a candidate only under the project's canonical worktree root
+ * (T14627). Everything else is `active`.
  *
- * Primary-worktree guard: the canonical project checkout is always classified
- * as `active`, regardless of merge state. The primary worktree's branch is
- * trivially an ancestor of itself (`main` is reachable from `main`), so the
- * naive ancestry check would label it `merged` and make it a prune candidate.
- *
- * @param flags - The set of pre-computed boolean classifiers.
- * @returns The resolved status category.
+ * @param flags - The primary guard, the owning task's status, idleness, and
+ *   and whether it is a taskless detached checkout outside the canonical root.
+ * @returns Whether the disposal proof decides its category.
  * @internal Exported for tests only.
  */
-export function classifyStatus(flags: {
-  isPrimary?: boolean;
-  isLocked: boolean;
-  isOrphan: boolean;
-  isMerged: boolean;
-  isStale: boolean;
-}): WorktreeStatusCategory {
-  if (flags.isPrimary === true) return 'active';
-  if (flags.isLocked) return 'locked';
-  if (flags.isOrphan) return 'orphan';
-  if (flags.isMerged) return 'merged';
-  if (flags.isStale) return 'stale';
-  return 'active';
+export function isDisposalCandidate(flags: {
+  isPrimary: boolean;
+  owningTaskStatus: string | null;
+  idlePastWindow: boolean;
+  detachedOutsideRoot?: boolean;
+}): boolean {
+  if (flags.isPrimary) return false;
+  if (flags.owningTaskStatus === 'done' || flags.owningTaskStatus === 'cancelled') return true;
+  if (flags.owningTaskStatus !== null) return false; // an open task
+  if (flags.detachedOutsideRoot === true) return false;
+  return flags.idlePastWindow;
+}
+
+/**
+ * Whether `path` lies strictly inside `root`, symlinks resolved (T14627).
+ *
+ * @param root - The canonical worktree root.
+ * @param path - A worktree path.
+ * @returns `false` for the root itself, anything outside it, or an unresolvable path.
+ * @internal Exported for tests only.
+ */
+export function isUnderWorktreeRoot(root: string, path: string): boolean {
+  let realRoot: string;
+  let realPath: string;
+  try {
+    realRoot = realpathSync(root);
+    realPath = realpathSync(path);
+  } catch {
+    return false;
+  }
+  const rel = relativePath(realRoot, realPath);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolutePath(rel);
+}
+
+/**
+ * The status category from the disposal proof (T14274): `active` for a
+ * non-candidate (`proof === null`), `redundant` when the proof holds,
+ * `unknown` when a probe could not answer, else `keep` with the failing
+ * clause as `keepReason`.
+ *
+ * @param proof - The dry-run `disposeWorktree` result, or `null` for a non-candidate.
+ * @returns The category, and the reason for `keep` / `unknown`.
+ * @internal Exported for tests only.
+ */
+export function classifyStatus(
+  proof: DisposeWorktreeResult | null,
+): Pick<WorktreeInfo, 'statusCategory' | 'keepReason'> {
+  if (proof === null) return { statusCategory: 'active' };
+  if (proof.keptReason === undefined) return { statusCategory: 'redundant' };
+  return {
+    statusCategory: proof.indeterminate === true ? 'unknown' : 'keep',
+    keepReason: proof.keptReason,
+  };
 }
 
 /**
  * Load the `status` column for each of the given task IDs through the
  * ADR-068 DB chokepoint.
  *
- * Returns a map (taskId → status) for IDs that resolved; missing IDs are
- * absent from the map (callers treat absent as `null` for downstream
- * orphan detection).
+ * Returns a successful map only when the query completed. A failed query is
+ * explicit and keeps the affected worktrees unknown in the listing.
  *
  * @param taskIds - Task IDs to look up.
  * @param projectRoot - Project root for DB resolution.
- * @returns Map of taskId → status.
+ * @returns Task states or an explicit failure with no disposal authority.
  * @internal Exported for tests only.
  */
 export async function loadOwningTaskStatuses(
   taskIds: string[],
   projectRoot: string,
-): Promise<Map<string, string>> {
+): Promise<EngineResult<Map<string, string>>> {
   const out = new Map<string, string>();
-  if (taskIds.length === 0) return out;
+  if (taskIds.length === 0) return engineSuccess(out);
 
-  // Task-status enrichment is BEST-EFFORT: `git worktree list` is the primary
-  // source of truth and must succeed even when the tasks DB cannot be opened
-  // (no `.cleo/` project resolvable from `projectRoot`, fresh checkout, or a
-  // transient open failure). Degrade to no status rather than failing the whole
-  // listing — callers treat a missing entry as `owningTaskStatus: null`.
+  // The listing still succeeds when the store fails, but the affected rows
+  // are unknown and can never become automatic deletion candidates.
   //
   // E6-L6 (T11526): query the legacy `tasks` table via getDb(), which runs the
   // drizzle-tasks migrations against the consolidated project `cleo.db` and
   // therefore guarantees the `tasks` family exists. The dual-scope consolidated
   // schema alone (openDualScopeDb) creates only `tasks_tasks`, not bare `tasks`.
-  let db: DatabaseSync | null;
   try {
     const { getDb, getNativeTasksDb } = await import('../store/sqlite.js');
     await getDb(projectRoot);
-    db = getNativeTasksDb(projectRoot);
-  } catch {
-    return out;
-  }
-  if (!db) return out;
-
-  const placeholders = taskIds.map(() => '?').join(', ');
-  const sql = `SELECT id, status FROM tasks_tasks WHERE id IN (${placeholders})`;
-  const rows = db.prepare(sql).all(...taskIds) as Array<{ id: string; status: string }>;
-  for (const row of rows) {
-    out.set(row.id, row.status);
-  }
-  return out;
-}
-
-/**
- * Best-effort read of the owning agent identifier from a per-worktree metadata
- * file (`<path>/.git/worktree.json`). Returns null if the file is absent or
- * malformed.
- *
- * @param worktreePath - Absolute path to the worktree directory.
- * @returns The owningAgent string, or null.
- * @internal Exported for tests only.
- */
-export function readOwningAgent(worktreePath: string): string | null {
-  const candidate = join(worktreePath, '.git', 'worktree.json');
-  if (!existsSync(candidate)) return null;
-  try {
-    const raw = readFileSync(candidate, 'utf-8');
-    const parsed = JSON.parse(raw) as { owningAgent?: unknown };
-    return typeof parsed.owningAgent === 'string' ? parsed.owningAgent : null;
-  } catch {
-    return null;
+    const db = getNativeTasksDb(projectRoot);
+    if (!db) {
+      // @sync-invariant none:local-only missing task-state coverage forbids local worktree disposal
+      return engineError('E_TASK_STATE_UNAVAILABLE', 'Task store unavailable', {
+        fix: 'Run cleo doctor to diagnose the task store.',
+      });
+    }
+    const placeholders = taskIds.map(() => '?').join(', ');
+    const sql = `SELECT id, ${DERIVED_STATUS_SQL} AS status FROM tasks_tasks WHERE id IN (${placeholders})`;
+    const rows = db.prepare(sql).all(claimClockNow(), ...taskIds) as Array<{
+      id: string;
+      status: string;
+    }>;
+    for (const row of rows) out.set(row.id, row.status);
+    return engineSuccess(out);
+  } catch (err) {
+    // @sync-invariant none:local-only incomplete task-state coverage forbids local worktree disposal
+    return engineError(
+      'E_TASK_STATE_UNAVAILABLE',
+      `Task lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+      { fix: 'Run cleo doctor to diagnose the task store.' },
+    );
   }
 }
 
@@ -556,11 +690,15 @@ function mtimeMs(path: string): number {
  */
 function resolveMainBranch(projectRoot: string): string | null {
   try {
-    execFileSync('git', ['rev-parse', '--verify', `refs/heads/${DEFAULT_MAIN_BRANCH}`], {
-      cwd: projectRoot,
-      timeout: GIT_TIMEOUT_MS,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    execFileSync(
+      'git',
+      ['rev-parse', '--verify', `refs/heads/${DEFAULT_MAIN_BRANCH}`],
+      boundedExecOptions({
+        cwd: projectRoot,
+        timeout: GIT_TIMEOUT_MS,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }),
+    );
     return DEFAULT_MAIN_BRANCH;
   } catch {
     return null;
@@ -584,12 +722,16 @@ function resolveMainBranch(projectRoot: string): string | null {
  */
 export function resolveGitCommonDir(projectRoot: string): string | null {
   try {
-    const out = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-      cwd: projectRoot,
-      encoding: 'utf-8',
-      timeout: GIT_TIMEOUT_MS,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    }).trim();
+    const out = execFileSync(
+      'git',
+      ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+      boundedExecOptions({
+        cwd: projectRoot,
+        encoding: 'utf-8',
+        timeout: GIT_TIMEOUT_MS,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }),
+    ).trim();
     return out.length > 0 ? out : null;
   } catch {
     return null;
@@ -668,12 +810,12 @@ export function resolvePrimaryWorktreePath(projectRoot: string): string | null {
     const commonDir = execFileSync(
       'git',
       ['rev-parse', '--path-format=absolute', '--git-common-dir'],
-      {
+      boundedExecOptions({
         cwd: projectRoot,
         encoding: 'utf-8',
         timeout: GIT_TIMEOUT_MS,
         stdio: ['pipe', 'pipe', 'pipe'],
-      },
+      }),
     ).trim();
     if (!commonDir) return null;
     // The primary worktree is the parent of `.git` (or `.git/`). Strip the

@@ -11,6 +11,7 @@ import type {
   Task,
   TaskKind,
   TaskPriority,
+  TaskProvenance,
   TaskScope,
   TaskSeverity,
   TaskSize,
@@ -28,7 +29,6 @@ import { CleoError } from '../errors.js';
 import { resolveOrCwd } from '../paths.js';
 import { allocateNextTaskId } from '../sequence/index.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
-import { trackBackgroundOp } from '../store/background-ops.js';
 import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.js';
 import {
   applyAcPlan,
@@ -51,6 +51,7 @@ import { childTypeForParentType } from './hierarchy.js';
 import { exceedsMaxDepth, resolveHierarchyPolicy } from './hierarchy-policy.js';
 import { resolveDefaultPipelineStage, validatePipelineStage } from './pipeline-stage.js';
 import { prepareSignedSeverityAttestation } from './severity-attestation.js';
+import { GATE_PROFILES, gateProfileLabelProblem, gateProfileOf } from './verification-policy.js';
 
 export { normalizeAcceptance } from './acceptance-input.js';
 
@@ -476,15 +477,28 @@ export function validateSize(size: string): asserts size is TaskSize {
  *   — e.g. `my-label`, `v1.0`, `bug`, `security`
  * - A canonical task-ID-shaped label (`^T\d{3,}$`) — case preserved per ADR-073
  *   so agents can tag tasks with their canonical parent task ID (e.g. `T9813`).
+ * - A gate profile label `profile:<name>` (T13474), from {@link GATE_PROFILES}
+ *   only and at most one per set.
  *
  * @task T4460
  * @task T9824 — uppercase task-ID label acceptance
+ * @task T13474
  */
 export function validateLabels(labels: string[]): void {
+  // T13474: a gate profile label is `profile:<name>` from a closed set, one per task.
+  const profileProblem = gateProfileLabelProblem(labels);
+  if (profileProblem !== null) {
+    // @sync-invariant none:input-shape an unknown or second gate profile label is refused before anything is written
+    throw new CleoError(ExitCode.VALIDATION_ERROR, profileProblem, {
+      fix: `Use one of ${GATE_PROFILES.map((p) => `profile:${p}`).join(', ')}, once per task`,
+      details: { field: 'labels', actual: labels },
+    });
+  }
   for (const label of labels) {
     const trimmed = label.trim();
     // Task-ID-shaped labels (e.g. T9813) are accepted as-is — ADR-073 canonical form.
     if (/^T\d{3,}$/.test(trimmed)) continue;
+    if (trimmed.startsWith('profile:')) continue;
     if (!/^[a-z][a-z0-9.-]*$/.test(trimmed)) {
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
@@ -848,6 +862,16 @@ export function findRecentDuplicate(
 }
 
 /**
+ * The first command on a project with no tasks: only a saga may be a root
+ * (strict-spine containment, T11811), so the root saga comes first. Named in
+ * the first `cleo add` refusal and in `cleo init`'s next steps (T14186).
+ *
+ * @task T14186
+ */
+export const ROOT_SAGA_COMMAND =
+  'cleo saga create --title "<theme>" --description "..." --acceptance "AC1|AC2|AC3|AC4|AC5"';
+
+/**
  * Whether the project contains no tasks at all.
  *
  * Used only on the containment-violation error path, so the cost of the query
@@ -869,6 +893,19 @@ async function hasNoTasks(cwd: string | undefined, accessor?: DataAccessor): Pro
   } catch {
     return false;
   }
+}
+
+/**
+ * The identity filing a task (T14718): the caller's bound CLEO session and its
+ * `CLEO_AGENT_ID`, or `null` when neither is known. Never the newest active
+ * session: an unbound caller is attributed to nobody (T12500).
+ */
+async function resolveFiler(cwd?: string): Promise<TaskProvenance | null> {
+  const { resolveBoundSessionId } = await import('../store/session-store.js');
+  const sessionId = await resolveBoundSessionId(cwd);
+  const agentId = process.env['CLEO_AGENT_ID'] || null;
+  if (sessionId === null && agentId === null) return null;
+  return { createdBy: agentId, modifiedBy: null, sessionId };
 }
 
 /**
@@ -945,13 +982,14 @@ export async function addTask(
       field: 'parentId',
       message: isFirstTask
         ? `This project has no tasks yet, and only a saga may be a root ` +
-          `(strict-spine containment, T11811). Create the root saga first, then ` +
-          `file epics under it and tasks under those.`
+          `(strict-spine containment, T11811). Create the root saga first: ` +
+          `${ROOT_SAGA_COMMAND}. Then file epics under it ` +
+          `(cleo add --type epic --parent <sagaId> --title "..." --acceptance "...") and tasks under those.`
         : `A ${effectiveRootType} must attach to a parent — only a saga may be a root ` +
           `(strict-spine containment, T11811). Use --parent <id> to file it under the ` +
           `correct container (saga→epic, epic→task, task→subtask).`,
       fix: isFirstTask
-        ? 'cleo saga create --title "<theme>" --description "..." --acceptance "AC1|AC2|AC3|AC4|AC5"'
+        ? ROOT_SAGA_COMMAND
         : // T12136 (GH #1232) — was `cleo add "Task title" --parent T### …`, the
           // POSITIONAL-title form, contradicting the `--title` form used
           // throughout CLEO-INJECTION.md. A fix hint that disagrees with the
@@ -1693,6 +1731,13 @@ export async function addTask(
     task.completedAt = now;
   }
 
+  // T14718: record the filer. The session (and CLEO_AGENT_ID) that runs `add`
+  // is the task's author for review purposes (`reviewAuthors`), so a task a
+  // coordinator files and a worker delivers without claiming still has a
+  // provable author, and the filer can never review it.
+  const filer = await resolveFiler(cwd);
+  if (filer !== null) task.provenance = filer;
+
   // Auto-initialize verification metadata on task creation (T061).
   // Only for non-epic tasks when verification is enabled in config.
   // Epics are containers and do not go through verification gates themselves.
@@ -1725,6 +1770,8 @@ export async function addTask(
       }
     }
   }
+
+  const graph = await import('../memory/graph-auto-populate.js').catch(() => undefined);
 
   // Wrap all writes in a transaction for TOCTOU safety (T023)
   const createdAcceptanceCriteriaIds: string[] = [];
@@ -1842,10 +1889,19 @@ export async function addTask(
       action: 'task_created',
       taskId,
       actor: 'system',
+      ...(task.provenance?.sessionId ? { sessionId: task.provenance.sessionId } : {}),
       details: {
         title: options.title,
         status,
         priority,
+        pipelineStage: {
+          value: resolvedPipelineStage,
+          source: options.pipelineStage
+            ? 'explicit'
+            : resolvedParentForStage?.pipelineStage === resolvedPipelineStage
+              ? 'inherited'
+              : 'default',
+        },
         ...(severityAttestation
           ? { severityAttestation: { ...severityAttestation, status: 'committed' } }
           : {}),
@@ -1864,43 +1920,28 @@ export async function addTask(
       before: null,
       after: { title: options.title, status, priority },
     });
-    // T945 Stage A — mint a `task:T###` brain graph node at creation, not at
-    // completion. Lazy registration defers execution until the actual outer commit,
-    // including batch transactions; rollback never starts these graph effects.
-    // Tracked (T10490) so the test harness can flush it before tearing down the
-    // shared SQLite singleton; production still runs it fully detached.
-    trackBackgroundOp(() =>
-      import('../memory/graph-auto-populate.js')
-        .then(({ ensureTaskNode }) =>
-          ensureTaskNode(resolveOrCwd(cwd), taskId, options.title, {
-            status,
-            priority,
-            type: taskType,
-            ...(parentId ? { parentId } : {}),
-          }),
-        )
-        .catch(() => {
-          /* Graph population is best-effort — never fail addTask. */
-        }),
-    );
-
-    // T1634 — LOOM auto-init for new epics.
-    // Every new epic automatically initializes the RCASD-IVTR lifecycle pipeline
-    // at the 'research' stage so 'cleo orchestrate ready --epic <id>' always
-    // has a LOOM context (and never returns 'epic has no children' due to an
-    // uninitialized pipeline). Fire-and-forget: failures are swallowed inside
-    // initLoomForEpic so LOOM init never blocks or fails epic creation.
-    if (taskType === 'epic') {
-      // Tracked (T10490) — initLoomForEpic touches the shared tasks singleton via
-      // getDb(); flushing it before a test teardown prevents cross-test races.
-      trackBackgroundOp(() =>
-        import('../orchestrate/lifecycle-ops.js')
-          .then(({ initLoomForEpic }) => initLoomForEpic(taskId, resolveOrCwd(cwd)))
-          .catch(() => {
-            /* LOOM init is best-effort — never fail addTask. */
-          }),
-      );
+    // T13474: a gate profile declared at creation is audited like any change.
+    const profile = gateProfileOf({ labels: options.labels });
+    if (profile !== null) {
+      await tx.appendLog({
+        id: `log-${Math.floor(Date.now() / 1000)}-${randomBytes(3).toString('hex')}`,
+        timestamp: new Date().toISOString(),
+        action: 'gate_profile_changed',
+        taskId,
+        actor: 'system',
+        details: { before: null, after: profile },
+        before: { profile: null },
+        after: { profile },
+      });
     }
+    // Commit the graph node with the task: a later writer cannot strand this
+    // projection after the success envelope, and outer rollback removes both.
+    await graph?.ensureTaskNode(resolveOrCwd(cwd), taskId, options.title, {
+      status,
+      priority,
+      type: taskType,
+      ...(parentId ? { parentId } : {}),
+    });
   });
 
   if (duplicateBypass) {

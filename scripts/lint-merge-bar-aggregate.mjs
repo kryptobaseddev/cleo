@@ -13,11 +13,16 @@
  *
  * The merge-bar GAP this gate closes: `arch-boundary-check.yml` shipped 12
  * independent lint jobs (incl. the `LLM Chokepoint Guard` / no-hardcoded-models
- * rule) with NO aggregate. Only `CI`, `Lockfile Check`, and `Contracts Dep
- * Lint` were required checks, so a failing arch-boundary lint could land on
+ * rule) with NO aggregate. Only `CI`, `Lockfile Check` (then its own
+ * workflow; since T13840 a step of ci.yml's Repo Lints (installed)), and
+ * `Contracts Dep Lint` were required checks, so a failing arch-boundary lint could land on
  * `main` green-looking — exactly what happened in #1037 (fixed #1044). The
  * structural fix is a per-workflow aggregate gate; this lint makes the gate
  * mandatory and keeps its `needs:` list complete forever.
+ *
+ * T14367: the arch gates are now steps of ci.yml's Repo Lints job and
+ * arch-boundary-check.yml is gone, so ci.yml is the one gated workflow; the
+ * list stays so a new multi-job gating workflow is a deliberate edit here.
  *
  * What this script enforces
  * -------------------------
@@ -29,8 +34,8 @@
  *   2. `needs:` EVERY other job in the workflow (no sibling omitted);
  *   3. inspects `needs.*.result` and fails on `failure`/`cancelled`.
  *
- * Single-job workflows (e.g. lockfile-check.yml) are exempt — the lone job is
- * already its own required status check.
+ * Single-job workflows are exempt — the lone job is already its own status
+ * check (T13840 folded the last single-job gates into ci.yml steps).
  *
  * Coverage (T13263)
  * -----------------
@@ -61,7 +66,7 @@
  *
  * @task T11955
  * @epic T11679 (DHQ burn-down)
- * @see docs/release/branch-protection-setup.md § "Required Status Checks"
+ * @see docs/guide/branch-protection-setup.md § "Required Status Checks"
  */
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -91,10 +96,6 @@ const GATED_WORKFLOWS = [
     file: '.github/workflows/ci.yml',
     aggregateJob: 'ci',
   },
-  {
-    file: '.github/workflows/arch-boundary-check.yml',
-    aggregateJob: 'arch-boundary-check',
-  },
 ];
 
 /** Workflows whose own check is a required context in branch protection. */
@@ -106,11 +107,15 @@ const REQUIRED_CONTEXT_WORKFLOWS = ['.github/workflows/ci.yml'];
  */
 const ADVISORY_WORKFLOWS = {
   '.github/workflows/cleo-supervisor-prebuild.yml':
-    'needs contents: write (it attaches release assets on a tag push); a workflow called from ci.yml cannot hold more than ci.yml grants, and the default token is read-only. Its build is covered on PRs by cleo-supervisor smoke (called from ci.yml)',
+    'its 5-target build is covered on PRs by cleo-supervisor smoke (called from ci.yml); release.yml calls it on a release tag and attaches the binaries itself (T14179)',
   '.github/workflows/release-readiness.yml':
     'the full `cleo doctor release-readiness` preflight (needs a build); its gating part, changeset parsing, runs in required CI as the Changeset Lint job (T13281)',
   '.github/workflows/docs-reingest.yml': 'runs after a PR merges (docs re-ingest), not a gate',
   '.github/workflows/worktree-cleanup.yml': 'runs after a PR merges (worktree cleanup), not a gate',
+  '.github/workflows/merge-close.yml':
+    'runs after a PR merges and only posts the merge-close receipt (T14101), not a gate',
+  '.github/workflows/pr-task-lines.yml':
+    'flags a PR body with no or malformed Closes:/Refs: lines (T14143); it must re-run on body edits, which do not re-run CI, and a PR whose lines are wrong closes nothing at merge anyway (T14101), so it flags rather than gates',
 };
 
 /**
@@ -381,7 +386,7 @@ function main() {
   }
   process.stderr.write(
     '\nFix: ensure the aggregate job `needs:` every sibling, uses `if: always()`,\n' +
-      'and checks `needs.*.result`. See docs/release/branch-protection-setup.md.\n',
+      'and checks `needs.*.result`. See docs/guide/branch-protection-setup.md.\n',
   );
   return 1;
 }

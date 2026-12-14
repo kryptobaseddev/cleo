@@ -1,0 +1,245 @@
+/**
+ * Named reviewer of a PR, stored durably (T14806, charter 4b).
+ *
+ * The merge train used to read the reviewer from the live PR body, so deleting
+ * or editing the `Reviewer:` line released the gate. A request is now an
+ * audit row on the task (`review.request`): append-only, so a body edit
+ * cannot undo it. Only an explicit withdrawal with a reason (another audit row)
+ * removes a reviewer, and the train stores a body-named reviewer on first sight.
+ *
+ * @task T14806
+ */
+
+import { randomUUID } from 'node:crypto';
+
+/** The audit action a reviewer request or withdrawal is recorded under. */
+export const REVIEW_REQUEST_ACTION = 'review.request';
+
+/** One stored request or withdrawal. */
+export interface ReviewRequestRow {
+  /** Row id. */
+  id: string;
+  /** The task. */
+  taskId: string;
+  /** The PR. */
+  prNumber: number;
+  /** The reviewer, normalised (lower case, dashes). */
+  reviewer: string;
+  /** `request` names the reviewer; `withdraw` removes the name again. */
+  kind: 'request' | 'withdraw';
+  /** Who recorded it (agent id, else session id, else `unknown`). */
+  by: string;
+  /** Why (required for a withdrawal). */
+  reason?: string;
+  /** How it got here: the CLI, or the merge train reading the PR body. */
+  source: 'cli' | 'pr-body';
+  /** ISO-8601 time. */
+  createdAt: string;
+}
+
+/** An agent name as the gate compares it: lower case, runs of other characters as one dash. */
+export function normalizeReviewerName(name: string): string {
+  return name
+    .replace(/\u00a0/g, ' ')
+    .trim()
+    .replace(/^@/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+/**
+ * Record that a PR's task waits for a named reviewer, or withdraw one.
+ *
+ * @param projectRoot - Project root.
+ * @param input - The request.
+ * @returns The stored row.
+ * @throws Error when the reviewer name is empty, or a withdrawal has no reason.
+ */
+export async function recordReviewRequest(
+  projectRoot: string,
+  input: {
+    taskId: string;
+    prNumber: number;
+    reviewer: string;
+    withdraw?: boolean;
+    reason?: string;
+    source?: 'cli' | 'pr-body';
+    by?: string;
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ReviewRequestRow> {
+  const reviewer = normalizeReviewerName(input.reviewer);
+  if (reviewer === '')
+    // @sync-invariant none:input-shape an empty reviewer name is refused before anything is written
+    throw new Error('The reviewer name is empty.');
+  const reason = input.reason?.trim();
+  if (input.withdraw === true && !reason)
+    // @sync-invariant none:input-shape a withdrawal without a reason is refused before anything is written
+    throw new Error('Withdrawing a named reviewer needs --reason (it is audited).');
+  // A PR body naming the author is judged (and held) by the gates; only a deliberate
+  // request refuses at once. All agents share one gh login, so compare agent names.
+  if (input.withdraw !== true && input.source !== 'pr-body') {
+    const authors = await authorKeysFor(projectRoot, [input.taskId]);
+    if (authors.includes(reviewerKey(reviewer)))
+      // @sync-invariant none:input-shape a self-review request is refused before anything is written
+      throw new Error(
+        `${reviewer} is an author of ${input.taskId} (a claim holder or its assignee); name a different agent to review it.`,
+      );
+  }
+  const by = input.by ?? (env['CLEO_AGENT_ID'] || env['CLEO_SESSION_ID'] || 'unknown');
+  const row: ReviewRequestRow = {
+    id: randomUUID(),
+    taskId: input.taskId,
+    prNumber: input.prNumber,
+    reviewer,
+    kind: input.withdraw === true ? 'withdraw' : 'request',
+    by,
+    ...(reason ? { reason } : {}),
+    source: input.source ?? 'cli',
+    createdAt: new Date().toISOString(),
+  };
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  await (await getTaskAccessor(projectRoot)).appendLog({
+    action: REVIEW_REQUEST_ACTION,
+    taskId: input.taskId,
+    actor: by,
+    sessionId: env['CLEO_SESSION_ID'] ?? null,
+    timestamp: row.createdAt,
+    details: row,
+  });
+  return row;
+}
+
+/**
+ * The agents that authored the tasks (T14806 review): claim holders and their
+ * hand-offs, the PR's `Cleo-Agent:` commit trailers (when given), and the task
+ * assignee. Matched by {@link reviewerKey}, because every agent shares one gh login.
+ *
+ * @param projectRoot - Project root.
+ * @param taskIds - The tasks the PR delivers.
+ * @param commitMessages - The PR's commit messages, when known.
+ * @returns The distinct keys of the author agents.
+ */
+export async function authorKeysFor(
+  projectRoot: string,
+  taskIds: readonly string[],
+  commitMessages: readonly string[] = [],
+): Promise<string[]> {
+  const { CLAIM_AUTHOR_ACTIONS, reviewAuthors } = await import('./review-verdict.js');
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  const keys = new Set<string>();
+  for (const taskId of taskIds) {
+    const task = await accessor.loadSingleTask(taskId);
+    if (task === null) continue;
+    const rows = await accessor.queryAuditLog({ taskIds: [taskId], actions: CLAIM_AUTHOR_ACTIONS });
+    for (const agent of reviewAuthors(task, rows, commitMessages).agentIds)
+      keys.add(reviewerKey(agent));
+    if (typeof task.assignee === 'string' && task.assignee !== '')
+      keys.add(reviewerKey(task.assignee));
+  }
+  keys.delete('');
+  return [...keys];
+}
+
+/**
+ * The reviewers named for a PR across its tasks, replayed oldest first: a
+ * request adds a name, a withdrawal removes it.
+ *
+ * @param projectRoot - Project root.
+ * @param taskIds - The tasks the PR delivers.
+ * @param prNumber - The PR.
+ * @returns The normalised names still named.
+ */
+export async function namedReviewersFor(
+  projectRoot: string,
+  taskIds: readonly string[],
+  prNumber: number,
+): Promise<string[]> {
+  return (await reviewerStateFor(projectRoot, taskIds, prNumber)).named;
+}
+
+/**
+ * A name as the gate matches it: {@link normalizeReviewerName} without its
+ * dashes, so `AxiomDev`, `Axiom Dev` and `axiom-dev` are one reviewer.
+ */
+export function reviewerKey(name: string): string {
+  return normalizeReviewerName(name).replace(/-/g, '');
+}
+
+/**
+ * Who the PR waits for: the stored names, plus the body's names that were not
+ * withdrawn (a withdrawal wins over the body line), compared by
+ * {@link reviewerKey}. `fresh` are body names to store now.
+ *
+ * @param bodyNamed - Names the PR body gives.
+ * @param stored - Names stored and not withdrawn.
+ * @param withdrawn - Names whose latest stored row is a withdrawal.
+ */
+export function resolveNamedReviewers(
+  bodyNamed: readonly string[],
+  stored: readonly string[],
+  withdrawn: readonly string[],
+): { named: string[]; fresh: string[] } {
+  const gone = new Set(withdrawn.map(reviewerKey));
+  const seen = new Set<string>();
+  const named: string[] = [];
+  const fresh: string[] = [];
+  for (const n of stored) {
+    const k = reviewerKey(n);
+    if (k === '' || seen.has(k)) continue;
+    seen.add(k);
+    named.push(n);
+  }
+  for (const n of bodyNamed) {
+    const k = reviewerKey(n);
+    if (k === '' || seen.has(k) || gone.has(k)) continue;
+    seen.add(k);
+    named.push(n);
+    fresh.push(n);
+  }
+  return { named, fresh };
+}
+
+/**
+ * The stored state of a PR's reviewers across its tasks, replayed oldest
+ * first: named (latest row a request) and withdrawn (latest row a withdrawal).
+ */
+export async function reviewerStateFor(
+  projectRoot: string,
+  taskIds: readonly string[],
+  prNumber: number,
+): Promise<{ named: string[]; withdrawn: string[] }> {
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  const rows: ReviewRequestRow[] = [];
+  for (const taskId of taskIds) {
+    for (const entry of await accessor.queryAuditLog({
+      taskIds: [taskId],
+      actions: [REVIEW_REQUEST_ACTION],
+    })) {
+      try {
+        const d = JSON.parse(entry.detailsJson ?? 'null') as Partial<ReviewRequestRow> | null;
+        if (
+          d &&
+          d.prNumber === prNumber &&
+          d.taskId === taskId &&
+          typeof d.reviewer === 'string' &&
+          (d.kind === 'request' || d.kind === 'withdraw') &&
+          typeof d.createdAt === 'string'
+        )
+          rows.push(d as ReviewRequestRow);
+      } catch {
+        // an unreadable row names nobody
+      }
+    }
+  }
+  rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const latest = new Map<string, ReviewRequestRow>();
+  for (const r of rows) latest.set(reviewerKey(r.reviewer), r);
+  const named: string[] = [];
+  const withdrawn: string[] = [];
+  for (const r of latest.values()) (r.kind === 'request' ? named : withdrawn).push(r.reviewer);
+  return { named, withdrawn };
+}

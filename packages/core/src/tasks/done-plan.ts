@@ -25,9 +25,11 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import type {
   AcRow,
+  DataAccessor,
   DoneNextStep,
   DonePlan,
   DonePlanAcMapping,
@@ -39,39 +41,64 @@ import type {
   Task,
   TaskChangeSet,
   VerificationGate,
+  WorktreeIntegrationPlan,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
+import { boundedExecOptions } from '@cleocode/paths';
 import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import { getProjectRoot } from '../paths.js';
-import { readProjectInfoAtDirectorySync } from '../project-scope.js';
+import { readProjectInfoAtDirectorySync, worktreeScope } from '../project-scope.js';
 import { isCiDocumentPath, readCiChecks, readCiSatisfies } from '../release/ci-evidence.js';
-
+import { createOperationExecutionContext } from '../store/background-ops.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import type { AcCoverageResult } from './ac-coverage-gate.js';
 import {
-  changedPathsSinceDefault,
+  cleoConfigSchemaFor,
+  evidenceProjectContext,
+  isCleoConfigOnlyChange,
+  isNonCodeOnlyChange,
   planScopedTestRun,
+  scopedChangedPaths,
   standalonePackage,
 } from './affected-packages.js';
+import { type TaskMergeInfo, taskChangeMergeState } from './affected-scope.js';
+import { type ChangeSetDeps, deriveTaskChangeSet, dirtyTreeBlocker } from './change-set.js';
 import {
-  qaPassedSupersededReason,
-  type TaskMergeInfo,
-  taskChangeMergeState,
-  testsPassedSupersededReason,
-} from './affected-scope.js';
-import { type ChangeSetDeps, deriveTaskChangeSet } from './change-set.js';
+  blockerCodesClearedBy,
+  closureWaiversOf,
+  waivedGatesOf,
+  waivedPrOf,
+} from './closure-waiver.js';
 import {
   checkGateEvidenceMinimumDetailed,
-  classifyEvidenceTask,
+  type classifyEvidenceTask,
   extractTaskAcFilesWithProvenance,
+  taskEvidenceKindReport,
 } from './evidence.js';
-import { extractTypedGates, typedResultStaleReason } from './gate-runner.js';
+import { PROFILE_WAIVED_GATES } from './gate-notes.js';
+import {
+  extractTypedGates,
+  mergedGateVerifyCommand,
+  probeTypedGateCache,
+  type TypedResultDrift,
+  typedGateAdmissionMs,
+  typedResultDrift,
+  typedResultStaleReason,
+} from './gate-runner.js';
+import { gateStaleness } from './gate-staleness.js';
 import { changedTestFiles } from './test-run-binding.js';
 import { captureTreeHash, computeCacheKey, readCacheEntry } from './tool-cache.js';
 import { captureEnvFingerprint, captureResourceEnv } from './tool-cache-env.js';
 import { type ResolvedToolCommand, resolveToolCommand } from './tool-resolver.js';
-import { loadVerificationGatePolicy } from './verification-policy.js';
+import {
+  gateProfileOf,
+  loadVerificationGatePolicy,
+  requiredGatesFor,
+} from './verification-policy.js';
 
 /**
  * Whether `ci:<pr>` can attest both tool gates for this change set (T12634):
@@ -85,7 +112,16 @@ import { loadVerificationGatePolicy } from './verification-policy.js';
 function ciPlannable(storeRoot: string, needsJobs: boolean): boolean {
   const lists = readCiChecks(storeRoot);
   if (!lists.tests?.length || !lists.qa?.length) return false;
-  return !(needsJobs && (!lists.jobs?.tests?.length || !lists.jobs?.qa?.length));
+  return (
+    !needsJobs ||
+    [lists.jobs?.tests, lists.jobs?.qa].every(
+      (jobs) =>
+        jobs &&
+        (Array.isArray(jobs)
+          ? jobs.length > 0
+          : jobs.pullRequest.length > 0 && jobs.push.length > 0),
+    )
+  );
 }
 
 /** Gates `cleo done` derives evidence for; every other required gate is manual. */
@@ -120,7 +156,10 @@ const DONE_PLAN_BLOCKER_ORDER: readonly DonePlanBlockerCode[] = [
   'qa-run-needed',
   'ac-mapping-needed',
   'manual-gate',
+  'gate-not-derivable',
+  'dependency-unresolved',
   'epic-rollup',
+  'cancelled-child-waiver',
   'evidence-refused',
   'completion-refused',
 ];
@@ -135,6 +174,16 @@ export interface DeriveTaskEvidenceOptions {
   satisfies?: readonly string[] | 'all';
   /** Explicit PR (`--pr <n>`). */
   prNumber?: number;
+  /**
+   * The merge sweep records from the PR's `Closes:`/`Refs:` line with
+   * non-author verdicts (T14259, {@link EvidenceValidationContext.reviewedLinkage}).
+   */
+  reviewedLinkage?: boolean;
+  /**
+   * Explicit commit (`--commit <sha>`, T13799): work already on the default
+   * branch that no PR or branch cites; verified by the change-set derivation.
+   */
+  commit?: string;
   /** Injectable change-set I/O (tests). */
   deps?: ChangeSetDeps;
   /** Evidence preview (tests inject; defaults to the write's own validators). */
@@ -151,6 +200,13 @@ export interface DeriveTaskEvidenceOptions {
    * current pass is not yet a blocker (T13655).
    */
   runTyped?: boolean;
+  /** `--no-integrate`: the plan shows the worktree integration as skipped (T14053). */
+  noIntegrate?: boolean;
+  /**
+   * `--waive-cancelled-children "<reason>"`: an epic's cancelled children count
+   * as covered, through the same guard `cleo complete` applies (T14223, T14266).
+   */
+  cancelledChildWaiverReason?: string;
 }
 
 /**
@@ -162,6 +218,25 @@ export type DoneEvidencePreview = (
   taskId: string,
   gateEvidence: Partial<Record<VerificationGate, string | string[]>>,
 ) => Promise<{ ok: true } | { ok: false; code: string; message: string; fix?: string }>;
+
+/** The merge sweep's preview: the default one with the reviewed linkage (T14259). */
+const reviewedPreviewEvidence: DoneEvidencePreview = async (storeRoot, taskId, gateEvidence) => {
+  const { validateGateVerify } = await import('../validation/engine-ops.js');
+  const r = await validateGateVerify(storeRoot, {
+    taskId,
+    gateEvidence,
+    preview: true,
+    reviewedLinkage: true,
+  });
+  return r.success
+    ? { ok: true }
+    : {
+        ok: false,
+        code: r.error.code,
+        message: r.error.message,
+        ...(r.error.fix ? { fix: r.error.fix } : {}),
+      };
+};
 
 /** Default preview: `validateGateVerify` in preview mode (no tool runs, no write). */
 const defaultPreviewEvidence: DoneEvidencePreview = async (storeRoot, taskId, gateEvidence) => {
@@ -180,11 +255,15 @@ const defaultPreviewEvidence: DoneEvidencePreview = async (storeRoot, taskId, ga
 /** `git` read in `cwd`, trimmed; `null` on failure (a non-zero exit included). */
 function gitRead(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync('git', args, {
-      cwd,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    return execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).trim();
   } catch {
     return null;
   }
@@ -197,27 +276,49 @@ function gitRead(cwd: string, args: readonly string[]): string | null {
  * review reproduced a failing test recording testsPassed from the main
  * checkout while `implemented` cited the unchecked-out task branch.
  *
- * - branch: the change-set commit must be the checked-out HEAD (a dirty tree
- *   is already a plan blocker);
- * - pr: the merge commit must be an ancestor of the checked-out HEAD.
+ * - branch: the checked-out HEAD must BE the change-set commit, whatever ref
+ *   holds it (T14059: a clean checkout detached at the task branch's tip
+ *   measures the same tree; a dirty tree is already a plan blocker);
+ * - commit, pr: the landed commit (every merge commit) must be an ancestor of
+ *   the checked-out HEAD, and the checkout must have no uncommitted tracked
+ *   edits; the remedy stashes them, never commits them (T14523).
  */
 function checkoutBlocker(
   taskId: string,
   cs: TaskChangeSet,
   ciSatisfies: boolean,
+  retry: string,
 ): DonePlanBlocker | null {
   const root = cs.executionRoot;
   const head = gitRead(root, ['rev-parse', 'HEAD']);
   const short = (sha: string | null | undefined): string => (sha ?? 'nothing').slice(0, 12);
   if (cs.source === 'branch') {
-    if (cs.headRef === 'HEAD' && head !== null && head === cs.commitSha) return null;
+    if (head !== null && head === cs.commitSha) return null;
     const branch = cs.headRef && cs.headRef !== 'HEAD' ? cs.headRef : `task/${taskId}`;
     return {
       code: 'checkout-required',
       message: `${taskId}'s change is ${short(cs.commitSha)} on ${branch}, but ${root} has ${short(head)} checked out; the tools would measure a different tree than implemented cites.`,
       next: {
-        command: `git -C ${shellQuote(root)} switch ${branch} && cleo done ${taskId}`,
+        command: `git -C ${shellQuote(root)} switch ${branch} && cd ${shellQuote(root)} && ${retry}`,
         why: 'Tests, lint, typecheck and typed gates must run on the commit implemented records.',
+      },
+    };
+  }
+  if (cs.source === 'commit' && cs.commitSha) {
+    // T13799: a landed commit, like a merge, must be in the tested tree.
+    // T14523: and, like the PR source, a clean tree: tracked edits would be
+    // measured as if they were the landed commit.
+    if (
+      head !== null &&
+      gitRead(root, ['merge-base', '--is-ancestor', cs.commitSha, 'HEAD']) !== null
+    )
+      return dirtyTreeBlocker(root, true);
+    return {
+      code: 'checkout-required',
+      message: `${root} has ${short(head)} checked out, which does not contain ${taskId}'s commit ${short(cs.commitSha)}; the tools would measure a tree without the change.`,
+      next: {
+        command: `git -C ${shellQuote(root)} switch --detach ${cs.baseRef ?? cs.commitSha} && cd ${shellQuote(root)} && ${retry}`,
+        why: 'Tests, lint, typecheck and typed gates must run on a tree that holds the commit implemented records.',
       },
     };
   }
@@ -233,7 +334,7 @@ function checkoutBlocker(
       (m) =>
         head === null || gitRead(root, ['merge-base', '--is-ancestor', m.sha, 'HEAD']) === null,
     );
-    if (!missing) return null;
+    if (!missing) return dirtyTreeBlocker(root, true);
     // T13429: intended, not a bug — the tools must measure the MERGED tree
     // (the default branch with the change). A squash- or rebase-merged task
     // branch never contains the merge commit even when its diff is the same,
@@ -247,6 +348,12 @@ function checkoutBlocker(
       missing.sha === cs.mergeCommitSha
         ? ''
         : ` The command switches to PR #${cs.prNumber}'s merge commit ${short(cs.mergeCommitSha)}, which contains it.`;
+    const gitDir = gitRead(root, ['rev-parse', '--absolute-git-dir']);
+    const commonDir = gitRead(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+    const enterTree =
+      gitDir !== null && commonDir !== null && gitDir !== commonDir
+        ? `cd ${shellQuote(root)} && `
+        : '';
     return {
       code: 'checkout-required',
       message:
@@ -257,7 +364,7 @@ function checkoutBlocker(
           ? '; evidence.ciSatisfies is set, so ci:<pr> needs no local run.'
           : '. (Setting evidence.ciSatisfies would let ci:<pr>, the merged CI, stand in.)'),
       next: {
-        command: `${fetch}git -C ${shellQuote(root)} switch --detach ${cs.mergeCommitSha} && cleo done ${taskId}`,
+        command: `${fetch}git -C ${shellQuote(root)} switch --detach ${cs.mergeCommitSha} && ${enterTree}${retry}`,
         why: 'Tests, lint, typecheck and typed gates must run on a tree containing the merged change.',
       },
     };
@@ -281,27 +388,29 @@ async function readinessBlockers(input: {
   storeRoot: string;
   changeSet: TaskChangeSet;
   needsTree: boolean;
+  retry: string;
   gates: readonly DonePlanGate[];
   additionalImplemented: readonly string[];
   blocked: boolean;
   preview: DoneEvidencePreview;
 }): Promise<DonePlanBlocker[]> {
-  const { taskId, changeSet: cs } = input;
+  const { taskId, changeSet: cs, retry } = input;
   if (input.needsTree) {
+    // A stale task worktree needs the merged checkout, not just a change of directory.
+    const checkout = checkoutBlocker(taskId, cs, readCiSatisfies(input.storeRoot), retry);
+    if (checkout) return [checkout];
     if (cs.rootSource === 'task-worktree') {
       return [
         {
           code: 'run-from-worktree',
           message: `${taskId}'s work is in its worktree ${cs.executionRoot}; tools must run in that tree.`,
           next: {
-            command: `cd ${shellQuote(cs.executionRoot)} && cleo done ${taskId}`,
+            command: `cd ${shellQuote(cs.executionRoot)} && ${retry}`,
             why: 'Evidence tools measure the invocation tree; run cleo done from the task worktree.',
           },
         },
       ];
     }
-    const checkout = checkoutBlocker(taskId, cs, readCiSatisfies(input.storeRoot));
-    if (checkout) return [checkout];
   }
   const pending = input.gates.filter((g) => !g.passed && g.evidence !== null);
   if (input.blocked || pending.length === 0) return [];
@@ -326,15 +435,7 @@ async function readinessBlockers(input: {
   ];
 }
 
-/**
- * POSIX single-quote a shell word (bare when it is already safe).
- *
- * @param word - Word to quote.
- * @returns A string the shell reads back as exactly `word`.
- */
-export function shellQuote(word: string): string {
-  return /^[A-Za-z0-9_./:@%+=,-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
-}
+export { shellQuote };
 
 function step(command: string, why: string): DoneNextStep {
   return { command, why };
@@ -361,7 +462,10 @@ async function planToolRun(
 ): Promise<DonePlanToolRun> {
   const resolution = override
     ? { ok: true as const, command: override }
-    : resolveToolCommand(tool, storeRoot);
+    : resolveToolCommand(tool, storeRoot, {
+        executionRoot: root,
+        projectContext: evidenceProjectContext(storeRoot, root),
+      });
   if (!resolution.ok) {
     return {
       tool,
@@ -405,12 +509,20 @@ function normaliseRepoPath(path: string): string {
   return path.replace(/^\.\//, '').replace(/\/+$/, '');
 }
 
-/** Stored typed-gate results, aligned with criteria by acceptance index. */
-function planTypedGates(
+/**
+ * Stored typed-gate results, aligned with criteria by acceptance index.
+ *
+ * T14063: a stored pass is checked the way `cleo complete` checks it, inputs
+ * and environment included ({@link typedResultDrift}), from the tree the plan
+ * tells the caller to complete in. A pass completion would refuse is
+ * `not-run`, with completion's reason and the re-bind command.
+ */
+async function planTypedGates(
   task: Task,
   rows: readonly AcRow[],
   storeRoot: string,
-): DonePlanTypedGate[] {
+  runFrom: string,
+): Promise<DonePlanTypedGate[]> {
   const results = task.verification?.gateResults ?? [];
   const projectRoot = resolve(storeRoot);
   const projectId = readProjectInfoAtDirectorySync(
@@ -418,7 +530,8 @@ function planTypedGates(
     join(projectRoot, '.cleo'),
   ).projectId;
   const owner = projectId ? { projectId, projectRoot } : undefined;
-  return extractTypedGates(task.acceptance ?? []).map(({ gate, originalIndex }) => {
+  const typed = extractTypedGates(task.acceptance ?? []);
+  const planned = typed.map(({ gate, originalIndex }) => {
     const stored = results.find((r) => r.index === originalIndex);
     const row = rows[originalIndex];
     // A pass `cleo complete` would refuse as stale (an older criterion or gate
@@ -427,19 +540,127 @@ function planTypedGates(
     const stale =
       stored?.result === 'pass' &&
       (row === undefined || typedResultStaleReason(stored, task, gate, row, owner) !== null);
+    // T13752: an `error` is no verdict (a cache-only write found no cached
+    // pass, or the run did not finish), so it never reads as "last failed".
     const status: DonePlanTypedGate['status'] =
-      stored === undefined || stored.result === 'skipped' || stale
+      stored === undefined || stored.result === 'skipped' || stored.result === 'error' || stale
         ? 'not-run'
         : stored.result === 'pass'
           ? 'pass'
           : 'fail';
-    return {
+    const entry: DonePlanTypedGate = {
       alias: `AC${row?.ordinal ?? originalIndex + 1}`,
       kind: gate.kind,
       ...(gate.req ? { req: gate.req } : {}),
       status,
     };
+    return { entry, originalIndex };
   });
+  const drift = planned.some(({ entry }) => entry.status === 'pass')
+    ? await planTypedDrift(task, rows, projectRoot, projectId, runFrom)
+    : new Map<number, TypedResultDrift>();
+  const checked = planned.map(({ entry, originalIndex }) => {
+    const refused = entry.status === 'pass' ? drift.get(originalIndex) : undefined;
+    return {
+      entry: refused ? { ...entry, status: 'not-run' as const, ...refused } : entry,
+      originalIndex,
+    };
+  });
+  return planTypedCache(task, typed, checked, projectRoot, projectId);
+}
+
+/**
+ * T14138: a typed gate with nothing stored may still have a pass that `cleo
+ * verify --run` cached, which the next evidence write binds without running
+ * it. Probe the cache read-only for each such gate: a hit is `cached`; a miss
+ * names the key part that moved, when a recent entry explains it.
+ */
+async function planTypedCache(
+  task: Task,
+  typed: ReturnType<typeof extractTypedGates>,
+  checked: ReadonlyArray<{ entry: DonePlanTypedGate; originalIndex: number }>,
+  projectRoot: string,
+  projectId: string | undefined,
+): Promise<DonePlanTypedGate[]> {
+  const open = checked.filter(
+    ({ entry }) =>
+      entry.status === 'not-run' && (!entry.reason || worktreeScope.getStore()?.typedGateCommit),
+  );
+  if (open.length === 0 || !projectId) return checked.map(({ entry }) => entry);
+  const execution = createOperationExecutionContext(
+    {
+      projectId,
+      projectRoot,
+      actor: process.env.CLEO_AGENT_ID ?? 'cleo',
+      operation: 'tasks.done.plan',
+      idempotencyKey: `${task.id}:${randomUUID()}`,
+    },
+    {
+      budgetMs: typedGateAdmissionMs(open.map(({ originalIndex }) => gateAt(typed, originalIndex))),
+    },
+  );
+  const probed = new Map<number, DonePlanTypedGate>();
+  try {
+    for (const { entry, originalIndex } of open) {
+      const probe = await probeTypedGateCache(task, gateAt(typed, originalIndex), execution);
+      if (probe.status === 'hit') {
+        const { reason: _reason, fix: _fix, cacheMiss: _miss, ...current } = entry;
+        probed.set(originalIndex, { ...current, status: 'cached', cachedAt: probe.cachedAt });
+      } else if (probe.status === 'miss' && probe.why)
+        probed.set(originalIndex, { ...entry, cacheMiss: probe.why });
+    }
+  } catch {
+    // A probe is advisory: a failure leaves the gate `not-run`, as before.
+  } finally {
+    execution.close();
+  }
+  return checked.map(({ entry, originalIndex }) => probed.get(originalIndex) ?? entry);
+}
+
+/** The typed gate at a criterion index of {@link extractTypedGates}' result. */
+function gateAt(typed: ReturnType<typeof extractTypedGates>, originalIndex: number) {
+  return typed.find((t) => t.originalIndex === originalIndex)!.gate;
+}
+
+/**
+ * Completion's typed input revalidation, run for the plan under its own
+ * budget (T14063). A refusal that is not per gate (no project identity,
+ * criteria out of step) applies to every stored pass, as it would at completion.
+ */
+async function planTypedDrift(
+  task: Task,
+  rows: readonly AcRow[],
+  projectRoot: string,
+  projectId: string | undefined,
+  runFrom: string,
+): Promise<Map<number, TypedResultDrift>> {
+  const everyPass = (reason: string): Map<number, TypedResultDrift> =>
+    new Map(
+      (task.verification?.gateResults ?? [])
+        .filter((r) => r.result === 'pass')
+        .map((r) => [r.index, { reason }]),
+    );
+  if (!projectId) return everyPass('cannot be revalidated: the project has no stable identity');
+  const gates = extractTypedGates(task.acceptance ?? []).map(({ gate }) => gate);
+  const execution = createOperationExecutionContext(
+    {
+      projectId,
+      projectRoot,
+      actor: process.env.CLEO_AGENT_ID ?? 'cleo',
+      operation: 'tasks.done.plan',
+      idempotencyKey: `${task.id}:${randomUUID()}`,
+    },
+    { budgetMs: typedGateAdmissionMs(gates) },
+  );
+  try {
+    return await typedResultDrift(task, rows, { projectRoot, execution }, runFrom);
+  } catch (error) {
+    return everyPass(
+      `cannot be revalidated: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  } finally {
+    execution.close();
+  }
 }
 
 /** Criterion IDs already linked by recorded gate evidence. */
@@ -452,9 +673,45 @@ function recordedCriteria(task: Task): Set<string> {
 }
 
 /**
+ * The AC coverage `cleo complete` reads (T14198, T14209): computed through the
+ * shared {@link completionCoverageAccessor}, so the plan and complete count the
+ * same criteria (advisory typed gates excluded) and the same live bindings.
+ */
+async function completionCoverage(
+  task: Pick<Task, 'id' | 'acceptance'>,
+  accessor: Pick<DataAccessor, 'getAcRows' | 'getAcBindings' | 'getChildren' | 'loadSingleTask'>,
+  options: { coverCancelledChildren?: boolean } = {},
+): Promise<AcCoverageResult> {
+  const { computeAcCoverage } = await import('./ac-coverage-gate.js');
+  const { completionCoverageAccessor } = await import('./ac-table.js');
+  return computeAcCoverage(
+    task.id,
+    completionCoverageAccessor(task, accessor, (id) => accessor.loadSingleTask(id)),
+    options,
+  );
+}
+
+/**
+ * Criterion IDs a live (non-stale) evidence binding already covers, as
+ * `cleo complete` counts them (T14209): a per-criterion receipt
+ * (`cleo verify --criterion`) or an earlier gate write. Such a criterion needs
+ * no `--satisfies`; naming it would bind it to this change's code as well.
+ */
+async function boundCriteria(
+  task: Task,
+  rows: readonly AcRow[],
+  accessor: Pick<DataAccessor, 'getAcRows' | 'getAcBindings' | 'getChildren' | 'loadSingleTask'>,
+): Promise<Set<string>> {
+  const coverage = await completionCoverage(task, accessor);
+  const unbound = new Set(coverage.ok ? [] : coverage.unsatisfied.map((u) => u.acId));
+  return new Set(rows.map((row) => row.id).filter((id) => !unbound.has(id)));
+}
+
+/**
  * Map each criterion conservatively. Keyword matching is deliberately absent:
  * a criterion is linked only by a stored passing typed gate, by every path it
- * names being in the change set, by prior recorded evidence, or by the agent.
+ * names being in the change set, by prior recorded evidence or a live binding,
+ * or by the agent.
  */
 function mapCriteria(
   task: Task,
@@ -463,11 +720,17 @@ function mapCriteria(
   changeSet: TaskChangeSet,
   pending: readonly VerificationGate[],
   satisfies: readonly string[] | 'all' | undefined,
+  bound: ReadonlySet<string>,
+  runTyped = false,
 ): DonePlanAcMapping[] {
   const recorded = recordedCriteria(task);
   const changed = new Set(changeSet.files.map(normaliseRepoPath));
   const writable = (gates: VerificationGate[]): VerificationGate[] =>
     gates.filter((g) => pending.includes(g));
+  const typedAliases = new Set(typedGates.map((g) => g.alias));
+  // T13799: when every criterion is a typed gate (a REQ-only task), those gates
+  // are the task's whole definition, so the change and its QA serve them too.
+  const onlyTyped = rows.length > 0 && rows.every((r) => typedAliases.has(`AC${r.ordinal}`));
   return rows.map((row) => {
     const alias = `AC${row.ordinal}`;
     const base = { alias, id: row.id, text: row.text };
@@ -475,8 +738,17 @@ function mapCriteria(
       const gates = writable([...EVIDENCE_GATES]);
       return { ...base, mapped: true, gates, basis: 'agent' };
     }
-    if (typedGates.some((g) => g.alias === alias && g.status === 'pass')) {
-      return { ...base, mapped: true, gates: writable(['testsPassed']), basis: 'typed-gate' };
+    // T13799: with --run-typed, cleo done runs a not-yet-run typed gate before
+    // the write and refuses on failure, so its criterion links to that run.
+    if (
+      typedGates.some(
+        (g) =>
+          g.alias === alias &&
+          (g.status === 'pass' || g.status === 'cached' || (runTyped && g.status === 'not-run')),
+      )
+    ) {
+      const gates = writable(onlyTyped ? [...EVIDENCE_GATES] : ['testsPassed']);
+      return { ...base, mapped: true, gates, basis: 'typed-gate' };
     }
     const named = extractTaskAcFilesWithProvenance({ acceptance: [row.text] }).files ?? [];
     if (named.length > 0 && named.every((path) => changed.has(normaliseRepoPath(path)))) {
@@ -488,7 +760,8 @@ function mapCriteria(
         files: named,
       };
     }
-    if (recorded.has(row.id)) return { ...base, mapped: true, gates: [], basis: 'recorded' };
+    if (recorded.has(row.id) || bound.has(row.id))
+      return { ...base, mapped: true, gates: [], basis: 'recorded' };
     return {
       ...base,
       mapped: false,
@@ -505,13 +778,20 @@ function toolGateEvidence(
   runs: readonly DonePlanToolRun[],
   decisionOnly: boolean,
   ciPr: string | null,
+  nonCode: boolean,
+  cleoConfig: boolean,
+  configSuffix = '',
 ): string | null {
   if (decisionOnly) return 'note:decision-only implementation, no code changed';
   if (ciPr !== null) return `ci:${ciPr}`;
+  // T13758: CLEO validates the changed CLEO config against its schema at verify.
+  if (cleoConfig) return 'tool:config-schema';
+  // T13745: validates as not applicable (no test reads the change); runs nothing.
+  if (nonCode && gate === 'testsPassed') return 'tool:test';
   const atoms = runs
     .filter((r) => r.gate === gate && r.cache !== 'unresolved')
     .map((r) => `tool:${r.tool}`);
-  return atoms.length > 0 ? atoms.join(';') : null;
+  return atoms.length > 0 ? `${atoms.join(';')}${configSuffix}` : null;
 }
 
 /** Blockers from tool runs and typed gates, before any AC question. */
@@ -522,6 +802,7 @@ function toolAndTypedGateBlockers(
   typedGates: readonly DonePlanTypedGate[],
   root: string,
   runTyped: boolean,
+  retry: string,
 ): DonePlanBlocker[] {
   const out: DonePlanBlocker[] = [];
   for (const run of runs) {
@@ -534,6 +815,7 @@ function toolAndTypedGateBlockers(
           `Re-detect the toolchain, or declare the ${run.tool} command in .cleo/project-context.json, so ${run.gate} has a real result.`,
         ),
         cause: 'E_EVIDENCE_TOOL_UNAVAILABLE',
+        gate: run.gate,
       });
     } else if (run.cache === 'fresh-fail') {
       out.push({
@@ -544,6 +826,7 @@ function toolAndTypedGateBlockers(
           `Fix the failures ${run.tool} reports.`,
         ),
         cause: 'E_EVIDENCE_TOOL_FAILED',
+        gate: run.gate,
       });
     }
   }
@@ -557,11 +840,16 @@ function toolAndTypedGateBlockers(
           `cleo verify ${taskId} --gate ${gate} --evidence 'test-run:<vitest-json-report>'`,
           'A code task cannot pass on the absence of a toolchain.',
         ),
+        gate,
       });
     }
   }
   for (const typed of typedGates) {
     const label = `Typed gate ${typed.alias} (${typed.kind}${typed.req ? ` ${typed.req}` : ''})`;
+    const mergeCommit = worktreeScope.getStore()?.typedGateCommit;
+    const mergedRun = mergeCommit
+      ? mergedGateVerifyCommand(taskId, root, mergeCommit, typed.req)
+      : undefined;
     if (typed.status === 'fail') {
       out.push({
         code: 'typed-gate-failed',
@@ -574,13 +862,28 @@ function toolAndTypedGateBlockers(
     } else if (typed.status === 'not-run' && !runTyped) {
       // T13655: completion refuses a typed gate with no current bound pass
       // (never run, or stale), so the plan must not call the task ready.
+      // T14063: a stored pass completion would refuse names completion's
+      // reason and the command that re-binds it.
       out.push({
         code: 'typed-gate-not-run',
-        message: `${label} has no current passing result; cleo complete refuses it until it passes.`,
-        next: step(
-          `cleo verify ${taskId} --run && cleo done ${taskId}`,
-          'cleo done executes no typed gate: run them with cleo verify --run (it caches each pass), or pass --run-typed.',
-        ),
+        message: typed.reason
+          ? `${label}'s stored pass would be refused by cleo complete: ${typed.reason}.`
+          : `${label} has no current passing result; cleo complete refuses it until it passes.` +
+            (typed.cacheMiss ? ` Its cached pass does not match: ${typed.cacheMiss}` : ''),
+        next: mergedRun
+          ? step(
+              mergedRun,
+              'Run this requirement on the merge tree in a clean checkout; any checkout of this project may cache the pass.',
+            )
+          : typed.fix
+            ? step(
+                typed.fix,
+                'Re-binds the typed result in this tree and environment; only typed gates with no current pass run again.',
+              )
+            : step(
+                `cleo verify ${taskId} --run && ${retry}`,
+                'cleo done executes no typed gate: run them with cleo verify --run (it caches each pass), or pass --run-typed.',
+              ),
       });
     }
   }
@@ -589,11 +892,85 @@ function toolAndTypedGateBlockers(
 
 /**
  * The changed test files of a standalone (non-workspace) project, or none in
- * a workspace, outside git, or with no test file changed (T13403).
+ * a workspace, outside git, or with no test file changed (T13403). Read from
+ * the task's change set only, never the working tree (T13917: a shared dirty
+ * checkout handed a record-only task 18 unrelated tests).
  */
-function standaloneChangedTests(root: string): string[] {
+function standaloneChangedTests(root: string, files: readonly string[]): string[] {
   if (standalonePackage(root) === null) return [];
-  return changedTestFiles(root, changedPathsSinceDefault(root) ?? []);
+  return changedTestFiles(root, files);
+}
+
+/**
+ * The blocker for a task with no change set (T13917). A non-code task
+ * (research, documentation) is closed by its document or decision, never by
+ * a new branch; a code task may still be record-only, so both routes are
+ * named. A code task that already has attached documents or linked decisions
+ * is told why they do not count and which gate profile makes them count
+ * (T14180), never to attach them again.
+ */
+function noChangeSetBlocker(
+  task: Task,
+  kind: ReturnType<typeof classifyEvidenceTask>,
+  records: Pick<TaskChangeSet, 'docs' | 'decisions'>,
+): DonePlanBlocker {
+  const id = task.id;
+  const profileWhy =
+    'A gate profile (profile:ops, profile:decision, profile:census or profile:audit) marks a task ' +
+    'that changed no code: it owes the non-code gates, implemented binds as decision:<id> with a note ' +
+    `or its document, and no test, lint or typecheck applies. If ${id} did change code, commit it on task/${id} (or pass --pr <n>).`;
+  if (kind === 'code' && (records.docs.length > 0 || records.decisions.length > 0)) {
+    const found = [
+      ...(records.docs.length > 0
+        ? [
+            `attached document${records.docs.length === 1 ? '' : 's'} ${records.docs.map((d) => d.slug ?? d.id.slice(0, 12)).join(', ')}`,
+          ]
+        : []),
+      ...(records.decisions.length > 0
+        ? [
+            `linked decision${records.decisions.length === 1 ? '' : 's'} ${records.decisions.join(', ')}`,
+          ]
+        : []),
+    ].join(' and ');
+    return {
+      code: 'no-change-set',
+      message:
+        `No merged PR, task branch or commit references ${id}. It has ${found}, but ${id} is ` +
+        `classed as code (kind ${task.kind ?? 'work'}, no gate profile), and a code task is implemented by a ` +
+        'commit or PR, so those records do not prove it.',
+      next: step(`cleo update ${id} --add-labels profile:ops`, profileWhy),
+    };
+  }
+  const record =
+    `cleo docs add ${id} <file> --type ${kind === 'research' ? 'research' : 'note'} --slug <kebab>` +
+    ` (or: cleo memory decision-store --decision "<what>" --rationale "<why>" --linked-task ${id})`;
+  if (kind !== 'code') {
+    return {
+      code: 'no-change-set',
+      message:
+        `${id} is a ${kind} task with no attached document or linked decision, and its evidence ` +
+        'is that document or decision: no test, lint or typecheck applies.',
+      next: step(
+        record,
+        kind === 'research'
+          ? 'implemented then binds as files:<doc> or decision:<id>, the only gate a research task needs (verification.requiredGatesByKind).'
+          : 'implemented and documented then bind as files:<doc>, the gates a documentation task needs (verification.requiredGatesByKind).',
+      ),
+    };
+  }
+  return {
+    code: 'no-change-set',
+    message:
+      `No merged PR, task branch or attached document references ${id}. If ${id} changed code, ` +
+      `commit it on task/${id} (or pass --pr <n>); if it changed none, attach its record or link a ` +
+      `decision and declare a gate profile (cleo update ${id} --add-labels profile:ops).`,
+    next: step(
+      `git switch -c task/${id}`,
+      `Or, for a task with no code change: ${record}, then cleo update ${id} --add-labels profile:ops ` +
+        '(or profile:decision, profile:census, profile:audit); a documentation task declares its documents ' +
+        `(cleo update ${id} --files <doc paths>). cleo done never plans tests or lint from the working tree.`,
+    ),
+  };
 }
 
 /** The step that binds a targeted run of a standalone project's changed tests (T13403). */
@@ -601,15 +978,17 @@ function testRunNeededBlocker(
   taskId: string,
   gate: VerificationGate,
   files: readonly string[],
+  configSuffix = '',
 ): DonePlanBlocker {
   const named = `${files.slice(0, 5).join(' ')}${files.length > 5 ? ` … (${files.length} files)` : ''}`;
   return {
     code: 'test-run-needed',
+    gate,
     message:
       `${gate}: this single-package project's tool:test would run the whole suite. Run the ` +
       `changed test file(s) ${named} with a JSON reporter and record the report as test-run:.`,
     next: step(
-      `cleo verify ${taskId} --gate ${gate} --evidence 'test-run:<vitest-json-report>'`,
+      `cleo verify ${taskId} --gate ${gate} --evidence 'test-run:<vitest-json-report>${configSuffix}'`,
       'Write the report to a gitignored path (vitest run <files> --reporter=json ' +
         '--outputFile=<path>; jest <files> --json --outputFile=<path>); it must pass every ' +
         'changed test file. tool:test (the whole suite) also satisfies the gate.',
@@ -629,18 +1008,25 @@ function wholeSuiteRefusedBlocker(
   scopeReason: string | null,
   supersededReason: string | null,
   ciUsable: boolean,
+  configSuffix = '',
 ): DonePlanBlocker {
   return {
     code: 'test-run-needed',
+    gate,
     message:
       `${gate}: the only test run cleo done could plan is the whole suite ` +
       `(${scopeReason ?? 'the affected scope does not apply'}), and cleo done never runs a whole suite on its own.` +
       (supersededReason ? ` ${supersededReason}` : ''),
     next: step(
-      `cleo verify ${taskId} --gate ${gate} --evidence 'test-run:<vitest-json-report>'`,
+      `cleo verify ${taskId} --gate ${gate} --evidence 'test-run:<vitest-json-report>${configSuffix}'`,
       'Run the tests that cover the change with a JSON reporter (vitest run <files> --reporter=json ' +
         '--outputFile=<path>) and record the report' +
-        (ciUsable ? ", or ci:<pr> once the merged PR's CI is green" : '') +
+        (ciUsable
+          ? ", or ci:<pr> once the merged PR's CI is green"
+          : // T13745: a change outside every package (root config) has no targeted
+            // run; merged CI is its honest route (T14260: a filter skip of the
+            // gate jobs stands in outside the package code roots).
+            ', or ci:<pr> once the PR merges if you set evidence.ciSatisfies and evidence.ciChecks') +
         ', or declare testing.affectedCommand in .cleo/project-context.json so cleo done can plan a ' +
         'scoped tool:test-affected. A full run is your explicit choice: cleo verify --gate testsPassed --evidence tool:test.',
     ),
@@ -653,22 +1039,26 @@ function wholeSuiteRefusedBlocker(
  */
 function qaRunNeededBlocker(
   taskId: string,
-  root: string,
+  files: readonly string[],
   checks: readonly string[],
+  subject = 'this single-package project',
+  configSuffix = '',
 ): DonePlanBlocker {
   const dirs = [
     ...new Set(
-      (changedPathsSinceDefault(root) ?? [])
+      // T13917: the task's change set, never the whole working tree.
+      files
         .filter((p) => !isCiDocumentPath(p))
         .map((p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '.')),
     ),
   ].sort();
   const roots = `${dirs.slice(0, 5).join(' ')}${dirs.length > 5 ? ` … (${dirs.length} dirs)` : ''}`;
-  const atoms = checks.map((c) => `qa-run:<${c}-receipt.json>`).join(';');
+  const atoms = `${checks.map((c) => `qa-run:<${c}-receipt.json>`).join(';')}${configSuffix}`;
   return {
     code: 'qa-run-needed',
+    gate: 'qaPassed',
     message:
-      `qaPassed: this single-package project has no recorded ${checks.join(' or ')} result for ` +
+      `qaPassed: ${subject} has no recorded ${checks.join(' or ')} result for ` +
       `the current tree, and tool:${checks[0]} would check the whole project. Run ` +
       `${checks.join(' and ')} over the changed roots (${roots || 'none'}) and record a qa-run receipt for each.`,
     next: step(
@@ -709,6 +1099,106 @@ function acMappingBlocker(
   };
 }
 
+/**
+ * The blocker for criteria `cleo complete` would refuse as unbound
+ * (E_INTERNAL_AC_COVERAGE_INCOMPLETE) when every required gate is already
+ * recorded (T14198): no write is planned, so `--satisfies` alone binds
+ * nothing. It reads the same coverage `cleo complete` checks and names the
+ * re-verify that binds each criterion to the work that proves it.
+ */
+async function unboundCriteriaBlocker(
+  task: Pick<Task, 'id' | 'acceptance'>,
+  accessor: Pick<DataAccessor, 'getAcRows' | 'getAcBindings' | 'getChildren' | 'loadSingleTask'>,
+  implementedEvidence: string | null,
+): Promise<DonePlanBlocker | null> {
+  const taskId = task.id;
+  const coverage = await completionCoverage(task, accessor);
+  if (coverage.ok) return null;
+  const unbound = coverage.unsatisfied.filter((u) => u.childTaskId === undefined);
+  if (unbound.length === 0) return null;
+  const aliases = unbound.map((u) => u.alias);
+  const links = aliases.map((alias) => `satisfies:${taskId}#${alias}`).join(';');
+  const evidence = `${implementedEvidence ?? '<the recorded implemented atoms>'};${links}`;
+  return {
+    code: 'ac-mapping-needed',
+    message:
+      `${aliases.join(', ')} ${aliases.length === 1 ? 'has' : 'have'} no evidence binding, and every ` +
+      `required gate is already recorded, so no write here binds ${aliases.length === 1 ? 'it' : 'them'} and ` +
+      'cleo complete would refuse (E_INTERNAL_AC_COVERAGE_INCOMPLETE). Re-record implemented with ' +
+      `${aliases.length === 1 ? 'its link' : 'their links'}.`,
+    next: step(
+      `cleo verify ${taskId} --gate implemented --evidence ${shellQuote(evidence)}`,
+      'Binds each criterion to the recorded work that proves it; then cleo complete.',
+    ),
+    cause: 'E_EVIDENCE_CONTENT_MISMATCH',
+  };
+}
+
+/**
+ * A required evidence gate that is neither passed nor planned (T14036): no
+ * evidence derives for it and no other blocker names it, so `cleo complete`
+ * would refuse while the plan said ready. A gate whose recorded pass no longer
+ * stands (T14037) says why.
+ */
+function gateNotDerivableBlockers(
+  taskId: string,
+  gates: readonly DonePlanGate[],
+  planned: readonly DonePlanBlocker[],
+  changeSet: TaskChangeSet,
+  staleReason: (gate: VerificationGate) => string | null,
+): DonePlanBlocker[] {
+  return gates
+    .filter(
+      (g) =>
+        g.required &&
+        !g.passed &&
+        g.evidence === null &&
+        EVIDENCE_GATES.includes(g.gate) &&
+        !planned.some((b) => b.gate === g.gate) &&
+        // A change-set blocker already says why implemented, or anything with
+        // no change set at all, does not derive.
+        !(g.gate === 'implemented' && changeSet.blockers.length > 0) &&
+        changeSet.source !== 'none',
+    )
+    .map((g) => {
+      const stale = staleReason(g.gate);
+      return {
+        code: 'gate-not-derivable' as const,
+        gate: g.gate,
+        message:
+          `${g.gate} is required and ${stale ? `its recorded evidence no longer stands (${stale})` : 'not passed'}, ` +
+          'and cleo done cannot derive evidence for it here, so cleo complete would refuse.',
+        next: step(
+          `cleo verify ${taskId} --gate ${g.gate} --evidence '<atoms>'`,
+          checkGateEvidenceMinimumDetailed(g.gate, [])?.message ?? `Record ${g.gate} evidence.`,
+        ),
+      };
+    });
+}
+
+/**
+ * A `depends` edge to a task that is not terminal (T14036): `cleo complete`
+ * refuses it with the same rule ({@link TERMINAL_TASK_STATUSES}); a dependency
+ * that no longer exists never blocks.
+ */
+async function dependencyBlockers(
+  task: Task,
+  accessor: Pick<DataAccessor, 'loadTasks'>,
+): Promise<DonePlanBlocker[]> {
+  if (!task.depends?.length) return [];
+  return (await accessor.loadTasks(task.depends))
+    .filter((d) => !TERMINAL_TASK_STATUSES.has(d.status))
+    .map((d) => ({
+      code: 'dependency-unresolved' as const,
+      message: `${task.id} depends on ${d.id} (${d.status}), which is not done; cleo complete refuses until it is.`,
+      next: step(
+        `cleo complete ${d.id}`,
+        `Or, when the edge is stale, drop it (cleo update ${task.id} --remove-depends ${d.id}) or ` +
+          `record an audited override (cleo complete ${task.id} --waive-depends "<reason>").`,
+      ),
+    }));
+}
+
 /** Required gates `cleo done` cannot derive (documented, securityPassed, …). */
 function manualGateBlockers(taskId: string, gates: readonly DonePlanGate[]): DonePlanBlocker[] {
   return gates
@@ -736,12 +1226,77 @@ function withSatisfies(
   return [evidence, ...links].join(';');
 }
 
-function epicPlan(task: Task, storeRoot: string): DonePlan {
-  const blocker: DonePlanBlocker = {
-    code: 'epic-rollup',
-    message: `${task.id} is an epic; it completes through its children, not through derived evidence.`,
-    next: step(`cleo complete ${task.id}`, 'Epic completion uses the existing child rollup.'),
-  };
+/**
+ * An epic's plan (T14073): it completes through `cleo complete`, never through
+ * derived evidence. Its "Complete child" criteria are covered by the done
+ * children ({@link computeAcCoverage}); the plan names what `cleo complete`
+ * would still refuse: an unfinished child, or a criterion with no evidence and
+ * the `cleo verify` write that binds it.
+ */
+async function epicPlan(
+  task: Task,
+  storeRoot: string,
+  accessor: Pick<DataAccessor, 'getAcRows' | 'getAcBindings' | 'getChildren' | 'loadSingleTask'>,
+  cancelledChildWaiverReason: string | undefined,
+): Promise<DonePlan> {
+  // T14223 / T14266: the same cancelled-child guard `cleo complete` applies.
+  const { decideCancelledChildWaiver, replacedCancelledChildIds } = await import(
+    './cancelled-child-waiver.js'
+  );
+  const epicChildren = await accessor.getChildren(task.id);
+  // T14267 (D11229): a superseded or duplicate child whose replacement is done.
+  const waiver = decideCancelledChildWaiver(
+    task.id,
+    epicChildren,
+    cancelledChildWaiverReason,
+    'done',
+    await replacedCancelledChildIds(epicChildren, (id) => accessor.loadSingleTask(id)),
+  );
+  const coverage = await completionCoverage(task, accessor, {
+    coverCancelledChildren: waiver.waiverReason !== undefined,
+  });
+  const unbound = coverage.ok ? [] : coverage.unsatisfied;
+  const cancelled = new Set(waiver.cancelledChildIds);
+  const children = unbound.flatMap((u) =>
+    u.childTaskId && !cancelled.has(u.childTaskId) ? [u.childTaskId] : [],
+  );
+  const criteria = unbound.filter((u) => u.childTaskId === undefined);
+  const bind = criteria.map(
+    (u) =>
+      `cleo verify ${task.id} --gate implemented --evidence 'pr:<n>;files:<changed paths>;satisfies:${task.id}#${u.alias}'`,
+  );
+  const waiverFlag =
+    waiver.waiverReason !== undefined
+      ? ` --waive-cancelled-children ${JSON.stringify(waiver.waiverReason)}`
+      : '';
+  const complete = `cleo complete ${task.id}${waiverFlag}`;
+  const blocker: DonePlanBlocker | null =
+    unbound.length === 0 && waiver.allowed
+      ? null
+      : children.length > 0
+        ? {
+            code: 'epic-rollup',
+            message: `${task.id} is an epic; it completes through its children, and ${children.join(', ')} ${children.length === 1 ? 'is' : 'are'} not done.`,
+            next: step(`cleo show ${children[0]}`, 'Finish every child before the epic.'),
+          }
+        : !waiver.allowed
+          ? {
+              // T14426: the rollup settles a cancelled child; only the waiver remains.
+              code: 'cancelled-child-waiver',
+              message: `${task.id} is an epic; ${waiver.message ?? ''}`,
+              next: step(
+                `cleo done ${task.id} --waive-cancelled-children "<reason>"`,
+                'A cancelled child is settled but undelivered: waive it (audited) or replace it with a done child.',
+              ),
+            }
+          : {
+              code: 'epic-rollup',
+              message: `${task.id} is an epic; its children cover their own criteria, but cleo complete needs evidence for ${criteria.map((u) => u.alias).join(', ')}.`,
+              next: step(
+                bind[0] ?? complete,
+                'Bind each criterion to the merged work that proves it, then cleo complete.',
+              ),
+            };
   return {
     taskId: task.id,
     runFrom: storeRoot,
@@ -763,10 +1318,13 @@ function epicPlan(task: Task, storeRoot: string): DonePlan {
     typedGates: [],
     acMapping: [],
     needsSatisfies: [],
-    blockers: [blocker],
-    commands: [],
-    ready: false,
-    next: blocker.next,
+    blockers: blocker ? [blocker] : [],
+    commands: blocker ? (criteria.length > 0 ? bind : []) : [complete],
+    // T14223: a covered epic (children done, cancelled ones waived) completes through done.
+    ready: blocker === null,
+    next: blocker
+      ? blocker.next
+      : step(complete, 'Every child is settled and every criterion is covered.'),
   };
 }
 
@@ -781,6 +1339,7 @@ function normaliseSatisfies(
   const known = new Set(rows.map((r) => `AC${r.ordinal}`));
   const unknown = aliases.filter((a) => !known.has(a));
   if (unknown.length > 0) {
+    // @sync-invariant task.ac.integrity a --satisfies alias must name one of the task's criteria; an unknown one is refused before any binding is written
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
       `--satisfies names criteria ${taskId} does not have: ${unknown.join(', ')}`,
@@ -815,20 +1374,62 @@ export async function deriveTaskEvidence(
   const accessor = await getTaskAccessor(storeRoot);
   const task = await accessor.loadSingleTask(taskId);
   if (!task) {
+    // @sync-invariant none:input-shape planning an unknown task is refused before anything is written
     throw new CleoError(ExitCode.NOT_FOUND, `Task ${taskId} not found`, {
       fix: `cleo find "${taskId}"`,
     });
   }
-  if (task.type === 'epic') return epicPlan(task, storeRoot);
+  // T14053: what completion will do with the worktree branch, from local refs.
+  const integration = await planCompletionIntegration(taskId, storeRoot, opts.noIntegrate);
+  if (task.type === 'epic')
+    return {
+      ...(await epicPlan(task, storeRoot, accessor, opts.cancelledChildWaiverReason)),
+      integration,
+    };
   const rows = [...(await accessor.getAcRows(taskId))].sort((a, b) => a.ordinal - b.ordinal);
   const satisfies = normaliseSatisfies(taskId, opts.satisfies, rows);
   const policy = await loadVerificationGatePolicy(storeRoot);
 
+  // T13785: a parent whose work was split across its children closes on the
+  // PRs its done children shipped, never on one picked PR.
+  const doneChildIds = (await accessor.getChildren(taskId))
+    .filter((c) => c.status === 'done')
+    .map((c) => c.id);
+  // T14820: a pr-unverified waiver recorded with --pr closes through that PR.
+  const pickedPr = opts.prNumber ?? waivedPrOf(task);
   const changeSet = await deriveTaskChangeSet(
-    { task, storeRoot, cwd: opts.cwd, prNumber: opts.prNumber },
+    {
+      task,
+      storeRoot,
+      cwd: opts.cwd,
+      prNumber: pickedPr,
+      doneChildIds,
+      ...(opts.commit !== undefined ? { commit: opts.commit } : {}),
+    },
     opts.deps,
   );
   const root = changeSet.executionRoot;
+  // T14001: the gates fit the task's kind (research: its doc or decision),
+  // unless its change set or implemented evidence touches code (#2413 review).
+  const evidenceKind = await taskEvidenceKindReport(
+    task,
+    storeRoot,
+    [...changeSet.files, ...changeSet.deletedFiles],
+    opts.cwd,
+    opts.deps,
+  );
+  if (evidenceKind.reason) {
+    changeSet.warnings.push(`${task.id} owes the code gates: ${evidenceKind.reason}.`);
+  }
+  const kind = evidenceKind.kind;
+  const requiredGates = requiredGatesFor(policy, kind);
+  // T13474: name the gate profile and what it waives, so a reviewer sees it.
+  const profile = gateProfileOf(task);
+  if (profile !== null && kind !== 'code') {
+    changeSet.warnings.push(
+      `${task.id} declares profile:${profile}: ${PROFILE_WAIVED_GATES.join(' and ')} are not applicable; it owes ${requiredGates.join(', ')}.`,
+    );
+  }
   // T12656 AC2: whether the LATEST implementation merged, and through which
   // PR, is judged by the one function `cleo complete` and `tool:test` use —
   // on the change set derived above, resolved only when needed.
@@ -844,30 +1445,23 @@ export async function deriveTaskEvidence(
   // T12635 (D11150): a scoped testsPassed only stands before merge. Once the
   // change has merged, merged CI or a full run supersedes it; a tree-bound
   // test-run also stops standing once its tree moves (T12965). T12656: the
-  // same rule `cleo complete` enforces (one shared function).
-  const supersededReason = await testsPassedSupersededReason(
-    task.verification?.evidence?.testsPassed?.atoms ?? [],
-    {
-      mergeState: mergeInfo,
-      // T12965 review M2: the change-set root, as `cleo complete` and the
-      // `test-run:` binding compute it.
-      currentTree: () => captureTreeHash(root),
-    },
-  );
-  const superseded = supersededReason !== null;
-  if (supersededReason) changeSet.warnings.push(supersededReason);
-  // T13427: a qa-run receipt stands only while its tree does; T13644: after
-  // merge, only when it carries or was recorded on main after the merge.
-  const qaSupersededReason = await qaPassedSupersededReason(
-    task.verification?.evidence?.qaPassed?.atoms ?? [],
-    { mergeState: mergeInfo, currentTree: () => captureTreeHash(root) },
-  );
-  if (qaSupersededReason) changeSet.warnings.push(qaSupersededReason);
+  // same rule `cleo complete` enforces (one shared function). T13427, T13644:
+  // likewise for qa-run receipts. T14037: with complete's re-validation of
+  // every recorded gate's atoms, through the one read-only gateStaleness.
+  const staleness = await gateStaleness(task, storeRoot, {
+    mergeState: mergeInfo,
+    // T12965 review M2: the change-set root, as `cleo complete` and the
+    // `test-run:` binding compute it.
+    currentTree: () => captureTreeHash(root),
+    root: () => root,
+  });
+  const staleReason = (gate: VerificationGate): string | null =>
+    staleness.find((s) => s.gate === gate)?.reason ?? null;
+  const supersededReason = staleReason('testsPassed');
+  for (const s of staleness) changeSet.warnings.push(`${s.gate} no longer stands: ${s.reason}`);
   const passed = (gate: VerificationGate): boolean =>
-    task.verification?.gates?.[gate] === true &&
-    !(gate === 'testsPassed' && superseded) &&
-    !(gate === 'qaPassed' && qaSupersededReason !== null);
-  const pending = policy.requiredGates.filter((g) => !passed(g));
+    task.verification?.gates?.[gate] === true && staleReason(gate) === null;
+  const pending = requiredGates.filter((g) => !passed(g));
   const decisionOnly =
     changeSet.source === 'docs' && (changeSet.implementedEvidence ?? '').startsWith('decision:');
 
@@ -893,16 +1487,44 @@ export async function deriveTaskEvidence(
   // T13428: a docs change set (a research or documentation deliverable) has
   // no code to test or typecheck, decision recorded yet or not: never plan a
   // whole suite or a typecheck for it.
-  if (!decisionOnly && changeSet.source !== 'docs' && ciPr === null) {
+  // T13745: a non-code-only change (docs, editor settings) has no test to run and
+  // no TypeScript to typecheck: tool:test records that by absence, and a lint
+  // (or structural) qa-run receipt holding the files stands for qaPassed.
+  const nonCode =
+    changeSet.source !== 'docs' &&
+    isNonCodeOnlyChange([...changeSet.files, ...changeSet.deletedFiles]);
+  // T13758: a change to CLEO-owned config alone is tested by CLEO's own schema
+  // check of each file (tool:config-schema), for testsPassed and qaPassed.
+  const cleoConfig =
+    changeSet.source !== 'docs' &&
+    changeSet.deletedFiles.length === 0 &&
+    isCleoConfigOnlyChange(changeSet.files);
+  // T13778: a change that also edits CLEO config composes tool:config-schema
+  // (those files) with the run that covers the rest.
+  const configSuffix =
+    !cleoConfig && changeSet.files.some((p) => cleoConfigSchemaFor(p) !== null)
+      ? ';tool:config-schema'
+      : '';
+  // T13917: with no change set there is nothing of the task's to test, lint
+  // or typecheck; the working tree may hold anyone's work.
+  const noChangeSet = changeSet.source === 'none';
+  if (
+    !noChangeSet &&
+    !decisionOnly &&
+    changeSet.source !== 'docs' &&
+    ciPr === null &&
+    !nonCode &&
+    !cleoConfig
+  ) {
     for (const gate of pending) {
       for (const tool of GATE_TOOLS[gate] ?? []) {
         // T13403: a standalone project is one package, the whole project, so
         // tool:test and tool:test-affected both run its whole suite. When the
         // change adds or edits test files, plan the targeted test-run the
         // binding accepts (it must run every one of them) instead.
-        const targeted = tool === 'test' ? standaloneChangedTests(root) : [];
+        const targeted = tool === 'test' ? standaloneChangedTests(root, changeSet.files) : [];
         if (targeted.length > 0) {
-          testRunBlockers.push(testRunNeededBlocker(taskId, gate, targeted));
+          testRunBlockers.push(testRunNeededBlocker(taskId, gate, targeted, configSuffix));
           continue;
         }
         // T12635: before merge, test only the affected packages when declared.
@@ -939,7 +1561,14 @@ export async function deriveTaskEvidence(
         // refused (T13641, T13642).
         if (scoped?.scope === 'full' && run.cache === 'miss') {
           testRunBlockers.push(
-            wholeSuiteRefusedBlocker(taskId, gate, scoped.reason, supersededReason, ciUsable),
+            wholeSuiteRefusedBlocker(
+              taskId,
+              gate,
+              scoped.reason,
+              supersededReason,
+              ciUsable,
+              configSuffix,
+            ),
           );
           continue;
         }
@@ -955,17 +1584,33 @@ export async function deriveTaskEvidence(
     }
   }
   if (qaRunChecks.length > 0) {
-    testRunBlockers.push(qaRunNeededBlocker(taskId, root, qaRunChecks));
+    testRunBlockers.push(
+      qaRunNeededBlocker(taskId, changeSet.files, qaRunChecks, undefined, configSuffix),
+    );
   }
-  const typedGates = planTypedGates(task, rows, storeRoot);
-  const acMapping = mapCriteria(task, rows, typedGates, changeSet, pending, satisfies);
+  if (!noChangeSet && nonCode && ciPr === null && pending.includes('qaPassed')) {
+    testRunBlockers.push(
+      qaRunNeededBlocker(taskId, changeSet.files, ['lint'], 'this non-code change'),
+    );
+  }
+  const typedGates = await planTypedGates(task, rows, storeRoot, root);
+  const acMapping = mapCriteria(
+    task,
+    rows,
+    typedGates,
+    changeSet,
+    pending,
+    satisfies,
+    await boundCriteria(task, rows, accessor),
+    opts.runTyped === true,
+  );
 
-  const gates: DonePlanGate[] = policy.requiredGates.map((gate) => {
+  const gates: DonePlanGate[] = requiredGates.map((gate) => {
     const raw =
       gate === 'implemented'
         ? changeSet.implementedEvidence
         : GATE_TOOLS[gate]
-          ? toolGateEvidence(gate, toolRuns, decisionOnly, ciPr)
+          ? toolGateEvidence(gate, toolRuns, decisionOnly, ciPr, nonCode, cleoConfig, configSuffix)
           : null;
     return {
       gate,
@@ -975,14 +1620,49 @@ export async function deriveTaskEvidence(
     };
   });
 
-  const isCode = classifyEvidenceTask({ task }) === 'code';
+  const isCode = kind === 'code';
   const acBlocker = acMappingBlocker(taskId, acMapping, pending);
-  const derivedBlockers = orderBlockers([
-    ...changeSet.blockers,
-    ...toolAndTypedGateBlockers(taskId, isCode, toolRuns, typedGates, root, opts.runTyped === true),
+  // T14036: with every required gate already standing, complete re-judges the
+  // recorded evidence and needs no change set, so its derivation blockers go.
+  const allPassed = requiredGates.every(passed);
+  // T14198: with every gate recorded, complete still checks each criterion's
+  // binding; a criterion with none blocks here with the write that binds it.
+  const coverageBlocker =
+    allPassed && task.status !== 'done'
+      ? await unboundCriteriaBlocker(task, accessor, changeSet.implementedEvidence)
+      : null;
+  const satisfiesFlag = satisfies === 'all' ? 'all' : satisfies?.join(',');
+  const retry =
+    `cleo done ${taskId}` +
+    (changeSet.source === 'commit' && changeSet.commitSha
+      ? ` --commit ${changeSet.commitSha}`
+      : '') +
+    (pickedPr === undefined ? '' : ` --pr ${pickedPr}`) +
+    (opts.runTyped ? ' --run-typed' : '') +
+    (satisfiesFlag ? ` --satisfies ${shellQuote(satisfiesFlag)}` : '');
+  const planned = [
+    ...(allPassed
+      ? []
+      : changeSet.blockers.map((b) =>
+          b.code === 'no-change-set' ? noChangeSetBlocker(task, kind, changeSet) : b,
+        )),
+    ...toolAndTypedGateBlockers(
+      taskId,
+      isCode,
+      toolRuns,
+      typedGates,
+      root,
+      opts.runTyped === true,
+      retry,
+    ),
     ...testRunBlockers,
-    ...(acBlocker ? [acBlocker] : []),
+    ...(coverageBlocker ? [coverageBlocker] : acBlocker ? [acBlocker] : []),
     ...manualGateBlockers(taskId, gates),
+  ];
+  const derivedBlockers = orderBlockers([
+    ...planned,
+    ...gateNotDerivableBlockers(taskId, gates, planned, changeSet, staleReason),
+    ...(task.status === 'done' ? [] : await dependencyBlockers(task, accessor)),
   ]);
 
   const cd = changeSet.rootSource === 'task-worktree' ? `cd ${shellQuote(root)} && ` : '';
@@ -994,7 +1674,11 @@ export async function deriveTaskEvidence(
         const ev = withSatisfies(taskId, 'implemented', extra.implementedEvidence, acMapping);
         return ev === null ? [] : [ev];
       });
-  const blockers = orderBlockers([
+  // T14812: an approved closure waiver clears exactly its own blocker; every
+  // other blocker still stands and nothing else is relaxed.
+  const waivers = closureWaiversOf(task);
+  const waivedGates = waivedGatesOf(task);
+  const planBlockers = orderBlockers([
     ...derivedBlockers,
     ...(task.status === 'done'
       ? []
@@ -1002,13 +1686,24 @@ export async function deriveTaskEvidence(
           taskId,
           storeRoot,
           changeSet,
-          needsTree: toolRuns.length > 0 || typedGates.length > 0,
+          needsTree:
+            toolRuns.length > 0 ||
+            (typedGates.length > 0 &&
+              (!worktreeScope.getStore()?.typedGateCommit ||
+                typedGates.some(
+                  ({ kind }) => kind === 'file' || kind === 'http' || kind === 'manual',
+                ))),
+          retry,
           gates,
           additionalImplemented,
           blocked: derivedBlockers.length > 0,
-          preview: opts.previewEvidence ?? defaultPreviewEvidence,
+          preview:
+            opts.previewEvidence ??
+            (opts.reviewedLinkage === true ? reviewedPreviewEvidence : defaultPreviewEvidence),
         })),
   ]);
+  const cleared = blockerCodesClearedBy(waivedGates);
+  const blockers = planBlockers.filter((b) => !cleared.has(b.code));
   const commands = additionalImplemented.map(
     (ev) => `${cd}cleo verify ${taskId} --gate implemented --evidence ${shellQuote(ev)}`,
   );
@@ -1022,18 +1717,40 @@ export async function deriveTaskEvidence(
   );
   if (task.status === 'done') {
     changeSet.warnings.push(`${taskId} is already done; nothing is left to record.`);
+  } else if (waivedGates.has('pr-unverified') && task.status !== 'cancelled') {
+    // T14812: no PR evidence can be recorded; the waiver stands in and complete judges the rest.
+    commands.push(
+      pickedPr === undefined
+        ? `${cd}cleo complete ${taskId}`
+        : `${cd}cleo done ${taskId} --pr ${pickedPr}`,
+    );
   } else if (changeSet.implementedEvidence !== null || passed('implemented')) {
     // T13648: `cleo complete` has no --pr, so a plan judged through an
     // explicit PR finishes with `cleo done --pr`, which keeps that carrier.
     commands.push(
-      opts.prNumber === undefined
+      pickedPr === undefined
         ? `${cd}cleo complete ${taskId}`
-        : `${cd}cleo done ${taskId} --pr ${opts.prNumber}`,
+        : `${cd}cleo done ${taskId} --pr ${pickedPr}`,
     );
   }
   const next =
     blockers[0]?.next ??
     (commands[0] ? step(commands[0], 'Every gate is derivable; record them in order.') : null);
+  const ready = blockers.length === 0 && commands.length > 0;
+  const readyReason =
+    task.status === 'cancelled' && waivers.length > 0 && blockers.length === 0
+      ? `${taskId} is cancelled and closed by waiver ${waivers.map((w) => w.id).join(', ')}: nothing is left to record or complete.`
+      : notReadyReason(taskId, task.status, ready, blockers);
+  // T14125: evidence never counts an untracked file; name the ones left out.
+  const untrackedSetAside =
+    task.status === 'done' ? [] : (scopedChangedPaths(root)?.untrackedSetAside ?? []);
+  if (untrackedSetAside.length > 0) {
+    const named = `${untrackedSetAside.slice(0, 5).join(', ')}${untrackedSetAside.length > 5 ? ', …' : ''}`;
+    changeSet.warnings.push(
+      `${untrackedSetAside.length} untracked file(s) are not part of this change and no evidence ` +
+        `judges them (${named}). Stage a file this task created (git add, or git add -N) so it counts.`,
+    );
+  }
 
   return {
     taskId,
@@ -1046,10 +1763,57 @@ export async function deriveTaskEvidence(
     acMapping,
     needsSatisfies: acMapping.filter((m) => !m.mapped).map((m) => m.alias),
     blockers,
+    ...(waivers.length > 0 ? { waivers } : {}),
     commands,
-    ready: blockers.length === 0 && commands.length > 0,
+    ready,
+    ...(readyReason !== null ? { readyReason } : {}),
+    ...(untrackedSetAside.length > 0 ? { untrackedSetAside } : {}),
     next,
+    integration,
   };
+}
+
+/**
+ * Why a plan is not ready when no blocker says so (T14095): a plan that is not
+ * ready always names why, by a blocker or by this reason. A done task has
+ * nothing left to record or complete; any other plan with no blocker and no
+ * command has no derivable step at all.
+ *
+ * @param taskId - The task.
+ * @param status - Its status.
+ * @param ready - Whether the plan is ready.
+ * @param blockers - The plan's blockers.
+ * @returns The reason, or `null` when the plan is ready or a blocker explains it.
+ */
+export function notReadyReason(
+  taskId: string,
+  status: string,
+  ready: boolean,
+  blockers: readonly DonePlanBlocker[],
+): string | null {
+  if (status === 'done')
+    return `${taskId} is already done: there is nothing left to record or complete.`;
+  if (ready || blockers.length > 0) return null;
+  return (
+    `${taskId} has no command to run: no gate has evidence left to record and implemented ` +
+    `is neither recorded nor derivable. Record it with cleo verify ${taskId} --gate implemented ` +
+    '--evidence <atoms>.'
+  );
+}
+
+/**
+ * The worktree integration `cleo complete` would run for `taskId`, decided by
+ * the same function, without changing git (T14053).
+ */
+async function planCompletionIntegration(
+  taskId: string,
+  storeRoot: string,
+  noIntegrate: boolean | undefined,
+): Promise<WorktreeIntegrationPlan> {
+  const { planWorktreeIntegration } = await import('../spawn/branch-integration.js');
+  const { integrationDisabledReason } = await import('../orchestrate/worktree-complete.js');
+  const disabledReason = integrationDisabledReason(noIntegrate);
+  return planWorktreeIntegration(taskId, storeRoot, disabledReason ? { disabledReason } : {});
 }
 
 /**
@@ -1074,17 +1838,19 @@ export async function planTaskDone(
   try {
     return engineSuccess(await deriveTaskEvidence(taskId, opts));
   } catch (err) {
+    // @sync-invariant none:input-shape the read-only plan writes nothing; its failure is reported as is
     return cleoErrorToEngineResult<DonePlan>(err, 'E_DONE_PLAN_FAILED', 'cleo done --plan failed');
   }
 }
 
 /**
- * Parse the `--satisfies` / `--pr` CLI flags shared by `cleo done` and
- * `cleo verify --auto` into planner options.
+ * Parse the `--satisfies` / `--pr` / `--commit` CLI flags shared by
+ * `cleo done` and `cleo verify --auto` into planner options.
  *
  * @param satisfies - Raw `--satisfies` value (`AC1,AC3` or `all`), if given.
  * @param pr - Raw `--pr` value, if given.
- * @returns The options, or the refusal text for an invalid PR number.
+ * @param commit - Raw `--commit` value, if given (T13799).
+ * @returns The options, or the refusal text for an invalid PR number or commit.
  * @example
  * ```ts
  * parseDoneOptions('AC1,AC3', '42'); // { ok: true, options: { satisfies: ['AC1','AC3'], prNumber: 42 } }
@@ -1094,19 +1860,28 @@ export async function planTaskDone(
 export function parseDoneOptions(
   satisfies: unknown,
   pr: unknown,
+  commit?: unknown,
 ):
-  | { ok: true; options: Pick<DeriveTaskEvidenceOptions, 'satisfies' | 'prNumber'> }
+  | { ok: true; options: Pick<DeriveTaskEvidenceOptions, 'satisfies' | 'prNumber' | 'commit'> }
   | { ok: false; message: string } {
   const raw = typeof satisfies === 'string' ? satisfies.trim() : '';
   const prNumber = typeof pr === 'string' ? Number(pr) : undefined;
   if (prNumber !== undefined && !(Number.isInteger(prNumber) && prNumber > 0)) {
     return { ok: false, message: `--pr must be a positive PR number, got "${String(pr)}"` };
   }
+  const sha = typeof commit === 'string' ? commit.trim() : undefined;
+  if (sha !== undefined && !/^[0-9a-f]{7,40}$/i.test(sha)) {
+    return { ok: false, message: `--commit must be a commit SHA (7-40 hex), got "${sha}"` };
+  }
+  if (sha !== undefined && prNumber !== undefined) {
+    return { ok: false, message: '--pr and --commit name two different change sets; pass one' };
+  }
   return {
     ok: true,
     options: {
       ...(raw === '' ? {} : { satisfies: raw.toLowerCase() === 'all' ? 'all' : raw.split(',') }),
       ...(prNumber !== undefined ? { prNumber } : {}),
+      ...(sha !== undefined ? { commit: sha } : {}),
     },
   };
 }

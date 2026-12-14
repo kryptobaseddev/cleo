@@ -831,6 +831,12 @@ export interface GraphParseCacheUpdate {
   upserts: GraphParseCacheEntry[];
   /** Paths whose entries no longer describe a current, successfully parsed file. */
   deletePaths: string[];
+  /**
+   * When present, delete every entry whose path is not listed (T14009): a
+   * checkpointing run already stored what it parsed during the run, so it keeps
+   * exactly this generation's files instead of rewriting them.
+   */
+  retainPaths?: string[];
 }
 
 /** Why and how an index run chose between reusing prior extraction and parsing everything. */
@@ -860,6 +866,12 @@ export interface GraphIndexRunSummary {
   resolvedFiles: number;
   /** Wall-clock milliseconds per pipeline phase, for cost disclosure. */
   phaseMs: Record<string, number>;
+  /**
+   * Set when community detection was skipped because its estimate exceeded
+   * the run's remaining budget (T14016); the generation then has no
+   * communities until an unbudgeted analysis.
+   */
+  communitiesSkipped?: string;
 }
 
 /**
@@ -875,12 +887,61 @@ export interface GraphIndexFreshness {
   status: 'fresh' | 'stale' | 'unknown';
   /** Assessment timestamp of the published generation. */
   lastIndexedAt: string | null;
+  /**
+   * Revision the published generation indexed; `null` when no revision was
+   * recorded (T14007).
+   */
+  indexedRevision?: string | null;
+  /**
+   * Ref freshness is measured against: origin's default branch, else a local
+   * `main`/`master`, else `HEAD` (T14007).
+   */
+  baseRef?: string | null;
+  /** Commit {@link GraphIndexFreshness.baseRef} names. */
+  baseRevision?: string | null;
+  /**
+   * Commits on the base ref the index has not seen (`git rev-list --count
+   * indexedRevision..baseRef`); `null` when either revision is unknown here.
+   */
+  commitsBehind?: number | null;
+  /**
+   * Commits on the checked-out HEAD the index has not seen (`git rev-list
+   * --count indexedRevision..HEAD`); `null` when unknown. A stale refusal is
+   * judged on this, never on {@link GraphIndexFreshness.commitsBehind} (T14008).
+   */
+  commitsBehindHead?: number | null;
+  /**
+   * Tracked files that differ between the indexed revision and the working
+   * tree (`git diff --name-only`), counted without a walk (T14014). Reporting
+   * only: `staleFileCount` (manifest walk) stays authoritative.
+   */
+  changedFilesSinceIndex?: number | null;
+  /**
+   * Set while inline refreshes are paused after one failed or was aborted
+   * (T14014): until this instant, or the next successful analysis.
+   */
+  refreshCooldownUntil?: string;
+  /** Whole days since {@link GraphIndexFreshness.lastIndexedAt}; `null` when never indexed. */
+  ageDays?: number | null;
   /** Files recorded in the published generation's assessment. */
   fileCount: number;
   /** Modified, added and deleted source files. */
   staleFileCount: number;
   /** Up to a bounded sample of stale paths, for disclosure. */
   stalePaths: string[];
+  /**
+   * Indexed files that no longer exist on disk (a deleted file or a removed
+   * clone the index still answers from; T14021). A subset of the stale set.
+   */
+  missingFileCount?: number;
+  /** Up to a bounded sample of {@link GraphIndexFreshness.missingFileCount}'s paths. */
+  missingPaths?: string[];
+  /**
+   * Set when the published generation was analyzed under a budget that skipped
+   * community detection (T14016): it has no communities until an unbudgeted
+   * `cleo nexus analyze`. Carries the reason.
+   */
+  communitiesSkipped?: string;
   /** Whether the queried symbol's own file is stale; absent when no symbol file is known. */
   symbolFileStale?: boolean;
   /** The symbol file the `symbolFileStale` verdict describes. */
@@ -904,6 +965,37 @@ export interface GraphIndexFreshness {
     /** Why the refresh ran, was skipped, or failed. */
     reason: string;
   };
+}
+
+/**
+ * How current the graph behind an answer is, returned at the top level of
+ * every index-sensitive `cleo nexus` answer as `data.freshness` (T14008).
+ */
+export interface NexusAnswerFreshness {
+  /** Working-tree verdict of {@link GraphIndexFreshness.status}. */
+  status: GraphIndexFreshness['status'];
+  /** Revision the index was built from. */
+  indexedRevision: string | null;
+  /** Ref the index is measured against. */
+  baseRef: string | null;
+  /** Commits on the base ref the index has not seen (reported only). */
+  commitsBehind: number | null;
+  /** Commits on the checked-out HEAD the index has not seen; the stale refusal is judged on this. */
+  commitsBehindHead: number | null;
+  /** Tracked files changed since the indexed revision (walk-free, reporting only; T14014). */
+  changedFilesSinceIndex: number | null;
+  /** Inline refreshes are paused until this instant after one failed (T14014). */
+  refreshCooldownUntil: string | null;
+  /** Whole days since the index was built. */
+  ageDays: number | null;
+  /** When the index was built. */
+  lastIndexedAt: string | null;
+  /** Indexed files that no longer exist on disk; `null` when unassessed (T14021). */
+  missingFileCount: number | null;
+  /** A bounded sample of those paths. */
+  missingPaths: string[];
+  /** Why the generation has no communities (a budgeted run skipped them); `null` otherwise (T14016). */
+  communitiesSkipped: string | null;
 }
 
 // ---------------------------------------------------------------------------

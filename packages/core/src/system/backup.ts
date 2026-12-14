@@ -29,8 +29,9 @@
  * snapshotter) write to the SAME directory: `.cleo/backups/sqlite/`. The two
  * producers use distinguishable filename schemes that coexist:
  *
- *   - `vacuumIntoBackupAll` writes `tasks-YYYYMMDD-HHmmss.db` /
- *     `brain-YYYYMMDD-HHmmss.db` (no sidecar).
+ *   - `vacuumIntoBackupAll` writes ONE `tasks-YYYYMMDD-HHmmss.db` per run for
+ *     the unified project store (no sidecar); older `brain-*` / `conduit-*`
+ *     files predate T13891.
  *   - `createBackup` writes `<file>.<backupId>` + `<backupId>.meta.json`,
  *     where `backupId = <type>-YYYYMMDD-HHmmss` (matching the same local-time
  *     timestamp format).
@@ -47,11 +48,17 @@
  * @task T10315 — ratified `.cleo/backups/sqlite/` as the single canonical path
  *                (ADR-013 §10). The previous `.cleo/backups/snapshot/` is now
  *                a deprecated read-only fallthrough for one release.
+ * @task T13724 — per-target capture failures (e.g. the T12687 worktree-build
+ *                VACUUM INTO denial) are recorded in the meta sidecar under
+ *                `captureErrors` instead of being silently dropped.
  */
 
+import { randomBytes } from 'node:crypto';
 import {
+  constants,
   copyFileSync,
   existsSync,
+  linkSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -61,12 +68,17 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { StoreRestoreResult } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
-import { formatBackupTimestamp, rotateBackupDir } from '../store/backup-sidecar.js';
+import { resolveStoreCleoDir } from '../paths.js';
+import {
+  applyBackupByteCap,
+  formatBackupTimestamp,
+  rotateBackupDir,
+} from '../store/backup-sidecar.js';
 import {
   backupDocsBytes,
   type DocsBytesMeta,
@@ -74,8 +86,13 @@ import {
 } from '../store/docs-bytes-backup.js';
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import type { AbandonableLock } from '../store/lock.js';
+import { stampStoreSnapshot } from '../store/recover-malformed-db.js';
 import { getNativeDb } from '../store/sqlite.js';
-import { assertRestoreTargetConfirmed } from '../store/worktree-isolation-guard.js';
+import { listSqliteBackupsAll } from '../store/sqlite-backup.js';
+import {
+  assertOwnerStoreRewriteConfirmed,
+  assertRestoreTargetConfirmed,
+} from '../store/worktree-isolation-guard.js';
 
 /** Default max backup snapshots per backup type directory. */
 const DEFAULT_MAX_SNAPSHOTS = 10;
@@ -133,18 +150,88 @@ export function _resetLegacyWarningOnce(): void {
   _legacyWarningEmitted = false;
 }
 
-/** Safe wrapper around VACUUM INTO: flushes WAL then clones the DB. */
-function safeSqliteSnapshot(db: { exec: (sql: string) => void } | null, destPath: string): boolean {
-  if (!db) return false;
+/**
+ * A `<type>-YYYYMMDD-HHmmss` backup id not yet used in `dir`. Two backups of
+ * one type within the same second got the same id, so the second's VACUUM
+ * INTO failed and its cleanup deleted the first backup's store copy (T14158).
+ * The stamp moves forward a second at a time, keeping the format readers parse.
+ */
+function freeBackupId(dir: string, type: string, now: Date): string {
+  for (let t = now.getTime(); ; t += 1000) {
+    const id = `${type}-${formatBackupTimestamp(new Date(t))}`;
+    const taken =
+      existsSync(join(dir, `${id}.meta.json`)) ||
+      existsSync(join(dir, `${PROJECT_STORE_BACKUP_FILE}.${id}`));
+    if (!taken) return id;
+  }
+}
+
+/** How many fresh ids a backup tries when another writer took its id first. */
+const BACKUP_ID_ATTEMPTS = 5;
+
+/** `true` for the error a no-clobber publish throws when the target exists. */
+function isTargetTaken(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | null)?.code === 'EEXIST';
+}
+
+/**
+ * VACUUM INTO a fresh temp file beside `destPath` (WAL flushed first). Only
+ * that temp is removed on failure: an existing file at `destPath` is never
+ * touched (T14158).
+ *
+ * @returns The temp path, or `null` without a handle.
+ */
+function snapshotToTemp(
+  db: { exec: (sql: string) => void } | null,
+  destPath: string,
+  target: string,
+): string | null {
+  if (!db) return null;
   db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-  const safeDest = destPath.replace(/'/g, "''");
+  const temp = `${destPath}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`;
   try {
-    db.exec(`VACUUM INTO '${safeDest}'`);
+    db.exec(`VACUUM INTO '${temp.replace(/'/g, "''")}'`);
+    stampStoreSnapshot(db, temp, target);
+    // Persist the acknowledgement now; a later refused restore must not flush it into live.
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
   } catch (err) {
-    // A failed VACUUM INTO can leave a partial (often empty) file that would
-    // read as a backup (T13245).
-    rmSync(destPath, { force: true });
+    // A failed VACUUM INTO can leave a partial (often empty) file (T13245).
+    rmSync(temp, { force: true });
     throw err;
+  }
+  return temp;
+}
+
+/**
+ * Publish `temp` as `final` only if `final` does not exist (EEXIST otherwise).
+ * A hard link is atomic and never replaces; where links are unsupported, an
+ * exclusive copy is the fallback. The caller removes `temp` (T14158).
+ */
+function publishNoClobber(temp: string, final: string): void {
+  try {
+    linkSync(temp, final);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EXDEV') throw err;
+    copyFileSync(temp, final, constants.COPYFILE_EXCL);
+  }
+}
+
+/**
+ * Snapshot `db` to `destPath` without ever replacing an existing file there:
+ * a taken target throws EEXIST and leaves it intact (T14158).
+ */
+function safeSqliteSnapshot(
+  db: { exec: (sql: string) => void } | null,
+  destPath: string,
+  target: string,
+): boolean {
+  const temp = snapshotToTemp(db, destPath, target);
+  if (temp === null) return false;
+  try {
+    publishNoClobber(temp, destPath);
+  } finally {
+    rmSync(temp, { force: true });
   }
   return true;
 }
@@ -174,8 +261,25 @@ function atomicWriteSync(destPath: string, data: Buffer | string): void {
   }
 }
 
+/**
+ * A backup target that existed but failed to capture (T13724): e.g. the
+ * project store whose `VACUUM INTO` the T12687 worktree-build authorizer
+ * refuses, or a JSON file that could not be read. Recorded in the meta
+ * sidecar under `captureErrors` so a partial backup — especially a
+ * store-less one — is never silent. Mirrors how `docsBytes.error` records
+ * a failed docs capture.
+ */
+export interface BackupCaptureError {
+  /** The backup target that failed (e.g. `cleo.db`, `config.json`). */
+  target: string;
+  /** Why the capture failed (the thrown error's message). */
+  error: string;
+}
+
 /** Result shape returned by {@link createBackup}. */
 export interface BackupResult {
+  /** Recovery snapshots kept past rotation, with the evidence that pins each one. */
+  retainedSnapshots?: Readonly<Record<string, string>>;
   /** Unique backup identifier (timestamped). */
   backupId: string;
   /** Absolute path to the directory containing the snapshot files. */
@@ -188,6 +292,12 @@ export interface BackupResult {
   files: string[];
   /** Why the copy was discarded instead of published (T13293), when it was. */
   skipped?: string;
+  /**
+   * Per-target capture failures (T13724), present only when at least one
+   * target that existed could not be captured. Also recorded in the meta
+   * sidecar; the CLI surfaces these as `W_BACKUP_CAPTURE_FAILED` warnings.
+   */
+  captureErrors?: BackupCaptureError[];
 }
 
 /** Result shape returned by {@link restoreBackup}. */
@@ -239,17 +349,28 @@ export async function createBackup(
      * @task T9194
      */
     maxSnapshots?: number;
+    /**
+     * Write every file of this backup into this directory instead of
+     * `.cleo/backups/sqlite/`. A destination backup sits outside the
+     * snapshot window: it never rotates or sweeps that window, and nothing
+     * there rotates it.
+     *
+     * @task T13209
+     */
+    destination?: string;
   },
 ): Promise<BackupResult> {
-  const cleoDir = join(projectRoot, '.cleo');
+  const cleoDir = resolveStoreCleoDir(projectRoot);
   const btype = opts?.type || 'snapshot';
   const now = new Date();
   const timestamp = now.toISOString();
   // Unified `YYYYMMDD-HHmmss` local-time stamp — matches
   // `sqlite-backup.ts:formatTimestamp`. The `type` discriminates manual
   // snapshots from auto-VACUUM-INTO files in the SAME directory.
-  const backupId = `${btype}-${formatBackupTimestamp(now)}`;
-  const backupDir = join(cleoDir, 'backups', CANONICAL_BACKUP_SUBDIR);
+  const backupDir = opts?.destination
+    ? resolve(opts.destination)
+    : join(cleoDir, 'backups', CANONICAL_BACKUP_SUBDIR);
+  let backupId = freeBackupId(backupDir, btype, now);
 
   if (!existsSync(backupDir)) {
     mkdirSync(backupDir, { recursive: true });
@@ -281,20 +402,55 @@ export async function createBackup(
   ];
   const jsonTargets: string[] = ['config.json', 'project-info.json'];
   const backedUp: string[] = [];
+  /**
+   * T13724: per-target capture failures. A target that existed but failed to
+   * capture lands here (and in the meta sidecar) instead of being dropped,
+   * so a store-less backup is visible instead of plausible-looking.
+   */
+  const captureErrors: BackupCaptureError[] = [];
 
   // SQLite via VACUUM INTO.
   for (const target of sqliteTargets) {
     // These are compatibility labels, not source paths. Post-E6 both canonical
     // accessors point at cleo.db; absence of legacy files says nothing about
     // source availability. The project-bound native handle is authoritative.
-    const dest = join(backupDir, `${target.file}.${backupId}`);
+    // The store may legitimately not exist (a fresh project) — that is a
+    // skip, not a failure. Existing-but-uncapturable is the failure.
+    const storePresent = existsSync(join(cleoDir, target.file));
     try {
-      const ok = safeSqliteSnapshot(target.getDb(), dest);
+      let ok = false;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const native = target.getDb();
+          ok = safeSqliteSnapshot(
+            native,
+            join(backupDir, `${target.file}.${backupId}`),
+            join(cleoDir, target.file),
+          );
+          break;
+        } catch (err) {
+          // Another writer published this id first: its backup stays, take the next id.
+          if (!isTargetTaken(err) || attempt >= BACKUP_ID_ATTEMPTS) throw err;
+          backupId = freeBackupId(backupDir, btype, now);
+        }
+      }
       if (ok) {
         backedUp.push(target.file);
+      } else if (storePresent) {
+        captureErrors.push({
+          target: target.file,
+          error: 'no live store handle: the store open failed before the snapshot',
+        });
       }
-    } catch {
-      // skip files that fail to snapshot — backup remains partial but usable
+    } catch (err) {
+      // T13724: e.g. the T12687 worktree-build guard refuses the VACUUM INTO
+      // (the destination ATTACH inherits the refused-store decision). The
+      // backup remains partial but the missing store must be recorded, not
+      // swallowed — a backup of only config.json is not a store backup.
+      captureErrors.push({
+        target: target.file,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -307,9 +463,16 @@ export async function createBackup(
       const content = readFileSync(src);
       atomicWriteSync(dest, content);
       backedUp.push(file);
-    } catch {
-      // skip files that fail to copy
+    } catch (err) {
+      captureErrors.push({
+        target: file,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
+  }
+
+  if (captureErrors.length > 0) {
+    getLogger('backup').warn({ backupId, captureErrors }, 'backup targets failed to capture');
   }
 
   // T13704: the docs byte surfaces live OUTSIDE the store — a backup of
@@ -347,6 +510,7 @@ export async function createBackup(
           files: backedUp,
           scope: 'project',
           ...(backedUp.includes('cleo.db') ? { contains: [...PROJECT_STORE_CONTENTS] } : {}),
+          ...(captureErrors.length > 0 ? { captureErrors } : {}),
           ...(docsMeta !== null ? { docsBytes: docsMeta } : {}),
         },
         null,
@@ -359,17 +523,30 @@ export async function createBackup(
 
   // T9194: Rotate oldest backups when the cap is exceeded. Scoped to the
   // current `backupType` so vacuum-snapshot files in the same dir are never
-  // touched.
-  const maxSnapshots = opts?.maxSnapshots ?? DEFAULT_MAX_SNAPSHOTS;
-  rotateBackupDir(backupDir, maxSnapshots, btype);
-  // T13710: pool bytes no surviving backup references go with the rotation.
-  try {
-    sweepDocsBytePool(backupDir);
-  } catch {
-    // non-fatal — an unswept pool file only costs space
+  // touched. A destination backup is outside the window (T13209).
+  const retainedSnapshots: Record<string, string> = {};
+  if (!opts?.destination) {
+    const maxSnapshots = opts?.maxSnapshots ?? DEFAULT_MAX_SNAPSHOTS;
+    Object.assign(retainedSnapshots, rotateBackupDir(backupDir, maxSnapshots, btype).retained);
+    // T14278: the directory-wide byte cap over every snapshot family.
+    applyBackupByteCap(backupDir);
+    // T13710: pool bytes no surviving backup references go with the rotation.
+    try {
+      sweepDocsBytePool(backupDir);
+    } catch {
+      // non-fatal — an unswept pool file only costs space
+    }
   }
 
-  return { backupId, path: backupDir, timestamp, type: btype, files: backedUp };
+  return {
+    backupId,
+    path: backupDir,
+    timestamp,
+    type: btype,
+    files: backedUp,
+    ...(Object.keys(retainedSnapshots).length > 0 ? { retainedSnapshots } : {}),
+    ...(captureErrors.length > 0 ? { captureErrors } : {}),
+  };
 }
 
 /** A single backup entry returned by listSystemBackups. */
@@ -408,6 +585,131 @@ export interface BackupEntry {
    * labels, which are identical copies of it), `global` for the global store.
    */
   contains?: string[];
+  /**
+   * How the run that should have produced it ended (T14150, `session-end`
+   * entries): `written`, or `failed` / `skipped` when the session-end worker
+   * logged a run that left no snapshot. Absent on sidecar backups.
+   */
+  outcome?: 'written' | 'failed' | 'skipped';
+  /** Why a `failed` or `skipped` run left no snapshot. */
+  error?: string;
+  /**
+   * The command that restores it, when `--id` cannot (T14150): a session-end
+   * snapshot has no sidecar, so it restores by file.
+   */
+  restore?: string;
+}
+
+/** Type of the entries the session-end `VACUUM INTO` snapshots list as (T14150). */
+export const SESSION_END_BACKUP_TYPE = 'session-end';
+
+/** Session-end worker log lines read for failed or skipped runs (newest last). */
+const SESSION_END_LOG_LINES = 200;
+
+/** `<prefix>-YYYYMMDD-HHmmss.db`: a `vacuumIntoBackupAll` snapshot file. */
+const VACUUM_SNAPSHOT_RE = /^(.+)-(\d{8})-(\d{6})\.db$/;
+
+/**
+ * The session-end `VACUUM INTO` snapshots of a project (T14150), one entry per
+ * run (files sharing a timestamp), plus the runs the session-end worker logged
+ * as failed or skipped, which left no file. These have no sidecar, so they are
+ * read from the snapshot files (`listSqliteBackupsAll`) and the worker log.
+ *
+ * @param projectRoot - Project root.
+ * @param backupDir - The snapshot directory {@link listSystemBackups} reads
+ *   sidecars from: the same directory, resolved once.
+ * @returns Entries typed {@link SESSION_END_BACKUP_TYPE}, unsorted.
+ */
+function readSessionEndSnapshots(projectRoot: string, backupDir: string): BackupEntry[] {
+  const runs = new Map<string, { files: string[]; mtimeMs: number; store: string | null }>();
+  for (const [prefix, snaps] of Object.entries(listSqliteBackupsAll(projectRoot, backupDir))) {
+    for (const snap of snaps) {
+      const m = VACUUM_SNAPSHOT_RE.exec(snap.name);
+      if (!m) continue;
+      const stamp = `${m[2]}-${m[3]}`;
+      const run = runs.get(stamp) ?? { files: [], mtimeMs: snap.mtimeMs, store: null };
+      run.files.push(snap.name);
+      run.mtimeMs = Math.max(run.mtimeMs, snap.mtimeMs);
+      // The project store's copy (tasks, brain and conduit live in one cleo.db).
+      if (prefix === 'tasks') run.store = snap.name;
+      runs.set(stamp, run);
+    }
+  }
+  const entries: BackupEntry[] = [...runs.entries()].map(([stamp, run]) => ({
+    backupId: `${SESSION_END_BACKUP_TYPE}-${stamp}`,
+    type: SESSION_END_BACKUP_TYPE,
+    timestamp: new Date(run.mtimeMs).toISOString(),
+    files: run.files.sort(),
+    scope: 'project',
+    outcome: 'written',
+    ...(run.store !== null
+      ? {
+          contains: [...PROJECT_STORE_CONTENTS],
+          restore: `cleo restore backup --snapshot ${run.store}`,
+        }
+      : {}),
+  }));
+  return [...entries, ...readSessionEndMisses(projectRoot)];
+}
+
+/** Runs the session-end worker logged that left no snapshot (failed, or skipped). */
+function readSessionEndMisses(projectRoot: string): BackupEntry[] {
+  let raw: string;
+  try {
+    raw = readFileSync(
+      join(resolveStoreCleoDir(projectRoot), 'logs', 'session-end-snapshot.log'),
+      'utf-8',
+    );
+  } catch {
+    return [];
+  }
+  const out: BackupEntry[] = [];
+  for (const line of raw.split('\n').filter(Boolean).slice(-SESSION_END_LOG_LINES)) {
+    let row: {
+      event?: unknown;
+      at?: unknown;
+      result?: {
+        snapshotted?: unknown;
+        failed?: unknown;
+        skipped?: unknown;
+        error?: unknown;
+      } | null;
+    };
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (row.event !== 'session-end-snapshot' || typeof row.at !== 'string') continue;
+    const r = row.result;
+    const failed = Array.isArray(r?.failed) ? r.failed.map(String) : [];
+    let outcome: 'failed' | 'skipped' | null = null;
+    let error = '';
+    if (r === null || r === undefined) {
+      outcome = 'failed';
+      error = 'the snapshot could not be attempted (see the worker log)';
+    } else if (typeof r.skipped === 'string') {
+      outcome = 'skipped';
+      error = typeof r.error === 'string' ? `${r.skipped}: ${r.error}` : r.skipped;
+    } else if (failed.length > 0) {
+      outcome = 'failed';
+      error = `snapshot failed for ${failed.join(', ')}`;
+    }
+    if (outcome === null) continue;
+    out.push({
+      backupId: `${SESSION_END_BACKUP_TYPE}-${outcome}-${row.at}`,
+      type: SESSION_END_BACKUP_TYPE,
+      timestamp: row.at,
+      files: [],
+      scope: 'project',
+      outcome,
+      error,
+    });
+  }
+  // The window is bounded: say so on every entry, with its count, so an older
+  // failure dropping out of the list is visible rather than silent.
+  const note = `found in the last ${SESSION_END_LOG_LINES} session-end log lines (${out.length} failed or skipped in that window)`;
+  return out.map((entry) => ({ ...entry, note }));
 }
 
 /**
@@ -497,7 +799,7 @@ function readMetaSidecarsFromDir(
  * @task T10315 — added canonical-dir scan + legacy-dir read fallthrough.
  */
 export function listSystemBackups(projectRoot: string): BackupEntry[] {
-  const cleoDir = join(projectRoot, '.cleo');
+  const cleoDir = resolveStoreCleoDir(projectRoot);
   const legacyTypes = ['snapshot', 'safety', 'migration'] as const;
   const entries: BackupEntry[] = [];
 
@@ -506,6 +808,9 @@ export function listSystemBackups(projectRoot: string): BackupEntry[] {
   //    own `type` field so we don't need to discriminate by sub-directory.
   const canonicalDir = join(cleoDir, 'backups', CANONICAL_BACKUP_SUBDIR);
   entries.push(...readMetaSidecarsFromDir(canonicalDir, 'snapshot', /* legacy */ false));
+  // T14150: the session-end VACUUM INTO snapshots (no sidecar), and the runs
+  // the session-end worker logged as failed or skipped.
+  entries.push(...readSessionEndSnapshots(projectRoot, canonicalDir));
 
   // 2. Legacy directory: `.cleo/backups/snapshot/` — read-only fallthrough
   //    for one deprecation window (ADR-013 §10). Tag each entry as legacy.
@@ -695,6 +1000,10 @@ async function admitDbHeavy(): Promise<{ release: () => Promise<void> } | null> 
  *
  * @param opts - Backup type, note and rotation cap.
  * @returns What was written (`files` is empty when the store could not be opened).
+ *   A failed store capture is reported in `captureErrors` (T13724) — the
+ *   sidecar is only written when the store was captured, so a fully failed
+ *   global backup is surfaced via the result (and the CLI warning it drives),
+ *   not via a sidecar that would suppress the next hourly `auto` backup.
  * @task T13245
  */
 export async function createGlobalBackup(opts?: {
@@ -707,33 +1016,63 @@ export async function createGlobalBackup(opts?: {
    * discarded copy is deleted; nothing is renamed, listed or rotated.
    */
   discardIf?: () => string | null;
+  /**
+   * Write the copy and its sidecar into this directory instead of the global
+   * backup dir, outside the rotation (T13209).
+   */
+  destination?: string;
 }): Promise<BackupResult> {
   const btype = opts?.type || 'snapshot';
   const now = new Date();
   const timestamp = now.toISOString();
-  const backupId = `${btype}-${formatBackupTimestamp(now)}`;
-  const backupDir = globalBackupDir();
+  const backupDir = opts?.destination ? resolve(opts.destination) : globalBackupDir();
+  let backupId = freeBackupId(backupDir, btype, now);
   mkdirSync(backupDir, { recursive: true });
   const backedUp: string[] = [];
+  /** T13724: a failed store capture is reported, never swallowed. */
+  const captureErrors: BackupCaptureError[] = [];
+  const retainedSnapshots: Record<string, string> = {};
   try {
     const { openDualScopeDb, getDualScopeNativeDb } = await import('../store/dual-scope-db.js');
     const db = getDualScopeNativeDb(await openDualScopeDb('global'));
-    // The copy lands under a temporary name and is published by a rename
-    // only if nothing invalidated it meanwhile.
-    const final = join(backupDir, `cleo.db.${backupId}`);
-    const staged = `${final}.tmp`;
-    if (safeSqliteSnapshot(db, staged)) {
+    // The copy lands under a temporary name and is published, never over an
+    // existing backup, only if nothing invalidated it meanwhile.
+    const staged = snapshotToTemp(
+      db,
+      join(backupDir, `cleo.db.${backupId}`),
+      resolveDualScopeDbPath('global'),
+    );
+    if (staged !== null) {
       const why = opts?.discardIf?.() ?? null;
       if (why !== null) {
         rmSync(staged, { force: true });
         getLogger('backup').warn({ backupId, why }, 'global backup discarded, not published');
         return { backupId, path: backupDir, timestamp, type: btype, files: [], skipped: why };
       }
-      renameSync(staged, final);
+      try {
+        for (let attempt = 1; ; attempt++) {
+          try {
+            publishNoClobber(staged, join(backupDir, `cleo.db.${backupId}`));
+            break;
+          } catch (err) {
+            // Another writer published this id first: its backup stays, take the next id.
+            if (!isTargetTaken(err) || attempt >= BACKUP_ID_ATTEMPTS) throw err;
+            backupId = freeBackupId(backupDir, btype, now);
+          }
+        }
+      } finally {
+        rmSync(staged, { force: true });
+      }
       backedUp.push('cleo.db');
     }
-  } catch {
-    // the global store could not be opened: nothing to back up
+  } catch (err) {
+    // T13724: the global store could not be opened or snapshotted — record
+    // it so the caller can surface the failure instead of skipping silently.
+    captureErrors.push({
+      target: 'cleo.db',
+      error: err instanceof Error ? err.message : String(err),
+    });
+    getLogger('backup').warn({ backupId, captureErrors }, 'global store not captured');
   }
   if (backedUp.length > 0) {
     atomicWriteSync(
@@ -747,14 +1086,28 @@ export async function createGlobalBackup(opts?: {
           files: backedUp,
           scope: 'global',
           contains: ['global'],
+          ...(captureErrors.length > 0 ? { captureErrors } : {}),
         },
         null,
         2,
       ),
     );
-    rotateBackupDir(backupDir, opts?.maxSnapshots ?? DEFAULT_MAX_SNAPSHOTS, btype);
+    if (!opts?.destination) {
+      Object.assign(
+        retainedSnapshots,
+        rotateBackupDir(backupDir, opts?.maxSnapshots ?? DEFAULT_MAX_SNAPSHOTS, btype).retained,
+      );
+    }
   }
-  return { backupId, path: backupDir, timestamp, type: btype, files: backedUp };
+  return {
+    backupId,
+    path: backupDir,
+    timestamp,
+    type: btype,
+    files: backedUp,
+    ...(Object.keys(retainedSnapshots).length > 0 ? { retainedSnapshots } : {}),
+    ...(captureErrors.length > 0 ? { captureErrors } : {}),
+  };
 }
 
 /**
@@ -792,7 +1145,11 @@ export function restoreBackup(
   // T12680: from a worktree this overwrites the owning project's live store.
   assertRestoreTargetConfirmed(projectRoot, params);
 
-  const cleoDir = join(projectRoot, '.cleo');
+  const cleoDir = resolveStoreCleoDir(projectRoot);
+  // A CLEO_DIR pin can name another store than projectRoot's: guard the one written.
+  if (cleoDir !== join(projectRoot, '.cleo')) {
+    assertOwnerStoreRewriteConfirmed('restore', cleoDir, params);
+  }
 
   // Search order: canonical first, then legacy siblings.
   const searchOrder: Array<{ dir: string; legacy: boolean }> = [
@@ -894,7 +1251,7 @@ export async function restoreBackupById(
   },
 ): Promise<BackupIdRestoreResult> {
   if (params.scope === 'global') return restoreGlobalBackupById(params);
-  const cleoDir = join(projectRoot, '.cleo');
+  const cleoDir = resolveStoreCleoDir(projectRoot);
   const dirs = [
     join(cleoDir, 'backups', CANONICAL_BACKUP_SUBDIR),
     join(cleoDir, 'backups', LEGACY_BACKUP_SUBDIR),

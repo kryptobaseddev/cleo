@@ -263,6 +263,10 @@ export const initCommand = defineCommand({
       // emitted and the exit code stays 0 (T11725 takeover review).
       await maybeNudgeFirstRunLogin(nextSteps);
 
+      // T14750: install or re-pin this machine's steward unit (cleo maintain).
+      const { ensureStewardUnit } = await import('@cleocode/core/memory/steward-unit');
+      const stewardUnit = ensureStewardUnit();
+
       cliOutput(
         {
           initialized: result.initialized,
@@ -274,6 +278,7 @@ export const initCommand = defineCommand({
           // Phase 5 — greenfield/brownfield classification + LAFS nextSteps
           ...(result.classification ? { classification: result.classification } : {}),
           ...(nextSteps.length > 0 ? { nextSteps } : {}),
+          stewardUnit,
         },
         { command: 'init' },
       );

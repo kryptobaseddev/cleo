@@ -9,8 +9,13 @@ import { join } from 'node:path';
 import type { AcceptanceGate, Task, TasksAddParams } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { setConfigValue } from '../../config.js';
 import { CleoError } from '../../errors.js';
-import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import {
+  createTestDb,
+  seedLegacyTextAcceptance,
+  type TestDbEnv,
+} from '../../store/__tests__/test-db-helper.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb, resetDbState } from '../../store/sqlite.js';
 import {
@@ -517,6 +522,32 @@ describe('addTask (integration)', () => {
     expect(child.task.type).toBe('task');
   });
 
+  it.each([
+    { name: 'preset only', hierarchy: { enforcementProfile: 'human-cognitive' }, limited: true },
+    {
+      name: 'explicit unlimited caps',
+      hierarchy: { enforcementProfile: 'human-cognitive', maxSiblings: 0, maxActiveSiblings: 0 },
+      limited: false,
+    },
+    { name: 'no profile', hierarchy: {}, limited: false },
+  ])('honors loaded hierarchy caps for $name', async ({ hierarchy, limited }) => {
+    await setConfigValue('hierarchy', hierarchy, env.tempDir);
+    const parent = await addTask(
+      { title: 'Profile parent', type: 'epic', skipContainmentInvariant: true },
+      env.tempDir,
+      accessor,
+    );
+    for (const title of ['Alpha', 'Bravo', 'Charlie']) {
+      await addTask({ title, parentId: parent.task.id }, env.tempDir, accessor);
+    }
+    const next = addTask({ title: 'Delta', parentId: parent.task.id }, env.tempDir, accessor);
+    if (limited) {
+      await expect(next).rejects.toMatchObject({ code: ExitCode.SIBLING_LIMIT });
+    } else {
+      expect((await next).task.parentId).toBe(parent.task.id);
+    }
+  });
+
   it('preserves typed parent gates when a later child adds its projection', async () => {
     const gate: AcceptanceGate = {
       kind: 'test',
@@ -527,7 +558,9 @@ describe('addTask (integration)', () => {
       expect: 'exit0',
       timeoutMs: 1800000,
     };
-    const literal = JSON.stringify(gate);
+    // T12292: gate JSON passed as text acceptance is now refused (AC3), so the
+    // parent's text criterion is real prose; the typed gate still comes from reqAdd.
+    const literal = 'Parent harness stays documented in prose';
     await addTask(
       {
         title: 'Parent gate first',
@@ -568,6 +601,47 @@ describe('addTask (integration)', () => {
     expect((await accessor.loadSingleTask('T001'))?.acceptance).toEqual(
       JSON.parse(persisted.stdout),
     );
+    expect((await accessor.getAcRows('T001')).slice(0, 2)).toEqual(before);
+  });
+
+  it('keeps a legacy gate-JSON text row beside a typed gate when children project (T14635)', async () => {
+    const gate: AcceptanceGate = {
+      kind: 'test',
+      req: 'PARENT-TYPED',
+      description: 'Parent harness remains executable',
+      command: 'node',
+      args: ['absent-parent.mjs'],
+      expect: 'exit0',
+      timeoutMs: 1800000,
+    };
+    // Stored before T12292 refused gate JSON as text; seeded past that boundary.
+    const legacy = JSON.stringify(gate);
+    await addTask(
+      {
+        title: 'Legacy parent',
+        description: 'Legacy gate-JSON text beside a typed gate',
+        type: 'epic',
+        skipContainmentInvariant: true,
+      },
+      env.tempDir,
+      accessor,
+    );
+    await seedLegacyTextAcceptance(accessor, 'T001', legacy);
+    await reqAdd(env.tempDir, 'T001', gate, accessor);
+    const before = await accessor.getAcRows('T001');
+    expect(before.map((row) => row.kind)).toEqual(['text', 'evidence_bound']);
+
+    await addTask(
+      { title: 'Only child', description: 'Projects onto the legacy parent', parentId: 'T001' },
+      env.tempDir,
+      accessor,
+    );
+
+    expect((await accessor.loadSingleTask('T001'))?.acceptance).toEqual([
+      legacy,
+      gate,
+      'Complete child T002: Only child',
+    ]);
     expect((await accessor.getAcRows('T001')).slice(0, 2)).toEqual(before);
   });
 

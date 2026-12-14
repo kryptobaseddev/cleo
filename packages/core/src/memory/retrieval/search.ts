@@ -19,10 +19,15 @@ import type {
 } from '@cleocode/contracts';
 import { memoryFindHitNext } from '../../mvi-helpers.js';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
-import { hybridSearch, searchBrain } from '../brain-search.js';
+import { hybridSearch, recallEligibleDate, searchBrain } from '../brain-search.js';
 import { searchSimilar } from '../brain-similarity.js';
-import { isCurrentMemoryEntry, memoryEligibilityClause } from '../eligibility.js';
-import { scheduleCitationTracking, scheduleRetrievalTelemetry } from './telemetry.js';
+import {
+  autoRowExclusionClause,
+  isCurrentMemoryEntry,
+  memoryEligibilityClause,
+} from '../eligibility.js';
+import { rankFtsAcrossTables } from '../recall-ranking.js';
+import { scheduleRetrievalTelemetry } from './telemetry.js';
 
 // Re-export budget types so callers that import from brain-retrieval.ts keep working.
 export type { BudgetedEntry, BudgetedResult, BudgetedRetrievalOptions } from '@cleocode/contracts';
@@ -42,8 +47,9 @@ export type { BudgetedEntry, BudgetedResult, BudgetedRetrievalOptions } from '@c
  * @param params - Search parameters
  * @returns Compact search results with token estimate
  * @remarks Explicit project ownership and the inherited operation lifetime are
- * captured before asynchronous reads. Optional citation and retrieval-log writes
- * are registered before return so the existing background barrier can await them.
+ * captured before asynchronous reads. The optional retrieval-log write is
+ * registered before return so the existing background barrier can await it; the
+ * returned rows are never written (T13947).
  * Session attribution is resolved before scheduling. Telemetry remains best-effort;
  * this result does not claim durable telemetry outcomes or complete runtime callers.
  *
@@ -206,7 +212,7 @@ async function searchBrainCompactCurrent(
       const dates = filters.length ? ` AND ${filters.join(' AND ')}` : '';
       const rows = nativeDb
         .prepare(
-          `SELECT id, ${titleColumn} AS title, ${dateColumn} AS created_at FROM main.brain_${table} WHERE 1=1${memoryEligibilityClause(table, undefined, includeHistory)}${dates} ORDER BY ${dateColumn} DESC LIMIT ?`,
+          `SELECT id, ${titleColumn} AS title, ${dateColumn} AS created_at FROM main.brain_${table} WHERE 1=1${memoryEligibilityClause(table, undefined, includeHistory)}${autoRowExclusionClause(table)}${dates} ORDER BY ${dateColumn} DESC LIMIT ?`,
         )
         .all(...values, effectiveLimit * 2);
       for (const row of rows) {
@@ -250,36 +256,15 @@ async function searchBrainCompactCurrent(
     !includeHistory &&
     ((useRRF && !agentFilter && mode !== 'lexical') || (mode === 'hybrid' && !agentFilter))
   ) {
-    // Run FTS (for dates + table-level data) and RRF fusion in parallel.
-    // FTS gives us row-level dates; RRF gives us the fused ranking order.
-    const [ftsResult, rrfResults] = await Promise.all([
-      searchBrain(projectRoot, query, {
-        limit: effectiveLimit * 3,
-        tables,
-        peerId,
-        includeGlobal,
-      }),
-      hybridSearch(query, projectRoot, { limit: effectiveLimit * 2 }),
-    ]);
-
-    // Build a date map from FTS rows (id -> date string)
-    const dateMap = new Map<string, string>();
-    for (const d of ftsResult.decisions) {
-      const raw = d as Record<string, unknown>;
-      dateMap.set(d.id, (d.createdAt ?? (raw['created_at'] as string)) || '');
-    }
-    for (const p of ftsResult.patterns) {
-      const raw = p as Record<string, unknown>;
-      dateMap.set(p.id, (p.extractedAt ?? (raw['extracted_at'] as string)) || '');
-    }
-    for (const l of ftsResult.learnings) {
-      const raw = l as Record<string, unknown>;
-      dateMap.set(l.id, (l.createdAt ?? (raw['created_at'] as string)) || '');
-    }
-    for (const o of ftsResult.observations) {
-      const raw = o as Record<string, unknown>;
-      dateMap.set(o.id, (o.createdAt ?? (raw['created_at'] as string)) || '');
-    }
+    // One fused list (T13948): FTS of all tables ranked together by recency and
+    // source, plus vector and graph hits. hybridSearch applies quality, peer,
+    // lifecycle and auto-row gating to every source and returns row dates.
+    const rrfResults = await hybridSearch(query, projectRoot, {
+      limit: effectiveLimit * 2,
+      tables,
+      peerId,
+      includeGlobal,
+    });
 
     // Apply table filter when specified (map singular type names to plural table names)
     const singularToTable: Record<string, string> = {
@@ -309,16 +294,13 @@ async function searchBrainCompactCurrent(
           id: r.id,
           type: r.type as 'decision' | 'pattern' | 'learning' | 'observation',
           title: r.title.slice(0, 80),
-          date: dateMap.get(r.id) ?? '',
+          date: r.date ?? '',
           relevance,
           rrfScore,
           bm25Score,
         };
       })
-      .filter((r) => {
-        // Only include items that the FTS scan returned (ensures quality gating is respected)
-        return dateMap.has(r.id);
-      });
+      .filter((r) => r.type in singularToTable);
 
     if (tables && tables.length > 0) {
       results = results.filter((r) =>
@@ -366,70 +348,34 @@ async function searchBrainCompactCurrent(
     includeHistory,
   });
 
-  // Project full results to compact format.
-  // Note: searchBrain() returns rows from raw SQL (nativeDb) which use
-  // snake_case column names, but the TypeScript types are camelCase.
-  // We handle both naming conventions for robustness.
-  let results: BrainCompactHit[] = [];
-
-  if (!agentFilter) {
-    for (const d of searchResult.decisions) {
-      const raw = d as Record<string, unknown>;
-      results.push({
-        id: d.id,
-        type: 'decision',
-        title: d.decision.slice(0, 80),
-        date: (d.createdAt ?? (raw['created_at'] as string)) || '',
-      });
-    }
-
-    for (const p of searchResult.patterns) {
-      const raw = p as Record<string, unknown>;
-      results.push({
-        id: p.id,
-        type: 'pattern',
-        title: p.pattern.slice(0, 80),
-        date: (p.extractedAt ?? (raw['extracted_at'] as string)) || '',
-      });
-    }
-
-    for (const l of searchResult.learnings) {
-      const raw = l as Record<string, unknown>;
-      results.push({
-        id: l.id,
-        type: 'learning',
-        title: l.insight.slice(0, 80),
-        date: (l.createdAt ?? (raw['created_at'] as string)) || '',
-      });
-    }
+  // T418: the agent filter applies to observations only.
+  if (agentFilter) {
+    searchResult.observations = searchResult.observations.filter(
+      (o) => (o.agent ?? null) === agent,
+    );
   }
 
-  for (const o of searchResult.observations) {
-    const raw = o as Record<string, unknown>;
-    // T418: apply agent post-filter when specified
-    if (agentFilter) {
-      const rowAgent = o.agent ?? (raw['agent'] as string | null) ?? null;
-      if (rowAgent !== agent) continue;
-    }
-    results.push({
-      id: o.id,
-      type: 'observation',
-      title: o.title.slice(0, 80),
-      date: (o.createdAt ?? (raw['created_at'] as string)) || '',
-    });
-  }
+  // One list across tables, ranked by BM25 order, recency and source (T13948).
+  let results: BrainCompactHit[] = rankFtsAcrossTables(searchResult).map((hit) => ({
+    id: hit.id,
+    type: hit.type as BrainCompactHit['type'],
+    title: hit.title.slice(0, 80),
+    date: hit.date,
+  }));
 
   // Apply date filters client-side if provided (T1900: since also applied here)
   if (since) results = results.filter((r) => r.date >= since);
   if (dateStart) results = results.filter((r) => r.date >= dateStart);
   if (dateEnd) results = results.filter((r) => r.date <= dateEnd);
 
+  results = results.slice(0, effectiveLimit);
+
   // Enrich each hit with _next progressive disclosure directives
   for (const hit of results) {
     hit._next = memoryFindHitNext(hit.id);
   }
 
-  // Citation tracking + retrieval logging (non-blocking)
+  // Retrieval logging (non-blocking); the returned rows are never written.
   if (results.length > 0) {
     const returnedIds = results.map((r) => r.id);
     await scheduleRetrievalTelemetry(projectRoot, query, returnedIds, 'find', results.length * 50);
@@ -466,7 +412,7 @@ const DEFAULT_TOKEN_BUDGET = 500;
  *   - Walk list, accumulate token cost (≈ textLen/4), stop at budget.
  *   - Episodic entries dropped first when budget is tight.
  *
- * Citation tracking uses the existing background lifecycle barrier.
+ * A pure read: no citation or `updated_at` write on the returned rows (T13947).
  *
  * @param projectRoot - Project root directory
  * @param query - Text to search for
@@ -474,9 +420,7 @@ const DEFAULT_TOKEN_BUDGET = 500;
  * @param options - Optional filters (types, tiers, verified)
  * @returns Retrieved entries within budget with token accounting
  * @remarks Explicit project scope and inherited execution are captured before
- * reads. Citation writes retain that original deadline and cancellation; no new
- * maintenance budget is created. Underlying telemetry remains best-effort and is
- * not represented as a durable receipt in this result.
+ * reads.
  * @example
  * ```ts
  * const result = await retrieveWithBudget(projectRoot, 'authentication', 500);
@@ -623,13 +567,16 @@ async function retrieveWithBudgetScoped(
     });
   }
 
-  // B. Merge vector scores (distance → similarity: similarity = 1 - distance)
+  // B. Merge vector scores (distance → similarity: similarity = 1 - distance).
+  // A vector-only hit passes the gate FTS hits passed in searchBrain (T13968).
+  const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+  const nativeDb = getBrainNativeDb(projectRoot);
   for (const v of vecResults) {
     const simScore = Math.max(0, 1 - v.distance);
     const existing = candidateMap.get(v.id);
     if (existing) {
       existing.vecScore = simScore;
-    } else {
+    } else if (nativeDb && recallEligibleDate(nativeDb, v.type, v.id) !== null) {
       candidateMap.set(v.id, {
         id: v.id,
         type: v.type,
@@ -756,14 +703,6 @@ async function retrieveWithBudgetScoped(
       memoryType: candidate.memoryType,
     });
     tokensUsed += entryTokens;
-  }
-
-  // -------------------------------------------------------------------------
-  // Citation tracking — non-blocking background increment
-  // -------------------------------------------------------------------------
-  if (result.length > 0) {
-    const returnedIds = result.map((e) => e.id);
-    scheduleCitationTracking(projectRoot, returnedIds);
   }
 
   return {

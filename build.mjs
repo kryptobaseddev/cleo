@@ -26,7 +26,7 @@ import * as esbuild from 'esbuild';
 import { chmod, cp, mkdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve, dirname, join, relative, isAbsolute, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { depsFor } from './scripts/build-deps.mjs';
 
@@ -101,6 +101,9 @@ const SUBPATH_DIRS = [
   // T13420 — the ask-enforce Stop-hook classifier, loaded by `cleo hook
   // ask-enforce` through @cleocode/core/harness/ask-enforce.js.
   'harness',
+  // T13793 — goal/v1 protocol ops (`cleo goal draft`/`close`), loaded through
+  // @cleocode/core/goal/*.js.
+  'goal',
 ];
 
 
@@ -248,7 +251,6 @@ const sharedExternals = [
   'proper-lockfile',
   'write-file-atomic',
   'pino',
-  'pino-roll',
   'pino-pretty',
   'drizzle-orm',
   'ajv',
@@ -399,6 +401,36 @@ const coreBuildOptions = {
   ],
 };
 
+/**
+ * Core entry points bundled per esbuild call (T14348).
+ *
+ * Every entry is a self-contained bundle of its whole relative import graph
+ * (no `splitting`), and one esbuild call holds every output and sourcemap in
+ * memory until it writes. With ~900 entries that call peaked at 14.8 GiB RSS
+ * on a 16 GiB ubuntu-latest runner (CI run 42688088176: 230 MiB available,
+ * 1.9 GiB swapped) and held ~10 GiB through the tsc declaration step after
+ * it; as core grew, the runner began killing the job at Wave 5 ("The runner
+ * has received a shutdown signal"). Entries are independent, so bundling them
+ * in sequential batches writes the same files with a fraction of the peak.
+ */
+const CORE_ESBUILD_BATCH = 100;
+
+/**
+ * Build `options.entryPoints` in sequential batches of `batchSize`, so the
+ * outputs one esbuild call holds in memory stay bounded (T14348). Only valid
+ * without `splitting`, where each entry's output depends on that entry alone.
+ *
+ * @param {esbuild.BuildOptions & { entryPoints: { in: string; out: string }[] }} options
+ * @param {number} batchSize
+ */
+async function buildEntriesInBatches(options, batchSize) {
+  if (options.splitting) throw new Error('buildEntriesInBatches: batches would split shared chunks');
+  const all = options.entryPoints;
+  for (let i = 0; i < all.length; i += batchSize) {
+    await esbuild.build({ ...options, entryPoints: all.slice(i, i + batchSize) });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 2. @cleocode/cleo — CLI bundle (MCP removed per MODERN-CLI-STANDARD)
 //    Bundles @cleocode/adapters, @cleocode/nexus, @cleocode/playbooks and
@@ -537,7 +569,17 @@ const cleoBuildOptions = {
 /** @type {esbuild.BuildOptions} */
 const adaptersBuildOptions = {
   // Every public adapters export must have a built runtime entry (T13490).
-  entryPoints: ['packages/adapters/src/index.ts', 'packages/adapters/src/heavy-command-hook.ts', 'packages/adapters/src/project-hook-delivery.ts', 'packages/adapters/src/project-hook-native.ts'],
+  entryPoints: [
+    'packages/adapters/src/index.ts',
+    'packages/adapters/src/manifests.ts',
+    'packages/adapters/src/orca-execution.ts',
+    'packages/adapters/src/heavy-command-hook.ts',
+    'packages/adapters/src/project-hook-delivery.ts',
+    'packages/adapters/src/project-hook-native.ts',
+    ...readdirSync(resolve(__dirname, 'packages/adapters/src/providers'))
+      .map((id) => `packages/adapters/src/providers/${id}/index.ts`)
+      .filter((entry) => existsSync(resolve(__dirname, entry))),
+  ],
   bundle: true,
   platform: 'node',
   target: 'node24',
@@ -921,7 +963,7 @@ async function build() {
   // ---------------------------------------------------------------------------
   console.log('\n[build] Wave 5: core (esbuild + tsc declarations)');
   assertDepsReady('packages/core/dist/');
-  await esbuild.build(coreBuildOptions);
+  await buildEntriesInBatches(coreBuildOptions, CORE_ESBUILD_BATCH);
   await sanitizeSourcemaps('packages/core/dist'); // T9184
   console.log('  -> packages/core/dist/index.js');
   // esbuild doesn't emit .d.ts — run tsc for declarations only.
@@ -1231,6 +1273,13 @@ async function build() {
   console.log('\n[build] Wave 9: cleo-os');
   await buildPkg('@cleocode/cleo-os', 'packages/cleo-os/dist/');
   await chmod('packages/cleo-os/dist/cli.js', 0o755).catch(() => {});
+
+  // Stamp each package's dist with the hash of the source it was built from
+  // (T14097), so a test run can tell a stale build from a fresh checkout.
+  const { writeSourceStamps } = await import(
+    pathToFileURL(resolve(__dirname, 'packages/core/dist/tasks/workspace-resolution.js')).href
+  );
+  console.log(`  -> dist/.source-stamp.json in ${writeSourceStamps(__dirname).length} packages`);
 
   console.log(`\nBuild complete. (${Date.now() - buildStart}ms total)`);
 }

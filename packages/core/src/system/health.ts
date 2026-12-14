@@ -7,15 +7,22 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 import type { DependencyReport } from '@cleocode/contracts';
 import { findOnPath } from '@cleocode/paths';
+import {
+  checkRuntimeFileHistory,
+  checkTrackedCleoRuntime,
+  untrackCleoRuntimeFiles,
+} from '../doctor/cleo-runtime-tracking.js';
+import { checkCloudSyncedProject } from '../doctor/cloud-sync-folder.js';
 import { rowIdentityDoctorCheck } from '../doctor/row-identity.js';
 import { syncSealerDoctorCheck } from '../doctor/sync-sealer.js';
 import { syncTriggersDoctorCheck } from '../doctor/sync-triggers.js';
 import { twinCollapseDoctorCheck } from '../doctor/twin-collapse.js';
 import { checkGitHooks, type HookCheckResult } from '../hooks.js';
 import { checkCaampBinary, checkGlobalInstructionDelivery, checkInjection } from '../injection.js';
+import { findActiveLogFile, resolveLoggerConfig } from '../logger.js';
 import {
   getAgentsHome,
   getCleoHome,
@@ -52,12 +59,14 @@ import {
   type CheckResult,
   checkAffectedTestScope,
   checkCanonicalRcasdPaths,
+  checkCiSatisfies,
   checkCleoGitignore,
   checkCoreFilesNotIgnored,
   checkLegacyAgentOutputs,
   checkNodeVersion,
   checkProjectIdentity,
   checkProjectNameDrift,
+  checkStagedCleoState,
   checkVitalFilesTracked,
 } from '../validation/doctor/checks.js';
 import { checkAllDependencies } from './dependencies.js';
@@ -83,19 +92,30 @@ const databaseSyncCtor = (() => {
 /** Stale JSON files that should not exist alongside tasks.db (ADR-006). */
 const STALE_JSON_FILES = ['todo.json', 'sessions.json', 'todo-archive.json'] as const;
 
-function resolveStructuredLogPath(cleoDir: string): string {
-  const defaultPath = join(cleoDir, 'logs', 'cleo.log');
-  const configPath = join(cleoDir, 'config.json');
-  if (!existsSync(configPath)) return defaultPath;
-  try {
-    const config = JSON.parse(readFileSync(configPath, 'utf-8')) as {
-      logging?: { filePath?: string };
-    };
-    if (!config.logging?.filePath) return defaultPath;
-    return join(cleoDir, config.logging.filePath);
-  } catch {
-    return defaultPath;
-  }
+/** Result of {@link checkStructuredLog}. */
+interface StructuredLogStatus {
+  /** Whether a dated log file exists for the configured path. */
+  present: boolean;
+  /** One-line message naming the file found, or the path that was expected. */
+  message: string;
+}
+
+/**
+ * Look for the structured log the file logger writes (T14641). The logger
+ * never writes the configured path (`logs/cleo.log`) itself, only its dated
+ * `cleo.<yyyy-MM-dd>.<n>.log` files, so this reads the same merged settings
+ * as the logger and looks for the newest dated file.
+ */
+function checkStructuredLog(cleoDir: string): StructuredLogStatus {
+  const logPath = join(cleoDir, resolveLoggerConfig(cleoDir).filePath);
+  const active = findActiveLogFile(logPath);
+  if (active) return { present: true, message: `structured log present: ${active}` };
+  const ext = extname(logPath);
+  const pattern = `${basename(logPath, ext)}.<yyyy-MM-dd>.<n>${ext}`;
+  return {
+    present: false,
+    message: `structured log not found: no ${pattern} in ${dirname(logPath)}`,
+  };
 }
 
 /**
@@ -166,7 +186,8 @@ function checkAuditLogAvailability(dbPath: string): HealthCheck {
     const db = new databaseSyncCtor(dbPath, { readOnly: true });
     try {
       const tableRow = db
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='audit_log'")
+        // T13777: the audit (dispatch and task mutations) lives in tasks_audit_log.
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tasks_audit_log'")
         .get() as { name?: string } | undefined;
 
       if (!tableRow?.name) {
@@ -177,7 +198,7 @@ function checkAuditLogAvailability(dbPath: string): HealthCheck {
         };
       }
 
-      const countRow = db.prepare('SELECT COUNT(1) AS count FROM audit_log').get() as
+      const countRow = db.prepare('SELECT COUNT(1) AS count FROM tasks_audit_log').get() as
         | { count?: number }
         | undefined;
       return {
@@ -199,7 +220,8 @@ function checkAuditLogAvailability(dbPath: string): HealthCheck {
 
 export interface HealthCheck {
   name: string;
-  status: 'pass' | 'warn' | 'fail';
+  /** `info`: the check could not complete (coverage missing, T14549) — never a pass. */
+  status: 'pass' | 'warn' | 'fail' | 'info';
   message?: string;
   /** Machine-readable detail for checks that carry more than a message (T12886). */
   details?: Record<string, unknown>;
@@ -214,7 +236,8 @@ export interface HealthResult {
 
 export interface DiagnosticsCheck {
   name: string;
-  status: 'pass' | 'warn' | 'fail';
+  /** `info`: the check could not complete (counted in `total`, never as passed; T14549). */
+  status: 'pass' | 'warn' | 'fail' | 'info';
   details?: string;
   fix?: string;
 }
@@ -252,6 +275,8 @@ export async function getSystemHealth(
   // E6-L1 (T11521): the tasks domain now lives in the consolidated `cleo.db`
   // (opened via openDualScopeDb('project')), not the legacy `tasks.db`.
   const dbPath = join(cleoDir, 'cleo.db');
+  // T14751: the maintenance check reads attempt rows only from a store this probe passed.
+  let storeProbeOk = false;
   {
     const { probeDb } = await import('./project-health.js');
     const probe = await probeDb(dbPath);
@@ -272,6 +297,7 @@ export async function getSystemHealth(
     } else if (probe.sizeBytes === 0) {
       checks.push({ name: 'tasks_db', status: 'warn', message: 'tasks.db exists but is empty' });
     } else {
+      storeProbeOk = true;
       checks.push({
         name: 'tasks_db',
         status: 'pass',
@@ -434,6 +460,31 @@ export async function getSystemHealth(
     }
   }
 
+  // T14549: store-corruption causes — git-tracked .cleo runtime files, the
+  // commits that added them, and a project inside a cloud-synced folder.
+  for (const result of [
+    checkTrackedCleoRuntime(projectRoot),
+    checkRuntimeFileHistory(projectRoot),
+    checkCloudSyncedProject(projectRoot),
+  ]) {
+    // `info` is either "not a git repository" (nothing to report) or a check
+    // that could not complete (`details.incomplete`), which is surfaced.
+    const incomplete = result.status === 'info' && result.details['incomplete'] === true;
+    if (result.status === 'info' && !incomplete) continue;
+    checks.push({
+      name: result.id,
+      status: incomplete
+        ? 'info'
+        : result.status === 'passed'
+          ? 'pass'
+          : result.status === 'warning'
+            ? 'warn'
+            : 'fail',
+      message: result.fix ? `${result.message}. Fix: ${result.fix}` : result.message,
+      details: result.details,
+    });
+  }
+
   // T13125: is tool:test evidence scoped to the affected packages, or does
   // every verify run the whole workspace suite? An `info` proposal (a derived
   // affectedCommand to pin) passes; a workspace with no scope at all warns.
@@ -460,20 +511,8 @@ export async function getSystemHealth(
   }
 
   if (opts?.detailed) {
-    const logPath = resolveStructuredLogPath(cleoDir);
-    if (existsSync(logPath)) {
-      checks.push({
-        name: 'log_file',
-        status: 'pass',
-        message: `structured log present: ${logPath}`,
-      });
-    } else {
-      checks.push({
-        name: 'log_file',
-        status: 'warn',
-        message: `structured log not found: ${logPath}`,
-      });
-    }
+    const log = checkStructuredLog(cleoDir);
+    checks.push({ name: 'log_file', status: log.present ? 'pass' : 'warn', message: log.message });
 
     const backupDir = join(cleoDir, '.backups');
     if (existsSync(backupDir)) {
@@ -523,6 +562,97 @@ export async function getSystemHealth(
       message: hook.fix ? `${hook.message}. Remedy: ${hook.fix}` : hook.message,
       ...(hook.details === undefined ? {} : { details: hook.details }),
     });
+  }
+
+  // T14751: BRAIN maintenance overdue age, last attempt and last failure,
+  // with the fix command. Never-maintained stores are overdue. Read-only: the
+  // rows are read only after the store probe above passed; otherwise the
+  // check reports that there is no store to maintain, and opens nothing.
+  if (existsSync(cleoDir)) {
+    try {
+      const { readMaintainHealth, readProjectMaintainHealth, maintainHealthLine } = await import(
+        '../memory/maintain-health.js'
+      );
+      const maintenance = storeProbeOk
+        ? await readProjectMaintainHealth(projectRoot)
+        : readMaintainHealth(null, cleoDir, {}, `no readable project store at ${dbPath}`);
+      // The scheduler unit is the steward unit's own report (T14750): quiet
+      // when installed or for a dev checkout.
+      const { stewardUnitBriefingLine } = await import('../memory/steward-unit.js');
+      const unit = stewardUnitBriefingLine();
+      checks.push({
+        name: 'brain_maintenance',
+        status:
+          maintenance.state === 'no-store'
+            ? 'info'
+            : maintenance.state !== 'healthy' || unit !== null
+              ? 'warn'
+              : 'pass',
+        message: [
+          maintainHealthLine(maintenance) ?? `BRAIN maintenance ran ${maintenance.lastSuccessAt}`,
+          ...(unit === null ? [] : [unit]),
+        ].join('. '),
+        details: { ...maintenance, unit },
+      });
+    } catch (error) {
+      checks.push({
+        name: 'brain_maintenance',
+        status: 'info',
+        message: `maintenance health unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+
+  // T13787: the owner enrollment behind evidence.overrideCapPerSession —
+  // fingerprint, when, which session and terminal — so the owner can spot an
+  // enrollment an agent made, and any tampered or unanchored owner settings.
+  try {
+    const { ownerEnrollmentStatus } = await import('../security/override-cap-setting.js');
+    const owner = await ownerEnrollmentStatus(projectRoot);
+    const { countLegacyOwnerTokens } = await import('../store/session-store.js');
+    // T14751: getDb would create a missing store; read only one the probe passed.
+    const legacy = storeProbeOk ? await countLegacyOwnerTokens(projectRoot).catch(() => 0) : 0;
+    if (legacy > 0)
+      owner.warnings.push(
+        `${legacy} session(s) still hold a legacy HMAC owner-auth token (a cheap offline password oracle); the next \`cleo session start\` clears them`,
+      );
+    checks.push({
+      name: 'owner_enrollment',
+      status:
+        owner.status === 'tampered' || owner.status === 'unconfirmed'
+          ? 'fail'
+          : owner.warnings.length > 0
+            ? 'warn'
+            : 'pass',
+      message:
+        owner.warnings.length > 0
+          ? `${owner.message} Check: ${owner.warnings.join('; ')}.`
+          : owner.message,
+      details: { ...owner },
+    });
+  } catch {
+    // An unreadable enrollment must not break doctor; resolveOverrideCap audits it.
+  }
+
+  // T14141: standing release authorizations an agent's `cleo release cut --yes`
+  // may use, so the owner sees what is active and anything tampered.
+  try {
+    const { listReleaseAuthorizations } = await import('../release/authorization.js');
+    const grants = await listReleaseAuthorizations(projectRoot);
+    const active = grants.filter((g) => g.state === 'active');
+    const tampered = grants.filter((g) => g.state === 'tampered');
+    if (grants.length > 0)
+      checks.push({
+        name: 'release_authorizations',
+        status: tampered.length > 0 ? 'fail' : 'pass',
+        message:
+          tampered.length > 0
+            ? `${tampered.length} release authorization(s) are tampered and ignored: ${tampered.map((g) => `${g.id} (${g.why ?? 'tampered'})`).join('; ')}`
+            : `${active.length} active release authorization(s)${active.length > 0 ? `: ${active.map((g) => `${g.id} ${g.scope} until ${g.expiresAt}`).join('; ')}` : ''}`,
+        details: { grants },
+      });
+  } catch {
+    // An unreadable grant file must not break doctor.
   }
 
   // Get version
@@ -699,7 +829,11 @@ function mapCheckResult(cr: CheckResult): DoctorCheck {
       cr.status === 'passed'
         ? 'ok'
         : cr.status === 'info'
-          ? 'ok'
+          ? // A check that could not complete (T14549) is never ok: it stays
+            // visible, and `cleo doctor --fix` runs its fixer, which refuses.
+            cr.details['incomplete'] === true
+            ? 'warning'
+            : 'ok'
           : cr.status === 'warning'
             ? 'warning'
             : 'error',
@@ -906,6 +1040,81 @@ export async function checkHeavyCommandHooks(projectRoot: string): Promise<Docto
 }
 
 /**
+ * The CLEO Goal runtime check (`@cleocode/goal`, bin `cleo-goal` or `ocg`):
+ * installed or missing, its version, and whether its `status --json` speaks a
+ * schema this CLEO understands. Local only: npm is asked for the latest
+ * version only with `checkUpdates` (`cleo doctor goal-runtime
+ * --check-updates`), never by a bare `cleo doctor`. CLEO works without the
+ * runtime, so a missing bin is informational (`ok`) unless an opted-in npm
+ * lookup found the package.
+ *
+ * @param projectRoot - absolute project root (cwd of `cleo-goal status --json`)
+ * @param options - `checkUpdates` asks npm for the latest version (network)
+ * @returns the `goal_runtime` check
+ * @task T13819
+ */
+export async function checkGoalRuntime(
+  projectRoot: string,
+  options: { readonly checkUpdates?: boolean } = {},
+): Promise<DoctorCheck> {
+  const { GOAL_INSTALL_COMMAND, GOAL_PACKAGE, inspectGoalRuntime, readGoalStatus } = await import(
+    '../goal/runtime.js'
+  );
+  const s = inspectGoalRuntime(process.env, options);
+  const latest =
+    options.checkUpdates !== true
+      ? ''
+      : s.latest === null
+        ? ' (not found on npm)'
+        : ` (latest ${s.latest})`;
+  if (s.bin === null) {
+    const foreign = s.foreign === null ? '' : `; found ${s.foreign}, which is not CLEO Goal`;
+    return {
+      check: 'goal_runtime',
+      status: s.latest === null && s.foreign === null ? 'ok' : 'warning',
+      message: `CLEO Goal (${GOAL_PACKAGE}) not installed${latest}${foreign}; goal runs are unavailable, the rest of CLEO is unaffected`,
+      details: { bin: null, foreign: s.foreign, version: null, latest: s.latest },
+      ...(s.latest === null && s.foreign === null ? {} : { fix: GOAL_INSTALL_COMMAND }),
+    };
+  }
+  // Bounded like --version: a slow machine reports the goal as unknown, not a slow doctor.
+  const status = readGoalStatus(projectRoot, process.env, 2000);
+  const details = {
+    bin: s.bin,
+    version: s.version,
+    latest: s.latest,
+    goal: status.success ? status.data.goal : null,
+    goalStatus: status.success ? status.data.status : null,
+  };
+  const head = `CLEO Goal ${s.version ?? '(version unknown)'} at ${s.bin}${latest}`;
+  if (!status.success && status.error.code === 'E_GOAL_RUNTIME_TIMEOUT') {
+    return {
+      check: 'goal_runtime',
+      status: s.updateAvailable ? 'warning' : 'ok',
+      message: `${head}, goal unknown (status --json did not answer within 2 s)`,
+      details,
+      ...(s.updateAvailable ? { fix: GOAL_INSTALL_COMMAND } : {}),
+    };
+  }
+  if (!status.success) {
+    return {
+      check: 'goal_runtime',
+      status: 'warning',
+      message: `${head}: status --json failed: ${status.error.message}`,
+      details,
+      ...(status.error.fix === undefined ? {} : { fix: status.error.fix }),
+    };
+  }
+  return {
+    check: 'goal_runtime',
+    status: s.updateAvailable ? 'warning' : 'ok',
+    message: `${head}, goal ${status.data.goal ?? 'none'} (${status.data.status})${s.updateAvailable ? ', update available' : ''}`,
+    details,
+    ...(s.updateAvailable ? { fix: GOAL_INSTALL_COMMAND } : {}),
+  };
+}
+
+/**
  * Run adapter health checks for all discovered adapters and return doctor
  * check entries. Returns an empty array when no adapters are initialized
  * (adapters are optional — their absence is not an error).
@@ -978,15 +1187,16 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   for (const dep of depReport.results) {
     const isRequired = dep.category === 'required';
     const status: 'ok' | 'warning' | 'error' = dep.healthy
-      ? dep.installed
+      ? dep.installed && !dep.error
         ? 'ok'
-        : 'warning' // optional/feature not installed — warn, not error
+        : 'warning' // optional/feature not installed or partly working — warn, not error
       : isRequired
         ? 'error'
         : 'warning';
 
+    // An installed dependency can still report a gap, e.g. missing grammars (T14665).
     const message = dep.installed
-      ? `${dep.name}${dep.version ? ` ${dep.version}` : ''}${dep.location ? ` (${dep.location})` : ''}`
+      ? `${dep.name}${dep.version ? ` ${dep.version}` : ''}${dep.location ? ` (${dep.location})` : ''}${dep.error ? `: ${dep.error}` : ''}`
       : (dep.error ?? `${dep.name} not found`);
 
     checks.push({
@@ -1095,15 +1305,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
     });
   }
 
-  const logPath = resolveStructuredLogPath(cleoDir);
-  const logExists = existsSync(logPath);
-  checks.push({
-    check: 'log_file',
-    status: logExists ? 'ok' : 'warning',
-    message: logExists
-      ? `structured log present: ${logPath}`
-      : `structured log not found: ${logPath}`,
-  });
+  const log = checkStructuredLog(cleoDir);
+  checks.push({ check: 'log_file', status: log.present ? 'ok' : 'warning', message: log.message });
 
   // 4. Check root .gitignore for .cleo/ blocking
   const rootGitignorePath = join(projectRoot, '.gitignore');
@@ -1132,6 +1335,12 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   // 5. Gitignore integrity, vital files, legacy paths, canonical paths (delegated to core checks)
   checks.push(mapCheckResult(checkCleoGitignore(projectRoot)));
   checks.push(mapCheckResult(checkVitalFilesTracked(projectRoot)));
+  // T14189: CLEO runtime state staged at any path (the managed pre-commit's rule).
+  checks.push(mapCheckResult(checkStagedCleoState(projectRoot)));
+  // T14549: tracked .cleo runtime files, their history, cloud-synced project folder.
+  checks.push(mapCheckResult(checkTrackedCleoRuntime(projectRoot)));
+  checks.push(mapCheckResult(checkRuntimeFileHistory(projectRoot)));
+  checks.push(mapCheckResult(checkCloudSyncedProject(projectRoot)));
   checks.push(mapCheckResult(checkCoreFilesNotIgnored(projectRoot)));
   checks.push(mapCheckResult(checkLegacyAgentOutputs(projectRoot)));
   // ADR-045: canonical RCASD paths (T708)
@@ -1169,6 +1378,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(mapCheckResult(checkProjectContext(projectRoot)));
   // T13125: is tool:test scoped to the affected packages, or the whole suite?
   checks.push(mapCheckResult(checkAffectedTestScope(projectRoot)));
+  // T13096: GitHub workflows but no evidence.ciSatisfies, with the block to add.
+  checks.push(mapCheckResult(await checkCiSatisfies(projectRoot)));
 
   checks.push(mapCheckResult(checkInjection(projectRoot)));
 
@@ -1181,6 +1392,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
 
   // T13124: is the heavy-command hook in place for every agent harness in use?
   checks.push(...(await checkHeavyCommandHooks(projectRoot)));
+  // T13819: the optional CLEO Goal runtime (installed, version, update available).
+  checks.push(await checkGoalRuntime(projectRoot));
 
   // Contributor project channel check (ADR-029)
   checks.push(checkContributorChannel(projectRoot));
@@ -1499,6 +1712,12 @@ export async function runDoctorFixes(projectRoot: string): Promise<FixResult[]> 
     // checks that detect them previously had NO fixer here, so `doctor --fix`
     // silently skipped them — and the prescription they printed
     // (`cleo upgrade`) re-runs injection, which is what created the duplicates.
+    // T14549: untrack .cleo runtime files with `git rm --cached` only; the
+    // message names the commit to make. Idempotent.
+    tracked_cleo_runtime: async () => {
+      const r = await untrackCleoRuntimeFiles(projectRoot);
+      return { check: 'tracked_cleo_runtime', action: r.action, message: r.message };
+    },
     caamp_marker_integrity: () => repairCaampMarkers(projectRoot),
     agents_md_hub: () => repairCaampMarkers(projectRoot),
   };

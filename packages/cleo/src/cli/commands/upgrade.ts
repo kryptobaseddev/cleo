@@ -35,6 +35,7 @@
 import { resolve } from 'node:path';
 import { CleoError, diagnoseUpgrade, runUpgrade, upgradeWorkflows } from '@cleocode/core/internal';
 import { defineCommand } from 'citty';
+import { cantParses } from '../lib/cant-parses.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { createUpgradeProgress } from '../progress.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -180,6 +181,11 @@ export const upgradeCommand = defineCommand({
       type: 'boolean',
       description: 'Run full codebase analysis and store findings to brain.db',
     },
+    'migrate-hierarchy-defaults': {
+      type: 'boolean',
+      description:
+        'Back up config and remove zero sibling caps, including explicit unlimited overrides, to restore profile defaults',
+    },
     name: {
       type: 'string',
       description: 'Update project name in project-info and nexus registry',
@@ -256,9 +262,16 @@ export const upgradeCommand = defineCommand({
         forceDetect,
         mapCodebase,
         projectName,
+        migrateHierarchyDefaults: args['migrate-hierarchy-defaults'] === true,
+        cantParses,
       });
 
       progress.step(4, 'Verifying results');
+
+      // T14750: install or re-pin this machine's steward unit (cleo maintain).
+      const stewardUnit = isDryRun
+        ? undefined
+        : (await import('@cleocode/core/memory/steward-unit')).ensureStewardUnit();
 
       cliOutput(
         {
@@ -271,6 +284,7 @@ export const upgradeCommand = defineCommand({
           storageMigration: result.storageMigration,
           // T13409: every changed project file with the backup of its previous bytes.
           fileChanges: result.fileChanges,
+          stewardUnit,
         },
         { command: 'upgrade' },
       );

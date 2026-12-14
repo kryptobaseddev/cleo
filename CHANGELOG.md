@@ -1,5 +1,1081 @@
 # Changelog
 
+## [2026.12.3] (2026-12-09)
+
+### Added
+
+- new cleo maintain runs one bounded, locked BRAIN maintenance pass across every registered project; every dream entry now shares one per-store lock _(provenance: [T14749](https://github.com/kryptobaseddev/cleo/search?q=T14749&type=commits), [T14747](https://github.com/kryptobaseddev/cleo/search?q=T14747&type=commits))_
+- cleo briefing and cleo doctor report overdue or failing BRAIN maintenance: overdue age, last attempt and last named failure _(provenance: [T14751](https://github.com/kryptobaseddev/cleo/search?q=T14751&type=commits))_
+- cleo init and cleo upgrade install and re-pin a per-machine launchd or systemd unit that runs cleo maintain every six hours _(provenance: [T14750](https://github.com/kryptobaseddev/cleo/search?q=T14750&type=commits))_
+
+### Fixed
+
+- the deriver batch and memory usage tracking write the store of the project they run for, and a project with no store fails by name instead of reporting nothing to do _(provenance: [T14748](https://github.com/kryptobaseddev/cleo/search?q=T14748&type=commits))_
+
+## [2026.12.2] (2026-12-06)
+
+### Added
+
+- cleo session end --stale <age> bulk-ends idle sessions (dry run by default, --apply to write), keeps their records and takes one backup for the batch _(provenance: [T14708](https://github.com/kryptobaseddev/cleo/search?q=T14708&type=commits))_
+
+### Changed
+
+- cleo calls under a provider session id run one ps instead of four to find their harness _(provenance: [T14744](https://github.com/kryptobaseddev/cleo/search?q=T14744&type=commits))_
+
+### Fixed
+
+- consolidation penalises a contradicting memory pair once, records it with both ids and makes it reversible with cleo memory contradiction-rollback _(provenance: [T13060](https://github.com/kryptobaseddev/cleo/search?q=T13060&type=commits))_
+- Automatic dream runs are off by default (brain.dream.auto); memory consolidate needs --apply _(provenance: [T13058](https://github.com/kryptobaseddev/cleo/search?q=T13058&type=commits))_
+- the dream cycle now reads and writes the store of the project it runs for, even when more than one project is open _(provenance: [T13066](https://github.com/kryptobaseddev/cleo/search?q=T13066&type=commits))_
+- Dream pruning never hard-deletes: rows are invalidated with a receipt; cleo brain compact is the explicit purge _(provenance: [T13062](https://github.com/kryptobaseddev/cleo/search?q=T13062&type=commits))_
+- memory quality scores derive from stored inputs: dream Step 2 and outcome correlation agree, keep contradiction penalties, and a second run writes nothing _(provenance: [T13059](https://github.com/kryptobaseddev/cleo/search?q=T13059&type=commits))_
+- review authors are the task's claimants plus the session and agent named by the PR's Cleo-Session and Cleo-Agent commit trailers, so an unclaimed implementer is an author and the lead that filed a task can still record its verdict _(provenance: [T14718](https://github.com/kryptobaseddev/cleo/search?q=T14718&type=commits))_
+- cleo done --from-merge refuses --plan and names --dry-run; the merge-close status is re-posted when GitHub shows a different one _(provenance: [T14722](https://github.com/kryptobaseddev/cleo/search?q=T14722&type=commits))_
+- the merge sweep refuses, posting nothing, unless the repository gh targets is the store's own, and reports a task this store does not hold as a mapping note instead of a failing cleo/merge-close status _(provenance: [T14711](https://github.com/kryptobaseddev/cleo/search?q=T14711&type=commits))_
+- cleo next suggests only ready leaf tasks (task or subtask), never an epic or saga, and a task created more than 90 days ago that unblocks nothing ranks below recent ready work in its band _(provenance: [T14713](https://github.com/kryptobaseddev/cleo/search?q=T14713&type=commits))_
+- consolidation dedup and summaries supersede observations with a rollback receipt instead of invalidating them without a pointer or prefixing [ARCHIVED] _(provenance: [T13061](https://github.com/kryptobaseddev/cleo/search?q=T13061&type=commits))_
+- cleo session end --stale now ends an abandoned Claude Code, Codex or Gemini session once its harness process is gone _(provenance: [T14741](https://github.com/kryptobaseddev/cleo/search?q=T14741&type=commits))_
+- Sleep consolidation (dream Step 10) with no model answer keeps every prune candidate and reports degraded instead of evicting them all _(provenance: [T13063](https://github.com/kryptobaseddev/cleo/search?q=T13063&type=commits))_
+
+## [2026.12.1] (2026-12-06)
+
+### Fixed
+
+- the merge sweep lets a later green main run stand in when the merge commit failed only on tests a later reviewer-verified PR changed and proved flaky, and names that PR in its reason _(provenance: [T14696](https://github.com/kryptobaseddev/cleo/search?q=T14696&type=commits))_
+
+## [2026.11.22] (2026-11-29)
+
+### Fixed
+
+- the merge sweep treats a job the CI infrastructure ended (runner lost, job timeout with no failed test, runner shutdown) as not the PR's failure and lets a later green main run stand in _(provenance: [T14693](https://github.com/kryptobaseddev/cleo/search?q=T14693&type=commits))_
+- an exited spawned worker's session is orphaned and its worktree locks released; session gc gains --dry-run and --workers and never orphans the caller or a recently active session _(provenance: [T14690](https://github.com/kryptobaseddev/cleo/search?q=T14690&type=commits))_
+
+## [2026.11.21] (2026-11-29)
+
+### Fixed
+
+- cleo release open --watch waits up to 120 minutes for the release workflow instead of being killed after 60 seconds _(provenance: [T14684](https://github.com/kryptobaseddev/cleo/search?q=T14684&type=commits))_
+- The session handoff, debrief and chain reads load sessions by id, never the whole sessions table _(provenance: [T14681](https://github.com/kryptobaseddev/cleo/search?q=T14681&type=commits))_
+- The session start briefing and the session end handoff read capped open-task summary rows, ids and counts instead of every task row _(provenance: [T14453](https://github.com/kryptobaseddev/cleo/search?q=T14453&type=commits), [T14679](https://github.com/kryptobaseddev/cleo/search?q=T14679&type=commits), [T14682](https://github.com/kryptobaseddev/cleo/search?q=T14682&type=commits))_
+- The lazy worktree census no longer opens the project store when no worktree needs proving, so commands it was spawned beside no longer wait on it _(provenance: [T14687](https://github.com/kryptobaseddev/cleo/search?q=T14687&type=commits))_
+- cleo worktree prune no longer keeps a finished worktree only for a worker report CLEO already ingested in temp/cleo-worker-report.txt _(provenance: [T14688](https://github.com/kryptobaseddev/cleo/search?q=T14688&type=commits))_
+
+## [2026.11.20] (2026-11-28)
+
+### Fixed
+
+- a timed-out git write no longer leaves a stale .git/index.lock that fails the next git call _(provenance: [T14676](https://github.com/kryptobaseddev/cleo/search?q=T14676&type=commits))_
+- cleo session end no longer reads the whole sessions table after its write, which aborted at the 1.5 GB heap on a large store _(provenance: [T14680](https://github.com/kryptobaseddev/cleo/search?q=T14680&type=commits))_
+- cleo session start no longer reads the whole sessions table, which exhausted the 1.5 GB heap on a store with thousands of sessions _(provenance: [T14453](https://github.com/kryptobaseddev/cleo/search?q=T14453&type=commits))_
+- a synchronous gh, git or ps call can no longer block the CLI past its timeout _(provenance: [T14670](https://github.com/kryptobaseddev/cleo/search?q=T14670&type=commits))_
+- cleo code, cleo nexus analyze and cleo doctor name each tree-sitter grammar that did not load and the command that restores it _(provenance: [T14665](https://github.com/kryptobaseddev/cleo/search?q=T14665&type=commits))_
+- cleo worktree prune now disposes clean detached worktrees with only build output, destroy takes --path, and projects declare build output in build.outputPaths _(provenance: [T14627](https://github.com/kryptobaseddev/cleo/search?q=T14627&type=commits))_
+- The taskless-worktree process-use probe no longer treats an lsof warning about an unrelated mount as a failed probe, and its keep reason names the lsof failure _(provenance: [T14677](https://github.com/kryptobaseddev/cleo/search?q=T14677&type=commits))_
+
+## [2026.11.19] (2026-11-28)
+
+### Fixed
+
+- The 3-file worker limit pairs a test with a source only in a directory it tests (sibling, __tests__ tree, or tests or test tree mirroring src), and never with a non-code file _(provenance: [T14636](https://github.com/kryptobaseddev/cleo/search?q=T14636&type=commits), [T14661](https://github.com/kryptobaseddev/cleo/search?q=T14661&type=commits))_
+- Atomic scope pairing skips a unit/ or integration/ layer directory under tests/ or test/ _(provenance: [T14662](https://github.com/kryptobaseddev/cleo/search?q=T14662&type=commits))_
+- @cleocode/brain drops and counts edges whose endpoint is of a node kind whose query failed, instead of emitting dangling edges or fake observation stubs, and exports StoreErrorSink _(provenance: [T14658](https://github.com/kryptobaseddev/cleo/search?q=T14658&type=commits), [T14659](https://github.com/kryptobaseddev/cleo/search?q=T14659&type=commits))_
+- a lost docs audit or versioning line after a committed write is now a warning, and both supersession verbs file the audit under the superseded slug _(provenance: [T14664](https://github.com/kryptobaseddev/cleo/search?q=T14664&type=commits))_
+- cleo docs update refusal fixes shell-quote paths and slugs; the strict schema-mismatch fix re-runs the same --strict update with every flag _(provenance: [T14668](https://github.com/kryptobaseddev/cleo/search?q=T14668&type=commits))_
+- every cleo docs update refusal carries a runnable fix, and gate 42 covers the docs update path _(provenance: [T14663](https://github.com/kryptobaseddev/cleo/search?q=T14663&type=commits))_
+- cleo docs update --superseded-by refusals carry a structured fix, and a supersession audits its successor _(provenance: [T14660](https://github.com/kryptobaseddev/cleo/search?q=T14660&type=commits))_
+- cleo docs update --status superseded --superseded-by records the successor link the deprecated cleo docs supersede wrote _(provenance: [T14657](https://github.com/kryptobaseddev/cleo/search?q=T14657&type=commits))_
+- a CLI command no longer hangs at exit behind a worker thread stuck in native code, and SIGTERM ends it _(provenance: [T14670](https://github.com/kryptobaseddev/cleo/search?q=T14670&type=commits))_
+- The command-existence gates resolve a command by its path, so cleo tree flags are checked against cleo tree _(provenance: [T14673](https://github.com/kryptobaseddev/cleo/search?q=T14673&type=commits))_
+- The command-existence gates check flags on commands with inline registry args, such as cleo check schema _(provenance: [T14671](https://github.com/kryptobaseddev/cleo/search?q=T14671&type=commits))_
+- The command-existence gates now check flags on cleo docs update, docs migrate and the cleo doctor root _(provenance: [T14667](https://github.com/kryptobaseddev/cleo/search?q=T14667&type=commits))_
+- The merge-commit gate checkout command removes its temporary worktree after the gate run _(provenance: [T14628](https://github.com/kryptobaseddev/cleo/search?q=T14628&type=commits))_
+- cleo code and the nexus AST passes work again on linux/arm64 under Node 24: tree-sitter upgraded to 0.25.1 _(provenance: [T14637](https://github.com/kryptobaseddev/cleo/search?q=T14637&type=commits))_
+
+## [2026.11.18] (2026-11-26)
+
+### Fixed
+
+- cleo agent doctor refreshes an unedited seed that no longer parses, and context_sources and on_overflow reach the compiled CANT bundle _(provenance: [T14654](https://github.com/kryptobaseddev/cleo/search?q=T14654&type=commits))_
+- @cleocode/agents: the five project-* agent templates now parse and validate with cant-core _(provenance: [T14643](https://github.com/kryptobaseddev/cleo/search?q=T14643&type=commits))_
+- @cleocode/brain catches each substrate query on its own, so one failing query no longer skips the adapter's other queries, and reports an unopenable store and a failed nexus stub read in graph.errors _(provenance: [T14656](https://github.com/kryptobaseddev/cleo/search?q=T14656&type=commits))_
+- @cleocode/brain substrate adapters report a failed SQL read in their result (error) and getAllSubstrates() names it per substrate in graph.errors, instead of returning a silently empty substrate _(provenance: [T14647](https://github.com/kryptobaseddev/cleo/search?q=T14647&type=commits))_
+- cleo cant validate reports missing imports (S04), reports diagnostics from imported files at their own file and line, and warns when an old cant-napi binary cannot run the import rules _(provenance: [T14642](https://github.com/kryptobaseddev/cleo/search?q=T14642&type=commits))_
+- cleo docs doctor --publication <path> --archive-into <slug> repairs a ledger row cleo docs modernize kept _(provenance: [T14651](https://github.com/kryptobaseddev/cleo/search?q=T14651&type=commits))_
+- cleo docs doctor names a non-deprecated supersede route and the superseded doc that alone holds a gone row's head _(provenance: [T14650](https://github.com/kryptobaseddev/cleo/search?q=T14650&type=commits))_
+- cleo doctor gate-text lists and converts text acceptance stored as typed gate JSON _(provenance: [T14635](https://github.com/kryptobaseddev/cleo/search?q=T14635&type=commits))_
+- @cleocode/core: Ctrl-C ends the CLI at once during synchronous waits again, and --quiet hides the file logger's start-up warnings _(provenance: [T14644](https://github.com/kryptobaseddev/cleo/search?q=T14644&type=commits))_
+- cleo docs modernize: merged or deleted mirrors lose their ledger rows, a row already at a move target is kept, and rollback restores every row exactly _(provenance: [T14631](https://github.com/kryptobaseddev/cleo/search?q=T14631&type=commits))_
+- @cleocode/core: personas scaffolded by cleo agent create now parse and validate with cant-core _(provenance: [T14652](https://github.com/kryptobaseddev/cleo/search?q=T14652&type=commits))_
+- @cleocode/core sleep consolidation stops and throws SleepMergeAbortedError when a merge rollback fails inside a caller transaction, so the caller rolls back instead of committing partial writes _(provenance: [T14653](https://github.com/kryptobaseddev/cleo/search?q=T14653&type=commits))_
+- cleo memory dream reports sleepConsolidation.mergeSkipped, and a sleep merge inside a caller transaction never claims merges committed when its rollback fails _(provenance: [T14648](https://github.com/kryptobaseddev/cleo/search?q=T14648&type=commits))_
+- every wait in the release publish job has its own timeout, so a stuck publish, registry fetch or install fails with its gate's message before the job timeout _(provenance: [T14646](https://github.com/kryptobaseddev/cleo/search?q=T14646&type=commits))_
+- cleo upgrade refreshes unedited agent seeds that no longer parse and reports edited ones with a fix that yields a parseable agent _(provenance: [T14655](https://github.com/kryptobaseddev/cleo/search?q=T14655&type=commits))_
+
+## [2026.11.17] (2026-11-26)
+
+### Fixed
+
+- orchestrate spawn names routes out of an over-large worker scope that work, does not count test files paired with a source, and docs status shows each ledger row's own blob _(provenance: [T14633](https://github.com/kryptobaseddev/cleo/search?q=T14633&type=commits))_
+- cleo cant validate roots import containment at the nearest .cleo or .git ancestor, and treats backslash import paths as relative _(provenance: [T14645](https://github.com/kryptobaseddev/cleo/search?q=T14645&type=commits))_
+- cleo cant validate now walks a file's imports and reports circular imports (S03), over-deep import chains (S11) and imported agents that escalate permissions (S12) _(provenance: [T14603](https://github.com/kryptobaseddev/cleo/search?q=T14603&type=commits))_
+- cleo check canon now exits 1 when its result is passed: false, so the CI canon drift step fails on drift _(provenance: [T14591](https://github.com/kryptobaseddev/cleo/search?q=T14591&type=commits))_
+- the CLI starts its file logger again, writing .cleo/logs/cleo.*.log in-thread with no worker thread, so info and debug lines are kept _(provenance: [T14605](https://github.com/kryptobaseddev/cleo/search?q=T14605&type=commits))_
+- docs doctor archive-publication audits only after the import commits and refuses an archive target two docs share _(provenance: [T14634](https://github.com/kryptobaseddev/cleo/search?q=T14634&type=commits))_
+- cleo doctor's log_file check finds the dated cleo.<date>.<n>.log files the logger writes, and the unused pino-roll dependency is gone _(provenance: [T14641](https://github.com/kryptobaseddev/cleo/search?q=T14641&type=commits))_
+- cleo agent install --global now writes to <cleoHome>/cant/agents, the directory create, the seed and the resolver already use, so a globally installed agent is found _(provenance: [T14600](https://github.com/kryptobaseddev/cleo/search?q=T14600&type=commits))_
+- sleep consolidation never overwrites an existing supersedes edge, and reports committed merges when a pair's rollback fails _(provenance: [T14640](https://github.com/kryptobaseddev/cleo/search?q=T14640&type=commits))_
+- sleep consolidation merges near-duplicate memories again, one transaction per pair with a reversible supersedes link, and reports failures in the cleo memory dream result _(provenance: [T14599](https://github.com/kryptobaseddev/cleo/search?q=T14599&type=commits), [T14639](https://github.com/kryptobaseddev/cleo/search?q=T14639&type=commits))_
+- @cleocode/studio depends on the workspace @cleocode/lafs, so llmtxt's optional lafs peer stops resolving from the registry _(provenance: [T14649](https://github.com/kryptobaseddev/cleo/search?q=T14649&type=commits))_
+- the release candidate gate waits out a ~20 min tarball propagation lag with the same 30 min backoff budget as the stable gate, and execute-payload refuses a poll setting that would spin _(provenance: [T14630](https://github.com/kryptobaseddev/cleo/search?q=T14630&type=commits))_
+- npm i -g @cleocode/cleo no longer fails on linux/arm64: tree-sitter and its grammars are optional dependencies _(provenance: [T14629](https://github.com/kryptobaseddev/cleo/search?q=T14629&type=commits))_
+
+### BREAKING CHANGES
+
+- @cleocode/brain substrate adapters read the project and global cleo.db (prefixed tables) through the core snapshot opener instead of the legacy brain.db, tasks.db, conduit.db, nexus.db and signaldock.db _(provenance: [T14583](https://github.com/kryptobaseddev/cleo/search?q=T14583&type=commits))_
+
+  Migration:
+
+  Removed from @cleocode/brain: getBrainDb, getTasksDb and getConduitDb (replacement: readProjectStore(ctx, read)); getNexusDb (replacement: readProjectStore(ctx, read), since the code graph is project-scope); getAgentRegistryDb (replacement: readGlobalStore(read)); getBrainDbPath, getTasksDbPath, getConduitDbPath and getNexusDbPath (replacement: getProjectStorePath()); getAgentRegistryDbPath (replacement: getGlobalStorePath()). The readers open a read-only snapshot for one synchronous read and close it, instead of returning a caller-owned writable handle. The agent-registry substrate no longer emits declared agent connection edges.
+
+## [2026.11.16] (2026-11-25)
+
+### Fixed
+
+- docs doctor publication-ledger-drift archives a gone row's only-held blob into its adopted doc's history, then prunes the row _(provenance: [T14632](https://github.com/kryptobaseddev/cleo/search?q=T14632&type=commits))_
+- cleo docs modernize keeps case-only renamed files on case-insensitive filesystems and moves a moved mirror's publication row _(provenance: [T14610](https://github.com/kryptobaseddev/cleo/search?q=T14610&type=commits))_
+- the stable release no longer halts the CLI wave on a transient tarball 404: the dependency gate waits up to 30 min with backoff and logs each attempt _(provenance: [T14615](https://github.com/kryptobaseddev/cleo/search?q=T14615&type=commits))_
+- Text acceptance now refuses a typed gate object instead of storing it as prose _(provenance: [T12292](https://github.com/kryptobaseddev/cleo/search?q=T12292&type=commits))_
+
+## [2026.11.15] (2026-11-22)
+
+### Fixed
+
+- the merge-commit gate checkout command installs dependencies like a provisioned worktree, so workspace packages resolve their own deps _(provenance: [T14625](https://github.com/kryptobaseddev/cleo/search?q=T14625&type=commits))_
+- repair-store keeps vec0 vector tables when sqlite3 3.46 (Ubuntu 26.04) recovers the damaged store _(provenance: [T14626](https://github.com/kryptobaseddev/cleo/search?q=T14626&type=commits))_
+
+## [2026.11.14] (2026-11-16)
+
+### Fixed
+
+- Cross-epic execution readiness: retain canonical prerequisite evidence and read failures _(provenance: [T12293](https://github.com/kryptobaseddev/cleo/search?q=T12293&type=commits))_
+- Merge sweeps reuse authenticated typed-gate passes against the merge tree across checkouts _(provenance: [T14596](https://github.com/kryptobaseddev/cleo/search?q=T14596&type=commits))_
+- A worker's task claim stays live while the worker is, and a worker renews its own expired claim with cleo claim --renew _(provenance: [T14546](https://github.com/kryptobaseddev/cleo/search?q=T14546&type=commits))_
+
+## [2026.11.13] (2026-11-16)
+
+### Fixed
+
+- ci: judge jobs within the newest workflow run and wait on push checks _(provenance: [T14611](https://github.com/kryptobaseddev/cleo/search?q=T14611&type=commits), [T14617](https://github.com/kryptobaseddev/cleo/search?q=T14617&type=commits))_
+- Bound Git wrapper recursion and retain packed process containment receipts _(provenance: [T12303](https://github.com/kryptobaseddev/cleo/search?q=T12303&type=commits))_
+- Playbook HITL gates: require human owner authority and private installation tokens _(provenance: [T14613](https://github.com/kryptobaseddev/cleo/search?q=T14613&type=commits))_
+- Repair-store: recheck named defunct holders before declaring a store busy _(provenance: [T14620](https://github.com/kryptobaseddev/cleo/search?q=T14620&type=commits))_
+
+## [2026.11.11] (2026-11-15)
+
+### Fixed
+
+- Preserve incoming document lineage when updates reuse retired content and suppress yielded version rows and neighbour warnings _(provenance: [T14584](https://github.com/kryptobaseddev/cleo/search?q=T14584&type=commits))_
+
+## [2026.11.10] (2026-11-14)
+
+### Fixed
+
+- CI evidence: support separate PR/main jobs and GitHub matrix job names _(provenance: [T14577](https://github.com/kryptobaseddev/cleo/search?q=T14577&type=commits), [T14579](https://github.com/kryptobaseddev/cleo/search?q=T14579&type=commits))_
+- Keep incoming document supersession on its original identity during blob reuse and align graph and doctor readers after sync collisions _(provenance: [T14580](https://github.com/kryptobaseddev/cleo/search?q=T14580&type=commits))_
+- cleo docs update on a doc that supersedes another (or is superseded) keeps the supersession on both docs, and docs fetch lineage lists every doc a survivor replaced (predecessors) _(provenance: [T14565](https://github.com/kryptobaseddev/cleo/search?q=T14565&type=commits))_
+- Recover missing rows and newer versions from retained divergent store histories after a stale session backup; record bounded snapshot ancestry, protect recovery sources during project and global rotation, preserve deliberate pruning and ID reuse, and reject corrupt recovery sources. _(provenance: [T14572](https://github.com/kryptobaseddev/cleo/search?q=T14572&type=commits))_
+- docs doctor prunes a stale publication-ledger row recorded under an old file name, or beside another owner's in-sync row _(provenance: [T14504](https://github.com/kryptobaseddev/cleo/search?q=T14504&type=commits), [T14108](https://github.com/kryptobaseddev/cleo/search?q=T14108&type=commits))_
+- cleo docs modernize --plan applies a reviewed store-mode plan; renames are checked against the live store before any write _(provenance: [T14578](https://github.com/kryptobaseddev/cleo/search?q=T14578&type=commits))_
+
+## [2026.11.9] (2026-11-14)
+
+### Changed
+
+- Post-merge and NEXUS commit hook tests wait for the stub's whole record instead of its file appearing (gh#2901, gh#2808) _(provenance: [T14568](https://github.com/kryptobaseddev/cleo/search?q=T14568&type=commits))_
+
+### Fixed
+
+- Make hygiene census regression tests deterministic: publish scanner PIDs atomically and verify claim times at exact daily boundaries _(provenance: [T14567](https://github.com/kryptobaseddev/cleo/search?q=T14567&type=commits))_
+- An ops task's data receipt is refused with its supported route, not a silent base-requirement list _(provenance: [T14557](https://github.com/kryptobaseddev/cleo/search?q=T14557&type=commits))_
+- Charge pre-push hooks separately and expose pending run waits _(provenance: [T14555](https://github.com/kryptobaseddev/cleo/search?q=T14555&type=commits))_
+- Repair-store: wait for exiting Linux processes and scope macOS mount warnings _(provenance: [T14566](https://github.com/kryptobaseddev/cleo/search?q=T14566&type=commits), [T14571](https://github.com/kryptobaseddev/cleo/search?q=T14571&type=commits))_
+- Reparent: enforce resolved hierarchy profiles and active sibling limits _(provenance: [T14550](https://github.com/kryptobaseddev/cleo/search?q=T14550&type=commits), [T14551](https://github.com/kryptobaseddev/cleo/search?q=T14551&type=commits))_
+- spawn mailbox verification: skip unused defaults during atomicity prechecks and report exact failed checks _(provenance: [T14559](https://github.com/kryptobaseddev/cleo/search?q=T14559&type=commits))_
+- Store recovery: detect and merge history hidden by a stale main file _(provenance: [T14556](https://github.com/kryptobaseddev/cleo/search?q=T14556&type=commits))_
+- cleo adr list, show, find, validate and sync read ADRs from the canon ADR home (docs/adr/, the adr publishMirror in .cleo/canon.yml) instead of the retired .cleo/adrs/ mirror, accept lowercase adr-NNN file names, and validate against the schema @cleocode/core ships. _(provenance: [T14108](https://github.com/kryptobaseddev/cleo/search?q=T14108&type=commits))_
+- Bound awaited work-capture hooks: a held brain writer lease now defers the observation to a durable spool within a 2 s response budget (reported as W_WORK_CAPTURE_DEFERRED) instead of holding the command up to 60 s, and routine global and derived backups no longer wait on a held writer. _(provenance: [T14553](https://github.com/kryptobaseddev/cleo/search?q=T14553&type=commits))_
+- cleo worktree list proves every finished worktree with one shared dependents scan; destroy --force archives leave out the pnpm store and the generated .npmrc _(provenance: [T14554](https://github.com/kryptobaseddev/cleo/search?q=T14554&type=commits))_
+
+## [2026.11.8] (2026-11-14)
+
+### Fixed
+
+- Store repair: rebuild contentless FTS and wait for CLEO teardown _(provenance: [T14558](https://github.com/kryptobaseddev/cleo/search?q=T14558&type=commits))_
+
+## [2026.11.7] (2026-11-13)
+
+### Fixed
+
+- Census: keep reports interruptible, retain partial measurements and the last complete census, and allow a larger scan budget. _(provenance: [T14538](https://github.com/kryptobaseddev/cleo/search?q=T14538&type=commits))_
+- `cleo docs doctor --apply` prunes a publication-ledger row only when a newer in-sync row of the same owner provably supersedes it _(provenance: [T14504](https://github.com/kryptobaseddev/cleo/search?q=T14504&type=commits))_
+- Hierarchy profiles: preserve preset caps unless configuration explicitly overrides them _(provenance: [T14541](https://github.com/kryptobaseddev/cleo/search?q=T14541&type=commits))_
+- Store repair: preserve readable post-snapshot rows and commit recovery atomically _(provenance: [T14548](https://github.com/kryptobaseddev/cleo/search?q=T14548&type=commits))_
+- Orca report relay: serialize report reservations and delivery acknowledgements _(provenance: [T14502](https://github.com/kryptobaseddev/cleo/search?q=T14502&type=commits))_
+- cleo doctor now catches the two known causes of a malformed store: git-tracked .cleo runtime files (with a lossless --fix) and a project inside a cloud-synced folder _(provenance: [T14549](https://github.com/kryptobaseddev/cleo/search?q=T14549&type=commits))_
+- cleo orchestrate spawn no longer times out on projects with many worktrees, and finished worktrees holding only CLEO's pnpm .npmrc are pruned _(provenance: [T14552](https://github.com/kryptobaseddev/cleo/search?q=T14552&type=commits))_
+- Finish ordinary writes under contention: commit task graph nodes atomically, avoid blocking routine WAL snapshots, and remove obsolete operation-envelope evaluation. _(provenance: [T12577](https://github.com/kryptobaseddev/cleo/search?q=T12577&type=commits))_
+- ci: evidence trusts a workflow-name pin only when one workflow carries that name; an access 404 keeps the merge sweep waiting _(provenance: [T14540](https://github.com/kryptobaseddev/cleo/search?q=T14540&type=commits))_
+
+## [2026.11.6] (2026-11-13)
+
+### Fixed
+
+- Generate cleo inject error handling from the delivered protocol template _(provenance: [T14531](https://github.com/kryptobaseddev/cleo/search?q=T14531&type=commits))_
+- memory admission names the crossed threshold and admits old swap at normal kernel pressure _(provenance: [T14530](https://github.com/kryptobaseddev/cleo/search?q=T14530&type=commits))_
+- Merge sweep finds the merge commit's CI run by the required check's workflow, not the check name _(provenance: [T14535](https://github.com/kryptobaseddev/cleo/search?q=T14535&type=commits))_
+- Lead findings must be filed under the lead's own epic subtree, and orchestrate status refuses conflicting epic ids _(provenance: [T14533](https://github.com/kryptobaseddev/cleo/search?q=T14533&type=commits))_
+- Typed gates: reserve proportional bookkeeping time and name admission refusals _(provenance: [T14534](https://github.com/kryptobaseddev/cleo/search?q=T14534&type=commits))_
+- Typed gates: a refused admission is its own verify code (exit 28), and later gates keep the batch reserve _(provenance: [T14536](https://github.com/kryptobaseddev/cleo/search?q=T14536&type=commits))_
+- Restore hierarchy error fixes and dollar-escaping guidance in the on-demand task-creation protocol _(provenance: [T14537](https://github.com/kryptobaseddev/cleo/search?q=T14537&type=commits))_
+- Exit 12 E_SIBLING_LIMIT guidance in task-creation now covers the active-sibling cap and the effective unlimited default _(provenance: [T14539](https://github.com/kryptobaseddev/cleo/search?q=T14539&type=commits))_
+
+## [2026.11.5] (2026-11-13)
+
+### Changed
+
+- Gate lifetime tests interrupt real process capture deterministically after resource admission _(provenance: [T14532](https://github.com/kryptobaseddev/cleo/search?q=T14532&type=commits))_
+
+### Fixed
+
+- Preserve caller flags in done checkout and worktree remedies _(provenance: [T14527](https://github.com/kryptobaseddev/cleo/search?q=T14527&type=commits))_
+- Done-plan checkout remedies enter the named tree and worktree redirects retain --pr and --run-typed _(provenance: [T14518](https://github.com/kryptobaseddev/cleo/search?q=T14518&type=commits))_
+- Done-plan typed-gate fallback remedies preserve caller --pr and --satisfies _(provenance: [T14529](https://github.com/kryptobaseddev/cleo/search?q=T14529&type=commits))_
+- verify --run fix hints quote a bounded evidence summary, and the exit table names E_GATE_RUN_FAILED _(provenance: [T14528](https://github.com/kryptobaseddev/cleo/search?q=T14528&type=commits))_
+- Lead mailboxes: register through the running provider and verify holders before dispatch _(provenance: [T14477](https://github.com/kryptobaseddev/cleo/search?q=T14477&type=commits))_
+- an Orca start that failed before worker-start is retired instead of fencing every later spawn; corrupt worker metadata and a bad lead registry now refuse with a fix _(provenance: [T14486](https://github.com/kryptobaseddev/cleo/search?q=T14486&type=commits))_
+- cleo req add and replace refuse a minCount test gate whose command prints no countable report _(provenance: [T14526](https://github.com/kryptobaseddev/cleo/search?q=T14526&type=commits))_
+- Stable dependency gate: preserve failed publish timelines and report missing package arguments as usage errors _(provenance: [T14519](https://github.com/kryptobaseddev/cleo/search?q=T14519&type=commits))_
+- Lead runners accept epic status IDs and file findings with required task acceptance _(provenance: [T14478](https://github.com/kryptobaseddev/cleo/search?q=T14478&type=commits))_
+- Claude Code lead preflight judges linked-worktree trust paths exactly as Claude does _(provenance: [T14520](https://github.com/kryptobaseddev/cleo/search?q=T14520&type=commits))_
+- verify --run returns a coded failure when a typed gate fails or errors _(provenance: [T14524](https://github.com/kryptobaseddev/cleo/search?q=T14524&type=commits))_
+
+## [2026.11.4] (2026-11-13)
+
+### Fixed
+
+- Claude Code leads refuse before launch when saved folder trust cannot be verified _(provenance: [T14511](https://github.com/kryptobaseddev/cleo/search?q=T14511&type=commits))_
+- Report a closed lead's dead record on the next orchestrate lead and keep its already-ended session untouched. _(provenance: [T14513](https://github.com/kryptobaseddev/cleo/search?q=T14513&type=commits))_
+- Done: name an accepted merged checkout when the task worktree is stale _(provenance: [T14512](https://github.com/kryptobaseddev/cleo/search?q=T14512&type=commits))_
+- Orca lead refusals close their terminal before retrying startup-directory cleanup _(provenance: [T14522](https://github.com/kryptobaseddev/cleo/search?q=T14522&type=commits))_
+- Claude Code lead preflight accepts saved main-checkout trust from linked worktrees _(provenance: [T14514](https://github.com/kryptobaseddev/cleo/search?q=T14514&type=commits))_
+- Claude Code lead preflight reads the same user config file and environment Claude does _(provenance: [T14515](https://github.com/kryptobaseddev/cleo/search?q=T14515&type=commits))_
+- Wait for stable dependencies to become installable before publishing the CLI to latest. _(provenance: [T14516](https://github.com/kryptobaseddev/cleo/search?q=T14516&type=commits))_
+- Require a clean tracked tree when PR evidence tools run on the merged checkout _(provenance: [T14517](https://github.com/kryptobaseddev/cleo/search?q=T14517&type=commits))_
+- Refuse a dirty checkout for landed-commit evidence; stash, never commit, unreviewed edits _(provenance: [T14523](https://github.com/kryptobaseddev/cleo/search?q=T14523&type=commits))_
+
+## [2026.11.3] (2026-11-12)
+
+### Added
+
+- Launch guarded Claude Code leads in verified local Orca terminals. _(provenance: [T14500](https://github.com/kryptobaseddev/cleo/search?q=T14500&type=commits))_
+
+### Fixed
+
+- an admission release frees its slot without waiting for a pressure sample, never admits on a stale verdict, and an aborted lock is always unlocked _(provenance: [T14508](https://github.com/kryptobaseddev/cleo/search?q=T14508&type=commits))_
+- BRAIN search: skip FTS repair immediately when another writer holds the store _(provenance: [T14509](https://github.com/kryptobaseddev/cleo/search?q=T14509&type=commits))_
+- Prove guarded Orca lead supervisors beneath macOS login processes and retain PID refusal details. _(provenance: [T14510](https://github.com/kryptobaseddev/cleo/search?q=T14510&type=commits))_
+- Orca retry: a cross-process reservation loser gets the documented refusal _(provenance: [T14494](https://github.com/kryptobaseddev/cleo/search?q=T14494&type=commits))_
+
+## [2026.11.2] (2026-11-12)
+
+### Fixed
+
+- Worktree cleanup: recognize own projects with legacy identity files _(provenance: [T14506](https://github.com/kryptobaseddev/cleo/search?q=T14506&type=commits))_
+- Worktree reaper: keep foreign checkouts when immutable worker liveness is uncertain _(provenance: [T14499](https://github.com/kryptobaseddev/cleo/search?q=T14499&type=commits))_
+- Orca execution: reserve first-launch keys and verify recovered request identity _(provenance: [T14497](https://github.com/kryptobaseddev/cleo/search?q=T14497&type=commits))_
+- Admission cleanup awaits pending ledger writes within one deadline before returning _(provenance: [T14498](https://github.com/kryptobaseddev/cleo/search?q=T14498&type=commits))_
+- the worktree task-lock mutex is now an OS lock on an open file, which the OS frees when its holder dies, so no stale-mutex break can ever remove a live holder's mutex _(provenance: [T14491](https://github.com/kryptobaseddev/cleo/search?q=T14491&type=commits))_
+
+## [2026.11.1] (2026-11-12)
+
+### Added
+
+- the agent-session budget is configurable with resources.agentSession.maxSessions, resources.agentSession.estRamMb and resources.agentSession.headroomMb, shown in cleo doctor tool-locks _(provenance: [T14227](https://github.com/kryptobaseddev/cleo/search?q=T14227&type=commits))_
+- With orchestrate.leadWorker.v1 on, cleo init records a project-qualified lead AgentMBX mailbox in project config, and spawn and fanout name it in worker prompts when --lead-mbx is not given _(provenance: [T14379](https://github.com/kryptobaseddev/cleo/search?q=T14379&type=commits))_
+- cleo briefing leads its lessons with the ones naming the focused task or its parent, then this project's, then the main brain's _(provenance: [T14305](https://github.com/kryptobaseddev/cleo/search?q=T14305&type=commits))_
+- cleo cancel records why (--kind abandoned|superseded|duplicate|obsolete) and --replaced-by; a superseded or duplicate child whose replacement is done needs no waiver _(provenance: [T14267](https://github.com/kryptobaseddev/cleo/search?q=T14267&type=commits))_
+- ci:<pr> accepts green required CI on the current default-branch HEAD for a scoped change whose merge-commit run failed or was cancelled for a reason that is not the PR's _(provenance: [T14434](https://github.com/kryptobaseddev/cleo/search?q=T14434&type=commits), [T14433](https://github.com/kryptobaseddev/cleo/search?q=T14433&type=commits))_
+- a criterion that needs a heavy or repeated run is proven in CI: repeat-run.yml repeats a test file N times on main and ci-run:<runId> records it as evidence, replacing the owner AC waiver _(provenance: [T14149](https://github.com/kryptobaseddev/cleo/search?q=T14149&type=commits))_
+- cleo verify --criterion binds a decision or stored document to one non-code criterion, covering only that criterion and setting no gate _(provenance: [T14199](https://github.com/kryptobaseddev/cleo/search?q=T14199&type=commits))_
+- Typed gates can run in a declared evidence repository (an SDK in its own git repo); undeclared repositories are refused _(provenance: [T14078](https://github.com/kryptobaseddev/cleo/search?q=T14078&type=commits))_
+- New deploy: evidence atom, proven by a CLEO-run probe of the deployment and git containment of the task's commits _(provenance: [T14083](https://github.com/kryptobaseddev/cleo/search?q=T14083&type=commits))_
+- deploy: evidence asks Railway's API that the deployment is live and was built from the named commit _(provenance: [T14091](https://github.com/kryptobaseddev/cleo/search?q=T14091&type=commits))_
+- A doc's kind, lifecycle, supersession and provenance are now also kept on its immutable identity, mirrored on every write _(provenance: [T14288](https://github.com/kryptobaseddev/cleo/search?q=T14288&type=commits))_
+- cleo docs add refuses a new slug that carries a task id, session id or date (E_DOC_NAME_RULE) _(provenance: [T14129](https://github.com/kryptobaseddev/cleo/search?q=T14129&type=commits))_
+- cleo docs doctor --only <class> scopes the repair plan and --apply to chosen repair classes, and reports per-class counts _(provenance: [T14174](https://github.com/kryptobaseddev/cleo/search?q=T14174&type=commits))_
+- One canonical docs category set and a naming rule - no task id, session id or date in a doc name _(provenance: [T14107](https://github.com/kryptobaseddev/cleo/search?q=T14107&type=commits))_
+- docs fetch shows a doc's lineage, and briefing and memory find surface current docs, never superseded ones; wire contract change: BrainCompactHit gains optional docs and SearchBrainCompactResult gains optional taskDocs _(provenance: [T14110](https://github.com/kryptobaseddev/cleo/search?q=T14110&type=commits))_
+- cleo docs modernize --store re-kinds and re-slugs the docs already in the store, keeps every old slug resolvable as an alias, and renumbers colliding ADRs, with a receipt and rollback _(provenance: [T14118](https://github.com/kryptobaseddev/cleo/search?q=T14118&type=commits))_
+- new cleo docs modernize <path>: turns a messy docs folder into clean, linked CleoDocs, with a dry-run plan, System One judgments, an apply receipt and rollback _(provenance: [T14113](https://github.com/kryptobaseddev/cleo/search?q=T14113&type=commits))_
+- cleo docs rot reports stale, duplicate and orphaned docs from git alone, and flags a merged change's tasks for the docs it left stale _(provenance: [T14111](https://github.com/kryptobaseddev/cleo/search?q=T14111&type=commits))_
+- flagDocsRot is the merge sweep's docs-rot hook: a merged PR's tasks get flagged for the docs it left stale _(provenance: [T14111](https://github.com/kryptobaseddev/cleo/search?q=T14111&type=commits))_
+- cleo docs add refuses a likely duplicate and routes to cleo docs update; --new-because adds it anyway, recorded _(provenance: [T14109](https://github.com/kryptobaseddev/cleo/search?q=T14109&type=commits), [T14115](https://github.com/kryptobaseddev/cleo/search?q=T14115&type=commits))_
+- cleo doctor type-matrix plans, applies with a receipt, and rolls back the repair of parent/child type-matrix violations (T14096) _(provenance: [T14096](https://github.com/kryptobaseddev/cleo/search?q=T14096&type=commits))_
+- Durability PRs carry a machine-readable ledger: every exception they add names the rule it deletes, checked on the PR body _(provenance: [T14247](https://github.com/kryptobaseddev/cleo/search?q=T14247&type=commits))_
+- cleo init and cleo upgrade write the canonical cleo-lead and cleo-worker agent files for every detected provider with project agent-file support (Claude Code, OpenCode) and report the rest as unsupported _(provenance: [T14378](https://github.com/kryptobaseddev/cleo/search?q=T14378&type=commits))_
+- with orchestrate.leadWorker.v1 on, a spawn whose worktree provision fails is refused instead of running the agent in the project root _(provenance: [T14358](https://github.com/kryptobaseddev/cleo/search?q=T14358&type=commits))_
+- PR unit shards and tool:test-affected run the test files whose import graph reaches the change, and cleo nexus affected --base <ref> reports them _(provenance: [T14366](https://github.com/kryptobaseddev/cleo/search?q=T14366&type=commits))_
+- test-run evidence reads JUnit XML (cargo nextest, pytest) and libtest JSON lines (cargo test) _(provenance: [T14084](https://github.com/kryptobaseddev/cleo/search?q=T14084&type=commits))_
+- A lead command runner: one MCP tool (cleo_run, served by cleo orchestrate lead-runner) runs allow-listed cleo and gh argv arrays, never a shell string _(provenance: [T14374](https://github.com/kryptobaseddev/cleo/search?q=T14374&type=commits))_
+- The delivered cleo-lead agent gets the cleo_run command runner and its MCP server, spawns cleo-worker only, denies every LEAD_DENIED_TOOLS entry, and is not installed for OpenCode _(provenance: [T14374](https://github.com/kryptobaseddev/cleo/search?q=T14374&type=commits))_
+- Release never waits on GitHub macOS runners; macOS runs on main nightly and on demand and files an issue on failure; backup add --destination works _(provenance: [T14104](https://github.com/kryptobaseddev/cleo/search?q=T14104&type=commits), [T13209](https://github.com/kryptobaseddev/cleo/search?q=T13209&type=commits))_
+- cleo memory find --docs searches the docs store beside BRAIN, returning current docs only _(provenance: [T14152](https://github.com/kryptobaseddev/cleo/search?q=T14152&type=commits))_
+- a budget-crossed merge attribution names the crossing PR and files one main-over-budget fix task _(provenance: [T14254](https://github.com/kryptobaseddev/cleo/search?q=T14254&type=commits))_
+- the merge sweep records an attribution receipt per merged PR (shadow): a test-level first-parent differential of its merge-commit CI _(provenance: [T14252](https://github.com/kryptobaseddev/cleo/search?q=T14252&type=commits))_
+- scoreMergeAttributions scores shadow merge-attribution receipts against the current closure path: the decidable share against the 80% bar, every missing receipt and disagreement, and any receipt that would close a failure new at the merge _(provenance: [T14256](https://github.com/kryptobaseddev/cleo/search?q=T14256&type=commits))_
+- an unknown merge attribution resolves only on a later green main run that contains the change, with no rerun _(provenance: [T14255](https://github.com/kryptobaseddev/cleo/search?q=T14255&type=commits))_
+- A merged PR with green CI on its head closes the tasks its body names (Closes:/Refs: lines), with no agent step _(provenance: [T14101](https://github.com/kryptobaseddev/cleo/search?q=T14101&type=commits), [T14121](https://github.com/kryptobaseddev/cleo/search?q=T14121&type=commits), [T14122](https://github.com/kryptobaseddev/cleo/search?q=T14122&type=commits))_
+- cleo merge train merges each open PR that is green on its exact head, reviewed per AC and whose Closes: lines resolve, one at a time, then runs the merge sweep; dry run by default, --execute merges _(provenance: [T14371](https://github.com/kryptobaseddev/cleo/search?q=T14371&type=commits))_
+- cleanupMergedWork removes the worktrees, task branches and nested repo copies that merged work left behind, each only after it is proven redundant _(provenance: [T14142](https://github.com/kryptobaseddev/cleo/search?q=T14142&type=commits))_
+- git post-commit, post-merge, post-checkout and post-rewrite hooks keep the NEXUS index current with a detached incremental refresh, on by default _(provenance: [T12349](https://github.com/kryptobaseddev/cleo/search?q=T12349&type=commits))_
+- NEXUS extracts SQL tables, views, indexes, triggers, constraints and migration statements into the code graph, and SQL files now request and complete exactly those SQL capabilities _(provenance: [T14383](https://github.com/kryptobaseddev/cleo/search?q=T14383&type=commits))_
+- Orca execution: replay exact requests and reserve durable retries _(provenance: [T14455](https://github.com/kryptobaseddev/cleo/search?q=T14455&type=commits))_
+- Orca reports: ingest one validated current-dispatch report durably _(provenance: [T14458](https://github.com/kryptobaseddev/cleo/search?q=T14458&type=commits))_
+- an Orca plugin (packages/adapters/orca-plugin) shows a workspace's CLEO epics, tasks, acceptance, evidence and worker claim in a read-only sidebar panel _(provenance: [T14462](https://github.com/kryptobaseddev/cleo/search?q=T14462&type=commits))_
+- Orca workers: separate physical exit and deduplicated lead report delivery _(provenance: [T14458](https://github.com/kryptobaseddev/cleo/search?q=T14458&type=commits))_
+- cleo orchestrate lead <epic> [--detached] starts the no-hands lead behind orchestrate.leadWorker.v1: interactive in the terminal by default, an allow list of the runner, mbx and AskUserQuestion _(provenance: [T14363](https://github.com/kryptobaseddev/cleo/search?q=T14363&type=commits), [T14423](https://github.com/kryptobaseddev/cleo/search?q=T14423&type=commits))_
+- PR cadence spec (small PRs per task group, traceable to release) and a PR Task Lines check that flags a PR naming no task _(provenance: [T14143](https://github.com/kryptobaseddev/cleo/search?q=T14143&type=commits))_
+- Project worker policy: resolve verification placement and project instructions in every spawn tier _(provenance: [T14456](https://github.com/kryptobaseddev/cleo/search?q=T14456&type=commits))_
+- release.agentCut setting lets an agent authorize cleo release cut --yes with no terminal or owner password _(provenance: [T14170](https://github.com/kryptobaseddev/cleo/search?q=T14170&type=commits))_
+- cleo release authorize lets the owner grant agents a signed, expiring standing authorization for cleo release cut --yes _(provenance: [T14141](https://github.com/kryptobaseddev/cleo/search?q=T14141&type=commits))_
+- cleo release cut refuses while a lower tag's release.yml run is still in progress, unless --allow-in-flight _(provenance: [T14184](https://github.com/kryptobaseddev/cleo/search?q=T14184&type=commits))_
+- cleo release cut releases main's newest commit with green CI in one command: no plan PR, no bump PR, no test rerun _(provenance: [T14102](https://github.com/kryptobaseddev/cleo/search?q=T14102&type=commits))_
+- the release smoke runs each durability phase's write paths on real-store copies, and a stable cut refuses without a passing smoke of its commit _(provenance: [T14250](https://github.com/kryptobaseddev/cleo/search?q=T14250&type=commits))_
+- cleo req move gives an acceptance criterion to another task as its next AC, keeping its uid and history, audited on both tasks _(provenance: [T14200](https://github.com/kryptobaseddev/cleo/search?q=T14200&type=commits))_
+- cleo review dispatch sends one shadow reviewer per routine PR head that lacks verdicts, under a session it creates; lead-reserved PRs stay with the lead, and counted reviewers wait for the owner's review.workers.counted _(provenance: [T14372](https://github.com/kryptobaseddev/cleo/search?q=T14372&type=commits))_
+- the merge sweep links a PR to a task by its Closes or Refs line plus non-author verdicts, and a verdict binds the criterion text it judged _(provenance: [T14259](https://github.com/kryptobaseddev/cleo/search?q=T14259&type=commits))_
+- cleo review packet / verdict / check: a non-author reviewer judges each acceptance criterion from the PR diff alone and records a verdict bound to the PR head _(provenance: [T14122](https://github.com/kryptobaseddev/cleo/search?q=T14122&type=commits))_
+- a later met review verdict no longer silently overrides a non-author unmet on the same head: it must answer that unmet by id (cleo review verdict --answers) _(provenance: [T14128](https://github.com/kryptobaseddev/cleo/search?q=T14128&type=commits))_
+- cleo review check lists each answered unmet verdict with both reviewers, so one reviewer answering every finding stands out _(provenance: [T14137](https://github.com/kryptobaseddev/cleo/search?q=T14137&type=commits))_
+- memory find searches current docs by default, through a full-text index of the docs store (T14197) _(provenance: [T14197](https://github.com/kryptobaseddev/cleo/search?q=T14197&type=commits))_
+- update --status active takes the claim lease as cleo start does; Studio no longer writes active _(provenance: [T14268](https://github.com/kryptobaseddev/cleo/search?q=T14268&type=commits))_
+- a task reads active exactly while its claim lease is live; list, counts and worktree protection derive it, and a lapsed lease reads pending with no write _(provenance: [T14268](https://github.com/kryptobaseddev/cleo/search?q=T14268&type=commits))_
+- a project store is snapshotted before its first pending migration, and a migration retires stored active with one audit row per task _(provenance: [T14268](https://github.com/kryptobaseddev/cleo/search?q=T14268&type=commits))_
+- a session records the CLEO-INJECTION version its briefing delivered, shown in cleo session status _(provenance: [T14327](https://github.com/kryptobaseddev/cleo/search?q=T14327&type=commits))_
+- Contracts for the lead/worker split: LeadToolPolicy, WorkerReport, E_LEAD_TOOLS_UNSTRIPPED, E_WORKER_REPORT_PROOF and the config key orchestrate.leadWorker.v1 (default false) _(provenance: [T14356](https://github.com/kryptobaseddev/cleo/search?q=T14356&type=commits))_
+- lead spawns lose write and network tools: claude-code passes --disallowedTools without --dangerously-skip-permissions, claude-sdk enforces, other providers refuse with E_LEAD_TOOLS_UNSTRIPPED _(provenance: [T14357](https://github.com/kryptobaseddev/cleo/search?q=T14357&type=commits))_
+- Spawn prompts ask for a worker report (conclusion, blocker, proof lines, at most 100 words) and cleo done --report refuses one without proof _(provenance: [T14361](https://github.com/kryptobaseddev/cleo/search?q=T14361&type=commits))_
+- Orca execution core: preserve exact dispatch identity and uncertain launch custody _(provenance: [T14455](https://github.com/kryptobaseddev/cleo/search?q=T14455&type=commits))_
+- Orca worker recovery: inspect and replay exact saved attempts through the CLI _(provenance: [T14455](https://github.com/kryptobaseddev/cleo/search?q=T14455&type=commits))_
+- Route CLEO workers through verified Orca execution with durable harness rotation _(provenance: [T14455](https://github.com/kryptobaseddev/cleo/search?q=T14455&type=commits))_
+- cleo hygiene census: a machine-wide worktree census by the disposal proof, report-only by default, run lazily at most daily _(provenance: [T14275](https://github.com/kryptobaseddev/cleo/search?q=T14275&type=commits))_
+
+### Changed
+
+- CI artifacts keep 1 to 3 days instead of 7 to 90, and the packed-artifact upload runs only on failure or on main and tags, to free the shared artifact quota _(provenance: [T14156](https://github.com/kryptobaseddev/cleo/search?q=T14156&type=commits))_
+- docs/concepts, docs/architecture and docs/design folded into docs/concept with slug names; cleo check canon and detect-drift read the moved docs _(provenance: [T14108](https://github.com/kryptobaseddev/cleo/search?q=T14108&type=commits))_
+- guides, examples, owner-ci, api, cli-reference, registry, skills and release how-tos folded into docs/guide, docs/reference and docs/spec _(provenance: [T14108](https://github.com/kryptobaseddev/cleo/search?q=T14108&type=commits))_
+- docs/plans folded into docs/plan: competing master plans merged into the north star, finished plans and decomposition dumps kept in the store only _(provenance: [T14108](https://github.com/kryptobaseddev/cleo/search?q=T14108&type=commits))_
+- the docs SOP, AGENTS.md routing prose and the legacy-import guide now agree with canon.yml and the T14107 naming rule; the false docs/adr/ARCHIVED.md is removed _(provenance: [T14108](https://github.com/kryptobaseddev/cleo/search?q=T14108&type=commits))_
+- docs/specs and docs/spec modernized into docs/spec, docs/plan and docs/guide with slug names; cleo check canon and detect-drift read the moved specs _(provenance: [T14108](https://github.com/kryptobaseddev/cleo/search?q=T14108&type=commits))_
+- a test pins that an evidence write linking a typed gate whose cached pass was made under another environment refuses and persists nothing _(provenance: [T14147](https://github.com/kryptobaseddev/cleo/search?q=T14147&type=commits))_
+- 11 never-run integration test files now run in CI, and gate 43 fails when a tracked test file matches no CI run _(provenance: [T14410](https://github.com/kryptobaseddev/cleo/search?q=T14410&type=commits))_
+- agent docs describe the lean lifecycle: branch, PR naming tasks and ACs, independent per-AC review, merge on green CI, done; a release is cleo release cut _(provenance: [T14105](https://github.com/kryptobaseddev/cleo/search?q=T14105&type=commits), [T14109](https://github.com/kryptobaseddev/cleo/search?q=T14109&type=commits))_
+- the merge-sweep page-budget test runs on a clock anchored to its fixture dates, not the wall clock _(provenance: [T14214](https://github.com/kryptobaseddev/cleo/search?q=T14214&type=commits))_
+- the orchestrator context thresholds moved from orchestrator.contextThresholds to orchestrate.contextThresholds; old configs keep working and cleo upgrade rewrites them _(provenance: [T14375](https://github.com/kryptobaseddev/cleo/search?q=T14375&type=commits))_
+- README describes CLEO as it ships today, with a verified quick start and the docs-never-rot story; package READMEs point at it and drop removed commands _(provenance: [T14112](https://github.com/kryptobaseddev/cleo/search?q=T14112&type=commits))_
+- Remove the deprecated conduit messaging verbs, the conduit dispatch domain and the conduit-backed cleo agent verbs _(provenance: [T13955](https://github.com/kryptobaseddev/cleo/search?q=T13955&type=commits))_
+- tests that seed a task as active now also give it a live test lease, so they keep passing once active is derived from the lease _(provenance: [T14268](https://github.com/kryptobaseddev/cleo/search?q=T14268&type=commits))_
+- @cleocode/core no longer ships declaration maps; its dist budget is back to 46 MB _(provenance: [T14339](https://github.com/kryptobaseddev/cleo/search?q=T14339&type=commits))_
+- the drizzle derived-status SQL is built from the same task-claim builder as the bound and inlined forms _(provenance: [T14343](https://github.com/kryptobaseddev/cleo/search?q=T14343&type=commits))_
+- the unused lifecycle/infra-touch.ts module and its tests are removed (its only caller, the IVTR loop, went in T14311) _(provenance: [T14394](https://github.com/kryptobaseddev/cleo/search?q=T14394&type=commits))_
+
+### Fixed
+
+- an aborted admission removes its queue entry before admit() returns, so no ledger writer outlives the call _(provenance: [T14495](https://github.com/kryptobaseddev/cleo/search?q=T14495&type=commits))_
+- agent error history written before T14387 is no longer hidden: every open drains bare agent_error_log rows into tasks_agent_error_log _(provenance: [T14399](https://github.com/kryptobaseddev/cleo/search?q=T14399&type=commits))_
+- registering an agent bound to a task or session no longer fails with FOREIGN KEY constraint failed: the agent registry reads and writes tasks_agent_instances _(provenance: [T14387](https://github.com/kryptobaseddev/cleo/search?q=T14387&type=commits))_
+- One byte cap over .cleo/backups/sqlite: oldest provably redundant snapshots go first, the newest that opens never goes, and migration snapshots join the rotation _(provenance: [T14278](https://github.com/kryptobaseddev/cleo/search?q=T14278&type=commits))_
+- cleo backup list shows the session-end snapshots and the runs that failed or were skipped _(provenance: [T14150](https://github.com/kryptobaseddev/cleo/search?q=T14150&type=commits))_
+- cleo backup list says how far back it looked for failed session-end runs _(provenance: [T14150](https://github.com/kryptobaseddev/cleo/search?q=T14150&type=commits))_
+- attachment repair, blob consolidation and the docs inconsistency detector see the project's blobs when run from a CLEO worktree _(provenance: [T14134](https://github.com/kryptobaseddev/cleo/search?q=T14134&type=commits))_
+- a task branch's work is its own first-parent commits, never the default-branch commits a later merge brought in _(provenance: [T14191](https://github.com/kryptobaseddev/cleo/search?q=T14191&type=commits))_
+- the SDK sessions.gc(hours) converts hours to days, and the dead cancel helpers and store-side gcSessions are gone _(provenance: [T14273](https://github.com/kryptobaseddev/cleo/search?q=T14273&type=commits))_
+- cleo cancel and cleo restore return the standard mutation envelope, so --field /data/updated/0 resolves on both _(provenance: [T14220](https://github.com/kryptobaseddev/cleo/search?q=T14220&type=commits))_
+- done --plan reports an epic's un-waived cancelled child as its own cancelled-child-waiver blocker, not epic-rollup _(provenance: [T14426](https://github.com/kryptobaseddev/cleo/search?q=T14426&type=commits))_
+- ci evidence trusts CI's own change-filter skip for a diff outside packages/ and crates/; the evidence.ciChecks.covering table is removed _(provenance: [T14260](https://github.com/kryptobaseddev/cleo/search?q=T14260&type=commits))_
+- ci: evidence matches a templated matrix job name by its static prefix, so a scripts- or docs-only PR's skipped Type Check counts as skipped _(provenance: [T14148](https://github.com/kryptobaseddev/cleo/search?q=T14148&type=commits))_
+- A command gate whose cmd carries its arguments is refused on write and reports the fix when run _(provenance: [T14155](https://github.com/kryptobaseddev/cleo/search?q=T14155&type=commits))_
+- every @cleocode/contracts subpath now names one source file; new arch gate 44 keeps vitest and dist resolution in step _(provenance: [T14412](https://github.com/kryptobaseddev/cleo/search?q=T14412&type=commits))_
+- Release invariants register through an explicit init, and CORE modules stop loading their own internal barrel _(provenance: [T14391](https://github.com/kryptobaseddev/cleo/search?q=T14391&type=commits))_
+- pr: and ci: can credit a task with another task's merged PR through the criteria the write names, when those criteria name the files the PR changed _(provenance: [T14094](https://github.com/kryptobaseddev/cleo/search?q=T14094&type=commits))_
+- The current-HEAD ci: stand-in steps past commits whose gate jobs CI's change filter skipped, and names why a run decided nothing _(provenance: [T14177](https://github.com/kryptobaseddev/cleo/search?q=T14177&type=commits))_
+- cleo doctor db-substrate no longer suggests commands that do not exist for its cross-DB invariants I1 to I4 _(provenance: [T14395](https://github.com/kryptobaseddev/cleo/search?q=T14395&type=commits))_
+- Task writes update only changed columns, the guard triggers fire only on a real change, and a refused task write names its SQLite cause _(provenance: [T14218](https://github.com/kryptobaseddev/cleo/search?q=T14218&type=commits), [T14265](https://github.com/kryptobaseddev/cleo/search?q=T14265&type=commits))_
+- @cleocode/worktree exports disposeOwnedWorktree; a failed createWorktree removes its worktree only while its lock token still holds the task lock _(provenance: [T14489](https://github.com/kryptobaseddev/cleo/search?q=T14489&type=commits))_
+- One worktree disposal engine: no path deletes uncommitted, untracked or unpushed work, a failed probe is never clean, and destroy --force archives first _(provenance: [T13924](https://github.com/kryptobaseddev/cleo/search?q=T13924&type=commits), [T14276](https://github.com/kryptobaseddev/cleo/search?q=T14276&type=commits))_
+- docs add records each doc's head version, and version bytes resolve by content hash, so the expected-base fence works for new and migrated docs _(provenance: [T14329](https://github.com/kryptobaseddev/cleo/search?q=T14329&type=commits))_
+- Updating a doc to bytes another doc already holds no longer takes that doc's slug; both docs stay fetchable under their own slugs _(provenance: [T14288](https://github.com/kryptobaseddev/cleo/search?q=T14288&type=commits))_
+- Every docs reading surface now finds a doc through its immutable identity, so an old slug still reaches a renamed doc, and an old slug can no longer be reused by a new doc _(provenance: [T14288](https://github.com/kryptobaseddev/cleo/search?q=T14288&type=commits))_
+- cleo docs doctor now repairs the publication ledger: it prunes rows whose mirror is gone (including dead worktree paths) and reports stale mirrors _(provenance: [T14117](https://github.com/kryptobaseddev/cleo/search?q=T14117&type=commits))_
+- docs status, doctor and modernize run from a CLEO worktree read that worktree's docs/, with the store kept at the project root _(provenance: [T14188](https://github.com/kryptobaseddev/cleo/search?q=T14188&type=commits))_
+- cleo docs migrate writes no snapshot when nothing is left to migrate, and --dry-run prints the plan without writing _(provenance: [T14331](https://github.com/kryptobaseddev/cleo/search?q=T14331&type=commits))_
+- docs migrate and cleo upgrade move docs the pre-T14332 migrate imported onto the shared doc identity, so an old-migrate store and an adopting peer settle to one doc _(provenance: [T14336](https://github.com/kryptobaseddev/cleo/search?q=T14336&type=commits))_
+- cleo docs publish from any canonical CLEO worktree writes the mirror into that worktree and records the repo-relative path; docs status reads unpulled mirrors from the default branch _(provenance: [T14135](https://github.com/kryptobaseddev/cleo/search?q=T14135&type=commits))_
+- docs moved by T14108 groups 1, 3 and 4 no longer carry stale self-folded sections _(provenance: [T14233](https://github.com/kryptobaseddev/cleo/search?q=T14233&type=commits), [T14108](https://github.com/kryptobaseddev/cleo/search?q=T14108&type=commits))_
+- docs status and doctor resolve legacy root-relative ledger rows against the project root when run from a worktree _(provenance: [T14195](https://github.com/kryptobaseddev/cleo/search?q=T14195&type=commits))_
+- cleo doctor --coherence reports existing integrity violations (T12883) _(provenance: [T12883](https://github.com/kryptobaseddev/cleo/search?q=T12883&type=commits))_
+- Behaviour change: bulk-move to done, unarchive --status done, saga auto-close and the release reconcile now refuse a task whose acceptance criteria have no evidence; the release reconcile no longer stamps such a task done but files its follow-up task instead. Record the evidence (cleo verify), then complete it (T12883 R2) _(provenance: [T12883](https://github.com/kryptobaseddev/cleo/search?q=T12883&type=commits))_
+- cleo done --plan names why a plan is not ready: an already-done task says so instead of ready:false with no blocker _(provenance: [T14095](https://github.com/kryptobaseddev/cleo/search?q=T14095&type=commits))_
+- cleo done --plan names a code-class task's attached documents and linked decisions and the gate profile that makes them count _(provenance: [T14180](https://github.com/kryptobaseddev/cleo/search?q=T14180&type=commits))_
+- Behind orchestrate.leadWorker.v1, detached workers get a durable record and SubagentStop fires once when the worker exits, not at spawn _(provenance: [T14359](https://github.com/kryptobaseddev/cleo/search?q=T14359&type=commits))_
+- a typed gate's minCount no longer counts a counter summary found inside its output; only the whole stdout or the gate's report file may be one _(provenance: [T14132](https://github.com/kryptobaseddev/cleo/search?q=T14132&type=commits))_
+- a failed spawn removes the worktree it created before releasing the task lock, so a concurrent re-spawn's worktree is never removed _(provenance: [T14407](https://github.com/kryptobaseddev/cleo/search?q=T14407&type=commits))_
+- the first cleo add on an empty project names cleo saga create in its message, and cleo init's next steps start with the root saga _(provenance: [T14186](https://github.com/kryptobaseddev/cleo/search?q=T14186&type=commits))_
+- cleo run keeps git rebase --exec, bisect run, submodule foreach and filter-branch on the class plan _(provenance: [T14398](https://github.com/kryptobaseddev/cleo/search?q=T14398&type=commits))_
+- cleo run admits git checkout, switch, rebase and pull as light jobs when only CLEO's detached NEXUS refresh hooks are installed _(provenance: [T14384](https://github.com/kryptobaseddev/cleo/search?q=T14384&type=commits))_
+- cleo run keeps a git shell alias and inline command-running -c keys on the class plan _(provenance: [T14405](https://github.com/kryptobaseddev/cleo/search?q=T14405&type=commits))_
+- the global config.json is written 0600 by every writer, existing 0644 files are tightened on the next write, and cleo doctor credentials reports and fixes an exposed one _(provenance: [T14221](https://github.com/kryptobaseddev/cleo/search?q=T14221&type=commits))_
+- a gate profile the task's record overrides is named, with the deciding rule, the exact file or token and the fix _(provenance: [T14193](https://github.com/kryptobaseddev/cleo/search?q=T14193&type=commits))_
+- Repo-reading checks run from a CLEO worktree read that worktree, not the root checkout _(provenance: [T14183](https://github.com/kryptobaseddev/cleo/search?q=T14183&type=commits))_
+- a spawn that times out late removes its worktree only while it still holds the task lock it took, so a re-spawn's checkout is never removed _(provenance: [T14483](https://github.com/kryptobaseddev/cleo/search?q=T14483&type=commits))_
+- Interactive lead: permit AskUserQuestion answers in Manual mode while retaining the no-hands tool allow-list _(provenance: [T14479](https://github.com/kryptobaseddev/cleo/search?q=T14479&type=commits))_
+- the admission ledger and cleo run records never store or show environment assignments or secrets; existing rows are redacted on read _(provenance: [T14208](https://github.com/kryptobaseddev/cleo/search?q=T14208&type=commits))_
+- cleo doctor malformed-ids re-keys task rows with out-of-grammar ids (legacy T-RECONCILE-FOLLOWUP-*, T932EP) to T#### through the sync re-mint path instead of deleting them _(provenance: [T14324](https://github.com/kryptobaseddev/cleo/search?q=T14324&type=commits))_
+- main CI keeps the run in progress and cancels a run still queued for an older commit; ci: evidence for that commit resolves through the newest green main run _(provenance: [T14103](https://github.com/kryptobaseddev/cleo/search?q=T14103&type=commits))_
+- a rerun of an older main CI run gets its own concurrency group, so it never cancels or is cancelled by the live main push group _(provenance: [T14136](https://github.com/kryptobaseddev/cleo/search?q=T14136&type=commits))_
+- cleo doctor global-delivery hashes every managed instruction block against the current template, and --repair refreshes only stale blocks _(provenance: [T14304](https://github.com/kryptobaseddev/cleo/search?q=T14304&type=commits))_
+- a merged change whose only workspace-wide paths are the root package.json dependencies and the pnpm lockfile is scoped by the lockfile importers it touched _(provenance: [T14163](https://github.com/kryptobaseddev/cleo/search?q=T14163&type=commits))_
+- bare cleo memory dream refuses and writes nothing; --apply runs the destructive cycle, and the help names what it deletes _(provenance: [T14237](https://github.com/kryptobaseddev/cleo/search?q=T14237&type=commits))_
+- memory find --limit 0 returns every match, and lessons are findable through memory find (--type lesson) _(provenance: [T14320](https://github.com/kryptobaseddev/cleo/search?q=T14320&type=commits), [T14321](https://github.com/kryptobaseddev/cleo/search?q=T14321&type=commits))_
+- the merge attribution receipt pins the CI run attempt and judges the first parent at the same point in time _(provenance: [T14253](https://github.com/kryptobaseddev/cleo/search?q=T14253&type=commits))_
+- Merge sweep: age-out skips a task already done elsewhere; the sweep lock re-checks it holds its own token _(provenance: [T14139](https://github.com/kryptobaseddev/cleo/search?q=T14139&type=commits))_
+- cleo merge train judges review state before an infra rerun: an unreviewed head gets at most one rerun, a review-ready head up to 3 _(provenance: [T14389](https://github.com/kryptobaseddev/cleo/search?q=T14389&type=commits))_
+- Merged cleanup treats dist/, .turbo/, coverage/ and *.tsbuildinfo as rebuildable only at the checkout root or a packages/<name>/ root _(provenance: [T14146](https://github.com/kryptobaseddev/cleo/search?q=T14146&type=commits))_
+- Merged cleanup reclaims rebuildable build output, bounds its comparisons per run, and holds nested repo copies to every ref and reflog _(provenance: [T14146](https://github.com/kryptobaseddev/cleo/search?q=T14146&type=commits))_
+- cleo docs modernize accepts a delete override with no survivor: the doc is stored under its own slug and removed, with no supersede edge _(provenance: [T14212](https://github.com/kryptobaseddev/cleo/search?q=T14212&type=commits))_
+- docs modernize re-points links into moved files from --exclude'd folders as link-fix rows, without storing those files _(provenance: [T14194](https://github.com/kryptobaseddev/cleo/search?q=T14194&type=commits))_
+- docs modernize --apply keeps relative markdown links (re-pointed at new paths) unless --wikilinks is given, writes only resolvable slugs, and edits kept files only by the link-fix rows the dry run lists _(provenance: [T14185](https://github.com/kryptobaseddev/cleo/search?q=T14185&type=commits))_
+- docs modernize re-points links into moved files from markdown outside the modernize root, such as the repo README and package READMEs; CHANGELOG and .changeset files are never rewritten _(provenance: [T14196](https://github.com/kryptobaseddev/cleo/search?q=T14196&type=commits))_
+- A docs modernize rollback no longer puts a superseded doc back to its old status, which other devices refused, so registries stay in agreement _(provenance: [T14333](https://github.com/kryptobaseddev/cleo/search?q=T14333&type=commits))_
+- a stored task id is T followed by digits: isStorableTaskId no longer admits the structured reconcile follow-up ids _(provenance: [T14324](https://github.com/kryptobaseddev/cleo/search?q=T14324&type=commits), [T14271](https://github.com/kryptobaseddev/cleo/search?q=T14271&type=commits))_
+- cleo nexus analyze refuses a path whose graph would land in another project's store; trait ids read one store _(provenance: [T14153](https://github.com/kryptobaseddev/cleo/search?q=T14153&type=commits))_
+- NEXUS stops re-parsing unchanged files that fail with E_PARSE_SYNTAX and stops requesting SQL capabilities no extractor provides, so coverage reports only real gaps _(provenance: [T12350](https://github.com/kryptobaseddev/cleo/search?q=T12350&type=commits), [T14377](https://github.com/kryptobaseddev/cleo/search?q=T14377&type=commits))_
+- `cleo nexus impact` judges coverage by the target's and callers' files, so one failed file elsewhere no longer empties every answer; the reply's coverage block is bounded _(provenance: [T14365](https://github.com/kryptobaseddev/cleo/search?q=T14365&type=commits))_
+- Lifecycle stage records write no file: no more .cleo/rcasd placeholder stubs, and new rcasd files stay ignored _(provenance: [T14277](https://github.com/kryptobaseddev/cleo/search?q=T14277&type=commits))_
+- The lazy merge sweep never starts from a CLI built in a worktree, nor for a release command run from a CLEO worktree _(provenance: [T14168](https://github.com/kryptobaseddev/cleo/search?q=T14168&type=commits))_
+- a required check that never ran in a cancelled CI run on the merge commit counts as cancelled, so a later green main run stands in for it _(provenance: [T14144](https://github.com/kryptobaseddev/cleo/search?q=T14144&type=commits))_
+- docs fetch, update, supersede and publish resolve a slug through the doc's immutable identity to its head, and cleo upgrade gives every legacy doc that identity _(provenance: [T14288](https://github.com/kryptobaseddev/cleo/search?q=T14288&type=commits))_
+- docs migrate, the first docs update and docs add now give a legacy doc the same identity, so devices that took different paths converge on one doc _(provenance: [T14332](https://github.com/kryptobaseddev/cleo/search?q=T14332&type=commits))_
+- cleo done --plan run inside a task worktree names that worktree, and spawn --resume returns the full worktree environment (T14126) _(provenance: [T14126](https://github.com/kryptobaseddev/cleo/search?q=T14126&type=commits))_
+- Backups, session-end snapshot paths and the Nexus binding resolve the project's .cleo the same way the database does _(provenance: [T14153](https://github.com/kryptobaseddev/cleo/search?q=T14153&type=commits))_
+- Orca replay: adopt the accepted successor from a pending refusal _(provenance: [T14496](https://github.com/kryptobaseddev/cleo/search?q=T14496&type=commits))_
+- Orca reports: find older worker results and preserve source diagnostics _(provenance: [T14501](https://github.com/kryptobaseddev/cleo/search?q=T14501&type=commits))_
+- Orca execution: a stop whose reply was lost is settled by its reserved key instead of blocking retry forever _(provenance: [T14493](https://github.com/kryptobaseddev/cleo/search?q=T14493&type=commits))_
+- Packed-install smoke retries npm registry and network faults instead of failing CI _(provenance: [T14145](https://github.com/kryptobaseddev/cleo/search?q=T14145&type=commits))_
+- done --plan counts a criterion a live binding covers, such as a cleo verify --criterion receipt, as linked, so it needs no --satisfies _(provenance: [T14209](https://github.com/kryptobaseddev/cleo/search?q=T14209&type=commits))_
+- cleo done --plan reports a typed-gate pass cached by cleo verify --run as cached, or names the cache-key part that misses _(provenance: [T14138](https://github.com/kryptobaseddev/cleo/search?q=T14138&type=commits))_
+- cleo done --plan is not ready while cleo complete would refuse an unbound criterion, and names the write that binds it _(provenance: [T14198](https://github.com/kryptobaseddev/cleo/search?q=T14198&type=commits))_
+- a later main run stands in for a merged PR's ci: evidence while every hunk the PR added is still present, even after later merges edited the same files _(provenance: [T14119](https://github.com/kryptobaseddev/cleo/search?q=T14119&type=commits))_
+- an ops, census or audit task with no code change proves implemented with its stored document and a note _(provenance: [T14187](https://github.com/kryptobaseddev/cleo/search?q=T14187&type=commits))_
+- qaPassed with qa-run receipts owes only the checks that read the changed paths, so a lint receipt alone covers a .mjs-only change _(provenance: [T14089](https://github.com/kryptobaseddev/cleo/search?q=T14089&type=commits))_
+- release reconcile follow-ups are real T#### tasks the CLI can read, labelled reconcile-followup:<tag> _(provenance: [T14271](https://github.com/kryptobaseddev/cleo/search?q=T14271&type=commits))_
+- every refusal on the close, cancel, verify, done, review and docs-link paths carries a runnable fix; gate 42 keeps it that way _(provenance: [T14299](https://github.com/kryptobaseddev/cleo/search?q=T14299&type=commits))_
+- release.yml's write-changelog step no longer fails silently on a cleo release cut tag _(provenance: [T14171](https://github.com/kryptobaseddev/cleo/search?q=T14171&type=commits))_
+- The CHANGELOG section of a release is dated by the tag's UTC day _(provenance: [T14172](https://github.com/kryptobaseddev/cleo/search?q=T14172&type=commits))_
+- cleo release cut, write-changelog and verify-tag run git only in the checkout they are started from, never in the project root checkout _(provenance: [T14160](https://github.com/kryptobaseddev/cleo/search?q=T14160&type=commits))_
+- cleo release cut, write-changelog and reconcile skip a previous tag whose release never published _(provenance: [T14173](https://github.com/kryptobaseddev/cleo/search?q=T14173&type=commits))_
+- A canary whose packages npm accepted no longer fails publish on a registry propagation timeout, and the supervisor binaries attach whenever the release exists _(provenance: [T14192](https://github.com/kryptobaseddev/cleo/search?q=T14192&type=commits))_
+- release.yml attaches the cleo-supervisor binaries to the GitHub Release after creating it _(provenance: [T14179](https://github.com/kryptobaseddev/cleo/search?q=T14179&type=commits))_
+- a task's author stays an author after its claim is released or refocused, so cleo review verdict keeps refusing them; session start --agent sets the agent identifier _(provenance: [T14213](https://github.com/kryptobaseddev/cleo/search?q=T14213&type=commits))_
+- A dispatched reviewer's verdict needs its per-dispatch secret, not just the session id audit rows expose; review.workers.counted is owner-only and sealed _(provenance: [T14403](https://github.com/kryptobaseddev/cleo/search?q=T14403&type=commits))_
+- the review packet sha no longer flaps: blob ids are dropped from the diff's index lines before hashing _(provenance: [T14325](https://github.com/kryptobaseddev/cleo/search?q=T14325&type=commits))_
+- cleo review packet reads a diff carrying terminal escapes, never prints a raw escape byte, and reports gh's own error _(provenance: [T14328](https://github.com/kryptobaseddev/cleo/search?q=T14328&type=commits))_
+- refusal remedies run as written: review no-author, the strict stage gate, cancel children and worktree errors _(provenance: [T14300](https://github.com/kryptobaseddev/cleo/search?q=T14300&type=commits))_
+- cleo session end returns in about a second on a large store: it no longer runs the brain noise scan, and the scan's orphan-edge query is index-searched _(provenance: [T14120](https://github.com/kryptobaseddev/cleo/search?q=T14120&type=commits))_
+- cancel, complete and done share one settled-child predicate and one cancelled-child waiver guard, and a cancel cascade commits atomically _(provenance: [T14266](https://github.com/kryptobaseddev/cleo/search?q=T14266&type=commits), [T14217](https://github.com/kryptobaseddev/cleo/search?q=T14217&type=commits), [T14223](https://github.com/kryptobaseddev/cleo/search?q=T14223&type=commits))_
+- typed test gates' minCount and test-run evidence read reports through one shared count reader, so every format test-run accepts also counts for a gate _(provenance: [T14124](https://github.com/kryptobaseddev/cleo/search?q=T14124&type=commits))_
+- Gate 32 measures skill version bumps from the branch point, so parallel PRs bumping one skill merge in either order _(provenance: [T14393](https://github.com/kryptobaseddev/cleo/search?q=T14393&type=commits))_
+- a spawn prompt caps the inlined prose of a task's attached documents and names the rest by exact ref _(provenance: [T14190](https://github.com/kryptobaseddev/cleo/search?q=T14190&type=commits))_
+- a refused orchestrateSpawnExecute removes the worktree its own failed provision created, as orchestrateSpawn does _(provenance: [T14396](https://github.com/kryptobaseddev/cleo/search?q=T14396&type=commits))_
+- Spawn discovery: resolve installed adapters independently of project layout _(provenance: [T14449](https://github.com/kryptobaseddev/cleo/search?q=T14449&type=commits))_
+- the spawn prompt names the project's own commands from project-context.json and teaches ADR-099 closure _(provenance: [T14303](https://github.com/kryptobaseddev/cleo/search?q=T14303&type=commits))_
+- a spawn refused by a store refusal keeps that refusal's own code (E_STORE_RESTORING, E_WORKTREE_BUILD_SCHEMA), exit code and fix instead of E_SPAWN_FAILED, E_CLEO_* or a bare numeric code _(provenance: [T14490](https://github.com/kryptobaseddev/cleo/search?q=T14490&type=commits))_
+- Spawn bootstrap: preserve allocated worker identity and disclose protocol authority before keyword fallback _(provenance: [T14457](https://github.com/kryptobaseddev/cleo/search?q=T14457&type=commits))_
+- tasks.bulk-move refuses a pipeline_stage that would move a task backwards (T12883 R3) _(provenance: [T12883](https://github.com/kryptobaseddev/cleo/search?q=T12883&type=commits))_
+- test runs and test-run receipts refuse a workspace package whose dist was built from other source than it holds (E_WORKSPACE_STALE_DIST) _(provenance: [T14123](https://github.com/kryptobaseddev/cleo/search?q=T14123&type=commits), [T14097](https://github.com/kryptobaseddev/cleo/search?q=T14097&type=commits))_
+- The ci: stand-in looks past a later main run whose failing jobs tested nothing (runner cancel or worker crash) _(provenance: [T14176](https://github.com/kryptobaseddev/cleo/search?q=T14176&type=commits))_
+- cleo cancel reports a failed store write as E_INTERNAL with its SQLite cause again; the store and cancel share one bounded store-write helper _(provenance: [T14217](https://github.com/kryptobaseddev/cleo/search?q=T14217&type=commits))_
+- an admitted cleo run's charge now falls to its measured peak plus a margin after a warm-up, freeing budget for waiting runs, and returns to the plan if the run grows _(provenance: [T14116](https://github.com/kryptobaseddev/cleo/search?q=T14116&type=commits))_
+- a run's ledger charge no longer races its own writes: a climb measured while a lowering is still being written restores the plan instead of lowering again _(provenance: [T14116](https://github.com/kryptobaseddev/cleo/search?q=T14116&type=commits))_
+- worktrunk-core's compute_project_hash now canonicalises the project root as the TypeScript computeProjectHash does (realpath, then a linked worktree hashes as its main checkout) _(provenance: [T14130](https://github.com/kryptobaseddev/cleo/search?q=T14130&type=commits))_
+- a packet orchestrate spawn now holds an agent-session lease for its session's life, and orchestrate ready reports a claimed task as in flight instead of a fresh candidate _(provenance: [T14133](https://github.com/kryptobaseddev/cleo/search?q=T14133&type=commits))_
+- a spawned session's agent-session lease is now released after its end commits, kept through a rollback or a suspend, and released before cleo session end returns _(provenance: [T14151](https://github.com/kryptobaseddev/cleo/search?q=T14151&type=commits))_
+- an agent-session lease whose project root no longer exists no longer holds a slot _(provenance: [T14154](https://github.com/kryptobaseddev/cleo/search?q=T14154&type=commits))_
+- a session ended inside a rolled-back savepoint no longer gives back its agent-session lease when the outer transaction commits _(provenance: [T14157](https://github.com/kryptobaseddev/cleo/search?q=T14157&type=commits))_
+- a backup never deletes or replaces another backup: snapshots publish with a no-clobber link, and a backup whose id is taken moves to the next free id _(provenance: [T14158](https://github.com/kryptobaseddev/cleo/search?q=T14158&type=commits))_
+- cleo project move, rename and reroot refuse with E_STORE_PIN_MISMATCH, before any write, when CLEO_DIR pins a different store than the project's own .cleo _(provenance: [T14159](https://github.com/kryptobaseddev/cleo/search?q=T14159&type=commits))_
+- An empty node:test file no longer counts as one passing test in TAP output (T14161) _(provenance: [T14161](https://github.com/kryptobaseddev/cleo/search?q=T14161&type=commits))_
+- cleo run charges an explicit --class build its plan until a measurement lowers it, honours project-declared heavy scripts, and raises a command's charge after one run over it _(provenance: [T14162](https://github.com/kryptobaseddev/cleo/search?q=T14162&type=commits))_
+- worktree list, cleo show and session show now read back what worktree adopt, cleo claim and cleo start wrote _(provenance: [T14165](https://github.com/kryptobaseddev/cleo/search?q=T14165&type=commits))_
+- A merge of a branch cut from older history no longer credits a task with what the base gained after the cut: change sets, carry scope, own-work paths and commit: atoms read the merge's first-parent diff only _(provenance: [T14166](https://github.com/kryptobaseddev/cleo/search?q=T14166&type=commits))_
+- A manifest-only workspace change is scoped by npm and Yarn Berry lockfile workspace entries too (T14167) _(provenance: [T14167](https://github.com/kryptobaseddev/cleo/search?q=T14167&type=commits))_
+- cleo run no longer hands a detached child the terminal on stdin, which aborted Node 26 at startup _(provenance: [T14169](https://github.com/kryptobaseddev/cleo/search?q=T14169&type=commits))_
+- every CLEO git call that must act on its own checkout ignores the full set of repository variables a git hook exports _(provenance: [T14189](https://github.com/kryptobaseddev/cleo/search?q=T14189&type=commits))_
+- a cleo call inside a git hook no longer stages .cleo state files (config.json, project-info.json) into the hook's index _(provenance: [T14189](https://github.com/kryptobaseddev/cleo/search?q=T14189&type=commits))_
+- a cleo read command run inside a git hook never starts the background merge sweep, and the sweep never inherits a hook's GIT_DIR or GIT_INDEX_FILE _(provenance: [T14189](https://github.com/kryptobaseddev/cleo/search?q=T14189&type=commits))_
+- the managed pre-commit hook and cleo doctor refuse CLEO runtime state staged at any path, naming the paths and the git reset that unstages them _(provenance: [T14189](https://github.com/kryptobaseddev/cleo/search?q=T14189&type=commits))_
+- cleo verify, cleo complete and cleo start carry a bounded knowledge-coverage summary instead of the full repo-wide report _(provenance: [T14201](https://github.com/kryptobaseddev/cleo/search?q=T14201&type=commits))_
+- cleo memory find no longer writes to the store or waits behind another writer (T14202) _(provenance: [T14202](https://github.com/kryptobaseddev/cleo/search?q=T14202&type=commits))_
+- Admission always makes progress under outside memory pressure: one small run at a time passes the memory latch unless memory is critical, and light commands are no longer held by it _(provenance: [T14206](https://github.com/kryptobaseddev/cleo/search?q=T14206&type=commits))_
+- Opening a store whose schema is already current no longer takes the write lock, so a read never waits behind another writer (T14210) _(provenance: [T14210](https://github.com/kryptobaseddev/cleo/search?q=T14210&type=commits))_
+- agents sharing one harness session keep separate claims and focus when each sets CLEO_AGENT_ID _(provenance: [T14269](https://github.com/kryptobaseddev/cleo/search?q=T14269&type=commits))_
+- an unnamed mutation that cannot tell which agent of a shared harness session is calling is refused with E_SESSION_AMBIGUOUS _(provenance: [T14269](https://github.com/kryptobaseddev/cleo/search?q=T14269&type=commits))_
+- cleo run charges every command from its own measured peaks (one store, one conservative rule), so a one-package tsc -b planned at 12 GiB is charged about 1 GiB once three runs are measured _(provenance: [T14281](https://github.com/kryptobaseddev/cleo/search?q=T14281&type=commits))_
+- A queued run held by memory pressure from programs outside CLEO now ends with E_RESOURCE_EXTERNAL_PRESSURE naming those programs, and no admission message advertises turning admission off _(provenance: [T14282](https://github.com/kryptobaseddev/cleo/search?q=T14282&type=commits))_
+- The spawned agent-session budget is a lease count (resources.agentSession.maxSessions, default cpus - 2) that memory outside CLEO no longer shrinks to 1; only critical memory stops a spawn, with E_RESOURCE_EXTERNAL_PRESSURE _(provenance: [T14283](https://github.com/kryptobaseddev/cleo/search?q=T14283&type=commits))_
+- A successful command no longer prints 'teardown did not establish complete resource closure' because a presence ping or hook dispatch was slow: best-effort background work is aborted at teardown instead of holding the databases open _(provenance: [T14284](https://github.com/kryptobaseddev/cleo/search?q=T14284&type=commits))_
+- Studio reads tasks_tasks and its prefixed siblings, not the empty legacy tasks tables, and derives active from the claim lease _(provenance: [T14330](https://github.com/kryptobaseddev/cleo/search?q=T14330&type=commits))_
+- the Claude Code hook gives a subagent's cleo command its own CLEO_AGENT_ID from the hook's agent_id, never past a permission rule _(provenance: [T14341](https://github.com/kryptobaseddev/cleo/search?q=T14341&type=commits))_
+- Census: read Git without optional index locks, honor repository default branches, and retain store-read refusal reasons. _(provenance: [T14440](https://github.com/kryptobaseddev/cleo/search?q=T14440&type=commits); [#2788](https://github.com/kryptobaseddev/cleo/pull/2788))_
+- Keep guarded lead launches native inside Orca and refuse unsupported Orca backend requests _(provenance: [T14455](https://github.com/kryptobaseddev/cleo/search?q=T14455&type=commits))_
+- Orca retry: recover crashes before launch with a durable request key _(provenance: [T14492](https://github.com/kryptobaseddev/cleo/search?q=T14492&type=commits))_
+- Worktree reaper: release terminal-task locks and reclaim proven-safe worktrees with TTL and size limits, retaining branches _(provenance: [T14438](https://github.com/kryptobaseddev/cleo/search?q=T14438&type=commits))_
+- With orchestrate.leadWorker.v1 on and a lead mailbox known, tier-0 worker prompts now carry one line naming the lead mailbox and how to report _(provenance: [T14429](https://github.com/kryptobaseddev/cleo/search?q=T14429&type=commits))_
+- pr: and ci: evidence link a train PR to a task through a merge commit that names it, crediting only that merge's change _(provenance: [T14164](https://github.com/kryptobaseddev/cleo/search?q=T14164&type=commits))_
+- A task's type change keeps the parent/child type matrix for its parent and its children (T12883 R4) _(provenance: [T12883](https://github.com/kryptobaseddev/cleo/search?q=T12883&type=commits))_
+- cleo doctor type-matrix validates a resolutions file as one batch, so a parent re-type and its child re-type land together (T14235) _(provenance: [T14235](https://github.com/kryptobaseddev/cleo/search?q=T14235&type=commits))_
+- cleo doctor type-matrix: one task may take a re-type and a reparent, a reparent may go to the root, and --apply can be held to a reviewed --plan (T14140) _(provenance: [T14140](https://github.com/kryptobaseddev/cleo/search?q=T14140&type=commits))_
+- a sync re-key that moves a row's birth fingerprint is now followed with it, and conduit doc versions and approvals follow a re-keyed doc _(provenance: [T14335](https://github.com/kryptobaseddev/cleo/search?q=T14335&type=commits))_
+- Behaviour change: an untracked file no longer counts as part of a task's change; stage it (git add, or git add -N) to make it count (T14125) _(provenance: [T14125](https://github.com/kryptobaseddev/cleo/search?q=T14125&type=commits))_
+- an initialized project records its lead mailbox with cleo upgrade, with failures surfaced: cleo init refuses there, and only init called ensureLeadMailbox _(provenance: [T14448](https://github.com/kryptobaseddev/cleo/search?q=T14448&type=commits))_
+- test runs and test-run receipts refuse a checkout whose workspace packages resolve into another checkout with different source; a stale dist only warns _(provenance: [T14097](https://github.com/kryptobaseddev/cleo/search?q=T14097&type=commits))_
+- cleo docs fetch from a CLEO worktree now reads the project's blob store, the same bytes the project root reads _(provenance: [T14127](https://github.com/kryptobaseddev/cleo/search?q=T14127&type=commits))_
+- cleo worktree list reports active, redundant, keep (with a reason) or unknown from the disposal proof; prune --orphaned acts only on redundant rows _(provenance: [T14274](https://github.com/kryptobaseddev/cleo/search?q=T14274&type=commits))_
+- cleo worktree list/prune classify each worktree by its own HEAD; a fresh or detached worktree is never merged, and fix/test/chore branches name their task (T14236) _(provenance: [T14236](https://github.com/kryptobaseddev/cleo/search?q=T14236&type=commits))_
+
+### BREAKING CHANGES
+
+- the OpenAI SDK adapter no longer shells out to the removed cleo conduit send verb for every span, and the doctor I5 fix no longer names a missing cleo conduit prune verb _(provenance: [T14376](https://github.com/kryptobaseddev/cleo/search?q=T14376&type=commits))_
+
+  Migration:
+
+  Removed: the CleoConduitTraceProcessor export of @cleocode/adapters (openai-sdk) and the internal conduit-trace-writer module; spawns no longer register a default trace processor. Replacement: implement CleoTraceProcessor and pass your own processor to registerTraceProcessor (unregisterTraceProcessor to remove it).
+- the retired IVTR loop is deleted: no E_IVTR_INCOMPLETE gate, no cleo orchestrate ivtr, no ivtr_state column, no ct-ivt-looper skill _(provenance: [T14311](https://github.com/kryptobaseddev/cleo/search?q=T14311&type=commits))_
+
+  Migration:
+
+  Removed: cleo orchestrate ivtr (now prints E_COMMAND_REMOVED), cleo show --ivtr-history, the orchestrate.ivtr.*, release.gate and release.ivtr-suggest operations and their SDK client functions, the E_IVTR_INCOMPLETE error code, the tasks_tasks.ivtr_state column and the ct-ivt-looper skill. Prove completion with evidence gates (cleo done <id> --plan, cleo verify, cleo complete); archived IVTR state is in tasks_audit_log rows with action task_ivtr_state_retired.
+
+## [2026.10.27] (2026-10-28)
+
+> **Update now: run `cleo self-update`.**
+
+### Highlights
+
+- **The memory latch no longer starves every project while CLEO holds nothing.** Once host pressure crossed the refuse line, the gate stayed latched until pressure fell to the resume line, so every project's `cleo run` timed out with `E_RESOURCE_DEFERRED` even though the pressure came from processes outside CLEO. Now, while the latch waits at or below the refuse line and no CLEO run is admitted, admission starts one run at a time, in queue order, whose charge fits the reclaimable memory; nothing starts beside it until it releases. Above the refuse line nothing is admitted, as before. The wait report, the refusal and `cleo doctor tool-locks` say that CLEO holds nothing and list the host's largest memory users (T14088).
+- **Test runs and hooked pushes are never paused.** A run that executes tests (class `test`, a test runner or `test` script, `node --test`, `cargo`/`go test`, or a `git push`/`git commit` with an installed hook) is no longer SIGSTOPped under memory pressure, which made its wall-clock test timeouts fire; under pressure it is queued instead, and stderr says `never paused: <reason>`. Builds, typechecks and lint still pause as before (T14093).
+- **`node …/pnpm.cjs` is treated as pnpm.** A package manager launched through `node` by path (corepack `pnpm.cjs`, `npm-cli.js`, `yarn.js`, a yarn release `.cjs`) is read as that package manager, so its install gets the install plan instead of a light charge (T14090).
+- **Task profiles for work that changes no code.** A `work` task can carry one of `profile:ops`, `profile:decision`, `profile:census` or `profile:audit`; it then proves `implemented` with `decision:` plus a `note:` or an artifact, and `testsPassed`/`qaPassed` read as not applicable, never as passed. A profile never applies over code evidence, and every profile change is audited. The `testsPassed`/`qaPassed` refusal now names the decision-only route (T13474, T12220).
+- **Behaviour change: `cleo complete` now refuses any task with unfinished children, not only epics.** The audited `--override-reason` still applies. Moving, restoring or unarchiving a task under a cancelled or archived parent is also refused, and `cleo unarchive` now writes the status it validates (#2537, T12883 R1).
+- **`cleo run` stops its child when its own parent dies.** A runner whose wrapping shell was killed no longer leaves its child group running and charged; a run meant to outlive its launcher opts out with `cleo run --detach` or `CLEO_RUN_DETACHED=1`. A nested runner no longer delivers a group signal twice, and nesting is re-checked on each queue poll after a `ps` failure (T14080, T13002, T12994).
+- **Small checks get the light lane.** A plain `python3`, `sh`, `bash` or `zsh` script that runs no compiler, test runner or build is charged the light 1 GiB footprint, and up to three tiny runs (1 GiB or less) start from the reserve even past a full capacity; the memory gate still refuses them under real pressure (T14079, T13967).
+- **A pre-merge scoped run carries across the merge only while its whole scope is unchanged.** A `test-run:`, `qa-run:` or `tool:test-affected` result recorded before merge no longer stands when another PR changed what it tested (a dependent package, a test file, the lockfile or a root config); the refusal names the first changed file and the routes that still prove the change. Projects with `evidence.ciSatisfies` record merged CI as before (T14071, owner decision D11205).
+- **Appending acceptance criteria at a locked stage needs no `--reason`.** Removing, altering or reordering a criterion still does, and the refusal names which criteria the update would change (T12237).
+- **`cleo docs publish` into a non-canonical linked worktree** now says only canonical CLEO worktrees are publication targets and names the two routes (T14081).
+
+### Fixed
+
+- appending acceptance criteria at a locked stage no longer needs --reason; removing or altering one still does, and the refusal names which criteria _(provenance: [T12237](https://github.com/kryptobaseddev/cleo/search?q=T12237&type=commits))_
+- docs publish into a linked non-canonical worktree says only canonical CLEO worktrees are publication targets and names the two routes _(provenance: [T14081](https://github.com/kryptobaseddev/cleo/search?q=T14081&type=commits))_
+- Tasks with no code change declare a gate profile (profile:ops|decision|census|audit), and the testsPassed/qaPassed refusal names the decision-only route _(provenance: [T13474](https://github.com/kryptobaseddev/cleo/search?q=T13474&type=commits), [T12220](https://github.com/kryptobaseddev/cleo/search?q=T12220&type=commits))_
+- while the memory latch waits below its refuse line and CLEO holds nothing, admission starts one run at a time in queue order instead of refusing every project _(provenance: [T14088](https://github.com/kryptobaseddev/cleo/search?q=T14088&type=commits))_
+- Small checks get the light lane: plain Python or shell scripts are charged light, and tiny runs start past a full capacity _(provenance: [T14079](https://github.com/kryptobaseddev/cleo/search?q=T14079&type=commits), [T13967](https://github.com/kryptobaseddev/cleo/search?q=T13967&type=commits))_
+- A pre-merge scoped run carries across the merge only while its whole scope is unchanged (D11205) _(provenance: [T14071](https://github.com/kryptobaseddev/cleo/search?q=T14071&type=commits))_
+- cleo run never pauses a run that executes tests (class test, a test runner or script, node --test, a hooked git push or commit); pressure queues it instead _(provenance: [T14093](https://github.com/kryptobaseddev/cleo/search?q=T14093&type=commits))_
+- cleo run reads a package manager launched through node by path (corepack pnpm.cjs, npm-cli.js, yarn.js) as that package manager, so its install gets the install plan instead of a light charge _(provenance: [T14090](https://github.com/kryptobaseddev/cleo/search?q=T14090&type=commits))_
+- cleo run stops its child when its own parent dies, delivers a group signal to a nested child once, and re-checks nesting on each queue poll after a ps failure _(provenance: [T14080](https://github.com/kryptobaseddev/cleo/search?q=T14080&type=commits), [T13002](https://github.com/kryptobaseddev/cleo/search?q=T13002&type=commits), [T12994](https://github.com/kryptobaseddev/cleo/search?q=T12994&type=commits))_
+
+## [2026.10.26] (2026-10-27)
+
+> **Update now: run `cleo self-update`.**
+
+### Highlights
+
+- **`cleo done --plan` is ready exactly when `cleo complete` would accept.** The plan now reports a `gate-not-derivable` blocker for a required gate it cannot prove and a `dependency-unresolved` blocker for each open dependency, and stops refusing with `no-change-set` once every required gate stands. A recorded gate that no longer holds is judged by complete's own checks, and `cleo show` warns `W_GATE_STALE` for it (T14036, T14037).
+- **One evidence-tree resolver.** Typed gates and change-set binding both resolve their checkout through `resolveEvidenceTree`, so they never split across two trees; the invocation's own worktree of the declared repository wins, and `cleo verify` reports the chosen `evidenceRoot`. `cleo done --plan` also accepts a clean checkout detached at the task branch tip (T14058, T14059).
+- **More test reports count as evidence.** `test-run:` reads Playwright `--reporter=json` reports, and the `test-run:` atoms of one write cover a change together (unit plus e2e). Typed `minCount` gates count `node --test --test-reporter=tap` runs, and a refused report is named with its first failing field (T14031, T14051, T14060).
+- **Docs-only tasks are classified correctly.** A task with no declared files is documentation when its PR or commit changes only documents, or its criteria name only documents; any code path keeps it code. `cleo done --plan` and `cleo complete` agree, and the refusal names the fix (`cleo update <id> --files <doc paths>` or `--add-labels docs`) (#2473; T14048, T14065).
+- **Admission waits explain their holders.** Wait reports, refusals and `cleo doctor tool-locks` show each holder's liveness and why it still counts; a dead holder no longer keeps its charge through a reused process-group id, while a dead runner's live child keeps it. A `node` script that hosts a compiler or test runner is charged its build plan, then its measured peak, and `cleo run` prints the charge with its derivation (T14066, T13046, T14050).
+- **Affected scope ignores nested checkouts.** Files inside a nested worktree or repository no longer make a change workspace-wide, and `!` exclusions in `pnpm-workspace.yaml` and `package.json#workspaces` are applied (T14052, T14047).
+- **Node 26 store migration fixed.** On Node 26 (SQLite 3.54) the legacy-store migration no longer aborts on `DEFAULT CURRENT_TIMESTAMP`, which left `cleo.db` empty and failed writes with `E_EXODUS_ABORT_WRITE_UNSAFE`; SQL function names are compared case-insensitively (T14068, T14067).
+- **Kills are reported as kills, not failing tests.** An OOM or signal kill on `tool:`, affected-tests and `cleo done` runs is `E_EVIDENCE_TOOL_KILLED` with the memory ceiling and heap advice. Kill markers are found anywhere in the output (including jest worker crashes and, on Linux, a masked OOM in the run's systemd scope), and waiters on a killed key report the kill instead of rerunning into it (T13011, T13012, T13013, T13014).
+- **Runner-cancelled CI is not blamed on the PR.** `ci:<pr>` treats a job that ended only in GitHub's cancellation as cancelled, lets a later green main run stand in for a merge-commit job that only crashed a vitest worker with no failed test, judges a run with incomplete app/workflow identity as pending, and leads its refusal with the failing check and the next step (T14049, T13017, T14042, T14074).
+- **Spawn options.** `cleo orchestrate spawn-execute --base <ref>` branches from a ref and refuses on a bad base; `cleo orchestrate spawn --include-deps` starts the task branch from a merge of its dependencies' branches; spawn auto-complete honours `CLEO_NO_AUTO_WORKTREE_COMPLETE` (T14046, T14057, T14045).
+- **CI and refactors.** CI runs Type Check and the Linux unit shards on Node 26 beside the 24.16.0 floor, fails when committed `packages/contracts/schemas` differ from the generated output, and the packed-install smoke checks resolved dependencies against the lockfile (T14055, T14064, T14062). Core creates, removes, prunes and unlocks agent worktrees through the `@cleocode/worktree` facade, with branch integration in its own module and regression tests pinning the spawn path (T10858-T10864, T10866-T10868, T10870-T10877).
+
+### Added
+
+- orchestrate spawn --include-deps starts the task branch from a merge of its dependencies' branches _(provenance: [T14045](https://github.com/kryptobaseddev/cleo/search?q=T14045&type=commits))_
+
+### Changed
+
+- Branch integration (merge, fetch, landed-detection, the merge decision) moves out of the branch-lock lifecycle module _(provenance: [T10862](https://github.com/kryptobaseddev/cleo/search?q=T10862&type=commits), [T10863](https://github.com/kryptobaseddev/cleo/search?q=T10863&type=commits), [T10864](https://github.com/kryptobaseddev/cleo/search?q=T10864&type=commits))_
+- CI runs Type Check and the Linux unit shards on Node 26 beside the 24.16.0 floor _(provenance: [T14055](https://github.com/kryptobaseddev/cleo/search?q=T14055&type=commits))_
+- CI fails when committed packages/contracts/schemas differ from the generated output _(provenance: [T14064](https://github.com/kryptobaseddev/cleo/search?q=T14064&type=commits))_
+- Core prune and force-unlock call the @cleocode/worktree facade; the forensic bypass policy is written down _(provenance: [T10867](https://github.com/kryptobaseddev/cleo/search?q=T10867&type=commits), [T10868](https://github.com/kryptobaseddev/cleo/search?q=T10868&type=commits))_
+- Core creates and removes agent worktrees through the @cleocode/worktree facade _(provenance: [T10858](https://github.com/kryptobaseddev/cleo/search?q=T10858&type=commits), [T10859](https://github.com/kryptobaseddev/cleo/search?q=T10859&type=commits), [T10860](https://github.com/kryptobaseddev/cleo/search?q=T10860&type=commits), [T10861](https://github.com/kryptobaseddev/cleo/search?q=T10861&type=commits))_
+- Remove core's unused copy of detectPartialWorktree; the @cleocode/worktree facade owns partial-worktree detection _(provenance: [T10870](https://github.com/kryptobaseddev/cleo/search?q=T10870&type=commits))_
+- The packed-install smoke compares resolved contracts/core dependencies with the lockfile and parses schema fixtures through the installed contracts _(provenance: [T14062](https://github.com/kryptobaseddev/cleo/search?q=T14062&type=commits))_
+- Branch-lock no longer re-exports the facade's getGitRoot; worktree lifecycle ownership is documented _(provenance: [T10875](https://github.com/kryptobaseddev/cleo/search?q=T10875&type=commits), [T10876](https://github.com/kryptobaseddev/cleo/search?q=T10876&type=commits), [T10877](https://github.com/kryptobaseddev/cleo/search?q=T10877&type=commits))_
+- Regression tests pin the spawn path to the @cleocode/worktree facade and the canonical XDG worktree path _(provenance: [T10872](https://github.com/kryptobaseddev/cleo/search?q=T10872&type=commits), [T10873](https://github.com/kryptobaseddev/cleo/search?q=T10873&type=commits), [T10874](https://github.com/kryptobaseddev/cleo/search?q=T10874&type=commits))_
+- Worktree completion reads the task's worktree through one typed lifecycle state _(provenance: [T10871](https://github.com/kryptobaseddev/cleo/search?q=T10871&type=commits))_
+- Core's worktree list reads the registry through a light @cleocode/worktree/worktree-locate.js subpath _(provenance: [T10866](https://github.com/kryptobaseddev/cleo/search?q=T10866&type=commits))_
+
+### Fixed
+
+- Affected-package scope ignores files inside nested worktrees and repos, and applies workspace ! exclusions _(provenance: [T14052](https://github.com/kryptobaseddev/cleo/search?q=T14052&type=commits), [T14047](https://github.com/kryptobaseddev/cleo/search?q=T14047&type=commits))_
+- ci: evidence treats a runner-cancelled job as cancelled, judges a run with incomplete app/workflow identity as pending, and leads its refusal with the decisive reason _(provenance: [T14049](https://github.com/kryptobaseddev/cleo/search?q=T14049&type=commits), [T13017](https://github.com/kryptobaseddev/cleo/search?q=T13017&type=commits), [T14042](https://github.com/kryptobaseddev/cleo/search?q=T14042&type=commits))_
+- ci: evidence stands a later green main run in for a merge-commit job that only crashed a vitest worker, with no failed test _(provenance: [T14074](https://github.com/kryptobaseddev/cleo/search?q=T14074&type=commits))_
+- The post-merge testsPassed refusal and cleo doctor name the evidence.ciSatisfies block a project with GitHub workflows should add _(provenance: [T13096](https://github.com/kryptobaseddev/cleo/search?q=T13096&type=commits))_
+- cleo complete waiting on merged CI says so first, with the re-run step, before the CI detail _(provenance: [T14042](https://github.com/kryptobaseddev/cleo/search?q=T14042&type=commits))_
+- cleo done --plan lists each changed path once for a merge commit _(provenance: [T14040](https://github.com/kryptobaseddev/cleo/search?q=T14040&type=commits))_
+- cleo done --plan accepts a clean checkout detached at the task branch tip (checkout-required false positive) _(provenance: [T14059](https://github.com/kryptobaseddev/cleo/search?q=T14059&type=commits))_
+- cleo done --plan is ready exactly when cleo complete would accept, and show flags recorded gates that no longer stand _(provenance: [T14036](https://github.com/kryptobaseddev/cleo/search?q=T14036&type=commits), [T14037](https://github.com/kryptobaseddev/cleo/search?q=T14037&type=commits))_
+- cleo done accepts --shared-evidence, the remedy its shared-atom warning names _(provenance: [T14072](https://github.com/kryptobaseddev/cleo/search?q=T14072&type=commits))_
+- Typed gates and change-set binding resolve the evidence tree through one resolver; the invocation's worktree of the declared repo wins _(provenance: [T14058](https://github.com/kryptobaseddev/cleo/search?q=T14058&type=commits))_
+- --field on a declared optional field the record omits prints [] or null and succeeds _(provenance: [T14043](https://github.com/kryptobaseddev/cleo/search?q=T14043&type=commits))_
+- A files: path the cited PR deleted is refused by name instead of as an unfetched merge _(provenance: [T14030](https://github.com/kryptobaseddev/cleo/search?q=T14030&type=commits))_
+- A value beginning with -- passed to a string or positional flag is no longer parsed as an unknown flag _(provenance: [T14044](https://github.com/kryptobaseddev/cleo/search?q=T14044&type=commits))_
+- cleo run no longer charges a node script that hosts a compiler or test runner as a light 1 GiB run; it is charged its plan, then its measured peak, and the charge is printed with its derivation _(provenance: [T14050](https://github.com/kryptobaseddev/cleo/search?q=T14050&type=commits))_
+- tool: runs are judged against the task's implemented commits like test-run reports, and a rebased copy of a commit counts _(provenance: [T13003](https://github.com/kryptobaseddev/cleo/search?q=T13003&type=commits))_
+- an evidence run's resource kill is detected anywhere in its output, from jest's worker-crash messages, and on Linux from an OOM kill in its systemd scope that pnpm reports as exit 1 _(provenance: [T13012](https://github.com/kryptobaseddev/cleo/search?q=T13012&type=commits), [T13011](https://github.com/kryptobaseddev/cleo/search?q=T13011&type=commits))_
+- evidence tool runs queued on a key whose run was just killed for resources report that kill instead of rerunning into it at the same limits _(provenance: [T13014](https://github.com/kryptobaseddev/cleo/search?q=T13014&type=commits))_
+- an OOM or signal kill on the affected-tests and cleo done paths is reported as E_EVIDENCE_TOOL_KILLED with the memory ceiling and accurate heap advice, not as failing tests _(provenance: [T13013](https://github.com/kryptobaseddev/cleo/search?q=T13013&type=commits))_
+- admission wait reports say why each holder still counts; dead holders stop holding the budget through reused group ids, and a dead runner's live child keeps its charge _(provenance: [T14066](https://github.com/kryptobaseddev/cleo/search?q=T14066&type=commits), [T13046](https://github.com/kryptobaseddev/cleo/search?q=T13046&type=commits))_
+- Typed test gates count node:test TAP runs and name why a found report was refused _(provenance: [T14051](https://github.com/kryptobaseddev/cleo/search?q=T14051&type=commits), [T14060](https://github.com/kryptobaseddev/cleo/search?q=T14060&type=commits))_
+- On Node 26, opening a store with legacy databases no longer aborts the exodus migration on CURRENT_TIMESTAMP _(provenance: [T14068](https://github.com/kryptobaseddev/cleo/search?q=T14068&type=commits), [T14067](https://github.com/kryptobaseddev/cleo/search?q=T14067&type=commits))_
+- test-run evidence reads Playwright JSON reports, and the reports of one write cover a change together _(provenance: [T14031](https://github.com/kryptobaseddev/cleo/search?q=T14031&type=commits))_
+- cleo run names each project setting its heavy-run overlay overrides (vitest maxWorkers, pnpm workspace-concurrency) on stderr and in the run envelope _(provenance: [T14038](https://github.com/kryptobaseddev/cleo/search?q=T14038&type=commits))_
+- Provisioned-worktree check compares realpaths, so a row recorded through a symlink still counts _(provenance: [T14054](https://github.com/kryptobaseddev/cleo/search?q=T14054&type=commits))_
+- verify --run-typed refuses a write whose typed gate rewrote the test-run report it cites _(provenance: [T14056](https://github.com/kryptobaseddev/cleo/search?q=T14056&type=commits))_
+- satisfies alias drift compares parsed atom ids exactly, so #AC1 no longer matches a prior #AC10 binding _(provenance: [T14029](https://github.com/kryptobaseddev/cleo/search?q=T14029&type=commits))_
+- A tool command with a shell operator is a config error (E_EVIDENCE_INVALID) naming the operator and a package script _(provenance: [T14039](https://github.com/kryptobaseddev/cleo/search?q=T14039&type=commits))_
+- an interrupted command that ran a tool lets pending best-effort memory drains finish before it dies by the signal _(provenance: [T13018](https://github.com/kryptobaseddev/cleo/search?q=T13018&type=commits))_
+- orchestrate spawn-execute takes --base and refuses on a bad base; its auto-complete honours CLEO_NO_AUTO_WORKTREE_COMPLETE _(provenance: [T14046](https://github.com/kryptobaseddev/cleo/search?q=T14046&type=commits), [T14057](https://github.com/kryptobaseddev/cleo/search?q=T14057&type=commits))_
+- the brain writer worker finishes its scheduled embeddings before it is terminated, so stopping it never aborts the host process _(provenance: [T14069](https://github.com/kryptobaseddev/cleo/search?q=T14069&type=commits))_
+
+## [2026.10.25] (2026-10-26)
+
+> **Update now: run `cleo self-update`.**
+
+### Highlights
+
+- **Count-summary test gates work again.** A typed test gate with `minCount` once more accepts a bare last-line count summary (`{"numPassedTests":7,...}`) instead of failing with "no machine-readable test report". `zod` is now pinned exactly to 4.3.6 in `@cleocode/contracts` and `@cleocode/core`, so an install resolves the same zod CI tests (T14061).
+- **Typed-gate results are keyed to the program that runs, not the whole `PATH`.** A different shell, shim or harness `PATH` no longer invalidates a pass; the resolved executable is hashed instead (a gate that depends on the full search path lists `PATH` in `envKeys`). A mismatch in the tree that verified the result names what changed: `environment changed (<keys>)`, `environment changed (executable ...)` or `input bytes changed (<files>)`. `cleo done --plan` runs the same revalidation as `cleo complete`. Receipts recorded on 2026.10.24 still complete from an unchanged shell (T14063).
+
+### Fixed
+
+- minCount gates accept a last-line count summary again; zod is pinned to the version CI tests _(provenance: [T14061](https://github.com/kryptobaseddev/cleo/search?q=T14061&type=commits))_
+- Typed gates no longer hash PATH wholesale (the resolved executable is hashed instead); cleo complete names what changed for a result verified in its own tree, and done --plan revalidates the same way _(provenance: [T14063](https://github.com/kryptobaseddev/cleo/search?q=T14063&type=commits))_
+
+## [2026.10.24] (2026-10-26)
+
+> **Update now: run `cleo self-update`.**
+
+### Highlights
+
+- **`cleo complete` integrates only CLEO-provisioned worktrees.** A task worktree is merged into the local default branch (with `--no-ff`, never pushed) only when the worktree lifecycle audit records that CLEO created or adopted it; a hand-made `task/<id>` branch is never merged. `cleo done <id> --plan` shows the `integration` preview (`merge`, `skip` or `refuse`, with the reason). `cleo complete --no-integrate` and `CLEO_NO_AUTO_WORKTREE_COMPLETE=1` skip it. A main checkout with uncommitted changes, or one on another branch, is refused without switching it (T14053, owner decision D11194).
+- **Breaking output.** The `cleo complete` envelope's `worktreeAutoComplete` is replaced by `integration`, and the `maybeAutoCompleteWorktreeForTask` and `AutoCompleteWorktreeResult` exports are removed from `@cleocode/core`. A worktree created before this release has no lifecycle `create` row and is now skipped; run `cleo worktree adopt <path> --task-id <id>` or land it through a PR (T14053).
+- **Worktree lifecycle spec updated** with the integration rules (`docs/spec/worktree-lifecycle.md`, T14053).
+
+### Fixed
+
+- cleo complete merges a task branch locally only for a CLEO-provisioned worktree into an untouched main checkout; --no-integrate and CLEO_NO_AUTO_WORKTREE_COMPLETE now switch it off, and done --plan shows the decision _(provenance: [T14053](https://github.com/kryptobaseddev/cleo/search?q=T14053&type=commits))_
+
+## [2026.10.23] (2026-10-25)
+
+> **Update now: run `cleo self-update`.**
+
+### Highlights
+
+- **`cleo complete` names the real reason a recorded test-run no longer stands.** For a task implemented by a `pr:` atom, an after-merge `test-run:` is judged at that PR's merge, and the refusal leads with why the evidence does not stand. It no longer blames the PR for a re-run or late merge-commit job that failed on something that changed after the merge, such as secrets (T14026).
+- **Deletion-only direct merges can implement.** A PR merged straight into the default branch that only deleted files implements with `pr:<n>;note:<deleted paths>`; every listed path must be one the PR deleted and still absent at HEAD (T14024, T14028).
+- **Multi-PR evidence credits earlier PRs.** In a write citing several `pr:` atoms, an earlier PR is credited while the file version read still carries its own hunks, even when a later cited PR also edited that file (T14025).
+- **Workspace-wide changes can stand on current CI.** When a workspace-wide change (lockfile, root config, a path outside every package) has a red merge-commit run, `ci:<pr>` accepts green required CI on the default branch's current HEAD (owner decision D11192, T14032).
+- **Typed-gate cache key covers only declared env.** A cached `cleo verify --run` pass is keyed on the gate's `env`, its new `envKeys` field and a fixed tool-input set, so another shell can reuse it. Declare result-changing inputs such as `DATABASE_URL` in `envKeys` (T14034, T14035).
+- **`cleo run` never raises a project's own vitest worker limit.** A serial suite (`fileParallelism: false`, `maxWorkers: 1`) stays serial under `cleo run` and `tool:test` (T14033).
+- **`cleo orchestrate spawn --base <ref>`** creates the task branch from a branch, tag or sha instead of HEAD, without moving the primary checkout (T14027).
+
+### Added
+
+- ci:<pr> for a workspace-wide change accepts green required CI on the current default-branch HEAD when the merge commit's CI is red _(provenance: [T14032](https://github.com/kryptobaseddev/cleo/search?q=T14032&type=commits))_
+
+### Changed
+
+- CLEO-REFERENCE states that an undeclared env var lets a cached typed-gate pass be reused under a different value _(provenance: [T14035](https://github.com/kryptobaseddev/cleo/search?q=T14035&type=commits))_
+
+### Fixed
+
+- cleo complete judges an after-merge test-run at the merge a recorded pr: atom names, leads its refusal with why the evidence does not stand, and stops blaming the PR for a re-run or late failing merge-commit job _(provenance: [T14026](https://github.com/kryptobaseddev/cleo/search?q=T14026&type=commits))_
+- a `pr:` atom whose listed files a later cited PR also edited is proven while the read version still carries its own hunks _(provenance: [T14025](https://github.com/kryptobaseddev/cleo/search?q=T14025&type=commits))_
+- Typed-gate cache key hashes only declared and tool-input env, so a --run pass is reusable from another shell _(provenance: [T14034](https://github.com/kryptobaseddev/cleo/search?q=T14034&type=commits))_
+- cleo run and tool:test no longer turn a serial vitest suite (fileParallelism: false, maxWorkers 1) parallel _(provenance: [T14033](https://github.com/kryptobaseddev/cleo/search?q=T14033&type=commits))_
+
+## [2026.10.22] (2026-10-24)
+
+> **Update now: run `cleo self-update`.**
+
+### Highlights
+
+- **Pi/CleoOS harness freeze (ADR-098).**
+  - `cleo init` and `cleo upgrade` no longer seed the CleoOS hub, and `cleo admin scaffold-hub` is hidden and deprecated.
+  - CAAMP no longer defaults to Pi: Pi's registry priority is `medium` and the default exclusivity mode is `legacy`. With Pi and another high-tier provider installed, the default target is now that provider.
+  - The `@cleocode/cleo-os` postinstall stops seeding `.cant` files and skills.
+  - `cleo tui` and every `caamp pi` verb print a deprecation notice and otherwise work as before.
+- **BRAIN and NEXUS.**
+  - NEXUS measures index freshness against the base branch and reports it on every index-sensitive answer. A query first refreshes a stale index inline when the size-scaled cost estimate allows it; on a large graph that refresh needs `cleo run` admission. An answer is refused with `E_NEXUS_INDEX_STALE` (exit 111) only when the index trails the checked-out HEAD by more than `nexus.freshness.maxCommitsBehind` (default 50), or the queried symbol is missing from a stale index. `--allow-stale` (`nexus impact`, `nexus context`) or `CLEO_NEXUS_ALLOW_STALE=1` accepts the stale answer, and an answer from an index whose communities were skipped carries a warning.
+  - Analysis is resumable, and an opt-in background reindex runs after merges (`cleo nexus reindex-on-merge --enable`).
+  - Dead registry rows are reported. A registry row records its host, so `projects clean` never removes another host's rows.
+  - Memory retrieval uses one fused ranking and skips auto, low-quality and invalidated rows on the vector path.
+  - Accepted evidence links tasks to their commits, files and decisions in the BRAIN graph, with repository-qualified ids in multi-repo stores.
+  - `cleo docs add` links documents with a `documents` edge.
+- **Conduit freeze.** The `cleo conduit` verbs, `orchestrate conduit-*` and the conduit-backed `cleo agent` verbs still work but warn that they are deprecated; agents message each other over AgentMBX (`mbx_*` tools, `agentmbx send`). CLEO no longer writes conduit messages: the conduit lifecycle hooks are not registered, spawn and handoff send no conduit events, and `cleo event append` defaults to the file transport. The unused `cleo-conduit-core` Rust crate is removed.
+- **Freshness Sentinel repaired.** The daily freshness sentinel runs again and fails honestly; it had failed every day since 2026-05-18.
+- **Evidence.**
+  - Research and documentation tasks owe only the gates that fit them. Any code in their work still needs the code gates, and if a task's work can't be inspected it is treated as code.
+  - Test and QA runs must have seen the task's implemented work.
+  - `pr:`/`ci:` evidence is cached per repository, and `pr:<owner>/<repo>#<n>` names the repository.
+- **`node_modules` symlinks are ignored.** `.gitignore` patterns now cover the `node_modules` symlink a CLEO worktree links in, so `git add -A` can no longer commit it.
+
+### Also in this release
+
+These shipped as commits, but their tasks are still open, so their changesets stay pending:
+
+- T13994, T13995, T13996: the three Pi/CleoOS freeze steps above. They stay open until the ADR-098 task T13993 completes.
+- T13666, T13667, T13949, T13951, T13981, T13986, T13987, T13991: merged, but their evidence is not recorded yet. T13991 also waits on T13987.
+
+### Added
+
+- a document attached with `cleo docs add` is linked in BRAIN by an `llmtxt:<sha> --documents--> owner` edge, written whatever brain.autoCapture says _(provenance: [T13985](https://github.com/kryptobaseddev/cleo/search?q=T13985&type=commits))_
+- `cleo docs add` no longer writes a Doc attached memory observation; the document is linked by its documents edge _(provenance: [T13985](https://github.com/kryptobaseddev/cleo/search?q=T13985&type=commits))_
+- `cleo verify` links a task to the commits, files and decisions its accepted evidence names, in the BRAIN graph _(provenance: [T13950](https://github.com/kryptobaseddev/cleo/search?q=T13950&type=commits))_
+- Evidence file and commit graph ids carry a repository key for every repository but the store's primary one; `cleo brain migrate-repo-ids --apply` moves existing links _(provenance: [T14012](https://github.com/kryptobaseddev/cleo/search?q=T14012&type=commits))_
+- memory find ranks one list across tables by recency and source, fuses vector and graph hits, and warns when the vector layer is unavailable _(provenance: [T13948](https://github.com/kryptobaseddev/cleo/search?q=T13948&type=commits))_
+- NEXUS freshness reports how many commits the index trails the base branch, and its age _(provenance: [T14007](https://github.com/kryptobaseddev/cleo/search?q=T14007&type=commits))_
+- Graph answers report indexed files gone from disk, and `cleo doctor --all-projects` flags stale NEXUS indexes per project _(provenance: [T14021](https://github.com/kryptobaseddev/cleo/search?q=T14021&type=commits), [T13922](https://github.com/kryptobaseddev/cleo/search?q=T13922&type=commits))_
+- NEXUS inline refresh is gated by a size-scaled cost estimate, not a 25-file cap and a 30% stale gate _(provenance: [T14014](https://github.com/kryptobaseddev/cleo/search?q=T14014&type=commits))_
+- Opt-in background NEXUS reindex after a merge into the base branch (`cleo nexus reindex-on-merge --enable`) _(provenance: [T14010](https://github.com/kryptobaseddev/cleo/search?q=T14010&type=commits))_
+- NEXUS analysis keeps its parse work across an abort, and honours its budget in every phase _(provenance: [T14009](https://github.com/kryptobaseddev/cleo/search?q=T14009&type=commits))_
+- Graph answers carry `data.freshness` and fail with E_NEXUS_INDEX_STALE (exit 111) when the index is too far behind the base branch _(provenance: [T14008](https://github.com/kryptobaseddev/cleo/search?q=T14008&type=commits), [T13922](https://github.com/kryptobaseddev/cleo/search?q=T13922&type=commits))_
+- cleo run --urgent queues ahead of routine work, and a hooked git push is charged its measured peak _(provenance: [T13921](https://github.com/kryptobaseddev/cleo/search?q=T13921&type=commits))_
+- Research and documentation tasks no longer owe testsPassed/qaPassed unless their work touches code _(provenance: [T14001](https://github.com/kryptobaseddev/cleo/search?q=T14001&type=commits), [T14002](https://github.com/kryptobaseddev/cleo/search?q=T14002&type=commits))_
+
+### Changed
+
+- core skills teach plan, execute, verify instead of RCASD stages and the IVTR loop _(provenance: [T13958](https://github.com/kryptobaseddev/cleo/search?q=T13958&type=commits))_
+- cleo conduit, orchestrate conduit-*, nexus conduit-scan and graph living conduit-scan are deprecated and will be removed in the next release _(provenance: [T13982](https://github.com/kryptobaseddev/cleo/search?q=T13982&type=commits))_
+- remove the unused cleo-conduit-core Rust crate _(provenance: [T13954](https://github.com/kryptobaseddev/cleo/search?q=T13954&type=commits))_
+
+### Fixed
+
+- Budgeted retrieval no longer returns auto rows, low-quality or invalidated rows that only the vector search found _(provenance: [T13968](https://github.com/kryptobaseddev/cleo/search?q=T13968&type=commits))_
+- cleo add --type epic no longer writes lifecycle rows or a .cleo/rcasd stub; orchestrate start records the research row without a stub file _(provenance: [T13944](https://github.com/kryptobaseddev/cleo/search?q=T13944&type=commits))_
+- Evidence file nodes are keyed by the checkout that holds the file; clearer graph-link and lessons warnings _(provenance: [T14005](https://github.com/kryptobaseddev/cleo/search?q=T14005&type=commits))_
+- E_IVTR_INCOMPLETE fixes and the parent-epic E_LIFECYCLE_GATE_FAILED fix no longer point at cleo go, cleo playbook run ivtr or cleo lifecycle complete _(provenance: [T13945](https://github.com/kryptobaseddev/cleo/search?q=T13945&type=commits))_
+- Budgeted NEXUS analyses skip community detection instead of overrunning, parse-cache checkpoints leave the parse hot path, and parser limits are part of the cache identity _(provenance: [T14016](https://github.com/kryptobaseddev/cleo/search?q=T14016&type=commits))_
+- An inline NEXUS refresh on a large graph asks `cleo run` admission even when it re-parses few files, with a footprint scaled to the graph _(provenance: [T14019](https://github.com/kryptobaseddev/cleo/search?q=T14019&type=commits))_
+- `cleo nexus status` reports unreachable registry rows; `projects clean --unhealthy` matches them _(provenance: [T14011](https://github.com/kryptobaseddev/cleo/search?q=T14011&type=commits))_
+- `projects clean` never removes a registry row whose project lives on another machine _(provenance: [T14013](https://github.com/kryptobaseddev/cleo/search?q=T14013&type=commits))_
+- Auto-row quarantine guards are rule ids, not SQL; lessons survive a broken brain store _(provenance: [T14003](https://github.com/kryptobaseddev/cleo/search?q=T14003&type=commits))_
+- CLEO stops writing conduit messages: no lifecycle hooks, no spawn or handoff events, and agent events default to the file transport _(provenance: [T13953](https://github.com/kryptobaseddev/cleo/search?q=T13953&type=commits))_
+- spawn prompts send agents to AgentMBX for coordination and to cleo docs for planning documents; the CONDUIT subscription block and .cleo/rcasd paths are gone _(provenance: [T13943](https://github.com/kryptobaseddev/cleo/search?q=T13943&type=commits))_
+- the parent-epic stage gate is opt-in (lifecycle.stageGate, default off), so strict projects no longer strand an epic's children _(provenance: [T13970](https://github.com/kryptobaseddev/cleo/search?q=T13970&type=commits))_
+- The pr/ci evidence cache is per repository, and pr:<owner>/<repo>#<n> names the repository _(provenance: [T13912](https://github.com/kryptobaseddev/cleo/search?q=T13912&type=commits))_
+- A Claude Code turn end no longer ends the CLEO session; the SessionEnd hook does _(provenance: [T13913](https://github.com/kryptobaseddev/cleo/search?q=T13913&type=commits))_
+- An admission wait closed by memory pressure names the host's largest memory users, and an install is charged one process _(provenance: [T13914](https://github.com/kryptobaseddev/cleo/search?q=T13914&type=commits))_
+- cleo done --plan never takes test or lint targets from the working tree; a no-change-set task is told its doc or decision route _(provenance: [T13917](https://github.com/kryptobaseddev/cleo/search?q=T13917&type=commits))_
+- A declared evidence.gitRoot no longer hides the task's worktree, so a test-run report produced there binds _(provenance: [T13926](https://github.com/kryptobaseddev/cleo/search?q=T13926&type=commits))_
+- The first memory-pressure waiting line says when the wait gives up, and the named memory users leave out CLEO's own runs _(provenance: [T13965](https://github.com/kryptobaseddev/cleo/search?q=T13965&type=commits))_
+- test-run and qa-run bindings set aside untracked files outside the change, and refuse at complete once one is committed _(provenance: [T14000](https://github.com/kryptobaseddev/cleo/search?q=T14000&type=commits))_
+- A test-run or qa-run that never saw the task's implemented work is refused as its evidence _(provenance: [T14004](https://github.com/kryptobaseddev/cleo/search?q=T14004&type=commits))_
+- The own-work search is reused per task within a process, skips done tasks in release plan, and reads origin branches _(provenance: [T14006](https://github.com/kryptobaseddev/cleo/search?q=T14006&type=commits))_
+- Process-group lookup works on macOS when one pid is out of range _(provenance: [T14015](https://github.com/kryptobaseddev/cleo/search?q=T14015&type=commits))_
+- Release note: re-verify pr/ci evidence recorded before the per-repository PR cache in projects that span repositories _(provenance: [T14018](https://github.com/kryptobaseddev/cleo/search?q=T14018&type=commits))_
+- node_modules symlinks are ignored: .gitignore patterns drop the trailing slash _(provenance: [T14022](https://github.com/kryptobaseddev/cleo/search?q=T14022&type=commits))_
+
+## [2026.10.21] (2026-10-22)
+
+> **Update now: run `cleo self-update`.** Stable promotion of v2026.10.21-canary.1, same source (88dde9a6). Includes the backup fixes: one project-store snapshot per backup, and obsolete legacy brain/conduit snapshots are pruned once a canonical snapshot covers them.
+
+### Fixed
+
+- cleo hook stop no longer warns when session end finds no session to end (exit 24 or 31) _(provenance: [T13890](https://github.com/kryptobaseddev/cleo/search?q=T13890&type=commits))_
+- cleo hook stop waits at most 20 s for session end and 5 s for ask-enforce, so it returns under Claude Code's Stop timeout _(provenance: [T13890](https://github.com/kryptobaseddev/cleo/search?q=T13890&type=commits))_
+- while sync.push is unreleased, journal-stream and E_SYNC_DISABLED remedies name no command this build refuses: they say a pre-release build started the journal, no released CLEO can push yet, and pull, restore and verify keep working _(provenance: [T13851](https://github.com/kryptobaseddev/cleo/search?q=T13851&type=commits), [T13856](https://github.com/kryptobaseddev/cleo/search?q=T13856&type=commits))_
+- a store that reads only snapshots is no longer reported up to date while the change journal has moved past the newest snapshot _(provenance: [T13867](https://github.com/kryptobaseddev/cleo/search?q=T13867&type=commits))_
+- concurrent first docs updates on two devices no longer wedge the second device's stream with "FOREIGN KEY constraint failed"; doc version links travel as uids _(provenance: [T13868](https://github.com/kryptobaseddev/cleo/search?q=T13868&type=commits))_
+- session-end and pre-op snapshots write one tasks-*.db per run for the unified project cleo.db; brain and conduit are covered by it instead of getting hard links that diverged under per-prefix retention (or full copies where links are unsupported); listBrainBackups and backup verify read the project snapshot, and older brain-*/conduit-* files stay listed; the project cleo.db snapshot is always named tasks-*, whichever prefix the gate admitted _(provenance: [T13891](https://github.com/kryptobaseddev/cleo/search?q=T13891&type=commits), [T13897](https://github.com/kryptobaseddev/cleo/search?q=T13897&type=commits))_
+- `cleo docs versions` no longer lists two doc edits made within the same timestamp in random order: equal timestamps now break on the stored version number. _(provenance: [T13907](https://github.com/kryptobaseddev/cleo/search?q=T13907&type=commits))_
+- project snapshots prune legacy brain-*/conduit-* files older than the oldest retained tasks-* snapshot, so links left from before the unified snapshot no longer pin rotated-out snapshots on disk _(provenance: [T13910](https://github.com/kryptobaseddev/cleo/search?q=T13910&type=commits))_
+- verify --run proves minCount from the JSON report vitest 5 writes under the package it ran in _(provenance: [T13874](https://github.com/kryptobaseddev/cleo/search?q=T13874&type=commits))_
+
+## [2026.10.21-canary.1] (2026-10-19)
+
+> **hooks-v1 v2 pilot canary.** Published to the `canary` dist-tag only; `latest` is unchanged. This build is the frozen candidate for the hooks-v1 v2 native pilot: implementation-source digest `3a358efc90d8bf07907ed827de7f32f82eb87baedcb4e32ff392eb94f746f70d` (freeze commit da98de28b). Any later stable that re-promotes hooks must ship this same source. Cross-device sync itself (Stage C) stays off.
+
+### Fixed
+
+- cleo hook stop no longer warns when session end finds no session to end (exit 24 or 31) _(provenance: [T13890](https://github.com/kryptobaseddev/cleo/search?q=T13890&type=commits))_
+- cleo hook stop waits at most 20 s for session end and 5 s for ask-enforce, so it returns under Claude Code's Stop timeout _(provenance: [T13890](https://github.com/kryptobaseddev/cleo/search?q=T13890&type=commits))_
+- while sync.push is unreleased, journal-stream and E_SYNC_DISABLED remedies name no command this build refuses: they say a pre-release build started the journal, no released CLEO can push yet, and pull, restore and verify keep working _(provenance: [T13851](https://github.com/kryptobaseddev/cleo/search?q=T13851&type=commits), [T13856](https://github.com/kryptobaseddev/cleo/search?q=T13856&type=commits))_
+- a store that reads only snapshots is no longer reported up to date while the change journal has moved past the newest snapshot _(provenance: [T13867](https://github.com/kryptobaseddev/cleo/search?q=T13867&type=commits))_
+- concurrent first docs updates on two devices no longer wedge the second device's stream with "FOREIGN KEY constraint failed"; doc version links travel as uids _(provenance: [T13868](https://github.com/kryptobaseddev/cleo/search?q=T13868&type=commits))_
+- session-end and pre-op snapshots write one tasks-*.db per run for the unified project cleo.db; brain and conduit are covered by it instead of getting hard links that diverged under per-prefix retention (or full copies where links are unsupported); listBrainBackups and backup verify read the project snapshot, and older brain-*/conduit-* files stay listed; the project cleo.db snapshot is always named tasks-*, whichever prefix the gate admitted _(provenance: [T13891](https://github.com/kryptobaseddev/cleo/search?q=T13891&type=commits), [T13897](https://github.com/kryptobaseddev/cleo/search?q=T13897&type=commits))_
+- `cleo docs versions` no longer lists two doc edits made within the same timestamp in random order: equal timestamps now break on the stored version number. _(provenance: [T13907](https://github.com/kryptobaseddev/cleo/search?q=T13907&type=commits))_
+- project snapshots prune legacy brain-*/conduit-* files older than the oldest retained tasks-* snapshot, so links left from before the unified snapshot no longer pin rotated-out snapshots on disk _(provenance: [T13910](https://github.com/kryptobaseddev/cleo/search?q=T13910&type=commits))_
+- verify --run proves minCount from the JSON report vitest 5 writes under the package it ran in _(provenance: [T13874](https://github.com/kryptobaseddev/cleo/search?q=T13874&type=commits))_
+
+### Also in this release
+
+- `cleo run --wait` queue admission is bounded across pending sampling and ledger locks _(provenance: [T13889](https://github.com/kryptobaseddev/cleo/search?q=T13889&type=commits))_
+
+## [2026.10.20] (2026-10-18)
+
+> **Audit-log secret redaction.** Rotate any token you passed to `cleo service connect` on an earlier build: older builds wrote it to the synced audit log (fixed in this release, T13855/T13857). Audit tables now redact secrets on write, and each store scrubs older rows once on open. Cross-device sync itself (Stage C) stays off on stable.
+
+### Added
+
+- cleo goal install --harness opencode --dry-run previews the change through cleo-goal; criterion by/detail may be null _(provenance: [T13869](https://github.com/kryptobaseddev/cleo/search?q=T13869&type=commits), [T13870](https://github.com/kryptobaseddev/cleo/search?q=T13870&type=commits))_
+- the Stop dispatcher passes CLEO_HOOK_PROVIDER (claude-code or codex) to the goal tick _(provenance: [T13884](https://github.com/kryptobaseddev/cleo/search?q=T13884&type=commits))_
+
+### Fixed
+
+- docs fetch now returns the merged head after concurrent edits, not the last writer's raw input _(provenance: [T13842](https://github.com/kryptobaseddev/cleo/search?q=T13842&type=commits))_
+- the first push over a format-2 parent prunes only the local rows in that parent's own snapshot, so a lost synced row is refused instead of hidden _(provenance: [T13816](https://github.com/kryptobaseddev/cleo/search?q=T13816&type=commits))_
+- the audit retention prune now runs by itself at session end, at most once a day per project _(provenance: [T13828](https://github.com/kryptobaseddev/cleo/search?q=T13828&type=commits))_
+- ci:<pr> looks past a later main run that skipped the test jobs to the next one where they ran _(provenance: [T13846](https://github.com/kryptobaseddev/cleo/search?q=T13846&type=commits))_
+- cloud pull no longer refuses a store whose only changes since its last sync are what memory reads wrote (retrieval log, citation counters) _(provenance: [T13850](https://github.com/kryptobaseddev/cleo/search?q=T13850&type=commits))_
+- cloud verify and cloud status no longer write the device heartbeat or project encounter before comparing, so the device that just pushed verifies match instead of ahead _(provenance: [T13852](https://github.com/kryptobaseddev/cleo/search?q=T13852&type=commits))_
+- a fresh device's first `cloud pull --scope global` no longer needs --force: the device's own heartbeat row is not counted as unsynced local data _(provenance: [T13853](https://github.com/kryptobaseddev/cleo/search?q=T13853&type=commits))_
+- audit tables scrub secrets on write, local and pulled: secret-named params, a `value` whose sibling `key`/`name` names a secret, credential shapes, `Authorization: token`, URL passwords and `--token` flags become [REDACTED] in tasks_audit_log, audit_log and nexus_audit_log; path-shaped text such as `process.env` or `.env.example` is kept, and a re-delivered redacted row is no conflict _(provenance: [T13855](https://github.com/kryptobaseddev/cleo/search?q=T13855&type=commits), [T13859](https://github.com/kryptobaseddev/cleo/search?q=T13859&type=commits), [T13860](https://github.com/kryptobaseddev/cleo/search?q=T13860&type=commits), [T13861](https://github.com/kryptobaseddev/cleo/search?q=T13861&type=commits))_
+- store open scrubs secrets written to audit rows before T13855, once per store, with capture suspended so nothing syncs; legacy audit_log rows drained later land redacted; Authorization: Basic credentials are redacted with the label kept _(provenance: [T13857](https://github.com/kryptobaseddev/cleo/search?q=T13857&type=commits), [T13863](https://github.com/kryptobaseddev/cleo/search?q=T13863&type=commits), [T13864](https://github.com/kryptobaseddev/cleo/search?q=T13864&type=commits))_
+- cleo cloud sync exits 1 with E_SYNC_STREAM_FAILED when any stream ends failed, naming each stream and reason, with every stream's result in the error details _(provenance: [T13865](https://github.com/kryptobaseddev/cleo/search?q=T13865&type=commits))_
+- sync conflict lists agree on both devices after a rebase under an unframed writer, and memory-read bookkeeping is no conflict (inert on stable until Stage C) _(provenance: [T13866](https://github.com/kryptobaseddev/cleo/search?q=T13866&type=commits))_
+
+### Also in this release (listed by hand)
+
+Merged since v2026.10.19 and reviewed, with green PR CI; their tasks were still open at planning time:
+
+- T13834 #2344: `cleo session end` no longer loads the core barrel, so a Claude Code Stop costs about 0.7 s instead of 1.7 s.
+- T13857 #2352: the one-time scrub of audit secrets written before T13855 (its notes entry is under Fixed above).
+- T13881 (1ec71e436): no in-process writer can land on the shared database handle during a docs merge preview.
+
+## [2026.10.19] (2026-10-17)
+
+> **Codex hook fixes, targeted evidence, faster releases.** The managed pre-push hook now says when a push went through ungated (as Codex's PATH caused) and keeps receipts under the workspace-write sandbox. Evidence routes for config edits, merged changes, redirected reports, generated clients and seed/data globs need no whole-suite run. Release plan PRs and the main push of a version-only release merge take a CI fast path, and release-prepare reuses main's green CI. Cross-device sync itself (Stage C) stays off on stable.
+
+### Upgrade note
+
+- Playbook runs and approvals move to new tables on first open, and the old tables are frozen: an older CLEO on the same project (for example a pinned stable) gets an upgrade-required error when it starts a playbook run or records an approval. Upgrade every CLEO that shares the project _(provenance: [T12535](https://github.com/kryptobaseddev/cleo/search?q=T12535&type=commits))_
+
+### Project hooks
+
+- The managed pre-push hook prints one clear WARNING line naming why a push went through without project checks, and flags a checkout whose hooks are activated _(provenance: [T13774](https://github.com/kryptobaseddev/cleo/search?q=T13774&type=commits))_
+- Project hook receipts fall back to a self-ignoring `.cleo/hook-receipts` directory when the Git-private directory is read-only, as under Codex workspace-write _(provenance: [T13775](https://github.com/kryptobaseddev/cleo/search?q=T13775&type=commits))_
+- Future hook promotions require exact-commit hosted dispatches and retained native agent receipts with explicit trust, context and fault metadata _(provenance: [T13831](https://github.com/kryptobaseddev/cleo/search?q=T13831&type=commits), [T13818](https://github.com/kryptobaseddev/cleo/search?q=T13818&type=commits))_
+- Still open from the v2026.10.17 Codex limits: the one-time hook trust step, tracked as T13773
+
+### Goal protocol
+
+- CLEO Goal is a separate package (`@cleocode/goal`, bins `cleo-goal`/`ocg`) that is not yet published on npm, and its pilots are still pending. Until it is installed, `cleo go`, `cleo goal status` and the Stop tick find no runtime and `cleo doctor` reports it as not installed.
+- `cleo doctor` reports the CLEO Goal runtime (opt-in npm update check), and `cleo goal install --harness` registers an installed CLEO Goal with a harness for this project _(provenance: [T13819](https://github.com/kryptobaseddev/cleo/search?q=T13819&type=commits), [T13820](https://github.com/kryptobaseddev/cleo/search?q=T13820&type=commits))_
+- CLEO's unwired goal loop is retired: `cleo goal` keeps only the protocol verbs `draft` and `close` (ADR-097) _(provenance: [T13797](https://github.com/kryptobaseddev/cleo/search?q=T13797&type=commits))_
+- `cleo tasks changeset <id> [--test-plan]` reports a task's change set, commits and the exact test files it owes, as data _(provenance: [T13795](https://github.com/kryptobaseddev/cleo/search?q=T13795&type=commits))_
+- `cleo go` hands the ready wave to CLEO Goal; `cleo goal status` reads the live run through `cleo-goal status --json`; the Stop tick resolves `cleo-goal`, then `ocg` _(provenance: [T13821](https://github.com/kryptobaseddev/cleo/search?q=T13821&type=commits))_
+- The Claude Code Stop hook's no-goal path stays light (about 260 modules, no store), now pinned by gate 39 _(provenance: [T13830](https://github.com/kryptobaseddev/cleo/search?q=T13830&type=commits))_
+
+### Evidence
+
+- Targeted evidence for config edits, merged changes, redirected JSON reports and generated-client dependents, with no whole-suite run _(provenance: [T13778](https://github.com/kryptobaseddev/cleo/search?q=T13778&type=commits), [T13779](https://github.com/kryptobaseddev/cleo/search?q=T13779&type=commits), [T13780](https://github.com/kryptobaseddev/cleo/search?q=T13780&type=commits), [T13781](https://github.com/kryptobaseddev/cleo/search?q=T13781&type=commits), [T13782](https://github.com/kryptobaseddev/cleo/search?q=T13782&type=commits), [T13783](https://github.com/kryptobaseddev/cleo/search?q=T13783&type=commits))_
+- Declared seed/data globs owe dependents a typecheck, not tests, and a test file edited beside the data no longer cancels that _(provenance: [T13786](https://github.com/kryptobaseddev/cleo/search?q=T13786&type=commits))_
+- `ci:<pr>` evidence looks past a later main run whose jobs failed in a setup action before any test ran _(provenance: [T13809](https://github.com/kryptobaseddev/cleo/search?q=T13809&type=commits))_
+- Only the owner may use `CLEO_OWNER_OVERRIDE`, and the override cap is an owner-only per-project setting (`evidence.overrideCapPerSession`, default 10, max 100) behind an explicit, anchored owner enrollment _(provenance: [T13787](https://github.com/kryptobaseddev/cleo/search?q=T13787&type=commits), [T13790](https://github.com/kryptobaseddev/cleo/search?q=T13790&type=commits))_
+- An unconfirmed owner enrollment no longer sets the override cap, and any committed owner-settings.json in git history marks a re-enrollment unconfirmed _(provenance: [T13829](https://github.com/kryptobaseddev/cleo/search?q=T13829&type=commits))_
+
+### Release pipeline
+
+- release-prepare reuses main CI's green run, verified server-side _(provenance: [T13823](https://github.com/kryptobaseddev/cleo/search?q=T13823&type=commits))_
+- Release plan PRs, and the main push of a version-only release merge, take the CI fast path _(provenance: [T13824](https://github.com/kryptobaseddev/cleo/search?q=T13824&type=commits), [T13833](https://github.com/kryptobaseddev/cleo/search?q=T13833&type=commits))_
+- One release PR, scripted end to end: `cleo release open <v> --ref release/plan-<v>` and `scripts/release-run.mjs` _(provenance: [T13825](https://github.com/kryptobaseddev/cleo/search?q=T13825&type=commits))_
+
+### Store
+
+- Closing the store settles in-flight best-effort writes first, so a late write can no longer stall the next writer for 30 s _(provenance: [T13630](https://github.com/kryptobaseddev/cleo/search?q=T13630&type=commits))_
+
+### Docs
+
+- `cleo docs update` keeps the prior version linked to its doc _(provenance: [T13734](https://github.com/kryptobaseddev/cleo/search?q=T13734&type=commits))_
+- `cleo docs add` errors name the bound positional and the exact fix _(provenance: [T13726](https://github.com/kryptobaseddev/cleo/search?q=T13726&type=commits))_
+- Docs CRDT section ids are anchored to headings, so inserting a section no longer shifts later ids, and a stale edit merges three-way, section by section, against the version it was authored from _(provenance: [T13584](https://github.com/kryptobaseddev/cleo/search?q=T13584&type=commits))_
+- `cleo docs versions` reads a doc's conduit history (`version` is now a display ordinal 1..N; the stored number moves to `storedVersionNumber`); `cleo docs doctor --apply` backfills versions from before the conduit adoption from the audit log, and records unrecoverable ones as gaps instead of inventing them _(provenance: [T13727](https://github.com/kryptobaseddev/cleo/search?q=T13727&type=commits))_
+- Unrecoverable conduit-history gaps are reported at info level after apply _(provenance: [T13843](https://github.com/kryptobaseddev/cleo/search?q=T13843&type=commits))_
+
+### Backups and cross-device sync
+
+- Unencrypted exports of projects with two or more playbook approvals no longer fail; a non-JSON journal image never ships _(provenance: [T13817](https://github.com/kryptobaseddev/cleo/search?q=T13817&type=commits))_
+- The first vault push over a format-2 parent prunes only the local rows in that parent's own snapshot, so a lost synced row is refused instead of hidden _(provenance: [T13816](https://github.com/kryptobaseddev/cleo/search?q=T13816&type=commits))_
+- `cleo cloud pull` judges each local change against the head snapshot's copy: a file equal to the head's, or a new file the head lacks, is no longer a change that refuses the pull, so a device can pull and then push without `--force` _(provenance: [T13813](https://github.com/kryptobaseddev/cleo/search?q=T13813&type=commits))_
+- Live on stable: playbook runs and approvals move to `tasks_playbook_runs`/`tasks_playbook_approvals` on first open (old rows are copied; where both copies of a run differ, the old one wins and the other is archived), the old tables are then frozen (see the upgrade note); deleting a run deletes its approvals; unencrypted `cleo backup export` strips credential columns from journal images _(provenance: [T12535](https://github.com/kryptobaseddev/cleo/search?q=T12535&type=commits))_
+- Sync groundwork (sync itself stays off on stable until Stage C): project sticky notes, playbook runs and playbook approvals get row uids for a second device; two devices adopting the same legacy doc, or making the first docs update on it, mint one doc uid _(provenance: [T12535](https://github.com/kryptobaseddev/cleo/search?q=T12535&type=commits), [T13586](https://github.com/kryptobaseddev/cleo/search?q=T13586&type=commits))_
+
+### Not in this release
+
+- #2338 (T13842, docs fetch serves the merged head) is not included; it is planned for a later release.
+
+## [2026.10.18] (2026-10-16)
+
+> **Goal protocol, Codex worktree hooks, evidence fixes.** Agents can now drive a task to done through a goal contract: `cleo goal draft` writes the goal from the task's acceptance criteria and `cleo goal close` records per-criterion evidence and completes fully proven tasks. Codex project hooks now fire in linked git worktrees. Cross-device sync itself (Stage C) stays off on stable until Stage C releases its flags; the groundwork below adds migrations and changes audit retention now.
+
+### Goal protocol
+
+- `cleo goal draft <taskId> [--tasks …] [--out <path>]` writes a goal/v1 `goal.yaml` from task acceptance criteria _(provenance: [T13793](https://github.com/kryptobaseddev/cleo/search?q=T13793&type=commits))_
+- `cleo goal close <slug> --outcome <file>` records a goal run's per-criterion evidence and completes fully proven tasks through `cleo done` _(provenance: [T13794](https://github.com/kryptobaseddev/cleo/search?q=T13794&type=commits))_
+- `@cleocode/contracts` exports the goal/v1 protocol types: `GoalContract` with per-criterion proves, `GoalTaskLink` and `GoalOutcome` _(provenance: [T13792](https://github.com/kryptobaseddev/cleo/search?q=T13792&type=commits))_
+- `cleo done <id> --commit <sha>` closes work that landed on main with no citing PR or branch; a REQ-only task closes through `cleo done` _(provenance: [T13799](https://github.com/kryptobaseddev/cleo/search?q=T13799&type=commits))_
+- One Stop entry per provider: `cleo hook stop` runs goal tick, then ask-enforce, then session end, so they no longer fight _(provenance: [T13796](https://github.com/kryptobaseddev/cleo/search?q=T13796&type=commits))_
+- `cleo goal close` sets a completion commit only when it has landed on origin's default branch; the Stop dispatcher's goal tick runs only inside a goal workspace bounded to the git/.cleo root (#2312).
+
+### Project hooks
+
+- `cleo hook sync` delivers the Codex project hook where Codex reads it for a linked git worktree, so it fires in worktrees; the other v2026.10.17 Codex limits (T13773–T13775) remain _(provenance: [T13772](https://github.com/kryptobaseddev/cleo/search?q=T13772&type=commits))_
+- Project hooks (hooks-v1) are released in source, so every build runs them without a release stamp _(provenance: [T13776](https://github.com/kryptobaseddev/cleo/search?q=T13776&type=commits))_
+
+### Evidence
+
+- Unrelated commits on main no longer stale a test-run, and a parent task closes on its done children's PRs instead of `pr-ambiguous` _(provenance: [T13784](https://github.com/kryptobaseddev/cleo/search?q=T13784&type=commits), [T13785](https://github.com/kryptobaseddev/cleo/search?q=T13785&type=commits))_
+- A moved test-run compares only the owning package's test-style setup files _(provenance: [T13784](https://github.com/kryptobaseddev/cleo/search?q=T13784&type=commits))_
+- Evidence and typed-gate git reads use the resolved tree, never an inherited `GIT_DIR` or `GIT_WORK_TREE` _(provenance: [T13695](https://github.com/kryptobaseddev/cleo/search?q=T13695&type=commits), [T13697](https://github.com/kryptobaseddev/cleo/search?q=T13697&type=commits))_
+- A test-run or qa-run is refused when its worktree cannot be opened by git, and a stale verdict names the reflog it read _(provenance: [T13703](https://github.com/kryptobaseddev/cleo/search?q=T13703&type=commits), [T13702](https://github.com/kryptobaseddev/cleo/search?q=T13702&type=commits))_
+- A qa-run lint or typecheck receipt only owes coverage for the files its tool reads _(provenance: [T13698](https://github.com/kryptobaseddev/cleo/search?q=T13698&type=commits))_
+- Typed test gates take their verdict from structured counts; `minCount` reads a wrapper's last-line count JSON; a change outside every workspace package can pass testsPassed with a targeted run _(provenance: [T13752](https://github.com/kryptobaseddev/cleo/search?q=T13752&type=commits), [T13753](https://github.com/kryptobaseddev/cleo/search?q=T13753&type=commits), [T13754](https://github.com/kryptobaseddev/cleo/search?q=T13754&type=commits))_
+- `cleo run` charges a non-heavy command light and a scoped build half a heavy run, so independent builds stop serializing the machine _(provenance: [T13452](https://github.com/kryptobaseddev/cleo/search?q=T13452&type=commits), [T13759](https://github.com/kryptobaseddev/cleo/search?q=T13759&type=commits))_
+
+### Stuck closures
+
+- `ci:<pr>` evidence treats a merge-commit run red only on the flaky-quarantine budget as no test failure, looks past later runs red for that reason or cancelled, and refuses a quarantine-budget log whose last vitest summary follows unprefixed child output _(provenance: [T13809](https://github.com/kryptobaseddev/cleo/search?q=T13809&type=commits))_
+
+### Cross-device sync groundwork (sync itself stays off on stable until Stage C)
+
+- Live on stable: every command now writes its audit row to `tasks_audit_log` (existing `audit_log` rows are copied over on open); audit pruning by `logging.auditRetentionDays` now also removes task-mutation history, keeping receipts, with a 30-day floor; a second handoff for the same session is refused; `cleo release cancel` removes a release's child rows first; migrations add row-uid columns on upgrade _(provenance: [T13777](https://github.com/kryptobaseddev/cleo/search?q=T13777&type=commits), [T12914](https://github.com/kryptobaseddev/cleo/search?q=T12914&type=commits))_
+- Releases, lifecycle stages, PRs and commits get row uids and sync (16 tables) _(provenance: [T12914](https://github.com/kryptobaseddev/cleo/search?q=T12914&type=commits))_
+- Token usage, session handoffs and the Nexus audit log travel in the change journal; the dispatch audit moves into `tasks_audit_log`, and the audit prune keeps receipts with a 30-day floor _(provenance: [T13777](https://github.com/kryptobaseddev/cleo/search?q=T13777&type=commits))_
+- The vault manifest leaves out rows that stay on their device, so a store holding them pushes and verifies in sync _(provenance: [T13808](https://github.com/kryptobaseddev/cleo/search?q=T13808&type=commits), [T13777](https://github.com/kryptobaseddev/cleo/search?q=T13777&type=commits))_
+
+### Also in this release
+
+- ct-lean review and audit workflows on CLEO's code graph, and `cleo lean gain`, the measured ct-lean scoreboard _(provenance: [T13665](https://github.com/kryptobaseddev/cleo/search?q=T13665&type=commits), [T13669](https://github.com/kryptobaseddev/cleo/search?q=T13669&type=commits))_
+
+### Not in this release
+
+- #2302 (targeted evidence for config edits, merged changes, redirected reports, generated clients) and #2303 (declared seed/data globs owe dependents a typecheck) are not included; they are planned for a later release.
+
+## [2026.10.17] (2026-10-16)
+
+> **hooks-v1 stable promotion.** Project hooks (hooks-v1) are released on stable: this release stamps `cleo.releasedFeatures: ["hooks-v1"]` into `@cleocode/core`, so `cleo hook sync --activate` works and activation receipts run on a stable build. The promotion was gated on the VidaPeps pilot against 2026.10.17-canary.1 (packed and published installs, read-only dev and prod ledger checks, live Claude Code and Codex sessions, hosted exact-candidate CI), bound to the same implementation source as this release. Cross-device sync (Stage C) stays unreleased and inert.
+
+### hooks-v1
+
+- Project hooks activate and run on stable builds; the hooks-v1 gate (`release-gate.ts`) opens from the promotion stamp, not a source change _(provenance: [T13350](https://github.com/kryptobaseddev/cleo/search?q=T13350&type=commits), [T13557](https://github.com/kryptobaseddev/cleo/search?q=T13557&type=commits))_
+- Codex hook delivery has known limits (T13772–T13775): hooks fire only in a standalone checkout, need a one-time hook trust step, and Codex's env filtering can let a push through ungated. Claude Code hooks are unaffected.
+- Verified for this promotion (code shipped in v2026.10.16): the release-plan guard does not refuse the post-promotion cleanup once the previous release shipped the gate open _(provenance: [T13607](https://github.com/kryptobaseddev/cleo/search?q=T13607&type=commits))_
+
+### Fixed
+
+- ci:<pr> is refused when no check is required; tool:config-schema tests a change to CLEO config alone _(provenance: [T13757](https://github.com/kryptobaseddev/cleo/search?q=T13757&type=commits), [T13758](https://github.com/kryptobaseddev/cleo/search?q=T13758&type=commits))_
+
+### Also in this release
+
+- `cleo cloud push` checkpoints the change journal and `cleo cloud verify` compares a journal store with the journal tallies (inert on stable until Stage C) _(provenance: [T12999](https://github.com/kryptobaseddev/cleo/search?q=T12999&type=commits))_
+
+## [2026.10.17-canary.1] (2026-10-16)
+
+> **hooks-v1 promotion pilot canary.** Published to the `canary` dist-tag only. This build runs project hooks (hooks-v1) for the VidaPeps pilot; its implementation-source digest `7048435a30f50b39863c74d9ed021c67afff34441d0a49abaafdc094e5988a61` (freeze commit d07fb4b0f) is the source the v2026.10.17 stable promotion must ship. Also carries the vault and change-journal coexistence work (#2269, T12999), which rides the unreleased Stage C sync and stays inert.
+
+### Fixed
+
+- ci:<pr> is refused when no check is required; tool:config-schema tests a change to CLEO config alone _(provenance: [T13757](https://github.com/kryptobaseddev/cleo/search?q=T13757&type=commits), [T13758](https://github.com/kryptobaseddev/cleo/search?q=T13758&type=commits))_
+
+## [2026.10.16] (2026-10-15)
+
+> **Fix release.** Project hooks (hooks-v1) stay inert on stable builds: activation is refused with `E_HOOKS_V1_UNRELEASED` and existing receipts are not executed. The hooks-v1 fixes in this release (F1 fail-closed on drift, F2 no residue on disable) apply to canary and pilot users until the hooks-v1 promotion. Cross-device sync (Stage C: `sync.seal`, `sync.push`, `sync.pull`, `sync.strict`) stays unreleased and inert until the Stage C exit gate releases its flags. On first open, a brain vector table from an earlier build (no `model` column) is dropped and recreated tagged; its vectors are local derived data that the embedding backfill rebuilds from memory text. Doc bytes on the sync stream (T13721) ride the same unreleased sync and stay inert on stable. The local embedding model still downloads only on explicit opt-in. No schema migrations.
+
+### Added
+
+- synced docs now carry their bytes; a doc added on one device fetches with identical content on another, with no vault restore (inert on stable until Stage C) _(provenance: [T13721](https://github.com/kryptobaseddev/cleo/search?q=T13721&type=commits))_
+- Vector search embeds decisions, learnings and patterns too, and every vector records its model _(provenance: [T13740](https://github.com/kryptobaseddev/cleo/search?q=T13740&type=commits), [T13729](https://github.com/kryptobaseddev/cleo/search?q=T13729&type=commits))_
+
+### Fixed
+
+- CLEO_PR_REQUIRED_WORKFLOWS reads a JSON array ([] = none); a root-config-only change has a targeted evidence path _(provenance: [T13744](https://github.com/kryptobaseddev/cleo/search?q=T13744&type=commits), [T13745](https://github.com/kryptobaseddev/cleo/search?q=T13745&type=commits))_
+- a drifted hooks activation now refuses Git pushes, and hook sync --disable leaves no residue (canary and pilot only until the hooks-v1 promotion) _(provenance: [T13742](https://github.com/kryptobaseddev/cleo/search?q=T13742&type=commits), [T13743](https://github.com/kryptobaseddev/cleo/search?q=T13743&type=commits))_
+
+## [2026.10.15] (2026-10-15)
+
+> **Single-fix release.** `files:` evidence resolved from git now hashes the raw blob bytes. Builds up to 2026.10.14 recorded a wrong sha256 for any file with non-ASCII bytes. Such a receipt fails at `cleo complete` with a message naming T13738: check the file, then re-run `cleo verify` to record the correct hash. Cross-device sync (Stage C: `sync.seal`, `sync.push`, `sync.pull`, `sync.strict`) stays unreleased and inert on this stable build until the Stage C exit gate releases its flags, and project hooks (hooks-v1) stay off on stable builds until their promotion. No schema migrations.
+
+### Fixed
+
+- File evidence read from git hashes the raw blob bytes, so non-ASCII files get correct sha256 _(provenance: [T13738](https://github.com/kryptobaseddev/cleo/search?q=T13738&type=commits))_
+
+### Verified on macOS (listed by hand)
+
+A UTF-8 multibyte file committed in a sandbox repo, with the working copy edited afterwards so that a hash read from disk would show. Each build ran `cleo verify <task> --gate implemented --evidence "commit:<sha>;files:utf8.md"`:
+
+- `git cat-file blob` sha256: `a9508f57d3d94460ad68f36c24c5ceab1ce2cc2db856bfea64e5052ddabac37e`
+- 2026.10.15 records `a9508f57d3d94460ad68f36c24c5ceab1ce2cc2db856bfea64e5052ddabac37e` (matches)
+- 2026.10.14 records `3c2842970345134e664653d209195a537c921da03c04c0175a6d366abb4a687f` (the lossy text re-encode)
+
+## [2026.10.14] (2026-10-15)
+
+> **Stabilisation release.** Cross-device sync (Stage C: `sync.seal`, `sync.push`, `sync.pull`, `sync.strict`) stays unreleased and inert on this stable build until the Stage C exit gate releases its flags, and project hooks (hooks-v1) stay off on stable builds until their promotion. The local embedding model is no longer downloaded unless you opt in. Two additive schema migrations run on first open (`docs_attachments`/`docs_attachment_refs` gain a `uid` column; the brain tables gain `prune_candidate`).
+
+### Added
+
+- Global credentials sync with their secrets: sealed in cloud sync, re-encrypted on the receiving device (inert on stable until Stage C) _(provenance: [T13467](https://github.com/kryptobaseddev/cleo/search?q=T13467&type=commits), [T12915](https://github.com/kryptobaseddev/cleo/search?q=T12915&type=commits))_
+
+### Changed
+
+- Prove cloud vault snapshots carry the docs databases and bytes, so docs fetch works after cloud restore onto a new device _(provenance: [T13704](https://github.com/kryptobaseddev/cleo/search?q=T13704&type=commits))_
+
+### Fixed
+
+- cleo backup add and cleo restore backup --id now carry the docs blob store and attachments, so docs fetch works after a restore _(provenance: [T13704](https://github.com/kryptobaseddev/cleo/search?q=T13704&type=commits), [T13708](https://github.com/kryptobaseddev/cleo/search?q=T13708&type=commits), [T13709](https://github.com/kryptobaseddev/cleo/search?q=T13709&type=commits), [T13710](https://github.com/kryptobaseddev/cleo/search?q=T13710&type=commits))_
+- a sync joiner that never opened brain no longer refuses brain ops, and refused-schema ops retry once the schema has their columns (inert on stable until Stage C) _(provenance: [T13719](https://github.com/kryptobaseddev/cleo/search?q=T13719&type=commits))_
+- docs versions --for accepts a doc slug; dispatch keeps a CleoError's named code _(provenance: [T13725](https://github.com/kryptobaseddev/cleo/search?q=T13725&type=commits))_
+- LLM credentials now live encrypted in the accounts table, and llm-credentials.json is migrated once and removed; a key added with cleo llm add reaching your other devices is inert on stable until Stage C _(provenance: [T13715](https://github.com/kryptobaseddev/cleo/search?q=T13715&type=commits), [T13528](https://github.com/kryptobaseddev/cleo/search?q=T13528&type=commits))_
+- A qa-run receipt recorded on an earlier tree carries while its checked roots, the task's current change and the shared tool configs are byte-identical; a refusal names the paths that changed _(provenance: [T13644](https://github.com/kryptobaseddev/cleo/search?q=T13644&type=commits))_
+- cleo cloud restore now turns sync on for the restored project and the home stream, so a device that joins by restore syncs with no enable step (inert on stable until Stage C) _(provenance: [T13718](https://github.com/kryptobaseddev/cleo/search?q=T13718&type=commits))_
+- a replica's own echo no longer records field conflicts on timestamps stored as legacy 'YYYY-MM-DD HH:MM:SS' text (inert on stable until Stage C) _(provenance: [T13714](https://github.com/kryptobaseddev/cleo/search?q=T13714&type=commits))_
+- qa-run receipts recorded on a main HEAD after the merge, on the current tree and covering the change, stand in for qaPassed whatever the merge CI concluded (the T13673 rule, now for qaPassed) _(provenance: [T13644](https://github.com/kryptobaseddev/cleo/search?q=T13644&type=commits))_
+- Docs wikilinks rebuild chunks past SQLite's variable cap; rebuild warnings stay bounded and never print SQL params _(provenance: [T13711](https://github.com/kryptobaseddev/cleo/search?q=T13711&type=commits))_
+
+### Also in this release (listed by hand)
+
+Merged since v2026.10.13 and reviewed, with green PR CI. These have no release-note changeset, or their tasks were still open at planning time:
+
+- T13716 #2257: the session-end embedding backfill downloads the local embedding model only on explicit opt-in; nothing reaches huggingface.co by default.
+- T13720 #2261: global-store brain memory (decisions and observations) is written and read.
+- T12919 #2260: the docs registry and refs sync across devices; wikilinks are derived (inert on stable until Stage C).
+- T12895 #2230: proof that natural-key brain rows replay across devices by derived uid.
+- T13649 #2238: typed gates honour CLEO_EVIDENCE_GIT_ROOT and key the cache to the declared worktree HEAD.
+- T13690, T13691 #2237: declared task files are literal typed-gate inputs (`app/[id]/page.tsx` no longer defeats the gate cache).
+- T13693 #2240: a typed-gate cache miss names what changed since `cleo verify --run` cached the pass.
+- T13664 #2232: `cleo lean debt` lists `shortcut:` comments and can file them as tasks.
+- T13686 #2234 #2250: the gateway client is regenerated and CI gates generated-client drift.
+- T13684 #2246: proof of fetch, concurrent update, then update with the fetched base.
+- T13624 #2251: test that keep mine on an incoming-applied conflict obeys the typed-rule probe.
+
 ## [2026.10.13] (2026-10-14)
 
 ### Added

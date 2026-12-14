@@ -34,6 +34,11 @@ export const gateBaseSchema = z.object({
   advisory: z.boolean().optional(),
   /** Per-gate timeout override in milliseconds. */
   timeoutMs: z.number().int().positive().optional(),
+  /** Declared evidence repository the gate runs in (T14078). */
+  repo: z
+    .string()
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/)
+    .optional(),
 });
 
 // ─── File assertion schemas ───────────────────────────────────────────────────
@@ -66,6 +71,12 @@ export type FileAssertionInput = z.input<typeof fileAssertionSchema>;
 // ─── Individual gate schemas ──────────────────────────────────────────────────
 
 /**
+ * Inherited environment variable names a process gate's cached pass depends
+ * on (T14034), e.g. a database URL. Names only; values are read at run time.
+ */
+const gateEnvKeysSchema = z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).optional();
+
+/**
  * Zod schema for {@link TestGate}.
  *
  * Validates that `command` is present and `expect` is one of the two allowed
@@ -79,6 +90,7 @@ export const testGateSchema = gateBaseSchema.extend({
   minCount: z.number().int().nonnegative().optional(),
   cwd: z.string().optional(),
   env: z.record(z.string(), z.string()).optional(),
+  envKeys: gateEnvKeysSchema,
 });
 
 /**
@@ -165,6 +177,39 @@ export const testCountReportSchema = z
     }
   });
 
+/**
+ * Validates a bare count summary a non-runner gate command prints as its LAST
+ * stdout line (T13753): `{"numPassedTests":13,"numFailedTests":0}`, where
+ * `numFailedTests`, `numTotalTests` and `success` are optional but must agree
+ * when present. A document carrying `testResults` claims to be a full report
+ * and must satisfy {@link testCountReportSchema} instead. The key is
+ * `z.never().optional()`, not `z.undefined()`: zod 4.6 treats an absent
+ * `z.undefined()` key as required and rejected every summary (T14061).
+ *
+ * @example
+ * ```ts
+ * testCountSummarySchema.safeParse({ numPassedTests: 13, numFailedTests: 0 }).success; // true
+ * ```
+ */
+export const testCountSummarySchema = z
+  .object({
+    numPassedTests: z.number().int().nonnegative().safe(),
+    numFailedTests: z.number().int().nonnegative().safe().optional(),
+    numTotalTests: z.number().int().nonnegative().safe().optional(),
+    success: z.boolean().optional(),
+    testResults: z.never().optional(),
+  })
+  .superRefine((summary, context) => {
+    const failed = summary.numFailedTests ?? 0;
+    if (
+      summary.numTotalTests !== undefined &&
+      summary.numTotalTests < summary.numPassedTests + failed
+    )
+      context.addIssue({ code: 'custom', message: 'Total is below passed plus failed' });
+    if (summary.success === true && failed > 0)
+      context.addIssue({ code: 'custom', message: 'Success status contradicts failed count' });
+  });
+
 /** Zod schema for {@link FileGate}. */
 export const fileGateSchema = gateBaseSchema.extend({
   kind: z.literal('file'),
@@ -191,6 +236,7 @@ export const commandGateSchema = gateBaseSchema.extend({
   stderrMatches: z.string().optional(),
   cwd: z.string().optional(),
   env: z.record(z.string(), z.string()).optional(),
+  envKeys: gateEnvKeysSchema,
 });
 
 /** Zod schema for {@link LintGate}. */
@@ -421,6 +467,8 @@ const acceptanceGateBindingSchema: z.ZodType<AcceptanceGateBinding> = z
         args: z.array(z.string()),
         cwd: gateBindingPathSchema,
         environmentHash: z.string().regex(/^[a-f0-9]{64}$/),
+        executable: gateBindingPathSchema.optional(),
+        environmentKeys: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)).optional(),
       })
       .strict()
       .optional(),
@@ -446,6 +494,14 @@ const acceptanceGateBindingSchema: z.ZodType<AcceptanceGateBinding> = z
     tree: z
       .object({
         headSha: z.string().regex(/^[0-9a-f]{40}$/),
+        treeHash: z
+          .string()
+          .regex(/^[0-9a-f]{40}$/)
+          .optional(),
+        mergeSha: z
+          .string()
+          .regex(/^[0-9a-f]{40}$/)
+          .optional(),
         clean: z.boolean(),
         cwd: z
           .string()

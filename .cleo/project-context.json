@@ -19,7 +19,15 @@
   },
   "build": {
     "command": "pnpm run build",
-    "outputDir": "dist"
+    "outputDir": "dist",
+    "outputPaths": [
+      "packages/cant/napi",
+      "packages/*/extensions/**/*.js",
+      "packages/*/extensions/**/*.js.map",
+      "packages/*/extensions/**/*.d.ts",
+      "packages/*/extensions/**/*.d.ts.map",
+      "packages/**/__pycache__"
+    ]
   },
   "directories": {
     "source": "src",
@@ -58,7 +66,8 @@
         "app": "github-actions",
         "workflow": ".github/workflows/ci.yml"
       }
-    ]
+    ],
+    "macosRegressionParent": "T12956"
   },
   "evidence": {
     "ciSatisfies": true,
@@ -69,40 +78,6 @@
       "jobs": {
         "tests": ["Unit Tests*"],
         "qa": ["Type Check", "Lint & Format"]
-      },
-      "covering": {
-        "tests": [
-          { "paths": ["scripts/**"], "jobs": ["Scripts Tests"] },
-          { "paths": [".changeset/**"], "jobs": ["Changeset Lint (T13281)"] },
-          { "paths": ["docs/**"], "jobs": ["Canon Drift Check"] },
-          { "paths": ["AGENTS.md"], "jobs": ["Arch Gates / Arch-Gate Parity (T12122 · gate 20)"] },
-          {
-            "paths": [".github/workflows/**"],
-            "jobs": [
-              "Deployed Template Parity (T9860)",
-              "Arch Gates / Injection Command Existence (T12069)",
-              "Arch Gates / Merge-Bar Aggregate Gate Lint (T11955)"
-            ]
-          },
-          { "paths": [".cleo/project-context.json"], "jobs": ["Lint & Format"] },
-          { "paths": [".gitignore"], "jobs": ["Lint & Format"] }
-        ],
-        "qa": [
-          { "paths": ["scripts/**"], "jobs": ["Lint & Format"] },
-          { "paths": [".changeset/**"], "jobs": ["Changeset Lint (T13281)"] },
-          { "paths": ["docs/**"], "jobs": ["Canon Drift Check"] },
-          { "paths": ["AGENTS.md"], "jobs": ["Arch Gates / Arch-Gate Parity (T12122 · gate 20)"] },
-          {
-            "paths": [".github/workflows/**"],
-            "jobs": [
-              "Deployed Template Parity (T9860)",
-              "Arch Gates / Injection Command Existence (T12069)",
-              "Arch Gates / Merge-Bar Aggregate Gate Lint (T11955)"
-            ]
-          },
-          { "paths": [".cleo/project-context.json"], "jobs": ["Lint & Format"] },
-          { "paths": [".gitignore"], "jobs": ["Lint & Format"] }
-        ]
       }
     }
   }

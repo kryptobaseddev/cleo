@@ -11,7 +11,7 @@
  * @epic T5149
  */
 
-import type { DocAttachmentObservationPayload } from '@cleocode/contracts';
+import type { DocAttachmentObservationPayload, ObserveBrainResult } from '@cleocode/contracts';
 import {
   OAUTH_STATUS_PROVIDERS,
   resolveCredentials,
@@ -51,6 +51,9 @@ const generateMemoryBridgeContent = lazyOperation(
 );
 const getBrainDb = lazyOperation(
   async () => (await import('@cleocode/core/store/memory-sqlite')).getBrainDb,
+);
+const listLessons = lazyOperation(
+  async () => (await import('@cleocode/core/memory/lessons')).listLessons,
 );
 const memoryDecisionFind = lazyOperation(
   async () => (await import('@cleocode/core/memory/engine-compat')).memoryDecisionFind,
@@ -161,6 +164,7 @@ export class MemoryHandler implements DomainHandler {
                 dateStart: paramString(params, 'dateStart'),
                 dateEnd: paramString(params, 'dateEnd'),
                 agent: paramString(params, 'agent'),
+                lessons: paramBool(params, 'lessons'),
               },
               projectRoot,
             ),
@@ -856,19 +860,21 @@ export class MemoryHandler implements DomainHandler {
               created_at: string;
             }
 
+            // T13946: auto rows (Doc attached, task stubs) are not digest material.
+            const { autoRowExclusionClause } = await import('@cleocode/core/memory/eligibility');
             let rows: DigestRow[] = [];
             try {
               const rawRows = nativeDb
                 .prepare(
                   `SELECT id,
                           title,
-                          text,
+                          narrative AS text,
                           citation_count,
                           quality_score,
                           memory_tier,
                           created_at
                    FROM brain_observations
-                   WHERE invalid_at IS NULL
+                   WHERE invalid_at IS NULL${autoRowExclusionClause('observations')}
                    ORDER BY citation_count DESC, quality_score DESC
                    LIMIT ?`,
                 )
@@ -1035,6 +1041,46 @@ export class MemoryHandler implements DomainHandler {
             );
           } catch (dbErr) {
             return handleErrorResult('query', 'memory', operation, dbErr, startTime);
+          }
+        }
+
+        // T13949 — curated lessons index, newest first, superseded hidden
+        case 'lessons': {
+          const scopeParam = paramString(params, 'scope') ?? 'all';
+          if (scopeParam !== 'project' && scopeParam !== 'global' && scopeParam !== 'all') {
+            return errorResult(
+              'query',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape an unknown lessons scope is refused; a read writes nothing
+              'E_INVALID_INPUT',
+              `scope must be project, global or all (got '${scopeParam}')`,
+              startTime,
+            );
+          }
+          const limit = paramNumber(params, 'limit') ?? 50;
+          if (!Number.isInteger(limit) || limit < 1) {
+            return errorResult(
+              'query',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape an invalid lessons limit is refused; a read writes nothing
+              'E_INVALID_INPUT',
+              'limit must be a positive integer',
+              startTime,
+            );
+          }
+          try {
+            const lessons = await listLessons(projectRoot, { scope: scopeParam, limit });
+            return wrapResult(
+              { success: true, data: { count: lessons.length, scope: scopeParam, lessons } },
+              'query',
+              'memory',
+              operation,
+              startTime,
+            );
+          } catch (err) {
+            return handleErrorResult('query', 'memory', operation, err, startTime);
           }
         }
 
@@ -1539,9 +1585,42 @@ export class MemoryHandler implements DomainHandler {
               attachmentRefs,
               // T12494: interactive observe opts in to the System One type choice.
               askTypeDecision: true,
+              scope: paramString(params, 'scope'),
             },
             projectRoot,
           );
+          // T13949 (D11181): observe fails loudly when the extraction gate
+          // stored nothing (a duplicate merged into an existing entry, or a
+          // deferred or rejected write), naming the entry it merged into.
+          const observed = result.success ? (result.data as ObserveBrainResult) : undefined;
+          if (observed?.stored === false) {
+            const action = observed.gateAction ?? 'declined';
+            const into = observed.gateAction === 'merged' ? ` into ${observed.id}` : '';
+            const why = observed.gateReason ? ` (${observed.gateReason})` : '';
+            const refused = errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape the gate stored nothing; this only reports it
+              'E_OBSERVE_NOT_STORED',
+              `Nothing stored: the extraction gate ${action} the observation${into}${why}`,
+              startTime,
+            );
+            // Scripts read the entry that already holds this content from details.id.
+            return {
+              ...refused,
+              error: {
+                // @sync-invariant none:input-shape the gate stored nothing; this only reports it
+                code: 'E_OBSERVE_NOT_STORED',
+                message: refused.error?.message ?? 'Nothing stored',
+                details: {
+                  id: observed.id,
+                  ...(observed.gateAction ? { gateAction: observed.gateAction } : {}),
+                  ...(observed.gateReason ? { gateReason: observed.gateReason } : {}),
+                },
+              },
+            };
+          }
           return wrapResult(result, 'mutate', 'memory', operation, startTime);
         }
 
@@ -1579,6 +1658,7 @@ export class MemoryHandler implements DomainHandler {
                 decidedByRaw === 'owner' || decidedByRaw === 'council' || decidedByRaw === 'agent'
                   ? decidedByRaw
                   : undefined,
+              scope: paramString(params, 'scope'),
             },
             projectRoot,
           );
@@ -2073,103 +2153,21 @@ export class MemoryHandler implements DomainHandler {
         case 'sweep':
           return this.query(operation, params);
 
-        // T9976 — backfill: emit memory observations for existing doc attachments
-        // that do not yet have a corresponding brain observation.
+        // T9976/T13985 (D11180) — backfill: write the `llmtxt --documents--> owner`
+        // edge for existing doc attachments that do not have it yet.
         case 'backfill-docs': {
           try {
-            const store = createAttachmentStore();
-            const allAttachments = await store.listAllInProject();
-
-            // Collect existing doc-attachment observation narratives to avoid
-            // duplicates. We search for existing entries by fetching the native
-            // brain DB and scanning narratives that contain `"kind":"doc-attachment"`.
-            await getBrainDb(projectRoot);
-            const nativeDb = getBrainNativeDb(projectRoot);
-
-            const existingAttachmentIds = new Set<string>();
-            if (nativeDb) {
-              try {
-                const existing = nativeDb
-                  .prepare(
-                    `SELECT narrative FROM brain_observations
-                     WHERE narrative LIKE '%"kind":"doc-attachment"%'
-                       AND invalid_at IS NULL`,
-                  )
-                  .all() as Array<{ narrative: string | null }>;
-                for (const row of existing) {
-                  if (!row.narrative) continue;
-                  try {
-                    const p = JSON.parse(row.narrative) as Partial<DocAttachmentObservationPayload>;
-                    if (p.kind === 'doc-attachment' && typeof p.attachmentId === 'string') {
-                      existingAttachmentIds.add(p.attachmentId);
-                    }
-                  } catch {
-                    /* malformed JSON — skip */
-                  }
-                }
-              } catch {
-                /* brain_observations query failed — proceed with backfill */
-              }
-            }
-
-            let emitted = 0;
-            let skipped = 0;
-            const emittedIds: string[] = [];
-
-            for (const item of allAttachments) {
-              const attId = item.metadata.id;
-              if (existingAttachmentIds.has(attId)) {
-                skipped++;
-                continue;
-              }
-
-              const extras = await store.getExtras(attId);
-              const slug = extras?.slug ?? undefined;
-              const type = extras?.type ?? undefined;
-
-              const payload: DocAttachmentObservationPayload = {
-                kind: 'doc-attachment',
-                attachmentId: attId,
-                ownerId: item.ownerId,
-                addedAt: item.metadata.createdAt,
-                ...(slug !== undefined ? { slug } : {}),
-                ...(type !== undefined ? { type } : {}),
-              };
-
-              const { memoryObserve: brainObserve } = await import(
-                '@cleocode/core/memory/engine-compat'
-              );
-              await brainObserve(
-                {
-                  text: JSON.stringify(payload),
-                  title: `Doc attached: ${slug ?? attId}`,
-                  type: 'feature',
-                  // sourceType: 'manual' avoids the mental-model queue (5s flush interval).
-                  // The mental-model queue is only entered when `agent` is set + type is in
-                  // MENTAL_MODEL_TYPES. Using 'manual' bypasses this path entirely.
-                  sourceType: 'manual',
-                },
-                projectRoot,
-              ).catch(() => {
-                /* best-effort — skip on failure */
-              });
-
-              emittedIds.push(attId);
-              emitted++;
-            }
-
+            const { backfillDocumentEdges } = await import('@cleocode/core/docs/document-edges');
+            const backfill = await backfillDocumentEdges(projectRoot);
             return wrapResult(
               {
                 success: true,
                 data: {
-                  total: allAttachments.length,
-                  emitted,
-                  skipped,
-                  emittedAttachmentIds: emittedIds,
+                  ...backfill,
                   hint:
-                    emitted === 0
-                      ? 'All existing attachments already have memory observations — nothing to backfill.'
-                      : `Emitted ${emitted} new doc-attachment observations. Use 'cleo memory find <slug>' to verify.`,
+                    backfill.written === 0
+                      ? 'Every attachment already has its documents edge — nothing to backfill.'
+                      : `Wrote ${backfill.written} missing documents edge(s).`,
                 },
               },
               'mutate',
@@ -2239,6 +2237,8 @@ export class MemoryHandler implements DomainHandler {
         'recent',
         // T1006 — diary-typed observations (requires diary enum from T1005)
         'diary',
+        // T13949 — curated lessons index
+        'lessons',
         // T1006 — long-poll stream of recent brain writes (SSE-style polling stub)
         'watch',
         // T1003 — list staged backfill runs

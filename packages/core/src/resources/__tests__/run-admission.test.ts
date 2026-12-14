@@ -33,10 +33,12 @@ import {
   parentRunJob,
   parsePsTime,
   processAncestors,
+  processGroupsOf,
   RUN_WATCH_START,
   type RunJob,
   reapOrphans,
   redactCommand,
+  redactCommandLine,
   resolveRunClass,
   runnerState,
   runningEntries,
@@ -112,7 +114,8 @@ describe('isPausable / looksHeavy', () => {
     expect(isPausable('scoped-build', ['npm', 'ci'])).toBe(false);
     expect(isPausable('scoped-build', ['cargo', 'fetch'])).toBe(false);
     expect(isPausable('db-heavy', ['node', 'migrate.js'])).toBe(false);
-    expect(isPausable('test-run', ['npx', 'vitest'])).toBe(true);
+    // T14093: a test run is never paused either (its timeouts keep counting).
+    expect(isPausable('test-run', ['npx', 'vitest'])).toBe(false);
     expect(isPausable('scoped-build', ['npx', 'tsc', '-b'])).toBe(true);
   });
 
@@ -127,17 +130,36 @@ describe('isPausable / looksHeavy', () => {
 });
 
 describe('redactCommand', () => {
-  it('masks assignments, flag values, URL userinfo and bearer tokens', () => {
+  it('masks every assignment, flag values, URL userinfo and bearer tokens (T14208)', () => {
+    // Every NAME=value is an environment assignment, whatever the name (T14208):
+    // a name list let AXIOM_..._KEY_HEX=<hex> through.
     expect(redactCommand(['env', 'API_TOKEN=abc', 'MODE=fast', 'run'])).toBe(
-      'env API_TOKEN=*** MODE=fast run',
+      'env API_TOKEN=<redacted> MODE=<redacted> run',
     );
-    expect(redactCommand(['gh', '--token', 'ghp_x', 'pr', 'list'])).toBe('gh --token *** pr list');
+    expect(redactCommand(['env', 'X_PRIVATE_KEY_HEX=deadbeef', 'node', 'a.js'])).toBe(
+      'env X_PRIVATE_KEY_HEX=<redacted> node a.js',
+    );
+    expect(redactCommand(['env', 'FOO=a b', 'run'])).toBe('env FOO=<redacted> run');
+    expect(redactCommand(['gh', '--token', 'ghp_x', 'pr', 'list'])).toBe(
+      'gh --token <redacted> pr list',
+    );
+    expect(redactCommand(['x', '--api-key=zzz'])).toBe('x --api-key=<redacted>');
     expect(redactCommand(['git', 'clone', 'https://user:pw@host/r.git'])).toBe(
-      'git clone https://***@host/r.git',
+      'git clone https://<redacted>@host/r.git',
     );
     expect(redactCommand(['curl', '-H', 'Authorization: Bearer abc.def'])).toBe(
-      'curl -H Authorization: Bearer ***',
+      'curl -H Authorization: Bearer <redacted>',
     );
+    // Flags and dotted -c settings are not environment assignments.
+    expect(redactCommand(['node', '--max-old-space-size=4096', 'a.js'])).toBe(
+      'node --max-old-space-size=4096 a.js',
+    );
+  });
+
+  it('a stored line is redacted again on read without change (idempotent, T14208)', () => {
+    const once = redactCommandLine('env SECRET_KEY=abc FOO="a b" cmd --token t');
+    expect(once).toBe('env SECRET_KEY=<redacted> FOO=<redacted> cmd --token <redacted>');
+    expect(redactCommandLine(once)).toBe(once);
   });
 
   it('truncates long command lines', () => {
@@ -859,6 +881,13 @@ describe('process-tree watchdog (T13563)', () => {
     expect(Number.isNaN(parsePsTime('junk'))).toBe(true);
   });
 
+  it('resolves several process groups with one ps, skipping a gone pid (T13965)', () => {
+    const groups = processGroupsOf([process.pid, 2_147_483_000]);
+    expect(groups.get(process.pid)).toEqual(expect.any(Number));
+    expect(groups.has(2_147_483_000)).toBe(false);
+    expect(processGroupsOf([]).size).toBe(0);
+  });
+
   it('sums a tree from one ps table, ignoring other processes', () => {
     const table = [
       '  10     1   0:05.00  1000',
@@ -872,6 +901,16 @@ describe('process-tree watchdog (T13563)', () => {
       processes: 3,
     });
     expect(treeUsageFromTable(table, 42)).toBeNull();
+    // With a command column (T13972) the tree's command lines come back too.
+    const withCommands = [
+      '  10     1   0:05.00  1000 git push origin x',
+      '  11    10   0:01.00   500 /bin/sh .git/hooks/pre-push',
+      '  99     1   9:00.00  9999 other',
+    ].join('\n');
+    expect(treeUsageFromTable(withCommands, 10)?.commands?.sort()).toEqual([
+      '/bin/sh .git/hooks/pre-push',
+      'git push origin x',
+    ]);
   });
 
   it('flags hung after the idle window, clears it when CPU moves, and never counts a paused run as idle', () => {

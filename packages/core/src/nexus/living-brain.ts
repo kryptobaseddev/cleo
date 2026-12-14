@@ -27,7 +27,6 @@
  * @epic T1042
  */
 
-import { existsSync } from 'node:fs';
 import type {
   BrainRiskNote,
   CodeAnchorResult,
@@ -42,9 +41,8 @@ import type {
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { reasonWhySymbol } from '../memory/brain-reasoning.js';
 import { isCurrentDecisionCodeEvidence } from '../memory/decision-cross-link.js';
-import { EDGE_TYPES } from '../memory/edge-types.js';
+import { EDGE_TYPES, liveEdgeSql } from '../memory/edge-types.js';
 import { graphMemoryAuthority, memoryEligibilityClause } from '../memory/eligibility.js';
-import { getConduitDbPath } from '../store/conduit-sqlite.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { getNexusDb, getNexusNativeDb } from '../store/nexus-sqlite.js';
 import { typedAll, typedGet } from '../store/typed-query.js';
@@ -342,7 +340,7 @@ export async function getSymbolFullContext(
         brainNative.prepare(
           `SELECT from_id, to_id, edge_type, weight, provenance
            FROM brain_page_edges
-           WHERE to_id = ? AND edge_type IN (${placeholders})
+           WHERE to_id = ? AND edge_type IN (${placeholders}) AND ${liveEdgeSql()}
            LIMIT 100`,
         ),
         resolvedSymbolId,
@@ -354,7 +352,7 @@ export async function getSymbolFullContext(
         brainNative.prepare(
           `SELECT from_id, to_id, edge_type, weight, provenance
            FROM brain_page_edges
-           WHERE from_id = ? AND edge_type = ?
+           WHERE from_id = ? AND edge_type = ? AND ${liveEdgeSql()}
            LIMIT 100`,
         ),
         resolvedSymbolId,
@@ -492,18 +490,8 @@ export async function getSymbolFullContext(
   }
 
   // ---- CONDUIT substrate ----
-  // conduitThreads were already populated above from brain_page_edges with
-  // edge_type = conduit_mentions_symbol. If conduit.db is absent, we return [].
-  // Additional check: if conduit.db exists, verify the threads are real.
-  try {
-    const conduitDbPath = getConduitDbPath(projectRoot);
-    if (!existsSync(conduitDbPath) && result.conduitThreads.length > 0) {
-      // conduit.db is absent but we found stub edges — still valid to return them
-      // (they were written by the conduit ingester which already checked availability)
-    }
-  } catch {
-    // Non-fatal: conduit check is best-effort
-  }
+  // conduitThreads come only from brain_page_edges (conduit_mentions_symbol)
+  // gathered above; nothing reads the conduit tables here (T13981).
 
   if (!result.nexus)
     recordKnowledgeGap(coverage, 'missing', `No indexed symbol matches '${symbolId}'.`);
@@ -718,7 +706,7 @@ export async function getTaskCodeImpact(
           brainNative.prepare(
             `SELECT from_id, to_id, edge_type, weight, provenance
              FROM brain_page_edges
-             WHERE from_id = ? AND edge_type = ?
+             WHERE from_id = ? AND edge_type = ? AND ${liveEdgeSql()}
              LIMIT 20`,
           ),
           fileNode.id,
@@ -730,7 +718,7 @@ export async function getTaskCodeImpact(
           brainNative.prepare(
             `SELECT from_id, to_id, edge_type, weight, provenance
              FROM brain_page_edges
-             WHERE to_id = ? AND edge_type = 'modified_by'
+             WHERE to_id = ? AND edge_type = 'modified_by' AND ${liveEdgeSql()}
              LIMIT 20`,
           ),
           fileNode.id,
@@ -896,7 +884,7 @@ export async function getBrainEntryCodeAnchors(
       brainNative.prepare(
         `SELECT from_id, to_id, edge_type, weight, provenance
          FROM brain_page_edges
-         WHERE from_id = ? AND edge_type IN (${placeholders})
+         WHERE from_id = ? AND edge_type IN (${placeholders}) AND ${liveEdgeSql()}
          LIMIT 100`,
       ),
       entryId,
@@ -1156,7 +1144,7 @@ export async function reasonImpactOfChange(
         brainNative.prepare(
           `SELECT from_id, to_id, edge_type, weight, provenance
            FROM brain_page_edges
-           WHERE to_id = ? AND edge_type IN (${placeholders})
+           WHERE to_id = ? AND edge_type IN (${placeholders}) AND ${liveEdgeSql()}
            LIMIT 50`,
         ),
         resolvedId,
@@ -1168,7 +1156,7 @@ export async function reasonImpactOfChange(
         brainNative.prepare(
           `SELECT from_id, to_id, edge_type, weight, provenance
            FROM brain_page_edges
-           WHERE from_id = ? AND edge_type = ?
+           WHERE from_id = ? AND edge_type = ? AND ${liveEdgeSql()}
            LIMIT 50`,
         ),
         resolvedId,

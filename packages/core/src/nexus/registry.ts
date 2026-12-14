@@ -63,6 +63,7 @@ import {
 } from './identity.js';
 import { registryAliasClaimants, resolveProjectAlias } from './legacy-alias.js';
 import {
+  currentDeviceId,
   isSupersededRegistryPath,
   recordCandidateLocation,
   recordProjectCheckout,
@@ -73,6 +74,7 @@ import {
   NexusRegistryReadError,
   toRegistryReadError,
 } from './registry-errors.js';
+import { classifyRegistryRowHost } from './registry-host.js';
 import { registryStorePath } from './registry-hygiene.js';
 
 // ── Domain types ─────────────────────────────────────────────────────
@@ -743,6 +745,83 @@ export async function nexusList(
     throw toRegistryReadError('list projects', error);
   }
   return rows.map(rowToProject);
+}
+
+/** Registry rows by recorded health, for `cleo nexus status` (T14011). */
+export interface NexusRegistryHealthSummary {
+  /**
+   * Registry rows, excluding only vault placeholders (rows a cloud restore
+   * brought from another machine). Rows with no host recorded are counted even
+   * when they belong to another machine.
+   */
+  total: number;
+  /** Rows per recorded health status. */
+  byStatus: Record<NexusHealthStatus, number>;
+  /**
+   * Rows recorded as unreachable whose project lives on this machine (or whose
+   * host is unknown): candidates for `projects clean --orphans`.
+   */
+  unreachable: number;
+  /**
+   * Rows whose project lives on another machine (T14013): recorded only on
+   * other devices, or with no record and a path root absent here. Never
+   * candidates for removal from this machine.
+   */
+  otherHost: number;
+  /** The dry-run command that classifies them; present when `unreachable > 0`. */
+  cleanCommand?: string;
+}
+
+/**
+ * Count registry rows by their recorded health. Reads only: nothing is
+ * probed or removed; `projects clean --orphans --dry-run` proves which rows
+ * are gone before anything is deleted.
+ *
+ * @returns Counts per status, and the dry-run command when rows are unreachable.
+ * @throws {NexusRegistryReadError} When the registry cannot be read.
+ * @example
+ * ```ts
+ * const { unreachable, cleanCommand } = await summarizeRegistryHealth();
+ * ```
+ */
+export async function summarizeRegistryHealth(): Promise<NexusRegistryHealthSummary> {
+  const local = (await nexusList()).filter((project) => !project.remote);
+  const locations = await withLiveNexusDb(async (db) =>
+    db
+      .select({
+        projectId: projectLocations.projectId,
+        deviceId: projectLocations.deviceId,
+        state: projectLocations.state,
+      })
+      .from(projectLocations)
+      .all(),
+  );
+  const thisDevice = currentDeviceId();
+  const byStatus: Record<NexusHealthStatus, number> = {
+    unknown: 0,
+    healthy: 0,
+    degraded: 0,
+    unreachable: 0,
+  };
+  let unreachable = 0;
+  let otherHost = 0;
+  for (const project of local) {
+    byStatus[project.healthStatus] = (byStatus[project.healthStatus] ?? 0) + 1;
+    const { host } = classifyRegistryRowHost(
+      { projectId: project.projectId, projectPath: project.path },
+      locations,
+      thisDevice,
+    );
+    if (host === 'other-host' || host === 'foreign-root') otherHost++;
+    else if (project.healthStatus === 'unreachable') unreachable++;
+  }
+  return {
+    total: local.length,
+    byStatus,
+    unreachable,
+    otherHost,
+    ...(unreachable > 0 ? { cleanCommand: 'cleo nexus projects clean --orphans --dry-run' } : {}),
+  };
 }
 
 /**

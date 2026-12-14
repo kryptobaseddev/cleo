@@ -26,6 +26,7 @@
 
 import { defineCommand } from 'citty';
 import { dispatchRaw, handleRawError, maybeEmitDescribe } from '../../dispatch/adapters/cli.js';
+import { negatedFlag } from '../lib/negated-flag.js';
 import { cliOutput } from '../renderers/index.js';
 
 /**
@@ -69,6 +70,12 @@ export const completeCommandArgs = {
     type: 'string',
     description: 'Mandatory justification text for --waive-ac. Captured verbatim in the audit row.',
   },
+  // T14812 — who approved the AC waiver
+  'approved-by': {
+    type: 'string',
+    description:
+      'Who approved the --waive-ac waiver; recorded in .cleo/audit/ac-waiver.jsonl next to the reason.',
+  },
   // T10538 — cancelled-child waiver gate (PM-Core V2 agent-trust)
   'waive-cancelled-children': {
     type: 'string',
@@ -86,6 +93,13 @@ export const completeCommandArgs = {
     type: 'string',
     description:
       'Fail with E_CONFLICT unless the task updatedAt still equals this version (from cleo show). Guards against completing over a concurrent edit.',
+  },
+  // --no-integrate skips merging; terminal-task cleanup retains branches.
+  integrate: {
+    type: 'boolean',
+    default: true,
+    description:
+      'Merge a CLEO-provisioned task/<id> worktree into the local default branch on completion (never pushed). --no-integrate (or CLEO_NO_AUTO_WORKTREE_COMPLETE=1) skips merging; proven-safe worktree cleanup still runs and retains branches. cleo done --plan shows the decision.',
   },
 } as const;
 
@@ -111,6 +125,8 @@ export function completeDispatchParams(args: {
     // T10509 — AC-coverage gate waiver path
     waiveAc: str('waive-ac'),
     waiveReason: str('waive-reason'),
+    // T14812 — who approved the AC waiver
+    waiveApprovedBy: str('approved-by'),
     // T10538 — cancelled-child waiver (PM-Core V2 agent-trust)
     cancelledChildWaiverReason: str('waive-cancelled-children'),
     // T11954 (DHQ-071) — depends-edge waiver for stale/over-specified deps
@@ -119,6 +135,8 @@ export function completeDispatchParams(args: {
     expectedUpdatedAt: str('if-match'),
     // T13637 — `cleo done --pr <n>`: complete through the PR the plan judged
     prNumber: args.pr === undefined ? undefined : Number(args.pr),
+    // T14053 — skip worktree integration
+    ...(negatedFlag(args, 'integrate') ? { noIntegrate: true } : {}),
   };
 }
 
@@ -196,16 +214,15 @@ export const completeCommand = defineCommand({
     if (Array.isArray(unblockedTasks) && unblockedTasks.length > 0) {
       output['unblockedTasks'] = unblockedTasks;
     }
-    // T9548 — surface auto-invoke worktree-complete diagnostics on the CLI
-    // envelope so the operator can see what happened to the worktree (merged,
-    // noop, env-disabled, conflict, etc.). The field is always present when
-    // task completion succeeded; it's omitted on failure paths.
     // T12660 — completing the focused task clears the pointer.
     if (typeof data?.focusCleared === 'boolean') output['focusCleared'] = data.focusCleared;
     if (data?.nextSuggested !== undefined) output['nextSuggested'] = data.nextSuggested;
-    const worktreeAutoComplete = data?.worktreeAutoComplete;
-    if (worktreeAutoComplete && typeof worktreeAutoComplete === 'object') {
-      output['worktreeAutoComplete'] = worktreeAutoComplete;
+    // T14053 — the one worktree integration result (merge/skip/refuse).
+    if (data?.integration && typeof data.integration === 'object') {
+      output['integration'] = data.integration;
+    }
+    if (Array.isArray(data?.worktreeRelease) && data.worktreeRelease.length > 0) {
+      output['worktreeRelease'] = data.worktreeRelease;
     }
 
     cliOutput(output, { command: 'complete', operation: 'tasks.complete' });

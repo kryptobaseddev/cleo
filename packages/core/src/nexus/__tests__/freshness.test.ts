@@ -1,6 +1,7 @@
 /**
  * Index freshness disclosure and bounded inline refresh (T12316).
  */
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +16,9 @@ import {
   assessNexusIndexFreshness,
   discloseNexusFreshness,
   ensureNexusIndexFresh,
+  inlineRefreshFootprintBytes,
   judgeSymbolFiles,
+  probeNexusIndexHealth,
   querySymbolFiles,
   runRefreshInChild,
   runRefreshInProcess,
@@ -27,8 +30,12 @@ vi.mock('../../store/nexus-sqlite.js', async () => ({
   nexusSchema: await import('../../store/schema/cleo-project/nexus-graph.js'),
 }));
 vi.mock('../../resources/spawn-wrapper.js', () => ({ createParserExecutionPort: () => undefined }));
-vi.mock('@cleocode/core/internal', () => ({
+vi.mock('../nexus-bridge.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../nexus-bridge.js')>()),
   refreshNexusBridge: vi.fn(),
+}));
+vi.mock('../registry.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../registry.js')>()),
   nexusUpdateIndexStats: vi.fn(),
 }));
 vi.mock('@cleocode/core/nexus', () => ({
@@ -96,6 +103,9 @@ async function put(path: string, content: string): Promise<void> {
 
 const ON = { enabled: true, maxFiles: 25, budgetMs: 60_000 };
 
+/** Admits every heavy refresh (T14014); the real one asks the machine-wide ledger. */
+const admitAll = async () => ({ release: async () => undefined });
+
 describe('index freshness (T12316)', () => {
   it('reports unknown — never fresh — before any generation records a manifest', async () => {
     const freshness = await assessNexusIndexFreshness(repo);
@@ -113,6 +123,8 @@ describe('index freshness (T12316)', () => {
       staleFileCount: 0,
       refreshCommand: 'cleo nexus analyze',
       refreshEstimate: 'none needed',
+      missingFileCount: 0,
+      missingPaths: [],
     });
     expect(freshness.lastIndexedAt).toEqual(expect.any(String));
   });
@@ -126,10 +138,82 @@ describe('index freshness (T12316)', () => {
     expect(freshness.status).toBe('stale');
     expect(freshness.staleFileCount).toBe(3);
     expect(freshness.stalePaths).toEqual(['README.md', 'src/a.ts', 'src/c.ts']);
+    // T14021: only the deleted file is missing; modified and added files are stale, not missing.
+    expect(freshness).toMatchObject({ missingFileCount: 1, missingPaths: ['README.md'] });
     expect(freshness).toMatchObject({ symbolFileStale: true, symbolFile: 'src/a.ts' });
-    expect(freshness.refreshEstimate).toMatch(/^~\d+s \(full rebuild\)$/);
+    // T14014: re-parse the stale parseable files (not the deleted README); the whole graph is re-resolved.
+    expect(freshness.refreshEstimate).toMatch(
+      /^~\d+s \(re-parses ~2 file\(s\), re-resolves the whole graph\)$/,
+    );
     const other = await assessNexusIndexFreshness(repo, { symbolFiles: ['src/b.ts'] });
     expect(other).toMatchObject({ symbolFileStale: false, symbolFile: 'src/b.ts' });
+  });
+
+  it('reports indexed files gone from disk, not files merely excluded since, and warns (T14021)', async () => {
+    await runNexusAnalysis({ repoPath: repo });
+    // Deleted since indexing (a removed clone looks the same, file by file).
+    await unlink(join(repo, 'src/d.ts'));
+    await unlink(join(repo, 'src/e.ts'));
+    // Excluded since indexing, but still on disk: stale, never missing.
+    await put('.gitignore', 'src/f.ts\n');
+    const freshness = await assessNexusIndexFreshness(repo);
+    expect(freshness).toMatchObject({
+      status: 'stale',
+      missingFileCount: 2,
+      missingPaths: ['src/d.ts', 'src/e.ts'],
+    });
+    expect(freshness.stalePaths).toContain('src/f.ts');
+    drainWarnings();
+    discloseNexusFreshness('nexus impact', freshness);
+    const warnings = drainWarnings() ?? [];
+    expect(warnings.map((w) => w.code)).toContain('W_NEXUS_INDEX_MISSING_PATHS');
+    expect(warnings.find((w) => w.code === 'W_NEXUS_INDEX_MISSING_PATHS')?.message).toMatch(
+      /2 file\(s\) no longer on disk \(e\.g\. src\/d\.ts, src\/e\.ts\)/,
+    );
+  });
+
+  it('a budgeted analysis past its deadline skips communities and says so in the summary (T14016)', async () => {
+    const { summary } = await runNexusAnalysis({ repoPath: repo, deadlineAt: Date.now() - 1 });
+    expect(summary.communitiesSkipped).toMatch(/^community detection skipped: estimated/);
+    // Every answer from that generation says it has no communities, and how to fix it.
+    const skipped = await assessNexusIndexFreshness(repo);
+    expect(skipped.communitiesSkipped).toBe(summary.communitiesSkipped);
+    drainWarnings();
+    discloseNexusFreshness('nexus context', skipped);
+    const warning = (drainWarnings() ?? []).find((w) => w.code === 'W_NEXUS_COMMUNITIES_SKIPPED');
+    expect(warning?.message).toMatch(
+      /no communities: community detection skipped.*cleo nexus analyze runs without a budget/,
+    );
+    const unbudgeted = await runNexusAnalysis({ repoPath: repo, full: true });
+    expect(unbudgeted.summary.communitiesSkipped).toBeUndefined();
+    expect((await assessNexusIndexFreshness(repo)).communitiesSkipped).toBeUndefined();
+  });
+
+  it('a skip keeps the last measured community cost, so the next budgeted run still skips (T14016)', async () => {
+    await runNexusAnalysis({ repoPath: repo });
+    // The last real measurement: Leiden took ten minutes on this graph.
+    native.exec(
+      "UPDATE _nexus_meta SET value = json_set(value, '$.summary.phaseMs.communities', 600000) WHERE key = 'graph_run_summary'",
+    );
+    const storedCommunityMs = (): number =>
+      Number(
+        (
+          native
+            .prepare(
+              "SELECT json_extract(value, '$.summary.phaseMs.communities') AS ms FROM _nexus_meta WHERE key = 'graph_run_summary'",
+            )
+            .get() as { ms: number }
+        ).ms,
+      );
+    for (const edit of [1, 2]) {
+      await put('src/d.ts', `export const d = 'd${edit}';\n`);
+      const { summary } = await runNexusAnalysis({
+        repoPath: repo,
+        deadlineAt: Date.now() + 60_000,
+      });
+      expect(summary.communitiesSkipped).toMatch(/estimated 600000ms/);
+      expect(storedCommunityMs()).toBe(600000);
+    }
   });
 
   it('treats a touched-but-identical file as fresh by falling back to its hash', async () => {
@@ -148,18 +232,20 @@ describe('index freshness (T12316)', () => {
     expect(freshness.autoRefresh?.reason).toMatch(/^incremental: 1 changed/);
   });
 
-  it('answers from the stale index, saying why, above the file bound, budget, or when disabled', async () => {
+  it('answers from the stale index, saying why, over budget or when disabled; maxFiles is retired', async () => {
     await runNexusAnalysis({ repoPath: repo });
     await put('src/a.ts', 'export function alpha(): number { return 4; }\n');
-    const bounded = await ensureNexusIndexFresh(repo, { ...ON, maxFiles: 0 });
-    expect(bounded.freshness.status).toBe('stale');
-    expect(bounded.freshness.autoRefresh?.reason).toMatch(/exceed nexus.autoRefresh.maxFiles = 0/);
     const budget = await ensureNexusIndexFresh(repo, { ...ON, budgetMs: 1 });
+    expect(budget.freshness.status).toBe('stale');
     expect(budget.freshness.autoRefresh?.reason).toMatch(/exceeds nexus.autoRefresh.budgetMs = 1/);
     const disabled = await ensureNexusIndexFresh(repo, { ...ON, enabled: false });
     expect(disabled.freshness.autoRefresh?.reason).toMatch(/auto-refresh is disabled/);
-    // None of them touched the graph.
+    // Neither touched the graph.
     expect((await assessNexusIndexFreshness(repo)).status).toBe('stale');
+    // T14014: the file-count cap no longer stops a refresh the budget allows.
+    const capped = await ensureNexusIndexFresh(repo, { ...ON, maxFiles: 0 }, runRefreshInProcess);
+    expect(capped.freshness.status).toBe('fresh');
+    expect(capped.freshness.autoRefresh?.refreshed).toBe(true);
   });
 
   it('a stale index with no run-cost row answers without running analysis (T13523)', async () => {
@@ -195,25 +281,165 @@ describe('index freshness (T12316)', () => {
     expect(on.freshness.status).toBe('fresh');
   });
 
-  it('never runs a full rebuild inline: too many stale files, or a pipeline fallback (T13523)', async () => {
+  it('refreshes a large stale set, or a rebuild fallback, when the estimate fits the budget (T14014)', async () => {
     await runNexusAnalysis({ repoPath: repo });
     for (const name of ['a', 'd', 'e']) await put(`src/${name}.ts`, `export const ${name}2 = 1;\n`);
-    const many = await ensureNexusIndexFresh(repo, ON);
-    expect(many.freshness.autoRefresh).toMatchObject({ refreshed: false, durationMs: 0 });
-    expect(many.freshness.autoRefresh?.reason).toMatch(
-      /3 of 6 files are stale, which needs a full rebuild/,
-    );
-    // One stale file, but no parse cache: the pipeline would fall back to a full parse.
-    await runNexusAnalysis({ repoPath: repo });
+    // Half the files are stale: no ratio gate any more; the budget decides.
+    const many = await ensureNexusIndexFresh(repo, ON, runRefreshInProcess, admitAll);
+    expect(many.freshness.status).toBe('fresh');
+    expect(many.freshness.autoRefresh?.refreshed).toBe(true);
+    // No parse cache: the pipeline falls back to a rebuild, bounded by the same budget.
     native.exec('DELETE FROM _nexus_parse_cache');
     await put('src/a.ts', 'export const a3 = 1;\n');
-    const fallback = await ensureNexusIndexFresh(repo, ON, runRefreshInProcess);
-    expect(fallback.freshness.status).toBe('stale');
-    expect(fallback.freshness.autoRefresh?.refreshed).toBe(false);
-    expect(fallback.freshness.autoRefresh?.reason).toMatch(
-      /a full rebuild is required \(no parse cache was committed.*\); run cleo nexus analyze/,
+    const fallback = await ensureNexusIndexFresh(repo, ON, runRefreshInProcess, admitAll);
+    expect(fallback.freshness.status).toBe('fresh');
+    expect(fallback.freshness.autoRefresh?.reason).toMatch(/^full: /);
+    // The same stale set over budget is refused, not started.
+    await put('src/d.ts', 'export const d3 = 1;\n');
+    const over = await ensureNexusIndexFresh(repo, { ...ON, budgetMs: 1 }, runRefreshInProcess);
+    expect(over.freshness.status).toBe('stale');
+    expect(over.freshness.autoRefresh).toMatchObject({ refreshed: false, durationMs: 0 });
+  });
+
+  it('an aborted inline refresh pauses inline refresh until the next analysis (T14014)', async () => {
+    await runNexusAnalysis({ repoPath: repo });
+    await put('src/a.ts', 'export const a5 = 1;\n');
+    let runs = 0;
+    const abort = async (): Promise<never> => {
+      runs++;
+      throw new Error('aborted by the budget');
+    };
+    const first = await ensureNexusIndexFresh(repo, ON, abort, admitAll);
+    expect(first.freshness.autoRefresh?.reason).toMatch(/inline refresh paused until/);
+    expect(first.freshness.refreshCooldownUntil).toBeDefined();
+    const second = await ensureNexusIndexFresh(repo, ON, abort, admitAll);
+    expect(second.freshness.autoRefresh?.reason).toMatch(/a recent inline refresh did not finish/);
+    expect(second.freshness.refreshCooldownUntil).toBe(first.freshness.refreshCooldownUntil);
+    expect(runs).toBe(1);
+    // A successful analysis publishes a new generation, which ends the pause.
+    await runNexusAnalysis({ repoPath: repo });
+    await put('src/a.ts', 'export const a6 = 1;\n');
+    const after = await ensureNexusIndexFresh(repo, ON, runRefreshInProcess, admitAll);
+    expect(after.freshness.status).toBe('fresh');
+  });
+
+  it('a cooldown the store cannot hold is still recorded, and the query still answers (T14014)', async () => {
+    await runNexusAnalysis({ repoPath: repo });
+    await put('src/a.ts', 'export const a11 = 1;\n');
+    // The store refuses the cooldown write, as SQLITE_BUSY would during a publish.
+    native.exec(`CREATE TRIGGER refuse_cooldown BEFORE INSERT ON _nexus_meta
+      WHEN NEW.key = 'inline_refresh_cooldown' BEGIN SELECT RAISE(ABORT, 'database is locked'); END`);
+    let runs = 0;
+    const abort = async (): Promise<never> => {
+      runs++;
+      throw new Error('aborted by the budget');
+    };
+    const first = await ensureNexusIndexFresh(repo, ON, abort, admitAll);
+    expect(first.freshness.refreshCooldownUntil).toBeDefined();
+    const second = await ensureNexusIndexFresh(repo, ON, abort, admitAll);
+    expect(second.freshness.autoRefresh?.reason).toMatch(/a recent inline refresh did not finish/);
+    expect(runs).toBe(1);
+  });
+
+  it('one inline refresh at a time: a concurrent query answers from the stale index (T14014)', async () => {
+    await runNexusAnalysis({ repoPath: repo });
+    await put('src/a.ts', 'export const a7 = 1;\n');
+    const { getCleoDirAbsolute } = await import('../../paths.js');
+    const { INLINE_REFRESH_LOCK_FILE } = await import('../freshness.js');
+    const lock = join(getCleoDirAbsolute(repo), INLINE_REFRESH_LOCK_FILE);
+    await mkdir(join(lock, '..'), { recursive: true });
+    await writeFile(lock, String(process.pid));
+    let runs = 0;
+    const result = await ensureNexusIndexFresh(
+      repo,
+      ON,
+      async () => {
+        runs++;
+        return { mode: 'incremental', reason: 'x' };
+      },
+      admitAll,
     );
-    expect((await assessNexusIndexFreshness(repo)).status).toBe('stale');
+    expect(runs).toBe(0);
+    expect(result.freshness.autoRefresh?.reason).toMatch(/an inline refresh is already running/);
+    await unlink(lock);
+  });
+
+  it('a refresh beyond a small incremental set needs admission and is skipped when refused (T14014)', async () => {
+    await runNexusAnalysis({ repoPath: repo });
+    for (const name of ['a', 'd', 'e']) await put(`src/${name}.ts`, `export const ${name}8 = 1;\n`);
+    let runs = 0;
+    const result = await ensureNexusIndexFresh(
+      repo,
+      ON,
+      async () => {
+        runs++;
+        return { mode: 'incremental', reason: 'x' };
+      },
+      async () => ({ refused: 'memory pressure 27' }),
+    );
+    expect(runs).toBe(0);
+    expect(result.freshness.autoRefresh?.reason).toMatch(
+      /needs cleo run admission.*memory pressure 27/,
+    );
+    // A small incremental set needs no admission.
+    await runNexusAnalysis({ repoPath: repo });
+    await put('src/a.ts', 'export const a9 = 1;\n');
+    const small = await ensureNexusIndexFresh(repo, ON, runRefreshInProcess, async () => ({
+      refused: 'never asked',
+    }));
+    expect(small.freshness.status).toBe('fresh');
+  });
+
+  it('a one-file refresh on a large graph needs admission, sized to the graph (T14019)', async () => {
+    await runNexusAnalysis({ repoPath: repo });
+    await put('src/a.ts', 'export const a10 = 1;\n');
+    const asked: number[] = [];
+    let runs = 0;
+    // The fixture's 6 indexed files count as a large graph above a threshold of 3.
+    const large = await ensureNexusIndexFresh(
+      repo,
+      { ...ON, admissionGraphFiles: 3 },
+      async () => {
+        runs++;
+        return { mode: 'incremental', reason: 'x' };
+      },
+      async (_root, indexedFiles) => {
+        asked.push(indexedFiles);
+        return { refused: 'memory pressure 31' };
+      },
+    );
+    expect(runs).toBe(0);
+    expect(asked).toEqual([6]);
+    expect(large.freshness.autoRefresh?.reason).toMatch(
+      /re-resolving a 6-file graph needs cleo run admission.*memory pressure 31/,
+    );
+    // The same one-file refresh on a small graph runs without asking.
+    const small = await ensureNexusIndexFresh(repo, ON, runRefreshInProcess, async () => ({
+      refused: 'never asked',
+    }));
+    expect(small.freshness.status).toBe('fresh');
+  });
+
+  it('scales the refresh footprint with the graph, between a floor and the build class (T14019)', () => {
+    const MiB = 1024 * 1024;
+    const classBytes = 4096 * MiB;
+    expect(inlineRefreshFootprintBytes(10, classBytes)).toBe(256 * MiB);
+    expect(inlineRefreshFootprintBytes(4_000, classBytes)).toBe(1000 * MiB);
+    expect(inlineRefreshFootprintBytes(8_000, classBytes)).toBe(2000 * MiB);
+    expect(inlineRefreshFootprintBytes(100_000, classBytes)).toBe(classBytes);
+  });
+
+  it('counts files without a reusable cache entry at the parse rate (T14014)', async () => {
+    await runNexusAnalysis({ repoPath: repo });
+    await put('src/a.ts', 'export const a10 = 1;\n');
+    const cached = await assessNexusFreshnessForQuery(repo, { refresh: false });
+    native.exec('DELETE FROM _nexus_parse_cache');
+    const uncached = await assessNexusFreshnessForQuery(repo, { refresh: false });
+    expect(cached.refreshPlan).toMatchObject({ toParse: 1, reusable: 4 });
+    // With the cache wiped every parseable file (the five .ts sources, not the
+    // README) must be parsed, not just the stale one.
+    expect(uncached.refreshPlan).toMatchObject({ toParse: 5, reusable: 0 });
+    expect(uncached.freshness.refreshEstimate).toMatch(/re-parses ~5 file/);
   });
 
   it('a refresh that exceeds its heap bound answers from the stale index; the process survives (T13537)', async () => {
@@ -360,5 +586,83 @@ describe('discloseNexusFreshness keeps stdout/stderr clean (T9775 · T12316)', (
     });
     expect(stderrCalls).toBe(0);
     expect(warnings.map((w) => w.code)).toEqual(['W_NEXUS_INDEX_STALE']);
+  });
+});
+
+describe('probeNexusIndexHealth (T14021)', () => {
+  /** Copy the analysed index's `_nexus_meta` into a project `cleo.db` file. */
+  function writeStore(withMeta = true): string {
+    const path = join(repo, '.cleo', 'cleo.db');
+    const file = new DatabaseSync(path);
+    try {
+      file.exec('CREATE TABLE IF NOT EXISTS tasks_tasks (id TEXT PRIMARY KEY)');
+      if (withMeta) {
+        file.exec(
+          'CREATE TABLE _nexus_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER DEFAULT 0)',
+        );
+        const insert = file.prepare('INSERT INTO _nexus_meta (key, value) VALUES (?, ?)');
+        for (const row of native.prepare('SELECT key, value FROM _nexus_meta').all())
+          insert.run(String(row.key), String(row.value));
+      }
+    } finally {
+      file.close();
+    }
+    return path;
+  }
+
+  const git = (...args: string[]): string =>
+    execFileSync('git', args, {
+      cwd: repo,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+
+  it('is not stale for a project that was never indexed, or has no store', async () => {
+    expect((await probeNexusIndexHealth(repo, join(repo, '.cleo', 'cleo.db'))).indexed).toBe(false);
+    const health = await probeNexusIndexHealth(repo, writeStore(false));
+    expect(health).toMatchObject({ indexed: false, stale: false, missingFileCount: 0 });
+  });
+
+  it('reports a fresh index as not stale, and deleted indexed files as stale', async () => {
+    await runNexusAnalysis({ repoPath: repo });
+    const dbPath = writeStore();
+    expect(await probeNexusIndexHealth(repo, dbPath)).toMatchObject({
+      indexed: true,
+      stale: false,
+      missingFileCount: 0,
+      ageDays: 0,
+    });
+    await unlink(join(repo, 'src/d.ts'));
+    const health = await probeNexusIndexHealth(repo, dbPath);
+    expect(health).toMatchObject({
+      stale: true,
+      missingFileCount: 1,
+      missingPaths: ['src/d.ts'],
+      reason: '1 indexed file(s) no longer on disk',
+    });
+  });
+
+  it('flags an index further behind HEAD than nexus.freshness.maxCommitsBehind', async () => {
+    git('init', '-q');
+    git('config', 'user.name', 't');
+    git('config', 'user.email', 't@example.com');
+    git('config', 'commit.gpgsign', 'false');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'init');
+    await runNexusAnalysis({ repoPath: repo });
+    const dbPath = writeStore();
+    await writeFile(
+      join(repo, '.cleo', 'config.json'),
+      JSON.stringify({ nexus: { freshness: { maxCommitsBehind: 1 } } }),
+    );
+    for (const n of [1, 2]) {
+      await put(`src/n${n}.ts`, `export const n${n} = ${n};\n`);
+      git('add', '-A');
+      git('commit', '-q', '-m', `c${n}`);
+    }
+    const health = await probeNexusIndexHealth(repo, dbPath);
+    expect(health).toMatchObject({ commitsBehindHead: 2, stale: true });
+    expect(health.reason).toBe('2 commit(s) behind HEAD (max 1)');
+    expect(health.indexedRevision).toMatch(/^[0-9a-f]{40}$/);
   });
 });

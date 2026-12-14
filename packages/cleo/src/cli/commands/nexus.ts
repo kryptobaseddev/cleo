@@ -19,12 +19,16 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import {
   ExitCode,
+  type GraphIndexFreshness,
   type NexusProjectsCleanResult,
   type NexusProjectsStatusResult,
   type NexusTaskSymbolsResult,
 } from '@cleocode/contracts';
 import { getSymbolImpact } from '@cleocode/core/nexus';
-import { runNexusAnalysis } from '@cleocode/core/nexus/analyze-orchestrator.js';
+import {
+  analysisStoreMismatch,
+  runNexusAnalysis,
+} from '@cleocode/core/nexus/analyze-orchestrator.js';
 import {
   type AssessmentFilesRequest,
   parseAssessmentFilesRequest,
@@ -35,11 +39,16 @@ import {
 } from '@cleocode/core/nexus/assessment-projection.js';
 import { exportNexusGraph } from '@cleocode/core/nexus/export.js';
 import {
+  answerFreshness,
   assessNexusFreshnessForQuery,
   assessNexusIndexFreshness,
   discloseNexusFreshness,
   judgeSymbolFiles,
+  type NexusStalePolicy,
+  type NexusStaleRefusal,
   querySymbolFiles,
+  readNexusStalePolicy,
+  staleIndexRefusal,
   withNexusFreshnessMeta,
 } from '@cleocode/core/nexus/freshness.js';
 import { KnowledgeSymbolAmbiguityError } from '@cleocode/core/nexus/knowledge.js';
@@ -48,7 +57,7 @@ import { runNexusWiki } from '@cleocode/core/nexus/wiki-orchestrator.js';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { getCleoStateDir } from '@cleocode/paths';
 import { defineCommand, showUsage } from 'citty';
-import { dispatchFromCli, dispatchRaw } from '../../dispatch/adapters/cli.js';
+import { dispatchFromCli, dispatchRaw, reportRawError } from '../../dispatch/adapters/cli.js';
 import { buildNexusMetaExtensions } from '../../dispatch/nexus-decorator.js';
 import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
 import { getFormatContext, setFormatContext } from '../format-context.js';
@@ -80,6 +89,37 @@ async function appendDeprecationTelemetry(op: string, replacement: string): Prom
  * When a command has its own --json flag, honour it by overriding the
  * singleton so that cliOutput() sees the correct format.
  */
+/**
+ * Refuse a nexus command aimed at another project's path (ADR-090 · T11648):
+ * the code graph is project-scoped, so reading or writing it under a path the
+ * open store does not belong to would attribute one project's index to another.
+ * Shared by `nexus status` and `nexus analyze` (T14153).
+ *
+ * @param verb - The nexus subcommand refusing.
+ * @param repoPath - The path the command was aimed at.
+ * @param name - The error code name.
+ */
+function refuseCrossProjectGraph(
+  verb: 'status' | 'analyze',
+  repoPath: string,
+  name: 'E_NEXUS_CROSS_PROJECT_STATUS' | 'E_NEXUS_CROSS_PROJECT_ANALYZE',
+): void {
+  const [action, subject, describes, attribute] =
+    verb === 'status'
+      ? ['report on', 'the counts', 'always describe the store that is open', 'Reporting them']
+      : ['index', 'an analysis', 'is always written into the store that is open', 'Indexing it'];
+  cliError(
+    `nexus ${verb} cannot ${action} '${repoPath}' from this project.\n` +
+      'The code-intelligence graph is project-scoped (ADR-090 · T11648): one store per ' +
+      `project, and ${subject} ${describes}. ${attribute} ` +
+      `under '${repoPath}' would attribute this project's index to another.`,
+    ExitCode.INVALID_INPUT,
+    { name, fix: `cd ${repoPath} && cleo nexus ${verb}` },
+    { operation: `nexus.${verb}` },
+  );
+  process.exitCode = ExitCode.INVALID_INPUT;
+}
+
 function applyJsonFlag(jsonFlag: boolean | undefined): void {
   if (jsonFlag) {
     setFormatContext({ format: 'json', source: 'flag', quiet: false });
@@ -359,19 +399,7 @@ const statusCommand = defineCommand({
 
     const currentRoot = getProjectRoot();
     if (args.path && path.resolve(repoPath) !== path.resolve(currentRoot)) {
-      cliError(
-        `nexus status cannot report on '${repoPath}' from this project.\n` +
-          'The code-intelligence graph is project-scoped (ADR-090 · T11648): one store per ' +
-          'project, and the counts always describe the store that is open. Reporting them ' +
-          `under '${repoPath}' would attribute this project's index to another.`,
-        ExitCode.INVALID_INPUT,
-        {
-          name: 'E_NEXUS_CROSS_PROJECT_STATUS',
-          fix: `cd ${repoPath} && cleo nexus status`,
-        },
-        { operation: 'nexus.status' },
-      );
-      process.exitCode = ExitCode.INVALID_INPUT;
+      refuseCrossProjectGraph('status', repoPath, 'E_NEXUS_CROSS_PROJECT_STATUS');
       return;
     }
 
@@ -411,6 +439,11 @@ const statusCommand = defineCommand({
           : null;
       const assessment =
         projected && referencePage ? withReferencePage(projected, referencePage) : projected;
+      // T14011: dead registry rows are reported here, with the dry-run that
+      // classifies them; a registry read failure never fails the status.
+      const { summarizeRegistryHealth } = await import('@cleocode/core/nexus/registry');
+      const registry = await summarizeRegistryHealth().catch(() => undefined);
+      const { readReindexOnMergeOutcome } = await import('@cleocode/core/nexus/reindex-on-merge');
       const durationMs = Date.now() - startTime;
 
       cliOutput(
@@ -421,6 +454,9 @@ const statusCommand = defineCommand({
           ...(freshness.status === 'unknown' ? {} : { staleFileCount: freshness.staleFileCount }),
           freshness,
           assessment,
+          ...(registry ? { registry } : {}),
+          // T14010: what the last background reindex after a merge did.
+          reindexOnMerge: readReindexOnMergeOutcome(currentRoot),
         },
         {
           command: 'nexus-status',
@@ -998,14 +1034,8 @@ const clustersCommand = defineCommand({
     const response = await dispatchRaw('query', 'nexus', 'clusters', { projectId, repoPath });
     const durationMs = Date.now() - startTime;
     if (!response.success) {
-      const msg = response.error?.message ?? 'Unknown error';
-      cliError(
-        msg,
-        1,
-        { name: response.error?.code ?? 'E_CLUSTERS_FAILED', details: response.error?.details },
-        { operation: 'nexus.clusters', duration_ms: durationMs },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, { operation: 'nexus.clusters', fallbackCode: 'E_CLUSTERS_FAILED' });
       return;
     }
     cliOutput(response.data as Record<string, unknown>, {
@@ -1044,14 +1074,8 @@ const flowsCommand = defineCommand({
     const response = await dispatchRaw('query', 'nexus', 'flows', { projectId, repoPath });
     const durationMs = Date.now() - startTime;
     if (!response.success) {
-      const msg = response.error?.message ?? 'Unknown error';
-      cliError(
-        msg,
-        1,
-        { name: response.error?.code ?? 'E_FLOWS_FAILED', details: response.error?.details },
-        { operation: 'nexus.flows', duration_ms: durationMs },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, { operation: 'nexus.flows', fallbackCode: 'E_FLOWS_FAILED' });
       return;
     }
     cliOutput(response.data as Record<string, unknown>, {
@@ -1084,6 +1108,12 @@ const contextCommand = defineCommand({
       description: 'Answer from the index as it stands, without an inline refresh (T13523)',
       default: false,
     },
+    'allow-stale': {
+      type: 'boolean',
+      description:
+        'Answer even when the index is more than nexus.freshness.maxCommitsBehind commits behind the checked-out HEAD (T14008)',
+      default: false,
+    },
   },
   async run({ args }) {
     applyJsonFlag(args.json as boolean | undefined);
@@ -1102,18 +1132,26 @@ const contextCommand = defineCommand({
       limit,
       content: showContent,
       ...(negatedFlag(args, 'refresh') ? { noRefresh: true } : {}),
+      ...(args['allow-stale'] ? { allowStale: true } : {}),
       _legacyAliasFor: 'cleo graph context',
     });
     const durationMs = Date.now() - startTime;
     if (!response.success) {
       const msg = response.error?.message ?? 'Unknown error';
+      // T14008: a stale index refuses with its own exit code and the reindex command.
+      const exitCode =
+        response.error?.code === 'E_NEXUS_INDEX_STALE' ? ExitCode.NEXUS_INDEX_STALE : 1;
       cliError(
         msg,
-        1,
-        { name: response.error?.code ?? 'E_CONTEXT_FAILED', details: response.error?.details },
+        exitCode,
+        {
+          name: response.error?.code ?? 'E_CONTEXT_FAILED',
+          details: response.error?.details,
+          ...(response.error?.fix ? { fix: response.error.fix } : {}),
+        },
         { operation: 'nexus.context', duration_ms: durationMs },
       );
-      process.exitCode = 1;
+      process.exitCode = exitCode;
       return;
     }
     const result = response.data as { matchCount: number; results: unknown[] };
@@ -1136,6 +1174,17 @@ const contextCommand = defineCommand({
   },
 });
 
+/** Report a graph answer refused as stale (T14008): exit 111 with the reindex command. */
+function refuseStaleImpact(refusal: NexusStaleRefusal, startTime: number): void {
+  cliError(
+    refusal.message,
+    ExitCode.NEXUS_INDEX_STALE,
+    { name: refusal.code, fix: refusal.fix, details: { ...refusal.details } },
+    { operation: 'nexus.impact', duration_ms: Date.now() - startTime },
+  );
+  process.exitCode = ExitCode.NEXUS_INDEX_STALE;
+}
+
 /** cleo nexus impact — show blast radius for a code symbol */
 const impactCommand = defineCommand({
   meta: {
@@ -1152,9 +1201,21 @@ const impactCommand = defineCommand({
     },
     depth: { type: 'string', description: 'Maximum traversal depth (default: 3)', default: '3' },
     why: { type: 'boolean', description: 'Append reasons[] path-strings for each affected symbol' },
+    'coverage-detail': {
+      type: 'boolean',
+      description:
+        'Return every coverage reason and limitation, including files outside this answer (default: a bounded sample with counts) (T14365)',
+      default: false,
+    },
     'no-refresh': {
       type: 'boolean',
       description: 'Answer from the index as it stands, without an inline refresh (T13523)',
+      default: false,
+    },
+    'allow-stale': {
+      type: 'boolean',
+      description:
+        'Answer even when the index is more than nexus.freshness.maxCommitsBehind commits behind the checked-out HEAD (T14008)',
       default: false,
     },
   },
@@ -1167,29 +1228,62 @@ const impactCommand = defineCommand({
     const projectId = await resolveNexusQueryProjectId(repoPath, projectIdOverride);
     const maxDepth = Math.min(parseInt(args.depth as string, 10), 5);
     const symbolName = args.symbol as string;
+    let stalePolicy: NexusStalePolicy | undefined;
+    let staleAssessment: GraphIndexFreshness | undefined;
+    /** Refuse when the target is missing from a stale index (T14008); true when refused. */
+    const refusedAsMissing = (): boolean => {
+      if (!stalePolicy || !staleAssessment) return false;
+      const missing = staleIndexRefusal(staleAssessment, stalePolicy, {
+        projectRoot: repoPath,
+        targetMissing: true,
+      });
+      if (missing) refuseStaleImpact(missing, startTime);
+      return missing !== null;
+    };
     try {
       // T12316: disclose how current the graph behind this answer is.
       const assessment = await assessNexusFreshnessForQuery(repoPath, {
         refresh: !negatedFlag(args, 'refresh'),
       });
+      // T14008: an index too far behind the base branch answers nothing.
+      stalePolicy = await readNexusStalePolicy(repoPath, { allowStale: !!args['allow-stale'] });
+      staleAssessment = assessment.freshness;
+      const tooStale = staleIndexRefusal(assessment.freshness, stalePolicy, {
+        projectRoot: repoPath,
+      });
+      if (tooStale) {
+        refuseStaleImpact(tooStale, startTime);
+        return;
+      }
       const result = await getSymbolImpact(symbolName, projectId, repoPath, {
         maxDepth,
         why: whyFlag,
+        coverageDetail: !!args['coverage-detail'],
       });
+      // T13922: a symbol absent from a stale index is not "no impact".
+      if (result.targetNodeId === null && refusedAsMissing()) return;
       const freshness = judgeSymbolFiles(assessment, querySymbolFiles(result));
       discloseNexusFreshness('nexus impact', freshness);
       const durationMs = Date.now() - startTime;
-      cliOutput({ ...result, _symbolName: symbolName, _why: whyFlag } as Record<string, unknown>, {
-        command: 'nexus-impact',
-        operation: 'nexus.impact',
-        extensions: withNexusFreshnessMeta(
-          {
-            duration_ms: durationMs,
-            ...buildNexusMetaExtensions('impact', { symbol: symbolName, projectId }),
-          },
-          freshness,
-        ),
-      });
+      cliOutput(
+        {
+          ...result,
+          freshness: answerFreshness(freshness),
+          _symbolName: symbolName,
+          _why: whyFlag,
+        } as Record<string, unknown>,
+        {
+          command: 'nexus-impact',
+          operation: 'nexus.impact',
+          extensions: withNexusFreshnessMeta(
+            {
+              duration_ms: durationMs,
+              ...buildNexusMetaExtensions('impact', { symbol: symbolName, projectId }),
+            },
+            freshness,
+          ),
+        },
+      );
     } catch (err) {
       const code =
         err instanceof Error && 'code' in err ? (err as { code?: string }).code : undefined;
@@ -1210,6 +1304,7 @@ const impactCommand = defineCommand({
         return;
       }
       if (code === 'E_NOT_FOUND') {
+        if (refusedAsMissing()) return;
         cliError(
           msg,
           4,
@@ -1227,6 +1322,131 @@ const impactCommand = defineCommand({
       );
       process.exitCode = 1;
     }
+  },
+});
+
+/**
+ * cleo nexus affected — the test files, vitest projects and symbols a change
+ * reaches through the static import graph (T14366). Reads the checkout, not
+ * the NEXUS index, so it never answers from a stale graph; `mode: full` names
+ * why only a package-level or full run speaks for the change.
+ */
+const affectedCommand = defineCommand({
+  meta: {
+    name: 'affected',
+    description:
+      'Test files, vitest projects and symbols a change reaches through the static import graph (mode full with a reason when it cannot speak)',
+  },
+  args: {
+    base: { type: 'string', description: "Ref to diff against (default: origin's default branch)" },
+    json: { type: 'boolean', description: 'Output result as JSON (LAFS envelope format)' },
+  },
+  async run({ args }) {
+    applyJsonFlag(args.json as boolean | undefined);
+    const { affectedTestReport } = await import('@cleocode/core/tasks/affected-tests.js');
+    const report = await affectedTestReport(getProjectRoot(), args.base as string | undefined);
+    cliOutput({ ...report }, { command: 'nexus-affected', operation: 'nexus.affected' });
+  },
+});
+
+/**
+ * cleo nexus reindex-on-merge — the opt-in background reindex the CLEO
+ * `post-merge` hook starts (T14010). Base branch only, one at a time per
+ * project, through `cleo run` admission; the outcome shows in `nexus status`.
+ */
+const reindexOnMergeCommand = defineCommand({
+  meta: {
+    name: 'reindex-on-merge',
+    description:
+      'Reindex after a merge into the base branch (run by the post-merge hook). Off until --enable',
+  },
+  args: {
+    json: { type: 'boolean', description: 'Output result as JSON (LAFS envelope format)' },
+    enable: {
+      type: 'boolean',
+      description:
+        'Turn it on: set nexus.reindexOnMerge.enabled and the git marker the post-merge hook checks',
+    },
+    disable: { type: 'boolean', description: 'Turn it off (config and git marker)' },
+  },
+  async run({ args }) {
+    applyJsonFlag(args.json as boolean | undefined);
+    const { runReindexOnMerge, setReindexOnMerge } = await import(
+      '@cleocode/core/nexus/reindex-on-merge'
+    );
+    if (args.enable || args.disable) {
+      await setReindexOnMerge(getProjectRoot(), !!args.enable);
+      cliOutput(
+        { reindexOnMerge: !!args.enable },
+        { command: 'nexus-reindex-on-merge', operation: 'nexus.reindex-on-merge' },
+      );
+      return;
+    }
+    const outcome = await runReindexOnMerge(getProjectRoot());
+    cliOutput(
+      { ...outcome },
+      {
+        command: 'nexus-reindex-on-merge',
+        operation: 'nexus.reindex-on-merge',
+      },
+    );
+  },
+});
+
+/**
+ * cleo nexus auto-reindex — the detached incremental refresh the CLEO `post-*`
+ * git hooks start (T12349). One at a time per project; a burst coalesces.
+ */
+const autoReindexCommand = defineCommand({
+  meta: {
+    name: 'auto-reindex',
+    description:
+      'Incremental reindex after a commit, merge, checkout or rewrite (run detached by the git hooks); a burst coalesces into one pass',
+  },
+  args: {
+    json: { type: 'boolean', description: 'Output result as JSON (LAFS envelope format)' },
+  },
+  async run({ args }) {
+    applyJsonFlag(args.json as boolean | undefined);
+    const { runNexusAutoReindex } = await import('@cleocode/core/nexus/reindex-on-merge');
+    const outcome = await runNexusAutoReindex(getProjectRoot());
+    cliOutput({ ...outcome }, { command: 'nexus-auto-reindex', operation: 'nexus.auto-reindex' });
+  },
+});
+
+/** One `cleo nexus hooks` verb: install (enabled) or uninstall. */
+function makeNexusHooksVerbCommand(name: 'install' | 'uninstall', description: string) {
+  return defineCommand({
+    meta: { name, description },
+    args: {
+      json: { type: 'boolean', description: 'Output result as JSON (LAFS envelope format)' },
+    },
+    async run({ args }) {
+      applyJsonFlag(args.json as boolean | undefined);
+      const { setNexusHooks } = await import('@cleocode/core/nexus/reindex-on-merge');
+      const result = await setNexusHooks(getProjectRoot(), name === 'install');
+      cliOutput(result, { command: 'nexus-hooks', operation: `nexus.hooks.${name}` });
+      if (result.skipped.length > 0) process.exitCode = 1;
+    },
+  });
+}
+
+/** cleo nexus hooks install|uninstall — the git hooks that keep the index current (T12349). */
+const hooksCommand = defineCommand({
+  meta: {
+    name: 'hooks',
+    description:
+      'Git hooks that keep the index current (on by default via cleo init/upgrade): install or uninstall',
+  },
+  subCommands: {
+    install: makeNexusHooksVerbCommand(
+      'install',
+      'Turn the refresh on and install the post-commit/checkout/rewrite hooks, chaining any existing hook (idempotent)',
+    ),
+    uninstall: makeNexusHooksVerbCommand(
+      'uninstall',
+      'Turn the refresh off (init/upgrade respect it) and restore each previous hook exactly',
+    ),
   },
 });
 
@@ -1283,6 +1503,12 @@ const analyzeCommand = defineCommand({
       humanWarn(
         '[nexus] --incremental is deprecated and has no effect: incremental is the default.',
       );
+    // T14153: the graph is written into the store resolveCleoDir(repoPath) opens;
+    // refuse when that is not repoPath's own project store.
+    if (analysisStoreMismatch(repoPath) !== null) {
+      refuseCrossProjectGraph('analyze', repoPath, 'E_NEXUS_CROSS_PROJECT_ANALYZE');
+      return;
+    }
     humanInfo(`[nexus] Analyzing: ${repoPath}${full ? ' (full rebuild)' : ''}`);
     humanInfo('[nexus] Staging replacement graph; current index remains available...');
 
@@ -1603,7 +1829,8 @@ const projectsCleanCommand = defineCommand({
     },
     unhealthy: {
       type: 'boolean',
-      description: 'Also match rows where health_status is "unhealthy"',
+      description:
+        'Also match rows recorded unreachable whose path no longer answers (moved or unreadable rows are kept)',
     },
     'never-indexed': {
       type: 'boolean',
@@ -1689,6 +1916,7 @@ const projectsCleanCommand = defineCommand({
             ...(preview.relocated ? { relocated: preview.relocated } : {}),
             ...(preview.unreadable ? { unreadable: preview.unreadable } : {}),
             ...(preview.idMismatch ? { idMismatch: preview.idMismatch } : {}),
+            ...(preview.otherHost ? { otherHost: preview.otherHost } : {}),
           },
           {
             command: 'nexus-projects-clean-preview',
@@ -1712,6 +1940,7 @@ const projectsCleanCommand = defineCommand({
             ...(preview.relocated ? { relocated: preview.relocated } : {}),
             ...(preview.unreadable ? { unreadable: preview.unreadable } : {}),
             ...(preview.idMismatch ? { idMismatch: preview.idMismatch } : {}),
+            ...(preview.otherHost ? { otherHost: preview.otherHost } : {}),
           },
           {
             command: 'nexus-projects-clean',
@@ -1781,6 +2010,7 @@ const projectsCleanCommand = defineCommand({
           ...(result.relocated ? { relocated: result.relocated } : {}),
           ...(result.unreadable ? { unreadable: result.unreadable } : {}),
           ...(result.idMismatch ? { idMismatch: result.idMismatch } : {}),
+          ...(result.otherHost ? { otherHost: result.otherHost } : {}),
         },
         {
           command: 'nexus-projects-clean',
@@ -2196,6 +2426,11 @@ const queryCommand = defineCommand({
       params,
     });
     const durationMs = Date.now() - startTime;
+    if (!response.success && response.error?.code === 'E_NEXUS_INDEX_STALE') {
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, { operation: 'nexus.query-cte' });
+      return;
+    }
     if (!response.success) {
       const code = response.error?.code;
       const msg = response.error?.message ?? 'Unknown error';
@@ -2275,14 +2510,11 @@ const routeMapCommand = defineCommand({
     const response = await dispatchRaw('query', 'nexus', 'route-map', { projectId });
     const durationMs = Date.now() - startTime;
     if (!response.success) {
-      const msg = response.error?.message ?? 'Unknown error';
-      cliError(
-        msg,
-        1,
-        { name: response.error?.code ?? 'E_ROUTE_MAP_FAILED', details: response.error?.details },
-        { operation: 'nexus.route-map', duration_ms: durationMs },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, {
+        operation: 'nexus.route-map',
+        fallbackCode: 'E_ROUTE_MAP_FAILED',
+      });
       return;
     }
     cliOutput(
@@ -2335,14 +2567,11 @@ const shapeCheckCommand = defineCommand({
     const response = await dispatchRaw('query', 'nexus', 'shape-check', { routeSymbol, projectId });
     const durationMs = Date.now() - startTime;
     if (!response.success) {
-      const msg = response.error?.message ?? 'Unknown error';
-      cliError(
-        msg,
-        1,
-        { name: response.error?.code ?? 'E_SHAPE_CHECK_FAILED', details: response.error?.details },
-        { operation: 'nexus.shape-check', duration_ms: durationMs },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, {
+        operation: 'nexus.shape-check',
+        fallbackCode: 'E_SHAPE_CHECK_FAILED',
+      });
       return;
     }
     cliOutput(
@@ -2373,7 +2602,7 @@ const fullContextCommand = defineCommand({
   meta: {
     name: 'full-context',
     description:
-      'Show full Living Brain context for a symbol: NEXUS callers/callees, BRAIN memories, TASKS, sentient proposals, conduit threads',
+      'Show full Living Brain context for a symbol: NEXUS callers/callees, BRAIN memories, TASKS, sentient proposals',
   },
   args: {
     symbol: {
@@ -2392,13 +2621,11 @@ const fullContextCommand = defineCommand({
     const symbolId = args.symbol as string;
     const response = await dispatchRaw('query', 'nexus', 'full-context', { symbol: symbolId });
     if (!response.success) {
-      cliError(
-        response.error?.message ?? 'Unknown error',
-        1,
-        { name: response.error?.code ?? 'E_FULL_CONTEXT_FAILED', details: response.error?.details },
-        { operation: 'nexus.full-context' },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, {
+        operation: 'nexus.full-context',
+        fallbackCode: 'E_FULL_CONTEXT_FAILED',
+      });
       return;
     }
     const durationMs = Date.now() - startTime;
@@ -2438,16 +2665,11 @@ const taskFootprintCommand = defineCommand({
     const taskId = args.taskId as string;
     const response = await dispatchRaw('query', 'nexus', 'task-footprint', { taskId });
     if (!response.success) {
-      cliError(
-        response.error?.message ?? 'Unknown error',
-        1,
-        {
-          name: response.error?.code ?? 'E_TASK_FOOTPRINT_FAILED',
-          details: response.error?.details,
-        },
-        { operation: 'nexus.task-footprint' },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, {
+        operation: 'nexus.task-footprint',
+        fallbackCode: 'E_TASK_FOOTPRINT_FAILED',
+      });
       return;
     }
     const durationMs = Date.now() - startTime;
@@ -2487,16 +2709,11 @@ const brainAnchorsCommand = defineCommand({
     const entryId = args.entryId as string;
     const response = await dispatchRaw('query', 'nexus', 'brain-anchors', { entryId });
     if (!response.success) {
-      cliError(
-        response.error?.message ?? 'Unknown error',
-        1,
-        {
-          name: response.error?.code ?? 'E_BRAIN_ANCHORS_FAILED',
-          details: response.error?.details,
-        },
-        { operation: 'nexus.brain-anchors' },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, {
+        operation: 'nexus.brain-anchors',
+        fallbackCode: 'E_BRAIN_ANCHORS_FAILED',
+      });
       return;
     }
     const durationMs = Date.now() - startTime;
@@ -2540,13 +2757,8 @@ const whyCommand = defineCommand({
     const symbolId = args.symbol as string;
     const response = await dispatchRaw('query', 'nexus', 'why', { symbol: symbolId });
     if (!response.success) {
-      cliError(
-        response.error?.message ?? 'Unknown error',
-        1,
-        { name: response.error?.code ?? 'E_WHY_FAILED', details: response.error?.details },
-        { operation: 'nexus.why' },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, { operation: 'nexus.why', fallbackCode: 'E_WHY_FAILED' });
       return;
     }
     const durationMs = Date.now() - startTime;
@@ -2586,13 +2798,11 @@ const impactFullCommand = defineCommand({
     const symbolId = args.symbol as string;
     const response = await dispatchRaw('query', 'nexus', 'impact-full', { symbol: symbolId });
     if (!response.success) {
-      cliError(
-        response.error?.message ?? 'Unknown error',
-        1,
-        { name: response.error?.code ?? 'E_IMPACT_FULL_FAILED', details: response.error?.details },
-        { operation: 'nexus.impact-full' },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, {
+        operation: 'nexus.impact-full',
+        fallbackCode: 'E_IMPACT_FULL_FAILED',
+      });
       return;
     }
     const durationMs = Date.now() - startTime;
@@ -2601,59 +2811,6 @@ const impactFullCommand = defineCommand({
       {
         command: 'nexus-impact-full',
         operation: 'nexus.impact-full',
-        extensions: { duration_ms: durationMs },
-        responseMeta: response.meta,
-      },
-    );
-  },
-});
-
-// ---------------------------------------------------------------------------
-// T1071 — conduit-scan: link conduit messages to nexus symbols
-// ---------------------------------------------------------------------------
-
-/**
- * cleo nexus conduit-scan — Scan conduit messages and link them to nexus symbols.
- *
- * Writes `conduit_mentions_symbol` edges to brain_page_edges (idempotent).
- * Gracefully no-ops when conduit.db or nexus.db is absent.
- *
- * @task T1071
- * @epic T1042
- */
-const conduitScanCommand = defineCommand({
-  meta: {
-    name: 'conduit-scan',
-    description:
-      'Scan conduit messages for symbol mentions and link them to nexus nodes (conduit_mentions_symbol edges)',
-  },
-  args: {
-    json: {
-      type: 'boolean',
-      description: 'Output result as JSON (LAFS envelope format)',
-    },
-  },
-  async run({ args }) {
-    applyJsonFlag(args.json as boolean | undefined);
-    const startTime = Date.now();
-    const response = await dispatchRaw('mutate', 'nexus', 'conduit-scan', {});
-    const durationMs = Date.now() - startTime;
-    if (!response.success) {
-      const msg = response.error?.message ?? 'Unknown error';
-      cliError(
-        msg,
-        1,
-        { name: response.error?.code ?? 'E_CONDUIT_SCAN_FAILED', details: response.error?.details },
-        { operation: 'nexus.conduit-scan', duration_ms: durationMs },
-      );
-      process.exitCode = 1;
-      return;
-    }
-    cliOutput(
-      { ...((response.data as Record<string, unknown>) ?? {}), _durationMs: durationMs },
-      {
-        command: 'nexus-conduit-scan',
-        operation: 'nexus.conduit-scan',
         extensions: { duration_ms: durationMs },
         responseMeta: response.meta,
       },
@@ -2696,14 +2853,11 @@ const taskSymbolsCommand = defineCommand({
     const response = await dispatchRaw('query', 'nexus', 'task-symbols', { taskId });
     const durationMs = Date.now() - startTime;
     if (!response.success) {
-      const msg = response.error?.message ?? 'Unknown error';
-      cliError(
-        msg,
-        1,
-        { name: response.error?.code ?? 'E_TASK_SYMBOLS_FAILED', details: response.error?.details },
-        { operation: 'nexus.task-symbols', duration_ms: durationMs },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, {
+        operation: 'nexus.task-symbols',
+        fallbackCode: 'E_TASK_SYMBOLS_FAILED',
+      });
       return;
     }
     const data = response.data as NexusTaskSymbolsResult;
@@ -3088,13 +3242,11 @@ const hotPathsCommand = defineCommand({
     const response = await dispatchRaw('query', 'nexus', 'hot-paths', { limit });
     const durationMs = Date.now() - startTime;
     if (!response.success) {
-      cliError(
-        response.error?.message ?? 'Unknown error',
-        1,
-        { name: response.error?.code ?? 'E_HOT_PATHS_FAILED', details: response.error?.details },
-        { operation: 'nexus.hot-paths', duration_ms: durationMs },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, {
+        operation: 'nexus.hot-paths',
+        fallbackCode: 'E_HOT_PATHS_FAILED',
+      });
       return;
     }
     cliOutput(response.data as Record<string, unknown>, {
@@ -3140,13 +3292,11 @@ const hotNodesCommand = defineCommand({
     const response = await dispatchRaw('query', 'nexus', 'hot-nodes', { limit });
     const durationMs = Date.now() - startTime;
     if (!response.success) {
-      cliError(
-        response.error?.message ?? 'Unknown error',
-        1,
-        { name: response.error?.code ?? 'E_HOT_NODES_FAILED', details: response.error?.details },
-        { operation: 'nexus.hot-nodes', duration_ms: durationMs },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, {
+        operation: 'nexus.hot-nodes',
+        fallbackCode: 'E_HOT_NODES_FAILED',
+      });
       return;
     }
     cliOutput(response.data as Record<string, unknown>, {
@@ -3193,13 +3343,11 @@ const coldSymbolsCommand = defineCommand({
     const response = await dispatchRaw('query', 'nexus', 'cold-symbols', { days: thresholdDays });
     const durationMs = Date.now() - startTime;
     if (!response.success) {
-      cliError(
-        response.error?.message ?? 'Unknown error',
-        1,
-        { name: response.error?.code ?? 'E_COLD_SYMBOLS_FAILED', details: response.error?.details },
-        { operation: 'nexus.cold-symbols', duration_ms: durationMs },
-      );
-      process.exitCode = 1;
+      // T14008: the shared path keeps exit 111 and the reindex fix for a stale index.
+      reportRawError(response, {
+        operation: 'nexus.cold-symbols',
+        fallbackCode: 'E_COLD_SYMBOLS_FAILED',
+      });
       return;
     }
     cliOutput(response.data as Record<string, unknown>, {
@@ -3349,6 +3497,10 @@ export const nexusCommand = defineCommand({
     context: contextCommand,
     impact: impactCommand,
     analyze: analyzeCommand,
+    'reindex-on-merge': reindexOnMergeCommand,
+    affected: affectedCommand,
+    'auto-reindex': autoReindexCommand,
+    hooks: hooksCommand,
     query: queryCommand,
     projects: projectsCommand,
     'refresh-bridge': refreshBridgeCommand,
@@ -3361,8 +3513,6 @@ export const nexusCommand = defineCommand({
     'brain-anchors': brainAnchorsCommand,
     why: whyCommand,
     'impact-full': impactFullCommand,
-    // T1071 — conduit scan
-    'conduit-scan': conduitScanCommand,
     // T1067 — task symbols
     'task-symbols': taskSymbolsCommand,
     // T1058 — code symbol search

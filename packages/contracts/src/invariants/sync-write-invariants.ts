@@ -245,7 +245,7 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
     ['tasks_session_handoff_entries'],
     ['trg_tasks_session_handoff_no_update'],
     ['H2'],
-    'handoff entries are never updated',
+    'handoff entries are never updated, and one session has one (the natural uid over the session merges a peer’s; T13777)',
   ),
   trigger(
     'task.claim.lease-iso',
@@ -338,7 +338,7 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
     'derived.mirrors',
     'PAC-07',
     'T12928',
-    ['tasks_task_labels', 'brain_sticky_tags', 'docs_wikilinks', 'tasks_tasks'],
+    ['tasks_task_labels', 'brain_sticky_tags', 'tasks_tasks'],
     ['owning rows whose JSON or junction changed'],
     'junction tables equal their JSON source',
   ),
@@ -490,7 +490,6 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
       ['status'],
       ['PB-1', 'PB-4', 'PB-7', 'P33'],
       'an approval goes pending→decided once',
-      ['tasks_playbook_approvals', 'playbook_approvals'],
     ),
   ),
   implemented(
@@ -501,6 +500,8 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
       ['lifecycle_status'],
       ['D04', 'D05', 'D31', 'D32', 'D39', 'D50'],
       'superseded is sticky; lifecycle transitions follow a matrix',
+      // T14288: the doc's identity row mirrors the metadata under the same rule.
+      ['docs_attachments', 'conduit_attachments'],
     ),
   ),
   // T13354 (D11165) — CleoDocs re-keyed history family; the typed merge rules
@@ -548,15 +549,55 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
       'the projection keeps the max-HLC head; a losing concurrent head is recorded (conflict_count/last_conflict_json), never silently shadowed',
   },
   // T13355 — the docs write path adopts a legacy doc into the conduit family
-  // once (identity shell keyed by the immutable uid); the read-back guard is
-  // a local write-confirmation, not a merge rule.
+  // once (identity shell keyed by the immutable uid). T13586: the rule is
+  // about id minting across replicas, so it is identity-layer — the shell's
+  // uid and birth_fp derive from the legacy doc, not the adopting device.
   {
     id: 'docs.doc.adopt-once',
-    class: 'not-sync-relevant',
+    class: 'identity-layer',
     tables: ['conduit_attachments'],
     sites: [],
     reason:
-      'adopting a legacy doc inserts one immutable-uid identity shell; losing the write is refused loudly at the writer, not merged',
+      'two devices adopting one legacy doc must mint one uid: the shell takes the legacy birth and sentinel facts, so (uid, birth_fp) converge and receive places the peer copy as a duplicate; a lost local write is refused loudly at the writer',
+  },
+  // T13360 — the legacy docs import mints natural uids (the doc over its
+  // slug, the receipt over its slug), so a re-run or a second device's import
+  // is an ON CONFLICT no-op. Tagged at the accessors since T13360; registered
+  // by T14288, which touched the import.
+  {
+    id: 'docs.docs-migration.idempotent-import',
+    class: 'identity-layer',
+    tables: ['conduit_attachments', 'conduit_doc_migration_ledger'],
+    sites: [],
+    reason:
+      'the docs migration imports each legacy doc once: natural uids over the slug make a re-run a verified no-op, and receipts are never updated or deleted',
+  },
+  // T14118 — a slug is an alias, not an identity: renaming one moves the
+  // live slug on the registry row and the conduit identity row together and
+  // records the old slug in the append-only alias table.
+  {
+    id: 'docs.slug.rename-keeps-alias',
+    class: 'identity-layer',
+    tables: [
+      'docs_attachments',
+      'conduit_attachments',
+      'docs_wikilinks',
+      'conduit_doc_slug_aliases',
+    ],
+    sites: [],
+    reason:
+      'a rename moves the live slug on docs_attachments and conduit_attachments in one transaction and records the old slug as an alias of the immutable doc uid, so every replica resolves the old and the new slug to one doc',
+  },
+  // T14565 — a supersession names the doc, not the registry row of one of its
+  // versions: when a docs update (or its modernize undo) moves the slug onto
+  // another row, the supersedes / superseded_by pointers move with it.
+  {
+    id: 'docs.supersession.follows-slug',
+    class: 'identity-layer',
+    tables: ['docs_attachments', 'conduit_attachments'],
+    sites: [],
+    reason:
+      'supersedes and superseded_by name registry rows, and a docs update moves the slug to another row: the row taking the slug takes the pointers and every row naming the old one is re-pointed in the same transaction, then the identity rows are mirrored, so every replica keeps resolving a superseded doc to its successor',
   },
   // T13359 (D11165) — decisions-vs-ADRs link table; the natural composite key
   // makes identical links merge to one row, and the revoke is a one-way latch.

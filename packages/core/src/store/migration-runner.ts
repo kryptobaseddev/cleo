@@ -26,7 +26,8 @@
  * - **Recovery kept.** A duplicate-column or table-exists error re-runs
  *   `reconcileJournal` once and retries, as `migrateWithRetry` does; a BUSY
  *   error retries the whole bracket with backoff, never mid-bracket.
- * - **Hooks (D4, NEW-8).** `beforeMigrations` runs before the first bracket
+ * - **Hooks (D4, NEW-8).** `beforePendingMigrations` runs first, with the
+ *   pending files (the pre-migration snapshot, T14268); `beforeMigrations` runs before the first bracket
  *   (the sealer's pending work and the repair diff for suspect tables, S3);
  *   `suspendCapture` / `reinstallCapture` run inside each bracket around the
  *   statements (the capture triggers, S2); `afterMigration` runs after each
@@ -52,8 +53,12 @@ import { readMigrationFilesCached } from './migration-files.js';
 import {
   isDuplicateColumnError,
   isTableAlreadyExistsError,
+  JOURNAL_HASH_UNIQUE_INDEX,
+  journalHasDuplicateHashes,
+  lineageFullyJournaled,
   reconcileJournal,
   sanitizeMigrationStatements,
+  tableExists,
 } from './migration-manager.js';
 import { isSqliteBusy } from './with-retry.js';
 import { assertNoPendingMigrationsForWorktreeBuild } from './worktree-build-guard.js';
@@ -70,6 +75,12 @@ const BUSY_MAX_DELAY_MS = 2000;
 
 /** Optional work around the brackets (D4 ordering). */
 export interface MigrationBracketHooks {
+  /**
+   * Before the first bracket and before {@link beforeMigrations}, outside any
+   * transaction, with the lineage's pending files: the pre-migration snapshot
+   * (T14268). A throw refuses the migration: nothing has been written.
+   */
+  beforePendingMigrations?(db: DatabaseSync, pending: readonly MigrationMeta[]): void;
   /** Before the first bracket: seal pending captures, repair suspect tables (S3). */
   beforeMigrations?(db: DatabaseSync): void;
   /** Inside each bracket, before the statements: drop the capture triggers (S2). */
@@ -127,6 +138,25 @@ export interface MigrationRunReport {
   readonly applied: string[];
   /** Names of the files that ran with `foreign_keys = OFF` (rebuilds). */
   readonly rebuilds: string[];
+}
+
+/**
+ * A pending migration set with data DML could not be snapshotted first, so it
+ * was not run (T14268). Nothing was written.
+ */
+export class MigrationSnapshotRequiredError extends Error {
+  readonly code = 'E_MIGRATION_SNAPSHOT_REQUIRED';
+
+  constructor(
+    readonly migrations: readonly string[],
+    reason: string,
+  ) {
+    super(
+      `Refusing to run ${migrations.length} pending migration(s) with data DML (${migrations.join(', ')}) ` +
+        `without a pre-migration snapshot: ${reason}`,
+    );
+    this.name = 'MigrationSnapshotRequiredError';
+  }
 }
 
 /** A migration file that introduced a foreign-key violation (rolled back). */
@@ -277,6 +307,20 @@ export function dmlTables(statements: readonly string[]): string[] {
     }
   }
   return [...out].sort();
+}
+
+/**
+ * Whether a pending migration set changes data, not only schema (T14268): any
+ * file with a statement {@link dmlTables} finds (INSERT, REPLACE, UPDATE or
+ * DELETE), which includes a table rebuild's copy into `__new_<table>`. Such a
+ * set never runs without a pre-migration snapshot; a schema-only set only
+ * warns when the snapshot fails.
+ *
+ * @param pending - The pending migration files.
+ * @returns `true` when any file has data DML.
+ */
+export function pendingHasDataDml(pending: readonly MigrationMeta[]): boolean {
+  return pending.some((m) => dmlTables(m.sql).length > 0);
 }
 
 function listTables(db: DatabaseSync): string[] {
@@ -535,6 +579,49 @@ function journalRows(nativeDb: DatabaseSync): JournalRow[] {
 }
 
 /**
+ * Whether a lineage needs no schema work on this store (T14210), decided by a
+ * read from the sources the schema pass uses. Conservative: any doubt answers
+ * false.
+ *
+ * - The journal exists in drizzle's v1 format (a `name` column), so neither
+ *   `upgradeSharedJournalFormat` nor drizzle's `upgradeSyncIfNeeded` writes.
+ * - Its hash-unique index exists and no hash repeats, so
+ *   `ensureJournalHashUnique` writes nothing.
+ * - Every local migration is journaled by hash ({@link lineageFullyJournaled}),
+ *   so `reconcileJournal`'s Scenarios 1, 2B, 3 and 4 have nothing to do (orphans
+ *   with every local hash present are Sub-case A, which writes nothing).
+ * - Drizzle's own `getMigrationsToRun` over the same journal rows finds nothing
+ *   pending, the set {@link runBracketedMigrations} and drizzle's migrate apply.
+ *
+ * @param nativeDb - The store.
+ * @param migrationsFolder - The lineage folder.
+ * @returns True when the lineage is at head.
+ * @task T14210
+ */
+export function lineageAtHead(nativeDb: DatabaseSync, migrationsFolder: string): boolean {
+  if (!tableExists(nativeDb, MIGRATIONS_TABLE)) return false;
+  const columns = new Set(
+    (
+      nativeDb.prepare(`PRAGMA main.table_info("${MIGRATIONS_TABLE}")`).all() as Array<{
+        name: string;
+      }>
+    ).map((c) => c.name),
+  );
+  if (!columns.has('name')) return false;
+  const indexed =
+    nativeDb
+      .prepare("SELECT 1 AS found FROM main.sqlite_master WHERE type = 'index' AND name = ?")
+      .get(JOURNAL_HASH_UNIQUE_INDEX) !== undefined;
+  if (!indexed || journalHasDuplicateHashes(nativeDb)) return false;
+  if (!lineageFullyJournaled(nativeDb, migrationsFolder)) return false;
+  const migrations = sanitizeMigrationStatements(readMigrationFilesCached(migrationsFolder));
+  return (
+    getMigrationsToRun({ localMigrations: migrations, dbMigrations: journalRows(nativeDb) })
+      .length === 0
+  );
+}
+
+/**
  * Apply one migration file in its own bracket. Returns whether it ran with
  * foreign keys off.
  */
@@ -633,6 +720,10 @@ export function runBracketedMigrations(
     const raw = readMigrationFilesCached(lineage.folder);
     // T12687: a worktree build never applies its migrations to a foreign store.
     assertNoPendingMigrationsForWorktreeBuild(nativeDb, raw);
+    // T14210: a lineage already at head needs no bracket. The leading bracket
+    // opens BEGIN IMMEDIATE, so running it on every open made every open of a
+    // current store wait behind any other writer.
+    if (lineageAtHead(nativeDb, lineage.folder)) continue;
     const migrations = sanitizeMigrationStatements(raw);
     let reconciledDuplicate = false;
     let reconciledExists = false;
@@ -644,6 +735,7 @@ export function runBracketedMigrations(
       });
       if (pending.length === 0) break;
       if (!hooked) {
+        hooks.beforePendingMigrations?.(nativeDb, pending);
         hooks.beforeMigrations?.(nativeDb);
         hooked = true;
       }

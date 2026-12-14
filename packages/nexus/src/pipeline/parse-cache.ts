@@ -28,7 +28,8 @@ import { createRequire } from 'node:module';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import type { GraphParseCacheEntry } from '@cleocode/contracts';
+import type { GraphParseCacheEntry, ParserExecutionLimits } from '@cleocode/contracts';
+import { DEFAULT_MAX_SOURCE_BYTES, DEFAULT_PARSE_TIMEOUT_MS } from '../code/parser.js';
 import type { CommonExtractionResult } from './parse-loop.js';
 
 /**
@@ -78,6 +79,36 @@ function collectModuleFiles(directory: string, out: string[]): void {
     )
       out.push(full);
   }
+}
+
+/**
+ * The parse-cache identity of an extraction: the extractor build plus the
+ * per-file parser limits that decide whether a file extracts at all (T14016).
+ * A file over `maxSourceBytes`, or slower than `timeoutMs`, fails under tighter
+ * limits, so an entry cached under looser ones must not be reused. The default
+ * limits live in the fingerprinted parser module, so they keep the plain build
+ * fingerprint; `workerHeapMb` is a resource bound, not part of the identity.
+ *
+ * @param extractor - Build fingerprint from {@link computeExtractorFingerprint}.
+ * @param limits - The run's parser limits.
+ * @returns The cache identity, or `null` when the build has no fingerprint.
+ * @example
+ * ```ts
+ * const identity = parseCacheFingerprint(computeExtractorFingerprint(), { maxSourceBytes: 1_000_000 });
+ * ```
+ */
+export function parseCacheFingerprint(
+  extractor: string | null,
+  limits: Pick<ParserExecutionLimits, 'maxSourceBytes' | 'timeoutMs'> = {},
+): string | null {
+  if (extractor === null) return null;
+  const maxSourceBytes = limits.maxSourceBytes ?? DEFAULT_MAX_SOURCE_BYTES;
+  const timeoutMs = limits.timeoutMs ?? DEFAULT_PARSE_TIMEOUT_MS;
+  if (maxSourceBytes === DEFAULT_MAX_SOURCE_BYTES && timeoutMs === DEFAULT_PARSE_TIMEOUT_MS)
+    return extractor;
+  return createHash('sha256')
+    .update(`${extractor}\0maxSourceBytes=${maxSourceBytes}\0timeoutMs=${timeoutMs}`)
+    .digest('hex');
 }
 
 /**
@@ -183,6 +214,48 @@ export function encodeParseCacheEntry(
     generation,
     payload: encodeExtraction(file.extraction),
   };
+}
+
+/** Leading bytes of a payload that records a syntax failure instead of an extraction. */
+const FAILURE_MAGIC = Buffer.from('nexus-parse-failure/v1\0', 'utf8');
+
+/**
+ * Whether a parse failure is a pure function of the file's bytes and the
+ * fingerprinted grammar, so caching it under the content hash is exact (T12350).
+ * Only `E_PARSE_SYNTAX` qualifies: timeouts depend on load, reads on the disk.
+ *
+ * @param reason - Failure reason from a sequential or worker parse.
+ * @returns True when the failure may be served from the parse cache.
+ */
+export function isCacheableParseFailure(reason: string | undefined): reason is string {
+  return reason?.includes('E_PARSE_SYNTAX:') ?? false;
+}
+
+/**
+ * Encode a deterministic parse failure as a parse-cache payload (T12350), so an
+ * unchanged unparseable file is reported again without being re-parsed.
+ *
+ * @param reason - The failure reason to report on every later run.
+ * @returns The failure payload.
+ */
+export function encodeParseFailure(reason: string): Uint8Array {
+  return Buffer.concat([FAILURE_MAGIC, Buffer.from(reason, 'utf8')]);
+}
+
+/**
+ * Read the failure reason a payload from {@link encodeParseFailure} records.
+ *
+ * An extraction payload never matches: its first word is a section length, and
+ * the magic would read as one of about 1.9 GB.
+ *
+ * @param payload - A stored parse-cache payload.
+ * @returns The recorded reason, or `null` for an extraction payload.
+ */
+export function decodeParseFailure(payload: Uint8Array): string | null {
+  const bytes = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength);
+  if (bytes.length < FAILURE_MAGIC.length) return null;
+  if (!bytes.subarray(0, FAILURE_MAGIC.length).equals(FAILURE_MAGIC)) return null;
+  return bytes.subarray(FAILURE_MAGIC.length).toString('utf8');
 }
 
 /** Extraction fields a resolution phase reads one file at a time (T13656). */

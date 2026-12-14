@@ -18,6 +18,14 @@
 
 import type { OperationExecutionContext } from './jobs.js';
 
+/** A push whose pre-push hook takes its own admission, plus temporary-hook cleanup. */
+export interface PreparedGitPushHook {
+  /** Git argv with a temporary hooks directory; the original command is otherwise preserved. */
+  readonly argv: readonly string[];
+  /** Remove the temporary directory after Git exits or fails to start. */
+  readonly release: () => void;
+}
+
 /**
  * Governor arbitration mode. Mirrors the writer-lease mode shape
  * (`writer-lease.ts` {@link LeaseMode}).
@@ -66,6 +74,17 @@ export const RESOURCE_CLASSES: readonly ResourceClass[] = Object.freeze([
 
 /** Error code emitted when an acquire is denied because no slot is available. */
 export const RESOURCE_DEFERRED_CODE = 'E_RESOURCE_DEFERRED' as const;
+
+/**
+ * `cleo run --wait` (and a queued evidence run): memory pressure held the
+ * queue above the refuse line while CLEO itself held nothing, for two notice
+ * intervals. The pressure is another program's, so waiting longer is not a
+ * plan: the verdict names those programs ({@link ExternalPressureDetails}).
+ * Nothing was started.
+ *
+ * @task T14282
+ */
+export const RESOURCE_EXTERNAL_PRESSURE_CODE = 'E_RESOURCE_EXTERNAL_PRESSURE' as const;
 
 /**
  * `cleo run`: the admitted command exited non-zero, was killed by a signal, or
@@ -128,6 +147,41 @@ export interface MemoryPressureReading {
   readonly memAvailableBytes: number | null;
   /** The platform signals in one line (kernel level, swap, compressor, PSI). */
   readonly summary: string;
+  /**
+   * The measurement and threshold that refused admission; absent in older readings.
+   * @defaultValue undefined
+   */
+  readonly refusalReason?: string;
+  /**
+   * The host's largest memory users when the gate refused (T13914), so a wait
+   * names what took the memory, CLEO or not. Absent when not probed.
+   */
+  readonly topConsumers?: MemoryConsumers;
+}
+
+/** One process holding host memory (T13914). */
+export interface MemoryConsumer {
+  /** Process id. */
+  readonly pid: number;
+  /** Command name, as the process table shows it. */
+  readonly command: string;
+  /**
+   * Memory it holds in bytes: on macOS its footprint (`top` MEM: resident plus
+   * compressed and swapped pages, which `ps` RSS leaves out), on Linux its RSS.
+   */
+  readonly footprintBytes: number;
+  /** The project it runs in (its working directory's), when known (T14206). */
+  readonly project?: string;
+}
+
+/** The largest memory users at one moment (T13914). */
+export interface MemoryConsumers {
+  /** When they were probed (epoch ms). */
+  readonly sampledAtMs: number;
+  /** Largest first; empty when the probe failed. */
+  readonly processes: readonly MemoryConsumer[];
+  /** `true` when no probe could list them (the cause is then UNKNOWN). */
+  readonly failed?: boolean;
 }
 
 /**
@@ -149,6 +203,40 @@ export interface ResourceDeferral {
    * than a full budget: the readings behind it (T13127).
    */
   readonly memoryPressure?: MemoryPressureReading;
+}
+
+/**
+ * One process outside CLEO holding the memory behind an
+ * {@link RESOURCE_EXTERNAL_PRESSURE_CODE} verdict.
+ *
+ * @task T14282
+ */
+export interface ExternalPressureProcess {
+  /** Process id. */
+  readonly pid: number;
+  /** Command name, as the process table shows it. */
+  readonly command: string;
+  /** Memory it holds in bytes (macOS footprint, Linux RSS; see {@link MemoryConsumer}). */
+  readonly rssBytes: number;
+  /** The project it runs in, when known. */
+  readonly project?: string;
+}
+
+/**
+ * Why admission gave up on a wait: pressure from processes outside CLEO
+ * ({@link RESOURCE_EXTERNAL_PRESSURE_CODE}).
+ *
+ * @task T14282
+ */
+export interface ExternalPressureDetails {
+  /** The largest memory users outside CLEO, largest first; empty when none could be listed. */
+  readonly topProcesses: readonly ExternalPressureProcess[];
+  /** Always `null`: CLEO cannot say when another program frees its memory. */
+  readonly expectedAdmitAt: null;
+  /** How long the run waited before the verdict. */
+  readonly waitedMs: number;
+  /** The memory gate's readings at the verdict. */
+  readonly memoryPressure: MemoryPressureReading;
 }
 
 /**
@@ -209,6 +297,23 @@ export interface HeavyLeverChange {
 }
 
 /**
+ * A setting from a project file that the heavy-run overlay overrides (T14038),
+ * so a run that behaves differently from the project's own setup says why.
+ */
+export interface ProjectSettingOverride {
+  /** What the project set, e.g. `vitest maxWorkers` or `pnpm workspace-concurrency`. */
+  readonly setting: string;
+  /** The file that sets it, relative to the run's directory. */
+  readonly file: string;
+  /** The project's value. */
+  readonly projectValue: string;
+  /** The overlay variable that overrides it, e.g. `VITEST_MAX_WORKERS`. */
+  readonly variable: string;
+  /** The value the run gets. */
+  readonly appliedValue: string;
+}
+
+/**
  * The resource plan a memory-bound tool (`test`, `build`, and since T13123
  * `typecheck`, `lint`) was spawned with, and why (T13122). Reported by
  * `cleo verify` (on the `tool` evidence atom and in a resource-kill message)
@@ -242,6 +347,11 @@ export interface HeavyToolResourcePlan {
   readonly kept: readonly string[];
   /** `true` when explicit `CLEO_HEAVY_*` overrides put the run over {@link budgetMb}. */
   readonly overBudget: boolean;
+  /**
+   * Settings the project's own files make that the overlay overrides (T14038):
+   * vitest `maxWorkers`, pnpm `workspace-concurrency`. Absent when none.
+   */
+  readonly projectOverrides?: readonly ProjectSettingOverride[];
   /** One line naming the heap and worker count chosen and why. */
   readonly summary: string;
 }

@@ -9,30 +9,29 @@ import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   AcceptanceGate,
-  AcRow,
+  ClosureWaiver,
+  DisposeWorktreeResult,
   KnowledgeCoverage,
   Task,
   TaskRecord,
   TaskRef,
   TaskVerification,
   VerificationGate,
+  WorktreeIntegrationOutcome,
 } from '@cleocode/contracts';
 // safeAppendLog replaced by tx.appendLog inside transaction (T023)
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
-import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
+import { isSettledChild, TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { loadConfig } from '../config.js';
+import { compactKnowledgeCoverage } from '../doctor/knowledge-summary.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
-import { getIvtrState, type IvtrPhase } from '../lifecycle/ivtr-loop.js';
 import { requiresStagedPipeline } from '../lifecycle/kind-requirements.js';
 import { getLogger } from '../logger.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
-import {
-  type AutoCompleteWorktreeResult,
-  maybeAutoCompleteWorktreeForTask,
-} from '../orchestrate/worktree-complete.js';
+import { integrationDisabledReason } from '../orchestrate/worktree-complete.js';
 import { getProjectRoot, resolveOrCwd } from '../paths.js';
 import {
   captureProjectScope,
@@ -56,10 +55,14 @@ import {
   resolveWaivers,
   type UnsatisfiedAc,
 } from './ac-coverage-gate.js';
-import { acItemToText } from './ac-table.js';
+import { type AcCoverageAccessor, completionCoverageAccessor } from './ac-table.js';
+import { assertCancelledChildrenWaived } from './cancelled-child-waiver.js';
+import { closureWaiversOf, waivedPrOf } from './closure-waiver.js';
+import type { MergedCiOutcome } from './complete-ci.js';
 import { buildRollupEvidence, isCoordinationParent } from './coordination-parent.js';
 import { createAcceptanceEnforcement } from './enforcement.js';
-import { revalidateEvidence } from './evidence.js';
+import { epicStageBlockers, stageGateModeFrom, stageGateRemedy } from './epic-enforcement.js';
+import { revalidateEvidence, taskEvidenceKindReport } from './evidence.js';
 import { taskEvidenceAtoms } from './evidence-paths.js';
 import { readAllowCachedGates } from './gate-result-cache.js';
 import {
@@ -72,6 +75,8 @@ import { isTerminalPipelineStage, isValidPipelineStage } from './pipeline-stage.
 import {
   missingRequiredGates as findMissingRequiredGates,
   loadVerificationGatePolicy,
+  requiredGatesFor,
+  type VerificationGatePolicy,
 } from './verification-policy.js';
 
 /**
@@ -123,6 +128,8 @@ export interface CompleteTaskOptions {
    * @task T10509
    */
   waiveReason?: string;
+  /** Who approved the {@link waiveAc} waiver (T14812); recorded in the audit row. */
+  waiveApprovedBy?: string;
   /**
    * Reason for waiving the `E_CANCELLED_CHILD_NO_WAIVER` gate (PM-Core V2
    * design-point 4). When a parent has `cancelled` children, completion is
@@ -161,6 +168,11 @@ export interface CompleteTaskOptions {
    * @task T12503
    */
   expectedUpdatedAt?: string;
+  /**
+   * Skip worktree merging (`cleo complete --no-integrate`). Terminal-task
+   * cleanup still releases locks and removes proven-safe worktrees, keeping branches.
+   */
+  noIntegrate?: boolean;
 }
 
 /**
@@ -198,13 +210,21 @@ export interface CompleteTaskResult {
    * when running in VITEST with no audit layer.
    */
   receipt?: TaskCompletionReceiptSummary;
+  /**
+   * What completion did with the task's worktree branch (T14053). Absent only
+   * when the integration helper could not load.
+   */
+  integration?: WorktreeIntegrationOutcome;
+  /** Terminal-task cleanup receipts; every branch is retained. */
+  worktreeRelease?: DisposeWorktreeResult[];
 }
 
 interface CompletionEnforcement {
   acceptanceMode: 'off' | 'warn' | 'block';
   acceptanceRequiredForPriorities: string[];
   verificationEnabled: boolean;
-  verificationRequiredGates: VerificationGate[];
+  /** Gates per evidence kind; a task's are {@link requiredGatesFor} its kind (T14001). */
+  verificationPolicy: Pick<VerificationGatePolicy, 'requiredGatesByKind'>;
   verificationMaxRounds: number;
   lifecycleMode: 'strict' | 'warn' | 'advisory' | 'none' | 'off';
 }
@@ -221,7 +241,7 @@ async function loadCompletionEnforcement(cwd?: string): Promise<CompletionEnforc
   const acceptanceRequiredForPriorities =
     acceptance?.requiredForPriorities ?? (isTest ? [] : ['critical', 'high', 'medium', 'low']);
   // Shared with `cleo release plan` (T12359) so both agree on what "verified" means.
-  const { enabled: verificationEnabled, requiredGates: verificationRequiredGates } =
+  const { enabled: verificationEnabled, requiredGatesByKind } =
     await loadVerificationGatePolicy(cwd);
   const verificationMaxRounds = verificationCfg?.maxRounds ?? 5;
   const lifecycleMode = config.lifecycle?.mode ?? (isTest ? 'off' : 'strict');
@@ -230,7 +250,7 @@ async function loadCompletionEnforcement(cwd?: string): Promise<CompletionEnforc
     acceptanceMode,
     acceptanceRequiredForPriorities,
     verificationEnabled,
-    verificationRequiredGates,
+    verificationPolicy: { requiredGatesByKind },
     verificationMaxRounds,
     lifecycleMode,
   };
@@ -291,7 +311,6 @@ export async function verifyEpicHasEvidence(task: Task, acc: DataAccessor): Prom
  * @internal
  * @task T10509
  */
-type AcCoverageAccessor = Pick<DataAccessor, 'getAcRows' | 'getAcBindings'>;
 
 /** Parent rollups must satisfy their own criteria without inheriting child waivers. */
 async function canAutoCompleteParent(
@@ -313,34 +332,18 @@ async function canAutoCompleteParent(
     return false;
   }
   return (
-    await computeAcCoverage(parent.id, { ...accessor, ...completionCoverageAccessor(parent, tx) })
+    await computeAcCoverage(
+      parent.id,
+      completionCoverageAccessor(parent, tx, (id) => accessor.loadSingleTask(id)),
+    )
   ).ok;
-}
-
-/** Exclude only explicitly advisory typed rows after their canonical projection is validated. */
-function completionCoverageAccessor(
-  task: Task,
-  accessor: AcCoverageAccessor,
-  capturedRows?: readonly AcRow[],
-): AcCoverageAccessor {
-  const optional = new Map(
-    (task.acceptance ?? []).flatMap((item, index) =>
-      typeof item !== 'string' && item.advisory ? [[index, acItemToText(item)] as const] : [],
-    ),
-  );
-  return {
-    getAcRows: async (taskId) =>
-      (capturedRows ? [...capturedRows] : await accessor.getAcRows(taskId))
-        .sort((a, b) => a.ordinal - b.ordinal)
-        .filter((row, index) => optional.get(index) !== row.text),
-    getAcBindings: (ids) => accessor.getAcBindings(ids),
-  };
 }
 
 async function enforceAcCoverageGate(
   options: CompleteTaskOptions,
   projectRoot: string,
   accessor: AcCoverageAccessor,
+  closureWaiver?: ClosureWaiver,
 ): Promise<void> {
   // 1. Validate `--waive-ac` arrives with a reason. Operators that pass
   //    `--waive-ac` alone get a hard rejection — the reason is the
@@ -365,14 +368,25 @@ async function enforceAcCoverageGate(
   }
 
   // 2. Compute base coverage. Short-circuit on zero-AC tasks.
-  const coverage = await computeAcCoverage(options.taskId, accessor as DataAccessor);
+  const coverage = await computeAcCoverage(options.taskId, accessor, {
+    coverCancelledChildren: Boolean(options.cancelledChildWaiverReason?.trim()),
+  });
   if (coverage.ok) return;
 
   // 3. Owner-override path (highest precedence) — log the bypass with
   //    the FULL unsatisfied list so the audit row captures what was
   //    skipped. The bypass is recorded BEFORE returning so a process
   //    crash between audit + completion still leaves a forensic trail.
-  const ownerReason = readOwnerOverride();
+  // T13790: the override counts only for the owner; a refusal is audited.
+  const { resolveOwnerOverride } = await import('../security/owner-override-authority.js');
+  const owner =
+    readOwnerOverride() !== null
+      ? await resolveOwnerOverride(projectRoot, {
+          surface: 'cleo complete (AC coverage)',
+          taskId: options.taskId,
+        })
+      : null;
+  const ownerReason = owner?.requested && owner.allowed ? readOwnerOverride() : null;
   if (ownerReason !== null) {
     await appendAcCoverageForceBypass(
       {
@@ -382,6 +396,27 @@ async function enforceAcCoverageGate(
         reason: ownerReason,
         actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
         unsatisfied: coverage.unsatisfied,
+      },
+      projectRoot,
+    );
+    return;
+  }
+
+  // 3b. T14812: an approved ac-mapping-needed closure waiver stands in for the
+  //     per-criterion evidence on this task only. It is audited next to the
+  //     --waive-ac rows, and the task is marked closed-by-waiver.
+  if (closureWaiver) {
+    await appendAcWaiverAudit(
+      {
+        timestamp: new Date().toISOString(),
+        taskId: options.taskId,
+        waivedAcs: coverage.unsatisfied.map((u) => u.acId),
+        waivedAliases: coverage.unsatisfied.map((u) => u.alias),
+        reason: closureWaiver.reason,
+        actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        unresolvedTokens: [],
+        approvedBy: closureWaiver.approvedBy,
+        closureWaiverId: closureWaiver.id,
       },
       projectRoot,
     );
@@ -413,6 +448,7 @@ async function enforceAcCoverageGate(
         reason: (options.waiveReason ?? '').trim(),
         actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
         unresolvedTokens,
+        ...(options.waiveApprovedBy?.trim() ? { approvedBy: options.waiveApprovedBy.trim() } : {}),
       },
       projectRoot,
     );
@@ -513,7 +549,8 @@ export async function completeTask(
     return {
       task,
       alreadyCompleted: true,
-      knowledgeCoverage: await assessKnowledgeCoverage(resolveOrCwd(cwd)),
+      // T14201: a bounded summary; `cleo doctor knowledge` has the full report.
+      knowledgeCoverage: compactKnowledgeCoverage(await assessKnowledgeCoverage(resolveOrCwd(cwd))),
     };
   }
 
@@ -606,6 +643,8 @@ export async function completeTask(
     );
   }
 
+  // T14163: a manifest-only change's post-merge stand-in, recorded on completion.
+  let testsPassedStandIn: { mergeCommit: string; importers: string[] } | undefined;
   if (enforcement.verificationEnabled && task.type !== 'epic') {
     if (!task.verification) {
       throw new CleoError(
@@ -633,30 +672,60 @@ export async function completeTask(
     // never by sending the agent to run the whole suite locally. Gates recorded
     // here persist if a later check below refuses (see complete-ci.ts).
     let verification: TaskVerification = task.verification;
+    // T14001: a research task needs its doc or decision, not a test run.
+    const evidenceKind = await taskEvidenceKindReport(task, completionRoot);
+    const requiredGates = requiredGatesFor(enforcement.verificationPolicy, evidenceKind.kind);
     const { satisfyGatesFromMergedCi } = await import('./complete-ci.js');
     // T13637: with `cleo done --pr <n>`, derive the change set through that PR
     // as the plan did, so plan and completion judge the same carrier.
+    // T14812: a pr-unverified closure waiver stands in for the PR evidence the task cannot
+    // have; merged CI is still read, and red or unfinished CI still refuses below.
+    const recordedPrWaiver = closureWaiversOf(task).find((w) => w.gate === 'pr-unverified');
+    // T14831: a waiver recorded for one PR covers only that PR, so a waiver on
+    // PR 41 cannot close the task through --pr 42.
+    const prWaiver =
+      recordedPrWaiver &&
+      (options.prNumber === undefined ||
+        recordedPrWaiver.prNumber === undefined ||
+        recordedPrWaiver.prNumber === options.prNumber)
+        ? recordedPrWaiver
+        : undefined;
+    // T14820: the waiver's PR carries the closure when none is named.
+    const closingPr = options.prNumber ?? (prWaiver ? waivedPrOf(task) : undefined);
     const derived =
-      options.prNumber === undefined
+      closingPr === undefined
         ? undefined
         : await (await import('./change-set.js')).deriveTaskChangeSet({
             task,
             storeRoot: completionRoot,
-            prNumber: options.prNumber,
+            prNumber: closingPr,
           });
-    const mergedCi = await satisfyGatesFromMergedCi(
+    let mergedCi: MergedCiOutcome = await satisfyGatesFromMergedCi(
       task,
       completionRoot,
-      enforcement.verificationRequiredGates,
+      requiredGates,
       derived ? { merge: { derived } } : {},
     );
+    if (mergedCi.kind === 'skipped') testsPassedStandIn = mergedCi.testsPassedStandIn;
+    // T14831: a pr-unverified waiver stands in for a PR whose required checks were never
+    // found (it merged before CI existed). 'cleo done --pr' judges that PR and refused,
+    // while 'cleo complete' succeeded. The decision uses the structured flag from the
+    // pr/ci validators, never the reason text: every required-check evaluation behind the
+    // refusal (the PR head's and the merge commit's) must be 'missing'. Checks that ran
+    // and failed, and checks still pending, on either side still refuse.
+    if (prWaiver && mergedCi.kind === 'ci-red' && mergedCi.requiredChecksMissing === true) {
+      mergedCi = { kind: 'skipped', testsPassedReason: null, qaPassedReason: null };
+    }
     if (mergedCi.kind === 'wait-for-ci' || mergedCi.kind === 'ci-red') {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(
         enforcement.lifecycleMode === 'strict'
           ? ExitCode.LIFECYCLE_GATE_FAILED
           : ExitCode.GATE_DEPENDENCY,
-        `Task ${options.taskId} failed verification gates: testsPassed/qaPassed (${mergedCi.reason})`,
+        // T14042: the next step leads, so a truncated refusal still says what to do.
+        mergedCi.kind === 'wait-for-ci'
+          ? `Task ${options.taskId} waits for merged CI: testsPassed/qaPassed come from the PR's required CI, which has not finished on the merge commit; re-run 'cleo complete ${options.taskId}' when it has (${mergedCi.reason})`
+          : `Task ${options.taskId} failed verification gates: testsPassed/qaPassed (${mergedCi.reason})`,
         {
           fix:
             mergedCi.kind === 'wait-for-ci'
@@ -669,19 +738,36 @@ export async function completeTask(
       const reloaded = await acc.loadSingleTask(options.taskId);
       if (!reloaded?.verification) {
         // @sync-invariant none:local-only re-read of the row this completion just verified; a vanished row is a local race
-        throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
+        throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`, {
+          fix: 'cleo find "<title words>" --include-archive',
+        });
       }
       task = reloaded;
       verification = reloaded.verification;
       initialTask = structuredClone(task);
     }
 
-    const missingRequiredGates = findMissingRequiredGates(
-      verification.gates,
-      enforcement.verificationRequiredGates,
-    );
+    const missingRequiredGates = findMissingRequiredGates(verification.gates, requiredGates);
 
-    if (missingRequiredGates.length > 0 || verification.passed !== true) {
+    // T14812: a waiver covers a gate that has no evidence (the PR cannot supply it). A gate
+    // recorded as failed, or a verification that failed with every gate set (a typed gate),
+    // is not missing evidence, so it still refuses.
+    // A gate reads false until evidence is recorded; it is failed only when a verify set it to
+    // false (the failure log says so) or a typed gate result failed.
+    const failedRequiredGates = requiredGates.filter(
+      (g) =>
+        verification.gates?.[g] === false &&
+        (verification.failureLog ?? []).some((f) =>
+          f.reason.startsWith('Gate ' + g + ' set to false'),
+        ),
+    );
+    const typedGateFailed = (verification.gateResults ?? []).some((r) => r.result === 'fail');
+    const refusedByGates = prWaiver
+      ? failedRequiredGates.length > 0 ||
+        typedGateFailed ||
+        (missingRequiredGates.length === 0 && verification.passed !== true)
+      : missingRequiredGates.length > 0 || verification.passed !== true;
+    if (refusedByGates) {
       const exitCode =
         enforcement.lifecycleMode === 'strict'
           ? ExitCode.LIFECYCLE_GATE_FAILED
@@ -689,12 +775,20 @@ export async function completeTask(
 
       throw new CleoError(
         exitCode,
-        `Task ${options.taskId} failed verification gates: ${missingRequiredGates.join(', ') || 'verification.passed=false'}` +
+        `Task ${options.taskId} failed verification gates: ${(prWaiver ? failedRequiredGates : missingRequiredGates).join(', ') || 'verification.passed=false'}` +
+          (prWaiver ? ' (a waiver covers missing evidence, not a failed gate)' : '') +
           (mergedCi.kind === 'skipped' && mergedCi.ciUnavailable
             ? ` (merged CI could not stand in: ${mergedCi.ciUnavailable})`
-            : ''),
+            : '') +
+          (evidenceKind.reason ? ` (owes the code gates: ${evidenceKind.reason})` : ''),
         {
-          fix: `Set required verification gates before completion: ${enforcement.verificationRequiredGates.join(', ')}`,
+          // T14001: a task verified under an older gate policy (e.g. before
+          // research tasks stopped owing tests) keeps its stored passed=false
+          // until one verify recomputes it against the current policy.
+          fix:
+            missingRequiredGates.length === 0
+              ? `Every required gate (${requiredGates.join(', ')}) is set, but passed was computed under an older policy or a typed gate has no pass: re-record one gate (cleo verify ${options.taskId} --gate implemented --evidence "<atoms>") or run cleo verify ${options.taskId} --run to recompute it.`
+              : `Set required verification gates before completion: ${requiredGates.join(', ')}`,
         },
       );
     }
@@ -702,7 +796,7 @@ export async function completeTask(
     // T12656 (D11150): a scoped testsPassed counts before merge only;
     // T12965: a tree-bound test-run counts only while its tree stands. Merged
     // CI already replaced either above when it could.
-    if (mergedCi.kind === 'skipped' && mergedCi.testsPassedReason) {
+    if (!prWaiver && mergedCi.kind === 'skipped' && mergedCi.testsPassedReason) {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(
         enforcement.lifecycleMode === 'strict'
@@ -716,7 +810,7 @@ export async function completeTask(
     }
     // T13427: a qa-run receipt counts only while its tree stands; merged CI
     // already replaced it above when it could.
-    if (mergedCi.kind === 'skipped' && mergedCi.qaPassedReason) {
+    if (!prWaiver && mergedCi.kind === 'skipped' && mergedCi.qaPassedReason) {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(
         enforcement.lifecycleMode === 'strict'
@@ -806,6 +900,8 @@ export async function completeTask(
   }
 
   // ---- T1632: Premature-close guard (E_EPIC_HAS_PENDING_CHILDREN) ----
+  // T12883 R1: every parent, not only epics — a task with live subtasks or a
+  // saga with live members must not close over them either.
   // Prevent the T1467+T1603 bug class: reject direct `cleo complete <epicId>`
   // when any child is still pending or active.  --override-reason bypasses the
   // guard but ALWAYS appends an audit entry to .cleo/audit/premature-close.jsonl
@@ -814,12 +910,14 @@ export async function completeTask(
   // the *auto*-complete rollup (triggered by sibling completion), not a direct
   // `complete` call on the epic itself.
   const children = await acc.getChildren(options.taskId);
-  const pendingChildren = children.filter((c) => c.status !== 'done' && c.status !== 'cancelled');
-  if (pendingChildren.length > 0 && task.type === 'epic') {
+  // T14266: one settled-child predicate; an archived child is settled, never pending.
+  const pendingChildren = children.filter((c) => !isSettledChild(c.status));
+  if (pendingChildren.length > 0) {
     if (!options.overrideReason) {
+      const kind = task.type === 'epic' ? 'Epic' : task.type === 'saga' ? 'Saga' : 'Task';
       throw new CleoError(
         ExitCode.EPIC_HAS_PENDING_CHILDREN,
-        `Epic ${options.taskId} has ${pendingChildren.length} pending/active children: ${pendingChildren.map((c) => c.id).join(', ')}`,
+        `${kind} ${options.taskId} has ${pendingChildren.length} pending/active children: ${pendingChildren.map((c) => c.id).join(', ')}`,
         {
           fix:
             `Complete all children first, or pass --override-reason "<reason>" to bypass ` +
@@ -861,52 +959,14 @@ export async function completeTask(
   //
   // This gate applies to any parent with children (not just epics), because the
   // child_task AC projection is written for every parent → child edge.
-  const cancelledChildren = children.filter((c) => c.status === 'cancelled');
-  if (cancelledChildren.length > 0) {
-    const waiverReason = options.cancelledChildWaiverReason?.trim();
-    if (!waiverReason) {
-      throw new CleoError(
-        ExitCode.CANCELLED_CHILD_NO_WAIVER,
-        `Task ${options.taskId} has ${cancelledChildren.length} cancelled ` +
-          `child${cancelledChildren.length === 1 ? '' : 'ren'} that must be waived or ` +
-          `replaced before completion: ${cancelledChildren.map((c) => c.id).join(', ')}`,
-        {
-          fix:
-            `Cancelled children represent work that was NOT done — they cannot silently ` +
-            `satisfy parent completion. Either re-open and finish the work, replace it with ` +
-            `a done child, or record an audited waiver: ` +
-            `'cleo complete ${options.taskId} --waive-cancelled-children "<reason>"' ` +
-            `(cite the replacement task id in the reason when applicable; ` +
-            `audited to .cleo/audit/cancelled-child-waiver.jsonl).`,
-          details: {
-            field: 'cancelledChildIds',
-            cancelledChildIds: cancelledChildren.map((c) => c.id),
-          },
-        },
-      );
-    }
-
-    // Waiver supplied — audit the decision before proceeding.
-    try {
-      const { appendCancelledChildWaiverAudit } = await import('./cancelled-child-waiver-audit.js');
-      await appendCancelledChildWaiverAudit(
-        {
-          parentId: options.taskId,
-          cancelledChildIds: cancelledChildren.map((c) => c.id),
-          waiverReason,
-          timestamp: new Date().toISOString(),
-          agent: process.env['CLEO_AGENT_ID'] ?? 'cleo',
-        },
-        cwd,
-      );
-    } catch (err) {
-      // Audit write failure must not block the completion — warn only.
-      console.warn(
-        '[complete] failed to write cancelled-child-waiver audit:',
-        err instanceof Error ? err.message : String(err),
-      );
-    }
-  }
+  // T14266: the one waiver guard `cleo done` shares (it completes through here).
+  await assertCancelledChildrenWaived(
+    options.taskId,
+    children,
+    options.cancelledChildWaiverReason,
+    cwd,
+    (id) => acc.loadSingleTask(id),
+  );
 
   const now = new Date().toISOString();
   const before = { ...task };
@@ -1061,13 +1121,15 @@ export async function completeTask(
             throw new CleoError(
               ExitCode.CONCURRENT_MODIFICATION,
               'Typed completion task changed before acquiring the write transaction',
+              { fix: `cleo complete ${options.taskId}` },
             );
           await validateTypedCompletion(current, tx);
         }
         await enforceAcCoverageGate(
           options,
           completionRoot,
-          completionCoverageAccessor(task, tx, currentCriteria),
+          completionCoverageAccessor(task, tx, (id) => acc.loadSingleTask(id), currentCriteria),
+          closureWaiversOf(task).find((w) => w.gate === 'ac-mapping-needed'),
         );
 
         // Auto-advance pipelineStage: IVTR execution stages → release (T719)
@@ -1097,6 +1159,16 @@ export async function completeTask(
         task.status = 'done';
         task.completedAt = now;
         task.updatedAt = nextTaskVersion(current, now);
+        // T14163: record why a scoped post-merge run stood in for a
+        // manifest-only workspace change, so the reason outlives this command.
+        const testsEvidence = task.verification?.evidence?.testsPassed;
+        if (testsPassedStandIn && testsEvidence)
+          testsEvidence.standIn = {
+            kind: 'manifest-scoped',
+            mergeCommit: testsPassedStandIn.mergeCommit,
+            importers: testsPassedStandIn.importers,
+            recordedAt: now,
+          };
 
         if (options.notes) {
           const timestampedNote = `${new Date()
@@ -1110,6 +1182,15 @@ export async function completeTask(
         if (options.changeset) {
           if (!task.notes) task.notes = [];
           task.notes.push(`Changeset: ${options.changeset}`);
+        }
+
+        // T14812: a task closed over a waiver says so on its record.
+        const closedWaivers = closureWaiversOf(task);
+        if (closedWaivers.length > 0) {
+          if (!task.notes) task.notes = [];
+          task.notes.push(
+            `Closed by waiver (not by evidence): ${closedWaivers.map((w) => `${w.id} ${w.gate}, approved by ${w.approvedBy}`).join('; ')}`,
+          );
         }
 
         // Check if parent epic should auto-complete
@@ -1127,9 +1208,7 @@ export async function completeTask(
             // The current task is not yet 'done' in DB, so match it by ID.
             const allDone =
               siblings.length > 0 &&
-              siblings.every(
-                (c) => c.id === task.id || c.status === 'done' || c.status === 'cancelled',
-              );
+              siblings.every((c) => c.id === task.id || isSettledChild(c.status));
             // T10538 / design-point 4: a cancelled sibling is NOT done work, so
             // it must not silently roll the epic up to done. When un-waived
             // cancelled children exist, suppress auto-close and leave the epic
@@ -1224,7 +1303,7 @@ export async function completeTask(
               isCoordinationParent(coordinationParent, cpChildren.length)
             ) {
               const allCpDone = cpChildren.every(
-                (c) => c.id === task.id || c.status === 'done' || c.status === 'cancelled',
+                (c) => c.id === task.id || isSettledChild(c.status),
               );
               // T10538 / design-point 4: un-waived cancelled children must not
               // silently roll a coordination parent up to done.
@@ -1411,63 +1490,66 @@ export async function completeTask(
   }
 
   // T9175: Worktree integration MUST happen before teardown — merge first,
-  // then prune. The previous `teardownWorktree` call destroyed the worktree
-  // before any merge ran, leaving the worker's commits stranded on
-  // `task/<id>` with no operator-visible integration.
-  //
-  // `completeAgentWorktreeIntegration` performs (ADR-062):
-  //   1. rebase inside the worktree onto the project's default branch
-  //   2. `git checkout <default>` + `git merge --no-ff task/<id>`
-  //   3. prune the worktree dir + delete the branch
-  //   4. append an audit entry to .cleo/audit/worktree-integration.jsonl
-  //
-  // On failure (rebase conflict, missing branch, non-git dir, etc.) the
-  // worktree + branch are PRESERVED so the operator can recover via
-  // `cleo orchestrate worktree-complete <id>`. Completion is never blocked
-  // — the verified evidence already proved the work shipped; recovery is
-  // operator-driven.
+  // then prune (ADR-062). T14053: this is the ONLY integration call on
+  // completion. It merges only a worktree CLEO provisioned, only into a main
+  // checkout already on the default branch with no uncommitted tracked
+  // changes, never pushes, and is switched off by `--no-integrate` or
+  // CLEO_NO_AUTO_WORKTREE_COMPLETE. On failure the worktree + branch are
+  // PRESERVED for `cleo orchestrate worktree-complete <id>`; completion is
+  // never blocked.
+  const integrationDisabled = integrationDisabledReason(options.noIntegrate);
+  let integration: WorktreeIntegrationOutcome | undefined;
   try {
-    const { completeAgentWorktreeIntegration } = await import('../spawn/branch-lock.js');
-    const integration = completeAgentWorktreeIntegration(options.taskId, projectRoot, {
-      taskTitle: task.title,
-      evidence: taskEvidenceAtoms(task),
-    });
-    // T13696: a kept worktree is never silent — something still needs its files.
-    if (integration.worktreeKept) {
-      const { warnWorktreeKept } = await import('../sentient/worktree-dispatch.js');
-      await warnWorktreeKept(
-        options.taskId,
-        integration.worktreeKept,
-        integration.error ?? integration.hint,
-      );
-    }
-    // T12153 (GH #1223) — `nothingToIntegrate` is NOT a failure. Most tasks are
-    // worked on a feature branch and merged by PR, so no `task/<id>` branch or
-    // agent worktree ever existed, and there is nothing to merge. Reporting
-    // that at WARN (as `mergeError: "task branch … does not exist"`) trained
-    // readers to ignore a channel that should mean something — and the one
-    // genuine rebase conflict was filtered out with the hundred non-events.
-    if (integration.landedUpstream) {
-      // T12773 — the task branch already landed on origin (e.g. its PR merged
-      // upstream); no local merge was made, so local main cannot fork.
-      getLogger('tasks:complete').info(
-        { taskId: options.taskId, hint: integration.hint },
-        '[T12773] task branch already landed upstream — skipped local merge',
-      );
-    } else if (integration.nothingToIntegrate) {
-      getLogger('tasks:complete').debug(
-        { taskId: options.taskId },
-        '[T12153] no task branch or worktree for this task — nothing to integrate',
-      );
-    } else if (!integration.merged && integration.error) {
-      getLogger('tasks:complete').warn(
-        {
-          taskId: options.taskId,
-          mergeError: integration.error,
-          worktreeRemoved: integration.worktreeRemoved,
-        },
-        '[T9175] worktree integration failed — branch + worktree preserved for manual recovery',
-      );
+    const { completeAgentWorktreeIntegration, integrationOutcome, planWorktreeIntegration } =
+      await import('../spawn/branch-integration.js');
+    if (integrationDisabled !== undefined) {
+      integration = {
+        ...planWorktreeIntegration(options.taskId, projectRoot, {
+          disabledReason: integrationDisabled,
+        }),
+        pushed: false,
+      };
+    } else {
+      const result = completeAgentWorktreeIntegration(options.taskId, projectRoot, {
+        taskTitle: task.title,
+        evidence: taskEvidenceAtoms(task),
+        retainWorktree: true,
+      });
+      integration = integrationOutcome(result);
+      // T13696: a kept worktree is never silent — something still needs its files.
+      if (result.worktreeKept) {
+        const { warnWorktreeKept } = await import('../sentient/worktree-dispatch.js');
+        await warnWorktreeKept(options.taskId, result.worktreeKept, result.error ?? result.hint);
+      }
+      // T12153 (GH #1223) — `nothingToIntegrate` is NOT a failure: most tasks
+      // are merged by PR and never had a `task/<id>` branch. Only a real
+      // failure or refusal is logged at WARN.
+      const log = getLogger('tasks:complete');
+      if (result.landedUpstream) {
+        log.info(
+          { taskId: options.taskId, hint: result.hint },
+          '[T12773] task branch already landed upstream — skipped local merge',
+        );
+      } else if (result.notProvisioned) {
+        log.info(
+          { taskId: options.taskId, hint: result.hint },
+          '[T14053] task branch was not provisioned by CLEO — not merged',
+        );
+      } else if (result.nothingToIntegrate) {
+        log.debug(
+          { taskId: options.taskId },
+          '[T12153] no task branch or worktree for this task — nothing to integrate',
+        );
+      } else if (!result.merged && result.error) {
+        log.warn(
+          {
+            taskId: options.taskId,
+            mergeError: result.error,
+            worktreeRemoved: result.worktreeRemoved,
+          },
+          '[T9175] worktree integration not merged — branch + worktree preserved for manual recovery',
+        );
+      }
     }
   } catch (err) {
     getLogger('tasks:complete').debug(
@@ -1475,6 +1557,9 @@ export async function completeTask(
       '[T9175] worktree integration helper unavailable — skipping',
     );
   }
+
+  const { releaseTaskWorktrees } = await import('../worktree/prune.js');
+  const worktreeRelease = await releaseTaskWorktrees(projectRoot, task);
 
   // NOTE: Memory bridge refresh is now handled by the onToolComplete hook
   // via memory-bridge-refresh.ts (T138). No direct call needed here.
@@ -1568,11 +1653,14 @@ export async function completeTask(
       : undefined;
 
   return {
-    knowledgeCoverage: await assessKnowledgeCoverage(resolveOrCwd(cwd)),
+    // T14201: a bounded summary; `cleo doctor knowledge` has the full report.
+    knowledgeCoverage: compactKnowledgeCoverage(await assessKnowledgeCoverage(resolveOrCwd(cwd))),
     task,
     ...(autoCompleted.length > 0 && { autoCompleted }),
     ...(unblockedTasks.length > 0 && { unblockedTasks }),
     ...(receiptSummary ? { receipt: receiptSummary } : {}),
+    ...(integration ? { integration } : {}),
+    ...(worktreeRelease.length > 0 ? { worktreeRelease } : {}),
   };
 }
 
@@ -1601,16 +1689,13 @@ interface CompleteEngineSuccess {
    */
   note?: string;
   /**
-   * T9548 — Auto-invoke worktree-complete diagnostic envelope.
-   *
-   * Populated when `cleo complete <taskId>` runs and the auto-invoke hook
-   * either runs the worktree-integration SDK or short-circuits (no worktree
-   * exists, `CLEO_NO_AUTO_WORKTREE_COMPLETE=1`, or SDK threw). Absent when
-   * task completion itself failed (no auto-merge is attempted on failure).
-   *
-   * @task T9548
+   * The one worktree integration result of this completion (T14053):
+   * `{branch, worktreePath, targetBranch, action, reason, mergeCommit?, pushed: false}`.
+   * Absent when the task was already done (nothing ran).
    */
-  worktreeAutoComplete?: AutoCompleteWorktreeResult;
+  integration?: WorktreeIntegrationOutcome;
+  /** Automatic cleanup receipts; unproven worktrees and every branch are retained. */
+  worktreeRelease?: DisposeWorktreeResult[];
   /**
    * `true` when the completed task was a focus pointer (the caller's session
    * key or the legacy global key) and that pointer was cleared (T12660).
@@ -1696,6 +1781,11 @@ export interface TaskCompleteEngineOptions {
    */
   waiveReason?: string;
   /**
+   * Who approved the {@link waiveAc} waiver (T14812); recorded in the audit row.
+   * @see CompleteTaskOptions.waiveApprovedBy
+   */
+  waiveApprovedBy?: string;
+  /**
    * Reason for waiving the `E_CANCELLED_CHILD_NO_WAIVER` gate.
    * @see CompleteTaskOptions.cancelledChildWaiverReason
    * @saga T10538 (PM-Core V2 agent-trust)
@@ -1720,6 +1810,12 @@ export interface TaskCompleteEngineOptions {
    * @task T12503
    */
   expectedUpdatedAt?: string;
+  /**
+   * Skip worktree integration (`--no-integrate`).
+   * @see CompleteTaskOptions.noIntegrate
+   * @task T14053
+   */
+  noIntegrate?: boolean;
 }
 
 /**
@@ -1754,10 +1850,12 @@ export async function taskComplete(
         acknowledgeRisk: opts.acknowledgeRisk,
         waiveAc: opts.waiveAc,
         waiveReason: opts.waiveReason,
+        waiveApprovedBy: opts.waiveApprovedBy,
         cancelledChildWaiverReason: opts.cancelledChildWaiverReason,
         waiveDependsReason: opts.waiveDependsReason,
         expectedUpdatedAt: opts.expectedUpdatedAt,
         ...(opts.prNumber !== undefined ? { prNumber: opts.prNumber } : {}),
+        ...(opts.noIntegrate ? { noIntegrate: true } : {}),
       },
       projectRoot,
       accessor,
@@ -1779,7 +1877,8 @@ export async function taskComplete(
       });
     }
 
-    // T1222 / CLEO-VALID-27: stamp modified_by + session_id on every successful completion.
+    // T1222 / CLEO-VALID-27: stamp modified_by on every successful completion,
+    // and session_id when the task has none yet (T14718).
     // Best-effort — failure here must not roll back the completion that already landed.
     // T12503: the stamp advances the task version, so the returned task carries
     // the post-stamp `updatedAt` — the value a follow-up `--if-match` needs.
@@ -1793,37 +1892,27 @@ export async function taskComplete(
       // T12500: bound tiers only — an unbound caller stamps no session rather
       // than the newest active one (another agent's).
       const sessionId = await resolveBoundSessionId(projectRoot);
-      await accessor.updateTaskFields(taskId, { modifiedBy: agentId, sessionId });
+      // T14718: `session_id` is the session the task was created in. A
+      // completion fills it only when creation recorded none; it never
+      // replaces the filer's session.
+      const createdIn = result.task.provenance?.sessionId ?? null;
+      await accessor.updateTaskFields(
+        taskId,
+        createdIn === null ? { modifiedBy: agentId, sessionId } : { modifiedBy: agentId },
+      );
       const stamped = await accessor.loadSingleTask(taskId);
       if (stamped?.updatedAt) completedTask = { ...completedTask, updatedAt: stamped.updatedAt };
     } catch {
       // Provenance write failure is non-fatal.
     }
 
-    // T9548 — auto-invoke worktree-complete after a successful completion.
-    //
-    // The wrapper is best-effort and idempotent:
-    //  - Skips when CLEO_NO_AUTO_WORKTREE_COMPLETE=1 is set.
-    //  - Skips when no CLEO worktree exists for the task.
-    //  - Re-running on an already-integrated worktree returns outcome='noop'
-    //    courtesy of the audit-log idempotency check inside the SDK.
-    //  - Throws are caught and surfaced as outcome='sdk-threw' — they never
-    //    derail the task completion (which has already landed in the DB).
-    //
-    // Audit-log entries are written ONLY by the inner SDK and ONLY when a
-    // real lifecycle event occurs. The env-disabled and no-worktree paths
-    // are pure no-ops with no on-disk side effects.
-    const worktreeAutoComplete: AutoCompleteWorktreeResult = maybeAutoCompleteWorktreeForTask(
-      taskId,
-      projectRoot,
-    );
-
     return engineSuccess({
       knowledgeCoverage: result.knowledgeCoverage,
       task: completedTask,
       ...(result.autoCompleted && { autoCompleted: result.autoCompleted }),
       ...(result.unblockedTasks && { unblockedTasks: result.unblockedTasks }),
-      worktreeAutoComplete,
+      ...(result.integration && { integration: result.integration }),
+      ...(result.worktreeRelease && { worktreeRelease: result.worktreeRelease }),
       ...(await clearFinishedFocus(projectRoot, [taskId, ...(result.autoCompleted ?? [])])),
     });
   } catch (err: unknown) {
@@ -1839,14 +1928,16 @@ export async function taskComplete(
 }
 
 /**
- * Complete a task with strict IVTR + evidence-staleness enforcement.
+ * Complete a task with strict evidence-staleness enforcement.
  *
  * Enforcement path (T832 / ADR-051 Decision 3+8):
  * 1. Evidence staleness re-check: every verification.evidence record is re-validated.
- * 2. IVTR enforcement in strict mode: ivtr_state.currentPhase MUST be 'released'.
- * 3. Parent-epic lifecycle gate: child task completion is blocked while the parent
- *    epic is still in a planning stage.
- * 4. Verification_json null check.
+ * 2. Parent-epic stage gate (opt-in via `lifecycle.stageGate`, T13970): child task
+ *    completion is blocked while the parent epic is still in a planning stage.
+ * 3. Verification_json null check.
+ *
+ * The IVTR completion gate (`E_IVTR_INCOMPLETE`) was deleted in T14311 with the
+ * retired `ivtr_state` column; exit code 83 stays reserved.
  *
  * @param projectRoot - Absolute path to the project root
  * @param taskId - Task identifier to complete
@@ -1875,8 +1966,8 @@ export async function completeTaskStrict(
       const task = await accessor.loadSingleTask(taskId);
       // T12102 (gh#1196): an already-done task short-circuits to the
       // idempotent success path BEFORE any strict pre-check. Without this a
-      // post-timeout retry could spuriously fail on E_EVIDENCE_STALE /
-      // E_IVTR_INCOMPLETE for a task that is legitimately finished.
+      // post-timeout retry could spuriously fail on E_EVIDENCE_STALE for a
+      // task that is legitimately finished.
       if (task?.status === 'done') {
         return taskComplete(projectRoot, taskId, opts);
       }
@@ -1931,50 +2022,11 @@ export async function completeTaskStrict(
       }
     }
 
-    // 2. IVTR enforcement only applies in strict mode.
-    if (lifecycleMode === 'strict') {
-      const ivtrState = await getIvtrState(taskId, { cwd: projectRoot });
-
-      if (ivtrState !== null && ivtrState.currentPhase !== 'released') {
-        const requiredPhases: Array<Exclude<IvtrPhase, 'released'>> = [
-          'implement',
-          'validate',
-          'test',
-        ];
-        const failedPhases: string[] = [];
-        for (const phase of requiredPhases) {
-          const hasPassed = ivtrState.phaseHistory.some(
-            (e) => e.phase === phase && e.passed === true,
-          );
-          if (!hasPassed) {
-            failedPhases.push(`Phase '${phase}' has no passing entry`);
-          }
-        }
-
-        const activeEntry = ivtrState.phaseHistory.findLast((e) => e.completedAt === null);
-        if (activeEntry) {
-          failedPhases.push(
-            `Phase '${activeEntry.phase}' is currently in-progress (not completed)`,
-          );
-        }
-
-        return engineError<{
-          task: TaskRecord;
-          autoCompleted?: string[];
-          unblockedTasks?: Array<{ id: string; title: string }>;
-        }>(
-          'E_IVTR_INCOMPLETE',
-          `Task ${taskId} IVTR loop is not complete — currentPhase='${ivtrState.currentPhase}', not 'released'`,
-          {
-            details: { taskId, currentPhase: ivtrState.currentPhase, failedPhases },
-            fix: `Drive the IVTR loop to 'released' via the cantbook runtime (T11764): 'cleo go' (autonomous, default) or 'cleo playbook run ivtr --context '{"taskId":"${taskId}"}'' (single manual run). Evidence-based bypass: CLEO_OWNER_OVERRIDE=1 on 'cleo verify' (audited, see ADR-051).`,
-          },
-        );
-      }
-    }
-
-    // 3. Parent-epic lifecycle gate check on child complete (T788 LOOM-04).
-    if (lifecycleMode === 'strict' || lifecycleMode === 'advisory') {
+    // 2. Parent-epic stage gate on child complete (T788 LOOM-04). T13970: it
+    // reads `lifecycle.stageGate` (default off), not `lifecycle.mode`, so the
+    // strict default no longer strands an epic's children (T13969).
+    const stageGate = stageGateModeFrom(config);
+    if (stageGate === 'strict' || stageGate === 'advisory') {
       const accessor = await getTaskAccessor(projectRoot);
       const task = await accessor.loadSingleTask(taskId);
       if (task?.parentId) {
@@ -1998,7 +2050,7 @@ export async function completeTaskStrict(
             const msg =
               `Task ${taskId} cannot complete: parent epic ${task.parentId} is still in ` +
               `'${epicStage}' stage. Advance the epic past decomposition before completing children.`;
-            if (lifecycleMode === 'strict') {
+            if (stageGate === 'strict') {
               return engineError<{
                 task: TaskRecord;
                 autoCompleted?: string[];
@@ -2011,13 +2063,18 @@ export async function completeTaskStrict(
                   epicStage,
                   requiredStages: ['implementation', 'validation', 'testing', 'release'],
                 },
-                fix:
-                  `Advance the parent epic via 'cleo lifecycle complete ${task.parentId} ${epicStage}' ` +
-                  `and then the next stages. Lifecycle advancement automatically updates the parent epic's pipelineStage (ADR-051 Decision 5).`,
+                // T14300: name the advance when it works; otherwise the gate and the
+                // epic's own advance refuse each other, and the owner decides.
+                fix: stageGateRemedy(
+                  taskId,
+                  task.parentId,
+                  epicStage,
+                  await epicStageBlockers(task.parentId, epicStage, accessor),
+                ),
               });
             }
             getLogger('engine:lifecycle').warn(
-              { taskId, parentEpicId: task.parentId, epicStage, mode: lifecycleMode },
+              { taskId, parentEpicId: task.parentId, epicStage, mode: stageGate },
               `[ADVISORY] parent-epic lifecycle gate: ${msg}`,
             );
           }
@@ -2025,7 +2082,7 @@ export async function completeTaskStrict(
       }
     }
 
-    // 4. T1222 / CLEO-VALID-26: verify verification_json is not NULL before delegating.
+    // 3. T1222 / CLEO-VALID-26: verify verification_json is not NULL before delegating.
     if (lifecycleMode === 'strict') {
       const accessor = await getTaskAccessor(projectRoot);
       const task = await accessor.loadSingleTask(taskId);
@@ -2049,7 +2106,7 @@ export async function completeTaskStrict(
       }
     }
 
-    // No IVTR state, or lifecycle not strict, or already released — delegate normally.
+    // Every strict pre-check passed — delegate normally.
     return taskComplete(projectRoot, taskId, opts);
   } catch (err: unknown) {
     // T10538: preserve CleoError LAFS codes/details on strict-path pre-check throws.

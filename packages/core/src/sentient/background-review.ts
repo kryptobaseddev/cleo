@@ -46,10 +46,11 @@
  * @epic T9563
  * @saga T9560
  * @port-of agent/background_review.py (Hermes Agent)
- * @architecture docs/architecture/SG-CLEO-SKILLS-architecture-v3.md §6-§7
+ * @architecture docs/concept/skills-architecture.md §6-§7
  */
 
 import { Worker } from 'node:worker_threads';
+import { trackExitWorker } from '../shutdown-deadline.js';
 import { type SkillWriteOrigin, withProvenance } from './skill-provenance.js';
 import { type BuildSkillReviewPromptArgs, buildSkillReviewPrompt } from './skill-review-prompt.js';
 
@@ -261,6 +262,7 @@ export function spawnReviewWorker(args: SpawnReviewWorkerArgs): Promise<SpawnRev
         stderr: true,
         ...(args.execArgv ? { execArgv: [...args.execArgv] } : {}),
       });
+      trackExitWorker(worker);
     } catch (err) {
       reject(err);
       return;

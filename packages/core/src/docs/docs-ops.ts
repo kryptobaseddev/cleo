@@ -17,6 +17,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, readdirSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import {
   basename,
@@ -28,11 +29,17 @@ import {
   sep,
 } from 'node:path';
 import type { LocalFileAttachment } from '@cleocode/contracts';
-import { computeProjectHash, resolveWorktreeRootForHash } from '@cleocode/paths';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import {
+  boundedExecOptions,
+  computeProjectHash,
+  resolveWorktreeRootForHash,
+} from '@cleocode/paths';
 import type { KnowledgeGraph, MessageInput } from 'llmtxt/graph';
 import type { ReconstructionResult, VersionDiffSummary, VersionEntry } from 'llmtxt/sdk';
 import type { SimilarityRankResult } from 'llmtxt/similarity';
-import { discoveryEnv } from '../git/work-tree.js';
+import { CleoError } from '../errors.js';
+import { discoveryEnv, gitDefaultBranchRefs, gitToplevel } from '../git/work-tree.js';
 import { getProjectRoot } from '../paths.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import { blobList, blobRead, blobReadBySha } from '../store/blob-ops.js';
@@ -182,6 +189,25 @@ export interface DocsVersionEntry {
   readonly ownerVersion?: string;
   /** Sequential doc version counter (T11181). */
   readonly docVersion?: number;
+  /**
+   * Display ordinal 1..N over the doc's version history, assigned at READ
+   * time (T13727 display-ordinal ruling): rows are ordered by `created_at`
+   * ascending (uid tiebreak) and the oldest row gets 1, the newest N. This
+   * never repeats across the pre-/post-adoption seam the way stored
+   * ordinals can. Present only on conduit-history entries (T13727 routing);
+   * manifest-fallback entries carry no version sequence and omit the field.
+   */
+  readonly version?: number;
+  /**
+   * The row's stored `conduit_attachment_versions.version_number` — the
+   * honest local display ordinal, which MAY repeat across the
+   * pre-/post-adoption seam (backfilled head rows carry their chain
+   * position while post-adoption rows keep their minted ordinals; rows are
+   * append-only and never renumbered). Diagnostics only — user-facing
+   * ordering uses {@link DocsVersionEntry.version}. Present only on
+   * conduit-history entries.
+   */
+  readonly storedVersionNumber?: number;
 }
 
 /**
@@ -921,14 +947,95 @@ export async function rankDocs(opts: {
 }
 
 /**
+ * Try the T13727 conduit-history listing for a doc-slug arg.
+ *
+ * Returns null (caller falls back to the manifest path) when the arg does
+ * not resolve to a conduit doc, when the doc has no version rows yet, or
+ * when the project store cannot be read — the command must never regress
+ * because the store was unreachable.
+ *
+ * @internal
+ */
+async function listConduitDocVersions(
+  root: string,
+  slug: string,
+  name: string | undefined,
+): Promise<DocsVersionsResult | null> {
+  try {
+    const { findConduitAttachmentByUid, listConduitAttachmentVersions, resolveConduitDocUid } =
+      await import('../store/conduit-doc-history.js');
+    const docUid = await resolveConduitDocUid(root, slug);
+    if (docUid === null) return null;
+    const doc = await findConduitAttachmentByUid(root, docUid);
+    const rows = await listConduitAttachmentVersions(root, docUid);
+    if (rows.length === 0) return null;
+    const entryName = doc?.slug ?? slug;
+    if (name !== undefined && name !== entryName) {
+      return { ownerId: slug, nameFilter: name, versions: [] };
+    }
+    // Display-ordinal ruling (T13727): assign 1..N in chronological order
+    // (created_at ascending; T13907: equal timestamps break on the stored
+    // version_number, which rises along one append chain, then uid) — rows
+    // stay append-only and are never renumbered, so the stored version_number can repeat across the
+    // pre-/post-adoption seam; the read-time ordinal cannot. Entries are
+    // returned newest first, so the list reads N..1.
+    const chronological = [...rows].sort((a, b) => {
+      const byTime = a.createdAt.localeCompare(b.createdAt);
+      if (byTime !== 0) return byTime;
+      const byStored = a.versionNumber - b.versionNumber;
+      return byStored !== 0 ? byStored : (a.uid ?? '').localeCompare(b.uid ?? '');
+    });
+    const versions: DocsVersionEntry[] = chronological
+      .map((row, index) => ({ row, display: index + 1 }))
+      .reverse()
+      .map(({ row, display }) => ({
+        attachmentId: row.contentHash,
+        name: entryName,
+        sha256: row.contentHash,
+        sizeBytes: row.originalSize,
+        docVersion: row.versionNumber,
+        version: display,
+        storedVersionNumber: row.versionNumber,
+      }));
+    return { ownerId: slug, nameFilter: name, versions };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * List all SHA-256 content-address versions of attachments for an owner.
  *
  * Reads the blob manifest for `ownerId` and returns all entries, optionally
  * filtered by filename. Each entry carries its content-address SHA-256 so
  * callers can reconstruct history from the store.
  *
- * @param opts - Required `ownerId`, optional `name` filter and `projectRoot`.
+ * T13725 — `ownerId` may also be a doc slug. Resolution order: an owner id
+ * (`T###`, `ses_*`, `O-*`) is listed verbatim, even when it has no blobs.
+ * Any other arg is listed verbatim when it owns blobs; otherwise it is
+ * resolved as a doc slug through the same {@link AttachmentStore.findBySlug}
+ * surface `docs fetch` uses, and its owning task's blobs are listed
+ * (sibling docs included; narrow with `name`). An
+ * arg that is neither throws `E_NOT_FOUND`.
+ *
+ * T13727 — precedence: when the arg resolves as a doc slug that has been
+ * adopted into the conduit family AND has at least one
+ * `conduit_attachment_versions` row, the listing comes from the conduit
+ * history ({@link listConduitAttachmentVersions}) keyed on the doc's
+ * immutable uid — the canonical per-doc history — instead of the LWW blob
+ * manifest. Entries carry the version's `content_hash`, a read-time
+ * display ordinal (`version`, 1..N chronological — see
+ * {@link DocsVersionEntry.version}) and the stored
+ * `version_number` (`storedVersionNumber`), ordered newest first. A doc
+ * with no conduit row, or none yet adopted, keeps the manifest listing as
+ * fallback so the command never regresses; manifest entries omit
+ * `version`/`storedVersionNumber` (no stored version sequence exists
+ * there).
+ *
+ * @param opts - Required `ownerId` (owner id or doc slug), optional `name`
+ *   filter and `projectRoot`.
  * @returns Version list with SHA-256 content addresses.
+ * @throws {CleoError} `E_NOT_FOUND` when the arg resolves to no owner and no doc.
  *
  * @example
  * ```ts
@@ -941,7 +1048,39 @@ export async function listDocVersions(opts: {
   projectRoot?: string;
 }): Promise<DocsVersionsResult> {
   const root = opts.projectRoot ?? getProjectRoot();
-  const allBlobs = await blobList(opts.ownerId, root).catch(() => []);
+
+  // T13727 — a doc slug with conduit history lists the canonical version
+  // rows; any failure to reach the store degrades to the manifest path.
+  if (!/^(T\d+$|ses_|O-)/.test(opts.ownerId)) {
+    const conduit = await listConduitDocVersions(root, opts.ownerId, opts.name);
+    if (conduit !== null) return conduit;
+  }
+
+  let allBlobs = await blobList(opts.ownerId, root).catch(() => []);
+  let listedOwnerId = opts.ownerId;
+
+  if (allBlobs.length === 0 && !/^(T\d+$|ses_|O-)/.test(opts.ownerId)) {
+    const store = createAttachmentStore();
+    const doc = await store.findBySlug(opts.ownerId, root).catch(() => null);
+    if (doc === null) {
+      // @sync-invariant none:input-shape an unknown --for arg is refused on a read-only query path before any write; nothing was written
+      throw new CleoError(ExitCode.NOT_FOUND, `no doc or owner found for '${opts.ownerId}'`, {
+        fix: 'Pass an owner id (T###, ses_*, O-*) or a doc slug from `cleo docs list`.',
+      });
+    }
+    // shortcut: lists the owning task's blobs, siblings included; the store keeps no link from
+    // a doc to its pre-update blobs (update re-homes the slug), so a per-doc filter would drop
+    // history. Narrow with `name`, or filter per doc once updates record their predecessor.
+    const refs = await store.listRefs(doc.metadata.id, root).catch(() => []);
+    for (const ref of refs) {
+      const rows = await blobList(ref.ownerId, root).catch(() => []);
+      if (rows.length > 0) {
+        allBlobs = rows;
+        listedOwnerId = ref.ownerId;
+        break;
+      }
+    }
+  }
 
   const filtered = opts.name ? allBlobs.filter((b) => b.name === opts.name) : allBlobs;
 
@@ -954,7 +1093,7 @@ export async function listDocVersions(opts: {
   }));
 
   return {
-    ownerId: opts.ownerId,
+    ownerId: listedOwnerId,
     nameFilter: opts.name,
     versions,
   };
@@ -969,7 +1108,11 @@ export async function listDocVersions(opts: {
 export interface DocsPublishResult {
   /** Absolute path the bytes were written to. */
   readonly publishedPath: string;
-  /** Project-root-relative form of `publishedPath`. Stable across machines. */
+  /**
+   * Project-relative form of `publishedPath`: for a publication into a
+   * canonical worktree, the path its merge makes true under the project root
+   * (T14135). Stable across machines.
+   */
   readonly relativePath: string;
   /** Lowercase hex SHA-256 of the written bytes. */
   readonly sha256: string;
@@ -981,10 +1124,79 @@ export interface DocsPublishResult {
   readonly blobName: string;
   /** Owner entity ID whose blob was published. */
   readonly ownerId: string;
+  /** Set when nothing was written: the checks passed and this is what would be (T13919). */
+  readonly dryRun?: true;
 }
 
-/** Return the validated real target; Git registration alone never authorizes arbitrary paths. */
-async function validatedPublicationPath(root: string, destination: string): Promise<string | null> {
+/**
+ * The directory in `checkout` that corresponds to the project root: the
+ * checkout itself when the project root is its repository's toplevel, else
+ * the same repo-relative subdirectory (T14135). A path relative to it is the
+ * path the checkout's merge makes true under the project root.
+ *
+ * @internal
+ */
+async function projectDirIn(canonicalRoot: string, checkout: string): Promise<string> {
+  const top = gitToplevel(canonicalRoot);
+  if (top === null) return checkout;
+  const sub = relative(await canonicalizePath(top), canonicalRoot);
+  return sub === '' ? checkout : join(checkout, sub);
+}
+
+/**
+ * When `cwd` sits in a worktree at this project's canonical CLEO location
+ * (`<cleoHome>/worktrees/<hash>/<name>`, sharing the root's Git common dir),
+ * return that worktree's project directory (T14135); otherwise null.
+ *
+ * @internal
+ */
+async function canonicalWorktreeProjectDir(root: string, cwd: string): Promise<string | null> {
+  const top = gitToplevel(cwd);
+  if (top === null) return null;
+  const canonicalRoot = await canonicalizePath(root);
+  const checkout = await canonicalizePath(top);
+  const base = await canonicalizePath(
+    resolveWorktreeRootForHash(computeProjectHash(canonicalRoot)),
+  );
+  if (dirname(checkout) !== base) return null;
+  const common = (dir: string): string | null => {
+    try {
+      return execFileSync(
+        'git',
+        ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+        boundedExecOptions({
+          cwd: dir,
+          env: discoveryEnv(),
+          encoding: 'utf8',
+          timeout: 10000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      ).trim();
+    } catch {
+      return null;
+    }
+  };
+  const rootCommon = common(canonicalRoot);
+  const checkoutCommon = common(checkout);
+  if (rootCommon === null || checkoutCommon === null) return null;
+  if ((await canonicalizePath(rootCommon)) !== (await canonicalizePath(checkoutCommon)))
+    return null;
+  return projectDirIn(canonicalRoot, checkout);
+}
+
+/**
+ * Return the validated real target; Git registration alone never authorizes
+ * arbitrary paths. A refusal says whether the destination sits in a linked Git
+ * worktree that is not the canonical CLEO path (T14081), so the caller can name
+ * the supported routes.
+ */
+async function validatedPublicationPath(
+  root: string,
+  destination: string,
+): Promise<
+  | { path: string; origin: string }
+  | { refused: 'outside' | 'non-canonical-worktree'; worktree?: string }
+> {
   const canonicalRoot = await canonicalizePath(root);
   const inside = (parent: string, child: string): boolean => {
     const rel = relative(parent, child);
@@ -995,18 +1207,23 @@ async function validatedPublicationPath(root: string, destination: string): Prom
     (inside(resolvePath(root), destination) || inside(canonicalRoot, destination)) &&
     inside(canonicalRoot, canonicalDestination)
   )
-    return canonicalDestination;
+    return { path: canonicalDestination, origin: canonicalRoot };
+  let linked: string | undefined;
   const worktreeBase = resolveWorktreeRootForHash(computeProjectHash(canonicalRoot));
   const canonicalBase = await canonicalizePath(worktreeBase);
   const probe = (cwd: string, args: string[]): string =>
-    execFileSync('git', args, {
-      cwd,
-      env: discoveryEnv(),
-      encoding: 'utf8',
-      timeout: 10000,
-      maxBuffer: 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd,
+        env: discoveryEnv(),
+        encoding: 'utf8',
+        timeout: 10000,
+        maxBuffer: 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).trim();
   try {
     // Cold path only: ordinary project publication never loads the worktree barrel.
     const { parseWorktreePorcelain } = await import('@cleocode/worktree');
@@ -1017,25 +1234,31 @@ async function validatedPublicationPath(root: string, destination: string): Prom
       probe(canonicalRoot, ['worktree', 'list', '--porcelain']), // raw-git-worktree-ok: T13376 read-only publication admission requires sanitized Git environment and bounded probe; canonical SDK parser validates the registry.
     );
     for (const entry of registered) {
-      const taskId = basename(entry.path);
-      if (!/^T\d+$/.test(taskId)) continue;
-      const expected = join(canonicalBase, taskId);
+      // T14135: any worktree at the canonical CLEO location of this project is a
+      // target, whatever its directory name (T13376 required `T####`).
+      const name = basename(entry.path);
       const checkout = await canonicalizePath(entry.path);
+      // T14081: remember a linked worktree the destination falls in, to say why it is refused.
+      if (checkout !== canonicalRoot && inside(checkout, canonicalDestination))
+        linked ??= entry.path;
+      const expected = join(canonicalBase, name);
       if (
         checkout !== expected ||
-        !(inside(checkout, destination) || inside(join(worktreeBase, taskId), destination)) ||
+        !(inside(checkout, destination) || inside(join(worktreeBase, name), destination)) ||
         !inside(checkout, canonicalDestination)
       )
         continue;
       const checkoutCommon = await canonicalizePath(
         probe(checkout, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
       );
-      if (checkoutCommon === common) return canonicalDestination;
+      if (checkoutCommon === common) {
+        return { path: canonicalDestination, origin: await projectDirIn(canonicalRoot, checkout) };
+      }
     }
   } catch {
     // Missing/unreadable Git registration supplies no additional authority.
   }
-  return null;
+  return linked ? { refused: 'non-canonical-worktree', worktree: linked } : { refused: 'outside' };
 }
 
 /**
@@ -1082,6 +1305,19 @@ export async function publishDocs(opts: {
   projectRoot?: string;
   /** When true, allow writing to paths outside `projectRoot`. Default: `false`. */
   allowOutsideRoot?: boolean;
+  /**
+   * Run every check a real publish runs (owner, attachment, bytes, path
+   * containment) and return what would be written, writing nothing — not
+   * even the destination directory (T13919, T12583).
+   */
+  dryRun?: boolean;
+  /**
+   * The caller's working directory, passed by the CLI dispatch layer. When it
+   * is a worktree at the project's canonical CLEO location, a relative
+   * `toPath` resolves under that worktree, not the project root (T14135).
+   * Omitted, a relative `toPath` resolves under the project root.
+   */
+  cwd?: string;
 }): Promise<DocsPublishResult> {
   const root = opts.projectRoot ?? getProjectRoot();
   const blobs = await blobList(opts.ownerId, root).catch(() => []);
@@ -1103,9 +1339,16 @@ export async function publishDocs(opts: {
     // whose bytes were never mirrored/consolidated fails loudly instead of
     // silently publishing stale legacy bytes.
     const store = createAttachmentStore();
+    // T14288: a slug (live or alias) resolves to the doc's head content.
+    const bySlug = async (slug: string) => {
+      const { resolveDocRef } = await import('./slug-rename.js');
+      const ref = await resolveDocRef(root, slug).catch(() => null);
+      const meta = ref ? await store.getMetadata(ref.ownRow.id, root).catch(() => null) : null;
+      return ref && meta ? { ...meta, sha256: ref.sha256 } : undefined;
+    };
     const metadata = opts.attachmentId
       ? ((await store.getMetadata(opts.attachmentId, root).catch(() => null)) ??
-        (await store.findBySlug(opts.attachmentId, root).catch(() => null))?.metadata)
+        (await bySlug(opts.attachmentId)))
       : (await store.listByOwner('task', opts.ownerId, root).catch(() => [])).sort((a, b) =>
           b.createdAt.localeCompare(a.createdAt),
         )[0];
@@ -1155,10 +1398,16 @@ export async function publishDocs(opts: {
   }
 
   // Resolve to absolute, then enforce project-root containment unless opted out.
+  // T14135: run from a canonical CLEO worktree, a relative --to lands in it.
+  const worktreeDir =
+    isAbsolute(opts.toPath) || opts.cwd === undefined
+      ? null
+      : await canonicalWorktreeProjectDir(root, opts.cwd);
+  const relativeBase = worktreeDir ?? root;
   let publishedPath = isAbsolute(opts.toPath)
     ? resolvePath(opts.toPath)
-    : resolvePath(root, opts.toPath);
-  let publicationOrigin = root;
+    : resolvePath(relativeBase, opts.toPath);
+  let publicationOrigin = relativeBase;
 
   if (!opts.allowOutsideRoot) {
     // T13376: validate in the SDK so every caller shares the same boundary.
@@ -1167,15 +1416,53 @@ export async function publishDocs(opts: {
     const canonicalRoot = await canonicalizePath(root);
     const lexicalPath = isAbsolute(opts.toPath)
       ? resolvePath(opts.toPath)
-      : resolvePath(canonicalRoot, opts.toPath);
-    const validatedPath = await validatedPublicationPath(root, lexicalPath);
-    if (!validatedPath) {
-      throw new Error(
-        `publishDocs: refusing to write outside projectRoot "${root}" (resolved to "${publishedPath}"). Pass allowOutsideRoot:true to override.`,
+      : resolvePath(worktreeDir ?? canonicalRoot, opts.toPath);
+    const validated = await validatedPublicationPath(root, lexicalPath);
+    if (!('path' in validated)) {
+      const canonicalWorktrees = join(
+        resolveWorktreeRootForHash(computeProjectHash(canonicalRoot)),
+        'T<id>',
+      );
+      const linkedWorktree = validated.refused === 'non-canonical-worktree';
+      // T13919: a typed refusal (not E_INTERNAL), the same in dry-run and
+      // execute; the CLI has no override. T14081: a linked worktree outside the
+      // canonical CLEO path is refused by design (T13376) — say so and name the
+      // two supported routes.
+      // @sync-invariant none:input-shape the destination path is caller input; nothing is written or synced
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        linkedWorktree
+          ? `publishDocs: refusing to publish into linked worktree "${validated.worktree}": only the canonical CLEO worktree path (${canonicalWorktrees}) is a publication target besides the project root "${root}" (T13376)`
+          : `publishDocs: refusing to write outside projectRoot "${root}" (resolved to "${publishedPath}")`,
+        {
+          fix: linkedWorktree
+            ? `Only canonical CLEO worktrees are publication targets (T13376). Either publish into the store's project root (cleo docs publish --to <path under ${root}>), or run from a CLEO-created worktree (cleo orchestrate spawn <taskId>, at ${canonicalWorktrees}).`
+            : `Publish under the project root or a registered canonical task worktree (cleo worktree list); a relative --to resolves under ${root}.`,
+          details: {
+            field: 'toPath',
+            expected: 'a path under the project root or a registered canonical task worktree',
+            actual: publishedPath,
+            projectRoot: root,
+            ...(linkedWorktree ? { linkedWorktree: validated.worktree } : {}),
+          },
+        },
       );
     }
-    publishedPath = validatedPath;
-    publicationOrigin = canonicalRoot;
+    publishedPath = validated.path;
+    publicationOrigin = validated.origin;
+  }
+
+  if (opts.dryRun === true) {
+    return {
+      publishedPath,
+      relativePath: relative(publicationOrigin, publishedPath),
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+      bytes: bytes.byteLength,
+      blobSha256: target.sha256,
+      blobName: target.name,
+      ownerId: opts.ownerId,
+      dryRun: true,
+    };
   }
 
   // Tmp name carries pid + random suffix so concurrent publishes never collide.
@@ -1448,18 +1735,35 @@ export interface DocsDriftItem {
   readonly blobName: string;
   /** Project-root-relative path the blob was published to. */
   readonly publishedPath: string;
-  /** SHA-256 of the blob in the manifest (the docs SSoT). */
+  /**
+   * SHA-256 of the blob THIS ledger row published (`lastBlobSha`). Two rows of
+   * one owner at different blobs show different values here (T14633).
+   */
   readonly blobSha: string;
+  /**
+   * SHA-256 of the doc's current head blob in the manifest (the docs SSoT),
+   * which drift is judged against. Equals {@link blobSha} when the row
+   * published the head; falls back to it when the manifest lacks the blob.
+   */
+  readonly headBlobSha: string;
   /** SHA-256 of the file at `publishedPath`, or `null` when missing. */
   readonly fileSha: string | null;
   /**
    * Drift classification:
-   *   - `in-sync`  — blobSha === fileSha
+   *   - `in-sync`  — headBlobSha === fileSha
    *   - `added`    — file exists on disk but no row in the manifest (rare; never set today)
-   *   - `modified` — blobSha !== fileSha and file is present
-   *   - `deleted`  — file is missing from disk
+   *   - `modified` — headBlobSha !== fileSha and file is present
+   *   - `deleted`  — file is missing from disk and from the places below
+   *   - `pending-merge` — missing here, present in a canonical CLEO worktree
+   *     of the project that has not merged yet (T14135)
+   *
+   * A file missing from this checkout but tracked on the default branch is
+   * judged from the default branch's bytes (`in-sync`/`modified`), since the
+   * checkout only has not pulled the merge yet (T14135).
    */
-  readonly drift: 'in-sync' | 'added' | 'modified' | 'deleted';
+  readonly drift: 'in-sync' | 'added' | 'modified' | 'deleted' | 'pending-merge';
+  /** Where the bytes were read when not from this checkout: a default-branch ref or a worktree path (T14135). */
+  readonly source?: string;
 }
 
 /**
@@ -1471,7 +1775,7 @@ export interface DocsDriftItem {
 export interface DocsStatusResult {
   /** Each recorded publication, with drift classification. */
   readonly items: readonly DocsDriftItem[];
-  /** True when every item is `in-sync`. */
+  /** True when every item is `in-sync` or `pending-merge`. */
   readonly allInSync: boolean;
 }
 
@@ -1486,7 +1790,9 @@ export interface DocsStatusResult {
  * The `added` classification is reserved for files-on-disk-without-a-manifest-row
  * and is not produced today — `status` operates strictly on the ledger.
  *
- * @param opts - Optional `projectRoot`.
+ * @param opts - Optional `projectRoot` (store and ledger) and `checkoutRoot`
+ *   (where the mirrors are read; default the project root). Run from a CLEO
+ *   worktree, the mirrors are that worktree's (T14188).
  * @returns Items list + `allInSync` boolean. Suitable for CI exit-code gating
  *          (0 when `allInSync`, 2 otherwise).
  *
@@ -1499,8 +1805,12 @@ export interface DocsStatusResult {
  * if (!status.allInSync) process.exit(2);
  * ```
  */
-export async function statusDocs(opts?: { projectRoot?: string }): Promise<DocsStatusResult> {
+export async function statusDocs(opts?: {
+  projectRoot?: string;
+  checkoutRoot?: string;
+}): Promise<DocsStatusResult> {
   const root = opts?.projectRoot ?? getProjectRoot();
+  const checkout = opts?.checkoutRoot ?? root;
   const ledger = await readPublicationsLedger(root);
   if (ledger.length === 0) {
     return { items: [], allInSync: true };
@@ -1508,8 +1818,9 @@ export async function statusDocs(opts?: { projectRoot?: string }): Promise<DocsS
 
   const { readFile, stat } = await import('node:fs/promises');
 
-  // Refresh blob shas from the manifest so the ledger drives WHICH paths to
-  // check but the latest manifest drives the authoritative SSoT sha.
+  // The ledger drives WHICH paths to check and reports the blob each row
+  // published; the latest manifest supplies the head sha drift is judged
+  // against (T14633: never report the head as a row's published blob).
   const ownerCache = new Map<string, Map<string, string>>();
   async function getBlobSha(ownerId: string, blobName: string, ledgerSha: string): Promise<string> {
     let perOwner = ownerCache.get(ownerId);
@@ -1524,11 +1835,9 @@ export async function statusDocs(opts?: { projectRoot?: string }): Promise<DocsS
 
   const items: DocsDriftItem[] = [];
   for (const row of ledger) {
-    const filePath = isAbsolute(row.publishedPath)
-      ? row.publishedPath
-      : resolvePath(root, row.publishedPath);
+    const filePath = resolvePublishedMirror(root, checkout, row.publishedPath);
 
-    const blobSha = await getBlobSha(row.ownerId, row.blobName, row.lastBlobSha);
+    const headBlobSha = await getBlobSha(row.ownerId, row.blobName, row.lastBlobSha);
 
     let fileSha: string | null = null;
     let exists = false;
@@ -1549,9 +1858,20 @@ export async function statusDocs(opts?: { projectRoot?: string }): Promise<DocsS
     }
 
     let drift: DocsDriftItem['drift'];
+    let source: string | undefined;
     if (!exists || fileSha === null) {
-      drift = 'deleted';
-    } else if (fileSha === blobSha) {
+      const elsewhere = await locateUnpulledMirror(root, row.publishedPath);
+      if (elsewhere === null) {
+        drift = 'deleted';
+      } else if (elsewhere.kind === 'default-branch') {
+        fileSha = elsewhere.sha256;
+        source = elsewhere.source;
+        drift = fileSha === headBlobSha ? 'in-sync' : 'modified';
+      } else {
+        source = elsewhere.source;
+        drift = 'pending-merge';
+      }
+    } else if (fileSha === headBlobSha) {
       drift = 'in-sync';
     } else {
       drift = 'modified';
@@ -1561,14 +1881,100 @@ export async function statusDocs(opts?: { projectRoot?: string }): Promise<DocsS
       ownerId: row.ownerId,
       blobName: row.blobName,
       publishedPath: row.publishedPath,
-      blobSha,
+      blobSha: row.lastBlobSha,
+      headBlobSha,
       fileSha,
       drift,
+      ...(source !== undefined ? { source } : {}),
     });
   }
 
   return {
     items,
-    allInSync: items.every((i) => i.drift === 'in-sync'),
+    allInSync: items.every((i) => i.drift === 'in-sync' || i.drift === 'pending-merge'),
   };
+}
+
+/**
+ * Resolve a `docs_publications` path to the file it names (T14195). An
+ * absolute path is taken as-is; a relative path that leaves the project root
+ * (a legacy row such as `../../Library/…/worktrees/<hash>/<id>/docs/x.md`) was
+ * recorded against the project root, so it resolves there; any other relative
+ * path resolves in the invoking checkout, whose mirrors are read (T14188).
+ *
+ * @param projectRoot - Project root the ledger rows were recorded against.
+ * @param checkoutRoot - Checkout whose mirrors are read (a worktree or the root).
+ * @param publishedPath - The row's `publishedPath`.
+ * @returns Absolute path of the mirror file.
+ */
+export function resolvePublishedMirror(
+  projectRoot: string,
+  checkoutRoot: string,
+  publishedPath: string,
+): string {
+  if (isAbsolute(publishedPath)) return publishedPath;
+  const rel = relative(projectRoot, resolvePath(projectRoot, publishedPath));
+  const leavesRoot = rel.startsWith('..') || isAbsolute(rel);
+  return resolvePath(leavesRoot ? projectRoot : checkoutRoot, publishedPath);
+}
+
+/**
+ * Find a mirror that is missing from this checkout only because the checkout
+ * has not pulled it (T14135): tracked on the default branch (its bytes
+ * hashed), or present in an unmerged worktree at the project's canonical
+ * CLEO location. Null when the path is absolute, outside the project, or
+ * found in neither place.
+ *
+ * @internal
+ */
+async function locateUnpulledMirror(
+  root: string,
+  publishedPath: string,
+): Promise<
+  | { kind: 'default-branch'; sha256: string; source: string }
+  | { kind: 'worktree'; source: string }
+  | null
+> {
+  if (isAbsolute(publishedPath)) return null;
+  const rel = relative(root, resolvePath(root, publishedPath));
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return null;
+  const top = gitToplevel(root);
+  if (top === null) return null;
+  const canonicalRoot = await canonicalizePath(root);
+  const sub = relative(await canonicalizePath(top), canonicalRoot);
+  const repoRel = (sub === '' ? rel : join(sub, rel)).split(sep).join('/');
+  for (const ref of gitDefaultBranchRefs(top)) {
+    try {
+      const bytes = execFileSync(
+        'git',
+        ['show', `${ref}:${repoRel}`],
+        boundedExecOptions({
+          cwd: top,
+          env: discoveryEnv(),
+          timeout: 10000,
+          maxBuffer: 64 * 1024 * 1024,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      );
+      return {
+        kind: 'default-branch',
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+        source: ref,
+      };
+    } catch {
+      // Not tracked on this ref; try the next.
+    }
+  }
+  const base = resolveWorktreeRootForHash(computeProjectHash(canonicalRoot));
+  let names: string[] = [];
+  try {
+    names = readdirSync(base);
+  } catch {
+    return null;
+  }
+  for (const name of names) {
+    const candidate = join(base, name, sub, rel);
+    if (existsSync(candidate)) return { kind: 'worktree', source: join(base, name) };
+  }
+  return null;
 }

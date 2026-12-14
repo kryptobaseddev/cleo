@@ -17,8 +17,10 @@ import { randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
+  CreateWorktreeFailure,
   CreateWorktreeOptions,
   CreateWorktreeResult,
+  DestroyWorktreeResult,
   WorktreeHook,
   WorktreeInstallOutcome,
   WorktreeLockAcquisition,
@@ -41,50 +43,75 @@ interface CreateWorktreeResultWithBootstrap extends CreateWorktreeResult {
 }
 
 import { BRANCH_LOCK_ERROR_CODES } from '@cleocode/contracts/branch-lock.js';
-import { getCleoWorktreesRoot, pathEnvKey, prependPathEntry } from '@cleocode/paths';
-import { countUnmergedCommits, getGitRoot, gitSilent, gitSync, resolveHeadRef } from './git.js';
 import {
-  computeProjectHash,
-  resolveTaskWorktreePath,
-  resolveWorktreeRootForHash,
-} from './paths.js';
-import { addWorktreeToSentinelIndex, appendWorktreeAuditLog } from './worktree-audit.js';
+  getCleoWorktreesRoot,
+  getNoindexWorktreesBase,
+  pathEnvKey,
+  prependPathEntry,
+} from '@cleocode/paths';
+import { countUnmergedCommits, getGitRoot, gitSilent, gitSync, resolveHeadRef } from './git.js';
+import { computeProjectHash, resolveTaskWorktreePath } from './paths.js';
+import {
+  addWorktreeToSentinelIndex,
+  appendWorktreeAuditLog,
+  readRecordedWorktreeBase,
+  removeWorktreeFromSentinelIndex,
+} from './worktree-audit.js';
+import { disposeOwnedWorktree } from './worktree-dispose.js';
 import { acquireWorktreeTaskLock, releaseWorktreeTaskLock } from './worktree-lock.js';
 import { assertNoWorktreeConfigLeak, ensureWorktreeBuildReady } from './worktree-preflight.js';
 
 /**
- * Assert that `targetPath` sits inside the canonical XDG worktrees root
- * (`<cleoHome>/worktrees/`). Throws `E_WT_LOCATION_FORBIDDEN` if not.
+ * Assert that targetPath is a place CLEO may put a worktree. Throws
+ * E_WT_LOCATION_FORBIDDEN if not.
  *
- * Per AC4 / council verdict D009: there is NO escape hatch — not even a
- * `CLEO_FORCE_LOCATION` env var. Worktrees outside the canonical location
- * are unconditionally rejected.
+ * T14803 (2026-12-10, CLEO owner decision superseding the D009 root): new
+ * worktrees go only under ~/Worktrees.noindex/<project>/ (see
+ * getNoindexWorktreesBase). A worktree that already exists in the legacy root
+ * '<cleoHome>/worktrees/<hash>/' is still accepted, so a re-spawn reuses it;
+ * nothing is moved. As under D009 there is no escape hatch.
  *
- * @param targetPath - Absolute path that will be passed to `git worktree add`.
- * @throws Error with code `E_WT_LOCATION_FORBIDDEN` when outside canonical root.
+ * @param targetPath - Absolute path that will be passed to git worktree add.
+ * @throws Error with code E_WT_LOCATION_FORBIDDEN when outside both rules.
  *
  * @task T9809
+ * @task T14300
+ * @task T14803
  */
-function assertCanonicalWorktreeLocation(targetPath: string): void {
-  const canonicalRoot = getCleoWorktreesRoot();
-  // Normalise both paths to use forward slashes and ensure the root ends with
-  // a separator so we don't accidentally match a sibling path that shares a
-  // prefix (e.g. `/cleo-home/worktrees-other/` vs `/cleo-home/worktrees/`).
-  const normalRoot = canonicalRoot.endsWith('/') ? canonicalRoot : `${canonicalRoot}/`;
+export function assertCanonicalWorktreeLocation(targetPath: string): void {
+  const withSlash = (p: string): string => {
+    const fwd = p.replaceAll('\\', '/');
+    return fwd.endsWith('/') ? fwd : fwd + '/';
+  };
   const normalTarget = targetPath.replaceAll('\\', '/');
-  const normalRootFwd = normalRoot.replaceAll('\\', '/');
-
-  if (!normalTarget.startsWith(normalRootFwd)) {
-    throw Object.assign(
-      new Error(
-        `E_WT_LOCATION_FORBIDDEN: worktree path "${targetPath}" is outside the ` +
-          `canonical XDG location "${canonicalRoot}". ` +
-          `All worktrees MUST live under <cleoHome>/worktrees/<projectHash>/<taskId>/. ` +
-          `There is no override — see Saga T9800 SG-WORKTREE-CANON and ADR decision D009.`,
-      ),
-      { code: 'E_WT_LOCATION_FORBIDDEN', targetPath, canonicalRoot },
-    );
-  }
+  const newBase = getNoindexWorktreesBase();
+  const legacyRoot = getCleoWorktreesRoot();
+  // Prefix checks end in a separator so a sibling such as
+  // Worktrees.noindex-other/ never matches.
+  if (normalTarget.startsWith(withSlash(newBase))) return;
+  if (normalTarget.startsWith(withSlash(legacyRoot)) && existsSync(targetPath)) return;
+  throw Object.assign(
+    new Error(
+      'E_WT_LOCATION_FORBIDDEN: worktree path "' +
+        targetPath +
+        '" is outside the worktree root "' +
+        newBase +
+        '" on this machine. New worktrees MUST live under ' +
+        withSlash(newBase) +
+        '<project>/<taskId>/ (T14803, superseding the D009 root). There is no override.',
+    ),
+    {
+      code: 'E_WT_LOCATION_FORBIDDEN',
+      targetPath,
+      canonicalRoot: newBase,
+      fix:
+        'Create the worktree under ' +
+        withSlash(newBase) +
+        '<project>/<taskId>/ (the computed root on this machine), not at "' +
+        targetPath +
+        '".',
+    },
+  );
 }
 
 import { runProjectWorktreeHooks, runWorktreeHooks } from './worktree-hooks.js';
@@ -93,7 +120,11 @@ import {
   configureWorktreePnpmStore,
   installWorktreeDependencies,
   isNpmrcTracked,
+  workerInstallCommand,
 } from './worktree-pnpm.js';
+import { ensureProjectWorktreeRoot } from './worktree-root.js';
+
+export { workerInstallCommand };
 
 /**
  * Apply the T9226 spawn-clone-exclude filter to a newly created worktree.
@@ -234,25 +265,6 @@ function discardBranchName(gitRoot: string, branch: string, fallbackRef: string)
 }
 
 /**
- * What a worker runs when provisioning did not install dependencies (T13524).
- * It goes through the heavy queue and installs into the worktree's own store:
- * concurrent installs into the shared global store corrupt `.pnpm/` with
- * `@@`-prefixed directories (T9938, T13538), and deferral happens exactly when
- * many spawns are in flight.
- *
- * @param worktreePath - The worktree the command installs into.
- * @returns The shell command.
- * @task T13524
- * @task T13538
- */
-export function workerInstallCommand(worktreePath: string): string {
-  return (
-    'cleo run --wait --class build -- pnpm install --frozen-lockfile --prefer-offline ' +
-    `--store-dir ${shellQuote(join(worktreePath, '.pnpm-store'))}`
-  );
-}
-
-/**
  * Run the dependency install for a fresh worktree (T9938 / T11489), recording
  * the paths in `copiedPaths` / `failedPaths` for the bootstrap envelope.
  */
@@ -296,6 +308,114 @@ function runWorktreeInstall(
 }
 
 /**
+ * Resolve an explicit spawn base to a commit sha (T14027).
+ *
+ * @param gitRoot - Repository root.
+ * @param ref - The ref the caller named (branch, tag, sha, ...).
+ * @returns The full commit sha.
+ * @throws `E_WORKTREE_BASE_INVALID` when the ref does not name a commit.
+ */
+function resolveBaseCommit(gitRoot: string, ref: string): string {
+  const sha = ref.startsWith('-') ? null : tryRevParse(gitRoot, `${ref}^{commit}`);
+  if (sha) return sha;
+  throw Object.assign(
+    new Error(
+      `${BRANCH_LOCK_ERROR_CODES.E_WORKTREE_BASE_INVALID}: base "${ref}" does not resolve to a ` +
+        `commit in ${gitRoot}. Nothing was created; fetch the ref or pass an existing branch, tag or sha.`,
+    ),
+    { code: BRANCH_LOCK_ERROR_CODES.E_WORKTREE_BASE_INVALID, baseRef: ref },
+  );
+}
+
+/** `git rev-parse --verify` a ref, or `null` when it does not resolve. */
+function tryRevParse(gitRoot: string, ref: string): string | null {
+  try {
+    return gitSync(['rev-parse', '--verify', '--quiet', ref], gitRoot) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Refuse to reuse a task's existing worktree or branch under an explicit base
+ * it was not cut from (T14027). Its base is the `baseSha` recorded when it was
+ * created; without a record, the requested base must at least be in its
+ * history. A refusal leaves it untouched: it is never rebased, reset or
+ * removed (T12506).
+ *
+ * @param projectRoot - Project root (the audit log).
+ * @param taskId - Task whose worktree or branch exists.
+ * @param ctx - Provisioning context (`explicitBaseSha` null: no check).
+ * @param tip - Commit the existing worktree or branch points at.
+ * @throws `E_WORKTREE_BASE_MISMATCH` when the bases differ.
+ */
+function assertExistingBase(
+  projectRoot: string,
+  taskId: string,
+  ctx: ProvisionContext,
+  tip: string,
+): void {
+  const requested = ctx.explicitBaseSha;
+  if (requested === null) return;
+  const recorded = readRecordedWorktreeBase(projectRoot, taskId, ctx.worktreePath);
+  const contained = gitSilent(['merge-base', '--is-ancestor', requested, tip], ctx.gitRoot);
+  if (contained && (recorded === null || recorded === requested)) return;
+  throw Object.assign(
+    new Error(
+      `${BRANCH_LOCK_ERROR_CODES.E_WORKTREE_BASE_MISMATCH}: ${ctx.branch} already exists ` +
+        `(at ${tip}${recorded ? `, created from ${recorded}` : ''}) and is not based on ${requested}. ` +
+        `It was left untouched. Spawn without --base to reuse it, or integrate it yourself first.`,
+    ),
+    {
+      code: BRANCH_LOCK_ERROR_CODES.E_WORKTREE_BASE_MISMATCH,
+      requestedBase: requested,
+      recordedBase: recorded,
+      tip,
+    },
+  );
+}
+
+/**
+ * The environment an agent spawned into a task worktree runs with: the
+ * isolation keys its spawn prompt exports, plus the git shim on `PATH` when
+ * the caller installed it. One builder for a fresh worktree and a resumed one
+ * (T14126: `--resume` returned none of these).
+ *
+ * @param worktreePath - Absolute worktree path.
+ * @param branch - The task branch (`task/<id>`).
+ * @param projectHash - The owning project's hash.
+ * @param gitShim - The installed git shim, when there is one.
+ * @returns The variables; identity keys (`CLEO_SESSION_ID`, `CLEO_AGENT_ID`) are the caller's.
+ * @task T14126
+ */
+export function buildWorktreeEnvVars(
+  worktreePath: string,
+  branch: string,
+  projectHash: string,
+  gitShim?: CreateWorktreeOptions['gitShim'],
+): Record<string, string> {
+  const pathKey = pathEnvKey();
+  // T13522: advertise strict protection only when the caller installed the shim.
+  const shimActive = gitShim?.installed === true;
+  return {
+    CLEO_AGENT_ROLE: 'worker',
+    CLEO_AGENT_CWD: worktreePath,
+    CLEO_WORKTREE_ROOT: worktreePath,
+    CLEO_WORKTREE_BRANCH: branch,
+    CLEO_PROJECT_HASH: projectHash,
+    CLEO_BRANCH_PROTECTION: shimActive ? 'strict' : 'unavailable',
+    ...(shimActive && gitShim
+      ? {
+          CLEO_SHIM_MARKER: '.cleo/bin/git-shim',
+          // Platform delimiter: ':' would fuse the shim dir with the first real
+          // Windows PATH entry and lose both (T12605).
+          [pathKey]: prependPathEntry(gitShim.dir, process.env[pathKey]),
+        }
+      : {}),
+  };
+}
+
+/**
  * Create a git worktree for an agent task.
  *
  * Steps:
@@ -323,7 +443,9 @@ function runWorktreeInstall(
  * @param projectRoot - Absolute path to the project root directory.
  * @param options - Options controlling the worktree creation.
  * @returns The created worktree result with env vars and preamble.
- * @throws Error if git worktree add fails.
+ * @throws Error if git worktree add fails. Every rethrown error carries
+ *   {@link CreateWorktreeFailure}: a worktree this call created is already
+ *   removed, under the per-task lock, and the outcome is in `cleanup` (T14407).
  *
  * @task T1161
  * @task T1878
@@ -337,16 +459,24 @@ export async function createWorktree(
 
   const gitRoot = getGitRoot(projectRoot);
   const projectHash = computeProjectHash(projectRoot);
-  const worktreeRoot = resolveWorktreeRootForHash(projectHash);
+  // T14803: new worktrees live under ~/Worktrees.noindex/<project>/; creating
+  // the root writes .metadata_never_index and runs tmutil addexclusion on
+  // macOS (fail-open). Existing legacy worktrees stay where they are.
+  const worktreeRoot = ensureProjectWorktreeRoot(projectRoot).root;
   mkdirSync(worktreeRoot, { recursive: true });
 
   const branch = options.branchName ?? `task/${taskId}`;
-  const baseRef = options.baseRef ?? resolveHeadRef(gitRoot);
+  // T14027: an explicit base is resolved to a commit before anything is
+  // touched, and the branch is created from that sha, so a ref that moves
+  // mid-spawn cannot change what the worker starts from.
+  const explicitBaseSha =
+    options.baseRef !== undefined ? resolveBaseCommit(gitRoot, options.baseRef) : null;
+  const baseRef = explicitBaseSha ?? resolveHeadRef(gitRoot);
   const worktreePath = resolveTaskWorktreePath(projectHash, taskId);
 
   // AC1 / T9809: reject any path outside the canonical XDG worktrees root.
   // This check runs BEFORE any filesystem mutation so the error is always clean.
-  // There is NO escape hatch — per council verdict D009 the ban is absolute.
+  // T14803 supersedes the D009 root: the ban stays absolute, the root moved.
   assertCanonicalWorktreeLocation(worktreePath);
 
   // T11489 — DHQ-037/019: detect and auto-heal a leaked core.worktree key in
@@ -374,6 +504,7 @@ export async function createWorktree(
     projectHash,
     branch,
     baseRef,
+    explicitBaseSha,
     worktreePath,
     hooks,
     lockWorktree,
@@ -384,15 +515,99 @@ export async function createWorktree(
   try {
     return await provisionUnderLock(projectRoot, options, ctx);
   } catch (err) {
-    releaseWorktreeTaskLock(projectHash, taskId, lock.record.token);
-    // T12506: tell callers whether THIS call created the worktree directory.
-    // Only then may they clean it up; any other failure left a pre-existing
-    // (possibly live) worktree that must never be destroyed.
-    if (err !== null && typeof err === 'object') {
-      Object.assign(err, { freshWorktreeCreated: ctx.freshWorktreeCreated });
+    // T12506: only a worktree THIS call created may go; any other failure left
+    // a pre-existing (possibly live) worktree that must never be destroyed.
+    // T14407: it is removed here, before the lock is released. Afterwards a
+    // concurrent re-spawn may own the path, so no caller may clean up.
+    const failure: CreateWorktreeFailure = { freshWorktreeCreated: ctx.freshWorktreeCreated };
+    if (ctx.freshWorktreeCreated) {
+      try {
+        failure.cleanup = removeFailedProvision(projectRoot, taskId, ctx);
+      } catch (cleanupErr) {
+        failure.cleanup = {
+          taskId,
+          worktreeRemoved: false,
+          branchDeleted: false,
+          error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+        };
+      }
     }
+    releaseWorktreeTaskLock(projectHash, taskId, lock.record.token);
+    if (err !== null && typeof err === 'object') Object.assign(err, failure);
     throw err;
   }
+}
+
+/**
+ * Remove the worktree a failed {@link createWorktree} call created (T14407).
+ *
+ * It removes exactly `ctx.worktreePath` and `ctx.branch`, never whatever
+ * checkout of the task git lists first, through {@link disposeOwnedWorktree}:
+ * only while `ctx.lock` still holds the task lock, checked and removed under
+ * the lock's mutex (T14489). A same-holder re-spawn that re-entered replaced
+ * the token and owns the worktree now, so it is kept.
+ *
+ * @internal
+ */
+function removeFailedProvision(
+  projectRoot: string,
+  taskId: string,
+  ctx: ProvisionContext,
+): DestroyWorktreeResult {
+  const { gitRoot, projectHash, worktreePath, branch, lock } = ctx;
+  const reason = 'failed-provision-cleanup';
+  const result: DestroyWorktreeResult = {
+    taskId,
+    worktreeRemoved: false,
+    branchDeleted: false,
+    force: true,
+  };
+  // T14489: the token check, path and branch match and removal all run under
+  // the lock's mutex, so no re-entered or successor lock loses its worktree.
+  const owned = disposeOwnedWorktree({
+    projectHash,
+    taskId,
+    worktreePath,
+    branch,
+    lockToken: lock.record.token,
+    gitRoot,
+    projectRoot,
+    reason,
+    force: true,
+  });
+  const { disposal } = owned;
+  if (disposal?.archive) result.archive = disposal.archive;
+  if (disposal?.kept) result.kept = disposal.kept;
+  if (disposal) result.dirty = disposal.unpreserved !== undefined;
+  if (owned.outcome !== 'removed') {
+    result.error = `Worktree kept: ${owned.reason}`;
+  } else {
+    result.worktreeRemoved = true;
+    gitSilent(['worktree', 'prune'], gitRoot);
+    try {
+      const exists = gitSync(['branch', '--list', branch], gitRoot).trim() !== '';
+      const unmerged = exists ? countUnmergedCommits(gitRoot, branch, ['HEAD']) : 0;
+      if (unmerged > 0) {
+        result.error = `Branch '${branch}' kept: ${unmerged} commit(s) are on neither origin/main nor HEAD.`;
+      } else if (exists) {
+        gitSync(['branch', '-D', branch], gitRoot);
+        result.branchDeleted = true;
+      }
+    } catch (err) {
+      result.error = `Failed to delete branch: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+  appendWorktreeAuditLog(projectRoot, {
+    action: 'destroy',
+    xdgPath: worktreePath,
+    taskId,
+    branch,
+    reason,
+    success: result.worktreeRemoved && result.error === undefined,
+    ...(result.error !== undefined ? { error: result.error } : {}),
+  });
+  if (result.worktreeRemoved) removeWorktreeFromSentinelIndex(gitRoot, taskId);
+  return result;
 }
 
 /** Resolved inputs shared by {@link createWorktree} and {@link provisionUnderLock}. */
@@ -401,6 +616,8 @@ interface ProvisionContext {
   projectHash: string;
   branch: string;
   baseRef: string;
+  /** The commit an explicit `options.baseRef` resolved to; `null` for the HEAD default (T14027). */
+  explicitBaseSha: string | null;
   worktreePath: string;
   hooks: WorktreeHook[];
   lockWorktree: boolean;
@@ -447,6 +664,7 @@ async function provisionUnderLock(
         { code: BRANCH_LOCK_ERROR_CODES.E_WORKTREE_INVALID, worktreePath },
       );
     }
+    assertExistingBase(projectRoot, taskId, ctx, gitSync(['rev-parse', 'HEAD'], worktreePath));
     process.stderr.write(
       `[worktree] re-attaching existing worktree at ${worktreePath} (lock ${lock.status}` +
         `${lock.reclaimReason ? `: previous holder ${lock.reclaimReason}` : ''}); nothing removed\n`,
@@ -464,6 +682,7 @@ async function provisionUnderLock(
     const branchExists = gitSync(['branch', '--list', branch], gitRoot).trim() !== '';
 
     if (branchExists) {
+      assertExistingBase(projectRoot, taskId, ctx, gitSync(['rev-parse', branch], gitRoot));
       // T1927: detect orphan history — commits on task/<taskId> that are not
       // reachable from baseRef. Merging such a branch would import garbage
       // history into the integration base.
@@ -618,9 +837,15 @@ async function provisionUnderLock(
           new Error(
             `E_WT_IDENTITY_MISMATCH: worktree projectId "${worktreeProjectId}" ` +
               `does not match parent projectId "${parentProjectId}". ` +
-              `The worktree .cleo/project-info.json is corrupt or copied from a different project.`,
+              `The worktree .cleo/project-info.json is corrupt or copied from a different project. ` +
+              `In the parent project run cleo doctor project-identity --resolve --dry-run, then cleo doctor project-identity --resolve, and create the worktree again.`,
           ),
-          { code: 'E_WT_IDENTITY_MISMATCH', parentProjectId, worktreeProjectId },
+          {
+            code: 'E_WT_IDENTITY_MISMATCH',
+            parentProjectId,
+            worktreeProjectId,
+            fix: 'cleo doctor project-identity --resolve',
+          },
         );
       }
     } catch (err: unknown) {
@@ -708,26 +933,7 @@ async function provisionUnderLock(
     ? []
     : await runWorktreeHooks(hooks, 'post-start', worktreePath);
 
-  // Build env vars for agent spawn.
-  const pathKey = pathEnvKey();
-  // T13522: advertise strict protection only when the caller installed the shim.
-  const shimActive = options.gitShim?.installed === true;
-  const envVars: Record<string, string> = {
-    CLEO_AGENT_ROLE: 'worker',
-    CLEO_AGENT_CWD: worktreePath,
-    CLEO_WORKTREE_ROOT: worktreePath,
-    CLEO_WORKTREE_BRANCH: branch,
-    CLEO_PROJECT_HASH: projectHash,
-    CLEO_BRANCH_PROTECTION: shimActive ? 'strict' : 'unavailable',
-    ...(shimActive && options.gitShim
-      ? {
-          CLEO_SHIM_MARKER: '.cleo/bin/git-shim',
-          // Platform delimiter: ':' would fuse the shim dir with the first real
-          // Windows PATH entry and lose both (T12605).
-          [pathKey]: prependPathEntry(options.gitShim.dir, process.env[pathKey]),
-        }
-      : {}),
-  };
+  const envVars = buildWorktreeEnvVars(worktreePath, branch, projectHash, options.gitShim);
 
   // Build the preamble text for agent context isolation (per acceptance criterion).
   const npmrcTracked = install.status === 'installed' && isNpmrcTracked(worktreePath);
@@ -743,7 +949,7 @@ async function provisionUnderLock(
     '  git checkout, git switch, git branch -b/-D, git reset --hard,',
     '  git worktree add/remove, git rebase, git stash pop, git push --force',
     '',
-    shimActive
+    envVars['CLEO_BRANCH_PROTECTION'] === 'strict'
       ? 'A git shim is active on your PATH that will exit 77 if you attempt these, or a push to main.'
       : 'No git shim could be installed for this worktree: these rules are NOT enforced, so follow them yourself.',
     `Your working directory is: ${worktreePath}`,
@@ -768,12 +974,19 @@ async function provisionUnderLock(
   ].join('\n');
 
   // T9805 AC3: Append audit log entry for every worktree creation.
+  // T14027: a created branch records the commit it was cut from; a reused one
+  // records the explicit base it was checked against.
+  const baseSha = reused
+    ? ctx.explicitBaseSha
+    : (ctx.explicitBaseSha ?? tryRevParse(gitRoot, baseRef));
   appendWorktreeAuditLog(projectRoot, {
     action: reused ? 'adopt' : 'create',
     xdgPath: worktreePath,
     taskId,
     branch,
     reason: reattached ? 'worktree-reattach' : reused ? 'branch-reuse' : 'spawn',
+    ...(options.baseRef !== undefined ? { baseRef: options.baseRef } : {}),
+    ...(baseSha ? { baseSha } : {}),
     success: true,
   });
 

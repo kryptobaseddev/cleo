@@ -19,6 +19,9 @@ import {
   buildGateCacheEntryBody,
   describeGateCacheMiss,
   type GateCacheState,
+  gateCacheEntryPath,
+  readGateCacheEntry,
+  sealGateCacheEntry,
 } from '../gate-result-cache.js';
 import { runGates } from '../gate-runner.js';
 
@@ -84,6 +87,20 @@ describe('describeGateCacheMiss (T13693)', () => {
       artifacts: [inputs.artifacts[0]!, { path: '/repo/src/b.ts', sha256: 'sha-b2', bytes: 2 }],
     };
     expect(why({}, 'inputs-2', changedFile)).toMatch(/in: inputs: \/repo\/src\/b\.ts\.$/);
+  });
+
+  it('caps the changed-file list at 10 and counts the rest (#2240 review)', () => {
+    const many: AcceptanceGateCacheInputs = {
+      environmentHash: 'env-1',
+      artifacts: Array.from({ length: 13 }, (_, i) => ({
+        path: `/repo/f${String(i).padStart(2, '0')}.ts`,
+        sha256: `new-${i}`,
+        bytes: 1,
+      })),
+    };
+    const text = why({}, 'inputs-3', many) ?? '';
+    expect(text).toMatch(/in: inputs: \/repo\/src\/a\.ts, \/repo\/src\/b\.ts, .* and 5 more\.$/);
+    expect(text.match(/\/repo\//g)).toHaveLength(10);
   });
 
   it('says nothing when this gate has no stored pass', () => {
@@ -156,4 +173,45 @@ describe('a cache-only run names what moved since --run cached the pass (T13693)
       rmSync(repo, { recursive: true, force: true });
     }
   }, 60_000);
+});
+
+describe('authenticated cache identity (T14596)', () => {
+  it.each([
+    { taskId: 'T2' },
+    { mergeSha: 'c'.repeat(40) },
+    { treeHash: 'd'.repeat(40) },
+    { clean: false },
+  ])('refuses a re-keyed replay with altered identity %j', (change) => {
+    const project = mkdtempSync(join(root, 'identity-'));
+    const originalState: GateCacheState = {
+      ...state,
+      taskId: 'T1',
+      mergeSha: 'b'.repeat(40),
+      treeHash: 'e'.repeat(40),
+      clean: true,
+    };
+    const key = Buffer.alloc(32, 7);
+    const original = buildGateCacheEntryBody(gate, originalState, 'inputs-1', pass)!;
+    const entry = sealGateCacheEntry(original, key);
+    mkdirSync(join(project, '.cleo/cache/evidence'), { recursive: true });
+    writeFileSync(
+      gateCacheEntryPath(project, gate, originalState, 'inputs-1'),
+      JSON.stringify(entry),
+    );
+    expect(readGateCacheEntry(project, gate, originalState, 'inputs-1', key).status).toBe('hit');
+    const replayState = { ...originalState, ...change };
+    const replay = buildGateCacheEntryBody(gate, replayState, 'inputs-1', pass)!;
+    writeFileSync(
+      gateCacheEntryPath(project, gate, replayState, 'inputs-1'),
+      JSON.stringify({
+        ...replay,
+        createdAt: original.createdAt,
+        mac: entry.mac,
+      }),
+    );
+    expect(readGateCacheEntry(project, gate, replayState, 'inputs-1', key)).toEqual({
+      status: 'invalid',
+      reason: 'entry MAC does not verify under this machine key',
+    });
+  });
 });

@@ -7,6 +7,8 @@
  * @epic T5701
  */
 
+// T10876: the git-root helper is the worktree facade's, not branch-lock's.
+export { getGitRoot } from '@cleocode/worktree';
 export type { SpawnCapability } from './adapter-registry.js';
 export {
   getProvidersWithSpawnCapability,
@@ -24,18 +26,17 @@ export {
   deriveAgentHandle,
   requireSpawnSession,
 } from './agent-identity.js';
+// Branch integration (T10862)
+export { completeAgentWorktreeViaMerge, getDefaultBranch } from './branch-integration.js';
 // Branch-lock engine (T1118, T1462, T1587, T1601)
 export type { PruneWorktreeResult } from './branch-lock.js';
 export {
   applyFsHarden,
   buildAgentEnv,
   buildWorktreeSpawnResult,
-  completeAgentWorktreeViaMerge,
   createAgentWorktree,
   detectFsHardenCapabilities,
   ensureGitShimDir,
-  getDefaultBranch,
-  getGitRoot,
   pruneOrphanedWorktrees,
   pruneWorktree,
   removeFsHarden,

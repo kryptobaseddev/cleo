@@ -44,6 +44,7 @@ export {
   lintGateSchema,
   manualGateSchema,
   testCountReportSchema,
+  testCountSummarySchema,
   testGateSchema,
 } from './acceptance-gate-schema.js';
 // === Provider Adapter Contracts ===
@@ -180,6 +181,7 @@ export type {
   BrainQueryOptions,
   BrainStreamEvent,
   BrainSubstrate,
+  BrainSubstrateResult,
 } from './brain-graph.js';
 export type {
   AbsolutePathRules,
@@ -197,6 +199,10 @@ export type {
   OwnerOverrideAuditRecord,
   OwnerOverrideConfig,
   WorktreeCleanupResult,
+  WorktreeIntegrationAction,
+  WorktreeIntegrationOutcome,
+  WorktreeIntegrationPlan,
+  WorktreeLifecycleState,
   WorktreeMergeResult,
   WorktreeSpawnResult,
 } from './branch-lock.js';
@@ -268,10 +274,12 @@ export {
 export type {
   BackupConfig,
   BrainConfig,
+  BrainDreamConfig,
   BrainEmbeddingConfig,
   BrainLlmExtractionConfig,
   BrainMemoryBridgeConfig,
   BrainSummarizationConfig,
+  BrainSweeperConfig,
   BrainTieringConfig,
   ClaudeProviderConfig,
   ClaudeSpawnMode,
@@ -283,6 +291,7 @@ export type {
   DepsRequiredAt,
   EnforcementProfile,
   HierarchyConfig,
+  LeadMailbox,
   LeadRollupConfig,
   LeadRollupMode,
   LifecycleConfig,
@@ -300,6 +309,11 @@ export type {
   MemoryBridgeMode,
   NexusAutoRefreshConfig,
   NexusConfig,
+  NexusFreshnessConfig,
+  NexusReindexOnMergeConfig,
+  OrchestrateConfig,
+  OrchestrateContextThresholds,
+  OrchestrateLeadWorkerConfig,
   OutputConfig,
   OutputFormat,
   ProviderConfig,
@@ -314,7 +328,7 @@ export type {
   SignalDockConfig,
   SignalDockMode,
   SystemBinding,
-} from './config.js';
+} from './config/types.js';
 export type { AdapterContextMonitorProvider } from './context-monitor.js';
 // === Credential Transfer Types (T12326 — portable credentials) ===
 export type {
@@ -367,6 +381,7 @@ export type {
   DataAccessor,
   DataAccessorAgentInstance,
   QueryTasksResult,
+  SessionLoadFilter,
   TaskAuditLogQuery,
   TaskAuditLogRow,
   TaskClaimedDetails,
@@ -399,6 +414,19 @@ export type {
   DbRecoveryResult,
   DoctorRepairResult,
   DoctorRepairRoleResult,
+  StoreFreshnessFinding,
+  StoreIntegrityInspection,
+  StoreRepairFile,
+  StoreRepairOptions,
+  StoreRepairPhase,
+  StoreRepairReceipt,
+  StoreRepairRecovery,
+  StoreRepairRecoveryRow,
+  StoreRepairTable,
+  StoreRepairValue,
+  StoreRestoreIntent,
+  StoreRestoreIntentMarker,
+  StoreTableHighWater,
 } from './db-recovery.js';
 // === Dependency Registry Contracts ===
 export type {
@@ -415,6 +443,33 @@ export { CANONICAL_DOMAINS } from './dispatch/identity.js';
 export type { OperationDef, Resolution } from './dispatch/operation-def.js';
 // === Dispatch OPERATIONS data + builder helpers (T10061 — T9833b / E-CLI-BOUNDARY / SG-ARCH-SOLID) ===
 export { defineDomain, defineOp, OPERATIONS } from './dispatch/operations-registry.js';
+// === docs modernize plan + receipt (T14113) ===
+export type {
+  DocsModernizeDisposition,
+  DocsModernizeJudgment,
+  DocsModernizeJudgmentQuestion,
+  DocsModernizeJudgmentSource,
+  DocsModernizeLinkFix,
+  DocsModernizeMovedPublication,
+  DocsModernizeOpKind,
+  DocsModernizeOpPrior,
+  DocsModernizeOpState,
+  DocsModernizeOverride,
+  DocsModernizeOverrides,
+  DocsModernizePlan,
+  DocsModernizePlanRow,
+  DocsModernizeReceipt,
+  DocsModernizeReceiptOp,
+  DocsModernizeStoreRow,
+} from './docs/modernize.js';
+export {
+  DOCS_MODERNIZE_DISPOSITIONS,
+  DOCS_MODERNIZE_OPS,
+  docsModernizeJournalLineSchema,
+  docsModernizeOverridesSchema,
+  docsModernizePlanSchema,
+  docsModernizeReceiptSchema,
+} from './docs/modernize.js';
 // === Docs Provenance Graph (T10166 / Saga T9855 / E12) ===
 export type {
   DocLifecycleStatus,
@@ -550,7 +605,11 @@ export type {
   DonePlanTypedGate,
   DoneRecordResult,
   DoneToolResult,
+  OwedTestFile,
+  OwedTestPackage,
   TaskChangeSet,
+  TaskChangeSetReport,
+  TaskTestPlan,
 } from './done-plan.js';
 export type {
   EngineErrorPayload,
@@ -602,6 +661,7 @@ export type {
   EvidenceValidationFailure,
   EvidenceValidationResult,
   GateEvidenceRequirement,
+  GateProfileName,
 } from './evidence-atom-schema.js';
 export {
   AC_ALIAS_REGEX,
@@ -616,8 +676,10 @@ export {
   formatGateRequirement,
   formatGateRequirementHint,
   GATE_EVIDENCE_REQUIREMENTS,
+  GATE_PROFILE_NAMES,
   locDropAtomSchema,
   noteAtomSchema,
+  PROFILE_GATE_EVIDENCE,
   parseEvidenceString,
   prAtomSchema,
   qaRunAtomSchema,
@@ -677,8 +739,11 @@ export {
   E_INVALID_PIPELINE_STAGE,
   E_INVALID_SEVERITY_VALUE,
   E_INVALID_STATE,
+  // T14356 / epic T14351 — lead/worker split
+  E_LEAD_TOOLS_UNSTRIPPED,
   E_PLAN_NOT_FOUND,
   E_RELEASE_PLAN_INVALID,
+  E_WORKER_REPORT_PROOF,
   E_WORKFLOW_NOT_FOUND,
   // gh#391 — application-level SQLITE_BUSY retry exhaustion (T9839)
   E_WRITE_CONTENTION,
@@ -729,9 +794,6 @@ export {
 // === CLEO-native Goal System (T11376 · Epic T11290 · Saga T11283) ===
 export type {
   FuzzyGoal,
-  GoalAdvanceResult,
-  GoalContinuation,
-  GoalJudge,
   GoalJudgeVerdict,
   GoalKind,
   GoalKindTag,
@@ -742,12 +804,57 @@ export type {
 export {
   GOAL_STATUSES,
   GOAL_TARGET_TASK_ID_REGEX,
-  GOAL_TERMINAL_STATUSES,
-  isFuzzyGoal,
-  isTaskCompletionGoal,
-  isTerminalGoalStatus,
   isValidGoalTargetTaskId,
 } from './goal.js';
+// === goal/v1 protocol: contract, task link, outcome (T13792 · Epic T13791) ===
+export type {
+  GoalAbsentCheck,
+  GoalAcRef,
+  GoalAmendClass,
+  GoalAssumption,
+  GoalAutonomy,
+  GoalBudget,
+  GoalCheck,
+  GoalCheckEvidence,
+  GoalCheckExpect,
+  GoalCheckKind,
+  GoalCleoGate,
+  GoalCommandCheck,
+  GoalCommandEvidence,
+  GoalContainsCheck,
+  GoalContract,
+  GoalCriterion,
+  GoalCriterionOutcome,
+  GoalDiffCheck,
+  GoalDraftEntry,
+  GoalFileCheck,
+  GoalHumanCheck,
+  GoalHumanEvidence,
+  GoalOutcome,
+  GoalPathEvidence,
+  GoalPriority,
+  GoalRuntimeHandoff,
+  GoalStatusReport,
+  GoalStep,
+  GoalTaskLink,
+  GoalVerdictSource,
+  GoalVerificationMode,
+  GoalVerifierCheck,
+  GoalVerifierEvidence,
+  GoalVerifierQuote,
+} from './goal-contract.js';
+export { GOAL_CONTRACT_SCHEMA, GOAL_HOST_CHECK_KINDS } from './goal-contract.js';
+// === CLEO Goal runtime bin wire shapes (T13819 / T13820 / T13821) ===
+export type {
+  GoalRuntimeBudgetPart,
+  GoalRuntimeCriterion,
+  GoalRuntimeError,
+  GoalRuntimeInstall,
+  GoalRuntimePluginEntry,
+  GoalRuntimeRunStatus,
+  GoalRuntimeStatus,
+} from './goal-runtime.js';
+export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
 // === Graph Intelligence Types (T512, T529, T1862, T9145) ===
 export type {
   AmbiguousProvenance,
@@ -778,6 +885,7 @@ export type {
   ImpactResult,
   InferredProvenance,
   KnowledgeGraph,
+  NexusAnswerFreshness,
   NexusNodeInsertRow,
   NexusRelationInsertRow,
   ProcessNode,
@@ -899,9 +1007,13 @@ export {
 } from './lafs.js';
 // === ct-lean levels (T13663 / Epic T13418) ===
 export type {
+  BriefMapFile,
+  BriefMapReport,
   LeanConfig,
   LeanDebtItem,
   LeanDebtReport,
+  LeanGainMetric,
+  LeanGainReport,
   LeanLevel,
   LeanLevelSource,
 } from './lean.js';
@@ -1130,24 +1242,6 @@ export type {
   FetchedBrainEntry,
 } from './memory/fetch.js';
 export type {
-  BrainObservationSourceType,
-  DocAttachmentObservationPayload,
-  ObserveBrainParams,
-  ObserveBrainResult,
-} from './memory/observe.js';
-export { BRAIN_OBSERVATION_SOURCE_TYPES } from './memory/observe.js';
-export type {
-  BrainCompactHit,
-  SearchBrainCompactParams,
-  SearchBrainCompactResult,
-} from './memory/search.js';
-export type {
-  BrainAnchor,
-  TimelineBrainParams,
-  TimelineBrainResult,
-  TimelineNeighbor,
-} from './memory/timeline.js';
-export type {
   BridgeDecision,
   BridgeLearning,
   BridgeObservation,
@@ -1162,7 +1256,42 @@ export type {
   MemorySearchHit,
   PatternRecord,
   SessionSummary,
-} from './memory.js';
+} from './memory/index.js';
+export type {
+  BrainObservationSourceType,
+  DocAttachmentObservationPayload,
+  ObserveBrainParams,
+  ObserveBrainResult,
+} from './memory/observe.js';
+export { BRAIN_OBSERVATION_SOURCE_TYPES } from './memory/observe.js';
+export type {
+  BrainCompactHit,
+  MemoryScope,
+  SearchBrainCompactParams,
+  SearchBrainCompactResult,
+} from './memory/search.js';
+export type {
+  BrainAnchor,
+  TimelineBrainParams,
+  TimelineBrainResult,
+  TimelineNeighbor,
+} from './memory/timeline.js';
+export type {
+  MacosRegressionSync,
+  MergeAttributionFailure,
+  MergeAttributionReceipt,
+  MergeAttributionResolution,
+  MergeAttributionRunPin,
+  MergeAttributionVerdict,
+  MergeDirective,
+  MergePrOutcome,
+  MergeReceipt,
+  MergeSweepHooks,
+  MergeSweepOptions,
+  MergeSweepReconcile,
+  MergeSweepResult,
+  MergeTaskOutcome,
+} from './merge-close.js';
 export type {
   MigrationEnumDrift,
   MigrationForeignKeyViolation,
@@ -1322,34 +1451,6 @@ export type {
   AdminTokenQueryParams,
   AdminVersionParams,
 } from './operations/admin.js';
-// === Conduit Operation Types (T1422 — typed-dispatch migration) ===
-// Re-exported at top level so CLI dispatch can import without the `ops.` namespace hop.
-// Note: The transport-layer ConduitSendResult (in ./conduit.ts) carries { messageId, deliveredAt }
-// and is the canonical type for the Conduit interface (ConduitClient / publishToTopic).
-// ConduitSendOperationResult (below) is the wire-format type for the conduit.send CLI/HTTP
-// dispatch operation and carries { messageId, from, to, transport, sentAt }.
-// The two types serve different layers and are intentionally distinct.
-export type {
-  ConduitInboxMessage,
-  ConduitListenParams,
-  ConduitListenResult,
-  ConduitOps,
-  ConduitPeekParams,
-  ConduitPeekResult,
-  ConduitPublishParams,
-  ConduitPublishResult,
-  ConduitSendOperationResult,
-  ConduitSendParams,
-  ConduitStartParams,
-  ConduitStartResult,
-  ConduitStatusParams,
-  ConduitStatusResult,
-  ConduitStopParams,
-  ConduitStopResult,
-  ConduitSubscribeParams,
-  ConduitSubscribeResult,
-  ConduitTransportKind,
-} from './operations/conduit.js';
 // Dialectic Evaluator operation types (T1087 Wave 3)
 export type {
   ApplyInsightsParams,
@@ -1525,8 +1626,6 @@ export type {
   NexusColdSymbolsParams,
   NexusColdSymbolsResult,
   NexusCommunityEntry,
-  NexusConduitScanParams,
-  NexusConduitScanResult,
   NexusContextNode,
   NexusContextParams,
   NexusContextProcess,
@@ -1597,6 +1696,7 @@ export type {
   NexusProjectRecord,
   NexusProjectStats,
   NexusProjectsCleanIdMismatch,
+  NexusProjectsCleanOtherHost,
   NexusProjectsCleanParams,
   NexusProjectsCleanReason,
   NexusProjectsCleanReceipt,
@@ -1729,9 +1829,31 @@ export { USER_PROFILE_SCOPES } from './operations/nexus-user-profile.js';
 // Commonly used ops types re-exported at top level for convenience
 export type {
   BrainState,
+  LeadCommandBinary,
+  LeadCommandRule,
+  LeadDeniedTool,
+  LeadFlagArity,
+  LeadMcpReport,
+  LeadMode,
+  LeadToolPolicy,
+  LeadToolStripSupport,
   OrchestrateReportEntry,
   OrchestrateReportGroup,
   OrchestrateReportParams,
+  WorkerProof,
+  WorkerReport,
+} from './operations/orchestrate.js';
+export {
+  E_LEAD_NO_OWNER_CHANNEL,
+  LEAD_ASK_TOOL,
+  LEAD_CLEO_GLOBAL_FLAGS,
+  LEAD_COMMAND_ALLOWLIST,
+  LEAD_DENIED_TOOLS,
+  LEAD_MAILBOX_MCP_SERVER,
+  LEAD_OWNER_MAILBOX,
+  LEAD_RUNNER_MCP_SERVER,
+  LEAD_RUNNER_TOOL,
+  LEAD_RUNNER_TOOL_NAME,
 } from './operations/orchestrate.js';
 // === Operation Output Contracts (T11692 / DHQ-057 — per-op result shape SSoT) ===
 // OUTPUT-side mirror of the input contracts. Surfaces the LAFS envelope `data`
@@ -1806,6 +1928,8 @@ export type {
   SessionDecisionLogResult,
   SessionEndParams,
   SessionEndResult,
+  SessionEndStaleExclusion,
+  SessionEndStaleResult,
   SessionFindParams,
   SessionFindResult,
   SessionGcParams,
@@ -1834,6 +1958,7 @@ export type {
 } from './operations/session.js';
 // === Task Operation Types (T1425 — typed-dispatch migration) ===
 export type {
+  ChildStrategy,
   DepGraphIssue,
   DepsTreeEdge,
   DepsTreeNode,
@@ -2025,20 +2150,32 @@ export type {
 export type {
   AdoptWorktreeOpts,
   AdoptWorktreeResult,
+  CreateWorktreeFailure,
   CreateWorktreeOptions,
   CreateWorktreeResult,
   DestroyWorktreeOptions,
   DestroyWorktreeResult,
+  DisposeWorktreeOptions,
+  DisposeWorktreeResult,
   ForceUnlockWorktreeOpts,
   ForceUnlockWorktreeResult,
   ListWorktreesOptions,
   ListWorktreesOpts,
   ListWorktreesResult,
+  MergedCleanupItem,
+  MergedCleanupOpts,
+  MergedCleanupResult,
+  PreservedWorkerReport,
+  PreservedWorkerReportStatus,
+  PreserveWorkerReportsOpts,
+  PreserveWorkerReportsResult,
   PrunedWorktreeOutcome,
   PruneOrphanedWorktreesOpts,
   PruneOrphanedWorktreesResult,
   PruneWorktreesOptions,
   PruneWorktreesResult,
+  WorktreeArchiveReceipt,
+  WorktreeDependentsScan,
   WorktreeDisposalBlockers,
   WorktreeHook,
   WorktreeHookResult,
@@ -2055,6 +2192,7 @@ export type {
   WorktreeLockRecord,
   WorktreeLockSessionProbe,
   WorktreeLockSessionState,
+  WorktreeScannedCheckout,
   WorktreeSource,
   WorktreeStatusCategory,
 } from './operations/worktree.js';
@@ -2138,7 +2276,10 @@ export type {
 export { PS_STABLE_ENV } from './process-probe.js';
 // === Project Context (ecosystem detection types) ===
 export type {
+  CiChecksConfig,
+  CiJobRequirements,
   EcosystemHint,
+  EvidenceRepositoryDeclaration,
   FileNamingConvention,
   ImportStyle,
   ProjectContext,
@@ -2306,11 +2447,17 @@ export type {
 export * from './render/index.js';
 export type {
   AdmissionResult,
+  ExternalPressureDetails,
+  ExternalPressureProcess,
   GovernorMode,
   HeavyHeapSource,
   HeavyLeverChange,
   HeavyToolResourcePlan,
+  MemoryConsumer,
+  MemoryConsumers,
   MemoryPressureReading,
+  PreparedGitPushHook,
+  ProjectSettingOverride,
   ResourceClass,
   ResourceDeferral,
   ResourceGrant,
@@ -2322,6 +2469,7 @@ export {
   RESOURCE_BACKPRESSURE_CODE,
   RESOURCE_CLASSES,
   RESOURCE_DEFERRED_CODE,
+  RESOURCE_EXTERNAL_PRESSURE_CODE,
   RUN_COMMAND_FAILED_CODE,
   RUN_DEFERRED_EXIT_CODE,
 } from './resource-governor.js';
@@ -2382,6 +2530,7 @@ export type {
   Session,
   SessionScope,
   SessionStartResult,
+  SessionStartWarnings,
   SessionStats,
   SessionTaskWork,
 } from './session.js';
@@ -2462,17 +2611,23 @@ export type {
   CLEOSpawnContext,
   CLEOSpawnResult,
   Provider,
+  SpawnProtocolResolution,
+  SpawnProtocolSource,
   SpawnStatus,
+  SpawnWorkerSession,
   TokenResolution,
 } from './spawn-types.js';
 // === Status Registry (MUST be first — everything depends on this) ===
 export {
   ADR_STATUSES,
   type AdrStatus,
+  CANCELLATION_KINDS,
+  type CancellationKind,
   // Registry
   type EntityType,
   GATE_STATUSES,
   type GateStatus,
+  isSettledChild,
   isValidStatus,
   LIFECYCLE_PIPELINE_STATUSES,
   LIFECYCLE_STAGE_STATUSES,
@@ -2481,8 +2636,10 @@ export {
   // Display icons
   PIPELINE_STATUS_ICONS,
   type PipelineStatus,
+  REPLACED_CANCELLATION_KINDS,
   SESSION_STATUSES,
   type SessionStatus,
+  type SettledTaskStatus,
   STAGE_STATUS_ICONS,
   STATUS_REGISTRY,
   type StageStatus,
@@ -2569,6 +2726,7 @@ export type {
   ColumnClass,
   ColumnOverride,
   PendingTableClassification,
+  RetiredSyncColumn,
   RowRouting,
   TableClass,
   TableClassification,
@@ -2582,6 +2740,8 @@ export type {
 export type {
   AcceptanceItem,
   CancelledTask,
+  ClosureWaiver,
+  ClosureWaiverGate,
   CompletedTask,
   CriterionEvidenceLink,
   EpicLifecycle,
@@ -2590,6 +2750,7 @@ export type {
   EvidenceValidationContext,
   FileMeta,
   GateEvidence,
+  GateStandIn,
   Phase,
   PhaseStatus,
   PhaseTransition,
@@ -2606,6 +2767,7 @@ export type {
   // T944 new axes (T9072: renamed TaskRole → TaskKind)
   TaskKind,
   TaskOrigin,
+  TaskPipelineStageSource,
   TaskPriority,
   TaskProvenance,
   TaskRelation,
@@ -2619,7 +2781,12 @@ export type {
   VerificationFailure,
   VerificationGate,
 } from './task.js';
-export { isTestFixtureOrigin, TASK_ORIGIN_CANONICAL } from './task.js';
+export {
+  CLOSURE_WAIVER_GATES,
+  CLOSURE_WAIVER_MIN_REASON,
+  isTestFixtureOrigin,
+  TASK_ORIGIN_CANONICAL,
+} from './task.js';
 // === Task Evidence Types (T801) ===
 export type {
   CommandOutputEvidence,
@@ -2724,7 +2891,7 @@ export type {
   TaskViewLifecycleProgress,
   TaskViewNextAction,
   TaskViewPipelineStage,
-} from './tasks.js';
+} from './tasks/index.js';
 export {
   completionCriterionEvaluationSchema,
   completionEvaluateParamsSchema,
@@ -2737,7 +2904,7 @@ export {
   completionProjectionRepairParamsSchema,
   completionProjectionRepairResultSchema,
   unsatisfiedCompletionCriterionSchema,
-} from './tasks.js';
+} from './tasks/index.js';
 // === Canonical Taxonomy Registry (T11186) ===
 export type {
   CanonicalTagMetadata,
@@ -3132,6 +3299,7 @@ export {
   NEXUS_DEVICE_LIST_STATES,
   NEXUS_DEVICE_STATE_UNKNOWN,
   NEXUS_DEVICE_STATES,
+  NEXUS_FEATURE_MANIFEST_SNAPSHOT_AUTHORITATIVE,
   NEXUS_FEATURE_PROJECT_INITIAL_KEY,
   NEXUS_FORBIDDEN_ERRORS,
   NEXUS_FORBIDDEN_REASONS,
@@ -3211,6 +3379,23 @@ export {
   nexusStreamHeadSchema,
   nexusUserKeysSchema,
 } from './nexus-vault.js';
+// === Independent per-AC PR review (T14122) ===
+export type {
+  ReviewAnswer,
+  ReviewAuthors,
+  ReviewDispatch,
+  ReviewDispatchDecision,
+  ReviewDispatchResult,
+  ReviewGap,
+  ReviewJudgement,
+  ReviewPacket,
+  ReviewPacketCriterion,
+  ReviewRoute,
+  ReviewRouteReason,
+  ReviewRouting,
+  ReviewShadowComparison,
+  ReviewVerdict,
+} from './review-verdict.js';
 // === Sync schema version, shared by the change journal and the cloud vault (T13034) ===
 export { SYNC_SCHEMA_VERSION } from './sync-schema.js';
 export { isStorableTaskId, isTaskId, TASK_ID_REGEX, type TaskId } from './task-id.js';

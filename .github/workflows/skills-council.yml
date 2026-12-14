@@ -19,9 +19,9 @@ name: Skills Council (Owner CI)
 #             top-N consumer that runs as a step inside this workflow).
 #   - Writes: docs/skills/council-reports/<canonicalSkillName>.md per skill.
 #
-# See: .cleo/adrs/ADR-074-skills-telemetry-pr-diff-transport.md
-# See: docs/owner-ci/skills-pipeline.md (T9679)
-# See: docs/architecture/SG-CLEO-SKILLS-architecture-v3.md §5
+# See: docs/adr/adr-074-skills-telemetry-pr-diff-transport.md
+# See: docs/guide/skills-pipeline.md (T9679)
+# See: docs/concept/skills-architecture.md §5
 
 on:
   schedule:

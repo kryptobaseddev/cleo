@@ -159,6 +159,80 @@ export interface WorktreeMergeResult {
    * a merge (T12773) — e.g. how to sync a stale local default branch.
    */
   hint?: string;
+  /**
+   * True when the task branch or worktree exists but CLEO never provisioned it
+   * (no `create`/`adopt` row in the worktree lifecycle audit): a hand-made
+   * `task/<id>` branch is never merged (T14053).
+   */
+  notProvisioned?: boolean;
+  /**
+   * True when the merge was refused because the main checkout cannot take it
+   * untouched: it has uncommitted changes, sits on another branch, or is a
+   * linked worktree (T14053). Nothing was switched or merged.
+   */
+  rootRefused?: boolean;
+  /** The integration decision this run acted on (T14053). */
+  plan?: WorktreeIntegrationPlan;
+}
+
+/**
+ * What completion does with a task's worktree branch (T14053):
+ * `merge` it into the local default branch, `skip` it (nothing to do, switched
+ * off, already landed, or not provisioned by CLEO), or `refuse` (a merge would
+ * disturb the main checkout or fork the default branch, or it failed).
+ */
+export type WorktreeIntegrationAction = 'merge' | 'skip' | 'refuse';
+
+/**
+ * The integration decision `cleo done --plan` shows and `cleo complete` acts
+ * on, computed by one function so the preview and the run agree (T14053).
+ */
+export interface WorktreeIntegrationPlan {
+  /** Task branch (`task/<id>`). */
+  branch: string;
+  /** Canonical CLEO worktree path for the task. */
+  worktreePath: string;
+  /** Local branch a merge targets. */
+  targetBranch: string;
+  /** What happens. */
+  action: WorktreeIntegrationAction;
+  /** Why, in one sentence. */
+  reason: string;
+}
+
+/**
+ * What completion knows about a task's worktree, read once through one model
+ * (T10871): where it is, which branch git has checked out there, how CLEO
+ * provisioned it, and whether it is locked or dirty.
+ */
+export interface WorktreeLifecycleState {
+  /** Task ID. */
+  taskId: string;
+  /** Worktree path: the one git has registered for the task, else the canonical one. */
+  path: string;
+  /** Branch git reports checked out there; `task/<id>` when git has no worktree for the task. */
+  branch: string;
+  /** Whether git has a worktree registered for the task. */
+  registered: boolean;
+  /** Whether the worktree directory exists on disk. */
+  exists: boolean;
+  /** Newest provisioning row in the lifecycle audit log: `create`, `adopt`, or `null` (not CLEO's). */
+  provisioning: 'create' | 'adopt' | null;
+  /** Whether git holds a lock on the worktree. */
+  locked: boolean;
+  /** Whether the worktree has uncommitted changes (`git status --porcelain` non-empty). */
+  dirty: boolean;
+}
+
+/**
+ * The single integration result on the `cleo complete` envelope (T14053).
+ * `action` is what happened: `merge` only when a merge commit was made.
+ */
+export interface WorktreeIntegrationOutcome extends WorktreeIntegrationPlan {
+  /** Merge commit on {@link WorktreeIntegrationPlan.targetBranch}, when one was made. */
+  mergeCommit?: string;
+  /** CLEO never pushes an integration merge; the operator does. */
+  pushed: false;
 }
 
 /**
@@ -294,6 +368,12 @@ export interface OwnerOverrideAuditRecord {
   reason: string;
   /** Process ID. */
   pid: number;
+  /** The owner setting a set or refused set targeted (T13787). */
+  setting?: string;
+  /** The setting's value before the attempt (T13787). */
+  old_value?: number;
+  /** The value the attempt asked for, or set (T13787). */
+  new_value?: number;
 }
 
 /**
@@ -340,9 +420,14 @@ export const BRANCH_LOCK_ERROR_CODES = {
   /** L4d: session override limit exceeded. */
   E_OVERRIDE_RATE_LIMIT: 'E_OVERRIDE_RATE_LIMIT',
   /**
-   * T1501 / P0-5: per-session cap (default 3) exceeded without a valid waiver doc.
-   * Set CLEO_OWNER_OVERRIDE_WAIVER=<absolute path> to a file containing
-   * `cap-waiver: true` in its frontmatter to bypass the cap.
+   * T13790: CLEO_OWNER_OVERRIDE from a caller that is not the owner — no
+   * owner-marked session (`cleo session start … --owner-auth`), or not on the
+   * owner's own terminal.
+   */
+  E_OVERRIDE_NOT_OWNER: 'E_OVERRIDE_NOT_OWNER',
+  /**
+   * T1501 / P0-5: per-session cap exceeded. The cap is the owner's sealed
+   * `evidence.overrideCapPerSession` (default 10, T13787); no waiver lifts it.
    */
   E_OVERRIDE_CAP_EXCEEDED: 'E_OVERRIDE_CAP_EXCEEDED',
   /**
@@ -376,6 +461,17 @@ export const BRANCH_LOCK_ERROR_CODES = {
    * holder. Exit code `ExitCode.WORKTREE_LOCKED` (25).
    */
   E_WORKTREE_LOCKED: 'E_WORKTREE_LOCKED',
+  /**
+   * T14027: an explicit spawn base (`--base <ref>`) does not resolve to a
+   * commit. Nothing was created.
+   */
+  E_WORKTREE_BASE_INVALID: 'E_WORKTREE_BASE_INVALID',
+  /**
+   * T14027: the task already has a worktree or branch whose base is not the
+   * requested `--base` commit. It is left untouched: never rebased, reset or
+   * removed.
+   */
+  E_WORKTREE_BASE_MISMATCH: 'E_WORKTREE_BASE_MISMATCH',
 } as const;
 
 /** Union of all branch-lock error code strings. */

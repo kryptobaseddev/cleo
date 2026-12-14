@@ -2,8 +2,8 @@
  * Barrel for all substrate adapters.
  *
  * Re-exports individual adapter functions and provides the unified
- * `getAllSubstrates()` function that merges results from all five databases
- * into a single BrainGraph.
+ * `getAllSubstrates()` function that merges results from all five substrates
+ * (read from the project and global `cleo.db`) into a single BrainGraph.
  */
 
 export { getAgentRegistrySubstrate } from './agent-registry.js';
@@ -12,13 +12,16 @@ export { getConduitSubstrate } from './conduit.js';
 export { getNexusSubstrate } from './nexus.js';
 export { getTasksSubstrate } from './tasks.js';
 
-import { allTyped, getNexusDb } from '../db-connections.js';
+import { allTyped, readProjectStore, tryQuery } from '../db-connections.js';
+import { type ProjectContext, resolveDefaultProjectContext } from '../project-context.js';
 import type {
   BrainEdge,
   BrainGraph,
   BrainNode,
+  BrainNodeKind,
   BrainQueryOptions,
   BrainSubstrate,
+  BrainSubstrateResult,
 } from '../types.js';
 import { getAgentRegistrySubstrate } from './agent-registry.js';
 import { getBrainSubstrate } from './brain.js';
@@ -30,10 +33,7 @@ import { getTasksSubstrate } from './tasks.js';
 const ALL_SUBSTRATES: BrainSubstrate[] = ['brain', 'nexus', 'tasks', 'conduit', 'agent-registry'];
 
 /** Maps substrate name to its adapter function. */
-const ADAPTER_MAP: Record<
-  BrainSubstrate,
-  (options: BrainQueryOptions) => { nodes: BrainNode[]; edges: BrainEdge[] }
-> = {
+const ADAPTER_MAP: Record<BrainSubstrate, (options: BrainQueryOptions) => BrainSubstrateResult> = {
   brain: getBrainSubstrate,
   nexus: getNexusSubstrate,
   tasks: getTasksSubstrate,
@@ -52,9 +52,20 @@ const ADAPTER_MAP: Record<
  *
  * @param loadedNodeIds - Set of already-loaded node IDs (substrate-prefixed).
  * @param edges - All edges collected from substrates (may reference unloaded targets).
+ * @param ctx - Project whose `cleo.db` code graph resolves nexus stubs.
+ * @param errors - Collects a failed nexus stub read, so the stubs it would
+ *   have recovered are never dropped silently (T14656).
+ * @param isFailedTarget - True for a target whose kind's node query failed: it
+ *   gets no query-less stub, since the node may exist but failed to load (T14659).
  * @returns Array of stub BrainNode objects for missing targets.
  */
-function loadStubNodesForEdgeTargets(loadedNodeIds: Set<string>, edges: BrainEdge[]): BrainNode[] {
+function loadStubNodesForEdgeTargets(
+  loadedNodeIds: Set<string>,
+  edges: BrainEdge[],
+  ctx: ProjectContext,
+  errors: string[],
+  isFailedTarget: (nodeId: string) => boolean,
+): BrainNode[] {
   // Collect all target IDs referenced by edges but not yet loaded
   const missingTargetIds = new Set<string>();
   for (const edge of edges) {
@@ -88,20 +99,22 @@ function loadStubNodesForEdgeTargets(loadedNodeIds: Set<string>, edges: BrainEdg
   // Load stubs for nexus targets (most common cross-substrate case)
   const nexusStubs = stubsBySubstrate.get('nexus');
   if (nexusStubs && nexusStubs.length > 0) {
-    const db = getNexusDb();
-    if (db) {
-      try {
+    readProjectStore(
+      ctx,
+      (db) => {
         const rawNexusIds = nexusStubs.map((id) => id.replace(/^nexus:/, ''));
         const placeholders = rawNexusIds.map(() => '?').join(',');
 
         // Query minimal node data: id, kind, name
-        const stubRows = allTyped<{ id: string; kind: string; name: string }>(
-          db.prepare(
-            `SELECT id, kind, name
-             FROM nexus_nodes
+        const stubRows = tryQuery(errors, 'nexus_nodes (stubs)', () =>
+          allTyped<{ id: string; kind: string; name: string }>(
+            db.prepare(
+              `SELECT id, kind, COALESCE(name, label) AS name
+             FROM main.nexus_nodes
              WHERE id IN (${placeholders})`,
+            ),
+            ...rawNexusIds,
           ),
-          ...rawNexusIds,
         );
 
         for (const row of stubRows) {
@@ -119,10 +132,9 @@ function loadStubNodesForEdgeTargets(loadedNodeIds: Set<string>, edges: BrainEdg
             meta: { nexus_kind: row.kind, isStub: true },
           });
         }
-      } catch {
-        // Silently continue on error; stubs are supplemental
-      }
-    }
+      },
+      (message) => errors.push(message),
+    );
   }
 
   // For other substrates (tasks, brain, conduit, signaldock), create minimal stubs
@@ -131,6 +143,7 @@ function loadStubNodesForEdgeTargets(loadedNodeIds: Set<string>, edges: BrainEdg
     if (substrate === 'nexus') continue; // already handled above
 
     for (const nodeId of nodeIds) {
+      if (isFailedTarget(nodeId)) continue; // never fake a node that failed to load
       const rawId = nodeId.replace(new RegExp(`^${substrate}:`), '');
       stubs.push({
         id: nodeId,
@@ -148,6 +161,29 @@ function loadStubNodesForEdgeTargets(loadedNodeIds: Set<string>, edges: BrainEdg
 }
 
 /**
+ * Returns the kind of a query-less stub target when its ID alone settles it.
+ *
+ * Brain IDs carry no kind; the brain adapter drops its own failed-kind
+ * endpoints, so a missing brain target is never judged here.
+ *
+ * @param substrate - The target's substrate.
+ * @param rawId - The target ID without its substrate prefix.
+ * @returns The target's kind, or null when the ID does not determine it.
+ */
+function stubTargetKind(substrate: BrainSubstrate, rawId: string): BrainNodeKind | null {
+  switch (substrate) {
+    case 'tasks':
+      return rawId.startsWith('ses_') ? 'session' : 'task';
+    case 'conduit':
+      return 'message';
+    case 'agent-registry':
+      return 'agent';
+    default:
+      return null;
+  }
+}
+
+/**
  * Queries all five substrates and merges the results into a unified BrainGraph.
  *
  * When `options.substrates` is provided, only those substrates are queried.
@@ -159,7 +195,15 @@ function loadStubNodesForEdgeTargets(loadedNodeIds: Set<string>, edges: BrainEdg
  * stub (id, substrate, kind, label). This recovers cross-substrate edges
  * that would otherwise be silently dropped.
  *
- * Stub nodes carry `meta.isStub: true` for optional UI differentiation.
+ * Stub nodes carry `meta.isStub: true` for optional UI differentiation. A
+ * target whose kind's node query failed gets no query-less stub: its edge is
+ * dropped and counted in that substrate's error (T14658). A missing target of
+ * a kind that loaded is stubbed as before, even when another query of its
+ * substrate failed (T14659).
+ * A substrate whose read failed is named in `errors` with the SQL error, so a
+ * broken query never passes for an empty substrate (T14647). Each query is
+ * caught on its own, so one failure never skips a substrate's other queries;
+ * an unopenable store and a failed nexus stub read are reported too (T14656).
  *
  * @param options - Query options forwarded to each substrate adapter.
  * @returns Merged BrainGraph across all requested substrates, with stub nodes for unresolved edge targets.
@@ -181,11 +225,16 @@ export function getAllSubstrates(options: BrainQueryOptions = {}): BrainGraph {
     number
   >;
 
+  const errors: Partial<Record<BrainSubstrate, string>> = {};
+  const failedKinds = new Map<BrainSubstrate, ReadonlySet<BrainNodeKind>>();
+
   for (const substrate of substrates) {
     const adapter = ADAPTER_MAP[substrate];
     if (!adapter) continue;
 
-    const { nodes, edges } = adapter({ ...options, limit });
+    const { nodes, edges, error, failedKinds: kinds } = adapter({ ...options, limit });
+    if (error !== undefined) errors[substrate] = error;
+    if (kinds !== undefined) failedKinds.set(substrate, new Set(kinds));
 
     allNodes.push(...nodes);
     allEdges.push(...edges);
@@ -215,7 +264,27 @@ export function getAllSubstrates(options: BrainQueryOptions = {}): BrainGraph {
   // within the requested set — never inject nodes from excluded substrates, as that
   // would violate the caller's filter contract.
   const requestedSubstrateSet = options.substrates ? new Set<string>(options.substrates) : null;
-  const stubNodes = loadStubNodesForEdgeTargets(seenIds, allEdges);
+  /** The kind of `nodeId` when that kind's node query failed, else null. */
+  const failedTargetKind = (nodeId: string): BrainNodeKind | null => {
+    const sep = nodeId.indexOf(':');
+    const substrate = nodeId.slice(0, sep) as BrainSubstrate;
+    const kind = stubTargetKind(substrate, nodeId.slice(sep + 1));
+    return kind !== null && failedKinds.get(substrate)?.has(kind) ? kind : null;
+  };
+  const isFailedTarget = (nodeId: string): boolean => failedTargetKind(nodeId) !== null;
+  const stubErrors: string[] = [];
+  const stubNodes = loadStubNodesForEdgeTargets(
+    seenIds,
+    allEdges,
+    options.projectCtx ?? resolveDefaultProjectContext(),
+    stubErrors,
+    isFailedTarget,
+  );
+  // A failed stub read is a nexus read failure; it joins any nexus adapter error.
+  for (const message of stubErrors) {
+    if (errors.nexus?.includes(message)) continue;
+    errors.nexus = errors.nexus === undefined ? message : `${errors.nexus}; ${message}`;
+  }
   for (const stubNode of stubNodes) {
     if (!seenIds.has(stubNode.id)) {
       // Skip stubs from substrates not in the requested set
@@ -227,12 +296,35 @@ export function getAllSubstrates(options: BrainQueryOptions = {}): BrainGraph {
     }
   }
 
+  // An edge whose unloaded target is of a failed kind got no stub: drop it and
+  // count it under that substrate's error (T14658, T14659).
+  const dropped = new Map<
+    string,
+    { substrate: BrainSubstrate; kind: BrainNodeKind; count: number }
+  >();
+  const edges = allEdges.filter((edge) => {
+    const kind = seenIds.has(edge.target) ? null : failedTargetKind(edge.target);
+    if (kind === null) return true;
+    const substrate = edge.target.slice(0, edge.target.indexOf(':')) as BrainSubstrate;
+    const key = `${substrate}:${kind}`;
+    const entry = dropped.get(key) ?? { substrate, kind, count: 0 };
+    entry.count += 1;
+    dropped.set(key, entry);
+    edgeCounts[edge.substrate] -= 1;
+    return false;
+  });
+  for (const { substrate, kind, count } of dropped.values()) {
+    errors[substrate] =
+      `${errors[substrate]}; dropped ${count} edge(s) whose ${kind} target did not load because its node query failed`;
+  }
+
   const truncated = uniqueNodes.length >= limit;
 
   return {
     nodes: truncated ? uniqueNodes.slice(0, limit) : uniqueNodes,
-    edges: allEdges,
+    edges,
     counts: { nodes: nodeCounts, edges: edgeCounts },
     truncated,
+    ...(Object.keys(errors).length > 0 ? { errors } : {}),
   };
 }

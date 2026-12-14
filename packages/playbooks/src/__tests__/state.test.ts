@@ -5,13 +5,15 @@
  * @task T889 / T904 / W4-8
  */
 
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { approveGate, createApprovalGate } from '../approval.js';
 import {
+  consumePlaybookApproval,
   createPlaybookApproval,
   createPlaybookRun,
   deletePlaybookRun,
@@ -22,6 +24,7 @@ import {
   updatePlaybookApproval,
   updatePlaybookRun,
 } from '../state.js';
+import { applyPlaybookTwinSchema } from './twin-schema.js';
 
 const _require = createRequire(import.meta.url);
 type DatabaseSync = _DatabaseSyncType;
@@ -29,31 +32,13 @@ const { DatabaseSync } = _require('node:sqlite') as {
   DatabaseSync: new (...args: ConstructorParameters<typeof _DatabaseSyncType>) => DatabaseSync;
 };
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const MIGRATION_SQL = resolve(
-  __dirname,
-  '../../../core/migrations/drizzle-tasks/20260417220000_t889-playbook-tables/migration.sql',
-);
-
-function applyMigration(db: DatabaseSync, sql: string): void {
-  const statements = sql
-    .split(/--> statement-breakpoint/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  for (const stmt of statements) {
-    const lines = stmt.split('\n');
-    const hasSql = lines.some((l) => l.trim().length > 0 && !l.trim().startsWith('--'));
-    if (hasSql) db.exec(stmt);
-  }
-}
-
 describe('W4-8: playbook state CRUD', () => {
   let db: DatabaseSync;
 
   beforeEach(() => {
     db = new DatabaseSync(':memory:');
     db.exec('PRAGMA foreign_keys=ON');
-    applyMigration(db, readFileSync(MIGRATION_SQL, 'utf8'));
+    applyPlaybookTwinSchema(db);
   });
   afterEach(() => db.close());
 
@@ -162,6 +147,37 @@ describe('W4-8: playbook state CRUD', () => {
   });
 
   describe('playbook approvals', () => {
+    it('consumption is durable across connections before the run advances', () => {
+      const home = mkdtempSync(join(tmpdir(), 'playbook-consume-'));
+      const first = new DatabaseSync(join(home, 'playbook.db'));
+      applyPlaybookTwinSchema(first);
+      const second = new DatabaseSync(join(home, 'playbook.db'));
+      try {
+        const run = createPlaybookRun(first, { playbookName: 'consume', playbookHash: 'hash' });
+        updatePlaybookRun(first, run.runId, { status: 'paused', currentNode: 'gate' });
+        const approval = createApprovalGate(first, {
+          runId: run.runId,
+          nodeId: 'gate',
+          bindings: {},
+          secret: 'unit-test-secret',
+        });
+        approveGate(first, approval.token, 'owner');
+        consumePlaybookApproval(first, approval.token);
+        expect(getPlaybookRun(second, run.runId)?.status).toBe('paused');
+        expect(() => consumePlaybookApproval(second, approval.token)).toThrowError(
+          expect.objectContaining({ codeName: 'E_APPROVAL_ALREADY_CONSUMED' }),
+        );
+        expect(
+          listPlaybookApprovals(second, run.runId).filter((row) => row.token.startsWith('resume:')),
+        ).toHaveLength(1);
+        expect(() => second.exec('BEGIN; ROLLBACK')).not.toThrow();
+      } finally {
+        first.close();
+        second.close();
+        rmSync(home, { recursive: true, force: true });
+      }
+    });
+
     it('createPlaybookApproval generates approvalId UUID + pending status', () => {
       const run = createPlaybookRun(db, {
         playbookName: 'p',
@@ -178,6 +194,18 @@ describe('W4-8: playbook state CRUD', () => {
       expect(approval.status).toBe('pending');
       expect(approval.autoPassed).toBe(false);
       expect(approval.nodeId).toBe('approval-publish');
+    });
+
+    it('auto-passed approval records are already approved, including resume traces', () => {
+      const run = createPlaybookRun(db, { playbookName: 'p', playbookHash: 'h' });
+      const trace = createPlaybookApproval(db, {
+        runId: run.runId,
+        nodeId: 'gate',
+        token: 'resume:v2:token:1234',
+        autoPassed: true,
+      });
+      expect(trace).toMatchObject({ status: 'approved', autoPassed: true });
+      expect(getPlaybookApprovalByToken(db, trace.token)?.status).toBe('approved');
     });
 
     it('getPlaybookApprovalByToken finds approval by exact token', () => {
@@ -271,7 +299,7 @@ describe('W4-8: playbook state CRUD', () => {
         playbookName: 'p',
         playbookHash: 'h',
       });
-      db.prepare('UPDATE playbook_runs SET bindings = ? WHERE run_id = ?').run(
+      db.prepare('UPDATE tasks_playbook_runs SET bindings = ? WHERE run_id = ?').run(
         '{not-json',
         run.runId,
       );

@@ -16,7 +16,6 @@
 
 import { join } from 'node:path';
 import type { ObserveBrainResult } from '@cleocode/contracts';
-import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
 import { getLogger } from '../logger.js';
 import { isBrainWriterIsolate } from './brain-host.js';
 import type {
@@ -71,33 +70,14 @@ function syncWorkerCleoDir(projectRoot: string): void {
  * envelope code converts the throw into an `ok:false` response.
  *
  * @param op - The discriminated write op.
- * @param execution - Optional original operation lifetime and persisted document job fence.
- * @throws Error when scope, cancellation, authority or the domain write fails.
- * @remarks Scoped observations use their existing routing context and start no
- * semantic enrichment. The committed result is not reclassified by late cancellation.
+ * @throws Error when the domain write fails.
  * @returns A typed `BrainWriteResult` mirroring the op's `kind`.
  * @example
  * ```ts
- * const result = await handleWriteOp(op, admittedContext);
+ * const result = await handleWriteOp(op);
  * ```
  */
-export async function handleWriteOp(
-  op: BrainWriteOp,
-  execution?: OperationExecutionContext,
-): Promise<BrainWriteResult> {
-  execution?.assertActive();
-  if (execution) {
-    if (
-      !execution.writeFence ||
-      execution.identity.operation !== 'docs.projection' ||
-      op.kind !== 'observe' ||
-      !op.params._skipGate ||
-      op.projectRoot !== execution.identity.projectRoot
-    ) {
-      throw new Error('Scoped writer supports only authenticated document observations');
-    }
-    return handleObserve(op, execution);
-  }
+export async function handleWriteOp(op: BrainWriteOp): Promise<BrainWriteResult> {
   // Re-point CLEO_DIR to the op's project root on the worker thread so all
   // downstream `.cleo` resolution (incl. cross-db write-guards) is consistent
   // with the main thread regardless of the worker's stale env snapshot.
@@ -137,32 +117,24 @@ async function handleEmbed(op: BrainEmbedOp): Promise<BrainWriteResult> {
   const nativeDb = getBrainNativeDb(op.projectRoot);
   // @sync-invariant none:local-only the local brain handle failed to open; nothing is written
   if (!nativeDb) throw new Error('brain native DB unavailable for embed op');
-  const { upsertEmbeddingRowsNative } = await import('./retrieval/observe.js');
-  return { kind: 'embed', written: upsertEmbeddingRowsNative(nativeDb, op.rows) };
+  const { upsertEmbeddingRowsNative } = await import('../store/memory-accessor.js');
+  return { kind: 'embed', written: upsertEmbeddingRowsNative(nativeDb, op.model, op.rows) };
 }
 
 // ---------------------------------------------------------------------------
 // observe — full observeBrain pipeline on the writer side.
 // ---------------------------------------------------------------------------
 
-async function handleObserve(
-  op: BrainObserveOp,
-  execution?: OperationExecutionContext,
-): Promise<BrainWriteResult> {
+async function handleObserve(op: BrainObserveOp): Promise<BrainWriteResult> {
   // T10351: route to the direct-write path inside observeBrain so the
   // chokepoint actually performs the row insert. Passing `_skipQueue: true`
   // signals observeBrain to skip the queue and write directly (preventing
   // an infinite enqueue loop when the worker thread itself calls observeBrain).
   const { observeBrain } = await import('./retrieval/observe.js');
-  execution?.assertActive();
-  const result: ObserveBrainResult = await observeBrain(
-    op.projectRoot,
-    {
-      ...op.params,
-      _skipQueue: true,
-    },
-    execution,
-  );
+  const result: ObserveBrainResult = await observeBrain(op.projectRoot, {
+    ...op.params,
+    _skipQueue: true,
+  });
   return { kind: 'observe', result };
 }
 

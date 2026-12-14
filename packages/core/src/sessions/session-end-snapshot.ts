@@ -7,7 +7,7 @@
  * paths call {@link requestSessionEndSnapshot} as their LAST step, after the
  * session row is written as ended:
  *
- *   - the CLI / dispatch path (`cleo session end`, the Claude Code Stop hook,
+ *   - the CLI / dispatch path (`cleo session end`, the Claude Code SessionEnd hook,
  *     orchestrate handoff, safestop, GC): `session/engine-ops.ts` `sessionEnd`;
  *   - the SDK path: `sessions/index.ts` `endSession`.
  *
@@ -22,6 +22,9 @@
  * proves nothing about those requests, so the worker never counts itself
  * covered (T12508 round 5). A burst therefore keeps at most two workers alive
  * (one running, one queued) and produces at most two snapshots.
+ *
+ * After the snapshot the same run takes the hourly global backup and the
+ * daily audit retention prune (`autoPruneAuditLog`, T13828).
  *
  * The worker appends its outcome as one JSON line to
  * `.cleo/logs/session-end-snapshot.log`; coalesced requests are logged there
@@ -53,8 +56,9 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { boundedExecOptions } from '@cleocode/paths';
 import { getLogger } from '../logger.js';
-import { getCleoDir } from '../paths.js';
+import { resolveStoreCleoDir } from '../paths.js';
 import {
   describeSnapshotMiss,
   SESSION_END_LOCK_WAIT_RETRIES,
@@ -155,6 +159,9 @@ export async function snapshotAfterSessionEnd(
     // backup at all; it gets an hourly-debounced one here.
     const { autoGlobalBackup } = await import('../system/backup.js');
     await autoGlobalBackup();
+    // T13828: the audit retention prune, at most once a day per project.
+    const { autoPruneAuditLog } = await import('../audit-prune.js');
+    await autoPruneAuditLog(projectRoot);
     return result;
   } catch (err) {
     log.warn({ err, projectRoot }, 'Session-end snapshot failed');
@@ -181,7 +188,7 @@ function resolveWorkerEntry(): string | null {
 
 /** Absolute path of the worker-pending marker for a project. */
 export function sessionEndWorkerMarkerPath(projectRoot: string): string {
-  return join(getCleoDir(projectRoot), 'backups', 'sqlite', SESSION_END_WORKER_MARKER);
+  return join(resolveStoreCleoDir(projectRoot), 'backups', 'sqlite', SESSION_END_WORKER_MARKER);
 }
 
 /** Path of the sidecar holding the queued worker's identity for `token`. */
@@ -191,7 +198,7 @@ function workerSidecarPath(markerPath: string, token: string): string {
 
 /** Path of the session-end worker log for a project. */
 function workerLogPath(projectRoot: string): string {
-  return join(getCleoDir(projectRoot), 'logs', 'session-end-snapshot.log');
+  return join(resolveStoreCleoDir(projectRoot), 'logs', 'session-end-snapshot.log');
 }
 
 /** Whether a process with this pid exists (EPERM means it exists but is not ours). */
@@ -211,12 +218,16 @@ function isPidAlive(pid: number): boolean {
  */
 function processStart(pid: number): string | null {
   try {
-    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 2_000,
-      env: { ...process.env, LC_ALL: 'C' },
-    }).trim();
+    const out = execFileSync(
+      'ps',
+      ['-o', 'lstart=', '-p', String(pid)],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 2_000,
+        env: { ...process.env, LC_ALL: 'C' },
+      }),
+    ).trim();
     return out === '' ? null : out;
   } catch {
     return null;
@@ -472,7 +483,7 @@ export async function requestSessionEndSnapshot(
   if (entry !== null) {
     let marker: WorkerMarker | null = null;
     try {
-      const backupDir = join(getCleoDir(projectRoot), 'backups', 'sqlite');
+      const backupDir = join(resolveStoreCleoDir(projectRoot), 'backups', 'sqlite');
       mkdirSync(backupDir, { recursive: true });
       const markerPath = sessionEndWorkerMarkerPath(projectRoot);
       marker = reserveWorkerMarker(markerPath);

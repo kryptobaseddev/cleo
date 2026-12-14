@@ -143,6 +143,7 @@ function humanRenderers(): Record<string, HumanRenderer> {
     // Brain subcommands (T1722)
     'brain-maintenance': r.renderBrainMaintenance,
     'brain-backfill': r.renderBrainBackfill,
+    'brain-migrate-repo-ids': r.renderBrainMigrateRepoIds,
     'brain-purge': r.renderBrainPurge,
     'brain-plasticity-stats': r.renderBrainPlasticityStats,
     'brain-quality': r.renderBrainQuality,
@@ -185,7 +186,6 @@ function humanRenderers(): Record<string, HumanRenderer> {
     'nexus-brain-anchors': r.renderNexusBrainAnchors,
     'nexus-why': r.renderNexusWhy,
     'nexus-impact-full': r.renderNexusImpactFull,
-    'nexus-conduit-scan': r.renderNexusConduitScan,
     'nexus-task-symbols': r.renderNexusTaskSymbols,
     'nexus-search-code': r.renderNexusSearchCode,
     'nexus-contracts-sync': r.renderNexusContractsSync,
@@ -455,11 +455,21 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
       // the contract's valid pointers as `fix` + `alternatives`, converting the
       // contract from manual-before-the-fact into automatic post-failure
       // remediation. Ops without a contract degrade to the `--describe` hint.
-      const contract = opts.operation
-        ? loadEsmSync<typeof OutputContracts>(
-            '@cleocode/core/dispatch/contracts/output-contracts',
-          ).getOutputContract(opts.operation)
+      const contracts = opts.operation
+        ? loadEsmSync<typeof OutputContracts>('@cleocode/core/dispatch/contracts/output-contracts')
         : null;
+      const contract = opts.operation
+        ? (contracts?.getOutputContract(opts.operation) ?? null)
+        : null;
+      // T14043: a declared optional field the record omits prints its empty
+      // value ([] or null) and succeeds; an undeclared pointer still refuses.
+      const absent = contract
+        ? contracts?.declaredAbsentValue(contract, fieldCtx.field)
+        : undefined;
+      if (absent !== undefined) {
+        process.stdout.write(`${serializePointerValue(absent)}\n`);
+        return;
+      }
       const fix = contract
         ? `Valid pointers for ${opts.operation}: ${contract.fieldPointers.join(', ')}` +
           (contract.shapeNote ? ` — ${contract.shapeNote}` : '')
@@ -534,6 +544,7 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
       // If extracted is a primitive, render directly
       if (typeof extracted !== 'object' || extracted === null) {
         process.stdout.write(String(extracted) + '\n');
+        showPushedWarningsToHumans();
         return;
       }
       // If extracted is an array, wrap it for renderGeneric
@@ -590,6 +601,7 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
       const footer = metaFooter(combinedMeta);
       if (footer) process.stdout.write(`${footer}\n`);
     }
+    showPushedWarningsToHumans();
     return;
   }
 
@@ -729,6 +741,23 @@ export function humanInfo(message: string): void {
   process.stderr.write(`${message}\n`);
 }
 
+/**
+ * Drain warnings pushed via `pushWarning` (deprecations and other notices) and
+ * show them to a person on stderr through {@link humanWarn}. The human paths
+ * never build an envelope, so without this the notices reached only JSON
+ * consumers through `meta.warnings`, and a failing or `--field` call showed
+ * nothing. Always drains, so a warning cannot leak into a later envelope;
+ * `--quiet` and JSON mode print nothing (humanWarn's rule).
+ *
+ * @task T13987
+ * @task T13991
+ */
+function showPushedWarningsToHumans(): void {
+  const pushed = drainWarnings();
+  if (!pushed) return;
+  for (const w of pushed) humanWarn(`warning: ${w.message}`);
+}
+
 /** Warning to stderr. Silent in --json / --quiet. Use for non-fatal chrome. */
 export function humanWarn(message: string): void {
   if (!humanEnabled()) return;
@@ -818,6 +847,14 @@ export function cliError(
   meta?: Partial<CliMeta>,
   options?: CliErrorOptions,
 ): void {
+  if (
+    details?.name !== 'E_STORE_IN_USE' &&
+    /E_DB_CORRUPT|SQLITE_CORRUPT|database.*malformed|malformed.*(?:database|schema)/i.test(message)
+  ) {
+    code = 3;
+    // @sync-invariant none:local-only normalize local SQLite failure output without a row write
+    details = { ...details, name: 'E_DB_CORRUPT', fix: 'cleo doctor repair-store' };
+  }
   const ctx = getFormatContext();
   const outputMode = getOutputMode();
 
@@ -834,6 +871,7 @@ export function cliError(
     if (typeof details?.fix === 'string') {
       process.stderr.write(`Fix: ${details.fix}\n`);
     }
+    showPushedWarningsToHumans();
     return;
   }
 

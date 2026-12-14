@@ -29,6 +29,20 @@ export function exposedOperations(): OperationDef[] {
 }
 
 /**
+ * The subset of {@link exposedOperations} that stdio MCP serves and executes.
+ *
+ * Approval-gated ops ({@link OperationDef.mcpApprovalRequired}, e.g.
+ * `tasks.delete`) need an arg-bound, owner-signed confirm ticket that stdio has
+ * no way to carry, so they are neither listed nor callable here; they are only
+ * reachable through the host-side `cleo-rpc` handler.
+ *
+ * @returns Every exposed op that is not approval-gated, in registry order.
+ */
+export function stdioOperations(): OperationDef[] {
+  return exposedOperations().filter((op) => op.mcpApprovalRequired !== true);
+}
+
+/**
  * Map a JSON-ish {@link ParamDef} type to its JSON Schema primitive.
  *
  * MCP clients consume standard JSON Schema, so `'array'` widens to `'string'`
@@ -90,9 +104,9 @@ export function operationToMcpTool(op: OperationDef): McpTool {
 /**
  * Generate the full MCP `tools/list` payload from the registry.
  *
- * @returns Every exposed operation rendered as an {@link McpTool}, in registry
- *   order (stable across calls).
+ * @returns Every stdio-servable exposed operation (approval-gated ops excluded)
+ *   rendered as an {@link McpTool}, in registry order (stable across calls).
  */
 export function buildToolsList(): McpTool[] {
-  return exposedOperations().map(operationToMcpTool);
+  return stdioOperations().map(operationToMcpTool);
 }

@@ -25,6 +25,7 @@
 
 import type { BrainCognitiveType, BrainMemoryTier, BrainSourceConfidence } from '../brain.js';
 import type { LAFSPage } from '../lafs.js';
+import type { MemoryScope } from '../memory/search.js';
 
 // ============================================================================
 // Shared Memory types (API wire format)
@@ -67,8 +68,8 @@ export type MemoryPatternImpact = 'low' | 'medium' | 'high';
 export interface MemoryCompactHit {
   /** Memory entry identifier (e.g. `O-abc123`, `D-def456`). */
   id: string;
-  /** Table this hit was drawn from. */
-  type: 'decision' | 'pattern' | 'learning' | 'observation';
+  /** Table this hit was drawn from, or `doc` for the docs store (T14152). */
+  type: 'decision' | 'pattern' | 'learning' | 'observation' | 'doc';
   /** Normalized display title for the entry. */
   title: string;
   /** ISO 8601 timestamp of entry creation. */
@@ -172,8 +173,11 @@ export interface MemoryFindParams {
   query: string;
   /** Max results to return. */
   limit?: number;
-  /** Tables to search (defaults to all four). */
-  tables?: Array<'decisions' | 'patterns' | 'learnings' | 'observations'>;
+  /**
+   * Sources to search (defaults to the four BRAIN tables). `docs` adds the
+   * docs store: current docs only, ranked with BRAIN hits (T14152).
+   */
+  tables?: Array<'decisions' | 'patterns' | 'learnings' | 'observations' | 'docs'>;
   /** ISO 8601 lower bound on entry date. */
   dateStart?: string;
   /** ISO 8601 upper bound on entry date. */
@@ -777,6 +781,8 @@ export interface MemoryObserveParams {
   attachmentRefs?: string[];
   /** Cross-reference to other memory or external IDs (T794). */
   crossRef?: string[];
+  /** Store to write: `project` (default) or `global`, the synced main brain (T13720). */
+  scope?: MemoryScope;
 }
 /** Result of `memory.observe`. */
 export interface MemoryObserveResult {
@@ -841,6 +847,8 @@ export interface MemoryDecisionStoreParams {
    * Defaults to `'agent'` when not specified.
    */
   decidedBy?: 'owner' | 'council' | 'agent';
+  /** Store to write: `project` (default) or `global`, the synced main brain (T13720). */
+  scope?: MemoryScope;
 }
 /** Result of `memory.decision.store`. */
 export interface MemoryDecisionStoreResult {

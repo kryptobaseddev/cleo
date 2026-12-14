@@ -18,6 +18,7 @@ on:
 permissions:
   contents: write
   id-token: write
+  actions: read # T14102: verify-tag reads the tagged commit's push-run jobs
 
 jobs:
   # worktree-napi: 4 triples. The reusable workflow builds them — or, when the
@@ -38,6 +39,13 @@ jobs:
   cant-napi:
     name: cant-napi (8 native triples + WASI)
     uses: ./.github/workflows/cant-napi-build.yml
+
+  # T14179: the cleo-supervisor executable for 5 targets, attached to the
+  # GitHub Release by `supervisor-attach` once `publish` has created it. It
+  # never gates publishing.
+  supervisor-prebuild:
+    name: cleo-supervisor prebuild (5 targets)
+    uses: ./.github/workflows/cleo-supervisor-prebuild.yml
 
   # Everything that does NOT need a native binary, off the critical path: it
   # starts at t=0 alongside the native builds instead of after them. The build
@@ -462,6 +470,24 @@ jobs:
       # centralises the header shape in ONE place (ADR-028 §2.5) so the
       # workflow can't drift from the aggregator.
 
+      # T14102: a tag made by `cleo release cut` carries no CHANGELOG section in
+      # its tree. Write it from the changesets added since the previous release
+      # tag, led by the tag's annotation. A plan-PR release already has the
+      # section, and the command leaves it untouched.
+      - name: Write CHANGELOG section from changesets (cleo release write-changelog)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          # T14173: the previous tag must have a published GitHub Release.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # T14171: checkout leaves refs/tags/<tag> as a lightweight ref to the
+          # commit; without --force the annotated tag is rejected ("would
+          # clobber existing tag") and --quiet hides why the step failed.
+          git fetch --quiet --force --tags --unshallow origin 2>/dev/null \
+            || git fetch --force --tags origin \
+            || { echo "::error::git fetch --force --tags failed; write-changelog needs the release tags and full history"; exit 1; }
+          node packages/cleo/dist/cli/index.js release write-changelog "${VERSION}"
+
       - name: Verify CHANGELOG section (cleo release validate-changelog)
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -665,14 +691,33 @@ jobs:
     name: Publish
     needs: [build-verify, prebuild, cant-napi]
     runs-on: ubuntu-latest
-    # gh#1479 recorded a single @cleocode/cleo publish taking 55m33s (npm
-    # accepted it; the registry sat on it). 60 minutes left ~4 minutes for the
-    # other 17 packages, the GitHub Release and the stage/verify steps, so one
-    # slow registry day would kill the job mid-wave. 180 is headroom, not a
-    # target: a healthy publish finishes in minutes.
-    timeout-minutes: 180
+    # T14646: every wait in this job is bounded, so a pathological run fails
+    # with its gate's own message before this timeout kills the job.
+    # Worst case of a stable release (candidate, then release), in minutes:
+    #   candidate publish   98  waves 1-5 share SMALL_WAVES_BUDGET_S (20);
+    #                           the CLI wave has CLI_WAVE_BUDGET_S (75), above
+    #                           gh#1479's 55m33s cleo publish; plus, per
+    #                           deadline, two npm views and their kill grace
+    #   candidate registry  30  BLOCKING_GATE_BUDGET (a hard deadline;
+    #                           each fetch is bounded too, execute-payload.mjs)
+    #   candidate soak      45  soakWorstCaseMs() in release-canary-soak.mjs
+    #   release publish     98  as above
+    #   dependency gate     30  between waves 5 and 6; the CLI wave's budget
+    #                           starts after it
+    #   install             10  timeout-minutes on Install dependencies
+    #   downloads           20  timeout-minutes (5) on each of the 4 downloads
+    #   other steps         10  checkout, setup, verify, stage, GitHub Release:
+    #                           no bound of their own, covered by this reserve
+    #   total              341  < 355 (GitHub's cap is 360).
+    #                           release-rc-gate.test.mjs recomputes it.
+    # A healthy release finishes in minutes.
+    timeout-minutes: 355
     env:
       VERSION: ${{ needs.build-verify.outputs.version }}
+    # T14192: supervisor-attach runs whenever the GitHub Release exists, even
+    # when a later step of this job fails.
+    outputs:
+      release_created: ${{ steps.gh_release.outputs.release_created }}
 
     steps:
       - name: Checkout code
@@ -700,6 +745,7 @@ jobs:
           cache: 'pnpm'
 
       - name: Download build output
+        timeout-minutes: 5
         uses: actions/download-artifact@v4
         with:
           name: release-build-output
@@ -717,9 +763,24 @@ jobs:
       # (lafs, animations, caamp, cleo-os rebuild themselves), which needs the
       # toolchain in node_modules.
       - name: Install dependencies
+        timeout-minutes: 10
         run: pnpm install --frozen-lockfile
 
+      # T14102: nothing ships unless the tagged commit is a first-parent commit
+      # of main whose required checks (release.prRequiredWorkflows) are green
+      # on its push run, whether the tag came from `cleo release cut`, a hand
+      # push, or a dispatched re-run.
+      - name: Verify the tag is a green first-parent commit of main (cleo release verify-tag)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git fetch --quiet --unshallow origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null \
+            || git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main
+          git fetch --quiet --force origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
+          node packages/cleo/dist/cli/index.js release verify-tag "${VERSION}"
+
       - name: Download GitHub Release assets
+        timeout-minutes: 5
         uses: actions/download-artifact@v4
         with:
           name: release-assets
@@ -731,6 +792,7 @@ jobs:
       # prebuild`, so it cannot start until all required prebuild artifacts
       # are present.
       - name: Download worktree-napi prebuilt binaries
+        timeout-minutes: 5
         uses: actions/download-artifact@v4
         with:
           path: crates/worktree-napi
@@ -801,6 +863,7 @@ jobs:
       # napi-rs generated loader (napi/index.cjs) prefers the native binary and
       # falls back to napi/cant.wasm32-wasi.wasm when none matches the host.
       - name: Download cant-napi binaries (8 native triples + WASI)
+        timeout-minutes: 5
         uses: actions/download-artifact@v4
         with:
           path: packages/cant/napi
@@ -837,6 +900,7 @@ jobs:
             --vida-repository kryptobaseddev/VidaPeps
 
       - name: Create GitHub Release (idempotent)
+        id: gh_release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IS_PRERELEASE: ${{ needs.build-verify.outputs.is_prerelease }}
@@ -854,12 +918,13 @@ jobs:
             "cleoos-${VERSION}.tar.gz" \
             SHA256SUMS
           echo "GitHub release v${VERSION} published"
+          echo "release_created=true" >> "$GITHUB_OUTPUT"
 
       # ── npm Publish (OIDC Trusted Publishing) ─────────────────────────────────
       # Publish in dependency WAVES: every package in a wave depends only on
       # packages in earlier waves, so a wave publishes concurrently and the
-      # waves run in order. A consumer installing mid-release can still only
-      # resolve a @cleocode/* dependency that was accepted before it.
+      # waves run in order. Before the stable CLI reaches latest, its earlier
+      # waves must be installable, not merely accepted by npm.
 
       # npm Trusted Publishing via OIDC — no NPM_TOKEN secret needed.
       # Requires: each @cleocode/* package on npmjs.com configured with
@@ -875,6 +940,29 @@ jobs:
           # `canary`, then — once that candidate installs from npm and passes
           # the sandbox soak — the release itself to `latest`. VERSION and TAG
           # are function-local, so every helper below reads the phase's values.
+          #
+          # T14615/T14630: the one propagation budget every BLOCKING registry
+          # gate in this step shares (the stable dependency gate and the
+          # release candidate gate). v2026.11.12's core tarball 404'd for ~20
+          # min after npm accepted it, so a 15 min budget at a fixed interval
+          # fails the job on lag alone. Wait up to 30 min, backing off
+          # 15s -> 60s between polls; every poll logs each package's stalled rung.
+          BLOCKING_GATE_BUDGET=(POSTDEPLOY_TIMEOUT_MS=1800000 POSTDEPLOY_BACKOFF=2 POSTDEPLOY_MAX_INTERVAL_MS=60000)
+          # T14646: a deadline bounds every `pnpm publish`, so a publish npm
+          # sits on fails here with its package named instead of running into
+          # the job timeout. Waves 1-5 (17 packages, each historically done in
+          # seconds to a few minutes) share SMALL_WAVES_BUDGET_S; the CLI wave
+          # gets its own CLI_WAVE_BUDGET_S, above gh#1479's 55m33s cleo
+          # publish, so earlier waves never eat into it. Every `npm view` is a
+          # registry fetch bounded by NPM_VIEW_TIMEOUT_S on its own.
+          SMALL_WAVES_BUDGET_S=1200
+          CLI_WAVE_BUDGET_S=4500
+          NPM_VIEW_TIMEOUT_S=30
+          # `start_publish_window <seconds>`: the deadline for the next waves.
+          start_publish_window() {
+            PUBLISH_WINDOW_S="$1"
+            PUBLISH_DEADLINE=$(( $(date +%s) + PUBLISH_WINDOW_S ))
+          }
           publish_release() {
             local VERSION="$1"
             local TAG="$2"
@@ -891,7 +979,7 @@ jobs:
             already_published() {
               local pkg="$1"
               local published_version
-              published_version=$(npm view "@cleocode/$pkg@$VERSION" version 2>/dev/null || true)
+              published_version=$(timeout -k 10 "$NPM_VIEW_TIMEOUT_S" npm view "@cleocode/$pkg@$VERSION" version 2>/dev/null || true)
               [[ "$published_version" == "$VERSION" ]]
             }
 
@@ -951,10 +1039,22 @@ jobs:
               # surface immediately; only TLOG_CREATE_ENTRY_ERROR retries.
               PUBLISH_EXIT=0
               PUBLISH_OUTPUT=""
+              local left
               for attempt in 1 2 3; do
                 PUBLISH_EXIT=0
-                PUBLISH_OUTPUT=$(pnpm publish $PUBLISH_ARGS 2>&1) || PUBLISH_EXIT=$?
+                left=$(( PUBLISH_DEADLINE - $(date +%s) ))
+                if (( left <= 0 )); then
+                  PUBLISH_EXIT=124
+                  PUBLISH_OUTPUT="publish budget (${PUBLISH_WINDOW_S}s) for v$VERSION spent before attempt $attempt"
+                  break
+                fi
+                PUBLISH_OUTPUT=$(timeout -k 30 "$left" pnpm publish $PUBLISH_ARGS 2>&1) || PUBLISH_EXIT=$?
                 if [[ $PUBLISH_EXIT -eq 0 ]]; then
+                  break
+                fi
+                # timeout(1): 124 = killed at the deadline, 137 = needed SIGKILL.
+                if [[ $PUBLISH_EXIT -eq 124 || $PUBLISH_EXIT -eq 137 ]]; then
+                  PUBLISH_OUTPUT+=$'\n'"pnpm publish killed: the ${PUBLISH_WINDOW_S}s publish budget for v$VERSION ran out"
                   break
                 fi
                 if echo "$PUBLISH_OUTPUT" | grep -qi "TLOG_CREATE_ENTRY_ERROR\|rekor.sigstore.dev.*aborted\|tlog entry"; then
@@ -975,6 +1075,10 @@ jobs:
                 if already_published "$npm_name"; then
                   PUBLISH_OUTCOME=SKIP-RACE
                   echo "✓ SKIP-RACE: @cleocode/$npm_name@$VERSION was published concurrently or pre-exists"
+                elif [[ $PUBLISH_EXIT -eq 124 || $PUBLISH_EXIT -eq 137 ]]; then
+                  PUBLISH_OUTCOME=FAIL-TIMEOUT
+                  echo "::error::@cleocode/$npm_name was not published within the ${PUBLISH_WINDOW_S}s publish budget (T14646)"
+                  echo "$npm_name" >> "$FAILED_LOG"
                 elif echo "$PUBLISH_OUTPUT" | grep -qi "cannot publish over the previously published"; then
                   # 403 "cannot publish over" — version exists but registry cache missed our pre-check
                   PUBLISH_OUTCOME=SKIP-CONFLICT
@@ -1027,6 +1131,7 @@ jobs:
             # graph (dependencies + peerDependencies + optionalDependencies).
             #
             # Wave 1 — no @cleocode/* dependency at all.
+            start_publish_window "$SMALL_WAVES_BUDGET_S"
             publish_pkg paths
             publish_pkg lafs
             publish_pkg agents
@@ -1057,7 +1162,22 @@ jobs:
             publish_pkg playbooks
             publish_pkg cleo-os
             run_wave 5
-            # Wave 6 — the CLI depends on playbooks + runtime (wave 5).
+            # T14516: npm accepting a dependency does not make it installable.
+            # Reuse the candidate's metadata + tarball + dist-tag verifier;
+            # one shared budget covers all earlier waves, including cycles,
+            # with the BLOCKING_GATE_BUDGET defined above (T14615).
+            local STABLE_DEPENDENCY_EXIT=0
+            if [[ "$TAG" == "latest" && "$PUBLISH_HALTED" == "0" ]]; then
+              env "${BLOCKING_GATE_BUDGET[@]}" node scripts/execute-payload.mjs \
+                --version "$VERSION" --dist-tag "$TAG" --before-package cleo \
+                --output-dir /tmp/stable-dependencies || {
+                  STABLE_DEPENDENCY_EXIT=$?
+                  PUBLISH_HALTED=1
+                }
+            fi
+            # Wave 6 — the CLI depends on playbooks + runtime (wave 5). Its
+            # window starts after the dependency gate, which has its own budget.
+            start_publish_window "$CLI_WAVE_BUDGET_S"
             publish_pkg cleo
             run_wave 6
             # mcp-adapter (external-only MCP bridge) and studio (SvelteKit web
@@ -1086,6 +1206,11 @@ jobs:
             echo "--- publish timeline ---"
             cat "$PUBLISH_LOG"
 
+            if [[ "$STABLE_DEPENDENCY_EXIT" -ne 0 ]]; then
+              echo "::error::Stable dependency verification failed; CLI publish was not attempted."
+              exit "$STABLE_DEPENDENCY_EXIT"
+            fi
+
             mapfile -t FAILED_PKGS < <(sort -u "$FAILED_LOG")
             if [[ ${#FAILED_PKGS[@]} -gt 0 ]]; then
               echo "::error::Real publish failures for: ${FAILED_PKGS[*]}"
@@ -1104,6 +1229,13 @@ jobs:
               echo "    → Version conflict: this version already exists on npm"
               echo "    → This should have been caught as SKIP — check already_published() logic"
               echo ""
+              echo "  If the outcome is FAIL-TIMEOUT (not published within the publish budget):"
+              echo "    → npm or the registry stalled; later waves were not attempted"
+              echo "    → Fix: re-run the failed jobs once npm is healthy:"
+              echo "         gh run rerun $GITHUB_RUN_ID --failed"
+              echo "      Packages already on npm are skipped (SKIP-EXISTS / SKIP-RACE /"
+              echo "      SKIP-CONFLICT), so only the missing ones and the remaining waves publish."
+              echo ""
               echo "  NOTE: 403 'cannot publish over' is NOT an OIDC failure."
               echo "        OIDC trusted publisher IS working if any packages published successfully."
               exit 1
@@ -1114,15 +1246,16 @@ jobs:
 
           # A re-run after the release itself published skips the candidate:
           # `latest` already carries this version.
-          FINAL_ON_NPM=$(npm view "@cleocode/cleo@$VERSION" version 2>/dev/null || true)
+          FINAL_ON_NPM=$(timeout -k 10 "$NPM_VIEW_TIMEOUT_S" npm view "@cleocode/cleo@$VERSION" version 2>/dev/null || true)
           if [[ -n "$RC_VERSION" && "$FINAL_ON_NPM" != "$VERSION" ]]; then
             echo "=== Release candidate $RC_VERSION -> canary ==="
             scripts/release-sync-versions.sh "$RC_VERSION"
             publish_release "$RC_VERSION" canary
             # The gate. Both are blocking: no continue-on-error, no `|| true`.
             # The candidate must resolve from npm (metadata, tarball and the
-            # canary dist-tag, every package) ...
-            POSTDEPLOY_TIMEOUT_MS=900000 node scripts/execute-payload.mjs \
+            # canary dist-tag, every package), within the same bounded backoff
+            # budget as the stable dependency gate (T14630) ...
+            env "${BLOCKING_GATE_BUDGET[@]}" node scripts/execute-payload.mjs \
               --version "$RC_VERSION" \
               --dist-tag canary \
               --output-dir /tmp/rc-postdeploy
@@ -1138,19 +1271,33 @@ jobs:
             # Retain the normalized source identity recomputed by this release run.
             node scripts/hook-pilot-evidence.mjs digest --root "$GITHUB_WORKSPACE"
             # Independent canaries stop here. A stable tag is a separate release.
-            POSTDEPLOY_TIMEOUT_MS=900000 node scripts/execute-payload.mjs \
-              --version "$VERSION" --dist-tag canary --output-dir /tmp/canary-postdeploy
-            node scripts/release-canary-soak.mjs --version "$VERSION" --out /tmp/canary-postdeploy/canary-soak.json
+            # T14192: npm accepted every package above, so a check that only
+            # timed out waiting for the registry (verdict `pending`) hands off
+            # to the execute-payload job and release-installability-watch
+            # instead of failing this job; a defect still fails it.
+            if POSTDEPLOY_TIMEOUT_MS=900000 node scripts/execute-payload.mjs \
+              --version "$VERSION" --dist-tag canary --output-dir /tmp/canary-postdeploy; then
+              node scripts/release-canary-soak.mjs --version "$VERSION" --out /tmp/canary-postdeploy/canary-soak.json
+            else
+              CANARY_VERDICT=$(node -e 'try { process.stdout.write(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).verdict ?? "") } catch {}' "/tmp/canary-postdeploy/deploy-summary-${VERSION}.json")
+              if [[ "$CANARY_VERDICT" != "pending" ]]; then
+                echo "::error::Post-deploy check of canary ${VERSION} failed (verdict: ${CANARY_VERDICT:-unknown})"
+                exit 1
+              fi
+              echo "::warning::canary ${VERSION}: npm accepted every package but some were not installable within 900s (registry propagation). The soak is skipped; the Post-Deploy Execution Payload job and release-installability-watch.yml take over."
+            fi
           fi
 
       # Consumed by release-verdict to render the call -> created -> delay table
       # alongside the registry's own creation timestamps (gh#1479).
-      - name: Upload publish timeline
+      - name: Upload publish timeline and dependency verification
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: publish-timeline-${{ needs.build-verify.outputs.version }}
-          path: /tmp/publish-timeline-*.tsv
+          path: |
+            /tmp/publish-timeline-*.tsv
+            /tmp/stable-dependencies/
           if-no-files-found: warn
           retention-days: 30
 
@@ -1349,7 +1496,7 @@ jobs:
   release-verdict:
     name: Release Verdict
     runs-on: ubuntu-latest
-    needs: [build-verify, publish, execute-payload]
+    needs: [build-verify, publish, execute-payload, supervisor-prebuild, supervisor-attach]
     if: always()
     timeout-minutes: 10
     permissions:
@@ -1358,6 +1505,23 @@ jobs:
       actions: write  # kicks the watcher immediately rather than waiting for cron
 
     steps:
+      - name: Summarize cleo-supervisor binaries
+        env:
+          PREBUILD_RESULT: ${{ needs.supervisor-prebuild.result }}
+          ATTACH_RESULT: ${{ needs.supervisor-attach.result }}
+        run: |
+          {
+            echo '## cleo-supervisor binaries'
+            echo ''
+            echo '| Job | Result |'
+            echo '| --- | --- |'
+            echo "| Prebuild gate (5 targets) | ${PREBUILD_RESULT} |"
+            echo "| Attach binaries and manifest | ${ATTACH_RESULT} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$PREBUILD_RESULT" != 'success' || "$ATTACH_RESULT" != 'success' ]]; then
+            echo "::warning title=SUPERVISOR BINARIES MISSING::Prebuild: ${PREBUILD_RESULT}; attachment: ${ATTACH_RESULT}. Release binaries are missing or unverified."
+          fi
+
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -1396,3 +1560,124 @@ jobs:
           PUBLISH_TIMELINE_DIR: /tmp/publish-timeline
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/release-verdict.mjs
+
+  # T14179: attach the cleo-supervisor binaries + sha256 manifest to the
+  # release `publish` created. Here rather than in the prebuild workflow,
+  # whose fixed wait for the release lost the race on almost every tag.
+  supervisor-attach:
+    name: Attach cleo-supervisor binaries
+    needs: [build-verify, publish, supervisor-prebuild]
+    # T14192: gated on the release existing, not on every publish step passing.
+    if: always() && needs.publish.outputs.release_created == 'true' && needs.supervisor-prebuild.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build-verify.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download cleo-supervisor binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: supervisor-bin
+          pattern: cleo-supervisor-*
+          merge-multiple: true
+
+      - name: Generate sha256 manifest and attach to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          node packages/core/scripts/gen-supervisor-manifest.mjs \
+            --bin-dir supervisor-bin \
+            --out supervisor-bin/cleo-supervisor-manifest.json \
+            --version "${VERSION}"
+          gh release upload "v${VERSION}" \
+            supervisor-bin/cleo-supervisor.* \
+            supervisor-bin/cleo-supervisor-manifest.json \
+            --clobber
+          echo "Attached cleo-supervisor binaries + manifest to v${VERSION}"
+
+  # T14102: `cleo release cut` publishes with no bump PR, so main's CHANGELOG.md
+  # and package versions would stop advancing. After a stable publish, open one
+  # PR carrying only the CHANGELOG section this run released and the version
+  # bump, and let it auto-merge on green. It never blocks the release, and its
+  # version-only diff skips the test suites (T13141). A plan-PR release already
+  # put both on main, so nothing changes and no PR opens.
+  changelog-pr:
+    name: CHANGELOG + version PR
+    runs-on: ubuntu-latest
+    needs: [build-verify, publish]
+    if: needs.build-verify.outputs.is_prerelease != 'true'
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write # dispatch CI: GITHUB_TOKEN pushes and PRs trigger no workflows
+    env:
+      VERSION: ${{ needs.build-verify.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: /tmp/release-assets
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Apply the CHANGELOG section and versions
+        id: apply
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
+          DATE="$(TZ=UTC git for-each-ref --format='%(creatordate:format-local:%Y-%m-%d)' "refs/tags/v${VERSION}")"
+          node -e '
+            const fs = require("node:fs");
+            const [version, date, notesPath] = process.argv.slice(1);
+            const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+            if (changelog.includes(`## [${version}]`)) process.exit(0);
+            const body = fs.readFileSync(notesPath, "utf8").trim();
+            const section = `## [${version}] (${date})\n\n${body}\n\n`;
+            const at = changelog.search(/^## /m);
+            fs.writeFileSync(
+              "CHANGELOG.md",
+              at < 0 ? `${changelog.trimEnd()}\n\n${section}` : changelog.slice(0, at) + section + changelog.slice(at),
+            );
+          ' "$VERSION" "$DATE" /tmp/release-assets/release-notes.txt
+          node scripts/version-all.mjs --set "$VERSION"
+          if git diff --quiet; then
+            echo "main already carries v${VERSION}'s CHANGELOG section and versions; no PR needed."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open the auto-merging PR
+        if: steps.apply.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          BRANCH="release/v${VERSION}"
+          git config user.email "actions@github.com"
+          git config user.name "GitHub Actions"
+          git checkout -b "$BRANCH"
+          git commit -am "release: CHANGELOG and versions for v${VERSION}"
+          git push origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" --label release \
+            --title "release: CHANGELOG and versions for v${VERSION}" \
+            --body "v${VERSION} is published. This PR records its CHANGELOG section and package versions on main (T14102). It merges itself once CI is green."
+          gh pr merge "$BRANCH" --auto --merge
+          # A GITHUB_TOKEN push starts no workflow; dispatch the checks the PR needs.
+          gh workflow run worktree-napi-prebuild.yml --ref "$BRANCH" || echo "::warning::Could not dispatch worktree-napi-prebuild.yml for $BRANCH."
+          gh workflow run ci.yml --ref "$BRANCH" || echo "::warning::Could not dispatch ci.yml for $BRANCH; run: gh workflow run ci.yml --ref $BRANCH"

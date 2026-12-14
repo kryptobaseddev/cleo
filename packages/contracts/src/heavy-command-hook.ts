@@ -106,6 +106,11 @@ export interface PreToolUseHookInput {
   readonly cwd?: string;
   /** Claude Code and Codex: `default`, `plan`, `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`. */
   readonly permission_mode?: string;
+  /**
+   * Claude Code: the subagent or in-process teammate the call comes from;
+   * absent on the main thread (T14341).
+   */
+  readonly agent_id?: string;
 }
 
 /** The answer `cleo hook heavy-command --provider opencode` prints for CLEO's opencode plugin. */
@@ -303,4 +308,13 @@ export interface HeavyHookDeliveryApi {
     projectDir: string,
     options?: HeavyHookDeliveryOptions,
   ) => HeavyHookCliProbe;
+  /**
+   * Install only the Stop dispatcher (`cleo hook stop`) for one provider,
+   * regardless of the heavy-command mode (T13820). Optional: an older
+   * adapters build lacks it. Never throws.
+   */
+  readonly syncProjectStopDispatch?: (
+    projectDir: string,
+    provider: 'claude-code' | 'codex',
+  ) => Promise<HeavyHookDeliveryOutcome>;
 }

@@ -6,16 +6,13 @@
  */
 
 import { createHash } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import type {
   BrainSourceConfidence,
   ObserveBrainParams,
   ObserveBrainResult,
 } from '@cleocode/contracts';
-import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
-import { generateProjectHash } from '../../nexus/hash.js';
 import { pushWarning } from '../../output.js';
-import { worktreeScope } from '../../paths.js';
+import { trackBackgroundOp } from '../../store/background-ops.js';
 import {
   sessionExistsInTasksDb,
   sessionExistsInTasksDbFresh,
@@ -23,8 +20,14 @@ import {
 import { getBrainAccessor } from '../../store/memory-accessor.js';
 import type { BrainMemoryTier } from '../../store/schema/memory-schema.js';
 import { getDb } from '../../store/sqlite.js';
-import { embedText, ensureEmbeddingProvider, isEmbeddingAvailable } from '../brain-embedding.js';
-import { isBrainWriterIsolate, isLongLivedBrainHost } from '../brain-host.js';
+import {
+  embedText,
+  ensureEmbeddingProvider,
+  getEmbeddingProvider,
+  isEmbeddingAvailable,
+} from '../brain-embedding.js';
+import type { EnqueueBrainWriteOptions } from '../brain-writer-thread.js';
+import { pendingEmbeddingsSql, scheduleEmbedding } from '../embedding-backfill.js';
 import { addGraphEdge, upsertGraphNode } from '../graph-auto-populate.js';
 import {
   classifyObservationTypeByKeywords,
@@ -88,11 +91,8 @@ async function autoLinkObservationToTask(
  *
  * @param projectRoot - Project root directory
  * @param params - Observation data
- * @param execution - Optional captured lifetime for an explicitly guarded direct write.
- * @throws Error when scoped routing, cancellation, or the supported direct-write contract fails.
- * @remarks Scoped direct writes require already-validated input (`_skipGate`) and an
- * explicit writer dispatch (`_skipQueue`). They retain the original payload and commit
- * result without starting optional embeddings, graph, bridge, or task-link work.
+ * @param options - Optional deadline for the brain writer-lease wait; the
+ *   write is refused, not degraded, when it ends first (T14553)
  * @returns Created observation ID, type, and timestamp
  *
  * @example
@@ -114,34 +114,8 @@ async function autoLinkObservationToTask(
 export async function observeBrain(
   projectRoot: string,
   params: ObserveBrainParams,
-  execution?: OperationExecutionContext,
+  options: EnqueueBrainWriteOptions = {},
 ): Promise<ObserveBrainResult> {
-  if (execution) {
-    execution.assertActive();
-    if (projectRoot !== execution.identity.projectRoot) {
-      throw new Error('Observation root does not match its captured execution');
-    }
-    if (!params._skipGate || !params._skipQueue) {
-      throw new Error(
-        'Scoped observation requires validated input and guarded direct writer dispatch',
-      );
-    }
-    const inherited = worktreeScope.getStore()?.execution;
-    if (inherited && inherited !== execution) {
-      throw new Error('Observation cannot replace its captured execution context');
-    }
-    if (!inherited) {
-      const captured = structuredClone(params);
-      return worktreeScope.run(
-        {
-          worktreeRoot: execution.identity.projectRoot,
-          projectHash: generateProjectHash(execution.identity.projectRoot),
-          execution,
-        },
-        () => observeBrain(projectRoot, captured, execution),
-      );
-    }
-  }
   const {
     text,
     title: titleParam,
@@ -204,16 +178,19 @@ export async function observeBrain(
       choice = await chooseObservationType(text, titleParam, { projectRoot });
     }
     const { enqueueBrainWrite } = await import('../brain-writer-thread.js');
-    const result = await enqueueBrainWrite({
-      kind: 'observe',
-      projectRoot,
-      params: {
-        ...params,
-        ...(choice?.source === 'system-one' ? { type: choice.type } : {}),
-        askTypeDecision: undefined,
-        sourceSessionId: validatedSourceSessionId,
+    const result = await enqueueBrainWrite(
+      {
+        kind: 'observe',
+        projectRoot,
+        params: {
+          ...params,
+          ...(choice?.source === 'system-one' ? { type: choice.type } : {}),
+          askTypeDecision: undefined,
+          sourceSessionId: validatedSourceSessionId,
+        },
       },
-    });
+      options,
+    );
     if (result.kind !== 'observe') {
       throw new Error(`Unexpected writer result kind: ${result.kind}`);
     }
@@ -248,14 +225,19 @@ export async function observeBrain(
       sourceSessionId,
       sourceConfidence: resolvedSourceConf,
       trusted: resolvedSourceConf === 'owner' || resolvedSourceConf === 'task-outcome',
+      ...(typeParam !== undefined ? { observationType: typeParam } : {}),
     });
-    if (gateResult.action !== 'stored') {
+    const gateAction = gateResult.action;
+    if (gateAction !== 'stored') {
       // Gate merged, rejected, or queued — return the existing/null id
       const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
       return {
         id: gateResult.id ?? `O-gate-${Date.now().toString(36)}`,
         type: typeParam ?? 'observation',
         createdAt: now,
+        stored: false,
+        gateAction,
+        gateReason: gateResult.reason,
       };
     }
     // Gate approved — fall through to native storage below (no recursion needed).
@@ -297,11 +279,6 @@ export async function observeBrain(
     .digest('hex')
     .slice(0, 16);
 
-  // Load native DB handle for later embedding write (fire-and-forget).
-  const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
-  execution?.assertActive();
-  const nativeDb = getBrainNativeDb(projectRoot);
-
   // Queued observations were validated before crossing the worker boundary.
   // Worker-internal dialectic observations carry their authoritative session ID.
   const validSessionId = sourceSessionId ?? null;
@@ -314,118 +291,55 @@ export async function observeBrain(
     memoryTier,
   });
 
-  // A durable document proposal has one observation identity across lost replies,
-  // process restarts and lease epochs. No mutable attempt or clock enters the key.
-  const id = execution?.writeFence
-    ? `O-doc-${createHash('sha256')
-        .update(
-          JSON.stringify([
-            execution.identity.projectId,
-            execution.identity.operation,
-            execution.identity.idempotencyKey,
-            execution.writeFence.proposalHash,
-          ]),
-        )
-        .digest('hex')}`
-    : `O-${Date.now().toString(36)}-${(observeSeq++ % 1000).toString(36)}`;
+  const id = `O-${Date.now().toString(36)}-${(observeSeq++ % 1000).toString(36)}`;
   const accessor = await getBrainAccessor(projectRoot);
-  execution?.assertActive();
 
-  const row = await accessor.addObservation(
-    {
-      id,
-      type,
-      title,
-      narrative: text,
-      contentHash,
-      project: project ?? null,
-      sourceSessionId: validSessionId,
-      sourceType: sourceType ?? 'agent',
-      agent: agent ?? null,
-      qualityScore,
-      createdAt: now,
-      // T549 Wave 1-A: tier/type/confidence assigned at write time
-      memoryTier,
-      memoryType,
-      sourceConfidence: resolvedSourceConfidence,
-      verified,
-      // T799: optional attachment refs stored as JSON array
-      ...(attachmentRefs && attachmentRefs.length > 0
-        ? { attachmentsJson: JSON.stringify(attachmentRefs) }
-        : {}),
-      // T1897: provenance trust columns
-      ...(origin != null ? { origin } : {}),
-      ...(provenanceChain && provenanceChain.length > 0
-        ? { provenanceChain: JSON.stringify(provenanceChain) }
-        : {}),
-      ...(execution?.writeFence
-        ? {
-            attachmentsJson: attachmentRefs?.length ? JSON.stringify(attachmentRefs) : null,
-            origin: origin ?? null,
-            provenanceChain: provenanceChain?.length ? JSON.stringify(provenanceChain) : null,
-          }
-        : {}),
-    },
-    execution,
-  );
+  const row = await accessor.addObservation({
+    id,
+    type,
+    title,
+    narrative: text,
+    contentHash,
+    project: project ?? null,
+    sourceSessionId: validSessionId,
+    sourceType: sourceType ?? 'agent',
+    agent: agent ?? null,
+    qualityScore,
+    createdAt: now,
+    // T549 Wave 1-A: tier/type/confidence assigned at write time
+    memoryTier,
+    memoryType,
+    sourceConfidence: resolvedSourceConfidence,
+    verified,
+    // T799: optional attachment refs stored as JSON array
+    ...(attachmentRefs && attachmentRefs.length > 0
+      ? { attachmentsJson: JSON.stringify(attachmentRefs) }
+      : {}),
+    // T1897: provenance trust columns
+    ...(origin != null ? { origin } : {}),
+    ...(provenanceChain && provenanceChain.length > 0
+      ? { provenanceChain: JSON.stringify(provenanceChain) }
+      : {}),
+  });
 
-  if (execution) {
-    // The primary row has committed. Optional enrichment belongs to an explicitly
-    // prepared operation; do not launch detached work or convert late cancellation
-    // into a false failure for the already-durable observation.
-    return { id: row.id, type: row.type, createdAt: row.createdAt };
-  }
-
-  // Populate embedding for this observation (T5387) — in a long-lived host only.
-  // T13126: loading the local embedding model costs ~280 MB, and a one-shot
-  // process paid it on every observe for a single vector. A one-shot process
-  // now leaves the row unembedded; `populateEmbeddings` fills it later (an
-  // opted-in host's tick, the `cleo session end` background batch, or
-  // `cleo backfill`). Until then the observation is found by BM25/FTS5 only.
-  // T12314: the availability check happens inside the deferred work, after
-  // ensuring a provider exists — registration is free.
-  if (isLongLivedBrainHost()) {
-    setImmediate(() => {
-      void (async () => {
-        try {
-          if (!(await ensureEmbeddingProvider())) return;
-          const vector = await embedText(text);
-          if (!vector) return;
-          // T13230: inside the writer isolate this IS the chokepoint's handle,
-          // so write directly (enqueueBrainWrite there would start a nested
-          // manager). Anywhere else (a main thread whose host ran observeBrain
-          // inline, or any other worker thread, T13246) the op has already
-          // released the lease and the mutex, so the write goes back through
-          // the chokepoint.
-          if (isBrainWriterIsolate()) {
-            if (nativeDb) upsertEmbeddingRowsNative(nativeDb, [{ id, vector }]);
-            return;
-          }
-          const { enqueueBrainWrite } = await import('../brain-writer-thread.js');
-          await enqueueBrainWrite({ kind: 'embed', projectRoot, rows: [{ id, vector }] });
-        } catch {
-          // Silently skip embedding failures — observation is already persisted
-        }
-      })();
-    });
-  }
+  // Populate embedding for this observation (T5387) — long-lived hosts only.
+  scheduleEmbedding(projectRoot, id, text);
 
   // Regenerate memory bridge for high-value observation types (T5240).
   // Only learning and decision types trigger bridge refresh to avoid excessive writes.
   if (type === 'decision') {
-    import('../memory-bridge.js')
-      .then(({ refreshMemoryBridge }) => refreshMemoryBridge(projectRoot))
-      .catch(() => {
-        /* Memory bridge refresh is best-effort */
-      });
+    // Tracked (T13630): settled at teardown, failures recorded in the ledger.
+    trackBackgroundOp(() =>
+      import('../memory-bridge.js').then(({ refreshMemoryBridge }) =>
+        refreshMemoryBridge(projectRoot),
+      ),
+    );
   }
 
   // Auto-link observation to the currently focused task when a session is active. (T141)
   // This is a fire-and-forget side effect — linking failure MUST NOT block the return.
   if (validSessionId) {
-    autoLinkObservationToTask(projectRoot, row.id, accessor).catch(() => {
-      /* Auto-linking is best-effort */
-    });
+    trackBackgroundOp(autoLinkObservationToTask(projectRoot, row.id, accessor));
   }
 
   // Auto-populate graph node + edges for this observation (best-effort, T537).
@@ -473,33 +387,6 @@ export async function observeBrain(
 // ============================================================================
 // Embedding Backfill Pipeline (T5387)
 // ============================================================================
-
-/**
- * Upsert computed embeddings into `brain_embeddings` on the given handle.
- *
- * Callers must be the brain single-writer chokepoint: the `embed` write op's
- * handler (`brain-writer-handlers.ts`, worker or inline under the lease and
- * mutex) and the host's observe-time embed, which runs inside the writer.
- *
- * @param nativeDb - The writer's brain handle.
- * @param rows - Observation ids and their vectors.
- * @returns Rows written.
- * @task T13218
- */
-export function upsertEmbeddingRowsNative(
-  nativeDb: DatabaseSync,
-  rows: ReadonlyArray<{ id: string; vector: Float32Array }>,
-): number {
-  const stmt = nativeDb
-    // replace-allowed: brain_embeddings is a vec0 virtual table — never an FK parent, and virtual tables reject UPSERT (T12787)
-    .prepare('INSERT OR REPLACE INTO brain_embeddings (id, embedding) VALUES (?, ?)');
-  let written = 0;
-  for (const row of rows) {
-    stmt.run(row.id, Buffer.from(row.vector.buffer, row.vector.byteOffset, row.vector.byteLength));
-    written++;
-  }
-  return written;
-}
 
 /** Result from populateEmbeddings backfill. */
 export interface PopulateEmbeddingsResult {
@@ -551,9 +438,10 @@ export interface PopulateEmbeddingsOptions {
 }
 
 /**
- * Backfill embeddings for existing observations that lack them.
+ * Backfill embeddings for memory rows that lack a current one.
  *
- * Iterates through observations not yet in brain_embeddings and
+ * Iterates through current observations, decisions, learnings and patterns
+ * that have no vector, or a vector from a different model (T13740), and
  * generates vectors using the registered embedding provider.
  * Processes in batches to avoid memory pressure.
  *
@@ -580,7 +468,7 @@ export async function populateEmbeddings(
   // T12314: registration is scheduled by a setImmediate in the DB open path,
   // so asking availability first races a registration this process cannot see.
   // Registering costs nothing — the model download happens on first embed.
-  const registered = await ensureEmbeddingProvider();
+  const registered = await ensureEmbeddingProvider(projectRoot);
   if (!registered || !isEmbeddingAvailable()) {
     pushWarning({
       code: 'W_EMBEDDINGS_UNAVAILABLE',
@@ -588,8 +476,8 @@ export async function populateEmbeddings(
       message: registered
         ? 'Embedding backfill did nothing: the embedding provider is registered but ' +
           'reported itself unavailable, which means a previous load failed in this ' +
-          'process (commonly: no cached model and no network for the ~22 MB first-run ' +
-          'download). Hybrid search will fall back to FTS5.'
+          'process (commonly: no cached model, and model downloads are off until ' +
+          'brain.embedding.allowModelDownload is true). Hybrid search will fall back to FTS5.'
         : 'Embedding backfill did nothing: no embedding provider could be constructed. ' +
           'Check that brain.embedding.enabled is true and that the transformers runtime ' +
           'is installed. Hybrid search will fall back to FTS5.',
@@ -616,17 +504,16 @@ export async function populateEmbeddings(
   let skipped = 0;
   let errors = 0;
 
-  // Find observations without embeddings
+  // T13740: every memory table, missing or embedded by another model.
+  const model = getEmbeddingProvider()?.model ?? '';
   const { typedAll } = await import('../../store/typed-query.js');
-  const rows = typedAll<import('../brain-row-types.js').BrainNarrativeRow>(
-    nativeDb.prepare(`
-    SELECT o.id, o.narrative, o.title
-    FROM brain_observations o
-    LEFT JOIN brain_embeddings e ON o.id = e.id
-    WHERE e.id IS NULL AND o.narrative IS NOT NULL
-    ORDER BY o.created_at DESC${options?.limit !== undefined ? ' LIMIT ?' : ''}
-  `),
-    ...(options?.limit !== undefined ? [Math.max(0, Math.floor(options.limit))] : []),
+  const limit = options?.limit !== undefined ? [Math.max(0, Math.floor(options.limit))] : [];
+  const rows = typedAll<import('../brain-row-types.js').BrainEmbeddingSourceRow>(
+    nativeDb.prepare(
+      `SELECT id, text FROM (${pendingEmbeddingsSql()}) ORDER BY created_at DESC${limit.length ? ' LIMIT ?' : ''}`,
+    ),
+    model,
+    ...limit,
   );
 
   const total = rows.length;
@@ -641,7 +528,7 @@ export async function populateEmbeddings(
     const computed: Array<{ id: string; vector: Float32Array }> = [];
     for (const row of batch) {
       try {
-        const vector = await embedText(row.narrative || row.title);
+        const vector = await embedText(row.text);
         if (vector) computed.push({ id: row.id, vector });
         else skipped++;
       } catch {
@@ -652,7 +539,7 @@ export async function populateEmbeddings(
     }
     if (computed.length === 0) continue;
     try {
-      const result = await enqueueBrainWrite({ kind: 'embed', projectRoot, rows: computed });
+      const result = await enqueueBrainWrite({ kind: 'embed', projectRoot, model, rows: computed });
       processed += result.kind === 'embed' ? result.written : 0;
     } catch {
       errors += computed.length;

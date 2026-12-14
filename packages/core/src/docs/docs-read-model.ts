@@ -30,14 +30,16 @@
  * @see packages/core/src/store/blob-ops.ts (manifest.db blobs via llmtxt)
  * @see packages/core/src/docs/docs-ops.ts (publications ledger + status)
  */
-import { createHash } from 'node:crypto';
 import type { AttachmentMetadata, DocKind } from '@cleocode/contracts';
 import { getProjectRoot } from '../paths.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import type { BlobListEntry } from '../store/blob-ops.js';
 import { blobList, blobRead, blobReadBySha } from '../store/blob-ops.js';
-import type { AttachmentLifecycleStatus } from '../store/schema/attachments.js';
-import type { DocsPublicationRecord } from './docs-ops.js';
+import {
+  type AttachmentLifecycleStatus,
+  isAttachmentLifecycleStatus,
+} from '../store/schema/attachments.js';
+import type { DocsPublicationRecord, DocsStatusResult } from './docs-ops.js';
 import { resolveDisplayNumber } from './numbering.js';
 import { readDocsPublications } from './publications-store.js';
 
@@ -105,6 +107,14 @@ export interface ResolvedDoc {
   readonly publicationDrift: 'in-sync' | 'modified' | 'deleted' | 'unpublished';
   /** Which backing store this doc was resolved from. */
   readonly source: 'tasks-db' | 'manifest-db' | 'merged';
+  /**
+   * How a slug lookup resolved (T14288): `uid` through the doc's immutable
+   * conduit identity to its head, `legacy` through the registry row of a doc
+   * with no version history yet. Absent for non-slug lookups.
+   */
+  readonly identity?: 'uid' | 'legacy';
+  /** The immutable doc uid when {@link identity} is `uid`. */
+  readonly docUid?: string;
 }
 
 /**
@@ -125,7 +135,10 @@ export type DecodedDocResult =
 export interface ListProjectDocsOpts {
   /** Restrict to a single document kind. */
   kind?: string;
-  /** Maximum number of results. Default: 200. */
+  /**
+   * Maximum number of results. Default: every match (T14115: a silent 200
+   * cap hid 97% of a 6,307-doc store from `cleo docs list --limit 0`).
+   */
   limit?: number;
   /** Whether to only return docs with a slug. Default: false. */
   sluggedOnly?: boolean;
@@ -197,17 +210,30 @@ export class DocsReadModel {
    * @returns A resolved doc, or `null` if no attachment carries this slug.
    */
   async resolveBySlug(slug: string): Promise<ResolvedDoc | null> {
-    const store = createAttachmentStore();
-    const row = await store.findBySlug(slug, this.projectRoot);
-    if (!row) return null;
-
-    return this.enrichFromTasksDb(row.metadata, {
-      slug: row.slug,
-      type: row.type,
-      summary: row.summary,
-      lifecycleStatus: row.lifecycleStatus,
-      displayAlias: row.displayAlias,
+    // T14288: slug (live or alias) → doc uid → head → content; a doc with no
+    // version history yet resolves through its registry row (`legacy`).
+    const { resolveDocRef } = await import('./slug-rename.js');
+    const ref = await resolveDocRef(this.projectRoot, slug);
+    if (!ref) return null;
+    const meta = await createAttachmentStore().getMetadata(ref.ownRow.id, this.projectRoot);
+    if (!meta) return null;
+    const doc = await this.enrichFromTasksDb(meta, {
+      slug: ref.slug,
+      type: ref.meta.docType,
+      summary: ref.meta.summary,
+      lifecycleStatus: isAttachmentLifecycleStatus(ref.meta.lifecycleStatus)
+        ? ref.meta.lifecycleStatus
+        : ref.ownRow.lifecycleStatus,
+      displayAlias: ref.meta.displayAlias,
     });
+    return {
+      ...doc,
+      // The head's bytes, even when its content has no registry row of its own.
+      sha256: ref.sha256,
+      slug: ref.slug,
+      identity: ref.identity,
+      ...(ref.docUid !== null ? { docUid: ref.docUid } : {}),
+    };
   }
 
   /**
@@ -332,7 +358,7 @@ export class DocsReadModel {
    * @returns Array of resolved docs sorted by creation date (newest first).
    */
   async listProjectDocs(opts?: ListProjectDocsOpts): Promise<ResolvedDoc[]> {
-    const limit = opts?.limit ?? 200;
+    const limit = opts?.limit !== undefined && opts.limit > 0 ? opts.limit : undefined;
     const kindFilter = opts?.kind ?? null;
 
     const [attachmentDocs, blobDocs, publications] = await Promise.all([
@@ -379,7 +405,7 @@ export class DocsReadModel {
 
     // Sort by createdAt descending
     results.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return results.slice(0, limit);
+    return limit === undefined ? results : results.slice(0, limit);
   }
 
   // -----------------------------------------------------------------------
@@ -478,99 +504,20 @@ export class DocsReadModel {
   /**
    * Check publication status for all published docs.
    *
-   * Compares the blob SHA in the store against the file SHA on disk
-   * for every row of the `docs_publications` store ledger.
-   * Returns the same shape as `statusDocs()` for backward compatibility.
+   * Delegates to {@link statusDocs} so `cleo docs status`, the doctor and
+   * every other caller share one drift classification (T14135), including the
+   * default-branch and unmerged-worktree cases.
+   *
+   * @param projectRootOverride - Store root (default: the model's project root).
+   * @param checkoutRoot - Where the mirror files are read (default: the store
+   *   root); the invoking CLEO worktree when run from one (T14188).
    */
-  async status(projectRootOverride?: string): Promise<{
-    readonly items: readonly {
-      readonly ownerId: string;
-      readonly blobName: string;
-      readonly publishedPath: string;
-      readonly blobSha: string;
-      readonly fileSha: string | null;
-      readonly drift: 'in-sync' | 'added' | 'modified' | 'deleted';
-    }[];
-    readonly allInSync: boolean;
-  }> {
-    const root = projectRootOverride ?? this.projectRoot;
-    const publications = await this.loadPublications();
-    if (publications.length === 0) {
-      return { items: [], allInSync: true };
-    }
-
-    const { readFile, stat } = await import('node:fs/promises');
-    const { resolve: resolvePathFn, isAbsolute: isAbs } = await import('node:path');
-
-    // Build blob sha cache from the manifest
-    const ownerCache = new Map<string, Map<string, string>>();
-    async function getBlobSha(
-      ownerId: string,
-      blobName: string,
-      ledgerSha: string,
-    ): Promise<string> {
-      let perOwner = ownerCache.get(ownerId);
-      if (!perOwner) {
-        perOwner = new Map();
-        const rows = await blobList(ownerId, root).catch(() => []);
-        for (const row of rows) perOwner.set(row.name, row.sha256);
-        ownerCache.set(ownerId, perOwner);
-      }
-      return perOwner.get(blobName) ?? ledgerSha;
-    }
-
-    const items: {
-      ownerId: string;
-      blobName: string;
-      publishedPath: string;
-      blobSha: string;
-      fileSha: string | null;
-      drift: 'in-sync' | 'added' | 'modified' | 'deleted';
-    }[] = [];
-
-    for (const row of publications) {
-      const filePath = isAbs(row.publishedPath)
-        ? row.publishedPath
-        : resolvePathFn(root, row.publishedPath);
-
-      const blobSha = await getBlobSha(row.ownerId, row.blobName, row.lastBlobSha);
-
-      let fileSha: string | null = null;
-      let exists = false;
-      try {
-        await stat(filePath);
-        exists = true;
-      } catch {
-        /* missing */
-      }
-
-      let drift: 'in-sync' | 'added' | 'modified' | 'deleted';
-      if (exists) {
-        try {
-          const data = await readFile(filePath);
-          fileSha = createHash('sha256').update(data).digest('hex');
-          drift = fileSha === blobSha ? 'in-sync' : 'modified';
-        } catch {
-          drift = 'deleted';
-        }
-      } else {
-        drift = 'deleted';
-      }
-
-      items.push({
-        ownerId: row.ownerId,
-        blobName: row.blobName,
-        publishedPath: row.publishedPath,
-        blobSha,
-        fileSha,
-        drift,
-      });
-    }
-
-    return {
-      items,
-      allInSync: items.every((i) => i.drift === 'in-sync'),
-    };
+  async status(projectRootOverride?: string, checkoutRoot?: string): Promise<DocsStatusResult> {
+    const { statusDocs } = await import('./docs-ops.js');
+    return statusDocs({
+      projectRoot: projectRootOverride ?? this.projectRoot,
+      ...(checkoutRoot !== undefined ? { checkoutRoot } : {}),
+    });
   }
 
   // -----------------------------------------------------------------------
@@ -587,16 +534,22 @@ export class DocsReadModel {
     const store = createAttachmentStore();
     const metas = await store.listByOwner(ownerType, ownerId, this.projectRoot);
 
-    // For each attachment, also fetch extras (slug/type) from the attachments row.
+    // T14288: an attachment that is a doc's head content carries the doc's
+    // live slug and identity metadata; any other row its own extras.
+    const { listDocRefs } = await import('./slug-rename.js');
+    const refByRowId = new Map(
+      (metas.length > 0 ? await listDocRefs(this.projectRoot) : []).map((r) => [r.ownRow.id, r]),
+    );
     const results: ResolvedDoc[] = [];
     for (const meta of metas) {
-      const extras = await store.getExtras(meta.id, this.projectRoot);
-      const doc = await this.enrichFromTasksDb(meta, {
-        slug: extras?.slug ?? null,
-        type: extras?.type ?? null,
-        summary: null,
+      const ref = refByRowId.get(meta.id);
+      const extras = ref ? null : await store.getExtras(meta.id, this.projectRoot);
+      const doc = await this.enrichFromTasksDb(ref ? { ...meta, sha256: ref.sha256 } : meta, {
+        slug: ref?.slug ?? extras?.slug ?? null,
+        type: ref ? ref.meta.docType : (extras?.type ?? null),
+        summary: ref?.meta.summary ?? null,
         lifecycleStatus: 'active',
-        displayAlias: extras?.displayAlias ?? null,
+        displayAlias: ref ? ref.meta.displayAlias : (extras?.displayAlias ?? null),
       });
       results.push(doc);
     }
@@ -608,7 +561,34 @@ export class DocsReadModel {
    */
   private async resolveAllFromTasksDb(): Promise<ResolvedDoc[]> {
     const store = createAttachmentStore();
-    const rows = await store.listAllInProject(this.projectRoot);
+    const all = await store.listAllInProject(this.projectRoot);
+    // T14288: a slugged doc is listed once, through its identity: its head
+    // content's row (with that row's owner) under its live slug and identity
+    // metadata. Slug-less attachments are listed as their rows.
+    const { listDocRefs } = await import('./slug-rename.js');
+    const refs = await listDocRefs(this.projectRoot);
+    const headRowIds = new Set(refs.flatMap((r) => [r.row.id, r.ownRow.id]));
+    const rows: typeof all = [];
+    for (const ref of refs) {
+      const owned =
+        all.find((row) => row.metadata.id === ref.ownRow.id) ??
+        all.find((row) => row.metadata.id === ref.row.id);
+      if (!owned) continue;
+      rows.push({
+        ...owned,
+        metadata: { ...owned.metadata, sha256: ref.sha256 },
+        slug: ref.slug,
+        type: ref.meta.docType,
+        summary: ref.meta.summary,
+        lifecycleStatus: isAttachmentLifecycleStatus(ref.meta.lifecycleStatus)
+          ? ref.meta.lifecycleStatus
+          : owned.lifecycleStatus,
+        displayAlias: ref.meta.displayAlias,
+      });
+    }
+    for (const row of all) {
+      if (row.slug === null && !headRowIds.has(row.metadata.id)) rows.push(row);
+    }
     return rows.map((row) => {
       const name = extractBlobName(row.metadata);
       const size = extractBlobSize(row.metadata);

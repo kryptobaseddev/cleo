@@ -12,7 +12,8 @@ import { parse as parseYaml } from 'yaml';
 
 const SCRIPT = 'scripts/lint-cli-startup-barrel-imports.mjs';
 const BASELINE = 'scripts/.lint-cli-startup-barrel-baseline.json';
-const JOB = 'cli-boundary-lint';
+// T13838: the CLI boundary gates are steps of the consolidated Repo Lints job.
+const JOB = 'repo-lints';
 const WORKFLOW = '.github/workflows/ci.yml';
 let directory;
 
@@ -37,7 +38,9 @@ function workflow() {
 function gateStep() {
   const step = workflow().jobs[JOB].steps.find((candidate) => candidate.run?.includes(SCRIPT));
   if (!step) throw new Error('Required CI job does not invoke the startup barrel gate');
-  expect(step.if).toBeUndefined();
+  // `!cancelled()` keeps the step running after an earlier gate failed; any other
+  // condition could disable it.
+  expect(step.if).toBe('${{ !cancelled() }}');
   expect(step['continue-on-error']).toBeUndefined();
   return step;
 }
@@ -79,7 +82,8 @@ describe('startup barrel ratchet reaches required CI', () => {
     expect(document.on.pull_request.paths).toBeUndefined();
     expect(document.jobs[JOB].if).toBeUndefined();
     expect(document.jobs[JOB]['continue-on-error']).toBeUndefined();
-    expect(document.jobs.ci.name).toBe('CI');
+    // T14385: the aggregate reports `CI` on every run but a draft PR's.
+    expect(document.jobs.ci.name).toMatch(/\|\| 'CI' \}\}$/);
     expect(document.jobs.ci.needs).toContain(JOB);
     expect(gateStep().run).not.toMatch(/--(?:update-baseline|baseline)/);
   });

@@ -1,5 +1,5 @@
 /**
- * CLI command: cleo run [--class <c>] [--wait [--timeout <s>]] [--passthrough] -- <command...>
+ * CLI command: cleo run [--class <c>] [--wait [--timeout <s>]] [--urgent] [--no-pause] [--passthrough] -- <command...>
  *
  * The one front door for heavy commands an agent runs itself: test runners,
  * compilers, builds, installs. The command is admitted through the admission
@@ -16,10 +16,21 @@
  *   printed as a warning, so it shows even with `--passthrough`.
  * - Not admitted (default): an immediate `E_RESOURCE_DEFERRED` envelope, exit
  *   75, with who is running what and concrete ways to keep making progress.
- *   Nothing was started. `--wait` joins the machine-wide FIFO queue instead.
+ *   Nothing was started. `--wait` joins the machine-wide FIFO queue instead;
+ *   `--urgent` queues ahead of routine waiters, still within the budget
+ *   (T13921).
+ * - Held by pressure outside CLEO (T14282): a `--wait` run held above the
+ *   memory refuse line for two notice intervals while CLEO holds nothing gets
+ *   `E_RESOURCE_EXTERNAL_PRESSURE`, exit 75, naming the programs that hold the
+ *   memory. Nothing was started.
  * - While it runs: at `backoff` only the oldest `cleo run` job keeps going;
  *   younger pausable ones are SIGSTOPped and resumed later; pressure never
  *   kills a job. (Only the orphaned group of a runner that died is stopped.)
+ *   `--no-pause` (T14075) marks a run with wall-clock deadlines (an external
+ *   database, a child timeout) that a pause would break: it is charged like
+ *   any run of its class, is never SIGSTOPped, and starts only below backoff,
+ *   waiting in the queue (with `--wait`) or deferred while the machine is at
+ *   backoff.
  * - `--passthrough` (what the provider hook emits, T12983): the command gets
  *   this process's stdin, stdout and stderr, and its exit code is ours.
  *   cleo run writes NOTHING of its own to stdout, an explicit exception to the
@@ -57,11 +68,14 @@ import { constants } from 'node:os';
 import type { HeavyToolResourcePlan } from '@cleocode/contracts';
 import {
   RESOURCE_DEFERRED_CODE,
+  RESOURCE_EXTERNAL_PRESSURE_CODE,
   RUN_COMMAND_FAILED_CODE,
   RUN_DEFERRED_EXIT_CODE,
   RUN_INTERRUPTED_CODE,
 } from '@cleocode/contracts/resource-governor.js';
-import { planRunFootprint } from '@cleocode/core/resources/admission-ledger.js';
+import { getProjectRoot } from '@cleocode/core/paths.js';
+import { describeCharge, planRunFootprint } from '@cleocode/core/resources/admission-ledger.js';
+import { prepareGitPushHook } from '@cleocode/core/resources/hook-footprint.js';
 import {
   isWatchCommand,
   isWholeSuiteTestRun,
@@ -74,6 +88,7 @@ import {
 } from '@cleocode/core/resources/run-governed.js';
 import { GovernedRunInTestRunnerError } from '@cleocode/core/tasks/tool-runner-guard.js';
 import { defineCommand } from '../lib/define-cli-command.js';
+import { negatedFlag } from '../lib/negated-flag.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
 function commandAfterDashes(rawArgs: readonly string[]): string[] {
@@ -139,7 +154,7 @@ export const runCommand = defineCommand({
   meta: {
     name: 'run',
     description:
-      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--passthrough] -- <command...>',
+      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>',
   },
   args: {
     class: {
@@ -157,10 +172,29 @@ export const runCommand = defineCommand({
       type: 'string',
       description: 'With --wait: give up after this many seconds (default 1800)',
     },
+    urgent: {
+      type: 'boolean',
+      description:
+        'Queue ahead of routine waiters (a fix for a red main), still admitted only within the budget; nothing running is paused for it',
+      default: false,
+    },
+    // T14075 — `--no-pause` keeps a run with wall-clock deadlines from being SIGSTOPped
+    pause: {
+      type: 'boolean',
+      default: true,
+      description:
+        'Allow pausing under pressure (default for builds, typechecks and lint). --no-pause never SIGSTOPs the run: it is charged like any run of its class and starts only below backoff, waiting in the queue (with --wait) or deferred while the machine is at backoff. A run that executes tests (class test, a test runner or test script, node --test, or a git push/commit whose hook is installed) is never paused without the flag, since its wall-clock test timeouts keep counting while it is stopped',
+    },
     'whole-suite': {
       type: 'boolean',
       description:
         'Allow a whole-suite test run (a vitest run naming no file, directory, --project or -t filter, or a vitest test script without narrowing arguments): refused by default, since an empty file list is the usual cause',
+      default: false,
+    },
+    detach: {
+      type: 'boolean',
+      description:
+        'The run is meant to outlive the process that started it (nohup, a launcher script that exits): it keeps running when its parent exits. Without it, a run whose parent dies (a wrapper shell killed by a harness) stops its command and releases its budget (T14080). Also set by CLEO_RUN_DETACHED=1',
       default: false,
     },
     passthrough: {
@@ -242,37 +276,106 @@ export const runCommand = defineCommand({
     // file; it is planned, charged and spawned with that many. T13367: a
     // formatter on named files is charged light, a one-process linter or
     // `tsc -p` one process, so neither queues behind a 24 GiB reservation.
-    const { overlay, resources, footprintBytes, footprintReason, namedFiles } = planRunFootprint(
+    // T14097: a test run in a checkout whose workspace packages resolve into
+    // another checkout would test that checkout's build; T14123: so would one
+    // whose dist was built from other source. Refuse both before admission.
+    if (cls === 'test-run') {
+      const {
+        borrowedBuildWarning,
+        unstampedDistWarning,
+        workspaceResolutionError,
+        workspaceResolutionForTestRun,
+      } = await import('@cleocode/core/tasks/workspace-resolution.js');
+      const report = workspaceResolutionForTestRun(process.cwd(), argv);
+      const err = report === null ? null : workspaceResolutionError(report);
+      if (err !== null) {
+        cliError(
+          err.message,
+          err.codeName,
+          { name: err.codeName, fix: err.fix, details: err.details },
+          { operation: 'resources.run' },
+          { stderr: passthrough },
+        );
+        process.exit(err.code);
+      }
+      // Warnings go to stderr (notice), never into --passthrough's stdout.
+      for (const warning of report === null
+        ? []
+        : [borrowedBuildWarning(report), unstampedDistWarning(report)])
+        if (warning !== null) notice(warning, 'warn');
+    }
+    // T14162: an explicit --class is charged its plan until measured, and the
+    // project may declare heavy scripts.
+    const pushHook =
+      cls === 'scoped-build'
+        ? prepareGitPushHook(argv, process.cwd(), [
+            process.execPath,
+            ...process.argv.slice(1, 2),
+            'run',
+            '--wait',
+            '--timeout',
+            String(timeoutMs / 1000),
+            ...(args.urgent === true ? ['--urgent'] : []),
+          ])
+        : null;
+    const plan = planRunFootprint(
       cls,
       argv,
       process.env,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        explicitClass: args.class !== undefined,
+        separatePushHook: pushHook !== null,
+        ...projectRootOption(),
+      },
     );
+    const { overlay, resources, footprintBytes, footprintReason, namedFiles, hookKey, planBytes } =
+      plan;
     if (resources !== null) {
       notice(
         `planned resources: ${resources.summary}`,
         resources.clamped.length > 0 || resources.overBudget ? 'warn' : 'info',
       );
+      // T14038: a project setting the overlay overrides is named, so a run that
+      // behaves differently from the project's own setup says why.
+      for (const o of resources.projectOverrides ?? []) {
+        notice(
+          `overrides the project's ${o.setting} ${o.projectValue} (${o.file}) with ${o.variable}=${o.appliedValue}`,
+          'warn',
+        );
+      }
     }
-    notice(`charged footprint: ${footprintReason}`, 'info');
+    // T14050: the bytes asked of the ledger and how they were derived.
+    notice(`charged footprint: ${describeCharge(cls, plan)}`, 'info');
 
     let result: RunGovernedResult;
     try {
       result = await runGoverned({
-        argv,
+        argv: pushHook?.argv ?? argv,
         cls,
         cwd: process.cwd(),
         env: { ...process.env, ...overlay },
         sessionId: process.env.CLEO_SESSION_ID ?? process.env.CLAUDE_CODE_SESSION_ID ?? null,
         wait: Boolean(args.wait),
         timeoutMs,
+        urgent: args.urgent === true,
+        ...(negatedFlag(args, 'pause') ? { noPause: true } : {}),
+        // T14080: an intentionally detached run survives its parent's exit.
+        detach: args.detach === true || process.env.CLEO_RUN_DETACHED === '1',
+        ...(hookKey !== undefined ? { hookKey } : {}),
         passthrough,
         // A terminal on stdin: keep the child in its foreground group.
         foreground: passthrough && process.stdin.isTTY === true,
         notice,
         ...(footprintBytes !== undefined ? { footprintBytes } : {}),
+        ...(planBytes !== undefined ? { planBytes } : {}),
         footprintReason,
         ...(namedFiles !== null ? { scope: 'narrowed' as const } : {}),
-      });
+      }).finally(() => pushHook?.release());
     } catch (err) {
       // A runner error is reported here, not by the CLI's top-level catch,
       // which writes to stdout: under --passthrough that is the child's
@@ -313,6 +416,19 @@ export const runCommand = defineCommand({
       process.exit(RUN_DEFERRED_EXIT_CODE);
     }
 
+    if (result.kind === 'external-pressure') {
+      // T14282: the pressure is another program's; name it, never an off switch.
+      const { kind: _external, fix, ...details } = result;
+      cliError(
+        `not started: ${fix}`,
+        RESOURCE_EXTERNAL_PRESSURE_CODE,
+        { name: RESOURCE_EXTERNAL_PRESSURE_CODE, details, fix },
+        { operation: 'resources.run' },
+        { stderr: passthrough },
+      );
+      process.exit(RUN_DEFERRED_EXIT_CODE);
+    }
+
     if (result.kind === 'interrupted') {
       // T13681: a signal while queued is reported, never a silent exit.
       const { kind: _interrupted, ...details } = result;
@@ -343,3 +459,12 @@ export const runCommand = defineCommand({
     });
   },
 });
+
+/** The project root for project-declared heavy scripts (T14162), when inside a project. */
+function projectRootOption(): { projectRoot?: string } {
+  try {
+    return { projectRoot: getProjectRoot() };
+  } catch {
+    return {};
+  }
+}

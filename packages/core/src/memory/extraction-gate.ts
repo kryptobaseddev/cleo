@@ -27,6 +27,7 @@ import type {
 } from '../store/schema/memory-schema.js';
 import { isEmbeddingAvailable } from './brain-embedding.js';
 import { searchSimilar } from './brain-similarity.js';
+import { autoRowExclusionClause } from './eligibility.js';
 
 // ============================================================================
 // Types
@@ -67,6 +68,13 @@ export interface MemoryCandidate {
    * Automatically set for 'manual' source and 'owner'/'task-outcome' sourceConfidence.
    */
   trusted?: boolean;
+  /**
+   * The observation type the caller asked for, when it did. A `lesson`
+   * deduplicates only against lessons, and any other observation only against
+   * non-lessons, so a lesson is never merged into a plain observation with the
+   * same text (T13989; the main brain matches type since T13988).
+   */
+  observationType?: string;
 }
 
 /** Result of passing a candidate through the verification gate. */
@@ -196,14 +204,24 @@ async function incrementCitationCount(projectRoot: string, entryId: string): Pro
   if (!nativeDb) throw new Error('E_CITATION_STORAGE_UNAVAILABLE: canonical native handle absent');
   if (scope.execution && nativeDb.isTransaction)
     throw new Error('Citation write cannot join an unowned native transaction');
-  const table =
+  const kind =
     entryId.startsWith('D-') || /^D\d/.test(entryId)
-      ? 'brain_decisions'
+      ? 'decisions'
       : entryId.startsWith('P-') || /^P\d/.test(entryId)
-        ? 'brain_patterns'
+        ? 'patterns'
         : entryId.startsWith('L-') || /^L\d/.test(entryId)
-          ? 'brain_learnings'
-          : 'brain_observations';
+          ? 'learnings'
+          : 'observations';
+  const table = `brain_${kind}`;
+  // T13947: re-observing an auto row (a backfilled doc-attachment record, a
+  // task stub) is not reinforcement; citing it would feed tier promotion.
+  // A missing row still reaches the write below and fails as before.
+  const citable = nativeDb
+    .prepare(
+      `SELECT CASE WHEN 1=1${autoRowExclusionClause(kind, `main.${table}`)} THEN 1 ELSE 0 END AS cite FROM main.${table} WHERE id = ?`,
+    )
+    .get(entryId);
+  if (citable?.cite === 0) return;
   db.transaction((tx) => {
     scope.execution?.assertActive();
     if (scope.execution) assertOperationWriteFence(tx, scope.execution);
@@ -247,6 +265,7 @@ async function hashDedupCheck(
   projectRoot: string,
   text: string,
   table: HashDedupTable = 'brain_observations',
+  lesson?: boolean,
 ): Promise<{ matched: true; id: string } | { matched: false }> {
   const scope = captureProjectScope(projectRoot, worktreeScope.getStore());
   const { getBrainNativeDb, getBrainDb } = await import('../store/memory-sqlite.js');
@@ -256,8 +275,11 @@ async function hashDedupCheck(
   const nativeDb = getBrainNativeDb(scope.worktreeRoot);
   if (!nativeDb) throw new Error('E_DEDUP_STORAGE_UNAVAILABLE: canonical native handle absent');
   const hash = contentHashPrefix(text);
+  // T13989: lessons and other observations never merge into each other.
+  const kind =
+    lesson === undefined ? '' : lesson ? " AND type = 'lesson'" : " AND type != 'lesson'";
   const row = nativeDb
-    .prepare(`SELECT id FROM ${table} WHERE content_hash = ? AND invalid_at IS NULL LIMIT 1`)
+    .prepare(`SELECT id FROM ${table} WHERE content_hash = ? AND invalid_at IS NULL${kind} LIMIT 1`)
     .all(hash)[0];
   if (!row) return { matched: false };
   if (typeof row.id !== 'string' || !row.id)
@@ -359,7 +381,12 @@ export async function verifyCandidate(
             ? 'brain_patterns'
             : 'brain_observations'; // episodic → observations
 
-      const hashCheck = await hashDedupCheck(scope.worktreeRoot, candidate.text, dedupTable);
+      const hashCheck = await hashDedupCheck(
+        scope.worktreeRoot,
+        candidate.text,
+        dedupTable,
+        dedupTable === 'brain_observations' ? candidate.observationType === 'lesson' : undefined,
+      );
       if (hashCheck.matched) {
         // A merged result is truthful only after its citation write settles.
         await incrementCitationCount(scope.worktreeRoot, hashCheck.id);

@@ -870,3 +870,336 @@ describe('the loser of a uid collision is re-keyed by its origin, and everyone f
     expect(tagsOf(winner)).toEqual(tagsOf(loser));
   });
 });
+
+/** One local re-key through a `rekey` capture frame (foreign keys deferred), sealed. */
+function rekey(r: Replica, sql: string): void {
+  r.db.exec('BEGIN IMMEDIATE');
+  r.db.exec('PRAGMA defer_foreign_keys = ON');
+  const frame = openCaptureFrame(r.db, 'rekey', null);
+  r.db.exec(sql);
+  finishCaptureFrame(r.db, frame);
+  r.db.exec('COMMIT');
+  seal(r);
+}
+
+const identityOf = (r: Replica, table: string, where: string) =>
+  r.db.prepare(`SELECT uid, birth_fp AS fp FROM main."${table}" WHERE ${where}`).get() as {
+    uid: string;
+    fp: string;
+  };
+
+describe('a re-key that moves the birth fingerprint is followed with it (T14335)', () => {
+  it('tasks_tasks: a held loser re-keyed onto the other row’s identity is placed as that row, never forked', async () => {
+    const a = await replica(RA);
+    const b = await replica(RB);
+    // One display id, two births: two uids, so B holds A's row behind the key.
+    write(
+      a,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, created_at)
+         VALUES ('T1', 'shared', 'task', 'pending', 'medium', '2026-09-01T09:00:00.000Z')`,
+    );
+    write(
+      b,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, created_at)
+         VALUES ('T1', 'shared', 'task', 'pending', 'medium', '2026-09-01T10:00:00.000Z')`,
+    );
+    const ia = identityOf(a, 'tasks_tasks', "id = 'T1'");
+    const ib = identityOf(b, 'tasks_tasks', "id = 'T1'");
+    expect(ia.uid).not.toBe(ib.uid);
+    expect(ia.fp).not.toBe(ib.fp);
+    push(a);
+    push(b);
+    pull(b);
+
+    // A repairs its row onto B's identity, the fingerprint included.
+    rekey(a, `UPDATE tasks_tasks SET uid = '${ib.uid}', birth_fp = '${ib.fp}' WHERE id = 'T1'`);
+    const k = push(a)
+      .flatMap((t) => t.ops)
+      .find((o) => o.o === 'K');
+    expect(k).toMatchObject({ u: ia.uid, nu: ib.uid, obfp: ia.fp, bfp: ib.fp });
+
+    // B follows the K with the fingerprint: A's held insert is B's own row,
+    // and nothing is left waiting (T14336: the K is not stuck behind it).
+    expect(pull(b)).toMatchObject({ pending: 0 });
+    expect(statuses(b.db)).not.toContain('pending');
+    expect(rows(b.db, 'SELECT uid, birth_fp FROM tasks_tasks')).toEqual([
+      { uid: ib.uid, birth_fp: ib.fp },
+    ]);
+    expect(listConflicts(b.db, { open: true }).filter((c) => c.kind === 'uid-collision')).toEqual(
+      [],
+    );
+    // A places B's row as its own; nothing is re-keyed to a random uid.
+    expect(pull(a)).toMatchObject({ pending: 0 });
+    expect(rows(a.db, 'SELECT uid, birth_fp FROM tasks_tasks')).toEqual([
+      { uid: ib.uid, birth_fp: ib.fp },
+    ]);
+    expect(
+      push(a)
+        .flatMap((t) => t.ops)
+        .some((o) => o.o === 'K'),
+    ).toBe(false);
+  });
+
+  it('a K whose transaction the receiver refuses leaves no alias and redirects nothing', async () => {
+    const a = await replica(RA);
+    const b = await replica(RB);
+    const task = (at: string) =>
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, created_at)
+         VALUES ('T1', 'shared', 'task', 'pending', 'medium', '${at}')`;
+    write(a, task('2026-09-01T09:00:00.000Z'));
+    write(b, task('2026-09-01T10:00:00.000Z'));
+    const ia = identityOf(a, 'tasks_tasks', "id = 'T1'");
+    const ib = identityOf(b, 'tasks_tasks', "id = 'T1'");
+    push(a);
+    push(b);
+    pull(b);
+    rekey(a, `UPDATE tasks_tasks SET uid = '${ib.uid}', birth_fp = '${ib.fp}' WHERE id = 'T1'`);
+    const [kTxn] = push(a);
+    const k = kTxn?.ops.find((o) => o.o === 'K');
+    if (!kTxn || !k) throw new Error('expected the K transaction');
+    // The receiver refuses the K's transaction: it carries an op on a table B does not know.
+    kTxn.ops.push({ ...k, o: 'I', t: 'no_such_table', u: mintRowUid(), nu: undefined, a: {} });
+    const aliases = () => rows(b.db, 'SELECT tbl, old_uid FROM _sync_uid_alias');
+
+    // The K's transaction would be refused, so its alias is never recorded
+    // early: A's insert stays held and nothing is redirected onto B's row.
+    pull(b);
+    expect(aliases()).toEqual([]);
+    expect(statuses(b.db).filter((x) => x === 'pending')).toHaveLength(2);
+    expect(rows(b.db, 'SELECT uid FROM tasks_tasks')).toEqual([{ uid: ib.uid }]);
+
+    // An alias that was recorded for that K anyway (by a pass that accepted it)
+    // is dropped when its transaction is refused.
+    recordUidAlias(
+      b.db,
+      {
+        table: 'tasks_tasks',
+        oldUid: ia.uid,
+        oldBfp: ia.fp,
+        newUid: ib.uid,
+        newBfp: ib.fp,
+        origin: RA,
+        hlc: k.h,
+      },
+      new Date().toISOString(),
+    );
+    expect(aliases()).toHaveLength(1);
+    pull(b);
+    expect(statuses(b.db)).toContain('refused-schema');
+    expect(aliases()).toEqual([]);
+  });
+
+  it('conduit docs: the re-keyed doc and its version follow onto the other identity (uidRefs)', async () => {
+    const a = await replica(RA);
+    const b = await replica(RB);
+    const doc = (createdAt: string) =>
+      `INSERT INTO conduit_attachments
+         (slug, conversation_id, from_agent_id, content, original_size, compressed_size, content_hash, created_at)
+         VALUES ('shared-doc', 'cleodocs', 'cleodocs', x'', 0, 0, 'h0', '${createdAt}')`;
+    // A: the doc and its first version in one transaction; B: the same slug, born later.
+    write(
+      a,
+      `${doc('2026-09-01T09:00:00.000Z')};
+       INSERT INTO conduit_attachment_versions
+         (id, attachment_uid, version_number, author_agent_id, storage_key, content_hash,
+          original_size, compressed_size, tokens, created_at)
+         VALUES ('v-a', (SELECT uid FROM conduit_attachments WHERE slug = 'shared-doc'), 1, 'agent-a',
+                 'sha256:h1', 'h1', 3, 3, 1, '2026-09-01T09:00:01.000Z')`,
+    );
+    write(b, doc('2026-09-01T10:00:00.000Z'));
+    const ia = identityOf(a, 'conduit_attachments', "slug = 'shared-doc'");
+    const ib = identityOf(b, 'conduit_attachments', "slug = 'shared-doc'");
+    expect(ia.uid).not.toBe(ib.uid);
+    push(a);
+    push(b);
+    pull(b);
+
+    // A repairs its doc onto B's identity and re-points its version.
+    rekey(
+      a,
+      `UPDATE conduit_attachments SET uid = '${ib.uid}', birth_fp = '${ib.fp}' WHERE slug = 'shared-doc';
+       UPDATE conduit_attachment_versions SET attachment_uid = '${ib.uid}' WHERE attachment_uid = '${ia.uid}'`,
+    );
+    push(a);
+    expect(pull(b)).toMatchObject({ pending: 0 });
+    expect(statuses(b.db)).not.toContain('pending');
+
+    // One doc on B, under B's identity, and A's version is placed under it.
+    expect(rows(b.db, 'SELECT uid, birth_fp FROM conduit_attachments')).toEqual([
+      { uid: ib.uid, birth_fp: ib.fp },
+    ]);
+    expect(
+      rows(b.db, 'SELECT attachment_uid, content_hash FROM conduit_attachment_versions'),
+    ).toEqual([{ attachment_uid: ib.uid, content_hash: 'h1' }]);
+    expect(listConflicts(b.db, { open: true }).filter((c) => c.kind === 'uid-collision')).toEqual(
+      [],
+    );
+    expect(pull(a)).toMatchObject({ pending: 0 });
+    expect(rows(a.db, 'SELECT uid FROM conduit_attachments')).toEqual([{ uid: ib.uid }]);
+  });
+
+  it('conduit docs: natural children keyed by the doc uid (slug alias, head) are recreated under it, once', async () => {
+    const a = await replica(RA);
+    const b = await replica(RB);
+    const doc = (createdAt: string) =>
+      `INSERT INTO conduit_attachments
+         (slug, conversation_id, from_agent_id, content, original_size, compressed_size, content_hash, created_at)
+         VALUES ('shared-doc', 'cleodocs', 'cleodocs', x'', 0, 0, 'h0', '${createdAt}')`;
+    const docUid = "(SELECT uid FROM conduit_attachments WHERE slug = 'shared-doc')";
+    // A: the doc, its version, its head and an old-slug alias; B: the same slug, born later.
+    write(
+      a,
+      `${doc('2026-09-01T09:00:00.000Z')};
+       INSERT INTO conduit_attachment_versions
+         (id, attachment_uid, version_number, author_agent_id, storage_key, content_hash,
+          original_size, compressed_size, tokens, created_at)
+         VALUES ('v-a', ${docUid}, 1, 'agent-a', 'sha256:h1', 'h1', 3, 3, 1, '2026-09-01T09:00:01.000Z');
+       INSERT INTO conduit_doc_heads (attachment_uid, head_version_uid, head_hlc)
+         VALUES (${docUid}, (SELECT uid FROM conduit_attachment_versions WHERE id = 'v-a'), 'h-1');
+       INSERT INTO conduit_doc_slug_aliases (slug, doc_uid, reason, created_at)
+         VALUES ('shared-doc-old', ${docUid}, 'rename', '2026-09-01T09:00:02.000Z')`,
+    );
+    write(b, doc('2026-09-01T10:00:00.000Z'));
+    const ia = identityOf(a, 'conduit_attachments', "slug = 'shared-doc'");
+    const ib = identityOf(b, 'conduit_attachments', "slug = 'shared-doc'");
+    push(a);
+    push(b);
+    pull(b);
+
+    // A re-keys the doc. A natural row's uid is a function of its key, so the
+    // doc's head and alias are deleted and inserted again under the new uid.
+    rekey(
+      a,
+      `UPDATE conduit_attachments SET uid = '${ib.uid}', birth_fp = '${ib.fp}' WHERE slug = 'shared-doc';
+       UPDATE conduit_attachment_versions SET attachment_uid = '${ib.uid}' WHERE attachment_uid = '${ia.uid}';
+       DELETE FROM conduit_doc_heads WHERE attachment_uid = '${ia.uid}';
+       INSERT INTO conduit_doc_heads (attachment_uid, head_version_uid, head_hlc)
+         VALUES ('${ib.uid}', (SELECT uid FROM conduit_attachment_versions WHERE id = 'v-a'), 'h-1');
+       DELETE FROM conduit_doc_slug_aliases WHERE doc_uid = '${ia.uid}';
+       INSERT INTO conduit_doc_slug_aliases (slug, doc_uid, reason, created_at)
+         VALUES ('shared-doc-old', '${ib.uid}', 'rename', '2026-09-01T09:00:02.000Z')`,
+    );
+    push(a);
+    expect(pull(b)).toMatchObject({ pending: 0 });
+    expect(statuses(b.db)).not.toContain('pending');
+    expect(pull(a)).toMatchObject({ pending: 0 });
+    for (const r of [a, b]) {
+      expect(rows(r.db, 'SELECT uid FROM conduit_attachments')).toEqual([{ uid: ib.uid }]);
+      expect(rows(r.db, 'SELECT slug, doc_uid FROM conduit_doc_slug_aliases')).toEqual([
+        { slug: 'shared-doc-old', doc_uid: ib.uid },
+      ]);
+      expect(rows(r.db, 'SELECT attachment_uid FROM conduit_doc_heads')).toEqual([
+        { attachment_uid: ib.uid },
+      ]);
+      expect(rows(r.db, 'PRAGMA foreign_key_check')).toEqual([]);
+    }
+  });
+});
+
+describe('docs migrate moves an old-recipe doc onto the shared identity (T14336)', () => {
+  const BIRTH = '2026-09-01T09:00:00.000Z';
+  const SHA = 'a'.repeat(64);
+  const V1_AT = '2026-09-01T09:00:01.000Z';
+
+  it('an old-migrate store and an adopting peer settle to one doc with every version', async () => {
+    const { legacyDocIdentity, rekeyOldMigrateConduitDocOn } = await import(
+      '../../../conduit-doc-history.js'
+    );
+    const { naturalRowUid } = await import('../../../row-identity.js');
+    const { drizzle } = await import('drizzle-orm/node-sqlite');
+    const a = await replica(RA);
+    const b = await replica(RB);
+    // A: what the pre-T14332 docs migrate wrote — the natural uid over the
+    // slug, 'docs:migration', one imported version, its head and receipt.
+    const oldUid = naturalRowUid('project', 'conduit_attachments', ['shared-doc']);
+    const oldV1 = naturalRowUid('project', 'conduit_attachment_versions', [oldUid, SHA, V1_AT]);
+    write(
+      a,
+      `INSERT INTO conduit_attachments
+         (slug, conversation_id, from_agent_id, content, original_size, compressed_size,
+          content_hash, format, tokens, created_at, uid)
+         VALUES ('shared-doc', 'docs:migration', 'system:migration', x'2368690a', 4, 4,
+                 '${SHA}', 'markdown', 1, '${BIRTH}', '${oldUid}');
+       INSERT INTO conduit_attachment_versions
+         (id, uid, attachment_uid, version_number, author_agent_id, change_type, storage_key,
+          content_hash, original_size, compressed_size, tokens, created_at, origin)
+         VALUES ('v-a', '${oldV1}', '${oldUid}', 1, 'system:migration', 'migrated',
+                 'sha256:${SHA}', '${SHA}', 4, 4, 1, '${V1_AT}', 'migrated');
+       INSERT INTO conduit_doc_heads (attachment_uid, head_version_uid, head_hlc, uid)
+         VALUES ('${oldUid}', '${oldV1}', '0000000000001-0001-pre',
+                 '${naturalRowUid('project', 'conduit_doc_heads', [oldUid])}');
+       INSERT INTO conduit_doc_migration_ledger
+         (slug, doc_uid, status, reason, legacy_sha256, versions_imported, migrated_at, uid)
+         VALUES ('shared-doc', '${oldUid}', 'captured', 'captured', '${SHA}', 1, '${BIRTH}',
+                 '${naturalRowUid('project', 'conduit_doc_migration_ledger', ['shared-doc'])}')`,
+    );
+    // B: the same synced registry doc adopted today, with its own first version.
+    const shared = legacyDocIdentity('shared-doc', BIRTH, SHA);
+    write(
+      b,
+      `INSERT INTO conduit_attachments
+         (slug, conversation_id, from_agent_id, content, original_size, compressed_size,
+          content_hash, format, title, tokens, created_at, uid, birth_fp)
+         VALUES ('shared-doc', 'cleodocs', 'cleodocs', x'', 0, 0, '${SHA}', 'text', 'shared-doc',
+                 0, '${BIRTH}', '${shared.uid}', '${shared.birthFp}');
+       INSERT INTO conduit_attachment_versions
+         (id, attachment_uid, version_number, author_agent_id, storage_key, content_hash,
+          original_size, compressed_size, tokens, created_at)
+         VALUES ('v-b', '${shared.uid}', 1, 'agent-b', 'sha256:${'b'.repeat(64)}', '${'b'.repeat(64)}',
+                 5, 5, 1, '2026-09-02T09:00:00.000Z')`,
+    );
+    expect(identityOf(a, 'conduit_attachments', "slug = 'shared-doc'").uid).toBe(oldUid);
+    // Both publish; each holds the other's doc behind its own slug.
+    push(a);
+    push(b);
+    pull(a);
+    pull(b);
+
+    // A upgrades: docs migrate re-keys its doc and children in one rekey frame.
+    a.db.exec('BEGIN IMMEDIATE');
+    a.db.exec('PRAGMA defer_foreign_keys = ON');
+    const frame = openCaptureFrame(a.db, 'rekey', null);
+    const receipt = await rekeyOldMigrateConduitDocOn(drizzle({ client: a.db }), 'shared-doc');
+    finishCaptureFrame(a.db, frame);
+    a.db.exec('COMMIT');
+    seal(a);
+    expect(receipt).toMatchObject({ oldUid, newUid: shared.uid, versionsRekeyed: 1 });
+    const k = push(a)
+      .flatMap((t) => t.ops)
+      .find((o) => o.o === 'K' && o.t === 'conduit_attachments');
+    expect(k).toMatchObject({ u: oldUid, nu: shared.uid, bfp: shared.birthFp });
+    // A re-run finds nothing on the old recipe.
+    expect(await rekeyOldMigrateConduitDocOn(drizzle({ client: a.db }), 'shared-doc')).toBeNull();
+
+    pull(b);
+    pull(a);
+    push(b);
+    pull(a);
+    const newV1 = naturalRowUid('project', 'conduit_attachment_versions', [shared.uid, SHA, V1_AT]);
+    for (const r of [a, b]) {
+      expect(rows(r.db, 'SELECT uid, birth_fp, conversation_id FROM conduit_attachments')).toEqual([
+        { uid: shared.uid, birth_fp: shared.birthFp, conversation_id: 'cleodocs' },
+      ]);
+      // No version lost: A's import, under the uid a device migrating today
+      // derives, and B's native version, both under the one doc.
+      expect(
+        rows(
+          r.db,
+          'SELECT uid, attachment_uid, author_agent_id FROM conduit_attachment_versions ORDER BY author_agent_id',
+        ),
+      ).toEqual([
+        { uid: expect.any(String), attachment_uid: shared.uid, author_agent_id: 'agent-b' },
+        { uid: newV1, attachment_uid: shared.uid, author_agent_id: 'system:migration' },
+      ]);
+      expect(rows(r.db, 'SELECT attachment_uid FROM conduit_doc_heads')).toEqual([
+        { attachment_uid: shared.uid },
+      ]);
+      expect(listConflicts(r.db, { open: true }).filter((c) => c.kind === 'uid-collision')).toEqual(
+        [],
+      );
+    }
+    expect(rows(a.db, 'SELECT doc_uid FROM conduit_doc_migration_ledger')).toEqual([
+      { doc_uid: shared.uid },
+    ]);
+  });
+});

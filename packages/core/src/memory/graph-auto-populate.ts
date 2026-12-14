@@ -24,9 +24,10 @@ import { getLogger } from '../logger.js';
 import { generateProjectHash } from '../nexus/hash.js';
 import { worktreeScope } from '../paths.js';
 import { assertOperationWriteFence } from '../store/background-jobs.js';
+import { openDualScopeDb } from '../store/dual-scope-db.js';
 import { getBrainDb } from '../store/memory-sqlite.js';
 import type { BrainEdgeType, BrainNodeType } from '../store/schema/memory-schema.js';
-import { brainPageEdges, brainPageNodes } from '../store/schema/memory-schema.js';
+import { BRAIN_NODE_TYPES, brainPageEdges, brainPageNodes } from '../store/schema/memory-schema.js';
 
 // Structured (pino) logger — writes directly to stderr, NOT through `console.*`.
 // These are BEST-EFFORT graph side-effects fired from deferred/fire-and-forget
@@ -164,7 +165,11 @@ export async function upsertGraphNode(
       if (!options.explicit && !(await graphWriteEnabled(projectRoot, context))) return;
 
       context?.assertActive();
-      const db = await getBrainDb(projectRoot);
+      // The consolidated project schema already owns graph nodes; use the task
+      // transaction's handle without a separate BRAIN schema-writer lease.
+      const db = context
+        ? await getBrainDb(projectRoot)
+        : (await openDualScopeDb('project', projectRoot)).db;
       context?.assertActive();
       const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
@@ -344,8 +349,8 @@ const TASK_ID_REGEX = /\bT\d{3,}\b/g;
  * hook fixes that gap by wiring `task:T###` nodes into `addTask` with a
  * quality score of 0.7 (provisional, not yet verified by gate evidence).
  *
- * Best-effort: any failure is swallowed so graph writes never block the
- * task-creation write path.
+ * Graph failures are non-fatal. Task creation awaits this write inside its
+ * existing project transaction so the task and its node commit together.
  *
  * @param projectRoot - Absolute path to the project root directory.
  * @param taskId - CLEO task ID in `T###` format.
@@ -415,8 +420,50 @@ export async function ensureLlmtxtNode(
   }
 }
 
+/** Provenance of the canonical `llmtxt --documents--> owner` link (T13985). */
+export const DOCUMENTS_EDGE_PROVENANCE = 'docs-add';
+
+/**
+ * Create the owner node of a `documents` edge when it is absent, so the edge
+ * never dangles: with `brain.autoCapture` off nothing else creates `task:<id>`
+ * (T13985). An existing node is left unchanged.
+ *
+ * @param projectRoot - Project whose brain is written.
+ * @param ownerId - Qualified owner node id, e.g. `task:T123`.
+ * @param context - Captured scope for projection writes; omitted by the backfill.
+ * @example
+ * ```ts
+ * await ensureDocumentOwnerNode(root, 'task:T123');
+ * ```
+ */
+export async function ensureDocumentOwnerNode(
+  projectRoot: string,
+  ownerId: string,
+  context?: OperationExecutionContext,
+): Promise<void> {
+  const separator = ownerId.indexOf(':');
+  const nodeType = BRAIN_NODE_TYPES.find((type) => type === ownerId.slice(0, separator));
+  if (separator < 1 || !nodeType) return;
+  await upsertGraphNode(
+    projectRoot,
+    ownerId,
+    nodeType,
+    ownerId.slice(separator + 1),
+    0.7,
+    '',
+    undefined,
+    context,
+    { explicit: true, ifAbsent: true },
+  );
+}
+
 /**
  * Project a canonical document into the graph with captured scope and visible failures.
+ *
+ * Always writes the `llmtxt:<sha>` node and its `llmtxt --documents--> owner`
+ * edge: the document link is canonical (T13985, D11180). The owner's `embeds`
+ * edge is auto-capture and follows `brain.autoCapture`; `status: 'disabled'`
+ * reports that only the canonical link was written.
  *
  * @remarks Each synchronous write checks the same absolute deadline. This does not preempt
  * SQLite or promise atomicity across the node and edge; a failed edge leaves an
@@ -441,8 +488,10 @@ export async function ensureLlmtxtNodeScoped(
 ): Promise<DocsGraphProjectionResult> {
   const identity = context.identity;
   const result = { projectId: identity.projectId, projectRoot: identity.projectRoot };
-  if (!(await scopedGraphEnabled(context))) return { ...result, status: 'disabled' };
+  const autoCapture = await scopedGraphEnabled(context);
   const nodeId = `llmtxt:${sha256}`;
+  // T13985 (D11180): the document link is canonical, not auto-capture, so the
+  // node and its `documents` edge are written whatever brain.autoCapture says.
   await upsertGraphNode(
     identity.projectRoot,
     nodeId,
@@ -452,7 +501,20 @@ export async function ensureLlmtxtNodeScoped(
     sha256,
     { sha256 },
     context,
+    { explicit: true },
   );
+  await ensureDocumentOwnerNode(identity.projectRoot, ownerId, context);
+  await addGraphEdge(
+    identity.projectRoot,
+    nodeId,
+    ownerId,
+    'documents',
+    1,
+    DOCUMENTS_EDGE_PROVENANCE,
+    context,
+    { explicit: true },
+  );
+  if (!autoCapture) return { ...result, status: 'disabled' };
   await addGraphEdge(identity.projectRoot, ownerId, nodeId, 'embeds', 1, 'auto:docs-add', context);
   return { ...result, status: 'completed' };
 }
@@ -511,6 +573,32 @@ export async function ensureMessageNode(
   }
 }
 
+/** Separator between the repository key and the path or sha of a repo-qualified node id (T14012). */
+export const REPO_ID_SEPARATOR = '::';
+
+/**
+ * Graph node id for a file path or commit sha, qualified by its repository in a
+ * multi-repo store: `<prefix>:<repo>::<key>`, or `<prefix>:<key>` when `repo` is
+ * `null` (the store's own repository, so single-repo stores keep their ids).
+ *
+ * @param prefix - Node id prefix, `file` or `commit`.
+ * @param repo - Repository key, or `null` for the store's own repository.
+ * @param key - Repo-relative POSIX path or commit sha.
+ * @returns The node id.
+ * @example
+ * ```ts
+ * repoQualifiedNodeId('file', 'github.com/o/r', 'src/x.ts'); // 'file:github.com/o/r::src/x.ts'
+ * ```
+ * @task T14012
+ */
+export function repoQualifiedNodeId(
+  prefix: 'file' | 'commit',
+  repo: string | null,
+  key: string,
+): string {
+  return repo === null ? `${prefix}:${key}` : `${prefix}:${repo}${REPO_ID_SEPARATOR}${key}`;
+}
+
 /**
  * Upsert a `commit:<sha>` graph node for a git commit and emit a `touches_code`
  * edge from the associated task to the commit node.
@@ -524,16 +612,25 @@ export async function ensureMessageNode(
  * @param projectRoot - Absolute path to the project root directory.
  * @param sha - Full git commit SHA (40 hex chars; short SHAs accepted).
  * @param taskId - CLEO task ID this commit resolves (`T###`).
+ * @param options - `provenance` of the edge (default `auto:commit-hook`); `explicit`
+ *   writes even when `brain.autoCapture` is off (validated evidence, T13950);
+ *   `repo` qualifies the node id with a repository key in a multi-repo store
+ *   (T14012).
  *
  * @task T945
+ * @task T13950
  */
 export async function ensureCommitNode(
   projectRoot: string,
   sha: string,
   taskId: string,
+  options: { provenance?: string; explicit?: boolean; repo?: string | null } = {},
 ): Promise<void> {
   try {
-    const nodeId = `commit:${sha}`;
+    const nodeId = repoQualifiedNodeId('commit', options.repo ?? null, sha);
+    // An explicit link keeps an existing commit node: re-verifying never
+    // rewrites its label or moves it to another task (T13950).
+    const write = { explicit: options.explicit ?? false, ifAbsent: options.explicit ?? false };
     await upsertGraphNode(
       projectRoot,
       nodeId,
@@ -541,7 +638,9 @@ export async function ensureCommitNode(
       `${sha.substring(0, 12)} (${taskId})`,
       1.0, // commits are immutable ground truth
       sha,
-      { sha, taskId },
+      options.repo ? { sha, taskId, repo: options.repo } : { sha, taskId },
+      undefined,
+      write,
     );
     await addGraphEdge(
       projectRoot,
@@ -549,9 +648,67 @@ export async function ensureCommitNode(
       nodeId,
       'touches_code',
       1.0,
-      'auto:commit-hook',
+      options.provenance ?? 'auto:commit-hook',
+      undefined,
+      write,
     );
   } catch (err) {
+    if (options.explicit) throw err;
     log.warn({ err }, 'ensureCommitNode failed');
   }
+}
+
+/**
+ * Write graph nodes (created only when absent) and edges (idempotent) in one
+ * brain transaction, whatever `brain.autoCapture` says; failures throw.
+ *
+ * @param projectRoot - Project whose brain graph is written.
+ * @param nodes - Nodes to create when absent.
+ * @param edges - Edges to add.
+ * @example
+ * ```ts
+ * await writeGraphBatch(root, [{ id: 'file:a.ts', nodeType: 'file', label: 'a.ts', qualityScore: 0.8 }], []);
+ * ```
+ * @task T13950
+ */
+export async function writeGraphBatch(
+  projectRoot: string,
+  nodes: ReadonlyArray<{
+    id: string;
+    nodeType: BrainNodeType;
+    label: string;
+    qualityScore: number;
+  }>,
+  edges: ReadonlyArray<{
+    fromId: string;
+    toId: string;
+    edgeType: BrainEdgeType;
+    provenance: string;
+  }>,
+): Promise<void> {
+  if (nodes.length === 0 && edges.length === 0) return;
+  const db = await getBrainDb(projectRoot);
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  db.transaction((tx) => {
+    for (const node of nodes) {
+      tx.insert(brainPageNodes)
+        .values({
+          id: node.id,
+          nodeType: node.nodeType,
+          label: node.label.substring(0, 200),
+          qualityScore: node.qualityScore,
+          lastActivityAt: now,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoNothing()
+        .run();
+    }
+    for (const edge of edges) {
+      tx.insert(brainPageEdges)
+        .values({ ...edge, weight: 1, createdAt: now })
+        .onConflictDoNothing()
+        .run();
+    }
+  });
 }

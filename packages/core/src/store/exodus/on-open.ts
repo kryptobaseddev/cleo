@@ -568,6 +568,78 @@ async function assessExodusOnOpen(
     return { result: { outcome: 'skipped', reason } };
   }
 
+  const gate = await assessLegacyMigrationGate(scope, cwd, dbPath, nativeDb);
+  switch (gate.kind) {
+    case 'sealed': {
+      if (gate.stranded.length > 0) {
+        const reason =
+          `exodus completion marker claims the ${scope} scope migrated, but its cleo.db is EMPTY ` +
+          `while legacy ${gate.stranded.join(', ')} still hold rows. ${remedyFor(scope)}`;
+        warnStrandedOnce(dbPath, reason);
+        return { result: { outcome: 'aborted', reason } };
+      }
+      return {
+        result: {
+          outcome: 'skipped',
+          reason: 'exodus completion marker present — scope already migrated (cutover sealed)',
+        },
+      };
+    }
+    case 'plan-mismatch':
+      return {
+        result: {
+          outcome: 'aborted',
+          reason: `migration plan target ${gate.plannedTarget} does not match opened database ${dbPath}; no migration applied`,
+        },
+      };
+    case 'no-sources':
+      return {
+        result: {
+          outcome: 'skipped',
+          reason: `no legacy ${scope}-scope source DBs present (fresh install or cross-scope-only)`,
+        },
+      };
+    case 'no-rows':
+      return {
+        result: {
+          outcome: 'skipped',
+          reason: `legacy ${scope}-scope source DBs hold no copyable rows`,
+        },
+      };
+    case 'pending':
+      return { plan: gate.plan };
+  }
+}
+
+/**
+ * Whether opening an EMPTY consolidated store of `scope` would migrate its
+ * legacy sources (exodus-on-open), and if not, why. The single predicate behind
+ * {@link prepareExodusOnOpen}'s gate and the brain-store probe
+ * (`assertProjectBrainStore`, T14748), so the two can never disagree.
+ *
+ * - `sealed`: the scope's completion marker is present; never migrates again.
+ *   `stranded` names legacy sources that still hold rows despite it.
+ * - `plan-mismatch`: the migration plan targets another database.
+ * - `no-sources`: no legacy source of this scope exists.
+ * - `no-rows`: legacy sources exist but hold no copyable rows.
+ * - `pending`: the open would migrate them with `plan`.
+ *
+ * Reads legacy files read-only; opens nothing else.
+ *
+ * @param scope - Scope whose store is opened.
+ * @param cwd - Project root (project scope).
+ * @param dbPath - The consolidated store's path.
+ * @param nativeDb - Its open handle, when one exists: the marker must certify
+ *   this database generation (throws otherwise, as on open).
+ * @returns The gate decision.
+ * @task T14748
+ */
+export async function assessLegacyMigrationGate(
+  scope: DualScope,
+  cwd: string | undefined,
+  dbPath: string,
+  nativeDb?: DatabaseSync,
+): Promise<LegacyMigrationGate> {
   // Completion-marker gate (T11777): once this scope's cutover is recorded, the
   // migration has already happened and the legacy sources have been archived.
   // Gate on the committed MARKER rather than (only) the source-file existsSync,
@@ -579,20 +651,7 @@ async function assessExodusOnOpen(
   // claim, so this is an abort (writes refuse via `assertWriteDurable`), not a
   // skip — re-arming stays forbidden, and the operator gets the explicit remedy.
   if (hasExodusCompleteMarker(scope, cwd, dbPath, nativeDb)) {
-    const stranded = await strandedLegacySources(scope, cwd);
-    if (stranded.length > 0) {
-      const reason =
-        `exodus completion marker claims the ${scope} scope migrated, but its cleo.db is EMPTY ` +
-        `while legacy ${stranded.join(', ')} still hold rows. ${remedyFor(scope)}`;
-      warnStrandedOnce(dbPath, reason);
-      return { result: { outcome: 'aborted', reason } };
-    }
-    return {
-      result: {
-        outcome: 'skipped',
-        reason: 'exodus completion marker present — scope already migrated (cutover sealed)',
-      },
-    };
+    return { kind: 'sealed', stranded: await strandedLegacySources(scope, cwd) };
   }
 
   // Lazy-load the exodus engine via dynamic import to break the import cycle
@@ -602,12 +661,7 @@ async function assessExodusOnOpen(
   const plan = buildExodusPlan(cwd);
   const plannedTarget = scope === 'project' ? plan.projectDbPath : plan.globalDbPath;
   if (resolve(plannedTarget) !== resolve(dbPath)) {
-    return {
-      result: {
-        outcome: 'aborted',
-        reason: `migration plan target ${plannedTarget} does not match opened database ${dbPath}; no migration applied`,
-      },
-    };
+    return { kind: 'plan-mismatch', plannedTarget };
   }
 
   // Trigger ONLY on sources that belong to the SCOPE being opened. A
@@ -619,28 +673,26 @@ async function assessExodusOnOpen(
   // BOTH scopes once triggered; this gate only decides WHEN to fire.
   const scopeSources = plan.sources.filter((s) => s.targetScope === scope);
   if (!scopeSources.some((s) => existsSync(s.path))) {
-    return {
-      result: {
-        outcome: 'skipped',
-        reason: `no legacy ${scope}-scope source DBs present (fresh install or cross-scope-only)`,
-      },
-    };
+    return { kind: 'no-sources' };
   }
 
   // T13158: legacy files that exist but hold no copyable rows owe this store
   // nothing. Deciding here keeps the open from waiting for `db-heavy` (up to the
   // admission bound) to migrate nothing.
   if (!legacySourcesHoldRows(scopeSources)) {
-    return {
-      result: {
-        outcome: 'skipped',
-        reason: `legacy ${scope}-scope source DBs hold no copyable rows`,
-      },
-    };
+    return { kind: 'no-rows' };
   }
 
-  return { plan };
+  return { kind: 'pending', plan };
 }
+
+/** Decision of {@link assessLegacyMigrationGate}. */
+export type LegacyMigrationGate =
+  | { readonly kind: 'sealed'; readonly stranded: readonly string[] }
+  | { readonly kind: 'plan-mismatch'; readonly plannedTarget: string }
+  | { readonly kind: 'no-sources' }
+  | { readonly kind: 'no-rows' }
+  | { readonly kind: 'pending'; readonly plan: ExodusPlan };
 
 /** The locked part of exodus-on-open: single-flight, copy, parity gate, recovery. */
 async function migrateOnOpen(

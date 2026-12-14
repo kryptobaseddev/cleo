@@ -48,9 +48,10 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { getCleoDirAbsolute } from '../paths.js';
+import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
+import { readVerifiedBlobBytes, writeBlobStoreBytesSync } from '../store/blob-keep.js';
 import {
   appendConduitAttachmentVersion,
   type ConduitAttachmentVersionRow,
@@ -77,8 +78,10 @@ import {
 import {
   applySectionTextEdit,
   joinSections,
-  sectionId,
+  planSectionMerge,
+  sectionIds,
   sectionStateText,
+  seedSectionState,
   splitDocIntoSections,
 } from './section-merge.js';
 
@@ -272,13 +275,10 @@ async function readHeadSectionTexts(
   head: ConduitDocHeadRow,
 ): Promise<string[] | null> {
   const version = await getConduitAttachmentVersion(projectRoot, head.headVersionUid);
-  if (!version?.storageKey) return null;
-  try {
-    const text = readFileSync(versionBlobPath(projectRoot, version.storageKey), 'utf-8');
-    return splitDocIntoSections(text);
-  } catch {
-    return null;
-  }
+  if (!version) return null;
+  // T14329: by content hash (blob store, then the legacy tree), whatever the key layout.
+  const bytes = readVerifiedBlobBytes(resolveCleoDir(projectRoot), version.contentHash);
+  return bytes === null ? null : splitDocIntoSections(bytes.toString('utf-8'));
 }
 
 /**
@@ -289,9 +289,17 @@ async function readHeadSectionTexts(
  *
  * @param projectRoot - Absolute path to the CLEO project root.
  * @param storageKey - The version's `storage_key`.
+ * @param contentHash - SHA-256 of `text` (its blob-store address).
  * @param text - The merged text the key addresses.
  */
-function writeMergedBlob(projectRoot: string, storageKey: string, text: string): void {
+function writeMergedBlob(
+  projectRoot: string,
+  storageKey: string,
+  contentHash: string,
+  text: string,
+): void {
+  // T14329: the blob store is where readers resolve a version (by its hash).
+  writeBlobStoreBytesSync(resolveCleoDir(projectRoot), contentHash, Buffer.from(text, 'utf-8'));
   const path = versionBlobPath(projectRoot, storageKey);
   if (existsSync(path)) return;
   mkdirSync(dirname(path), { recursive: true });
@@ -324,6 +332,149 @@ export async function projectDocUpdateThroughSections(
   projectRoot: string,
   input: ProjectDocUpdateInput,
 ): Promise<ProjectDocUpdateResult> {
+  return projectDocUpdate(projectRoot, input, false);
+}
+
+/** Input for {@link projectDocCreate}. */
+export interface ProjectDocCreateInput {
+  /** The new doc's slug (its `docs_attachments` row is already written). */
+  readonly slug: string;
+  /** Author of the first version. */
+  readonly authorAgentId: string;
+  /** The stored bytes. */
+  readonly bytes: Buffer;
+  /** The bytes as text, or `null` for a binary body. */
+  readonly text: string | null;
+  /** Optional change summary for the first version. */
+  readonly changeSummary?: string;
+}
+
+/**
+ * Record a new doc's identity, first version and head (T14329), so a doc is
+ * addressable by its immutable uid and its fetch carries `headVersionUid` from
+ * the moment it is added, not only after a first update.
+ *
+ * A text body goes through {@link projectDocUpdateThroughSections} as a root
+ * version (the same projection every update uses, so section state exists for
+ * the next edit). A binary body has no sections: the identity, a root version
+ * addressing its bytes, and the head are written directly, in one
+ * transaction. The identity is adopted from the doc's registry row
+ * (`ensureConduitDoc`), so two devices converge on one uid (T13586).
+ * Idempotent: a doc that already has a head is returned as it is.
+ *
+ * @param projectRoot - Absolute path to the CLEO project root.
+ * @param input - The doc's slug, author, bytes and text.
+ * @returns The doc uid and its head version uid.
+ * @task T14329
+ */
+export async function projectDocCreate(
+  projectRoot: string,
+  input: ProjectDocCreateInput,
+): Promise<{ docUid: string; headVersionUid: string }> {
+  const known = await resolveConduitDocUid(projectRoot, input.slug);
+  const knownHead = known !== null ? await getConduitDocHead(projectRoot, known) : null;
+  if (known !== null && knownHead !== null) {
+    return { docUid: known, headVersionUid: knownHead.headVersionUid };
+  }
+  const changeSummary = input.changeSummary ?? `created '${input.slug}' (docs add)`;
+  if (input.text !== null) {
+    const projected = await projectDocUpdateThroughSections(projectRoot, {
+      slug: input.slug,
+      authorAgentId: input.authorAgentId,
+      content: input.text,
+      parentVersionUid: null,
+      changeSummary,
+    });
+    return { docUid: projected.docUid, headVersionUid: projected.head.head.headVersionUid };
+  }
+  return withConduitDocWriteTransaction(projectRoot, async () => {
+    const { uid } = await ensureConduitDoc(projectRoot, {
+      slug: input.slug,
+      authorAgentId: input.authorAgentId,
+      content: input.bytes,
+    });
+    const contentHash = createHash('sha256').update(input.bytes).digest('hex');
+    writeBlobStoreBytesSync(resolveCleoDir(projectRoot), contentHash, input.bytes);
+    const version = await appendConduitAttachmentVersion(projectRoot, {
+      attachmentUid: uid,
+      parentVersionUid: null,
+      authorAgentId: input.authorAgentId,
+      storageKey: `sha256:${contentHash}`,
+      contentHash,
+      originalSize: input.bytes.length,
+      compressedSize: input.bytes.length,
+      tokens: 0,
+      changeType: 'create',
+      changeSummary,
+    });
+    const head = await upsertConduitDocHead(projectRoot, {
+      attachmentUid: uid,
+      headVersionUid: version.uid ?? '',
+      headHlc: mintHeadHlc(null),
+    });
+    return { docUid: uid, headVersionUid: head.head.headVersionUid };
+  });
+}
+
+/** Outcome of {@link previewDocUpdateThroughSections}. */
+export interface DocUpdatePreview {
+  /** The merged text the projection would land. */
+  readonly mergedText: string;
+  /** Whether the head would advance to that text (max-HLC rule). */
+  readonly wouldAdvance: boolean;
+  /**
+   * The section conflicts the projection would record. Their version uids
+   * name rolled-back rows: use `sectionId` only.
+   */
+  readonly conflicts: readonly SectionConflict[];
+}
+
+/** Carries a preview's result out of its transaction, forcing the rollback. */
+class PreviewRollback extends Error {
+  constructor(readonly result: ProjectDocUpdateResult) {
+    super('docs projection preview rolled back by design');
+  }
+}
+
+/**
+ * Preview a docs update without committing it (T13842): runs the exact
+ * projection — merge, adopt, version append, head upsert — inside its
+ * transaction and rolls it back, so a caller can write the fetch-visible row
+ * from the merged text BEFORE the projection commits. Acquires no leases.
+ * Another writer can still land between the preview and the real
+ * projection; callers compare the committed `mergedText` with the preview.
+ * A content-addressed blob may remain as a harmless orphan.
+ *
+ * @param projectRoot - Absolute path to the CLEO project root.
+ * @param input - The update facts, exactly as for {@link projectDocUpdateThroughSections}.
+ * @returns The merged text, whether the head would advance, and the conflicts.
+ */
+export async function previewDocUpdateThroughSections(
+  projectRoot: string,
+  input: ProjectDocUpdateInput,
+): Promise<DocUpdatePreview> {
+  const result = await projectDocUpdate(projectRoot, input, true);
+  return {
+    mergedText: result.mergedText,
+    wouldAdvance: result.head.advanced,
+    conflicts: result.conflicts,
+  };
+}
+
+/**
+ * The projection behind {@link projectDocUpdateThroughSections} and
+ * {@link previewDocUpdateThroughSections}.
+ *
+ * @param projectRoot - Absolute path to the CLEO project root.
+ * @param input - The update facts.
+ * @param preview - Roll the transaction back and skip leases.
+ * @returns The merge outcome.
+ */
+async function projectDocUpdate(
+  projectRoot: string,
+  input: ProjectDocUpdateInput,
+  preview: boolean,
+): Promise<ProjectDocUpdateResult> {
   const existingUid = await resolveConduitDocUid(projectRoot, input.slug);
   const contentBuffer = Buffer.from(input.content, 'utf-8');
 
@@ -334,14 +485,16 @@ export async function projectDocUpdateThroughSections(
     input.sessionId ?? (await resolveBoundSession(projectRoot))?.session.id ?? null;
   const leaseNotices: SectionLeaseNotice[] = [];
   const acquiredThisRun: string[] = [];
-  if (boundSessionId !== null) {
+  if (boundSessionId !== null && !preview) {
     const leaseManager = new SectionLeaseManager(projectRoot, {
       sessionId: boundSessionId,
       holder: input.authorAgentId,
     });
     const docUidForLeases = existingUid ?? input.slug;
-    for (const [index, text] of splitDocIntoSections(input.content).entries()) {
-      const id = sectionId(index);
+    const leaseSections = splitDocIntoSections(input.content);
+    const leaseIds = sectionIds(leaseSections);
+    for (const [index, text] of leaseSections.entries()) {
+      const id = leaseIds[index] ?? '';
       const stored =
         existingUid !== null ? await readSectionCrdtState(projectRoot, docUidForLeases, id) : null;
       // Only sections the edit actually touches are coordinated: unchanged
@@ -406,20 +559,37 @@ export async function projectDocUpdateThroughSections(
         input.baseSections !== undefined && input.baseSections !== null
           ? input.baseSections
           : headSections;
+      // T13584/T13835/T13836: a three-way, id-keyed section plan — never
+      // positional — so a concurrent insert, rename or duplicate heading
+      // cannot pair a section with its neighbour's state, nor drop a landed
+      // section the incoming list does not mention.
+      const plan = planSectionMerge(
+        referenceSections,
+        headSections,
+        splitDocIntoSections(input.content),
+      );
 
       // Apply each section's edit onto its stored Loro state and read the
       // MERGED text back out of the state — never out of the input (T13585).
-      const sections = splitDocIntoSections(input.content);
       const mergedSections: string[] = [];
       const sectionsModified: string[] = [];
-      const conflictedSections: string[] = [];
-      for (const [index, text] of sections.entries()) {
-        const id = sectionId(index);
+      const conflictedSections: string[] = [...plan.conflicts];
+      for (const step of plan.steps) {
+        if (step.kind === 'keep') {
+          mergedSections.push(step.text);
+          continue;
+        }
+        const { id } = step;
         const stored = await readSectionCrdtState(projectRoot, docUid, id);
+        // A section with no local state under its id (a doc whose states were
+        // written under pre-T13584 positional ids) starts from the head's
+        // text: a committed projection leaves state equal to the head, so
+        // this is what the legacy row held, and the concurrency discriminator
+        // still sees the landed edit.
         const { snapshot, changed, conflicted } = applySectionTextEdit(
-          stored?.snapshot ?? null,
-          text,
-          referenceSections?.[index] ?? null,
+          stored?.snapshot ?? (step.headText !== null ? seedSectionState(step.headText) : null),
+          step.text,
+          step.referenceText,
         );
         if (changed || stored === null) {
           await writeSectionCrdtState(projectRoot, {
@@ -442,7 +612,7 @@ export async function projectDocUpdateThroughSections(
       // Write the blob BEFORE the insert so a committed row never references
       // missing bytes; a rollback only leaves a harmless content-addressed
       // orphan (reused by a later identical projection).
-      writeMergedBlob(projectRoot, storageKey, mergedText);
+      writeMergedBlob(projectRoot, storageKey, contentHash, mergedText);
       const parentVersionUid =
         input.parentVersionUid !== undefined
           ? input.parentVersionUid
@@ -486,7 +656,7 @@ export async function projectDocUpdateThroughSections(
       if (conflictedSections.length > 0) {
         const incomingHash = createHash('sha256').update(input.content, 'utf-8').digest('hex');
         const incomingKey = `${incomingHash.slice(0, 2)}/${incomingHash.slice(2)}.md`;
-        writeMergedBlob(projectRoot, incomingKey, input.content);
+        writeMergedBlob(projectRoot, incomingKey, incomingHash, input.content);
         const incoming = await appendConduitAttachmentVersion(projectRoot, {
           attachmentUid: docUid,
           parentVersionUid,
@@ -524,7 +694,7 @@ export async function projectDocUpdateThroughSections(
       }
       await rebuildConduitAttachmentContributors(projectRoot, docUid);
 
-      return {
+      const result: ProjectDocUpdateResult = {
         docUid,
         adopted,
         mergedText,
@@ -535,8 +705,12 @@ export async function projectDocUpdateThroughSections(
         conflicts,
         leaseNotices,
       };
+      // @sync-invariant none:input-shape a preview rolls its own transaction back by design; nothing is written
+      if (preview) throw new PreviewRollback(result);
+      return result;
     });
   } catch (err) {
+    if (err instanceof PreviewRollback) return err.result;
     // The projection rolled back: release the leases acquired for it, so a
     // failed edit leaves no stale claim. (Renewed pre-existing leases stay —
     // the session still holds them.)

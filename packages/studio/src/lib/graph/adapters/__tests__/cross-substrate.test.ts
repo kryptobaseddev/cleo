@@ -14,6 +14,7 @@
  * @wave Agent D
  */
 
+import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { adaptBrainGraph, adaptBrainGraphWithBridges } from '../../brain-adapter.js';
 import type { GraphEdge, GraphNode } from '../../types.js';
@@ -251,6 +252,38 @@ describe('computeBridges — brain_page_edges nexus bridges (brain→nexus)', ()
     const result = computeBridges(nodes, { brainDb: db });
     const docs = result.filter((e) => e.kind === 'documents' && e.source === 'brain:O-many');
     expect(docs.length).toBeLessThanOrEqual(5);
+  });
+});
+
+describe('computeBridges — pruned brain_page_edges (T13062)', () => {
+  it('emits no bridge for an edge Step 9c pruned to weight 0', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(`
+      CREATE TABLE brain_page_edges (from_id TEXT, to_id TEXT, edge_type TEXT, weight REAL NOT NULL);
+      INSERT INTO brain_page_edges VALUES
+        ('observation:O-live', 'src/a.ts::run', 'code_reference', 0.6),
+        ('observation:O-pruned', 'src/b.ts::run', 'code_reference', 0),
+        ('msg:M-live', 'task:T1', 'messages', 0.5),
+        ('msg:M-pruned', 'task:T2', 'messages', 0);
+    `);
+    const nodes: GraphNode[] = [
+      mkNode('brain:O-live'),
+      mkNode('brain:O-pruned'),
+      mkNode('nexus:src/a.ts::run', 'nexus'),
+      mkNode('nexus:src/b.ts::run', 'nexus'),
+      mkNode('conduit:M-live', 'conduit'),
+      mkNode('conduit:M-pruned', 'conduit'),
+      mkNode('tasks:T1', 'tasks'),
+      mkNode('tasks:T2', 'tasks'),
+    ];
+    const result = computeBridges(nodes, {
+      brainDb: db,
+    });
+    const pairs = result.map((e) => `${e.source}->${e.target}`);
+    expect(pairs).toContain('brain:O-live->nexus:src/a.ts::run');
+    expect(pairs).toContain('conduit:M-live->tasks:T1');
+    expect(pairs.some((p) => p.includes('pruned') || p.endsWith('tasks:T2'))).toBe(false);
+    db.close();
   });
 });
 

@@ -8,9 +8,11 @@
  * that map between CLEOSpawnAdapter and AdapterSpawnProvider interfaces.
  *
  * @task T5236
+ * @task T14357 — the bridge forwards and enforces the lead tool strip
  * @phase 1C
  */
 
+import { pathToFileURL } from 'node:url';
 import {
   getProvidersBySpawnCapability,
   getSpawnCapableProviders,
@@ -22,9 +24,11 @@ import type {
   CLEOSpawnAdapter,
   CLEOSpawnContext,
   CLEOSpawnResult,
+  LeadDeniedTool,
   SpawnContext,
   SpawnResult,
 } from '@cleocode/contracts';
+import { E_LEAD_TOOLS_UNSTRIPPED, ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { getProjectRoot } from '../paths.js';
 
 /**
@@ -169,18 +173,55 @@ export function hasParallelSpawnProvider(): boolean {
  */
 export const spawnRegistry = new SpawnAdapterRegistry();
 
+const spawnAdapterFailures = new Map<string, string>();
+
+/**
+ * Thrown by the spawn bridge when a lead spawn reaches a provider that does
+ * not declare `leadToolStrip: 'enforced'`. An absent declaration counts as
+ * unsupported, so a provider that never opted in fails closed.
+ *
+ * @task T14357
+ */
+export class LeadToolsUnstrippedError extends Error {
+  /** Stable LAFS error code string for envelope emission. */
+  readonly code = E_LEAD_TOOLS_UNSTRIPPED;
+  /** Numeric exit code aligned with {@link ExitCode.SPAWN_VALIDATION_FAILED} (63). */
+  readonly exitCode: ExitCode = ExitCode.SPAWN_VALIDATION_FAILED;
+
+  /**
+   * @param providerId - Provider that refused the lead spawn.
+   * @param deniedTools - Tools the lead had to lose.
+   */
+  constructor(
+    public readonly providerId: string,
+    public readonly deniedTools: readonly LeadDeniedTool[],
+  ) {
+    super(
+      `${E_LEAD_TOOLS_UNSTRIPPED}: provider '${providerId}' does not enforce the lead tool ` +
+        `strip [${deniedTools.join(', ')}]. Spawn the lead on a provider that does ` +
+        `(claude-code, claude-sdk) or turn off orchestrate.leadWorker.v1.`,
+    );
+    this.name = 'LeadToolsUnstrippedError';
+  }
+}
+
 /**
  * Bridge an AdapterSpawnProvider (from packages/adapters/) to CLEOSpawnAdapter.
  *
  * Maps between the contracts-based SpawnContext/SpawnResult types and the
  * CLEO-specific CLEOSpawnContext/CLEOSpawnResult types used by the orchestrate
- * engine and spawn registry.
+ * engine and spawn registry. A lead spawn (non-empty `leadDeniedTools`) is
+ * forwarded to the delegate only when it declares `leadToolStrip: 'enforced'`;
+ * otherwise it is refused here, before the delegate runs (T14357).
  *
  * @param providerId - Provider identifier (e.g. 'claude-code', 'opencode')
  * @param delegate - The underlying AdapterSpawnProvider instance
  * @returns A CLEOSpawnAdapter wrapping the delegate
  */
-function bridgeSpawnAdapter(providerId: string, delegate: AdapterSpawnProvider): CLEOSpawnAdapter {
+export function bridgeSpawnAdapter(
+  providerId: string,
+  delegate: AdapterSpawnProvider,
+): CLEOSpawnAdapter {
   return {
     id: providerId,
     providerId,
@@ -190,11 +231,31 @@ function bridgeSpawnAdapter(providerId: string, delegate: AdapterSpawnProvider):
     },
 
     async spawn(context: CLEOSpawnContext): Promise<CLEOSpawnResult> {
+      const denied = context.leadDeniedTools;
+      const isLead = denied !== undefined && denied.length > 0;
+      if (
+        isLead &&
+        (delegate.leadToolStrip !== 'enforced' ||
+          (context.leadTerminalLauncher && providerId !== 'claude-code'))
+      ) {
+        // @sync-invariant none:input-shape a lead spawn on a provider that cannot strip its tools is refused before anything runs
+        throw new LeadToolsUnstrippedError(providerId, denied);
+      }
       const contractContext: SpawnContext = {
         taskId: context.taskId,
         prompt: context.prompt,
         workingDirectory: context.workingDirectory,
         options: context.options,
+        ...(context.workerSession ? { workerSession: context.workerSession } : {}),
+        ...(context.coordinatorSessionId
+          ? { coordinatorSessionId: context.coordinatorSessionId }
+          : {}),
+        ...(context.protocolResolution ? { protocolResolution: context.protocolResolution } : {}),
+        ...(isLead ? { leadDeniedTools: denied } : {}),
+        ...(isLead && context.onLeadStarted ? { onLeadStarted: context.onLeadStarted } : {}),
+        ...(isLead && context.leadTerminalLauncher
+          ? { leadTerminalLauncher: context.leadTerminalLauncher }
+          : {}),
       };
       const result: SpawnResult = await delegate.spawn(contractContext);
       return {
@@ -208,6 +269,12 @@ function bridgeSpawnAdapter(providerId: string, delegate: AdapterSpawnProvider):
           startTime: result.startTime,
           endTime: result.endTime,
         },
+        // T14359 — the worker record stores the pid/pgid of a detached worker.
+        ...(result.ownership ? { ownership: result.ownership } : {}),
+        // T14423 — which MCP servers a lead loaded.
+        ...(result.leadMcp ? { leadMcp: result.leadMcp } : {}),
+        ...(result.leadTempDir ? { leadTempDir: result.leadTempDir } : {}),
+        ...(result.leadTerminal ? { leadTerminal: result.leadTerminal } : {}),
       };
     },
 
@@ -251,10 +318,11 @@ export async function initializeSpawnAdapters(
     if (!manifest.capabilities?.supportsSpawn) continue;
     if (spawnRegistry.hasAdapterForProvider(manifest.provider)) continue;
 
+    spawnAdapterFailures.delete(manifest.provider);
     try {
       const { join } = await import('node:path');
       const modulePath = join(manifest.packagePath, manifest.entryPoint);
-      const adapterModule = await import(modulePath);
+      const adapterModule = await import(pathToFileURL(modulePath).href);
 
       // Look for an exported spawn provider class — convention: <Name>SpawnProvider
       let SpawnProviderClass: (new () => AdapterSpawnProvider) | undefined;
@@ -268,9 +336,14 @@ export async function initializeSpawnAdapters(
       if (SpawnProviderClass) {
         const provider = new SpawnProviderClass();
         spawnRegistry.register(bridgeSpawnAdapter(manifest.provider, provider));
+      } else {
+        spawnAdapterFailures.set(manifest.provider, 'module exports no SpawnProvider');
       }
-    } catch {
-      // Adapter not installed or doesn't have spawn provider — skip
+    } catch (error) {
+      spawnAdapterFailures.set(
+        manifest.provider,
+        `spawn provider could not load: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 }
@@ -278,9 +351,8 @@ export async function initializeSpawnAdapters(
 /**
  * Initialize the registry with default adapters.
  *
- * Legacy entry point that discovers adapters from the project root
- * and delegates to initializeSpawnAdapters(). Maintains backward
- * compatibility for callers that don't have manifests handy.
+ * Discovers adapters shipped with the CLI, plus optional project adapters,
+ * and delegates to initializeSpawnAdapters().
  *
  * @returns Promise that resolves when initialization is complete
  */
@@ -288,4 +360,53 @@ export async function initializeDefaultAdapters(): Promise<void> {
   const { discoverAdapterManifests } = await import('../adapters/discovery.js');
   const manifests = discoverAdapterManifests(getProjectRoot());
   await initializeSpawnAdapters(manifests);
+}
+
+/**
+ * Explain the discovered adapters and how to select one after a spawn refusal.
+ * Includes load failures, capability mismatches and runtime availability.
+ */
+export async function getSpawnAdapterFix(
+  capabilities: readonly SpawnCapability[] = ['supportsSubagents'],
+): Promise<string> {
+  const { discoverAdapterManifests } = await import('../adapters/discovery.js');
+  const manifests = discoverAdapterManifests(getProjectRoot());
+  const ids = new Set([
+    ...manifests.map((manifest) => manifest.id),
+    ...spawnRegistry.list().map((adapter) => adapter.id),
+  ]);
+  const reasons: string[] = [];
+  for (const id of ids) {
+    const manifest = manifests.find((candidate) => candidate.id === id);
+    const adapter =
+      spawnRegistry.get(id) ??
+      (manifest ? spawnRegistry.getForProvider(manifest.provider) : undefined);
+    if (!adapter) {
+      reasons.push(
+        `${id}: ${manifest?.capabilities.supportsSpawn ? (spawnAdapterFailures.get(manifest.provider) ?? 'spawn provider not registered') : 'manifest does not support spawning'}`,
+      );
+      continue;
+    }
+    const missing = capabilities.filter(
+      (capability) => !providerSupportsById(adapter.providerId, `spawn.${capability}`),
+    );
+    if (missing.length) {
+      reasons.push(`${id}: provider lacks ${missing.join(', ')}`);
+      continue;
+    }
+    try {
+      const available = await adapter.canSpawn();
+      const cli = manifest?.detectionPatterns
+        .filter((pattern) => pattern.type === 'cli')
+        .map((pattern) => pattern.pattern);
+      reasons.push(
+        `${id}: ${available ? 'available' : `cannot spawn in this environment (canSpawn returned false${cli?.length ? `; requires CLI on PATH: ${cli.join(', ')}` : ''})`}`,
+      );
+    } catch (error) {
+      reasons.push(
+        `${id}: availability check failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  return `Install or enable a compatible provider. For explicit adapter selection, use cleo orchestrate spawn-execute <taskId> --adapter claude-code or cleo orchestrate lead <epicId> --adapter <id>. Found adapters: ${reasons.join('; ') || 'none; reinstall @cleocode/cleo with its @cleocode/adapters dependency'}.`;
 }

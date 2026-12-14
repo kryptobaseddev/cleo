@@ -26,10 +26,11 @@
  *      required_status_checks` and cached for 1h.
  *   4. {@link PR_REQUIRED_WORKFLOWS} built-in default (cleocode's own gates).
  *
- * Results are cached under `<projectRoot>/.cleo/cache/evidence/pr-<num>.json`,
- * keyed on `(prNumber, mergedAt)` so re-verifies skip the network round trip.
+ * Results are cached under `<projectRoot>/.cleo/cache/evidence/pr-<repo>-<num>.json`,
+ * keyed on `(repo, prNumber, mergedAt)` so re-verifies skip the network round
+ * trip and two repositories' PR #N never collide (T13912).
  * The branch-protection tier is cached separately at
- * `<projectRoot>/.cleo/cache/evidence/pr-required-checks.json` (1h TTL).
+ * `<projectRoot>/.cleo/cache/evidence/pr-required-checks-<repo>.json` (1h TTL, per repository).
  *
  * @task T9764
  * @task T12104
@@ -38,23 +39,42 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import type { GhPrViewPayload } from '@cleocode/contracts';
+import type {
+  ProjectReleaseContext,
+  RequiredCheckPin,
+} from '@cleocode/contracts/project-context.js';
 import {
   ghPrViewSchema,
   PR_REQUIRED_WORKFLOWS,
   PR_REQUIRED_WORKFLOWS_CONTEXT_KEY,
   PR_REQUIRED_WORKFLOWS_ENV_VAR,
 } from '@cleocode/contracts/release/evidence-atoms.js';
+import { boundedExecOptions } from '@cleocode/paths';
 import {
   describeUnusableEvidenceGitRoot,
+  discoveryEnv,
   E_EVIDENCE_GIT_ROOT,
   isGitWorkTree,
 } from '../git/work-tree.js';
 import type { EvidenceRoots } from '../tasks/evidence.js';
-
-import { ghQueryTimeoutMs, ghTimeoutReason, isGhCliAvailable, isGhTimeout } from './github-pr.js';
+import {
+  extractRepoOwnerAndName,
+  ghQueryTimeoutMs,
+  ghTimeoutReason,
+  isGhCliAvailable,
+  isGhTimeout,
+} from './github-pr.js';
 
 // ---------------------------------------------------------------------------
 // Public result shape
@@ -70,6 +90,13 @@ import { ghQueryTimeoutMs, ghTimeoutReason, isGhCliAvailable, isGhTimeout } from
  *
  * @task T9764
  */
+/**
+ * What one required-check evaluation concluded when it refused (T14831):
+ * 'missing' when a required check was never found, 'pending' while one has
+ * not concluded, 'failed' when one concluded without success.
+ */
+export type RequiredChecksStatus = 'missing' | 'pending' | 'failed';
+
 export type PrAtomResolution =
   | {
       ok: true;
@@ -108,6 +135,12 @@ export type PrAtomResolution =
         | 'E_EVIDENCE_TESTS_FAILED'
         | 'E_EVIDENCE_TOOL_FAILED'
         | 'E_EVIDENCE_GIT_ROOT';
+      /**
+       * T14831: the structured status of each required-check evaluation that
+       * refused, in order: the PR head's, then the merge commit's when it was
+       * consulted. Absent when the refusal is not about required checks.
+       */
+      checksStatus?: RequiredChecksStatus[];
     };
 
 // ---------------------------------------------------------------------------
@@ -115,14 +148,93 @@ export type PrAtomResolution =
 // ---------------------------------------------------------------------------
 
 /**
- * Filesystem location for the cached PR validation result.
+ * The repository a PR number belongs to, for the PR cache (T13912): the
+ * execution root's `origin` as a lowercased `owner/repo` slug, else
+ * `path:<sha256 prefix of the canonical root>` for a checkout with no GitHub
+ * origin. Two repositories' PR #N never share a cache entry.
  *
- * Path: `<projectRoot>/.cleo/cache/evidence/pr-<num>.json`.
- *
- * @task T9764
+ * @param executionRoot - The checkout `gh` runs in.
+ * @returns The repository identity.
+ * @task T13912
  */
-export function prCacheEntryPath(projectRoot: string, prNumber: number): string {
-  return join(projectRoot, '.cleo', 'cache', 'evidence', `pr-${prNumber}.json`);
+export function prRepoIdentity(executionRoot: string): string {
+  const slug = originRepoSlug(executionRoot);
+  if (slug !== null) return slug;
+  let root = executionRoot;
+  try {
+    root = realpathSync(executionRoot);
+  } catch {
+    // Not resolvable: the given spelling still names it.
+  }
+  return `path:${createHash('sha256').update(root).digest('hex').slice(0, 16)}`;
+}
+
+/**
+ * The `owner/repo` slug of a checkout's `origin` remote on github.com (https,
+ * `ssh://` or `git@github.com:` form), lowercased, or null when there is none
+ * or it is another host. Ambient GIT_* is ignored.
+ *
+ * @param root - The checkout.
+ * @task T13912
+ */
+export function originRepoSlug(root: string): string | null {
+  let url: string;
+  try {
+    url = execFileSync(
+      'git',
+      ['remote', 'get-url', 'origin'],
+      boundedExecOptions({
+        cwd: root,
+        encoding: 'utf-8',
+        env: discoveryEnv(),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).trim();
+  } catch {
+    return null;
+  }
+  // github.com exactly; other hosts get the path identity instead.
+  const id = extractRepoOwnerAndName(url);
+  return id ? `${id.owner}/${id.repo}`.toLowerCase() : null;
+}
+
+/**
+ * The `gh` repository a checkout's PR queries go to (T13912, review of
+ * #2428): its {@link originRepoSlug}, passed explicitly so `gh` never
+ * resolves another repository (an `upstream` remote or `gh repo set-default`
+ * in a fork) than the one the cache key and the `pr:<owner>/<repo>#<n>`
+ * selector name. Null when origin is not on github.com; `gh` then resolves
+ * the repository itself and the cache uses the checkout's path identity.
+ *
+ * @param cwd - The checkout `gh` runs in.
+ * @returns The `owner/repo` slug, or null.
+ * @task T13912
+ */
+function ghRepo(cwd: string): string | null {
+  return originRepoSlug(cwd);
+}
+
+/** `--repo <owner/repo>` for {@link ghRepo}, or nothing when it is null. */
+function repoFlag(cwd: string): string[] {
+  const repo = ghRepo(cwd);
+  return repo ? ['--repo', repo] : [];
+}
+
+/**
+ * Filesystem location for the cached PR validation result, per repository
+ * (T13912): `<projectRoot>/.cleo/cache/evidence/pr-<repo tag>-<num>.json`.
+ * Entries written before T13912 (`pr-<num>.json`, no repository) are never
+ * read, so they are refetched, never trusted.
+ *
+ * @param projectRoot - The store root holding the cache.
+ * @param prNumber - The PR number.
+ * @param repo - {@link prRepoIdentity} of the checkout the PR belongs to.
+ * @task T9764
+ * @task T13912
+ */
+export function prCacheEntryPath(projectRoot: string, prNumber: number, repo: string): string {
+  const tag = repo.replace(/[^a-z0-9._-]+/gi, '_');
+  return join(projectRoot, '.cleo', 'cache', 'evidence', `pr-${tag}-${prNumber}.json`);
 }
 
 /**
@@ -142,6 +254,8 @@ interface PrCacheEntry {
   readonly changedPaths: string[];
   readonly changedFileCount: number;
   readonly key: string;
+  /** {@link prRepoIdentity} of the repository the PR belongs to (T13912). */
+  readonly repo: string;
   readonly prNumber: number;
   readonly mergeCommitSha: string;
   readonly mergedAt: string;
@@ -150,12 +264,12 @@ interface PrCacheEntry {
   readonly capturedAt: string;
 }
 
-function buildCacheKey(prNumber: number, mergedAt: string): string {
-  return `pr-${prNumber}@${mergedAt}`;
+function buildCacheKey(repo: string, prNumber: number, mergedAt: string): string {
+  return `pr-${repo}#${prNumber}@${mergedAt}`;
 }
 
-function readCacheEntry(projectRoot: string, prNumber: number): PrCacheEntry | null {
-  const path = prCacheEntryPath(projectRoot, prNumber);
+function readCacheEntry(projectRoot: string, prNumber: number, repo: string): PrCacheEntry | null {
+  const path = prCacheEntryPath(projectRoot, prNumber, repo);
   if (!existsSync(path)) return null;
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<PrCacheEntry>;
@@ -180,7 +294,9 @@ function readCacheEntry(projectRoot: string, prNumber: number): PrCacheEntry | n
     if (typeof parsed.mergedAt !== 'string' || parsed.mergedAt === '') return null;
     if (typeof parsed.mergeCommitSha !== 'string' || parsed.mergeCommitSha === '') return null;
     if (typeof parsed.key !== 'string') return null;
-    if (parsed.key !== buildCacheKey(prNumber, parsed.mergedAt)) return null;
+    // T13912: an entry of another repository (or a repo-less legacy one) is a miss.
+    if (parsed.repo !== repo) return null;
+    if (parsed.key !== buildCacheKey(repo, prNumber, parsed.mergedAt)) return null;
     return parsed as PrCacheEntry;
   } catch {
     return null;
@@ -192,7 +308,7 @@ function writeCacheEntry(projectRoot: string, entry: PrCacheEntry): void {
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
   }
-  const finalPath = prCacheEntryPath(projectRoot, entry.prNumber);
+  const finalPath = prCacheEntryPath(projectRoot, entry.prNumber, entry.repo);
   const tmpPath = `${finalPath}.${process.pid}.tmp`;
   writeFileSync(tmpPath, JSON.stringify(entry, null, 2), 'utf-8');
   renameSync(tmpPath, finalPath);
@@ -271,15 +387,16 @@ export const defaultFetchGhPrPayload: FetchGhPrPayload = async (
         'pr',
         'view',
         String(prNumber),
+        ...repoFlag(cwd),
         '--json',
         'state,mergedAt,mergeable,headRefOid,mergeCommit,title,body,headRefName,files,changedFiles,statusCheckRollup',
       ],
-      {
+      boundedExecOptions({
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'pipe'],
         cwd,
         timeout: ghQueryTimeoutMs(),
-      },
+      }),
     );
     let parsed: unknown;
     try {
@@ -380,9 +497,14 @@ export const defaultFetchGhPrFilesPage: FetchGhPrFilesPage = async (
       'gh',
       [
         'api',
-        `repos/{owner}/{repo}/pulls/${prNumber}/files?per_page=${PR_FILES_PAGE_SIZE}&page=${page}`,
+        `repos/${ghRepo(cwd) ?? '{owner}/{repo}'}/pulls/${prNumber}/files?per_page=${PR_FILES_PAGE_SIZE}&page=${page}`,
       ],
-      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], cwd, timeout: ghQueryTimeoutMs() },
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd,
+        timeout: ghQueryTimeoutMs(),
+      }),
     );
   } catch (err) {
     if (isGhTimeout(err)) {
@@ -506,12 +628,18 @@ function extractProjectContextRequiredWorkflows(
     .filter((s) => s.length > 0);
 }
 
-/** The app (slug or id) and workflow file a required check must come from. */
-export interface RequiredCheckPinSpec {
-  /** GitHub App slug or numeric id. */
-  readonly app?: string | number;
-  /** Workflow file path, for workflow-run checks. */
-  readonly workflow?: string;
+/** The app, workflow and optional event a required check must come from. */
+export type RequiredCheckPinSpec = Readonly<Omit<RequiredCheckPin, 'name'>>;
+
+/**
+ * Resolve a workflow file selector to its repository path; names stay names.
+ *
+ * @param workflow - A workflow file path, filename or name, as `gh` accepts it.
+ * @returns The repository path for a YAML file selector, else undefined.
+ */
+export function requiredWorkflowFile(workflow: string): string | undefined {
+  if (!/\.ya?ml$/i.test(workflow)) return undefined;
+  return workflow.includes('/') ? workflow : `.github/workflows/${workflow}`;
 }
 
 /**
@@ -532,12 +660,14 @@ export function readRequiredCheckPins(
   if (!Array.isArray(declared)) return pins;
   for (const entry of declared) {
     if (typeof entry !== 'object' || entry === null) continue;
-    const { name, app, workflow } = entry as { name?: unknown; app?: unknown; workflow?: unknown };
+    const { name, app, workflow, event } = entry as Partial<RequiredCheckPin>;
     if (typeof name !== 'string' || name.trim() === '') continue;
-    const pin: { app?: string | number; workflow?: string } = {};
+    const pin: Omit<RequiredCheckPin, 'name'> = {};
     if (typeof app === 'string' || typeof app === 'number') pin.app = app;
     if (typeof workflow === 'string' && workflow !== '') pin.workflow = workflow;
-    if (pin.app !== undefined || pin.workflow !== undefined) pins[name.trim()] = pin;
+    if (event === 'pull_request' || event === 'push') pin.event = event;
+    if (pin.app !== undefined || pin.workflow !== undefined || pin.event !== undefined)
+      pins[name.trim()] = pin;
   }
   return pins;
 }
@@ -546,8 +676,8 @@ export function readRequiredCheckPins(
  * Resolve the list of required-workflow names for the current project.
  *
  * SYNC tiers only (most specific wins):
- * 1. `CLEO_PR_REQUIRED_WORKFLOWS` env var (comma-separated) — CI/operator
- *    override.
+ * 1. `CLEO_PR_REQUIRED_WORKFLOWS` env var (comma-separated, or a JSON array;
+ *    `[]` means none, T13744) — CI/operator override.
  * 2. `.cleo/project-context.json` `release.prRequiredWorkflows`
  *    ({@link PR_REQUIRED_WORKFLOWS_CONTEXT_KEY}) — committed per-project config.
  *    An explicit empty array means NO required workflows (gh#1104).
@@ -557,6 +687,8 @@ export function readRequiredCheckPins(
  * therefore lives in the async {@link resolveRequiredWorkflowsDetailed}; this
  * pure function is kept for callers that cannot await.
  *
+ * @throws Error when the env var starts with `[` but is not a JSON array of
+ *   named entries (T13744): an unreadable list is never an empty one.
  * @task T9764
  * @task T12014 (gh#1104)
  * @task T12104 (gh#1192)
@@ -565,7 +697,11 @@ export function resolveRequiredWorkflows(
   env: NodeJS.ProcessEnv = process.env,
   projectContext?: Record<string, unknown> | null,
 ): string[] {
-  return resolveSyncTier(env, projectContext)?.workflows ?? [...PR_REQUIRED_WORKFLOWS];
+  const tier = resolveSyncTier(env, projectContext);
+  // T13744: an unreadable env list is never an empty (accept-all) one.
+  // @sync-invariant none:input-shape a malformed env value is refused before anything is read or written
+  if (tier?.source.tier === 'unknown') throw new Error(tier.source.reason);
+  return tier?.workflows ?? [...PR_REQUIRED_WORKFLOWS];
 }
 
 /**
@@ -628,6 +764,29 @@ export function describeRequiredWorkflowsSource(source: RequiredWorkflowsSource)
 }
 
 /**
+ * Parse a JSON-array env value (`[]`, `["CI","Lint"]`) with the same entry
+ * rules as the config key, so `[]` means no required workflows (T13744).
+ * Returns `null` when the value is not meant as JSON (comma-list fallback),
+ * and an error when it starts with `[` but is not an array of named entries:
+ * guessing would turn a typo into `[]`, which accepts every merged PR.
+ */
+function parseEnvWorkflowArray(raw: string): string[] | { error: string } | null {
+  if (!raw.trim().startsWith('[')) return null;
+  let declared: unknown;
+  try {
+    declared = JSON.parse(raw);
+  } catch (err) {
+    return { error: `not valid JSON (${err instanceof Error ? err.message : String(err)})` };
+  }
+  if (!Array.isArray(declared)) return { error: 'not a JSON array' };
+  const names =
+    extractProjectContextRequiredWorkflows({ release: { prRequiredWorkflows: declared } }) ?? [];
+  return names.length === declared.length
+    ? names
+    : { error: 'an entry has no workflow name (a non-empty string, or an object with "name")' };
+}
+
+/**
  * Resolve the two SYNC tiers (env var, then project context). Returns `null`
  * when neither tier declares a list, signalling the caller to continue to the
  * async branch-protection tier and then the built-in default.
@@ -640,6 +799,16 @@ function resolveSyncTier(
 ): RequiredWorkflowsResolution | null {
   const raw = env[PR_REQUIRED_WORKFLOWS_ENV_VAR];
   if (typeof raw === 'string' && raw.trim().length > 0) {
+    const fromJson = parseEnvWorkflowArray(raw);
+    if (Array.isArray(fromJson)) return { workflows: fromJson, source: { tier: 'env' } };
+    if (fromJson !== null)
+      return {
+        workflows: [],
+        source: {
+          tier: 'unknown',
+          reason: `${PR_REQUIRED_WORKFLOWS_ENV_VAR}=${raw} starts with "[" but is ${fromJson.error}; set a JSON array of names, [] for none, or a comma list`,
+        },
+      };
     return {
       workflows: raw
         .split(',')
@@ -650,6 +819,38 @@ function resolveSyncTier(
   }
   const fromContext = extractProjectContextRequiredWorkflows(projectContext);
   if (fromContext !== null) {
+    const declared = (projectContext?.release as ProjectReleaseContext | undefined)
+      ?.prRequiredWorkflows;
+    const eventScoped = declared?.some(
+      (entry) => typeof entry === 'object' && entry !== null && entry.event !== undefined,
+    );
+    const seen = new Set<string>();
+    for (const entry of declared ?? []) {
+      const name =
+        typeof entry === 'string'
+          ? entry.trim()
+          : typeof entry?.name === 'string'
+            ? entry.name.trim()
+            : undefined;
+      if (
+        (typeof entry === 'object' &&
+          entry !== null &&
+          entry.event !== undefined &&
+          entry.event !== 'pull_request' &&
+          entry.event !== 'push') ||
+        (eventScoped && name !== undefined && seen.has(name))
+      ) {
+        return {
+          workflows: [],
+          source: {
+            tier: 'unknown',
+            reason:
+              'release.prRequiredWorkflows entries need unique names and event "pull_request" or "push"',
+          },
+        };
+      }
+      if (name) seen.add(name);
+    }
     return { workflows: fromContext, source: { tier: 'project-context' } };
   }
   return null;
@@ -708,10 +909,16 @@ export const defaultFetchGhBranchProtection: FetchGhBranchProtection = async (cw
     return { ok: false, reason: 'gh CLI is not available on PATH' };
   }
   try {
+    const target = ghRepo(cwd);
     const repoStdout = execFileSync(
       'gh',
-      ['repo', 'view', '--json', 'nameWithOwner,defaultBranchRef'],
-      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], cwd, timeout: ghQueryTimeoutMs() },
+      ['repo', 'view', ...(target ? [target] : []), '--json', 'nameWithOwner,defaultBranchRef'],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd,
+        timeout: ghQueryTimeoutMs(),
+      }),
     );
     const repoInfo = JSON.parse(repoStdout) as {
       nameWithOwner?: unknown;
@@ -728,7 +935,12 @@ export const defaultFetchGhBranchProtection: FetchGhBranchProtection = async (cw
     const stdout = execFileSync(
       'gh',
       ['api', `repos/${repo}/branches/${branch}/protection/required_status_checks`],
-      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], cwd, timeout: ghQueryTimeoutMs() },
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd,
+        timeout: ghQueryTimeoutMs(),
+      }),
     );
     const parsed = JSON.parse(stdout) as { contexts?: unknown; checks?: unknown };
     const contexts = new Set<string>();
@@ -770,14 +982,17 @@ export const defaultFetchGhBranchProtection: FetchGhBranchProtection = async (cw
 };
 
 /**
- * Filesystem location for the cached branch-protection required-checks list.
+ * Filesystem location for the cached branch-protection required-checks list,
+ * per repository (T13912): `<projectRoot>/.cleo/cache/evidence/pr-required-checks-<repo tag>.json`.
  *
- * Path: `<projectRoot>/.cleo/cache/evidence/pr-required-checks.json`.
- *
+ * @param projectRoot - The store root holding the cache.
+ * @param repo - {@link prRepoIdentity} of the checkout `gh` runs in.
  * @task T12104 (gh#1192)
+ * @task T13912
  */
-export function branchProtectionCachePath(projectRoot: string): string {
-  return join(projectRoot, '.cleo', 'cache', 'evidence', 'pr-required-checks.json');
+export function branchProtectionCachePath(projectRoot: string, repo: string): string {
+  const tag = repo.replace(/[^a-z0-9._-]+/gi, '_');
+  return join(projectRoot, '.cleo', 'cache', 'evidence', `pr-required-checks-${tag}.json`);
 }
 
 /**
@@ -792,6 +1007,8 @@ export const BRANCH_PROTECTION_CACHE_TTL_MS = 60 * 60 * 1000;
 
 interface BranchProtectionCacheEntry {
   readonly schemaVersion: 1;
+  /** {@link prRepoIdentity} of the checkout it was read for (T13912). */
+  readonly identity?: string;
   readonly repo: string;
   readonly branch: string;
   readonly contexts: string[];
@@ -800,12 +1017,17 @@ interface BranchProtectionCacheEntry {
   readonly capturedAt: string;
 }
 
-function readBranchProtectionCache(projectRoot: string): BranchProtectionCacheEntry | null {
-  const path = branchProtectionCachePath(projectRoot);
+function readBranchProtectionCache(
+  projectRoot: string,
+  identity: string,
+): BranchProtectionCacheEntry | null {
+  const path = branchProtectionCachePath(projectRoot, identity);
   if (!existsSync(path)) return null;
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<BranchProtectionCacheEntry>;
     if (parsed.schemaVersion !== 1) return null;
+    // T13912: another repository's protection (or a legacy entry) is a miss.
+    if (parsed.identity !== identity) return null;
     if (typeof parsed.repo !== 'string' || parsed.repo === '') return null;
     if (typeof parsed.branch !== 'string' || parsed.branch === '') return null;
     if (!Array.isArray(parsed.contexts) || parsed.contexts.length === 0) return null;
@@ -825,7 +1047,7 @@ function writeBranchProtectionCache(projectRoot: string, entry: BranchProtection
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
   }
-  const finalPath = branchProtectionCachePath(projectRoot);
+  const finalPath = branchProtectionCachePath(projectRoot, entry.identity ?? '');
   const tmpPath = `${finalPath}.${process.pid}.tmp`;
   writeFileSync(tmpPath, JSON.stringify(entry, null, 2), 'utf-8');
   renameSync(tmpPath, finalPath);
@@ -864,8 +1086,9 @@ export async function resolveRequiredWorkflowsDetailed(
   const syncTier = resolveSyncTier(opts.env ?? process.env, opts.projectContext);
   if (syncTier) return syncTier;
 
+  const identity = prRepoIdentity(executionRoot);
   if (!opts.bypassProtectionCache) {
-    const cached = readBranchProtectionCache(projectRoot);
+    const cached = readBranchProtectionCache(projectRoot, identity);
     if (cached) {
       return {
         workflows: [...cached.contexts],
@@ -884,6 +1107,7 @@ export async function resolveRequiredWorkflowsDetailed(
       if (!opts.readOnly)
         writeBranchProtectionCache(projectRoot, {
           schemaVersion: 1,
+          identity,
           repo: fetched.repo,
           branch: fetched.branch,
           contexts: fetched.contexts,
@@ -1017,7 +1241,9 @@ export function evaluateRollup(
     /** PR number, embedded in the missing-workflows rejection header. */
     readonly prNumber?: number;
   } = {},
-): { ok: true; successCount: number; totalChecks: number } | { ok: false; reason: string } {
+):
+  | { ok: true; successCount: number; totalChecks: number }
+  | { ok: false; reason: string; checksStatus: RequiredChecksStatus } {
   const totalChecks = rollup.length;
   let successCount = 0;
 
@@ -1114,6 +1340,7 @@ export function evaluateRollup(
     const prRef = opts.prNumber !== undefined ? `PR #${opts.prNumber}` : 'this PR';
     return {
       ok: false,
+      checksStatus: 'missing',
       reason:
         `Cannot accept pr atom for ${prRef} — required gates were not found on this PR.\n\n` +
         `  required workflows (source: ${opts.requiredSource ?? 'unknown'})\n` +
@@ -1131,6 +1358,7 @@ export function evaluateRollup(
   if (pending.length > 0) {
     return {
       ok: false,
+      checksStatus: 'pending',
       reason:
         `Required PR checks are still pending: ${pending.slice(0, 5).join(', ')}` +
         `${pending.length > 5 ? '…' : ''}. Re-run verify after CI completes.`,
@@ -1140,6 +1368,7 @@ export function evaluateRollup(
   if (failures.length > 0) {
     return {
       ok: false,
+      checksStatus: 'failed',
       reason:
         `Required PR checks failed: ${failures.slice(0, 5).join(', ')}` +
         `${failures.length > 5 ? '…' : ''}. Cannot accept pr atom — CI was not green.`,
@@ -1187,11 +1416,16 @@ export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha,
       [
         'api',
         '--paginate',
-        `repos/{owner}/{repo}/commits/${sha}/check-runs?per_page=100`,
+        `repos/${ghRepo(cwd) ?? '{owner}/{repo}'}/commits/${sha}/check-runs?per_page=100`,
         '--jq',
         '.check_runs[] | {name, status, conclusion, started_at, completed_at}',
       ],
-      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], cwd, timeout: ghQueryTimeoutMs() },
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd,
+        timeout: ghQueryTimeoutMs(),
+      }),
     );
   } catch (err) {
     if (isGhTimeout(err)) return { ok: false, reason: ghTimeoutReason(`gh api ${sha} check-runs`) };
@@ -1324,9 +1558,10 @@ export async function resolvePrEvidenceAtom(
     };
   }
 
-  // Cache lookup
+  // Cache lookup, per repository (T13912): PR numbers are only unique per repo.
+  const repo = prRepoIdentity(executionRoot);
   if (!opts.bypassCache) {
-    const cached = readCacheEntry(projectRoot, prNumber);
+    const cached = readCacheEntry(projectRoot, prNumber, repo);
     if (cached) {
       return {
         ok: true,
@@ -1436,7 +1671,12 @@ export async function resolvePrEvidenceAtom(
     requiredSource: describeRequiredWorkflowsSource(required.source),
     prNumber,
   };
-  let rollupResult = evaluateRollup(payload.statusCheckRollup, required.workflows, rollupOptions);
+  const pins = readRequiredCheckPins(opts.projectContext);
+  const prRequired = required.workflows.filter((name) => pins[name]?.event !== 'push');
+  let rollupResult = evaluateRollup(payload.statusCheckRollup, prRequired, rollupOptions);
+  // T14831: keep each evaluation's structured status, so a caller can tell
+  // "never found" from failed or pending without reading the joined text.
+  let checksStatus: RequiredChecksStatus[] = rollupResult.ok ? [] : [rollupResult.checksStatus];
   // T13611: the PR head's last run can stay red from a stale merge ref while
   // the merged change itself passed. Every required check green on the merge
   // commit's own (default-branch push) run proves the merged code; red or
@@ -1445,12 +1685,15 @@ export async function resolvePrEvidenceAtom(
     const fetchMerge = opts.fetchGhCommitCheckRuns ?? defaultFetchGhCommitCheckRuns;
     const merged = await fetchMerge(mergeCommitSha, executionRoot);
     const onMerge = merged.ok
-      ? evaluateRollup(merged.checks, required.workflows, rollupOptions)
-      : { ok: false as const, reason: merged.reason };
+      ? evaluateRollup(merged.checks, prRequired, rollupOptions)
+      : // Unreadable merge-commit checks prove nothing either way: not "missing".
+        { ok: false as const, reason: merged.reason, checksStatus: 'failed' as const };
+    if (!onMerge.ok) checksStatus = [...checksStatus, onMerge.checksStatus];
     rollupResult = onMerge.ok
       ? onMerge
       : {
           ok: false,
+          checksStatus: onMerge.checksStatus,
           reason: `${rollupResult.reason} The merge commit ${mergeCommitSha.slice(0, 12)} does not prove it either: ${onMerge.reason}`,
         };
   }
@@ -1459,6 +1702,7 @@ export async function resolvePrEvidenceAtom(
       ok: false,
       reason: rollupResult.reason,
       codeName: 'E_EVIDENCE_TESTS_FAILED',
+      checksStatus,
     };
   }
 
@@ -1501,7 +1745,8 @@ export async function resolvePrEvidenceAtom(
   const entry: PrCacheEntry = {
     schemaVersion: 2,
     ...changes,
-    key: buildCacheKey(prNumber, payload.mergedAt),
+    key: buildCacheKey(repo, prNumber, payload.mergedAt),
+    repo,
     prNumber,
     mergeCommitSha,
     mergedAt: payload.mergedAt,

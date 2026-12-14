@@ -42,6 +42,7 @@ import {
   planScopedTestRun,
   scopedChangedPaths,
 } from '../affected-packages.js';
+import { setAsideJoinedReason } from '../affected-scope.js';
 import { validateAtom } from '../evidence.js';
 import { useRealToolRunner } from './real-tool-runner.js';
 
@@ -103,6 +104,28 @@ describe('workspace discovery', () => {
   it('reads packages/* globs and exact entries from pnpm-workspace.yaml', () => {
     const names = listWorkspacePackages(root).map((p) => p.name);
     expect(names.sort()).toEqual(['@x/a', '@x/b', '@x/c', '@x/d', '@x/tool']);
+  });
+
+  it('T14047: a ! exclusion in pnpm-workspace.yaml drops a standalone app the glob matches', () => {
+    writeFileSync(
+      join(root, 'pnpm-workspace.yaml'),
+      'packages:\n  - "packages/*"\n  - "apps/*"\n  - "!apps/image-worker"\n',
+    );
+    pkg('apps/web', '@x/web');
+    pkg('apps/image-worker', '@x/image-worker');
+    pkg('outside/lone', '@x/lone'); // a package.json no glob names
+    const names = listWorkspacePackages(root).map((p) => p.name);
+    expect(names.sort()).toEqual(['@x/a', '@x/b', '@x/c', '@x/d', '@x/web']);
+  });
+
+  it('T14047: package.json workspaces exclusions apply too (npm/yarn)', () => {
+    rmSync(join(root, 'pnpm-workspace.yaml'));
+    writeFileSync(
+      join(root, 'package.json'),
+      JSON.stringify({ name: 'root', private: true, workspaces: ['packages/*', '!packages/c'] }),
+    );
+    const names = listWorkspacePackages(root).map((p) => p.name);
+    expect(names.sort()).toEqual(['@x/a', '@x/b', '@x/d']);
   });
 });
 
@@ -383,7 +406,7 @@ describe('buildAffectedTestCommand', () => {
   it('refuses shell syntax instead of passing `&&` to the target (T12718)', () => {
     expect(() =>
       buildAffectedTestCommand('pnpm build && pnpm exec vitest run {projects}', ['@x/a']),
-    ).toThrow(/testing\.affectedCommand .*shell syntax \(&\)/);
+    ).toThrow(/testing\.affectedCommand .*shell syntax \(&&\)/);
   });
 });
 
@@ -448,12 +471,167 @@ describe('tool:test-affected evidence', () => {
     expect(!r.ok && r.reason).toMatch(/@x\/a.*tool:test/s);
   });
 
+  it('a {projects} run names the test files whose import graph reaches the change (T14366)', async () => {
+    writeFileSync(join(root, 'packages/a/src/a.test.ts'), "import { n } from './index.js';\n");
+    writeFileSync(join(root, 'packages/b/src/b.test.ts'), "import { n } from '@x/a';\n");
+    writeFileSync(join(root, 'packages/b/src/own.test.ts'), "import { n } from './index.js';\n");
+    initRepo('pnpm exec vitest run {projects}');
+    writeFileSync(join(root, 'packages/a/src/index.ts'), "export const n = 'changed';\n");
+    git(root, ['commit', '-q', '-am', 'T1: change a']);
+    const run = await planAffectedTestRun(root, root);
+    expect(run.ok && [run.command.cmd, ...run.command.args], JSON.stringify(run)).toEqual([
+      'pnpm',
+      'exec',
+      'vitest',
+      'run',
+      'packages/a/src/a.test.ts',
+      'packages/b/src/b.test.ts',
+    ]);
+    expect(run.ok && run.fileLevel).toBe(true);
+  });
+
   it('a failing affected run is E_EVIDENCE_TOOL_FAILED', async () => {
     initRepo('node -e "process.exit(1)" {packages}');
     writeFileSync(join(root, 'packages/c/src/index.ts'), "export const n = 'changed';\n");
     git(root, ['commit', '-q', '-am', 'T1: change c']);
     const r = await validateAtom({ kind: 'tool', tool: 'test-affected' }, root);
     expect(!r.ok && r.codeName).toBe('E_EVIDENCE_TOOL_FAILED');
+  });
+
+  describe('a change outside every package, in a directory with tests (T13754)', () => {
+    const PASS = "import { test } from 'node:test';\ntest('ok', () => {});\n";
+    const FAIL =
+      "import { test } from 'node:test';\ntest('no', () => { throw new Error('x'); });\n";
+    function tooling(queueTest = PASS): void {
+      mkdirSync(join(root, 'tooling', 'bridge'), { recursive: true });
+      writeFileSync(join(root, 'tooling', 'bridge', 'bridge.mjs'), 'export const b = 1;\n');
+      writeFileSync(join(root, 'tooling', 'bridge', 'bridge.test.mjs'), PASS);
+      writeFileSync(join(root, 'tooling', 'bridge', 'queue.test.mjs'), queueTest);
+    }
+    function changeBridge(): void {
+      writeFileSync(join(root, 'tooling', 'bridge', 'bridge.mjs'), 'export const b = 2;\n');
+      git(root, ['commit', '-q', '-am', 'T1: change the bridge']);
+    }
+
+    it('green: tool:test-affected runs every test file of that directory, not the whole suite', async () => {
+      tooling();
+      initRepo('pnpm {filters} run test', { command: 'exit-1-if-run-whole-suite' });
+      changeBridge();
+      const r = await validateAtom({ kind: 'tool', tool: 'test-affected' }, root);
+      expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({
+        tool: 'test-affected',
+        scope: 'affected',
+        affectedPackages: [],
+        affectedTestFiles: ['tooling/bridge/bridge.test.mjs', 'tooling/bridge/queue.test.mjs'],
+      });
+      const run = await planAffectedTestRun(root, root);
+      expect(run.ok && [run.command.cmd, ...run.command.args]).toEqual([
+        'node',
+        '--test',
+        'tooling/bridge/bridge.test.mjs',
+        'tooling/bridge/queue.test.mjs',
+      ]);
+    });
+
+    it('red (review of #2283): a changed shared module owes every test of its top-level directory', async () => {
+      tooling();
+      mkdirSync(join(root, 'tooling', 'shared'), { recursive: true });
+      writeFileSync(join(root, 'tooling', 'shared', 'util.mjs'), 'export const u = 1;\n');
+      initRepo('pnpm {filters} run test');
+      writeFileSync(join(root, 'tooling', 'shared', 'util.mjs'), 'export const u = 2;\n');
+      writeFileSync(join(root, 'tooling', 'shared', 'util.test.mjs'), PASS);
+      git(root, ['add', '.']);
+      git(root, ['commit', '-q', '-m', 'T1: change util, add a trivial test']);
+      const run = await planAffectedTestRun(root, root);
+      expect(run.ok && run.testFiles, JSON.stringify(run)).toEqual([
+        'tooling/bridge/bridge.test.mjs',
+        'tooling/bridge/queue.test.mjs',
+        'tooling/shared/util.test.mjs',
+      ]);
+    });
+
+    it('red: an untouched failing test file of that directory fails the run', async () => {
+      tooling(FAIL);
+      initRepo('pnpm {filters} run test');
+      changeBridge();
+      const r = await validateAtom({ kind: 'tool', tool: 'test-affected' }, root);
+      expect(!r.ok && r.codeName, JSON.stringify(r)).toBe('E_EVIDENCE_TOOL_FAILED');
+    });
+
+    it('a {projects} template names the files in place of the projects', async () => {
+      tooling();
+      initRepo('pnpm exec vitest run {projects}');
+      changeBridge();
+      const run = await planAffectedTestRun(root, root);
+      expect(run.ok && [run.command.cmd, ...run.command.args]).toEqual([
+        'pnpm',
+        'exec',
+        'vitest',
+        'run',
+        'tooling/bridge/bridge.test.mjs',
+        'tooling/bridge/queue.test.mjs',
+      ]);
+    });
+
+    it('red: a mixed package and tooling change names the test-run that covers both', async () => {
+      tooling();
+      initRepo('pnpm {filters} run test');
+      writeFileSync(join(root, 'packages/c/src/index.ts'), "export const n = 'changed';\n");
+      changeBridge();
+      const r = await validateAtom({ kind: 'tool', tool: 'test-affected' }, root);
+      expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+        /@x\/c and test files outside every package \(tooling\/bridge\/bridge\.test\.mjs.*test-run:/s,
+      );
+    });
+
+    it('red: a repo-root file beside the tooling change is still workspace-wide', async () => {
+      tooling();
+      initRepo('pnpm {filters} run test');
+      writeFileSync(join(root, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n');
+      git(root, ['add', 'pnpm-lock.yaml']);
+      changeBridge();
+      const r = await validateAtom({ kind: 'tool', tool: 'test-affected' }, root);
+      expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(/pnpm-lock\.yaml.*tool:test/s);
+      expect(!r.ok && r.reason).not.toContain('tooling/bridge/bridge.mjs');
+    });
+
+    it('red: a directory with no test file is still workspace-wide', async () => {
+      initRepo('pnpm {filters} run test');
+      mkdirSync(join(root, 'config'), { recursive: true });
+      writeFileSync(join(root, 'config', 'deploy.json'), '{}\n');
+      git(root, ['add', 'config/deploy.json']);
+      git(root, ['commit', '-q', '-m', 'T1: config']);
+      const r = await validateAtom({ kind: 'tool', tool: 'test-affected' }, root);
+      expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(/config\/deploy\.json.*tool:test/s);
+    });
+  });
+
+  it('red (review of #2302): a change cannot relax its own affected command', async () => {
+    // main declares a command that fails; the change rewrites it to `node -e 0`.
+    initRepo('node -e "process.exit(3)" {packages}');
+    const ctx = join(root, '.cleo', 'project-context.json');
+    git(root, ['switch', '-q', 'main']);
+    git(root, ['add', '-f', '.cleo/project-context.json']);
+    git(root, ['commit', '-q', '-m', 'track the project context']);
+    git(root, ['push', '-q', 'origin', 'main']);
+    git(root, ['switch', '-q', 'task/T1']);
+    git(root, ['merge', '-q', 'main']);
+    const context = JSON.parse(readFileSync(ctx, 'utf-8')) as {
+      testing: Record<string, unknown>;
+    };
+    writeFileSync(
+      ctx,
+      JSON.stringify({
+        ...context,
+        testing: { ...context.testing, affectedCommand: 'node -e 0 {packages}' },
+      }),
+    );
+    writeFileSync(join(root, 'packages/c/src/index.ts'), "export const n = 'changed';\n");
+    git(root, ['commit', '-q', '-am', 'T1: change c and relax the tests']);
+    const run = await planAffectedTestRun(root, root);
+    expect(run.ok && run.command.args, JSON.stringify(run)).toContain('process.exit(3)');
+    const r = await validateAtom({ kind: 'tool', tool: 'test-affected' }, root);
+    expect(!r.ok && r.codeName, JSON.stringify(r)).toBe('E_EVIDENCE_TOOL_FAILED');
   });
 
   it('refuses a workspace-wide change, pointing at tool:test', async () => {
@@ -491,6 +669,8 @@ describe('tool:test-affected evidence', () => {
     mkdirSync(join(root, '.codex'), { recursive: true });
     writeFileSync(join(root, '.codex', 'hooks.json'), '{}\n');
     writeFileSync(join(root, 'packages/c/src/new.ts'), 'export const fresh = 1;\n');
+    // T14125: a new file counts once declared (intent-to-add), never untracked.
+    git(root, ['add', '-N', 'packages/c/src/new.ts']);
     expect(changedPathsSinceDefault(root)).toEqual(['packages/c/src/new.ts']);
     expect(deriveAffectedPackages(root, changedPathsSinceDefault(root) ?? [])).toMatchObject({
       scope: 'affected',
@@ -518,10 +698,85 @@ describe('tool:test-affected evidence', () => {
     mkdirSync(join(root, '.opencode', 'goals', 'dogfood'), { recursive: true });
     writeFileSync(join(root, '.opencode', 'goals', 'dogfood', 'goal.yaml'), 'goal: x\n');
     writeFileSync(join(root, 'packages/c/src/new.ts'), 'export const fresh = 1;\n');
+    // Staged, so it is part of the change; an untracked dot-directory file is
+    // not the change at all since T13780, and an untracked file of any kind
+    // only once staged since T14125.
+    git(root, ['add', '-f', '.opencode/goals/dogfood/goal.yaml', 'packages/c/src/new.ts']);
     expect(scopedChangedPaths(root)).toEqual({
       paths: ['packages/c/src/new.ts'],
       excluded: ['.opencode/goals/dogfood/goal.yaml'],
+      untrackedSetAside: [],
     });
+  });
+
+  it('T14052: untracked files inside nested worktrees or repos never widen a scoped change', () => {
+    initRepo(`node -e 0 {packages}`);
+    // A linked worktree git resolves (listed as one `dir/` entry) ...
+    git(root, ['worktree', 'add', '-q', '.worktrees/linked', '-b', 'side']);
+    writeFileSync(join(root, '.worktrees', 'linked', '.npmrc'), 'x=1\n');
+    // ... one whose .git file git cannot resolve (it descends into it) ...
+    mkdirSync(join(root, '.worktrees', 'moved'), { recursive: true });
+    writeFileSync(join(root, '.worktrees', 'moved', '.git'), 'gitdir: /nowhere/.git/worktrees/x\n');
+    writeFileSync(join(root, '.worktrees', 'moved', '.npmrc'), 'x=1\n');
+    // ... and a nested repository with its own .git directory.
+    mkdirSync(join(root, 'vendor', 'inner'), { recursive: true });
+    git(join(root, 'vendor', 'inner'), ['init', '-q']);
+    writeFileSync(join(root, 'vendor', 'inner', 'f.ts'), 'export {};\n');
+    // The task's own new file counts once staged (T14052 AC2, superseded by
+    // T14125: an untracked file never counts until it is staged or `git add -N`).
+    writeFileSync(join(root, 'packages/c/src/new.ts'), 'export const fresh = 1;\n');
+    git(root, ['add', 'packages/c/src/new.ts']);
+    expect(scopedChangedPaths(root)?.paths).toEqual(['packages/c/src/new.ts']);
+    expect(deriveAffectedPackages(root, changedPathsSinceDefault(root) ?? [])).toMatchObject({
+      scope: 'affected',
+      packages: ['@x/c'],
+    });
+  });
+
+  it('T14125: untracked files never widen scope; a staged or intent-to-add file counts', async () => {
+    initRepo(`node -e "process.exit(process.argv.slice(1).join(',')==='@x/c'?0:3)" {packages}`);
+    writeFileSync(join(root, 'packages/c/src/index.ts'), "export const n = 'changed';\n");
+    git(root, ['commit', '-q', '-am', 'T1: change c']);
+    // Pre-existing stubs with no nested .git, outside every package (VidaPeps).
+    for (const name of ['a', 'b']) {
+      mkdirSync(join(root, '.worktrees', name), { recursive: true });
+      writeFileSync(join(root, '.worktrees', name, '.npmrc'), 'x=1\n');
+    }
+    // A new file in a package the change already touches: still not the change.
+    writeFileSync(join(root, 'packages/a/src/new.ts'), 'export const fresh = 1;\n');
+    const setAside = ['.worktrees/a/.npmrc', '.worktrees/b/.npmrc', 'packages/a/src/new.ts'];
+    expect(scopedChangedPaths(root)).toEqual({
+      paths: ['packages/c/src/index.ts'],
+      excluded: [],
+      untrackedSetAside: setAside,
+    });
+    // The affected run tests only @x/c and records what it left out.
+    const r = await validateAtom({ kind: 'tool', tool: 'test-affected' }, root);
+    expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({
+      affectedPackages: ['@x/c'],
+      untrackedSetAside: setAside,
+    });
+    // AC2: declaring the task's own file (intent-to-add) makes it count.
+    git(root, ['add', '-N', 'packages/a/src/new.ts']);
+    expect(scopedChangedPaths(root)?.paths).toEqual([
+      'packages/a/src/new.ts',
+      'packages/c/src/index.ts',
+    ]);
+  });
+
+  it('T14125: a scoped tool:test-affected result is refused once a file it set aside is committed', async () => {
+    initRepo('node -e 0 {packages}');
+    writeFileSync(join(root, 'packages/c/src/index.ts'), "export const n = 'changed';\n");
+    git(root, ['commit', '-q', '-am', 'T1: change c']);
+    writeFileSync(join(root, 'packages/a/src/new.ts'), 'export const fresh = 1;\n');
+    const r = await validateAtom({ kind: 'tool', tool: 'test-affected' }, root);
+    if (!r.ok) throw new Error(JSON.stringify(r));
+    expect(setAsideJoinedReason([r.atom], () => root)).toBeNull();
+    git(root, ['add', 'packages/a/src/new.ts']);
+    git(root, ['commit', '-q', '-m', 'T1: and a new file']);
+    expect(setAsideJoinedReason([r.atom], () => root)).toMatch(
+      /tool:test-affected was recorded while packages\/a\/src\/new\.ts was untracked.*now tracked.*git add -N/s,
+    );
   });
 
   it('T13135 (review of #1823): a change cannot declare its own excludes, nor exclude package code', async () => {
@@ -587,6 +842,7 @@ describe('tool:test-affected evidence', () => {
       expect(scopedChangedPaths(app)).toEqual({
         paths: ['app/src/x.ts'],
         excluded: ['app/.claude/settings.local.json'],
+        untrackedSetAside: [],
       });
       rmSync(origin, { recursive: true, force: true });
     } finally {
@@ -594,9 +850,11 @@ describe('tool:test-affected evidence', () => {
     }
   });
 
-  it('T12657: an untracked new file in a package selects that package', async () => {
+  it('T12657: a new file in a package selects that package once staged (T14125)', async () => {
     initRepo(`node -e "process.exit(process.argv.slice(1).join(',')==='@x/c'?0:3)" {packages}`);
     writeFileSync(join(root, 'packages/c/src/new.ts'), 'export const fresh = 1;\n');
+    expect(changedPathsSinceDefault(root)).toEqual([]);
+    git(root, ['add', '-N', 'packages/c/src/new.ts']);
     expect(changedPathsSinceDefault(root)).toEqual(['packages/c/src/new.ts']);
     const r = await validateAtom({ kind: 'tool', tool: 'test-affected' }, root);
     expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({ affectedPackages: ['@x/c'] });

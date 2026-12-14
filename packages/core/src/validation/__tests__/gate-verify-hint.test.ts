@@ -17,7 +17,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { realpathSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +27,7 @@ import {
   validateGateVerify,
 } from '@cleocode/core/internal';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { actAsOwner } from '../../security/__tests__/owner-session.js';
 import { seedTasks } from '../../store/__tests__/test-db-helper.js';
 import { getDb } from '../../store/sqlite.js';
 import * as schema from '../../store/tasks-schema.js';
@@ -225,6 +226,20 @@ describe('validateGateVerify — hint field (GH #94 / T919)', () => {
     expect(data.hint).toBeUndefined();
   });
 
+  it('reports the evidence root and its source tag on a write (T14058 AC5)', async () => {
+    await seedTask('T103');
+    const result = await validateGateVerify(TEST_ROOT, {
+      taskId: 'T103',
+      gate: 'implemented',
+      value: true,
+      evidence: evidenceFor('implemented'),
+    });
+    expect(result.success).toBe(true);
+    const root = (result.data as { evidenceRoot?: { root: string; source: string } }).evidenceRoot;
+    expect(root?.source).toBe('store');
+    expect(realpathSync(root?.root ?? '')).toBe(realpathSync(TEST_ROOT));
+  });
+
   it('does NOT emit hint on view mode (no write)', async () => {
     await seedTask('T102');
     // View mode: no gate/all/reset param
@@ -416,6 +431,7 @@ describe('validateGateVerify — critical-gate override parity (gh#1105 / T12015
   let savedOverride: string | undefined;
   let savedReason: string | undefined;
   let savedRole: string | undefined;
+  let restoreOwner: () => void = () => {};
 
   beforeEach(async () => {
     resetDbState();
@@ -423,17 +439,20 @@ describe('validateGateVerify — critical-gate override parity (gh#1105 / T12015
     await setupTestRoot();
     initGitRepoWithCommit('seed.ts');
     writeTestRunJson();
-    // Owner-override context. CLEO_AGENT_ROLE must be cleared — readOverrideState
-    // downgrades the override for worker/lead/subagent roles.
+    // Owner-override context. CLEO_AGENT_ROLE must be cleared — the role fence
+    // refuses the override for worker/lead/subagent roles.
     savedOverride = process.env.CLEO_OWNER_OVERRIDE;
     savedReason = process.env.CLEO_OWNER_OVERRIDE_REASON;
     savedRole = process.env.CLEO_AGENT_ROLE;
     process.env.CLEO_OWNER_OVERRIDE = '1';
     process.env.CLEO_OWNER_OVERRIDE_REASON = 'gh#1105 parity test';
     delete process.env.CLEO_AGENT_ROLE;
+    // T13790: only the owner (owner-marked session, own terminal) may override.
+    restoreOwner = await actAsOwner(TEST_ROOT);
   });
 
   afterEach(async () => {
+    restoreOwner();
     if (savedOverride === undefined) delete process.env.CLEO_OWNER_OVERRIDE;
     else process.env.CLEO_OWNER_OVERRIDE = savedOverride;
     if (savedReason === undefined) delete process.env.CLEO_OWNER_OVERRIDE_REASON;

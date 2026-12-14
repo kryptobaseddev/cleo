@@ -36,7 +36,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createWorktree } from '../worktree-create.js';
+import { assertCanonicalWorktreeLocation, createWorktree } from '../worktree-create.js';
 
 /** Initialise a bare-minimum git repository in a temp directory. */
 function initTempRepo(): string {
@@ -97,9 +97,9 @@ describe('createWorktree — location guard (T9809)', () => {
       applyIncludePatterns: false,
     });
 
-    // The worktree path must live inside CLEO_HOME/worktrees/...
+    // T14803: the worktree path lives inside CLEO_HOME/Worktrees.noindex/<project>/...
     expect(result.path).toContain(cleoHome);
-    expect(result.path).toContain('worktrees');
+    expect(result.path).toContain('Worktrees.noindex');
     expect(result.path).toContain('T9809');
     expect(existsSync(result.path)).toBe(true);
   });
@@ -152,25 +152,39 @@ describe('createWorktree — location guard (T9809)', () => {
     // Path must still be under canonical CLEO_HOME — CLEO_FORCE_LOCATION has
     // no effect because the guard has no escape hatch.
     expect(result.path).toContain(cleoHome);
-    expect(result.path).toContain('worktrees');
+    expect(result.path).toContain('Worktrees.noindex');
   });
 
-  it('guard error message includes the forbidden path and canonical root', async () => {
-    // Validate the error message contract by testing the guard logic directly.
-    const { getCleoWorktreesRoot } = await import('@cleocode/paths');
-    const canonicalRoot = getCleoWorktreesRoot();
-    const normalRoot = canonicalRoot.endsWith('/') ? canonicalRoot : `${canonicalRoot}/`;
+  it('the guard error names the forbidden path and the computed root, in its message and its fix (T14300)', async () => {
+    // T14803: the computed root is now ~/Worktrees.noindex (under CLEO_HOME in tests).
+    const { getNoindexWorktreesBase } = await import('@cleocode/paths');
+    const canonicalRoot = getNoindexWorktreesBase();
     const roguePath = '/mnt/projects/cleocode/T_ROGUE_TEST';
+    let thrown: { code?: string; fix?: string; message?: string } | undefined;
+    try {
+      assertCanonicalWorktreeLocation(roguePath);
+    } catch (err) {
+      thrown = err as { code?: string; fix?: string; message?: string };
+    }
+    expect(thrown?.code).toBe('E_WT_LOCATION_FORBIDDEN');
+    expect(thrown?.message).toContain(roguePath);
+    expect(thrown?.message).toContain(canonicalRoot);
+    expect(thrown?.fix).toContain(canonicalRoot);
+    expect(thrown?.fix).not.toContain('<cleoHome>');
+    // The fix's location is accepted by the same guard.
+    expect(() =>
+      assertCanonicalWorktreeLocation(join(canonicalRoot, 'abc123', 'T_ROGUE_TEST')),
+    ).not.toThrow();
+  });
 
-    // Verify the rogue path would be caught.
-    expect(roguePath.startsWith(normalRoot)).toBe(false);
-
-    // Confirm the expected error message includes the key strings.
-    const expectedError =
-      `E_WT_LOCATION_FORBIDDEN: worktree path "${roguePath}" is outside the ` +
-      `canonical XDG location "${canonicalRoot}".`;
-    expect(expectedError).toContain('E_WT_LOCATION_FORBIDDEN');
-    expect(expectedError).toContain(roguePath);
-    expect(expectedError).toContain(canonicalRoot);
+  it('accepts an existing legacy worktree but refuses a new one there (T14803)', async () => {
+    const { getCleoWorktreesRoot } = await import('@cleocode/paths');
+    const { mkdirSync } = await import('node:fs');
+    const legacy = join(getCleoWorktreesRoot(), 'abc123');
+    expect(() => assertCanonicalWorktreeLocation(join(legacy, 'T_NEW'))).toThrow(
+      /E_WT_LOCATION_FORBIDDEN/,
+    );
+    mkdirSync(join(legacy, 'T_OLD'), { recursive: true });
+    expect(() => assertCanonicalWorktreeLocation(join(legacy, 'T_OLD'))).not.toThrow();
   });
 });

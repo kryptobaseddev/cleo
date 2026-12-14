@@ -60,13 +60,16 @@ type AssertEquals1<T extends 1> = T;
 type _BrainCompactHitShape = {
   matchedHistoricalIds?: string[];
   id: string;
-  type: 'decision' | 'pattern' | 'learning' | 'observation';
+  type: 'decision' | 'pattern' | 'learning' | 'observation' | 'doc';
   title: string;
   date: string;
   relevance?: number;
   rrfScore?: number;
   bm25Score?: number;
   _next?: Record<string, string>;
+  scope?: 'project' | 'global';
+  docs?: string[];
+  replaces?: string;
 };
 
 type _AssertBrainCompactHitPinned = AssertEquals1<Equals<BrainCompactHit, _BrainCompactHitShape>>;
@@ -98,6 +101,7 @@ type _SearchBrainCompactResultShape = {
   results: BrainCompactHit[];
   total: number;
   tokensEstimated: number;
+  taskDocs?: Array<{ taskId: string; docs: string[] }>;
 };
 
 type _AssertSearchResultPinned = AssertEquals1<
@@ -166,6 +170,7 @@ type _FetchedBrainEntryShape = {
   id: string;
   type: string;
   data: unknown;
+  scope?: 'project' | 'global';
 };
 
 type _AssertFetchedEntryPinned = AssertEquals1<Equals<FetchedBrainEntry, _FetchedBrainEntryShape>>;
@@ -222,6 +227,9 @@ type _ObserveBrainResultShape = {
   createdAt: string;
   typeSource?: 'caller' | 'keyword' | 'system-one';
   typeConfidence?: number;
+  stored?: false;
+  gateAction?: 'merged' | 'pending' | 'rejected';
+  gateReason?: string;
 };
 
 type _AssertObserveResultPinned = AssertEquals1<

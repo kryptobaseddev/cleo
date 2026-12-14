@@ -40,10 +40,12 @@
  * @task T11522 - E6-L2: route getBrainDb through openDualScopeDb (SG-DB-SUBSTRATE-V2)
  */
 
-import { createRequire } from 'node:module';
 // Type-only import for annotations. The runtime node:sqlite loading is handled
 // by openDualScopeDb() / openNativeDatabase() in their respective leaf modules.
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 // drizzle's node-sqlite factory loads lazily (./drizzle-node-sqlite.ts):
 // drizzle-orm/node-sqlite statically imports node:sqlite, so a top-level value
 // import would pull the native binding at module-load. The type import is erased.
@@ -53,11 +55,14 @@ import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 // DatabaseSync lifecycle, pragmas, and consolidated migrations. We extract the
 // native handle and re-wrap it with the legacy brain-schema drizzle instance so
 // existing callers (brainSchema.* queries) compile and run without change.
+import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
+import { tryResolveCleoDir } from '../paths.js';
 import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 import { type ProjectStore, resolveDualScopeDbPath } from './dual-scope-db.js';
 import {
   createSafetyBackup,
+  lineageFullyJournaled,
   migrateWithRetry,
   reconcileBrainMigrationsForConsolidatedDb,
   reconcileJournal,
@@ -74,9 +79,8 @@ import {
 } from './ports/domain-binding.js';
 import { resolveCorePackageMigrationsFolder } from './resolve-migrations-folder.js';
 import * as brainSchema from './schema/memory-schema.js';
-import { collapseTwinTables } from './twin-collapse.js';
-
-const _require = createRequire(import.meta.url);
+import { loadSqliteVecExtension } from './sqlite-native.js';
+import { collapseTwinTables, twinTablesCurrent } from './twin-collapse.js';
 
 /** Schema version for newly created brain databases. Single source of truth. */
 export const BRAIN_SCHEMA_VERSION = '1.0.0';
@@ -328,40 +332,56 @@ function establishLegacyBrainSchema(
 }
 
 /**
- * Load the sqlite-vec extension into a native DatabaseSync instance.
- * Returns true if the extension loaded successfully, false otherwise.
- *
- * The extension enables vec0 virtual tables for vector similarity search.
- * Requires the database to be opened with allowExtension: true.
- *
- * @task T5157
- */
-function loadBrainVecExtension(nativeDb: DatabaseSync): boolean {
-  try {
-    const sqliteVec = _require('sqlite-vec') as { load: (db: DatabaseSync) => void };
-    sqliteVec.load(nativeDb);
-    return true;
-  } catch {
-    // sqlite-vec not available or failed to load — non-fatal
-    return false;
-  }
-}
-
-/**
  * Create the vec0 virtual table for brain embeddings.
  * Called after migrations complete and sqlite-vec extension is loaded.
  *
  * The vec0 table is not managed by Drizzle (virtual tables are not
  * supported by drizzle-orm's SQLite schema). Created via raw SQL.
  *
+ * T13740: every vector carries the `model` that produced it. vec0 cannot add a
+ * column, so a table from before the tag is dropped and recreated: its vectors
+ * name no model, would never be compared, and are local derived data that the
+ * backfill rebuilds from the memory text.
+ *
+ * A store whose table is already tagged takes no lock: the bind of every
+ * brain read stays lock-free.
+ *
+ * @param nativeDb - Brain handle with sqlite-vec loaded.
+ * @internal Exported for tests.
  * @task T5157
+ * @task T13740
  */
-function initializeBrainVec(nativeDb: DatabaseSync): void {
-  nativeDb
-    .prepare(
-      'CREATE VIRTUAL TABLE IF NOT EXISTS brain_embeddings USING vec0(id TEXT PRIMARY KEY, embedding FLOAT[384])',
-    )
-    .run();
+export function initializeBrainVec(nativeDb: DatabaseSync): void {
+  const shape = (): 'tagged' | 'untagged' | 'missing' => brainEmbeddingsShape(nativeDb);
+  // Fast path, no lock: every bind of a current store ends here, so reads
+  // never queue for the write lock.
+  if (shape() === 'tagged') return;
+  // Re-check, drop and create under one write lock, so two processes opening
+  // an old store at once cannot both see the old shape and race the rebuild.
+  const own = !nativeDb.isTransaction;
+  if (own) nativeDb.prepare('BEGIN IMMEDIATE').run();
+  try {
+    const current = shape();
+    if (current === 'untagged') {
+      nativeDb.prepare('DROP TABLE IF EXISTS main.brain_embeddings').run();
+    }
+    nativeDb
+      .prepare(
+        'CREATE VIRTUAL TABLE IF NOT EXISTS brain_embeddings USING vec0(id TEXT PRIMARY KEY, embedding FLOAT[384], model TEXT)',
+      )
+      .run();
+    if (own) nativeDb.prepare('COMMIT').run();
+  } catch (err) {
+    if (own && nativeDb.isTransaction) nativeDb.prepare('ROLLBACK').run();
+    throw err;
+  }
+}
+
+/** The embeddings table's shape: model-tagged (T13740), untagged, or missing. */
+function brainEmbeddingsShape(nativeDb: DatabaseSync): 'tagged' | 'untagged' | 'missing' {
+  const columns = nativeDb.prepare('PRAGMA main.table_info(brain_embeddings)').all();
+  if (columns.length === 0) return 'missing';
+  return columns.some((c) => c.name === 'model') ? 'tagged' : 'untagged';
 }
 
 /**
@@ -404,6 +424,94 @@ async function initEmbeddingProvider(cwd?: string): Promise<void> {
     }
   } catch {
     // Config load or provider init failed — non-fatal, embedding stays unavailable
+  }
+}
+
+/**
+ * Bring the brain tables of a project `cleo.db` handle to this build's schema
+ * and return the legacy brain-schema drizzle instance over it.
+ *
+ * The brain lineage (`drizzle-brain`) is applied lazily, when the brain domain
+ * binds, not by the dual-scope open. The sync apply and genesis paths call
+ * this too (T13719), so a store that never opened brain neither refuses
+ * brain ops for columns this build knows nor snapshots stale brain tables.
+ * Idempotent: on a current store it only reconciles the journal.
+ *
+ * @param nativeDb - The consolidated project `cleo.db` handle.
+ * @param dbPath - Its file (safety backups and twin collapse).
+ * @returns The brain-schema drizzle instance over `nativeDb`.
+ *
+ * @task T11522
+ * @task T13719
+ */
+export function establishBrainSchema(nativeDb: DatabaseSync, dbPath: string): NodeSQLiteDatabase {
+  // Wrap the native handle with the legacy brain-schema drizzle instance so
+  // existing callers (brainSchema.* queries) continue to work unchanged.
+  const drizzle = loadNodeSqliteDrizzle()({ client: nativeDb });
+
+  // Reconcile the LEGACY brain-domain schema inside the consolidated cleo.db.
+  // Since T11647 the consolidated `cleo.db` migration already creates every
+  // `brain_*` table in the LEGACY RUNTIME shape, so this marks the
+  // `drizzle-brain` lineage applied and executes only what is missing. The
+  // legacy standalone-`brain.db` path still runs the full `drizzle-brain`
+  // migrate; the pre-T11647 DROP+recreate path is a defensive fallback.
+  // (T11522 · T11647)
+  establishLegacyBrainSchema(nativeDb, drizzle, dbPath);
+
+  // T12535: bring the prefixed twins (brain_sticky_tags among them) up to
+  // date with their bare tables before the accessor reads them. A no-op when
+  // the tasks bind already did it in this open.
+  collapseTwinTables(nativeDb, dbPath, { onFailure: 'degrade' });
+
+  // Seed schema version for new databases (no-op if already set). Read first
+  // (T14210): an INSERT OR IGNORE takes the write lock even when it inserts nothing.
+  if (!brainSchemaVersionSeeded(nativeDb))
+    nativeDb
+      .prepare(
+        `INSERT OR IGNORE INTO brain_schema_meta (key, value) VALUES ('schemaVersion', '${BRAIN_SCHEMA_VERSION}')`,
+      )
+      .run();
+  return drizzle;
+}
+
+/** Whether `brain_schema_meta` already holds its `schemaVersion` seed. */
+function brainSchemaVersionSeeded(nativeDb: DatabaseSync): boolean {
+  return (
+    tableExists(nativeDb, 'brain_schema_meta') &&
+    nativeDb
+      .prepare("SELECT 1 AS found FROM main.brain_schema_meta WHERE key = 'schemaVersion'")
+      .get() !== undefined
+  );
+}
+
+/**
+ * Whether the brain bind's establish would write nothing on this store
+ * (T14210), decided by reads from the same sources it uses: the consolidated
+ * `cleo.db` path of {@link establishLegacyBrainSchema} (legacy-shaped brain
+ * tables, every `drizzle-brain` migration journaled), the twin-collapse state
+ * ({@link twinTablesCurrent}), the schema-version seed, and, when sqlite-vec
+ * loads on this connection, the model-tagged embeddings table
+ * {@link initializeBrainVec} keeps. A standalone `brain.db` or a store needing
+ * its legacy rebuild answers false, as does any doubt: the bind then takes the
+ * leased path unchanged. Read-only; never throws.
+ *
+ * @param nativeDb - The project `cleo.db` connection.
+ * @returns True when the brain schema needs no work.
+ * @task T14210
+ */
+export function brainSchemaAtHead(nativeDb: DatabaseSync): boolean {
+  try {
+    return (
+      tableExists(nativeDb, 'brain_decisions') &&
+      !brainTablesAreConsolidatedShape(nativeDb) &&
+      lineageFullyJournaled(nativeDb, resolveBrainMigrationsFolder()) &&
+      twinTablesCurrent(nativeDb) &&
+      brainSchemaVersionSeeded(nativeDb) &&
+      // The same load establish runs; loading sqlite-vec again is a no-op.
+      (!loadSqliteVecExtension(nativeDb) || brainEmbeddingsShape(nativeDb) === 'tagged')
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -471,59 +579,37 @@ export async function bindBrainDomain(
   const { assertTestEnv } = await import('./data-accessor.js');
   assertTestEnv(getBrainDbPath(cwd));
 
-  return bindProjectDomain('brain', cwd, (nativeDb, store) => {
-    // Load the sqlite-vec extension for vector similarity search (T5157). The
-    // dual-scope handle is opened with `allowExtension: true`, so loading is
-    // permitted. Non-fatal if unavailable — vec0 tables simply won't be created.
-    const vecLoaded = loadBrainVecExtension(nativeDb);
+  return bindProjectDomain(
+    'brain',
+    cwd,
+    (nativeDb, store) => {
+      // Load the sqlite-vec extension for vector similarity search (T5157). The
+      // dual-scope handle is opened with `allowExtension: true`, so loading is
+      // permitted. Non-fatal if unavailable — vec0 tables simply won't be created.
+      const vecLoaded = loadSqliteVecExtension(nativeDb);
 
-    // Wrap the native handle with the legacy brain-schema drizzle instance so
-    // existing callers (brainSchema.* queries) continue to work unchanged.
-    const drizzle = loadNodeSqliteDrizzle()({ client: nativeDb });
+      const drizzle = establishBrainSchema(nativeDb, store.dbPath);
 
-    // Reconcile the LEGACY brain-domain schema inside the consolidated cleo.db.
-    // Since T11647 the consolidated `cleo.db` migration already creates every
-    // `brain_*` table in the LEGACY RUNTIME shape (epoch-ms integer timestamps,
-    // no SQL CHECK constraints — the exodus target was aligned to the runtime
-    // shape in `cleo-shared/brain.ts`). So this is now a no-op reconcile: it
-    // marks the `drizzle-brain` lineage applied and skips the migrate, leaving
-    // any exodus-migrated brain rows intact. The legacy standalone-`brain.db`
-    // path (DB with no consolidated brain tables) still runs the full
-    // `drizzle-brain` migrate. The pre-T11647 DROP+recreate path is retained as
-    // a defensive fallback for any DB still carrying the old consolidated shape.
-    // (T11522 · T11647)
-    establishLegacyBrainSchema(nativeDb, drizzle, store.dbPath);
+      // Create the vec0 virtual table for embeddings if the extension is loaded
+      // (T5157). Must run after migrations so the schema is consistent.
+      if (vecLoaded) {
+        initializeBrainVec(nativeDb);
+      }
 
-    // T12535: bring the prefixed twins (brain_sticky_tags among them) up to
-    // date with their bare tables before the accessor reads them. A no-op when
-    // the tasks bind already did it in this open.
-    collapseTwinTables(nativeDb, store.dbPath, { onFailure: 'degrade' });
-
-    // Create the vec0 virtual table for embeddings if the extension is loaded
-    // (T5157). Must run after migrations so the schema is consistent.
-    if (vecLoaded) {
-      initializeBrainVec(nativeDb);
-    }
-
-    // Seed schema version for new databases (no-op if already set).
-    nativeDb
-      .prepare(
-        `INSERT OR IGNORE INTO brain_schema_meta (key, value) VALUES ('schemaVersion', '${BRAIN_SCHEMA_VERSION}')`,
-      )
-      .run();
-
-    // Wire the default embedding provider when vec is loaded and embedding is
-    // enabled. Best-effort, async, never blocks DB access. (T539)
-    if (vecLoaded) {
-      setImmediate(() => {
-        initEmbeddingProvider(cwd).catch(() => {
-          // Non-fatal — embedding will be unavailable until next startup.
+      // Wire the default embedding provider when vec is loaded and embedding is
+      // enabled. Best-effort, async, never blocks DB access. (T539)
+      if (vecLoaded) {
+        setImmediate(() => {
+          initEmbeddingProvider(cwd).catch(() => {
+            // Non-fatal — embedding will be unavailable until next startup.
+          });
         });
-      });
-    }
+      }
 
-    return { drizzle, vecLoaded };
-  });
+      return { drizzle, vecLoaded };
+    },
+    brainSchemaAtHead,
+  );
 }
 
 /**
@@ -567,6 +653,106 @@ export function resetBrainDbState(): void {
  */
 export function getBrainNativeDb(cwd?: string): DatabaseSync | null {
   return boundProjectNative('brain', cwd);
+}
+
+/**
+ * Fail `E_BRAIN_STORE_MISSING` when the named project has no store, without
+ * opening or creating one.
+ *
+ * Opening a store that does not exist creates an empty one, after which every
+ * step reports "nothing to do". Multi-step background entries (brain
+ * maintenance, consolidation, the dream trigger, the sentient tick) call this
+ * once before their first step, so a missing store fails before any step can
+ * create it.
+ *
+ * A project with no `cleo.db` passes only when opening it would migrate its
+ * legacy store files (`tasks.db`, `brain.db`, `conduit.db`): exodus-on-open's
+ * own gate (`assessLegacyMigrationGate`) says `pending`. Legacy files that hold
+ * no copyable rows, or a completion marker that seals the scope, would leave
+ * the open an empty store, so those are refused like no store at all; a marker
+ * beside legacy files that still hold rows names the reconcile remedy.
+ *
+ * @param projectRoot - Absolute path of the project whose store is probed.
+ * @throws {CleoError} `E_BRAIN_STORE_MISSING` (exit 4) naming the project and
+ *   the store path when opening it would not find or migrate a store, or when
+ *   `projectRoot` resolves to no CLEO project at all.
+ *
+ * @task T14748
+ */
+export async function assertProjectBrainStore(projectRoot: string): Promise<void> {
+  // A root that resolves to no project at all has no store either: name the
+  // root it was given instead of failing project resolution's generic error.
+  if (tryResolveCleoDir(projectRoot) === null) {
+    // @sync-invariant none:local-only no store handle, so nothing is read or written
+    throw brainStoreMissing(projectRoot, join(projectRoot, '.cleo', 'cleo.db'));
+  }
+  const dbPath = getBrainDbPath(projectRoot);
+  if (existsSync(dbPath)) return;
+  // A legacy-only project the open would migrate has a store; refusing it, or
+  // creating an empty cleo.db beside it, would strand its data.
+  const { assessLegacyMigrationGate } = await import('./exodus/on-open.js');
+  const gate = await assessLegacyMigrationGate('project', projectRoot, dbPath);
+  if (gate.kind === 'pending') return;
+  const stranded = gate.kind === 'sealed' ? gate.stranded : [];
+  // @sync-invariant none:local-only no store handle, so nothing is read or written
+  throw brainStoreMissing(projectRoot, dbPath, stranded);
+}
+
+/**
+ * Open the brain store of the named project and return its native handle, or
+ * fail naming the project.
+ *
+ * For background callers that act on a project they were handed (the sentient
+ * tick, brain maintenance, the dream cycle, usage tracking). The ambient
+ * lookup is null, or another project's store, when more than one project is
+ * open (the daemon), and opening a store that does not exist creates an empty
+ * one, so either way the caller would report "nothing to do". This refuses
+ * instead (see {@link assertProjectBrainStore}), and the caller records the
+ * failure against the project.
+ *
+ * @param projectRoot - Absolute path of the project whose store is opened.
+ * @returns The live native handle of that project's brain store.
+ * @throws {CleoError} `E_BRAIN_STORE_MISSING` (exit 4) when the project has no
+ *   store, or its store could not be bound.
+ *
+ * @task T14748
+ */
+export async function openProjectBrainNativeDb(projectRoot: string): Promise<DatabaseSync> {
+  await assertProjectBrainStore(projectRoot);
+  await getBrainDb(projectRoot);
+  const nativeDb = getBrainNativeDb(projectRoot);
+  if (nativeDb) return nativeDb;
+  // @sync-invariant none:local-only no store handle, so nothing is read or written
+  throw brainStoreMissing(projectRoot, getBrainDbPath(projectRoot));
+}
+
+/**
+ * Build the `E_BRAIN_STORE_MISSING` refusal for {@link assertProjectBrainStore}.
+ * `stranded` names legacy sources that hold rows behind a completion marker:
+ * their remedy is the reconcile, never a restore or an empty store.
+ */
+function brainStoreMissing(
+  projectRoot: string,
+  dbPath: string,
+  stranded: readonly string[] = [],
+): CleoError {
+  // @sync-invariant none:local-only no store handle, so nothing is read or written
+  // The message leads with the code: background callers record only it.
+  return new CleoError(
+    ExitCode.NOT_FOUND,
+    stranded.length > 0
+      ? `E_BRAIN_STORE_MISSING: no brain store for project ${projectRoot} (${dbPath}); its exodus completion marker is set while legacy ${stranded.join(', ')} still hold rows`
+      : `E_BRAIN_STORE_MISSING: no brain store for project ${projectRoot} (${dbPath})`,
+    {
+      codeName: 'E_BRAIN_STORE_MISSING',
+      fix:
+        stranded.length > 0
+          ? `In ${projectRoot}: cleo doctor superseded-store --reconcile --dry-run, then --reconcile, to copy the legacy rows in`
+          : `In ${projectRoot}: restore its store with cleo restore backup --id <id> ` +
+            '(ids from cleo backup list), or create an empty one with cleo init. If the ' +
+            'project moved or was removed, unregister it: cleo nexus projects clean --orphans --dry-run',
+    },
+  );
 }
 
 export type { NodeSQLiteDatabase };

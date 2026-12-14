@@ -13,11 +13,24 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AcceptanceGate, AcceptanceItem, TransactionAccessor } from '@cleocode/contracts';
 import { acceptanceGateSchema } from '@cleocode/contracts/acceptance-gate-schema.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { CleoError } from '../errors.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { enforceAcceptanceImmutability } from './ac-immutability.js';
-import { acItemToText, applyAcPlan, planAcUpdate, replaceAcRowPlan } from './ac-table.js';
+import { enforceAcceptanceImmutability, recordAcceptanceMove } from './ac-immutability.js';
+import {
+  acItemToText,
+  applyAcPlan,
+  buildAcRowId,
+  convertGateTextRowsPlan,
+  directTextSourceKey,
+  planAcUpdate,
+  replaceAcRowPlan,
+} from './ac-table.js';
+import { isTypedGateJson } from './acceptance-input.js';
+import { commandGateCmdProblem } from './command-gate-cmd.js';
+import { joinCommandLine, splitCommandLine } from './command-line.js';
+import { minCountReporterProblem } from './test-report-counts.js';
 
 // ─── Heuristic regex patterns ─────────────────────────────────────────────────
 
@@ -96,6 +109,15 @@ async function persistAcceptanceProjection(
  *
  * @internal
  */
+/** Split prose into a gate's argv (T14155), or null when it needs a shell. */
+function splitCommandWords(raw: string): string[] | null {
+  try {
+    return splitCommandLine(raw);
+  } catch {
+    return null;
+  }
+}
+
 function heuristicClassify(text: string, reqId: string): MigrationProposal['proposed'] {
   const t = text.trim();
 
@@ -153,11 +175,13 @@ function heuristicClassify(text: string, reqId: string): MigrationProposal['prop
   // command returns exit 0
   const exitMatch = t.match(RE_EXIT_ZERO);
   if (exitMatch) {
-    const cmd = (exitMatch[1] ?? exitMatch[2] ?? '').trim();
+    const words = splitCommandWords((exitMatch[1] ?? exitMatch[2] ?? '').trim());
+    const [cmd, ...args] = words ?? [];
     if (cmd) {
       return {
         kind: 'command',
         cmd,
+        ...(args.length > 0 ? { args } : {}),
         exitCode: 0,
         description: t,
         req: reqId,
@@ -212,6 +236,8 @@ export async function reqAdd(
   accessor?: DataAccessor,
 ): Promise<{ task: { id: string; acceptance: AcceptanceItem[] } }> {
   const validated = validateGate(gate);
+  refuseArgsInCmd(validated, projectRoot);
+  refuseUncountableMinCount(validated);
   const acc = accessor ?? (await getTaskAccessor(projectRoot));
   return acc.transaction(async (tx) => {
     const task = await loadTask(acc, taskId);
@@ -302,6 +328,8 @@ export async function reqReplace(
     );
   }
   const validated = validateGate({ ...gate, req: reqId });
+  refuseArgsInCmd(validated, projectRoot);
+  refuseUncountableMinCount(validated);
   const acc = options.accessor ?? (await getTaskAccessor(projectRoot));
   return acc.transaction(async (tx) => {
     const task = await loadTask(acc, taskId);
@@ -363,6 +391,198 @@ export async function reqReplace(
       index,
       superseded,
       changed: true,
+    };
+  });
+}
+
+/** Result of {@link reqMove}. */
+export interface ReqMoveResult {
+  /** Where the criterion was: its task, `AC<n>` alias and row id. */
+  from: { taskId: string; criterion: string; acId: string };
+  /** Where it is now: its new task, its next `AC<n>` there and its row id. */
+  to: { taskId: string; criterion: string; acId: string };
+  /** The criterion's uid (T12341), kept across the move; its history joins on it. */
+  uid: string | null;
+}
+
+/**
+ * Move one acceptance criterion to another task (T14200, `cleo req move`).
+ *
+ * @remarks
+ * The target gains the criterion as its next `AC<n>`. The criterion keeps its
+ * uid (and birth fingerprint), the identity its history rows join on; its row
+ * id is re-derived for the target task as a task rename does (T12799), so the
+ * source can never collide with it by re-adding the same text. The source
+ * records the move as an AC history row (reason `move`) instead of a removal,
+ * and the acceptance lock audits it as `change: 'move'`, moved rather than
+ * weakened, so no reason is needed; for the target it is a pure append. One
+ * `ac_moved` audit row is written on each task naming the criterion, both
+ * tasks and the actor.
+ *
+ * Refused: a done, cancelled or archived task on either side; a criterion
+ * with recorded evidence bindings (it is proven where it stands); a
+ * child-task projection; a criterion the target already has (same text or
+ * REQ-ID).
+ *
+ * @param projectRoot - Absolute path to the project root.
+ * @param taskId - The task the criterion leaves.
+ * @param criterion - Its `AC<n>` alias on that task.
+ * @param toTaskId - The task that gains it.
+ * @param options - `accessor` for tests.
+ * @returns Both locations and the kept uid.
+ * @throws CleoError E_NOT_FOUND for an unknown task or criterion, E_VALIDATION
+ *   for any refusal above.
+ * @task T14200
+ */
+export async function reqMove(
+  projectRoot: string,
+  taskId: string,
+  criterion: string,
+  toTaskId: string,
+  options: { accessor?: DataAccessor } = {},
+): Promise<ReqMoveResult> {
+  const alias = criterion.trim().toUpperCase();
+  const ordinal = /^AC([1-9]\d*)$/.exec(alias)?.[1];
+  if (ordinal === undefined)
+    // @sync-invariant none:input-shape a malformed criterion alias is refused before any read; nothing is written
+    throw new CleoError(ExitCode.VALIDATION_ERROR, `"${criterion}" is not an AC<n> alias`, {
+      fix: `cleo show ${taskId} --full  # list its criteria`,
+    });
+  if (toTaskId === taskId)
+    // @sync-invariant none:input-shape a move onto the same task is refused before any read; nothing is written
+    throw new CleoError(ExitCode.VALIDATION_ERROR, `${alias} is already on ${taskId}`);
+  const acc = options.accessor ?? (await getTaskAccessor(projectRoot));
+  return acc.transaction(async (tx) => {
+    const source = await loadTask(acc, taskId);
+    const target = await loadTask(acc, toTaskId);
+    for (const task of [source, target])
+      if (TERMINAL_TASK_STATUSES.has(task.status))
+        // @sync-invariant none:input-shape a criterion moves only between open tasks; nothing is written
+        throw new CleoError(
+          ExitCode.VALIDATION_ERROR,
+          `${task.id} is ${task.status}; a criterion moves only between open tasks`,
+        );
+    const rows = [...(await tx.getAcRows(taskId))].sort((a, b) => a.ordinal - b.ordinal);
+    const index = rows.findIndex((r) => r.ordinal === Number(ordinal));
+    const row = rows[index];
+    const acceptance = (source.acceptance ?? []) as AcceptanceItem[];
+    const item = acceptance[index];
+    if (!row || item === undefined)
+      // @sync-invariant none:input-shape an unknown criterion is refused before any write; nothing is written
+      throw new CleoError(ExitCode.NOT_FOUND, `${taskId} has no ${alias}`, {
+        fix: `cleo show ${taskId} --full  # list its criteria`,
+      });
+    if (row.kind === 'child_task' || acItemToText(item) !== row.text)
+      // @sync-invariant none:input-shape a child projection or an unmatched row is refused before any write
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        row.kind === 'child_task'
+          ? `${taskId} ${alias} projects child ${row.targetTaskId}; it follows that child, not a move`
+          : `${taskId} ${alias} does not match its stored row; refusing to move it`,
+        { fix: `cleo show ${taskId} --full` },
+      );
+    const bindings = await tx.getAcBindings([row.id]);
+    if (bindings.length > 0)
+      // @sync-invariant none:input-shape a criterion with evidence stays where its evidence was recorded; nothing is written
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `${taskId} ${alias} has ${bindings.length} recorded evidence binding(s); a proven criterion stays on the task it was proven for`,
+        { fix: `cleo verify ${taskId} --explain  # see the evidence bound to ${alias}` },
+      );
+    const targetAcceptance = (target.acceptance ?? []) as AcceptanceItem[];
+    const req = typeof item === 'object' ? item.req : undefined;
+    if (
+      targetAcceptance.some(
+        (other) =>
+          acItemToText(other) === row.text ||
+          (req !== undefined && typeof other === 'object' && other.req === req),
+      )
+    )
+      // @sync-invariant none:input-shape a criterion the target already carries is refused before any write
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `${toTaskId} already has ${taskId} ${alias}${req ? ` (REQ-ID ${req})` : ''}`,
+      );
+
+    const targetRows = await tx.getAcRows(toTaskId);
+    const nextOrdinal = targetRows.reduce((m, r) => (r.ordinal > m ? r.ordinal : m), 0) + 1;
+    const sourceKey =
+      row.kind === 'text' ? directTextSourceKey(nextOrdinal, row.text) : row.sourceKey;
+    const toAcId = buildAcRowId(toTaskId, row.kind === 'text' ? row.text : sourceKey);
+    const toCriterion = `AC${nextOrdinal}`;
+    const nextSource = acceptance.filter((_, i) => i !== index);
+    const nextTarget = [...targetAcceptance, item];
+    // The target only gains a criterion: a pure append, audited without a reason.
+    enforceAcceptanceImmutability({
+      task: target,
+      newAcceptance: nextTarget,
+      reason: undefined,
+      projectRoot,
+    });
+    recordAcceptanceMove({
+      task: source,
+      newAcceptance: nextSource,
+      reason: `moved ${alias} to ${toTaskId} as ${toCriterion}`,
+      projectRoot,
+    });
+
+    const now = new Date().toISOString();
+    await tx.appendAcHistory([
+      { acId: row.id, acUid: row.uid ?? null, previousText: row.text, reason: 'move' },
+    ]);
+    await tx.deleteAcRowsByIds(taskId, [row.id]);
+    await tx.insertAcRows([
+      {
+        id: toAcId,
+        taskId: toTaskId,
+        ordinal: nextOrdinal,
+        text: row.text,
+        kind: row.kind,
+        sourceKey,
+        targetTaskId: row.targetTaskId,
+        projection: row.projection,
+        contentHash: row.contentHash,
+        ...(row.uid ? { uid: row.uid, ...(row.birthFp ? { birthFp: row.birthFp } : {}) } : {}),
+      },
+    ]);
+    await tx.updateTaskFields(taskId, {
+      acceptanceJson: JSON.stringify(nextSource),
+      updatedAt: now,
+    });
+    await tx.updateTaskFields(toTaskId, {
+      acceptanceJson: JSON.stringify(nextTarget),
+      updatedAt: now,
+    });
+    const actor = process.env['CLEO_AGENT_ID'] ?? 'cleo';
+    const details = {
+      criterion: alias,
+      fromTaskId: taskId,
+      toTaskId,
+      toCriterion,
+      acUid: row.uid ?? null,
+      fromAcId: row.id,
+      toAcId,
+    };
+    await tx.appendLog({
+      timestamp: now,
+      action: 'ac_moved',
+      taskId,
+      actor,
+      details,
+      before: { item },
+    });
+    await tx.appendLog({
+      timestamp: now,
+      action: 'ac_moved',
+      taskId: toTaskId,
+      actor,
+      details,
+      after: { item },
+    });
+    return {
+      from: { taskId, criterion: alias, acId: row.id },
+      to: { taskId: toTaskId, criterion: toCriterion, acId: toAcId },
+      uid: row.uid ?? null,
     };
   });
 }
@@ -505,6 +725,154 @@ export async function reqMigrate(
   return apply ? acc.transaction(migrate) : migrate();
 }
 
+/** One text criterion holding a typed gate's JSON, found by {@link reqConvertGateText}. */
+export interface GateTextConversion {
+  /** Zero-based index in the task's acceptance array. */
+  index: number;
+  /** The stored text criterion. */
+  original: string;
+  /** The validated gate it converts to; null when it cannot be converted. */
+  gate: AcceptanceGate | null;
+  /** Why the criterion cannot be converted; null when it can. */
+  problem: string | null;
+}
+
+/** Result of {@link reqConvertGateText}. */
+export interface GateTextConversionResult {
+  /** The task inspected. */
+  taskId: string;
+  /** Every gate-JSON text criterion on the task. */
+  conversions: GateTextConversion[];
+  /** Criteria converted to typed gates (0 without `apply`). */
+  applied: number;
+}
+
+/**
+ * Convert text criteria stored as a typed gate's JSON into the typed gate
+ * (T14635).
+ *
+ * @remarks
+ * Before T12292, `cleo add --acceptance '<gate-json>'` stored the gate as prose,
+ * which carries no gate meaning; writes now refuse that input, so `cleo
+ * decompose` refuses such a task. This parses each such criterion through the
+ * same checks as `cleo req add` (schema, command shape, countable `minCount`,
+ * a REQ-ID unique on the task) and, with `apply`, replaces it in place: the
+ * criterion keeps its position, ordinal and uid, and the old text is kept in
+ * the AC history (reason `convert`). Criteria that fail a check are reported
+ * with the problem and left as they are, and so is a row with evidence
+ * bindings but no uid, whose bindings the conversion could not carry.
+ *
+ * The rewrite is an acceptance change: in a locked pipeline stage it needs
+ * `reason`, exactly as `cleo update --acceptance` does, and it is audited in
+ * `.cleo/audit/ac-changes.jsonl`. Terminal tasks are refused. The task audit
+ * row carries a receipt per criterion (old text, new gate) for reversal.
+ *
+ * @param projectRoot - Absolute path to the project root.
+ * @param taskId - Task to inspect.
+ * @param apply - When true, writes the conversions in one transaction.
+ * @param options - `reason` for a locked stage; `accessor` for tests.
+ * @returns Every gate-JSON text criterion and how many were converted.
+ * @throws CleoError E_NOT_FOUND for an unknown task; E_VALIDATION for a
+ *   terminal task on apply or when the AC rows do not project the acceptance
+ *   array; AC_LOCKED in a locked stage without `reason` (nothing is written).
+ * @example
+ * ```typescript
+ * const preview = await reqConvertGateText(root, 'T42', false);
+ * if (preview.conversions.every((c) => c.gate)) await reqConvertGateText(root, 'T42', true);
+ * ```
+ * @task T14635
+ */
+export async function reqConvertGateText(
+  projectRoot: string,
+  taskId: string,
+  apply: boolean,
+  options: { reason?: string; accessor?: DataAccessor } = {},
+): Promise<GateTextConversionResult> {
+  const acc = options.accessor ?? (await getTaskAccessor(projectRoot));
+  const convert = async (tx?: TransactionAccessor): Promise<GateTextConversionResult> => {
+    const task = await loadTask(acc, taskId);
+    const acceptance = (task.acceptance ?? []) as AcceptanceItem[];
+    const rows = [...(await (tx ?? acc).getAcRows(taskId))].sort((a, b) => a.ordinal - b.ordinal);
+    const usedRequirements = new Set(
+      acceptance.flatMap((item) => (typeof item === 'object' && item.req ? [item.req] : [])),
+    );
+    const conversions: GateTextConversion[] = [];
+    for (const [index, item] of acceptance.entries()) {
+      if (typeof item !== 'string' || !isTypedGateJson(item.trim())) continue;
+      const refuse = (problem: string): void => {
+        conversions.push({ index, original: item, gate: null, problem });
+      };
+      try {
+        const gate = parseGateJson(item.trim());
+        refuseArgsInCmd(gate, projectRoot);
+        refuseUncountableMinCount(gate);
+        if (gate.req && usedRequirements.has(gate.req)) {
+          refuse(`REQ-ID "${gate.req}" already exists on task ${taskId}`);
+          continue;
+        }
+        const row = rows[index];
+        if (row && !row.uid && (await (tx ?? acc).getAcBindings([row.id])).length > 0) {
+          refuse(
+            `AC${row.ordinal} has evidence bindings but no uid, so converting it would drop them`,
+          );
+          continue;
+        }
+        if (gate.req) usedRequirements.add(gate.req);
+        conversions.push({ index, original: item, gate, problem: null });
+      } catch (err) {
+        if (!(err instanceof CleoError)) throw err;
+        refuse(err.message);
+      }
+    }
+    const convertible = new Map(
+      conversions.flatMap((c) =>
+        c.gate ? [[c.index, { original: c.original, gate: c.gate }]] : [],
+      ),
+    );
+    if (!tx || convertible.size === 0) return { taskId, conversions, applied: 0 };
+
+    if (TERMINAL_TASK_STATUSES.has(task.status))
+      // @sync-invariant none:input-shape a terminal task's acceptance is never rewritten; nothing is written
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `${taskId} is ${task.status}; its acceptance is not rewritten`,
+        { fix: `cleo show ${taskId} --full  # a terminal task keeps the criteria it closed with` },
+      );
+    const updated = acceptance.map((item, i) => convertible.get(i)?.gate ?? item);
+    // Same guard as `cleo update --acceptance`: a locked stage needs a reason.
+    const authorization = enforceAcceptanceImmutability({
+      task,
+      newAcceptance: updated,
+      reason: options.reason,
+      projectRoot,
+    });
+    const now = new Date().toISOString();
+    await tx.updateTaskFields(taskId, { acceptanceJson: JSON.stringify(updated), updatedAt: now });
+    await applyAcPlan(tx, taskId, convertGateTextRowsPlan(taskId, rows, convertible));
+    await tx.appendLog({
+      timestamp: now,
+      action: 'req_gate_text_converted',
+      taskId,
+      actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+      details: {
+        receipts: [...convertible].map(([index, { original, gate }]) => ({
+          taskId,
+          criterion: `AC${rows[index]?.ordinal ?? index + 1}`,
+          acId: rows[index]?.id ?? null,
+          oldText: original,
+          newGate: gate,
+        })),
+        ...(options.reason?.trim() ? { reason: options.reason.trim() } : {}),
+        ...(authorization ? { acceptanceOverride: { ...authorization, status: 'committed' } } : {}),
+      },
+      before: { acceptance },
+      after: { acceptance: updated },
+    });
+    return { taskId, conversions, applied: convertible.size };
+  };
+  return apply ? acc.transaction(convert) : convert();
+}
+
 /**
  * Validate a raw JSON string against the `acceptanceGateSchema` Zod schema.
  *
@@ -538,6 +906,33 @@ export function parseGateJson(raw: string): AcceptanceGate {
   }
 
   return validateGate(parsed);
+}
+
+/**
+ * Refuse a written command gate whose `cmd` carries its arguments (T14155).
+ * Only writes call this: parsing and running a stored gate never refuse here.
+ */
+function refuseArgsInCmd(gate: AcceptanceGate, projectRoot: string): void {
+  const problem = commandGateCmdProblem(gate, projectRoot);
+  if (problem === null) return;
+  // @sync-invariant none:input-shape a command gate whose cmd carries arguments is refused before any write
+  throw new CleoError(ExitCode.VALIDATION_ERROR, problem, {
+    fix: 'Put the executable alone in "cmd" and each argument in "args", e.g. {"kind":"command","cmd":"node","args":["-e","0"]}',
+  });
+}
+
+/**
+ * Refuse a written `minCount` test gate whose command prints no report
+ * `cleo verify --run` can count (T14526), naming the corrected gate. Only writes
+ * call this; the gate is never changed on the caller's behalf.
+ */
+function refuseUncountableMinCount(gate: AcceptanceGate): void {
+  const found = minCountReporterProblem(gate);
+  if (found === null) return;
+  // @sync-invariant none:input-shape a minCount test gate with no countable reporter is refused before any write
+  throw new CleoError(ExitCode.VALIDATION_ERROR, found.problem, {
+    fix: `Use the gate with the reporter flag added: ${joinCommandLine(['--gate', JSON.stringify(found.correctedGate)])}`,
+  });
 }
 
 /** Validate the canonical schema without silently dropping unsupported gate fields. */

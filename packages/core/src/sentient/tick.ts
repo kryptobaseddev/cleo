@@ -466,7 +466,10 @@ async function defaultPickTask(
   // Lazy import so unit tests that inject `pickTask` never trigger the SDK
   // load (which pulls in the full @cleocode/core graph).
   const { Cleo } = await import('@cleocode/core/sdk');
-  const { getReadyTasks } = await import('@cleocode/core/tasks');
+  const { getReadyTasks, loadReadinessDependencyLookup } = await import(
+    '../tasks/dependency-check.js'
+  );
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
   // graph-ops is an intra-package import (not part of the @cleocode/core/tasks barrel).
   const { computeDependencyWaves } = await import('../tasks/graph-ops.js');
   const { collectionOf } = await import('../tasks/collection.js');
@@ -483,7 +486,6 @@ async function defaultPickTask(
     // Saga scope: resolve member epic IDs via parent_id containment (T10638).
     // Lazy import keeps the happy-path test surface tight.
     const { resolveSagaMemberIds } = await import('../sagas/storage.js');
-    const { getTaskAccessor } = await import('../store/data-accessor.js');
     const accessor = await getTaskAccessor(projectRoot);
     try {
       const memberIds = await resolveSagaMemberIds(accessor, scope.sagaId);
@@ -526,7 +528,9 @@ async function defaultPickTask(
 
   if (candidates.length === 0) return null;
 
-  const ready = getReadyTasks(candidates);
+  const accessor = await getTaskAccessor(projectRoot);
+  const dependencyLookup = await loadReadinessDependencyLookup(candidates, accessor);
+  const ready = getReadyTasks(candidates, dependencyLookup);
   if (ready.length === 0) return null;
 
   // Dependency-wave ordering: wave 0 (no unmet deps) is picked first.
@@ -724,7 +728,7 @@ async function maybeTriggerDream(
   const dreamer =
     opts.checkAndDream ??
     (async (root: string, dreamerOpts?: { volumeThreshold?: number; inline?: boolean }) => {
-      const { checkAndDream } = await import('@cleocode/core/internal');
+      const { checkAndDream } = await import('../memory/dream-cycle.js');
       return checkAndDream(root, dreamerOpts);
     });
 
@@ -1295,9 +1299,26 @@ async function maybeTriggerDreamCycleScan(
  * they never affect the tick outcome.
  *
  * @param options - Tick options
+ * A project with no brain store does not tick: the outcome is `error` with
+ * the `E_BRAIN_STORE_MISSING` refusal as its detail, every tick, and nothing
+ * opens (creates) the store (T14748).
+ *
  * @returns The tick outcome (or an `error` outcome if the tick itself threw).
  */
 export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
+  // T14748: a project with no store does not tick. Probed every tick, before
+  // anything opens cleo.db: the task picker would create an empty store, and
+  // every later tick would read an empty queue instead of the missing store.
+  const { assertProjectBrainStore } = await import('../store/memory-sqlite.js');
+  try {
+    await assertProjectBrainStore(options.projectRoot);
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    const { getLogger } = await import('../logger.js');
+    getLogger('sentient').warn({ projectRoot: options.projectRoot, error }, 'tick refused');
+    return { kind: 'error', taskId: null, detail: error };
+  }
+
   // T12001 (Never-OOM AC3): the whole tick — pick + spawn + the background
   // dream / deriver / hygiene / drift / worktree-prune scans — is db-heavy.
   // Gate the interval through the governor's `db-heavy` class; under memory
@@ -1356,13 +1377,35 @@ export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
     Promise.resolve()
       .then(async () => {
         try {
+          // T14748: THIS project's store (safeRunTick refused a missing one).
+          const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
+          const db = await openProjectBrainNativeDb(options.projectRoot);
           const { hasQueuePending } = await import('../deriver/status.js');
-          if (hasQueuePending()) {
+          if (hasQueuePending({ db })) {
             const { runDeriverBatch: _runDeriverBatch } = await import('../deriver/consumer.js');
-            await _runDeriverBatch(options.projectRoot);
+            await _runDeriverBatch(options.projectRoot, { db });
           }
-        } catch {
-          // Deriver is best-effort: log nothing, never block.
+        } catch (err) {
+          // Deriver is best-effort and never blocks the tick, but a failure
+          // (e.g. E_BRAIN_STORE_MISSING) is recorded, not read as an empty queue:
+          // in the log (the daemon has no warning collector) and as a warning.
+          const error = err instanceof Error ? err.message : String(err);
+          const { getLogger } = await import('../logger.js');
+          getLogger('sentient').warn(
+            { projectRoot: options.projectRoot, error },
+            'deriver batch failed',
+          );
+          pushWarning({
+            // @sync-invariant none:local-only the warning reports a background deriver batch that did not run; nothing is rejected
+            code: 'W_DERIVER_BATCH_FAILED',
+            message: 'sentient/tick: deriver batch failed',
+            severity: 'warn',
+            context: {
+              source: 'sentient/tick',
+              projectRoot: options.projectRoot,
+              error,
+            },
+          });
         }
       })
       .catch(() => {
@@ -1416,18 +1459,14 @@ export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
       .then(async () => {
         try {
           const { pruneWorktreesForProject } = await import('./worktree-dispatch.js');
-          // Query the task database for active task IDs so we don't prune
-          // worktrees that belong to in-flight tasks. An empty set would
-          // delete ALL worktrees — catastrophic for active agents.
-          const { Cleo } = await import('@cleocode/core/sdk');
-          const cleo = await Cleo.init(options.projectRoot);
-          const activeResult = (await cleo.tasks.find({ status: 'active', limit: 500 })) as {
-            success?: boolean;
-            data?: { tasks?: Array<{ id: string }> };
-          };
-          const activeTasks = activeResult?.data?.tasks ?? [];
-          const activeTaskIds = new Set(activeTasks.map((t) => t.id));
-          pruneWorktreesForProject(options.projectRoot, activeTaskIds);
+          // T14268: keep the worktree of every task in progress: a live claim
+          // lease, or a session's focus (a lease that lapsed mid-run). An empty
+          // set would delete ALL worktrees — catastrophic for active agents.
+          const { inProgressTaskIds } = await import('../task-work/claims.js');
+          pruneWorktreesForProject(
+            options.projectRoot,
+            await inProgressTaskIds(options.projectRoot),
+          );
         } catch {
           // Prune is best-effort: log nothing, never block.
         }

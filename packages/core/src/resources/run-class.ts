@@ -225,6 +225,52 @@ function base(token: string): string {
   return token.split('/').pop() ?? token;
 }
 
+/**
+ * A package manager's own entrypoint script (T14090): corepack's cached
+ * `pnpm.cjs`, npm's `npm-cli.js`, yarn's `yarn.js` or a Berry release
+ * `yarn-4.5.0.cjs`. Run through `node` by path, it is that package manager.
+ */
+const PACKAGE_MANAGER_SCRIPTS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^pnpm\.[cm]?js$/, 'pnpm'],
+  [/^npm-cli\.js$/, 'npm'],
+  [/^yarn(-[\d.]+)?\.[cm]?js$/, 'yarn'],
+];
+
+/**
+ * The package manager a script is the entrypoint of, or `null` (T14090).
+ *
+ * @param script - A script path, as `node` was given it.
+ * @returns `pnpm`, `npm` or `yarn`, or `null` for any other script.
+ *
+ * @example
+ * ```ts
+ * packageManagerOfScript('/home/u/.cache/node/corepack/v1/pnpm/10.34.5/bin/pnpm.cjs'); // 'pnpm'
+ * packageManagerOfScript('scripts/gen.mjs');                                          // null
+ * ```
+ */
+export function packageManagerOfScript(script: string): string | null {
+  const name = base(script);
+  return PACKAGE_MANAGER_SCRIPTS.find(([pattern]) => pattern.test(name))?.[1] ?? null;
+}
+
+/**
+ * `node [node flags] <package-manager entrypoint> <args>` as the package
+ * manager itself (T14090): `[pm, ...args]`, or `null` when `node` runs
+ * anything else. A package manager launched through `node` by path (a
+ * corepack cache, `npm-cli.js`) then takes the same install and scoped-build
+ * paths as the bare command.
+ *
+ * @param words - The command from `node` on (leading wrappers already skipped).
+ */
+function asPackageManager(words: readonly string[]): string[] | null {
+  if (!/^node(js)?$/.test(base(words[0] ?? ''))) return null;
+  let i = 1;
+  while (i < words.length && (words[i] as string).startsWith('-')) i++;
+  const script = words[i];
+  const pm = script === undefined ? null : packageManagerOfScript(script);
+  return pm === null ? null : [pm, ...words.slice(i + 1)];
+}
+
 /** What an argv runs: its tool, or a package manager's script / exec target. */
 export interface CommandTarget {
   /** The program that runs the work (`vitest`, `tsc`, `cargo`, or the pm). */
@@ -272,8 +318,10 @@ export function commandTarget(argv: readonly string[]): CommandTarget {
     }
     break;
   }
-  const first = base(argv[i] ?? '');
-  const after = argv.slice(i + 1);
+  // T14090: `node <path>/pnpm.cjs install` is `pnpm install`.
+  const viaNode = asPackageManager(argv.slice(i));
+  const first = viaNode !== null ? (viaNode[0] as string) : base(argv[i] ?? '');
+  const after = viaNode !== null ? viaNode.slice(1) : argv.slice(i + 1);
 
   if (EXEC_RUNNERS.test(first)) {
     // `npx -p pkg cmd`, `npx --package=pkg cmd`: skip value-taking flags.
@@ -1157,6 +1205,49 @@ function isCleoCommand(t: CommandTarget): boolean {
 }
 
 /**
+ * Why a run executes tests on wall-clock deadlines, so it must never be
+ * SIGSTOPped (T14093), or `null`. A test's timeout keeps counting while the
+ * process is stopped, so a pause longer than one (axiom-qa: a hooked push
+ * paused 542 s against 60 s vitest timeouts) turns into a false failure. Such
+ * a run is queued under pressure instead, as `--no-pause` runs are (T14075).
+ *
+ * Covers the `test-run` class, a command that is a test run whatever class it
+ * was given (a test runner, a `test` script, `cargo|go test`, `node --test`),
+ * and a `git push`/`git commit` whose hook is installed: a hook may run tests.
+ *
+ * @param cls - the run's class.
+ * @param argv - the command.
+ * @param hookInstalled - whether a git hook is installed (the caller probes the run's checkout).
+ * @returns the reason, for the run envelope and stderr, or `null`.
+ *
+ * @example
+ * ```ts
+ * testPauseExemption('scoped-build', ['pnpm', 'test'], () => false); // 'it runs tests: …'
+ * testPauseExemption('scoped-build', ['pnpm', 'run', 'build'], () => false); // null
+ * ```
+ *
+ * @task T14093
+ */
+export function testPauseExemption(
+  cls: ResourceClass,
+  argv: readonly string[],
+  hookInstalled: (hook: string, globals: readonly string[]) => boolean,
+): string | null {
+  const why = 'its wall-clock test timeouts keep counting while it is stopped';
+  if (cls === 'test-run') return `a test run: ${why}`;
+  const t = commandTarget(argv);
+  const nodeTest = /^node(js)?$/.test(t.tool) && t.rest.includes('--test');
+  if (nodeTest || resolveRunClass(undefined, argv, sep) === 'test-run') {
+    return `it runs tests: ${why}`;
+  }
+  const git = gitHookFor(argv);
+  const hook = git?.hooks.find((h) => hookInstalled(h, git.globals));
+  return hook === undefined
+    ? null
+    : `it runs the ${hook} hook, which may run tests whose wall-clock timeouts keep counting while it is stopped`;
+}
+
+/**
  * Whether a job may be SIGSTOPped under pressure. Installs, db-heavy work and
  * cargo (which holds the registry cache and target-dir locks) hold shared
  * locks the oldest job may need, so pausing them can stall the one job that
@@ -1167,8 +1258,20 @@ function isCleoCommand(t: CommandTarget): boolean {
  * DETACHED, out of the paused group. A pause would freeze only the lock
  * holder while the test keeps running; its lock stops refreshing, goes stale
  * and is taken, and it crashes on resume.
+ *
+ * Nor is a run that executes tests on wall-clock deadlines
+ * ({@link testPauseExemption}, T14093).
+ *
+ * @param cls - the run's class.
+ * @param argv - the command.
+ * @param hookInstalled - whether a git hook is installed. @defaultValue none is
  */
-export function isPausable(cls: ResourceClass, argv: readonly string[]): boolean {
+export function isPausable(
+  cls: ResourceClass,
+  argv: readonly string[],
+  hookInstalled: (hook: string, globals: readonly string[]) => boolean = () => false,
+): boolean {
+  if (testPauseExemption(cls, argv, hookInstalled) !== null) return false;
   if (cls === 'db-heavy') return false;
   const t = commandTarget(argv);
   if (t.pm !== null && t.script !== null && INSTALL_VERBS.test(t.script)) return false;
@@ -1257,6 +1360,7 @@ function files(n: number): string {
  * Size a run by what it actually touches (T13367). Pure; reads nothing.
  *
  * @param argv - the command.
+ * @param aliasOf - what a git alias expands to (T14405). @defaultValue none is an alias
  * @returns the size tier and its reason.
  *
  * @example
@@ -1264,20 +1368,34 @@ function files(n: number): string {
  * runFootprint(['pnpm', 'biome', 'check', 'a.ts', 'b.ts']).size;   // 'light'
  * runFootprint(['pnpm', 'exec', 'tsc', '-p', 'packages/core']).size; // 'single-process'
  * runFootprint(['pnpm', 'run', 'build']).size;                      // 'class'
+ * runFootprint(['pnpm', 'install', '--lockfile-only']).size;         // 'single-process'
  * ```
  */
-export function runFootprint(argv: readonly string[]): RunFootprint {
+export function runFootprint(
+  argv: readonly string[],
+  aliasOf: GitAliasLookup = () => null,
+): RunFootprint {
   const t = commandTarget(argv);
   // T13452: git runs no heavy tool itself (a `git push` was charged 24 GiB).
   // Its hooks may, and the caller decides that (see gitHookFor). gc, repack,
   // fsck and clone can use gigabytes across threads, and a command line whose
-  // subcommand cannot be found keeps the class plan.
+  // subcommand cannot be found keeps the class plan. T14398: so does a git
+  // command that runs a command of the caller's (`rebase -x`, `bisect run`;
+  // T14405: a `!` alias, `-c core.sshCommand=…`).
   if (t.tool === 'git' && t.pm === null) {
     const git = parseGitInvocation(argv);
+    const runs = git === null ? null : gitRunsCommand(git, aliasOf);
+    if (runs !== null) return { size: 'class', reason: runs };
     if (git?.sub && !HEAVY_GIT_SUBCOMMANDS.has(git.sub)) {
       return { size: 'light', reason: `git ${git.sub} runs no heavy tool` };
     }
     return { size: 'class', reason: git?.sub ? `git ${git.sub} is heavy` : 'sized by its class' };
+  }
+  // T13914: an install, add or update is one package-manager process (its
+  // lifecycle scripts run under the same heap plan); `pnpm install
+  // --lockfile-only` and `pnpm add -D` were charged half a heavy run (12 GiB).
+  if (t.pm !== null && t.script !== null && INSTALL_VERBS.test(t.script)) {
+    return { size: 'single-process', reason: `${t.pm} ${t.script} (one package-manager process)` };
   }
   // `pnpm prettier --check a.ts`: a package manager running a bin that is not
   // in BUILD_TOOLS reads as a script; treat a file tool's name as the tool.
@@ -1316,6 +1434,180 @@ export function runFootprint(argv: readonly string[]): RunFootprint {
     }
   }
   return { size: 'class', reason: 'sized by its class' };
+}
+
+/** Utilities that never run a heavy tool: the only commands charged light by name. */
+const LIGHT_UTILITIES =
+  /^(ls|cat|echo|printf|head|tail|wc|pwd|true|false|date|sleep|mkdir|touch|cp|mv|rm|ln|stat|which|basename|dirname)$/;
+/** Wrappers stripped before classifying, and their flags that take a value. */
+const WRAPPERS = /^(env|nice|nohup|time|timeout|sudo|command|exec)$/;
+const WRAPPER_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-n',
+  '-u',
+  '-g',
+  '-s',
+  '-k',
+  '-C',
+  '-p',
+]);
+/** A plain script path `node` may run light. */
+const NODE_SCRIPT = /\.[cm]?js$/;
+
+/**
+ * Interpreters whose plain script may run light (T14079), with the script
+ * extension each must have: `python3 check.py`, `bash lint.sh`.
+ */
+const SCRIPT_RUNNERS: ReadonlyArray<{ readonly runner: RegExp; readonly script: RegExp }> = [
+  { runner: /^node$/, script: NODE_SCRIPT },
+  { runner: /^python(3(\.\d+)?)?$/, script: /\.py$/ },
+  { runner: /^(sh|bash|zsh)$/, script: /\.(sh|bash|zsh)$/ },
+];
+
+/** A `NODE_OPTIONS=` assignment that sets a heap size. */
+const HEAP_RAISING_ASSIGNMENT =
+  /^NODE_OPTIONS=.*--max[-_](old[-_]space|semi[-_]space|heap)[-_]size/;
+
+/**
+ * `argv` without leading wrappers (`timeout 60`, `sudo -u x`, `env A=1`,
+ * `nice -n 5`), or `null` when an assignment raises the heap.
+ */
+function unwrapped(argv: readonly string[]): readonly string[] | null {
+  let i = 0;
+  while (i < argv.length) {
+    const w = argv[i] as string;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
+      if (HEAP_RAISING_ASSIGNMENT.test(w)) return null;
+      i++;
+      continue;
+    }
+    const b = base(w);
+    if (!WRAPPERS.test(b)) break;
+    i++;
+    while (i < argv.length && (argv[i] as string).startsWith('-')) {
+      i += WRAPPER_VALUE_FLAGS.has(argv[i] as string) ? 2 : 1;
+    }
+    if (b === 'timeout') i++; // the duration
+  }
+  return argv.slice(i);
+}
+
+/**
+ * A script path whose words name a heavy tool or job (T14050): `typecheck`,
+ * `tsc`, `build`, `test`, `vitest`, … as a whole path segment or a `-`, `_`
+ * or `.` separated word (`scripts/typecheck/full-program.cjs`, `run-tests.mjs`).
+ */
+const HEAVY_SCRIPT_WORD =
+  /(?:^|[\\/._-])(typecheck|type-check|tsc|build|test|tests|vitest|jest|esbuild|webpack|rollup|compile)(?=$|[\\/._-])/i;
+
+/**
+ * The script `node` runs, when the command is `node <plain .js/.mjs/.cjs
+ * script>` with no node flags, outside `node_modules/` and not CLEO's own CLI
+ * (T14050). Leading wrappers are stripped as in {@link lightCommandReason}.
+ *
+ * @param argv - the command.
+ * @returns the script path as written, or `null`.
+ *
+ * @example
+ * ```ts
+ * nodeScriptOf(['node', 'scripts/typecheck/full-program.cjs']); // 'scripts/typecheck/full-program.cjs'
+ * nodeScriptOf(['node', '--test', 'a.test.mjs']);                // null
+ * ```
+ */
+export function nodeScriptOf(argv: readonly string[]): string | null {
+  const run = scriptRunOf(argv);
+  return run !== null && run.runner === 'node' ? run.script : null;
+}
+
+/**
+ * The interpreter and plain script a command runs (T14079): `node x.mjs`
+ * (T14050), `python3 check.py`, `bash lint.sh`, with no interpreter flags,
+ * outside `node_modules/` and not CLEO's own CLI. Leading wrappers are
+ * stripped as in {@link lightCommandReason}.
+ *
+ * @param argv - the command.
+ * @returns the interpreter's name and the script path as written, or `null`.
+ *
+ * @example
+ * ```ts
+ * scriptRunOf(['python3', 'scripts/check_meta.py', 'a.yaml']); // { runner: 'python3', script: 'scripts/check_meta.py' }
+ * scriptRunOf(['python3', '-m', 'pytest']);                    // null
+ * ```
+ */
+export function scriptRunOf(
+  argv: readonly string[],
+): { readonly runner: string; readonly script: string } | null {
+  const words = unwrapped(argv);
+  if (words === null) return null;
+  const runner = base(words[0] ?? '');
+  const kind = SCRIPT_RUNNERS.find((r) => r.runner.test(runner));
+  const script = words[1];
+  return kind !== undefined &&
+    script !== undefined &&
+    kind.script.test(script) &&
+    !CLEO_SCRIPT.test(script) &&
+    // T14090: a package manager's entrypoint is that package manager, not a plain script.
+    packageManagerOfScript(script) === null &&
+    !/(^|[\\/])node_modules[\\/]/.test(script)
+    ? { runner, script }
+    : null;
+}
+
+/**
+ * Why a `node` script is a heavy tool host by its path alone (T14050): its
+ * path names a heavy job, so it may run a compiler or test runner in-process
+ * (`node scripts/typecheck/full-program.cjs` builds a whole TypeScript program).
+ *
+ * @param script - the script path, as {@link nodeScriptOf} returns it.
+ * @returns the reason, or `null` when the path names no heavy job.
+ *
+ * @example
+ * ```ts
+ * heavyScriptReason('scripts/typecheck/full-program.cjs'); // 'its path names typecheck'
+ * heavyScriptReason('scripts/gen.mjs');                    // null
+ * ```
+ */
+export function heavyScriptReason(script: string): string | null {
+  const word = HEAVY_SCRIPT_WORD.exec(script)?.[1];
+  return word === undefined ? null : `its path names ${word.toLowerCase()}`;
+}
+
+/**
+ * Why a command is known to run no heavy tool (T13452), from a small
+ * allowlist: a file utility (`ls`, `cat`, `echo`, …) or an interpreter
+ * running a plain script with no interpreter flags ({@link scriptRunOf}:
+ * `node x.mjs`, `python3 check.py`, `bash lint.sh`, T14079), not CLEO's own
+ * CLI, not a package's bin under `node_modules/` such as `vitest.mjs`, and not
+ * a script whose path names a heavy job such as `typecheck` or `build`
+ * (T14050). What the script's content runs is judged by the plan
+ * (`planRunFootprint`), which reads it. Leading wrappers (`timeout`, `sudo`, `env`, `nice`, `command`,
+ * `exec`) are stripped first; a `NODE_OPTIONS=` that raises the heap is never
+ * light. Everything else (cargo, go, pytest, gradle, docker, `python3 -m`,
+ * `node --test`) may be heavy and keeps its class plan. Git is sized by
+ * {@link runFootprint} and its hooks, so it is never answered here.
+ *
+ * @param argv - the command.
+ * @returns the reason, or `null` when the command may be heavy.
+ *
+ * @example
+ * ```ts
+ * lightCommandReason(['node', 'scripts/gen.mjs']);       // 'node scripts/gen.mjs runs no heavy tool'
+ * lightCommandReason(['python3', 'check.py', 'a.yaml']);  // 'python3 check.py runs no heavy tool'
+ * lightCommandReason(['timeout', '5', 'ls']);            // 'ls runs no heavy tool'
+ * lightCommandReason(['node', '--test', 'a.test.mjs']);  // null
+ * lightCommandReason(['node', 'scripts/typecheck/full-program.cjs']); // null
+ * lightCommandReason(['cargo', 'clippy']);               // null
+ * ```
+ */
+export function lightCommandReason(argv: readonly string[]): string | null {
+  const words = unwrapped(argv);
+  if (words === null) return null;
+  const tool = base(words[0] ?? '');
+  if (LIGHT_UTILITIES.test(tool)) return `${tool} runs no heavy tool`;
+  const run = scriptRunOf(words);
+  if (run !== null && heavyScriptReason(run.script) === null) {
+    return `${run.runner} ${run.script} runs no heavy tool`;
+  }
+  return null;
 }
 
 /** git subcommands that can use gigabytes across threads (T13458): never light. */
@@ -1368,6 +1660,116 @@ export function parseGitInvocation(argv: readonly string[]): GitInvocation | nul
   return { globals, sub: null, args: [] };
 }
 
+/**
+ * What git says an alias expands to (`alias.<name>`), or `null` when `name`
+ * is no alias or a git built-in, which git runs instead (an external may fail
+ * to exec, and then git runs the alias). Given the command's git global options
+ * (`-C`, `-c`, `--exec-path`). Throws when git cannot answer.
+ */
+export type GitAliasLookup = (name: string, globals: readonly string[]) => string | null;
+
+/**
+ * Config keys whose value git runs as a command (git-config(1)), lower-cased.
+ * Not `core.hooksPath`: the hook probe reads it (see {@link gitHookFor}).
+ */
+const GIT_COMMAND_KEY = new RegExp(
+  `^(${[
+    'core\\.(sshcommand|fsmonitor|pager|editor|askpass|gitproxy|alternaterefscommand)',
+    'sequence\\.editor|pager\\..+|diff\\.external|interactive\\.difffilter',
+    'credential\\.(.+\\.)?helper|gpg\\.(.+\\.)?program|gpg\\.ssh\\.defaultkeycommand',
+    'diff\\..+\\.(command|textconv)|merge\\..+\\.driver|filter\\..+\\.(clean|smudge|process)',
+    '(difftool|mergetool|browser|man|guitool)\\..+\\.(cmd|path)',
+    'hook\\..+\\.command|trailer\\..+\\.(cmd|command)',
+    'remote\\..+\\.(uploadpack|receivepack|vcs)',
+    'uploadpack\\.packobjectshook|gc\\.recentobjectshook',
+    'sendemail\\.(.+\\.)?(sendmailcmd|smtpserver|tocmd|cccmd|headercmd)',
+    '(web|help|instaweb)\\.browser|man\\.viewer',
+    'imap\\.tunnel|tar\\..+\\.command',
+  ].join('|')})$`,
+);
+/**
+ * Keys whose value names a helper git runs as `git-credential-<value>` or
+ * `git-remote-<value>` (T14405), so a light utility's name (`cat`) is no
+ * proof of a light run; only an empty value runs nothing.
+ */
+const GIT_HELPER_KEY = /^(credential\.(.+\.)?helper|remote\..+\.vcs)$/;
+/** Config keys whose value is a shell command only when it starts with `!`. */
+const GIT_BANG_KEY = /^(alias\..+|submodule\..+\.update)$/;
+
+/**
+ * The inline config key that makes git run a command (T14405), as written, or
+ * `null`: `-c core.sshCommand=<cmd>`, `-c core.fsmonitor=<cmd>`,
+ * `-c alias.x='!cmd'` and the like ({@link GIT_COMMAND_KEY}), or the same key
+ * through `--config-env`, whose value is not on the command line. An empty
+ * value or a single light utility (`core.editor=true`, `core.pager=cat`,
+ * `core.fsmonitor=false`) runs nothing heavy, except for a helper-name key
+ * ({@link GIT_HELPER_KEY}), where only an empty value does.
+ *
+ * @param globals - The git global options, from {@link parseGitInvocation}.
+ */
+function gitCommandKey(globals: readonly string[]): string | null {
+  for (let x = 0; x < globals.length; x++) {
+    const g = globals[x] as string;
+    const next = GIT_VALUE_GLOBALS.has(g) ? globals[++x] : undefined;
+    const pair =
+      g === '-c' || g === '--config-env'
+        ? next
+        : g.startsWith('--config-env=')
+          ? g.slice('--config-env='.length)
+          : undefined;
+    if (pair === undefined) continue;
+    const eq = pair.indexOf('=');
+    const key = eq < 0 ? pair : pair.slice(0, eq);
+    // `-c key` alone is the boolean true; a `--config-env` value is unknown.
+    const value = g !== '-c' ? null : eq < 0 ? 'true' : pair.slice(eq + 1).trim();
+    const name = key.toLowerCase();
+    const shell = value === null || value.startsWith('!');
+    const inert =
+      value === '' || (value !== null && !GIT_HELPER_KEY.test(name) && LIGHT_UTILITIES.test(value));
+    if (GIT_BANG_KEY.test(name) ? shell : GIT_COMMAND_KEY.test(name) && !inert) return key;
+  }
+  return null;
+}
+
+/**
+ * Why a git command runs a command the caller supplied, so it may be heavy and
+ * keeps its class plan (T14398), or `null`: `rebase -x/--exec <cmd>`, `bisect
+ * run <cmd>`, `submodule foreach <cmd>` and `filter-branch`, whose filters
+ * are shell commands. A bundled short flag (`-ix`, `-xmake`) counts. T14405:
+ * so does an inline config key git runs ({@link gitCommandKey}) and an alias
+ * that is a shell command (`alias.t = !pnpm test`), or a name the alias probe
+ * could not answer for (a failure or timeout is never read as "no alias").
+ * The lookup answers `null` only for a built-in, which git runs instead of
+ * the alias; no static list stands in for that, and an external never does,
+ * since git runs the alias when it cannot exec the external (missing from
+ * `--exec-path`, or a broken shebang).
+ *
+ * @param git - From {@link parseGitInvocation}.
+ * @param aliasOf - What a git alias expands to.
+ * @returns The reason, or `null` when git runs no command of the caller's.
+ */
+function gitRunsCommand(git: GitInvocation, aliasOf: GitAliasLookup): string | null {
+  const { sub, args } = git;
+  const key = gitCommandKey(git.globals);
+  if (key !== null) return `git -c ${key} runs another command`;
+  const exec = (a: string): boolean =>
+    a === '--exec' || a.startsWith('--exec=') || /^-[a-z]*x/.test(a);
+  if (sub === 'rebase' && args.some(exec)) return 'git rebase --exec runs another command';
+  if (sub === 'bisect' && args[0] === 'run') return 'git bisect run runs another command';
+  if (sub === 'submodule' && args.find((a) => !a.startsWith('-')) === 'foreach') {
+    return 'git submodule foreach runs another command';
+  }
+  if (sub === 'filter-branch') return 'git filter-branch runs its filter commands';
+  if (sub === null) return null;
+  let alias: string | null;
+  try {
+    alias = aliasOf(sub, git.globals);
+  } catch {
+    return `git ${sub} may be an alias git could not be asked about`;
+  }
+  return alias?.trimStart().startsWith('!') ? `git ${sub} is a shell alias` : null;
+}
+
 /** Client-side hooks a git subcommand runs that may do heavy work (T13452, T13458). */
 const GIT_HOOKS: Readonly<Record<string, readonly string[]>> = {
   push: ['pre-push'],
@@ -1376,7 +1778,7 @@ const GIT_HOOKS: Readonly<Record<string, readonly string[]>> = {
   pull: ['post-merge', 'post-rewrite'],
   checkout: ['post-checkout'],
   switch: ['post-checkout'],
-  rebase: ['pre-rebase', 'post-rewrite'],
+  rebase: ['pre-rebase', 'post-checkout', 'post-rewrite'],
   am: ['applypatch-msg', 'pre-applypatch', 'post-applypatch'],
 };
 
@@ -1411,6 +1813,15 @@ export function gitHookFor(
 ): { hooks: readonly string[]; globals: readonly string[] } | null {
   const git = parseGitInvocation(argv);
   if (!git?.sub) return null;
+  if (git.sub === 'hook' && git.args[0] === 'run') {
+    for (let i = 1; i < git.args.length; i++) {
+      const word = git.args[i];
+      if (word === '--to-stdin' || word === '--jobs' || word === '-j') i++;
+      else if (word !== undefined && !word.startsWith('-'))
+        return { hooks: [word], globals: git.globals };
+    }
+    return null;
+  }
   const all = GIT_HOOKS[git.sub];
   if (all === undefined) return null;
   const noVerify =

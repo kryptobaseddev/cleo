@@ -9,10 +9,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { copyFile, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ScaffoldResult } from '@cleocode/contracts/scaffold-diagnostics';
+import { GLOBAL_CONFIG_FILE_MODE } from '../llm/global-config-migration.js';
 import { pushWarning } from '../output.js';
 import {
   getCleoCantWorkflowsDir,
-  getCleoGlobalAgentsDir,
+  getCleoGlobalCantAgentsDir,
   getCleoGlobalRecipesDir,
   getCleoHome,
   getCleoPiExtensionsDir,
@@ -168,7 +169,8 @@ export async function ensureGlobalHome(): Promise<ScaffoldResult> {
     if (existsSync(templatePath)) {
       const template = readFileSync(templatePath, 'utf-8');
       const resolved = template.replace('{{SCHEMA_VERSION_GLOBAL_CONFIG}}', '1.0.0');
-      await writeFile(globalConfigPath, resolved);
+      // The global config can hold provider keys: owner-only (T14221).
+      await writeFile(globalConfigPath, resolved, { mode: GLOBAL_CONFIG_FILE_MODE });
     }
   }
 
@@ -222,7 +224,7 @@ export async function ensureCleoOsHub(): Promise<ScaffoldResult> {
   const recipesDir = getCleoGlobalRecipesDir();
   const piExtDir = getCleoPiExtensionsDir();
   const cantWorkflowsDir = getCleoCantWorkflowsDir();
-  const agentsDir = getCleoGlobalAgentsDir();
+  const agentsDir = getCleoGlobalCantAgentsDir();
 
   try {
     await mkdir(recipesDir, { recursive: true });
@@ -268,7 +270,12 @@ export async function ensureCleoOsHub(): Promise<ScaffoldResult> {
 }
 
 /**
- * Perform a complete global scaffold operation: home + templates + CleoOS hub.
+ * Perform a complete global scaffold operation: home + templates.
+ *
+ * The CleoOS hub is no longer seeded here (T13994, ADR-098: the Pi/CleoOS
+ * harness is retiring). `cleoosHub` stays in the result for compatibility
+ * and always reports `skipped`; `cleo admin scaffold-hub` still seeds it on
+ * request.
  *
  * @returns Combined scaffold results
  */
@@ -279,7 +286,12 @@ export async function ensureGlobalScaffold(): Promise<{
 }> {
   const home = await ensureGlobalHome();
   const templates = await ensureGlobalTemplates();
-  const cleoosHub = await ensureCleoOsHub();
+  const cleoosHub: ScaffoldResult = {
+    action: 'skipped',
+    path: getCleoGlobalRecipesDir(),
+    details:
+      'CleoOS hub is no longer seeded automatically (ADR-098); run `cleo admin scaffold-hub` to seed it',
+  };
 
   return { home, templates, cleoosHub };
 }

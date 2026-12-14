@@ -52,6 +52,8 @@ function sandboxEnv(home: string): NodeJS.ProcessEnv {
     ...clean,
     HOME: home,
     CLEO_HOME: join(home, '.cleo'),
+    // Never install the machine's steward unit from a test (T14750).
+    CLEO_STEWARD_UNIT_DISABLE: '1',
     XDG_DATA_HOME: join(home, '.local', 'share'),
     XDG_CONFIG_HOME: join(home, '.config'),
     // A fresh sandbox store: migrating it from a local (worktree) build is safe (T12687).

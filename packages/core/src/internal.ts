@@ -86,6 +86,7 @@ export {
   type SmartSearchOptions,
   smartOutline,
   smartSearch,
+  smartSearchReport,
   smartUnfold,
 } from '@cleocode/nexus';
 export { exportTasks } from './admin/export.js';
@@ -606,21 +607,6 @@ export {
   skipStageWithReason,
   TIER_0_SKILLS,
 } from './lifecycle/index.js';
-// IVTR `ivtr_state` read + cantbook-mirror surface (T811 + T11805; the
-// hand-rolled phase-walk functions were deleted in T11896 — the loop now runs
-// on the cantbook runtime).
-export type {
-  IvtrPhase,
-  IvtrPhaseEntry,
-  IvtrState,
-} from './lifecycle/ivtr-loop.js';
-export {
-  finalizeIvtrFromPlaybook,
-  getIvtrState,
-  type IvtrPlaybookTerminalStatus,
-  MAX_LOOP_BACKS_PER_PHASE,
-  seedIvtrForPlaybook,
-} from './lifecycle/ivtr-loop.js';
 export { STAGE_DEFINITIONS } from './lifecycle/stages.js';
 // Lifecycle — verify explain (T1013 / T1541 / ADR-051 / ADR-057)
 export {
@@ -713,7 +699,6 @@ export type {
   DreamStatus,
 } from './memory/dream-cycle.js';
 export {
-  _resetDreamState,
   checkAndDream,
   checkIdleTrigger,
   checkVolumeTrigger,
@@ -968,7 +953,7 @@ export {
   orchestrateWaves,
 } from './orchestrate/query-ops.js';
 // Orchestrate spawn ops (T1570 Wave 3 — migrated from orchestrate-engine.ts)
-export type { ConduitOrchestrationEvent, SpawnPipelineStep } from './orchestrate/spawn-ops.js';
+export type { SpawnPipelineStep } from './orchestrate/spawn-ops.js';
 export {
   composeSpawnForTask,
   orchestrateSpawn,
@@ -976,7 +961,6 @@ export {
   orchestrateSpawnSelectProvider,
   // T9545 — overall spawn budget exposed for diagnostics + integration tests.
   SPAWN_BUDGET_MS,
-  sendConduitEvent,
 } from './orchestrate/spawn-ops.js';
 // Context
 export { estimateContext } from './orchestration/context.js';
@@ -1002,7 +986,6 @@ export type {
 } from './orchestration/spawn.js';
 // Canonical spawn payload composer (T889 / T891 / T932 — single-path spawn).
 export { composeSpawnPayload } from './orchestration/spawn.js';
-export type { ConduitSubscriptionConfig } from './orchestration/spawn-prompt.js';
 export {
   computeEpicStatus,
   computeOverallStatus,
@@ -1032,6 +1015,7 @@ export {
   getProjectRoot,
   type ProjectEncounterOutcome,
   recordProjectEncounter,
+  resolveInvokingCheckout,
   resolveOrCwd,
   resolveWorktreeFilePath,
   resolveWorktreeRouting,
@@ -1085,6 +1069,13 @@ export {
   removeLinksByProvider,
   touchLink,
 } from './reconciliation/link-store.js';
+// T14141: standing release authorization (owner-signed grants for agent cuts)
+export {
+  grantReleaseAuthorization,
+  listReleaseAuthorizations,
+  releaseAuthorizationFor,
+  revokeReleaseAuthorization,
+} from './release/authorization.js';
 // T9528: provenance backfill verb — walks historical tags and populates 11 tables.
 // Re-exported under `Provenance*` aliases to avoid collision with the
 // pre-existing `BackfillOptions`/`BackfillResult` from `./backfill/index.js`
@@ -1097,6 +1088,16 @@ export type {
 export { provenanceBackfill } from './release/backfill.js';
 // Release
 export { channelToDistTag, describeChannel, resolveChannelFromBranch } from './release/channel.js';
+// T14102: one-command release verbs — exposed via internal for dispatch layer
+export type {
+  ReleaseChangelogOptions,
+  ReleaseChangelogResult,
+  ReleaseCutOptions,
+  ReleaseCutResult,
+  ReleaseCutRunner,
+  ReleaseVerifyTagResult,
+} from './release/cut.js';
+export { releaseChangelog, releaseCut, releaseVerifyTag } from './release/cut.js';
 // T9538: release workflow bypass audit logger (SPEC-T9345 §12.3 / R-441)
 export type {
   AppendReleaseWorkflowBypassOptions,
@@ -1129,6 +1130,7 @@ export type {
 export { releasePlan } from './release/plan.js';
 // T9526: new release reconcile v2 (provenance-graph aware)
 export { releaseReconcileV2 } from './release/reconcile.js';
+export { reconcileLatestRelease } from './release/reconcile-latest.js';
 export type { ProjectReleaseConfig, ReleaseConfig, ReleaseGate } from './release/release-config.js';
 export {
   getGitFlowConfig,
@@ -1224,26 +1226,65 @@ export {
   getSessionOverrideCountPath,
   isWorktreeContext,
   isWorktreeExemptionEnabled,
+  MAX_OVERRIDE_CAP_PER_SESSION,
+  OVERRIDE_CAP_OWNER_COMMAND,
+  OVERRIDE_CAP_SETTING,
   readSessionOverrideCount,
-  validateWaiverDoc,
   WORKTREE_PATH_SEGMENT,
   writeSessionOverrideCount,
 } from './security/override-cap.js';
+// Owner override cap setting (T13787)
+export type {
+  OverrideCapResolution,
+  OverrideCapSetResult,
+  OwnerCaller,
+  OwnerEnrollmentStatus,
+  OwnerEnrollResult,
+} from './security/override-cap-setting.js';
+export {
+  confirmOwnerEnrollment,
+  enrollOwner,
+  OWNER_ENROLL_COMMAND,
+  ownerEnrollmentStatus,
+  refuseOverrideCapWrite,
+  resolveOverrideCap,
+  setOwnerOverrideCap,
+} from './security/override-cap-setting.js';
 // Owner-override auth (T1118 L4)
 export type { OverrideValidationResult } from './security/owner-override-auth.js';
 export {
   appendOwnerOverrideAudit,
+  createOwnerAuthVerifier,
   DEFAULT_OVERRIDE_MAX_PER_SESSION,
   deliverOverrideWebhook,
   deriveOwnerAuthToken,
   getOverrideCount,
   isAgentRoleForbidden,
+  isOwnerSessionMark,
   isTtyPresent,
+  OWNER_SESSION_MARK,
   recordAndCheckOverrideLimit,
   resetOverrideCount,
   validateOwnerOverride,
+  verifyOwnerAuthPassword,
   verifyOwnerAuthToken,
 } from './security/owner-override-auth.js';
+// Owner override authority (T13790)
+export type { OwnerOverrideAuthority } from './security/owner-override-authority.js';
+export {
+  isOwnerOverrideRequested,
+  OWNER_SESSION_COMMAND,
+  ownerMarkRefusal,
+  resolveOwnerOverride,
+} from './security/owner-override-authority.js';
+// Owner-only review.workers.counted (T14403)
+export type { ReviewWorkersCountedSetResult } from './security/review-workers-setting.js';
+export {
+  REVIEW_WORKERS_COUNTED_KEY,
+  refuseReviewWorkersCountedWrite,
+  resolveReviewWorkersCounted,
+  setOwnerReviewWorkersCounted,
+} from './security/review-workers-setting.js';
 // Shared-evidence tracker (T1502 / P0-6)
 export type {
   SharedEvidenceCheckResult,
@@ -1544,6 +1585,7 @@ export type {
 export {
   createSession,
   getActiveSession,
+  getSessionOwnerAuth,
   hasActiveSession,
   requireBoundSession,
   requireOwnedSessionForEnd,
@@ -1559,6 +1601,7 @@ export {
   sessionAdoptedEndMessage,
   sessionLastSeenMs,
   sessionUnboundMessage,
+  setSessionOwnerAuthToken,
   touchSessionActivity,
 } from './store/session-store.js';
 export type {
@@ -2038,13 +2081,9 @@ export { getOtelStatus } from './otel/index.js';
 export { completePhase } from './phases/index.js';
 // Release engine operations (T1572 — ENG-MIG-5: migrated from dispatch layer)
 export {
-  IVTR_DECOUPLED_AUDIT_FILE,
-  IVTR_DECOUPLED_SENTINEL_FILE,
   releaseCancel,
   releaseCommit,
-  releaseGateCheck,
   releaseGatesRun,
-  releaseIvtrAutoSuggest,
   releaseList,
   releasePrepare,
   releasePrStatus,
@@ -2053,7 +2092,6 @@ export {
   releaseRollbackFull,
   releaseShow,
   releaseTag,
-  writeIvtrDecouplingAuditOnce,
 } from './release/engine-ops.js';
 // Release (additional)
 export { tagRelease } from './release/release-manifest.js';
@@ -2208,11 +2246,9 @@ export { taskDecompose } from './tasks/decompose.js';
 export { taskDelete } from './tasks/delete.js';
 // Engine-layer converters and types (T1568 / ADR-057 / ADR-058)
 export {
-  type IvtrHistoryEntry,
   type LifecycleStageEntry,
   tasksToRecords,
   taskToRecord,
-  toHistoryEntry,
 } from './tasks/engine-converters.js';
 export { taskContext } from './tasks/engine-wrap-ops.js';
 export { taskFind } from './tasks/find.js';
@@ -2226,7 +2262,6 @@ export { addTaskWithSessionScope, resolveParentFromSession } from './tasks/sessi
 export {
   taskExists,
   taskShow,
-  taskShowIvtrHistory,
   taskShowOperation,
   taskShowWithHistory,
 } from './tasks/show.js';
@@ -2283,7 +2318,8 @@ export { taskUpdate } from './tasks/update.js';
 
 // Worktree destroy — re-export from @cleocode/worktree so the cleo CLI funnels
 // through core per the AGENTS.md Package-Boundary Check (T9985 / E8-CLI-LAYERING).
-export { destroyWorktree, recoverPartialWorktree } from '@cleocode/worktree';
+// T10876: the git-root helper is the worktree facade's, not branch-lock's.
+export { destroyWorktree, getGitRoot, recoverPartialWorktree } from '@cleocode/worktree';
 export type {
   AgentExecutionEvent,
   AgentExecutionOutcome,
@@ -2531,10 +2567,10 @@ export type {
   BrainAnchor,
   BrainConsolidationObservationRow,
   BrainDecisionNode,
+  BrainEmbeddingSourceRow,
   BrainFtsRow,
   BrainIdCheckRow,
   BrainKnnRow,
-  BrainNarrativeRow,
   BrainSearchHit,
   BrainTimelineNeighborRow,
 } from './memory/brain-row-types.js';
@@ -2578,7 +2614,6 @@ export {
 } from './memory/session-memory.js';
 // Nexus Wave 3 — code intelligence EngineResult wrappers
 export {
-  nexusConduitScan,
   nexusContractsLinkTasks,
   nexusContractsShow,
   nexusContractsSync,
@@ -2674,7 +2709,6 @@ export {
 export { nexusWiki } from './nexus/wiki-index.js';
 // Worktree completion SDK (T9548)
 export type {
-  AutoCompleteWorktreeResult,
   CompleteWorktreeForTaskOpts,
   CompleteWorktreeForTaskResult,
   WorktreeCompleteResolveMode,
@@ -2682,8 +2716,8 @@ export type {
 export {
   AUTO_WORKTREE_COMPLETE_ENV,
   completeWorktreeForTask,
+  integrationDisabledReason,
   isAutoWorktreeCompleteDisabled,
-  maybeAutoCompleteWorktreeForTask,
 } from './orchestrate/worktree-complete.js';
 export type { DependencyAnalysis } from './orchestration/analyze.js';
 export { analyzeDependencies as orchestrationAnalyzeDependencies } from './orchestration/analyze.js';
@@ -2725,19 +2759,21 @@ export {
 } from './skills/precedence-integration.js';
 // Spawn
 export { initializeDefaultAdapters, spawnRegistry } from './spawn/adapter-registry.js';
+// Branch integration (T10862: split out of the branch-lock engine)
+export {
+  completeAgentWorktreeIntegration,
+  completeAgentWorktreeViaMerge,
+  getDefaultBranch,
+} from './spawn/branch-integration.js';
 // Branch-lock engine (T1118, T1462, T1587, T1601, T1624)
 export type { PruneWorktreeResult } from './spawn/branch-lock.js';
 export {
   applyFsHarden,
   buildAgentEnv,
   buildWorktreeSpawnResult,
-  completeAgentWorktreeIntegration,
-  completeAgentWorktreeViaMerge,
   createAgentWorktree,
   detectFsHardenCapabilities,
   ensureGitShimDir,
-  getDefaultBranch,
-  getGitRoot,
   pruneOrphanedWorktrees,
   pruneWorktree,
   removeFsHarden,
@@ -2771,9 +2807,28 @@ export {
 // Worktree effective HEAD — branch-aware ref resolution for evidence validation (T9600 / T-WT-1)
 export { getEffectiveHead } from './worktree/effective-head.js';
 export { forceUnlockWorktree } from './worktree/force-unlock.js';
+// Worktree process-use probe — a cwd or open file keeps a worktree (T14627)
+export { worktreeProcessUse } from './worktree/in-use-probe.js';
 // Worktree listing — structured enumeration with status classification (T9546 / T9515)
 export { listWorktrees } from './worktree/list.js';
+/**
+ * Merged-work cleanup (T14142, T14803). Loaded on first call: a static re-export
+ * would add the sweep's modules to every CLI command's startup graph.
+ */
+export async function cleanupMergedWork(
+  ...args: Parameters<typeof import('./worktree/merged-cleanup.js').cleanupMergedWork>
+): ReturnType<typeof import('./worktree/merged-cleanup.js').cleanupMergedWork> {
+  const { cleanupMergedWork: run } = await import('./worktree/merged-cleanup.js');
+  return run(...args);
+}
+// Preserve stray worker reports as task attachments (T14694)
+export { preserveWorkerReports } from './worktree/preserve-reports.js';
 export { pruneOrphanedWorktreesByStatus } from './worktree/prune.js';
+export type {
+  PublishTaskBranchOpts,
+  PublishTaskBranchResult,
+} from './worktree/publish.js';
+export { PublishError, publishTaskBranch, publishTaskBranchOp } from './worktree/publish.js';
 export type { SentinelWorktreeEntry, SentinelWorktreeSource } from './worktree/sentinel-index.js';
 // Worktree sentinel index — in-project worktrees.json tracking (T9804 / D009)
 export {
@@ -2800,7 +2855,7 @@ export {
   pruneOrphanWorktrees,
 } from './gc/cleanup.js';
 // T11568 — coordinated CLI teardown: terminates the brain-writer worker thread
-// + pino-roll transport + DB handles so short-lived commands exit rc:0 instead
+// + log file + DB handles so short-lived commands exit rc:0 instead
 // of hanging on a live MessagePort.
 export { settleBeforeExit, shutdownCliRuntime } from './shutdown.js';
 export {

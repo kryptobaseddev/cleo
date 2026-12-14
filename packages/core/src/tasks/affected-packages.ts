@@ -9,9 +9,16 @@
  * The set is derived deterministically:
  *  - each changed path maps to the workspace package whose directory holds it;
  *  - documentation outside the code roots is ignored;
+ *  - CLEO-owned config (`.cleo/project-context.json`, `.cleo/config.json`) is
+ *    judged by `tool:config-schema`, never by tests, so it is set aside as
+ *    `cleoConfig` instead of widening the scope (T13779);
  *  - any other path outside every package (lockfile, root `package.json`,
  *    workspace/build/test config, `scripts/`, `.github/`) can affect every
- *    package, so the scope becomes `full` and a full run is required;
+ *    package, so the scope becomes `full` and a full run is required —
+ *    unless the consumer checks or runs files (`outsideTests`, T13754): then
+ *    a path below a top-level directory owes every test file outside every
+ *    package under that directory, and only a repo-root file or a top-level
+ *    directory with no test file stays `full`;
  *  - the dependents closure follows `dependencies`, `devDependencies`,
  *    `peerDependencies` and `optionalDependencies` between workspace packages.
  *
@@ -26,13 +33,20 @@ import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, matchesGlob, relative } from 'node:path';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
+import { boundedExecOptions } from '@cleocode/paths';
+import { originDefaultMergeBase } from '../git/base-ref.js';
+import { pushWarning } from '../output.js';
 import { isCiDocumentPath, readCiSatisfies } from '../release/ci-evidence.js';
 import { LIGHT_FOOTPRINT_BYTES } from '../resources/admission-ledger.js';
 import type { MergeVerdict } from './affected-scope.js';
 import { type AffectedTemplate, resolveAffectedTemplate } from './affected-template.js';
 import { splitCommandLine } from './command-line.js';
-import { parseRawProjectContext, type ResolvedToolCommand } from './tool-resolver.js';
+import {
+  parseRawProjectContext,
+  type ResolvedToolCommand,
+  readRawProjectContext,
+} from './tool-resolver.js';
 import { AdmissionTimeoutError, acquireGlobalSlot, type ReleaseSlotFn } from './tool-semaphore.js';
 
 /**
@@ -58,8 +72,26 @@ export interface WorkspacePackage {
 
 /** The affected set, or the reason only a full run will do. */
 export type AffectedScope =
-  | { scope: 'affected'; direct: string[]; packages: string[] }
+  | {
+      scope: 'affected';
+      direct: string[];
+      packages: string[];
+      /**
+       * Test files outside every workspace package a covering run must pass,
+       * when `outsideTests` narrowed non-workspace paths (T13754).
+       */
+      outsideTests?: string[];
+      /**
+       * Changed CLEO-owned config files (T13779): judged by `tool:config-schema`,
+       * never by a test run, so they do not widen the scope. Evidence that
+       * leaves them to config-schema records them as `configPaths`.
+       */
+      cleoConfig?: string[];
+    }
   | { scope: 'full'; reason: string };
+
+/** A test file, by the names vitest, jest and node:test pick up. */
+export const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
 
 /**
  * Workspace package patterns from `pnpm-workspace.yaml`, else
@@ -96,9 +128,21 @@ function workspacePatterns(root: string): string[] | null {
   }
 }
 
-/** Directories a pattern names: `dir/*` (one level) or an exact directory. */
+/**
+ * Directories the workspace patterns name: each include expanded
+ * ({@link expandPattern}), minus every directory a `!` exclusion matches
+ * (T14047), as pnpm and npm/yarn workspaces apply them.
+ */
+function workspaceDirs(root: string, patterns: readonly string[]): string[] {
+  const excludes = patterns
+    .filter((p) => p.startsWith('!'))
+    .map((p) => p.slice(1).replace(/^\.\//, '').replace(/\/$/, ''));
+  const dirs = patterns.filter((p) => !p.startsWith('!')).flatMap((p) => expandPattern(root, p));
+  return [...new Set(dirs)].filter((dir) => !excludes.some((ex) => matchesGlob(dir, ex)));
+}
+
+/** Directories an include pattern names: `dir/*` (one level) or an exact directory. */
 function expandPattern(root: string, pattern: string): string[] {
-  if (pattern.startsWith('!')) return [];
   const clean = pattern.replace(/\/$/, '');
   if (clean.endsWith('/*') && !clean.slice(0, -2).includes('*')) {
     const parent = clean.slice(0, -2);
@@ -185,9 +229,7 @@ export function listWorkspacePackages(root: string): WorkspacePackage[] {
       ? []
       : [{ name: standalone.name, dir: '', deps: [], hasTestScript: standalone.hasTestScript }];
   }
-  const found = patterns
-    .flatMap((p) => expandPattern(root, p))
-    .flatMap((dir) => readManifest(root, dir) ?? []);
+  const found = workspaceDirs(root, patterns).flatMap((dir) => readManifest(root, dir) ?? []);
   const names = new Set(found.map((p) => p.name));
   return found.map(({ name, dir, all, hasTestScript }) => ({
     name,
@@ -211,37 +253,122 @@ export function standalonePackage(root: string): WorkspacePackage | null {
 }
 
 /**
- * Derive the affected-package set for a diff.
- *
- * @param root - Workspace root.
- * @param changedPaths - Repo-relative changed paths.
- * @returns The directly changed packages plus their transitive dependents, or
- *   `full` naming the paths that affect the whole workspace.
- * @task T12635
+ * Known-inert files besides documentation: editor and dependency-bot settings
+ * nothing builds, tests, lints, runs or deploys. An allowlist, so an unknown
+ * config (CI, deploy, hooks, `.cleo/` evidence rules) stays code (T13745).
+ * shortcut: a fixed list; widen it only with a file no tool reads.
  */
-export function deriveAffectedPackages(
+const INERT_PATH =
+  /^(?:renovate\.json5?|\.editorconfig|\.(?:vscode|idea|zed)\/.+|[^/]+\.code-workspace)$/;
+
+/**
+ * Whether a changed path is non-code (T13745): documentation
+ * ({@link isCiDocumentPath}) or a known-inert editor or bot setting
+ * (renovate, .editorconfig, .vscode/, .idea/, .zed/). Everything else is code.
+ *
+ * @param path - Repo-relative changed path.
+ * @returns True when no build, test, lint, CI or deploy reads the path.
+ * @task T13745
+ */
+export function isNonCodePath(path: string): boolean {
+  const p = slashSeparated(path);
+  return isCiDocumentPath(p) || INERT_PATH.test(p);
+}
+
+/** CLEO-owned config files and the CLEO schema each is validated against (T13758). */
+const CLEO_CONFIG_SCHEMAS: Readonly<Record<string, string>> = {
+  '.cleo/project-context.json': 'project-context.schema.json',
+  '.cleo/config.json': 'config.schema.json',
+};
+
+/**
+ * The CLEO schema a CLEO-owned config file is validated against, or null for
+ * any other path (T13758). CLEO is these files' consumer, so its schema check
+ * is a real, targeted test of a change to them.
+ *
+ * @param path - Repo-relative changed path.
+ * @returns The schema file name, or null.
+ * @task T13758
+ */
+export function cleoConfigSchemaFor(path: string): string | null {
+  return CLEO_CONFIG_SCHEMAS[slashSeparated(path)] ?? null;
+}
+
+/**
+ * Whether a change set is non-empty and made only of CLEO-owned config files
+ * ({@link cleoConfigSchemaFor}); any other path removes the route (T13758).
+ *
+ * @param paths - The change's repo-relative paths.
+ * @returns True for a CLEO-config-only change.
+ * @task T13758
+ */
+export function isCleoConfigOnlyChange(paths: readonly string[]): boolean {
+  return paths.length > 0 && paths.every((p) => cleoConfigSchemaFor(p) !== null);
+}
+
+/**
+ * Whether a change set is non-empty and made only of {@link isNonCodePath}
+ * paths: no test reads it and no TypeScript changed (T13745).
+ *
+ * @param paths - The change's repo-relative paths.
+ * @returns True for a non-code-only change.
+ * @task T13745
+ */
+export function isNonCodeOnlyChange(paths: readonly string[]): boolean {
+  return paths.length > 0 && paths.every(isNonCodePath);
+}
+
+/**
+ * The test files a run must pass to speak for non-workspace paths (T13754),
+ * or the paths nothing narrower than the whole suite can speak for.
+ *
+ * A path in a subdirectory is owned by its TOP-LEVEL directory and owes
+ * every test file outside every package under it (tracked, or one the change
+ * adds). Not the nearest directory with tests: `tooling/shared/util.mjs` is
+ * also read by `tooling/bridge/*.test.mjs`, and a trivial test beside the
+ * changed file must not narrow the run past them. A repo-root file
+ * (lockfile, root config) or a top-level directory with no test file has no
+ * owner and stays workspace-wide.
+ * shortcut: a package importing a non-workspace module is not followed
+ * (T13767); a run of that directory's tests is taken to speak for it, as the
+ * CI path filters of a repo do.
+ */
+function outsideTestFiles(
   root: string,
-  changedPaths: readonly string[],
-): AffectedScope {
-  const packages = listWorkspacePackages(root).sort((a, b) => b.dir.length - a.dir.length);
-  const direct = new Set<string>();
-  const workspaceWide: string[] = [];
-  for (const path of changedPaths.map(slashSeparated)) {
-    // A standalone root package holds every path, but docs stay ignored there
-    // as they are outside the packages of a workspace (T13403).
-    const owner = packages.find(
-      (p) => inPackageDir(path, p.dir) && (p.dir !== '' || !isCiDocumentPath(path)),
-    );
-    if (owner) direct.add(owner.name);
-    else if (!isCiDocumentPath(path)) workspaceWide.push(path);
+  paths: readonly string[],
+  packages: readonly WorkspacePackage[],
+): { files: string[] } | { unscoped: string[] } {
+  const tracked = (git(root, ['ls-files', '--', '*.test.*', '*.spec.*']) ?? '').split('\n');
+  const added = paths.filter((f) => existsSync(join(root, f)));
+  const tests = [...new Set([...tracked, ...added])].filter(
+    (f) => TEST_FILE.test(f) && !packages.some((p) => p.dir !== '' && inPackageDir(f, p.dir)),
+  );
+  const files = new Set<string>();
+  const unscoped: string[] = [];
+  for (const path of paths) {
+    const top = path.includes('/') ? path.slice(0, path.indexOf('/')) : null;
+    const owned = top === null ? [] : tests.filter((f) => inPackageDir(f, top));
+    if (owned.length === 0) unscoped.push(path);
+    for (const f of owned) files.add(f);
   }
-  if (workspaceWide.length > 0) {
-    return {
-      scope: 'full',
-      reason: `outside every workspace package, so every package may be affected: ${workspaceWide.join(', ')}`,
-    };
-  }
-  const affected = new Set(direct);
+  return unscoped.length > 0 ? { unscoped } : { files: [...files].sort() };
+}
+
+/**
+ * `seeds` plus every workspace package that depends on one, transitively,
+ * through declared workspace dependencies.
+ *
+ * @param packages - The workspace packages.
+ * @param seeds - Package names to start from.
+ * @returns The closure, seeds included.
+ * @task T12635
+ * @task T13783
+ */
+export function dependentsClosure(
+  packages: readonly WorkspacePackage[],
+  seeds: Iterable<string>,
+): Set<string> {
+  const affected = new Set(seeds);
   let grew = true;
   while (grew) {
     grew = false;
@@ -252,7 +379,120 @@ export function deriveAffectedPackages(
       }
     }
   }
-  return { scope: 'affected', direct: [...direct].sort(), packages: [...affected].sort() };
+  return affected;
+}
+
+/** Paths no explicit typecheck-only declaration matches all of. */
+const CATCH_ALL_PROBES: readonly string[] = ['a', 'x/y/z.ts'];
+
+/**
+ * The changed workspace packages whose every changed non-test path matches a
+ * glob of `evidence.typecheckOnlyDependents` on the default branch (T13783): a
+ * regenerated client (`lib/api-zod/**`) or declared seed/data files
+ * (`lib/db/src/seed-data/**`, T13786). Edited test files are left out of the
+ * judgement; the report must run them. A
+ * package depending on the change only through these owes a typecheck, not
+ * a test file. Read from the merge-base copy only, so a change cannot
+ * declare its own globs; never inferred from names.
+ *
+ * @param root - Execution root.
+ * @param changed - Root-relative changed paths.
+ * @param workspace - Workspace packages, longest directory first.
+ * @returns The package names.
+ * @task T13783
+ * @task T13786
+ */
+export function typecheckOnlyPackages(
+  root: string,
+  changed: readonly string[],
+  workspace: readonly WorkspacePackage[],
+): Set<string> {
+  const mergeBase = originDefaultMergeBase(root);
+  const declared = mergeBase
+    ? declaredEvidencePatterns(root, mergeBase, 'typecheckOnlyDependents')
+    : [];
+  // A glob matching every path declares nothing: it would exempt every dependent.
+  const catchAll = declared.filter((g) => CATCH_ALL_PROBES.every((p) => matchesGlob(p, g)));
+  if (catchAll.length > 0)
+    pushWarning({
+      // @sync-invariant none:input-shape a warning on a declared glob; nothing is refused or written
+      code: 'W_TYPECHECK_ONLY_CATCH_ALL',
+      severity: 'warn',
+      message: `evidence.typecheckOnlyDependents ignores catch-all glob(s) ${catchAll.join(', ')}: name the generated or data paths explicitly.`,
+    });
+  const globs = declared.filter((g) => !catchAll.includes(g));
+  const matched = new Map<string, boolean>();
+  if (globs.length === 0) return new Set();
+  for (const path of changed.map(slashSeparated)) {
+    // T13786: a test file edited beside the data cannot change what dependents
+    // compile or run; it is owed to the report instead (every edited test file).
+    if (TEST_FILE.test(path)) continue;
+    const owner = workspace.find((p) => p.dir !== '' && inPackageDir(path, p.dir));
+    if (!owner) continue;
+    const matches = globs.some((g) => g === path || matchesGlob(path, g));
+    matched.set(owner.name, (matched.get(owner.name) ?? true) && matches);
+  }
+  return new Set([...matched].filter(([, all]) => all).map(([name]) => name));
+}
+
+/**
+ * Derive the affected-package set for a diff.
+ *
+ * @param root - Workspace root.
+ * @param changedPaths - Repo-relative changed paths.
+ * @param opts - `outsideTests`: narrow a non-workspace path to the test files
+ *   of its directory ({@link AffectedScope} `outsideTests`) instead of the
+ *   whole workspace, for consumers that check or run those files (T13754).
+ *   CLEO-owned config files never widen the scope; they are returned as
+ *   `cleoConfig` for `tool:config-schema` to judge (T13779).
+ * @returns The directly changed packages plus their transitive dependents, or
+ *   `full` naming the paths that affect the whole workspace.
+ * @task T12635
+ * @task T13754
+ * @task T13779
+ */
+export function deriveAffectedPackages(
+  root: string,
+  changedPaths: readonly string[],
+  opts: { outsideTests?: boolean } = {},
+): AffectedScope {
+  const packages = listWorkspacePackages(root).sort((a, b) => b.dir.length - a.dir.length);
+  const direct = new Set<string>();
+  const workspaceWide: string[] = [];
+  const cleoConfig: string[] = [];
+  for (const path of changedPaths.map(slashSeparated)) {
+    // T13779: CLEO's own config is judged by tool:config-schema, not by tests.
+    if (cleoConfigSchemaFor(path) !== null) {
+      cleoConfig.push(path);
+      continue;
+    }
+    // A standalone root package holds every path, but docs stay ignored there
+    // as they are outside the packages of a workspace (T13403).
+    const owner = packages.find(
+      (p) => inPackageDir(path, p.dir) && (p.dir !== '' || !isCiDocumentPath(path)),
+    );
+    if (owner) direct.add(owner.name);
+    else if (!isCiDocumentPath(path)) workspaceWide.push(path);
+  }
+  let outsideTests: string[] | undefined;
+  if (workspaceWide.length > 0) {
+    const outside = opts.outsideTests ? outsideTestFiles(root, workspaceWide, packages) : null;
+    if (outside === null || 'unscoped' in outside) {
+      return {
+        scope: 'full',
+        reason: `outside every workspace package, so every package may be affected: ${(outside?.unscoped ?? workspaceWide).join(', ')}`,
+      };
+    }
+    outsideTests = outside.files;
+  }
+  const affected = dependentsClosure(packages, direct);
+  return {
+    scope: 'affected',
+    direct: [...direct].sort(),
+    packages: [...affected].sort(),
+    ...(outsideTests ? { outsideTests } : {}),
+    ...(cleoConfig.length > 0 ? { cleoConfig } : {}),
+  };
 }
 
 /** A vitest project as vitest itself resolves it: its name and root directory. */
@@ -309,10 +549,10 @@ const vitestProjectsMemo = new Map<string, Promise<VitestProjectsResult>>();
 function treeStateKey(root: string): string | null {
   const head = git(root, ['rev-parse', 'HEAD']);
   const diff = git(root, ['diff', 'HEAD']);
-  const untracked = git(root, ['ls-files', '--others', '--exclude-standard']);
+  const untracked = untrackedChangePaths(root);
   if (head === null || diff === null || untracked === null) return null;
   const hash = createHash('sha256').update(diff);
-  for (const path of untracked.split('\n').filter(Boolean)) {
+  for (const path of untracked) {
     try {
       const st = statSync(join(root, path));
       hash.update(`\0${path}\0${st.size}\0${st.mtimeMs}`);
@@ -359,8 +599,7 @@ export function listVitestProjects(
       : (canonical: 'test') =>
           acquireGlobalSlot(canonical, {
             footprintBytes: LIGHT_FOOTPRINT_BYTES,
-            timeoutMs: 1,
-            pollMs: 1,
+            timeoutMs: 0,
           }));
   const pending = resolveVitestProjects(root, acquire);
   if (key !== null) {
@@ -552,34 +791,56 @@ export function buildAffectedTestCommand(
 
 function git(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync('git', args, {
-      cwd,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    return execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).trim();
   } catch {
     return null;
   }
 }
 
 /**
- * The merge-base of HEAD and origin's default branch — where the branch's own
- * commits begin.
+ * The checkout's own untracked, not-ignored files, or null when git fails
+ * (T14052). Nothing inside a nested repository or linked worktree counts: git
+ * lists a nested checkout it recognises as one `dir/` entry, and descends into
+ * one whose `.git` file it cannot resolve (`.worktrees/x/.npmrc`), so both are
+ * dropped — any path below a directory (under the root) holding a `.git` file
+ * or directory belongs to that other checkout, not to this change.
  *
- * @param root - Execution root.
- * @returns The merge-base commit, or null when no origin default branch
- *   exists or git fails.
- * @task T12965
+ * @param root - Execution root; the listed paths are relative to it.
+ * @returns Root-relative untracked file paths.
+ * @task T14052
  */
-export function originDefaultMergeBase(root: string): string | null {
-  const symbolic = git(root, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
-  const base =
-    symbolic?.replace(/^refs\/remotes\//, '') ??
-    ['origin/main', 'origin/master'].find(
-      (ref) => git(root, ['rev-parse', '--verify', '--quiet', `refs/remotes/${ref}`]) !== null,
-    );
-  return base ? git(root, ['merge-base', base, 'HEAD']) || null : null;
+function untrackedChangePaths(root: string): string[] | null {
+  const listed = git(root, ['ls-files', '--others', '--exclude-standard']);
+  if (listed === null) return null;
+  const nested = new Map<string, boolean>();
+  const isNestedCheckout = (dir: string): boolean => {
+    let hit = nested.get(dir);
+    if (hit === undefined) {
+      hit = existsSync(join(root, dir, '.git'));
+      nested.set(dir, hit);
+    }
+    return hit;
+  };
+  return listed.split('\n').filter((path) => {
+    if (path === '' || path.endsWith('/')) return false;
+    const parts = slashSeparated(path).split('/');
+    for (let i = 1; i < parts.length; i++) {
+      if (isNestedCheckout(parts.slice(0, i).join('/'))) return false;
+    }
+    return true;
+  });
 }
+
+// T14007: one home for origin's default branch (git/base-ref.ts); re-exported for callers.
+export { originDefaultMergeBase };
 
 /**
  * Files CLEO itself writes into a project for its harness hooks (T12983,
@@ -605,14 +866,15 @@ export const CLEO_MANAGED_SCOPE_EXCLUDES: readonly string[] = Object.freeze([
  *
  * @param root - Execution root (the CLEO root of the checkout).
  * @param mergeBase - `merge-base(origin/<default>, HEAD)`.
- * @param key - `scopeExcludes` (T13135) or `runtimePaths` (T13554).
+ * @param key - `scopeExcludes` (T13135), `runtimePaths` (T13554) or
+ *   `typecheckOnlyDependents` (T13783).
  * @returns The declared patterns; none when the file or key is absent there.
  * @task T13554
  */
 export function declaredEvidencePatterns(
   root: string,
   mergeBase: string,
-  key: 'scopeExcludes' | 'runtimePaths',
+  key: 'scopeExcludes' | 'runtimePaths' | 'typecheckOnlyDependents',
 ): string[] {
   const raw = git(root, ['show', `${mergeBase}:./.cleo/project-context.json`]);
   const evidence = raw === null ? null : parseRawProjectContext(raw)?.['evidence'];
@@ -623,6 +885,34 @@ export function declaredEvidencePatterns(
   return Array.isArray(declared)
     ? declared.filter((p): p is string => typeof p === 'string' && p.trim() !== '')
     : [];
+}
+
+/**
+ * The project context evidence reads its commands from (review of #2302): the
+ * default-branch (merge-base) copy of `.cleo/project-context.json` whenever
+ * the working copy differs from it, so a change cannot relax the test, lint
+ * or typecheck commands that judge it; the working copy otherwise. A tracked
+ * file the default branch lacks yields none (the change added it).
+ *
+ * @param storeRoot - CLEO store root (holds the working copy).
+ * @param root - Execution root (the git checkout).
+ * @returns The context to read commands from, or null.
+ * @task T13779
+ */
+export function evidenceProjectContext(
+  storeRoot: string,
+  root: string,
+): Record<string, unknown> | null {
+  const working = readRawProjectContext(storeRoot);
+  const mergeBase = originDefaultMergeBase(root);
+  if (!mergeBase) return working;
+  const raw = git(root, ['show', `${mergeBase}:./.cleo/project-context.json`]);
+  if (raw === null) {
+    const tracked = git(root, ['ls-files', '--', '.cleo/project-context.json']);
+    return tracked ? null : working;
+  }
+  const base = parseRawProjectContext(raw);
+  return isDeepStrictEqual(base, working) ? working : base;
 }
 
 /**
@@ -664,20 +954,52 @@ export function isScopeExcluded(
   return declared.some((pattern) => pattern === rel || matchesGlob(rel, pattern));
 }
 
+/**
+ * Built-in session-state directories: an untracked file under one is never
+ * part of a change (T13780). Everything else is declared through
+ * `evidence.scopeExcludes`, never by a blanket dot-directory rule.
+ */
+const UNTRACKED_STATE_DIRS: readonly string[] = ['.cleo/rcasd/', '.claude/'];
+
 /** The changed paths evidence scoping counts, and the ones it set aside. */
 export interface ScopedChangedPaths {
   /** Paths that count, as {@link changedPathsSinceDefault} returns them. */
   readonly paths: string[];
   /** Changed paths set aside as out of scope (managed hook files, declared excludes). */
   readonly excluded: string[];
+  /**
+   * Untracked files that are not part of the change (T14125; T14000 set
+   * aside only those outside the change's directories): evidence binds to
+   * what is committed or staged, never to stray files in the checkout. Evidence
+   * records them so `cleo complete` can refuse it once one of them is
+   * committed. Stage a file (`git add`, or `git add -N`) to make it count.
+   */
+  readonly untrackedSetAside: string[];
 }
 
 /**
+ * The most untracked files evidence sets aside (T14000, review of #2426).
+ * Above it nothing is set aside: every untracked file counts, so an atom
+ * never carries thousands of paths.
+ */
+export const MAX_UNTRACKED_SET_ASIDE = 500;
+
+/**
  * Paths the tree under test changed relative to origin's default branch:
- * committed (`merge-base(origin/<default>, HEAD)..HEAD`), uncommitted tracked
- * edits and untracked files — the tests run on the working tree, so all matter
- * — split into the ones that count and the ones set aside as out of scope
- * ({@link isScopeExcluded}, T13135).
+ * committed (`merge-base(origin/<default>, HEAD)..HEAD`) and uncommitted
+ * tracked edits, which include staged files and `git add -N` intent-to-add
+ * files — split into the ones that count and the ones set aside as out of
+ * scope ({@link isScopeExcluded}, T13135).
+ *
+ * An untracked file is never the change (T14125): a pre-existing stub such as
+ * `.worktrees/x/.npmrc` must not widen the scope to the whole suite. Each one
+ * is returned as `untrackedSetAside` instead (tool or session state under
+ * {@link UNTRACKED_STATE_DIRS}, and paths the default branch's
+ * `evidence.scopeExcludes` matches, are dropped without a record, T13780). A
+ * file a later commit adds keeps the same tree hash, so the evidence records
+ * the set-aside files and `cleo complete` refuses it once one is committed
+ * (T14000, the review of #2302 hazard). More than
+ * {@link MAX_UNTRACKED_SET_ASIDE} such files are not set aside at all.
  *
  * Excludes are anchored at the CLEO root: diff paths are relative to the git
  * top level, so a CLEO root in a subdirectory strips its prefix before
@@ -687,6 +1009,7 @@ export interface ScopedChangedPaths {
  * @returns The split, or null when no origin default branch exists or git fails.
  * @task T12635
  * @task T13135
+ * @task T14125
  */
 export function scopedChangedPaths(root: string): ScopedChangedPaths | null {
   const mergeBase = originDefaultMergeBase(root);
@@ -694,7 +1017,7 @@ export function scopedChangedPaths(root: string): ScopedChangedPaths | null {
   // A git failure is not an empty diff (T12657): no answer, so no scoped run.
   const committed = git(root, ['diff', '--name-only', '--no-renames', mergeBase, 'HEAD']);
   const uncommitted = git(root, ['diff', '--name-only', '--no-renames', 'HEAD']);
-  const untracked = git(root, ['ls-files', '--others', '--exclude-standard']);
+  const untracked = untrackedChangePaths(root);
   const prefix = git(root, ['rev-parse', '--show-prefix']);
   if (committed === null || uncommitted === null || untracked === null || prefix === null) {
     return null;
@@ -713,11 +1036,27 @@ export function scopedChangedPaths(root: string): ScopedChangedPaths | null {
   const lines = (text: string): string[] => text.split('\n').filter(Boolean);
   const paths = new Set<string>();
   const excluded = new Set<string>();
+  const setAside = new Set<string>();
   for (const path of [...lines(committed), ...lines(uncommitted)]) {
     (out(path, prefix) ? excluded : paths).add(path);
   }
-  for (const path of lines(untracked)) (out(path, '') ? excluded : paths).add(path);
-  return { paths: [...paths].sort(), excluded: [...excluded].sort() };
+  for (const path of untracked) {
+    const rel = slashSeparated(path);
+    if (UNTRACKED_STATE_DIRS.some((dir) => rel.startsWith(dir))) continue;
+    // Declared or managed state: never package code (isScopeExcluded refuses those).
+    if (isScopeExcluded(rel, declared, packageDirs)) continue;
+    setAside.add(path);
+  }
+  // Too many to record: judge them all, as an un-narrowed run does.
+  if (setAside.size > MAX_UNTRACKED_SET_ASIDE) {
+    for (const path of setAside) paths.add(path);
+    setAside.clear();
+  }
+  return {
+    paths: [...paths].sort(),
+    excluded: [...excluded].sort(),
+    untrackedSetAside: [...setAside].sort(),
+  };
 }
 
 /**
@@ -748,6 +1087,17 @@ export type AffectedTestRun =
       untested: string[];
       /** The template the command came from, declared or derived (T13125). */
       template: AffectedTemplate;
+      /**
+       * Test files the run names: outside every package for a non-workspace
+       * change (T13754), or the files the import graph reaches (T14366).
+       */
+      testFiles?: string[];
+      /** The files are the import-graph selection, not a package's whole suite (T14366). */
+      fileLevel?: true;
+      /** Changed CLEO config the run leaves to `tool:config-schema` (T13779). */
+      configPaths?: string[];
+      /** Untracked files the scope left out, recorded on the atom (T14125). */
+      untrackedSetAside?: string[];
     }
   | {
       ok: false;
@@ -775,9 +1125,8 @@ export async function planAffectedTestRun(
   root: string,
   opts: { wait?: boolean } = {},
 ): Promise<AffectedTestRun> {
-  const { readRawProjectContext } = await import('./tool-resolver.js');
   const testing = (
-    readRawProjectContext(storeRoot) as {
+    evidenceProjectContext(storeRoot, root) as {
       testing?: { affectedCommand?: unknown; command?: unknown };
     } | null
   )?.testing;
@@ -806,7 +1155,8 @@ export async function planAffectedTestRun(
       reason: `${error instanceof Error ? error.message : String(error)} (.cleo/project-context.json)`,
     };
   }
-  const changed = changedPathsSinceDefault(root);
+  const scoped = scopedChangedPaths(root);
+  const changed = scoped?.paths ?? null;
   if (changed === null) {
     return {
       ok: false,
@@ -826,7 +1176,7 @@ export async function planAffectedTestRun(
         'use tool:test, or a test-run: report of the changed test files.',
     };
   }
-  const scope = deriveAffectedPackages(root, changed);
+  const scope = deriveAffectedPackages(root, changed, { outsideTests: true });
   if (scope.scope === 'full') {
     return {
       ok: false,
@@ -834,13 +1184,84 @@ export async function planAffectedTestRun(
       reason: `The change touches paths ${scope.reason}. Run the full suite: tool:test.`,
     };
   }
+  const outside = scope.outsideTests ?? [];
+  const config = {
+    ...(scope.cleoConfig ? { configPaths: scope.cleoConfig } : {}),
+    ...(scoped && scoped.untrackedSetAside.length > 0
+      ? { untrackedSetAside: scoped.untrackedSetAside }
+      : {}),
+  };
+  if (outside.length > 0) {
+    // T13754: one affected command cannot both select packages and name files.
+    if (scope.packages.length > 0) {
+      return {
+        ok: false,
+        codeName: 'E_EVIDENCE_INSUFFICIENT',
+        reason:
+          `The change touches workspace package(s) ${scope.packages.join(', ')} and test files ` +
+          `outside every package (${outside.slice(0, 5).join(', ')}${outside.length > 5 ? ', …' : ''}). ` +
+          'Record a test-run: report that runs those files and a test file of each affected package',
+      };
+    }
+    // With a vitest template the files replace {projects}, so the repo's own
+    // config collects them (an uncollectable file fails the run); otherwise
+    // node's built-in runner, the one every Node project has.
+    const { cmd, args } = templateWords.includes('{projects}')
+      ? {
+          cmd: templateWords[0]!,
+          args: templateWords.slice(1).flatMap((w) => (w === '{projects}' ? outside : [w])),
+        }
+      : { cmd: 'node', args: ['--test', ...outside] };
+    return {
+      ok: true,
+      command: {
+        canonical: 'test',
+        displayName: 'test-affected',
+        cmd,
+        args,
+        source: 'project-context',
+      },
+      packages: [],
+      projects: [],
+      untested: [],
+      template: resolved,
+      testFiles: outside,
+      ...config,
+    };
+  }
   if (scope.packages.length === 0) {
     return {
       ok: false,
       codeName: 'E_EVIDENCE_INSUFFICIENT',
-      reason:
-        'The change touches no workspace package, so there is nothing to test by scope; use tool:test.',
+      reason: scope.cleoConfig
+        ? `The change touches no workspace package, only CLEO config (${scope.cleoConfig.join(', ')}); use tool:config-schema.`
+        : 'The change touches no workspace package, so there is nothing to test by scope; use tool:test.',
     };
+  }
+  // T14366: with a vitest template, the test files whose import graph reaches
+  // the change replace {projects}; package-level selection when it cannot speak.
+  if (templateWords.includes('{projects}')) {
+    const { selectAffectedTestFiles } = await import('./affected-tests.js');
+    const files = selectAffectedTestFiles(root, changed);
+    if (files.mode === 'affected') {
+      return {
+        ok: true,
+        command: {
+          canonical: 'test',
+          displayName: 'test-affected',
+          cmd: templateWords[0]!,
+          args: templateWords.slice(1).flatMap((w) => (w === '{projects}' ? files.testFiles : [w])),
+          source: 'project-context',
+        },
+        packages: scope.packages,
+        projects: [],
+        untested: [],
+        template: resolved,
+        testFiles: files.testFiles,
+        fileLevel: true,
+        ...config,
+      };
+    }
   }
   const targets = templateWords.includes('{projects}')
     ? await affectedTestTargets(root, scope.packages, scope.direct, (r) =>
@@ -871,6 +1292,7 @@ export async function planAffectedTestRun(
     projects,
     untested,
     template: resolved,
+    ...config,
   };
 }
 
@@ -942,9 +1364,8 @@ export async function planScopedTestRun(
   root: string,
   opts: { wait?: boolean; mergeState?: () => Promise<MergeVerdict> } = {},
 ): Promise<ScopedTestRun> {
-  const { readRawProjectContext } = await import('./tool-resolver.js');
   const testing = (
-    readRawProjectContext(storeRoot) as {
+    evidenceProjectContext(storeRoot, root) as {
       testing?: { affectedCommand?: unknown; command?: unknown; preferAffected?: unknown };
     } | null
   )?.testing;

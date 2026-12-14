@@ -8,6 +8,7 @@
  * @epic T134
  */
 
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -73,7 +74,15 @@ vi.mock('../../store/data-accessor.js', () => ({
 }));
 
 // Mock @huggingface/transformers to prevent model downloads in tests
+const modelCache = vi.hoisted(() => ({ dir: '' }));
+
 vi.mock('@huggingface/transformers', () => ({
+  env: {
+    allowRemoteModels: true,
+    get cacheDir() {
+      return modelCache.dir;
+    },
+  },
   pipeline: vi
     .fn()
     .mockResolvedValue(vi.fn().mockResolvedValue({ data: new Float32Array(384).fill(0.1) })),
@@ -527,8 +536,26 @@ describe('extractFromTranscript (wrapper) — brain-automation integration', () 
 // ============================================================================
 
 describe('runBrainMaintenance', () => {
-  beforeEach(() => {
+  // A real project with an empty store: runBrainMaintenance refuses a project
+  // with no store (E_BRAIN_STORE_MISSING) before any step (T14748).
+  let root: string;
+  let savedCleoDir: string | undefined;
+
+  beforeEach(async () => {
     vi.clearAllMocks();
+    let cleoDir: string;
+    ({ tempDir: root, cleoDir } = await makeTempDir('cleo-brain-maint-'));
+    await writeFile(join(cleoDir, 'cleo.db'), '');
+    savedCleoDir = process.env['CLEO_DIR'];
+    process.env['CLEO_DIR'] = cleoDir;
+  });
+
+  afterEach(async () => {
+    const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+    closeBrainDb();
+    if (savedCleoDir === undefined) delete process.env['CLEO_DIR'];
+    else process.env['CLEO_DIR'] = savedCleoDir;
+    await cleanTempDir(root);
   });
 
   it('runs all 3 steps by default', async () => {
@@ -536,10 +563,10 @@ describe('runBrainMaintenance', () => {
     const { applyTemporalDecay, consolidateMemories } = await import('../brain-lifecycle.js');
     const { populateEmbeddings } = await import('../brain-retrieval.js');
 
-    const result = await runBrainMaintenance('/mock/root');
+    const result = await runBrainMaintenance(root);
 
-    expect(applyTemporalDecay).toHaveBeenCalledWith('/mock/root');
-    expect(consolidateMemories).toHaveBeenCalledWith('/mock/root');
+    expect(applyTemporalDecay).toHaveBeenCalledWith(root);
+    expect(consolidateMemories).toHaveBeenCalledWith(root);
     expect(populateEmbeddings).toHaveBeenCalled();
 
     expect(result).toHaveProperty('decay');
@@ -552,7 +579,7 @@ describe('runBrainMaintenance', () => {
     const { runBrainMaintenance } = await import('../brain-maintenance.js');
     const { applyTemporalDecay } = await import('../brain-lifecycle.js');
 
-    const result = await runBrainMaintenance('/mock/root', { skipDecay: true });
+    const result = await runBrainMaintenance(root, { skipDecay: true });
 
     expect(applyTemporalDecay).not.toHaveBeenCalled();
     expect(result.decay.affected).toBe(0);
@@ -562,7 +589,7 @@ describe('runBrainMaintenance', () => {
     const { runBrainMaintenance } = await import('../brain-maintenance.js');
     const { consolidateMemories } = await import('../brain-lifecycle.js');
 
-    const result = await runBrainMaintenance('/mock/root', { skipConsolidation: true });
+    const result = await runBrainMaintenance(root, { skipConsolidation: true });
 
     expect(consolidateMemories).not.toHaveBeenCalled();
     expect(result.consolidation.merged).toBe(0);
@@ -573,7 +600,7 @@ describe('runBrainMaintenance', () => {
     const { runBrainMaintenance } = await import('../brain-maintenance.js');
     const { populateEmbeddings } = await import('../brain-retrieval.js');
 
-    const result = await runBrainMaintenance('/mock/root', { skipEmbeddings: true });
+    const result = await runBrainMaintenance(root, { skipEmbeddings: true });
 
     expect(populateEmbeddings).not.toHaveBeenCalled();
     expect(result.embeddings.processed).toBe(0);
@@ -583,7 +610,7 @@ describe('runBrainMaintenance', () => {
     const { runBrainMaintenance } = await import('../brain-maintenance.js');
     const progressCalls: Array<[string, number, number]> = [];
 
-    await runBrainMaintenance('/mock/root', {
+    await runBrainMaintenance(root, {
       onProgress: (step, current, total) => {
         progressCalls.push([step, current, total]);
       },
@@ -597,7 +624,7 @@ describe('runBrainMaintenance', () => {
   it('returns structured result with duration', async () => {
     const { runBrainMaintenance } = await import('../brain-maintenance.js');
 
-    const result = await runBrainMaintenance('/mock/root');
+    const result = await runBrainMaintenance(root);
 
     expect(typeof result.duration).toBe('number');
     expect(result.duration).toBeGreaterThanOrEqual(0);
@@ -608,7 +635,7 @@ describe('runBrainMaintenance', () => {
   it('skips all steps when all skip flags set — returns zero counts', async () => {
     const { runBrainMaintenance } = await import('../brain-maintenance.js');
 
-    const result = await runBrainMaintenance('/mock/root', {
+    const result = await runBrainMaintenance(root, {
       skipDecay: true,
       skipConsolidation: true,
       skipEmbeddings: true,
@@ -702,6 +729,23 @@ describe('EmbeddingQueue', () => {
 // ============================================================================
 
 describe('LocalEmbeddingProvider', () => {
+  // A fake cached model file whose hash the load verifies (T13740).
+  beforeEach(async () => {
+    modelCache.dir = await mkdtemp(join(tmpdir(), 'cleo-model-cache-'));
+    const onnxDir = join(modelCache.dir, 'Xenova', 'all-MiniLM-L6-v2', 'onnx');
+    await mkdir(onnxDir, { recursive: true });
+    await writeFile(join(onnxDir, 'model.onnx'), 'fake weights');
+    const { __resetLocalEmbeddingStateForTests, __setExpectedModelSha256ForTests } = await import(
+      '../embedding-local.js'
+    );
+    __resetLocalEmbeddingStateForTests();
+    __setExpectedModelSha256ForTests(createHash('sha256').update('fake weights').digest('hex'));
+  });
+
+  afterEach(async () => {
+    await rm(modelCache.dir, { recursive: true, force: true });
+  });
+
   it('class exists and can be instantiated', async () => {
     const { LocalEmbeddingProvider } = await import('../embedding-local.js');
     const provider = new LocalEmbeddingProvider();

@@ -1,5 +1,7 @@
 # @cleocode/contracts
 
+> Part of [CLEO](https://github.com/kryptobaseddev/cleo#readme). Start with the root README; run `cleo <command> --help` for any command.
+
 Canonical wire-format type surface for the CLEO ecosystem. All operation `Params`/`Result` types, domain discriminated unions, LAFS envelope types, and shared primitives live here — making this package the **SSoT** (single source of truth) for every CLEO dispatch operation.
 
 ## Position in the Architecture
@@ -179,7 +181,6 @@ All domains follow the `<Op>Params` / `<Op>Result` naming convention. Available 
 | `validate.ts` | `CheckOps` | Evidence gates, verification |
 | `release.ts` | `ReleaseOps` | CalVer release operations plus T10483 command/template shared-surface contract |
 | `sentient.ts` | `SentientOps` | Tier-2 proposal management |
-| `conduit.ts` | `ConduitOps` | Messaging transport |
 | `research.ts` | `ResearchOps` | LOOM research stage |
 | `skills.ts` | `SkillsOps` | Agent skill management |
 | `playbook.ts` | `PlaybookOps` | `.cantbook` playbook execution |

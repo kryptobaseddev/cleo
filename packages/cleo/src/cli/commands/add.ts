@@ -23,6 +23,7 @@ import { defineCommand, showUsage } from 'citty';
 import { dispatchRaw, handleRawError, maybeEmitDescribe } from '../../dispatch/adapters/cli.js';
 import { collectMutateInput } from '../lib/collect-input.js';
 import { cliError, cliOutput, humanInfo, humanWarn } from '../renderers/index.js';
+import { mergedAcceptance, strayArguments, strayArgumentsMessage } from '../repeated-flags.js';
 
 /**
  * cleo add — create a new task.
@@ -134,7 +135,9 @@ export const addCommand = defineCommand({
     },
     acceptance: {
       type: 'string',
-      description: 'Pipe-separated acceptance criteria (e.g. "AC1|AC2|AC3")',
+      description:
+        'Pipe-separated acceptance criteria (e.g. "AC1|AC2|AC3")' +
+        ' A value that starts with -- is a criterion unless it is a bare flag name (--files, --files=x); --my_flag and "--files only" are criteria, and a bare -- ends the flags.',
     },
     depends: {
       type: 'string',
@@ -253,7 +256,7 @@ export const addCommand = defineCommand({
         'Comma-separated related task IDs with optional type suffix (e.g. "T001:blocks,T002")',
     },
   },
-  async run({ args, cmd }) {
+  async run({ args, cmd, rawArgs }) {
     // T11692 (DHQ-057) — `cleo add --describe` prints the op's I/O schema
     // (created task ID is a bare string at /data/created/0, NOT /data/created/0/id).
     if (maybeEmitDescribe('mutate', 'tasks', 'add', { command: 'add' })) return;
@@ -335,6 +338,23 @@ export const addCommand = defineCommand({
 
     if (!args.title) {
       await showUsage(cmd);
+      return;
+    }
+
+    // T14809: an extra positional word (say a second criterion left outside --acceptance) used
+    // to be dropped without a word. Refuse it, naming the word.
+    const stray = strayArguments(args);
+    if (stray.length > 0) {
+      cliError(
+        strayArgumentsMessage('add', stray),
+        ExitCode.VALIDATION_ERROR,
+        {
+          name: 'E_VALIDATION_FAILED',
+          fix: 'Quote the argument, or give several criteria as one --acceptance "A|B" (or repeat --acceptance).',
+        },
+        { operation: 'tasks.add' },
+      );
+      process.exit(ExitCode.VALIDATION_ERROR);
       return;
     }
 
@@ -422,7 +442,7 @@ export const addCommand = defineCommand({
       description: (args.description ?? args.desc) as string | undefined,
       filesInfer: args['files-infer'] as boolean | undefined,
       filesRaw: args.files as string | undefined,
-      acceptanceRaw: args.acceptance as string | undefined,
+      acceptanceRaw: mergedAcceptance(args.acceptance as string | undefined, rawArgs),
       parentRaw: parentRawForInference,
       type: params['type'] as string | undefined,
     });

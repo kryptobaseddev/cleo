@@ -40,7 +40,7 @@
 //! - [`git`] — substitute SDK surface for worktrunk's `git::*` types
 //!   ([`git::BranchDeletionMode`], [`git::RefSnapshot`], [`git::Repo`] trait,
 //!   [`git::ProcessRepo`] default impl). See
-//!   `docs/research/t10219-worktrunk-sdk-interface-audit.md` for rationale.
+//!   the docs store doc `t10219-sdk-interface-audit` for rationale.
 //! - [`config`] — field-only SDK projection of worktrunk's
 //!   `config::UserConfig` ([`config::UserConfigDto`],
 //!   [`config::CopyIgnoredConfig`]).
@@ -99,6 +99,7 @@ pub mod cache;
 pub mod config;
 pub mod copy;
 pub mod diff;
+pub mod file_lock;
 pub mod git;
 pub mod git_wt;
 pub mod path;

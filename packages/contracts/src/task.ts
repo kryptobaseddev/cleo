@@ -24,7 +24,7 @@
 import type { AcceptanceGate, AcceptanceGateResult } from './acceptance-gate.js';
 import type { AcRow } from './data-accessor.js';
 import type { HeavyToolResourcePlan } from './resource-governor.js';
-import type { TaskStatus } from './status-registry.js';
+import type { CancellationKind, TaskStatus } from './status-registry.js';
 
 export type { TaskStatus };
 
@@ -73,6 +73,9 @@ export type TaskType = 'saga' | 'epic' | 'task' | 'subtask';
  * @task T9072
  */
 export type TaskKind = 'work' | 'research' | 'experiment' | 'bug' | 'spike' | 'release';
+
+/** Provenance of a stored pipeline stage; legacy rows without evidence are unknown. */
+export type TaskPipelineStageSource = 'explicit' | 'inherited' | 'default' | 'unknown';
 
 /**
  * Task scope axis — granularity of work. Orthogonal to {@link TaskType} and
@@ -144,6 +147,42 @@ export type VerificationAgent =
   | 'security'
   | 'docs';
 
+/**
+ * The only blockers a closure waiver may clear (T14812): a PR the evidence
+ * check cannot verify, and criteria with no evidence link. No other gate, and
+ * no project-wide switch, can be waived this way.
+ */
+export const CLOSURE_WAIVER_GATES = ['pr-unverified', 'ac-mapping-needed'] as const;
+
+/** A blocker a closure waiver may clear. */
+export type ClosureWaiverGate = (typeof CLOSURE_WAIVER_GATES)[number];
+
+/** Shortest reason a closure waiver accepts, after trimming. */
+export const CLOSURE_WAIVER_MIN_REASON = 20;
+
+/**
+ * An approved closure waiver (T14812), recorded by
+ * `cleo verify <id> --waive <gate> --approved-by <name> --reason "<text>"`.
+ * The task still closes through `cleo complete`; the record marks it as
+ * closed-by-waiver. It is never evidence that the work was implemented.
+ */
+export interface ClosureWaiver {
+  /** Waiver id, the `waiver:<id>` evidence atom. */
+  id: string;
+  /** The blocker waived. */
+  gate: ClosureWaiverGate;
+  /** Who approved the waiver. */
+  approvedBy: string;
+  /** Why, in the approver's words. */
+  reason: string;
+  /** Who recorded it. */
+  recordedBy: string;
+  /** ISO 8601 time it was recorded. */
+  recordedAt: string;
+  /** The merged PR the waiver was judged against (`cleo verify --waive --pr`, T14820). */
+  prNumber?: number;
+}
+
 /** Verification gate names. */
 export type VerificationGate =
   | 'implemented'
@@ -172,6 +211,10 @@ export interface EvidenceMergeAnchor {
   mergedAt: string;
   /** Paths the PR changed. */
   changedPaths?: readonly string[];
+  /** Paths the PR deleted: absent from its merge tree, so never `files:` artifacts (T14030). */
+  deletedPaths?: readonly string[];
+  /** The PR's number, named when a `files:` path it deleted is refused (T14030). */
+  prNumber?: number;
 }
 
 /** Task and criterion scope used while validating evidence, independent of PR metadata. */
@@ -198,6 +241,32 @@ export interface EvidenceValidationContext {
    * Takes precedence over {@link EvidenceValidationContext.artifactCommitSha}.
    */
   artifactPrs?: ReadonlyArray<EvidenceMergeAnchor>;
+  /**
+   * Every `test-run:` path in the evidence write (T14031). A report's coverage
+   * of the change is judged over the test files all of them passed, so a
+   * vitest report and a Playwright report together cover unit and e2e files;
+   * each report is still validated on its own.
+   */
+  testRunPaths?: readonly string[];
+  /**
+   * The task's criteria this write names with `satisfies:<task>#AC…` (T14094),
+   * with their `AC<n>` alias. A merged PR of another task links to this task
+   * only through them: each must name the files the PR changed, and none may
+   * have been written or edited after the PR merged (`createdAt` and
+   * `updatedAt`: an edit gives a criterion a new row). Both are UTC ISO-8601
+   * with a zone, normalised by the writer from the store's zoneless text.
+   */
+  creditedCriteria?: ReadonlyArray<
+    Pick<AcRow, 'id' | 'text' | 'createdAt' | 'updatedAt'> & { alias: string }
+  >;
+  /**
+   * The merge sweep records this write from a PR's `Closes:`/`Refs:` line
+   * (T14259). A `pr:` atom then links to the task when that PR's body names
+   * it on such a line and a non-author `met` verdict covers every criterion
+   * the line names on the PR head, whatever the PR's title or declared files
+   * say. Only the sweep sets it; `cleo done --pr` keeps the older checks.
+   */
+  reviewedLinkage?: boolean;
   /**
    * Validate without persisting anything: `pr:`/`ci:` lookups write neither
    * the PR-result cache nor the branch-protection cache (T12671 review — the
@@ -270,6 +339,14 @@ export type EvidenceAtom =
          * recorded root or falls back to `path`, and the sha256 still decides.
          */
         resolvedPath?: string;
+        /**
+         * Merge commits of earlier `pr:` atoms in the same write whose own
+         * hunks these bytes still carry (T14025). The file is read at the
+         * latest cited PR that changed it; an earlier PR it also proves is
+         * listed here, so a later edit elsewhere in the file does not leave
+         * that PR unproven. Absent when the file proves no earlier PR.
+         */
+        carries?: string[];
       }>;
     }
   | {
@@ -303,6 +380,13 @@ export type EvidenceAtom =
        * longer matches, unless `ci:<pr>` or a full tool run carries the gate.
        */
       treeHash?: string;
+      /**
+       * HEAD as of the run, when it differs from `headSha` because commits
+       * landed on origin's default branch after the run (T13784). Those
+       * commits stand only while they touch none of the change's files, the
+       * test files the report ran, or the shared test configs.
+       */
+      runHeadSha?: string;
       /** Test files the report covered, relative to the bound checkout (capped, T12965). */
       testFiles?: string[];
       /** Total test files the report covered; exceeds `testFiles.length` when capped. */
@@ -313,11 +397,27 @@ export type EvidenceAtom =
        * `tool:test-affected`'s `untestedPackages` (T12965 review).
        */
       untestedPackages?: string[];
+      /** Changed CLEO config this result leaves to `tool:config-schema` in the same gate write (T13778). */
+      configPaths?: string[];
+      /**
+       * Dependents of a declared generated package this report left to a
+       * typecheck (T13783): a `tool:typecheck` or a qa-run typecheck receipt
+       * covering them must be in the same gate write.
+       */
+      typecheckDirs?: string[];
       /**
        * Tracked files matching `evidence.runtimePaths` whose working-tree
        * edits the tree hash left out (T13554).
        */
       runtimeExcluded?: string[];
+      /**
+       * Untracked files the binding did not judge as this change (T14000,
+       * T14125): anything not committed or staged, such as another agent's
+       * work in a shared checkout. The tree hash includes them, so `cleo complete`
+       * and the superseded check refuse this atom as stale once any of them
+       * is tracked (committed into the change): the run never covered it.
+       */
+      untrackedSetAside?: string[];
     }
   | {
       /**
@@ -348,6 +448,19 @@ export type EvidenceAtom =
       uncovered?: string[];
       /** Dependent packages this receipt's roots leave uncovered (T13580). */
       uncoveredPackages?: string[];
+      /** Changed CLEO config this result leaves to `tool:config-schema` in the same gate write (T13778). */
+      configPaths?: string[];
+      /** The change it checked is non-code only, so no typecheck is owed (T13745). */
+      nonCodeChange?: boolean;
+      /** Untracked files set aside at bind time, as for `test-run` (T14000). */
+      untrackedSetAside?: string[];
+      /**
+       * The changed paths each check reads, judged at bind time (T14089): a
+       * check with none is not owed (a `.mjs`-only change owes no typecheck).
+       * Absent on receipts bound before T14089, or when nothing was judged:
+       * then both checks are owed.
+       */
+      owedChecks?: { typecheck: string[]; lint: string[] };
     }
   | {
       kind: 'tool';
@@ -360,11 +473,34 @@ export type EvidenceAtom =
        *
        * Recorded explicitly so the audit trail never implies a tool ran that
        * did not. Only ever set for a GUESSED language default — a command
-       * declared in `project-context.json` is always executed.
+       * declared in `project-context.json` is always executed — or for a
+       * `tool:test` over a non-code-only change (`nonCodeChange`).
        */
       notApplicable?: boolean;
       /** Why the tool was judged inapplicable. Present iff `notApplicable`. */
       reason?: string;
+      /**
+       * Inapplicable because the change is non-code only, not because the
+       * project lacks the toolchain, so it stands for a code task (T13745).
+       */
+      nonCodeChange?: boolean;
+      /**
+       * `tool:config-schema` (T13758): the CLEO-owned config files this run
+       * validated against their CLEO schema. Pinned to `treeHash`, like a
+       * qa-run receipt: a moved tree voids it.
+       */
+      configSchema?: string[];
+      /**
+       * `tool:config-schema` on a change that also touches other paths (T13778):
+       * those paths, which another result in the same gate write must cover.
+       */
+      otherPaths?: string[];
+      /**
+       * `tool:config-schema` judged an already-merged change (T13781): the
+       * `commit:`/`pr:` merge commit whose config files it validated, in place
+       * of a tree pin.
+       */
+      configSchemaCommit?: string;
       /**
        * `affected`: the run covered only the packages the branch diff touches
        * plus their dependents (D11150, T12635). It satisfies testsPassed before
@@ -386,8 +522,18 @@ export type EvidenceAtom =
       affectedPackages?: string[];
       /** The test projects the affected run actually selected (incl. non-package projects). */
       affectedProjects?: string[];
+      /** Test files outside every package the affected run named (T13754). */
+      affectedTestFiles?: string[];
       /** Affected DEPENDENT packages with no test project (a changed one refuses the scope). */
       untestedPackages?: string[];
+      /** Changed CLEO config this result leaves to `tool:config-schema` in the same gate write (T13778). */
+      configPaths?: string[];
+      /**
+       * Untracked files a scoped `tool:test`/`tool:test-affected` result did
+       * not judge as this change (T14125), as on a test-run atom: `cleo
+       * complete` refuses the result once any of them is tracked.
+       */
+      untrackedSetAside?: string[];
       /**
        * Test files that failed and then passed on their single retry
        * (T12961). The run counts as a pass; this marks it as a FLAKY pass so
@@ -399,6 +545,12 @@ export type EvidenceAtom =
        * every uncommitted, not-ignored change applied.
        */
       treeHash?: string;
+      /**
+       * HEAD of the checkout the run measured (T13003). With `treeHash` it lets
+       * verify and complete refuse a run whose checkout lacks the task's
+       * implemented commits. Absent on atoms recorded before T13003.
+       */
+      headSha?: string;
       /** `true` when the result was served from the tool cache (no spawn). */
       cacheHit?: boolean;
       /**
@@ -497,6 +649,13 @@ export type EvidenceAtom =
       prNumber: number;
       /** Merge commit SHA (full 40-char hex) — captured at validate time. */
       mergeCommitSha: string;
+      /**
+       * The PR's final head commit, when GitHub reported it (T14004). A run
+       * bound on this head (or a descendant) tested the PR's work, even when
+       * a squash merge left the merge commit unrelated to it. Absent on atoms
+       * recorded before T14004 and on component PRs.
+       */
+      headSha?: string;
       /** ISO 8601 timestamp when the PR was merged. */
       mergedAt: string;
       /** Number of `SUCCESS` checks across all required workflows. */
@@ -511,6 +670,8 @@ export type EvidenceAtom =
       changedPaths?: string[];
       /** Explicit task relationship established when this atom was accepted. */
       taskId?: string;
+      /** `owner/repo` the atom named (`pr:<owner>/<repo>#<n>`, T13912), lowercased. */
+      repo?: string;
       /**
        * Component PR this (integration) PR landed on the default branch
        * (T12671): the task is linked through it and its files are the change.
@@ -522,6 +683,11 @@ export type EvidenceAtom =
        * change is a deletion implements with `pr:` + `note:` instead of `files:`.
        */
       deletedPaths?: string[];
+      /**
+       * Paths a PR merged directly into its base deleted that exist again at
+       * HEAD (T14024): a `note:` listing one is refused by name.
+       */
+      restoredPaths?: string[];
     }
   | {
       /**
@@ -535,6 +701,8 @@ export type EvidenceAtom =
       kind: 'ci';
       /** PR number (positive integer). */
       prNumber: number;
+      /** `owner/repo` the atom named (`ci:<owner>/<repo>#<n>`, T13912), lowercased. */
+      repo?: string;
       /** Merge commit SHA (full 40-char hex) the checks ran on. */
       mergeCommitSha: string;
       /**
@@ -575,6 +743,8 @@ export type EvidenceAtom =
        * vouches for a PR that was not itself green.
        */
       descendantPrHeadSha?: string;
+      /** Required PR-head check names when pull_request and push requirements differ (T14602). */
+      pullRequestChecks?: string[];
       /**
        * The merge commit's own run FAILED, but every failing job had already
        * failed on its nearest decided first-parent ancestor: the PR inherited
@@ -589,19 +759,168 @@ export type EvidenceAtom =
         baseRunId: number;
       }>;
       /**
+       * The merge commit's own run FAILED, but only on the flaky-quarantine
+       * budget: every failing job's tests all passed (T13809). `descendantSha`
+       * is the later green main run standing in. Each job records its failing
+       * merge-commit run.
+       */
+      nonTestFailures?: Array<{ name: string; mergeRunId: number }>;
+      /**
+       * The merge commit's own run FAILED on tests, but each failing test
+       * file was changed by a later merged PR whose task carries met reviewer
+       * verdicts on that PR's head and whose own text names the test by file
+       * and describe chain: the PR proved the test flaky and fixed it
+       * (T14696). `descendantSha` is a later green main run that includes
+       * that PR and passed the same test files. Each entry records the failing
+       * job's merge-commit run, the test (with its vitest project, when the
+       * run had projects) and the proving PR.
+       */
+      flakeFixedFailures?: Array<{
+        name: string;
+        mergeRunId: number;
+        project?: string;
+        file: string;
+        test: string;
+        proofPr: number;
+        proofTask: string;
+        proofMergeSha: string;
+      }>;
+      /**
+       * The merge commit's own run FAILED, but every failing job failed with
+       * no failed test: its runner was cancelled (T14049), a vitest worker
+       * crashed (T14074), or the CI infrastructure ended it (T14693: the
+       * runner lost communication, the job exceeded its maximum execution
+       * time, or the runner shut down). `descendantSha` is the later green
+       * main run standing in. Each job records its failing merge-commit run
+       * and the cause.
+       */
+      untestedFailures?: Array<{
+        name: string;
+        mergeRunId: number;
+        cause: 'runner-cancel' | 'worker-crash' | 'runner-lost' | 'job-timeout' | 'runner-shutdown';
+      }>;
+      /**
+       * Later default-branch runs the stand-in search looked past before
+       * `descendantSha`, and why (T14086): the flaky-quarantine budget stopped
+       * them before their flake rerun, so a quarantined failure or a test that
+       * only timed out decided nothing.
+       */
+      passedOverRuns?: Array<{ sha: string; jobs: string[]; reason: string }>;
+      /**
        * The PR edited a pinned workflow, so only default-branch `push` runs
        * attested it; its own `pull_request` runs (which ran the edited
        * workflow) were never consulted, and none is re-checked (T13174).
        */
       mainOnly?: boolean;
+      /**
+       * Why the change is workspace-wide (T14032): only a full run speaks for
+       * it, and `descendantSha` is the default branch's head at verify time
+       * (or a commit differing from it only in documentation), descending
+       * from the merge, whose green `push` runs of every required check stood
+       * in whatever the merge commit's own run concluded. Only those push
+       * runs are re-checked.
+       */
+      workspaceWide?: string;
+      /**
+       * `descendantSha` is the default branch's head at verify time standing
+       * in for a SCOPED change (T14434, owner decision D11241): the merge
+       * commit's red or cancelled run was not the PR's, every required check
+       * was green on the PR head (`descendantPrHeadSha`), and every hunk the
+       * PR added was still there at `descendantSha` and at the head it was
+       * read from. Unlike the T12742 stand-in,
+       * `descendantRange` may hold commits that touched the PR's files or a
+       * CI definition.
+       */
+      currentHead?: boolean;
       /** Task the PR was verified to be linked to (T12634). */
       taskId?: string;
       /** Component PR the task is linked through; its CI ran as this integration PR's (T12671). */
       componentPrNumber?: number;
       /** Which configured checks attest each gate (`evidence.ciChecks`). */
       gateChecks?: { testsPassed?: string[]; qaPassed?: string[] };
+      /**
+       * Required jobs CI's own change filter skipped, per gate (T14260): the
+       * diff touched nothing under the package code roots and the required
+       * checks were green, so the skip is CI's verdict that the change
+       * touches nothing those jobs test.
+       */
+      filterSkippedJobs?: { testsPassed?: string[]; qaPassed?: string[] };
       /** Where the required-check list came from (env, project context, branch protection). */
       requiredSource: string;
+    }
+  | {
+      /**
+       * A green run of `.github/workflows/repeat-run.yml` (T14149): one test
+       * file run `runs` times on the default branch, every run passing. Read
+       * from GitHub (workflow, event, branch, latest attempt) and cross-checked
+       * against the run's uploaded report. `headSha` must contain the task's
+       * implemented commits; the test file must be one the task changed or one a
+       * linked criterion names. It links criteria; it does not satisfy
+       * `testsPassed` on its own.
+       *
+       * @task T14149
+       */
+      kind: 'ci-run';
+      /** GitHub Actions run id. */
+      runId: number;
+      /** Commit the run tested (the run's `head_sha` on the default branch). */
+      headSha: string;
+      /** Repo-relative test file the run repeated. */
+      test: string;
+      /** How many consecutive runs passed. */
+      runs: number;
+      /** Run attempt that was judged (the latest). */
+      attempt: number;
+      /** Workflow file of the run. */
+      workflow: string;
+      /** Task the atom was verified for. */
+      taskId?: string;
+    }
+  | {
+      /**
+       * Probed deployment (T14083, owner decision on option (a)): at verify
+       * time CLEO ran a bounded GET of `probeUrl`, it returned 2xx and named
+       * the deployed SHA in its body or an `X-Commit` / `X-Version` header.
+       * `headSha` must contain the task's implemented commits (ancestor or
+       * patch-equivalent); `cleo complete` re-checks only that, never the probe.
+       * Satisfies only the gates in `satisfiesGates`, the project's
+       * `evidence.deploySatisfies` at verify time.
+       *
+       * @task T14083
+       */
+      kind: 'deploy';
+      /** Provider name as given (`railway`, `fly`, …); recorded, not verified. */
+      provider: string;
+      /** Provider deployment id as given; recorded, not verified. */
+      deploymentId: string;
+      /** The deployed commit, resolved to its full SHA. */
+      headSha: string;
+      /** The URL that was probed. */
+      probeUrl: string;
+      /** The probe's result. */
+      probe: {
+        /** HTTP status (2xx). */
+        status: number;
+        /** ISO 8601 time the probe completed. */
+        probedAt: string;
+        /** sha256 of the (bounded) response body read. */
+        bodySha256: string;
+        /** Where the SHA was named: `x-commit`, `x-version` or `body`. */
+        shaSource: 'x-commit' | 'x-version' | 'body';
+      };
+      /** The gates this atom satisfies (`evidence.deploySatisfies` at verify time). */
+      satisfiesGates: VerificationGate[];
+      /**
+       * The provider's own word on the deployment (T14091): `verified: true`
+       * when its API confirmed the deployment is live and was built from
+       * `headSha`; `verified: false` (with why) when no adapter or credential
+       * let CLEO ask, and only the probe stands. Absent on atoms before T14091.
+       */
+      providerCheck?:
+        | { verified: true; status: string; commitSha: string; checkedAt: string }
+        | { verified: false; reason: string };
+      /** Task the atom was verified for. */
+      taskId?: string;
     }
   | {
       /**
@@ -671,6 +990,29 @@ export interface GateEvidence {
   override?: boolean;
   /** Reason given for an override (`CLEO_OWNER_OVERRIDE_REASON` env). */
   overrideReason?: string;
+  /**
+   * Why a scoped run recorded after the merge stands in for this gate where
+   * the change alone would have needed a whole-suite run (T14163). Written by
+   * `cleo complete` when it accepts the stand-in, so the reason outlives the
+   * command's output.
+   */
+  standIn?: GateStandIn;
+}
+
+/**
+ * A recorded post-merge stand-in (T14163): a manifest-only workspace change
+ * (root `package.json` dependency fields and the pnpm lockfile) scoped by the
+ * lockfile importers its merge changed.
+ */
+export interface GateStandIn {
+  /** The stand-in rule that applied. */
+  kind: 'manifest-scoped';
+  /** The merge commit whose lockfile diff was read. */
+  mergeCommit: string;
+  /** Lockfile importers the merge changed; `.` is the root, every package. */
+  importers: string[];
+  /** ISO 8601 time `cleo complete` recorded it. */
+  recordedAt: string;
 }
 
 /** Task verification state. */
@@ -700,6 +1042,11 @@ export interface TaskVerification {
    * @defaultValue undefined
    */
   initializedAt?: string | null;
+  /**
+   * Approved closure waivers (T14812). A task with any is closed by waiver:
+   * `cleo show` and `cleo verify` list them.
+   */
+  closedByWaiver?: ClosureWaiver[];
 }
 
 /** Task provenance tracking. */
@@ -861,6 +1208,23 @@ export interface Task {
    * @defaultValue undefined
    */
   cancellationReason?: string;
+
+  /**
+   * Why the task was cancelled (T14267). `superseded` / `duplicate` name a
+   * {@link Task.replacedBy}; a done replacement covers the child in a parent
+   * rollup with no waiver.
+   *
+   * @defaultValue undefined
+   */
+  cancellationKind?: CancellationKind;
+
+  /**
+   * The task that replaced this cancelled one (T14267). A task reference: it
+   * follows a display-id re-mint like `parentId`.
+   *
+   * @defaultValue undefined
+   */
+  replacedBy?: string;
 
   /** Verification pipeline state. @defaultValue undefined */
   verification?: TaskVerification | null;

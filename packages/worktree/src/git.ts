@@ -4,6 +4,9 @@
  * All git invocations use `execFileSync` / `execFile` with explicit arg
  * arrays (never shell interpolation) to prevent command injection.
  *
+ * T14676 — `gitSync`/`gitSilent` run through `execGitSync`: a timed-out
+ * write gets SIGTERM, a grace period, then SIGKILL, so git removes its locks.
+ *
  * T9545 — every helper now enforces a default per-subprocess timeout
  * (`DEFAULT_GIT_TIMEOUT_MS`) so a wedged git child can never block the
  * spawn pipeline indefinitely. Callers may override per-call.
@@ -12,8 +15,9 @@
  * @task T9545
  */
 
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { execGitSync } from '@cleocode/paths';
 
 const execFileAsync = promisify(execFile);
 
@@ -42,7 +46,7 @@ export const DEFAULT_GIT_TIMEOUT_MS = 180_000;
  * @task T9545
  */
 export function gitSync(args: string[], cwd: string, timeoutMs?: number): string {
-  return execFileSync('git', args, {
+  return execGitSync(args, {
     cwd,
     encoding: 'utf-8',
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -64,11 +68,7 @@ export function gitSync(args: string[], cwd: string, timeoutMs?: number): string
  */
 export function gitSilent(args: string[], cwd: string, timeoutMs?: number): boolean {
   try {
-    execFileSync('git', args, {
-      cwd,
-      stdio: 'pipe',
-      timeout: timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
-    });
+    execGitSync(args, { cwd, stdio: 'pipe', timeout: timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS });
     return true;
   } catch {
     return false;
@@ -166,8 +166,11 @@ export interface AddTransientWorktreeOptions {
   projectRoot: string;
   /** Absolute path where the worktree directory will be created. */
   worktreePath: string;
-  /** Branch name (created or reused if already present). */
-  branch: string;
+  /**
+   * Branch name (created or reused if already present). Omitted, the
+   * worktree is detached at `baseRef` and no branch is touched (T14045).
+   */
+  branch?: string;
   /** Ref to branch from (e.g. `origin/main`, `origin/<branch>`). */
   baseRef: string;
   /**
@@ -203,6 +206,10 @@ export interface AddTransientWorktreeOptions {
  */
 export async function addTransientWorktree(options: AddTransientWorktreeOptions): Promise<void> {
   const { projectRoot, worktreePath, branch, baseRef, resetBranch = true } = options;
+  if (branch === undefined) {
+    await gitAsync(['worktree', 'add', '--detach', worktreePath, baseRef], projectRoot);
+    return;
+  }
   const flag = resetBranch ? '-B' : '-b';
   await gitAsync(['worktree', 'add', flag, branch, worktreePath, baseRef], projectRoot);
 }
@@ -223,4 +230,30 @@ export async function removeTransientWorktree(
   worktreePath: string,
 ): Promise<void> {
   await gitAsync(['worktree', 'remove', '--force', worktreePath], projectRoot);
+}
+
+/**
+ * Release git's lock on a worktree (`git worktree unlock`). Best-effort.
+ *
+ * @param gitRoot - Repository root the worktree belongs to.
+ * @param worktreePath - Absolute path to the worktree.
+ * @returns True when git unlocked it; false when it was not locked or git failed.
+ *
+ * @task T10867
+ */
+export function unlockWorktree(gitRoot: string, worktreePath: string): boolean {
+  return gitSilent(['worktree', 'unlock', worktreePath], gitRoot);
+}
+
+/**
+ * Drop git's administrative entries for worktrees whose directories are gone
+ * (`git worktree prune`). Best-effort; never touches a worktree on disk.
+ *
+ * @param gitRoot - Repository root.
+ * @returns True when git exited 0.
+ *
+ * @task T10867
+ */
+export function pruneWorktreeRegistry(gitRoot: string): boolean {
+  return gitSilent(['worktree', 'prune'], gitRoot);
 }

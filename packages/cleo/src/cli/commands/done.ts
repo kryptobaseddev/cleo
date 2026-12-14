@@ -20,11 +20,15 @@ import type { DoneBlockedDetails } from '@cleocode/contracts';
 import { dispatchRaw } from '../../dispatch/adapters/cli.js';
 import { withoutOutputPointer } from '../field-context.js';
 import { defineCommand } from '../lib/define-cli-command.js';
+import { negatedFlag } from '../lib/negated-flag.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 import { completeCommandArgs, completeDispatchParams } from './complete.js';
 
-/** One batch entry: a blocked record, or a recorded task and its completion. */
-async function batchEntry(
+/**
+ * One batch entry: a blocked record, or a recorded task and its completion
+ * through `tasks.complete`. Shared with `cleo goal close` (T13794).
+ */
+export async function doneBatchEntry(
   taskId: string,
   result: Awaited<ReturnType<typeof import('@cleocode/core/tasks/done-record.js').recordTaskDone>>,
   args: { taskId: string; [flag: string]: unknown },
@@ -63,7 +67,7 @@ async function runBatchDone(
   const { recordTasksDone } = await import('@cleocode/core/tasks/done-record.js');
   const results: Array<Record<string, unknown>> = [];
   for (const { taskId, result } of await recordTasksDone(taskIds, options)) {
-    results.push(await batchEntry(taskId, result, args));
+    results.push(await doneBatchEntry(taskId, result, args));
   }
   const blocked = results.filter((r) => r.completed !== true);
   if (blocked.length === 0)
@@ -80,7 +84,68 @@ async function runBatchDone(
 }
 
 /**
- * `cleo done <id> [<id>…] [--plan] [--satisfies AC1,AC3|all] [--pr <n>] [complete flags]`.
+ * `cleo done --from-merge <pr|all>` (T14101): close the tasks merged PRs name
+ * (`Closes:` / `Refs:` lines), or with `--receipt`, judge one PR without a
+ * task store (the CI job's half). The logic lives in core `merge-close.ts`.
+ */
+async function fromMergeCommand(args: Record<string, unknown>, projectRoot: string): Promise<void> {
+  const target = String(args['from-merge']);
+  const prNumber = /^\d+$/.test(target) ? Number(target) : null;
+  if (prNumber === null && target !== 'all') {
+    cliError(`--from-merge takes a PR number or "all", got "${target}"`, 'E_INVALID_INPUT');
+    process.exitCode = 2;
+    return;
+  }
+  // T14722: --plan is the per-task preview; on a sweep it would be ignored and
+  // the sweep would run live. Refuse it and name the sweep's own preview.
+  if (args.plan === true) {
+    cliError('--plan does not apply to --from-merge; its preview is --dry-run', 'E_INVALID_INPUT', {
+      fix: `cleo done --from-merge ${target} --dry-run`,
+    });
+    process.exitCode = 2;
+    return;
+  }
+  const mergeClose = await import('@cleocode/core/tasks/merge-close.js');
+  // A detached lazy sweep (cli/index.ts) must not outlive a hung gh.
+  const sweepChild = process.env['CLEO_MERGE_SWEEP_CHILD'] === '1';
+  // T14817: a verdict's one-PR refresh child waits for a running sweep to release the lock.
+  const refreshChild = sweepChild && prNumber !== null;
+  if (sweepChild)
+    setTimeout(
+      () => process.exit(124),
+      refreshChild
+        ? mergeClose.MERGE_REFRESH_CHILD_TIMEOUT_MS
+        : mergeClose.MERGE_SWEEP_CHILD_TIMEOUT_MS,
+    ).unref();
+  if (args.receipt === true) {
+    const judged =
+      prNumber === null
+        ? null
+        : await mergeClose.mergeReceiptFor(projectRoot, prNumber, {
+            comment: args.comment === true,
+          });
+    if (judged === null) {
+      cliError(
+        `--receipt needs one merged PR number that gh can read (got "${target}")`,
+        'E_NOT_FOUND',
+      );
+      process.exitCode = 4;
+      return;
+    }
+    return cliOutput(judged, { command: 'done', operation: 'tasks.done.receipt' });
+  }
+  const result = await mergeClose.sweepMergedClosures(projectRoot, {
+    force: true,
+    ...(prNumber !== null ? { prNumbers: [prNumber] } : {}),
+    ...(refreshChild ? { waitForLockMs: mergeClose.MERGE_REFRESH_LOCK_WAIT_MS } : {}),
+    ...(typeof args.since === 'string' ? { since: args.since } : {}),
+    ...(args['dry-run'] === true ? { dryRun: true } : {}),
+  });
+  cliOutput(result, { command: 'done', operation: 'tasks.done.fromMerge' });
+}
+
+/**
+ * `cleo done <id> [<id>…] [--plan] [--satisfies AC1,AC3|all] [--pr <n> | --commit <sha>] [complete flags]`.
  */
 export const doneCommand = defineCommand({
   meta: {
@@ -90,6 +155,34 @@ export const doneCommand = defineCommand({
   },
   args: {
     ...completeCommandArgs,
+    taskId: {
+      ...completeCommandArgs.taskId,
+      required: false,
+      description: 'ID of the task to record and complete (omit with --from-merge)',
+    },
+    'from-merge': {
+      type: 'string',
+      description:
+        'Close the tasks a merged PR names (T14101): "<pr>" for one PR, "all" for every PR merged since the last sweep. Reads the body\'s "Closes: T#### AC1,AC2" (complete once merged PRs bind every criterion) and "Refs: T#### AC1" (bind, stay open) lines; needs green required checks on the PR head and evidence.ciSatisfies. Idempotent; refusals are commented on the PR once.',
+    },
+    since: {
+      type: 'string',
+      description: 'With --from-merge all: only PRs merged at or after this ISO time',
+    },
+    'dry-run': {
+      type: 'boolean',
+      description:
+        'With --from-merge: print what would be recorded; record, complete and comment nothing',
+    },
+    receipt: {
+      type: 'boolean',
+      description:
+        "With --from-merge <pr>: judge the PR without a task store (the CI job's half) and print its receipt",
+    },
+    comment: {
+      type: 'boolean',
+      description: 'With --receipt: post the receipt on the PR',
+    },
     'if-match': {
       type: 'string',
       description:
@@ -109,15 +202,49 @@ export const doneCommand = defineCommand({
       type: 'string',
       description: 'The merged PR that implements the task (skips PR selection)',
     },
+    commit: {
+      type: 'string',
+      description:
+        "The commit that implements the task, already on the default branch, when no PR or branch cites it (T13799). Verified: it must exist and have landed, and its message must cite the task or its diff touch the task's declared files (a declared directory such as src/ accepts any commit under it; a glob ties only through the message); its own diff becomes the change set",
+    },
     'run-typed': {
       type: 'boolean',
       description:
         "Execute the task's typed gates before recording. Without it cleo done executes no typed gate command: it uses passes cached by `cleo verify --run` (T13521).",
     },
+    'shared-evidence': {
+      type: 'boolean',
+      description:
+        'Acknowledge that the same evidence atom (e.g. ci:<pr>) is applied to >3 tasks in this session, as `cleo verify --shared-evidence` does (T14072). Without it the reuse warns W_EVIDENCE_AUDIT_MISS; under CLEO_STRICT_EVIDENCE=1 it is refused.',
+    },
+    report: {
+      type: 'string',
+      description:
+        "The spawned worker's report, verbatim (T14361). Refused before anything is recorded when it has no conclusion: or proof: line (E_WORKER_REPORT_PROOF) or runs over 100 words (E_VALIDATION; detail belongs in the PR body)",
+    },
   },
-  async run({ args }) {
+  async run({ args: raw }) {
+    if (raw['from-merge'] !== undefined) {
+      const { getProjectRoot } = await import('@cleocode/core/paths.js');
+      return fromMergeCommand(raw, getProjectRoot());
+    }
+    if (typeof raw.taskId !== 'string' || raw.taskId === '') {
+      cliError('cleo done needs a task id (or --from-merge <pr|all>)', 'E_INVALID_INPUT');
+      process.exitCode = 2;
+      return;
+    }
+    const args = { ...raw, taskId: raw.taskId };
+    if (typeof args.report === 'string') {
+      const { checkWorkerReport } = await import('@cleocode/core/orchestrate/worker-report');
+      const check = checkWorkerReport(args.report);
+      if (!check.ok) {
+        cliError(check.message, check.code, { fix: check.fix });
+        process.exitCode = check.exitCode;
+        return;
+      }
+    }
     const { parseDoneOptions, planTaskDone } = await import('@cleocode/core/tasks/done-plan.js');
-    const parsed = parseDoneOptions(args.satisfies, args.pr);
+    const parsed = parseDoneOptions(args.satisfies, args.pr, args.commit);
     if (!parsed.ok) {
       cliError(parsed.message, 'E_INVALID_INPUT');
       process.exitCode = 2;
@@ -128,6 +255,13 @@ export const doneCommand = defineCommand({
       projectRoot: getProjectRoot(),
       ...parsed.options,
       ...(args['run-typed'] === true ? { runTyped: true } : {}),
+      ...(args['shared-evidence'] === true ? { sharedEvidence: true } : {}),
+      // T14053: the plan shows integration as skipped under --no-integrate.
+      ...(negatedFlag(args, 'integrate') ? { noIntegrate: true } : {}),
+      // T14223: the plan applies the same cancelled-child waiver complete does.
+      ...(typeof args['waive-cancelled-children'] === 'string'
+        ? { cancelledChildWaiverReason: args['waive-cancelled-children'] }
+        : {}),
     };
     // T12628: `cleo done T1 T2 T3 [--pr N]` closes several tasks in one call.
     // Every id must be a task id — a silently dropped `t2` would report success.

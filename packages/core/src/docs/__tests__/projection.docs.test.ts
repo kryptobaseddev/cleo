@@ -5,7 +5,10 @@ import { access, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
-import type { DocsProjectionSource } from '@cleocode/contracts/operations/docs';
+import {
+  DOCS_PROJECTION_RECEIPT_SCHEMA,
+  type DocsProjectionSource,
+} from '@cleocode/contracts/operations/docs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { createOperationExecutionContext } from '../../store/background-ops.js';
@@ -200,20 +203,102 @@ describe('prepareDocumentProjection', () => {
 });
 
 describe('captured document projection execution', () => {
-  it('verifies graph and sourced observation before recording completion without changing canonical bytes', async () => {
+  it('verifies the documents link and graph before recording completion without changing canonical bytes', async () => {
     const result = await projectDocumentAttachment(context, source);
     expect(result).toMatchObject({
       status: 'completed',
       coverage: 'current',
     });
     expect(result.diagnostics).toEqual([]);
-    expect(result.receipt?.observationId).toMatch(/^O-doc-/);
+    // T13985 (D11180): the link is a documents edge; no "Doc attached" observation.
+    expect(result.receipt?.documents).toBe(true);
+    expect(result.receipt?.observationId).toBeUndefined();
+    expect(getNativeDb(root)!.prepare('SELECT id FROM brain_observations').all()).toEqual([]);
     const pending = readPending();
     expect(pending).toHaveLength(1);
     expect(pending[0].status).toBe('complete');
     expect(JSON.parse(pending[0].result)).toEqual(result.receipt);
     expect(await resumeDocumentProjection(context, result.jobId!)).toEqual(result.receipt);
     expect((await createAttachmentStore().get(source.sha256, root))?.bytes).toEqual(bytes);
+  });
+
+  it('still verifies a legacy receipt that names its Doc attached observation (T13985)', async () => {
+    const result = await projectDocumentAttachment(context, source);
+    expect(result.status).toBe('completed');
+    const [job] = readPending();
+    const proposal = JSON.parse(job.proposal_json) as { observation: unknown };
+    const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+    await (await getBrainAccessor(root)).addObservation({
+      id: 'O-doc-legacy',
+      type: 'feature',
+      title: 'Doc attached: legacy',
+      narrative: JSON.stringify(proposal.observation),
+      project: context.identity.projectId,
+      sourceType: 'agent',
+    });
+    const { documents: _documents, ...rest } = result.receipt!;
+    const legacy = { ...rest, observationId: 'O-doc-legacy' };
+    getNativeDb(root)!
+      .prepare('UPDATE main.background_jobs SET result=? WHERE id=?')
+      .run(JSON.stringify(legacy), result.jobId!);
+    expect(await resumeDocumentProjection(context, result.jobId!)).toEqual(legacy);
+  });
+
+  it('rejects a receipt that records neither its documents edge nor a legacy observation (T13992)', () => {
+    const base = {
+      version: 1,
+      sourceHash: 'a'.repeat(64),
+      graph: 'completed',
+      verifiedAt: '2026-10-24T00:00:00.000Z',
+      actor: 'fixture',
+    };
+    expect(DOCS_PROJECTION_RECEIPT_SCHEMA.safeParse(base).success).toBe(false);
+    expect(DOCS_PROJECTION_RECEIPT_SCHEMA.safeParse({ ...base, documents: true }).success).toBe(
+      true,
+    );
+    expect(
+      DOCS_PROJECTION_RECEIPT_SCHEMA.safeParse({ ...base, observationId: 'O-1' }).success,
+    ).toBe(true);
+  });
+
+  it('completes a job the old code left at stage observation, with its observation written (T13992)', async () => {
+    // Leave a prepared job running mid-way, as an interrupted pre-T13985 run did.
+    const native = getNativeDb(root)!;
+    native.exec(`CREATE TRIGGER hold_projection BEFORE UPDATE ON background_jobs
+      WHEN NEW.status='complete' BEGIN SELECT RAISE(ABORT, 'interrupted'); END`);
+    const result = await projectDocumentAttachment(context, source);
+    expect(result.status).toBe('failed');
+    native.exec('DROP TRIGGER hold_projection');
+    const [job] = readPending();
+    const proposal = JSON.parse(job.proposal_json) as { observation: unknown };
+    const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+    await (await getBrainAccessor(root)).addObservation({
+      id: 'O-doc-interrupted',
+      type: 'feature',
+      title: 'Doc attached: interrupted',
+      narrative: JSON.stringify(proposal.observation),
+      project: context.identity.projectId,
+      sourceType: 'agent',
+    });
+    native
+      .prepare(
+        "UPDATE main.background_jobs SET checkpoint_json=?, lease_expires_at=0, status='running' WHERE id=?",
+      )
+      .run(JSON.stringify({ stage: 'observation', sourceHash: source.sha256 }), result.jobId!);
+
+    const receipt = await resumeDocumentProjection(context, result.jobId!);
+
+    expect(receipt).toMatchObject({ documents: true, graph: 'completed' });
+    expect(receipt.observationId).toBeUndefined();
+    expect(readPending()[0].status).toBe('complete');
+    const edges = native
+      .prepare("SELECT edge_type FROM brain_page_edges WHERE edge_type = 'documents'")
+      .all();
+    expect(edges).toHaveLength(1);
+    // The legacy observation is left for the auto-row quarantine, not rewritten.
+    expect(
+      native.prepare("SELECT id FROM brain_observations WHERE id = 'O-doc-interrupted'").all(),
+    ).toHaveLength(1);
   });
 
   it('preserves accepted bytes and prepared work when final receipt persistence fails, then resumes once', async () => {
@@ -228,14 +313,15 @@ describe('captured document projection execution', () => {
     expect(pending[0].status).toBe('running');
     expect(pending[0].result).toBeNull();
     const native = getNativeDb(root)!;
-    const before = native.prepare('SELECT id,created_at FROM brain_observations').all();
-    expect(before).toHaveLength(1);
+    const edges = 'SELECT from_id,to_id,edge_type FROM brain_page_edges ORDER BY edge_type';
+    const before = native.prepare(edges).all();
+    expect(before.map((edge) => edge.edge_type)).toEqual(['documents', 'embeds']);
     native.exec('DROP TRIGGER refuse_projection_receipt');
     native
       .prepare('UPDATE main.background_jobs SET lease_expires_at=0 WHERE id=?')
       .run(result.jobId!);
     const receipt = await resumeDocumentProjection(context, result.jobId!);
-    expect(native.prepare('SELECT id,created_at FROM brain_observations').all()).toEqual(before);
+    expect(native.prepare(edges).all()).toEqual(before);
     expect(readPending()[0].status).toBe('complete');
     expect(JSON.parse(readPending()[0].result)).toEqual(receipt);
     expect((await createAttachmentStore().get(source.sha256, root))?.bytes).toEqual(bytes);
@@ -250,7 +336,7 @@ describe('captured document projection execution', () => {
     });
     const result = await projectDocumentAttachment(context, source);
     expect(result.status).toBe('failed');
-    expect(result.diagnostics.join(' ')).toContain('graph verification failed');
+    expect(result.diagnostics.join(' ')).toContain('link verification failed');
     expect(readPending()[0].status).toBe('running');
     expect(readPending()[0].result).toBeNull();
     expect((await createAttachmentStore().get(source.sha256, root))?.bytes).toEqual(bytes);

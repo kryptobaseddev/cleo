@@ -51,6 +51,8 @@ function sandboxEnv(): NodeJS.ProcessEnv {
   return {
     ...env,
     CLEO_HOME: join(sandbox, 'cleo-home'),
+    // Never install the machine's steward unit from a test (T14750).
+    CLEO_STEWARD_UNIT_DISABLE: '1',
     HOME: home,
     XDG_DATA_HOME: join(home, '.local', 'share'),
     XDG_CONFIG_HOME: join(home, '.config'),

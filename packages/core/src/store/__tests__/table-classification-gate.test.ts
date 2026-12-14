@@ -128,6 +128,8 @@ const NOT_A_CREDENTIAL: Readonly<Record<string, string>> = Object.fromEntries(
         [
           'architecture_decisions.keywords',
           'attachments.keywords',
+          // T14288: the conduit identity row mirrors docs_attachments.keywords.
+          'conduit_attachments.keywords',
           'docs_attachments.keywords',
           'tasks_architecture_decisions.keywords',
         ],
@@ -140,6 +142,7 @@ const NOT_A_CREDENTIAL: Readonly<Record<string, string>> = Object.fromEntries(
           'conduit_messages.idempotency_key',
           'conduit_topic_messages.idempotency_key',
           'tasks_audit_log.idempotency_key',
+          'tasks_audit_log.dispatch_idempotency_key',
           'tasks_goal.idempotency_key',
           'tasks_tasks.idempotency_key',
         ],
@@ -248,19 +251,29 @@ const SYNC_JOURNAL_TABLES = {
  */
 const OPTIONAL_TRANSIENT: Record<TableScope, Record<string, { class: string; ddl: string }>> = {
   project: {
+    _store_generation: {
+      class: 'local-only',
+      ddl: 'packages/core/src/store/recover-malformed-db.ts',
+    },
     _exodus_database_identity: {
       class: 'local-only',
       ddl: 'packages/core/src/store/exodus/recovery.ts',
     },
     _fts5_check: { class: 'local-only', ddl: 'packages/core/src/memory/brain-search.ts' },
+    // T14197: the docs full-text index's rowid → slug map, beside docs_fts.
+    docs_fts_rows: { class: 'derived', ddl: 'packages/core/src/docs/docs-fts.ts' },
     ...SYNC_JOURNAL_TABLES,
   },
   global: {
+    _store_generation: {
+      class: 'local-only',
+      ddl: 'packages/core/src/store/recover-malformed-db.ts',
+    },
     __catalog_meta: { class: 'local-only', ddl: 'packages/core/src/llm/catalog-seeder.ts' },
     ...SYNC_JOURNAL_TABLES,
-    // No global binder creates it yet; pinned so a future one is never derived.
+    // No global binder creates it yet; a local vector cache like its project twin (T13729).
     brain_embeddings: {
-      class: 'portable-personal',
+      class: 'derived',
       ddl: 'packages/core/src/store/memory-sqlite.ts',
     },
   },
@@ -600,6 +613,10 @@ describe('classifyTable', () => {
       kind: 'pattern',
       class: 'derived',
     });
+    expect(classifyTable('project', 'brain_embeddings_metadatatext00')).toMatchObject({
+      kind: 'pattern',
+      class: 'derived',
+    });
     expect(classifyTable('project', '_exodus_recovery_tasks')).toMatchObject({
       kind: 'pattern',
       class: 'local-only',
@@ -658,7 +675,8 @@ describe('Gate A: two-tier policy', () => {
     'agent_registry_agent_skills',
   ]);
   const FTS_SHADOW = /^[a-z_]+_fts(_(config|data|docsize|idx|content))?$/;
-  const VEC_SHADOW = /^brain_embeddings_(chunks|info|rowids|vector_chunks[0-9]{2})$/;
+  const VEC_SHADOW =
+    /^brain_embeddings_(chunks|info|rowids|vector_chunks[0-9]{2}|metadatachunks[0-9]{2}|metadatatext[0-9]{2})$/;
   /**
    * Recomputed brain state (team-lead decision 2026-10-10, T12896): the
    * surprisal pass truncates and rebuilds the tree every cycle on each device
@@ -671,10 +689,18 @@ describe('Gate A: two-tier policy', () => {
     AGENT_REGISTRY_JUNCTIONS.has(t) ||
     FTS_SHADOW.test(t) ||
     VEC_SHADOW.test(t) ||
+    // Owner decision 2026-10-14 (T13729): memory-search vectors are a local
+    // cache, model-tagged and rebuilt per machine from the synced memory text.
+    t === 'brain_embeddings' ||
     // T13354 (team-sync verdict, D11165): the contributor rollup is rebuilt
     // deterministically from conduit_attachment_versions after apply — never
     // synced, never a second source of truth.
-    t === 'conduit_attachment_contributors';
+    t === 'conduit_attachment_contributors' ||
+    // T12919: re-derived from the synced doc rows' provenance columns by
+    // rebuildDocsWikilinks; no body parsing, no LLM.
+    t === 'docs_wikilinks' ||
+    // T14197: the docs FTS index's rowid → slug/sha256 map, rebuilt with it.
+    t === 'docs_fts_rows';
 
   it.each([
     'project',
@@ -692,12 +718,10 @@ describe('Gate A: two-tier policy', () => {
     expect(wide, `${scope}: tables classed derived outside the narrow set`).toEqual([]);
   });
 
-  it.each([
-    'project',
-    'global',
-  ] as const)('%s: embeddings and LLM/sleep output are not derived', (scope) => {
-    // brain_memory_trees left this list on purpose (RECOMPUTED_BRAIN above).
-    for (const t of ['brain_embeddings', 'brain_patterns', 'brain_page_edges']) {
+  it.each(['project', 'global'] as const)('%s: LLM/sleep output is not derived', (scope) => {
+    // brain_memory_trees left this list on purpose (RECOMPUTED_BRAIN above),
+    // and brain_embeddings by owner decision 2026-10-14 (T13729).
+    for (const t of ['brain_patterns', 'brain_page_edges']) {
       const r = classifyTable(scope, t);
       expect(r.kind === 'entry' && r.class !== 'derived', `${scope}.${t}`).toBe(true);
     }

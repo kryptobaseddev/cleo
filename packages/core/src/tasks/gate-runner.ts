@@ -29,6 +29,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   constants,
+  existsSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -36,8 +37,8 @@ import {
   type Stats,
   writeFileSync,
 } from 'node:fs';
-import { lstat, open, realpath, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { lstat, open, readFile, realpath, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   AcceptanceGate,
@@ -65,14 +66,17 @@ import type {
 import {
   acceptanceGateResultSchema,
   acceptanceGateSchema,
-  testCountReportSchema,
+  testCountSummarySchema,
 } from '@cleocode/contracts/acceptance-gate-schema.js';
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
 import type {
   ProcessCaptureOptions,
   ProcessCaptureResult,
 } from '@cleocode/contracts/resource-governor';
-import { gitToplevel, resolveDeclaredEvidenceGitRoot } from '../git/work-tree.js';
+import { boundedExecOptions, findOnPath } from '@cleocode/paths';
+import { workerInstallCommand } from '@cleocode/worktree/worktree-pnpm.js';
+import { resolveOriginDefault } from '../git/base-ref.js';
+import { discoveryEnv } from '../git/work-tree.js';
 import { getProjectRoot } from '../paths.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import { truncateString } from '../render/helpers.js';
@@ -85,8 +89,10 @@ import { captureWrapped } from '../resources/spawn-wrapper.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import { registerTeardownAbort } from '../teardown-signal.js';
 import { acItemToText, acTextHash } from './ac-table.js';
-import { splitCommandLine } from './command-line.js';
+import { commandGateCmdProblem } from './command-gate-cmd.js';
+import { testGateArgv } from './command-line.js';
 import { resolveCanonicalProjectRoot } from './evidence.js';
+import { resolveEvidenceRepository, resolveEvidenceTree } from './evidence-tree.js';
 import {
   buildGateCacheEntryBody,
   captureGateCacheState,
@@ -94,12 +100,22 @@ import {
   evidenceCacheKeyPath,
   type GateCacheState,
   gateCacheEntryPath,
+  gateInputsHash,
+  isCacheableGate,
   readGateCacheEntry,
   sealGateCacheEntry,
 } from './gate-result-cache.js';
-import { heavyToolEnv } from './heavy-tool-env.js';
+import { planHeavyToolEnv, vitestWorkerCeiling } from './heavy-tool-env.js';
+import {
+  type ReadTestReport,
+  type RefusedTestReport,
+  readParsedTestReport,
+  readTestReport,
+  TEST_REPORT_FORMATS,
+  testReporterFlag,
+} from './test-report-counts.js';
 import { resolveSpawnTimeoutMs } from './tool-cache.js';
-import { acquireGlobalSlot } from './tool-semaphore.js';
+import { AdmissionTimeoutError, acquireGlobalSlot } from './tool-semaphore.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -249,6 +265,28 @@ export const GATE_NOT_CACHED_PREFIX = 'typed gate not cached:';
 export const GATE_CACHE_INVALID_PREFIX = 'typed gate cache entry invalid:';
 
 /**
+ * Prefix of the `errorMessage` a process gate carries when the machine-wide
+ * admission ledger refused to start it (T14534); the ledger's reason and
+ * holders follow. The verifier refuses a write that links such a gate with
+ * `E_GATE_ADMISSION_REFUSED`: no process ran, so there is no verdict to record.
+ * @task T14536
+ */
+export const GATE_ADMISSION_REFUSED_PREFIX = 'E_GATE_ADMISSION_REFUSED:';
+
+/**
+ * Time a gate batch keeps before its shared deadline so a refused admission is
+ * still recorded and reported (T14534, T14536): 10% of the budget the batch
+ * started with, at most {@link TYPED_GATE_BOOKKEEPING_MS}. It is fixed when the
+ * batch starts, so later gates never wait into it however little time is left.
+ */
+function admissionReserveMs(budgetMs: number): number {
+  return Math.min(TYPED_GATE_BOOKKEEPING_MS, Math.max(0, Math.floor(budgetMs / 10)));
+}
+
+/** Capture options for one gate, with the batch's fixed {@link admissionReserveMs}. */
+type GateCaptureContext = ProcessCaptureOptions & { readonly admissionReserveMs: number };
+
+/**
  * Load (creating on first use, mode 0600) the per-machine key that seals
  * evidence cache entries. Deliberately NOT exported: a caller that could load
  * the key through core could seal any result it liked, which is the forgery
@@ -272,10 +310,105 @@ function loadEvidenceCacheKey(): Buffer | null {
 }
 
 /**
- * Seal and store a pass this runner EXECUTED itself. Module-private for the same
- * reason as {@link loadEvidenceCacheKey}: only an observed execution is cached.
+ * Read (never create) the per-machine evidence cache key, for a read-only
+ * probe (T14138). `null` when it does not exist yet or cannot be read.
  */
-function writeExecutedGatePass(
+function readEvidenceCacheKey(): Buffer | null {
+  try {
+    const hex = readFileSync(evidenceCacheKeyPath(), 'utf-8').trim();
+    return /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What {@link probeTypedGateCache} found for one typed gate (T14138). */
+export type TypedGateCacheProbe =
+  | { readonly status: 'hit'; readonly cachedAt: string }
+  | { readonly status: 'miss'; readonly why: string | null }
+  | { readonly status: 'unavailable'; readonly reason: string };
+
+/**
+ * Whether the evidence cache holds a sealed pass for one typed gate in the
+ * tree and environment the next evidence write would use (T14138), so
+ * `cleo done --plan` can report a pass `cleo verify --run` cached instead of
+ * calling it not-run. Read-only: it runs no gate, writes no entry and never
+ * creates the machine key. The inputs digest is computed as
+ * {@link runTaskGates} computes it, so a hit here is a hit for the write.
+ *
+ * @param task - Task that owns the gate.
+ * @param gate - The typed gate.
+ * @param execution - Admitted lifetime whose project root scopes the probe.
+ * @param env - Environment the gate would launch with.
+ * @returns A hit with its time, a miss naming the key part that moved (when a
+ *   recent entry explains it), or why the cache cannot be consulted.
+ * @task T14138
+ */
+export async function probeTypedGateCache(
+  task: Task,
+  gate: AcceptanceGate,
+  execution: OperationExecutionContext,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<TypedGateCacheProbe> {
+  if (!TOOL_GATE_KINDS.has(gate.kind) || !isCacheableGate(gate))
+    return { status: 'unavailable', reason: `a ${gate.kind} gate is never cached` };
+  const root = resolve(execution.identity.projectRoot);
+  let gateRoot: string;
+  try {
+    gateRoot = gateTreeFor(gate, resolveTypedGateRoot(root, undefined, undefined, task.id), root);
+  } catch (error) {
+    return {
+      status: 'unavailable',
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const state = await captureGateCacheState(gateRoot, mergedGateCommit(gateRoot), task.id);
+  if (state === null)
+    return { status: 'unavailable', reason: 'the gate tree is not a git checkout' };
+  const key = readEvidenceCacheKey();
+  if (key === null)
+    return {
+      status: 'unavailable',
+      reason: `no readable machine key at ${evidenceCacheKeyPath()}`,
+    };
+  const { invocation, refusal } = resolveInvocation(gate, gateRoot, { ...env });
+  if (refusal !== undefined) return { status: 'unavailable', reason: refusal };
+  let artifacts: AcceptanceGateArtifact[];
+  try {
+    artifacts = await snapshotGateInputs(task, gate, invocation, execution, gateRoot);
+  } catch (error) {
+    return {
+      status: 'unavailable',
+      reason: `its inputs could not be captured: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  const inputsHash = gateInputsHash(invocation, artifacts);
+  const lookup = readGateCacheEntry(
+    root,
+    gate,
+    state,
+    inputsHash,
+    key,
+    mergedGateCommit(gateRoot) && gate.repo === undefined
+      ? { invocation, environmentHash: invocation?.environmentHash ?? null, artifacts }
+      : undefined,
+  );
+  if (lookup.status === 'hit') return { status: 'hit', cachedAt: lookup.createdAt };
+  if (lookup.status === 'invalid') return { status: 'unavailable', reason: lookup.reason };
+  return {
+    status: 'miss',
+    why: describeGateCacheMiss(root, gate, state, inputsHash, {
+      environmentHash: invocation?.environmentHash ?? null,
+      artifacts,
+    }),
+  };
+}
+
+/**
+ * Seal a runner execution or carry an authenticated pass to a named merge.
+ * Only this module holds the key; a carry preserves its original tree and timestamp.
+ */
+function writeGatePass(
   projectRoot: string,
   gate: AcceptanceGate,
   state: GateCacheState,
@@ -283,9 +416,11 @@ function writeExecutedGatePass(
   observed: AcceptanceGateResult,
   key: Buffer,
   inputs?: AcceptanceGateCacheInputs,
+  createdAt?: string,
 ): void {
   const body = buildGateCacheEntryBody(gate, state, inputsHash, observed, inputs);
   if (!body) return;
+  if (createdAt) body.createdAt = createdAt;
   try {
     const path = gateCacheEntryPath(projectRoot, gate, state, inputsHash);
     mkdirSync(dirname(path), { recursive: true });
@@ -295,20 +430,6 @@ function writeExecutedGatePass(
   } catch {
     // A cache is an optimisation: failing to persist one never fails the gate.
   }
-}
-
-/**
- * Digest of a gate's captured invocation and input artifacts: the part of its
- * cache key that the git fingerprint cannot see (untracked harness scripts,
- * task files, the environment hash).
- */
-function gateInputsHash(
-  invocation: AcceptanceGateInvocation | undefined,
-  artifacts: readonly AcceptanceGateArtifact[],
-): string {
-  return createHash('sha256')
-    .update(JSON.stringify({ invocation: invocation ?? null, artifacts }))
-    .digest('hex');
 }
 
 /**
@@ -350,12 +471,17 @@ export async function captureGateInputs(
   execution: OperationExecutionContext,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ hash: string; inputs: AcceptanceGateCacheInputs }> {
-  const tree = resolveTypedGateRoot(resolve(execution.identity.projectRoot));
+  const storeRoot = resolve(execution.identity.projectRoot);
+  const tree = gateTreeFor(
+    gate,
+    resolveTypedGateRoot(storeRoot, undefined, undefined, task.id),
+    storeRoot,
+  );
   const invocation = executableInvocation(gate, tree, { ...env });
   const artifacts = await snapshotGateInputs(task, gate, invocation, execution, tree);
   return {
     hash: gateInputsHash(invocation, artifacts),
-    inputs: { environmentHash: invocation?.environmentHash ?? null, artifacts },
+    inputs: { invocation, environmentHash: invocation?.environmentHash ?? null, artifacts },
   };
 }
 
@@ -383,20 +509,32 @@ export async function captureGateInputs(
  * or `evidence.gitRoot`) is consulted first, as `resolveEvidenceExecutionRoot`
  * does for evidence tools. Without it, a run whose cwd had been moved to the
  * store root keyed the gate cache to the primary checkout's HEAD even when the
- * caller named its worktree. A declared tree is honoured only when it is this
- * project's checkout or one of its linked worktrees, like the cwd.
+ * caller named its worktree.
+ *
+ * T14058: the tree comes from {@link resolveEvidenceTree}, the resolver
+ * change-set binding uses, so typed gates and a bound test-run never measure
+ * different checkouts: the invocation's linked worktree of the declared
+ * repository wins, and with `taskId` the task's `task/<id>` worktree is chosen
+ * from the main checkout. Only this project's checkout or one of its linked
+ * worktrees is accepted; any other candidate is skipped.
+ *
+ * The merge sweep uses the store's repository to read immutable merge inputs;
+ * it neither enters a worker's old checkout nor executes a historical gate.
  *
  * @param projectRoot - CLEO store root (the typed gate's authority).
  * @param cwd - Invocation directory. Defaults to `process.cwd()`.
  * @param env - Where the evidence declaration is read. Defaults to `process.env`.
+ * @param taskId - Task whose `task/<id>` worktree may be the tree; null skips that tier.
  * @returns The realpath of the tree typed gates execute in.
  * @task T12625
  * @task T13649
+ * @task T14058
  */
 export function resolveTypedGateRoot(
   projectRoot: string,
   cwd: string = process.cwd(), // CWD-OK: the invocation tree is the subject (gh#1220)
   env: NodeJS.ProcessEnv = process.env,
+  taskId: string | null = null,
 ): string {
   const real = (p: string): string => {
     try {
@@ -406,15 +544,32 @@ export function resolveTypedGateRoot(
     }
   };
   const root = real(projectRoot);
-  const ofThisProject = (top: string | null): string | null =>
-    top !== null && real(top) !== root && real(resolveCanonicalProjectRoot(top)) === root
-      ? real(top)
-      : null;
-  const declared = resolveDeclaredEvidenceGitRoot(projectRoot, env);
-  const declaredTop = declared ? gitToplevel(declared.path) : null;
-  // A declaration naming the store root itself is honoured as such.
-  if (declaredTop !== null && real(declaredTop) === root) return projectRoot;
-  return ofThisProject(declaredTop) ?? ofThisProject(gitToplevel(cwd)) ?? projectRoot;
+  if (mergedGateCommit(root)) return projectRoot;
+  const ofThisProject = (top: string): boolean =>
+    real(top) === root || real(resolveCanonicalProjectRoot(top)) === root;
+  const tree = real(resolveEvidenceTree(projectRoot, taskId, cwd, env, ofThisProject).root);
+  return tree === root ? projectRoot : tree;
+}
+
+/**
+ * The tree ONE typed gate runs in, captures its inputs in and is revalidated
+ * in: the declared evidence repository its `repo` names (T14078), else
+ * `tree` ({@link resolveTypedGateRoot}).
+ *
+ * @param gate - The typed gate.
+ * @param tree - The task's typed-gate tree.
+ * @param storeRoot - CLEO store root, whose project context declares repositories.
+ * @returns The checkout root the gate uses.
+ * @throws When `repo` names a repository the project does not declare, or
+ *   one whose path is not a checkout's root.
+ * @task T14078
+ */
+export function gateTreeFor(gate: AcceptanceGate, tree: string, storeRoot: string): string {
+  if (gate.repo === undefined) return tree;
+  const repo = resolveEvidenceRepository(storeRoot, gate.repo);
+  // @sync-invariant none:input-shape a typed gate naming an undeclared repository is refused before it runs; nothing is written
+  if (!repo.ok) throw new Error(`Typed gate ${gate.req ?? gate.description}: ${repo.reason}`);
+  return repo.root;
 }
 
 /**
@@ -457,6 +612,20 @@ export async function runGates(
   gates: AcceptanceGate[],
   options: RunGatesOptions = {},
 ): Promise<AcceptanceGateResult[]> {
+  return runGateBatch(gates, options);
+}
+
+/**
+ * {@link runGates} with the admission reserve of an enclosing batch: a caller
+ * that runs one gate per call (runTaskGates) passes the reserve it fixed at its
+ * start, so the reserve does not shrink as the shared deadline nears (T14536).
+ */
+async function runGateBatch(
+  gates: AcceptanceGate[],
+  options: RunGatesOptions,
+  reserveMs?: number,
+  binding?: AcceptanceGateBinding,
+): Promise<AcceptanceGateResult[]> {
   const inherited = worktreeScope.getStore();
   if (inherited?.execution && options.execution && inherited.execution !== options.execution)
     throw new Error('Gate execution cannot replace an active captured operation');
@@ -474,15 +643,18 @@ export async function runGates(
   if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes < 1)
     throw new RangeError('Gate capture byte limit must be a positive safe integer');
   // T12625: execute and fingerprint in the caller's worktree of this project.
-  const treeRoot = resolveTypedGateRoot(projectRoot);
+  const treeRoot = resolveTypedGateRoot(projectRoot, undefined, undefined, options.taskId ?? null);
   const snapshot = structuredClone(gates);
   const controller = new AbortController();
   const deregister = registerTeardownAbort(controller);
-  const batch: ProcessCaptureOptions = {
+  const deadlineAt =
+    execution?.deadlineAt ?? Date.now() + unownedAdmissionMs(snapshot, options.env);
+  const batch: GateCaptureContext = {
+    admissionReserveMs: reserveMs ?? admissionReserveMs(deadlineAt - Date.now()),
     cwd: treeRoot,
     env: { ...(options.env ?? process.env) },
     execution: {
-      deadlineAt: execution?.deadlineAt ?? Date.now() + unownedAdmissionMs(snapshot, options.env),
+      deadlineAt,
       signal: execution
         ? AbortSignal.any([execution.signal, controller.signal])
         : controller.signal,
@@ -498,10 +670,21 @@ export async function runGates(
   if (cacheMode !== 'off' && (snapshot.length !== 1 || !cacheInputsHash))
     throw new Error('Typed gate caching requires one gate per batch and its inputs digest');
   // T12621: the repo state is captured only when the policy reads or writes.
-  const cacheState =
-    cacheMode !== 'off' && TOOL_GATE_KINDS.has(snapshot[0]!.kind)
-      ? await captureGateCacheState(treeRoot)
-      : null;
+  let cacheState: Awaited<ReturnType<typeof captureGateCacheState>> = null;
+  if (cacheMode !== 'off' && TOOL_GATE_KINDS.has(snapshot[0]!.kind)) {
+    // T14078: keyed to the HEAD of the tree the gate runs in; a refused
+    // repository leaves the state unset and the loop reports the refusal.
+    let cacheTree: string | null = null;
+    try {
+      cacheTree = gateTreeFor(snapshot[0]!, treeRoot, projectRoot);
+    } catch {
+      cacheTree = null;
+    }
+    cacheState =
+      cacheTree === null
+        ? null
+        : await captureGateCacheState(cacheTree, mergedGateCommit(cacheTree), options.taskId);
+  }
   const cacheKey = cacheState ? loadEvidenceCacheKey() : null;
   const results: AcceptanceGateResult[] = [];
   try {
@@ -519,6 +702,7 @@ export async function runGates(
           const parsed = acceptanceGateSchema.parse(gate);
           if (!isDeepStrictEqual(parsed, gate))
             throw new Error('Gate includes unsupported or noncanonical fields');
+          const gateRoot = gateTreeFor(parsed, treeRoot, projectRoot);
           if (cacheState && cacheKey && (cacheMode === 'use' || cacheMode === 'only')) {
             const lookup = readGateCacheEntry(
               projectRoot,
@@ -526,8 +710,24 @@ export async function runGates(
               cacheState,
               cacheInputsHash!,
               cacheKey,
+              mergedGateCommit(gateRoot) && parsed.repo === undefined
+                ? options.cacheInputs
+                : undefined,
             );
             if (lookup.status === 'hit') {
+              const mergeSha = mergedGateCommit(gateRoot);
+              const origin = lookup.state;
+              if (mergeSha && origin.mergeSha !== mergeSha)
+                writeGatePass(
+                  projectRoot,
+                  parsed,
+                  { ...origin, mergeSha },
+                  lookup.inputsHash,
+                  { ...lookup.observation, index: i },
+                  cacheKey,
+                  undefined,
+                  lookup.createdAt,
+                );
               // Re-dated to now (the reuse is this run's check; a bound result
               // may not precede its input capture) and marked, never disguised.
               results.push({
@@ -536,6 +736,27 @@ export async function runGates(
                 checkedAt: new Date().toISOString(),
                 source: 'cache',
                 cachedAt: lookup.createdAt,
+                ...(mergeSha && binding && origin.treeHash
+                  ? {
+                      binding: {
+                        ...binding,
+                        tree: {
+                          headSha: origin.head,
+                          treeHash: origin.treeHash,
+                          clean: origin.clean === true,
+                          mergeSha,
+                          cwd: binding.invocation
+                            ? relative(gateRoot, binding.invocation.cwd) || '.'
+                            : '.',
+                          inputsHash: treeInputsHash(
+                            gateRoot,
+                            binding.invocation,
+                            binding.artifacts,
+                          ),
+                        },
+                      },
+                    }
+                  : {}),
               });
               continue;
             }
@@ -559,30 +780,42 @@ export async function runGates(
                   )
                 : null;
             throw new Error(
-              `${gateNotCachedMessage(parsed, cacheState !== null, cacheKey !== null)}${why ? ` ${why}` : ''}`,
+              `${gateNotCachedMessage(parsed, cacheState !== null, cacheKey !== null)}${why ? ` ${why}` : ''}${mergedGateCommit(gateRoot) && options.taskId ? ` Run \`${mergedGateVerifyCommand(options.taskId, projectRoot, mergedGateCommit(gateRoot)!, parsed.req)}\`.` : ''}`,
             );
           }
+          if (mergedGateCommit(gateRoot) && isCacheableGate(parsed))
+            // @sync-invariant none:input-shape the merge sweep cannot execute a historical gate against the live checkout
+            throw new Error('Merge-tree verification only reads cached typed-gate passes');
           const observed: AcceptanceGateResult = {
             ...(await runOneGate(
               parsed,
               i,
-              treeRoot,
+              gateRoot,
               options.skipManual ?? true,
-              batch,
+              { ...batch, cwd: gateRoot },
               projectRoot,
             )),
             source: 'executed',
           };
-          if (cacheState && cacheKey && cacheMode !== 'only')
-            writeExecutedGatePass(
+          if (cacheState && cacheKey && cacheMode !== 'only') {
+            const after = await captureGateCacheState(gateRoot, undefined, options.taskId);
+            writeGatePass(
               projectRoot,
               parsed,
-              cacheState,
+              {
+                ...cacheState,
+                clean:
+                  cacheState.clean === true &&
+                  after?.clean === true &&
+                  after.head === cacheState.head &&
+                  after.treeHash === cacheState.treeHash,
+              },
               cacheInputsHash!,
               observed,
               cacheKey,
               options.cacheInputs,
             );
+          }
           results.push(observed);
         } catch (error) {
           results.push(
@@ -592,7 +825,11 @@ export async function runGates(
               'error',
               Date.now() - startMs,
               undefined,
-              error instanceof Error ? error.message : String(error),
+              error instanceof AdmissionTimeoutError
+                ? `${GATE_ADMISSION_REFUSED_PREFIX} ${error.message}`
+                : error instanceof Error
+                  ? error.message
+                  : String(error),
             ),
           );
         }
@@ -604,17 +841,36 @@ export async function runGates(
   }
 }
 
-/** `git` read in `cwd`; `null` on a non-zero exit or when git is unavailable. */
+/**
+ * `git` read in `cwd`; `null` on a non-zero exit or when git is unavailable.
+ * Ambient `GIT_DIR`/`GIT_WORK_TREE` are dropped (T13695): the tree is resolved
+ * explicitly ({@link resolveTypedGateRoot}), so an inherited repo pointer may
+ * only ever make it read another repository.
+ */
 function gitOut(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync('git', args, {
-      cwd,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    return execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd,
+        encoding: 'utf-8',
+        env: discoveryEnv(),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).trim();
   } catch {
     return null;
   }
+}
+
+/** Immutable commit only while the merge sweep is judging this project's own repository. */
+function mergedGateCommit(tree: string): string | undefined {
+  const scope = worktreeScope.getStore();
+  return scope?.typedGateCommit &&
+    resolve(resolveCanonicalProjectRoot(tree)) === resolve(scope.worktreeRoot)
+    ? scope.typedGateCommit
+    : undefined;
 }
 
 /** Digest of a gate's inputs with every path made relative to `tree` (T12625). */
@@ -624,10 +880,18 @@ function treeInputsHash(
   artifacts: readonly AcceptanceGateArtifact[],
 ): string {
   const rel = (path: string): string => relative(tree, path) || '.';
+  // T14063: an executable inside the tree (node_modules/.bin) is tree-relative too.
+  const exe = invocation?.executable;
   return createHash('sha256')
     .update(
       JSON.stringify({
-        invocation: invocation ? { ...invocation, cwd: rel(invocation.cwd) } : null,
+        invocation: invocation
+          ? {
+              ...invocation,
+              cwd: rel(invocation.cwd),
+              ...(exe && isWithin(tree, exe) ? { executable: rel(exe) } : {}),
+            }
+          : null,
         artifacts: artifacts.map((a) => ({ ...a, path: rel(a.path) })),
       }),
     )
@@ -645,27 +909,18 @@ function captureTreeBinding(
 ): AcceptanceGateTreeBinding | undefined {
   const headSha = gitOut(tree, ['rev-parse', 'HEAD']);
   if (headSha === null || !/^[0-9a-f]{40}$/.test(headSha)) return undefined;
+  const treeHash = gitOut(tree, ['rev-parse', `${headSha}^{tree}`]);
   const dirty = gitOut(tree, ['status', '--porcelain', '--untracked-files=no']);
-  const base = originDefault(tree);
+  const base = resolveOriginDefault(tree);
   const baseSha = base ? gitOut(tree, ['merge-base', base, headSha]) : null;
   return {
     headSha,
     clean: dirty === '',
+    ...(treeHash && /^[0-9a-f]{40}$/.test(treeHash) ? { treeHash } : {}),
     cwd: invocation ? relative(tree, invocation.cwd) || '.' : '.',
     inputsHash: treeInputsHash(tree, invocation, artifacts),
     ...(baseSha && /^[0-9a-f]{40}$/.test(baseSha) ? { baseSha } : {}),
   };
-}
-
-/** `origin/<default>` from `origin/HEAD`, else origin/main or origin/master. */
-function originDefault(tree: string): string | null {
-  const symbolic = gitOut(tree, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
-  if (symbolic) return symbolic.replace(/^refs\/remotes\//, '');
-  for (const ref of ['origin/main', 'origin/master']) {
-    if (gitOut(tree, ['rev-parse', '--verify', '--quiet', `refs/remotes/${ref}`]) !== null)
-      return ref;
-  }
-  return null;
 }
 
 /**
@@ -683,6 +938,68 @@ export class TypedRevalidationError extends Error {
     this.name = 'TypedRevalidationError';
     this.fix = fix;
   }
+}
+
+/**
+ * Build the exact command that caches a pass in a fresh checkout of the merge.
+ *
+ * The checkout gets dependencies the way a provisioned worktree does (T14625):
+ * when the merge tracks `pnpm-lock.yaml`, the worker install recipe
+ * ({@link workerInstallCommand}) runs inside it with a frozen lockfile and the
+ * checkout's own store. Linking only the root `node_modules` left every
+ * workspace package's own `node_modules` missing. Without a pnpm lockfile
+ * (npm, Yarn, Bun keep one root `node_modules`) the source checkout's root
+ * `node_modules` is linked, as before. The install writes only
+ * untracked paths, so the checkout stays clean and equal to the merge tree.
+ *
+ * After the gate run, pass or fail, the checkout is removed with
+ * `git worktree remove` WITHOUT `--force` (T14628): git refuses when the
+ * checkout holds a tracked change or a non-ignored untracked file, and then
+ * the checkout is kept and its path printed to stderr. Untracked install
+ * artefacts the command made are deleted first, since a project need not
+ * ignore them: the `.pnpm-store` the install writes, its `node_modules`
+ * directories, and the root `node_modules` link (a `node_modules/` ignore
+ * rule misses a symlink). Only untracked, non-ignored paths named
+ * `node_modules` or `.pnpm-store` are deleted, never tracked content. An
+ * INT or TERM during the run removes the checkout the same way and exits 130
+ * or 143; otherwise the command exits with the gate run's own status (75
+ * stays 75). Everything runs in a subshell, so the caller's shell keeps its
+ * directory and traps. A recorded pass stays valid after removal: it binds
+ * to the merge's tree hash and tree-relative inputs, never to the path.
+ *
+ * @param taskId - Task whose gate must run.
+ * @param root - Existing repository from which to create the checkout.
+ * @param mergeSha - Immutable merge commit to verify.
+ * @param req - Optional requirement to run alone.
+ * @returns Shell command that leaves the existing checkout untouched.
+ */
+export function mergedGateVerifyCommand(
+  taskId: string,
+  root: string,
+  mergeSha: string,
+  req?: string,
+): string {
+  const nodeModules = join(root, 'node_modules');
+  const checkout = '"$cleo_gate_checkout"';
+  return (
+    `( cleo_gate_checkout=$(mktemp -d) && git -C ${shellArg(root)} worktree add --detach ${checkout} ${shellArg(mergeSha)} || exit; ` +
+    `cleo_gate_cleanup() { ` +
+    // Untracked, non-ignored install artefacts only; a quoted (unusual) path matches no pattern and is kept.
+    `git -C ${checkout} ls-files --others --exclude-standard --directory | while IFS= read -r p; do ` +
+    `case "$p" in node_modules|node_modules/|*/node_modules|*/node_modules/|.pnpm-store|.pnpm-store/) ` +
+    // No trailing slash: rm -rf on "link/" could follow the root node_modules link.
+    `rm -rf "$cleo_gate_checkout/\${p%/}";; esac; done; ` +
+    `git -C ${shellArg(root)} worktree remove ${checkout} || ` +
+    `echo "cleo: kept the gate checkout $cleo_gate_checkout (git worktree remove refused)" >&2; }; ` +
+    `trap 'cleo_gate_cleanup; exit 130' INT; trap 'cleo_gate_cleanup; exit 143' TERM; ` +
+    `( cd ${checkout} && ` +
+    // The store path is relative: the shell, not this string, knows the checkout.
+    `if [ -f pnpm-lock.yaml ]; then ${workerInstallCommand('.')}; ` +
+    // Other managers (npm, Yarn, Bun) keep one root node_modules: link the source checkout's.
+    `elif [ -d ${shellArg(nodeModules)} ] && [ ! -e node_modules ]; then ln -s ${shellArg(nodeModules)} node_modules; fi && ` +
+    `cleo verify ${taskId} --run${req ? ` --req ${shellArg(req)}` : ''} ); ` +
+    `cleo_gate_status=$?; trap - INT TERM; cleo_gate_cleanup; exit "$cleo_gate_status" )`
+  );
 }
 
 /** Exact command that re-records testsPassed (re-running typed gates) in `tree`. */
@@ -722,6 +1039,25 @@ function assertTreeEquivalent(
   artifacts: readonly AcceptanceGateArtifact[],
 ): void {
   const fix = reverifyCommand(task, tree);
+  const mergeCommit = mergedGateCommit(tree);
+  if (mergeCommit) {
+    const verifiedTree = gitOut(tree, ['rev-parse', `${bound.headSha}^{tree}`]);
+    const mergeTree = gitOut(tree, ['rev-parse', `${mergeCommit}^{tree}`]);
+    if (
+      bound.clean &&
+      verifiedTree !== null &&
+      verifiedTree === mergeTree &&
+      bound.treeHash === verifiedTree &&
+      (!bound.mergeSha || bound.mergeSha === mergeCommit) &&
+      treeInputsHash(tree, invocation, artifacts) === bound.inputsHash
+    )
+      return;
+    // @sync-invariant none:input-shape a stored typed pass must prove the immutable merge inputs before completion
+    throw new TypedRevalidationError(
+      `Typed requirement ${gateLabel} ${bound.treeHash ? `inputs do not match merge commit ${mergeCommit.slice(0, 12)}` : 'has no recorded tree hash; re-run verification to migrate the stored pass'}`,
+      mergedGateVerifyCommand(task.id, projectRoot, mergeCommit, gateLabel),
+    );
+  }
   const real = (p: string): string => {
     try {
       return realpathSync(p);
@@ -826,7 +1162,9 @@ export async function runTaskGates(
   assertCriterionProjection(snapshot, rows);
   const env = { ...(options.env ?? process.env) };
   const verificationId = randomUUID();
-  const tree = resolveTypedGateRoot(root);
+  const tree = resolveTypedGateRoot(root, undefined, undefined, snapshot.id);
+  // T14536: one reserve for every gate, fixed from the budget at the start.
+  const reserveMs = admissionReserveMs(execution.remainingMs());
   return worktreeScope.run(scope, async () => {
     const results: AcceptanceGateResult[] = [];
     for (const [index, gate] of (snapshot.acceptance ?? []).entries()) {
@@ -837,19 +1175,28 @@ export async function runTaskGates(
       // quote) becomes ITS OWN `error` result. Throwing here rejected the whole
       // batch, and the verify engine turned that into E_GENERAL, discarding
       // every other gate's verdict.
-      const { invocation, refusal: invocationRefusal } = resolveInvocation(gate, tree, env);
+      // T14078: a gate naming a declared evidence repository runs there; an
+      // undeclared one is this gate's error, never a run in another tree.
+      let gateRoot = tree;
+      let repoRefusal: string | undefined;
+      try {
+        gateRoot = gateTreeFor(gate, tree, root);
+      } catch (error) {
+        repoRefusal = error instanceof Error ? error.message : String(error);
+      }
+      const { invocation, refusal: invocationRefusal } = resolveInvocation(gate, gateRoot, env);
       // T13527: an input that cannot be captured (an ambiguous symlink, an
       // escape) is THIS gate's error, not a rejection of every gate in the
       // batch. A cancellation still propagates.
       let artifacts: AcceptanceGateArtifact[] = [];
       let snapshotRefusal: string | undefined;
       try {
-        artifacts = await snapshotGateInputs(snapshot, gate, invocation, execution, tree);
+        artifacts = await snapshotGateInputs(snapshot, gate, invocation, execution, gateRoot);
       } catch (error) {
         execution.assertActive();
         snapshotRefusal = `Typed gate inputs could not be captured: ${error instanceof Error ? error.message : String(error)}`;
       }
-      const refusal = invocationRefusal ?? snapshotRefusal;
+      const refusal = repoRefusal ?? invocationRefusal ?? snapshotRefusal;
       const binding: AcceptanceGateBinding = {
         version: 1,
         verificationId,
@@ -863,7 +1210,7 @@ export async function runTaskGates(
         ...(invocation ? { invocation } : {}),
         artifacts,
       };
-      const treeBinding = captureTreeBinding(tree, invocation, artifacts);
+      const treeBinding = captureTreeBinding(gateRoot, invocation, artifacts);
       if (treeBinding) binding.tree = treeBinding;
       const observed = refusal
         ? {
@@ -871,35 +1218,62 @@ export async function runTaskGates(
             checkedBy: execution.identity.actor,
           }
         : (
-            await runGates([gate], {
-              ...options,
-              projectRoot: root,
-              env,
-              execution,
-              ...(options.cache && options.cache !== 'off'
-                ? {
-                    cacheInputsHash: gateInputsHash(invocation, artifacts),
-                    cacheInputs: {
-                      environmentHash: invocation?.environmentHash ?? null,
-                      artifacts,
-                    },
-                  }
-                : {}),
-            })
+            await runGateBatch(
+              [gate],
+              {
+                ...options,
+                projectRoot: root,
+                taskId: snapshot.id,
+                env,
+                execution,
+                ...(options.cache && options.cache !== 'off'
+                  ? {
+                      cacheInputsHash: gateInputsHash(invocation, artifacts),
+                      cacheInputs: {
+                        invocation,
+                        environmentHash: invocation?.environmentHash ?? null,
+                        artifacts,
+                      },
+                    }
+                  : {}),
+              },
+              reserveMs,
+              binding,
+            )
           )[0]!;
-      let result: AcceptanceGateResult = { ...observed, index, binding };
+      let result: AcceptanceGateResult = {
+        ...observed,
+        index,
+        binding: observed.binding ?? binding,
+      };
+      if (observed.source === 'executed' && binding.tree) {
+        const afterTree = captureTreeBinding(gateRoot, invocation, artifacts);
+        binding.tree.clean =
+          binding.tree.clean &&
+          afterTree?.clean === true &&
+          afterTree.headSha === binding.tree.headSha &&
+          afterTree.treeHash === binding.tree.treeHash;
+      }
       // T13525: a cache-only run must not wipe a stored pass that still proves
       // this exact gate on these exact inputs (a commit moved HEAD, which keys
       // the cache, but changed nothing the gate reads).
       if (result.errorMessage?.startsWith(GATE_NOT_CACHED_PREFIX)) {
-        const reused = reusableStoredPass(options.priorResults, index, gate, binding);
+        const reused = reusableStoredPass(
+          options.priorResults,
+          index,
+          gate,
+          binding,
+          snapshot,
+          gateRoot,
+          root,
+        );
         if (reused) result = reused;
       }
       try {
         // A gate whose inputs were never captured has nothing to compare.
         const after = snapshotRefusal
           ? artifacts
-          : await snapshotGateInputs(snapshot, gate, invocation, execution, tree);
+          : await snapshotGateInputs(snapshot, gate, invocation, execution, gateRoot);
         if (!isDeepStrictEqual(after, artifacts))
           throw new Error('Verification inputs changed during execution');
       } catch (error) {
@@ -926,6 +1300,9 @@ function reusableStoredPass(
   index: number,
   gate: AcceptanceGate,
   binding: AcceptanceGateBinding,
+  task: Task,
+  tree: string,
+  projectRoot: string,
 ): AcceptanceGateResult | null {
   const stored = prior?.find((r) => r.index === index);
   const was = stored?.binding;
@@ -943,12 +1320,32 @@ function reusableStoredPass(
     !isDeepStrictEqual(was.artifacts, binding.artifacts)
   )
     return null;
+  const mergeSha = mergedGateCommit(tree);
+  if (mergeSha) {
+    if (!was.tree) return null;
+    try {
+      assertTreeEquivalent(
+        task,
+        gate.req ?? String(index),
+        was.tree,
+        tree,
+        projectRoot,
+        binding.invocation,
+        binding.artifacts,
+      );
+    } catch {
+      return null;
+    }
+  }
   const { binding: _old, source: _source, cachedAt: _cachedAt, ...observation } = stored;
   // Re-dated to now, as a cache hit is: a bound result may not precede its capture.
   return {
     ...observation,
     index,
-    binding,
+    binding: {
+      ...binding,
+      ...(was.tree ? { tree: { ...was.tree, ...(mergeSha ? { mergeSha } : {}) } } : {}),
+    },
     checkedAt: new Date().toISOString(),
     source: 'cache',
     cachedAt: was.capturedAt,
@@ -1051,6 +1448,245 @@ export function typedResultStaleReason(
   return null;
 }
 
+/** One revalidation pass over a task's stored typed results. */
+interface TypedRevalidationScope {
+  task: Task;
+  rows: readonly AcRow[];
+  results: readonly AcceptanceGateResult[];
+  execution: OperationExecutionContext;
+  /** CLEO store root completing the task. */
+  root: string;
+  /** Tree the typed gates are revalidated in ({@link resolveTypedGateRoot}). */
+  tree: string;
+  env: NodeJS.ProcessEnv;
+  requirePassing: boolean;
+}
+
+/** Whether `path` is `dir` or lies under it. */
+function isWithin(dir: string, path: string): boolean {
+  const rel = relative(dir, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/**
+ * Whether `binding` was verified in `tree` itself (T14063). The bound tree is
+ * the invocation's cwd less its recorded tree-relative part; a gate without an
+ * invocation was verified here when every input it captured lies in `tree`.
+ */
+function boundInTree(binding: AcceptanceGateBinding, tree: string): boolean {
+  if (binding.invocation && binding.tree) {
+    const up = binding.tree.cwd === '.' ? [] : binding.tree.cwd.split(/[\\/]/).map(() => '..');
+    return resolve(binding.invocation.cwd, ...up) === tree;
+  }
+  if (binding.invocation) return isWithin(tree, binding.invocation.cwd);
+  return binding.artifacts.every((artifact) => isWithin(tree, artifact.path));
+}
+
+/**
+ * What moved between a result verified in this tree and the inputs now
+ * (T14063): the invocation, the named environment entries and executable, or
+ * the input files. Worded to follow "Typed requirement <id> ".
+ */
+function describeTypedDrift(
+  bound: AcceptanceGateBinding,
+  current: AcceptanceGateInvocation | undefined,
+  artifacts: readonly AcceptanceGateArtifact[],
+  tree: string,
+): string {
+  const parts: string[] = [];
+  const was = bound.invocation;
+  if (!was || !current) {
+    if (was !== current) parts.push('invocation changed (it now runs no process)');
+  } else {
+    const moved = [
+      ...(was.command !== current.command ? ['command'] : []),
+      ...(!isDeepStrictEqual(was.args, current.args) ? ['arguments'] : []),
+      ...(was.cwd !== current.cwd ? ['working directory'] : []),
+    ];
+    if (moved.length > 0) parts.push(`invocation changed (${moved.join(', ')})`);
+    else if (was.environmentHash !== current.environmentHash) {
+      if (!was.environmentKeys) {
+        parts.push(
+          'environment changed (verified before T14063, when the whole PATH was an input)',
+        );
+      } else {
+        const now = current.environmentKeys ?? {};
+        const names = [...new Set([...Object.keys(was.environmentKeys), ...Object.keys(now)])]
+          .filter((name) => was.environmentKeys?.[name] !== now[name])
+          .sort();
+        if (was.executable !== current.executable)
+          names.push(
+            `executable ${was.executable ?? '(none)'} -> ${current.executable ?? '(none)'}`,
+          );
+        parts.push(`environment changed (${names.join(', ') || 'unknown'})`);
+      }
+    }
+  }
+  const before = new Map(bound.artifacts.map((a) => [a.path, a.sha256]));
+  const after = new Map(artifacts.map((a) => [a.path, a.sha256]));
+  const changed = [...new Set([...before.keys(), ...after.keys()])]
+    .filter((path) => before.get(path) !== after.get(path))
+    .map((path) => relative(tree, path) || path)
+    .sort();
+  if (changed.length > 0) parts.push(`input bytes changed (${changed.join(', ')})`);
+  return `${parts.join('; ') || 'inputs changed'} since verification`;
+}
+
+/** `value` single-quoted for a POSIX shell. */
+function shellArg(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * The cheapest command that re-binds a task's typed results in `tree`
+ * (T14063): re-record a gate whose evidence runs nothing (`implemented`, when
+ * its atoms are commits, files, PRs, decisions and criterion links) with
+ * `--run-typed`, which re-runs only the typed gates no current pass covers.
+ * Otherwise it re-records testsPassed ({@link reverifyCommand}).
+ */
+function rebindCommand(task: Task, tree: string): string {
+  const atoms = task.verification?.evidence?.implemented?.atoms ?? [];
+  const cheap = atoms.map((atom) => {
+    switch (atom.kind) {
+      case 'commit':
+        return `commit:${atom.sha}`;
+      case 'files':
+        return `files:${atom.files.map((f) => f.path).join(',')}`;
+      case 'decision':
+        return `decision:${atom.decisionId}`;
+      case 'pr':
+        return `pr:${atom.prNumber}`;
+      case 'satisfies':
+        return `satisfies:${atom.targetTaskId}#${atom.targetAcAlias ?? atom.resolvedAcUuid ?? atom.targetAcId ?? ''}`;
+      default:
+        return null;
+    }
+  });
+  if (cheap.length === 0 || cheap.some((atom) => atom === null))
+    return `${reverifyCommand(task, tree)} --run-typed`;
+  return `cd ${shellArg(tree)} && cleo verify ${task.id} --gate implemented --evidence ${shellArg(cheap.join(';'))} --run-typed`;
+}
+
+/** Revalidate the stored result of the typed gate at `index`; throws when it does not stand. */
+async function revalidateTypedResult(
+  scope: TypedRevalidationScope,
+  index: number,
+  gate: AcceptanceGate,
+): Promise<void> {
+  const { task, rows, results, execution, root, env, requirePassing } = scope;
+  execution.assertActive();
+  const matches = results.filter((result) => result.index === index);
+  if (matches.length !== 1)
+    throw new Error(`Typed requirement ${gate.req ?? index} has no unique verified result`);
+  const result = acceptanceGateResultSchema.parse(matches[0]);
+  const stale = typedResultStaleReason(
+    result,
+    task,
+    gate,
+    rows[index]!,
+    { projectId: execution.identity.projectId, projectRoot: root },
+    requirePassing,
+  );
+  if (stale) throw new Error(`Typed requirement ${gate.req ?? index} ${stale}`);
+  const binding = result.binding!;
+  // T14078: revalidated in the tree it runs in, its declared repository when it names one.
+  const tree = gateTreeFor(gate, scope.tree, root);
+  // A refused command is bound without an invocation (T12718 review), so it
+  // revalidates as the unmet `error` it was recorded as.
+  const { invocation: resolved } = resolveInvocation(gate, tree, env);
+  // T13527: an unmet result recorded because its inputs could not be
+  // captured has nothing to re-capture; completion (requirePassing) never
+  // reaches here with it, because only a pass stands there.
+  let artifacts: AcceptanceGateArtifact[];
+  try {
+    artifacts = await snapshotGateInputs(task, gate, resolved, execution, tree);
+  } catch (error) {
+    execution.assertActive();
+    if (!requirePassing && result.result !== 'pass') return;
+    throw error;
+  }
+  // T14063: a receipt recorded before T14063 is compared in its own shape.
+  const invocation =
+    resolved && binding.invocation && !binding.invocation.environmentKeys
+      ? legacyInvocation(gate, resolved, env)
+      : resolved;
+  if (mergedGateCommit(tree) && isCacheableGate(gate)) {
+    if (!binding.tree)
+      // @sync-invariant none:input-shape legacy receipts without a captured tree cannot prove the merge tree
+      throw new TypedRevalidationError(
+        `Typed requirement ${gate.req ?? index} has no clean-tree proof; re-run verification to migrate the stored pass`,
+        mergedGateVerifyCommand(task.id, root, mergedGateCommit(tree)!, gate.req),
+      );
+    assertTreeEquivalent(
+      task,
+      gate.req ?? String(index),
+      binding.tree,
+      tree,
+      root,
+      invocation,
+      artifacts,
+    );
+    return;
+  }
+  if (
+    isDeepStrictEqual(binding.invocation, invocation) &&
+    isDeepStrictEqual(binding.artifacts, artifacts)
+  )
+    return;
+  const label = gate.req ?? String(index);
+  // T12625: a result bound in another tree of this project (a worker's
+  // worktree) is accepted by CONTENT, not by path. T14063: never for the tree
+  // it was verified in, where a mismatch is drift to name, not a carry.
+  if (binding.tree && !boundInTree(binding, tree)) {
+    assertTreeEquivalent(task, label, binding.tree, tree, root, invocation, artifacts);
+    return;
+  }
+  // @sync-invariant none:input-shape a typed result whose inputs moved in its own tree is refused before the completion write; nothing is written
+  throw new TypedRevalidationError(
+    `Typed requirement ${label} ${binding.artifacts.length < artifacts.length ? 'input inventory predates test-file capture; re-run verification to migrate the stored pass' : describeTypedDrift(binding, invocation, artifacts, tree)}`,
+    rebindCommand(task, tree),
+  );
+}
+
+/**
+ * Open a revalidation scope over `task`'s typed results, or throw when its
+ * acceptance array and normalized rows disagree.
+ */
+function typedRevalidationScope(
+  task: Task,
+  criteria: readonly AcRow[],
+  results: readonly AcceptanceGateResult[],
+  options: RunGatesOptions,
+  requirePassing: boolean,
+  cwd?: string,
+): { scope: TypedRevalidationScope; project: ReturnType<typeof captureProjectScope> } {
+  const execution = options.execution ?? worktreeScope.getStore()?.execution;
+  if (!execution)
+    throw new Error('Typed result revalidation requires a captured execution lifetime');
+  const root = resolve(options.projectRoot ?? execution.identity.projectRoot);
+  const project = captureProjectScope(root, {
+    ...captureProjectScope(root, worktreeScope.getStore()),
+    execution,
+  });
+  const rows = [...criteria].sort((a, b) => a.ordinal - b.ordinal);
+  assertCriterionProjection(task, rows);
+  return {
+    scope: {
+      task,
+      rows,
+      results,
+      execution,
+      root,
+      // No task id: completion judges a stored result in the invocation's own
+      // tree, so completing from main before the merge stays refused (T12625).
+      tree: resolveTypedGateRoot(root, cwd),
+      env: { ...(options.env ?? process.env) },
+      requirePassing,
+    },
+    project,
+  };
+}
+
 /**
  * Revalidate persisted typed results against current canonical task and input state.
  * @param task - Current task read under the caller's transaction ownership.
@@ -1061,6 +1697,8 @@ export function typedResultStaleReason(
  * @returns Resolves when bound inputs are current and the requested verdict policy holds.
  * @remarks Historical unbound results and generic text-AC evidence cannot substitute.
  * Filesystem checks are cooperative and cannot make external file writes atomic with SQLite.
+ * A result verified in the completing tree whose inputs moved is refused with a
+ * {@link TypedRevalidationError} naming what moved and the re-bind command (T14063).
  * @example
  * ```typescript
  * await revalidateTaskGateResults(task, rows, task.verification?.gateResults ?? [], { execution });
@@ -1073,76 +1711,70 @@ export async function revalidateTaskGateResults(
   options: RunGatesOptions,
   requirePassing = true,
 ): Promise<void> {
-  const execution = options.execution ?? worktreeScope.getStore()?.execution;
-  if (!execution)
-    throw new Error('Typed result revalidation requires a captured execution lifetime');
-  const root = resolve(options.projectRoot ?? execution.identity.projectRoot);
-  const scope = captureProjectScope(root, {
-    ...captureProjectScope(root, worktreeScope.getStore()),
-    execution,
-  });
-  const rows = [...criteria].sort((a, b) => a.ordinal - b.ordinal);
-  assertCriterionProjection(task, rows);
-  const env = { ...(options.env ?? process.env) };
-  const tree = resolveTypedGateRoot(root);
-  await worktreeScope.run(scope, async () => {
+  const { scope, project } = typedRevalidationScope(
+    task,
+    criteria,
+    results,
+    options,
+    requirePassing,
+  );
+  await worktreeScope.run(project, async () => {
     for (const [index, gate] of (task.acceptance ?? []).entries()) {
       if (typeof gate === 'string' || (requirePassing && gate.advisory)) continue;
-      execution.assertActive();
-      const matches = results.filter((result) => result.index === index);
-      if (matches.length !== 1)
-        throw new Error(`Typed requirement ${gate.req ?? index} has no unique verified result`);
-      const result = acceptanceGateResultSchema.parse(matches[0]);
-      const stale = typedResultStaleReason(
-        result,
-        task,
-        gate,
-        rows[index]!,
-        { projectId: execution.identity.projectId, projectRoot: root },
-        requirePassing,
-      );
-      if (stale) throw new Error(`Typed requirement ${gate.req ?? index} ${stale}`);
-      const binding = result.binding!;
-      // A refused command is bound without an invocation (T12718 review), so it
-      // revalidates as the unmet `error` it was recorded as.
-      const { invocation } = resolveInvocation(gate, tree, env);
-      // T13527: an unmet result recorded because its inputs could not be
-      // captured has nothing to re-capture; completion (requirePassing) never
-      // reaches here with it, because only a pass stands there.
-      let artifacts: AcceptanceGateArtifact[];
-      try {
-        artifacts = await snapshotGateInputs(task, gate, invocation, execution, tree);
-      } catch (error) {
-        execution.assertActive();
-        if (!requirePassing && result.result !== 'pass') continue;
-        throw error;
-      }
-      const exact =
-        isDeepStrictEqual(binding.invocation, invocation) &&
-        isDeepStrictEqual(binding.artifacts, artifacts);
-      if (exact) continue;
-      // T12625: a result bound in another tree of this project (a worker's
-      // worktree) is accepted by CONTENT, not by path. Pre-T12625 receipts carry
-      // no tree binding and keep the exact path-bound refusals below.
-      if (binding.tree) {
-        assertTreeEquivalent(
-          task,
-          gate.req ?? String(index),
-          binding.tree,
-          tree,
-          root,
-          invocation,
-          artifacts,
-        );
-        continue;
-      }
-      if (!isDeepStrictEqual(binding.invocation, invocation))
-        throw new Error(`Typed requirement ${gate.req ?? index} invocation or environment changed`);
-      throw new Error(
-        `Typed requirement ${gate.req ?? index} input bytes changed after verification`,
-      );
+      await revalidateTypedResult(scope, index, gate);
     }
   });
+}
+
+/** Why a stored typed pass would not stand at completion, and how to re-bind it (T14063). */
+export interface TypedResultDrift {
+  /** The refusal `cleo complete` would raise, after "Typed requirement <id> ". */
+  reason: string;
+  /** Command that re-binds the result, when one is known. */
+  fix?: string;
+}
+
+/**
+ * Run completion's input revalidation over every stored typed PASS without
+ * refusing (T14063), so `cleo done --plan` never reports a pass that
+ * `cleo complete` would refuse.
+ *
+ * @param task - The task as stored.
+ * @param criteria - Its normalized AC rows.
+ * @param options - Execution lifetime, store root and environment, as completion passes them.
+ * @param cwd - Directory `cleo complete` would run in; it selects the tree.
+ * @returns The refusal per acceptance index; an index absent from the map stands.
+ * @example
+ * ```typescript
+ * const drift = await typedResultDrift(task, rows, { execution, projectRoot }, runFrom);
+ * ```
+ * @task T14063
+ */
+export async function typedResultDrift(
+  task: Task,
+  criteria: readonly AcRow[],
+  options: RunGatesOptions,
+  cwd?: string,
+): Promise<Map<number, TypedResultDrift>> {
+  const results = task.verification?.gateResults ?? [];
+  const { scope, project } = typedRevalidationScope(task, criteria, results, options, true, cwd);
+  const drift = new Map<number, TypedResultDrift>();
+  await worktreeScope.run(project, async () => {
+    for (const [index, gate] of (task.acceptance ?? []).entries()) {
+      if (typeof gate === 'string' || gate.advisory) continue;
+      if (!results.some((r) => r.index === index && r.result === 'pass')) continue;
+      try {
+        await revalidateTypedResult(scope, index, gate);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        drift.set(index, {
+          reason: message.replace(/^Typed requirement \S+ /, ''),
+          ...(error instanceof TypedRevalidationError ? { fix: error.fix } : {}),
+        });
+      }
+    }
+  });
+  return drift;
 }
 
 /**
@@ -1223,17 +1855,173 @@ function assertCriterionProjection(task: Task, rows: readonly AcRow[]): void {
     );
 }
 
-/** Effective child environment shared by launch and verification input hashing. */
-function gateEnvironment(
-  env: NodeJS.ProcessEnv,
-  overlay?: Readonly<Record<string, string>>,
-): NodeJS.ProcessEnv {
-  const merged = { ...env, ...overlay };
-  return { ...merged, ...heavyToolEnv('test', merged) };
+/**
+ * The heavy-run overlay a gate gets: its workers never exceed the project's own
+ * vitest limit (T14033), and launch and cache key both read it from here.
+ */
+function gateHeavyOverlay(
+  merged: NodeJS.ProcessEnv,
+  cwd: string,
+  argv: readonly string[],
+): Readonly<Record<string, string>> {
+  const ceiling = vitestWorkerCeiling(cwd, argv) ?? undefined;
+  return planHeavyToolEnv('test', merged, undefined, ceiling).overlay;
 }
 
-/** Resolve the actual executable inputs once using the same rules as process launch. */
-function executableInvocation(
+/** Effective child environment a gate launches with; its cache key is {@link gateEnvironmentDigest}. */
+function gateEnvironment(
+  env: NodeJS.ProcessEnv,
+  overlay: Readonly<Record<string, string>> | undefined,
+  cwd: string,
+  argv: readonly string[],
+): NodeJS.ProcessEnv {
+  const merged = { ...env, ...overlay };
+  return { ...merged, ...gateHeavyOverlay(merged, cwd, argv) };
+}
+
+/**
+ * Inherited variables every process gate's cache key covers (T14034).
+ *
+ * T14063: `PATH` is not one of them. It differs between shells for reasons that
+ * never reach the gate (mise, nvm and direnv shims, `cleo run`, a harness
+ * prepending its own bin), and a pass verified in one shell was refused at
+ * completion from another. What `PATH` decides for the gate is which program
+ * runs, so the resolved executable is hashed instead ({@link resolveGateExecutable});
+ * a gate whose result depends on the whole search path lists `PATH` in
+ * `envKeys`. The rest change results: `NODE_OPTIONS` sets the V8 flags of
+ * every node process the gate starts, `CI` switches test runners (vitest
+ * refuses `.only` and suites branch on it), and `LANG`/`LC_*` set the locale
+ * that ICU collation, `Intl` formatting and tool messages follow.
+ */
+const GATE_HASHED_ENV_KEYS: readonly string[] = ['NODE_OPTIONS', 'CI', 'LANG'];
+
+/**
+ * Real path of the program a gate's `command` runs, searched on the gate's own
+ * launch `PATH` (T14063), or `undefined` when nothing resolves. A command
+ * naming a path resolves against the gate's `cwd`, as the launch does.
+ */
+function resolveGateExecutable(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  const named = /[\\/]/.test(command) ? resolve(cwd, command) : command;
+  const found = findOnPath(named, { env });
+  if (found === null) return undefined;
+  try {
+    return realpathSync(found);
+  } catch {
+    return found;
+  }
+}
+
+/**
+ * A gate's effective launch environment and, sorted by name, the entries its
+ * digest covers: the fixed tool inputs, `LC_*`, the gate's `env` keys, its
+ * `envKeys`, the heavy-run overlay and any `extra` names.
+ */
+function hashedGateEnvironment(
+  env: NodeJS.ProcessEnv,
+  overlay: Readonly<Record<string, string>> | undefined,
+  envKeys: readonly string[] | undefined,
+  cwd: string,
+  argv: readonly string[],
+  extra: readonly string[] = [],
+): { effective: NodeJS.ProcessEnv; entries: [string, string][] } {
+  const merged = { ...env, ...overlay };
+  const heavy = gateHeavyOverlay(merged, cwd, argv);
+  const effective: NodeJS.ProcessEnv = { ...merged, ...heavy };
+  const keys = new Set([
+    ...extra,
+    ...GATE_HASHED_ENV_KEYS,
+    ...Object.keys(overlay ?? {}),
+    ...(envKeys ?? []),
+    ...Object.keys(heavy),
+  ]);
+  const entries = Object.entries(effective)
+    .filter(
+      (entry): entry is [string, string] =>
+        entry[1] !== undefined && (keys.has(entry[0]) || entry[0].startsWith('LC_')),
+    )
+    .sort(([a], [b]) => a.localeCompare(b));
+  return { effective, entries };
+}
+
+/** The hashed environment of a process gate and the digest of each entry (T14063). */
+interface GateEnvironmentDigest {
+  /** Digest of the executable and every hashed entry. */
+  hash: string;
+  /** Resolved executable, when one resolves. */
+  executable?: string;
+  /** SHA-256 of each hashed `[name, value]` entry, by name. */
+  keys: Record<string, string>;
+}
+
+/**
+ * Digest of the environment a gate's cached pass depends on (T14034).
+ *
+ * Hashing the whole launch env made a `--run` pass unusable from any other
+ * shell (`PWD`, `SHLVL`, `TERM_SESSION_ID`, harness ids differ), so evidence
+ * writes refused with `E_GATE_NOT_CACHED`. Only the gate's `env` keys, its
+ * declared `envKeys`, the heavy-run overlay, a fixed tool-input set and the
+ * resolved executable count (T14063); the launch env stays whole.
+ */
+function gateEnvironmentDigest(
+  env: NodeJS.ProcessEnv,
+  overlay: Readonly<Record<string, string>> | undefined,
+  envKeys: readonly string[] | undefined,
+  command: string,
+  root: string,
+  cwd: string,
+  argv: readonly string[],
+): GateEnvironmentDigest {
+  const { effective, entries } = hashedGateEnvironment(env, overlay, envKeys, cwd, argv);
+  const executable = resolveGateExecutable(command, cwd, effective);
+  // Hashed relative to the tree when inside it, so another worktree of the
+  // project, with its own node_modules, digests the same (T12625 carry).
+  const hashed = executable && isWithin(root, executable) ? relative(root, executable) : executable;
+  return {
+    hash: createHash('sha256')
+      .update(JSON.stringify({ executable: hashed ?? null, entries }))
+      .digest('hex'),
+    ...(executable ? { executable } : {}),
+    keys: Object.fromEntries(
+      entries.map((entry) => [
+        entry[0],
+        createHash('sha256').update(JSON.stringify(entry)).digest('hex'),
+      ]),
+    ),
+  };
+}
+
+/**
+ * The environment digest receipts recorded before T14063 carry: the same
+ * entries plus the whole `PATH`, and no executable. Completion compares such a
+ * receipt against it, so a task verified before the upgrade still completes
+ * from an unchanged shell.
+ */
+function legacyEnvironmentHash(
+  env: NodeJS.ProcessEnv,
+  overlay: Readonly<Record<string, string>> | undefined,
+  envKeys: readonly string[] | undefined,
+  cwd: string,
+  argv: readonly string[],
+): string {
+  const { entries } = hashedGateEnvironment(env, overlay, envKeys, cwd, argv, ['PATH']);
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
+/**
+ * Resolve the actual executable inputs once using the same rules as process
+ * launch. Exported so `cleo goal draft` spells a gate's command exactly as it
+ * runs (T13793).
+ *
+ * @param gate - The gate.
+ * @param root - Project root its `cwd` resolves against.
+ * @param env - Environment the gate's `env` overlays.
+ * @returns The invocation, or undefined for a gate that runs no process.
+ */
+export function executableInvocation(
   gate: AcceptanceGate,
   root: string,
   env: NodeJS.ProcessEnv,
@@ -1243,9 +2031,14 @@ function executableInvocation(
   // whitespace split handed `"` characters to the target, so
   // `node -e "setTimeout(()=>process.exit(1),6000)"` evaluated a string
   // literal, exited 0 at once and recorded a false PASS.
-  const [testCommand, ...testArgs] = gate.kind === 'test' ? splitCommandLine(gate.command) : [];
-  if (gate.kind === 'test' && testCommand === undefined)
-    throw new Error('Test gate command is empty');
+  // T14526: the same argv write-time checks judge (testGateArgv).
+  const [testCommand, ...testArgs] = gate.kind === 'test' ? testGateArgv(gate) : [];
+  // T14155: a stored command gate whose cmd carries its arguments would spawn
+  // a program named the whole line and fail with a bare ENOENT. Every run path
+  // (preview, verify --run, done) resolves its invocation here first.
+  const cmdProblem = commandGateCmdProblem(gate, root);
+  // @sync-invariant none:input-shape a stored gate's cmd shape is refused before it spawns; nothing is written
+  if (cmdProblem !== null) throw new Error(cmdProblem);
   const command =
     gate.kind === 'test'
       ? testCommand!
@@ -1253,26 +2046,44 @@ function executableInvocation(
         ? gate.cmd
         : LINT_TOOL_DEFAULTS[gate.tool].cmd;
   const args =
-    gate.args ??
-    (gate.kind === 'test'
+    gate.kind === 'test'
       ? testArgs
-      : gate.kind === 'lint'
-        ? LINT_TOOL_DEFAULTS[gate.tool].defaultArgs
-        : []);
-  const effective = gateEnvironment(env, gate.kind === 'lint' ? undefined : gate.env);
+      : (gate.args ?? (gate.kind === 'lint' ? LINT_TOOL_DEFAULTS[gate.tool].defaultArgs : []));
+  const cwd = resolveCwd(root, gate.cwd);
+  const argv = [command, ...args];
+  const digest =
+    gate.kind === 'lint'
+      ? gateEnvironmentDigest(env, undefined, undefined, command, root, cwd, argv)
+      : gateEnvironmentDigest(env, gate.env, gate.envKeys, command, root, cwd, argv);
   return {
     command,
     args: [...args],
-    cwd: resolveCwd(root, gate.cwd),
-    environmentHash: createHash('sha256')
-      .update(
-        JSON.stringify(
-          Object.entries(effective)
-            .filter(([, value]) => value !== undefined)
-            .sort(([a], [b]) => a.localeCompare(b)),
-        ),
-      )
-      .digest('hex'),
+    cwd,
+    environmentHash: digest.hash,
+    ...(digest.executable ? { executable: digest.executable } : {}),
+    environmentKeys: digest.keys,
+  };
+}
+
+/**
+ * `current` in the shape a receipt recorded before T14063 carries: no
+ * executable or per-key digests, and the environment hash that still covered
+ * the whole `PATH` ({@link legacyEnvironmentHash}).
+ */
+function legacyInvocation(
+  gate: AcceptanceGate,
+  current: AcceptanceGateInvocation,
+  env: NodeJS.ProcessEnv,
+): AcceptanceGateInvocation {
+  const argv = [current.command, ...current.args];
+  return {
+    command: current.command,
+    args: current.args,
+    cwd: current.cwd,
+    environmentHash:
+      gate.kind === 'test' || gate.kind === 'command'
+        ? legacyEnvironmentHash(env, gate.env, gate.envKeys, current.cwd, argv)
+        : legacyEnvironmentHash(env, undefined, undefined, current.cwd, argv),
   };
 }
 
@@ -1441,6 +2252,43 @@ async function interpreterScript(
   return { script: undefined, notInputs, base, flagFiles };
 }
 
+/** Read a tracked input from the immutable merge tree; untracked harnesses retain live checks. */
+function snapshotMergedInput(
+  root: string,
+  commit: string,
+  path: string,
+  execution: OperationExecutionContext,
+): AcceptanceGateArtifact | undefined {
+  const rel = relative(root, path);
+  const listed = gitOut(root, ['ls-tree', '-z', commit, '--', `:(literal)${rel}`]);
+  if (listed === null)
+    // @sync-invariant none:input-shape an unreadable merge tree cannot establish typed gate inputs
+    throw new Error(`Cannot read typed input ${rel} at merge commit ${commit}`);
+  if (listed === '') {
+    return gitOut(root, ['ls-files', '--error-unmatch', '--', `:(literal)${rel}`]) === null
+      ? undefined
+      : { path, sha256: null, bytes: null };
+  }
+  const blob = /^100(?:644|755) blob ([a-f0-9]{40})\t/.exec(listed)?.[1];
+  if (!blob)
+    // @sync-invariant none:input-shape a merge-tree input must be an unambiguous regular file
+    throw new Error(`Typed input is not a regular file at merge commit ${commit}: ${rel}`);
+  const ceiling = execution.resources.maxBytes ?? 1_048_576;
+  const bytes = execFileSync(
+    'git',
+    ['cat-file', 'blob', blob],
+    boundedExecOptions({
+      cwd: root,
+      env: discoveryEnv(),
+      maxBuffer: ceiling,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }),
+  );
+  execution.assertActive();
+  execution.consume({ bytes: bytes.length });
+  return { path, sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length };
+}
+
 /** Capture declared task inputs and an interpreter's explicit harness argument. */
 async function snapshotGateInputs(
   task: Task,
@@ -1462,6 +2310,21 @@ async function snapshotGateInputs(
   // T13690: a declared task file is a literal path; `app/[id]/page.tsx` is a
   // Next.js route, not a glob. Only paths from other sources are refused.
   const literal = new Set(paths);
+  // A targeted package-manager test command names its input just as an interpreter does.
+  for (const arg of invocation?.args ?? []) {
+    if (arg.startsWith('-') || !/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(arg)) continue;
+    const path = resolve(invocation!.cwd, arg);
+    if (/[?*[\]{}]/.test(arg) && !existsSync(path)) {
+      const mergeSha = mergedGateCommit(root);
+      if (
+        !mergeSha ||
+        gitOut(root, ['cat-file', '-e', `${mergeSha}:${relative(root, path)}`]) === null
+      )
+        continue;
+    }
+    paths.add(path);
+    literal.add(path);
+  }
   if (gate.kind === 'file' && gate.path) paths.add(resolve(root, gate.path));
   if (
     invocation &&
@@ -1500,6 +2363,14 @@ async function snapshotGateInputs(
     const rel = relative(root, path);
     if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel))
       throw new Error(`Typed input escapes the captured project: ${path}`);
+    const mergeCommit = isCacheableGate(gate) ? mergedGateCommit(root) : undefined;
+    if (mergeCommit) {
+      const merged = snapshotMergedInput(root, mergeCommit, path, execution);
+      if (merged) {
+        artifacts.push(merged);
+        continue;
+      }
+    }
     // Refuse redirected parents even for absent files; absence must belong to this project.
     let parent = dirname(path);
     for (;;) {
@@ -1588,7 +2459,7 @@ async function runOneGate(
   index: number,
   projectRoot: string,
   skipManual: boolean,
-  context: ProcessCaptureOptions,
+  context: GateCaptureContext,
   /** CLEO store root for attachment lookups; defaults to `projectRoot`. */
   storeRoot: string = projectRoot,
 ): Promise<AcceptanceGateResult> {
@@ -1619,10 +2490,15 @@ async function runOneGate(
  * A typed gate is charged what `cleo run` would charge the same command
  * ({@link planRunFootprint} for its class) and waits on the same ledger and
  * pressure predicate as `cleo run` and `tool:` evidence, so a gate cannot run
- * while the budget is full. The wait ends {@link TYPED_GATE_BOOKKEEPING_MS}
- * before the shared deadline, so a refusal (the admission's own error, naming
- * the holders) is recorded as the gate's result. The child inherits the admission
- * token, so a governed command it starts is not charged twice.
+ * while the budget is full. Admission waits at most 90% of the gate's own
+ * timeout (at most {@link TYPED_GATE_BOOKKEEPING_MS} less, T14534) and ends the
+ * batch's fixed {@link admissionReserveMs} before the shared deadline: a small
+ * budget keeps a bounded non-zero wait (T14534), and a later gate in a batch
+ * never waits into the reserve (T14536), so the verifier can still record and
+ * report the named refusal ({@link GATE_ADMISSION_REFUSED_PREFIX}) rather than
+ * `E_OPERATION_DEADLINE`.
+ * The child inherits the admission token, so a governed command it starts is
+ * not charged twice.
  */
 async function captureGateCommand(
   command: string,
@@ -1630,26 +2506,35 @@ async function captureGateCommand(
   cwd: string,
   timeoutMs: number,
   cls: 'test-run' | 'scoped-build',
-  context: ProcessCaptureOptions,
+  context: GateCaptureContext,
   overlay?: Readonly<Record<string, string>>,
 ): Promise<ProcessCaptureResult> {
-  const env = gateEnvironment(context.env ?? process.env, overlay);
+  const env = gateEnvironment(context.env ?? process.env, overlay, cwd, [command, ...args]);
+  // T14033: the plan reads the project's vitest limit from the gate's own cwd.
+  const plan = planRunFootprint(cls, [command, ...args], env, undefined, undefined, undefined, cwd);
+  // The gate spawns with the whole heavy-run env (gateEnvironment), not the
+  // plan's overlay, so a worker-pool plan is charged the whole heavy run (T13759).
   const footprintBytes =
-    planRunFootprint(cls, [command, ...args], env).footprintBytes ?? footprintForClass(cls);
+    plan.resources !== null && plan.resources.workers > 1
+      ? footprintForClass(cls)
+      : (plan.footprintBytes ?? footprintForClass(cls));
+  const { admissionReserveMs: reserveMs, ...capture } = context;
+  const ownWaitMs = timeoutMs - Math.min(TYPED_GATE_BOOKKEEPING_MS, Math.floor(timeoutMs / 10));
+  const sharedWaitMs = capture.execution.deadlineAt - Date.now() - reserveMs;
   const release = await acquireGlobalSlot(cls === 'test-run' ? 'test' : 'lint', {
     label: `gate:${cls === 'test-run' ? 'test' : 'command'}`,
     footprintBytes,
     // End the wait while the bookkeeping budget remains, so the refusal is recorded.
-    timeoutMs: Math.max(0, context.execution.deadlineAt - Date.now() - TYPED_GATE_BOOKKEEPING_MS),
+    timeoutMs: Math.max(0, Math.min(ownWaitMs, sharedWaitMs)),
   });
   try {
     return await captureWrapped(command, args, {
-      ...context,
+      ...capture,
       cwd,
       env: release.admission ? { ...env, [ADMISSION_ENV]: release.admission } : env,
       execution: {
-        ...context.execution,
-        deadlineAt: Math.min(context.execution.deadlineAt, Date.now() + timeoutMs),
+        ...capture.execution,
+        deadlineAt: Math.min(capture.execution.deadlineAt, Date.now() + timeoutMs),
       },
     });
   } finally {
@@ -1662,7 +2547,7 @@ function processGateResult(
   index: number,
   gate: AcceptanceGate,
   captured: ProcessCaptureResult,
-  verdict: 'pass' | 'fail',
+  verdict: 'pass' | 'fail' | 'error',
   reason?: string,
 ): AcceptanceGateResult {
   const incomplete =
@@ -1714,13 +2599,85 @@ function matchingBrace(text: string, start: number): number {
   return -1;
 }
 
+/** The counts a structured report (full, summary or node:test TAP) proves. */
+interface StructuredTestCounts {
+  numPassedTests: number;
+  numFailedTests?: number;
+  numTotalTests?: number;
+  success?: boolean;
+}
+
+/**
+ * A report the shared reader (T14124) read, as gate counts; a refusal is
+ * recorded in `refusals` (prefixed with where it was found) and yields null.
+ */
+function gateCounts(
+  read: ReadTestReport | RefusedTestReport | null,
+  where: string,
+  refusals: string[],
+): StructuredTestCounts | null {
+  if (read === null) return null;
+  if (!read.ok) {
+    refusals.push(`${where} is a ${read.format} report that was refused: ${read.reason}`);
+    return null;
+  }
+  const { passed, failed, total, failure } = read.counts;
+  return {
+    numPassedTests: passed,
+    numFailedTests: failed,
+    numTotalTests: total,
+    success: failed === 0 && failure === undefined,
+  };
+}
+
+/**
+ * Whether a read report is a bare counter summary (runner summary or
+ * node --test counters with no per-test results), which a gate accepts only as
+ * its whole stdout or its report file (T14132).
+ */
+function isBareSummary(read: ReadTestReport): boolean {
+  if (read.format !== 'runner summary JSON' && read.format !== 'node --test summary JSON')
+    return false;
+  const files = read.report.testResults;
+  return !(
+    Array.isArray(files) &&
+    files.some((f) => Array.isArray(f.assertionResults) && f.assertionResults.length > 0)
+  );
+}
+
+/** Top-level keys that mark a JSON object as an attempted test-count report. */
+const COUNT_REPORT_KEYS = ['numTotalTests', 'numPassedTests', 'numFailedTests', 'testResults'];
+
+/**
+ * Why a parsed candidate was refused: its first schema issue, by field path
+ * (T14060). A report that parsed but failed validation used to be dropped
+ * silently, so the author was told no report existed at all.
+ */
+function firstSchemaIssue(error: {
+  issues: readonly { path: readonly PropertyKey[]; message: string }[];
+}): string {
+  const issue = error.issues[0];
+  if (issue === undefined) return 'invalid';
+  return issue.path.length > 0
+    ? `${issue.path.map(String).join('.')}: ${issue.message}`
+    : issue.message;
+}
+
+/** Whether `value` is a JSON object carrying any {@link COUNT_REPORT_KEYS}. */
+function looksLikeCountReport(value: unknown): value is object {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    COUNT_REPORT_KEYS.some((key) => Object.hasOwn(value, key))
+  );
+}
+
 /**
  * Structured test counts emitted by THIS gate's own process, or `null`.
  *
- * Validated with {@link testCountReportSchema} — the contract written for
- * exactly this purpose, which cross-checks every summary counter against the
- * individual assertion results, so a report cannot claim a total its own
- * details contradict.
+ * Read by the shared count reader ({@link readParsedTestReport}, T14124),
+ * which cross-checks the counters against the individual test results, so a
+ * report cannot claim a total its own details contradict.
  *
  * The whole captured stream is searched rather than requiring `stdout` to BE
  * the document, because a runner that writes a JSON report to stdout routinely
@@ -1731,19 +2688,77 @@ function matchingBrace(text: string, start: number): number {
  * a report file named by the task could have been produced by any run, of any
  * code, at any time. Only the bytes this invocation emitted are bound to it.
  *
+ * A non-runner command (a wrapper script) may instead print a bare count
+ * summary ({@link testCountSummarySchema}) as its last stdout line (T13753),
+ * and node:test may print TAP (T14051). TAP and every JSON candidate are read
+ * by the reader `test-run:` uses ({@link readTestReport}, T14124).
+ *
+ * A candidate that parses as a count report but fails its schema is recorded
+ * in `refusals` with its first issue (T14060), so the error can say which
+ * report was found and why it was refused.
+ *
  * @param captured - Result of running the gate command.
+ * @param refusals - Receives why each report-like candidate was refused, in the order the
+ *   candidates are tried (last stdout line, TAP, then the output newest-first); the
+ *   first is the one reported.
+ * @param cwd - The run's cwd, where TAP test file names resolve (T14161).
  * @returns Validated counts, or `null` when the run emitted no usable report.
  * @task T12308
+ * @task T13753
+ * @task T14051
+ * @task T14060
+ * @task T14161
  */
 function structuredTestCounts(
   captured: ProcessCaptureResult,
-): ReturnType<typeof testCountReportSchema.parse> | null {
+  refusals: string[],
+  cwd: string,
+): StructuredTestCounts | null {
+  const lastLine = captured.stdout.trimEnd().split('\n').at(-1)?.trim() ?? '';
+  if (lastLine.startsWith('{')) {
+    try {
+      const raw: unknown = JSON.parse(lastLine);
+      const summary = testCountSummarySchema.safeParse(raw);
+      if (summary.success) return summary.data;
+      // A line carrying testResults is a full report: the search below judges it.
+      if (looksLikeCountReport(raw) && !Object.hasOwn(raw, 'testResults'))
+        refusals.push(
+          `the last stdout line is not a count summary (${firstSchemaIssue(summary.error)})`,
+        );
+    } catch {
+      // Not JSON: fall through to the full-report search.
+    }
+  }
+  // T14124: TAP through the reader `test-run:` uses.
+  if (/^TAP version \d+$/m.test(captured.stdout))
+    return gateCounts(readTestReport(captured.stdout, { cwd }), 'its TAP output', refusals);
+  // T14124: a report that IS the whole stdout, in any format `test-run:` reads
+  // (JUnit XML and libtest JSON lines included).
+  const whole = readTestReport(captured.stdout.trim());
+  if (whole !== null) return gateCounts(whole, 'its output', refusals);
   const text = `${captured.stdout}\n${captured.stderr}`.trim();
   if (text.length === 0) return null;
-  const tryParse = (candidate: string): ReturnType<typeof testCountReportSchema.parse> | null => {
+  let embeddedSummary = false;
+  const tryParse = (candidate: string): StructuredTestCounts | null => {
     try {
-      const report = testCountReportSchema.safeParse(JSON.parse(candidate));
-      return report.success ? report.data : null;
+      const raw: unknown = JSON.parse(candidate);
+      // T14124: the reader `test-run:` uses, so every shape it reads counts here.
+      const read = readParsedTestReport(raw);
+      // T14132: a bare counter summary found INSIDE the output (any test can
+      // print `{"total":5,"passed":5}`) proves nothing; only the whole stdout or
+      // the gate's report file may be one. Full reports embedded in noise count.
+      if (read?.ok && isBareSummary(read)) {
+        if (!embeddedSummary)
+          refusals.push(
+            `a ${read.format} object inside its output is not counted; only the whole stdout ` +
+              "or the gate's report file may be a summary-shaped report. Make the summary the " +
+              "command's entire stdout (nothing else printed), or write it to a file the gate " +
+              'names (--outputFile) or announces ("JSON report written to <path>")',
+          );
+        embeddedSummary = true;
+        return null;
+      }
+      return gateCounts(read, 'a JSON report in its output', refusals);
     } catch {
       return null;
     }
@@ -1769,30 +2784,159 @@ function structuredTestCounts(
 }
 
 /**
+ * Where vitest writes `--reporter=json` when the config sets `outputFile`
+ * (VidaPeps T2027: `.vitest/json/output.json`), relative to the gate's cwd.
+ */
+const REDIRECTED_JSON_REPORT = join('.vitest', 'json', 'output.json');
+
+/**
+ * The line vitest 5 prints after writing its JSON report to a file. With no
+ * `outputFile` it writes `.vitest/json/output.json` under its own root, which
+ * is the child's cwd (`pnpm --filter <pkg> exec vitest` runs in the package),
+ * not the gate's (T13874).
+ */
+const REPORT_WRITTEN_LINE = /^JSON report written to (.+?)\s*$/gm;
+
+/**
+ * The report file the run's own output says it wrote (T13874), or null. Only
+ * the LAST announcement counts: vitest prints its line at the end, so an
+ * earlier one a test printed cannot stand in for it. The path is realpathed
+ * before the containment check, so a symlink inside the project that points
+ * outside it is refused.
+ *
+ * @param stdout - The run's captured stdout.
+ * @param projectRoot - The project the gate belongs to.
+ * @returns The announced report's real path inside the project, or null.
+ * @task T13874
+ * @task T13883
+ */
+async function announcedReportFile(stdout: string, projectRoot: string): Promise<string | null> {
+  const announced = [...stdout.matchAll(REPORT_WRITTEN_LINE)].at(-1)?.[1];
+  if (announced === undefined) return null;
+  try {
+    const [root, path] = await Promise.all([
+      realpath(projectRoot),
+      realpath(resolve(projectRoot, announced)),
+    ]);
+    const rel = relative(root, path);
+    return rel.startsWith('..') || isAbsolute(rel) ? null : path;
+  } catch {
+    return null; // missing or unreadable: not a report of this run
+  }
+}
+
+/**
+ * Report files a gate's JSON reporter may write instead of stdout (T13782):
+ * every `--outputFile[.json]` the gate names, and {@link REDIRECTED_JSON_REPORT}.
+ *
+ * @param args - The gate's resolved arguments.
+ * @param cwd - The gate's working directory.
+ * @returns Absolute candidate paths.
+ */
+function reportFileCandidates(args: readonly string[], cwd: string): string[] {
+  const named = args.flatMap((arg, i) => {
+    const inline = arg.match(/^--outputFile(?:\.json)?=(.+)$/);
+    if (inline) return [inline[1]!];
+    return (arg === '--outputFile' || arg === '--outputFile.json') && args[i + 1]
+      ? [args[i + 1]!]
+      : [];
+  });
+  return [...new Set([...named, REDIRECTED_JSON_REPORT].map((p) => resolve(cwd, p)))];
+}
+
+/** A file's content hash and mtime, or null when it cannot be read. */
+async function fileStamp(path: string): Promise<{ mtimeMs: number; sha256: string } | null> {
+  try {
+    const [info, bytes] = await Promise.all([stat(path), readFile(path)]);
+    return { mtimeMs: info.mtimeMs, sha256: createHash('sha256').update(bytes).digest('hex') };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Counts from a report file THIS run wrote (T13782), or null. A candidate
+ * counts only when its bytes changed since just before the spawn (or it did
+ * not exist), its mtime is not older than the spawn, and the report's own
+ * `startTime`, when present, is not older than the spawn: a report left by an
+ * earlier run is never read as this run's result.
+ * shortcut: another process writing the same path during this run could be
+ * read; a checkout runs one gate at a time, so a shared path is not expected.
+ *
+ * @param before - Each candidate's stamp just before the spawn.
+ * @param startedAt - Epoch ms just before the spawn.
+ * @param refusals - Receives why a fresh report that failed its schema was refused (T14060).
+ * @param cwd - The run's cwd, where TAP test file names resolve (T14161).
+ * @returns Validated counts, or null.
+ * @task T13782
+ * @task T14060
+ */
+async function freshReportCounts(
+  before: ReadonlyMap<string, { mtimeMs: number; sha256: string } | null>,
+  startedAt: number,
+  refusals: string[],
+  cwd: string,
+): Promise<StructuredTestCounts | null> {
+  for (const [path, was] of before) {
+    const now = await fileStamp(path);
+    if (now === null || now.mtimeMs < startedAt || (was !== null && was.sha256 === now.sha256))
+      continue;
+    try {
+      // T14124: any format `test-run:` reads (JUnit XML, libtest, JSON, TAP).
+      const read = readTestReport(await readFile(path, 'utf-8'), { cwd });
+      if (
+        read?.ok &&
+        typeof read.report.startTime === 'number' &&
+        read.report.startTime < startedAt
+      )
+        continue;
+      const counts = gateCounts(read, path, refusals);
+      if (counts !== null) return counts;
+    } catch {
+      // Unreadable or not JSON: not a report of this run.
+    }
+  }
+  return null;
+}
+
+/**
  * The `minCount` remediation, naming the exact reporter flag for this runner.
  *
  * The message this replaced said only that a structured count was required. A
  * reader had no way to learn what "supported" meant, what shape was expected,
  * or which flag produced it — so the reported resolution was to delete the
  * `minCount` from the gate, which removes the guarantee rather than meeting it.
+ * node:test (`node --test`, `tsx --test`) is detected before the package
+ * managers, which run it too and whose `--reporter=json` it rejects (T14051);
+ * a report that was found but refused is named with its first issue (T14060).
+ * The flag comes from {@link testReporterFlag}, which write-time refusals share (T14526).
  *
  * @param gate - Gate whose command needs a machine-readable reporter.
+ * @param refusal - Why the newest report-like candidate was refused, if any.
  * @task T12308
+ * @task T14051
+ * @task T14060
  */
-function describeMissingTestCount(gate: TestGate): string {
+function describeMissingTestCount(gate: TestGate, refusal?: string): string {
   const invoked = [gate.command, ...(gate.args ?? [])].join(' ');
-  const flag = /jest/.test(invoked)
-    ? '--json'
-    : /vitest|pnpm|npm|yarn|bun/.test(invoked)
-      ? '--reporter=json'
-      : '<your runner\u2019s JSON reporter flag>';
+  const flag = testReporterFlag(testGateArgv(gate)) ?? '<your runner\u2019s JSON reporter flag>';
+  const found =
+    refusal === undefined
+      ? `\`${invoked}\` emitted no machine-readable test report`
+      : `\`${invoked}\` emitted a test report that was refused: ${refusal}`;
   return (
-    `minCount ${gate.minCount} cannot be proved: \`${invoked}\` emitted no machine-readable ` +
-    `test report, and an exit code alone carries no count. Add a JSON reporter to the gate ` +
-    `command itself (e.g. \`${invoked} ${flag}\`) so the run that is being attested is the ` +
-    `run that is counted. A report file produced by a separate invocation is deliberately not ` +
-    `accepted here \u2014 it is not bound to this execution; record that as \`test-run:<path>\` ` +
-    `evidence instead, or drop minCount if an exit code is the guarantee you want.`
+    `minCount ${gate.minCount} cannot be proved: ${found}, and an exit code alone carries no ` +
+    `count. Formats tried: ${TEST_REPORT_FORMATS.join(', ')}, and a bare count summary as the ` +
+    `LAST stdout line (at minimum {"numPassedTests":N}). These are the formats \`test-run:\` ` +
+    `reads, among them a full Vitest/Jest JSON report (numTotalTests, numPassedTests, ` +
+    `numFailedTests, numPendingTests, numTodoTests, testResults[].assertionResults); a report's ` +
+    `counters must add up and agree with its own test results. Add a reporter ` +
+    `to the gate command itself (e.g. \`${invoked} ${flag}\`) so the run that is being attested ` +
+    `is the run that is counted. ` +
+    `A report file this run writes (its --outputFile, or ${REDIRECTED_JSON_REPORT}) is read too, ` +
+    `but one produced by a separate invocation is deliberately not accepted \u2014 it is not bound ` +
+    `to this execution; record that as \`test-run:<path>\` evidence instead, or drop minCount if ` +
+    `an exit code is the guarantee you want.`
   );
 }
 
@@ -1805,10 +2949,19 @@ const ZERO_FAILURE_COUNT =
   /\b0\s+(?:fail(?:ed|ing|ures?)?)\b|\bfail(?:ed|ing|ures?)?\s*[:=]?\s*0(?![\d.])/gi;
 
 /**
+ * A runner's line for one PASSING test (vitest/jest `✓`, mocha `✔`/`√`, TAP
+ * `ok 3 - name`, jest `PASS file`): its text is a test name, never a verdict
+ * (T13752). TAP `not ok` does not match.
+ */
+const PASSING_TEST_LINE = /^\s*(?:[✓✔√]|ok\s+\d|PASS\s).*$/gmu;
+
+/**
  * Whether a test command's output reports a failure, for `expect: 'pass'`:
  * a `FAIL`, `failing` or `Error:` token, after removing summaries that report
  * zero failures (T13511 — `node --test` prints `ℹ fail 0` on success, which
- * the bare pattern read as a failure). A non-zero count still matches.
+ * the bare pattern read as a failure) and passing-test lines, whose test names
+ * routinely say "failure" (T13752). A non-zero count still matches.
+ * Only consulted when the run emitted no structured report.
  *
  * @param stdout - The command's captured stdout.
  * @returns True when the output reports a failure.
@@ -1818,12 +2971,13 @@ const ZERO_FAILURE_COUNT =
  * outputReportsFailure('ℹ pass 2\nℹ fail 1'); // true
  * ```
  * @task T13511
+ * @task T13752
  */
 export function outputReportsFailure(stdout: string): boolean {
   // T13516: a non-zero count (`3 failed`, `1 failure`) is a failure too; the
   // FAIL token alone needs a word boundary, so `failed` never matched it.
   return /\bFAIL\b|failing|Error:|\b[1-9]\d*\s+fail(?:ed|ures?)\b/i.test(
-    stdout.replace(ZERO_FAILURE_COUNT, ''),
+    stdout.replace(PASSING_TEST_LINE, '').replace(ZERO_FAILURE_COUNT, ''),
   );
 }
 
@@ -1832,9 +2986,18 @@ async function runTestGate(
   index: number,
   projectRoot: string,
   timeoutMs: number,
-  context: ProcessCaptureOptions,
+  context: GateCaptureContext,
 ): Promise<AcceptanceGateResult> {
+  // Keep a direct call's refusal (T14155) an error verdict, not a rejection.
+  const cmdProblem = commandGateCmdProblem(gate, projectRoot);
+  if (cmdProblem !== null) return makeResult(index, gate, 'error', 0, undefined, cmdProblem);
   const invocation = executableInvocation(gate, projectRoot, context.env ?? process.env)!;
+  // T13782: a JSON reporter redirected to a file still yields this run's counts.
+  const reportFiles = reportFileCandidates(invocation.args, invocation.cwd);
+  const before = new Map(
+    await Promise.all(reportFiles.map(async (p) => [p, await fileStamp(p)] as const)),
+  );
+  const startedAt = Date.now();
   const captured = await captureGateCommand(
     invocation.command,
     invocation.args,
@@ -1844,47 +3007,53 @@ async function runTestGate(
     context,
     gate.env,
   );
-  const exitOk =
-    captured.exitCode === 0 && (gate.expect === 'exit0' || !outputReportsFailure(captured.stdout));
+  // T13752: a structured report decides the verdict; the text heuristic only
+  // runs without one, since report JSON and test names are full of "failure".
+  // T13874: a path the run announced has no pre-spawn stamp; mtime and the
+  // report's startTime still have to postdate the spawn.
+  const announced = await announcedReportFile(captured.stdout, projectRoot);
+  if (announced !== null && !before.has(announced)) before.set(announced, null);
+  const refusals: string[] = [];
+  const counts =
+    structuredTestCounts(captured, refusals, invocation.cwd) ??
+    (await freshReportCounts(before, startedAt, refusals, invocation.cwd));
 
-  // T12308: `minCount` was declarable, storable and never satisfiable — the
-  // runner rejected any positive value outright, so a task could carry a gate
-  // that no amount of passing tests could turn green. The counts now come from
-  // this run's own validated report; only their ABSENCE is still an error,
-  // because inferring a count from exit zero is the thing that must not happen.
+  // T12308: the counts come from this run's own validated report; only their
+  // ABSENCE is an error, because inferring a count from exit zero is the thing
+  // that must not happen. T13753: the error keeps the run's execution record.
   if (gate.minCount !== undefined && gate.minCount > 0) {
-    const report = structuredTestCounts(captured);
-    if (report === null) throw new Error(describeMissingTestCount(gate));
-    if (report.numPassedTests < gate.minCount)
+    if (counts === null)
+      return processGateResult(
+        index,
+        gate,
+        captured,
+        'error',
+        describeMissingTestCount(gate, refusals[0]),
+      );
+    if (counts.numPassedTests < gate.minCount)
       return processGateResult(
         index,
         gate,
         captured,
         'fail',
-        `Structured report counts ${report.numPassedTests} passing tests, below the required minimum of ${gate.minCount}`,
+        `Structured report counts ${counts.numPassedTests} passing tests, below the required minimum of ${gate.minCount}`,
       );
-    if (!exitOk)
-      return processGateResult(
-        index,
-        gate,
-        captured,
-        'fail',
-        captured.exitCode === 0
-          ? 'Failure pattern detected in output'
-          : `Exit code ${captured.exitCode}`,
-      );
-    return processGateResult(index, gate, captured, 'pass');
   }
-
-  return processGateResult(
-    index,
-    gate,
-    captured,
-    exitOk ? 'pass' : 'fail',
-    captured.exitCode === 0
-      ? 'Failure pattern detected in output'
-      : `Exit code ${captured.exitCode}`,
-  );
+  if (captured.exitCode !== 0)
+    return processGateResult(index, gate, captured, 'fail', `Exit code ${captured.exitCode}`);
+  if (gate.expect === 'pass') {
+    if (counts !== null && ((counts.numFailedTests ?? 0) > 0 || counts.success === false))
+      return processGateResult(
+        index,
+        gate,
+        captured,
+        'fail',
+        `Structured report counts ${counts.numFailedTests ?? 0} failing tests (success: ${counts.success ?? 'unreported'})`,
+      );
+    if (counts === null && outputReportsFailure(captured.stdout))
+      return processGateResult(index, gate, captured, 'fail', 'Failure pattern detected in output');
+  }
+  return processGateResult(index, gate, captured, 'pass');
 }
 
 // ─── File gate ────────────────────────────────────────────────────────────────
@@ -2081,7 +3250,7 @@ async function runCommandGate(
   index: number,
   projectRoot: string,
   timeoutMs: number,
-  context: ProcessCaptureOptions,
+  context: GateCaptureContext,
 ): Promise<AcceptanceGateResult> {
   const invocation = executableInvocation(gate, projectRoot, context.env ?? process.env)!;
   const captured = await captureGateCommand(
@@ -2105,8 +3274,12 @@ async function runCommandGate(
   return processGateResult(index, gate, captured, reason ? 'fail' : 'pass', reason);
 }
 
-/** Tool-specific CLI arguments and failure patterns. */
-const LINT_TOOL_DEFAULTS: Record<
+/**
+ * Tool-specific executable, default arguments and failure pattern of a typed
+ * lint gate. A gate fails on a non-zero exit, and with `expect: 'clean'` also
+ * when the output matches `errorPattern`. Shared with `cleo goal draft` (T13793).
+ */
+export const LINT_TOOL_DEFAULTS: Record<
   LintGate['tool'],
   { cmd: string; defaultArgs: string[]; errorPattern?: RegExp }
 > = {
@@ -2127,7 +3300,7 @@ async function runLintGate(
   index: number,
   projectRoot: string,
   timeoutMs: number,
-  context: ProcessCaptureOptions,
+  context: GateCaptureContext,
 ): Promise<AcceptanceGateResult> {
   const tool = LINT_TOOL_DEFAULTS[gate.tool];
   const invocation = executableInvocation(gate, projectRoot, context.env ?? process.env)!;

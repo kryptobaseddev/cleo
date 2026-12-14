@@ -34,6 +34,9 @@ import { assertNoPendingMigrationsForWorktreeBuild } from './worktree-build-guar
  */
 export { isSqliteBusy };
 
+/** The unique index {@link ensureJournalHashUnique} keeps on the shared journal's hash. */
+export const JOURNAL_HASH_UNIQUE_INDEX = 'idx_drizzle_migrations_hash';
+
 /** Required column definition for ensureColumns(). */
 export interface RequiredColumn {
   name: string;
@@ -389,6 +392,25 @@ function insertJournalEntry(
 }
 
 /**
+ * `ALTER TABLE x DROP COLUMN y` targets of a (comment-stripped) migration.
+ *
+ * Such a migration is applied when the table exists and the column is gone.
+ * SQLite has no `DROP COLUMN IF EXISTS`, so re-running one on a store that
+ * already dropped the column (an emptied journal, Scenario 3) throws "no such
+ * column": the journal probe must stamp it instead (T14311).
+ *
+ * @param sql - Migration SQL with comments stripped.
+ * @returns One `{ table, column }` per DROP COLUMN statement.
+ */
+function dropColumnTargets(sql: string): Array<{ table: string; column: string }> {
+  const dropColumnRegex = /ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+DROP\s+COLUMN\s+[`"]?(\w+)[`"]?/gi;
+  return [...sql.matchAll(dropColumnRegex)].map((m) => ({
+    table: m[1] as string,
+    column: m[2] as string,
+  }));
+}
+
+/**
  * Probe a migration's DDL against the live schema and mark the journal entry
  * applied IF AND ONLY IF all DDL targets already exist in the database.
  *
@@ -482,6 +504,10 @@ function probeAndMarkApplied(
     alterTargets.push({ table: m[1] as string, column: m[2] as string });
   }
 
+  // T14311: `ALTER TABLE x DROP COLUMN y` is verifiable too — applied when the
+  // table exists and the column is gone (see {@link dropColumnTargets}).
+  const dropTargets = dropColumnTargets(fullSql);
+
   // Build rename map: if migration contains "ALTER TABLE x_new RENAME TO x",
   // record { intermediate: "x_new", final: "x" }. Used below to redirect
   // CREATE TABLE probes away from temporary intermediate tables (which no
@@ -559,7 +585,11 @@ function probeAndMarkApplied(
   }
 
   const totalTargets =
-    alterTargets.length + tableTargets.length + indexTargets.length + triggerTargets.length;
+    alterTargets.length +
+    dropTargets.length +
+    tableTargets.length +
+    indexTargets.length +
+    triggerTargets.length;
   if (totalTargets === 0) {
     // No probe-able DDL — pure DML (INSERT/UPDATE/DELETE), DROP-only, CREATE VIEW,
     // etc. Schema inspection can't verify it, so the consolidation cutover decides
@@ -589,6 +619,13 @@ function probeAndMarkApplied(
     }>;
     return cols.some((c) => c.name === column);
   });
+  const allDropsApplied = dropTargets.every(({ table, column }) => {
+    if (!tableExists(nativeDb, table)) return false;
+    const cols = nativeDb.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+      name: string;
+    }>;
+    return !cols.some((c) => c.name === column);
+  });
   // A CREATE-TABLE target is satisfied if it exists OR if a later migration in
   // the lineage permanently eliminated it (bug #2 — e.g. `release_manifests`,
   // dropped by t9686b2). Its absence on a fully-migrated DB is expected.
@@ -608,7 +645,13 @@ function probeAndMarkApplied(
     return rows.length > 0;
   });
 
-  if (allAltersPresent && allTablesPresent && allIndexesPresent && allTriggersPresent) {
+  if (
+    allAltersPresent &&
+    allDropsApplied &&
+    allTablesPresent &&
+    allIndexesPresent &&
+    allTriggersPresent
+  ) {
     insertJournalEntry(nativeDb, migration.hash, migration.folderMillis, migration.name ?? '');
     const log = getLogger(logSubsystem);
     log.debug(
@@ -684,20 +727,62 @@ function readSiblingNewestMillis(siblingFolder: string): number {
 function ensureJournalHashUnique(nativeDb: DatabaseSync): void {
   if (!tableExists(nativeDb, '__drizzle_migrations')) return;
   try {
-    // One-time dedup: keep the lowest id per hash, delete the rest. A no-op once
-    // the journal is already unique (the live journal has no dups today).
+    // One-time dedup: keep the lowest id per hash, delete the rest. Read first
+    // (T14210): a DELETE takes the write lock even when it deletes nothing, so
+    // every open of a deduplicated journal waited behind any other writer.
+    if (journalHasDuplicateHashes(nativeDb))
+      nativeDb.exec(
+        'DELETE FROM "__drizzle_migrations" WHERE id NOT IN ' +
+          '(SELECT MIN(id) FROM "__drizzle_migrations" GROUP BY hash)',
+      );
+    // A no-op that takes no lock once the index exists.
     nativeDb.exec(
-      'DELETE FROM "__drizzle_migrations" WHERE id NOT IN ' +
-        '(SELECT MIN(id) FROM "__drizzle_migrations" GROUP BY hash)',
-    );
-    nativeDb.exec(
-      'CREATE UNIQUE INDEX IF NOT EXISTS "idx_drizzle_migrations_hash" ON "__drizzle_migrations" ("hash")',
+      `CREATE UNIQUE INDEX IF NOT EXISTS "${JOURNAL_HASH_UNIQUE_INDEX}" ON "__drizzle_migrations" ("hash")`,
     );
   } catch {
     // Best-effort convergence aid — never block an open on the index/dedup.
     // INSERT OR IGNORE already guards duplicate inserts at the row level even
     // without the index (it just cannot enforce uniqueness without it).
   }
+}
+
+/**
+ * Whether two journal rows share a hash (the dedup {@link ensureJournalHashUnique} runs).
+ *
+ * @param nativeDb - The store.
+ * @returns True when a hash repeats.
+ * @task T14210
+ */
+export function journalHasDuplicateHashes(nativeDb: DatabaseSync): boolean {
+  return (
+    nativeDb
+      .prepare(
+        'SELECT 1 AS dup FROM main."__drizzle_migrations" GROUP BY hash HAVING count(*) > 1 LIMIT 1',
+      )
+      .get() !== undefined
+  );
+}
+
+/**
+ * Whether every migration of a lineage folder is journaled by hash, the set
+ * {@link reconcileJournal}, {@link reconcileBrainMigrationsForConsolidatedDb}
+ * and drizzle's migrate all skip (T14210). Read-only.
+ *
+ * @param nativeDb - The store.
+ * @param migrationsFolder - The lineage folder.
+ * @returns True when no migration of the lineage is unjournaled.
+ * @task T14210
+ */
+export function lineageFullyJournaled(nativeDb: DatabaseSync, migrationsFolder: string): boolean {
+  if (!tableExists(nativeDb, '__drizzle_migrations')) return false;
+  const journaled = new Set(
+    (
+      nativeDb.prepare('SELECT hash FROM main."__drizzle_migrations"').all() as Array<{
+        hash: string;
+      }>
+    ).map((row) => row.hash),
+  );
+  return readMigrationFilesCached(migrationsFolder).every((m) => journaled.has(m.hash));
 }
 
 /**
@@ -1114,6 +1199,13 @@ export function reconcileJournal(
         continue;
       }
 
+      // T14311: a migration that also DROPs a column is applied only when the
+      // dropped columns are gone too; the ADD-only stamp below would ignore them.
+      if (dropColumnTargets(stripSqlComments(fullSql)).length > 0) {
+        probeAndMarkApplied(nativeDb, migration, logSubsystem, eliminatedTables, cutoverPrefix);
+        continue;
+      }
+
       // Check which ADD COLUMN targets already exist and which are missing.
       const existingColumns: Array<{ table: string; column: string; ddl: string }> = [];
       const missingColumns: Array<{ table: string; column: string; ddl: string }> = [];
@@ -1385,8 +1477,15 @@ export function reconcileBrainMigrationsForConsolidatedDb(
 
     // Genuinely missing (an unprefixed runtime table the consolidated migration
     // omits) — execute its statements directly, then journal it. These migrations
-    // are `IF NOT EXISTS` DDL + idempotent backfills, safe to native-exec.
+    // are `IF NOT EXISTS` DDL + idempotent backfills, safe to native-exec. An ADD
+    // COLUMN whose column already exists is skipped (T13719): a partly applied
+    // column set (an interrupted run, or an older ad-hoc ALTER) must not throw
+    // "duplicate column name" on every open.
     for (const statement of m.sql) {
+      const add = /^ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/i.exec(
+        stripSqlComments(statement).trim(),
+      );
+      if (add && columnExists(add[1] as string, add[2] as string)) continue;
       nativeDb.exec(statement);
     }
     insertJournalEntry(nativeDb, m.hash, m.folderMillis, m.name ?? '');
@@ -1640,6 +1739,30 @@ export function migrateWithRetry(
  * @param logSubsystem - Logger subsystem name
  * @param context - 'legacy-upgrade' (default, WARN) or 'fresh' (ERROR)
  */
+/**
+ * Whether {@link ensureColumns} would add nothing: the table is absent (it
+ * skips) or holds every required column (T14210). Read-only.
+ *
+ * @param nativeDb - The store.
+ * @param tableName - The table `ensureColumns` repairs.
+ * @param requiredColumns - The same column list `ensureColumns` is given.
+ * @returns True when no column would be added.
+ * @task T14210
+ */
+export function requiredColumnsPresent(
+  nativeDb: DatabaseSync,
+  tableName: string,
+  requiredColumns: readonly RequiredColumn[],
+): boolean {
+  if (!tableExists(nativeDb, tableName)) return true;
+  const existing = new Set(
+    (nativeDb.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    ),
+  );
+  return requiredColumns.every((req) => existing.has(req.name));
+}
+
 export function ensureColumns(
   nativeDb: DatabaseSync,
   tableName: string,

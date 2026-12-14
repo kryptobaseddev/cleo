@@ -10,6 +10,75 @@
   ],
   "additionalProperties": false,
   "properties": {
+    "review": {
+      "type": "object",
+      "description": "Per-AC PR review settings (T14372).",
+      "additionalProperties": false,
+      "properties": {
+        "workers": {
+          "type": "object",
+          "description": "Dispatched reviewer workers (T14372).",
+          "additionalProperties": false,
+          "properties": {
+            "counted": {
+              "type": "boolean",
+              "default": false,
+              "description": "Owner decision only: let `cleo review dispatch --execute --counted` send reviewers whose verdicts count toward a merge. Off, every dispatch is shadow. Sealed by the owner in .cleo/owner-settings.json (`cleo config set review.workers.counted true`, T14403); a value here is ignored."
+            }
+          }
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "description": "Resource governor and monitor settings (T11994). resources.agentSession sets the spawned agent-session budget (T14227).",
+      "additionalProperties": false,
+      "properties": {
+        "psi": {
+          "type": "object",
+          "description": "PSI pressure thresholds (percentage points).",
+          "additionalProperties": false,
+          "properties": {
+            "holdSomeAvg10": { "type": "number", "minimum": 0 },
+            "backoffSomeAvg10": { "type": "number", "minimum": 0 },
+            "holdFullAvg10": { "type": "number", "minimum": 0 },
+            "backoffFullAvg10": { "type": "number", "minimum": 0 }
+          }
+        },
+        "headroomMb": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Free-memory headroom in MiB for the resource monitor's degraded mode (PSI absent). Default 256."
+        },
+        "heavyCommandHook": {
+          "type": "string",
+          "enum": ["rewrite", "warn", "off"],
+          "description": "The heavy-command provider hook mode (T12983)."
+        },
+        "agentSession": {
+          "type": "object",
+          "description": "The spawned agent-session budget (T14227).",
+          "additionalProperties": false,
+          "properties": {
+            "maxSessions": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The agent-session budget: how many spawned sessions hold a lease at once (default max(1, cpus - 2)). Only critical memory stops a spawn (T14283)."
+            },
+            "estRamMb": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Deprecated and ignored since T14283 (the budget is a lease count); accepted with a deprecation note for one release."
+            },
+            "headroomMb": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Deprecated and ignored since T14283 (the budget is a lease count); accepted with a deprecation note for one release."
+            }
+          }
+        }
+      }
+    },
     "$schema": {
       "type": "string",
       "description": "JSON Schema reference for validation."
@@ -352,6 +421,55 @@
           ],
           "description": "Gates required to pass for verification.passed = true. cleanupDone excluded by default."
         },
+        "requiredGatesByKind": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "implemented",
+                  "testsPassed",
+                  "qaPassed",
+                  "cleanupDone",
+                  "securityPassed",
+                  "documented"
+                ]
+              }
+            },
+            "documentation": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "implemented",
+                  "testsPassed",
+                  "qaPassed",
+                  "cleanupDone",
+                  "securityPassed",
+                  "documented"
+                ]
+              }
+            },
+            "research": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "implemented",
+                  "testsPassed",
+                  "qaPassed",
+                  "cleanupDone",
+                  "securityPassed",
+                  "documented"
+                ]
+              }
+            }
+          },
+          "description": "Gates required per evidence kind (T14001), overriding requiredGates for that kind. Defaults: research and documentation get requiredGates without testsPassed and qaPassed; code gets requiredGates. A task whose implemented evidence or change set touches any non-document path owes the code gates whatever its kind."
+        },
         "autoSetImplementedOnComplete": {
           "type": "boolean",
           "default": true,
@@ -478,6 +596,12 @@
           "type": "string",
           "default": ".claude/backups",
           "description": "Directory for storing all backup types (snapshot, safety, incremental, archive, migration)."
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Byte cap on .cleo/backups/sqlite (T14278). After every snapshot the oldest provably redundant snapshot sets (each covered by a newer snapshot that opens) are removed until the directory fits. 0 means five times the live store's size."
         },
         "maxSnapshots": {
           "type": "integer",
@@ -961,11 +1085,73 @@
         }
       }
     },
-    "orchestrator": {
+    "orchestrate": {
       "type": "object",
-      "description": "Orchestrator agent configuration. Only contextThresholds.{warning,critical} are consumed (T109).",
+      "description": "Orchestration settings (T14356). contextThresholds moved here from the legacy orchestrator key (T14375).",
       "additionalProperties": false,
       "properties": {
+        "workerPolicy": {
+          "type": "object",
+          "description": "Project worker instructions and verification placement; explicit owner instructions win and evidence remains mandatory.",
+          "additionalProperties": false,
+          "properties": {
+            "verification": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["full", "local"],
+              "properties": {
+                "full": { "enum": ["local", "ci"], "description": "Where build, full tests, whole-project lint and typecheck run." },
+                "local": { "enum": ["single-file", "affected"], "description": "Scope of local iteration checks." }
+              }
+            },
+            "instructions": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "allOf": [
+                  { "pattern": "\\S" },
+                  { "pattern": "^(?!\\s*#)[^\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]+$" }
+                ]
+              }
+            }
+          }
+        },
+        "leadMailbox": {
+          "type": "object",
+          "description": "Project lead AgentMBX mailbox, recorded by cleo init with leadWorker.v1 on and agentmbx installed (T14379).",
+          "additionalProperties": false,
+          "required": ["name", "projectId", "cli"],
+          "properties": {
+            "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,39}$" },
+            "projectId": { "type": "string" },
+            "cli": { "type": "string", "description": "AgentMBX provider CLI the lead claims it from." }
+          }
+        },
+        "client": {
+          "type": "boolean",
+          "default": false,
+          "description": "Client or employer project: AgentMBX sends may only use the project's own mailbox namespace (lead mailbox, its slug prefix, clientNamespace); others are refused with E_CLIENT_ISOLATION."
+        },
+        "clientNamespace": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,39}$",
+          "description": "Mailbox-name prefix a client project owns; read only when client is true."
+        },
+        "leadWorker": {
+          "type": "object",
+          "description": "Lead/worker split (epic T14351).",
+          "additionalProperties": false,
+          "properties": {
+            "v1": {
+              "type": "boolean",
+              "default": false,
+              "description": "Leads spawn with write and network tools stripped; workers return a WorkerReport with proof."
+            }
+          }
+        },
         "contextThresholds": {
           "type": "object",
           "description": "Context window usage thresholds that trigger orchestrator actions. Values are percentages of context window capacity.",
@@ -1119,6 +1305,16 @@
           ],
           "default": "strict",
           "description": "Enforcement mode: strict (blocks spawn if prerequisites not met), advisory (warns but allows spawn), off (disables gate checks)."
+        },
+        "stageGate": {
+          "type": "string",
+          "enum": [
+            "strict",
+            "advisory",
+            "off"
+          ],
+          "default": "off",
+          "description": "Parent-epic stage gate (T13970), separate from mode: strict blocks a child's completion while its parent epic is in a planning stage, blocks advancing an epic while children sit at its stage, and keeps children from passing their epic's stage; advisory only warns; off (default) skips them. Evidence strictness stays on mode."
         }
       }
     },
@@ -1170,6 +1366,16 @@
           ],
           "default": "strict",
           "description": "Enforcement mode: strict (blocks spawn if prerequisites not met), advisory (warns but allows spawn), off (disables gate checks)."
+        },
+        "stageGate": {
+          "type": "string",
+          "enum": [
+            "strict",
+            "advisory",
+            "off"
+          ],
+          "default": "off",
+          "description": "Parent-epic stage gate (T13970), separate from mode: strict blocks a child's completion while its parent epic is in a planning stage, blocks advancing an epic while children sit at its stage, and keeps children from passing their epic's stage; advisory only warns; off (default) skips them. Evidence strictness stays on mode."
         }
       },
       "default": {

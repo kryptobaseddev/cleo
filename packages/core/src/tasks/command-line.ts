@@ -19,8 +19,13 @@
  * @task T12718
  */
 
+import type { TestGate } from '@cleocode/contracts/acceptance-gate.js';
+
 /** Characters that only mean something to a shell, which gate commands never get. */
 const SHELL_OPERATORS = new Set(['|', '&', ';', '<', '>', '(', ')', '`', '$']);
+
+/** Operators that double into another one (`&&`, `||`, `;;`, `<<`, `>>`). */
+const DOUBLED_OPERATORS = new Set(['&', '|', ';', '<', '>']);
 
 /** An unquoted leading word of this shape is an `sh` environment assignment. */
 const ASSIGNMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -55,7 +60,8 @@ export function splitCommandLine(raw: string, label = 'Gate command'): string[] 
   const refuse = (what: string): never => {
     throw new Error(
       `${label} ${JSON.stringify(raw)} uses shell syntax (${what}) but it runs ` +
-        "without a shell. Wrap it explicitly, e.g. `sh -c '<script>'`, or move the logic into a script file.",
+        "without a shell. Wrap it explicitly, e.g. `sh -c '<script>'`, or move the logic into a script file " +
+        'or a package script (e.g. `"check": "<script>"` in package.json, declared as `pnpm run check`).',
     );
   };
   for (let i = 0; i < raw.length; i++) {
@@ -107,7 +113,8 @@ export function splitCommandLine(raw: string, label = 'Gate command'): string[] 
       inWord = false;
       wordBare = true;
     } else if (SHELL_OPERATORS.has(ch)) {
-      refuse(ch);
+      // T14039: name the operator as written (`&&`, `||`, `>>`), not its first character.
+      refuse(DOUBLED_OPERATORS.has(ch) && raw[i + 1] === ch ? ch + ch : ch);
     } else if (!inWord && ch === '#') {
       refuse('# starts a comment');
     } else if (!inWord && ch === '~') {
@@ -148,4 +155,27 @@ export function joinCommandLine(words: readonly string[]): string {
         : `'${word.replace(/'/g, `'\\''`)}'`,
     )
     .join(' ');
+}
+
+/**
+ * The argv a `test` gate executes: the first word of `command`, then `args`
+ * when the gate has them (they replace the command's inline arguments, which
+ * are then never run), else the command's own words. The gate runner spawns
+ * exactly this, and write-time checks judge exactly this (T14526).
+ *
+ * @param gate - The gate's `command` and optional `args`.
+ * @returns The executable followed by its arguments.
+ * @throws Error when the command is empty or uses shell syntax ({@link splitCommandLine}).
+ * @example
+ * ```typescript
+ * testGateArgv({ command: 'pnpm exec vitest run --reporter=json', args: ['exec', 'vitest', 'run'] });
+ * // => ['pnpm', 'exec', 'vitest', 'run']
+ * ```
+ * @task T14526
+ */
+export function testGateArgv(gate: Readonly<Pick<TestGate, 'command' | 'args'>>): string[] {
+  const [command, ...inline] = splitCommandLine(gate.command);
+  // @sync-invariant none:input-shape an empty test gate command is refused before it spawns or is written
+  if (command === undefined) throw new Error('Test gate command is empty');
+  return [command, ...(gate.args ?? inline)];
 }

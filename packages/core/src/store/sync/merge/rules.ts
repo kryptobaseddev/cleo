@@ -121,6 +121,14 @@ export const TASK_STAGE_MERGE_ORDER: readonly string[] = [
 ];
 
 /**
+ * What a memory read wrote on the row it returned before T13947 made reads
+ * pure, and still does on a device running an older CLEO: the citation count
+ * and its last-use time. Divergent values from two devices reading one entry
+ * are not conflicts (T13866).
+ */
+const MEMORY_READ_BOOKKEEPING: readonly string[] = ['citation_count', 'updated_at'];
+
+/**
  * The typed merge rules by sync-set table. Implemented rule ids:
  * `task.status.absorbing` (T12937), `task.pipeline-stage.max` (T12938),
  * `task.verification.frozen-on-done` (T12939),
@@ -130,6 +138,10 @@ export const TASK_STAGE_MERGE_ORDER: readonly string[] = [
  * `sticky.status.one-way` (T12942), `docs.lifecycle.transitions` (T12945).
  */
 export const SYNC_MERGE_RULES: Readonly<Record<string, MergeRuleSet>> = {
+  brain_observations: { bookkeeping: MEMORY_READ_BOOKKEEPING },
+  brain_decisions: { bookkeeping: MEMORY_READ_BOOKKEEPING },
+  brain_patterns: { bookkeeping: MEMORY_READ_BOOKKEEPING },
+  brain_learnings: { bookkeeping: MEMORY_READ_BOOKKEEPING },
   tasks_tasks: {
     // Status and its stamps move together, taken from the winning op.
     groups: [['status', 'completed_at', 'cancelled_at', 'cancellation_reason']],
@@ -206,22 +218,6 @@ export const SYNC_MERGE_RULES: Readonly<Record<string, MergeRuleSet>> = {
       },
     },
   },
-  // The live writers (playbooks/src) write the bare twin; both sync (T12944).
-  playbook_approvals: {
-    // A decision and its stamps move together (PB-1).
-    groups: [['status', 'approved_at', 'approver', 'reason']],
-    rules: {
-      // pending → approved | rejected once (T12944); no command reopens a
-      // decision. Two devices deciding differently resolve by LWW and record
-      // the divergent decision as a conflict.
-      status: {
-        kind: 'absorbing',
-        id: 'playbook.approval.once',
-        states: ['approved', 'rejected'],
-        leaveOps: [],
-      },
-    },
-  },
   brain_sticky_notes: {
     rules: {
       // One-way and order-free (T12942): the status is the maximum of its
@@ -246,6 +242,20 @@ export const SYNC_MERGE_RULES: Readonly<Record<string, MergeRuleSet>> = {
       // superseded is sticky (T12945): no command leaves it — the local docs
       // domain refuses a status change or content edit of a superseded doc,
       // so origin and receivers agree. Other statuses merge by LWW.
+      lifecycle_status: {
+        kind: 'absorbing',
+        id: 'docs.lifecycle.transitions',
+        states: ['superseded'],
+        leaveOps: [],
+      },
+    },
+  },
+  conduit_attachments: {
+    // T14288: the doc's metadata on its uid, mirrored from the registry row.
+    // A supersession writes the status and its successor together, as on
+    // docs_attachments, and superseded stays sticky under the same rule.
+    groups: [['lifecycle_status', 'superseded_by_uid']],
+    rules: {
       lifecycle_status: {
         kind: 'absorbing',
         id: 'docs.lifecycle.transitions',

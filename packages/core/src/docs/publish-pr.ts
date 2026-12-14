@@ -26,6 +26,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { BUILTIN_DOC_KIND_VALUES, DocKindRegistry } from '@cleocode/contracts/docs-taxonomy.js';
 import { addTransientWorktree, removeTransientWorktree } from '@cleocode/worktree';
+import { discoveryEnv } from '../git/work-tree.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -215,7 +216,8 @@ export async function defaultRun(
   args: readonly string[],
   cwd: string,
 ): Promise<{ stdout: string; stderr: string }> {
-  const opts: ExecFileOptions = { cwd, env: process.env, maxBuffer: 8 * 1024 * 1024 };
+  // T14189: git acts on `cwd`'s repository, never an inherited hook index or GIT_DIR.
+  const opts: ExecFileOptions = { cwd, env: discoveryEnv(), maxBuffer: 8 * 1024 * 1024 };
   const { stdout, stderr } = await execFileAsync(bin, [...args], opts);
   return {
     stdout: typeof stdout === 'string' ? stdout : stdout.toString('utf-8'),
@@ -834,6 +836,21 @@ export async function publishDocsAsPr(opts: PublishPrOptions): Promise<PublishPr
       : resolved.type && projectKnownTypes.has(resolved.type)
         ? resolved.type
         : 'note';
+  // T14107 (D11210): a store-only kind (session handoffs) is never published.
+  const kindMeta = (
+    projectRoot ? loadRegistrySafely(projectRoot) : DocKindRegistry.builtinOnly()
+  ).get(type);
+  if (kindMeta?.storeOnly) {
+    // @sync-invariant none:input-shape a store-only kind is refused before any publish step; nothing is written
+    return {
+      success: false,
+      error: publishPrError(
+        'E_DOC_STORE_ONLY',
+        `${type} docs live in the CLEO doc store only and are never published to the repository`,
+        `Read it with cleo docs fetch ${slug}; publish a durable doc (guide, concept, reference, …) instead.`,
+      ),
+    };
+  }
   const publishDir = publishDirForType(type, projectRoot);
   const branch = branchForSlug(slug);
 

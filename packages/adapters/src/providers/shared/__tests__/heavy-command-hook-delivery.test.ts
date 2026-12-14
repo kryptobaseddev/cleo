@@ -96,20 +96,40 @@ describe('syncProjectHeavyCommandHooks', () => {
     });
   });
 
-  it('installs the ask-enforce Stop hook beside it for Claude Code and Codex (T13420)', async () => {
+  it('installs ONE Stop dispatcher (goal → ask-enforce → session end) for Claude Code and Codex (T13796)', async () => {
     useAll();
     await syncProjectHeavyCommandHooks(project, 'rewrite', { env });
     const stop = (file: string) =>
       JSON.stringify(JSON.parse(readFileSync(file, 'utf-8')).hooks.Stop ?? []);
     const claude = join(project, '.claude', 'settings.local.json');
     const codex = join(project, '.codex', 'hooks.json');
-    expect(stop(claude)).toContain('cleo hook ask-enforce --provider claude-code');
-    expect(stop(codex)).toContain('cleo hook ask-enforce --provider codex');
-    await syncProjectHeavyCommandHooks(project, 'rewrite', {
-      env: { ...env, CLEO_ASK_ENFORCE: 'off' },
-    });
+    expect(stop(claude)).toContain('cleo hook stop --provider claude-code');
+    expect(stop(codex)).toContain('cleo hook stop --provider codex');
+    // Ask-enforce runs inside the dispatcher; there is no separate Stop entry for it.
     expect(stop(claude)).not.toContain('ask-enforce');
     expect(stop(codex)).not.toContain('ask-enforce');
+    expect(stop(claude).match(/cleo hook stop/g)).toHaveLength(1);
+    // T13913: Claude Code ends the session on SessionEnd, never on Stop; Codex has no such event.
+    const sessionEnd = (file: string) =>
+      JSON.stringify(JSON.parse(readFileSync(file, 'utf-8')).hooks.SessionEnd ?? []);
+    expect(sessionEnd(claude)).toContain('cleo hook session-end --provider claude-code');
+    expect(sessionEnd(codex)).toBe('[]');
+    // Mode off removes Codex's dispatcher; Claude Code keeps its Stop and SessionEnd hooks.
+    await syncProjectHeavyCommandHooks(project, 'off', { env });
+    expect(stop(codex)).not.toContain('cleo hook stop');
+    expect(stop(claude)).toContain('cleo hook stop --provider claude-code');
+    expect(sessionEnd(claude)).toContain('cleo hook session-end --provider claude-code');
+  });
+
+  it('installs the SubagentStart lean hook for Claude Code only (T13667)', async () => {
+    useAll();
+    await syncProjectHeavyCommandHooks(project, 'rewrite', { env });
+    const hooks = (file: string) => JSON.parse(readFileSync(file, 'utf-8')).hooks;
+    const claude = join(project, '.claude', 'settings.local.json');
+    expect(JSON.stringify(hooks(claude).SubagentStart)).toContain('cleo hook subagent-start');
+    expect(hooks(join(project, '.codex', 'hooks.json')).SubagentStart).toBeUndefined();
+    await syncProjectHeavyCommandHooks(project, 'off', { env });
+    expect(JSON.stringify(hooks(claude).SubagentStart ?? [])).not.toContain('subagent-start');
   });
 
   it('a .codex FILE blocks only Codex, with the reason and remedy; the others install', async () => {
@@ -214,6 +234,47 @@ describe('inspectProjectHeavyCommandHooks', () => {
     expect(missing?.remedy).toBe('run: cleo doctor heavy-command-hook --fix');
     await syncProjectHeavyCommandHooks(project, 'rewrite', { env });
     expect(state()['claude-code']).toBe('installed');
+  });
+
+  it('reports outdated when a companion hook is missing or stale (T13960)', async () => {
+    mkdirSync(join(project, '.claude'));
+    await syncProjectHeavyCommandHooks(project, 'rewrite', { env });
+    const file = join(project, '.claude', 'settings.local.json');
+    const synced = readFileSync(file, 'utf-8');
+    const inspect = () => inspectProjectHeavyCommandHooks(project, 'rewrite', { env })[0];
+    for (const [event, why] of [
+      ['SessionEnd', 'its SessionEnd hook is missing'],
+      ['SubagentStart', 'its SubagentStart hook is missing'],
+      ['Stop', 'its Stop hook is missing'],
+    ] as const) {
+      const config = JSON.parse(synced);
+      delete config.hooks[event];
+      writeFileSync(file, JSON.stringify(config));
+      expect(inspect()?.state, event).toBe('outdated');
+      expect(inspect()?.detail, event).toContain(why);
+      expect(inspect()?.remedy).toBe('run: cleo doctor heavy-command-hook --fix');
+    }
+    // A Stop entry an older build wrote (it still ended the session) is stale too.
+    const old = JSON.parse(synced);
+    old.hooks.Stop[0].hooks[0].timeout = 1;
+    writeFileSync(file, JSON.stringify(old));
+    expect(inspect()?.detail).toContain('its Stop hook was written by another CLEO build');
+    await syncProjectHeavyCommandHooks(project, 'rewrite', { env });
+    expect(inspect()?.state).toBe('installed');
+  });
+
+  it('with the mode off, the Claude Code Stop and SessionEnd hooks are still audited', async () => {
+    mkdirSync(join(project, '.claude'));
+    await syncProjectHeavyCommandHooks(project, 'off', { env });
+    expect(state('off')['claude-code']).toBe('disabled');
+    const file = join(project, '.claude', 'settings.local.json');
+    const config = JSON.parse(readFileSync(file, 'utf-8'));
+    delete config.hooks.SessionEnd;
+    writeFileSync(file, JSON.stringify(config));
+    const off = inspectProjectHeavyCommandHooks(project, 'off', { env })[0];
+    expect(off?.state).toBe('outdated');
+    expect(off?.detail).toContain('its SessionEnd hook is missing');
+    expect(off?.remedy).toBe('run: cleo doctor heavy-command-hook --fix');
   });
 
   it('reports outdated for another build, a legacy location, or a hook left while off', async () => {

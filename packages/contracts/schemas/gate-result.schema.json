@@ -97,6 +97,20 @@
             "environmentHash": {
               "type": "string",
               "pattern": "^[a-f0-9]{64}$"
+            },
+            "executable": {
+              "type": "string",
+              "minLength": 1
+            },
+            "environmentKeys": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
             }
           },
           "required": [
@@ -152,6 +166,14 @@
           "type": "object",
           "properties": {
             "headSha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "treeHash": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "mergeSha": {
               "type": "string",
               "pattern": "^[0-9a-f]{40}$"
             },

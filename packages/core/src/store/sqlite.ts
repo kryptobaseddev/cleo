@@ -22,7 +22,7 @@
  * @task T11521 - E6-L1: route getDb through openDualScopeDb (SG-DB-SUBSTRATE-V2)
  */
 
-import { copyFileSync, existsSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { eq } from 'drizzle-orm';
 // T11280: `drizzle` is loaded LAZILY (see ./drizzle-node-sqlite.ts) rather than
@@ -53,8 +53,11 @@ import {
   isSqliteBusy,
   migrateWithRetry,
   reconcileJournal,
+  requiredColumnsPresent,
   tableExists,
 } from './migration-manager.js';
+import { lineageAtHead } from './migration-runner.js';
+import { type CleoDbSnapshotHandle, openCleoDbImmutable } from './open-cleo-db.js';
 // T12037: the tasks domain no longer owns a singleton — the path-keyed binding
 // registry does. This module contributes only `establishTasksSchema`.
 import {
@@ -69,7 +72,7 @@ import {
   resolveCorePackageMigrationsFolder,
 } from './resolve-migrations-folder.js';
 import { listSqliteBackups } from './sqlite-backup.js';
-import { collapseTwinTables, twinCollapseFailureOf } from './twin-collapse.js';
+import { collapseTwinTables, twinCollapseFailureOf, twinTablesCurrent } from './twin-collapse.js';
 import { isWorktreeBuildSchemaError } from './worktree-build-guard.js';
 import {
   assertDbPathIsNotWorktreeResident,
@@ -560,10 +563,15 @@ export async function bindTasksDomain(
   // cache hit we must not re-probe `tasks_tasks` and re-scan the backup
   // directory, which `getDb` does hundreds of times per process.
   let coldBind = false;
-  const binding = await bindProjectDomain('tasks', cwd, (nativeDb, store) => {
-    coldBind = true;
-    return establishTasksSchema(nativeDb, store, cwd);
-  });
+  const binding = await bindProjectDomain(
+    'tasks',
+    cwd,
+    (nativeDb, store) => {
+      coldBind = true;
+      return establishTasksSchema(nativeDb, store, cwd);
+    },
+    tasksSchemaAtHead,
+  );
 
   if (!coldBind) return binding;
 
@@ -576,8 +584,11 @@ export async function bindTasksDomain(
   // DB is non-empty, so the emptiness probe short-circuits.
   if (await autoRecoverFromBackup(binding.native, binding.store.dbPath, cwd)) {
     releaseDomainBindings({ scope: 'project', dbPath: binding.store.dbPath });
-    return bindProjectDomain('tasks', cwd, (nativeDb, store) =>
-      establishTasksSchema(nativeDb, store, cwd),
+    return bindProjectDomain(
+      'tasks',
+      cwd,
+      (nativeDb, store) => establishTasksSchema(nativeDb, store, cwd),
+      tasksSchemaAtHead,
     );
   }
 
@@ -641,18 +652,70 @@ function establishTasksSchema(
  */
 export const TASK_ID_SEQUENCE_SEED = '{"counter":0,"lastId":"T000","checksum":"seed"}';
 
+/** The `tasks_schema_meta` defaults {@link seedTasksMeta} seeds, by key. */
+const TASKS_META_SEEDS: ReadonlyArray<readonly [key: string, value: string]> = [
+  ['schemaVersion', SCHEMA_VERSION],
+  ['task_id_sequence', TASK_ID_SEQUENCE_SEED],
+];
+
+/** The {@link TASKS_META_SEEDS} keys already present. */
+function seededTasksMetaKeys(nativeDb: DatabaseSync): Set<string> {
+  return new Set(
+    (
+      nativeDb
+        .prepare(
+          `SELECT key FROM tasks_schema_meta WHERE key IN (${TASKS_META_SEEDS.map(() => '?').join(', ')})`,
+        )
+        .all(...TASKS_META_SEEDS.map(([key]) => key)) as Array<{ key: string }>
+    ).map((row) => row.key),
+  );
+}
+
 /**
  * Seed the tasks domain's `tasks_schema_meta` defaults (no-op for keys already set).
+ *
+ * Reads first (T14202, T14210): an `INSERT OR IGNORE` takes the write lock even
+ * when it inserts nothing, so every cold bind of a seeded store waited behind
+ * any other writer. A seeded store is bound without a write.
  *
  * @param nativeDb - Connection on the project `cleo.db`.
  */
 export function seedTasksMeta(nativeDb: DatabaseSync): void {
-  nativeDb.exec(
-    `INSERT OR IGNORE INTO tasks_schema_meta (key, value) VALUES ('schemaVersion', '${SCHEMA_VERSION}')`,
+  const present = seededTasksMetaKeys(nativeDb);
+  const insert = nativeDb.prepare(
+    'INSERT OR IGNORE INTO tasks_schema_meta (key, value) VALUES (?, ?)',
   );
-  nativeDb
-    .prepare("INSERT OR IGNORE INTO tasks_schema_meta (key, value) VALUES ('task_id_sequence', ?)")
-    .run(TASK_ID_SEQUENCE_SEED);
+  for (const [key, value] of TASKS_META_SEEDS) if (!present.has(key)) insert.run(key, value);
+}
+
+/**
+ * Whether {@link establishTasksSchema} would write nothing on this store
+ * (T14210), decided by reads from the same sources it uses: the
+ * `drizzle-tasks` lineage journal ({@link lineageAtHead}), the
+ * `ensureColumns` lists, the attachments version columns, the twin-collapse
+ * state ({@link twinTablesCurrent}) and the seeded meta keys. When true the
+ * bind runs establish without the cold-open writer lease, so a read never
+ * waits behind another writer; any doubt answers false and the bind takes
+ * the leased path unchanged. Read-only; never throws.
+ *
+ * @param nativeDb - The project `cleo.db` connection.
+ * @returns True when the tasks schema needs no work.
+ * @task T14210
+ */
+export function tasksSchemaAtHead(nativeDb: DatabaseSync): boolean {
+  try {
+    if (!tableExists(nativeDb, 'tasks_schema_meta')) return false;
+    return (
+      lineageAtHead(nativeDb, resolveMigrationsFolder()) &&
+      requiredColumnsPresent(nativeDb, 'sessions', REQUIRED_SESSION_COLUMNS) &&
+      requiredColumnsPresent(nativeDb, 'tasks', REQUIRED_TASK_COLUMNS) &&
+      requiredColumnsPresent(nativeDb, 'attachments', ATTACHMENTS_VERSION_COLUMNS) &&
+      twinTablesCurrent(nativeDb) &&
+      seededTasksMetaKeys(nativeDb).size === TASKS_META_SEEDS.length
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -699,6 +762,15 @@ export function resolveMigrationsFolder(): string {
 
 /** Re-export isSqliteBusy for external consumers. */
 export { isSqliteBusy } from './migration-manager.js';
+
+/**
+ * T11181 version-ssot columns of the bare `attachments` table, added by
+ * `runMigrations` to databases created before the migration was wired in.
+ */
+const ATTACHMENTS_VERSION_COLUMNS: RequiredColumn[] = [
+  { name: 'owner_version', ddl: 'TEXT' },
+  { name: 'doc_version', ddl: 'INTEGER NOT NULL DEFAULT 1' },
+];
 
 const REQUIRED_TASK_COLUMNS: RequiredColumn[] = [
   { name: 'pipeline_stage', ddl: 'text' },
@@ -821,12 +893,9 @@ function runMigrations(
   // T11181 — version-ssot columns (owner_version, doc_version)
   // These columns are defined in the attachments schema but may not exist
   // in databases created before the T11181 migration was wired in.
-  for (const stmt of [
-    'ALTER TABLE attachments ADD COLUMN owner_version TEXT',
-    'ALTER TABLE attachments ADD COLUMN doc_version INTEGER NOT NULL DEFAULT 1',
-  ]) {
+  for (const column of ATTACHMENTS_VERSION_COLUMNS) {
     try {
-      nativeDb.exec(stmt);
+      nativeDb.exec(`ALTER TABLE attachments ADD COLUMN ${column.name} ${column.ddl}`);
     } catch {
       /* column may already exist */
     }
@@ -952,11 +1021,69 @@ export function getNativeTasksDb(cwd?: string): DatabaseSync | null {
   return boundProjectNative('tasks', cwd);
 }
 
+/**
+ * Open a project's tasks store strictly read-only, for cross-project reads
+ * that must never write (T14440, census AC3).
+ *
+ * `getDb` restores, seeds and migrates on open — a write — so foreign stores
+ * are read through this instead: an IMMUTABLE snapshot from the store
+ * chokepoint that creates no `-wal`/`-shm` sidecars even on a WAL-mode
+ * database (sqlite.org/wal.html#read_only_databases). The caller closes the
+ * handle.
+ *
+ * Snapshots can omit committed rows still in the WAL. Display callers label
+ * that limitation; reaper liveness callers must keep the checkout on a
+ * nonempty WAL or failed read. The own project uses the normal accessor.
+ *
+ * @param projectRoot - Absolute path to the project whose store to read.
+ * @returns The immutable snapshot handle, or `null` when the store file does
+ *   not exist (definitive absence). A store that exists but cannot be opened
+ *   THROWS.
+ * @remarks Closing rejects the snapshot if the main file changed during the read;
+ *   callers must close before accepting any result and propagate close failures.
+ */
+export function openProjectTasksReadOnly(projectRoot: string): CleoDbSnapshotHandle | null {
+  let dbPath: string;
+  try {
+    dbPath = resolveDualScopeDbPath('project', projectRoot);
+  } catch {
+    // @sync-invariant none:local-only a cross-project read-only snapshot never writes a store
+    throw new Error(`Task store path could not be resolved for ${projectRoot}`);
+  }
+  if (!existsSync(dbPath)) return null;
+  const before = statSync(dbPath, { bigint: true });
+  const snapshot = openCleoDbImmutable(dbPath);
+  let closed = false;
+  return {
+    ...snapshot,
+    close() {
+      if (closed) return;
+      closed = true;
+      snapshot.close();
+      // A TRUNCATE checkpoint can empty the WAL again while rewriting the main file.
+      const after = statSync(dbPath, { bigint: true });
+      if (
+        before.dev !== after.dev ||
+        before.ino !== after.ino ||
+        before.size !== after.size ||
+        before.mtimeNs !== after.mtimeNs ||
+        before.ctimeNs !== after.ctimeNs
+      ) {
+        // @sync-invariant none:local-only changed foreign snapshots cannot authorize cleanup
+        throw new Error('Foreign task snapshot changed while reading');
+      }
+    },
+  };
+}
+
 export type { NodeSQLiteDatabase };
 /**
  * Re-export schema for external use.
  */
 export { schema };
+
+/** Upper bound {@link closeAllDatabases} waits for tracked background writes (T13630). */
+export const CLOSE_SETTLE_BUDGET_MS = 5_000;
 
 /**
  * Close ALL database singletons (tasks.db, brain.db, nexus.db).
@@ -968,6 +1095,20 @@ export { schema };
  * @task T5508
  */
 export async function closeAllDatabases(): Promise<void> {
+  // T13630: settle tracked best-effort writes (graph nodes, hook dispatches)
+  // on the still-open handles first. Closed under them, a late write re-binds
+  // its domain on a FRESH connection and its writer-lease claim busy-waits
+  // the next writer for the full busy_timeout (30 s). Bounded: a producer that
+  // outlives the budget is reported, never waited for forever.
+  const { settleBackgroundOps } = await import('./background-ops.js');
+  const pending = await settleBackgroundOps(CLOSE_SETTLE_BUDGET_MS);
+  if (pending > 0) {
+    getLogger('sqlite').warn(
+      { pending },
+      'closeAllDatabases: tracked background writes still pending after the settle budget',
+    );
+  }
+
   // Close tasks.db
   closeDb();
 

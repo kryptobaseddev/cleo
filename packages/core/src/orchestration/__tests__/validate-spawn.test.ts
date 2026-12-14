@@ -195,6 +195,39 @@ describe('validateSpawnReadiness — T894 atomic scope (worker role)', () => {
     expect(issue?.message).toContain(String(tooManyFiles.length));
   });
 
+  it('T14633 — paired test files do not count, matching checkAtomicity', async () => {
+    const files = [
+      'packages/core/src/a.ts',
+      'packages/core/src/a.test.ts',
+      'packages/core/src/__tests__/a.test.ts',
+      'packages/core/src/__tests__/a.spec.ts',
+    ];
+    const accessor = makeAccessor([baseTask({ files })]);
+    const result = await validateSpawnReadiness('T9801', undefined, accessor, {
+      role: 'worker',
+    });
+    expect(result.issues.some((i) => i.code === 'V_ATOMIC_SCOPE_TOO_LARGE')).toBe(false);
+  });
+
+  it('T14633 — orphan test files count, matching checkAtomicity', async () => {
+    const files = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/x.test.ts'];
+    const accessor = makeAccessor([baseTask({ files })]);
+    const result = await validateSpawnReadiness('T9801', undefined, accessor, {
+      role: 'worker',
+    });
+    expect(result.issues.some((i) => i.code === 'V_ATOMIC_SCOPE_TOO_LARGE')).toBe(true);
+  });
+
+  it('T14636 — same-stem tests in other directories count, and the message states the count', async () => {
+    const files = ['src/index.ts', 'src/a/index.test.ts', 'src/b/index.test.ts', 'src/foo.json'];
+    const accessor = makeAccessor([baseTask({ files })]);
+    const result = await validateSpawnReadiness('T9801', undefined, accessor, {
+      role: 'worker',
+    });
+    const issue = result.issues.find((i) => i.code === 'V_ATOMIC_SCOPE_TOO_LARGE');
+    expect(issue?.message).toContain('declares 4 files, 4 of which count');
+  });
+
   it(`worker role + exactly ${MAX_WORKER_FILES} files → valid`, async () => {
     const exactFiles = Array.from(
       { length: MAX_WORKER_FILES },

@@ -4,7 +4,7 @@
  * Exposes all orchestration operations as a native citty subcommand group:
  *
  *   cleo orchestrate start <epicId>       — start orchestrator session
- *   cleo orchestrate status               — epic/project status
+ *   cleo orchestrate status [epicId]      — epic/project status
  *   cleo orchestrate analyze <epicId>     — dependency structure analysis
  *   cleo orchestrate ready <epicId>       — parallel-safe ready tasks
  *   cleo orchestrate next <epicId>        — next task to spawn
@@ -12,7 +12,7 @@
  *   cleo orchestrate spawn <taskId>       — prepare subagent spawn context
  *   cleo orchestrate validate <taskId>    — validate subagent output
  *   cleo orchestrate context <epicId>     — orchestrator context summary
- *   cleo orchestrate ivtr <taskId>        — IVTR phased loop
+ *   cleo orchestrate ivtr                 — removed (T14311); prints a removal notice
  *   cleo orchestrate parallel <action> <epicId> — parallel wave execution
  *   cleo orchestrate unblock              — unblocking opportunities
  *   cleo orchestrate bootstrap            — brain state for agent bootstrap
@@ -21,16 +21,11 @@
  *   cleo orchestrate handoff <taskId>     — session handoff + successor spawn
  *   cleo orchestrate spawn-execute <taskId> — adapter-registry spawn
  *   cleo orchestrate fanout <epicId>      — parallel fan-out spawn
+ *   cleo orchestrate worker-exit          — worker completion signal (SessionEnd hook)
+ *   cleo orchestrate worker <action> <recordId> — inspect/recover an exact Orca attempt
  *   cleo orchestrate worktree-complete <taskId> — canonical git merge --no-ff integration (ADR-062)
- *   cleo orchestrate conduit-status       — conduit messaging status (legacy, prefer `cleo conduit status`)
- *   cleo orchestrate conduit-peek         — peek queued conduit messages (legacy)
- *   cleo orchestrate conduit-start        — start conduit message loop (legacy)
- *   cleo orchestrate conduit-stop         — stop conduit message loop (legacy)
- *   cleo orchestrate conduit-send <content> — send conduit message (legacy)
- *
- * Note: T964 promoted `conduit` to its own canonical dispatch domain. The
- * `conduit-*` subcommands here remain as backward-compatible aliases that
- * dispatch to the `conduit` domain directly.
+ *   cleo orchestrate lead <epicId> [--detached] — the no-hands lead (orchestrate.leadWorker.v1, T14363)
+ *   cleo orchestrate lead-runner          — MCP stdio command runner for the no-hands lead (T14374)
  *
  * @task T4466, T478, T483, T811, T964
  * @epic T4454
@@ -38,13 +33,14 @@
 
 import { execFileSync } from 'node:child_process';
 import type { EpicRollup, WaveRollup } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { BUILD_CONFIG } from '@cleocode/core/config/build-config';
 import * as orchestration from '@cleocode/core/orchestration/index';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import { cliOutput } from '../renderers/index.js';
+import { cliError, cliOutput } from '../renderers/index.js';
 
 /**
  * Format an EpicRollup or WaveRollup as a human-readable terminal table.
@@ -160,6 +156,11 @@ const startCommand = defineCommand({
 const statusCommand = defineCommand({
   meta: { name: 'status', description: 'Get orchestration status for an epic or overall project' },
   args: {
+    epicId: {
+      type: 'positional',
+      description: 'Epic ID to scope status to (omit for overall project)',
+      required: false,
+    },
     epic: {
       type: 'string',
       description: 'Epic ID to scope status to',
@@ -170,6 +171,16 @@ const statusCommand = defineCommand({
     },
   },
   async run({ args }) {
+    // T14533: a positional epic beside a different --epic is ambiguous; never pick one silently.
+    if (args.epicId !== undefined && args.epic !== undefined && args.epicId !== args.epic) {
+      cliError(
+        `Two different epics given: positional ${args.epicId} and --epic ${args.epic}.`,
+        'E_INVALID_INPUT',
+        { fix: `Pass one epic: cleo orchestrate status ${args.epic}` },
+      );
+      process.exitCode = ExitCode.INVALID_INPUT;
+      return;
+    }
     if (args['merge-queue']) {
       const repo = BUILD_CONFIG.repository.fullName;
       let queueDepth = 0;
@@ -199,7 +210,7 @@ const statusCommand = defineCommand({
       'query',
       'orchestrate',
       'status',
-      { epicId: args.epic },
+      { epicId: args.epicId ?? args.epic },
       { command: 'orchestrate' },
     );
   },
@@ -456,6 +467,15 @@ const spawnCommand = defineCommand({
       description:
         'Skip worktree provisioning for this spawn. The opt-out is logged to the audit log (T1140).',
     },
+    'local-only': {
+      type: 'boolean',
+      description:
+        'T14775: do not tell the worker to run cleo worktree publish; needs --reason and is audited to .cleo/audit/spawn-local-only.jsonl',
+    },
+    reason: {
+      type: 'string',
+      description: 'With --local-only: why this worker never publishes (10+ characters)',
+    },
     'no-install': {
       type: 'boolean',
       description:
@@ -475,6 +495,26 @@ const spawnCommand = defineCommand({
         'T9214 atomicity waiver: defer worker file-scope declaration to commit time. ' +
         'Tier-1+ orchestrators only — records auditable atomicity_waiver in the spawn manifest. ' +
         'Bypasses E_ATOMICITY_NO_SCOPE for worker tasks without explicit AC.files.',
+    },
+    'lead-mbx': {
+      type: 'string',
+      description:
+        'T13943: your AgentMBX mailbox name. The spawn prompt names it as the address the worker ' +
+        'reports to; without it the prompt tells the worker to look in the task notes.',
+    },
+    base: {
+      type: 'string',
+      description:
+        'T14027: create the task branch from this ref (branch, tag or sha) instead of HEAD. ' +
+        'The ref must resolve to a commit; the primary checkout is never moved. An existing ' +
+        'worktree or branch for the task with a different base is refused, never reset.',
+    },
+    'include-deps': {
+      type: 'boolean',
+      description:
+        "T14045: start the task branch from a merge (--no-ff) of each dependency's task/<id> " +
+        'branch onto the base (HEAD, or --base), built in a temporary worktree; the primary ' +
+        'checkout never moves. A missing or conflicting dependency branch refuses the spawn.',
     },
     resume: {
       type: 'boolean',
@@ -519,6 +559,13 @@ const spawnCommand = defineCommand({
         ...(atomicityScope ? { atomicityScope } : {}),
         resume: args.resume === true,
         ...(negatedFlag(args, 'install') ? { noInstall: true } : {}),
+        ...(args['lead-mbx'] ? { leadMbx: args['lead-mbx'] } : {}),
+        ...(args.base !== undefined ? { baseRef: args.base } : {}),
+        ...(args['include-deps'] === true ? { includeDeps: true } : {}),
+        ...(args['local-only'] === true ? { localOnly: true } : {}),
+        ...(typeof args.reason === 'string' && args.reason !== ''
+          ? { localOnlyReason: args.reason }
+          : {}),
       },
       { command: 'orchestrate' },
     );
@@ -575,69 +622,38 @@ const contextCommand = defineCommand({
   },
 });
 
-/** cleo orchestrate ivtr — drive Implement→Validate→Test phased loop */
+/**
+ * cleo orchestrate ivtr — REMOVED (T14311). The IVTR loop, its `ivtr_state`
+ * column and the `orchestrate.ivtr.*` operations are gone; the subcommand
+ * stays only to print a removal notice. Its old flags are still declared so
+ * the notice wins over an unknown-flag error.
+ */
 const ivtrCommand = defineCommand({
   meta: {
     name: 'ivtr',
-    description: 'Drive an Implement→Validate→Test phased loop on a task with evidence-bound gates',
+    description: 'Removed (T14311): the IVTR loop is retired; prints a removal notice',
   },
   args: {
-    taskId: {
-      type: 'positional',
-      description: 'Task ID to drive IVTR loop for',
-      required: true,
-    },
-    start: {
-      type: 'boolean',
-      description: 'Begin Implement phase',
-    },
-    next: {
-      type: 'boolean',
-      description: 'Advance to next phase (requires prior-phase evidence)',
-    },
-    status: {
-      type: 'boolean',
-      description: 'Show current IVTR state + history',
-    },
-    release: {
-      type: 'boolean',
-      description: 'Final gate — require I+V+T evidence, then release',
-    },
-    'loop-back': {
-      type: 'boolean',
-      description: 'Rewind to specified phase on failure',
-    },
-    phase: {
-      type: 'string',
-      description: 'Phase for --loop-back (implement|validate|test)',
-    },
-    reason: {
-      type: 'string',
-      description: 'Reason for loop-back',
-    },
-    evidence: {
-      type: 'string',
-      description: 'Attachment sha256 to attach',
-    },
+    taskId: { type: 'positional', description: 'Ignored', required: false },
+    start: { type: 'boolean', description: 'Removed' },
+    next: { type: 'boolean', description: 'Removed' },
+    status: { type: 'boolean', description: 'Removed' },
+    release: { type: 'boolean', description: 'Removed' },
+    'loop-back': { type: 'boolean', description: 'Removed' },
+    phase: { type: 'string', description: 'Removed' },
+    reason: { type: 'string', description: 'Removed' },
+    evidence: { type: 'string', description: 'Removed' },
   },
-  async run({ args }) {
-    const action = args.start
-      ? 'start'
-      : args.next
-        ? 'next'
-        : args.release
-          ? 'release'
-          : args['loop-back']
-            ? 'loop-back'
-            : 'status';
-    const kind = action === 'status' ? 'query' : 'mutate';
-    await dispatchFromCli(
-      kind,
-      'orchestrate',
-      `ivtr.${action}`,
-      { taskId: args.taskId, phase: args.phase, reason: args.reason, evidence: args.evidence },
-      { command: 'orchestrate' },
+  async run() {
+    cliError(
+      "'cleo orchestrate ivtr' was removed in T14311: the IVTR loop is retired and nothing reads its state.",
+      ExitCode.INVALID_INPUT,
+      {
+        name: 'E_COMMAND_REMOVED',
+        fix: "Prove a task with evidence gates: 'cleo done <id> --plan', then 'cleo verify' and 'cleo complete'. Autonomous runs use CLEO Goal.",
+      },
     );
+    process.exit(ExitCode.INVALID_INPUT);
   },
 });
 
@@ -784,10 +800,21 @@ const handoffCommand = defineCommand({
 const spawnExecuteCommand = defineCommand({
   meta: { name: 'spawn-execute', description: 'Execute spawn for a task via the adapter registry' },
   args: {
+    adapter: {
+      type: 'string',
+      description: 'Explicit harness (default: verified Orca rotation, otherwise native selection)',
+    },
     taskId: {
       type: 'positional',
       description: 'Task ID to execute spawn for',
       required: true,
+    },
+    base: {
+      type: 'string',
+      description:
+        'T14046: create the task branch from this ref (branch, tag or sha) instead of HEAD, ' +
+        'as `orchestrate spawn --base` does. A bad ref or a worktree on another base refuses ' +
+        'the spawn; it never falls back to the project root.',
     },
   },
   async run({ args }) {
@@ -795,9 +822,104 @@ const spawnExecuteCommand = defineCommand({
       'mutate',
       'orchestrate',
       'spawn.execute',
-      { taskId: args.taskId },
+      {
+        taskId: args.taskId,
+        ...(args.adapter !== undefined ? { adapterId: args.adapter } : {}),
+        ...(args.base !== undefined ? { baseRef: args.base } : {}),
+      },
       { command: 'orchestrate' },
     );
+  },
+});
+
+/**
+ * cleo orchestrate worker-exit — a worker's own completion signal (T14359).
+ *
+ * Run by the worker as its session ends (its `SessionEnd` hook): closes the
+ * worker record and fires SubagentStop once. Without `--status` the status is
+ * derived from the task (a process exit is not task completion). Without
+ * `--instance` it names the open record of the caller's session
+ * (`CLEO_SESSION_ID`). Never fails the hook: an unknown or already-closed
+ * worker reports `emitted: false`.
+ */
+const workerExitCommand = defineCommand({
+  meta: { name: 'worker-exit', description: "Record a worker's exit and fire SubagentStop once" },
+  args: {
+    instance: { type: 'string', description: 'Adapter instance id of the worker' },
+    status: {
+      type: 'string',
+      description:
+        'Completion status: complete | partial | blocked | failed (default: derived from the task)',
+    },
+  },
+  async run({ args }) {
+    const { WORKER_EXIT_STATUSES, markWorkerExited } = await import(
+      '@cleocode/core/orchestrate/worker-records'
+    );
+    const status = WORKER_EXIT_STATUSES.find((s) => s === args.status);
+    if (args.status !== undefined && status === undefined) {
+      const message = `--status must be one of ${WORKER_EXIT_STATUSES.join(', ')}`;
+      cliOutput(
+        { success: false, error: { code: 'E_INVALID_INPUT', message } },
+        { command: 'orchestrate worker-exit' },
+      );
+      process.exitCode = 6;
+      return;
+    }
+    const target = args.instance
+      ? { instanceId: args.instance }
+      : { sessionId: process.env.CLEO_SESSION_ID };
+    const data = await markWorkerExited(target, status, getProjectRoot());
+    cliOutput({ success: true, data }, { command: 'orchestrate worker-exit' });
+  },
+});
+
+/** Thin supervision dispatch; core reloads and fences the exact saved Orca attempt. */
+const workerCommand = defineCommand({
+  meta: { name: 'worker', description: 'Inspect or recover an exact recorded Orca worker' },
+  args: {
+    action: {
+      type: 'positional',
+      description:
+        'show | read | recover-start | recover-stop | retry | stop | ingest-report | relay-report',
+      required: true,
+    },
+    recordId: {
+      type: 'positional',
+      description: 'Exact worker recordId from status',
+      required: true,
+    },
+    cursor: { type: 'string', description: 'Source-pinned worker-read cursor (read only)' },
+    'message-id': { type: 'string', description: 'Exact worker_done id (ingest-report only)' },
+  },
+  async run({ args }) {
+    const { orcaWorkerRequestSchema } = await import('@cleocode/contracts/orca-execution.js');
+    const parsed = orcaWorkerRequestSchema.safeParse({ ...args, messageId: args['message-id'] });
+    if (!parsed.success) {
+      cliError(parsed.error.message, 'E_INVALID_INPUT', {
+        fix: 'Use cleo orchestrate worker --help.',
+      });
+      process.exitCode = ExitCode.VALIDATION_ERROR;
+      return;
+    }
+    const [{ OrcaExecutionBackend }, { orchestrateOrcaWorker }] = await Promise.all([
+      import('@cleocode/adapters/orca-execution'),
+      import('@cleocode/core/orchestrate/orca-execution'),
+    ]);
+    const result = await orchestrateOrcaWorker(
+      parsed.data,
+      getProjectRoot(),
+      new OrcaExecutionBackend(),
+    );
+    if (!result.success) {
+      cliError(result.error.message, result.error.code, {
+        fix: result.error.fix,
+        details: result.error.details,
+      });
+      process.exitCode = result.error.exitCode ?? ExitCode.SPAWN_VALIDATION_FAILED;
+      return;
+    }
+    cliOutput(result.data, { command: 'orchestrate worker' });
   },
 });
 
@@ -845,7 +967,8 @@ const fanoutCommand = defineCommand({
 const pruneCommand = defineCommand({
   meta: {
     name: 'prune',
-    description: 'Remove stale agent worktrees (after task completion or crash)',
+    description:
+      'Legacy project/task cleanup; for terminal tasks, TTL, size budget and machine-wide cleanup use cleo hygiene census --all-projects --dry-run',
   },
   args: {
     taskId: {
@@ -925,90 +1048,12 @@ const worktreeCompleteCommand = defineCommand({
   },
 });
 
-/**
- * cleo orchestrate conduit-status — legacy alias for `cleo conduit status`.
- *
- * T964: dispatches to the canonical `conduit` domain. The `conduit-*`
- * orchestrate subcommands are kept for backward compatibility; prefer the
- * top-level `cleo conduit <verb>` command group.
- */
-const conduitStatusCommand = defineCommand({
-  meta: { name: 'conduit-status', description: 'Get conduit messaging status' },
-  async run() {
-    await dispatchFromCli('query', 'conduit', 'status', {}, { command: 'orchestrate' });
-  },
-});
-
-/**
- * cleo orchestrate conduit-peek — legacy alias for `cleo conduit peek`.
- *
- * T964: dispatches to the canonical `conduit` domain.
- */
-const conduitPeekCommand = defineCommand({
-  meta: { name: 'conduit-peek', description: 'Peek at queued conduit messages' },
-  args: {
-    limit: {
-      type: 'string',
-      description: 'Maximum number of messages to return',
-    },
-  },
-  async run({ args }) {
-    await dispatchFromCli(
-      'query',
-      'conduit',
-      'peek',
-      { limit: args.limit !== undefined ? Number.parseInt(args.limit, 10) : undefined },
-      { command: 'orchestrate' },
-    );
-  },
-});
-
-/**
- * cleo orchestrate conduit-start — legacy alias for `cleo conduit start`.
- *
- * T964: dispatches to the canonical `conduit` domain.
- */
-const conduitStartCommand = defineCommand({
-  meta: { name: 'conduit-start', description: 'Start the conduit message loop' },
-  args: {
-    'poll-interval': {
-      type: 'string',
-      description: 'Polling interval in milliseconds',
-    },
-  },
-  async run({ args }) {
-    await dispatchFromCli(
-      'mutate',
-      'conduit',
-      'start',
-      {
-        pollIntervalMs:
-          args['poll-interval'] !== undefined
-            ? Number.parseInt(args['poll-interval'], 10)
-            : undefined,
-      },
-      { command: 'orchestrate' },
-    );
-  },
-});
-
-/**
- * cleo orchestrate conduit-stop — legacy alias for `cleo conduit stop`.
- *
- * T964: dispatches to the canonical `conduit` domain.
- */
-const conduitStopCommand = defineCommand({
-  meta: { name: 'conduit-stop', description: 'Stop the conduit message loop' },
-  async run() {
-    await dispatchFromCli('mutate', 'conduit', 'stop', {}, { command: 'orchestrate' });
-  },
-});
-
 /** cleo orchestrate approve — approve a pending HITL playbook gate (T935) */
 const approveCommand = defineCommand({
   meta: {
     name: 'approve',
-    description: 'Approve a pending HITL playbook approval gate by its resume token',
+    description:
+      'Owner only: approve a pending HITL playbook gate from an owner-marked terminal session',
   },
   args: {
     resumeToken: {
@@ -1044,7 +1089,7 @@ const approveCommand = defineCommand({
 const rejectCommand = defineCommand({
   meta: {
     name: 'reject',
-    description: 'Reject a pending HITL playbook approval gate with a mandatory reason',
+    description: 'Owner only: reject a pending HITL playbook gate with a mandatory reason',
   },
   args: {
     resumeToken: {
@@ -1081,7 +1126,8 @@ const rejectCommand = defineCommand({
 const pendingCommand = defineCommand({
   meta: {
     name: 'pending',
-    description: 'List all pending HITL playbook approval gates awaiting a decision',
+    description:
+      'List pending HITL playbook gates; tokens are visible only to the owner on their own terminal',
   },
   async run() {
     await dispatchFromCli('query', 'orchestrate', 'pending', {}, { command: 'orchestrate' });
@@ -1089,38 +1135,65 @@ const pendingCommand = defineCommand({
 });
 
 /**
- * cleo orchestrate conduit-send — legacy alias for `cleo conduit send`.
+ * cleo orchestrate lead <epicId> — spawn the no-hands lead for an epic (T14363).
  *
- * T964: dispatches to the canonical `conduit` domain.
+ * Runs only with `orchestrate.leadWorker.v1` on. Interactive by default (a
+ * Claude session in this terminal that asks with AskUserQuestion);
+ * `--detached` runs it in the background, asking the owner over AgentMBX.
+ * Either way its tools are an allow list: the runner, mbx and, interactive
+ * only, AskUserQuestion. All logic lives in `@cleocode/core/orchestrate/lead`.
  */
-const conduitSendCommand = defineCommand({
+const leadCommand = defineCommand({
   meta: {
-    name: 'conduit-send',
-    description: 'Send a message via conduit to an agent or conversation',
+    name: 'lead',
+    description:
+      'Spawn the no-hands lead for an epic (orchestrate.leadWorker.v1): no Bash/Edit/Write, commands only through the lead runner',
   },
   args: {
-    content: {
-      type: 'positional',
-      description: 'Message content to send',
-      required: true,
-    },
-    to: {
-      type: 'string',
-      description: 'Target agent ID',
-    },
-    conversation: {
-      type: 'string',
-      description: 'Conversation ID to send into',
+    epicId: { type: 'positional', description: 'Epic the lead runs', required: true },
+    adapter: { type: 'string', description: 'Spawn adapter id (default: first capable adapter)' },
+    detached: {
+      type: 'boolean',
+      description:
+        "Run the lead in the background; owner decisions go to the owner's AgentMBX mailbox as a hitl.request (default: interactive in this terminal, asking with AskUserQuestion)",
     },
   },
   async run({ args }) {
-    await dispatchFromCli(
-      'mutate',
-      'conduit',
-      'send',
-      { content: args.content, to: args.to, conversationId: args.conversation },
-      { command: 'orchestrate' },
+    const { orchestrateLead } = await import('@cleocode/core/orchestrate/lead');
+    const { OrcaExecutionBackend } = await import('@cleocode/adapters/orca-execution');
+    const result = await orchestrateLead(args.epicId, {
+      projectRoot: getProjectRoot(),
+      orca: new OrcaExecutionBackend(),
+      mode: args.detached === true ? 'detached' : 'interactive',
+      ...(args.adapter !== undefined ? { adapterId: args.adapter } : {}),
+    });
+    if (result.success) {
+      cliOutput({ success: true, data: result.data }, { command: 'orchestrate lead' });
+      return;
+    }
+    const { code, message, exitCode, fix, details } = result.error;
+    cliError(message, code, { fix, details });
+    process.exitCode = exitCode ?? 1;
+  },
+});
+
+/**
+ * cleo orchestrate lead-runner — serve the lead command runner over MCP stdio.
+ *
+ * A no-hands lead has no Bash; its agent definition starts this server and
+ * runs allow-listed cleo and gh verbs through its one tool (T14374).
+ */
+const leadRunnerCommand = defineCommand({
+  meta: {
+    name: 'lead-runner',
+    description:
+      'Serve the lead command runner (MCP stdio): runs allow-listed cleo and gh argv, no shell',
+  },
+  async run() {
+    const { serveLeadCommandRunner } = await import(
+      '@cleocode/core/orchestration/lead-command-runner'
     );
+    await serveLeadCommandRunner({ input: process.stdin, output: process.stdout });
   },
 });
 
@@ -1157,17 +1230,17 @@ export const orchestrateCommand = defineCommand({
     handoff: handoffCommand,
     'spawn-execute': spawnExecuteCommand,
     fanout: fanoutCommand,
+    'worker-exit': workerExitCommand,
+    worker: workerCommand,
     prune: pruneCommand,
     'worktree-complete': worktreeCompleteCommand,
-    'conduit-status': conduitStatusCommand,
-    'conduit-peek': conduitPeekCommand,
-    'conduit-start': conduitStartCommand,
-    'conduit-stop': conduitStopCommand,
-    'conduit-send': conduitSendCommand,
     // T935: HITL playbook approval gates
     approve: approveCommand,
     reject: rejectCommand,
     pending: pendingCommand,
+    // T14363: no-hands lead entrypoint; T14374: its command runner
+    lead: leadCommand,
+    'lead-runner': leadRunnerCommand,
   },
   async run({ cmd, rawArgs }) {
     const firstArg = rawArgs?.find((a) => !a.startsWith('-'));

@@ -22,7 +22,7 @@
  * @epic T4454
  */
 
-import { ExitCode } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
 import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
@@ -68,10 +68,31 @@ const startCommand = defineCommand({
     'owner-auth': {
       type: 'boolean',
       description:
-        'Prompt for a password and store a session HMAC token for owner-override authentication (T1118 L4a)',
+        'Prompt for a password and store an owner-auth verifier, used by `cleo config owner-enroll` and the override cap setting (T1118, T13787)',
+    },
+    owner: {
+      type: 'boolean',
+      description:
+        'Mark this session as the owner (T13790): only it may use CLEO_OWNER_OVERRIDE. No password; refused without an interactive terminal or with CLEO_AGENT_ROLE set',
     },
   },
   async run({ args }) {
+    // T13790: the password-free owner mark, interactive only; never from env.
+    let ownerMark = false;
+    if (args.owner) {
+      const { ownerMarkRefusal } = await import('@cleocode/core/internal');
+      const refusal = ownerMarkRefusal();
+      if (refusal) {
+        cliError(
+          refusal,
+          ExitCode.GENERAL_ERROR,
+          { name: 'E_OVERRIDE_NOT_OWNER' },
+          { operation: 'session.start' },
+        );
+        process.exit(ExitCode.GENERAL_ERROR);
+      }
+      ownerMark = true;
+    }
     // T1118 L4a — if --owner-auth is set, prompt for a password and derive the HMAC token.
     let ownerAuthToken: string | null | undefined;
     if (args['owner-auth']) {
@@ -98,7 +119,7 @@ const startCommand = defineCommand({
         // CLI-level alias normalization: --focus and --start-task both map to startTask (ADR-057 D2)
         startTask: (args['start-task'] ?? args.focus) as string | undefined,
         grade: args.grade as boolean | undefined,
-        ownerAuthToken,
+        ownerAuthToken: await ownerSessionToken(ownerMark, ownerAuthToken ?? null),
         // T9975: per-agent handle for multi-agent isolation
         agentHandle: args.agent as string | undefined,
       },
@@ -108,87 +129,36 @@ const startCommand = defineCommand({
 });
 
 /**
- * Prompt the owner for a password via TTY readline and derive the HMAC token.
+ * The stored owner credential: the owner mark (`--owner`), the `--owner-auth`
+ * verifier, or both as `<mark>|<verifier>` (T13790).
+ */
+async function ownerSessionToken(
+  mark: boolean,
+  verifier: string | null,
+): Promise<string | undefined> {
+  if (!mark) return verifier ?? undefined;
+  const { OWNER_SESSION_MARK } = await import('@cleocode/core/internal');
+  return verifier ? `${OWNER_SESSION_MARK}|${verifier}` : OWNER_SESSION_MARK;
+}
+
+/**
+ * Prompt the owner for a password via TTY readline and derive the stored
+ * owner-auth verifier (scrypt, T13787).
  *
  * @param sessionName - Session name used for display purposes.
- * @returns The derived HMAC token, or null if the user cancelled.
+ * @returns The verifier, or null if the user cancelled.
  *
  * @task T1118
  * @task T1123
+ * @task T13787
  */
 async function promptOwnerAuthPassword(sessionName: string): Promise<string | null> {
-  // T1118 L4c — must be a TTY.
-  if (!process.stdin.isTTY || !process.stderr.isTTY) {
-    cliError(
-      '--owner-auth requires an interactive TTY. stdin.isTTY or stderr.isTTY is false.',
-      ExitCode.GENERAL_ERROR,
-      { name: 'E_TTY_REQUIRED' },
-      { operation: 'session.start' },
-    );
-    return null;
-  }
-
-  const { createInterface } = await import('node:readline');
-  const { deriveOwnerAuthToken } = await import('@cleocode/core/internal');
-
-  // Use a temporary session ID placeholder — the real session ID comes from
-  // the dispatch response. We derive a token here keyed to a stable nonce
-  // that gets stored alongside the session. We use the session name as the
-  // "sessionId" for the HMAC derivation at this stage; the domain handler
-  // will replace it with the real session ID.
-  const rl = createInterface({
-    input: process.stdin,
-    output: process.stderr,
-    terminal: true,
-  });
-
-  process.stderr.write(`[cleo] Enter owner-auth password for session "${sessionName}": `);
-
-  const password = await new Promise<string>((resolve) => {
-    // Disable echo if we can.
-    if (
-      (process.stdin as NodeJS.ReadStream & { setRawMode?: (mode: boolean) => void }).setRawMode
-    ) {
-      (process.stdin as NodeJS.ReadStream & { setRawMode: (mode: boolean) => void }).setRawMode(
-        true,
-      );
-    }
-    let pw = '';
-    process.stdin.on('data', function onData(char: Buffer) {
-      const ch = char.toString('utf8');
-      if (ch === '\n' || ch === '\r') {
-        process.stdin.removeListener('data', onData);
-        process.stdin.pause();
-        if (
-          (process.stdin as NodeJS.ReadStream & { setRawMode?: (mode: boolean) => void }).setRawMode
-        ) {
-          (process.stdin as NodeJS.ReadStream & { setRawMode: (mode: boolean) => void }).setRawMode(
-            false,
-          );
-        }
-        process.stderr.write('\n');
-        resolve(pw);
-      } else if (ch === '\u0003') {
-        // Ctrl+C
-        process.stderr.write('\n[cleo] Cancelled.\n');
-        resolve('');
-      } else if (ch === '\u007f' || ch === '\b') {
-        pw = pw.slice(0, -1);
-      } else {
-        pw += ch;
-      }
-    });
-    process.stdin.resume();
-  });
-
-  rl.close();
-
+  const { readOwnerPassword } = await import('../lib/owner-password.js');
+  const password = await readOwnerPassword(`session "${sessionName}"`, 'session.start');
   if (!password) return null;
-
-  // Derive the HMAC token using sessionName as a temporary key.
-  // The dispatch handler will re-derive with the real session ID.
-  const token = deriveOwnerAuthToken(sessionName, password);
-  return token;
+  // T13787: a slow scrypt verifier, not the bare HMAC token (offline brute force).
+  const { createOwnerAuthVerifier } = await import('@cleocode/core/internal');
+  return createOwnerAuthVerifier(password);
 }
 
 /** cleo session end — end the current session */
@@ -212,8 +182,41 @@ const endCommand = defineCommand({
       description:
         'Optional path to write a derived markdown VIEW of the handoff (one-way; never read back by CLEO). Source of truth remains tasks.db + brain.db. Use `cleo briefing` to resume context. (T1593)',
     },
+    stale: {
+      type: 'string',
+      description:
+        'Bulk-end every active session idle longer than this age (7d, 12h, 30m) instead of your own; records are kept, never deleted. Keeps (with its reason) your session (caller), one holding a live claim (live-claim), one a live worker or agent lease runs (live-agent), one with an unreleased Orca dispatch (orca-custody), one whose bound harness or shell process still runs (live-harness), and one whose terminal binding records no process to check, such as a Claude Code or Codex session id (liveness-unknown). Dry run unless --apply (T14708)',
+    },
+    'dry-run': {
+      type: 'boolean',
+      description:
+        'With --stale: list the sessions that would be ended and write nothing (default)',
+    },
+    apply: {
+      type: 'boolean',
+      description: 'With --stale: end the listed sessions, with one backup for the whole batch',
+    },
   },
   async run({ args }) {
+    if (args.stale !== undefined || args.apply || args['dry-run']) {
+      if (args.stale === undefined || (args.apply && args['dry-run'])) {
+        cliError(
+          'session end: --dry-run and --apply need --stale <age>, and only one of them.',
+          ExitCode.INVALID_INPUT,
+          { name: 'E_INVALID_INPUT', fix: 'cleo session end --stale 7d --dry-run' },
+          { operation: 'session.end' },
+        );
+        process.exit(ExitCode.INVALID_INPUT);
+      }
+      await dispatchFromCli(
+        'mutate',
+        'session',
+        'end',
+        { stale: args.stale, ...(args.apply ? { apply: true } : {}) },
+        { command: 'session', operation: 'session.end' },
+      );
+      return;
+    }
     const emitMarkdownPath = args['emit-markdown'] as string | undefined;
 
     if (emitMarkdownPath) {
@@ -468,7 +471,17 @@ const gcCommand = defineCommand({
   args: {
     'max-age': {
       type: 'string',
-      description: 'Max age in days for active sessions',
+      description:
+        'Max idle age in days for active sessions (a session active in the last hour is always kept)',
+    },
+    'dry-run': {
+      type: 'boolean',
+      description: 'List the sessions gc would orphan and remove, and write nothing',
+    },
+    workers: {
+      type: 'boolean',
+      description:
+        'Only spawned worker sessions whose worker pid and agent lease are gone; never a lead or human session, removes nothing',
     },
   },
   async run({ args }) {
@@ -478,6 +491,8 @@ const gcCommand = defineCommand({
       'gc',
       {
         maxAgeDays: args['max-age'] ? Number.parseInt(args['max-age'], 10) : undefined,
+        ...(args['dry-run'] ? { dryRun: true } : {}),
+        ...(args.workers ? { workers: true } : {}),
       },
       { command: 'session', operation: 'session.gc' },
     );

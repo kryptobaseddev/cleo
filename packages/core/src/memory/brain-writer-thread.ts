@@ -62,12 +62,9 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ObserveBrainParams, ObserveBrainResult } from '@cleocode/contracts';
-import type {
-  OperationExecutionContext,
-  OperationExecutionTransfer,
-} from '@cleocode/contracts/jobs';
+import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
 import { getLogger } from '../logger.js';
-import { transferOperationContext } from '../store/background-ops.js';
+import { trackExitWorker } from '../shutdown-deadline.js';
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import type { NewBrainDecisionRow, NewBrainLearningRow } from '../store/schema/memory-schema.js';
 import {
@@ -172,7 +169,7 @@ export interface BrainDialecticOp {
 }
 
 /**
- * Upsert computed observation embeddings (T13218). The vectors are computed
+ * Upsert computed memory embeddings (T13218). The vectors are computed
  * BEFORE the op (model inference stays outside the chokepoint); only the
  * `brain_embeddings` writes travel through it, so a backfill never opens a
  * second write handle beside the worker's.
@@ -180,7 +177,9 @@ export interface BrainDialecticOp {
 export interface BrainEmbedOp {
   kind: 'embed';
   projectRoot: string;
-  /** One row per observation: its id and its embedding vector. */
+  /** Model tag of the provider that computed every vector in {@link rows} (T13740). */
+  model: string;
+  /** One row per memory entry: its id and its embedding vector. */
   rows: Array<{ id: string; vector: Float32Array }>;
 }
 
@@ -215,11 +214,6 @@ export type BrainWriteResult =
 
 /** Outbound message envelope (main → worker). */
 export interface WriterRequestEnvelope {
-  /**
-   * Original admitted lifetime and job fence, serialized without renewing its budget.
-   * @defaultValue undefined — legacy unscoped operation.
-   */
-  execution?: OperationExecutionTransfer;
   seq: number;
   op: BrainWriteOp;
 }
@@ -228,6 +222,64 @@ export interface WriterRequestEnvelope {
 export type WriterResponseEnvelope =
   | { seq: number; ok: true; result: BrainWriteResult }
   | { seq: number; ok: false; error: string };
+
+/**
+ * Ask the writer worker to finish its background work (scheduled embeddings)
+ * before it is terminated (T14069). It answers {@link WriterDrainedMessage}.
+ */
+export interface WriterDrainMessage {
+  drain: true;
+}
+
+/** The writer worker finished its background work and may be terminated (T14069). */
+export interface WriterDrainedMessage {
+  drained: true;
+}
+
+/**
+ * How long {@link drainAndTerminateWriter} waits for the worker's background
+ * work before it terminates the worker anyway (T14069).
+ */
+export const WRITER_DRAIN_TIMEOUT_MS = 10_000;
+
+/**
+ * Stop a brain writer worker without cutting through its background work
+ * (T14069): ask it to drain, wait for its answer (at most `timeoutMs`), then
+ * terminate it. The worker embeds new observations inline, which loads the
+ * native onnxruntime addon; terminating the isolate mid-load or mid-inference
+ * can abort the whole process, and vitest reports that as "Worker exited
+ * unexpectedly".
+ *
+ * @param worker - The writer worker.
+ * @param timeoutMs - Longest wait for the drain. @defaultValue {@link WRITER_DRAIN_TIMEOUT_MS}
+ *
+ * @task T14069
+ */
+export async function drainAndTerminateWriter(
+  worker: import('node:worker_threads').Worker,
+  timeoutMs: number = WRITER_DRAIN_TIMEOUT_MS,
+): Promise<void> {
+  await new Promise<void>((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('exit', done);
+      resolve();
+    };
+    const onMessage = (msg: unknown): void => {
+      if (typeof msg === 'object' && msg !== null && 'drained' in msg) done();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    worker.on('message', onMessage);
+    worker.once('exit', done);
+    try {
+      worker.postMessage({ drain: true } satisfies WriterDrainMessage);
+    } catch {
+      done();
+    }
+  });
+  await worker.terminate();
+}
 
 // ============================================================================
 // Bypass mode (CLEO_BRAIN_BYPASS_WRITER_THREAD=1)
@@ -324,13 +376,12 @@ class BrainWriterManager {
   private shuttingDown = false;
 
   /** Lazy-initialize the worker thread on first enqueue. */
-  private async ensureWorker(execution?: OperationExecutionContext): Promise<void> {
-    execution?.assertActive();
+  private async ensureWorker(): Promise<void> {
     if (this.workerReady || this.shuttingDown) return;
     if (this.workerInitError) throw this.workerInitError;
     if (this.initPromise) return this.initPromise;
 
-    this.initPromise = this.doInit(execution);
+    this.initPromise = this.doInit();
     try {
       await this.initPromise;
     } finally {
@@ -338,8 +389,7 @@ class BrainWriterManager {
     }
   }
 
-  private async doInit(execution?: OperationExecutionContext): Promise<void> {
-    execution?.assertActive();
+  private async doInit(): Promise<void> {
     const workerPath = resolveWorkerPath();
     if (!workerPath) {
       // Worker file unavailable (test sandbox, esbuild bundle). Fall back to
@@ -351,12 +401,13 @@ class BrainWriterManager {
     }
 
     const { Worker } = await import('node:worker_threads');
-    execution?.assertActive();
     if (this.shuttingDown || isBrainWriterShuttingDown())
       throw new BrainWriterShutDownError('observe');
     const worker = new Worker(workerPath);
+    trackExitWorker(worker);
 
-    worker.on('message', (msg: WriterResponseEnvelope) => {
+    worker.on('message', (msg: WriterResponseEnvelope | WriterDrainedMessage) => {
+      if ('drained' in msg) return; // answered to drainAndTerminateWriter
       this.handleWorkerMessage(msg);
     });
 
@@ -405,12 +456,7 @@ class BrainWriterManager {
    * Enqueue a write op. Returns a promise that resolves with the worker's
    * result envelope payload (shape depends on op kind).
    */
-  async enqueue(
-    op: BrainWriteOp,
-    execution?: OperationExecutionContext,
-    transfer?: OperationExecutionTransfer,
-  ): Promise<BrainWriteResult> {
-    execution?.assertActive();
+  async enqueue(op: BrainWriteOp): Promise<BrainWriteResult> {
     // Defence in depth (T12239 AC3). The instance flag alone misses a manager
     // captured BEFORE teardown and used after — `getManager()` returns a
     // reference, and nothing stops a caller holding it across a shutdown.
@@ -418,8 +464,7 @@ class BrainWriterManager {
       throw new BrainWriterShutDownError(op.kind);
     }
 
-    await this.ensureWorker(execution);
-    execution?.assertActive();
+    await this.ensureWorker();
     if (this.shuttingDown || isBrainWriterShuttingDown())
       throw new BrainWriterShutDownError(op.kind);
     const worker = this.worker;
@@ -428,11 +473,7 @@ class BrainWriterManager {
     }
 
     const seq = ++this.seqCounter;
-    const envelope: WriterRequestEnvelope = {
-      seq,
-      op,
-      ...(transfer ? { execution: transfer } : {}),
-    };
+    const envelope: WriterRequestEnvelope = { seq, op };
 
     return new Promise<BrainWriteResult>((resolve, reject) => {
       this.pending.set(seq, { resolve, reject });
@@ -459,7 +500,8 @@ class BrainWriterManager {
 
     if (this.worker) {
       try {
-        await this.worker.terminate();
+        // T14069: let its scheduled embeddings finish before terminating it.
+        await drainAndTerminateWriter(this.worker);
       } catch {
         // ignore — worker may already be gone
       }
@@ -531,30 +573,22 @@ async function enterBrainBatchLease(
   dbPath: string,
   execution?: OperationExecutionContext,
 ): Promise<() => Promise<void>> {
-  if (execution) {
-    execution.assertActive();
+  if (resolveLeaseMode() === 'off') {
+    // No lease in off-mode — pass-through (busy_timeout serializes).
+    return async () => {};
+  }
+  if (execution && !_brainBatches.get(dbPath)?.handle) {
+    // T14553: a deadline-bound write takes its own scoped grant (sharing a held
+    // batch grant below costs no wait). It never joins or seeds the
+    // single-flight, so its deadline cannot fail another caller's acquire, and
+    // on contention it throws at the deadline instead of waiting the full
+    // acquire window and then writing lease-less.
     const handle = await acquireWriterLease(BRAIN_LEASE_SCOPE, BRAIN_LEASE_LANE, {
       priority: 50,
       dbPath,
       execution,
     });
-    return async () => {
-      await handle.release();
-      if (handle.cleanupPending) {
-        getLogger('brain-writer').warn(
-          {
-            event: 'scoped-lease-cleanup-pending',
-            dbPath,
-            jobId: execution.writeFence?.lease.jobId,
-          },
-          'Committed write outcome is unchanged; original lease cleanup requires TTL recovery',
-        );
-      }
-    };
-  }
-  if (resolveLeaseMode() === 'off') {
-    // No lease in off-mode — pass-through (busy_timeout serializes).
-    return async () => {};
+    return () => handle.release();
   }
   let state = _brainBatches.get(dbPath);
   if (state === undefined) {
@@ -612,11 +646,8 @@ async function enterBrainBatchLease(
  */
 let inlineQueueTail: Promise<unknown> = Promise.resolve();
 
-function runInline(
-  op: BrainWriteOp,
-  execution?: OperationExecutionContext,
-): Promise<BrainWriteResult> {
-  const next = inlineQueueTail.then(() => executeInline(op, execution));
+function runInline(op: BrainWriteOp): Promise<BrainWriteResult> {
+  const next = inlineQueueTail.then(() => executeInline(op));
   // Swallow rejection in the chain marker so failures don't break later writes.
   inlineQueueTail = next.catch(() => undefined);
   return next;
@@ -632,23 +663,17 @@ function runInline(
  * The handler module is shared between the worker thread and this fallback,
  * so behaviour is identical except for the thread of execution.
  */
-async function executeInline(
-  op: BrainWriteOp,
-  execution?: OperationExecutionContext,
-): Promise<BrainWriteResult> {
-  execution?.assertActive();
-  if (execution && isBrainWriterShuttingDown()) throw new BrainWriterShutDownError(op.kind);
+async function executeInline(op: BrainWriteOp): Promise<BrainWriteResult> {
   // AC4 guard: a lease-less write must NOT open the brain WRITE handle. This is
   // enforcement, not convention — `enqueueBrainWrite` holds the batch lease before
   // it reaches here, so a held grant exists in every mode except `off` (exempt).
   assertWriterLeaseHeld(
     BRAIN_LEASE_SCOPE,
     BRAIN_LEASE_LANE,
-    execution?.writeFence?.dbPath ?? resolveDualScopeDbPath(BRAIN_LEASE_SCOPE, op.projectRoot),
+    resolveDualScopeDbPath(BRAIN_LEASE_SCOPE, op.projectRoot),
   );
   const { handleWriteOp } = await import('./brain-writer-handlers.js');
-  execution?.assertActive();
-  return handleWriteOp(op, execution);
+  return handleWriteOp(op);
 }
 
 // ============================================================================
@@ -723,20 +748,30 @@ function getManager(kind: BrainWriteOp['kind'] = 'observe'): BrainWriterManager 
     process.on('exit', () => {
       _manager?.shutdown().catch(() => undefined);
     });
-    const gracefulShutdown = (): void => {
-      const deadline = setTimeout(() => process.exit(0), 2_000);
-      deadline.unref();
-      _manager
-        ?.shutdown()
-        .catch(() => undefined)
-        .finally(() => {
-          clearTimeout(deadline);
-        });
-    };
-    process.once('SIGTERM', gracefulShutdown);
-    process.once('SIGINT', gracefulShutdown);
+    // No SIGTERM/SIGINT listener (T14670): a listener replaces the signal's
+    // default action, so a core module that installs one takes over
+    // process-wide signal handling from its host. It once cut the sentient
+    // daemon's own shutdown short, and in the CLI it ignored SIGTERM. The host
+    // owns its signals: the CLI keeps the default action and exits through
+    // `exitProcess`; the daemon's handler runs its shutdown, then calls it. A
+    // write that has not committed rolls back; an acknowledged one is on disk.
   }
   return _manager;
+}
+
+/**
+ * Options for {@link enqueueBrainWrite}.
+ *
+ * @task T14553
+ */
+export interface EnqueueBrainWriteOptions {
+  /**
+   * Bounds the wait for the `brain` writer lease: when the lease is held
+   * elsewhere past `execution.deadlineAt`, the write is refused before it runs
+   * instead of waiting the full acquire window. The SQL statements themselves
+   * still run under the connection's `busy_timeout`.
+   */
+  readonly execution?: OperationExecutionContext;
 }
 
 /**
@@ -763,63 +798,39 @@ function getManager(kind: BrainWriteOp['kind'] = 'observe'): BrainWriterManager 
  * ```
  *
  * @param op - The write op (discriminated by `kind`).
- * @param execution - Optional original lifetime and validated document job authority.
- * @throws Error when scoped admission, ownership, shutdown or worker execution fails.
- * @remarks Scoped operations preserve their original budget and never retry an
- * uncertain worker outcome inline. A received committed result survives later cancellation.
+ * @param options - Optional deadline for the writer-lease wait (T14553).
+ * @throws Error when the op fails inline or in the worker.
+ * @throws {@link LeaseUnavailableError} or an `OperationExecutionError` when
+ *   `options.execution` ends before the brain lease is free; nothing was written.
  * @returns Worker result for the op.
  */
 export async function enqueueBrainWrite(
   op: BrainWriteOp,
-  execution?: OperationExecutionContext,
+  options: EnqueueBrainWriteOptions = {},
 ): Promise<BrainWriteResult> {
-  execution?.assertActive();
-  if (execution) {
-    if (
-      !execution.writeFence ||
-      execution.identity.operation !== 'docs.projection' ||
-      op.kind !== 'observe' ||
-      !op.params._skipGate ||
-      op.projectRoot !== execution.identity.projectRoot
-    ) {
-      throw new Error(
-        'Scoped brain writer requires a fenced, validated document observation in its captured project',
-      );
-    }
-    if (isBrainWriterShuttingDown()) throw new BrainWriterShutDownError(op.kind);
-    op = structuredClone(op);
-  }
-  const transfer = execution
-    ? transferOperationContext(execution, {
-        bytes: Buffer.byteLength(JSON.stringify(op), 'utf8'),
-        items: 1,
-      })
-    : undefined;
   let releaseBatch: (() => Promise<void>) | undefined;
 
   // Seam 2 (AC4): hold the `brain` lease for the duration of this write. The lease
   // is batch-granular (acquire-once / drain-N / release) via the process-local
   // refcount — concurrent callers share one grant, freed when the batch quiesces.
   // The lease-less path is blocked at the write primitive by `assertWriterLeaseHeld`.
-  const dbPath =
-    execution?.writeFence?.dbPath ?? resolveDualScopeDbPath(BRAIN_LEASE_SCOPE, op.projectRoot);
+  const dbPath = resolveDualScopeDbPath(BRAIN_LEASE_SCOPE, op.projectRoot);
   try {
-    releaseBatch = await enterBrainBatchLease(dbPath, execution);
-    execution?.assertActive();
+    releaseBatch = await enterBrainBatchLease(dbPath, options.execution);
+    options.execution?.assertActive();
     // Bypass mode — log audit warn and run inline.
     if (bypassEnabled()) {
-      return await runInline(op, execution);
+      return await runInline(op);
     }
     // Default: inline under the lease + mutex. Only an opted-in long-lived host
     // pays for the worker isolate (T13126).
     if (!brainWriterThreadEnabled()) {
-      return await runInline(op, execution);
+      return await runInline(op);
     }
 
     try {
-      return await getManager(op.kind).enqueue(op, execution, transfer?.transfer);
+      return await getManager(op.kind).enqueue(op);
     } catch (err) {
-      if (execution) throw err; // Never replay an uncertain committed worker write inline.
       // Worker was unavailable (tests, esbuild bundle, etc.). Fall back to
       // inline mode — still serialized via the inline mutex. The write is NOT
       // lost in either branch.
@@ -838,10 +849,9 @@ export async function enqueueBrainWrite(
           'Brain writer-thread unavailable — falling back to inline serialized executor',
         );
       }
-      return await runInline(op, execution);
+      return await runInline(op);
     }
   } finally {
-    transfer?.release();
     await releaseBatch?.();
   }
 }

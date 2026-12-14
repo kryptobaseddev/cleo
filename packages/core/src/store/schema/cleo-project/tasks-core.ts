@@ -59,8 +59,8 @@
  * @task T11360 · T11362 (§7 idempotency key)
  * @epic T11245
  * @saga T11242
- * @see docs/migration/sqlite-schema-canonical.md §3 · §4 · §5 · §6a · §7 · §8.2
- * @see docs/migration/sqlite-schema-columns.json (per-column affinity SSoT)
+ * @see docs store `sqlite-schema-canonical` §3 · §4 · §5 · §6a · §7 · §8.2
+ * @see docs store `sqlite-schema-columns-data` (per-column affinity SSoT)
  */
 
 import {
@@ -71,6 +71,7 @@ import {
   TASK_SEVERITIES,
   TASK_SIZES,
 } from '@cleocode/contracts/enums';
+import { CANCELLATION_KINDS } from '@cleocode/contracts/status-registry.js';
 import { sql } from 'drizzle-orm';
 import {
   type AnySQLiteColumn,
@@ -161,6 +162,13 @@ export const tasksTasks = sqliteTable(
     cancelledAt: text('cancelled_at'),
     /** Cancellation reason. */
     cancellationReason: text('cancellation_reason'),
+    /** Why the task was cancelled (T14267) — CHECK-backed via {@link CANCELLATION_KINDS}. */
+    cancellationKind: text('cancellation_kind', { enum: CANCELLATION_KINDS }),
+    /**
+     * The task that replaced this cancelled one (T14267). Plain TEXT, no FK; a
+     * declared `ROW_IDENTITY` ref, so it follows a display-id re-mint.
+     */
+    replacedBy: text('replaced_by'),
     /** ISO-8601 UTC archive instant (canonical TEXT, §4). */
     archivedAt: text('archived_at'),
     /** Archive reason — CHECK-backed via {@link ARCHIVE_REASONS}. */
@@ -193,8 +201,6 @@ export const tasksTasks = sqliteTable(
     claimedAt: text('claimed_at'),
     /** ISO-8601 UTC instant the claim lease lapses unless renewed (T12502). */
     leaseExpiresAt: text('lease_expires_at'),
-    /** JSON IVTR orchestration state (TEXT per JSON audit). */
-    ivtrState: text('ivtr_state'),
     /**
      * Caller-supplied stable idempotency key (§7 Pattern A); NULL for legacy /
      * non-agent task creates. Sentient propose / stage-drift re-ticks set it so
@@ -518,6 +524,8 @@ export const tasksSessions = sqliteTable(
     scopeId: text('scope_id'),
     /** ISO-8601 UTC last-activity instant (canonical TEXT, §4). */
     lastActivity: text('last_activity'),
+    /** CLEO-INJECTION version the session acknowledged in `cleo briefing` (T14327). */
+    injectionVersion: text('injection_version'),
     /**
      * Row uid (T12341): the merge key. A new row gets a random UUIDv7; a row
      * written without one gets a deterministic uid at the next open
@@ -560,8 +568,13 @@ export const tasksSessionHandoffEntries = sqliteTable(
     handoffJson: text('handoff_json').notNull(),
     /** ISO-8601 UTC creation instant (canonical TEXT, §4). */
     createdAt: text('created_at').notNull().default(sql`(datetime('now'))`),
+    /** Row uid (T13777): a UUIDv8 over the session uid, filled at open or by the uid trigger. */
+    uid: text('uid'),
   },
-  (table) => [index('idx_tasks_session_handoff_entries_session_id').on(table.sessionId)],
+  (table) => [
+    uniqueIndex('uq_tasks_session_handoff_entries_uid').on(table.uid),
+    index('idx_tasks_session_handoff_entries_session_id').on(table.sessionId),
+  ],
 );
 
 /**

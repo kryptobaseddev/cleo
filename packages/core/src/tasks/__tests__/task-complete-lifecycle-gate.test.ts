@@ -33,10 +33,6 @@ vi.mock('../../store/data-accessor.js', () => ({
   getTaskAccessor: vi.fn(),
 }));
 
-vi.mock('../../lifecycle/ivtr-loop.js', () => ({
-  getIvtrState: vi.fn().mockResolvedValue(null),
-}));
-
 vi.mock('../../config.js', () => ({
   loadConfig: vi.fn().mockResolvedValue({ lifecycle: { mode: 'strict' } }),
   getRawConfigValue: vi.fn().mockResolvedValue(undefined),
@@ -61,7 +57,6 @@ vi.mock('../evidence.js', () => ({
 // ---------------------------------------------------------------------------
 
 import { loadConfig } from '../../config.js';
-import { getIvtrState } from '../../lifecycle/ivtr-loop.js';
 import { type getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
 import { completeTaskStrict } from '../complete.js';
 
@@ -118,6 +113,8 @@ function makeAccessorMock(opts: {
       return null;
     }),
     upsertSingleTask: upsert,
+    // T14300: the strict-gate remedy reads the epic's children; none is unfinished here.
+    getChildren: vi.fn(async () => []),
   };
 }
 
@@ -132,8 +129,6 @@ const EPIC_ID = 'T100';
 describe('taskCompleteStrict — parent-epic lifecycle gate (T788)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    // Default: no IVTR state (gate passes the IVTR check)
-    vi.mocked(getIvtrState).mockResolvedValue(null);
   });
 
   // -------------------------------------------------------------------------
@@ -152,7 +147,7 @@ describe('taskCompleteStrict — parent-epic lifecycle gate (T788)', () => {
     for (const stage of planningStages) {
       it(`rejects with E_LIFECYCLE_GATE_FAILED when epic is at '${stage}'`, async () => {
         vi.mocked(loadConfig).mockResolvedValue({
-          lifecycle: { mode: 'strict' },
+          lifecycle: { mode: 'strict', stageGate: 'strict' },
         } as ReturnType<typeof loadConfig> extends Promise<infer T> ? T : never);
 
         vi.mocked(getTaskAccessor).mockResolvedValue(
@@ -171,6 +166,10 @@ describe('taskCompleteStrict — parent-epic lifecycle gate (T788)', () => {
         expect(result.error?.message).toContain(EPIC_ID);
         expect(result.error?.message).toContain(stage);
         expect((result.error?.details as Record<string, unknown>)?.['epicStage']).toBe(stage);
+        // No unfinished child sits at the epic's stage, so the advance runs (T14300).
+        expect(result.error?.fix).toContain(
+          `Advance the epic, then complete ${CHILD_ID} again: cleo update ${EPIC_ID} --pipeline-stage implementation`,
+        );
       });
     }
   });
@@ -185,7 +184,7 @@ describe('taskCompleteStrict — parent-epic lifecycle gate (T788)', () => {
     for (const stage of allowedStages) {
       it(`allows completion when epic is at '${stage}'`, async () => {
         vi.mocked(loadConfig).mockResolvedValue({
-          lifecycle: { mode: 'strict' },
+          lifecycle: { mode: 'strict', stageGate: 'strict' },
         } as ReturnType<typeof loadConfig> extends Promise<infer T> ? T : never);
 
         vi.mocked(getTaskAccessor).mockResolvedValue(
@@ -211,7 +210,7 @@ describe('taskCompleteStrict — parent-epic lifecycle gate (T788)', () => {
 
   it('advisory mode: warns but does not reject when epic is in planning stage', async () => {
     vi.mocked(loadConfig).mockResolvedValue({
-      lifecycle: { mode: 'advisory' },
+      lifecycle: { mode: 'advisory', stageGate: 'advisory' },
     } as ReturnType<typeof loadConfig> extends Promise<infer T> ? T : never);
 
     vi.mocked(getTaskAccessor).mockResolvedValue(
@@ -232,6 +231,26 @@ describe('taskCompleteStrict — parent-epic lifecycle gate (T788)', () => {
   // -------------------------------------------------------------------------
   // Off mode — no gate check at all
   // -------------------------------------------------------------------------
+
+  it('stage gate unset: strict lifecycle mode alone no longer blocks children of a planning-stage epic (T13970)', async () => {
+    vi.mocked(loadConfig).mockResolvedValue({
+      lifecycle: { mode: 'strict' },
+    } as ReturnType<typeof loadConfig> extends Promise<infer T> ? T : never);
+
+    vi.mocked(getTaskAccessor).mockResolvedValue(
+      makeAccessorMock({
+        child: { id: CHILD_ID, parentId: EPIC_ID },
+        parent: { id: EPIC_ID, type: 'epic', pipelineStage: 'research' },
+      }) as ReturnType<typeof getAccessor> extends Promise<infer T> ? T : never,
+    );
+
+    const result = await completeTaskStrict(PROJECT_ROOT, CHILD_ID);
+
+    // Evidence strictness still applies (verification is null here), but the
+    // stage gate must not be what refuses it.
+    expect(result.success).toBe(false);
+    expect(result.error?.code).not.toBe('E_LIFECYCLE_GATE_FAILED');
+  });
 
   it('off mode: skips the lifecycle gate entirely', async () => {
     vi.mocked(loadConfig).mockResolvedValue({
@@ -306,7 +325,7 @@ describe('taskCompleteStrict — parent-epic lifecycle gate (T788)', () => {
 
   it('rejects parent-epic gate even when extra args are passed (T832)', async () => {
     vi.mocked(loadConfig).mockResolvedValue({
-      lifecycle: { mode: 'strict' },
+      lifecycle: { mode: 'strict', stageGate: 'strict' },
     } as ReturnType<typeof loadConfig> extends Promise<infer T> ? T : never);
 
     vi.mocked(getTaskAccessor).mockResolvedValue(
@@ -323,12 +342,17 @@ describe('taskCompleteStrict — parent-epic lifecycle gate (T788)', () => {
 
     expect(result.success).toBe(false);
     expect(result.error?.code).toBe('E_LIFECYCLE_GATE_FAILED');
-    expect(result.error?.fix).toContain('lifecycle complete');
+    expect(result.error?.fix).toContain(`cleo show ${EPIC_ID}`);
+    // T13970 review: a hit means someone chose strict; the fix escalates and
+    // never tells the agent to change the setting.
+    expect(result.error?.fix).toContain('they decide on lifecycle.stageGate');
+    expect(result.error?.fix).not.toContain('config set');
+    expect(result.error?.fix).not.toContain('lifecycle complete');
   });
 
   // -------------------------------------------------------------------------
   // T12102 (gh#1196): idempotent complete — an already-done task must return
-  // success BEFORE any strict pre-check (staleness, IVTR, lifecycle gate),
+  // success BEFORE any strict pre-check (staleness, lifecycle gate),
   // so the post-timeout recovery path is simply "run it again".
   // -------------------------------------------------------------------------
 

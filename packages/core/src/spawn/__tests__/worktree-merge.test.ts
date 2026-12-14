@@ -15,12 +15,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import {
-  completeAgentWorktreeViaMerge,
-  createAgentWorktree,
-  getDefaultBranch,
-  resolveAgentWorktreeRoot,
-} from '../branch-lock.js';
+import { completeAgentWorktreeViaMerge, getDefaultBranch } from '../branch-integration.js';
+import { createAgentWorktree, resolveAgentWorktreeRoot } from '../branch-lock.js';
 
 // ---------------------------------------------------------------------------
 // Fixture helpers
@@ -132,11 +128,11 @@ describe('completeAgentWorktreeViaMerge (ADR-062)', () => {
   let fixture: Fixture;
   afterEach(() => fixture?.cleanup());
 
-  it('preserves agent commit SHAs in target branch history (provenance contract)', () => {
+  it('preserves agent commit SHAs in target branch history (provenance contract)', async () => {
     fixture = makeRepo('trunk');
 
     // Spawn an agent worktree.
-    const wt = createAgentWorktree('T1587', fixture.root);
+    const wt = await createAgentWorktree('T1587', fixture.root);
     expect(existsSync(wt.path)).toBe(true);
 
     // Configure git identity inside the worktree.
@@ -193,9 +189,9 @@ describe('completeAgentWorktreeViaMerge (ADR-062)', () => {
     expect(grepShas.length).toBeGreaterThanOrEqual(3);
   });
 
-  it('does not hardcode `main` — works against an arbitrary target branch', () => {
+  it('does not hardcode `main` — works against an arbitrary target branch', async () => {
     fixture = makeRepo('develop');
-    const wt = createAgentWorktree('T1587b', fixture.root);
+    const wt = await createAgentWorktree('T1587b', fixture.root);
     gitAt(wt.path, 'config', 'user.email', 'agent@example.com');
     gitAt(wt.path, 'config', 'user.name', 'Agent');
     gitAt(wt.path, 'config', 'commit.gpgsign', 'false');
@@ -217,9 +213,9 @@ describe('completeAgentWorktreeViaMerge (ADR-062)', () => {
     expect(headBranch).toBe('develop');
   });
 
-  it('returns merged: true with empty mergeCommit when no commits ahead', () => {
+  it('returns merged: true with empty mergeCommit when no commits ahead', async () => {
     fixture = makeRepo('trunk');
-    const wt = createAgentWorktree('T1587c', fixture.root);
+    const wt = await createAgentWorktree('T1587c', fixture.root);
     // No commits in worktree — branch is at parity with trunk.
 
     const result = completeAgentWorktreeViaMerge('T1587c', fixture.root, {
@@ -317,9 +313,9 @@ describe('completeAgentWorktreeViaMerge — nothing to integrate (T12153)', () =
   });
 
   it('does NOT claim nothingToIntegrate when a task branch DOES exist', () => {
-    // The dangerous inverse: suppressing a genuine integration failure would
-    // be worse than the noise this change removes. A task branch that exists
-    // must still go through the real integration path.
+    // A task branch that exists is never reported as "nothing to integrate".
+    // T14053: one CLEO did not provision is skipped as not provisioned, and
+    // never merged.
     fixture = makeRepo('main');
     const git = (...args: string[]): string =>
       execFileSync('git', args, {
@@ -331,6 +327,8 @@ describe('completeAgentWorktreeViaMerge — nothing to integrate (T12153)', () =
 
     const result = completeAgentWorktreeViaMerge('T9999003', fixture.root);
     expect(result.nothingToIntegrate).toBeUndefined();
+    expect(result.notProvisioned).toBe(true);
+    expect(result.merged).toBe(false);
   });
 
   it('is not a git repo → still an error, not nothingToIntegrate', () => {

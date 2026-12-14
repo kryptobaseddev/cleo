@@ -15,7 +15,9 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type * as DescribeOperation from '@cleocode/core/dispatch/describe-operation';
-import { hooks } from '@cleocode/core/hooks/registry';
+import { hooks, RESPONSE_HOOK_BUDGET_MS } from '@cleocode/core/hooks/registry';
+import type { HookDispatchOutcome } from '@cleocode/core/hooks/types';
+import { pushWarning } from '@cleocode/core/output';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { trackBackgroundOp } from '@cleocode/core/store/background-ops';
 import type { GatewayHandler } from '@cleocode/runtime/gateway/dispatch';
@@ -42,14 +44,39 @@ import { createTelemetry } from '../middleware/telemetry.js';
 import { createWriteActor } from '../middleware/write-actor.js';
 import type { DispatchRequest, DispatchResponse, Gateway } from '../types.js';
 
-// Reverse mapping from string error codes to numeric exit codes.
-// Used when dispatch handlers return string error codes without exitCode.
-const ERROR_CODE_TO_EXIT: Record<string, number> = {
+/** Track optional hook work without delaying the command's response. */
+function trackDeferredHook(work: Promise<void>): void {
+  void trackBackgroundOp(work, undefined, { kind: 'best-effort' });
+}
+
+/** A hook dispatch that failed outright deferred nothing it can report. */
+const NO_HOOK_DEFERRAL: HookDispatchOutcome = { deferred: [] };
+
+/**
+ * Tell the caller, in `meta.warnings`, which work-capture handlers did not
+ * finish before the response (T14553). Their observations were spooled and
+ * are written by a later capture; nothing was dropped.
+ */
+function reportDeferredHooks(...outcomes: readonly HookDispatchOutcome[]): void {
+  const deferred = outcomes.flatMap((outcome) => outcome.deferred);
+  if (deferred.length === 0) return;
+  pushWarning({
+    // @sync-invariant none:input-shape the warning only reports a deferred observation; the command already ran and nothing is rejected
+    code: 'W_WORK_CAPTURE_DEFERRED',
+    message:
+      `work capture deferred (${deferred.join(', ')}): the brain writer lease stayed held past ` +
+      `the ${RESPONSE_HOOK_BUDGET_MS} ms response budget; the observation is spooled and lands on a later capture.`,
+  });
+}
+
+/** Canonical CLI exit codes for engine failures without an explicit numeric exit code. */
+export const ERROR_CODE_TO_EXIT: Readonly<Record<string, number>> = {
   E_NOT_FOUND: 4,
   E_INVALID_INPUT: 2,
   E_FILE_ERROR: 3,
   E_DEPENDENCY: 5,
   E_VALIDATION: 6,
+  E_GATE_RUN_FAILED: 6, // Typed acceptance failures use ExitCode.VALIDATION_ERROR.
   E_RETRYABLE: 7,
   E_CONFIG_ERROR: 8,
   E_PROJECT_MOVED: 9,
@@ -67,7 +94,10 @@ const ERROR_CODE_TO_EXIT: Record<string, number> = {
   E_SESSION_UNBOUND: 24,
   E_WORKTREE_LOCKED: 25,
   E_TASK_RENAMED: 26,
+  E_GATE_ADMISSION_REFUSED: 28, // ExitCode.GATE_ADMISSION_REFUSED (T14536)
   E_TWIN_COLLAPSE_FAILED: 55,
+  E_OBSERVE_NOT_STORED: 110, // ExitCode.OBSERVE_NOT_STORED (T13949)
+  E_NEXUS_INDEX_STALE: 111, // ExitCode.NEXUS_INDEX_STALE (T14008)
   E_SESSION_EXISTS: 30,
   E_SESSION_NOT_FOUND: 31,
   E_SCOPE_CONFLICT: 32,
@@ -277,19 +307,32 @@ export async function lookupCliSession(): Promise<string | null> {
 }
 
 /**
- * Session heartbeat for the CLI (T12502 · T12540): after a bound session's
- * mutation succeeds, refresh its `lastActivity` (at most once a minute) and
- * renew every claim lease it holds in the current project — one best-effort
- * beat, never a second write per command.
+ * Session heartbeat for the CLI (T12502 · T12540 · T14546). After a bound
+ * session's mutation succeeds: refresh its `lastActivity` (at most once a
+ * minute) and renew every claim lease it holds in the current project — one
+ * best-effort beat, never a second write per command. Before a bound session's
+ * read: renew only a lease whose time is half gone, so a worker that waited on
+ * CI or a review round reads its claim as live.
  *
- * @param _req - The mutation that just succeeded.
+ * @param req - The mutation that just succeeded, or the read about to run.
  * @param sessionId - The bound session that made it.
  * @task T12502
  * @task T12540
+ * @task T14546
  */
-export async function heartbeatCliSession(_req: DispatchRequest, sessionId: string): Promise<void> {
+export async function heartbeatCliSession(req: DispatchRequest, sessionId: string): Promise<void> {
+  const projectRoot = getProjectRoot();
+  if (req.gateway === 'query') {
+    // The probe lives in a module every call already loads; the renewal is
+    // loaded only for the rare read that finds a stale lease (gate 39).
+    const { sessionHoldsStaleClaim } = await import('@cleocode/core/store/session-store');
+    if (!(await sessionHoldsStaleClaim(sessionId, projectRoot))) return;
+    const { renewStaleSessionClaims } = await import('@cleocode/core/task-work/claims');
+    await renewStaleSessionClaims(projectRoot, sessionId);
+    return;
+  }
   const { heartbeatProjectSession } = await import('@cleocode/core/task-work/claims');
-  await heartbeatProjectSession(getProjectRoot(), sessionId);
+  await heartbeatProjectSession(projectRoot, sessionId);
 }
 
 /**
@@ -336,7 +379,7 @@ export function createCliDispatcher(): Dispatcher {
       createStoreWriteGuard(() => getProjectRoot()),
       createSessionResolver(lookupCliSession, warnUnboundMutation), // T4959: session identity first; T12500: warn when unbound
       createWriteActor(), // T13229: local write frames record the command as actor.op
-      createClaimHeartbeat(heartbeatCliSession), // T12502 · T12540: a bound session's mutation refreshes lastActivity + renews its leases
+      createClaimHeartbeat(heartbeatCliSession), // T12502 · T12540 · T14546: a bound session's mutation refreshes lastActivity + renews its leases; its read renews a stale lease
       createSanitizer(() => getProjectRoot()),
       createFieldFilter(),
       // T9922 (Saga T9855 / E8.3): MVI record projection default for read ops.
@@ -460,26 +503,47 @@ export async function dispatchFromCli(
   // so introspection works with no DB or active session.
   if (maybeEmitDescribe(gateway, domain, operation, outputOpts)) return;
 
+  if (gateway === 'query' && domain === 'admin' && operation === 'health') {
+    const { assertDoctorStoreIntegrity } = await import('@cleocode/core/store/open-cleo-db.js');
+    try {
+      assertDoctorStoreIntegrity();
+    } catch (error) {
+      if (!(error instanceof Error && 'codeName' in error && error.codeName === 'E_DB_CORRUPT'))
+        throw error;
+      // @sync-invariant none:local-only read-only doctor preflight reports damage before dispatch
+      cliError(
+        error.message,
+        3,
+        { name: 'E_DB_CORRUPT', fix: 'cleo doctor repair-store' },
+        { operation: outputOpts?.operation ?? `${domain}.${operation}` },
+      );
+      process.exitCode = 3;
+      return;
+    }
+  }
+
   await prepareCoreFor(gateway, domain, operation);
   const dispatcher = getCliDispatcher();
   const projectRoot = getProjectRoot();
   const dispatchStart = Date.now();
 
-  // Dispatch PromptSubmit hook (best-effort, not awaited). Tracked, so teardown and
-  // the settle before an error exit wait for it (T13164).
-  void trackBackgroundOp(
-    hooks
-      .dispatch('PromptSubmit', projectRoot, {
+  // Finish work-capture writes before responding, within the response budget;
+  // defer unrelated hooks (T14553).
+  const promptHooks = await hooks
+    .dispatch(
+      'PromptSubmit',
+      projectRoot,
+      {
         timestamp: new Date().toISOString(),
         gateway,
         domain,
         operation,
         source: 'cli',
-      })
-      .catch(() => {
-        /* hook errors are non-fatal */
-      }),
-  );
+      },
+      trackDeferredHook,
+      RESPONSE_HOOK_BUDGET_MS,
+    )
+    .catch(() => NO_HOOK_DEFERRAL); // hook errors are non-fatal
 
   // Spinner is silent on --json/--quiet/non-TTY/NO_COLOR — no branching needed.
   const spinner = createDispatchSpinner(domain, operation);
@@ -500,11 +564,13 @@ export async function dispatchFromCli(
     spinner.stop();
   }
 
-  // Dispatch ResponseComplete hook (best-effort, not awaited). Tracked, so teardown and
-  // the settle before an error exit wait for it (T13164).
-  void trackBackgroundOp(
-    hooks
-      .dispatch('ResponseComplete', projectRoot, {
+  // Finish work-capture writes before responding, within the response budget;
+  // defer unrelated hooks (T14553).
+  const responseHooks = await hooks
+    .dispatch(
+      'ResponseComplete',
+      projectRoot,
+      {
         timestamp: new Date().toISOString(),
         gateway,
         domain,
@@ -512,11 +578,12 @@ export async function dispatchFromCli(
         success: response.success,
         durationMs: Date.now() - dispatchStart,
         errorCode: response.error?.code,
-      })
-      .catch(() => {
-        /* hook errors are non-fatal */
-      }),
-  );
+      },
+      trackDeferredHook,
+      RESPONSE_HOOK_BUDGET_MS,
+    )
+    .catch(() => NO_HOOK_DEFERRAL); // hook errors are non-fatal
+  reportDeferredHooks(promptHooks, responseHooks);
 
   if (response.success) {
     // Records mutations only: a read must not write a portable row (T13106).
@@ -586,6 +653,56 @@ export async function dispatchFromCli(
 }
 
 /**
+ * Report an error response from dispatchRaw() without exiting: the mapped
+ * exit code (e.g. 111 for `E_NEXUS_INDEX_STALE`), `fix` and `alternatives`
+ * reach the envelope, and `process.exitCode` is set (T14008).
+ *
+ * @param response - A failed dispatch response.
+ * @param opts - Operation name, and the code used when the response has none.
+ * @returns The exit code set.
+ */
+export function reportRawError(
+  response: DispatchResponse,
+  opts: { operation: string; fallbackCode?: string },
+): number {
+  const errorCode = response.error?.code ?? opts.fallbackCode ?? 'E_GENERAL';
+  const exitCode = response.error?.exitCode ?? ERROR_CODE_TO_EXIT[errorCode] ?? 1;
+  emitRawError(response, errorCode, exitCode, opts.operation);
+  process.exitCode = exitCode;
+  return exitCode;
+}
+
+/** The shared error envelope for a failed dispatchRaw() response. */
+function emitRawError(
+  response: DispatchResponse,
+  errorCode: string,
+  exitCode: number,
+  operation: string,
+): void {
+  cliError(
+    response.error?.message ?? 'Unknown error',
+    exitCode,
+    {
+      name: errorCode,
+      details: response.error?.details,
+      fix: response.error?.fix,
+      alternatives: response.error?.alternatives,
+    },
+    {
+      operation,
+      requestId: response.meta.requestId,
+      duration_ms: response.meta.duration_ms,
+      timestamp: response.meta.timestamp,
+      ...(response.meta.sessionId ? { sessionId: response.meta.sessionId } : {}),
+      ...(response.meta.originSessionId ? { originSessionId: response.meta.originSessionId } : {}),
+      ...(response.meta.executionSessionId
+        ? { executionSessionId: response.meta.executionSessionId }
+        : {}),
+    },
+  );
+}
+
+/**
  * Handle an error response from dispatchRaw().
  *
  * Calls cliError() and process.exit() when the response indicates failure.
@@ -598,27 +715,7 @@ export function handleRawError(
   if (response.success) return;
   const errorCode = response.error?.code ?? 'E_GENERAL';
   const exitCode = response.error?.exitCode ?? ERROR_CODE_TO_EXIT[errorCode] ?? 1;
-  cliError(
-    response.error?.message ?? 'Unknown error',
-    exitCode,
-    {
-      name: errorCode,
-      details: response.error?.details,
-      fix: response.error?.fix,
-      alternatives: response.error?.alternatives,
-    },
-    {
-      operation: _opts.operation,
-      requestId: response.meta.requestId,
-      duration_ms: response.meta.duration_ms,
-      timestamp: response.meta.timestamp,
-      ...(response.meta.sessionId ? { sessionId: response.meta.sessionId } : {}),
-      ...(response.meta.originSessionId ? { originSessionId: response.meta.originSessionId } : {}),
-      ...(response.meta.executionSessionId
-        ? { executionSessionId: response.meta.executionSessionId }
-        : {}),
-    },
-  );
+  emitRawError(response, errorCode, exitCode, _opts.operation);
   process.exit(exitCode);
 }
 
@@ -639,21 +736,23 @@ export async function dispatchRaw(
   const projectRoot = getProjectRoot();
   const dispatchStart = Date.now();
 
-  // Dispatch PromptSubmit hook (best-effort, not awaited). Tracked, so teardown and
-  // the settle before an error exit wait for it (T13164).
-  void trackBackgroundOp(
-    hooks
-      .dispatch('PromptSubmit', projectRoot, {
+  // Finish work-capture writes before responding, within the response budget;
+  // defer unrelated hooks (T14553).
+  const promptHooks = await hooks
+    .dispatch(
+      'PromptSubmit',
+      projectRoot,
+      {
         timestamp: new Date().toISOString(),
         gateway,
         domain,
         operation,
         source: 'cli',
-      })
-      .catch(() => {
-        /* hook errors are non-fatal */
-      }),
-  );
+      },
+      trackDeferredHook,
+      RESPONSE_HOOK_BUDGET_MS,
+    )
+    .catch(() => NO_HOOK_DEFERRAL); // hook errors are non-fatal
 
   const spinner = createDispatchSpinner(domain, operation);
   spinner.start();
@@ -673,11 +772,13 @@ export async function dispatchRaw(
     spinner.stop();
   }
 
-  // Dispatch ResponseComplete hook (best-effort, not awaited). Tracked, so teardown and
-  // the settle before an error exit wait for it (T13164).
-  void trackBackgroundOp(
-    hooks
-      .dispatch('ResponseComplete', projectRoot, {
+  // Finish work-capture writes before responding, within the response budget;
+  // defer unrelated hooks (T14553).
+  const responseHooks = await hooks
+    .dispatch(
+      'ResponseComplete',
+      projectRoot,
+      {
         timestamp: new Date().toISOString(),
         gateway,
         domain,
@@ -685,11 +786,12 @@ export async function dispatchRaw(
         success: response.success,
         durationMs: Date.now() - dispatchStart,
         errorCode: response.error?.code,
-      })
-      .catch(() => {
-        /* hook errors are non-fatal */
-      }),
-  );
+      },
+      trackDeferredHook,
+      RESPONSE_HOOK_BUDGET_MS,
+    )
+    .catch(() => NO_HOOK_DEFERRAL); // hook errors are non-fatal
+  reportDeferredHooks(promptHooks, responseHooks);
 
   // T13164: a caller may hand a failure to handleRawError, which exits at once;
   // settle best-effort writes first. Bounded, and it closes nothing, so a
