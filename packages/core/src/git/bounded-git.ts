@@ -37,8 +37,8 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { devNull } from 'node:os';
-import { killProcessGroup } from '../resources/safe-signal.js';
 import { registerTeardownAbort } from '../teardown-signal.js';
 import { discoveryEnv } from './work-tree.js';
 
@@ -224,6 +224,23 @@ const live = new Map<number, ChildProcess>();
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 const signalHandlers = new Map<NodeJS.Signals, () => void>();
 
+// Loaded synchronously on first use, not imported statically (T14907): a static import adds a
+// module to the nexus-status startup graph, which is exactly at its budget. The exit handler
+// needs the guard synchronously, so it is required through createRequire; every bounded git
+// call loads it when it starts, so by the time a kill runs it is cached.
+const requireModule = createRequire(import.meta.url);
+let safeSignalModule: typeof import('../resources/safe-signal.js') | undefined;
+function loadSafeSignal(): typeof import('../resources/safe-signal.js') {
+  if (!safeSignalModule) {
+    // Source runs under vitest (.ts beside this file); the build emits .js.
+    const source = import.meta.url.endsWith('.ts');
+    safeSignalModule = requireModule(
+      source ? '../resources/safe-signal.ts' : '../resources/safe-signal.js',
+    ) as typeof import('../resources/safe-signal.js');
+  }
+  return safeSignalModule;
+}
+
 /**
  * Kill one child's whole tree. `sync` is required inside an `exit` handler. A pid that is not a
  * safe group leader (0, 1, ours, our group) is refused (T14907). Exported for tests.
@@ -237,7 +254,7 @@ export function killTree(child: ChildProcess, sync: boolean): void {
       if (sync) spawnSync('taskkill', args, { stdio: 'ignore', windowsHide: true });
       else spawn('taskkill', args, { stdio: 'ignore', windowsHide: true }).unref();
     } else {
-      killProcessGroup(pid, 'SIGKILL');
+      loadSafeSignal().killProcessGroup(pid, 'SIGKILL');
     }
   } catch {
     // Already gone.
@@ -294,6 +311,13 @@ function uninstallHooks(): void {
 function track(child: ChildProcess): void {
   if (child.pid === undefined) return;
   live.set(child.pid, child);
+  if (process.platform !== 'win32') {
+    try {
+      loadSafeSignal();
+    } catch {
+      // retried at kill time
+    }
+  }
   installHooks();
 }
 
