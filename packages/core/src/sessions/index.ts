@@ -584,6 +584,22 @@ export async function resumeSession(
 }
 
 /**
+ * The row limit a session list applies (T14888): undefined (no limit) for an
+ * absent, 0 or non-numeric limit, and at least 1 otherwise. SQLite reads a
+ * negative LIMIT as "no limit", so ?limit=-1 from an HTTP caller used to list
+ * the whole table.
+ *
+ * @param limit - The limit a caller passed.
+ * @returns A whole number of at least 1, or undefined for no limit.
+ * @task T14888
+ */
+export function normalizeSessionListLimit(limit: number | null | undefined): number | undefined {
+  if (typeof limit !== 'number' || Number.isNaN(limit) || limit === 0) return undefined;
+  if (limit === Number.POSITIVE_INFINITY) return undefined;
+  return Math.max(1, Math.floor(limit));
+}
+
+/**
  * List sessions with optional filtering.
  * Normalized Core signature: (projectRoot, params) → Result.
  * @task T1450
@@ -593,20 +609,18 @@ export async function listSessions(
   params: SessionListParams,
 ): Promise<Session[]> {
   const accessor = await getTaskAccessor(projectRoot);
-  // T14853/T14860: narrow, order and limit in SQL. A whole-table read
+  // T14853/T14860/T14888: narrow, order and limit in SQL. A whole-table read
   // materialises every session's debrief and handoff JSON and exhausted the
-  // heap on large stores; with a limit only the newest rows are ever read.
+  // heap on large stores; with a limit only the newest rows are ever read, and
+  // an unlimited read is still ordered by the store (newest first, ties by id
+  // descending), never sorted here.
+  const limit = normalizeSessionListLimit(params.limit);
   const filter: SessionLoadFilter = {
     ...(params.status ? { status: params.status as Session['status'] } : {}),
-    ...(params.limit ? { newestStarted: { limit: params.limit } } : {}),
+    newestStarted: limit === undefined ? {} : { limit },
   };
   const sessions = (await accessor.loadSessions(filter)).filter(
     (s: Session) => !params.status || s.status === params.status,
-  );
-
-  // Most recent first: SQL already ordered a limited read, an unlimited one is sorted here.
-  sessions.sort(
-    (a: Session, b: Session) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
   );
 
   // Attach _next progressive disclosure directives to each session

@@ -146,6 +146,14 @@ function toEngineError<T>(
 /** Default limit for sessionList when none is provided. */
 const SESSION_LIST_DEFAULT_LIMIT = 10;
 
+/**
+ * A page larger than this is read without each session's debrief and handoff
+ * blobs (T14888). `--limit 0` used to load every blob and died building a
+ * multi-gigabyte JSON string ("Invalid string length"); the blobs stay on
+ * `session show`. A page this small or smaller is returned in full, as before.
+ */
+const SESSION_LIST_LEAN_ABOVE = 50;
+
 // sessionStatus lives in `./status-op.js`, a leaf: this module loads the
 // sessions barrel and task-work (hook registrations), which `cleo session
 // status` does not need (T13126).
@@ -220,7 +228,7 @@ export async function sessionList(
     sessions: Session[];
     total: number;
     filtered: number;
-    _meta: { truncated: boolean; total: number };
+    _meta: { truncated: boolean; total: number; lean?: true };
   }>
 > {
   try {
@@ -252,10 +260,16 @@ export async function sessionList(
           ? requested
           : SESSION_LIST_DEFAULT_LIMIT;
     const offset = typeof params?.offset === 'number' && params.offset > 0 ? params.offset : 0;
+    // T14888: a big page (limit 0, or a limit past the threshold) leaves the blobs out.
+    const lean = Math.min(limit, filtered) > SESSION_LIST_LEAN_ABOVE;
     const pageSessions =
       filtered === 0
         ? []
-        : await accessor.loadSessions({ ...rowFilter, newestStarted: { limit, offset } });
+        : await accessor.loadSessions({
+            ...rowFilter,
+            newestStarted: { limit, offset },
+            ...(lean ? { lean: true } : {}),
+          });
     const page: LAFSPage =
       filtered === 0 ? { mode: 'none' } : createPage({ total: filtered, limit, offset });
     const truncated = filtered !== pageSessions.length || offset > 0;
@@ -266,7 +280,7 @@ export async function sessionList(
         sessions: pageSessions,
         total,
         filtered,
-        _meta: { truncated, total: filtered },
+        _meta: { truncated, total: filtered, ...(lean ? { lean: true as const } : {}) },
       },
       page,
     };
