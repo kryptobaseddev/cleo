@@ -886,8 +886,10 @@ export type {
   InferredProvenance,
   KnowledgeGraph,
   NexusAnswerFreshness,
+  NexusBackgroundRefresh,
   NexusNodeInsertRow,
   NexusRelationInsertRow,
+  NexusStaleAnswer,
   ProcessNode,
   SymbolIndex,
 } from './graph.js';

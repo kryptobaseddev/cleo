@@ -1,10 +1,13 @@
 /**
- * Index-sensitive nexus answers carry `data.freshness` and are refused with
- * E_NEXUS_INDEX_STALE when the index trails the base branch by more than
- * `nexus.freshness.maxCommitsBehind` (default 50), or when the target is
- * missing from a stale index (T14008, T13922).
+ * Index-sensitive nexus answers carry `data.freshness`. An index trailing HEAD
+ * by more than `nexus.freshness.maxCommitsBehind` (default 50) answers with the
+ * facts in `freshness.staleAnswer` and one background refresh; it is refused
+ * with E_NEXUS_INDEX_STALE only under `requireFresh` (T14868; T14008 refused
+ * unconditionally). A target missing from a stale index is a retryable
+ * not-found (T13922, T14868).
  *
  * @task T14008
+ * @task T14868
  */
 
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -13,8 +16,9 @@ import { join } from 'node:path';
 import type { GraphIndexFreshness } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { mockAssess, mockContext, root } = vi.hoisted(() => ({
+const { mockAssess, mockBackground, mockContext, root } = vi.hoisted(() => ({
   mockAssess: vi.fn(),
+  mockBackground: vi.fn(),
   mockContext: vi.fn(),
   root: { path: '' },
 }));
@@ -22,6 +26,7 @@ const { mockAssess, mockContext, root } = vi.hoisted(() => ({
 vi.mock('@cleocode/core/nexus/freshness', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@cleocode/core/nexus/freshness')>()),
   assessNexusFreshnessForQuery: mockAssess,
+  startBackgroundNexusRefresh: mockBackground,
 }));
 vi.mock('@cleocode/core/nexus/context', () => ({ nexusContext: mockContext }));
 vi.mock('@cleocode/core/nexus/registry.js', () => ({
@@ -75,6 +80,8 @@ beforeEach(() => {
   handler = new NexusHandler();
   mockAssess.mockReset();
   mockContext.mockReset();
+  mockBackground.mockReset();
+  mockBackground.mockResolvedValue({ started: true, pid: 4242, reason: 'started' });
   delete process.env['CLEO_NEXUS_ALLOW_STALE'];
 });
 
@@ -83,12 +90,37 @@ afterEach(() => {
   rmSync(root.path, { recursive: true, force: true });
 });
 
-describe('stale nexus answers (T14008)', () => {
-  it('refuses an index past the threshold, naming the reindex command, without answering', async () => {
+describe('stale nexus answers (T14008 · T14868)', () => {
+  it('answers an index past the threshold with the facts and one background refresh (T14868)', async () => {
     mockAssess.mockResolvedValue(assessment(3239));
     mockContext.mockResolvedValue(found);
 
     const result = await handler.query('context', { symbol: 'alpha', projectId: 'proj' });
+
+    expect(result.success).toBe(true);
+    expect(mockBackground).toHaveBeenCalledTimes(1);
+    expect(result.data).toMatchObject({
+      matchCount: 1,
+      freshness: {
+        commitsBehindHead: 3239,
+        staleAnswer: {
+          maxCommitsBehind: 50,
+          staleFileCount: 3,
+          backgroundRefresh: { started: true, pid: 4242 },
+        },
+      },
+    });
+  });
+
+  it('refuses an index past the threshold under requireFresh, naming the reindex command', async () => {
+    mockAssess.mockResolvedValue(assessment(3239));
+    mockContext.mockResolvedValue(found);
+
+    const result = await handler.query('context', {
+      symbol: 'alpha',
+      projectId: 'proj',
+      requireFresh: true,
+    });
 
     expect(result.success).toBe(false);
     expect(result.error?.code).toBe('E_NEXUS_INDEX_STALE');
@@ -112,7 +144,7 @@ describe('stale nexus answers (T14008)', () => {
 
     for (const result of [viaParam, viaEnv]) {
       expect(result.success).toBe(true);
-      expect((result.data as { freshness: unknown }).freshness).toEqual({
+      expect((result.data as { freshness: unknown }).freshness).toMatchObject({
         status: 'stale',
         indexedRevision: '8ad8b52',
         baseRef: 'origin/main',
@@ -159,12 +191,22 @@ describe('stale nexus answers (T14008)', () => {
     expect(result.data).toMatchObject({ matchCount: 1, freshness: { commitsBehind: 10 } });
   });
 
-  it('refuses a symbol missing from a stale index, but not from a fresh one', async () => {
+  it('a symbol missing from a stale index is a retryable not-found, a fresh one a genuine no-match', async () => {
     mockContext.mockResolvedValue(none);
     mockAssess.mockResolvedValue(assessment(10));
     const stale = await handler.query('context', { symbol: 'newSymbol', projectId: 'proj' });
-    expect(stale.error?.code).toBe('E_NEXUS_INDEX_STALE');
+    expect(mockAssess.mock.calls[1]?.[1]).toMatchObject({ force: true });
+    expect(stale.success).toBe(false);
+    expect(stale.error?.code).toBe('E_NOT_FOUND');
     expect(stale.error?.message).toContain('missing from an index that is stale for this checkout');
+    expect(stale.error?.details).toMatchObject({ retryable: true });
+    // Under requireFresh it is still refused as stale.
+    const strict = await handler.query('context', {
+      symbol: 'newSymbol',
+      projectId: 'proj',
+      requireFresh: true,
+    });
+    expect(strict.error?.code).toBe('E_NEXUS_INDEX_STALE');
 
     // Fresh for this checkout, though its branch is far behind main: a genuine no-match.
     mockAssess.mockResolvedValue(assessment(0, 'fresh', 3239));
