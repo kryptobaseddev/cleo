@@ -351,7 +351,8 @@ export function extractInlineFilters(options: FindTasksOptions): FindTasksOption
  */
 export function bareTaskId(query: string | undefined): string | undefined {
   const m = /^\s*T?(\d+)\s*$/i.exec(query ?? '');
-  return m ? 'T' + m[1] : undefined;
+  // Leading zeros do not name a different task: 0852 and T0852 mean T852 (T14862 review).
+  return m ? 'T' + m[1].replace(/^0+(?=\d)/, '') : undefined;
 }
 
 /**
@@ -471,7 +472,9 @@ export async function findTasks(
           kind: 'id',
           fields: ['id'],
           terms: [idQuery],
-          reason: 'Case-insensitive ID equality, prefix, or substring',
+          reason: options.id
+            ? 'Case-insensitive ID equality, prefix, or substring'
+            : 'Exact task ID (the query is a bare id)',
         },
         score:
           t.id.toUpperCase() === idQuery ? 100 : t.id.toUpperCase().startsWith(idQuery) ? 80 : 50,

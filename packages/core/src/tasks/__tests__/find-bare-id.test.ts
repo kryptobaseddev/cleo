@@ -17,6 +17,9 @@ describe('bareTaskId', () => {
     expect(bareTaskId('T123')).toBe('T123');
     expect(bareTaskId(' t123 ')).toBe('T123');
     expect(bareTaskId('123')).toBe('T123');
+    expect(bareTaskId('0852')).toBe('T852');
+    expect(bareTaskId('T0852')).toBe('T852');
+    expect(bareTaskId('0')).toBe('T0');
     for (const q of ['', undefined, 'T', 'T12a', 'auth', 'T12 T13', 'T-12']) {
       expect(bareTaskId(q)).toBeUndefined();
     }
@@ -47,6 +50,13 @@ describe('findTasks with a bare id', () => {
         createdAt: now,
       },
       {
+        id: 'T900',
+        title: 'An archived task',
+        status: 'archived',
+        priority: 'low',
+        createdAt: now,
+      },
+      {
         id: 'T10',
         title: 'Mentions T852 in the title',
         status: 'pending',
@@ -64,11 +74,30 @@ describe('findTasks with a bare id', () => {
     'T852',
     't852',
     '852',
+    '0852',
+    'T0852',
   ])('find %s returns exactly that task as an id match', async (query) => {
     const res = await findTasks({ query }, env.tempDir, accessor);
     expect(res.results.map((r) => r.id)).toEqual(['T852']);
     expect(res.searchType).toBe('id');
     expect(res.results[0]?.match?.kind).toBe('id');
+  });
+
+  it('an exact bare-id hit carries its own match reason, not the --id prefix one', async () => {
+    const res = await findTasks({ query: '852' }, env.tempDir, accessor);
+    expect(res.results[0]?.match?.reason).toBe('Exact task ID (the query is a bare id)');
+    const byId = await findTasks({ id: 'T852' }, env.tempDir, accessor);
+    expect(byId.results[0]?.match?.reason).toBe(
+      'Case-insensitive ID equality, prefix, or substring',
+    );
+  });
+
+  it('an archived task is found by bare id only when the archive is included', async () => {
+    const hidden = await findTasks({ query: 'T900' }, env.tempDir, accessor);
+    expect(hidden.results.map((r) => r.id)).not.toContain('T900');
+    const shown = await findTasks({ query: '900', includeArchive: true }, env.tempDir, accessor);
+    expect(shown.results.map((r) => r.id)).toEqual(['T900']);
+    expect(shown.searchType).toBe('id');
   });
 
   it('a bare id that names no task is an ordinary text search, as before', async () => {
