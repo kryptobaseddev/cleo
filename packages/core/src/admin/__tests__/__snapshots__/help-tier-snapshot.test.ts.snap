@@ -74,6 +74,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
       "saga.list",
       "saga.members",
       "saga.rollup",
+      "claim.show",
     ],
   },
   "tools": {
@@ -87,7 +88,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — operation count snapshot > tier-0-operationCount 1`] = `44`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — operation count snapshot > tier-0-operationCount 1`] = `45`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — verbose operations snapshot (cost-hint surface) > tier-0-verboseOperations 1`] = `
 [
@@ -314,6 +315,13 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
     "domain": "tasks",
     "gateway": "mutate",
     "operation": "claim",
+  },
+  {
+    "costHint": "minimal",
+    "description": "tasks.claim.show (query) — read the lease on a task (holder session and agent, expiry, live or expired) without changing anything",
+    "domain": "tasks",
+    "gateway": "query",
+    "operation": "claim.show",
   },
   {
     "costHint": "minimal",
@@ -833,6 +841,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "saga.members",
       "saga.rollup",
       "sync.links",
+      "claim.show",
       "context",
     ],
   },
@@ -880,7 +889,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `341`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `342`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — domain-grouped operations snapshot > tier-2-groupedOperations 1`] = `
 {
@@ -1453,6 +1462,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "saga.members",
       "saga.rollup",
       "sync.links",
+      "claim.show",
       "context",
     ],
   },
@@ -1518,4 +1528,4 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `466`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `467`;

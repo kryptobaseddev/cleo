@@ -367,6 +367,7 @@ stop and report that holder to your orchestrator.
 
 ```bash
 cleo claim T1234 --renew        # extend your lease, or revive your own expired one
+cleo claim show T1234          # read-only: holder, expiry, live or expired, heldByCaller (also: claim status)
 cleo start T1234 --take-over    # holder's lease EXPIRED (audited)
 cleo start T1234 --force-claim  # holder is LIVE: only with a clear reason (audited)
 ```
