@@ -25,6 +25,13 @@ export interface MergeSweepSpawnOptions {
   readonly command: string;
   /** Refresh only this PR (a recorded verdict or request); unset sweeps every PR (the lazy start). */
   readonly prNumber?: number;
+  /**
+   * With `prNumber`: start at most one refresh of that PR per interval in this process.
+   * A call inside the interval starts nothing now and schedules one trailing refresh at
+   * the interval's end, so the last verdict is still reflected. For remote callers
+   * (MCP, cleo-rpc), who must not start a detached child per call.
+   */
+  readonly minIntervalMs?: number;
   /** Override for tests. */
   readonly deps?: {
     readonly spawnChild: (args: string[], cwd: string, env: NodeJS.ProcessEnv) => void;
@@ -34,6 +41,11 @@ export interface MergeSweepSpawnOptions {
     readonly script: string;
   };
 }
+
+/** When this process last started a refresh of each `root#pr`, for `minIntervalMs`. */
+const lastRefreshStart = new Map<string, number>();
+/** The trailing refresh already scheduled for each `root#pr`. */
+const trailingRefresh = new Set<string>();
 
 /**
  * Start the detached merge sweep for a project, when it applies. Never throws.
@@ -67,6 +79,30 @@ export async function startMergeSweep(
       return { started: false, reason: 'blocked for a worktree build' };
     if (opts.throttled && !claimMergeSweep(root))
       return { started: false, reason: 'swept within the last 5 minutes' };
+    if (opts.minIntervalMs !== undefined && opts.prNumber !== undefined) {
+      const key = root + '#' + String(opts.prNumber);
+      const now = Date.now();
+      const last = lastRefreshStart.get(key);
+      if (last !== undefined && now - last < opts.minIntervalMs) {
+        if (!trailingRefresh.has(key)) {
+          trailingRefresh.add(key);
+          const timer = setTimeout(
+            () => {
+              trailingRefresh.delete(key);
+              void startMergeSweep(root, { ...opts, minIntervalMs: undefined });
+              lastRefreshStart.set(key, Date.now());
+            },
+            opts.minIntervalMs - (now - last),
+          );
+          timer.unref?.();
+        }
+        return {
+          started: false,
+          reason: 'refreshed within the last ' + opts.minIntervalMs + ' ms',
+        };
+      }
+      lastRefreshStart.set(key, now);
+    }
     const args = [
       opts.deps?.script ?? process.argv[1] ?? '',
       'done',

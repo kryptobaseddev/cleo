@@ -9,7 +9,7 @@ metadata:
     - packages/cleo/src/cli/commands/session.ts
     - packages/cleo/src/cli/commands/focus.ts
     - packages/cleo/src/cli/commands/sticky.ts
-  lastReviewed: 2026-12-06
+  lastReviewed: 2026-12-13
   stability: stable
 ---
 

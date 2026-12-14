@@ -856,6 +856,10 @@ export interface NexusImpactParams {
   depth?: number;
   /** `--no-refresh` (T13523): answer from the index as it stands. */
   noRefresh?: boolean;
+  /** `--allow-stale` (T14008): answer from a stale index without requiring a refresh. */
+  allowStale?: boolean;
+  /** `--require-fresh` (T14868): refuse with `E_NEXUS_INDEX_STALE` rather than answer from a stale index. */
+  requireFresh?: boolean;
   /** `--coverage-detail` (T14365): return every coverage reason instead of a bounded sample. */
   coverageDetail?: boolean;
 }
@@ -1199,6 +1203,10 @@ export interface NexusContextParams {
   content?: boolean;
   /** `--no-refresh` (T13523): answer from the index as it stands. */
   noRefresh?: boolean;
+  /** `--allow-stale` (T14008): answer from a stale index without requiring a refresh. */
+  allowStale?: boolean;
+  /** `--require-fresh` (T14868): refuse with `E_NEXUS_INDEX_STALE` rather than answer from a stale index. */
+  requireFresh?: boolean;
 }
 /** A single caller or callee relationship from `nexus.context`. */
 export interface NexusContextRelation {

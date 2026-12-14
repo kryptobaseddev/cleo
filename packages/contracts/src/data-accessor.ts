@@ -707,10 +707,15 @@ export interface SessionLoadFilter {
   excludeStatus?: SessionStatus;
   /**
    * Order by startedAt then id, newest first, skip offset rows and return at
-   * most limit rows (T14860). The ordering and the window run in SQL, so a
+   * most limit rows (T14860); without a limit, every matching row in that order. The ordering and the window run in SQL, so a
    * list of the newest sessions never materialises the whole table.
    */
-  newestStarted?: { limit: number; offset?: number };
+  newestStarted?: { limit?: number; offset?: number };
+  /**
+   * With newestStarted: leave the debrief and handoff blobs out of each row
+   * (read back as null), so a list of thousands of sessions stays small (T14888).
+   */
+  lean?: boolean;
 }
 
 /**

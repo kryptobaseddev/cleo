@@ -2,7 +2,7 @@
  * @task T14777
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +11,7 @@ import {
   parseGhPrTsv,
   parseUnsavedIgnore,
   scanUnsaved,
+  sweepUnsavedProjects,
   UnsavedScanError,
   unpushedSaveCommand,
   writeUnsavedSnapshot,
@@ -316,5 +317,84 @@ describe('scanUnsaved on the Axiom fixtures (T14777)', () => {
       ]),
     );
     expect(refs).toHaveLength(2);
+  });
+});
+
+describe('scanUnsaved review nits (#3092 follow-up, T14777)', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('nit 1: a failure of only git worktree list throws instead of dropping every worktree', () => {
+    const wt = join(base, 'wt-dirty-nit');
+    git(repo, 'worktree', 'add', '-q', '-b', 'task/dirty-nit', wt, 'main');
+    writeFileSync(join(wt, 'wip.txt'), 'wip\n');
+    expect(scanUnsaved(repo, { prs: [] }).rows.some((r) => r.kind === 'dirty-worktree')).toBe(true);
+    const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const bin = join(base, 'shim-bin');
+    mkdirSync(bin);
+    const shim = join(bin, 'git');
+    writeFileSync(
+      shim,
+      '#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = worktree ]; then echo "shim: worktree list refused" >&2; exit 128; fi\ndone\nexec ' +
+        realGit +
+        ' "$@"\n',
+    );
+    chmodSync(shim, 0o755);
+    vi.stubEnv('PATH', bin + ':' + process.env['PATH']);
+    expect(() => scanUnsaved(repo, { prs: [] })).toThrow(/git worktree list failed/);
+  });
+});
+
+describe('sweepUnsavedProjects (--all-projects keeps the rest, T14777 review nit)', () => {
+  it('nit 2: one failing project is collected and the others are still reported', () => {
+    const good = scanUnsaved(repo, { prs: [] });
+    const plain = mkdtempSync(join(tmpdir(), 'unsaved-plain-nit-'));
+    try {
+      const out = sweepUnsavedProjects([repo, plain, repo], (root) => {
+        if (root === plain) {
+          throw new UnsavedScanError('not a git repository: ' + root, 'pass a git repository');
+        }
+        return scanUnsaved(root, { prs: [] });
+      });
+      expect(out.reports).toHaveLength(2);
+      expect(out.reports[0]?.repo).toBe(good.repo);
+      expect(out.errors).toEqual([
+        { repo: plain, message: 'not a git repository: ' + plain, fix: 'pass a git repository' },
+      ]);
+    } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
+
+  it('nit 2: a partial failure leaves an error entry in the --json snapshot, and a clean sweep leaves none (#3148 nit)', () => {
+    const out = join(tmpdir(), 'unsaved-snap-' + String(process.pid) + '.json');
+    try {
+      const partial = sweepUnsavedProjects(['/nope', repo], (root) => {
+        if (root === '/nope')
+          throw new UnsavedScanError('not a git repository: /nope', 'pass a repo');
+        return scanUnsaved(root, { prs: [] });
+      });
+      writeUnsavedSnapshot(out, partial.reports, partial.errors);
+      const snap = JSON.parse(readFileSync(out, 'utf-8')) as {
+        reports: unknown[];
+        errors?: Array<{ repo: string; message: string; fix: string }>;
+      };
+      expect(snap.reports).toHaveLength(1);
+      expect(snap.errors).toEqual([
+        { repo: '/nope', message: 'not a git repository: /nope', fix: 'pass a repo' },
+      ]);
+      // Every project swept: no errors key, so the v1 shape is unchanged for a complete sweep.
+      writeUnsavedSnapshot(out, partial.reports);
+      expect('errors' in (JSON.parse(readFileSync(out, 'utf-8')) as object)).toBe(false);
+    } finally {
+      rmSync(out, { force: true });
+    }
+  });
+
+  it('nit 2: an unexpected error still propagates', () => {
+    expect(() =>
+      sweepUnsavedProjects([repo], () => {
+        throw new Error('boom');
+      }),
+    ).toThrow('boom');
   });
 });
