@@ -61,6 +61,7 @@ import {
   lockHolds,
   looseMergeDirectives,
   MERGE_CLOSE_AUDIT_ACTION,
+  MERGE_CLOSE_REFRESH_LOG,
   MERGE_SWEEP_INTERVAL_MS,
   MERGE_SWEEP_LOCK_STALE_MS,
   MERGE_SWEEP_MAX_PAGES,
@@ -72,6 +73,7 @@ import {
   mergeSweepSpawnAllowed,
   newestStatus,
   parseMergeDirectives,
+  refreshMergeCloseStatus,
   rewriteMergeDirectives,
   stealStaleLock,
   sweepMergedClosures,
@@ -2806,5 +2808,137 @@ describe('a sweep from the wrong CLEO root posts nothing (T14711)', () => {
     expect(newestStatus(`\n${lines}\n`)).toEqual({ state: 'failure', description: 'newest' });
     expect(newestStatus('')).toBeNull();
     expect(newestStatus('{"description":"no state"}')).toBeNull();
+  });
+});
+
+describe('a cleo/merge-close refresh never skips silently (T14878)', () => {
+  /** The refresh log's lines. */
+  const refreshLog = (): Array<{ at: string; pr: number; command: string; reason: string }> => {
+    const path = join(root, '.cleo', 'logs', MERGE_CLOSE_REFRESH_LOG);
+    if (!existsSync(path)) return [];
+    return readFileSync(path, 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { at: string; pr: number; command: string; reason: string });
+  };
+  const openPr = (n: number, body: string): MergedPrRecord => ({
+    ...pr(n, body, []),
+    mergedAt: '',
+  });
+
+  it('a forced refresh posts even when the posted-status cache matches', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = openPr(40, `Closes: ${id} AC1`);
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const sweep = { ...deps, viewPr: async () => open, reviewVerdicts: async () => [] };
+    await sweepMergedClosures(root, { prNumbers: [40] }, sweep);
+    await sweepMergedClosures(root, { prNumbers: [40] }, sweep);
+    expect(calls.statuses).toHaveLength(1);
+    const forced = await refreshMergeCloseStatus(root, 40, {}, sweep);
+    expect(calls.statuses).toHaveLength(2);
+    expect(calls.statuses[1]).toMatchObject({ sha: open.headRefOid, state: 'failure' });
+    expect(forced).toMatchObject({
+      refreshed: true,
+      openCheck: { prNumber: 40, state: 'failure', headSha: open.headRefOid },
+    });
+    // --dry-run judges and posts nothing.
+    const dry = await refreshMergeCloseStatus(root, 40, { dryRun: true }, sweep);
+    expect(dry).toMatchObject({ refreshed: true, dryRun: true, openCheck: { prNumber: 40 } });
+    expect(calls.statuses).toHaveLength(2);
+    expect(refreshLog()).toEqual([]);
+  });
+
+  it('each skipped refresh writes a log line with its reason and is returned with a fix', async () => {
+    const id = await seedTask(['only criterion']);
+    const cases: Array<{
+      n: number;
+      tweak: (d: MergeCloseDeps) => MergeCloseDeps;
+      reason: RegExp;
+    }> = [
+      {
+        n: 41,
+        tweak: (d) => ({ ...d, ghAvailable: async () => false }),
+        reason: /gh is not available/,
+      },
+      {
+        n: 42,
+        tweak: (d) => ({ ...d, viewPr: async () => null }),
+        reason: /gh could not read the PR/,
+      },
+      {
+        n: 43,
+        tweak: (d) => ({
+          ...d,
+          viewPr: async () => openPr(43, 'no lines'),
+          listOpenPrs: async () => [openPr(43, 'no lines')],
+        }),
+        reason: /no Closes:\/Refs: lines/,
+      },
+      {
+        n: 44,
+        tweak: (d) => {
+          const headless = { ...openPr(44, `Closes: ${id} AC1`), headRefOid: null };
+          return { ...d, viewPr: async () => headless, listOpenPrs: async () => [headless] };
+        },
+        reason: /no head sha/,
+      },
+      {
+        n: 45,
+        tweak: (d) => ({
+          ...d,
+          viewPr: async () => openPr(45, `Closes: ${id} AC1`),
+          listOpenPrs: async () => null,
+        }),
+        reason: /could not list open PRs/,
+      },
+      {
+        n: 46,
+        tweak: (d) => {
+          const open = openPr(46, `Closes: ${id} AC1`);
+          return {
+            ...d,
+            viewPr: async () => open,
+            listOpenPrs: async () => [open],
+            setStatus: async () => false,
+          };
+        },
+        reason: /could not post the cleo\/merge-close status/,
+      },
+    ];
+    for (const c of cases) {
+      const { deps } = fakeDeps([], [], []);
+      const result = await refreshMergeCloseStatus(
+        root,
+        c.n,
+        {},
+        c.tweak({ ...deps, reviewVerdicts: async () => [] }),
+      );
+      expect(result.refreshed, `PR ${c.n}`).toBe(false);
+      if (!result.refreshed) {
+        expect(result.reason).toMatch(c.reason);
+        expect(result.fix).toMatch(new RegExp(`cleo merge-close --pr ${c.n}$`));
+      }
+      const line = refreshLog().at(-1);
+      expect(line, `PR ${c.n}`).toMatchObject({ pr: c.n, command: 'cleo merge-close' });
+      expect(line?.reason).toMatch(c.reason);
+      expect(Number.isNaN(Date.parse(line?.at ?? ''))).toBe(false);
+    }
+    expect(refreshLog()).toHaveLength(cases.length);
+  });
+
+  it("a verdict's refresh child (done --from-merge N) logs its skip too", async () => {
+    const { deps } = fakeDeps([], [], []);
+    await sweepMergedClosures(
+      root,
+      { force: true, prNumbers: [47] },
+      { ...deps, viewPr: async () => null },
+    );
+    expect(refreshLog()).toEqual([
+      expect.objectContaining({
+        pr: 47,
+        command: 'cleo done --from-merge',
+        reason: 'gh could not read the PR',
+      }),
+    ]);
   });
 });

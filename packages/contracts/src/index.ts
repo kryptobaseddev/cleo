@@ -1283,6 +1283,7 @@ export type {
   MergeAttributionResolution,
   MergeAttributionRunPin,
   MergeAttributionVerdict,
+  MergeCloseRefreshResult,
   MergeDirective,
   MergePrOutcome,
   MergeReceipt,
