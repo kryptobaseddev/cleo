@@ -19,6 +19,11 @@ import {
   type TestDbEnv,
 } from '../../store/__tests__/test-db-helper.js';
 import { addTask } from '../add.js';
+import {
+  CONFUSABLES_DATA,
+  CONFUSABLES_SOURCE_SHA256,
+  CONFUSABLES_VERSION,
+} from '../confusables.generated.js';
 import { checkPrTaskLinkage, reviewedDirectiveLinkage } from '../evidence.js';
 import { approvePr } from '../review-approve.js';
 import {
@@ -1581,15 +1586,17 @@ describe('identityKey folding (T14859)', () => {
     expect(identityKey('')).toBe('');
   });
 
-  it('the table drops п г η γ, which are not look-alikes, and folds н to h', () => {
+  it('T14885: the generated UTS #39 table decides look-alikes, not a hand-picked list', () => {
+    // UTS #39 maps г→r, γ→y and η→n, so they fold; п maps to π, not n, so it does not.
+    expect(identityKey('\u0433')).toBe('r');
+    expect(identityKey('\u03B3')).toBe('y');
+    expect(identityKey('\u03B7')).toBe('n');
     expect(identityKey('\u043F')).not.toBe('n');
-    expect(identityKey('\u0433')).not.toBe('r');
-    expect(identityKey('\u03B7')).not.toBe('n');
-    expect(identityKey('\u03B3')).not.toBe('y');
     expect(identityKey('\u043F\u0433')).not.toBe('');
     expect(identityKey('\u043Deo')).toBe('heo');
     expect(identityKey('\u0441leo-dev')).toBe('cleodev');
   });
+
   it('a handle that keeps a non-Latin letter after folding is not reduced to its Latin letters or digits', () => {
     // Review of #3114: 全栈-1, 测试-1 and 1 all folded to '1'; иван folded to 'bah'.
     expect(identityKey('\u5168\u6808-1')).not.toBe('1');
@@ -1759,5 +1766,40 @@ describe('identityKey (T14850 B5)', () => {
     expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: 'CleoDev@mac' })).toBe(true);
     expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: null })).toBe(false);
     expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: 'agentmbx-dev' })).toBe(false);
+  });
+});
+
+describe('identityKey folds through the UTS #39 confusables table (T14885)', () => {
+  it('folds look-alikes from scripts the old table missed', () => {
+    // Armenian օ, Cherokee Ꭺ, dotless ı, small-capital ᴄ, Latin alpha ɑ.
+    expect(identityKey('cle\u0585-dev')).toBe('cleodev');
+    expect(identityKey('\u13AAgent')).toBe('agent');
+    expect(identityKey('cl\u0131o')).toBe(identityKey('clio'));
+    expect(identityKey('\u1D04leo-dev')).toBe('cleodev');
+    expect(identityKey('\u0251gent')).toBe('agent');
+    // ʼ (a modifier letter) folds to an apostrophe, which the key drops.
+    expect(identityKey('cleo\u02BCdev')).toBe('cleodev');
+  });
+
+  it('strips the Hangul fillers and other default-ignorable characters as invisible', () => {
+    for (const filler of ['\u3164', '\u115F', '\u1160', '\uFFA0', '\u034F', '\uFE0F']) {
+      expect(identityKey('cleo' + filler + '-dev')).toBe('cleodev');
+    }
+    // A handle made only of fillers folds to nothing, so it can never match a reviewer.
+    expect(identityKey('\u3164\u3164')).toBe('');
+  });
+
+  it('a look-alike author spelled with the new characters is refused as reviewer', () => {
+    const authors = { sessionIds: ['ses_a'], agentIds: ['cleo-dev'] };
+    for (const spoof of ['cle\u0585-dev', '\u1D04leo-dev', 'cleo\u3164-dev', 'cleo\u02BC-dev']) {
+      expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: spoof })).toBe(true);
+    }
+    expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: 'agentmbx-dev' })).toBe(false);
+  });
+
+  it('the table is the generated UTS #39 data, not a hand-picked list', () => {
+    expect(CONFUSABLES_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(CONFUSABLES_SOURCE_SHA256).toMatch(/^[0-9a-f]{64}$/);
+    expect(CONFUSABLES_DATA.split('\n').length).toBeGreaterThan(6000);
   });
 });

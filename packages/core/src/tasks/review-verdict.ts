@@ -49,6 +49,7 @@ import type {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
+import { CONFUSABLES_DATA } from './confusables.generated.js';
 
 /** The audit action a verdict is recorded under. */
 export const REVIEW_VERDICT_ACTION = 'review.verdict';
@@ -519,8 +520,12 @@ export function reviewAuthors(
   return { sessionIds: [...sessions].sort(), agentIds: [...agents].sort() };
 }
 
-/** Characters that carry no identity: format (zero-width, BOM, soft hyphen), control and whitespace (T14859). */
-const IGNORABLE = /[\p{Cf}\p{Cc}\s]/gu;
+/**
+ * Characters that carry no identity (T14859, T14885): Unicode default-ignorable code points
+ * (zero-width characters, the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0, variation
+ * selectors), format characters (BOM, soft hyphen), control characters and whitespace.
+ */
+const IGNORABLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\s]/gu;
 
 /** Drop a trailing `@host` (a leading `@` is not a host). */
 function dropHost(name: string): string {
@@ -544,7 +549,7 @@ export interface ReviewAuthorFallback {
  * letters become ASCII, accented letters split into base letter plus combining mark), then
  * format/zero-width characters, control characters, whitespace and combining marks are removed
  * (`Cléo-Dev` is `cleo-dev`), a trailing `@host` is dropped (`cleo-dev@mac-mini` is
- * `cleo-dev`), the rest is lowercased, Cyrillic and Greek look-alikes are folded to Latin, and
+ * `cleo-dev`), the rest is lowercased and folded through the UTS #39 confusables skeleton (T14885), and
  * every remaining non-alphanumeric character is removed (`CleoDev`, `cleo-dev`, `Cleo Dev` are
  * one identity). A handle that keeps a letter outside a-z after folding (CJK, и, п, ...), or has no
  * Latin letter or digit left, falls back to the folded string with punctuation dropped (letters of
@@ -555,7 +560,7 @@ export interface ReviewAuthorFallback {
 export function identityKey(name: string): string {
   const decomposed = dropHost(name.normalize('NFKD').replace(IGNORABLE, ''));
   let folded = '';
-  for (const ch of decomposed.replace(/\p{M}/gu, '').toLowerCase()) folded += CONFUSABLES[ch] ?? ch;
+  for (const ch of decomposed.replace(/\p{M}/gu, '')) folded += foldConfusable(ch);
   const key = folded.replace(/[^a-z0-9]+/g, '');
   // A letter that is still not a-z after folding (CJK, и, п, ...) carries identity of its own:
   // stripping it would make 全栈-1, 测试-1 and 1 one key, and иван become bah (T14859).
@@ -569,43 +574,56 @@ export function identityKey(name: string): string {
   return dropHost(name.normalize('NFKC').replace(IGNORABLE, '')).toLowerCase();
 }
 
-/** Cyrillic and Greek letters that render like a Latin letter, mapped to that letter (T14852). */
-const CONFUSABLES: Readonly<Record<string, string>> = {
-  // Cyrillic
-  а: 'a',
-  в: 'b',
-  с: 'c',
-  ԁ: 'd',
-  е: 'e',
-  һ: 'h',
-  н: 'h',
-  і: 'i',
-  ј: 'j',
-  к: 'k',
-  м: 'm',
-  о: 'o',
-  р: 'p',
-  ѕ: 's',
-  т: 't',
-  у: 'y',
-  х: 'x',
-  ԛ: 'q',
-  ԝ: 'w',
-  ӏ: 'l',
-  // Greek
-  α: 'a',
-  β: 'b',
-  ε: 'e',
-  ι: 'i',
-  κ: 'k',
-  ν: 'v',
-  ο: 'o',
-  ρ: 'p',
-  τ: 't',
-  υ: 'u',
-  χ: 'x',
-  ζ: 'z',
-};
+/** The UTS #39 confusables table, parsed on first use (T14885). */
+let confusables: Map<string, string> | undefined;
+const confusableCache = new Map<string, string>();
+
+function confusableTable(): Map<string, string> {
+  if (confusables === undefined) {
+    confusables = new Map();
+    for (const line of CONFUSABLES_DATA.split('\n')) {
+      const [from] = line;
+      if (from !== undefined) confusables.set(from, line.slice(from.length));
+    }
+  }
+  return confusables;
+}
+
+/** NFKD, then combining marks removed. */
+function stripMarks(s: string): string {
+  return s.normalize('NFKD').replace(/\p{M}/gu, '');
+}
+
+/** The UTS #39 skeleton of a string: each character mapped to its prototype until it settles. */
+function skeleton(s: string): string {
+  const table = confusableTable();
+  let out = stripMarks(s);
+  for (let i = 0; i < 4; i++) {
+    let next = '';
+    for (const ch of out) next += table.get(ch) ?? ch;
+    next = stripMarks(next);
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/**
+ * One character folded for the identity key (T14885): lowercased, and a non-ASCII character
+ * replaced by its UTS #39 skeleton, tried as written, uppercased and lowercased (the table is
+ * case-sensitive, so Cyrillic н only reaches h through Н). The first candidate made only of
+ * a-z and 0-9 wins; otherwise the as-written skeleton, lowercased, stands.
+ */
+function foldConfusable(ch: string): string {
+  const code = ch.codePointAt(0) ?? 0;
+  if (code < 0x80) return ch.toLowerCase();
+  const cached = confusableCache.get(ch);
+  if (cached !== undefined) return cached;
+  const candidates = [ch, ch.toUpperCase(), ch.toLowerCase()].map((c) => skeleton(c).toLowerCase());
+  const folded = candidates.find((c) => /^[a-z0-9]+$/.test(c)) ?? candidates[0] ?? ch;
+  confusableCache.set(ch, folded);
+  return folded;
+}
 
 /** Whether `reviewer` is one of `authors`, by session or by agent, compared with {@link identityKey} (T14852). */
 export function reviewerIsAuthor(
