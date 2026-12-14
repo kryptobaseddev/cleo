@@ -118,7 +118,11 @@ import { writeRestoreMarker } from '../store/restore-marker.js';
 import { ROW_IDENTITY_EXEMPT } from '../store/row-identity-registry.js';
 import { FIRST_OPEN_LOCK_SUFFIX } from '../store/sqlite.js';
 import { setCaptureEnabled } from '../store/sync/capture.js';
-import { reenableSyncFlags } from '../store/sync/disable.js';
+import {
+  clearSyncDisabled,
+  isSyncDisabledByOperator,
+  reenableSyncFlags,
+} from '../store/sync/disable.js';
 import { isSyncFlagOn, setSyncFlag, UNRELEASED_FLAGS } from '../store/sync/flags.js';
 import {
   completeGenesis,
@@ -2179,6 +2183,8 @@ async function enableSyncPushImpl(
   opts: NexusVaultCommandOptions & {
     /** Enable the unreleased `sync.push` (tests and staging only). Never set from user input. */
     allowUnreleased?: boolean;
+    /** Automatic callers (login, cloud restore): do not turn back on a store the operator disabled. */
+    keepDisabled?: boolean;
   } = {},
 ): Promise<CloudSyncPushEnableResult> {
   if (UNRELEASED_FLAGS.has('sync.push') && opts.allowUnreleased !== true) {
@@ -2224,7 +2230,29 @@ async function enableSyncPushImpl(
   const resuming = pendingCut && fs.existsSync(saved.bundle) && fs.existsSync(saved.meta);
   const base = { apiUrl: conn.apiUrl, scope: t.scope, streamId: t.streamId };
   if (cutBefore !== undefined && !pendingCut) {
-    // T14905: a store taken off with `cleo sync disable` is turned back on here (seal, push, pull).
+    // T14905: a store taken off with `cleo sync disable` is turned back on here (seal, push, pull),
+    // but only by an explicit `cleo sync enable push`. Login and cloud restore pass keepDisabled and
+    // leave a store the operator disabled alone.
+    if (opts.keepDisabled === true && isSyncDisabledByOperator(db)) {
+      warnings.push({
+        code: 'W_SYNC_DISABLED_KEPT',
+        message:
+          'sync stays off: this store was turned off with `cleo sync disable`; run `cleo sync enable push` to turn it back on',
+      });
+      return {
+        ...base,
+        status: 'already',
+        cut: cutBefore,
+        sealed: 0,
+        folded: 0,
+        baselined: {},
+        snapshot: null,
+        deltaSegmentSeq: null,
+        replicaSeqFloor: null,
+        warnings,
+      };
+    }
+    if (opts.keepDisabled !== true) clearSyncDisabled(db);
     const reenabled = reenableSyncFlags(db).changed;
     if (reenabled.length > 0) {
       warnings.push({
@@ -4712,7 +4740,7 @@ export function pushNexusVault(
  *   `E_NEXUS_VAULT_NOT_LINKED`, or a mapped API error.
  */
 export function enableSyncPush(
-  opts: NexusVaultCommandOptions & { allowUnreleased?: boolean } = {},
+  opts: NexusVaultCommandOptions & { allowUnreleased?: boolean; keepDisabled?: boolean } = {},
 ): Promise<CloudSyncPushEnableResult> {
   return mapped(() => enableSyncPushImpl(opts));
 }
@@ -4816,12 +4844,12 @@ async function turnSyncOnAfterJoin(
   } catch {
     // An unreadable config is not an opt-out.
   }
-  const scopes: CloudVaultScope[] =
-    restored.scope === 'project' ? ['project', 'global'] : ['global'];
+  // Only the scope that was restored: the other store's sync state is not this restore's to change.
+  const scopes: CloudVaultScope[] = [restored.scope];
   const warnings: CloudWarning[] = [];
   for (const scope of scopes) {
     try {
-      await enableSyncPush({ ...opts, projectRoot, scope });
+      await enableSyncPush({ ...opts, projectRoot, scope, keepDisabled: true });
     } catch (err) {
       warnings.push({
         code: 'W_NEXUS_FIRST_RUN_SYNC',

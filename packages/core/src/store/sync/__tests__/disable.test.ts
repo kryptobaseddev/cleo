@@ -11,7 +11,14 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseDisableFlags } from '../../../cloud/nexus-sync-switch.js';
-import { disableSyncFlags, reenableSyncFlags, SYNC_DISABLE_FLAGS } from '../disable.js';
+import {
+  clearSyncDisabled,
+  disableSyncFlags,
+  isSyncDisabledByOperator,
+  markSyncDisabled,
+  reenableSyncFlags,
+  SYNC_DISABLE_FLAGS,
+} from '../disable.js';
 import { isSyncFlagOn, readSyncFlags, setSyncFlag } from '../flags.js';
 
 const SCHEMA_ROOT = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
@@ -110,6 +117,29 @@ describe('parseDisableFlags (T14905)', () => {
       expect(() => parseDisableFlags(bad)).toThrow(
         expect.objectContaining({ code: 'E_VALIDATION' }),
       );
+    }
+  });
+});
+
+describe('the operator-disable marker (T14905 follow-up)', () => {
+  it('is absent until marked, set by markSyncDisabled, and removed by clearSyncDisabled', () => {
+    disableSyncFlags(db);
+    expect(isSyncDisabledByOperator(db)).toBe(false);
+    markSyncDisabled(db);
+    expect(isSyncDisabledByOperator(db)).toBe(true);
+    markSyncDisabled(db);
+    expect(isSyncDisabledByOperator(db)).toBe(true);
+    clearSyncDisabled(db);
+    expect(isSyncDisabledByOperator(db)).toBe(false);
+  });
+
+  it('a store that never had sync has no marker and is not written', () => {
+    const bare = new DatabaseSync(':memory:');
+    try {
+      markSyncDisabled(bare);
+      expect(isSyncDisabledByOperator(bare)).toBe(false);
+    } finally {
+      bare.close();
     }
   });
 });

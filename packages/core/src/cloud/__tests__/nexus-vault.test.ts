@@ -5872,6 +5872,36 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
   });
 
+  it('T14905 follow-up: login and cloud restore leave a store disabled with cleo sync disable off; explicit enable push turns it back on', async () => {
+    const { m, dbPath } = await journalMachine('a', { bare: true });
+    expect((await on(m, () => enableSyncPush(vopts(m)))).status).toBe('enabled');
+    await on(m, async () => {
+      const { disableSyncStore } = await import('../nexus-sync-switch.js');
+      await disableSyncStore({ scope: 'project', projectRoot: m.root });
+    });
+    const auto = await on(m, () => enableSyncPush(vopts(m, { keepDisabled: true })));
+    expect(auto.status).toBe('already');
+    expect(auto.warnings.map((w) => w.code)).toContain('W_SYNC_DISABLED_KEPT');
+    expect(auto.warnings.map((w) => w.code)).not.toContain('W_SYNC_REENABLED');
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      for (const flag of ['sync.seal', 'sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(false);
+      }
+    });
+    const explicit = await on(m, () => enableSyncPush(vopts(m)));
+    expect(explicit.warnings.map((w) => w.code)).toContain('W_SYNC_REENABLED');
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      for (const flag of ['sync.seal', 'sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(true);
+      }
+    });
+    // The explicit enable cleared the marker: a later automatic call is not held back.
+    const after = await on(m, () => enableSyncPush(vopts(m, { keepDisabled: true })));
+    expect(after.warnings.map((w) => w.code)).not.toContain('W_SYNC_DISABLED_KEPT');
+  });
+
   it('cuts the store and pushes a checkpoint/v3 genesis the server accepts; push turns on and the vault steps aside', async () => {
     const { m, dbPath } = await journalMachine();
     const r = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
