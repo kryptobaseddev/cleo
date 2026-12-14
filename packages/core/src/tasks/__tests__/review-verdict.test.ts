@@ -8,10 +8,11 @@
  * @task T14122
  */
 
-import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { ReviewVerdict, Task } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -1871,6 +1872,34 @@ describe('identityKey folds through the UTS #39 confusables table (T14885)', () 
       expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: spoof })).toBe(true);
     }
     expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: 'agentmbx-dev' })).toBe(false);
+  });
+
+  it('the committed table is byte-for-byte the generator output for the vendored UTS #39 source (T14885 review nit)', async () => {
+    // The metadata above is only a format check. Regenerate from the vendored confusables.txt
+    // with the generator itself and compare, so a hand edit or a stale table fails here.
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const vendored = readFileSync(path.join(here, 'fixtures/confusables-uts39.txt'));
+    expect(createHash('sha256').update(vendored).digest('hex')).toBe(CONFUSABLES_SOURCE_SHA256);
+    const generator = path.resolve(here, '../../../../../scripts/generate-confusables.mjs');
+    const { renderConfusables } = (await import(pathToFileURL(generator).href)) as {
+      renderConfusables: (raw: Buffer) => string;
+    };
+    // The generator writes JSON double quotes; the committed file is what biome check --write
+    // makes of that output, so format a scratch copy beside it the same way before comparing.
+    const scratch = path.join(here, '../confusables.regen-check.generated.ts');
+    let formatted: string;
+    try {
+      writeFileSync(scratch, renderConfusables(vendored));
+      execFileSync('npx', ['biome', 'check', '--write', scratch], {
+        cwd: path.resolve(here, '../../../../..'),
+        stdio: 'pipe',
+      });
+      formatted = readFileSync(scratch, 'utf8');
+    } finally {
+      rmSync(scratch, { force: true });
+    }
+    const committed = readFileSync(path.join(here, '../confusables.generated.ts'), 'utf8');
+    expect(committed).toBe(formatted);
   });
 
   it('the table is the generated UTS #39 data, not a hand-picked list', () => {
