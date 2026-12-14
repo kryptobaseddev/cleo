@@ -139,6 +139,30 @@ export const CLEO_RPC_REMOTE_OPERATIONS: readonly string[] = Object.freeze([
   'pipeline.stage.skip',
   // Approval-gated (mcpApprovalRequired): needs a signed confirm ticket.
   'pipeline.stage.reset',
+  // T14879: PR review and read-only session, docs and memory views for agents
+  // without the CLI. review.verdict acts as the caller's session (session-bound below).
+  'check.review.packet',
+  'check.review.check',
+  'check.review.verdict',
+  'session.status',
+  'session.list',
+  'session.show',
+  'session.find',
+  'session.handoff.show',
+  'session.briefing.show',
+  'docs.list',
+  'docs.fetch',
+  'docs.search',
+  'docs.find',
+  'docs.status',
+  'memory.find',
+  'memory.timeline',
+  'memory.fetch',
+  'memory.decision.find',
+  'memory.pattern.find',
+  'memory.learning.find',
+  'memory.recent',
+  'memory.lessons',
 ]);
 
 /**
@@ -151,6 +175,8 @@ const CLEO_RPC_PARAMLESS_OPERATIONS: ReadonlySet<string> = new Set([
   'tasks.current',
   'tasks.saga.list',
   'tasks.label.list',
+  'session.status',
+  'docs.status',
 ]);
 
 /**
@@ -174,6 +200,8 @@ export const CLEO_RPC_SESSION_BOUND_OPERATIONS: readonly string[] = Object.freez
   // would fall back to the host's ambient CLEO_SESSION_ID (PR #3106 nit 2, T14849).
   'pipeline.stage.record',
   'pipeline.stage.skip',
+  // T14879: a verdict is recorded under the reviewer's own session; never the host's.
+  'check.review.verdict',
 ]);
 
 /**
@@ -256,6 +284,8 @@ export const CLEO_RPC_CALLER_BOUND_PARAMS: Readonly<Record<string, string>> = Ob
   'tasks.claim': 'agentId',
   'check.gate.set': 'agent',
   'pipeline.stage.gate.pass': 'agent',
+  // A verdict is attributed to the remote caller, never to the host's CLEO_AGENT_ID.
+  'check.review.verdict': 'agent',
 });
 
 /** Longest accepted `rpc_id` / `idempotency_key` (characters). */

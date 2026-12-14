@@ -9,6 +9,8 @@
  * @task T14866
  */
 
+import { once } from 'node:events';
+import { Writable } from 'node:stream';
 import { drainWarnings } from '@cleocode/core/output';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setFormatContext } from '../../../cli/format-context.js';
@@ -39,14 +41,18 @@ describe('unbound-session warning placement (T14866)', () => {
     drainWarnings();
     out = [];
     err = [];
-    vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => {
-      out.push(String(chunk));
-      return true;
-    });
-    vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
-      err.push(String(chunk));
-      return true;
-    });
+    // A real stream write may carry a callback, (chunk, cb) or (chunk, encoding, cb): honour it,
+    // or a caller waiting on the flush callback hangs (T14890 nit 3).
+    const capture =
+      (sink: string[]) =>
+      (chunk: string | Uint8Array, encodingOrCb?: unknown, cb?: unknown): boolean => {
+        sink.push(String(chunk));
+        const done = typeof encodingOrCb === 'function' ? encodingOrCb : cb;
+        if (typeof done === 'function') done();
+        return true;
+      };
+    vi.spyOn(process.stdout, 'write').mockImplementation(capture(out) as never);
+    vi.spyOn(process.stderr, 'write').mockImplementation(capture(err) as never);
   });
 
   afterEach(() => {
@@ -81,6 +87,41 @@ describe('unbound-session warning placement (T14866)', () => {
     setFormatContext({ format: 'human', source: 'flag', quiet: false });
     await warnUnboundMutation(req);
     expect(err.join('')).toContain('[cleo] warning: no session is bound to this terminal');
+    expect(drainWarnings()).toBeUndefined();
+  });
+
+  it('--human --quiet drops the stderr line too, and queues nothing (T14890 nit 2)', async () => {
+    setFormatContext({ format: 'human', source: 'flag', quiet: true });
+    await warnUnboundMutation(req);
+    expect(err.join('')).toBe('');
+    expect(drainWarnings()).toBeUndefined();
+  });
+
+  it('human mode delivers its one line, whole, through a real stream that flushes asynchronously (T14890 nit 3)', async () => {
+    // The product code writes to a real Writable (async flush, callback-style writes); a
+    // mock that records chunks would pass even if the line were split, doubled or lost.
+    const flushed: string[] = [];
+    const sink = new Writable({
+      write(chunk, _encoding, cb) {
+        setImmediate(() => {
+          flushed.push(String(chunk));
+          cb();
+        });
+      },
+    });
+    vi.mocked(process.stderr.write).mockImplementation(((
+      chunk: string | Uint8Array,
+      encodingOrCb?: unknown,
+      cb?: unknown,
+    ) => sink.write(chunk, encodingOrCb as never, cb as never)) as never);
+    setFormatContext({ format: 'human', source: 'flag', quiet: false });
+    await warnUnboundMutation(req);
+    sink.end();
+    await once(sink, 'finish');
+    expect(flushed).toHaveLength(1);
+    expect(flushed[0]).toMatch(
+      /^\[cleo\] warning: no session is bound to this terminal; tasks\.add .*\n$/,
+    );
     expect(drainWarnings()).toBeUndefined();
   });
 

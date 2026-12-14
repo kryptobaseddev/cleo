@@ -6,9 +6,15 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { liveAgentLeases, writeAgentLease } from '../../resources/agent-lease.js';
-import { type EndWorkerDeps, endSessionWorker, endTaskWorker } from '../worker-finish.js';
+import {
+  type EndWorkerDeps,
+  endSessionWorker,
+  endTaskWorker,
+  isSafeSignalTarget,
+  ownProcessGroup,
+} from '../worker-finish.js';
 import { findSessionHarnessRoot, type ProcessTable } from '../worker-process.js';
 
 const STARTED = '2026-12-10T10:00:00.000Z';
@@ -320,8 +326,25 @@ describe('a group whose leader exited (T14805)', () => {
       });
       let out = '';
       leader.stdout.on('data', (d) => (out += d));
-      await new Promise<void>((r) => leader.once('exit', () => r()));
+      // Wait for the pid line itself, not just 'exit': exit can fire before stdout is read, and
+      // an empty read made childPid 0, whose SIGKILL in the finally below killed the whole test
+      // group (T14906). Not 'close' either: the backgrounded sleep keeps stdout open.
+      await new Promise<void>((r) => {
+        const check = (): void => {
+          if (out.includes('\n')) r();
+        };
+        leader.stdout.on('data', check);
+        check();
+      });
+      await new Promise<void>((r) =>
+        leader.exitCode !== null ? r() : leader.once('exit', () => r()),
+      );
+      leader.stdout.destroy();
       const childPid = Number(out.trim());
+      expect(
+        Number.isInteger(childPid) && childPid > 1,
+        'orphan pid read: ' + JSON.stringify(out),
+      ).toBe(true);
       const alive = (pid: number): boolean => {
         try {
           process.kill(pid, 0);
@@ -354,7 +377,7 @@ describe('a group whose leader exited (T14805)', () => {
         expect(alive(childPid)).toBe(false);
       } finally {
         try {
-          process.kill(childPid, 'SIGKILL');
+          if (Number.isInteger(childPid) && childPid > 1) process.kill(childPid, 'SIGKILL');
         } catch {
           // already gone
         }
@@ -366,6 +389,123 @@ describe('a group whose leader exited (T14805)', () => {
     },
     15_000,
   );
+});
+
+describe('signalling never reaches the caller or its group (T14906)', () => {
+  const self = { pid: 4242, pgid: 4200 };
+
+  it.each([
+    [0, 'process.kill(0) is the caller group'],
+    [-0, 'negative zero'],
+    [1, 'init'],
+    [-1, 'every process the user owns'],
+    [4242, 'the caller'],
+    [-4242, 'a group led by the caller'],
+    [4200, 'the caller group leader'],
+    [-4200, 'the caller group'],
+    [Number.NaN, 'an unparsed pid'],
+    [12.5, 'a non-integer'],
+  ])('refuses %s (%s)', (target) => {
+    expect(isSafeSignalTarget(target, self)).toBe(false);
+  });
+
+  it('allows a foreign pid or group', () => {
+    expect(isSafeSignalTarget(7001, self)).toBe(true);
+    expect(isSafeSignalTarget(-7001, self)).toBe(true);
+    expect(isSafeSignalTarget(-7001, { pid: 4242, pgid: null })).toBe(true);
+  });
+
+  it('reports a refused signal as left running, not signalled', async () => {
+    const res = await endTaskWorker('T1', '/proj', {
+      runningWorkers: async () => [],
+      markExited: async () => undefined,
+      releaseLeases: () => 0,
+      dequeue: () => false,
+      processStartMs: () => STARTED_MS,
+      isCallerOrAncestor: () => false,
+      otherTaskProcesses: () => new Set<number>(),
+      callerPgid: () => null,
+      leaseProcesses: () => [{ pid: 7001, pgid: 7001, procStartedAtMs: STARTED_MS }],
+      signal: () => false,
+    });
+    expect(res.signalled).toEqual([]);
+    expect(res.leftRunning).toEqual([7001]);
+  });
+
+  describe.skipIf(process.platform === 'win32')('with a sentinel in the test process group', () => {
+    // Any kill aimed at this group (0, -pgid, -1) would end the sentinel and the test runner
+    // with it; the spy turns such a call into a test failure instead of a group kill.
+    const realKill = process.kill.bind(process);
+    let spy: ReturnType<typeof vi.spyOn> | undefined;
+    beforeEach(() => {
+      const pgid = ownProcessGroup();
+      spy = vi.spyOn(process, 'kill').mockImplementation(((pid: number, sig?: string | number) => {
+        if (
+          sig !== 0 &&
+          sig !== undefined &&
+          !isSafeSignalTarget(pid, { pid: process.pid, pgid })
+        ) {
+          throw new Error('test tried to signal its own group or a reserved pid: ' + pid);
+        }
+        return realKill(pid, sig as NodeJS.Signals);
+      }) as typeof process.kill);
+    });
+    afterEach(() => spy?.mockRestore());
+
+    it('leaves a same-group sentinel alive when its lease names our group and callerPgid is unknown', async () => {
+      const pgid = ownProcessGroup();
+      expect(pgid, 'the test needs its own group id').not.toBeNull();
+      const home = mkdtempSync(join(tmpdir(), 'cleo-home-'));
+      const proj = mkdtempSync(join(tmpdir(), 'lane-proj-'));
+      const prevHome = process.env['CLEO_HOME'];
+      process.env['CLEO_HOME'] = home;
+      // Not detached: the sentinel shares the test process group.
+      const sentinel = spawn('sleep', ['30'], { stdio: 'ignore' });
+      const sentinelPid = sentinel.pid as number;
+      const alive = (pid: number): boolean => {
+        try {
+          realKill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      try {
+        const now = Date.now();
+        // A corrupt or hostile lease that records our own group as the worker's.
+        writeAgentLease({
+          id: 'l-own-group',
+          taskId: 'T1',
+          projectRoot: proj,
+          sessionId: null,
+          takenAtMs: now,
+          expiresAtMs: now + 600_000,
+          pid: sentinelPid,
+          pgid: pgid as number,
+          procStartedAtMs: now,
+        });
+        const res = await endTaskWorker('T1', proj, {
+          runningWorkers: async () => [],
+          markExited: async () => undefined,
+          // ps failed: neither the ancestor walk nor the group check in endProcess can see
+          // our group, so only the signal guard stands between the lease and a group kill.
+          callerPgid: () => null,
+          isCallerOrAncestor: () => false,
+        });
+        expect(res.signalled).toEqual([]);
+        expect(res.leftRunning).toEqual([pgid]);
+        await new Promise((r) => setTimeout(r, 200));
+        expect(alive(sentinelPid)).toBe(true);
+        expect(alive(process.pid)).toBe(true);
+      } finally {
+        sentinel.kill('SIGKILL');
+        if (prevHome === undefined) delete process.env['CLEO_HOME'];
+        else process.env['CLEO_HOME'] = prevHome;
+        rmSync(home, { recursive: true, force: true });
+        rmSync(proj, { recursive: true, force: true });
+      }
+    }, 15_000);
+  });
 });
 
 describe('endSessionWorker: an explicit session end (T14805)', () => {
