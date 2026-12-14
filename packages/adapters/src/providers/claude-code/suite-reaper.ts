@@ -163,7 +163,9 @@ async function killPgidGracefully(pgid: number): Promise<void> {
   // The pgid is read from an ownership file: an empty or corrupt read becomes 0 or 1, and a stale
   // one can name this process's own group. Refuse those before any signal (T14909).
   if (!canSignalGroup(pgid)) {
-    process.stderr.write(`[cleo:suite-reaper] refused unsafe pgid=${String(pgid)}; no signal sent\n`);
+    process.stderr.write(
+      `[cleo:suite-reaper] refused unsafe pgid=${String(pgid)}; no signal sent\n`,
+    );
     return;
   }
 
