@@ -89,6 +89,23 @@ describe('repeated flags (T14809)', () => {
     expect(JSON.parse(merged ?? '')).toEqual(['literal a|b', 'c']);
   });
 
+  it('T14852: repeated --acceptance keeps a criterion whose pipe is escaped or quoted, on add and update alike', () => {
+    // The escaped pipe stays inside its criterion, so the merged list is handed on as JSON.
+    const escaped = mergedAcceptance('c', ['T', '--acceptance', 'a\\|b', '--acceptance', 'c']);
+    expect(JSON.parse(escaped ?? '')).toEqual(['a|b', 'c']);
+    expect(
+      mergedAcceptance('c', ['T', '--acceptance', "carries 'x'|'y', comma", '--acceptance', 'c']),
+    ).toBe("carries 'x'|'y', comma|c");
+    expect(
+      mergedAcceptance('c', [
+        'T',
+        '--acceptance',
+        'carries fallback assignee or filer',
+        '--acceptance=c',
+      ]),
+    ).toBe('carries fallback assignee or filer|c');
+  });
+
   it('dedupes across a pipe list (T14813)', () => {
     expect(mergedAcceptance('a', ['T', '--acceptance', 'a|b', '--acceptance', 'a'])).toBe('a|b');
     expect(mergedAcceptance('b', ['T', '--acceptance', 'a', '--acceptance', 'A|b|B'])).toBe('a|b');
