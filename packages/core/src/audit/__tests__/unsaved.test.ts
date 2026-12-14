@@ -365,6 +365,31 @@ describe('sweepUnsavedProjects (--all-projects keeps the rest, T14777 review nit
     }
   });
 
+  it('nit 2: a partial failure leaves an error entry in the --json snapshot, and a clean sweep leaves none (#3148 nit)', () => {
+    const out = join(tmpdir(), 'unsaved-snap-' + String(process.pid) + '.json');
+    try {
+      const partial = sweepUnsavedProjects(['/nope', repo], (root) => {
+        if (root === '/nope')
+          throw new UnsavedScanError('not a git repository: /nope', 'pass a repo');
+        return scanUnsaved(root, { prs: [] });
+      });
+      writeUnsavedSnapshot(out, partial.reports, partial.errors);
+      const snap = JSON.parse(readFileSync(out, 'utf-8')) as {
+        reports: unknown[];
+        errors?: Array<{ repo: string; message: string; fix: string }>;
+      };
+      expect(snap.reports).toHaveLength(1);
+      expect(snap.errors).toEqual([
+        { repo: '/nope', message: 'not a git repository: /nope', fix: 'pass a repo' },
+      ]);
+      // Every project swept: no errors key, so the v1 shape is unchanged for a complete sweep.
+      writeUnsavedSnapshot(out, partial.reports);
+      expect('errors' in (JSON.parse(readFileSync(out, 'utf-8')) as object)).toBe(false);
+    } finally {
+      rmSync(out, { force: true });
+    }
+  });
+
   it('nit 2: an unexpected error still propagates', () => {
     expect(() =>
       sweepUnsavedProjects([repo], () => {

@@ -441,6 +441,12 @@ export interface CheckReviewVerdictParams {
   answers?: string;
   /** Record a shadow verdict that never counts toward a merge. */
   shadow?: boolean;
+  /**
+   * The reviewing agent's id. Over cleo-rpc this is the authenticated caller's
+   * label, so the verdict is attributed to the remote caller and never to the
+   * host process's `CLEO_AGENT_ID`.
+   */
+  agent?: string;
 }
 
 /**

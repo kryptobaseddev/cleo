@@ -450,13 +450,30 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
   return { repo, generatedAt: now.toISOString(), rows, ignored, warnings, remoteNoPr };
 }
 
-/** Write a report (or several) as the snapshot file the Dev HQ snapshot reads. */
-export function writeUnsavedSnapshot(path: string, reports: readonly UnsavedReport[]): void {
+/**
+ * Write a report (or several) as the snapshot file the Dev HQ snapshot reads.
+ *
+ * @param path - The snapshot file.
+ * @param reports - The projects that were swept.
+ * @param errors - The projects that could not be swept (an `--all-projects` run that
+ *   partly failed). They are written under `errors` so a reader never takes the
+ *   snapshot for a complete sweep; the key is absent when every project succeeded.
+ */
+export function writeUnsavedSnapshot(
+  path: string,
+  reports: readonly UnsavedReport[],
+  errors: readonly UnsavedProjectError[] = [],
+): void {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(
     path,
     JSON.stringify(
-      { schema: 'cleo.unsaved.v1', generatedAt: new Date().toISOString(), reports },
+      {
+        schema: 'cleo.unsaved.v1',
+        generatedAt: new Date().toISOString(),
+        reports,
+        ...(errors.length > 0 ? { errors } : {}),
+      },
       null,
       2,
     ) + '\n',

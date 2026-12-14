@@ -175,6 +175,8 @@ const CLEO_RPC_PARAMLESS_OPERATIONS: ReadonlySet<string> = new Set([
   'tasks.current',
   'tasks.saga.list',
   'tasks.label.list',
+  'session.status',
+  'docs.status',
 ]);
 
 /**
@@ -282,6 +284,8 @@ export const CLEO_RPC_CALLER_BOUND_PARAMS: Readonly<Record<string, string>> = Ob
   'tasks.claim': 'agentId',
   'check.gate.set': 'agent',
   'pipeline.stage.gate.pass': 'agent',
+  // A verdict is attributed to the remote caller, never to the host's CLEO_AGENT_ID.
+  'check.review.verdict': 'agent',
 });
 
 /** Longest accepted `rpc_id` / `idempotency_key` (characters). */
