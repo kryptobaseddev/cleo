@@ -14,6 +14,7 @@ import type {
   SessionGcParams,
   SessionGcResult,
   SessionListParams,
+  SessionLoadFilter,
   SessionResumeParams,
   SessionScope,
   SessionStartParams,
@@ -445,6 +446,18 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
     session.notes.push(params.note);
   }
 
+  // T14805: an explicit end stops the session's own worker process group, by the same
+  // checks as a finished task's, before the write below gives its lease back (the lease
+  // is what records the process). Never the caller's own group or ancestors. The raw
+  // status writes (orphan/abandon sweeps, bulk saves in db-helpers) deliberately do not
+  // signal: a session can be marked orphaned while its worker still works.
+  try {
+    const { endSessionWorker } = await import('../orchestrate/worker-finish.js');
+    await endSessionWorker(session.id, projectRoot);
+  } catch {
+    // Best-effort: the lease is given back by the write below either way.
+  }
+
   await accessor.upsertSingleSession(session);
 
   // T13425: free the worktree locks this session holds (never throws).
@@ -580,23 +593,21 @@ export async function listSessions(
   params: SessionListParams,
 ): Promise<Session[]> {
   const accessor = await getTaskAccessor(projectRoot);
-  // T14853: narrow in SQL when a status is given (whole-table reads exhausted the heap).
-  let sessions = params.status
-    ? await accessor.loadSessions({ status: params.status as Session['status'] })
-    : await readSessions(projectRoot, accessor);
+  // T14853/T14860: narrow, order and limit in SQL. A whole-table read
+  // materialises every session's debrief and handoff JSON and exhausted the
+  // heap on large stores; with a limit only the newest rows are ever read.
+  const filter: SessionLoadFilter = {
+    ...(params.status ? { status: params.status as Session['status'] } : {}),
+    ...(params.limit ? { newestStarted: { limit: params.limit } } : {}),
+  };
+  const sessions = (await accessor.loadSessions(filter)).filter(
+    (s: Session) => !params.status || s.status === params.status,
+  );
 
-  if (params.status) {
-    sessions = sessions.filter((s: Session) => s.status === params.status);
-  }
-
-  // Sort by start time, most recent first
+  // Most recent first: SQL already ordered a limited read, an unlimited one is sorted here.
   sessions.sort(
     (a: Session, b: Session) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
   );
-
-  if (params.limit) {
-    sessions = sessions.slice(0, params.limit);
-  }
 
   // Attach _next progressive disclosure directives to each session
   for (const s of sessions) {

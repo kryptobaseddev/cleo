@@ -57,12 +57,17 @@ export {
 } from './git.js';
 // NAPI bindings (sync, direct to Rust). The raw destroy is not exported:
 // every disposal goes through `disposeWorktree` (T13924, arch gate 41).
+export type { WorktreeNapiStatus } from './napi-binding.js';
 export {
   integrateWorktree,
+  missingWorktreeNapiBindings,
   provisionWorktree,
   provisionWorktree as napiProvisionWorktree,
   pruneWorktrees as napiPruneWorktrees,
+  REQUIRED_WORKTREE_NAPI_BINDINGS,
   removeDir as napiRemoveDir,
+  WORKTREE_NAPI_REBUILD_COMMAND,
+  worktreeNapiStatus,
 } from './napi-binding.js';
 export type { PartialWorktreeSignals, RecoveryResult } from './recovery.js';
 export { detectPartialWorktree, recoverPartialWorktree } from './recovery.js';

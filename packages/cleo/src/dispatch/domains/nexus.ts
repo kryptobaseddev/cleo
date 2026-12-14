@@ -28,12 +28,14 @@ import type { NexusFreshnessAssessment, NexusPermissionLevel } from '@cleocode/c
 import { getLogger } from '@cleocode/core/logger';
 import {
   answerFreshness,
+  answerFromNexusIndex,
   discloseNexusFreshness,
   judgeSymbolFiles,
+  type NexusIndexAnswer,
   type NexusStaleRefusal,
   querySymbolFiles,
   readNexusStalePolicy,
-  staleIndexRefusal,
+  startBackgroundNexusRefresh,
   withNexusFreshnessMeta,
 } from '@cleocode/core/nexus/freshness';
 import { resolveNexusQueryProjectId } from '@cleocode/core/nexus/registry.js';
@@ -1026,6 +1028,38 @@ function staleRefusalResponse(
 }
 
 /**
+ * A target still missing from a stale index after the refresh attempt
+ * (T14868): a retryable not-found that names the stale index and the
+ * background refresh, never `E_NEXUS_INDEX_STALE`.
+ */
+function staleNotFoundResponse(
+  operation: string,
+  outcome: Extract<NexusIndexAnswer<DispatchResponse>, { kind: 'missing' }>,
+  startTime: number,
+): DispatchResponse {
+  const { notFound } = outcome;
+  discloseNexusFreshness(`nexus ${operation}`, outcome.assessment.freshness);
+  const missing = errorResult(
+    'query',
+    'nexus',
+    operation,
+    notFound.code,
+    notFound.message,
+    startTime,
+  );
+  return {
+    ...missing,
+    error: {
+      // @sync-invariant none:local-only a read that found no target; nothing is written
+      code: notFound.code,
+      message: notFound.message,
+      fix: notFound.fix,
+      details: { ...notFound.details, retryable: notFound.retryable },
+    },
+  };
+}
+
+/**
  * Domain handler for the `nexus` domain.
  *
  * Delegates all per-op logic to the typed inner handler `_nexusTypedHandler`
@@ -1051,28 +1085,24 @@ export class NexusHandler implements DomainHandler {
     // T12316: every answer from the published graph says how current it is.
     if (answersFromGraph(operation)) {
       const graphRoot = getProjectRoot();
-      const assessment = await assessNexusFreshnessForQuery(graphRoot, {
-        refresh: params?.['noRefresh'] !== true,
-      });
-      // T14008: an index too far behind the base branch answers nothing.
-      // (Distinct local names: gate 38 resolves identifiers by name file-wide.)
-      const stalePolicy = await readNexusStalePolicy(graphRoot, {
-        allowStale: params?.['allowStale'] === true,
-      });
-      const tooStale = staleIndexRefusal(assessment.freshness, stalePolicy, {
+      // T14868: a stale index is refreshed (inline, else in the background)
+      // and answered with a warning; only `requireFresh` refuses (T14008).
+      const outcome = await answerFromNexusIndex<DispatchResponse>({
         projectRoot: graphRoot,
+        policy: await readNexusStalePolicy(graphRoot, {
+          allowStale: params?.['allowStale'] === true,
+        }),
+        refresh: params?.['noRefresh'] !== true,
+        requireFresh: params?.['requireFresh'] === true,
+        query: () => this.answer(operation, params, startTime),
+        isMissing: targetMissing,
+        assess: assessNexusFreshnessForQuery,
+        startBackground: startBackgroundNexusRefresh,
       });
-      if (tooStale) return staleRefusalResponse(operation, tooStale, startTime);
-      const graphAnswer = await this.answer(operation, params, startTime);
-      // A symbol missing from a stale index may exist in code it never saw.
-      if (targetMissing(graphAnswer)) {
-        const missingFromStale = staleIndexRefusal(assessment.freshness, stalePolicy, {
-          projectRoot: graphRoot,
-          targetMissing: true,
-        });
-        if (missingFromStale) return staleRefusalResponse(operation, missingFromStale, startTime);
-      }
-      return withFreshness(graphAnswer, operation, assessment);
+      if (outcome.kind === 'refused')
+        return staleRefusalResponse(operation, outcome.refusal, startTime);
+      if (outcome.kind === 'missing') return staleNotFoundResponse(operation, outcome, startTime);
+      return withFreshness(outcome.answer, operation, outcome.assessment);
     }
     return this.answer(operation, params, startTime);
   }

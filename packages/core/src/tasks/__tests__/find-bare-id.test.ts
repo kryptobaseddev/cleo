@@ -1,0 +1,164 @@
+/**
+ * cleo find <bare id> resolves the task (T14862).
+ *
+ * Reproduced on 2026.12.4: find T852 and find 852 returned nothing, so agents
+ * fell back to list --all --full --limit 500.
+ *
+ * @task T14862
+ */
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import type { DataAccessor } from '../../store/data-accessor.js';
+import { bareTaskIds, findTasks } from '../find.js';
+
+describe('bareTaskIds', () => {
+  it('lists the id as typed first, then the zero-stripped form, and rejects everything else', () => {
+    expect(bareTaskIds('T123')).toEqual(['T123']);
+    expect(bareTaskIds(' t123 ')).toEqual(['T123']);
+    expect(bareTaskIds('123')).toEqual(['T123']);
+    expect(bareTaskIds('0852')).toEqual(['T0852', 'T852']);
+    expect(bareTaskIds('T002')).toEqual(['T002', 'T2']);
+    expect(bareTaskIds('000')).toEqual(['T000', 'T0']);
+    expect(bareTaskIds('0')).toEqual(['T0']);
+    for (const q of ['', undefined, 'T', 'T12a', 'auth', 'T12 T13', 'T-12']) {
+      expect(bareTaskIds(q)).toEqual([]);
+    }
+  });
+});
+
+describe('findTasks with a bare id', () => {
+  let env: TestDbEnv;
+  let accessor: DataAccessor;
+  const now = new Date().toISOString();
+
+  beforeEach(async () => {
+    env = await createTestDb();
+    accessor = env.accessor;
+    await seedTasks(accessor, [
+      {
+        id: 'T852',
+        title: 'Wire the claims report',
+        status: 'pending',
+        priority: 'high',
+        createdAt: now,
+      },
+      {
+        id: 'T8520',
+        title: 'Another task with a longer id',
+        status: 'pending',
+        priority: 'low',
+        createdAt: now,
+      },
+      {
+        id: 'T900',
+        title: 'An archived task',
+        status: 'archived',
+        priority: 'low',
+        createdAt: now,
+      },
+      // The live store holds T000-T099: an id with leading zeros is a real, different id.
+      { id: 'T000', title: 'Zero task', status: 'pending', priority: 'low', createdAt: now },
+      {
+        id: 'T002',
+        title: 'Second zero-padded task',
+        status: 'pending',
+        priority: 'low',
+        createdAt: now,
+      },
+      { id: 'T2', title: 'Plain two', status: 'pending', priority: 'low', createdAt: now },
+      {
+        id: 'T085',
+        title: 'An archived zero-padded task',
+        status: 'archived',
+        priority: 'low',
+        createdAt: now,
+      },
+      {
+        id: 'T10',
+        title: 'Mentions T852 in the title',
+        status: 'pending',
+        priority: 'low',
+        createdAt: now,
+      },
+    ]);
+  });
+
+  afterEach(async () => {
+    await env.cleanup();
+  });
+
+  it.each([
+    'T852',
+    't852',
+    '852',
+    '0852',
+    'T0852',
+  ])('find %s returns exactly that task as an id match', async (query) => {
+    const res = await findTasks({ query }, env.tempDir, accessor);
+    expect(res.results.map((r) => r.id)).toEqual(['T852']);
+    expect(res.searchType).toBe('id');
+    expect(res.results[0]?.match?.kind).toBe('id');
+  });
+
+  it.each([
+    ['T002', 'T002'],
+    ['002', 'T002'],
+    ['T000', 'T000'],
+    ['000', 'T000'],
+    ['T2', 'T2'],
+    ['2', 'T2'],
+  ])('a stored leading-zero id is found as typed: find %s returns %s, not its stripped twin', async (query, id) => {
+    const res = await findTasks({ query }, env.tempDir, accessor);
+    expect(res.results.map((r) => r.id)).toEqual([id]);
+    expect(res.searchType).toBe('id');
+  });
+
+  it('an archived leading-zero id is found as typed with the archive included', async () => {
+    const hidden = await findTasks({ query: 'T085' }, env.tempDir, accessor);
+    expect(hidden.results.map((r) => r.id)).not.toContain('T085');
+    const shown = await findTasks({ query: 'T085', includeArchive: true }, env.tempDir, accessor);
+    expect(shown.results.map((r) => r.id)).toEqual(['T085']);
+    expect(shown.searchType).toBe('id');
+  });
+
+  it('an exact bare-id hit carries its own match reason, not the --id prefix one', async () => {
+    const res = await findTasks({ query: '852' }, env.tempDir, accessor);
+    expect(res.results[0]?.match?.reason).toBe('Exact task ID (the query is a bare id)');
+    const byId = await findTasks({ id: 'T852' }, env.tempDir, accessor);
+    expect(byId.results[0]?.match?.reason).toBe(
+      'Case-insensitive ID equality, prefix, or substring',
+    );
+  });
+
+  it('an archived task is found by bare id only when the archive is included', async () => {
+    const hidden = await findTasks({ query: 'T900' }, env.tempDir, accessor);
+    expect(hidden.results.map((r) => r.id)).not.toContain('T900');
+    const shown = await findTasks({ query: '900', includeArchive: true }, env.tempDir, accessor);
+    expect(shown.results.map((r) => r.id)).toEqual(['T900']);
+    expect(shown.searchType).toBe('id');
+  });
+
+  it('a bare id that names no task is an ordinary text search, as before', async () => {
+    const res = await findTasks({ query: 'T999999' }, env.tempDir, accessor);
+    expect(res.results).toEqual([]);
+    expect(res.searchType).not.toBe('id');
+  });
+
+  it('a text query is unchanged', async () => {
+    const res = await findTasks({ query: 'claims' }, env.tempDir, accessor);
+    expect(res.results.map((r) => r.id)).toContain('T852');
+    expect(res.searchType).not.toBe('id');
+  });
+
+  it('--exact keeps its title meaning even when the query looks like an id', async () => {
+    const res = await findTasks({ query: 'T852', exact: true }, env.tempDir, accessor);
+    expect(res.results).toEqual([]);
+    expect(res.searchType).toBe('exact');
+  });
+
+  it('--id keeps its prefix/substring meaning', async () => {
+    const res = await findTasks({ id: 'T852' }, env.tempDir, accessor);
+    expect(res.results.map((r) => r.id).sort()).toEqual(['T852', 'T8520']);
+  });
+});
