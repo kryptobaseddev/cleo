@@ -131,6 +131,7 @@ import {
   requireSpawnSession,
   type SpawnSessionResolution,
 } from '../spawn/agent-identity.js';
+import type { LaneSpawnState } from './lane-admission.js';
 
 /** A successful spawn-session resolution (session allocated, task claimed). */
 type SpawnSessionClaimed = Extract<SpawnSessionResolution, { ok: true }>;
@@ -975,6 +976,7 @@ export async function orchestrateSpawnExecute(
   let pendingWorker: WorkerRecord | null = null;
   /** T14805 — the lane slot this spawn reserved, and whether a running worker still needs it. */
   let execReservation: string | null = null;
+  let execLane: LaneSpawnState | null = null;
   let keepExecReservation = false;
   try {
     const custodyBudget = new AbortController();
@@ -1058,6 +1060,7 @@ export async function orchestrateSpawnExecute(
     const lane = await laneAdmit(taskId, cwd, opts.laneOverride);
     if ('refusal' in lane) return lane.refusal;
     execReservation = lane.reservation;
+    execLane = lane.lane;
 
     const coordinatorSessionId = (await resolveBoundSession(cwd))?.session.id ?? null;
     const spawnSession = await requireSpawnSession(cwd, taskId);
@@ -1344,6 +1347,8 @@ export async function orchestrateSpawnExecute(
           success: true,
           data: {
             backend: 'orca',
+            // T14805 follow-up: the lane this spawn was admitted to (holders, queue, limits).
+            lane: execLane,
             instanceId: record.instanceId,
             recordId: record.recordId,
             status: execution.state === 'ready' ? 'running' : 'pending',
@@ -1674,6 +1679,8 @@ export async function orchestrateSpawnExecute(
         status: result.status,
         providerId: adapter.providerId,
         taskId,
+        // T14805 follow-up: the lane this spawn was admitted to (holders, queue, limits).
+        lane: execLane,
         timing: result.timing,
         tier: tier ?? null,
         atomicity: payload.atomicity,
@@ -1897,6 +1904,7 @@ export async function orchestrateSpawn(
   let spawnLeaseReused = false;
   /** T14805 — the lane slot this spawn reserved; given back on failure or once leased. */
   let laneReservation: string | null = null;
+  let laneState: LaneSpawnState | null = null;
   let laneLeaseHeld = false;
 
   /**
@@ -2067,6 +2075,7 @@ export async function orchestrateSpawn(
     const lane = await laneAdmit(taskId, root, laneOverride);
     if ('refusal' in lane) return lane.refusal;
     laneReservation = lane.reservation;
+    laneState = lane.lane;
 
     // T14045 — build the dependency integration commit before anything is
     // claimed or provisioned, so a refusal leaves nothing behind.
@@ -2482,6 +2491,8 @@ export async function orchestrateSpawn(
       success: true,
       data: {
         taskId,
+        // T14805 follow-up: the lane this spawn was admitted to (holders, queue, limits).
+        lane: laneState,
         prompt: finalPrompt,
         // T13494: identity, persona and role named separately (see OrchestrateSpawnResult).
         agentId: spawnAgentId,
@@ -2568,8 +2579,9 @@ export async function orchestrateSpawn(
  * the queue, and tells the caller when to retry. An admitted spawn holds a reserved
  * slot (`reservation`) the caller gives back with {@link releaseLaneSlot}.
  *
- * Fails open (hooks fail open, fast): a queue that cannot be read, written or locked
- * never blocks a spawn, but the skip is logged and written to the lane audit log.
+ * Fails closed (T14805 follow-up): a queue that cannot be read, written or locked
+ * refuses the spawn with a retryable `E_SPAWN_LANE_UNAVAILABLE` and a fix, so the cap
+ * is never silently skipped; the refusal is logged and written to the lane audit log.
  *
  * @param taskId - The task to spawn.
  * @param projectRoot - The project (lane) root.
@@ -2580,10 +2592,20 @@ async function laneAdmit(
   taskId: string,
   projectRoot: string | undefined,
   override: { reason: string } | undefined,
-): Promise<{ readonly refusal: EngineResult } | { readonly reservation: string | null }> {
-  const { admitSpawnToLane, auditLaneEvent, laneQueuedMessage, LANE_QUEUED_CODE } = await import(
-    './lane-admission.js'
-  );
+): Promise<
+  | { readonly refusal: EngineResult }
+  | { readonly reservation: string | null; readonly lane: LaneSpawnState }
+> {
+  const {
+    admitSpawnToLane,
+    auditLaneEvent,
+    laneQueueFile,
+    laneQueuedMessage,
+    LANE_LOCK_WAIT_MS,
+    LANE_QUEUED_CODE,
+    LANE_RETRY_AFTER_MS,
+    LANE_UNAVAILABLE_CODE,
+  } = await import('./lane-admission.js');
   if (override !== undefined && override.reason.trim().length < 10) {
     const message =
       '--override needs --override-reason "<why>" of at least 10 characters; it is written to .cleo/audit/spawn-override.jsonl';
@@ -2598,14 +2620,55 @@ async function laneAdmit(
     admission = await admitSpawnToLane(taskId, root, override);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const lockFile = laneQueueFile(root) + '.lock';
     getLogger('engine:orchestrate').warn(
       { taskId, err: message },
-      'lane admission skipped: the spawn queue could not be read, written or locked; spawning ungated',
+      'lane admission failed: the spawn queue could not be read, written or locked; spawn refused (retryable)',
     );
-    auditLaneEvent(root, { action: 'spawn.lane-admission-skipped', taskId, error: message });
-    return { reservation: null };
+    auditLaneEvent(root, { action: 'spawn.lane-admission-failed', taskId, error: message });
+    return {
+      // @sync-invariant none:local-only the lane queue is a local file; nothing was claimed or provisioned
+      refusal: engineError(
+        LANE_UNAVAILABLE_CODE,
+        'spawn refused: the lane queue could not be locked within ' +
+          Math.round(LANE_LOCK_WAIT_MS / 1000) +
+          's or read/written (' +
+          message +
+          '). Nothing was claimed or provisioned. Retry after ' +
+          Math.round(LANE_RETRY_AFTER_MS / 1000) +
+          's.',
+        {
+          exitCode: 75,
+          details: {
+            retryable: true,
+            retryAfterMs: LANE_RETRY_AFTER_MS,
+            taskId,
+            lockFile,
+            error: message,
+          },
+          fix:
+            'Retry after ' +
+            Math.round(LANE_RETRY_AFTER_MS / 1000) +
+            's. If it keeps failing and no cleo spawn is running, check ' +
+            lockFile +
+            ' (a lock older than 10s is taken over automatically); to bypass the lane: --override --override-reason "<why>".',
+        },
+      ),
+    };
   }
-  if (admission.admitted) return { reservation: admission.reservation };
+  if (admission.admitted) {
+    return {
+      reservation: admission.reservation,
+      lane: {
+        overridden: admission.overridden,
+        holders: admission.holders,
+        queue: admission.queue,
+        load1: admission.load1,
+        maxPerLane: admission.limits.maxPerLane,
+        loadQueueThreshold: admission.limits.loadQueueThreshold,
+      },
+    };
+  }
   return {
     // @sync-invariant none:local-only a queued spawn writes only its place in the local lane queue
     refusal: engineError(LANE_QUEUED_CODE, laneQueuedMessage(admission), {

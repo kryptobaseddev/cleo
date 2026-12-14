@@ -52,6 +52,18 @@ describe('admitLane (T14805)', () => {
     expect(DEFAULT_LOAD_QUEUE_THRESHOLD).toBe(36);
   });
 
+  it('an admitted spawn carries the lane limits and the spawns still queued (T14805 follow-up)', () => {
+    holders = ['T1', 'T2'];
+    expect(admitLane('T3', LIMITS, deps).admitted).toBe(false);
+    expect(admitLane('T4', LIMITS, deps).admitted).toBe(false);
+    holders = ['T1'];
+    const adm = admitLane('T3', LIMITS, deps);
+    if (!adm.admitted) throw new Error('expected T3 admitted');
+    expect(adm.limits).toEqual(LIMITS);
+    expect(adm.queue).toEqual(['T4']);
+    expect(adm.holders).toEqual(['T1']);
+  });
+
   it('admits a spawn while the lane has a free slot and the load is low', () => {
     holders = ['T1'];
     const adm = admitLane('T2', LIMITS, deps);

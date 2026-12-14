@@ -50,9 +50,23 @@ export const RESERVATION_TTL_MS = 5 * 60_000;
 export const LANE_RETRY_AFTER_MS = 30_000;
 /** Error code of a queued spawn (the engine maps it to the retryable deferral exit). */
 export const LANE_QUEUED_CODE = 'E_SPAWN_QUEUED' as const;
+/** Error code of a spawn refused because the lane queue could not be locked, read or written. */
+export const LANE_UNAVAILABLE_CODE = 'E_SPAWN_LANE_UNAVAILABLE' as const;
+
+/** What a spawn reports about its lane when it was admitted (T14805 follow-up). */
+export interface LaneSpawnState {
+  readonly overridden: boolean;
+  /** Other tasks holding the lane (leases or reservations). */
+  readonly holders: string[];
+  /** Spawns still queued in the lane. */
+  readonly queue: string[];
+  readonly load1: number;
+  readonly maxPerLane: number;
+  readonly loadQueueThreshold: number;
+}
 /** The shortest reason an override accepts. */
 export const OVERRIDE_REASON_MIN_LENGTH = 10;
-/** The longest admission waits for the lane lock before it gives up (and fails open). */
+/** The longest admission waits for the lane lock before it gives up (the spawn is refused, retryable). */
 export const LANE_LOCK_WAIT_MS = 5_000;
 /** A lock file older than this was left by a crashed process and is taken over. */
 export const LANE_LOCK_STALE_MS = 10_000;
@@ -107,6 +121,10 @@ export type LaneAdmission =
       readonly load1: number;
       /** The reserved slot to give back (null for a resume, which already holds one). */
       readonly reservation: string | null;
+      /** The lane's limits when it was admitted (T14805 follow-up: shown on success). */
+      readonly limits: LaneLimits;
+      /** Spawns still waiting in the lane after this one was admitted. */
+      readonly queue: string[];
     }
   | {
       readonly admitted: false;
@@ -157,7 +175,7 @@ function writeState(file: string, state: LaneState): void {
  * Run `fn` holding the lane's lock file (`<queueFile>.lock`, created exclusively). A lock
  * left by a crashed process is taken over, by one process only, once it is
  * `LANE_LOCK_STALE_MS` old (see `withFileLock`). Throws when the lock cannot be had within
- * `LANE_LOCK_WAIT_MS`; callers fail open.
+ * `LANE_LOCK_WAIT_MS`; the spawn is then refused as retryable (fails closed, T14805 follow-up).
  *
  * @param queueFile - The lane's queue file.
  * @param fn - The read-decide-write step.
@@ -249,12 +267,28 @@ function admitLaneLocked(
     );
     const reservation = leaseHolders.includes(taskId) ? null : reserve();
     writeState(deps.queueFile, { entries: without, reservations });
-    return { admitted: true, overridden: true, holders: others, load1, reservation };
+    return {
+      admitted: true,
+      overridden: true,
+      holders: others,
+      load1,
+      reservation,
+      limits,
+      queue: without.map((e) => e.taskId),
+    };
   }
 
   if (leaseHolders.includes(taskId)) {
     writeState(deps.queueFile, { entries: without, reservations });
-    return { admitted: true, overridden: false, holders: others, load1, reservation: null };
+    return {
+      admitted: true,
+      overridden: false,
+      holders: others,
+      load1,
+      reservation: null,
+      limits,
+      queue: without.map((e) => e.taskId),
+    };
   }
 
   // Keep the original place of a task that is already queued; refresh its last retry.
@@ -296,11 +330,17 @@ function admitLaneLocked(
     // A retry of a task whose reservation is still held keeps that one slot.
     const held = reservations.find((r) => r.taskId === taskId);
     const reservation = held !== undefined ? held.token : reserve();
-    writeState(deps.queueFile, {
-      entries: entries.filter((e) => e.taskId !== taskId),
-      reservations,
-    });
-    return { admitted: true, overridden: false, holders: others, load1, reservation };
+    const rest = entries.filter((e) => e.taskId !== taskId);
+    writeState(deps.queueFile, { entries: rest, reservations });
+    return {
+      admitted: true,
+      overridden: false,
+      holders: others,
+      load1,
+      reservation,
+      limits,
+      queue: rest.map((e) => e.taskId),
+    };
   }
   writeState(deps.queueFile, { entries, reservations });
   return {
