@@ -667,6 +667,7 @@ function fakeDeps(
       runId: number;
       status: string;
       conclusion: string | null;
+      url?: string;
     } | null,
     canRerun: true,
     /** What gh targets and the store's own remote (T14711). */
@@ -1930,6 +1931,74 @@ describe('a merge whose own CI run was cancelled waits, and is rerun once (T1410
     });
     expect([result.waiting, result.reran]).toEqual([1, 0]);
     expect(calls.reruns).toEqual([]);
+  });
+});
+
+describe("a task closes only after the merge commit's own main CI finished green (T14874)", () => {
+  const RUN = 'https://github.com/owner/self/actions/runs/';
+
+  it.each([
+    ['queued', null],
+    ['in_progress', null],
+  ])('a %s merge-commit run waits, names the run url and closes nothing', async (status) => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls, world } = fakeDeps([pr(60, `Closes: ${id} AC1`)]);
+    world.recordRefusal = "Required CI on PR #60's merge commit is not green: CI: pending";
+    world.mergeRun = { runId: 600, status, conclusion: null, url: `${RUN}600` };
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.prs[0]?.outcomes[0]).toMatchObject({ action: 'waiting' });
+    expect(waitingOn(result)).toContain(`${RUN}600`);
+    expect([result.closed, result.refused, calls.complete]).toEqual([[], [], []]);
+  });
+
+  it('a cancelled merge-commit run waits with its run url, unrerun where reruns are off', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls, world } = fakeDeps([pr(61, `Closes: ${id} AC1`)]);
+    world.recordRefusal = "Required CI on PR #61's merge commit is not green: CI: cancelled";
+    world.mergeRun = { runId: 610, status: 'completed', conclusion: 'cancelled', url: `${RUN}610` };
+    world.canRerun = false;
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(waitingOn(result)).toContain(`${RUN}610`);
+    expect([result.closed, calls.complete, calls.reruns]).toEqual([[], [], []]);
+  });
+
+  it('a missing merge-commit run waits and closes nothing', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls, world } = fakeDeps([pr(62, `Closes: ${id} AC1`)]);
+    world.recordRefusal = "Required CI on PR #62's merge commit is not green: CI: not found";
+    world.mergeRun = null;
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(waitingOn(result)).toMatch(/no CI run on merge commit .* yet/);
+    expect([result.closed, calls.complete]).toEqual([[], []]);
+  });
+
+  it('a failed merge-commit run refuses with its run url and the fix', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls, world } = fakeDeps([pr(63, `Closes: ${id} AC1`)]);
+    world.recordRefusal = "Required CI on PR #63's merge commit is not green: CI: failure";
+    world.mergeRun = { runId: 630, status: 'completed', conclusion: 'failure', url: `${RUN}630` };
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    const reason = result.refused[0]?.reason ?? '';
+    expect(reason).toContain(`${RUN}630`);
+    expect(reason).toContain(`cleo complete ${id}`);
+    expect([result.closed, calls.complete]).toEqual([[], []]);
+    expect(calls.comments[0]?.body).toContain(`${RUN}630`);
+  });
+
+  it('the default reader asks gh for the run url', async () => {
+    vi.mocked(execFileSync).mockImplementationOnce(() =>
+      JSON.stringify([
+        { databaseId: 640, status: 'in_progress', conclusion: null, url: `${RUN}640` },
+      ]),
+    );
+    expect(await defaultMergeCloseDeps.mergeCiRun(root, 'a'.repeat(40), 'ci.yml')).toEqual({
+      runId: 640,
+      status: 'in_progress',
+      conclusion: null,
+      url: `${RUN}640`,
+    });
+    const args = vi.mocked(execFileSync).mock.calls.at(-1)?.[1] ?? [];
+    expect(args).toContain('databaseId,status,conclusion,url');
   });
 });
 

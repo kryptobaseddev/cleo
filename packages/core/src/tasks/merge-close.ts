@@ -324,6 +324,8 @@ export interface MergeCiRun {
   status: string;
   /** The conclusion once completed, else null. */
   conclusion: string | null;
+  /** The run's page on GitHub, named in every wait and refusal (T14874); absent when gh gave none. */
+  url?: string;
 }
 
 /** `gh`'s answer when `--workflow` names no workflow of the repository. */
@@ -1125,8 +1127,13 @@ async function mergeCiWait(
   }
   if (run === null)
     return { reason: `no ${workflow} run on merge commit ${short} yet`, reran: false };
+  // T14874: every wait and refusal on a run names the run, so a reader opens it.
+  const seen = run.url ? ` (run ${run.url})` : ` (run ${run.runId})`;
   if (run.status !== 'completed')
-    return { reason: `${workflow} on merge commit ${short} is ${run.status}`, reran: false };
+    return {
+      reason: `${workflow} on merge commit ${short} is ${run.status}${seen}; nothing closes until it finishes green`,
+      reran: false,
+    };
   const { CURRENT_HEAD_STAND_IN_OPEN } = await import('../release/ci-evidence.js');
   // T14434: the ci: refusal says so while only a green head run is missing.
   const standInOpen = refusal.includes(CURRENT_HEAD_STAND_IN_OPEN);
@@ -1134,14 +1141,14 @@ async function mergeCiWait(
   if (run.conclusion === 'failure' || run.conclusion === 'timed_out') {
     if (standInOpen)
       return {
-        reason: `${workflow} failed on merge commit ${short}; waiting for a green ${workflow} run on the default branch's head, which stands in (${recheck}): ${refusal}`,
+        reason: `${workflow} failed on merge commit ${short}${seen}; waiting for a green ${workflow} run on the default branch's head, which stands in (${recheck}): ${refusal}`,
         reran: false,
       };
     // T14299, T14434: a failed run is never rerun. Name the commands that
     // close the task, never `cleo done --plan`, which offers the refused ci:<pr>.
     return {
       reason:
-        `${workflow} failed on merge commit ${short} and no later run stands in. To close ${taskId}, on the default branch's head run ` +
+        `${workflow} failed on merge commit ${short}${seen} and no later run stands in. To close ${taskId}, on the default branch's head run ` +
         `\`cleo verify ${taskId} --gate testsPassed --evidence tool:test-affected\` and ` +
         `\`cleo verify ${taskId} --gate qaPassed --evidence "tool:lint;tool:typecheck"\`, then \`cleo complete ${taskId}\``,
       reran: false,
@@ -1155,7 +1162,7 @@ async function mergeCiWait(
   const already = rows.some(
     (row) => (JSON.parse(row.detailsJson ?? '{}') as { mergeSha?: string }).mergeSha === sha,
   );
-  const was = `${workflow} on merge commit ${short} was ${run.conclusion} and no later run stands in`;
+  const was = `${workflow} on merge commit ${short} was ${run.conclusion}${seen} and no later run stands in`;
   if (already) return { reason: `${was}; its one rerun is done, waiting for it`, reran: false };
   if (dryRun || !deps.canRerun())
     return {
@@ -2559,16 +2566,22 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   },
   async mergeCiRun(root, sha, workflow) {
     const args = ['run', 'list', '--commit', sha, '--workflow', workflow, '--limit', '1'];
-    const result = await ghOrError([...args, '--json', 'databaseId,status,conclusion'], root);
+    const result = await ghOrError([...args, '--json', 'databaseId,status,conclusion,url'], root);
     if ('error' in result) return result;
     const [run] = JSON.parse(result.out) as Array<{
       databaseId?: number;
       status?: string;
       conclusion?: string | null;
+      url?: string;
     }>;
     return run?.databaseId === undefined
       ? null
-      : { runId: run.databaseId, status: run.status ?? '', conclusion: run.conclusion ?? null };
+      : {
+          runId: run.databaseId,
+          status: run.status ?? '',
+          conclusion: run.conclusion ?? null,
+          ...(typeof run.url === 'string' && run.url !== '' ? { url: run.url } : {}),
+        };
   },
   async listWorkflows(root) {
     const { defaultListWorkflows } = await import('../release/ci-evidence.js');
