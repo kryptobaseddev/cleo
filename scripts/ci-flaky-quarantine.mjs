@@ -562,6 +562,19 @@ const plain = (/** @type {string} */ line) => line.replace(/\x1b\[[0-9;]*m/g, ''
 export const HANG_SILENCE_MS = Number(process.env.FLAKY_HANG_SILENCE_MS) || 10 * 60_000;
 
 /** How often (ms) the watchdog looks at the clock. */
+/**
+ * Whether the group led by pid may be signalled (T14915): an integer above 1 that is not this
+ * process. The detached child leads its own group; anything else (an unset or stale pid) must not
+ * turn into a SIGKILL to the runner's own group. Mirrors canSignalGroup in core's safe-signal.ts,
+ * which a plain .mjs script cannot import.
+ *
+ * @param {number | undefined} pid - The group leader's pid.
+ * @returns {boolean} Whether process.kill(-pid, sig) is safe to send.
+ */
+export function canSignalGroup(pid) {
+  return Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+}
+
 const HANG_POLL_MS = Number(process.env.FLAKY_HANG_POLL_MS) || 15_000;
 
 /** The reporter that names the test files in flight when vitest goes silent. */
@@ -696,7 +709,7 @@ function runVitest(command, args, reportPath, log) {
       sink?.write('\n' + hangReport + '\n');
       try {
         // The whole group: vitest's forked workers must not outlive it.
-        if (child.pid) process.kill(-child.pid, 'SIGKILL');
+        if (canSignalGroup(child.pid)) process.kill(-child.pid, 'SIGKILL');
         else child.kill('SIGKILL');
       } catch {
         child.kill('SIGKILL');
