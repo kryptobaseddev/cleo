@@ -562,8 +562,12 @@ export type SessionHistoryResult = SessionHistoryEntry[];
 // session.start
 /** Parameters for `session.start`. */
 export interface SessionStartParams {
-  scope: string;
+  /** Session scope (`global` or `epic:T###`). Defaults to `global` (T14864). */
+  scope?: string;
+  /** Session name. Defaults to the agent handle, then a generated id (T14864). */
   name?: string;
+  /** Free-text note recorded on the session when it starts (T14864). */
+  note?: string;
   autoStart?: boolean;
   startTask?: string;
   /** Enable full query+mutation audit logging for behavioral grading. */
