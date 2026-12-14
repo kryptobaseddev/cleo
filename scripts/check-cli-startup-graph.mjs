@@ -260,7 +260,7 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     require: [DRIZZLE_ESM_DRIVER],
-    maxModules: 500,
+    maxModules: 501, // +1 (T14857): the tool tree lazily imports the command manifest, which esbuild now emits as one shared chunk
     maxRssMb: 200,
   },
   {
@@ -359,7 +359,7 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 465,
+    maxModules: 466, // +1 (T14857): the tool tree lazily imports the command manifest, which esbuild now emits as one shared chunk
     maxRssMb: 170,
   },
   {
@@ -458,7 +458,7 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 705,
+    maxModules: 706, // +1 (T14857): the tool tree lazily imports the command manifest, which esbuild now emits as one shared chunk
     maxRssMb: 250,
   },
   {
@@ -487,7 +487,7 @@ export const PROBES = Object.freeze([
     // own status, memory/steward-unit.js (T14750), never re-derived.
     // T14803: +1, worktree/dist/worktree-root.js (the Spotlight / Time Machine exclusion
     // that makes the default worktree root; doctor loads the worktree package).
-    maxModules: 1018,
+    maxModules: 1019, // +1 (T14857): the tool tree lazily imports the command manifest, which esbuild now emits as one shared chunk
     maxRssMb: 310,
   },
   {

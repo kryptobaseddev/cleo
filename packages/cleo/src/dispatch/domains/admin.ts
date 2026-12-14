@@ -937,6 +937,7 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
 
   'tool-tree': async (params) => {
     if (params.detail !== undefined && !['names', 'index', 'full'].includes(params.detail)) {
+      // @sync-invariant none:input-shape a read-only query rejects a bad detail level; it writes no synced row
       return lafsError('E_INVALID_INPUT', 'detail must be one of: names, index, full', 'tool-tree');
     }
     try {
@@ -949,6 +950,7 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
       });
       return lafsSuccess(tree, 'tool-tree');
     } catch (err) {
+      // @sync-invariant none:local-only the tool tree is built from local source; this report writes no synced row
       return lafsError('E_INTERNAL', err instanceof Error ? err.message : String(err), 'tool-tree');
     }
   },
