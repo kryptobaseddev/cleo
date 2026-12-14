@@ -337,6 +337,8 @@ export function cleoRpcResponseTooLarge(
     version: CLEO_RPC_VERSION,
     status: 'error',
     reason: 'response-too-large',
+    code: 'E_RESPONSE_TOO_LARGE',
+    retryable: false,
     rpc_id: res.rpc_id,
     tool,
     response_bytes: bytes,

@@ -435,6 +435,10 @@ export interface CleoRpcResponseTooLarge {
   version: typeof CLEO_RPC_VERSION;
   status: 'error';
   reason: 'response-too-large';
+  /** Stable machine code for the refusal. */
+  code: 'E_RESPONSE_TOO_LARGE';
+  /** Repeating the same call cannot succeed; narrow it with a limit or filter. */
+  retryable: false;
   rpc_id: string;
   tool: string;
   /** UTF-8 byte size of the response that was not delivered. */

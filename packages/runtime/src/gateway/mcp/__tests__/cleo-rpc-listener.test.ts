@@ -348,6 +348,8 @@ describe('startCleoRpcHostListener', () => {
       version: 'cleo-rpc/v1',
       status: 'error',
       reason: 'response-too-large',
+      code: 'E_RESPONSE_TOO_LARGE',
+      retryable: false,
       rpc_id: 'rpc-big',
       tool: 'cleo_tasks_saga_list',
       max_bytes: CLEO_RPC_LISTENER_MAX_BODY_BYTES,
