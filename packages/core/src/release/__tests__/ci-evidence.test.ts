@@ -4506,6 +4506,37 @@ describe('resolveCiEvidenceAtom', () => {
       const r = await shape({ [CUR]: cancelled(CUR), [LATER]: onSha(LATER) }, () => false);
       expect(r.ok).toBe(false);
     });
+
+    // Review of #3149 (AC2): failed and not-started runs must still block.
+    const MID = '6'.repeat(40);
+    function chain(byCommit: Record<string, CommitCheck[]>) {
+      return shape(byCommit, (sha) => sha === LATER || sha === MID || sha === CUR, {
+        firstParentOf: (sha) =>
+          sha === CUR ? MID : sha === MID ? LATER : sha === LATER ? MERGE : null,
+        listDescendants: () => [LATER, MID, CUR],
+      });
+    }
+
+    it('(B) tip cancelled, a middle commit with no push run, earlier descendant green: refused', async () => {
+      const r = await chain({ [CUR]: cancelled(CUR), [MID]: [], [LATER]: onSha(LATER) });
+      expect(r.ok, JSON.stringify(r)).toBe(false);
+    });
+
+    it('(A) tip CI cancelled but Lockfile Check failed, earlier descendant green: refused', async () => {
+      const tip = cancelled(CUR).map((c) =>
+        c.name === 'Lockfile Check' ? { ...c, conclusion: 'failure' } : c,
+      );
+      const r = await shape({ [CUR]: tip, [LATER]: onSha(LATER) });
+      expect(r.ok, JSON.stringify(r)).toBe(false);
+    });
+
+    it('(J) tip with one gate job cancelled and another gate job not found, earlier descendant green: refused', async () => {
+      const tip = onSha(CUR)
+        .filter((c) => c.name !== 'Type Check')
+        .map((c) => (/^Unit Tests/.test(c.name) ? { ...c, conclusion: 'cancelled' } : c));
+      const r = await shape({ [CUR]: tip, [LATER]: onSha(LATER) });
+      expect(r.ok, JSON.stringify(r)).toBe(false);
+    });
   });
 
   describe('recheckCiDescendantAtom — an inherited failure must still be red on its base (T13453)', () => {
