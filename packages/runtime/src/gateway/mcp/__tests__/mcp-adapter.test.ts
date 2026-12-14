@@ -56,6 +56,32 @@ const PHASE_1_6_TASK_TOOL_NAMES = [
   'cleo_tasks_cancel',
 ] as const;
 
+/** T14879: PR review plus read-only session, docs and memory views (22 tools; the verdict is the one write). */
+const T14879_TOOL_NAMES = [
+  'cleo_check_review_packet',
+  'cleo_check_review_check',
+  'cleo_check_review_verdict',
+  'cleo_session_status',
+  'cleo_session_list',
+  'cleo_session_show',
+  'cleo_session_find',
+  'cleo_session_handoff_show',
+  'cleo_session_briefing_show',
+  'cleo_docs_list',
+  'cleo_docs_fetch',
+  'cleo_docs_search',
+  'cleo_docs_find',
+  'cleo_docs_status',
+  'cleo_memory_find',
+  'cleo_memory_timeline',
+  'cleo_memory_fetch',
+  'cleo_memory_decision_find',
+  'cleo_memory_pattern_find',
+  'cleo_memory_learning_find',
+  'cleo_memory_recent',
+  'cleo_memory_lessons',
+] as const;
+
 /** Phase 1.6d (T14847): the full task + verification lifecycle (16 tools, none gated). */
 const PHASE_1_6D_TOOL_NAMES = [
   'cleo_tasks_claim',
@@ -114,7 +140,7 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     }
   });
 
-  it('generated tool SET is the sentient trio + 9 Phase 1.6 + 16 Phase 1.6d + 24 Phase 1.6f tools (52 tools)', () => {
+  it('generated tool SET is the sentient trio + 9 Phase 1.6 + 16 Phase 1.6d + 24 Phase 1.6f + 22 T14879 tools (74 tools)', () => {
     const names = buildToolsList()
       .map((t) => t.name)
       .sort();
@@ -124,9 +150,10 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         ...PHASE_1_6_TASK_TOOL_NAMES,
         ...PHASE_1_6D_TOOL_NAMES,
         ...PHASE_1_6F_TOOL_NAMES,
+        ...T14879_TOOL_NAMES,
       ].sort(),
     );
-    expect(names).toHaveLength(52);
+    expect(names).toHaveLength(74);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {

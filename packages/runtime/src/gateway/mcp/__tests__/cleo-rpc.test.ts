@@ -286,7 +286,7 @@ describe('cleo-rpc default-deny and the remote allowlist', () => {
     ['tasks', 'req.add', 'mutate'],
     ['tasks', 'decompose', 'mutate'],
     ['session', 'start', 'mutate'],
-    ['session', 'status', 'query'],
+    ['session', 'end', 'mutate'],
     ['account', 'list', 'query'],
     ['provider', 'list', 'query'],
     ['sentient', 'propose.diff', 'query'],
@@ -307,9 +307,11 @@ describe('cleo-rpc default-deny and the remote allowlist', () => {
   it('keeps sentient.* off cleo-rpc even though stdio MCP exposes it', () => {
     const stdio = exposedOperations().map((o) => o.domain + '.' + o.operation);
     expect(stdio).toContain('sentient.propose.enable');
-    expect(CLEO_RPC_REMOTE_OPERATIONS).toHaveLength(51);
+    expect(CLEO_RPC_REMOTE_OPERATIONS).toHaveLength(73);
     for (const op of CLEO_RPC_REMOTE_OPERATIONS) {
-      expect(['tasks', 'check', 'pipeline']).toContain(op.split('.')[0]);
+      expect(['tasks', 'check', 'pipeline', 'session', 'docs', 'memory']).toContain(
+        op.split('.')[0],
+      );
       expect(stdio).toContain(op);
     }
   });
@@ -1334,8 +1336,34 @@ function lifecycleReq(op: string, over: Partial<CleoRpcRequest> = {}): CleoRpcRe
 const withSession = (over: Partial<CleoRpcHandlerOptions> = {}) =>
   opts({ resolveSession: () => SES, isSessionLive: () => true, ...over });
 
+/** T14879: PR review plus session, docs and memory reads (pinned in t14879-review-session-docs-memory.test.ts). */
+const T14879_OPS = [
+  'check.review.packet',
+  'check.review.check',
+  'check.review.verdict',
+  'session.status',
+  'session.list',
+  'session.show',
+  'session.find',
+  'session.handoff.show',
+  'session.briefing.show',
+  'docs.list',
+  'docs.fetch',
+  'docs.search',
+  'docs.find',
+  'docs.status',
+  'memory.find',
+  'memory.timeline',
+  'memory.fetch',
+  'memory.decision.find',
+  'memory.pattern.find',
+  'memory.learning.find',
+  'memory.recent',
+  'memory.lessons',
+];
+
 describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
-  it('exposes exactly the 10 Phase 1.6 ops, the 16 lifecycle ops and the 25 Phase 1.6f ops (51)', () => {
+  it('exposes exactly the 10 Phase 1.6 ops, the 16 lifecycle ops and the 25 Phase 1.6f ops and the 22 T14879 ops (73)', () => {
     expect([...CLEO_RPC_REMOTE_OPERATIONS].sort()).toEqual(
       [
         'tasks.find',
@@ -1350,6 +1378,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         'tasks.delete',
         ...NEW_OPS,
         ...Object.keys(PHASE_1_6F),
+        ...T14879_OPS,
       ].sort(),
     );
     expect(NEW_OPS).toHaveLength(16);
