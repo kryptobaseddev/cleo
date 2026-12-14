@@ -191,6 +191,7 @@ describe('TasksHandler', () => {
         'find',
         'tree',
         'blockers',
+        'claim.show',
         'depends',
         'slice',
         'context',

@@ -6478,6 +6478,39 @@ export type MutateTasksClaimResponses = {
 
 export type MutateTasksClaimResponse = MutateTasksClaimResponses[keyof MutateTasksClaimResponses];
 
+export type QueryTasksClaimShowData = {
+    body: {
+        /**
+         * Task whose lease to read
+         */
+        taskId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/tasks/claim.show';
+};
+
+export type QueryTasksClaimShowResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryTasksClaimShowResponse = QueryTasksClaimShowResponses[keyof QueryTasksClaimShowResponses];
+
 export type MutateTasksUnclaimData = {
     body: {
         /**

@@ -1925,6 +1925,38 @@ export interface TasksClaimResult {
 }
 
 /**
+ * Params for tasks.claim.show: read the lease on a task without touching it (T14863).
+ *
+ * @task T14863
+ */
+export interface TasksClaimShowParams {
+  /** Task whose lease to read. */
+  taskId: string;
+}
+
+/**
+ * Result of tasks.claim.show: who holds the lease, until when, and whether it is still live.
+ *
+ * @task T14863
+ */
+export interface TasksClaimShowResult {
+  /** The task whose lease was read. */
+  taskId: string;
+  /** True when the task carries a claim row at all (live or expired). */
+  claimed: boolean;
+  /** True when the lease has not lapsed. */
+  live: boolean;
+  /** True when a claim row exists but its lease has lapsed. */
+  expired: boolean;
+  /** Whole seconds until the lease lapses; 0 when expired or unclaimed. */
+  secondsRemaining: number;
+  /** True when the caller's bound session holds the lease. Null when no session is bound. */
+  heldByCaller: boolean | null;
+  /** The lease, absent when the task was never claimed or the claim was released. */
+  claim?: TaskClaim;
+}
+
+/**
  * Params for `tasks.unclaim` — release the caller session's lease (T12502).
  *
  * @task T12502
@@ -2415,6 +2447,7 @@ export type TasksOps = {
   readonly 'sync.links.remove': readonly [TasksSyncLinksRemoveParams, TasksSyncLinksRemoveResult];
   readonly claim: readonly [TasksClaimParams, TasksClaimResult];
   readonly unclaim: readonly [TasksUnclaimParams, TasksUnclaimResult];
+  readonly 'claim.show': readonly [TasksClaimShowParams, TasksClaimShowResult];
   // Saga sub-domain ops (ADR-088 — PM-Core V2 containment)
   readonly 'saga.create': readonly [TasksSagaCreateParams, TasksSagaCreateResult];
   readonly 'saga.add': readonly [TasksSagaAddParams, TasksSagaAddResult];

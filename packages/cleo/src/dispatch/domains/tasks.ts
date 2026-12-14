@@ -193,6 +193,9 @@ const taskSlice = lazyOperation(
 const taskUnclaim = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap-ops')).taskUnclaim,
 );
+const taskClaimShow = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap-ops')).taskClaimShow,
+);
 const taskFind = lazyOperation(async () => (await import('@cleocode/core/tasks/find')).taskFind);
 const taskLabelList = lazyOperation(
   async () => (await import('@cleocode/core/tasks/labels')).taskLabelList,
@@ -772,6 +775,11 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
     return wrapCoreResult(await taskClaim(projectRoot, params), 'claim');
   },
 
+  'claim.show': async (params) => {
+    const projectRoot = getProjectRoot();
+    return wrapCoreResult(await taskClaimShow(projectRoot, params), 'claim.show');
+  },
+
   unclaim: async (params) => {
     const projectRoot = getProjectRoot();
     return wrapCoreResult(await taskUnclaim(projectRoot, params), 'unclaim');
@@ -788,6 +796,7 @@ const QUERY_OPS = new Set<string>([
   'find',
   'tree',
   'blockers',
+  'claim.show',
   'depends',
   // T11787 (epic T11556 · CRUD-parity audit) — `slice` and `context` had
   // typed handlers but were ABSENT from this gate, so dispatch rejected them
@@ -1360,6 +1369,7 @@ export class TasksHandler implements DomainHandler {
         'find',
         'tree',
         'blockers',
+        'claim.show',
         'depends',
         // T11787 (epic T11556) — slice/context: registered + implemented; now gated-in.
         'slice',

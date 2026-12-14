@@ -124,9 +124,10 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         ...PHASE_1_6_TASK_TOOL_NAMES,
         ...PHASE_1_6D_TOOL_NAMES,
         ...PHASE_1_6F_TOOL_NAMES,
+        'cleo_tasks_claim_show',
       ].sort(),
     );
-    expect(names).toHaveLength(52);
+    expect(names).toHaveLength(53);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {

@@ -9,6 +9,8 @@ import type {
   TaskStatus,
   TasksClaimParams,
   TasksClaimResult,
+  TasksClaimShowParams,
+  TasksClaimShowResult,
   TasksContextParams,
   TasksContextResult,
   TasksUnclaimParams,
@@ -18,6 +20,8 @@ import { TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { resolveBoundSession } from '../store/session-store.js';
+import { claimClockNow, isLiveClaim } from '../store/task-claim.js';
 import { claimModeFor, resolveClaimant } from '../task-work/claims.js';
 import type { DepGraphValidateResult, DepValidateScope } from './dep-graph-validator.js';
 import { runValidation } from './dep-graph-validator.js';
@@ -508,6 +512,51 @@ export async function taskClaim(
     return engineSuccess({ taskId, agentId: claim.agentId, claim });
   } catch (err: unknown) {
     return cleoErrorToEngineResult(err, 'E_INTERNAL', 'Failed to claim task');
+  }
+}
+
+/**
+ * Read the lease on a task without changing anything (T14863).
+ *
+ * Agents had no read-only way to ask who holds a task or when the lease lapses;
+ * cleo claim status T parsed "status" as a task id. Never writes, never needs a
+ * bound session (heldByCaller is null without one).
+ *
+ * @param projectRoot - Project root.
+ * @param params - The task whose lease to read.
+ * @returns The lease state, or E_NOT_FOUND for an unknown task.
+ * @task T14863
+ */
+export async function taskClaimShow(
+  projectRoot: string,
+  params: TasksClaimShowParams,
+): Promise<EngineResult<TasksClaimShowResult>> {
+  const { taskId } = params;
+  if (!taskId) return engineError('E_INVALID_INPUT', 'taskId is required');
+  try {
+    const acc = await getTaskAccessor(projectRoot);
+    const task = await acc.loadSingleTask(taskId);
+    if (!task) return engineError('E_NOT_FOUND', 'Task ' + taskId + ' not found');
+    const claim = task.claim;
+    const now = claimClockNow();
+    const live = claim !== undefined && isLiveClaim(claim, now);
+    // Read-only: resolveClaimant would ensure (create) an agent session.
+    const bound = await resolveBoundSession(projectRoot).catch(() => null);
+    const caller = bound?.session.id ?? null;
+    return engineSuccess({
+      taskId,
+      claimed: claim !== undefined,
+      live,
+      expired: claim !== undefined && !live,
+      secondsRemaining:
+        claim && live
+          ? Math.max(0, Math.round((Date.parse(claim.leaseExpiresAt) - Date.parse(now)) / 1000))
+          : 0,
+      heldByCaller: caller === null ? null : claim?.sessionId === caller,
+      ...(claim ? { claim } : {}),
+    });
+  } catch (err: unknown) {
+    return cleoErrorToEngineResult(err, 'E_INTERNAL', 'Failed to read task claim');
   }
 }
 

@@ -55,6 +55,7 @@ import { coreTaskTree } from './task-tree.js';
 export {
   taskBatchValidate,
   taskClaim,
+  taskClaimShow,
   taskComplexityEstimate,
   taskDepends,
   taskDepsCycles,

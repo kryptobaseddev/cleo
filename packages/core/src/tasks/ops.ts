@@ -374,5 +374,6 @@ export declare const tasksCoreOps: {
   readonly 'sync.links.remove': TaskCoreOperation<'sync.links.remove'>;
   readonly claim: TaskCoreOperation<'claim'>;
   readonly unclaim: TaskCoreOperation<'unclaim'>;
+  readonly 'claim.show': TaskCoreOperation<'claim.show'>;
   readonly context: TaskCoreOperation<'context'>;
 };
