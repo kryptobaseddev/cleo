@@ -7,11 +7,13 @@
  * the `git patch-id --stable` of `git diff merge-base(base, head)..head` is equal on both heads.
  *
  * It fails closed. A diff that cannot be computed on either head, a binary change, an empty diff,
- * or any difference keeps the verdict stale. `git patch-id` ignores whitespace, so a second
- * fingerprint over the exact changed lines, byte for byte (no context), must match too: a
- * one-character whitespace edit inside a string is a different diff. Neither fingerprint sees where a
- * hunk sits, so a hunk whose pre-image (context and removed lines, whitespace folded as patch-id
- * folds it) matches more than one place in its base file never carries.
+ * or any difference keeps the verdict stale. `git patch-id` ignores whitespace and the breaks
+ * between lines, so a second fingerprint must match too. It hashes the exact changed lines, byte for
+ * byte (a one-character whitespace edit inside a string is a different diff), together with the
+ * hunks' shape: their three lines of context and changed lines with line breaks kept and whitespace
+ * folded within each line. Neither fingerprint sees where a hunk sits, so a hunk whose pre-image
+ * (context and removed lines, folded as patch-id folds them) matches more than one place in its
+ * base file never carries.
  *
  * The stored verdict is never rewritten. The check reads it with `carriedFrom` set, and each carry
  * is written once as a `review.carry-forward` audit row; a carry whose row cannot be written is not
@@ -89,6 +91,8 @@ const DIFF_CONFIG = [
   'diff.relative=false',
   '-c',
   'diff.noprefix=false',
+  '-c',
+  'core.quotePath=false',
 ];
 
 /** The flags every fingerprint diff is taken with: no drivers, no renames, submodules shown. */
@@ -143,8 +147,14 @@ function hunksUnambiguous(diff: string, base: string, cwd: string, run: GitRunne
       // git ends a path that contains a space with a tab.
       const name = line.slice(4).replace(/\t$/, '');
       if (name === '/dev/null') path = null;
-      else if (name.startsWith('a/')) path = name.slice(2);
-      else return false;
+      else if (name.startsWith('a/')) {
+        // The diff is read as latin1 (bytes); git paths are UTF-8. A path whose bytes are not
+        // UTF-8 that round-trips cannot be named to cat-file exactly, so the diff does not carry.
+        const bytes = Buffer.from(name.slice(2), 'latin1');
+        const utf8 = bytes.toString('utf-8');
+        if (!Buffer.from(utf8, 'utf-8').equals(bytes)) return false;
+        path = utf8;
+      } else return false;
     } else if (line.startsWith('@@')) {
       if (!settle()) return false;
       pre = [];
@@ -187,17 +197,20 @@ export function gitPatchFingerprint(
     const lines = exact.split('\n').filter((l) => CHANGE_LINE.test(l));
     // patch-id also drops the line breaks between context lines (`a`,`bc` reads as `ab`,`c`); the
     // hunks with their line boundaries, whitespace folded within each line, keep them apart.
-    const shape = diff
-      .split('\n')
-      .flatMap((l) =>
-        l.startsWith('index ')
-          ? []
-          : l.startsWith('@@')
-            ? ['@@']
+    // A `\ No newline` marker after an unchanged context line is main's business, not the PR's;
+    // the changed lines above keep the markers that follow an added or removed line.
+    const diffLines = diff.split('\n');
+    const shape = diffLines.flatMap((l, i) =>
+      l.startsWith('index ')
+        ? []
+        : l.startsWith('@@')
+          ? ['@@']
+          : l.startsWith('\\') && diffLines[i - 1]?.startsWith(' ')
+            ? []
             : /^[ +-]/.test(l) && !/^(\+\+\+|---) /.test(l)
               ? [l[0] + fold(l.slice(1))]
               : [l],
-      );
+    );
     return {
       patchId,
       contentSha256: createHash('sha256')

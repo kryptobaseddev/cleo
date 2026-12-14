@@ -604,6 +604,53 @@ describe('what the fingerprint sees (T14908)', () => {
     expect(gitPatchFingerprint(repo, 'main', merged)).toEqual(a);
   });
 
+  it('a clean main merge that only drops the final newline after the context still carries', async () => {
+    git('checkout', '-q', 'main');
+    write('src/nl.ts', 'one\ntwo\nthree\nfour\nfive\n');
+    commit('nl');
+    const pr = branch('nl-pr', () => write('src/nl.ts', 'one\ntwo\ninsert\nthree\nfour\nfive\n'));
+    git('checkout', '-q', 'main');
+    write('src/nl.ts', 'one\ntwo\nthree\nfour\nfive');
+    commit('main drops the final newline');
+    git('checkout', '-q', 'nl-pr');
+    git('merge', '-q', '--no-edit', 'main');
+    const merged = git('rev-parse', 'HEAD');
+    const a = gitPatchFingerprint(repo, 'main', pr);
+    expect(a).not.toBeNull();
+    expect(gitPatchFingerprint(repo, 'main', merged)).toEqual(a);
+  });
+
+  it('a non-ASCII path names its own blob: a relocation in it is caught, a clean merge carries', async () => {
+    const block = Array.from({ length: 6 }, () => '  step();').join('\n');
+    const twice = 'function a() {\n' + block + '\n}\nfunction b() {\n' + block + '\n}\n';
+    git('checkout', '-q', 'main');
+    write('src/café.ts', twice);
+    write('src/cafÃ©.ts', 'function c() {\n' + block + '\n}\n');
+    commit('accented files');
+    const inA = branch('acc-a', () =>
+      write(
+        'src/café.ts',
+        twice.replace(
+          '  step();\n  step();\n  step();\n',
+          '  step();\n  step();\n  step();\n  kill();\n',
+        ),
+      ),
+    );
+    expect(gitPatchFingerprint(repo, 'main', inA)).toBeNull();
+    const edit = branch('acc-edit', () =>
+      write('src/café.ts', twice.replace('function b() {', 'function b() {\n  start();')),
+    );
+    git('checkout', '-q', 'main');
+    write('src/other.ts', 'export const o = 4;\n');
+    commit('main moves once more');
+    git('checkout', '-q', 'acc-edit');
+    git('merge', '-q', '--no-edit', 'main');
+    const merged = git('rev-parse', 'HEAD');
+    const a = gitPatchFingerprint(repo, 'main', edit);
+    expect(a).not.toBeNull();
+    expect(gitPatchFingerprint(repo, 'main', merged)).toEqual(a);
+  });
+
   it('a missing final newline is a different diff', () => {
     git('checkout', '-q', 'main');
     write('src/last.ts', 'old\n');
