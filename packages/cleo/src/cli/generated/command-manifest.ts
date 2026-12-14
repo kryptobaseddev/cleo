@@ -962,6 +962,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/memory.js')).memoryCommand as CommandDef,
   },
   {
+    exportName: 'mergeCloseCommand',
+    name: 'merge-close',
+    description:
+      "Re-judge one PR's cleo/merge-close status now, in the foreground: posts it on an open PR's head even when unchanged, applies a merged PR; exits non-zero with the reason when nothing was refreshed",
+    load: async () => (await import('../commands/merge-close.js')).mergeCloseCommand as CommandDef,
+  },
+  {
     exportName: 'mergeCommand',
     name: 'merge',
     description: 'Merge open PRs that are green and reviewed on their exact head (train)',

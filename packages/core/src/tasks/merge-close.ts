@@ -24,9 +24,11 @@
 
 import { execFileSync } from 'node:child_process';
 import {
+  appendFileSync,
   closeSync,
   existsSync,
   linkSync,
+  mkdirSync,
   openSync,
   readFileSync,
   renameSync,
@@ -42,6 +44,7 @@ import type {
   GhPrViewPayload,
   MacosRegressionSync,
   MergeAttributionReceipt,
+  MergeCloseRefreshResult,
   MergeDirective,
   MergedCleanupResult,
   MergePrOutcome,
@@ -340,6 +343,8 @@ export interface MergeCiRun {
   status: string;
   /** The conclusion once completed, else null. */
   conclusion: string | null;
+  /** The run's page on GitHub, named in every wait and refusal (T14874); absent when gh gave none. */
+  url?: string;
 }
 
 /** `gh`'s answer when `--workflow` names no workflow of the repository. */
@@ -1141,8 +1146,13 @@ async function mergeCiWait(
   }
   if (run === null)
     return { reason: `no ${workflow} run on merge commit ${short} yet`, reran: false };
+  // T14874: every wait and refusal on a run names the run, so a reader opens it.
+  const seen = run.url ? ` (run ${run.url})` : ` (run ${run.runId})`;
   if (run.status !== 'completed')
-    return { reason: `${workflow} on merge commit ${short} is ${run.status}`, reran: false };
+    return {
+      reason: `${workflow} on merge commit ${short} is ${run.status}${seen}; nothing closes until it finishes green`,
+      reran: false,
+    };
   const { CURRENT_HEAD_STAND_IN_OPEN } = await import('../release/ci-evidence.js');
   // T14434: the ci: refusal says so while only a green head run is missing.
   const standInOpen = refusal.includes(CURRENT_HEAD_STAND_IN_OPEN);
@@ -1150,14 +1160,14 @@ async function mergeCiWait(
   if (run.conclusion === 'failure' || run.conclusion === 'timed_out') {
     if (standInOpen)
       return {
-        reason: `${workflow} failed on merge commit ${short}; waiting for a green ${workflow} run on the default branch's head, which stands in (${recheck}): ${refusal}`,
+        reason: `${workflow} failed on merge commit ${short}${seen}; waiting for a green ${workflow} run on the default branch's head, which stands in (${recheck}): ${refusal}`,
         reran: false,
       };
     // T14299, T14434: a failed run is never rerun. Name the commands that
     // close the task, never `cleo done --plan`, which offers the refused ci:<pr>.
     return {
       reason:
-        `${workflow} failed on merge commit ${short} and no later run stands in. To close ${taskId}, on the default branch's head run ` +
+        `${workflow} failed on merge commit ${short}${seen} and no later run stands in. To close ${taskId}, on the default branch's head run ` +
         `\`cleo verify ${taskId} --gate testsPassed --evidence tool:test-affected\` and ` +
         `\`cleo verify ${taskId} --gate qaPassed --evidence "tool:lint;tool:typecheck"\`, then \`cleo complete ${taskId}\``,
       reran: false,
@@ -1171,7 +1181,7 @@ async function mergeCiWait(
   const already = rows.some(
     (row) => (JSON.parse(row.detailsJson ?? '{}') as { mergeSha?: string }).mergeSha === sha,
   );
-  const was = `${workflow} on merge commit ${short} was ${run.conclusion} and no later run stands in`;
+  const was = `${workflow} on merge commit ${short} was ${run.conclusion}${seen} and no later run stands in`;
   if (already) return { reason: `${was}; its one rerun is done, waiting for it`, reran: false };
   if (dryRun || !deps.canRerun())
     return {
@@ -1705,16 +1715,33 @@ async function checkOpenPrs(
   dryRun: boolean,
   posted: Record<string, string>,
   only?: ReadonlySet<number>,
+  refresh: { force?: boolean; skip?: (prNumber: number, reason: string) => void } = {},
 ): Promise<NonNullable<MergeSweepResult['openChecks']>> {
+  // T14878: a targeted refresh says why it skipped a PR, never silently.
+  const skip = (prNumber: number, reason: string): void => {
+    if (only?.has(prNumber)) refresh.skip?.(prNumber, reason);
+  };
   const open = await deps.listOpenPrs(root);
-  if (open === null) return [];
+  if (open === null) {
+    for (const n of only ?? []) skip(n, 'gh could not list open PRs');
+    return [];
+  }
+  for (const n of only ?? [])
+    if (!open.some((pr) => pr.number === n)) skip(n, "not in gh's list of open PRs");
   const nowMs = deps.now ?? Date.now;
   const checks: NonNullable<MergeSweepResult['openChecks']> = [];
   for (const pr of open) {
     // T14817: a verdict refreshes only its own PR.
     if (only !== undefined && !only.has(pr.number)) continue;
     const { directives, errors } = parseMergeDirectives(pr.body);
-    if ((directives.length === 0 && errors.length === 0) || !pr.headRefOid) continue;
+    if (directives.length === 0 && errors.length === 0) {
+      skip(pr.number, 'the PR body has no Closes:/Refs: lines');
+      continue;
+    }
+    if (!pr.headRefOid) {
+      skip(pr.number, 'gh returned no head sha for the PR');
+      continue;
+    }
     // T14774: fail before merge with the exact rewrite first (the status keeps 140 chars).
     const rewrite =
       errors.length > 0 ? await rewriteMergeDirectives(storeRoot, pr.body).catch(() => []) : [];
@@ -1776,6 +1803,7 @@ async function checkOpenPrs(
       if (dryRun || prior === undefined) continue;
       if (await deps.setStatus(root, pr.headRefOid, 'pending', withJudgedAt(description, nowMs())))
         delete posted[String(pr.number)];
+      else skip(pr.number, 'gh could not post the cleo/merge-close status');
       continue;
     }
     const state = problems.length === 0 ? ('success' as const) : ('failure' as const);
@@ -1793,7 +1821,8 @@ async function checkOpenPrs(
     // T14817 AC5: the posted description says when it was judged; the time never decides
     // whether the status changed (a re-judged, unchanged status is not posted again).
     const judged = withJudgedAt(description, nowMs());
-    if (posted[String(pr.number)] === key) {
+    // T14878: a forced refresh (`cleo merge-close --pr N`) posts whatever the cache says.
+    if (refresh.force !== true && posted[String(pr.number)] === key) {
       // The cache says posted; trust it only while GitHub still shows it (T14722).
       const remote = await deps.getStatus(root, pr.headRefOid).catch(() => null);
       if (
@@ -1803,6 +1832,7 @@ async function checkOpenPrs(
         continue;
     }
     if (await deps.setStatus(root, pr.headRefOid, state, judged)) posted[String(pr.number)] = key;
+    else skip(pr.number, 'gh could not post the cleo/merge-close status');
   }
   return checks;
 }
@@ -1856,6 +1886,28 @@ export async function sweepMergedClosures(
   opts: MergeSweepOptions = {},
   deps: MergeCloseDeps = defaultMergeCloseDeps,
 ): Promise<MergeSweepResult> {
+  const result = await sweepUnderLock(storeRoot, opts, deps);
+  // T14878: a targeted refresh that did not happen says why, in the result and the refresh log.
+  const targets = opts.prNumbers ?? [];
+  if (result.skippedReason !== undefined && targets.length > 0)
+    result.refreshSkips = targets.map((prNumber) => ({
+      prNumber,
+      reason: result.skippedReason ?? '',
+    }));
+  if (!result.dryRun) {
+    const command = opts.forceStatus === true ? 'cleo merge-close' : 'cleo done --from-merge';
+    for (const s of result.refreshSkips ?? [])
+      logMergeCloseRefreshSkip(storeRoot, { pr: s.prNumber, command, reason: s.reason });
+  }
+  return result;
+}
+
+/** {@link sweepMergedClosures} up to its refresh report: throttle, gh, lock, then the sweep. */
+async function sweepUnderLock(
+  storeRoot: string,
+  opts: MergeSweepOptions,
+  deps: MergeCloseDeps,
+): Promise<MergeSweepResult> {
   const dryRun = opts.dryRun === true;
   const empty: MergeSweepResult = {
     swept: false,
@@ -1890,6 +1942,77 @@ export async function sweepMergedClosures(
   } finally {
     release();
   }
+}
+
+/** The refresh log under the project's `.cleo/logs/` (T14878). */
+export const MERGE_CLOSE_REFRESH_LOG = 'merge-close-refresh.jsonl';
+
+/**
+ * Append one line `{at, pr, command, reason}` to the project's merge-close refresh log
+ * (`.cleo/logs/merge-close-refresh.jsonl`) for a `cleo/merge-close` refresh that was skipped
+ * or failed (T14878). Best-effort: never throws.
+ *
+ * @param storeRoot - CLEO store root.
+ * @param entry - The PR, the command whose refresh was skipped, and why.
+ * @param now - Clock override for tests.
+ */
+export function logMergeCloseRefreshSkip(
+  storeRoot: string,
+  entry: { pr: number; command: string; reason: string },
+  now: () => number = Date.now,
+): void {
+  try {
+    const dir = join(storeRoot, '.cleo', 'logs');
+    mkdirSync(dir, { recursive: true });
+    const line = { at: new Date(now()).toISOString(), ...entry };
+    appendFileSync(join(dir, MERGE_CLOSE_REFRESH_LOG), `${JSON.stringify(line)}\n`);
+  } catch {
+    // Best-effort: a log that cannot be written never fails the refresh it reports.
+  }
+}
+
+/**
+ * `cleo merge-close --pr N` (T14878): re-judge one PR in the foreground. An open PR gets its
+ * `cleo/merge-close` status posted on its head even when the posted-status cache matches; a
+ * merged PR is applied like `cleo done --from-merge N`. Nothing refreshed is a result with the
+ * reason and a fix, never a silent success.
+ *
+ * @param storeRoot - CLEO store root.
+ * @param prNumber - The PR.
+ * @param opts - `dryRun`: judge, post nothing.
+ * @param deps - Outside access; defaults to `gh`.
+ * @returns The refreshed check or merged outcome, or why nothing was refreshed.
+ */
+export async function refreshMergeCloseStatus(
+  storeRoot: string,
+  prNumber: number,
+  opts: { dryRun?: boolean } = {},
+  deps: MergeCloseDeps = defaultMergeCloseDeps,
+): Promise<MergeCloseRefreshResult> {
+  const dryRun = opts.dryRun === true;
+  const result = await sweepMergedClosures(
+    storeRoot,
+    { force: true, prNumbers: [prNumber], forceStatus: true, ...(dryRun ? { dryRun } : {}) },
+    deps,
+  );
+  const fix = `Resolve the reason, then run: cleo merge-close --pr ${prNumber}`;
+  const skipped = result.refreshSkips?.find((s) => s.prNumber === prNumber);
+  if (skipped !== undefined) return { refreshed: false, prNumber, reason: skipped.reason, fix };
+  const openCheck = result.openChecks?.find((c) => c.prNumber === prNumber);
+  const merged = result.prs.find((p) => p.prNumber === prNumber);
+  if (openCheck === undefined && merged === undefined) {
+    const reason = 'the sweep judged nothing for this PR';
+    if (!dryRun)
+      logMergeCloseRefreshSkip(storeRoot, { pr: prNumber, command: 'cleo merge-close', reason });
+    return { refreshed: false, prNumber, reason, fix };
+  }
+  return {
+    refreshed: true,
+    prNumber,
+    dryRun,
+    ...(openCheck !== undefined ? { openCheck } : {}),
+    ...(merged !== undefined ? { merged } : {}),
+  };
 }
 
 /** The prefix of a reason that waits only for independent reviewer verdicts. */
@@ -2035,9 +2158,14 @@ async function runSweep(
   const waitingIn = normalizeWaiting(state.waiting, startedAt);
   const waitingOut: Record<string, WaitingEntry> = {};
   const agedOut: Array<[number, WaitingEntry]> = [];
+  const unreadSkips: NonNullable<MergeSweepResult['refreshSkips']> = [];
   if (targeted) {
     const viewed = await Promise.all((opts.prNumbers ?? []).map((n) => deps.viewPr(root, n)));
     prs = viewed.filter((pr): pr is MergedPrRecord => pr !== null);
+    // T14878: a PR gh could not read is a skipped refresh, never a silent one.
+    for (const n of opts.prNumbers ?? [])
+      if (!prs.some((pr) => pr.number === n))
+        unreadSkips.push({ prNumber: n, reason: 'gh could not read the PR' });
   } else {
     const listed = await listSweepWindows(deps, root, state, since, opts.since !== undefined);
     if (listed === null) return { ...empty, skippedReason: 'gh could not list merged PRs' };
@@ -2072,7 +2200,11 @@ async function runSweep(
     }
   }
   const required = await deps.requiredChecks(storeRoot);
-  const result: MergeSweepResult = { ...empty, swept: true };
+  const result: MergeSweepResult = {
+    ...empty,
+    swept: true,
+    ...(unreadSkips.length > 0 ? { refreshSkips: unreadSkips } : {}),
+  };
   const oldest = backlog[0];
   if (oldest)
     result.truncated = {
@@ -2084,8 +2216,14 @@ async function runSweep(
   const carried: number[] = [];
   // T14817: a one-PR refresh of an open PR also refreshes that PR's status (and only that PR's);
   // applying an open PR's lines stays a refusal ("has not merged").
+  // T14878: `cleo merge-close --pr N --dry-run` judges the open PR and posts nothing.
   const refreshOpen =
-    targeted && !dryRun ? new Set(prs.filter((p) => p.mergedAt === '').map((p) => p.number)) : null;
+    targeted && (!dryRun || opts.forceStatus === true)
+      ? new Set(prs.filter((p) => p.mergedAt === '').map((p) => p.number))
+      : null;
+  const skip = (prNumber: number, reason: string): void => {
+    result.refreshSkips = [...(result.refreshSkips ?? []), { prNumber, reason }];
+  };
   const work = async (): Promise<MergeSweepHooks> => {
     const hooks = await applyMergedPrs(
       storeRoot,
@@ -2100,8 +2238,11 @@ async function runSweep(
       clock,
     );
     if (refreshOpen !== null && refreshOpen.size > 0) {
-      result.openChecks = await checkOpenPrs(storeRoot, root, deps, dryRun, statuses, refreshOpen);
-      writeSweepState(storeRoot, { ...readSweepState(storeRoot), statuses });
+      result.openChecks = await checkOpenPrs(storeRoot, root, deps, dryRun, statuses, refreshOpen, {
+        force: opts.forceStatus === true,
+        skip,
+      });
+      if (!dryRun) writeSweepState(storeRoot, { ...readSweepState(storeRoot), statuses });
     }
     if (!targeted) {
       result.openChecks = await checkOpenPrs(storeRoot, root, deps, dryRun, statuses);
@@ -2619,16 +2760,22 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   },
   async mergeCiRun(root, sha, workflow) {
     const args = ['run', 'list', '--commit', sha, '--workflow', workflow, '--limit', '1'];
-    const result = await ghOrError([...args, '--json', 'databaseId,status,conclusion'], root);
+    const result = await ghOrError([...args, '--json', 'databaseId,status,conclusion,url'], root);
     if ('error' in result) return result;
     const [run] = JSON.parse(result.out) as Array<{
       databaseId?: number;
       status?: string;
       conclusion?: string | null;
+      url?: string;
     }>;
     return run?.databaseId === undefined
       ? null
-      : { runId: run.databaseId, status: run.status ?? '', conclusion: run.conclusion ?? null };
+      : {
+          runId: run.databaseId,
+          status: run.status ?? '',
+          conclusion: run.conclusion ?? null,
+          ...(typeof run.url === 'string' && run.url !== '' ? { url: run.url } : {}),
+        };
   },
   async listWorkflows(root) {
     const { defaultListWorkflows } = await import('../release/ci-evidence.js');

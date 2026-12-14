@@ -2,7 +2,7 @@
  * The detached merge sweep start (T14817): a recorded verdict or request starts it at once;
  * the lazy start on read commands still obeys the 5-minute claim.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +12,7 @@ vi.mock('@cleocode/core/tasks/merge-close.js', async (importOriginal) => ({
   lazySweepBlockedReason: async () => null,
 }));
 
-import { startMergeSweep } from '../merge-sweep-spawn.js';
+import { reportMergeCloseNotRefreshed, startMergeSweep } from '../merge-sweep-spawn.js';
 
 describe('startMergeSweep (T14817)', () => {
   let root: string;
@@ -156,5 +156,33 @@ describe('startMergeSweep (T14817)', () => {
       deps: deps({ GH_TOKEN: 'x' }),
     });
     expect(res.started).toBe(false);
+  });
+});
+
+describe("a verdict's refresh that did not start says so (T14878)", () => {
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'merge-close-refresh-'));
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it('prints the reason and the cleo merge-close fix on stderr, and logs it', async () => {
+    const lines: string[] = [];
+    await reportMergeCloseNotRefreshed(
+      root,
+      3122,
+      'not a ciSatisfies project',
+      (line) => void lines.push(line),
+    );
+    expect(lines).toEqual([
+      'cleo/merge-close not refreshed for PR #3122: not a ciSatisfies project. Run: cleo merge-close --pr 3122\n',
+    ]);
+    const log = join(root, '.cleo', 'logs', 'merge-close-refresh.jsonl');
+    expect(existsSync(log)).toBe(true);
+    expect(JSON.parse(readFileSync(log, 'utf-8').trim())).toMatchObject({
+      pr: 3122,
+      command: 'cleo review',
+      reason: 'not a ciSatisfies project',
+    });
   });
 });
