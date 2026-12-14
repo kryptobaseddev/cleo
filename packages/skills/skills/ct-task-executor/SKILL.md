@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.16.2
+  version: 2.17.0
   tier: core
   install: harness
   covers:
