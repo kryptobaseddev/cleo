@@ -531,19 +531,63 @@ export interface ReviewAuthorFallback {
 }
 
 /**
- * One identity key for the author/self-review comparison (T14850 B5): a trailing
- * `@host` is dropped (`cleo-dev@mac-mini` is `cleo-dev`), then case and every
- * non-alphanumeric character (`CleoDev`, `cleo-dev`, `Cleo Dev` are one identity).
+ * One identity key for the author/self-review comparison (T14852): NFKC first (full-width
+ * letters become ASCII), then a trailing `@host` is dropped (`cleo-dev@mac-mini` is `cleo-dev`),
+ * lowercased, Cyrillic and Greek look-alikes folded to Latin, and every remaining
+ * non-alphanumeric character removed (`CleoDev`, `cleo-dev`, `Cleo Dev` are one identity).
  * A leading `@` is not a host.
  */
 export function identityKey(name: string): string {
-  const trimmed = name.trim();
+  const trimmed = name.normalize('NFKC').trim();
   const at = trimmed.indexOf('@');
   const base = at > 0 ? trimmed.slice(0, at) : trimmed;
-  return base.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  let folded = '';
+  for (const ch of base.toLowerCase()) folded += CONFUSABLES[ch] ?? ch;
+  return folded.replace(/[^a-z0-9]+/g, '');
 }
 
-/** Whether `reviewer` is one of `authors`, by session or by agent, compared with {@link identityKey} (T14850 B5). */
+/** Cyrillic and Greek letters that render like a Latin letter, mapped to that letter (T14852). */
+const CONFUSABLES: Readonly<Record<string, string>> = {
+  // Cyrillic
+  а: 'a',
+  в: 'b',
+  с: 'c',
+  ԁ: 'd',
+  е: 'e',
+  һ: 'h',
+  і: 'i',
+  ј: 'j',
+  к: 'k',
+  м: 'm',
+  о: 'o',
+  р: 'p',
+  ѕ: 's',
+  т: 't',
+  у: 'y',
+  х: 'x',
+  ԛ: 'q',
+  ԝ: 'w',
+  ӏ: 'l',
+  г: 'r',
+  п: 'n',
+  // Greek
+  α: 'a',
+  β: 'b',
+  ε: 'e',
+  η: 'n',
+  ι: 'i',
+  κ: 'k',
+  ν: 'v',
+  ο: 'o',
+  ρ: 'p',
+  τ: 't',
+  υ: 'u',
+  χ: 'x',
+  ζ: 'z',
+  γ: 'y',
+};
+
+/** Whether `reviewer` is one of `authors`, by session or by agent, compared with {@link identityKey} (T14852). */
 export function reviewerIsAuthor(
   authors: Pick<ReviewAuthors, 'sessionIds' | 'agentIds'>,
   reviewer: { sessionId: string | null; agentId: string | null },
@@ -625,12 +669,37 @@ export async function recordReviewVerdict(
       },
     );
   }
-  // T14850 B1: with CLEO_AGENT_ID unset, the reviewer's agent is the handle its bound session registered under.
-  const reviewer = {
-    sessionId: bound.session.id,
-    agentId:
-      env['CLEO_AGENT_ID'] || bound.session.agentHandle || bound.session.agentIdentifier || null,
-  };
+  // T14852: the reviewer's agent is the handle its bound session registered under; CLEO_AGENT_ID
+  // is only the fallback for a session that carries no handle. A caller sets CLEO_AGENT_ID freely,
+  // so a value that names a different agent than the session handle is refused, never trusted.
+  const envAgent = (env['CLEO_AGENT_ID'] ?? '').trim();
+  const sessionAgent = (bound.session.agentHandle || bound.session.agentIdentifier || '').trim();
+  if (
+    envAgent !== '' &&
+    sessionAgent !== '' &&
+    identityKey(envAgent) !== identityKey(sessionAgent)
+  ) {
+    // @sync-invariant none:input-shape a verdict whose CLEO_AGENT_ID disagrees with the session handle is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `CLEO_AGENT_ID=${envAgent} names a different agent than the bound session ${bound.session.id} (handle ${sessionAgent}); a review verdict is recorded as the session's own agent`,
+      {
+        fix: `Unset CLEO_AGENT_ID, or set it to ${sessionAgent}, and record the verdict again. To review as another agent, use that agent's own CLEO session.`,
+      },
+    );
+  }
+  const reviewerAgent = sessionAgent || envAgent;
+  if (reviewerAgent === '') {
+    // @sync-invariant none:input-shape a verdict from a reviewer with no resolvable agent identity is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `The bound session ${bound.session.id} has no agent handle and CLEO_AGENT_ID is unset, so the reviewer has no identity and an independent review cannot be proven`,
+      {
+        fix: 'Record the verdict with CLEO_AGENT_ID=<your agent id>, or from a session started under your agent handle.',
+      },
+    );
+  }
+  const reviewer = { sessionId: bound.session.id, agentId: reviewerAgent };
 
   const packet = await buildReviewPacket(projectRoot, input.prNumber, input.taskId, opts.deps);
   const criterion = packet.acs.find((a) => a.alias === input.ac);
@@ -790,6 +859,17 @@ export async function recordReviewVerdict(
     }
   }
   const acRow = (await accessor.getAcRows(input.taskId)).find((r) => `AC${r.ordinal}` === input.ac);
+  // T14865: recording the same verdict again is idempotent. When this reviewer's latest
+  // verdict on this criterion and head already says the same thing about the same packet
+  // and criterion text, that verdict is returned and no row is added. A different outcome,
+  // head, packet, criterion text or --answers still records a new verdict that supersedes.
+  const repeat = await repeatedVerdict(projectRoot, input, {
+    headSha: packet.headSha,
+    packetSha256: packet.packetSha256,
+    acTextSha256: acRow ? acTextSha256(acRow.text) : undefined,
+    reviewer,
+  });
+  if (repeat !== undefined) return repeat;
   const verdict: ReviewVerdict = {
     id: randomUUID(),
     taskId: input.taskId,
@@ -816,6 +896,43 @@ export async function recordReviewVerdict(
     details: verdict,
   });
   return verdict;
+}
+
+/**
+ * This reviewer's latest verdict on the same criterion and head when it repeats the one
+ * being recorded (T14865): same outcome, packet, criterion text, --answers and kind
+ * (shadow or counted). Reviewer identity is the same session and the same agent id.
+ */
+async function repeatedVerdict(
+  projectRoot: string,
+  input: ReviewVerdictInput,
+  bound: {
+    headSha: string;
+    packetSha256: string;
+    acTextSha256: string | undefined;
+    reviewer: { sessionId: string; agentId: string | null };
+  },
+): Promise<ReviewVerdict | undefined> {
+  const prior = (
+    input.shadow === true
+      ? await shadowVerdictsFor(projectRoot, input.taskId, input.prNumber)
+      : await reviewVerdictsFor(projectRoot, input.taskId, input.prNumber)
+  ).filter(
+    (v) =>
+      v.ac === input.ac &&
+      v.headSha === bound.headSha &&
+      v.reviewer.sessionId === bound.reviewer.sessionId &&
+      (v.reviewer.agentId ?? null) === bound.reviewer.agentId,
+  );
+  const latest = prior.at(-1);
+  if (latest === undefined) return undefined;
+  const same =
+    latest.verdict === input.verdict &&
+    latest.packetSha256 === bound.packetSha256 &&
+    latest.acTextSha256 === bound.acTextSha256 &&
+    (latest.answers ?? undefined) === (input.answers ?? undefined) &&
+    (latest.shadow === true) === (input.shadow === true);
+  return same ? latest : undefined;
 }
 
 function isVerdict(v: unknown): v is ReviewVerdict {

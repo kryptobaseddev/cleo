@@ -446,6 +446,18 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
     session.notes.push(params.note);
   }
 
+  // T14805: an explicit end stops the session's own worker process group, by the same
+  // checks as a finished task's, before the write below gives its lease back (the lease
+  // is what records the process). Never the caller's own group or ancestors. The raw
+  // status writes (orphan/abandon sweeps, bulk saves in db-helpers) deliberately do not
+  // signal: a session can be marked orphaned while its worker still works.
+  try {
+    const { endSessionWorker } = await import('../orchestrate/worker-finish.js');
+    await endSessionWorker(session.id, projectRoot);
+  } catch {
+    // Best-effort: the lease is given back by the write below either way.
+  }
+
   await accessor.upsertSingleSession(session);
 
   // T13425: free the worktree locks this session holds (never throws).
@@ -572,14 +584,14 @@ export async function resumeSession(
 }
 
 /**
- * The row limit a session list applies (T14876): undefined (no limit) for an
+ * The row limit a session list applies (T14888): undefined (no limit) for an
  * absent, 0 or non-numeric limit, and at least 1 otherwise. SQLite reads a
  * negative LIMIT as "no limit", so ?limit=-1 from an HTTP caller used to list
  * the whole table.
  *
  * @param limit - The limit a caller passed.
  * @returns A whole number of at least 1, or undefined for no limit.
- * @task T14876
+ * @task T14888
  */
 export function normalizeSessionListLimit(limit: number | null | undefined): number | undefined {
   if (typeof limit !== 'number' || Number.isNaN(limit) || limit === 0) return undefined;
@@ -597,7 +609,7 @@ export async function listSessions(
   params: SessionListParams,
 ): Promise<Session[]> {
   const accessor = await getTaskAccessor(projectRoot);
-  // T14853/T14860/T14876: narrow, order and limit in SQL. A whole-table read
+  // T14853/T14860/T14888: narrow, order and limit in SQL. A whole-table read
   // materialises every session's debrief and handoff JSON and exhausted the
   // heap on large stores; with a limit only the newest rows are ever read, and
   // an unlimited read is still ordered by the store (newest first, ties by id
