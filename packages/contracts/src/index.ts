@@ -1449,6 +1449,8 @@ export type {
   AdminStatsParams,
   AdminTokenMutateParams,
   AdminTokenQueryParams,
+  AdminToolTreeParams,
+  AdminToolTreeResult,
   AdminVersionParams,
 } from './operations/admin.js';
 // Dialectic Evaluator operation types (T1087 Wave 3)

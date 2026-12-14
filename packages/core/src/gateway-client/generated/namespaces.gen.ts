@@ -240,6 +240,7 @@ import {
   queryAdminSmokeProvider,
   queryAdminStats,
   queryAdminToken,
+  queryAdminToolTree,
   queryAdminVersion,
   queryAttentionList,
   queryAttentionShow,
@@ -539,6 +540,7 @@ export const GENERATED_NAMESPACES = {
     stats: queryAdminStats,
     tokenMutate: mutateAdminToken,
     tokenQuery: queryAdminToken,
+    toolTree: queryAdminToolTree,
     version: queryAdminVersion,
   },
   attention: {

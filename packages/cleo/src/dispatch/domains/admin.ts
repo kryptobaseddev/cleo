@@ -935,6 +935,24 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
     return lafsSuccess(result.data, 'smoke.provider');
   },
 
+  'tool-tree': async (params) => {
+    if (params.detail !== undefined && !['names', 'index', 'full'].includes(params.detail)) {
+      return lafsError('E_INVALID_INPUT', 'detail must be one of: names, index, full', 'tool-tree');
+    }
+    try {
+      const { buildToolTree } = await import('../../cli/lib/tool-tree.js');
+      const tree = await buildToolTree({
+        domain: params.domain,
+        command: params.command,
+        mcpOnly: params.mcpOnly === true,
+        detail: params.detail,
+      });
+      return lafsSuccess(tree, 'tool-tree');
+    } catch (err) {
+      return lafsError('E_INTERNAL', err instanceof Error ? err.message : String(err), 'tool-tree');
+    }
+  },
+
   'hooks.matrix': async (params) => {
     const result = await systemHooksMatrix({
       providerIds: params.providerIds,
@@ -1449,6 +1467,7 @@ const QUERY_OPS = new Set<string>([
   'smoke',
   'smoke.provider',
   'hooks.matrix',
+  'tool-tree',
 ]);
 
 const MUTATE_OPS = new Set<string>([
@@ -1669,6 +1688,7 @@ export class AdminHandler implements DomainHandler {
         'smoke',
         'smoke.provider',
         'hooks.matrix',
+        'tool-tree',
       ],
       mutate: [
         'init',

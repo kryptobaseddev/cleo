@@ -10254,6 +10254,51 @@ export type QueryAdminHooksMatrixResponses = {
 
 export type QueryAdminHooksMatrixResponse = QueryAdminHooksMatrixResponses[keyof QueryAdminHooksMatrixResponses];
 
+export type QueryAdminToolTreeData = {
+    body?: {
+        /**
+         * Keep only operations of this domain (and the CLI commands that dispatch to it)
+         */
+        domain?: string;
+        /**
+         * Keep only this top-level CLI command and the operations it dispatches to
+         */
+        command?: string;
+        /**
+         * Keep only MCP-exposed operations and drop the CLI tree
+         */
+        mcpOnly?: boolean;
+        /**
+         * Detail level: names (default: paths, operation keys and MCP tool names), index (plus one-line descriptions and CLI links) or full (plus args, params, examples; large, slice it with domain or command)
+         */
+        detail?: 'names' | 'index' | 'full';
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/admin/tool-tree';
+};
+
+export type QueryAdminToolTreeResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryAdminToolTreeResponse = QueryAdminToolTreeResponses[keyof QueryAdminToolTreeResponses];
+
 export type QueryAdminMapData = {
     body?: {
         /**

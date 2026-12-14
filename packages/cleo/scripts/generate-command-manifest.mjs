@@ -52,22 +52,47 @@ const NAME_RE = /name\s*:\s*['"`]([^'"`]+)['"`]/;
 // 'Accepts SEVERAL ids — '. These strings are what agents read in --help.
 const DESC_RE = /description\s*:\s*(['"`])((?:\\.|[^\\])*?)\1/;
 
+/**
+ * Match a registry dispatch call with literal gateway, domain and operation:
+ * dispatchFromCli('query', 'tasks', 'find', ...) or dispatchRaw(...). The
+ * linked operation keys feed the tool tree (cleo ops --tree). Static and best
+ * effort: a call whose operation name is computed is not seen.
+ */
+const DISPATCH_RE =
+  /dispatch(?:FromCli|Raw)\(\s*['"](?:query|mutate)['"]\s*,\s*['"]([a-z]+)['"]\s*,\s*['"]([A-Za-z0-9._-]+)['"]/g;
+
+function extractDispatches(block) {
+  const keys = new Set();
+  let m;
+  DISPATCH_RE.lastIndex = 0;
+  while ((m = DISPATCH_RE.exec(block)) !== null) keys.add(m[1] + '.' + m[2]);
+  return [...keys].sort();
+}
+
 function extractFromFile(file) {
   const text = readFileSync(file, 'utf8');
-  const results = [];
+  const found = [];
   let match;
+  COMMAND_BLOCK_RE.lastIndex = 0;
   while ((match = COMMAND_BLOCK_RE.exec(text)) !== null) {
-    const exportName = match[1];
-    const metaBlock = match[2];
-    const nameMatch = metaBlock.match(NAME_RE);
-    const descMatch = metaBlock.match(DESC_RE);
-    if (!nameMatch) continue; // skip if no name field
+    found.push({ index: match.index, exportName: match[1], metaBlock: match[2] });
+  }
+  const results = [];
+  found.forEach((f, i) => {
+    const nameMatch = f.metaBlock.match(NAME_RE);
+    const descMatch = f.metaBlock.match(DESC_RE);
+    if (!nameMatch) return; // skip if no name field
+    // A command's block runs from the previous export (or the file start, so
+    // helpers and nested subcommands declared above it count) to its own end.
+    const start = i === 0 ? 0 : f.index;
+    const end = i + 1 < found.length ? found[i + 1].index : text.length;
     results.push({
-      exportName,
+      exportName: f.exportName,
       name: nameMatch[1],
       description: descMatch ? descMatch[2] : '',
+      dispatches: extractDispatches(text.slice(start, end)),
     });
-  }
+  });
   return results;
 }
 
@@ -153,6 +178,12 @@ export interface CommandManifestEntry {
   readonly name: string;
   /** Short description shown in \`cleo --help\`. Matches \`meta.description\` in source. */
   readonly description: string;
+  /**
+   * \`domain.operation\` keys this command dispatches to, found by scanning its
+   * source for literal dispatch calls. Static and best effort; feeds
+   * \`cleo ops --tree\` (T14857).
+   */
+  readonly dispatches: readonly string[];
   /** Dynamic import — resolves to the full \`CommandDef\` only when invoked. */
   readonly load: () => Promise<CommandDef>;
 }
@@ -166,6 +197,7 @@ export interface CommandManifestEntry {
       `    exportName: '${e.exportName}',`,
       `    name: '${e.name}',`,
       `    description: '${desc}',`,
+      `    dispatches: ${JSON.stringify(e.dispatches).replace(/"/g, "'")},`,
       `    load: async () => (await import('${e.importPath}')).${e.exportName} as CommandDef,`,
       `  },`,
     );
