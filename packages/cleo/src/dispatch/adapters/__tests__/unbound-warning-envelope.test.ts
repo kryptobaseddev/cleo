@@ -39,14 +39,18 @@ describe('unbound-session warning placement (T14866)', () => {
     drainWarnings();
     out = [];
     err = [];
-    vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => {
-      out.push(String(chunk));
-      return true;
-    });
-    vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
-      err.push(String(chunk));
-      return true;
-    });
+    // A real stream write may carry a callback, (chunk, cb) or (chunk, encoding, cb): honour it,
+    // or a caller waiting on the flush callback hangs (T14890 nit 3).
+    const capture =
+      (sink: string[]) =>
+      (chunk: string | Uint8Array, encodingOrCb?: unknown, cb?: unknown): boolean => {
+        sink.push(String(chunk));
+        const done = typeof encodingOrCb === 'function' ? encodingOrCb : cb;
+        if (typeof done === 'function') done();
+        return true;
+      };
+    vi.spyOn(process.stdout, 'write').mockImplementation(capture(out) as never);
+    vi.spyOn(process.stderr, 'write').mockImplementation(capture(err) as never);
   });
 
   afterEach(() => {
@@ -82,6 +86,26 @@ describe('unbound-session warning placement (T14866)', () => {
     await warnUnboundMutation(req);
     expect(err.join('')).toContain('[cleo] warning: no session is bound to this terminal');
     expect(drainWarnings()).toBeUndefined();
+  });
+
+  it('--human --quiet drops the stderr line too, and queues nothing (T14890 nit 2)', async () => {
+    setFormatContext({ format: 'human', source: 'flag', quiet: true });
+    await warnUnboundMutation(req);
+    expect(err.join('')).toBe('');
+    expect(drainWarnings()).toBeUndefined();
+  });
+
+  it('the write mocks honour callback-style writes (T14890 nit 3)', () => {
+    let flushed = 0;
+    process.stderr.write('x', () => {
+      flushed++;
+    });
+    process.stdout.write('y', 'utf8', () => {
+      flushed++;
+    });
+    expect(flushed).toBe(2);
+    expect(err.join('')).toBe('x');
+    expect(out.join('')).toBe('y');
   });
 
   it('--quiet drops it in both places (AC3)', async () => {
