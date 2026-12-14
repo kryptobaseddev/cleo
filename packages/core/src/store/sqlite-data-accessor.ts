@@ -18,6 +18,7 @@ import type {
   AcRow,
   ArchiveReasonValue,
   Session,
+  SessionCountFilter,
   SessionLoadFilter,
   Task,
   TaskClaim,
@@ -1536,6 +1537,26 @@ function sessionScopeTypeSql(scopeJson: typeof schema.sessions.scopeJson): SQL {
 }
 
 /**
+ * The WHERE conditions a {@link SessionLoadFilter} or {@link SessionCountFilter}
+ * narrows by (T14453, T14860). One builder serves the load and the count, so a
+ * count always matches the rows a load of the same filter returns.
+ */
+function sessionFilterConditions(filter: SessionLoadFilter): SQL[] {
+  const t = schema.sessions;
+  const conditions: SQL[] = [];
+  if (filter.id !== undefined) conditions.push(eq(t.id, filter.id));
+  if (filter.status !== undefined) conditions.push(eq(t.status, filter.status));
+  if (filter.excludeStatus !== undefined) conditions.push(ne(t.status, filter.excludeStatus));
+  if (filter.scopeType !== undefined)
+    conditions.push(sql`${sessionScopeTypeSql(t.scopeJson)} = ${filter.scopeType}`);
+  if (filter.withHandoff) conditions.push(or(isNotNull(t.handoffJson), isNotNull(t.debriefJson))!);
+  if (filter.newestEnded) conditions.push(isNotNull(t.endedAt));
+  const before = filter.newestEnded?.before;
+  if (before) conditions.push(sql`(${t.endedAt}, ${t.id}) < (${before.endedAt}, ${before.id})`);
+  return conditions;
+}
+
+/**
  * `queryTasks({ summary: true })` columns (T14682): every task column but the
  * free text a ranking or a briefing never reads.
  */
@@ -1929,17 +1950,33 @@ async function createOwnedSqliteDataAccessor(
       // T14453: narrow in SQL — a whole-table read materialises every debrief
       // and handoff blob, which exhausted the heap on a 2.2 GB store.
       const t = schema.sessions;
-      const conditions: SQL[] = [];
-      if (filter.id !== undefined) conditions.push(eq(t.id, filter.id));
-      if (filter.status !== undefined) conditions.push(eq(t.status, filter.status));
-      if (filter.scopeType !== undefined)
-        conditions.push(sql`${sessionScopeTypeSql(t.scopeJson)} = ${filter.scopeType}`);
-      if (filter.withHandoff)
-        conditions.push(or(isNotNull(t.handoffJson), isNotNull(t.debriefJson))!);
-      if (filter.newestEnded) conditions.push(isNotNull(t.endedAt));
-      const before = filter.newestEnded?.before;
-      if (before) conditions.push(sql`(${t.endedAt}, ${t.id}) < (${before.endedAt}, ${before.id})`);
+      const conditions = sessionFilterConditions(filter);
       const where = conditions.length > 0 ? and(...conditions) : undefined;
+      if (filter.newestStarted) {
+        // T14860: the newest-first window in SQL. Page on the id alone, then
+        // read only the page's rows, like newestEnded below.
+        const { limit, offset } = filter.newestStarted;
+        const startedPage = await db
+          .select({ id: t.id })
+          .from(t)
+          .where(where)
+          .orderBy(desc(t.startedAt), desc(t.id))
+          .limit(limit)
+          .offset(offset ?? 0)
+          .all();
+        if (startedPage.length === 0) return [];
+        const startedIds = startedPage.map((row) => row.id);
+        const startedById = new Map(
+          (await db.select().from(t).where(inArray(t.id, startedIds)).all()).map((row) => [
+            row.id,
+            row,
+          ]),
+        );
+        return startedIds.flatMap((id) => {
+          const row = startedById.get(id);
+          return row ? [rowToSession(row)] : [];
+        });
+      }
       if (!filter.newestEnded)
         return (await db.select().from(t).where(where).all()).map(rowToSession);
       // Page on the id alone, then read only the page's rows: ordering a
@@ -1960,6 +1997,19 @@ async function createOwnedSqliteDataAccessor(
         const row = byId.get(id);
         return row ? [rowToSession(row)] : [];
       });
+    },
+
+    // ---- countSessions ----
+
+    async countSessions(filter?: SessionCountFilter): Promise<number> {
+      const db = await getDb(cwd);
+      const conditions = filter ? sessionFilterConditions(filter) : [];
+      const [row] = await db
+        .select({ n: sql<number>`count(*)` })
+        .from(schema.sessions)
+        .where(conditions.length > 0 ? and(...conditions) : undefined)
+        .all();
+      return Number(row?.n ?? 0);
     },
 
     // ---- saveSessions ----

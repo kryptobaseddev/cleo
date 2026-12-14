@@ -8,6 +8,7 @@
 import type { TimelineBrainParams, TimelineBrainResult } from '@cleocode/contracts';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { typedAll } from '../../store/typed-query.js';
+import { toIsoUtc, withIsoDates } from '../brain-dates.js';
 import type { BrainTimelineNeighborRow } from '../brain-row-types.js';
 
 /**
@@ -151,8 +152,12 @@ export async function timelineBrain(
   );
 
   return {
-    anchor: { id: anchorId, type: anchorType, data: anchorData },
-    before: beforeRows.map((r) => ({ id: r.id, type: r.type, date: r.date })),
-    after: afterRows.map((r) => ({ id: r.id, type: r.type, date: r.date })),
+    anchor: {
+      id: anchorId,
+      type: anchorType,
+      data: anchorData && typeof anchorData === 'object' ? withIsoDates(anchorData) : anchorData,
+    },
+    before: beforeRows.map((r) => ({ id: r.id, type: r.type, date: toIsoUtc(r.date) })),
+    after: afterRows.map((r) => ({ id: r.id, type: r.type, date: toIsoUtc(r.date) })),
   };
 }
