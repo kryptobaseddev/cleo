@@ -1565,3 +1565,28 @@ export async function taskChangeMergeState(
     ...lookupFailed(),
   };
 }
+
+/**
+ * The files of a task's merged change, as `cleo complete` judges it (T14916):
+ * the carry target {@link taskChangeMergeState} names (`landing`, else the
+ * derived change set), so `tool:test-affected` on a checkout of origin's
+ * default branch tests the same affected set completion asks a run to cover.
+ * Fails closed: an unmerged or unknown change, or one listing no files, gives
+ * null.
+ *
+ * @param task - The task whose change is examined.
+ * @param storeRoot - CLEO store root.
+ * @param deps - Change-set I/O and git/`gh` probes.
+ * @returns The merged change's repo-relative files, or null.
+ * @task T14916
+ */
+export async function mergedChangeFiles(
+  task: ChangeSetTask,
+  storeRoot: string,
+  deps: MergeProbeDeps = {},
+): Promise<string[] | null> {
+  const verdict = await taskChangeMergeState(task, storeRoot, deps);
+  if (verdict.state !== 'merged') return null;
+  const files = (verdict.landing ?? verdict.changeSet)?.files ?? [];
+  return files.length > 0 ? files : null;
+}

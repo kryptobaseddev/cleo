@@ -1061,6 +1061,38 @@ describe('tool:test-affected evidence', () => {
       expect(r.ok && r.atom.kind === 'tool' && r.atom.scopeReason).toMatch(/merged/);
     });
 
+    it('T14916: on main after the merge, tool:test-affected runs the merged change (commit:+files:)', async () => {
+      initRepo(
+        `node -e "process.exit(process.argv.slice(1).join(',')==='@x/a,@x/b,@x/d'?0:3)" {packages}`,
+      );
+      writeFileSync(join(root, 'packages/a/src/index.ts'), "export const n = 'changed';\n");
+      git(root, ['commit', '-q', '-am', 'T1: change a']);
+      const sha = git(root, ['rev-parse', 'HEAD']);
+      git(root, ['switch', '-q', 'main']);
+      git(root, ['merge', '-q', '--ff-only', 'task/T1']);
+      git(root, ['push', '-q', 'origin', 'main']);
+      git(root, ['branch', '-q', '-D', 'task/T1']);
+      // No task: nothing differs from origin, so the scope still fails closed.
+      const bare = await validateAtom({ kind: 'tool', tool: 'test-affected' }, root);
+      expect(!bare.ok && bare.reason, JSON.stringify(bare)).toMatch(/touches no workspace package/);
+      const landed = context([
+        { kind: 'commit', sha, shortSha: sha.slice(0, 7) },
+        { kind: 'files', files: [{ path: 'packages/a/src/index.ts', sha256: 'x' }] },
+      ] as EvidenceAtom[]);
+      const r = await validateAtom(
+        { kind: 'tool', tool: 'test-affected' },
+        root,
+        'T1',
+        undefined,
+        landed,
+      );
+      expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({
+        tool: 'test-affected',
+        scope: 'affected',
+        affectedPackages: ['@x/a', '@x/b', '@x/d'],
+      });
+    });
+
     it('an affected dependent with no test project fails closed to the full suite', async () => {
       writeFileSync(
         join(root, 'packages/b/package.json'),

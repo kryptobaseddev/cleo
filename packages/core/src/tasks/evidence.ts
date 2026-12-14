@@ -1771,12 +1771,24 @@ export interface EvidenceExecutionRootHints {
  */
 async function validateAffectedTests(
   roots: EvidenceRoots,
-  taskId: string | undefined,
+  task: EvidenceValidationContext['task'] | undefined,
 ): Promise<AtomValidation> {
   const { planAffectedTestRun } = await import('./affected-packages.js');
-  const run = await planAffectedTestRun(roots.storeRoot, roots.executionRoot, { wait: true });
+  // T14916: a checkout with no diff tests the task's merged change, the set
+  // `cleo complete` asks a run to cover.
+  const run = await planAffectedTestRun(roots.storeRoot, roots.executionRoot, {
+    wait: true,
+    ...(task
+      ? {
+          mergedChange: async () =>
+            (await import('./affected-scope.js')).mergedChangeFiles(task, roots.storeRoot, {
+              executionRoot: roots.executionRoot,
+            }),
+        }
+      : {}),
+  });
   if (!run.ok) return { ok: false, codeName: run.codeName, reason: run.reason };
-  return runAffectedTests('test-affected', run, roots, taskId);
+  return runAffectedTests('test-affected', run, roots, task?.id);
 }
 
 /**
@@ -2633,7 +2645,7 @@ async function validateTool(
       };
     }
   }
-  if (tool === 'test-affected') return validateAffectedTests(roots, context?.task.id);
+  if (tool === 'test-affected') return validateAffectedTests(roots, context?.task);
   // T12959: `tool:test` runs the affected packages first when a template is
   // declared; the full suite runs only when that scope cannot be trusted, and
   // the atom says which scope ran and why.
