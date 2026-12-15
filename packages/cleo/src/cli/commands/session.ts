@@ -17,6 +17,7 @@
  *   cleo session record-assumption— record an assumption made during the session
  *   cleo session record-decision  — record a decision made during the session
  *   cleo session decision-log     — show decisions recorded in a session
+ *   cleo session job add|list|remove — register background jobs to restart after a reboot (T14923)
  *
  * @task T4463
  * @epic T4454
@@ -24,7 +25,12 @@
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { defineCommand, showUsage } from 'citty';
-import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
+import {
+  dispatchFromCli,
+  dispatchRaw,
+  handleRawError,
+  lookupCliSession,
+} from '../../dispatch/adapters/cli.js';
 import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
 
 /** cleo session start — start a new session */
@@ -382,6 +388,99 @@ const resumeCommand = defineCommand({
       },
       { command: 'session', operation: 'session.resume' },
     );
+  },
+});
+
+/** cleo session job add — register a background job with a restart hint (T14923). */
+const jobAddCommand = defineCommand({
+  meta: {
+    name: 'add',
+    description:
+      'Register a background job (loop, watcher, worker) this session started, so cleo session resume lists it once its process is gone',
+  },
+  args: {
+    command: { type: 'string', description: 'The command that runs the job', required: true },
+    purpose: { type: 'string', description: 'Why the job runs', required: true },
+    restart: {
+      type: 'string',
+      description: 'How to restart it after it died (a command or an instruction)',
+      required: true,
+    },
+    pid: {
+      type: 'string',
+      description: 'Process id of the job; without it the job is reported gone only after a reboot',
+    },
+  },
+  async run({ args }) {
+    const sessionId = await lookupCliSession();
+    if (!sessionId) {
+      cliError(
+        'No bound session: a background job is registered by a session',
+        ExitCode.SESSION_UNBOUND,
+        { name: 'E_SESSION_UNBOUND', fix: 'cleo session start --scope global --name "<what>"' },
+      );
+      process.exitCode = ExitCode.SESSION_UNBOUND;
+      return;
+    }
+    const { getProjectRoot } = await import('@cleocode/core');
+    const { registerBackgroundJob } = await import('@cleocode/core/sessions/background-jobs.js');
+    const job = await registerBackgroundJob(await getProjectRoot(), {
+      command: String(args.command),
+      purpose: String(args.purpose),
+      restartHint: String(args.restart),
+      ...(args.pid !== undefined ? { pid: Number(args.pid) } : {}),
+      sessionId,
+    });
+    cliOutput({ job }, { command: 'session job add', operation: 'session.job.add' });
+  },
+});
+
+/** cleo session job list — registered background jobs and whether each still runs (T14923). */
+const jobListCommand = defineCommand({
+  meta: {
+    name: 'list',
+    description: 'List registered background jobs and whether each still runs',
+  },
+  args: {
+    gone: { type: 'boolean', description: 'Only jobs whose process is gone' },
+  },
+  async run({ args }) {
+    const { getProjectRoot } = await import('@cleocode/core');
+    const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
+    const all = await listBackgroundJobs(await getProjectRoot());
+    const jobs = args.gone === true ? all.filter((job) => job.state === 'gone') : all;
+    cliOutput({ jobs }, { command: 'session job list', operation: 'session.job.list' });
+  },
+});
+
+/** cleo session job remove — drop a job from the registry (T14923). */
+const jobRemoveCommand = defineCommand({
+  meta: {
+    name: 'remove',
+    description: 'Remove a background job from the registry (stopped for good, or re-registered)',
+  },
+  args: {
+    id: { type: 'positional', description: 'Job id (job_...)', required: true },
+  },
+  async run({ args }) {
+    const { getProjectRoot } = await import('@cleocode/core');
+    const { removeBackgroundJob } = await import('@cleocode/core/sessions/background-jobs.js');
+    const job = await removeBackgroundJob(await getProjectRoot(), String(args.id));
+    cliOutput({ removed: job }, { command: 'session job remove', operation: 'session.job.remove' });
+  },
+});
+
+/** cleo session job — background jobs to restart after a reboot (T14923). */
+const jobCommand = defineCommand({
+  meta: {
+    name: 'job',
+    description: 'Register background jobs (loops, watchers, workers) with a restart hint',
+  },
+  subCommands: { add: jobAddCommand, list: jobListCommand, remove: jobRemoveCommand },
+  async run({ cmd, rawArgs }) {
+    const firstArg = rawArgs?.find((a) => !a.startsWith('-'));
+    if (firstArg && cmd.subCommands && firstArg in cmd.subCommands) return;
+    await showUsage(cmd);
   },
 });
 
@@ -925,6 +1024,7 @@ export const sessionCommand = defineCommand({
     lint: lintCommand,
     // T9975 — per-agent session isolation
     adopt: adoptCommand,
+    job: jobCommand,
   },
   async run({ cmd, rawArgs }) {
     const firstArg = rawArgs?.find((a) => !a.startsWith('-'));

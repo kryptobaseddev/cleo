@@ -696,8 +696,51 @@ export interface SessionEndResult {
 export interface SessionResumeParams {
   sessionId: string;
 }
-/** Result of `session.resume` — the resumed session. */
-export type SessionResumeResult = Session;
+/**
+ * A background job (loop, watcher, worker) a session registered so it can be
+ * restarted after a reboot (T14923). Stored machine-locally in
+ * `.cleo/background-jobs.json`.
+ */
+export interface SessionBackgroundJob {
+  /** Registry id (`job_<8 hex>`). */
+  id: string;
+  /** The command that runs the job. */
+  command: string;
+  /** Why the job runs. */
+  purpose: string;
+  /** How to restart it after it died (a command or an instruction). */
+  restartHint: string;
+  /** Process id of the running job, when the registering agent knew it. */
+  pid: number | null;
+  /** Session that registered the job. */
+  sessionId: string;
+  /** ISO time of registration. */
+  registeredAt: string;
+  /** ISO boot time of the machine at registration. */
+  bootAt: string;
+}
+
+/** A registered background job with its probed state (T14923). */
+export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
+  /** `gone`: rebooted since registration or its process exited; `unknown`: no pid to probe. */
+  state: 'running' | 'gone' | 'unknown';
+  /** Why the job is gone: `reboot` or `exited`; `null` otherwise. */
+  goneReason: 'reboot' | 'exited' | null;
+}
+
+/**
+ * Result of `session.resume` — the resumed session, plus the registered
+ * background jobs whose process is gone (T14923).
+ */
+export type SessionResumeResult = Session & {
+  /**
+   * Gone background jobs registered by ANY session in this project, not only
+   * the resumed one: after a reboot the resuming agent restarts them all.
+   */
+  goneBackgroundJobs?: SessionBackgroundJobStatus[];
+  /** Set when the job registry could not be read; `goneBackgroundJobs` is then empty. */
+  backgroundJobsWarning?: string;
+};
 
 // session.suspend
 /** Parameters for `session.suspend`. */

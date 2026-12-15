@@ -1929,6 +1929,8 @@ export type {
   BriefingFieldRule,
   ContractViolation,
   DecisionRecord,
+  SessionBackgroundJob,
+  SessionBackgroundJobStatus,
   SessionBriefingShowParams,
   SessionBriefingShowResult,
   SessionContextDriftParams,
