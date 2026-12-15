@@ -5133,6 +5133,7 @@ export type MutateTasksAddData = {
         kind?: 'work' | 'research' | 'experiment' | 'bug' | 'spike' | 'release';
         scope?: 'project' | 'feature' | 'unit';
         severity?: 'P0' | 'P1' | 'P2' | 'P3';
+        waitingOn?: 'owner' | 'person' | 'pr' | 'lab' | 'ci';
         forceDuplicate?: boolean;
         autoDecompose?: boolean;
         idempotencyKey?: string;
@@ -5307,6 +5308,7 @@ export type MutateTasksUpdateData = {
         kind?: 'work' | 'research' | 'experiment' | 'bug' | 'spike' | 'release';
         scope?: 'project' | 'feature' | 'unit';
         severity?: 'P0' | 'P1' | 'P2' | 'P3';
+        waitingOn?: 'owner' | 'person' | 'pr' | 'lab' | 'ci' | 'none';
         reason?: string;
         dependsWaiver?: string;
         blockedBy?: string;

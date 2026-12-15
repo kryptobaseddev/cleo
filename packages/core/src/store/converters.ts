@@ -91,6 +91,7 @@ export function rowToTask(row: TaskRow): Task {
     cancellationReason: row.cancellationReason ?? undefined,
     cancellationKind: row.cancellationKind ?? undefined,
     replacedBy: row.replacedBy ?? undefined,
+    waitingOn: row.waitingOn ?? undefined,
     verification: row.verificationJson ? safeParseJson(row.verificationJson) : undefined,
     provenance:
       row.createdBy || row.modifiedBy || row.sessionId
@@ -158,6 +159,7 @@ export function taskToRow(task: Partial<Task> & { id: string }): NewTaskRow {
     cancellationReason: task.cancellationReason ?? null,
     cancellationKind: task.cancellationKind ?? null,
     replacedBy: task.replacedBy ?? null,
+    waitingOn: task.waitingOn ?? null,
     verificationJson: task.verification ? JSON.stringify(task.verification) : null,
     createdBy: task.provenance?.createdBy ?? null,
     modifiedBy: task.provenance?.modifiedBy ?? null,

@@ -70,6 +70,7 @@ import {
   TASK_SCOPES,
   TASK_SEVERITIES,
   TASK_SIZES,
+  TASK_WAITING_ON,
 } from '@cleocode/contracts/enums';
 import { CANCELLATION_KINDS } from '@cleocode/contracts/status-registry.js';
 import { sql } from 'drizzle-orm';
@@ -169,6 +170,8 @@ export const tasksTasks = sqliteTable(
      * declared `ROW_IDENTITY` ref, so it follows a display-id re-mint.
      */
     replacedBy: text('replaced_by'),
+    /** What the task waits on (T14921) — CHECK-backed via {@link TASK_WAITING_ON}. */
+    waitingOn: text('waiting_on', { enum: TASK_WAITING_ON }),
     /** ISO-8601 UTC archive instant (canonical TEXT, §4). */
     archivedAt: text('archived_at'),
     /** Archive reason — CHECK-backed via {@link ARCHIVE_REASONS}. */

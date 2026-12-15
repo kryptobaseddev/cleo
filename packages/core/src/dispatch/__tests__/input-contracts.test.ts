@@ -140,6 +140,7 @@ it('covers every accepted add field at the canonical mapper boundary', () => {
     kind: 'bug',
     scope: 'unit',
     severity: 'P1',
+    waitingOn: 'pr',
     forceDuplicate: true,
     // T12298 (arrived via PR #1499): `--auto-decompose` is an accepted add
     // field, so this ratchet requires an explicit sample for it.
@@ -181,6 +182,7 @@ it('covers every accepted update field at the canonical mapper boundary', () => 
     kind: 'bug',
     scope: 'unit',
     severity: 'P2',
+    waitingOn: 'ci',
     reason: 'Approved correction',
     dependsWaiver: 'Independent repair',
     blockedBy: 'Awaiting service',

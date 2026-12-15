@@ -341,6 +341,32 @@ describe('cleo resume cold start past the briefing cap (T14919)', () => {
     for (const read of reads) expect(read.rows).toBeLessThanOrEqual(7);
   });
 
+  it('groups open tasks by waitingOn and parks waiting-on-owner tasks (T14921)', async () => {
+    const accessor = await getTaskAccessor(root);
+    await accessor.updateTaskFields('T20000', { waitingOn: 'pr' });
+    await accessor.updateTaskFields('T20001', { waitingOn: 'pr' });
+    await accessor.updateTaskFields('T20002', { waitingOn: 'ci' });
+    await accessor.updateTaskFields('T20003', { waitingOn: 'owner' });
+    // A closed task's wait no longer counts.
+    await accessor.updateTaskFields('T9006', { waitingOn: 'lab' });
+
+    const summary = await computeResumeSummary(root);
+    expect(summary.waitingOn).toEqual({
+      owner: { count: 1, ids: ['T20003'] },
+      person: { count: 0, ids: [] },
+      pr: { count: 2, ids: ['T20000', 'T20001'] },
+      lab: { count: 0, ids: [] },
+      ci: { count: 1, ids: ['T20002'] },
+    });
+    expect(summary.open['waiting-on-owner']).toBe(2);
+    expect(summary.waitingOnOwner).toEqual(['T20003', 'T9003']);
+
+    const board = await computeResumeBoard(root, { state: 'waiting-on-owner', prs: false });
+    const item = board.tasks.items.find((i) => i.id === 'T20003');
+    expect(item).toMatchObject({ waitingOn: 'owner', waitingOnOwner: true });
+    expect(board.tasks.items.find((i) => i.id === 'T9003')?.waitingOn).toBeNull();
+  });
+
   it('carries the summary in the ordinary briefing', async () => {
     const { computeBriefing } = await import('../briefing.js');
     const briefing = await computeBriefing(root, {});

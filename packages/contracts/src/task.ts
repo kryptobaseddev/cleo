@@ -107,6 +107,9 @@ export type TaskSeverity = 'P0' | 'P1' | 'P2' | 'P3';
 /** Task size (scope, NOT time). */
 export type TaskSize = 'small' | 'medium' | 'large';
 
+/** What an open task is waiting on (T14921); one of `TASK_WAITING_ON`. */
+export type TaskWaitingOn = 'owner' | 'person' | 'pr' | 'lab' | 'ci';
+
 /** Epic lifecycle states. */
 export type EpicLifecycle = 'backlog' | 'planning' | 'active' | 'review' | 'released' | 'archived';
 
@@ -1137,6 +1140,13 @@ export interface Task {
    */
   severity?: TaskSeverity | null;
 
+  /**
+   * Who or what the task is waiting on (T14921): owner, person, pr, lab or ci.
+   * `cleo resume` groups the board by it.
+   * @defaultValue undefined
+   */
+  waitingOn?: TaskWaitingOn | null;
+
   /** ID of the parent task. `null` for root-level tasks. @defaultValue undefined */
   parentId?: string | null;
 
@@ -1341,6 +1351,9 @@ export interface TaskCreate {
    * @task T944
    */
   severity?: TaskSeverity | null;
+
+  /** Who or what the task is waiting on (T14921). @defaultValue undefined */
+  waitingOn?: TaskWaitingOn | null;
 
   /** Parent task ID for hierarchy placement. @defaultValue undefined */
   parentId?: string | null;

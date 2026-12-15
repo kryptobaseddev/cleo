@@ -227,6 +227,11 @@ export const updateCommand = defineCommand({
       description:
         'Severity level (P0|P1|P2|P3) — valid for any --kind (T9073). Orthogonal to --priority — does NOT auto-map (a P0 with priority=medium stays medium). Use `cleo find --urgent` for the unified surface (T9905). Appends signed attestation.',
     },
+    /** What the task waits on (T14921); `cleo resume` groups the board by it. */
+    'waiting-on': {
+      type: 'string',
+      description: 'What the task waits on (owner|person|pr|lab|ci; none clears it) (T14921)',
+    },
     /**
      * Operator-supplied justification required to override the
      * acceptance-criteria immutability guard once a task has entered the
@@ -555,6 +560,7 @@ export const updateCommand = defineCommand({
     if (args.scope !== undefined) params['scope'] = args.scope;
     // T9073: severity — orthogonal to priority, valid for any role
     if (args.severity !== undefined) params['severity'] = args.severity;
+    if (args['waiting-on'] !== undefined) params['waitingOn'] = args['waiting-on'];
     // T1590: AC-immutability override reason — forwarded as `reason`.
     if (args.reason !== undefined) params['reason'] = args.reason;
 

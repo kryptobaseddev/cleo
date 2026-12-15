@@ -36,11 +36,13 @@ import type {
   ResumeStateCounts,
   ResumeSummary,
   ResumeTask,
+  ResumeWaitingOnGroups,
   SessionContinuation,
   TaskPriority,
   TaskStatus,
   TaskType,
   TaskVerification,
+  TaskWaitingOn,
 } from '@cleocode/contracts';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -114,6 +116,7 @@ function boardCte(now: string): string {
       SELECT t.id AS id,
         CASE
           WHEN t.status = 'proposed' THEN 'proposed'
+          WHEN t.waiting_on = 'owner' THEN 'waiting-on-owner'
           WHEN t.status = 'blocked' AND EXISTS (SELECT 1 FROM tasks_task_labels l
             WHERE l.task_id = t.id AND l.label = '${OWNER_DECISION_LABEL}') THEN 'waiting-on-owner'
           WHEN t.status = 'blocked' THEN 'blocked'
@@ -179,6 +182,7 @@ const STATUS_VALUES: readonly TaskStatus[] = [
   'archived',
   'proposed',
 ];
+const WAITING_ON_VALUES: readonly TaskWaitingOn[] = ['owner', 'person', 'pr', 'lab', 'ci'];
 
 /** Encode a keyset cursor. */
 function encodeCursor(key: BoardKey): string {
@@ -229,6 +233,41 @@ function topIds(db: DatabaseSync, now: string, state: ResumeStateClass, max: num
     .map((row) => text(row, 'id'));
 }
 
+/**
+ * Open tasks grouped by their stored `waiting_on` (T14921): each value's count
+ * and up to `max` ids in board order, read with window aggregates.
+ */
+function waitingOnGroups(db: DatabaseSync, now: string, max: number): ResumeWaitingOnGroups {
+  const empty = (): { count: number; ids: string[] } => ({ count: 0, ids: [] });
+  const groups: ResumeWaitingOnGroups = {
+    owner: empty(),
+    person: empty(),
+    pr: empty(),
+    lab: empty(),
+    ci: empty(),
+  };
+  const rows = db
+    .prepare(
+      `WITH ${boardCte(now)}
+       SELECT w, id, n FROM (
+         SELECT t.waiting_on AS w, b.id AS id,
+           ROW_NUMBER() OVER (PARTITION BY t.waiting_on
+             ORDER BY b.srank, b.prio, b.pos, b.created, b.id) AS rn,
+           COUNT(*) OVER (PARTITION BY t.waiting_on) AS n
+         FROM board b JOIN tasks_tasks t ON t.id = b.id
+         WHERE t.waiting_on IS NOT NULL)
+       WHERE rn <= ? ORDER BY w, rn`,
+    )
+    .all(max);
+  for (const row of rows) {
+    const key = WAITING_ON_VALUES.find((value) => value === textOrNull(row, 'w'));
+    if (!key) continue;
+    groups[key].count = num(row, 'n');
+    groups[key].ids.push(text(row, 'id'));
+  }
+  return groups;
+}
+
 /** Whole-store counts and the classified open counts, all aggregates. */
 function summarize(db: DatabaseSync, now: string): ResumeSummary {
   const totals: ResumeSummary['totals'] = { all: 0 };
@@ -248,6 +287,7 @@ function summarize(db: DatabaseSync, now: string): ResumeSummary {
     totals,
     open: stateCounts(db, now),
     respawn: topIds(db, now, 'paused', 20),
+    waitingOn: waitingOnGroups(db, now, 20),
     waitingOnOwner: topIds(db, now, 'waiting-on-owner', 20),
     ready: topIds(db, now, 'ready', 10),
     next: RESUME_COMMAND,
@@ -325,6 +365,7 @@ interface PageRow {
   claimed_by_session: string | null;
   claimed_by_agent: string | null;
   lease_expires_at: string | null;
+  waiting_on: TaskWaitingOn | null;
   live: number;
   verification_json: string | null;
 }
@@ -347,6 +388,7 @@ function toPageRow(row: SqlRow): PageRow {
     claimed_by_session: textOrNull(row, 'claimed_by_session'),
     claimed_by_agent: textOrNull(row, 'claimed_by_agent'),
     lease_expires_at: textOrNull(row, 'lease_expires_at'),
+    waiting_on: WAITING_ON_VALUES.find((value) => value === textOrNull(row, 'waiting_on')) ?? null,
     live: num(row, 'live'),
     verification_json: textOrNull(row, 'verification_json'),
   };
@@ -369,7 +411,7 @@ function readPage(
       `WITH ${boardCte(now)}
        SELECT b.id, b.state, b.srank, b.prio, b.pos, b.created, t.title, t.type, t.priority,
          ${derivedStatusSqlAt('t', now)} AS status, t.parent_id, t.blocked_by,
-         t.claimed_by_session, t.claimed_by_agent, t.lease_expires_at,
+         t.claimed_by_session, t.claimed_by_agent, t.lease_expires_at, t.waiting_on,
          CASE WHEN ${before}'${now}'${after} THEN 1 ELSE 0 END AS live,
          ${opts.evidence ? 't.verification_json' : 'NULL'} AS verification_json
        FROM board b JOIN tasks_tasks t ON t.id = b.id
@@ -754,6 +796,7 @@ export async function computeResumeBoard(
     blockedReason: row.blocked_by,
     waitingOnOwner: row.state === 'waiting-on-owner' || decisionOf.has(row.id),
     ownerDecisionId: decisionOf.get(row.id) ?? null,
+    waitingOn: row.waiting_on,
     claim: row.claimed_by_session
       ? {
           agentId: row.claimed_by_agent,

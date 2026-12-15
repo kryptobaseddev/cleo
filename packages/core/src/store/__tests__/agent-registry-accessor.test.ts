@@ -990,4 +990,32 @@ describe('agent-registry-accessor (cross-DB T355)', () => {
     after.close();
     expect(prefixedAgentsAfter).toBeDefined();
   });
+
+  // -------------------------------------------------------------------------
+  // T14921: the title lint reads the real registry SQL
+  // -------------------------------------------------------------------------
+
+  it('T14921: listRegisteredAgentNames feeds the agent-name title warning', async () => {
+    const { ensureGlobal, ensureConduit } = await bootstrapDbs(env.cleoHome, env.projectRoot);
+    await ensureGlobal();
+    await ensureConduit();
+    const { createProjectAgent, listRegisteredAgentNames } = await import(
+      '../agent-registry-accessor.js'
+    );
+    const { agentTitleWarning } = await import('../../tasks/lane-title.js');
+
+    await createProjectAgent(env.projectRoot, { ...BASE_SPEC, agentId: 'codex-lane-2' });
+    const names = await listRegisteredAgentNames();
+    expect(names).toEqual(expect.arrayContaining(['codex-lane-2', BASE_SPEC.displayName]));
+    // Cached per global handle: the second read returns the same list.
+    expect(await listRegisteredAgentNames()).toBe(names);
+
+    expect(await agentTitleWarning('[codex-lane-2] wire the importer')).toContain(
+      "agent name 'codex-lane-2'",
+    );
+    expect(await agentTitleWarning('Test Agent Alpha: triage')).toContain(
+      `agent name '${BASE_SPEC.displayName}'`,
+    );
+    expect(await agentTitleWarning('Wire the importer')).toBeUndefined();
+  });
 });

@@ -25,6 +25,7 @@ import type {
   TaskSize,
   TaskStatus,
   TaskType,
+  TaskWaitingOn,
 } from './task.js';
 
 /**
@@ -160,6 +161,7 @@ export interface TaskFieldUpdates {
   cancellationReason?: string | null;
   cancellationKind?: CancellationKind | null;
   replacedBy?: string | null;
+  waitingOn?: TaskWaitingOn | null;
   verificationJson?: string | null;
   createdBy?: string | null;
   modifiedBy?: string | null;

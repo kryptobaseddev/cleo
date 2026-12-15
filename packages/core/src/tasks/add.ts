@@ -21,6 +21,7 @@ import type {
   TasksAddParams,
   TaskType,
   TaskVerification,
+  TaskWaitingOn,
 } from '@cleocode/contracts';
 // setMetaValue now called via tx.setMetaValue inside transaction (T023)
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -57,6 +58,9 @@ import { GATE_PROFILES, gateProfileLabelProblem, gateProfileOf } from './verific
 
 /** T14870: loaded only on a refusal path, so the add/doctor startup graph stays within its module budget (arch gate 39). */
 const loadRetryCommand = () => import('./add-retry-command.js');
+
+/** T14921: the waitingOn and agent-name title checks, loaded inside addTask so the briefing/doctor startup graph stays within its module budget (arch gate 39). */
+const loadLaneTitle = () => import('./lane-title.js');
 
 export { normalizeAcceptance } from './acceptance-input.js';
 
@@ -124,6 +128,8 @@ export interface AddTaskOptions {
    * @task T9073
    */
   severity?: TaskSeverity;
+  /** What the task waits on: owner, person, pr, lab or ci (T14921). */
+  waitingOn?: TaskWaitingOn;
   /**
    * Bypass the E_DUPLICATE_TASK_LIKELY rejection guard.
    *
@@ -244,6 +250,8 @@ export function toTaskAddOptions(params: TasksAddParams): AddTaskOptions {
     kind: params.kind as TaskKind | undefined,
     scope: params.scope as TaskScope | undefined,
     severity: params.severity as TaskSeverity | undefined,
+    // Checked against TASK_WAITING_ON in addTask (lane-title.ts parseWaitingOn).
+    waitingOn: params.waitingOn as TaskWaitingOn | undefined,
   };
 }
 
@@ -1259,6 +1267,13 @@ export async function addTask(
   const issues: ValidationIssue[] = [];
   const warnings: string[] = [];
 
+  // T14921: an unknown waitingOn is refused; a title that names the agent lane
+  // hides the work, so it warns, never refuses.
+  const laneTitle = await loadLaneTitle();
+  if (options.waitingOn !== undefined) laneTitle.parseWaitingOn(options.waitingOn, false);
+  const agentTitle = await laneTitle.agentTitleWarning(options.title);
+  if (agentTitle) warnings.push(agentTitle);
+
   // Anti-hallucination: title and description must be different (T5698)
   if (
     options.description &&
@@ -1432,7 +1447,7 @@ export async function addTask(
           windowSeconds: ADD_RETRY_WINDOW_SECONDS,
           note,
         },
-        warnings: [note],
+        warnings: [...warnings, note],
       };
     }
   }
@@ -2091,7 +2106,7 @@ export async function addTask(
     ? null
     : findRecentDuplicate(options.title, phase, candidateDupes);
   if (duplicate) {
-    return { task: duplicate, duplicate: true };
+    return { task: duplicate, duplicate: true, ...(warnings.length > 0 && { warnings }) };
   }
 
   // T14920: an open task naming the same PR number, branch or ticket id is
@@ -2159,6 +2174,7 @@ export async function addTask(
     if (options.kind !== undefined) previewTask.kind = options.kind;
     if (options.scope !== undefined) previewTask.scope = options.scope;
     if (options.severity !== undefined) previewTask.severity = options.severity;
+    if (options.waitingOn !== undefined) previewTask.waitingOn = options.waitingOn;
     if (options.labels?.length) previewTask.labels = options.labels.map((l) => l.trim());
     if (options.files?.length) previewTask.files = options.files.map((f) => f.trim());
     if (normalizedAcceptance?.length) previewTask.acceptance = normalizedAcceptance;
@@ -2182,7 +2198,7 @@ export async function addTask(
         previewTask.verification = buildDefaultVerification(previewNow);
       }
     }
-    return { task: previewTask, dryRun: true };
+    return { task: previewTask, dryRun: true, ...(warnings.length > 0 && { warnings }) };
   }
 
   const taskId = await allocateNextTaskId(cwd);
@@ -2255,6 +2271,7 @@ export async function addTask(
   if (options.kind !== undefined) task.kind = options.kind;
   if (options.scope !== undefined) task.scope = options.scope;
   if (options.severity !== undefined) task.severity = options.severity;
+  if (options.waitingOn !== undefined) task.waitingOn = options.waitingOn;
 
   // Add optional fields
   if (phase) task.phase = phase;

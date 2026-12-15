@@ -1543,6 +1543,8 @@ export interface TasksAddParams {
   kind?: string;
   scope?: string;
   severity?: string;
+  /** What the task waits on: owner, person, pr, lab or ci (T14921). */
+  waitingOn?: string;
   /**
    * Bypass the E_DUPLICATE_TASK_LIKELY guard.
    *
@@ -1663,6 +1665,8 @@ export interface TasksUpdateQueryParams {
    * Persists a signed project-identity assertion in the task transaction audit.
    */
   severity?: string;
+  /** What the task waits on: owner, person, pr, lab or ci; `null` clears it (T14921). */
+  waitingOn?: string | null;
   /**
    * Operator override reason for AC-immutability guard (T1590).
    * Required to mutate `acceptance` once stage >= implementation.
@@ -2634,6 +2638,7 @@ export const TASKS_ADD_INPUT_SCHEMA: JsonSchema = {
     },
     scope: { type: 'string', enum: ['project', 'feature', 'unit'] },
     severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] },
+    waitingOn: { type: 'string', enum: ['owner', 'person', 'pr', 'lab', 'ci'] },
     forceDuplicate: { type: 'boolean' },
     autoDecompose: { type: 'boolean' },
     idempotencyKey: { type: 'string', minLength: 1, maxLength: 200 },
@@ -2809,6 +2814,7 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     },
     scope: { type: 'string', enum: ['project', 'feature', 'unit'] },
     severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] },
+    waitingOn: { type: 'string', enum: ['owner', 'person', 'pr', 'lab', 'ci', 'none'] },
     reason: { type: 'string' },
     dependsWaiver: { type: 'string' },
     blockedBy: { type: 'string' },
