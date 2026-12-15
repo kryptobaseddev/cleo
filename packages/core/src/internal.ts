@@ -1250,6 +1250,12 @@ export {
   resolveOverrideCap,
   setOwnerOverrideCap,
 } from './security/override-cap-setting.js';
+// T14928: owner-signed approval a lead redeems per task and gate
+export {
+  grantOwnerApproval,
+  listOwnerApprovals,
+  redeemOwnerApproval,
+} from './security/owner-approval.js';
 // Owner-override auth (T1118 L4)
 export type { OverrideValidationResult } from './security/owner-override-auth.js';
 export {
