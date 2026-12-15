@@ -1343,7 +1343,7 @@
     "packages/core/src/tasks/add.ts :: ExitCode.NOT_FOUND": 5,
     "packages/core/src/tasks/add.ts :: ExitCode.PARENT_NOT_FOUND": 2,
     "packages/core/src/tasks/add.ts :: ExitCode.SIBLING_LIMIT": 3,
-    "packages/core/src/tasks/add.ts :: ExitCode.VALIDATION_ERROR": 17,
+    "packages/core/src/tasks/add.ts :: ExitCode.VALIDATION_ERROR": 16,
     "packages/core/src/tasks/affected-packages.ts :: Error": 1,
     "packages/core/src/tasks/archive.ts :: E_INTERNAL": 1,
     "packages/core/src/tasks/axis-filters.ts :: ExitCode.VALIDATION_ERROR": 2,

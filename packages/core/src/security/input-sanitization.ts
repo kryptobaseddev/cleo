@@ -48,9 +48,10 @@ const MAX_TASK_ID_NUMBER = 999999;
 const CONTROL_CHAR_PATTERN = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g;
 
 /**
- * Default maximum content length (64KB)
+ * Default maximum content length (64KB). Exported so a refused `cleo add`
+ * retry can shorten text to exactly this limit (T14867).
  */
-const DEFAULT_MAX_CONTENT_LENGTH = 64 * 1024;
+export const DEFAULT_MAX_CONTENT_LENGTH = 64 * 1024;
 
 /**
  * Sanitize and validate a task ID

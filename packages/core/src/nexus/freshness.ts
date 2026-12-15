@@ -445,8 +445,9 @@ export function staleIndexRefusal(
     : NEXUS_REFRESH_COMMAND;
   return {
     code: 'E_NEXUS_INDEX_STALE',
-    message: `${reason}; this answer would describe code that has changed.`,
-    fix: `${reindex} (then repeat the query); or drop --require-fresh to answer from the stale index with a warning while a background refresh runs`,
+    // T14867: `fix` is the exact command to run next; the rest is guidance.
+    message: `${reason}; this answer would describe code that has changed. Reindex, then repeat the query; or drop --require-fresh to answer from the stale index with a warning while a background refresh runs.`,
+    fix: reindex,
     details: { ...answerFreshness(freshness), maxCommitsBehind: policy.maxCommitsBehind },
   };
 }

@@ -125,7 +125,8 @@ describe('stale nexus answers (T14008 · T14868)', () => {
     expect(result.success).toBe(false);
     expect(result.error?.code).toBe('E_NEXUS_INDEX_STALE');
     expect(result.error?.message).toContain('3239 commit(s) behind the checked-out HEAD');
-    expect(result.error?.fix).toContain(`cleo nexus analyze ${JSON.stringify(root.path)}`);
+    // T14867: the fix is exactly the runnable reindex command.
+    expect(result.error?.fix).toBe(`cleo nexus analyze ${JSON.stringify(root.path)}`);
     expect(result.error?.details).toMatchObject({ commitsBehind: 3239, maxCommitsBehind: 50 });
     expect(mockContext).not.toHaveBeenCalled();
   });
@@ -200,6 +201,8 @@ describe('stale nexus answers (T14008 · T14868)', () => {
     expect(stale.error?.code).toBe('E_NOT_FOUND');
     expect(stale.error?.message).toContain('missing from an index that is stale for this checkout');
     expect(stale.error?.details).toMatchObject({ retryable: true });
+    // T14867: the envelope agrees with its details.
+    expect(stale.error?.retryable).toBe(true);
     // Under requireFresh it is still refused as stale.
     const strict = await handler.query('context', {
       symbol: 'newSymbol',
