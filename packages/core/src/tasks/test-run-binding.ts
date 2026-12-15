@@ -683,18 +683,35 @@ export function bindTestRunReport(
   return covered.ok ? { ...covered, ...run, ...setAside } : covered;
 }
 
+/** A migrations directory (`migrations/`, `migration/`, Rails' `migrate/`) at any depth. */
+const MIGRATIONS_DIR = /(?:^|\/)(?:migrations?|migrate)\//;
+
+/** The file shapes a migration folder holds: SQL, drizzle's `meta/*.json`, a `snapshot.json`. */
+const MIGRATION_FILE = /(?:\.sql|(?:^|\/)meta\/[^/]+\.json|(?:^|\/)snapshot\.json)$/;
+
 /**
- * A migration artifact (T14927): what a migration dry-run receipt can speak
- * for. A `.sql` file under a migrations directory (`migrations/`,
- * `migration/`, Rails' `migrate/`, or a drizzle output folder such as
- * `drizzle-tasks/`) at any depth, or that directory's bookkeeping JSON:
- * drizzle's journal and snapshots under `meta/`, or a per-migration
- * `snapshot.json`. Source code in such a directory (a TypeScript file under
- * `src/migration/`, a `migrate/+server.ts` route) is not an artifact: it
- * needs a test run.
+ * Whether `path` is a migration artifact (T14927): what a migration dry-run
+ * receipt can speak for. It is a `.sql` file, a `meta/*.json` file or a
+ * `snapshot.json`, and it lies either under a migrations directory
+ * ({@link MIGRATIONS_DIR}) or under a drizzle migration folder: a directory
+ * holding `meta/_journal.json` (drizzle-kit's default `drizzle/` output). A
+ * directory merely named `drizzle-…` is not one, and source code in a
+ * migration directory (a TypeScript file under `src/migration/`, a
+ * `migrate/+server.ts` route) is never an artifact: it needs a test run.
+ *
+ * @param root - The checkout `path` is relative to.
+ * @param path - A root-relative, slash-separated path.
+ * @returns True when the path is a migration artifact.
+ * @task T14927
  */
-export const MIGRATION_ARTIFACT =
-  /(?:^|\/)(?:migrations?|migrate|drizzle[\w-]*)\/(?:[^/]+\/)*(?:[^/]+\.sql|meta\/[^/]+\.json|snapshot\.json)$/;
+export function isMigrationArtifact(root: string, path: string): boolean {
+  if (!MIGRATION_FILE.test(path)) return false;
+  if (MIGRATIONS_DIR.test(path)) return true;
+  const dirs = path.split('/').slice(0, -1);
+  for (let i = dirs.length; i > 0; i--)
+    if (existsSync(resolve(root, ...dirs.slice(0, i), 'meta', '_journal.json'))) return true;
+  return false;
+}
 
 /** A migration artifact the receipt must name: its SQL, not the bookkeeping JSON. */
 const MIGRATION_SQL = /\.sql$/;
@@ -703,7 +720,7 @@ const MIGRATION_SQL = /\.sql$/;
  * Whether a migration dry-run receipt speaks for a change (T14927). It does
  * only for a migration-only change: every changed path, CLEO config aside
  * (left to `tool:config-schema`, T13778), is a migration artifact
- * ({@link MIGRATION_ARTIFACT}); the receipt names every changed `.sql`
+ * ({@link isMigrationArtifact}); the receipt names every changed `.sql`
  * migration that still exists; and every migration it names exists with the
  * sha256 the receipt recorded, so the receipt speaks for these bytes only. A
  * change that also touches anything else is covered by a test-run report or
@@ -727,7 +744,7 @@ export function migrationReceiptCoversChange(
   });
   const configPaths = changed.filter((p) => cleoConfigSchemaFor(p) !== null);
   const code = changed.filter((p) => cleoConfigSchemaFor(p) === null);
-  const other = code.filter((p) => !MIGRATION_ARTIFACT.test(p));
+  const other = code.filter((p) => !isMigrationArtifact(root, p));
   if (other.length > 0)
     return refuse(
       'A migration dry-run receipt speaks only for a change to migration artifacts (.sql ' +

@@ -304,25 +304,53 @@ export interface MigrationDryRunEntry {
   readonly sha256: string;
 }
 
-/** A word naming a migration tool or verb (`migrate`, `migration:run`, `prisma migrate`, …). */
-const MIGRATION_WORD = /migrat/i;
+/**
+ * Migration tools whose binary may run a receipt's dry-run (T14927), by
+ * program name: the command's first word, or the binary a package manager
+ * launches (`pnpm exec drizzle-kit`, `npx prisma`).
+ */
+export const MIGRATION_TOOLS: ReadonlySet<string> = new Set([
+  'alembic',
+  'atlas',
+  'dbmate',
+  'drizzle-kit',
+  'flyway',
+  'goose',
+  'knex',
+  'liquibase',
+  'migrate',
+  'node-pg-migrate',
+  'prisma',
+  'sequelize',
+  'sequelize-cli',
+  'sqitch',
+  'supabase',
+  'typeorm',
+]);
 
-/** A dry-run switch (`--dry-run`, `--dryRun`, `dry-run`, `--dry_run=true`). */
-const DRY_RUN_WORD = /^(?:--?)?dry[-_]?run(?:=true)?$/i;
+/** A dry-run switch (`--dry-run`, `--dryRun`, `--dry_run=true`, flyway's `-dryRunOutput=<file>`). */
+const DRY_RUN_WORD = /^-{1,2}dry[-_]?run(?:output)?(?:=.*)?$/i;
 
 /**
- * Whether `command` is a migration dry-run (T14927): a word naming a migration
- * tool or verb ({@link MIGRATION_WORD}) and a dry-run switch
- * ({@link DRY_RUN_WORD}). A receipt of any other command (`true`, a build) is
- * not evidence that the migrations apply.
+ * Whether `command` is a migration dry-run (T14927): the program it runs
+ * (through a package manager, if any) is a known migration tool
+ * ({@link MIGRATION_TOOLS}) and a later word is a dry-run switch. A word match
+ * anywhere (`echo migrate --dry-run`) is not enough: the program must be the
+ * migrator.
  *
  * @param command - The receipt's argv.
- * @returns True when it reads as a migration dry-run.
+ * @returns True when it runs a known migration tool in dry-run mode.
+ * @example
+ * ```ts
+ * isMigrationDryRunCommand(['pnpm', 'exec', 'atlas', 'migrate', 'apply', '--dry-run']); // true
+ * isMigrationDryRunCommand(['echo', 'migrate', '--dry-run']); // false
+ * ```
  * @task T14927
  */
 export function isMigrationDryRunCommand(command: readonly string[]): boolean {
-  const words = command.flatMap((w) => w.split(/\s+/)).filter(Boolean);
-  return words.some((w) => MIGRATION_WORD.test(w)) && words.some((w) => DRY_RUN_WORD.test(w));
+  const at = launchedProgramIndex(command);
+  const program = command[at] === undefined ? '' : programName(command[at]!);
+  return MIGRATION_TOOLS.has(program) && command.slice(at + 1).some((w) => DRY_RUN_WORD.test(w));
 }
 
 /**
@@ -358,8 +386,9 @@ export function migrationDryRunTestRun(
     return invalid('needs "command", the argv that ran, as a non-empty array of strings');
   if (!isMigrationDryRunCommand(command as string[]))
     return invalid(
-      `command \`${(command as string[]).join(' ')}\` is not a migration dry-run: it must name the ` +
-        "project's migration tool or verb (migrate, migration:run, …) and a dry-run switch (--dry-run)",
+      `command \`${(command as string[]).join(' ')}\` is not a migration dry-run: it must run a ` +
+        `known migration tool (${[...MIGRATION_TOOLS].join(', ')}), directly or through a package ` +
+        'manager, with a dry-run switch (--dry-run)',
     );
   if (typeof exitCode !== 'number' || !Number.isInteger(exitCode))
     return invalid('needs "exitCode", the integer exit code of the run');
@@ -1104,6 +1133,21 @@ const RUN_BINARY = new Set(['exec', 'dlx', 'x']);
 /** Package-manager options that take the next word as their value. */
 const VALUED_OPTIONS = new Set(['--filter', '-F', '-C', '--dir', '--prefix', '--package', '-p']);
 
+/** The index of the word naming the program `argv` runs, looking through package managers. */
+function launchedProgramIndex(argv: readonly string[]): number {
+  let i = 0;
+  while (i < argv.length && PACKAGE_MANAGERS.has(programName(argv[i]!))) {
+    i++;
+    while (i < argv.length) {
+      const word = argv[i]!;
+      if (VALUED_OPTIONS.has(word)) i += 2;
+      else if (word.startsWith('-') || RUN_BINARY.has(word)) i++;
+      else break;
+    }
+  }
+  return i;
+}
+
 /** An executable word's program name: no directory, no `.js`/`.mjs`/`.cjs`/`.cmd` suffix. */
 function programName(word: string): string {
   return (word.split(/[\\/]/).pop() ?? word).replace(/\.(?:[cm]?js|cmd)$/, '');
@@ -1127,16 +1171,7 @@ function programName(word: string): string {
  * @task T14526
  */
 export function testRunner(argv: readonly string[]): KnownTestRunner | null {
-  let i = 0;
-  while (i < argv.length && PACKAGE_MANAGERS.has(programName(argv[i]!))) {
-    i++;
-    while (i < argv.length) {
-      const word = argv[i]!;
-      if (VALUED_OPTIONS.has(word)) i += 2;
-      else if (word.startsWith('-') || RUN_BINARY.has(word)) i++;
-      else break;
-    }
-  }
+  const i = launchedProgramIndex(argv);
   const program = argv[i] === undefined ? '' : programName(argv[i]!);
   if (program === 'vitest' || program === 'jest') return program;
   if ((program === 'node' || program === 'tsx') && argv.includes('--test')) return 'node:test';

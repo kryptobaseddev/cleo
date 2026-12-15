@@ -881,6 +881,11 @@ export type EvidenceAtom =
       workflow: string;
       /** `push` for a default-branch push run of a changed workflow (T14927); absent for a repeat-run. */
       event?: 'push';
+      /**
+       * A push run: every path the task's implemented commits or PR changed,
+       * read from git or GitHub at verify time, all workflow files (T14927).
+       */
+      changedPaths?: string[];
       /** Task the atom was verified for. */
       taskId?: string;
     }

@@ -428,6 +428,40 @@ function taskChangePaths(context: EvidenceValidationContext): string[] {
   ].map(normalizeEvidencePath);
 }
 
+/**
+ * The paths the task's recorded `implemented` commits and PRs actually
+ * changed (T14927): each `commit:`'s diff read from git, each `pr:`'s
+ * changed paths as GitHub reported them at verify time. Null when no commit
+ * or PR is recorded, or one cannot be read, so a caller never judges a change
+ * from the declared files alone.
+ *
+ * @param context - The task the evidence is verified for.
+ * @param executionRoot - The repository the commits live in.
+ * @returns The changed paths (sorted, unique), or null.
+ * @task T14927
+ */
+export async function implementedDiffPaths(
+  context: EvidenceValidationContext,
+  executionRoot: string,
+): Promise<string[] | null> {
+  const atoms = (context.task.verification?.evidence?.implemented?.atoms ?? []).filter(
+    (atom) => atom.kind === 'commit' || atom.kind === 'pr',
+  );
+  if (atoms.length === 0) return null;
+  const paths: string[] = [];
+  for (const atom of atoms) {
+    if (atom.kind === 'pr') {
+      if (!atom.changedPaths?.length) return null;
+      paths.push(...atom.changedPaths);
+    } else if (atom.kind === 'commit') {
+      const files = await commitFilesOrNull(atom.sha, executionRoot);
+      if (files === null) return null;
+      paths.push(...files);
+    }
+  }
+  return [...new Set(paths.map(normalizeEvidencePath))].sort();
+}
+
 export interface EvidenceRoots {
   /**
    * Where CLEO keeps its own state — `.cleo/`, the BRAIN db, project context,
@@ -622,6 +656,7 @@ export async function validateAtom(
       const result = await resolveCiRunEvidenceAtom(parsed.runId, roots, {
         taskId: owner,
         changedPaths: taskChangePaths(context),
+        committedPaths: await implementedDiffPaths(context, roots.executionRoot),
         criteriaTexts: (context.creditedCriteria ?? []).map((criterion) => criterion.text),
       });
       return result.ok
@@ -3902,10 +3937,7 @@ function deletionNoteRefusal(
  * alone (T14149); push runs stand for a workflow-only change only when they
  * cover every workflow it changed.
  */
-function pushRunCoverageGap(
-  context: EvidenceValidationContext,
-  atoms: readonly EvidenceAtom[],
-): string | null {
+function pushRunCoverageGap(atoms: readonly EvidenceAtom[]): string | null {
   const runs = atoms.flatMap((atom) => (atom.kind === 'ci-run' ? [atom] : []));
   const otherResult = atoms.some(
     (atom) =>
@@ -3922,8 +3954,14 @@ function pushRunCoverageGap(
       'and does not satisfy testsPassed on its own. Record it beside ci:<pr>, tool:test or a ' +
       'test-run: report.'
     );
+  // Every push run was judged against the diff of the implemented work; a
+  // run recorded without it (none, or an older atom) proves nothing here.
+  const unjudged = runs.find((run) => run.changedPaths === undefined);
+  if (unjudged)
+    return `ci-run:${unjudged.runId} was recorded without the change's diff; verify it again.`;
   const proven = new Set(runs.map((run) => run.workflow));
-  const unproven = taskChangePaths(context).filter((path) => !proven.has(path));
+  const changed = new Set(runs.flatMap((run) => run.changedPaths ?? []));
+  const unproven = [...changed].filter((path) => !proven.has(path));
   if (unproven.length > 0)
     return (
       `A workflow-only change is tested by a green default-branch push run of each workflow it ` +
@@ -4001,7 +4039,7 @@ export function checkTaskEvidenceContext(
   if (!['implemented', 'testsPassed', 'qaPassed'].includes(gate)) return null;
   // T14927: ci-run alone carries testsPassed only as push runs of a workflow-only change.
   if (gate === 'testsPassed') {
-    const gap = pushRunCoverageGap(context, atoms);
+    const gap = pushRunCoverageGap(atoms);
     if (gap !== null) return gap;
   }
   if (

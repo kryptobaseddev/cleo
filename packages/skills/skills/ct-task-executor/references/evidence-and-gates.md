@@ -139,8 +139,11 @@ cleo verify T### --gate testsPassed --evidence "ci:1234;ci-run:40812345678;satis
 A workflow-only change (every changed path a `.github/workflows/*.yml` file)
 has no test to repeat (T14927). Record the green `push` run, on the default
 branch, of each workflow it changed: those runs satisfy `testsPassed` on their
-own. The run must contain the implemented commit, and at least one of its jobs
-must have run (a run whose every job was skipped is refused).
+own. Workflow-only is judged from the diff of the recorded `implemented`
+commits or PR, not from the declared files, so record `implemented` with
+`commit:` or `pr:` first. The run must contain the implemented commit, and at
+least one of its jobs must have run (a run whose every job was skipped is
+refused).
 
 ```bash
 cleo verify T### --gate testsPassed --evidence "ci-run:40812345679;satisfies:T####AC1"
@@ -171,10 +174,11 @@ packages; record `node --test --test-reporter=junit` output instead, which
 names each test's file (T14927).
 
 A change to migration artifacts only (`.sql` files under a `migrations/`,
-`migration/`, `migrate/` or `drizzle*` directory, plus drizzle's `meta/` and
-`snapshot.json` bookkeeping) has no test file to run. Record a migration
-dry-run receipt as `test-run:` instead (T14927). Its command must be the
-migration tool's dry-run (a migrate word and `--dry-run`), it must exit 0, and
+`migration/` or `migrate/` directory or a drizzle folder holding
+`meta/_journal.json`, plus drizzle's `meta/` and `snapshot.json` bookkeeping) has no test file to run. Record a migration
+dry-run receipt as `test-run:` instead (T14927). Its command must run a known
+migration tool (drizzle-kit, prisma, atlas, flyway, knex, …), directly or
+through a package manager, with a dry-run switch, it must exit 0, and
 it must name every changed `.sql` with the sha256 of the bytes it applied:
 `{"kind":"migration-dry-run","command":["pnpm","drizzle-kit","migrate","--dry-run"],"exitCode":0,"migrations":[{"path":"db/migrations/0012_add_x.sql","sha256":"<hex>"}],"startTime":<epoch ms>}`.
 Source code in such a directory (`src/migration/*.ts`) is not an artifact, and

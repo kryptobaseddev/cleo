@@ -24,7 +24,7 @@ import type { EvidenceAtom, EvidenceValidationContext } from '@cleocode/contract
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { testRunTreeMismatchReason } from '../affected-scope.js';
 import { validateAtom } from '../evidence.js';
-import { reportFreshness, testRunCoversChange } from '../test-run-binding.js';
+import { isMigrationArtifact, reportFreshness, testRunCoversChange } from '../test-run-binding.js';
 import { captureTreeHash } from '../tool-cache.js';
 
 function git(dir: string, args: string[], env: NodeJS.ProcessEnv = {}): string {
@@ -1270,6 +1270,32 @@ describe('a migration dry-run receipt speaks for a migration-only change (T14927
     const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION]) }, root);
     expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
       /migration artifacts.*packages\/a\/src\/migration\/bootstrap\.ts/,
+    );
+  });
+
+  it('only a real drizzle migration folder (one holding meta/_journal.json) is an artifact', () => {
+    // A directory merely named drizzle-… is not a migration folder.
+    mkdirSync(join(root, 'packages', 'drizzle-utils', 'src', 'meta'), { recursive: true });
+    writeFileSync(join(root, 'packages/drizzle-utils/src/meta/config.json'), '{}\n');
+    expect(isMigrationArtifact(root, 'packages/drizzle-utils/src/meta/config.json')).toBe(false);
+    expect(isMigrationArtifact(root, 'drizzle/0001_a.sql')).toBe(false);
+    mkdirSync(join(root, 'drizzle', 'meta'), { recursive: true });
+    writeFileSync(join(root, 'drizzle/meta/_journal.json'), '{"entries":[]}\n');
+    expect(isMigrationArtifact(root, 'drizzle/0001_a.sql')).toBe(true);
+    expect(isMigrationArtifact(root, 'drizzle/meta/0001_snapshot.json')).toBe(true);
+    // Source code is never an artifact, even under a migrations directory.
+    expect(isMigrationArtifact(root, 'packages/a/migrations/run.ts')).toBe(false);
+    expect(isMigrationArtifact(root, MIGRATION)).toBe(true);
+  });
+
+  it('refuses a receipt for a change under a directory merely named drizzle-…', async () => {
+    mkdirSync(join(root, 'packages', 'drizzle-utils', 'src', 'meta'), { recursive: true });
+    writeFileSync(join(root, 'packages/drizzle-utils/src/meta/config.json'), '{"a":1}\n');
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'T3: drizzle utils config']);
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION]) }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /migration artifacts.*packages\/drizzle-utils\/src\/meta\/config\.json/,
     );
   });
 

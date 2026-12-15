@@ -82,6 +82,12 @@ export interface ResolveCiRunOptions {
   readonly taskId: string;
   /** Repo-relative paths the task's change touches (declared files and implemented evidence). */
   readonly changedPaths: readonly string[];
+  /**
+   * The paths the task's implemented commits or PR actually changed (their
+   * diffs, not the declared files), or null when none is recorded or git
+   * cannot read one. A push run judges workflow-only from these (T14927).
+   */
+  readonly committedPaths?: readonly string[] | null;
   /** Text of the criteria this write links with `satisfies:`. */
   readonly criteriaTexts: readonly string[];
   /** The run's record; defaults to `gh api …/actions/runs/<id>`. */
@@ -254,7 +260,18 @@ function pushRunAtom(
   cwd: string,
 ): { ok: true; atom: CiRunEvidenceAtom } | CiRunRefusal {
   const workflow = workflowOf(record);
-  const changed = options.changedPaths.map((p) => p.replace(/^\.\//, ''));
+  // The diff, never the declared files: a commit that also changed source
+  // but declared only its workflow is not workflow-only.
+  if (options.committedPaths === undefined || options.committedPaths === null)
+    return {
+      ok: false,
+      reason:
+        `ci-run:${runId} is a push run, which stands only for a workflow-only change, judged from ` +
+        `the diff of ${options.taskId}'s implemented commits or PR. None is recorded, or git cannot ` +
+        'read it: record implemented with commit:<sha> or pr:<n> first.',
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+    };
+  const changed = [...new Set(options.committedPaths.map((p) => p.replace(/^\.\//, '')))].sort();
   const other = changed.filter((p) => !WORKFLOW_FILE.test(p));
   if (changed.length === 0 || other.length > 0)
     return {
@@ -263,7 +280,7 @@ function pushRunAtom(
         `ci-run:${runId} is a push run of ${workflow}, which stands only for a workflow-only change ` +
         `(every changed path a .github/workflows/*.yml file), and ${options.taskId} ` +
         (changed.length === 0
-          ? 'records no changed paths (record implemented with files: first)'
+          ? 'implemented commits change no paths'
           : `also changes ${other.slice(0, 5).join(', ')}${other.length > 5 ? ', …' : ''}`) +
         '. Record ci:<pr>, tool:test or a test-run: report instead.',
       codeName: 'E_EVIDENCE_INSUFFICIENT',
@@ -306,6 +323,7 @@ function pushRunAtom(
       attempt: record.attempt,
       workflow,
       event: 'push',
+      changedPaths: changed,
       taskId: options.taskId,
     },
   };

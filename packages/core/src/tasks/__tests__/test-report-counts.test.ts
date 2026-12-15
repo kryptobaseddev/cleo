@@ -416,7 +416,13 @@ describe('a migration dry-run receipt (T14927)', () => {
     );
     expect(unhashed !== null && !unhashed.ok && unhashed.reason).toMatch(/"sha256"/);
     // M1: a receipt of a command that is not a migration dry-run is not evidence.
-    for (const command of [['true'], ['pnpm', 'drizzle-kit', 'migrate']]) {
+    // A word match is not enough: the program run must be the migrator.
+    for (const command of [
+      ['true'],
+      ['pnpm', 'drizzle-kit', 'migrate'],
+      ['echo', 'migrate', '--dry-run'],
+      ['pnpm', 'exec', 'echo', 'prisma', 'migrate', '--dry-run'],
+    ]) {
       const read = readTestReport(JSON.stringify({ ...receipt, command }));
       expect(read !== null && !read.ok && read.reason, command.join(' ')).toMatch(
         /is not a migration dry-run/,
