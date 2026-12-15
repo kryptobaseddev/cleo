@@ -16,6 +16,7 @@
 
 import type {
   EvidenceAtom,
+  LinkedPr,
   ResumeBackgroundJob,
   ResumeBoard,
   ResumeBranch,
@@ -458,11 +459,16 @@ export async function computeResumeBoard(
     [],
   );
   const decisionOf = new Map(
-    owner.filter((q) => q.taskId).map((q) => [q.taskId as string, q.decisionId]),
+    owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
   );
   const prsWanted = options.prs !== false;
   const [branches, mergeQueue, backgroundJobs, continuity] = await Promise.all([
-    guarded(warnings, 'worktrees', () => readBranches(projectRoot), new Map()),
+    guarded(
+      warnings,
+      'worktrees',
+      () => readBranches(projectRoot),
+      new Map<string, ResumeBranch>(),
+    ),
     prsWanted
       ? guarded<ResumeMergeQueue>(
           warnings,
@@ -478,9 +484,6 @@ export async function computeResumeBoard(
     guarded(warnings, 'background jobs', () => readStalledJobs(projectRoot), []),
     guarded(warnings, 'sessions', () => readContinuity(accessor), []),
   ]);
-  const prOf = new Map<string, ResumeMergeQueue['prs'][number]>();
-  for (const pr of mergeQueue.prs) for (const id of pr.tasks) if (!prOf.has(id)) prOf.set(id, pr);
-
   const matching = options.state
     ? board.tasks.filter((task) => board.classes.get(task.id) === options.state)
     : board.tasks;
@@ -491,6 +494,20 @@ export async function computeResumeBoard(
     (await accessor.loadTasks(page.map((task) => task.id))).map((task) => [task.id, task]),
   );
   const { epicOf, byId } = await nearestEpics(accessor, board.tasks);
+  // T14922: each task's linked PRs (head, CI, verdicts with stale flags) as `cleo review` stores them.
+  const linked = await guarded<LinkedPr[]>(
+    warnings,
+    'linked PRs',
+    async () => {
+      if (page.length === 0) return [];
+      const { linkedPrsFor } = await import('../tasks/pr-link.js');
+      return linkedPrsFor(
+        projectRoot,
+        page.map((task) => task.id),
+      );
+    },
+    [],
+  );
 
   const items: ResumeTask[] = page.map((task) => {
     const stateClass = board.classes.get(task.id) ?? 'ready';
@@ -518,7 +535,7 @@ export async function computeResumeBoard(
         : null,
       lastEvidence: lastEvidenceOf(full.get(task.id) ?? task),
       branch: branches.get(task.id) ?? null,
-      pr: prOf.get(task.id) ?? null,
+      linkedPrs: linked.filter((pr) => pr.taskId === task.id),
       spawn: stateClass === 'ready' || stateClass === 'paused' ? spawnCommand(task.id) : null,
     };
   });

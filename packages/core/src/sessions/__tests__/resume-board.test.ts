@@ -13,6 +13,7 @@ import type { ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
+import { linkTaskPr } from '../../tasks/pr-link.js';
 import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
 import { computeResumeBoard, computeResumeSummary } from '../resume-board.js';
 
@@ -185,6 +186,13 @@ describe('cleo resume cold start past the briefing cap (T14919)', () => {
   });
 
   it('lists each workstream with its evidence, PR head, blocker and spawn command', async () => {
+    // T14922: the PR linked to T9001, as `cleo review link` stores it.
+    await linkTaskPr(
+      root,
+      { taskId: 'T9001', prNumber: 42 },
+      { readPr: async () => ({ headSha: 'b'.repeat(40), state: 'OPEN', ciState: 'success' }) },
+      { CLEO_AGENT_ID: 'agent-live' },
+    );
     const board = await computeResumeBoard(root, { readMergeQueue: async () => queue });
     const byId = new Map(board.tasks.items.map((item) => [item.id, item]));
     // Board order: active, paused, waiting-on-owner, blocked come before the filler.
@@ -206,7 +214,16 @@ describe('cleo resume cold start past the briefing cap (T14919)', () => {
       stateClass: 'active',
       epicId: 'T9000',
       claim: { agentId: 'agent-live', live: true },
-      pr: { number: 42, headSha: 'b'.repeat(40), review: 'ready' },
+      linkedPrs: [
+        {
+          prNumber: 42,
+          headSha: 'b'.repeat(40),
+          state: 'OPEN',
+          ciState: 'success',
+          verdicts: [],
+          staleVerdictCount: 0,
+        },
+      ],
       spawn: null,
     });
     expect(byId.get('T9002')).toMatchObject({

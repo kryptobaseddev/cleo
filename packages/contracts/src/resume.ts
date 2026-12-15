@@ -9,6 +9,7 @@
  * @task T14919
  */
 
+import type { LinkedPr } from './review-verdict.js';
 import type { TaskPriority, TaskStatus, TaskType } from './task.js';
 
 /**
@@ -142,8 +143,11 @@ export interface ResumeTask {
   lastEvidence: ResumeEvidence | null;
   /** Local worktree branch and head, when one exists. */
   branch: ResumeBranch | null;
-  /** The open PR naming it, when the merge queue was read. */
-  pr: ResumePr | null;
+  /**
+   * PRs linked to it (`cleo review link`, T14922), as last read from gh: head, state, CI state
+   * and verdicts, each flagged stale when recorded on another head (`staleVerdictCount`).
+   */
+  linkedPrs: LinkedPr[];
   /** `cleo orchestrate spawn <id>` for ready and paused work; null otherwise. */
   spawn: string | null;
 }
