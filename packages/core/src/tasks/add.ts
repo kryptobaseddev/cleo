@@ -1899,7 +1899,7 @@ export async function addTask(
     ? null
     : findRecentDuplicate(options.title, phase, candidateDupes);
   if (duplicate) {
-    return { task: duplicate, duplicate: true };
+    return { task: duplicate, duplicate: true, ...(warnings.length > 0 && { warnings }) };
   }
 
   // Dry run: build a preview task without allocating a sequence ID or writing to the DB.
@@ -1968,7 +1968,7 @@ export async function addTask(
         previewTask.verification = buildDefaultVerification(previewNow);
       }
     }
-    return { task: previewTask, dryRun: true };
+    return { task: previewTask, dryRun: true, ...(warnings.length > 0 && { warnings }) };
   }
 
   const taskId = await allocateNextTaskId(cwd);

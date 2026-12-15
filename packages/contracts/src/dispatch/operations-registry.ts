@@ -3079,6 +3079,14 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'severity' },
       },
       {
+        name: 'waitingOn',
+        type: 'string',
+        required: false,
+        description: 'What the task waits on; cleo resume groups by it (T14921)',
+        enum: ['owner', 'person', 'pr', 'lab', 'ci'] as const,
+        cli: { flag: 'waiting-on' },
+      },
+      {
         name: 'forceDuplicate',
         type: 'boolean',
         required: false,
@@ -3287,6 +3295,13 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Severity level (orthogonal to priority)',
         enum: ['P0', 'P1', 'P2', 'P3'] as const,
+      },
+      {
+        name: 'waitingOn',
+        type: 'string',
+        required: false,
+        description: 'What the task waits on; none clears it (T14921)',
+        enum: ['owner', 'person', 'pr', 'lab', 'ci', 'none'] as const,
       },
       {
         name: 'reason',

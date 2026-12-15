@@ -260,6 +260,22 @@ exports[`cleo schema command (T340) > tasks.add snapshot > full schema matches s
     },
     {
       "cli": {
+        "flag": "waiting-on",
+      },
+      "description": "What the task waits on; cleo resume groups by it (T14921)",
+      "enum": [
+        "owner",
+        "person",
+        "pr",
+        "lab",
+        "ci",
+      ],
+      "name": "waitingOn",
+      "required": false,
+      "type": "string",
+    },
+    {
+      "cli": {
         "flag": "force-duplicate",
       },
       "description": "Bypass duplicate rejection with committed decision provenance",
