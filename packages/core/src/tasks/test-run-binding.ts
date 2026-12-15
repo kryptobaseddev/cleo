@@ -60,7 +60,10 @@
  *     Docs-only changes, and checkouts with no origin to diff against, are
  *     not judged. The `test-run:` reports of one evidence write are judged
  *     together: a vitest report and a Playwright report (`playwrightTestRun` in test-report-counts.ts)
- *     cover a change's unit and e2e files between them (T14031).
+ *     cover a change's unit and e2e files between them (T14031). A migration
+ *     dry-run receipt speaks only for a change to migration artifacts and must
+ *     name every changed `.sql` migration with the sha256 of the bytes it ran
+ *     ({@link migrationReceiptCoversChange}, T14927).
  *  3. **Identity.** HEAD and the tool cache's tree hash (T12958) at verify time are
  *     recorded, and `cleo complete` refuses the atom once that tree moved
  *     (unless merged CI or a full run carries the gate).
@@ -73,7 +76,8 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import type { EvidenceAtom } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
@@ -93,6 +97,7 @@ import {
   type WorkspacePackage,
 } from './affected-packages.js';
 import type { ManifestScoper } from './manifest-scope.js';
+import { MIGRATION_DRY_RUN_KIND } from './test-report-counts.js';
 
 /** The parts of a vitest (or jest) JSON report the binding reads. */
 export interface TestRunReport {
@@ -109,6 +114,48 @@ export interface TestRunReport {
     name?: string;
     assertionResults?: Array<{ status?: string }>;
   }>;
+  /**
+   * Set only on a migration dry-run receipt (T14927): the migrations it
+   * applied, each with the sha256 of the bytes it ran. Such a report is judged
+   * by {@link migrationReceiptCoversChange}, never by test-file coverage.
+   */
+  migrations?: ReadonlyArray<{ readonly path: string; readonly sha256: string }>;
+  /**
+   * `migration-dry-run` on a receipt `migrationDryRunTestRun` validated
+   * (T14927); the only report that takes the migration route.
+   */
+  kind?: string;
+}
+
+/**
+ * A receipt's migrations when the report is a validated migration dry-run
+ * receipt (T14927), a refusal when it carries migrations it may not or in a
+ * shape it may not, and null for an ordinary test report. Never throws on
+ * malformed input.
+ */
+function receiptMigrations(
+  report: TestRunReport,
+): ReadonlyArray<{ readonly path: string; readonly sha256: string }> | string | null {
+  const { kind, migrations } = report as { kind?: unknown; migrations?: unknown };
+  if (kind !== MIGRATION_DRY_RUN_KIND)
+    return migrations === undefined
+      ? null
+      : `The test-run report carries "migrations" but is not a migration dry-run receipt (its "kind" is not "${MIGRATION_DRY_RUN_KIND}"), so it cannot speak for migrations.`;
+  const valid =
+    Array.isArray(migrations) &&
+    migrations.length > 0 &&
+    migrations.every(
+      (m: unknown) =>
+        typeof m === 'object' &&
+        m !== null &&
+        typeof (m as { path?: unknown }).path === 'string' &&
+        (m as { path: string }).path.trim() !== '' &&
+        typeof (m as { sha256?: unknown }).sha256 === 'string' &&
+        /^[0-9a-f]{64}$/.test((m as { sha256: string }).sha256),
+    );
+  return valid
+    ? (migrations as ReadonlyArray<{ readonly path: string; readonly sha256: string }>)
+    : 'The migration dry-run receipt\'s "migrations" must be a non-empty array of {"path":"<file>","sha256":"<hex sha256>"}.';
 }
 
 /**
@@ -640,6 +687,11 @@ export function bindTestRunReport(
   root: string,
   testFiles: readonly string[],
 ): TestRunBinding {
+  // T14927: decided before anything else, so a report that may not speak for
+  // migrations is refused even when no change is judged.
+  const migrations = receiptMigrations(report);
+  if (typeof migrations === 'string')
+    return { ok: false, codeName: 'E_EVIDENCE_INSUFFICIENT', reason: migrations };
   const fresh = reportFreshness(report.startTime, reportPath, root, 'test-run');
   if (!fresh.ok) return fresh;
   if (!fresh.judged) return { ok: true, untestedPackages: [] };
@@ -666,8 +718,136 @@ export function bindTestRunReport(
       : {};
   if (changed === null || changed.length === 0)
     return { ok: true, untestedPackages: [], ...run, ...setAside };
-  const covered = testRunCoversChange(root, changed, testFiles);
+  const covered =
+    migrations !== null
+      ? migrationReceiptCoversChange(root, changed, migrations)
+      : testRunCoversChange(root, changed, testFiles);
   return covered.ok ? { ...covered, ...run, ...setAside } : covered;
+}
+
+/** A migrations directory (`migrations/`, `migration/`, Rails' `migrate/`) at any depth. */
+const MIGRATIONS_DIR = /(?:^|\/)(?:migrations?|migrate)\//;
+
+/**
+ * The file shapes a migration folder holds: SQL, drizzle's journal
+ * (`meta/_journal.json`) and numbered snapshots (`meta/0001_snapshot.json`),
+ * or a per-migration `snapshot.json`. Any other JSON (`meta/flags.json`) is
+ * not migration bookkeeping.
+ */
+const MIGRATION_FILE =
+  /(?:\.sql|(?:^|\/)meta\/(?:_journal|\d{4,}_snapshot)\.json|(?:^|\/)snapshot\.json)$/;
+
+/**
+ * Whether `path` is a migration artifact (T14927): what a migration dry-run
+ * receipt can speak for. It has a migration file's shape ({@link
+ * MIGRATION_FILE}) and lies either under a migrations directory
+ * ({@link MIGRATIONS_DIR}) or under a drizzle migration folder: a directory
+ * whose `meta/_journal.json` already exists at `base`, the change's merge base
+ * (drizzle-kit's default `drizzle/` output). A journal the change itself adds
+ * is no witness, a directory merely named `drizzle-…` is not a migration
+ * folder, and source code in a migration directory (a TypeScript file under
+ * `src/migration/`, a `migrate/+server.ts` route) is never an artifact.
+ *
+ * @param root - The checkout `path` is relative to.
+ * @param path - A root-relative, slash-separated path.
+ * @param base - The change's merge base; defaults to origin's default branch merge base.
+ *   Without one, only a migrations directory counts.
+ * @returns True when the path is a migration artifact.
+ * @task T14927
+ */
+export function isMigrationArtifact(
+  root: string,
+  path: string,
+  base: string | null = originDefaultMergeBase(root),
+): boolean {
+  if (!MIGRATION_FILE.test(path)) return false;
+  if (MIGRATIONS_DIR.test(path)) return true;
+  if (base === null) return false;
+  const dirs = path.split('/').slice(0, -1);
+  for (let i = dirs.length; i > 0; i--)
+    if (
+      git(root, [
+        'cat-file',
+        '-e',
+        `${base}:${[...dirs.slice(0, i), 'meta', '_journal.json'].join('/')}`,
+      ]) !== null
+    )
+      return true;
+  return false;
+}
+
+/** A migration SQL file: what a receipt must cover at least one of. */
+const MIGRATION_SQL = /\.sql$/;
+
+/**
+ * Whether a migration dry-run receipt speaks for a change (T14927). It does
+ * only for a migration-only change: every changed path, CLEO config aside
+ * (left to `tool:config-schema`, T13778), is a migration artifact
+ * ({@link isMigrationArtifact}); the receipt names every changed artifact that
+ * still exists, and at least one of them, so it speaks for the change and
+ * not for migrations the change left alone; and every file it names exists
+ * with the sha256 the receipt recorded, so it speaks for these bytes only. A
+ * change that also touches anything else is covered by a test-run report or
+ * `tool:test-affected` over the whole change, not by the receipt.
+ *
+ * @param root - The checkout the change is relative to.
+ * @param changed - The change's paths, relative to `root`.
+ * @param migrations - The migration files the receipt covers, with their content hashes.
+ * @returns The refusal, or the binding.
+ * @task T14927
+ */
+export function migrationReceiptCoversChange(
+  root: string,
+  changed: readonly string[],
+  migrations: ReadonlyArray<{ readonly path: string; readonly sha256: string }>,
+): TestRunBinding {
+  const refuse = (reason: string): TestRunBinding => ({
+    ok: false,
+    codeName: 'E_EVIDENCE_INSUFFICIENT',
+    reason,
+  });
+  const configPaths = changed.filter((p) => cleoConfigSchemaFor(p) !== null);
+  const code = changed.filter((p) => cleoConfigSchemaFor(p) === null);
+  const base = originDefaultMergeBase(root);
+  const other = code.filter((p) => !isMigrationArtifact(root, p, base));
+  if (other.length > 0)
+    return refuse(
+      'A migration dry-run receipt speaks only for a change to migration artifacts (.sql ' +
+        'migrations, drizzle meta/_journal.json and snapshots, under a migrations directory or a ' +
+        `drizzle folder whose journal predates the change), and this change also touches ${someNames(other)}. ` +
+        'Record a test-run: report or tool:test-affected that covers the whole change instead.',
+    );
+  const rel = (p: string): string =>
+    (isAbsolute(p) ? relative(root, p) : p).split('\\').join('/').replace(/^\.\//, '');
+  for (const m of migrations) {
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(resolve(root, rel(m.path)));
+    } catch {
+      return refuse(`The migration dry-run receipt names ${rel(m.path)}, which does not exist.`);
+    }
+    if (createHash('sha256').update(bytes).digest('hex') !== m.sha256)
+      return refuse(
+        `The migration dry-run receipt recorded sha256 ${m.sha256.slice(0, 12)} for ${rel(m.path)}, ` +
+          'but the file now has other content: the dry-run did not apply these bytes. Dry-run it ' +
+          'again and record the fresh receipt.',
+      );
+  }
+  const named = new Set(migrations.map((m) => rel(m.path)));
+  const present = code.filter((p) => mtimeOf(resolve(root, p)) !== null);
+  const unnamed = present.filter((p) => !named.has(p));
+  if (unnamed.length > 0)
+    return refuse(
+      `The migration dry-run receipt does not name the changed migration artifact(s) ${someNames(unnamed)}. ` +
+        'Dry-run them and record a receipt whose "migrations" lists each one with its sha256.',
+    );
+  if (!present.some((p) => MIGRATION_SQL.test(p)))
+    return refuse(
+      'The change adds or edits no .sql migration, so a migration dry-run receipt has nothing of ' +
+        'this change to speak for (it can only name migrations the change left alone). Record a ' +
+        'test-run: report or tool:test-affected instead.',
+    );
+  return { ok: true, untestedPackages: [], ...(configPaths.length > 0 ? { configPaths } : {}) };
 }
 
 /**
@@ -934,7 +1114,8 @@ function testRunMeetsRequirement(
   return refuse(
     `${
       testFiles.length === 0
-        ? 'test-run report lists no test files, so it covers no test file of'
+        ? 'test-run report lists no test files (node:test TAP names none: record its ' +
+          '--test-reporter=junit output instead), so it covers no test file of'
         : 'test-run report covers no test file of'
     } ${someNames(labelled)}. A targeted report must cover ${TARGETED_RUN_COVERAGE}. ` +
       'Run those tests and record the report, or record tool:test-affected (or tool:test).',

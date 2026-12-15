@@ -19,7 +19,15 @@
  * the other bound runs (`boundHeadGapReason`). `cleo complete` re-reads the
  * run, and a newer attempt that is not green refuses it.
  *
+ * T14927: a workflow-only change (every changed path a
+ * `.github/workflows/*.yml` file) has no test to repeat: the proof is the
+ * changed workflow itself running green on the default branch. A `push` run
+ * of a changed workflow on the default branch is accepted for such a change
+ * (`event: 'push'` on the atom), and push runs of every changed workflow
+ * satisfy `testsPassed` (judged with the task in `checkTaskEvidenceContext`).
+ *
  * @task T14149
+ * @task T14927
  */
 
 import { execFileSync } from 'node:child_process';
@@ -35,6 +43,9 @@ export type CiRunEvidenceAtom = Extract<EvidenceAtom, { kind: 'ci-run' }>;
 
 /** The workflow whose runs `ci-run:` accepts. */
 export const REPEAT_RUN_WORKFLOW = '.github/workflows/repeat-run.yml';
+
+/** A GitHub Actions workflow file: what a push run proves (T14927). */
+export const WORKFLOW_FILE = /^\.github\/workflows\/[^/]+\.ya?ml$/;
 
 /** The artifact the workflow uploads. */
 export const REPEAT_RUN_ARTIFACT = 'repeat-report';
@@ -71,12 +82,23 @@ export interface ResolveCiRunOptions {
   readonly taskId: string;
   /** Repo-relative paths the task's change touches (declared files and implemented evidence). */
   readonly changedPaths: readonly string[];
+  /**
+   * The paths the task's implemented commits or PR actually changed (their
+   * diffs, not the declared files), or null when none is recorded or git
+   * cannot read one. A push run judges workflow-only from these (T14927).
+   */
+  readonly committedPaths?: readonly string[] | null;
   /** Text of the criteria this write links with `satisfies:`. */
   readonly criteriaTexts: readonly string[];
   /** The run's record; defaults to `gh api …/actions/runs/<id>`. */
   readonly fetchRun?: (runId: number, cwd: string) => CiRunRecord | null;
   /** The run's uploaded report; defaults to `gh run download`. */
   readonly fetchReport?: (runId: number, cwd: string) => RepeatReport | null;
+  /**
+   * The conclusions of the jobs of the run's latest attempt, for a push run
+   * (T14927); defaults to `gh api …/actions/runs/<id>/jobs`. Null when unreadable.
+   */
+  readonly fetchJobConclusions?: (runId: number, cwd: string) => Array<string | null> | null;
 }
 
 /** A refusal. */
@@ -89,20 +111,36 @@ export interface CiRunRefusal {
 /** `repeat-run <test> x<N>`, the workflow's `run-name`. */
 const TITLE = /^repeat-run (\S+) x([0-9]+)$/;
 
-/** Whether `record` is a finished, green run of the repeat-run workflow on the default branch. */
-function runRefusal(runId: number, record: CiRunRecord): CiRunRefusal | null {
+/** The workflow file of a run record (`path` may carry `@<ref>`). */
+function workflowOf(record: CiRunRecord): string {
+  return record.path.replace(/@.*$/, '');
+}
+
+/**
+ * Whether `record` is a finished, green run of `expected.workflow`, started by
+ * `expected.event`, on the default branch: the repeat-run workflow dispatched
+ * (T14149), or a changed workflow's push run (T14927).
+ */
+function runRefusal(
+  runId: number,
+  record: CiRunRecord,
+  expected: { workflow: string; event: 'workflow_dispatch' | 'push' } = {
+    workflow: REPEAT_RUN_WORKFLOW,
+    event: 'workflow_dispatch',
+  },
+): CiRunRefusal | null {
   const refuse = (reason: string, codeName: CiRunRefusal['codeName'] = 'E_EVIDENCE_INVALID') => ({
     ok: false as const,
     reason: `ci-run:${runId} ${reason}`,
     codeName,
   });
-  if (record.path.replace(/@.*$/, '') !== REPEAT_RUN_WORKFLOW)
-    return refuse(`is a run of ${record.path}, not ${REPEAT_RUN_WORKFLOW}`);
-  if (record.event !== 'workflow_dispatch')
-    return refuse(`was started by ${record.event}, not a workflow_dispatch`);
+  if (workflowOf(record) !== expected.workflow)
+    return refuse(`is a run of ${record.path}, not ${expected.workflow}`);
+  if (record.event !== expected.event)
+    return refuse(`was started by ${record.event}, not a ${expected.event}`);
   if (record.headBranch !== record.defaultBranch)
     return refuse(
-      `ran on ${record.headBranch}, not the default branch ${record.defaultBranch}; dispatch it on ${record.defaultBranch}`,
+      `ran on ${record.headBranch}, not the default branch ${record.defaultBranch}; ${expected.event === 'push' ? 'record the push run of the merge on' : 'dispatch it on'} ${record.defaultBranch}`,
     );
   if (record.status !== 'completed')
     return refuse(`is still ${record.status}; wait for it to finish, then verify again`);
@@ -137,6 +175,8 @@ export async function resolveCiRunEvidenceAtom(
       reason: `ci-run:${runId} cannot be read from GitHub (gh api actions/runs/${runId} failed)`,
       codeName: 'E_EVIDENCE_INVALID',
     };
+  if (record.event === 'push' && workflowOf(record) !== REPEAT_RUN_WORKFLOW)
+    return pushRunAtom(runId, record, options, cwd);
   const refused = runRefusal(runId, record);
   if (refused) return refused;
   const title = TITLE.exec(record.displayTitle);
@@ -210,6 +250,86 @@ export async function resolveCiRunEvidenceAtom(
 }
 
 /**
+ * A green default-branch push run of a workflow the task changed, for a
+ * workflow-only change (T14927).
+ */
+function pushRunAtom(
+  runId: number,
+  record: CiRunRecord,
+  options: ResolveCiRunOptions,
+  cwd: string,
+): { ok: true; atom: CiRunEvidenceAtom } | CiRunRefusal {
+  const workflow = workflowOf(record);
+  // The diff, never the declared files: a commit that also changed source
+  // but declared only its workflow is not workflow-only.
+  if (options.committedPaths === undefined || options.committedPaths === null)
+    return {
+      ok: false,
+      reason:
+        `ci-run:${runId} is a push run, which stands only for a workflow-only change, judged from ` +
+        `the diff of ${options.taskId}'s implemented commits or PR. None is recorded, or git cannot ` +
+        'read it: record implemented with commit:<sha> or pr:<n> first.',
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+    };
+  const changed = [...new Set(options.committedPaths.map((p) => p.replace(/^\.\//, '')))].sort();
+  const other = changed.filter((p) => !WORKFLOW_FILE.test(p));
+  if (changed.length === 0 || other.length > 0)
+    return {
+      ok: false,
+      reason:
+        `ci-run:${runId} is a push run of ${workflow}, which stands only for a workflow-only change ` +
+        `(every changed path a .github/workflows/*.yml file), and ${options.taskId} ` +
+        (changed.length === 0
+          ? 'implemented commits change no paths'
+          : `also changes ${other.slice(0, 5).join(', ')}${other.length > 5 ? ', …' : ''}`) +
+        '. Record ci:<pr>, tool:test or a test-run: report instead.',
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+    };
+  if (!changed.includes(workflow))
+    return {
+      ok: false,
+      reason:
+        `ci-run:${runId} is a run of ${workflow}, which ${options.taskId} did not change ` +
+        `(it changed ${changed.join(', ')}). Record the push run of a changed workflow.`,
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+    };
+  const refused = runRefusal(runId, record, { workflow, event: 'push' });
+  if (refused) return refused;
+  // A run whose every job was skipped (an `if:` or a paths filter) concludes
+  // success while running nothing.
+  const jobs = (options.fetchJobConclusions ?? defaultFetchJobConclusions)(runId, cwd);
+  if (jobs === null)
+    return {
+      ok: false,
+      reason: `ci-run:${runId}'s jobs cannot be read from GitHub (gh api actions/runs/${runId}/jobs failed)`,
+      codeName: 'E_EVIDENCE_INVALID',
+    };
+  if (!jobs.includes('success'))
+    return {
+      ok: false,
+      reason:
+        `ci-run:${runId} ran no job of ${workflow} (${jobs.length === 0 ? 'it has no jobs' : `its ${jobs.length} job(s) concluded ${[...new Set(jobs.map((j) => j ?? 'with no conclusion'))].join(', ')}`}), ` +
+        "so it tested nothing. Record a push run in which the workflow's jobs ran.",
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+    };
+  return {
+    ok: true,
+    atom: {
+      kind: 'ci-run',
+      runId,
+      headSha: record.headSha,
+      test: workflow,
+      runs: 1,
+      attempt: record.attempt,
+      workflow,
+      event: 'push',
+      changedPaths: changed,
+      taskId: options.taskId,
+    },
+  };
+}
+
+/**
  * Re-check a recorded `ci-run:` atom at `cleo complete` (T14149): the run's
  * latest attempt must still be a green run of the workflow on the default
  * branch, at the same commit. A re-run that went red refuses.
@@ -228,7 +348,11 @@ export function recheckCiRunAtom(
   const record = fetchRun(atom.runId, cwd);
   if (record === null)
     return { ok: false, reason: `ci-run:${atom.runId} cannot be re-read from GitHub` };
-  const refused = runRefusal(atom.runId, record);
+  const refused = runRefusal(
+    atom.runId,
+    record,
+    atom.event === 'push' ? { workflow: atom.workflow, event: 'push' } : undefined,
+  );
   if (refused) return { ok: false, reason: refused.reason };
   if (record.headSha !== atom.headSha)
     return {
@@ -278,6 +402,19 @@ function defaultFetchRun(runId: number, cwd: string): CiRunRecord | null {
     displayTitle: str(run.display_title),
     defaultBranch: str(repository?.default_branch),
   };
+}
+
+/** Default {@link ResolveCiRunOptions.fetchJobConclusions}: the latest attempt's jobs. */
+function defaultFetchJobConclusions(runId: number, cwd: string): Array<string | null> | null {
+  const body = ghJson(
+    ['api', `repos/{owner}/{repo}/actions/runs/${runId}/jobs?filter=latest&per_page=100`],
+    cwd,
+  ) as { jobs?: unknown } | null;
+  if (body === null || typeof body !== 'object' || !Array.isArray(body.jobs)) return null;
+  return body.jobs.map((job: unknown) => {
+    const conclusion = (job ?? {}) as { conclusion?: unknown };
+    return typeof conclusion.conclusion === 'string' ? conclusion.conclusion : null;
+  });
 }
 
 /** Default {@link ResolveCiRunOptions.fetchReport}: `gh run download <id> -n repeat-report`. */
