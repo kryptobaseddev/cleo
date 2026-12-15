@@ -17,7 +17,7 @@
  * @task T14919
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type {
   EvidenceAtom,
   LinkedPr,
@@ -149,6 +149,48 @@ function marks(n: number): string {
   return Array.from({ length: n }, () => '?').join(', ');
 }
 
+/** One raw node:sqlite row. */
+type SqlRow = Record<string, SQLOutputValue>;
+
+/** A text column; null when SQL NULL. */
+function textOrNull(row: SqlRow, key: string): string | null {
+  const value = row[key];
+  if (value === null || value === undefined) return null;
+  return typeof value === 'string' ? value : String(value);
+}
+
+/** A text column that is never NULL in these queries. */
+function text(row: SqlRow, key: string): string {
+  return textOrNull(row, key) ?? '';
+}
+
+/** An integer column (COUNT, SUM, CASE ranks); NULL reads as 0. */
+function num(row: SqlRow, key: string): number {
+  const value = row[key];
+  if (typeof value === 'number') return value;
+  if (typeof value === 'bigint') return Number(value);
+  if (typeof value === 'string') return Number(value);
+  return 0;
+}
+
+/** A text column narrowed to one of `allowed`, else `fallback`. */
+function oneOf<T extends string>(row: SqlRow, key: string, allowed: readonly T[], fallback: T): T {
+  const value = textOrNull(row, key);
+  return allowed.find((candidate) => candidate === value) ?? fallback;
+}
+
+const TASK_TYPE_VALUES: readonly TaskType[] = ['saga', 'epic', 'task', 'subtask'];
+const PRIORITY_VALUES: readonly TaskPriority[] = ['critical', 'high', 'medium', 'low'];
+const STATUS_VALUES: readonly TaskStatus[] = [
+  'pending',
+  'active',
+  'blocked',
+  'done',
+  'cancelled',
+  'archived',
+  'proposed',
+];
+
 /** Encode a keyset cursor. */
 function encodeCursor(key: BoardKey): string {
   return Buffer.from(JSON.stringify(key)).toString('base64url');
@@ -182,21 +224,20 @@ function stateCounts(db: DatabaseSync, now: string): ResumeStateCounts {
   const open = zeroCounts();
   const rows = db
     .prepare(`WITH ${boardCte(now)} SELECT state, COUNT(*) AS n FROM board GROUP BY state`)
-    .all() as Array<{ state: ResumeStateClass; n: number | bigint }>;
-  for (const row of rows) open[row.state] = Number(row.n);
+    .all();
+  for (const row of rows) open[oneOf(row, 'state', RESUME_STATE_ORDER, 'ready')] = num(row, 'n');
   return open;
 }
 
 /** Ids of one class in board order, at most `max`. */
 function topIds(db: DatabaseSync, now: string, state: ResumeStateClass, max: number): string[] {
-  return (
-    db
-      .prepare(
-        `WITH ${boardCte(now)} SELECT id FROM board WHERE state = ?
+  return db
+    .prepare(
+      `WITH ${boardCte(now)} SELECT id FROM board WHERE state = ?
          ORDER BY prio, pos, created, id LIMIT ?`,
-      )
-      .all(state, max) as Array<{ id: string }>
-  ).map((row) => row.id);
+    )
+    .all(state, max)
+    .map((row) => text(row, 'id'));
 }
 
 /** Whole-store counts and the classified open counts, all aggregates. */
@@ -206,10 +247,13 @@ function summarize(db: DatabaseSync, now: string): ResumeSummary {
     .prepare(
       `SELECT ${derivedStatusSqlAt('t', now)} AS status, COUNT(*) AS n FROM tasks_tasks t GROUP BY 1`,
     )
-    .all() as Array<{ status: TaskStatus; n: number | bigint }>;
+    .all();
   for (const row of rows) {
-    totals[row.status] = Number(row.n);
-    totals.all += Number(row.n);
+    const status = textOrNull(row, 'status');
+    const n = num(row, 'n');
+    const known = STATUS_VALUES.find((candidate) => candidate === status);
+    if (known) totals[known] = n;
+    totals.all += n;
   }
   return {
     totals,
@@ -296,6 +340,29 @@ interface PageRow {
   verification_json: string | null;
 }
 
+/** Read one page row column by column. */
+function toPageRow(row: SqlRow): PageRow {
+  return {
+    id: text(row, 'id'),
+    state: oneOf(row, 'state', RESUME_STATE_ORDER, 'ready'),
+    srank: num(row, 'srank'),
+    prio: num(row, 'prio'),
+    pos: num(row, 'pos'),
+    created: text(row, 'created'),
+    title: text(row, 'title'),
+    type: textOrNull(row, 'type') === null ? null : oneOf(row, 'type', TASK_TYPE_VALUES, 'task'),
+    priority: oneOf(row, 'priority', PRIORITY_VALUES, 'medium'),
+    status: oneOf(row, 'status', STATUS_VALUES, 'pending'),
+    parent_id: textOrNull(row, 'parent_id'),
+    blocked_by: textOrNull(row, 'blocked_by'),
+    claimed_by_session: textOrNull(row, 'claimed_by_session'),
+    claimed_by_agent: textOrNull(row, 'claimed_by_agent'),
+    lease_expires_at: textOrNull(row, 'lease_expires_at'),
+    live: num(row, 'live'),
+    verification_json: textOrNull(row, 'verification_json'),
+  };
+}
+
 /**
  * One keyset page of the board: at most `limit` rows after `after`, in board
  * order, optionally one state class. Reads one row past the page to tell
@@ -322,7 +389,8 @@ function readPage(
        ORDER BY b.srank, b.prio, b.pos, b.created, b.id
        LIMIT ?`,
     )
-    .all(opts.state ?? null, opts.state ?? null, ...after5, opts.limit + 1) as PageRow[];
+    .all(opts.state ?? null, opts.state ?? null, ...after5, opts.limit + 1)
+    .map(toPageRow);
   return { rows: rows.slice(0, opts.limit), more: rows.length > opts.limit };
 }
 
@@ -338,8 +406,11 @@ function pageBlockers(db: DatabaseSync, ids: readonly string[]): Map<string, str
          AND (x.id IS NULL OR x.status NOT IN ('done', 'archived'))
        ORDER BY d.task_id, d.depends_on`,
     )
-    .all(...ids) as Array<{ task_id: string; depends_on: string }>;
-  for (const row of rows) out.set(row.task_id, [...(out.get(row.task_id) ?? []), row.depends_on]);
+    .all(...ids);
+  for (const row of rows) {
+    const taskId = text(row, 'task_id');
+    out.set(taskId, [...(out.get(taskId) ?? []), text(row, 'depends_on')]);
+  }
   return out;
 }
 
@@ -351,8 +422,8 @@ function pageEpics(db: DatabaseSync, ids: readonly string[]): Map<string, string
       `WITH RECURSIVE ${nearestEpicCte(`AND t.id IN (${marks(ids.length)})`)}
        SELECT task_id, epic_id FROM nearest`,
     )
-    .all(...ids) as Array<{ task_id: string; epic_id: string }>;
-  return new Map(rows.map((row): [string, string] => [row.task_id, row.epic_id]));
+    .all(...ids);
+  return new Map(rows.map((row): [string, string] => [text(row, 'task_id'), text(row, 'epic_id')]));
 }
 
 /**
@@ -383,25 +454,25 @@ async function rollupEpics(
        ORDER BY open_total DESC, e.epic_id
        LIMIT ?`,
     )
-    .all(limit) as Array<Record<string, string | number | bigint | null>>;
-  const ids = rows.map((row) => String(row.epic_id));
+    .all(limit);
+  const ids = rows.map((row) => text(row, 'epic_id'));
   const completion =
     ids.length > 0
       ? await accessor.countSubtreeCompletion(ids)
       : new Map<string, { total: number; finished: number }>();
   const items: ResumeEpicRollup[] = rows.map((row) => {
-    const epicId = String(row.epic_id);
+    const epicId = text(row, 'epic_id');
     const open = zeroCounts();
-    for (const s of RESUME_STATE_ORDER) open[s] = Number(row[s] ?? 0);
+    for (const s of RESUME_STATE_ORDER) open[s] = num(row, s);
     return {
       epicId,
-      title: String(row.title ?? ''),
+      title: text(row, 'title'),
       total: completion.get(epicId)?.total ?? null,
       finished: completion.get(epicId)?.finished ?? null,
       open,
     };
   });
-  const total = rows.length > 0 ? Number(rows[0]?.epic_total ?? 0) : 0;
+  const total = rows.length > 0 ? (rows[0] ? num(rows[0], 'epic_total') : 0) : 0;
   return {
     coverage: {
       total,
