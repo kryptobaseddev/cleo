@@ -1275,6 +1275,7 @@ export type {
 export { BRAIN_OBSERVATION_SOURCE_TYPES } from './memory/observe.js';
 export type {
   BrainCompactHit,
+  MemoryFindTruncation,
   MemoryScope,
   SearchBrainCompactParams,
   SearchBrainCompactResult,
@@ -1292,6 +1293,7 @@ export type {
   MergeAttributionResolution,
   MergeAttributionRunPin,
   MergeAttributionVerdict,
+  MergeCloseRefreshResult,
   MergeDirective,
   MergePrOutcome,
   MergeReceipt,
@@ -1458,6 +1460,8 @@ export type {
   AdminStatsParams,
   AdminTokenMutateParams,
   AdminTokenQueryParams,
+  AdminToolTreeParams,
+  AdminToolTreeResult,
   AdminVersionParams,
 } from './operations/admin.js';
 // Dialectic Evaluator operation types (T1087 Wave 3)
@@ -1929,6 +1933,8 @@ export type {
   BriefingFieldRule,
   ContractViolation,
   DecisionRecord,
+  SessionBackgroundJob,
+  SessionBackgroundJobStatus,
   SessionBriefingShowParams,
   SessionBriefingShowResult,
   SessionContextDriftParams,
@@ -1971,6 +1977,8 @@ export type {
   DepGraphIssue,
   DepsTreeEdge,
   DepsTreeNode,
+  TaskAddIdempotentMatch,
+  TaskAddWindowMatch,
   TaskShowAcRowEntry,
   TaskShowAttachmentEntry,
   TaskShowRelationsEntry,
@@ -1989,6 +1997,8 @@ export type {
   TasksCancelResult,
   TasksClaimParams,
   TasksClaimResult,
+  TasksClaimShowParams,
+  TasksClaimShowResult,
   TasksCompleteQueryParams,
   TasksCompleteQueryResult,
   TasksComplexityEstimateParams,
@@ -2508,6 +2518,27 @@ export type {
   TaskRefPriority,
   TaskSummary,
 } from './results.js';
+export type {
+  ProjectHandoff,
+  ProjectHandoffWorkstream,
+  ResumeBackgroundJob,
+  ResumeBoard,
+  ResumeBranch,
+  ResumeClaim,
+  ResumeCoverage,
+  ResumeEpicRollup,
+  ResumeEvidence,
+  ResumeMergeQueue,
+  ResumeOwnerItem,
+  ResumePr,
+  ResumeRespawn,
+  ResumeSessionNote,
+  ResumeStateClass,
+  ResumeStateCounts,
+  ResumeSummary,
+  ResumeTask,
+  SessionContinuation,
+} from './resume.js';
 // === Row Identity Types (T12341 — uid merge keys) ===
 export type {
   RowIdentityKind,
@@ -2994,6 +3025,12 @@ export type {
   Transport,
   TransportConnectConfig,
 } from './transport.js';
+export type {
+  UnownedClaim,
+  UnownedClaimRelease,
+  UnownedClaimSkip,
+  UnownedClaimsReport,
+} from './unowned-claims.js';
 // === Validator Role Contracts (T10510 / Saga T10377 SG-IVTR-AC-BINDING) ===
 // Canonical AgentRole enum + per-AC ValidatorFinding + ValidatorAttestation /
 // ValidatorRejection envelopes + ValidatorVerdict discriminated union. Consumed
@@ -3396,6 +3433,9 @@ export {
 } from './nexus-vault.js';
 // === Independent per-AC PR review (T14122) ===
 export type {
+  LinkedPr,
+  LinkedPrCiState,
+  LinkedPrVerdict,
   ReviewAnswer,
   ReviewAuthors,
   ReviewCarry,
@@ -3406,11 +3446,13 @@ export type {
   ReviewJudgement,
   ReviewPacket,
   ReviewPacketCriterion,
+  ReviewRecord,
   ReviewRoute,
   ReviewRouteReason,
   ReviewRouting,
   ReviewShadowComparison,
   ReviewVerdict,
+  TaskPrLink,
 } from './review-verdict.js';
 // === Sync schema version, shared by the change journal and the cloud vault (T13034) ===
 export { SYNC_SCHEMA_VERSION } from './sync-schema.js';

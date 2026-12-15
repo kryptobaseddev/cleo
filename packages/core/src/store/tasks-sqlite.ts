@@ -550,6 +550,37 @@ export async function getSubtree(rootId: string, cwd?: string): Promise<Task[]> 
   });
 }
 
+/**
+ * The ids and types of a task and every descendant, without loading the tasks
+ * (T14930): the subtree CTE of {@link getSubtree}, reading only two columns.
+ *
+ * @param rootId - The subtree root.
+ * @param cwd - The project root.
+ * @returns One row per subtree task; empty when the root does not exist.
+ * @task T14930
+ */
+export async function getSubtreeIdTypes(
+  rootId: string,
+  cwd?: string,
+): Promise<Array<{ id: string; type: string | null }>> {
+  return inTaskStoreScope(cwd, async (cwd) => {
+    await getDb(cwd);
+    const nativeDb = getNativeDb(cwd);
+    if (!nativeDb) return [];
+    // T12307: UNION, not UNION ALL, so a cyclic parent edge terminates.
+    return nativeDb
+      .prepare(
+        `WITH RECURSIVE subtree(id) AS (
+          SELECT id FROM tasks_tasks WHERE id = ?
+          UNION
+          SELECT t.id FROM tasks_tasks t JOIN subtree s ON t.parent_id = s.id
+        )
+        SELECT s.id AS id, t.type AS type FROM subtree s JOIN tasks_tasks t ON t.id = s.id`,
+      )
+      .all(rootId) as Array<{ id: string; type: string | null }>;
+  });
+}
+
 /** Count tasks by status. */
 export async function countByStatus(cwd?: string): Promise<Record<string, number>> {
   return inTaskStoreScope(cwd, async (cwd) => {

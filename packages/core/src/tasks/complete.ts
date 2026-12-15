@@ -1817,6 +1817,10 @@ export interface TaskCompleteEngineOptions {
    * @task T14053
    */
   noIntegrate?: boolean;
+  /** T14776: complete although the task worktree holds unsaved work (`--abandon-local`). */
+  abandonLocal?: boolean;
+  /** T14776: why the unsaved local work may be left behind (`--reason`). */
+  abandonReason?: string;
 }
 
 /**
@@ -1985,14 +1989,18 @@ export async function completeTaskStrict(
   const opts: TaskCompleteEngineOptions =
     typeof notesOrOptions === 'string' ? { notes: notesOrOptions } : (notesOrOptions ?? {});
   try {
-    // T14875: `cleo done` / `cleo complete` never close a task whose code is
-    // unpushed or has no open or merged PR. An already-done task skips it
-    // (idempotent retry); `done --from-merge` closes through taskComplete.
+    // T14776 + T14875: one close gate. The task worktree must hold no unsaved work (unless
+    // --abandon-local --reason), and its branch must be pushed and held by an open or merged
+    // PR. An already-done task skips it (idempotent retry); done --from-merge closes through
+    // taskComplete and is not gated.
     {
       const current = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
       if (current && current.status !== 'done') {
-        const { requirePushedWithPr } = await import('./pushed-pr-gate.js');
-        requirePushedWithPr(projectRoot, taskId);
+        const { requireTaskWorkSaved } = await import('./close-gate.js');
+        requireTaskWorkSaved(projectRoot, taskId, {
+          ...(opts.abandonLocal === true ? { abandonLocal: true } : {}),
+          ...(opts.abandonReason !== undefined ? { abandonReason: opts.abandonReason } : {}),
+        });
       }
     }
     const config = await loadConfig(projectRoot);

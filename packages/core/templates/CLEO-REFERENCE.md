@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.36.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.37.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -94,7 +94,7 @@ Task search defaults to lexical. For approximate character-subsequence matches, 
 
 Compact SDK list/find `_withheld` retains omitted names and original UTF-8 sizes through later CLI projections. Fetch full records; absence is not emptiness.
 
-List/find default to excluding archived rows; `--include-archive` applies the same filters to archives. Inspect `data.population` before inferring completeness; `truncated: true` includes nonzero offsets. Budgets cannot silently remove population facts or their rows.
+List/find default to excluding archived rows; `--include-archive` applies the same filters to archives. `cleo find` also leaves out done and cancelled tasks by default (the count is `data.hiddenTerminal`); `--all` returns every status and every match, and `--status`, `--exact` and id lookups (`cleo find T123`) see every status. Inspect `data.population` before inferring completeness; `truncated: true` includes nonzero offsets. Budgets cannot silently remove population facts or their rows.
 
 **Use `cleo focus` to orient on a task. Use `cleo find` for discovery. NEVER `cleo list` for browsing.**
 

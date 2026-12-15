@@ -132,6 +132,9 @@ export function createIdempotency(): Middleware {
     const idempotencyKey = getIdempotencyKey(req.params);
 
     if (!resolved?.def.idempotent) {
+      // T14871: the handler persists the key with its own write (tasks.add), so
+      // a retry is safe even after a crash that never reached the audit ledger.
+      if (resolved?.def.handlesIdempotencyKey) return next();
       // The operation cannot honour a key, and the caller supplied one (T12162).
       //
       // Returning `next()` here is what shipped, and it is the worst of the

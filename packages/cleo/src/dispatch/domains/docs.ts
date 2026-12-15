@@ -1131,6 +1131,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       type: rawType,
       strict: strictMode,
       newBecause,
+      applySuggested,
     } = params;
     if (!ownerId) {
       return lafsError('E_INVALID_INPUT', 'ownerId is required', 'add');
@@ -1187,6 +1188,22 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 rawSlug: candidate,
               });
               candidate = allocated.resolvedSlug;
+            }
+            // T14929: --apply-suggested takes the naming rule's suggestion
+            // instead of refusing; every check below runs on the new slug.
+            if (applySuggested === true) {
+              const nameCheck = await docNameViolation(
+                candidate,
+                typeof rawType === 'string' ? rawType : undefined,
+              );
+              if (nameCheck !== null) {
+                pushWarning({
+                  // @sync-invariant none:input-shape the warning reports a slug swap the caller asked for; nothing is rejected
+                  code: 'W_DOC_SLUG_SUGGESTED',
+                  message: `slug "${candidate}" breaks the doc naming rule; using "${nameCheck.suggestion}" (--apply-suggested)`,
+                });
+                candidate = nameCheck.suggestion;
+              }
             }
             const check = validateSlug(candidate);
             if (!check.valid) {
@@ -1450,7 +1467,20 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 'E_DOC_NAME_RULE', // @sync-invariant none:input-shape a slug that breaks the doc naming rule is refused before anything is written
                 await describeDocNameViolation(slug, nameCheck),
                 'add',
-                `cleo docs add ... --slug ${nameCheck.suggestion}`,
+                // T14929: the same add, runnable, with --apply-suggested (inline
+                // content is read back from stdin by `--content -`).
+                [
+                  'cleo docs add',
+                  shellQuote(String(ownerId)),
+                  filePath
+                    ? shellQuote(String(filePath))
+                    : url
+                      ? `--url ${shellQuote(String(url))}`
+                      : '--content -',
+                  ...(type !== undefined ? [`--type ${type}`] : []),
+                  `--slug ${shellQuote(slug)}`,
+                  '--apply-suggested',
+                ].join(' '),
                 { suggestion: nameCheck.suggestion, reasons: nameCheck.reasons },
               );
             }

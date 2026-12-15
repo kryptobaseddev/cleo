@@ -7,6 +7,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
@@ -23,7 +24,12 @@ import type { EvidenceAtom, EvidenceValidationContext } from '@cleocode/contract
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { testRunTreeMismatchReason } from '../affected-scope.js';
 import { validateAtom } from '../evidence.js';
-import { reportFreshness, testRunCoversChange } from '../test-run-binding.js';
+import {
+  bindTestRunReport,
+  isMigrationArtifact,
+  reportFreshness,
+  testRunCoversChange,
+} from '../test-run-binding.js';
 import { captureTreeHash } from '../tool-cache.js';
 
 function git(dir: string, args: string[], env: NodeJS.ProcessEnv = {}): string {
@@ -1171,5 +1177,257 @@ describe('JUnit XML and libtest JSON reports are test-run evidence (T14084)', ()
     expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
       /not valid JSON, JUnit XML or libtest JSON lines/,
     );
+  });
+});
+
+/**
+ * T14927: a migration-only change has no test file to run; a recorded
+ * migration dry-run receipt stands as its `test-run:` evidence, and only for
+ * such a change.
+ */
+describe('a migration dry-run receipt speaks for a migration-only change (T14927)', () => {
+  const MIGRATION = 'packages/a/migrations/0002_add_x.sql';
+  const JOURNAL = 'packages/a/migrations/meta/_journal.json';
+
+  beforeEach(() => {
+    writeFileSync(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - "packages/*"\n');
+    mkdirSync(join(root, 'packages', 'a', 'src'), { recursive: true });
+    mkdirSync(join(root, 'packages', 'a', 'migrations', 'meta'), { recursive: true });
+    writeFileSync(join(root, 'packages', 'a', 'package.json'), JSON.stringify({ name: '@x/a' }));
+    writeFileSync(join(root, 'packages', 'a', 'src', 'index.ts'), 'export {};\n');
+    writeFileSync(join(root, 'packages', 'a', 'src', 'a.test.ts'), 'export {};\n');
+    writeFileSync(join(root, 'packages', 'a', 'migrations', 'meta', '_journal.json'), '{}\n');
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'workspace']);
+    const origin = `${root}-origin.git`;
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+    git(root, ['remote', 'add', 'origin', origin]);
+    git(root, ['push', '-q', '-u', 'origin', 'main']);
+    git(root, ['remote', 'set-head', 'origin', 'main']);
+    git(root, ['switch', '-q', '-c', 'task/T3']);
+    writeFileSync(join(root, MIGRATION), 'ALTER TABLE t ADD COLUMN x TEXT;\n');
+    writeFileSync(
+      join(root, 'packages', 'a', 'migrations', 'meta', '_journal.json'),
+      '{"entries":[2]}\n',
+    );
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'T3: add migration']);
+  });
+  afterEach(() => rmSync(`${root}-origin.git`, { recursive: true, force: true }));
+
+  /** The sha256 of a file under `root`, as a dry-run receipt records it. */
+  const sha = (path: string): string =>
+    createHash('sha256')
+      .update(readFileSync(join(root, path)))
+      .digest('hex');
+
+  /** A receipt of a dry-run that applied `migrations` (with their current hashes) and exited `exitCode`. */
+  function receipt(
+    migrations: string[],
+    exitCode = 0,
+    hashes: Record<string, string> = {},
+  ): string {
+    mkdirSync(join(root, 'reports'), { recursive: true });
+    const path = join(root, 'reports', 'migrate.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        kind: 'migration-dry-run',
+        command: ['pnpm', 'drizzle-kit', 'migrate', '--dry-run'],
+        exitCode,
+        migrations: migrations.map((path) => ({ path, sha256: hashes[path] ?? sha(path) })),
+        startTime: Date.now() + 5_000,
+      }),
+    );
+    return path;
+  }
+
+  it('M1: a runner summary naming migrations is no receipt, end to end', async () => {
+    mkdirSync(join(root, 'reports'), { recursive: true });
+    const path = join(root, 'reports', 'summary.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        total: 1,
+        passed: 1,
+        failed: 0,
+        migrations: [{ path: MIGRATION, sha256: sha(MIGRATION) }],
+        startTime: Date.now() + 5_000,
+      }),
+    );
+    const r = await validateAtom({ kind: 'test-run', path }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /carries "migrations" but is not a migration dry-run receipt/,
+    );
+  });
+
+  it('M1: the binding takes the migration route only for the receipt kind, and refuses malformed migrations', () => {
+    const report = join(root, 'reports', 'r.json');
+    const entry = { path: MIGRATION, sha256: sha(MIGRATION) };
+    const unkinded = bindTestRunReport(
+      { startTime: Date.now(), migrations: [entry] },
+      report,
+      root,
+      [],
+    );
+    expect(!unkinded.ok && unkinded.reason).toMatch(/not a migration dry-run receipt/);
+    for (const migrations of ['x', [{ path: MIGRATION }], [], [null]]) {
+      const bad = bindTestRunReport(
+        // Raw JSON as a caller could hand it in: the shape is checked, not trusted.
+        JSON.parse(
+          JSON.stringify({ kind: 'migration-dry-run', startTime: Date.now(), migrations }),
+        ),
+        report,
+        root,
+        [],
+      );
+      expect(!bad.ok && bad.reason, JSON.stringify(migrations)).toMatch(
+        /must be a non-empty array of/,
+      );
+    }
+  });
+
+  it('AC1: a receipt naming every changed migration artifact satisfies test-run', async () => {
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION, JOURNAL]) }, root);
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(r.ok && r.atom).toMatchObject({ kind: 'test-run', passCount: 2, failCount: 0 });
+  });
+
+  it('M1: refuses a receipt that leaves a changed artifact (the journal) unnamed', async () => {
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION]) }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /does not name the changed migration artifact\(s\) packages\/a\/migrations\/meta\/_journal\.json/,
+    );
+  });
+
+  it('M1: refuses a change with no .sql migration, though the receipt names an unchanged one', async () => {
+    git(root, ['switch', '-q', '-c', 'task/T4', 'main']);
+    writeFileSync(join(root, 'packages/a/migrations/0001_init.sql'), 'CREATE TABLE t (id INT);\n');
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'base migration']);
+    git(root, ['push', '-q', 'origin', 'HEAD:main']);
+    git(root, ['fetch', '-q', 'origin']);
+    writeFileSync(join(root, JOURNAL), '{"entries":[9]}\n');
+    git(root, ['commit', '-q', '-am', 'T4: journal only']);
+    const r = await validateAtom(
+      { kind: 'test-run', path: receipt(['packages/a/migrations/0001_init.sql', JOURNAL]) },
+      root,
+    );
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(/adds or edits no \.sql migration/);
+  });
+
+  it('M1: a journal the change introduces is no witness, and meta/ holds only journal and snapshots', async () => {
+    mkdirSync(join(root, 'src', 'meta'), { recursive: true });
+    writeFileSync(join(root, 'src/meta/_journal.json'), '{"entries":[]}\n');
+    writeFileSync(join(root, 'src/meta/flags.json'), '{"beta":true}\n');
+    writeFileSync(join(root, 'src/0001_x.sql'), 'SELECT 1;\n');
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'T3: a journal of its own']);
+    const base = git(root, ['merge-base', 'origin/main', 'HEAD']);
+    expect(isMigrationArtifact(root, 'src/0001_x.sql', base)).toBe(false);
+    expect(isMigrationArtifact(root, 'src/meta/_journal.json', base)).toBe(false);
+    // Against a base that has the journal, SQL and snapshots count; other meta JSON never does.
+    expect(isMigrationArtifact(root, 'src/0001_x.sql', 'HEAD')).toBe(true);
+    expect(isMigrationArtifact(root, 'src/meta/0001_snapshot.json', 'HEAD')).toBe(true);
+    expect(isMigrationArtifact(root, 'src/meta/flags.json', 'HEAD')).toBe(false);
+    const r = await validateAtom(
+      {
+        kind: 'test-run',
+        path: receipt([
+          MIGRATION,
+          JOURNAL,
+          'src/0001_x.sql',
+          'src/meta/_journal.json',
+          'src/meta/flags.json',
+        ]),
+      },
+      root,
+    );
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(/also touches .*src\/0001_x\.sql/);
+  });
+
+  it('refuses a receipt that does not name the changed migration', async () => {
+    writeFileSync(join(root, 'packages/a/migrations/0001_init.sql'), 'CREATE TABLE t (id INT);\n');
+    const r = await validateAtom(
+      { kind: 'test-run', path: receipt(['packages/a/migrations/0001_init.sql']) },
+      root,
+    );
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /does not name the changed migration artifact\(s\) packages\/a\/migrations\/0002_add_x\.sql/,
+    );
+  });
+
+  it('refuses it for a change that also touches code', async () => {
+    writeFileSync(join(root, 'packages', 'a', 'src', 'index.ts'), 'export const x = 1;\n');
+    git(root, ['commit', '-q', '-am', 'T3: and code']);
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION]) }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /speaks only for a change to migration artifacts.*packages\/a\/src\/index\.ts.*covers the whole change/,
+    );
+  });
+
+  it('H1: refuses source code in a migration directory (src/migration/*.ts)', async () => {
+    mkdirSync(join(root, 'packages', 'a', 'src', 'migration'), { recursive: true });
+    writeFileSync(join(root, 'packages', 'a', 'src', 'migration', 'bootstrap.ts'), 'export {};\n');
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'T3: store bootstrapping']);
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION]) }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /migration artifacts.*packages\/a\/src\/migration\/bootstrap\.ts/,
+    );
+  });
+
+  it('only a real drizzle migration folder (one holding meta/_journal.json) is an artifact', () => {
+    // A directory merely named drizzle-… is not a migration folder.
+    mkdirSync(join(root, 'packages', 'drizzle-utils', 'src', 'meta'), { recursive: true });
+    writeFileSync(join(root, 'packages/drizzle-utils/src/meta/config.json'), '{}\n');
+    expect(isMigrationArtifact(root, 'packages/drizzle-utils/src/meta/config.json')).toBe(false);
+    expect(isMigrationArtifact(root, 'drizzle/0001_a.sql', 'HEAD')).toBe(false);
+    mkdirSync(join(root, 'drizzle', 'meta'), { recursive: true });
+    writeFileSync(join(root, 'drizzle/meta/_journal.json'), '{"entries":[]}\n');
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'drizzle journal']);
+    expect(isMigrationArtifact(root, 'drizzle/0001_a.sql', 'HEAD')).toBe(true);
+    expect(isMigrationArtifact(root, 'drizzle/meta/0001_snapshot.json', 'HEAD')).toBe(true);
+    // Source code is never an artifact, even under a migrations directory.
+    expect(isMigrationArtifact(root, 'packages/a/migrations/run.ts')).toBe(false);
+    expect(isMigrationArtifact(root, MIGRATION)).toBe(true);
+  });
+
+  it('refuses a receipt for a change under a directory merely named drizzle-…', async () => {
+    mkdirSync(join(root, 'packages', 'drizzle-utils', 'src', 'meta'), { recursive: true });
+    writeFileSync(join(root, 'packages/drizzle-utils/src/meta/config.json'), '{"a":1}\n');
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'T3: drizzle utils config']);
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION]) }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /migration artifacts.*packages\/drizzle-utils\/src\/meta\/config\.json/,
+    );
+  });
+
+  it('M1: refuses a receipt whose recorded hash is not the migration on disk', async () => {
+    const r = await validateAtom(
+      { kind: 'test-run', path: receipt([MIGRATION], 0, { [MIGRATION]: 'c'.repeat(64) }) },
+      root,
+    );
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /recorded sha256 cccccccccccc for packages\/a\/migrations\/0002_add_x\.sql, but the file now has other content/,
+    );
+  });
+
+  it('M1: refuses a receipt of a command that is not a migration dry-run', async () => {
+    const path = receipt([MIGRATION]);
+    writeFileSync(
+      path,
+      JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf-8')), command: ['true'] }),
+    );
+    const r = await validateAtom({ kind: 'test-run', path }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(/`true` is not a migration dry-run/);
+  });
+
+  it('refuses a dry-run that exited non-zero', async () => {
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION], 1) }, root);
+    expect(!r.ok && r.codeName).toBe('E_EVIDENCE_TESTS_FAILED');
+    expect(!r.ok && r.reason).toMatch(/migration dry-run exited 1/);
   });
 });

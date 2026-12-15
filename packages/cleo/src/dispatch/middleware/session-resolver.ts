@@ -50,7 +50,7 @@ function resolveExecutionSessionId(): string {
  *   dropping attribution (and, for lifecycle, skipping the epic scope guard).
  */
 export function createSessionResolver(
-  cliSessionLookup?: () => Promise<string | null>,
+  cliSessionLookup?: (req: DispatchRequest) => Promise<string | null>,
   onUnboundMutation?: (req: DispatchRequest) => Promise<void>,
 ): Middleware {
   return async (req: DispatchRequest, next: DispatchNext): Promise<DispatchResponse> => {
@@ -75,7 +75,7 @@ export function createSessionResolver(
     // Tier 3: CLI active session lookup (best-effort SQLite query)
     if (cliSessionLookup && req.source === 'cli') {
       try {
-        const activeId = await cliSessionLookup();
+        const activeId = await cliSessionLookup(req);
         if (activeId) {
           req.sessionId = activeId;
           req.originSessionId ??= resolveOriginSessionId(req.sessionId, req.executionSessionId);

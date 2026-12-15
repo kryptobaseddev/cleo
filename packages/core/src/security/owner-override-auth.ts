@@ -69,6 +69,19 @@ export function isAgentRoleForbidden(): boolean {
   return false;
 }
 
+/**
+ * Whether this process runs as a lead (T14928): `CLEO_AGENT_ROLE` was `lead`
+ * at bootstrap and is unchanged since, the same snapshot the role fence above
+ * reads. Only a lead may redeem an owner approval; a worker, a subagent and an
+ * unknown role are refused.
+ *
+ * @returns true for a lead process.
+ * @task T14928
+ */
+export function isLeadRole(): boolean {
+  return BOOTSTRAP_AGENT_ROLE === 'lead' && process.env['CLEO_AGENT_ROLE'] === 'lead';
+}
+
 // ---------------------------------------------------------------------------
 // L4a — Session HMAC token
 // ---------------------------------------------------------------------------

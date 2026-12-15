@@ -33,12 +33,39 @@ ct complete T005               # Complete task
 ct start T006                  # Start next task
 ```
 
+### BACKGROUND JOBS (loops, watchers, workers)
+
+A deploy loop, cron watcher or Orca worker you start outside CLEO dies at a
+reboot and leaves no record. Register each one with the session, so
+`cleo session resume` lists it once its process is gone (`goneBackgroundJobs`,
+each with its restart hint):
+
+```bash
+cleo session job add --command "./deploy-loop.sh" --purpose "staging deploys" --restart "nohup ./deploy-loop.sh &" --pid 4242
+cleo session job list --gone       # what to restart now
+cleo session job remove job_1a2b3c4d   # stopped for good, or restarted and re-registered
+```
+
+Without `--pid` a job is reported gone only after a reboot. The registry is
+`.cleo/background-jobs.json`, machine-local and never committed.
+
 ### END (ALWAYS when stopping)
 
 ```bash
 ct complete <id>               # Complete current
 ct archive                     # Clean up done tasks
 ct session end --note "Progress"   # this terminal's session; elsewhere: --session <id>
+```
+
+Leave a structured continuation, not only a note (T14959). Each flag repeats,
+one item per value; `--note` stays optional free text. `cleo resume`
+(`continuity[].continuation`) and `cleo briefing` (`lastSession.handoff.continuation`)
+show it to the next agent:
+
+```bash
+cleo session end --changed "T123: parser fixed" --next-action "rerun CI on #456" \
+  --blocker "owner answer D789" --branch task/T123 --worktree /path/to/wt \
+  --pr-head "#456@abc1234" --ref D789 --ref doc:parser-spec
 ```
 
 Sessions are terminal-bound: from a terminal that did not start/resume the

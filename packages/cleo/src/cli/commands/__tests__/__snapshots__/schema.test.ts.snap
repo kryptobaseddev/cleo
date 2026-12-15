@@ -276,6 +276,12 @@ exports[`cleo schema command (T340) > tasks.add snapshot > full schema matches s
       "required": false,
       "type": "boolean",
     },
+    {
+      "description": "Retry key: a repeat with the same key returns the task the first call created and creates nothing (T14871)",
+      "name": "idempotencyKey",
+      "required": false,
+      "type": "string",
+    },
   ],
 }
 `;

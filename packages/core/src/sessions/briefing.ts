@@ -28,9 +28,12 @@ import type {
   KnowledgeHealth,
   KnowledgeHealthSummary,
   KnowledgeReplacement,
+  ProjectHandoff,
+  ResumeSummary,
   RetrievalBundle,
   SessionBriefingShowParams,
   Task,
+  UnownedClaimsReport,
 } from '@cleocode/contracts';
 import { listKnowledgeRepairReceipts, runKnowledgeDoctor } from '../doctor/knowledge.js';
 import {
@@ -41,6 +44,7 @@ import {
 import type { LessonEntry } from '../memory/lessons.js';
 import type { SessionMemoryContext } from '../memory/session-memory.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
+import type { MbxStuckAgent } from '../orchestrate/agentmbx.js';
 import { pushWarning } from '../output.js';
 import { truncateString } from '../render/helpers.js';
 import type { DataAccessor } from '../store/data-accessor.js';
@@ -63,7 +67,7 @@ import {
   staleFocusPointer,
   staleFocusWarning,
 } from './focus-state-store.js';
-import { getLastHandoff, type HandoffData } from './handoff.js';
+import { getLastHandoff, getProjectHandoff, type HandoffData } from './handoff.js';
 import type { TaskWorkStateExt } from './types.js';
 
 /**
@@ -270,6 +274,32 @@ export interface SessionBriefing {
   openQuestions?: OpenOwnerQuestion[];
   /** Owner answers recorded since the last session ended (T14302). */
   answeredQuestions?: AnsweredOwnerQuestion[];
+  /**
+   * The whole project board in brief (T14919): every task counted per status
+   * and every open task per state class, uncapped, with the work to respawn,
+   * answer or start. `cleo resume` prints the board itself. Absent only when
+   * the store could not be read (a warning says so).
+   */
+  resume?: ResumeSummary;
+  /**
+   * Agents of this project that show live but look stuck (T14924): no
+   * activity past the threshold with unacked mail, or a wake that failed.
+   * A `W_STUCK_AGENTS` line in `warnings` names them.
+   */
+  stuckAgents?: MbxStuckAgent[];
+  /**
+   * Open tasks claimed by an agent offline past the threshold (T14926). A
+   * `W_UNOWNED_CLAIMS` line in `warnings` names them and the one command
+   * (`cleo unclaim --unowned`) that releases them for reassignment.
+   */
+  unownedClaims?: UnownedClaimsReport;
+  /**
+   * The project handoff aggregated across sessions (T14958): the newest
+   * handoff of every workstream, so ending a small worker never replaces the
+   * main map. `lastSession` stays the single newest handoff in scope. Absent
+   * when no ended session carries a handoff or the store could not be read.
+   */
+  projectHandoff?: ProjectHandoff;
   currentTask: CurrentTaskInfo | null;
   nextTasks: BriefingTask[];
   openBugs: BriefingBug[];
@@ -546,6 +576,41 @@ export async function computeBriefing(
     );
   }
 
+  // T14958: every workstream's newest handoff, not only the newest session's.
+  let projectHandoff: ProjectHandoff | undefined;
+  try {
+    const aggregated = await getProjectHandoff(projectRoot);
+    if (aggregated.workstreams.length > 0) projectHandoff = aggregated;
+  } catch (error) {
+    knowledgeWarnings.push(
+      `Project handoff unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  // T14919: the whole board in brief, uncapped, so an agent that only runs the
+  // ordinary startup still finds every workstream; `cleo resume` prints it all.
+  let resume: ResumeSummary | undefined;
+  try {
+    const { computeResumeSummary } = await import('./resume-board.js');
+    resume = await computeResumeSummary(projectRoot);
+  } catch (error) {
+    knowledgeWarnings.push(
+      `Resume board unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  // T14926: claims whose agent went offline past the threshold strand their
+  // tasks (a spawn is refused, mail only queues); name them and the release.
+  let unownedClaims: UnownedClaimsReport | undefined;
+  try {
+    const { listUnownedClaims } = await import('../task-work/unowned-claims.js');
+    const report = await listUnownedClaims(projectRoot);
+    if (report.items.length > 0) unownedClaims = report;
+  } catch (error) {
+    knowledgeWarnings.push(
+      `Unowned claims unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
   // 2. Current active task (a stale pointer is reported as a warning below)
   const { current: currentTaskInfo } = computeCurrentTask(focus, dependencyLookup);
   const staleFocus = liveFocus.staleFocus;
@@ -761,6 +826,27 @@ export async function computeBriefing(
       `Maintenance health unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  // T14924: agents that show live but have stopped acting, and failed wakes.
+  let stuckAgents: MbxStuckAgent[] = [];
+  try {
+    const { listStuckAgents, stuckAgentsLine } = await import('../orchestrate/agentmbx.js');
+    const stuck = await listStuckAgents(projectRoot);
+    if (stuck.ok) {
+      stuckAgents = stuck.value;
+      const line = stuckAgentsLine(stuckAgents);
+      if (line !== null) warnings.push(line);
+    }
+  } catch {
+    // Advisory only; an absent or failing agentmbx reports nothing here.
+  }
+  if (unownedClaims) {
+    const ids = unownedClaims.items.map((item) => item.taskId);
+    const shown =
+      ids.slice(0, 10).join(', ') + (ids.length > 10 ? ` (+${ids.length - 10} more)` : '');
+    warnings.push(
+      `W_UNOWNED_CLAIMS: ${ids.length} task(s) claimed by an agent offline over ${unownedClaims.thresholdMinutes} min: ${shown}. Release them for reassignment: ${unownedClaims.reassign}`,
+    );
+  }
   if (staleFocus) {
     const next = nextTasks[0] ? { id: nextTasks[0].id, title: nextTasks[0].title } : null;
     warnings.push(`W_STALE_FOCUS: ${staleFocusWarning(staleFocus, next)}`);
@@ -824,6 +910,10 @@ export async function computeBriefing(
     lastSession: cleanedLastSession,
     ...(openQuestions.length > 0 && { openQuestions }),
     ...(answeredQuestions.length > 0 && { answeredQuestions }),
+    ...(resume && { resume }),
+    ...(stuckAgents.length > 0 && { stuckAgents }),
+    ...(unownedClaims && { unownedClaims }),
+    ...(projectHandoff && { projectHandoff }),
     knowledgeHealth: compactKnowledgeHealth(knowledgeHealth, '/knowledgeCoverage'),
     openBugs,
     blockedTasks,

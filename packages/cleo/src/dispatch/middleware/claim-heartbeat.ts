@@ -39,6 +39,26 @@ import type { DispatchRequest, DispatchResponse, Middleware } from '../types.js'
 export const CLAIM_HEARTBEAT_BUDGET_MS = 250;
 
 /**
+ * Pure-read claim operations the read-side heartbeat must skip (T14863 review).
+ * A lease view is how a holder learns its lease lapsed; renewing first would
+ * extend a stale lease or revive an expired one and report it live.
+ */
+export const HEARTBEAT_EXEMPT_READS: ReadonlySet<string> = new Set(['tasks.claim.show']);
+
+/**
+ * Whether a request is a pure-read claim operation: no heartbeat, no write.
+ *
+ * @param req - The request (only gateway, domain and operation are read).
+ * @returns true for a query listed in {@link HEARTBEAT_EXEMPT_READS}.
+ * @task T14863
+ */
+export function isPureReadClaimOp(
+  req: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation'>,
+): boolean {
+  return req.gateway === 'query' && HEARTBEAT_EXEMPT_READS.has(req.domain + '.' + req.operation);
+}
+
+/**
  * Create the claim heartbeat.
  *
  * @param renew - Runs the session's heartbeat in the request's project: activity + leases
@@ -70,7 +90,7 @@ export function createClaimHeartbeat(
     next: () => Promise<DispatchResponse>,
   ): Promise<DispatchResponse> => {
     const sessionId = req.sessionId;
-    if (req.gateway === 'query' && sessionId) await beat(req, sessionId);
+    if (req.gateway === 'query' && sessionId && !isPureReadClaimOp(req)) await beat(req, sessionId);
     const response = await next();
     if (req.gateway === 'mutate' && response.success && sessionId) await beat(req, sessionId);
     return response;

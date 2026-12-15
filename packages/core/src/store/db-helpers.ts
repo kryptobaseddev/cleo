@@ -82,7 +82,12 @@ export async function insertNewTask(
 ): Promise<void> {
   await writeTaskRow(
     db,
-    { ...row, ...(await importedIdentity(db, identity, row)) },
+    {
+      ...row,
+      // T14871: the retry key commits with the row, in the same INSERT.
+      ...(identity.idempotencyKey ? { idempotencyKey: identity.idempotencyKey } : {}),
+      ...(await importedIdentity(db, identity, row)),
+    },
     undefined,
     false,
     true,

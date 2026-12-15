@@ -274,6 +274,7 @@ const addCommand = defineCommand({
       '  --slug <kebab>         Human-friendly alias, unique per project (T9636)\n' +
       '  --title <text>         Human-readable title — REQUIRED for --type adr when --slug is omitted (T10360)\n' +
       '  --type <kind>          Taxonomy classification — run `cleo docs schema` for kinds\n' +
+      "  --apply-suggested      Use the naming rule's suggested slug when --slug breaks it (T14929)\n" +
       '  --new-because <why>    Add a doc that resembles an existing one; the reason is\n' +
       '                         recorded in .cleo/audit/docs-new-because.jsonl (T14109)\n' +
       '  --strict               Enforce body-schema (requiredSections) — fail with\n' +
@@ -353,6 +354,12 @@ const addCommand = defineCommand({
       type: 'boolean',
       description:
         'Deprecated (T14109): needs --new-because <reason>, which is what lets a likely duplicate through.',
+    },
+    'apply-suggested': {
+      type: 'boolean',
+      description:
+        'When --slug breaks the doc naming rule (task id, session id, date, format or length), ' +
+        'use the suggested slug from the E_DOC_NAME_RULE refusal instead of refusing (T14929).',
     },
     strict: {
       type: 'boolean',
@@ -513,6 +520,7 @@ const addCommand = defineCommand({
         ...(args.type ? { type: args.type } : {}),
         ...(args.strict === true ? { strict: true } : {}),
         ...(typeof newBecause === 'string' ? { newBecause } : {}),
+        ...(args['apply-suggested'] === true ? { applySuggested: true } : {}),
       },
       { command: 'docs add' },
     );

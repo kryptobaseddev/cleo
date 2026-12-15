@@ -102,6 +102,26 @@ const ownerEnrollCommand = defineCommand({
   },
 });
 
+/** cleo config owner-approve — sign an approval a lead redeems per task (T14928) */
+const ownerApproveCommand = defineCommand({
+  meta: {
+    name: 'owner-approve',
+    description:
+      'Sign one owner approval for a list of tasks and gates (owner only: interactive terminal, --owner-auth session); a lead redeems it with CLEO_OWNER_APPROVAL=<id> cleo verify <task> --gate <gate>',
+  },
+  args: {
+    tasks: { type: 'string', description: 'Comma-separated task ids the approval covers' },
+    gates: { type: 'string', description: 'Comma-separated verification gates it covers' },
+    expires: { type: 'string', description: 'How long it counts: 30m, 24h or 7d (at most 30d)' },
+    reason: { type: 'string', description: 'Why the owner approves (recorded on every gate)' },
+    list: { type: 'boolean', description: 'List approvals with their state' },
+  },
+  async run({ args }) {
+    const { runOwnerApprove } = await import('../lib/owner-override-cap.js');
+    await runOwnerApprove(args);
+  },
+});
+
 /** cleo config presets — list all available strictness presets */
 const presetsCommand = defineCommand({
   meta: { name: 'presets', description: 'List all available strictness presets' },
@@ -150,6 +170,7 @@ export const configCommand = defineCommand({
     validate: configValidateCommand,
     'drift-check': configDriftCheckCommand,
     'owner-enroll': ownerEnrollCommand,
+    'owner-approve': ownerApproveCommand,
     'set-preset': setPresetCommand,
     presets: presetsCommand,
     list: listCommand,

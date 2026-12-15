@@ -131,3 +131,30 @@ export async function startMergeSweep(
     return { started: false, reason: 'could not start' };
   }
 }
+
+/**
+ * Say that the one-PR `cleo/merge-close` refresh a recorded verdict asked for (T14817) did not
+ * start (T14878): one line in the project's merge-close refresh log and one on stderr naming the
+ * reason and `cleo merge-close --pr N`. The JSON stdout is untouched. Never throws.
+ *
+ * @param root - The project root.
+ * @param prNumber - The PR the verdict was recorded on.
+ * @param reason - Why {@link startMergeSweep} did not start the refresh.
+ * @param writeErr - Where the line goes (default: stderr); tests inject it.
+ */
+export async function reportMergeCloseNotRefreshed(
+  root: string,
+  prNumber: number,
+  reason: string,
+  writeErr: (line: string) => void = (line) => void process.stderr.write(line),
+): Promise<void> {
+  try {
+    const { logMergeCloseRefreshSkip } = await import('@cleocode/core/tasks/merge-close.js');
+    logMergeCloseRefreshSkip(root, { pr: prNumber, command: 'cleo review', reason });
+  } catch {
+    // Best-effort: the stderr line below still names the fix.
+  }
+  writeErr(
+    `cleo/merge-close not refreshed for PR #${prNumber}: ${reason}. Run: cleo merge-close --pr ${prNumber}\n`,
+  );
+}

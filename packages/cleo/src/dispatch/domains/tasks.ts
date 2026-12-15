@@ -193,6 +193,9 @@ const taskSlice = lazyOperation(
 const taskUnclaim = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap-ops')).taskUnclaim,
 );
+const taskClaimShow = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap-ops')).taskClaimShow,
+);
 const taskFind = lazyOperation(async () => (await import('@cleocode/core/tasks/find')).taskFind);
 const taskLabelList = lazyOperation(
   async () => (await import('@cleocode/core/tasks/labels')).taskLabelList,
@@ -307,6 +310,8 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
         // resolveSagaMemberIds (ADR-073 §1) so saga members surface through
         // the same routing as `cleo list --parent`.
         parent: params.parent,
+        // T14929: `cleo find` leaves out terminal tasks unless --all.
+        openOnly: params.openOnly,
       }),
       'find',
     );
@@ -523,6 +528,9 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       cancelledChildWaiverReason: params.cancelledChildWaiverReason,
       // T11954 (DHQ-071) — depends-edge waiver for stale/over-specified deps
       waiveDependsReason: params.waiveDependsReason,
+      // T14776 — saved gate override
+      ...(params.abandonLocal === true ? { abandonLocal: true } : {}),
+      ...(params.abandonReason !== undefined ? { abandonReason: params.abandonReason } : {}),
       // T12503 — optimistic concurrency (--if-match)
       expectedUpdatedAt: params.expectedUpdatedAt,
       // T13637 — the PR `cleo done --pr` named
@@ -772,6 +780,11 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
     return wrapCoreResult(await taskClaim(projectRoot, params), 'claim');
   },
 
+  'claim.show': async (params) => {
+    const projectRoot = getProjectRoot();
+    return wrapCoreResult(await taskClaimShow(projectRoot, params), 'claim.show');
+  },
+
   unclaim: async (params) => {
     const projectRoot = getProjectRoot();
     return wrapCoreResult(await taskUnclaim(projectRoot, params), 'unclaim');
@@ -788,6 +801,7 @@ const QUERY_OPS = new Set<string>([
   'find',
   'tree',
   'blockers',
+  'claim.show',
   'depends',
   // T11787 (epic T11556 · CRUD-parity audit) — `slice` and `context` had
   // typed handlers but were ABSENT from this gate, so dispatch rejected them
@@ -1360,6 +1374,7 @@ export class TasksHandler implements DomainHandler {
         'find',
         'tree',
         'blockers',
+        'claim.show',
         'depends',
         // T11787 (epic T11556) — slice/context: registered + implemented; now gated-in.
         'slice',

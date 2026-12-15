@@ -9,6 +9,8 @@ import type {
   TaskStatus,
   TasksClaimParams,
   TasksClaimResult,
+  TasksClaimShowParams,
+  TasksClaimShowResult,
   TasksContextParams,
   TasksContextResult,
   TasksUnclaimParams,
@@ -18,6 +20,8 @@ import { TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { resolveBoundSession } from '../store/session-store.js';
+import { claimClockNow, isLiveClaim } from '../store/task-claim.js';
 import { claimModeFor, resolveClaimant } from '../task-work/claims.js';
 import type { DepGraphValidateResult, DepValidateScope } from './dep-graph-validator.js';
 import { runValidation } from './dep-graph-validator.js';
@@ -512,6 +516,62 @@ export async function taskClaim(
 }
 
 /**
+ * Read the lease on a task without changing anything (T14863).
+ *
+ * Agents had no read-only way to ask who holds a task or when the lease lapses;
+ * cleo claim status T parsed "status" as a task id. Never writes, never needs a
+ * bound session (heldByCaller is null without one, or on an unclaimed task).
+ *
+ * @param projectRoot - Project root.
+ * @param params - The task whose lease to read.
+ * @returns The lease state, or E_NOT_FOUND for an unknown task.
+ * @task T14863
+ */
+export async function taskClaimShow(
+  projectRoot: string,
+  params: TasksClaimShowParams,
+): Promise<EngineResult<TasksClaimShowResult>> {
+  const { taskId } = params;
+  if (!taskId) {
+    // @sync-invariant none:local-only a read-only lease view; it writes no synced row
+    return engineError('E_INVALID_INPUT', 'taskId is required');
+  }
+  try {
+    const acc = await getTaskAccessor(projectRoot);
+    const task = await acc.loadSingleTask(taskId);
+    if (!task) {
+      // @sync-invariant none:local-only a read-only lease view; it writes no synced row
+      return engineError('E_NOT_FOUND', 'Task ' + taskId + ' not found');
+    }
+    const claim = task.claim;
+    const now = claimClockNow();
+    const live = claim !== undefined && isLiveClaim(claim, now);
+    // Read-only: resolveClaimant would ensure (create) an agent session.
+    // T14863: readOnly, so resolution writes no harness or adoption binding row.
+    const bound = await resolveBoundSession(projectRoot, undefined, { readOnly: true }).catch(
+      () => null,
+    );
+    const caller = bound?.session.id ?? null;
+    return engineSuccess({
+      taskId,
+      claimed: claim !== undefined,
+      live,
+      expired: claim !== undefined && !live,
+      secondsRemaining:
+        claim && live
+          ? Math.max(0, Math.round((Date.parse(claim.leaseExpiresAt) - Date.parse(now)) / 1000))
+          : 0,
+      // null when unbound or unclaimed: there is no holder to compare against.
+      heldByCaller: caller === null || claim === undefined ? null : claim.sessionId === caller,
+      ...(claim ? { claim } : {}),
+    });
+  } catch (err: unknown) {
+    // @sync-invariant none:local-only a read-only lease view; it writes no synced row
+    return cleoErrorToEngineResult(err, 'E_INTERNAL', 'Failed to read task claim');
+  }
+}
+
+/**
  * Release the caller session's claim lease on a task (T12502). Releasing
  * another session's lease needs `forceClaim` and is audited.
  *
@@ -530,6 +590,12 @@ export async function taskUnclaim(
   if (!taskId) return engineError('E_INVALID_INPUT', 'taskId is required');
   try {
     const claimant = await resolveClaimant(projectRoot);
+    // T14776 AC2: never release a task whose worktree holds unsaved work, unless told to.
+    const { requireSavedTaskWork } = await import('../worktree/unsaved-gate.js');
+    requireSavedTaskWork(projectRoot, taskId, 'unclaim', {
+      abandon: params.abandonLocal === true,
+      ...(params.reason !== undefined ? { reason: params.reason } : {}),
+    });
     const acc = await getTaskAccessor(projectRoot);
     const released = await acc.unclaimTask(taskId, {
       sessionId: claimant.sessionId,

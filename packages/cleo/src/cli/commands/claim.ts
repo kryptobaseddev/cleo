@@ -7,6 +7,7 @@
 
 import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { cliError, cliOutput } from '../renderers/index.js';
 
 /**
  * Native citty command for `cleo claim` — take, renew or override the caller
@@ -23,7 +24,16 @@ export const claimCommand = defineCommand({
       "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
   },
   args: {
-    taskId: { type: 'positional', description: 'Task ID to claim', required: true },
+    taskId: {
+      type: 'positional',
+      description: "Task ID to claim, or 'show' / 'status' to read a lease (cleo claim show T123)",
+      required: true,
+    },
+    target: {
+      type: 'positional',
+      description: "With 'show' / 'status': the task whose lease to read (read-only)",
+      required: false,
+    },
     agent: {
       type: 'string',
       description:
@@ -44,6 +54,17 @@ export const claimCommand = defineCommand({
     },
   },
   async run({ args }) {
+    // T14863: cleo claim show T123 / claim status T123 reads the lease and never writes.
+    if (args.taskId === 'show' || args.taskId === 'status') {
+      await dispatchFromCli(
+        'query',
+        'tasks',
+        'claim.show',
+        { taskId: args.target as string },
+        { command: 'claim', operation: 'tasks.claim.show' },
+      );
+      return;
+    }
     await dispatchFromCli(
       'mutate',
       'tasks',
@@ -65,30 +86,105 @@ export const claimCommand = defineCommand({
  * lease on a task (T12502). `--force-claim` releases another session's lease
  * (audited).
  *
- * Dispatches to tasks.unclaim (mutate).
+ * `--unowned` (T14926) releases, in one call, every claim whose agent has
+ * been offline past the threshold (`--offline-minutes`, default
+ * `CLEO_UNOWNED_AFTER_MINUTES` or 60), or only the named task's; each release
+ * is audited and the result carries the `cleo orchestrate spawn` command that
+ * reassigns the task. `--dry-run` lists them without releasing.
+ *
+ * Dispatches to tasks.unclaim (mutate); `--unowned` calls
+ * `@cleocode/core/task-work/unowned-claims`.
  */
 export const unclaimCommand = defineCommand({
   meta: {
     name: 'unclaim',
-    description: "Release your session's claim lease on a task (--force-claim: another session's)",
+    description:
+      "Release your session's claim lease on a task (--force-claim: another session's; --unowned: every claim whose agent is offline)",
   },
   args: {
-    taskId: { type: 'positional', description: 'Task ID to unclaim', required: true },
+    taskId: {
+      type: 'positional',
+      description: 'Task ID to unclaim (optional with --unowned: all unowned claims)',
+      required: false,
+    },
     'force-claim': {
       type: 'boolean',
       description: "Release another session's lease (audited)",
     },
+    unowned: {
+      type: 'boolean',
+      description:
+        'Release claims whose agent has been offline past the threshold, for reassignment (audited)',
+    },
+    'offline-minutes': {
+      type: 'string',
+      description:
+        'With --unowned: minutes of silence before an agent counts as offline (default 60)',
+    },
+    'dry-run': {
+      type: 'boolean',
+      description: 'With --unowned: list the unowned claims without releasing them',
+    },
+    'abandon-local': {
+      type: 'boolean',
+      description:
+        'Release even though the task worktree has unpushed commits or uncommitted tracked changes; needs --reason (audited, T14776)',
+    },
+    reason: { type: 'string', description: 'Why the unsaved local work may be left behind' },
   },
   async run({ args }) {
-    await dispatchFromCli(
-      'mutate',
-      'tasks',
-      'unclaim',
-      {
-        taskId: args.taskId as string,
-        ...(args['force-claim'] === true ? { forceClaim: true } : {}),
-      },
-      { command: 'unclaim', operation: 'tasks.unclaim' },
+    const taskId = typeof args.taskId === 'string' && args.taskId ? args.taskId : undefined;
+    if (args.unowned !== true) {
+      if (!taskId) {
+        cliError('A task id is required (or pass --unowned)', 6, {
+          name: 'E_VALIDATION',
+          fix: 'cleo unclaim T1234, or cleo unclaim --unowned',
+        });
+        process.exitCode = 6;
+        return;
+      }
+      await dispatchFromCli(
+        'mutate',
+        'tasks',
+        'unclaim',
+        {
+          taskId,
+          ...(args['force-claim'] === true ? { forceClaim: true } : {}),
+          ...(args['abandon-local'] === true ? { abandonLocal: true } : {}),
+          ...(typeof args.reason === 'string' ? { reason: args.reason } : {}),
+        },
+        { command: 'unclaim', operation: 'tasks.unclaim' },
+      );
+      return;
+    }
+    const raw = args['offline-minutes'];
+    const offlineMinutes = raw === undefined ? undefined : Number(raw);
+    if (offlineMinutes !== undefined && !(Number.isFinite(offlineMinutes) && offlineMinutes > 0)) {
+      cliError('--offline-minutes must be a positive number', 6, {
+        name: 'E_VALIDATION',
+        fix: 'cleo unclaim --unowned --offline-minutes 90',
+      });
+      process.exitCode = 6;
+      return;
+    }
+    const { getProjectRoot } = await import('@cleocode/core/paths.js');
+    const { listUnownedClaims, releaseUnownedClaims } = await import(
+      '@cleocode/core/task-work/unowned-claims'
     );
+    const options = {
+      ...(offlineMinutes !== undefined ? { offlineMinutes } : {}),
+      ...(taskId ? { taskIds: [taskId] } : {}),
+    };
+    if (args['dry-run'] === true) {
+      cliOutput(await listUnownedClaims(getProjectRoot(), options), {
+        command: 'unclaim',
+        operation: 'tasks.unclaim',
+      });
+      return;
+    }
+    cliOutput(await releaseUnownedClaims(getProjectRoot(), options), {
+      command: 'unclaim',
+      operation: 'tasks.unclaim',
+    });
   },
 });

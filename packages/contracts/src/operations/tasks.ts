@@ -158,6 +158,11 @@ export interface TasksFindParams {
   field?: string;
   /** Filter by status. @task T963 */
   status?: TaskStatus;
+  /**
+   * When true, leave out terminal tasks (done, cancelled, archived) unless
+   * `status` names one or the search is an id lookup. @task T14929
+   */
+  openOnly?: boolean;
   /** When true, include archived tasks in the search. @task T963 */
   includeArchive?: boolean;
   /** Offset into the results (pagination). @task T963 */
@@ -222,6 +227,12 @@ export interface TasksFindResult {
   population: TaskPopulation;
   query: string;
   searchType: TaskMatch['kind'];
+  /**
+   * Terminal-status matches left out because the search was open-only
+   * (`cleo find` without `--all` or `--status`); absent otherwise.
+   * @task T14929
+   */
+  hiddenTerminal?: number;
 }
 
 /**
@@ -1407,7 +1418,8 @@ export interface TasksAddBatchParams {
     priority?: string;
     labels?: string[];
     type?: TaskType; // SSoT-EXEMPT:kind≠type — 'type' is hierarchy(saga|epic|task|subtask), 'kind' is intent(work|bug|...) — separate axes T944 // ssot-exempt-ok: pre-existing exempt, narrowed string→TaskType (T10328)
-    acceptance?: string[];
+    /** Array, or a pipe-separated string as for `cleo add --acceptance` (T14929). */
+    acceptance?: string[] | string;
     phase?: string;
     size?: string;
     notes?: string;
@@ -1543,7 +1555,46 @@ export interface TasksAddParams {
   forceDuplicate?: boolean;
   /** Resolve design-point 3 in-line by decomposing a text-AC parent. @task T12298 */
   autoDecompose?: boolean;
+  /**
+   * Retry key (T14871): a repeat with the same key returns the task the first
+   * call created instead of creating another. Reusing a key for a different
+   * title or parent is refused with `E_IDEMPOTENCY_KEY_REUSED`.
+   */
+  idempotencyKey?: string;
 }
+
+/**
+ * `tasks.add` returned the task an earlier call created with the same
+ * idempotency key; nothing was created (T14871).
+ */
+export interface TaskAddIdempotentMatch {
+  /** How the existing task was found. */
+  matched: 'key';
+  /** The idempotency key, trimmed. */
+  key: string;
+  /** The task the first call created. */
+  existingId: string;
+  /** When that task was created (ISO-8601). */
+  createdAt: string;
+  /** Human-readable note: the task already exists and nothing was created. */
+  note: string;
+}
+
+/**
+ * `tasks.add` without a key matched a task this session filed moments ago with
+ * the same title and parent, and returned it as a retried add (T14871).
+ */
+export interface TaskAddWindowMatch {
+  /** How the existing task was found. */
+  matched: 'window';
+  /** The task the earlier call created. */
+  existingId: string;
+  /** The retry window, in seconds. */
+  windowSeconds: number;
+  /** Human-readable note naming the match and the `--force-duplicate` escape. */
+  note: string;
+}
+
 /**
  * Result of `tasks.add` — the newly created task.
  *
@@ -1556,6 +1607,10 @@ export interface TasksAddResult extends TaskMutationEnvelope<TaskRecord[], [], [
   duplicate: boolean;
   /** Whether this was a dry run (task not actually saved). @defaultValue undefined */
   dryRun?: boolean;
+  /** Set when an idempotency key matched an existing task (T14871). @defaultValue undefined */
+  idempotent?: TaskAddIdempotentMatch;
+  /** Set when a keyless retry matched by the retry window (T14871). @defaultValue undefined */
+  duplicateOf?: TaskAddWindowMatch;
   /** Non-blocking validation warnings. @defaultValue undefined */
   warnings?: string[];
   /** Standardized created bucket; contains `task` on live create, empty on dry-run. @task T10608 */
@@ -1724,6 +1779,10 @@ export interface TasksCompleteQueryParams {
    * @task T11954 (DHQ-071)
    */
   waiveDependsReason?: string;
+  /** T14776: complete even though the task worktree holds unsaved work (needs `abandonReason`, audited). */
+  abandonLocal?: boolean;
+  /** T14776: why the unsaved local work may be left behind. */
+  abandonReason?: string;
   /**
    * The PR `cleo done --pr <n>` named, so completion judges the change through
    * the same carrier the plan did (T13637).
@@ -1925,6 +1984,38 @@ export interface TasksClaimResult {
 }
 
 /**
+ * Params for tasks.claim.show: read the lease on a task without touching it (T14863).
+ *
+ * @task T14863
+ */
+export interface TasksClaimShowParams {
+  /** Task whose lease to read. */
+  taskId: string;
+}
+
+/**
+ * Result of tasks.claim.show: who holds the lease, until when, and whether it is still live.
+ *
+ * @task T14863
+ */
+export interface TasksClaimShowResult {
+  /** The task whose lease was read. */
+  taskId: string;
+  /** True when the task carries a claim row at all (live or expired). */
+  claimed: boolean;
+  /** True when the lease has not lapsed. */
+  live: boolean;
+  /** True when a claim row exists but its lease has lapsed. */
+  expired: boolean;
+  /** Whole seconds until the lease lapses; 0 when expired or unclaimed. */
+  secondsRemaining: number;
+  /** True when the caller's bound session holds the lease. Null when no session is bound or the task is unclaimed. */
+  heldByCaller: boolean | null;
+  /** The lease, absent when the task was never claimed or the claim was released. */
+  claim?: TaskClaim;
+}
+
+/**
  * Params for `tasks.unclaim` — release the caller session's lease (T12502).
  *
  * @task T12502
@@ -1934,6 +2025,10 @@ export interface TasksUnclaimParams {
   taskId: string;
   /** Release a lease held by ANOTHER session (`--force-claim`, audited). */
   forceClaim?: boolean;
+  /** T14776: release even though the task worktree holds unsaved work (needs `reason`, audited). */
+  abandonLocal?: boolean;
+  /** T14776: why the unsaved local work may be left behind. */
+  reason?: string;
 }
 /**
  * Result of `tasks.unclaim` — agent release confirmation.
@@ -2415,6 +2510,7 @@ export type TasksOps = {
   readonly 'sync.links.remove': readonly [TasksSyncLinksRemoveParams, TasksSyncLinksRemoveResult];
   readonly claim: readonly [TasksClaimParams, TasksClaimResult];
   readonly unclaim: readonly [TasksUnclaimParams, TasksUnclaimResult];
+  readonly 'claim.show': readonly [TasksClaimShowParams, TasksClaimShowResult];
   // Saga sub-domain ops (ADR-088 — PM-Core V2 containment)
   readonly 'saga.create': readonly [TasksSagaCreateParams, TasksSagaCreateResult];
   readonly 'saga.add': readonly [TasksSagaAddParams, TasksSagaAddResult];
@@ -2477,8 +2573,11 @@ export interface TasksAddBatchEntry {
   labels?: string[];
   /** Task type (saga | epic | task | subtask). */
   type?: TaskType; // SSoT-EXEMPT:kind≠type — same axis split as TasksAddBatchParams (T944) // ssot-exempt-ok: mirrors parent type
-  /** Acceptance criteria as a JSON array; pipe-delimited strings are not canonical. */
-  acceptance?: string[];
+  /**
+   * Acceptance criteria: a JSON array, or one pipe-separated string split the
+   * way `cleo add --acceptance "AC1|AC2"` splits it (T14929).
+   */
+  acceptance?: string[] | string;
   /** Phase slug to assign the task to. */
   phase?: string;
   /** Scope size estimate (small | medium | large). */
@@ -2537,6 +2636,7 @@ export const TASKS_ADD_INPUT_SCHEMA: JsonSchema = {
     severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] },
     forceDuplicate: { type: 'boolean' },
     autoDecompose: { type: 'boolean' },
+    idempotencyKey: { type: 'string', minLength: 1, maxLength: 200 },
   },
 };
 
@@ -2601,9 +2701,10 @@ export const TASKS_ADD_BATCH_INPUT_SCHEMA: JsonSchema = {
           },
           type: { type: 'string', enum: ['saga', 'epic', 'task', 'subtask'] },
           acceptance: {
-            type: 'array',
+            type: ['array', 'string'],
             items: { type: 'string' },
-            'x-fix-hint': 'pass acceptance as a JSON array, not a pipe-delimited string',
+            'x-fix-hint':
+              'pass acceptance as a JSON array of strings, or one pipe-separated string as for cleo add --acceptance "AC1|AC2"',
           },
           phase: { type: 'string' },
           size: { type: 'string', enum: ['small', 'medium', 'large'] },

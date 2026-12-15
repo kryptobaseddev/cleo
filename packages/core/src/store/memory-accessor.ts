@@ -655,6 +655,11 @@ export class BrainDataAccessor {
        * Pass true to include all categories.
        */
       includeAgentDispatch?: boolean;
+      /**
+       * T14930: only decisions inside an epic: its own `context_epic_id`, or a
+       * `context_task_id` among `taskIds` (the epic and its descendants).
+       */
+      withinEpic?: { epicId: string; taskIds: string[] };
     } = {},
   ): Promise<BrainDecisionRow[]> {
     const conditions: SQL[] = params.includeHistory
@@ -676,6 +681,17 @@ export class BrainDataAccessor {
     // T1830: exclude agent_dispatch rows unless explicitly opted-in
     if (!params.includeAgentDispatch) {
       conditions.push(ne(brainSchema.brainDecisions.decisionCategory, 'agent_dispatch'));
+    }
+    if (params.withinEpic) {
+      const epicMatch = eq(brainSchema.brainDecisions.contextEpicId, params.withinEpic.epicId);
+      conditions.push(
+        params.withinEpic.taskIds.length > 0
+          ? (or(
+              epicMatch,
+              inArray(brainSchema.brainDecisions.contextTaskId, params.withinEpic.taskIds),
+            ) as SQL)
+          : epicMatch,
+      );
     }
 
     let query = this.db
