@@ -239,7 +239,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'unclaim',
-    description: "Release your session's claim lease on a task (--force-claim: another session's)",
+    description:
+      "Release your session's claim lease on a task (--force-claim: another session's; --unowned: every claim whose agent is offline)",
     dispatches: ['tasks.unclaim'],
     load: async () => (await import('../commands/claim.js')).unclaimCommand as CommandDef,
   },
@@ -354,6 +355,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     dispatches: ['check.protocol'],
     load: async () =>
       (await import('../commands/decomposition.js')).decompositionCommand as CommandDef,
+  },
+  {
+    name: 'dedupe',
+    description:
+      'List every task whose title or description names a pull request: cleo dedupe --pr <n>',
+    dispatches: [],
+    load: async () => (await import('../commands/dedupe.js')).dedupeCommand as CommandDef,
   },
   {
     name: 'delete',
@@ -1423,6 +1431,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () => (await import('../commands/restore.js')).restoreCommand as CommandDef,
   },
   {
+    name: 'resume',
+    description:
+      'Whole project board: every open task by state with evidence, branch/PR head and blockers; ',
+    dispatches: [],
+    load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
+  },
+  {
     name: 'revert',
     description: 'Owner kill-switch: squash-revert all sentient merge commits from a receipt ID',
     dispatches: [],
@@ -1431,7 +1446,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | request | dispatch)',
+      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
     dispatches: [],
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },
