@@ -20,6 +20,8 @@
   "core/src/cloud/journal.ts :: const { download: d } = await this.o.http.request(",
   "core/src/cloud/journal.ts :: const { download: d } = await this.o.http.request('GET', path, GetStreamAttachmentResult);",
   "core/src/cloud/journal.ts :: return this.o.http.request('POST', `${this.base}/segments`, AppendSegmentResult, body);",
+  "core/src/cloud/nexus-agentmbx-link.ts :: const answer = await http.request(",
+  "core/src/cloud/nexus-agentmbx-link.ts :: opts.fetch ?? ((input: string, init?: RequestInit) => globalThis.fetch(input, init));",
   "core/src/cloud/nexus-attach.ts :: const answer = await http.request(",
   "core/src/cloud/nexus-attach.ts :: const base = opts.fetch ?? ((input: string, init?: RequestInit) => globalThis.fetch(input, init));",
   "core/src/cloud/nexus-attach.ts :: http.request('POST', path, attachAnswer, { deviceId: opts.deviceId, replicaId });",

@@ -380,6 +380,60 @@ export interface CloudWhoamiResult extends NexusCloudWhoami {
   warnings: CloudWarning[];
 }
 
+/** One agent in the AgentMBX fleet view (AgentMBX sync contract 4, T791). */
+export interface CloudFleetAgent {
+  /** Mailbox name. */
+  name: string;
+  /** `<name>@<host>`. */
+  address: string;
+  /** Registered role, when known. */
+  role: string | null;
+  /** Provider CLI, e.g. `claude`, when known. */
+  cli: string | null;
+  /** Identity state as the cloud last saw it. */
+  state: string;
+  /** CLEO project keys the agent works in. */
+  projectKeys: string[];
+}
+
+/** One enrolled AgentMBX host in the fleet view. */
+export interface CloudFleetHost {
+  /** AgentMBX host id (`hst_…`). */
+  hostId: string;
+  /** Host name. */
+  host: string;
+  /** `online`, `stale` or `offline`, from the host's last sync. */
+  state: 'online' | 'stale' | 'offline';
+  /** `green` synced and current, `amber` behind, `red` offline or relay stale. */
+  health: 'green' | 'amber' | 'red';
+  /** Last sync the cloud recorded, ISO 8601. */
+  lastSyncAt: string | null;
+  /** Last relay pull, ISO 8601. */
+  relayLastPullAt: string | null;
+  /** Agents on the host. */
+  agents: CloudFleetAgent[];
+}
+
+/**
+ * `cleo cloud fleet` (operation `cloud.fleet`, T14917): every device and agent
+ * of this owner, as the AgentMBX cloud sent it to this host in its last
+ * contract-4 sync. A view, never authority.
+ */
+export interface CloudFleetResult {
+  /** Where the view comes from (`owner cloud fleet view`). */
+  source: string;
+  /** When the cloud built the view; `null` when this host has none yet. */
+  asOf: string | null;
+  /** Age of the view in seconds; `null` when there is none. */
+  ageSeconds: number | null;
+  /** The hosts, in the order the cloud sent them; empty when there is no view. */
+  hosts: CloudFleetHost[];
+  /** Why there is no view, when `asOf` is `null`. */
+  note: string | null;
+  /** Non-fatal problems, e.g. host rows left out as malformed. */
+  warnings: CloudWarning[];
+}
+
 /** `cleo cloud devices` (operation `cloud.devices.list`). */
 export interface CloudDevicesResult {
   /** API origin asked. */

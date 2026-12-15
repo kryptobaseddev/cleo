@@ -392,6 +392,26 @@ export interface NexusDeviceRotateResult {
 }
 
 /**
+ * What the post-login AgentMBX link did (T14917, AgentMBX D048/T799): after a
+ * Cleo Nexus sign-in, CLEO asks Nexus for a short-lived device assertion bound
+ * to this host's AgentMBX key and hands it to `agentmbx login --from-cleo` on
+ * stdin. It never fails the sign-in. Holds no secret.
+ *
+ * - `linked`: AgentMBX linked this host to the same account.
+ * - `skipped`: nothing to do or not possible here (no agentmbx, device
+ *   credentials off, a Nexus that issues no assertion yet).
+ * - `failed`: a step was refused or got no answer; `reason` says which.
+ */
+export interface NexusAgentMbxLinkResult {
+  /** Outcome. */
+  state: 'linked' | 'skipped' | 'failed';
+  /** Why it was skipped or failed; `null` when linked. */
+  reason: string | null;
+  /** The AgentMBX host id, when linked and reported. */
+  hostId: string | null;
+}
+
+/**
  * The binding of a local CLEO project to its Nexus registration, persisted in
  * the project's machine-local `.cleo/nexus-link.json`, keyed by API origin.
  */

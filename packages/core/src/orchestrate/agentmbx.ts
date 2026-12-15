@@ -23,7 +23,12 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { LeadMailbox } from '@cleocode/contracts';
+import type {
+  CloudFleetAgent,
+  CloudFleetHost,
+  CloudFleetResult,
+  LeadMailbox,
+} from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { loadConfig, setConfigValue } from '../config.js';
 import { CleoError } from '../errors.js';
@@ -44,8 +49,19 @@ export interface MbxRunResult {
   stderr: string;
 }
 
+/** Per-call options of an {@link MbxRunner}. */
+export interface MbxRunOptions {
+  /**
+   * Written to the child's stdin, which is then closed. A secret the child
+   * needs goes here, never into argv (`ps` shows argv).
+   */
+  stdin?: string;
+  /** Timeout in ms; default {@link AGENTMBX_TIMEOUT_MS}. */
+  timeoutMs?: number;
+}
+
 /** Runs `agentmbx` with the given argv. Injected in tests. */
-export type MbxRunner = (args: readonly string[]) => Promise<MbxRunResult>;
+export type MbxRunner = (args: readonly string[], opts?: MbxRunOptions) => Promise<MbxRunResult>;
 
 /** Outcome of an adapter call: a value, or a warning when it failed closed. */
 export type MbxOutcome<T> = { ok: true; value: T } | { ok: false; warning: string };
@@ -261,13 +277,13 @@ export function resolveAgentMbxBin(
  * client uses it unless `CLEO_AGENTMBX_DISABLE=1` (set by `vitest.setup.ts`,
  * so no test reaches a real install).
  */
-export const runAgentMbx: MbxRunner = (args) =>
+export const runAgentMbx: MbxRunner = (args, opts) =>
   new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       resolveAgentMbxBin(),
       [...args],
       {
-        timeout: AGENTMBX_TIMEOUT_MS,
+        timeout: opts?.timeoutMs ?? AGENTMBX_TIMEOUT_MS,
         maxBuffer: 4 * 1024 * 1024,
         env: { ...process.env, MBX_BUSY_DEADLINE_MS: String(MBX_BUSY_DEADLINE_MS) },
       },
@@ -284,6 +300,11 @@ export const runAgentMbx: MbxRunner = (args) =>
         });
       },
     );
+    if (opts?.stdin !== undefined) {
+      // A child that exits before reading stdin raises EPIPE here; its exit code is the answer.
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(opts.stdin);
+    }
   });
 
 /** A record parsed from JSON, or `null`. */
@@ -329,6 +350,11 @@ const disabledRunner: MbxRunner = async () => ({
   stderr: '',
 });
 
+/** The runner to use: the given one, else the real CLI (absent when `CLEO_AGENTMBX_DISABLE=1`). */
+function runnerOf(runner?: MbxRunner): MbxRunner {
+  return runner ?? (process.env['CLEO_AGENTMBX_DISABLE'] === '1' ? disabledRunner : runAgentMbx);
+}
+
 /**
  * Create the adapter.
  *
@@ -344,9 +370,7 @@ const disabledRunner: MbxRunner = async () => ({
  */
 export function createAgentMbxClient(runner?: MbxRunner): AgentMbxClient {
   const call = async (args: string[]): Promise<MbxOutcome<string>> => {
-    const run =
-      runner ?? (process.env['CLEO_AGENTMBX_DISABLE'] === '1' ? disabledRunner : runAgentMbx);
-    const r = await run(args);
+    const r = await runnerOf(runner)(args);
     if (r.missing) return { ok: false, warning: 'agentmbx is not installed (not on PATH)' };
     if (r.exitCode !== 0) {
       const detail = (r.stderr.trim() || r.stdout.trim()).split('\n')[0] ?? '';
@@ -550,9 +574,7 @@ export function harnessOfMbxCli(cli: string): string {
  * @returns The mailboxes, or a warning; never throws.
  */
 export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<MbxLiveMailbox[]>> {
-  const run =
-    runner ?? (process.env['CLEO_AGENTMBX_DISABLE'] === '1' ? disabledRunner : runAgentMbx);
-  const r = await run(['identity', 'list', '--all', '--json']);
+  const r = await runnerOf(runner)(['identity', 'list', '--all', '--json']);
   if (r.missing) return { ok: false, warning: 'agentmbx is not installed (not on PATH)' };
   if (r.exitCode !== 0) {
     return { ok: false, warning: `agentmbx identity list failed (exit ${r.exitCode ?? 'killed'})` };
@@ -665,8 +687,7 @@ export async function listStuckAgents(
   projectRoot: string,
   options: StuckAgentOptions = {},
 ): Promise<MbxOutcome<MbxStuckAgent[]>> {
-  const run =
-    options.runner ?? (process.env['CLEO_AGENTMBX_DISABLE'] === '1' ? disabledRunner : runAgentMbx);
+  const run = runnerOf(options.runner);
   const threshold = options.quietMinutes ?? STUCK_AGENT_QUIET_MINUTES;
   const now = options.now ?? new Date();
   const [list, roster] = await Promise.all([
@@ -1166,6 +1187,223 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
           // best-effort
         }
       }
+    },
+  };
+}
+
+// ---- cleo login as the single AgentMBX sign-in (T14917, AgentMBX D048/T799) ----
+// Contract frozen with agentmbx-dev 2026-12-14: `agentmbx login --print-host-jwk` prints this host's
+// Ed25519 public key as a JWK; `agentmbx login --from-cleo` reads {"assertion":"<jws>"} on stdin
+// (never argv) and prints one JSON line; exit 0 linked, 2 refused, 3 cloud unreachable.
+
+/** Oldest agentmbx with `login --print-host-jwk` and `login --from-cleo` (T799). */
+export const MBX_CLEO_LOGIN_MIN_VERSION = '0.5.66';
+
+/** Timeout of `agentmbx login --from-cleo`: it calls agentmbx-cloud and enrols the host. */
+export const AGENTMBX_CLEO_LOGIN_TIMEOUT_MS = 30_000;
+
+/** Timeout of the local AgentMBX reads below (host key, fleet cache). */
+export const AGENTMBX_LOCAL_READ_TIMEOUT_MS = 10_000;
+
+/** `agentmbx login --from-cleo` exit codes. */
+export const MBX_CLEO_LOGIN_EXIT = { ok: 0, refused: 2, unreachable: 3 } as const;
+
+/** This host's AgentMBX public key as an RFC 8037 JWK. */
+export interface MbxHostJwk {
+  /** Key type: always `OKP`. */
+  kty: 'OKP';
+  /** Curve: always `Ed25519`. */
+  crv: 'Ed25519';
+  /** The 32-byte public key, base64url without padding. */
+  x: string;
+}
+
+/** What `agentmbx login --from-cleo` answered. */
+export type MbxCleoLoginOutcome =
+  | { ok: true; hostId: string | null }
+  | { ok: false; refused: boolean; warning: string };
+
+/** A base64url 32-byte Ed25519 public key (43 characters, no padding). */
+const JWK_X = /^[A-Za-z0-9_-]{43}$/;
+
+/** A compact JWS: three base64url segments. */
+const COMPACT_JWS = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
+/**
+ * This host's AgentMBX public key (`agentmbx login --print-host-jwk`), for
+ * Cleo Nexus to bind a device assertion to it (`cnf.jkt`). Read-only.
+ *
+ * @param runner - Process runner (default {@link runAgentMbx}; absent when `CLEO_AGENTMBX_DISABLE=1`).
+ * @returns The JWK, or a warning (`missing` when agentmbx is not installed); never throws.
+ */
+export async function readAgentMbxHostJwk(
+  runner?: MbxRunner,
+): Promise<{ ok: true; value: MbxHostJwk } | { ok: false; missing: boolean; warning: string }> {
+  const r = await runnerOf(runner)(['login', '--print-host-jwk'], {
+    timeoutMs: AGENTMBX_LOCAL_READ_TIMEOUT_MS,
+  });
+  if (r.missing) return { ok: false, missing: true, warning: 'agentmbx is not installed' };
+  const jwk = asRecord(parseJson(r.stdout.trim()));
+  const x = str(jwk, 'x');
+  if (r.exitCode !== 0 || jwk?.['kty'] !== 'OKP' || jwk['crv'] !== 'Ed25519' || !JWK_X.test(x)) {
+    return {
+      ok: false,
+      missing: false,
+      warning: `agentmbx login --print-host-jwk gave no host key (exit ${r.exitCode ?? 'killed'}); agentmbx ${MBX_CLEO_LOGIN_MIN_VERSION} or newer is needed`,
+    };
+  }
+  return { ok: true, value: { kty: 'OKP', crv: 'Ed25519', x } };
+}
+
+/**
+ * Link this host to the Cleo Nexus account with a Nexus device assertion
+ * (`agentmbx login --from-cleo`). The assertion goes to the child on stdin
+ * only, never in argv or the environment.
+ *
+ * @param assertion - The compact JWS Cleo Nexus issued (audience `agentmbx-cloud`).
+ * @param runner - Process runner (default {@link runAgentMbx}; absent when `CLEO_AGENTMBX_DISABLE=1`).
+ * @returns Linked (with the AgentMBX host id when printed), or why not; never throws.
+ */
+export async function linkAgentMbxFromCleo(
+  assertion: string,
+  runner?: MbxRunner,
+): Promise<MbxCleoLoginOutcome> {
+  if (!COMPACT_JWS.test(assertion)) {
+    return { ok: false, refused: true, warning: 'the Cleo Nexus assertion is not a compact JWS' };
+  }
+  const r = await runnerOf(runner)(['login', '--from-cleo'], {
+    stdin: `${JSON.stringify({ assertion })}\n`,
+    timeoutMs: AGENTMBX_CLEO_LOGIN_TIMEOUT_MS,
+  });
+  if (r.missing) return { ok: false, refused: false, warning: 'agentmbx is not installed' };
+  // One JSON line on stdout: {ok, linked, host, host_id} or {ok:false, linked:false, reason}.
+  const answer = asRecord(parseJson(r.stdout.trim().split('\n').at(-1) ?? ''));
+  if (r.exitCode === MBX_CLEO_LOGIN_EXIT.ok && answer?.['linked'] === true) {
+    return { ok: true, hostId: str(answer, 'host_id') || null };
+  }
+  const reason = str(answer, 'reason') || (r.stderr.trim().split('\n')[0] ?? '');
+  const what =
+    r.exitCode === MBX_CLEO_LOGIN_EXIT.refused
+      ? 'refused'
+      : r.exitCode === MBX_CLEO_LOGIN_EXIT.unreachable
+        ? 'could not reach the AgentMBX cloud'
+        : `failed (exit ${r.exitCode ?? 'killed'})`;
+  return {
+    ok: false,
+    refused: r.exitCode === MBX_CLEO_LOGIN_EXIT.refused,
+    warning: `agentmbx login --from-cleo ${what}${reason ? `: ${reason}` : ''}`,
+  };
+}
+
+/** The label every fleet view carries, so nobody mistakes it for a row this host verified. */
+export const MBX_FLEET_SOURCE = 'owner cloud fleet view';
+
+/** Why there is no fleet view yet (AgentMBX prints `null`). */
+export const MBX_FLEET_NONE_NOTE =
+  'no fleet view yet: this host has not synced with the AgentMBX cloud at contract 4 (run `cleo login`, then wait one sync)';
+
+/** A string field or `null`. */
+function strOrNull(rec: Record<string, unknown> | null, key: string): string | null {
+  return str(rec, key) || null;
+}
+
+/** One fleet agent, or `null` when malformed. */
+function fleetAgentOf(row: Record<string, unknown> | null): CloudFleetAgent | null {
+  const name = str(row, 'name');
+  if (name === '') return null;
+  const keys = row?.['project_keys'];
+  return {
+    name,
+    address: str(row, 'address') || name,
+    role: strOrNull(row, 'role'),
+    cli: strOrNull(row, 'cli'),
+    state: str(row, 'state') || 'unknown',
+    projectKeys: Array.isArray(keys) ? keys.filter((k): k is string => typeof k === 'string') : [],
+  };
+}
+
+/** One fleet host, or `null` when malformed. */
+function fleetHostOf(row: Record<string, unknown> | null): CloudFleetHost | null {
+  const state = row?.['state'];
+  const health = row?.['health'];
+  const hostId = str(row, 'host_id');
+  if (hostId === '') return null;
+  if (state !== 'online' && state !== 'stale' && state !== 'offline') return null;
+  if (health !== 'green' && health !== 'amber' && health !== 'red') return null;
+  const agents = row?.['agents'];
+  return {
+    hostId,
+    host: str(row, 'host') || str(row, 'host_name'),
+    state,
+    health,
+    lastSyncAt: strOrNull(row, 'last_sync_at'),
+    relayLastPullAt: strOrNull(row, 'relay_last_pull_at'),
+    agents: (Array.isArray(agents) ? agents : [])
+      .map((a) => fleetAgentOf(asRecord(a)))
+      .filter((a): a is CloudFleetAgent => a !== null),
+  };
+}
+
+/** The warning for host rows left out as malformed. */
+function fleetRowWarning(dropped: number): { code: string; message: string } {
+  // @sync-invariant none:local-only read-only agentmbx fleet view; reports, writes nothing synced
+  return { code: 'W_AGENTMBX_FLEET_ROW', message: `${dropped} malformed host row(s) left out` };
+}
+
+/**
+ * The owner's AgentMBX fleet view (`agentmbx fleet --json`, AgentMBX sync
+ * contract 4, T791): every enrolled device with its health and agents, as the
+ * AgentMBX cloud last sent it to this host. Read-only; a view, never authority.
+ *
+ * @param runner - Process runner (default {@link runAgentMbx}; absent when `CLEO_AGENTMBX_DISABLE=1`).
+ * @returns The view (empty with a note when this host has none yet), or a warning; never throws.
+ */
+export async function readAgentMbxFleet(runner?: MbxRunner): Promise<MbxOutcome<CloudFleetResult>> {
+  const r = await runnerOf(runner)(['fleet', '--json'], {
+    timeoutMs: AGENTMBX_LOCAL_READ_TIMEOUT_MS,
+  });
+  if (r.missing) return { ok: false, warning: 'agentmbx is not installed (not on PATH)' };
+  if (r.exitCode !== 0) {
+    const detail = (r.stderr.trim() || r.stdout.trim()).split('\n')[0] ?? '';
+    return {
+      ok: false,
+      warning: `agentmbx fleet failed (exit ${r.exitCode ?? 'killed'})${detail ? `: ${detail}` : ''}`,
+    };
+  }
+  const parsed = parseJson(r.stdout.trim());
+  if (parsed === null) {
+    return {
+      ok: true,
+      value: {
+        source: MBX_FLEET_SOURCE,
+        asOf: null,
+        ageSeconds: null,
+        hosts: [],
+        note: MBX_FLEET_NONE_NOTE,
+        warnings: [],
+      },
+    };
+  }
+  const view = asRecord(parsed);
+  const hosts = view?.['hosts'];
+  const asOf = str(view, 'as_of');
+  if (!Array.isArray(hosts) || asOf === '') {
+    return { ok: false, warning: 'agentmbx fleet --json printed no fleet view' };
+  }
+  const age = view?.['age_seconds'];
+  const kept = hosts
+    .map((h) => fleetHostOf(asRecord(h)))
+    .filter((h): h is CloudFleetHost => h !== null);
+  const dropped = hosts.length - kept.length;
+  return {
+    ok: true,
+    value: {
+      source: str(view, 'source') || MBX_FLEET_SOURCE,
+      asOf,
+      ageSeconds: typeof age === 'number' && Number.isFinite(age) ? age : null,
+      hosts: kept,
+      note: null,
+      warnings: dropped > 0 ? [fleetRowWarning(dropped)] : [],
     },
   };
 }

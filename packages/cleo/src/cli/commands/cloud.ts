@@ -12,6 +12,8 @@
  * - `cleo cloud restore <name>` — a project onto this machine by name, label
  *   or id (T13102).
  * - `cleo cloud rotate` — rotate this machine's device credential (E8, T14873).
+ * - `cleo cloud fleet` — the AgentMBX fleet view (sync contract 4), read
+ *   through the agentmbx adapter; no Nexus request (T14917).
  * - `cleo cloud conflicts [resolve <id>]` — the store's recorded sync
  *   conflicts (T12344 PR-6) with both sides per field (T12997); local, plus
  *   the device-name lookup unless `--offline`.
@@ -38,6 +40,7 @@ import {
 } from '../lib/nexus-account-cli.js';
 import {
   runCloudDevices,
+  runCloudFleet,
   runCloudProjects,
   runCloudStatus,
   runCloudWhoami,
@@ -109,6 +112,18 @@ const devicesSubCommand = defineCommand({
   },
   async run({ args }) {
     await runCloudDevices(args as Record<string, unknown>);
+  },
+});
+
+const fleetSubCommand = defineCommand({
+  meta: {
+    name: 'fleet',
+    description:
+      'Show the AgentMBX fleet view (sync contract 4): every device of this account with its health (green, amber, red) and its agents, as the AgentMBX cloud last sent it to this host. Read through agentmbx; a view, never authority. Needs agentmbx linked to the account (cleo login).',
+  },
+  args: { json: JSON_ARG },
+  async run() {
+    await runCloudFleet();
   },
 });
 
@@ -492,12 +507,13 @@ export const cloudCommand = defineCommand({
   meta: {
     name: 'cloud',
     description:
-      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX; rotate: rotate the device credential of this machine.',
+      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX; rotate: rotate the device credential of this machine; fleet: the AgentMBX fleet view of every device and agent.',
   },
   subCommands: {
     status: statusSubCommand,
     whoami: whoamiSubCommand,
     devices: devicesSubCommand,
+    fleet: fleetSubCommand,
     projects: projectsSubCommand,
     activity: activitySubCommand,
     conflicts: conflictsSubCommand,
