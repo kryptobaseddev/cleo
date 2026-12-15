@@ -56,6 +56,13 @@ export function deriveKey(parent: Uint8Array, purpose: string): Buffer {
   return Buffer.from(hkdfSync('sha256', parent, Buffer.alloc(0), `cleo-nexus/${purpose}/v1`, 32));
 }
 
+/**
+ * The `plaintextLength` handed to `setAAD`. chacha20-poly1305 ignores it (only CCM uses it), so the
+ * envelope bytes are the same whatever it is, but Node aborts the whole process when it is not an
+ * int32, which the real length of a snapshot over 2 GiB is not (T14977).
+ */
+const UNUSED_PLAINTEXT_LENGTH = 0;
+
 /** Bytes of an AEAD envelope ahead of its body: version byte, salt and nonce. */
 const HEADER = 1 + SALT + NONCE;
 
@@ -90,9 +97,7 @@ export function createSealer(key: Uint8Array, purpose: string, context: string):
   const cipher = createCipheriv('chacha20-poly1305', subkey(key, salt, purpose), nonce, {
     authTagLength: TAG,
   });
-  // No plaintextLength: chacha20-poly1305 does not use it (only CCM does), and Node aborts the
-  // process when it exceeds int32, which a snapshot over 2 GiB does (T14977).
-  cipher.setAAD(Buffer.from(context, 'utf8'));
+  cipher.setAAD(Buffer.from(context, 'utf8'), { plaintextLength: UNUSED_PLAINTEXT_LENGTH });
   return {
     header: Buffer.concat([Buffer.of(AEAD_VERSION), salt, nonce]),
     update: (chunk) => cipher.update(chunk),
@@ -154,8 +159,7 @@ export function createOpener(
     decipher = createDecipheriv('chacha20-poly1305', subkey(key, salt, purpose), nonce, {
       authTagLength: TAG,
     });
-    // No plaintextLength: see createSealer.
-    decipher.setAAD(Buffer.from(context, 'utf8'));
+    decipher.setAAD(Buffer.from(context, 'utf8'), { plaintextLength: UNUSED_PLAINTEXT_LENGTH });
   };
   return {
     update(chunk) {
