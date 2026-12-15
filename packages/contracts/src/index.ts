@@ -3408,6 +3408,9 @@ export {
 } from './nexus-vault.js';
 // === Independent per-AC PR review (T14122) ===
 export type {
+  LinkedPr,
+  LinkedPrCiState,
+  LinkedPrVerdict,
   ReviewAnswer,
   ReviewAuthors,
   ReviewCarry,
@@ -3423,6 +3426,7 @@ export type {
   ReviewRouting,
   ReviewShadowComparison,
   ReviewVerdict,
+  TaskPrLink,
 } from './review-verdict.js';
 // === Sync schema version, shared by the change journal and the cloud vault (T13034) ===
 export { SYNC_SCHEMA_VERSION } from './sync-schema.js';

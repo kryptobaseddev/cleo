@@ -300,3 +300,73 @@ export interface ReviewDispatchResult {
  * config.json, and a plain config write of it is refused.
  */
 export const REVIEW_WORKERS_COUNTED_KEY = 'review.workers.counted';
+
+/**
+ * The CI state of a linked PR head (T14922): `failure` when a check's deciding run failed,
+ * `pending` when a check has not finished, `success` when every check passed, `none` when the
+ * head has no checks.
+ */
+export type LinkedPrCiState = 'success' | 'failure' | 'pending' | 'none';
+
+/**
+ * One stored snapshot of a PR linked to a task (T14922): an audit row (`pr.link`) appended when
+ * the PR is linked and whenever a refresh from `gh` sees its head, state or CI change.
+ */
+export interface TaskPrLink {
+  /** Row id (uuid). */
+  id: string;
+  /** The task. */
+  taskId: string;
+  /** The PR. */
+  prNumber: number;
+  /** The PR head (`headRefOid`) when read, or null when gh did not report one. */
+  headSha: string | null;
+  /** The PR state gh reported. */
+  state: 'OPEN' | 'CLOSED' | 'MERGED';
+  /** The CI state of `headSha`. */
+  ciState: LinkedPrCiState;
+  /** `link` names the PR; `refresh` records a change a later read from gh saw. */
+  source: 'link' | 'refresh';
+  /** Who recorded it (agent id, else session id, else `unknown`). */
+  by: string;
+  /** ISO-8601 time it was read from gh. */
+  recordedAt: string;
+}
+
+/** A review verdict as a linked PR shows it (T14922). */
+export interface LinkedPrVerdict {
+  /** Verdict id. */
+  id: string;
+  /** The criterion alias. */
+  ac: string;
+  /** The verdict. */
+  verdict: 'met' | 'unmet';
+  /** Who reviewed. */
+  reviewer: { sessionId: string; agentId: string | null };
+  /** The PR head the verdict was recorded on. */
+  headSha: string;
+  /** True when `headSha` is not the PR's current head: the verdict judged code the PR no longer holds. */
+  stale: boolean;
+  /** ISO-8601 time it was recorded. */
+  createdAt: string;
+}
+
+/** A PR linked to a task, as last read from gh, with its review verdicts (T14922). */
+export interface LinkedPr {
+  /** The task. */
+  taskId: string;
+  /** The PR. */
+  prNumber: number;
+  /** The PR head at the last read. */
+  headSha: string | null;
+  /** The PR state at the last read. */
+  state: 'OPEN' | 'CLOSED' | 'MERGED';
+  /** The CI state of `headSha` at the last read. */
+  ciState: LinkedPrCiState;
+  /** When the PR was last read from gh (ISO-8601). */
+  refreshedAt: string;
+  /** The task's counted review verdicts on this PR, oldest first, each bound to its head. */
+  verdicts: LinkedPrVerdict[];
+  /** How many of `verdicts` were recorded on a head other than `headSha`. */
+  staleVerdictCount: number;
+}
