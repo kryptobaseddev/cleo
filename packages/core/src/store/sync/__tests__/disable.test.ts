@@ -133,11 +133,13 @@ describe('the operator-disable marker (T14905 follow-up)', () => {
     expect(isSyncDisabledByOperator(db)).toBe(false);
   });
 
-  it('a store that never had sync has no marker and is not written', () => {
+  it('a store that never had sync still records the disable, with no flag turned on (T14911)', () => {
     const bare = new DatabaseSync(':memory:');
     try {
-      markSyncDisabled(bare);
       expect(isSyncDisabledByOperator(bare)).toBe(false);
+      markSyncDisabled(bare, { schemaRoot: SCHEMA_ROOT });
+      expect(isSyncDisabledByOperator(bare)).toBe(true);
+      expect(Object.values(readSyncFlags(bare)).some(Boolean)).toBe(false);
     } finally {
       bare.close();
     }

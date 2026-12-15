@@ -2179,6 +2179,17 @@ const GenesisSaved = z.object({
   checkpointIds: z.array(z.string()).default([]),
 });
 
+/** Warning code: login or cloud restore left a store the operator disabled off (T14911). */
+export const W_SYNC_DISABLED_KEPT = 'W_SYNC_DISABLED_KEPT';
+
+const SYNC_DISABLED_KEPT_MESSAGE =
+  'sync stays off: this store was turned off with `cleo sync disable`; run `cleo sync enable push` to turn it back on';
+
+/** The warnings an automatic enable reports back to its caller's envelope (T14911). */
+export function keptOffWarnings(r: { warnings?: readonly CloudWarning[] }): CloudWarning[] {
+  return (r.warnings ?? []).filter((w) => w.code === W_SYNC_DISABLED_KEPT);
+}
+
 async function enableSyncPushImpl(
   opts: NexusVaultCommandOptions & {
     /** Enable the unreleased `sync.push` (tests and staging only). Never set from user input. */
@@ -2212,6 +2223,26 @@ async function enableSyncPushImpl(
       ? await openDualScopeDbAtPath('global', t.dbPath)
       : await openDualScopeDbAtPath('project', t.dbPath),
   );
+  // T14911: a store the operator turned off with `cleo sync disable` stays off for the automatic
+  // callers (login, cloud restore), whatever its cut state; only an explicit enable turns it back on.
+  if (opts.keepDisabled === true && isSyncDisabledByOperator(db)) {
+    warnings.push({ code: W_SYNC_DISABLED_KEPT, message: SYNC_DISABLED_KEPT_MESSAGE });
+    return {
+      apiUrl: conn.apiUrl,
+      scope: t.scope,
+      streamId: t.streamId,
+      status: 'kept-off',
+      cut: genesisCutOf(db, t.streamId) ?? 0,
+      sealed: 0,
+      folded: 0,
+      baselined: {},
+      snapshot: null,
+      deltaSegmentSeq: null,
+      replicaSeqFloor: null,
+      warnings,
+    };
+  }
+  if (opts.keepDisabled !== true) clearSyncDisabled(db);
   // The cut seals as the store's bound replica; the stream knows it by the link's.
   const bound = activeReplica(db, tableScopeOf(t))?.replicaId ?? null;
   if (bound !== replicaId) {
@@ -2230,29 +2261,7 @@ async function enableSyncPushImpl(
   const resuming = pendingCut && fs.existsSync(saved.bundle) && fs.existsSync(saved.meta);
   const base = { apiUrl: conn.apiUrl, scope: t.scope, streamId: t.streamId };
   if (cutBefore !== undefined && !pendingCut) {
-    // T14905: a store taken off with `cleo sync disable` is turned back on here (seal, push, pull),
-    // but only by an explicit `cleo sync enable push`. Login and cloud restore pass keepDisabled and
-    // leave a store the operator disabled alone.
-    if (opts.keepDisabled === true && isSyncDisabledByOperator(db)) {
-      warnings.push({
-        code: 'W_SYNC_DISABLED_KEPT',
-        message:
-          'sync stays off: this store was turned off with `cleo sync disable`; run `cleo sync enable push` to turn it back on',
-      });
-      return {
-        ...base,
-        status: 'already',
-        cut: cutBefore,
-        sealed: 0,
-        folded: 0,
-        baselined: {},
-        snapshot: null,
-        deltaSegmentSeq: null,
-        replicaSeqFloor: null,
-        warnings,
-      };
-    }
-    if (opts.keepDisabled !== true) clearSyncDisabled(db);
+    // T14905: a store taken off with `cleo sync disable` is turned back on here (seal, push, pull).
     const reenabled = reenableSyncFlags(db).changed;
     if (reenabled.length > 0) {
       warnings.push({
@@ -4851,7 +4860,11 @@ async function turnSyncOnAfterJoin(
   const warnings: CloudWarning[] = [];
   for (const scope of scopes) {
     try {
-      await enableSyncPush({ ...opts, projectRoot, scope, keepDisabled: true });
+      warnings.push(
+        ...keptOffWarnings(
+          await enableSyncPush({ ...opts, projectRoot, scope, keepDisabled: true }),
+        ),
+      );
     } catch (err) {
       warnings.push({
         code: 'W_NEXUS_FIRST_RUN_SYNC',

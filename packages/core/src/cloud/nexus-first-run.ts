@@ -54,6 +54,7 @@ import {
 } from './nexus-project-names.js';
 import {
   enableSyncPush,
+  keptOffWarnings,
   type NexusVaultCommandOptions,
   type NexusVaultRestoreOptions,
   pushNexusVault,
@@ -137,7 +138,9 @@ export interface NexusFirstRunOptions extends NexusVaultOptions {
   /** Project list (tests); defaults to {@link listNexusNamedProjects}. */
   listProjects?: (opts: NexusNamedProjectsOptions) => Promise<NexusNamedProjectsResult>;
   /** Sync enable (tests); defaults to {@link enableSyncPush}. */
-  enableSync?: (opts: NexusVaultCommandOptions & { keepDisabled?: boolean }) => Promise<unknown>;
+  enableSync?: (
+    opts: NexusVaultCommandOptions & { keepDisabled?: boolean },
+  ) => Promise<{ warnings?: readonly CloudWarning[] }>;
   /** The `cloud.autoSync` config opt-out (tests); defaults to the config registry. */
   readAutoSync?: (projectRoot: string) => Promise<boolean | undefined>;
 }
@@ -540,7 +543,10 @@ async function withSyncOn(
   const warnings = [...result.warnings];
   for (const scope of ['project', 'global'] as const) {
     try {
-      await enable({ ...vault, projectRoot, scope, keepDisabled: true });
+      // A store the operator disabled stays off; its W_SYNC_DISABLED_KEPT reaches the login envelope.
+      warnings.push(
+        ...keptOffWarnings(await enable({ ...vault, projectRoot, scope, keepDisabled: true })),
+      );
     } catch (err) {
       warnings.push({
         code: W_NEXUS_FIRST_RUN_SYNC,

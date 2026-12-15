@@ -680,6 +680,29 @@ describe('login leaves the linked project syncing (T13549)', () => {
     expect(scopes(s)).toEqual(['project', 'global']);
   });
 
+  it('a store disabled with cleo sync disable stays off: login asks keepDisabled and reports W_SYNC_DISABLED_KEPT (T14911)', async () => {
+    const s = stubs();
+    // As enableSyncPush answers for a store the operator disabled.
+    s.enableSync.mockImplementation(async (o: unknown) =>
+      (o as { keepDisabled?: boolean }).keepDisabled === true
+        ? {
+            status: 'kept-off',
+            warnings: [{ code: 'W_SYNC_DISABLED_KEPT', message: 'sync stays off' }],
+          }
+        : {
+            status: 'already',
+            warnings: [{ code: 'W_SYNC_REENABLED', message: 'turned sync back on' }],
+          },
+    );
+    const r = await run(s, { consent: 'yes' });
+    expect(r.state).toBe('backed-up');
+    for (const call of s.enableSync.mock.calls) {
+      expect(call[0]).toMatchObject({ keepDisabled: true });
+    }
+    expect(r.warnings.filter((w) => w.code === 'W_SYNC_DISABLED_KEPT')).toHaveLength(2);
+    expect(r.warnings.map((w) => w.code)).not.toContain('W_SYNC_REENABLED');
+  });
+
   it('CI and redirected stderr only print: consent never turns nothing on', async () => {
     writeLink(linkEntry());
     const s = stubs();

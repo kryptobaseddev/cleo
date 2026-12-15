@@ -14,6 +14,7 @@
 
 import type { DatabaseSync } from 'node:sqlite';
 import { readSyncFlags, type SyncFlag, type SyncFlagState, setSyncFlag } from './flags.js';
+import { ensureSyncSchema, putSyncMeta } from './schema.js';
 
 /** The flags a disable turns off, in the order it flips them: the readers and senders first, then the sealer. */
 export const SYNC_DISABLE_FLAGS: readonly SyncFlag[] = [
@@ -82,13 +83,19 @@ function hasSyncMeta(db: DatabaseSync): boolean {
   );
 }
 
-/** Record that the operator disabled sync on this store. */
-export function markSyncDisabled(db: DatabaseSync): void {
-  if (!hasSyncMeta(db)) return;
-  db.prepare(
-    'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
-      'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-  ).run(SYNC_DISABLED_KEY, '1', new Date().toISOString());
+/**
+ * Record that the operator disabled sync on this store. A store that never had sync gets the
+ * sync bookkeeping tables first (no flag is turned on), so the marker holds before a first cut too.
+ *
+ * @param db - The store.
+ * @param options - `schemaRoot` (tests) and `now`.
+ */
+export function markSyncDisabled(
+  db: DatabaseSync,
+  options: { schemaRoot?: string; now?: Date } = {},
+): void {
+  if (!hasSyncMeta(db)) ensureSyncSchema(db, { root: options.schemaRoot, now: options.now });
+  putSyncMeta(db, SYNC_DISABLED_KEY, '1', (options.now ?? new Date()).toISOString());
 }
 
 /** Forget the operator's disable (an explicit cleo sync enable push). */
