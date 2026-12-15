@@ -65,3 +65,17 @@ describe('session resume lists gone background jobs (T14923)', () => {
     ]);
   });
 });
+
+describe('session resume with an unreadable job registry (T14923)', () => {
+  it('still resumes and reports a warning instead of hiding the failure', async () => {
+    mkdirSync(join(root, '.cleo'), { recursive: true });
+    writeFileSync(join(root, '.cleo', 'background-jobs.json'), '{not json');
+
+    const res = await new SessionHandler().mutate('resume', { sessionId: 'ses_x' });
+
+    expect(res.success).toBe(true);
+    const data = res.data as { goneBackgroundJobs: unknown[]; backgroundJobsWarning?: string };
+    expect(data.goneBackgroundJobs).toEqual([]);
+    expect(data.backgroundJobsWarning).toMatch(/background-jobs\.json is unreadable/);
+  });
+});

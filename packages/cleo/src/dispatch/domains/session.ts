@@ -513,10 +513,25 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
     }
     if (result.success && result.data) {
       // T14923 — list the registered background jobs whose process is gone
-      // (a reboot killed them), each with its restart hint.
+      // (a reboot killed them), each with its restart hint. Jobs of EVERY
+      // session are listed, not only the resumed one's: after a reboot the
+      // resuming agent restarts them all. An unreadable registry never fails
+      // the resume; it is reported as `backgroundJobsWarning`.
       const { listGoneBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
-      const goneBackgroundJobs = await listGoneBackgroundJobs(getProjectRoot()).catch(() => []);
-      return lafsSuccess({ ...result.data, goneBackgroundJobs }, 'resume');
+      try {
+        const goneBackgroundJobs = await listGoneBackgroundJobs(getProjectRoot());
+        return lafsSuccess({ ...result.data, goneBackgroundJobs }, 'resume');
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        return lafsSuccess(
+          {
+            ...result.data,
+            goneBackgroundJobs: [],
+            backgroundJobsWarning: `Background job registry .cleo/background-jobs.json is unreadable (${reason}); gone jobs are not listed. Inspect or delete the file, then re-register jobs with cleo session job add.`,
+          },
+          'resume',
+        );
+      }
     }
     return wrapCoreResult(result, 'resume');
   },

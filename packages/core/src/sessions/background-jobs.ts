@@ -24,6 +24,10 @@ import { readFile } from 'node:fs/promises';
 import { uptime } from 'node:os';
 import { join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type {
+  SessionBackgroundJob,
+  SessionBackgroundJobStatus,
+} from '@cleocode/contracts/operations/session.js';
 import { CleoError } from '../errors.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { withLock } from '../store/lock.js';
@@ -37,36 +41,10 @@ export const BACKGROUND_JOBS_FILE = join('.cleo', 'background-jobs.json');
  */
 const SAME_BOOT_TOLERANCE_MS = 120_000;
 
-/** A registered background job. */
-export interface BackgroundJob {
-  /** Registry id (`job_<8 hex>`). */
-  id: string;
-  /** The command that runs the job. */
-  command: string;
-  /** Why the job runs. */
-  purpose: string;
-  /** How to restart it after it died (a command or an instruction). */
-  restartHint: string;
-  /** Process id of the running job, when the registering agent knew it. */
-  pid: number | null;
-  /** Session that registered the job. */
-  sessionId: string;
-  /** ISO time of registration. */
-  registeredAt: string;
-  /** ISO boot time of the machine at registration. */
-  bootAt: string;
-}
+export type { SessionBackgroundJob, SessionBackgroundJobStatus };
 
 /** Whether a registered job still runs. */
-export type BackgroundJobState = 'running' | 'gone' | 'unknown';
-
-/** A registered job with its probed state. */
-export interface BackgroundJobStatus extends BackgroundJob {
-  /** `gone`: rebooted since registration or its process exited; `unknown`: no pid to probe. */
-  state: BackgroundJobState;
-  /** Why the job is gone: `reboot` or `exited`; `null` otherwise. */
-  goneReason: 'reboot' | 'exited' | null;
-}
+export type BackgroundJobState = SessionBackgroundJobStatus['state'];
 
 /** What a session supplies to register a job. */
 export interface RegisterBackgroundJobInput {
@@ -92,7 +70,7 @@ export interface BackgroundJobProbe {
 
 /** On-disk shape of the registry. */
 interface BackgroundJobsFile {
-  jobs: BackgroundJob[];
+  jobs: SessionBackgroundJob[];
 }
 
 /** The real host: `kill(pid, 0)` and the OS uptime. */
@@ -142,7 +120,7 @@ export async function registerBackgroundJob(
   projectRoot: string,
   input: RegisterBackgroundJobInput,
   probe: BackgroundJobProbe = hostBackgroundJobProbe,
-): Promise<BackgroundJob> {
+): Promise<SessionBackgroundJob> {
   for (const [flag, value] of [
     ['--command', input.command],
     ['--purpose', input.purpose],
@@ -161,7 +139,7 @@ export async function registerBackgroundJob(
       fix: 'cleo session job add --command "<cmd>" --purpose "<why>" --restart "<how>" --pid <n>',
     });
   }
-  const job: BackgroundJob = {
+  const job: SessionBackgroundJob = {
     id: `job_${randomUUID().replace(/-/g, '').slice(0, 8)}`,
     command: input.command.trim(),
     purpose: input.purpose.trim(),
@@ -189,9 +167,9 @@ export async function registerBackgroundJob(
  * @task T14923
  */
 export function probeBackgroundJob(
-  job: BackgroundJob,
+  job: SessionBackgroundJob,
   probe: BackgroundJobProbe = hostBackgroundJobProbe,
-): BackgroundJobStatus {
+): SessionBackgroundJobStatus {
   const registeredBoot = Date.parse(job.bootAt);
   if (
     Number.isFinite(registeredBoot) &&
@@ -216,13 +194,16 @@ export function probeBackgroundJob(
 export async function listBackgroundJobs(
   projectRoot: string,
   probe: BackgroundJobProbe = hostBackgroundJobProbe,
-): Promise<BackgroundJobStatus[]> {
+): Promise<SessionBackgroundJobStatus[]> {
   const { jobs } = await readRegistry(registryPath(projectRoot));
   return jobs.map((job) => probeBackgroundJob(job, probe));
 }
 
 /**
  * List the registered jobs whose process is gone: what to restart.
+ *
+ * Returns the gone jobs of EVERY session in the project, not only one
+ * session's: after a reboot the resuming agent restarts them all.
  *
  * @param projectRoot - Absolute project root.
  * @param probe - Host probe; defaults to the real host.
@@ -232,7 +213,7 @@ export async function listBackgroundJobs(
 export async function listGoneBackgroundJobs(
   projectRoot: string,
   probe: BackgroundJobProbe = hostBackgroundJobProbe,
-): Promise<BackgroundJobStatus[]> {
+): Promise<SessionBackgroundJobStatus[]> {
   return (await listBackgroundJobs(projectRoot, probe)).filter((job) => job.state === 'gone');
 }
 
@@ -246,7 +227,10 @@ export async function listGoneBackgroundJobs(
  * @throws CleoError NOT_FOUND when no job has this id.
  * @task T14923
  */
-export async function removeBackgroundJob(projectRoot: string, id: string): Promise<BackgroundJob> {
+export async function removeBackgroundJob(
+  projectRoot: string,
+  id: string,
+): Promise<SessionBackgroundJob> {
   const path = registryPath(projectRoot);
   return withLock(path, async () => {
     const registry = await readRegistry(path);
