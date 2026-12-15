@@ -3406,6 +3406,7 @@ export type {
   ReviewJudgement,
   ReviewPacket,
   ReviewPacketCriterion,
+  ReviewRecord,
   ReviewRoute,
   ReviewRouteReason,
   ReviewRouting,

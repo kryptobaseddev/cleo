@@ -41,6 +41,7 @@ import type {
   ReviewGap,
   ReviewJudgement,
   ReviewPacket,
+  ReviewRecord,
   ReviewShadowComparison,
   ReviewVerdict,
   Task,
@@ -696,37 +697,20 @@ export interface ReviewVerdictInput {
 }
 
 /**
- * Record one reviewer's verdict on one criterion, bound to the PR head
- * (T14122). The packet is rebuilt and must hash to `packetSha256`, so the
- * verdict is about exactly the diff and criterion text the reviewer saw on
- * the current head.
+ * The reviewer recording a verdict or review record: the caller's own bound CLEO session and the
+ * agent its session registered under (`CLEO_AGENT_ID` only as the fallback for a session with no
+ * handle). Shared by {@link recordReviewVerdict} and `addReviewRecord` (T14925).
  *
  * @param projectRoot - Project root.
- * @param input - The verdict.
- * @param opts - The reviewer's environment (session binding, `CLEO_AGENT_ID`) and GitHub access.
- * @returns The recorded verdict.
- * @throws CleoError when the reviewer is unbound or an author, the task has no recorded author,
- *   the criterion is unknown, the reason is empty, or the packet no longer matches.
+ * @param env - The reviewer's environment (session binding, `CLEO_AGENT_ID`).
+ * @returns The reviewer's session id and agent id.
+ * @throws CleoError when the caller has no bound session, `CLEO_AGENT_ID` names another agent
+ *   than the session handle, or no agent identity resolves.
  */
-export async function recordReviewVerdict(
+export async function resolveReviewer(
   projectRoot: string,
-  input: ReviewVerdictInput,
-  opts: { env?: NodeJS.ProcessEnv; deps?: ReviewDeps } = {},
-): Promise<ReviewVerdict> {
-  const env = opts.env ?? process.env;
-  const reason = input.reason.trim();
-  if (reason === '') {
-    // @sync-invariant none:input-shape an empty verdict reason is refused before anything is written
-    throw new CleoError(ExitCode.VALIDATION_ERROR, 'A review verdict needs a --reason', {
-      fix: 'Say what in the diff does or does not implement the criterion.',
-    });
-  }
-  if (input.shadow === true && input.answers !== undefined) {
-    // @sync-invariant none:input-shape a shadow verdict answers nothing; refused before anything is written
-    throw new CleoError(ExitCode.VALIDATION_ERROR, 'A shadow verdict cannot --answers a verdict', {
-      fix: 'Drop --answers: a shadow verdict is compared with the counted ones, never answers them.',
-    });
-  }
+  env: NodeJS.ProcessEnv,
+): Promise<{ sessionId: string; agentId: string }> {
   const { ensureAgentSession, resolveBoundSession } = await import('../store/session-store.js');
   // T14269: an agent in a shared harness session reviews as its own session.
   const { resolveTerminalKeys } = await import('../sessions/terminal-identity.js');
@@ -772,7 +756,42 @@ export async function recordReviewVerdict(
       },
     );
   }
-  const reviewer = { sessionId: bound.session.id, agentId: reviewerAgent };
+  return { sessionId: bound.session.id, agentId: reviewerAgent };
+}
+
+/**
+ * Record one reviewer's verdict on one criterion, bound to the PR head
+ * (T14122). The packet is rebuilt and must hash to `packetSha256`, so the
+ * verdict is about exactly the diff and criterion text the reviewer saw on
+ * the current head.
+ *
+ * @param projectRoot - Project root.
+ * @param input - The verdict.
+ * @param opts - The reviewer's environment (session binding, `CLEO_AGENT_ID`) and GitHub access.
+ * @returns The recorded verdict.
+ * @throws CleoError when the reviewer is unbound or an author, the task has no recorded author,
+ *   the criterion is unknown, the reason is empty, or the packet no longer matches.
+ */
+export async function recordReviewVerdict(
+  projectRoot: string,
+  input: ReviewVerdictInput,
+  opts: { env?: NodeJS.ProcessEnv; deps?: ReviewDeps } = {},
+): Promise<ReviewVerdict> {
+  const env = opts.env ?? process.env;
+  const reason = input.reason.trim();
+  if (reason === '') {
+    // @sync-invariant none:input-shape an empty verdict reason is refused before anything is written
+    throw new CleoError(ExitCode.VALIDATION_ERROR, 'A review verdict needs a --reason', {
+      fix: 'Say what in the diff does or does not implement the criterion.',
+    });
+  }
+  if (input.shadow === true && input.answers !== undefined) {
+    // @sync-invariant none:input-shape a shadow verdict answers nothing; refused before anything is written
+    throw new CleoError(ExitCode.VALIDATION_ERROR, 'A shadow verdict cannot --answers a verdict', {
+      fix: 'Drop --answers: a shadow verdict is compared with the counted ones, never answers them.',
+    });
+  }
+  const reviewer = await resolveReviewer(projectRoot, env);
 
   const packet = await buildReviewPacket(projectRoot, input.prNumber, input.taskId, opts.deps);
   const criterion = packet.acs.find((a) => a.alias === input.ac);
@@ -1287,6 +1306,11 @@ export interface PrReviewCheck extends ReviewJudgement {
   notClaimed: string[];
   /** Shadow verdicts next to counted ones, when any shadow verdict is on the head (T14372). */
   shadow?: ReviewShadowComparison[];
+  /**
+   * The task's durable review records for this PR or the whole task (`cleo review add`, T14925),
+   * with `onHead` true when the record judged the PR's current head. Listed, never counted.
+   */
+  records?: Array<ReviewRecord & { onHead: boolean }>;
 }
 
 /**
@@ -1394,6 +1418,12 @@ export async function checkPrReviews(
           '; an empty required set is never ready',
       });
     }
+    // T14925: durable review records are listed next to the verdicts, never counted.
+    const { reviewRecordsFor } = await import('./review-record.js');
+    const records = (await reviewRecordsFor(projectRoot, taskId, prNumber)).map((r) => ({
+      ...r,
+      onHead: headSha.startsWith(r.headSha),
+    }));
     checks.push({
       taskId,
       ...judged,
@@ -1414,6 +1444,7 @@ export async function checkPrReviews(
             ),
           }
         : {}),
+      ...(records.length > 0 ? { records } : {}),
     });
   }
   return checks;
