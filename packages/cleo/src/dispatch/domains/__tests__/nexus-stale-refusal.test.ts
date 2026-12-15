@@ -201,6 +201,8 @@ describe('stale nexus answers (T14008 · T14868)', () => {
     expect(stale.error?.code).toBe('E_NOT_FOUND');
     expect(stale.error?.message).toContain('missing from an index that is stale for this checkout');
     expect(stale.error?.details).toMatchObject({ retryable: true });
+    // T14867: the envelope agrees with its details.
+    expect(stale.error?.retryable).toBe(true);
     // Under requireFresh it is still refused as stale.
     const strict = await handler.query('context', {
       symbol: 'newSymbol',

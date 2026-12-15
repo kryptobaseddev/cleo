@@ -75,26 +75,22 @@ async function runImport(
 }
 
 describe('T14867 AC1: backup import error envelopes carry retryable and fix', () => {
-  it('E_DATA_EXISTS carries retryable and the --force retry', async () => {
+  it('E_DATA_EXISTS: fix null, the data at risk and the manual steps in the message', async () => {
     fs.writeFileSync(path.join(project, '.cleo', 'tasks.db'), 'existing');
-    // A path with a space proves the fix quotes the caller's bundle path.
-    fs.mkdirSync(path.join(dir, 'my bundles'));
-    const bundle = path.join(dir, 'my bundles', 'legacy.cleobundle.tar.gz');
+    const bundle = path.join(dir, 'legacy.cleobundle.tar.gz');
     fs.writeFileSync(bundle, 'not a bundle');
     const { exitCode, error } = await runImport(bundle, { 'confirm-owner-store': true });
     expect(exitCode).toBe(78);
     expect(error.codeName).toBe('E_DATA_EXISTS');
     expect(typeof error.retryable).toBe('boolean');
     expect(error.retryable).toBe(false);
-    // Agents run a fix verbatim: it snapshots the live data first, and `&&`
-    // runs the overwrite only when that snapshot succeeded. The import is the
-    // caller's own command: bundle path shell-quoted, flags kept.
-    expect(error.fix).toBe(
-      `cleo backup add --global --note 'before backup import' && cleo backup import '${bundle}' --force --confirm-owner-store`,
-    );
-    // Never a bare destructive overwrite.
-    expect(String(error.fix)).not.toMatch(/^cleo backup import/);
-    expect(error.message).toContain('snapshot it first');
+    // No fix: no single command protects every store the import replaces,
+    // and agents run a fix verbatim. Never a destructive import, chained or bare.
+    expect(error.fix).toBeNull();
+    // The message names the data at risk and the manual steps.
+    expect(error.message).toContain('tasks.db');
+    expect(error.message).toContain('copy each of those files');
+    expect(error.message).toContain('--force');
   });
 
   it('an unreadable bundle error carries retryable and a fix field', async () => {

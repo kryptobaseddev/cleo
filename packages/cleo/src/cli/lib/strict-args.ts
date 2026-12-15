@@ -128,6 +128,21 @@ export const RETIRED_FLAG_GUIDANCE: ReadonlyMap<string, ReadonlyMap<string, stri
   ],
 ]);
 
+/**
+ * The exact next command for a retired flag (T14867): for `complete --force`
+ * (and `done`), `cleo done <id> --plan`, the read-only step that names the
+ * evidence each gate needs. `undefined` when the invocation names no task.
+ */
+function retiredFlagFix(
+  command: string,
+  invocation: FlagInvocation | undefined,
+): string | undefined {
+  const key = RETIRED_FLAG_ALIASES.get(command) ?? command;
+  if (key !== 'complete') return undefined;
+  const taskId = invocation?.argv.find((token) => /^T\d+$/.test(token));
+  return taskId !== undefined ? `cleo done ${taskId} --plan` : undefined;
+}
+
 /** `complete`'s alias shares its retired-flag guidance. */
 const RETIRED_FLAG_ALIASES: ReadonlyMap<string, string> = new Map([['done', 'complete']]);
 
@@ -289,7 +304,11 @@ export class UnknownFlagError extends Error {
     invocation?: FlagInvocation;
   }) {
     const suggestionPart =
-      input.suggestions.length > 0 ? ` Did you mean: ${input.suggestions.join(', ')}?` : '';
+      input.retiredGuidance !== undefined
+        ? ` ${input.retiredGuidance}`
+        : input.suggestions.length > 0
+          ? ` Did you mean: ${input.suggestions.join(', ')}?`
+          : '';
     super(
       `${E_UNKNOWN_FLAG}: unknown flag '${input.flag}' for '${input.command}'.${suggestionPart}`,
     );
@@ -299,9 +318,12 @@ export class UnknownFlagError extends Error {
     this.suggestions = input.suggestions;
     this.knownFlags = input.knownFlags;
     this.retiredGuidance = input.retiredGuidance;
+    // T14867: a retired flag's fix is the exact next command, not prose (the
+    // guidance is in the message); otherwise the caller's command rewritten.
     this.fix =
-      input.retiredGuidance ??
-      rewriteInvocation(input.invocation, input.flag, input.suggestions[0]) ??
+      (input.retiredGuidance !== undefined
+        ? retiredFlagFix(input.command, input.invocation)
+        : rewriteInvocation(input.invocation, input.flag, input.suggestions[0])) ??
       `cleo ${input.command} --help`;
   }
 }

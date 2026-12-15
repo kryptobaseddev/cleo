@@ -43,6 +43,11 @@ export type AddRetrySource = Omit<
   kind?: string;
   scope?: string;
   severity?: string;
+  /**
+   * `--relates` as the CLI forwards it (T14867): not an {@link AddTaskOptions}
+   * field, but carried in the dispatched params, so a retry keeps it.
+   */
+  relates?: ReadonlyArray<{ taskId: string; type?: string }>;
 };
 
 /**
@@ -81,9 +86,49 @@ function flagsFromOptions(options: AddRetrySource): Array<[string, string | true
   push('labels', options.labels?.join(','));
   push('notes', options.notes);
   push('position', options.position === undefined ? undefined : String(options.position));
+  push(
+    'relates',
+    options.relates
+      ?.map((r) => (r.type && r.type !== 'related' ? `${r.taskId}:${r.type}` : r.taskId))
+      .join(','),
+  );
   if (options.addPhase) flags.push(['add-phase', true]);
   if (options.forceDuplicate) flags.push(['force-duplicate', true]);
+  if (options.autoDecompose) flags.push(['auto-decompose', true]);
+  // T14867: a refused dry run must retry as a dry run, never write a real task.
+  if (options.dryRun) flags.push(['dry-run', true]);
   return flags;
+}
+
+/**
+ * The caller's `cleo add`, refiled as a sibling of the leaf it tried to file
+ * under (T12756 · T14867): under the leaf's own container (no parent when the
+ * leaf has none), related to the leaf on top of the caller's own `--relates`,
+ * a `subtask` filed as a `task`, and without `--auto-decompose`, which would
+ * move the leaf's acceptance criteria instead.
+ *
+ * @param options - The parsed add options of the refused call.
+ * @param leafId - The leaf task the caller tried to file under.
+ * @param containerId - The leaf's own parent, or `null` when it has none.
+ * @returns A runnable `cleo add …` command line.
+ */
+export function buildSiblingAddCommand(
+  options: AddRetrySource,
+  leafId: string,
+  containerId: string | null,
+): string {
+  return buildAddRetryCommand(
+    {
+      ...options,
+      parentSource: 'explicit',
+      relates: [...(options.relates ?? []).filter((r) => r.taskId !== leafId), { taskId: leafId }],
+    },
+    {
+      parent: containerId,
+      'auto-decompose': null,
+      ...(options.type === 'subtask' ? { type: 'task' } : {}),
+    },
+  );
 }
 
 /**
@@ -319,6 +364,23 @@ export function buildSanitizerAddRetry(
     severity: str(params['severity']),
     notes: str(params['notes']),
     files: list(params['files']),
+    position: typeof params['position'] === 'number' ? params['position'] : undefined,
+    addPhase: params['addPhase'] === true,
+    forceDuplicate: params['forceDuplicate'] === true,
+    autoDecompose: params['autoDecompose'] === true,
+    dryRun: params['dryRun'] === true,
+    relates: Array.isArray(params['relates'])
+      ? params['relates'].flatMap((r: unknown) =>
+          typeof r === 'object' && r !== null && 'taskId' in r && typeof r.taskId === 'string'
+            ? [
+                {
+                  taskId: r.taskId,
+                  type: 'type' in r && typeof r.type === 'string' ? r.type : undefined,
+                },
+              ]
+            : [],
+        )
+      : undefined,
   };
   if (field === 'status') {
     return buildAddRetryCommand(options, {

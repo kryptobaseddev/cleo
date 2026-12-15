@@ -360,16 +360,17 @@ const importCommand = defineCommand({
     if (args.force !== true) {
       const existing = checkForExistingData(projectRoot, getCleoHome());
       if (existing.length > 0) {
-        const { shellQuote } = await import('@cleocode/core/lib/shell-quote');
-        // T14867: agents run a fix verbatim, so it never overwrites the live
-        // store bare: it snapshots project and global data first, and `&&`
-        // runs the import only when that snapshot succeeded.
-        const importAgain = `cleo backup import ${shellQuote(bundlePath)} --force${confirmOwnerStore ? ' --confirm-owner-store' : ''}`;
+        // T14867: no fix. Agents run a fix verbatim, and no single command
+        // here protects every store the import replaces (`cleo backup add`
+        // does not capture all of them, and exits 0 when a capture fails), so
+        // the message names the data at risk and the manual steps instead.
         writeBackupError(
           78,
           'E_DATA_EXISTS',
-          `Target has existing data: ${existing.join(', ')}. Importing would overwrite it: snapshot it first (cleo backup add --global), then import with --force.`,
-          `cleo backup add --global --note ${shellQuote('before backup import')} && ${importAgain}`,
+          `Target has existing data that this import would overwrite and that no automatic snapshot fully covers: ${existing.join(', ')}. ` +
+            'To import anyway, stop every cleo process, copy each of those files (with any -wal/-shm file beside it) somewhere outside .cleo/ and the CLEO home, ' +
+            'check every copy exists and is non-empty, then rerun this import with --force. ' +
+            'Without --force nothing is changed.',
         );
         process.exitCode = 78;
         return;

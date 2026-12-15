@@ -1281,6 +1281,8 @@ const impactCommand = defineCommand({
           {
             name: notFound.code,
             fix: notFound.fix,
+            // T14867: the envelope's retryable and the details copy must agree.
+            retryable: notFound.retryable,
             details: { ...notFound.details, retryable: notFound.retryable },
           },
           { operation: 'nexus.impact', duration_ms: Date.now() - startTime },

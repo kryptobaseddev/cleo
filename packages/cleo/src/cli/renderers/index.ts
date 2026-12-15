@@ -327,6 +327,17 @@ export interface CliOutputOptions {
  * @task T4813
  */
 /**
+ * The error of a `{ success: false, error }` payload a command handed to
+ * {@link cliOutput}, or `null` for any other payload (T14867 AC1).
+ */
+function failurePayloadError(data: unknown): Record<string, unknown> | null {
+  if (typeof data !== 'object' || data === null || !('success' in data) || data.success !== false)
+    return null;
+  if (!('error' in data) || typeof data.error !== 'object' || data.error === null) return null;
+  return { ...data.error };
+}
+
+/**
  * Write a machine-readable render to stdout, and its emptiness to stderr.
  *
  * `--output id` is contracted to emit one task ID per line; `--output table`
@@ -361,6 +372,31 @@ function writeMachineOutput(text: string, emptyReason?: string): void {
 }
 
 export function cliOutput(data: unknown, opts: CliOutputOptions): void {
+  // T14867 AC1: a failure payload is an error, not data: emit it through
+  // cliError so it gets a `success: false` envelope with `retryable` and
+  // `fix` (null when none is known), instead of a success envelope wrapping it.
+  const failure = failurePayloadError(data);
+  if (failure !== null) {
+    const code = failure['code'];
+    const codeName = typeof failure['codeName'] === 'string' ? failure['codeName'] : undefined;
+    // @sync-invariant none:local-only re-renders an already-refused result; writes no row
+    cliError(
+      typeof failure['message'] === 'string' ? failure['message'] : String(code ?? 'error'),
+      typeof code === 'number' || typeof code === 'string' ? code : undefined,
+      {
+        ...(codeName !== undefined
+          ? { name: codeName }
+          : typeof code === 'string'
+            ? { name: code }
+            : {}),
+        ...(failure['fix'] !== undefined ? { fix: failure['fix'] } : {}),
+        ...(typeof failure['retryable'] === 'boolean' ? { retryable: failure['retryable'] } : {}),
+        ...(failure['details'] !== undefined ? { details: failure['details'] } : {}),
+      },
+      { operation: opts.operation ?? opts.command },
+    );
+    return;
+  }
   const ctx = getFormatContext();
   const fieldCtx = getFieldContext();
   const outputMode = getOutputMode();

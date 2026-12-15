@@ -254,12 +254,20 @@ export function validateDependencyWaiver(
       justification.trim().length === 0 ||
       priority !== 'critical')
   ) {
+    // T14867: a waiver given without --priority critical retries without it
+    // (it waives nothing there); an empty justification only the caller can
+    // write, so its fix is null.
+    const waiverIsText = typeof justification === 'string' && justification.trim().length > 0;
+    const dropWaiver = waiverIsText ? retry?.({ 'depends-waiver': null }) : undefined;
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
-      'Dependency waiver requires a non-empty justification and an explicit critical-priority mutation',
+      'Dependency waiver requires a non-empty justification and an explicit critical-priority mutation: ' +
+        (waiverIsText
+          ? 'a waiver applies only with --priority critical; drop it, or add --priority critical.'
+          : 'pass --depends-waiver with the reason this task waits on nothing.'),
       {
         details: { field: 'dependsWaiver' },
-        fix: 'Supply a non-empty --depends-waiver with --priority critical, or omit the waiver',
+        ...(dropWaiver !== undefined ? { fix: dropWaiver } : {}),
       },
     );
   }
@@ -278,7 +286,9 @@ export function validateDependencyWaiver(
             `--depends-waiver "<why it waits on nothing>".`,
       {
         details: { field: 'depends' },
-        fix: withDepends ?? 'Supply --depends or a non-empty --depends-waiver',
+        // T14867: only the caller knows what this waits on (or why nothing),
+        // so no fix: a `<placeholder>` would run verbatim. The alternatives
+        // name both commands for the caller to complete.
         ...(withDepends !== undefined &&
           withWaiver !== undefined && {
             alternatives: [
@@ -1192,7 +1202,21 @@ export async function addTask(
           // injected protocol makes the reader doubt both.
           // T14870: the caller's own command, with --parent set to the best
           // candidate, or a placeholder only when CLEO sees none.
-          buildAddRetryCommand(options, { parent: candidates[0]?.id ?? placeholder }),
+          // T14867: with no candidate only the caller can name the parent, so
+          // no fix (a `<placeholder>` would run verbatim); the alternative
+          // below names the flag.
+          candidates[0] !== undefined
+          ? buildAddRetryCommand(options, { parent: candidates[0].id })
+          : undefined,
+      ...(candidates.length === 0 &&
+        !isFirstTask && {
+          alternatives: [
+            {
+              action: `File it under ${describeLegalParents(effectiveRootType)}`,
+              command: buildAddRetryCommand(options, { parent: placeholder }),
+            },
+          ],
+        }),
       ...(candidates.length > 1 && {
         alternatives: candidates.map((c) => ({
           action: `File it under ${c.type} ${c.id} "${c.title}"`,
@@ -1398,9 +1422,11 @@ export async function addTask(
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
         `Cannot file new work under ${parentId}: its status is '${parentTask.status}' (terminal). ` +
-          `A child under a terminal parent is born stranded.`,
+          `A child under a terminal parent is born stranded. Pick a non-terminal parent ` +
+          `(cleo find), or reopen ${parentId} first (cleo restore task ${parentId}).`,
         {
-          fix: `Pick a non-terminal parent (cleo find), or reopen ${parentId} first (cleo restore task ${parentId}).`,
+          // T14867: choosing another parent, or reopening this one, is the
+          // caller's decision, so no fix; the message names both ways.
           details: {
             field: 'parentId',
             expected: 'non-terminal parent (pending|active|blocked|done)',
@@ -1593,7 +1619,11 @@ export async function addTask(
             ? `Use --type ${acceptedChildType} to file it under ${parentId}, or ${keepTypeHint}.`
             : `Use ${keepTypeHint}.`),
         {
-          fix: canSuggestType ? asAcceptedType : underOtherParent,
+          // T14867: keeping the type needs a parent only the caller can name;
+          // that command carries a placeholder, so it is never the fix.
+          ...(canSuggestType || keepTypeParent === null
+            ? { fix: canSuggestType ? asAcceptedType : underOtherParent }
+            : {}),
           alternatives: [
             ...(canSuggestType
               ? [
@@ -1625,8 +1655,8 @@ export async function addTask(
   if (taskType === 'subtask' && !parentId) {
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
-      'Subtask tasks require a parent - specify with --parent',
-      { fix: 'Add --parent T### flag or change --type to task|epic' },
+      // T14867: only the caller knows which task holds it, so no fix.
+      'Subtask tasks require a parent: pass --parent with the id of the task it belongs to.',
     );
   }
 
@@ -1714,10 +1744,15 @@ export async function addTask(
       // SIBLING under the leaf's own container (typically its epic) linked back
       // with --relates, plus a dependency edge from the leaf onto the new task.
       const siblingContainerId = parentTaskForProjection.parentId ?? null;
-      const siblingAddCommand =
-        `cleo add "<title>"` +
-        (siblingContainerId ? ` --parent ${siblingContainerId}` : '') +
-        ` --relates ${parentId} --acceptance "<criteria>"`;
+      // T14867: the sibling is the caller's own command, refiled beside the
+      // leaf (same type, under the leaf's container, related to it), so the
+      // fix runs as printed. It leaves the leaf untouched; --auto-decompose
+      // would move its acceptance criteria, which is the caller's call.
+      const siblingAddCommand = (await loadRetryCommand()).buildSiblingAddCommand(
+        options,
+        parentId,
+        siblingContainerId,
+      );
       const siblingDependsCommand = `cleo update ${parentId} --add-depends <new>`;
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
@@ -1726,19 +1761,16 @@ export async function addTask(
           `ACs with machine-managed child_task projections (PM-Core V2 design-point 3). A ` +
           `${parentTaskForProjection.type} must be either a leaf defined by its own text ACs OR ` +
           `a container defined by its children, not both. (Epics and sagas are exempt — they are ` +
-          `containers by design.)`,
+          `containers by design.) To keep ${parentId} a leaf, file the new work as a sibling ` +
+          `(the fix), then make ${parentId} depend on it (\`${siblingDependsCommand}\`, the new ` +
+          `task's id replacing <new>). Otherwise re-run this add with --auto-decompose, or run ` +
+          `\`cleo decompose ${parentId}\` first — either moves ${parentId}'s text acceptance ` +
+          `criteria onto a new first child, leaving ${parentId} a pure container, after which ` +
+          `this add succeeds. (Or promote ${parentId} to an epic if it is meant to hold ` +
+          `children.) Clearing the ACs by hand with \`cleo update ${parentId} --acceptance ""\` ` +
+          `does NOT work: acceptance enforcement rejects an empty criteria list.`,
         {
-          fix:
-            `To keep ${parentId} a leaf, file the new work as a sibling instead: ` +
-            `\`${siblingAddCommand}\` then \`${siblingDependsCommand}\` ` +
-            `(the new task's id replaces <new>). ` +
-            `Otherwise re-run this add with --auto-decompose to do it in one step, or run ` +
-            `\`cleo decompose ${parentId}\` first — either moves ${parentId}'s text acceptance ` +
-            `criteria onto a new first child in one step, leaving ${parentId} a pure ` +
-            `container, after which this add succeeds. (Or promote ${parentId} to an epic ` +
-            `if it is meant to hold children.) Note that clearing the ACs by hand with ` +
-            `\`cleo update ${parentId} --acceptance ""\` does NOT work: acceptance ` +
-            `enforcement rejects an empty criteria list.`,
+          fix: siblingAddCommand,
           details: {
             field: 'parentId',
             parentId,
@@ -1795,7 +1827,11 @@ export async function addTask(
         ExitCode.DUPLICATE_TASK_LIKELY,
         buildRejectMessage(dupCheck.candidates, dupCheck.tier),
         {
-          fix: 'cleo add ... --force-duplicate',
+          // T14867: inspect the likeliest duplicate first; never hand back the
+          // bypass, which an agent would run verbatim and file the duplicate.
+          ...(dupCheck.candidates[0] !== undefined
+            ? { fix: `cleo show ${dupCheck.candidates[0].id}` }
+            : {}),
           details: {
             field: 'title',
             candidates: dupCheck.candidates,

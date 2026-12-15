@@ -274,4 +274,51 @@ describe('cleo add validation refusal fix is runnable (T14867 AC3)', () => {
     await runFix(e.error.fix);
     expect((await env.accessor.queryTasks({})).tasks).toHaveLength(1);
   });
+
+  it('a refused dry run keeps --dry-run, --relates and --auto-decompose, and its fix writes nothing', async () => {
+    await runCommand(addCommand, {
+      rawArgs: ['--title', 'Existing work', '--type', 'saga', '--acceptance', 'a|b|c'],
+    });
+    stdout = [];
+    const [existing] = (await env.accessor.queryTasks({})).tasks;
+    const e = await refuse([
+      '--title',
+      'Preview only',
+      '--type',
+      'saga',
+      '--status',
+      'activ',
+      '--acceptance',
+      'a|b|c',
+      '--relates',
+      `${existing?.id}:blocks`,
+      '--auto-decompose',
+      '--dry-run',
+    ]);
+    expect(e.error.fix).toContain('--status active');
+    expect(e.error.fix).toContain(`--relates ${existing?.id}:blocks`);
+    expect(e.error.fix).toContain('--auto-decompose');
+    expect(e.error.fix).toContain('--dry-run');
+    await runFix(e.error.fix);
+    expect((await env.accessor.queryTasks({})).tasks.map((t) => t.title)).toEqual([
+      'Existing work',
+    ]);
+  });
+
+  it('a waiver without --priority critical retries without the waiver', async () => {
+    const e = await refuse([
+      '--title',
+      'Plain work',
+      '--type',
+      'saga',
+      '--depends-waiver',
+      'independent',
+      '--acceptance',
+      'a|b|c',
+    ]);
+    expect(e.error.retryable).toBe(false);
+    expect(e.error.fix).not.toContain('--depends-waiver');
+    await runFix(e.error.fix);
+    expect((await env.accessor.queryTasks({})).tasks.map((t) => t.title)).toEqual(['Plain work']);
+  });
 });

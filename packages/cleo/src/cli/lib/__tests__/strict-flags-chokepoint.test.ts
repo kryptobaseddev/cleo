@@ -250,8 +250,11 @@ describe('a retired flag is rejected WITH the replacement mechanism (T12139)', (
       caught = err instanceof UnknownFlagError ? err : undefined;
     }
     expect(caught?.retiredGuidance).toBeDefined();
-    expect(caught?.fix).toContain('ADR-051');
-    expect(caught?.fix).toContain('cleo verify');
+    // T14867: the guidance is in the message; the fix is the exact next
+    // command, the read-only plan that names each gate's evidence.
+    expect(caught?.message).toContain('ADR-051');
+    expect(caught?.message).toContain('cleo verify');
+    expect(caught?.fix).toBe('cleo done T123 --plan');
     // The caller's problem is not a typo, so no spelling rewrite.
     expect(caught?.fix).not.toContain('cleo complete T123');
   });
@@ -264,7 +267,8 @@ describe('a retired flag is rejected WITH the replacement mechanism (T12139)', (
     } catch (err) {
       caught = err instanceof UnknownFlagError ? err : undefined;
     }
-    expect(caught?.fix).toContain('ADR-051');
+    expect(caught?.message).toContain('ADR-051');
+    expect(caught?.fix).toBe('cleo done T123 --plan');
   });
 
   it('is scoped per command — a normal unknown flag keeps the did-you-mean', async () => {

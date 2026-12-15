@@ -183,7 +183,12 @@ describe('cleo nexus impact on a stale index (T14008 · T14868)', () => {
     const [message, code, error] = mockCliError.mock.calls[0] ?? [];
     expect(code).toBe(4);
     expect(message).toContain('stale for this checkout');
-    expect(error).toMatchObject({ name: 'E_NOT_FOUND', details: { retryable: true } });
+    expect(error).toMatchObject({
+      name: 'E_NOT_FOUND',
+      // T14867: the envelope agrees with its details.
+      retryable: true,
+      details: { retryable: true },
+    });
 
     mockCliError.mockReset();
     process.exitCode = 0;
