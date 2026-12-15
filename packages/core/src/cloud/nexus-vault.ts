@@ -118,7 +118,11 @@ import { writeRestoreMarker } from '../store/restore-marker.js';
 import { ROW_IDENTITY_EXEMPT } from '../store/row-identity-registry.js';
 import { FIRST_OPEN_LOCK_SUFFIX } from '../store/sqlite.js';
 import { setCaptureEnabled } from '../store/sync/capture.js';
-import { reenableSyncFlags } from '../store/sync/disable.js';
+import {
+  clearSyncDisabled,
+  isSyncDisabledByOperator,
+  reenableSyncFlags,
+} from '../store/sync/disable.js';
 import { isSyncFlagOn, setSyncFlag, UNRELEASED_FLAGS } from '../store/sync/flags.js';
 import {
   completeGenesis,
@@ -2175,10 +2179,23 @@ const GenesisSaved = z.object({
   checkpointIds: z.array(z.string()).default([]),
 });
 
+/** Warning code: login or cloud restore left a store the operator disabled off (T14911). */
+export const W_SYNC_DISABLED_KEPT = 'W_SYNC_DISABLED_KEPT';
+
+const SYNC_DISABLED_KEPT_MESSAGE =
+  'sync stays off: this store was turned off with `cleo sync disable`; run `cleo sync enable push` to turn it back on';
+
+/** The warnings an automatic enable reports back to its caller's envelope (T14911). */
+export function keptOffWarnings(r: { warnings?: readonly CloudWarning[] }): CloudWarning[] {
+  return (r.warnings ?? []).filter((w) => w.code === W_SYNC_DISABLED_KEPT);
+}
+
 async function enableSyncPushImpl(
   opts: NexusVaultCommandOptions & {
     /** Enable the unreleased `sync.push` (tests and staging only). Never set from user input. */
     allowUnreleased?: boolean;
+    /** Automatic callers (login, cloud restore): do not turn back on a store the operator disabled. */
+    keepDisabled?: boolean;
   } = {},
 ): Promise<CloudSyncPushEnableResult> {
   if (UNRELEASED_FLAGS.has('sync.push') && opts.allowUnreleased !== true) {
@@ -2206,6 +2223,26 @@ async function enableSyncPushImpl(
       ? await openDualScopeDbAtPath('global', t.dbPath)
       : await openDualScopeDbAtPath('project', t.dbPath),
   );
+  // T14911: a store the operator turned off with `cleo sync disable` stays off for the automatic
+  // callers (login, cloud restore), whatever its cut state; only an explicit enable turns it back on.
+  if (opts.keepDisabled === true && isSyncDisabledByOperator(db)) {
+    warnings.push({ code: W_SYNC_DISABLED_KEPT, message: SYNC_DISABLED_KEPT_MESSAGE });
+    return {
+      apiUrl: conn.apiUrl,
+      scope: t.scope,
+      streamId: t.streamId,
+      status: 'kept-off',
+      cut: genesisCutOf(db, t.streamId) ?? 0,
+      sealed: 0,
+      folded: 0,
+      baselined: {},
+      snapshot: null,
+      deltaSegmentSeq: null,
+      replicaSeqFloor: null,
+      warnings,
+    };
+  }
+  if (opts.keepDisabled !== true) clearSyncDisabled(db);
   // The cut seals as the store's bound replica; the stream knows it by the link's.
   const bound = activeReplica(db, tableScopeOf(t))?.replicaId ?? null;
   if (bound !== replicaId) {
@@ -4712,7 +4749,7 @@ export function pushNexusVault(
  *   `E_NEXUS_VAULT_NOT_LINKED`, or a mapped API error.
  */
 export function enableSyncPush(
-  opts: NexusVaultCommandOptions & { allowUnreleased?: boolean } = {},
+  opts: NexusVaultCommandOptions & { allowUnreleased?: boolean; keepDisabled?: boolean } = {},
 ): Promise<CloudSyncPushEnableResult> {
   return mapped(() => enableSyncPushImpl(opts));
 }
@@ -4772,7 +4809,8 @@ export function cloudSync(
 
 /**
  * `cleo cloud pull` / `cleo cloud restore`: verify and activate a snapshot.
- * A restore then turns sync on for the store and the home stream (T13718).
+ * A restore then turns sync on for the store it restored (T13718), never the
+ * other scope, and leaves a store disabled with `cleo sync disable` off (T14911).
  *
  * @param opts - Mode, snapshot, project and target overrides;
  *   `allowUnreleased` for tests and staging only.
@@ -4794,9 +4832,10 @@ export async function restoreNexusVault(
 
 /**
  * After a restore places a store on this device (`cleo cloud restore`, or the
- * login first run's restore), turn sync on for it and for the account's home
- * stream, the way login does once a project is linked, so a device that joins
- * by restore is syncing with no enable step (T13718). Inert while `sync.push`
+ * login first run's restore), turn sync on for that store only, so a device that
+ * joins by restore is syncing with no enable step (T13718); the other scope's sync
+ * state is not this restore's to change, and a store the operator disabled with
+ * `cleo sync disable` stays off with `W_SYNC_DISABLED_KEPT` (T14911). Inert while `sync.push`
  * is unreleased; skipped under a test runner or CI and by the opt-outs
  * `CLEO_DISABLE_AUTO_SYNC=1` or `cloud.autoSync: false`. A failure warns
  * `W_NEXUS_FIRST_RUN_SYNC`; the restore stands.
@@ -4816,12 +4855,16 @@ async function turnSyncOnAfterJoin(
   } catch {
     // An unreadable config is not an opt-out.
   }
-  const scopes: CloudVaultScope[] =
-    restored.scope === 'project' ? ['project', 'global'] : ['global'];
+  // Only the scope that was restored: the other store's sync state is not this restore's to change.
+  const scopes: CloudVaultScope[] = [restored.scope];
   const warnings: CloudWarning[] = [];
   for (const scope of scopes) {
     try {
-      await enableSyncPush({ ...opts, projectRoot, scope });
+      warnings.push(
+        ...keptOffWarnings(
+          await enableSyncPush({ ...opts, projectRoot, scope, keepDisabled: true }),
+        ),
+      );
     } catch (err) {
       warnings.push({
         code: 'W_NEXUS_FIRST_RUN_SYNC',

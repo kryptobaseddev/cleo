@@ -5872,6 +5872,96 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
   });
 
+  /** `cleo sync disable` on the machine's project store. */
+  async function operatorDisables(m: Machine): Promise<void> {
+    await on(m, async () => {
+      const { disableSyncStore } = await import('../nexus-sync-switch.js');
+      await disableSyncStore({ scope: 'project', projectRoot: m.root });
+    });
+  }
+
+  it.each([
+    ['a store that never had sync', true],
+    ['a store with capture on, before its first cut', false],
+  ])('T14911: %s disabled by the operator is kept off by an automatic enable; an explicit one turns it on', async (_label, bare) => {
+    const { m, dbPath } = await journalMachine('a', { bare });
+    await operatorDisables(m);
+    const auto = await on(m, () =>
+      enableSyncPush(vopts(m, { allowUnreleased: true, keepDisabled: true })),
+    );
+    expect(auto.status).toBe('kept-off');
+    expect(auto.warnings.map((w) => w.code)).toContain('W_SYNC_DISABLED_KEPT');
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(0);
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      expect(genesisCutOf(db, STREAM)).toBeUndefined();
+      for (const flag of ['sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(false);
+      }
+    });
+    const explicit = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    expect(explicit.status).toBe('enabled');
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+  });
+
+  it('T14911: a store disabled with a pending cut is kept off: no resumed push, pull stays off', async () => {
+    const { m, dbPath } = await journalMachine();
+    fake.beforeCheckpoint = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        throw new ApiFail(403, 'E_FORBIDDEN');
+      },
+    };
+    await expect(
+      on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true }))),
+    ).rejects.toThrow();
+    fake.beforeCheckpoint = null;
+    await operatorDisables(m);
+    const auto = await on(m, () =>
+      enableSyncPush(vopts(m, { allowUnreleased: true, keepDisabled: true })),
+    );
+    expect(auto.status).toBe('kept-off');
+    expect(auto.warnings.map((w) => w.code)).toContain('W_SYNC_DISABLED_KEPT');
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(0);
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      expect(genesisPending(db, STREAM)).toBe(true);
+      expect(isSyncFlagOn(db, 'sync.pull', {})).toBe(false);
+    });
+    const explicit = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    expect(explicit.status).toBe('resumed');
+  });
+
+  it('T14905 follow-up: login and cloud restore leave a store disabled with cleo sync disable off; explicit enable push turns it back on', async () => {
+    const { m, dbPath } = await journalMachine('a', { bare: true });
+    expect((await on(m, () => enableSyncPush(vopts(m)))).status).toBe('enabled');
+    await on(m, async () => {
+      const { disableSyncStore } = await import('../nexus-sync-switch.js');
+      await disableSyncStore({ scope: 'project', projectRoot: m.root });
+    });
+    const auto = await on(m, () => enableSyncPush(vopts(m, { keepDisabled: true })));
+    expect(auto.status).toBe('kept-off');
+    expect(auto.warnings.map((w) => w.code)).toContain('W_SYNC_DISABLED_KEPT');
+    expect(auto.warnings.map((w) => w.code)).not.toContain('W_SYNC_REENABLED');
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      for (const flag of ['sync.seal', 'sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(false);
+      }
+    });
+    const explicit = await on(m, () => enableSyncPush(vopts(m)));
+    expect(explicit.warnings.map((w) => w.code)).toContain('W_SYNC_REENABLED');
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      for (const flag of ['sync.seal', 'sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(true);
+      }
+    });
+    // The explicit enable cleared the marker: a later automatic call is not held back.
+    const after = await on(m, () => enableSyncPush(vopts(m, { keepDisabled: true })));
+    expect(after.warnings.map((w) => w.code)).not.toContain('W_SYNC_DISABLED_KEPT');
+  });
+
   it('cuts the store and pushes a checkpoint/v3 genesis the server accepts; push turns on and the vault steps aside', async () => {
     const { m, dbPath } = await journalMachine();
     const r = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
@@ -7642,6 +7732,56 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           message: expect.stringContaining('sync is not on for the project store'),
         }),
       );
+    });
+
+    it('a project restore turns sync on for the project store only, never the global store (T14911)', async () => {
+      await syncingA();
+      const homeBefore = fake.stream(HOME_STREAM).checkpoints.length;
+      const { warnings } = await restoreJoin();
+      expect(warnings.filter((w) => w.message.includes('global store'))).toEqual([]);
+      // Turning the global store on would cut it and push a genesis to the home stream.
+      expect(fake.stream(HOME_STREAM).checkpoints).toHaveLength(homeBefore);
+    });
+
+    it('a store the operator disabled stays off through a cloud restore, and the restore envelope says so (T14911)', async () => {
+      await syncingA();
+      const { b, bDb } = await restoreJoin();
+      await on(b, async () => {
+        const { disableSyncStore } = await import('../nexus-sync-switch.js');
+        await disableSyncStore({ scope: 'project', projectRoot: b.root });
+      });
+      const again = await on(b, () =>
+        restoreNexusVault(
+          vopts(b, {
+            mode: 'restore',
+            projectId: REMOTE_PROJECT,
+            into: b.root,
+            force: true,
+            allowUnreleased: true,
+            relink: async () => {
+              b.replicaId = ensureProjectReplica(await storeOf(bDb), {
+                dbPath: bDb,
+                mode: 'live',
+              }).replicaId;
+              fake.replicas.get(REMOTE_PROJECT)?.set(b.replicaId, DEVICE_B);
+              link(b);
+              return [];
+            },
+          }),
+        ),
+      );
+      expect(again.status).toBe('restored');
+      expect(again.warnings.map((w) => w.code)).toContain('W_SYNC_DISABLED_KEPT');
+      await on(b, async () => {
+        const db = await storeOf(bDb);
+        for (const flag of ['sync.push', 'sync.pull', 'sync.seal'] as const) {
+          expect(isSyncFlagOn(db, flag, {})).toBe(false);
+        }
+      });
+      const refused = await failure(
+        on(b, () => cloudSync(vopts(b, { scope: 'project', allowUnreleased: true }))),
+      );
+      expect(refused.code).toBe('E_SYNC_DISABLED');
     });
 
     it('CLEO_DISABLE_AUTO_SYNC=1 keeps sync off after the restore', async () => {

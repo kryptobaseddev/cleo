@@ -14,6 +14,7 @@
 
 import type { DatabaseSync } from 'node:sqlite';
 import { readSyncFlags, type SyncFlag, type SyncFlagState, setSyncFlag } from './flags.js';
+import { ensureSyncSchema, putSyncMeta } from './schema.js';
 
 /** The flags a disable turns off, in the order it flips them: the readers and senders first, then the sealer. */
 export const SYNC_DISABLE_FLAGS: readonly SyncFlag[] = [
@@ -65,4 +66,49 @@ export function reenableSyncFlags(db: DatabaseSync): SyncFlagChange {
     if (setSyncFlag(db, flag, true)) changed.push(flag);
   }
   return { changed, flags: readSyncFlags(db) };
+}
+
+/**
+ * The stored marker that cleo sync disable leaves (T14905 follow-up). Automatic callers
+ * (login, cloud restore) turn sync on for a store that was never disabled; this marker tells
+ * them the operator turned it off on purpose, so they leave it off. cleo sync enable push
+ * clears it.
+ */
+export const SYNC_DISABLED_KEY = 'sync.disabled';
+
+function hasSyncMeta(db: DatabaseSync): boolean {
+  return (
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sync_meta'").get() !==
+    undefined
+  );
+}
+
+/**
+ * Record that the operator disabled sync on this store. A store that never had sync gets the
+ * sync bookkeeping tables first (no flag is turned on), so the marker holds before a first cut too.
+ *
+ * @param db - The store.
+ * @param options - `schemaRoot` (tests) and `now`.
+ */
+export function markSyncDisabled(
+  db: DatabaseSync,
+  options: { schemaRoot?: string; now?: Date } = {},
+): void {
+  if (!hasSyncMeta(db)) ensureSyncSchema(db, { root: options.schemaRoot, now: options.now });
+  putSyncMeta(db, SYNC_DISABLED_KEY, '1', (options.now ?? new Date()).toISOString());
+}
+
+/** Forget the operator's disable (an explicit cleo sync enable push). */
+export function clearSyncDisabled(db: DatabaseSync): void {
+  if (!hasSyncMeta(db)) return;
+  db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(SYNC_DISABLED_KEY);
+}
+
+/** Whether the operator disabled sync on this store with cleo sync disable. */
+export function isSyncDisabledByOperator(db: DatabaseSync): boolean {
+  if (!hasSyncMeta(db)) return false;
+  const row = db.prepare('SELECT value FROM _sync_meta WHERE key = ?').get(SYNC_DISABLED_KEY) as
+    | { value: string }
+    | undefined;
+  return row?.value === '1';
 }
