@@ -724,6 +724,16 @@ export async function computeResumeBoard(
   ]);
   const blockers = pageBlockers(db, ids);
   const epics = pageEpics(db, ids);
+  // T14926: claims whose agent went offline past the threshold, with the one release command.
+  const unowned = await guarded(
+    warnings,
+    'unowned claims',
+    async () => {
+      const { listUnownedClaims } = await import('../task-work/unowned-claims.js');
+      return listUnownedClaims(projectRoot);
+    },
+    { thresholdMinutes: 0, items: [], reassign: 'cleo unclaim --unowned' },
+  );
 
   const items: ResumeTask[] = page.rows.map((row) => ({
     id: row.id,
@@ -769,6 +779,7 @@ export async function computeResumeBoard(
     ownerInput: owner,
     backgroundJobs,
     respawn,
+    unowned,
     spawnCommands: [
       ...respawn.map((r) => r.spawn),
       ...topIds(db, now, 'ready', 20).map(spawnCommand),

@@ -3014,6 +3014,12 @@ export type {
   Transport,
   TransportConnectConfig,
 } from './transport.js';
+export type {
+  UnownedClaim,
+  UnownedClaimRelease,
+  UnownedClaimSkip,
+  UnownedClaimsReport,
+} from './unowned-claims.js';
 // === Validator Role Contracts (T10510 / Saga T10377 SG-IVTR-AC-BINDING) ===
 // Canonical AgentRole enum + per-AC ValidatorFinding + ValidatorAttestation /
 // ValidatorRejection envelopes + ValidatorVerdict discriminated union. Consumed

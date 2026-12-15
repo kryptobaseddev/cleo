@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.16.2
+version: 2.17.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.16.2
+  version: 2.17.0
   tier: core
   install: harness
   covers:
@@ -29,7 +29,7 @@ metadata:
     - packages/core/src/validation/protocols/cant/implementation.cant
     - packages/core/src/validation/protocols/protocols-markdown/implementation.md
   loomStage: implementation
-  lastReviewed: 2026-11-14
+  lastReviewed: 2026-12-14
   stability: stable
 ---
 
@@ -373,6 +373,17 @@ cleo start T1234 --force-claim  # holder is LIVE: only with a clear reason (audi
 
 Never force a live claim to get unblocked: pick another task (`cleo next`) or
 report the conflict to your orchestrator.
+
+A claim whose agent has shown no sign of life past a threshold (default 60
+minutes, `CLEO_UNOWNED_AFTER_MINUTES`) is **unowned** (T14926): `cleo briefing`
+warns `W_UNOWNED_CLAIMS` and `cleo resume` lists it under `unowned`. The lead
+releases every unowned claim in one audited command, then respawns each task:
+
+```bash
+cleo unclaim --unowned --dry-run           # list them, release nothing
+cleo unclaim --unowned                     # release all; prints the spawn commands
+cleo unclaim T1234 --unowned --offline-minutes 90   # one task, another threshold
+```
 
 ---
 
