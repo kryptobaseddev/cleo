@@ -13,6 +13,7 @@
  * @epic T14918
  */
 
+import type { SQLOutputValue } from 'node:sqlite';
 import type {
   Session,
   Task,
@@ -21,10 +22,11 @@ import type {
   UnownedClaimSkip,
   UnownedClaimsReport,
 } from '@cleocode/contracts';
-import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
+import { TASK_STATUSES, TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { claimClockNow, taskClaimLeaseMs } from '../store/task-claim.js';
+import { getNativeTasksDb } from '../store/sqlite.js';
+import { claimClockNow, claimFromColumns, taskClaimLeaseMs } from '../store/task-claim.js';
 import { resolveClaimant } from './claims.js';
 
 /** Default silence, in minutes, after which a claim holder counts as offline. */
@@ -86,17 +88,52 @@ export interface UnownedClaimOptions {
   now?: string;
 }
 
+/** A claimed open task: the columns {@link readUnowned} needs. */
+type ClaimedTask = Pick<Task, 'id' | 'title' | 'status' | 'claim'>;
+
+/**
+ * The claimed open tasks, read with SQL on the claim columns so a board that
+ * calls this never lists the task table (T14919 cold start); the accessor
+ * query is the fallback when the native handle is not open.
+ */
+async function readClaimed(projectRoot: string, accessor: DataAccessor): Promise<ClaimedTask[]> {
+  const terminal = [...TERMINAL_TASK_STATUSES];
+  const db = getNativeTasksDb(projectRoot);
+  if (!db) {
+    const { tasks } = await accessor.queryTasks({ excludeStatus: terminal, summary: true });
+    return tasks.filter((task) => task.claim);
+  }
+  const text = (value: SQLOutputValue | undefined): string | null =>
+    typeof value === 'string' ? value : null;
+  return db
+    .prepare(
+      `SELECT id, title, status, claimed_by_session, claimed_by_agent, claimed_at, lease_expires_at
+       FROM tasks_tasks
+       WHERE claimed_by_session IS NOT NULL AND status NOT IN (${terminal.map(() => '?').join(', ')})
+       ORDER BY id`,
+    )
+    .all(...terminal)
+    .map((row) => ({
+      id: text(row.id) ?? '',
+      title: text(row.title) ?? '',
+      status: TASK_STATUSES.find((status) => status === row.status) ?? 'pending',
+      claim: claimFromColumns({
+        claimedBySession: text(row.claimed_by_session),
+        claimedByAgent: text(row.claimed_by_agent),
+        claimedAt: text(row.claimed_at),
+        leaseExpiresAt: text(row.lease_expires_at),
+      }),
+    }));
+}
+
 /** Unowned claims among open tasks, longest offline first. */
 async function readUnowned(
+  projectRoot: string,
   accessor: DataAccessor,
   thresholdMs: number,
   now: string,
 ): Promise<UnownedClaim[]> {
-  const { tasks } = await accessor.queryTasks({
-    excludeStatus: [...TERMINAL_TASK_STATUSES],
-    summary: true,
-  });
-  const claimed = tasks.filter((task) => task.claim);
+  const claimed = await readClaimed(projectRoot, accessor);
   const sessions = new Map<string, Session | undefined>();
   for (const sessionId of new Set(claimed.map((task) => task.claim?.sessionId ?? ''))) {
     const [session] = await accessor.loadSessions({ id: sessionId });
@@ -144,7 +181,12 @@ export async function listUnownedClaims(
 ): Promise<UnownedClaimsReport> {
   const thresholdMs = unownedThresholdMs(options.offlineMinutes);
   const accessor = await getTaskAccessor(projectRoot);
-  const items = await readUnowned(accessor, thresholdMs, options.now ?? claimClockNow());
+  const items = await readUnowned(
+    projectRoot,
+    accessor,
+    thresholdMs,
+    options.now ?? claimClockNow(),
+  );
   const minutes = thresholdMs / MINUTE_MS;
   const reassign =
     options.offlineMinutes === undefined
@@ -174,7 +216,12 @@ export async function releaseUnownedClaims(
 ): Promise<UnownedClaimRelease> {
   const thresholdMs = unownedThresholdMs(options.offlineMinutes);
   const accessor = await getTaskAccessor(projectRoot);
-  const unowned = await readUnowned(accessor, thresholdMs, options.now ?? claimClockNow());
+  const unowned = await readUnowned(
+    projectRoot,
+    accessor,
+    thresholdMs,
+    options.now ?? claimClockNow(),
+  );
   const byId = new Map(unowned.map((item) => [item.taskId, item]));
   const skipped: UnownedClaimSkip[] = [];
   const wanted = options.taskIds?.length ? [...new Set(options.taskIds)] : [...byId.keys()];
