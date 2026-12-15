@@ -511,6 +511,13 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
     if (result.success && !result.data) {
       return lafsError('E_NOT_FOUND', `Session ${params.sessionId} not found`, 'resume');
     }
+    if (result.success && result.data) {
+      // T14923 — list the registered background jobs whose process is gone
+      // (a reboot killed them), each with its restart hint.
+      const { listGoneBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
+      const goneBackgroundJobs = await listGoneBackgroundJobs(getProjectRoot()).catch(() => []);
+      return lafsSuccess({ ...result.data, goneBackgroundJobs }, 'resume');
+    }
     return wrapCoreResult(result, 'resume');
   },
 

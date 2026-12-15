@@ -33,6 +33,22 @@ ct complete T005               # Complete task
 ct start T006                  # Start next task
 ```
 
+### BACKGROUND JOBS (loops, watchers, workers)
+
+A deploy loop, cron watcher or Orca worker you start outside CLEO dies at a
+reboot and leaves no record. Register each one with the session, so
+`cleo session resume` lists it once its process is gone (`goneBackgroundJobs`,
+each with its restart hint):
+
+```bash
+cleo session job add --command "./deploy-loop.sh" --purpose "staging deploys" --restart "nohup ./deploy-loop.sh &" --pid 4242
+cleo session job list --gone       # what to restart now
+cleo session job remove job_1a2b3c4d   # stopped for good, or restarted and re-registered
+```
+
+Without `--pid` a job is reported gone only after a reboot. The registry is
+`.cleo/background-jobs.json`, machine-local and never committed.
+
 ### END (ALWAYS when stopping)
 
 ```bash
