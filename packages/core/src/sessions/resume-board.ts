@@ -21,6 +21,7 @@ import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type {
   EvidenceAtom,
   LinkedPr,
+  ProjectHandoff,
   ResumeBackgroundJob,
   ResumeBoard,
   ResumeBranch,
@@ -722,6 +723,16 @@ export async function computeResumeBoard(
       [],
     ),
   ]);
+  // T14958: every workstream's newest handoff, so one ended worker never hides the rest.
+  const projectHandoff = await guarded<ProjectHandoff>(
+    warnings,
+    'project handoff',
+    async () => {
+      const { getProjectHandoff } = await import('./handoff.js');
+      return getProjectHandoff(projectRoot);
+    },
+    { workstreams: [], nextSuggested: [], openBlockers: [], sessionsRead: 0, truncated: false },
+  );
   const blockers = pageBlockers(db, ids);
   const epics = pageEpics(db, ids);
   // T14926: claims whose agent went offline past the threshold, with the one release command.
@@ -785,6 +796,7 @@ export async function computeResumeBoard(
       ...topIds(db, now, 'ready', 20).map(spawnCommand),
     ].slice(0, 20),
     continuity,
+    projectHandoff,
     warnings,
   };
 }

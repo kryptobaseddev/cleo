@@ -2512,6 +2512,8 @@ export type {
   TaskSummary,
 } from './results.js';
 export type {
+  ProjectHandoff,
+  ProjectHandoffWorkstream,
   ResumeBackgroundJob,
   ResumeBoard,
   ResumeBranch,
