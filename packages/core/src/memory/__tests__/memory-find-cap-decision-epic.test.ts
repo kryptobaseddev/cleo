@@ -1,0 +1,177 @@
+/**
+ * Broad `memory find` terms are ranked and capped with a truncation notice,
+ * and `memory decision-find --epic` scopes decisions to an epic (T14930).
+ *
+ * @task T14930
+ */
+
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { BrainCompactHit, SearchBrainCompactResult } from '@cleocode/contracts';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import {
+  memoryDecisionFind,
+  memoryDecisionStore,
+  memoryFind,
+  memoryObserve,
+} from '../engine-compat.js';
+
+let env: TestDbEnv;
+
+beforeEach(async () => {
+  env = await createTestDb();
+  process.env['CLEO_DIR'] = env.cleoDir;
+  // An empty main brain of its own, so only the seeded rows can match.
+  await mkdir(join(env.tempDir, 'home'), { recursive: true });
+  process.env['CLEO_HOME'] = join(env.tempDir, 'home');
+  const { _resetDualScopeDbCache } = await import('../../store/dual-scope-db.js');
+  _resetDualScopeDbCache();
+});
+
+afterEach(async () => {
+  const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+  closeBrainDb();
+  const { _resetDualScopeDbCache } = await import('../../store/dual-scope-db.js');
+  _resetDualScopeDbCache();
+  delete process.env['CLEO_DIR'];
+  delete process.env['CLEO_HOME'];
+  await env.cleanup();
+});
+
+describe('memory find caps a broad term (T14930)', () => {
+  beforeEach(async () => {
+    const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+    const accessor = await getBrainAccessor(env.tempDir);
+    for (let n = 1; n <= 6; n++) {
+      await accessor.addObservation({
+        id: `O-rel${n}`,
+        type: 'discovery',
+        title: n === 6 ? 'release train notes' : `note ${n}`,
+        narrative: `the release run ${n} went fine`,
+        sourceType: 'manual',
+      });
+    }
+  });
+
+  it('ranks title matches first, cuts to the limit and says how many matched', async () => {
+    const result = await memoryFind(
+      { query: 'release', limit: 3, tables: ['observations'] },
+      env.tempDir,
+    );
+    expect(result.success).toBe(true);
+    const data = result.data as SearchBrainCompactResult;
+    expect(data.results).toHaveLength(3);
+    expect(data.results[0]?.id).toBe('O-rel6');
+    expect(data.truncated).toMatchObject({ shown: 3 });
+    expect(data.truncated?.matched).toBeGreaterThan(3);
+    expect(data.truncated?.notice).toContain('--limit');
+    expect(data.total).toBe(data.truncated?.matched);
+  });
+
+  it('returns every match with no notice when they fit the limit', async () => {
+    const result = await memoryFind(
+      { query: 'release', limit: 0, tables: ['observations'] },
+      env.tempDir,
+    );
+    const data = result.data as SearchBrainCompactResult;
+    expect(data.results.map((h: BrainCompactHit) => h.id).sort()).toEqual([
+      'O-rel1',
+      'O-rel2',
+      'O-rel3',
+      'O-rel4',
+      'O-rel5',
+      'O-rel6',
+    ]);
+    expect(data.truncated).toBeUndefined();
+  });
+
+  it('ranks and cuts hits when several sources overflow together', async () => {
+    // The main brain overflows too: four global rows, one naming the query.
+    for (const text of [
+      'release gate held',
+      'the release went out',
+      'a release ran',
+      'release ok',
+    ]) {
+      const saved = await memoryObserve(
+        {
+          text,
+          title: text === 'release gate held' ? 'release gate held' : 'global note',
+          scope: 'global',
+        },
+        env.tempDir,
+      );
+      expect(saved.success).toBe(true);
+    }
+    const result = await memoryFind(
+      { query: 'release', limit: 3, tables: ['observations'] },
+      env.tempDir,
+    );
+    const data = result.data as SearchBrainCompactResult;
+    expect(data.results).toHaveLength(3);
+    // Both sources read one past the limit: 4 project + 4 global hits.
+    expect(data.truncated?.matched).toBe(8);
+    expect(data.total).toBe(8);
+    // The two title matches outrank every body-only hit, whichever source.
+    expect(
+      data.results
+        .slice(0, 2)
+        .map((h) => h.title)
+        .sort(),
+    ).toEqual(['release gate held', 'release train notes']);
+    expect(data.truncated?.notice).toContain('0 = up to 1000');
+  });
+});
+
+describe('memory decision-find --epic (T14930)', () => {
+  beforeEach(async () => {
+    const createdAt = new Date().toISOString();
+    await seedTasks(env.accessor, [
+      { id: 'T100', title: 'Epic one', type: 'epic', status: 'pending', createdAt },
+      { id: 'T101', title: 'Child', parentId: 'T100', status: 'pending', createdAt },
+      { id: 'T200', title: 'Other epic', type: 'epic', status: 'pending', createdAt },
+    ]);
+    for (const [taskId, text] of [
+      ['T101', 'Use WAL for the queue store'],
+      ['T200', 'Use WAL for the cache store'],
+    ] as const) {
+      const stored = await memoryDecisionStore(
+        { decision: text, rationale: 'fewer lock waits', taskId },
+        env.tempDir,
+      );
+      expect(stored.success).toBe(true);
+    }
+  });
+
+  const decisionsOf = (data: unknown): string[] =>
+    (data as { decisions: Array<{ decision: string }> }).decisions.map((d) => d.decision);
+
+  it('keeps only decisions linked to the epic subtree, with and without a query', async () => {
+    const withQuery = await memoryDecisionFind({ query: 'WAL', epicId: 'T100' }, env.tempDir);
+    expect(decisionsOf(withQuery.data)).toEqual(['Use WAL for the queue store']);
+    const noQuery = await memoryDecisionFind({ epicId: 'T100' }, env.tempDir);
+    expect(decisionsOf(noQuery.data)).toEqual(['Use WAL for the queue store']);
+    const unscoped = await memoryDecisionFind({ query: 'WAL' }, env.tempDir);
+    expect(decisionsOf(unscoped.data)).toHaveLength(2);
+  });
+
+  it('refuses an epic that does not exist', async () => {
+    const result = await memoryDecisionFind({ query: 'WAL', epicId: 'T999' }, env.tempDir);
+    expect(result.success).toBe(false);
+    expect(result.error?.code).toBe('E_NOT_FOUND');
+  });
+
+  it('refuses an empty epic id instead of searching unscoped', async () => {
+    const result = await memoryDecisionFind({ query: 'WAL', epicId: ' ' }, env.tempDir);
+    expect(result.success).toBe(false);
+    expect(result.error?.code).toBe('E_INVALID_INPUT');
+  });
+
+  it('refuses a task that is not an epic, with a fix', async () => {
+    const result = await memoryDecisionFind({ query: 'WAL', epicId: 'T101' }, env.tempDir);
+    expect(result.success).toBe(false);
+    expect(result.error?.code).toBe('E_INVALID_INPUT');
+    expect(result.error?.fix).toContain('T101');
+  });
+});
