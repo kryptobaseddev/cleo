@@ -88,6 +88,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () => (await import('../commands/agent.js')).agentCommand as CommandDef,
   },
   {
+    name: 'agents',
+    description:
+      'The Cleo Nexus hub agent directory: login, list, search, status, ping [--wake], heartbeat. Run `cleo agents login` once for the harness token; addresses may be short <agent>@<handle>.',
+    dispatches: [],
+    load: async () => (await import('../commands/agents.js')).agentsCommand as CommandDef,
+  },
+  {
     name: 'analyze',
     description: 'Task triage with leverage scoring and bottleneck detection',
     dispatches: ['tasks.analyze'],
@@ -220,7 +227,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     name: 'claim',
     description:
       "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
-    dispatches: ['tasks.claim'],
+    dispatches: ['tasks.claim', 'tasks.claim.show'],
     load: async () => (await import('../commands/claim.js')).claimCommand as CommandDef,
   },
   {
@@ -239,7 +246,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'cloud',
     description:
-      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX.',
+      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX; rotate: rotate the device credential of this machine.',
     dispatches: [],
     load: async () => (await import('../commands/cloud.js')).cloudCommand as CommandDef,
   },
@@ -1088,6 +1095,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'memory.watch',
     ],
     load: async () => (await import('../commands/memory.js')).memoryCommand as CommandDef,
+  },
+  {
+    name: 'merge-close',
+    description:
+      "Re-judge one PR's cleo/merge-close status now, in the foreground: posts it on an open PR's head even when unchanged, applies a merged PR; exits non-zero with the reason when nothing was refreshed",
+    dispatches: [],
+    load: async () => (await import('../commands/merge-close.js')).mergeCloseCommand as CommandDef,
   },
   {
     name: 'merge',
