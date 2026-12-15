@@ -686,22 +686,30 @@ export async function validateGateVerify(
     // session on the owner's own terminal — may override; an agent without a
     // CLEO_AGENT_ROLE is fenced like a worker. Refusals are audited.
     const authority = isWriteRequiringEvidence
-      ? await resolveOwnerOverride(projectRoot, { surface: 'cleo verify', taskId, sessionId })
+      ? await resolveOwnerOverride(projectRoot, {
+          surface: 'cleo verify',
+          taskId,
+          sessionId,
+          // T14928: an owner approval is redeemed per task and single gate only.
+          ...(gate && !all && !multiTargets ? { gate } : {}),
+        })
       : { requested: false as const };
     if (authority.requested && !authority.allowed) {
       // @sync-invariant none:local-only a non-owner override is refused before any write; only the local audit log is appended
       return engineError(authority.code, authority.message, { fix: `cleo done ${taskId} --plan` });
     }
     const override = authority.requested
-      ? { override: true, reason: authority.reason }
-      : { override: false, reason: 'unspecified' };
+      ? { override: true, reason: authority.reason, approvalId: authority.approvalId }
+      : { override: false, reason: 'unspecified', approvalId: undefined };
 
     // T1501 / P0-5 — per-session CLEO_OWNER_OVERRIDE cap.
     // Enforce before the write proceeds so the error surfaces early.
     let sessionOverrideOrdinal: number | undefined;
     // T1504 — track worktree-context exemption so it can be logged in the bypass record.
     let isWorktreeCtx = false;
-    if (override.override && isWriteRequiringEvidence) {
+    // T14928: a redeemed owner approval is bounded by its signed task and gate
+    // list, not by the per-session override cap.
+    if (override.override && !override.approvalId && isWriteRequiringEvidence) {
       const command = (process.argv.slice(1).join(' ') || 'cleo').slice(0, 512);
 
       // T9505 — Resolve the cap sessionId: prefer the explicit sessionId from params,

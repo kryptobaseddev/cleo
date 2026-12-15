@@ -242,8 +242,13 @@ export function scopeCovers(scope: ReleaseAuthorizationScope, version: string): 
   return scope === version;
 }
 
-/** Parse `30m`, `24h` or `7d` into milliseconds; null when malformed or over 30 days. */
-function parseExpiry(raw: string): number | null {
+/**
+ * Parse `30m`, `24h` or `7d` into milliseconds. Shared with owner approvals (T14928).
+ *
+ * @param raw - The expiry as typed.
+ * @returns Milliseconds, or null when malformed or over 30 days.
+ */
+export function parseExpiry(raw: string): number | null {
   const m = /^(\d+)([mhd])$/.exec(raw.trim());
   if (!m) return null;
   const ms = Number(m[1]) * { m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2] as 'm' | 'h' | 'd'];
