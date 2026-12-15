@@ -169,7 +169,12 @@ describe('a vault snapshot over 4 GiB (T14977)', () => {
         signing,
         key: randomKey(),
         // The vault's blob fetch: idle timeout and hard ceiling over a multi-GiB stream.
-        fetch: progressTimeoutFetch(nexus.blobFetch, { idleMs: 60_000, maxMs: 15 * 60_000 }),
+        fetch: progressTimeoutFetch(nexus.blobFetch, {
+          idleMs: 60_000,
+          maxMs: 15 * 60_000,
+          opaqueMinMs: 60_000,
+          opaqueMinBytesPerSec: 64 * 1024,
+        }),
       });
       const trusted = new Map([[deviceId, signing.publicKey]]);
 

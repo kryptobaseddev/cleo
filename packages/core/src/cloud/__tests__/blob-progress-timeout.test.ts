@@ -5,7 +5,9 @@
  * snapshot on a slow uplink. These tests drive {@link progressTimeoutFetch}
  * against a real local HTTP server that trickles bytes: a transfer lasting many
  * idle windows completes while bytes move, a stall aborts after the idle window,
- * and the hard ceiling still bounds a transfer that never stops progressing.
+ * and the hard ceiling still bounds a transfer that never stops progressing. A
+ * Buffer body (a journal segment) reports no progress while it is sent, so it
+ * gets a size-aware budget instead of the idle window.
  *
  * @task T14977
  */
@@ -33,6 +35,8 @@ beforeAll(async () => {
       } catch {
         return; // the client aborted a stalled upload
       }
+      // A slow uplink: fetch reports no progress on a Buffer body, so the answer comes late.
+      if (req.url === '/slow-ack') await sleep(TICK_MS * CHUNKS);
       res.end(String(received));
       return;
     }
@@ -55,8 +59,13 @@ afterAll(() => {
   server.close();
 });
 
-const fetchOf = (maxMs = 60_000) =>
-  progressTimeoutFetch((i, init) => globalThis.fetch(i, init), { idleMs: IDLE_MS, maxMs });
+const fetchOf = (maxMs = 60_000, opaqueMinMs = 60_000, opaqueMinBytesPerSec = 1024 * 1024) =>
+  progressTimeoutFetch((i, init) => globalThis.fetch(i, init), {
+    idleMs: IDLE_MS,
+    maxMs,
+    opaqueMinMs,
+    opaqueMinBytesPerSec,
+  });
 
 /** A request body that sends `chunks` 1 KiB chunks, one every TICK_MS, then ends or stalls. */
 function slowBody(chunks: number, stallAfter = false): ReadableStream<Uint8Array> {
@@ -105,6 +114,32 @@ describe('progressTimeoutFetch (T14977)', () => {
   it('aborts an upload whose body stops moving', async () => {
     await expect(
       fetchOf()(`${base}/up`, { method: 'PUT', body: slowBody(2, true), duplex: 'half' }),
+    ).rejects.toMatchObject({ name: 'TimeoutError' });
+  });
+
+  it('gives a Buffer upload, whose progress is invisible, more than the idle window', async () => {
+    const body = Buffer.alloc(CHUNKS * 1024, 7);
+    const res = await fetchOf()(`${base}/slow-ack`, { method: 'PUT', body });
+    expect(await res.text()).toBe(String(body.length));
+  });
+
+  it('scales the Buffer upload budget with its size past the floor', async () => {
+    // 64 KiB at 64 KiB/s: a 1 s budget, over the 800 ms answer, though the floor is one idle window.
+    const body = Buffer.alloc(64 * 1024, 7);
+    const res = await fetchOf(
+      60_000,
+      IDLE_MS,
+      64 * 1024,
+    )(`${base}/slow-ack`, {
+      method: 'PUT',
+      body,
+    });
+    expect(await res.text()).toBe(String(body.length));
+  });
+
+  it('still aborts a Buffer upload that is not answered within its budget', async () => {
+    await expect(
+      fetchOf(60_000, IDLE_MS, 64 * 1024)(`${base}/slow-ack`, { method: 'PUT', body: 'x' }),
     ).rejects.toMatchObject({ name: 'TimeoutError' });
   });
 

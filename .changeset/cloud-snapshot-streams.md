@@ -25,4 +25,7 @@ server's 5 GiB.
 A snapshot transfer no longer fails merely for being slow: the 10-minute limit
 on the whole upload or download is now an idle timeout (2 minutes with no bytes
 moving) under a 12-hour hard ceiling, so a multi-GiB snapshot on a slow uplink
-finishes while a stalled connection still fails promptly.
+finishes while a stalled connection still fails promptly. A blob sent from memory (a journal
+segment of up to 256 MiB) reports no progress while it uploads, so it keeps a
+size-aware total instead: at least the old 10 minutes, more for a large blob
+(64 KiB/s), so a slow link still finishes it.

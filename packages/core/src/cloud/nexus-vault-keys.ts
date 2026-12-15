@@ -92,6 +92,18 @@ export const NEXUS_VAULT_BLOB_IDLE_TIMEOUT_MS = 2 * 60_000;
 /** The hard ceiling of one snapshot blob transfer, however steadily it progresses (T14977). */
 export const NEXUS_VAULT_BLOB_MAX_MS = 12 * 60 * 60_000;
 
+/**
+ * The least wait for the answer to a blob upload sent from memory (a journal segment of up to
+ * 256 MiB): its progress is invisible, so the idle timer cannot run. The old 10-minute total (T14977).
+ */
+export const NEXUS_VAULT_BLOB_OPAQUE_MIN_MS = 10 * 60_000;
+
+/**
+ * The slowest uplink a blob upload sent from memory may finish on: 64 KiB/s gives a 256 MiB segment
+ * about 68 minutes instead of the {@link NEXUS_VAULT_BLOB_OPAQUE_MIN_MS} floor (T14977).
+ */
+export const NEXUS_VAULT_BLOB_OPAQUE_MIN_BYTES_PER_SEC = 64 * 1024;
+
 /** The sealed-box context of an escrow release (must match the server, cleo-nexus T082). */
 export const escrowContext = (userId: string, deviceId: string) =>
   `cleo-nexus/escrow/v1:${userId}:${deviceId}`;
@@ -195,6 +207,8 @@ function vaultConnectionOf(
     blobFetch: progressTimeoutFetch(base, {
       idleMs: opts.blobIdleTimeoutMs ?? NEXUS_VAULT_BLOB_IDLE_TIMEOUT_MS,
       maxMs: opts.blobMaxMs ?? NEXUS_VAULT_BLOB_MAX_MS,
+      opaqueMinMs: NEXUS_VAULT_BLOB_OPAQUE_MIN_MS,
+      opaqueMinBytesPerSec: NEXUS_VAULT_BLOB_OPAQUE_MIN_BYTES_PER_SEC,
     }),
     state: opts.vaultState ?? new NexusVaultState(),
     warnings: nexusCredentialWarnings(credentialWarnings),

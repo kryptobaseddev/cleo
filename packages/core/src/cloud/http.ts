@@ -197,14 +197,32 @@ export interface ProgressTimeout {
   idleMs: number;
   /** Abort after this long whatever the progress: the hard ceiling of one transfer. */
   maxMs: number;
+  /**
+   * The least time to wait for the response to a request whose body is not a stream (a Buffer, a
+   * string, a Blob). Fetch sends such a body without reporting progress, so the idle timer cannot
+   * run until the response arrives: the wait is `max(opaqueMinMs, bytes / opaqueMinBytesPerSec)`.
+   */
+  opaqueMinMs: number;
+  /** The slowest uplink a non-stream request body must be allowed to finish on, in bytes per second. */
+  opaqueMinBytesPerSec: number;
+}
+
+/** The byte length of a request body fetch sends whole, or 0 when it cannot be known up front. */
+function opaqueBodyBytes(body: NonNullable<RequestInit['body']>): number {
+  if (typeof body === 'string') return Buffer.byteLength(body);
+  if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) return body.byteLength;
+  if (body instanceof Blob) return body.size;
+  return 0;
 }
 
 /**
  * Wrap `base` so a transfer is aborted only when it stalls, not when it is merely long (T14977). The
  * idle timer restarts on every request-body chunk `base` reads and every response-body chunk the
  * caller reads, so a multi-GiB vault snapshot on a slow uplink keeps going while bytes move, and a
- * dead connection still fails after `idleMs`. `maxMs` bounds the whole transfer. A `signal` the
- * caller passes still aborts it.
+ * dead connection still fails after `idleMs`. A request body that is not a stream reports no
+ * progress while it is sent, so until its response arrives it gets a size-aware budget
+ * (`opaqueMinMs`, longer for a large body) instead of the idle timer. `maxMs` bounds the whole
+ * transfer. A `signal` the caller passes still aborts it.
  *
  * @param base - The fetch to wrap.
  * @param limits - The idle timeout and the hard ceiling.
@@ -218,13 +236,9 @@ export function progressTimeoutFetch(base: FetchLike, limits: ProgressTimeout): 
     const signal = AbortSignal.any(signals);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stop = (): void => clearTimeout(timer);
-    const arm = (): void => {
+    const arm = (ms = limits.idleMs, why = `no transfer progress for ${ms} ms`): void => {
       stop();
-      timer = setTimeout(() => {
-        idle.abort(
-          new DOMException(`no transfer progress for ${limits.idleMs} ms`, 'TimeoutError'),
-        );
-      }, limits.idleMs);
+      timer = setTimeout(() => idle.abort(new DOMException(why, 'TimeoutError')), ms);
       timer.unref?.();
     };
     signal.addEventListener('abort', stop, { once: true });
@@ -240,9 +254,18 @@ export function progressTimeoutFetch(base: FetchLike, limits: ProgressTimeout): 
         },
         flush: onEnd,
       });
-    arm();
-    const body =
-      init?.body instanceof ReadableStream ? init.body.pipeThrough(watch(arm)) : init?.body;
+    const sent = init?.body;
+    if (sent != null && !(sent instanceof ReadableStream)) {
+      const bytes = opaqueBodyBytes(sent);
+      const ms = Math.max(
+        limits.opaqueMinMs,
+        Math.ceil((bytes * 1000) / limits.opaqueMinBytesPerSec),
+      );
+      arm(ms, `request body of ${bytes} bytes not sent and answered within ${ms} ms`);
+    } else {
+      arm();
+    }
+    const body = sent instanceof ReadableStream ? sent.pipeThrough(watch(() => arm())) : sent;
     let res: Response;
     try {
       res = await base(input, { ...init, body, signal });
