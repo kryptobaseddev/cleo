@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Co-authored with agentmbx-lead; becomes Accepted when agentmbx-lead signs off.
+Accepted 2026-12-15. Co-authored with agentmbx-lead, who signed off on 2026-12-15 (mbx 01M9XGVE0WBRKD23PD21Y7C2SF).
 
 ## Date
 
