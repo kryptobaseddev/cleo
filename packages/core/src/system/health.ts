@@ -1194,6 +1194,47 @@ async function checkAdapterHealth(projectRoot: string): Promise<DoctorCheck[]> {
 }
 
 /**
+ * True when the project declares deploys (T14877): `evidence.deploySatisfies`
+ * lists a gate or `release.deployCommands` names a command. `deploy:` evidence
+ * is refused unless `deploySatisfies` lists a gate, so a project declaring
+ * neither has no deployment to compare.
+ */
+function projectDeclaresDeploys(projectRoot: string): boolean {
+  try {
+    const context = JSON.parse(
+      readFileSync(join(projectRoot, '.cleo', 'project-context.json'), 'utf-8'),
+    ) as { evidence?: { deploySatisfies?: unknown }; release?: { deployCommands?: unknown } };
+    const satisfies = context.evidence?.deploySatisfies;
+    const commands = context.release?.deployCommands;
+    return (
+      (Array.isArray(satisfies) && satisfies.length > 0) ||
+      (typeof commands === 'object' && commands !== null && Object.keys(commands).length > 0)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The `deploy_drift` check (T14877). Its module loads only for a project that
+ * declares deploys, so `cleo doctor` everywhere else stays within its startup
+ * module budget (arch gate 39); the rest get the same `passed` result the
+ * module gives a project with no deployment.
+ */
+async function deployDriftCheck(projectRoot: string): Promise<CheckResult> {
+  if (projectDeclaresDeploys(projectRoot))
+    return (await import('../release/deploy-drift.js')).checkDeployDrift(projectRoot);
+  return {
+    id: 'deploy_drift',
+    category: 'release',
+    status: 'passed',
+    message:
+      'no deployed environment: the project records no deploy: evidence and declares no deploy',
+    details: { environments: [] },
+    fix: null,
+  };
+}
+/**
  * Run comprehensive doctor diagnostics combining dependency checks,
  * directory checks, data file checks, gitignore checks, and environment info.
  * @task T4795
@@ -1407,6 +1448,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(mapCheckResult(checkAffectedTestScope(projectRoot)));
   // T13096: GitHub workflows but no evidence.ciSatisfies, with the block to add.
   checks.push(mapCheckResult(await checkCiSatisfies(projectRoot)));
+  // T14877: a deployed environment whose SHA trails origin/main, or is unknown.
+  checks.push(mapCheckResult(await deployDriftCheck(projectRoot)));
 
   checks.push(mapCheckResult(checkInjection(projectRoot)));
 

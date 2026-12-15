@@ -292,6 +292,11 @@
           "uniqueItems": true,
           "description": "Required successful checks for PR and CI evidence atoms. An object entry pins the check to the GitHub App (and workflow file) that must post it (T12634)."
         },
+        "deployCommands": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 },
+          "description": "Command that deploys main to each environment, keyed by environment (<provider>:<probe host>) or provider. cleo doctor names it when a deployed SHA trails origin/main (T14877)."
+        },
         "macosRegressionParent": {
           "type": "string",
           "pattern": "^T[0-9]+$",
