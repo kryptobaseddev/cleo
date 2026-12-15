@@ -190,3 +190,75 @@ export function retryDelay(retryAfter: string | null, attempt: number): number {
 
 const backoff = (attempt: number) =>
   Math.min(8_000, 250 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 100);
+
+/** Limits of {@link progressTimeoutFetch}. */
+export interface ProgressTimeout {
+  /** Abort when no body bytes move (sent or received) for this long. */
+  idleMs: number;
+  /** Abort after this long whatever the progress: the hard ceiling of one transfer. */
+  maxMs: number;
+}
+
+/**
+ * Wrap `base` so a transfer is aborted only when it stalls, not when it is merely long (T14977). The
+ * idle timer restarts on every request-body chunk `base` reads and every response-body chunk the
+ * caller reads, so a multi-GiB vault snapshot on a slow uplink keeps going while bytes move, and a
+ * dead connection still fails after `idleMs`. `maxMs` bounds the whole transfer. A `signal` the
+ * caller passes still aborts it.
+ *
+ * @param base - The fetch to wrap.
+ * @param limits - The idle timeout and the hard ceiling.
+ * @returns The wrapped fetch.
+ */
+export function progressTimeoutFetch(base: FetchLike, limits: ProgressTimeout): FetchLike {
+  return async (input, init) => {
+    const idle = new AbortController();
+    const signals = [idle.signal, AbortSignal.timeout(limits.maxMs)];
+    if (init?.signal) signals.push(init.signal);
+    const signal = AbortSignal.any(signals);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = (): void => clearTimeout(timer);
+    const arm = (): void => {
+      stop();
+      timer = setTimeout(() => {
+        idle.abort(
+          new DOMException(`no transfer progress for ${limits.idleMs} ms`, 'TimeoutError'),
+        );
+      }, limits.idleMs);
+      timer.unref?.();
+    };
+    signal.addEventListener('abort', stop, { once: true });
+    /** A pass-through that restarts the idle timer per chunk and errors when the transfer aborts. */
+    const watch = (onEnd: () => void) =>
+      new TransformStream<Uint8Array, Uint8Array>({
+        start(ctl) {
+          signal.addEventListener('abort', () => ctl.error(signal.reason), { once: true });
+        },
+        transform(chunk, ctl) {
+          arm();
+          ctl.enqueue(chunk);
+        },
+        flush: onEnd,
+      });
+    arm();
+    const body =
+      init?.body instanceof ReadableStream ? init.body.pipeThrough(watch(arm)) : init?.body;
+    let res: Response;
+    try {
+      res = await base(input, { ...init, body, signal });
+    } catch (err) {
+      stop();
+      throw err;
+    }
+    if (res.body === null) {
+      stop();
+      return res;
+    }
+    arm();
+    return new Response(res.body.pipeThrough(watch(stop)), {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    });
+  };
+}

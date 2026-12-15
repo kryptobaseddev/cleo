@@ -21,3 +21,8 @@ AEAD tag. On any failure the partly written bundle is removed, so no
 unauthenticated plaintext is left behind. Memory now stays bounded by a few
 chunks, whatever the store size; a single snapshot blob is still capped at the
 server's 5 GiB.
+
+A snapshot transfer no longer fails merely for being slow: the 10-minute limit
+on the whole upload or download is now an idle timeout (2 minutes with no bytes
+moving) under a 12-hour hard ceiling, so a multi-GiB snapshot on a slow uplink
+finishes while a stalled connection still fails promptly.

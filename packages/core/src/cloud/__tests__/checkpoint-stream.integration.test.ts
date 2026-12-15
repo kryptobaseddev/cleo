@@ -1,52 +1,62 @@
 /**
- * A vault snapshot over 2 GiB round-trips through the journal client (T14977).
+ * A vault snapshot over 4 GiB round-trips through the journal client (T14977).
  *
  * Axiom's `cleo cloud push` died with ERR_FS_FILE_TOO_LARGE: the checkpoint
  * bundle was read whole (`fs.readFileSync`), which Node caps at 2 GiB. The push
  * now seals the bundle file to a file and uploads it as a stream; the restore
  * downloads, hashes and decrypts it chunk by chunk into a file. This test pushes
- * a sparse bundle just over 2 GiB through a file-backed fake blob store, restores
- * it, and checks the bytes and that the process RSS stayed far below the bundle.
+ * a sparse bundle just over 4 GiB (past both the 2^31 and 2^32 byte marks)
+ * through the real seal, hash, upload, download, verify and decrypt code, over
+ * the vault's progress-timeout blob fetch, against a file-backed fake blob
+ * store, and checks the restored bytes and that the process RSS stayed far
+ * below the bundle.
  *
- * It needs about 5 GiB of free disk in the temp directory (the sealed upload,
- * the stored blob and the restored bundle) and skips, saying so, without it.
+ * Disk: the bundle is sparse, the fake store hard-links the sealed upload it
+ * has just read and hashed instead of writing a copy, and the restore writes
+ * into a FIFO whose reader hashes it, so the only 4 GiB written is the sealed
+ * file the push itself stages. It needs about 5 GiB free in the temp directory
+ * and skips, saying so, without it (and on Windows, which has no mkfifo).
  *
  * @task T14977
  */
 
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import type { Checkpoint, CreateCheckpointRequest } from '@cleocode/contracts/cloud';
 import { afterAll, describe, expect, it } from 'vitest';
 import { generateEd25519, randomKey } from '../crypto.js';
-import { Http } from '../http.js';
+import { Http, progressTimeoutFetch } from '../http.js';
 import { Journal } from '../journal.js';
 
 const streamId = 'project:0192f1c2-7d3e-7abc-8def-0123456789ab';
 const replicaId = '0192f1c2-7d3e-7abc-8def-0000000000a1';
 const deviceId = '0192f1c2-7d3e-4abc-8def-0000000000a0';
 
-const BUNDLE_BYTES = 2 * 1024 ** 3 + 64 * 1024 ** 2;
-const NEEDED_FREE_BYTES = 5 * 1024 ** 3 + 512 * 1024 ** 2;
+const BUNDLE_BYTES = 4 * 1024 ** 3 + 64 * 1024 ** 2;
+const NEEDED_FREE_BYTES = 5 * 1024 ** 3;
 /** A whole-file Buffer would add the bundle's size; streaming adds a few chunks. */
 const RSS_GROWTH_LIMIT = 512 * 1024 ** 2;
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'cleo-checkpoint-stream-'));
 const stat = fs.statfsSync(work);
 const freeBytes = stat.bavail * stat.bsize;
-const enoughDisk = freeBytes >= NEEDED_FREE_BYTES;
+const runnable = freeBytes >= NEEDED_FREE_BYTES && process.platform !== 'win32';
 
 afterAll(() => fs.rmSync(work, { recursive: true, force: true }));
 
-async function sha256OfFile(file: string): Promise<string> {
+async function sha256OfFile(file: string): Promise<{ sha256: string; bytes: number }> {
   const hash = createHash('sha256');
-  for await (const chunk of fs.createReadStream(file)) hash.update(chunk as Buffer);
-  return hash.digest('hex');
+  let bytes = 0;
+  for await (const chunk of fs.createReadStream(file)) {
+    hash.update(chunk as Buffer);
+    bytes += (chunk as Buffer).length;
+  }
+  return { sha256: hash.digest('hex'), bytes };
 }
 
 /** Sample RSS while `run` works; returns its result and the peak growth over the start. */
@@ -65,8 +75,12 @@ async function peakRssGrowth<T>(run: () => Promise<T>): Promise<{ value: T; grow
   }
 }
 
-/** A fake Nexus whose blob store keeps every blob as a file, never in memory. */
-function fakeNexus() {
+/**
+ * A fake Nexus whose blob store keeps every blob as a file, never in memory. An upload is read in
+ * full and hashed against the presigned sha256; the stored copy is then a hard link to the
+ * `sealedPath` the push staged (the bytes just read), so the test writes 4 GiB once, not twice.
+ */
+function fakeNexus(sealedPath: string) {
   const checkpoints: Checkpoint[] = [];
   const blobDir = path.join(work, 'blobs');
   fs.mkdirSync(blobDir);
@@ -123,10 +137,13 @@ function fakeNexus() {
     if (init?.method === 'PUT') {
       uploads.push({ contentLength: new Headers(init.headers).get('content-length') });
       if (!(init.body instanceof ReadableStream)) throw new Error('upload body is not a stream');
-      await pipeline(
-        Readable.fromWeb(init.body as WebReadableStream<Uint8Array>),
-        fs.createWriteStream(file),
-      );
+      const hash = createHash('sha256');
+      for await (const chunk of Readable.fromWeb(init.body as WebReadableStream<Uint8Array>)) {
+        hash.update(chunk as Buffer);
+      }
+      if (`https://blob.test/${hash.digest('hex')}` !== url)
+        return new Response(null, { status: 400 });
+      fs.linkSync(sealedPath, file);
       return new Response(null, { status: 200 });
     }
     const size = fs.statSync(file).size;
@@ -137,12 +154,13 @@ function fakeNexus() {
   return { http, blobFetch, uploads, blobFile };
 }
 
-describe('a vault snapshot over 2 GiB (T14977)', () => {
-  it.skipIf(!enoughDisk)(
-    `pushes and restores a ${BUNDLE_BYTES}-byte bundle as a stream with bounded RSS (skipped below ${NEEDED_FREE_BYTES} free bytes; ${freeBytes} free)`,
+describe('a vault snapshot over 4 GiB (T14977)', () => {
+  it.skipIf(!runnable)(
+    `pushes and restores a ${BUNDLE_BYTES}-byte bundle as a stream with bounded RSS (skipped below ${NEEDED_FREE_BYTES} free bytes or on Windows; ${freeBytes} free)`,
     async () => {
       const signing = generateEd25519();
-      const nexus = fakeNexus();
+      const bundlePath = path.join(work, 'snapshot.cleobundle.tar.gz');
+      const nexus = fakeNexus(`${bundlePath}.sealed`);
       const journal = new Journal({
         http: nexus.http,
         streamId,
@@ -150,16 +168,16 @@ describe('a vault snapshot over 2 GiB (T14977)', () => {
         deviceId,
         signing,
         key: randomKey(),
-        fetch: nexus.blobFetch,
+        // The vault's blob fetch: idle timeout and hard ceiling over a multi-GiB stream.
+        fetch: progressTimeoutFetch(nexus.blobFetch, { idleMs: 60_000, maxMs: 15 * 60_000 }),
       });
       const trusted = new Map([[deviceId, signing.publicKey]]);
 
-      // A sparse file: over 2 GiB of plaintext that takes no disk, with a marked tail.
-      const bundlePath = path.join(work, 'snapshot.cleobundle.tar.gz');
+      // A sparse file: over 4 GiB of plaintext that takes no disk, with a marked tail.
       fs.closeSync(fs.openSync(bundlePath, 'w'));
       fs.truncateSync(bundlePath, BUNDLE_BYTES - 4);
       fs.appendFileSync(bundlePath, 'tail');
-      expect(fs.statSync(bundlePath).size).toBeGreaterThan(2 ** 31);
+      expect(fs.statSync(bundlePath).size).toBeGreaterThan(2 ** 32);
 
       const pushed = await peakRssGrowth(() =>
         journal.pushCheckpoint({
@@ -175,14 +193,17 @@ describe('a vault snapshot over 2 GiB (T14977)', () => {
       expect(fs.statSync(nexus.blobFile(cp.blobSha256)).size).toBe(cp.sizeBytes);
       expect(pushed.growth).toBeLessThan(RSS_GROWTH_LIMIT);
 
-      const restoredPath = path.join(work, 'restored.cleobundle.tar.gz');
+      // Restore into a FIFO: the restore writes its file as usual, the reader hashes the bytes.
+      const restoredPath = path.join(work, 'restored.fifo');
+      execFileSync('mkfifo', [restoredPath]);
+      const read = sha256OfFile(restoredPath);
       const restored = await peakRssGrowth(() =>
         journal.restoreCheckpointTo(cp.checkpointId, trusted, restoredPath),
       );
       expect(restored.value.checkpoint.checkpointId).toBe(cp.checkpointId);
       expect(restored.growth).toBeLessThan(RSS_GROWTH_LIMIT);
-      expect(fs.statSync(restoredPath).size).toBe(BUNDLE_BYTES);
-      expect(await sha256OfFile(restoredPath)).toBe(await sha256OfFile(bundlePath));
+      expect(await read).toEqual(await sha256OfFile(bundlePath));
+      expect((await read).bytes).toBe(BUNDLE_BYTES);
     },
     15 * 60_000,
   );
