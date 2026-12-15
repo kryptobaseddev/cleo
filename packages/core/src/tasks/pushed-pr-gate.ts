@@ -27,6 +27,7 @@
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import { defaultPublishDeps, type PublishDeps, redactSecrets } from '../worktree/publish.js';
 
 /** Timeout for each git and gh call the gate makes, milliseconds. */
@@ -178,54 +179,69 @@ export function assessPushedPr(
       cwd,
       reason: 'gh is not installed, so no PR can be confirmed',
     };
-  const listedPrs = deps.gh(
+  // The PR's head may be the upstream name (a local task/T1 pushed as fix/T1-x),
+  // so look it up by the upstream branch, the local name, then the tip commit.
+  const upstream = git(root, ['config', '--get', `branch.${branch}.merge`])?.replace(
+    /^refs\/heads\//,
+    '',
+  );
+  const tip = git(root, ['rev-parse', '--verify', '--quiet', ref]);
+  const queries: string[][] = [...new Set([upstream, branch].filter((h): h is string => !!h))].map(
+    (head) => ['--head', head],
+  );
+  if (tip) queries.push(['--search', tip]);
+  for (const query of queries) {
+    const found = findHeldPr(deps, cwd, query, timeoutMs);
+    if (found.kind === 'error') return { status: 'unknown', branch, cwd, reason: found.reason };
+    if (found.kind === 'held')
+      return {
+        status: 'pass',
+        branch,
+        cwd,
+        reason: `${branch} is held by PR #${found.pr.number} (${found.pr.state})`,
+        pr: found.pr,
+      };
+  }
+  return { status: 'no-pr', branch, cwd, reason: `${branch} has no open or merged PR` };
+}
+
+/** One `gh pr list` lookup: the open or merged PR it finds, none, or why it failed. */
+function findHeldPr(
+  deps: Pick<PublishDeps, 'gh'>,
+  cwd: string,
+  query: string[],
+  timeoutMs: number,
+):
+  | { kind: 'held'; pr: { number: number; state: string; url: string } }
+  | { kind: 'none' }
+  | { kind: 'error'; reason: string } {
+  const listed = deps.gh(
     cwd,
-    [
-      'pr',
-      'list',
-      '--head',
-      branch,
-      '--state',
-      'all',
-      '--json',
-      'number,state,url',
-      '--limit',
-      '20',
-    ],
+    ['pr', 'list', ...query, '--state', 'all', '--json', 'number,state,url', '--limit', '20'],
     timeoutMs,
   );
-  if (listedPrs.code !== 0) {
-    const why = redactSecrets(listedPrs.stderr || listedPrs.stdout)
+  if (listed.code !== 0) {
+    const why = redactSecrets(listed.stderr || listed.stdout)
       .split('\n')[0]
       ?.trim();
     return {
-      status: 'unknown',
-      branch,
-      cwd,
-      reason: `gh pr list failed${listedPrs.code === null ? ' (timed out)' : ''}: ${why || 'no output'}`,
+      kind: 'error',
+      reason: `gh pr list failed${listed.code === null ? ' (timed out)' : ''}: ${why || 'no output'}`,
     };
   }
   let rows: { number?: number; state?: string; url?: string }[];
   try {
-    rows = JSON.parse(listedPrs.stdout || '[]') as typeof rows;
+    rows = JSON.parse(listed.stdout || '[]') as typeof rows;
   } catch {
-    return {
-      status: 'unknown',
-      branch,
-      cwd,
-      reason: 'gh pr list returned output that is not JSON',
-    };
+    return { kind: 'error', reason: 'gh pr list returned output that is not JSON' };
   }
   const held = rows.find((r) => r.state === 'OPEN' || r.state === 'MERGED');
   if (held && typeof held.number === 'number')
     return {
-      status: 'pass',
-      branch,
-      cwd,
-      reason: `${branch} is held by PR #${held.number} (${held.state})`,
+      kind: 'held',
       pr: { number: held.number, state: held.state ?? '', url: held.url ?? '' },
     };
-  return { status: 'no-pr', branch, cwd, reason: `${branch} has no open or merged PR` };
+  return { kind: 'none' };
 }
 
 /** origin's default branch as a remote-tracking ref (origin/HEAD, else origin/main or origin/master). */
@@ -273,9 +289,12 @@ export function requirePushedWithPr(
   if (found.status === 'pass' || found.status === 'not-applicable') return;
   const branch = found.branch ?? `task/${taskId}`;
   const cwd = found.cwd ?? projectRoot;
-  const push = `git -C ${cwd} push -u origin ${branch}`;
-  const publish = `cleo worktree publish ${taskId} --path ${cwd}`;
-  const prCreate = `gh pr create --head ${branch} --fill`;
+  // Quoted: CLEO worktree roots sit under `Application Support` on macOS.
+  const qCwd = shellQuote(cwd);
+  const qBranch = shellQuote(branch);
+  const push = `git -C ${qCwd} push -u origin ${qBranch}`;
+  const publish = `cleo worktree publish ${taskId} --path ${qCwd}`;
+  const prCreate = `gh pr create --head ${qBranch} --fill`;
   const details = {
     field: 'branch',
     taskId,
@@ -302,7 +321,7 @@ export function requirePushedWithPr(
       `Refusing to close ${taskId}: ${found.reason}; code is closed through a PR.`,
       {
         codeName: 'E_TASK_NO_PR',
-        fix: `Open its PR: ${prCreate} (run in ${cwd}), or ${publish}; then re-run the close.`,
+        fix: `Open its PR: ${prCreate} (run in ${qCwd}), or ${publish}; then re-run the close.`,
         details,
       },
     );
@@ -312,7 +331,7 @@ export function requirePushedWithPr(
     `Refusing to close ${taskId}: cannot confirm ${branch} is held by an open or merged PR (${found.reason}).`,
     {
       codeName: 'E_TASK_PR_UNKNOWN',
-      fix: `Check gh (gh auth status) and the network, then re-run the close; if no PR exists, open one: ${prCreate} (run in ${cwd}).`,
+      fix: `Check gh (gh auth status) and the network, then re-run the close; if no PR exists, open one: ${prCreate} (run in ${qCwd}).`,
       details,
     },
   );
