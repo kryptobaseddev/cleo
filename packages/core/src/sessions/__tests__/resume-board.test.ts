@@ -1,0 +1,275 @@
+/**
+ * `cleo resume` cold start (T14919): a fresh session that knows only the
+ * project path, on a store holding more open tasks than the briefing cap,
+ * after unrelated sessions ended, finds every workstream.
+ *
+ * @task T14919
+ */
+
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getTaskAccessor } from '../../store/data-accessor.js';
+import { getNativeTasksDb } from '../../store/sqlite.js';
+import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
+import { computeResumeBoard, computeResumeSummary } from '../resume-board.js';
+
+/** Open filler tasks past the briefing cap. */
+const FILLER = OPEN_SCOPE_TASK_CAP + 100;
+const AT = '2026-01-01T00:00:00.000Z';
+const FUTURE = '2099-01-01T00:00:00.000Z';
+const PAST = '2026-01-02T00:00:00.000Z';
+
+let root: string;
+
+/** A task row. */
+function task(id: string, overrides: Partial<Task>): Task {
+  return {
+    id,
+    title: `Work ${id}`,
+    description: `Notes for ${id}`,
+    status: 'pending',
+    priority: 'medium',
+    type: 'task',
+    parentId: null,
+    position: 1,
+    positionVersion: 0,
+    size: 'medium',
+    createdAt: AT,
+    updatedAt: AT,
+    ...overrides,
+  } as Task;
+}
+
+/** A session row. */
+function session(id: string, status: Session['status']): Session {
+  return {
+    id,
+    name: id,
+    status,
+    scope: { type: 'global' },
+    taskWork: { taskId: null, setAt: null },
+    startedAt: AT,
+    ...(status === 'ended' ? { endedAt: PAST } : {}),
+    notes: [],
+    tasksCompleted: [],
+    tasksCreated: [],
+    ...(status === 'ended' ? { handoffJson: JSON.stringify({ note: `handoff of ${id}` }) } : {}),
+  } as Session;
+}
+
+/**
+ * Epic T9000 holds one task per state class (positions past the filler), a
+ * done child and a task with evidence. Unrelated sessions have ended.
+ */
+async function seed(): Promise<void> {
+  const accessor = await getTaskAccessor(root);
+  await accessor.upsertSingleSession(session('ses_live', 'active'));
+  await accessor.upsertSingleSession(session('ses_gone', 'ended'));
+  await accessor.upsertSingleSession(session('ses_other', 'ended'));
+  const p = FILLER + 10;
+  const rows = [
+    task('T9000', { type: 'epic', title: 'Board epic', status: 'blocked', position: p }),
+    task('T9001', { parentId: 'T9000', position: p + 1 }),
+    task('T9002', { parentId: 'T9000', position: p + 2, priority: 'high' }),
+    task('T9003', {
+      parentId: 'T9000',
+      position: p + 3,
+      status: 'blocked',
+      labels: ['owner-decision'],
+      blockedBy: 'owner decision D1',
+    }),
+    task('T9005', { parentId: 'T9000', position: p + 5, priority: 'critical' }),
+    task('T9004', { parentId: 'T9000', position: p + 4, depends: ['T9005'] }),
+    task('T9006', { parentId: 'T9000', position: p + 6, status: 'done', completedAt: AT }),
+    task('T9007', {
+      parentId: 'T9000',
+      position: p + 7,
+      status: 'proposed',
+      verification: {
+        passed: false,
+        round: 1,
+        gates: { implemented: true },
+        evidence: {
+          implemented: {
+            atoms: [{ kind: 'commit', sha: 'a'.repeat(40), shortSha: 'aaaaaaa' }],
+            capturedAt: '2026-12-01T00:00:00.000Z',
+            capturedBy: 'agent-x',
+          },
+        },
+        lastAgent: null,
+        lastUpdated: null,
+        failureLog: [],
+      },
+    }),
+  ];
+  for (const row of rows) await accessor.upsertSingleTask(row);
+  const db = getNativeTasksDb(root);
+  if (!db) throw new Error('no store');
+  const claim = db.prepare(
+    `UPDATE tasks_tasks SET status = 'active', claimed_by_session = ?, claimed_by_agent = ?,
+       claimed_at = ?, lease_expires_at = ? WHERE id = ?`,
+  );
+  claim.run('ses_live', 'agent-live', AT, FUTURE, 'T9001');
+  claim.run('ses_gone', 'agent-gone', AT, PAST, 'T9002');
+  const insert = db.prepare(
+    `INSERT INTO tasks_tasks (id, title, description, status, priority, type, position, created_at, updated_at)
+     VALUES (?, ?, '', 'pending', 'medium', 'task', ?, ?, ?)`,
+  );
+  db.exec('BEGIN');
+  for (let i = 0; i < FILLER; i++) insert.run(`T${20000 + i}`, `Filler ${i}`, i + 1, AT, AT);
+  db.exec('COMMIT');
+}
+
+const queue: ResumeMergeQueue = {
+  available: true,
+  prs: [
+    {
+      number: 42,
+      headSha: 'b'.repeat(40),
+      review: 'ready',
+      action: 'merge',
+      reason: 'green',
+      tasks: ['T9001'],
+    },
+  ],
+};
+
+beforeEach(async () => {
+  vi.stubEnv('CLEO_ROOT', undefined);
+  vi.stubEnv('CLEO_DIR', undefined);
+  vi.stubEnv('CLEO_SESSION_ID', undefined);
+  vi.stubEnv('CLEO_AGENT_ID', undefined);
+  root = await mkdtemp(join(tmpdir(), 'cleo-t14919-'));
+  await mkdir(join(root, '.cleo', 'backups', 'operational'), { recursive: true });
+  await writeFile(
+    join(root, '.cleo', 'config.json'),
+    JSON.stringify({
+      enforcement: { session: { requiredForMutate: false } },
+      lifecycle: { mode: 'off' },
+      verification: { enabled: false },
+    }),
+  );
+  await seed();
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  const { closeAllDatabases } = await import('../../store/sqlite.js');
+  await closeAllDatabases().catch(() => undefined);
+  await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+});
+
+describe('cleo resume cold start past the briefing cap (T14919)', () => {
+  it('counts and classifies every open task, uncapped', async () => {
+    const summary = await computeResumeSummary(root);
+    const openTotal = Object.values(summary.open).reduce((sum, n) => sum + n, 0);
+    // Filler + the epic and its 6 open children: more than the 2,000-row cap.
+    expect(openTotal).toBe(FILLER + 7);
+    expect(summary.totals.all).toBe(FILLER + 8);
+    expect(summary.totals.done).toBe(1);
+    expect(summary.open).toMatchObject({
+      active: 1,
+      paused: 1,
+      'waiting-on-owner': 1,
+      blocked: 2,
+      proposed: 1,
+    });
+    expect(summary.respawn).toEqual(['T9002']);
+    expect(summary.waitingOnOwner).toEqual(['T9003']);
+    // Highest priority first, though it lies past the cap by position.
+    expect(summary.ready[0]).toBe('T9005');
+    expect(summary.next).toBe('cleo resume');
+  });
+
+  it('lists each workstream with its evidence, PR head, blocker and spawn command', async () => {
+    const board = await computeResumeBoard(root, { readMergeQueue: async () => queue });
+    const byId = new Map(board.tasks.items.map((item) => [item.id, item]));
+    // Board order: active, paused, waiting-on-owner, blocked come before the filler.
+    expect(board.tasks.items.slice(0, 5).map((item) => item.id)).toEqual([
+      'T9001',
+      'T9002',
+      'T9003',
+      'T9000',
+      'T9004',
+    ]);
+    expect(board.tasks.coverage).toMatchObject({
+      matched: FILLER + 7,
+      returned: 50,
+      offset: 0,
+      limit: 50,
+      truncated: true,
+    });
+    expect(byId.get('T9001')).toMatchObject({
+      stateClass: 'active',
+      epicId: 'T9000',
+      claim: { agentId: 'agent-live', live: true },
+      pr: { number: 42, headSha: 'b'.repeat(40), review: 'ready' },
+      spawn: null,
+    });
+    expect(byId.get('T9002')).toMatchObject({
+      stateClass: 'paused',
+      spawn: 'cleo orchestrate spawn T9002',
+    });
+    expect(byId.get('T9003')).toMatchObject({
+      stateClass: 'waiting-on-owner',
+      waitingOnOwner: true,
+      blockedReason: 'owner decision D1',
+    });
+    expect(byId.get('T9004')).toMatchObject({
+      stateClass: 'blocked',
+      blockingDependencies: ['T9005'],
+    });
+    expect(board.respawn).toEqual([
+      {
+        taskId: 'T9002',
+        agentId: 'agent-gone',
+        sessionId: 'ses_gone',
+        reason: 'lease-expired',
+        spawn: 'cleo orchestrate spawn T9002',
+      },
+    ]);
+    expect(board.spawnCommands[0]).toBe('cleo orchestrate spawn T9002');
+    expect(board.spawnCommands[1]).toBe('cleo orchestrate spawn T9005');
+    expect(board.mergeQueue.prs[0]?.tasks).toEqual(['T9001']);
+    const epic = board.epics.items.find((item) => item.epicId === 'T9000');
+    expect(epic).toMatchObject({ title: 'Board epic', finished: 1 });
+    expect(epic?.open).toMatchObject({ active: 1, paused: 1, blocked: 1, ready: 1, proposed: 1 });
+    expect(board.continuity.map((note) => note.note)).toContain('handoff of ses_gone');
+  });
+
+  it('pages one state class and reads the evidence of the page', async () => {
+    const proposed = await computeResumeBoard(root, { state: 'proposed', prs: false });
+    expect(proposed.tasks.coverage).toMatchObject({ matched: 1, returned: 1, truncated: false });
+    expect(proposed.tasks.items[0]?.lastEvidence).toEqual({
+      gate: 'implemented',
+      capturedAt: '2026-12-01T00:00:00.000Z',
+      capturedBy: 'agent-x',
+      atoms: ['commit:aaaaaaa'],
+    });
+    expect(proposed.mergeQueue).toMatchObject({ available: false });
+
+    const ready = await computeResumeBoard(root, {
+      state: 'ready',
+      limit: 10,
+      offset: 2000,
+      prs: false,
+    });
+    expect(ready.tasks.coverage).toMatchObject({
+      matched: FILLER + 1,
+      returned: 10,
+      offset: 2000,
+      truncated: true,
+    });
+  });
+
+  it('carries the summary in the ordinary briefing', async () => {
+    const { computeBriefing } = await import('../briefing.js');
+    const briefing = await computeBriefing(root, {});
+    expect(briefing.taskCap?.cap).toBe(OPEN_SCOPE_TASK_CAP);
+    expect(briefing.resume?.open.ready).toBe(FILLER + 1);
+    expect(briefing.resume?.respawn).toEqual(['T9002']);
+  });
+});

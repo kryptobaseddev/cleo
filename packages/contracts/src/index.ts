@@ -2502,6 +2502,24 @@ export type {
   TaskRefPriority,
   TaskSummary,
 } from './results.js';
+export type {
+  ResumeBackgroundJob,
+  ResumeBoard,
+  ResumeBranch,
+  ResumeClaim,
+  ResumeCoverage,
+  ResumeEpicRollup,
+  ResumeEvidence,
+  ResumeMergeQueue,
+  ResumeOwnerItem,
+  ResumePr,
+  ResumeRespawn,
+  ResumeSessionNote,
+  ResumeStateClass,
+  ResumeStateCounts,
+  ResumeSummary,
+  ResumeTask,
+} from './resume.js';
 // === Row Identity Types (T12341 — uid merge keys) ===
 export type {
   RowIdentityKind,

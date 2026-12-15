@@ -1153,6 +1153,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/restore.js')).restoreCommand as CommandDef,
   },
   {
+    exportName: 'resumeCommand',
+    name: 'resume',
+    description:
+      'Whole project board: every open task by state with evidence, branch/PR head and blockers; ',
+    load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
+  },
+  {
     exportName: 'revertCommand',
     name: 'revert',
     description: 'Owner kill-switch: squash-revert all sentient merge commits from a receipt ID',
