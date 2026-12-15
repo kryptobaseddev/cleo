@@ -1,5 +1,28 @@
 # Changelog
 
+## [2026.12.7] (2026-12-15)
+
+### Added
+
+- cleo session start takes --note, and --scope and --name become optional (global, then the agent handle). _(provenance: [T14864](https://github.com/kryptobaseddev/cleo/search?q=T14864&type=commits))_
+- cleo sync disable turns the saved sync flags off persistently; cleo sync enable push turns them back on _(provenance: [T14905](https://github.com/kryptobaseddev/cleo/search?q=T14905&type=commits))_
+
+### Changed
+
+- Session docs match the optional --scope and --name defaults of cleo session start _(provenance: [T14864](https://github.com/kryptobaseddev/cleo/search?q=T14864&type=commits))_
+
+### Fixed
+
+- A task that reaches review with no recorded author gets one automatically from the PR commit trailers, the branch owner, or the session that requested review _(provenance: [T14814](https://github.com/kryptobaseddev/cleo/search?q=T14814&type=commits), [T14887](https://github.com/kryptobaseddev/cleo/search?q=T14887&type=commits))_
+- CI unit shards that hang are killed after 10 silent minutes with the hung test file named, instead of running to the 55-minute job timeout and losing the log _(provenance: [T14902](https://github.com/kryptobaseddev/cleo/search?q=T14902&type=commits))_
+- the confusables table test regenerates it from the vendored UTS 39 source and compares byte for byte; generate-confusables.mjs is in the CI code filter _(provenance: [T14885](https://github.com/kryptobaseddev/cleo/search?q=T14885&type=commits))_
+- core dist budget 47 MB: main measured 46.02 MB after the UTS #39 table, a legitimate 50 KB of growth; the .js.map files are the next shrink _(provenance: [T14910](https://github.com/kryptobaseddev/cleo/search?q=T14910&type=commits))_
+- Review identity folding uses the generated UTS _(provenance: [T14885](https://github.com/kryptobaseddev/cleo/search?q=T14885&type=commits))_
+- A review verdict carries forward to a new PR head when the PR's net diff is unchanged (a push that only merges main in) _(provenance: [T14908](https://github.com/kryptobaseddev/cleo/search?q=T14908&type=commits))_
+- the remaining bare process-group kills (suite reaper, stop dispatch, hook runner, census, spawn wrapper, tool cache) go through the safe-signal guard, and a test fails on any new bare one _(provenance: [T14909](https://github.com/kryptobaseddev/cleo/search?q=T14909&type=commits))_
+- every process-group kill goes through one guard that refuses 0, 1, itself and its own group: bounded git and provider verification join worker cleanup _(provenance: [T14907](https://github.com/kryptobaseddev/cleo/search?q=T14907&type=commits))_
+- cloud restore prints the cd hint when a project lands in another directory _(provenance: [T14901](https://github.com/kryptobaseddev/cleo/search?q=T14901&type=commits))_
+
 ## [2026.12.6] (2026-12-14)
 
 ### Added
