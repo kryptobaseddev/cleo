@@ -83,7 +83,7 @@ const report = (over: Partial<RepeatReport> = {}): RepeatReport => ({
 const resolve = (
   run: CiRunRecord = record(),
   rep: RepeatReport | null = report(),
-  opts: { changedPaths?: string[]; criteriaTexts?: string[] } = {},
+  opts: { changedPaths?: string[]; criteriaTexts?: string[]; jobs?: Array<string | null> } = {},
 ) =>
   resolveCiRunEvidenceAtom(RUN_ID, roots(), {
     taskId: 'T13047',
@@ -91,6 +91,7 @@ const resolve = (
     criteriaTexts: opts.criteriaTexts ?? [],
     fetchRun: () => run,
     fetchReport: () => rep,
+    fetchJobConclusions: () => opts.jobs ?? ['success'],
   });
 
 /** A code task whose change is `files`, with no criteria to link. */
@@ -301,6 +302,17 @@ describe('ci-run: a green main push run of a changed workflow (T14927)', () => {
   it('refuses a push run of a workflow the task did not change', async () => {
     const r = await resolve(push(), null, { changedPaths: [OTHER] });
     expect(!r.ok && r.reason).toMatch(/deploy\.yml, which T13047 did not change/);
+  });
+
+  it('L1: refuses a push run whose every job was skipped, or that has no jobs', async () => {
+    const skipped = await resolve(push(), null, {
+      changedPaths: [WORKFLOW],
+      jobs: ['skipped', 'skipped'],
+    });
+    expect(!skipped.ok && skipped.codeName).toBe('E_EVIDENCE_INSUFFICIENT');
+    expect(!skipped.ok && skipped.reason).toMatch(/ran no job .*concluded skipped/);
+    const none = await resolve(push(), null, { changedPaths: [WORKFLOW], jobs: [] });
+    expect(!none.ok && none.reason).toMatch(/it has no jobs/);
   });
 
   it('refuses a red push run, or one off the default branch', async () => {

@@ -386,7 +386,10 @@ describe('a migration dry-run receipt (T14927)', () => {
     kind: 'migration-dry-run',
     command: ['pnpm', 'drizzle-kit', 'migrate', '--dry-run'],
     exitCode: 0,
-    migrations: ['db/migrations/0001_a.sql', 'db/migrations/0002_b.sql'],
+    migrations: [
+      { path: 'db/migrations/0001_a.sql', sha256: 'a'.repeat(64) },
+      { path: 'db/migrations/0002_b.sql', sha256: 'b'.repeat(64) },
+    ],
     startTime,
   };
 
@@ -408,5 +411,16 @@ describe('a migration dry-run receipt (T14927)', () => {
     expect(failed !== null && !failed.ok && failed.codeName).toBe('E_EVIDENCE_TESTS_FAILED');
     const empty = readTestReport(JSON.stringify({ ...receipt, migrations: [] }));
     expect(empty !== null && !empty.ok && empty.reason).toMatch(/needs "migrations"/);
+    const unhashed = readTestReport(
+      JSON.stringify({ ...receipt, migrations: ['db/migrations/0001_a.sql'] }),
+    );
+    expect(unhashed !== null && !unhashed.ok && unhashed.reason).toMatch(/"sha256"/);
+    // M1: a receipt of a command that is not a migration dry-run is not evidence.
+    for (const command of [['true'], ['pnpm', 'drizzle-kit', 'migrate']]) {
+      const read = readTestReport(JSON.stringify({ ...receipt, command }));
+      expect(read !== null && !read.ok && read.reason, command.join(' ')).toMatch(
+        /is not a migration dry-run/,
+      );
+    }
   });
 });

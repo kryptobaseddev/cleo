@@ -44,8 +44,8 @@ export type AdaptedTestRun = {
   readonly numFailedTests: number;
   readonly numPendingTests: number;
   readonly numTodoTests: number;
-  /** A migration dry-run receipt's migrations, root-relative (T14927); absent for test reports. */
-  readonly migrations?: readonly string[];
+  /** A migration dry-run receipt's migrations and their content hashes (T14927); absent for test reports. */
+  readonly migrations?: readonly MigrationDryRunEntry[];
 };
 
 /** An adapted report that cannot stand as test-run evidence, and why. */
@@ -296,6 +296,35 @@ export function junitTestRun(text: string): AdaptedTestRun | AdaptedTestRunRefus
 /** The `kind` a migration dry-run receipt states (T14927). */
 export const MIGRATION_DRY_RUN_KIND = 'migration-dry-run';
 
+/** One migration a dry-run receipt applied: its path and the sha256 of the bytes it ran (T14927). */
+export interface MigrationDryRunEntry {
+  /** Root-relative (or absolute) path of the migration file. */
+  readonly path: string;
+  /** Lowercase hex sha256 of the file's content when the dry-run applied it. */
+  readonly sha256: string;
+}
+
+/** A word naming a migration tool or verb (`migrate`, `migration:run`, `prisma migrate`, …). */
+const MIGRATION_WORD = /migrat/i;
+
+/** A dry-run switch (`--dry-run`, `--dryRun`, `dry-run`, `--dry_run=true`). */
+const DRY_RUN_WORD = /^(?:--?)?dry[-_]?run(?:=true)?$/i;
+
+/**
+ * Whether `command` is a migration dry-run (T14927): a word naming a migration
+ * tool or verb ({@link MIGRATION_WORD}) and a dry-run switch
+ * ({@link DRY_RUN_WORD}). A receipt of any other command (`true`, a build) is
+ * not evidence that the migrations apply.
+ *
+ * @param command - The receipt's argv.
+ * @returns True when it reads as a migration dry-run.
+ * @task T14927
+ */
+export function isMigrationDryRunCommand(command: readonly string[]): boolean {
+  const words = command.flatMap((w) => w.split(/\s+/)).filter(Boolean);
+  return words.some((w) => MIGRATION_WORD.test(w)) && words.some((w) => DRY_RUN_WORD.test(w));
+}
+
 /**
  * Read a migration dry-run receipt (T14927): a recorded run of the project's
  * migration tool in dry-run mode, which applies the pending migrations to a
@@ -306,9 +335,11 @@ export const MIGRATION_DRY_RUN_KIND = 'migration-dry-run';
  * {@link MIGRATION_DRY_RUN_KIND}).
  *
  * Shape: `{"kind":"migration-dry-run","command":[...],"exitCode":0,
- * "migrations":["db/migrations/0012_add_x.sql"],"startTime":<epoch ms>}`.
- * Each migration it applied counts as one passing test; a non-zero exit
- * refuses it.
+ * "migrations":[{"path":"db/migrations/0012_add_x.sql","sha256":"<hex>"}],
+ * "startTime":<epoch ms>}`. The command must be a migration dry-run
+ * ({@link isMigrationDryRunCommand}); each migration carries the sha256 of the
+ * bytes it applied, which the binding compares with the file on disk. Each
+ * migration counts as one passing test; a non-zero exit refuses it.
  *
  * @param parsed - The parsed JSON value.
  * @returns The adapted receipt, a refusal, or null when it is not a migration receipt.
@@ -325,6 +356,11 @@ export function migrationDryRunTestRun(
   const { command, exitCode, migrations, startTime } = parsed;
   if (!Array.isArray(command) || command.length === 0 || command.some((w) => typeof w !== 'string'))
     return invalid('needs "command", the argv that ran, as a non-empty array of strings');
+  if (!isMigrationDryRunCommand(command as string[]))
+    return invalid(
+      `command \`${(command as string[]).join(' ')}\` is not a migration dry-run: it must name the ` +
+        "project's migration tool or verb (migrate, migration:run, …) and a dry-run switch (--dry-run)",
+    );
   if (typeof exitCode !== 'number' || !Number.isInteger(exitCode))
     return invalid('needs "exitCode", the integer exit code of the run');
   if (exitCode !== 0)
@@ -332,17 +368,22 @@ export function migrationDryRunTestRun(
       refusal: `the migration dry-run exited ${exitCode}`,
       codeName: 'E_EVIDENCE_TESTS_FAILED',
     };
-  if (
-    !Array.isArray(migrations) ||
-    migrations.length === 0 ||
-    migrations.some((m) => typeof m !== 'string' || m.trim() === '')
-  )
+  const entry = (m: unknown): m is MigrationDryRunEntry =>
+    isRecord(m) &&
+    typeof m.path === 'string' &&
+    m.path.trim() !== '' &&
+    typeof m.sha256 === 'string' &&
+    /^[0-9a-f]{64}$/.test(m.sha256);
+  if (!Array.isArray(migrations) || migrations.length === 0 || !migrations.every(entry))
     return invalid(
-      'needs "migrations", the migration files the run applied, as a non-empty array of paths',
+      'needs "migrations", the migration files the run applied, as a non-empty array of ' +
+        '{"path":"<file>","sha256":"<hex sha256 of its content>"}',
     );
   if (startTime !== undefined && !(typeof startTime === 'number' && Number.isFinite(startTime)))
     return invalid('states a "startTime" that is not epoch milliseconds');
-  const applied = [...new Set(migrations as string[])];
+  const applied = [...new Map(migrations.map((m) => [m.path, m])).values()].map(
+    ({ path, sha256 }) => ({ path, sha256 }),
+  );
   return {
     ...(typeof startTime === 'number' ? { startTime } : {}),
     numTotalTests: applied.length,

@@ -139,7 +139,8 @@ cleo verify T### --gate testsPassed --evidence "ci:1234;ci-run:40812345678;satis
 A workflow-only change (every changed path a `.github/workflows/*.yml` file)
 has no test to repeat (T14927). Record the green `push` run, on the default
 branch, of each workflow it changed: those runs satisfy `testsPassed` on their
-own. The run must contain the implemented commit.
+own. The run must contain the implemented commit, and at least one of its jobs
+must have run (a run whose every job was skipped is refused).
 
 ```bash
 cleo verify T### --gate testsPassed --evidence "ci-run:40812345679;satisfies:T####AC1"
@@ -169,11 +170,16 @@ node:test's TAP output names no test files, so it cannot cover a change's
 packages; record `node --test --test-reporter=junit` output instead, which
 names each test's file (T14927).
 
-A migration-only change (every changed path in a `migrations/`, `migration/`
-or `migrate/` directory) has no test file to run. Record a migration dry-run
-receipt as `test-run:` instead (T14927); it must name every changed migration
-(a `meta/` directory's journal and snapshots aside) and exit 0:
-`{"kind":"migration-dry-run","command":["pnpm","drizzle-kit","migrate","--dry-run"],"exitCode":0,"migrations":["db/migrations/0012_add_x.sql"],"startTime":<epoch ms>}`.
+A change to migration artifacts only (`.sql` files under a `migrations/`,
+`migration/`, `migrate/` or `drizzle*` directory, plus drizzle's `meta/` and
+`snapshot.json` bookkeeping) has no test file to run. Record a migration
+dry-run receipt as `test-run:` instead (T14927). Its command must be the
+migration tool's dry-run (a migrate word and `--dry-run`), it must exit 0, and
+it must name every changed `.sql` with the sha256 of the bytes it applied:
+`{"kind":"migration-dry-run","command":["pnpm","drizzle-kit","migrate","--dry-run"],"exitCode":0,"migrations":[{"path":"db/migrations/0012_add_x.sql","sha256":"<hex>"}],"startTime":<epoch ms>}`.
+Source code in such a directory (`src/migration/*.ts`) is not an artifact, and
+a change that also touches other paths needs a `test-run:` report or
+`tool:test-affected` covering the whole change instead.
 
 For example, `{"total":43,"passed":42,"failed":0,"skipped":1}`. Every count
 must be a non-negative integer, and passed + failed + skipped/todo must equal

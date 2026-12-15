@@ -7,6 +7,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
@@ -1208,8 +1209,18 @@ describe('a migration dry-run receipt speaks for a migration-only change (T14927
   });
   afterEach(() => rmSync(`${root}-origin.git`, { recursive: true, force: true }));
 
-  /** A receipt of a dry-run that applied `migrations` and exited `exitCode`. */
-  function receipt(migrations: string[], exitCode = 0): string {
+  /** The sha256 of a file under `root`, as a dry-run receipt records it. */
+  const sha = (path: string): string =>
+    createHash('sha256')
+      .update(readFileSync(join(root, path)))
+      .digest('hex');
+
+  /** A receipt of a dry-run that applied `migrations` (with their current hashes) and exited `exitCode`. */
+  function receipt(
+    migrations: string[],
+    exitCode = 0,
+    hashes: Record<string, string> = {},
+  ): string {
     mkdirSync(join(root, 'reports'), { recursive: true });
     const path = join(root, 'reports', 'migrate.json');
     writeFileSync(
@@ -1218,7 +1229,7 @@ describe('a migration dry-run receipt speaks for a migration-only change (T14927
         kind: 'migration-dry-run',
         command: ['pnpm', 'drizzle-kit', 'migrate', '--dry-run'],
         exitCode,
-        migrations,
+        migrations: migrations.map((path) => ({ path, sha256: hashes[path] ?? sha(path) })),
         startTime: Date.now() + 5_000,
       }),
     );
@@ -1232,6 +1243,7 @@ describe('a migration dry-run receipt speaks for a migration-only change (T14927
   });
 
   it('refuses a receipt that does not name the changed migration', async () => {
+    writeFileSync(join(root, 'packages/a/migrations/0001_init.sql'), 'CREATE TABLE t (id INT);\n');
     const r = await validateAtom(
       { kind: 'test-run', path: receipt(['packages/a/migrations/0001_init.sql']) },
       root,
@@ -1246,8 +1258,39 @@ describe('a migration dry-run receipt speaks for a migration-only change (T14927
     git(root, ['commit', '-q', '-am', 'T3: and code']);
     const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION]) }, root);
     expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
-      /speaks only for a migration-only change.*packages\/a\/src\/index\.ts/,
+      /speaks only for a change to migration artifacts.*packages\/a\/src\/index\.ts.*covers the whole change/,
     );
+  });
+
+  it('H1: refuses source code in a migration directory (src/migration/*.ts)', async () => {
+    mkdirSync(join(root, 'packages', 'a', 'src', 'migration'), { recursive: true });
+    writeFileSync(join(root, 'packages', 'a', 'src', 'migration', 'bootstrap.ts'), 'export {};\n');
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'T3: store bootstrapping']);
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION]) }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /migration artifacts.*packages\/a\/src\/migration\/bootstrap\.ts/,
+    );
+  });
+
+  it('M1: refuses a receipt whose recorded hash is not the migration on disk', async () => {
+    const r = await validateAtom(
+      { kind: 'test-run', path: receipt([MIGRATION], 0, { [MIGRATION]: 'c'.repeat(64) }) },
+      root,
+    );
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /recorded sha256 cccccccccccc for packages\/a\/migrations\/0002_add_x\.sql, but the file now has other content/,
+    );
+  });
+
+  it('M1: refuses a receipt of a command that is not a migration dry-run', async () => {
+    const path = receipt([MIGRATION]);
+    writeFileSync(
+      path,
+      JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf-8')), command: ['true'] }),
+    );
+    const r = await validateAtom({ kind: 'test-run', path }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(/`true` is not a migration dry-run/);
   });
 
   it('refuses a dry-run that exited non-zero', async () => {

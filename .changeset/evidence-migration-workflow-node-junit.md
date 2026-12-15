@@ -9,14 +9,17 @@ Changes with no test file of their own needed an owner override for
 `testsPassed`. Three evidence routes now cover them:
 
 - **Migration-only change.** `test-run:` accepts a migration dry-run receipt:
-  `{"kind":"migration-dry-run","command":[...],"exitCode":0,"migrations":[...],"startTime":<epoch ms>}`.
-  It stands only when every changed path lies in a `migrations/`,
-  `migration/` or `migrate/` directory and the receipt names every changed
-  migration. A `meta/` journal or snapshot does not need to be named. It is
-  bound to the change like any other report: it must be fresh, and its tree
-  identity is re-checked at `cleo complete`.
+  `{"kind":"migration-dry-run","command":["<tool>","migrate","--dry-run"],"exitCode":0,"migrations":[{"path":"…sql","sha256":"<hex>"}],"startTime":<epoch ms>}`.
+  It stands only when every changed path is a migration artifact (a `.sql`
+  file under a `migrations/`, `migration/`, `migrate/` or `drizzle*`
+  directory, or drizzle's `meta/` and `snapshot.json` bookkeeping; source code
+  in such a directory is not one). Its command must be a migration dry-run, and
+  it must name every changed `.sql` with the sha256 of the bytes it applied,
+  which must match the file on disk. It is also bound like any other report: it
+  must be fresh, and its tree identity is re-checked at `cleo complete`.
 - **Workflow-only change.** `ci-run:<runId>` accepts a green `push` run, on the
-  default branch, of a workflow the task changed. Push runs of every changed
+  default branch, of a workflow the task changed, in which at least one job
+  ran. Push runs of every changed
   workflow satisfy `testsPassed` on their own. A repeat-run `ci-run:` still
   never does.
 - **node:test.** Output from `node --test --test-reporter=junit` is read

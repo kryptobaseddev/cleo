@@ -88,6 +88,11 @@ export interface ResolveCiRunOptions {
   readonly fetchRun?: (runId: number, cwd: string) => CiRunRecord | null;
   /** The run's uploaded report; defaults to `gh run download`. */
   readonly fetchReport?: (runId: number, cwd: string) => RepeatReport | null;
+  /**
+   * The conclusions of the jobs of the run's latest attempt, for a push run
+   * (T14927); defaults to `gh api …/actions/runs/<id>/jobs`. Null when unreadable.
+   */
+  readonly fetchJobConclusions?: (runId: number, cwd: string) => Array<string | null> | null;
 }
 
 /** A refusal. */
@@ -165,7 +170,7 @@ export async function resolveCiRunEvidenceAtom(
       codeName: 'E_EVIDENCE_INVALID',
     };
   if (record.event === 'push' && workflowOf(record) !== REPEAT_RUN_WORKFLOW)
-    return pushRunAtom(runId, record, options);
+    return pushRunAtom(runId, record, options, cwd);
   const refused = runRefusal(runId, record);
   if (refused) return refused;
   const title = TITLE.exec(record.displayTitle);
@@ -246,6 +251,7 @@ function pushRunAtom(
   runId: number,
   record: CiRunRecord,
   options: ResolveCiRunOptions,
+  cwd: string,
 ): { ok: true; atom: CiRunEvidenceAtom } | CiRunRefusal {
   const workflow = workflowOf(record);
   const changed = options.changedPaths.map((p) => p.replace(/^\.\//, ''));
@@ -272,6 +278,23 @@ function pushRunAtom(
     };
   const refused = runRefusal(runId, record, { workflow, event: 'push' });
   if (refused) return refused;
+  // A run whose every job was skipped (an `if:` or a paths filter) concludes
+  // success while running nothing.
+  const jobs = (options.fetchJobConclusions ?? defaultFetchJobConclusions)(runId, cwd);
+  if (jobs === null)
+    return {
+      ok: false,
+      reason: `ci-run:${runId}'s jobs cannot be read from GitHub (gh api actions/runs/${runId}/jobs failed)`,
+      codeName: 'E_EVIDENCE_INVALID',
+    };
+  if (!jobs.includes('success'))
+    return {
+      ok: false,
+      reason:
+        `ci-run:${runId} ran no job of ${workflow} (${jobs.length === 0 ? 'it has no jobs' : `its ${jobs.length} job(s) concluded ${[...new Set(jobs.map((j) => j ?? 'with no conclusion'))].join(', ')}`}), ` +
+        "so it tested nothing. Record a push run in which the workflow's jobs ran.",
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+    };
   return {
     ok: true,
     atom: {
@@ -361,6 +384,19 @@ function defaultFetchRun(runId: number, cwd: string): CiRunRecord | null {
     displayTitle: str(run.display_title),
     defaultBranch: str(repository?.default_branch),
   };
+}
+
+/** Default {@link ResolveCiRunOptions.fetchJobConclusions}: the latest attempt's jobs. */
+function defaultFetchJobConclusions(runId: number, cwd: string): Array<string | null> | null {
+  const body = ghJson(
+    ['api', `repos/{owner}/{repo}/actions/runs/${runId}/jobs?filter=latest&per_page=100`],
+    cwd,
+  ) as { jobs?: unknown } | null;
+  if (body === null || typeof body !== 'object' || !Array.isArray(body.jobs)) return null;
+  return body.jobs.map((job: unknown) => {
+    const conclusion = (job ?? {}) as { conclusion?: unknown };
+    return typeof conclusion.conclusion === 'string' ? conclusion.conclusion : null;
+  });
 }
 
 /** Default {@link ResolveCiRunOptions.fetchReport}: `gh run download <id> -n repeat-report`. */
