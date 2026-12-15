@@ -19,6 +19,10 @@
  *   per routine open PR head that lacks verdicts, with the brief to hand the
  *   reviewer agent; lead-reserved PRs are listed, never dispatched. Counted
  *   reviewers are refused until the owner sets `review.workers.counted`.
+ * - `link <pr> --task <ids>` (T14922): record the PR on each task with its head and CI state,
+ *   read from gh. `refresh [--task <ids>]` re-reads every linked PR and records what changed;
+ *   `links [--task <ids>]` shows them with their verdicts, each flagged stale when it was
+ *   recorded on a head other than the PR's current head.
  *
  * Thin glue over `@cleocode/core/tasks/review-verdict.js`.
  *
@@ -27,6 +31,7 @@
 
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import { ensureTaskAuthor } from '@cleocode/core/tasks/auto-author.js';
+import { linkedPrsFor, linkTaskPr, refreshPrLinks } from '@cleocode/core/tasks/pr-link.js';
 import { approvePr } from '@cleocode/core/tasks/review-approve.js';
 import { runReviewDispatch } from '@cleocode/core/tasks/review-dispatch.js';
 import { namedReviewersFor, recordReviewRequest } from '@cleocode/core/tasks/review-request.js';
@@ -303,12 +308,75 @@ const dispatchCommand = defineCommand({
   },
 });
 
+/** Comma-separated task ids, or undefined when none were given. */
+function taskList(raw: unknown): string[] | undefined {
+  const ids = String(raw ?? '')
+    .split(',')
+    .map((t) => t.trim())
+    .filter((t) => t !== '');
+  return ids.length > 0 ? ids : undefined;
+}
+
+const linkCommand = defineCommand({
+  meta: {
+    name: 'link',
+    description:
+      'Link a PR to tasks: record its number, head and CI state on each task, read from gh (T14922)',
+  },
+  args: {
+    pr: prArg,
+    task: { type: 'string', description: 'Task ids, comma-separated', required: true },
+  },
+  async run({ args }) {
+    const pr = prOf(args.pr);
+    if (pr === null) return invalid('PR must be a positive number');
+    const taskIds = taskList(args.task);
+    if (taskIds === undefined) return invalid('--task needs at least one task id');
+    const root = getProjectRoot();
+    for (const taskId of taskIds) await linkTaskPr(root, { taskId, prNumber: pr });
+    cliOutput(
+      { prNumber: pr, linked: await linkedPrsFor(root, taskIds) },
+      { command: 'review', operation: 'review.link' },
+    );
+  },
+});
+
+const refreshCommand = defineCommand({
+  meta: {
+    name: 'refresh',
+    description:
+      'Re-read every linked PR from gh (of --task, else of every task) and record a changed head, state or CI state (T14922)',
+  },
+  args: { task: { type: 'string', description: 'Task ids, comma-separated (default: all)' } },
+  async run({ args }) {
+    const refreshed = await refreshPrLinks(getProjectRoot(), taskList(args.task));
+    cliOutput({ refreshed }, { command: 'review', operation: 'review.refresh' });
+    if (refreshed.some((r) => r.error !== undefined)) process.exitCode = 1;
+  },
+});
+
+const linksCommand = defineCommand({
+  meta: {
+    name: 'links',
+    description:
+      'Show the PRs linked to tasks with head, CI state and review verdicts; a verdict on another head is flagged stale (T14922)',
+  },
+  args: { task: { type: 'string', description: 'Task ids, comma-separated (default: all)' } },
+  async run({ args }) {
+    const links = await linkedPrsFor(getProjectRoot(), taskList(args.task));
+    cliOutput(
+      { links, staleVerdictCount: links.reduce((n, l) => n + l.staleVerdictCount, 0) },
+      { command: 'review', operation: 'review.links' },
+    );
+  },
+});
+
 /** `cleo review` root command. */
 export const reviewCommand = defineCommand({
   meta: {
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | request | dispatch)',
+      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | request | dispatch | link | refresh | links)',
   },
   subCommands: {
     packet: packetCommand,
@@ -317,5 +385,8 @@ export const reviewCommand = defineCommand({
     check: checkCommand,
     request: requestCommand,
     dispatch: dispatchCommand,
+    link: linkCommand,
+    refresh: refreshCommand,
+    links: linksCommand,
   },
 });
