@@ -27,6 +27,7 @@ import { CLOSURE_WAIVER_GATES, CLOSURE_WAIVER_MIN_REASON } from '@cleocode/contr
 import { CleoError } from '../errors.js';
 import { getProjectRoot } from '../paths.js';
 import type { DataAccessor } from '../store/data-accessor.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { taskVersion } from '../store/task-version.js';
 
 /** Task audit-log action for a recorded waiver. */
@@ -148,7 +149,7 @@ export async function recordClosureWaiver(
     );
   }
 
-  const recordedBy = input.recordedBy ?? process.env['CLEO_AGENT_ID'] ?? 'cleo';
+  const recordedBy = input.recordedBy ?? resolveAuditActor();
   if (approvedBy.toLowerCase() === recordedBy.trim().toLowerCase()) {
     // @sync-invariant none:input-shape a waiver is refused before anything is written
     throw refuse(

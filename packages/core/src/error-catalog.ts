@@ -356,7 +356,7 @@ export const ERROR_CATALOG: ReadonlyMap<number, ErrorDefinition> = new Map<numbe
         428,
         true,
         'E_SESSION_UNBOUND',
-        "Bind a session: run 'cleo session start --scope global --name \"<name>\"', 'cleo session resume <id>', or set CLEO_SESSION_ID=<id>.",
+        "Bind a session: run 'cleo session start --scope global --name \"<name>\"' or 'cleo session resume <id>' (from a linked worktree it binds the worktree); else set CLEO_SESSION_ID=<id>.",
       ),
     ],
     [
@@ -370,7 +370,7 @@ export const ERROR_CATALOG: ReadonlyMap<number, ErrorDefinition> = new Map<numbe
         true,
         // @sync-invariant none:input-shape catalog entry for a refusal decided from the caller's identity before any write
         'E_SESSION_AMBIGUOUS',
-        'Name the calling agent: export CLEO_AGENT_ID=<your agent name> (or CLEO_SESSION_ID=<your session id>), then retry.',
+        'Run cleo from your own linked worktree after cleo session start there, or name the calling agent: export CLEO_AGENT_ID=<your agent name> (or CLEO_SESSION_ID=<your session id>), then retry.',
       ),
     ],
     [

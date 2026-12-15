@@ -37,7 +37,7 @@ import {
   sessionsHeldByBindings,
   unbindSessionTerminals,
 } from '../store/session-store.js';
-import { runWithWriteActorOp } from '../store/sync/write-actor.js';
+import { resolveAuditActor, runWithWriteActorOp } from '../store/sync/write-actor.js';
 import { sessionsHoldingLiveClaims } from '../task-work/claims.js';
 import type { AgentSessionHandle } from './agent-session-adapter.js';
 import { closeAgentSession, openAgentSession } from './agent-session-adapter.js';
@@ -252,7 +252,7 @@ export async function startSession(
   try {
     const handle = await openAgentSession({
       sessionId: session.id,
-      agentId: process.env.CLEO_AGENT_ID ?? 'cleo',
+      agentId: resolveAuditActor(),
       projectRoot,
       label: `session:${session.name}`,
     });

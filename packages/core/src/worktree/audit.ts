@@ -29,6 +29,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { WorktreeLifecycleAuditEntry } from '@cleocode/contracts';
 import { getLogger } from '../logger.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 const log = getLogger('worktree:audit');
 
@@ -108,5 +109,5 @@ export function appendWorktreeAuditEntry(
  * @returns The resolved actor string.
  */
 export function resolveWorktreeAuditActor(): string {
-  return process.env['CLEO_AGENT_ID'] ?? 'cleo';
+  return resolveAuditActor();
 }

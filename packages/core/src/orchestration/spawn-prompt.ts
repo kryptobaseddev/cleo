@@ -682,13 +682,18 @@ function buildWorktreeSetupBlock(
   // block in the prompt sets `CLEO_SESSION_ID` / `CLEO_AGENT_ID`. The agent's
   // subsequent `cleo` calls then resolve ITS session via env-first resolution,
   // never the orchestrator's most-recent active row.
+  //
+  // T14869 — with an allocated session the spawn binds this worktree to it,
+  // so `cd` into the worktree is what binds the agent's session and agent:
+  // the per-call line no longer exports CLEO_SESSION_ID / CLEO_AGENT_ID.
+  const worktreeBound = Boolean(identity.sessionId);
   const isolation = provisionIsolatedShell({
     worktreePath,
     branch: worktreeBranch,
     role: 'worker',
     projectHash,
-    ...(identity.sessionId ? { sessionId: identity.sessionId } : {}),
-    ...(identity.agentId ? { agentId: identity.agentId } : {}),
+    ...(identity.sessionId && !worktreeBound ? { sessionId: identity.sessionId } : {}),
+    ...(identity.agentId && !worktreeBound ? { agentId: identity.agentId } : {}),
   });
 
   // T12520 — the preamble is the ONE cd guard and the only place a path is
@@ -701,7 +706,9 @@ function buildWorktreeSetupBlock(
     '',
     `Authorized only within this worktree (branch \`${worktreeBranch}\`, task \`${taskId}\`). Never read or write the main checkout or any path outside the worktree in Edit/Write.`,
     '',
-    "**FIRST ACTION**: run the block below. Each Bash call starts a new shell and neither cwd nor env persists between Bash calls, so begin EVERY Bash call with its Step 1 line (`cd ... && export CLEO_SESSION_ID=... CLEO_AGENT_ID=... CLEO_AGENT_ROLE=... || exit 1`). It re-enters the worktree AND re-binds your own session and the role the git shim enforces; without it `cleo` resolves to the orchestrator's session and refuses your own task with E_TASK_CLAIMED.",
+    worktreeBound
+      ? '**FIRST ACTION**: run the block below. Each Bash call starts a new shell and cwd does not persist between Bash calls, so begin EVERY Bash call with its Step 1 line (`cd ... && export CLEO_AGENT_ROLE=... || exit 1`). CLEO resolves your own session and agent from this worktree, so being inside it is the binding: no CLEO_SESSION_ID or CLEO_AGENT_ID on each call. The line also sets the role the git shim enforces.'
+      : "**FIRST ACTION**: run the block below. Each Bash call starts a new shell and neither cwd nor env persists between Bash calls, so begin EVERY Bash call with its Step 1 line (`cd ... && export CLEO_SESSION_ID=... CLEO_AGENT_ID=... CLEO_AGENT_ROLE=... || exit 1`). It re-enters the worktree AND re-binds your own session and the role the git shim enforces; without it `cleo` resolves to the orchestrator's session and refuses your own task with E_TASK_CLAIMED.",
     '',
     '```bash',
     isolation.preamble.trimEnd(),
@@ -1408,6 +1415,7 @@ function buildSessionBlock(
   agentId: string,
   coordinatorSessionId?: string | null,
   role: AgentSpawnCapability = 'worker',
+  worktreeBound = false,
 ): string {
   if (!sessionId) {
     return [
@@ -1432,7 +1440,10 @@ function buildSessionBlock(
       : []),
     '- The task is already claimed under your allocated worker session and agent identity. Do not start another session, re-claim the task, or force-claim it.',
     '- These allocated-worker instructions take precedence over generic session-start or task-start recipes in embedded skills.',
-    `- **Command binding**: begin every Bash call with \`export ${commandBinding}\`. This also applies without a worktree; keep the Worktree Setup Step 1 prefix when present.`,
+    // T14869: the spawn binds the worktree to the session, so `cd` is enough.
+    worktreeBound
+      ? `- **Command binding**: run \`cleo\` from inside your worktree (the Worktree Setup Step 1 line); CLEO resolves this session and agent from the worktree binding, so no per-call export is needed. Only a host with no worktree (e.g. \`ssh host 'cleo …'\`) names them itself: \`export ${commandBinding}\`.`
+      : `- **Command binding**: begin every Bash call with \`export ${commandBinding}\`. This also applies without a worktree; keep the Worktree Setup Step 1 prefix when present.`,
     `- Your claim lease renews with every CLEO command and shell command you run. If it still reads expired, renew it yourself and carry on: \`cleo claim ${taskId} --renew\`. Return blocked to the coordinator for handoff only when that renewal is refused (\`E_TASK_CLAIMED\`: another session took the task) or your session has ended; never replace either yourself.`,
   ].join('\n');
 }
@@ -1805,6 +1816,7 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
       agentId,
       input.coordinatorSessionId,
       input.workerSession?.role,
+      Boolean(worktreePath),
     ),
   );
   authoredSections.push(

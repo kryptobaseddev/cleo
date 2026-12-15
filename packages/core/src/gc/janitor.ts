@@ -61,6 +61,7 @@ import { join } from 'node:path';
 import { repairConfigFile } from '../config/config-repair.js';
 import { getCleoHome, resolveOrCwd } from '../paths.js';
 import { repairAttachmentStore } from '../store/attachment-repair.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { pruneOrphanTempDirs, pruneOrphanWorktrees } from './cleanup.js';
 
 // ---------------------------------------------------------------------------
@@ -215,7 +216,7 @@ function auditLog(
       ts: new Date().toISOString(),
       action,
       dryRun,
-      agentId: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+      agentId: resolveAuditActor(),
       ...detail,
     });
     appendFileSync(auditPath, `${entry}\n`, { encoding: 'utf-8' });
