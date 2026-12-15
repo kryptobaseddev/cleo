@@ -615,7 +615,8 @@ export async function findTasks(
   const sourceById = new Map(allTasks.map((task) => [task.id, task]));
   let hiddenTerminal: number | undefined;
   if (options.openOnly && !options.status && searchType !== 'id') {
-    const open = results.filter((r) => !TERMINAL_TASK_STATUSES.has(r.status));
+    const terminal: ReadonlySet<string> = TERMINAL_TASK_STATUSES;
+    const open = results.filter((r) => !terminal.has(r.status));
     hiddenTerminal = results.length - open.length;
     results = open;
   }
