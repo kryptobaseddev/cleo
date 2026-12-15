@@ -185,6 +185,7 @@ through a package manager, with a dry-run switch, it must exit 0, and
 it must name every changed artifact (journal and snapshots included) with
 the sha256 of its bytes; the change must add or edit at least one `.sql`:
 `{"kind":"migration-dry-run","command":["pnpm","drizzle-kit","migrate","--dry-run"],"exitCode":0,"migrations":[{"path":"db/migrations/0012_add_x.sql","sha256":"<hex>"}],"startTime":<epoch ms>}`.
+Any other report that carries `"migrations"` is refused.
 Source code in such a directory (`src/migration/*.ts`) is not an artifact, and
 a change that also touches other paths needs a `test-run:` report or
 `tool:test-affected` covering the whole change instead.

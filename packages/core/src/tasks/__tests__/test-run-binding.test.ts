@@ -24,7 +24,12 @@ import type { EvidenceAtom, EvidenceValidationContext } from '@cleocode/contract
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { testRunTreeMismatchReason } from '../affected-scope.js';
 import { validateAtom } from '../evidence.js';
-import { isMigrationArtifact, reportFreshness, testRunCoversChange } from '../test-run-binding.js';
+import {
+  bindTestRunReport,
+  isMigrationArtifact,
+  reportFreshness,
+  testRunCoversChange,
+} from '../test-run-binding.js';
 import { captureTreeHash } from '../tool-cache.js';
 
 function git(dir: string, args: string[], env: NodeJS.ProcessEnv = {}): string {
@@ -1236,6 +1241,51 @@ describe('a migration dry-run receipt speaks for a migration-only change (T14927
     );
     return path;
   }
+
+  it('M1: a runner summary naming migrations is no receipt, end to end', async () => {
+    mkdirSync(join(root, 'reports'), { recursive: true });
+    const path = join(root, 'reports', 'summary.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        total: 1,
+        passed: 1,
+        failed: 0,
+        migrations: [{ path: MIGRATION, sha256: sha(MIGRATION) }],
+        startTime: Date.now() + 5_000,
+      }),
+    );
+    const r = await validateAtom({ kind: 'test-run', path }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /carries "migrations" but is not a migration dry-run receipt/,
+    );
+  });
+
+  it('M1: the binding takes the migration route only for the receipt kind, and refuses malformed migrations', () => {
+    const report = join(root, 'reports', 'r.json');
+    const entry = { path: MIGRATION, sha256: sha(MIGRATION) };
+    const unkinded = bindTestRunReport(
+      { startTime: Date.now(), migrations: [entry] },
+      report,
+      root,
+      [],
+    );
+    expect(!unkinded.ok && unkinded.reason).toMatch(/not a migration dry-run receipt/);
+    for (const migrations of ['x', [{ path: MIGRATION }], [], [null]]) {
+      const bad = bindTestRunReport(
+        // Raw JSON as a caller could hand it in: the shape is checked, not trusted.
+        JSON.parse(
+          JSON.stringify({ kind: 'migration-dry-run', startTime: Date.now(), migrations }),
+        ),
+        report,
+        root,
+        [],
+      );
+      expect(!bad.ok && bad.reason, JSON.stringify(migrations)).toMatch(
+        /must be a non-empty array of/,
+      );
+    }
+  });
 
   it('AC1: a receipt naming every changed migration artifact satisfies test-run', async () => {
     const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION, JOURNAL]) }, root);

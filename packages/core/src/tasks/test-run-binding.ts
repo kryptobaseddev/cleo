@@ -97,6 +97,7 @@ import {
   type WorkspacePackage,
 } from './affected-packages.js';
 import type { ManifestScoper } from './manifest-scope.js';
+import { MIGRATION_DRY_RUN_KIND } from './test-report-counts.js';
 
 /** The parts of a vitest (or jest) JSON report the binding reads. */
 export interface TestRunReport {
@@ -119,6 +120,42 @@ export interface TestRunReport {
    * by {@link migrationReceiptCoversChange}, never by test-file coverage.
    */
   migrations?: ReadonlyArray<{ readonly path: string; readonly sha256: string }>;
+  /**
+   * `migration-dry-run` on a receipt `migrationDryRunTestRun` validated
+   * (T14927); the only report that takes the migration route.
+   */
+  kind?: string;
+}
+
+/**
+ * A receipt's migrations when the report is a validated migration dry-run
+ * receipt (T14927), a refusal when it carries migrations it may not or in a
+ * shape it may not, and null for an ordinary test report. Never throws on
+ * malformed input.
+ */
+function receiptMigrations(
+  report: TestRunReport,
+): ReadonlyArray<{ readonly path: string; readonly sha256: string }> | string | null {
+  const { kind, migrations } = report as { kind?: unknown; migrations?: unknown };
+  if (kind !== MIGRATION_DRY_RUN_KIND)
+    return migrations === undefined
+      ? null
+      : `The test-run report carries "migrations" but is not a migration dry-run receipt (its "kind" is not "${MIGRATION_DRY_RUN_KIND}"), so it cannot speak for migrations.`;
+  const valid =
+    Array.isArray(migrations) &&
+    migrations.length > 0 &&
+    migrations.every(
+      (m: unknown) =>
+        typeof m === 'object' &&
+        m !== null &&
+        typeof (m as { path?: unknown }).path === 'string' &&
+        (m as { path: string }).path.trim() !== '' &&
+        typeof (m as { sha256?: unknown }).sha256 === 'string' &&
+        /^[0-9a-f]{64}$/.test((m as { sha256: string }).sha256),
+    );
+  return valid
+    ? (migrations as ReadonlyArray<{ readonly path: string; readonly sha256: string }>)
+    : 'The migration dry-run receipt\'s "migrations" must be a non-empty array of {"path":"<file>","sha256":"<hex sha256>"}.';
 }
 
 /**
@@ -650,6 +687,11 @@ export function bindTestRunReport(
   root: string,
   testFiles: readonly string[],
 ): TestRunBinding {
+  // T14927: decided before anything else, so a report that may not speak for
+  // migrations is refused even when no change is judged.
+  const migrations = receiptMigrations(report);
+  if (typeof migrations === 'string')
+    return { ok: false, codeName: 'E_EVIDENCE_INSUFFICIENT', reason: migrations };
   const fresh = reportFreshness(report.startTime, reportPath, root, 'test-run');
   if (!fresh.ok) return fresh;
   if (!fresh.judged) return { ok: true, untestedPackages: [] };
@@ -677,8 +719,8 @@ export function bindTestRunReport(
   if (changed === null || changed.length === 0)
     return { ok: true, untestedPackages: [], ...run, ...setAside };
   const covered =
-    report.migrations !== undefined
-      ? migrationReceiptCoversChange(root, changed, report.migrations)
+    migrations !== null
+      ? migrationReceiptCoversChange(root, changed, migrations)
       : testRunCoversChange(root, changed, testFiles);
   return covered.ok ? { ...covered, ...run, ...setAside } : covered;
 }

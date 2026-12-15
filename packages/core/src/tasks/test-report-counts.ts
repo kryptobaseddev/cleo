@@ -44,6 +44,12 @@ export type AdaptedTestRun = {
   readonly numFailedTests: number;
   readonly numPendingTests: number;
   readonly numTodoTests: number;
+  /**
+   * Set only by {@link migrationDryRunTestRun}, after it validated the
+   * receipt's command, dry-run switch and exit code (T14927): the one mark
+   * that sends a report down the migration route of the binding.
+   */
+  readonly kind?: typeof MIGRATION_DRY_RUN_KIND;
   /** A migration dry-run receipt's migrations and their content hashes (T14927); absent for test reports. */
   readonly migrations?: readonly MigrationDryRunEntry[];
 };
@@ -421,6 +427,7 @@ export function migrationDryRunTestRun(
     numPendingTests: 0,
     numTodoTests: 0,
     testResults: [],
+    kind: MIGRATION_DRY_RUN_KIND,
     migrations: applied,
   };
 }
@@ -1058,6 +1065,21 @@ function adapted(
  */
 export function readParsedTestReport(parsed: unknown): ReadTestReport | RefusedTestReport | null {
   if (!isRecord(parsed)) return null;
+  // T14927: a report claiming the migration kind is read only as a receipt,
+  // and "migrations" on any other report is refused: only a validated
+  // receipt (command, dry-run switch, exit 0) may speak for migrations.
+  const migration = migrationDryRunTestRun(parsed);
+  if (migration !== null) return adapted(migration, 'migration dry-run receipt');
+  if (Object.hasOwn(parsed, 'migrations'))
+    return {
+      ok: false,
+      format: 'migration dry-run receipt',
+      reason:
+        'the report carries "migrations" but is not a migration dry-run receipt: only a ' +
+        `report with "kind":"${MIGRATION_DRY_RUN_KIND}", the migration tool's dry-run "command" ` +
+        'and "exitCode":0 may name migrations',
+      codeName: 'E_EVIDENCE_INVALID',
+    };
   if (
     present(parsed.testResults) &&
     (!Array.isArray(parsed.testResults) || parsed.testResults.some((tr) => !isRecord(tr)))
@@ -1101,8 +1123,6 @@ export function readTestReport(
   } catch {
     isJson = false;
   }
-  const migration = isJson ? migrationDryRunTestRun(parsed) : null;
-  if (migration !== null) return adapted(migration, 'migration dry-run receipt');
   // A one-line libtest report is a JSON object too; only a recognised JSON
   // report stops the search.
   const json = isJson ? readParsedTestReport(parsed) : null;

@@ -393,6 +393,26 @@ describe('a migration dry-run receipt (T14927)', () => {
     startTime,
   };
 
+  it('refuses "migrations" on any report that is not a validated receipt', () => {
+    // A plain runner summary naming migrations: no kind, command or exit code.
+    const summary = readTestReport(
+      JSON.stringify({
+        total: 1,
+        passed: 1,
+        failed: 0,
+        migrations: [{ path: 'db/migrations/0001_a.sql', sha256: 'a'.repeat(64) }],
+      }),
+    );
+    expect(summary?.ok).toBe(false);
+    expect(!summary?.ok && summary?.reason).toMatch(/carries "migrations" but is not a migration/);
+    // Malformed migrations on a receipt: refused, never thrown.
+    for (const migrations of ['x', [{ path: 'a.sql' }], [], null]) {
+      const read = readTestReport(JSON.stringify({ ...receipt, migrations }));
+      expect(read?.ok, JSON.stringify(migrations)).toBe(false);
+      expect(!read?.ok && read?.codeName).toBe('E_EVIDENCE_INVALID');
+    }
+  });
+
   it('AC1: reads as its own format, lists no test files, and carries its migrations', () => {
     const read = readTestReport(JSON.stringify(receipt));
     expect(read?.ok, JSON.stringify(read)).toBe(true);
