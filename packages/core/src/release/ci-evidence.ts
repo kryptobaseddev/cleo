@@ -2144,6 +2144,8 @@ export function defaultFlakeFixProof(
     async listMergedPrsAt(shas, cwd) {
       const prs: LaterMergedPr[] = [];
       for (const sha of shas) {
+        // T14966: an empty or partial sha is no PR's merge commit; never send it to gh.
+        if (!/^[0-9a-f]{40}$/.test(sha)) continue;
         const pulls = gh(`repos/{owner}/{repo}/commits/${sha}/pulls`, cwd);
         if (!Array.isArray(pulls)) return null;
         for (const p of pulls as Array<Record<string, unknown>>) {
