@@ -8,6 +8,7 @@
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { describe, expect, it } from 'vitest';
 import { CleoError, resolveErrorRecovery } from '../errors.js';
+import { formatError } from '../output.js';
 
 describe('resolveErrorRecovery (T14867)', () => {
   it('lets an explicit retryable win over every table', () => {
@@ -74,5 +75,22 @@ describe('CleoError carries the same recovery (T14867)', () => {
       codeName: 'E_STORE_IN_USE',
     });
     expect(err.toJSON()['error']).toMatchObject({ retryable: true });
+  });
+});
+
+describe('formatError (T14867 AC1: cleo web and every formatError caller)', () => {
+  it('carries the error fix and retryable verdict', () => {
+    const env = JSON.parse(
+      formatError(new CleoError(ExitCode.NOT_FOUND, 'Task T9 not found', { fix: 'cleo find T9' })),
+    ) as { error: Record<string, unknown> };
+    expect(env.error).toMatchObject({ retryable: false, fix: 'cleo find T9' });
+  });
+
+  it('carries fix null when none is known', () => {
+    const env = JSON.parse(formatError(new CleoError(ExitCode.GENERAL_ERROR, 'boom'))) as {
+      error: Record<string, unknown>;
+    };
+    expect(env.error['fix']).toBeNull();
+    expect(typeof env.error['retryable']).toBe('boolean');
   });
 });

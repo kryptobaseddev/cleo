@@ -7,6 +7,8 @@
  * @task T14867
  */
 import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -160,6 +162,115 @@ describe('cleo add validation refusal fix is runnable (T14867 AC3)', () => {
     ]);
     expect(e.error.fix).toMatch(/^cleo add /);
     expect(e.error.fix).not.toContain('--size larg ');
+    await runFix(e.error.fix);
+    expect((await env.accessor.queryTasks({})).tasks).toHaveLength(1);
+  });
+
+  it('several issues at once get ONE command that repairs them all, and it runs', async () => {
+    const e = await refuse([
+      '--title',
+      'Two problems',
+      '--type',
+      'saga',
+      '--size',
+      'larg',
+      '--description',
+      'Two problems',
+      '--acceptance',
+      'a|b|c',
+    ]);
+    expect(e.error.retryable).toBe(false);
+    expect(e.error.fix).toMatch(/^cleo add /);
+    expect(e.error.fix).not.toContain('\n');
+    expect(e.error.fix).toContain('--size large');
+    expect(e.error.fix).not.toContain('--description');
+    await runFix(e.error.fix);
+    expect((await env.accessor.queryTasks({})).tasks).toHaveLength(1);
+  });
+
+  it('too few acceptance criteria give fix null, never a placeholder that runs', async () => {
+    // Acceptance enforcement is off under vitest unless the project config sets it.
+    const configPath = join(env.cleoDir, 'config.json');
+    const config = existsSync(configPath)
+      ? (JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>)
+      : {};
+    writeFileSync(
+      configPath,
+      JSON.stringify({ ...config, enforcement: { acceptance: { mode: 'block' } } }),
+    );
+    const e = await refuse([
+      '--title',
+      'Ship the fix',
+      '--type',
+      'saga',
+      '--acceptance',
+      'only one',
+    ]);
+    expect(e.error.retryable).toBe(false);
+    expect(e.error.fix).toBeNull();
+    expect(JSON.stringify(e)).not.toContain('<criterion');
+    expect((await env.accessor.queryTasks({})).tasks).toHaveLength(0);
+  });
+
+  it('an unknown phase retries creating it with --add-phase, and the retry runs', async () => {
+    const e = await refuse([
+      '--title',
+      'Ship the fix',
+      '--type',
+      'saga',
+      '--phase',
+      'build-out',
+      '--acceptance',
+      'a|b|c',
+    ]);
+    expect(e.error.fix).toMatch(/^cleo add .*--phase build-out.*--add-phase$/);
+    await runFix(e.error.fix);
+    expect((await env.accessor.queryTasks({})).tasks).toHaveLength(1);
+  });
+
+  it('a --parent that is not a task id gives the exact lookup command', async () => {
+    const e = await refuse([
+      '--title',
+      'Ship the fix',
+      '--type',
+      'task',
+      '--parent',
+      'login epic',
+      '--acceptance',
+      'a|b|c',
+    ]);
+    expect(e.error.retryable).toBe(false);
+    expect(e.error.fix).toBe("cleo find 'login epic'");
+  });
+
+  it('a --depends entry that is not a task id gives the exact lookup command', async () => {
+    const e = await refuse([
+      '--title',
+      'Ship the fix',
+      '--type',
+      'saga',
+      '--depends',
+      'auth-work',
+      '--acceptance',
+      'a|b|c',
+    ]);
+    expect(e.error.fix).toBe('cleo find auth-work');
+  });
+
+  it('an over-long description retries cut to the 64 KiB limit, and the retry runs', async () => {
+    const e = await refuse([
+      '--title',
+      'Ship the fix',
+      '--type',
+      'saga',
+      '--description',
+      'd'.repeat(70 * 1024),
+      '--acceptance',
+      'a|b|c',
+    ]);
+    expect(e.error.fix).toMatch(/^cleo add /);
+    const words = shellWords(e.error.fix ?? '');
+    expect(words[words.indexOf('--description') + 1]).toHaveLength(64 * 1024);
     await runFix(e.error.fix);
     expect((await env.accessor.queryTasks({})).tasks).toHaveLength(1);
   });

@@ -361,11 +361,15 @@ const importCommand = defineCommand({
       const existing = checkForExistingData(projectRoot, getCleoHome());
       if (existing.length > 0) {
         const { shellQuote } = await import('@cleocode/core/lib/shell-quote');
+        // T14867: agents run a fix verbatim, so it never overwrites the live
+        // store bare: it snapshots project and global data first, and `&&`
+        // runs the import only when that snapshot succeeded.
+        const importAgain = `cleo backup import ${shellQuote(bundlePath)} --force${confirmOwnerStore ? ' --confirm-owner-store' : ''}`;
         writeBackupError(
           78,
           'E_DATA_EXISTS',
-          `Target has existing data: ${existing.join(', ')}. Use --force to overwrite.`,
-          `cleo backup import ${shellQuote(bundlePath)} --force${confirmOwnerStore ? ' --confirm-owner-store' : ''}`,
+          `Target has existing data: ${existing.join(', ')}. Importing would overwrite it: snapshot it first (cleo backup add --global), then import with --force.`,
+          `cleo backup add --global --note ${shellQuote('before backup import')} && ${importAgain}`,
         );
         process.exitCode = 78;
         return;
@@ -556,21 +560,14 @@ const importCommand = defineCommand({
 // ---------------------------------------------------------------------------
 
 /**
- * Root backup command group — add, list, export, import, and inspect backups.
+ * Write a `cleo backup import` error envelope to stderr, carrying `retryable`
+ * and `fix` like every other CLI JSON error (T14867 AC1). The stream stays
+ * stderr, where this command has always written its errors.
  *
- * The `create` key duplicates `add` to preserve backward-compatible alias behaviour.
- * The `bak` key provides the top-level alias.
- *
- * Default action (no subcommand): snapshot all CLEO data files.
- *
- * @task T4454
- * @task T4903
- */
-
-/**
- * A `cleo backup import` error envelope on stderr, carrying `retryable` and
- * `fix` like every other CLI JSON error (T14867 AC1). The stream stays stderr,
- * where this command has always written its errors.
+ * @param code - Exit code of the refusal.
+ * @param codeName - Symbolic error code, when the refusal has one.
+ * @param message - What went wrong.
+ * @param fix - The exact next command; omitted, it resolves from the code tables or `null`.
  */
 function writeBackupError(
   code: number,
@@ -593,6 +590,17 @@ function writeBackupError(
   );
 }
 
+/**
+ * Root backup command group — add, list, export, import, and inspect backups.
+ *
+ * The `create` key duplicates `add` to preserve backward-compatible alias behaviour.
+ * The `bak` key provides the top-level alias.
+ *
+ * Default action (no subcommand): snapshot all CLEO data files.
+ *
+ * @task T4454
+ * @task T4903
+ */
 export const backupCommand = defineCommand({
   meta: {
     name: 'backup',

@@ -56,7 +56,7 @@ function assertErrorHints(
 
 async function assertAsyncErrorHints(
   fn: () => Promise<unknown>,
-  opts: { fixIncludes?: string; detailsField?: string },
+  opts: { fixIncludes?: string; fixEquals?: string; detailsField?: string },
 ): Promise<void> {
   let caught: unknown;
   try {
@@ -70,6 +70,9 @@ async function assertAsyncErrorHints(
   if (opts.fixIncludes) {
     expect(e.fix).toContain(opts.fixIncludes);
   }
+  if (opts.fixEquals) {
+    expect(e.fix).toBe(opts.fixEquals);
+  }
   if (opts.detailsField) {
     expect(e.details).toBeDefined();
     expect(e.details!.field).toBe(opts.detailsField);
@@ -81,18 +84,24 @@ async function assertAsyncErrorHints(
 // ---------------------------------------------------------------------------
 
 describe('error-hints: validateTitle', () => {
-  it('empty title — fix mentions cleo add, field=title', () => {
-    assertErrorHints(() => validateTitle(''), {
-      fixIncludes: 'cleo add',
-      detailsField: 'title',
-    });
-  });
-
-  it('whitespace-only title — fix mentions cleo add, field=title', () => {
-    assertErrorHints(() => validateTitle('   '), {
-      fixIncludes: 'cleo add',
-      detailsField: 'title',
-    });
+  // T14867: a missing title only the caller can write. A `cleo add "<title>"`
+  // placeholder fix would run verbatim and file a junk task, so there is none.
+  it.each([
+    ['empty', ''],
+    ['whitespace-only', '   '],
+  ])('%s title — no placeholder fix, message says to pass a title, field=title', (_, title) => {
+    let caught: unknown;
+    try {
+      validateTitle(title);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(CleoError);
+    const e = caught as CleoError;
+    expect(e.fix).toBeUndefined();
+    expect(e.recovery()).toEqual({ retryable: false, fix: null });
+    expect(e.message).toContain('pass a non-empty title');
+    expect(e.details?.field).toBe('title');
   });
 
   it('title too long — fix mentions 200, field=title, details has expected/actual', () => {
@@ -158,11 +167,26 @@ describe('error-hints: validatePhaseFormat', () => {
 });
 
 describe('error-hints: validateDepends (sync helper)', () => {
-  it('invalid dep ID format — fix mentions T### format, field=depends', () => {
-    assertErrorHints(() => validateDepends(['invalid'], []), {
-      fixIncludes: 'T###',
-      detailsField: 'depends',
-    });
+  // T14867: the fix is the exact lookup, never prose.
+  it('invalid dep ID format — fix is the exact lookup, field=depends', () => {
+    let caught: unknown;
+    try {
+      validateDepends(['invalid'], []);
+    } catch (err) {
+      caught = err;
+    }
+    expect((caught as CleoError).fix).toBe('cleo find invalid');
+    expect((caught as CleoError).details?.field).toBe('depends');
+  });
+
+  it('a loosely written dep id — fix looks up its canonical form', () => {
+    let caught: unknown;
+    try {
+      validateDepends(['t0123'], []);
+    } catch (err) {
+      caught = err;
+    }
+    expect((caught as CleoError).fix).toBe('cleo find T0123');
   });
 
   it('dep not found — fix mentions cleo find, field=depends', () => {
@@ -204,7 +228,8 @@ describe('error-hints: anti-hallucination (title === description)', () => {
           env.tempDir,
           env.accessor,
         ),
-      { fixIncludes: '--desc', detailsField: 'description' },
+      // T14867: the caller's own command with the copied description dropped.
+      { fixEquals: "cleo add --title 'same text'", detailsField: 'description' },
     );
   });
 });

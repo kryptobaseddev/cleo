@@ -13,8 +13,12 @@ import type { TaskType } from '@cleocode/contracts';
 import { TASK_STATUSES, TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { isAllowedWorkGraphParentType } from '@cleocode/contracts/workgraph.js';
 import { shellQuote } from '../lib/shell-quote.js';
+import { DEFAULT_MAX_CONTENT_LENGTH } from '../security/input-sanitization.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import type { AddTaskOptions } from './add.js';
+import { normalizeTaskId } from './id-generator.js';
+
+export { shellQuote };
 
 /**
  * Flag changes applied to the rebuilt command, keyed by long flag name without
@@ -232,10 +236,56 @@ export function closestValue(value: string, candidates: readonly string[]): stri
 }
 
 /**
+ * The fix for a refused task id (`--parent`, `--depends`; T14867 AC3): the
+ * canonical `T###` form when the value is one written loosely (`123`, `t123`),
+ * otherwise `null` and the caller looks the task up with
+ * {@link idLookupCommand}.
+ *
+ * @param value - The id as the caller wrote it.
+ * @returns The canonical id, or `null` when the value is not an id.
+ */
+export function canonicalTaskId(value: string): string | null {
+  const id = normalizeTaskId(value);
+  return id !== null && /^T\d{3,6}$/.test(id) ? id : null;
+}
+
+/**
+ * `cleo find <value>`, shell-quoted: the exact command that locates the task a
+ * malformed or unknown id meant (T14867 AC3).
+ *
+ * @param value - The id or text as the caller wrote it.
+ * @returns A runnable `cleo find` command.
+ */
+export function idLookupCommand(value: string): string {
+  return `cleo find ${shellQuote(value.trim())}`;
+}
+
+/**
+ * The changes that repair the caller's `--depends` list, or a lookup command
+ * when an entry is not an id at all (T14867 AC3).
+ *
+ * @param depends - The dependency ids as given.
+ * @returns `{ changes }` to rebuild the add with, or `{ lookup }` to run first.
+ */
+export function repairDepends(
+  depends: readonly string[],
+): { changes: AddRetryFlags } | { lookup: string } {
+  const fixed: string[] = [];
+  for (const dep of depends) {
+    const id = canonicalTaskId(dep);
+    if (id === null) return { lookup: idLookupCommand(dep) };
+    fixed.push(id);
+  }
+  return { changes: { depends: fixed.join(',') } };
+}
+
+/**
  * A runnable retry of the caller's `cleo add` for a refusal raised by the
  * dispatch sanitizer, before `addTask` runs (T14867 AC3): an invalid
- * `status`/`priority` retries with the closest valid value, and a title over
- * 200 characters retries with the title shortened to the limit. Returns
+ * `status`/`priority` retries with the closest valid value, over-long text
+ * (title 200 characters, description and notes 64 KiB) is shortened to its
+ * limit, a loosely written `--parent`/`--depends` id is canonicalised, and an
+ * id that is not one at all is looked up with `cleo find`. Returns
  * `undefined` for any other refusal, which keeps its existing envelope.
  *
  * @param params - The `tasks.add` params as dispatched.
@@ -280,8 +330,29 @@ export function buildSanitizerAddRetry(
       priority: closestValue(options.priority ?? '', ['critical', 'high', 'medium', 'low']),
     });
   }
-  if (field === 'content' && code === 'E_CONTENT_TOO_LARGE' && options.title.length > 200) {
-    return buildAddRetryCommand(options, { title: options.title.slice(0, 200).trimEnd() });
+  if (field === 'taskId' && code === 'E_INVALID_TASK_ID') {
+    // The sanitizer checks --parent and every --depends entry as a task id.
+    const parent = options.parentId;
+    if (parent !== undefined && parent !== null && canonicalTaskId(parent) === null) {
+      return idLookupCommand(parent);
+    }
+    const repaired = repairDepends(options.depends ?? []);
+    return 'lookup' in repaired ? repaired.lookup : buildAddRetryCommand(options, repaired.changes);
+  }
+  if (field === 'content' && code === 'E_CONTENT_TOO_LARGE') {
+    // Title, description and notes share this refusal; shorten each one that
+    // is over its limit (title 200 characters, text 64 KiB).
+    const changes: Record<string, string> = {};
+    if (options.title.length > 200) changes['title'] = options.title.slice(0, 200).trimEnd();
+    if ((options.description?.length ?? 0) > DEFAULT_MAX_CONTENT_LENGTH) {
+      changes['description'] = (options.description ?? '')
+        .slice(0, DEFAULT_MAX_CONTENT_LENGTH)
+        .trimEnd();
+    }
+    if ((options.notes?.length ?? 0) > DEFAULT_MAX_CONTENT_LENGTH) {
+      changes['notes'] = (options.notes ?? '').slice(0, DEFAULT_MAX_CONTENT_LENGTH).trimEnd();
+    }
+    return Object.keys(changes).length > 0 ? buildAddRetryCommand(options, changes) : undefined;
   }
   return undefined;
 }

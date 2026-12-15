@@ -86,8 +86,15 @@ describe('T14867 AC1: backup import error envelopes carry retryable and fix', ()
     expect(error.codeName).toBe('E_DATA_EXISTS');
     expect(typeof error.retryable).toBe('boolean');
     expect(error.retryable).toBe(false);
-    // The exact retry: the caller's own bundle path, shell-quoted, plus --force.
-    expect(error.fix).toBe(`cleo backup import '${bundle}' --force --confirm-owner-store`);
+    // Agents run a fix verbatim: it snapshots the live data first, and `&&`
+    // runs the overwrite only when that snapshot succeeded. The import is the
+    // caller's own command: bundle path shell-quoted, flags kept.
+    expect(error.fix).toBe(
+      `cleo backup add --global --note 'before backup import' && cleo backup import '${bundle}' --force --confirm-owner-store`,
+    );
+    // Never a bare destructive overwrite.
+    expect(String(error.fix)).not.toMatch(/^cleo backup import/);
+    expect(error.message).toContain('snapshot it first');
   });
 
   it('an unreadable bundle error carries retryable and a fix field', async () => {

@@ -332,8 +332,8 @@ export function buildDefaultVerification(initializedAt: string): TaskVerificatio
  */
 export function validateTitle(title: string): void {
   if (!title || title.trim().length === 0) {
-    throw new CleoError(ExitCode.INVALID_INPUT, 'Task title is required', {
-      fix: 'Provide a title: cleo add "<title>"',
+    // T14867: no fix; a placeholder title would run verbatim and file a junk task.
+    throw new CleoError(ExitCode.INVALID_INPUT, 'Task title is required: pass a non-empty title', {
       details: { field: 'title' },
     });
   }
@@ -575,73 +575,93 @@ interface ValidationIssue {
   alternatives?: Array<{ action: string; command: string }>;
 }
 
+/** The lazily loaded retry builders (`add-retry-command.ts`, arch gate 39). */
+type RetryModule = Awaited<ReturnType<typeof loadRetryCommand>>;
+
 /**
- * The runnable retry for one `cleo add` validation issue (T14867 AC3): the
- * caller's own command rebuilt with the refused flag corrected. Issues whose
- * fix is already a command (T14870 parent and waiver refusals) keep it.
+ * How one `cleo add` validation issue is repaired (T14867 AC3):
+ * - `{ changes }`: flags to correct in the caller's own command;
+ * - `{ command }`: a command to run first (a lookup, or a retry an earlier
+ *   refusal already built in full, T14870);
+ * - `null`: only the caller can supply what is missing (a title, more
+ *   acceptance criteria), so no runnable fix exists and `fix` is `null`.
  */
-function runnableAddFix(
-  issue: ValidationIssue,
-  options: AddTaskOptions,
-  retry: {
-    buildAddRetryCommand: (options: AddTaskOptions, changes: AddRetryFlags) => string;
-    closestValue: (value: string, candidates: readonly string[]) => string;
-  },
-): string | undefined {
-  const rebuild = retry.buildAddRetryCommand;
-  const closestValue = retry.closestValue;
+type AddRepair = { changes: AddRetryFlags } | { command: string } | null;
+
+/**
+ * The repair for one `cleo add` validation issue (see {@link AddRepair}).
+ * Enum flags take their closest valid value; never a `<placeholder>`, which
+ * would run verbatim and create a junk task.
+ */
+function addRepair(issue: ValidationIssue, options: AddTaskOptions, retry: RetryModule): AddRepair {
+  const { closestValue } = retry;
   const fix = issue.fix;
   // A fix that is already a full command is kept; a `cleo add ... --flag <a|b>`
   // template is not runnable, so it is rebuilt below.
-  if (fix !== undefined && /^cleo /.test(fix) && !/^cleo \S+ \.\.\./.test(fix)) return fix;
+  const prebuilt =
+    fix !== undefined && /^cleo /.test(fix) && !/^cleo \S+ \.\.\./.test(fix) ? fix : undefined;
   switch (issue.field) {
     case 'title':
-      return rebuild(options, {
-        title: options.title.length > 200 ? options.title.slice(0, 200).trimEnd() : '<title>',
-      });
+      // A missing title only the caller can write; an over-long one is cut.
+      return options.title.length > 200
+        ? { changes: { title: options.title.slice(0, 200).trimEnd() } }
+        : null;
     case 'status':
-      return rebuild(options, { status: closestValue(options.status ?? '', TASK_STATUSES) });
+      return { changes: { status: closestValue(options.status ?? '', TASK_STATUSES) } };
     case 'priority':
-      return rebuild(options, {
-        priority: closestValue(options.priority ?? '', VALID_PRIORITIES),
-      });
+      return { changes: { priority: closestValue(options.priority ?? '', VALID_PRIORITIES) } };
     case 'size':
-      return rebuild(options, {
-        size: closestValue(options.size ?? '', ['small', 'medium', 'large']),
-      });
+      return { changes: { size: closestValue(options.size ?? '', ['small', 'medium', 'large']) } };
     case 'type':
-      return rebuild(options, {
-        type: closestValue(options.type ?? '', ['saga', 'epic', 'task', 'subtask']),
-      });
+      return {
+        changes: { type: closestValue(options.type ?? '', ['saga', 'epic', 'task', 'subtask']) },
+      };
     case 'description':
       // The description is optional: dropping the copy of the title runs as printed.
-      return rebuild(options, { description: null });
+      return { changes: { description: null } };
     case 'acceptance':
-    case 'epic': {
-      const given = options.acceptance ?? [];
-      const need = issue.field === 'epic' ? 5 : 3;
-      const extra = Array.from(
-        { length: Math.max(0, need - given.length) },
-        (_, n) => `<criterion ${given.length + n + 1}>`,
-      );
-      const changes: Record<string, string> = { acceptance: [...given, ...extra].join('|') };
-      if (issue.field === 'epic' && !options.description)
-        changes['description'] = '<epic description>';
-      return rebuild(options, changes);
-    }
+    case 'epic':
+      // Too few criteria (or an epic missing its description): only the
+      // caller can write them.
+      return prebuilt !== undefined ? { command: prebuilt } : null;
     case 'labels':
-      return rebuild(options, { labels: null });
+      return { changes: { labels: null } };
     case 'phase': {
       const slug = (options.phase ?? '')
         .toLowerCase()
         .replace(/[^a-z0-9-]+/g, '-')
         .replace(/^[^a-z]+/, '')
         .replace(/-+$/, '');
-      return rebuild(options, { phase: slug || '<phase-slug>' });
+      return slug ? { changes: { phase: slug } } : { changes: { phase: null } };
+    }
+    case 'depends': {
+      const repaired = retry.repairDepends(options.depends ?? []);
+      return 'lookup' in repaired ? { command: repaired.lookup } : repaired;
     }
     default:
-      return fix;
+      return prebuilt !== undefined ? { command: prebuilt } : null;
   }
+}
+
+/**
+ * One runnable fix for every issue of a refused `cleo add` (T14867 AC3): the
+ * caller's command rebuilt with all flag corrections at once. A command that
+ * must run first (a lookup) is returned on its own. `undefined` (rendered as
+ * `fix: null`) when any issue needs content only the caller can supply.
+ */
+function runnableAddFix(
+  issues: readonly ValidationIssue[],
+  options: AddTaskOptions,
+  retry: RetryModule,
+): string | undefined {
+  const changes: Record<string, string | true | null> = {};
+  for (const issue of issues) {
+    const repair = addRepair(issue, options, retry);
+    if (repair === null) return undefined;
+    if ('command' in repair) return repair.command;
+    Object.assign(changes, repair.changes);
+  }
+  return retry.buildAddRetryCommand(options, changes);
 }
 
 /**
@@ -654,21 +674,13 @@ async function throwCombinedValidationError(
   issues: ValidationIssue[],
   options: AddTaskOptions,
 ): Promise<never> {
-  // T14867 AC3: every validation refusal carries a runnable fix.
+  // T14867 AC3: one runnable command repairs every issue, or `fix` is null.
   const retry = await loadRetryCommand();
-  for (const issue of issues) issue.fix = runnableAddFix(issue, options, retry);
+  const fix = runnableAddFix(issues, options, retry);
   const summary =
     issues.length === 1
       ? issues[0].message
       : `${issues.length} validation issues found:\n${issues.map((i, n) => `  ${n + 1}. ${i.message}`).join('\n')}`;
-
-  const fixes = issues.map((i) => i.fix).filter(Boolean) as string[];
-  const fixSummary =
-    fixes.length === 0
-      ? undefined
-      : fixes.length === 1
-        ? fixes[0]
-        : fixes.map((f, n) => `${n + 1}. ${f}`).join('\n');
 
   // Include original params so agents can see what was submitted and preserve flags on retry.
   // This prevents the common failure mode where agents drop --parent when retrying after AC errors.
@@ -686,7 +698,7 @@ async function throwCombinedValidationError(
 
   const alternatives = issues.flatMap((i) => i.alternatives ?? []);
   throw new CleoError(ExitCode.VALIDATION_ERROR, summary, {
-    fix: fixSummary,
+    ...(fix !== undefined && { fix }),
     ...(alternatives.length > 0 && { alternatives }),
     details: {
       field: issues.length === 1 ? issues[0].field : 'multiple',
@@ -694,6 +706,18 @@ async function throwCombinedValidationError(
       submittedParams,
     },
   });
+}
+
+/**
+ * The lookup for a malformed dependency id in the context-free validators
+ * (T14867): the canonical id when the value is one written loosely, the value
+ * itself when it is shell-safe, else no fix (quoting lives in the lazily loaded
+ * retry module, kept out of the startup graph).
+ */
+function depLookupFix(value: string): { fix?: string } {
+  if (/^[Tt]?\d{3,6}$/.test(value)) return { fix: `cleo find T${value.replace(/^[Tt]/, '')}` };
+  if (/^[A-Za-z0-9_.:-]+$/.test(value)) return { fix: `cleo find ${value}` };
+  return {};
 }
 
 /**
@@ -709,7 +733,7 @@ export function validateDepends(depends: string[], tasks: Task[]): void {
         ExitCode.VALIDATION_ERROR,
         `Invalid dependency ID format: '${trimmed}' (must be T### format)`,
         {
-          fix: 'Dependency IDs must match T### format (e.g. T123, T4567)',
+          ...depLookupFix(trimmed),
           details: { field: 'depends', expected: 'T###', actual: trimmed },
         },
       );
@@ -737,7 +761,7 @@ export function validateParent(
   const parent = tasks.find((t) => t.id === parentId);
   if (!parent) {
     throw new CleoError(ExitCode.PARENT_NOT_FOUND, `Parent task not found: ${parentId}`, {
-      fix: `Use 'cleo show ${parentId}' to check or create as standalone task`,
+      ...(/^T\d{3,}$/.test(parentId) ? { fix: `cleo find ${parentId}` } : {}),
     });
   }
 
@@ -759,7 +783,7 @@ export function validateParent(
       ExitCode.DEPTH_EXCEEDED,
       `Cannot add child to ${parentId}: max hierarchy depth (${maxDepth}) would be exceeded`,
       {
-        fix: 'Reparent this task under a higher-level epic',
+        // T14867: no context-free command re-scopes the work, so no fix.
         details: { field: 'parentId', expected: `depth <= ${maxDepth}`, actual: depth + 1 },
       },
     );
@@ -1032,13 +1056,13 @@ export async function addTask(
   try {
     validateTitle(options.title);
   } catch (err) {
-    // T14867 AC3: the fix is a runnable command. A missing title gets the
-    // placeholder; a too-long title is shortened to the 200-character limit.
+    // T14867 AC3: a too-long title is shortened to the 200-character limit;
+    // a missing one only the caller can write, so its fix is null.
     if (!(err instanceof CleoError)) throw err;
     const retry = await loadRetryCommand();
     // @sync-invariant none:input-shape an empty or over-long title is refused before anything is written
     throw new CleoError(err.code, err.message, {
-      fix: runnableAddFix({ field: 'title', message: err.message }, options, retry),
+      fix: runnableAddFix([{ field: 'title', message: err.message }], options, retry),
       ...(err.details !== undefined ? { details: err.details } : {}),
       ...(err.codeName !== undefined ? { codeName: err.codeName } : {}),
       cause: err,
@@ -1106,7 +1130,7 @@ export async function addTask(
       const retry = await loadRetryCommand();
       // @sync-invariant none:input-shape an invalid --type is refused before anything is written
       throw new CleoError(err.code, err.message, {
-        fix: runnableAddFix({ field: 'type', message: err.message }, options, retry),
+        fix: runnableAddFix([{ field: 'type', message: err.message }], options, retry),
         ...(err.details !== undefined ? { details: err.details } : {}),
         ...(err.codeName !== undefined ? { codeName: err.codeName } : {}),
         cause: err,
@@ -1262,11 +1286,18 @@ export async function addTask(
     for (const depId of options.depends) {
       const trimmed = depId.trim();
       if (!/^T\d{3,}$/.test(trimmed)) {
+        // T14867 AC3: retry with the ids canonicalised, or look up one that is not an id.
+        const retry = await loadRetryCommand();
+        const repaired = retry.repairDepends(options.depends);
+        // @sync-invariant none:input-shape a malformed dependency id is refused before anything is written
         throw new CleoError(
           ExitCode.VALIDATION_ERROR,
           `Invalid dependency ID format: '${trimmed}' (must be T### format)`,
           {
-            fix: 'Dependency IDs must match T### format (e.g. T123, T4567)',
+            fix:
+              'lookup' in repaired
+                ? repaired.lookup
+                : retry.buildAddRetryCommand(options, repaired.changes),
             details: { field: 'depends', expected: 'T###', actual: trimmed },
           },
         );
@@ -1293,11 +1324,19 @@ export async function addTask(
     if (!phases[phase]) {
       if (!options.addPhase) {
         const validPhases = Object.keys(phases).join(', ');
+        // T14867 AC3: retry under the closest existing phase; with none yet,
+        // retry creating it (--add-phase), as the message says.
+        const retry = await loadRetryCommand();
+        const known = Object.keys(phases);
+        const phaseFix = retry.buildAddRetryCommand(
+          options,
+          known.length > 0 ? { phase: retry.closestValue(phase, known) } : { 'add-phase': true },
+        );
         throw new CleoError(
           ExitCode.NOT_FOUND,
           `Phase '${phase}' not found. Valid phases: ${validPhases || 'none'}. Use --add-phase to create new.`,
           {
-            fix: `cleo add ... --add-phase to create '${phase}', or use one of: ${validPhases || 'none'}`,
+            fix: phaseFix,
             details: { field: 'phase', expected: Object.keys(phases), actual: phase },
           },
         );
@@ -1323,8 +1362,14 @@ export async function addTask(
   let parentTaskForProjection: Task | null = null;
   if (parentId) {
     if (!/^T\d{3,}$/.test(parentId)) {
+      // T14867 AC3: retry with the id canonicalised, or look up one that is not an id.
+      const retry = await loadRetryCommand();
+      const canonical = retry.canonicalTaskId(parentId);
       throw new CleoError(ExitCode.INVALID_INPUT, `Invalid parent ID format: ${parentId}`, {
-        fix: 'Parent IDs must match T### format (e.g. T123)',
+        fix:
+          canonical !== null
+            ? retry.buildAddRetryCommand(options, { parent: canonical })
+            : retry.idLookupCommand(parentId),
         details: { field: 'parentId', expected: 'T###', actual: parentId },
       });
     }
@@ -1332,7 +1377,8 @@ export async function addTask(
     const parentTask = await dataAccessor.loadSingleTask(parentId);
     if (!parentTask) {
       throw new CleoError(ExitCode.PARENT_NOT_FOUND, `Parent task ${parentId} not found`, {
-        fix: `Use 'cleo find "${parentId}"' to search or create as standalone task`,
+        // T14867 AC3: the exact lookup; `cleo find T123` resolves an id exactly.
+        fix: `cleo find ${parentId}`,
         details: { field: 'parentId', actual: parentId },
       });
     }
@@ -1441,9 +1487,16 @@ export async function addTask(
           `${parentDepth + 1}, past the hierarchy cap of ${policy.maxDepth} ` +
           `(saga 0, epic 1, task 2, subtask 3).${suggestion}${escapeHint}`,
         {
-          fix: grandparentAccepts
-            ? `cleo add --type ${requestedChildType} --parent ${grandparent?.id} --title "..." --acceptance "..."`
-            : `Re-scope under an existing container, or raise hierarchy.maxDepth above ${policy.maxDepth}`,
+          // T14867 AC3: the caller's own command, filed under the grandparent;
+          // with no legal container only the caller can re-scope, so no fix.
+          ...(grandparentAccepts && grandparent !== undefined
+            ? {
+                fix: (await loadRetryCommand()).buildAddRetryCommand(options, {
+                  type: requestedChildType,
+                  parent: grandparent.id,
+                }),
+              }
+            : {}),
           details: {
             field: 'parentId',
             expected: `depth <= ${policy.maxDepth}`,
@@ -1586,7 +1639,7 @@ export async function addTask(
       const retry = await loadRetryCommand();
       // @sync-invariant none:input-shape an invalid --type is refused before anything is written
       throw new CleoError(err.code, err.message, {
-        fix: runnableAddFix({ field: 'type', message: err.message }, options, retry),
+        fix: runnableAddFix([{ field: 'type', message: err.message }], options, retry),
         ...(err.details !== undefined ? { details: err.details } : {}),
         ...(err.codeName !== undefined ? { codeName: err.codeName } : {}),
         cause: err,
