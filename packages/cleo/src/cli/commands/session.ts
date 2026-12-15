@@ -22,6 +22,7 @@
  * @epic T4454
  */
 
+import type { SessionContinuation } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
@@ -164,6 +165,28 @@ async function promptOwnerAuthPassword(sessionName: string): Promise<string | nu
   return createOwnerAuthVerifier(password);
 }
 
+/**
+ * The structured continuation (T14959) from `cleo session end` argv: every
+ * value of each repeatable flag, since the parser keeps only the last one.
+ *
+ * @param rawArgs - The command's raw argv.
+ * @returns The lists given; core trims, de-duplicates and bounds them.
+ */
+async function continuationFromArgv(
+  rawArgs: readonly string[],
+): Promise<Partial<SessionContinuation>> {
+  const { flagValues } = await import('../repeated-flags.js');
+  return {
+    changedWork: flagValues(rawArgs, 'changed'),
+    nextActions: flagValues(rawArgs, 'next-action'),
+    blockers: flagValues(rawArgs, 'blocker'),
+    branches: flagValues(rawArgs, 'branch'),
+    worktrees: flagValues(rawArgs, 'worktree'),
+    prHeads: flagValues(rawArgs, 'pr-head'),
+    refs: flagValues(rawArgs, 'ref'),
+  };
+}
+
 /** cleo session end — end the current session */
 const endCommand = defineCommand({
   meta: { name: 'end', description: 'End the current session' },
@@ -178,7 +201,33 @@ const endCommand = defineCommand({
     },
     'next-action': {
       type: 'string',
-      description: 'Suggested next action',
+      description:
+        'Suggested next action; repeat it to record several, in order, in the structured continuation (T14959)',
+    },
+    changed: {
+      type: 'string',
+      description: 'Structured continuation (T14959): work changed in the session; repeatable',
+    },
+    blocker: {
+      type: 'string',
+      description: 'Structured continuation: what stops progress; repeatable',
+    },
+    branch: {
+      type: 'string',
+      description: 'Structured continuation: a branch holding the work; repeatable',
+    },
+    worktree: {
+      type: 'string',
+      description: 'Structured continuation: a worktree path holding the work; repeatable',
+    },
+    'pr-head': {
+      type: 'string',
+      description: 'Structured continuation: a PR head such as #123@abc1234; repeatable',
+    },
+    ref: {
+      type: 'string',
+      description:
+        'Structured continuation: a decision, evidence or doc reference (D123, commit:abc1234, doc:<slug>); repeatable',
     },
     'emit-markdown': {
       type: 'string',
@@ -200,7 +249,7 @@ const endCommand = defineCommand({
       description: 'With --stale: end the listed sessions, with one backup for the whole batch',
     },
   },
-  async run({ args }) {
+  async run({ args, rawArgs }) {
     if (args.stale !== undefined || args.apply || args['dry-run']) {
       if (args.stale === undefined || (args.apply && args['dry-run'])) {
         cliError(
@@ -221,17 +270,20 @@ const endCommand = defineCommand({
       return;
     }
     const emitMarkdownPath = args['emit-markdown'] as string | undefined;
+    const endParams = {
+      note: args.note as string | undefined,
+      nextAction: args['next-action'] as string | undefined,
+      // T14959: every value of each repeatable continuation flag, in order.
+      continuation: await continuationFromArgv(rawArgs ?? []),
+      // T12500: an unbound terminal names its target explicitly.
+      ...(args.session ? { sessionId: args.session as string } : {}),
+    };
 
     if (emitMarkdownPath) {
       // Capture the dispatch result so we can render the persisted handoff
       // to disk after the session is ended. Markdown is a derived view —
       // never re-ingested by CLEO. (T1593)
-      const response = await dispatchRaw('mutate', 'session', 'end', {
-        note: args.note as string | undefined,
-        nextAction: args['next-action'] as string | undefined,
-        // T12500: an unbound terminal names its target explicitly.
-        ...(args.session ? { sessionId: args.session as string } : {}),
-      });
+      const response = await dispatchRaw('mutate', 'session', 'end', endParams);
 
       if (!response.success) {
         handleRawError(response, { command: 'session end', operation: 'session.end' });
@@ -262,18 +314,10 @@ const endCommand = defineCommand({
       return;
     }
 
-    await dispatchFromCli(
-      'mutate',
-      'session',
-      'end',
-      {
-        note: args.note as string | undefined,
-        nextAction: args['next-action'] as string | undefined,
-        // T12500: an unbound terminal names its target explicitly.
-        ...(args.session ? { sessionId: args.session as string } : {}),
-      },
-      { command: 'session', operation: 'session.end' },
-    );
+    await dispatchFromCli('mutate', 'session', 'end', endParams, {
+      command: 'session',
+      operation: 'session.end',
+    });
   },
 });
 

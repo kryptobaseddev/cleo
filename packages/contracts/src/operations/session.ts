@@ -615,6 +615,13 @@ export interface SessionEndParams {
   note?: string;
   nextAction?: string;
   /**
+   * Structured continuation for the next agent (T14959): changed work, next
+   * actions, blockers, branches, worktrees, PR heads and decision/doc refs.
+   * Optional, like `note`; stored in the handoff and shown by `cleo resume`
+   * and `cleo briefing`.
+   */
+  continuation?: Partial<import('../resume.js').SessionContinuation>;
+  /**
    * Structured session summary for direct ingestion into brain.db.
    * When provided, CLEO persists key learnings, decisions, patterns, and next actions.
    * @task T140 @epic T134

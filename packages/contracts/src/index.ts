@@ -2525,6 +2525,7 @@ export type {
   ResumeStateCounts,
   ResumeSummary,
   ResumeTask,
+  SessionContinuation,
 } from './resume.js';
 // === Row Identity Types (T12341 — uid merge keys) ===
 export type {

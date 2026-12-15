@@ -19,6 +19,7 @@ import type {
   KnowledgeCoverage,
   ScoreTaskContext,
   Session,
+  SessionContinuation,
   SessionHandoffShowParams,
   Task,
 } from '@cleocode/contracts';
@@ -86,6 +87,11 @@ export interface HandoffData {
    * projection" without carrying the value.
    */
   nextActionChars: number;
+  /**
+   * Structured continuation the agent gave at session end (T14959), `null`
+   * when it gave none. Absent only on handoffs written before T14959.
+   */
+  continuation?: SessionContinuation | null;
 }
 
 /**
@@ -97,6 +103,65 @@ export interface ComputeHandoffOptions {
   note?: string;
   /** Optional human next action override */
   nextAction?: string;
+  /** Optional structured continuation (T14959); normalized before it is stored. */
+  continuation?: Partial<SessionContinuation>;
+}
+
+/** Most items kept per continuation list. */
+export const CONTINUATION_MAX_ITEMS = 50;
+
+/** Most characters kept per continuation item. */
+export const CONTINUATION_MAX_CHARS = 500;
+
+/** The continuation lists, in display order. */
+export const CONTINUATION_KEYS: readonly (keyof SessionContinuation)[] = [
+  'changedWork',
+  'nextActions',
+  'blockers',
+  'branches',
+  'worktrees',
+  'prHeads',
+  'refs',
+];
+
+/**
+ * Normalize a structured session continuation (T14959): trim each item, drop
+ * empty and repeated ones, and bound every list ({@link CONTINUATION_MAX_ITEMS}
+ * items of {@link CONTINUATION_MAX_CHARS} characters) so a handoff row stays small.
+ *
+ * @param input - The continuation as given; any list may be missing.
+ * @returns The continuation with every list present, or `null` when all are empty.
+ * @example
+ * ```ts
+ * normalizeContinuation({ nextActions: [' rerun CI ', 'rerun CI'] });
+ * // { changedWork: [], nextActions: ['rerun CI'], blockers: [], ... }
+ * ```
+ */
+export function normalizeContinuation(
+  input: Partial<SessionContinuation> | null | undefined,
+): SessionContinuation | null {
+  if (!input) return null;
+  const clean = (items: unknown): string[] => {
+    if (!Array.isArray(items)) return [];
+    const kept: string[] = [];
+    for (const item of items) {
+      if (typeof item !== 'string') continue;
+      const text = item.trim().slice(0, CONTINUATION_MAX_CHARS);
+      if (text && !kept.includes(text)) kept.push(text);
+      if (kept.length === CONTINUATION_MAX_ITEMS) break;
+    }
+    return kept;
+  };
+  const out: SessionContinuation = {
+    changedWork: clean(input.changedWork),
+    nextActions: clean(input.nextActions),
+    blockers: clean(input.blockers),
+    branches: clean(input.branches),
+    worktrees: clean(input.worktrees),
+    prHeads: clean(input.prHeads),
+    refs: clean(input.refs),
+  };
+  return CONTINUATION_KEYS.some((key) => out[key].length > 0) ? out : null;
 }
 
 /**
@@ -155,6 +220,8 @@ export async function computeHandoff(
     noteChars: options.note?.length ?? 0,
     nextAction: options.nextAction ?? null,
     nextActionChars: options.nextAction?.length ?? 0,
+    // T14959: emitted unconditionally, like `note`; null when none was given.
+    continuation: normalizeContinuation(options.continuation),
   };
 
   return handoff;

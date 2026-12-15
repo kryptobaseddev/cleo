@@ -41,6 +41,17 @@ ct archive                     # Clean up done tasks
 ct session end --note "Progress"   # this terminal's session; elsewhere: --session <id>
 ```
 
+Leave a structured continuation, not only a note (T14959). Each flag repeats,
+one item per value; `--note` stays optional free text. `cleo resume`
+(`continuity[].continuation`) and `cleo briefing` (`lastSession.handoff.continuation`)
+show it to the next agent:
+
+```bash
+cleo session end --changed "T123: parser fixed" --next-action "rerun CI on #456" \
+  --blocker "owner answer D789" --branch task/T123 --worktree /path/to/wt \
+  --pr-head "#456@abc1234" --ref D789 --ref doc:parser-spec
+```
+
 Sessions are terminal-bound: from a terminal that did not start/resume the
 session, `session end` fails with `E_SESSION_UNBOUND` rather than ending the
 newest session. Bind (`cleo session resume <id>`, `CLEO_SESSION_ID=<id>`) or pass
