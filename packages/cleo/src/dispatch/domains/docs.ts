@@ -1467,7 +1467,20 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 'E_DOC_NAME_RULE', // @sync-invariant none:input-shape a slug that breaks the doc naming rule is refused before anything is written
                 await describeDocNameViolation(slug, nameCheck),
                 'add',
-                `Re-run with --slug ${nameCheck.suggestion}, or add --apply-suggested to use that slug`,
+                // T14929: the same add, runnable, with --apply-suggested (inline
+                // content is read back from stdin by `--content -`).
+                [
+                  'cleo docs add',
+                  shellQuote(String(ownerId)),
+                  filePath
+                    ? shellQuote(String(filePath))
+                    : url
+                      ? `--url ${shellQuote(String(url))}`
+                      : '--content -',
+                  ...(type !== undefined ? [`--type ${type}`] : []),
+                  `--slug ${shellQuote(slug)}`,
+                  '--apply-suggested',
+                ].join(' '),
                 { suggestion: nameCheck.suggestion, reasons: nameCheck.reasons },
               );
             }
