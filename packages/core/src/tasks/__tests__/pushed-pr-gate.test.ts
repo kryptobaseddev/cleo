@@ -177,6 +177,50 @@ describe('assessPushedPr (T14875)', () => {
     expect(gh.calls[0]).toEqual(expect.arrayContaining(['pr', 'list', '--head', BRANCH]));
   });
 
+  /** A fake gh holding PR #31 only for the query that names `match` (a --head name or a --search sha). */
+  function ghHolding(match: (args: string[]) => boolean) {
+    const calls: string[][] = [];
+    const deps = {
+      ...fakeGh(null).deps,
+      gh: (_cwd: string, args: string[]): PublishRun => {
+        calls.push(args);
+        return match(args) ? prs([{ number: 31, state: 'OPEN' }]) : prs([]);
+      },
+    };
+    return { calls, deps };
+  }
+
+  it('AC2: a local branch pushed under another remote name is held by the PR of its upstream', () => {
+    const local = `task/${TASK}`;
+    git(repo, 'switch', '-q', '-c', local);
+    commit(repo, 'a.ts', 'a\n');
+    git(repo, 'push', '-q', '-u', 'origin', `${local}:${BRANCH}`);
+    const gh = ghHolding((args) => args.join(' ').includes(`--head ${BRANCH} `));
+    expect(assessPushedPr(repo, TASK, { deps: gh.deps })).toMatchObject({
+      status: 'pass',
+      branch: local,
+      pr: { number: 31 },
+    });
+    expect(() => requirePushedWithPr(repo, TASK, { deps: gh.deps })).not.toThrow();
+  });
+
+  it('AC2: a branch pushed under another name with no upstream is held by the PR of its tip commit', () => {
+    const local = `task/${TASK}`;
+    git(repo, 'switch', '-q', '-c', local);
+    commit(repo, 'a.ts', 'a\n');
+    git(repo, 'push', '-q', 'origin', `${local}:${BRANCH}`);
+    const tip = git(repo, 'rev-parse', local);
+    const gh = ghHolding((args) => args.includes('--search') && args.includes(tip));
+    expect(assessPushedPr(repo, TASK, { deps: gh.deps })).toMatchObject({
+      status: 'pass',
+      pr: { number: 31 },
+    });
+    expect(gh.calls.map((a) => a.slice(2, 4))).toEqual([
+      ['--head', local],
+      ['--search', tip],
+    ]);
+  });
+
   it.each(['OPEN', 'MERGED'])('pushed code held by a %s PR passes', (state) => {
     git(repo, 'switch', '-q', '-c', BRANCH);
     commit(repo, 'a.ts', 'a\n');
