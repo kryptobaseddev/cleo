@@ -28,11 +28,18 @@ async function resolveCommandValue<T>(value: Resolvable<T> | undefined): Promise
   return typeof value === 'function' ? (value as () => T | Promise<T>)() : value;
 }
 
-/** Preflight the selected command path before any setup or child mutation executes. */
+/**
+ * Preflight the selected command path before any setup or child mutation
+ * executes. `argv` is the caller's whole command after `cleo` and `offset`
+ * where `rawArgs` starts in it, so an unknown flag's fix rewrites the whole
+ * command, parent flags included (T14867).
+ */
 async function validateCommandPath(
   command: CommandDef,
   rawArgs: string[],
   label: string,
+  argv: readonly string[],
+  offset: number,
 ): Promise<void> {
   const schema = await resolveCommandValue(command.args);
   const children = await resolveCommandValue(command.subCommands);
@@ -42,10 +49,16 @@ async function validateCommandPath(
   const child =
     childName && children?.[childName] ? await resolveCommandValue(children[childName]) : undefined;
   if (child) {
-    assertKnownFlags(rawArgs.slice(0, childIndex), schema, label);
-    await validateCommandPath(child, rawArgs.slice(childIndex + 1), `${label} ${childName}`);
+    assertKnownFlags(rawArgs.slice(0, childIndex), schema, label, { argv, offset });
+    await validateCommandPath(
+      child,
+      rawArgs.slice(childIndex + 1),
+      `${label} ${childName}`,
+      argv,
+      offset + childIndex + 1,
+    );
   } else {
-    assertKnownFlags(rawArgs, schema, label);
+    assertKnownFlags(rawArgs, schema, label, { argv, offset });
   }
 }
 
@@ -99,7 +112,7 @@ export function lazyCommand(
 
   const validate = async (cmd: CommandDef, rawArgs: string[]): Promise<void> => {
     try {
-      await validateCommandPath(cmd, rawArgs, meta.name);
+      await validateCommandPath(cmd, rawArgs, meta.name, [meta.name, ...rawArgs], 1);
     } catch (err) {
       if (err instanceof UnknownFlagError) {
         // Render through the same path `docs` has used since T10359, so the

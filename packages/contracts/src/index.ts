@@ -720,7 +720,10 @@ export {
   validateSpecCheckRecordSchema,
 } from './evidence-record-schema.js';
 // === Exit Codes ===
+// T14867: error recovery (retryable + fix on every error output).
+export type { ErrorRecovery, ErrorRecoveryInput } from './exit-codes.js';
 export {
+  DEFAULT_FIX_BY_CODE_NAME,
   // T10509 / Saga T10377 — AC-coverage gate at cleo complete (IVTR closure)
   E_AC_COVERAGE_INCOMPLETE,
   // T10105 / Saga T10099 — fail-loud changeset parse
@@ -754,6 +757,9 @@ export {
   isNoChangeCode,
   isRecoverableCode,
   isSuccessCode,
+  NON_RETRYABLE_CODE_NAME_PREFIXES,
+  RETRYABLE_BY_CODE_NAME,
+  RETRYABLE_EXIT_CODES,
 } from './exit-codes.js';
 export type {
   AdminAPI,

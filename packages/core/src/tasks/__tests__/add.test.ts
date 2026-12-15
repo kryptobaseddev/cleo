@@ -522,6 +522,43 @@ describe('addTask (integration)', () => {
     expect(child.task.type).toBe('task');
   });
 
+  it('the sibling cap refusal has no fix and names both ways out (T14867)', async () => {
+    await setConfigValue('hierarchy', { maxSiblings: 1, maxActiveSiblings: 0 }, env.tempDir);
+    const parent = await addTask(
+      { title: 'Capped parent', type: 'epic', skipContainmentInvariant: true },
+      env.tempDir,
+      accessor,
+    );
+    await addTask({ title: 'Only child', parentId: parent.task.id }, env.tempDir, accessor);
+    const err = (await addTask(
+      { title: 'One too many', parentId: parent.task.id },
+      env.tempDir,
+      accessor,
+    ).catch((e: Error) => e)) as CleoError;
+    expect(err).toMatchObject({ code: ExitCode.SIBLING_LIMIT });
+    expect(err.fix).toBeUndefined();
+    expect(err.recovery()).toEqual({ retryable: false, fix: null });
+    expect(err.message).toContain('cleo config set hierarchy.maxSiblings <n>');
+  });
+
+  it('the active sibling cap refusal lists the children to close (T14867)', async () => {
+    await setConfigValue('hierarchy', { maxSiblings: 0, maxActiveSiblings: 1 }, env.tempDir);
+    const parent = await addTask(
+      { title: 'Busy parent', type: 'epic', skipContainmentInvariant: true },
+      env.tempDir,
+      accessor,
+    );
+    await addTask({ title: 'Open child', parentId: parent.task.id }, env.tempDir, accessor);
+    const err = (await addTask(
+      { title: 'Second open child', parentId: parent.task.id },
+      env.tempDir,
+      accessor,
+    ).catch((e: Error) => e)) as CleoError;
+    expect(err).toMatchObject({ code: ExitCode.SIBLING_LIMIT });
+    expect(err.fix).toBe(`cleo list --parent ${parent.task.id} --limit 0`);
+    expect(err.message).toContain('Complete or cancel one of them');
+  });
+
   it.each([
     { name: 'preset only', hierarchy: { enforcementProfile: 'human-cognitive' }, limited: true },
     {
@@ -942,12 +979,16 @@ describe('addTask mixed parent-text-AC + children guard (T11576)', () => {
     expect(err).toBeInstanceOf(CleoError);
     const leafId = leaf.task.id;
     const epicId = epic.task.id;
-    expect(err.fix).toContain(
-      `cleo add "<title>" --parent ${epicId} --relates ${leafId} --acceptance "<criteria>"`,
-    );
-    expect(err.fix).toContain(`cleo update ${leafId} --add-depends <new>`);
+    // T14867: the fix is the caller's own add refiled as a sibling (a
+    // subtask becomes a task under the epic, related to the leaf), runnable
+    // as printed; the dependency edge step is named in the message.
+    const sibling =
+      `cleo add --title 'Follow-up work' --type task --parent ${epicId} ` +
+      `--description 'related work' --relates ${leafId}`;
+    expect(err.fix).toBe(sibling);
+    expect(err.message).toContain(`cleo update ${leafId} --add-depends <new>`);
     expect(err.alternatives?.map((a) => a.command)).toEqual([
-      `cleo add "<title>" --parent ${epicId} --relates ${leafId} --acceptance "<criteria>"`,
+      sibling,
       `cleo update ${leafId} --add-depends <new>`,
       `cleo decompose ${leafId}`,
     ]);
@@ -1096,12 +1137,13 @@ describe('cleo add refusals name the exact flag and hand back a runnable fix (T1
     });
     expect(err.message).toContain('--depends T123 (the task this waits on)');
     expect(err.message).toContain('--depends-waiver "<why it waits on nothing>"');
-    expect(err.fix).toBe(
+    // T14867: only the caller knows what it waits on, so no runnable fix; the
+    // alternatives name both commands to complete.
+    expect(err.fix).toBeUndefined();
+    expect(err.recovery()).toEqual({ retryable: false, fix: null });
+    expect(err.alternatives?.map((a) => a.command)).toEqual([
       `cleo add --title 'Fix the user'\\''s login' --type saga --priority critical ` +
         `--description 'Login breaks on reload' --depends '<T### this waits on>'`,
-    );
-    expect(err.alternatives?.map((a) => a.command)).toEqual([
-      err.fix,
       `cleo add --title 'Fix the user'\\''s login' --type saga --priority critical ` +
         `--description 'Login breaks on reload' --depends-waiver '<why it waits on nothing>'`,
     ]);
@@ -1115,7 +1157,10 @@ describe('cleo add refusals name the exact flag and hand back a runnable fix (T1
       priority: 'critical',
     });
     expect(result.success).toBe(false);
-    expect(result.error?.fix).toBe(
+    // T14867: no placeholder fix on the engine path either (dispatch stamps
+    // the absent fix as null); the alternative names it.
+    expect(result.error?.fix).toBeUndefined();
+    expect(result.error?.alternatives?.[0]?.command).toBe(
       "cleo add --title 'Ship the fix' --type saga --priority critical " +
         "--description 'urgent work' --depends '<T### this waits on>'",
     );
@@ -1153,16 +1198,32 @@ describe('cleo add refusals name the exact flag and hand back a runnable fix (T1
     );
   });
 
-  it('a missing parent with no candidate falls back to a typed placeholder', async () => {
+  it('a subtask without a parent has no fix: only the caller can name it (T14867)', async () => {
+    const err = await refusal({
+      title: 'Orphan step',
+      description: 'no parent given',
+      type: 'subtask',
+      skipContainmentInvariant: true,
+    });
+    expect(err.message).toContain('pass --parent');
+    expect(err.fix).toBeUndefined();
+    expect(err.recovery()).toEqual({ retryable: false, fix: null });
+  });
+
+  it('a missing parent with no candidate has no fix: only the caller can name it (T14867)', async () => {
     await addTask(
       { title: 'Root saga', description: 'the root', type: 'saga' },
       env.tempDir,
       accessor,
     );
     const err = await refusal({ title: 'Lonely task', description: 'no epic exists' });
-    expect(err.fix).toBe(
+    // A `<placeholder>` fix would run verbatim; the typed form is an alternative.
+    expect(err.fix).toBeUndefined();
+    expect(err.recovery()).toEqual({ retryable: false, fix: null });
+    expect(err.message).toContain('Add --parent <id> to file it under an epic');
+    expect(err.alternatives?.map((a) => a.command)).toEqual([
       "cleo add --title 'Lonely task' --description 'no epic exists' --parent '<id of an epic>'",
-    );
+    ]);
   });
 
   it('an invalid parent type names the allowed parents and both ways out', async () => {

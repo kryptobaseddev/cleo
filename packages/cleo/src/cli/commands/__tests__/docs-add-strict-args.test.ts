@@ -75,7 +75,8 @@ describe('docs add — strict flag validation (T10359 / closes T10238)', () => {
       // CLI no longer silently consumes the unknown flag.
       expect(ufe.message).toContain('E_UNKNOWN_FLAG');
       expect(ufe.message).toContain('--title');
-      expect(ufe.fix).toContain('--help');
+      // T14867: the fix is the caller's command with the closest valid flag.
+      expect(ufe.fix).toBe(`cleo docs add T123 file.md ${ufe.suggestions[0]} typo`);
     }
   });
 
@@ -177,7 +178,8 @@ describe('docs add — strict flag validation (T10359 / closes T10238)', () => {
       expect(ufe.knownFlags).toContain('--type');
       expect(ufe.knownFlags).toContain('--slug');
       expect(ufe.knownFlags).toContain('--url');
-      expect(ufe.fix).toMatch(/cleo docs add --help/);
+      // T14867: a runnable rewrite of the caller's command, not prose.
+      expect(ufe.fix).toBe(`cleo docs add ${ufe.suggestions[0]}`);
     }
   });
 

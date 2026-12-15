@@ -1,4 +1,4 @@
-import { sanitizeParams as legacySanitizeParams } from '../lib/security.js';
+import { sanitizeParams as legacySanitizeParams, SecurityError } from '../lib/security.js';
 import type { DispatchNext, DispatchRequest, DispatchResponse, Middleware } from '../types.js';
 
 /**
@@ -32,6 +32,16 @@ export function createSanitizer(getProjectRoot?: () => string): Middleware {
           operation: req.operation,
         });
       } catch (error) {
+        // T14867 AC3: a refused `tasks.add` (invalid status/priority, title over
+        // 200 characters) is stopped here, before addTask, so its envelope gets
+        // the caller's own command with the refused flag corrected.
+        let fix: string | undefined;
+        if (req.domain === 'tasks' && req.operation === 'add' && error instanceof SecurityError) {
+          const { buildSanitizerAddRetry } = await import(
+            '@cleocode/core/tasks/add-retry-command.js'
+          );
+          fix = buildSanitizerAddRetry(req.params ?? {}, error.field, error.code);
+        }
         return {
           meta: {
             gateway: req.gateway,
@@ -47,6 +57,7 @@ export function createSanitizer(getProjectRoot?: () => string): Middleware {
             code: 'E_VALIDATION_FAILED',
             exitCode: 6, // VALIDATION_ERROR
             message: error instanceof Error ? error.message : String(error),
+            ...(fix !== undefined ? { fix } : {}),
           },
         };
       }
