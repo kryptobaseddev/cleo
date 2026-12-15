@@ -11,6 +11,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// The redeeming process is a lead (the role fence reads the bootstrap role).
+vi.hoisted(() => {
+  process.env['CLEO_AGENT_ROLE'] = 'lead';
+});
+
 const PASSWORD = 'owner-password';
 let home = '';
 let enrolled: { ownerPubkey: string; salt: string } | null = null;
@@ -35,6 +40,7 @@ import {
   grantOwnerApproval,
   listOwnerApprovals,
   OWNER_APPROVAL_AUDIT_FILE,
+  recordOwnerApprovalRedemption,
   redeemOwnerApproval,
 } from '../owner-approval.js';
 import { resolveOwnerOverride } from '../owner-override-authority.js';
@@ -53,6 +59,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   delete process.env['CLEO_OWNER_APPROVAL'];
+  process.env['CLEO_AGENT_ROLE'] = 'lead';
   rmSync(root, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
 });
@@ -129,12 +136,41 @@ describe('owner approval (T14928)', () => {
         sessionId: 'ses-lead',
       });
       expect(r.ok).toBe(true);
+      // The check alone writes no redeem row; the gate write records it.
+      expect(
+        auditRows().some((row) => row['action'] === 'redeem' && row['taskId'] === taskId),
+      ).toBe(false);
+      recordOwnerApprovalRedemption(root, {
+        id: a.id,
+        taskId,
+        gate: 'qaPassed',
+        sessionId: 'ses-lead',
+      });
     }
     const redeemed = auditRows().filter((r) => r['action'] === 'redeem');
     expect(redeemed.map((r) => [r['taskId'], r['sessionId']])).toEqual([
       ['T1', 'ses-lead'],
       ['T2', 'ses-lead'],
     ]);
+  });
+
+  it('a worker or role-less process cannot redeem it (T13790 role fence)', async () => {
+    const a = await grant();
+    for (const role of ['worker', '']) {
+      if (role) process.env['CLEO_AGENT_ROLE'] = role;
+      else delete process.env['CLEO_AGENT_ROLE'];
+      const r = await redeemOwnerApproval(root, {
+        id: a.id,
+        taskId: 'T1',
+        gate: 'qaPassed',
+        sessionId: 'ses-worker',
+      });
+      expect(!r.ok && r.code).toBe('E_APPROVAL_NOT_LEAD');
+      expect(auditRows().at(-1)).toMatchObject({
+        action: 'redeem-refused',
+        code: 'E_APPROVAL_NOT_LEAD',
+      });
+    }
   });
 
   it('AC3: it cannot be redeemed for a task or gate outside the list', async () => {

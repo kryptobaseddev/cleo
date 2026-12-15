@@ -15,9 +15,10 @@
  * the signature verifies against the enrolled key.
  *
  * A lead redeems it with `CLEO_OWNER_APPROVAL=<id> cleo verify <task> --gate <gate>`.
- * Each redemption and each refusal is appended to
- * `.cleo/audit/owner-approvals.jsonl`; a task or gate outside the list, an
- * expired or tampered approval, and an unbound session are refused. The
+ * Only a lead process redeems (the T13790 role fence snapshot). Each refusal,
+ * and each redemption once its gate is written, is appended to
+ * `.cleo/audit/owner-approvals.jsonl`; a non-lead role, a task or gate outside
+ * the list, an expired or tampered approval, and an unbound session are refused. The
  * override's other rules still apply to a redeemed gate (critical gates need
  * hard evidence, T9245). As with the override cap, an agent running as the
  * same OS user can edit these files: tampering is detected, not prevented.
@@ -40,7 +41,7 @@ import {
   ownerKey,
   projectKey,
 } from './override-cap-setting.js';
-import { isTtyPresent } from './owner-override-auth.js';
+import { isLeadRole, isTtyPresent } from './owner-override-auth.js';
 
 /** Env var naming the approval a verify call redeems. */
 export const OWNER_APPROVAL_ENV = 'CLEO_OWNER_APPROVAL';
@@ -271,10 +272,11 @@ export async function grantOwnerApproval(
 }
 
 /**
- * Redeem an approval for one task and gate (the lead's side). Refused, and
- * audited, without a bound session, for an unknown, expired or tampered
- * approval, and for a task or gate the approval does not list. Every accepted
- * redemption is audited with the redeeming session.
+ * Check an approval for one task and gate (the lead's side). Refused, and
+ * audited, outside a lead process, without a bound session, for an unknown,
+ * expired or tampered approval, and for a task or gate the approval does not
+ * list. The caller audits an accepted redemption with
+ * {@link recordOwnerApprovalRedemption} after the gate write succeeds.
  *
  * @param projectRoot - Project root.
  * @param input - Approval id, task, gate and the redeeming session.
@@ -301,6 +303,11 @@ export async function redeemOwnerApproval(
       'E_APPROVAL_NO_SESSION', // @sync-invariant none:local-only an approval redemption is refused before any write
       'No session is bound; an owner approval is redeemed by a bound lead session.',
     );
+  if (!isLeadRole())
+    return refuse(
+      'E_APPROVAL_NOT_LEAD', // @sync-invariant none:local-only an approval redemption is refused before any write
+      `Only a lead session redeems an owner approval; this process runs as ${process.env['CLEO_AGENT_ROLE'] || 'no agent role'} (CLEO_AGENT_ROLE must be lead at start and unchanged).`,
+    );
   const approval = (await listOwnerApprovals(projectRoot, now)).find((a) => a.id === input.id);
   if (!approval) return refuse('E_APPROVAL_NOT_FOUND', `No owner approval ${input.id}.`); // @sync-invariant none:local-only an approval redemption is refused before any write
   if (approval.state !== 'active')
@@ -318,7 +325,22 @@ export async function redeemOwnerApproval(
       'E_APPROVAL_GATE_NOT_COVERED', // @sync-invariant none:local-only an approval redemption is refused before any write
       `Owner approval ${input.id} covers gates ${approval.gates.join(', ')}, not ${input.gate}.`,
     );
-  audit(projectRoot, { action: 'redeem', ...row });
   const { state: _state, why: _why, ...signed } = approval;
   return { ok: true, approval: signed };
+}
+
+/**
+ * Audit a redeemed approval once the gate it authorized is written (T14928):
+ * {@link redeemOwnerApproval} only checks, so a redemption whose gate write
+ * later fails leaves no `redeem` row.
+ *
+ * @param projectRoot - Project root.
+ * @param input - Approval id, task, gate and the redeeming session.
+ * @task T14928
+ */
+export function recordOwnerApprovalRedemption(
+  projectRoot: string,
+  input: { id: string; taskId: string; gate: string; sessionId: string | null },
+): void {
+  audit(projectRoot, { action: 'redeem', ...input });
 }

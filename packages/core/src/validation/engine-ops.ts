@@ -1401,6 +1401,16 @@ export async function validateGateVerify(
             ...(sessionOverrideOrdinal !== undefined ? { sessionOverrideOrdinal } : {}),
             ...(isWorktreeCtx ? { workTreeContext: true } : {}),
           });
+          // T14928: the approval's redemption is audited once its gate is written.
+          if (override.approvalId && gate) {
+            const { recordOwnerApprovalRedemption } = await import('../security/owner-approval.js');
+            recordOwnerApprovalRedemption(projectRoot, {
+              id: override.approvalId,
+              taskId,
+              gate,
+              sessionId: authority.requested && authority.allowed ? authority.sessionId : null,
+            });
+          }
         } else if ((sharedEvidenceAcknowledged || sharedAtomWarned) && action !== 'reset') {
           // T1502: log shared-evidence state even on non-override writes.
           await appendForceBypassLine(projectRoot, {
