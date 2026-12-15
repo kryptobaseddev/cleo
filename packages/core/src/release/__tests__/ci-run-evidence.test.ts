@@ -17,6 +17,7 @@ import {
   boundHeadGapReason,
   checkTaskEvidenceContext,
   implementedDiffPaths,
+  pushRunDiffDriftReason,
 } from '../../tasks/evidence.js';
 import {
   type CiRunRecord,
@@ -416,5 +417,50 @@ describe('ci-run: a green main push run of a changed workflow (T14927)', () => {
     expect(recheckCiRunAtom(atom, repo, () => push())).toEqual({ ok: true });
     const r = recheckCiRunAtom(atom, repo, () => push({ attempt: 2, conclusion: 'failure' }));
     expect(!r.ok && r.reason).toMatch(/attempt 2 concluded failure/);
+  });
+
+  it('M2: at complete, a push run no longer stands once implemented gains a source commit', async () => {
+    const DEPLOY = '.github/workflows/deploy.yml';
+    mkdirSync(join(repo, '.github', 'workflows'), { recursive: true });
+    writeFileSync(join(repo, DEPLOY), 'on: push # v2\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'T13047: deploy workflow']);
+    const wf = git(repo, ['rev-parse', 'HEAD']);
+    writeFileSync(join(repo, 'src-late.ts'), 'export const late = 1;\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'T13047: later source']);
+    const src = git(repo, ['rev-parse', 'HEAD']);
+    const withCommits = (shas: string[]): EvidenceValidationContext => ({
+      ...taskContext([DEPLOY]),
+      task: {
+        ...taskContext([DEPLOY]).task,
+        verification: {
+          passed: false,
+          round: 1,
+          gates: {},
+          lastAgent: null,
+          lastUpdated: null,
+          failureLog: [],
+          evidence: {
+            implemented: {
+              atoms: shas.map((sha) => ({
+                kind: 'commit' as const,
+                sha,
+                shortSha: sha.slice(0, 7),
+              })),
+              capturedAt: '2026-12-15T00:00:00Z',
+              capturedBy: 'test',
+            },
+          },
+        },
+      },
+    });
+    const run = pushAtom(DEPLOY, [DEPLOY]);
+    // As verified: implemented was the workflow commit alone.
+    expect(await pushRunDiffDriftReason(withCommits([wf]), [run], repo)).toBeNull();
+    // implemented re-recorded later with a source commit: refused at complete.
+    expect(await pushRunDiffDriftReason(withCommits([wf, src]), [run], repo)).toMatch(
+      /now changes .*src-late\.ts.*not workflow-only\. Re-verify testsPassed/,
+    );
   });
 });

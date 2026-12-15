@@ -462,6 +462,45 @@ export async function implementedDiffPaths(
   return [...new Set(paths.map(normalizeEvidencePath))].sort();
 }
 
+/**
+ * Why a recorded push-run `ci-run:` no longer stands at `cleo complete`
+ * (T14927), or null. The run was judged against the diff of the implemented
+ * work at verify time (`changedPaths`); `implemented` may have been
+ * re-recorded since with more commits. The diff is re-derived, and a push run
+ * stands only while it is still exactly the workflow-only change it recorded.
+ *
+ * @param context - The task the gate belongs to (its current implemented evidence).
+ * @param atoms - The gate's atoms.
+ * @param executionRoot - The repository the implemented commits live in.
+ * @returns The refusal, or null.
+ * @task T14927
+ */
+export async function pushRunDiffDriftReason(
+  context: EvidenceValidationContext,
+  atoms: readonly EvidenceAtom[],
+  executionRoot: string,
+): Promise<string | null> {
+  const runs = atoms.flatMap((a) => (a.kind === 'ci-run' && a.event === 'push' ? [a] : []));
+  if (runs.length === 0) return null;
+  const now = await implementedDiffPaths(context, executionRoot);
+  for (const run of runs) {
+    const recorded = [...(run.changedPaths ?? [])].sort();
+    if (now !== null && now.length === recorded.length && now.every((p, i) => p === recorded[i]))
+      continue;
+    const { WORKFLOW_FILE } = await import('../release/ci-run-evidence.js');
+    const extra = (now ?? []).filter((p) => !WORKFLOW_FILE.test(p));
+    return (
+      `ci-run:${run.runId} was judged against an implemented diff of ${recorded.join(', ') || 'nothing'}, ` +
+      `but ${context.task.id}'s implemented evidence now ${
+        now === null
+          ? 'names no commit or PR git can read'
+          : `changes ${now.slice(0, 5).join(', ')}${now.length > 5 ? ', …' : ''}`
+      }${extra.length > 0 ? ', which is not workflow-only' : ''}. Re-verify testsPassed for the current change.`
+    );
+  }
+  return null;
+}
+
 export interface EvidenceRoots {
   /**
    * Where CLEO keeps its own state — `.cleo/`, the BRAIN db, project context,
@@ -4962,6 +5001,13 @@ export async function revalidateEvidence(
     let reason = checkTaskEvidenceContext(context, gate, evidence.atoms);
     // T14004: a run bound in another task's checkout is not this task's evidence.
     reason ??= await boundHeadGapReason(task, evidence.atoms, projectRoot);
+    // T14927: a push run stands only while the implemented diff is still the
+    // workflow-only change it was judged against.
+    reason ??= await pushRunDiffDriftReason(
+      context,
+      evidence.atoms,
+      resolveEvidenceExecutionRoot(projectRoot),
+    );
     if (
       !reason &&
       !(

@@ -1182,6 +1182,7 @@ describe('JUnit XML and libtest JSON reports are test-run evidence (T14084)', ()
  */
 describe('a migration dry-run receipt speaks for a migration-only change (T14927)', () => {
   const MIGRATION = 'packages/a/migrations/0002_add_x.sql';
+  const JOURNAL = 'packages/a/migrations/meta/_journal.json';
 
   beforeEach(() => {
     writeFileSync(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - "packages/*"\n');
@@ -1236,10 +1237,63 @@ describe('a migration dry-run receipt speaks for a migration-only change (T14927
     return path;
   }
 
-  it('AC1: a receipt naming the changed migration satisfies test-run', async () => {
-    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION]) }, root);
+  it('AC1: a receipt naming every changed migration artifact satisfies test-run', async () => {
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION, JOURNAL]) }, root);
     expect(r.ok, JSON.stringify(r)).toBe(true);
-    expect(r.ok && r.atom).toMatchObject({ kind: 'test-run', passCount: 1, failCount: 0 });
+    expect(r.ok && r.atom).toMatchObject({ kind: 'test-run', passCount: 2, failCount: 0 });
+  });
+
+  it('M1: refuses a receipt that leaves a changed artifact (the journal) unnamed', async () => {
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION]) }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /does not name the changed migration artifact\(s\) packages\/a\/migrations\/meta\/_journal\.json/,
+    );
+  });
+
+  it('M1: refuses a change with no .sql migration, though the receipt names an unchanged one', async () => {
+    git(root, ['switch', '-q', '-c', 'task/T4', 'main']);
+    writeFileSync(join(root, 'packages/a/migrations/0001_init.sql'), 'CREATE TABLE t (id INT);\n');
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'base migration']);
+    git(root, ['push', '-q', 'origin', 'HEAD:main']);
+    git(root, ['fetch', '-q', 'origin']);
+    writeFileSync(join(root, JOURNAL), '{"entries":[9]}\n');
+    git(root, ['commit', '-q', '-am', 'T4: journal only']);
+    const r = await validateAtom(
+      { kind: 'test-run', path: receipt(['packages/a/migrations/0001_init.sql', JOURNAL]) },
+      root,
+    );
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(/adds or edits no \.sql migration/);
+  });
+
+  it('M1: a journal the change introduces is no witness, and meta/ holds only journal and snapshots', async () => {
+    mkdirSync(join(root, 'src', 'meta'), { recursive: true });
+    writeFileSync(join(root, 'src/meta/_journal.json'), '{"entries":[]}\n');
+    writeFileSync(join(root, 'src/meta/flags.json'), '{"beta":true}\n');
+    writeFileSync(join(root, 'src/0001_x.sql'), 'SELECT 1;\n');
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'T3: a journal of its own']);
+    const base = git(root, ['merge-base', 'origin/main', 'HEAD']);
+    expect(isMigrationArtifact(root, 'src/0001_x.sql', base)).toBe(false);
+    expect(isMigrationArtifact(root, 'src/meta/_journal.json', base)).toBe(false);
+    // Against a base that has the journal, SQL and snapshots count; other meta JSON never does.
+    expect(isMigrationArtifact(root, 'src/0001_x.sql', 'HEAD')).toBe(true);
+    expect(isMigrationArtifact(root, 'src/meta/0001_snapshot.json', 'HEAD')).toBe(true);
+    expect(isMigrationArtifact(root, 'src/meta/flags.json', 'HEAD')).toBe(false);
+    const r = await validateAtom(
+      {
+        kind: 'test-run',
+        path: receipt([
+          MIGRATION,
+          JOURNAL,
+          'src/0001_x.sql',
+          'src/meta/_journal.json',
+          'src/meta/flags.json',
+        ]),
+      },
+      root,
+    );
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(/also touches .*src\/0001_x\.sql/);
   });
 
   it('refuses a receipt that does not name the changed migration', async () => {
@@ -1249,7 +1303,7 @@ describe('a migration dry-run receipt speaks for a migration-only change (T14927
       root,
     );
     expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
-      /does not name the changed migration\(s\) packages\/a\/migrations\/0002_add_x\.sql/,
+      /does not name the changed migration artifact\(s\) packages\/a\/migrations\/0002_add_x\.sql/,
     );
   });
 
@@ -1278,11 +1332,13 @@ describe('a migration dry-run receipt speaks for a migration-only change (T14927
     mkdirSync(join(root, 'packages', 'drizzle-utils', 'src', 'meta'), { recursive: true });
     writeFileSync(join(root, 'packages/drizzle-utils/src/meta/config.json'), '{}\n');
     expect(isMigrationArtifact(root, 'packages/drizzle-utils/src/meta/config.json')).toBe(false);
-    expect(isMigrationArtifact(root, 'drizzle/0001_a.sql')).toBe(false);
+    expect(isMigrationArtifact(root, 'drizzle/0001_a.sql', 'HEAD')).toBe(false);
     mkdirSync(join(root, 'drizzle', 'meta'), { recursive: true });
     writeFileSync(join(root, 'drizzle/meta/_journal.json'), '{"entries":[]}\n');
-    expect(isMigrationArtifact(root, 'drizzle/0001_a.sql')).toBe(true);
-    expect(isMigrationArtifact(root, 'drizzle/meta/0001_snapshot.json')).toBe(true);
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'drizzle journal']);
+    expect(isMigrationArtifact(root, 'drizzle/0001_a.sql', 'HEAD')).toBe(true);
+    expect(isMigrationArtifact(root, 'drizzle/meta/0001_snapshot.json', 'HEAD')).toBe(true);
     // Source code is never an artifact, even under a migrations directory.
     expect(isMigrationArtifact(root, 'packages/a/migrations/run.ts')).toBe(false);
     expect(isMigrationArtifact(root, MIGRATION)).toBe(true);
