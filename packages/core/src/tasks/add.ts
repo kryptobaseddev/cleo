@@ -1893,6 +1893,29 @@ export async function addTask(
     return { task: duplicate, duplicate: true };
   }
 
+  // T14920: an open task naming the same PR number, branch or ticket id is
+  // very likely the same work under a different title. Warn (never block),
+  // and fail open: this is a read for advice, the write is the product.
+  try {
+    const refs = await import('./reference-duplicates.js');
+    // Bounded: at most 10 references, 50 candidate rows per search token.
+    const named = refs.capReferences(
+      refs.extractTaskReferences(`${options.title}\n${options.description ?? ''}`),
+      10,
+    );
+    if (refs.hasReferences(named)) {
+      const { matches } = await refs.findTasksNamingReferences(named, {
+        accessor: dataAccessor,
+        openOnly: true,
+        limit: 50,
+      });
+      const warning = refs.buildReferenceWarning(matches);
+      if (warning) warnings.push(warning);
+    }
+  } catch {
+    // Advisory only: a failed read must never lose the add.
+  }
+
   // Dry run: build a preview task without allocating a sequence ID or writing to the DB.
   // Must be checked before allocateNextTaskId to avoid advancing the counter on no-op runs.
   if (options.dryRun) {
