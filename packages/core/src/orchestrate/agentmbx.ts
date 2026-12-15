@@ -686,13 +686,13 @@ export async function listStuckAgents(
   const wakes = roster.exitCode === 0 ? failedWakesByName(roster.stdout, str(root, 'host')) : null;
   const value: MbxStuckAgent[] = [];
   for (const row of rows.map(asRecord)) {
-    if (row?.['state'] !== 'held' || row['registered'] !== true || row['retired'] === true) {
+    if (row?.['state'] !== 'held' || row?.['registered'] !== true || row?.['retired'] === true) {
       continue;
     }
     const name = str(row, 'name');
-    const cli = str(asRecord(row['holder']), 'cli');
+    const cli = str(asRecord(row?.['holder']), 'cli');
     if (!MBX_NAME.test(name) || cli === '' || !rowInProject(row, projectRoot)) continue;
-    const unread = row['unread'];
+    const unread = row?.['unread'];
     const unackedMail = typeof unread === 'number' ? unread : 0;
     const quietMinutes = quietMinutesOf(row, now);
     const failedWakes = wakes ? (wakes.get(name) ?? 0) : null;
