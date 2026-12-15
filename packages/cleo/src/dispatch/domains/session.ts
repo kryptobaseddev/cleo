@@ -456,6 +456,7 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
           debriefResult = await sessionComputeDebrief(projectRoot, sessionId, {
             note: params.note,
             nextAction: params.nextAction,
+            continuation: params.continuation,
           });
         } catch {
           // Debrief failure — fall back to handoff only
@@ -463,6 +464,7 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
             await sessionComputeHandoff(projectRoot, sessionId, {
               note: params.note,
               nextAction: params.nextAction,
+              continuation: params.continuation,
             });
           } catch {
             // Handoff computation failure should not fail the end operation

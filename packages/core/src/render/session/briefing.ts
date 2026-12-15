@@ -21,7 +21,19 @@
  * @task T10131
  */
 
+import type { SessionContinuation } from '@cleocode/contracts';
 import { BOLD, DIM, NC, priorityColor, RED, statusColor, statusSymbol, YELLOW } from '../colors.js';
+
+/** Each structured-continuation list (T14959) with its label, in display order. */
+const CONTINUATION_LABELS: ReadonlyArray<readonly [keyof SessionContinuation, string]> = [
+  ['changedWork', 'Changed'],
+  ['nextActions', 'Next actions'],
+  ['blockers', 'Blockers'],
+  ['branches', 'Branches'],
+  ['worktrees', 'Worktrees'],
+  ['prHeads', 'PR heads'],
+  ['refs', 'Refs'],
+];
 
 export function renderBriefing(data: Record<string, unknown>, quiet: boolean): string {
   if (quiet) {
@@ -67,6 +79,14 @@ export function renderBriefing(data: Record<string, unknown>, quiet: boolean): s
       lines.push(`  ${DIM}Next action:${NC} ${String(handoff['nextAction'])}`);
     } else {
       lines.push(`  ${DIM}Next action:${NC} ${DIM}(none set)${NC}`);
+    }
+    // T14959: the structured continuation, one line per list it carries.
+    const continuation = handoff['continuation'] as Record<string, unknown> | null | undefined;
+    for (const [key, label] of CONTINUATION_LABELS) {
+      const items = continuation?.[key];
+      if (Array.isArray(items) && items.length > 0) {
+        lines.push(`  ${DIM}${label}:${NC} ${items.map(String).join('; ')}`);
+      }
     }
     lines.push('');
   } else {

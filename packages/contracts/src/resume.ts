@@ -214,6 +214,29 @@ export interface ResumeRespawn {
   spawn: string;
 }
 
+/**
+ * The structured continuation a session records when it ends (T14959): what
+ * the next agent needs to pick the work up, as lists instead of one free-text
+ * note. Every list is trimmed, de-duplicated and bounded when stored; a
+ * session that gave none stores `null`.
+ */
+export interface SessionContinuation {
+  /** Work changed in the session (tasks, files, PRs, in plain words). */
+  changedWork: string[];
+  /** The next concrete actions, in order. */
+  nextActions: string[];
+  /** What stops progress, and on whom. */
+  blockers: string[];
+  /** Branches holding the work (`task/T123`). */
+  branches: string[];
+  /** Worktree paths holding the work. */
+  worktrees: string[];
+  /** PR heads (`#123@abc1234`). */
+  prHeads: string[];
+  /** Decision, evidence and doc references (`D123`, `commit:abc1234`, `doc:<slug>`). */
+  refs: string[];
+}
+
 /** One recently ended session, for continuity. */
 export interface ResumeSessionNote {
   /** Session id. */
@@ -226,6 +249,8 @@ export interface ResumeSessionNote {
   endedAt: string | null;
   /** Its handoff note, when one was written. */
   note: string | null;
+  /** Its structured continuation (T14959), when one was recorded. */
+  continuation: SessionContinuation | null;
 }
 
 /**

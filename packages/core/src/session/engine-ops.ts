@@ -16,6 +16,7 @@ import { existsSync } from 'node:fs';
 import type {
   ResumeSummary,
   Session,
+  SessionContinuation,
   SessionCountFilter,
   SessionEndStaleResult,
   SessionGcParams,
@@ -1639,13 +1640,14 @@ export async function sessionHandoff(
 export async function sessionComputeHandoff(
   projectRoot: string,
   sessionId: string,
-  options?: { note?: string; nextAction?: string },
+  options?: { note?: string; nextAction?: string; continuation?: Partial<SessionContinuation> },
 ): Promise<EngineResult<HandoffData>> {
   try {
     const handoff = await computeHandoff(projectRoot, {
       sessionId,
       note: options?.note,
       nextAction: options?.nextAction,
+      continuation: options?.continuation,
     });
     await persistHandoff(projectRoot, sessionId, handoff);
     return engineSuccess(handoff);
@@ -1785,7 +1787,7 @@ export async function sessionBriefing(
  *
  * @param projectRoot - Absolute path to the project root
  * @param sessionId - Session ID to compute debrief for
- * @param options - Optional note and nextAction
+ * @param options - Optional note, nextAction and structured continuation (T14959)
  * @returns EngineResult with computed DebriefData
  *
  * @epic T4959
@@ -1794,7 +1796,7 @@ export async function sessionBriefing(
 export async function sessionComputeDebrief(
   projectRoot: string,
   sessionId: string,
-  options?: { note?: string; nextAction?: string },
+  options?: { note?: string; nextAction?: string; continuation?: Partial<SessionContinuation> },
 ): Promise<EngineResult<DebriefData>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
@@ -1805,6 +1807,7 @@ export async function sessionComputeDebrief(
       sessionId,
       note: options?.note,
       nextAction: options?.nextAction,
+      continuation: options?.continuation,
       agentIdentifier: session?.agentIdentifier ?? null,
       startedAt: session?.startedAt,
       endedAt: session?.endedAt ?? new Date().toISOString(),

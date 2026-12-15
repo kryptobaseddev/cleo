@@ -36,6 +36,7 @@ import type {
   ResumeStateCounts,
   ResumeSummary,
   ResumeTask,
+  SessionContinuation,
   TaskPriority,
   TaskStatus,
   TaskType,
@@ -46,6 +47,7 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
 import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/task-claim.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
+import { normalizeContinuation } from './handoff.js';
 
 /** State classes in board order: work in hand first, then what waits, then what can start. */
 export const RESUME_STATE_ORDER: readonly ResumeStateClass[] = [
@@ -575,25 +577,32 @@ async function readStalledJobs(projectRoot: string): Promise<ResumeBackgroundJob
     }));
 }
 
-/** The newest ended sessions with their handoff notes. */
+/** The newest ended sessions with their handoff notes and structured continuations. */
 async function readContinuity(accessor: DataAccessor): Promise<ResumeSessionNote[]> {
-  const noteOf = (json: string | null | undefined, path: 'note' | 'handoff'): string | null => {
+  type StoredHandoff = { note?: unknown; continuation?: Partial<SessionContinuation> | null };
+  const handoffOf = (json: string | null | undefined, nested: boolean): StoredHandoff | null => {
     if (!json) return null;
     try {
-      const parsed = JSON.parse(json) as { note?: unknown; handoff?: { note?: unknown } };
-      const note = path === 'note' ? parsed.note : parsed.handoff?.note;
-      return typeof note === 'string' ? note : null;
+      const parsed = JSON.parse(json) as StoredHandoff & { handoff?: StoredHandoff };
+      return (nested ? parsed.handoff : parsed) ?? null;
     } catch {
       return null;
     }
   };
-  return (await accessor.loadSessions({ newestEnded: { limit: 5 } })).map((session) => ({
-    id: session.id,
-    name: session.name,
-    agent: session.agentIdentifier ?? null,
-    endedAt: session.endedAt ?? null,
-    note: noteOf(session.handoffJson, 'note') ?? noteOf(session.debriefJson, 'handoff'),
-  }));
+  return (await accessor.loadSessions({ newestEnded: { limit: 5 } })).map((session) => {
+    const handoff = handoffOf(session.handoffJson, false);
+    const debrief = handoffOf(session.debriefJson, true);
+    const note = [handoff?.note, debrief?.note].find((n) => typeof n === 'string');
+    return {
+      id: session.id,
+      name: session.name,
+      agent: session.agentIdentifier ?? null,
+      endedAt: session.endedAt ?? null,
+      note: typeof note === 'string' ? note : null,
+      // T14959: the structured continuation the session recorded at its end.
+      continuation: normalizeContinuation(handoff?.continuation ?? debrief?.continuation),
+    };
+  });
 }
 
 /** The spawn command for a task. */
