@@ -410,6 +410,7 @@ export type AdminOp =
   | 'admin.smoke'
   | 'admin.smoke.provider'
   | 'admin.hooks.matrix'
+  | 'admin.tool-tree'
   // Mutate operations
   | 'admin.init'
   | 'admin.scaffold-hub'
@@ -1446,6 +1447,51 @@ export interface AdminSmokeProviderResult {
 }
 
 // ---------------------------------------------------------------------------
+// admin.tool-tree
+// ---------------------------------------------------------------------------
+
+/** Parameters for admin.tool-tree (T14857). */
+export interface AdminToolTreeParams {
+  /** Keep only operations of this domain (and the CLI commands that dispatch to it). */
+  domain?: string;
+  /** Keep only this top-level CLI command and the operations it dispatches to. */
+  command?: string;
+  /** Keep only MCP-exposed operations and drop the CLI tree. */
+  mcpOnly?: boolean;
+  /** Detail level: full (default), index or names. */
+  detail?: 'names' | 'index' | 'full';
+}
+
+/**
+ * Result of admin.tool-tree: the cleo.tool-tree/v1 document. The element
+ * shapes are defined by the builder in packages/cleo (cli/lib/tool-tree.ts);
+ * they are kept structural here so contracts stays free of the CLI package.
+ */
+export interface AdminToolTreeResult {
+  schema: 'cleo.tool-tree/v1';
+  cleoVersion: string;
+  detail: 'names' | 'index' | 'full';
+  summary: {
+    cliCommands: number;
+    cliTopLevel: number;
+    operations: number;
+    mcpExposed: number;
+    mcpRemote: number;
+  };
+  cli: Array<Record<string, unknown>>;
+  operations: Array<Record<string, unknown>>;
+  gaps: {
+    cliWithoutOperation: string[];
+    operationsWithoutCli: string[];
+    notOnMcpByDomain: Record<string, number>;
+    onMcpByDomain: Record<string, number>;
+    duplicateOperations: string[];
+    mcpNotRemote: string[];
+  };
+  next: string[];
+}
+
+// ---------------------------------------------------------------------------
 // admin.hooks.matrix
 // ---------------------------------------------------------------------------
 
@@ -2206,6 +2252,7 @@ export type AdminOps =
       result: AdminSmokeProviderResult;
     }
   | { op: 'admin.hooks.matrix'; params: AdminHooksMatrixParams; result: AdminHooksMatrixResult }
+  | { op: 'admin.tool-tree'; params: AdminToolTreeParams; result: AdminToolTreeResult }
   // ---- Mutate ----
   | { op: 'admin.init'; params: AdminInitParams; result: AdminInitResult }
   | { op: 'admin.scaffold-hub'; params: AdminScaffoldHubParams; result: AdminScaffoldHubResult }

@@ -109,6 +109,10 @@ describe('system health audit_log checks', () => {
     expect(auditLog).toBeDefined();
     expect(auditLog?.status).toBe('ok');
     expect(auditLog?.message).toContain('audit_log table available');
+    // T14876: the doctor report carries the read-only stuck-process row.
+    const stuck = report.checks.find((c) => c.check === 'stuck_processes');
+    expect(stuck).toBeDefined();
+    expect(['ok', 'warning']).toContain(stuck?.status);
   });
 });
 

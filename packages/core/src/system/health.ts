@@ -17,6 +17,7 @@ import {
 } from '../doctor/cleo-runtime-tracking.js';
 import { checkCloudSyncedProject } from '../doctor/cloud-sync-folder.js';
 import { rowIdentityDoctorCheck } from '../doctor/row-identity.js';
+import { stuckProcessesDoctorCheck } from '../doctor/stuck-processes.js';
 import { syncSealerDoctorCheck } from '../doctor/sync-sealer.js';
 import { syncTriggersDoctorCheck } from '../doctor/sync-triggers.js';
 import { twinCollapseDoctorCheck } from '../doctor/twin-collapse.js';
@@ -1479,6 +1480,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(syncTriggersDoctorCheck(projectRoot));
   // T13036: the sealer's backlog head and quarantine (read-only).
   checks.push(syncSealerDoctorCheck(projectRoot));
+  // T14876: CLEO-owned processes that look stuck, with a stop command (read-only).
+  checks.push(await stuckProcessesDoctorCheck(projectRoot));
 
   // Agent definition presence check
   const agentDefPath = join(getAgentsHome(), 'agents', 'cleo-subagent');

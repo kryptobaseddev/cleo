@@ -48,6 +48,7 @@ export {
 export {
   taskBatchValidate,
   taskClaim,
+  taskClaimShow,
   taskComplexityEstimate,
   taskDepends,
   taskDepsCycles,

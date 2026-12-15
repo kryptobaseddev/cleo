@@ -30,6 +30,7 @@ import { readWorktreeTaskLock, releaseWorktreeTaskLocksForSession } from '@cleoc
 import { getStableDeviceId } from '../llm/stable-device-id.js';
 import { type ProcessAncestor, resolveOwnerProcess } from '../sessions/terminal-identity.js';
 import { appendWorktreeAuditEntry, resolveWorktreeAuditActor } from '../worktree/audit.js';
+import type { UnsavedTaskWork } from '../worktree/unsaved-gate.js';
 
 /** Inputs for {@link resolveSpawnLockHolder}. */
 export interface SpawnLockHolderInput {
@@ -167,11 +168,43 @@ export function auditWorktreeLockReclaim(
  *
  * @param projectRoot - Project root.
  * @param sessionId - The ending session.
+ * @param options - `keepUnsaved` (T14776 AC3, lease expiry): keep the lock of any task
+ *   whose worktree holds unsaved work, and audit a `lock-kept-unsaved` event for it.
  * @returns The task ids whose locks were released.
  */
-export function releaseSessionWorktreeLocks(projectRoot: string, sessionId: string): string[] {
+export function releaseSessionWorktreeLocks(
+  projectRoot: string,
+  sessionId: string,
+  options: { keepUnsaved?: (taskId: string) => UnsavedTaskWork | null } = {},
+): string[] {
   try {
-    const released = releaseWorktreeTaskLocksForSession(computeProjectHash(projectRoot), sessionId);
+    const finder = options.keepUnsaved;
+    const keep = finder
+      ? (taskId: string): boolean => {
+          let unsaved: UnsavedTaskWork | null = null;
+          try {
+            unsaved = finder(taskId);
+          } catch {
+            // Fail closed: if we cannot tell whether the worktree is saved, keep the lock.
+            unsaved = { taskId, path: '', reasons: ['saved state could not be checked'] };
+          }
+          if (unsaved === null) return false;
+          appendWorktreeAuditEntry(projectRoot, {
+            actor: resolveWorktreeAuditActor(),
+            action: 'lock-kept-unsaved',
+            target: unsaved.path || taskId,
+            taskId,
+            reason: `lease-expired: session ${sessionId} left unsaved work (${unsaved.reasons.join('; ')}); lock kept`,
+            success: true,
+          });
+          return true;
+        }
+      : undefined;
+    const released = releaseWorktreeTaskLocksForSession(
+      computeProjectHash(projectRoot),
+      sessionId,
+      keep,
+    );
     for (const record of released) {
       appendWorktreeAuditEntry(projectRoot, {
         actor: resolveWorktreeAuditActor(),

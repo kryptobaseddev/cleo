@@ -53,6 +53,7 @@ export {
   type CleoRpcRefused,
   type CleoRpcRequest,
   type CleoRpcResponse,
+  type CleoRpcResponseTooLarge,
   type CleoRpcSenderKeyIdsSource,
   type ConfirmTicketVerifier,
   cleoRpcArgsSha256,

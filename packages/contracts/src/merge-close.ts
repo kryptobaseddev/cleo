@@ -234,6 +234,11 @@ export interface MergeSweepOptions {
    * A recorded verdict's refresh sets it, so the refresh is never dropped.
    */
   waitForLockMs?: number;
+  /**
+   * Post the open PR's `cleo/merge-close` status even when the posted-status cache says it is
+   * current (`cleo merge-close --pr N`, T14878). Under `dryRun` the PR is judged, nothing posted.
+   */
+  forceStatus?: boolean;
 }
 
 /** What the sweep did with open `macos-regression` issues (T14104). */
@@ -321,4 +326,32 @@ export interface MergeSweepResult {
   }>;
   /** The upkeep run in the same sweep, when any ran. */
   hooks?: MergeSweepHooks;
+  /**
+   * Targeted PRs whose `cleo/merge-close` refresh was skipped or failed, with why (T14878).
+   * Each is also a line of the project's `.cleo/logs/merge-close-refresh.jsonl` (not under `dryRun`).
+   */
+  refreshSkips?: Array<{ prNumber: number; reason: string }>;
 }
+
+/** What `cleo merge-close --pr N` refreshed, or why nothing was (T14878). */
+export type MergeCloseRefreshResult =
+  | {
+      /** The open PR's status was judged (and, unless `dryRun`, posted on its head). */
+      refreshed: true;
+      prNumber: number;
+      /** Whether this was a dry run (judged, nothing posted). */
+      dryRun: boolean;
+      /** The open PR's check: state, description and head. */
+      openCheck?: NonNullable<MergeSweepResult['openChecks']>[number];
+      /** The merged PR's applied outcome. */
+      merged?: MergePrOutcome;
+    }
+  | {
+      /** Nothing was refreshed. */
+      refreshed: false;
+      prNumber: number;
+      /** Why. */
+      reason: string;
+      /** The command or step that fixes it. */
+      fix: string;
+    };

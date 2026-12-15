@@ -61,7 +61,9 @@ async function isGradeMode(): Promise<boolean> {
   try {
     // T12500: the CALLER's bound session only — another agent's newest
     // session being in grade mode says nothing about this request.
-    const session = (await resolveBoundSession())?.session;
+    // T14863: a check never writes: readOnly skips the provider-adoption binding row, so a
+    // pure read (claim show) leaves session_terminal_bindings untouched.
+    const session = (await resolveBoundSession(undefined, undefined, { readOnly: true }))?.session;
     if (session?.gradeMode) return true;
   } catch {
     // fail-open — DB unreachable defaults to no grade mode

@@ -131,7 +131,7 @@ export function cloudStatusSummary(r: CloudStatusResult): string {
 
 /**
  * The local sync journal of each store, one clause per store (T12998), e.g.
- * ` Sync (project): capture on; 3 unsealed; last sealed seq 41; server fields unknown until T12343/S4.`
+ * ` Sync (project): capture on; 3 unsealed; last sealed seq 41; pushed to 40; pulled to 40; server head 40; lag 0 op(s).`
  */
 function syncSummary(r: CloudStatusResult): string {
   if (r.sync === undefined) return '';
@@ -165,7 +165,11 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
       ? []
       : [`cut at ${st.genesisCut}${st.genesisPending ? ' (checkpoint not yet stored)' : ''}`]),
     ...(st.unsentOps.known ? [`${st.unsentOps.value} unsent`] : []),
+    ...(st.lastPushedSeq.known ? [`pushed to ${st.lastPushedSeq.value}`] : []),
     ...(st.lastPulledSeq.known ? [`pulled to ${st.lastPulledSeq.value}`] : []),
+    ...(st.serverHeadSeq.known ? [`server head ${st.serverHeadSeq.value}`] : []),
+    ...(st.lag.known ? [`lag ${st.lag.value.ops} op(s)`] : []),
+    ...(st.devices.known ? [`${st.devices.value.length} device(s) synced`] : []),
     ...(quarantined > 0 ? [`${quarantined} quarantined`] : []),
     ...(st.openConflicts.known && st.openConflicts.value > 0
       ? [`${st.openConflicts.value} open conflict(s): cleo cloud conflicts`]
@@ -185,7 +189,11 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
           `${st.held.count} held by a rebase${long > 0 ? ` (${long} older than ${st.held.warnDays} days)` : ''}`,
         ]
       : []),
-    ...(st.unsentOps.known ? [] : ['server fields unknown until T12343/S4']),
+    // The real state, from the fact itself (T13717): never a shipped slice.
+    ...(st.unsentOps.known ? [] : [st.unsentOps.reason]),
+    ...(st.unsentOps.known && !st.serverHeadSeq.known
+      ? ['server head not read (offline, not signed in, or the server did not report it)']
+      : []),
   ];
   return ` Sync (${st.scope}${st.stream ? ` ${st.stream}` : ''}): ${parts.join('; ')}.`;
 }

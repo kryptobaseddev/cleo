@@ -511,6 +511,12 @@ export interface TaskInsertIdentity {
   readonly uid?: string | null;
   /** The birth fingerprint that goes with `uid`. */
   readonly birthFp?: string | null;
+  /**
+   * The caller's retry key for a new task (`cleo add --idempotency-key`),
+   * stored in the same INSERT as the row so a retry after a crash or timeout
+   * finds it (T14871). Unique per project store.
+   */
+  readonly idempotencyKey?: string;
 }
 
 /** A task's row identity (T12341): `uid` and `birthFp`, NULL until filled. */
@@ -808,6 +814,12 @@ export interface DataAccessor {
 
   /** Load a single task by ID with its dependencies and relations. Returns null if not found. */
   loadSingleTask(taskId: string): Promise<Task | null>;
+
+  /**
+   * The task created with this idempotency key (archived included), or null
+   * (T14871). An indexed lookup on the unique `idempotency_key` column.
+   */
+  findTaskByIdempotencyKey?(key: string): Promise<Task | null>;
 
   /** Insert a row into the task_relations table (T5168). */
   addRelation(

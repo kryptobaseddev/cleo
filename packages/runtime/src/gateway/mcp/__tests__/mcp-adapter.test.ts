@@ -151,9 +151,11 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         ...PHASE_1_6D_TOOL_NAMES,
         ...PHASE_1_6F_TOOL_NAMES,
         ...T14879_TOOL_NAMES,
+        'cleo_tasks_claim_show',
+        'cleo_admin_tool_tree',
       ].sort(),
     );
-    expect(names).toHaveLength(74);
+    expect(names).toHaveLength(76);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {
@@ -213,6 +215,11 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
   it('propose.list surfaces its `limit` param in the inputSchema', () => {
     const tool = buildToolsList().find((t) => t.name === 'cleo_sentient_propose_list');
     expect(tool?.inputSchema.properties.limit).toBeDefined();
+  });
+
+  it('tasks.add surfaces its `idempotencyKey` param in the inputSchema (T14871)', () => {
+    const tool = buildToolsList().find((t) => t.name === 'cleo_tasks_add');
+    expect(tool?.inputSchema.properties.idempotencyKey?.type).toBe('string');
   });
 });
 

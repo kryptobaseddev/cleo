@@ -493,7 +493,9 @@ export const PROBES = Object.freeze([
     // T14856: +2 for the store-size check: system/store-size-check.js and
     // sessions/session-payload-archive.js (its read-only archive planner).
     // T14909: +1, resources/safe-signal.js (the shared group-kill guard; see nexus-status).
-    maxModules: 1021,
+    // T14876: +2 for the stuck_processes check: doctor/stuck-processes.js and the
+    // ps reader it shares with `cleo doctor system`, doctor/system-health.js.
+    maxModules: 1023,
     maxRssMb: 310,
   },
   {

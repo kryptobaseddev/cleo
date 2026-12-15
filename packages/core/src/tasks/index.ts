@@ -262,6 +262,7 @@ export {
   taskBlockers,
   taskCancel,
   taskClaim,
+  taskClaimShow,
   taskComplexityEstimate,
   taskDepends,
   taskDeps,

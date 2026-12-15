@@ -515,6 +515,7 @@ describe('cloud status (E3, §4.4)', () => {
         deviceName: 'laptop',
         replicaId: REPLICA,
         presenceAt: NOW,
+        lastSyncAt: null,
         fresh: true,
         thisDevice: true,
       },
@@ -523,6 +524,7 @@ describe('cloud status (E3, §4.4)', () => {
         deviceName: 'desk',
         replicaId: 'r-other',
         presenceAt: stale,
+        lastSyncAt: null,
         fresh: false,
         thisDevice: false,
       },
@@ -783,9 +785,57 @@ describe('cloud status (E3, §4.4)', () => {
       replicaId: GLOBAL_REPLICA,
       presenceAt: NOW,
       devices: 2,
+      stream: null,
+      deviceSync: [
+        { deviceId: DEVICE, lastSyncAt: null },
+        { deviceId: OTHER_DEVICE, lastSyncAt: null },
+        { deviceId: OTHER_DEVICE, lastSyncAt: null },
+      ],
     });
     expect(result.warnings.map((w) => w.code)).not.toContain('W_NEXUS_GLOBAL_NOT_ATTACHED');
     expect(server.calls.every((c) => c.method === 'GET')).toBe(true);
+  });
+
+  it("fills the project stream's server head and device syncs, and the home stream head (T13717)", async () => {
+    await signIn();
+    linkProject();
+    bindReplica();
+    const synced = '2026-01-02T03:04:05.000Z';
+    const server = mockServer({
+      '/v1/status': () => ok(remote),
+      [`/v1/projects/${PROJECT_ID}/replicas`]: () =>
+        ok({
+          replicas: [
+            { ...replicaRow(REPLICA), lastSyncAt: synced },
+            { ...replicaRow('r-other', OTHER_DEVICE), deviceName: 'desk' },
+          ],
+          nextCursor: null,
+          truncated: false,
+        }),
+      '/v1/account/home/replicas': () =>
+        ok({
+          replicas: [
+            { replicaId: GLOBAL_REPLICA, deviceId: DEVICE, presenceAt: NOW, lastSyncAt: synced },
+          ],
+          stream: { streamId: 'home:u1', headSeq: 3 },
+        }),
+    });
+    const result = await getNexusCloudStatus({ ...opts(server.fetch), now: () => new Date(NOW) });
+    const project = result.sync?.streams.find((s) => s.scope === 'project');
+    expect(project?.stream).toBe(`project:${PROJECT_ID}`);
+    // remote.stream.headSeq (7) is this stream's server head.
+    expect(project?.serverHeadSeq).toEqual({ known: true, value: 7 });
+    // The holders' last syncs are this stream's devices.
+    expect(project?.devices).toEqual({
+      known: true,
+      value: [
+        { deviceId: DEVICE, lastSyncAt: synced },
+        { deviceId: OTHER_DEVICE, lastSyncAt: null },
+      ],
+    });
+    // The home list's stream head and device syncs reach the global store.
+    expect(result.global?.stream).toEqual({ streamId: 'home:u1', headSeq: 3 });
+    expect(result.global?.deviceSync).toEqual([{ deviceId: DEVICE, lastSyncAt: synced }]);
   });
 
   it("warns W_NEXUS_GLOBAL_NOT_ATTACHED when this device's global store is not listed", async () => {
@@ -804,6 +854,8 @@ describe('cloud status (E3, §4.4)', () => {
       replicaId: null,
       presenceAt: null,
       devices: 1,
+      stream: null,
+      deviceSync: [{ deviceId: OTHER_DEVICE, lastSyncAt: null }],
     });
     const w = result.warnings.find((x) => x.code === 'W_NEXUS_GLOBAL_NOT_ATTACHED');
     expect(w?.message).toContain('cleo login nexus');

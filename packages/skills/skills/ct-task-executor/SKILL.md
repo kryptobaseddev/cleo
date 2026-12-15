@@ -360,6 +360,14 @@ you run. The hook knows you by your process, never by your command text: a
 (its spawn lock), and only while you hold the claim. `cleo stop`, `cleo complete` and
 ending your session release them. The human `assignee` is a separate field.
 
+Push your work before you let go of a task (T14776). `cleo unclaim`, `cleo complete` and
+`cleo done` refuse with `E_UNSAVED_WORK` while the task worktree holds commits no remote
+has or uncommitted changes to tracked files; run `cleo worktree publish` (or push the
+branch) and retry. Only when the local work is truly disposable, pass
+`--abandon-local --reason "<why>"` (10+ characters); it is audited as `abandon-local`.
+If your lease expires with unsaved work, CLEO keeps the worktree lock so no other
+worker takes the dirty worktree (audited `lock-kept-unsaved`).
+
 An expired lease on your own task is not a reason to stop. Renew it and carry
 on; while no other session has claimed the task, the renewal revives it. If the
 renewal is refused with `E_TASK_CLAIMED`, another session holds the task now:
@@ -367,6 +375,7 @@ stop and report that holder to your orchestrator.
 
 ```bash
 cleo claim T1234 --renew        # extend your lease, or revive your own expired one
+cleo claim show T1234          # read-only: holder, expiry, live or expired, heldByCaller (also: claim status)
 cleo start T1234 --take-over    # holder's lease EXPIRED (audited)
 cleo start T1234 --force-claim  # holder is LIVE: only with a clear reason (audited)
 ```
