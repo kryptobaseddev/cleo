@@ -360,7 +360,7 @@ const importCommand = defineCommand({
     if (args.force !== true) {
       const existing = checkForExistingData(projectRoot, getCleoHome());
       if (existing.length > 0) {
-        const { shellQuote } = await import('@cleocode/core/lib/shell-quote.js');
+        const { shellQuote } = await import('@cleocode/core/lib/shell-quote');
         writeBackupError(
           78,
           'E_DATA_EXISTS',

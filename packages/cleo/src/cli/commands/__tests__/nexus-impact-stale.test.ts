@@ -157,7 +157,8 @@ describe('cleo nexus impact on a stale index (T14008 · T14868)', () => {
     expect(error).toMatchObject({ name: 'E_NEXUS_INDEX_STALE' });
     // T14867: the fix is exactly the runnable reindex command.
     expect(error?.fix).toBe('cleo nexus analyze "/repo"');
-    expect(message).toContain('--allow-stale');
+    // The message keeps the guidance; --require-fresh is what refused (T14868).
+    expect(message).toContain('--require-fresh');
   });
 
   it('answers a fresh index on a branch far behind main, with the freshness block', async () => {
