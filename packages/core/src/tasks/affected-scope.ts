@@ -39,7 +39,7 @@ import {
   qaRunUnionGapReason,
   typecheckCoverageGap,
 } from './qa-run-binding.js';
-import { changedTestFiles, testRunCoversChange } from './test-run-binding.js';
+import { changedTestFiles, testRunCoversChange, testRunRequirement } from './test-run-binding.js';
 import { canonicalToolName } from './tool-resolver.js';
 
 /** Whether the task's change has merged to the default branch. */
@@ -827,6 +827,12 @@ export function scopedRunCarriedAcrossMerge(
       if (why) return { ok: false, why };
       continue;
     }
+    // T14916: an affected run speaks only for the packages it ran; the
+    // change as now recorded may name more than the one that selected them.
+    if (atom.kind === 'tool' && atom.scope === 'affected') {
+      const gap = affectedRunCoverageGap(atom, changeSet.executionRoot, changeSet.files);
+      if (gap) return { ok: false, why: gap };
+    }
     const tree = 'treeHash' in atom && typeof atom.treeHash === 'string' ? atom.treeHash : null;
     if (tree === null)
       return { ok: false, why: 'the scoped result has no recorded tree to compare with the merge' };
@@ -860,6 +866,43 @@ export function scopedRunCarriedAcrossMerge(
     }
   }
   return { ok: true };
+}
+
+/**
+ * Why a recorded `tool:test-affected` (or affected `tool:test`) run does not
+ * cover a merged change, or null when it does (T14916). The change's
+ * requirement is the one a targeted test-run is judged by
+ * (`testRunRequirement`): every affected package with tests must be among the
+ * packages the run recorded, and every test file outside the packages among
+ * the files it ran. A workspace-wide change no affected run speaks for. So
+ * implemented evidence widened after the run (another commit, another
+ * package) refuses the receipt instead of carrying it.
+ *
+ * @param atom - The recorded affected-scope tool atom.
+ * @param root - Execution root the change's paths are relative to.
+ * @param files - The merged change's files.
+ * @returns The refusal, or null.
+ * @task T14916
+ */
+export function affectedRunCoverageGap(
+  atom: Extract<EvidenceAtom, { kind: 'tool' }>,
+  root: string,
+  files: readonly string[],
+): string | null {
+  const need = testRunRequirement(root, files);
+  const rerun =
+    're-run tool:test-affected on the default branch so it tests the change as now recorded';
+  if (need.kind === 'full')
+    return `the change is workspace-wide (${need.reason}), which no affected run covers; record tool:test`;
+  const ran = new Set(atom.affectedPackages ?? []);
+  const tested = new Set(atom.affectedTestFiles ?? []);
+  const missing = [
+    ...need.required.filter((p) => !ran.has(p)),
+    ...need.outsideTests.filter((f) => !tested.has(f)),
+  ];
+  return missing.length === 0
+    ? null
+    : `tool:${atom.tool} ran ${[...ran].join(', ') || 'no package'}, but the change as now recorded also needs ${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ', …' : ''}; ${rerun}`;
 }
 
 /**
