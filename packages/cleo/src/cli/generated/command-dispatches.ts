@@ -114,6 +114,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () => (await import('../commands/archive.js')).archiveCommand as CommandDef,
   },
   {
+    name: 'ask',
+    description:
+      'Park a task on an owner question and continue with other work (ask <taskId> --request), ',
+    dispatches: [],
+    load: async () => (await import('../commands/ask.js')).askCommand as CommandDef,
+  },
+  {
     name: 'attention',
     description: 'Tier-2 scope-keyed working memory — quick decaying jots (alias: jot)',
     dispatches: ['attention.add', 'attention.show'],
