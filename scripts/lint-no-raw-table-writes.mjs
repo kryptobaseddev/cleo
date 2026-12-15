@@ -360,6 +360,13 @@ export const EXEMPT = {
     _sync_clock: { count: 1, reason: SYNC_BOOKKEEPING },
   },
   'packages/core/src/store/sync/flags.ts': { _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING } },
+  'packages/core/src/store/sync/disable.ts': {
+    _sync_meta: {
+      count: 2,
+      reason:
+        'operator-disable marker (local-only): records that cleo sync disable turned sync off on THIS store, so login and cloud restore leave it off; cleo sync enable push clears it (T14911)',
+    },
+  },
   'packages/core/src/store/sync/audit-scrub.ts': {
     _sync_meta: {
       count: 1,

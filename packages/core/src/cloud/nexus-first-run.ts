@@ -137,7 +137,7 @@ export interface NexusFirstRunOptions extends NexusVaultOptions {
   /** Project list (tests); defaults to {@link listNexusNamedProjects}. */
   listProjects?: (opts: NexusNamedProjectsOptions) => Promise<NexusNamedProjectsResult>;
   /** Sync enable (tests); defaults to {@link enableSyncPush}. */
-  enableSync?: (opts: NexusVaultCommandOptions) => Promise<unknown>;
+  enableSync?: (opts: NexusVaultCommandOptions & { keepDisabled?: boolean }) => Promise<unknown>;
   /** The `cloud.autoSync` config opt-out (tests); defaults to the config registry. */
   readAutoSync?: (projectRoot: string) => Promise<boolean | undefined>;
 }
@@ -540,7 +540,7 @@ async function withSyncOn(
   const warnings = [...result.warnings];
   for (const scope of ['project', 'global'] as const) {
     try {
-      await enable({ ...vault, projectRoot, scope });
+      await enable({ ...vault, projectRoot, scope, keepDisabled: true });
     } catch (err) {
       warnings.push({
         code: W_NEXUS_FIRST_RUN_SYNC,
