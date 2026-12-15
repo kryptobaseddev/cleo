@@ -138,6 +138,28 @@ describe('assessPushedPr (T14875)', () => {
     expect(gh.calls).toEqual([]);
   });
 
+  it('AC1: a worktree path with a space is shell-quoted, and the printed push command runs as printed', () => {
+    // CLEO's macOS worktree root is ~/Library/Application Support/cleo/worktrees.
+    const wt = join(dir, 'Application Support', 'wt');
+    git(repo, 'worktree', 'add', '-q', '-b', BRANCH, wt);
+    commit(wt, 'a.ts', 'a\n');
+    const gh = fakeGh(prs([{ number: 7, state: 'OPEN' }]));
+    let fix = '';
+    try {
+      requirePushedWithPr(repo, TASK, { deps: gh.deps });
+    } catch (err) {
+      fix = (err as { fix?: string }).fix ?? '';
+    }
+    const push = /Push it: (git -C '[^']*Application Support\/wt' push -u origin \S+) \(or/.exec(
+      fix,
+    )?.[1];
+    expect(push, fix).toBeDefined();
+    expect(fix).toMatch(/--path '[^']*Application Support\/wt'/);
+    // The shell reads the printed command back as one -C argument: it pushes the branch.
+    execFileSync('sh', ['-c', push ?? 'false'], { stdio: 'ignore' });
+    expect(assessPushedPr(repo, TASK, { deps: gh.deps }).status).toBe('pass');
+  });
+
   it('AC2: pushed code with no PR refuses with gh pr create and cleo worktree publish', () => {
     git(repo, 'switch', '-q', '-c', BRANCH);
     commit(repo, 'a.ts', 'a\n');

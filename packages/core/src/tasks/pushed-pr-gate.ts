@@ -27,6 +27,7 @@
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import { defaultPublishDeps, type PublishDeps, redactSecrets } from '../worktree/publish.js';
 
 /** Timeout for each git and gh call the gate makes, milliseconds. */
@@ -273,9 +274,12 @@ export function requirePushedWithPr(
   if (found.status === 'pass' || found.status === 'not-applicable') return;
   const branch = found.branch ?? `task/${taskId}`;
   const cwd = found.cwd ?? projectRoot;
-  const push = `git -C ${cwd} push -u origin ${branch}`;
-  const publish = `cleo worktree publish ${taskId} --path ${cwd}`;
-  const prCreate = `gh pr create --head ${branch} --fill`;
+  // Quoted: CLEO worktree roots sit under `Application Support` on macOS.
+  const qCwd = shellQuote(cwd);
+  const qBranch = shellQuote(branch);
+  const push = `git -C ${qCwd} push -u origin ${qBranch}`;
+  const publish = `cleo worktree publish ${taskId} --path ${qCwd}`;
+  const prCreate = `gh pr create --head ${qBranch} --fill`;
   const details = {
     field: 'branch',
     taskId,
@@ -302,7 +306,7 @@ export function requirePushedWithPr(
       `Refusing to close ${taskId}: ${found.reason}; code is closed through a PR.`,
       {
         codeName: 'E_TASK_NO_PR',
-        fix: `Open its PR: ${prCreate} (run in ${cwd}), or ${publish}; then re-run the close.`,
+        fix: `Open its PR: ${prCreate} (run in ${qCwd}), or ${publish}; then re-run the close.`,
         details,
       },
     );
@@ -312,7 +316,7 @@ export function requirePushedWithPr(
     `Refusing to close ${taskId}: cannot confirm ${branch} is held by an open or merged PR (${found.reason}).`,
     {
       codeName: 'E_TASK_PR_UNKNOWN',
-      fix: `Check gh (gh auth status) and the network, then re-run the close; if no PR exists, open one: ${prCreate} (run in ${cwd}).`,
+      fix: `Check gh (gh auth status) and the network, then re-run the close; if no PR exists, open one: ${prCreate} (run in ${qCwd}).`,
       details,
     },
   );
