@@ -7,7 +7,7 @@ adrRefs:
   - ADR-063
   - ADR-065
 metadata:
-  version: 3.12.0
+  version: 3.13.0
   tier: on-demand
   install: harness
   covers:
@@ -17,7 +17,7 @@ metadata:
     - packages/core/src/release/cut.ts
     - packages/core/src/release/authorization.ts
   loomStage: release
-  lastReviewed: 2026-11-14
+  lastReviewed: 2026-12-14
   stability: stable
 ---
 
@@ -75,7 +75,7 @@ cleo release cut v2026.10.28 --sha <sha> --lead lead.md --yes   # the printed co
 **Standing authorization (T14141, D11215).** The owner grants it at a terminal with the owner-auth password: `cleo release authorize --scope canary|prerelease|stable|<version> --expires 7d --reason "<why>" [--uses <n>]` (at most 30d; no use limit unless `--uses`). It is signed with the enrolled owner key (`cleo config owner-enroll`), stored in `.cleo/release-authorizations.json` and the global store, recorded as an owner decision, and audited in `.cleo/audit/release-authorizations.jsonl`. `cleo release authorize --list` shows each grant's state; `--revoke <id>` (owner password too) ends one now with a signed revocation, and the revocation count is sealed in `.cleo/owner-settings.json` (commit it). An edited, unsigned or one-sided grant is ignored; an edited, unsigned or shortened revocation list makes every grant tampered (fail closed). `cleo doctor` reports both. A cut it allows carries `Authorized-by: <id>` in the tag message.
 
 - **Commit:** the newest first-parent commit of `origin/main` whose `CI` check run concluded `success`; `--sha` pins one, which must itself be green. Nothing reruns the test suites: CI already passed that tree.
-- **Notes:** the changesets added since the previous release tag, led by `--lead` (stored as the tag annotation). A changeset no merged PR brought in is refused (`E_RELEASE_UNMERGED_CHANGESET`); no green commit is `E_RELEASE_NO_GREEN_COMMIT`.
+- **Notes:** the changesets added since the previous release tag, led by `--lead` (stored as the tag annotation). A changeset no merged PR brought in is refused (`E_RELEASE_UNMERGED_CHANGESET`): the cut asks GitHub about the first-parent commit on main that added it (the PR's merge or squash commit, so a changeset added inside a merge counts), and one with no such commit is refused by path; no green commit is `E_RELEASE_NO_GREEN_COMMIT`.
 - **Docs rot (T14111):** the dry run shows `cleo docs rot` findings; a real stable cut refuses with `E_DOCS_ROT` before tagging while any stale, duplicate or orphaned doc remains; on a prerelease (canary) it is a warning only.
 - **Real-store smoke (T14250):** before a stable cut, check out the commit to cut and run `node scripts/release-mac-smoke.mjs --record <releaseEpicId>` (add `--project <dir>` once per extra project; each durability phase smokes this project and one other). It builds that commit and runs the built CLI on read-only copies of each real store in a sandboxed HOME: reads, a cancel cascade, `done --plan` on an epic with settled children, a docs fetch, an admission report and a session end, with the copy's test commands replaced so nothing starts a suite. `results.json` (commands, stores, CLI version, result) goes to `.cleo/release-smoke/<sha12>/` and is attached to the epic. A real stable cut reads that receipt and refuses with `E_RELEASE_SMOKE_MISSING` when it is missing, failed, or names another commit (the dry run shows it as `smoke`; a prerelease only warns). The fallback `cleo release open` applies the same gate to a stable version, against the dispatch branch head: fix forward and smoke the new commit.
 - **Provenance:** the merge sweep reconciles the newest stable tag automatically once its GitHub release exists (ADR-099); there is no manual reconcile step.

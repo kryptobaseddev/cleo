@@ -492,7 +492,11 @@ function auditCut(cwd: string, row: Record<string, string | boolean | null>): vo
   }
 }
 
-/** Changeset paths added in `from..to` (top-level `.changeset/*.md`, README excluded). */
+/**
+ * Changeset paths added in `from..to` (top-level `.changeset/*.md`, README excluded).
+ * The trees of `from` and `to` are compared, so a changeset that existed at
+ * `from` is never new here, even when it was modified since (T14966).
+ */
 function changesetPathsInRange(
   runner: ReleaseCutRunner,
   cwd: string,
@@ -508,6 +512,42 @@ function changesetPathsInRange(
     .map((p) => p.trim())
     .filter((p) => /^\.changeset\/[^/]+\.md$/.test(p) && basename(p) !== 'README.md')
     .sort();
+}
+
+/** A full commit id as `git log --format=%H` prints it. */
+const FULL_SHA = /^[0-9a-f]{40}$/;
+
+/**
+ * The default-branch commit that added `path` in `range`: the newest
+ * first-parent commit whose diff against its first parent adds it. That is the
+ * pull request's merge (or squash) commit, so a changeset added inside a merge
+ * commit is found too, and GitHub's `commits/<sha>/pulls` names the PR that
+ * merged it (T14966). Null when no commit adds it, so gh never gets an empty sha.
+ */
+function changesetAddCommit(
+  runner: ReleaseCutRunner,
+  cwd: string,
+  range: string,
+  path: string,
+): string | null {
+  const commit = runner
+    .runGit(
+      [
+        'log',
+        '--first-parent',
+        '--diff-merges=first-parent',
+        '--no-patch',
+        '--diff-filter=A',
+        '--format=%H',
+        '-1',
+        range,
+        '--',
+        path,
+      ],
+      cwd,
+    )
+    .trim();
+  return FULL_SHA.test(commit) ? commit : null;
 }
 
 /** Parse the changesets as they are at `ref`, without touching the working tree. */
@@ -748,26 +788,30 @@ export async function releaseCut(opts: ReleaseCutOptions): Promise<EngineResult<
 
   // A changeset must arrive through a merged pull request: that is what makes
   // "green CI on the sha" the whole gate (D11209).
+  const range = previousTag ? `${previousTag}..${sha}` : sha;
   const unmerged: Array<{ path: string; commit: string }> = [];
+  const unresolved: string[] = [];
   for (const path of paths) {
-    const commit = runner
-      .runGit(
-        [
-          'log',
-          '--diff-filter=A',
-          '--format=%H',
-          '-1',
-          previousTag ? `${previousTag}..${sha}` : sha,
-          '--',
-          path,
-        ],
-        cwd,
-      )
-      .trim();
+    const commit = changesetAddCommit(runner, cwd, range, path);
+    if (commit === null) {
+      unresolved.push(path);
+      continue;
+    }
     const pulls: Array<{ merged_at: string | null }> = JSON.parse(
       runner.runGh(['api', `repos/{owner}/{repo}/commits/${commit}/pulls`], cwd),
     );
     if (!pulls.some((pr) => pr.merged_at !== null)) unmerged.push({ path, commit });
+  }
+  if (unresolved.length > 0) {
+    return engineError(
+      E_RELEASE_UNMERGED_CHANGESET,
+      `${unresolved.length} changeset(s) have no commit adding them on the first-parent history of ${range}, so no merged pull request shows for them: ${unresolved.join(', ')}`,
+      {
+        exitCode: ExitCode.VALIDATION_ERROR,
+        fix: `Inspect each with \`git log --first-parent --diff-merges=first-parent --diff-filter=A --oneline ${range} -- <path>\`, land it through a reviewed pull request on ${branch}, then re-run`,
+        details: { range, changesets: unresolved.map((path) => ({ path, commit: null })) },
+      },
+    );
   }
   if (unmerged.length > 0) {
     return engineError(

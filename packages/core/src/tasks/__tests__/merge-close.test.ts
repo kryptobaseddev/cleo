@@ -975,6 +975,9 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
     expect(asked).not.toContain('repos/{owner}/{repo}/pulls/1/files?per_page=100&page=1');
     // An unreadable listing is null, never an empty proof.
     expect(await proof.listMergedPrsAt(['0'.repeat(40)], root)).toBeNull();
+    // T14966: an empty sha never reaches gh (`commits//pulls` is an HTTP 422).
+    expect(await proof.listMergedPrsAt([''], root)).toEqual([]);
+    expect(asked).not.toContain('repos/{owner}/{repo}/commits//pulls');
     const fix = prs?.[0];
     if (!fix) throw new Error('no PR');
     // No verdicts yet: not verdict-backed.

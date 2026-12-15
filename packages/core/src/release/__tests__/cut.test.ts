@@ -202,7 +202,8 @@ type CiFixture = Record<string, string | Record<string, string>>;
 function fakeRunner(
   ci: CiFixture,
   opts: {
-    merged?: boolean;
+    /** Commits `commits/<sha>/pulls` shows a merged PR for; absent = every commit (T14966). */
+    mergedAt?: readonly string[];
     failRef?: boolean;
     /** GitHub Release state per tag; absent = published (T14173). */
     releases?: Record<string, 'missing' | 'unreadable'>;
@@ -251,8 +252,13 @@ function fakeRunner(
           })),
         });
       }
-      if (path.endsWith('/pulls'))
-        return opts.merged === false ? '[]' : '[{"merged_at":"2026-10-28T00:00:00Z"}]';
+      const pulls = /commits\/(.*)\/pulls$/.exec(path);
+      if (pulls) {
+        // Real gh refuses an empty sha: `No commit found for SHA:  (HTTP 422)`.
+        if (!pulls[1]) throw new Error('gh: No commit found for SHA:  (HTTP 422)');
+        const merged = opts.mergedAt ? opts.mergedAt.includes(pulls[1]) : true;
+        return merged ? '[{"merged_at":"2026-10-28T00:00:00Z"}]' : '[]';
+      }
       if (path.includes('actions/workflows/release.yml/runs'))
         return JSON.stringify({ workflow_runs: opts.releaseRuns ?? [] });
       const release = /releases\/tags\/(.+)$/.exec(path);
@@ -700,6 +706,101 @@ describe('releaseCut from another checkout (T14160)', () => {
     expect(result.data.sweep.skippedReason).toContain('project checkout');
     expect(cleanups).toEqual([]);
     expect(result.data.cleanup?.skippedReason).toContain('project checkout');
+  });
+});
+
+describe('changeset add commits (T14966)', () => {
+  /** The commits whose `commits/<sha>/pulls` the cut asked gh for. */
+  const pullsAsked = (calls: string[][]): string[] =>
+    calls.flatMap((c) =>
+      c.flatMap((a) => {
+        const m = /commits\/(.*)\/pulls$/.exec(a);
+        return m ? [m[1] ?? ''] : [];
+      }),
+    );
+
+  it('finds a changeset added inside a merge commit and checks the PR that merged it', async () => {
+    git(work, 'switch', '--quiet', '-c', 'feat');
+    write(work, 'feat.txt', 'feat\n');
+    git(work, 'add', 'feat.txt');
+    git(work, 'commit', '--quiet', '-m', 'feat work');
+    git(work, 'switch', '--quiet', 'main');
+    write(work, 'main.txt', 'main\n');
+    git(work, 'add', 'main.txt');
+    git(work, 'commit', '--quiet', '-m', 'main moved');
+    // The PR branch syncs main and adds its changeset in that merge commit.
+    git(work, 'switch', '--quiet', 'feat');
+    git(work, 'merge', '--quiet', '--no-ff', '--no-commit', 'main');
+    write(work, '.changeset/merged-in.md', changeset('merged-in', 'T2', 'added in a merge'));
+    git(work, 'add', '.changeset/merged-in.md');
+    git(work, 'commit', '--quiet', '-m', 'Merge main into feat');
+    git(work, 'switch', '--quiet', 'main');
+    git(work, 'merge', '--quiet', '--no-ff', '-m', 'Merge pull request #7 from feat', 'feat');
+    const prMerge = git(work, 'rev-parse', 'HEAD');
+    git(work, 'push', '--quiet', 'origin', 'main');
+    // Plain `git log --diff-filter=A` skips merge commits and finds nothing here.
+    expect(
+      git(
+        work,
+        'log',
+        '--diff-filter=A',
+        '--format=%H',
+        `v${PREV}..${prMerge}`,
+        '--',
+        '.changeset/merged-in.md',
+      ),
+    ).toBe('');
+
+    const { runner, calls } = fakeRunner(
+      { [prMerge]: 'success' },
+      { mergedAt: [shas.fix, prMerge] },
+    );
+    const result = await releaseCut({ version: NEXT, projectRoot: work, dryRun: true, runner });
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.data.changesets).toEqual(['.changeset/merged-in.md', '.changeset/new-fix.md']);
+    expect(result.data.notes).toContain('added in a merge');
+    // The PR's merge commit on main, not the branch's own merge, is what gh is asked.
+    expect(pullsAsked(calls).sort()).toEqual([prMerge, shas.fix].sort());
+  });
+
+  it('never counts a changeset that existed at the previous tag, even when edited since', async () => {
+    write(work, '.changeset/old-fix.md', changeset('old-fix', 'T0', 'edited after release'));
+    git(work, 'add', '.changeset/old-fix.md');
+    git(work, 'commit', '--quiet', '-m', 'edit an old changeset');
+    const edited = git(work, 'rev-parse', 'HEAD');
+    git(work, 'push', '--quiet', 'origin', 'main');
+
+    const { runner, calls } = fakeRunner({ [edited]: 'success' }, { mergedAt: [shas.fix] });
+    const result = await releaseCut({ version: NEXT, projectRoot: work, dryRun: true, runner });
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.data.previousTag).toBe(`v${PREV}`);
+    expect(result.data.changesets).toEqual(['.changeset/new-fix.md']);
+    expect(result.data.notes).not.toContain('edited after release');
+    expect(result.data.notes).not.toContain('shipped last time');
+    expect(pullsAsked(calls)).toEqual([shas.fix]);
+  });
+
+  it('refuses a changeset with no add commit by path, never sending an empty sha to gh', async () => {
+    const { runner, calls } = fakeRunner({ [shas.head]: 'success' });
+    const blind: ReleaseCutRunner = {
+      runGh: runner.runGh,
+      runGit: (args, cwd) =>
+        args[0] === 'log' && args.includes('--diff-filter=A') ? '' : runner.runGit(args, cwd),
+    };
+    const result = await releaseCut({
+      version: NEXT,
+      projectRoot: work,
+      dryRun: true,
+      runner: blind,
+    });
+    const error = errorOf(result);
+    expect(error.code).toBe('E_RELEASE_UNMERGED_CHANGESET');
+    expect(error.message).toContain('.changeset/new-fix.md');
+    expect(error.message).toContain(`v${PREV}..${shas.head}`);
+    expect(error.fix).toContain('git log --first-parent --diff-merges=first-parent');
+    expect(pullsAsked(calls)).toEqual([]);
   });
 });
 
