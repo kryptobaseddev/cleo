@@ -39,7 +39,7 @@ import {
   childProjectionSourceKey,
 } from './ac-table.js';
 import { normalizeAcceptance } from './acceptance-input.js';
-import { type AddRetryFlags, closestValue } from './add-retry-command.js';
+import type { AddRetryFlags } from './add-retry-command.js';
 import type { DuplicateBypassAuditEntry } from './duplicate-bypass-audit.js';
 import { createAcceptanceEnforcement } from './enforcement.js';
 import {
@@ -583,8 +583,13 @@ interface ValidationIssue {
 function runnableAddFix(
   issue: ValidationIssue,
   options: AddTaskOptions,
-  rebuild: (options: AddTaskOptions, changes: AddRetryFlags) => string,
+  retry: {
+    buildAddRetryCommand: (options: AddTaskOptions, changes: AddRetryFlags) => string;
+    closestValue: (value: string, candidates: readonly string[]) => string;
+  },
 ): string | undefined {
+  const rebuild = retry.buildAddRetryCommand;
+  const closestValue = retry.closestValue;
   const fix = issue.fix;
   // A fix that is already a full command is kept; a `cleo add ... --flag <a|b>`
   // template is not runnable, so it is rebuilt below.
@@ -650,8 +655,8 @@ async function throwCombinedValidationError(
   options: AddTaskOptions,
 ): Promise<never> {
   // T14867 AC3: every validation refusal carries a runnable fix.
-  const { buildAddRetryCommand } = await loadRetryCommand();
-  for (const issue of issues) issue.fix = runnableAddFix(issue, options, buildAddRetryCommand);
+  const retry = await loadRetryCommand();
+  for (const issue of issues) issue.fix = runnableAddFix(issue, options, retry);
   const summary =
     issues.length === 1
       ? issues[0].message
@@ -1030,10 +1035,10 @@ export async function addTask(
     // T14867 AC3: the fix is a runnable command. A missing title gets the
     // placeholder; a too-long title is shortened to the 200-character limit.
     if (!(err instanceof CleoError)) throw err;
-    const { buildAddRetryCommand } = await loadRetryCommand();
+    const retry = await loadRetryCommand();
     // @sync-invariant none:input-shape an empty or over-long title is refused before anything is written
     throw new CleoError(err.code, err.message, {
-      fix: runnableAddFix({ field: 'title', message: err.message }, options, buildAddRetryCommand),
+      fix: runnableAddFix({ field: 'title', message: err.message }, options, retry),
       ...(err.details !== undefined ? { details: err.details } : {}),
       ...(err.codeName !== undefined ? { codeName: err.codeName } : {}),
       cause: err,
@@ -1098,10 +1103,10 @@ export async function addTask(
       validateTaskType(options.type);
     } catch (err) {
       if (!(err instanceof CleoError)) throw err;
-      const { buildAddRetryCommand } = await loadRetryCommand();
+      const retry = await loadRetryCommand();
       // @sync-invariant none:input-shape an invalid --type is refused before anything is written
       throw new CleoError(err.code, err.message, {
-        fix: runnableAddFix({ field: 'type', message: err.message }, options, buildAddRetryCommand),
+        fix: runnableAddFix({ field: 'type', message: err.message }, options, retry),
         ...(err.details !== undefined ? { details: err.details } : {}),
         ...(err.codeName !== undefined ? { codeName: err.codeName } : {}),
         cause: err,
@@ -1578,10 +1583,10 @@ export async function addTask(
     } catch (err) {
       // T14867 AC3: retry with the closest valid type.
       if (!(err instanceof CleoError)) throw err;
-      const { buildAddRetryCommand } = await loadRetryCommand();
+      const retry = await loadRetryCommand();
       // @sync-invariant none:input-shape an invalid --type is refused before anything is written
       throw new CleoError(err.code, err.message, {
-        fix: runnableAddFix({ field: 'type', message: err.message }, options, buildAddRetryCommand),
+        fix: runnableAddFix({ field: 'type', message: err.message }, options, retry),
         ...(err.details !== undefined ? { details: err.details } : {}),
         ...(err.codeName !== undefined ? { codeName: err.codeName } : {}),
         cause: err,
