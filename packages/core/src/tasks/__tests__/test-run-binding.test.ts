@@ -1173,3 +1173,86 @@ describe('JUnit XML and libtest JSON reports are test-run evidence (T14084)', ()
     );
   });
 });
+
+/**
+ * T14927: a migration-only change has no test file to run; a recorded
+ * migration dry-run receipt stands as its `test-run:` evidence, and only for
+ * such a change.
+ */
+describe('a migration dry-run receipt speaks for a migration-only change (T14927)', () => {
+  const MIGRATION = 'packages/a/migrations/0002_add_x.sql';
+
+  beforeEach(() => {
+    writeFileSync(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - "packages/*"\n');
+    mkdirSync(join(root, 'packages', 'a', 'src'), { recursive: true });
+    mkdirSync(join(root, 'packages', 'a', 'migrations', 'meta'), { recursive: true });
+    writeFileSync(join(root, 'packages', 'a', 'package.json'), JSON.stringify({ name: '@x/a' }));
+    writeFileSync(join(root, 'packages', 'a', 'src', 'index.ts'), 'export {};\n');
+    writeFileSync(join(root, 'packages', 'a', 'src', 'a.test.ts'), 'export {};\n');
+    writeFileSync(join(root, 'packages', 'a', 'migrations', 'meta', '_journal.json'), '{}\n');
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'workspace']);
+    const origin = `${root}-origin.git`;
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+    git(root, ['remote', 'add', 'origin', origin]);
+    git(root, ['push', '-q', '-u', 'origin', 'main']);
+    git(root, ['remote', 'set-head', 'origin', 'main']);
+    git(root, ['switch', '-q', '-c', 'task/T3']);
+    writeFileSync(join(root, MIGRATION), 'ALTER TABLE t ADD COLUMN x TEXT;\n');
+    writeFileSync(
+      join(root, 'packages', 'a', 'migrations', 'meta', '_journal.json'),
+      '{"entries":[2]}\n',
+    );
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'T3: add migration']);
+  });
+  afterEach(() => rmSync(`${root}-origin.git`, { recursive: true, force: true }));
+
+  /** A receipt of a dry-run that applied `migrations` and exited `exitCode`. */
+  function receipt(migrations: string[], exitCode = 0): string {
+    mkdirSync(join(root, 'reports'), { recursive: true });
+    const path = join(root, 'reports', 'migrate.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        kind: 'migration-dry-run',
+        command: ['pnpm', 'drizzle-kit', 'migrate', '--dry-run'],
+        exitCode,
+        migrations,
+        startTime: Date.now() + 5_000,
+      }),
+    );
+    return path;
+  }
+
+  it('AC1: a receipt naming the changed migration satisfies test-run', async () => {
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION]) }, root);
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(r.ok && r.atom).toMatchObject({ kind: 'test-run', passCount: 1, failCount: 0 });
+  });
+
+  it('refuses a receipt that does not name the changed migration', async () => {
+    const r = await validateAtom(
+      { kind: 'test-run', path: receipt(['packages/a/migrations/0001_init.sql']) },
+      root,
+    );
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /does not name the changed migration\(s\) packages\/a\/migrations\/0002_add_x\.sql/,
+    );
+  });
+
+  it('refuses it for a change that also touches code', async () => {
+    writeFileSync(join(root, 'packages', 'a', 'src', 'index.ts'), 'export const x = 1;\n');
+    git(root, ['commit', '-q', '-am', 'T3: and code']);
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION]) }, root);
+    expect(!r.ok && r.reason, JSON.stringify(r)).toMatch(
+      /speaks only for a migration-only change.*packages\/a\/src\/index\.ts/,
+    );
+  });
+
+  it('refuses a dry-run that exited non-zero', async () => {
+    const r = await validateAtom({ kind: 'test-run', path: receipt([MIGRATION], 1) }, root);
+    expect(!r.ok && r.codeName).toBe('E_EVIDENCE_TESTS_FAILED');
+    expect(!r.ok && r.reason).toMatch(/migration dry-run exited 1/);
+  });
+});

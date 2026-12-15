@@ -136,6 +136,15 @@ gh workflow run repeat-run.yml -f test=packages/core/src/x/__tests__/y.test.ts -
 cleo verify T### --gate testsPassed --evidence "ci:1234;ci-run:40812345678;satisfies:T####AC2"
 ```
 
+A workflow-only change (every changed path a `.github/workflows/*.yml` file)
+has no test to repeat (T14927). Record the green `push` run, on the default
+branch, of each workflow it changed: those runs satisfy `testsPassed` on their
+own. The run must contain the implemented commit.
+
+```bash
+cleo verify T### --gate testsPassed --evidence "ci-run:40812345679;satisfies:T####AC1"
+```
+
 ### `test-run:<json-path>`
 
 Path to a vitest JSON output file. Re-validated by hash. Preferred for
@@ -155,6 +164,16 @@ set whose total is a number is read:
 | vitest `--reporter=json`, jest `--json` | `numTotalTests` | `numPassedTests` | `numFailedTests` | `numPendingTests`, `numTodoTests` |
 | a runner's summary output (bun test, tsx --test) | `total` | `passed` | `failed` | `skipped`, `todo` |
 | node --test summary | `tests` | `pass` | `fail`, `cancelled` | `skipped`, `todo` |
+
+node:test's TAP output names no test files, so it cannot cover a change's
+packages; record `node --test --test-reporter=junit` output instead, which
+names each test's file (T14927).
+
+A migration-only change (every changed path in a `migrations/`, `migration/`
+or `migrate/` directory) has no test file to run. Record a migration dry-run
+receipt as `test-run:` instead (T14927); it must name every changed migration
+(a `meta/` directory's journal and snapshots aside) and exit 0:
+`{"kind":"migration-dry-run","command":["pnpm","drizzle-kit","migrate","--dry-run"],"exitCode":0,"migrations":["db/migrations/0012_add_x.sql"],"startTime":<epoch ms>}`.
 
 For example, `{"total":43,"passed":42,"failed":0,"skipped":1}`. Every count
 must be a non-negative integer, and passed + failed + skipped/todo must equal

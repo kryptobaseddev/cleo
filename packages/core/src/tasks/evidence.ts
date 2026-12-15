@@ -278,7 +278,9 @@ export type ParsedAtom =
   | {
       /**
        * A green repeat-run.yml run (T14149): `ci-run:<runId>`. Links criteria
-       * that need a heavy or repeated run; never `testsPassed` on its own.
+       * that need a heavy or repeated run; never `testsPassed` on its own. A
+       * default-branch push run of a changed workflow (T14927) satisfies
+       * `testsPassed` for a workflow-only change.
        */
       kind: 'ci-run';
       runId: number;
@@ -3895,6 +3897,43 @@ function deletionNoteRefusal(
 }
 
 /**
+ * Why `ci-run:` atoms cannot carry `testsPassed` in a write with no other test
+ * result (T14927), or null. A repeat-run links criteria and never stands
+ * alone (T14149); push runs stand for a workflow-only change only when they
+ * cover every workflow it changed.
+ */
+function pushRunCoverageGap(
+  context: EvidenceValidationContext,
+  atoms: readonly EvidenceAtom[],
+): string | null {
+  const runs = atoms.flatMap((atom) => (atom.kind === 'ci-run' ? [atom] : []));
+  const otherResult = atoms.some(
+    (atom) =>
+      atom.kind === 'test-run' ||
+      atom.kind === 'tool' ||
+      atom.kind === 'ci' ||
+      (atom.kind === 'deploy' && atom.satisfiesGates.includes('testsPassed')),
+  );
+  if (runs.length === 0 || otherResult) return null;
+  const repeat = runs.filter((run) => run.event !== 'push');
+  if (repeat.length > 0)
+    return (
+      `ci-run:${repeat[0]!.runId} is a repeat-run: it links the criteria that need a repeated run ` +
+      'and does not satisfy testsPassed on its own. Record it beside ci:<pr>, tool:test or a ' +
+      'test-run: report.'
+    );
+  const proven = new Set(runs.map((run) => run.workflow));
+  const unproven = taskChangePaths(context).filter((path) => !proven.has(path));
+  if (unproven.length > 0)
+    return (
+      `A workflow-only change is tested by a green default-branch push run of each workflow it ` +
+      `changed; none is recorded for ${unproven.join(', ')}. Add ci-run:<runId> of its push run, ` +
+      'or record ci:<pr>.'
+    );
+  return null;
+}
+
+/**
  * Require explicit criterion linkage to inspected artifacts and real gate results.
  * @param context - Current task classification, requested gates and criterion records.
  * @param gate - Individual gate whose evidence is being assessed.
@@ -3960,6 +3999,11 @@ export function checkTaskEvidenceContext(
       return 'Documentation-only PR evidence cannot implement the current code task.';
   }
   if (!['implemented', 'testsPassed', 'qaPassed'].includes(gate)) return null;
+  // T14927: ci-run alone carries testsPassed only as push runs of a workflow-only change.
+  if (gate === 'testsPassed') {
+    const gap = pushRunCoverageGap(context, atoms);
+    if (gap !== null) return gap;
+  }
   if (
     classifyEvidenceTask(context) === 'code' &&
     (gate === 'testsPassed' || gate === 'qaPassed') &&
@@ -3969,6 +4013,7 @@ export function checkTaskEvidenceContext(
         atom.kind === 'qa-run' ||
         atom.kind === 'ci' ||
         (atom.kind === 'deploy' && atom.satisfiesGates.includes(gate)) ||
+        (atom.kind === 'ci-run' && atom.event === 'push' && gate === 'testsPassed') ||
         (atom.kind === 'tool' && (!atom.notApplicable || atom.nonCodeChange === true)),
     )
   ) {
@@ -4563,7 +4608,9 @@ export async function boundHeadGapReason(
         : run.kind === 'deploy'
           ? `deploy:${run.provider}/${run.deploymentId} serves ${head.slice(0, 12)}`
           : run.kind === 'ci-run'
-            ? `ci-run:${run.runId} (${run.test} x${run.runs}) tested ${head.slice(0, 12)}`
+            ? run.event === 'push'
+              ? `ci-run:${run.runId} (push run of ${run.workflow}) ran ${head.slice(0, 12)}`
+              : `ci-run:${run.runId} (${run.test} x${run.runs}) tested ${head.slice(0, 12)}`
             : `${run.kind}:${run.path} was bound at ${head.slice(0, 12)}`;
     if (missing !== null) {
       return (
@@ -4585,8 +4632,10 @@ export async function boundHeadGapReason(
     }
     if (run.kind === 'ci-run') {
       return (
-        `${bound}, which does not contain ${task.id}'s implemented commit ${shas}: dispatch ` +
-        'repeat-run.yml on the default branch after the change merged, and record that run.'
+        `${bound}, which does not contain ${task.id}'s implemented commit ${shas}: ` +
+        (run.event === 'push'
+          ? `record the push run of ${run.workflow} for the merge that landed the change.`
+          : 'dispatch repeat-run.yml on the default branch after the change merged, and record that run.')
       );
     }
     if (run.kind === 'deploy') {

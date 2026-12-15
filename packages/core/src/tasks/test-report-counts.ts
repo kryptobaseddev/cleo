@@ -44,6 +44,8 @@ export type AdaptedTestRun = {
   readonly numFailedTests: number;
   readonly numPendingTests: number;
   readonly numTodoTests: number;
+  /** A migration dry-run receipt's migrations, root-relative (T14927); absent for test reports. */
+  readonly migrations?: readonly string[];
 };
 
 /** An adapted report that cannot stand as test-run evidence, and why. */
@@ -212,13 +214,16 @@ function countAttribute(attrs: Map<string, string>, name: string): number | null
  * classes, which then cover no file). A `tests`, `failures`, `errors` or
  * `skipped` total the report states must equal its testcases, and the run
  * time is the earliest suite `timestamp`. Nested `<testsuite>` elements are
- * refused rather than undercounted.
+ * refused rather than undercounted, except in node:test's JUnit output, which
+ * is read by its own summary (T14927).
  *
  * @param text - The report file's text.
  * @returns The adapted report, a refusal, or null when it is not JUnit XML.
  * @task T14084
  */
 export function junitTestRun(text: string): AdaptedTestRun | AdaptedTestRunRefusal | null {
+  const node = nodeJunitTestRun(text);
+  if (node !== null) return node;
   const body = text.replace(/^﻿/, '').replace(/<!--[\s\S]*?-->/g, '');
   if (!/^\s*</.test(body) || !/<testsuite\b/.test(body)) return null;
   const files = new Map<string, JunitOutcome[]>();
@@ -272,6 +277,173 @@ export function junitTestRun(text: string): AdaptedTestRun | AdaptedTestRunRefus
         `JUnit report states ${stated.tests} tests (${stated.failed} failed or errored, ${stated.skipped} skipped), ` +
         `but its testcases count ${all.length} (${count('failed')} failed, ${count('skipped')} skipped)`,
       codeName: 'E_EVIDENCE_INVALID',
+    };
+  return {
+    ...(Number.isFinite(startTime) ? { startTime } : {}),
+    numTotalTests: all.length,
+    numPassedTests: count('passed'),
+    numFailedTests: count('failed'),
+    numPendingTests: count('skipped'),
+    numTodoTests: 0,
+    testResults: [...files].map(([file, outcomes]) => ({
+      name: file,
+      status: outcomes.includes('failed') ? 'failed' : 'passed',
+      assertionResults: outcomes.map((status) => ({ status })),
+    })),
+  };
+}
+
+/** The `kind` a migration dry-run receipt states (T14927). */
+export const MIGRATION_DRY_RUN_KIND = 'migration-dry-run';
+
+/**
+ * Read a migration dry-run receipt (T14927): a recorded run of the project's
+ * migration tool in dry-run mode, which applies the pending migrations to a
+ * throwaway or rolled-back database. It stands as `test-run:` evidence for a
+ * migration-only change, which has no test file of its own to run (the
+ * binding refuses it for any other change: `migrationReceiptCoversChange` in
+ * test-run-binding.ts). Null when `parsed` is not one (`kind` is not
+ * {@link MIGRATION_DRY_RUN_KIND}).
+ *
+ * Shape: `{"kind":"migration-dry-run","command":[...],"exitCode":0,
+ * "migrations":["db/migrations/0012_add_x.sql"],"startTime":<epoch ms>}`.
+ * Each migration it applied counts as one passing test; a non-zero exit
+ * refuses it.
+ *
+ * @param parsed - The parsed JSON value.
+ * @returns The adapted receipt, a refusal, or null when it is not a migration receipt.
+ * @task T14927
+ */
+export function migrationDryRunTestRun(
+  parsed: unknown,
+): AdaptedTestRun | AdaptedTestRunRefusal | null {
+  if (!isRecord(parsed) || parsed.kind !== MIGRATION_DRY_RUN_KIND) return null;
+  const invalid = (refusal: string): AdaptedTestRunRefusal => ({
+    refusal: `the migration dry-run receipt ${refusal}`,
+    codeName: 'E_EVIDENCE_INVALID',
+  });
+  const { command, exitCode, migrations, startTime } = parsed;
+  if (!Array.isArray(command) || command.length === 0 || command.some((w) => typeof w !== 'string'))
+    return invalid('needs "command", the argv that ran, as a non-empty array of strings');
+  if (typeof exitCode !== 'number' || !Number.isInteger(exitCode))
+    return invalid('needs "exitCode", the integer exit code of the run');
+  if (exitCode !== 0)
+    return {
+      refusal: `the migration dry-run exited ${exitCode}`,
+      codeName: 'E_EVIDENCE_TESTS_FAILED',
+    };
+  if (
+    !Array.isArray(migrations) ||
+    migrations.length === 0 ||
+    migrations.some((m) => typeof m !== 'string' || m.trim() === '')
+  )
+    return invalid(
+      'needs "migrations", the migration files the run applied, as a non-empty array of paths',
+    );
+  if (startTime !== undefined && !(typeof startTime === 'number' && Number.isFinite(startTime)))
+    return invalid('states a "startTime" that is not epoch milliseconds');
+  const applied = [...new Set(migrations as string[])];
+  return {
+    ...(typeof startTime === 'number' ? { startTime } : {}),
+    numTotalTests: applied.length,
+    numPassedTests: applied.length,
+    numFailedTests: 0,
+    numPendingTests: 0,
+    numTodoTests: 0,
+    testResults: [],
+    migrations: applied,
+  };
+}
+
+/** node:test's JUnit summary comments (`<!-- tests 5 -->`), written after the last testcase. */
+const NODE_JUNIT_SUMMARY = /<!-- (tests|pass|fail|cancelled|skipped|todo) (\d+) -->/g;
+
+/**
+ * Adapt node:test's JUnit output (`node --test --test-reporter=junit`) to the
+ * vitest shape (T14927); null when `text` is not one (no `<testsuites>` root
+ * with node's `<!-- tests N -->`, `<!-- pass N -->` and `<!-- fail N -->`
+ * summary comments).
+ *
+ * Unlike its TAP output, node's JUnit names each test's file (`file`, an
+ * absolute path), so the report maps to the test files it ran. node writes a
+ * top-level test as a `<testcase>` directly under `<testsuites>` and a
+ * `describe` as a nested `<testsuite>`, whose `tests` attribute counts its
+ * child suites too, so every `<testcase>` is read wherever it sits and the
+ * totals are checked against the summary comments instead: `fail` plus
+ * `cancelled` failed, `skipped` plus `todo` pending.
+ *
+ * As in TAP (T14161), a file that declares no tests is reported as one
+ * passing testcase named after the file; a childless passing testcase whose
+ * `file` ends with its name counts as zero tests.
+ *
+ * @param text - The report file's text.
+ * @returns The adapted report, a refusal, or null when it is not node:test JUnit.
+ * @task T14927
+ */
+function nodeJunitTestRun(text: string): AdaptedTestRun | AdaptedTestRunRefusal | null {
+  const summary = new Map<string, number>();
+  for (const match of text.matchAll(NODE_JUNIT_SUMMARY)) summary.set(match[1]!, Number(match[2]));
+  const tests = summary.get('tests');
+  const pass = summary.get('pass');
+  const fail = summary.get('fail');
+  if (
+    !/<testsuites\b/.test(text) ||
+    tests === undefined ||
+    pass === undefined ||
+    fail === undefined
+  )
+    return null;
+  const body = text.replace(/<!--[\s\S]*?-->/g, '');
+  let startTime = Number.POSITIVE_INFINITY;
+  for (const suite of body.matchAll(/<testsuite\b([^>]*)>/g)) {
+    const at = Date.parse(xmlAttributes(suite[1] ?? '').get('timestamp') ?? '');
+    if (Number.isFinite(at)) startTime = Math.min(startTime, at);
+  }
+  const files = new Map<string, JunitOutcome[]>();
+  const emptyFiles: string[] = [];
+  for (const testcase of body.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)) {
+    const attrs = xmlAttributes(testcase[1] ?? '');
+    const inner = testcase[2] ?? '';
+    const outcome: JunitOutcome = /<(?:failure|error)\b/.test(inner)
+      ? 'failed'
+      : /<skipped\b/.test(inner)
+        ? 'skipped'
+        : 'passed';
+    const name = attrs.get('name') ?? '';
+    const file = attrs.get('file') || 'junit';
+    const namesFile =
+      name !== '' && (file === name || file.endsWith(`/${name}`) || file.endsWith(`\\${name}`));
+    if (outcome === 'passed' && inner.trim() === '' && namesFile) {
+      emptyFiles.push(name);
+      continue;
+    }
+    files.set(file, [...(files.get(file) ?? []), outcome]);
+  }
+  const all = [...files.values()].flat();
+  const count = (outcome: JunitOutcome): number => all.filter((o) => o === outcome).length;
+  const stated = {
+    tests: tests - emptyFiles.length,
+    passed: pass - emptyFiles.length,
+    failed: fail + (summary.get('cancelled') ?? 0),
+  };
+  if (
+    stated.tests !== all.length ||
+    stated.passed !== count('passed') ||
+    stated.failed !== count('failed')
+  )
+    return {
+      refusal:
+        `its node:test JUnit summary states ${stated.tests} tests (${stated.passed} passed, ${stated.failed} failed or cancelled), ` +
+        `but its testcases count ${all.length} (${count('passed')} passed, ${count('failed')} failed)`,
+      codeName: 'E_EVIDENCE_INVALID',
+    };
+  if (all.length === 0)
+    return {
+      refusal:
+        emptyFiles.length === 0
+          ? 'its node:test JUnit output reports zero tests'
+          : `its node:test JUnit output reports zero tests (test files with no tests: ${emptyFiles.join(', ')})`,
+      codeName: 'E_EVIDENCE_TESTS_FAILED',
     };
   return {
     ...(Number.isFinite(startTime) ? { startTime } : {}),
@@ -592,7 +764,8 @@ export function reportCounts(
  * console output is re-emitted as indented or `# ` comment lines before that
  * plan, so it cannot forge the summary.
  *
- * TAP names no files, so the adapted report covers none.
+ * TAP names no files, so the adapted report covers none; node's JUnit
+ * reporter (`--test-reporter=junit`) names them (T14927).
  *
  * T14161: a file that declares no tests is reported as one passing top-level
  * test named after the file (`ok 1 - smoke/empty.test.mjs`, `type: 'test'`,
@@ -731,6 +904,7 @@ export function assertionDisagreement(
 /** The report formats {@link readTestReport} tries, in order, as refusals name them. */
 export const TEST_REPORT_FORMATS = [
   'JUnit XML',
+  'migration dry-run receipt',
   'Playwright JSON',
   'vitest/jest JSON',
   'runner summary JSON',
@@ -831,8 +1005,8 @@ export function readParsedTestReport(parsed: unknown): ReadTestReport | RefusedT
 
 /**
  * Read a test report's text in any supported format (T14124): JUnit XML, a
- * JSON report ({@link readParsedTestReport}), libtest JSON lines, or node:test
- * TAP. Each is adapted to the vitest shape and counted under the same rules.
+ * migration dry-run receipt ({@link migrationDryRunTestRun}), a JSON report
+ * ({@link readParsedTestReport}), libtest JSON lines, or node:test TAP. Each is adapted to the vitest shape and counted under the same rules.
  *
  * @param text - The report's text (a file, or a run's captured output).
  * @param options - `cwd`: where a TAP run's file names resolve (T14161).
@@ -857,6 +1031,8 @@ export function readTestReport(
   } catch {
     isJson = false;
   }
+  const migration = isJson ? migrationDryRunTestRun(parsed) : null;
+  if (migration !== null) return adapted(migration, 'migration dry-run receipt');
   // A one-line libtest report is a JSON object too; only a recognised JSON
   // report stops the search.
   const json = isJson ? readParsedTestReport(parsed) : null;

@@ -18,6 +18,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { validateAtom } from '../evidence.js';
 import { runGates } from '../gate-runner.js';
 import { readTestReport, TEST_REPORT_FORMATS } from '../test-report-counts.js';
+import { coveredTestFiles } from '../test-run-binding.js';
 
 let root: string;
 
@@ -308,5 +309,104 @@ describe('a node:test file with no tests counts zero (T14161)', () => {
     });
     expect(result?.result).toBe('error');
     expect(result?.errorMessage).toContain('zero tests');
+  });
+});
+
+/**
+ * T14927: node:test's TAP names no test files, so its report covered none of
+ * a change's packages. Its JUnit reporter names each test's file; the
+ * fixture is real Node 26.12 `--test-reporter=junit` output with the run's
+ * directory replaced by the test root.
+ */
+describe('node:test JUnit output maps to its test files (T14927)', () => {
+  const nodeJunit = (dir: string, extra = '', summary = { tests: 5, pass: 4, fail: 0 }) =>
+    [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<testsuites>',
+      `\t<testcase name="top a" time="0.000476" classname="test" file="${dir}/a.test.mjs"/>`,
+      '\t<testsuite name="grp" time="0.001011" disabled="0" errors="0" tests="2" failures="0" skipped="0" timestamp="2026-12-15T04:17:17.348Z" hostname="h">',
+      `\t\t<testcase name="inner" time="0.000092" classname="grp" file="${dir}/a.test.mjs"/>`,
+      '\t\t<testsuite name="deep" time="0.000710" disabled="0" errors="0" tests="1" failures="0" skipped="0" timestamp="2026-12-15T04:17:17.348Z" hostname="h">',
+      `\t\t\t<testcase name="x" time="0.000591" classname="grp.deep" file="${dir}/a.test.mjs"/>`,
+      '\t\t</testsuite>',
+      '\t</testsuite>',
+      `\t<testcase name="top b" time="0.000372" classname="test" file="${dir}/sub/b.test.mjs"/>`,
+      `\t<testcase name="fails b" time="0.000094" classname="test" file="${dir}/sub/b.test.mjs">`,
+      '\t\t<skipped type="skipped" message="true"/>',
+      '\t</testcase>',
+      extra,
+      `\t<!-- tests ${summary.tests} -->`,
+      '\t<!-- suites 2 -->',
+      `\t<!-- pass ${summary.pass} -->`,
+      `\t<!-- fail ${summary.fail} -->`,
+      '\t<!-- cancelled 0 -->',
+      '\t<!-- skipped 1 -->',
+      '\t<!-- todo 0 -->',
+      '\t<!-- duration_ms 139.471292 -->',
+      '</testsuites>',
+      '',
+    ].join('\n');
+
+  it('AC3: nested describes and top-level tests count, each under its file', async () => {
+    const read = readTestReport(nodeJunit(root));
+    expect(read?.ok, JSON.stringify(read)).toBe(true);
+    if (!read?.ok) return;
+    expect([read.format, read.counts.passed, read.counts.total]).toEqual(['JUnit XML', 4, 5]);
+    expect(coveredTestFiles(read.report, root)).toEqual(['a.test.mjs', 'sub/b.test.mjs']);
+    await writeFile(join(root, 'node-junit.xml'), nodeJunit(root));
+    const atom = await validateAtom({ kind: 'test-run', path: 'node-junit.xml' }, root);
+    expect(atom.ok, JSON.stringify(atom)).toBe(true);
+    expect(atom.ok && atom.atom.kind === 'test-run' && atom.atom.testFiles).toEqual([
+      'a.test.mjs',
+      'sub/b.test.mjs',
+    ]);
+  });
+
+  it('a file with no tests counts zero, as in TAP (T14161)', () => {
+    const empty = `\t<testcase name="empty.test.mjs" time="0.07" classname="test" file="${root}/empty.test.mjs"/>`;
+    const read = readTestReport(nodeJunit(root, empty, { tests: 6, pass: 5, fail: 0 }));
+    expect(read?.ok && [read.counts.passed, read.counts.total]).toEqual([4, 5]);
+    expect(read?.ok && coveredTestFiles(read.report, root)).not.toContain('empty.test.mjs');
+  });
+
+  it('a failing test fails the report; a summary its testcases contradict is refused', () => {
+    const failing = `\t<testcase name="bad" classname="test" file="${root}/c.test.mjs"><failure type="testCodeFailure" message="x"/></testcase>`;
+    const read = readTestReport(nodeJunit(root, failing, { tests: 6, pass: 4, fail: 1 }));
+    expect(read?.ok && read.counts.failed).toBe(1);
+    const lying = readTestReport(nodeJunit(root, '', { tests: 9, pass: 8, fail: 0 }));
+    expect(lying !== null && !lying.ok && lying.reason).toMatch(
+      /node:test JUnit summary states 9 tests/,
+    );
+  });
+});
+
+/** T14927: a migration dry-run receipt reads as one passing test per migration. */
+describe('a migration dry-run receipt (T14927)', () => {
+  const receipt = {
+    kind: 'migration-dry-run',
+    command: ['pnpm', 'drizzle-kit', 'migrate', '--dry-run'],
+    exitCode: 0,
+    migrations: ['db/migrations/0001_a.sql', 'db/migrations/0002_b.sql'],
+    startTime,
+  };
+
+  it('AC1: reads as its own format, lists no test files, and carries its migrations', () => {
+    const read = readTestReport(JSON.stringify(receipt));
+    expect(read?.ok, JSON.stringify(read)).toBe(true);
+    if (!read?.ok) return;
+    expect([read.format, read.counts.passed, read.counts.total]).toEqual([
+      'migration dry-run receipt',
+      2,
+      2,
+    ]);
+    expect(coveredTestFiles(read.report, root)).toEqual([]);
+    expect(read.report.migrations).toEqual(receipt.migrations);
+  });
+
+  it('refuses a malformed or failed receipt', () => {
+    const failed = readTestReport(JSON.stringify({ ...receipt, exitCode: 2 }));
+    expect(failed !== null && !failed.ok && failed.codeName).toBe('E_EVIDENCE_TESTS_FAILED');
+    const empty = readTestReport(JSON.stringify({ ...receipt, migrations: [] }));
+    expect(empty !== null && !empty.ok && empty.reason).toMatch(/needs "migrations"/);
   });
 });

@@ -60,7 +60,9 @@
  *     Docs-only changes, and checkouts with no origin to diff against, are
  *     not judged. The `test-run:` reports of one evidence write are judged
  *     together: a vitest report and a Playwright report (`playwrightTestRun` in test-report-counts.ts)
- *     cover a change's unit and e2e files between them (T14031).
+ *     cover a change's unit and e2e files between them (T14031). A migration
+ *     dry-run receipt speaks only for a migration-only change and must name
+ *     every changed migration ({@link migrationReceiptCoversChange}, T14927).
  *  3. **Identity.** HEAD and the tool cache's tree hash (T12958) at verify time are
  *     recorded, and `cleo complete` refuses the atom once that tree moved
  *     (unless merged CI or a full run carries the gate).
@@ -109,6 +111,12 @@ export interface TestRunReport {
     name?: string;
     assertionResults?: Array<{ status?: string }>;
   }>;
+  /**
+   * Set only on a migration dry-run receipt (T14927): the migrations it
+   * applied. Such a report is judged by {@link migrationReceiptCoversChange},
+   * never by test-file coverage.
+   */
+  migrations?: readonly string[];
 }
 
 /**
@@ -666,8 +674,67 @@ export function bindTestRunReport(
       : {};
   if (changed === null || changed.length === 0)
     return { ok: true, untestedPackages: [], ...run, ...setAside };
-  const covered = testRunCoversChange(root, changed, testFiles);
+  const covered =
+    report.migrations !== undefined
+      ? migrationReceiptCoversChange(root, changed, report.migrations)
+      : testRunCoversChange(root, changed, testFiles);
   return covered.ok ? { ...covered, ...run, ...setAside } : covered;
+}
+
+/**
+ * A path in a migrations directory (`migrations/`, `migration/` or Rails'
+ * `migrate/` at any depth): what a migration dry-run receipt can speak for
+ * (T14927).
+ */
+export const MIGRATION_PATH = /(?:^|\/)(?:migrations?|migrate)\//;
+
+/**
+ * Whether a migration dry-run receipt speaks for a change (T14927). It does
+ * only for a migration-only change: every changed path, CLEO config aside
+ * (left to `tool:config-schema`, T13778), lies in a migrations directory
+ * ({@link MIGRATION_PATH}), and the receipt names every changed migration
+ * that still exists — bookkeeping under a `meta/` directory (drizzle's
+ * journal and snapshots) excepted. Any other change needs a test run.
+ *
+ * @param root - The checkout the change is relative to.
+ * @param changed - The change's paths, relative to `root`.
+ * @param migrations - The migrations the receipt applied (root-relative or absolute).
+ * @returns The refusal, or the binding.
+ * @task T14927
+ */
+export function migrationReceiptCoversChange(
+  root: string,
+  changed: readonly string[],
+  migrations: readonly string[],
+): TestRunBinding {
+  const refuse = (reason: string): TestRunBinding => ({
+    ok: false,
+    codeName: 'E_EVIDENCE_INSUFFICIENT',
+    reason,
+  });
+  const configPaths = changed.filter((p) => cleoConfigSchemaFor(p) !== null);
+  const code = changed.filter((p) => cleoConfigSchemaFor(p) === null);
+  const other = code.filter((p) => !MIGRATION_PATH.test(p));
+  if (other.length > 0)
+    return refuse(
+      `A migration dry-run receipt speaks only for a migration-only change, and this change also ` +
+        `touches ${someNames(other)}. Record a test-run: report or tool:test-affected for the change ` +
+        '(the receipt may sit beside it in the same write).',
+    );
+  const named = new Set(
+    migrations.map((m) =>
+      (isAbsolute(m) ? relative(root, m) : m).split('\\').join('/').replace(/^\.\//, ''),
+    ),
+  );
+  const unnamed = code.filter(
+    (p) => !/(?:^|\/)meta\//.test(p) && mtimeOf(resolve(root, p)) !== null && !named.has(p),
+  );
+  if (unnamed.length > 0)
+    return refuse(
+      `The migration dry-run receipt does not name the changed migration(s) ${someNames(unnamed)}. ` +
+        'Dry-run them and record a receipt whose "migrations" lists each one.',
+    );
+  return { ok: true, untestedPackages: [], ...(configPaths.length > 0 ? { configPaths } : {}) };
 }
 
 /**
@@ -934,7 +1001,8 @@ function testRunMeetsRequirement(
   return refuse(
     `${
       testFiles.length === 0
-        ? 'test-run report lists no test files, so it covers no test file of'
+        ? 'test-run report lists no test files (node:test TAP names none: record its ' +
+          '--test-reporter=junit output instead), so it covers no test file of'
         : 'test-run report covers no test file of'
     } ${someNames(labelled)}. A targeted report must cover ${TARGETED_RUN_COVERAGE}. ` +
       'Run those tests and record the report, or record tool:test-affected (or tool:test).',

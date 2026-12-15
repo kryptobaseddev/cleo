@@ -10,10 +10,10 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { EvidenceAtom } from '@cleocode/contracts';
+import type { EvidenceAtom, EvidenceValidationContext } from '@cleocode/contracts';
 import { parseEvidenceString, validateEvidenceForGate } from '@cleocode/contracts';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { boundHeadGapReason } from '../../tasks/evidence.js';
+import { boundHeadGapReason, checkTaskEvidenceContext } from '../../tasks/evidence.js';
 import {
   type CiRunRecord,
   type RepeatReport,
@@ -93,15 +93,37 @@ const resolve = (
     fetchReport: () => rep,
   });
 
+/** A code task whose change is `files`, with no criteria to link. */
+const taskContext = (files: string[]): EvidenceValidationContext => ({
+  task: { id: 'T13047', kind: 'work', labels: [], files, acceptance: [] },
+  gates: ['testsPassed'],
+  criteria: [],
+});
+
 describe('ci-run: atom parsing (T14149)', () => {
   it('parses ci-run:<runId> and refuses a non-integer id', () => {
     expect(parseEvidenceString(`ci-run:${RUN_ID}`)).toEqual([{ kind: 'ci-run', runId: RUN_ID }]);
     expect(() => parseEvidenceString('ci-run:abc')).toThrow(/positive integer run id/);
   });
 
-  it('never satisfies testsPassed on its own', () => {
+  it('a repeat-run never satisfies testsPassed on its own (T14927: judged with the task)', () => {
+    // The kind meets the gate's minimum since push runs of a workflow-only
+    // change stand alone (T14927); a repeat-run alone is refused in context.
     const alone = validateEvidenceForGate('testsPassed', [{ kind: 'ci-run', runId: RUN_ID }]);
-    expect(alone.ok).toBe(false);
+    expect(alone.ok).toBe(true);
+    const repeat: EvidenceAtom = {
+      kind: 'ci-run',
+      runId: RUN_ID,
+      headSha: work,
+      test: TEST,
+      runs: 50,
+      attempt: 1,
+      workflow: '.github/workflows/repeat-run.yml',
+      taskId: 'T13047',
+    };
+    expect(checkTaskEvidenceContext(taskContext([TEST]), 'testsPassed', [repeat])).toMatch(
+      /is a repeat-run: it links the criteria .* does not satisfy testsPassed on its own/,
+    );
   });
 });
 
@@ -239,6 +261,73 @@ describe('ci-run: recheck at cleo complete (T14149)', () => {
     const r = recheckCiRunAtom(recorded, repo, () =>
       record({ headSha: 'f'.repeat(40), attempt: 2, conclusion: 'failure' }),
     );
+    expect(!r.ok && r.reason).toMatch(/attempt 2 concluded failure/);
+  });
+});
+
+/**
+ * T14927: a workflow-only change has no test to repeat; the changed
+ * workflow's green push run on the default branch is its test.
+ */
+describe('ci-run: a green main push run of a changed workflow (T14927)', () => {
+  const WORKFLOW = '.github/workflows/deploy.yml';
+  const OTHER = '.github/workflows/nightly.yml';
+  const push = (over: Partial<CiRunRecord> = {}): CiRunRecord =>
+    record({ path: WORKFLOW, event: 'push', displayTitle: 'Merge pull request #9', ...over });
+  const pushAtom = (workflow: string): EvidenceAtom => ({
+    kind: 'ci-run',
+    runId: RUN_ID,
+    headSha: work,
+    test: workflow,
+    runs: 1,
+    attempt: 1,
+    workflow,
+    event: 'push',
+    taskId: 'T13047',
+  });
+
+  it('AC2: accepts it for a workflow-only change', async () => {
+    const r = await resolve(push(), null, { changedPaths: [WORKFLOW] });
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(r.ok && r.atom).toEqual(pushAtom(WORKFLOW));
+  });
+
+  it('refuses it when the change is not workflow-only', async () => {
+    const r = await resolve(push(), null, { changedPaths: [WORKFLOW, 'src/deploy.ts'] });
+    expect(!r.ok && r.codeName).toBe('E_EVIDENCE_INSUFFICIENT');
+    expect(!r.ok && r.reason).toMatch(/stands only for a workflow-only change.*src\/deploy\.ts/);
+  });
+
+  it('refuses a push run of a workflow the task did not change', async () => {
+    const r = await resolve(push(), null, { changedPaths: [OTHER] });
+    expect(!r.ok && r.reason).toMatch(/deploy\.yml, which T13047 did not change/);
+  });
+
+  it('refuses a red push run, or one off the default branch', async () => {
+    const red = await resolve(push({ conclusion: 'failure' }), null, { changedPaths: [WORKFLOW] });
+    expect(!red.ok && red.codeName).toBe('E_EVIDENCE_TESTS_FAILED');
+    const branch = await resolve(push({ headBranch: 'task/T13047' }), null, {
+      changedPaths: [WORKFLOW],
+    });
+    expect(!branch.ok && branch.reason).toMatch(/not the default branch main/);
+  });
+
+  it('AC2: push runs of every changed workflow satisfy testsPassed on their own', () => {
+    const atoms = parseEvidenceString(`ci-run:${RUN_ID}`);
+    expect(validateEvidenceForGate('testsPassed', atoms).ok).toBe(true);
+    const both = taskContext([WORKFLOW, OTHER]);
+    expect(checkTaskEvidenceContext(both, 'testsPassed', [pushAtom(WORKFLOW)])).toMatch(
+      /none is recorded for \.github\/workflows\/nightly\.yml/,
+    );
+    expect(
+      checkTaskEvidenceContext(both, 'testsPassed', [pushAtom(WORKFLOW), pushAtom(OTHER)]),
+    ).toBeNull();
+  });
+
+  it('recheck holds the run to its workflow and event', () => {
+    const atom = pushAtom(WORKFLOW) as Extract<EvidenceAtom, { kind: 'ci-run' }>;
+    expect(recheckCiRunAtom(atom, repo, () => push())).toEqual({ ok: true });
+    const r = recheckCiRunAtom(atom, repo, () => push({ attempt: 2, conclusion: 'failure' }));
     expect(!r.ok && r.reason).toMatch(/attempt 2 concluded failure/);
   });
 });

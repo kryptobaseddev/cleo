@@ -19,7 +19,15 @@
  * the other bound runs (`boundHeadGapReason`). `cleo complete` re-reads the
  * run, and a newer attempt that is not green refuses it.
  *
+ * T14927: a workflow-only change (every changed path a
+ * `.github/workflows/*.yml` file) has no test to repeat: the proof is the
+ * changed workflow itself running green on the default branch. A `push` run
+ * of a changed workflow on the default branch is accepted for such a change
+ * (`event: 'push'` on the atom), and push runs of every changed workflow
+ * satisfy `testsPassed` (judged with the task in `checkTaskEvidenceContext`).
+ *
  * @task T14149
+ * @task T14927
  */
 
 import { execFileSync } from 'node:child_process';
@@ -35,6 +43,9 @@ export type CiRunEvidenceAtom = Extract<EvidenceAtom, { kind: 'ci-run' }>;
 
 /** The workflow whose runs `ci-run:` accepts. */
 export const REPEAT_RUN_WORKFLOW = '.github/workflows/repeat-run.yml';
+
+/** A GitHub Actions workflow file: what a push run proves (T14927). */
+export const WORKFLOW_FILE = /^\.github\/workflows\/[^/]+\.ya?ml$/;
 
 /** The artifact the workflow uploads. */
 export const REPEAT_RUN_ARTIFACT = 'repeat-report';
@@ -89,20 +100,36 @@ export interface CiRunRefusal {
 /** `repeat-run <test> x<N>`, the workflow's `run-name`. */
 const TITLE = /^repeat-run (\S+) x([0-9]+)$/;
 
-/** Whether `record` is a finished, green run of the repeat-run workflow on the default branch. */
-function runRefusal(runId: number, record: CiRunRecord): CiRunRefusal | null {
+/** The workflow file of a run record (`path` may carry `@<ref>`). */
+function workflowOf(record: CiRunRecord): string {
+  return record.path.replace(/@.*$/, '');
+}
+
+/**
+ * Whether `record` is a finished, green run of `expected.workflow`, started by
+ * `expected.event`, on the default branch: the repeat-run workflow dispatched
+ * (T14149), or a changed workflow's push run (T14927).
+ */
+function runRefusal(
+  runId: number,
+  record: CiRunRecord,
+  expected: { workflow: string; event: 'workflow_dispatch' | 'push' } = {
+    workflow: REPEAT_RUN_WORKFLOW,
+    event: 'workflow_dispatch',
+  },
+): CiRunRefusal | null {
   const refuse = (reason: string, codeName: CiRunRefusal['codeName'] = 'E_EVIDENCE_INVALID') => ({
     ok: false as const,
     reason: `ci-run:${runId} ${reason}`,
     codeName,
   });
-  if (record.path.replace(/@.*$/, '') !== REPEAT_RUN_WORKFLOW)
-    return refuse(`is a run of ${record.path}, not ${REPEAT_RUN_WORKFLOW}`);
-  if (record.event !== 'workflow_dispatch')
-    return refuse(`was started by ${record.event}, not a workflow_dispatch`);
+  if (workflowOf(record) !== expected.workflow)
+    return refuse(`is a run of ${record.path}, not ${expected.workflow}`);
+  if (record.event !== expected.event)
+    return refuse(`was started by ${record.event}, not a ${expected.event}`);
   if (record.headBranch !== record.defaultBranch)
     return refuse(
-      `ran on ${record.headBranch}, not the default branch ${record.defaultBranch}; dispatch it on ${record.defaultBranch}`,
+      `ran on ${record.headBranch}, not the default branch ${record.defaultBranch}; ${expected.event === 'push' ? 'record the push run of the merge on' : 'dispatch it on'} ${record.defaultBranch}`,
     );
   if (record.status !== 'completed')
     return refuse(`is still ${record.status}; wait for it to finish, then verify again`);
@@ -137,6 +164,8 @@ export async function resolveCiRunEvidenceAtom(
       reason: `ci-run:${runId} cannot be read from GitHub (gh api actions/runs/${runId} failed)`,
       codeName: 'E_EVIDENCE_INVALID',
     };
+  if (record.event === 'push' && workflowOf(record) !== REPEAT_RUN_WORKFLOW)
+    return pushRunAtom(runId, record, options);
   const refused = runRefusal(runId, record);
   if (refused) return refused;
   const title = TITLE.exec(record.displayTitle);
@@ -210,6 +239,56 @@ export async function resolveCiRunEvidenceAtom(
 }
 
 /**
+ * A green default-branch push run of a workflow the task changed, for a
+ * workflow-only change (T14927).
+ */
+function pushRunAtom(
+  runId: number,
+  record: CiRunRecord,
+  options: ResolveCiRunOptions,
+): { ok: true; atom: CiRunEvidenceAtom } | CiRunRefusal {
+  const workflow = workflowOf(record);
+  const changed = options.changedPaths.map((p) => p.replace(/^\.\//, ''));
+  const other = changed.filter((p) => !WORKFLOW_FILE.test(p));
+  if (changed.length === 0 || other.length > 0)
+    return {
+      ok: false,
+      reason:
+        `ci-run:${runId} is a push run of ${workflow}, which stands only for a workflow-only change ` +
+        `(every changed path a .github/workflows/*.yml file), and ${options.taskId} ` +
+        (changed.length === 0
+          ? 'records no changed paths (record implemented with files: first)'
+          : `also changes ${other.slice(0, 5).join(', ')}${other.length > 5 ? ', …' : ''}`) +
+        '. Record ci:<pr>, tool:test or a test-run: report instead.',
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+    };
+  if (!changed.includes(workflow))
+    return {
+      ok: false,
+      reason:
+        `ci-run:${runId} is a run of ${workflow}, which ${options.taskId} did not change ` +
+        `(it changed ${changed.join(', ')}). Record the push run of a changed workflow.`,
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+    };
+  const refused = runRefusal(runId, record, { workflow, event: 'push' });
+  if (refused) return refused;
+  return {
+    ok: true,
+    atom: {
+      kind: 'ci-run',
+      runId,
+      headSha: record.headSha,
+      test: workflow,
+      runs: 1,
+      attempt: record.attempt,
+      workflow,
+      event: 'push',
+      taskId: options.taskId,
+    },
+  };
+}
+
+/**
  * Re-check a recorded `ci-run:` atom at `cleo complete` (T14149): the run's
  * latest attempt must still be a green run of the workflow on the default
  * branch, at the same commit. A re-run that went red refuses.
@@ -228,7 +307,11 @@ export function recheckCiRunAtom(
   const record = fetchRun(atom.runId, cwd);
   if (record === null)
     return { ok: false, reason: `ci-run:${atom.runId} cannot be re-read from GitHub` };
-  const refused = runRefusal(atom.runId, record);
+  const refused = runRefusal(
+    atom.runId,
+    record,
+    atom.event === 'push' ? { workflow: atom.workflow, event: 'push' } : undefined,
+  );
   if (refused) return { ok: false, reason: refused.reason };
   if (record.headSha !== atom.headSha)
     return {
