@@ -33,18 +33,21 @@ export type ResumeStateClass =
 /** Count per state class. */
 export type ResumeStateCounts = Record<ResumeStateClass, number>;
 
-/** What a page covers of what matched (truthful coverage). */
+/** What a page covers of what matched (truthful coverage, keyset paging). */
 export interface ResumeCoverage {
-  /** Rows that matched before paging. */
-  matched: number;
+  /** Rows that matched in all, before paging. */
+  total: number;
   /** Rows in this page. */
   returned: number;
-  /** Rows skipped before this page. */
-  offset: number;
   /** Page size. */
   limit: number;
   /** Whether rows matched past this page. */
   truncated: boolean;
+  /**
+   * Opaque keyset cursor of the next page (pass it back as `--cursor`); null on the last page,
+   * and on a list that is not paged (epic rollups: `truncated` then says more exist).
+   */
+  nextCursor: string | null;
 }
 
 /** The newest gate evidence recorded on a task. */
