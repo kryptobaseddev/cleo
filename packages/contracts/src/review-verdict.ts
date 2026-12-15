@@ -56,6 +56,31 @@ export interface ReviewAuthors {
   fallback?: 'assignee' | 'filer';
 }
 
+/**
+ * A durable review record (T14925): a reviewer's overall verdict on a task, or on one PR of a task,
+ * for one head, with the review it wrote stored as a blob attachment on the task. Recorded by
+ * `cleo review add` so a subagent reviewer's verdict never lives only in a temp file. It is listed
+ * by `cleo review check` and never counts toward a merge: a counted verdict needs `cleo review verdict`.
+ */
+export interface ReviewRecord {
+  /** Record id (uuid). */
+  id: string;
+  /** The task. */
+  taskId: string;
+  /** The PR, when the record is about one PR of the task. */
+  prNumber?: number;
+  /** The commit the reviewer judged. */
+  headSha: string;
+  /** The reviewer's overall verdict. */
+  verdict: 'met' | 'unmet';
+  /** The review file: the path it was read from, and the stored blob attachment holding its bytes. */
+  file: { path: string; sha256: string; size: number; attachmentId: string };
+  /** Who recorded it (the bound CLEO session and its agent). */
+  reviewer: { sessionId: string; agentId: string | null };
+  /** ISO-8601 time it was recorded. */
+  createdAt: string;
+}
+
 /** One reviewer's verdict on one criterion of one task, for one PR head. */
 export interface ReviewVerdict {
   /** Verdict id (uuid). */

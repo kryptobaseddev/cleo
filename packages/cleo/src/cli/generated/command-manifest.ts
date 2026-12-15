@@ -1176,7 +1176,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'reviewCommand',
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | request | dispatch | link | refresh | links)',
+      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },
   {

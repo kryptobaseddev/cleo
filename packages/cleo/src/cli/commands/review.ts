@@ -15,6 +15,9 @@
  * - `request <pr> --task <ids> --reviewer <agent> [--withdraw --reason <text>]` (T14806): name who must
  *   review the PR. The merge train holds it until that reviewer has a met verdict on the head. Stored
  *   on each task, so editing the PR body cannot release it; a withdrawal needs a reason and is audited.
+ * - `add <task|pr> [--task <id>] --verdict met|unmet --head <sha> --file <path>` (T14925): a durable
+ *   review record for a reviewer without a mailbox. The file is stored as a blob attachment on the
+ *   task and the verdict as a `review.record` audit row; `check` lists it, never counts it.
  * - `dispatch [--execute] [--counted]` (T14372): one shadow reviewer dispatch
  *   per routine open PR head that lacks verdicts, with the brief to hand the
  *   reviewer agent; lead-reserved PRs are listed, never dispatched. Counted
@@ -34,6 +37,7 @@ import { ensureTaskAuthor } from '@cleocode/core/tasks/auto-author.js';
 import { linkedPrsFor, linkTaskPr, refreshPrLinks } from '@cleocode/core/tasks/pr-link.js';
 import { approvePr } from '@cleocode/core/tasks/review-approve.js';
 import { runReviewDispatch } from '@cleocode/core/tasks/review-dispatch.js';
+import { addReviewRecord } from '@cleocode/core/tasks/review-record.js';
 import { namedReviewersFor, recordReviewRequest } from '@cleocode/core/tasks/review-request.js';
 import {
   buildReviewPacket,
@@ -219,6 +223,45 @@ const checkCommand = defineCommand({
   },
 });
 
+const addCommand = defineCommand({
+  meta: {
+    name: 'add',
+    description:
+      'Record a durable review: your verdict on a task (or one PR of it) at a head, with the review file stored on the task; listed by `review check`, never counted toward a merge',
+  },
+  args: {
+    target: {
+      type: 'positional',
+      description: 'Task id, or PR number (then --task names the task)',
+      required: true,
+    },
+    task: { type: 'string', description: 'The task, when the target is a PR number' },
+    verdict: { type: 'string', description: 'met or unmet', required: true },
+    head: { type: 'string', description: 'The commit sha you reviewed', required: true },
+    file: { type: 'string', description: 'Path of the review you wrote', required: true },
+  },
+  async run({ args }) {
+    const target = String(args.target).trim();
+    const pr = /^T\d+$/i.test(target) ? null : prOf(target);
+    if (pr === null && !/^T\d+$/i.test(target)) {
+      return invalid('The target is a task id (T1234) or a PR number');
+    }
+    const taskId = pr === null ? target.toUpperCase() : String(args.task ?? '').trim();
+    if (taskId === '') return invalid('With a PR number, name the task with --task');
+    if (args.verdict !== 'met' && args.verdict !== 'unmet') {
+      return invalid('--verdict is met or unmet');
+    }
+    const record = await addReviewRecord(getProjectRoot(), {
+      taskId,
+      ...(pr !== null ? { prNumber: pr } : {}),
+      verdict: args.verdict,
+      headSha: String(args.head),
+      filePath: String(args.file),
+    });
+    cliOutput(record, { command: 'review', operation: 'review.add' });
+  },
+});
+
 const requestCommand = defineCommand({
   meta: {
     name: 'request',
@@ -376,11 +419,12 @@ export const reviewCommand = defineCommand({
   meta: {
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | request | dispatch | link | refresh | links)',
+      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
   },
   subCommands: {
     packet: packetCommand,
     verdict: verdictCommand,
+    add: addCommand,
     approve: approveCommand,
     check: checkCommand,
     request: requestCommand,
