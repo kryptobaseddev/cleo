@@ -335,20 +335,46 @@ export async function memoryDecisionFind(
 
     // T14930: an epic scopes the search to the decisions linked to its subtree.
     let withinEpic: { epicId: string; taskIds: string[] } | undefined;
-    if (params.epicId) {
-      const subtree = await (await getTaskAccessor(root)).getSubtree(params.epicId);
-      if (subtree.length === 0) {
+    if (params.epicId !== undefined) {
+      const epicId = params.epicId.trim();
+      if (!epicId) {
+        // @sync-invariant none:input-shape a read refuses an empty epic id; nothing is written
+        return {
+          success: false,
+          error: {
+            code: 'E_INVALID_INPUT',
+            message: '--epic needs an epic id',
+            fix: 'cleo memory decision-find --epic <epicId>',
+          },
+        };
+      }
+      // Ids and types only: the decisions filter needs nothing else.
+      const { getSubtreeIdTypes } = await import('../store/tasks-sqlite.js');
+      const subtree = await getSubtreeIdTypes(epicId, root);
+      const epic = subtree.find((t) => t.id === epicId);
+      if (!epic) {
         // @sync-invariant none:input-shape a read refuses an unknown epic; nothing is written
         return {
           success: false,
           error: {
             code: 'E_NOT_FOUND',
-            message: `Epic not found: ${params.epicId}`,
-            fix: `cleo find "${params.epicId}"`,
+            message: `Epic not found: ${epicId}`,
+            fix: `cleo find "${epicId}"`,
           },
         };
       }
-      withinEpic = { epicId: params.epicId, taskIds: subtree.map((t) => t.id) };
+      if (epic.type !== 'epic') {
+        // @sync-invariant none:input-shape a read refuses a non-epic id; nothing is written
+        return {
+          success: false,
+          error: {
+            code: 'E_INVALID_INPUT',
+            message: `${epicId} is a ${epic.type ?? 'task'}, not an epic`,
+            fix: `cleo show ${epicId} --field /data/task/parentId`,
+          },
+        };
+      }
+      withinEpic = { epicId, taskIds: subtree.map((t) => t.id) };
     }
     // Both SQL paths below take the same epic clause; `col` prefixes the table alias.
     const epicClause = (col: string): string =>
@@ -666,7 +692,7 @@ export function rankAndCapFindHits(
     truncated: {
       shown: limit,
       matched: ranked.length,
-      notice: `Showing the ${limit} best of at least ${ranked.length} matches. Narrow the query, add --type, or raise --limit (0 = every match).`,
+      notice: `Showing the ${limit} best of at least ${ranked.length} matches. Narrow the query, add --type, or raise --limit (0 = up to ${MEMORY_FIND_ALL_LIMIT}).`,
     },
   };
 }

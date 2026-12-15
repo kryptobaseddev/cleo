@@ -10,7 +10,12 @@ import { join } from 'node:path';
 import type { BrainCompactHit, SearchBrainCompactResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { memoryDecisionFind, memoryDecisionStore, memoryFind } from '../engine-compat.js';
+import {
+  memoryDecisionFind,
+  memoryDecisionStore,
+  memoryFind,
+  memoryObserve,
+} from '../engine-compat.js';
 
 let env: TestDbEnv;
 
@@ -80,6 +85,43 @@ describe('memory find caps a broad term (T14930)', () => {
     ]);
     expect(data.truncated).toBeUndefined();
   });
+
+  it('ranks and cuts hits when several sources overflow together', async () => {
+    // The main brain overflows too: four global rows, one naming the query.
+    for (const text of [
+      'release gate held',
+      'the release went out',
+      'a release ran',
+      'release ok',
+    ]) {
+      const saved = await memoryObserve(
+        {
+          text,
+          title: text === 'release gate held' ? 'release gate held' : 'global note',
+          scope: 'global',
+        },
+        env.tempDir,
+      );
+      expect(saved.success).toBe(true);
+    }
+    const result = await memoryFind(
+      { query: 'release', limit: 3, tables: ['observations'] },
+      env.tempDir,
+    );
+    const data = result.data as SearchBrainCompactResult;
+    expect(data.results).toHaveLength(3);
+    // Both sources read one past the limit: 4 project + 4 global hits.
+    expect(data.truncated?.matched).toBe(8);
+    expect(data.total).toBe(8);
+    // The two title matches outrank every body-only hit, whichever source.
+    expect(
+      data.results
+        .slice(0, 2)
+        .map((h) => h.title)
+        .sort(),
+    ).toEqual(['release gate held', 'release train notes']);
+    expect(data.truncated?.notice).toContain('0 = up to 1000');
+  });
 });
 
 describe('memory decision-find --epic (T14930)', () => {
@@ -118,5 +160,18 @@ describe('memory decision-find --epic (T14930)', () => {
     const result = await memoryDecisionFind({ query: 'WAL', epicId: 'T999' }, env.tempDir);
     expect(result.success).toBe(false);
     expect(result.error?.code).toBe('E_NOT_FOUND');
+  });
+
+  it('refuses an empty epic id instead of searching unscoped', async () => {
+    const result = await memoryDecisionFind({ query: 'WAL', epicId: ' ' }, env.tempDir);
+    expect(result.success).toBe(false);
+    expect(result.error?.code).toBe('E_INVALID_INPUT');
+  });
+
+  it('refuses a task that is not an epic, with a fix', async () => {
+    const result = await memoryDecisionFind({ query: 'WAL', epicId: 'T101' }, env.tempDir);
+    expect(result.success).toBe(false);
+    expect(result.error?.code).toBe('E_INVALID_INPUT');
+    expect(result.error?.fix).toContain('T101');
   });
 });

@@ -37,6 +37,7 @@ import {
 } from '../memory/observe.js';
 import type {
   BrainCompactHit,
+  MemoryFindTruncation,
   SearchBrainCompactParams,
   SearchBrainCompactResult,
 } from '../memory/search.js';
@@ -102,6 +103,7 @@ type _SearchBrainCompactResultShape = {
   total: number;
   tokensEstimated: number;
   taskDocs?: Array<{ taskId: string; docs: string[] }>;
+  truncated?: MemoryFindTruncation;
 };
 
 type _AssertSearchResultPinned = AssertEquals1<
