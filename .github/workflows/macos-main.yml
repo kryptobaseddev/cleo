@@ -179,7 +179,16 @@ jobs:
       - name: Run unit tests (shard ${{ matrix.shard }}/8)
         shell: bash
         # retry=2 as in ci.yml's macOS shards (T10490).
-        run: pnpm exec vitest run --shard=${{ matrix.shard }}/8 --retry=2
+        # T14902 nit 5: through the same wrapper as ci.yml, so a hung shard is
+        # killed after 10 silent minutes with the hung file named, and a runner
+        # that runs out of memory is caught, instead of running to the job timeout.
+        # The step ends before the 55-minute job does, so the job keeps its log.
+        timeout-minutes: 45
+        run: |
+          node scripts/ci-flaky-quarantine.mjs run \
+            --log /tmp/vitest-shard${{ matrix.shard }}.log \
+            --report "$RUNNER_TEMP/flaky-report.json" \
+            -- --shard=${{ matrix.shard }}/8 --retry=2
 
   # T14104: a failure files work instead of waiting for someone to notice.
   # One open issue at a time: a new failure comments on it, so the merge sweep
