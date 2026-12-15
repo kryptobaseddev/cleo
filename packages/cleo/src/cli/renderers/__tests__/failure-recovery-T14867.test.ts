@@ -45,6 +45,23 @@ describe('cliOutput failure payloads carry retryable and fix (T14867 AC1)', () =
     });
   });
 
+  it('keeps the payload data next to the error', () => {
+    const out = capture(process.stdout, () =>
+      cliOutput(
+        {
+          success: false,
+          error: { code: 'E_VALIDATION', message: 'warnings in --strict mode' },
+          data: { agentId: 'a1', warnings: ['w'] },
+        },
+        { command: 'agent install' },
+      ),
+    );
+    const line = out.split('\n').find((l) => l.includes('"success":false')) ?? '{}';
+    const envelope = JSON.parse(line) as { data?: unknown; error?: Record<string, unknown> };
+    expect(envelope.data).toEqual({ agentId: 'a1', warnings: ['w'] });
+    expect(envelope.error).toMatchObject({ retryable: false, fix: null });
+  });
+
   it('keeps an explicit fix and retryable verdict', () => {
     const out = capture(process.stdout, () =>
       cliOutput(

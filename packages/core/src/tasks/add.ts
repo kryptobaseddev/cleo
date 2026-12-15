@@ -805,8 +805,11 @@ export function validateParent(
     if (siblingCount >= maxSiblings) {
       throw new CleoError(
         ExitCode.SIBLING_LIMIT,
-        `Cannot add child to ${parentId}: max siblings (${maxSiblings}) exceeded`,
-        { fix: `Create as standalone task or increase hierarchy.maxSiblings in config` },
+        // T14867: filing elsewhere or raising the cap is the caller's choice,
+        // so no fix; the message names both ways.
+        `Cannot add child to ${parentId}: max siblings (${maxSiblings}) exceeded. File it under ` +
+          `another parent, or raise the limit with \`cleo config set hierarchy.maxSiblings <n>\` ` +
+          `(0 = unlimited).`,
       );
     }
   }
@@ -1194,8 +1197,11 @@ export async function addTask(
           `(strict-spine containment, T11811). Add --parent <id> to file it under ` +
           `${describeLegalParents(effectiveRootType)} (e.g. --parent ${candidates[0]?.id ?? 'T123'}; ` +
           `saga→epic, epic→task, task→subtask).${candidateText}`,
+      // T14867: on an empty project the next step is a saga only the caller
+      // can name and define, so no fix (the saga command's placeholders would
+      // run verbatim); the message names the command to complete.
       fix: isFirstTask
-        ? ROOT_SAGA_COMMAND
+        ? undefined
         : // T12136 (GH #1232) — was `cleo add "Task title" --parent T### …`, the
           // POSITIONAL-title form, contradicting the `--title` form used
           // throughout CLEO-INJECTION.md. A fix hint that disagrees with the
@@ -1546,9 +1552,12 @@ export async function addTask(
       if (counted >= policy.maxSiblings) {
         throw new CleoError(
           ExitCode.SIBLING_LIMIT,
-          `Parent ${parentId} already has ${counted} children (limit: ${policy.maxSiblings})`,
+          // T14867: filing elsewhere or raising the cap is the caller's choice,
+          // so no fix; the message names both ways.
+          `Parent ${parentId} already has ${counted} children (limit: ${policy.maxSiblings}). ` +
+            `File it under another parent, or raise the limit with ` +
+            `\`cleo config set hierarchy.maxSiblings <n>\` (0 = unlimited).`,
           {
-            fix: 'Create as standalone task or increase hierarchy.maxSiblings in config',
             details: {
               field: 'parentId',
               expected: `<= ${policy.maxSiblings} siblings`,
@@ -1564,9 +1573,12 @@ export async function addTask(
     if (policy.maxActiveSiblings > 0 && activeCount >= policy.maxActiveSiblings) {
       throw new CleoError(
         ExitCode.SIBLING_LIMIT,
-        `Parent ${parentId} already has ${activeCount} active children (maxActiveSiblings=${policy.maxActiveSiblings})`,
+        `Parent ${parentId} already has ${activeCount} active (not done or cancelled) children ` +
+          `(maxActiveSiblings=${policy.maxActiveSiblings}). Complete or cancel one of them, ` +
+          `then retry this add.`,
         {
-          fix: 'Complete or cancel an active sibling before adding a new task here',
+          // T14867: the exact next step: list the children to pick one to close.
+          fix: `cleo list --parent ${parentId} --limit 0`,
           details: {
             field: 'parentId',
             expected: `<= ${policy.maxActiveSiblings} active siblings`,

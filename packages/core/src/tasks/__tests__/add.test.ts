@@ -522,6 +522,43 @@ describe('addTask (integration)', () => {
     expect(child.task.type).toBe('task');
   });
 
+  it('the sibling cap refusal has no fix and names both ways out (T14867)', async () => {
+    await setConfigValue('hierarchy', { maxSiblings: 1, maxActiveSiblings: 0 }, env.tempDir);
+    const parent = await addTask(
+      { title: 'Capped parent', type: 'epic', skipContainmentInvariant: true },
+      env.tempDir,
+      accessor,
+    );
+    await addTask({ title: 'Only child', parentId: parent.task.id }, env.tempDir, accessor);
+    const err = (await addTask(
+      { title: 'One too many', parentId: parent.task.id },
+      env.tempDir,
+      accessor,
+    ).catch((e: Error) => e)) as CleoError;
+    expect(err).toMatchObject({ code: ExitCode.SIBLING_LIMIT });
+    expect(err.fix).toBeUndefined();
+    expect(err.recovery()).toEqual({ retryable: false, fix: null });
+    expect(err.message).toContain('cleo config set hierarchy.maxSiblings <n>');
+  });
+
+  it('the active sibling cap refusal lists the children to close (T14867)', async () => {
+    await setConfigValue('hierarchy', { maxSiblings: 0, maxActiveSiblings: 1 }, env.tempDir);
+    const parent = await addTask(
+      { title: 'Busy parent', type: 'epic', skipContainmentInvariant: true },
+      env.tempDir,
+      accessor,
+    );
+    await addTask({ title: 'Open child', parentId: parent.task.id }, env.tempDir, accessor);
+    const err = (await addTask(
+      { title: 'Second open child', parentId: parent.task.id },
+      env.tempDir,
+      accessor,
+    ).catch((e: Error) => e)) as CleoError;
+    expect(err).toMatchObject({ code: ExitCode.SIBLING_LIMIT });
+    expect(err.fix).toBe(`cleo list --parent ${parent.task.id} --limit 0`);
+    expect(err.message).toContain('Complete or cancel one of them');
+  });
+
   it.each([
     { name: 'preset only', hierarchy: { enforcementProfile: 'human-cognitive' }, limited: true },
     {

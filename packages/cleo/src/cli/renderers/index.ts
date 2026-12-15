@@ -327,14 +327,14 @@ export interface CliOutputOptions {
  * @task T4813
  */
 /**
- * The error of a `{ success: false, error }` payload a command handed to
- * {@link cliOutput}, or `null` for any other payload (T14867 AC1).
+ * The error, and any partial `data`, of a `{ success: false, error }` payload a
+ * command handed to {@link cliOutput}; `null` for any other payload (T14867 AC1).
  */
-function failurePayloadError(data: unknown): Record<string, unknown> | null {
+function failurePayload(data: unknown): { error: Record<string, unknown>; data: unknown } | null {
   if (typeof data !== 'object' || data === null || !('success' in data) || data.success !== false)
     return null;
   if (!('error' in data) || typeof data.error !== 'object' || data.error === null) return null;
-  return { ...data.error };
+  return { error: { ...data.error }, data: 'data' in data ? data.data : undefined };
 }
 
 /**
@@ -375,8 +375,9 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
   // T14867 AC1: a failure payload is an error, not data: emit it through
   // cliError so it gets a `success: false` envelope with `retryable` and
   // `fix` (null when none is known), instead of a success envelope wrapping it.
-  const failure = failurePayloadError(data);
-  if (failure !== null) {
+  const failed = failurePayload(data);
+  if (failed !== null) {
+    const failure = failed.error;
     const code = failure['code'];
     const codeName = typeof failure['codeName'] === 'string' ? failure['codeName'] : undefined;
     // @sync-invariant none:local-only re-renders an already-refused result; writes no row
@@ -394,6 +395,8 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
         ...(failure['details'] !== undefined ? { details: failure['details'] } : {}),
       },
       { operation: opts.operation ?? opts.command },
+      // Keep a partial result the command reported next to the error.
+      failed.data !== undefined ? { data: failed.data } : undefined,
     );
     return;
   }
@@ -858,6 +861,12 @@ export interface CliErrorOptions {
    * an explicit ADR-086 exception (T12979).
    */
   readonly stderr?: boolean;
+  /**
+   * The partial result a refused command still reports (for example the
+   * installed agent of `cleo agent install --strict`), emitted as the
+   * envelope's `data` next to `error` (T14867).
+   */
+  readonly data?: unknown;
 }
 
 /**
@@ -974,8 +983,9 @@ export function cliError(
     errorMeta.warnings = Array.isArray(existing) ? [...existing, ...drained] : drained;
   }
 
-  const envelope: CliEnvelope<never> = {
+  const envelope: CliEnvelope<unknown> = {
     success: false,
+    ...(options?.data !== undefined ? { data: options.data } : {}),
     error: errorObj as import('@cleocode/lafs').CliEnvelopeError,
     meta: errorMeta,
   };
