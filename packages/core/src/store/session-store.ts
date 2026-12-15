@@ -23,6 +23,8 @@ import {
   isBindingProcessLive,
   resolveTerminalKeys,
   type TerminalKey,
+  type TerminalKeyKind,
+  worktreeKeyFor,
 } from '../sessions/terminal-identity.js';
 import { rowToSession } from './converters.js';
 import { noteSessionStatusWritten } from './db-helpers.js';
@@ -655,6 +657,11 @@ interface TerminalKeyTiers {
    * `CLEO_AGENT_ID` (T14269).
    */
   readonly agent: TerminalKey | undefined;
+  /**
+   * The linked git worktree the caller runs in (T14869): one agent's
+   * checkout, so it outranks the provider key its teammates share.
+   */
+  readonly worktree: TerminalKey | undefined;
   /** Agent-harness process (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, …). */
   readonly provider: TerminalKey | undefined;
   /**
@@ -690,6 +697,7 @@ function splitTerminalKeys(keys: readonly TerminalKey[]): TerminalKeyTiers {
     owner !== undefined && k.kind === 'harness' && bindingProcess(k.key)?.under === owner.key;
   return {
     agent,
+    worktree: keys.find((k) => k.kind === 'worktree'),
     provider,
     // A harness / CLEO_AGENT_ID agent (T12864) is more specific than a pane.
     pane:
@@ -790,13 +798,16 @@ export async function bindTerminalToSession(
   cwd?: string,
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
 ): Promise<TerminalKey[]> {
-  const { agent, provider, pane, tab, harnessProcess } = splitTerminalKeys(keys);
+  const { agent, worktree, provider, pane, tab, harnessProcess } = splitTerminalKeys(keys);
   // T14269: an agent inside a shared harness session binds only its own
   // agent key; the shared provider key and the coarse keys stay with the
   // session they name (the lead's, or the human's). T14741: the harness
-  // process scoped to the agent / provider key is bound with it.
+  // process scoped to the agent / provider key is bound with it. T14869: the
+  // caller's linked worktree is bound too.
   const candidates = (
-    agent ? [agent, harnessProcess] : [provider, pane, pane ? undefined : tab, harnessProcess]
+    agent
+      ? [agent, worktree, harnessProcess]
+      : [worktree, provider, pane, pane ? undefined : tab, harnessProcess]
   ).filter((k): k is TerminalKey => k !== undefined);
   if (candidates.length === 0) return [];
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
@@ -806,11 +817,21 @@ export async function bindTerminalToSession(
     const db = await getDb(scope.worktreeRoot);
     const bound: TerminalKey[] = [];
     for (const key of candidates) {
+      // T14869: a caller in its own worktree is identified by it, so the keys
+      // it shares with teammates (provider id, pane, tab) never move off
+      // another live session; they are bound only when free.
+      if (worktree && key !== worktree && key !== agent) {
+        const existing = await readBinding(db, key);
+        if (existing && existing.sessionId !== sessionId) {
+          const held = await getSession(existing.sessionId, scope.worktreeRoot);
+          if (held?.status === 'active') continue;
+        }
+      }
       // T12500 (round 3): an agent must never take over the HUMAN's pane/tab.
       // When a provider key is present, a coarse row that a human wrote
       // (`bound_by_provider = 0`) and that still names a live session stays
       // put — only the agent's own provider key moves to the new session.
-      if (provider && key !== provider && key !== agent) {
+      if (provider && key !== provider && key !== agent && key !== worktree) {
         const existing = await readBinding(db, key);
         if (existing && !existing.boundByProvider && existing.sessionId !== sessionId) {
           const held = await getSession(existing.sessionId, scope.worktreeRoot);
@@ -843,18 +864,106 @@ export async function bindTerminalToSession(
  * @task T12500
  */
 export async function bindCallingTerminal(sessionId: string, cwd?: string): Promise<boolean> {
+  return (await bindCallingTerminalKinds(sessionId, cwd)).length > 0;
+}
+
+/**
+ * {@link bindCallingTerminal}, reporting WHAT was bound (T14869): the kinds of
+ * the keys now naming the session (`worktree`, `provider`, `terminal`, …),
+ * once each, most specific first. Empty when nothing identifies the caller,
+ * an active env session governs it, or the binding failed: only then does the
+ * caller need `CLEO_SESSION_ID` to reach the session.
+ *
+ * @param sessionId - The started / resumed / switched-to session.
+ * @param cwd - Working directory for DB resolution.
+ * @returns Bound key kinds, most specific first.
+ * @task T14869
+ */
+export async function bindCallingTerminalKinds(
+  sessionId: string,
+  cwd?: string,
+): Promise<TerminalKeyKind[]> {
   try {
     const envId = resolveSessionIdFromEnv();
     // T12530 review: only an ACTIVE env session governs the process. An env id
     // naming an ended row must not stop the new session from being bound —
     // unbound, it would block every terminal's start as unclaimed.
-    if (envId !== null && (await getSession(envId, cwd))?.status === 'active') return false;
-    return (await bindTerminalToSession(sessionId, cwd)).length > 0;
+    if (envId !== null && (await getSession(envId, cwd))?.status === 'active') return [];
+    const bound = await bindTerminalToSession(sessionId, cwd);
+    return [...new Set(bound.map((k) => k.kind))];
   } catch {
     // Best-effort — without a binding, mutations from this terminal are
     // refused with E_SESSION_UNBOUND until it binds another way.
+    return [];
+  }
+}
+
+/**
+ * Bind the caller's linked worktree to `sessionId` when that worktree names no
+ * live session yet (T14869): a claim made under `CLEO_SESSION_ID` (or any
+ * bound tier) from a worktree teaches the worktree its session, so later calls
+ * from it need no env. Never moves a worktree off another live session.
+ * Best-effort.
+ *
+ * @param sessionId - The claimant's session.
+ * @param cwd - Project root for DB resolution.
+ * @param keys - Identity keys (defaults to the live caller's).
+ * @returns `true` when the binding row was written.
+ * @task T14869
+ */
+export async function bindCallerWorktreeIfFree(
+  sessionId: string,
+  cwd?: string,
+  keys: readonly TerminalKey[] = resolveTerminalKeys(),
+): Promise<boolean> {
+  const { worktree } = splitTerminalKeys(keys);
+  if (!worktree) return false;
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  try {
+    return await worktreeScope.run(scope, async () => {
+      if ((await getSession(sessionId, scope.worktreeRoot))?.status !== 'active') return false;
+      const db = await getDb(scope.worktreeRoot);
+      const existing = await readBinding(db, worktree);
+      if (existing?.sessionId === sessionId) return false;
+      if (
+        existing &&
+        (await getSession(existing.sessionId, scope.worktreeRoot))?.status === 'active'
+      )
+        return false;
+      upsertBinding(db, worktree, sessionId, true);
+      return true;
+    });
+  } catch {
     return false;
   }
+}
+
+/**
+ * Bind a linked git worktree to the session that will work in it (T14869):
+ * the spawn of a CLEO worker knows both, so the worker's `cleo` calls from
+ * that worktree resolve its session before it runs any command, with no
+ * `CLEO_SESSION_ID` on each call. Refuses a path that is not a linked
+ * worktree, and a session that has no row or is not active.
+ *
+ * @param worktreePath - The worker's worktree root.
+ * @param sessionId - The worker's own session.
+ * @param cwd - Project root for DB resolution.
+ * @returns `true` when the binding row was written.
+ * @task T14869
+ */
+export async function bindWorktreeToSession(
+  worktreePath: string,
+  sessionId: string,
+  cwd?: string,
+): Promise<boolean> {
+  const key = worktreeKeyFor(worktreePath);
+  if (!key) return false;
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    if ((await getSession(sessionId, scope.worktreeRoot))?.status !== 'active') return false;
+    upsertBinding(await getDb(scope.worktreeRoot), key, sessionId, true);
+    return true;
+  });
 }
 
 /** A terminal-bound session and whether this caller only ADOPTED it (T12500). */
@@ -873,6 +982,9 @@ export interface TerminalBinding {
 /**
  * Resolve the session bound to the calling terminal, with ownership (T12499 · T12500).
  *
+ * 0. **Agent key** (`CLEO_AGENT_ID`) → only its own binding (T14269). Else the
+ *    **worktree key** (T14869), when bound to an active session → that session:
+ *    the caller's linked worktree, never shared with a teammate.
  * 1. **Provider key bound** → that session (the agent's own; `adopted` when
  *    the row itself was written by an adoption, `bound_by_provider = 0`).
  * 2. Else the **pane** key, when present. A pane never falls through to its
@@ -898,9 +1010,11 @@ export interface TerminalBinding {
 export async function resolveTerminalBinding(
   cwd?: string,
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
+  options: SessionResolveOptions = {},
 ): Promise<TerminalBinding | null> {
-  const { agent, provider, pane, tab, harnessProcess } = splitTerminalKeys(keys);
-  if (!agent && !provider && !pane && !tab) return null;
+  const readOnly = options.readOnly === true;
+  const { agent, worktree, provider, pane, tab, harnessProcess } = splitTerminalKeys(keys);
+  if (!agent && !worktree && !provider && !pane && !tab) return null;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
@@ -931,7 +1045,7 @@ export async function resolveTerminalBinding(
        * session stays judged live. Only on an owned binding, never an adopted one.
        */
       const recordHarness = async (sessionId: string): Promise<void> => {
-        if (!harnessProcess) return;
+        if (!harnessProcess || readOnly) return;
         try {
           if ((await readBinding(db, harnessProcess))?.sessionId !== sessionId) {
             upsertBinding(db, harnessProcess, sessionId, true);
@@ -948,6 +1062,13 @@ export async function resolveTerminalBinding(
         const session = own ? await activeSession(own.sessionId) : null;
         if (session) await recordHarness(session.id);
         return session ? { session, adopted: false } : null;
+      }
+      if (worktree) {
+        // T14869: the session started, resumed or spawned in this worktree.
+        // Unbound or ended, resolution continues with the shared keys.
+        const row = await readBinding(db, worktree);
+        const session = row ? await activeSession(row.sessionId) : null;
+        if (session) return { session, adopted: false };
       }
       if (provider) {
         const own = await readBinding(db, provider);
@@ -967,7 +1088,7 @@ export async function resolveTerminalBinding(
       }
       const session = await activeSession(row.sessionId);
       if (!session) return null;
-      if (provider) {
+      if (provider && !readOnly) {
         try {
           upsertBinding(db, provider, session.id, false);
         } catch {
@@ -1026,7 +1147,7 @@ async function assertProviderUnambiguous(
     ExitCode.SESSION_AMBIGUOUS,
     `Several agents share this harness session (${live.join(', ')}) and this caller names none, so CLEO cannot tell which one is acting`,
     {
-      fix: `export CLEO_AGENT_ID=<your agent name> (one of ${live.join(', ')}, or a new name), then retry; or export CLEO_SESSION_ID=<your session id>.`,
+      fix: `Run cleo from your own linked worktree after cleo session start there (the worktree names you); else export CLEO_AGENT_ID=<your agent name> (one of ${live.join(', ')}, or a new name), then retry; or export CLEO_SESSION_ID=<your session id>.`,
       // The missing input is the caller's CLEO_AGENT_ID; `agents` names the live candidates.
       details: { field: 'CLEO_AGENT_ID', expected: 'the calling agent name', agents: live },
     },
@@ -1060,7 +1181,7 @@ export async function ensureAgentSession(
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<string | null> {
-  const { agent, provider } = splitTerminalKeys(keys);
+  const { agent, worktree, provider } = splitTerminalKeys(keys);
   const agentId = env['CLEO_AGENT_ID'];
   if (!provider) return null;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
@@ -1071,6 +1192,13 @@ export async function ensureAgentSession(
     if (envId && (await getSession(envId, scope.worktreeRoot))?.status === 'active') return null;
     const db = await getDb(scope.worktreeRoot);
     if (!agent || !agentId) {
+      // T14869: a caller whose worktree names a live session is not ambiguous.
+      if (worktree) {
+        const row = await readBinding(db, worktree).catch(() => undefined);
+        if (row && (await getSession(row.sessionId, scope.worktreeRoot))?.status === 'active') {
+          return null;
+        }
+      }
       try {
         await assertProviderUnambiguous(db, provider, scope.worktreeRoot);
       } catch (err) {
@@ -1248,8 +1376,11 @@ export async function findSessionStartConflicts(
       if (byEnv) held = { session: byEnv, via: 'env' };
 
       // A legacy per-call ppid key is not a stable identity (see `identified`).
-      const { provider, pane, tab } = splitTerminalKeys(keys.filter((k) => k.kind !== 'ppid'));
-      const ownKey = provider ?? pane ?? tab;
+      const { worktree, provider, pane, tab } = splitTerminalKeys(
+        keys.filter((k) => k.kind !== 'ppid'),
+      );
+      // T14869: a caller in its own worktree owns what that worktree names.
+      const ownKey = worktree ?? provider ?? pane ?? tab;
       if (!held && !ownKey) return legacy;
 
       const db = await getDb(scope.worktreeRoot);
@@ -1259,7 +1390,9 @@ export async function findSessionStartConflicts(
         // provider key owns its pane row (or, with no pane, its tab) unless an
         // agent wrote it.
         const row = await readBinding(db, ownKey);
-        if (row && (provider ? row.boundByProvider : !row.boundByProvider)) {
+        const owned =
+          ownKey === worktree || (provider ? row?.boundByProvider : !row?.boundByProvider);
+        if (row && owned) {
           const session = await activeById(row.sessionId);
           if (session) held = { session, via: 'terminal' };
         }
@@ -1507,6 +1640,7 @@ export interface BoundSessionResolution {
 export async function resolveBoundSession(
   cwd?: string,
   env?: Readonly<Record<string, string | undefined>>,
+  options: SessionResolveOptions = {},
 ): Promise<BoundSessionResolution | null> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
@@ -1534,6 +1668,7 @@ export async function resolveBoundSession(
     const byTerminal = await resolveTerminalBinding(
       scope.worktreeRoot,
       env === undefined ? undefined : resolveTerminalKeys({ env }),
+      options,
     );
     if (byTerminal) {
       return {
@@ -1560,8 +1695,18 @@ export async function resolveBoundSession(
 export async function resolveBoundSessionId(
   cwd?: string,
   env?: Readonly<Record<string, string | undefined>>,
+  options: SessionResolveOptions = {},
 ): Promise<string | null> {
-  return (await resolveBoundSession(cwd, env))?.session.id ?? null;
+  return (await resolveBoundSession(cwd, env, options))?.session.id ?? null;
+}
+
+/** Options for session resolution (T14863). */
+export interface SessionResolveOptions {
+  /**
+   * Resolve without writing: skip the harness-process record (T14741) and the
+   * provider adoption row. For pure reads such as tasks.claim.show.
+   */
+  readonly readOnly?: boolean;
 }
 
 /** Result of a read-only session resolution (T12500). */
@@ -1770,7 +1915,8 @@ export async function sessionHoldsStaleClaim(
 /** How to bind a caller to a session — shared by every E_SESSION_UNBOUND (T12500). */
 export const SESSION_UNBOUND_FIX =
   'Bind this terminal to a session: run \'cleo session start --scope global --name "<name>"\' ' +
-  "(or 'cleo session resume <id>' for an existing one), or set CLEO_SESSION_ID=<id>. " +
+  "(or 'cleo session resume <id>' for an existing one); run from a linked worktree, that binds " +
+  'the worktree, so later calls from it need no env. Where nothing identifies the caller, set CLEO_SESSION_ID=<id>. ' +
   "Read-only commands can name one explicitly (e.g. 'cleo session show <id>').";
 
 /** Copy-paste remedies attached to every E_SESSION_UNBOUND (T12500). */
@@ -1780,7 +1926,10 @@ export const SESSION_UNBOUND_ALTERNATIVES: ReadonlyArray<{ action: string; comma
     command: 'cleo session start --scope global --name "<name>"',
   },
   { action: 'Bind an existing session', command: 'cleo session resume <sessionId>' },
-  { action: 'Name the session for this shell', command: 'export CLEO_SESSION_ID=<sessionId>' },
+  {
+    action: 'Name the session where no worktree or terminal binds it',
+    command: 'export CLEO_SESSION_ID=<sessionId>',
+  },
   { action: 'List active sessions', command: 'cleo session list --status active' },
 ];
 

@@ -41,11 +41,11 @@ export const resumeCommand = defineCommand({
     },
     limit: {
       type: 'string',
-      description: 'Tasks per page (default 50; 0 lists every task)',
+      description: 'Tasks per page, 1 to 500 (default 50)',
     },
-    offset: {
+    cursor: {
       type: 'string',
-      description: 'Tasks skipped before the page',
+      description: 'The nextCursor of the previous page (data.tasks.coverage.nextCursor)',
     },
     'no-prs': {
       type: 'boolean',
@@ -55,13 +55,12 @@ export const resumeCommand = defineCommand({
   async run({ args }) {
     const state = args.state as string | undefined;
     const limit = args.limit === undefined ? undefined : Number(args.limit);
-    const offset = args.offset === undefined ? undefined : Number(args.offset);
-    const badNumber = [limit, offset].some(
-      (n) => n !== undefined && !(Number.isInteger(n) && n >= 0),
-    );
+    const cursor = args.cursor as string | undefined;
+    const badNumber =
+      limit !== undefined && !(Number.isInteger(limit) && limit >= 1 && limit <= 500);
     if ((state !== undefined && !STATES.includes(state as ResumeStateClass)) || badNumber) {
       cliError(
-        `--state must be one of ${STATES.join(', ')}; --limit and --offset whole numbers`,
+        `--state must be one of ${STATES.join(', ')}; --limit a whole number from 1 to 500`,
         6,
         { name: 'E_VALIDATION', fix: `cleo resume --state ready --limit 20` },
       );
@@ -73,7 +72,7 @@ export const resumeCommand = defineCommand({
     const board = await computeResumeBoard(getProjectRoot(), {
       ...(state !== undefined ? { state: state as ResumeStateClass } : {}),
       ...(limit !== undefined ? { limit } : {}),
-      ...(offset !== undefined ? { offset } : {}),
+      ...(cursor !== undefined ? { cursor } : {}),
       prs: !negatedFlag(args, 'prs'),
     });
     cliOutput(board, { command: 'resume', operation: 'session.resume' });

@@ -11,6 +11,37 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+/** Every row-returning accessor read: its name, its argument and how many rows came back. */
+const reads: { method: string; arg: unknown; rows: number }[] = [];
+
+vi.mock('../../store/data-accessor.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../store/data-accessor.js')>();
+  const watched = new Set(['queryTasks', 'loadTasks', 'loadSessions', 'getSubtree', 'getChildren']);
+  return {
+    ...actual,
+    getTaskAccessor: async (...args: Parameters<typeof actual.getTaskAccessor>) => {
+      const accessor = await actual.getTaskAccessor(...args);
+      return new Proxy(accessor, {
+        get(target, prop, receiver) {
+          const value = Reflect.get(target, prop, receiver);
+          if (typeof value !== 'function') return value;
+          if (typeof prop === 'string' && watched.has(prop))
+            return async (arg: unknown) => {
+              const result: unknown = await value.call(target, arg);
+              const rows = Array.isArray(result)
+                ? result.length
+                : ((result as { tasks?: unknown[] }).tasks?.length ?? 0);
+              reads.push({ method: prop, arg, rows });
+              return result;
+            };
+          return value.bind(target);
+        },
+      });
+    },
+  };
+});
+
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
@@ -204,12 +235,12 @@ describe('cleo resume cold start past the briefing cap (T14919)', () => {
       'T9004',
     ]);
     expect(board.tasks.coverage).toMatchObject({
-      matched: FILLER + 7,
+      total: FILLER + 7,
       returned: 50,
-      offset: 0,
       limit: 50,
       truncated: true,
     });
+    expect(board.tasks.coverage.nextCursor).toEqual(expect.any(String));
     expect(byId.get('T9001')).toMatchObject({
       stateClass: 'active',
       epicId: 'T9000',
@@ -259,7 +290,12 @@ describe('cleo resume cold start past the briefing cap (T14919)', () => {
 
   it('pages one state class and reads the evidence of the page', async () => {
     const proposed = await computeResumeBoard(root, { state: 'proposed', prs: false });
-    expect(proposed.tasks.coverage).toMatchObject({ matched: 1, returned: 1, truncated: false });
+    expect(proposed.tasks.coverage).toMatchObject({
+      total: 1,
+      returned: 1,
+      truncated: false,
+      nextCursor: null,
+    });
     expect(proposed.tasks.items[0]?.lastEvidence).toEqual({
       gate: 'implemented',
       capturedAt: '2026-12-01T00:00:00.000Z',
@@ -268,18 +304,67 @@ describe('cleo resume cold start past the briefing cap (T14919)', () => {
     });
     expect(proposed.mergeQueue).toMatchObject({ available: false });
 
-    const ready = await computeResumeBoard(root, {
-      state: 'ready',
-      limit: 10,
-      offset: 2000,
-      prs: false,
-    });
-    expect(ready.tasks.coverage).toMatchObject({
-      matched: FILLER + 1,
-      returned: 10,
-      offset: 2000,
+    // Keyset paging walks the ready class in stable order, no row twice, none skipped.
+    const first = await computeResumeBoard(root, { state: 'ready', limit: 300, prs: false });
+    expect(first.tasks.coverage).toMatchObject({
+      total: FILLER + 1,
+      returned: 300,
       truncated: true,
     });
+    const second = await computeResumeBoard(root, {
+      state: 'ready',
+      limit: 300,
+      cursor: first.tasks.coverage.nextCursor ?? '',
+      prs: false,
+    });
+    const ids = [...first.tasks.items, ...second.tasks.items].map((item) => item.id);
+    expect(new Set(ids).size).toBe(600);
+    expect(ids[0]).toBe('T9005');
+    expect(ids[1]).toBe('T20000');
+    expect(ids[599]).toBe('T20598');
+    await expect(computeResumeBoard(root, { cursor: 'nope', prs: false })).rejects.toThrow(
+      /cursor/,
+    );
+  });
+
+  it('honours the page size and never reads the whole task table', async () => {
+    reads.length = 0;
+    const board = await computeResumeBoard(root, { limit: 7, prs: false });
+    const summary = await computeResumeSummary(root);
+    expect(board.tasks.items).toHaveLength(7);
+    expect(board.tasks.coverage).toMatchObject({ total: FILLER + 7, returned: 7, truncated: true });
+    // Counts are aggregates over the whole store, not over the page.
+    expect(summary.open.ready).toBe(FILLER + 1);
+    expect(board.epics.items.find((e) => e.epicId === 'T9000')?.open.ready).toBe(1);
+    // No accessor read returned more rows than a page; tasks are never listed through it.
+    expect(reads.filter((r) => r.method === 'queryTasks' || r.method === 'loadTasks')).toEqual([]);
+    for (const read of reads) expect(read.rows).toBeLessThanOrEqual(7);
+  });
+
+  it('groups open tasks by waitingOn and parks waiting-on-owner tasks (T14921)', async () => {
+    const accessor = await getTaskAccessor(root);
+    await accessor.updateTaskFields('T20000', { waitingOn: 'pr' });
+    await accessor.updateTaskFields('T20001', { waitingOn: 'pr' });
+    await accessor.updateTaskFields('T20002', { waitingOn: 'ci' });
+    await accessor.updateTaskFields('T20003', { waitingOn: 'owner' });
+    // A closed task's wait no longer counts.
+    await accessor.updateTaskFields('T9006', { waitingOn: 'lab' });
+
+    const summary = await computeResumeSummary(root);
+    expect(summary.waitingOn).toEqual({
+      owner: { count: 1, ids: ['T20003'] },
+      person: { count: 0, ids: [] },
+      pr: { count: 2, ids: ['T20000', 'T20001'] },
+      lab: { count: 0, ids: [] },
+      ci: { count: 1, ids: ['T20002'] },
+    });
+    expect(summary.open['waiting-on-owner']).toBe(2);
+    expect(summary.waitingOnOwner).toEqual(['T20003', 'T9003']);
+
+    const board = await computeResumeBoard(root, { state: 'waiting-on-owner', prs: false });
+    const item = board.tasks.items.find((i) => i.id === 'T20003');
+    expect(item).toMatchObject({ waitingOn: 'owner', waitingOnOwner: true });
+    expect(board.tasks.items.find((i) => i.id === 'T9003')?.waitingOn).toBeNull();
   });
 
   it('carries the summary in the ordinary briefing', async () => {
@@ -288,5 +373,12 @@ describe('cleo resume cold start past the briefing cap (T14919)', () => {
     expect(briefing.taskCap?.cap).toBe(OPEN_SCOPE_TASK_CAP);
     expect(briefing.resume?.open.ready).toBe(FILLER + 1);
     expect(briefing.resume?.respawn).toEqual(['T9002']);
+
+    // `cleo session resume` carries the same aggregate summary.
+    const { sessionResume } = await import('../../session/engine-ops.js');
+    const resumed = await sessionResume(root, 'ses_other');
+    expect(resumed.success).toBe(true);
+    const data = resumed.success ? (resumed.data as { resume?: typeof briefing.resume }) : {};
+    expect(data.resume?.open).toEqual(briefing.resume?.open);
   });
 });

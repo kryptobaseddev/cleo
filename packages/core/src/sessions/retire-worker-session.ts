@@ -124,11 +124,14 @@ export async function orphanSessionsAndReleaseLocks(
   if (sessions.length === 0) return [];
   const accessor = await getTaskAccessor(projectRoot);
   const { releaseSessionWorktreeLocks } = await import('../spawn/worktree-lock-holder.js');
+  // T14776 AC3: a lease that expired must not free a worktree that holds unsaved work.
+  const { findUnsavedTaskWork } = await import('../worktree/unsaved-gate.js');
+  const keepUnsaved = (taskId: string) => findUnsavedTaskWork(projectRoot, taskId);
   const released: string[] = [];
   const endedAt = new Date().toISOString();
   for (const session of sessions) {
     await accessor.upsertSingleSession({ ...session, status: 'orphaned', endedAt });
-    released.push(...releaseSessionWorktreeLocks(projectRoot, session.id));
+    released.push(...releaseSessionWorktreeLocks(projectRoot, session.id, { keepUnsaved }));
   }
   return released;
 }

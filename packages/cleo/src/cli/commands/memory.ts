@@ -494,6 +494,10 @@ const decisionFindCommand = defineCommand({
       description:
         'Include AGT-* agent dispatch rows (excluded by default — use to surface execution history)',
     },
+    epic: {
+      type: 'string',
+      description: 'Only decisions linked to this epic or a task under it (T14930)',
+    },
     json: {
       type: 'boolean',
       description: 'Output as JSON',
@@ -509,6 +513,7 @@ const decisionFindCommand = defineCommand({
         limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
         // T1830: pass flag so the engine can filter by decision_category
         includeAgentDispatch: args['include-agent-dispatch'] === true,
+        ...(args.epic !== undefined && { epicId: args.epic }),
       },
       { command: 'memory', operation: 'memory.decision.find' },
     );

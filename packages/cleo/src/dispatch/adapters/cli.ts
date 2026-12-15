@@ -32,7 +32,7 @@ import { Dispatcher } from '../dispatcher.js';
 import { createLazyDomainHandlers } from '../domains/lazy.js';
 import { createAudit } from '../middleware/audit.js';
 import { createBudgetEnforcement } from '../middleware/budget-enforcement.js';
-import { createClaimHeartbeat } from '../middleware/claim-heartbeat.js';
+import { createClaimHeartbeat, isPureReadClaimOp } from '../middleware/claim-heartbeat.js';
 import { createFieldFilter } from '../middleware/field-filter.js';
 import { createIdempotency } from '../middleware/idempotency.js';
 import { createMutateMinimalEnvelope } from '../middleware/mutate-minimal-envelope.js';
@@ -228,6 +228,24 @@ export async function prepareCoreFor(
   await ensureCaampLibrary();
 }
 
+/**
+ * Tell CORE which directory this CLI caller runs in (T14869), so a call from
+ * a linked git worktree resolves the session bound to that worktree with no
+ * `CLEO_SESSION_ID`. Only the CLI registers it: the daemon gateway serves
+ * many callers, and its own cwd identifies none of them.
+ */
+async function registerCliCaller(): Promise<void> {
+  let cwd: string;
+  try {
+    cwd = process.cwd();
+  } catch {
+    // A deleted cwd identifies no worktree.
+    return;
+  }
+  const { setCallerDirectory } = await import('@cleocode/core/sessions/terminal-identity');
+  setCallerDirectory(cwd);
+}
+
 let _dispatcher: Dispatcher | null = null;
 
 /**
@@ -297,10 +315,14 @@ export function createCliGatewayHandler(): GatewayHandler {
  * @task T12499
  * @task T12500
  */
-export async function lookupCliSession(): Promise<string | null> {
+export async function lookupCliSession(
+  req?: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation'>,
+): Promise<string | null> {
   try {
     const { resolveBoundSessionId } = await import('@cleocode/core/store/session-store');
-    return await resolveBoundSessionId();
+    // T14863: a pure-read claim op resolves its caller without writing a binding row.
+    const readOnly = req !== undefined && isPureReadClaimOp(req);
+    return await resolveBoundSessionId(undefined, undefined, readOnly ? { readOnly } : undefined);
   } catch {
     return null;
   }
@@ -363,7 +385,7 @@ export async function warnUnboundMutation(req: DispatchRequest): Promise<void> {
     '.' +
     req.operation +
     " is not attributed to any session (bind: 'cleo session start' | " +
-    "'cleo session resume <id>' | CLEO_SESSION_ID=<id>)";
+    "'cleo session resume <id>', from your worktree when you have one | CLEO_SESSION_ID=<id>)";
   if (ctx.format === 'human') {
     process.stderr.write('[cleo] warning: ' + message + '\n');
     return;
@@ -539,6 +561,7 @@ export async function dispatchFromCli(
   }
 
   await prepareCoreFor(gateway, domain, operation);
+  await registerCliCaller();
   const dispatcher = getCliDispatcher();
   const projectRoot = getProjectRoot();
   const dispatchStart = Date.now();
@@ -750,6 +773,7 @@ export async function dispatchRaw(
   params?: Record<string, unknown>,
 ): Promise<DispatchResponse> {
   await prepareCoreFor(gateway, domain, operation);
+  await registerCliCaller();
   const dispatcher = getCliDispatcher();
   const projectRoot = getProjectRoot();
   const dispatchStart = Date.now();

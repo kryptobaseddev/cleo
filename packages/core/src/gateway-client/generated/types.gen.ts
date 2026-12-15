@@ -2358,6 +2358,10 @@ export type QueryMemoryDecisionFindData = {
          * Include agent-dispatch decisions
          */
         includeAgentDispatch?: boolean;
+        /**
+         * Decisions linked to this epic or a task under it (T14930)
+         */
+        epicId?: string;
     };
     path?: never;
     query?: never;
@@ -5132,6 +5136,7 @@ export type MutateTasksAddData = {
         waitingOn?: 'owner' | 'person' | 'pr' | 'lab' | 'ci';
         forceDuplicate?: boolean;
         autoDecompose?: boolean;
+        idempotencyKey?: string;
     };
     path?: never;
     query?: never;
@@ -5197,7 +5202,7 @@ export type MutateTasksAddBatchData = {
             priority?: 'low' | 'medium' | 'high' | 'critical';
             labels?: Array<string>;
             type?: 'saga' | 'epic' | 'task' | 'subtask';
-            acceptance?: Array<string>;
+            acceptance?: Array<string> | string;
             phase?: string;
             size?: 'small' | 'medium' | 'large';
             notes?: string;
@@ -6765,6 +6770,39 @@ export type MutateTasksClaimResponses = {
 };
 
 export type MutateTasksClaimResponse = MutateTasksClaimResponses[keyof MutateTasksClaimResponses];
+
+export type QueryTasksClaimShowData = {
+    body: {
+        /**
+         * Task whose lease to read
+         */
+        taskId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/tasks/claim.show';
+};
+
+export type QueryTasksClaimShowResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryTasksClaimShowResponse = QueryTasksClaimShowResponses[keyof QueryTasksClaimShowResponses];
 
 export type MutateTasksUnclaimData = {
     body: {
@@ -10549,6 +10587,51 @@ export type QueryAdminHooksMatrixResponses = {
 };
 
 export type QueryAdminHooksMatrixResponse = QueryAdminHooksMatrixResponses[keyof QueryAdminHooksMatrixResponses];
+
+export type QueryAdminToolTreeData = {
+    body?: {
+        /**
+         * Keep only operations of this domain (and the CLI commands that dispatch to it)
+         */
+        domain?: string;
+        /**
+         * Keep only this top-level CLI command and the operations it dispatches to
+         */
+        command?: string;
+        /**
+         * Keep only MCP-exposed operations and drop the CLI tree
+         */
+        mcpOnly?: boolean;
+        /**
+         * Detail level: full (default: descriptions, args, tiers, params, examples and CLI links), index (one-line descriptions and links) or names (paths, operation keys and MCP tool names only). Slice full with domain or command
+         */
+        detail?: 'names' | 'index' | 'full';
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/admin/tool-tree';
+};
+
+export type QueryAdminToolTreeResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryAdminToolTreeResponse = QueryAdminToolTreeResponses[keyof QueryAdminToolTreeResponses];
 
 export type QueryAdminMapData = {
     body?: {

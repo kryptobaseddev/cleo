@@ -8,6 +8,7 @@
 
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { TaskWaitingOn } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drainWarnings } from '../../output.js';
 import { computeResumeSummary } from '../../sessions/resume-board.js';
@@ -110,6 +111,32 @@ describe('waitingOn on add, update and cleo resume (T14921)', () => {
       env.accessor,
     );
     expect(owner.warnings ?? []).toEqual([]);
+
+    // The warning rides the dry-run preview too; an unknown wait is refused.
+    const preview = await addTask(
+      {
+        title: 'codex-2: preview the importer',
+        description: 'Dry-run preview for the lane-title test',
+        dryRun: true,
+        skipContainmentInvariant: true,
+      },
+      env.tempDir,
+      env.accessor,
+    );
+    expect(preview.dryRun).toBe(true);
+    expect(preview.warnings?.some((w) => w.includes("agent name 'codex-2'"))).toBe(true);
+    await expect(
+      addTask(
+        {
+          title: 'Wait on review',
+          description: 'An unknown waitingOn value',
+          waitingOn: 'review' as TaskWaitingOn,
+          skipContainmentInvariant: true,
+        },
+        env.tempDir,
+        env.accessor,
+      ),
+    ).rejects.toThrow(/waitingOn must be one of/);
 
     const summary = await computeResumeSummary(env.tempDir);
     expect(summary.waitingOn.pr).toEqual({ count: 1, ids: [added.task.id] });

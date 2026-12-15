@@ -45,6 +45,7 @@ import { createOperationExecutionContext, trackBackgroundOp } from '../store/bac
 import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveBoundSessionId } from '../store/session-store.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { assertTaskVersion, nextTaskVersion, taskVersion } from '../store/task-version.js';
 import {
   appendAcCoverageForceBypass,
@@ -394,7 +395,7 @@ async function enforceAcCoverageGate(
         timestamp: new Date().toISOString(),
         taskId: options.taskId,
         reason: ownerReason,
-        actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        actor: resolveAuditActor(),
         unsatisfied: coverage.unsatisfied,
       },
       projectRoot,
@@ -413,7 +414,7 @@ async function enforceAcCoverageGate(
         waivedAcs: coverage.unsatisfied.map((u) => u.acId),
         waivedAliases: coverage.unsatisfied.map((u) => u.alias),
         reason: closureWaiver.reason,
-        actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        actor: resolveAuditActor(),
         unresolvedTokens: [],
         approvedBy: closureWaiver.approvedBy,
         closureWaiverId: closureWaiver.id,
@@ -446,7 +447,7 @@ async function enforceAcCoverageGate(
         waivedAcs: resolved.acIds,
         waivedAliases: resolved.aliases,
         reason: (options.waiveReason ?? '').trim(),
-        actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        actor: resolveAuditActor(),
         unresolvedTokens,
         ...(options.waiveApprovedBy?.trim() ? { approvedBy: options.waiveApprovedBy.trim() } : {}),
       },
@@ -619,7 +620,7 @@ export async function completeTask(
             unresolvedDeps,
             waiverReason,
             timestamp: new Date().toISOString(),
-            agent: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+            agent: resolveAuditActor(),
           },
           cwd,
         );
@@ -888,7 +889,7 @@ export async function completeTask(
         })),
         reason: options.acknowledgeRisk,
         timestamp: new Date().toISOString(),
-        agent: process.env.CLEO_AGENT_ID ?? 'cleo',
+        agent: resolveAuditActor(),
       });
     } catch (err) {
       console.warn(
@@ -935,7 +936,7 @@ export async function completeTask(
           pendingChildIds: pendingChildren.map((c) => c.id),
           overrideReason: options.overrideReason,
           timestamp: new Date().toISOString(),
-          agent: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+          agent: resolveAuditActor(),
         },
         cwd,
       );
@@ -1022,7 +1023,7 @@ export async function completeTask(
           {
             projectId: info.projectId,
             projectRoot: completionRoot,
-            actor: process.env.CLEO_AGENT_ID ?? 'cleo',
+            actor: resolveAuditActor(),
             operation: 'tasks.complete',
             idempotencyKey: `${options.taskId}:${randomUUID()}`,
           },
@@ -1073,7 +1074,7 @@ export async function completeTask(
         typeof process.env.CLEO_SESSION_ID === 'string' && process.env.CLEO_SESSION_ID.length > 0
           ? process.env.CLEO_SESSION_ID
           : undefined,
-      agentId: process.env.CLEO_AGENT_ID ?? 'cleo',
+      agentId: resolveAuditActor(),
       projectRoot: resolveOrCwd(cwd),
       label: `complete:${options.taskId}`,
     },
@@ -1816,6 +1817,10 @@ export interface TaskCompleteEngineOptions {
    * @task T14053
    */
   noIntegrate?: boolean;
+  /** T14776: complete although the task worktree holds unsaved work (`--abandon-local`). */
+  abandonLocal?: boolean;
+  /** T14776: why the unsaved local work may be left behind (`--reason`). */
+  abandonReason?: string;
 }
 
 /**
@@ -1906,7 +1911,7 @@ export async function taskComplete(
     // the post-stamp `updatedAt` — the value a follow-up `--if-match` needs.
     let completedTask = result.task as TaskRecord;
     try {
-      const agentId = process.env['CLEO_AGENT_ID'] ?? 'cleo';
+      const agentId = resolveAuditActor();
       // T11640 — stamp the CALLER's session (connection-handle → CLEO_SESSION_ID
       // → most-recent-active). This collapses the prior hand-rolled
       // "env-then-active-override" — which let the most-recent active row shadow
@@ -1984,14 +1989,18 @@ export async function completeTaskStrict(
   const opts: TaskCompleteEngineOptions =
     typeof notesOrOptions === 'string' ? { notes: notesOrOptions } : (notesOrOptions ?? {});
   try {
-    // T14875: `cleo done` / `cleo complete` never close a task whose code is
-    // unpushed or has no open or merged PR. An already-done task skips it
-    // (idempotent retry); `done --from-merge` closes through taskComplete.
+    // T14776 + T14875: one close gate. The task worktree must hold no unsaved work (unless
+    // --abandon-local --reason), and its branch must be pushed and held by an open or merged
+    // PR. An already-done task skips it (idempotent retry); done --from-merge closes through
+    // taskComplete and is not gated.
     {
       const current = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
       if (current && current.status !== 'done') {
-        const { requirePushedWithPr } = await import('./pushed-pr-gate.js');
-        requirePushedWithPr(projectRoot, taskId);
+        const { requireTaskWorkSaved } = await import('./close-gate.js');
+        requireTaskWorkSaved(projectRoot, taskId, {
+          ...(opts.abandonLocal === true ? { abandonLocal: true } : {}),
+          ...(opts.abandonReason !== undefined ? { abandonReason: opts.abandonReason } : {}),
+        });
       }
     }
     const config = await loadConfig(projectRoot);

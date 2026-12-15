@@ -144,7 +144,7 @@ import {
   resolveSpawnLockHolder,
 } from '../spawn/worktree-lock-holder.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { resolveBoundSession } from '../store/session-store.js';
+import { bindWorktreeToSession, resolveBoundSession } from '../store/session-store.js';
 import { getTaskPipelineStageSource } from '../tasks/pipeline-stage.js';
 import { harnessOfMbxCli, resolveLeadMailbox, workerMailboxName } from './agentmbx.js';
 import { isLeadWorkerV1Enabled, resolveIsolation } from './isolation-policy.js';
@@ -650,6 +650,30 @@ async function applyCantBodySubstitution(
 // ---------------------------------------------------------------------------
 // Spawn composer helper (shared by orchestrateSpawn + orchestrateSpawnExecute)
 // ---------------------------------------------------------------------------
+
+/**
+ * Bind a spawned worker's worktree to its session (T14869), so its `cleo`
+ * calls from there resolve that session with no per-call env. Best-effort:
+ * a failure leaves the env override the prompt documents.
+ *
+ * @param worktreePath - The worker's worktree.
+ * @param sessionId - The worker's own session.
+ * @param projectRoot - Project root.
+ */
+async function bindSpawnWorktree(
+  worktreePath: string,
+  sessionId: string,
+  projectRoot: string,
+): Promise<void> {
+  try {
+    await bindWorktreeToSession(worktreePath, sessionId, projectRoot);
+  } catch (err) {
+    getLogger('engine:orchestrate').warn(
+      { worktreePath, sessionId, err: err instanceof Error ? err.message : String(err) },
+      'worktree session binding failed; the worker needs CLEO_SESSION_ID',
+    );
+  }
+}
 
 /**
  * Compose a spawn payload through {@link composeSpawnPayload} with a task-id
@@ -1219,6 +1243,8 @@ export async function orchestrateSpawnExecute(
       const { worktreeResult, isolation } = isolationResolution.result;
       agentWorkingDirectory = isolation.cwd;
       agentEnvOverride = isolation.env;
+      // T14869: the worker's calls from its worktree resolve its own session.
+      await bindSpawnWorktree(worktreeResult.path, activeSessionId, cwd);
       if (worktreeResult.lock) {
         execLock = {
           projectHash: worktreeResult.projectHash,
@@ -2422,6 +2448,8 @@ export async function orchestrateSpawn(
     // T9545: bounded by the overall spawn budget — a stalled DB or composer
     // step now surfaces as E_TIMEOUT instead of wedging the parent.
     spawnLogger.info({ taskId, step: 'compose-prompt' }, 'generating spawn prompt');
+    // T14869: the worker's calls from its worktree resolve its own session.
+    if (worktreePath) await bindSpawnWorktree(worktreePath, activeSessionId, root);
     // T14775 AC3: the opt-out from publishing is audited, never silent.
     if (localOnlyCheck.localOnly)
       recordLocalOnlySpawn(root, {

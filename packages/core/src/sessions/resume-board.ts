@@ -8,15 +8,20 @@
  * that continues it. The board is read from the store, never from the last
  * session's handoff, so ending a small worker never replaces the map.
  *
- * Every open-task read is uncapped summary rows (the briefing's 2,000-row cap
- * does not apply); only the returned page loads full rows. No embeddings.
+ * Bounded reads: every count (per status, per state class, per epic) is a SQL
+ * aggregate over the whole store, so no cap hides work; rows are read only for
+ * the returned page (`LIMIT` with a keyset cursor in a stable order) and only
+ * the columns the board shows. Dependency readiness for the page reads ids and
+ * statuses only. No embeddings.
  *
  * @task T14919
  */
 
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type {
   EvidenceAtom,
   LinkedPr,
+  ProjectHandoff,
   ResumeBackgroundJob,
   ResumeBoard,
   ResumeBranch,
@@ -32,18 +37,20 @@ import type {
   ResumeSummary,
   ResumeTask,
   ResumeWaitingOnGroups,
-  Task,
+  SessionContinuation,
+  TaskPriority,
   TaskStatus,
+  TaskType,
+  TaskVerification,
+  TaskWaitingOn,
 } from '@cleocode/contracts';
-import { TASK_STATUSES, TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { claimClockNow, isLiveClaim } from '../store/task-claim.js';
-import {
-  getReadinessDependencyBlockers,
-  loadReadinessDependencyLookup,
-} from '../tasks/dependency-check.js';
+import { getNativeTasksDb } from '../store/sqlite.js';
+import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/task-claim.js';
+import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
+import { normalizeContinuation } from './handoff.js';
 
 /** State classes in board order: work in hand first, then what waits, then what can start. */
 export const RESUME_STATE_ORDER: readonly ResumeStateClass[] = [
@@ -58,113 +65,179 @@ export const RESUME_STATE_ORDER: readonly ResumeStateClass[] = [
 /** Default page size for tasks and epics. */
 export const RESUME_DEFAULT_LIMIT = 50;
 
+/** Largest page a caller may ask for. */
+export const RESUME_MAX_LIMIT = 500;
+
 /** The command that prints the whole board. */
 const RESUME_COMMAND = 'cleo resume';
-
-const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 
 /** Options for {@link computeResumeBoard}. */
 export interface ResumeBoardOptions {
   /** Only this state class. */
   state?: ResumeStateClass;
-  /** Task page size; 0 lists every match. Default {@link RESUME_DEFAULT_LIMIT}. */
+  /** Task page size, 1 to {@link RESUME_MAX_LIMIT}. Default {@link RESUME_DEFAULT_LIMIT}. */
   limit?: number;
-  /** Tasks skipped before the page. */
-  offset?: number;
+  /** The `nextCursor` of the previous page. */
+  cursor?: string;
   /** Read the merge queue from GitHub (default true). */
   prs?: boolean;
   /** Replaces the GitHub merge-queue read (tests). */
   readMergeQueue?: (projectRoot: string) => Promise<ResumeMergeQueue>;
 }
 
-/** Every open task classified, read uncapped. */
-interface OpenBoard {
-  /** Open tasks in board order (state class, priority, store order). */
-  tasks: Task[];
-  /** State class per task id. */
-  classes: Map<string, ResumeStateClass>;
-  /** Unfinished dependencies per task id. */
-  blockers: Map<string, string[]>;
-  /** Sessions still active. */
-  activeSessions: Set<string>;
-  /** The read instant. */
-  now: string;
-}
+/** The keyset of one board row: state rank, priority rank, position, created, id. */
+type BoardKey = [number, number, number, string, string];
 
 /** A zeroed count per state class. */
 function zeroCounts(): ResumeStateCounts {
   return { active: 0, paused: 0, 'waiting-on-owner': 0, blocked: 0, ready: 0, proposed: 0 };
 }
 
-/** The state class of one open task. */
-function classify(
-  task: Task,
-  blockers: readonly string[],
-  activeSessions: ReadonlySet<string>,
-  now: string,
-): ResumeStateClass {
-  if (task.status === 'proposed') return 'proposed';
-  // T14921: a task that records it waits on the owner is parked on the owner.
-  if (task.waitingOn === 'owner') return 'waiting-on-owner';
-  if (task.status === 'blocked')
-    return task.labels?.includes(OWNER_DECISION_LABEL) ? 'waiting-on-owner' : 'blocked';
-  if (task.claim) {
-    if (!isLiveClaim(task.claim, now) || !activeSessions.has(task.claim.sessionId)) return 'paused';
-    return 'active';
-  }
-  return blockers.length > 0 ? 'blocked' : 'ready';
+/** The open store, read with SQL only. */
+function nativeDb(projectRoot: string): DatabaseSync {
+  const db = getNativeTasksDb(projectRoot);
+  // @sync-invariant none:input-shape a read refused before the store is open writes nothing
+  if (!db) throw new Error('the task store is not open');
+  return db;
 }
 
 /**
- * Read and classify every open task, uncapped.
+ * SQL for the open board, one row per open task: `id`, `state`, `srank`,
+ * `prio`, `pos`, `created`. `now` is validated as an ISO instant before it is
+ * inlined.
+ */
+function boardCte(now: string): string {
+  derivedStatusSqlAt('t', now); // throws on a malformed instant
+  const [before, after] = liveClaimSqlParts('t');
+  const live = `${before}'${now}'${after}`;
+  const rank = RESUME_STATE_ORDER.map((s, i) => `WHEN '${s}' THEN ${i}`).join(' ');
+  return `board AS (
+    SELECT id, state, CASE state ${rank} END AS srank, prio, pos, created FROM (
+      SELECT t.id AS id,
+        CASE
+          WHEN t.status = 'proposed' THEN 'proposed'
+          WHEN t.waiting_on = 'owner' THEN 'waiting-on-owner'
+          WHEN t.status = 'blocked' AND EXISTS (SELECT 1 FROM tasks_task_labels l
+            WHERE l.task_id = t.id AND l.label = '${OWNER_DECISION_LABEL}') THEN 'waiting-on-owner'
+          WHEN t.status = 'blocked' THEN 'blocked'
+          WHEN t.claimed_by_session IS NOT NULL THEN
+            CASE WHEN ${live} AND EXISTS (SELECT 1 FROM tasks_sessions s
+              WHERE s.id = t.claimed_by_session AND s.status = 'active') THEN 'active' ELSE 'paused' END
+          WHEN EXISTS (SELECT 1 FROM tasks_task_dependencies d
+            LEFT JOIN tasks_tasks x ON x.id = d.depends_on
+            WHERE d.task_id = t.id AND (x.id IS NULL OR x.status NOT IN ('done', 'archived'))) THEN 'blocked'
+          ELSE 'ready'
+        END AS state,
+        CASE t.priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
+          WHEN 'low' THEN 3 ELSE 4 END AS prio,
+        COALESCE(t.position, 2147483647) AS pos,
+        COALESCE(t.created_at, '') AS created
+      FROM tasks_tasks t
+      WHERE t.status NOT IN ('done', 'cancelled', 'archived')))`;
+}
+
+/** Placeholders for `n` bound values. */
+function marks(n: number): string {
+  return Array.from({ length: n }, () => '?').join(', ');
+}
+
+/** One raw node:sqlite row. */
+type SqlRow = Record<string, SQLOutputValue>;
+
+/** A text column; null when SQL NULL. */
+function textOrNull(row: SqlRow, key: string): string | null {
+  const value = row[key];
+  if (value === null || value === undefined) return null;
+  return typeof value === 'string' ? value : String(value);
+}
+
+/** A text column that is never NULL in these queries. */
+function text(row: SqlRow, key: string): string {
+  return textOrNull(row, key) ?? '';
+}
+
+/** An integer column (COUNT, SUM, CASE ranks); NULL reads as 0. */
+function num(row: SqlRow, key: string): number {
+  const value = row[key];
+  if (typeof value === 'number') return value;
+  if (typeof value === 'bigint') return Number(value);
+  if (typeof value === 'string') return Number(value);
+  return 0;
+}
+
+/** A text column narrowed to one of `allowed`, else `fallback`. */
+function oneOf<T extends string>(row: SqlRow, key: string, allowed: readonly T[], fallback: T): T {
+  const value = textOrNull(row, key);
+  return allowed.find((candidate) => candidate === value) ?? fallback;
+}
+
+const TASK_TYPE_VALUES: readonly TaskType[] = ['saga', 'epic', 'task', 'subtask'];
+const PRIORITY_VALUES: readonly TaskPriority[] = ['critical', 'high', 'medium', 'low'];
+const STATUS_VALUES: readonly TaskStatus[] = [
+  'pending',
+  'active',
+  'blocked',
+  'done',
+  'cancelled',
+  'archived',
+  'proposed',
+];
+const WAITING_ON_VALUES: readonly TaskWaitingOn[] = ['owner', 'person', 'pr', 'lab', 'ci'];
+
+/** Encode a keyset cursor. */
+function encodeCursor(key: BoardKey): string {
+  return Buffer.from(JSON.stringify(key)).toString('base64url');
+}
+
+/**
+ * Decode a keyset cursor.
  *
- * @param accessor - Task store.
- * @returns The classified open board.
+ * @throws Error when the cursor was not produced by {@link computeResumeBoard}.
  */
-async function readOpenBoard(accessor: DataAccessor): Promise<OpenBoard> {
-  const now = claimClockNow();
-  const { tasks } = await accessor.queryTasks({
-    excludeStatus: [...TERMINAL_TASK_STATUSES],
-    summary: true,
-  });
-  const lookup = await loadReadinessDependencyLookup(tasks, accessor);
-  const activeSessions = new Set(
-    (await accessor.loadSessions({ status: 'active' })).map((session) => session.id),
-  );
-  const classes = new Map<string, ResumeStateClass>();
-  const blockers = new Map<string, string[]>();
-  for (const task of tasks) {
-    const blocking = getReadinessDependencyBlockers(task.depends, lookup);
-    blockers.set(task.id, blocking);
-    classes.set(task.id, classify(task, blocking, activeSessions, now));
+function decodeCursor(cursor: string): BoardKey {
+  let key: unknown = null;
+  try {
+    key = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    key = null;
   }
-  const order = new Map(tasks.map((task, index) => [task.id, index]));
-  const rank = (task: Task): number[] => [
-    RESUME_STATE_ORDER.indexOf(classes.get(task.id) ?? 'ready'),
-    PRIORITY_RANK[task.priority] ?? 4,
-    order.get(task.id) ?? 0,
-  ];
-  const sorted = [...tasks].sort((a, b) => {
-    const [ra, rb] = [rank(a), rank(b)];
-    for (let i = 0; i < ra.length; i++) if (ra[i] !== rb[i]) return (ra[i] ?? 0) - (rb[i] ?? 0);
-    return 0;
-  });
-  return { tasks: sorted, classes, blockers, activeSessions, now };
+  if (
+    Array.isArray(key) &&
+    key.length === 5 &&
+    key.slice(0, 3).every((v) => typeof v === 'number') &&
+    key.slice(3).every((v) => typeof v === 'string')
+  )
+    return key as BoardKey;
+  // @sync-invariant none:input-shape a malformed cursor is refused before anything is read
+  throw new Error('not a cleo resume cursor; pass the nextCursor of a previous page');
 }
 
-/** Ids of one class, in board order, up to `max`. */
-function idsOf(board: OpenBoard, state: ResumeStateClass, max: number): string[] {
-  return board.tasks
-    .filter((task) => board.classes.get(task.id) === state)
-    .slice(0, max)
-    .map((task) => task.id);
+/** Open counts per state class, one GROUP BY. */
+function stateCounts(db: DatabaseSync, now: string): ResumeStateCounts {
+  const open = zeroCounts();
+  const rows = db
+    .prepare(`WITH ${boardCte(now)} SELECT state, COUNT(*) AS n FROM board GROUP BY state`)
+    .all();
+  for (const row of rows) open[oneOf(row, 'state', RESUME_STATE_ORDER, 'ready')] = num(row, 'n');
+  return open;
+}
+
+/** Ids of one class in board order, at most `max`. */
+function topIds(db: DatabaseSync, now: string, state: ResumeStateClass, max: number): string[] {
+  return db
+    .prepare(
+      `WITH ${boardCte(now)} SELECT id FROM board WHERE state = ?
+         ORDER BY prio, pos, created, id LIMIT ?`,
+    )
+    .all(state, max)
+    .map((row) => text(row, 'id'));
 }
 
 /**
- * Open tasks grouped by their stored `waitingOn` value (T14921), in board
- * order: every value with its count and up to `max` ids.
+ * Open tasks grouped by their stored `waiting_on` (T14921): each value's count
+ * and up to `max` ids in board order, read with window aggregates.
  */
-function groupByWaitingOn(board: OpenBoard, max: number): ResumeWaitingOnGroups {
+function waitingOnGroups(db: DatabaseSync, now: string, max: number): ResumeWaitingOnGroups {
   const empty = (): { count: number; ids: string[] } => ({ count: 0, ids: [] });
   const groups: ResumeWaitingOnGroups = {
     owner: empty(),
@@ -173,54 +246,73 @@ function groupByWaitingOn(board: OpenBoard, max: number): ResumeWaitingOnGroups 
     lab: empty(),
     ci: empty(),
   };
-  for (const task of board.tasks) {
-    if (!task.waitingOn) continue;
-    const group = groups[task.waitingOn];
-    group.count++;
-    if (group.ids.length < max) group.ids.push(task.id);
+  const rows = db
+    .prepare(
+      `WITH ${boardCte(now)}
+       SELECT w, id, n FROM (
+         SELECT t.waiting_on AS w, b.id AS id,
+           ROW_NUMBER() OVER (PARTITION BY t.waiting_on
+             ORDER BY b.srank, b.prio, b.pos, b.created, b.id) AS rn,
+           COUNT(*) OVER (PARTITION BY t.waiting_on) AS n
+         FROM board b JOIN tasks_tasks t ON t.id = b.id
+         WHERE t.waiting_on IS NOT NULL)
+       WHERE rn <= ? ORDER BY w, rn`,
+    )
+    .all(max);
+  for (const row of rows) {
+    const key = WAITING_ON_VALUES.find((value) => value === textOrNull(row, 'w'));
+    if (!key) continue;
+    groups[key].count = num(row, 'n');
+    groups[key].ids.push(text(row, 'id'));
   }
   return groups;
 }
 
-/** Whole-store counts and the classified open counts. */
-async function summarize(accessor: DataAccessor, board: OpenBoard): Promise<ResumeSummary> {
+/** Whole-store counts and the classified open counts, all aggregates. */
+function summarize(db: DatabaseSync, now: string): ResumeSummary {
   const totals: ResumeSummary['totals'] = { all: 0 };
-  for (const status of TASK_STATUSES) {
-    const count = await accessor.countTasks({ status });
-    totals[status as TaskStatus] = count;
-    totals.all += count;
+  const rows = db
+    .prepare(
+      `SELECT ${derivedStatusSqlAt('t', now)} AS status, COUNT(*) AS n FROM tasks_tasks t GROUP BY 1`,
+    )
+    .all();
+  for (const row of rows) {
+    const status = textOrNull(row, 'status');
+    const n = num(row, 'n');
+    const known = STATUS_VALUES.find((candidate) => candidate === status);
+    if (known) totals[known] = n;
+    totals.all += n;
   }
-  const open = zeroCounts();
-  for (const state of board.classes.values()) open[state]++;
   return {
     totals,
-    open,
-    respawn: idsOf(board, 'paused', 20),
-    waitingOn: groupByWaitingOn(board, 20),
-    waitingOnOwner: idsOf(board, 'waiting-on-owner', 20),
-    ready: idsOf(board, 'ready', 10),
+    open: stateCounts(db, now),
+    respawn: topIds(db, now, 'paused', 20),
+    waitingOn: waitingOnGroups(db, now, 20),
+    waitingOnOwner: topIds(db, now, 'waiting-on-owner', 20),
+    ready: topIds(db, now, 'ready', 10),
     next: RESUME_COMMAND,
   };
 }
 
 /**
- * The compact board summary `cleo briefing` and `cleo session start` carry by
- * default (T14919): whole-store counts, open counts per state class, and the
- * work to respawn, answer or start. Reads only the task store.
+ * The compact board summary `cleo briefing`, `cleo session start` and
+ * `cleo session resume` carry by default (T14919): whole-store counts, open
+ * counts per state class (SQL aggregates, never a row scan into memory), and
+ * the first few tasks to respawn, answer or start. `next` names the command
+ * that prints the board.
  *
  * @param projectRoot - Project root.
- * @returns The summary; `next` names the command that prints the whole board.
+ * @returns The summary.
  * @example
  * ```ts
  * const { open, respawn } = await computeResumeSummary(root);
  * ```
  */
 export async function computeResumeSummary(projectRoot: string): Promise<ResumeSummary> {
-  const accessor = await getTaskAccessor(projectRoot);
-  return summarize(accessor, await readOpenBoard(accessor));
+  await getTaskAccessor(projectRoot); // opens the store
+  return summarize(nativeDb(projectRoot), claimClockNow());
 }
 
-/** One short label per evidence atom. */
 function atomLabel(atom: EvidenceAtom): string {
   switch (atom.kind) {
     case 'commit':
@@ -235,14 +327,16 @@ function atomLabel(atom: EvidenceAtom): string {
 }
 
 /**
- * The newest gate evidence on a task.
+ * The newest gate evidence in a task's verification.
  *
- * @param task - A full task row (summary rows carry no verification).
+ * @param verification - The task's verification record, if any.
  * @returns The newest evidence, or null when none was recorded.
  */
-export function lastEvidenceOf(task: Task): ResumeEvidence | null {
+export function lastEvidenceOf(
+  verification: Pick<TaskVerification, 'evidence'> | null | undefined,
+): ResumeEvidence | null {
   let newest: ResumeEvidence | null = null;
-  for (const [gate, evidence] of Object.entries(task.verification?.evidence ?? {})) {
+  for (const [gate, evidence] of Object.entries(verification?.evidence ?? {})) {
     if (!evidence || (newest && evidence.capturedAt <= newest.capturedAt)) continue;
     newest = {
       gate,
@@ -254,83 +348,172 @@ export function lastEvidenceOf(task: Task): ResumeEvidence | null {
   return newest;
 }
 
-/** The nearest epic ancestor of each open task, loading finished ancestors by id. */
-async function nearestEpics(
-  accessor: DataAccessor,
-  open: readonly Task[],
-): Promise<{ epicOf: Map<string, string | null>; byId: Map<string, Task> }> {
-  const byId = new Map(open.map((task) => [task.id, task]));
-  for (let depth = 0; depth < 32; depth++) {
-    const missing = [
-      ...new Set(
-        [...byId.values()]
-          .map((task) => task.parentId)
-          .filter((id): id is string => !!id && !byId.has(id)),
-      ),
-    ];
-    if (missing.length === 0) break;
-    const { tasks } = await accessor.queryTasks({ ids: missing, summary: true });
-    if (tasks.length === 0) break;
-    for (const task of tasks) byId.set(task.id, task);
-  }
-  const epicOf = new Map<string, string | null>();
-  for (const task of open) {
-    let parentId = task.parentId ?? null;
-    let epic: string | null = null;
-    for (let hop = 0; parentId && hop < 32; hop++) {
-      const parent = byId.get(parentId);
-      if (!parent) break;
-      if (parent.type === 'epic') {
-        epic = parent.id;
-        break;
-      }
-      parentId = parent.parentId ?? null;
-    }
-    epicOf.set(task.id, epic);
-  }
-  return { epicOf, byId };
+/** One page row: the board key plus the columns the board shows. */
+interface PageRow {
+  id: string;
+  state: ResumeStateClass;
+  srank: number;
+  prio: number;
+  pos: number;
+  created: string;
+  title: string;
+  type: TaskType | null;
+  priority: TaskPriority;
+  status: TaskStatus;
+  parent_id: string | null;
+  blocked_by: string | null;
+  claimed_by_session: string | null;
+  claimed_by_agent: string | null;
+  lease_expires_at: string | null;
+  waiting_on: TaskWaitingOn | null;
+  live: number;
+  verification_json: string | null;
 }
 
-/** Coverage of a page. */
-function coverage(
-  matched: number,
-  returned: number,
-  offset: number,
-  limit: number,
-): ResumeCoverage {
-  return { matched, returned, offset, limit, truncated: offset + returned < matched };
+/** Read one page row column by column. */
+function toPageRow(row: SqlRow): PageRow {
+  return {
+    id: text(row, 'id'),
+    state: oneOf(row, 'state', RESUME_STATE_ORDER, 'ready'),
+    srank: num(row, 'srank'),
+    prio: num(row, 'prio'),
+    pos: num(row, 'pos'),
+    created: text(row, 'created'),
+    title: text(row, 'title'),
+    type: textOrNull(row, 'type') === null ? null : oneOf(row, 'type', TASK_TYPE_VALUES, 'task'),
+    priority: oneOf(row, 'priority', PRIORITY_VALUES, 'medium'),
+    status: oneOf(row, 'status', STATUS_VALUES, 'pending'),
+    parent_id: textOrNull(row, 'parent_id'),
+    blocked_by: textOrNull(row, 'blocked_by'),
+    claimed_by_session: textOrNull(row, 'claimed_by_session'),
+    claimed_by_agent: textOrNull(row, 'claimed_by_agent'),
+    lease_expires_at: textOrNull(row, 'lease_expires_at'),
+    waiting_on: WAITING_ON_VALUES.find((value) => value === textOrNull(row, 'waiting_on')) ?? null,
+    live: num(row, 'live'),
+    verification_json: textOrNull(row, 'verification_json'),
+  };
 }
 
-/** Epic rollups: open work per state class, completion over every descendant. */
+/**
+ * One keyset page of the board: at most `limit` rows after `after`, in board
+ * order, optionally one state class. Reads one row past the page to tell
+ * whether more follow.
+ */
+function readPage(
+  db: DatabaseSync,
+  now: string,
+  opts: { state?: ResumeStateClass; after?: BoardKey; limit: number; evidence: boolean },
+): { rows: PageRow[]; more: boolean } {
+  const [before, after] = liveClaimSqlParts('t');
+  const after5 = opts.after ?? [-1, -1, -1, '', ''];
+  const rows = db
+    .prepare(
+      `WITH ${boardCte(now)}
+       SELECT b.id, b.state, b.srank, b.prio, b.pos, b.created, t.title, t.type, t.priority,
+         ${derivedStatusSqlAt('t', now)} AS status, t.parent_id, t.blocked_by,
+         t.claimed_by_session, t.claimed_by_agent, t.lease_expires_at, t.waiting_on,
+         CASE WHEN ${before}'${now}'${after} THEN 1 ELSE 0 END AS live,
+         ${opts.evidence ? 't.verification_json' : 'NULL'} AS verification_json
+       FROM board b JOIN tasks_tasks t ON t.id = b.id
+       WHERE (? IS NULL OR b.state = ?)
+         AND (b.srank, b.prio, b.pos, b.created, b.id) > (?, ?, ?, ?, ?)
+       ORDER BY b.srank, b.prio, b.pos, b.created, b.id
+       LIMIT ?`,
+    )
+    .all(opts.state ?? null, opts.state ?? null, ...after5, opts.limit + 1)
+    .map(toPageRow);
+  return { rows: rows.slice(0, opts.limit), more: rows.length > opts.limit };
+}
+
+/** Unfinished dependencies of the page's tasks: ids and statuses only. */
+function pageBlockers(db: DatabaseSync, ids: readonly string[]): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  if (ids.length === 0) return out;
+  const rows = db
+    .prepare(
+      `SELECT d.task_id, d.depends_on FROM tasks_task_dependencies d
+       LEFT JOIN tasks_tasks x ON x.id = d.depends_on
+       WHERE d.task_id IN (${marks(ids.length)})
+         AND (x.id IS NULL OR x.status NOT IN ('done', 'archived'))
+       ORDER BY d.task_id, d.depends_on`,
+    )
+    .all(...ids);
+  for (const row of rows) {
+    const taskId = text(row, 'task_id');
+    out.set(taskId, [...(out.get(taskId) ?? []), text(row, 'depends_on')]);
+  }
+  return out;
+}
+
+/** The nearest epic of each of the page's tasks. */
+function pageEpics(db: DatabaseSync, ids: readonly string[]): Map<string, string> {
+  if (ids.length === 0) return new Map();
+  const rows = db
+    .prepare(
+      `${nearestEpicWithClause(`AND t.id IN (${marks(ids.length)})`)}
+       SELECT task_id, epic_id FROM nearest`,
+    )
+    .all(...ids);
+  return new Map(rows.map((row): [string, string] => [text(row, 'task_id'), text(row, 'epic_id')]));
+}
+
+/**
+ * Epic rollups in SQL: open tasks per state class under each epic (nearest
+ * epic), most open work first, at most `limit` epics; completion over every
+ * descendant comes from the store's subtree count.
+ */
 async function rollupEpics(
+  db: DatabaseSync,
   accessor: DataAccessor,
-  board: OpenBoard,
-  epicOf: ReadonlyMap<string, string | null>,
-  byId: ReadonlyMap<string, Task>,
+  now: string,
   limit: number,
 ): Promise<ResumeBoard['epics']> {
-  const open = new Map<string, ResumeStateCounts>();
-  for (const task of board.tasks) {
-    if (task.type === 'epic' && !open.has(task.id)) open.set(task.id, zeroCounts());
-    const epic = epicOf.get(task.id);
-    if (!epic) continue;
-    const counts = open.get(epic) ?? zeroCounts();
-    counts[board.classes.get(task.id) ?? 'ready']++;
-    open.set(epic, counts);
-  }
-  const openTotal = (counts: ResumeStateCounts): number =>
-    Object.values(counts).reduce((sum, n) => sum + n, 0);
-  const ranked = [...open.entries()].sort((a, b) => openTotal(b[1]) - openTotal(a[1]));
-  const page = limit === 0 ? ranked : ranked.slice(0, limit);
-  const completion = await accessor.countSubtreeCompletion(page.map(([id]) => id));
-  const items: ResumeEpicRollup[] = page.map(([epicId, counts]) => ({
-    epicId,
-    title: byId.get(epicId)?.title ?? '',
-    total: completion.get(epicId)?.total ?? null,
-    finished: completion.get(epicId)?.finished ?? null,
-    open: counts,
-  }));
-  return { coverage: coverage(ranked.length, items.length, 0, limit), items };
+  const perState = RESUME_STATE_ORDER.map(
+    (s) => `SUM(CASE WHEN b.state = '${s}' THEN 1 ELSE 0 END) AS "${s}"`,
+  ).join(', ');
+  const rows = db
+    .prepare(
+      `${nearestEpicWithClause()}, ${boardCte(now)},
+         epics AS (SELECT epic_id FROM nearest
+           UNION SELECT id FROM tasks_tasks t
+           WHERE t.type = 'epic' AND t.status NOT IN ('done', 'cancelled', 'archived'))
+       SELECT e.epic_id, x.title, COUNT(b.id) AS open_total, COUNT(*) OVER () AS epic_total, ${perState}
+       FROM epics e JOIN tasks_tasks x ON x.id = e.epic_id
+       LEFT JOIN nearest n ON n.epic_id = e.epic_id
+       LEFT JOIN board b ON b.id = n.task_id
+       GROUP BY e.epic_id
+       ORDER BY open_total DESC, e.epic_id
+       LIMIT ?`,
+    )
+    .all(limit);
+  const ids = rows.map((row) => text(row, 'epic_id'));
+  const completion =
+    ids.length > 0
+      ? await accessor.countSubtreeCompletion(ids)
+      : new Map<string, { total: number; finished: number }>();
+  const items: ResumeEpicRollup[] = rows.map((row) => {
+    const epicId = text(row, 'epic_id');
+    const open = zeroCounts();
+    for (const s of RESUME_STATE_ORDER) open[s] = num(row, s);
+    return {
+      epicId,
+      title: text(row, 'title'),
+      total: completion.get(epicId)?.total ?? null,
+      finished: completion.get(epicId)?.finished ?? null,
+      open,
+    };
+  });
+  const total = rows.length > 0 ? (rows[0] ? num(rows[0], 'epic_total') : 0) : 0;
+  return {
+    coverage: {
+      total,
+      returned: items.length,
+      limit,
+      truncated: total > items.length,
+      nextCursor: null,
+    },
+    items,
+  };
 }
 
 /** Run a source; a failure becomes a warning and the fallback. */
@@ -422,25 +605,32 @@ async function readStalledJobs(projectRoot: string): Promise<ResumeBackgroundJob
     }));
 }
 
-/** The newest ended sessions with their handoff notes. */
+/** The newest ended sessions with their handoff notes and structured continuations. */
 async function readContinuity(accessor: DataAccessor): Promise<ResumeSessionNote[]> {
-  const noteOf = (json: string | null | undefined, path: 'note' | 'handoff'): string | null => {
+  type StoredHandoff = { note?: unknown; continuation?: Partial<SessionContinuation> | null };
+  const handoffOf = (json: string | null | undefined, nested: boolean): StoredHandoff | null => {
     if (!json) return null;
     try {
-      const parsed = JSON.parse(json) as { note?: unknown; handoff?: { note?: unknown } };
-      const note = path === 'note' ? parsed.note : parsed.handoff?.note;
-      return typeof note === 'string' ? note : null;
+      const parsed = JSON.parse(json) as StoredHandoff & { handoff?: StoredHandoff };
+      return (nested ? parsed.handoff : parsed) ?? null;
     } catch {
       return null;
     }
   };
-  return (await accessor.loadSessions({ newestEnded: { limit: 5 } })).map((session) => ({
-    id: session.id,
-    name: session.name,
-    agent: session.agentIdentifier ?? null,
-    endedAt: session.endedAt ?? null,
-    note: noteOf(session.handoffJson, 'note') ?? noteOf(session.debriefJson, 'handoff'),
-  }));
+  return (await accessor.loadSessions({ newestEnded: { limit: 5 } })).map((session) => {
+    const handoff = handoffOf(session.handoffJson, false);
+    const debrief = handoffOf(session.debriefJson, true);
+    const note = [handoff?.note, debrief?.note].find((n) => typeof n === 'string');
+    return {
+      id: session.id,
+      name: session.name,
+      agent: session.agentIdentifier ?? null,
+      endedAt: session.endedAt ?? null,
+      note: typeof note === 'string' ? note : null,
+      // T14959: the structured continuation the session recorded at its end.
+      continuation: normalizeContinuation(handoff?.continuation ?? debrief?.continuation),
+    };
+  });
 }
 
 /** The spawn command for a task. */
@@ -448,22 +638,62 @@ function spawnCommand(taskId: string): string {
   return `cleo orchestrate spawn ${taskId}`;
 }
 
+/** Parse a stored verification record; null when absent or unreadable. */
+function parseVerification(json: string | null): TaskVerification | null {
+  if (!json) return null;
+  try {
+    return JSON.parse(json) as TaskVerification;
+  } catch {
+    return null;
+  }
+}
+
+/** The respawn entry of a paused page row. */
+function respawnOf(row: PageRow): ResumeRespawn {
+  return {
+    taskId: row.id,
+    agentId: row.claimed_by_agent,
+    sessionId: row.claimed_by_session ?? '',
+    reason: row.live === 1 ? 'session-ended' : 'lease-expired',
+    spawn: spawnCommand(row.id),
+  };
+}
+
+/** Coverage of a keyset page. */
+function pageCoverage(
+  rows: readonly PageRow[],
+  more: boolean,
+  total: number,
+  limit: number,
+): ResumeCoverage {
+  const last = rows[rows.length - 1];
+  return {
+    total,
+    returned: rows.length,
+    limit,
+    truncated: more,
+    nextCursor:
+      more && last ? encodeCursor([last.srank, last.prio, last.pos, last.created, last.id]) : null,
+  };
+}
+
 /**
  * Compute the whole project board (`cleo resume`, T14919).
  *
- * Every open task is read uncapped and classified; the task page carries full
- * rows (last evidence), local branch heads, PR heads and spawn commands. Each
- * outside source (GitHub, git worktrees, background jobs, owner questions) is
- * read independently: one that fails is named in `warnings` and the rest of
- * the board still stands.
+ * Counts come from SQL aggregates over the whole store; rows only for the
+ * returned keyset page (`limit`, `cursor`), which carries last evidence, local
+ * branch heads, linked PRs and spawn commands. Each outside source (GitHub,
+ * git worktrees, background jobs, owner questions) is read independently: one
+ * that fails is named in `warnings` and the rest of the board still stands.
  *
  * @param projectRoot - Project root.
- * @param options - State filter, paging, and whether to read the merge queue.
+ * @param options - State filter, keyset paging, and whether to read the merge queue.
  * @returns The board.
+ * @throws Error when `cursor` is not a cursor this function produced.
  * @example
  * ```ts
  * const board = await computeResumeBoard(root, { state: 'ready', limit: 20 });
- * for (const command of board.spawnCommands) console.log(command);
+ * const next = await computeResumeBoard(root, { state: 'ready', limit: 20, cursor: board.tasks.coverage.nextCursor ?? undefined });
  * ```
  */
 export async function computeResumeBoard(
@@ -472,8 +702,18 @@ export async function computeResumeBoard(
 ): Promise<ResumeBoard> {
   const warnings: string[] = [];
   const accessor = await getTaskAccessor(projectRoot);
-  const board = await readOpenBoard(accessor);
-  const summary = await summarize(accessor, board);
+  const db = nativeDb(projectRoot);
+  const now = claimClockNow();
+  const after = options.cursor ? decodeCursor(options.cursor) : undefined;
+  const limit = Math.min(Math.max(options.limit ?? RESUME_DEFAULT_LIMIT, 1), RESUME_MAX_LIMIT);
+  const summary = summarize(db, now);
+  const page = readPage(db, now, {
+    ...(options.state ? { state: options.state } : {}),
+    ...(after ? { after } : {}),
+    limit,
+    evidence: true,
+  });
+  const ids = page.rows.map((row) => row.id);
 
   const owner = await guarded<ResumeOwnerItem[]>(
     warnings,
@@ -487,15 +727,14 @@ export async function computeResumeBoard(
   const decisionOf = new Map(
     owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
   );
-  const prsWanted = options.prs !== false;
-  const [branches, mergeQueue, backgroundJobs, continuity] = await Promise.all([
+  const [branches, mergeQueue, backgroundJobs, continuity, linked] = await Promise.all([
     guarded(
       warnings,
       'worktrees',
       () => readBranches(projectRoot),
       new Map<string, ResumeBranch>(),
     ),
-    prsWanted
+    options.prs !== false
       ? guarded<ResumeMergeQueue>(
           warnings,
           'merge queue',
@@ -509,91 +748,93 @@ export async function computeResumeBoard(
         }),
     guarded(warnings, 'background jobs', () => readStalledJobs(projectRoot), []),
     guarded(warnings, 'sessions', () => readContinuity(accessor), []),
+    // T14922: each page task's linked PRs (head, CI, verdicts with stale flags).
+    guarded<LinkedPr[]>(
+      warnings,
+      'linked PRs',
+      async () => {
+        if (ids.length === 0) return [];
+        const { linkedPrsFor } = await import('../tasks/pr-link.js');
+        return linkedPrsFor(projectRoot, ids);
+      },
+      [],
+    ),
   ]);
-  const matching = options.state
-    ? board.tasks.filter((task) => board.classes.get(task.id) === options.state)
-    : board.tasks;
-  const limit = options.limit ?? RESUME_DEFAULT_LIMIT;
-  const offset = options.offset ?? 0;
-  const page = matching.slice(offset, limit === 0 ? undefined : offset + limit);
-  const full = new Map(
-    (await accessor.loadTasks(page.map((task) => task.id))).map((task) => [task.id, task]),
-  );
-  const { epicOf, byId } = await nearestEpics(accessor, board.tasks);
-  // T14922: each task's linked PRs (head, CI, verdicts with stale flags) as `cleo review` stores them.
-  const linked = await guarded<LinkedPr[]>(
+  // T14958: every workstream's newest handoff, so one ended worker never hides the rest.
+  const projectHandoff = await guarded<ProjectHandoff>(
     warnings,
-    'linked PRs',
+    'project handoff',
     async () => {
-      if (page.length === 0) return [];
-      const { linkedPrsFor } = await import('../tasks/pr-link.js');
-      return linkedPrsFor(
-        projectRoot,
-        page.map((task) => task.id),
-      );
+      const { getProjectHandoff } = await import('./handoff.js');
+      return getProjectHandoff(projectRoot);
     },
-    [],
+    { workstreams: [], nextSuggested: [], openBlockers: [], sessionsRead: 0, truncated: false },
+  );
+  const blockers = pageBlockers(db, ids);
+  const epics = pageEpics(db, ids);
+  // T14926: claims whose agent went offline past the threshold, with the one release command.
+  const unowned = await guarded(
+    warnings,
+    'unowned claims',
+    async () => {
+      const { listUnownedClaims } = await import('../task-work/unowned-claims.js');
+      return listUnownedClaims(projectRoot);
+    },
+    { thresholdMinutes: 0, items: [], reassign: 'cleo unclaim --unowned' },
   );
 
-  const items: ResumeTask[] = page.map((task) => {
-    const stateClass = board.classes.get(task.id) ?? 'ready';
-    const claim = task.claim;
-    return {
-      id: task.id,
-      title: task.title,
-      type: task.type ?? null,
-      priority: task.priority,
-      status: task.status,
-      stateClass,
-      parentId: task.parentId ?? null,
-      epicId: epicOf.get(task.id) ?? null,
-      blockingDependencies: board.blockers.get(task.id) ?? [],
-      blockedReason: task.blockedBy ?? null,
-      waitingOnOwner: stateClass === 'waiting-on-owner' || decisionOf.has(task.id),
-      ownerDecisionId: decisionOf.get(task.id) ?? null,
-      waitingOn: task.waitingOn ?? null,
-      claim: claim
-        ? {
-            agentId: claim.agentId,
-            sessionId: claim.sessionId,
-            leaseExpiresAt: claim.leaseExpiresAt,
-            live: stateClass === 'active',
-          }
-        : null,
-      lastEvidence: lastEvidenceOf(full.get(task.id) ?? task),
-      branch: branches.get(task.id) ?? null,
-      linkedPrs: linked.filter((pr) => pr.taskId === task.id),
-      spawn: stateClass === 'ready' || stateClass === 'paused' ? spawnCommand(task.id) : null,
-    };
-  });
+  const items: ResumeTask[] = page.rows.map((row) => ({
+    id: row.id,
+    title: row.title,
+    type: row.type,
+    priority: row.priority,
+    status: row.status,
+    stateClass: row.state,
+    parentId: row.parent_id,
+    epicId: epics.get(row.id) ?? null,
+    blockingDependencies: blockers.get(row.id) ?? [],
+    blockedReason: row.blocked_by,
+    waitingOnOwner: row.state === 'waiting-on-owner' || decisionOf.has(row.id),
+    ownerDecisionId: decisionOf.get(row.id) ?? null,
+    waitingOn: row.waiting_on,
+    claim: row.claimed_by_session
+      ? {
+          agentId: row.claimed_by_agent,
+          sessionId: row.claimed_by_session,
+          leaseExpiresAt: row.lease_expires_at ?? '',
+          live: row.state === 'active',
+        }
+      : null,
+    lastEvidence: lastEvidenceOf(parseVerification(row.verification_json)),
+    branch: branches.get(row.id) ?? null,
+    linkedPrs: linked.filter((pr) => pr.taskId === row.id),
+    spawn: row.state === 'ready' || row.state === 'paused' ? spawnCommand(row.id) : null,
+  }));
 
-  const respawn: ResumeRespawn[] = board.tasks
-    .filter((task) => board.classes.get(task.id) === 'paused' && task.claim)
-    .map((task) => {
-      const claim = task.claim as NonNullable<Task['claim']>;
-      return {
-        taskId: task.id,
-        agentId: claim.agentId,
-        sessionId: claim.sessionId,
-        reason: isLiveClaim(claim, board.now) ? 'session-ended' : 'lease-expired',
-        spawn: spawnCommand(task.id),
-      };
-    });
+  // Respawns: the first paused tasks (their count is summary.open.paused).
+  const respawn = readPage(db, now, { state: 'paused', limit: 50, evidence: false }).rows.map(
+    respawnOf,
+  );
+  const matched = options.state
+    ? summary.open[options.state]
+    : Object.values(summary.open).reduce((sum, n) => sum + n, 0);
 
   return {
     generatedAt: new Date().toISOString(),
     summary,
-    tasks: { coverage: coverage(matching.length, items.length, offset, limit), items },
-    epics: await rollupEpics(accessor, board, epicOf, byId, RESUME_DEFAULT_LIMIT),
+    tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit), items },
+    epics: await rollupEpics(db, accessor, now, RESUME_DEFAULT_LIMIT),
     mergeQueue,
     ownerInput: owner,
     backgroundJobs,
     respawn,
+    unowned,
     spawnCommands: [
       ...respawn.map((r) => r.spawn),
-      ...idsOf(board, 'ready', 20).map(spawnCommand),
+      ...topIds(db, now, 'ready', 20).map(spawnCommand),
     ].slice(0, 20),
     continuity,
+    projectHandoff,
     warnings,
   };
 }

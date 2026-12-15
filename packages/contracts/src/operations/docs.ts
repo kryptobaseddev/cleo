@@ -625,6 +625,12 @@ export interface DocsAddParams {
    * characters); the reason is recorded in `.cleo/audit/docs-new-because.jsonl`.
    */
   newBecause?: string;
+  /**
+   * When the slug breaks the doc naming rule, use the rule's suggested slug
+   * instead of refusing with `E_DOC_NAME_RULE` (T14929). The swap is reported
+   * as a `W_DOC_SLUG_SUGGESTED` warning.
+   */
+  applySuggested?: boolean;
 }
 
 /** Canonical attachment and owner whose optional projections may be prepared. */

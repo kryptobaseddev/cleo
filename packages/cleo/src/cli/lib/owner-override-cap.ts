@@ -75,6 +75,66 @@ export async function runOwnerEnroll(reset: boolean, confirm = false): Promise<v
   );
 }
 
+/** Flags of `cleo config owner-approve`. */
+export interface OwnerApproveArgs {
+  tasks?: string;
+  gates?: string;
+  expires?: string;
+  reason?: string;
+  list?: boolean;
+}
+
+/**
+ * `cleo config owner-approve`: list approvals, or sign one covering a list of
+ * tasks and gates that a lead session redeems per task (T14928).
+ *
+ * @param args - The parsed flags.
+ * @task T14928
+ */
+export async function runOwnerApprove(args: OwnerApproveArgs): Promise<void> {
+  const meta = { command: 'config-owner-approve', operation: 'config.owner-approve' };
+  if (args.list) {
+    const [core, { getProjectRoot }] = await Promise.all([
+      import('@cleocode/core/internal'),
+      import('@cleocode/core/project-scope'),
+    ]);
+    cliOutput({ approvals: await core.listOwnerApprovals(getProjectRoot()) }, meta);
+    return;
+  }
+  if (!args.tasks || !args.gates || !args.expires || !args.reason) {
+    cliError(
+      'Sign with --tasks <T1,T2> --gates <gate,gate> --expires <30m|24h|7d> --reason <why>, or use --list',
+      ExitCode.VALIDATION_ERROR,
+      { name: 'E_VALIDATION' },
+      { operation: meta.operation },
+    );
+    process.exit(ExitCode.VALIDATION_ERROR);
+    return;
+  }
+  const { core, root, caller } = await ownerCaller('owner approval');
+  const result = await core.grantOwnerApproval(root, {
+    ...caller,
+    tasks: args.tasks.split(','),
+    gates: args.gates.split(','),
+    expires: args.expires,
+    reason: args.reason,
+  });
+  if (!result.ok) {
+    const exit =
+      result.code === 'E_VALIDATION' ? ExitCode.VALIDATION_ERROR : ExitCode.GENERAL_ERROR;
+    cliError(result.message, exit, { name: result.code }, { operation: meta.operation });
+    process.exit(exit);
+    return;
+  }
+  cliOutput(
+    {
+      approval: result.approval,
+      redeem: `CLEO_OWNER_APPROVAL=${result.approval.id} cleo verify <task> --gate <gate> --evidence "<atoms>"`,
+    },
+    meta,
+  );
+}
+
 /**
  * Set the owner override cap from the CLI, prompting for the owner-auth
  * password only where an owner can answer (a TTY and an owner-auth session).

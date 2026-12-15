@@ -384,6 +384,41 @@ describe('manifest example — one append, the same entry read back (T12521)', (
   }
 });
 
+describe('buildSpawnPrompt — worktree binding replaces per-call env (T14869)', () => {
+  const workerSession = { sessionId: 'ses_wt_bound', agentId: 'worker-t9000' };
+  const exportLine = `export CLEO_SESSION_ID='ses_wt_bound' CLEO_AGENT_ID='worker-t9000'`;
+
+  it('with a worktree, tells the agent to cd into it, never to export its ids on every call', () => {
+    const result = buildSpawnPrompt({
+      task: BASE_TASK,
+      protocol: 'implementation',
+      projectRoot: PROJECT_ROOT,
+      tier: 0,
+      workerSession,
+      worktreePath: '/worktrees/project/T9000',
+    });
+    expect(result.prompt).not.toMatch(/EVERY Bash call[^\n]*export CLEO_SESSION_ID/);
+    expect(result.prompt).not.toMatch(/begin every Bash call with `export CLEO_SESSION_ID/);
+    expect(result.prompt).not.toMatch(/^cd .*CLEO_SESSION_ID/m);
+    expect(result.prompt).toContain('CLEO resolves your own session and agent from this worktree');
+    // The env line survives only as the override for a host with no worktree.
+    const binding = /\*\*Command binding\*\*:[^\n]*/.exec(result.prompt)?.[0] ?? '';
+    expect(binding).toContain('no per-call export is needed');
+    expect(binding).toContain(`\`${exportLine}`);
+  });
+
+  it('without a worktree, keeps the per-call export: nothing else identifies the agent', () => {
+    const result = buildSpawnPrompt({
+      task: BASE_TASK,
+      protocol: 'implementation',
+      projectRoot: PROJECT_ROOT,
+      tier: 0,
+      workerSession,
+    });
+    expect(result.prompt).toContain(`begin every Bash call with \`${exportLine}`);
+  });
+});
+
 describe('buildSpawnPrompt — session linkage', () => {
   it('the shared subagent startup recipe preserves the preallocated claim', () => {
     const shared = readFileSync(
@@ -871,9 +906,12 @@ describe('buildSpawnPrompt — export block snapshot and drift detection (T1760)
       sessionId: 'ses_drift',
     });
 
+    // T14869: with a worktree the session and agent ids are named once, in
+    // the override line for a host the worktree binding does not cover.
+    const overrideOnly = new Set<string>(['CLEO_SESSION_ID', 'CLEO_AGENT_ID']);
     for (const key of ISOLATION_ENV_KEYS) {
       expect(result.prompt, `prompt must export canonical env key ${key}`).toContain(
-        `export ${key}=`,
+        overrideOnly.has(key) ? `${key}='` : `export ${key}=`,
       );
     }
   });
@@ -918,10 +956,9 @@ describe('buildSpawnPrompt — worktree setup quoting and size (T12520)', () => 
     const fences = bashFences(section);
     expect(fences).toHaveLength(1);
     const script = fences[0] ?? '';
-    expect(script).toContain(
-      `cd '${SPACED}' && export CLEO_SESSION_ID='ses_space' CLEO_AGENT_ID='`,
-    );
-    expect(script).toMatch(/^cd '.*' && export .* CLEO_AGENT_ROLE='worker' \|\| exit 1$/m);
+    // T14869: the spawn binds the worktree to the session, so the per-call
+    // line only re-enters it (and sets the git-shim role).
+    expect(script).toContain(`cd '${SPACED}' && export CLEO_AGENT_ROLE='worker' || exit 1`);
     expect(script).toContain(`export CLEO_WORKTREE_ROOT='${SPACED}'`);
 
     const check = spawnSync('bash', ['-n'], { input: script, encoding: 'utf8' });

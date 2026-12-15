@@ -55,6 +55,7 @@ import { readProjectInfoAtDirectorySync, worktreeScope } from '../project-scope.
 import { isCiDocumentPath, readCiChecks, readCiSatisfies } from '../release/ci-evidence.js';
 import { createOperationExecutionContext } from '../store/background-ops.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import type { AcCoverageResult } from './ac-coverage-gate.js';
 import {
   cleoConfigSchemaFor,
@@ -591,7 +592,7 @@ async function planTypedCache(
     {
       projectId,
       projectRoot,
-      actor: process.env.CLEO_AGENT_ID ?? 'cleo',
+      actor: resolveAuditActor(),
       operation: 'tasks.done.plan',
       idempotencyKey: `${task.id}:${randomUUID()}`,
     },
@@ -646,7 +647,7 @@ async function planTypedDrift(
     {
       projectId,
       projectRoot,
-      actor: process.env.CLEO_AGENT_ID ?? 'cleo',
+      actor: resolveAuditActor(),
       operation: 'tasks.done.plan',
       idempotencyKey: `${task.id}:${randomUUID()}`,
     },

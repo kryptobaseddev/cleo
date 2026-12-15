@@ -310,3 +310,28 @@ export function flattenTree(nodes: TaskTreeNode[]): Task[] {
   }
   return result;
 }
+
+/**
+ * SQL `WITH RECURSIVE` clause naming each open task's nearest epic ancestor
+ * (T14919 resume board): CTE `up` walks parents and stops at the first epic,
+ * CTE `nearest` yields `(task_id, epic_id)`. `scope` narrows the starting
+ * tasks (an `AND …` fragment on alias `t`). Callers append further CTEs after
+ * a comma, then their `SELECT`.
+ *
+ * @param scope - Extra `AND` condition on the starting tasks, or empty.
+ * @returns The `WITH RECURSIVE up AS (…), nearest AS (…)` prefix.
+ * @example
+ * ```ts
+ * db.prepare(`${nearestEpicWithClause()} SELECT task_id, epic_id FROM nearest`).all();
+ * ```
+ */
+export function nearestEpicWithClause(scope = ''): string {
+  return `WITH RECURSIVE up(task_id, anc_id, depth) AS (
+      SELECT t.id, t.parent_id, 1 FROM tasks_tasks t
+      WHERE t.status NOT IN ('done', 'cancelled', 'archived') AND t.parent_id IS NOT NULL ${scope}
+      UNION ALL
+      SELECT up.task_id, p.parent_id, up.depth + 1 FROM up JOIN tasks_tasks p ON p.id = up.anc_id
+      WHERE (p.type IS NULL OR p.type != 'epic') AND p.parent_id IS NOT NULL AND up.depth < 32),
+    nearest AS (SELECT up.task_id, up.anc_id AS epic_id FROM up
+      JOIN tasks_tasks e ON e.id = up.anc_id AND e.type = 'epic')`;
+}

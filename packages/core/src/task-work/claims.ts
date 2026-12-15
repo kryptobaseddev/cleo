@@ -17,6 +17,7 @@ import { and, eq, gt, inArray, or } from 'drizzle-orm';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
+  bindCallerWorktreeIfFree,
   ensureAgentSession,
   getSession,
   resolveBoundSession,
@@ -71,6 +72,8 @@ export async function resolveClaimant(cwd?: string, agentId?: string | null): Pr
   await ensureAgentSession(cwd);
   const bound = await resolveBoundSession(cwd);
   const session = bound?.session;
+  // T14869: a claim from a linked worktree binds it to the claimant's session.
+  if (session && !bound?.adopted) await bindCallerWorktreeIfFree(session.id, cwd);
   return {
     sessionId: session?.id ?? null,
     agentId:

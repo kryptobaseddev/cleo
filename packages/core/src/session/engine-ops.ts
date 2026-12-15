@@ -14,7 +14,9 @@
 
 import { existsSync } from 'node:fs';
 import type {
+  ResumeSummary,
   Session,
+  SessionContinuation,
   SessionCountFilter,
   SessionEndStaleResult,
   SessionGcParams,
@@ -69,9 +71,11 @@ import {
 } from '../sessions/index.js';
 import { generateSessionId } from '../sessions/session-id.js';
 import { appendSessionJournalEntry } from '../sessions/session-journal.js';
+import type { TerminalKeyKind } from '../sessions/terminal-identity.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
+  bindCallingTerminalKinds,
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
@@ -191,6 +195,32 @@ const SESSION_LIST_LEAN_ABOVE = 50;
 // sessions barrel and task-work (hook registrations), which `cleo session
 // status` does not need (T13126).
 export { sessionStatus } from './status-op.js';
+
+/**
+ * How `session start` reached its caller (T14869): the identity keys now
+ * bound to the new session, and an env export only when none is.
+ */
+export interface SessionStartBinding {
+  /**
+   * Kinds of the caller's keys bound to the session, most specific first
+   * (`worktree`, `provider`, `terminal`, …). Later `cleo` calls from the same
+   * worktree / harness / terminal resolve the session with no env.
+   */
+  boundTo: TerminalKeyKind[];
+  /**
+   * `export CLEO_SESSION_ID=<id>`, present only when {@link boundTo} is empty:
+   * nothing identifies the caller, so its later calls must name the session.
+   */
+  exportCommand?: string;
+}
+
+/** The {@link SessionStartBinding} a resume reports (T14869). */
+function resumeBinding(sessionId: string, boundTo: TerminalKeyKind[]): SessionStartBinding {
+  return {
+    boundTo,
+    ...(boundTo.length === 0 ? { exportCommand: `export CLEO_SESSION_ID=${sessionId}` } : {}),
+  };
+}
 
 /**
  * Rebind the calling shell's env to a specific session (T9975).
@@ -512,7 +542,7 @@ function sessionStartConflictError(
   blocking: readonly Session[],
   activeCount: number,
   agentHandle: string | undefined,
-): EngineResult<Session> {
+): EngineResult<Session & SessionStartWarnings & SessionStartBinding> {
   const counts = { activeSessionCount: activeCount, blockingSessionCount: blocking.length };
   if (held) {
     const id = held.session.id;
@@ -591,7 +621,7 @@ export async function sessionStart(
      */
     agentHandle?: string;
   },
-): Promise<EngineResult<Session & SessionStartWarnings>> {
+): Promise<EngineResult<Session & SessionStartWarnings & SessionStartBinding>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
 
@@ -743,7 +773,9 @@ export async function sessionStart(
     // T12499: bind this terminal / harness to the new session so its later
     // short-lived `cleo` calls resolve it before any newest-active fallback.
     // Runs before grade mode below exports CLEO_SESSION_ID into this process.
-    await bindCallingTerminal(sessionId, projectRoot);
+    // T14869: report what binds the caller; an env export is needed only
+    // when nothing does.
+    const boundTo = await bindCallingTerminalKinds(sessionId, projectRoot);
 
     // Now update predecessor's nextSessionId
     if (previousSessionId) {
@@ -806,6 +838,8 @@ export async function sessionStart(
       ...(previousHandoff && { previousHandoff }),
       instructionDelivery,
       ...(storeSafetyWarning ? { storeSafetyWarnings: [storeSafetyWarning] } : {}),
+      boundTo,
+      ...(boundTo.length === 0 ? { exportCommand: `export CLEO_SESSION_ID=${sessionId}` } : {}),
     };
 
     // T1263: Append session_start journal entry (best-effort, fire-and-forget)
@@ -820,7 +854,7 @@ export async function sessionStart(
       /* Journal write is best-effort — never block session start */
     });
 
-    return engineSuccess(enrichedSession as Session & SessionStartWarnings);
+    return engineSuccess(enrichedSession as Session & SessionStartWarnings & SessionStartBinding);
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
@@ -1062,10 +1096,11 @@ export async function sessionEnd(
 export async function sessionResume(
   projectRoot: string,
   sessionId: string,
-): Promise<EngineResult<Session>> {
+): Promise<EngineResult<Session & SessionStartBinding>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const sessions = await accessor.loadSessions();
+    // T14853: read only the target row (whole-table reads exhausted the heap).
+    const sessions = await accessor.loadSessions({ id: sessionId });
     const session = sessions.find((s: Session) => s.id === sessionId);
 
     if (!session) {
@@ -1076,8 +1111,12 @@ export async function sessionResume(
       // T12500: resuming an already-active session is how a new terminal
       // adopts it — bind so its later mutations resolve this session instead
       // of failing with E_SESSION_UNBOUND.
-      await bindCallingTerminal(sessionId, projectRoot);
-      return engineSuccess(session);
+      // T14869: report what bound the caller, and the env export only when
+      // nothing did, so a resume that cannot reach later calls says so.
+      return engineSuccess({
+        ...session,
+        ...resumeBinding(sessionId, await bindCallingTerminalKinds(sessionId, projectRoot)),
+      });
     }
 
     if ((session.status as string) === 'archived') {
@@ -1119,7 +1158,7 @@ export async function sessionResume(
     await runWithWriteActorOp('session.resume', () => accessor.upsertSingleSession(session));
 
     // T12499: the terminal that resumes a session becomes bound to it.
-    await bindCallingTerminal(sessionId, projectRoot);
+    const boundTo = await bindCallingTerminalKinds(sessionId, projectRoot);
 
     // Wave 3B: Enrich resumed session with brain memory context (best-effort)
     let memoryContext:
@@ -1138,12 +1177,23 @@ export async function sessionResume(
       // Best-effort -- memory context failure should not fail resume
     }
 
+    // T14919: the whole-board summary (SQL aggregates), so a resumed session finds every workstream.
+    let resume: ResumeSummary | undefined;
+    try {
+      const { computeResumeSummary } = await import('../sessions/resume-board.js');
+      resume = await computeResumeSummary(projectRoot);
+    } catch {
+      // Best-effort -- `cleo resume` reports the board directly
+    }
+
     const enrichedSession = {
       ...session,
       ...(memoryContext && { memoryContext }),
+      ...resumeBinding(sessionId, boundTo),
+      ...(resume && { resume }),
     };
 
-    return engineSuccess(enrichedSession as Session);
+    return engineSuccess(enrichedSession as Session & SessionStartBinding);
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
@@ -1590,13 +1640,14 @@ export async function sessionHandoff(
 export async function sessionComputeHandoff(
   projectRoot: string,
   sessionId: string,
-  options?: { note?: string; nextAction?: string },
+  options?: { note?: string; nextAction?: string; continuation?: Partial<SessionContinuation> },
 ): Promise<EngineResult<HandoffData>> {
   try {
     const handoff = await computeHandoff(projectRoot, {
       sessionId,
       note: options?.note,
       nextAction: options?.nextAction,
+      continuation: options?.continuation,
     });
     await persistHandoff(projectRoot, sessionId, handoff);
     return engineSuccess(handoff);
@@ -1736,7 +1787,7 @@ export async function sessionBriefing(
  *
  * @param projectRoot - Absolute path to the project root
  * @param sessionId - Session ID to compute debrief for
- * @param options - Optional note and nextAction
+ * @param options - Optional note, nextAction and structured continuation (T14959)
  * @returns EngineResult with computed DebriefData
  *
  * @epic T4959
@@ -1745,7 +1796,7 @@ export async function sessionBriefing(
 export async function sessionComputeDebrief(
   projectRoot: string,
   sessionId: string,
-  options?: { note?: string; nextAction?: string },
+  options?: { note?: string; nextAction?: string; continuation?: Partial<SessionContinuation> },
 ): Promise<EngineResult<DebriefData>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
@@ -1756,6 +1807,7 @@ export async function sessionComputeDebrief(
       sessionId,
       note: options?.note,
       nextAction: options?.nextAction,
+      continuation: options?.continuation,
       agentIdentifier: session?.agentIdentifier ?? null,
       startedAt: session?.startedAt,
       endedAt: session?.endedAt ?? new Date().toISOString(),

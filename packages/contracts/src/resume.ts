@@ -11,6 +11,7 @@
 
 import type { LinkedPr } from './review-verdict.js';
 import type { TaskPriority, TaskStatus, TaskType, TaskWaitingOn } from './task.js';
+import type { UnownedClaimsReport } from './unowned-claims.js';
 
 /**
  * Where an open task stands.
@@ -36,18 +37,21 @@ export type ResumeWaitingOnGroups = Record<TaskWaitingOn, { count: number; ids: 
 /** Count per state class. */
 export type ResumeStateCounts = Record<ResumeStateClass, number>;
 
-/** What a page covers of what matched (truthful coverage). */
+/** What a page covers of what matched (truthful coverage, keyset paging). */
 export interface ResumeCoverage {
-  /** Rows that matched before paging. */
-  matched: number;
+  /** Rows that matched in all, before paging. */
+  total: number;
   /** Rows in this page. */
   returned: number;
-  /** Rows skipped before this page. */
-  offset: number;
   /** Page size. */
   limit: number;
   /** Whether rows matched past this page. */
   truncated: boolean;
+  /**
+   * Opaque keyset cursor of the next page (pass it back as `--cursor`); null on the last page,
+   * and on a list that is not paged (epic rollups: `truncated` then says more exist).
+   */
+  nextCursor: string | null;
 }
 
 /** The newest gate evidence recorded on a task. */
@@ -215,6 +219,29 @@ export interface ResumeRespawn {
   spawn: string;
 }
 
+/**
+ * The structured continuation a session records when it ends (T14959): what
+ * the next agent needs to pick the work up, as lists instead of one free-text
+ * note. Every list is trimmed, de-duplicated and bounded when stored; a
+ * session that gave none stores `null`.
+ */
+export interface SessionContinuation {
+  /** Work changed in the session (tasks, files, PRs, in plain words). */
+  changedWork: string[];
+  /** The next concrete actions, in order. */
+  nextActions: string[];
+  /** What stops progress, and on whom. */
+  blockers: string[];
+  /** Branches holding the work (`task/T123`). */
+  branches: string[];
+  /** Worktree paths holding the work. */
+  worktrees: string[];
+  /** PR heads (`#123@abc1234`). */
+  prHeads: string[];
+  /** Decision, evidence and doc references (`D123`, `commit:abc1234`, `doc:<slug>`). */
+  refs: string[];
+}
+
 /** One recently ended session, for continuity. */
 export interface ResumeSessionNote {
   /** Session id. */
@@ -227,6 +254,58 @@ export interface ResumeSessionNote {
   endedAt: string | null;
   /** Its handoff note, when one was written. */
   note: string | null;
+  /** Its structured continuation (T14959), when one was recorded. */
+  continuation: SessionContinuation | null;
+}
+
+/**
+ * One workstream's newest handoff inside the {@link ProjectHandoff} (T14958).
+ *
+ * A workstream is the epic a scoped session worked under, else the task its
+ * handoff last focused, else the session alone. Only a newer handoff on the
+ * same workstream replaces it, so ending a small worker never hides another.
+ */
+export interface ProjectHandoffWorkstream {
+  /** Workstream key: `epic:<id>`, `task:<id>` or `session:<id>`. */
+  key: string;
+  /** Session that wrote this handoff. */
+  sessionId: string;
+  /**
+   * Agent that wrote it, provenance only: recovery never needs this name, and
+   * no workstream belongs to it.
+   */
+  agent: string | null;
+  /** When that session ended. */
+  endedAt: string;
+  /** Task last focused, when recorded. */
+  lastTask: string | null;
+  /** Handoff note, when written. */
+  note: string | null;
+  /** Next action, when written. */
+  nextAction: string | null;
+  /** Suggested next tasks at the time. */
+  nextSuggested: string[];
+  /** Tasks with blockers at the time. */
+  openBlockers: string[];
+  /** Tasks completed in that session. */
+  tasksCompleted: string[];
+}
+
+/**
+ * The project handoff aggregated across sessions (T14958): the newest handoff
+ * of every workstream among the recently ended sessions, newest first.
+ */
+export interface ProjectHandoff {
+  /** Workstreams, newest handoff first. */
+  workstreams: ProjectHandoffWorkstream[];
+  /** Every suggested next task across workstreams, deduplicated, newest first. */
+  nextSuggested: string[];
+  /** Every open blocker across workstreams, deduplicated. */
+  openBlockers: string[];
+  /** Ended sessions with a handoff that were read. */
+  sessionsRead: number;
+  /** True when older ended sessions exist past the read window. */
+  truncated: boolean;
 }
 
 /**
@@ -271,10 +350,17 @@ export interface ResumeBoard {
   backgroundJobs: ResumeBackgroundJob[];
   /** Agents to respawn. */
   respawn: ResumeRespawn[];
+  /**
+   * Claims whose agent has been offline past the threshold (T14926): release
+   * them all with `unowned.reassign`, then spawn each task again.
+   */
+  unowned: UnownedClaimsReport;
   /** `cleo orchestrate spawn` commands: respawns first, then ready work. */
   spawnCommands: string[];
   /** Recently ended sessions, newest first. */
   continuity: ResumeSessionNote[];
+  /** The project handoff aggregated across sessions (T14958). */
+  projectHandoff: ProjectHandoff;
   /** Sources that could not be read; the rest of the board still stands. */
   warnings: string[];
 }

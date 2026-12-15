@@ -1,5 +1,44 @@
 # Changelog
 
+## [2026.12.8] (2026-12-15)
+
+### Added
+
+- cleo doctor reports stuck CLEO-owned processes (admission-ledger runs, orchestrate workers, NEXUS lock holders) with pid, age, redacted command, owning task and session, why, and a stop command; read-only, never kills _(provenance: [T14876](https://github.com/kryptobaseddev/cleo/search?q=T14876&type=commits))_
+- cleo doctor and cleo release plan (deployDrift) report deploy_drift: each recorded deployed SHA vs origin/main (commits behind, oldest undeployed PR, release.deployCommands); unknown is a warning, never fine _(provenance: [T14877](https://github.com/kryptobaseddev/cleo/search?q=T14877&type=commits))_
+- cleo add warns when an open task already names the same PR, branch or ticket; new cleo dedupe --pr <n> lists every task naming a PR _(provenance: [T14920](https://github.com/kryptobaseddev/cleo/search?q=T14920&type=commits))_
+- add-batch accepts pipe-separated acceptance, docs add --apply-suggested takes the suggested slug, and cleo find searches open tasks by default _(provenance: [T14929](https://github.com/kryptobaseddev/cleo/search?q=T14929&type=commits))_
+- cleo briefing flags agents that show live but look stuck: no activity for 30 min with unacked mail, or a wake that failed _(provenance: [T14924](https://github.com/kryptobaseddev/cleo/search?q=T14924&type=commits))_
+- cleo claim show T123 (also claim status) reads a task's lease read-only, and the same query is the MCP tool cleo_tasks_claim_show. _(provenance: [T14863](https://github.com/kryptobaseddev/cleo/search?q=T14863&type=commits))_
+- cleo ask parks a task on an owner question so the agent continues with other work; cleo ask answer records the owner's choice and resumes it _(provenance: [T14302](https://github.com/kryptobaseddev/cleo/search?q=T14302&type=commits))_
+- cleo resume prints the whole project board in one call: every open task by state class with its last evidence, branch or PR head, blocker and owner wait, plus the merge queue, owner questions, stalled jobs, agents to respawn and their spawn commands _(provenance: [T14919](https://github.com/kryptobaseddev/cleo/search?q=T14919&type=commits))_
+- testsPassed now has routes for migration-only changes (a dry-run receipt), workflow-only changes (a green push run on main) and node:test suites (JUnit output mapped to test files) _(provenance: [T14927](https://github.com/kryptobaseddev/cleo/search?q=T14927&type=commits))_
+- cleo memory find ranks and caps broad-term results with a truncation notice; cleo memory decision-find accepts --epic _(provenance: [T14930](https://github.com/kryptobaseddev/cleo/search?q=T14930&type=commits))_
+- cleo briefing and cleo resume carry one project handoff aggregated across sessions: the newest handoff of every workstream, so ending a small worker never replaces the main project map _(provenance: [T14958](https://github.com/kryptobaseddev/cleo/search?q=T14958&type=commits))_
+- cleo review add <task|pr> --verdict met|unmet --head <sha> --file <path> records a reviewer's verdict and review file durably; cleo review check lists it _(provenance: [T14925](https://github.com/kryptobaseddev/cleo/search?q=T14925&type=commits))_
+- unclaim, complete and done refuse unsaved worktree work unless --abandon-local --reason is given; lease expiry keeps the worktree lock of unsaved work _(provenance: [T14776](https://github.com/kryptobaseddev/cleo/search?q=T14776&type=commits))_
+- cleo session job add registers a background job (loop, watcher, worker) with its command, purpose and restart hint; cleo session resume lists the jobs whose process is gone _(provenance: [T14923](https://github.com/kryptobaseddev/cleo/search?q=T14923&type=commits))_
+- cleo session end records a structured continuation (changed work, next actions, blockers, branches, worktrees, PR heads, decision and doc refs) that cleo resume and cleo briefing show to the next agent _(provenance: [T14959](https://github.com/kryptobaseddev/cleo/search?q=T14959&type=commits))_
+- cleo config owner-approve lets the owner sign one approval for a task and gate list that a lead session redeems per task _(provenance: [T14928](https://github.com/kryptobaseddev/cleo/search?q=T14928&type=commits))_
+- cleo review link, refresh and links record a task's PRs with head, state and CI state read from gh, and flag review verdicts recorded on a head the PR no longer has _(provenance: [T14922](https://github.com/kryptobaseddev/cleo/search?q=T14922&type=commits))_
+- cleo ops --tree and the admin.tool-tree MCP tool (cleo_admin_tool_tree) return every CLI command, operation, MCP tool name and the gaps between them in one call _(provenance: [T14857](https://github.com/kryptobaseddev/cleo/search?q=T14857&type=commits))_
+- Tasks claimed by an agent offline past a threshold surface as unowned in cleo briefing and cleo resume, and cleo unclaim --unowned releases them all for reassignment in one audited command _(provenance: [T14926](https://github.com/kryptobaseddev/cleo/search?q=T14926&type=commits))_
+
+### Fixed
+
+- every error carries retryable and fix: CLI JSON envelope, human Fix line, Dispatcher, MCP and CleoError share one recovery table; an unknown flag's fix is the caller's command with the closest valid flag; a stale nexus index's fix is the exact reindex command _(provenance: [T14867](https://github.com/kryptobaseddev/cleo/search?q=T14867&type=commits))_
+- session and agent identity resolve from the caller's linked git worktree: session start, resume, claim and CLEO spawns bind the worktree, so agents stop exporting CLEO_SESSION_ID/CLEO_AGENT_ID on every call and teammates sharing one harness id no longer collide _(provenance: [T14869](https://github.com/kryptobaseddev/cleo/search?q=T14869&type=commits))_
+- retried cleo add is idempotent: --idempotency-key (and MCP tasks.add idempotencyKey) returns the existing task, stored in the insert transaction; a keyless same-title, same-parent, same-session retry within 10 minutes returns the existing task too _(provenance: [T14871](https://github.com/kryptobaseddev/cleo/search?q=T14871&type=commits))_
+- merge-close names the merge commit's main CI run url when a task waits on a pending, cancelled or failed run, and when it refuses a failed one _(provenance: [T14874](https://github.com/kryptobaseddev/cleo/search?q=T14874&type=commits))_
+- cleo done and cleo complete refuse a task whose branch has unpushed commits (E_TASK_UNPUSHED, with the exact push command) or pushed code with no open or merged PR (E_TASK_NO_PR, with gh pr create / cleo worktree publish); an unconfirmable PR (gh missing or offline) refuses as E_TASK_PR_UNKNOWN; tasks with no branch or commits are unaffected _(provenance: [T14875](https://github.com/kryptobaseddev/cleo/search?q=T14875&type=commits))_
+- cleo merge-close --pr N re-judges and posts a PR's cleo/merge-close status in the foreground; every skipped refresh is logged to .cleo/logs/merge-close-refresh.jsonl, and review verdict/approve print the reason with the fix _(provenance: [T14878](https://github.com/kryptobaseddev/cleo/search?q=T14878&type=commits))_
+- Hang guard follow-ups: macOS step limit 85 min, kill a vitest that left its process group, name a file that hangs while loading, memory check on macOS, macos-main.yml runs through the wrapper _(provenance: [T14902](https://github.com/kryptobaseddev/cleo/search?q=T14902&type=commits))_
+- cleo-rpc listener: an oversized reply no longer stalls the inbox; it is replaced by a response-too-large error _(provenance: [T14886](https://github.com/kryptobaseddev/cleo/search?q=T14886&type=commits))_
+- cleo login and cloud restore no longer turn sync back on for a store disabled with cleo sync disable _(provenance: [T14911](https://github.com/kryptobaseddev/cleo/search?q=T14911&type=commits))_
+- tool:test-affected on a checkout of main runs the affected packages of a task whose change already merged, instead of refusing _(provenance: [T14916](https://github.com/kryptobaseddev/cleo/search?q=T14916&type=commits))_
+- cleo release cut no longer fails with E_INTERNAL (gh commits//pulls, HTTP 422) on a changeset added inside a merge commit _(provenance: [T14966](https://github.com/kryptobaseddev/cleo/search?q=T14966&type=commits))_
+- Worktree dispose requires commits to be pushed to a remote when the project has an origin; a commit only on an unpushed local main no longer counts as preserved _(provenance: [T14776](https://github.com/kryptobaseddev/cleo/search?q=T14776&type=commits))_
+
 ## [2026.12.7] (2026-12-15)
 
 ### Added

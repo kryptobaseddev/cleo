@@ -25,6 +25,7 @@ import {
   verifiedCloudSignerKeyId,
 } from '../cleo-rpc-agentmbx.js';
 import {
+  CLEO_RPC_LISTENER_MAX_BODY_BYTES,
   CLEO_RPC_NEXUS_SENDER,
   type CleoRpcInboxHeader,
   type CleoRpcListenerLogRecord,
@@ -33,6 +34,7 @@ import {
   cleoRpcNexusSenderFor,
   createCleoRpcSessionResolver,
   isCleoRpcRequestHeader,
+  isNonRetryableReplyError,
   startCleoRpcHostListener,
 } from '../cleo-rpc-listener.js';
 import {
@@ -51,7 +53,14 @@ const PROJ = 'proj-1';
 const KID = 'nexus-relay-kid-1';
 const NEXUS = 'cleo-rpc@nexus-acme';
 
-function fakeGateway(delayMs = 0): {
+/** The agentmbx relay refusal for an over-cap body (relay-stateless.js). */
+const bodyCapError = (): Error =>
+  new Error('body must be a string of at most ' + CLEO_RPC_LISTENER_MAX_BODY_BYTES + ' bytes');
+
+function fakeGateway(
+  delayMs = 0,
+  bigFor: (req: DispatchRequest) => boolean = () => false,
+): {
   handler: GatewayHandler;
   calls: DispatchRequest[];
   maxActive: () => number;
@@ -77,7 +86,9 @@ function fakeGateway(delayMs = 0): {
           requestId: req.requestId,
         },
         success: true,
-        data: { call: calls.length },
+        data: bigFor(req)
+          ? { call: calls.length, blob: 'x'.repeat(CLEO_RPC_LISTENER_MAX_BODY_BYTES + 1024) }
+          : { call: calls.length },
       };
     },
   };
@@ -128,7 +139,7 @@ function memMailbox() {
   const rows: Stored[] = [];
   const log: string[] = [];
   const replies: CleoRpcReplyInput[] = [];
-  const fail = { list: 0, reply: 0, ack: 0, open: 0 };
+  const fail = { list: 0, reply: 0, ack: 0, open: 0, replyWith: null as Error | null };
   let seq = 0;
   const mailbox: CleoRpcListenerMailbox = {
     async list({ limit }) {
@@ -156,7 +167,11 @@ function memMailbox() {
       log.push('reply:' + input.inReplyTo);
       if (fail.reply > 0) {
         fail.reply -= 1;
-        throw new Error('send failed');
+        throw fail.replyWith ?? new Error('send failed');
+      }
+      // Like the agentmbx relay: an over-cap body is refused, every time.
+      if (Buffer.byteLength(input.body, 'utf8') > CLEO_RPC_LISTENER_MAX_BODY_BYTES) {
+        throw bodyCapError();
       }
       replies.push(input);
       return { id: 'reply-' + input.inReplyTo };
@@ -289,7 +304,7 @@ describe('startCleoRpcHostListener', () => {
       sleep: noSleep,
       log: (r) => logs.push(r),
     }).done;
-    expect(stats).toMatchObject({ replyFailures: 1, replied: 1 });
+    expect(stats).toMatchObject({ replyFailures: 1, replied: 1, replyDropped: 0 });
     // The first attempt never acked.
     const firstAck = m.log.indexOf('ack:' + id);
     const replies = m.log.map((l, i) => (l === 'reply:' + id ? i : -1)).filter((i) => i >= 0);
@@ -299,6 +314,114 @@ describe('startCleoRpcHostListener', () => {
     expect(calls).toHaveLength(1);
     expect(parse(m.replies[0])).toMatchObject({ status: 'ok', replayed: true });
     expect(logs.some((l) => l.event === 'rpc.reply-failed')).toBe(true);
+  });
+
+  it('an oversized response is replaced by response-too-large, replied and acked; the next mail still runs (T14886)', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway(0, (req) => req.operation === 'saga.list');
+    const big = m.add(request({ rpc_id: 'rpc-big', operation: 'saga.list', params: {} }), {
+      subject: 'cleo-rpc/v1 tasks.saga.list',
+    });
+    const next = m.add(request({ rpc_id: 'rpc-next' }));
+    const logs: CleoRpcListenerLogRecord[] = [];
+    const stats = await startCleoRpcHostListener({
+      mailbox: m.mailbox,
+      handler: rpcHandler(handler),
+      concurrency: 1,
+      maxPolls: 1,
+      sleep: noSleep,
+      log: (r) => logs.push(r),
+    }).done;
+    expect(calls).toHaveLength(2);
+    expect(stats).toMatchObject({ replied: 2, oversizedReplies: 1, replyFailures: 0 });
+    expect(m.rows.every((r) => r.acked)).toBe(true);
+    expect(m.log).toEqual([
+      'list',
+      'open:' + big,
+      'reply:' + big,
+      'ack:' + big,
+      'open:' + next,
+      'reply:' + next,
+      'ack:' + next,
+    ]);
+    const sub = m.replies[0];
+    expect(sub?.subject).toBe('cleo-rpc/v1 cleo_tasks_saga_list error');
+    expect(Buffer.byteLength(sub?.body ?? '', 'utf8')).toBeLessThan(2048);
+    const res = parse(sub);
+    expect(res).toMatchObject({
+      version: 'cleo-rpc/v1',
+      status: 'error',
+      reason: 'response-too-large',
+      code: 'E_RESPONSE_TOO_LARGE',
+      retryable: false,
+      rpc_id: 'rpc-big',
+      tool: 'cleo_tasks_saga_list',
+      max_bytes: CLEO_RPC_LISTENER_MAX_BODY_BYTES,
+    });
+    expect('response_bytes' in res && res.response_bytes).toBeGreaterThan(
+      CLEO_RPC_LISTENER_MAX_BODY_BYTES,
+    );
+    expect('message' in res && res.message).toMatch(/narrow the query/);
+    expect(parse(m.replies[1])).toMatchObject({ status: 'ok', rpc_id: 'rpc-next' });
+    expect(logs.some((l) => l.event === 'rpc.reply-oversized')).toBe(true);
+    expect(logs.some((l) => l.event === 'listener.batch-stalled')).toBe(false);
+  });
+
+  it('a non-retryable reply failure is dropped and acked, never stalling the batch (T14886)', async () => {
+    const m = memMailbox();
+    const { handler } = fakeGateway();
+    const poison = m.add(request({ rpc_id: 'rpc-poison' }));
+    const next = m.add(request({ rpc_id: 'rpc-next' }));
+    m.fail.reply = 1;
+    m.fail.replyWith = bodyCapError();
+    const logs: CleoRpcListenerLogRecord[] = [];
+    const stats = await startCleoRpcHostListener({
+      mailbox: m.mailbox,
+      handler: rpcHandler(handler),
+      concurrency: 1,
+      maxPolls: 1,
+      sleep: noSleep,
+      log: (r) => logs.push(r),
+    }).done;
+    expect(stats).toMatchObject({
+      replyDropped: 1,
+      replyFailures: 0,
+      replied: 1,
+      stalledBatches: 0,
+    });
+    expect(m.rows.every((r) => r.acked)).toBe(true);
+    expect(m.log.filter((l) => l === 'reply:' + poison)).toHaveLength(1);
+    expect(m.log).toContain('ack:' + next);
+    expect(logs.find((l) => l.event === 'rpc.reply-dropped')).toMatchObject({
+      mailId: poison,
+      rpcId: 'rpc-poison',
+    });
+  });
+
+  it('a transient reply failure is not dropped: the request stays unacked and the batch backs off', async () => {
+    const m = memMailbox();
+    const { handler } = fakeGateway();
+    const id = m.add(request());
+    m.fail.reply = 1;
+    const stats = await startCleoRpcHostListener({
+      mailbox: m.mailbox,
+      handler: rpcHandler(handler),
+      maxPolls: 1,
+      sleep: noSleep,
+    }).done;
+    expect(stats).toMatchObject({ replyFailures: 1, replyDropped: 0, replied: 0 });
+    expect(m.log).not.toContain('ack:' + id);
+    expect(m.rows[0]?.acked).toBe(false);
+  });
+
+  it('isNonRetryableReplyError matches only body-size refusals', () => {
+    expect(isNonRetryableReplyError(bodyCapError())).toBe(true);
+    expect(
+      isNonRetryableReplyError(new Error('body is over 256 KB; put large content in refs')),
+    ).toBe(true);
+    expect(isNonRetryableReplyError(new Error('send failed'))).toBe(false);
+    expect(isNonRetryableReplyError(new Error('relay timeout: body upload'))).toBe(false);
+    expect(isNonRetryableReplyError('nope')).toBe(false);
   });
 
   it('an ack failure is retried ack-only (no second reply)', async () => {

@@ -59,6 +59,7 @@ import {
   pruneWorktrees,
   readWorktreeProvisioning,
 } from '@cleocode/worktree';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { resolveSpawnLockHolder } from './worktree-lock-holder.js';
 
 // ---------------------------------------------------------------------------
@@ -407,7 +408,7 @@ export function pruneWorktree(
         action: 'kept',
         ...(disposal.kept ?? {}),
         ...(disposal.unpreserved !== undefined ? { unpreserved: disposal.unpreserved } : {}),
-        agent: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        agent: resolveAuditActor(),
       });
       appendFileSync(logPath, entry + '\n', 'utf-8');
     } catch {

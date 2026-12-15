@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { boundedExecOptions } from '@cleocode/paths';
 import { addTransientWorktree, removeTransientWorktree } from '@cleocode/worktree';
 import { resolveAgentWorktreeRoot } from '../spawn/branch-lock.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 /** One dependency branch folded into the integration commit. */
 export interface IncludedDependency {
@@ -176,7 +177,7 @@ export async function buildDependencyIntegration(
         baseSha,
         integrationSha: sha,
         dependencies: included,
-        agent: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        agent: resolveAuditActor(),
       })}\n`,
       'utf-8',
     );

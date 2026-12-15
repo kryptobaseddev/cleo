@@ -111,6 +111,7 @@ async function holdersOf(
         deviceName: r.deviceName,
         replicaId: r.replicaId,
         presenceAt: r.presenceAt,
+        lastSyncAt: r.lastSyncAt,
         fresh:
           r.presenceAt !== null &&
           nowMs - Date.parse(r.presenceAt) <= NEXUS_PRESENCE_FRESH_SECONDS * 1000,
@@ -295,21 +296,33 @@ async function readStoreSnapshot<T>(
 /** Warning: a store's sync journal could not be read for `cleo cloud status` (T12998). */
 export const W_NEXUS_SYNC_UNREADABLE = 'W_NEXUS_SYNC_UNREADABLE';
 
-/** The outbox (T12343) is what will know which sealed ops are not yet sent. */
+/** No outbox to count yet: the store has not joined a stream (T13717). */
 const UNSENT_UNKNOWN: CloudSyncUnknown = {
   known: false,
-  needs: 'T12343',
-  reason: 'the transactional outbox that tracks unsent ops (T12343) is not built yet',
+  needs: 'sync',
+  reason:
+    'this store has not joined a sync stream yet (its change journal is off), so there is no outbox to count',
 };
 
-/** Segment push/pull (S4) is what will record exchanged sequences and the server head. */
-function needsPush(what: string): CloudSyncUnknown {
+/**
+ * A fact this store's own journal has not produced yet (T13717). The reason
+ * names the real state, never a slice that has already shipped.
+ */
+function notYet(reason: string): CloudSyncUnknown {
+  return { known: false, needs: 'sync', reason };
+}
+
+/** A fact only Cleo Nexus knows, when this status ran without it (T13717). */
+function needsServer(what: string): CloudSyncUnknown {
   return {
     known: false,
-    needs: 'S4',
-    reason: `${what} is recorded once segment push/pull (S4) lands; this build reads the local journal only`,
+    needs: 'server',
+    reason: `${what} comes from Cleo Nexus, and this status did not get it (offline, not signed in, or another stream)`,
   };
 }
+
+/** Before a store joins a stream, nothing has been exchanged on it. */
+const NOT_JOINED = 'this store has not joined a sync stream yet (its change journal is off)';
 
 /** A stream's local journal position, as `cleo cloud status` reports it (T13370). */
 interface StreamJournalFacts {
@@ -379,8 +392,8 @@ async function streamJournalFacts(
       genesisCut: null,
       genesisPending: false,
       unsentOps: UNSENT_UNKNOWN,
-      lastPushedSeq: needsPush('the last pushed sequence'),
-      lastPulledSeq: needsPush('the last pulled sequence'),
+      lastPushedSeq: notYet(NOT_JOINED),
+      lastPulledSeq: notYet(NOT_JOINED),
     };
   }
   // A store not yet bound counts every sealed txn (inherited ones never are).
@@ -410,11 +423,11 @@ async function streamJournalFacts(
     unsentOps: { known: true, value: unsent },
     lastPushedSeq:
       pushed.seq === null
-        ? needsPush('the last pushed sequence')
+        ? notYet('nothing has been pushed on this stream from this store yet')
         : { known: true, value: pushed.seq },
     lastPulledSeq:
       cursor === null
-        ? needsPush('the last pulled sequence')
+        ? notYet('nothing has been pulled on this stream into this store yet')
         : { known: true, value: cursor.after },
   };
 }
@@ -525,13 +538,70 @@ export async function readStoreSyncStream(
     unsentOps: journal.unsentOps,
     lastPushedSeq: journal.lastPushedSeq,
     lastPulledSeq: journal.lastPulledSeq,
-    serverHeadSeq: needsPush("the server's head for this stream"),
-    devices: needsPush('per-device last sync'),
+    serverHeadSeq: needsServer("the server's head for this stream"),
+    devices: needsServer('per-device last sync on this stream'),
     // The apply's conflict log is local (T12997): `cleo cloud conflicts` lists them.
     openConflicts: hasTable(db, '_sync_conflict')
       ? { known: true, value: conflictCounts(db, journal.stream ?? undefined).open }
-      : needsPush('the conflicts held open on this stream'),
-    lag: needsPush('lag behind the server'),
+      : notYet(NOT_JOINED),
+    lag: needsServer('lag behind the server'),
+  };
+}
+
+/** What the server reports about one stream, for {@link withServerFacts} (T13717). */
+export interface ServerStreamFacts {
+  readonly streamId: string;
+  readonly headSeq: number;
+  /** Each device's last sync, when the server listed them. */
+  readonly devices?: ReadonlyArray<{
+    readonly deviceId: string;
+    readonly lastSyncAt: string | null;
+  }>;
+}
+
+/** Narrows {@link withServerFacts}'s argument to its list form (T13717). */
+function isFactList(
+  facts: ServerStreamFacts | readonly ServerStreamFacts[],
+): facts is readonly ServerStreamFacts[] {
+  return Array.isArray(facts);
+}
+
+/**
+ * The sync block with the server's facts filled in for the streams the server
+ * reported (T13717): the head, the devices with their last sync, and a zero
+ * lag when the store has pulled to the head with nothing unsent. Other
+ * streams keep their reasons. Pure.
+ *
+ * @param sync - The local block from {@link readCloudSyncStatus}.
+ * @param facts - The server's facts for one stream, several, or `null`.
+ * @returns The block with the known server facts filled in.
+ * @task T13717
+ */
+export function withServerFacts(
+  sync: CloudStatusSync,
+  facts: ServerStreamFacts | readonly ServerStreamFacts[] | null,
+): CloudStatusSync {
+  const list: readonly ServerStreamFacts[] =
+    facts === null ? [] : isFactList(facts) ? facts : [facts];
+  if (list.length === 0) return sync;
+  return {
+    ...sync,
+    streams: sync.streams.map((s) => {
+      const f = list.find((x) => x.streamId === s.stream);
+      if (f === undefined) return s;
+      const pulled = s.lastPulledSeq.known ? s.lastPulledSeq.value : 0;
+      const nothingUnsent = s.unsentOps.known && s.unsentOps.value === 0;
+      // Lag is known only when it is zero: pulled to the head with nothing
+      // waiting to send. A non-zero lag needs the oldest op's age, which this
+      // status does not read, so it keeps its reason.
+      const atHead = pulled >= f.headSeq && nothingUnsent;
+      return {
+        ...s,
+        serverHeadSeq: { known: true, value: f.headSeq },
+        devices: f.devices ? { known: true, value: f.devices.map((d) => ({ ...d })) } : s.devices,
+        lag: atHead ? { known: true, value: { ops: 0, ms: 0 } } : s.lag,
+      };
+    }),
   };
 }
 
@@ -969,13 +1039,36 @@ export async function getNexusCloudStatus(
             warnings,
           )
         : undefined;
+    const global = await globalStoreOf(conn, warnings);
+    const serverFacts: ServerStreamFacts[] = [];
+    if (remote.stream) {
+      serverFacts.push({
+        streamId: remote.stream.streamId,
+        headSeq: remote.stream.headSeq,
+        ...(holders
+          ? {
+              devices: holders.map((h) => ({
+                deviceId: h.deviceId,
+                lastSyncAt: h.lastSyncAt ?? null,
+              })),
+            }
+          : {}),
+      });
+    }
+    if (global.stream) {
+      serverFacts.push({
+        streamId: global.stream.streamId,
+        headSeq: global.stream.headSeq,
+        ...(global.deviceSync ? { devices: global.deviceSync } : {}),
+      });
+    }
     return {
       verdict,
       summary: summaryOf(remote, local, project, isLocal),
       local,
       remote,
-      global: await globalStoreOf(conn, warnings),
-      ...withSync,
+      global,
+      ...(sync === undefined ? {} : { sync: withServerFacts(sync, serverFacts) }),
       ...(holders !== undefined ? { holders } : {}),
       warnings,
     };
@@ -1026,6 +1119,11 @@ async function globalStoreOf(
       replicaId: mine?.replicaId ?? null,
       presenceAt: mine?.presenceAt ?? null,
       devices: new Set(list.replicas.map((r) => r.deviceId)).size,
+      stream: list.stream ?? null,
+      deviceSync: list.replicas.map((r) => ({
+        deviceId: r.deviceId,
+        lastSyncAt: r.lastSyncAt ?? null,
+      })),
     };
   } catch (err) {
     warnings.push({

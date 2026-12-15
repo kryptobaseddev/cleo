@@ -261,6 +261,8 @@ export interface MemoryDecisionFindParams {
    * @default false
    */
   includeAgentDispatch?: boolean;
+  /** T14930: only decisions linked to this epic or a task under it. */
+  epicId?: string;
 }
 /** A single decision entry returned by the API. */
 export interface MemoryDecisionEntry {

@@ -145,6 +145,8 @@ it('covers every accepted add field at the canonical mapper boundary', () => {
     // T12298 (arrived via PR #1499): `--auto-decompose` is an accepted add
     // field, so this ratchet requires an explicit sample for it.
     autoDecompose: true,
+    // T14871: the retry key is an accepted add field too.
+    idempotencyKey: 'retry-key-sample',
   };
   const contract = INPUT_CONTRACTS['tasks.add'];
   if (!contract) throw new Error('tasks.add missing');

@@ -2,14 +2,14 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.36.0
+  version: 2.37.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/session.ts
     - packages/cleo/src/cli/commands/focus.ts
     - packages/cleo/src/cli/commands/sticky.ts
-  lastReviewed: 2026-12-13
+  lastReviewed: 2026-12-14
   stability: stable
 ---
 
@@ -115,7 +115,7 @@ Task find defaults to lexical query terms. Fuzzy character-subsequence matching 
 
 Compact SDK list/find records also carry `_withheld`: omission names and original UTF-8 sizes are recorded before fields are discarded, then retained through later CLI projections. Use full records to inspect those values; absence is not emptiness.
 
-List/find expose `data.population` with matched and returned counts, truncation, pagination, and archive eligibility. Count output equals emitted rows; use `--all` or `--limit 0` to enumerate all matches, and `--include-archive` to include archives under the same filters. Scalar/ID/table/summary modes preserve population facts on stderr. Do not treat a page as complete.
+List/find expose `data.population` with matched and returned counts, truncation, pagination, and archive eligibility. Count output equals emitted rows; use `--limit 0` to enumerate all matches, and `--include-archive` to include archives under the same filters. `cleo find` leaves out done and cancelled tasks (counted in `data.hiddenTerminal`) unless `--all` (every status and match), `--status`, `--exact` or an id lookup. Scalar/ID/table/summary modes preserve population facts on stderr. Do not treat a page as complete.
 
 Use `cleo backup inspect <snapshot> --record-id <id>` for read-only historical evidence; scoped absence or unknown provenance is not recovery authority. `E_DB_CORRUPT` names `cleo doctor repair-store`: preserve its quarantine receipt and inspect unreadable ranges and unmerged rows before claiming full recovery.
 

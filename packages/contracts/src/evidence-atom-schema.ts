@@ -278,6 +278,11 @@ export const ciAtomSchema = z.object({
  * a file the agent supplies. It links an acceptance criterion that needs a heavy
  * or repeated run; it does not satisfy `testsPassed` on its own.
  *
+ * T14927: for a workflow-only change (every changed path a
+ * `.github/workflows/*.yml` file), the run may instead be a green `push` run
+ * of a changed workflow on the default branch, and push runs of every changed
+ * workflow satisfy `testsPassed` (core judges this with the task context).
+ *
  * Format: `ci-run:<positive integer run id>` (e.g. `ci-run:40812345678`).
  *
  * @task T14149
@@ -493,7 +498,9 @@ export const waiverAtomSchema = z.object({
  *   - `note`               — free-form note (T832)
  *   - `decision`           — brain_decisions row reference (T1875)
  *   - `pr`                 — merged-PR retroactive proof (T9764 / T9838)
- *   - `ci-run`             — a green repeat-run.yml run of one test file (T14149)
+ *   - `ci-run`             — a green repeat-run.yml run of one test file (T14149),
+ *                            or a green default-branch push run of a changed
+ *                            workflow (T14927)
  *   - `deploy`             — probed deployment of a commit (T14083)
  *   - `loc-drop`           — engine-migration LOC reduction (T1604)
  *   - `callsite-coverage`  — exported-symbol production callsite (T1605)
@@ -608,7 +615,9 @@ export const GATE_EVIDENCE_REQUIREMENTS: Readonly<
       ['pr', 'note'],
     ],
   },
-  testsPassed: { oneOf: [['test-run'], ['tool'], ['ci']] },
+  // T14927: `ci-run` stands alone only as push runs of a workflow-only change;
+  // core refuses a repeat-run on its own with the task context.
+  testsPassed: { oneOf: [['test-run'], ['tool'], ['ci'], ['ci-run']] },
   qaPassed: { oneOf: [['tool'], ['ci'], ['qa-run']] },
   documented: { oneOf: [['files'], ['url']] },
   securityPassed: { oneOf: [['tool'], ['note']] },

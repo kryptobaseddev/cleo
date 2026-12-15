@@ -173,4 +173,27 @@ export interface SearchBrainCompactResult {
    * current docs; superseded docs are replaced by their current doc (T14110).
    */
   taskDocs?: Array<{ taskId: string; docs: string[] }>;
+  /**
+   * Set when `memory find` matched more hits than its limit (T14930): the
+   * merged hits were ranked and cut to `shown`, and `total` is `matched`.
+   */
+  truncated?: MemoryFindTruncation;
+}
+
+/**
+ * The truncation notice `memory find` returns when a broad query matched more
+ * hits than its limit (T14930).
+ *
+ * @task T14930
+ */
+export interface MemoryFindTruncation {
+  /** Hits returned. */
+  shown: number;
+  /**
+   * Hits read across every source before the cut: a lower bound, since each
+   * source reads only one hit past the limit.
+   */
+  matched: number;
+  /** How to see the rest: a narrower query, `--type`, or a higher `--limit`. */
+  notice: string;
 }

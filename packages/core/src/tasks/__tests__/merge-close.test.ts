@@ -61,6 +61,7 @@ import {
   lockHolds,
   looseMergeDirectives,
   MERGE_CLOSE_AUDIT_ACTION,
+  MERGE_CLOSE_REFRESH_LOG,
   MERGE_SWEEP_INTERVAL_MS,
   MERGE_SWEEP_LOCK_STALE_MS,
   MERGE_SWEEP_MAX_PAGES,
@@ -72,6 +73,7 @@ import {
   mergeSweepSpawnAllowed,
   newestStatus,
   parseMergeDirectives,
+  refreshMergeCloseStatus,
   rewriteMergeDirectives,
   stealStaleLock,
   sweepMergedClosures,
@@ -667,6 +669,7 @@ function fakeDeps(
       runId: number;
       status: string;
       conclusion: string | null;
+      url?: string;
     } | null,
     canRerun: true,
     /** What gh targets and the store's own remote (T14711). */
@@ -972,6 +975,9 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
     expect(asked).not.toContain('repos/{owner}/{repo}/pulls/1/files?per_page=100&page=1');
     // An unreadable listing is null, never an empty proof.
     expect(await proof.listMergedPrsAt(['0'.repeat(40)], root)).toBeNull();
+    // T14966: an empty sha never reaches gh (`commits//pulls` is an HTTP 422).
+    expect(await proof.listMergedPrsAt([''], root)).toEqual([]);
+    expect(asked).not.toContain('repos/{owner}/{repo}/commits//pulls');
     const fix = prs?.[0];
     if (!fix) throw new Error('no PR');
     // No verdicts yet: not verdict-backed.
@@ -2031,6 +2037,74 @@ describe('a merge whose own CI run was cancelled waits, and is rerun once (T1410
   });
 });
 
+describe("a task closes only after the merge commit's own main CI finished green (T14874)", () => {
+  const RUN = 'https://github.com/owner/self/actions/runs/';
+
+  it.each([
+    ['queued', null],
+    ['in_progress', null],
+  ])('a %s merge-commit run waits, names the run url and closes nothing', async (status) => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls, world } = fakeDeps([pr(60, `Closes: ${id} AC1`)]);
+    world.recordRefusal = "Required CI on PR #60's merge commit is not green: CI: pending";
+    world.mergeRun = { runId: 600, status, conclusion: null, url: `${RUN}600` };
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.prs[0]?.outcomes[0]).toMatchObject({ action: 'waiting' });
+    expect(waitingOn(result)).toContain(`${RUN}600`);
+    expect([result.closed, result.refused, calls.complete]).toEqual([[], [], []]);
+  });
+
+  it('a cancelled merge-commit run waits with its run url, unrerun where reruns are off', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls, world } = fakeDeps([pr(61, `Closes: ${id} AC1`)]);
+    world.recordRefusal = "Required CI on PR #61's merge commit is not green: CI: cancelled";
+    world.mergeRun = { runId: 610, status: 'completed', conclusion: 'cancelled', url: `${RUN}610` };
+    world.canRerun = false;
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(waitingOn(result)).toContain(`${RUN}610`);
+    expect([result.closed, calls.complete, calls.reruns]).toEqual([[], [], []]);
+  });
+
+  it('a missing merge-commit run waits and closes nothing', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls, world } = fakeDeps([pr(62, `Closes: ${id} AC1`)]);
+    world.recordRefusal = "Required CI on PR #62's merge commit is not green: CI: not found";
+    world.mergeRun = null;
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(waitingOn(result)).toMatch(/no CI run on merge commit .* yet/);
+    expect([result.closed, calls.complete]).toEqual([[], []]);
+  });
+
+  it('a failed merge-commit run refuses with its run url and the fix', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls, world } = fakeDeps([pr(63, `Closes: ${id} AC1`)]);
+    world.recordRefusal = "Required CI on PR #63's merge commit is not green: CI: failure";
+    world.mergeRun = { runId: 630, status: 'completed', conclusion: 'failure', url: `${RUN}630` };
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    const reason = result.refused[0]?.reason ?? '';
+    expect(reason).toContain(`${RUN}630`);
+    expect(reason).toContain(`cleo complete ${id}`);
+    expect([result.closed, calls.complete]).toEqual([[], []]);
+    expect(calls.comments[0]?.body).toContain(`${RUN}630`);
+  });
+
+  it('the default reader asks gh for the run url', async () => {
+    vi.mocked(execFileSync).mockImplementationOnce(() =>
+      JSON.stringify([
+        { databaseId: 640, status: 'in_progress', conclusion: null, url: `${RUN}640` },
+      ]),
+    );
+    expect(await defaultMergeCloseDeps.mergeCiRun(root, 'a'.repeat(40), 'ci.yml')).toEqual({
+      runId: 640,
+      status: 'in_progress',
+      conclusion: null,
+      url: `${RUN}640`,
+    });
+    const args = vi.mocked(execFileSync).mock.calls.at(-1)?.[1] ?? [];
+    expect(args).toContain('databaseId,status,conclusion,url');
+  });
+});
+
 describe("the merge run is found by the required check's workflow, not its name (T14535)", () => {
   it('uses only PR-side required checks for the merge sweep and train precheck (T14602)', async () => {
     const prior = process.env['CLEO_PR_REQUIRED_WORKFLOWS'];
@@ -2835,5 +2909,137 @@ describe('a sweep from the wrong CLEO root posts nothing (T14711)', () => {
     expect(newestStatus(`\n${lines}\n`)).toEqual({ state: 'failure', description: 'newest' });
     expect(newestStatus('')).toBeNull();
     expect(newestStatus('{"description":"no state"}')).toBeNull();
+  });
+});
+
+describe('a cleo/merge-close refresh never skips silently (T14878)', () => {
+  /** The refresh log's lines. */
+  const refreshLog = (): Array<{ at: string; pr: number; command: string; reason: string }> => {
+    const path = join(root, '.cleo', 'logs', MERGE_CLOSE_REFRESH_LOG);
+    if (!existsSync(path)) return [];
+    return readFileSync(path, 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { at: string; pr: number; command: string; reason: string });
+  };
+  const openPr = (n: number, body: string): MergedPrRecord => ({
+    ...pr(n, body, []),
+    mergedAt: '',
+  });
+
+  it('a forced refresh posts even when the posted-status cache matches', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = openPr(40, `Closes: ${id} AC1`);
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const sweep = { ...deps, viewPr: async () => open, reviewVerdicts: async () => [] };
+    await sweepMergedClosures(root, { prNumbers: [40] }, sweep);
+    await sweepMergedClosures(root, { prNumbers: [40] }, sweep);
+    expect(calls.statuses).toHaveLength(1);
+    const forced = await refreshMergeCloseStatus(root, 40, {}, sweep);
+    expect(calls.statuses).toHaveLength(2);
+    expect(calls.statuses[1]).toMatchObject({ sha: open.headRefOid, state: 'failure' });
+    expect(forced).toMatchObject({
+      refreshed: true,
+      openCheck: { prNumber: 40, state: 'failure', headSha: open.headRefOid },
+    });
+    // --dry-run judges and posts nothing.
+    const dry = await refreshMergeCloseStatus(root, 40, { dryRun: true }, sweep);
+    expect(dry).toMatchObject({ refreshed: true, dryRun: true, openCheck: { prNumber: 40 } });
+    expect(calls.statuses).toHaveLength(2);
+    expect(refreshLog()).toEqual([]);
+  });
+
+  it('each skipped refresh writes a log line with its reason and is returned with a fix', async () => {
+    const id = await seedTask(['only criterion']);
+    const cases: Array<{
+      n: number;
+      tweak: (d: MergeCloseDeps) => MergeCloseDeps;
+      reason: RegExp;
+    }> = [
+      {
+        n: 41,
+        tweak: (d) => ({ ...d, ghAvailable: async () => false }),
+        reason: /gh is not available/,
+      },
+      {
+        n: 42,
+        tweak: (d) => ({ ...d, viewPr: async () => null }),
+        reason: /gh could not read the PR/,
+      },
+      {
+        n: 43,
+        tweak: (d) => ({
+          ...d,
+          viewPr: async () => openPr(43, 'no lines'),
+          listOpenPrs: async () => [openPr(43, 'no lines')],
+        }),
+        reason: /no Closes:\/Refs: lines/,
+      },
+      {
+        n: 44,
+        tweak: (d) => {
+          const headless = { ...openPr(44, `Closes: ${id} AC1`), headRefOid: null };
+          return { ...d, viewPr: async () => headless, listOpenPrs: async () => [headless] };
+        },
+        reason: /no head sha/,
+      },
+      {
+        n: 45,
+        tweak: (d) => ({
+          ...d,
+          viewPr: async () => openPr(45, `Closes: ${id} AC1`),
+          listOpenPrs: async () => null,
+        }),
+        reason: /could not list open PRs/,
+      },
+      {
+        n: 46,
+        tweak: (d) => {
+          const open = openPr(46, `Closes: ${id} AC1`);
+          return {
+            ...d,
+            viewPr: async () => open,
+            listOpenPrs: async () => [open],
+            setStatus: async () => false,
+          };
+        },
+        reason: /could not post the cleo\/merge-close status/,
+      },
+    ];
+    for (const c of cases) {
+      const { deps } = fakeDeps([], [], []);
+      const result = await refreshMergeCloseStatus(
+        root,
+        c.n,
+        {},
+        c.tweak({ ...deps, reviewVerdicts: async () => [] }),
+      );
+      expect(result.refreshed, `PR ${c.n}`).toBe(false);
+      if (!result.refreshed) {
+        expect(result.reason).toMatch(c.reason);
+        expect(result.fix).toMatch(new RegExp(`cleo merge-close --pr ${c.n}$`));
+      }
+      const line = refreshLog().at(-1);
+      expect(line, `PR ${c.n}`).toMatchObject({ pr: c.n, command: 'cleo merge-close' });
+      expect(line?.reason).toMatch(c.reason);
+      expect(Number.isNaN(Date.parse(line?.at ?? ''))).toBe(false);
+    }
+    expect(refreshLog()).toHaveLength(cases.length);
+  });
+
+  it("a verdict's refresh child (done --from-merge N) logs its skip too", async () => {
+    const { deps } = fakeDeps([], [], []);
+    await sweepMergedClosures(
+      root,
+      { force: true, prNumbers: [47] },
+      { ...deps, viewPr: async () => null },
+    );
+    expect(refreshLog()).toEqual([
+      expect.objectContaining({
+        pr: 47,
+        command: 'cleo done --from-merge',
+        reason: 'gh could not read the PR',
+      }),
+    ]);
   });
 });

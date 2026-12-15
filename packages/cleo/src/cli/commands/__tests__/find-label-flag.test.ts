@@ -94,4 +94,15 @@ describe('cleo find --label (T9904)', () => {
     await findCommand.run?.({ args: { query: 'deadline', _: [] }, rawArgs: [], cmd: findCommand });
     expect(mockDispatchRaw.mock.calls[0][3]).not.toHaveProperty('fuzzy');
   });
+  it('searches open tasks by default and every status with --all (T14929)', async () => {
+    await findCommand.run?.({ args: { query: 'deadline', _: [] }, rawArgs: [], cmd: findCommand });
+    expect(mockDispatchRaw.mock.calls[0][3]).toMatchObject({ openOnly: true });
+    await findCommand.run?.({
+      args: { query: 'deadline', all: true, _: [] },
+      rawArgs: [],
+      cmd: findCommand,
+    });
+    expect(mockDispatchRaw.mock.calls[1][3]).not.toHaveProperty('openOnly');
+    expect(mockDispatchRaw.mock.calls[1][3]).toMatchObject({ limit: 0 });
+  });
 });

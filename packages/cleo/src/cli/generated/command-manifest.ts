@@ -219,7 +219,8 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'unclaimCommand',
     name: 'unclaim',
-    description: "Release your session's claim lease on a task (--force-claim: another session's)",
+    description:
+      "Release your session's claim lease on a task (--force-claim: another session's; --unowned: every claim whose agent is offline)",
     load: async () => (await import('../commands/claim.js')).unclaimCommand as CommandDef,
   },
   {
@@ -333,6 +334,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       'Validate decomposition protocol compliance (alias for `cleo check protocol decomposition`)',
     load: async () =>
       (await import('../commands/decomposition.js')).decompositionCommand as CommandDef,
+  },
+  {
+    exportName: 'dedupeCommand',
+    name: 'dedupe',
+    description:
+      'List every task whose title or description names a pull request: cleo dedupe --pr <n>',
+    load: async () => (await import('../commands/dedupe.js')).dedupeCommand as CommandDef,
   },
   {
     exportName: 'deleteCommand',
@@ -969,6 +977,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/memory.js')).memoryCommand as CommandDef,
   },
   {
+    exportName: 'mergeCloseCommand',
+    name: 'merge-close',
+    description:
+      "Re-judge one PR's cleo/merge-close status now, in the foreground: posts it on an open PR's head even when unchanged, applies a merged PR; exits non-zero with the reason when nothing was refreshed",
+    load: async () => (await import('../commands/merge-close.js')).mergeCloseCommand as CommandDef,
+  },
+  {
     exportName: 'mergeCommand',
     name: 'merge',
     description: 'Merge open PRs that are green and reviewed on their exact head (train)',
@@ -1004,7 +1019,8 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'opsCommand',
     name: 'ops',
-    description: 'Show available operations filtered to disclosure tier',
+    description:
+      'Show available operations filtered to disclosure tier; --tree returns the whole CLI, operation and MCP tool tree as JSON',
     load: async () => (await import('../commands/ops.js')).opsCommand as CommandDef,
   },
   {
@@ -1169,7 +1185,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'reviewCommand',
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | request | dispatch | link | refresh | links)',
+      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },
   {

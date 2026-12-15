@@ -15,6 +15,9 @@
  * - `request <pr> --task <ids> --reviewer <agent> [--withdraw --reason <text>]` (T14806): name who must
  *   review the PR. The merge train holds it until that reviewer has a met verdict on the head. Stored
  *   on each task, so editing the PR body cannot release it; a withdrawal needs a reason and is audited.
+ * - `add <task|pr> [--task <id>] --verdict met|unmet --head <sha> --file <path>` (T14925): a durable
+ *   review record for a reviewer without a mailbox. The file is stored as a blob attachment on the
+ *   task and the verdict as a `review.record` audit row; `check` lists it, never counts it.
  * - `dispatch [--execute] [--counted]` (T14372): one shadow reviewer dispatch
  *   per routine open PR head that lacks verdicts, with the brief to hand the
  *   reviewer agent; lead-reserved PRs are listed, never dispatched. Counted
@@ -34,6 +37,7 @@ import { ensureTaskAuthor } from '@cleocode/core/tasks/auto-author.js';
 import { linkedPrsFor, linkTaskPr, refreshPrLinks } from '@cleocode/core/tasks/pr-link.js';
 import { approvePr } from '@cleocode/core/tasks/review-approve.js';
 import { runReviewDispatch } from '@cleocode/core/tasks/review-dispatch.js';
+import { addReviewRecord } from '@cleocode/core/tasks/review-record.js';
 import { namedReviewersFor, recordReviewRequest } from '@cleocode/core/tasks/review-request.js';
 import {
   buildReviewPacket,
@@ -41,7 +45,7 @@ import {
   recordReviewVerdict,
 } from '@cleocode/core/tasks/review-verdict.js';
 import { defineCommand } from '../lib/define-cli-command.js';
-import { startMergeSweep } from '../merge-sweep-spawn.js';
+import { reportMergeCloseNotRefreshed, startMergeSweep } from '../merge-sweep-spawn.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
 /** A positive PR number, or null. */
@@ -133,15 +137,23 @@ const verdictCommand = defineCommand({
     });
     // T14817: a counted verdict changes what the PR's cleo/merge-close status says (and, on a
     // merged PR, whether its task can close); refresh both now instead of at the next lazy sweep.
-    if (args.shadow !== true)
-      await startMergeSweep(root, {
-        throttled: false,
-        command: 'review',
-        prNumber: pr,
-      });
+    if (args.shadow !== true) await refreshPr(root, pr);
     cliOutput(verdict, { command: 'review', operation: 'review.verdict' });
   },
 });
+
+/**
+ * Start the one-PR `cleo/merge-close` refresh a recorded verdict or request asks for (T14817);
+ * when it does not start, log it and name `cleo merge-close --pr N` on stderr (T14878).
+ */
+async function refreshPr(root: string, pr: number): Promise<void> {
+  const started = await startMergeSweep(root, {
+    throttled: false,
+    command: 'review',
+    prNumber: pr,
+  });
+  if (!started.started) await reportMergeCloseNotRefreshed(root, pr, started.reason);
+}
 
 const approveCommand = defineCommand({
   meta: {
@@ -177,8 +189,7 @@ const approveCommand = defineCommand({
     });
     // T14817: approve records counted met verdicts, so it refreshes the PR's cleo/merge-close
     // status the same way `review verdict` does.
-    if (result.recorded.some((r) => r.acs.length > 0))
-      await startMergeSweep(root, { throttled: false, command: 'review', prNumber: pr });
+    if (result.recorded.some((r) => r.acs.length > 0)) await refreshPr(root, pr);
     cliOutput(result, { command: 'review', operation: 'review.approve' });
     if (result.checks.some((c) => c.gaps.length > 0)) process.exitCode = 1;
   },
@@ -216,6 +227,45 @@ const checkCommand = defineCommand({
     const ready = checks.every((c) => c.gaps.length === 0);
     cliOutput({ prNumber: pr, ready, checks }, { command: 'review', operation: 'review.check' });
     if (!ready) process.exitCode = 1;
+  },
+});
+
+const addCommand = defineCommand({
+  meta: {
+    name: 'add',
+    description:
+      'Record a durable review: your verdict on a task (or one PR of it) at a head, with the review file stored on the task; listed by `review check`, never counted toward a merge',
+  },
+  args: {
+    target: {
+      type: 'positional',
+      description: 'Task id, or PR number (then --task names the task)',
+      required: true,
+    },
+    task: { type: 'string', description: 'The task, when the target is a PR number' },
+    verdict: { type: 'string', description: 'met or unmet', required: true },
+    head: { type: 'string', description: 'The commit sha you reviewed', required: true },
+    file: { type: 'string', description: 'Path of the review you wrote', required: true },
+  },
+  async run({ args }) {
+    const target = String(args.target).trim();
+    const pr = /^T\d+$/i.test(target) ? null : prOf(target);
+    if (pr === null && !/^T\d+$/i.test(target)) {
+      return invalid('The target is a task id (T1234) or a PR number');
+    }
+    const taskId = pr === null ? target.toUpperCase() : String(args.task ?? '').trim();
+    if (taskId === '') return invalid('With a PR number, name the task with --task');
+    if (args.verdict !== 'met' && args.verdict !== 'unmet') {
+      return invalid('--verdict is met or unmet');
+    }
+    const record = await addReviewRecord(getProjectRoot(), {
+      taskId,
+      ...(pr !== null ? { prNumber: pr } : {}),
+      verdict: args.verdict,
+      headSha: String(args.head),
+      filePath: String(args.file),
+    });
+    cliOutput(record, { command: 'review', operation: 'review.add' });
   },
 });
 
@@ -274,8 +324,7 @@ const requestCommand = defineCommand({
     }
     // T14817: the named reviewer shows as pending on the PR at once. T14827: a withdrawal
     // leaves nothing pending, so it starts no refresh.
-    if (args.withdraw !== true)
-      await startMergeSweep(root, { throttled: false, command: 'review', prNumber: pr });
+    if (args.withdraw !== true) await refreshPr(root, pr);
     cliOutput(
       { prNumber: pr, tasks: taskIds, named: await namedReviewersFor(root, taskIds, pr) },
       { command: 'review', operation: 'review.request' },
@@ -376,11 +425,12 @@ export const reviewCommand = defineCommand({
   meta: {
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | request | dispatch | link | refresh | links)',
+      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
   },
   subCommands: {
     packet: packetCommand,
     verdict: verdictCommand,
+    add: addCommand,
     approve: approveCommand,
     check: checkCommand,
     request: requestCommand,

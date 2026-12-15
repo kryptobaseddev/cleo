@@ -8,13 +8,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const startMergeSweep = vi.fn(async () => ({ started: true as const }));
+const startMergeSweep = vi.fn(
+  async (): Promise<{ started: true } | { started: false; reason: string }> => ({ started: true }),
+);
+const reportMergeCloseNotRefreshed = vi.fn(async () => undefined);
 const recordReviewVerdict = vi.fn(async () => ({ id: 'v1' }));
 const recordReviewRequest = vi.fn(async () => undefined);
 const cliOutput = vi.fn();
 const state = vi.hoisted(() => ({ root: '/proj', rootCalls: 0 }));
 
-vi.mock('../../merge-sweep-spawn.js', () => ({ startMergeSweep }));
+vi.mock('../../merge-sweep-spawn.js', () => ({ startMergeSweep, reportMergeCloseNotRefreshed }));
 vi.mock('@cleocode/core/paths.js', () => ({
   getProjectRoot: () => {
     state.rootCalls += 1;
@@ -44,6 +47,7 @@ async function sub(name: 'verdict' | 'request'): Promise<RunFn> {
 describe('review verdict and request refresh their own PR (T14817)', () => {
   beforeEach(() => {
     startMergeSweep.mockClear();
+    reportMergeCloseNotRefreshed.mockClear();
     recordReviewVerdict.mockClear();
     recordReviewRequest.mockClear();
     cliOutput.mockClear();
@@ -110,6 +114,18 @@ describe('review verdict and request refresh their own PR (T14817)', () => {
       rmSync(root, { recursive: true, force: true });
       rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it('a verdict whose refresh did not start reports it with the fix (T14878)', async () => {
+    startMergeSweep.mockResolvedValueOnce({ started: false, reason: 'sweeps are off here' });
+    await (await sub('verdict'))({ args: verdictArgs });
+    expect(reportMergeCloseNotRefreshed).toHaveBeenCalledWith('/proj', 3090, 'sweeps are off here');
+    expect(cliOutput).toHaveBeenCalledWith(
+      { id: 'v1' },
+      { command: 'review', operation: 'review.verdict' },
+    );
+    await (await sub('verdict'))({ args: verdictArgs });
+    expect(reportMergeCloseNotRefreshed).toHaveBeenCalledTimes(1);
   });
 
   it('a verdict reads the project root once and reuses it (T14827)', async () => {

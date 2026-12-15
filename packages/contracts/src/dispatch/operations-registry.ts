@@ -1470,6 +1470,12 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Include agent-dispatch decisions',
       },
+      {
+        name: 'epicId',
+        type: 'string',
+        required: false,
+        description: 'Decisions linked to this epic or a task under it (T14930)',
+      },
     ] satisfies ParamDef[],
     mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
@@ -3101,7 +3107,16 @@ export const OPERATIONS: OperationDef[] = [
           "Move the parent's text acceptance criteria onto a new first subtask when they would otherwise block this add (PM-Core V2 design-point 3) (T12298)",
         cli: { flag: 'auto-decompose' },
       },
+      {
+        // T14871: the CLI reads the global --idempotency-key flag; no per-command flag.
+        name: 'idempotencyKey',
+        type: 'string',
+        required: false,
+        description:
+          'Retry key: a repeat with the same key returns the task the first call created and creates nothing (T14871)',
+      },
     ] satisfies ParamDef[],
+    handlesIdempotencyKey: true,
     mcpExposed: true,
   },
   {
@@ -4286,6 +4301,27 @@ export const OPERATIONS: OperationDef[] = [
       },
     ],
     mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'tasks',
+    operation: 'claim.show',
+    description:
+      'tasks.claim.show (query) — read the lease on a task (holder session and agent, expiry, live or expired) without changing anything',
+    tier: 0,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['taskId'],
+    mcpExposed: true,
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Task whose lease to read',
+        cli: { positional: true },
+      },
+    ],
   },
   {
     gateway: 'mutate',
@@ -6468,6 +6504,51 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description: 'Detect current runtime provider (default: true)',
+      },
+    ],
+  },
+  {
+    gateway: 'query' as const,
+    domain: 'admin',
+    operation: 'tool-tree',
+    description:
+      'admin.tool-tree (query) — the whole tool tree in one call: every CLI command and subcommand with args, every operation with params and examples, the MCP tool name of each exposed operation, and the gaps between the three surfaces',
+    tier: 0,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    mcpExposed: true,
+    params: [
+      {
+        name: 'domain',
+        type: 'string',
+        required: false,
+        description:
+          'Keep only operations of this domain (and the CLI commands that dispatch to it)',
+        cli: { flag: 'domain' },
+      },
+      {
+        name: 'command',
+        type: 'string',
+        required: false,
+        description: 'Keep only this top-level CLI command and the operations it dispatches to',
+        cli: { flag: 'command' },
+      },
+      {
+        name: 'mcpOnly',
+        type: 'boolean',
+        required: false,
+        description: 'Keep only MCP-exposed operations and drop the CLI tree',
+        cli: { flag: 'mcp-only' },
+      },
+      {
+        name: 'detail',
+        type: 'string',
+        required: false,
+        description:
+          'Detail level: full (default: descriptions, args, tiers, params, examples and CLI links), index (one-line descriptions and links) or names (paths, operation keys and MCP tool names only). Slice full with domain or command',
+        enum: ['names', 'index', 'full'],
+        cli: { flag: 'detail' },
       },
     ],
   },

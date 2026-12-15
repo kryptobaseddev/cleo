@@ -17,8 +17,11 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type {
   KnowledgeCoverage,
+  ProjectHandoff,
+  ProjectHandoffWorkstream,
   ScoreTaskContext,
   Session,
+  SessionContinuation,
   SessionHandoffShowParams,
   Task,
 } from '@cleocode/contracts';
@@ -86,6 +89,11 @@ export interface HandoffData {
    * projection" without carrying the value.
    */
   nextActionChars: number;
+  /**
+   * Structured continuation the agent gave at session end (T14959), `null`
+   * when it gave none. Absent only on handoffs written before T14959.
+   */
+  continuation?: SessionContinuation | null;
 }
 
 /**
@@ -97,6 +105,65 @@ export interface ComputeHandoffOptions {
   note?: string;
   /** Optional human next action override */
   nextAction?: string;
+  /** Optional structured continuation (T14959); normalized before it is stored. */
+  continuation?: Partial<SessionContinuation>;
+}
+
+/** Most items kept per continuation list. */
+export const CONTINUATION_MAX_ITEMS = 50;
+
+/** Most characters kept per continuation item. */
+export const CONTINUATION_MAX_CHARS = 500;
+
+/** The continuation lists, in display order. */
+export const CONTINUATION_KEYS: readonly (keyof SessionContinuation)[] = [
+  'changedWork',
+  'nextActions',
+  'blockers',
+  'branches',
+  'worktrees',
+  'prHeads',
+  'refs',
+];
+
+/**
+ * Normalize a structured session continuation (T14959): trim each item, drop
+ * empty and repeated ones, and bound every list ({@link CONTINUATION_MAX_ITEMS}
+ * items of {@link CONTINUATION_MAX_CHARS} characters) so a handoff row stays small.
+ *
+ * @param input - The continuation as given; any list may be missing.
+ * @returns The continuation with every list present, or `null` when all are empty.
+ * @example
+ * ```ts
+ * normalizeContinuation({ nextActions: [' rerun CI ', 'rerun CI'] });
+ * // { changedWork: [], nextActions: ['rerun CI'], blockers: [], ... }
+ * ```
+ */
+export function normalizeContinuation(
+  input: Partial<SessionContinuation> | null | undefined,
+): SessionContinuation | null {
+  if (!input) return null;
+  const clean = (items: unknown): string[] => {
+    if (!Array.isArray(items)) return [];
+    const kept: string[] = [];
+    for (const item of items) {
+      if (typeof item !== 'string') continue;
+      const text = item.trim().slice(0, CONTINUATION_MAX_CHARS);
+      if (text && !kept.includes(text)) kept.push(text);
+      if (kept.length === CONTINUATION_MAX_ITEMS) break;
+    }
+    return kept;
+  };
+  const out: SessionContinuation = {
+    changedWork: clean(input.changedWork),
+    nextActions: clean(input.nextActions),
+    blockers: clean(input.blockers),
+    branches: clean(input.branches),
+    worktrees: clean(input.worktrees),
+    prHeads: clean(input.prHeads),
+    refs: clean(input.refs),
+  };
+  return CONTINUATION_KEYS.some((key) => out[key].length > 0) ? out : null;
 }
 
 /**
@@ -155,6 +222,8 @@ export async function computeHandoff(
     noteChars: options.note?.length ?? 0,
     nextAction: options.nextAction ?? null,
     nextActionChars: options.nextAction?.length ?? 0,
+    // T14959: emitted unconditionally, like `note`; null when none was given.
+    continuation: normalizeContinuation(options.continuation),
   };
 
   return handoff;
@@ -311,6 +380,104 @@ export async function getLastHandoff(
       return handoff ? { sessionId: s.id, handoff } : null;
     },
   );
+}
+
+/** Ended sessions with a handoff that {@link getProjectHandoff} reads. */
+export const PROJECT_HANDOFF_SESSION_WINDOW = 50;
+
+/** Workstreams {@link getProjectHandoff} returns at most. */
+const PROJECT_HANDOFF_MAX_WORKSTREAMS = 20;
+
+/**
+ * The workstream a session's handoff belongs to (T14958): the epic or root
+ * task a scoped session worked under, else the task its handoff last focused,
+ * else the session alone. Never the agent: actor names are provenance.
+ */
+function workstreamKey(session: Session, handoff: HandoffData): string {
+  const root =
+    session.scope.type !== 'global'
+      ? (session.scope.rootTaskId ?? session.scope.epicId)
+      : undefined;
+  if (root) return `epic:${root}`;
+  if (handoff.lastTask) return `task:${handoff.lastTask}`;
+  return `session:${session.id}`;
+}
+
+/**
+ * The project handoff aggregated across sessions (T14958).
+ *
+ * Reads the newest {@link PROJECT_HANDOFF_SESSION_WINDOW} ended sessions that
+ * carry a handoff, in one bounded keyset page, and keeps the newest handoff
+ * of each workstream. Ending a worker replaces only its own workstream's
+ * entry, so the main project map and every other workstream stay visible.
+ * No session id, agent name or scope is needed to read it.
+ *
+ * @param projectRoot - Project root.
+ * @returns Workstreams newest first, with merged next tasks and blockers.
+ * @example
+ * ```ts
+ * const { workstreams } = await getProjectHandoff(root);
+ * ```
+ */
+export async function getProjectHandoff(projectRoot: string): Promise<ProjectHandoff> {
+  const accessor = await getTaskAccessor(projectRoot);
+  const page = await accessor.loadSessions({
+    status: 'ended',
+    withHandoff: true,
+    newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW },
+  });
+  const window = page
+    .filter((s) => s.status === 'ended' && s.endedAt)
+    .sort(
+      (a, b) =>
+        new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime() ||
+        (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+    );
+  // A full window probes one row past it (keyset), so no read exceeds the
+  // window (T14453 bounded slices) and truncation is still exact.
+  const oldest = window.at(-1);
+  const truncated =
+    page.length >= PROJECT_HANDOFF_SESSION_WINDOW && oldest?.endedAt
+      ? (
+          await accessor.loadSessions({
+            status: 'ended',
+            withHandoff: true,
+            newestEnded: { limit: 1, before: { endedAt: oldest.endedAt, id: oldest.id } },
+          })
+        ).length > 0
+      : false;
+  const byKey = new Map<string, ProjectHandoffWorkstream>();
+  let sessionsRead = 0;
+  for (const session of window) {
+    const handoff = readSessionHandoff(session);
+    if (!handoff) continue;
+    sessionsRead++;
+    const key = workstreamKey(session, handoff);
+    if (byKey.has(key)) continue;
+    byKey.set(key, {
+      key,
+      sessionId: session.id,
+      agent: session.agentIdentifier ?? null,
+      endedAt: session.endedAt!,
+      lastTask: handoff.lastTask ?? null,
+      note: handoff.note ?? null,
+      nextAction: handoff.nextAction ?? null,
+      nextSuggested: handoff.nextSuggested ?? [],
+      openBlockers: handoff.openBlockers ?? [],
+      tasksCompleted: handoff.tasksCompleted ?? [],
+    });
+  }
+  const workstreams = [...byKey.values()].slice(0, PROJECT_HANDOFF_MAX_WORKSTREAMS);
+  const union = (pick: (w: ProjectHandoffWorkstream) => string[]): string[] => [
+    ...new Set(workstreams.flatMap(pick)),
+  ];
+  return {
+    workstreams,
+    nextSuggested: union((w) => w.nextSuggested),
+    openBlockers: union((w) => w.openBlockers),
+    sessionsRead,
+    truncated: truncated || byKey.size > workstreams.length,
+  };
 }
 
 // =============================================================================

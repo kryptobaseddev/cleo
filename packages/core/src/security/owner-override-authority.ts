@@ -59,8 +59,10 @@ export type OwnerOverrideAuthority =
       allowed: true;
       /** `CLEO_OWNER_OVERRIDE_REASON`, or `unspecified`. */
       reason: string;
-      /** The owner-marked session. */
+      /** The owner-marked session, or the lead session that redeemed an approval. */
       sessionId: string;
+      /** Set when an owner-signed approval was redeemed instead (T14928). */
+      approvalId?: string;
     }
   | { requested: true; allowed: false; code: string; message: string };
 
@@ -128,19 +130,25 @@ export async function requireOwnerAuthority(
 
 /**
  * Decide whether this process may use `CLEO_OWNER_OVERRIDE=1` (see the module
- * doc), auditing a refusal.
+ * doc), auditing a refusal. On a surface that names a task and gate (`cleo
+ * verify --gate`), `CLEO_OWNER_APPROVAL=<id>` redeems an owner-signed approval
+ * instead (T14928): allowed only for a task and gate the approval lists.
  *
  * @param projectRoot - Project root (session store and audit log).
- * @param opts - The surface asking (named in the audit line), and the session
- *   the caller already resolved; otherwise the bound session is resolved.
+ * @param opts - The surface asking (named in the audit line), the task and
+ *   gate it writes, and the session the caller already resolved; otherwise
+ *   the bound session is resolved.
  * @returns Not requested, allowed with the reason, or refused with why.
  * @task T13790
  */
 export async function resolveOwnerOverride(
   projectRoot: string,
-  opts: { surface: string; taskId?: string; sessionId?: string | null },
+  opts: { surface: string; taskId?: string; gate?: string; sessionId?: string | null },
 ): Promise<OwnerOverrideAuthority> {
-  if (!isOwnerOverrideRequested()) return { requested: false };
+  const approvalId = (process.env['CLEO_OWNER_APPROVAL'] ?? '').trim();
+  const approvalTarget =
+    approvalId !== '' && opts.taskId && opts.gate ? { taskId: opts.taskId, gate: opts.gate } : null;
+  if (!approvalTarget && !isOwnerOverrideRequested()) return { requested: false };
   const reason = (process.env['CLEO_OWNER_OVERRIDE_REASON'] ?? '').trim() || 'unspecified';
   const sessions = await import('../store/session-store.js');
   let sessionId = opts.sessionId ?? null;
@@ -150,6 +158,28 @@ export async function resolveOwnerOverride(
     } catch {
       sessionId = null;
     }
+  }
+  if (approvalTarget) {
+    const { redeemOwnerApproval } = await import('./owner-approval.js');
+    const redeemed = await redeemOwnerApproval(projectRoot, {
+      id: approvalId,
+      ...approvalTarget,
+      sessionId,
+    });
+    if (!redeemed.ok || sessionId === null)
+      return {
+        requested: true,
+        allowed: false,
+        code: redeemed.ok ? 'E_APPROVAL_NO_SESSION' : redeemed.code,
+        message: redeemed.ok ? 'No session is bound.' : redeemed.message,
+      };
+    return {
+      requested: true,
+      allowed: true,
+      reason: `owner approval ${approvalId}: ${redeemed.approval.reason}`,
+      sessionId,
+      approvalId,
+    };
   }
   const tty = isTtyPresent();
   const refuse = (code: string, why: string): OwnerOverrideAuthority => {
@@ -176,7 +206,11 @@ export async function resolveOwnerOverride(
         // T14094: the routes that replace the most common overrides.
         'Work shipped under another task: record its pr:<n> with satisfies:<id>#AC<n> for the ' +
         'criteria it delivers. A task another task fully covers: cleo cancel <id> --reason ' +
-        '"covered by T<n>" and cleo relates add <id> T<n> duplicates "<reason>".',
+        '"covered by T<n>" and cleo relates add <id> T<n> duplicates "<reason>". ' +
+        // T14928: a lead redeems an approval the owner signed once for a task list.
+        'A batch the owner approves: the owner runs cleo config owner-approve --tasks <ids> ' +
+        '--gates <gates> --expires 7d --reason "<why>" once, then a lead redeems it per task ' +
+        'with CLEO_OWNER_APPROVAL=<id> on cleo verify <id> --gate <gate>.',
     };
   };
   try {

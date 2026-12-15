@@ -232,8 +232,10 @@ describe('the gate catches the defects that motivated it', () => {
     expect(v[0].accepted).toContain('--rollback');
   });
 
-  it('flags `cleo memory decision-find --epic` — a filter that never existed', () => {
-    expect(at('cleo memory decision-find --epic <epicId>')[0].bad).toEqual(['--epic']);
+  it('flags `cleo memory decision-find --sprint` — a filter that never existed', () => {
+    // `--epic` was the original defect; T14930 made it a real filter, so it now passes.
+    expect(at('cleo memory decision-find --sprint <id>')[0].bad).toEqual(['--sprint']);
+    expect(at('cleo memory decision-find --epic <epicId>')).toHaveLength(0);
   });
 
   it('flags `cleo orchestrate ready --epic` — mandated by the protocol twice', () => {
@@ -254,7 +256,7 @@ describe('guard classification reflects the runtime, not an assumption', () => {
   });
 
   it('a SUB-command is rejected at runtime too, never silently discarded', () => {
-    const v = at('cleo memory decision-find --epic X');
+    const v = at('cleo memory decision-find --sprint X');
     expect(v[0].guard).toBe('rejects');
     expect(v[0].reason).toContain('E_UNKNOWN_FLAG');
     expect(v[0].reason).not.toContain('DISCARDED');

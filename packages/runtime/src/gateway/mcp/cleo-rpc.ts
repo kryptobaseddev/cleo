@@ -84,6 +84,8 @@ export const CLEO_SCOPE_WRITE = 'cleo:write' as const;
  * (for example `sentient.propose.enable`) never widens the remote surface.
  */
 export const CLEO_RPC_REMOTE_OPERATIONS: readonly string[] = Object.freeze([
+  // Read-only discovery (T14857): the whole CLI + operation + MCP tool tree.
+  'admin.tool-tree',
   'tasks.find',
   'tasks.show',
   'tasks.list',
@@ -97,6 +99,7 @@ export const CLEO_RPC_REMOTE_OPERATIONS: readonly string[] = Object.freeze([
   // Phase 1.6d: full task + verification lifecycle parity.
   'tasks.claim',
   'tasks.unclaim',
+  'tasks.claim.show',
   'tasks.start',
   'tasks.stop',
   'tasks.update',
@@ -456,8 +459,36 @@ export interface CleoRpcError {
 /** Generic message returned for every dispatch failure. */
 export const CLEO_RPC_ERROR_MESSAGE = 'internal error; see host log for error_id' as const;
 
-/** Every outcome of {@link CleoRpcHandler.handle}. */
-export type CleoRpcResponse = CleoRpcOk | CleoRpcAsk | CleoRpcRefused | CleoRpcError;
+/**
+ * The host's real response was larger than the relay body cap, so the listener
+ * replied with this instead (never produced by {@link CleoRpcHandler.handle}).
+ * The op may have run; the caller should narrow the query and call again.
+ */
+export interface CleoRpcResponseTooLarge {
+  version: typeof CLEO_RPC_VERSION;
+  status: 'error';
+  reason: 'response-too-large';
+  /** Stable machine code for the refusal. */
+  code: 'E_RESPONSE_TOO_LARGE';
+  /** Repeating the same call cannot succeed; narrow it with a limit or filter. */
+  retryable: false;
+  rpc_id: string;
+  tool: string;
+  /** UTF-8 byte size of the response that was not delivered. */
+  response_bytes: number;
+  /** The relay body cap it exceeded. */
+  max_bytes: number;
+  /** How to get a deliverable response (narrow the query). */
+  message: string;
+}
+
+/** Every outcome of {@link CleoRpcHandler.handle}, plus the listener's {@link CleoRpcResponseTooLarge}. */
+export type CleoRpcResponse =
+  | CleoRpcOk
+  | CleoRpcAsk
+  | CleoRpcRefused
+  | CleoRpcError
+  | CleoRpcResponseTooLarge;
 
 /**
  * Verifies an owner-signed mutation grant. Return the verified claims, or

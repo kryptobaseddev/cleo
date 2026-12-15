@@ -861,21 +861,34 @@ export type EvidenceAtom =
        * linked criterion names. It links criteria; it does not satisfy
        * `testsPassed` on its own.
        *
+       * T14927: with `event: 'push'` it is instead a green push run, on the
+       * default branch, of a workflow the task changed (`test` names that
+       * workflow file and `runs` is 1); for a workflow-only change, push runs
+       * of every changed workflow satisfy `testsPassed`.
+       *
        * @task T14149
+       * @task T14927
        */
       kind: 'ci-run';
       /** GitHub Actions run id. */
       runId: number;
       /** Commit the run tested (the run's `head_sha` on the default branch). */
       headSha: string;
-      /** Repo-relative test file the run repeated. */
+      /** Repo-relative test file the run repeated (a push run: its workflow file). */
       test: string;
-      /** How many consecutive runs passed. */
+      /** How many consecutive runs passed (a push run: 1). */
       runs: number;
       /** Run attempt that was judged (the latest). */
       attempt: number;
       /** Workflow file of the run. */
       workflow: string;
+      /** `push` for a default-branch push run of a changed workflow (T14927); absent for a repeat-run. */
+      event?: 'push';
+      /**
+       * A push run: every path the task's implemented commits or PR changed,
+       * read from git or GitHub at verify time, all workflow files (T14927).
+       */
+      changedPaths?: string[];
       /** Task the atom was verified for. */
       taskId?: string;
     }
