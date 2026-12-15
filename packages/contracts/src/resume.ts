@@ -10,7 +10,7 @@
  */
 
 import type { LinkedPr } from './review-verdict.js';
-import type { TaskPriority, TaskStatus, TaskType } from './task.js';
+import type { TaskPriority, TaskStatus, TaskType, TaskWaitingOn } from './task.js';
 
 /**
  * Where an open task stands.
@@ -29,6 +29,9 @@ export type ResumeStateClass =
   | 'blocked'
   | 'ready'
   | 'proposed';
+
+/** Open tasks per stored waiting-on value (T14921): the count and up to 20 ids each. */
+export type ResumeWaitingOnGroups = Record<TaskWaitingOn, { count: number; ids: string[] }>;
 
 /** Count per state class. */
 export type ResumeStateCounts = Record<ResumeStateClass, number>;
@@ -137,6 +140,8 @@ export interface ResumeTask {
   waitingOnOwner: boolean;
   /** The owner question it waits on, when known. */
   ownerDecisionId: string | null;
+  /** Its stored waiting-on value (owner, person, pr, lab, ci), when set (T14921). */
+  waitingOn: TaskWaitingOn | null;
   /** The agent claim, when any. */
   claim: ResumeClaim | null;
   /** Newest gate evidence; null when none was recorded. */
@@ -235,6 +240,11 @@ export interface ResumeSummary {
   open: ResumeStateCounts;
   /** Paused tasks whose agent is gone (respawn them), up to 20. */
   respawn: string[];
+  /**
+   * Open tasks grouped by their stored waiting-on value (T14921): every value
+   * with its count and up to 20 ids in board order.
+   */
+  waitingOn: ResumeWaitingOnGroups;
   /** Tasks waiting on an owner answer, up to 20. */
   waitingOnOwner: string[];
   /** Ready tasks, highest priority first, up to 10. */

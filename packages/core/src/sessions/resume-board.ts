@@ -31,6 +31,7 @@ import type {
   ResumeStateCounts,
   ResumeSummary,
   ResumeTask,
+  ResumeWaitingOnGroups,
   Task,
   TaskStatus,
 } from '@cleocode/contracts';
@@ -103,6 +104,8 @@ function classify(
   now: string,
 ): ResumeStateClass {
   if (task.status === 'proposed') return 'proposed';
+  // T14921: a task that records it waits on the owner is parked on the owner.
+  if (task.waitingOn === 'owner') return 'waiting-on-owner';
   if (task.status === 'blocked')
     return task.labels?.includes(OWNER_DECISION_LABEL) ? 'waiting-on-owner' : 'blocked';
   if (task.claim) {
@@ -157,6 +160,28 @@ function idsOf(board: OpenBoard, state: ResumeStateClass, max: number): string[]
     .map((task) => task.id);
 }
 
+/**
+ * Open tasks grouped by their stored `waitingOn` value (T14921), in board
+ * order: every value with its count and up to `max` ids.
+ */
+function groupByWaitingOn(board: OpenBoard, max: number): ResumeWaitingOnGroups {
+  const empty = (): { count: number; ids: string[] } => ({ count: 0, ids: [] });
+  const groups: ResumeWaitingOnGroups = {
+    owner: empty(),
+    person: empty(),
+    pr: empty(),
+    lab: empty(),
+    ci: empty(),
+  };
+  for (const task of board.tasks) {
+    if (!task.waitingOn) continue;
+    const group = groups[task.waitingOn];
+    group.count++;
+    if (group.ids.length < max) group.ids.push(task.id);
+  }
+  return groups;
+}
+
 /** Whole-store counts and the classified open counts. */
 async function summarize(accessor: DataAccessor, board: OpenBoard): Promise<ResumeSummary> {
   const totals: ResumeSummary['totals'] = { all: 0 };
@@ -171,6 +196,7 @@ async function summarize(accessor: DataAccessor, board: OpenBoard): Promise<Resu
     totals,
     open,
     respawn: idsOf(board, 'paused', 20),
+    waitingOn: groupByWaitingOn(board, 20),
     waitingOnOwner: idsOf(board, 'waiting-on-owner', 20),
     ready: idsOf(board, 'ready', 10),
     next: RESUME_COMMAND,
@@ -525,6 +551,7 @@ export async function computeResumeBoard(
       blockedReason: task.blockedBy ?? null,
       waitingOnOwner: stateClass === 'waiting-on-owner' || decisionOf.has(task.id),
       ownerDecisionId: decisionOf.get(task.id) ?? null,
+      waitingOn: task.waitingOn ?? null,
       claim: claim
         ? {
             agentId: claim.agentId,

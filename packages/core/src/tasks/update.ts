@@ -15,6 +15,7 @@ import type {
   TaskStatus,
   TasksUpdateQueryParams,
   TaskType,
+  TaskWaitingOn,
 } from '@cleocode/contracts';
 // safeAppendLog replaced by tx.appendLog inside transaction (T023)
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -55,6 +56,7 @@ import {
 } from './epic-enforcement.js';
 import { childTypeForParentType } from './hierarchy.js';
 import { exceedsMaxDepth, resolveHierarchyPolicy } from './hierarchy-policy.js';
+import { agentTitleWarning, parseWaitingOn } from './lane-title.js';
 import { validatePipelineTransition } from './pipeline-stage.js';
 import { rankingAuditEntry, rankingSnapshot, resolveRankingActor } from './ranking-audit.js';
 import { prepareSignedSeverityAttestation } from './severity-attestation.js';
@@ -91,6 +93,7 @@ const NON_STATUS_DONE_FIELDS: Array<keyof Omit<UpdateTaskOptions, 'taskId' | 'st
   'kind',
   'scope',
   'severity',
+  'waitingOn',
   'relates',
   'addRelates',
   'removeRelates',
@@ -150,6 +153,8 @@ export interface UpdateTaskOptions {
    * @task T9073
    */
   severity?: TaskSeverity | null;
+  /** What the task waits on (T14921); `null` clears it. */
+  waitingOn?: TaskWaitingOn | null;
   /**
    * Operator-supplied justification required to override the
    * acceptance-criteria immutability guard once a task has entered the
@@ -205,6 +210,7 @@ const SCALAR_FIELDS_BY_CHANGE: Readonly<Record<string, ReadonlyArray<keyof Task>
   kind: ['kind'],
   scope: ['scope'],
   severity: ['severity'],
+  waitingOn: ['waitingOn'],
   pipelineStage: ['pipelineStage'],
   parentId: ['parentId', 'type'],
 };
@@ -610,6 +616,12 @@ export async function updateTask(
     changes.push('severity');
   }
 
+  // T14921: what the task waits on; null clears it.
+  if (options.waitingOn !== undefined) {
+    task.waitingOn = options.waitingOn;
+    changes.push('waitingOn');
+  }
+
   // T9327: relates mutations (applied by applyCollectionOps above)
   if (options.relates !== undefined) changes.push('relates');
   if (options.addRelates?.length) changes.push('relates');
@@ -979,6 +991,13 @@ export async function updateTask(
     });
   }
 
+  // T14921: a title that names the agent lane hides the work; warn, never refuse.
+  if (options.title !== undefined) {
+    const agentTitle = await agentTitleWarning(options.title);
+    // @sync-invariant none:input-shape advisory warning after the write, never a rejection
+    if (agentTitle) pushWarning({ code: 'W_AGENT_NAME_IN_TITLE', message: agentTitle });
+  }
+
   return { task: written, changes };
 }
 
@@ -1012,6 +1031,7 @@ export function toTaskUpdateOptions(params: TasksUpdateQueryParams): UpdateTaskO
     kind: params.kind as TaskKind | undefined,
     scope: params.scope as TaskScope | undefined,
     severity: params.severity as TaskSeverity | undefined,
+    waitingOn: parseWaitingOn(params.waitingOn, true),
   };
 }
 

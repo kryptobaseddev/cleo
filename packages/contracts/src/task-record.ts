@@ -123,6 +123,8 @@ export interface TaskRecord extends RecordProjectionDisclosure {
    * @task T944
    */
   severity?: string | null;
+  /** Who or what the task is waiting on (T14921): owner | person | pr | lab | ci. */
+  waitingOn?: string | null;
   /**
    * The agent work lease held on this task (T12502); absent when unclaimed.
    * Surfaced so `cleo show` reads back what `cleo claim` wrote (T14165).

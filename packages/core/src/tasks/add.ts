@@ -19,6 +19,7 @@ import type {
   TasksAddParams,
   TaskType,
   TaskVerification,
+  TaskWaitingOn,
 } from '@cleocode/contracts';
 // setMetaValue now called via tx.setMetaValue inside transaction (T023)
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -49,6 +50,7 @@ import {
 } from './epic-enforcement.js';
 import { childTypeForParentType } from './hierarchy.js';
 import { exceedsMaxDepth, resolveHierarchyPolicy } from './hierarchy-policy.js';
+import { agentTitleWarning, parseWaitingOn } from './lane-title.js';
 import { resolveDefaultPipelineStage, validatePipelineStage } from './pipeline-stage.js';
 import { prepareSignedSeverityAttestation } from './severity-attestation.js';
 import { GATE_PROFILES, gateProfileLabelProblem, gateProfileOf } from './verification-policy.js';
@@ -122,6 +124,8 @@ export interface AddTaskOptions {
    * @task T9073
    */
   severity?: TaskSeverity;
+  /** What the task waits on: owner, person, pr, lab or ci (T14921). */
+  waitingOn?: TaskWaitingOn;
   /**
    * Bypass the E_DUPLICATE_TASK_LIKELY rejection guard.
    *
@@ -225,6 +229,7 @@ export function toTaskAddOptions(params: TasksAddParams): AddTaskOptions {
     kind: params.kind as TaskKind | undefined,
     scope: params.scope as TaskScope | undefined,
     severity: params.severity as TaskSeverity | undefined,
+    waitingOn: parseWaitingOn(params.waitingOn, false) ?? undefined,
   };
 }
 
@@ -1103,6 +1108,10 @@ export async function addTask(
   const issues: ValidationIssue[] = [];
   const warnings: string[] = [];
 
+  // T14921: a title that names the agent lane hides the work; warn, never refuse.
+  const agentTitle = await agentTitleWarning(options.title);
+  if (agentTitle) warnings.push(agentTitle);
+
   // Anti-hallucination: title and description must be different (T5698)
   if (
     options.description &&
@@ -1935,6 +1944,7 @@ export async function addTask(
     if (options.kind !== undefined) previewTask.kind = options.kind;
     if (options.scope !== undefined) previewTask.scope = options.scope;
     if (options.severity !== undefined) previewTask.severity = options.severity;
+    if (options.waitingOn !== undefined) previewTask.waitingOn = options.waitingOn;
     if (options.labels?.length) previewTask.labels = options.labels.map((l) => l.trim());
     if (options.files?.length) previewTask.files = options.files.map((f) => f.trim());
     if (normalizedAcceptance?.length) previewTask.acceptance = normalizedAcceptance;
@@ -2031,6 +2041,7 @@ export async function addTask(
   if (options.kind !== undefined) task.kind = options.kind;
   if (options.scope !== undefined) task.scope = options.scope;
   if (options.severity !== undefined) task.severity = options.severity;
+  if (options.waitingOn !== undefined) task.waitingOn = options.waitingOn;
 
   // Add optional fields
   if (phase) task.phase = phase;

@@ -634,6 +634,7 @@ export {
   TASK_SCOPES,
   TASK_SEVERITIES,
   TASK_SIZES,
+  TASK_WAITING_ON,
 } from './enums.js';
 export type { ChangesetYamlInvalidDetails, SagaInvariantErrorCode } from './errors.js';
 // === Error Utilities ===
@@ -2525,6 +2526,7 @@ export type {
   ResumeStateCounts,
   ResumeSummary,
   ResumeTask,
+  ResumeWaitingOnGroups,
 } from './resume.js';
 // === Row Identity Types (T12341 — uid merge keys) ===
 export type {
@@ -2807,6 +2809,7 @@ export type {
   TaskSize,
   TaskType,
   TaskVerification,
+  TaskWaitingOn,
   TaskWorkState,
   VerificationAgent,
   VerificationFailure,

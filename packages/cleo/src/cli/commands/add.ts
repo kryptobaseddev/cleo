@@ -203,6 +203,11 @@ export const addCommand = defineCommand({
       description:
         'Severity level (P0|P1|P2|P3) — valid for any --kind (T9073). Orthogonal to priority. Appends signed attestation.',
     },
+    /** What the task waits on (T14921); `cleo resume` groups the board by it. */
+    'waiting-on': {
+      type: 'string',
+      description: 'What the task waits on (owner|person|pr|lab|ci) (T14921)',
+    },
     /**
      * Bypass the E_DUPLICATE_TASK_LIKELY rejection guard.
      *
@@ -422,6 +427,7 @@ export const addCommand = defineCommand({
     if (args.kind !== undefined) params['kind'] = args.kind;
     if (args.scope !== undefined) params['scope'] = args.scope;
     if (args.severity !== undefined) params['severity'] = args.severity;
+    if (args['waiting-on'] !== undefined) params['waitingOn'] = args['waiting-on'];
     // T1633: BRAIN duplicate-bypass flag
     if (args['force-duplicate'] !== undefined) params['forceDuplicate'] = args['force-duplicate'];
     if (args['auto-decompose'] !== undefined) params['autoDecompose'] = args['auto-decompose'];

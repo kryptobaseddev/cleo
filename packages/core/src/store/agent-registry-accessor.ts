@@ -576,6 +576,27 @@ export async function listAgentsForProject(
 }
 
 /**
+ * Every registered agent's id and display name in the global registry
+ * (T14921), for linting task titles against agent names. Reads two columns
+ * only: no project join and no API key is opened.
+ *
+ * @returns Distinct non-empty agent ids and names.
+ *
+ * @task T14921
+ */
+export async function listRegisteredAgentNames(): Promise<string[]> {
+  // SHARED global cleo.db handle — do NOT close (lifecycle owned by openDualScopeDb).
+  const globalDb = await openGlobalDb();
+  const names = new Set<string>();
+  for (const row of globalDb.prepare('SELECT agent_id, name FROM agent_registry_agents').all()) {
+    for (const value of [row.agent_id, row.name]) {
+      if (typeof value === 'string' && value.trim()) names.add(value.trim());
+    }
+  }
+  return [...names];
+}
+
+/**
  * Creates a new agent: writes identity row to global cleo.db (Agent Registry) AND attaches
  * it to the current project via conduit.db:project_agent_refs.
  *
