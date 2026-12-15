@@ -1898,15 +1898,18 @@ export async function addTask(
   // and fail open: this is a read for advice, the write is the product.
   try {
     const refs = await import('./reference-duplicates.js');
-    const named = refs.extractTaskReferences(`${options.title}\n${options.description ?? ''}`);
+    // Bounded: at most 10 references, 50 candidate rows per search token.
+    const named = refs.capReferences(
+      refs.extractTaskReferences(`${options.title}\n${options.description ?? ''}`),
+      10,
+    );
     if (refs.hasReferences(named)) {
-      const warning = refs.buildReferenceWarning(
-        await refs.findTasksNamingReferences(named, {
-          accessor: dataAccessor,
-          openOnly: true,
-          limit: 500,
-        }),
-      );
+      const { matches } = await refs.findTasksNamingReferences(named, {
+        accessor: dataAccessor,
+        openOnly: true,
+        limit: 50,
+      });
+      const warning = refs.buildReferenceWarning(matches);
       if (warning) warnings.push(warning);
     }
   } catch {

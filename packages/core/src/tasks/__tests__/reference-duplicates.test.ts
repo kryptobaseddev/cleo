@@ -10,7 +10,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { addTask } from '../add.js';
-import { extractTaskReferences, findTasksNamingReferences } from '../reference-duplicates.js';
+import {
+  capReferences,
+  extractTaskReferences,
+  findTasksNamingReferences,
+} from '../reference-duplicates.js';
 
 describe('extractTaskReferences', () => {
   it('reads PR numbers in their usual spellings', () => {
@@ -103,6 +107,34 @@ describe('reference duplicates on add and in the PR lister', () => {
       { prs: [555], branches: [], tickets: [] },
       { accessor: env.accessor },
     );
-    expect(found.map((m) => m.taskId)).toEqual([a.task.id, b.task.id]);
+    expect(found.matches.map((m) => m.taskId)).toEqual([a.task.id, b.task.id]);
+    expect(found.unscanned).toBe(0);
+  });
+
+  it('never matches a task id: PR 1 does not read T001 or T010', async () => {
+    for (let i = 0; i < 10; i++) await add(`Plain task number ${i}`, `Nothing to see ${i}`);
+    const found = await findTasksNamingReferences(
+      { prs: [1], branches: [], tickets: [] },
+      { accessor: env.accessor, limit: 1 },
+    );
+    expect(found).toEqual({ matches: [], unscanned: 0 });
+  });
+
+  it('bounds the read and reports the candidates it left unread', async () => {
+    for (let i = 0; i < 5; i++) await add(`Shard ${i} red on PR #4242`, `Flake report ${i}`);
+    const found = await findTasksNamingReferences(
+      { prs: [4242], branches: [], tickets: [] },
+      { accessor: env.accessor, limit: 2 },
+    );
+    expect(found.matches).toHaveLength(2);
+    expect(found.unscanned).toBe(3);
+  });
+});
+
+describe('capReferences', () => {
+  it('keeps the first max references, PRs first', () => {
+    const refs = { prs: [1, 2, 3], branches: ['task/T1', 'task/T2'], tickets: ['AB-1'] };
+    expect(capReferences(refs, 4)).toEqual({ prs: [1, 2, 3], branches: ['task/T1'], tickets: [] });
+    expect(capReferences(refs, 10)).toEqual(refs);
   });
 });

@@ -47,7 +47,7 @@ export interface FindReferenceOptions {
   openOnly?: boolean;
   /** A task id to leave out (the task being written). */
   excludeId?: string;
-  /** Most candidate rows read per reference; unbounded when absent. */
+  /** Most candidate rows read per search token; unbounded when absent. */
   limit?: number;
 }
 
@@ -112,6 +112,45 @@ function intersect(want: TaskReferences, have: TaskReferences): TaskReferences {
   };
 }
 
+/** The result of {@link findTasksNamingReferences}. */
+export interface ReferenceSearchResult {
+  /** Matching tasks ordered by id, each with the references it shares. */
+  matches: ReferenceMatch[];
+  /**
+   * Candidate rows the search found but did not read because of the limit.
+   * Not every one of them names a reference: they matched the text search
+   * and were never re-parsed. Zero means the result is complete.
+   */
+  unscanned: number;
+}
+
+/**
+ * Keep the first `max` references, PRs first, then branches, then tickets.
+ *
+ * @param refs - The references to cap.
+ * @param max - Most references kept.
+ * @returns The capped references.
+ */
+export function capReferences(refs: TaskReferences, max: number): TaskReferences {
+  const prs = refs.prs.slice(0, max);
+  const branches = refs.branches.slice(0, Math.max(0, max - prs.length));
+  const tickets = refs.tickets.slice(0, Math.max(0, max - prs.length - branches.length));
+  return { prs, branches, tickets };
+}
+
+/**
+ * Text-search tokens for a reference. A PR number is searched in its written
+ * forms (`#12`, `/pull/12`, `PR 12`, `PR12`, `request 12`), never as bare
+ * digits, so a search never matches a task id (`T1234`) or an unrelated number.
+ */
+function searchTokens(refs: TaskReferences): string[] {
+  return [
+    ...refs.prs.flatMap((n) => [`#${n}`, `/pull/${n}`, `PR ${n}`, `PR${n}`, `request ${n}`]),
+    ...refs.branches,
+    ...refs.tickets,
+  ];
+}
+
 /**
  * Find the tasks whose title or description names any of the given references.
  *
@@ -120,24 +159,25 @@ function intersect(want: TaskReferences, have: TaskReferences): TaskReferences {
  *
  * @param refs - The references to look for.
  * @param options - Scope, exclusions and read bounds.
- * @returns Matching tasks ordered by id, each with the references it shares.
+ * @returns The matches, and how many candidate rows the limit left unread.
  */
 export async function findTasksNamingReferences(
   refs: TaskReferences,
   options: FindReferenceOptions = {},
-): Promise<ReferenceMatch[]> {
-  if (!hasReferences(refs)) return [];
+): Promise<ReferenceSearchResult> {
+  if (!hasReferences(refs)) return { matches: [], unscanned: 0 };
   const accessor =
     options.accessor ??
     (await (await import('../store/data-accessor.js')).getTaskAccessor(options.cwd));
-  const tokens = [...refs.prs.map(String), ...refs.branches, ...refs.tickets];
   const matches = new Map<string, ReferenceMatch>();
-  for (const search of tokens) {
-    const { tasks } = await accessor.queryTasks({
+  let unscanned = 0;
+  for (const search of searchTokens(refs)) {
+    const { tasks, total } = await accessor.queryTasks({
       search,
       ...(options.openOnly ? { excludeStatus: [...TERMINAL_TASK_STATUSES] } : {}),
       ...(options.limit !== undefined ? { limit: options.limit } : {}),
     });
+    unscanned += Math.max(0, total - tasks.length);
     for (const task of tasks) {
       if (task.id === options.excludeId || matches.has(task.id)) continue;
       const shared = intersect(
@@ -148,9 +188,12 @@ export async function findTasksNamingReferences(
       matches.set(task.id, { taskId: task.id, title: task.title, status: task.status, shared });
     }
   }
-  return [...matches.values()].sort((a, b) =>
-    a.taskId.localeCompare(b.taskId, 'en', { numeric: true }),
-  );
+  return {
+    matches: [...matches.values()].sort((a, b) =>
+      a.taskId.localeCompare(b.taskId, 'en', { numeric: true }),
+    ),
+    unscanned,
+  };
 }
 
 function describeShared(shared: TaskReferences): string {
