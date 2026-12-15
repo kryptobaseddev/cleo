@@ -15,7 +15,7 @@ import {
   openDualScopeDbAtPath,
   resolveDualScopeDbPath,
 } from '../store/dual-scope-db.js';
-import { disableSyncFlags, SYNC_DISABLE_FLAGS } from '../store/sync/disable.js';
+import { disableSyncFlags, markSyncDisabled, SYNC_DISABLE_FLAGS } from '../store/sync/disable.js';
 import { SYNC_FLAGS, type SyncFlag, type SyncFlagState } from '../store/sync/flags.js';
 
 /** What `cleo sync disable` did. */
@@ -73,5 +73,7 @@ export async function disableSyncStore(
       : await openDualScopeDbAtPath('project', dbPath),
   );
   const { changed, flags } = disableSyncFlags(db, opts.flags);
+  // Remember the operator's choice so login and cloud restore do not turn sync back on.
+  markSyncDisabled(db);
   return { scope, dbPath, changed, flags, warnings: [] };
 }
