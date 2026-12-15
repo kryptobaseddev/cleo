@@ -484,6 +484,16 @@ export async function computeResumeBoard(
     guarded(warnings, 'background jobs', () => readStalledJobs(projectRoot), []),
     guarded(warnings, 'sessions', () => readContinuity(accessor), []),
   ]);
+  // T14926: claims whose agent went offline past the threshold, with the one release command.
+  const unowned = await guarded(
+    warnings,
+    'unowned claims',
+    async () => {
+      const { listUnownedClaims } = await import('../task-work/unowned-claims.js');
+      return listUnownedClaims(projectRoot);
+    },
+    { thresholdMinutes: 0, items: [], reassign: 'cleo unclaim --unowned' },
+  );
   const matching = options.state
     ? board.tasks.filter((task) => board.classes.get(task.id) === options.state)
     : board.tasks;
@@ -562,6 +572,7 @@ export async function computeResumeBoard(
     ownerInput: owner,
     backgroundJobs,
     respawn,
+    unowned,
     spawnCommands: [
       ...respawn.map((r) => r.spawn),
       ...idsOf(board, 'ready', 20).map(spawnCommand),

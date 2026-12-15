@@ -11,6 +11,7 @@
 
 import type { LinkedPr } from './review-verdict.js';
 import type { TaskPriority, TaskStatus, TaskType } from './task.js';
+import type { UnownedClaimsReport } from './unowned-claims.js';
 
 /**
  * Where an open task stands.
@@ -261,6 +262,11 @@ export interface ResumeBoard {
   backgroundJobs: ResumeBackgroundJob[];
   /** Agents to respawn. */
   respawn: ResumeRespawn[];
+  /**
+   * Claims whose agent has been offline past the threshold (T14926): release
+   * them all with `unowned.reassign`, then spawn each task again.
+   */
+  unowned: UnownedClaimsReport;
   /** `cleo orchestrate spawn` commands: respawns first, then ready work. */
   spawnCommands: string[];
   /** Recently ended sessions, newest first. */

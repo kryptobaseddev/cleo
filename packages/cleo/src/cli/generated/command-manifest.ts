@@ -219,7 +219,8 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'unclaimCommand',
     name: 'unclaim',
-    description: "Release your session's claim lease on a task (--force-claim: another session's)",
+    description:
+      "Release your session's claim lease on a task (--force-claim: another session's; --unowned: every claim whose agent is offline)",
     load: async () => (await import('../commands/claim.js')).unclaimCommand as CommandDef,
   },
   {

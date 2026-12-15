@@ -32,6 +32,7 @@ import type {
   RetrievalBundle,
   SessionBriefingShowParams,
   Task,
+  UnownedClaimsReport,
 } from '@cleocode/contracts';
 import { listKnowledgeRepairReceipts, runKnowledgeDoctor } from '../doctor/knowledge.js';
 import {
@@ -278,6 +279,12 @@ export interface SessionBriefing {
    * the store could not be read (a warning says so).
    */
   resume?: ResumeSummary;
+  /**
+   * Open tasks claimed by an agent offline past the threshold (T14926). A
+   * `W_UNOWNED_CLAIMS` line in `warnings` names them and the one command
+   * (`cleo unclaim --unowned`) that releases them for reassignment.
+   */
+  unownedClaims?: UnownedClaimsReport;
   currentTask: CurrentTaskInfo | null;
   nextTasks: BriefingTask[];
   openBugs: BriefingBug[];
@@ -565,6 +572,18 @@ export async function computeBriefing(
       `Resume board unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  // T14926: claims whose agent went offline past the threshold strand their
+  // tasks (a spawn is refused, mail only queues); name them and the release.
+  let unownedClaims: UnownedClaimsReport | undefined;
+  try {
+    const { listUnownedClaims } = await import('../task-work/unowned-claims.js');
+    const report = await listUnownedClaims(projectRoot);
+    if (report.items.length > 0) unownedClaims = report;
+  } catch (error) {
+    knowledgeWarnings.push(
+      `Unowned claims unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 
   // 2. Current active task (a stale pointer is reported as a warning below)
   const { current: currentTaskInfo } = computeCurrentTask(focus, dependencyLookup);
@@ -781,6 +800,14 @@ export async function computeBriefing(
       `Maintenance health unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  if (unownedClaims) {
+    const ids = unownedClaims.items.map((item) => item.taskId);
+    const shown =
+      ids.slice(0, 10).join(', ') + (ids.length > 10 ? ` (+${ids.length - 10} more)` : '');
+    warnings.push(
+      `W_UNOWNED_CLAIMS: ${ids.length} task(s) claimed by an agent offline over ${unownedClaims.thresholdMinutes} min: ${shown}. Release them for reassignment: ${unownedClaims.reassign}`,
+    );
+  }
   if (staleFocus) {
     const next = nextTasks[0] ? { id: nextTasks[0].id, title: nextTasks[0].title } : null;
     warnings.push(`W_STALE_FOCUS: ${staleFocusWarning(staleFocus, next)}`);
@@ -845,6 +872,7 @@ export async function computeBriefing(
     ...(openQuestions.length > 0 && { openQuestions }),
     ...(answeredQuestions.length > 0 && { answeredQuestions }),
     ...(resume && { resume }),
+    ...(unownedClaims && { unownedClaims }),
     knowledgeHealth: compactKnowledgeHealth(knowledgeHealth, '/knowledgeCoverage'),
     openBugs,
     blockedTasks,
