@@ -14,6 +14,7 @@
  */
 
 import type { MergedCleanupResult } from './operations/worktree.js';
+import type { ReviewCarry } from './review-verdict.js';
 
 /** One `Closes:` / `Refs:` line of a PR body. */
 export interface MergeDirective {
@@ -72,6 +73,11 @@ export interface MergeTaskOutcome {
    * failing tests a later PR proved flaky and fixed, naming that PR (T14696).
    */
   reason?: string;
+  /**
+   * Every verdict on the PR's head that was recorded on an older head with the same net diff
+   * (T14908), in the order recorded: criterion, original head, new head and patch-id.
+   */
+  carried?: ReviewCarry[];
 }
 
 /** The sweep's result for one merged PR. */
@@ -263,6 +269,11 @@ export interface MergeSweepHooks {
    * per applied PR (T14142). Off unless `CLEO_MERGE_SWEEP_CLEANUP=1`.
    */
   cleanup?: MergedCleanupResult[];
+  /**
+   * Worker process groups (or pids) signalled for the tasks a merged PR closed
+   * (T14805): the same per-task worker stop `cleo complete` runs.
+   */
+  workersEnded?: number[];
 }
 
 /** Result of `sweepMergedClosures` / `cleo done --from-merge`. */

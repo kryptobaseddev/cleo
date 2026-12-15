@@ -12,6 +12,7 @@
  *   cleo sync reconcile <file> --provider <id> [--conflict-policy <policy>]
  *                                          — reconcile external tasks from a JSON file
  *   cleo sync enable push [--scope]        — genesis cut + genesis checkpoint (T12343)
+ *   cleo sync disable [flag] [--scope]     — turn the saved sync flags off, persistently (T14905)
  *
  * @task T473
  * @task T483
@@ -140,7 +141,7 @@ const enableCommand = defineCommand({
   meta: {
     name: 'enable',
     description:
-      "Turn on a change-journal flag. 'push': record this store's genesis cut and push its genesis checkpoint to Cleo Nexus; from then on its changes travel as journal segments, not vault snapshots. The store is snapshotted under its write lock: while the bundle exports (seconds; longer on a large store), other cleo processes on this store pause their writes, wait, and refuse with E_STORE_GENESIS if it outlasts their wait (CLEO_RESTORE_WAIT_MS, default 15 s); run them again afterwards. A push that fails after the cut resumes on the next run. Refused while sync.push is unreleased.",
+      "Turn on a change-journal flag. 'push': record this store's genesis cut and push its genesis checkpoint to Cleo Nexus; from then on its changes travel as journal segments, not vault snapshots. The store is snapshotted under its write lock: while the bundle exports (seconds; longer on a large store), other cleo processes on this store pause their writes, wait, and refuse with E_STORE_GENESIS if it outlasts their wait (CLEO_RESTORE_WAIT_MS, default 15 s); run them again afterwards. A push that fails after the cut resumes on the next run. It turns on capture and sealing first, and pull once the cut is pushed.",
   },
   args: {
     flag: { type: 'positional', description: "The flag to enable: 'push'", required: true },
@@ -162,6 +163,28 @@ const enableCommand = defineCommand({
   },
 });
 
+/** cleo sync disable — the persistent off switch (T14905) */
+const disableCommand = defineCommand({
+  meta: {
+    name: 'disable',
+    description:
+      "Turn the saved change-journal flags off for this store, persistently (the CLEO_SYNC_<FLAG>=0 kill switches stop one process only). Default: push, pull, seal and strict. Capture stays on, so local changes keep being recorded and 'cleo sync enable push' turns sync back on without losing anything. Local only: no sign-in, no network.",
+  },
+  args: {
+    flag: {
+      type: 'positional',
+      description: "One flag to disable: 'push', 'pull', 'seal', 'strict' or 'all' (default)",
+      required: false,
+    },
+    scope: { type: 'string', description: "Which store: 'project' (default) or 'global'" },
+    json: { type: 'boolean', description: 'Output as JSON envelope' },
+  },
+  async run({ args }) {
+    const { runSyncDisable } = await import('../lib/nexus-vault-cli.js');
+    await runSyncDisable(args as Record<string, unknown>);
+  },
+});
+
 /**
  * Root sync command group — registers all sync subcommands.
  *
@@ -173,6 +196,7 @@ export const syncCommand = defineCommand({
     links: linksCommand,
     reconcile: reconcileCommand,
     enable: enableCommand,
+    disable: disableCommand,
   },
   async run({ cmd, rawArgs }) {
     const firstArg = rawArgs?.find((a) => !a.startsWith('-'));

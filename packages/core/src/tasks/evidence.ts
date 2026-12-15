@@ -74,6 +74,7 @@ import {
   readCommitRevalidationEntry,
   writeCommitRevalidationEntry,
 } from './revalidation-cache.js';
+import type { ReviewDeps } from './review-verdict.js';
 import {
   present,
   readTestReport,
@@ -373,7 +374,13 @@ export function parseEvidence(raw: string): ParsedEvidence {
  */
 export type AtomValidation =
   | { ok: true; atom: EvidenceAtom }
-  | { ok: false; reason: string; codeName: string };
+  | {
+      ok: false;
+      reason: string;
+      codeName: string;
+      /** T14831: each refused required-check evaluation's status, for a ci:/pr: atom. */
+      checksStatus?: readonly ('missing' | 'pending' | 'failed')[];
+    };
 
 /**
  * The two roots an evidence atom may be about, named so an arm cannot inherit
@@ -592,7 +599,12 @@ export async function validateAtom(
       });
       return result.ok
         ? { ok: true, atom: result.atom }
-        : { ok: false, reason: result.reason, codeName: result.codeName };
+        : {
+            ok: false,
+            reason: result.reason,
+            codeName: result.codeName,
+            ...(result.checksStatus ? { checksStatus: result.checksStatus } : {}),
+          };
     }
     case 'ci-run': {
       // T14149: a repeat-run.yml run, read from GitHub in the repository. Its
@@ -3372,6 +3384,9 @@ export function checkPrTaskLinkage(
  * @param headSha - Its head (`headRefOid`), or undefined when unknown.
  * @param storeRoot - The CLEO store (verdicts and criteria).
  * @param taskId - The task.
+ * @param deps - GitHub and git access for the verdict carry-forward (T14908).
+ * @param opts - `record: false` (a read-only validation) reads carried verdicts without writing
+ *   their audit rows.
  * @returns True when the line and the verdicts link the PR to the task.
  * @task T14259
  */
@@ -3381,16 +3396,25 @@ export async function reviewedDirectiveLinkage(
   headSha: string | undefined,
   storeRoot: string,
   taskId: string,
+  deps?: ReviewDeps,
+  opts: { record?: boolean } = {},
 ): Promise<boolean> {
   if (!headSha) return false;
   const { parseMergeDirectives } = await import('./merge-close.js');
   const line = parseMergeDirectives(body).directives.find((d) => d.taskId === taskId);
   if (line === undefined) return false;
-  const { currentAcTexts, judgeReviewVerdicts, reviewVerdictsFor } = await import(
-    './review-verdict.js'
-  );
+  const { currentAcTexts, defaultReviewDeps, judgeReviewVerdicts, reviewVerdictsCarriedTo } =
+    await import('./review-verdict.js');
+  // T14908: a verdict on an older head counts when the PR's net diff is unchanged.
   const judged = judgeReviewVerdicts(
-    await reviewVerdictsFor(storeRoot, taskId, prNumber),
+    await reviewVerdictsCarriedTo(
+      storeRoot,
+      taskId,
+      prNumber,
+      headSha,
+      deps ?? defaultReviewDeps,
+      opts,
+    ),
     line.acs,
     headSha,
     await currentAcTexts(storeRoot, taskId),
@@ -3529,6 +3553,9 @@ async function validatePrAtom(
       result.headRefOid,
       roots.storeRoot,
       context.task.id,
+      undefined,
+      // T14908: a read-only validation (a preview, a plan) writes no carry audit row.
+      { record: context.readOnly !== true },
     ));
   const unlinked = checkPrTaskLinkage(
     linked.prNumber,

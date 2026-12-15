@@ -945,7 +945,24 @@ export type QueryTasksBlockersResponses = {
 export type QueryTasksBlockersResponse = QueryTasksBlockersResponses[keyof QueryTasksBlockersResponses];
 
 export type QueryTasksDependsData = {
-    body?: never;
+    body?: {
+        /**
+         * Task to analyze (omit with action overview|cycles)
+         */
+        taskId?: string;
+        /**
+         * Dependency direction (default both)
+         */
+        direction?: 'upstream' | 'downstream' | 'both';
+        /**
+         * Return the transitive dependency tree
+         */
+        tree?: boolean;
+        /**
+         * Project-wide analysis instead of one task
+         */
+        action?: 'overview' | 'cycles';
+    };
     path?: never;
     query?: never;
     url: '/v1/tasks/depends';
@@ -1349,6 +1366,18 @@ export type QueryTasksRelatesData = {
          * taskId parameter
          */
         taskId: string;
+        /**
+         * Relation direction: out (from taskId), in (to taskId) or both (default)
+         */
+        direction?: 'out' | 'in' | 'both';
+        /**
+         * Only return relations of this type
+         */
+        type?: string;
+        /**
+         * Also include depends edges
+         */
+        includeDependencies?: boolean;
     };
     path?: never;
     query?: never;
@@ -1580,7 +1609,16 @@ export type QuerySessionListResponses = {
 export type QuerySessionListResponse = QuerySessionListResponses[keyof QuerySessionListResponses];
 
 export type QuerySessionShowData = {
-    body?: never;
+    body: {
+        /**
+         * Session id to show
+         */
+        sessionId: string;
+        /**
+         * Set to 'debrief' for the debrief instead of the raw session
+         */
+        include?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/show';
@@ -1664,7 +1702,12 @@ export type QuerySessionContextDriftResponses = {
 export type QuerySessionContextDriftResponse = QuerySessionContextDriftResponses[keyof QuerySessionContextDriftResponses];
 
 export type QuerySessionHandoffShowData = {
-    body?: never;
+    body?: {
+        /**
+         * 'global' or 'epic:<id>'
+         */
+        scope?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/handoff.show';
@@ -1692,7 +1735,32 @@ export type QuerySessionHandoffShowResponses = {
 export type QuerySessionHandoffShowResponse = QuerySessionHandoffShowResponses[keyof QuerySessionHandoffShowResponses];
 
 export type QuerySessionBriefingShowData = {
-    body?: never;
+    body?: {
+        /**
+         * Cap on next tasks
+         */
+        maxNextTasks?: number;
+        /**
+         * Cap on bugs
+         */
+        maxBugs?: number;
+        /**
+         * Cap on blocked tasks
+         */
+        maxBlocked?: number;
+        /**
+         * Cap on epics
+         */
+        maxEpics?: number;
+        /**
+         * Scope filter
+         */
+        scope?: string;
+        /**
+         * Fail on any contract violation
+         */
+        strict?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/briefing.show';
@@ -1720,7 +1788,24 @@ export type QuerySessionBriefingShowResponses = {
 export type QuerySessionBriefingShowResponse = QuerySessionBriefingShowResponses[keyof QuerySessionBriefingShowResponses];
 
 export type QuerySessionFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Filter by status
+         */
+        status?: string;
+        /**
+         * Filter by scope
+         */
+        scope?: string;
+        /**
+         * Match against the session name
+         */
+        query?: string;
+        /**
+         * Maximum sessions to return
+         */
+        limit?: number;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/find';
@@ -2131,9 +2216,37 @@ export type QueryOrchestrateUnblockOpportunitiesResponse = QueryOrchestrateUnblo
 export type QueryMemoryFindData = {
     body: {
         /**
+         * Search text
+         */
+        query: string;
+        /**
+         * Maximum results
+         */
+        limit?: number;
+        /**
+         * Memory tables to search
+         */
+        tables?: Array<string>;
+        /**
+         * Include superseded entries
+         */
+        includeHistory?: boolean;
+        /**
+         * ISO date lower bound
+         */
+        dateStart?: string;
+        /**
+         * ISO date upper bound
+         */
+        dateEnd?: string;
+        /**
          * Filter results to observations produced by the named agent (T418 mental models)
          */
         agent?: string;
+        /**
+         * Lessons only
+         */
+        lessons?: boolean;
     };
     path?: never;
     query?: never;
@@ -2228,7 +2341,24 @@ export type QueryMemoryFetchResponses = {
 export type QueryMemoryFetchResponse = QueryMemoryFetchResponses[keyof QueryMemoryFetchResponses];
 
 export type QueryMemoryDecisionFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Search text
+         */
+        query?: string;
+        /**
+         * Decisions linked to this task
+         */
+        taskId?: string;
+        /**
+         * Maximum results
+         */
+        limit?: number;
+        /**
+         * Include agent-dispatch decisions
+         */
+        includeAgentDispatch?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/memory/decision.find';
@@ -2256,7 +2386,28 @@ export type QueryMemoryDecisionFindResponses = {
 export type QueryMemoryDecisionFindResponse = QueryMemoryDecisionFindResponses[keyof QueryMemoryDecisionFindResponses];
 
 export type QueryMemoryPatternFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Pattern type
+         */
+        type?: string;
+        /**
+         * Pattern impact
+         */
+        impact?: string;
+        /**
+         * Search text
+         */
+        query?: string;
+        /**
+         * Minimum frequency
+         */
+        minFrequency?: number;
+        /**
+         * Maximum results
+         */
+        limit?: number;
+    };
     path?: never;
     query?: never;
     url: '/v1/memory/pattern.find';
@@ -2284,7 +2435,28 @@ export type QueryMemoryPatternFindResponses = {
 export type QueryMemoryPatternFindResponse = QueryMemoryPatternFindResponses[keyof QueryMemoryPatternFindResponses];
 
 export type QueryMemoryLearningFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Search text
+         */
+        query?: string;
+        /**
+         * Minimum confidence
+         */
+        minConfidence?: number;
+        /**
+         * Only actionable learnings
+         */
+        actionableOnly?: boolean;
+        /**
+         * Applicable type
+         */
+        applicableType?: string;
+        /**
+         * Maximum results
+         */
+        limit?: number;
+    };
     path?: never;
     query?: never;
     url: '/v1/memory/learning.find';
@@ -2604,7 +2776,16 @@ export type QueryMemorySearchHybridResponses = {
 export type QueryMemorySearchHybridResponse = QueryMemorySearchHybridResponses[keyof QueryMemorySearchHybridResponses];
 
 export type QueryPipelineStageValidateData = {
-    body?: never;
+    body: {
+        /**
+         * Epic (or task) whose lifecycle is checked
+         */
+        epicId: string;
+        /**
+         * Stage the epic wants to enter (prerequisites are validated)
+         */
+        targetStage: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.validate';
@@ -2632,7 +2813,12 @@ export type QueryPipelineStageValidateResponses = {
 export type QueryPipelineStageValidateResponse = QueryPipelineStageValidateResponses[keyof QueryPipelineStageValidateResponses];
 
 export type QueryPipelineStageStatusData = {
-    body?: never;
+    body: {
+        /**
+         * Epic (or task) whose lifecycle stage status is read
+         */
+        epicId: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.status';
@@ -2660,7 +2846,12 @@ export type QueryPipelineStageStatusResponses = {
 export type QueryPipelineStageStatusResponse = QueryPipelineStageStatusResponses[keyof QueryPipelineStageStatusResponses];
 
 export type QueryPipelineStageHistoryData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task whose stage transition history is read
+         */
+        taskId: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.history';
@@ -2688,7 +2879,20 @@ export type QueryPipelineStageHistoryResponses = {
 export type QueryPipelineStageHistoryResponse = QueryPipelineStageHistoryResponses[keyof QueryPipelineStageHistoryResponses];
 
 export type QueryPipelineStageGuidanceData = {
-    body?: never;
+    body?: {
+        /**
+         * Stage to fetch guidance for; defaults to the epic active stage
+         */
+        stage?: string;
+        /**
+         * Epic whose active stage is used when stage is omitted
+         */
+        epicId?: string;
+        /**
+         * Guidance shape: markdown prompt (default) or json
+         */
+        format?: 'markdown' | 'json';
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.guidance';
@@ -3154,6 +3358,149 @@ export type QueryCheckCoherenceResponses = {
 };
 
 export type QueryCheckCoherenceResponse = QueryCheckCoherenceResponses[keyof QueryCheckCoherenceResponses];
+
+export type QueryCheckReviewPacketData = {
+    body: {
+        /**
+         * PR number
+         */
+        prNumber: number;
+        /**
+         * Task id
+         */
+        taskId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/check/review.packet';
+};
+
+export type QueryCheckReviewPacketResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryCheckReviewPacketResponse = QueryCheckReviewPacketResponses[keyof QueryCheckReviewPacketResponses];
+
+export type QueryCheckReviewCheckData = {
+    body: {
+        /**
+         * PR number
+         */
+        prNumber: number;
+        /**
+         * Task ids, comma-separated
+         */
+        taskIds: string;
+        /**
+         * Only these criteria, comma-separated (default: the PR's Closes: line, else all)
+         */
+        acs?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/check/review.check';
+};
+
+export type QueryCheckReviewCheckResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryCheckReviewCheckResponse = QueryCheckReviewCheckResponses[keyof QueryCheckReviewCheckResponses];
+
+export type MutateCheckReviewVerdictData = {
+    body: {
+        /**
+         * PR number
+         */
+        prNumber: number;
+        /**
+         * Task id
+         */
+        taskId: string;
+        /**
+         * Criterion alias (AC1, AC2, ...)
+         */
+        ac: string;
+        /**
+         * met or unmet
+         */
+        verdict: 'met' | 'unmet';
+        /**
+         * What in the diff does or does not implement it
+         */
+        reason: string;
+        /**
+         * packetSha256 of the packet reviewed (from check.review.packet)
+         */
+        packetSha256: string;
+        /**
+         * With met: the id of the earlier unmet verdict on this head it answers
+         */
+        answers?: string;
+        /**
+         * Record a shadow verdict that never counts toward a merge
+         */
+        shadow?: boolean;
+        /**
+         * The reviewing agent's id. Over cleo-rpc it is the authenticated caller's label and must equal it; omitted, the verdict uses the bound session's own agent handle
+         */
+        agent?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/check/review.verdict';
+};
+
+export type MutateCheckReviewVerdictResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateCheckReviewVerdictResponse = MutateCheckReviewVerdictResponses[keyof MutateCheckReviewVerdictResponses];
 
 export type QueryCheckGateStatusData = {
     body: {
@@ -5383,6 +5730,10 @@ export type MutateTasksReparentData = {
          * taskId parameter
          */
         taskId: string;
+        /**
+         * New parent task ID; omit or null to promote to top level
+         */
+        newParentId?: string;
     };
     path?: never;
     query?: never;
@@ -5649,6 +6000,14 @@ export type MutateTasksRelatesAddData = {
          * type parameter
          */
         type: string;
+        /**
+         * Target task ID of the relation (required by the handler; targetId is a legacy alias)
+         */
+        relatedId?: string;
+        /**
+         * Why the two tasks are related (audit)
+         */
+        reason?: string;
     };
     path?: never;
     query?: never;
@@ -6814,6 +7173,14 @@ export type MutateOrchestrateSpawnExecuteData = {
          * T14046: ref the task branch is created from instead of HEAD; a provisioning failure refuses the spawn
          */
         baseRef?: string;
+        /**
+         * T14805: bypass the lane session cap (orchestrate.maxPerLane) and the load queue; needs overrideReason and is audited
+         */
+        override?: boolean;
+        /**
+         * T14805: why the lane cap and load queue are bypassed (10+ characters)
+         */
+        overrideReason?: string;
     };
     path?: never;
     query?: never;
@@ -8067,7 +8434,24 @@ export type MutateMemoryBackfillRollbackResponses = {
 export type MutateMemoryBackfillRollbackResponse = MutateMemoryBackfillRollbackResponses[keyof MutateMemoryBackfillRollbackResponses];
 
 export type MutatePipelineStageRecordData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Lifecycle stage to record
+         */
+        stage: string;
+        /**
+         * Stage status to record
+         */
+        status: string;
+        /**
+         * Notes for the stage record
+         */
+        notes?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.record';
@@ -8095,7 +8479,20 @@ export type MutatePipelineStageRecordResponses = {
 export type MutatePipelineStageRecordResponse = MutatePipelineStageRecordResponses[keyof MutatePipelineStageRecordResponses];
 
 export type MutatePipelineStageSkipData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Lifecycle stage to skip
+         */
+        stage: string;
+        /**
+         * Why the stage is skipped (audit)
+         */
+        reason: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.skip';
@@ -8123,7 +8520,20 @@ export type MutatePipelineStageSkipResponses = {
 export type MutatePipelineStageSkipResponse = MutatePipelineStageSkipResponses[keyof MutatePipelineStageSkipResponses];
 
 export type MutatePipelineStageResetData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Lifecycle stage to reset
+         */
+        stage: string;
+        /**
+         * Why the stage is reset (audit)
+         */
+        reason: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.reset';
@@ -8151,7 +8561,24 @@ export type MutatePipelineStageResetResponses = {
 export type MutatePipelineStageResetResponse = MutatePipelineStageResetResponses[keyof MutatePipelineStageResetResponses];
 
 export type MutatePipelineStageGatePassData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Name of the stage gate to pass
+         */
+        gateName: string;
+        /**
+         * Agent that performed the gate check (default system)
+         */
+        agent?: string;
+        /**
+         * Notes for the gate pass
+         */
+        notes?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.gate.pass';
@@ -8179,7 +8606,20 @@ export type MutatePipelineStageGatePassResponses = {
 export type MutatePipelineStageGatePassResponse = MutatePipelineStageGatePassResponses[keyof MutatePipelineStageGatePassResponses];
 
 export type MutatePipelineStageGateFailData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Name of the stage gate to fail
+         */
+        gateName: string;
+        /**
+         * Why the gate failed
+         */
+        reason?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.gate.fail';
@@ -8566,7 +9006,60 @@ export type MutateCheckComplianceSyncResponses = {
 export type MutateCheckComplianceSyncResponse = MutateCheckComplianceSyncResponses[keyof MutateCheckComplianceSyncResponses];
 
 export type MutateCheckGateSetData = {
-    body?: never;
+    body: {
+        /**
+         * Task whose verification gates are set
+         */
+        taskId: string;
+        /**
+         * Gate name to set (e.g. implemented, testsPassed, qaPassed)
+         */
+        gate?: string;
+        /**
+         * Gate value (default true)
+         */
+        value?: boolean;
+        /**
+         * Agent recording the gate
+         */
+        agent?: string;
+        /**
+         * Set every gate
+         */
+        all?: boolean;
+        /**
+         * Reset gates to unset
+         */
+        reset?: boolean;
+        /**
+         * Evidence atoms (e.g. commit:<sha>;files:<path>;tool:<name>)
+         */
+        evidence?: string;
+        /**
+         * Session recording the gate
+         */
+        sessionId?: string;
+        /**
+         * Acknowledge evidence reuse across more than 3 tasks in one session
+         */
+        sharedEvidence?: boolean;
+        /**
+         * Serve typed gates from the result cache only; execute none
+         */
+        noRun?: boolean;
+        /**
+         * Execute uncached typed gates during this write (refused over cleo-rpc)
+         */
+        runTyped?: boolean;
+        /**
+         * Run and cache only these comma-separated typed-gate REQ-IDs
+         */
+        req?: string;
+        /**
+         * Record a per-criterion receipt from evidence instead of a gate
+         */
+        criterion?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/check/gate.set';

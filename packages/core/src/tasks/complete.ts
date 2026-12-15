@@ -57,7 +57,7 @@ import {
 } from './ac-coverage-gate.js';
 import { type AcCoverageAccessor, completionCoverageAccessor } from './ac-table.js';
 import { assertCancelledChildrenWaived } from './cancelled-child-waiver.js';
-import { closureWaiversOf } from './closure-waiver.js';
+import { closureWaiversOf, waivedPrOf } from './closure-waiver.js';
 import type { MergedCiOutcome } from './complete-ci.js';
 import { buildRollupEvidence, isCoordinationParent } from './coordination-parent.js';
 import { createAcceptanceEnforcement } from './enforcement.js';
@@ -680,22 +680,42 @@ export async function completeTask(
     // as the plan did, so plan and completion judge the same carrier.
     // T14812: a pr-unverified closure waiver stands in for the PR evidence the task cannot
     // have; merged CI is still read, and red or unfinished CI still refuses below.
-    const prWaiver = closureWaiversOf(task).find((w) => w.gate === 'pr-unverified');
+    const recordedPrWaiver = closureWaiversOf(task).find((w) => w.gate === 'pr-unverified');
+    // T14831: a waiver recorded for one PR covers only that PR, so a waiver on
+    // PR 41 cannot close the task through --pr 42.
+    const prWaiver =
+      recordedPrWaiver &&
+      (options.prNumber === undefined ||
+        recordedPrWaiver.prNumber === undefined ||
+        recordedPrWaiver.prNumber === options.prNumber)
+        ? recordedPrWaiver
+        : undefined;
+    // T14820: the waiver's PR carries the closure when none is named.
+    const closingPr = options.prNumber ?? (prWaiver ? waivedPrOf(task) : undefined);
     const derived =
-      options.prNumber === undefined
+      closingPr === undefined
         ? undefined
         : await (await import('./change-set.js')).deriveTaskChangeSet({
             task,
             storeRoot: completionRoot,
-            prNumber: options.prNumber,
+            prNumber: closingPr,
           });
-    const mergedCi: MergedCiOutcome = await satisfyGatesFromMergedCi(
+    let mergedCi: MergedCiOutcome = await satisfyGatesFromMergedCi(
       task,
       completionRoot,
       requiredGates,
       derived ? { merge: { derived } } : {},
     );
     if (mergedCi.kind === 'skipped') testsPassedStandIn = mergedCi.testsPassedStandIn;
+    // T14831: a pr-unverified waiver stands in for a PR whose required checks were never
+    // found (it merged before CI existed). 'cleo done --pr' judges that PR and refused,
+    // while 'cleo complete' succeeded. The decision uses the structured flag from the
+    // pr/ci validators, never the reason text: every required-check evaluation behind the
+    // refusal (the PR head's and the merge commit's) must be 'missing'. Checks that ran
+    // and failed, and checks still pending, on either side still refuse.
+    if (prWaiver && mergedCi.kind === 'ci-red' && mergedCi.requiredChecksMissing === true) {
+      mergedCi = { kind: 'skipped', testsPassedReason: null, qaPassedReason: null };
+    }
     if (mergedCi.kind === 'wait-for-ci' || mergedCi.kind === 'ci-red') {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(
@@ -1799,6 +1819,26 @@ export interface TaskCompleteEngineOptions {
 }
 
 /**
+ * T14805: end each finished task's worker (its session leases, its lane queue place
+ * and its process group). Best-effort and idempotent: a cleanup failure never undoes
+ * a completion; leases lapse and records are swept. Loaded lazily so the read paths
+ * stay off the worker modules.
+ *
+ * @param projectRoot - The project.
+ * @param taskIds - The finished tasks.
+ */
+async function endFinishedWorkers(projectRoot: string, taskIds: readonly string[]): Promise<void> {
+  try {
+    const { endTaskWorker } = await import('../orchestrate/worker-finish.js');
+    for (const id of taskIds) {
+      await endTaskWorker(id, projectRoot);
+    }
+  } catch {
+    // A cleanup failure never undoes a completion.
+  }
+}
+
+/**
  * Complete a task (set status to done), wrapped in EngineResult.
  *
  * Stamps modified_by + session_id provenance on successful completion
@@ -1847,6 +1887,8 @@ export async function taskComplete(
     // agent recovering from a timed-out complete can confirm state by
     // simply re-running the command.
     if (result.alreadyCompleted) {
+      // T14805: a retry still ends the worker a timed-out run may have left running.
+      await endFinishedWorkers(projectRoot, [taskId]);
       return engineSuccess({
         task: result.task as TaskRecord,
         knowledgeCoverage: result.knowledgeCoverage,
@@ -1885,6 +1927,11 @@ export async function taskComplete(
     } catch {
       // Provenance write failure is non-fatal.
     }
+
+    // T14805: a finished task's worker ends with it: its session leases, its place in the
+    // lane's spawn queue and its process group. Best-effort and idempotent; the completion
+    // already landed. Loaded here so the read paths stay off the worker modules.
+    await endFinishedWorkers(projectRoot, [taskId, ...(result.autoCompleted ?? [])]);
 
     return engineSuccess({
       knowledgeCoverage: result.knowledgeCoverage,

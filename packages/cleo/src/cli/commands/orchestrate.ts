@@ -467,6 +467,15 @@ const spawnCommand = defineCommand({
       description:
         'Skip worktree provisioning for this spawn. The opt-out is logged to the audit log (T1140).',
     },
+    'local-only': {
+      type: 'boolean',
+      description:
+        'T14775: do not tell the worker to run cleo worktree publish; needs --reason and is audited to .cleo/audit/spawn-local-only.jsonl',
+    },
+    reason: {
+      type: 'string',
+      description: 'With --local-only: why this worker never publishes (10+ characters)',
+    },
     'no-install': {
       type: 'boolean',
       description:
@@ -506,6 +515,18 @@ const spawnCommand = defineCommand({
         "T14045: start the task branch from a merge (--no-ff) of each dependency's task/<id> " +
         'branch onto the base (HEAD, or --base), built in a temporary worktree; the primary ' +
         'checkout never moves. A missing or conflicting dependency branch refuses the spawn.',
+    },
+    override: {
+      type: 'boolean',
+      description:
+        'T14805: start the spawn even when the lane already runs its cap of sessions ' +
+        '(orchestrate.maxPerLane, default 2) or the machine load is above ' +
+        'orchestrate.loadQueueThreshold (default 36). Needs --override-reason; audited to ' +
+        '.cleo/audit/spawn-override.jsonl.',
+    },
+    'override-reason': {
+      type: 'string',
+      description: 'T14805: why the lane cap and load queue are bypassed (10+ characters).',
     },
     resume: {
       type: 'boolean',
@@ -553,6 +574,18 @@ const spawnCommand = defineCommand({
         ...(args['lead-mbx'] ? { leadMbx: args['lead-mbx'] } : {}),
         ...(args.base !== undefined ? { baseRef: args.base } : {}),
         ...(args['include-deps'] === true ? { includeDeps: true } : {}),
+        ...(args.override === true
+          ? {
+              override: true,
+              ...(typeof args['override-reason'] === 'string'
+                ? { overrideReason: args['override-reason'] }
+                : {}),
+            }
+          : {}),
+        ...(args['local-only'] === true ? { localOnly: true } : {}),
+        ...(typeof args.reason === 'string' && args.reason !== ''
+          ? { localOnlyReason: args.reason }
+          : {}),
       },
       { command: 'orchestrate' },
     );
@@ -803,6 +836,18 @@ const spawnExecuteCommand = defineCommand({
         'as `orchestrate spawn --base` does. A bad ref or a worktree on another base refuses ' +
         'the spawn; it never falls back to the project root.',
     },
+    override: {
+      type: 'boolean',
+      description:
+        'T14805: start the worker even when the lane already runs its cap of sessions ' +
+        '(orchestrate.maxPerLane, default 2) or the machine load is above ' +
+        'orchestrate.loadQueueThreshold (default 36). Needs --override-reason; audited to ' +
+        '.cleo/audit/spawn-override.jsonl.',
+    },
+    'override-reason': {
+      type: 'string',
+      description: 'T14805: why the lane cap and load queue are bypassed (10+ characters).',
+    },
   },
   async run({ args }) {
     await dispatchFromCli(
@@ -813,6 +858,14 @@ const spawnExecuteCommand = defineCommand({
         taskId: args.taskId,
         ...(args.adapter !== undefined ? { adapterId: args.adapter } : {}),
         ...(args.base !== undefined ? { baseRef: args.base } : {}),
+        ...(args.override === true
+          ? {
+              override: true,
+              ...(typeof args['override-reason'] === 'string'
+                ? { overrideReason: args['override-reason'] }
+                : {}),
+            }
+          : {}),
       },
       { command: 'orchestrate' },
     );

@@ -33,6 +33,7 @@ import { parseReturnMessage } from '../validation/protocol-common.js';
 import {
   type AgentMbxClient,
   createAgentMbxClient,
+  createProjectAgentMbxClient,
   isMbxTimeoutWarning,
   MBX_NAME,
   type SendRetryOptions,
@@ -540,7 +541,7 @@ export async function relayOrcaWorkerReport(
       // the SAME idempotency key (a send that landed is not duplicated); any
       // other answer, including a refusal, is final for this call.
       const sent = await sendWithRetry(
-        client,
+        await createProjectAgentMbxClient(cwd, client),
         {
           as: delivery.mailbox,
           to: delivery.mailbox,

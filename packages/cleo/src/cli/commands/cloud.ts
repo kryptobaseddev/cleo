@@ -11,6 +11,7 @@
  * - `cleo cloud projects show [<id>]` — E14 (default: the current project).
  * - `cleo cloud restore <name>` — a project onto this machine by name, label
  *   or id (T13102).
+ * - `cleo cloud rotate` — rotate this machine's device credential (E8, T14873).
  * - `cleo cloud conflicts [resolve <id>]` — the store's recorded sync
  *   conflicts (T12344 PR-6) with both sides per field (T12997); local, plus
  *   the device-name lookup unless `--offline`.
@@ -27,8 +28,14 @@
  */
 
 import { NEXUS_DEVICE_LIST_STATES } from '@cleocode/contracts/nexus-cloud.js';
+import { pushWarning } from '@cleocode/core/output';
 import { defineCommand } from '../lib/define-cli-command.js';
-import { NEXUS_API_URL_ARG } from '../lib/nexus-account-cli.js';
+import {
+  emitNexusResult,
+  failNexus,
+  NEXUS_API_URL_ARG,
+  nexusApiUrlArg,
+} from '../lib/nexus-account-cli.js';
 import {
   runCloudDevices,
   runCloudProjects,
@@ -46,6 +53,7 @@ import {
   runCloudVault,
   runCloudVerify,
 } from '../lib/nexus-vault-cli.js';
+import { terminalSafe } from '../lib/terminal-safe.js';
 
 const JSON_ARG = { type: 'boolean', description: 'Output as JSON envelope' } as const;
 
@@ -352,6 +360,130 @@ const conflictsSubCommand = defineCommand({
 });
 
 /**
+ * `cleo cloud listen` — serve remote `cleo_*` calls from Cleo Nexus on this host
+ * over AgentMBX (`cleo-rpc/v1`, Unified MCP Hub Phase 1.7).
+ *
+ * @task T14849
+ */
+const listenSubCommand = defineCommand({
+  meta: {
+    name: 'listen',
+    description:
+      'Serve remote cleo_* tool calls from Cleo Nexus on this host: poll the cleo-rpc AgentMBX mailbox, verify Nexus grants and confirm tickets against the relay key set, run each call in a per-caller host session, reply over AgentMBX and ack only after the reply is delivered (at-least-once: a crash before the ack redelivers the request; idempotency and single-use grant caches live in this process only). Accepts only verified mail from cleo-rpc@nexus-<org slug> signed by a published Nexus relay key (or a --signer-key pin); a key-set outage leaves mail unacked and backs off. Runs until SIGINT/SIGTERM (--once: one poll). Needs agentmbx >= 0.5.64.',
+  },
+  args: {
+    org: {
+      type: 'string',
+      description: 'Nexus org id this host serves (default: $CLEO_RPC_ORG_ID).',
+    },
+    project: {
+      type: 'string',
+      description: 'Nexus project id this host serves (default: $CLEO_RPC_PROJECT_ID).',
+    },
+    'org-slug': {
+      type: 'string',
+      description:
+        'Nexus org slug: only requests from cleo-rpc@nexus-<slug> are opened (default: $CLEO_RPC_ORG_SLUG, else --org when it is a slug).',
+    },
+    'signer-key': {
+      type: 'string',
+      description:
+        'Pin the accepted request signer(s): comma-separated AgentMBX sig.key fingerprints or Nexus kids (default: every key in the Nexus relay key set).',
+    },
+    'allow-insecure-localhost': {
+      type: 'boolean',
+      description:
+        'Allow an http:// --api-url on localhost/127.0.0.1/[::1] only, for local development (also $CLEO_CLOUD_ALLOW_INSECURE_LOCALHOST=1). Off by default.',
+    },
+    as: { type: 'string', description: "Host mailbox to serve (default 'cleo-rpc')." },
+    'mbx-cli': {
+      type: 'string',
+      description: 'AgentMBX lease provider for the mailbox (agentmbx --cli).',
+    },
+    'mbx-session': {
+      type: 'string',
+      description: 'AgentMBX lease session for the mailbox (agentmbx --session).',
+    },
+    enrolment: {
+      type: 'string',
+      description:
+        'Relay-direct mode: the Nexus host enrolment id. The listener then talks to relay-cf itself with the host grant_v1 it fetches from Nexus (host request signature) instead of the local AgentMBX daemon; needed where the relay admits CLEO hosts by Nexus grant only. Needs agentmbx >= 0.5.65 (default: $CLEO_RPC_ENROLMENT_ID).',
+    },
+    host: {
+      type: 'string',
+      description: 'Relay-direct: the enrolment host_name (default: $CLEO_RPC_HOST).',
+    },
+    'relay-url': {
+      type: 'string',
+      description:
+        'Relay-direct: relay-cf origin (default: $CLEO_RPC_RELAY_URL, else https://relay.cleocode.dev).',
+    },
+    'relay-project': {
+      type: 'string',
+      description: 'Relay-direct: relay project slug (default: --project).',
+    },
+    'relay-pubkey': {
+      type: 'string',
+      description:
+        "Relay-direct: pin relay-cf's per-project accept key (base64); reply accepts must verify against it. Strongly recommended: without it a reply accept is trusted on TLS alone, and the listener logs a warning.",
+    },
+    'host-key-file': {
+      type: 'string',
+      description:
+        'Relay-direct: the enrolled Ed25519 key, JSON {publicKey, privateKey}, mode 0600 (default: $CLEO_RPC_HOST_KEY_FILE).',
+    },
+    'enc-key-file': {
+      type: 'string',
+      description:
+        'Relay-direct: the enrolled X25519 key, JSON {publicKey, privateKey}, mode 0600 (default: $CLEO_RPC_ENC_KEY_FILE).',
+    },
+    'poll-ms': { type: 'string', description: 'Idle poll interval in ms (default 2000).' },
+    concurrency: { type: 'string', description: 'Calls handled at once, 1-32 (default 4).' },
+    once: { type: 'boolean', description: 'Poll once, handle what is waiting, then exit.' },
+    'api-url': NEXUS_API_URL_ARG,
+    json: JSON_ARG,
+  },
+  async run({ args }) {
+    try {
+      // Lazy: the listener pulls in the MCP gateway, which no other cloud verb needs at startup.
+      const { runCloudListen } = await import('../lib/cleo-rpc-listen-cli.js');
+      const result = await runCloudListen(args as Record<string, unknown>);
+      emitNexusResult(result, 'cleo cloud listen stopped', 'cloud', 'cloud.listen');
+    } catch (err) {
+      failNexus(err, 'cloud.listen');
+    }
+  },
+});
+
+const rotateSubCommand = defineCommand({
+  meta: {
+    name: 'rotate',
+    description:
+      "Rotate this machine's Cleo Nexus device credential (E8): mint a new one locally, store it as pending, send only its hash, then make it current and end the old one's grace window. An interrupted run is resumed by running it again (the pending credential is replayed). Prints only masked previews and the new credential id.",
+  },
+  args: { 'api-url': NEXUS_API_URL_ARG, json: JSON_ARG },
+  async run({ args }) {
+    try {
+      const { rotateNexusDeviceCredential } = await import(
+        /* webpackIgnore: true */ '@cleocode/core/cloud/nexus-rotate.js'
+      );
+      const r = await rotateNexusDeviceCredential({ apiUrl: nexusApiUrlArg(args) });
+      for (const w of r.warnings) {
+        pushWarning({ code: 'W_NEXUS_ROTATE', message: terminalSafe(w) });
+      }
+      emitNexusResult(
+        r,
+        `Rotated the device credential of device ${r.deviceId}: ${r.previousPreview} -> ${r.credentialPreview} (credential ${r.credentialId}${r.resumed ? ', resumed' : ''}${r.previousEnded ? '; the old credential no longer works' : `; the old credential works until ${r.previousValidUntil} at the latest`}).`,
+        'cloud',
+        'cloud.rotate',
+      );
+    } catch (err) {
+      failNexus(err, 'cloud.rotate');
+    }
+  },
+});
+
+/**
  * `cleo cloud` — read-only Cleo Nexus reads.
  *
  * @task T12871
@@ -360,7 +492,7 @@ export const cloudCommand = defineCommand({
   meta: {
     name: 'cloud',
     description:
-      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>].',
+      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX; rotate: rotate the device credential of this machine.',
   },
   subCommands: {
     status: statusSubCommand,
@@ -376,5 +508,7 @@ export const cloudCommand = defineCommand({
     verify: verifyVaultSubCommand,
     vault: vaultSubCommand,
     lease: leaseSubCommand,
+    listen: listenSubCommand,
+    rotate: rotateSubCommand,
   },
 });

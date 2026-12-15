@@ -7,6 +7,9 @@
  * - `verdict <pr> --task <id> --ac ACn --met|--unmet --reason <text> --packet <sha256>`:
  *   record the reviewer's verdict under its own CLEO session, bound to the
  *   PR head. Refused from an author of the task, or when the packet changed.
+ * - `approve <pr> --reason <text> [--task <ids>]` (T14825): the one call to approve a PR in CLEO. Records a
+ *   `met` verdict for every criterion the PR's Closes:/Refs: lines name (or every criterion of the
+ *   `--task` ids) on the current head, under your own session, through the same checks as `verdict`.
  * - `check <pr> --task <ids>`: before merge, each criterion's state on the
  *   current head (met, or missing / unmet / stale with why). Exits 1 on a gap.
  * - `request <pr> --task <ids> --reviewer <agent> [--withdraw --reason <text>]` (T14806): name who must
@@ -23,6 +26,8 @@
  */
 
 import { getProjectRoot } from '@cleocode/core/paths.js';
+import { ensureTaskAuthor } from '@cleocode/core/tasks/auto-author.js';
+import { approvePr } from '@cleocode/core/tasks/review-approve.js';
 import { runReviewDispatch } from '@cleocode/core/tasks/review-dispatch.js';
 import { namedReviewersFor, recordReviewRequest } from '@cleocode/core/tasks/review-request.js';
 import {
@@ -60,6 +65,13 @@ const packetCommand = defineCommand({
   async run({ args }) {
     const pr = prOf(args.pr);
     if (pr === null) return invalid('PR must be a positive number');
+    // T14814 AC5: a task with no author gets one from the PR trailers or the
+    // branch owner. The packet caller is usually the reviewer, so never from it.
+    await ensureTaskAuthor(getProjectRoot(), {
+      taskId: String(args.task),
+      prNumber: pr,
+      trigger: 'review-packet',
+    }).catch(() => undefined);
     cliOutput(await buildReviewPacket(getProjectRoot(), pr, String(args.task)), {
       command: 'review',
       operation: 'review.packet',
@@ -103,7 +115,8 @@ const verdictCommand = defineCommand({
     if ((args.met === true) === (args.unmet === true)) {
       return invalid('Give exactly one of --met or --unmet');
     }
-    const verdict = await recordReviewVerdict(getProjectRoot(), {
+    const root = getProjectRoot();
+    const verdict = await recordReviewVerdict(root, {
       prNumber: pr,
       taskId: String(args.task),
       ac: String(args.ac),
@@ -116,7 +129,7 @@ const verdictCommand = defineCommand({
     // T14817: a counted verdict changes what the PR's cleo/merge-close status says (and, on a
     // merged PR, whether its task can close); refresh both now instead of at the next lazy sweep.
     if (args.shadow !== true)
-      await startMergeSweep(getProjectRoot(), {
+      await startMergeSweep(root, {
         throttled: false,
         command: 'review',
         prNumber: pr,
@@ -125,17 +138,62 @@ const verdictCommand = defineCommand({
   },
 });
 
+const approveCommand = defineCommand({
+  meta: {
+    name: 'approve',
+    description:
+      'Approve a PR in CLEO in one call: a met verdict for every criterion its Closes:/Refs: lines name (or every criterion of --task), on its current head, under your own session; refused from an author of the task',
+  },
+  args: {
+    pr: prArg,
+    task: {
+      type: 'string',
+      description:
+        'Task ids, comma-separated (default: the tasks the PR body names). Approves every criterion of these tasks, including criteria the PR body does not name',
+    },
+    reason: {
+      type: 'string',
+      description: 'What in the diff delivers the criteria (recorded on every verdict)',
+      required: true,
+    },
+  },
+  async run({ args }) {
+    const pr = prOf(args.pr);
+    if (pr === null) return invalid('PR must be a positive number');
+    const taskIds = String(args.task ?? '')
+      .split(',')
+      .map((t) => t.trim())
+      .filter((t) => t !== '');
+    const root = getProjectRoot();
+    const result = await approvePr(root, {
+      prNumber: pr,
+      reason: String(args.reason ?? ''),
+      ...(taskIds.length > 0 ? { taskIds } : {}),
+    });
+    // T14817: approve records counted met verdicts, so it refreshes the PR's cleo/merge-close
+    // status the same way `review verdict` does.
+    if (result.recorded.some((r) => r.acs.length > 0))
+      await startMergeSweep(root, { throttled: false, command: 'review', prNumber: pr });
+    cliOutput(result, { command: 'review', operation: 'review.approve' });
+    if (result.checks.some((c) => c.gaps.length > 0)) process.exitCode = 1;
+  },
+});
+
 const checkCommand = defineCommand({
   meta: {
     name: 'check',
     description:
       "Before merge: each task criterion's review state on the PR's current head (met, or " +
-      'missing / unmet / stale with why); exits 1 when any criterion lacks a met verdict',
+      'missing / unmet / stale with why); exits 1 when a criterion this PR claims (its Closes: line; all, when it lists none) lacks a met verdict, and lists the rest as notClaimed',
   },
   args: {
     pr: prArg,
     task: { type: 'string', description: 'Task ids, comma-separated', required: true },
-    ac: { type: 'string', description: 'Only these criteria, comma-separated (default: all)' },
+    ac: {
+      type: 'string',
+      description:
+        "Only these criteria, comma-separated (default: the PR's Closes: line, else all)",
+    },
   },
   async run({ args }) {
     const pr = prOf(args.pr);
@@ -146,8 +204,9 @@ const checkCommand = defineCommand({
         .map((s) => s.trim())
         .filter((s) => s !== '');
     const acs = typeof args.ac === 'string' ? list(args.ac) : undefined;
+    // T14830: without --ac, only the criteria this PR's Closes: line names are required.
     const checks = await checkPrReviews(getProjectRoot(), pr, list(args.task), {
-      ...(acs !== undefined ? { acs } : {}),
+      ...(acs !== undefined ? { acs } : { claimedFromBody: true }),
     });
     const ready = checks.every((c) => c.gaps.length === 0);
     cliOutput({ prNumber: pr, ready, checks }, { command: 'review', operation: 'review.check' });
@@ -186,6 +245,16 @@ const requestCommand = defineCommand({
       .filter((t) => t !== '');
     if (taskIds.length === 0) return invalid('--task needs at least one task id');
     const root = getProjectRoot();
+    // T14814 AC5: a task with no author gets one before review starts.
+    if (args.withdraw !== true) {
+      for (const taskId of taskIds)
+        await ensureTaskAuthor(root, {
+          taskId,
+          prNumber: pr,
+          trigger: 'review-request',
+          namedReviewer: String(args.reviewer ?? ''),
+        }).catch(() => undefined);
+    }
     try {
       for (const taskId of taskIds)
         await recordReviewRequest(root, {
@@ -198,8 +267,10 @@ const requestCommand = defineCommand({
     } catch (err) {
       return invalid((err as Error).message);
     }
-    // T14817: the named reviewer shows as pending on the PR at once.
-    await startMergeSweep(root, { throttled: false, command: 'review', prNumber: pr });
+    // T14817: the named reviewer shows as pending on the PR at once. T14827: a withdrawal
+    // leaves nothing pending, so it starts no refresh.
+    if (args.withdraw !== true)
+      await startMergeSweep(root, { throttled: false, command: 'review', prNumber: pr });
     cliOutput(
       { prNumber: pr, tasks: taskIds, named: await namedReviewersFor(root, taskIds, pr) },
       { command: 'review', operation: 'review.request' },
@@ -242,6 +313,7 @@ export const reviewCommand = defineCommand({
   subCommands: {
     packet: packetCommand,
     verdict: verdictCommand,
+    approve: approveCommand,
     check: checkCommand,
     request: requestCommand,
     dispatch: dispatchCommand,

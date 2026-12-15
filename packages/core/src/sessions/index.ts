@@ -14,6 +14,7 @@ import type {
   SessionGcParams,
   SessionGcResult,
   SessionListParams,
+  SessionLoadFilter,
   SessionResumeParams,
   SessionScope,
   SessionStartParams,
@@ -139,7 +140,7 @@ export async function startSession(
   params: SessionStartParams,
 ): Promise<Session> {
   const accessor = await getTaskAccessor(projectRoot);
-  const scope = parseScope(params.scope);
+  const scope = parseScope(params.scope?.trim() ? params.scope.trim() : 'global');
   // T14453: only the active rows — the guard needs nothing else.
   const sessions = await accessor.loadSessions({ status: 'active' });
 
@@ -326,7 +327,9 @@ export async function startSession(
  */
 export async function endSession(projectRoot: string, params: SessionEndParams): Promise<Session> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await readSessions(projectRoot, accessor);
+  // T14853: read only the target row. A whole-table read materialises every
+  // session's debrief and handoff blob and exhausted the heap on large stores.
+  const loadById = async (id: string): Promise<Session[]> => accessor.loadSessions({ id });
 
   // T12500: an explicit id, else the CALLER's bound session. The newest
   // active row is never the implicit target — from an unbound terminal it is
@@ -334,11 +337,13 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
   // E_SESSION_UNBOUND (ExitCode.SESSION_UNBOUND).
   let session: Session | undefined;
   if (params.sessionId) {
-    session = sessions.find((s: Session) => s.id === params.sessionId);
+    session = (await loadById(params.sessionId)).find((s: Session) => s.id === params.sessionId);
   } else {
     // Adopters (an agent in a human's tab session) may not end it implicitly.
     const bound = await requireOwnedSessionForEnd(projectRoot);
-    session = bound ? sessions.find((s: Session) => s.id === bound.id) : undefined;
+    session = bound
+      ? (await loadById(bound.id)).find((s: Session) => s.id === bound.id)
+      : undefined;
   }
 
   if (!session) {
@@ -441,6 +446,18 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
     session.notes.push(params.note);
   }
 
+  // T14805: an explicit end stops the session's own worker process group, by the same
+  // checks as a finished task's, before the write below gives its lease back (the lease
+  // is what records the process). Never the caller's own group or ancestors. The raw
+  // status writes (orphan/abandon sweeps, bulk saves in db-helpers) deliberately do not
+  // signal: a session can be marked orphaned while its worker still works.
+  try {
+    const { endSessionWorker } = await import('../orchestrate/worker-finish.js');
+    await endSessionWorker(session.id, projectRoot);
+  } catch {
+    // Best-effort: the lease is given back by the write below either way.
+  }
+
   await accessor.upsertSingleSession(session);
 
   // T13425: free the worktree locks this session holds (never throws).
@@ -503,15 +520,18 @@ export async function sessionStatus(
   // `(projectRoot, params)` Core API surface; the underscore prefix is the
   // documented TypeScript convention for an intentionally-unused parameter
   // required by an API contract (TS6133 honors `_`-prefix exemption).
-  const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await readSessions(projectRoot, accessor);
-
   // T12500: the caller's BOUND session first. Only when unbound does this fall
   // back to the newest active row — acceptable here because every caller is
   // read-only (SDK `sessions.status()`, `status`) or an existence check
   // (session enforcement: "is ANY session active?"). Mutations never use it.
   const bound = (await resolveBoundSession(projectRoot))?.session;
   if (bound?.status === 'active') return bound;
+  // T14853: only the active rows. This runs on EVERY mutation through session
+  // enforcement; the old whole-table read pulled every ended session's
+  // debrief/handoff JSON (780 MB on one store) and aborted `cleo add` with a
+  // V8 OOM (exit 134) before it could report its validation error.
+  const accessor = await getTaskAccessor(projectRoot);
+  const sessions = await accessor.loadSessions({ status: 'active' });
   const active = sessions
     .filter((s: Session) => s.status === 'active')
     // get-active-session-allowed: read-only / existence fallback for an UNBOUND caller (see above)
@@ -532,7 +552,8 @@ export async function resumeSession(
   params: SessionResumeParams,
 ): Promise<Session> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await readSessions(projectRoot, accessor);
+  // T14853: read only the target row (whole-table reads exhausted the heap).
+  const sessions = await accessor.loadSessions({ id: params.sessionId });
 
   const session = sessions.find((s: Session) => s.id === params.sessionId);
   if (!session) {
@@ -563,6 +584,22 @@ export async function resumeSession(
 }
 
 /**
+ * The row limit a session list applies (T14888): undefined (no limit) for an
+ * absent, 0 or non-numeric limit, and at least 1 otherwise. SQLite reads a
+ * negative LIMIT as "no limit", so ?limit=-1 from an HTTP caller used to list
+ * the whole table.
+ *
+ * @param limit - The limit a caller passed.
+ * @returns A whole number of at least 1, or undefined for no limit.
+ * @task T14888
+ */
+export function normalizeSessionListLimit(limit: number | null | undefined): number | undefined {
+  if (typeof limit !== 'number' || Number.isNaN(limit) || limit === 0) return undefined;
+  if (limit === Number.POSITIVE_INFINITY) return undefined;
+  return Math.max(1, Math.floor(limit));
+}
+
+/**
  * List sessions with optional filtering.
  * Normalized Core signature: (projectRoot, params) → Result.
  * @task T1450
@@ -572,20 +609,19 @@ export async function listSessions(
   params: SessionListParams,
 ): Promise<Session[]> {
   const accessor = await getTaskAccessor(projectRoot);
-  let sessions = await readSessions(projectRoot, accessor);
-
-  if (params.status) {
-    sessions = sessions.filter((s: Session) => s.status === params.status);
-  }
-
-  // Sort by start time, most recent first
-  sessions.sort(
-    (a: Session, b: Session) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
+  // T14853/T14860/T14888: narrow, order and limit in SQL. A whole-table read
+  // materialises every session's debrief and handoff JSON and exhausted the
+  // heap on large stores; with a limit only the newest rows are ever read, and
+  // an unlimited read is still ordered by the store (newest first, ties by id
+  // descending), never sorted here.
+  const limit = normalizeSessionListLimit(params.limit);
+  const filter: SessionLoadFilter = {
+    ...(params.status ? { status: params.status as Session['status'] } : {}),
+    newestStarted: limit === undefined ? {} : { limit },
+  };
+  const sessions = (await accessor.loadSessions(filter)).filter(
+    (s: Session) => !params.status || s.status === params.status,
   );
-
-  if (params.limit) {
-    sessions = sessions.slice(0, params.limit);
-  }
 
   // Attach _next progressive disclosure directives to each session
   for (const s of sessions) {
@@ -807,7 +843,8 @@ export async function endStaleSessions(
   opts: EndStaleSessionsOptions = {},
 ): Promise<SessionEndStaleResult> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await readSessions(projectRoot, accessor);
+  // T14853: only active rows can go stale; never read the whole table.
+  const sessions = await accessor.loadSessions({ status: 'active' });
   const now = opts.now ?? Date.now();
   const maxAgeMs = Math.max(params.staleAgeMs, GC_RECENT_ACTIVITY_MS);
   let callerSessionId = opts.callerSessionId;
@@ -995,6 +1032,8 @@ export {
 } from './session-manifest-mirror.js';
 export type { SessionBridgeData, SessionBridgeResult } from './session-memory-bridge.js';
 export { bridgeSessionToMemory } from './session-memory-bridge.js';
+// T14856: session-payload-archive is reached through the '@cleocode/core/sessions/*'
+// subpath, not re-exported here, so CLI startup does not load it (gate 39).
 // Re-export extended session modules (engine-compatible)
 export { showSession } from './session-show.js';
 export type { SessionStatsResult } from './session-stats.js';

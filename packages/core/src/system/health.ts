@@ -254,6 +254,33 @@ export interface DiagnosticsResult {
 }
 
 // SSoT-EXEMPT:engine-migration-T1571
+/**
+ * Count the tasks the store actually serves. Since E6-L1 (T11521) task reads and
+ * writes use tasks_tasks. The legacy bare tasks table is dead for them, but it is
+ * NOT always empty: stores that began as a copy of a pre-consolidation tasks.db
+ * keep stale rows there (cleocode had 117, llmtxt 848). So when tasks_tasks
+ * exists its count alone decides, and the legacy table is read only when
+ * tasks_tasks does not exist. Taking the larger of the two would let stale
+ * legacy rows hide a wiped tasks_tasks (T14858).
+ */
+export function countStoredTasks(db: {
+  prepare(sql: string): { get(...args: unknown[]): unknown };
+}): number {
+  const count = (table: 'tasks_tasks' | 'tasks'): number | null => {
+    const exists = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
+      .get(table) as { name?: string } | undefined;
+    if (!exists?.name) return null;
+    const row = db.prepare('SELECT COUNT(*) as cnt FROM ' + table).get() as
+      | { cnt?: number }
+      | undefined;
+    return row?.cnt ?? 0;
+  };
+  const live = count('tasks_tasks');
+  if (live !== null) return live;
+  return count('tasks') ?? 0;
+}
+
 /** Run system health checks (SQLite-first per ADR-006). */
 export async function getSystemHealth(
   projectRoot: string,
@@ -310,6 +337,9 @@ export async function getSystemHealth(
     checks.push(checkAuditLogAvailability(dbPath));
     const cycles = checkDependencyCycles(dbPath);
     if (cycles) checks.push(cycles);
+    // T14856: flag a bloated store before it aborts a command (read-only).
+    const { storeSizeHealthCheck } = await import('./store-size-check.js');
+    checks.push(await storeSizeHealthCheck(projectRoot));
   }
 
   // T724 safeguard: detect tasks.db wipe — zero tasks but backups exist indicates
@@ -321,15 +351,7 @@ export async function getSystemHealth(
       const tasksDb = new databaseSyncCtor(dbPath, { readOnly: true });
       let taskCount = 0;
       try {
-        const tableExists = tasksDb
-          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'")
-          .get() as { name?: string } | undefined;
-        if (tableExists?.name) {
-          const countRow = tasksDb.prepare('SELECT COUNT(*) as cnt FROM tasks').get() as
-            | { cnt?: number }
-            | undefined;
-          taskCount = countRow?.cnt ?? 0;
-        }
+        taskCount = countStoredTasks(tasksDb);
       } finally {
         tasksDb.close();
       }
@@ -1284,6 +1306,11 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
     } catch {
       // SQLite integrity check is best-effort
     }
+
+    // T14856: flag a bloated store before it aborts a command, with the
+    // reversible archive as the fix.
+    const { checkStoreSize } = await import('./store-size-check.js');
+    checks.push(await checkStoreSize(projectRoot));
   }
 
   const configPath = join(cleoDir, 'config.json');

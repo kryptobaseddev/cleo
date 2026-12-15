@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProviderVerificationInvocation } from '@cleocode/contracts/capabilities';
+import * as safeSignal from '@cleocode/core/resources/safe-signal';
 import * as spawning from '@cleocode/core/resources/spawn-wrapper';
 import { _forceSystemdRunAvailable } from '@cleocode/core/resources/spawn-wrapper';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -18,6 +19,7 @@ vi.mock('node:fs', async (importOriginal) => {
   return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
 });
 vi.mock('@cleocode/core/resources/spawn-wrapper', { spy: true });
+vi.mock('@cleocode/core/resources/safe-signal', { spy: true });
 
 let root: string;
 beforeEach(async () => {
@@ -172,6 +174,38 @@ describe.skipIf(process.platform === 'win32')('bounded external provider observa
     expect(result.deadlineAt).toBe(input.deadlineAt);
     expect(result.elapsedMs).toBeLessThan(1500);
     expect(result.childClosed).toBe(true);
+  });
+
+  it('kills its child group through the shared guard, with a real child pid (T14907)', async () => {
+    const kill = vi.spyOn(safeSignal, 'killProcessGroup');
+    const input = await invocation('setInterval(()=>{},1000);');
+    input.deadlineAt = Date.now() + 150;
+    const result = await runProviderVerification(input);
+    expect(result.outcome).toBe('deadline');
+    expect(kill).toHaveBeenCalledWith(expect.any(Number), 'SIGKILL');
+    const pid = kill.mock.calls[0]?.[0] as number;
+    expect(pid).toBeGreaterThan(1);
+    expect(pid).not.toBe(process.pid);
+  });
+
+  it('reports a refused group kill as a diagnostic instead of signalling (T14907)', async () => {
+    const kill = vi.spyOn(safeSignal, 'killProcessGroup').mockReturnValueOnce(false);
+    const input = await invocation('setInterval(()=>{},1000);');
+    input.deadlineAt = Date.now() + 150;
+    const pending = runProviderVerification(input);
+    let childPid: number | undefined;
+    try {
+      const result = await pending;
+      childPid = kill.mock.calls[0]?.[0];
+      expect(result.diagnostics.join(' ')).toContain('Cleanup signal refused');
+    } finally {
+      // The refused kill left the child running; end it by exact pid.
+      if (childPid && childPid > 1) {
+        try {
+          process.kill(-childPid, 'SIGKILL');
+        } catch {}
+      }
+    }
   });
 
   it('cancels an actually running child and preserves uncertain mutation outcome', async () => {

@@ -250,6 +250,8 @@ export interface ComposeSpawnPayloadOptions {
    * @task T13943
    */
   leadMailbox?: string;
+  /** Mailbox the worker claims, named in its prompt (T14884). Passed through to {@link buildSpawnPrompt}. */
+  workerMailbox?: string;
   /**
    * Glob patterns excluded from the worktree via spawn-clone-exclude filter
    * (T9226). Passed through verbatim to {@link buildSpawnPrompt}.
@@ -257,6 +259,13 @@ export interface ComposeSpawnPayloadOptions {
    * @task T9226
    */
   spawnCloneExclude?: readonly string[];
+  /**
+   * T14775 AC3 - approved `--local-only` opt-out: the prompt tells the worker not to publish
+   * and names the reason. Passed through verbatim to {@link buildSpawnPrompt}.
+   *
+   * @task T14775
+   */
+  localOnly?: { reason: string };
   /**
    * Per-step skill allowlist from a cantbook `agentic` node's `allowed_skills`
    * (T1947 · M4 cantbook done-gate).
@@ -907,6 +916,7 @@ export async function composeSpawnPayload(
     worktreePath: options.worktreePath,
     worktreeBranch: options.worktreeBranch,
     ...(options.leadMailbox ? { leadMailbox: options.leadMailbox } : {}),
+    ...(options.workerMailbox ? { workerMailbox: options.workerMailbox } : {}),
     ...(leadWorkerV1 ? { leadWorkerV1 } : {}),
     dashboardSummary,
     retrievalBundle,
@@ -914,6 +924,7 @@ export async function composeSpawnPayload(
     docAttachments,
     ...(docBudgetChars !== undefined ? { docBudgetChars } : {}),
     spawnCloneExclude: options.spawnCloneExclude,
+    ...(options.localOnly ? { localOnly: options.localOnly } : {}),
   });
 
   // 8. Assemble the traceability envelope. `dedupSavedChars` only counts

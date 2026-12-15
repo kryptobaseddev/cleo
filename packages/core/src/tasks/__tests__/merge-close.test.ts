@@ -1101,6 +1101,47 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
     expect(await mergeRows(id)).toHaveLength(1);
   });
 
+  it('a Refs: binding of a PR does not hide the Closes: line its body is edited to (T14820)', async () => {
+    const id = await seedTask(['first criterion', 'second criterion']);
+    const merged = pr(30, `Refs: ${id} AC1,AC2`);
+    const { deps, calls } = fakeDeps([merged]);
+    const first = await sweepMergedClosures(root, { force: true }, deps);
+    expect(first.bound).toEqual([id]);
+    expect(calls.complete).toHaveLength(0);
+    merged.body = `Closes: ${id} AC1,AC2`;
+    const second = await sweepMergedClosures(root, { force: true }, deps);
+    expect(second.closed).toEqual([id]);
+    expect(calls.complete).toEqual([id]);
+  });
+
+  it('a Refs:-only PR answers already with how to close, and a Refs: rerun binds nothing twice (T14820)', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls } = fakeDeps([pr(31, `Refs: ${id} AC1`)]);
+    await sweepMergedClosures(root, { force: true }, deps);
+    const again = await sweepMergedClosures(root, { force: true }, deps);
+    const outcome = again.prs[0]?.outcomes[0];
+    expect(outcome?.action).toBe('already');
+    expect(outcome?.reason).toMatch(/Refs: lines bind and never close/);
+    expect(outcome?.reason).toContain(`cleo done ${id} --satisfies AC1`);
+    expect(calls.complete).toHaveLength(0);
+    expect(await mergeRows(id)).toHaveLength(1);
+  });
+
+  it('a Closes: line that waits for verdicts is judged again and closes once they are recorded (T14820)', async () => {
+    const id = await seedTask(['only criterion']);
+    const merged = pr(32, `Closes: ${id} AC1`);
+    const { deps, calls } = fakeDeps([merged]);
+    let verdicts: ReviewVerdict[] = [];
+    const sweep = { ...deps, reviewVerdicts: async () => verdicts };
+    const first = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(first.prs[0]?.outcomes[0]?.action).toBe('waiting');
+    expect(await mergeRows(id)).toHaveLength(0);
+    verdicts = [verdict(id, 32, 'AC1', merged.headRefOid, 'met')];
+    const second = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(second.closed).toEqual([id]);
+    expect(calls.complete).toEqual([id]);
+  });
+
   it('a dry run reports the closure and writes, completes and comments nothing', async () => {
     const id = await seedTask(['only criterion']);
     const { deps, calls } = fakeDeps([pr(18, `Closes: ${id} AC1`)]);
@@ -1350,6 +1391,67 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
     expect(cleanedFor).toEqual([[on.id]]);
   });
 
+  it("stops a closed task's worker through endTaskWorkers, never for a Refs: PR (T14805)", async () => {
+    const endedFor: string[][] = [];
+    const endTaskWorkers = async (_root: string, taskIds: string[]) => {
+      endedFor.push(taskIds);
+      return [4242];
+    };
+    const closedId = await seedTask(['only criterion']);
+    const closedRun = fakeDeps([pr(24, `Closes: ${closedId} AC1`)]);
+    const closed = await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...closedRun.deps, endTaskWorkers },
+    );
+    expect(endedFor).toEqual([[closedId]]);
+    expect(closed.hooks?.workersEnded).toEqual([4242]);
+
+    const boundId = await seedTask(['first', 'second']);
+    const boundRun = fakeDeps([pr(25, `Refs: ${boundId} AC1`)]);
+    const bound = await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...boundRun.deps, endTaskWorkers },
+    );
+    expect(bound.bound).toEqual([boundId]);
+    expect(endedFor).toEqual([[closedId]]);
+    expect(bound.hooks?.workersEnded).toBeUndefined();
+  });
+
+  it("stops the closed task's worker before it cleans up its worktree (T14805 follow-up)", async () => {
+    const order: string[] = [];
+    const id = await seedTask(['only criterion']);
+    const { deps } = fakeDeps([pr(26, 'Closes: ' + id + ' AC1')]);
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        endTaskWorkers: async (_root, taskIds) => {
+          order.push('stop:' + taskIds.join(','));
+          return [4343];
+        },
+        canCleanup: () => true,
+        cleanupMerged: async (_root, taskIds) => {
+          order.push('cleanup:' + taskIds.join(','));
+          return {
+            dryRun: false,
+            base: 'origin/main',
+            worktrees: [],
+            localBranches: [],
+            remoteBranches: [],
+            nestedCopies: [],
+            bytesReclaimed: 0,
+          };
+        },
+      },
+    );
+    expect(order).toEqual(['stop:' + id, 'cleanup:' + id]);
+    expect(result.hooks?.workersEnded).toEqual([4343]);
+    expect(result.hooks?.cleanup).toHaveLength(1);
+  });
+
   it('never cleans up after a Refs: PR: its task is still in progress (T14142)', async () => {
     const id = await seedTask(['first', 'second']);
     let called = false;
@@ -1496,6 +1598,43 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     }
   });
 
+  it('a verdict carried from an older head shows in the sweep outcome with both heads and the patch-id (T14908)', async () => {
+    const id = await seedTask(['only criterion']);
+    const merged = pr(36, `Closes: ${id} AC1`);
+    const head = merged.headRefOid ?? '';
+    const old = 'e'.repeat(40);
+    const carried = {
+      ...verdict(id, 36, 'AC1', head, 'met'),
+      carriedFrom: { headSha: old, patchId: 'p'.repeat(40), contentSha256: 'c'.repeat(64) },
+    };
+    const { deps } = fakeDeps([merged]);
+    const asked: Array<{ record?: boolean } | undefined> = [];
+    const result = await sweepMergedClosures(
+      root,
+      { force: true, dryRun: true },
+      {
+        ...deps,
+        reviewVerdicts: async (_s, _t, _p, _h, opts) => {
+          asked.push(opts);
+          return [carried];
+        },
+      },
+    );
+    // A dry run reads carries without writing their audit rows.
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every((o) => o?.record === false)).toBe(true);
+    const outcome = result.prs.flatMap((p) => p.outcomes).find((o) => o.taskId === id);
+    expect(outcome?.carried).toEqual([
+      {
+        ac: 'AC1',
+        verdictId: carried.id,
+        fromHeadSha: old,
+        toHeadSha: head,
+        patchId: 'p'.repeat(40),
+      },
+    ]);
+  });
+
   it("a verdict by the task's own author does not count", async () => {
     const id = await seedTask(['only criterion']);
     const merged = pr(34, `Closes: ${id} AC1`);
@@ -1535,9 +1674,14 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     const id = await seedTask(['only criterion']);
     const merged = pr(35, `Closes: ${id} AC1`);
     const head = merged.headRefOid ?? '';
+    // T14825: a later met from the SAME reviewer now supersedes their own unmet, so review
+    // shopping is the case where the later met comes from a different reviewer.
     const verdicts = [
       verdict(id, 35, 'AC1', head, 'unmet', '2026-10-28T08:00:00Z'),
-      verdict(id, 35, 'AC1', head, 'met', '2026-10-28T09:00:00Z'),
+      {
+        ...verdict(id, 35, 'AC1', head, 'met', '2026-10-28T09:00:00Z'),
+        reviewer: { sessionId: 'ses_other_reviewer', agentId: 'other-reviewer' },
+      },
     ];
     const { deps, calls } = fakeDeps([merged]);
     const result = await sweepMergedClosures(
@@ -1548,6 +1692,23 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     expect(result.closed).toEqual([]);
     expect(waitingOn(result)).toMatch(/does not answer unmet verdict/);
     expect(calls.record).toHaveLength(0);
+  });
+
+  it("the same reviewer's later met supersedes their own unmet and closes (T14825)", async () => {
+    const id = await seedTask(['only criterion']);
+    const merged = pr(36, `Closes: ${id} AC1`);
+    const head = merged.headRefOid ?? '';
+    const verdicts = [
+      verdict(id, 36, 'AC1', head, 'unmet', '2026-10-28T08:00:00Z'),
+      verdict(id, 36, 'AC1', head, 'met', '2026-10-28T09:00:00Z'),
+    ];
+    const { deps } = fakeDeps([merged]);
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...deps, reviewVerdicts: async () => verdicts },
+    );
+    expect(result.closed).toEqual([id]);
   });
 
   it('without the review module nothing closes', async () => {

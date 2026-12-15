@@ -29,7 +29,7 @@ vi.mock('@cleocode/core', () => ({
   getLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
 
-const { buildToolsList, exposedOperations } = await import('../tools-list.js');
+const { buildToolsList, exposedOperations, stdioOperations } = await import('../tools-list.js');
 const { toolNameToOperationKey, operationToToolName } = await import('../tool-naming.js');
 const { callTool } = await import('../server.js');
 
@@ -40,6 +40,99 @@ const LEGACY_TOOL_NAMES = [
   'cleo_sentient_propose_enable',
 ] as const;
 
+/**
+ * Unified MCP Hub Phase 1.6 (§5.1): 6 reads, 3 writes. The 10th exposed op,
+ * approval-gated `tasks.delete`, is cleo-rpc only and never served over stdio.
+ */
+const PHASE_1_6_TASK_TOOL_NAMES = [
+  'cleo_tasks_find',
+  'cleo_tasks_show',
+  'cleo_tasks_list',
+  'cleo_tasks_tree',
+  'cleo_tasks_blockers',
+  'cleo_tasks_next',
+  'cleo_tasks_add',
+  'cleo_tasks_complete',
+  'cleo_tasks_cancel',
+] as const;
+
+/** T14879: PR review plus read-only session, docs and memory views (22 tools; the verdict is the one write). */
+const T14879_TOOL_NAMES = [
+  'cleo_check_review_packet',
+  'cleo_check_review_check',
+  'cleo_check_review_verdict',
+  'cleo_session_status',
+  'cleo_session_list',
+  'cleo_session_show',
+  'cleo_session_find',
+  'cleo_session_handoff_show',
+  'cleo_session_briefing_show',
+  'cleo_docs_list',
+  'cleo_docs_fetch',
+  'cleo_docs_search',
+  'cleo_docs_find',
+  'cleo_docs_status',
+  'cleo_memory_find',
+  'cleo_memory_timeline',
+  'cleo_memory_fetch',
+  'cleo_memory_decision_find',
+  'cleo_memory_pattern_find',
+  'cleo_memory_learning_find',
+  'cleo_memory_recent',
+  'cleo_memory_lessons',
+] as const;
+
+/** Phase 1.6d (T14847): the full task + verification lifecycle (16 tools, none gated). */
+const PHASE_1_6D_TOOL_NAMES = [
+  'cleo_tasks_claim',
+  'cleo_tasks_unclaim',
+  'cleo_tasks_start',
+  'cleo_tasks_stop',
+  'cleo_tasks_update',
+  'cleo_tasks_assignee',
+  'cleo_tasks_plan',
+  'cleo_tasks_current',
+  'cleo_tasks_depends',
+  'cleo_tasks_completion_evaluate',
+  'cleo_check_gate_status',
+  'cleo_check_gate_set',
+  'cleo_check_verify_explain',
+  'cleo_pipeline_stage_status',
+  'cleo_pipeline_stage_gate_pass',
+  'cleo_pipeline_stage_gate_fail',
+] as const;
+
+/**
+ * Phase 1.6f (T14848): planning / structure parity (24 stdio tools). The 25th
+ * op, approval-gated pipeline.stage.reset, is cleo-rpc only.
+ */
+const PHASE_1_6F_TOOL_NAMES = [
+  'cleo_tasks_relates',
+  'cleo_tasks_relates_add',
+  'cleo_tasks_relates_add_batch',
+  'cleo_tasks_relates_remove',
+  'cleo_tasks_deps_validate',
+  'cleo_tasks_deps_tree',
+  'cleo_tasks_saga_create',
+  'cleo_tasks_saga_add',
+  'cleo_tasks_saga_detach',
+  'cleo_tasks_saga_list',
+  'cleo_tasks_saga_members',
+  'cleo_tasks_saga_rollup',
+  'cleo_tasks_req_list',
+  'cleo_tasks_rollup',
+  'cleo_tasks_frontier',
+  'cleo_tasks_label_list',
+  'cleo_tasks_add_batch',
+  'cleo_tasks_reparent',
+  'cleo_tasks_reorder',
+  'cleo_pipeline_stage_validate',
+  'cleo_pipeline_stage_history',
+  'cleo_pipeline_stage_guidance',
+  'cleo_pipeline_stage_record',
+  'cleo_pipeline_stage_skip',
+] as const;
+
 describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
   it('exposes ONLY operations that opt in via mcpExposed: true', () => {
     for (const op of exposedOperations()) {
@@ -47,11 +140,66 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     }
   });
 
-  it('generated tool SET is identical to the legacy standalone adapter (no behavior change)', () => {
+  it('generated tool SET is the sentient trio + 9 Phase 1.6 + 16 Phase 1.6d + 24 Phase 1.6f + 22 T14879 tools (74 tools)', () => {
     const names = buildToolsList()
       .map((t) => t.name)
       .sort();
-    expect(names).toEqual([...LEGACY_TOOL_NAMES].sort());
+    expect(names).toEqual(
+      [
+        ...LEGACY_TOOL_NAMES,
+        ...PHASE_1_6_TASK_TOOL_NAMES,
+        ...PHASE_1_6D_TOOL_NAMES,
+        ...PHASE_1_6F_TOOL_NAMES,
+        ...T14879_TOOL_NAMES,
+      ].sort(),
+    );
+    expect(names).toHaveLength(74);
+  });
+
+  it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {
+    const tools = new Map(buildToolsList().map((t) => [t.name, t]));
+    expect(tools.get('cleo_check_gate_set')?.inputSchema.required).toEqual(['taskId']);
+    expect(Object.keys(tools.get('cleo_check_gate_set')?.inputSchema.properties ?? {})).toEqual(
+      expect.arrayContaining(['taskId', 'gate', 'value', 'evidence', 'all', 'reset', 'criterion']),
+    );
+    for (const name of ['cleo_pipeline_stage_gate_pass', 'cleo_pipeline_stage_gate_fail']) {
+      expect(tools.get(name)?.inputSchema.required).toEqual(['taskId', 'gateName']);
+    }
+    expect(tools.get('cleo_pipeline_stage_gate_fail')?.inputSchema.properties.reason).toBeDefined();
+    expect(tools.get('cleo_pipeline_stage_gate_pass')?.inputSchema.properties.notes).toBeDefined();
+    expect(tools.get('cleo_pipeline_stage_status')?.inputSchema.required).toEqual(['epicId']);
+    expect(tools.get('cleo_tasks_depends')?.inputSchema.properties.direction?.enum).toEqual([
+      'upstream',
+      'downstream',
+      'both',
+    ]);
+  });
+
+  it('tool names are unique and MCP-safe (zero drift between ops and names)', () => {
+    const names = buildToolsList().map((t) => t.name);
+    expect(new Set(names).size).toBe(names.length);
+    for (const n of names) expect(n).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+  });
+
+  it('only tasks.delete and pipeline.stage.reset are approval-gated', () => {
+    const gated = exposedOperations()
+      .filter((op) => op.mcpApprovalRequired === true)
+      .map((op) => operationToToolName(op));
+    expect(gated.sort()).toEqual(['cleo_pipeline_stage_reset', 'cleo_tasks_delete']);
+  });
+
+  it('tools/list never lists an approval-gated op (stdio cannot carry a confirm ticket)', () => {
+    const names = buildToolsList().map((t) => t.name);
+    expect(names).not.toContain('cleo_tasks_delete');
+    for (const op of stdioOperations()) expect(op.mcpApprovalRequired).not.toBe(true);
+    // The registry still exposes it, so cleo-rpc can serve it behind a signed ticket.
+    expect(exposedOperations().map((o) => operationToToolName(o))).toContain('cleo_tasks_delete');
+  });
+
+  it('never exposes secret-bearing entity domains', () => {
+    for (const op of exposedOperations()) {
+      expect(['account', 'provider', 'model', 'profile']).not.toContain(op.domain);
+    }
   });
 
   it('each tool carries a description + an object inputSchema', () => {
@@ -141,6 +289,38 @@ describe('R3-T4 MCP tools/call — gateway routing', () => {
     await callTool(handler, 'cleo_sentient_propose_enable', {});
     expect(calls[0].gateway).toBe('mutate');
     expect(calls[0].operation).toBe('propose.enable');
+  });
+
+  it('refuses an approval-gated tool over stdio and never reaches the gateway', async () => {
+    const { handler, calls } = fakeHandler();
+    const result = await callTool(handler, 'cleo_tasks_delete', {
+      taskId: 'T1',
+      force: true,
+      cascade: true,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('requires approval');
+    expect(result.content[0].text).toContain('cleo_tasks_delete');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('every approval-gated exposed op is refused by callTool', async () => {
+    const { handler, calls } = fakeHandler();
+    const gated = exposedOperations().filter((op) => op.mcpApprovalRequired === true);
+    expect(gated.length).toBeGreaterThan(0);
+    for (const op of gated) {
+      const result = await callTool(handler, operationToToolName(op), {});
+      expect(result.isError).toBe(true);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('still routes a non-gated Phase 1.6 write over stdio', async () => {
+    const { handler, calls } = fakeHandler();
+    const result = await callTool(handler, 'cleo_tasks_cancel', { taskId: 'T1' });
+    expect(result.isError).toBeUndefined();
+    expect(calls).toHaveLength(1);
+    expect(calls[0].operation).toBe('cancel');
   });
 
   it('renders an unknown tool as an MCP error result (no process.exit)', async () => {

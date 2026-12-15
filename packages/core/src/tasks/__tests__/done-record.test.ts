@@ -28,6 +28,7 @@ import { resetDbState } from '../../store/sqlite.js';
 import { validateGateVerify } from '../../validation/engine-ops.js';
 import { addTask } from '../add.js';
 import type { ChangeSetDeps } from '../change-set.js';
+import { recordClosureWaiver, waivedPrOf } from '../closure-waiver.js';
 import { completeTask } from '../complete.js';
 import { deriveTaskEvidence } from '../done-plan.js';
 import {
@@ -669,7 +670,7 @@ describe('the tool tree must contain the change (T12625 review HIGH)', () => {
     expect(details.next.command).toContain(`switch --detach ${second}`);
   });
 
-  it('T13429: a merge commit this checkout has not fetched: the remedy fetches first', async () => {
+  it('T13429/T14850: a merge commit this checkout has not fetched: cleo done fetches it first, and the remedy only switches', async () => {
     const id = await seedTask(['Change src/a.ts to return 2']);
     commitOnTaskBranch(id);
     git(root, ['push', '-q', 'origin', `task/${id}`]);
@@ -725,10 +726,13 @@ describe('the tool tree must contain the change (T12625 review HIGH)', () => {
       if (r.success) return;
       const details = r.error.details as DoneBlockedDetails;
       expect(details.blocker, r.error.message).toBe('checkout-required');
+      // T14850: the merge commit was fetched by cleo done itself, so the remedy no longer fetches.
+      expect(git(root, ['cat-file', '-t', merge])).toBe('commit');
+      expect(details.next.command).not.toContain('fetch origin');
       expect(details.next.command).toMatch(
-        new RegExp(`fetch origin && git -C .* switch --detach ${merge} && cleo done ${id}`),
+        new RegExp(`^git -C .* switch --detach ${merge} && cleo done ${id}`),
       );
-      expect(r.error.message).toMatch(/not fetched into this checkout yet/);
+      expect(r.error.message).not.toMatch(/not fetched into this checkout yet/);
     } finally {
       rmSync(other, { recursive: true, force: true });
     }
@@ -1635,5 +1639,98 @@ describe('batch close: several tasks shipped by one PR (T12628)', () => {
     expect(stored?.atoms.find((a) => a.kind === 'commit')).toMatchObject({ sha: c2 });
     const lines = gatesJsonl().trim().split('\n');
     expect(lines).toHaveLength(2);
+  });
+});
+
+describe('a closure waiver on a task two merged PRs cite (T14821; VidaPeps T242, T660, T741)', () => {
+  /** Two merged PRs that cite the task from branches it does not own; the first fails provenance. */
+  function twoPrDeps(id: string): ChangeSetDeps {
+    return {
+      ...deps,
+      listMergedPrs: async () => ({
+        ok: true,
+        prs: [
+          { number: 41, title: id + ': first half (#41)', body: '', headRefName: 'feat/first' },
+          { number: 42, title: id + ': second half (#42)', body: '', headRefName: 'feat/second' },
+        ],
+      }),
+      viewPr: async (n) => ({
+        number: n,
+        title: id,
+        headRefName: '',
+        baseRefName: 'main',
+        state: 'MERGED',
+        mergedAt: '2026-09-28T00:00:00Z',
+        headRefOid: null,
+        mergeCommitSha: null,
+      }),
+      findPrByHead: async () => null,
+      resolvePr: async (n) => ({
+        ok: false as const,
+        reason:
+          'Cannot accept pr atom for PR #' + n + ' — required gates were not found on this PR.',
+        codeName: 'E_EVIDENCE_TESTS_FAILED',
+      }),
+    };
+  }
+
+  it('is pr-ambiguous until --pr is named; the waiver keeps that PR and the plan then ends in cleo done --pr', async () => {
+    const id = await seedTask(
+      ['Change src/a.ts to return 2'],
+      'Pre-Actions task split over two PRs',
+    );
+    const prDeps = twoPrDeps(id);
+    const plan = (prNumber?: number) =>
+      deriveTaskEvidence(id, {
+        projectRoot: root,
+        cwd: root,
+        deps: prDeps,
+        satisfies: 'all',
+        ...(prNumber !== undefined ? { prNumber } : {}),
+      });
+    // The blockers are the real plan's, not a list handed to the waiver.
+    const blockersOf = async (prNumber?: number) =>
+      (await plan(prNumber)).blockers.map((b) => b.code);
+
+    expect(await blockersOf()).toContain('pr-ambiguous');
+    expect(await blockersOf(41)).toContain('pr-unverified');
+
+    // Without --pr the waiver is refused: the plan has no pr-unverified blocker to waive.
+    await expect(
+      recordClosureWaiver(
+        {
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'Keaton',
+          reason: 'x'.repeat(30),
+          blockerCodes: blockersOf,
+        },
+        root,
+        env.accessor,
+      ),
+    ).rejects.toMatchObject({ message: expect.stringContaining('pr-ambiguous') });
+
+    const { waiver } = await recordClosureWaiver(
+      {
+        taskId: id,
+        gate: 'pr-unverified',
+        approvedBy: 'Keaton',
+        reason: 'merged before CI existed; the owner confirmed PR 41 shipped it',
+        prNumber: 41,
+        blockerCodes: blockersOf,
+      },
+      root,
+      env.accessor,
+    );
+    expect(waiver.prNumber).toBe(41);
+    expect(waivedPrOf((await env.accessor.loadSingleTask(id))!)).toBe(41);
+
+    // Planned with no --pr, the plan judges through the waiver's PR and no longer blocks.
+    await cacheTestResult(root);
+    const after = await plan();
+    expect(after.blockers.map((b) => b.code)).not.toContain('pr-ambiguous');
+    expect(after.blockers.map((b) => b.code)).not.toContain('pr-unverified');
+    expect(after.commands.at(-1)).toBe('cleo done ' + id + ' --pr 41');
+    expect(after.commands.some((c) => c === 'cleo complete ' + id)).toBe(false);
   });
 });

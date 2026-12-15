@@ -3,15 +3,24 @@
  *
  * @task T14817
  */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const startMergeSweep = vi.fn(async () => ({ started: true as const }));
 const recordReviewVerdict = vi.fn(async () => ({ id: 'v1' }));
 const recordReviewRequest = vi.fn(async () => undefined);
 const cliOutput = vi.fn();
+const state = vi.hoisted(() => ({ root: '/proj', rootCalls: 0 }));
 
 vi.mock('../../merge-sweep-spawn.js', () => ({ startMergeSweep }));
-vi.mock('@cleocode/core/paths.js', () => ({ getProjectRoot: () => '/proj' }));
+vi.mock('@cleocode/core/paths.js', () => ({
+  getProjectRoot: () => {
+    state.rootCalls += 1;
+    return state.root;
+  },
+}));
 vi.mock('@cleocode/core/tasks/review-dispatch.js', () => ({ runReviewDispatch: vi.fn() }));
 vi.mock('@cleocode/core/tasks/review-request.js', () => ({
   recordReviewRequest,
@@ -38,6 +47,8 @@ describe('review verdict and request refresh their own PR (T14817)', () => {
     recordReviewVerdict.mockClear();
     recordReviewRequest.mockClear();
     cliOutput.mockClear();
+    state.root = '/proj';
+    state.rootCalls = 0;
   });
 
   const verdictArgs = {
@@ -59,16 +70,66 @@ describe('review verdict and request refresh their own PR (T14817)', () => {
     });
   });
 
-  it('with no gh credentials the refresh does not start and the verdict is still recorded and printed', async () => {
-    startMergeSweep.mockResolvedValueOnce({ started: false, reason: 'no gh credentials' } as never);
-    await (await sub('verdict'))({ args: verdictArgs });
-    expect(recordReviewVerdict).toHaveBeenCalledTimes(1);
-    expect(cliOutput).toHaveBeenCalledWith(
-      { id: 'v1' },
-      { command: 'review', operation: 'review.verdict' },
-    );
+  it('with no gh credentials the real sweep start declines and the verdict is still recorded and printed (T14827)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'review-nocreds-'));
+    const home = mkdtempSync(join(tmpdir(), 'review-nogh-'));
+    try {
+      mkdirSync(join(root, '.cleo'), { recursive: true });
+      writeFileSync(
+        join(root, '.cleo', 'project-context.json'),
+        JSON.stringify({ evidence: { ciSatisfies: true } }),
+      );
+      state.root = root;
+      const actual = await vi.importActual<typeof import('../../merge-sweep-spawn.js')>(
+        '../../merge-sweep-spawn.js',
+      );
+      const spawned: string[][] = [];
+      let result: unknown;
+      startMergeSweep.mockImplementationOnce((async (r: string, o: object) => {
+        result = await actual.startMergeSweep(r, {
+          ...(o as { throttled: boolean; command: string }),
+          deps: {
+            spawnChild: (args: string[]) => void spawned.push(args),
+            env: { GH_CONFIG_DIR: home },
+            cwd: root,
+            execPath: 'node',
+            script: '/cli/index.js',
+          },
+        });
+        return result;
+      }) as never);
+      await (await sub('verdict'))({ args: verdictArgs });
+      expect(result).toEqual({ started: false, reason: 'sweeps are off here' });
+      expect(spawned).toEqual([]);
+      expect(recordReviewVerdict).toHaveBeenCalledTimes(1);
+      expect(cliOutput).toHaveBeenCalledWith(
+        { id: 'v1' },
+        { command: 'review', operation: 'review.verdict' },
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
+  it('a verdict reads the project root once and reuses it (T14827)', async () => {
+    await (await sub('verdict'))({ args: verdictArgs });
+    expect(state.rootCalls).toBe(1);
+  });
+
+  it('withdrawing a reviewer starts no refresh; naming one still does (T14827)', async () => {
+    await (await sub('request'))({
+      args: {
+        pr: '3091',
+        task: 'T1',
+        reviewer: 'axiom-dev',
+        withdraw: true,
+        reason: 'wrong person',
+      },
+    });
+    expect(recordReviewRequest).toHaveBeenCalledTimes(1);
+    expect(startMergeSweep).not.toHaveBeenCalled();
+  });
   it('a shadow verdict never refreshes anything', async () => {
     await (await sub('verdict'))({ args: { ...verdictArgs, shadow: true } });
     expect(recordReviewVerdict).toHaveBeenCalledTimes(1);

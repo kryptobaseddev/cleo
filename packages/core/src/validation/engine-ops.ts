@@ -859,7 +859,13 @@ export async function validateGateVerify(
             ...(params.preview ? { readOnly: true } : {}),
           });
           if (!check.ok) {
-            return engineError(check.codeName, check.reason, { fix: `cleo done ${taskId} --plan` });
+            return engineError(check.codeName, check.reason, {
+              fix: `cleo done ${taskId} --plan`,
+              // T14831: carry the structured required-check statuses to cleo complete.
+              ...('checksStatus' in check && check.checksStatus
+                ? { details: { checksStatus: check.checksStatus } }
+                : {}),
+            });
           }
           atoms.push(check.atom);
         }
@@ -974,6 +980,10 @@ export async function validateGateVerify(
             if (!check.ok) {
               return engineError(check.codeName, check.reason, {
                 fix: `cleo done ${taskId} --plan`,
+                // T14831: carry the structured required-check statuses to cleo complete.
+                ...('checksStatus' in check && check.checksStatus
+                  ? { details: { checksStatus: check.checksStatus } }
+                  : {}),
               });
             }
             overrideAtoms.push(check.atom);

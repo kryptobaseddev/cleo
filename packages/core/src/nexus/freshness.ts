@@ -14,6 +14,7 @@
  * @module nexus/freshness
  */
 
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -22,6 +23,8 @@ import { getHeapStatistics } from 'node:v8';
 import type {
   GraphIndexFreshness,
   NexusAnswerFreshness,
+  NexusBackgroundRefresh,
+  NexusStaleAnswer,
   ParserExecutionPort,
 } from '@cleocode/contracts';
 import { PARSER_WORKER_HEAP_MAX_MB } from '@cleocode/contracts/code-symbol.js';
@@ -46,10 +49,10 @@ import {
   envSwitch,
   measureAgainstBase,
   missingIndexedPaths,
-  NEXUS_ALLOW_STALE_ENV,
   type NexusStalePolicy,
+  readNexusStalePolicy,
 } from './index-health.js';
-import { releasePidLock, takePidLock } from './pid-lock.js';
+import { pidLockHolder, releasePidLock, takePidLock } from './pid-lock.js';
 
 export {
   DEFAULT_MAX_COMMITS_BEHIND,
@@ -146,6 +149,12 @@ export interface NexusAutoRefreshPolicy {
    * however few files it parses (T14019). @defaultValue {@link ADMISSION_GRAPH_FILES}
    */
   admissionGraphFiles?: number;
+  /**
+   * Commits behind the checked-out HEAD past which the index is refreshed even
+   * when no file differs, and even with no recorded cost (T14868); read from
+   * `nexus.freshness.maxCommitsBehind` when omitted.
+   */
+  maxCommitsBehind?: number;
 }
 
 /** Largest factor a recorded run's whole-graph cost is scaled up by (T14014). */
@@ -388,6 +397,7 @@ export function answerFreshness(freshness: GraphIndexFreshness): NexusAnswerFres
     missingFileCount: freshness.missingFileCount ?? null,
     missingPaths: freshness.missingPaths ?? [],
     communitiesSkipped: freshness.communitiesSkipped ?? null,
+    ...(freshness.staleAnswer ? { staleAnswer: freshness.staleAnswer } : {}),
   };
 }
 
@@ -428,24 +438,36 @@ export function staleIndexRefusal(
   options: { targetMissing?: boolean; projectRoot?: string } = {},
 ): NexusStaleRefusal | null {
   if (policy.allowStale) return null;
-  // Judged against what is checked out: a reindex here clears it on any branch
-  // or worktree. Distance to the base branch is reported, never refused on.
-  const behind = freshness.commitsBehindHead ?? null;
-  const tooFar = behind !== null && behind > policy.maxCommitsBehind;
-  const staleHere = freshness.status === 'stale' || (behind !== null && behind > 0);
-  if (!tooFar && !(options.targetMissing && staleHere)) return null;
-  const reason = tooFar
-    ? `The index is ${behind} commit(s) behind the checked-out HEAD (more than nexus.freshness.maxCommitsBehind = ${policy.maxCommitsBehind})`
-    : `The symbol is missing from an index that is stale for this checkout (${behind ?? 0} commit(s) behind HEAD, ${freshness.staleFileCount} changed file(s)); it may exist in code the index has not seen`;
+  const reason = staleReason(freshness, policy.maxCommitsBehind, options.targetMissing === true);
+  if (reason === null) return null;
   const reindex = options.projectRoot
     ? `${NEXUS_REFRESH_COMMAND} ${JSON.stringify(options.projectRoot)}`
     : NEXUS_REFRESH_COMMAND;
   return {
     code: 'E_NEXUS_INDEX_STALE',
     message: `${reason}; this answer would describe code that has changed.`,
-    fix: `${reindex} (then repeat the query); to accept the stale answer, pass --allow-stale (nexus impact, nexus context) or set ${NEXUS_ALLOW_STALE_ENV}=1`,
+    fix: `${reindex} (then repeat the query); or drop --require-fresh to answer from the stale index with a warning while a background refresh runs`,
     details: { ...answerFreshness(freshness), maxCommitsBehind: policy.maxCommitsBehind },
   };
+}
+
+/**
+ * Why the stale policy refuses an answer, or `null` when it may stand.
+ * Judged against what is checked out: a reindex here clears it on any branch
+ * or worktree. Distance to the base branch is reported, never refused on.
+ */
+function staleReason(
+  freshness: GraphIndexFreshness,
+  maxCommitsBehind: number,
+  targetMissing: boolean,
+): string | null {
+  const behind = freshness.commitsBehindHead ?? null;
+  const tooFar = behind !== null && behind > maxCommitsBehind;
+  const staleHere = freshness.status === 'stale' || (behind !== null && behind > 0);
+  if (!tooFar && !(targetMissing && staleHere)) return null;
+  return tooFar
+    ? `The index is ${behind} commit(s) behind the checked-out HEAD (more than nexus.freshness.maxCommitsBehind = ${maxCommitsBehind})`
+    : `The symbol is missing from an index that is stale for this checkout (${behind ?? 0} commit(s) behind HEAD, ${freshness.staleFileCount} changed file(s)); it may exist in code the index has not seen`;
 }
 
 /**
@@ -763,7 +785,17 @@ const admitRefresh: NexusRefreshAdmitter = async (projectRoot, indexedFiles) => 
  * @param projectRoot - Project whose graph is about to be queried.
  * @param policy - Explicit policy; read from config when omitted.
  * @param runRefresh - Runs the refresh; a heap-bounded worker unless supplied (T13537).
+ * An index more than `maxCommitsBehind` commits behind the checked-out HEAD
+ * (or a caller passing `force`, e.g. after a target was missing from a stale
+ * index) is refreshed even when no file differs and even with no recorded
+ * cost: the run is still bounded by `budgetMs`, and every other guard above
+ * applies (T14868).
+ *
+ * @param projectRoot - Project whose graph is about to be queried.
+ * @param policy - Explicit policy; read from config when omitted.
+ * @param runRefresh - Runs the refresh; a heap-bounded worker unless supplied (T13537).
  * @param admitter - Admits a heavy refresh; `cleo run` admission unless supplied.
+ * @param options - `force`: refresh a stale index even with no recorded cost (T14868).
  * @returns Freshness of the index as it stands after any refresh, with its stale set.
  */
 export async function ensureNexusIndexFresh(
@@ -771,11 +803,23 @@ export async function ensureNexusIndexFresh(
   policy?: NexusAutoRefreshPolicy,
   runRefresh: NexusRefreshRunner = runRefreshInChild,
   admitter: NexusRefreshAdmitter = admitRefresh,
+  options: { force?: boolean } = {},
 ): Promise<NexusFreshnessAssessment> {
   const initial = await assessWithStaleSet(projectRoot);
   const before = initial.freshness;
-  if (before.status !== 'stale') return initial;
+  if (before.status === 'unknown') return initial;
+  // T14868: an index too far behind HEAD needs a refresh even when no file
+  // differs (commits that touched no indexed file still move the revision).
+  const behind = before.commitsBehindHead ?? 0;
+  if (before.status !== 'stale' && behind === 0) return initial;
   const effective = policy ?? (await readNexusAutoRefreshPolicy(projectRoot));
+  const tooFar =
+    behind >
+    (effective.maxCommitsBehind ?? (await readNexusStalePolicy(projectRoot)).maxCommitsBehind);
+  if (before.status !== 'stale' && !tooFar) return initial;
+  const forced = tooFar || options.force === true;
+  // Nothing to parse: the run only re-verifies hashes and records the revision.
+  const unchanged = before.staleFileCount === 0;
   const skip = (reason: string, cooldownUntil?: string): NexusFreshnessAssessment => ({
     staleFiles: initial.staleFiles,
     ...(initial.refreshPlan ? { refreshPlan: initial.refreshPlan } : {}),
@@ -800,12 +844,13 @@ export async function ensureNexusIndexFresh(
   const plan = initial.refreshPlan;
   const estimate = plan?.estimateMs ?? null;
   // T13523: with no comparable recorded cost there is no bound on the run, so
-  // do not start one.
-  if (estimate === null)
+  // do not start one — unless the index is too far behind to answer from
+  // (T14868): the child run is cancelled at `budgetMs` either way.
+  if (estimate === null && !forced && !unchanged)
     return skip(
       `no previous analysis cost recorded (or the repository has grown more than ${MAX_COST_SCALE}x since), so the refresh cannot be bounded; answered from the stale index (run ${NEXUS_REFRESH_COMMAND} to refresh and record one)`,
     );
-  if (estimate > effective.budgetMs)
+  if (estimate !== null && !unchanged && estimate > effective.budgetMs)
     return skip(
       `estimated refresh ${Math.round(estimate / 1000)}s exceeds nexus.autoRefresh.budgetMs = ` +
         `${effective.budgetMs}; answered from the stale index`,
@@ -824,9 +869,10 @@ export async function ensureNexusIndexFresh(
     // T14019: the whole-graph phases make a large graph heavy even for one file.
     const largeGraph = before.fileCount > (effective.admissionGraphFiles ?? ADMISSION_GRAPH_FILES);
     const heavy =
-      largeGraph ||
-      toParse > ADMISSION_FREE_PARSE_FILES ||
-      (before.fileCount > 0 && toParse / before.fileCount > ADMISSION_FREE_PARSE_RATIO);
+      !unchanged &&
+      (largeGraph ||
+        toParse > ADMISSION_FREE_PARSE_FILES ||
+        (before.fileCount > 0 && toParse / before.fileCount > ADMISSION_FREE_PARSE_RATIO));
     if (heavy) {
       const admitted = await admitter(projectRoot, before.fileCount);
       if ('refused' in admitted)
@@ -945,17 +991,21 @@ const NO_REFRESH_POLICY: NexusAutoRefreshPolicy = {
  * reason, so it neither blocks the query nor is ever mistaken for fresh.
  *
  * @param projectRoot - Project whose graph is about to be queried.
- * @param options - `refresh: false` (`--no-refresh`) skips any inline refresh.
+ * @param options - `refresh: false` (`--no-refresh`) skips any inline refresh;
+ *   `force` refreshes a stale index even with no recorded cost (T14868).
  * @returns The assessment to judge the answer against.
  */
 export async function assessNexusFreshnessForQuery(
   projectRoot: string,
-  options: { refresh?: boolean } = {},
+  options: { refresh?: boolean; force?: boolean } = {},
 ): Promise<NexusFreshnessAssessment> {
   try {
     return await ensureNexusIndexFresh(
       projectRoot,
       options.refresh === false ? NO_REFRESH_POLICY : undefined,
+      runRefreshInChild,
+      admitRefresh,
+      { force: options.force === true },
     );
   } catch (error) {
     return {
@@ -974,6 +1024,255 @@ export async function assessNexusFreshnessForQuery(
       },
     };
   }
+}
+
+/** Marker under `.cleo/` holding the pid of the background refresh a query started (T14868). */
+export const BACKGROUND_REFRESH_LOCK_FILE = 'nexus-background-refresh.lock';
+
+/** Starts the detached refresh process; its pid, or `undefined` when it could not start. */
+export type NexusBackgroundSpawner = (projectRoot: string) => number | undefined;
+
+/**
+ * The production spawner: `cleo nexus auto-reindex` in the project, detached
+ * with stdio ignored, so the query never waits for it. That command is the
+ * single-flight, lowest-priority incremental reindex the git hooks start
+ * (T12349): it takes `nexus-reindex.lock` and asks `cleo run` admission
+ * without queueing.
+ */
+const spawnAutoReindex: NexusBackgroundSpawner = (projectRoot) => {
+  const child = spawn('cleo', ['nexus', 'auto-reindex'], {
+    cwd: projectRoot,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  // A failed start (ENOENT) is reported asynchronously; `pid` is already unset.
+  child.on('error', () => undefined);
+  child.unref();
+  return child.pid;
+};
+
+/**
+ * Start one detached background refresh of the project's index, so the next
+ * query answers from a fresh one (T14868). Single-flight: nothing starts while
+ * a refresh this function started, or a git-hook reindex, is alive. Never
+ * throws and never waits for the refresh.
+ *
+ * @param projectRoot - Project whose index is refreshed.
+ * @param spawner - Starts the process; `cleo nexus auto-reindex` unless supplied.
+ * @returns Whether one was started, its pid, and why (or why not).
+ * @example
+ * ```ts
+ * const { started, reason } = await startBackgroundNexusRefresh(root);
+ * ```
+ */
+export async function startBackgroundNexusRefresh(
+  projectRoot: string,
+  spawner: NexusBackgroundSpawner = spawnAutoReindex,
+): Promise<NexusBackgroundRefresh> {
+  try {
+    const cleoDir = getCleoDirAbsolute(projectRoot);
+    mkdirSync(cleoDir, { recursive: true });
+    const { REINDEX_ON_MERGE_LOCK_FILE } = await import('./reindex-on-merge.js');
+    const reindexing = pidLockHolder(join(cleoDir, REINDEX_ON_MERGE_LOCK_FILE));
+    if (reindexing !== null)
+      return {
+        started: false,
+        reason: `a background reindex is already running (pid ${reindexing})`,
+      };
+    const marker = join(cleoDir, BACKGROUND_REFRESH_LOCK_FILE);
+    const holder = takePidLock(marker);
+    if (holder !== null)
+      return {
+        started: false,
+        reason: `a background refresh is already running${holder > 0 ? ` (pid ${holder})` : ''}`,
+      };
+    let pid: number | undefined;
+    try {
+      pid = spawner(projectRoot);
+    } catch (error) {
+      releasePidLock(marker);
+      throw error;
+    }
+    if (pid === undefined) {
+      releasePidLock(marker);
+      return { started: false, reason: 'cleo nexus auto-reindex could not be started' };
+    }
+    // Hand the marker to the child: it stays held while the refresh runs.
+    writeFileSync(marker, String(pid));
+    return {
+      started: true,
+      pid,
+      reason: 'started cleo nexus auto-reindex (incremental, admitted at the lowest priority)',
+    };
+  } catch (error) {
+    return {
+      started: false,
+      reason: `the background refresh could not be started: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+/** A target missing from a stale index, after the refresh attempt (T14868). */
+export interface NexusStaleNotFound {
+  /** Stable error code. */
+  code: 'E_NOT_FOUND';
+  /** Says the index is stale and whether a background refresh is running. */
+  message: string;
+  /** What to do next. */
+  fix: string;
+  /** Retrying after the background refresh may find the target. */
+  retryable: true;
+  /** The freshness facts, with the stale-answer block. */
+  details: NexusAnswerFreshness & { maxCommitsBehind: number };
+}
+
+/** What {@link answerFromNexusIndex} decided (T14868). */
+export type NexusIndexAnswer<T> =
+  | { kind: 'answer'; answer: T; assessment: NexusFreshnessAssessment }
+  | { kind: 'refused'; refusal: NexusStaleRefusal }
+  | {
+      kind: 'missing';
+      answer: T;
+      notFound: NexusStaleNotFound;
+      assessment: NexusFreshnessAssessment;
+    };
+
+/** One graph query to answer under the stale policy (T14868). */
+export interface NexusIndexAnswerRequest<T> {
+  /** Project whose graph answers. */
+  projectRoot: string;
+  /** Threshold and `allowStale` (`--allow-stale`, {@link NEXUS_ALLOW_STALE_ENV}). */
+  policy: NexusStalePolicy;
+  /** `false` for `--no-refresh`: no inline and no background refresh. */
+  refresh: boolean;
+  /** `--require-fresh`: refuse with `E_NEXUS_INDEX_STALE` instead of answering stale. */
+  requireFresh: boolean;
+  /** Runs the query against the published graph. */
+  query: () => Promise<T>;
+  /** Whether the answer found no target. */
+  isMissing: (answer: T) => boolean;
+  /** Assessment (with inline refresh); {@link assessNexusFreshnessForQuery} unless supplied. */
+  assess?: (
+    projectRoot: string,
+    options: { refresh?: boolean; force?: boolean },
+  ) => Promise<NexusFreshnessAssessment>;
+  /** Background refresh; {@link startBackgroundNexusRefresh} unless supplied. */
+  startBackground?: (projectRoot: string) => Promise<NexusBackgroundRefresh>;
+}
+
+/**
+ * Answer a graph query from an index that may be stale, without refusing
+ * (T14868). The assessment refreshes the index inline when it is too far
+ * behind HEAD (bounded by `nexus.autoRefresh.budgetMs`, single-flight,
+ * admitted); a target missing from a stale index forces one more bounded
+ * refresh and re-runs the query. When the index is still too stale, the
+ * answer stands with the facts in `freshness.staleAnswer` (disclosed as
+ * `W_NEXUS_INDEX_STALE`) and one detached background refresh is started, so
+ * the next query is fresh. Only `requireFresh` refuses; a target still missing
+ * is a retryable not-found.
+ *
+ * @param request - The query, the policy and the caller's flags.
+ * @returns The answer, a refusal (only with `requireFresh`), or a stale not-found.
+ * @example
+ * ```ts
+ * const outcome = await answerFromNexusIndex({ projectRoot, policy, refresh: true,
+ *   requireFresh: false, query: () => getSymbolImpact(name, id, root),
+ *   isMissing: (r) => r.targetNodeId === null });
+ * ```
+ */
+export async function answerFromNexusIndex<T>(
+  request: NexusIndexAnswerRequest<T>,
+): Promise<NexusIndexAnswer<T>> {
+  const { projectRoot, policy, refresh, requireFresh } = request;
+  const assess = request.assess ?? assessNexusFreshnessForQuery;
+  const startBackground = request.startBackground ?? startBackgroundNexusRefresh;
+  // `--require-fresh` overrides an accepted stale answer, flag or env.
+  const strict: NexusStalePolicy = { ...policy, allowStale: false };
+  const stand = async (
+    assessment: NexusFreshnessAssessment,
+    reason: string,
+  ): Promise<NexusFreshnessAssessment> => {
+    const freshness = assessment.freshness;
+    const backgroundRefresh: NexusBackgroundRefresh =
+      freshness.staleAnswer?.backgroundRefresh ??
+      (refresh
+        ? await startBackground(projectRoot)
+        : { started: false, reason: '--no-refresh: answered from the index as it stands' });
+    return {
+      ...assessment,
+      freshness: {
+        ...freshness,
+        staleAnswer: {
+          reason,
+          commitsBehindHead: freshness.commitsBehindHead ?? null,
+          maxCommitsBehind: policy.maxCommitsBehind,
+          staleFileCount: freshness.staleFileCount,
+          autoRefresh: freshness.autoRefresh?.reason ?? null,
+          backgroundRefresh,
+        },
+      },
+    };
+  };
+
+  let assessment = await assess(projectRoot, { refresh });
+  const tooStale = staleIndexRefusal(assessment.freshness, strict, { projectRoot });
+  if (tooStale) {
+    if (requireFresh) return { kind: 'refused', refusal: tooStale };
+    const reason = staleReason(assessment.freshness, policy.maxCommitsBehind, false);
+    assessment = await stand(assessment, reason ?? tooStale.message);
+  }
+  let answer = await request.query();
+  if (!request.isMissing(answer)) return { kind: 'answer', answer, assessment };
+  const missingFrom = (current: NexusFreshnessAssessment): string | null =>
+    staleReason(current.freshness, policy.maxCommitsBehind, true);
+  if (missingFrom(assessment) === null || (policy.allowStale && !requireFresh))
+    return { kind: 'answer', answer, assessment };
+  // The target may be in code the index has not seen: one bounded refresh, then ask again.
+  if (refresh && assessment.freshness.autoRefresh?.refreshed !== true) {
+    const retried = await assess(projectRoot, { refresh, force: true });
+    if (retried.freshness.autoRefresh?.refreshed === true || retried.freshness.status === 'fresh') {
+      const carried = assessment.freshness.staleAnswer;
+      assessment = carried
+        ? { ...retried, freshness: { ...retried.freshness, staleAnswer: carried } }
+        : retried;
+      answer = await request.query();
+      if (!request.isMissing(answer) || missingFrom(retried) === null)
+        return { kind: 'answer', answer, assessment: retried };
+    }
+  }
+  const reason = missingFrom(assessment);
+  if (reason === null) return { kind: 'answer', answer, assessment };
+  if (requireFresh) {
+    const refusal = staleIndexRefusal(assessment.freshness, strict, {
+      projectRoot,
+      targetMissing: true,
+    });
+    if (refusal) return { kind: 'refused', refusal };
+  }
+  assessment = await stand(assessment, reason);
+  const guard = assessment.freshness.staleAnswer;
+  const background = guard?.backgroundRefresh;
+  const reindex = `${NEXUS_REFRESH_COMMAND} ${JSON.stringify(projectRoot)}`;
+  return {
+    kind: 'missing',
+    answer,
+    assessment,
+    notFound: {
+      code: 'E_NOT_FOUND',
+      message:
+        `${reason}. ` +
+        (background?.started
+          ? `A background refresh is running${background.pid ? ` (pid ${background.pid})` : ''}; retry when it finishes.`
+          : `No background refresh was started (${background?.reason ?? 'unknown'}); run ${reindex}, then retry.`),
+      fix: `Retry the query after the background refresh finishes, or run ${reindex} now and retry`,
+      retryable: true,
+      details: {
+        ...answerFreshness(assessment.freshness),
+        maxCommitsBehind: policy.maxCommitsBehind,
+      },
+    },
+  };
 }
 
 /**
@@ -1015,23 +1314,46 @@ export function discloseNexusFreshness(subject: string, freshness: GraphIndexFre
         `Community-based results are missing until ${freshness.refreshCommand} runs without a budget.`,
     });
   }
-  if (freshness.status === 'fresh') return;
+  const guard = freshness.staleAnswer;
+  if (freshness.status === 'fresh' && !guard) return;
   const symbol =
     freshness.symbolFileStale === true
       ? ` The queried symbol's own file (${freshness.symbolFile}) is among them.`
       : '';
-  const message =
+  const fileMessage =
     freshness.status === 'stale'
       ? `${subject} answered from an index ${freshness.staleFileCount} file(s) behind the working tree ` +
         `(indexed ${freshness.lastIndexedAt ?? 'at an unknown time'}; e.g. ${freshness.stalePaths.slice(0, 3).join(', ')}).${symbol} ` +
         `Refresh: ${freshness.refreshCommand} — ${freshness.refreshEstimate}.` +
         (refresh && !refresh.refreshed ? ` Not refreshed inline: ${refresh.reason}.` : '')
-      : `${subject} could not establish index freshness: ${freshness.reason ?? 'unknown reason'}.`;
+      : freshness.status === 'unknown'
+        ? `${subject} could not establish index freshness: ${freshness.reason ?? 'unknown reason'}.`
+        : '';
+  // T14868: one warning, carrying why the stale policy would have refused.
+  const message = guard
+    ? `${fileMessage} ${staleAnswerMessage(subject, guard)}`.trim()
+    : fileMessage;
   pushWarning({
-    code: freshness.status === 'stale' ? 'W_NEXUS_INDEX_STALE' : 'W_NEXUS_INDEX_FRESHNESS_UNKNOWN',
+    code:
+      freshness.status === 'stale' || guard
+        ? 'W_NEXUS_INDEX_STALE'
+        : 'W_NEXUS_INDEX_FRESHNESS_UNKNOWN',
     severity: 'warn',
     message,
   });
+}
+
+/** Describe an answer given despite the stale policy (T14868). */
+function staleAnswerMessage(subject: string, guard: NexusStaleAnswer): string {
+  const background = guard.backgroundRefresh;
+  return (
+    `${subject} answered anyway: ${guard.reason}.` +
+    (guard.autoRefresh ? ` Inline refresh: ${guard.autoRefresh}.` : '') +
+    (background.started
+      ? ` A background refresh is running${background.pid ? ` (pid ${background.pid})` : ''}; the next query will be fresh.`
+      : ` No background refresh started: ${background.reason}.`) +
+    ' Pass --require-fresh to refuse instead.'
+  );
 }
 
 /**

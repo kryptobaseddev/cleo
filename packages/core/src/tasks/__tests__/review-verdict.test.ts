@@ -8,7 +8,10 @@
  * @task T14122
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { ReviewVerdict, Task } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -19,17 +22,25 @@ import {
   type TestDbEnv,
 } from '../../store/__tests__/test-db-helper.js';
 import { addTask } from '../add.js';
+import {
+  CONFUSABLES_DATA,
+  CONFUSABLES_SOURCE_SHA256,
+  CONFUSABLES_VERSION,
+} from '../confusables.generated.js';
 import { checkPrTaskLinkage, reviewedDirectiveLinkage } from '../evidence.js';
+import { approvePr } from '../review-approve.js';
 import {
   acTextSha256,
   buildReviewPacket,
   canonicalDiff,
   checkPrReviews,
   ghReviewDeps,
+  identityKey,
   judgeReviewVerdicts,
   type ReviewDeps,
   recordReviewVerdict,
   reviewAuthors,
+  reviewerIsAuthor,
   reviewVerdictsFor,
   withholdDiffPaths,
 } from '../review-verdict.js';
@@ -68,6 +79,9 @@ function stubGh(heads: string[], diff = DIFF, commits: string[] = []): ReviewDep
 let env: TestDbEnv;
 
 beforeEach(async () => {
+  // T14852: a reviewer with no agent identity is refused, so the tests run as an identified
+  // reviewer unless a test sets its own CLEO_AGENT_ID (the Mac mini shell exports one; CI does not).
+  vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
   env = await createTestDb();
   await seedTasks(env.accessor, [
     {
@@ -272,6 +286,73 @@ describe('recording a verdict (T14122)', () => {
     expect(await reviewVerdictsFor(env.tempDir, 'T001', 8)).toEqual([]);
   });
 
+  it('T14865: recording the same verdict twice returns the first verdict and adds no row', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    const first = await record();
+    const again = await record({ reason: 'Said again after a retry.' });
+    expect(again.id).toBe(first.id);
+    expect(again.reason).toBe(first.reason);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([first]);
+  });
+
+  it('T14865: a different outcome or head still records a new verdict that supersedes', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    const unmet = await record();
+    const met = await record({ verdict: 'met', reason: 'The negative-limit check is in list().' });
+    expect(met.id).not.toBe(unmet.id);
+    // Flipping back to unmet after the met is a new verdict, not a repeat of the first one.
+    const unmetAgain = await record();
+    expect(unmetAgain.id).not.toBe(unmet.id);
+    expect((await reviewVerdictsFor(env.tempDir, 'T001', 7)).map((v) => v.id)).toEqual([
+      unmet.id,
+      met.id,
+      unmetAgain.id,
+    ]);
+    // A new head is a new packet and a new verdict.
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([NEXT]));
+    const onNext = await recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac: 'AC2',
+        verdict: 'unmet',
+        reason: 'The diff never checks for a negative limit.',
+        packetSha256: packet.packetSha256,
+      },
+      { deps: stubGh([NEXT]) },
+    );
+    expect(onNext.headSha).toBe(NEXT);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toHaveLength(4);
+  });
+
+  it('T14865: the same outcome from another reviewer session is its own verdict', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+    const mine = await record();
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer-two');
+    const theirs = await record();
+    expect(theirs.id).not.toBe(mine.id);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toHaveLength(2);
+  });
+
   it('refuses the author as reviewer, by session or by agent id', async () => {
     await bindTestSession(env);
     await env.accessor.claimTask('T001', {
@@ -298,7 +379,7 @@ describe('recording a verdict (T14122)', () => {
     await expect(record()).rejects.toThrow(/reviewer’s own CLEO session/);
   });
 
-  describe('authors are claimants and commit trailers, never the filer (T14718)', () => {
+  describe('authors are claimants and commit trailers; the filer only as a last resort (T14718, T14850)', () => {
     /** File a task through `cleo add` under `session` and `agent`. */
     const file = async (session: string, agent: string): Promise<string> => {
       await bindTestSession(env, session);
@@ -385,15 +466,204 @@ describe('recording a verdict (T14122)', () => {
       expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
     });
 
-    it('the filer alone is no author: with no claim and no trailer the verdict is refused with the cleo claim fix', async () => {
-      const id = await file('ses_sweep', 'cleo');
+    const claimHint = (id: string) => 'CLEO_SESSION_ID=<author session id> cleo claim ' + id;
+
+    it('T14850: a task filed in one session and reviewed from another agent’s session has only a presumed filer, so the verdict is refused until the deliverer claims (B4)', async () => {
+      const id = await file('ses_filer', 'cleo-dev');
       const refused = await verdictAs(id, 'ses_reviewer', 'agent-reviewer').catch(
+        (e: unknown) => e,
+      );
+      expect(String(refused)).toMatch(/has no proven author/);
+      expect(refused).toMatchObject({ fix: expect.stringContaining(claimHint(id)) });
+      // The presumed filer is still refused as an author, by session and by agent id.
+      await expect(verdictAs(id, 'ses_filer', 'other')).rejects.toThrow(/is an author of/);
+      await expect(verdictAs(id, 'ses_elsewhere', 'cleo-dev')).rejects.toThrow(
+        /agent cleo-dev\) is an author of/,
+      );
+      expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
+      // Once the delivering session claims, the author is proven and another agent records.
+      await env.accessor.claimTask(id, {
+        sessionId: 'ses_worker',
+        agentId: 'agent-worker',
+        mode: 'acquire',
+      });
+      const v = await verdictAs(id, 'ses_reviewer', 'agent-reviewer');
+      expect(v.authors).toEqual({ sessionIds: ['ses_worker'], agentIds: ['agent-worker'] });
+    });
+
+    it('T14850 B4: a worker who delivered without a claim or trailers cannot review a task someone else filed', async () => {
+      const id = await file('ses_coordinator', 'coordinator');
+      const refused = await verdictAs(id, 'ses_worker', 'agent-worker').catch((e: unknown) => e);
+      expect(String(refused)).toMatch(/has no proven author/);
+      expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
+    });
+
+    it('T14850 B2/B3: a placeholder assignee neither drops the filer nor lets anyone through', async () => {
+      const id = await file('ses_filer', 'cleo-dev');
+      await env.accessor.updateTaskFields(id, { assignee: 'placeholder' });
+      // B3: the filer stays presumed next to the assignee, so the filer is refused.
+      await expect(verdictAs(id, 'ses_filer', 'other')).rejects.toThrow(/is an author of/);
+      await expect(verdictAs(id, 'ses_elsewhere', 'cleo-dev')).rejects.toThrow(/is an author of/);
+      await expect(verdictAs(id, 'ses_elsewhere2', 'placeholder')).rejects.toThrow(
+        /is an author of/,
+      );
+      // B2: and a third agent is refused too, because the author is not proven.
+      const refused = await verdictAs(id, 'ses_reviewer', 'agent-reviewer').catch(
+        (e: unknown) => e,
+      );
+      expect(String(refused)).toMatch(/has no proven author/);
+      expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
+      // A trailer names the real author: the assignee and filer drop out and nothing is presumed.
+      const proven = await verdictAs(id, 'ses_filer', 'cleo-dev', [workerCommit]);
+      expect(proven.authors).toEqual({ sessionIds: ['ses_worker'], agentIds: ['agent-worker'] });
+    });
+
+    it('T14850 B1: the assignee cannot review from a fresh session with CLEO_AGENT_ID unset, because the session handle names it', async () => {
+      const id = await file('ses_filer', 'cleo-dev');
+      await env.accessor.updateTaskFields(id, { assignee: 'agent-assignee' });
+      await bindTestSession(env, 'ses_fresh');
+      await env.accessor.upsertSingleSession({
+        id: 'ses_fresh',
+        name: 'fresh',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date().toISOString(),
+        lastActivity: new Date().toISOString(),
+        agentHandle: 'agent-assignee',
+      });
+      vi.stubEnv('CLEO_AGENT_ID', '');
+      const deps = stubGh([HEAD], DIFF, []);
+      const packet = await buildReviewPacket(env.tempDir, 7, id, deps);
+      await expect(
+        recordReviewVerdict(
+          env.tempDir,
+          {
+            prNumber: 7,
+            taskId: id,
+            ac: 'AC1',
+            verdict: 'met',
+            reason: 'ok',
+            packetSha256: packet.packetSha256,
+          },
+          { deps },
+        ),
+      ).rejects.toThrow(/agent agent-assignee\) is an author of/);
+    });
+
+    it('T14850 B5: spelling and @host do not hide a self-review', async () => {
+      const id = await file('ses_lead', 'lead');
+      await env.accessor.claimTask(id, {
+        sessionId: 'ses_worker',
+        agentId: 'cleo-dev',
+        mode: 'acquire',
+      });
+      for (const spelling of ['CleoDev', 'cleo-dev@mac-mini', 'CLEO_DEV', 'cleo.dev']) {
+        await expect(verdictAs(id, 'ses_other_' + spelling.length, spelling)).rejects.toThrow(
+          /is an author of/,
+        );
+      }
+      const v = await verdictAs(id, 'ses_reviewer', 'agent-reviewer');
+      expect(v.authors.agentIds).toEqual(['cleo-dev']);
+    });
+
+    it('T14850: a legacy task with no provenance presumes the session on its task_created audit row, and is refused until claimed', async () => {
+      await env.accessor.appendLog({
+        id: 'log-legacy-created',
+        timestamp: new Date().toISOString(),
+        action: 'task_created',
+        taskId: 'T001',
+        actor: 'system',
+        sessionId: 'ses_legacy_filer',
+        details: { title: 'legacy' },
+      });
+      const refused = await verdictAs('T001', 'ses_reviewer', 'agent-reviewer').catch(
+        (e: unknown) => e,
+      );
+      expect(String(refused)).toMatch(/has no proven author/);
+      await expect(verdictAs('T001', 'ses_legacy_filer', 'x')).rejects.toThrow(/is an author of/);
+      expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
+    });
+    it('T14850: a legacy task with no claim, trailer, assignee or filer is refused, and the fix names the exact commands', async () => {
+      // T001 is seeded with no provenance, no claim and no creation audit row.
+      const refused = await verdictAs('T001', 'ses_reviewer', 'agent-reviewer').catch(
         (err: unknown) => err,
       );
       expect(String(refused)).toMatch(/has no recorded author/);
-      expect(refused).toMatchObject({ fix: expect.stringContaining(`\`cleo claim ${id}\``) });
+      expect(refused).toMatchObject({
+        fix: expect.stringContaining('CLEO_SESSION_ID=<author session id> cleo claim T001'),
+      });
+      expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
     });
 
+    it('T14850: cleo add records the bound session’s agent handle when CLEO_AGENT_ID is unset', async () => {
+      await bindTestSession(env, 'ses_handle');
+      await env.accessor.upsertSingleSession({
+        id: 'ses_handle',
+        name: 'bound-test-session',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date().toISOString(),
+        lastActivity: new Date().toISOString(),
+        agentHandle: 'handle-from-session',
+      });
+      vi.stubEnv('CLEO_AGENT_ID', '');
+      const { task } = await addTask(
+        {
+          title: 'Filed with no CLEO_AGENT_ID',
+          description: 'The filer agent comes from the session handle',
+          acceptance: ['the fix ships'],
+          skipContainmentInvariant: true,
+        },
+        env.tempDir,
+        env.accessor,
+      );
+      expect(task.provenance).toEqual({
+        createdBy: 'handle-from-session',
+        modifiedBy: null,
+        sessionId: 'ses_handle',
+      });
+    });
+
+    it('T14850: the recorded verdict names the reviewer agent from its bound session handle when CLEO_AGENT_ID is unset', async () => {
+      const id = await file('ses_lead', 'lead');
+      await env.accessor.claimTask(id, {
+        sessionId: 'ses_worker',
+        agentId: 'agent-worker',
+        mode: 'acquire',
+      });
+      await bindTestSession(env, 'ses_rev_handle');
+      await env.accessor.upsertSingleSession({
+        id: 'ses_rev_handle',
+        name: 'reviewer',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date().toISOString(),
+        lastActivity: new Date().toISOString(),
+        agentHandle: 'agentmbx-dev',
+      });
+      vi.stubEnv('CLEO_AGENT_ID', '');
+      const deps = stubGh([HEAD], DIFF, []);
+      const packet = await buildReviewPacket(env.tempDir, 7, id, deps);
+      const v = await recordReviewVerdict(
+        env.tempDir,
+        {
+          prNumber: 7,
+          taskId: id,
+          ac: 'AC1',
+          verdict: 'met',
+          reason: 'ok',
+          packetSha256: packet.packetSha256,
+        },
+        { deps },
+      );
+      expect(v.reviewer).toEqual({ sessionId: 'ses_rev_handle', agentId: 'agentmbx-dev' });
+      expect((await reviewVerdictsFor(env.tempDir, id, 7))[0]?.reviewer.agentId).toBe(
+        'agentmbx-dev',
+      );
+    });
     it('a PR whose commits cannot be read is refused', async () => {
       const id = await file('ses_lead', 'lead');
       await env.accessor.claimTask(id, { sessionId: 'ses_worker', agentId: null, mode: 'acquire' });
@@ -481,6 +751,129 @@ describe('recording a verdict (T14122)', () => {
   });
 });
 
+describe('review identity hardening (T14852)', () => {
+  const handleSession = async (id: string, handle: string | null): Promise<void> => {
+    await bindTestSession(env, id);
+    await env.accessor.upsertSingleSession({
+      id,
+      name: 'identity-test-session',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: new Date().toISOString(),
+      lastActivity: new Date().toISOString(),
+      ...(handle === null ? {} : { agentHandle: handle }),
+    });
+  };
+  /** A task claimed (and so authored) by agent-worker in ses_worker. */
+  const claimed = async (): Promise<string> => {
+    await bindTestSession(env, 'ses_lead');
+    vi.stubEnv('CLEO_AGENT_ID', 'lead');
+    const { task } = await addTask(
+      {
+        title: 'Claimed by agent-worker',
+        description: 'A task a worker claims and delivers',
+        acceptance: ['the fix ships'],
+        skipContainmentInvariant: true,
+      },
+      env.tempDir,
+      env.accessor,
+    );
+    await env.accessor.claimTask(task.id, {
+      sessionId: 'ses_worker',
+      agentId: 'agent-worker',
+      mode: 'acquire',
+    });
+    return task.id;
+  };
+  const record = async (taskId: string, reason = 'The diff ships the fix.') => {
+    const deps = stubGh([HEAD], DIFF, []);
+    const packet = await buildReviewPacket(env.tempDir, 7, taskId, deps);
+    return recordReviewVerdict(
+      env.tempDir,
+      { prNumber: 7, taskId, ac: 'AC1', verdict: 'met', reason, packetSha256: packet.packetSha256 },
+      { deps },
+    );
+  };
+  /** Verdict from a session whose handle is known (or absent), with CLEO_AGENT_ID set to agent. */
+  const verdictFrom = async (
+    taskId: string,
+    session: string,
+    handle: string | null,
+    agent: string | null,
+  ) => {
+    await handleSession(session, handle);
+    vi.stubEnv('CLEO_AGENT_ID', agent ?? '');
+    return record(taskId);
+  };
+
+  it('AC1: a claimed author cannot review by setting CLEO_AGENT_ID to another name', async () => {
+    const id = await claimed();
+    await expect(verdictFrom(id, 'ses_author', 'agent-worker', 'someone-else')).rejects.toThrow(
+      /names a different agent than the bound session/,
+    );
+    expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
+  });
+
+  it('AC1: the same agent spelled differently in CLEO_AGENT_ID and the handle is not a disagreement', async () => {
+    const id = await claimed();
+    const v = await verdictFrom(id, 'ses_rev', 'Reviewer-One', 'reviewer_one@mac-mini');
+    expect(v.reviewer).toEqual({ sessionId: 'ses_rev', agentId: 'Reviewer-One' });
+  });
+
+  it('AC1: a session with no handle falls back to CLEO_AGENT_ID, and the author is still refused', async () => {
+    const id = await claimed();
+    await expect(verdictFrom(id, 'ses_nohandle', null, 'agent-worker')).rejects.toThrow(
+      /is an author of/,
+    );
+  });
+
+  it('AC2: a reviewer with no session handle and no CLEO_AGENT_ID is refused', async () => {
+    const id = await claimed();
+    await expect(verdictFrom(id, 'ses_anon', null, null)).rejects.toThrow(/has no identity/);
+    expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
+  });
+
+  it('AC2: with CLEO_AGENT_ID unset, the verdict records the bound session handle', async () => {
+    const id = await claimed();
+    const v = await verdictFrom(id, 'ses_mbx', 'agentmbx-dev', null);
+    expect(v.reviewer).toEqual({ sessionId: 'ses_mbx', agentId: 'agentmbx-dev' });
+  });
+
+  it('AC3: identityKey folds NFKC, full-width letters and Cyrillic and Greek look-alikes', () => {
+    expect(identityKey('cleo-dev')).toBe('cleodev');
+    expect(identityKey('\uFF43\uFF4C\uFF45\uFF4F-\uFF44\uFF45\uFF56')).toBe('cleodev');
+    expect(identityKey('\u0441leo-dev')).toBe('cleodev');
+    expect(identityKey('cleo-d\u0435v')).toBe('cleodev');
+    expect(identityKey('\u03BFrca')).toBe('orca');
+    expect(identityKey('agen\u03C4')).toBe('agent');
+    expect(identityKey('Cleo Dev@mac-mini')).toBe('cleodev');
+  });
+
+  it('AC3: an author reviewing under a look-alike spelling of its name is refused', async () => {
+    const id = await claimed();
+    await expect(verdictFrom(id, 'ses_lookalike', null, '\u0430gent-worker')).rejects.toThrow(
+      /is an author of/,
+    );
+    await expect(verdictFrom(id, 'ses_fullwidth', null, '\uFF41gent-worker')).rejects.toThrow(
+      /is an author of/,
+    );
+  });
+  it('T14859: an author reviewing under an accented, decomposed or zero-width spelling of its name is refused', async () => {
+    const id = await claimed();
+    for (const [session, agent] of [
+      ['ses_accent', 'ag\u00E9nt-worker'],
+      ['ses_decomposed', 'age\u0301nt-worker'],
+      ['ses_zwsp', 'agent\u200B-worker'],
+      ['ses_bom', '\uFEFFagent-worker'],
+      ['ses_spaces', '  agent - worker  '],
+    ] as const) {
+      await expect(verdictFrom(id, session, null, agent)).rejects.toThrow(/is an author of/);
+    }
+    expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
+  });
+});
+
 describe('reviewAuthors (T14122)', () => {
   it('collects the claim holder, replaced holders and the commit trailers, never the filer (T14718)', () => {
     // The filer's provenance rides along and must not count.
@@ -511,6 +904,36 @@ describe('reviewAuthors (T14122)', () => {
       sessionIds: ['ses_before', 'ses_commit', 'ses_now'],
       agentIds: ['agent-before', 'agent-commit', 'agent-now'],
     });
+  });
+
+  it('T14850: presumes the union of the assignee and the filer, only when asked and only when nothing else names an author', () => {
+    const filed: Pick<Task, 'claim' | 'provenance' | 'assignee'> = {
+      claim: null,
+      provenance: { createdBy: 'cleo-dev', modifiedBy: null, sessionId: 'ses_filer' },
+    };
+    // Strict by default: dispatch and request routing never presume.
+    expect(reviewAuthors(filed, [], [])).toEqual({ sessionIds: [], agentIds: [] });
+    expect(reviewAuthors(filed, [], [], {})).toEqual({
+      sessionIds: ['ses_filer'],
+      agentIds: ['cleo-dev'],
+      fallback: 'filer',
+    });
+    // B3: the union of assignee and filer, never the assignee instead of the filer.
+    expect(reviewAuthors({ ...filed, assignee: 'agent-a' }, [], [], {})).toEqual({
+      sessionIds: ['ses_filer'],
+      agentIds: ['agent-a', 'cleo-dev'],
+      fallback: 'assignee',
+    });
+    // A creation audit row names the filer of a task whose provenance was never stored.
+    expect(
+      reviewAuthors({ claim: null }, [], [], { createdRows: [{ sessionId: 'ses_row' }] }),
+    ).toEqual({ sessionIds: ['ses_row'], agentIds: [], fallback: 'filer' });
+    // A trailer is a proven author: nothing is presumed.
+    expect(reviewAuthors(filed, [], ['fix: T1\n\nCleo-Agent: agent-w'], {})).toEqual({
+      sessionIds: [],
+      agentIds: ['agent-w'],
+    });
+    expect(reviewAuthors({ claim: null }, [], [], {})).toEqual({ sessionIds: [], agentIds: [] });
   });
 });
 
@@ -645,6 +1068,114 @@ describe('the pre-merge check (T14122)', () => {
       deps: stubGh([HEAD]),
     });
     expect(narrowed).toMatchObject({ met: ['AC1'], gaps: [] });
+  });
+});
+
+describe('the pre-merge check scopes to the criteria a PR claims (T14830)', () => {
+  const withBody = (body: string | null): ReviewDeps => ({
+    ...stubGh([HEAD]),
+    prBody: async () => body,
+  });
+
+  async function reviewAc(ac: 'AC1' | 'AC2'): Promise<void> {
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    await recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac,
+        verdict: 'met',
+        reason: 'the diff delivers it',
+        packetSha256: packet.packetSha256,
+      },
+      { deps: stubGh([HEAD]) },
+    );
+  }
+
+  beforeEach(async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: null,
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+  });
+
+  it('a PR that closes AC1 only is ready with AC1 met, and AC2 is listed as notClaimed (the #3095 shape)', async () => {
+    await reviewAc('AC1');
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T001 AC1\n\nnotes'),
+    });
+    expect(check).toMatchObject({ met: ['AC1'], gaps: [], notClaimed: ['AC2'] });
+  });
+
+  it('a claimed criterion without a verdict is still a gap', async () => {
+    await reviewAc('AC1');
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T001 AC1,AC2'),
+    });
+    expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+    expect(check?.notClaimed).toEqual([]);
+  });
+
+  it('no AC list on the line, no readable body or an unparseable line requires every criterion', async () => {
+    await reviewAc('AC1');
+    for (const body of ['Refs: T001', 'nothing here', 'Closes: T001 AC1,*', null]) {
+      const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+        claimedFromBody: true,
+        deps: withBody(body),
+      });
+      expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+      expect(check?.notClaimed).toEqual([]);
+    }
+  });
+
+  it('a named criterion the task does not have (AC9, AC0) falls back to requiring every criterion (T14830 review)', async () => {
+    await reviewAc('AC1');
+    for (const body of ['Closes: T001 AC9', 'Closes: T001 AC0', 'Closes: T001 AC1,AC9']) {
+      const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+        claimedFromBody: true,
+        deps: withBody(body),
+      });
+      expect(check?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+      expect(check?.notClaimed).toEqual([]);
+    }
+    const [explicit] = await checkPrReviews(env.tempDir, 7, ['T001'], {
+      acs: ['AC9'],
+      deps: withBody(null),
+    });
+    expect(explicit?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+  });
+
+  it('a task with no criteria has an empty required set and is never ready (T14830 review)', async () => {
+    await seedTasks(env.accessor, [
+      {
+        id: 'T002',
+        title: 'no criteria',
+        type: 'task',
+        status: 'pending',
+        priority: 'medium',
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T002'], {
+      claimedFromBody: true,
+      deps: withBody('Closes: T002'),
+    });
+    expect(check?.met).toEqual([]);
+    expect(check?.gaps.map((g) => g.ac)).toEqual(['*']);
+  });
+
+  it('without claimedFromBody (and with an explicit --ac) the body is not read', async () => {
+    await reviewAc('AC1');
+    const deps = withBody('Closes: T001 AC1');
+    const [all] = await checkPrReviews(env.tempDir, 7, ['T001'], { deps });
+    expect(all?.gaps.map((g) => g.ac)).toEqual(['AC2']);
+    const [explicit] = await checkPrReviews(env.tempDir, 7, ['T001'], { acs: ['AC1'], deps });
+    expect(explicit).toMatchObject({ gaps: [], notClaimed: ['AC2'] });
   });
 });
 
@@ -901,5 +1432,483 @@ describe('the merge sweep linkage: a Closes: line plus non-author verdicts (T142
     expect(await link()).toBe(true);
     await rewrite('a negative or zero limit is rejected with E_VALIDATION');
     expect(await link()).toBe(false);
+  });
+});
+
+describe("a reviewer's later met supersedes their own earlier unmet (T14825)", () => {
+  const v = (
+    id: string,
+    verdict: 'met' | 'unmet',
+    n: number,
+    reviewer: { sessionId: string; agentId: string | null },
+  ): ReviewVerdict => ({
+    id,
+    taskId: 'T001',
+    ac: 'AC2',
+    acId: '',
+    prNumber: 7,
+    headSha: HEAD,
+    verdict,
+    reason: `${verdict} by ${id}`,
+    reviewer,
+    authors: { sessionIds: ['ses_author'], agentIds: [] },
+    packetSha256: '',
+    createdAt: `2026-10-28T1${n}:00:00Z`,
+  });
+  const alice = { sessionId: 'ses_alice', agentId: 'alice' };
+
+  it('the same session needs no --answers', () => {
+    const j = judgeReviewVerdicts(
+      [v('u1', 'unmet', 1, alice), v('m1', 'met', 2, alice)],
+      ['AC2'],
+      HEAD,
+    );
+    expect(j).toMatchObject({ met: ['AC2'], gaps: [] });
+  });
+
+  it('the same agent in a new session needs no --answers', () => {
+    const later = { sessionId: 'ses_alice_again', agentId: 'alice' };
+    const j = judgeReviewVerdicts(
+      [v('u1', 'unmet', 1, alice), v('m1', 'met', 2, later)],
+      ['AC2'],
+      HEAD,
+    );
+    expect(j).toMatchObject({ met: ['AC2'], gaps: [] });
+  });
+
+  it("another reviewer's met still does not clear it, and a later unmet from the same reviewer still counts", () => {
+    const bob = { sessionId: 'ses_bob', agentId: 'bob' };
+    const other = judgeReviewVerdicts(
+      [v('u1', 'unmet', 1, alice), v('m1', 'met', 2, bob)],
+      ['AC2'],
+      HEAD,
+    );
+    expect(other.met).toEqual([]);
+    expect(other.gaps[0]).toMatchObject({ kind: 'unmet' });
+    const reversed = judgeReviewVerdicts(
+      [v('m1', 'met', 1, alice), v('u1', 'unmet', 2, alice)],
+      ['AC2'],
+      HEAD,
+    );
+    expect(reversed.met).toEqual([]);
+  });
+
+  it('two reviewers with no agent id are told apart by session', () => {
+    const a = { sessionId: 'ses_a', agentId: null };
+    const b = { sessionId: 'ses_b', agentId: null };
+    expect(
+      judgeReviewVerdicts([v('u1', 'unmet', 1, a), v('m1', 'met', 2, b)], ['AC2'], HEAD).met,
+    ).toEqual([]);
+  });
+});
+
+describe('cleo review approve (T14825)', () => {
+  const body = (line: string): string => `Delivers the limit option.\n\n${line}\n`;
+  const gh = (prBody: string | null): ReviewDeps => ({
+    ...stubGh([HEAD]),
+    prHead: async () => HEAD,
+    prBody: async () => prBody,
+  });
+  const asReviewer = async (): Promise<void> => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+  };
+
+  it('records a met verdict for every criterion the Closes: line names, on the current head', async () => {
+    await asReviewer();
+    const result = await approvePr(
+      env.tempDir,
+      { prNumber: 7, reason: 'the diff adds the limit and the negative check' },
+      { deps: gh(body('Closes: T001 AC1,AC2')) },
+    );
+    expect(result.headSha).toBe(HEAD);
+    expect(result.recorded).toMatchObject([{ taskId: 'T001', acs: ['AC1', 'AC2'] }]);
+    expect(result.checks[0]).toMatchObject({ met: ['AC1', 'AC2'], gaps: [] });
+    const stored = await reviewVerdictsFor(env.tempDir, 'T001', 7);
+    expect(stored.map((x) => [x.ac, x.verdict, x.headSha])).toEqual([
+      ['AC1', 'met', HEAD],
+      ['AC2', 'met', HEAD],
+    ]);
+    expect(stored[0]?.reviewer.sessionId).toBe(BOUND_TEST_SESSION_ID);
+  });
+
+  it('a Refs: line approves only the criteria it names', async () => {
+    await asReviewer();
+    const result = await approvePr(
+      env.tempDir,
+      { prNumber: 7, reason: 'the limit option is implemented' },
+      { deps: gh(body('Refs: T001 AC1')) },
+    );
+    expect(result.recorded[0]?.acs).toEqual(['AC1']);
+    // T14830 (#3098): the check after approve judges what the PR claims, as `review check` does;
+    // AC2 is listed as not claimed, not reported as a gap.
+    expect(result.checks[0]?.gaps).toEqual([]);
+    expect(result.checks[0]?.notClaimed).toEqual(['AC2']);
+  });
+
+  it('--task approves every criterion of the named tasks without reading the body', async () => {
+    await asReviewer();
+    const result = await approvePr(
+      env.tempDir,
+      { prNumber: 7, reason: 'checked both criteria in the diff', taskIds: ['T001'] },
+      { deps: gh(null) },
+    );
+    expect(result.recorded[0]?.acs).toEqual(['AC1', 'AC2']);
+  });
+
+  it("refuses the task's own author and records nothing", async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: BOUND_TEST_SESSION_ID,
+      agentId: null,
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    await expect(
+      approvePr(
+        env.tempDir,
+        { prNumber: 7, reason: 'looks right to me, the author' },
+        { deps: gh(body('Closes: T001 AC1,AC2')) },
+      ),
+    ).rejects.toThrow(/is an author of T001.*nothing was recorded/s);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
+  });
+
+  it('refuses an empty reason, a PR that names no task, and a criterion the task lacks, with nothing recorded', async () => {
+    await asReviewer();
+    await expect(
+      approvePr(env.tempDir, { prNumber: 7, reason: '  ' }, { deps: gh(body('Closes: T001 AC1')) }),
+    ).rejects.toThrow(/needs --reason/);
+    await expect(
+      approvePr(
+        env.tempDir,
+        { prNumber: 7, reason: 'reviewed the whole diff' },
+        { deps: gh('just a refactor') },
+      ),
+    ).rejects.toThrow(/names no task/);
+    await expect(
+      approvePr(
+        env.tempDir,
+        { prNumber: 7, reason: 'reviewed the whole diff' },
+        { deps: gh(body('Closes: T001 AC1,AC9')) },
+      ),
+    ).rejects.toThrow(/T001 has no AC9/);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
+  });
+
+  it('a reviewer who found AC2 unmet and then approves needs no --answers', async () => {
+    await asReviewer();
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    await recordReviewVerdict(
+      env.tempDir,
+      {
+        prNumber: 7,
+        taskId: 'T001',
+        ac: 'AC2',
+        verdict: 'unmet',
+        reason: 'no negative-limit check',
+        packetSha256: packet.packetSha256,
+      },
+      { deps: stubGh([HEAD]) },
+    );
+    const result = await approvePr(
+      env.tempDir,
+      { prNumber: 7, reason: 'the author fixed AC2; rechecked the diff' },
+      { deps: gh(body('Closes: T001 AC1,AC2')) },
+    );
+    expect(result.checks[0]).toMatchObject({ met: ['AC1', 'AC2'], gaps: [] });
+  });
+});
+
+describe('identityKey folding (T14859)', () => {
+  it('an accent, a decomposed accent, a zero-width character, a BOM and whitespace do not change the key', () => {
+    expect(identityKey('Cl\u00E9o-Dev')).toBe('cleodev');
+    expect(identityKey('Cle\u0301o-Dev')).toBe('cleodev');
+    expect(identityKey('Cl\u00E9o-Dev@mac-mini')).toBe('cleodev');
+    expect(identityKey('cleo\u200B-dev')).toBe('cleodev');
+    expect(identityKey('cleo\u200D\u2060dev')).toBe('cleodev');
+    expect(identityKey('\uFEFFcleo\u00ADdev')).toBe('cleodev');
+    expect(identityKey('  cleo \t dev\n')).toBe('cleodev');
+    expect(identityKey('Cl\u00E9o D\u00EBv')).toBe('cleodev');
+  });
+
+  it('accents combine with look-alike folding', () => {
+    expect(identityKey('\u0441l\u00E9o-dev')).toBe('cleodev');
+  });
+
+  it('a handle with no Latin letter or digit keeps a non-empty key, so two CJK-only agents differ', () => {
+    const a = identityKey('\u5168\u6808\u5DE5\u7A0B\u5E08');
+    const b = identityKey('\u6D4B\u8BD5\u5458');
+    expect(a).not.toBe('');
+    expect(b).not.toBe('');
+    expect(a).not.toBe(b);
+    expect(identityKey('\u5168\u6808@mac-mini')).toBe(identityKey('\u5168\u6808@laptop'));
+    expect(identityKey('\u5168 \u200B\u6808')).toBe(identityKey('\u5168\u6808'));
+    expect(identityKey('\uFF21\uFF22')).toBe('ab');
+  });
+
+  it('a punctuation-only handle falls back to the lowercased raw string, never empty', () => {
+    expect(identityKey('--')).toBe('--');
+    expect(identityKey('')).toBe('');
+  });
+
+  it('T14885: the generated UTS #39 table decides look-alikes, not a hand-picked list', () => {
+    // UTS #39 maps г→r, γ→y and η→n, so they fold; п maps to π, not n, so it does not.
+    expect(identityKey('\u0433')).toBe('r');
+    expect(identityKey('\u03B3')).toBe('y');
+    expect(identityKey('\u03B7')).toBe('n');
+    expect(identityKey('\u043F')).not.toBe('n');
+    expect(identityKey('\u043F\u0433')).not.toBe('');
+    expect(identityKey('\u043Deo')).toBe('heo');
+    expect(identityKey('\u0441leo-dev')).toBe('cleodev');
+  });
+
+  it('a handle that keeps a non-Latin letter after folding is not reduced to its Latin letters or digits', () => {
+    // Review of #3114: 全栈-1, 测试-1 and 1 all folded to '1'; иван folded to 'bah'.
+    expect(identityKey('\u5168\u6808-1')).not.toBe('1');
+    expect(identityKey('\u5168\u6808-1')).not.toBe(identityKey('\u6D4B\u8BD5-1'));
+    expect(identityKey('\u5168\u6808-1')).not.toBe(identityKey('\u5168\u6808'));
+    expect(identityKey('\u6D4B\u8BD5-1')).not.toBe('1');
+    expect(identityKey('\u0438\u0432\u0430\u043D')).not.toBe('bah');
+    expect(identityKey('\u0438\u0432\u0430\u043D')).not.toBe(identityKey('bah'));
+    expect(identityKey('\u043F1')).not.toBe('1');
+    // The same handle, spelled with a different host or zero-width character, is still one key.
+    expect(identityKey('\u5168\u6808-1@mac-mini')).toBe(identityKey('\u5168\u6808-1'));
+    expect(identityKey('\u5168\u200B\u6808-1')).toBe(identityKey('\u5168\u6808-1'));
+  });
+
+  it('a look-alike letter still folds when the handle also has a foreign letter that is not a look-alike', () => {
+    // Review of #3114 at 3f9bc19c: the raw NFKC fallback skipped confusable and accent folding.
+    expect(identityKey('\u0441leo-\u0438')).toBe(identityKey('cleo-\u0438'));
+    expect(identityKey('\u0430lice\u0434')).toBe(identityKey('alice\u0434'));
+    expect(identityKey('\u03BFrca\u03BB')).toBe(identityKey('orca\u03BB'));
+    expect(identityKey('caf\u00E9\u0438')).toBe(identityKey('cafe\u0438'));
+    expect(
+      reviewerIsAuthor(
+        { sessionIds: [], agentIds: ['cleo-\u0438'] },
+        { sessionId: null, agentId: '\u0441leo-\u0438' },
+      ),
+    ).toBe(true);
+    expect(
+      reviewerIsAuthor(
+        { sessionIds: [], agentIds: ['alice\u0434'] },
+        { sessionId: null, agentId: '\u0430lice\u0434' },
+      ),
+    ).toBe(true);
+    expect(
+      reviewerIsAuthor(
+        { sessionIds: [], agentIds: ['orca\u03BB'] },
+        { sessionId: null, agentId: '\u03BFrca\u03BB' },
+      ),
+    ).toBe(true);
+    expect(
+      reviewerIsAuthor(
+        { sessionIds: [], agentIds: ['cafe\u0438'] },
+        { sessionId: null, agentId: 'caf\u00E9\u0438' },
+      ),
+    ).toBe(true);
+    // Different foreign letters stay different agents.
+    expect(identityKey('cleo-\u0438')).not.toBe(identityKey('cleo-\u0434'));
+  });
+
+  it('a handle whose letters all fold to a-z still folds as before', () => {
+    expect(identityKey('\u0441leo-d\u0435v')).toBe('cleodev');
+    expect(identityKey('\u043Deo-dev')).toBe('heodev');
+  });
+});
+
+describe('judgeReviewVerdicts compares reviewers by folded key (T14859)', () => {
+  type Reviewer = { sessionId: string | null; agentId: string | null };
+  const v = (
+    id: string,
+    verdict: 'met' | 'unmet',
+    n: number,
+    reviewer: Reviewer,
+  ): ReviewVerdict => ({
+    id,
+    taskId: 'T001',
+    ac: 'AC2',
+    acId: '',
+    prNumber: 7,
+    headSha: HEAD,
+    verdict,
+    reason: verdict + ' by ' + id,
+    reviewer,
+    authors: { sessionIds: ['ses_author'], agentIds: [] },
+    packetSha256: '',
+    createdAt: '2026-10-28T1' + n + ':00:00Z',
+  });
+  const judge = (verdicts: ReviewVerdict[]) => judgeReviewVerdicts(verdicts, ['AC2'], HEAD);
+
+  it('the same agent spelled with an accent or a zero-width character is one reviewer', () => {
+    const plain = { sessionId: 'ses_1', agentId: 'alice' };
+    for (const agentId of ['Alic\u00E9', 'ali\u200Bce', 'ALICE@mac-mini']) {
+      const later = { sessionId: 'ses_' + agentId.length + 'x', agentId };
+      const j = judge([v('u1', 'unmet', 1, plain), v('m1', 'met', 2, later)]);
+      // "Alicé" folds to alice; the others are alice by zero-width or host.
+      expect(j).toMatchObject({ met: ['AC2'], gaps: [] });
+    }
+  });
+
+  it('a different agent whose handle is only similar is still another reviewer', () => {
+    const j = judge([
+      v('u1', 'unmet', 1, { sessionId: 'ses_1', agentId: 'alice' }),
+      v('m1', 'met', 2, { sessionId: 'ses_2', agentId: 'alicia' }),
+    ]);
+    expect(j.met).toEqual([]);
+    expect(j.gaps[0]).toMatchObject({ kind: 'unmet' });
+  });
+
+  it('two verdicts that both lack a session id or an agent id are not one reviewer', () => {
+    const j = judge([
+      v('u1', 'unmet', 1, { sessionId: null, agentId: 'alice' }),
+      v('m1', 'met', 2, { sessionId: null, agentId: 'bob' }),
+    ]);
+    expect(j.met).toEqual([]);
+    expect(j.gaps[0]).toMatchObject({ kind: 'unmet' });
+    const noAgent = judge([
+      v('u1', 'unmet', 1, { sessionId: 'ses_1', agentId: null }),
+      v('m1', 'met', 2, { sessionId: 'ses_2', agentId: null }),
+    ]);
+    expect(noAgent.met).toEqual([]);
+  });
+
+  it('two CJK-only agents are two reviewers, and one agent spelled in full-width is one', () => {
+    const a = { sessionId: 'ses_1', agentId: '\u5168\u6808' };
+    const other = { sessionId: 'ses_2', agentId: '\u6D4B\u8BD5' };
+    expect(judge([v('u1', 'unmet', 1, a), v('m1', 'met', 2, other)]).met).toEqual([]);
+    const sameAgain = { sessionId: 'ses_3', agentId: '\u5168\u6808' };
+    expect(judge([v('u1', 'unmet', 1, a), v('m1', 'met', 2, sameAgain)]).met).toEqual(['AC2']);
+  });
+  it('a met from 测试-1 does not clear an unmet from 全栈-1, and a met from bah does not clear one from иван', () => {
+    const cjk = judge([
+      v('u1', 'unmet', 1, { sessionId: 'ses_1', agentId: '\u5168\u6808-1' }),
+      v('m1', 'met', 2, { sessionId: 'ses_2', agentId: '\u6D4B\u8BD5-1' }),
+    ]);
+    expect(cjk.met).toEqual([]);
+    expect(cjk.gaps[0]).toMatchObject({ kind: 'unmet' });
+    const digit = judge([
+      v('u1', 'unmet', 1, { sessionId: 'ses_1', agentId: '\u5168\u6808-1' }),
+      v('m1', 'met', 2, { sessionId: 'ses_2', agentId: '1' }),
+    ]);
+    expect(digit.met).toEqual([]);
+    const cyr = judge([
+      v('u1', 'unmet', 1, { sessionId: 'ses_1', agentId: '\u0438\u0432\u0430\u043D' }),
+      v('m1', 'met', 2, { sessionId: 'ses_2', agentId: 'bah' }),
+    ]);
+    expect(cyr.met).toEqual([]);
+    expect(cyr.gaps[0]).toMatchObject({ kind: 'unmet' });
+    // The same agent again is still one reviewer.
+    const again = judge([
+      v('u1', 'unmet', 1, { sessionId: 'ses_1', agentId: '\u5168\u6808-1' }),
+      v('m1', 'met', 2, { sessionId: 'ses_3', agentId: '\u5168\u6808-1' }),
+    ]);
+    expect(again.met).toEqual(['AC2']);
+  });
+
+  it("ids that fold to nothing (' ', a zero-width space) are never the same reviewer", () => {
+    const j = judge([
+      v('u1', 'unmet', 1, { sessionId: 'ses_1', agentId: ' ' }),
+      v('m1', 'met', 2, { sessionId: 'ses_2', agentId: '\u200B' }),
+    ]);
+    expect(j.met).toEqual([]);
+    expect(j.gaps[0]).toMatchObject({ kind: 'unmet' });
+    const sessions = judge([
+      v('u1', 'unmet', 1, { sessionId: ' ', agentId: null }),
+      v('m1', 'met', 2, { sessionId: '\u200B', agentId: null }),
+    ]);
+    expect(sessions.met).toEqual([]);
+  });
+});
+
+describe('identityKey (T14850 B5)', () => {
+  it('normalizes case, separators and a trailing @host, and matches sessions or agents', () => {
+    for (const spelling of ['CleoDev', 'cleo-dev', 'CLEO_DEV', 'cleo.dev', 'cleo-dev@mac-mini']) {
+      expect(identityKey(spelling)).toBe('cleodev');
+    }
+    expect(identityKey('@cleo-dev')).toBe('cleodev');
+    expect(identityKey('agentmbx-dev')).not.toBe('cleodev');
+    const authors = { sessionIds: ['ses_a'], agentIds: ['cleo-dev'] };
+    expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: 'CleoDev@mac' })).toBe(true);
+    expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: null })).toBe(false);
+    expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: 'agentmbx-dev' })).toBe(false);
+  });
+});
+
+describe('identityKey folds through the UTS #39 confusables table (T14885)', () => {
+  it('folds capital Greek Ι and Cyrillic І to i, like ASCII I, so a capital-I spoof is refused (T14885 review)', () => {
+    expect(identityKey('\u0399van-dev')).toBe(identityKey('Ivan-dev'));
+    expect(identityKey('\u0406van-dev')).toBe(identityKey('Ivan-dev'));
+    expect(identityKey('\u03B9van-dev')).toBe(identityKey('Ivan-dev'));
+    expect(identityKey('\u0456van-dev')).toBe(identityKey('Ivan-dev'));
+  });
+  it('folds look-alikes from scripts the old table missed', () => {
+    // Armenian օ, Cherokee Ꭺ, dotless ı, small-capital ᴄ, Latin alpha ɑ.
+    expect(identityKey('cle\u0585-dev')).toBe('cleodev');
+    expect(identityKey('\u13AAgent')).toBe('agent');
+    expect(identityKey('cl\u0131o')).toBe(identityKey('clio'));
+    expect(identityKey('\u1D04leo-dev')).toBe('cleodev');
+    expect(identityKey('\u0251gent')).toBe('agent');
+    // ʼ (a modifier letter) folds to an apostrophe, which the key drops.
+    expect(identityKey('cleo\u02BCdev')).toBe('cleodev');
+  });
+
+  it('strips the Hangul fillers and other default-ignorable characters as invisible', () => {
+    for (const filler of ['\u3164', '\u115F', '\u1160', '\uFFA0', '\u034F', '\uFE0F']) {
+      expect(identityKey('cleo' + filler + '-dev')).toBe('cleodev');
+    }
+    // A handle made only of fillers folds to nothing, so it can never match a reviewer.
+    expect(identityKey('\u3164\u3164')).toBe('');
+  });
+
+  it('a look-alike author spelled with the new characters is refused as reviewer', () => {
+    const authors = { sessionIds: ['ses_a'], agentIds: ['cleo-dev'] };
+    for (const spoof of ['cle\u0585-dev', '\u1D04leo-dev', 'cleo\u3164-dev', 'cleo\u02BC-dev']) {
+      expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: spoof })).toBe(true);
+    }
+    expect(reviewerIsAuthor(authors, { sessionId: 'ses_b', agentId: 'agentmbx-dev' })).toBe(false);
+  });
+
+  it('the committed table is byte-for-byte the generator output for the vendored UTS #39 source (T14885 review nit)', async () => {
+    // The metadata above is only a format check. Regenerate from the vendored confusables.txt
+    // with the generator itself and compare, so a hand edit or a stale table fails here.
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const vendored = readFileSync(path.join(here, 'fixtures/confusables-uts39.txt'));
+    expect(createHash('sha256').update(vendored).digest('hex')).toBe(CONFUSABLES_SOURCE_SHA256);
+    const generator = path.resolve(here, '../../../../../scripts/generate-confusables.mjs');
+    const { renderConfusables } = (await import(pathToFileURL(generator).href)) as {
+      renderConfusables: (raw: Buffer) => string;
+    };
+    // The generator emits the committed, formatted shape itself, so no formatter pass or scratch file.
+    const committed = readFileSync(path.join(here, '../confusables.generated.ts'), 'utf8');
+    expect(committed).toBe(renderConfusables(vendored));
+  });
+
+  it('the table is the generated UTS #39 data, not a hand-picked list', () => {
+    expect(CONFUSABLES_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(CONFUSABLES_SOURCE_SHA256).toMatch(/^[0-9a-f]{64}$/);
+    expect(CONFUSABLES_DATA.split('\n').length).toBeGreaterThan(6000);
+  });
+
+  it('the generated table is typed as string, so its declaration does not repeat the 6,704 entries (Core Bundle Budget, T14885 review)', () => {
+    // Without the annotation tsc writes the whole literal into the .d.ts with non-ASCII
+    // characters escaped as \\uXXXX, which made the .d.ts 109 KB and put dist over 46 MB.
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const source = readFileSync(path.join(here, '../confusables.generated.ts'), 'utf8');
+    expect(source).toContain('export const CONFUSABLES_DATA: string =');
+    const generator = readFileSync(
+      path.resolve(here, '../../../../../scripts/generate-confusables.mjs'),
+      'utf8',
+    );
+    expect(generator).toContain("'export const CONFUSABLES_DATA: string'");
+    const dts = path.resolve(here, '../../../../dist/tasks/confusables.generated.d.ts');
+    if (existsSync(dts)) {
+      expect(readFileSync(dts, 'utf8')).toContain('CONFUSABLES_DATA: string;');
+      expect(statSync(dts).size).toBeLessThan(5000);
+    }
   });
 });

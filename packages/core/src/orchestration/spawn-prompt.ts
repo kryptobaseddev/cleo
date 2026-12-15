@@ -52,6 +52,7 @@ import { subjectSlug } from '../docs/doc-name-rule.js';
 import { normalizeSlug } from '../docs/slug-normalize.js';
 import { provisionIsolatedShell } from '../sdk/isolation.js';
 import { resolveSkillLocation, resolveSkillPath } from '../skills/skill-paths.js';
+import { publishInstructionLines } from '../spawn/publish-instruction.js';
 import { buildLeanChangeBlock } from './lean-change.js';
 import {
   buildBudgetedPsycheMemoryBlock,
@@ -351,6 +352,12 @@ export interface BuildSpawnPromptInput {
    */
   leadMailbox?: string;
   /**
+   * AgentMBX mailbox this agent claims (`t123-worker`), set when spawn posts it
+   * to the Nexus hub directory (T14884). The Agent Coordination section names
+   * it so the agent holds the mailbox the directory lists.
+   */
+  workerMailbox?: string;
+  /**
    * Whether `orchestrate.leadWorker.v1` is on. With it on and a
    * {@link leadMailbox} known, a tier-0 prompt (which has no Agent
    * Coordination section) carries one line naming the lead mailbox and how to
@@ -441,6 +448,8 @@ export interface BuildSpawnPromptInput {
    * @task T9226
    */
   spawnCloneExclude?: readonly string[];
+  /** T14775 AC3 — approved `--local-only` opt-out: the worker is told not to publish. */
+  localOnly?: { reason: string };
   /**
    * ORC-006 worker budget constraints injected into the spawn prompt.
    *
@@ -657,6 +666,7 @@ function buildWorktreeSetupBlock(
   worktreeBranch: string,
   taskId: string,
   identity: { sessionId?: string | null; agentId?: string | null } = {},
+  localOnly?: { reason: string },
 ): string {
   // Derive projectHash from the canonical path layout:
   //   ~/.local/share/cleo/worktrees/<projectHash>/<taskId>
@@ -697,6 +707,7 @@ function buildWorktreeSetupBlock(
     isolation.preamble.trimEnd(),
     '```',
     '',
+    ...[publishInstructionLines(localOnly).join(' '), ''],
     `**CRITICAL — WORKTREE ISOLATION**: commit only to \`${worktreeBranch}\`; the orchestrator integrates with \`git merge --no-ff\` (ADR-062). Forbidden: \`git checkout\`, \`git switch\`, \`git branch -b/-D\`, \`git reset --hard\`, \`git worktree add/remove\`, \`git rebase\`, \`git stash pop\`, \`git push --force\`.`,
   ].join('\n');
 }
@@ -1603,10 +1614,18 @@ function buildDashboardContextBlock(summary: string): string {
  *
  * @param taskId - Task the spawned agent works on, cited in every message.
  * @param leadMailbox - AgentMBX mailbox of the spawning lead, when known.
+ * @param workerMailbox - Mailbox this agent claims, when spawn assigned one (T14884).
  * @returns Markdown section ready to concatenate into the spawn prompt.
  * @task T13943
  */
-function buildAgentCoordinationBlock(taskId: string, leadMailbox?: string): string {
+function buildAgentCoordinationBlock(
+  taskId: string,
+  leadMailbox?: string,
+  workerMailbox?: string,
+): string {
+  const identity = workerMailbox
+    ? `1. Identity first: \`mbx_whoami\`. If it shows no identity, claim \`${workerMailbox}\` with \`mbx_identity\` (register it with role worker if it does not exist) before any other mbx tool: the Nexus hub directory lists you under that name. Claude Code Agent-tool subagents share their parent session's identity.`
+    : "1. Identity first: `mbx_whoami`. If it shows no identity, claim one with `mbx_identity` before any other mbx tool. Claude Code Agent-tool subagents share their parent session's identity.";
   const lead = leadMailbox
     ? `Your lead's mailbox: \`${leadMailbox}\`. Native workers send reports and completion messages there.`
     : `No lead mailbox was given at spawn: look for it in the task notes (\`cleo show ${taskId} --full\`), otherwise name the gap in your return.`;
@@ -1616,7 +1635,7 @@ function buildAgentCoordinationBlock(taskId: string, leadMailbox?: string): stri
     `Talk to your lead and other agents over AgentMBX, citing \`${taskId}\` in every message. ${lead}`,
     ORCA_REPORT_TRANSPORT,
     '',
-    "1. Identity first: `mbx_whoami`. If it shows no identity, claim one with `mbx_identity` before any other mbx tool. Claude Code Agent-tool subagents share their parent session's identity.",
+    identity,
     '2. `mbx_inbox` at start and after every wait; `mbx_send` to your lead; `mbx_reply` in a thread; `mbx_ack` what you acted on.',
     '3. Without the MCP server you can only send: `agentmbx send --as <you> --to <lead> --subject "<subject>" -m "<message>"`. Reading, replying and acking need this session\'s MCP lease.',
     '',
@@ -1810,10 +1829,16 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
     // to the deterministic handle (mirrors `deriveAgentHandle`) so a prompt
     // built without an explicit handle still attributes to a stable agent.
     authoredSections.push(
-      buildWorktreeSetupBlock(worktreePath, worktreeBranch, taskId, {
-        sessionId,
-        agentId,
-      }),
+      buildWorktreeSetupBlock(
+        worktreePath,
+        worktreeBranch,
+        taskId,
+        {
+          sessionId,
+          agentId,
+        },
+        input.localOnly,
+      ),
     );
   }
   // Spawn-clone exclude filter (T9226) — emitted when the engine applied
@@ -1835,7 +1860,9 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
   // Agent Coordination (T13943, D11172) — tier 1/2 agents coordinate over
   // AgentMBX; the CONDUIT subscription block it replaces could not run.
   if (tier >= 1) {
-    authoredSections.push(buildAgentCoordinationBlock(taskId, input.leadMailbox));
+    authoredSections.push(
+      buildAgentCoordinationBlock(taskId, input.leadMailbox, input.workerMailbox),
+    );
   } else if (input.leadWorkerV1 === true && input.leadMailbox) {
     // T14429 — tier 0 stays minimal, but a lead/worker worker needs its address.
     authoredSections.push(buildTier0LeadReportLine(taskId, input.leadMailbox));

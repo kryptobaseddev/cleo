@@ -513,6 +513,81 @@ export function createAgentMbxClient(runner?: MbxRunner): AgentMbxClient {
   };
 }
 
+/** A local mailbox a live provider session holds, as host presence posts it (T14884). */
+export interface MbxLiveMailbox {
+  /** Mailbox name. */
+  name: string;
+  /** Harness of the holder, e.g. `claude-code`, `codex`, `opencode`. */
+  harness: string;
+  /** `online` while held by a live session, `idle` while its session is idle. */
+  status: 'online' | 'idle';
+}
+
+/** Provider CLI names agentmbx reports that differ from the Nexus harness name. */
+const HARNESS_OF_CLI: Readonly<Record<string, string>> = { claude: 'claude-code' };
+
+/**
+ * The Nexus harness name of an agentmbx holder CLI (`claude` → `claude-code`;
+ * others, e.g. `codex`, `opencode`, unchanged, lowercased).
+ *
+ * @param cli - Holder CLI.
+ * @returns The harness name.
+ */
+export function harnessOfMbxCli(cli: string): string {
+  const c = cli.trim().toLowerCase();
+  return HARNESS_OF_CLI[c] ?? c;
+}
+
+/**
+ * Every registered, non-retired local mailbox a provider session holds
+ * (`agentmbx identity list --all --json`, read-only): state `held` → online,
+ * `idle` → idle. Only name, harness and status are returned; session ids,
+ * paths and descriptions are dropped. A spawned worker that claims a mailbox
+ * shows here with its harness, so host presence lists it (T14884).
+ *
+ * @param runner - Process runner (default {@link runAgentMbx}, absent when
+ *   `CLEO_AGENTMBX_DISABLE=1`).
+ * @returns The mailboxes, or a warning; never throws.
+ */
+export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<MbxLiveMailbox[]>> {
+  const run =
+    runner ?? (process.env['CLEO_AGENTMBX_DISABLE'] === '1' ? disabledRunner : runAgentMbx);
+  const r = await run(['identity', 'list', '--all', '--json']);
+  if (r.missing) return { ok: false, warning: 'agentmbx is not installed (not on PATH)' };
+  if (r.exitCode !== 0) {
+    return { ok: false, warning: `agentmbx identity list failed (exit ${r.exitCode ?? 'killed'})` };
+  }
+  const rows = asRecord(parseJson(r.stdout))?.['identities'];
+  if (!Array.isArray(rows)) return { ok: false, warning: 'agentmbx identity list: no identities' };
+  const value: MbxLiveMailbox[] = [];
+  for (const row of rows.map(asRecord)) {
+    const state = row?.['state'];
+    if (state !== 'held' && state !== 'idle') continue;
+    if (row?.['registered'] !== true || row?.['retired'] === true) continue;
+    const name = str(row, 'name');
+    const cli = str(asRecord(row?.['holder']), 'cli');
+    if (!MBX_NAME.test(name) || cli === '') continue;
+    value.push({
+      name,
+      harness: harnessOfMbxCli(cli),
+      status: state === 'held' ? 'online' : 'idle',
+    });
+  }
+  return { ok: true, value };
+}
+
+/**
+ * The AgentMBX mailbox of the worker `orchestrate spawn` starts for a task
+ * (`t123-worker`): named in its prompt and posted to the hub directory (T14884).
+ *
+ * @param taskId - Task id.
+ * @returns A {@link MBX_NAME}, or `null` when the task id cannot form one.
+ */
+export function workerMailboxName(taskId: string): string | null {
+  const name = `${taskId.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-worker`.slice(0, 40);
+  return MBX_NAME.test(name) ? name : null;
+}
+
 /**
  * A registerable project or epic mailbox, capped at AgentMBX's 40 characters.
  * The hash covers untruncated inputs so normalization and truncation retain
@@ -540,6 +615,122 @@ export function leadMailboxName(projectName: string, projectId: string, epicId?:
     .slice(0, 12);
   const suffix = `${epic}-${hash}-lead`;
   return `${(slug || 'project').slice(0, 40 - suffix.length)}${suffix}`;
+}
+
+/** Why a client-isolation guard refused a send. */
+export const E_CLIENT_ISOLATION = 'E_CLIENT_ISOLATION';
+
+/**
+ * Mailbox namespace a `client: true` project may use (client/employer isolation).
+ * Absent for an ordinary project.
+ */
+export interface ClientIsolationPolicy {
+  /** Exact mailbox names the project owns (its recorded lead mailbox). */
+  names: readonly string[];
+  /** Mailbox-name prefixes the project owns; a name must be the prefix or start with `<prefix>-`. */
+  prefixes: readonly string[];
+}
+
+/** Strips the `-[0-9a-f]{12}-lead` suffix (and an epic `-t<digits>` token before it) of a {@link leadMailboxName}. */
+function leadMailboxSlug(name: string): string | null {
+  const m = /^(.*?)-[0-9a-f]{12}-lead$/.exec(name);
+  const rest = m?.[1]?.replace(/-t[0-9]+$/, '');
+  return rest && MBX_NAME.test(rest) ? rest : null;
+}
+
+/**
+ * Read the client-isolation policy of a project (`orchestrate.client`, default false).
+ *
+ * A client project owns its recorded lead mailbox, the slug prefix of that name
+ * (its epic leads), and an optional explicit `orchestrate.clientNamespace`. A client
+ * project with none of these owns nothing, so every send is refused (fail closed).
+ *
+ * @param projectRoot - Project root.
+ * @returns The policy, or `null` when the project is not a client project.
+ */
+export async function resolveClientIsolation(
+  projectRoot: string,
+): Promise<ClientIsolationPolicy | null> {
+  const orchestrate = (await loadConfig(projectRoot)).orchestrate;
+  if (orchestrate?.client !== true) return null;
+  const names: string[] = [];
+  const prefixes: string[] = [];
+  const lead = orchestrate.leadMailbox?.name;
+  if (lead && MBX_NAME.test(lead)) {
+    names.push(lead);
+    const slug = leadMailboxSlug(lead);
+    if (slug) prefixes.push(slug);
+  }
+  const ns = orchestrate.clientNamespace;
+  if (ns && MBX_NAME.test(ns)) prefixes.push(ns);
+  return { names, prefixes };
+}
+
+/**
+ * The local mailbox part of `name` or `name@host`; `null` for a malformed address
+ * (empty local or host part, more than one `@`, or a part that is not a valid mailbox name).
+ */
+function localMailboxPart(address: string): string | null {
+  const parts = address.split('@');
+  if (parts.length > 2) return null;
+  if (!parts.every((x) => MBX_NAME.test(x))) return null;
+  return parts[0] ?? null;
+}
+
+/** True when `address` (`name` or `name@host`) is inside the policy's namespace. */
+function inClientNamespace(policy: ClientIsolationPolicy, address: string): boolean {
+  const name = localMailboxPart(address);
+  if (name === null) return false;
+  return (
+    policy.names.includes(name) ||
+    policy.prefixes.some((p) => name === p || name.startsWith(`${p}-`))
+  );
+}
+
+/**
+ * Wrap a client so a `client: true` project cannot send from or to a mailbox
+ * outside its own namespace. Every other call passes through. A refusal returns
+ * `{ ok: false, warning }` like any failed adapter call (nothing throws), and the
+ * underlying client is never called.
+ *
+ * @param client - The adapter to wrap.
+ * @param policy - From {@link resolveClientIsolation}; `null` returns `client` unchanged.
+ * @returns A guarded client.
+ */
+export function withClientIsolation(
+  client: AgentMbxClient,
+  policy: ClientIsolationPolicy | null,
+): AgentMbxClient {
+  if (!policy) return client;
+  return {
+    ...client,
+    async send(input) {
+      const targets = [input.as, ...input.to.split(',').map((t) => t.trim())];
+      const outside = targets.filter((t) => !inClientNamespace(policy, t));
+      if (outside.length > 0) {
+        return {
+          ok: false,
+          warning: `${E_CLIENT_ISOLATION}: this is a client project, so mail may only use its own mailbox namespace; refused ${outside.join(', ')}. Set orchestrate.clientNamespace to the project's own mailbox prefix, or run cleo upgrade to record its lead mailbox.`,
+        };
+      }
+      return client.send(input);
+    },
+  };
+}
+
+/**
+ * The project's client for sending: {@link withClientIsolation} over `client`
+ * using the project's `orchestrate.client` setting.
+ *
+ * @param projectRoot - Project root.
+ * @param client - Adapter. Default {@link createAgentMbxClient}.
+ * @returns A guarded client for a client project, otherwise `client` itself.
+ */
+export async function createProjectAgentMbxClient(
+  projectRoot: string,
+  client: AgentMbxClient = createAgentMbxClient(),
+): Promise<AgentMbxClient> {
+  return withClientIsolation(client, await resolveClientIsolation(projectRoot));
 }
 
 /** Provider CLI the lead claims from; `CLEO_HOOK_PROVIDER`, else `claude`. */
@@ -650,4 +841,184 @@ export async function resolveLeadMailbox(
     `${message} Lead mailbox omitted from worker prompts. ${fix}`,
   );
   return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// agentmbx/core transport seam (Unified MCP Hub Phase 1.6)
+// ---------------------------------------------------------------------------
+
+/**
+ * npm range of the in-process `agentmbx/core` API this seam targets.
+ * `agentmbx@0.5.64` publishes `exports["./core"]` (`openMailbox`, `Mailbox`).
+ * CLEO does not depend on it yet: the CLI runner stays the default, and a host
+ * that has the package passes `openMailbox` to {@link createAgentMbxCoreTransport}.
+ */
+export const AGENTMBX_CORE_TARGET = '^0.5.64';
+
+/** The subset of agentmbx/core `SendInput` this seam sends. */
+export interface AgentMbxCoreSendInput {
+  /** Recipient mailbox(es). */
+  to: string | string[];
+  /** Subject line. */
+  subject?: string;
+  /** Message body. */
+  body?: string;
+  /** Message kind. */
+  kind?: MbxKind;
+  /** Thread parent. */
+  replyTo?: string;
+  /** Delivery key (1-100 chars); a repeat answers with the original message. */
+  idempotencyKey?: string;
+  /** Ask for a receipt token. */
+  receiptToken?: boolean;
+}
+
+/** The subset of agentmbx/core `SendResult` this seam reads. */
+export interface AgentMbxCoreSendResult {
+  /** True when the idempotency key was already stored. */
+  duplicate: boolean;
+  /** Message id. */
+  id: string;
+  /** Delivery receipt token, when issued. */
+  receipt_token?: string;
+}
+
+/** The subset of agentmbx/core `InboxItem` this seam reads. */
+export interface AgentMbxCoreInboxItem {
+  /** Message id. */
+  id: string;
+  /** Sender mailbox. */
+  from: string;
+  /** Subject line. */
+  subject: string;
+}
+
+/**
+ * Structural subset of agentmbx/core `Mailbox` (from `openMailbox({ as, cli, session })`).
+ * Each method may return its value directly (0.5.x, SQLite-backed) or a promise
+ * (the stateless relay client), and throws or rejects with `MbxError`
+ * (`{ code }`) on failure; the transport awaits either shape.
+ */
+export interface AgentMbxCoreMailbox {
+  /** Send one message as the bound identity. */
+  send(input: AgentMbxCoreSendInput): AgentMbxCoreSendResult | Promise<AgentMbxCoreSendResult>;
+  /** The bound identity's inbox (unread by default). */
+  inbox(opts?: {
+    all?: boolean;
+    limit?: number;
+  }): AgentMbxCoreInboxItem[] | Promise<AgentMbxCoreInboxItem[]>;
+  /** Release the SQLite store handle. */
+  close(): void | Promise<void>;
+}
+
+/** Opens a mailbox for one selection; agentmbx/core `openMailbox` fits this shape. */
+export type AgentMbxCoreOpener = (selection: {
+  as: string;
+  cli?: string;
+  session?: string;
+}) => AgentMbxCoreMailbox | Promise<AgentMbxCoreMailbox>;
+
+/**
+ * The message transport CLEO's send and inbox paths need. The CLI client
+ * ({@link createAgentMbxClient}) and the in-process core adapter
+ * ({@link createAgentMbxCoreTransport}) both satisfy it, so a caller can swap
+ * one for the other without touching call sites.
+ */
+export type AgentMbxTransport = Pick<AgentMbxClient, 'send' | 'inbox'>;
+
+function coreWarning(op: string, err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code + ': '
+      : '';
+  const message = err instanceof Error ? err.message : String(err);
+  return 'agentmbx/core ' + op + ' failed: ' + code + message;
+}
+
+/**
+ * Adapt agentmbx/core into an {@link AgentMbxTransport}.
+ *
+ * Same contract as the CLI client: nothing throws, failures come back as
+ * `{ ok: false, warning }`, and every mailbox opened is closed again. Owner-grant
+ * inbox reads stay CLI-only and fail closed here.
+ *
+ * @param open - agentmbx/core `openMailbox` (or a test double).
+ * @returns A transport backed by in-process mailboxes.
+ */
+export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxTransport {
+  return {
+    async send(input: MbxSendInput): Promise<MbxOutcome<MbxSendResult>> {
+      if (!MBX_NAME.test(input.as)) {
+        return { ok: false, warning: 'invalid sender mailbox: ' + input.as };
+      }
+      const to = input.to
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (to.length === 0) return { ok: false, warning: 'no recipient' };
+      let mailbox: AgentMbxCoreMailbox | undefined;
+      try {
+        mailbox = await open({ as: input.as });
+        const sent = await mailbox.send({
+          to: to.length === 1 ? to[0] : to,
+          subject: input.subject,
+          body: input.body,
+          kind: input.kind ?? 'message',
+          ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+          ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+          receiptToken: true,
+        });
+        return {
+          ok: true,
+          value: {
+            id: sent.id,
+            receiptToken: sent.receipt_token ?? null,
+            duplicate: sent.duplicate,
+          },
+        };
+      } catch (err) {
+        return { ok: false, warning: coreWarning('send', err) };
+      } finally {
+        try {
+          await mailbox?.close();
+        } catch {
+          // close is best-effort; the send outcome stands.
+        }
+      }
+    },
+
+    async inbox(
+      as: string,
+      session?: MbxSession,
+      opts?: MbxInboxOptions,
+    ): Promise<MbxOutcome<MbxInboxMessage[]>> {
+      if (opts?.ownerGrant) {
+        return {
+          ok: false,
+          warning: 'owner-grant inbox reads are CLI-only (agentmbx inbox --owner-grant)',
+        };
+      }
+      let mailbox: AgentMbxCoreMailbox | undefined;
+      try {
+        mailbox = await open({
+          as,
+          ...(session ? { cli: session.cli } : {}),
+          ...(session?.session ? { session: session.session } : {}),
+        });
+        const items = await mailbox.inbox();
+        return {
+          ok: true,
+          value: items.map((m) => ({ id: m.id, from: m.from, subject: m.subject })),
+        };
+      } catch (err) {
+        return { ok: false, warning: coreWarning('inbox', err) };
+      } finally {
+        try {
+          await mailbox?.close();
+        } catch {
+          // best-effort
+        }
+      }
+    },
+  };
 }

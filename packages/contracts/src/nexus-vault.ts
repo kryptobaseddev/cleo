@@ -339,6 +339,20 @@ export interface CloudRestoreResult {
     reason: 'vault-restore' | 'file-identity' | 'foreign-device' | null;
   } | null;
   warnings: CloudWarning[];
+  /**
+   * The step that makes a project restored into another directory usable: the
+   * restored project is only a project from inside that directory (T14901).
+   * Absent when the store is global or already is the current directory.
+   */
+  next?: CloudRestoreNext;
+}
+
+/** The `cd` step after `cleo cloud restore --into <dir>` (T14901). */
+export interface CloudRestoreNext {
+  /** The directory to run the next `cleo` command from. */
+  cd: string;
+  /** The same step as a shell command, with the path quoted when it needs it. */
+  command: string;
 }
 
 /**
