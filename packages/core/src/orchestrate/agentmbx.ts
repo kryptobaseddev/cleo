@@ -577,6 +577,153 @@ export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<
 }
 
 /**
+ * Minutes without activity after which a live agent that still has unacked
+ * mail counts as stuck (T14924).
+ */
+export const STUCK_AGENT_QUIET_MINUTES = 30;
+
+/** A live agent that looks stuck: its session holds the mailbox but does not act (T14924). */
+export interface MbxStuckAgent {
+  /** Mailbox name. */
+  name: string;
+  /** Harness of the holder, e.g. `claude-code`, `codex`. */
+  harness: string;
+  /** Minutes since the session's last activity, or `null` when AgentMBX does not say. */
+  quietMinutes: number | null;
+  /** Mail delivered to the mailbox and not yet acked. */
+  unackedMail: number;
+  /**
+   * Work mail a session wake reached that the session did not take up within
+   * 15 minutes (AgentMBX delivery note `untaken`): wakes that failed, never
+   * pending. `null` when the roster could not be read.
+   */
+  failedWakes: number | null;
+}
+
+/** Options for {@link listStuckAgents}. */
+export interface StuckAgentOptions {
+  /** Process runner (default {@link runAgentMbx}; absent when `CLEO_AGENTMBX_DISABLE=1`). */
+  runner?: MbxRunner;
+  /** Quiet threshold in minutes (default {@link STUCK_AGENT_QUIET_MINUTES}). */
+  quietMinutes?: number;
+  /** Clock, for tests. */
+  now?: Date;
+}
+
+/** Whether an identity row works in `projectRoot` (its repo or one of its project folders). */
+function rowInProject(row: Record<string, unknown> | null, projectRoot: string): boolean {
+  const root = projectRoot.replace(/\/+$/, '');
+  if (str(asRecord(row?.['repo']), 'repo_root').replace(/\/+$/, '') === root) return true;
+  const projects = row?.['projects'];
+  return (
+    Array.isArray(projects) &&
+    projects.some((p) => typeof p === 'string' && (p === root || p.startsWith(`${root}/`)))
+  );
+}
+
+/**
+ * Minutes since a held identity's last activity: the harness or mbx activity
+ * AgentMBX names in the live row's reason, else its `last_activity` stamp.
+ */
+function quietMinutesOf(row: Record<string, unknown> | null, now: Date): number | null {
+  const said = /last (?:mbx )?activity (\d+) min ago/.exec(str(row, 'reason'));
+  if (said) return Number(said[1]);
+  const at = Date.parse(str(row, 'last_activity'));
+  return Number.isFinite(at) ? Math.max(0, Math.floor((now.getTime() - at) / 60_000)) : null;
+}
+
+/**
+ * Failed wakes per local live agent from the `agentmbx agents` roster
+ * (tab-separated; 0.5.66+ appends "N woken work message(s) untaken" to the
+ * reason column of a live row whose session was woken but never read its mail).
+ */
+function failedWakesByName(stdout: string, host: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const line of stdout.split('\n')) {
+    const cols = line.split('\t');
+    if (cols.length < 7 || cols[1] !== 'live') continue;
+    const [name, at] = (cols[0] ?? '').split('@');
+    if (!name || at !== host) continue;
+    const m = /(\d+) woken work message\(s\) untaken/.exec(cols.slice(6).join('\t'));
+    if (m) out.set(name, Number(m[1]));
+  }
+  return out;
+}
+
+/**
+ * Live agents of a project that look stuck (T14924): the mailbox is held by a
+ * live session (state `held`) that has unacked mail and no activity for
+ * `quietMinutes`, or whose session was woken for work mail it never took up.
+ * A failed wake counts on its own: the process lives, the session does not
+ * act. Read-only (`identity list --all --json` and `agents`); never throws.
+ *
+ * @param projectRoot - Project root; only identities working in it are listed.
+ * @param options - Runner, threshold and clock.
+ * @returns The stuck agents (empty when none), or a warning.
+ */
+export async function listStuckAgents(
+  projectRoot: string,
+  options: StuckAgentOptions = {},
+): Promise<MbxOutcome<MbxStuckAgent[]>> {
+  const run =
+    options.runner ?? (process.env['CLEO_AGENTMBX_DISABLE'] === '1' ? disabledRunner : runAgentMbx);
+  const threshold = options.quietMinutes ?? STUCK_AGENT_QUIET_MINUTES;
+  const now = options.now ?? new Date();
+  const [list, roster] = await Promise.all([
+    run(['identity', 'list', '--all', '--json']),
+    run(['agents']),
+  ]);
+  if (list.missing) return { ok: false, warning: 'agentmbx is not installed (not on PATH)' };
+  if (list.exitCode !== 0) {
+    return {
+      ok: false,
+      warning: `agentmbx identity list failed (exit ${list.exitCode ?? 'killed'})`,
+    };
+  }
+  const root = asRecord(parseJson(list.stdout));
+  const rows = root?.['identities'];
+  if (!Array.isArray(rows)) return { ok: false, warning: 'agentmbx identity list: no identities' };
+  const wakes = roster.exitCode === 0 ? failedWakesByName(roster.stdout, str(root, 'host')) : null;
+  const value: MbxStuckAgent[] = [];
+  for (const row of rows.map(asRecord)) {
+    if (row?.['state'] !== 'held' || row['registered'] !== true || row['retired'] === true) {
+      continue;
+    }
+    const name = str(row, 'name');
+    const cli = str(asRecord(row['holder']), 'cli');
+    if (!MBX_NAME.test(name) || cli === '' || !rowInProject(row, projectRoot)) continue;
+    const unread = row['unread'];
+    const unackedMail = typeof unread === 'number' ? unread : 0;
+    const quietMinutes = quietMinutesOf(row, now);
+    const failedWakes = wakes ? (wakes.get(name) ?? 0) : null;
+    const quiet = unackedMail > 0 && quietMinutes !== null && quietMinutes >= threshold;
+    if (!quiet && !(failedWakes && failedWakes > 0)) continue;
+    value.push({ name, harness: harnessOfMbxCli(cli), quietMinutes, unackedMail, failedWakes });
+  }
+  return { ok: true, value };
+}
+
+/**
+ * One briefing warning line for stuck agents (T14924), or `null` when none.
+ * A failed wake is reported as failed, never as pending mail.
+ *
+ * @param agents - From {@link listStuckAgents}.
+ * @returns The `W_STUCK_AGENTS` line, or `null`.
+ */
+export function stuckAgentsLine(agents: readonly MbxStuckAgent[]): string | null {
+  if (agents.length === 0) return null;
+  const parts = agents.map((a) => {
+    const facts = [
+      a.quietMinutes !== null ? `no activity for ${a.quietMinutes} min` : 'activity unknown',
+      `${a.unackedMail} unacked message(s)`,
+      ...(a.failedWakes ? [`wake FAILED for ${a.failedWakes} work message(s)`] : []),
+    ];
+    return `${a.name} (${a.harness}: ${facts.join(', ')})`;
+  });
+  return `W_STUCK_AGENTS: ${agents.length} agent(s) show live but look stuck: ${parts.join('; ')}. Check each session (agentmbx diagnostics --mailbox <name>) or reassign its work.`;
+}
+
+/**
  * The AgentMBX mailbox of the worker `orchestrate spawn` starts for a task
  * (`t123-worker`): named in its prompt and posted to the hub directory (T14884).
  *
