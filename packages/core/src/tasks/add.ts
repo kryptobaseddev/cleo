@@ -1031,6 +1031,7 @@ export async function addTask(
     // placeholder; a too-long title is shortened to the 200-character limit.
     if (!(err instanceof CleoError)) throw err;
     const { buildAddRetryCommand } = await loadRetryCommand();
+    // @sync-invariant none:input-shape an empty or over-long title is refused before anything is written
     throw new CleoError(err.code, err.message, {
       fix: runnableAddFix({ field: 'title', message: err.message }, options, buildAddRetryCommand),
       ...(err.details !== undefined ? { details: err.details } : {}),
@@ -1098,6 +1099,7 @@ export async function addTask(
     } catch (err) {
       if (!(err instanceof CleoError)) throw err;
       const { buildAddRetryCommand } = await loadRetryCommand();
+      // @sync-invariant none:input-shape an invalid --type is refused before anything is written
       throw new CleoError(err.code, err.message, {
         fix: runnableAddFix({ field: 'type', message: err.message }, options, buildAddRetryCommand),
         ...(err.details !== undefined ? { details: err.details } : {}),
@@ -1577,6 +1579,7 @@ export async function addTask(
       // T14867 AC3: retry with the closest valid type.
       if (!(err instanceof CleoError)) throw err;
       const { buildAddRetryCommand } = await loadRetryCommand();
+      // @sync-invariant none:input-shape an invalid --type is refused before anything is written
       throw new CleoError(err.code, err.message, {
         fix: runnableAddFix({ field: 'type', message: err.message }, options, buildAddRetryCommand),
         ...(err.details !== undefined ? { details: err.details } : {}),
