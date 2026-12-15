@@ -335,6 +335,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       (await import('../commands/decomposition.js')).decompositionCommand as CommandDef,
   },
   {
+    exportName: 'dedupeCommand',
+    name: 'dedupe',
+    description:
+      'List every task whose title or description names a pull request: cleo dedupe --pr <n>',
+    load: async () => (await import('../commands/dedupe.js')).dedupeCommand as CommandDef,
+  },
+  {
     exportName: 'deleteCommand',
     name: 'delete',
     description: 'Delete a task (soft delete to archive)',
