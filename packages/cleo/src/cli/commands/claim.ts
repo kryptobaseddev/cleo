@@ -93,7 +93,7 @@ export const claimCommand = defineCommand({
  * reassigns the task. `--dry-run` lists them without releasing.
  *
  * Dispatches to tasks.unclaim (mutate); `--unowned` calls
- * `@cleocode/core/task-work/unowned-claims.js`.
+ * `@cleocode/core/task-work/unowned-claims`.
  */
 export const unclaimCommand = defineCommand({
   meta: {
@@ -169,7 +169,7 @@ export const unclaimCommand = defineCommand({
     }
     const { getProjectRoot } = await import('@cleocode/core/paths.js');
     const { listUnownedClaims, releaseUnownedClaims } = await import(
-      '@cleocode/core/task-work/unowned-claims.js'
+      '@cleocode/core/task-work/unowned-claims'
     );
     const options = {
       ...(offlineMinutes !== undefined ? { offlineMinutes } : {}),

@@ -5201,7 +5201,7 @@ export type MutateTasksAddBatchData = {
             priority?: 'low' | 'medium' | 'high' | 'critical';
             labels?: Array<string>;
             type?: 'saga' | 'epic' | 'task' | 'subtask';
-            acceptance?: Array<string>;
+            acceptance?: Array<string> | string;
             phase?: string;
             size?: 'small' | 'medium' | 'large';
             notes?: string;
