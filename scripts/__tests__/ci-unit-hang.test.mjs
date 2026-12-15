@@ -16,13 +16,25 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { freeMemoryFraction } from '../ci-flaky-quarantine.mjs';
+import {
+  freeMemoryFraction,
+  parseMemoryPressure,
+  processTree,
+  runnerFreeMemoryFraction,
+} from '../ci-flaky-quarantine.mjs';
 import HangStateReporter from '../vitest-hang-reporter.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -231,5 +243,152 @@ describe('ci.yml timeouts', () => {
     expect(src).toContain('vitest-hang-reporter.mjs');
     expect(src).toContain('VITEST_HANG_STATE');
     expect(existsSync(path.resolve(HERE, '../vitest-hang-reporter.mjs'))).toBe(true);
+  });
+});
+
+describe('#3155 review nits (T14902)', () => {
+  let dir;
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), 'hang-nits-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('nit 3: a file that is queued but not started yet (still loading) is named', () => {
+    process.env.VITEST_HANG_STATE = path.join(dir, 'state.json');
+    try {
+      const r = new HangStateReporter();
+      r.onTestModuleQueued({ relativeModuleId: 'loads-forever.test.ts' });
+      r.onTestModuleQueued({ relativeModuleId: 'done.test.ts' });
+      r.onTestModuleStart({ relativeModuleId: 'done.test.ts' });
+      r.onTestModuleEnd({ relativeModuleId: 'done.test.ts' });
+      const state = JSON.parse(readFileSync(process.env.VITEST_HANG_STATE, 'utf8'));
+      expect(state.running.map((x) => [x.file, x.phase])).toEqual([
+        ['loads-forever.test.ts', 'loading'],
+      ]);
+    } finally {
+      delete process.env.VITEST_HANG_STATE;
+    }
+  });
+
+  it('nit 3: real vitest that hangs while a file loads leaves that file in the state as loading', async () => {
+    const vitestBin = path.resolve(HERE, '../../node_modules/vitest/vitest.mjs');
+    if (!existsSync(vitestBin)) return;
+    copyFileSync(
+      path.resolve(HERE, '../vitest-hang-reporter.mjs'),
+      path.join(dir, 'hang-reporter.mjs'),
+    );
+    writeFileSync(
+      path.join(dir, 'vitest.config.mjs'),
+      'export default { test: { include: ["hangs-loading.test.mjs"] } };\n',
+    );
+    writeFileSync(path.join(dir, 'hangs-loading.test.mjs'), 'await new Promise(() => {});\n');
+    const state = path.join(dir, 'state.json');
+    const child = spawnSync(
+      process.execPath,
+      [vitestBin, 'run', '--reporter=./hang-reporter.mjs', '--reporter=dot'],
+      {
+        cwd: dir,
+        encoding: 'utf8',
+        timeout: 20_000,
+        killSignal: 'SIGKILL',
+        env: { ...process.env, VITEST_HANG_STATE: state, CI: '1' },
+      },
+    );
+    // The run is killed by the timeout: it hung while loading.
+    expect(child.signal === 'SIGKILL' || child.error).toBeTruthy();
+    const recorded = existsSync(state) ? JSON.parse(readFileSync(state, 'utf8')).running : [];
+    expect(recorded.map((x) => x.file)).toContain('hangs-loading.test.mjs');
+  }, 40_000);
+
+  it('nit 2: the process tree includes a descendant that left the group', () => {
+    const ps = ['  100     1', '  200   100', '  300   200', '  400     1', '  500   400'].join(
+      '\n',
+    );
+    expect(processTree(100, ps).sort((a, b) => a - b)).toEqual([100, 200, 300]);
+  });
+
+  it('nit 2: a hung vitest started in its own process group is killed too', () => {
+    // The stand-in starts a grandchild detached (its own group), as pnpm 12 does with vitest.
+    const script = path.join(dir, 'regroup.mjs');
+    writeFileSync(
+      script,
+      "import { spawn } from 'node:child_process';\n" +
+        "import { writeFileSync } from 'node:fs';\n" +
+        'const g = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });\n' +
+        'writeFileSync(' +
+        JSON.stringify(path.join(dir, 'other-group.pid')) +
+        ', String(g.pid));\n' +
+        'console.log("started");\n' +
+        'setInterval(() => {}, 1000);\n',
+    );
+    const r = spawnSync(
+      process.execPath,
+      [SCRIPT, 'run', '--log', path.join(dir, 'log'), '--report', path.join(dir, 'r.json'), '--'],
+      {
+        cwd: dir,
+        encoding: 'utf8',
+        timeout: 60_000,
+        env: {
+          ...process.env,
+          FLAKY_VITEST_COMMAND: JSON.stringify([process.execPath, script]),
+          FLAKY_HANG_SILENCE_MS: '1500',
+          FLAKY_HANG_POLL_MS: '200',
+          FLAKY_QUARANTINE_GH: process.execPath,
+          GITHUB_STEP_SUMMARY: '',
+          GITHUB_EVENT_NAME: '',
+        },
+      },
+    );
+    expect(r.status).toBe(1);
+    const pid = Number(readFileSync(path.join(dir, 'other-group.pid'), 'utf8'));
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    if (alive) process.kill(pid, 'SIGKILL');
+    expect(alive).toBe(false);
+  });
+
+  it('nit 4: macOS free memory comes from memory_pressure', () => {
+    expect(
+      parseMemoryPressure('The system has 1234 pages\nSystem-wide memory free percentage: 37%\n'),
+    ).toBe(0.37);
+    expect(parseMemoryPressure('nothing here')).toBeNull();
+    const fake = path.join(dir, 'pressure.mjs');
+    writeFileSync(fake, 'console.log("System-wide memory free percentage: 2%");\n');
+    const saved = { ...process.env };
+    try {
+      process.env.FLAKY_MEMINFO_FILE = path.join(dir, 'no-meminfo');
+      process.env.FLAKY_MEMORY_PRESSURE_COMMAND = JSON.stringify([process.execPath, fake]);
+      expect(runnerFreeMemoryFraction('darwin')).toBe(0.02);
+      expect(runnerFreeMemoryFraction('win32')).toBeNull();
+    } finally {
+      process.env = saved;
+    }
+  });
+
+  it('nit 1: the macOS step limit leaves real margin over the longest run (77.5 min) and stays under the job', () => {
+    const ci = parseYaml(readFileSync(CI_YML, 'utf8'));
+    const job = ci.jobs['unit-tests'];
+    const step = job.steps.find((s) => String(s.name).startsWith('Run unit tests'));
+    const macStep = Math.max(...numbers(step['timeout-minutes']));
+    expect(macStep).toBeGreaterThanOrEqual(85);
+    expect(macStep).toBeLessThan(Math.max(...numbers(job['timeout-minutes'])));
+  });
+
+  it('nit 5: macos-main.yml runs vitest through the wrapper, with a step timeout below its job', () => {
+    const wf = parseYaml(
+      readFileSync(path.resolve(HERE, '../../.github/workflows/macos-main.yml'), 'utf8'),
+    );
+    const job = wf.jobs['unit-tests'];
+    const step = job.steps.find((s) => String(s.name).startsWith('Run unit tests'));
+    expect(String(step.run)).toContain('scripts/ci-flaky-quarantine.mjs run');
+    expect(String(step.run)).not.toMatch(/^\s*pnpm exec vitest/m);
+    expect(step['timeout-minutes']).toBeDefined();
+    expect(Number(step['timeout-minutes'])).toBeLessThan(Number(job['timeout-minutes']));
   });
 });
