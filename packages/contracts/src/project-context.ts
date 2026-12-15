@@ -173,6 +173,13 @@ export interface ProjectReleaseContext {
   integrationBranches?: string[];
   /** Required successful checks for `pr:` / `ci:` evidence atoms; an entry may pin its app/workflow. */
   prRequiredWorkflows?: Array<string | RequiredCheckPin>;
+  /**
+   * The command that deploys main to each environment (T14877), keyed by the
+   * environment (`<provider>:<probe host>`, as `cleo doctor` names it) or by
+   * provider. `cleo doctor` names it when a deployed SHA trails `origin/main`,
+   * and reports a listed environment with no recorded deployment as unknown.
+   */
+  deployCommands?: Record<string, string>;
 }
 
 /** Schema-compliant project context for LLM agent consumption. */
