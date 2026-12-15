@@ -6,6 +6,7 @@ import {
   createHmac,
   createPrivateKey,
   createPublicKey,
+  type DecipherChaCha20Poly1305,
   diffieHellman,
   generateKeyPairSync,
   hkdfSync,
@@ -55,6 +56,50 @@ export function deriveKey(parent: Uint8Array, purpose: string): Buffer {
   return Buffer.from(hkdfSync('sha256', parent, Buffer.alloc(0), `cleo-nexus/${purpose}/v1`, 32));
 }
 
+/** Bytes of an AEAD envelope ahead of its body: version byte, salt and nonce. */
+const HEADER = 1 + SALT + NONCE;
+
+/**
+ * A streaming {@link seal}: the envelope is {@link Sealer.header}, then every
+ * {@link Sealer.update} output in order, then {@link Sealer.final}. The bytes
+ * are the ones `seal` produces for the same plaintext, so a large plaintext
+ * (a vault snapshot over 2 GiB, T14977) is encrypted in chunks without ever
+ * being held whole.
+ */
+export interface Sealer {
+  /** The version byte, salt and nonce. */
+  readonly header: Buffer;
+  /** Encrypt the next plaintext chunk. */
+  update(chunk: Uint8Array): Buffer;
+  /** The last ciphertext bytes followed by the authentication tag. */
+  final(): Buffer;
+}
+
+/**
+ * Start a streaming {@link seal}.
+ *
+ * @param key - The 32-byte key.
+ * @param purpose - HKDF info of the per-message subkey.
+ * @param context - The AAD the envelope is bound to.
+ * @returns The sealer.
+ */
+export function createSealer(key: Uint8Array, purpose: string, context: string): Sealer {
+  if (key.length !== 32) throw new Error('key must be 32 bytes');
+  const salt = randomBytes(SALT);
+  const nonce = randomBytes(NONCE);
+  const cipher = createCipheriv('chacha20-poly1305', subkey(key, salt, purpose), nonce, {
+    authTagLength: TAG,
+  });
+  // No plaintextLength: chacha20-poly1305 does not use it (only CCM does), and Node aborts the
+  // process when it exceeds int32, which a snapshot over 2 GiB does (T14977).
+  cipher.setAAD(Buffer.from(context, 'utf8'));
+  return {
+    header: Buffer.concat([Buffer.of(AEAD_VERSION), salt, nonce]),
+    update: (chunk) => cipher.update(chunk),
+    final: () => Buffer.concat([cipher.final(), cipher.getAuthTag()]),
+  };
+}
+
 /** AEAD-encrypt `plaintext` under `key`, bound to `context` (AAD) and `purpose` (HKDF info). */
 export function seal(
   key: Uint8Array,
@@ -62,15 +107,96 @@ export function seal(
   purpose: string,
   context: string,
 ): Buffer {
-  if (key.length !== 32) throw new Error('key must be 32 bytes');
-  const salt = randomBytes(SALT);
-  const nonce = randomBytes(NONCE);
-  const cipher = createCipheriv('chacha20-poly1305', subkey(key, salt, purpose), nonce, {
-    authTagLength: TAG,
-  });
-  cipher.setAAD(Buffer.from(context, 'utf8'), { plaintextLength: plaintext.length });
-  const body = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  return Buffer.concat([Buffer.of(AEAD_VERSION), salt, nonce, body, cipher.getAuthTag()]);
+  const s = createSealer(key, purpose, context);
+  return Buffer.concat([s.header, s.update(plaintext), s.final()]);
+}
+
+/**
+ * A streaming {@link open}. Feed the whole envelope to {@link Opener.update} in
+ * any chunking; {@link Opener.final} returns the last plaintext bytes and throws
+ * {@link DecryptError} unless the tag verifies. Plaintext `update` returns is
+ * unauthenticated until `final` succeeds: a caller writing it out discards it
+ * when `final` throws.
+ */
+export interface Opener {
+  /** Consume the next envelope chunk; returns the plaintext it completes. */
+  update(chunk: Uint8Array): Buffer;
+  /** Verify the tag and return the remaining plaintext. */
+  final(): Buffer;
+}
+
+/**
+ * Start a streaming {@link open} of an envelope of exactly `envelopeSize` bytes.
+ *
+ * @param key - The 32-byte key.
+ * @param envelopeSize - Total envelope bytes that will be passed to `update`.
+ * @param purpose - HKDF info of the per-message subkey.
+ * @param context - The AAD the envelope must be bound to.
+ * @returns The opener.
+ * @throws DecryptError when the size cannot hold an envelope.
+ */
+export function createOpener(
+  key: Uint8Array,
+  envelopeSize: number,
+  purpose: string,
+  context: string,
+): Opener {
+  if (envelopeSize < HEADER + TAG) throw new DecryptError('not an AEAD v1 envelope');
+  const bodyEnd = envelopeSize - TAG;
+  const head = Buffer.alloc(HEADER);
+  const tag = Buffer.alloc(TAG);
+  let pos = 0;
+  let decipher: DecipherChaCha20Poly1305 | null = null;
+  const start = (): void => {
+    if (head[0] !== AEAD_VERSION) throw new DecryptError('not an AEAD v1 envelope');
+    const salt = head.subarray(1, 1 + SALT);
+    const nonce = head.subarray(1 + SALT, HEADER);
+    decipher = createDecipheriv('chacha20-poly1305', subkey(key, salt, purpose), nonce, {
+      authTagLength: TAG,
+    });
+    // No plaintextLength: see createSealer.
+    decipher.setAAD(Buffer.from(context, 'utf8'));
+  };
+  return {
+    update(chunk) {
+      const c = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      if (pos + c.length > envelopeSize) throw new DecryptError('envelope longer than declared');
+      const out: Buffer[] = [];
+      let i = 0;
+      while (i < c.length) {
+        if (pos < HEADER) {
+          const n = Math.min(HEADER - pos, c.length - i);
+          c.copy(head, pos, i, i + n);
+          pos += n;
+          i += n;
+          if (pos === HEADER) start();
+        } else if (pos < bodyEnd) {
+          const n = Math.min(bodyEnd - pos, c.length - i);
+          if (decipher === null) throw new DecryptError();
+          out.push(decipher.update(c.subarray(i, i + n)));
+          pos += n;
+          i += n;
+        } else {
+          const n = c.length - i;
+          c.copy(tag, pos - bodyEnd, i, i + n);
+          pos += n;
+          i += n;
+        }
+      }
+      return Buffer.concat(out);
+    },
+    final() {
+      if (pos !== envelopeSize || decipher === null) {
+        throw new DecryptError('envelope shorter than declared');
+      }
+      try {
+        decipher.setAuthTag(tag);
+        return decipher.final();
+      } catch {
+        throw new DecryptError();
+      }
+    },
+  };
 }
 
 export function open(
@@ -79,21 +205,11 @@ export function open(
   purpose: string,
   context: string,
 ): Buffer {
-  const e = Buffer.from(envelope);
-  if (e.length < 1 + SALT + NONCE + TAG || e[0] !== AEAD_VERSION)
-    throw new DecryptError('not an AEAD v1 envelope');
-  const salt = e.subarray(1, 1 + SALT);
-  const nonce = e.subarray(1 + SALT, 1 + SALT + NONCE);
-  const body = e.subarray(1 + SALT + NONCE, e.length - TAG);
-  const tag = e.subarray(e.length - TAG);
+  const o = createOpener(key, envelope.length, purpose, context);
   try {
-    const d = createDecipheriv('chacha20-poly1305', subkey(key, salt, purpose), nonce, {
-      authTagLength: TAG,
-    });
-    d.setAAD(Buffer.from(context, 'utf8'), { plaintextLength: body.length });
-    d.setAuthTag(tag);
-    return Buffer.concat([d.update(body), d.final()]);
-  } catch {
+    return Buffer.concat([o.update(envelope), o.final()]);
+  } catch (err) {
+    if (err instanceof DecryptError) throw err;
     throw new DecryptError();
   }
 }

@@ -1404,7 +1404,7 @@ async function appendCheckpoint(a: {
     }
     try {
       cp = await journal.pushCheckpoint({
-        bundle: fs.readFileSync(bundlePath),
+        bundlePath,
         manifest,
         cursor,
         parentCheckpointId: parent?.checkpointId ?? null,
@@ -1517,11 +1517,10 @@ async function parentLocalRows(
   signers: TrustedSigners,
   t: VaultTarget,
 ): Promise<Record<string, number>> {
-  const restored = await journal.restoreCheckpoint(parent.checkpointId, signers);
   const work = tempDir('cleo-vault-parent-');
   try {
     const bundlePath = path.join(work, 'parent.cleobundle.tar.gz');
-    fs.writeFileSync(bundlePath, restored.bundle);
+    await journal.restoreCheckpointTo(parent.checkpointId, signers, bundlePath);
     const staging = path.join(work, 'staging');
     fs.mkdirSync(staging);
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
@@ -1868,7 +1867,7 @@ async function pushJournalCheckpoint(
         let cp: Checkpoint;
         try {
           cp = await journal.pushCheckpoint({
-            bundle: fs.readFileSync(bundlePath),
+            bundlePath,
             manifest: {
               schemaVersion: SYNC_SCHEMA_VERSION,
               tables,
@@ -2841,11 +2840,10 @@ async function withMergedScratch<T>(
       'nothing was pushed or pulled; restore the stream (`cleo cloud restore`) instead',
     );
   }
-  const restored = await journal.restoreCheckpoint(latest.checkpointId, key.signers);
   const work = tempDir('cleo-reconcile-');
   try {
     const bundlePath = path.join(work, 'checkpoint.cleobundle.tar.gz');
-    fs.writeFileSync(bundlePath, restored.bundle);
+    await journal.restoreCheckpointTo(latest.checkpointId, key.signers, bundlePath);
     const staging = path.join(work, 'staging');
     fs.mkdirSync(staging);
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
@@ -2863,9 +2861,8 @@ async function withMergedScratch<T>(
     if (cutCheckpoint === undefined || cutCheckpoint.checkpointId === latest.checkpointId) {
       fs.copyFileSync(path.join(extractDir, entry.bundlePath), baselinePath);
     } else {
-      const cutRestored = await journal.restoreCheckpoint(cutCheckpoint.checkpointId, key.signers);
       const cutBundle = path.join(work, 'cut.cleobundle.tar.gz');
-      fs.writeFileSync(cutBundle, cutRestored.bundle);
+      await journal.restoreCheckpointTo(cutCheckpoint.checkpointId, key.signers, cutBundle);
       const cutStaging = path.join(work, 'cut-staging');
       fs.mkdirSync(cutStaging);
       const cut = await extractPortableBundle(cutBundle, cutStaging);
@@ -3787,11 +3784,14 @@ async function pullVaultOnlyEntries(a: {
               read.manifest.tables[k]?.hash !== target.manifest.tables[k]?.hash,
           )
       : [];
-  const restored = await journal.restoreCheckpoint(target.checkpointId, key.signers);
   const work = tempDir('cleo-vault-pull-');
   try {
     const bundlePath = path.join(work, 'snapshot.cleobundle.tar.gz');
-    fs.writeFileSync(bundlePath, restored.bundle);
+    const restored = await journal.restoreCheckpointTo(
+      target.checkpointId,
+      key.signers,
+      bundlePath,
+    );
     const staging = path.join(work, 'staging');
     fs.mkdirSync(staging);
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
@@ -4044,14 +4044,12 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
   // Local files this store never synced (no synced snapshot to judge them by)
   // are kept as they are without --force: never overwritten, never removed (T13020).
   const keepUnsynced = hasLocal && !force && !last;
-  const restored = await journal.restoreCheckpoint(target, key.signers, {
-    minCoversSeq: opts.checkpointId ? 0 : (synced?.lastCoversSeq ?? 0),
-  });
-
   const work = tempDir('cleo-vault-restore-');
   try {
     const bundlePath = path.join(work, 'snapshot.cleobundle.tar.gz');
-    fs.writeFileSync(bundlePath, restored.bundle);
+    const restored = await journal.restoreCheckpointTo(target, key.signers, bundlePath, {
+      minCoversSeq: opts.checkpointId ? 0 : (synced?.lastCoversSeq ?? 0),
+    });
     if (hasLocal) await assertStoreQuiescent(t);
     let safetyBackup: string | null = null;
     let safety: ReadonlyMap<string, string | null> = new Map();
@@ -4416,7 +4414,7 @@ async function deepVerify(
   for (const cp of picked.values()) {
     let problem: string | null = null;
     try {
-      await journal.restoreCheckpoint(cp.checkpointId, signers);
+      await journal.restoreCheckpointTo(cp.checkpointId, signers, null);
     } catch (err) {
       // A snapshot the server listed whose checkpoint or bundle then answers
       // 404 is unreadable: a finding about the cloud copy, not a transport
