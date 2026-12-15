@@ -424,17 +424,28 @@ export async function getProjectHandoff(projectRoot: string): Promise<ProjectHan
   const page = await accessor.loadSessions({
     status: 'ended',
     withHandoff: true,
-    newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW + 1 },
+    newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW },
   });
-  const ordered = page
+  const window = page
     .filter((s) => s.status === 'ended' && s.endedAt)
     .sort(
       (a, b) =>
         new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime() ||
         (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
     );
-  const truncated = ordered.length > PROJECT_HANDOFF_SESSION_WINDOW;
-  const window = ordered.slice(0, PROJECT_HANDOFF_SESSION_WINDOW);
+  // A full window probes one row past it (keyset), so no read exceeds the
+  // window (T14453 bounded slices) and truncation is still exact.
+  const oldest = window.at(-1);
+  const truncated =
+    page.length >= PROJECT_HANDOFF_SESSION_WINDOW && oldest?.endedAt
+      ? (
+          await accessor.loadSessions({
+            status: 'ended',
+            withHandoff: true,
+            newestEnded: { limit: 1, before: { endedAt: oldest.endedAt, id: oldest.id } },
+          })
+        ).length > 0
+      : false;
   const byKey = new Map<string, ProjectHandoffWorkstream>();
   let sessionsRead = 0;
   for (const session of window) {

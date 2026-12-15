@@ -46,6 +46,7 @@ import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
 import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/task-claim.js';
+import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
 import { normalizeContinuation } from './handoff.js';
 
@@ -130,21 +131,6 @@ function boardCte(now: string): string {
         COALESCE(t.created_at, '') AS created
       FROM tasks_tasks t
       WHERE t.status NOT IN ('done', 'cancelled', 'archived')))`;
-}
-
-/**
- * SQL for each open task's nearest epic ancestor (`task_id`, `epic_id`): the
- * walk up stops at the first epic. `scope` narrows the starting tasks.
- */
-function nearestEpicCte(scope = ''): string {
-  return `up(task_id, anc_id, depth) AS (
-      SELECT t.id, t.parent_id, 1 FROM tasks_tasks t
-      WHERE t.status NOT IN ('done', 'cancelled', 'archived') AND t.parent_id IS NOT NULL ${scope}
-      UNION ALL
-      SELECT up.task_id, p.parent_id, up.depth + 1 FROM up JOIN tasks_tasks p ON p.id = up.anc_id
-      WHERE (p.type IS NULL OR p.type != 'epic') AND p.parent_id IS NOT NULL AND up.depth < 32),
-    nearest AS (SELECT up.task_id, up.anc_id AS epic_id FROM up
-      JOIN tasks_tasks e ON e.id = up.anc_id AND e.type = 'epic')`;
 }
 
 /** Placeholders for `n` bound values. */
@@ -422,7 +408,7 @@ function pageEpics(db: DatabaseSync, ids: readonly string[]): Map<string, string
   if (ids.length === 0) return new Map();
   const rows = db
     .prepare(
-      `WITH RECURSIVE ${nearestEpicCte(`AND t.id IN (${marks(ids.length)})`)}
+      `${nearestEpicWithClause(`AND t.id IN (${marks(ids.length)})`)}
        SELECT task_id, epic_id FROM nearest`,
     )
     .all(...ids);
@@ -445,7 +431,7 @@ async function rollupEpics(
   ).join(', ');
   const rows = db
     .prepare(
-      `WITH RECURSIVE ${nearestEpicCte()}, ${boardCte(now)},
+      `${nearestEpicWithClause()}, ${boardCte(now)},
          epics AS (SELECT epic_id FROM nearest
            UNION SELECT id FROM tasks_tasks t
            WHERE t.type = 'epic' AND t.status NOT IN ('done', 'cancelled', 'archived'))
