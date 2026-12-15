@@ -646,6 +646,7 @@ export async function dispatchFromCli(
         name: errorCode,
         details: response.error?.details,
         fix: response.error?.fix,
+        retryable: response.error?.retryable,
         alternatives: response.error?.alternatives,
       },
       {
@@ -702,6 +703,7 @@ function emitRawError(
       name: errorCode,
       details: response.error?.details,
       fix: response.error?.fix,
+      retryable: response.error?.retryable,
       alternatives: response.error?.alternatives,
     },
     {

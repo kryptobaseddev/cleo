@@ -380,8 +380,10 @@ describe('AC3: unknown-flag did-you-mean', () => {
         suggestions: ['--slug', '--type'],
         knownFlags: ['--slug', '--type', '--desc'],
       });
-      expect(err.fix).toContain('Try one of: --slug, --type.');
-      expect(err.fix).toContain('--help');
+      // T14867: without the caller's invocation the fix cannot be a rewrite,
+      // so it is the runnable help command (the suggestions stay in the message).
+      expect(err.fix).toBe('cleo docs add --help');
+      expect(err.message).toContain('Did you mean: --slug, --type?');
     });
 
     it('fix property directs to --help when no suggestions', () => {
@@ -391,8 +393,7 @@ describe('AC3: unknown-flag did-you-mean', () => {
         suggestions: [],
         knownFlags: ['--task'],
       });
-      expect(err.fix).toContain('--help');
-      expect(err.fix).not.toContain('Try one of');
+      expect(err.fix).toBe('cleo docs list --help');
     });
 
     it('provides Levenshtein-ranked suggestions for close misspellings', () => {

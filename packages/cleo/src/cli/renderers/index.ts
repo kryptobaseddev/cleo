@@ -42,6 +42,7 @@ import {
   isJsonPointer,
   serializePointerValue,
 } from '@cleocode/core/dispatch/projection';
+import { resolveErrorRecovery } from '@cleocode/core/errors';
 import { drainWarnings, type FormatOptions, formatSuccess } from '@cleocode/core/output';
 import type * as CoreRender from '@cleocode/core/render/index';
 import type { CliEnvelope, CliMeta, Warning } from '@cleocode/lafs';
@@ -326,6 +327,17 @@ export interface CliOutputOptions {
  * @task T4813
  */
 /**
+ * The error, and any partial `data`, of a `{ success: false, error }` payload a
+ * command handed to {@link cliOutput}; `null` for any other payload (T14867 AC1).
+ */
+function failurePayload(data: unknown): { error: Record<string, unknown>; data: unknown } | null {
+  if (typeof data !== 'object' || data === null || !('success' in data) || data.success !== false)
+    return null;
+  if (!('error' in data) || typeof data.error !== 'object' || data.error === null) return null;
+  return { error: { ...data.error }, data: 'data' in data ? data.data : undefined };
+}
+
+/**
  * Write a machine-readable render to stdout, and its emptiness to stderr.
  *
  * `--output id` is contracted to emit one task ID per line; `--output table`
@@ -360,6 +372,34 @@ function writeMachineOutput(text: string, emptyReason?: string): void {
 }
 
 export function cliOutput(data: unknown, opts: CliOutputOptions): void {
+  // T14867 AC1: a failure payload is an error, not data: emit it through
+  // cliError so it gets a `success: false` envelope with `retryable` and
+  // `fix` (null when none is known), instead of a success envelope wrapping it.
+  const failed = failurePayload(data);
+  if (failed !== null) {
+    const failure = failed.error;
+    const code = failure['code'];
+    const codeName = typeof failure['codeName'] === 'string' ? failure['codeName'] : undefined;
+    // @sync-invariant none:local-only re-renders an already-refused result; writes no row
+    cliError(
+      typeof failure['message'] === 'string' ? failure['message'] : String(code ?? 'error'),
+      typeof code === 'number' || typeof code === 'string' ? code : undefined,
+      {
+        ...(codeName !== undefined
+          ? { name: codeName }
+          : typeof code === 'string'
+            ? { name: code }
+            : {}),
+        ...(failure['fix'] !== undefined ? { fix: failure['fix'] } : {}),
+        ...(typeof failure['retryable'] === 'boolean' ? { retryable: failure['retryable'] } : {}),
+        ...(failure['details'] !== undefined ? { details: failure['details'] } : {}),
+      },
+      { operation: opts.operation ?? opts.command },
+      // Keep a partial result the command reported next to the error.
+      failed.data !== undefined ? { data: failed.data } : undefined,
+    );
+    return;
+  }
   const ctx = getFormatContext();
   const fieldCtx = getFieldContext();
   const outputMode = getOutputMode();
@@ -804,10 +844,13 @@ export interface CliErrorDetails {
   details?: unknown;
   /** Copy-paste fix hint for the operator or agent. */
   fix?: unknown;
+  /**
+   * Whether repeating the same command unchanged can succeed, when the
+   * raising code knows; otherwise resolved from the code tables (T14867, T14884).
+   */
+  retryable?: boolean;
   /** Alternative actions the caller can try. */
   alternatives?: Array<{ action: string; command: string }>;
-  /** Whether the same call can succeed later unchanged (T14884). */
-  retryable?: boolean;
 }
 
 /** Options for {@link cliError}. */
@@ -818,6 +861,12 @@ export interface CliErrorOptions {
    * an explicit ADR-086 exception (T12979).
    */
   readonly stderr?: boolean;
+  /**
+   * The partial result a refused command still reports (for example the
+   * installed agent of `cleo agent install --strict`), emitted as the
+   * envelope's `data` next to `error` (T14867).
+   */
+  readonly data?: unknown;
 }
 
 /**
@@ -826,11 +875,13 @@ export interface CliErrorOptions {
  * In JSON format (default / agent mode): emits a canonical `CliEnvelope` error
  * envelope to stdout (to stderr with `options.stderr`). The envelope always
  * includes `meta` (ADR-039).
- * All optional fields (`codeName`, `fix`, `alternatives`, `details`) are
- * included only when they are actually present — no `undefined` keys are emitted.
+ * `error.retryable` (boolean) and `error.fix` (string, or `null` when none is
+ * known) are ALWAYS present (T14867). Other optional fields (`codeName`,
+ * `alternatives`, `details`) are included only when actually present — no
+ * `undefined` keys are emitted.
  *
- * In human format: prints a plain error line to stderr and, when
- * `details.fix` is a string, appends a `Fix: <hint>` line.
+ * In human format: prints a plain error line to stderr and, when a fix is
+ * known, a `Fix: <hint>` line carrying exactly the envelope's `error.fix`.
  *
  * @param message - Human-readable error message.
  * @param code    - Numeric exit code or string error code.
@@ -869,10 +920,19 @@ export function cliError(
     return;
   }
 
+  // T14867: every error says whether an unchanged retry can work and the exact
+  // next command; human text prints the same fix the JSON envelope carries.
+  const recovery = resolveErrorRecovery({
+    codeName: details?.name,
+    code,
+    retryable: details?.retryable,
+    fix: details?.fix,
+  });
+
   if (ctx.format === 'human') {
     process.stderr.write(`Error: ${message}${code ? ` (${code})` : ''}\n`);
-    if (typeof details?.fix === 'string') {
-      process.stderr.write(`Fix: ${details.fix}\n`);
+    if (recovery.fix !== null) {
+      process.stderr.write(`Fix: ${recovery.fix}\n`);
     }
     showPushedWarningsToHumans();
     return;
@@ -888,8 +948,13 @@ export function cliError(
   };
 
   if (details?.name !== undefined) errorObj['codeName'] = details.name;
-  if (details?.fix !== undefined) errorObj['fix'] = details.fix;
-  if (details?.retryable !== undefined) errorObj['retryable'] = details.retryable;
+  errorObj['retryable'] = recovery.retryable;
+  // A structured (non-string) fix keeps its shape; otherwise the resolved fix
+  // string, or null when none is known (T14867).
+  errorObj['fix'] =
+    details?.fix !== undefined && details.fix !== null && typeof details.fix !== 'string'
+      ? details.fix
+      : recovery.fix;
   if (details?.alternatives !== undefined) errorObj['alternatives'] = details.alternatives;
   if (details?.details !== undefined) errorObj['details'] = details.details;
 
@@ -918,8 +983,9 @@ export function cliError(
     errorMeta.warnings = Array.isArray(existing) ? [...existing, ...drained] : drained;
   }
 
-  const envelope: CliEnvelope<never> = {
+  const envelope: CliEnvelope<unknown> = {
     success: false,
+    ...(options?.data !== undefined ? { data: options.data } : {}),
     error: errorObj as import('@cleocode/lafs').CliEnvelopeError,
     meta: errorMeta,
   };

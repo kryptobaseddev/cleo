@@ -303,6 +303,7 @@ export function formatSuccess<T>(
  * @task T4672
  * @task T338
  * @task T11420
+ * @task T14867 — always carries `error.retryable` and `error.fix`
  * @epic T4663
  */
 export function formatError(error: CleoError, operation?: string): string {
@@ -315,9 +316,11 @@ export function formatError(error: CleoError, operation?: string): string {
   if ('category' in lafsError && lafsError.category) {
     (errorObj as Record<string, unknown>)['category'] = lafsError.category;
   }
-  if ('retryable' in lafsError) {
-    (errorObj as Record<string, unknown>)['retryable'] = lafsError.retryable;
-  }
+  // T14867: every error envelope says whether an unchanged retry can work and
+  // the exact next command (`null` when none is known), like cliError.
+  const recovery = error.recovery();
+  errorObj['retryable'] = recovery.retryable;
+  errorObj['fix'] = recovery.fix;
   if ('agentAction' in lafsError && lafsError.agentAction) {
     (errorObj as Record<string, unknown>)['agentAction'] = lafsError.agentAction;
   }

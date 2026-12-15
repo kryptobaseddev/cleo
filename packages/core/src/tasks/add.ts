@@ -254,12 +254,20 @@ export function validateDependencyWaiver(
       justification.trim().length === 0 ||
       priority !== 'critical')
   ) {
+    // T14867: a waiver given without --priority critical retries without it
+    // (it waives nothing there); an empty justification only the caller can
+    // write, so its fix is null.
+    const waiverIsText = typeof justification === 'string' && justification.trim().length > 0;
+    const dropWaiver = waiverIsText ? retry?.({ 'depends-waiver': null }) : undefined;
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
-      'Dependency waiver requires a non-empty justification and an explicit critical-priority mutation',
+      'Dependency waiver requires a non-empty justification and an explicit critical-priority mutation: ' +
+        (waiverIsText
+          ? 'a waiver applies only with --priority critical; drop it, or add --priority critical.'
+          : 'pass --depends-waiver with the reason this task waits on nothing.'),
       {
         details: { field: 'dependsWaiver' },
-        fix: 'Supply a non-empty --depends-waiver with --priority critical, or omit the waiver',
+        ...(dropWaiver !== undefined ? { fix: dropWaiver } : {}),
       },
     );
   }
@@ -278,7 +286,9 @@ export function validateDependencyWaiver(
             `--depends-waiver "<why it waits on nothing>".`,
       {
         details: { field: 'depends' },
-        fix: withDepends ?? 'Supply --depends or a non-empty --depends-waiver',
+        // T14867: only the caller knows what this waits on (or why nothing),
+        // so no fix: a `<placeholder>` would run verbatim. The alternatives
+        // name both commands for the caller to complete.
         ...(withDepends !== undefined &&
           withWaiver !== undefined && {
             alternatives: [
@@ -332,8 +342,8 @@ export function buildDefaultVerification(initializedAt: string): TaskVerificatio
  */
 export function validateTitle(title: string): void {
   if (!title || title.trim().length === 0) {
-    throw new CleoError(ExitCode.INVALID_INPUT, 'Task title is required', {
-      fix: 'Provide a title: cleo add "<title>"',
+    // T14867: no fix; a placeholder title would run verbatim and file a junk task.
+    throw new CleoError(ExitCode.INVALID_INPUT, 'Task title is required: pass a non-empty title', {
       details: { field: 'title' },
     });
   }
@@ -575,25 +585,112 @@ interface ValidationIssue {
   alternatives?: Array<{ action: string; command: string }>;
 }
 
+/** The lazily loaded retry builders (`add-retry-command.ts`, arch gate 39). */
+type RetryModule = Awaited<ReturnType<typeof loadRetryCommand>>;
+
+/**
+ * How one `cleo add` validation issue is repaired (T14867 AC3):
+ * - `{ changes }`: flags to correct in the caller's own command;
+ * - `{ command }`: a command to run first (a lookup, or a retry an earlier
+ *   refusal already built in full, T14870);
+ * - `null`: only the caller can supply what is missing (a title, more
+ *   acceptance criteria), so no runnable fix exists and `fix` is `null`.
+ */
+type AddRepair = { changes: AddRetryFlags } | { command: string } | null;
+
+/**
+ * The repair for one `cleo add` validation issue (see {@link AddRepair}).
+ * Enum flags take their closest valid value; never a `<placeholder>`, which
+ * would run verbatim and create a junk task.
+ */
+function addRepair(issue: ValidationIssue, options: AddTaskOptions, retry: RetryModule): AddRepair {
+  const { closestValue } = retry;
+  const fix = issue.fix;
+  // A fix that is already a full command is kept; a `cleo add ... --flag <a|b>`
+  // template is not runnable, so it is rebuilt below.
+  const prebuilt =
+    fix !== undefined && /^cleo /.test(fix) && !/^cleo \S+ \.\.\./.test(fix) ? fix : undefined;
+  switch (issue.field) {
+    case 'title':
+      // A missing title only the caller can write; an over-long one is cut.
+      return options.title.length > 200
+        ? { changes: { title: options.title.slice(0, 200).trimEnd() } }
+        : null;
+    case 'status':
+      return { changes: { status: closestValue(options.status ?? '', TASK_STATUSES) } };
+    case 'priority':
+      return { changes: { priority: closestValue(options.priority ?? '', VALID_PRIORITIES) } };
+    case 'size':
+      return { changes: { size: closestValue(options.size ?? '', ['small', 'medium', 'large']) } };
+    case 'type':
+      return {
+        changes: { type: closestValue(options.type ?? '', ['saga', 'epic', 'task', 'subtask']) },
+      };
+    case 'description':
+      // The description is optional: dropping the copy of the title runs as printed.
+      return { changes: { description: null } };
+    case 'acceptance':
+    case 'epic':
+      // Too few criteria (or an epic missing its description): only the
+      // caller can write them.
+      return prebuilt !== undefined ? { command: prebuilt } : null;
+    case 'labels':
+      return { changes: { labels: null } };
+    case 'phase': {
+      const slug = (options.phase ?? '')
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^[^a-z]+/, '')
+        .replace(/-+$/, '');
+      return slug ? { changes: { phase: slug } } : { changes: { phase: null } };
+    }
+    case 'depends': {
+      const repaired = retry.repairDepends(options.depends ?? []);
+      return 'lookup' in repaired ? { command: repaired.lookup } : repaired;
+    }
+    default:
+      return prebuilt !== undefined ? { command: prebuilt } : null;
+  }
+}
+
+/**
+ * One runnable fix for every issue of a refused `cleo add` (T14867 AC3): the
+ * caller's command rebuilt with all flag corrections at once. A command that
+ * must run first (a lookup) is returned on its own. `undefined` (rendered as
+ * `fix: null`) when any issue needs content only the caller can supply.
+ */
+function runnableAddFix(
+  issues: readonly ValidationIssue[],
+  options: AddTaskOptions,
+  retry: RetryModule,
+): string | undefined {
+  const changes: Record<string, string | true | null> = {};
+  for (const issue of issues) {
+    const repair = addRepair(issue, options, retry);
+    if (repair === null) return undefined;
+    if ('command' in repair) return repair.command;
+    Object.assign(changes, repair.changes);
+  }
+  return retry.buildAddRetryCommand(options, changes);
+}
+
 /**
  * Throw a combined CleoError with all collected validation issues.
  * Includes the original submitted params in the error details so agents
  * can see which flags they provided and preserve them on retry.
  * @task T089
  */
-function throwCombinedValidationError(issues: ValidationIssue[], options: AddTaskOptions): never {
+async function throwCombinedValidationError(
+  issues: ValidationIssue[],
+  options: AddTaskOptions,
+): Promise<never> {
+  // T14867 AC3: one runnable command repairs every issue, or `fix` is null.
+  const retry = await loadRetryCommand();
+  const fix = runnableAddFix(issues, options, retry);
   const summary =
     issues.length === 1
       ? issues[0].message
       : `${issues.length} validation issues found:\n${issues.map((i, n) => `  ${n + 1}. ${i.message}`).join('\n')}`;
-
-  const fixes = issues.map((i) => i.fix).filter(Boolean) as string[];
-  const fixSummary =
-    fixes.length === 0
-      ? undefined
-      : fixes.length === 1
-        ? fixes[0]
-        : fixes.map((f, n) => `${n + 1}. ${f}`).join('\n');
 
   // Include original params so agents can see what was submitted and preserve flags on retry.
   // This prevents the common failure mode where agents drop --parent when retrying after AC errors.
@@ -611,7 +708,7 @@ function throwCombinedValidationError(issues: ValidationIssue[], options: AddTas
 
   const alternatives = issues.flatMap((i) => i.alternatives ?? []);
   throw new CleoError(ExitCode.VALIDATION_ERROR, summary, {
-    fix: fixSummary,
+    ...(fix !== undefined && { fix }),
     ...(alternatives.length > 0 && { alternatives }),
     details: {
       field: issues.length === 1 ? issues[0].field : 'multiple',
@@ -619,6 +716,18 @@ function throwCombinedValidationError(issues: ValidationIssue[], options: AddTas
       submittedParams,
     },
   });
+}
+
+/**
+ * The lookup for a malformed dependency id in the context-free validators
+ * (T14867): the canonical id when the value is one written loosely, the value
+ * itself when it is shell-safe, else no fix (quoting lives in the lazily loaded
+ * retry module, kept out of the startup graph).
+ */
+function depLookupFix(value: string): { fix?: string } {
+  if (/^[Tt]?\d{3,6}$/.test(value)) return { fix: `cleo find T${value.replace(/^[Tt]/, '')}` };
+  if (/^[A-Za-z0-9_.:-]+$/.test(value)) return { fix: `cleo find ${value}` };
+  return {};
 }
 
 /**
@@ -634,7 +743,7 @@ export function validateDepends(depends: string[], tasks: Task[]): void {
         ExitCode.VALIDATION_ERROR,
         `Invalid dependency ID format: '${trimmed}' (must be T### format)`,
         {
-          fix: 'Dependency IDs must match T### format (e.g. T123, T4567)',
+          ...depLookupFix(trimmed),
           details: { field: 'depends', expected: 'T###', actual: trimmed },
         },
       );
@@ -662,7 +771,7 @@ export function validateParent(
   const parent = tasks.find((t) => t.id === parentId);
   if (!parent) {
     throw new CleoError(ExitCode.PARENT_NOT_FOUND, `Parent task not found: ${parentId}`, {
-      fix: `Use 'cleo show ${parentId}' to check or create as standalone task`,
+      ...(/^T\d{3,}$/.test(parentId) ? { fix: `cleo find ${parentId}` } : {}),
     });
   }
 
@@ -684,7 +793,7 @@ export function validateParent(
       ExitCode.DEPTH_EXCEEDED,
       `Cannot add child to ${parentId}: max hierarchy depth (${maxDepth}) would be exceeded`,
       {
-        fix: 'Reparent this task under a higher-level epic',
+        // T14867: no context-free command re-scopes the work, so no fix.
         details: { field: 'parentId', expected: `depth <= ${maxDepth}`, actual: depth + 1 },
       },
     );
@@ -696,8 +805,11 @@ export function validateParent(
     if (siblingCount >= maxSiblings) {
       throw new CleoError(
         ExitCode.SIBLING_LIMIT,
-        `Cannot add child to ${parentId}: max siblings (${maxSiblings}) exceeded`,
-        { fix: `Create as standalone task or increase hierarchy.maxSiblings in config` },
+        // T14867: filing elsewhere or raising the cap is the caller's choice,
+        // so no fix; the message names both ways.
+        `Cannot add child to ${parentId}: max siblings (${maxSiblings}) exceeded. File it under ` +
+          `another parent, or raise the limit with \`cleo config set hierarchy.maxSiblings <n>\` ` +
+          `(0 = unlimited).`,
       );
     }
   }
@@ -954,7 +1066,21 @@ export async function addTask(
 ): Promise<AddTaskResult> {
   const normalizedAcceptance = normalizeAcceptance(options.acceptance);
   // Validate title (early-exit — can't proceed without a title)
-  validateTitle(options.title);
+  try {
+    validateTitle(options.title);
+  } catch (err) {
+    // T14867 AC3: a too-long title is shortened to the 200-character limit;
+    // a missing one only the caller can write, so its fix is null.
+    if (!(err instanceof CleoError)) throw err;
+    const retry = await loadRetryCommand();
+    // @sync-invariant none:input-shape an empty or over-long title is refused before anything is written
+    throw new CleoError(err.code, err.message, {
+      fix: runnableAddFix([{ field: 'title', message: err.message }], options, retry),
+      ...(err.details !== undefined ? { details: err.details } : {}),
+      ...(err.codeName !== undefined ? { codeName: err.codeName } : {}),
+      cause: err,
+    });
+  }
   const retryForWaiver =
     options.priority === 'critical' || options.dependsWaiver !== undefined
       ? (await loadRetryCommand()).buildAddRetryCommand
@@ -1004,6 +1130,27 @@ export async function addTask(
   //
   // The effective type mirrors the later inference: an unset type with no parent
   // resolves to `task`, so a bare `cleo add "X"` (no parent, no type) is rejected.
+  // T14867 AC3: an explicit invalid --type is refused as a validation error
+  // with a runnable fix before the parent containment checks, which index the
+  // parent-type matrix by the child type and crashed with E_INTERNAL
+  // ("Cannot read properties of undefined (reading 'includes')") when the
+  // caller had a parent, explicit or inherited from the session.
+  if (options.type) {
+    try {
+      validateTaskType(options.type);
+    } catch (err) {
+      if (!(err instanceof CleoError)) throw err;
+      const retry = await loadRetryCommand();
+      // @sync-invariant none:input-shape an invalid --type is refused before anything is written
+      throw new CleoError(err.code, err.message, {
+        fix: runnableAddFix([{ field: 'type', message: err.message }], options, retry),
+        ...(err.details !== undefined ? { details: err.details } : {}),
+        ...(err.codeName !== undefined ? { codeName: err.codeName } : {}),
+        cause: err,
+      });
+    }
+  }
+
   const parentId = options.parentId ?? null;
   const effectiveRootType: TaskType = options.type ?? 'task';
   if (
@@ -1050,15 +1197,32 @@ export async function addTask(
           `(strict-spine containment, T11811). Add --parent <id> to file it under ` +
           `${describeLegalParents(effectiveRootType)} (e.g. --parent ${candidates[0]?.id ?? 'T123'}; ` +
           `saga→epic, epic→task, task→subtask).${candidateText}`,
+      // T14867: on an empty project the next step is a saga only the caller
+      // can name and define, so no fix (the saga command's placeholders would
+      // run verbatim); the message names the command to complete.
       fix: isFirstTask
-        ? ROOT_SAGA_COMMAND
+        ? undefined
         : // T12136 (GH #1232) — was `cleo add "Task title" --parent T### …`, the
           // POSITIONAL-title form, contradicting the `--title` form used
           // throughout CLEO-INJECTION.md. A fix hint that disagrees with the
           // injected protocol makes the reader doubt both.
           // T14870: the caller's own command, with --parent set to the best
           // candidate, or a placeholder only when CLEO sees none.
-          buildAddRetryCommand(options, { parent: candidates[0]?.id ?? placeholder }),
+          // T14867: with no candidate only the caller can name the parent, so
+          // no fix (a `<placeholder>` would run verbatim); the alternative
+          // below names the flag.
+          candidates[0] !== undefined
+          ? buildAddRetryCommand(options, { parent: candidates[0].id })
+          : undefined,
+      ...(candidates.length === 0 &&
+        !isFirstTask && {
+          alternatives: [
+            {
+              action: `File it under ${describeLegalParents(effectiveRootType)}`,
+              command: buildAddRetryCommand(options, { parent: placeholder }),
+            },
+          ],
+        }),
       ...(candidates.length > 1 && {
         alternatives: candidates.map((c) => ({
           action: `File it under ${c.type} ${c.id} "${c.title}"`,
@@ -1144,7 +1308,7 @@ export async function addTask(
 
   // === Throw combined error if any pre-creation issues found (T089) ===
   if (issues.length > 0) {
-    throwCombinedValidationError(issues, options);
+    await throwCombinedValidationError(issues, options);
   }
 
   // Validate dependency IDs exist using targeted queries
@@ -1152,11 +1316,18 @@ export async function addTask(
     for (const depId of options.depends) {
       const trimmed = depId.trim();
       if (!/^T\d{3,}$/.test(trimmed)) {
+        // T14867 AC3: retry with the ids canonicalised, or look up one that is not an id.
+        const retry = await loadRetryCommand();
+        const repaired = retry.repairDepends(options.depends);
+        // @sync-invariant none:input-shape a malformed dependency id is refused before anything is written
         throw new CleoError(
           ExitCode.VALIDATION_ERROR,
           `Invalid dependency ID format: '${trimmed}' (must be T### format)`,
           {
-            fix: 'Dependency IDs must match T### format (e.g. T123, T4567)',
+            fix:
+              'lookup' in repaired
+                ? repaired.lookup
+                : retry.buildAddRetryCommand(options, repaired.changes),
             details: { field: 'depends', expected: 'T###', actual: trimmed },
           },
         );
@@ -1183,11 +1354,19 @@ export async function addTask(
     if (!phases[phase]) {
       if (!options.addPhase) {
         const validPhases = Object.keys(phases).join(', ');
+        // T14867 AC3: retry under the closest existing phase; with none yet,
+        // retry creating it (--add-phase), as the message says.
+        const retry = await loadRetryCommand();
+        const known = Object.keys(phases);
+        const phaseFix = retry.buildAddRetryCommand(
+          options,
+          known.length > 0 ? { phase: retry.closestValue(phase, known) } : { 'add-phase': true },
+        );
         throw new CleoError(
           ExitCode.NOT_FOUND,
           `Phase '${phase}' not found. Valid phases: ${validPhases || 'none'}. Use --add-phase to create new.`,
           {
-            fix: `cleo add ... --add-phase to create '${phase}', or use one of: ${validPhases || 'none'}`,
+            fix: phaseFix,
             details: { field: 'phase', expected: Object.keys(phases), actual: phase },
           },
         );
@@ -1213,8 +1392,14 @@ export async function addTask(
   let parentTaskForProjection: Task | null = null;
   if (parentId) {
     if (!/^T\d{3,}$/.test(parentId)) {
+      // T14867 AC3: retry with the id canonicalised, or look up one that is not an id.
+      const retry = await loadRetryCommand();
+      const canonical = retry.canonicalTaskId(parentId);
       throw new CleoError(ExitCode.INVALID_INPUT, `Invalid parent ID format: ${parentId}`, {
-        fix: 'Parent IDs must match T### format (e.g. T123)',
+        fix:
+          canonical !== null
+            ? retry.buildAddRetryCommand(options, { parent: canonical })
+            : retry.idLookupCommand(parentId),
         details: { field: 'parentId', expected: 'T###', actual: parentId },
       });
     }
@@ -1222,7 +1407,8 @@ export async function addTask(
     const parentTask = await dataAccessor.loadSingleTask(parentId);
     if (!parentTask) {
       throw new CleoError(ExitCode.PARENT_NOT_FOUND, `Parent task ${parentId} not found`, {
-        fix: `Use 'cleo find "${parentId}"' to search or create as standalone task`,
+        // T14867 AC3: the exact lookup; `cleo find T123` resolves an id exactly.
+        fix: `cleo find ${parentId}`,
         details: { field: 'parentId', actual: parentId },
       });
     }
@@ -1242,9 +1428,11 @@ export async function addTask(
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
         `Cannot file new work under ${parentId}: its status is '${parentTask.status}' (terminal). ` +
-          `A child under a terminal parent is born stranded.`,
+          `A child under a terminal parent is born stranded. Pick a non-terminal parent ` +
+          `(cleo find), or reopen ${parentId} first (cleo restore task ${parentId}).`,
         {
-          fix: `Pick a non-terminal parent (cleo find), or reopen ${parentId} first (cleo restore task ${parentId}).`,
+          // T14867: choosing another parent, or reopening this one, is the
+          // caller's decision, so no fix; the message names both ways.
           details: {
             field: 'parentId',
             expected: 'non-terminal parent (pending|active|blocked|done)',
@@ -1331,9 +1519,16 @@ export async function addTask(
           `${parentDepth + 1}, past the hierarchy cap of ${policy.maxDepth} ` +
           `(saga 0, epic 1, task 2, subtask 3).${suggestion}${escapeHint}`,
         {
-          fix: grandparentAccepts
-            ? `cleo add --type ${requestedChildType} --parent ${grandparent?.id} --title "..." --acceptance "..."`
-            : `Re-scope under an existing container, or raise hierarchy.maxDepth above ${policy.maxDepth}`,
+          // T14867 AC3: the caller's own command, filed under the grandparent;
+          // with no legal container only the caller can re-scope, so no fix.
+          ...(grandparentAccepts && grandparent !== undefined
+            ? {
+                fix: (await loadRetryCommand()).buildAddRetryCommand(options, {
+                  type: requestedChildType,
+                  parent: grandparent.id,
+                }),
+              }
+            : {}),
           details: {
             field: 'parentId',
             expected: `depth <= ${policy.maxDepth}`,
@@ -1357,9 +1552,12 @@ export async function addTask(
       if (counted >= policy.maxSiblings) {
         throw new CleoError(
           ExitCode.SIBLING_LIMIT,
-          `Parent ${parentId} already has ${counted} children (limit: ${policy.maxSiblings})`,
+          // T14867: filing elsewhere or raising the cap is the caller's choice,
+          // so no fix; the message names both ways.
+          `Parent ${parentId} already has ${counted} children (limit: ${policy.maxSiblings}). ` +
+            `File it under another parent, or raise the limit with ` +
+            `\`cleo config set hierarchy.maxSiblings <n>\` (0 = unlimited).`,
           {
-            fix: 'Create as standalone task or increase hierarchy.maxSiblings in config',
             details: {
               field: 'parentId',
               expected: `<= ${policy.maxSiblings} siblings`,
@@ -1375,9 +1573,12 @@ export async function addTask(
     if (policy.maxActiveSiblings > 0 && activeCount >= policy.maxActiveSiblings) {
       throw new CleoError(
         ExitCode.SIBLING_LIMIT,
-        `Parent ${parentId} already has ${activeCount} active children (maxActiveSiblings=${policy.maxActiveSiblings})`,
+        `Parent ${parentId} already has ${activeCount} active (not done or cancelled) children ` +
+          `(maxActiveSiblings=${policy.maxActiveSiblings}). Complete or cancel one of them, ` +
+          `then retry this add.`,
         {
-          fix: 'Complete or cancel an active sibling before adding a new task here',
+          // T14867: the exact next step: list the children to pick one to close.
+          fix: `cleo list --parent ${parentId} --limit 0`,
           details: {
             field: 'parentId',
             expected: `<= ${policy.maxActiveSiblings} active siblings`,
@@ -1430,7 +1631,11 @@ export async function addTask(
             ? `Use --type ${acceptedChildType} to file it under ${parentId}, or ${keepTypeHint}.`
             : `Use ${keepTypeHint}.`),
         {
-          fix: canSuggestType ? asAcceptedType : underOtherParent,
+          // T14867: keeping the type needs a parent only the caller can name;
+          // that command carries a placeholder, so it is never the fix.
+          ...(canSuggestType || keepTypeParent === null
+            ? { fix: canSuggestType ? asAcceptedType : underOtherParent }
+            : {}),
           alternatives: [
             ...(canSuggestType
               ? [
@@ -1462,13 +1667,26 @@ export async function addTask(
   if (taskType === 'subtask' && !parentId) {
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
-      'Subtask tasks require a parent - specify with --parent',
-      { fix: 'Add --parent T### flag or change --type to task|epic' },
+      // T14867: only the caller knows which task holds it, so no fix.
+      'Subtask tasks require a parent: pass --parent with the id of the task it belongs to.',
     );
   }
 
   if (taskType) {
-    validateTaskType(taskType);
+    try {
+      validateTaskType(taskType);
+    } catch (err) {
+      // T14867 AC3: retry with the closest valid type.
+      if (!(err instanceof CleoError)) throw err;
+      const retry = await loadRetryCommand();
+      // @sync-invariant none:input-shape an invalid --type is refused before anything is written
+      throw new CleoError(err.code, err.message, {
+        fix: runnableAddFix([{ field: 'type', message: err.message }], options, retry),
+        ...(err.details !== undefined ? { details: err.details } : {}),
+        ...(err.codeName !== undefined ? { codeName: err.codeName } : {}),
+        cause: err,
+      });
+    }
   } else {
     // Infer type from parent using targeted query
     if (!parentId) {
@@ -1538,10 +1756,15 @@ export async function addTask(
       // SIBLING under the leaf's own container (typically its epic) linked back
       // with --relates, plus a dependency edge from the leaf onto the new task.
       const siblingContainerId = parentTaskForProjection.parentId ?? null;
-      const siblingAddCommand =
-        `cleo add "<title>"` +
-        (siblingContainerId ? ` --parent ${siblingContainerId}` : '') +
-        ` --relates ${parentId} --acceptance "<criteria>"`;
+      // T14867: the sibling is the caller's own command, refiled beside the
+      // leaf (same type, under the leaf's container, related to it), so the
+      // fix runs as printed. It leaves the leaf untouched; --auto-decompose
+      // would move its acceptance criteria, which is the caller's call.
+      const siblingAddCommand = (await loadRetryCommand()).buildSiblingAddCommand(
+        options,
+        parentId,
+        siblingContainerId,
+      );
       const siblingDependsCommand = `cleo update ${parentId} --add-depends <new>`;
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
@@ -1550,19 +1773,16 @@ export async function addTask(
           `ACs with machine-managed child_task projections (PM-Core V2 design-point 3). A ` +
           `${parentTaskForProjection.type} must be either a leaf defined by its own text ACs OR ` +
           `a container defined by its children, not both. (Epics and sagas are exempt — they are ` +
-          `containers by design.)`,
+          `containers by design.) To keep ${parentId} a leaf, file the new work as a sibling ` +
+          `(the fix), then make ${parentId} depend on it (\`${siblingDependsCommand}\`, the new ` +
+          `task's id replacing <new>). Otherwise re-run this add with --auto-decompose, or run ` +
+          `\`cleo decompose ${parentId}\` first — either moves ${parentId}'s text acceptance ` +
+          `criteria onto a new first child, leaving ${parentId} a pure container, after which ` +
+          `this add succeeds. (Or promote ${parentId} to an epic if it is meant to hold ` +
+          `children.) Clearing the ACs by hand with \`cleo update ${parentId} --acceptance ""\` ` +
+          `does NOT work: acceptance enforcement rejects an empty criteria list.`,
         {
-          fix:
-            `To keep ${parentId} a leaf, file the new work as a sibling instead: ` +
-            `\`${siblingAddCommand}\` then \`${siblingDependsCommand}\` ` +
-            `(the new task's id replaces <new>). ` +
-            `Otherwise re-run this add with --auto-decompose to do it in one step, or run ` +
-            `\`cleo decompose ${parentId}\` first — either moves ${parentId}'s text acceptance ` +
-            `criteria onto a new first child in one step, leaving ${parentId} a pure ` +
-            `container, after which this add succeeds. (Or promote ${parentId} to an epic ` +
-            `if it is meant to hold children.) Note that clearing the ACs by hand with ` +
-            `\`cleo update ${parentId} --acceptance ""\` does NOT work: acceptance ` +
-            `enforcement rejects an empty criteria list.`,
+          fix: siblingAddCommand,
           details: {
             field: 'parentId',
             parentId,
@@ -1619,7 +1839,11 @@ export async function addTask(
         ExitCode.DUPLICATE_TASK_LIKELY,
         buildRejectMessage(dupCheck.candidates, dupCheck.tier),
         {
-          fix: 'cleo add ... --force-duplicate',
+          // T14867: inspect the likeliest duplicate first; never hand back the
+          // bypass, which an agent would run verbatim and file the duplicate.
+          ...(dupCheck.candidates[0] !== undefined
+            ? { fix: `cleo show ${dupCheck.candidates[0].id}` }
+            : {}),
           details: {
             field: 'title',
             candidates: dupCheck.candidates,

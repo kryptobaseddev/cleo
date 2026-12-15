@@ -57,7 +57,7 @@ function shellWords(command: string): string[] {
 
 interface ErrorEnvelope {
   success: false;
-  error: { fix?: string; alternatives?: Array<{ command: string }> };
+  error: { fix?: string | null; alternatives?: Array<{ command: string }> };
 }
 
 describe('cleo add refusal envelope fix (T14870)', () => {
@@ -81,7 +81,12 @@ describe('cleo add refusal envelope fix (T14870)', () => {
     const base =
       `cleo add --title 'Restore the owner'\\''s backups' --type saga --priority critical ` +
       `--description 'Recover lost data'`;
-    expect(envelope.error.fix).toBe(`${base} --depends '<T### this waits on>'`);
+    // T14867: only the caller knows what it waits on, so the fix is null and
+    // the alternatives carry both commands to complete.
+    expect(envelope.error.fix).toBeNull();
+    expect(envelope.error.alternatives?.[0]?.command).toBe(
+      `${base} --depends '<T### this waits on>'`,
+    );
     const waiver = envelope.error.alternatives?.[1]?.command;
     expect(waiver).toBe(`${base} --depends-waiver '<why it waits on nothing>'`);
 
