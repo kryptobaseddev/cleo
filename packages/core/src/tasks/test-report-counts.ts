@@ -228,6 +228,9 @@ function countAttribute(attrs: Map<string, string>, name: string): number | null
  * @task T14084
  */
 export function junitTestRun(text: string): AdaptedTestRun | AdaptedTestRunRefusal | null {
+  // T14927: an XML document is told by its start, never by markup found
+  // anywhere in the text (a JSON report can quote JUnit in a failure message).
+  if (!XML_DOCUMENT_START.test(text)) return null;
   const node = nodeJunitTestRun(text);
   if (node !== null) return node;
   const body = text.replace(/^﻿/, '').replace(/<!--[\s\S]*?-->/g, '');
@@ -432,6 +435,15 @@ export function migrationDryRunTestRun(
   };
 }
 
+/**
+ * The start of an XML document: an optional byte-order mark, an optional XML
+ * declaration and comments, then an element (T14927).
+ */
+const XML_DOCUMENT_START = /^\uFEFF?\s*(?:<\?xml\b[^>]*\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<[A-Za-z]/;
+
+/** The start of a JSON document: an optional byte-order mark, then `{` or `[`. */
+const JSON_DOCUMENT_START = /^\uFEFF?\s*[{[]/;
+
 /** node:test's JUnit summary comments (`<!-- tests 5 -->`), written after the last testcase. */
 const NODE_JUNIT_SUMMARY = /<!-- (tests|pass|fail|cancelled|skipped|todo) (\d+) -->/g;
 
@@ -459,7 +471,9 @@ const NODE_JUNIT_SUMMARY = /<!-- (tests|pass|fail|cancelled|skipped|todo) (\d+) 
  */
 function nodeJunitTestRun(text: string): AdaptedTestRun | AdaptedTestRunRefusal | null {
   const summary = new Map<string, number>();
-  for (const match of text.matchAll(NODE_JUNIT_SUMMARY)) summary.set(match[1]!, Number(match[2]));
+  // A summary comment quoted in a CDATA failure message is test output, not the summary.
+  const markup = text.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '');
+  for (const match of markup.matchAll(NODE_JUNIT_SUMMARY)) summary.set(match[1]!, Number(match[2]));
   const tests = summary.get('tests');
   const pass = summary.get('pass');
   const fail = summary.get('fail');
@@ -1114,12 +1128,15 @@ export function readTestReport(
   text: string,
   options: TestReportReadOptions = {},
 ): ReadTestReport | RefusedTestReport | null {
-  const junit = junitTestRun(text);
+  // T14927: the document's start decides the format. A JSON document is read
+  // as JSON (or libtest lines) and never as JUnit, whatever its strings hold.
+  const jsonStart = JSON_DOCUMENT_START.test(text);
+  const junit = jsonStart ? null : junitTestRun(text);
   if (junit !== null) return adapted(junit, 'JUnit XML');
   let parsed: unknown;
-  let isJson = true;
+  let isJson = jsonStart;
   try {
-    parsed = JSON.parse(text);
+    if (isJson) parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
   } catch {
     isJson = false;
   }

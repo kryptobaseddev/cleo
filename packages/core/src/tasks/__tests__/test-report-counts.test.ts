@@ -378,6 +378,53 @@ describe('node:test JUnit output maps to its test files (T14927)', () => {
       /node:test JUnit summary states 9 tests/,
     );
   });
+
+  it('a failing vitest JSON report quoting node JUnit in a failure message reads as failed JSON', () => {
+    // The reviewer's reproduction: one failing test whose failure message holds
+    // a passing node:test JUnit document, summary comments and all.
+    const vitest = {
+      numTotalTests: 1,
+      numPassedTests: 0,
+      numFailedTests: 1,
+      numPendingTests: 0,
+      numTodoTests: 0,
+      startTime,
+      testResults: [
+        {
+          name: join(root, 'a.test.ts'),
+          status: 'failed',
+          assertionResults: [
+            {
+              status: 'failed',
+              failureMessages: [nodeJunit(root, '', { tests: 1, pass: 1, fail: 0 })],
+            },
+          ],
+        },
+      ],
+    };
+    const read = readTestReport(JSON.stringify(vitest));
+    expect(read?.format, JSON.stringify(read)).toBe('vitest/jest JSON');
+    expect(read?.ok && [read.counts.passed, read.counts.failed]).toEqual([0, 1]);
+  });
+
+  it('a JUnit document inside a JSON string field is never read as JUnit', () => {
+    const read = readTestReport(
+      JSON.stringify({ total: 2, passed: 1, failed: 1, log: nodeJunit(root) }),
+    );
+    expect(read?.format, JSON.stringify(read)).toBe('runner summary JSON');
+    expect(read?.ok && read.counts.failed).toBe(1);
+    // A JUnit document quoted in a CDATA failure message supplies no node summary.
+    const quoted = [
+      '<?xml version="1.0"?>',
+      '<testsuites><testsuite name="s" tests="1" failures="1">',
+      `<testcase name="t" classname="c" file="${root}/a.test.mjs"><failure><![CDATA[`,
+      '<testsuites><!-- tests 1 --><!-- pass 1 --><!-- fail 0 --></testsuites>',
+      ']]></failure></testcase>',
+      '</testsuite></testsuites>',
+    ].join('\n');
+    const xml = readTestReport(quoted);
+    expect(xml?.ok && xml.counts.failed, JSON.stringify(xml)).toBe(1);
+  });
 });
 
 /** T14927: a migration dry-run receipt reads as one passing test per migration. */
