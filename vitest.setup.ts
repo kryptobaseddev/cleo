@@ -38,6 +38,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { afterAll, afterEach, beforeEach, expect } from 'vitest';
+import { sanitizeInheritedCleoEnv } from './vitest.env-sanitize.ts';
 
 // Test forks must not inherit a live coordinator; offline fixtures opt in after setup.
 for (const key of ['ORCA_TERMINAL_HANDLE', 'ORCA_WORKTREE_ID', 'ORCA_WORKSPACE_ID', 'ORCA_RUNTIME_SOURCE_ID', 'ORCA_APP_VERSION']) {
@@ -164,6 +165,10 @@ if (!process.env[PROTECTED_ROOTS_ENV]) {
 }
 // Captured above; with them gone, harness homes resolve under the sandbox HOME.
 for (const name of HARNESS_HOME_ENV) delete process.env[name];
+// T14856: drop every other inherited CLEO_* variable (a shell's CLEO_AGENT_ID or
+// CLEO_SESSION_ID bound every test to a live session and hid CI failures).
+// Harness controls (CLEO_TEST_*, CLEO_BIN, ...) stay; tests set what they need.
+sanitizeInheritedCleoEnv(process.env);
 
 // Capture the caller's selected filesystem before sanitizing inherited aliases.
 // Only choose a physical system-temp base, never the arbitrary inherited

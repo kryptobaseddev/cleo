@@ -305,7 +305,7 @@ export interface BuildSpawnPromptInput {
    * the ask tool named in the HITL line of the Return Format Contract via
    * `getProviderAskTool`. Defaults to `'claude-code'` when
    * {@link BuildSpawnPromptInput.harnessHint} is `'claude-code'`; otherwise
-   * the line names the `hitl.request` envelope fallback.
+   * the line says the orchestrator parks the task with `cleo ask` (T14302).
    *
    * @task T12482
    */
@@ -351,6 +351,12 @@ export interface BuildSpawnPromptInput {
    * @task T13943
    */
   leadMailbox?: string;
+  /**
+   * AgentMBX mailbox this agent claims (`t123-worker`), set when spawn posts it
+   * to the Nexus hub directory (T14884). The Agent Coordination section names
+   * it so the agent holds the mailbox the directory lists.
+   */
+  workerMailbox?: string;
   /**
    * Whether `orchestrate.leadWorker.v1` is on. With it on and a
    * {@link leadMailbox} known, a tier-0 prompt (which has no Agent
@@ -1257,14 +1263,15 @@ function buildQualityGateBlock(
  * subagents (Claude Code's `AskUserQuestion` included), and the owner
  * directive routes every decision through the orchestrator. The subagent
  * returns `blocked` with the question + options in the manifest; the line
- * names the tool the ORCHESTRATOR asks with, or the `hitl.request` fallback.
+ * names the tool the ORCHESTRATOR asks with, or, without one, that it parks
+ * the task with `cleo ask` and continues (T14302).
  *
  * @param type - Return-contract type word (e.g. `Implementation`).
  * @param askProviderId - Orchestrator's CAAMP provider id, if known.
  */
 function buildHitlLine(type: string, askProviderId: string | undefined): string {
   const tool = askProviderId ? getProviderAskTool(askProviderId).toolName : null;
-  const how = tool ? `asks via \`${tool}\`` : 'emits one `hitl.request` LAFS envelope';
+  const how = tool ? `asks via \`${tool}\`` : 'parks it with `cleo ask` and continues';
   return `HITL: never ask the human. Return \`${type} blocked. manifest:<entryId>\` + blocker: with {question, options[{label,description}], recommended} (2-4, each: what happens and its trade-off) in the manifest; the orchestrator ${how}.`;
 }
 
@@ -1618,10 +1625,18 @@ function buildDashboardContextBlock(summary: string): string {
  *
  * @param taskId - Task the spawned agent works on, cited in every message.
  * @param leadMailbox - AgentMBX mailbox of the spawning lead, when known.
+ * @param workerMailbox - Mailbox this agent claims, when spawn assigned one (T14884).
  * @returns Markdown section ready to concatenate into the spawn prompt.
  * @task T13943
  */
-function buildAgentCoordinationBlock(taskId: string, leadMailbox?: string): string {
+function buildAgentCoordinationBlock(
+  taskId: string,
+  leadMailbox?: string,
+  workerMailbox?: string,
+): string {
+  const identity = workerMailbox
+    ? `1. Identity first: \`mbx_whoami\`. If it shows no identity, claim \`${workerMailbox}\` with \`mbx_identity\` (register it with role worker if it does not exist) before any other mbx tool: the Nexus hub directory lists you under that name. Claude Code Agent-tool subagents share their parent session's identity.`
+    : "1. Identity first: `mbx_whoami`. If it shows no identity, claim one with `mbx_identity` before any other mbx tool. Claude Code Agent-tool subagents share their parent session's identity.";
   const lead = leadMailbox
     ? `Your lead's mailbox: \`${leadMailbox}\`. Native workers send reports and completion messages there.`
     : `No lead mailbox was given at spawn: look for it in the task notes (\`cleo show ${taskId} --full\`), otherwise name the gap in your return.`;
@@ -1631,7 +1646,7 @@ function buildAgentCoordinationBlock(taskId: string, leadMailbox?: string): stri
     `Talk to your lead and other agents over AgentMBX, citing \`${taskId}\` in every message. ${lead}`,
     ORCA_REPORT_TRANSPORT,
     '',
-    "1. Identity first: `mbx_whoami`. If it shows no identity, claim one with `mbx_identity` before any other mbx tool. Claude Code Agent-tool subagents share their parent session's identity.",
+    identity,
     '2. `mbx_inbox` at start and after every wait; `mbx_send` to your lead; `mbx_reply` in a thread; `mbx_ack` what you acted on.',
     '3. Without the MCP server you can only send: `agentmbx send --as <you> --to <lead> --subject "<subject>" -m "<message>"`. Reading, replying and acking need this session\'s MCP lease.',
     '',
@@ -1857,7 +1872,9 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
   // Agent Coordination (T13943, D11172) — tier 1/2 agents coordinate over
   // AgentMBX; the CONDUIT subscription block it replaces could not run.
   if (tier >= 1) {
-    authoredSections.push(buildAgentCoordinationBlock(taskId, input.leadMailbox));
+    authoredSections.push(
+      buildAgentCoordinationBlock(taskId, input.leadMailbox, input.workerMailbox),
+    );
   } else if (input.leadWorkerV1 === true && input.leadMailbox) {
     // T14429 — tier 0 stays minimal, but a lead/worker worker needs its address.
     authoredSections.push(buildTier0LeadReportLine(taskId, input.leadMailbox));

@@ -21,8 +21,12 @@
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { liveAgentLeases, releaseAgentLease } from '../resources/agent-lease.js';
+import { isSafeSignalTarget, killProcessGroup, ownProcessGroup } from '../resources/safe-signal.js';
 import { dequeueLaneSpawn } from './lane-admission.js';
 import { elapsedMs } from './worker-process.js';
+
+// Kept exported from here: the T14906 tests and callers import them from this module.
+export { isSafeSignalTarget, ownProcessGroup };
 
 /** How far a process's start may differ from its worker record's and still be that worker. */
 export const WORKER_START_TOLERANCE_MS = 60_000;
@@ -74,8 +78,11 @@ export interface EndWorkerDeps {
   readonly processStartMs: (pid: number) => number | null;
   /** Whether the pid is the caller or one of its ancestors. */
   readonly isCallerOrAncestor: (pid: number) => boolean;
-  /** Send a signal to a pid or, negated, a process group. */
-  readonly signal: (target: number, sig: NodeJS.Signals) => void;
+  /**
+   * Send a signal to a pid or, negated, a process group. Returns false when the target was
+   * refused as unsafe ({@link isSafeSignalTarget}); the process is then reported as left running.
+   */
+  readonly signal: (target: number, sig: NodeJS.Signals) => boolean;
   /** The clock. */
   readonly now: () => number;
 }
@@ -130,10 +137,7 @@ const realDeps = (): EndWorkerDeps => ({
     }
     return ids;
   },
-  callerPgid: () => {
-    const n = Number(psField('pgid', process.pid));
-    return Number.isInteger(n) && n > 0 ? n : null;
-  },
+  callerPgid: () => ownProcessGroup(),
   markExited: async (instanceId, projectRoot) => {
     const { markWorkerExited } = await import('./worker-records.js');
     await markWorkerExited({ instanceId }, undefined, projectRoot);
@@ -169,11 +173,14 @@ const realDeps = (): EndWorkerDeps => ({
     return cur === pid;
   },
   signal: (target, sig) => {
+    if (target < 0) return killProcessGroup(-target, sig);
+    if (!isSafeSignalTarget(target, { pid: process.pid, pgid: ownProcessGroup() })) return false;
     try {
       process.kill(target, sig);
     } catch {
       // already gone
     }
+    return true;
   },
   now: () => Date.now(),
 });
@@ -249,7 +256,10 @@ async function endWorker(
       leftRunning.push(target);
       return;
     }
-    deps.signal(pgid !== null ? -pgid : target, 'SIGTERM');
+    if (!deps.signal(pgid !== null ? -pgid : target, 'SIGTERM')) {
+      leftRunning.push(target);
+      return;
+    }
     signalled.push(target);
   };
 

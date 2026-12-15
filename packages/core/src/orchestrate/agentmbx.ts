@@ -513,6 +513,81 @@ export function createAgentMbxClient(runner?: MbxRunner): AgentMbxClient {
   };
 }
 
+/** A local mailbox a live provider session holds, as host presence posts it (T14884). */
+export interface MbxLiveMailbox {
+  /** Mailbox name. */
+  name: string;
+  /** Harness of the holder, e.g. `claude-code`, `codex`, `opencode`. */
+  harness: string;
+  /** `online` while held by a live session, `idle` while its session is idle. */
+  status: 'online' | 'idle';
+}
+
+/** Provider CLI names agentmbx reports that differ from the Nexus harness name. */
+const HARNESS_OF_CLI: Readonly<Record<string, string>> = { claude: 'claude-code' };
+
+/**
+ * The Nexus harness name of an agentmbx holder CLI (`claude` → `claude-code`;
+ * others, e.g. `codex`, `opencode`, unchanged, lowercased).
+ *
+ * @param cli - Holder CLI.
+ * @returns The harness name.
+ */
+export function harnessOfMbxCli(cli: string): string {
+  const c = cli.trim().toLowerCase();
+  return HARNESS_OF_CLI[c] ?? c;
+}
+
+/**
+ * Every registered, non-retired local mailbox a provider session holds
+ * (`agentmbx identity list --all --json`, read-only): state `held` → online,
+ * `idle` → idle. Only name, harness and status are returned; session ids,
+ * paths and descriptions are dropped. A spawned worker that claims a mailbox
+ * shows here with its harness, so host presence lists it (T14884).
+ *
+ * @param runner - Process runner (default {@link runAgentMbx}, absent when
+ *   `CLEO_AGENTMBX_DISABLE=1`).
+ * @returns The mailboxes, or a warning; never throws.
+ */
+export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<MbxLiveMailbox[]>> {
+  const run =
+    runner ?? (process.env['CLEO_AGENTMBX_DISABLE'] === '1' ? disabledRunner : runAgentMbx);
+  const r = await run(['identity', 'list', '--all', '--json']);
+  if (r.missing) return { ok: false, warning: 'agentmbx is not installed (not on PATH)' };
+  if (r.exitCode !== 0) {
+    return { ok: false, warning: `agentmbx identity list failed (exit ${r.exitCode ?? 'killed'})` };
+  }
+  const rows = asRecord(parseJson(r.stdout))?.['identities'];
+  if (!Array.isArray(rows)) return { ok: false, warning: 'agentmbx identity list: no identities' };
+  const value: MbxLiveMailbox[] = [];
+  for (const row of rows.map(asRecord)) {
+    const state = row?.['state'];
+    if (state !== 'held' && state !== 'idle') continue;
+    if (row?.['registered'] !== true || row?.['retired'] === true) continue;
+    const name = str(row, 'name');
+    const cli = str(asRecord(row?.['holder']), 'cli');
+    if (!MBX_NAME.test(name) || cli === '') continue;
+    value.push({
+      name,
+      harness: harnessOfMbxCli(cli),
+      status: state === 'held' ? 'online' : 'idle',
+    });
+  }
+  return { ok: true, value };
+}
+
+/**
+ * The AgentMBX mailbox of the worker `orchestrate spawn` starts for a task
+ * (`t123-worker`): named in its prompt and posted to the hub directory (T14884).
+ *
+ * @param taskId - Task id.
+ * @returns A {@link MBX_NAME}, or `null` when the task id cannot form one.
+ */
+export function workerMailboxName(taskId: string): string | null {
+  const name = `${taskId.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-worker`.slice(0, 40);
+  return MBX_NAME.test(name) ? name : null;
+}
+
 /**
  * A registerable project or epic mailbox, capped at AgentMBX's 40 characters.
  * The hash covers untruncated inputs so normalization and truncation retain

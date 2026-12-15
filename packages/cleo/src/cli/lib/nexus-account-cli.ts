@@ -74,6 +74,10 @@ export function failNexus(err: unknown, operation: string): never {
     err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : undefined;
   const fix =
     err instanceof Error && 'fix' in err && typeof err.fix === 'string' ? err.fix : undefined;
+  const retryable =
+    err instanceof Error && 'retryable' in err && typeof err.retryable === 'boolean'
+      ? err.retryable
+      : undefined;
   const exitCode =
     code === 'E_NEXUS_INVALID_API_URL' ||
     code === 'E_NEXUS_INVALID_LABEL' ||
@@ -98,6 +102,7 @@ export function failNexus(err: unknown, operation: string): never {
     {
       name: code ?? 'E_NEXUS_REQUEST_FAILED',
       ...(fix ? { fix } : {}),
+      ...(retryable !== undefined ? { retryable } : {}),
       ...(details ? { details } : {}),
     },
     { operation },

@@ -38,8 +38,9 @@
  * S3c: timestamp columns are canonical on the wire and in `chash`
  * ({@link canonicalStoreTimestamp}; local rows are never rewritten here), and
  * a delete in an append-only table leaves no per-row tombstone (§1.7 R5-5).
- * The step-0 fill and the repair diff of suspect tables are S3d. `sync.seal`
- * stays unreleased until those land: the sealer refuses a persisted flag too.
+ * The step-0 fill and the repair diff of suspect tables are S3d. Those slices
+ * landed and T13549 released `sync.seal`; the sealer still refuses a persisted
+ * flag that a future unfinished slice lists in `UNRELEASED_FLAGS`.
  *
  * Phase B is synchronous: one `BEGIN IMMEDIATE` … `COMMIT` with no await, so
  * a caller on the accessor's transaction queue serializes it with every
@@ -956,8 +957,8 @@ function chashOf(ctx: TableContext, def: CaptureTableDef, uid: string): string |
 
 /**
  * Why the sealer refuses to run, or `null` when it may. A persisted
- * `sync.seal` is refused while the flag is unreleased (T13037), whatever
- * wrote it.
+ * `sync.seal` is refused while the flag is listed in `UNRELEASED_FLAGS`
+ * (T13037), whatever wrote it; the list is empty since T13549 released it.
  */
 export function sealPreconditions(
   db: DatabaseSync,
@@ -969,7 +970,7 @@ export function sealPreconditions(
   }
   if (!isSyncFlagOn(db, 'sync.seal', env)) return 'sync.seal is off';
   if (UNRELEASED_FLAGS.has('sync.seal') && !allowUnreleased) {
-    return 'sync.seal is unreleased until S3b–S3d land (T13032)';
+    return 'sync.seal is listed as unreleased in UNRELEASED_FLAGS (T13032)';
   }
   // T13224, T13225: a flag persisted before the store's rows were stranded in
   // the bare family still never seals a view missing them.

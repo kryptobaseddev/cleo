@@ -72,6 +72,7 @@ import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { discoveryEnv } from '../git/work-tree.js';
 import { ADMISSION_ENV, planFootprintBytes } from '../resources/admission-ledger.js';
+import { canSignalGroup } from '../resources/safe-signal.js';
 import { activeToolGroups, trackToolGroup } from '../resources/tool-groups.js';
 import { isLocked, withLock } from '../store/lock.js';
 import { declaredEvidencePatterns, originDefaultMergeBase } from './affected-packages.js';
@@ -1071,7 +1072,8 @@ function killProcessTree(pid: number, signal: 'SIGTERM' | 'SIGKILL'): void {
     }
     return;
   }
-  // POSIX: negative PID = process group
+  // POSIX: negative PID = process group. An unsafe pid (0, 1, ours, our group) is refused (T14909).
+  if (!canSignalGroup(pid)) return;
   try {
     process.kill(-pid, signal);
   } catch (err: unknown) {

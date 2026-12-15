@@ -75,6 +75,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/agent.js')).agentCommand as CommandDef,
   },
   {
+    exportName: 'agentsCommand',
+    name: 'agents',
+    description:
+      'The Cleo Nexus hub agent directory: login, list, search, status, ping [--wake], heartbeat. Run `cleo agents login` once for the harness token; addresses may be short <agent>@<handle>.',
+    load: async () => (await import('../commands/agents.js')).agentsCommand as CommandDef,
+  },
+  {
     exportName: 'analyzeCommand',
     name: 'analyze',
     description: 'Task triage with leverage scoring and bottleneck detection',
@@ -92,6 +99,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     name: 'archive',
     description: 'Archive completed tasks',
     load: async () => (await import('../commands/archive.js')).archiveCommand as CommandDef,
+  },
+  {
+    exportName: 'askCommand',
+    name: 'ask',
+    description:
+      'Park a task on an owner question and continue with other work (ask <taskId> --request), ',
+    load: async () => (await import('../commands/ask.js')).askCommand as CommandDef,
   },
   {
     exportName: 'attentionCommand',
@@ -219,7 +233,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'cloudCommand',
     name: 'cloud',
     description:
-      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX.',
+      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX; rotate: rotate the device credential of this machine.',
     load: async () => (await import('../commands/cloud.js')).cloudCommand as CommandDef,
   },
   {
