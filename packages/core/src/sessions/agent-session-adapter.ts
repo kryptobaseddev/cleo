@@ -45,7 +45,7 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import { dirname, resolve as resolvePath } from 'node:path';
 import type { AgentSession, ContributionReceipt } from 'llmtxt/sdk';
 import { resolveOrCwd } from '../paths.js';
-import { resolveAuditActor } from './audit-actor.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 // ─── Public API ──────────────────────────────────────────────────────────────
 

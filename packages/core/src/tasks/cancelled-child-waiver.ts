@@ -23,7 +23,7 @@ import type { Task } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { REPLACED_CANCELLATION_KINDS } from '@cleocode/contracts/status-registry.js';
 import { CleoError } from '../errors.js';
-import { resolveAuditActor } from '../sessions/audit-actor.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 /** A child as the waiver reads it. */
 export type WaiverChild = Pick<Task, 'id' | 'status' | 'cancellationKind' | 'replacedBy'>;

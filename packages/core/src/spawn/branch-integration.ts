@@ -34,7 +34,7 @@ import {
   WORKTREE_LIFECYCLE_AUDIT_FILE,
 } from '@cleocode/worktree';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
-import { resolveAuditActor } from '../sessions/audit-actor.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { pruneWorktree, resolveAgentWorktreeRoot } from './branch-lock.js';
 
 // ---------------------------------------------------------------------------

@@ -37,7 +37,7 @@ import {
   sessionsHeldByBindings,
   unbindSessionTerminals,
 } from '../store/session-store.js';
-import { runWithWriteActorOp } from '../store/sync/write-actor.js';
+import { resolveAuditActor, runWithWriteActorOp } from '../store/sync/write-actor.js';
 import { sessionsHoldingLiveClaims } from '../task-work/claims.js';
 import type { AgentSessionHandle } from './agent-session-adapter.js';
 import { closeAgentSession, openAgentSession } from './agent-session-adapter.js';
@@ -46,7 +46,6 @@ import { resolveParentSessionIdFromEnv } from './session-id.js';
 
 // Auto-register hook handlers
 import '../hooks/handlers/index.js';
-import { resolveAuditActor } from './audit-actor.js';
 
 /**
  * In-process registry of open llmtxt AgentSession handles, keyed by

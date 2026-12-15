@@ -41,9 +41,9 @@ import { getLogger } from '../logger.js';
 import { projectLastActivity } from '../nexus/project-activity.js';
 import { nexusList, nexusUnregister } from '../nexus/registry.js';
 import { getCleoHome } from '../paths.js';
-import { resolveAuditActor } from '../sessions/audit-actor.js';
 import { pruneOrphanedWorktrees } from '../spawn/branch-lock.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 // ---------------------------------------------------------------------------
 // Constants

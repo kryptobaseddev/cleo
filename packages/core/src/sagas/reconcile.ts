@@ -51,9 +51,9 @@ import {
   readProjectInfoAtDirectorySync,
   worktreeScope,
 } from '../project-scope.js';
-import { resolveAuditActor } from '../sessions/audit-actor.js';
 import { createOperationExecutionContext } from '../store/background-ops.js';
 import { acquireLock } from '../store/lock.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { readAllowCachedGates } from '../tasks/gate-result-cache.js';
 import { validateTaskGateCompletion } from '../tasks/gate-runner.js';
 import { taskList } from '../tasks/list.js';

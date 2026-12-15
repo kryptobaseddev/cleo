@@ -80,3 +80,22 @@ export function currentWriteActorJson(): string | null {
 export function currentWriteActorAgent(): string | undefined {
   return actorScope.getStore()?.agent;
 }
+
+/**
+ * Resolve the actor an audit row records (T14869).
+ *
+ * Audit rows used `process.env.CLEO_AGENT_ID ?? 'cleo'`, so an agent that
+ * reaches its session through its harness, terminal or worktree binding (no
+ * env) was recorded as `cleo`. The write-actor middleware names the bound
+ * session's agent on every mutate operation, so the order is: explicit
+ * `CLEO_AGENT_ID`, then the bound session's agent, then `cleo`. It lives here,
+ * not in its own module, so callers on the CLI startup path load no extra
+ * module (gate 39).
+ *
+ * @returns `CLEO_AGENT_ID`, else the bound session's agent handle, else `cleo`.
+ */
+export function resolveAuditActor(): string {
+  const env = process.env['CLEO_AGENT_ID'];
+  if (env !== undefined && env !== '') return env;
+  return currentWriteActorAgent() ?? 'cleo';
+}

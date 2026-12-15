@@ -27,7 +27,7 @@ import type { Dirent } from 'node:fs';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resolveAuditActor } from '../sessions/audit-actor.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 // ---------------------------------------------------------------------------
 // Shared CLEO temp-dir prefix registry

@@ -53,9 +53,9 @@ import { shellQuote } from '../lib/shell-quote.js';
 import { getProjectRoot } from '../paths.js';
 import { readProjectInfoAtDirectorySync, worktreeScope } from '../project-scope.js';
 import { isCiDocumentPath, readCiChecks, readCiSatisfies } from '../release/ci-evidence.js';
-import { resolveAuditActor } from '../sessions/audit-actor.js';
 import { createOperationExecutionContext } from '../store/background-ops.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import type { AcCoverageResult } from './ac-coverage-gate.js';
 import {
   cleoConfigSchemaFor,

@@ -60,8 +60,8 @@ import {
 import { join } from 'node:path';
 import { repairConfigFile } from '../config/config-repair.js';
 import { getCleoHome, resolveOrCwd } from '../paths.js';
-import { resolveAuditActor } from '../sessions/audit-actor.js';
 import { repairAttachmentStore } from '../store/attachment-repair.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { pruneOrphanTempDirs, pruneOrphanWorktrees } from './cleanup.js';
 
 // ---------------------------------------------------------------------------

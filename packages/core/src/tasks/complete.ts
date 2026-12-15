@@ -40,12 +40,12 @@ import {
 } from '../project-scope.js';
 import { buildSagaAutoCloseEvidence, findSagasGroupingTask } from '../sagas/storage.js';
 import { wrapWithAgentSession } from '../sessions/agent-session-adapter.js';
-import { resolveAuditActor } from '../sessions/audit-actor.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import { createOperationExecutionContext, trackBackgroundOp } from '../store/background-ops.js';
 import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveBoundSessionId } from '../store/session-store.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { assertTaskVersion, nextTaskVersion, taskVersion } from '../store/task-version.js';
 import {
   appendAcCoverageForceBypass,

@@ -59,7 +59,7 @@ import {
   pruneWorktrees,
   readWorktreeProvisioning,
 } from '@cleocode/worktree';
-import { resolveAuditActor } from '../sessions/audit-actor.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { resolveSpawnLockHolder } from './worktree-lock-holder.js';
 
 // ---------------------------------------------------------------------------

@@ -6,7 +6,7 @@
  * @task T14869
  */
 
-import { resolveAuditActor } from '@cleocode/core/sessions/audit-actor';
+import { resolveAuditActor } from '@cleocode/core/store/sync/write-actor';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DispatchRequest, DispatchResponse } from '../../types.js';
 import { createWriteActor } from '../write-actor.js';
