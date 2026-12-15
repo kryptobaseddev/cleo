@@ -7,7 +7,7 @@
  */
 
 import type { Task } from '@cleocode/contracts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CleoError } from '../../errors.js';
 import {
   bindTestSession,
@@ -17,6 +17,10 @@ import {
 import { getNativeTasksDb, resetDbState } from '../../store/sqlite.js';
 import { ADD_RETRY_WINDOW_SECONDS, addTask, findRetriedAdd } from '../add.js';
 import { addTaskWithSessionScope } from '../session-scope.js';
+
+vi.mock('../../store/agent-registry-accessor.js', () => ({
+  listRegisteredAgentNames: async () => ['codex-2'],
+}));
 
 const T0 = new Date('2026-12-01T12:00:00.000Z');
 
@@ -192,6 +196,22 @@ describe('addTask idempotency (integration)', () => {
     });
     expect(retry.data?.duplicateOf?.note).toContain('--force-duplicate');
     expect(await children()).toHaveLength(1);
+  });
+
+  it('a window retry keeps the agent-name warning beside its note (T14921)', async () => {
+    const input = {
+      title: 'codex-2: window retry with a lane title',
+      description: 'Timed out on the client',
+      parent: epicId,
+    };
+    const first = await addTaskWithSessionScope(env.tempDir, input);
+    expect(first.success).toBe(true);
+    backdate(first.data?.task.id, 5 * 60);
+
+    const retry = await addTaskWithSessionScope(env.tempDir, input);
+    expect(retry.data?.task.id).toBe(first.data?.task.id);
+    expect(retry.data?.warnings?.some((w) => w.includes("agent name 'codex-2'"))).toBe(true);
+    expect(retry.data?.warnings).toContain(retry.data?.duplicateOf?.note);
   });
 
   it('--force-duplicate still creates inside the window', async () => {

@@ -1447,7 +1447,7 @@ export async function addTask(
           windowSeconds: ADD_RETRY_WINDOW_SECONDS,
           note,
         },
-        warnings: [note],
+        warnings: [...warnings, note],
       };
     }
   }
