@@ -213,4 +213,30 @@ describe('findTasks openOnly (T14929)', () => {
     const result = await findTasks({ query: 'T103', openOnly: true }, '/mock', mockAccessor(tasks));
     expect(result.results.map((r) => r.id)).toEqual(['T103']);
   });
+
+  it('an --exact title lookup sees terminal tasks, so dedupe finds done duplicates', async () => {
+    const result = await findTasks(
+      { query: 'widget done', exact: true, openOnly: true },
+      '/mock',
+      mockAccessor(tasks),
+    );
+    expect(result.results.map((r) => r.id)).toEqual(['T103']);
+    expect(result.hiddenTerminal).toBeUndefined();
+  });
+
+  it('--include-archive keeps archived rows while still hiding done and cancelled', async () => {
+    const archived = makeTask({ id: 'T105', title: 'widget archived', status: 'archived' });
+    const accessor = {
+      ...mockAccessor(tasks),
+      loadArchive: async () => ({ archivedTasks: [archived] }),
+    } as unknown as DataAccessor;
+    const result = await findTasks(
+      { query: 'widget', includeArchive: true, openOnly: true },
+      '/mock',
+      accessor,
+    );
+    expect(result.results.map((r) => r.id).sort()).toEqual(['T101', 'T102', 'T105']);
+    expect(result.hiddenTerminal).toBe(2);
+    expect(result.population.archive).toBe('included');
+  });
 });

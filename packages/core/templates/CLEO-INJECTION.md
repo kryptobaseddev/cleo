@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.36.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.37.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -43,7 +43,7 @@ Everything else is one command away — print a section with `cleo briefing inje
 4. Close it. PR work: on a branch, open a PR whose body has `Closes: T#### AC1,AC2` (`Refs:` for partial delivery), get a non-author per-AC verdict (`cleo review verdict`), merge on green `CI`; the merge sweep closes the task (ADR-099). No-PR work: `cleo done {id} --plan`, record what it names, then `cleo complete {id}`
 5. `cleo next` → continue or end session
 
-Discovery: `cleo find "query"` to search (default page 20; `--limit 0` for all), `cleo list --parent <id>` for direct children only — never bare `cleo list` for browsing. Create: `cleo add --type task --parent <epicId> --title "..." --acceptance "..."` (`--acceptance` required on every task). Before editing a symbol: `cleo nexus impact <symbol>`; an empty footprint alone never establishes `NONE`.
+Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every status), `cleo list --parent <id>` for direct children only — never bare `cleo list` for browsing. Create: `cleo add --type task --parent <epicId> --title "..." --acceptance "..."` (`--acceptance` required on every task). Before editing a symbol: `cleo nexus impact <symbol>`; an empty footprint alone never establishes `NONE`.
 <!-- /CLEO-INJECTION:section=work-loop -->
 
 <!-- CLEO-INJECTION:section=triggers -->
@@ -83,7 +83,7 @@ Sessions are terminal-bound: to the agent harness, pane, tab, CI job or ssh logi
 | Need | Flag | Example |
 |------|------|---------|
 | Scalar extract | `--field <jsonpointer>` | mutate: `id=$(cleo add 'X' --acceptance "..." --field /data/created/0)` · read: `st=$(cleo show T123 --field /data/task/status)` |
-| ID-only pipeline | `--output id` | `cleo list --parent EPIC --output id --limit 0` — **`--limit 0` means EVERY match on BOTH `list` and `find`**; without it list returns 10, find 20 |
+| ID-only pipeline | `--output id` | `cleo list --parent EPIC --output id --limit 0` — **`--limit 0` means EVERY match on BOTH `list` and `find`** (find: open tasks unless `--all`); without it list returns 10, find 20 |
 | Returned/affected count | `--output count` | `cleo list --parent EPIC --status pending --output count` |
 | TSV / silent / 1-line | `--output table` · `--output silent` · `--summary` | `cleo update T123 --status done --output silent` |
 | Suppress stderr / full record | `--quiet` · `--full` | `cleo show T123 --full` |

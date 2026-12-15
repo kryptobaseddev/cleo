@@ -116,9 +116,10 @@ export interface FindTasksOptions {
    */
   parent?: string;
   /**
-   * Leave out terminal tasks (`done`, `cancelled`, `archived`) unless a status
-   * filter asks for one or the search is an id lookup. `cleo find` sets it by
-   * default and clears it for `--all`; other callers keep every status.
+   * Leave out terminal tasks (`done`, `cancelled`, and `archived` unless
+   * `includeArchive`) unless a status filter asks for one or the search is an
+   * id or `exact` title lookup. `cleo find` sets it by default and clears it
+   * for `--all`; other callers keep every status.
    *
    * @task T14929
    */
@@ -614,9 +615,13 @@ export async function findTasks(
   // T14929: open tasks by default, most recently updated first among equal scores.
   const sourceById = new Map(allTasks.map((task) => [task.id, task]));
   let hiddenTerminal: number | undefined;
-  if (options.openOnly && !options.status && searchType !== 'id') {
+  // An explicit --status, an id lookup and an --exact title lookup (dedupe)
+  // see every status; --include-archive keeps the archived rows it asked for.
+  if (options.openOnly && !options.status && searchType !== 'id' && searchType !== 'exact') {
     const terminal: ReadonlySet<string> = TERMINAL_TASK_STATUSES;
-    const open = results.filter((r) => !terminal.has(r.status));
+    const hides = (status: string): boolean =>
+      terminal.has(status) && !(options.includeArchive && status === 'archived');
+    const open = results.filter((r) => !hides(r.status));
     hiddenTerminal = results.length - open.length;
     results = open;
   }
