@@ -39,7 +39,7 @@ import {
   childProjectionSourceKey,
 } from './ac-table.js';
 import { normalizeAcceptance } from './acceptance-input.js';
-import type { AddRetryFlags } from './add-retry-command.js';
+import { type AddRetryFlags, closestValue } from './add-retry-command.js';
 import type { DuplicateBypassAuditEntry } from './duplicate-bypass-audit.js';
 import { createAcceptanceEnforcement } from './enforcement.js';
 import {
@@ -576,12 +576,82 @@ interface ValidationIssue {
 }
 
 /**
+ * The runnable retry for one `cleo add` validation issue (T14867 AC3): the
+ * caller's own command rebuilt with the refused flag corrected. Issues whose
+ * fix is already a command (T14870 parent and waiver refusals) keep it.
+ */
+function runnableAddFix(
+  issue: ValidationIssue,
+  options: AddTaskOptions,
+  rebuild: (options: AddTaskOptions, changes: AddRetryFlags) => string,
+): string | undefined {
+  const fix = issue.fix;
+  // A fix that is already a full command is kept; a `cleo add ... --flag <a|b>`
+  // template is not runnable, so it is rebuilt below.
+  if (fix !== undefined && /^cleo /.test(fix) && !/^cleo \S+ \.\.\./.test(fix)) return fix;
+  switch (issue.field) {
+    case 'title':
+      return rebuild(options, {
+        title: options.title.length > 200 ? options.title.slice(0, 200).trimEnd() : '<title>',
+      });
+    case 'status':
+      return rebuild(options, { status: closestValue(options.status ?? '', TASK_STATUSES) });
+    case 'priority':
+      return rebuild(options, {
+        priority: closestValue(options.priority ?? '', VALID_PRIORITIES),
+      });
+    case 'size':
+      return rebuild(options, {
+        size: closestValue(options.size ?? '', ['small', 'medium', 'large']),
+      });
+    case 'type':
+      return rebuild(options, {
+        type: closestValue(options.type ?? '', ['saga', 'epic', 'task', 'subtask']),
+      });
+    case 'description':
+      // The description is optional: dropping the copy of the title runs as printed.
+      return rebuild(options, { description: null });
+    case 'acceptance':
+    case 'epic': {
+      const given = options.acceptance ?? [];
+      const need = issue.field === 'epic' ? 5 : 3;
+      const extra = Array.from(
+        { length: Math.max(0, need - given.length) },
+        (_, n) => `<criterion ${given.length + n + 1}>`,
+      );
+      const changes: Record<string, string> = { acceptance: [...given, ...extra].join('|') };
+      if (issue.field === 'epic' && !options.description)
+        changes['description'] = '<epic description>';
+      return rebuild(options, changes);
+    }
+    case 'labels':
+      return rebuild(options, { labels: null });
+    case 'phase': {
+      const slug = (options.phase ?? '')
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^[^a-z]+/, '')
+        .replace(/-+$/, '');
+      return rebuild(options, { phase: slug || '<phase-slug>' });
+    }
+    default:
+      return fix;
+  }
+}
+
+/**
  * Throw a combined CleoError with all collected validation issues.
  * Includes the original submitted params in the error details so agents
  * can see which flags they provided and preserve them on retry.
  * @task T089
  */
-function throwCombinedValidationError(issues: ValidationIssue[], options: AddTaskOptions): never {
+async function throwCombinedValidationError(
+  issues: ValidationIssue[],
+  options: AddTaskOptions,
+): Promise<never> {
+  // T14867 AC3: every validation refusal carries a runnable fix.
+  const { buildAddRetryCommand } = await loadRetryCommand();
+  for (const issue of issues) issue.fix = runnableAddFix(issue, options, buildAddRetryCommand);
   const summary =
     issues.length === 1
       ? issues[0].message
@@ -954,7 +1024,20 @@ export async function addTask(
 ): Promise<AddTaskResult> {
   const normalizedAcceptance = normalizeAcceptance(options.acceptance);
   // Validate title (early-exit — can't proceed without a title)
-  validateTitle(options.title);
+  try {
+    validateTitle(options.title);
+  } catch (err) {
+    // T14867 AC3: the fix is a runnable command. A missing title gets the
+    // placeholder; a too-long title is shortened to the 200-character limit.
+    if (!(err instanceof CleoError)) throw err;
+    const { buildAddRetryCommand } = await loadRetryCommand();
+    throw new CleoError(err.code, err.message, {
+      fix: runnableAddFix({ field: 'title', message: err.message }, options, buildAddRetryCommand),
+      ...(err.details !== undefined ? { details: err.details } : {}),
+      ...(err.codeName !== undefined ? { codeName: err.codeName } : {}),
+      cause: err,
+    });
+  }
   const retryForWaiver =
     options.priority === 'critical' || options.dependsWaiver !== undefined
       ? (await loadRetryCommand()).buildAddRetryCommand
@@ -1004,6 +1087,26 @@ export async function addTask(
   //
   // The effective type mirrors the later inference: an unset type with no parent
   // resolves to `task`, so a bare `cleo add "X"` (no parent, no type) is rejected.
+  // T14867 AC3: an explicit invalid --type is refused as a validation error
+  // with a runnable fix before the parent containment checks, which index the
+  // parent-type matrix by the child type and crashed with E_INTERNAL
+  // ("Cannot read properties of undefined (reading 'includes')") when the
+  // caller had a parent, explicit or inherited from the session.
+  if (options.type) {
+    try {
+      validateTaskType(options.type);
+    } catch (err) {
+      if (!(err instanceof CleoError)) throw err;
+      const { buildAddRetryCommand } = await loadRetryCommand();
+      throw new CleoError(err.code, err.message, {
+        fix: runnableAddFix({ field: 'type', message: err.message }, options, buildAddRetryCommand),
+        ...(err.details !== undefined ? { details: err.details } : {}),
+        ...(err.codeName !== undefined ? { codeName: err.codeName } : {}),
+        cause: err,
+      });
+    }
+  }
+
   const parentId = options.parentId ?? null;
   const effectiveRootType: TaskType = options.type ?? 'task';
   if (
@@ -1144,7 +1247,7 @@ export async function addTask(
 
   // === Throw combined error if any pre-creation issues found (T089) ===
   if (issues.length > 0) {
-    throwCombinedValidationError(issues, options);
+    await throwCombinedValidationError(issues, options);
   }
 
   // Validate dependency IDs exist using targeted queries
@@ -1468,7 +1571,19 @@ export async function addTask(
   }
 
   if (taskType) {
-    validateTaskType(taskType);
+    try {
+      validateTaskType(taskType);
+    } catch (err) {
+      // T14867 AC3: retry with the closest valid type.
+      if (!(err instanceof CleoError)) throw err;
+      const { buildAddRetryCommand } = await loadRetryCommand();
+      throw new CleoError(err.code, err.message, {
+        fix: runnableAddFix({ field: 'type', message: err.message }, options, buildAddRetryCommand),
+        ...(err.details !== undefined ? { details: err.details } : {}),
+        ...(err.codeName !== undefined ? { codeName: err.codeName } : {}),
+        cause: err,
+      });
+    }
   } else {
     // Infer type from parent using targeted query
     if (!parentId) {

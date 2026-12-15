@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { resolveErrorRecovery } from '@cleocode/core/errors';
 import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
 import { isSubCommandDispatch } from '../lib/subcommand-guard.js';
@@ -359,15 +360,12 @@ const importCommand = defineCommand({
     if (args.force !== true) {
       const existing = checkForExistingData(projectRoot, getCleoHome());
       if (existing.length > 0) {
-        process.stderr.write(
-          JSON.stringify({
-            success: false,
-            error: {
-              code: 78,
-              codeName: 'E_DATA_EXISTS',
-              message: `Target has existing data: ${existing.join(', ')}. Use --force to overwrite.`,
-            },
-          }) + '\n',
+        const { shellQuote } = await import('@cleocode/core/lib/shell-quote.js');
+        writeBackupError(
+          78,
+          'E_DATA_EXISTS',
+          `Target has existing data: ${existing.join(', ')}. Use --force to overwrite.`,
+          `cleo backup import ${shellQuote(bundlePath)} --force${confirmOwnerStore ? ' --confirm-owner-store' : ''}`,
         );
         process.exitCode = 78;
         return;
@@ -385,9 +383,7 @@ const importCommand = defineCommand({
           passphrase = await promptPassphrase();
         } catch (promptErr) {
           const msg = promptErr instanceof Error ? promptErr.message : String(promptErr);
-          process.stderr.write(
-            JSON.stringify({ success: false, error: { code: 6, message: msg } }) + '\n',
-          );
+          writeBackupError(6, undefined, msg);
           process.exitCode = 6;
           return;
         }
@@ -402,17 +398,12 @@ const importCommand = defineCommand({
       result = await unpackBundle({ bundlePath, passphrase });
     } catch (err) {
       if (err instanceof BundleError) {
-        process.stderr.write(
-          JSON.stringify({
-            success: false,
-            error: { code: err.code, codeName: err.codeName, message: err.message },
-          }) + '\n',
-        );
+        writeBackupError(err.code, err.codeName, err.message);
         process.exitCode = err.code;
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
-      process.stderr.write(JSON.stringify({ success: false, error: { code: 1, message } }) + '\n');
+      writeBackupError(1, undefined, message);
       process.exitCode = 1;
       return;
     }
@@ -551,12 +542,7 @@ const importCommand = defineCommand({
     } catch (restoreErr) {
       // Surface mid-restore errors with exit code 79 (E_RESTORE_PARTIAL)
       const message = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
-      process.stderr.write(
-        JSON.stringify({
-          success: false,
-          error: { code: 79, codeName: 'E_RESTORE_PARTIAL', message },
-        }) + '\n',
-      );
+      writeBackupError(79, 'E_RESTORE_PARTIAL', message);
       process.exitCode = 79;
     } finally {
       // Always clean up staging dir regardless of success or failure
@@ -580,6 +566,33 @@ const importCommand = defineCommand({
  * @task T4454
  * @task T4903
  */
+
+/**
+ * A `cleo backup import` error envelope on stderr, carrying `retryable` and
+ * `fix` like every other CLI JSON error (T14867 AC1). The stream stays stderr,
+ * where this command has always written its errors.
+ */
+function writeBackupError(
+  code: number,
+  codeName: string | undefined,
+  message: string,
+  fix?: string,
+): void {
+  const recovery = resolveErrorRecovery({ code, codeName, fix });
+  process.stderr.write(
+    JSON.stringify({
+      success: false,
+      error: {
+        code,
+        ...(codeName !== undefined ? { codeName } : {}),
+        message,
+        retryable: recovery.retryable,
+        fix: recovery.fix,
+      },
+    }) + '\n',
+  );
+}
+
 export const backupCommand = defineCommand({
   meta: {
     name: 'backup',

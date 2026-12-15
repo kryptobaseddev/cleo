@@ -305,7 +305,9 @@ describe('cliError signature compatibility (T4808 regression)', () => {
       expect(envelope.error['retryable']).toBe(true);
     });
 
-    it('marks a cleo add validation refusal not retryable, keeping its fix', () => {
+    // The real `cleo add` refusals (runnable fixes from addTask) are covered
+    // end to end in commands/__tests__/add-validation-fix-T14867.test.ts.
+    it('marks a validation refusal not retryable, keeping the fix it was given', () => {
       const envelope = captureJson(() =>
         cliError('Title too short', 6, {
           name: 'E_VALIDATION',

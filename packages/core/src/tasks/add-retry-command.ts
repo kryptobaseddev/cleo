@@ -10,7 +10,7 @@
  */
 
 import type { TaskType } from '@cleocode/contracts';
-import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
+import { TASK_STATUSES, TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { isAllowedWorkGraphParentType } from '@cleocode/contracts/workgraph.js';
 import { shellQuote } from '../lib/shell-quote.js';
 import type { DataAccessor } from '../store/data-accessor.js';
@@ -24,12 +24,30 @@ import type { AddTaskOptions } from './add.js';
 export type AddRetryFlags = Readonly<Record<string, string | true | null>>;
 
 /**
+ * The options a retry command is rebuilt from: {@link AddTaskOptions} with the
+ * enum flags widened to `string`, so a refusal raised before the options were
+ * validated (the dispatch sanitizer, T14867) rebuilds the caller's own values.
+ */
+export type AddRetrySource = Omit<
+  AddTaskOptions,
+  'type' | 'priority' | 'status' | 'size' | 'kind' | 'scope' | 'severity'
+> & {
+  type?: string;
+  priority?: string;
+  status?: string;
+  size?: string;
+  kind?: string;
+  scope?: string;
+  severity?: string;
+};
+
+/**
  * The flags of an add, in the order `cleo add --help` documents them.
  *
  * @param options - The parsed add options.
  * @returns Ordered `[flag, value]` pairs; `true` is a bare boolean flag.
  */
-function flagsFromOptions(options: AddTaskOptions): Array<[string, string | true]> {
+function flagsFromOptions(options: AddRetrySource): Array<[string, string | true]> {
   const flags: Array<[string, string | true]> = [['title', options.title]];
   const push = (flag: string, value: string | undefined): void => {
     if (value !== undefined && value !== '') flags.push([flag, value]);
@@ -79,7 +97,7 @@ function flagsFromOptions(options: AddTaskOptions): Array<[string, string | true
  * // cleo add --title 'Fix login' --priority critical --depends T123
  * ```
  */
-export function buildAddRetryCommand(options: AddTaskOptions, changes: AddRetryFlags = {}): string {
+export function buildAddRetryCommand(options: AddRetrySource, changes: AddRetryFlags = {}): string {
   const flags = flagsFromOptions(options);
   const out: Array<[string, string | true]> = [];
   for (const [flag, value] of flags) {
@@ -179,4 +197,91 @@ export async function findParentCandidates(
     // A failed lookup leaves the placeholder fix; the refusal itself stands.
   }
   return found;
+}
+
+/**
+ * The closest candidate to `value` by edit distance, or the first candidate
+ * when nothing is close (T14867 AC3): an invalid enum value's retry names a
+ * real value, so the fix is runnable as printed.
+ */
+export function closestValue(value: string, candidates: readonly string[]): string {
+  const v = value.toLowerCase().trim();
+  const distance = (a: string, b: string): number => {
+    const row = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+      let prev = row[0]!;
+      row[0] = i;
+      for (let j = 1; j <= b.length; j++) {
+        const tmp = row[j]!;
+        row[j] = Math.min(row[j]! + 1, row[j - 1]! + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+        prev = tmp;
+      }
+    }
+    return row[b.length]!;
+  };
+  let best = candidates[0] ?? '';
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const c of candidates) {
+    const d = v.startsWith(c) || c.startsWith(v) ? 0 : distance(v, c);
+    if (d < bestScore) {
+      best = c;
+      bestScore = d;
+    }
+  }
+  return best;
+}
+
+/**
+ * A runnable retry of the caller's `cleo add` for a refusal raised by the
+ * dispatch sanitizer, before `addTask` runs (T14867 AC3): an invalid
+ * `status`/`priority` retries with the closest valid value, and a title over
+ * 200 characters retries with the title shortened to the limit. Returns
+ * `undefined` for any other refusal, which keeps its existing envelope.
+ *
+ * @param params - The `tasks.add` params as dispatched.
+ * @param field - The refused field (`SecurityError.field`).
+ * @param code - The refusal's `SecurityError.code`.
+ */
+export function buildSanitizerAddRetry(
+  params: Record<string, unknown>,
+  field: string | undefined,
+  code: string | undefined,
+): string | undefined {
+  const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+  const list = (v: unknown): string[] | undefined =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : str(v)?.split('|');
+  const options: AddRetrySource = {
+    title: str(params['title']) ?? '',
+    type: str(params['type']),
+    parentId: str(params['parent']),
+    parentSource: params['parentSource'] === 'session-inference' ? 'session-inference' : undefined,
+    priority: str(params['priority']),
+    status: str(params['status']),
+    size: str(params['size']),
+    phase: str(params['phase']),
+    description: str(params['description']),
+    acceptance: list(params['acceptance']),
+    depends: list(params['depends']),
+    dependsWaiver: str(params['dependsWaiver']),
+    labels: list(params['labels']),
+    kind: str(params['kind']),
+    scope: str(params['scope']),
+    severity: str(params['severity']),
+    notes: str(params['notes']),
+    files: list(params['files']),
+  };
+  if (field === 'status') {
+    return buildAddRetryCommand(options, {
+      status: closestValue(options.status ?? '', TASK_STATUSES),
+    });
+  }
+  if (field === 'priority') {
+    return buildAddRetryCommand(options, {
+      priority: closestValue(options.priority ?? '', ['critical', 'high', 'medium', 'low']),
+    });
+  }
+  if (field === 'content' && code === 'E_CONTENT_TOO_LARGE' && options.title.length > 200) {
+    return buildAddRetryCommand(options, { title: options.title.slice(0, 200).trimEnd() });
+  }
+  return undefined;
 }
