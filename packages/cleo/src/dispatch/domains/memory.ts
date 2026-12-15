@@ -230,6 +230,8 @@ export class MemoryHandler implements DomainHandler {
               limit: paramNumber(params, 'limit'),
               // T1830: opt-in to AGT-* dispatch rows; excluded by default
               includeAgentDispatch: paramBool(params, 'includeAgentDispatch') ?? false,
+              // T14930: decisions linked to an epic or a task under it
+              epicId: paramString(params, 'epicId'),
             },
             projectRoot,
           );

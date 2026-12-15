@@ -16,6 +16,7 @@
 import type { BrainEntrySummary, ContradictionDetail, SupersededEntry } from '@cleocode/contracts';
 import type {
   BrainCompactHit,
+  MemoryFindTruncation,
   SearchBrainCompactResult,
 } from '@cleocode/contracts/memory/search.js';
 import type { EngineResult } from '../engine-result.js';
@@ -317,13 +318,44 @@ export async function memoryBrainStats(projectRoot?: string): Promise<EngineResu
  * ```
  */
 export async function memoryDecisionFind(
-  params: { query?: string; taskId?: string; limit?: number; includeAgentDispatch?: boolean },
+  params: {
+    query?: string;
+    taskId?: string;
+    limit?: number;
+    includeAgentDispatch?: boolean;
+    /** T14930: only decisions linked to this epic or a task under it. */
+    epicId?: string;
+  },
   projectRoot?: string,
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
     const accessor = await getBrainAccessor(root);
     const includeAgentDispatch = params.includeAgentDispatch === true;
+
+    // T14930: an epic scopes the search to the decisions linked to its subtree.
+    let withinEpic: { epicId: string; taskIds: string[] } | undefined;
+    if (params.epicId) {
+      const subtree = await (await getTaskAccessor(root)).getSubtree(params.epicId);
+      if (subtree.length === 0) {
+        // @sync-invariant none:input-shape a read refuses an unknown epic; nothing is written
+        return {
+          success: false,
+          error: {
+            code: 'E_NOT_FOUND',
+            message: `Epic not found: ${params.epicId}`,
+            fix: `cleo find "${params.epicId}"`,
+          },
+        };
+      }
+      withinEpic = { epicId: params.epicId, taskIds: subtree.map((t) => t.id) };
+    }
+    // Both SQL paths below take the same epic clause; `col` prefixes the table alias.
+    const epicClause = (col: string): string =>
+      withinEpic
+        ? `AND (${col}context_epic_id = ? OR ${col}context_task_id IN (SELECT value FROM json_each(?)))`
+        : '';
+    const epicArgs = withinEpic ? [withinEpic.epicId, JSON.stringify(withinEpic.taskIds)] : [];
 
     // T13359 — attach each D#### decision's linked ADR slugs (spec §4: the
     // decision lookup surfaces the curated ADR records). Dynamic import, the
@@ -369,11 +401,12 @@ export async function memoryDecisionFind(
         JOIN brain_decisions d ON d.rowid = f.rowid
         WHERE brain_decisions_fts MATCH ?
         ${categoryClause.replace(/\bdecision_category\b/g, 'd.decision_category')}
+        ${epicClause('d.')}
         ORDER BY bm25(brain_decisions_fts)
         LIMIT ?`,
         );
         rows = matchConjunctiveFirst<unknown>(
-          (matchExpr) => ftsStmt.all(matchExpr, limit),
+          (matchExpr) => ftsStmt.all(matchExpr, ...epicArgs, limit),
           ftsQueries,
         );
       } catch {
@@ -387,10 +420,11 @@ export async function memoryDecisionFind(
             `SELECT * FROM brain_decisions
         WHERE (decision LIKE ? OR rationale LIKE ?)
         ${categoryClause}
+        ${epicClause('')}
         ORDER BY created_at DESC
         LIMIT ?`,
           )
-          .all(likePattern, likePattern, limit);
+          .all(likePattern, likePattern, ...epicArgs, limit);
       }
 
       const shaped = rows.filter(
@@ -406,6 +440,7 @@ export async function memoryDecisionFind(
       contextTaskId: params.taskId,
       limit: params.limit ?? 20,
       includeAgentDispatch,
+      withinEpic,
     });
 
     return {
@@ -593,6 +628,49 @@ export function memoryFindLimit(limit: number | undefined): number | undefined {
   return limit === 0 ? MEMORY_FIND_ALL_LIMIT : limit;
 }
 
+/**
+ * Rank merged `memory find` hits and cut them to the limit (T14930).
+ *
+ * The project brain, the docs store, the main brain and lessons each return up
+ * to `limit` hits, so a broad term came back several limits long, in source
+ * order. Hits are ranked by how many query words their title holds (a stable
+ * sort, so each source's own relevance order breaks ties, and a main-brain hit
+ * that names the query still outranks a project hit that does not), then cut
+ * to `limit` with a notice saying how to see the rest.
+ *
+ * @param hits - Every source's hits, in source order.
+ * @param query - The find query.
+ * @param limit - The most to return.
+ * @returns The ranked hits kept, and the notice when any were cut.
+ * @task T14930
+ */
+export function rankAndCapFindHits(
+  hits: BrainCompactHit[],
+  query: string,
+  limit: number,
+): { results: BrainCompactHit[]; truncated?: MemoryFindTruncation } {
+  const words = [...new Set(query.toLowerCase().split(/[^\p{L}\p{N}]+/u))].filter(
+    (w) => w.length > 1,
+  );
+  const score = (hit: BrainCompactHit): number => {
+    const title = hit.title.toLowerCase();
+    return words.filter((w) => title.includes(w)).length;
+  };
+  const ranked = hits
+    .map((hit, index) => ({ hit, index, score: score(hit) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((r) => r.hit);
+  if (ranked.length <= limit) return { results: ranked };
+  return {
+    results: ranked.slice(0, limit),
+    truncated: {
+      shown: limit,
+      matched: ranked.length,
+      notice: `Showing the ${limit} best of at least ${ranked.length} matches. Narrow the query, add --type, or raise --limit (0 = every match).`,
+    },
+  };
+}
+
 /** A query word naming the lesson type itself (`lesson`, `lessons`). */
 const LESSON_WORD = /^lessons?$/i;
 
@@ -707,11 +785,15 @@ export async function memoryFind(
       | Array<'decisions' | 'patterns' | 'learnings' | 'observations'>
       | undefined;
     const docsOnly = withDocs && brainTables?.length === 0;
+    // T14930: each source reads one hit past the limit, so the merged ranking
+    // has candidates to choose from and a cut is known to have happened.
+    const limit = params.limit ?? 10;
+    const pool = limit + 1;
     const result: SearchBrainCompactResult = docsOnly
       ? { results: [], total: 0, tokensEstimated: 0 }
       : await searchBrainCompact(root, {
           query: params.query,
-          limit: params.limit,
+          limit: pool,
           tables: brainTables,
           dateStart: params.dateStart,
           dateEnd: params.dateEnd,
@@ -722,7 +804,7 @@ export async function memoryFind(
       // T14197: docs are best-effort on a read; a docs store that cannot be
       // read or indexed leaves the BRAIN hits standing alone.
       const docs = await import('../docs/lineage.js')
-        .then(({ findCurrentDocs }) => findCurrentDocs(root, params.query, params.limit))
+        .then(({ findCurrentDocs }) => findCurrentDocs(root, params.query, pool))
         .catch(() => []);
       result.results = rankDocHitsWithBrain(result.results, docs);
       result.total += docs.length;
@@ -734,7 +816,7 @@ export async function memoryFind(
     if (!docsOnly && params.agent === undefined && !params.dateStart && !params.dateEnd) {
       const global = await readGlobalBrain(() =>
         findGlobalBrain(params.query, {
-          limit: params.limit,
+          limit: pool,
           tables: params.tables,
           includeHistory: params.includeHistory,
         }),
@@ -746,12 +828,21 @@ export async function memoryFind(
     // T14321: a query naming the lesson type lists the lessons it matches.
     if (!docsOnly && params.agent === undefined) {
       const seen = new Set(result.results.map((h) => h.id));
-      const lessons = (await lessonHits(root, params.query, false, params.limit ?? 10)).filter(
+      const lessons = (await lessonHits(root, params.query, false, pool)).filter(
         (h) => !seen.has(h.id),
       );
       result.results.push(...lessons);
       result.total += lessons.length;
       result.tokensEstimated += lessons.length * 50;
+    }
+    // T14930: every source above returns up to the limit; rank the merged hits
+    // and cut them to it, so a broad term never returns several limits.
+    const capped = rankAndCapFindHits(result.results, params.query, limit);
+    result.results = capped.results;
+    result.tokensEstimated = result.results.length * 50;
+    if (capped.truncated) {
+      result.truncated = capped.truncated;
+      result.total = capped.truncated.matched;
     }
     // T14110: surface each decision's and task's CURRENT docs, never superseded
     // ones. Loaded only when there is something to enrich (startup graph, gate 39).

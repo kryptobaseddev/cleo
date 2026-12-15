@@ -2358,6 +2358,10 @@ export type QueryMemoryDecisionFindData = {
          * Include agent-dispatch decisions
          */
         includeAgentDispatch?: boolean;
+        /**
+         * Decisions linked to this epic or a task under it (T14930)
+         */
+        epicId?: string;
     };
     path?: never;
     query?: never;

@@ -1470,6 +1470,12 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Include agent-dispatch decisions',
       },
+      {
+        name: 'epicId',
+        type: 'string',
+        required: false,
+        description: 'Decisions linked to this epic or a task under it (T14930)',
+      },
     ] satisfies ParamDef[],
     mcpExposed: true, // T14879: read-only, for agents without the CLI
   },

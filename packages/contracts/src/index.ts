@@ -1275,6 +1275,7 @@ export type {
 export { BRAIN_OBSERVATION_SOURCE_TYPES } from './memory/observe.js';
 export type {
   BrainCompactHit,
+  MemoryFindTruncation,
   MemoryScope,
   SearchBrainCompactParams,
   SearchBrainCompactResult,
