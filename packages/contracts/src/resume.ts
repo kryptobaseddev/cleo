@@ -225,6 +225,56 @@ export interface ResumeSessionNote {
 }
 
 /**
+ * One workstream's newest handoff inside the {@link ProjectHandoff} (T14958).
+ *
+ * A workstream is the epic a scoped session worked under, else the task its
+ * handoff last focused, else the session alone. Only a newer handoff on the
+ * same workstream replaces it, so ending a small worker never hides another.
+ */
+export interface ProjectHandoffWorkstream {
+  /** Workstream key: `epic:<id>`, `task:<id>` or `session:<id>`. */
+  key: string;
+  /** Session that wrote this handoff. */
+  sessionId: string;
+  /**
+   * Agent that wrote it, provenance only: recovery never needs this name, and
+   * no workstream belongs to it.
+   */
+  agent: string | null;
+  /** When that session ended. */
+  endedAt: string;
+  /** Task last focused, when recorded. */
+  lastTask: string | null;
+  /** Handoff note, when written. */
+  note: string | null;
+  /** Next action, when written. */
+  nextAction: string | null;
+  /** Suggested next tasks at the time. */
+  nextSuggested: string[];
+  /** Tasks with blockers at the time. */
+  openBlockers: string[];
+  /** Tasks completed in that session. */
+  tasksCompleted: string[];
+}
+
+/**
+ * The project handoff aggregated across sessions (T14958): the newest handoff
+ * of every workstream among the recently ended sessions, newest first.
+ */
+export interface ProjectHandoff {
+  /** Workstreams, newest handoff first. */
+  workstreams: ProjectHandoffWorkstream[];
+  /** Every suggested next task across workstreams, deduplicated, newest first. */
+  nextSuggested: string[];
+  /** Every open blocker across workstreams, deduplicated. */
+  openBlockers: string[];
+  /** Ended sessions with a handoff that were read. */
+  sessionsRead: number;
+  /** True when older ended sessions exist past the read window. */
+  truncated: boolean;
+}
+
+/**
  * The compact board summary `cleo briefing` and `cleo session start` carry by
  * default: whole-store counts and the work to pick up, no PR reads.
  */
@@ -265,6 +315,8 @@ export interface ResumeBoard {
   spawnCommands: string[];
   /** Recently ended sessions, newest first. */
   continuity: ResumeSessionNote[];
+  /** The project handoff aggregated across sessions (T14958). */
+  projectHandoff: ProjectHandoff;
   /** Sources that could not be read; the rest of the board still stands. */
   warnings: string[];
 }

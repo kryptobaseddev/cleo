@@ -17,6 +17,7 @@
 import type {
   EvidenceAtom,
   LinkedPr,
+  ProjectHandoff,
   ResumeBackgroundJob,
   ResumeBoard,
   ResumeBranch,
@@ -484,6 +485,16 @@ export async function computeResumeBoard(
     guarded(warnings, 'background jobs', () => readStalledJobs(projectRoot), []),
     guarded(warnings, 'sessions', () => readContinuity(accessor), []),
   ]);
+  // T14958: every workstream's newest handoff, so one ended worker never hides the rest.
+  const projectHandoff = await guarded<ProjectHandoff>(
+    warnings,
+    'project handoff',
+    async () => {
+      const { getProjectHandoff } = await import('./handoff.js');
+      return getProjectHandoff(projectRoot);
+    },
+    { workstreams: [], nextSuggested: [], openBlockers: [], sessionsRead: 0, truncated: false },
+  );
   const matching = options.state
     ? board.tasks.filter((task) => board.classes.get(task.id) === options.state)
     : board.tasks;
@@ -567,6 +578,7 @@ export async function computeResumeBoard(
       ...idsOf(board, 'ready', 20).map(spawnCommand),
     ].slice(0, 20),
     continuity,
+    projectHandoff,
     warnings,
   };
 }

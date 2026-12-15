@@ -28,6 +28,7 @@ import type {
   KnowledgeHealth,
   KnowledgeHealthSummary,
   KnowledgeReplacement,
+  ProjectHandoff,
   ResumeSummary,
   RetrievalBundle,
   SessionBriefingShowParams,
@@ -64,7 +65,7 @@ import {
   staleFocusPointer,
   staleFocusWarning,
 } from './focus-state-store.js';
-import { getLastHandoff, type HandoffData } from './handoff.js';
+import { getLastHandoff, getProjectHandoff, type HandoffData } from './handoff.js';
 import type { TaskWorkStateExt } from './types.js';
 
 /**
@@ -278,6 +279,13 @@ export interface SessionBriefing {
    * the store could not be read (a warning says so).
    */
   resume?: ResumeSummary;
+  /**
+   * The project handoff aggregated across sessions (T14958): the newest
+   * handoff of every workstream, so ending a small worker never replaces the
+   * main map. `lastSession` stays the single newest handoff in scope. Absent
+   * when no ended session carries a handoff or the store could not be read.
+   */
+  projectHandoff?: ProjectHandoff;
   currentTask: CurrentTaskInfo | null;
   nextTasks: BriefingTask[];
   openBugs: BriefingBug[];
@@ -551,6 +559,17 @@ export async function computeBriefing(
   } catch (error) {
     knowledgeWarnings.push(
       `Owner questions unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  // T14958: every workstream's newest handoff, not only the newest session's.
+  let projectHandoff: ProjectHandoff | undefined;
+  try {
+    const aggregated = await getProjectHandoff(projectRoot);
+    if (aggregated.workstreams.length > 0) projectHandoff = aggregated;
+  } catch (error) {
+    knowledgeWarnings.push(
+      `Project handoff unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 
@@ -845,6 +864,7 @@ export async function computeBriefing(
     ...(openQuestions.length > 0 && { openQuestions }),
     ...(answeredQuestions.length > 0 && { answeredQuestions }),
     ...(resume && { resume }),
+    ...(projectHandoff && { projectHandoff }),
     knowledgeHealth: compactKnowledgeHealth(knowledgeHealth, '/knowledgeCoverage'),
     openBugs,
     blockedTasks,

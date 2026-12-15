@@ -17,6 +17,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type {
   KnowledgeCoverage,
+  ProjectHandoff,
+  ProjectHandoffWorkstream,
   ScoreTaskContext,
   Session,
   SessionHandoffShowParams,
@@ -311,6 +313,93 @@ export async function getLastHandoff(
       return handoff ? { sessionId: s.id, handoff } : null;
     },
   );
+}
+
+/** Ended sessions with a handoff that {@link getProjectHandoff} reads. */
+export const PROJECT_HANDOFF_SESSION_WINDOW = 50;
+
+/** Workstreams {@link getProjectHandoff} returns at most. */
+const PROJECT_HANDOFF_MAX_WORKSTREAMS = 20;
+
+/**
+ * The workstream a session's handoff belongs to (T14958): the epic or root
+ * task a scoped session worked under, else the task its handoff last focused,
+ * else the session alone. Never the agent: actor names are provenance.
+ */
+function workstreamKey(session: Session, handoff: HandoffData): string {
+  const root =
+    session.scope.type !== 'global'
+      ? (session.scope.rootTaskId ?? session.scope.epicId)
+      : undefined;
+  if (root) return `epic:${root}`;
+  if (handoff.lastTask) return `task:${handoff.lastTask}`;
+  return `session:${session.id}`;
+}
+
+/**
+ * The project handoff aggregated across sessions (T14958).
+ *
+ * Reads the newest {@link PROJECT_HANDOFF_SESSION_WINDOW} ended sessions that
+ * carry a handoff, in one bounded keyset page, and keeps the newest handoff
+ * of each workstream. Ending a worker replaces only its own workstream's
+ * entry, so the main project map and every other workstream stay visible.
+ * No session id, agent name or scope is needed to read it.
+ *
+ * @param projectRoot - Project root.
+ * @returns Workstreams newest first, with merged next tasks and blockers.
+ * @example
+ * ```ts
+ * const { workstreams } = await getProjectHandoff(root);
+ * ```
+ */
+export async function getProjectHandoff(projectRoot: string): Promise<ProjectHandoff> {
+  const accessor = await getTaskAccessor(projectRoot);
+  const page = await accessor.loadSessions({
+    status: 'ended',
+    withHandoff: true,
+    newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW + 1 },
+  });
+  const ordered = page
+    .filter((s) => s.status === 'ended' && s.endedAt)
+    .sort(
+      (a, b) =>
+        new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime() ||
+        (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+    );
+  const truncated = ordered.length > PROJECT_HANDOFF_SESSION_WINDOW;
+  const window = ordered.slice(0, PROJECT_HANDOFF_SESSION_WINDOW);
+  const byKey = new Map<string, ProjectHandoffWorkstream>();
+  let sessionsRead = 0;
+  for (const session of window) {
+    const handoff = readSessionHandoff(session);
+    if (!handoff) continue;
+    sessionsRead++;
+    const key = workstreamKey(session, handoff);
+    if (byKey.has(key)) continue;
+    byKey.set(key, {
+      key,
+      sessionId: session.id,
+      agent: session.agentIdentifier ?? null,
+      endedAt: session.endedAt!,
+      lastTask: handoff.lastTask ?? null,
+      note: handoff.note ?? null,
+      nextAction: handoff.nextAction ?? null,
+      nextSuggested: handoff.nextSuggested ?? [],
+      openBlockers: handoff.openBlockers ?? [],
+      tasksCompleted: handoff.tasksCompleted ?? [],
+    });
+  }
+  const workstreams = [...byKey.values()].slice(0, PROJECT_HANDOFF_MAX_WORKSTREAMS);
+  const union = (pick: (w: ProjectHandoffWorkstream) => string[]): string[] => [
+    ...new Set(workstreams.flatMap(pick)),
+  ];
+  return {
+    workstreams,
+    nextSuggested: union((w) => w.nextSuggested),
+    openBlockers: union((w) => w.openBlockers),
+    sessionsRead,
+    truncated: truncated || byKey.size > workstreams.length,
+  };
 }
 
 // =============================================================================
