@@ -8,7 +8,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateEd25519, generateX25519 } from '@cleocode/core/cloud/crypto.js';
@@ -21,6 +21,7 @@ import type { CommandDef } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setFormatContext } from '../../format-context.js';
 import {
+  cloudFleetSummary,
   cloudProjectShowSummary,
   cloudStatusSummary,
   devicesClause,
@@ -629,5 +630,106 @@ describe('cleo cloud rotate (T14873)', () => {
     expect(r.exit).toBe('__EXIT_1__');
     expect(r.envelope.error.codeName).toBe('E_NEXUS_UNREACHABLE');
     expect(r.out + r.err).not.toMatch(/cnx_d1_[A-Za-z0-9_-]{5,}/);
+  });
+});
+
+describe('cleo cloud fleet (T14917, AgentMBX sync contract 4)', () => {
+  const VIEW = {
+    source: 'owner cloud fleet view',
+    as_of: '2026-12-15T18:00:00.000Z',
+    age_seconds: 30,
+    digest: 'a'.repeat(64),
+    hosts: [
+      {
+        host_id: 'hst_01',
+        host: 'mac',
+        seq: 2,
+        state: 'online',
+        health: 'green',
+        last_sync_at: '2026-12-15T17:59:30.000Z',
+        relay_last_pull_at: null,
+        agents: [
+          {
+            name: 'lead',
+            address: 'lead@mac',
+            role: 'lead',
+            cli: 'claude',
+            state: 'held',
+            project_keys: [],
+          },
+        ],
+      },
+    ],
+  };
+
+  it('shows the fleet view agentmbx holds, through the adapter', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cloud-fleet-'));
+    const bin = join(dir, 'agentmbx');
+    writeFileSync(bin, `#!/bin/sh\ncat <<'JSON'\n${JSON.stringify(VIEW)}\nJSON\n`);
+    chmodSync(bin, 0o755);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    vi.stubEnv('CLEO_AGENTMBX_BIN', bin);
+    try {
+      const r = await run('fleet', {});
+      expect(r.exit).toBeNull();
+      expect(r.envelope.meta.operation).toBe('cloud.fleet');
+      expect(r.envelope.data.asOf).toBe(VIEW.as_of);
+      expect(r.envelope.data.hosts[0]).toMatchObject({ hostId: 'hst_01', health: 'green' });
+      expect(r.envelope.data.hosts[0].agents[0].address).toBe('lead@mac');
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails with E_AGENTMBX_UNAVAILABLE when agentmbx is absent', async () => {
+    const r = await run('fleet', {});
+    expect(r.exit).toBe('__EXIT_1__');
+    expect(r.envelope.error.codeName).toBe('E_AGENTMBX_UNAVAILABLE');
+  });
+
+  it('human form: one line per device and per agent, or the note when there is no view', () => {
+    const text = cloudFleetSummary({
+      source: 'owner cloud fleet view',
+      asOf: VIEW.as_of,
+      ageSeconds: 30,
+      note: null,
+      warnings: [],
+      hosts: [
+        {
+          hostId: 'hst_01',
+          host: 'mac',
+          state: 'online',
+          health: 'green',
+          lastSyncAt: '2026-12-15T17:59:30.000Z',
+          relayLastPullAt: null,
+          agents: [
+            {
+              name: 'lead',
+              address: 'lead@mac',
+              role: 'lead',
+              cli: 'claude',
+              state: 'held',
+              projectKeys: [],
+            },
+          ],
+        },
+      ],
+    });
+    expect(text.split('\n')).toEqual([
+      'AgentMBX fleet (owner cloud fleet view, as of 2026-12-15T18:00:00.000Z, 30s old): 1 device(s).',
+      'GREEN  mac  online  last sync 2026-12-15T17:59:30.000Z',
+      '         lead@mac  held  role:lead  (claude)',
+    ]);
+    expect(
+      cloudFleetSummary({
+        source: 'x',
+        asOf: null,
+        ageSeconds: null,
+        hosts: [],
+        note: 'no fleet view yet',
+        warnings: [],
+      }),
+    ).toBe('AgentMBX fleet: no fleet view yet.');
   });
 });

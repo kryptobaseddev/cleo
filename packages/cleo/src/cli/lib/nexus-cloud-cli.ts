@@ -10,6 +10,7 @@
 
 import type {
   CloudDevicesResult,
+  CloudFleetResult,
   CloudProjectShowResult,
   CloudProjectsResult,
   CloudRetiredReplica,
@@ -296,6 +297,60 @@ export async function runCloudWhoami(args: Args): Promise<void> {
     },
     (r) =>
       `Signed in to ${r.apiUrl} as ${r.user.email} with a ${r.credential.kind} credential${r.device ? ` (device ${r.device.deviceId}, profile ${r.credential.profile ?? 'none'})` : ''}.`,
+  );
+}
+
+/**
+ * The human form of `cleo cloud fleet`: one line per host (health, name,
+ * state, last sync) and one indented line per agent, as `agentmbx fleet`
+ * prints it. Every value came from the AgentMBX cloud, so each is folded to
+ * one line.
+ *
+ * @param r - The fleet view.
+ * @returns The block, or the note when there is no view yet.
+ */
+export function cloudFleetSummary(r: CloudFleetResult): string {
+  if (r.asOf === null) return `AgentMBX fleet: ${r.note ?? 'no fleet view yet'}.`;
+  const lines = [
+    `AgentMBX fleet (${terminalSafe(r.source)}, as of ${terminalSafe(r.asOf)}${r.ageSeconds !== null ? `, ${r.ageSeconds}s old` : ''}): ${r.hosts.length} device(s).`,
+  ];
+  for (const h of r.hosts) {
+    const relay = h.relayLastPullAt ? `  relay pull ${terminalSafe(h.relayLastPullAt)}` : '';
+    lines.push(
+      `${h.health.toUpperCase().padEnd(5)}  ${terminalSafe(h.host)}  ${h.state}  last sync ${terminalSafe(h.lastSyncAt ?? 'never')}${relay}`,
+    );
+    for (const a of h.agents) {
+      const role = a.role ? `  role:${terminalSafe(a.role)}` : '';
+      const cli = a.cli ? `  (${terminalSafe(a.cli)})` : '';
+      const keys = a.projectKeys.length ? `  ${terminalSafe(a.projectKeys.join(', '))}` : '';
+      lines.push(
+        `         ${terminalSafe(a.address)}  ${terminalSafe(a.state)}${role}${cli}${keys}`,
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
+ * `cleo cloud fleet`: the AgentMBX fleet view (sync contract 4) this host
+ * holds, read through the agentmbx adapter (T14917). Fails with
+ * `E_AGENTMBX_UNAVAILABLE` when agentmbx is absent or the read fails.
+ */
+export async function runCloudFleet(): Promise<void> {
+  await runCloudRead<CloudFleetResult>(
+    'cloud.fleet',
+    async () => {
+      const { readAgentMbxFleet } = await import(
+        /* webpackIgnore: true */ '@cleocode/core/orchestrate/agentmbx'
+      );
+      const read = await readAgentMbxFleet();
+      if (read.ok) return read.value;
+      throw Object.assign(new Error(read.warning), {
+        code: 'E_AGENTMBX_UNAVAILABLE',
+        fix: 'install agentmbx 0.5.66 or newer and run `cleo login`',
+      });
+    },
+    cloudFleetSummary,
   );
 }
 

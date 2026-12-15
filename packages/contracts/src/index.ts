@@ -3289,6 +3289,7 @@ export type {
   NexusAccountSetupStep,
   NexusAccountStatus,
   NexusAccountUser,
+  NexusAgentMbxLinkResult,
   NexusDeviceEndOutcome,
   NexusDeviceLogoutResult,
   NexusDeviceLogoutRow,
@@ -3312,6 +3313,9 @@ export {
 } from './nexus-account.js';
 export type {
   CloudDevicesResult,
+  CloudFleetAgent,
+  CloudFleetHost,
+  CloudFleetResult,
   CloudPaging,
   CloudProjectShowResult,
   CloudProjectsResult,
