@@ -307,6 +307,8 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
         // resolveSagaMemberIds (ADR-073 §1) so saga members surface through
         // the same routing as `cleo list --parent`.
         parent: params.parent,
+        // T14929: `cleo find` leaves out terminal tasks unless --all.
+        openOnly: params.openOnly,
       }),
       'find',
     );

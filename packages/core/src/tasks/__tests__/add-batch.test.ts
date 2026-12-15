@@ -19,7 +19,7 @@ import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-help
 import { awaitBackgroundOps } from '../../store/background-ops.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb, resetDbState } from '../../store/sqlite.js';
-import { addBatchTasks } from '../add-batch.js';
+import { addBatchTasks, tasksAddBatchOp } from '../add-batch.js';
 
 /** Independently read committed task nodes from a fresh bounded readonly process. */
 function readGraphNodes(env: TestDbEnv): { id: string; label: string }[] {
@@ -106,6 +106,41 @@ describe('addBatchTasks', () => {
     if (!saga.success) throw new Error(saga.error.message);
     expect((await accessor.loadSingleTask(saga.data.task.id))?.acceptance).toEqual(expected);
     expect((await accessor.getAcRows(saga.data.task.id)).map((row) => row.text)).toEqual(expected);
+  });
+
+  it('the wire op splits a pipe-separated acceptance string as cleo add does (T14929)', async () => {
+    const saga = await sagaCreate(env.tempDir, {
+      title: 'Wire acceptance root',
+      description: 'Root saga for the wire-format acceptance fixture',
+      acceptance: ['one', 'two', 'three', 'four', 'five'],
+    });
+    if (!saga.success) throw new Error(saga.error.message);
+    const result = await tasksAddBatchOp(env.tempDir, {
+      defaultParent: saga.data.task.id,
+      tasks: [
+        {
+          title: 'Pipe acceptance fixture',
+          description: 'A pipe string becomes one criterion per segment',
+          type: 'epic',
+          acceptance: 'first ac|ENUM (hot|cold)|third ac',
+        },
+        {
+          title: 'Array acceptance fixture',
+          description: 'An array stays literal, pipes included',
+          type: 'epic',
+          acceptance: ['literal a|b'],
+        },
+      ],
+    });
+    expect(result.success, JSON.stringify(result)).toBe(true);
+    if (!result.success) return;
+    const [piped, listed] = result.data.tasks.map((entry) => entry.task.id);
+    expect((await accessor.loadSingleTask(piped!))?.acceptance).toEqual([
+      'first ac',
+      'ENUM (hot|cold)',
+      'third ac',
+    ]);
+    expect((await accessor.loadSingleTask(listed!))?.acceptance).toEqual(['literal a|b']);
   });
 
   it.each([

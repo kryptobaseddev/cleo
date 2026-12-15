@@ -158,6 +158,11 @@ export interface TasksFindParams {
   field?: string;
   /** Filter by status. @task T963 */
   status?: TaskStatus;
+  /**
+   * When true, leave out terminal tasks (done, cancelled, archived) unless
+   * `status` names one or the search is an id lookup. @task T14929
+   */
+  openOnly?: boolean;
   /** When true, include archived tasks in the search. @task T963 */
   includeArchive?: boolean;
   /** Offset into the results (pagination). @task T963 */
@@ -222,6 +227,12 @@ export interface TasksFindResult {
   population: TaskPopulation;
   query: string;
   searchType: TaskMatch['kind'];
+  /**
+   * Terminal-status matches left out because the search was open-only
+   * (`cleo find` without `--all` or `--status`); absent otherwise.
+   * @task T14929
+   */
+  hiddenTerminal?: number;
 }
 
 /**
@@ -1407,7 +1418,8 @@ export interface TasksAddBatchParams {
     priority?: string;
     labels?: string[];
     type?: TaskType; // SSoT-EXEMPT:kind≠type — 'type' is hierarchy(saga|epic|task|subtask), 'kind' is intent(work|bug|...) — separate axes T944 // ssot-exempt-ok: pre-existing exempt, narrowed string→TaskType (T10328)
-    acceptance?: string[];
+    /** Array, or a pipe-separated string as for `cleo add --acceptance` (T14929). */
+    acceptance?: string[] | string;
     phase?: string;
     size?: string;
     notes?: string;
@@ -2477,8 +2489,11 @@ export interface TasksAddBatchEntry {
   labels?: string[];
   /** Task type (saga | epic | task | subtask). */
   type?: TaskType; // SSoT-EXEMPT:kind≠type — same axis split as TasksAddBatchParams (T944) // ssot-exempt-ok: mirrors parent type
-  /** Acceptance criteria as a JSON array; pipe-delimited strings are not canonical. */
-  acceptance?: string[];
+  /**
+   * Acceptance criteria: a JSON array, or one pipe-separated string split the
+   * way `cleo add --acceptance "AC1|AC2"` splits it (T14929).
+   */
+  acceptance?: string[] | string;
   /** Phase slug to assign the task to. */
   phase?: string;
   /** Scope size estimate (small | medium | large). */
@@ -2601,9 +2616,10 @@ export const TASKS_ADD_BATCH_INPUT_SCHEMA: JsonSchema = {
           },
           type: { type: 'string', enum: ['saga', 'epic', 'task', 'subtask'] },
           acceptance: {
-            type: 'array',
+            type: ['array', 'string'],
             items: { type: 'string' },
-            'x-fix-hint': 'pass acceptance as a JSON array, not a pipe-delimited string',
+            'x-fix-hint':
+              'pass acceptance as a JSON array of strings, or one pipe-separated string as for cleo add --acceptance "AC1|AC2"',
           },
           phase: { type: 'string' },
           size: { type: 'string', enum: ['small', 'medium', 'large'] },
