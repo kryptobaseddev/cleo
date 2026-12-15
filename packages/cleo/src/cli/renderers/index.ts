@@ -152,6 +152,7 @@ function humanRenderers(): Record<string, HumanRenderer> {
 
     // Audit subcommand renderers (T1729)
     'audit-reconstruct': r.renderAuditReconstruct,
+    'audit-unsaved': r.renderAuditUnsaved,
 
     // Schema command renderer (T1729)
     schema: r.renderSchemaCommand,
@@ -806,7 +807,7 @@ export interface CliErrorDetails {
   fix?: unknown;
   /**
    * Whether repeating the same command unchanged can succeed, when the
-   * raising code knows; otherwise resolved from the code tables (T14867).
+   * raising code knows; otherwise resolved from the code tables (T14867, T14884).
    */
   retryable?: boolean;
   /** Alternative actions the caller can try. */

@@ -10,6 +10,7 @@
  * @epic T12322
  */
 
+import { resolve as resolvePath } from 'node:path';
 import type {
   CloudActivityResult,
   CloudConflictField,
@@ -19,6 +20,7 @@ import type {
   CloudJournalActivityResult,
   CloudLeaseReleaseResult,
   CloudPushResult,
+  CloudRestoreNext,
   CloudRestoreResult,
   CloudSyncPushEnableResult,
   CloudSyncResult,
@@ -27,6 +29,8 @@ import type {
   CloudVerifyResult,
   NexusAccountErrorCode,
 } from '@cleocode/contracts';
+import type { SyncDisableResult } from '@cleocode/core/cloud/nexus-sync-switch.js';
+import { shellQuote } from '@cleocode/core/lib/shell-quote';
 import { failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
 import { runCloudRead, stringArg } from './nexus-cloud-cli.js';
 import { terminalSafe } from './terminal-safe.js';
@@ -98,8 +102,8 @@ export async function runCloudPush(args: Args): Promise<void> {
 
 /**
  * `cleo sync enable push [--scope]`: record the store's genesis cut and push
- * its genesis checkpoint (T12343 S4-1b). Refused while `sync.push` is
- * unreleased: this CLI never opts in.
+ * its genesis checkpoint (T12343 S4-1b), turning capture, sealing and pull
+ * on with it (T13549).
  *
  * @param args - Parsed args.
  */
@@ -111,6 +115,35 @@ export async function runSyncEnablePush(args: Args): Promise<void> {
       r.status === 'already'
         ? `Push is already on for ${r.streamId} (genesis cut at capture ${r.cut}).`
         : `Push is on for ${r.streamId}: genesis cut at capture ${r.cut}, checkpoint ${r.snapshot?.checkpointId}${r.status === 'resumed' ? ' (resumed)' : ''}.`,
+  );
+}
+
+/**
+ * `cleo sync disable [<flag>] [--scope]`: turn the saved sync flags off, persistently (T14905).
+ * Local only: no sign-in and no network.
+ *
+ * @param args - Parsed args.
+ */
+export async function runSyncDisable(args: Args): Promise<void> {
+  await runCloudRead<SyncDisableResult>(
+    'sync.disable',
+    async () => {
+      const { disableSyncStore, parseDisableFlags } = await import(
+        /* webpackIgnore: true */ '@cleocode/core/cloud/nexus-sync-switch.js'
+      );
+      return disableSyncStore({
+        scope: scopeArg(args, 'sync.disable'),
+        flags: parseDisableFlags(stringArg(args, 'flag')),
+      });
+    },
+    (r) => {
+      const left = (['push', 'pull', 'seal', 'strict'] as const).filter(
+        (f) => r.flags[`sync.${f}`],
+      );
+      return r.changed.length === 0
+        ? `Sync was already off for the ${r.scope} store${left.length > 0 ? `; still on: ${left.join(', ')}` : ''}.`
+        : `Sync is off for the ${r.scope} store: turned off ${r.changed.map((f) => f.slice('sync.'.length)).join(', ')}${left.length > 0 ? `; still on: ${left.join(', ')}` : ''}. Capture keeps recording local changes; \`cleo sync enable push\` turns it back on.`;
+    },
   );
 }
 
@@ -228,7 +261,7 @@ async function runCloudRestoreLike(
       const checkpointId = stringArg(args, 'checkpoint');
       const projectId = mode === 'restore' ? await restoreProjectId(args) : undefined;
       const into = stringArg(args, 'into');
-      return (await vaultModule()).restoreNexusVault({
+      const restored = await (await vaultModule()).restoreNexusVault({
         ...common(args, operation),
         mode,
         force: args['force'] === true,
@@ -249,6 +282,9 @@ async function runCloudRestoreLike(
           }
         },
       });
+      // The JSON envelope carries the same next step as the human line (T14901).
+      const next = cloudRestoreNext(restored);
+      return next ? { ...restored, next } : restored;
     },
     cloudRestoreSummary,
   );
@@ -278,7 +314,27 @@ export function cloudRestoreSummary(r: CloudRestoreResult): string {
     : carried
       ? `; this copy now has its own replica ${r.replica.current} (${r.replica.reason}: it carried ${r.replica.retired} ${carried})`
       : `; replica ${r.replica.retired} retired → ${r.replica.current}`;
-  return `Restored ${r.scope} snapshot ${r.snapshot?.checkpointId} into ${r.target}: ${r.tables} table(s) verified by count and hash${backup}${replica}.`;
+  const next = r.next ? ` Next: ${r.next.command}` : '';
+  return `Restored ${r.scope} snapshot ${r.snapshot?.checkpointId} into ${r.target}: ${r.tables} table(s) verified by count and hash${backup}${replica}.${next}`;
+}
+
+/**
+ * The step after a restore that landed somewhere other than the current
+ * directory (T14901): a restored project is only a project from inside its
+ * directory, so a command run from elsewhere fails with E_CLEO_NOT_FOUND.
+ *
+ * @param r - The restore result.
+ * @param cwd - The directory the command ran from.
+ * @returns The `cd` step, or undefined for the global store, an up-to-date
+ *   store, or a restore into the current directory.
+ */
+export function cloudRestoreNext(
+  r: Pick<CloudRestoreResult, 'scope' | 'status' | 'target'>,
+  cwd: string = process.cwd(),
+): CloudRestoreNext | undefined {
+  if (r.status !== 'restored' || r.scope !== 'project') return undefined;
+  if (resolvePath(r.target) === resolvePath(cwd)) return undefined;
+  return { cd: r.target, command: `cd ${shellQuote(r.target)}` };
 }
 
 /**

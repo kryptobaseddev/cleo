@@ -14,6 +14,7 @@ import type {
   SessionGcParams,
   SessionGcResult,
   SessionListParams,
+  SessionLoadFilter,
   SessionResumeParams,
   SessionScope,
   SessionStartParams,
@@ -139,7 +140,7 @@ export async function startSession(
   params: SessionStartParams,
 ): Promise<Session> {
   const accessor = await getTaskAccessor(projectRoot);
-  const scope = parseScope(params.scope);
+  const scope = parseScope(params.scope?.trim() ? params.scope.trim() : 'global');
   // T14453: only the active rows — the guard needs nothing else.
   const sessions = await accessor.loadSessions({ status: 'active' });
 
@@ -583,6 +584,22 @@ export async function resumeSession(
 }
 
 /**
+ * The row limit a session list applies (T14888): undefined (no limit) for an
+ * absent, 0 or non-numeric limit, and at least 1 otherwise. SQLite reads a
+ * negative LIMIT as "no limit", so ?limit=-1 from an HTTP caller used to list
+ * the whole table.
+ *
+ * @param limit - The limit a caller passed.
+ * @returns A whole number of at least 1, or undefined for no limit.
+ * @task T14888
+ */
+export function normalizeSessionListLimit(limit: number | null | undefined): number | undefined {
+  if (typeof limit !== 'number' || Number.isNaN(limit) || limit === 0) return undefined;
+  if (limit === Number.POSITIVE_INFINITY) return undefined;
+  return Math.max(1, Math.floor(limit));
+}
+
+/**
  * List sessions with optional filtering.
  * Normalized Core signature: (projectRoot, params) → Result.
  * @task T1450
@@ -592,23 +609,19 @@ export async function listSessions(
   params: SessionListParams,
 ): Promise<Session[]> {
   const accessor = await getTaskAccessor(projectRoot);
-  // T14853: narrow in SQL when a status is given (whole-table reads exhausted the heap).
-  let sessions = params.status
-    ? await accessor.loadSessions({ status: params.status as Session['status'] })
-    : await readSessions(projectRoot, accessor);
-
-  if (params.status) {
-    sessions = sessions.filter((s: Session) => s.status === params.status);
-  }
-
-  // Sort by start time, most recent first
-  sessions.sort(
-    (a: Session, b: Session) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
+  // T14853/T14860/T14888: narrow, order and limit in SQL. A whole-table read
+  // materialises every session's debrief and handoff JSON and exhausted the
+  // heap on large stores; with a limit only the newest rows are ever read, and
+  // an unlimited read is still ordered by the store (newest first, ties by id
+  // descending), never sorted here.
+  const limit = normalizeSessionListLimit(params.limit);
+  const filter: SessionLoadFilter = {
+    ...(params.status ? { status: params.status as Session['status'] } : {}),
+    newestStarted: limit === undefined ? {} : { limit },
+  };
+  const sessions = (await accessor.loadSessions(filter)).filter(
+    (s: Session) => !params.status || s.status === params.status,
   );
-
-  if (params.limit) {
-    sessions = sessions.slice(0, params.limit);
-  }
 
   // Attach _next progressive disclosure directives to each session
   for (const s of sessions) {
@@ -1019,6 +1032,8 @@ export {
 } from './session-manifest-mirror.js';
 export type { SessionBridgeData, SessionBridgeResult } from './session-memory-bridge.js';
 export { bridgeSessionToMemory } from './session-memory-bridge.js';
+// T14856: session-payload-archive is reached through the '@cleocode/core/sessions/*'
+// subpath, not re-exported here, so CLI startup does not load it (gate 39).
 // Re-export extended session modules (engine-compatible)
 export { showSession } from './session-show.js';
 export type { SessionStatsResult } from './session-stats.js';

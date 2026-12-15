@@ -1114,16 +1114,24 @@ export type AffectedTestRun =
  * no template, no origin default branch, a workspace-wide change, an empty
  * set, or unresolvable test projects each refuse the scope.
  *
+ * When the root's diff is empty and `opts.mergedChange` is given, the set is
+ * the task's merged change instead (T14916): the files `cleo complete` judges
+ * a merged change by, so a checkout at origin's default branch can still run
+ * the affected packages of a change that already landed.
+ *
  * @param storeRoot - CLEO store root (project context).
  * @param root - Execution root whose diff defines the set.
- * @param opts - `wait`: queue for the `test` slot (`cleo done`); `--plan` does not.
+ * @param opts - `wait`: queue for the `test` slot (`cleo done`); `--plan` does
+ *   not. `mergedChange`: the task's merged change files, or null when the
+ *   change has not merged (`mergedChangeFiles` in affected-scope.ts).
  * @returns The command and its receipt fields, or the refusal reason.
  * @task T12635
+ * @task T14916
  */
 export async function planAffectedTestRun(
   storeRoot: string,
   root: string,
-  opts: { wait?: boolean } = {},
+  opts: { wait?: boolean; mergedChange?: () => Promise<readonly string[] | null> } = {},
 ): Promise<AffectedTestRun> {
   const testing = (
     evidenceProjectContext(storeRoot, root) as {
@@ -1156,7 +1164,12 @@ export async function planAffectedTestRun(
     };
   }
   const scoped = scopedChangedPaths(root);
-  const changed = scoped?.paths ?? null;
+  let changed: readonly string[] | null = scoped?.paths ?? null;
+  // T14916: nothing differs from origin because the change already merged.
+  if (changed?.length === 0 && opts.mergedChange) {
+    const merged = await opts.mergedChange();
+    if (merged && merged.length > 0) changed = merged;
+  }
   if (changed === null) {
     return {
       ok: false,

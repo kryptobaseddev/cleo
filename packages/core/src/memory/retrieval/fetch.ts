@@ -12,6 +12,7 @@ import type {
 } from '@cleocode/contracts';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
+import { withIsoDates } from '../brain-dates.js';
 import { scheduleRetrievalTelemetry } from './telemetry.js';
 import { parseIdPrefix } from './timeline.js';
 
@@ -85,7 +86,7 @@ async function fetchBrainEntriesScoped(
   for (const id of decisionIds) {
     const row = await accessor.getDecision(id);
     if (row) {
-      results.push({ id, type: 'decision', data: row });
+      results.push({ id, type: 'decision', data: withIsoDates(row) });
     } else {
       notFound.push(id);
     }
@@ -95,7 +96,7 @@ async function fetchBrainEntriesScoped(
   for (const id of patternIds) {
     const row = await accessor.getPattern(id);
     if (row) {
-      results.push({ id, type: 'pattern', data: row });
+      results.push({ id, type: 'pattern', data: withIsoDates(row) });
     } else {
       notFound.push(id);
     }
@@ -105,7 +106,7 @@ async function fetchBrainEntriesScoped(
   for (const id of learningIds) {
     const row = await accessor.getLearning(id);
     if (row) {
-      results.push({ id, type: 'learning', data: row });
+      results.push({ id, type: 'learning', data: withIsoDates(row) });
     } else {
       notFound.push(id);
     }
@@ -115,7 +116,7 @@ async function fetchBrainEntriesScoped(
   for (const id of observationIds) {
     const row = await accessor.getObservation(id);
     if (row) {
-      results.push({ id, type: 'observation', data: row });
+      results.push({ id, type: 'observation', data: withIsoDates(row) });
     } else {
       notFound.push(id);
     }

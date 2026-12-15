@@ -17,6 +17,7 @@ import { parseCLI } from 'vitest/node';
 import { parse as parseYaml } from 'yaml';
 import {
   bodyOf,
+  canSignalGroup,
   classify,
   EXPIRE_AFTER_DAYS,
   keyOf,
@@ -76,6 +77,14 @@ function report(failing, passing = [], fileErrors = []) {
   }
   return JSON.stringify({ success: failing.length === 0 && fileErrors.length === 0, testResults });
 }
+
+describe('canSignalGroup (T14915)', () => {
+  it('refuses a missing, non-integer, init or own pid and accepts a real child group', () => {
+    for (const pid of [undefined, 0, 1, -5, 2.5, Number.NaN, process.pid])
+      expect(canSignalGroup(pid)).toBe(false);
+    expect(canSignalGroup(process.pid + 1)).toBe(true);
+  });
+});
 
 describe('parseVitestReport', () => {
   it('reads failing tests with repo-relative files, and a whole-file failure as *', () => {

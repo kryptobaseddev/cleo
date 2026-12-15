@@ -23,6 +23,7 @@
 
 import { spawnSync } from 'node:child_process';
 import type { AgentSuiteOwnership } from '@cleocode/contracts';
+import { canSignalGroup } from '@cleocode/core/resources/safe-signal';
 
 /**
  * Grace period in milliseconds between SIGTERM and SIGKILL in the pgid path.
@@ -159,6 +160,15 @@ async function reapPgidGroup(ownership: AgentSuiteOwnership): Promise<void> {
  * @internal
  */
 async function killPgidGracefully(pgid: number): Promise<void> {
+  // The pgid is read from an ownership file: an empty or corrupt read becomes 0 or 1, and a stale
+  // one can name this process's own group. Refuse those before any signal (T14909).
+  if (!canSignalGroup(pgid)) {
+    process.stderr.write(
+      `[cleo:suite-reaper] refused unsafe pgid=${String(pgid)}; no signal sent\n`,
+    );
+    return;
+  }
+
   // Step 1: SIGTERM
   try {
     process.kill(-pgid, 'SIGTERM');

@@ -1,0 +1,69 @@
+/**
+ * Vitest reporter that records which test files are running right now.
+ *
+ * A unit shard that hangs prints nothing, and a job killed by its timeout
+ * loses its log, so the file that hung was never named (T14776 shard 6, T14864
+ * shard 2: 55 minutes each, no culprit). 'ci-flaky-quarantine.mjs run' passes
+ * this reporter and a state file (VITEST_HANG_STATE); when vitest is silent
+ * for too long it reads the file and names every file still in flight.
+ *
+ * A file is tracked from the moment it is QUEUED for a worker, not from when
+ * its tests start: vitest reports onTestModuleStart only after the file's
+ * module has loaded, so a hang while a file is still loading (a top-level
+ * await, an import that never resolves) was not named before (T14902 nit 3).
+ * A queued file is 'loading' until it starts, then 'running' until it ends.
+ *
+ * @task T14902
+ */
+
+import { writeFileSync } from 'node:fs';
+
+export default class HangStateReporter {
+  constructor() {
+    /** @type {Map<string, { startedAt: number, phase: string }>} */
+    this.inFlight = new Map();
+  }
+
+  /** @param {{ moduleId?: string, relativeModuleId?: string }} mod */
+  name(mod) {
+    return mod.relativeModuleId ?? mod.moduleId ?? '?';
+  }
+
+  /** @param {{ moduleId?: string, relativeModuleId?: string }} mod */
+  onTestModuleQueued(mod) {
+    if (!this.inFlight.has(this.name(mod)))
+      this.inFlight.set(this.name(mod), { startedAt: Date.now(), phase: 'loading' });
+    this.flush();
+  }
+
+  /** @param {{ moduleId?: string, relativeModuleId?: string }} mod */
+  onTestModuleStart(mod) {
+    const prev = this.inFlight.get(this.name(mod));
+    this.inFlight.set(this.name(mod), {
+      startedAt: prev?.startedAt ?? Date.now(),
+      phase: 'running',
+    });
+    this.flush();
+  }
+
+  /** @param {{ moduleId?: string, relativeModuleId?: string }} mod */
+  onTestModuleEnd(mod) {
+    this.inFlight.delete(this.name(mod));
+    this.flush();
+  }
+
+  flush() {
+    const file = process.env.VITEST_HANG_STATE;
+    if (!file) return;
+    try {
+      const running = [...this.inFlight].map(([name, s]) => ({
+        file: name,
+        startedAt: s.startedAt,
+        phase: s.phase,
+      }));
+      writeFileSync(file, JSON.stringify({ running }));
+    } catch {
+      // best effort: a state file that cannot be written must not fail the run
+    }
+  }
+}

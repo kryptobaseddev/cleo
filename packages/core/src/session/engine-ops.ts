@@ -15,6 +15,7 @@
 import { existsSync } from 'node:fs';
 import type {
   Session,
+  SessionCountFilter,
   SessionEndStaleResult,
   SessionGcParams,
   SessionGcResult,
@@ -25,10 +26,12 @@ import type {
 import type { GlobalInstructionRefreshReport } from '@cleocode/contracts/caamp-markers';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { SESSION_JOURNAL_SCHEMA_VERSION } from '@cleocode/contracts/session-journal.js';
+import type { LAFSPage } from '@cleocode/lafs';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
+import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult, exodusRefusalToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
-import { paginate } from '../pagination.js';
+import { createPage } from '../pagination.js';
 import { type ContextInjectionData, injectContext } from '../sessions/context-inject.js';
 import {
   readFocusState,
@@ -92,6 +95,35 @@ import {
   type TaskWorkHistoryEntry,
 } from '../task-work/index.js';
 
+/**
+ * Map a caught session read/write error, keeping every typed error as it is.
+ *
+ * T14856: the session list/find/resume/history/cleanup catches relabelled every
+ * non-migration error as E_NOT_INITIALIZED "Task database not initialized",
+ * and the show/adopt/suspend catches kept the message but replaced the code.
+ * A heap-pressure refusal (E_HEAP_PRESSURE) therefore never reached the agent
+ * with its code or its archive fix. A CleoError now keeps its own codeName
+ * (or LAFS code), message, exit code and fix.
+ *
+ * @internal
+ * @task T14856
+ */
+function typedSessionError<T>(
+  err: unknown,
+  fallbackCode: string,
+  fallbackMessage: string,
+): EngineResult<T> {
+  if (err instanceof CleoError)
+    return cleoErrorToEngineResult<T>(err, fallbackCode, fallbackMessage);
+  const refusal = exodusRefusalToEngineResult<T>(err);
+  if (refusal !== null) return refusal;
+  if (fallbackCode === 'E_NOT_INITIALIZED' && fallbackMessage === 'Task database not initialized') {
+    // @sync-invariant none:local-only reports a failed session read as not-initialized; no session is written
+    return engineError<T>(fallbackCode, fallbackMessage);
+  }
+  return toEngineError<T>(err, fallbackCode, fallbackMessage);
+}
+
 // ---------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------
@@ -109,6 +141,9 @@ function toEngineError<T>(
 ): EngineResult<T> {
   if (typeof err === 'string') return engineError<T>(fallbackCode, err);
   if (err === null || typeof err !== 'object') return engineError<T>(fallbackCode, String(err));
+  // T14856: a CleoError keeps its own codeName (E_HEAP_PRESSURE, ...) and exit code.
+  if (err instanceof CleoError)
+    return cleoErrorToEngineResult<T>(err, fallbackCode, fallbackMessage);
 
   const e = err as {
     code?: number;
@@ -143,6 +178,14 @@ function toEngineError<T>(
 
 /** Default limit for sessionList when none is provided. */
 const SESSION_LIST_DEFAULT_LIMIT = 10;
+
+/**
+ * A page larger than this is read without each session's debrief and handoff
+ * blobs (T14888). `--limit 0` used to load every blob and died building a
+ * multi-gigabyte JSON string ("Invalid string length"); the blobs stay on
+ * `session show`. A page this small or smaller is returned in full, as before.
+ */
+const SESSION_LIST_LEAN_ABOVE = 50;
 
 // sessionStatus lives in `./status-op.js`, a leaf: this module loads the
 // sessions barrel and task-work (hook registrations), which `cleo session
@@ -193,7 +236,7 @@ export async function sessionAdopt(
     const exportCommand = `export CLEO_SESSION_ID=${sessionId}`;
     return engineSuccess({ sessionId, exportCommand, envVar: 'CLEO_SESSION_ID' as const });
   } catch (err: unknown) {
-    return toEngineError(err, 'E_INTERNAL', 'Failed to adopt session');
+    return typedSessionError(err, 'E_INTERNAL', 'Failed to adopt session');
   }
 }
 
@@ -218,24 +261,24 @@ export async function sessionList(
     sessions: Session[];
     total: number;
     filtered: number;
-    _meta: { truncated: boolean; total: number };
+    _meta: { truncated: boolean; total: number; lean?: true };
   }>
 > {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const sessions = await accessor.loadSessions();
-    let result = sessions;
-
-    if (params?.status) {
-      result = result.filter((s: Session) => s.status === params.status);
-    } else if (params?.active === true) {
-      result = result.filter((s: Session) => s.status === 'active');
-    } else if (params?.active === false) {
-      result = result.filter((s: Session) => s.status !== 'active');
-    }
-
-    const total = sessions.length;
-    const filtered = result.length;
+    // T14860: the filter, the counts, the ordering and the page all run in SQL.
+    // Loading every row (debrief and handoff JSON included) and slicing after
+    // exhausted the heap on a 3 GB store, the same failure T14853 fixed for add.
+    const rowFilter: SessionCountFilter = params?.status
+      ? { status: params.status as Session['status'] }
+      : params?.active === true
+        ? { status: 'active' }
+        : params?.active === false
+          ? { excludeStatus: 'active' }
+          : {};
+    const total = await accessor.countSessions();
+    const filtered =
+      Object.keys(rowFilter).length === 0 ? total : await accessor.countSessions(rowFilter);
     // T12308: `--limit 0` means EVERY match on `list` and `find` (the CLI
     // output contract, fixed for tasks in gh#1302). This guard read `0` as
     // falsy and silently substituted the 10-row default, so the one documented
@@ -250,26 +293,34 @@ export async function sessionList(
           ? requested
           : SESSION_LIST_DEFAULT_LIMIT;
     const offset = typeof params?.offset === 'number' && params.offset > 0 ? params.offset : 0;
-    const pageResult = paginate(result, limit, offset);
-    const truncated = filtered !== pageResult.items.length || offset > 0;
+    // T14888: a big page (limit 0, or a limit past the threshold) leaves the blobs out.
+    const lean = Math.min(limit, filtered) > SESSION_LIST_LEAN_ABOVE;
+    const pageSessions =
+      filtered === 0
+        ? []
+        : await accessor.loadSessions({
+            ...rowFilter,
+            newestStarted: { limit, offset },
+            ...(lean ? { lean: true } : {}),
+          });
+    const page: LAFSPage =
+      filtered === 0 ? { mode: 'none' } : createPage({ total: filtered, limit, offset });
+    const truncated = filtered !== pageSessions.length || offset > 0;
 
     return {
       success: true,
       data: {
-        sessions: pageResult.items,
+        sessions: pageSessions,
         total,
         filtered,
-        _meta: { truncated, total: filtered },
+        _meta: { truncated, total: filtered, ...(lean ? { lean: true as const } : {}) },
       },
-      page: pageResult.page,
+      page,
     };
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 
@@ -295,10 +346,7 @@ export async function sessionFind(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 
@@ -319,7 +367,7 @@ export async function sessionShow(
     const result = await showSession(projectRoot, { sessionId });
     return engineSuccess(result);
   } catch (err: unknown) {
-    return toEngineError(err, 'E_NOT_INITIALIZED', 'Session not initialized');
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Session not initialized');
   }
 }
 
@@ -523,12 +571,16 @@ function sessionStartConflictError(
 export async function sessionStart(
   projectRoot: string,
   params: {
-    scope: string;
+    /** Session scope (`global` or `epic:T###`). Defaults to `global` (T14864). */
+    scope?: string;
+    /** Session name. Defaults to the agent handle, then `session-<id>` (T14864). */
     name?: string;
     autoStart?: boolean;
     startTask?: string;
     /** Enable full query+mutation audit logging for behavioral grading. */
     grade?: boolean;
+    /** Free-text note recorded on the session when it starts (T14864). */
+    note?: string;
     /**
      * Human-readable agent handle for multi-agent isolation (T9975).
      *
@@ -544,9 +596,10 @@ export async function sessionStart(
     const accessor = await getTaskAccessor(projectRoot);
 
     // Validate scope BEFORE auto-ending active session (prevents data loss on invalid input)
+    const scopeInput = params.scope?.trim() ? params.scope.trim() : 'global';
     let scope: ReturnType<typeof parseScope>;
     try {
-      scope = parseScope(params.scope);
+      scope = parseScope(scopeInput);
     } catch (err) {
       return toEngineError(err, 'E_INVALID_INPUT', 'Invalid scope');
     }
@@ -605,6 +658,11 @@ export async function sessionStart(
       process.env['CLEO_AGENT_ID'] ??
       null;
 
+    // T14864: an omitted --name takes the agent handle (explicit values win), then the
+    // generated id.
+    const sessionName = params.name?.trim() ? params.name : (agentIdentifier ?? null);
+    const startNote = params.note?.trim() ? params.note.trim() : null;
+
     const rootTaskId = scope.type !== 'global' ? scope.rootTaskId : undefined;
     const startingTaskId = params.startTask ?? (params.autoStart && rootTaskId ? rootTaskId : null);
 
@@ -615,7 +673,8 @@ export async function sessionStart(
     const newSession: Session = {
       id: sessionId,
       status: 'active',
-      name: params.name ?? `session-${sessionId}`,
+      name: sessionName ?? `session-${sessionId}`,
+      ...(startNote ? { notes: [startNote] } : {}),
       scope:
         scope.type === 'global'
           ? { type: 'global' }
@@ -649,8 +708,8 @@ export async function sessionStart(
       currentTask: null,
       currentPhase: null,
       blockedUntil: null,
-      sessionNote: null,
-      sessionNotes: [],
+      sessionNote: startNote,
+      sessionNotes: startNote ? [{ timestamp: now, note: startNote }] : [],
       nextAction: null,
       primarySession: sessionId,
     };
@@ -710,7 +769,7 @@ export async function sessionStart(
     // (bounded, non-fatal) and reports in the envelope.
     const deliveryPromise = refreshGlobalInstructionDelivery();
     try {
-      briefing = await computeBriefing(projectRoot, { scope: params.scope });
+      briefing = await computeBriefing(projectRoot, { scope: scopeInput });
     } catch {
       // Best-effort — briefing failure should not fail session start
     }
@@ -756,7 +815,7 @@ export async function sessionStart(
       sessionId,
       eventType: 'session_start',
       agentIdentifier: agentIdentifier ?? undefined,
-      scope: params.scope,
+      scope: scopeInput,
     }).catch(() => {
       /* Journal write is best-effort — never block session start */
     });
@@ -1088,10 +1147,7 @@ export async function sessionResume(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 
@@ -1198,10 +1254,7 @@ export async function sessionGc(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 
@@ -1224,7 +1277,7 @@ export async function sessionSuspend(
     const result = await suspendSession(projectRoot, { sessionId, reason });
     return engineSuccess(result);
   } catch (err: unknown) {
-    return toEngineError(err, 'E_NOT_INITIALIZED', 'Failed to end session');
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Failed to end session');
   }
 }
 
@@ -1260,10 +1313,7 @@ export async function sessionHistory(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 
@@ -1284,10 +1334,7 @@ export async function sessionCleanup(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 
@@ -1505,10 +1552,7 @@ export async function sessionArchive(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 

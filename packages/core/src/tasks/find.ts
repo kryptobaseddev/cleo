@@ -343,15 +343,23 @@ export function extractInlineFilters(options: FindTasksOptions): FindTasksOption
 }
 
 /**
- * Normalise a query that is exactly one task id: "T123", "t123" or "123" become "T123".
+ * The task ids a query names when it is exactly one id: "T123", "t123" or "123". The id as
+ * typed comes first, then the zero-stripped form (0852 -> T852) as a fallback.
  *
  * @param query - The raw search query.
- * @returns The upper-case id, or undefined when the query is anything else.
+ * @returns Candidate ids in lookup order, or an empty list when the query is anything else.
  * @task T14862
  */
-export function bareTaskId(query: string | undefined): string | undefined {
+export function bareTaskIds(query: string | undefined): string[] {
   const m = /^\s*T?(\d+)\s*$/i.exec(query ?? '');
-  return m ? 'T' + m[1] : undefined;
+  if (!m) return [];
+  const digits = m[1] as string;
+  // The id as typed comes first: a store can hold T002 and T000 (the live one holds T000-T099),
+  // and those must not collapse onto T2 / T0. The zero-stripped form is the fallback, so 0852
+  // and T0852 still reach T852 when no T0852 exists (T14862 review).
+  const typed = 'T' + digits;
+  const stripped = 'T' + digits.replace(/^0+(?=\d)/, '');
+  return stripped === typed ? [typed] : [typed, stripped];
 }
 
 /**
@@ -442,9 +450,9 @@ export async function findTasks(
   // normal text search, and --exact / --fuzzy / --field keep their text meaning.
   const bareId =
     !options.id && !options.exact && !options.fuzzy && !options.field
-      ? bareTaskId(options.query)
+      ? bareTaskIds(options.query).find((c) => allTasks.some((t) => t.id.toUpperCase() === c))
       : undefined;
-  const bareIdHit = bareId !== undefined && allTasks.some((t) => t.id.toUpperCase() === bareId);
+  const bareIdHit = bareId !== undefined;
 
   if (options.id || bareIdHit) {
     // ID prefix search (--id), or the exact task a bare id names
@@ -471,7 +479,9 @@ export async function findTasks(
           kind: 'id',
           fields: ['id'],
           terms: [idQuery],
-          reason: 'Case-insensitive ID equality, prefix, or substring',
+          reason: options.id
+            ? 'Case-insensitive ID equality, prefix, or substring'
+            : 'Exact task ID (the query is a bare id)',
         },
         score:
           t.id.toUpperCase() === idQuery ? 100 : t.id.toUpperCase().startsWith(idQuery) ? 80 : 50,

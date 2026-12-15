@@ -1984,6 +1984,16 @@ export async function completeTaskStrict(
   const opts: TaskCompleteEngineOptions =
     typeof notesOrOptions === 'string' ? { notes: notesOrOptions } : (notesOrOptions ?? {});
   try {
+    // T14875: `cleo done` / `cleo complete` never close a task whose code is
+    // unpushed or has no open or merged PR. An already-done task skips it
+    // (idempotent retry); `done --from-merge` closes through taskComplete.
+    {
+      const current = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
+      if (current && current.status !== 'done') {
+        const { requirePushedWithPr } = await import('./pushed-pr-gate.js');
+        requirePushedWithPr(projectRoot, taskId);
+      }
+    }
     const config = await loadConfig(projectRoot);
     const lifecycleMode = config.lifecycle?.mode ?? 'strict';
 
