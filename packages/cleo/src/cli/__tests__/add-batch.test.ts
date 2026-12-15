@@ -306,8 +306,8 @@ describe('addBatchCommand dispatch behaviour (file input)', () => {
 //
 // validateOperationInput runs for real here (only dispatch + fs are mocked),
 // so these assert the actual INPUT_CONTRACTS['tasks.add-batch'] schema accepts
-// a per-task `acceptance` array and rejects a pipe-delimited string with the
-// x-fix-hint. This locks the "acceptance must be a JSON array" contract.
+// a per-task `acceptance` array and rejects a non-string, non-array value with the
+// x-fix-hint. T14929: a pipe-separated string is accepted too, as `cleo add` accepts it.
 // ---------------------------------------------------------------------------
 
 describe('addBatchCommand — per-task acceptance array (T11482)', () => {
@@ -336,11 +336,24 @@ describe('addBatchCommand — per-task acceptance array (T11482)', () => {
     expect(callArgs.tasks[0]?.acceptance).toEqual(['ac1', 'ac2', 'ac3']);
   });
 
-  it('rejects a pipe-delimited acceptance STRING with exit 6 (acceptance must be an array)', async () => {
+  it('accepts a pipe-separated acceptance STRING like cleo add (T14929)', async () => {
     existsSyncMock.mockReturnValue(true);
     readFileMock.mockResolvedValue(
-      JSON.stringify([{ title: 'Bad AC', acceptance: 'ac1|ac2|ac3' }]),
+      JSON.stringify([{ title: 'Piped AC', acceptance: 'ac1|ac2|ac3' }]),
     );
+    dispatchRawMock.mockResolvedValueOnce(makeSuccessEnvelope([{ id: 'T101', title: 'Piped AC' }]));
+
+    const result = await invokeAddBatch({ file: '/tmp/tasks.json' });
+
+    expect(result.exitCode).not.toBe(6);
+    expect(dispatchRawMock).toHaveBeenCalledTimes(1);
+    const callArgs = dispatchRawMock.mock.calls[0]?.[3] as { tasks: Array<{ acceptance: string }> };
+    expect(callArgs.tasks[0]?.acceptance).toBe('ac1|ac2|ac3');
+  });
+
+  it('still rejects a non-string, non-array acceptance with exit 6', async () => {
+    existsSyncMock.mockReturnValue(true);
+    readFileMock.mockResolvedValue(JSON.stringify([{ title: 'Bad AC', acceptance: 42 }]));
 
     const result = await invokeAddBatch({ file: '/tmp/tasks.json' });
 

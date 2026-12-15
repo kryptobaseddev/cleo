@@ -178,3 +178,39 @@ describe('findTasks --parent (T10108)', () => {
     expect(ids).toEqual(['EPIC001', 'EPIC002']);
   });
 });
+
+describe('findTasks openOnly (T14929)', () => {
+  const tasks = [
+    makeTask({ id: 'T101', title: 'widget old', updatedAt: '2026-01-01T00:00:00Z' }),
+    makeTask({ id: 'T102', title: 'widget new', updatedAt: '2026-03-01T00:00:00Z' }),
+    makeTask({ id: 'T103', title: 'widget done', status: 'done' }),
+    makeTask({ id: 'T104', title: 'widget dropped', status: 'cancelled' }),
+  ];
+
+  it('leaves out terminal tasks, ranks equal scores by recency, and counts what it hid', async () => {
+    const result = await findTasks(
+      { query: 'widget', openOnly: true },
+      '/mock',
+      mockAccessor(tasks),
+    );
+    expect(result.results.map((r) => r.id)).toEqual(['T102', 'T101']);
+    expect(result.hiddenTerminal).toBe(2);
+  });
+
+  it('searches every status without openOnly, and an explicit status overrides it', async () => {
+    const all = await findTasks({ query: 'widget' }, '/mock', mockAccessor(tasks));
+    expect(all.results).toHaveLength(4);
+    expect(all.hiddenTerminal).toBeUndefined();
+    const done = await findTasks(
+      { query: 'widget', status: 'done', openOnly: true },
+      '/mock',
+      mockAccessor(tasks),
+    );
+    expect(done.results.map((r) => r.id)).toEqual(['T103']);
+  });
+
+  it('still resolves a terminal task by id', async () => {
+    const result = await findTasks({ query: 'T103', openOnly: true }, '/mock', mockAccessor(tasks));
+    expect(result.results.map((r) => r.id)).toEqual(['T103']);
+  });
+});

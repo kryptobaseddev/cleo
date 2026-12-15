@@ -73,14 +73,14 @@ describe('tasksAddBatchInputContract', () => {
     expect(tasksAddBatchInputContract.schema['additionalProperties']).toBe(false);
   });
 
-  it('keeps labels and acceptance canonical as arrays in the add-batch schema', () => {
+  it('keeps labels an array and lets add-batch acceptance be an array or a pipe string', () => {
     const schema = tasksAddBatchInputContract.schema as {
       properties: {
         tasks: {
           items: {
             properties: {
               labels: { type: string; items: { type: string }; 'x-fix-hint'?: string };
-              acceptance: { type: string; items: { type: string }; 'x-fix-hint'?: string };
+              acceptance: { type: string[]; items: { type: string }; 'x-fix-hint'?: string };
             };
           };
         };
@@ -90,8 +90,12 @@ describe('tasksAddBatchInputContract', () => {
 
     expect(entryProperties.labels).toMatchObject({ type: 'array', items: { type: 'string' } });
     expect(entryProperties.labels['x-fix-hint']).toContain('JSON array');
-    expect(entryProperties.acceptance).toMatchObject({ type: 'array', items: { type: 'string' } });
-    expect(entryProperties.acceptance['x-fix-hint']).toContain('not a pipe-delimited string');
+    // T14929: a pipe-separated string is accepted as `cleo add --acceptance` accepts it.
+    expect(entryProperties.acceptance).toMatchObject({
+      type: ['array', 'string'],
+      items: { type: 'string' },
+    });
+    expect(entryProperties.acceptance['x-fix-hint']).toContain('pipe-separated string');
   });
 
   it('ships add-batch examples with canonical labels and acceptance arrays', () => {

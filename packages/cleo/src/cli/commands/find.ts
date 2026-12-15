@@ -41,7 +41,8 @@ export const findCommand = defineCommand({
     // a remedy this command did not have.
     all: {
       type: 'boolean',
-      description: 'Return EVERY matching task instead of the default page of 20.',
+      description:
+        'Return EVERY matching task in every status, instead of the default page of 20 open tasks (done, cancelled and archived are left out by default).',
     },
     offset: { type: 'string', description: 'Skip first N results' },
     fields: { type: 'string', description: 'Comma-separated additional fields to include' },
@@ -138,6 +139,8 @@ export const findCommand = defineCommand({
     if (args.label !== undefined) params['label'] = args.label;
     // T10108: parent filter — forward when set
     if (args.parent !== undefined) params['parent'] = args.parent;
+    // T14929: open tasks by default; --all searches every status (--status picks one).
+    if (args.all !== true) params['openOnly'] = true;
     const response = await dispatchRaw('query', 'tasks', 'find', params);
     if (!response.success) {
       handleRawError(response, { command: 'find', operation: 'tasks.find' });
@@ -156,10 +159,14 @@ export const findCommand = defineCommand({
       // caller reads the sentence, believes it, and stops — while `total` sat
       // beside it saying otherwise.
       const matched = typeof data?.['total'] === 'number' ? (data['total'] as number) : 0;
+      const hidden =
+        typeof data?.['hiddenTerminal'] === 'number' ? (data['hiddenTerminal'] as number) : 0;
       const message =
         matched > 0
           ? `No results on this page — ${matched} task(s) matched. Re-run with --all to enumerate every match, or adjust --limit/--offset.`
-          : 'No matching tasks found';
+          : hidden > 0
+            ? `No open tasks matched; ${hidden} done, cancelled or archived task(s) did. Re-run with --all to include them.`
+            : 'No matching tasks found';
       cliOutput(data, { command: 'find', message, operation: 'tasks.find' });
       process.exit(ExitCode.NO_DATA);
       return;

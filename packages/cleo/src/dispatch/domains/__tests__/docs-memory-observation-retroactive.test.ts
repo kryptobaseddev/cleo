@@ -219,10 +219,26 @@ describe('T10375/T13985 — documents link for retroactively-normalized docs (E5
     expect(addResp.success).toBe(false);
     expect(addResp.error?.code).toBe('E_DOC_NAME_RULE');
     expect(addResp.error?.message).toContain('carries a task id');
-    expect(addResp.error?.fix).toBe('cleo docs add ... --slug retroactive-note-fixture');
+    // T14929: the fix names the suggested slug and the flag that applies it.
+    expect(addResp.error?.fix).toBe(
+      'Re-run with --slug retroactive-note-fixture, or add --apply-suggested to use that slug',
+    );
     expect(addResp.error?.details).toMatchObject({
       suggestion: 'retroactive-note-fixture',
       reasons: ['task-id'],
     });
+  });
+
+  it('--apply-suggested adds the doc under the suggested slug (T14929)', async () => {
+    const addResp = await docsHandler.mutate('add', {
+      ownerId: 'T10999',
+      file: fixtureFile,
+      slug: 't10999-retroactive-note-fixture',
+      type: 'note',
+      attachedBy: 'test-T14929',
+      applySuggested: true,
+    });
+    expect(addResp.success, JSON.stringify(addResp.error)).toBe(true);
+    expect((addResp.data as DocsAddResult).slug).toBe('retroactive-note-fixture');
   });
 });

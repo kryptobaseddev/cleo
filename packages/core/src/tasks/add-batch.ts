@@ -27,6 +27,7 @@
 
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import type { DataAccessor } from '../store/data-accessor.js';
+import { parseAcceptanceCriteria } from './acceptance-input.js';
 import { type AddTaskOptions, type AddTaskResult, addTask } from './add.js';
 
 // ---------------------------------------------------------------------------
@@ -245,7 +246,8 @@ export interface AddBatchTaskSpec {
   priority?: string;
   labels?: string[];
   type?: string;
-  acceptance?: string[];
+  /** Array, or a pipe-separated string split as `cleo add --acceptance` splits it (T14929). */
+  acceptance?: string[] | string;
   phase?: string;
   size?: string;
   notes?: string;
@@ -285,27 +287,15 @@ export async function tasksAddBatchOp(
   },
 ): Promise<EngineResult<AddBatchResult>> {
   // Map wire-format specs (parent) → AddTaskOptions (parentId)
-  const taskOpts: AddTaskOptions[] = params.tasks.map((spec) => ({
-    title: spec.title,
-    description: spec.description,
-    // ADR-057 D2: wire field `parent` maps to Core internal `parentId`
-    parentId: spec.parent,
-    depends: spec.depends,
-    priority: spec.priority as AddTaskOptions['priority'],
-    labels: spec.labels,
-    type: spec.type as AddTaskOptions['type'],
-    acceptance: spec.acceptance,
-    phase: spec.phase,
-    size: spec.size as AddTaskOptions['size'],
-    notes: spec.notes,
-    files: spec.files,
-    kind: spec.kind as AddTaskOptions['kind'],
-    scope: spec.scope as AddTaskOptions['scope'],
-    severity: spec.severity as AddTaskOptions['severity'],
-    forceDuplicate: spec.forceDuplicate,
-  }));
+  let taskOpts: AddTaskOptions[];
+  try {
+    taskOpts = params.tasks.map(toAddTaskOptions);
+  } catch (err) {
+    return batchError(err);
+  }
 
   const { getTaskAccessor } = await import('../store/data-accessor.js');
+
   const accessor = await getTaskAccessor(projectRoot);
   try {
     const result = await addBatchTasks(
@@ -319,13 +309,44 @@ export async function tasksAddBatchOp(
     );
     return engineSuccess(result);
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unknown batch error';
-    const cleo = err as { exitCode?: number; fix?: string };
-    return engineError<AddBatchResult>('E_BATCH_FAILED', message, {
-      exitCode: cleo.exitCode,
-      fix: typeof cleo.fix === 'string' ? cleo.fix : undefined,
-    });
+    return batchError(err);
   } finally {
     await accessor.close();
   }
+}
+
+/** Map one wire-format spec (`parent`, string or array `acceptance`) to {@link AddTaskOptions}. */
+function toAddTaskOptions(spec: AddBatchTaskSpec): AddTaskOptions {
+  return {
+    title: spec.title,
+    description: spec.description,
+    // ADR-057 D2: wire field `parent` maps to Core internal `parentId`
+    parentId: spec.parent,
+    depends: spec.depends,
+    priority: spec.priority as AddTaskOptions['priority'],
+    labels: spec.labels,
+    type: spec.type as AddTaskOptions['type'],
+    acceptance:
+      typeof spec.acceptance === 'string'
+        ? parseAcceptanceCriteria(spec.acceptance)
+        : spec.acceptance,
+    phase: spec.phase,
+    size: spec.size as AddTaskOptions['size'],
+    notes: spec.notes,
+    files: spec.files,
+    kind: spec.kind as AddTaskOptions['kind'],
+    scope: spec.scope as AddTaskOptions['scope'],
+    severity: spec.severity as AddTaskOptions['severity'],
+    forceDuplicate: spec.forceDuplicate,
+  };
+}
+
+/** The `E_BATCH_FAILED` result for an error thrown while preparing or inserting the batch. */
+function batchError(err: unknown): EngineResult<AddBatchResult> {
+  const message = err instanceof Error ? err.message : 'Unknown batch error';
+  const cleo = err as { exitCode?: number; fix?: string };
+  return engineError<AddBatchResult>('E_BATCH_FAILED', message, {
+    exitCode: cleo.exitCode,
+    fix: typeof cleo.fix === 'string' ? cleo.fix : undefined,
+  });
 }

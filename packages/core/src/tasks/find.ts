@@ -16,6 +16,7 @@ import type {
   TasksFindResult,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { discloseProjection } from '../dispatch/mvi-projection.js';
 import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
@@ -114,6 +115,14 @@ export interface FindTasksOptions {
    * @saga T9862
    */
   parent?: string;
+  /**
+   * Leave out terminal tasks (`done`, `cancelled`, `archived`) unless a status
+   * filter asks for one or the search is an id lookup. `cleo find` sets it by
+   * default and clears it for `--all`; other callers keep every status.
+   *
+   * @task T14929
+   */
+  openOnly?: boolean;
 }
 
 /** Result of finding tasks. */
@@ -123,6 +132,8 @@ export interface FindTasksResult {
   population: TaskPopulation;
   query: string;
   searchType: TaskMatch['kind'];
+  /** Matches left out by {@link FindTasksOptions.openOnly}; present only when it applied. */
+  hiddenTerminal?: number;
 }
 
 /**
@@ -597,8 +608,21 @@ export async function findTasks(
     const relevant =
       options.fuzzy && hasStrong ? scored.filter((r) => r.score >= RELEVANCE_STRONG_MIN) : scored;
 
-    results = relevant.sort((a, b) => b.score - a.score);
+    results = relevant;
   }
+
+  // T14929: open tasks by default, most recently updated first among equal scores.
+  const sourceById = new Map(allTasks.map((task) => [task.id, task]));
+  let hiddenTerminal: number | undefined;
+  if (options.openOnly && !options.status && searchType !== 'id') {
+    const open = results.filter((r) => !TERMINAL_TASK_STATUSES.has(r.status));
+    hiddenTerminal = results.length - open.length;
+    results = open;
+  }
+  const updatedAt = (id: string): string => sourceById.get(id)?.updatedAt ?? '';
+  results = results.sort(
+    (a, b) => b.score - a.score || updatedAt(b.id).localeCompare(updatedAt(a.id)),
+  );
 
   const total = results.length;
 
@@ -611,7 +635,6 @@ export async function findTasks(
   results = rows;
 
   // Enrich each result with _next progressive disclosure directives
-  const sourceById = new Map(allTasks.map((task) => [task.id, task]));
   const enrichedResults = results.map((r) => {
     const source = sourceById.get(r.id);
     if (!source) throw new CleoError(ExitCode.GENERAL_ERROR, `Search source missing for ${r.id}`);
@@ -624,6 +647,7 @@ export async function findTasks(
     population,
     query: queryStr,
     searchType,
+    ...(hiddenTerminal !== undefined ? { hiddenTerminal } : {}),
   };
 }
 
@@ -664,6 +688,8 @@ export async function taskFind(
     label?: string;
     /** Filter by parent task ID — see {@link FindTasksOptions.parent}. @task T10108 */
     parent?: string;
+    /** Leave out terminal tasks — see {@link FindTasksOptions.openOnly}. @task T14929 */
+    openOnly?: boolean;
   },
 ): Promise<EngineResult<TasksFindResult>> {
   try {
@@ -683,6 +709,7 @@ export async function taskFind(
         urgent: options?.urgent,
         label: options?.label,
         parent: options?.parent,
+        openOnly: options?.openOnly,
       },
       projectRoot,
       accessor,
@@ -705,6 +732,7 @@ export async function taskFind(
         population: findResult.population,
         query: findResult.query,
         searchType: findResult.searchType,
+        ...hiddenField(findResult),
       });
     }
 
@@ -735,10 +763,16 @@ export async function taskFind(
       population: findResult.population,
       query: findResult.query,
       searchType: findResult.searchType,
+      ...hiddenField(findResult),
     });
   } catch (err: unknown) {
     // T9940: preserve CleoError LAFS codes; non-CleoError → E_INTERNAL,
     // never the misleading E_NOT_INITIALIZED blanket label.
     return cleoErrorToEngineResult(err, 'E_INTERNAL', 'Failed to search tasks');
   }
+}
+
+/** The `hiddenTerminal` count as a spreadable field, absent when open-only did not apply. */
+function hiddenField(result: FindTasksResult): { hiddenTerminal?: number } {
+  return result.hiddenTerminal !== undefined ? { hiddenTerminal: result.hiddenTerminal } : {};
 }
