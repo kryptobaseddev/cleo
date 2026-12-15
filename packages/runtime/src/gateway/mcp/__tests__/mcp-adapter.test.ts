@@ -284,6 +284,29 @@ describe('R3-T4 MCP tools/call — gateway routing', () => {
     expect(payload.success).toBe(true);
   });
 
+  it('a failed tool result always shows error.retryable and error.fix (T14867)', async () => {
+    const handler: GatewayHandler = {
+      handle: (req: DispatchRequest): Promise<DispatchResponse> =>
+        Promise.resolve({
+          meta: {
+            gateway: req.gateway,
+            domain: req.domain,
+            operation: req.operation,
+            timestamp: '2026-12-13T00:00:00.000Z',
+            duration_ms: 1,
+            source: req.source,
+            requestId: req.requestId,
+          },
+          success: false,
+          error: { code: 'E_NOT_FOUND', exitCode: 4, message: 'Task T1 not found' },
+        }),
+    };
+    const result = await callTool(handler, 'cleo_tasks_show', { taskId: 'T1' });
+    expect(result.isError).toBe(true);
+    const payload = JSON.parse(result.content[0].text) as DispatchResponse;
+    expect(payload.error).toMatchObject({ code: 'E_NOT_FOUND', retryable: false, fix: null });
+  });
+
   it('routes a mutate tool with the correct gateway', async () => {
     const { handler, calls } = fakeHandler();
     await callTool(handler, 'cleo_sentient_propose_enable', {});

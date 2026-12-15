@@ -1054,6 +1054,8 @@ function staleNotFoundResponse(
       code: notFound.code,
       message: notFound.message,
       fix: notFound.fix,
+      // T14867: the envelope's retryable and the details copy must agree.
+      retryable: notFound.retryable,
       details: { ...notFound.details, retryable: notFound.retryable },
     },
   };

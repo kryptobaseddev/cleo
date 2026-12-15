@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { resolveErrorRecovery } from '@cleocode/core/errors';
 import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
 import { isSubCommandDispatch } from '../lib/subcommand-guard.js';
@@ -359,15 +360,17 @@ const importCommand = defineCommand({
     if (args.force !== true) {
       const existing = checkForExistingData(projectRoot, getCleoHome());
       if (existing.length > 0) {
-        process.stderr.write(
-          JSON.stringify({
-            success: false,
-            error: {
-              code: 78,
-              codeName: 'E_DATA_EXISTS',
-              message: `Target has existing data: ${existing.join(', ')}. Use --force to overwrite.`,
-            },
-          }) + '\n',
+        // T14867: no fix. Agents run a fix verbatim, and no single command
+        // here protects every store the import replaces (`cleo backup add`
+        // does not capture all of them, and exits 0 when a capture fails), so
+        // the message names the data at risk and the manual steps instead.
+        writeBackupError(
+          78,
+          'E_DATA_EXISTS',
+          `Target has existing data that this import would overwrite and that no automatic snapshot fully covers: ${existing.join(', ')}. ` +
+            'To import anyway, stop every cleo process, copy each of those files (with any -wal/-shm file beside it) somewhere outside .cleo/ and the CLEO home, ' +
+            'check every copy exists and is non-empty, then rerun this import with --force. ' +
+            'Without --force nothing is changed.',
         );
         process.exitCode = 78;
         return;
@@ -385,9 +388,7 @@ const importCommand = defineCommand({
           passphrase = await promptPassphrase();
         } catch (promptErr) {
           const msg = promptErr instanceof Error ? promptErr.message : String(promptErr);
-          process.stderr.write(
-            JSON.stringify({ success: false, error: { code: 6, message: msg } }) + '\n',
-          );
+          writeBackupError(6, undefined, msg);
           process.exitCode = 6;
           return;
         }
@@ -402,17 +403,12 @@ const importCommand = defineCommand({
       result = await unpackBundle({ bundlePath, passphrase });
     } catch (err) {
       if (err instanceof BundleError) {
-        process.stderr.write(
-          JSON.stringify({
-            success: false,
-            error: { code: err.code, codeName: err.codeName, message: err.message },
-          }) + '\n',
-        );
+        writeBackupError(err.code, err.codeName, err.message);
         process.exitCode = err.code;
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
-      process.stderr.write(JSON.stringify({ success: false, error: { code: 1, message } }) + '\n');
+      writeBackupError(1, undefined, message);
       process.exitCode = 1;
       return;
     }
@@ -551,12 +547,7 @@ const importCommand = defineCommand({
     } catch (restoreErr) {
       // Surface mid-restore errors with exit code 79 (E_RESTORE_PARTIAL)
       const message = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
-      process.stderr.write(
-        JSON.stringify({
-          success: false,
-          error: { code: 79, codeName: 'E_RESTORE_PARTIAL', message },
-        }) + '\n',
-      );
+      writeBackupError(79, 'E_RESTORE_PARTIAL', message);
       process.exitCode = 79;
     } finally {
       // Always clean up staging dir regardless of success or failure
@@ -568,6 +559,37 @@ const importCommand = defineCommand({
 // ---------------------------------------------------------------------------
 // Root backup command
 // ---------------------------------------------------------------------------
+
+/**
+ * Write a `cleo backup import` error envelope to stderr, carrying `retryable`
+ * and `fix` like every other CLI JSON error (T14867 AC1). The stream stays
+ * stderr, where this command has always written its errors.
+ *
+ * @param code - Exit code of the refusal.
+ * @param codeName - Symbolic error code, when the refusal has one.
+ * @param message - What went wrong.
+ * @param fix - The exact next command; omitted, it resolves from the code tables or `null`.
+ */
+function writeBackupError(
+  code: number,
+  codeName: string | undefined,
+  message: string,
+  fix?: string,
+): void {
+  const recovery = resolveErrorRecovery({ code, codeName, fix });
+  process.stderr.write(
+    JSON.stringify({
+      success: false,
+      error: {
+        code,
+        ...(codeName !== undefined ? { codeName } : {}),
+        message,
+        retryable: recovery.retryable,
+        fix: recovery.fix,
+      },
+    }) + '\n',
+  );
+}
 
 /**
  * Root backup command group — add, list, export, import, and inspect backups.

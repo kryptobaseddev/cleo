@@ -155,7 +155,10 @@ describe('cleo nexus impact on a stale index (T14008 · T14868)', () => {
     expect(message).toContain('3239 commit(s) behind the checked-out HEAD');
     expect(code).toBe(111);
     expect(error).toMatchObject({ name: 'E_NEXUS_INDEX_STALE' });
-    expect(String(error?.fix)).toContain('cleo nexus analyze "/repo"');
+    // T14867: the fix is exactly the runnable reindex command.
+    expect(error?.fix).toBe('cleo nexus analyze "/repo"');
+    // The message keeps the guidance; --require-fresh is what refused (T14868).
+    expect(message).toContain('--require-fresh');
   });
 
   it('answers a fresh index on a branch far behind main, with the freshness block', async () => {
@@ -180,7 +183,12 @@ describe('cleo nexus impact on a stale index (T14008 · T14868)', () => {
     const [message, code, error] = mockCliError.mock.calls[0] ?? [];
     expect(code).toBe(4);
     expect(message).toContain('stale for this checkout');
-    expect(error).toMatchObject({ name: 'E_NOT_FOUND', details: { retryable: true } });
+    expect(error).toMatchObject({
+      name: 'E_NOT_FOUND',
+      // T14867: the envelope agrees with its details.
+      retryable: true,
+      details: { retryable: true },
+    });
 
     mockCliError.mockReset();
     process.exitCode = 0;
