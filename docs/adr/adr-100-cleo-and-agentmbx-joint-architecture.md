@@ -73,21 +73,30 @@ text. A plain 401 makes the daemon re-read the grant source and retry once.
 linked project: lead persona, home host, lease state (`live`, `stale`, `expired`, `revoked`,
 `none`) and fence epoch. The project-lead seat is the resource-keyed Nexus lease of T14935.
 agentmbx resolves `<project>-lead` and the orchestrator through it. An unlinked project is
-absent, and agentmbx uses its local lead record.
+absent, and agentmbx uses its local lead record. Once a project has been linked, the Nexus lease is the only seat. If Nexus is unreachable, the lead goes stale, and no local succession happens. The local agentmbx lease applies only to projects that were never linked.
 
-**2.6 task/v1 to CLEO claims and leases** (agentmbx T794; cleocode T14981). CLEO is the ledger,
-so each task/v1 kind maps to exactly one CLEO operation and back:
+**2.6 task/v1 to CLEO claims and leases** (agentmbx T794, `src/task-coord.ts`,
+`docs/design/TASK-COORDINATION.md`; cleocode T14981). CLEO is the ledger, so each task/v1 op
+maps to exactly one CLEO operation and back:
 
-| task/v1 message | CLEO operation |
+| task/v1 op | CLEO operation |
 |---|---|
-| claim | `cleo claim` (lease; carries the fence epoch) |
-| progress / heartbeat | lease renewal plus a task note |
-| review request | `cleo review packet` for the PR |
-| done | the evidence path: a PR with `Closes:`, or `cleo done --plan` then `cleo complete` |
+| claim | `cleo claim` (lease with fence epoch) |
 | release | claim release |
+| progress | lease renewal plus a task note |
+| block / unblock | `cleo update --blocked-by` / `--clear-blocked-by` |
+| decompose | `cleo add --parent` subtasks (or `cleo decompose`) |
+| handoff | claim transfer to the named persona plus a handoff note |
+| review_request | `cleo review packet` for the PR |
+| verdict | `cleo review verdict` |
+| done | the evidence path: a PR with `Closes:`, or `cleo done --plan` then `cleo complete` |
 
-When CLEO refuses an operation, the task/v1 sender gets CLEO's refusal. AgentMBX never applies
-the operation alone.
+Each op has three stages: intent, applied and refused. An agent sends the intent. Only an
+applied or refused message signed by the project's CLEO authority changes the task view. The
+authority is identified by its pinned `host_key`, not only by its address. An applied message
+from anyone else is reported and never trusted (B1 in the agentmbx #446 review). When CLEO
+refuses an operation, the sender gets CLEO's refusal. AgentMBX never applies the operation
+alone.
 
 **2.7 New-lead rebuild** (cleocode T14983 and T14918; agentmbx T589). A new lead, in any harness,
 rebuilds in a fixed order: identity and lead record, `cleo resume` (CLEO focus, claims, PRs,
@@ -105,7 +114,7 @@ receipts, the handoff note. It uses no harness-local memory.
 3. **One lead per project, on any machine, with epoch-fenced succession** (D049, D050). When the
    project is linked, the seat is the Nexus lease (T14935). Otherwise it is the local agentmbx
    lease. Both use the same epoch: every takeover raises it, and a writer holding an older epoch
-   is refused. Other machines run members, or deputies with delegated classes, never a second lead.
+   is refused. Once a project has been linked, the Nexus lease is the only seat. If Nexus is unreachable, the lead goes stale, and no local succession happens. The local agentmbx lease applies only to projects that were never linked. Other machines run members, or deputies with delegated classes, never a second lead.
 4. **The ledger is CLEO.** Tasks, claims, decisions, docs and evidence live in CLEO. Mail is the
    transport and is never the record.
 5. **The relay stays agentmbx-cloud.** Nexus issues grants and keys. It does not relay mail.
@@ -145,7 +154,12 @@ Each step lists its tasks by repository store. A step starts when the steps it n
    T129 (host grants).
 3. **One install per host.** agentmbx T803 and T804, then cleocode T14980.
 4. **Leases and the shared epoch.** cleocode T14935 (cleo-nexus general lease), T14934, T14936
-   and T14937 (epic T14933); agentmbx T592 to T598 (T588 lead lifecycle on that epoch).
+   and T14937 (epic T14933). The agentmbx T588 lead lifecycle splits into two groups:
+   - These can start now, on the local lease: T593 (S3, liveness and heartbeat), T595 (S5, inbox
+     routing and membership), T596 (S6, the no-lead, stale and expired signal and backlog
+     escalation) and T597 (S7, lead controls).
+   - These wait for T14935, because they need the shared epoch: T592 (S2, single-head lifecycle
+     with the epoch), T594 (S4, ranked succession) and T598 (S8, migration and live handoff).
 5. **Lead directory and naming.** cleocode T14982 (cleo-nexus API), after step 4; then agentmbx
    T552 (remote read of a project mailbox) and agentmbx T808 (D052 names).
 6. **Accounts converge.** cleo-nexus T177 (pricing spec, owner approval), then agentmbx T805
@@ -174,5 +188,5 @@ it replaces.
 - cleo carries agentmbx as a dependency, so CLEO CI checks the newest agentmbx in range (D11258).
   agentmbx still releases on its own and works standalone.
 - The shared fence epoch ties agentmbx lead succession to the Nexus lease. A linked project cannot
-  have two leads during a network split, but agentmbx T592 to T598 must wait for T14935.
+  have two leads during a network split, but agentmbx T592, T594 and T598 must wait for T14935.
 - Until agentmbx T552 ships, the lead runs on the project mailbox's home host.
