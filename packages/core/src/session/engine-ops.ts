@@ -14,6 +14,7 @@
 
 import { existsSync } from 'node:fs';
 import type {
+  ResumeSummary,
   Session,
   SessionCountFilter,
   SessionEndStaleResult,
@@ -1175,10 +1176,20 @@ export async function sessionResume(
       // Best-effort -- memory context failure should not fail resume
     }
 
+    // T14919: the whole-board summary (SQL aggregates), so a resumed session finds every workstream.
+    let resume: ResumeSummary | undefined;
+    try {
+      const { computeResumeSummary } = await import('../sessions/resume-board.js');
+      resume = await computeResumeSummary(projectRoot);
+    } catch {
+      // Best-effort -- `cleo resume` reports the board directly
+    }
+
     const enrichedSession = {
       ...session,
       ...(memoryContext && { memoryContext }),
       ...resumeBinding(sessionId, boundTo),
+      ...(resume && { resume }),
     };
 
     return engineSuccess(enrichedSession as Session & SessionStartBinding);

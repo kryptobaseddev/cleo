@@ -1,0 +1,273 @@
+/**
+ * `cleo resume` project board contracts (T14919).
+ *
+ * One call gives a fresh agent, knowing only the project path, every open
+ * task grouped by state class, the merge queue, the owner's open questions,
+ * stalled background jobs and the agents to respawn, each with the command
+ * that continues it.
+ *
+ * @task T14919
+ */
+
+import type { LinkedPr } from './review-verdict.js';
+import type { TaskPriority, TaskStatus, TaskType } from './task.js';
+
+/**
+ * Where an open task stands.
+ *
+ * - `active`: a live agent claim holds it.
+ * - `paused`: an agent claimed it and left (lease lapsed or session ended); respawn it.
+ * - `waiting-on-owner`: parked on an open owner question (`cleo ask`).
+ * - `blocked`: blocked, or waiting on an unfinished dependency.
+ * - `ready`: pending with every dependency done; spawn it.
+ * - `proposed`: proposed, not yet accepted as work.
+ */
+export type ResumeStateClass =
+  | 'active'
+  | 'paused'
+  | 'waiting-on-owner'
+  | 'blocked'
+  | 'ready'
+  | 'proposed';
+
+/** Count per state class. */
+export type ResumeStateCounts = Record<ResumeStateClass, number>;
+
+/** What a page covers of what matched (truthful coverage, keyset paging). */
+export interface ResumeCoverage {
+  /** Rows that matched in all, before paging. */
+  total: number;
+  /** Rows in this page. */
+  returned: number;
+  /** Page size. */
+  limit: number;
+  /** Whether rows matched past this page. */
+  truncated: boolean;
+  /**
+   * Opaque keyset cursor of the next page (pass it back as `--cursor`); null on the last page,
+   * and on a list that is not paged (epic rollups: `truncated` then says more exist).
+   */
+  nextCursor: string | null;
+}
+
+/** The newest gate evidence recorded on a task. */
+export interface ResumeEvidence {
+  /** The gate it was recorded for (`implemented`, `testsPassed`, ...). */
+  gate: string;
+  /** When it was captured. */
+  capturedAt: string;
+  /** Who captured it. */
+  capturedBy: string;
+  /** Its atoms, one short label each (`commit:abc1234`, `files:3`, `tool:test`). */
+  atoms: string[];
+}
+
+/** The local worktree checked out for a task. */
+export interface ResumeBranch {
+  /** Branch name (`task/T123`). */
+  branch: string;
+  /** The worktree's HEAD commit, when git reported one. */
+  head: string | null;
+  /** The worktree directory. */
+  worktreePath: string;
+}
+
+/** An open PR as the merge train judges it (dry run). */
+export interface ResumePr {
+  /** PR number. */
+  number: number;
+  /** Head commit judged. */
+  headSha: string;
+  /** Review state on that head (`ready` or `gaps: ...`); null when not judged. */
+  review: string | null;
+  /** Merge-train action: `merge` (green and reviewed), `rerun`, `retry` or `skip`. */
+  action: string;
+  /** Why (CI state, review gaps, holds). */
+  reason: string;
+  /** Tasks the PR body names on `Closes:`/`Refs:` lines. */
+  tasks: string[];
+}
+
+/** An open owner question parking a task. */
+export interface ResumeOwnerItem {
+  /** The question's decision id (answer with `cleo ask answer`). */
+  decisionId: string;
+  /** The parked task. */
+  taskId: string | null;
+  /** The question. */
+  question: string;
+  /** Option labels, as asked. */
+  options: string[];
+  /** When it was asked. */
+  askedAt: string;
+}
+
+/** The agent claim on a task. */
+export interface ResumeClaim {
+  /** Agent id of the holder, when recorded. */
+  agentId: string | null;
+  /** Session holding the claim. */
+  sessionId: string;
+  /** When the lease lapses (or lapsed). */
+  leaseExpiresAt: string;
+  /** Whether the lease is live and its session still active. */
+  live: boolean;
+}
+
+/** One open task on the board. */
+export interface ResumeTask {
+  /** Task id. */
+  id: string;
+  /** Title. */
+  title: string;
+  /** Task type. */
+  type: TaskType | null;
+  /** Priority. */
+  priority: TaskPriority;
+  /** Stored (derived) status. */
+  status: TaskStatus;
+  /** Its state class. */
+  stateClass: ResumeStateClass;
+  /** Parent task. */
+  parentId: string | null;
+  /** Nearest epic ancestor. */
+  epicId: string | null;
+  /** Dependencies not yet done. */
+  blockingDependencies: string[];
+  /** The stored blocked reason, when blocked. */
+  blockedReason: string | null;
+  /** True when it waits on an owner answer. */
+  waitingOnOwner: boolean;
+  /** The owner question it waits on, when known. */
+  ownerDecisionId: string | null;
+  /** The agent claim, when any. */
+  claim: ResumeClaim | null;
+  /** Newest gate evidence; null when none was recorded. */
+  lastEvidence: ResumeEvidence | null;
+  /** Local worktree branch and head, when one exists. */
+  branch: ResumeBranch | null;
+  /**
+   * PRs linked to it (`cleo review link`, T14922), as last read from gh: head, state, CI state
+   * and verdicts, each flagged stale when recorded on another head (`staleVerdictCount`).
+   */
+  linkedPrs: LinkedPr[];
+  /** `cleo orchestrate spawn <id>` for ready and paused work; null otherwise. */
+  spawn: string | null;
+}
+
+/** Open-work rollup for one epic, with completion over ALL its descendants. */
+export interface ResumeEpicRollup {
+  /** Epic id. */
+  epicId: string;
+  /** Epic title. */
+  title: string;
+  /** Descendants in any status (archived excluded, as the store counts); null when not read. */
+  total: number | null;
+  /** Finished descendants; null when not read. */
+  finished: number | null;
+  /** Open tasks under it (nearest epic) per state class. */
+  open: ResumeStateCounts;
+}
+
+/** The merge queue: open PRs with heads, review and CI state. */
+export interface ResumeMergeQueue {
+  /** False when it was not read (`--no-prs`, briefing) or GitHub failed. */
+  available: boolean;
+  /** Why it is unavailable. */
+  reason?: string;
+  /** Main's latest completed push run. */
+  main?: { state: string; sha?: string; reason?: string };
+  /** Open PRs, in number order. */
+  prs: ResumePr[];
+}
+
+/** A non-terminal background job no live executor holds. */
+export interface ResumeBackgroundJob {
+  /** Job id. */
+  id: string;
+  /** Operation (`doctor.knowledge`, ...). */
+  operation: string;
+  /** Lifecycle status. */
+  status: string;
+  /** Ownership at read time (`expired`, `unclaimed`, `legacy-unknown`). */
+  ownership: string;
+  /** Actor that last claimed it. */
+  claimedBy: string | null;
+  /** When it started. */
+  startedAt: string;
+  /** The task its proposal names, when it names one. */
+  taskId: string | null;
+}
+
+/** An agent to respawn: claimed work whose agent is gone. */
+export interface ResumeRespawn {
+  /** The task. */
+  taskId: string;
+  /** The agent that held it. */
+  agentId: string | null;
+  /** Its session. */
+  sessionId: string;
+  /** Why it is not live. */
+  reason: 'lease-expired' | 'session-ended';
+  /** The command that respawns it. */
+  spawn: string;
+}
+
+/** One recently ended session, for continuity. */
+export interface ResumeSessionNote {
+  /** Session id. */
+  id: string;
+  /** Session name. */
+  name: string;
+  /** Agent, when recorded. */
+  agent: string | null;
+  /** When it ended. */
+  endedAt: string | null;
+  /** Its handoff note, when one was written. */
+  note: string | null;
+}
+
+/**
+ * The compact board summary `cleo briefing` and `cleo session start` carry by
+ * default: whole-store counts and the work to pick up, no PR reads.
+ */
+export interface ResumeSummary {
+  /** Every task in the store per stored status (archived included), uncapped. */
+  totals: Partial<Record<TaskStatus, number>> & { all: number };
+  /** Every open task per state class, uncapped. */
+  open: ResumeStateCounts;
+  /** Paused tasks whose agent is gone (respawn them), up to 20. */
+  respawn: string[];
+  /** Tasks waiting on an owner answer, up to 20. */
+  waitingOnOwner: string[];
+  /** Ready tasks, highest priority first, up to 10. */
+  ready: string[];
+  /** The command that prints the whole board. */
+  next: string;
+}
+
+/** `cleo resume`: the whole project board. */
+export interface ResumeBoard {
+  /** When it was computed. */
+  generatedAt: string;
+  /** Whole-board counts. */
+  summary: ResumeSummary;
+  /** Open tasks, grouped by state class in this order, paged. */
+  tasks: { coverage: ResumeCoverage; items: ResumeTask[] };
+  /** Epic rollups, most open work first, paged. */
+  epics: { coverage: ResumeCoverage; items: ResumeEpicRollup[] };
+  /** Open PRs with heads, review and CI state. */
+  mergeQueue: ResumeMergeQueue;
+  /** Open owner questions. */
+  ownerInput: ResumeOwnerItem[];
+  /** Background jobs to restart. */
+  backgroundJobs: ResumeBackgroundJob[];
+  /** Agents to respawn. */
+  respawn: ResumeRespawn[];
+  /** `cleo orchestrate spawn` commands: respawns first, then ready work. */
+  spawnCommands: string[];
+  /** Recently ended sessions, newest first. */
+  continuity: ResumeSessionNote[];
+  /** Sources that could not be read; the rest of the board still stands. */
+  warnings: string[];
+}
