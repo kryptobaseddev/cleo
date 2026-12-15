@@ -114,7 +114,7 @@ describe('operation envelope registry snapshots (T10615)', () => {
             },
             {
               "cli": {
-                "flag": "base-version-uid",
+                "flag": "base-version",
               },
               "name": "baseVersionUid",
               "required": false,

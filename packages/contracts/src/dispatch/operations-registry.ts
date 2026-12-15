@@ -8880,7 +8880,7 @@ export const OPERATIONS: OperationDef[] = [
           'a non-mergeable section edit is recorded as a named section conflict — nothing is silently dropped. ' +
           "A base that does not resolve to this doc's version history is refused with E_DOC_BASE_UNKNOWN before any write. " +
           'Omit only when the edit was not based on an earlier fetch (the current head is then assumed).',
-        cli: { flag: 'base-version-uid' },
+        cli: { flag: 'base-version' },
       },
       {
         name: 'message',

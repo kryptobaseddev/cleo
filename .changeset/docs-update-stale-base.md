@@ -13,7 +13,7 @@ version row. `applySectionTextEdit` treats stored === headText as a single
 writer and re-seeds from the incoming text, and `updateDocBySlug` took no base
 parameter, so the second writer's stale fetch could not be detected.
 
-`docs.update` now accepts `--base-version-uid` (the `metadata.headVersionUid`
+`docs.update` now accepts `--base-version` (the `metadata.headVersionUid`
 from the writer's `cleo docs fetch`). The declared base's section texts
 replace the previous head's as the merge discriminator inside the section CRDT
 projection: an append-shaped stale edit composes onto the stored state so both
