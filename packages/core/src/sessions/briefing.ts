@@ -28,6 +28,7 @@ import type {
   KnowledgeHealth,
   KnowledgeHealthSummary,
   KnowledgeReplacement,
+  ResumeSummary,
   RetrievalBundle,
   SessionBriefingShowParams,
   Task,
@@ -270,6 +271,13 @@ export interface SessionBriefing {
   openQuestions?: OpenOwnerQuestion[];
   /** Owner answers recorded since the last session ended (T14302). */
   answeredQuestions?: AnsweredOwnerQuestion[];
+  /**
+   * The whole project board in brief (T14919): every task counted per status
+   * and every open task per state class, uncapped, with the work to respawn,
+   * answer or start. `cleo resume` prints the board itself. Absent only when
+   * the store could not be read (a warning says so).
+   */
+  resume?: ResumeSummary;
   currentTask: CurrentTaskInfo | null;
   nextTasks: BriefingTask[];
   openBugs: BriefingBug[];
@@ -543,6 +551,18 @@ export async function computeBriefing(
   } catch (error) {
     knowledgeWarnings.push(
       `Owner questions unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  // T14919: the whole board in brief, uncapped, so an agent that only runs the
+  // ordinary startup still finds every workstream; `cleo resume` prints it all.
+  let resume: ResumeSummary | undefined;
+  try {
+    const { computeResumeSummary } = await import('./resume-board.js');
+    resume = await computeResumeSummary(projectRoot);
+  } catch (error) {
+    knowledgeWarnings.push(
+      `Resume board unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 
@@ -824,6 +844,7 @@ export async function computeBriefing(
     lastSession: cleanedLastSession,
     ...(openQuestions.length > 0 && { openQuestions }),
     ...(answeredQuestions.length > 0 && { answeredQuestions }),
+    ...(resume && { resume }),
     knowledgeHealth: compactKnowledgeHealth(knowledgeHealth, '/knowledgeCoverage'),
     openBugs,
     blockedTasks,

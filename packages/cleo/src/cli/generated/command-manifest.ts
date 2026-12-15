@@ -1153,6 +1153,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/restore.js')).restoreCommand as CommandDef,
   },
   {
+    exportName: 'resumeCommand',
+    name: 'resume',
+    description:
+      'Whole project board: every open task by state with evidence, branch/PR head and blockers; ',
+    load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
+  },
+  {
     exportName: 'revertCommand',
     name: 'revert',
     description: 'Owner kill-switch: squash-revert all sentient merge commits from a receipt ID',
@@ -1162,7 +1169,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'reviewCommand',
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | request | dispatch)',
+      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | request | dispatch | link | refresh | links)',
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },
   {
