@@ -42,6 +42,7 @@ import {
 import type { LessonEntry } from '../memory/lessons.js';
 import type { SessionMemoryContext } from '../memory/session-memory.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
+import type { MbxStuckAgent } from '../orchestrate/agentmbx.js';
 import { pushWarning } from '../output.js';
 import { truncateString } from '../render/helpers.js';
 import type { DataAccessor } from '../store/data-accessor.js';
@@ -278,6 +279,12 @@ export interface SessionBriefing {
    * the store could not be read (a warning says so).
    */
   resume?: ResumeSummary;
+  /**
+   * Agents of this project that show live but look stuck (T14924): no
+   * activity past the threshold with unacked mail, or a wake that failed.
+   * A `W_STUCK_AGENTS` line in `warnings` names them.
+   */
+  stuckAgents?: MbxStuckAgent[];
   currentTask: CurrentTaskInfo | null;
   nextTasks: BriefingTask[];
   openBugs: BriefingBug[];
@@ -781,6 +788,19 @@ export async function computeBriefing(
       `Maintenance health unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  // T14924: agents that show live but have stopped acting, and failed wakes.
+  let stuckAgents: MbxStuckAgent[] = [];
+  try {
+    const { listStuckAgents, stuckAgentsLine } = await import('../orchestrate/agentmbx.js');
+    const stuck = await listStuckAgents(projectRoot);
+    if (stuck.ok) {
+      stuckAgents = stuck.value;
+      const line = stuckAgentsLine(stuckAgents);
+      if (line !== null) warnings.push(line);
+    }
+  } catch {
+    // Advisory only; an absent or failing agentmbx reports nothing here.
+  }
   if (staleFocus) {
     const next = nextTasks[0] ? { id: nextTasks[0].id, title: nextTasks[0].title } : null;
     warnings.push(`W_STALE_FOCUS: ${staleFocusWarning(staleFocus, next)}`);
@@ -845,6 +865,7 @@ export async function computeBriefing(
     ...(openQuestions.length > 0 && { openQuestions }),
     ...(answeredQuestions.length > 0 && { answeredQuestions }),
     ...(resume && { resume }),
+    ...(stuckAgents.length > 0 && { stuckAgents }),
     knowledgeHealth: compactKnowledgeHealth(knowledgeHealth, '/knowledgeCoverage'),
     openBugs,
     blockedTasks,
