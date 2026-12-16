@@ -15,6 +15,15 @@ vi.mock('../../goal/runtime.js', async (importOriginal) => ({
   },
 }));
 
+// T14980: a doctor report in a unit test never spawns the host's real agentmbx.
+vi.mock('../../orchestrate/agentmbx-host.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../orchestrate/agentmbx-host.js')>()),
+  probeAgentMbxHost: async () => ({ state: 'absent' as const }),
+  readAgentMbxDoctor: async () => {
+    throw new Error('coreDoctorReport read agentmbx doctor in a unit test');
+  },
+}));
+
 const _require = createRequire(import.meta.url);
 const { DatabaseSync } = _require('node:sqlite') as typeof import('node:sqlite');
 

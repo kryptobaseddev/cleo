@@ -1,0 +1,714 @@
+/**
+ * The host's one AgentMBX install, as CLEO sees it (ADR-100 sections 2.1,
+ * 2.2 and invariant 2; D11258).
+ *
+ * - {@link probeAgentMbxHost} finds the install through
+ *   `agentmbx version --json` (`agentmbx.version/v1`).
+ * - {@link planAgentMbxAdoption} decides: adopt it when it is in CLEO's
+ *   tested range, upgrade it in place when it is below, and never add a
+ *   second copy.
+ * - {@link readAgentMbxDoctor} reads `agentmbx doctor --json`
+ *   (`agentmbx.doctor/v1`) as reported, for `cleo doctor` to embed.
+ *
+ * Nothing here edits mailbox state: no store, key or registration is
+ * written, and a check's `fix_command` is only displayed, never run.
+ *
+ * @task T14980
+ */
+
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, delimiter, dirname, join } from 'node:path';
+import { type MbxRunner, mbxVersionAtLeast, resolveAgentMbxBin, runnerOf } from './agentmbx.js';
+
+/**
+ * npm range of agentmbx that CLEO is tested against. CLEO adopts the host's
+ * install in this range; it does not depend on the agentmbx npm package.
+ */
+export const AGENTMBX_TESTED_RANGE = '^0.5.67';
+
+/** Lowest version in {@link AGENTMBX_TESTED_RANGE}: the first with `version --json` and `doctor --json` (T803, T804). */
+export const AGENTMBX_TESTED_MIN = '0.5.67';
+
+/** First version above {@link AGENTMBX_TESTED_RANGE}. */
+export const AGENTMBX_TESTED_CEILING = '0.6.0';
+
+/** Timeout of `agentmbx version --json` (its store read waits at most 1.5 s). */
+export const AGENTMBX_VERSION_TIMEOUT_MS = 5_000;
+
+/** Timeout of `agentmbx doctor --json`. */
+export const AGENTMBX_DOCTOR_TIMEOUT_MS = 15_000;
+
+/** The schema ids this module reads. */
+export const AGENTMBX_VERSION_SCHEMA = 'agentmbx.version/v1';
+export const AGENTMBX_DOCTOR_SCHEMA = 'agentmbx.doctor/v1';
+
+/** How the install was made (`install_kind`). */
+export type AgentMbxInstallKind = 'sea' | 'npm' | 'dev';
+
+/** The fields of `agentmbx.version/v1` CLEO reads. */
+export interface AgentMbxHostVersion {
+  /** The install's version. */
+  version: string;
+  /** How it was installed. */
+  installKind: AgentMbxInstallKind | null;
+  /** Realpath of the running entry. */
+  bin: string | null;
+  /** True when the host daemon answered just now. */
+  daemonReachable: boolean;
+  /** Path of `mbx.db`, or `null` before setup. */
+  storePath: string | null;
+  /** Other agentmbx commands found; `version` is `null` for a binary or a shim. */
+  otherInstalls: { path: string; version: string | null }[];
+}
+
+/** How an install without `version --json` was made, read from its path; `mise` is a mise shim. */
+export type AgentMbxLocatedKind = AgentMbxInstallKind | 'mise';
+
+/** The install the agentmbx command runs, found from its realpath (no process is spawned). */
+export interface AgentMbxInstallLocation {
+  /** Realpath of the entry it runs, or `null` when it was not found. */
+  bin: string | null;
+  /** How it was installed, or `null` when unknown. */
+  installKind: AgentMbxLocatedKind | null;
+}
+
+/** What {@link probeAgentMbxHost} found. */
+export type AgentMbxHostProbe =
+  | { state: 'absent' }
+  /** Installed, but without `version --json` (older than {@link AGENTMBX_TESTED_MIN}) or it gave no document. */
+  | {
+      state: 'no-contract';
+      version: string | null;
+      warning: string;
+      /** The install, located from the realpath of {@link resolveAgentMbxBin}. */
+      location: AgentMbxInstallLocation;
+    }
+  | { state: 'found'; host: AgentMbxHostVersion };
+
+/** A record parsed from JSON, or `null`. */
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/** Parse stdout as one JSON object, or `null`. */
+function parseObject(stdout: string): Record<string, unknown> | null {
+  try {
+    return asRecord(JSON.parse(stdout.trim()));
+  } catch {
+    return null;
+  }
+}
+
+/** A string field, or `null`. */
+function strOrNull(rec: Record<string, unknown> | null, key: string): string | null {
+  const v = rec?.[key];
+  return typeof v === 'string' && v.length > 0 ? v : null;
+}
+
+/**
+ * Parse an `agentmbx.version/v1` document.
+ *
+ * @param stdout - The command's stdout.
+ * @returns The fields CLEO reads, or `null` when it is not that schema.
+ */
+export function parseAgentMbxVersion(stdout: string): AgentMbxHostVersion | null {
+  const doc = parseObject(stdout);
+  const version = strOrNull(doc, 'version');
+  if (doc?.['schema'] !== AGENTMBX_VERSION_SCHEMA || version === null) return null;
+  const kind = doc['install_kind'];
+  const others = Array.isArray(doc['other_installs']) ? doc['other_installs'] : [];
+  return {
+    version,
+    installKind: kind === 'sea' || kind === 'npm' || kind === 'dev' ? kind : null,
+    bin: strOrNull(doc, 'bin'),
+    daemonReachable: asRecord(doc['daemon'])?.['reachable'] === true,
+    storePath: strOrNull(asRecord(doc['store']), 'path'),
+    otherInstalls: others.flatMap((o) => {
+      const rec = asRecord(o);
+      const path = strOrNull(rec, 'path');
+      return path === null ? [] : [{ path, version: strOrNull(rec, 'version') }];
+    }),
+  };
+}
+
+/** File reads {@link locateAgentMbxInstall} makes. Injected in tests. */
+export interface AgentMbxLocateIo {
+  /** True when the path exists. */
+  exists: (path: string) => boolean;
+  /** The path with every symlink resolved; throws when it does not exist. */
+  realpath: (path: string) => string;
+  /** A small text file's contents. */
+  read: (path: string) => string;
+}
+
+const realLocateIo: AgentMbxLocateIo = {
+  exists: existsSync,
+  realpath: (p) => realpathSync(p),
+  read: (p) => readFileSync(p, 'utf8'),
+};
+
+/**
+ * How an entry was installed, from its realpath: `null` for a package under
+ * a `node_modules/agentmbx/` that is not the global npm layout (pnpm, yarn,
+ * bun, or a project's own `node_modules`).
+ */
+function kindOfEntry(real: string): AgentMbxLocatedKind | null {
+  const norm = real.replace(/\\/g, '/');
+  if (npmPrefixOfBin(norm) !== null) return 'npm';
+  if (norm.includes(NODE_MODULES_AGENTMBX)) return null;
+  if (/^mise(\.exe)?$/.test(basename(norm)) || norm.includes('/mise/shims/')) return 'mise';
+  if (norm.endsWith('/bin/agentmbx.js')) return 'dev';
+  return 'sea';
+}
+
+/**
+ * Locate the install the agentmbx command runs, for an install too old to
+ * report itself through `version --json`. It takes {@link resolveAgentMbxBin}
+ * (searching PATH for a bare `agentmbx`), resolves symlinks, and reads the
+ * `agentmbx setup` launcher's `AGENTMBX_SEA`/`AGENTMBX_ENTRY` lines when the
+ * command is that launcher. A global npm install resolves to
+ * `<prefix>/lib/node_modules/agentmbx/...`, a mise shim to the mise binary,
+ * a git checkout to `bin/agentmbx.js`, and anything else is a single binary.
+ * Reads files only; never spawns.
+ *
+ * @param env - Environment (process.env).
+ * @param io - File reads (tests).
+ * @param home - Home directory (os.homedir()).
+ * @returns The install; `bin: null` when the command is not found.
+ */
+export function locateAgentMbxInstall(
+  env: NodeJS.ProcessEnv = process.env,
+  io: AgentMbxLocateIo = realLocateIo,
+  home: string = homedir(),
+): AgentMbxInstallLocation {
+  const launcher = join(home, '.local', 'share', 'agentmbx', 'bin', 'agentmbx');
+  const cmd = resolveAgentMbxBin(env, io.exists, home);
+  let path: string | null = cmd;
+  if (!/[\\/]/.test(cmd)) {
+    const names = process.platform === 'win32' ? [`${cmd}.cmd`, `${cmd}.exe`, cmd] : [cmd];
+    path = null;
+    for (const dir of (env['PATH'] ?? '').split(delimiter).filter((d) => d.length > 0)) {
+      const hit = names.map((n) => join(dir, n)).find((p) => io.exists(p));
+      if (hit !== undefined) {
+        path = hit;
+        break;
+      }
+    }
+  }
+  if (path === null) return { bin: null, installKind: null };
+  if (path === launcher) {
+    try {
+      const text = io.read(launcher);
+      const line = (key: string): string | null =>
+        new RegExp(`^${key}='([^']*)'`, 'm').exec(text)?.[1] || null;
+      const sea = line('AGENTMBX_SEA');
+      if (sea !== null) return { bin: sea, installKind: 'sea' };
+      const entry = line('AGENTMBX_ENTRY');
+      if (entry !== null) path = entry;
+    } catch {
+      return { bin: launcher, installKind: null };
+    }
+  }
+  let real: string;
+  try {
+    real = io.realpath(path);
+  } catch {
+    return { bin: path, installKind: null };
+  }
+  return { bin: real, installKind: kindOfEntry(real) };
+}
+
+/**
+ * Find the host's agentmbx through `agentmbx version --json`. An older
+ * install refuses the flag (a usage error with nothing on stdout), so its
+ * version is read from `agentmbx --version` and its install from the
+ * realpath of the command ({@link locateAgentMbxInstall}). Read-only.
+ *
+ * @param runner - Process runner (default the real CLI; absent when `CLEO_AGENTMBX_DISABLE=1`).
+ * @param locate - Install locator for an install without `version --json` (tests).
+ * @returns What was found; never throws.
+ */
+export async function probeAgentMbxHost(
+  runner?: MbxRunner,
+  locate: () => AgentMbxInstallLocation = () => locateAgentMbxInstall(),
+): Promise<AgentMbxHostProbe> {
+  const run = runnerOf(runner);
+  const r = await run(['version', '--json'], { timeoutMs: AGENTMBX_VERSION_TIMEOUT_MS });
+  if (r.missing) return { state: 'absent' };
+  const host = r.exitCode === 0 ? parseAgentMbxVersion(r.stdout) : null;
+  if (host !== null) return { state: 'found', host };
+  const plain = await run(['--version'], { timeoutMs: AGENTMBX_VERSION_TIMEOUT_MS });
+  const version = /([0-9]+\.[0-9]+\.[0-9]+)/.exec(plain.stdout)?.[1] ?? null;
+  let location: AgentMbxInstallLocation;
+  try {
+    location = locate();
+  } catch {
+    location = { bin: null, installKind: null };
+  }
+  return {
+    state: 'no-contract',
+    version,
+    warning: `agentmbx ${version ?? '(version unknown)'} has no version --json (exit ${r.exitCode ?? 'killed'}); upgrade agentmbx to >=${AGENTMBX_TESTED_MIN}`,
+    location,
+  };
+}
+
+/** What CLEO does with the host's install. */
+export type AgentMbxAdoptionAction =
+  /** In range: run `agentmbx setup`, then `agentmbx doctor`. */
+  | 'adopt'
+  /** Below range, npm install: upgrade that same install in place, then adopt. */
+  | 'upgrade'
+  /** Below range, but CLEO cannot upgrade this kind of install itself (single binary, git checkout, unknown). */
+  | 'upgrade-manually'
+  /** Newer than the tested range: left as it is, never downgraded. */
+  | 'above-range'
+  /** No install: CLEO does not add one on its own. */
+  | 'absent';
+
+/** The adoption decision and the exact commands it runs. */
+export interface AgentMbxAdoptionPlan {
+  /** The decision. */
+  action: AgentMbxAdoptionAction;
+  /** The install's version, when known. */
+  version: string | null;
+  /** One line a person can read. */
+  reason: string;
+  /** The argv lists to run, in order (empty when CLEO runs nothing). */
+  steps: string[][];
+  /** Other real installs (`other_installs` with a version; shims excluded): CLEO never adds to these. */
+  secondInstalls: string[];
+}
+
+/** The package directory segment every node_modules layout shares. */
+const NODE_MODULES_AGENTMBX = '/node_modules/agentmbx/';
+
+/** Path segments of package managers other than npm: their installs are never upgraded with npm. */
+const FOREIGN_SEGMENTS = new Set(['.pnpm', '.bun', '.yarn', 'pnpm', 'yarn', 'bun']);
+
+/**
+ * The npm prefix a global npm install would sit under, from the layout of
+ * the realpath of its entry alone: `<prefix>/lib/node_modules/agentmbx/...`
+ * on POSIX, `<prefix>/node_modules/agentmbx/...` for a Windows path (npm's
+ * Windows layout, `%AppData%\npm`). A `node_modules` nested in the prefix,
+ * a pnpm `.pnpm` store path, a yarn or bun global directory and a project's
+ * own `node_modules` are not that layout. A match is a candidate only:
+ * {@link npmGlobalInstallPrefix} also requires it to equal `npm prefix -g`.
+ *
+ * @param bin - Realpath of the running entry (`bin` of `version --json`).
+ * @returns The prefix, or `null` when the path is not the global npm layout.
+ */
+export function npmPrefixOfBin(bin: string): string | null {
+  const norm = bin.replace(/\\/g, '/');
+  const at = norm.indexOf(NODE_MODULES_AGENTMBX);
+  if (at < 0) return null;
+  const parent = norm.slice(0, at);
+  if (parent.includes('/node_modules/') || parent.endsWith('/node_modules')) return null;
+  if (parent.split('/').some((s) => FOREIGN_SEGMENTS.has(s.toLowerCase()))) return null;
+  const windows = /^[A-Za-z]:\//.test(norm) || norm.startsWith('//');
+  if (windows) return parent.length > 0 ? parent : null;
+  if (!parent.endsWith('/lib')) return null;
+  const prefix = dirname(parent);
+  return prefix.length > 0 && prefix !== '/' ? prefix : null;
+}
+
+/** A prefix in one comparable form: forward slashes, no trailing slash, a Windows path lowercased. */
+function samePrefixForm(p: string): string {
+  const norm = p.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[A-Za-z]:\//.test(norm) || norm.startsWith('//') ? norm.toLowerCase() : norm;
+}
+
+/**
+ * The prefix CLEO may pass to `npm install -g --prefix`: the global npm
+ * layout of {@link npmPrefixOfBin}, and only when that prefix is the one
+ * `npm prefix -g` reports, so the install replaces the same copy and never
+ * writes a second one under another directory.
+ *
+ * @param bin - Realpath of the running entry.
+ * @param npmGlobalPrefix - Output of `npm prefix -g`, or `null` when unknown.
+ * @returns The prefix, or `null` when CLEO must not upgrade this install with npm.
+ */
+export function npmGlobalInstallPrefix(
+  bin: string | null,
+  npmGlobalPrefix: string | null,
+): string | null {
+  const prefix = bin === null ? null : npmPrefixOfBin(bin);
+  if (prefix === null || npmGlobalPrefix === null || npmGlobalPrefix.trim() === '') return null;
+  return samePrefixForm(prefix) === samePrefixForm(npmGlobalPrefix) ? prefix : null;
+}
+
+/** The command that installs agentmbx once on a host that has none. */
+export const AGENTMBX_INSTALL_COMMAND = `npm install -g agentmbx@${AGENTMBX_TESTED_RANGE}`;
+
+/** The `agentmbx setup` and `agentmbx doctor` steps that follow adoption. */
+const SETUP_STEPS: string[][] = [
+  ['agentmbx', 'setup', '--yes'],
+  ['agentmbx', 'doctor', '--json'],
+];
+
+/** The plan for an install below the tested range: upgrade an npm install in place, else say how. */
+function belowRangePlan(
+  version: string,
+  kind: AgentMbxLocatedKind | null,
+  bin: string | null,
+  secondInstalls: string[],
+  npmGlobalPrefix: string | null,
+): AgentMbxAdoptionPlan {
+  const base = { version, secondInstalls };
+  const inNodeModules = (bin ?? '').replace(/\\/g, '/').includes(NODE_MODULES_AGENTMBX);
+  const prefix = kind === 'npm' ? npmGlobalInstallPrefix(bin, npmGlobalPrefix) : null;
+  if (prefix === null) {
+    const how =
+      kind === 'npm' || inNodeModules
+        ? `${bin} is not the global npm install under \`npm prefix -g\` (${npmGlobalPrefix ?? 'unknown'}); it looks like a pnpm, yarn, bun or project-local install: upgrade it with the package manager that installed it`
+        : kind === 'sea'
+          ? 're-run the AgentMBX install script'
+          : kind === 'dev'
+            ? `update the git checkout at ${bin ?? '(unknown path)'} and rebuild it`
+            : kind === 'mise'
+              ? 'it runs through a mise shim: upgrade it with mise'
+              : 'upgrade it where it was installed';
+    return {
+      ...base,
+      action: 'upgrade-manually',
+      reason: `agentmbx ${version} is below ${AGENTMBX_TESTED_RANGE}; ${how}`,
+      steps: [],
+    };
+  }
+  return {
+    ...base,
+    action: 'upgrade',
+    reason: `agentmbx ${version} is below ${AGENTMBX_TESTED_RANGE}; upgrading the npm install under ${prefix} in place`,
+    steps: [
+      ['npm', 'install', '-g', '--prefix', prefix, `agentmbx@${AGENTMBX_TESTED_RANGE}`],
+      ...SETUP_STEPS.map((s) => [...s]),
+    ],
+  };
+}
+
+/**
+ * Decide what CLEO does with the host's install (ADR-100 section 2.2). It
+ * adopts an install in range, upgrades an npm install below range in place
+ * (`npm install -g --prefix <its prefix>`, so the same install is replaced),
+ * and never installs a second copy.
+ *
+ * @param probe - What {@link probeAgentMbxHost} found.
+ * @param npmGlobalPrefix - Output of `npm prefix -g`; an npm upgrade is planned only for an install under it.
+ * @returns The plan; pure.
+ */
+export function planAgentMbxAdoption(
+  probe: AgentMbxHostProbe,
+  npmGlobalPrefix: string | null = null,
+): AgentMbxAdoptionPlan {
+  if (probe.state === 'absent') {
+    return {
+      action: 'absent',
+      version: null,
+      reason: `agentmbx is not installed on this host; install it once with: ${AGENTMBX_INSTALL_COMMAND}`,
+      steps: [],
+      secondInstalls: [],
+    };
+  }
+  if (probe.state === 'no-contract') {
+    // Every release below the tested minimum lacks `version --json`: its kind comes from its path.
+    if (probe.version !== null && !mbxVersionAtLeast(probe.version, AGENTMBX_TESTED_MIN)) {
+      return belowRangePlan(
+        probe.version,
+        probe.location.installKind,
+        probe.location.bin,
+        [],
+        npmGlobalPrefix,
+      );
+    }
+    return {
+      action: 'upgrade-manually',
+      version: probe.version,
+      reason: `${probe.warning}. CLEO cannot tell which install this is, so upgrade it where it was installed (for npm: ${AGENTMBX_INSTALL_COMMAND})`,
+      steps: [],
+      secondInstalls: [],
+    };
+  }
+  const { host } = probe;
+  const secondInstalls = host.otherInstalls.filter((o) => o.version !== null).map((o) => o.path);
+  const base = { version: host.version, secondInstalls };
+  if (mbxVersionAtLeast(host.version, AGENTMBX_TESTED_CEILING)) {
+    return {
+      ...base,
+      action: 'above-range',
+      reason: `agentmbx ${host.version} is newer than CLEO's tested range ${AGENTMBX_TESTED_RANGE}; left as it is`,
+      steps: [],
+    };
+  }
+  if (mbxVersionAtLeast(host.version, AGENTMBX_TESTED_MIN)) {
+    return {
+      ...base,
+      action: 'adopt',
+      reason: `agentmbx ${host.version} at ${host.bin ?? '(unknown path)'} is in range ${AGENTMBX_TESTED_RANGE}; adopted`,
+      steps: SETUP_STEPS.map((s) => [...s]),
+    };
+  }
+  return belowRangePlan(host.version, host.installKind, host.bin, secondInstalls, npmGlobalPrefix);
+}
+
+/** One check of `agentmbx.doctor/v1`, as reported. */
+export interface AgentMbxDoctorCheck {
+  /** Stable check-family id. */
+  id: string;
+  /** The instance (harness, project...), when the family repeats. */
+  subject?: string;
+  /** `ok`, `info`, `warn` or `fail`. */
+  severity: string;
+  /** Human text. */
+  label: string;
+  /** The repair step, when there is one. Displayed only. */
+  fix?: string;
+  /** Exact argv of the repair. Displayed only, never run by CLEO. */
+  fix_command?: string[];
+}
+
+/** An `agentmbx.doctor/v1` document, as reported. */
+export interface AgentMbxDoctorReport {
+  /** Always {@link AGENTMBX_DOCTOR_SCHEMA}. */
+  schema: string;
+  /** The install's version. */
+  version: string;
+  /** Mailbox host name, `null` before setup. */
+  host: string | null;
+  /** Worst check severity. */
+  status: 'ok' | 'warn' | 'fail';
+  /** Every check. */
+  checks: AgentMbxDoctorCheck[];
+}
+
+/**
+ * Read `agentmbx doctor --json` as reported. Exit 0, 1 and 2 all carry the
+ * document; an exit without one is an error, never a warning. Read-only.
+ *
+ * @param runner - Process runner (default the real CLI; absent when `CLEO_AGENTMBX_DISABLE=1`).
+ * @returns The document, or a warning; never throws.
+ */
+export async function readAgentMbxDoctor(
+  runner?: MbxRunner,
+): Promise<
+  { ok: true; report: AgentMbxDoctorReport } | { ok: false; missing: boolean; warning: string }
+> {
+  const r = await runnerOf(runner)(['doctor', '--json'], { timeoutMs: AGENTMBX_DOCTOR_TIMEOUT_MS });
+  if (r.missing) return { ok: false, missing: true, warning: 'agentmbx is not installed' };
+  const doc = parseObject(r.stdout);
+  const status = doc?.['status'];
+  if (
+    doc?.['schema'] !== AGENTMBX_DOCTOR_SCHEMA ||
+    (status !== 'ok' && status !== 'warn' && status !== 'fail') ||
+    !Array.isArray(doc['checks'])
+  ) {
+    return {
+      ok: false,
+      missing: false,
+      warning: `agentmbx doctor --json gave no ${AGENTMBX_DOCTOR_SCHEMA} document (exit ${r.exitCode ?? 'killed'}); upgrade agentmbx to >=${AGENTMBX_TESTED_MIN}`,
+    };
+  }
+  const checks = doc['checks'].flatMap((c): AgentMbxDoctorCheck[] => {
+    const rec = asRecord(c);
+    const id = strOrNull(rec, 'id');
+    const severity = strOrNull(rec, 'severity');
+    if (rec === null || id === null || severity === null) return [];
+    const subject = strOrNull(rec, 'subject');
+    const fix = strOrNull(rec, 'fix');
+    const argv = rec['fix_command'];
+    const fixCommand =
+      Array.isArray(argv) && argv.every((a) => typeof a === 'string') ? argv.map(String) : null;
+    return [
+      {
+        id,
+        ...(subject === null ? {} : { subject }),
+        severity,
+        label: strOrNull(rec, 'label') ?? '',
+        ...(fix === null ? {} : { fix }),
+        ...(fixCommand === null ? {} : { fix_command: fixCommand }),
+      },
+    ];
+  });
+  return {
+    ok: true,
+    report: {
+      schema: AGENTMBX_DOCTOR_SCHEMA,
+      version: strOrNull(doc, 'version') ?? '',
+      host: strOrNull(doc, 'host'),
+      status,
+      checks,
+    },
+  };
+}
+
+/** Timeout of one adoption step (an npm upgrade or `agentmbx setup`). */
+export const AGENTMBX_ADOPT_STEP_TIMEOUT_MS = 300_000;
+
+/** Runs a non-agentmbx step (`npm ...`). Injected in tests. */
+export type HostStepRunner = (
+  argv: readonly string[],
+  timeoutMs: number,
+) => Promise<{ exitCode: number | null; stdout: string; stderr: string }>;
+
+/** Real {@link HostStepRunner}: `execFile(argv[0], argv.slice(1))`. */
+export const runHostStep: HostStepRunner = async (argv, timeoutMs) => {
+  const { execFile } = await import('node:child_process');
+  return new Promise((resolve) => {
+    execFile(
+      argv[0] as string,
+      argv.slice(1),
+      { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const code = err ? err.code : 0;
+        resolve({
+          exitCode: typeof code === 'number' ? code : err ? null : 0,
+          stdout: String(stdout),
+          stderr: String(stderr) || (err && typeof code !== 'number' ? err.message : ''),
+        });
+      },
+    );
+  });
+};
+
+/** Timeout of `npm prefix -g`. */
+const NPM_PREFIX_TIMEOUT_MS = 15_000;
+
+/**
+ * Plan with `npm prefix -g` known: {@link planAgentMbxAdoption}, after
+ * reading the npm global prefix only when the plan could upgrade with npm (a
+ * below-range install whose realpath has the global npm layout). Read-only.
+ *
+ * @param probe - What {@link probeAgentMbxHost} found.
+ * @param stepRunner - Runs `npm prefix -g` (tests).
+ * @returns The plan; never throws.
+ */
+export async function planHostAgentMbxAdoption(
+  probe: AgentMbxHostProbe,
+  stepRunner: HostStepRunner = runHostStep,
+): Promise<AgentMbxAdoptionPlan> {
+  const plan = planAgentMbxAdoption(probe);
+  const bin =
+    probe.state === 'found'
+      ? probe.host.bin
+      : probe.state === 'no-contract'
+        ? probe.location.bin
+        : null;
+  if (plan.action !== 'upgrade-manually' || bin === null || npmPrefixOfBin(bin) === null)
+    return plan;
+  let prefix: string | null = null;
+  try {
+    const r = await stepRunner(['npm', 'prefix', '-g'], NPM_PREFIX_TIMEOUT_MS);
+    const out = r.exitCode === 0 ? r.stdout.trim().split('\n').pop()?.trim() : '';
+    if (out) {
+      try {
+        prefix = realpathSync(out);
+      } catch {
+        prefix = out;
+      }
+    }
+  } catch {
+    prefix = null;
+  }
+  return planAgentMbxAdoption(probe, prefix);
+}
+
+/** One step {@link adoptHostAgentMbx} ran. */
+export interface AgentMbxAdoptionStep {
+  /** The command, joined for display. */
+  command: string;
+  /** Exit code; `null` when killed or never started. */
+  exitCode: number | null;
+  /** Last lines of stderr, for the report. */
+  stderr: string;
+}
+
+/** What {@link adoptHostAgentMbx} did. */
+export interface AgentMbxAdoptionResult {
+  /** The plan it followed. */
+  plan: AgentMbxAdoptionPlan;
+  /** True when only the plan was computed. */
+  dryRun: boolean;
+  /** Steps run, in order; stops at the first failure. */
+  ran: AgentMbxAdoptionStep[];
+  /** The version after an upgrade, re-probed. */
+  versionAfter: string | null;
+  /** The `agentmbx doctor --json` document after setup, as reported. */
+  doctor: AgentMbxDoctorReport | null;
+  /** True when every planned step succeeded (a doctor `warn`/`fail` exit still counts: its document is the answer), or the install is above the tested range and left alone. */
+  ok: boolean;
+}
+
+/**
+ * Adopt the host's agentmbx (ADR-100 section 2.2): probe it, upgrade an
+ * npm install below range in place, run `agentmbx setup --yes`, then read
+ * `agentmbx doctor --json`. Never installs a second copy, never uninstalls,
+ * and never runs a doctor check's `fix_command`.
+ *
+ * @param opts - `dryRun` computes the plan only; runners and the locator are injected in tests.
+ * @returns What it did; never throws.
+ */
+export async function adoptHostAgentMbx(
+  opts: {
+    dryRun?: boolean;
+    runner?: MbxRunner;
+    stepRunner?: HostStepRunner;
+    locate?: () => AgentMbxInstallLocation;
+  } = {},
+): Promise<AgentMbxAdoptionResult> {
+  const runner = runnerOf(opts.runner);
+  const stepRunner = opts.stepRunner ?? runHostStep;
+  const plan = await planHostAgentMbxAdoption(
+    await probeAgentMbxHost(runner, opts.locate),
+    stepRunner,
+  );
+  const result: AgentMbxAdoptionResult = {
+    plan,
+    dryRun: opts.dryRun === true,
+    ran: [],
+    versionAfter: plan.version,
+    doctor: null,
+    ok: plan.steps.length > 0 || plan.action === 'above-range',
+  };
+  if (result.dryRun || plan.steps.length === 0) return result;
+  for (const argv of plan.steps) {
+    const isDoctor = argv[0] === 'agentmbx' && argv[1] === 'doctor';
+    if (isDoctor) {
+      const doc = await readAgentMbxDoctor(runner);
+      result.ran.push({
+        command: argv.join(' '),
+        exitCode: doc.ok ? 0 : 1,
+        stderr: doc.ok ? '' : doc.warning,
+      });
+      result.doctor = doc.ok ? doc.report : null;
+      if (!doc.ok) result.ok = false;
+      continue;
+    }
+    const r =
+      argv[0] === 'agentmbx'
+        ? await runner(argv.slice(1), { timeoutMs: AGENTMBX_ADOPT_STEP_TIMEOUT_MS })
+        : await stepRunner(argv, AGENTMBX_ADOPT_STEP_TIMEOUT_MS);
+    result.ran.push({
+      command: argv.join(' '),
+      exitCode: r.exitCode,
+      stderr: r.stderr.trim().split('\n').slice(-5).join('\n'),
+    });
+    if (r.exitCode !== 0) {
+      result.ok = false;
+      return result;
+    }
+    if (argv[0] === 'npm') {
+      const after = await probeAgentMbxHost(runner, opts.locate);
+      result.versionAfter = after.state === 'found' ? after.host.version : null;
+      if (
+        result.versionAfter === null ||
+        !mbxVersionAtLeast(result.versionAfter, AGENTMBX_TESTED_MIN)
+      ) {
+        result.ok = false;
+        return result;
+      }
+    }
+  }
+  return result;
+}

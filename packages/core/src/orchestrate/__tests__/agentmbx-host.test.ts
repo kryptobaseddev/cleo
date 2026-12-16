@@ -1,0 +1,460 @@
+/**
+ * The host's one AgentMBX install (T14980, ADR-100 sections 2.1 and 2.2).
+ *
+ * @task T14980
+ */
+
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { checkAgentMbxHost } from '../../system/health.js';
+import type { MbxRunner, MbxRunResult } from '../agentmbx.js';
+import {
+  AGENTMBX_TESTED_RANGE,
+  type AgentMbxInstallLocation,
+  type AgentMbxLocateIo,
+  adoptHostAgentMbx,
+  type HostStepRunner,
+  locateAgentMbxInstall,
+  npmGlobalInstallPrefix,
+  npmPrefixOfBin,
+  planAgentMbxAdoption,
+  planHostAgentMbxAdoption,
+  probeAgentMbxHost,
+  readAgentMbxDoctor,
+} from '../agentmbx-host.js';
+
+const NPM_BIN = '/opt/homebrew/lib/node_modules/agentmbx/bin/agentmbx.js';
+const WIN_NPM_BIN =
+  'C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\agentmbx\\bin\\agentmbx.js';
+
+/** What a real release below 0.5.67 prints: `version --json` is a usage error (exit 2, no stdout). */
+const OLD_066 = {
+  '--version': {
+    missing: false,
+    exitCode: 0,
+    stdout: 'agentmbx 0.5.66 (npm, node 24, darwin-arm64)\n',
+    stderr: '',
+  },
+};
+
+/** A locator that answers without touching the file system. */
+const located =
+  (bin: string | null, installKind: AgentMbxInstallLocation['installKind']) =>
+  (): AgentMbxInstallLocation => ({ bin, installKind });
+
+function versionDoc(version: string, extra: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    schema: 'agentmbx.version/v1',
+    version,
+    protocol: '3',
+    install_kind: 'npm',
+    bin: NPM_BIN,
+    daemon: { running: true, reachable: true, version, pid: 1 },
+    store: { path: '/home/me/.local/share/agentmbx/mbx.db', schema_version: 3 },
+    harnesses: {},
+    other_installs: [{ path: '/home/me/.local/share/mise/shims/agentmbx', version: null }],
+    ...extra,
+  });
+}
+
+const DOCTOR_WARN = JSON.stringify({
+  schema: 'agentmbx.doctor/v1',
+  version: '0.5.67',
+  host: 'mac',
+  status: 'warn',
+  checks: [
+    { id: 'harness-mcp', subject: 'claude', severity: 'ok', label: 'wired' },
+    {
+      id: 'statusline',
+      subject: 'claude',
+      severity: 'warn',
+      label: 'older form',
+      fix: 'agentmbx identity takeover --force',
+      fix_command: ['agentmbx', 'identity', 'takeover', '--force'],
+    },
+  ],
+});
+
+const ok = (stdout: string, exitCode = 0): MbxRunResult => ({
+  missing: false,
+  exitCode,
+  stdout,
+  stderr: '',
+});
+
+/** A runner answering by subcommand, recording every argv. */
+function fakeRunner(
+  answers: Record<string, MbxRunResult | MbxRunResult[]>,
+  calls: string[][],
+): MbxRunner {
+  return async (args) => {
+    calls.push([...args]);
+    const key = args.join(' ');
+    const a = answers[key];
+    if (a === undefined) return ok('', 2);
+    if (Array.isArray(a)) return (a.length > 1 ? a.shift() : a[0]) as MbxRunResult;
+    return a;
+  };
+}
+
+describe('probeAgentMbxHost', () => {
+  it('reads version --json and ignores a shim as a second install', async () => {
+    const probe = await probeAgentMbxHost(
+      fakeRunner({ 'version --json': ok(versionDoc('0.5.67')) }, []),
+    );
+    expect(probe.state).toBe('found');
+    const plan = planAgentMbxAdoption(probe);
+    expect(plan.action).toBe('adopt');
+    expect(plan.secondInstalls).toEqual([]);
+    expect(plan.steps).toEqual([
+      ['agentmbx', 'setup', '--yes'],
+      ['agentmbx', 'doctor', '--json'],
+    ]);
+  });
+
+  it('degrades on an install without version --json (usage error, nothing on stdout)', async () => {
+    const probe = await probeAgentMbxHost(fakeRunner(OLD_066, []), located(NPM_BIN, 'npm'));
+    expect(probe).toMatchObject({
+      state: 'no-contract',
+      version: '0.5.66',
+      location: { bin: NPM_BIN, installKind: 'npm' },
+    });
+    if (probe.state === 'no-contract')
+      expect(probe.warning).toContain('upgrade agentmbx to >=0.5.67');
+  });
+
+  it('reports absent when the binary is missing', async () => {
+    const probe = await probeAgentMbxHost(async () => ({
+      missing: true,
+      exitCode: null,
+      stdout: '',
+      stderr: '',
+    }));
+    expect(probe.state).toBe('absent');
+    expect(planAgentMbxAdoption(probe)).toMatchObject({ action: 'absent', steps: [] });
+  });
+});
+
+describe('planAgentMbxAdoption', () => {
+  const found = (version: string, kind: string, bin = NPM_BIN, others: unknown[] = []) =>
+    probeAgentMbxHost(
+      fakeRunner(
+        {
+          'version --json': ok(
+            versionDoc(version, { install_kind: kind, bin, other_installs: others }),
+          ),
+        },
+        [],
+      ),
+    );
+
+  it('upgrades a real pre-0.5.67 npm install (no version --json) in place under its own prefix', async () => {
+    const plan = planAgentMbxAdoption(
+      await probeAgentMbxHost(fakeRunner(OLD_066, []), located(NPM_BIN, 'npm')),
+      '/opt/homebrew',
+    );
+    expect(plan.action).toBe('upgrade');
+    expect(plan.steps[0]).toEqual([
+      'npm',
+      'install',
+      '-g',
+      '--prefix',
+      '/opt/homebrew',
+      `agentmbx@${AGENTMBX_TESTED_RANGE}`,
+    ]);
+  });
+
+  it('never upgrades a single binary, a git checkout, a mise shim or an unknown install itself', async () => {
+    const cases: [string | null, AgentMbxInstallLocation['installKind'], RegExp][] = [
+      ['/usr/local/bin/agentmbx', 'sea', /install script/],
+      ['/src/agentmbx/bin/agentmbx.js', 'dev', /git checkout/],
+      ['/opt/homebrew/Cellar/mise/2026.9.12/bin/mise', 'mise', /mise/],
+      [null, null, /where it was installed/],
+    ];
+    for (const [bin, kind, how] of cases) {
+      const plan = planAgentMbxAdoption(
+        await probeAgentMbxHost(fakeRunner(OLD_066, []), located(bin, kind)),
+      );
+      expect(plan).toMatchObject({ action: 'upgrade-manually', steps: [] });
+      expect(plan.reason).toMatch(how);
+    }
+  });
+
+  it('leaves a newer install alone and names a real second install', async () => {
+    expect(planAgentMbxAdoption(await found('0.6.1', 'npm')).action).toBe('above-range');
+    const plan = planAgentMbxAdoption(
+      await found('0.5.67', 'npm', NPM_BIN, [
+        { path: '/usr/local/bin/agentmbx', version: '0.5.40' },
+      ]),
+    );
+    expect(plan.secondInstalls).toEqual(['/usr/local/bin/agentmbx']);
+  });
+
+  it('finds the install from the realpath of the agentmbx command', () => {
+    const home = '/home/me';
+    const launcher = '/home/me/.local/share/agentmbx/bin/agentmbx';
+    const io = (
+      files: Record<string, string>,
+      links: Record<string, string> = {},
+    ): AgentMbxLocateIo => ({
+      exists: (p) => p in files || p in links,
+      realpath: (p) => {
+        if (p in links) return links[p] as string;
+        if (p in files) return p;
+        throw new Error('ENOENT');
+      },
+      read: (p) => {
+        const f = files[p];
+        if (f === undefined) throw new Error('ENOENT');
+        return f;
+      },
+    });
+    const env = { PATH: '/home/me/.local/share/mise/shims:/opt/homebrew/bin' };
+    // npm global install, reached through a PATH symlink.
+    expect(
+      locateAgentMbxInstall(
+        env,
+        io({ [NPM_BIN]: '' }, { '/opt/homebrew/bin/agentmbx': NPM_BIN }),
+        home,
+      ),
+    ).toEqual({ bin: NPM_BIN, installKind: 'npm' });
+    // A mise shim first on PATH resolves to the mise binary.
+    expect(
+      locateAgentMbxInstall(
+        env,
+        io(
+          {},
+          {
+            '/home/me/.local/share/mise/shims/agentmbx':
+              '/opt/homebrew/Cellar/mise/2026.9.12/bin/mise',
+          },
+        ),
+        home,
+      ).installKind,
+    ).toBe('mise');
+    // The agentmbx setup launcher names the entry or the single binary it runs.
+    const entry = `#!/bin/sh\nAGENTMBX_SEA=''\nAGENTMBX_NODE='/opt/homebrew/bin/node'\nAGENTMBX_ENTRY='${NPM_BIN}'\n`;
+    expect(locateAgentMbxInstall({}, io({ [launcher]: entry, [NPM_BIN]: '' }), home)).toEqual({
+      bin: NPM_BIN,
+      installKind: 'npm',
+    });
+    const sea = `#!/bin/sh\nAGENTMBX_SEA='/home/me/.local/bin/agentmbx-sea'\nAGENTMBX_ENTRY=''\n`;
+    expect(locateAgentMbxInstall({}, io({ [launcher]: sea }), home)).toEqual({
+      bin: '/home/me/.local/bin/agentmbx-sea',
+      installKind: 'sea',
+    });
+    // CLEO_AGENTMBX_BIN pointing at a git checkout.
+    expect(
+      locateAgentMbxInstall(
+        { CLEO_AGENTMBX_BIN: '/src/agentmbx/bin/agentmbx.js' },
+        io({ '/src/agentmbx/bin/agentmbx.js': '' }),
+        home,
+      ),
+    ).toEqual({ bin: '/src/agentmbx/bin/agentmbx.js', installKind: 'dev' });
+    expect(locateAgentMbxInstall(env, io({}), home)).toEqual({ bin: null, installKind: null });
+  });
+
+  it('finds the npm prefix on POSIX and Windows layouts', () => {
+    expect(npmPrefixOfBin(NPM_BIN)).toBe('/opt/homebrew');
+    expect(npmPrefixOfBin(WIN_NPM_BIN)).toBe('C:/Users/me/AppData/Roaming/npm');
+    expect(npmPrefixOfBin('/usr/local/bin/agentmbx')).toBeNull();
+  });
+
+  it('plans an npm install only for the true npm global install under npm prefix -g (one copy per host)', async () => {
+    // [realpath of the entry, what `npm prefix -g` prints, expected --prefix or null]
+    const cases: [string, string, string | null][] = [
+      [NPM_BIN, '/opt/homebrew\n', '/opt/homebrew'],
+      [WIN_NPM_BIN, 'C:\\Users\\me\\AppData\\Roaming\\npm\r\n', 'C:/Users/me/AppData/Roaming/npm'],
+      // pnpm global store
+      [
+        '/home/me/.local/share/pnpm/global/5/.pnpm/agentmbx@0.5.66/node_modules/agentmbx/bin/agentmbx.js',
+        '/usr/local',
+        null,
+      ],
+      // bun global
+      ['/home/me/.bun/install/global/node_modules/agentmbx/bin/agentmbx.js', '/usr/local', null],
+      // yarn classic global
+      ['/home/me/.config/yarn/global/node_modules/agentmbx/bin/agentmbx.js', '/usr/local', null],
+      // a project's node_modules/.bin on PATH
+      ['/repo/node_modules/agentmbx/bin/agentmbx.js', '/usr/local', null],
+      // npm layout, but not the prefix npm reports: installing there would add a second copy
+      ['/srv/tools/lib/node_modules/agentmbx/bin/agentmbx.js', '/usr/local', null],
+      // Windows project-local node_modules: the layout matches, the prefix does not
+      [
+        'C:\\repo\\node_modules\\agentmbx\\bin\\agentmbx.js',
+        'C:\\Users\\me\\AppData\\Roaming\\npm',
+        null,
+      ],
+    ];
+    for (const [bin, npmPrefix, expected] of cases) {
+      const steps: string[][] = [];
+      const stepRunner: HostStepRunner = async (argv) => {
+        steps.push([...argv]);
+        return { exitCode: 0, stdout: npmPrefix, stderr: '' };
+      };
+      expect(npmGlobalInstallPrefix(bin, npmPrefix)).toBe(expected);
+      for (const kind of ['npm', null] as const) {
+        const probe = await probeAgentMbxHost(fakeRunner(OLD_066, []), located(bin, kind));
+        const plan = await planHostAgentMbxAdoption(probe, stepRunner);
+        const npmSteps = plan.steps.filter((s) => s[0] === 'npm');
+        if (expected !== null && kind === 'npm') {
+          expect(plan.action).toBe('upgrade');
+          expect(npmSteps).toEqual([
+            ['npm', 'install', '-g', '--prefix', expected, `agentmbx@${AGENTMBX_TESTED_RANGE}`],
+          ]);
+        } else {
+          expect(plan).toMatchObject({ action: 'upgrade-manually', steps: [] });
+        }
+      }
+      // A found 0.5.x install reporting install_kind npm from a foreign path is never upgraded either.
+      const found = await probeAgentMbxHost(
+        fakeRunner({ 'version --json': ok(versionDoc('0.5.60', { bin })) }, []),
+      );
+      const plan = await planHostAgentMbxAdoption(found, stepRunner);
+      expect(plan.action).toBe(expected === null ? 'upgrade-manually' : 'upgrade');
+      if (expected === null) expect(plan.reason).toMatch(/package manager that installed it/);
+      // Nothing but `npm prefix -g` ran: planning never installs.
+      expect(steps.every((s) => s.join(' ') === 'npm prefix -g')).toBe(true);
+    }
+  });
+
+  it('classifies pnpm, yarn, bun and project node_modules entries as no known kind', () => {
+    const io: AgentMbxLocateIo = { exists: () => true, realpath: (p) => p, read: () => '' };
+    for (const bin of [
+      '/home/me/.bun/install/global/node_modules/agentmbx/bin/agentmbx.js',
+      '/repo/node_modules/agentmbx/bin/agentmbx.js',
+    ]) {
+      expect(locateAgentMbxInstall({ CLEO_AGENTMBX_BIN: bin }, io, '/home/me')).toEqual({
+        bin,
+        installKind: null,
+      });
+    }
+  });
+});
+
+describe('readAgentMbxDoctor', () => {
+  it('keeps a warn document (exit 2) as reported', async () => {
+    const r = await readAgentMbxDoctor(fakeRunner({ 'doctor --json': ok(DOCTOR_WARN, 2) }, []));
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.report.status).toBe('warn');
+      expect(r.report.checks[1]?.fix_command).toEqual([
+        'agentmbx',
+        'identity',
+        'takeover',
+        '--force',
+      ]);
+    }
+  });
+
+  it('treats an exit without a document as an error', async () => {
+    const r = await readAgentMbxDoctor(fakeRunner({ 'doctor --json': ok('', 2) }, []));
+    expect(r).toMatchObject({ ok: false, missing: false });
+  });
+});
+
+describe('adoptHostAgentMbx', () => {
+  it('upgrades a real pre-0.5.67 npm install in place, re-probes, runs setup and doctor, and never runs a fix_command', async () => {
+    const calls: string[][] = [];
+    const steps: string[][] = [];
+    const runner = fakeRunner(
+      {
+        // 0.5.66 refuses --json (exit 2, no stdout); the upgraded 0.5.67 answers it.
+        'version --json': [ok('', 2), ok(versionDoc('0.5.67'))],
+        ...OLD_066,
+        'setup --yes': ok('done'),
+        'doctor --json': ok(DOCTOR_WARN, 2),
+      },
+      calls,
+    );
+    const stepRunner: HostStepRunner = async (argv) => {
+      steps.push([...argv]);
+      return { exitCode: 0, stdout: argv[1] === 'prefix' ? '/opt/homebrew\n' : '', stderr: '' };
+    };
+    const result = await adoptHostAgentMbx({ runner, stepRunner, locate: located(NPM_BIN, 'npm') });
+    expect(result.ok).toBe(true);
+    expect(result.versionAfter).toBe('0.5.67');
+    expect(steps).toHaveLength(2);
+    expect(steps[0]).toEqual(['npm', 'prefix', '-g']);
+    expect(steps[1]?.slice(0, 5)).toEqual(['npm', 'install', '-g', '--prefix', '/opt/homebrew']);
+    expect(calls).toEqual([
+      ['version', '--json'],
+      ['--version'],
+      ['version', '--json'],
+      ['setup', '--yes'],
+      ['doctor', '--json'],
+    ]);
+    expect(result.doctor?.status).toBe('warn');
+    // AC4: nothing CLEO runs removes the agentmbx store, keys or registrations.
+    expect(calls.flat()).not.toContain('--uninstall');
+    expect(calls.flat()).not.toContain('takeover');
+  });
+
+  it('installs nothing on a host without agentmbx, and plans only on --dry-run', async () => {
+    const absent = await adoptHostAgentMbx({
+      runner: async () => ({ missing: true, exitCode: null, stdout: '', stderr: '' }),
+      stepRunner: async () => {
+        throw new Error('must not run');
+      },
+    });
+    expect(absent).toMatchObject({ ok: false, ran: [] });
+    const calls: string[][] = [];
+    const dry = await adoptHostAgentMbx({
+      dryRun: true,
+      runner: fakeRunner({ 'version --json': ok(versionDoc('0.5.67')) }, calls),
+    });
+    expect(dry.ran).toEqual([]);
+    expect(calls).toEqual([['version', '--json']]);
+  });
+
+  it('leaves an install above the tested range alone and reports success', async () => {
+    const result = await adoptHostAgentMbx({
+      runner: fakeRunner({ 'version --json': ok(versionDoc('0.6.1')) }, []),
+      stepRunner: async () => {
+        throw new Error('must not run');
+      },
+    });
+    expect(result).toMatchObject({ ok: true, ran: [], plan: { action: 'above-range' } });
+  });
+});
+
+describe('cleo doctor agentmbx check', () => {
+  it('embeds agentmbx doctor --json as reported and only displays its fixes', async () => {
+    const calls: string[][] = [];
+    const check = await checkAgentMbxHost(
+      fakeRunner(
+        { 'version --json': ok(versionDoc('0.5.67')), 'doctor --json': ok(DOCTOR_WARN, 2) },
+        calls,
+      ),
+    );
+    expect(check.status).toBe('warning');
+    expect(check.details?.['agentmbxDoctor']).toMatchObject({
+      schema: 'agentmbx.doctor/v1',
+      status: 'warn',
+    });
+    expect(check.message).toContain('statusline:claude');
+    expect(calls).toEqual([
+      ['version', '--json'],
+      ['doctor', '--json'],
+    ]);
+  });
+
+  it('reports an error when agentmbx doctor --json exits with no document', async () => {
+    const check = await checkAgentMbxHost(
+      fakeRunner({ 'version --json': ok(versionDoc('0.5.67')), 'doctor --json': ok('', 2) }, []),
+    );
+    expect(check.status).toBe('error');
+    expect(check.message).toContain('gave no agentmbx.doctor/v1 document');
+  });
+});
+
+describe('@cleocode/cleo package (AC4)', () => {
+  const pkg = JSON.parse(
+    readFileSync(fileURLToPath(new URL('../../../../cleo/package.json', import.meta.url)), 'utf8'),
+  ) as { scripts: Record<string, string> };
+
+  it('has no uninstall hook that could touch the agentmbx store', () => {
+    expect(Object.keys(pkg.scripts).filter((s) => /uninstall/.test(s))).toEqual([]);
+  });
+});

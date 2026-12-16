@@ -24,6 +24,8 @@ import { twinCollapseDoctorCheck } from '../doctor/twin-collapse.js';
 import { checkGitHooks, type HookCheckResult } from '../hooks.js';
 import { checkCaampBinary, checkGlobalInstructionDelivery, checkInjection } from '../injection.js';
 import { findActiveLogFile, resolveLoggerConfig } from '../logger.js';
+import type { MbxRunner } from '../orchestrate/agentmbx.js';
+import type { HostStepRunner } from '../orchestrate/agentmbx-host.js';
 import {
   getAgentsHome,
   getCleoHome,
@@ -1138,6 +1140,64 @@ export async function checkGoalRuntime(
 }
 
 /**
+ * The host's AgentMBX install (ADR-100 sections 2.1 and 2.2; D11258): found
+ * through `agentmbx version --json`, compared with CLEO's tested range, and
+ * its `agentmbx doctor --json` document embedded as reported in
+ * `details.agentmbxDoctor`. Read-only: it never edits mailbox state and never
+ * runs a check's `fix_command`. CLEO works without AgentMBX, so a host with
+ * none is informational (`ok`).
+ *
+ * @param runner - Process runner (tests); default the real agentmbx CLI,
+ *   absent when `CLEO_AGENTMBX_DISABLE=1`.
+ * @param stepRunner - Runs `npm prefix -g` (tests).
+ * @returns the `agentmbx` check
+ * @task T14980
+ */
+export async function checkAgentMbxHost(
+  runner?: MbxRunner,
+  stepRunner?: HostStepRunner,
+): Promise<DoctorCheck> {
+  const { planHostAgentMbxAdoption, probeAgentMbxHost, readAgentMbxDoctor, AGENTMBX_TESTED_RANGE } =
+    await import('../orchestrate/agentmbx-host.js');
+  const probe = await probeAgentMbxHost(runner);
+  const plan = await planHostAgentMbxAdoption(probe, stepRunner);
+  if (probe.state === 'absent') {
+    return { check: 'agentmbx', status: 'ok', message: plan.reason, details: { plan } };
+  }
+  const needsUpgrade = plan.action === 'upgrade' || plan.action === 'upgrade-manually';
+  const second =
+    plan.secondInstalls.length > 0
+      ? `; a second install was found at ${plan.secondInstalls.join(', ')}: keep one`
+      : '';
+  const doctor = probe.state === 'found' ? await readAgentMbxDoctor(runner) : null;
+  const report = doctor?.ok === true ? doctor.report : null;
+  const failing = (report?.checks ?? []).filter(
+    (c) => c.severity === 'warn' || c.severity === 'fail',
+  );
+  const doctorLine =
+    doctor === null
+      ? ''
+      : report === null
+        ? `; ${doctor.ok ? '' : doctor.warning}`
+        : `; agentmbx doctor: ${report.status}${failing.length > 0 ? ` (${failing.map((c) => `${c.id}${c.subject ? `:${c.subject}` : ''}`).join(', ')})` : ''}`;
+  // An exit with no agentmbx.doctor/v1 document is an error, never a warning.
+  const noDocument = doctor !== null && report === null;
+  const warn = needsUpgrade || second !== '' || (report !== null && report.status !== 'ok');
+  const fix = needsUpgrade
+    ? plan.action === 'upgrade'
+      ? 'cleo upgrade agentmbx'
+      : `upgrade agentmbx to ${AGENTMBX_TESTED_RANGE} where it was installed`
+    : failing.find((c) => c.fix !== undefined)?.fix;
+  return {
+    check: 'agentmbx',
+    status: noDocument ? 'error' : warn ? 'warning' : 'ok',
+    message: `${plan.reason}${second}${doctorLine}`,
+    details: { plan, agentmbxDoctor: report },
+    ...((warn || noDocument) && fix !== undefined ? { fix } : {}),
+  };
+}
+
+/**
  * Run adapter health checks for all discovered adapters and return doctor
  * check entries. Returns an empty array when no adapters are initialized
  * (adapters are optional — their absence is not an error).
@@ -1465,6 +1525,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(...(await checkHeavyCommandHooks(projectRoot)));
   // T13819: the optional CLEO Goal runtime (installed, version, update available).
   checks.push(await checkGoalRuntime(projectRoot));
+  // T14980: the host's one AgentMBX install and its doctor report (read-only).
+  checks.push(await checkAgentMbxHost());
 
   // Contributor project channel check (ADR-029)
   checks.push(checkContributorChannel(projectRoot));
