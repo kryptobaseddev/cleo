@@ -6,6 +6,8 @@ Accepted 2026-12-15. Co-authored with agentmbx-lead, who signed off on 2026-12-1
 
 Amended 2026-12-15 by owner decision D054 (agentmbx BRAIN; agentmbx-lead mbx 01M9XTDQRMYNQZ5KG5THNVRFB2, cleocode T14984). It replaces section 5 step 4 and adds the `LeadSeat` requirement to section 2.5.
 
+Further amended 2026-12-15 by agentmbx-lead (mbx 01M9Y41031D3DG4PGWAWXGA9GT, also recorded in T14935 notes): section 2.5 adds the opaque seat-epoch fields `kind`, `record` and `sig`.
+
 ## Date
 
 2026-12-15
@@ -82,6 +84,14 @@ expectedEpoch, next) }` (D054): the local agentmbx lease implements it first, an
 backend implements it second. So T14935 must give the project-lead lease a monotonic integer
 epoch and a compare-and-swap on the expected epoch: a write whose expected epoch is not the
 current one is refused, and every accepted takeover raises the epoch by one.
+
+Each seat epoch carries three opaque fields that Nexus stores as given and never interprets:
+`kind` (`owner`, `appointment` or `revoke`), `record` (the signed lead record, appointment or
+revocation, as JSON text) and `sig`. `compareAndSwap(key, expectedEpoch, { kind, record, sig })`
+stores the new head and moves the epoch in one atomic step. `read(key)` returns
+`{ epoch, holder, expiresAt, kind, record, sig }`. History stays readable through
+`at(key, epoch)`, so a host can check a stale writer against the epoch it held. Hosts verify the
+head offline against the owner and host keys; Nexus is never the authority for who holds the seat.
 
 **2.6 task/v1 to CLEO claims and leases** (agentmbx T794, `src/task-coord.ts`,
 `docs/design/TASK-COORDINATION.md`; cleocode T14981). CLEO is the ledger, so each task/v1 op
