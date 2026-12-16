@@ -773,3 +773,57 @@ describe('Git-native installation and recovery (T13349)', () => {
     );
   });
 });
+
+describe('task binding hooks (T14995)', () => {
+  let repo: string;
+  const env = {
+    ...process.env,
+    CLEO_BIN: path.join(os.tmpdir(), 'no-cleo-here'),
+    CLEO_NEXUS_AUTO_REINDEX: 'off',
+    CLEO_SESSION_ID: 'ses_hook',
+  };
+  const git = (...args: string[]): string =>
+    execFileSync('git', args, { cwd: repo, env, encoding: 'utf-8' }).trim();
+  const hook = (name: string, ...args: string[]): void => {
+    execFileSync(posixShell(), [path.join(repo, '.git', 'hooks', name), ...args], {
+      cwd: repo,
+      env,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+  };
+  const commitMessage = (subject: string): string => {
+    const file = path.join(repo, '.git', 'MSG.test');
+    fs.writeFileSync(file, `${subject}\n`);
+    hook('commit-msg', file);
+    return fs.readFileSync(file, 'utf8');
+  };
+
+  beforeEach(async () => {
+    repo = gitInit(path.join(tmpRoot, 'bind'));
+    await installCleoHooks(repo, { templatesDir: REPO_TEMPLATES_DIR });
+    git('commit', '-q', '--allow-empty', '--no-verify', '-m', 'T1: root');
+  });
+
+  it('post-checkout binds a new task branch with its session, once', () => {
+    git('checkout', '-q', '-b', 'task/T42-thing');
+    hook('post-checkout', '0'.repeat(40), git('rev-parse', 'HEAD'), '1');
+    expect(git('config', '--get', 'branch.task/T42-thing.cleoTask')).toBe('T42');
+    expect(git('config', '--get', 'branch.task/T42-thing.cleoSession')).toBe('ses_hook');
+    git('config', 'branch.task/T42-thing.cleoTask', 'T7');
+    hook('post-checkout', '0'.repeat(40), git('rev-parse', 'HEAD'), '1');
+    expect(git('config', '--get', 'branch.task/T42-thing.cleoTask')).toBe('T7');
+  });
+
+  it('commit-msg writes the bound task as a Cleo-Task trailer, through a rename', () => {
+    git('checkout', '-q', '-b', 'task/T42-thing');
+    expect(commitMessage('feat(T42): x')).toMatch(/^Cleo-Task: T42$/m);
+    git('config', 'branch.task/T42-thing.cleoTask', 'T42');
+    git('branch', '-m', 'task/T42-thing', 'task/T43-other');
+    expect(commitMessage('feat(T43): y')).toMatch(/^Cleo-Task: T42$/m);
+  });
+
+  it('commit-msg adds no trailer on a branch with no task', () => {
+    git('checkout', '-q', '-b', 'scratch');
+    expect(commitMessage('T1: z')).not.toMatch(/Cleo-Task:/);
+  });
+});

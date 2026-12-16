@@ -183,6 +183,17 @@ export type {
   BrainSubstrate,
   BrainSubstrateResult,
 } from './brain-graph.js';
+// === Branch / worktree / PR task bindings (T14995) ===
+export type {
+  BindingAuditResult,
+  BindingFinding,
+  BindingFindingKind,
+  BindingFindingSeverity,
+  BindingPrRole,
+  BindingRepair,
+  BindingTaskPrs,
+  BindingWorktree,
+} from './branch-binding.js';
 export type {
   AbsolutePathRules,
   AbsolutePathValidationResult,

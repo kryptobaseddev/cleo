@@ -45,6 +45,7 @@ import type {
   WorktreeSource,
 } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
+import { recordBranchBinding } from '@cleocode/worktree/branch-binding.js';
 import { getLogger } from '../logger.js';
 import { resolveOrCwd } from '../paths.js';
 import { appendWorktreeAuditEntry, resolveWorktreeAuditActor } from './audit.js';
@@ -143,6 +144,9 @@ export async function adoptWorktree(
   };
 
   const isNew = upsertSentinelEntry(projectRoot, entry, opts.sentinelIndexPath);
+  // T14995: an adopted task worktree's branch is bound like a created one.
+  if (taskId !== null && branch !== 'HEAD')
+    recordBranchBinding(worktreePath, branch, taskId, process.env['CLEO_SESSION_ID'] ?? null);
 
   // --- Audit log ---
   appendWorktreeAuditEntry(

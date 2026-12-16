@@ -467,6 +467,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       (await import('../commands/doctor-agentmbx.js')).doctorAgentMbxCommand as CommandDef,
   },
   {
+    name: 'bindings',
+    description:
+      'Check every branch, worktree and open PR against the task it is bound to: unbound, renamed, ',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/doctor-bindings.js')).doctorBindingsCommand as CommandDef,
+  },
+  {
     name: 'credentials',
     description:
       "Report project credentials still encrypted under the legacy path-bound key (moving the project would strand them), agent registry keys that are not recoverable, and a global config.json that group or others can read (it can hold provider keys). --fix re-keys project credentials to the project's identity in place, flags unrecoverable agent keys requires_reauth, and tightens the global config to 0600. Idempotent; never deletes. Unrecoverable credentials are listed with their re-entry command.",

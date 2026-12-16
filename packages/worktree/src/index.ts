@@ -41,6 +41,16 @@ export type {
   WorktreeKeepMarker,
   WorktreeListEntry,
 } from '@cleocode/contracts';
+export {
+  BRANCH_SESSION_CONFIG_KEY,
+  BRANCH_TASK_CONFIG_KEY,
+  type BranchBindingConfig,
+  type RecordBranchBindingResult,
+  readBranchBinding,
+  readBranchBindings,
+  recordBranchBinding,
+  setBranchTask,
+} from './branch-binding.js';
 export type { CopyPathsOptions } from './copy-on-write.js';
 export { copyPathsWithReflock } from './copy-on-write.js';
 export {
