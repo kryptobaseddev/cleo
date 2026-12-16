@@ -410,6 +410,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
         .doctorAcceptanceDriftCommand as CommandDef,
   },
   {
+    exportName: 'doctorAgentMbxCommand',
+    name: 'agentmbx',
+    description:
+      "Report the host's AgentMBX install against CLEO's tested range, with agentmbx doctor --json embedded as reported (read-only).",
+    load: async () =>
+      (await import('../commands/doctor-agentmbx.js')).doctorAgentMbxCommand as CommandDef,
+  },
+  {
     exportName: 'doctorCredentialsCommand',
     name: 'credentials',
     description:

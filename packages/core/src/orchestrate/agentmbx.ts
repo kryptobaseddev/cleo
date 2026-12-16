@@ -350,8 +350,13 @@ const disabledRunner: MbxRunner = async () => ({
   stderr: '',
 });
 
-/** The runner to use: the given one, else the real CLI (absent when `CLEO_AGENTMBX_DISABLE=1`). */
-function runnerOf(runner?: MbxRunner): MbxRunner {
+/**
+ * The runner to use: the given one, else the real CLI (absent when `CLEO_AGENTMBX_DISABLE=1`).
+ *
+ * @param runner - An injected runner, if any.
+ * @returns The runner.
+ */
+export function runnerOf(runner?: MbxRunner): MbxRunner {
   return runner ?? (process.env['CLEO_AGENTMBX_DISABLE'] === '1' ? disabledRunner : runAgentMbx);
 }
 

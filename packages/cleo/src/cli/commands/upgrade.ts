@@ -141,6 +141,40 @@ const workflowsSubcommand = defineCommand({
 });
 
 /**
+ * `cleo upgrade agentmbx` (T14980, ADR-100 section 2.2): adopt the host's one
+ * AgentMBX install. In CLEO's tested range it runs `agentmbx setup --yes`
+ * then reads `agentmbx doctor --json`; below the range an npm install is
+ * upgraded in place first. It never installs a second copy and never removes
+ * the agentmbx store, keys or registrations. `--dry-run` prints the plan.
+ * Exits 1 when a step failed or the install needs a manual upgrade.
+ *
+ * @task T14980
+ */
+const agentmbxSubcommand = defineCommand({
+  meta: {
+    name: 'agentmbx',
+    description:
+      "Adopt the host's AgentMBX: upgrade it in place when below CLEO's tested range, then agentmbx setup and doctor. Never installs a second copy.",
+  },
+  args: {
+    'dry-run': {
+      type: 'boolean',
+      description: 'Print the plan without running it.',
+      default: false,
+    },
+    json: { type: 'boolean', description: 'Output as JSON' },
+    human: { type: 'boolean', description: 'Force human-readable output' },
+    quiet: { type: 'boolean', description: 'Suppress non-essential output' },
+  },
+  async run({ args }) {
+    const { adoptHostAgentMbx } = await import('@cleocode/core/orchestrate/agentmbx-host');
+    const result = await adoptHostAgentMbx({ dryRun: args['dry-run'] === true });
+    cliOutput(result, { command: 'upgrade', operation: 'upgrade.agentmbx' });
+    if (!result.dryRun && !result.ok && result.plan.action !== 'absent') process.exitCode = 1;
+  },
+});
+
+/**
  * Upgrade command — unified project maintenance (storage migration, schema repair, structural fixes).
  */
 export const upgradeCommand = defineCommand({
@@ -151,6 +185,7 @@ export const upgradeCommand = defineCommand({
   },
   subCommands: {
     workflows: workflowsSubcommand,
+    agentmbx: agentmbxSubcommand,
   },
   args: {
     status: {
