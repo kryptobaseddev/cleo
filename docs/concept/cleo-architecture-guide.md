@@ -60,7 +60,9 @@ These run beside CLEO and talk to it through the CLI or a published contract:
   machines: one mailbox, one inbox, one history (D11176). Conduit is legacy and retiring under T13933: it still
   ships its own local SQLite, SSE and HTTP transports
   (`packages/core/src/conduit/factory.ts`) and is not yet a client over
-  AgentMBX. SignalDock is retired.
+  AgentMBX. SignalDock is retired. Which side owns what, the interfaces between
+  them and the build order are set by
+  [ADR-100: CLEO and AgentMBX joint architecture](../adr/adr-100-cleo-and-agentmbx-joint-architecture.md).
 - **Orca** launches workers in harness terminals, supervises them and relays
   their reports to the lead over AgentMBX (D11242, epic T14451).
 - **CLEO Goal** (`@cleocode/goal`, bin `cleo-goal`) is the one autonomous
