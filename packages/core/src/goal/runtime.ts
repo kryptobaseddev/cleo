@@ -302,17 +302,19 @@ export interface GoalInstallResult {
   readonly bin: string;
   /** `opencode`: the `cleo-goal install --project --json` reply. */
   readonly goal?: GoalRuntimeInstall;
-  /** `claude` / `codex`: the project Stop dispatcher outcome. */
+  /** `claude` / `codex`: the Stop dispatcher outcome. */
   readonly delivery?: HeavyHookDeliveryOutcome;
 }
 
 /**
  * Register CLEO Goal with one harness for this project. Writes only
- * project-level config, never `~/.claude`, `~/.codex` or `~/.config`.
+ * project-level config, never `~/.claude` or `~/.config`; Codex's Stop
+ * dispatcher goes to its user-global `$CODEX_HOME/hooks.json`, where Codex
+ * trusts it once per machine (T14999).
  *
  * - `opencode`: runs `cleo-goal install --project --json` in the project
  *   (`--dry-run` passes through: the bin reports the planned action, writes nothing).
- * - `claude` / `codex`: installs only the project Stop dispatcher (`cleo hook
+ * - `claude` / `codex`: installs only the Stop dispatcher (`cleo hook
  *   stop`, T13796), which runs the goal tick, whatever the heavy-command mode;
  *   no separate Stop hook and no `PreToolUse` hook.
  * - `hermes` / `kimi`: `E_NOT_IMPLEMENTED` until the pilot (T13822).

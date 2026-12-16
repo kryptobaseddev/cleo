@@ -3,10 +3,13 @@
  * uses (T13124).
  *
  * Coverage:
- *   - providers are independent: a stray `.codex` FILE (live in cleocode on
- *     2026-10-03, where `mkdirSync` threw EEXIST and aborted the Codex install)
- *     blocks Codex with a reason and remedy while Claude Code and opencode
- *     still install; a malformed settings file fails only its provider
+ *   - providers are independent: a stray `.codex` FILE where Codex's hooks
+ *     live (T13124 met it in a project; since T14999 the hooks live in
+ *     `$CODEX_HOME`) blocks Codex with a reason and remedy while Claude Code
+ *     and opencode still install; a malformed settings file fails only its provider
+ *   - Codex's hooks are user-global (T14999): installed once in
+ *     `$CODEX_HOME/hooks.json`, migrated out of project and worktree
+ *     `.codex/hooks.json` files (user entries and tracked files untouched)
  *   - providers not in use are skipped, Kimi is `unsupported` (global config
  *     only), the home directory is skipped, mode `off` removes everywhere
  *   - inspection: installed, outdated (other build, legacy location, present
@@ -37,7 +40,12 @@ import {
   probeHeavyHookCli,
   syncProjectHeavyCommandHooks,
 } from '../heavy-command-hook-delivery.js';
-import { heavyCommandHookEntry, OLDER_CLEO_MARKER_PREFIX } from '../heavy-command-hook-install.js';
+import {
+  heavyCommandHookEntry,
+  OLDER_CLEO_MARKER_PREFIX,
+  planCodexProjectHookMigration,
+  stopDispatchHookObject,
+} from '../heavy-command-hook-install.js';
 
 let dir: string;
 let project: string;
@@ -85,7 +93,8 @@ describe('syncProjectHeavyCommandHooks', () => {
     });
     expect(first.find((o) => o.provider === 'kimi')?.remedy).toMatch(/\[\[hooks\]\]/);
     expect(existsSync(join(project, '.claude', 'settings.local.json'))).toBe(true);
-    expect(existsSync(join(project, '.codex', 'hooks.json'))).toBe(true);
+    expect(existsSync(join(home, '.codex', 'hooks.json'))).toBe(true);
+    expect(existsSync(join(project, '.codex', 'hooks.json'))).toBe(false);
     expect(existsSync(join(project, '.opencode', 'plugins', 'cleo-heavy-command.js'))).toBe(true);
     const again = await syncProjectHeavyCommandHooks(project, 'rewrite', { env });
     expect(status(again)).toEqual({
@@ -102,7 +111,7 @@ describe('syncProjectHeavyCommandHooks', () => {
     const stop = (file: string) =>
       JSON.stringify(JSON.parse(readFileSync(file, 'utf-8')).hooks.Stop ?? []);
     const claude = join(project, '.claude', 'settings.local.json');
-    const codex = join(project, '.codex', 'hooks.json');
+    const codex = join(home, '.codex', 'hooks.json');
     expect(stop(claude)).toContain('cleo hook stop --provider claude-code');
     expect(stop(codex)).toContain('cleo hook stop --provider codex');
     // Ask-enforce runs inside the dispatcher; there is no separate Stop entry for it.
@@ -114,9 +123,10 @@ describe('syncProjectHeavyCommandHooks', () => {
       JSON.stringify(JSON.parse(readFileSync(file, 'utf-8')).hooks.SessionEnd ?? []);
     expect(sessionEnd(claude)).toContain('cleo hook session-end --provider claude-code');
     expect(sessionEnd(codex)).toBe('[]');
-    // Mode off removes Codex's dispatcher; Claude Code keeps its Stop and SessionEnd hooks.
+    // Mode off is per project: Codex's user-global dispatcher serves other projects and
+    // reads the mode at run time (T14999). Claude Code keeps its Stop and SessionEnd hooks.
     await syncProjectHeavyCommandHooks(project, 'off', { env });
-    expect(stop(codex)).not.toContain('cleo hook stop');
+    expect(stop(codex)).toContain('cleo hook stop --provider codex');
     expect(stop(claude)).toContain('cleo hook stop --provider claude-code');
     expect(sessionEnd(claude)).toContain('cleo hook session-end --provider claude-code');
   });
@@ -127,14 +137,15 @@ describe('syncProjectHeavyCommandHooks', () => {
     const hooks = (file: string) => JSON.parse(readFileSync(file, 'utf-8')).hooks;
     const claude = join(project, '.claude', 'settings.local.json');
     expect(JSON.stringify(hooks(claude).SubagentStart)).toContain('cleo hook subagent-start');
-    expect(hooks(join(project, '.codex', 'hooks.json')).SubagentStart).toBeUndefined();
+    expect(hooks(join(home, '.codex', 'hooks.json')).SubagentStart).toBeUndefined();
     await syncProjectHeavyCommandHooks(project, 'off', { env });
     expect(JSON.stringify(hooks(claude).SubagentStart ?? [])).not.toContain('subagent-start');
   });
 
-  it('a .codex FILE blocks only Codex, with the reason and remedy; the others install', async () => {
+  it('a ~/.codex FILE blocks only Codex, with the reason and remedy; the others install', async () => {
     useAll();
-    writeFileSync(join(project, '.codex'), '');
+    rmSync(join(home, '.codex'), { recursive: true });
+    writeFileSync(join(home, '.codex'), '');
     const outcomes = await syncProjectHeavyCommandHooks(project, 'rewrite', { env });
     expect(status(outcomes)).toMatchObject({
       'claude-code': 'installed',
@@ -147,7 +158,7 @@ describe('syncProjectHeavyCommandHooks', () => {
       /remove or rename .*\.codex.*cleo doctor heavy-command-hook --fix/,
     );
     // The file is left exactly as it was.
-    expect(readFileSync(join(project, '.codex'), 'utf-8')).toBe('');
+    expect(readFileSync(join(home, '.codex'), 'utf-8')).toBe('');
   });
 
   it('a malformed settings file fails only Claude Code and is left untouched', async () => {
@@ -189,17 +200,18 @@ describe('syncProjectHeavyCommandHooks', () => {
     expect(existsSync(join(home, '.claude', 'settings.local.json'))).toBe(false);
   });
 
-  it('mode off removes the hook from every provider, in use or not', async () => {
+  it("mode off removes the hook from every provider's project config, in use or not", async () => {
     useAll();
     await syncProjectHeavyCommandHooks(project, 'rewrite', { env });
-    rmSync(join(home, '.codex'), { recursive: true });
     const off = await syncProjectHeavyCommandHooks(project, 'off', { env });
     expect(status(off)).toEqual({
       'claude-code': 'removed',
-      codex: 'removed',
+      // Codex's hooks are user-global and read the mode at run time (T14999).
+      codex: 'unchanged',
       opencode: 'removed',
       kimi: 'unchanged',
     });
+    expect(existsSync(join(home, '.codex', 'hooks.json'))).toBe(true);
   });
 });
 
@@ -299,8 +311,7 @@ describe('inspectProjectHeavyCommandHooks', () => {
   });
 
   it('reports blocked and unreadable with the exact remedy', () => {
-    mkdirSync(join(home, '.codex'));
-    writeFileSync(join(project, '.codex'), '');
+    writeFileSync(join(home, '.codex'), '');
     const codex = inspectProjectHeavyCommandHooks(project, 'rewrite', { env }).find(
       (i) => i.provider === 'codex',
     );
@@ -326,6 +337,7 @@ describe('inspectProjectHeavyCommandHooks', () => {
     inspectProjectHeavyCommandHooks(project, 'rewrite', { env });
     expect(existsSync(join(project, '.claude', 'settings.local.json'))).toBe(false);
     expect(existsSync(join(project, '.codex'))).toBe(false);
+    expect(existsSync(join(home, '.codex', 'hooks.json'))).toBe(false);
   });
 });
 
@@ -389,7 +401,7 @@ describe('every hook file stays out of git (T13124, gh#1805)', () => {
       .filter((l) => l.startsWith('??'))
       .map((l) => l.slice(3));
 
-  it('excludes the Claude Code, Codex and opencode hook files it writes, and undoes it on off', async () => {
+  it('excludes the Claude Code and opencode hook files it writes, and undoes it on off', async () => {
     git('init', '-q');
     useAll();
     await syncProjectHeavyCommandHooks(project, 'rewrite', { env });
@@ -397,11 +409,12 @@ describe('every hook file stays out of git (T13124, gh#1805)', () => {
     const exclude = readFileSync(join(project, '.git', 'info', 'exclude'), 'utf-8');
     for (const line of [
       '/.claude/settings.local.json',
-      '/.codex/hooks.json',
       '/.opencode/plugins/cleo-heavy-command.js',
     ]) {
       expect(exclude.split('\n')).toContain(line);
     }
+    // Codex's hooks are user-global (T14999): no project file to exclude.
+    expect(exclude).not.toContain('/.codex/hooks.json');
     await syncProjectHeavyCommandHooks(project, 'off', { env });
     const after = readFileSync(join(project, '.git', 'info', 'exclude'), 'utf-8');
     expect(after).not.toMatch(/cleo-heavy-command\.js|\.codex\/hooks\.json|settings\.local\.json/);
@@ -470,188 +483,178 @@ describe('every hook file stays out of git (T13124, gh#1805)', () => {
     // Every machine-level signal gone: the hook files still count.
     rmSync(join(home, '.codex'), { recursive: true });
     rmSync(join(home, '.kimi'), { recursive: true });
-    for (const provider of ['claude-code', 'codex', 'opencode'] as const) {
+    for (const provider of ['claude-code', 'opencode'] as const) {
       expect(detectHeavyHookProvider(provider, project, env).detected, provider).toBe(true);
     }
     const off = await syncProjectHeavyCommandHooks(project, 'off', { env });
     expect(off.filter((o) => o.status === 'removed').map((o) => o.provider)).toEqual([
       'claude-code',
-      'codex',
       'opencode',
     ]);
   });
 });
 
-describe("Codex's hooks.json is a shared project config (review MED-3)", () => {
-  const git = (...args: string[]) =>
-    execFileSync('git', ['-C', project, ...args], { encoding: 'utf-8' });
-  const hooksFile = () => join(project, '.codex', 'hooks.json');
-  const teamHook = {
+describe("Codex's hooks are user-global; project files migrate (T14999)", () => {
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf-8' });
+  const commit = (cwd: string, message: string) =>
+    git(
+      cwd,
+      '-c',
+      'user.email=t@example.com',
+      '-c',
+      'user.name=t',
+      'commit',
+      '-qm',
+      message,
+      '--no-verify',
+    );
+  const projectHooks = (root = project) => join(root, '.codex', 'hooks.json');
+  const globalHooks = () => join(home, '.codex', 'hooks.json');
+  const read = (file: string) => JSON.parse(readFileSync(file, 'utf-8'));
+  const userHook = { matcher: 'Bash', hooks: [{ type: 'command', command: 'team-lint-hook' }] };
+  /** What an earlier build wrote to a project's .codex/hooks.json. */
+  const legacy = (extra: object[] = []) => ({
     hooks: {
-      PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'team-lint-hook' }] }],
+      PreToolUse: [...extra, heavyCommandHookEntry('codex')],
+      Stop: [{ hooks: [stopDispatchHookObject('codex')] }],
     },
-  };
-  const codex = async () =>
-    (await syncProjectHeavyCommandHooks(project, 'rewrite', { env, providers: ['codex'] }))[0];
+  });
+  const codex = async (mode: 'rewrite' | 'off' = 'rewrite') =>
+    (await syncProjectHeavyCommandHooks(project, mode, { env, providers: ['codex'] }))[0];
   const inspectCodex = () =>
     inspectProjectHeavyCommandHooks(project, 'rewrite', { env, providers: ['codex'] })[0];
 
   beforeEach(() => {
-    git('init', '-q');
+    git(project, 'init', '-q');
     mkdirSync(join(home, '.codex'));
-    mkdirSync(join(project, '.codex'));
   });
 
-  it('an untracked hooks.json with a team hook: needs consent (with the exact entry), untouched, never excluded', async () => {
-    const body = `${JSON.stringify(teamHook, null, 2)}\n`;
-    writeFileSync(hooksFile(), body);
-    const outcome = await codex();
-    expect(outcome?.status).toBe('needs-consent');
-    expect(outcome?.reason).toMatch(/is the project's own Codex hook config/);
-    expect(outcome?.remedy).toMatch(/add CLEO's PreToolUse entry \(the snippet\)/);
-    expect(JSON.parse(outcome?.snippet ?? 'null')).toEqual(heavyCommandHookEntry('codex'));
-    expect(readFileSync(hooksFile(), 'utf-8')).toBe(body);
-    expect(
-      existsSync(join(project, '.git', 'info', 'exclude'))
-        ? readFileSync(join(project, '.git', 'info', 'exclude'), 'utf-8')
-        : '',
-    ).not.toContain('.codex/hooks.json');
-    const inspected = inspectCodex();
-    expect(inspected?.state).toBe('needs-consent');
-    expect(inspected?.snippet).toBe(outcome?.snippet);
-  });
-
-  it("an empty hooks.json the user made is theirs too: needs consent, even in the briefing's no-git mode", async () => {
-    writeFileSync(hooksFile(), '{}\n');
-    expect((await codex())?.status).toBe('needs-consent');
-    expect(readFileSync(hooksFile(), 'utf-8')).toBe('{}\n');
-    const quick = inspectProjectHeavyCommandHooks(project, 'rewrite', {
-      env,
+  it('installs PreToolUse and Stop once in $CODEX_HOME/hooks.json, idempotently, beside user hooks', async () => {
+    const codexHome = join(dir, 'codex-home');
+    mkdirSync(codexHome);
+    writeFileSync(
+      join(codexHome, 'hooks.json'),
+      JSON.stringify({ hooks: { PreToolUse: [userHook] } }),
+    );
+    const withHome = { ...env, CODEX_HOME: codexHome };
+    const sync = async () =>
+      (
+        await syncProjectHeavyCommandHooks(project, 'rewrite', {
+          env: withHome,
+          providers: ['codex'],
+        })
+      )[0];
+    expect((await sync())?.status).toBe('installed');
+    expect((await sync())?.status).toBe('unchanged');
+    const config = read(join(codexHome, 'hooks.json'));
+    expect(config.hooks.PreToolUse).toEqual([userHook, heavyCommandHookEntry('codex')]);
+    expect(config.hooks.Stop).toEqual([{ hooks: [stopDispatchHookObject('codex')] }]);
+    expect(existsSync(globalHooks())).toBe(false);
+    expect(existsSync(projectHooks())).toBe(false);
+    // A duplicate copy collapses to one.
+    config.hooks.PreToolUse.push(heavyCommandHookEntry('codex'));
+    writeFileSync(join(codexHome, 'hooks.json'), JSON.stringify(config));
+    expect((await sync())?.status).toBe('updated');
+    expect(read(join(codexHome, 'hooks.json')).hooks.PreToolUse).toEqual([
+      userHook,
+      heavyCommandHookEntry('codex'),
+    ]);
+    const inspected = inspectProjectHeavyCommandHooks(project, 'rewrite', {
+      env: withHome,
       providers: ['codex'],
-      gitChecks: false,
     })[0];
-    expect(quick?.state).toBe('needs-consent');
+    expect(inspected?.state).toBe('installed');
   });
 
-  it('a CLEO-created, untracked hooks.json is refreshed and excluded', async () => {
-    rmSync(join(project, '.codex'), { recursive: true });
+  it('doctor reports a CLEO-written project file with the dry-run and fix commands; the fix deletes it and its exclude line', async () => {
+    mkdirSync(join(project, '.codex'));
+    writeFileSync(projectHooks(), JSON.stringify(legacy()));
+    writeFileSync(
+      join(project, '.git', 'info', 'exclude'),
+      '# cleo-hook: keep a per-machine heavy-command hook file out of git (T13124)\n/.codex/hooks.json\n',
+    );
+    const flagged = inspectCodex();
+    expect(flagged?.state).toBe('outdated');
+    expect(flagged?.detail).toContain(projectHooks());
+    expect(flagged?.remedy).toBe(
+      'preview with: cleo doctor heavy-command-hook --dry-run, then run: cleo doctor heavy-command-hook --fix',
+    );
+    expect(planCodexProjectHookMigration(project)).toEqual([
+      { path: projectHooks(), entries: 2, action: 'delete-file' },
+    ]);
+    // The plan is read-only.
+    expect(existsSync(projectHooks())).toBe(true);
     expect((await codex())?.status).toBe('installed');
-    expect(readFileSync(join(project, '.git', 'info', 'exclude'), 'utf-8')).toContain(
-      '/.codex/hooks.json',
+    expect(existsSync(projectHooks())).toBe(false);
+    expect(readFileSync(join(project, '.git', 'info', 'exclude'), 'utf-8')).not.toContain(
+      '.codex/hooks.json',
     );
-    expect((await codex())?.status).toBe('unchanged');
+    expect(inspectCodex()?.state).toBe('installed');
   });
 
-  it('a tracked hooks.json holding only CLEO hooks still needs consent, untouched', async () => {
-    rmSync(join(project, '.codex'), { recursive: true });
+  it("removes only CLEO's entries from a project file that also holds the user's", async () => {
+    mkdirSync(join(project, '.codex'));
+    writeFileSync(projectHooks(), JSON.stringify({ ...legacy([userHook]), model: 'x' }));
+    expect(planCodexProjectHookMigration(project)[0]?.action).toBe('remove-entries');
     await codex();
-    git('add', '-f', '.codex/hooks.json');
-    const before = readFileSync(hooksFile(), 'utf-8');
+    expect(read(projectHooks())).toEqual({ hooks: { PreToolUse: [userHook] }, model: 'x' });
+  });
+
+  it("a project file without CLEO's hooks is the user's: untouched, and Codex installs globally", async () => {
+    mkdirSync(join(project, '.codex'));
+    const body = `${JSON.stringify({ hooks: { PreToolUse: [userHook] } }, null, 2)}\n`;
+    writeFileSync(projectHooks(), body);
+    expect((await codex())?.status).toBe('installed');
+    expect(readFileSync(projectHooks(), 'utf-8')).toBe(body);
+    expect(inspectCodex()?.state).toBe('installed');
+  });
+
+  it('migrates the same file in every linked worktree of the repository', async () => {
+    writeFileSync(join(project, 'README.md'), 'x\n');
+    git(project, 'add', 'README.md');
+    commit(project, 'init');
+    const worktree = join(dir, 'wt');
+    git(project, 'worktree', 'add', '-q', '-b', 'wt', worktree);
+    mkdirSync(join(worktree, '.codex'));
+    writeFileSync(projectHooks(worktree), JSON.stringify(legacy()));
+    expect(planCodexProjectHookMigration(project).map((step) => step.path)).toEqual([
+      projectHooks(worktree),
+    ]);
+    expect(inspectCodex()?.detail).toContain(projectHooks(worktree));
+    await codex();
+    expect(existsSync(projectHooks(worktree))).toBe(false);
+    expect(planCodexProjectHookMigration(project)).toEqual([]);
+  });
+
+  it("a tracked project file holding CLEO's hooks is the team's: left untouched, reported with the team remedy", async () => {
+    mkdirSync(join(project, '.codex'));
+    writeFileSync(projectHooks(), JSON.stringify(legacy()));
+    git(project, 'add', '-f', '.codex/hooks.json');
+    commit(project, 'team adopted the hook');
+    const committed = readFileSync(projectHooks(), 'utf-8');
     const outcome = await codex();
     expect(outcome?.status).toBe('needs-consent');
-    expect(outcome?.reason).toMatch(/is tracked by git/);
-    expect(readFileSync(hooksFile(), 'utf-8')).toBe(before);
+    expect(outcome?.reason).toMatch(/is tracked by git and still holds CLEO's Codex hooks/);
+    expect(outcome?.remedy).toMatch(/in a team change/);
+    expect(readFileSync(projectHooks(), 'utf-8')).toBe(committed);
+    // The global install still happened.
+    expect(read(globalHooks()).hooks.PreToolUse).toEqual([heavyCommandHookEntry('codex')]);
+    const inspected = inspectCodex();
+    expect(inspected?.state).toBe('outdated');
+    expect(inspected?.remedy).toMatch(/in a team change/);
+    expect(git(project, 'status', '--porcelain', '--', '.codex/hooks.json')).toBe('');
   });
 
-  it.each([
-    ['empty', ''],
-    ['a newline', '\n'],
-  ])("a committed %s hooks.json is the team's: needs consent, never written (review MED-3a)", async (_name, body) => {
-    writeFileSync(hooksFile(), body);
-    git('add', '-f', '.codex/hooks.json');
-    git(
-      '-c',
-      'user.email=t@example.com',
-      '-c',
-      'user.name=t',
-      'commit',
-      '-qm',
-      'team',
-      '--no-verify',
-    );
-    const outcome = await codex();
-    expect(outcome?.status).toBe('needs-consent');
-    expect(readFileSync(hooksFile(), 'utf-8')).toBe(body);
-    expect(git('status', '--porcelain', '--', '.codex/hooks.json')).toBe('');
-  });
-
-  it("an untracked hooks.json that is not valid JSON is the user's: needs consent, untouched", async () => {
-    writeFileSync(hooksFile(), '{ broken');
-    expect((await codex())?.status).toBe('needs-consent');
-    expect(readFileSync(hooksFile(), 'utf-8')).toBe('{ broken');
-  });
-
-  it("mode off leaves CLEO's hook the team committed (review MED-3b)", async () => {
-    rmSync(join(project, '.codex'), { recursive: true });
+  it('mode off still migrates a project file and leaves the user-global hooks', async () => {
     await codex();
-    writeFileSync(join(project, '.git', 'info', 'exclude'), '');
-    git('add', '-f', '.codex/hooks.json');
-    git(
-      '-c',
-      'user.email=t@example.com',
-      '-c',
-      'user.name=t',
-      'commit',
-      '-qm',
-      'adopt cleo hook',
-      '--no-verify',
-    );
-    const committed = readFileSync(hooksFile(), 'utf-8');
-    const off = (
-      await syncProjectHeavyCommandHooks(project, 'off', { env, providers: ['codex'] })
-    )[0];
-    expect(off?.status).toBe('needs-consent');
-    expect(off?.remedy).toMatch(/team committed CLEO's hook/);
-    expect(readFileSync(hooksFile(), 'utf-8')).toBe(committed);
-    expect(git('status', '--porcelain', '--', '.codex/hooks.json')).toBe('');
-  });
-
-  it("a CLEO-created file that later holds the user's own hook stops being hidden (review MED-3c)", async () => {
-    rmSync(join(project, '.codex'), { recursive: true });
-    await codex();
-    const exclude = join(project, '.git', 'info', 'exclude');
-    expect(readFileSync(exclude, 'utf-8')).toContain('/.codex/hooks.json');
-    const withTeam = JSON.parse(readFileSync(hooksFile(), 'utf-8')) as typeof teamHook;
-    withTeam.hooks.PreToolUse.push(...teamHook.hooks.PreToolUse);
-    writeFileSync(hooksFile(), JSON.stringify(withTeam));
-    const flagged = inspectCodex();
-    expect(flagged?.state).toBe('outdated');
-    expect(flagged?.detail).toMatch(/info\/exclude line hides/);
-    expect((await codex())?.status).toBe('needs-consent');
-    expect(readFileSync(exclude, 'utf-8')).not.toContain('/.codex/hooks.json');
-    expect(git('status', '--porcelain', '--untracked-files=all')).toContain('.codex/hooks.json');
-  });
-
-  it("flags CLEO's hook left as an uncommitted change in a tracked hooks.json; off removes only CLEO's", async () => {
-    // The team's own formatting (4-space indent), which off must give back byte for byte.
-    const committedBytes = `${JSON.stringify(teamHook, null, 4)}\n`;
-    writeFileSync(hooksFile(), committedBytes);
-    git('add', '-f', '.codex/hooks.json');
-    git(
-      '-c',
-      'user.email=t@example.com',
-      '-c',
-      'user.name=t',
-      'commit',
-      '-qm',
-      'team hooks',
-      '--no-verify',
-    );
-    // An earlier hand install wrote CLEO's hook into the committed team file.
-    const withCleo = structuredClone(teamHook);
-    withCleo.hooks.PreToolUse.push(
-      heavyCommandHookEntry('codex') as (typeof teamHook.hooks.PreToolUse)[number],
-    );
-    writeFileSync(hooksFile(), JSON.stringify(withCleo));
-    const flagged = inspectCodex();
-    expect(flagged?.state).toBe('outdated');
-    expect(flagged?.detail).toMatch(
-      /an uncommitted change: one `git commit -a` ships it to the team/,
-    );
-    const off = await syncProjectHeavyCommandHooks(project, 'off', { env, providers: ['codex'] });
-    expect(off[0]?.status).toBe('removed');
-    // Back to HEAD's exact bytes (review LOW-3): no reformatting diff left behind.
-    expect(readFileSync(hooksFile(), 'utf-8')).toBe(committedBytes);
-    expect(git('status', '--porcelain', '--', '.codex/hooks.json')).toBe('');
+    mkdirSync(join(project, '.codex'));
+    writeFileSync(projectHooks(), JSON.stringify(legacy()));
+    expect((await codex('off'))?.status).toBe('removed');
+    expect(existsSync(projectHooks())).toBe(false);
+    expect(existsSync(globalHooks())).toBe(true);
+    expect(
+      inspectProjectHeavyCommandHooks(project, 'off', { env, providers: ['codex'] })[0]?.state,
+    ).toBe('disabled');
   });
 });

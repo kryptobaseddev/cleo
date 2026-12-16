@@ -23,6 +23,7 @@ import {
   heavyHookReportLines,
   inspectHeavyCommandHooks,
   loadHeavyHookDelivery,
+  planCodexHookMigrationFor,
 } from '../heavy-command-hook-delivery.js';
 
 let dir: string;
@@ -65,6 +66,15 @@ function fakeApi(
     probeHeavyHookCli: () => ({ state: 'current', path: '/bin/cleo', detail: 'd' }),
   };
 }
+
+describe('planCodexHookMigrationFor (T14999)', () => {
+  it('returns the adapters plan, or none from an adapters build without it', async () => {
+    const step = { path: '/p/.codex/hooks.json', entries: 2, action: 'delete-file' } as const;
+    const api = { ...fakeApi([], []), planCodexProjectHookMigration: () => [step] };
+    expect(await planCodexHookMigrationFor(project, { api })).toEqual([step]);
+    expect(await planCodexHookMigrationFor(project, { api: fakeApi([], []) })).toEqual([]);
+  });
+});
 
 describe('loadHeavyHookDelivery', () => {
   it('loads the adapters delivery module and installs through it', async () => {

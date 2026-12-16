@@ -21,6 +21,7 @@
  */
 
 import type {
+  CodexProjectHookMigration,
   HeavyCommandHookMode,
   HeavyHookCliProbe,
   HeavyHookDeliveryApi,
@@ -152,6 +153,24 @@ export async function probeHeavyHookCliFor(
   const { api: injected, ...delivery } = options;
   const api = injected ?? (await loadHeavyHookDelivery());
   return api.probeHeavyHookCli(projectRoot, delivery);
+}
+
+/**
+ * Read-only: the project `.codex/hooks.json` files (the project and its linked
+ * worktrees) still holding CLEO's Codex hooks, and what `--fix` would do to
+ * each when it moves them to the user-global `$CODEX_HOME/hooks.json`
+ * (T14999). Empty when the adapters build predates the migration.
+ *
+ * @param projectRoot - the project root.
+ * @param options - `api` replaces the run-time loaded adapters module.
+ * @throws only when the adapters module cannot be loaded.
+ */
+export async function planCodexHookMigrationFor(
+  projectRoot: string,
+  options: { readonly api?: HeavyHookDeliveryApi } = {},
+): Promise<readonly CodexProjectHookMigration[]> {
+  const api = options.api ?? (await loadHeavyHookDelivery());
+  return api.planCodexProjectHookMigration?.(projectRoot) ?? [];
 }
 
 /**

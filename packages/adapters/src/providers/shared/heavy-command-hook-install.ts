@@ -10,17 +10,22 @@
  *   `<project>/.claude/settings.local.json`: project-level but per machine,
  *   which fits a per-machine budget. When git does not ignore that file yet,
  *   a marked block in the repository's `info/exclude` keeps it out of git.
- * - Codex: the same hook in `<project>/.codex/hooks.json` (Codex asks the
- *   user to review and trust a new project hook in `/hooks` before it runs).
+ * - Codex: the same hook, with the Stop dispatcher, in the user-global
+ *   `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`, T14999). Codex
+ *   keys hook trust by that file's absolute path, so the user reviews and
+ *   trusts it once per machine in `/hooks`; a project `.codex/hooks.json`
+ *   is asked about again in every new checkout path. Hooks an earlier build
+ *   wrote to project files are migrated out.
  * - opencode: a `tool.execute.before` / `tool.execute.after` plugin at
  *   `<project>/.opencode/plugins/cleo-heavy-command.js`.
  * - Kimi: not installed. Kimi reads hooks only from the global
  *   `~/.kimi/config.toml` and cannot rewrite input; `cleo hook heavy-command
  *   --provider kimi` speaks its protocol for a manual `[[hooks]]` entry.
  *
- * Project-level only: CLEO never writes this hook into a user-global config,
- * and never into the home directory's provider configs. The hook command
- * decides cheaply before it starts `cleo` (a tool name must appear as a whole
+ * Project-level otherwise: Codex's file is the one user-global config CLEO
+ * writes, and only its own hook objects in it; the hooks find the project
+ * from the working directory at run time and do nothing outside a CLEO
+ * project. The hook command decides cheaply before it starts `cleo` (a tool name must appear as a whole
  * word), guards against a missing or older `cleo`, and always exits 0. Only
  * CLEO's own hook object is ever added, replaced or removed: a user hook that
  * shares its matcher group stays. Mode `off` removes it again.
@@ -43,7 +48,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { updateJsonConfigFile } from '@cleocode/caamp';
-import type { HeavyCommandHookMode } from '@cleocode/contracts';
+import type { CodexProjectHookMigration, HeavyCommandHookMode } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
 import { appendHookEntry, CLEO_HOOK_MARKER, hookMap, isPlainObject } from './hook-config.js';
 
@@ -862,19 +867,16 @@ export function unexcludeLocalSettingsFromGit(projectDir: string): boolean {
 }
 
 /**
- * A hook config CLEO will not add its per-machine hook to, because it is the
- * project's own: Codex's `.codex/hooks.json` is committable, unlike Claude
- * Code's `settings.local.json`. Writing there would put a per-machine hook
- * into a team file, and excluding it would hide the team's file from git.
- * Nothing is written; the delivery reports `needs-consent` with the entry to
- * add by hand.
+ * A project `.codex/hooks.json` CLEO will not edit: git tracks it, so it is
+ * the team's file, and CLEO's Codex hooks left in it are a team change to
+ * remove. Nothing is written; the delivery reports `needs-consent`.
  */
 export class HeavyHookSharedConfigError extends Error {
-  /** The project's own config file. */
+  /** The project's own config file(s). */
   readonly path: string;
 
   /**
-   * @param path - the config file.
+   * @param path - the config file(s).
    * @param why - what makes it the project's own.
    */
   constructor(path: string, why: string) {
@@ -885,222 +887,209 @@ export class HeavyHookSharedConfigError extends Error {
 }
 
 /**
- * Whether a parsed hooks config is one CLEO created: nothing but a `hooks`
- * map whose every hook object is CLEO's own (`# cleo-hook`), with at least
- * one. An empty `{}` is the user's, not CLEO's.
+ * Codex's user-global hook config, `$CODEX_HOME/hooks.json` (default
+ * `~/.codex/hooks.json`). Codex keys hook trust by the absolute path of the
+ * file that declares a hook, so a hook in a project `.codex/hooks.json` is
+ * asked about again in every new checkout path and an unattended worker never
+ * becomes ready. CLEO's Codex hooks live here instead, trusted once per
+ * machine, and decide per project at run time (T14999).
+ *
+ * @param env - environment (`CODEX_HOME`, `HOME`).
+ * @returns the absolute path.
  */
-function cleoCreatedConfig(config: unknown): boolean {
+export function codexGlobalHooksPath(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  return join(env.CODEX_HOME || join(env.HOME || homedir(), '.codex'), 'hooks.json');
+}
+
+/**
+ * Install or refresh CLEO's Codex `PreToolUse` heavy-command hook and its Stop
+ * dispatcher in {@link codexGlobalHooksPath}, once and idempotently: a stale
+ * copy is replaced in place, duplicates collapse, user hooks stay (T14999).
+ *
+ * @param env - environment (`CODEX_HOME`, `HOME`).
+ * @returns what changed in the global file.
+ */
+export async function syncCodexGlobalHooks(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<HeavyHookSyncResult> {
+  const file = codexGlobalHooksPath(env);
+  const heavy = await syncJsonHeavyCommandHook(file, 'codex', 'rewrite');
+  const stop = await syncJsonStopDispatchHook(file, 'codex', true);
+  return heavy !== 'unchanged' ? heavy : stop;
+}
+
+/** CLEO's Codex hook objects: heavy-command, the Stop dispatcher and the Stop hooks it folded in. */
+function isCodexCleoHook(hook: unknown): boolean {
+  return isHeavyHookObject(hook) || isStopDispatchHookObject(hook) || isFoldedStopHook(hook);
+}
+
+/** The events CLEO's Codex hooks sit on. */
+const CODEX_CLEO_EVENTS = ['PreToolUse', 'Stop'] as const;
+
+/** Every hook object of a parsed config's matcher groups (a malformed shape yields none). */
+function hookObjects(config: unknown, events?: readonly string[]): unknown[] {
+  if (!isPlainObject(config) || !isPlainObject(config.hooks)) return [];
+  const hooks = config.hooks;
+  return Object.entries(hooks)
+    .filter(([event]) => events === undefined || events.includes(event))
+    .flatMap(([, groups]) => (Array.isArray(groups) ? groups : []))
+    .flatMap((group) => (isPlainObject(group) && Array.isArray(group.hooks) ? group.hooks : []));
+}
+
+/** Whether a parsed config holds nothing but CLEO's Codex hook objects (so CLEO created it). */
+function onlyCodexCleoHooks(config: unknown): boolean {
   if (!isPlainObject(config) || Object.keys(config).some((k) => k !== 'hooks')) return false;
   if (!isPlainObject(config.hooks)) return false;
-  let mine = 0;
   for (const groups of Object.values(config.hooks)) {
     if (!Array.isArray(groups)) return false;
     for (const group of groups) {
       if (!isPlainObject(group) || !Array.isArray(group.hooks)) return false;
-      for (const hook of group.hooks) {
-        if (
-          !isPlainObject(hook) ||
-          typeof hook.command !== 'string' ||
-          !hook.command.includes(CLEO_HOOK_MARKER)
-        ) {
-          return false;
-        }
-        mine++;
-      }
+      if (!group.hooks.every(isCodexCleoHook)) return false;
     }
   }
-  return mine > 0;
+  return hookObjects(config).length > 0;
 }
 
 /**
- * Why Codex's `.codex/hooks.json` in `projectDir` is the project's own config
- * that CLEO must not write or hide, or `null` when CLEO may: the file is
- * absent, or is one CLEO created and git does not track (review MED-3). An
- * unreadable file is left to the sync, which refuses it.
- *
- * @param projectDir - the project root.
- * @param checkGit - also ask git whether the file is tracked (one spawn);
- *   `false` reads the file only (the session briefing).
+ * The checkouts an earlier build may have written `.codex/hooks.json` into:
+ * the project and, with git, the same project directory in every linked
+ * worktree of its repository.
  */
-export function codexHooksSharedReason(projectDir: string, checkGit = true): string | null {
-  const file = join(projectDir, CODEX_HOOKS_FILE);
-  // Tracking first: a committed file is the team's whatever it holds, even
-  // empty (review MED-3a).
-  if (
-    checkGit &&
-    gitOutput(projectDir, ['ls-files', '--error-unmatch', CODEX_HOOKS_FILE]) !== null
-  ) {
-    return 'is tracked by git (a shared team config)';
+function codexCheckouts(projectDir: string, checkGit: boolean): string[] {
+  const dirs = [resolve(projectDir)];
+  if (!checkGit) return dirs;
+  // Git prints resolved paths; compare them resolved so a symlinked spelling is one checkout.
+  const seen = new Set([canonical(projectDir)]);
+  const prefix = gitOutput(projectDir, ['rev-parse', '--show-prefix']) ?? '';
+  const list = gitOutput(projectDir, ['worktree', 'list', '--porcelain']) ?? '';
+  for (const line of list.split('\n')) {
+    if (!line.startsWith('worktree ')) continue;
+    const dir = resolve(line.slice('worktree '.length), prefix);
+    if (seen.has(canonical(dir)) || !existsSync(dir)) continue;
+    seen.add(canonical(dir));
+    dirs.push(dir);
   }
-  if (!existsSync(file)) return null;
-  let config: unknown;
+  return dirs;
+}
+
+/** Parse a JSON file, or `undefined` when it is missing or not valid JSON. */
+function readJson(path: string): unknown {
   try {
-    config = JSON.parse(readFileSync(file, 'utf-8'));
+    return JSON.parse(readFileSync(path, 'utf-8'));
   } catch {
-    // Empty or not valid JSON: CLEO never writes such a file, so it is the user's.
-    return "is the project's own Codex hook config (empty or not valid JSON)";
+    return undefined;
   }
-  return cleoCreatedConfig(config) ? null : "is the project's own Codex hook config";
 }
 
 /**
- * Whether the committed (`HEAD`) version of Codex's `.codex/hooks.json` holds
- * CLEO's hook: the team adopted it, so mode `off` on one machine must not
- * remove it from the tracked file (review MED-3b).
+ * Read-only: every project `.codex/hooks.json` (the project and its linked
+ * worktrees) still holding CLEO's Codex hooks from before they moved to the
+ * user-global file (T14999), and what the migration does to each. A file
+ * without CLEO's hooks, or that is not valid JSON, is not listed.
  *
  * @param projectDir - the project root.
+ * @param checkGit - list linked worktrees and ask git which files it tracks;
+ *   `false` reads the project's own file only (the session briefing).
+ * @returns one step per file, in checkout order.
  */
-export function committedCodexHookHoldsCleo(projectDir: string): boolean {
-  const committed = gitOutput(projectDir, ['show', `HEAD:./${CODEX_HOOKS_FILE}`]);
-  if (committed === null || committed === '') return false;
-  try {
-    const config: unknown = JSON.parse(committed);
-    if (!isPlainObject(config)) return false;
-    const groups = isPlainObject(config.hooks) ? config.hooks.PreToolUse : undefined;
-    return (
-      Array.isArray(groups) &&
-      groups.some(
-        (g) => isPlainObject(g) && Array.isArray(g.hooks) && g.hooks.some(isHeavyHookObject),
-      )
-    );
-  } catch {
-    return false;
+export function planCodexProjectHookMigration(
+  projectDir: string,
+  checkGit = true,
+): readonly CodexProjectHookMigration[] {
+  const steps: CodexProjectHookMigration[] = [];
+  for (const checkout of codexCheckouts(projectDir, checkGit)) {
+    const path = join(checkout, CODEX_HOOKS_FILE);
+    const config = readJson(path);
+    const entries = hookObjects(config, CODEX_CLEO_EVENTS).filter(isCodexCleoHook).length;
+    if (entries === 0) continue;
+    const tracked =
+      checkGit && gitOutput(checkout, ['ls-files', '--error-unmatch', CODEX_HOOKS_FILE]) !== null;
+    steps.push({
+      path,
+      entries,
+      action: tracked
+        ? 'keep-tracked'
+        : onlyCodexCleoHooks(config)
+          ? 'delete-file'
+          : 'remove-entries',
+    });
   }
-}
-
-/** Structural equality of two parsed JSON values (key order ignored). */
-function jsonEqual(a: unknown, b: unknown): boolean {
-  if (Array.isArray(a) || Array.isArray(b)) {
-    return (
-      Array.isArray(a) &&
-      Array.isArray(b) &&
-      a.length === b.length &&
-      a.every((v, i) => jsonEqual(v, b[i]))
-    );
-  }
-  if (isPlainObject(a) && isPlainObject(b)) {
-    const keys = Object.keys(a);
-    return (
-      keys.length === Object.keys(b).length &&
-      keys.every((k) => Object.hasOwn(b, k) && jsonEqual(a[k], b[k]))
-    );
-  }
-  return a === b;
+  return steps;
 }
 
 /**
- * Mode `off` on a TRACKED `hooks.json` whose only change from `HEAD` is
- * CLEO's hook: write `HEAD`'s exact bytes back, so the file returns to its
- * committed state instead of being re-serialised with CLEO's formatting
- * (review LOW-3). Returns whether it did.
+ * Move CLEO's Codex hooks out of project `.codex/hooks.json` files (the
+ * project and its linked worktrees): a file holding nothing else is deleted
+ * with CLEO's `info/exclude` line, otherwise only CLEO's hook objects go and
+ * user entries stay. A file git tracks is left as it is (a team change).
  *
  * @param projectDir - the project root.
+ * @returns the plan it carried out ({@link planCodexProjectHookMigration}).
  */
-export function restoreCommittedCodexHooks(projectDir: string): boolean {
-  if (gitOutput(projectDir, ['ls-files', '--error-unmatch', CODEX_HOOKS_FILE]) === null)
-    return false;
-  const file = join(projectDir, CODEX_HOOKS_FILE);
-  let committed: string;
-  let working: unknown;
-  try {
-    committed = execFileSync(
-      'git',
-      ['-C', projectDir, 'show', `HEAD:./${CODEX_HOOKS_FILE}`],
-      boundedExecOptions({
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 5000,
-      }),
-    );
-    working = JSON.parse(readFileSync(file, 'utf-8'));
-  } catch {
-    return false;
+export async function migrateProjectCodexHooks(
+  projectDir: string,
+): Promise<readonly CodexProjectHookMigration[]> {
+  const plan = planCodexProjectHookMigration(projectDir);
+  for (const step of plan) {
+    if (step.action === 'keep-tracked') continue;
+    // Re-read: the file may have gained a user entry since the plan.
+    if (step.action === 'delete-file' && onlyCodexCleoHooks(readJson(step.path))) {
+      rmSync(step.path, { force: true });
+      unexcludeHookFileFromGit(dirname(dirname(step.path)), CODEX_HOOKS_FILE);
+      continue;
+    }
+    await updateJsonConfigFile(step.path, (config) => {
+      const hooks = hookMap(config);
+      let changed = false;
+      for (const event of CODEX_CLEO_EVENTS) {
+        const groups = hooks[event];
+        if (!Array.isArray(groups)) continue;
+        if (placeHeavyHook(hooks, null, event, isCodexCleoHook).changed) changed = true;
+        const left = hooks[event];
+        if (Array.isArray(left) && left.length === 0) delete hooks[event];
+      }
+      return changed;
+    });
   }
-  if (!isPlainObject(working)) return false;
-  const hooks = hookMap(working);
-  if (!placeHeavyHook(hooks, null).changed) return false;
-  try {
-    if (!jsonEqual(working, JSON.parse(committed))) return false;
-  } catch {
-    return false;
-  }
-  writeFileSync(file, committed);
-  return true;
+  return plan;
 }
 
-/**
- * Whether CLEO's own marked `info/exclude` block names this project file
- * (it hides the file from git).
- *
- * @param projectDir - the project root.
- * @param relPath - the file, relative to the project (forward slashes).
- */
-export function excludedByCleo(projectDir: string, relPath: string): boolean {
-  const exclude = excludeFile(projectDir);
-  if (exclude === null || !existsSync(exclude)) return false;
-  const lines = readFileSync(exclude, 'utf-8').split('\n');
-  const at = lines.indexOf(excludeLine(projectDir, relPath));
-  const above = lines[at - 1];
-  return at >= 1 && (above === LOCAL_SETTINGS_EXCLUDE_MARKER || above === HOOK_FILE_EXCLUDE_MARKER);
-}
+/** Why a tracked project `.codex/hooks.json` with CLEO's hooks is left alone. */
+const CODEX_TRACKED_REASON =
+  "is tracked by git and still holds CLEO's Codex hooks, which Codex asks to trust again in every checkout path";
 
 /**
- * The exact `PreToolUse` entry to add to Codex's `.codex/hooks.json` by hand,
- * for a project whose own config CLEO does not write (`needs-consent`).
- */
-export function codexHookSnippet(): string {
-  return JSON.stringify(heavyCommandHookEntry('codex'));
-}
-
-/**
- * Whether git tracks a project file and it has uncommitted changes.
- *
- * @param projectDir - the project root.
- * @param relPath - the file, relative to the project (forward slashes).
- */
-export function trackedFileModified(projectDir: string, relPath: string): boolean {
-  if (gitOutput(projectDir, ['ls-files', '--error-unmatch', relPath]) === null) return false;
-  return (gitOutput(projectDir, ['diff', '--name-only', 'HEAD', '--', relPath]) ?? '') !== '';
-}
-
-/**
- * Codex: sync the hook in `<project>/.codex/hooks.json` and keep that file out
- * of git (T13124), as {@link syncClaudeCodeHeavyCommandHook} does for Claude
- * Code's settings. A shared `hooks.json` (tracked, or holding hooks that are
- * not CLEO's) is never written: {@link HeavyHookSharedConfigError}. Mode `off`
- * still removes CLEO's own hook object from it.
+ * Codex: install CLEO's hooks in the user-global {@link codexGlobalHooksPath}
+ * (mode `off` leaves them: they serve every project and read the mode at run
+ * time), then migrate CLEO's hooks out of project `.codex/hooks.json` files
+ * (T14999).
  *
  * @param projectDir - the project root.
  * @param mode - the resolved hook mode.
- * @returns what changed in `hooks.json`.
- * @throws {HeavyHookSharedConfigError} when `hooks.json` is shared.
+ * @param env - environment (`CODEX_HOME`, `HOME`).
+ * @returns what changed: the global file's result, else `updated`/`removed`
+ *   when only project files were migrated.
+ * @throws {HeavyHookSharedConfigError} when a tracked project file still holds
+ *   CLEO's hooks (the global install has already happened).
  */
 export async function syncCodexHeavyCommandHook(
   projectDir: string,
   mode: HeavyCommandHookMode,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<HeavyHookSyncResult> {
-  const file = join(projectDir, CODEX_HOOKS_FILE);
-  if (mode !== 'off') {
-    const shared = codexHooksSharedReason(projectDir);
-    if (shared !== null) {
-      // A file CLEO once created and excluded is now the user's: stop hiding
-      // it from git (review MED-3c). Only CLEO's own marked block goes.
-      unexcludeHookFileFromGit(projectDir, CODEX_HOOKS_FILE);
-      throw new HeavyHookSharedConfigError(file, shared);
-    }
-  } else if (committedCodexHookHoldsCleo(projectDir)) {
+  const result = mode === 'off' ? 'unchanged' : await syncCodexGlobalHooks(env);
+  const steps = await migrateProjectCodexHooks(projectDir);
+  const tracked = steps.filter((step) => step.action === 'keep-tracked');
+  if (tracked.length > 0) {
     throw new HeavyHookSharedConfigError(
-      file,
-      "holds CLEO's hook as the team committed it (removing it is a team change)",
+      tracked.map((step) => step.path).join(', '),
+      CODEX_TRACKED_REASON,
     );
-  } else if (restoreCommittedCodexHooks(projectDir)) {
-    unexcludeHookFileFromGit(projectDir, CODEX_HOOKS_FILE);
-    return 'removed';
   }
-  const result = await syncJsonHeavyCommandHook(file, 'codex', mode);
-  if (mode === 'off') unexcludeHookFileFromGit(projectDir, CODEX_HOOKS_FILE);
-  else excludeHookFileFromGit(projectDir, CODEX_HOOKS_FILE);
-  return result;
+  if (result !== 'unchanged' || steps.length === 0) return result;
+  return mode === 'off' ? 'removed' : 'updated';
 }
 
 /**
