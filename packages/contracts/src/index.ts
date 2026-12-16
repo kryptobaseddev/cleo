@@ -2529,6 +2529,8 @@ export type {
   ResumeCoverage,
   ResumeEpicRollup,
   ResumeEvidence,
+  ResumeGitBranch,
+  ResumeGitState,
   ResumeMergeQueue,
   ResumeOwnerItem,
   ResumePr,

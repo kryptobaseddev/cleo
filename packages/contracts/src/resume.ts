@@ -76,10 +76,53 @@ export interface ResumeBranch {
   worktreePath: string;
 }
 
+/** One local or remote-tracking ref, repeated for each checkout, or a detached worktree. */
+export interface ResumeGitBranch {
+  /** Full Git ref, null for detached HEAD. */
+  ref: string | null;
+  /** Branch without remote prefix, null for detached HEAD. */
+  branch: string | null;
+  /** Commit at this ref or checkout. */
+  head: string | null;
+  /** Checkout path, null for a branch without a checkout. */
+  worktreePath: string | null;
+  /** Changed and untracked files, null without a readable checkout. */
+  dirtyFiles: number | null;
+  /** Task identified by the registry, branch or checkout directory. */
+  taskId: string | null;
+  /** Active session with a live claim on the bound task. */
+  ownerLive: boolean;
+  /** Origin tracking ref used for comparison, falling back to origin's default branch. */
+  comparisonRef: string | null;
+  /** Commits unique to this local head. */
+  ahead: number | null;
+  /** Commits unique to the comparison ref. */
+  behind: number | null;
+  /** Open PRs sourced from this branch, with verdicts on the GitHub head. */
+  prs: Pick<ResumePr, 'number' | 'headSha' | 'review'>[];
+}
+
+/** Git state independent of the task page and session history. */
+export interface ResumeGitState {
+  /** All branches and checkouts, including remote-only refs. */
+  branches: ResumeGitBranch[];
+  /** Anomalies keyed by ref, task, checkout or PR. */
+  anomalies: (
+    | { kind: 'unbound-branch' | 'merged-undeleted'; ref: string }
+    | { kind: 'multi-branch-task'; taskId: string; branches: string[] }
+    | { kind: 'ownerless-dirty-worktree'; path: string }
+    | { kind: 'closes-mismatch'; pr: number; taskId: string; closes: string[] }
+  )[];
+}
+
 /** An open PR as the merge train judges it (dry run). */
 export interface ResumePr {
   /** PR number. */
   number: number;
+  /** Same-repository source branch, when reported by GitHub. */
+  headRef?: string;
+  /** Tasks named by Closes alone, excluding Refs. */
+  closes?: string[];
   /** Head commit judged. */
   headSha: string;
   /** Review state on that head (`ready` or `gaps: ...`); null when not judged. */
@@ -342,6 +385,8 @@ export interface ResumeBoard {
   tasks: { coverage: ResumeCoverage; items: ResumeTask[] };
   /** Epic rollups, most open work first, paged. */
   epics: { coverage: ResumeCoverage; items: ResumeEpicRollup[] };
+  /** Project-wide Git inventory, null when Git was unavailable. */
+  git: ResumeGitState | null;
   /** Open PRs with heads, review and CI state. */
   mergeQueue: ResumeMergeQueue;
   /** Open owner questions. */

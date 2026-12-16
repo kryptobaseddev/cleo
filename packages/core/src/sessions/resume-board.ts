@@ -531,18 +531,6 @@ async function guarded<T>(
   }
 }
 
-/** Local worktree branches by the task they name. */
-async function readBranches(projectRoot: string): Promise<Map<string, ResumeBranch>> {
-  const { enumerateWorktrees, taskIdFromBranch } = await import('../worktree/list.js');
-  const branches = new Map<string, ResumeBranch>();
-  for (const entry of enumerateWorktrees(projectRoot)) {
-    const taskId = taskIdFromBranch(entry.branch);
-    if (taskId)
-      branches.set(taskId, { branch: entry.branch, head: entry.head, worktreePath: entry.path });
-  }
-  return branches;
-}
-
 /**
  * The merge queue as a dry-run merge train judges it: each open PR's head,
  * review state and CI state, and the tasks its body names. Writes nothing.
@@ -554,12 +542,22 @@ export async function readMergeQueue(projectRoot: string): Promise<ResumeMergeQu
   const { defaultMergeTrainDeps, runMergeTrain } = await import('../tasks/merge-train.js');
   const { parseMergeDirectives } = await import('../tasks/merge-close.js');
   const deps = await defaultMergeTrainDeps(projectRoot);
-  const bodies = new Map<number, string>();
+  const sources = new Map<
+    number,
+    Pick<ResumeMergeQueue['prs'][number], 'tasks' | 'closes' | 'headRef'>
+  >();
   const github = {
     ...deps.github,
     async openPrs() {
       const prs = await deps.github.openPrs();
-      for (const pr of prs) bodies.set(pr.number, pr.body);
+      for (const pr of prs) {
+        const { directives } = parseMergeDirectives(pr.body);
+        sources.set(pr.number, {
+          ...(pr.headRef ? { headRef: pr.headRef } : {}),
+          tasks: directives.map((d) => d.taskId),
+          closes: directives.filter((d) => d.kind === 'closes').map((d) => d.taskId),
+        });
+      }
       return prs;
     },
   };
@@ -575,9 +573,7 @@ export async function readMergeQueue(projectRoot: string): Promise<ResumeMergeQu
       review: decision.review ?? null,
       action: decision.action,
       reason: decision.reason,
-      tasks: parseMergeDirectives(bodies.get(decision.prNumber) ?? '').directives.map(
-        (d) => d.taskId,
-      ),
+      ...(sources.get(decision.prNumber) ?? { tasks: [] }),
     })),
   };
 }
@@ -727,13 +723,9 @@ export async function computeResumeBoard(
   const decisionOf = new Map(
     owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
   );
-  const [branches, mergeQueue, backgroundJobs, continuity, linked] = await Promise.all([
-    guarded(
-      warnings,
-      'worktrees',
-      () => readBranches(projectRoot),
-      new Map<string, ResumeBranch>(),
-    ),
+  const { readResumeGit, attachResumePrs } = await import('./resume-git.js');
+  const [git, mergeQueue, backgroundJobs, continuity, linked] = await Promise.all([
+    guarded(warnings, 'worktrees', () => readResumeGit(projectRoot, db, now, warnings), null),
     options.prs !== false
       ? guarded<ResumeMergeQueue>(
           warnings,
@@ -760,6 +752,13 @@ export async function computeResumeBoard(
       [],
     ),
   ]);
+  const branches = new Map<string, ResumeBranch>();
+  if (git) {
+    attachResumePrs(git, mergeQueue);
+    for (const { taskId, branch, head, worktreePath } of git.branches) {
+      if (taskId && branch && worktreePath) branches.set(taskId, { branch, head, worktreePath });
+    }
+  }
   // T14958: every workstream's newest handoff, so one ended worker never hides the rest.
   const projectHandoff = await guarded<ProjectHandoff>(
     warnings,
@@ -824,6 +823,7 @@ export async function computeResumeBoard(
     summary,
     tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit), items },
     epics: await rollupEpics(db, accessor, now, RESUME_DEFAULT_LIMIT),
+    git,
     mergeQueue,
     ownerInput: owner,
     backgroundJobs,

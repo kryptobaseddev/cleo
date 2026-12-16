@@ -6,6 +6,7 @@
  * @task T14919
  */
 
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -192,6 +193,77 @@ afterEach(async () => {
   const { closeAllDatabases } = await import('../../store/sqlite.js');
   await closeAllDatabases().catch(() => undefined);
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+});
+
+it('recovers all Git refs and five anomalies on a cold one-task page (T14994)', async () => {
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      input: '',
+    }).trim();
+  git('init', '-b', 'task/T9002');
+  await writeFile(join(root, '.gitignore'), '.cleo/\n');
+  git('add', '.gitignore');
+  git('commit', '--no-gpg-sign', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  const commit = (...parents: string[]) =>
+    git('commit-tree', 'HEAD^{tree}', ...parents.flatMap((p) => ['-p', p]), '-m', 'fixture');
+  const merged = commit(base);
+  const main = commit(base, merged);
+  const local = git('commit-tree', 'HEAD^{tree}', '-p', base, '-m', 'unpushed');
+  git('update-ref', 'HEAD', local);
+  git('update-ref', 'refs/remotes/origin/main', main);
+  git('update-ref', 'refs/heads/fix/T9001-old', merged);
+  git('update-ref', 'refs/heads/task/T9001', base);
+  git('update-ref', 'refs/remotes/origin/task/T9001', base);
+  git('update-ref', 'refs/remotes/origin/task/T9002', main);
+  git('update-ref', 'refs/remotes/origin/task/T9006', main);
+  git('update-ref', 'refs/heads/unbound', base);
+  execFileSync('git', ['update-ref', '--stdin'], {
+    cwd: root,
+    input: Array.from(
+      { length: 51 },
+      (_, i) => `create refs/heads/task/T${20000 + i} ${base}\n`,
+    ).join(''),
+  });
+  await writeFile(join(root, 'dirty'), 'dirty');
+  const start = performance.now();
+  const board = await computeResumeBoard(root, {
+    limit: 1,
+    readMergeQueue: async () => ({
+      available: true,
+      prs: queue.prs.map((pr) => ({ ...pr, headRef: 'task/T9002', closes: ['T9001'] })),
+    }),
+  });
+  expect(performance.now() - start).toBeLessThan(2000);
+  expect(board.tasks.items).toHaveLength(1);
+  expect(board.git?.branches).toHaveLength(59);
+  expect(board.git?.branches).toContainEqual(
+    expect.objectContaining({ ref: 'refs/heads/task/T9001', ownerLive: true, worktreePath: null }),
+  );
+  expect(board.git?.branches).toContainEqual(
+    expect.objectContaining({
+      ref: 'refs/heads/task/T9002',
+      head: local,
+      taskId: 'T9002',
+      ownerLive: false,
+      dirtyFiles: 1,
+      ahead: 1,
+      behind: 2,
+      prs: [{ number: 42, headSha: 'b'.repeat(40), review: 'ready' }],
+    }),
+  );
+  expect(board.git?.anomalies).toEqual(
+    expect.arrayContaining([
+      { kind: 'unbound-branch', ref: 'refs/heads/unbound' },
+      { kind: 'merged-undeleted', ref: 'refs/heads/fix/T9001-old' },
+      { kind: 'multi-branch-task', taskId: 'T9001', branches: ['fix/T9001-old', 'task/T9001'] },
+      { kind: 'ownerless-dirty-worktree', path: expect.stringContaining('cleo-t14919-') },
+      { kind: 'closes-mismatch', pr: 42, taskId: 'T9002', closes: ['T9001'] },
+    ]),
+  );
+  expect(board.git?.anomalies).toHaveLength(5);
 });
 
 describe('cleo resume cold start past the briefing cap (T14919)', () => {
