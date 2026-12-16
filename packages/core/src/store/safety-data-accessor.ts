@@ -20,6 +20,7 @@ import type {
   SessionLoadFilter,
   Task,
   TaskClaim,
+  TaskClaimGeneration,
   TaskClaimRequest,
   TaskInsertIdentity,
   TaskRowIdentity,
@@ -402,7 +403,7 @@ export class SafetyDataAccessor implements DataAccessor {
 
   async unclaimTask(
     taskId: string,
-    release: { sessionId: string | null; force?: boolean },
+    release: { sessionId: string | null; force?: boolean; expect?: TaskClaimGeneration },
   ): Promise<boolean> {
     return this.inner.unclaimTask(taskId, release);
   }

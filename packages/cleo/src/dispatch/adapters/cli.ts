@@ -319,10 +319,19 @@ export async function lookupCliSession(
   req?: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation'>,
 ): Promise<string | null> {
   try {
-    const { resolveBoundSessionId } = await import('@cleocode/core/store/session-store');
+    const { resolveBoundSessionId, takeCrashResumeNotices } = await import(
+      '@cleocode/core/store/session-store'
+    );
     // T14863: a pure-read claim op resolves its caller without writing a binding row.
     const readOnly = req !== undefined && isPureReadClaimOp(req);
-    return await resolveBoundSessionId(undefined, undefined, readOnly ? { readOnly } : undefined);
+    const id = await resolveBoundSessionId(
+      undefined,
+      undefined,
+      readOnly ? { readOnly } : undefined,
+    );
+    // T14996: a session resumed after a crash under the same provider id is reported once.
+    for (const notice of takeCrashResumeNotices()) reportSessionNotice(req, notice);
+    return id;
   } catch {
     return null;
   }
@@ -414,18 +423,32 @@ export async function startImplicitCliSession(req: DispatchRequest): Promise<str
   const { startImplicitSession } = await import('@cleocode/core/sessions/orphan-recovery');
   const started = await startImplicitSession(getProjectRoot());
   if (!started) return null;
-  const ctx = getFormatContext();
-  if (started.notice && !ctx.quiet) {
-    const message = `${req.domain}.${req.operation}: ${started.notice}`;
-    if (ctx.format === 'human') process.stderr.write('[cleo] ' + message + '\n');
-    else
-      pushWarning({
-        // @sync-invariant none:input-shape a one-time notice; the mutation runs and nothing is rejected
-        code: 'W_SESSION_CONTINUED',
-        message,
-      });
-  }
+  if (started.notice) reportSessionNotice(req, started.notice);
   return started.sessionId;
+}
+
+/**
+ * Report a one-time session continuity notice (T14996): a W_SESSION_CONTINUED
+ * entry in meta.warnings in JSON mode, one stderr line in human mode, nothing
+ * with --quiet.
+ *
+ * @param req - The request the notice arose in, when known.
+ * @param notice - The notice text.
+ */
+function reportSessionNotice(
+  req: Pick<DispatchRequest, 'domain' | 'operation'> | undefined,
+  notice: string,
+): void {
+  const ctx = getFormatContext();
+  if (ctx.quiet) return;
+  const message = req ? `${req.domain}.${req.operation}: ${notice}` : notice;
+  if (ctx.format === 'human') process.stderr.write('[cleo] ' + message + '\n');
+  else
+    pushWarning({
+      // @sync-invariant none:input-shape a one-time notice; the command runs and nothing is rejected
+      code: 'W_SESSION_CONTINUED',
+      message,
+    });
 }
 
 /**

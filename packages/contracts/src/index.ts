@@ -386,6 +386,7 @@ export type {
   TaskAuditLogQuery,
   TaskAuditLogRow,
   TaskClaimedDetails,
+  TaskClaimGeneration,
   TaskClaimGuard,
   TaskClaimMode,
   TaskClaimRequest,

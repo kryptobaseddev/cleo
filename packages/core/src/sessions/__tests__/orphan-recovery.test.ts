@@ -23,10 +23,12 @@
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import type { ResumeBoard, Session } from '@cleocode/contracts';
-import { eq } from 'drizzle-orm';
+import { eq, getTableName, sql } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { sessionComputeHandoff, sessionEnd, sessionStart } from '../../session/engine-ops.js';
+import { sessionComputeDebrief, sessionEnd, sessionStart } from '../../session/engine-ops.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { sessionTerminalBindings } from '../../store/session-binding-schema.js';
+import * as sessionStore from '../../store/session-store.js';
 import {
   bindTerminalToSession,
   ensureAgentSession,
@@ -35,7 +37,7 @@ import {
   resolveTerminalBinding,
 } from '../../store/session-store.js';
 import { getDb } from '../../store/sqlite.js';
-import { auditLog, tasks } from '../../store/tasks-schema.js';
+import { auditLog, sessions, tasks } from '../../store/tasks-schema.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import {
   isNonDurableJob,
@@ -47,7 +49,6 @@ import {
   adoptOrphanClaims,
   adoptSessionClaims,
   closeOrphanedSessions,
-  deriveSessionContinuation,
   harnessSignature,
   IMPLICIT_SESSION_NOTE,
   isSupersedableImplicit,
@@ -682,83 +683,291 @@ describe('crash-safe sessions (T14996)', () => {
     ]);
   });
 
-  it('review 10: killing a real harness process yields the board of a clean end', async () => {
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-      stdio: 'ignore',
-    });
-    const pid = child.pid ?? 0;
-    await new Promise((r) => setTimeout(r, 200));
-    const started = readProcessEntry(pid)?.startedAt ?? 'unknown';
-    const provider = 'env:CLAUDE_CODE_SESSION_ID=real';
-    const realKeys: TerminalKey[] = [
-      { key: 'worktree:/w/T1', source: 'cwd', kind: 'worktree' },
-      { key: provider, source: 'CLAUDE_CODE_SESSION_ID', kind: 'provider' },
-      { key: `harness:node:${pid}@${started}|${provider}`, source: 'process', kind: 'harness' },
-    ];
-    const seed = async (): Promise<void> => {
-      await env.accessor.upsertSingleSession(session(CRASHED, now - 10 * MINUTE));
-      await bindTerminalToSession(CRASHED, env.tempDir, realKeys);
+  it('AC1 end to end: a killed harness and a clean end give the same board through the real probe', async () => {
+    const HOLDER = 'ses_20261216100000_e2e001';
+    const provider = 'env:CLAUDE_CODE_SESSION_ID=e2e';
+    /** One run: a real process holds a session and claims two tasks, then ends cleanly or is killed. */
+    const run = async (finish: 'clean' | 'kill'): Promise<ResumeBoard> => {
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        stdio: 'ignore',
+      });
+      const exited = new Promise((r) => child.once('exit', r));
+      const pid = child.pid ?? 0;
+      await new Promise((r) => setTimeout(r, 200));
+      const started = readProcessEntry(pid)?.startedAt ?? 'unknown';
+      await env.accessor.upsertSingleSession(session(HOLDER, Date.now() - 10 * MINUTE));
+      await bindTerminalToSession(HOLDER, env.tempDir, [
+        { key: 'worktree:/w/T1', source: 'cwd', kind: 'worktree' },
+        { key: provider, source: 'CLAUDE_CODE_SESSION_ID', kind: 'provider' },
+        { key: `harness:node:${pid}@${started}|${provider}`, source: 'process', kind: 'harness' },
+      ]);
       for (const taskId of ['T001', 'T002']) {
-        await env.accessor.claimTask(taskId, {
-          sessionId: CRASHED,
-          agentId: null,
-          mode: 'acquire',
-        });
+        await env.accessor.claimTask(taskId, { sessionId: HOLDER, agentId: null, mode: 'acquire' });
       }
+      try {
+        if (finish === 'clean') {
+          // `cleo session end` with no flags: end, then the debrief and its handoff.
+          expect((await sessionEnd(env.tempDir, undefined, { sessionId: HOLDER })).success).toBe(
+            true,
+          );
+          expect((await sessionComputeDebrief(env.tempDir, HOLDER, {})).success).toBe(true);
+        } else {
+          // While the process runs, a fresh call with the real probe closes nothing.
+          expect((await reconcileOnResume(env.tempDir)).closed).toEqual([]);
+        }
+      } finally {
+        child.kill('SIGKILL');
+      }
+      await exited;
+      // A fresh CLEO call: `cleo resume` with the real liveness probe, nothing injected.
+      return computeResumeBoard(env.tempDir, { prs: false, reconcile: true });
     };
-    const observer = {
-      now,
-      keys: harnessKeys('codex', 'CODEX_THREAD_ID', 'obs', 900014, '/w/T9'),
-      callerSessionId: 'ses_20261216110000_observ',
-    };
-    await seed();
-    try {
-      // Alive: nothing is closed.
-      const alive = await reconcileOnResume(env.tempDir, observer);
-      expect(alive.closed).toEqual([]);
-    } finally {
-      child.kill('SIGKILL');
-    }
-    await new Promise((r) => child.once('exit', r));
-    const crashed = await computeResumeBoard(env.tempDir, {
-      prs: false,
-      reconcile: true,
-      reconcileOptions: observer,
-    });
-    expect(crashed.recovery?.closed.map((o) => o.sessionId)).toEqual([CRASHED]);
-    const continuation = crashed.recovery?.closed[0]?.continuation ?? null;
-    expect(continuation).not.toBeNull();
-    await env.cleanup();
 
+    const clean = await run('clean');
+    await env.cleanup();
     env = await createTestDb();
     vi.stubEnv('CLEO_HOME', join(env.tempDir, '.cleo-home'));
     await seedTasks(env.accessor, TASKS);
-    await seed();
-    // A clean end that records what the crash derived.
-    const derived = await deriveSessionContinuation(
-      env.tempDir,
-      { id: CRASHED, startedAt: new Date(now - 10 * MINUTE).toISOString() },
-      TASKS.slice(0, 2),
-    );
-    expect(derived).toEqual(continuation);
-    // `cleo session end`: end, then compute and persist the handoff.
-    expect((await sessionEnd(env.tempDir, undefined, { sessionId: CRASHED })).success).toBe(true);
-    expect(
-      (
-        await sessionComputeHandoff(env.tempDir, CRASHED, {
-          ...(derived ? { continuation: derived, nextAction: derived.nextActions[0] } : {}),
-        })
-      ).success,
-    ).toBe(true);
-    const clean = await computeResumeBoard(env.tempDir, { prs: false });
+    const crashed = await run('kill');
 
-    // The whole board, minus what only a recovery adds (asserted above) and wall-clock stamps.
-    const comparable = (board: ResumeBoard): string =>
-      JSON.stringify({ ...board, generatedAt: 0, recovery: undefined, orphans: undefined }).replace(
-        /"(endedAt|closedAt)":"[^"]+"/g,
-        '"$1":0',
+    // Sections excluded from the equality, each asserted on its own below:
+    // - generatedAt and the end/close stamps: wall clock of two separate runs;
+    // - recovery: only the crash path has something to recover (the close it did);
+    // - orphans: only a crash leaves claims to adopt (a clean end gave them up);
+    // - continuity[].continuation and projectHandoff: a clean end with no note
+    //   records none; a crash derives one (AC2), so the crash board holds MORE.
+    const comparable = (board: ResumeBoard): unknown =>
+      JSON.parse(
+        JSON.stringify({
+          ...board,
+          generatedAt: 0,
+          recovery: undefined,
+          orphans: undefined,
+          projectHandoff: undefined,
+          continuity: board.continuity.map((c) => ({ ...c, continuation: undefined })),
+        }).replace(/"(endedAt|closedAt)":"[^"]+"/g, '"$1":0'),
       );
-    expect(JSON.parse(comparable(crashed))).toEqual(JSON.parse(comparable(clean)));
-    expect(crashed.orphans.map((o) => o.sessionId)).toEqual([CRASHED]);
+    expect(comparable(crashed)).toEqual(comparable(clean));
+
+    expect(clean.recovery?.closed).toEqual([]);
+    expect(clean.orphans).toEqual([]);
+    expect(crashed.recovery?.closed.map((o) => [o.sessionId, o.reason, o.claims])).toEqual([
+      [HOLDER, 'harness-gone', ['T001', 'T002']],
+    ]);
+    expect(crashed.orphans.map((o) => [o.sessionId, o.claims])).toEqual([
+      [HOLDER, ['T001', 'T002']],
+    ]);
+    const derived = crashed.continuity.find((c) => c.id === HOLDER)?.continuation;
+    expect(clean.continuity.find((c) => c.id === HOLDER)?.continuation ?? null).toBeNull();
+    expect(derived?.nextActions[0]).toContain('continue T001');
+    // Nothing the clean board carries is missing after the crash.
+    for (const ws of clean.projectHandoff.workstreams) {
+      expect(crashed.projectHandoff.workstreams.map((w) => w.key)).toContain(ws.key);
+    }
+    // The derived continuation is persisted with the close.
+    const row = await getSession(HOLDER, env.tempDir);
+    expect(JSON.parse(row?.handoffJson ?? '{}').continuation).toEqual(derived);
+  });
+
+  // ── Re-review of 3c745421 ───────────────────────────────────────────────
+
+  it('re-review AC3: a failed close keeps its stale claims; resume releases nothing of it', async () => {
+    await crash(env, now - 3 * 60 * MINUTE);
+    await insertHandoffEntry(CRASHED, JSON.stringify({ note: 'unrelated' }), env.tempDir);
+    const recovery = await reconcileOnResume(env.tempDir, {
+      now: now + 3 * 60 * MINUTE,
+      isHarnessLive: DEAD,
+      keys: [],
+      callerSessionId: 'ses_20261216110000_caller',
+    });
+    expect(recovery.failed.map((f) => f.sessionId)).toEqual([CRASHED]);
+    expect(recovery.released).toEqual([]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(CRASHED);
+    expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(CRASHED);
+  });
+
+  it('re-review AC3: an earlier orphan handoff that misses a held claim does not stand in for it', async () => {
+    await crash(env, now - 10 * MINUTE);
+    const earlier = {
+      orphan: {
+        reason: 'harness-gone',
+        closedAt: new Date(now).toISOString(),
+        claims: ['T001'],
+        signature: {},
+      },
+    };
+    await insertHandoffEntry(CRASHED, JSON.stringify(earlier), env.tempDir);
+    const { closed, failed } = await closeOrphanedSessions(env.tempDir, {
+      now,
+      isHarnessLive: DEAD,
+      keys: [],
+    });
+    expect(closed).toEqual([]);
+    expect(failed.map((f) => [f.sessionId, f.claims])).toEqual([[CRASHED, ['T001', 'T002']]]);
+    expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
+    expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(CRASHED);
+  });
+
+  it('re-review AC4: two concurrent starts never both take a free worktree', async () => {
+    const db = await getDb(env.tempDir);
+    const table = getTableName(sessionTerminalBindings);
+    db.run(sql.raw('CREATE TEMP TABLE worktree_moves (from_session TEXT, to_session TEXT)'));
+    db.run(
+      sql.raw(
+        `CREATE TEMP TRIGGER worktree_moved AFTER UPDATE ON main."${table}" WHEN OLD.key_kind = 'worktree' AND OLD.session_id <> NEW.session_id BEGIN INSERT INTO worktree_moves VALUES (OLD.session_id, NEW.session_id); END`,
+      ),
+    );
+    const worktree: TerminalKey = { key: 'worktree:/w/T7', source: 'cwd', kind: 'worktree' };
+    const tab = (name: string): TerminalKey => ({
+      key: `env:TERM_SESSION_ID=${name}`,
+      source: 'TERM_SESSION_ID',
+      kind: 'terminal',
+    });
+    const [a, b] = await Promise.all([
+      startImplicitSession(env.tempDir, { now, keys: [worktree, tab('a')] }),
+      startImplicitSession(env.tempDir, { now, keys: [worktree, tab('b')] }),
+    ]);
+    expect(a?.sessionId).toBeTruthy();
+    expect(b?.sessionId).toBeTruthy();
+    // The first owner is never overwritten by the second start.
+    expect(db.all(sql.raw('SELECT * FROM worktree_moves'))).toEqual([]);
+    const owner = (await resolveTerminalBinding(env.tempDir, [worktree]))?.session.id;
+    expect([a?.sessionId, b?.sessionId]).toContain(owner);
+  });
+
+  describe('re-review AC5: a reused provider id', () => {
+    const provider: TerminalKey = {
+      key: 'env:CLAUDE_CODE_SESSION_ID=conv',
+      source: 'CLAUDE_CODE_SESSION_ID',
+      kind: 'provider',
+    };
+    const tree = (path: string): TerminalKey => ({
+      key: `worktree:${path}`,
+      source: 'cwd',
+      kind: 'worktree',
+    });
+    const harness = (program: string, pid: number, start: string): TerminalKey => ({
+      key: `harness:${program}:${pid}@${start}|${provider.key}`,
+      source: 'process',
+      kind: 'harness',
+    });
+    const RESUMED = 'ses_20261216090000_resum1';
+    const liveStart = (): string => readProcessEntry(process.pid)?.startedAt ?? 'unknown';
+    const crashedConversation = async (): Promise<void> => {
+      await env.accessor.upsertSingleSession(session(RESUMED, now - 30 * MINUTE));
+      await bindTerminalToSession(RESUMED, env.tempDir, [
+        tree('/w/T3'),
+        provider,
+        harness('claude', 900020, 'Thu Jan 1 00:00:00 1970'),
+      ]);
+      await env.accessor.claimTask('T001', { sessionId: RESUMED, agentId: null, mode: 'acquire' });
+      sessionStore.takeCrashResumeNotices();
+    };
+    const receipts = async (): Promise<Array<{ details: string | null }>> =>
+      (await getDb(env.tempDir))
+        .select({ details: auditLog.detailsJson })
+        .from(auditLog)
+        .where(eq(auditLog.action, 'session_crash_resumed'))
+        .all();
+
+    it('resumes the same conversation only through recovery: a receipt and a once-only notice', async () => {
+      await crashedConversation();
+      const keys = [tree('/w/T3'), provider, harness('claude', process.pid, liveStart())];
+      expect((await resolveTerminalBinding(env.tempDir, keys))?.session.id).toBe(RESUMED);
+      expect(sessionStore.takeCrashResumeNotices()).toEqual([
+        `resumed session ${RESUMED} after crash; claims T001 kept`,
+      ]);
+      const [receipt] = await receipts();
+      expect(JSON.parse(receipt?.details ?? '{}')).toMatchObject({
+        generation: 1,
+        previousHarness: [harness('claude', 900020, 'Thu Jan 1 00:00:00 1970').key],
+        claims: ['T001'],
+      });
+      // Surfaced once: the next call in that process is the session's own.
+      expect((await resolveTerminalBinding(env.tempDir, keys))?.session.id).toBe(RESUMED);
+      expect(sessionStore.takeCrashResumeNotices()).toEqual([]);
+      expect(await receipts()).toHaveLength(1);
+      expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(RESUMED);
+    });
+
+    it('never revives the binding from another worktree or another harness kind', async () => {
+      await crashedConversation();
+      const live = liveStart();
+      expect(
+        await resolveTerminalBinding(env.tempDir, [
+          tree('/w/T4'),
+          provider,
+          harness('claude', process.pid, live),
+        ]),
+      ).toBeNull();
+      expect(
+        await resolveTerminalBinding(env.tempDir, [
+          tree('/w/T3'),
+          provider,
+          harness('codex', process.pid, live),
+        ]),
+      ).toBeNull();
+      expect(await receipts()).toEqual([]);
+    });
+  });
+
+  it('re-review AC5: a failed adoption marker write fails loudly and moves no claim', async () => {
+    await crash(env, now - 10 * MINUTE);
+    await closeOrphanedSessions(env.tempDir, { now, isHarnessLive: DEAD, keys: [] });
+    const adopter = 'ses_20261216100500_adopt2';
+    await env.accessor.upsertSingleSession(session(adopter, now));
+    const db = await getDb(env.tempDir);
+    db.run(
+      sql.raw(
+        `CREATE TEMP TRIGGER adoption_marker_fails BEFORE UPDATE ON main."${getTableName(sessions)}" WHEN NEW.notes_json LIKE '%orphan-adopted-by%' BEGIN SELECT RAISE(ABORT, 'marker write failed'); END`,
+      ),
+    );
+    await expect(
+      adoptOrphanClaims(env.tempDir, CRASHED, { sessionId: adopter, agentId: null }),
+    ).rejects.toMatchObject({ cause: { message: expect.stringContaining('marker write failed') } });
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+    expect((await env.accessor.loadSingleTask('T002'))?.claim).toBeUndefined();
+  });
+
+  it('re-review AC6: a session that recorded no binding is never closed, even on explicit adoption', async () => {
+    const silent = 'ses_20261216050000_silent';
+    await env.accessor.upsertSingleSession(session(silent, now - 3 * 60 * MINUTE));
+    const caller = 'ses_20261216110000_caller';
+    await env.accessor.upsertSingleSession(session(caller, now));
+    const recovery = await reconcileOnResume(env.tempDir, {
+      now,
+      isHarnessLive: DEAD,
+      keys: [],
+      callerSessionId: caller,
+    });
+    expect(recovery.closed).toEqual([]);
+    expect(recovery.kept).toContainEqual({
+      sessionId: silent,
+      reason: 'liveness-unknown',
+      claims: [],
+    });
+    vi.stubEnv('CLEO_SESSION_ID', caller);
+    const adopted = await adoptSessionClaims(env.tempDir, silent);
+    expect(adopted.adopted).toEqual([]);
+    expect((await getSession(silent, env.tempDir))?.status).toBe('active');
+  });
+
+  it('re-review AC6: a forced release clears only the lease it read', async () => {
+    const holder = 'ses_20261216080000_holder';
+    await env.accessor.upsertSingleSession(session(holder, now));
+    const lease = await env.accessor.claimTask('T001', {
+      sessionId: holder,
+      agentId: null,
+      mode: 'acquire',
+    });
+    const stale = { sessionId: holder, leaseExpiresAt: '2000-01-01T00:00:00.000Z' };
+    expect(
+      await env.accessor.unclaimTask('T001', { sessionId: null, force: true, expect: stale }),
+    ).toBe(false);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(holder);
+    const read = { sessionId: holder, leaseExpiresAt: lease?.leaseExpiresAt ?? '' };
+    expect(
+      await env.accessor.unclaimTask('T001', { sessionId: null, force: true, expect: read }),
+    ).toBe(true);
   });
 });

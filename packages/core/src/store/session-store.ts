@@ -769,6 +769,48 @@ function upsertBinding(
 }
 
 /**
+ * Write a worktree binding only when its current owner is `expected`
+ * (`null`: no row), in one statement (T14996).
+ *
+ * @returns Whether the row now names `sessionId` by this write.
+ */
+function casWorktreeBinding(
+  db: Awaited<ReturnType<typeof getDb>>,
+  key: TerminalKey,
+  sessionId: string,
+  expected: string | null,
+  boundByProvider: boolean,
+): boolean {
+  const boundAt = new Date().toISOString();
+  const values = { keySource: key.source, keyKind: key.kind, sessionId, boundByProvider, boundAt };
+  if (expected === null) {
+    return (
+      Number(
+        db
+          .insert(sessionTerminalBindings)
+          .values({ bindingKey: key.key, ...values })
+          .onConflictDoNothing({ target: sessionTerminalBindings.bindingKey })
+          .run().changes,
+      ) === 1
+    );
+  }
+  return (
+    Number(
+      db
+        .update(sessionTerminalBindings)
+        .set(values)
+        .where(
+          and(
+            eq(sessionTerminalBindings.bindingKey, key.key),
+            eq(sessionTerminalBindings.sessionId, expected),
+          ),
+        )
+        .run().changes,
+    ) === 1
+  );
+}
+
+/**
  * Bind the calling terminal to a session (T12499 · T12500 · epic T12497).
  *
  * Keys are bound per tier ({@link resolveTerminalKeys} → provider / pane / tab):
@@ -789,6 +831,8 @@ function upsertBinding(
  * @param sessionId - The session the terminal just started, resumed or switched to.
  * @param cwd - Working directory for DB resolution.
  * @param keys - Identity keys, most specific first (defaults to the live terminal's).
+ * @param options - `worktreeOwner`: bind the worktree key only if its current
+ *   owner is this session id (`null`: unowned), atomically (T14996).
  * @returns The keys that were bound.
  * @task T12499
  * @task T12500
@@ -797,6 +841,7 @@ export async function bindTerminalToSession(
   sessionId: string,
   cwd?: string,
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
+  options: { worktreeOwner?: string | null } = {},
 ): Promise<TerminalKey[]> {
   const { agent, worktree, provider, pane, tab, harnessProcess } = splitTerminalKeys(keys);
   // T14269: an agent inside a shared harness session binds only its own
@@ -838,7 +883,15 @@ export async function bindTerminalToSession(
           if (held?.status === 'active') continue;
         }
       }
-      upsertBinding(db, key, sessionId, provider !== undefined);
+      if (key === worktree && options.worktreeOwner !== undefined) {
+        // T14996: compare-and-set. The worktree moves only from the owner the
+        // caller judged (`null`: unowned), so two concurrent starts that both
+        // saw it free cannot both take it.
+        if (!casWorktreeBinding(db, key, sessionId, options.worktreeOwner, provider !== undefined))
+          continue;
+      } else {
+        upsertBinding(db, key, sessionId, provider !== undefined);
+      }
       bound.push(key);
     }
     return bound;
@@ -979,6 +1032,116 @@ export interface TerminalBinding {
   readonly adopted: boolean;
 }
 
+/** The program of a `harness:<program>:<pid>@<start>` key, or `null`. */
+function harnessProgram(key: string): string | null {
+  return /^harness:([^:]+):/.exec(key)?.[1] ?? null;
+}
+
+/** How a provider-bound session relates to the harness now resolving it (T14996). */
+interface CrashResumeCheck {
+  /** `own`: nothing to recover; `resume`: same conversation after a crash; `mismatch`: a reused id. */
+  verdict: 'own' | 'resume' | 'mismatch';
+  /** The dead harness processes the session recorded (the proof of death). */
+  dead: string[];
+}
+
+/**
+ * Judge a provider binding against the caller's harness (T14996). When every
+ * harness process the session recorded is proven dead and the caller's is not
+ * yet recorded, the caller is a `resume` only when it runs the same harness
+ * program in the same worktree (or none, on both sides); otherwise the id was
+ * reused and does not match. Without a harness record on either side there is
+ * no birth stamp to compare, and resolution keeps its earlier behaviour.
+ */
+async function crashResumeOf(
+  root: string,
+  db: Awaited<ReturnType<typeof getDb>>,
+  sessionId: string,
+  harnessProcess: TerminalKey | undefined,
+  worktree: TerminalKey | undefined,
+): Promise<CrashResumeCheck> {
+  if (!harnessProcess) return { verdict: 'own', dead: [] };
+  if ((await readBinding(db, harnessProcess))?.sessionId === sessionId) {
+    return { verdict: 'own', dead: [] };
+  }
+  if (!(await isSessionProvenGone(sessionId, root))) return { verdict: 'own', dead: [] };
+  const keys = (await listSessionBindingKeys([sessionId], root)).get(sessionId) ?? [];
+  const dead = keys.filter((k) => bindingProcess(k.key) !== null).map((k) => k.key);
+  const programs = new Set(keys.map((k) => harnessProgram(k.key)).filter((p) => p !== null));
+  const sameKind = programs.has(harnessProgram(harnessProcess.key) ?? '');
+  const recordedTree = keys.find((k) => k.kind === 'worktree')?.key ?? null;
+  const sameTree = recordedTree === (worktree?.key ?? null);
+  return { verdict: sameKind && sameTree ? 'resume' : 'mismatch', dead };
+}
+
+/** Notices of crash resumes this process made, surfaced once by the caller (T14996). */
+const crashResumeNotices: string[] = [];
+
+/**
+ * Take (and clear) the notices of sessions this process resumed after a crash
+ * (T14996), e.g. `resumed session X after crash; claims A, B kept`. The CLI
+ * reports each once, like `W_SESSION_CONTINUED`.
+ *
+ * @returns The pending notices, oldest first.
+ * @task T14996
+ */
+export function takeCrashResumeNotices(): string[] {
+  return crashResumeNotices.splice(0);
+}
+
+/**
+ * Write the recovery receipt of a crash resume (T14996): an audit row
+ * `session_crash_resumed` with the dead harness processes (the proof), the
+ * claims the session still holds (they stay: it is the same agent), the new
+ * harness and the binding generation (one more than the session's earlier
+ * resumes). Queues the once-only notice.
+ */
+async function recordCrashResume(
+  root: string,
+  sessionId: string,
+  check: CrashResumeCheck,
+  harnessProcess: TerminalKey | undefined,
+): Promise<void> {
+  const db = await getDb(root);
+  const claims = (
+    await db
+      .select({ id: schema.tasks.id })
+      .from(schema.tasks)
+      .where(eq(schema.tasks.claimedBySession, sessionId))
+      .all()
+  )
+    .map((r) => r.id)
+    .sort();
+  const earlier = await db
+    .select({ id: schema.auditLog.id })
+    .from(schema.auditLog)
+    .where(
+      and(
+        eq(schema.auditLog.action, 'session_crash_resumed'),
+        eq(schema.auditLog.sessionId, sessionId),
+      ),
+    )
+    .all();
+  const { getTaskAccessor } = await import('./data-accessor.js');
+  await (await getTaskAccessor(root)).appendLog({
+    action: 'session_crash_resumed',
+    taskId: claims[0] ?? 'system',
+    actor: sessionId,
+    sessionId,
+    timestamp: new Date().toISOString(),
+    details: {
+      generation: earlier.length + 1,
+      previousHarness: check.dead,
+      proof: 'every harness process the session recorded is gone (pid dead or start time changed)',
+      harness: harnessProcess?.key ?? null,
+      claims,
+    },
+  });
+  crashResumeNotices.push(
+    `resumed session ${sessionId} after crash; ${claims.length > 0 ? `claims ${claims.join(', ')} kept` : 'no claims held'}`,
+  );
+}
+
 /**
  * Resolve the session bound to the calling terminal, with ownership (T12499 · T12500).
  *
@@ -1084,7 +1247,24 @@ export async function resolveTerminalBinding(
         const own = await readBinding(db, provider);
         if (own) {
           const session = await activeSession(own.sessionId);
-          if (session && own.boundByProvider) await recordHarness(session.id);
+          if (session && own.boundByProvider) {
+            // T14996: a provider id whose recorded harness is proven dead is
+            // revived only by a resume of that conversation (same harness kind,
+            // same worktree), and only through recovery: a receipt and a
+            // once-only notice. A reused id from anywhere else never matches.
+            const resume = await crashResumeOf(
+              scope.worktreeRoot,
+              db,
+              session.id,
+              harnessProcess,
+              worktree,
+            );
+            if (resume.verdict === 'mismatch') return null;
+            if (resume.verdict === 'resume' && !readOnly) {
+              await recordCrashResume(scope.worktreeRoot, session.id, resume, harnessProcess);
+            }
+            await recordHarness(session.id);
+          }
           if (session) return { session, adopted: !own.boundByProvider };
         }
       }

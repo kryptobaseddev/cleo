@@ -230,11 +230,11 @@ interface OrphanCandidate {
  * binding such as a Claude Code or Codex session id that records no process):
  * absence is not proof of death, so such a session idle past the offline
  * threshold is reported as `liveness-unknown`, as `session end --stale` does.
- * The rest are orphaned when every process they recorded is gone
+ * The rest are orphaned only when every process they recorded is gone
  * (`harness-gone`, after {@link ORPHAN_HARNESS_GRACE_MS} unless the caller
- * runs in the same harness and worktree or asked explicitly), or when they
- * recorded no binding at all, showed no sign of life past the offline
- * threshold and hold no live claim lease (`idle-past-lease`).
+ * runs in the same harness and worktree or asked explicitly). A session that
+ * recorded no process is never closed, however long it was silent: it is
+ * reported as `liveness-unknown` (idle past the threshold, or on request).
  */
 async function findOrphanedSessions(
   projectRoot: string,
@@ -282,8 +282,10 @@ async function findOrphanedSessions(
       if (restarted || opts.explicit || idleMs >= ORPHAN_HARNESS_GRACE_MS) {
         candidates.push({ session, reason: 'harness-gone', keys });
       }
-    } else if (keys.length === 0 && idleMs >= offlineMs && !liveClaims.has(session.id)) {
-      candidates.push({ session, reason: 'idle-past-lease', keys });
+    } else if (opts.explicit || (idleMs >= offlineMs && !liveClaims.has(session.id))) {
+      // No binding records a process: silence is not proof of death. Report only.
+      const claims = (await heldTasks(projectRoot, session.id)).map((t) => t.id);
+      kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims });
     }
   }
   return { candidates, kept };
@@ -492,8 +494,10 @@ async function closeOrphans(
     } catch (err) {
       // An earlier pass may have written it and then failed to end the
       // session: that handoff is the record, so the close resumes from it.
+      // It is the record only when it names every claim still held; otherwise
+      // the close fails and nothing is released.
       const earlier = parseOrphanHandoff((await getSession(session.id, projectRoot))?.handoffJson);
-      if (!earlier) {
+      if (!earlier || claims.some((id) => !earlier.marker.claims.includes(id))) {
         outcome.failed.push({
           sessionId: session.id,
           claims,
@@ -732,6 +736,9 @@ export async function adoptOrphanClaims(
     });
     return result;
   }
+  // The offer is spent before any claim moves: a failure here throws with
+  // nothing adopted, never leaving an orphan that can be offered again.
+  await recordAdoption(projectRoot, orphanSessionId, claimant.sessionId);
   const open = new Set(await adoptableTasks(projectRoot, parsed.marker.claims));
   for (const taskId of parsed.marker.claims) {
     const task = await accessor.loadSingleTask(taskId);
@@ -756,7 +763,6 @@ export async function adoptOrphanClaims(
       result.skipped.push({ taskId, reason: err instanceof Error ? err.message : String(err) });
     }
   }
-  await soft(() => recordAdoption(projectRoot, orphanSessionId, claimant.sessionId), undefined);
   return result;
 }
 
@@ -893,17 +899,26 @@ export async function startImplicitSession(
       projectRoot,
     );
     // A worktree another session owns stays with it unless that session is proven gone.
+    // The worktree is taken by compare-and-set from the owner judged here, so a
+    // concurrent start that judged it too cannot also take it.
     const bindable: TerminalKey[] = [];
+    let worktreeOwner: string | null = null;
     for (const key of keys) {
       if (key.kind === 'worktree') {
-        const owner = await readBindingSessionId(key, projectRoot);
-        if (owner && !(await isSessionProvenGone(owner, projectRoot, opts.isHarnessLive))) {
+        worktreeOwner = await readBindingSessionId(key, projectRoot);
+        if (
+          worktreeOwner &&
+          !(await isSessionProvenGone(worktreeOwner, projectRoot, opts.isHarnessLive))
+        ) {
           continue;
         }
       }
       bindable.push(key);
     }
-    const bound = await soft(() => bindTerminalToSession(id, projectRoot, bindable), []);
+    const bound = await soft(
+      () => bindTerminalToSession(id, projectRoot, bindable, { worktreeOwner }),
+      [],
+    );
     if (bound.length === 0) {
       await updateSession(id, { status: 'ended', endedAt: startedAt }, projectRoot);
       return null;
@@ -1056,8 +1071,10 @@ export async function reconcileOnResume(
     ...(opts.offlineMinutes !== undefined ? { offlineMinutes: opts.offlineMinutes } : {}),
     ...(nowIso ? { now: nowIso } : {}),
   };
+  // A session whose close failed keeps every claim: nothing of it is released.
+  const failedHolders = new Set(outcome.failed.map((f) => f.sessionId));
   const unowned = (await listUnownedClaims(projectRoot, window)).items.filter(
-    (c) => c.sessionId !== callerSessionId,
+    (c) => c.sessionId !== callerSessionId && !failedHolders.has(c.sessionId),
   );
   const holders = [...new Set(unowned.map((c) => c.sessionId))];
   const { sessionsHeldByAgents } = await import('./index.js');

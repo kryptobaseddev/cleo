@@ -8,15 +8,19 @@ summary: "a crashed or forgotten session closes itself with a derived continuati
 Owner decision D11268: session start and session end are never required
 agent steps, and a crash loses nothing.
 
-- **Orphan close.** A session whose harness process is proven gone, or that
-  recorded no binding and showed no sign of life past the offline threshold
-  (`CLEO_UNOWNED_AFTER_MINUTES`, default 60), is closed by the next reconciling
-  call: an unbound mutation or `cleo resume`. A session whose liveness is
-  unknown (a provider session id with no process record) is never closed; it
-  is reported under `recovery.kept` as `liveness-unknown`, as
+- **Orphan close.** A session whose harness process is proven gone is closed
+  by the next reconciling call: an unbound mutation or `cleo resume`. A
+  session whose liveness is unknown (a provider session id with no process
+  record, or no binding at all) is never closed, however long it was silent;
+  it is reported under `recovery.kept` as `liveness-unknown`, as
   `session end --stale` keeps it. The handoff is written before the claims are
-  released; when it cannot be, the session keeps its claims and is reported
-  under `recovery.failed`. Its continuation is derived from the audit log, the tasks it
+  released; when it cannot be, the session keeps every claim (none is released
+  as stale either) and is reported under `recovery.failed`.
+- **Crash resume.** `claude --resume` under the same provider id, harness kind
+  and worktree keeps its session after a crash, through recovery: an audited
+  `session_crash_resumed` receipt (dead harness, claims kept, binding
+  generation) and a once-only `W_SESSION_CONTINUED` notice. The same id from
+  another worktree or harness kind never revives the session. Its continuation is derived from the audit log, the tasks it
   held, their branches, worktrees and commits since it started, and their
   linked PR heads; no note is read. Closing releases its claims exactly as a
   clean `session end` does, so the board reads the same either way.
@@ -25,6 +29,8 @@ agent steps, and a crash loses nothing.
   `cleo claim adopt <sessionId>` claims them all in one call. A target still
   active is closed first only when it is proven gone. Every adopted claim is
   audited (`task_claim_adopted`, naming the previous holder and the proof).
+  The offer is recorded before any claim moves; if that write fails, the
+  adoption fails with nothing moved.
 
 - **Implicit start.** A CLI mutation with no bound session now starts and binds
   one when the terminal identity is unambiguous, instead of running
@@ -32,7 +38,8 @@ agent steps, and a crash loses nothing.
   unqualified caller of a harness that live agents share (so
   `E_SESSION_AMBIGUOUS` still applies); a caller with `CLEO_AGENT_ID` gets its
   own agent session; and it never takes a worktree another live or
-  unknown-liveness session owns. A worktree binding of a session proven gone no
+  unknown-liveness session owns (the worktree binding is a compare-and-set, so
+  two concurrent starts cannot both take it). A worktree binding of a session proven gone no
   longer captures a new harness. When a crashed session ran in the same harness
   and worktree, the new session continues it: it adopts the crashed session's
   claims and says so once (`W_SESSION_CONTINUED`: resumed orphan X, adopted
@@ -44,7 +51,8 @@ agent steps, and a crash loses nothing.
 
 - **Dangling claims.** `cleo resume` releases claims of agents offline past the
   threshold only when their holder is proven gone (no active session, or every
-  process it recorded is dead), never the caller's own (reported under
+  process it recorded is dead), never the caller's own, and only the lease it
+  read: one renewed or replaced since stays (reported under
   `recovery.released`; holders of unknown liveness under `recovery.kept`).
 - **Jobs.** `cleo resume` reports registered background jobs whose process is
   gone (`stoppedJobs`) with their restart hint; `nonDurable` flags a job whose

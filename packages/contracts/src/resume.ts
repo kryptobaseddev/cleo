@@ -260,10 +260,10 @@ export interface ResumeSessionNote {
 }
 
 /**
- * Why CLEO closed a session nobody ended (T14996): its harness process is
- * proven gone, or it showed no sign of life past the offline threshold.
+ * Why CLEO closed a session nobody ended (T14996): every harness process it
+ * recorded is proven gone. Silence alone never closes a session.
  */
-export type OrphanCloseReason = 'harness-gone' | 'idle-past-lease';
+export type OrphanCloseReason = 'harness-gone';
 
 /**
  * A session CLEO closed itself because it was orphaned (T14996): a crash or a

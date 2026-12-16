@@ -399,9 +399,14 @@ harness process is proven gone is closed by the next unbound mutation or
 `cleo resume`: CLEO first writes the handoff a clean end would, with a
 continuation derived from the audit log, its claims, branch commits and linked
 PRs, and only then releases its claims (if that write fails, the session keeps
-them and `recovery.failed` says so). A session nothing proves gone (a Claude
-Code or Codex session id records no process) is never closed: `cleo resume`
-reports it under `recovery.kept` as `liveness-unknown`. A mutation with no
+every claim, nothing of it is released, and `recovery.failed` says so). A
+session nothing proves gone (a Claude Code or Codex session id records no
+process, or no binding at all) is never closed, however long it was silent:
+`cleo resume` reports it under `recovery.kept` as `liveness-unknown`.
+`claude --resume` (same provider id, same harness kind and worktree) keeps
+its session after a crash, with an audited `session_crash_resumed` receipt
+and a once-only notice (`resumed session X after crash; claims A, B kept`);
+the same id from another worktree or harness kind never matches. A mutation with no
 bound session starts one when the terminal identity is unambiguous (never for
 an unqualified caller of a harness live agents share, and never taking a
 worktree a live session owns); in the same harness and worktree it continues
