@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.37.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.38.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -41,7 +41,7 @@ Everything else is one command away — print a section with `cleo briefing inje
 2. `cleo focus {id}` → orient: identity + blockers + ready wave + docs + brain context
 3. Check authority, coverage and source evidence; do the work
 4. Close it. PR work: on a branch, open a PR whose body has `Closes: T#### AC1,AC2` (`Refs:` for partial delivery), get a non-author per-AC verdict (`cleo review verdict`), merge on green `CI`; the merge sweep closes the task (ADR-099). No-PR work: `cleo done {id} --plan`, record what it names, then `cleo complete {id}`
-5. `cleo next` → continue or end session
+5. `cleo next` → continue, or just stop: nothing to end or hand off (`cleo resume` derives the next step)
 
 Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every status), `cleo list --parent <id>` for direct children only — never bare `cleo list` for browsing. Create: `cleo add --type task --parent <epicId> --title "..." --acceptance "..."` (`--acceptance` required on every task). Before editing a symbol: `cleo nexus impact <symbol>`; an empty footprint alone never establishes `NONE`.
 <!-- /CLEO-INJECTION:section=work-loop -->
@@ -53,7 +53,9 @@ Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every sta
 |--------|--------|
 | After `cleo complete <id>` on a non-trivial task | Run `cleo memory observe "..." --title "..."` with what you learned |
 | Task acceptance criterion contains "test" | Propose an `AcceptanceGate` with `kind:"test"` via `cleo req add` |
-| Session token budget ≈ 80% consumed | Run `cleo session end --note "..."` and hand off |
+| Changing course, stopping, or session budget ≈ 80% | Commit, or `cleo update <id> --note "<what next, why>"`; no handoff doc: `cleo resume` shows each task's latest intent from notes, commits, PR bodies, verdicts, asks, decisions and mbx |
+| Waiting on someone or something outside | `cleo update <id> --waiting-on person --waiting-for "<party or condition>" --waiting-until <ISO>` (or owner, pr, lab, ci) |
+| Owner fence ("do not X until Y") or mid-flight decision | `cleo ask <id>`, or `cleo memory decision-store --decision "..." --rationale "..." --linked-task <id>` |
 | Multiple related tasks ready in parallel | Run `cleo orchestrate ready <epicId>` for the wave set |
 | Before merging a PR | `cleo done --from-merge <pr> --dry-run` checks its `Closes:`/`Refs:` lines against the store |
 | No-PR work, about to call `cleo complete` | `cleo done <id> --plan`, record what it names, then complete |
@@ -68,9 +70,9 @@ Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every sta
 | Goal | Command |
 |------|---------|
 | Check session | `cleo session status` |
-| Resume context | `cleo briefing` |
+| Resume context | `cleo resume` (whole board) · `cleo briefing` |
 | Start session | `cleo session start --scope global --name "<what you are doing>"` (flags have defaults) |
-| End session | `cleo session end --note "..."` |
+| End session (optional: a crash or skipped end loses nothing) | `cleo session end` |
 
 Sessions are terminal-bound: to a linked git worktree (bound by start/resume/claim/spawn; no env needed there), the agent harness, pane, tab, CI job or ssh login, and a known single-agent harness process (Kimi, aider, …) across its `bash -c` calls; in a human's tab it has its own identity and runs `cleo session start`. Orchestrators, IDE hosts, `opencode serve`, daemons identify nobody: multi-agent hosts and multi-step scripts set `CLEO_SESSION_ID` per agent (`CLEO_AGENT_ID` in long-lived hosts only). `E_SESSION_UNBOUND` → `cleo session start`, `cleo session resume <id>`, `CLEO_SESSION_ID=<id>` or `--session <id>`; one-shot `ssh` calls must export `CLEO_SESSION_ID`. Claude Code adopts a session started in its tab; Agent-tool subagents inherit the parent's `CLAUDE_CODE_SESSION_ID`: each in its own worktree resolves its own session, else sets `CLEO_AGENT_ID=<name>`; with two or more named agents live and no session of its own on the parent key, unnamed mutations get `E_SESSION_AMBIGUOUS`.
 <!-- /CLEO-INJECTION:section=session-commands -->

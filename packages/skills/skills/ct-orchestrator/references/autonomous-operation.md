@@ -19,7 +19,7 @@ Use this protocol block when operating autonomously:
 | AUTO-004 | MUST | Verify manifest entry BEFORE spawning next agent |
 | AUTO-005 | MUST | Compute dependency waves; spawn in wave order |
 | AUTO-006 | MUST | Handle partial/blocked by creating followup tasks |
-| CTX-002 | MUST | Auto-stop at 80% context; generate handoff |
+| CTX-002 | MUST | Auto-stop at 80% context at a commit; no handoff doc (`cleo resume` derives intent) |
 | SESS-001 | MUST | Start with `cleo session list` |
 | TOOL-001 | MUST NOT | Use TaskOutput tool (read manifest key_findings only) |
 
@@ -34,7 +34,7 @@ Use this protocol block when operating autonomously:
    - Link: `cleo research link T#### <id>`
    - Check wave dependencies before next spawn
 4. **Context**: `cleo context` before each spawn → check threshold
-5. **End**: `cleo session end --note "Wave N complete, next: T####"`
+5. **Stop**: commit, or `cleo update T#### --note "<what next, why>"`; `cleo session end` is optional
 
 ### PROHIBITED
 
@@ -42,7 +42,7 @@ Use this protocol block when operating autonomously:
 - Reading full output files (use manifest summaries)
 - Using TaskOutput tool to read subagent results (use manifest summaries only)
 - Skipping manifest verification between spawns
-- Continuing past 80% context without handoff
+- Continuing past 80% context
 - Spawning out of dependency wave order
 - Making architectural decisions without HITL
 ```
@@ -92,41 +92,29 @@ Use this protocol block when operating autonomously:
                                                           └───────────┘
 ```
 
-### When to Generate Handoff?
+### When to Stop?
 
 ```
-TRIGGER CONDITIONS (generate handoff if ANY):
+STOP CONDITIONS (stop at a commit if ANY):
 ├─ Context usage >= 80%
 ├─ User requests stop
 ├─ HITL gate reached (architectural decision)
 ├─ Wave boundary AND user requested pause
 ├─ Unrecoverable error
 └─ Scope complete (all tasks done)
-
-HANDOFF CONTENTS:
-├─ session_id, epic_id, timestamp
-├─ stop_reason (context_limit, wave_complete, hitl_gate, error, scope_complete)
-├─ progress (completed_tasks, current_wave, waves_remaining)
-├─ resume (command, next_tasks, blockers)
-└─ context_snapshot (usage_percent, tokens_remaining)
 ```
 
-### How to Resume from Handoff?
+No handoff doc is written (D11268, T14997). What the next agent needs is
+already in normal work: task notes, commits, PR bodies, review verdicts,
+`cleo ask` questions, linked decisions and mbx threads.
+
+### How to Resume?
 
 ```bash
-# 1. Read last handoff
-cleo docs list --type handoff --project
+# 1. The whole board: each in-flight task's latest intent, wait, decisions, PR heads
+cleo resume
 
-# 2. Verify session exists
-cleo session show <session_id>
-
-# 3. Check for concurrent modifications
-cleo session list --status active
-
-# 4. Resume if clear
-cleo session resume <session_id>
-
-# 5. Continue from next_tasks
+# 2. Continue from the ready wave
 cleo orchestrate next <epic_id>
 ```
 

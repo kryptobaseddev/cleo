@@ -56,7 +56,13 @@ import {
 } from './epic-enforcement.js';
 import { childTypeForParentType } from './hierarchy.js';
 import { exceedsMaxDepth, resolveHierarchyPolicy } from './hierarchy-policy.js';
-import { agentTitleWarning, parseWaitingOn } from './lane-title.js';
+import {
+  agentTitleWarning,
+  assertWaitTrigger,
+  parseWaitingFor,
+  parseWaitingOn,
+  parseWaitingUntil,
+} from './lane-title.js';
 import { validatePipelineTransition } from './pipeline-stage.js';
 import { rankingAuditEntry, rankingSnapshot, resolveRankingActor } from './ranking-audit.js';
 import { prepareSignedSeverityAttestation } from './severity-attestation.js';
@@ -94,6 +100,8 @@ const NON_STATUS_DONE_FIELDS: Array<keyof Omit<UpdateTaskOptions, 'taskId' | 'st
   'scope',
   'severity',
   'waitingOn',
+  'waitingFor',
+  'waitingUntil',
   'relates',
   'addRelates',
   'removeRelates',
@@ -155,6 +163,10 @@ export interface UpdateTaskOptions {
   severity?: TaskSeverity | null;
   /** What the task waits on (T14921); `null` clears it. */
   waitingOn?: TaskWaitingOn | null;
+  /** The party or condition that ends the wait (T14997); `null` clears it. */
+  waitingFor?: string | null;
+  /** When to look at the wait again, ISO-8601 (T14997); `null` clears it. */
+  waitingUntil?: string | null;
   /**
    * Operator-supplied justification required to override the
    * acceptance-criteria immutability guard once a task has entered the
@@ -210,7 +222,9 @@ const SCALAR_FIELDS_BY_CHANGE: Readonly<Record<string, ReadonlyArray<keyof Task>
   kind: ['kind'],
   scope: ['scope'],
   severity: ['severity'],
-  waitingOn: ['waitingOn'],
+  waitingOn: ['waitingOn', 'waitingFor', 'waitingUntil'],
+  waitingFor: ['waitingFor'],
+  waitingUntil: ['waitingUntil'],
   pipelineStage: ['pipelineStage'],
   parentId: ['parentId', 'type'],
 };
@@ -620,6 +634,23 @@ export async function updateTask(
   if (options.waitingOn !== undefined) {
     task.waitingOn = options.waitingOn;
     changes.push('waitingOn');
+    // T14997: a cleared wait clears its trigger with it.
+    if (options.waitingOn === null) {
+      task.waitingFor = null;
+      task.waitingUntil = null;
+    }
+  }
+  // T14997: the trigger that ends the wait; only a task that waits may carry one.
+  if (options.waitingFor !== undefined || options.waitingUntil !== undefined) {
+    assertWaitTrigger(task.waitingOn ?? null, options.waitingFor, options.waitingUntil);
+    if (options.waitingFor !== undefined) {
+      task.waitingFor = options.waitingFor;
+      changes.push('waitingFor');
+    }
+    if (options.waitingUntil !== undefined) {
+      task.waitingUntil = options.waitingUntil;
+      changes.push('waitingUntil');
+    }
   }
 
   // T9327: relates mutations (applied by applyCollectionOps above)
@@ -1032,6 +1063,8 @@ export function toTaskUpdateOptions(params: TasksUpdateQueryParams): UpdateTaskO
     scope: params.scope as TaskScope | undefined,
     severity: params.severity as TaskSeverity | undefined,
     waitingOn: parseWaitingOn(params.waitingOn, true),
+    waitingFor: parseWaitingFor(params.waitingFor),
+    waitingUntil: parseWaitingUntil(params.waitingUntil),
   };
 }
 

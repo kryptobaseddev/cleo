@@ -172,6 +172,10 @@ export const tasksTasks = sqliteTable(
     replacedBy: text('replaced_by'),
     /** What the task waits on (T14921) — CHECK-backed via {@link TASK_WAITING_ON}. */
     waitingOn: text('waiting_on', { enum: TASK_WAITING_ON }),
+    /** The party or condition that ends the wait (T14997). */
+    waitingFor: text('waiting_for'),
+    /** When to look at the wait again, ISO-8601 UTC (T14997). */
+    waitingUntil: text('waiting_until'),
     /** ISO-8601 UTC archive instant (canonical TEXT, §4). */
     archivedAt: text('archived_at'),
     /** Archive reason — CHECK-backed via {@link ARCHIVE_REASONS}. */

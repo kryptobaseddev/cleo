@@ -28,6 +28,7 @@ import type {
   ResumeCoverage,
   ResumeEpicRollup,
   ResumeEvidence,
+  ResumeIntentEntry,
   ResumeMergeQueue,
   ResumeOwnerItem,
   ResumeRespawn,
@@ -51,6 +52,15 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
 import { normalizeContinuation } from './handoff.js';
+import {
+  buildIntent,
+  type HeadCommit,
+  type MbxIntentReader,
+  readHeadCommit,
+  readMbxIntents,
+  readTaskDecisions,
+  waitOf,
+} from './resume-intent.js';
 
 /** State classes in board order: work in hand first, then what waits, then what can start. */
 export const RESUME_STATE_ORDER: readonly ResumeStateClass[] = [
@@ -81,8 +91,14 @@ export interface ResumeBoardOptions {
   cursor?: string;
   /** Read the merge queue from GitHub (default true). */
   prs?: boolean;
-  /** Replaces the GitHub merge-queue read (tests). */
-  readMergeQueue?: (projectRoot: string) => Promise<ResumeMergeQueue>;
+  /** Replaces the GitHub merge-queue read (tests); may carry PR bodies by number (T14997). */
+  readMergeQueue?: (
+    projectRoot: string,
+  ) => Promise<ResumeMergeQueue | { queue: ResumeMergeQueue; bodies: Map<number, string> }>;
+  /** Read AgentMBX threads for task intent (default true; T14997). */
+  mbx?: boolean;
+  /** Replaces the AgentMBX search (tests; T14997). */
+  readMbxIntent?: MbxIntentReader;
 }
 
 /** The keyset of one board row: state rank, priority rank, position, created, id. */
@@ -366,6 +382,9 @@ interface PageRow {
   claimed_by_agent: string | null;
   lease_expires_at: string | null;
   waiting_on: TaskWaitingOn | null;
+  waiting_for: string | null;
+  waiting_until: string | null;
+  notes_json: string | null;
   live: number;
   verification_json: string | null;
 }
@@ -389,6 +408,9 @@ function toPageRow(row: SqlRow): PageRow {
     claimed_by_agent: textOrNull(row, 'claimed_by_agent'),
     lease_expires_at: textOrNull(row, 'lease_expires_at'),
     waiting_on: WAITING_ON_VALUES.find((value) => value === textOrNull(row, 'waiting_on')) ?? null,
+    waiting_for: textOrNull(row, 'waiting_for'),
+    waiting_until: textOrNull(row, 'waiting_until'),
+    notes_json: textOrNull(row, 'notes_json'),
     live: num(row, 'live'),
     verification_json: textOrNull(row, 'verification_json'),
   };
@@ -412,8 +434,10 @@ function readPage(
        SELECT b.id, b.state, b.srank, b.prio, b.pos, b.created, t.title, t.type, t.priority,
          ${derivedStatusSqlAt('t', now)} AS status, t.parent_id, t.blocked_by,
          t.claimed_by_session, t.claimed_by_agent, t.lease_expires_at, t.waiting_on,
+         t.waiting_for, t.waiting_until,
          CASE WHEN ${before}'${now}'${after} THEN 1 ELSE 0 END AS live,
-         ${opts.evidence ? 't.verification_json' : 'NULL'} AS verification_json
+         ${opts.evidence ? 't.verification_json' : 'NULL'} AS verification_json,
+         ${opts.evidence ? 't.notes_json' : 'NULL'} AS notes_json
        FROM board b JOIN tasks_tasks t ON t.id = b.id
        WHERE (? IS NULL OR b.state = ?)
          AND (b.srank, b.prio, b.pos, b.created, b.id) > (?, ?, ?, ?, ?)
@@ -551,6 +575,13 @@ async function readBranches(projectRoot: string): Promise<Map<string, ResumeBran
  * @returns The queue.
  */
 export async function readMergeQueue(projectRoot: string): Promise<ResumeMergeQueue> {
+  return (await readMergeQueueWithBodies(projectRoot)).queue;
+}
+
+/** {@link readMergeQueue}, keeping each open PR's body for task intent (T14997). */
+async function readMergeQueueWithBodies(
+  projectRoot: string,
+): Promise<{ queue: ResumeMergeQueue; bodies: Map<number, string> }> {
   const { defaultMergeTrainDeps, runMergeTrain } = await import('../tasks/merge-train.js');
   const { parseMergeDirectives } = await import('../tasks/merge-close.js');
   const deps = await defaultMergeTrainDeps(projectRoot);
@@ -565,8 +596,11 @@ export async function readMergeQueue(projectRoot: string): Promise<ResumeMergeQu
   };
   const result = await runMergeTrain(projectRoot, {}, { ...deps, github });
   if (!result.ran)
-    return { available: false, reason: result.skippedReason ?? result.stopped, prs: [] };
-  return {
+    return {
+      queue: { available: false, reason: result.skippedReason ?? result.stopped, prs: [] },
+      bodies,
+    };
+  const queue: ResumeMergeQueue = {
     available: true,
     ...(result.main ? { main: result.main } : {}),
     prs: result.decisions.map((decision) => ({
@@ -580,6 +614,7 @@ export async function readMergeQueue(projectRoot: string): Promise<ResumeMergeQu
       ),
     })),
   };
+  return { queue, bodies };
 }
 
 /** Non-terminal background jobs no live executor holds. */
@@ -727,7 +762,7 @@ export async function computeResumeBoard(
   const decisionOf = new Map(
     owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
   );
-  const [branches, mergeQueue, backgroundJobs, continuity, linked] = await Promise.all([
+  const [branches, queueRead, backgroundJobs, continuity, linked] = await Promise.all([
     guarded(
       warnings,
       'worktrees',
@@ -735,16 +770,26 @@ export async function computeResumeBoard(
       new Map<string, ResumeBranch>(),
     ),
     options.prs !== false
-      ? guarded<ResumeMergeQueue>(
+      ? guarded<{ queue: ResumeMergeQueue; bodies: Map<number, string> }>(
           warnings,
           'merge queue',
-          () => (options.readMergeQueue ?? readMergeQueue)(projectRoot),
-          { available: false, reason: 'GitHub could not be read', prs: [] },
+          async () => {
+            if (!options.readMergeQueue) return readMergeQueueWithBodies(projectRoot);
+            const read = await options.readMergeQueue(projectRoot);
+            return 'queue' in read ? read : { queue: read, bodies: new Map<number, string>() };
+          },
+          {
+            queue: { available: false, reason: 'GitHub could not be read', prs: [] },
+            bodies: new Map(),
+          },
         )
-      : Promise.resolve<ResumeMergeQueue>({
-          available: false,
-          reason: 'not read (--no-prs)',
-          prs: [],
+      : Promise.resolve({
+          queue: {
+            available: false,
+            reason: 'not read (--no-prs)',
+            prs: [],
+          } satisfies ResumeMergeQueue,
+          bodies: new Map<number, string>(),
         }),
     guarded(warnings, 'background jobs', () => readStalledJobs(projectRoot), []),
     guarded(warnings, 'sessions', () => readContinuity(accessor), []),
@@ -770,8 +815,55 @@ export async function computeResumeBoard(
     },
     { workstreams: [], nextSuggested: [], openBlockers: [], sessionsRead: 0, truncated: false },
   );
+  const mergeQueue = queueRead.queue;
   const blockers = pageBlockers(db, ids);
   const epics = pageEpics(db, ids);
+  // T14997: intent from normal work for every in-flight task on the page.
+  const inFlight = page.rows
+    .filter(
+      (row) =>
+        (row.state !== 'ready' && row.state !== 'proposed') ||
+        row.waiting_on !== null ||
+        branches.has(row.id) ||
+        linked.some((pr) => pr.taskId === row.id),
+    )
+    .map((row) => row.id);
+  const [commits, decisions, mbx] = await Promise.all([
+    guarded(
+      warnings,
+      'branch commits',
+      async () => {
+        const out = new Map<string, HeadCommit>();
+        for (const id of inFlight) {
+          const branch = branches.get(id);
+          const commit = branch ? await readHeadCommit(branch) : null;
+          if (commit) out.set(id, commit);
+        }
+        return out;
+      },
+      new Map<string, HeadCommit>(),
+    ),
+    guarded(warnings, 'decisions', () => readTaskDecisions(projectRoot, ids), new Map()),
+    options.mbx === false
+      ? Promise.resolve({ byTask: new Map<string, ResumeIntentEntry>(), warning: null })
+      : readMbxIntents(inFlight, options.readMbxIntent),
+  ]);
+  if (mbx.warning) warnings.push(mbx.warning);
+  const prBodiesOf = (taskId: string): Array<{ number: number; body: string; at: string | null }> =>
+    mergeQueue.prs
+      .filter(
+        (pr) =>
+          pr.tasks.includes(taskId) ||
+          linked.some((l) => l.taskId === taskId && l.prNumber === pr.number),
+      )
+      .flatMap((pr) => {
+        const body = queueRead.bodies.get(pr.number);
+        // gh's open-PR read carries no edit time; a read time is not when it was written.
+        return body === undefined ? [] : [{ number: pr.number, body, at: null }];
+      });
+  const ownerQuestionOf = new Map(
+    owner.flatMap((q): Array<[string, ResumeOwnerItem]> => (q.taskId ? [[q.taskId, q]] : [])),
+  );
   // T14926: claims whose agent went offline past the threshold, with the one release command.
   const unowned = await guarded(
     warnings,
@@ -797,6 +889,19 @@ export async function computeResumeBoard(
     waitingOnOwner: row.state === 'waiting-on-owner' || decisionOf.has(row.id),
     ownerDecisionId: decisionOf.get(row.id) ?? null,
     waitingOn: row.waiting_on,
+    wait: waitOf(row.waiting_on, row.waiting_for, row.waiting_until, now),
+    intent: inFlight.includes(row.id)
+      ? buildIntent({
+          notesJson: row.notes_json,
+          commit: commits.get(row.id) ?? null,
+          linkedPrs: linked.filter((pr) => pr.taskId === row.id),
+          prBodies: prBodiesOf(row.id),
+          ownerQuestion: ownerQuestionOf.get(row.id) ?? null,
+          decisions: decisions.get(row.id) ?? [],
+          mbx: mbx.byTask.get(row.id) ?? null,
+        })
+      : null,
+    decisions: decisions.get(row.id) ?? [],
     claim: row.claimed_by_session
       ? {
           agentId: row.claimed_by_agent,
