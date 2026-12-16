@@ -115,23 +115,41 @@ function taskValues(gitRoot: string, branch: string): string[] {
   }
 }
 
+/** Block this thread for `ms` (a retry backoff in synchronous git code). */
+function pause(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Whether `values` is one or more lines, every one `value`. */
+function allEqual(values: readonly string[], value: string): boolean {
+  return values.length > 0 && values.every((v) => v === value);
+}
+
 /**
  * Change the task binding of `branch` from `expected` to `next` only if it
  * still holds `expected` (null: no binding). Each git call is conditional and
  * runs under git's `config.lock`, so a binding written by someone else is never
- * overwritten: `expected` is removed with `git config --unset --fixed-value`
- * (which removes nothing unless the value equals it), `next` is added with
- * `--add`, and the result is read back. If anything but `next` alone is
- * recorded, the line this call added is withdrawn again (`--unset
- * --fixed-value`) and the call reports failure. (A one-call `--replace-all
- * --fixed-value` is no compare-and-set: git appends when the value matches
- * nothing.)
+ * overwritten:
+ *
+ * - Already `next` (say `post-checkout` bound it before `createWorktree`
+ *   records it): success with no write; duplicate `next` lines left by
+ *   earlier versions are collapsed into one (`--replace-all --fixed-value`).
+ * - Otherwise `expected` is removed with `--unset-all --fixed-value` (which
+ *   removes nothing unless the value equals it), `next` is added with
+ *   `--add`, and the result is read back. A lost race withdraws exactly the
+ *   one line this call added; another writer's value is kept.
+ * - If `--add` fails after the removal (a held `config.lock`: the race
+ *   itself), `expected` is restored, retrying while the lock is held, unless
+ *   another writer recorded a binding in the meantime.
+ *
+ * (A one-call `--replace-all --fixed-value` is no compare-and-set: git
+ * appends when the value matches nothing.)
  *
  * @param gitRoot - Any directory of the repository.
  * @param branch - Branch name.
  * @param expected - The binding the change was planned against, or null for none.
  * @param next - The binding to write, or null to remove it.
- * @returns True when the binding was `expected` and is now `next`.
+ * @returns True when the binding is now `next` alone (written, or already so).
  * @example
  * ```ts
  * compareAndSetBranchTask('/repo', 'fix-login', null, 'T5'); // false if someone bound it first
@@ -146,22 +164,47 @@ export function compareAndSetBranchTask(
   if (expected !== null && !TASK_ID.test(expected)) return false;
   if (next !== null && !TASK_ID.test(next)) return false;
   const key = `branch.${branch}.${BRANCH_TASK_CONFIG_KEY}`;
+  const collapse = (value: string): boolean =>
+    gitSilent(['config', '--replace-all', '--fixed-value', key, value, value], gitRoot);
   const holds = (value: string | null): boolean => {
     const values = taskValues(gitRoot, branch);
     return value === null ? values.length === 0 : values.length === 1 && values[0] === value;
   };
-  if (expected === next) return holds(next);
+  const current = taskValues(gitRoot, branch);
+  if (next === null ? current.length === 0 : allEqual(current, next)) {
+    if (next !== null && current.length > 1) collapse(next);
+    return holds(next);
+  }
+  if (expected === null ? current.length > 0 : !allEqual(current, expected)) return false;
   if (
     expected !== null &&
-    !gitSilent(['config', '--unset', '--fixed-value', key, expected], gitRoot)
+    !gitSilent(['config', '--unset-all', '--fixed-value', key, expected], gitRoot)
   )
-    return false; // the binding is not `expected` (or is several values)
+    return false; // changed since it was read
   if (next === null) return holds(null);
-  if (!gitSilent(['config', '--add', key, next], gitRoot)) return false;
-  if (holds(next)) return true;
-  // Another binding was there (or landed between the two locked calls): withdraw ours.
-  gitSilent(['config', '--unset', '--fixed-value', key, next], gitRoot);
+  if (!gitSilent(['config', '--add', key, next], gitRoot)) {
+    if (expected !== null) restoreBinding(gitRoot, key, branch, expected);
+    return false;
+  }
+  const after = taskValues(gitRoot, branch);
+  if (allEqual(after, next)) {
+    if (after.length > 1) collapse(next); // another writer bound the same task
+    return holds(next);
+  }
+  // Another binding landed between the locked calls: withdraw exactly our line.
+  if (after.filter((v) => v === next).length === 1)
+    gitSilent(['config', '--unset', '--fixed-value', key, next], gitRoot);
+  else collapse(next); // ours plus another writer's identical line: keep one
   return false;
+}
+
+/** Put `value` back after a failed write removed it, unless another binding was written since. */
+function restoreBinding(gitRoot: string, key: string, branch: string, value: string): void {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (taskValues(gitRoot, branch).length > 0) return;
+    if (gitSilent(['config', '--add', key, value], gitRoot)) return;
+    pause(100); // config.lock is held; git config fails at once rather than waiting
+  }
 }
 
 /**

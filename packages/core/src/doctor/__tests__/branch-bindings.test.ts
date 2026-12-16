@@ -406,6 +406,20 @@ describe('commits that bypass commit-msg (T14995 AC2)', () => {
 
   afterEach(() => rmSync(repo, { recursive: true, force: true }));
 
+  it('spawn after post-checkout: git worktree add -b binds once, and recording again adds no duplicate', async () => {
+    const path = join(repo, '..', `${repo.split('/').pop()}-wt`);
+    git('worktree', 'add', '-q', '-b', 'task/T43-y', path);
+    expect(git('config', '--get-all', 'branch.task/T43-y.cleoTask')).toBe('T43');
+    const { recordBranchBinding } = await import('@cleocode/worktree/branch-binding.js');
+    recordBranchBinding(repo, 'task/T43-y', 'T43', 'ses_spawn');
+    expect(git('config', '--get-all', 'branch.task/T43-y.cleoTask')).toBe('T43');
+    const rebind = bindingRepair('task/T43-y', 'T43', 'T44', 'test');
+    expect((await applyBindingRepairs(repo, [rebind])).applied).toEqual([rebind]);
+    expect(await undoBindingRepair(repo, rebind)).toBe(true);
+    expect(git('config', '--get-all', 'branch.task/T43-y.cleoTask')).toBe('T43');
+    rmSync(path, { recursive: true, force: true });
+  });
+
   it('a real git revert --no-edit has no trailer and is attributed from the binding', () => {
     git('checkout', '-q', '-b', 'task/T42-x');
     writeFileSync(join(repo, 'a.txt'), 'a\n');

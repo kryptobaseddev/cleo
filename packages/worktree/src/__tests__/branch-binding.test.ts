@@ -6,10 +6,30 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+/** Lets a test act around one git call (here: hold config.lock while it runs). */
+const gitHook = vi.hoisted(() => ({
+  around: null as null | ((args: string[]) => (() => void) | undefined),
+}));
+vi.mock('../git.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../git.js')>();
+  return {
+    ...real,
+    gitSilent: (args: string[], cwd: string, timeoutMs?: number): boolean => {
+      const after = gitHook.around?.(args);
+      try {
+        return real.gitSilent(args, cwd, timeoutMs);
+      } finally {
+        after?.();
+      }
+    },
+  };
+});
+
 import {
   compareAndSetBranchTask,
   readBranchBinding,
@@ -32,7 +52,19 @@ beforeEach(() => {
   git('branch', 'task/T1-x');
 });
 
-afterEach(() => rmSync(repo, { recursive: true, force: true }));
+afterEach(() => {
+  gitHook.around = null;
+  rmSync(repo, { recursive: true, force: true });
+});
+
+/** Every value of the task key (a duplicate shows twice). */
+const values = (branch = 'task/T1-x'): string[] => {
+  try {
+    return git('config', '--get-all', `branch.${branch}.cleoTask`).split('\n');
+  } catch {
+    return [];
+  }
+};
 
 describe('branch bindings (T14995)', () => {
   it('records a binding with its session and reads it back', () => {
@@ -97,5 +129,47 @@ describe('branch bindings (T14995)', () => {
     // expected none: added
     expect(compareAndSetBranchTask(repo, 'task/T1-x', null, 'T4')).toBe(true);
     expect(values()).toEqual(['T4']);
+  });
+
+  it('a compare-and-set to the value already bound succeeds without a duplicate line (round 3)', () => {
+    git('config', 'branch.task/T1-x.cleoTask', 'T1'); // what post-checkout recorded
+    expect(compareAndSetBranchTask(repo, 'task/T1-x', null, 'T1')).toBe(true);
+    expect(values()).toEqual(['T1']);
+    expect(recordBranchBinding(repo, 'task/T1-x', 'T1').previous).not.toBe('T2');
+    expect(values()).toEqual(['T1']);
+    expect(compareAndSetBranchTask(repo, 'task/T1-x', 'T1', 'T2')).toBe(true);
+    expect(values()).toEqual(['T2']);
+  });
+
+  it('repairs a pre-existing duplicate binding', () => {
+    git('config', '--add', 'branch.task/T1-x.cleoTask', 'T1');
+    git('config', '--add', 'branch.task/T1-x.cleoTask', 'T1');
+    expect(compareAndSetBranchTask(repo, 'task/T1-x', null, 'T1')).toBe(true);
+    expect(values()).toEqual(['T1']);
+    git('config', '--add', 'branch.task/T1-x.cleoTask', 'T1');
+    expect(compareAndSetBranchTask(repo, 'task/T1-x', 'T1', 'T2')).toBe(true);
+    expect(values()).toEqual(['T2']);
+  });
+
+  it('withdraws only its own line when another writer bound the same branch', () => {
+    git('config', '--add', 'branch.task/T1-x.cleoTask', 'T3');
+    git('config', '--add', 'branch.task/T1-x.cleoTask', 'T2');
+    expect(compareAndSetBranchTask(repo, 'task/T1-x', null, 'T2')).toBe(false);
+    expect(values()).toEqual(['T3', 'T2']);
+  });
+
+  it('restores the expected value when the write after its removal hits a held config.lock', () => {
+    git('config', 'branch.task/T1-x.cleoTask', 'T1');
+    const lock = join(repo, '.git', 'config.lock');
+    let held = false;
+    gitHook.around = (args) => {
+      if (held || !args.includes('--add') || args.at(-1) !== 'T2') return undefined;
+      held = true;
+      writeFileSync(lock, ''); // another git config holds the lock for this one call
+      return () => rmSync(lock, { force: true });
+    };
+    expect(compareAndSetBranchTask(repo, 'task/T1-x', 'T1', 'T2')).toBe(false);
+    expect(held).toBe(true);
+    expect(values()).toEqual(['T1']);
   });
 });
