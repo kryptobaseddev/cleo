@@ -264,14 +264,10 @@ describe('cleo doctor agentmbx check', () => {
   });
 });
 
-describe('@cleocode/cleo dependency (AC1, AC4)', () => {
+describe('@cleocode/cleo package (AC4)', () => {
   const pkg = JSON.parse(
     readFileSync(fileURLToPath(new URL('../../../../cleo/package.json', import.meta.url)), 'utf8'),
-  ) as { dependencies: Record<string, string>; scripts: Record<string, string> };
-
-  it('declares agentmbx in the tested range as a regular dependency', () => {
-    expect(pkg.dependencies['agentmbx']).toBe(AGENTMBX_TESTED_RANGE);
-  });
+  ) as { scripts: Record<string, string> };
 
   it('has no uninstall hook that could touch the agentmbx store', () => {
     expect(Object.keys(pkg.scripts).filter((s) => /uninstall/.test(s))).toEqual([]);

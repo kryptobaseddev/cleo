@@ -2,12 +2,11 @@
 id: cleo-adopts-host-agentmbx
 tasks: [T14980]
 kind: feat
-summary: "cleo depends on agentmbx ^0.5.67, adopts the host's one install (cleo upgrade agentmbx) and embeds agentmbx doctor --json in cleo doctor"
+summary: "cleo adopts the host's one agentmbx install in its tested range ^0.5.67 (cleo upgrade agentmbx) and embeds agentmbx doctor --json in cleo doctor"
 ---
 
-`@cleocode/cleo` now declares `agentmbx` in its tested range (`^0.5.67`) as a
-regular dependency (ADR-100, D11258). CLEO finds the host's one install through
-`agentmbx version --json`.
+CLEO finds the host's one agentmbx install through `agentmbx version --json`
+and checks it against the tested range `^0.5.67` (ADR-100, D11258).
 
 `cleo upgrade agentmbx` adopts it: an install in range gets `agentmbx setup
 --yes` and then `agentmbx doctor --json`; an npm install below the range is

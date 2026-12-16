@@ -20,9 +20,8 @@ import { dirname } from 'node:path';
 import { type MbxRunner, mbxVersionAtLeast, runnerOf } from './agentmbx.js';
 
 /**
- * npm range of agentmbx that CLEO is tested against. `@cleocode/cleo`
- * declares the same range as a regular dependency (a test keeps the two
- * equal).
+ * npm range of agentmbx that CLEO is tested against. CLEO adopts the host's
+ * install in this range; it does not depend on the agentmbx npm package.
  */
 export const AGENTMBX_TESTED_RANGE = '^0.5.67';
 
