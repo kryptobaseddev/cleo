@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.18.0
+version: 3.19.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.18.0
+  version: 3.19.0
   tier: core
   install: harness
   covers:
@@ -499,7 +499,7 @@ cleo add "Title" --parent T001 --description "..."
 
 # Session management
 cleo session status          # Current session
-cleo session end --note "Completed X, Y, Z"
+cleo update T001 --note "Completed X, Y; next Z"   # intent cleo resume shows; session end is optional
 ```
 
 ---

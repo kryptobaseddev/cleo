@@ -334,6 +334,21 @@ describe('a fresh session resumes an in-flight PR train with no handoff (T14997)
         .success,
     ).toBe(true);
     expect((await accessor.loadSingleTask('T9201'))?.waitingFor).toBe('kimi-dev replies');
+    // Moving the wait elsewhere drops the old trigger; the same value keeps it.
+    expect(
+      (await taskUpdate(root, 'T9201', { waitingUntil: '2026-12-20T00:00:00Z' })).success,
+    ).toBe(true);
+    expect((await taskUpdate(root, 'T9201', { waitingOn: 'person' })).success).toBe(true);
+    expect((await accessor.loadSingleTask('T9201'))?.waitingFor).toBe('kimi-dev replies');
+    expect((await taskUpdate(root, 'T9201', { waitingOn: 'pr' })).success).toBe(true);
+    const moved = await accessor.loadSingleTask('T9201');
+    expect(moved?.waitingOn).toBe('pr');
+    expect(moved?.waitingFor ?? null).toBeNull();
+    expect(moved?.waitingUntil ?? null).toBeNull();
+    expect(
+      (await taskUpdate(root, 'T9201', { waitingOn: 'ci', waitingFor: 'main green' })).success,
+    ).toBe(true);
+    expect((await accessor.loadSingleTask('T9201'))?.waitingFor).toBe('main green');
     expect((await taskUpdate(root, 'T9201', { waitingOn: 'none' })).success).toBe(true);
     const cleared = await accessor.loadSingleTask('T9201');
     expect(cleared?.waitingOn ?? null).toBeNull();

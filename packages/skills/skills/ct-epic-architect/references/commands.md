@@ -30,7 +30,7 @@ Complete reference of task system commands for epic creation and management.
 # Resume session
 {{TASK_SESSION_RESUME_CMD}} {{SESSION_ID}}
 
-# End session (work complete for now)
+# End session (optional: never required for recovery; cleo resume derives intent)
 {{TASK_SESSION_END_CMD}} --note "Epic completed"
 
 # Close session permanently (all tasks must be done)

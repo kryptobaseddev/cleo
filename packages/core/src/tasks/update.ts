@@ -634,8 +634,9 @@ export async function updateTask(
   if (options.waitingOn !== undefined) {
     task.waitingOn = options.waitingOn;
     changes.push('waitingOn');
-    // T14997: a cleared wait clears its trigger with it.
-    if (options.waitingOn === null) {
+    // T14997: a cleared or changed wait drops its old trigger; a trigger given
+    // in the same call is applied below.
+    if (options.waitingOn !== (baseline.waitingOn ?? null)) {
       task.waitingFor = null;
       task.waitingUntil = null;
     }

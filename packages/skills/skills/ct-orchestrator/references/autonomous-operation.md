@@ -123,7 +123,7 @@ cleo orchestrate next <epic_id>
 | Code | Constant | Meaning | Recovery |
 |------|----------|---------|----------|
 | 64 | EXIT_AUTONOMOUS_BOUNDARY | HITL gate reached | Wait for human decision |
-| 65 | EXIT_HANDOFF_REQUIRED | Must generate handoff | Generate handoff, then stop |
+| 65 | EXIT_HANDOFF_REQUIRED | Must stop (context limit) | Stop at a commit; no handoff doc (`cleo resume` derives intent) |
 | 66 | EXIT_RESUME_FAILED | Resume failed | Verify session/handoff state |
 | 67 | EXIT_CONCURRENT_SESSION | Scope conflict | Wait or use different scope |
 
