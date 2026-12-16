@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.17.6
+version: 3.18.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.17.6
+  version: 3.18.0
   tier: core
   install: harness
   covers:
@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-12-06
+  lastReviewed: 2026-12-16
   stability: stable
 ---
 
@@ -115,6 +115,17 @@ commit-msg also stamps `Cleo-Session:` / `Cleo-Agent:` trailers from `CLEO_SESSI
 `CLEO_AGENT_ID` (replacing them on an amend; T14718): a PR's commit trailers name its
 authors for `cleo review verdict`, alongside the task's claimants. Commit with your own
 session exported, or the delivering session must `cleo claim` the task.
+
+A branch is bound to its task when it is created (T14995): `createWorktree`,
+`cleo worktree adopt` and `post-checkout` (on `git checkout -b task/T####-*`) set
+`git config branch.<name>.cleoTask` (the hook adds `cleoSession` from `CLEO_SESSION_ID`);
+an existing binding is never overwritten and git carries it across `git branch -m`.
+commit-msg writes the bound task (else the task the branch name carries) as a
+`Cleo-Task:` trailer. `cleo doctor bindings` reports drift (renamed or reused branches,
+retargeted PRs, `Closes:` on an epic or closed task, unbound branches, PRs and worktrees,
+tasks with several open PRs) and is a dry run; `cleo doctor bindings --apply` sets the
+unambiguous bindings, each with its undo command. The pre-merge `cleo/merge-close`
+status fails a `Closes:` line naming an epic or an already-closed task.
 
 The managed pre-commit refuses CLEO runtime state staged at ANY path (T14189):
 `cleo.db`/`brain.db`/`tasks.db` and their WAL sidecars by name, a `project-info.json`
