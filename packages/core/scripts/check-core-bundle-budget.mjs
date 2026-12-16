@@ -134,8 +134,16 @@ const DIST_DIR = join(PKG_ROOT, 'dist');
  * the .js.map files: they point at ../src/*.ts, which the package files list does not
  * ship, so they resolve nothing for an npm consumer (the same reason T14339 dropped the
  * declaration maps). That changes stack traces in the monorepo, so it is a separate task.
+ *
+ * Raised 47 MB -> 48 MB (T14996, 2026-12-16). PR #3201's Core Bundle Budget measured
+ * 47.02 MB (5214 files), 18.6 KB over. The growth is the crash-safe sessions code
+ * (sessions/orphan-recovery.js, the binding compare-and-set and crash-resume receipt in
+ * store/session-store.js, sessions/background-jobs.js) on top of #3199's git inventory.
+ * It is source, not a dep or an asset: Pass B still reports no undeclared bare import and
+ * the submodule budgets above all pass. The coordinator left this to the worker; the
+ * shrink that restores headroom is T14912 (drop the 13.8 MB of core .js.map files).
  */
-export const MAX_CORE_DIST_MB = 47;
+export const MAX_CORE_DIST_MB = 48;
 
 /** The uncompressed dist budget expressed in bytes. */
 export const MAX_CORE_DIST_BYTES = MAX_CORE_DIST_MB * 1024 * 1024;
