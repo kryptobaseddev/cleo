@@ -200,7 +200,12 @@ export async function readResumeGit(
   }
   const last = branches.at(-1);
   const truncated = remaining.length > branches.length;
-  const unassessed = branches.filter((row) => row.unassessed.length).length;
+  // A failed ref inventory leaves rows unknown, so it counts as unassessed even with no rows.
+  const unassessed =
+    branches.filter((row) => row.unassessed.length).length + (raw === null ? 1 : 0);
+  const reasons = [...new Set(branches.flatMap((row) => row.unassessed))];
+  if (raw === null && !reasons.includes('ref inventory unavailable'))
+    reasons.unshift('ref inventory unavailable');
   const gitPage: ResumeGitState = {
     branches,
     anomalies,
@@ -210,12 +215,33 @@ export async function readResumeGit(
       limit,
       truncated,
       nextCursor: truncated && last ? Buffer.from(key(last)).toString('base64url') : null,
-      assessed: branches.length - unassessed,
+      assessed: branches.filter((row) => !row.unassessed.length).length,
       unassessed,
-      reasons: [...new Set(branches.flatMap((row) => row.unassessed))],
+      reasons,
     },
   };
   return { git: gitPage, byTask };
+}
+
+/**
+ * The Git page when the inventory could not be read at all: no rows, and the
+ * coverage says so instead of reading as zero rows fully assessed (T14994).
+ */
+export function unassessedResumeGit(limit: number, reason: string): ResumeGitState {
+  return {
+    branches: [],
+    anomalies: [],
+    coverage: {
+      total: 0,
+      returned: 0,
+      limit,
+      truncated: false,
+      nextCursor: null,
+      assessed: 0,
+      unassessed: 1,
+      reasons: [reason],
+    },
+  };
 }
 
 /** Join by source branch even when the local checkout is ahead of the reviewed head. */

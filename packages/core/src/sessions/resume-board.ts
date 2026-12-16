@@ -31,6 +31,7 @@ import type {
   ResumeMergeQueue,
   ResumeOwnerItem,
   ResumeRespawn,
+  ResumeSectionCap,
   ResumeSessionNote,
   ResumeStateClass,
   ResumeStateCounts,
@@ -67,6 +68,14 @@ export const RESUME_DEFAULT_LIMIT = 50;
 
 /** Largest page a caller may ask for. */
 export const RESUME_MAX_LIMIT = 500;
+
+/**
+ * Rows kept in each section the page size does not cover (epics, respawn,
+ * unowned claims, project handoff workstreams), so a default board fits its
+ * token ceiling on a large store. `sections` gives each one's total and the
+ * command that lists it all (T14994).
+ */
+export const RESUME_SECTION_LIMIT = 10;
 
 /** The command that prints the whole board. */
 const RESUME_COMMAND = 'cleo resume';
@@ -734,7 +743,7 @@ export async function computeResumeBoard(
   const decisionOf = new Map(
     owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
   );
-  const { readResumeGit, attachResumePrs } = await import('./resume-git.js');
+  const { readResumeGit, attachResumePrs, unassessedResumeGit } = await import('./resume-git.js');
   const [inventory, mergeQueue, backgroundJobs, continuity, linked] = await Promise.all([
     guarded(
       warnings,
@@ -768,9 +777,11 @@ export async function computeResumeBoard(
       [],
     ),
   ]);
-  const git = inventory?.git ?? null;
+  const git =
+    inventory?.git ??
+    unassessedResumeGit(limit, warnings.find((w) => w.startsWith('worktrees:')) ?? 'worktrees');
   const branches = inventory?.byTask ?? new Map<string, ResumeBranch>();
-  if (git) attachResumePrs(git, mergeQueue);
+  attachResumePrs(git, mergeQueue);
   // T14958: every workstream's newest handoff, so one ended worker never hides the rest.
   const projectHandoff = await guarded<ProjectHandoff>(
     warnings,
@@ -823,30 +834,63 @@ export async function computeResumeBoard(
   }));
 
   // Respawns: the first paused tasks (their count is summary.open.paused).
-  const respawn = readPage(db, now, { state: 'paused', limit: 50, evidence: false }).rows.map(
-    respawnOf,
-  );
+  const respawn = readPage(db, now, {
+    state: 'paused',
+    limit: RESUME_SECTION_LIMIT,
+    evidence: false,
+  }).rows.map(respawnOf);
+  const epicRollups = await rollupEpics(db, accessor, now, RESUME_SECTION_LIMIT);
+  const cap = (total: number, returned: number, full: string): ResumeSectionCap => ({
+    total,
+    returned,
+    truncated: total > returned,
+    full,
+  });
+  const sections: ResumeBoard['sections'] = {
+    epics: cap(
+      epicRollups.coverage.total,
+      epicRollups.items.length,
+      'cleo list --type epic --limit 0',
+    ),
+    respawn: cap(summary.open.paused, respawn.length, 'cleo resume --state paused --limit 500'),
+    unowned: cap(
+      unowned.items.length,
+      Math.min(unowned.items.length, RESUME_SECTION_LIMIT),
+      'cleo unclaim --unowned --dry-run',
+    ),
+    projectHandoff: cap(
+      projectHandoff.workstreams.length,
+      Math.min(projectHandoff.workstreams.length, RESUME_SECTION_LIMIT),
+      'cleo briefing',
+    ),
+  };
   const matched = options.state
     ? summary.open[options.state]
     : Object.values(summary.open).reduce((sum, n) => sum + n, 0);
 
   return {
     generatedAt: new Date().toISOString(),
+    // Before the long sections: budget truncation drops keys from the end, so the
+    // pointers to each full view outlive the rows they stand for.
+    sections,
     summary,
     tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit), items },
-    epics: await rollupEpics(db, accessor, now, RESUME_DEFAULT_LIMIT),
+    epics: epicRollups,
     git,
     mergeQueue,
     ownerInput: owner,
     backgroundJobs,
     respawn,
-    unowned,
+    unowned: { ...unowned, items: unowned.items.slice(0, RESUME_SECTION_LIMIT) },
     spawnCommands: [
       ...respawn.map((r) => r.spawn),
       ...topIds(db, now, 'ready', 20).map(spawnCommand),
     ].slice(0, 20),
     continuity,
-    projectHandoff,
+    projectHandoff: {
+      ...projectHandoff,
+      workstreams: projectHandoff.workstreams.slice(0, RESUME_SECTION_LIMIT),
+    },
     warnings,
   };
 }

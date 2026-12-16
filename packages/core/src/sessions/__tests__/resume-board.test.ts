@@ -48,7 +48,12 @@ import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
-import { computeResumeBoard, computeResumeSummary, readMergeQueue } from '../resume-board.js';
+import {
+  computeResumeBoard,
+  computeResumeSummary,
+  RESUME_SECTION_LIMIT,
+  readMergeQueue,
+} from '../resume-board.js';
 
 /** Open filler tasks past the briefing cap. */
 const FILLER = OPEN_SCOPE_TASK_CAP + 100;
@@ -240,7 +245,7 @@ it('pages Git refs and five anomalies within the cold resume budget (T14994)', a
     }),
   });
   expect(performance.now() - start).toBeLessThan(2000);
-  const envelope = { success: true, data: board, meta: { operation: 'session.resume' } };
+  const envelope = { success: true, data: board, meta: { operation: 'resume.board' } };
   expect(Buffer.byteLength(JSON.stringify(envelope))).toBeLessThan(64_000);
   expect(estimateTokens(envelope)).toBeLessThan(24_000);
   expect(board.tasks.items).toHaveLength(50);
@@ -326,6 +331,136 @@ it('pages Git refs and five anomalies within the cold resume budget (T14994)', a
       ahead: 1,
       behind: 2,
     });
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('fits a default board on a store as large as cleocode, capping sections with pointers (T14994)', async () => {
+  // cleocode at v2026.12.9: 294 open epics, 50+ paused claims, 64 unowned claims,
+  // 20 handoff workstreams and more than 50 Git refs.
+  const accessor = await getTaskAccessor(root);
+  for (let i = 0; i < 25; i++)
+    await accessor.upsertSingleSession({
+      ...session(`ses_end${i}`, 'ended'),
+      handoffJson: JSON.stringify({
+        note: `Workstream ${i}: finished the reader, next wire the writer and rerun the gate`,
+        lastTask: `T${30000 + i}`,
+        nextSuggested: [`T${30100 + i}`, `T${30200 + i}`],
+      }),
+    });
+  const db = getNativeTasksDb(root);
+  if (!db) throw new Error('no store');
+  const insert = db.prepare(
+    `INSERT INTO tasks_tasks (id, title, description, status, priority, type, position, created_at,
+       updated_at, claimed_by_session, claimed_by_agent, claimed_at, lease_expires_at)
+     VALUES (?, ?, '', ?, 'high', ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  db.exec('BEGIN');
+  for (let i = 0; i < 300; i++)
+    insert.run(
+      `T${40000 + i}`,
+      `Epic ${i}: a long-running stream of related work items`,
+      'pending',
+      'epic',
+      i,
+      AT,
+      AT,
+      null,
+      null,
+      null,
+      null,
+    );
+  for (let i = 0; i < 70; i++)
+    insert.run(
+      `T${41000 + i}`,
+      `Paused ${i}: an agent claimed this and its session went away`,
+      'active',
+      'task',
+      i,
+      AT,
+      AT,
+      'ses_gone',
+      `agent-${i}`,
+      AT,
+      PAST,
+    );
+  db.exec('COMMIT');
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      input: '',
+    }).trim();
+  git('init', '-b', 'main');
+  await writeFile(join(root, '.gitignore'), '.cleo/\n');
+  git('add', '.gitignore');
+  git('commit', '--no-gpg-sign', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/main', base);
+  execFileSync('git', ['update-ref', '--stdin'], {
+    cwd: root,
+    input: Array.from(
+      { length: 80 },
+      (_, i) =>
+        [
+          `create refs/heads/task/T${41000 + i} ${base}`,
+          `create refs/remotes/origin/task/T${41000 + i} ${base}`,
+        ].join('\n') + '\n',
+    ).join(''),
+  });
+
+  const board = await computeResumeBoard(root, { prs: false });
+  expect(estimateTokens(board)).toBeLessThan(24_000);
+  expect(board.tasks.items).toHaveLength(50);
+  expect(board.git?.branches).toHaveLength(50);
+  expect(board.sections).toEqual({
+    epics: {
+      total: 301,
+      returned: RESUME_SECTION_LIMIT,
+      truncated: true,
+      full: 'cleo list --type epic --limit 0',
+    },
+    respawn: {
+      total: 71,
+      returned: RESUME_SECTION_LIMIT,
+      truncated: true,
+      full: 'cleo resume --state paused --limit 500',
+    },
+    unowned: expect.objectContaining({
+      returned: RESUME_SECTION_LIMIT,
+      truncated: true,
+      full: 'cleo unclaim --unowned --dry-run',
+    }),
+    projectHandoff: expect.objectContaining({
+      returned: RESUME_SECTION_LIMIT,
+      truncated: true,
+      full: 'cleo briefing',
+    }),
+  });
+  expect(board.sections.unowned.total).toBeGreaterThanOrEqual(64);
+  expect(board.sections.projectHandoff.total).toBeGreaterThanOrEqual(20);
+  expect(board.epics.items).toHaveLength(RESUME_SECTION_LIMIT);
+  expect(board.respawn).toHaveLength(RESUME_SECTION_LIMIT);
+  expect(board.unowned.items).toHaveLength(RESUME_SECTION_LIMIT);
+  expect(board.projectHandoff.workstreams).toHaveLength(RESUME_SECTION_LIMIT);
+});
+
+it('reports a Git read that failed completely as unassessed (T14994)', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const spy = vi.spyOn(bounded, 'runBoundedGit').mockResolvedValue({
+    code: 128,
+    stdout: '',
+    stderr: 'fatal: not a git repository',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  });
+  try {
+    const board = await computeResumeBoard(root, { prs: false });
+    expect(board.git.coverage).toMatchObject({ total: 0, assessed: 0, unassessed: 1 });
+    expect(board.git.coverage.reasons).toHaveLength(1);
+    expect(board.git.coverage.reasons[0]).toMatch(/^worktrees: |^ref inventory unavailable$/);
   } finally {
     spy.mockRestore();
   }

@@ -2535,6 +2535,7 @@ export type {
   ResumeOwnerItem,
   ResumePr,
   ResumeRespawn,
+  ResumeSectionCap,
   ResumeSessionNote,
   ResumeStateClass,
   ResumeStateCounts,

@@ -37,8 +37,14 @@ export const FOCUS_TOKEN_CEILING = 1500;
  */
 export const BRIEFING_TOKEN_CEILING = 4000;
 
-/** Resume carries up to 50 tasks and 50 Git rows by default, plus project rollups. */
+/** Resume carries up to 50 tasks and 50 Git rows by default, plus capped project rollups. */
 export const RESUME_TOKEN_CEILING = 24_000;
+
+/**
+ * Operation id of the `cleo resume` board (T14994). The command calls core
+ * directly, so this is its own id: `session.resume` is `cleo session resume <id>`.
+ */
+export const RESUME_BOARD_OPERATION = 'resume.board';
 
 /**
  * A per-operation budget policy: the ceiling and the overflow {@link BudgetMode}.
@@ -51,6 +57,15 @@ export interface BudgetPolicy {
   /** How to handle overflow (`'truncate'` or `'error'`). */
   readonly mode: BudgetMode;
 }
+
+/**
+ * `cleo resume` policy: an over-budget board drops trailing sections and is
+ * marked truncated, never refused (T14994).
+ */
+export const RESUME_BUDGET_POLICY: BudgetPolicy = {
+  budget: RESUME_TOKEN_CEILING,
+  mode: 'truncate',
+};
 
 /**
  * SSoT mapping canonical `<domain>.<operation>` keys to their budget policy.
@@ -68,7 +83,7 @@ export interface BudgetPolicy {
  * @task T11352
  */
 export const BUDGET_POLICIES: Readonly<Record<string, BudgetPolicy>> = {
-  'session.resume': { budget: RESUME_TOKEN_CEILING, mode: 'error' },
+  [RESUME_BOARD_OPERATION]: RESUME_BUDGET_POLICY,
   'focus.show': { budget: FOCUS_TOKEN_CEILING, mode: 'truncate' },
   'session.briefing.show': { budget: BRIEFING_TOKEN_CEILING, mode: 'truncate' },
 };

@@ -112,7 +112,7 @@ export interface ResumeGitState {
   coverage: ResumeCoverage & {
     /** Page rows with all applicable Git probes complete. */
     assessed: number;
-    /** Page rows with missing Git data. */
+    /** Page rows with missing Git data, plus one when the ref inventory itself could not be read. */
     unassessed: number;
     /** Distinct causes for missing assessments. */
     reasons: string[];
@@ -388,6 +388,18 @@ export interface ResumeSummary {
   next: string;
 }
 
+/** A board section cut to a few rows so a default page fits its token ceiling (T14994). */
+export interface ResumeSectionCap {
+  /** Rows the section holds in all. */
+  total: number;
+  /** Rows on this board. */
+  returned: number;
+  /** True when rows were left out. */
+  truncated: boolean;
+  /** The command that lists the whole section. */
+  full: string;
+}
+
 /** `cleo resume`: the whole project board. */
 export interface ResumeBoard {
   /** When it was computed. */
@@ -396,17 +408,17 @@ export interface ResumeBoard {
   summary: ResumeSummary;
   /** Open tasks, grouped by state class in this order, paged. */
   tasks: { coverage: ResumeCoverage; items: ResumeTask[] };
-  /** Epic rollups, most open work first, paged. */
+  /** Epic rollups, most open work first, capped (see `sections.epics`). */
   epics: { coverage: ResumeCoverage; items: ResumeEpicRollup[] };
-  /** Project-wide Git inventory, null when Git was unavailable. */
-  git: ResumeGitState | null;
+  /** Project-wide Git inventory; an unreadable inventory shows as unassessed with its reason. */
+  git: ResumeGitState;
   /** Open PRs with heads, review and CI state. */
   mergeQueue: ResumeMergeQueue;
   /** Open owner questions. */
   ownerInput: ResumeOwnerItem[];
   /** Background jobs to restart. */
   backgroundJobs: ResumeBackgroundJob[];
-  /** Agents to respawn. */
+  /** Agents to respawn, capped (see `sections.respawn`). */
   respawn: ResumeRespawn[];
   /**
    * Claims whose agent has been offline past the threshold (T14926): release
@@ -417,8 +429,10 @@ export interface ResumeBoard {
   spawnCommands: string[];
   /** Recently ended sessions, newest first. */
   continuity: ResumeSessionNote[];
-  /** The project handoff aggregated across sessions (T14958). */
+  /** The project handoff aggregated across sessions (T14958); workstreams capped. */
   projectHandoff: ProjectHandoff;
+  /** Sections cut to a few rows: each one's total and the command that lists it all (T14994). */
+  sections: Record<'epics' | 'respawn' | 'unowned' | 'projectHandoff', ResumeSectionCap>;
   /** Sources that could not be read; the rest of the board still stands. */
   warnings: string[];
 }
