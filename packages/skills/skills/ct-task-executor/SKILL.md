@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.17.0
+version: 2.18.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.17.0
+  version: 2.18.0
   tier: core
   install: harness
   covers:
@@ -29,7 +29,7 @@ metadata:
     - packages/core/src/validation/protocols/cant/implementation.cant
     - packages/core/src/validation/protocols/protocols-markdown/implementation.md
   loomStage: implementation
-  lastReviewed: 2026-12-14
+  lastReviewed: 2026-12-16
   stability: stable
 ---
 
@@ -392,6 +392,19 @@ releases every unowned claim in one audited command, then respawns each task:
 cleo unclaim --unowned --dry-run           # list them, release nothing
 cleo unclaim --unowned                     # release all; prints the spawn commands
 cleo unclaim T1234 --unowned --offline-minutes 90   # one task, another threshold
+```
+
+A crash or a forgotten `session end` loses nothing (T14996). A session whose
+harness is gone, or that went silent past the same threshold, is closed by the
+next unbound mutation or `cleo resume`, with a continuation derived from the
+audit log, its claims, branch commits and linked PRs. A mutation with no bound
+session starts one when the terminal identity is unambiguous; in the same
+harness and worktree it continues the crashed session and adopts its claims,
+reported once as `W_SESSION_CONTINUED`. From anywhere else, `cleo resume`
+lists the dead session under `orphans`, and one call takes its claims:
+
+```bash
+cleo claim adopt ses_20261216100000_abc123   # claim every task the orphan held
 ```
 
 ---
