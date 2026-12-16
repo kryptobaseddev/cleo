@@ -150,10 +150,15 @@ const realLocateIo: AgentMbxLocateIo = {
   read: (p) => readFileSync(p, 'utf8'),
 };
 
-/** How an entry was installed, from its realpath. */
-function kindOfEntry(real: string): AgentMbxLocatedKind {
+/**
+ * How an entry was installed, from its realpath: `null` for a package under
+ * a `node_modules/agentmbx/` that is not the global npm layout (pnpm, yarn,
+ * bun, or a project's own `node_modules`).
+ */
+function kindOfEntry(real: string): AgentMbxLocatedKind | null {
   const norm = real.replace(/\\/g, '/');
   if (npmPrefixOfBin(norm) !== null) return 'npm';
+  if (norm.includes(NODE_MODULES_AGENTMBX)) return null;
   if (/^mise(\.exe)?$/.test(basename(norm)) || norm.includes('/mise/shims/')) return 'mise';
   if (norm.endsWith('/bin/agentmbx.js')) return 'dev';
   return 'sea';
@@ -278,21 +283,61 @@ export interface AgentMbxAdoptionPlan {
   secondInstalls: string[];
 }
 
+/** The package directory segment every node_modules layout shares. */
+const NODE_MODULES_AGENTMBX = '/node_modules/agentmbx/';
+
+/** Path segments of package managers other than npm: their installs are never upgraded with npm. */
+const FOREIGN_SEGMENTS = new Set(['.pnpm', '.bun', '.yarn', 'pnpm', 'yarn', 'bun']);
+
 /**
- * The npm prefix that owns a global npm install, from the realpath of its
- * entry (`<prefix>/lib/node_modules/agentmbx/...` on POSIX,
- * `<prefix>/node_modules/agentmbx/...` on Windows).
+ * The npm prefix a global npm install would sit under, from the layout of
+ * the realpath of its entry alone: `<prefix>/lib/node_modules/agentmbx/...`
+ * on POSIX, `<prefix>/node_modules/agentmbx/...` for a Windows path (npm's
+ * Windows layout, `%AppData%\npm`). A `node_modules` nested in the prefix,
+ * a pnpm `.pnpm` store path, a yarn or bun global directory and a project's
+ * own `node_modules` are not that layout. A match is a candidate only:
+ * {@link npmGlobalInstallPrefix} also requires it to equal `npm prefix -g`.
  *
  * @param bin - Realpath of the running entry (`bin` of `version --json`).
- * @returns The prefix, or `null` when the path is not inside a global `node_modules`.
+ * @returns The prefix, or `null` when the path is not the global npm layout.
  */
 export function npmPrefixOfBin(bin: string): string | null {
   const norm = bin.replace(/\\/g, '/');
-  const at = norm.lastIndexOf('/node_modules/agentmbx/');
+  const at = norm.indexOf(NODE_MODULES_AGENTMBX);
   if (at < 0) return null;
-  const modulesParent = norm.slice(0, at);
-  const prefix = modulesParent.endsWith('/lib') ? dirname(modulesParent) : modulesParent;
-  return prefix.length > 0 ? prefix : null;
+  const parent = norm.slice(0, at);
+  if (parent.includes('/node_modules/') || parent.endsWith('/node_modules')) return null;
+  if (parent.split('/').some((s) => FOREIGN_SEGMENTS.has(s.toLowerCase()))) return null;
+  const windows = /^[A-Za-z]:\//.test(norm) || norm.startsWith('//');
+  if (windows) return parent.length > 0 ? parent : null;
+  if (!parent.endsWith('/lib')) return null;
+  const prefix = dirname(parent);
+  return prefix.length > 0 && prefix !== '/' ? prefix : null;
+}
+
+/** A prefix in one comparable form: forward slashes, no trailing slash, a Windows path lowercased. */
+function samePrefixForm(p: string): string {
+  const norm = p.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[A-Za-z]:\//.test(norm) || norm.startsWith('//') ? norm.toLowerCase() : norm;
+}
+
+/**
+ * The prefix CLEO may pass to `npm install -g --prefix`: the global npm
+ * layout of {@link npmPrefixOfBin}, and only when that prefix is the one
+ * `npm prefix -g` reports, so the install replaces the same copy and never
+ * writes a second one under another directory.
+ *
+ * @param bin - Realpath of the running entry.
+ * @param npmGlobalPrefix - Output of `npm prefix -g`, or `null` when unknown.
+ * @returns The prefix, or `null` when CLEO must not upgrade this install with npm.
+ */
+export function npmGlobalInstallPrefix(
+  bin: string | null,
+  npmGlobalPrefix: string | null,
+): string | null {
+  const prefix = bin === null ? null : npmPrefixOfBin(bin);
+  if (prefix === null || npmGlobalPrefix === null || npmGlobalPrefix.trim() === '') return null;
+  return samePrefixForm(prefix) === samePrefixForm(npmGlobalPrefix) ? prefix : null;
 }
 
 /** The command that installs agentmbx once on a host that has none. */
@@ -310,18 +355,22 @@ function belowRangePlan(
   kind: AgentMbxLocatedKind | null,
   bin: string | null,
   secondInstalls: string[],
+  npmGlobalPrefix: string | null,
 ): AgentMbxAdoptionPlan {
   const base = { version, secondInstalls };
-  const prefix = kind === 'npm' && bin !== null ? npmPrefixOfBin(bin) : null;
+  const inNodeModules = (bin ?? '').replace(/\\/g, '/').includes(NODE_MODULES_AGENTMBX);
+  const prefix = kind === 'npm' ? npmGlobalInstallPrefix(bin, npmGlobalPrefix) : null;
   if (prefix === null) {
     const how =
-      kind === 'sea'
-        ? 're-run the AgentMBX install script'
-        : kind === 'dev'
-          ? `update the git checkout at ${bin ?? '(unknown path)'} and rebuild it`
-          : kind === 'mise'
-            ? 'it runs through a mise shim: upgrade it with mise'
-            : 'upgrade it where it was installed';
+      kind === 'npm' || inNodeModules
+        ? `${bin} is not the global npm install under \`npm prefix -g\` (${npmGlobalPrefix ?? 'unknown'}); it looks like a pnpm, yarn, bun or project-local install: upgrade it with the package manager that installed it`
+        : kind === 'sea'
+          ? 're-run the AgentMBX install script'
+          : kind === 'dev'
+            ? `update the git checkout at ${bin ?? '(unknown path)'} and rebuild it`
+            : kind === 'mise'
+              ? 'it runs through a mise shim: upgrade it with mise'
+              : 'upgrade it where it was installed';
     return {
       ...base,
       action: 'upgrade-manually',
@@ -347,9 +396,13 @@ function belowRangePlan(
  * and never installs a second copy.
  *
  * @param probe - What {@link probeAgentMbxHost} found.
+ * @param npmGlobalPrefix - Output of `npm prefix -g`; an npm upgrade is planned only for an install under it.
  * @returns The plan; pure.
  */
-export function planAgentMbxAdoption(probe: AgentMbxHostProbe): AgentMbxAdoptionPlan {
+export function planAgentMbxAdoption(
+  probe: AgentMbxHostProbe,
+  npmGlobalPrefix: string | null = null,
+): AgentMbxAdoptionPlan {
   if (probe.state === 'absent') {
     return {
       action: 'absent',
@@ -362,7 +415,13 @@ export function planAgentMbxAdoption(probe: AgentMbxHostProbe): AgentMbxAdoption
   if (probe.state === 'no-contract') {
     // Every release below the tested minimum lacks `version --json`: its kind comes from its path.
     if (probe.version !== null && !mbxVersionAtLeast(probe.version, AGENTMBX_TESTED_MIN)) {
-      return belowRangePlan(probe.version, probe.location.installKind, probe.location.bin, []);
+      return belowRangePlan(
+        probe.version,
+        probe.location.installKind,
+        probe.location.bin,
+        [],
+        npmGlobalPrefix,
+      );
     }
     return {
       action: 'upgrade-manually',
@@ -391,7 +450,7 @@ export function planAgentMbxAdoption(probe: AgentMbxHostProbe): AgentMbxAdoption
       steps: SETUP_STEPS.map((s) => [...s]),
     };
   }
-  return belowRangePlan(host.version, host.installKind, host.bin, secondInstalls);
+  return belowRangePlan(host.version, host.installKind, host.bin, secondInstalls, npmGlobalPrefix);
 }
 
 /** One check of `agentmbx.doctor/v1`, as reported. */
@@ -513,6 +572,48 @@ export const runHostStep: HostStepRunner = async (argv, timeoutMs) => {
   });
 };
 
+/** Timeout of `npm prefix -g`. */
+const NPM_PREFIX_TIMEOUT_MS = 15_000;
+
+/**
+ * Plan with `npm prefix -g` known: {@link planAgentMbxAdoption}, after
+ * reading the npm global prefix only when the plan could upgrade with npm (a
+ * below-range install whose realpath has the global npm layout). Read-only.
+ *
+ * @param probe - What {@link probeAgentMbxHost} found.
+ * @param stepRunner - Runs `npm prefix -g` (tests).
+ * @returns The plan; never throws.
+ */
+export async function planHostAgentMbxAdoption(
+  probe: AgentMbxHostProbe,
+  stepRunner: HostStepRunner = runHostStep,
+): Promise<AgentMbxAdoptionPlan> {
+  const plan = planAgentMbxAdoption(probe);
+  const bin =
+    probe.state === 'found'
+      ? probe.host.bin
+      : probe.state === 'no-contract'
+        ? probe.location.bin
+        : null;
+  if (plan.action !== 'upgrade-manually' || bin === null || npmPrefixOfBin(bin) === null)
+    return plan;
+  let prefix: string | null = null;
+  try {
+    const r = await stepRunner(['npm', 'prefix', '-g'], NPM_PREFIX_TIMEOUT_MS);
+    const out = r.exitCode === 0 ? r.stdout.trim().split('\n').pop()?.trim() : '';
+    if (out) {
+      try {
+        prefix = realpathSync(out);
+      } catch {
+        prefix = out;
+      }
+    }
+  } catch {
+    prefix = null;
+  }
+  return planAgentMbxAdoption(probe, prefix);
+}
+
 /** One step {@link adoptHostAgentMbx} ran. */
 export interface AgentMbxAdoptionStep {
   /** The command, joined for display. */
@@ -558,7 +659,10 @@ export async function adoptHostAgentMbx(
 ): Promise<AgentMbxAdoptionResult> {
   const runner = runnerOf(opts.runner);
   const stepRunner = opts.stepRunner ?? runHostStep;
-  const plan = planAgentMbxAdoption(await probeAgentMbxHost(runner, opts.locate));
+  const plan = await planHostAgentMbxAdoption(
+    await probeAgentMbxHost(runner, opts.locate),
+    stepRunner,
+  );
   const result: AgentMbxAdoptionResult = {
     plan,
     dryRun: opts.dryRun === true,

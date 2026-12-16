@@ -16,13 +16,17 @@ import {
   adoptHostAgentMbx,
   type HostStepRunner,
   locateAgentMbxInstall,
+  npmGlobalInstallPrefix,
   npmPrefixOfBin,
   planAgentMbxAdoption,
+  planHostAgentMbxAdoption,
   probeAgentMbxHost,
   readAgentMbxDoctor,
 } from '../agentmbx-host.js';
 
 const NPM_BIN = '/opt/homebrew/lib/node_modules/agentmbx/bin/agentmbx.js';
+const WIN_NPM_BIN =
+  'C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\agentmbx\\bin\\agentmbx.js';
 
 /** What a real release below 0.5.67 prints: `version --json` is a usage error (exit 2, no stdout). */
 const OLD_066 = {
@@ -148,6 +152,7 @@ describe('planAgentMbxAdoption', () => {
   it('upgrades a real pre-0.5.67 npm install (no version --json) in place under its own prefix', async () => {
     const plan = planAgentMbxAdoption(
       await probeAgentMbxHost(fakeRunner(OLD_066, []), located(NPM_BIN, 'npm')),
+      '/opt/homebrew',
     );
     expect(plan.action).toBe('upgrade');
     expect(plan.steps[0]).toEqual([
@@ -252,8 +257,79 @@ describe('planAgentMbxAdoption', () => {
 
   it('finds the npm prefix on POSIX and Windows layouts', () => {
     expect(npmPrefixOfBin(NPM_BIN)).toBe('/opt/homebrew');
-    expect(npmPrefixOfBin('C:\\npm\\node_modules\\agentmbx\\bin\\agentmbx.js')).toBe('C:/npm');
+    expect(npmPrefixOfBin(WIN_NPM_BIN)).toBe('C:/Users/me/AppData/Roaming/npm');
     expect(npmPrefixOfBin('/usr/local/bin/agentmbx')).toBeNull();
+  });
+
+  it('plans an npm install only for the true npm global install under npm prefix -g (one copy per host)', async () => {
+    // [realpath of the entry, what `npm prefix -g` prints, expected --prefix or null]
+    const cases: [string, string, string | null][] = [
+      [NPM_BIN, '/opt/homebrew\n', '/opt/homebrew'],
+      [WIN_NPM_BIN, 'C:\\Users\\me\\AppData\\Roaming\\npm\r\n', 'C:/Users/me/AppData/Roaming/npm'],
+      // pnpm global store
+      [
+        '/home/me/.local/share/pnpm/global/5/.pnpm/agentmbx@0.5.66/node_modules/agentmbx/bin/agentmbx.js',
+        '/usr/local',
+        null,
+      ],
+      // bun global
+      ['/home/me/.bun/install/global/node_modules/agentmbx/bin/agentmbx.js', '/usr/local', null],
+      // yarn classic global
+      ['/home/me/.config/yarn/global/node_modules/agentmbx/bin/agentmbx.js', '/usr/local', null],
+      // a project's node_modules/.bin on PATH
+      ['/repo/node_modules/agentmbx/bin/agentmbx.js', '/usr/local', null],
+      // npm layout, but not the prefix npm reports: installing there would add a second copy
+      ['/srv/tools/lib/node_modules/agentmbx/bin/agentmbx.js', '/usr/local', null],
+      // Windows project-local node_modules: the layout matches, the prefix does not
+      [
+        'C:\\repo\\node_modules\\agentmbx\\bin\\agentmbx.js',
+        'C:\\Users\\me\\AppData\\Roaming\\npm',
+        null,
+      ],
+    ];
+    for (const [bin, npmPrefix, expected] of cases) {
+      const steps: string[][] = [];
+      const stepRunner: HostStepRunner = async (argv) => {
+        steps.push([...argv]);
+        return { exitCode: 0, stdout: npmPrefix, stderr: '' };
+      };
+      expect(npmGlobalInstallPrefix(bin, npmPrefix)).toBe(expected);
+      for (const kind of ['npm', null] as const) {
+        const probe = await probeAgentMbxHost(fakeRunner(OLD_066, []), located(bin, kind));
+        const plan = await planHostAgentMbxAdoption(probe, stepRunner);
+        const npmSteps = plan.steps.filter((s) => s[0] === 'npm');
+        if (expected !== null && kind === 'npm') {
+          expect(plan.action).toBe('upgrade');
+          expect(npmSteps).toEqual([
+            ['npm', 'install', '-g', '--prefix', expected, `agentmbx@${AGENTMBX_TESTED_RANGE}`],
+          ]);
+        } else {
+          expect(plan).toMatchObject({ action: 'upgrade-manually', steps: [] });
+        }
+      }
+      // A found 0.5.x install reporting install_kind npm from a foreign path is never upgraded either.
+      const found = await probeAgentMbxHost(
+        fakeRunner({ 'version --json': ok(versionDoc('0.5.60', { bin })) }, []),
+      );
+      const plan = await planHostAgentMbxAdoption(found, stepRunner);
+      expect(plan.action).toBe(expected === null ? 'upgrade-manually' : 'upgrade');
+      if (expected === null) expect(plan.reason).toMatch(/package manager that installed it/);
+      // Nothing but `npm prefix -g` ran: planning never installs.
+      expect(steps.every((s) => s.join(' ') === 'npm prefix -g')).toBe(true);
+    }
+  });
+
+  it('classifies pnpm, yarn, bun and project node_modules entries as no known kind', () => {
+    const io: AgentMbxLocateIo = { exists: () => true, realpath: (p) => p, read: () => '' };
+    for (const bin of [
+      '/home/me/.bun/install/global/node_modules/agentmbx/bin/agentmbx.js',
+      '/repo/node_modules/agentmbx/bin/agentmbx.js',
+    ]) {
+      expect(locateAgentMbxInstall({ CLEO_AGENTMBX_BIN: bin }, io, '/home/me')).toEqual({
+        bin,
+        installKind: null,
+      });
+    }
   });
 });
 
@@ -294,13 +370,14 @@ describe('adoptHostAgentMbx', () => {
     );
     const stepRunner: HostStepRunner = async (argv) => {
       steps.push([...argv]);
-      return { exitCode: 0, stdout: '', stderr: '' };
+      return { exitCode: 0, stdout: argv[1] === 'prefix' ? '/opt/homebrew\n' : '', stderr: '' };
     };
     const result = await adoptHostAgentMbx({ runner, stepRunner, locate: located(NPM_BIN, 'npm') });
     expect(result.ok).toBe(true);
     expect(result.versionAfter).toBe('0.5.67');
-    expect(steps).toHaveLength(1);
-    expect(steps[0]?.slice(0, 5)).toEqual(['npm', 'install', '-g', '--prefix', '/opt/homebrew']);
+    expect(steps).toHaveLength(2);
+    expect(steps[0]).toEqual(['npm', 'prefix', '-g']);
+    expect(steps[1]?.slice(0, 5)).toEqual(['npm', 'install', '-g', '--prefix', '/opt/homebrew']);
     expect(calls).toEqual([
       ['version', '--json'],
       ['--version'],

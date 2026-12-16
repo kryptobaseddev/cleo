@@ -25,6 +25,7 @@ import { checkGitHooks, type HookCheckResult } from '../hooks.js';
 import { checkCaampBinary, checkGlobalInstructionDelivery, checkInjection } from '../injection.js';
 import { findActiveLogFile, resolveLoggerConfig } from '../logger.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
+import type { HostStepRunner } from '../orchestrate/agentmbx-host.js';
 import {
   getAgentsHome,
   getCleoHome,
@@ -1148,14 +1149,18 @@ export async function checkGoalRuntime(
  *
  * @param runner - Process runner (tests); default the real agentmbx CLI,
  *   absent when `CLEO_AGENTMBX_DISABLE=1`.
+ * @param stepRunner - Runs `npm prefix -g` (tests).
  * @returns the `agentmbx` check
  * @task T14980
  */
-export async function checkAgentMbxHost(runner?: MbxRunner): Promise<DoctorCheck> {
-  const { planAgentMbxAdoption, probeAgentMbxHost, readAgentMbxDoctor, AGENTMBX_TESTED_RANGE } =
+export async function checkAgentMbxHost(
+  runner?: MbxRunner,
+  stepRunner?: HostStepRunner,
+): Promise<DoctorCheck> {
+  const { planHostAgentMbxAdoption, probeAgentMbxHost, readAgentMbxDoctor, AGENTMBX_TESTED_RANGE } =
     await import('../orchestrate/agentmbx-host.js');
   const probe = await probeAgentMbxHost(runner);
-  const plan = planAgentMbxAdoption(probe);
+  const plan = await planHostAgentMbxAdoption(probe, stepRunner);
   if (probe.state === 'absent') {
     return { check: 'agentmbx', status: 'ok', message: plan.reason, details: { plan } };
   }
