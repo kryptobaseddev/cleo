@@ -27,11 +27,8 @@ cleo_nexus_refresh() {
 # existing binding is never overwritten. Plain git only.
 cleo_bind_branch() {
   branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || return 0
-  case "$branch" in
-    task/T[0-9]*|feat/T[0-9]*|fix/T[0-9]*|test/T[0-9]*|chore/T[0-9]*) ;;
-    *) return 0 ;;
-  esac
-  task=$(printf '%s' "${branch#*/}" | grep -Eo '^T[0-9]+(-|$)' | tr -d '-') || return 0
+  # The first word-bounded T#### under any prefix (taskIdFromBranch's rule).
+  task=$(printf '%s' "$branch" | grep -Eo '(^|[^A-Za-z0-9])T[0-9]+([^A-Za-z0-9]|$)' | head -n 1 | grep -Eo 'T[0-9]+') || return 0
   [ -n "$task" ] || return 0
   [ -z "$(git config --get "branch.$branch.cleoTask" 2>/dev/null)" ] || return 0
   git config "branch.$branch.cleoTask" "$task" 2>/dev/null || return 0

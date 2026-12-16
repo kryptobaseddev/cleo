@@ -829,6 +829,20 @@ describe('task binding hooks (T14995)', () => {
     expect(commitMessage('T1: z')).toMatch(/^Cleo-Task: T8$/m);
   });
 
+  it('binds a task id under any prefix, at checkout and on first commit (T14995)', () => {
+    git('checkout', '-q', '-b', 'docs/T60-verb-matrix');
+    hook('post-checkout', '0'.repeat(40), git('rev-parse', 'HEAD'), '1');
+    expect(git('config', '--get', 'branch.docs/T60-verb-matrix.cleoTask')).toBe('T60');
+    git('branch', 'T61-no-prefix');
+    git('symbolic-ref', 'HEAD', 'refs/heads/T61-no-prefix');
+    expect(commitMessage('docs(T61): x')).toMatch(/^Cleo-Task: T61$/m);
+    expect(git('config', '--get', 'branch.T61-no-prefix.cleoTask')).toBe('T61');
+    git('checkout', '-q', '-b', 'docs/no-task');
+    hook('post-checkout', '0'.repeat(40), git('rev-parse', 'HEAD'), '1');
+    expect(() => git('config', '--get', 'branch.docs/no-task.cleoTask')).toThrow();
+    expect(commitMessage('T1: z')).not.toMatch(/Cleo-Task:/);
+  });
+
   it('commit-msg binds a branch made by plain git branch on its first commit (AC1)', () => {
     git('branch', 'task/T50-plain');
     git('symbolic-ref', 'HEAD', 'refs/heads/task/T50-plain'); // no post-checkout runs

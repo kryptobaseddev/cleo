@@ -52,7 +52,7 @@ fi
 # on every commit including merges, reverts and fixups. The binding is
 # `git config branch.<name>.cleoTask`. A branch made without a checkout
 # (`git branch task/T####-x`) has none yet: its first commit records it from
-# the `task|feat|fix|test|chore/T####[-slug]` name. The trailer always names
+# the first word-bounded T#### in the name, under any prefix. The trailer always names
 # the current binding (an amend replaces it); a revert, fixup, squash or amend!
 # commit that already carries one keeps it. A detached HEAD or a branch with no
 # task adds nothing.
@@ -62,17 +62,15 @@ CLEO_BOUND=""
 if [ -n "$CLEO_BRANCH" ]; then
   CLEO_BOUND=$(git config --get "branch.$CLEO_BRANCH.cleoTask" 2>/dev/null || true)
   if [ -z "$CLEO_BOUND" ]; then
-    case "$CLEO_BRANCH" in
-      task/T[0-9]*|feat/T[0-9]*|fix/T[0-9]*|test/T[0-9]*|chore/T[0-9]*)
-        CLEO_BOUND=$(printf '%s' "${CLEO_BRANCH#*/}" | grep -Eo '^T[0-9]+(-|$)' | tr -d '-' || true)
-        if [ -n "$CLEO_BOUND" ]; then
-          git config "branch.$CLEO_BRANCH.cleoTask" "$CLEO_BOUND" 2>/dev/null || true
-          case "${CLEO_SESSION_ID:-}" in
-            ''|*[!A-Za-z0-9._:-]*) ;;
-            *) git config "branch.$CLEO_BRANCH.cleoSession" "$CLEO_SESSION_ID" 2>/dev/null || true ;;
-          esac
-        fi ;;
-    esac
+    # The first word-bounded T#### under any prefix (taskIdFromBranch's rule).
+    CLEO_BOUND=$(printf '%s' "$CLEO_BRANCH" | grep -Eo '(^|[^A-Za-z0-9])T[0-9]+([^A-Za-z0-9]|$)' | head -n 1 | grep -Eo 'T[0-9]+' || true)
+    if [ -n "$CLEO_BOUND" ]; then
+      git config "branch.$CLEO_BRANCH.cleoTask" "$CLEO_BOUND" 2>/dev/null || true
+      case "${CLEO_SESSION_ID:-}" in
+        ''|*[!A-Za-z0-9._:-]*) ;;
+        *) git config "branch.$CLEO_BRANCH.cleoSession" "$CLEO_SESSION_ID" 2>/dev/null || true ;;
+      esac
+    fi
   fi
 fi
 if printf '%s' "$CLEO_BOUND" | grep -Eq '^T[0-9]+$'; then

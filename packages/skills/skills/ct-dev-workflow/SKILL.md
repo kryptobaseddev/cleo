@@ -117,8 +117,8 @@ authors for `cleo review verdict`, alongside the task's claimants. Commit with y
 session exported, or the delivering session must `cleo claim` the task.
 
 A branch is bound to its task when it is created (T14995): `createWorktree`,
-`cleo worktree adopt` (never a detached HEAD) and `post-checkout` (on `git checkout -b
-task/T####-*`) set `git config branch.<name>.cleoTask` (hooks add `cleoSession` from
+`cleo worktree adopt` (never a detached HEAD) and `post-checkout` (on `git checkout -b` of a
+branch naming a task: the first word-bounded `T####` under any prefix, `docs/T1-x` too) set `git config branch.<name>.cleoTask` (hooks add `cleoSession` from
 `CLEO_SESSION_ID`); a branch made by plain `git branch` is bound by commit-msg on its first
 commit. An existing binding is never overwritten and git carries it across `git branch -m`.
 commit-msg writes the current binding as a `Cleo-Task:` trailer on every commit git runs
