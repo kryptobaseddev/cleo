@@ -395,13 +395,20 @@ cleo unclaim T1234 --unowned --offline-minutes 90   # one task, another threshol
 ```
 
 A crash or a forgotten `session end` loses nothing (T14996). A session whose
-harness is gone, or that went silent past the same threshold, is closed by the
-next unbound mutation or `cleo resume`, with a continuation derived from the
-audit log, its claims, branch commits and linked PRs. A mutation with no bound
-session starts one when the terminal identity is unambiguous; in the same
-harness and worktree it continues the crashed session and adopts its claims,
-reported once as `W_SESSION_CONTINUED`. From anywhere else, `cleo resume`
-lists the dead session under `orphans`, and one call takes its claims:
+harness process is proven gone is closed by the next unbound mutation or
+`cleo resume`: CLEO first writes the handoff a clean end would, with a
+continuation derived from the audit log, its claims, branch commits and linked
+PRs, and only then releases its claims (if that write fails, the session keeps
+them and `recovery.failed` says so). A session nothing proves gone (a Claude
+Code or Codex session id records no process) is never closed: `cleo resume`
+reports it under `recovery.kept` as `liveness-unknown`. A mutation with no
+bound session starts one when the terminal identity is unambiguous (never for
+an unqualified caller of a harness live agents share, and never taking a
+worktree a live session owns); in the same harness and worktree it continues
+the crashed session once and adopts its claims, reported as
+`W_SESSION_CONTINUED`. From anywhere else, `cleo resume` lists the dead
+session under `orphans` (each orphan is offered once), and one audited call
+takes its claims:
 
 ```bash
 cleo claim adopt ses_20261216100000_abc123   # claim every task the orphan held

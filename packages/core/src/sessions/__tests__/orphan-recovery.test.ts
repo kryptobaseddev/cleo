@@ -20,15 +20,18 @@
  * @task T14996
  */
 
+import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import type { ResumeBoard, Session } from '@cleocode/contracts';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { sessionStart } from '../../session/engine-ops.js';
+import { sessionComputeHandoff, sessionEnd, sessionStart } from '../../session/engine-ops.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import {
   bindTerminalToSession,
+  ensureAgentSession,
   getSession,
+  insertHandoffEntry,
   resolveTerminalBinding,
 } from '../../store/session-store.js';
 import { getDb } from '../../store/sqlite.js';
@@ -42,15 +45,18 @@ import {
 import { endSession, startSession } from '../index.js';
 import {
   adoptOrphanClaims,
+  adoptSessionClaims,
   closeOrphanedSessions,
+  deriveSessionContinuation,
   harnessSignature,
   IMPLICIT_SESSION_NOTE,
+  isSupersedableImplicit,
   listOrphanSessions,
   reconcileOnResume,
   startImplicitSession,
 } from '../orphan-recovery.js';
 import { computeResumeBoard } from '../resume-board.js';
-import type { TerminalKey } from '../terminal-identity.js';
+import { readProcessEntry, type TerminalKey } from '../terminal-identity.js';
 
 vi.mock('../../injection.js', () => ({
   refreshStaleGlobalInstructions: vi.fn().mockResolvedValue({
@@ -195,7 +201,7 @@ describe('crash-safe sessions (T14996)', () => {
       { readPr: async () => ({ headSha: 'abc1234def', state: 'OPEN', ciState: 'success' }) },
     );
 
-    const closed = await closeOrphanedSessions(env.tempDir, {
+    const { closed } = await closeOrphanedSessions(env.tempDir, {
       now,
       isHarnessLive: DEAD,
       keys: harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'new', 900003, '/w/T1'),
@@ -219,6 +225,8 @@ describe('crash-safe sessions (T14996)', () => {
     expect(orphan?.continuation?.prHeads).toEqual(['#42@abc1234 (T001)']);
     const row = await getSession(CRASHED, env.tempDir);
     expect(row?.status).toBe('ended');
+    // The derived continuation is persisted with the close, never optional.
+    expect(JSON.parse(row?.handoffJson ?? '{}').continuation).toEqual(orphan?.continuation);
     // Its claims are released exactly as a clean end releases them, and its bindings are gone.
     expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
     expect(
@@ -293,6 +301,15 @@ describe('crash-safe sessions (T14996)', () => {
     expect(explicitId).not.toBe(implicitId);
     expect((await getSession(implicitId, env.tempDir))?.status).toBe('ended');
     expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(explicitId);
+    // The transfer is audited with the previous holder and why it was allowed.
+    const db = await getDb(env.tempDir);
+    const [adoptedRow] = await db
+      .select({ sessionId: auditLog.sessionId, details: auditLog.detailsJson })
+      .from(auditLog)
+      .where(eq(auditLog.action, 'task_claim_adopted'))
+      .all();
+    expect(adoptedRow?.sessionId).toBe(explicitId);
+    expect(adoptedRow?.details).toContain(implicitId);
   });
 
   it('AC4: an explicit session is never replaced by a second explicit start', async () => {
@@ -434,5 +451,314 @@ describe('crash-safe sessions (T14996)', () => {
         { key: 'env:CLAUDE_CODE_SESSION_ID=a', kind: 'provider' },
       ]),
     ).toEqual({ worktree: null, harness: 'CLAUDE_CODE_SESSION_ID', agent: 'worker-1' });
+  });
+  // ── Review of e9097c46 (safety before coverage) ─────────────────────────
+
+  it('review 1: a session of unknown liveness is never closed, and is reported as liveness-unknown', async () => {
+    const quiet = 'ses_20261216050000_quiet1';
+    await env.accessor.upsertSingleSession(session(quiet, now - 3 * 60 * MINUTE));
+    // A Claude Code session id records no process: nothing can prove it gone.
+    await bindTerminalToSession(quiet, env.tempDir, [
+      {
+        key: 'env:CLAUDE_CODE_SESSION_ID=idle',
+        source: 'CLAUDE_CODE_SESSION_ID',
+        kind: 'provider',
+      },
+    ]);
+    const recovery = await reconcileOnResume(env.tempDir, {
+      now,
+      isHarnessLive: DEAD,
+      callerSessionId: 'ses_20261216110000_caller',
+      keys: [],
+    });
+    expect(recovery.closed).toEqual([]);
+    expect(recovery.kept).toEqual([{ sessionId: quiet, reason: 'liveness-unknown', claims: [] }]);
+    expect((await getSession(quiet, env.tempDir))?.status).toBe('active');
+  });
+
+  it('review 2/7: an unqualified caller of a harness live agents share starts nothing, so ambiguity still refuses', async () => {
+    const provider: TerminalKey = {
+      key: 'env:CLAUDE_CODE_SESSION_ID=lead',
+      source: 'CLAUDE_CODE_SESSION_ID',
+      kind: 'provider',
+    };
+    for (const name of ['a', 'b']) {
+      const id = `ses_20261216090000_agent${name}`;
+      await env.accessor.upsertSingleSession(session(id, now));
+      await bindTerminalToSession(id, env.tempDir, [
+        { key: `${provider.key}|agent:${name}`, source: 'CLEO_AGENT_ID', kind: 'agent' },
+      ]);
+    }
+    expect(await startImplicitSession(env.tempDir, { now, keys: [provider] })).toBeNull();
+    expect(await resolveTerminalBinding(env.tempDir, [provider])).toBeNull();
+    await expect(ensureAgentSession(env.tempDir, [provider], {})).rejects.toThrow(
+      /Several agents share this harness session \(a, b\)/,
+    );
+  });
+
+  it('review 2: an implicit start never takes a worktree another live or unknown session owns', async () => {
+    const owner = 'ses_20261216090000_owner1';
+    await env.accessor.upsertSingleSession(session(owner, now));
+    const worktree: TerminalKey = { key: 'worktree:/w/T5', source: 'cwd', kind: 'worktree' };
+    await bindTerminalToSession(owner, env.tempDir, [
+      worktree,
+      { key: 'env:TERM_SESSION_ID=owner-tab', source: 'TERM_SESSION_ID', kind: 'terminal' },
+    ]);
+    // A named agent in that worktree gets its own session; the worktree stays with its owner.
+    vi.stubEnv('CLEO_AGENT_ID', 'helper');
+    const provider = 'env:CLAUDE_CODE_SESSION_ID=shared';
+    const agentStart = await startImplicitSession(env.tempDir, {
+      now,
+      isHarnessLive: DEAD,
+      keys: [
+        worktree,
+        { key: provider, source: 'CLAUDE_CODE_SESSION_ID', kind: 'provider' },
+        { key: `${provider}|agent:helper`, source: 'CLEO_AGENT_ID', kind: 'agent' },
+      ],
+    });
+    expect(agentStart?.sessionId).toBeTruthy();
+    expect(agentStart?.sessionId).not.toBe(owner);
+    vi.stubEnv('CLEO_AGENT_ID', '');
+    // An unqualified caller in another tab of that worktree is not given it either.
+    const tabStart = await startImplicitSession(env.tempDir, {
+      now,
+      isHarnessLive: DEAD,
+      keys: [
+        worktree,
+        { key: 'env:TERM_SESSION_ID=other', source: 'TERM_SESSION_ID', kind: 'terminal' },
+      ],
+    });
+    expect(tabStart).not.toBeNull();
+    expect((await resolveTerminalBinding(env.tempDir, [worktree]))?.session.id).toBe(owner);
+  });
+
+  it('review 3: a live implicit session is never taken over by handle alone', async () => {
+    const implicit = 'ses_20261216090000_implic';
+    await env.accessor.upsertSingleSession({
+      ...session(implicit, now),
+      notes: [IMPLICIT_SESSION_NOTE],
+      agentHandle: 'h1',
+    });
+    const start = readProcessEntry(process.pid)?.startedAt ?? 'unknown';
+    const liveForeign: TerminalKey = {
+      key: `harness:other:${process.pid}@${start}`,
+      source: 'process',
+      kind: 'harness',
+    };
+    await bindTerminalToSession(implicit, env.tempDir, [liveForeign]);
+    await env.accessor.claimTask('T001', { sessionId: implicit, agentId: null, mode: 'acquire' });
+
+    const started = await sessionStart(env.tempDir, { scope: 'global', agentHandle: 'h1' });
+    expect(started.success).toBe(false);
+    expect(started.error?.code).toBe('E_SESSION_CONFLICT');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(implicit);
+    // Supersedable only when every process it recorded is the caller's own or dead.
+    expect(
+      await isSupersedableImplicit(
+        env.tempDir,
+        { id: implicit, notes: [IMPLICIT_SESSION_NOTE] },
+        [],
+      ),
+    ).toBe(false);
+    expect(
+      await isSupersedableImplicit(env.tempDir, { id: implicit, notes: [IMPLICIT_SESSION_NOTE] }, [
+        liveForeign,
+      ]),
+    ).toBe(true);
+    expect(
+      await isSupersedableImplicit(
+        env.tempDir,
+        { id: implicit, notes: [IMPLICIT_SESSION_NOTE] },
+        [],
+        DEAD,
+      ),
+    ).toBe(true);
+  });
+
+  it('review 4/9: a handoff that cannot be written keeps the session and its claims, reported as failed', async () => {
+    await crash(env, now - 10 * MINUTE);
+    // The write-once handoff slot is already taken by something that is not an orphan record.
+    await insertHandoffEntry(CRASHED, JSON.stringify({ note: 'unrelated' }), env.tempDir);
+    const board = await computeResumeBoard(env.tempDir, {
+      prs: false,
+      reconcile: true,
+      reconcileOptions: {
+        now,
+        isHarnessLive: DEAD,
+        keys: harnessKeys('codex', 'CODEX_THREAD_ID', 'z', 900010, '/w/T9'),
+        callerSessionId: 'ses_20261216110000_caller',
+      },
+    });
+    expect(board.recovery?.closed).toEqual([]);
+    expect(board.recovery?.failed.map((f) => [f.sessionId, f.claims])).toEqual([
+      [CRASHED, ['T001', 'T002']],
+    ]);
+    expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(CRASHED);
+  });
+
+  it('review 5: an orphan is offered once; tasks its adopter released are not re-offered', async () => {
+    await crash(env, now - 10 * MINUTE);
+    await closeOrphanedSessions(env.tempDir, { now, isHarnessLive: DEAD, keys: [] });
+    const adopter = 'ses_20261216100500_adopt1';
+    await env.accessor.upsertSingleSession(session(adopter, now));
+    expect(
+      (await adoptOrphanClaims(env.tempDir, CRASHED, { sessionId: adopter, agentId: null }))
+        .adopted,
+    ).toEqual(['T001', 'T002']);
+    // The adopter ends without finishing: its claims are released again.
+    await endSession(env.tempDir, { sessionId: adopter });
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+
+    expect(await listOrphanSessions(env.tempDir)).toEqual([]);
+    const again = await startImplicitSession(env.tempDir, {
+      now,
+      isHarnessLive: DEAD,
+      keys: harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'later', 900011, '/w/T1'),
+    });
+    expect(again?.continuedFrom).toBeNull();
+    expect(again?.adopted).toEqual([]);
+  });
+
+  it('review 6: a crashed worktree binding no longer captures a new harness; same harness continues, another adopts', async () => {
+    await crash(env, now);
+    const sameHarness = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'fresh', 900012, '/w/T1');
+    // The worktree still names the crashed session, but it is proven gone.
+    expect(await resolveTerminalBinding(env.tempDir, sameHarness)).toBeNull();
+    const same = await startImplicitSession(env.tempDir, { now, keys: sameHarness });
+    expect(same?.continuedFrom).toBe(CRASHED);
+    expect(same?.notice).toBe(`resumed orphan ${CRASHED}, adopted claims T001, T002`);
+    expect((await resolveTerminalBinding(env.tempDir, sameHarness))?.session.id).toBe(
+      same?.sessionId,
+    );
+  });
+
+  it('review 6: another harness in the crashed worktree starts new and adopts explicitly', async () => {
+    await crash(env, now);
+    const codex = harnessKeys('codex', 'CODEX_THREAD_ID', 'cx', 900013, '/w/T1');
+    expect(await resolveTerminalBinding(env.tempDir, codex)).toBeNull();
+    const fresh = await startImplicitSession(env.tempDir, { now, keys: codex });
+    expect(fresh?.continuedFrom).toBeNull();
+    expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
+
+    vi.stubEnv('CLEO_SESSION_ID', fresh?.sessionId ?? '');
+    const adopted = await adoptSessionClaims(env.tempDir, CRASHED);
+    expect(adopted.adopted).toEqual(['T001', 'T002']);
+    expect((await getSession(CRASHED, env.tempDir))?.status).toBe('ended');
+    expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(fresh?.sessionId);
+  });
+
+  it("review 8: resume never releases the caller's own claims or a holder of unknown liveness", async () => {
+    const caller = 'ses_20261216110000_caller';
+    const unknown = 'ses_20261216050000_unknwn';
+    await env.accessor.upsertSingleSession(session(caller, now - 3 * 60 * MINUTE));
+    await env.accessor.upsertSingleSession(session(unknown, now - 3 * 60 * MINUTE));
+    await bindTerminalToSession(unknown, env.tempDir, [
+      { key: 'env:CODEX_THREAD_ID=quiet', source: 'CODEX_THREAD_ID', kind: 'provider' },
+    ]);
+    const longAgo = new Date(now - 3 * 60 * MINUTE).toISOString();
+    const db = await getDb(env.tempDir);
+    for (const [taskId, holder] of [
+      ['T001', caller],
+      ['T002', unknown],
+    ] as const) {
+      await db
+        .update(tasks)
+        .set({ claimedBySession: holder, claimedAt: longAgo, leaseExpiresAt: longAgo })
+        .where(eq(tasks.id, taskId))
+        .run();
+    }
+    const recovery = await reconcileOnResume(env.tempDir, {
+      now,
+      callerSessionId: caller,
+      isHarnessLive: DEAD,
+      keys: [],
+    });
+    expect(recovery.released).toEqual([]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(caller);
+    expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(unknown);
+    expect(recovery.kept).toEqual([
+      { sessionId: unknown, reason: 'liveness-unknown', claims: ['T002'] },
+    ]);
+  });
+
+  it('review 10: killing a real harness process yields the board of a clean end', async () => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore',
+    });
+    const pid = child.pid ?? 0;
+    await new Promise((r) => setTimeout(r, 200));
+    const started = readProcessEntry(pid)?.startedAt ?? 'unknown';
+    const provider = 'env:CLAUDE_CODE_SESSION_ID=real';
+    const realKeys: TerminalKey[] = [
+      { key: 'worktree:/w/T1', source: 'cwd', kind: 'worktree' },
+      { key: provider, source: 'CLAUDE_CODE_SESSION_ID', kind: 'provider' },
+      { key: `harness:node:${pid}@${started}|${provider}`, source: 'process', kind: 'harness' },
+    ];
+    const seed = async (): Promise<void> => {
+      await env.accessor.upsertSingleSession(session(CRASHED, now - 10 * MINUTE));
+      await bindTerminalToSession(CRASHED, env.tempDir, realKeys);
+      for (const taskId of ['T001', 'T002']) {
+        await env.accessor.claimTask(taskId, {
+          sessionId: CRASHED,
+          agentId: null,
+          mode: 'acquire',
+        });
+      }
+    };
+    const observer = {
+      now,
+      keys: harnessKeys('codex', 'CODEX_THREAD_ID', 'obs', 900014, '/w/T9'),
+      callerSessionId: 'ses_20261216110000_observ',
+    };
+    await seed();
+    try {
+      // Alive: nothing is closed.
+      const alive = await reconcileOnResume(env.tempDir, observer);
+      expect(alive.closed).toEqual([]);
+    } finally {
+      child.kill('SIGKILL');
+    }
+    await new Promise((r) => child.once('exit', r));
+    const crashed = await computeResumeBoard(env.tempDir, {
+      prs: false,
+      reconcile: true,
+      reconcileOptions: observer,
+    });
+    expect(crashed.recovery?.closed.map((o) => o.sessionId)).toEqual([CRASHED]);
+    const continuation = crashed.recovery?.closed[0]?.continuation ?? null;
+    expect(continuation).not.toBeNull();
+    await env.cleanup();
+
+    env = await createTestDb();
+    vi.stubEnv('CLEO_HOME', join(env.tempDir, '.cleo-home'));
+    await seedTasks(env.accessor, TASKS);
+    await seed();
+    // A clean end that records what the crash derived.
+    const derived = await deriveSessionContinuation(
+      env.tempDir,
+      { id: CRASHED, startedAt: new Date(now - 10 * MINUTE).toISOString() },
+      TASKS.slice(0, 2),
+    );
+    expect(derived).toEqual(continuation);
+    // `cleo session end`: end, then compute and persist the handoff.
+    expect((await sessionEnd(env.tempDir, undefined, { sessionId: CRASHED })).success).toBe(true);
+    expect(
+      (
+        await sessionComputeHandoff(env.tempDir, CRASHED, {
+          ...(derived ? { continuation: derived, nextAction: derived.nextActions[0] } : {}),
+        })
+      ).success,
+    ).toBe(true);
+    const clean = await computeResumeBoard(env.tempDir, { prs: false });
+
+    // The whole board, minus what only a recovery adds (asserted above) and wall-clock stamps.
+    const comparable = (board: ResumeBoard): string =>
+      JSON.stringify({ ...board, generatedAt: 0, recovery: undefined, orphans: undefined }).replace(
+        /"(endedAt|closedAt)":"[^"]+"/g,
+        '"$1":0',
+      );
+    expect(JSON.parse(comparable(crashed))).toEqual(JSON.parse(comparable(clean)));
+    expect(crashed.orphans.map((o) => o.sessionId)).toEqual([CRASHED]);
   });
 });

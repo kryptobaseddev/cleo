@@ -2531,6 +2531,8 @@ export type {
   ResumeCoverage,
   ResumeEpicRollup,
   ResumeEvidence,
+  ResumeFailedClose,
+  ResumeKeptSession,
   ResumeMergeQueue,
   ResumeOrphanSession,
   ResumeOwnerItem,

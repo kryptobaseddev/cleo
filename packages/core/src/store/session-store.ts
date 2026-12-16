@@ -1068,7 +1068,17 @@ export async function resolveTerminalBinding(
         // Unbound or ended, resolution continues with the shared keys.
         const row = await readBinding(db, worktree);
         const session = row ? await activeSession(row.sessionId) : null;
-        if (session) return { session, adopted: false };
+        // T14996: a session proven gone (every process it recorded is dead)
+        // no longer names this worktree's caller; resolution continues, so a
+        // new harness recovers the crash instead of silently acting in it.
+        // The caller's own harness record short-circuits the probe.
+        const own =
+          session !== null &&
+          harnessProcess !== undefined &&
+          (await readBinding(db, harnessProcess))?.sessionId === session.id;
+        if (session && (own || !(await isSessionProvenGone(session.id, scope.worktreeRoot)))) {
+          return { session, adopted: false };
+        }
       }
       if (provider) {
         const own = await readBinding(db, provider);
@@ -1104,6 +1114,57 @@ export async function resolveTerminalBinding(
   });
 }
 
+/** Names of the agents holding live sessions under `provider`'s agent keys, sorted. */
+async function liveAgentNames(
+  db: Awaited<ReturnType<typeof getDb>>,
+  provider: TerminalKey,
+  cwd: string,
+): Promise<string[]> {
+  const prefix = `${provider.key}|agent:`;
+  const rows = await db
+    .select({
+      key: sessionTerminalBindings.bindingKey,
+      sessionId: sessionTerminalBindings.sessionId,
+    })
+    .from(sessionTerminalBindings)
+    .where(eq(sessionTerminalBindings.keyKind, 'agent'))
+    .all();
+  const live: string[] = [];
+  for (const row of rows) {
+    if (!row.key.startsWith(prefix)) continue;
+    if ((await getSession(row.sessionId, cwd))?.status === 'active') {
+      live.push(row.key.slice(prefix.length));
+    }
+  }
+  return live.sort();
+}
+
+/**
+ * The agents holding live sessions under a shared provider key (T14996): an
+ * unqualified caller of that harness cannot be told apart from them, so CLEO
+ * starts no session for it implicitly. Read-only; a store predating the
+ * binding table has none.
+ *
+ * @param provider - The caller's provider key.
+ * @param cwd - Working directory for DB resolution.
+ * @returns The agent names, sorted.
+ * @task T14996
+ */
+export async function listLiveAgentsUnderProvider(
+  provider: TerminalKey,
+  cwd?: string,
+): Promise<string[]> {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    try {
+      return await liveAgentNames(await getDb(scope.worktreeRoot), provider, scope.worktreeRoot);
+    } catch (err) {
+      if (err instanceof Error && isMissingBindingSchema(err)) return [];
+      throw err;
+    }
+  });
+}
+
 /**
  * Refuse an unqualified mutation that cannot tell which agent is calling
  * (T14269 · decision D11234): the caller carries the shared provider key with
@@ -1124,24 +1185,8 @@ async function assertProviderUnambiguous(
 ): Promise<void> {
   const own = await readBinding(db, provider);
   if (own && (await getSession(own.sessionId, cwd))?.status === 'active') return;
-  const prefix = `${provider.key}|agent:`;
-  const rows = await db
-    .select({
-      key: sessionTerminalBindings.bindingKey,
-      sessionId: sessionTerminalBindings.sessionId,
-    })
-    .from(sessionTerminalBindings)
-    .where(eq(sessionTerminalBindings.keyKind, 'agent'))
-    .all();
-  const live: string[] = [];
-  for (const row of rows) {
-    if (!row.key.startsWith(prefix)) continue;
-    if ((await getSession(row.sessionId, cwd))?.status === 'active') {
-      live.push(row.key.slice(prefix.length));
-    }
-  }
+  const live = await liveAgentNames(db, provider, cwd);
   if (live.length < 2) return;
-  live.sort();
   // @sync-invariant none:input-shape an unqualified caller in a shared harness is refused before anything is written
   throw new CleoError(
     ExitCode.SESSION_AMBIGUOUS,
@@ -1443,8 +1488,9 @@ export async function findSessionStartConflicts(
  *   tab or pane key a provider bind wrote (`bound_by_provider = 1`) is judged
  *   by the harness records scoped to that session's provider key (T14741).
  *
- * A session whose every binding names a dead process, or that has none, is
- * not returned. Never proof of death from absence. A store without the
+ * A worktree binding is judged by the session's process records once it has
+ * any (T14996). A session whose every binding names a dead process, or that
+ * has none, is not returned. Never proof of death from absence. A store without the
  * binding table has no bindings. Read-only.
  *
  * @param sessionIds - Sessions to check.
@@ -1462,13 +1508,19 @@ export async function sessionsHeldByBindings(
   if (sessionIds.length === 0) return held;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
-    let rows: Array<{ sessionId: string; bindingKey: string; boundByProvider: boolean }>;
+    let rows: Array<{
+      sessionId: string;
+      bindingKey: string;
+      keyKind: string;
+      boundByProvider: boolean;
+    }>;
     try {
       const db = await getDb(scope.worktreeRoot);
       rows = await db
         .select({
           sessionId: sessionTerminalBindings.sessionId,
           bindingKey: sessionTerminalBindings.bindingKey,
+          keyKind: sessionTerminalBindings.keyKind,
           boundByProvider: sessionTerminalBindings.boundByProvider,
         })
         .from(sessionTerminalBindings)
@@ -1501,18 +1553,67 @@ export async function sessionsHeldByBindings(
       const harnessRecorded = [...judged].some(
         (k) => k !== undefined && k !== null && providerBound.has(k),
       );
+      // T14996: a worktree key names a checkout, not a process: once the
+      // session recorded a process, its worktree row is judged by that record.
       if (
         sessionRows.some(
           (r) =>
             bindingProcess(r.bindingKey) === null &&
             !judged.has(r.bindingKey) &&
-            !(harnessRecorded && r.boundByProvider),
+            !(harnessRecorded && r.boundByProvider) &&
+            !(procs.length > 0 && r.keyKind === 'worktree'),
         )
       ) {
         held.set(sessionId, 'liveness-unknown');
       }
     }
     return held;
+  });
+}
+
+/**
+ * Whether a session is PROVEN gone (T14996): it has no active row, or it
+ * recorded at least one process-anchored binding and every binding it has is
+ * judged dead by {@link sessionsHeldByBindings} (no live process, no binding
+ * of unknown liveness). A session with no process record is never proven gone:
+ * absence is not proof of death. Read-only.
+ *
+ * @param sessionId - Session to judge.
+ * @param cwd - Working directory for DB resolution.
+ * @param isLive - Process-key liveness probe (tests). @defaultValue {@link isBindingProcessLive}
+ * @returns `true` only with proof that nothing runs the session.
+ * @task T14996
+ */
+export async function isSessionProvenGone(
+  sessionId: string,
+  cwd?: string,
+  isLive: (key: string) => boolean = isBindingProcessLive,
+): Promise<boolean> {
+  const root = cwd ?? getProjectRoot();
+  if ((await getSession(sessionId, root))?.status !== 'active') return true;
+  if ((await sessionsHeldByBindings([sessionId], root, isLive)).has(sessionId)) return false;
+  const keys = (await listSessionBindingKeys([sessionId], root)).get(sessionId) ?? [];
+  return keys.some((k) => bindingProcess(k.key) !== null);
+}
+
+/**
+ * The session a terminal key is bound to (T14996), or `null` when unbound or
+ * when the store predates the binding table. Read-only.
+ *
+ * @param key - Identity key.
+ * @param cwd - Working directory for DB resolution.
+ * @returns The bound session id.
+ * @task T14996
+ */
+export async function readBindingSessionId(key: TerminalKey, cwd?: string): Promise<string | null> {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    try {
+      return (await readBinding(await getDb(scope.worktreeRoot), key))?.sessionId ?? null;
+    } catch (err) {
+      if (err instanceof Error && isMissingBindingSchema(err)) return null;
+      throw err;
+    }
   });
 }
 

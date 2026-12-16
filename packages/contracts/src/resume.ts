@@ -292,16 +292,50 @@ export interface ResumeOrphanSession {
 }
 
 /**
+ * A session CLEO left open although it looks orphaned (T14996): nothing
+ * proves it gone (a binding such as a Claude Code or Codex session id records
+ * no process), so it is never closed automatically, as `session end --stale`
+ * keeps it. End it with `cleo session end`, or adopt explicitly once it is.
+ */
+export interface ResumeKeptSession {
+  /** The session. */
+  sessionId: string;
+  /** Why it was kept. */
+  reason: 'liveness-unknown';
+  /** Open tasks it still holds. */
+  claims: string[];
+}
+
+/**
+ * An orphan close that failed (T14996): its handoff (the derived
+ * continuation) or its end could not be written, so the session stays active
+ * and keeps its claims; the next reconcile retries.
+ */
+export interface ResumeFailedClose {
+  /** The session. */
+  sessionId: string;
+  /** Open tasks it still holds. */
+  claims: string[];
+  /** What failed. */
+  message: string;
+}
+
+/**
  * What `cleo resume` reconciled before it read the board (T14996): orphaned
- * sessions it closed, claims it adopted for the caller (a crashed session of
- * the same harness and worktree), and claims of offline agents it released.
+ * sessions it closed (and those it kept or failed to close), claims it adopted
+ * for the caller (a crashed session of the same harness and worktree), and
+ * claims of provably gone agents it released.
  */
 export interface ResumeRecovery {
   /** Sessions closed in this call. */
   closed: ResumeOrphanSession[];
+  /** Sessions and claim holders left alone: nothing proves them gone. */
+  kept: ResumeKeptSession[];
+  /** Closes that failed; those sessions keep their claims. */
+  failed: ResumeFailedClose[];
   /** The orphan the caller continued and the tasks adopted from it, if any. */
   continued: { sessionId: string; adopted: string[] } | null;
-  /** Claims of agents offline past the threshold, released so the tasks can be spawned again. */
+  /** Claims of provably gone agents offline past the threshold, released so the tasks can be spawned again. */
   released: UnownedClaim[];
 }
 

@@ -151,13 +151,16 @@ export async function startSession(
   // never blocks.
   const active = sessions.filter((s: Session) => s.status === 'active');
   let { held, blocking } = await findSessionStartConflicts(active, projectRoot);
-  // T14996: the terminal's implicit session is replaced; its tasks move to the new session below.
+  // T14996: the terminal's implicit session, run by no other live process, is
+  // replaced; its tasks move to the new session below, audited.
   let supersededClaims: string[] = [];
+  let supersededFrom: string | null = null;
   if (held) {
     const recovery = await import('./orphan-recovery.js');
-    if (recovery.isImplicitSession(held.session)) {
+    if (await recovery.isSupersedableImplicit(projectRoot, held.session)) {
       const implicitId = held.session.id;
       supersededClaims = await recovery.supersedeImplicitSession(projectRoot, implicitId);
+      supersededFrom = implicitId;
       blocking = blocking.filter((s) => s.id !== implicitId);
       held = null;
     }
@@ -237,12 +240,14 @@ export async function startSession(
   // T12500: the terminal that starts a session is bound to it, so the SDK's
   // `sessions.end()` from this terminal resolves THIS session.
   await bindCallingTerminal(session.id, projectRoot);
-  if (supersededClaims.length > 0) {
+  if (supersededFrom && supersededClaims.length > 0) {
     const { reclaimTasks } = await import('./orphan-recovery.js');
-    await reclaimTasks(projectRoot, supersededClaims, {
-      sessionId: session.id,
-      agentId: process.env['CLEO_AGENT_ID'] || null,
-    });
+    await reclaimTasks(
+      projectRoot,
+      supersededClaims,
+      { sessionId: session.id, agentId: process.env['CLEO_AGENT_ID'] || null },
+      supersededFrom,
+    );
   }
 
   // T11639: best-effort mirror this session into the GLOBAL session_manifest, then
