@@ -17,6 +17,12 @@ import { defineCommand } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
+/**
+ * The board's operation id (T14994). `cleo resume` calls core directly and
+ * dispatches nothing; `session.resume` is `cleo session resume <id>`.
+ */
+export const RESUME_BOARD_OPERATION = 'resume.board';
+
 const STATES: readonly ResumeStateClass[] = [
   'active',
   'paused',
@@ -74,49 +80,46 @@ export const resumeCommand = defineCommand({
       return;
     }
     const { getProjectRoot } = await import('@cleocode/core/paths.js');
-    const { computeResumeBoard } = await import('@cleocode/core/sessions/resume-board.js');
-    // This root command calls core directly, bypassing dispatch middleware: apply its
-    // policy here. Truncate mode drops trailing sections and marks the page (_truncated,
-    // _truncatedFields, meta._budgetEnforcement). Task rows are never dropped, so a page
-    // that cannot fit is served smaller, with its own nextCursor, never refused.
-    const { enforceBudget, BUDGET_EXCEEDED_CODE } = await import('../../dispatch/lib/budget.js');
-    const { RESUME_BUDGET_POLICY, RESUME_BOARD_OPERATION } = await import(
-      '../../dispatch/lib/budget-ceilings.js'
+    const { computeResumeBoard, fitResumeBoard } = await import(
+      '@cleocode/core/sessions/resume-board.js'
     );
+    // This root command calls core directly, bypassing dispatch middleware, so it fits
+    // its own ceiling. Never import dispatch/lib here: sharing those modules with the
+    // dispatcher splits them into chunks every dispatched command loads (gate 39).
+    // Truncate mode withholds trailing sections and names them; task rows are never
+    // withheld, so a page that cannot fit is served smaller, with its own nextCursor.
     const read = async (pageLimit: number | undefined) =>
-      enforceBudget(
-        {
-          data: await computeResumeBoard(getProjectRoot(), {
-            ...(state !== undefined ? { state: state as ResumeStateClass } : {}),
-            ...(pageLimit !== undefined ? { limit: pageLimit } : {}),
-            ...(cursor !== undefined ? { cursor } : {}),
-            ...(gitCursor !== undefined ? { gitCursor } : {}),
-            prs: !negatedFlag(args, 'prs'),
-          }),
-        },
-        RESUME_BUDGET_POLICY,
+      fitResumeBoard(
+        await computeResumeBoard(getProjectRoot(), {
+          ...(state !== undefined ? { state: state as ResumeStateClass } : {}),
+          ...(pageLimit !== undefined ? { limit: pageLimit } : {}),
+          ...(cursor !== undefined ? { cursor } : {}),
+          ...(gitCursor !== undefined ? { gitCursor } : {}),
+          prs: !negatedFlag(args, 'prs'),
+        }),
       );
     let served = limit;
     let result = await read(served);
-    while (result.exceeded && served !== 1) {
+    while (!result.withinBudget && served !== 1) {
       served = Math.max(1, Math.floor((served ?? 50) / 2));
       result = await read(served);
     }
-    const meta = result.response['meta'] as Record<string, unknown>;
-    if (result.exceeded) {
+    if (!result.withinBudget) {
       cliError('Even a one-row resume page exceeds its token budget', 6, {
-        name: BUDGET_EXCEEDED_CODE,
+        name: 'E_MVI_BUDGET_EXCEEDED',
         fix: 'cleo resume --state ready --limit 1 --no-prs',
       });
       process.exitCode = 6;
       return;
     }
-    cliOutput(result.response['data'], {
+    const { board, ...budget } = result;
+    cliOutput(board, {
       command: 'resume',
       operation: RESUME_BOARD_OPERATION,
       extensions: {
         _budgetEnforcement: {
-          ...(meta['_budgetEnforcement'] as Record<string, unknown>),
+          ...budget,
+          mode: 'truncate',
           ...(served !== limit ? { pageLimit: { requested: limit ?? 50, served } } : {}),
         },
       },

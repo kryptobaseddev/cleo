@@ -25,6 +25,7 @@ import type {
   ResumeBackgroundJob,
   ResumeBoard,
   ResumeBranch,
+  ResumeBudgetFit,
   ResumeCoverage,
   ResumeEpicRollup,
   ResumeEvidence,
@@ -76,6 +77,13 @@ export const RESUME_MAX_LIMIT = 500;
  * command that lists it all (T14994).
  */
 export const RESUME_SECTION_LIMIT = 10;
+
+/**
+ * `cleo resume` token ceiling: 50 tasks and 50 Git rows plus the capped
+ * sections. The command bypasses dispatch, so it applies this itself with
+ * {@link fitResumeBoard} rather than through the dispatch budget policies.
+ */
+export const RESUME_TOKEN_CEILING = 24_000;
 
 /** The command that prints the whole board. */
 const RESUME_COMMAND = 'cleo resume';
@@ -892,5 +900,56 @@ export async function computeResumeBoard(
       workstreams: projectHandoff.workstreams.slice(0, RESUME_SECTION_LIMIT),
     },
     warnings,
+  };
+}
+
+/**
+ * Fit a board to a token ceiling in truncate mode (T14994): over it, trailing
+ * sections are withheld and named (`_truncated`, `_truncatedFields`,
+ * `_withheld`); `tasks` and the other truth fields never are. The LAFS engine
+ * and the truth-field list load only here, so the briefing's summary path
+ * never pays for them.
+ *
+ * @param board - The board from {@link computeResumeBoard}.
+ * @param budget - The ceiling in tokens (default {@link RESUME_TOKEN_CEILING}).
+ * @returns The board as it fits, with the estimate and whether it was cut.
+ * @example
+ * ```ts
+ * const fit = await fitResumeBoard(await computeResumeBoard(root));
+ * if (!fit.withinBudget) { /* ask for a smaller page *\/ }
+ * ```
+ */
+export async function fitResumeBoard(
+  board: ResumeBoard,
+  budget: number = RESUME_TOKEN_CEILING,
+): Promise<ResumeBudgetFit> {
+  const { applyBudgetEnforcement } = await import('@cleocode/lafs');
+  const { MVI_TRUTH_FIELDS } = await import('../dispatch/mvi-projection.js');
+  const result = applyBudgetEnforcement(
+    {
+      $schema: 'https://lafs.dev/schemas/v1/envelope.schema.json',
+      _meta: {
+        specVersion: '1.2.3',
+        schemaVersion: '2026.2.1',
+        timestamp: board.generatedAt,
+        operation: 'resume.board',
+        requestId: 'resume-budget',
+        transport: 'cli',
+        strict: true,
+        mvi: 'standard',
+        contextVersion: 1,
+      },
+      success: true,
+      result: { ...board },
+    },
+    budget,
+    { truncateOnExceed: true, requiredFields: MVI_TRUTH_FIELDS },
+  );
+  return {
+    board: (result.envelope.result ?? board) as ResumeBudgetFit['board'],
+    budget,
+    estimatedTokens: result.estimatedTokens,
+    withinBudget: result.withinBudget,
+    truncated: result.truncated,
   };
 }

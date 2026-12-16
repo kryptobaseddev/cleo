@@ -2525,6 +2525,7 @@ export type {
   ResumeBackgroundJob,
   ResumeBoard,
   ResumeBranch,
+  ResumeBudgetFit,
   ResumeClaim,
   ResumeCoverage,
   ResumeEpicRollup,

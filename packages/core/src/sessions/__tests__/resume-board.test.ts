@@ -51,7 +51,9 @@ import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
 import {
   computeResumeBoard,
   computeResumeSummary,
+  fitResumeBoard,
   RESUME_SECTION_LIMIT,
+  RESUME_TOKEN_CEILING,
   readMergeQueue,
 } from '../resume-board.js';
 
@@ -411,7 +413,20 @@ it('fits a default board on a store as large as cleocode, capping sections with 
   });
 
   const board = await computeResumeBoard(root, { prs: false });
-  expect(estimateTokens(board)).toBeLessThan(24_000);
+  expect(estimateTokens(board)).toBeLessThan(RESUME_TOKEN_CEILING);
+  expect(await fitResumeBoard(board)).toMatchObject({
+    truncated: false,
+    withinBudget: true,
+    board,
+  });
+
+  // Over the ceiling, trailing sections are withheld and named; tasks and pointers stay.
+  const fit = await fitResumeBoard(board, estimateTokens(board) - 500);
+  expect(fit).toMatchObject({ truncated: true, withinBudget: true });
+  expect(fit.board._truncated).toBe(true);
+  expect(fit.board._truncatedFields?.length).toBeGreaterThan(0);
+  expect(fit.board.tasks).toEqual(board.tasks);
+  expect(fit.board.sections).toEqual(board.sections);
   expect(board.tasks.items).toHaveLength(50);
   expect(board.git?.branches).toHaveLength(50);
   expect(board.sections).toEqual({

@@ -400,6 +400,27 @@ export interface ResumeSectionCap {
   full: string;
 }
 
+/**
+ * How a board fit the `cleo resume` token ceiling (T14994). Over the ceiling,
+ * trailing sections are withheld (never `tasks` or `warnings`) and named.
+ */
+export interface ResumeBudgetFit {
+  /** The board; when truncated, `_truncatedFields` names the withheld sections and `_withheld` their sizes. */
+  board: Partial<ResumeBoard> & {
+    _truncated?: true;
+    _truncatedFields?: string[];
+    _withheld?: Record<string, number>;
+  };
+  /** The ceiling, in tokens. */
+  budget: number;
+  /** Estimated tokens of `board` as returned. */
+  estimatedTokens: number;
+  /** False only when even withholding every optional section could not fit. */
+  withinBudget: boolean;
+  /** True when sections were withheld. */
+  truncated: boolean;
+}
+
 /** `cleo resume`: the whole project board. */
 export interface ResumeBoard {
   /** When it was computed. */
