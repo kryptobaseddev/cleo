@@ -1,5 +1,17 @@
 # Changelog
 
+## [2026.12.9] (2026-12-16)
+
+### Added
+
+- cleo adopts the host's one agentmbx install in its tested range ^0.5.67 (cleo upgrade agentmbx) and embeds agentmbx doctor --json in cleo doctor _(provenance: [T14980](https://github.com/kryptobaseddev/cleo/search?q=T14980&type=commits))_
+- cleo login links AgentMBX to the same Cleo Nexus account, and cleo cloud fleet shows the AgentMBX fleet view _(provenance: [T14917](https://github.com/kryptobaseddev/cleo/search?q=T14917&type=commits))_
+- Tasks record what they wait on (--waiting-on owner|person|pr|lab|ci) and cleo resume groups the board by it; cleo add and update warn when a title starts with a registered agent name _(provenance: [T14921](https://github.com/kryptobaseddev/cleo/search?q=T14921&type=commits))_
+
+### Fixed
+
+- cloud push, pull, restore and verify stream the snapshot, so a store over 2 GiB backs up (ERR_FS_FILE_TOO_LARGE) _(provenance: [T14977](https://github.com/kryptobaseddev/cleo/search?q=T14977&type=commits))_
+
 ## [2026.12.8] (2026-12-15)
 
 ### Added
