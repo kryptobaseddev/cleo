@@ -9,9 +9,10 @@
  * @task T14919
  */
 
+import type { SessionBackgroundJobStatus } from './operations/session.js';
 import type { LinkedPr } from './review-verdict.js';
 import type { TaskPriority, TaskStatus, TaskType, TaskWaitingOn } from './task.js';
-import type { UnownedClaimsReport } from './unowned-claims.js';
+import type { UnownedClaim, UnownedClaimsReport } from './unowned-claims.js';
 
 /**
  * Where an open task stands.
@@ -259,6 +260,70 @@ export interface ResumeSessionNote {
 }
 
 /**
+ * Why CLEO closed a session nobody ended (T14996): its harness process is
+ * proven gone, or it showed no sign of life past the offline threshold.
+ */
+export type OrphanCloseReason = 'harness-gone' | 'idle-past-lease';
+
+/**
+ * A session CLEO closed itself because it was orphaned (T14996): a crash or a
+ * forgotten `session end` loses nothing. Its continuation is derived from the
+ * audit log, its claims, branch commits and linked PRs, never from a note.
+ */
+export interface ResumeOrphanSession {
+  /** The closed session. */
+  sessionId: string;
+  /** Its name. */
+  name: string;
+  /** Its agent, when recorded. */
+  agent: string | null;
+  /** Why it was closed. */
+  reason: OrphanCloseReason;
+  /** When it started. */
+  startedAt: string;
+  /** When CLEO closed it. */
+  closedAt: string;
+  /** Open tasks it held that no session has claimed since: adopt them with {@link adopt}. */
+  claims: string[];
+  /** What it was doing, derived from audit, claims, commits and PRs. */
+  continuation: SessionContinuation | null;
+  /** The one command that claims every task in {@link claims} for the caller. */
+  adopt: string;
+}
+
+/**
+ * What `cleo resume` reconciled before it read the board (T14996): orphaned
+ * sessions it closed, claims it adopted for the caller (a crashed session of
+ * the same harness and worktree), and claims of offline agents it released.
+ */
+export interface ResumeRecovery {
+  /** Sessions closed in this call. */
+  closed: ResumeOrphanSession[];
+  /** The orphan the caller continued and the tasks adopted from it, if any. */
+  continued: { sessionId: string; adopted: string[] } | null;
+  /** Claims of agents offline past the threshold, released so the tasks can be spawned again. */
+  released: UnownedClaim[];
+}
+
+/**
+ * What a mutation from an unbound caller did when it started a session
+ * implicitly (T14996): the new session, the orphan it continued (same harness
+ * and worktree) with the tasks adopted from it, and the orphans it closed.
+ */
+export interface ImplicitSessionStart {
+  /** The session started for the caller. */
+  sessionId: string;
+  /** The crashed session it continued, or `null`. */
+  continuedFrom: string | null;
+  /** Tasks adopted from {@link continuedFrom}. */
+  adopted: string[];
+  /** Orphaned sessions closed on the way. */
+  closed: string[];
+  /** One line to show once: `resumed orphan X, adopted claims A, B`, else empty. */
+  notice: string;
+}
+
+/**
  * One workstream's newest handoff inside the {@link ProjectHandoff} (T14958).
  *
  * A workstream is the epic a scoped session worked under, else the task its
@@ -348,6 +413,19 @@ export interface ResumeBoard {
   ownerInput: ResumeOwnerItem[];
   /** Background jobs to restart. */
   backgroundJobs: ResumeBackgroundJob[];
+  /**
+   * Registered session jobs (loops, watchers, builders) whose process is gone,
+   * each with its restart hint; `nonDurable` flags a job whose script lives in
+   * a session scratchpad or temp directory (T14996).
+   */
+  stoppedJobs: SessionBackgroundJobStatus[];
+  /**
+   * Sessions CLEO closed as orphaned whose claimed tasks nobody took since,
+   * each with its derived continuation and one adopt command (T14996).
+   */
+  orphans: ResumeOrphanSession[];
+  /** What this call reconciled before reading, when asked to (`cleo resume`, T14996). */
+  recovery?: ResumeRecovery;
   /** Agents to respawn. */
   respawn: ResumeRespawn[];
   /**

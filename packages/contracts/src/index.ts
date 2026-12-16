@@ -2520,6 +2520,8 @@ export type {
   TaskSummary,
 } from './results.js';
 export type {
+  ImplicitSessionStart,
+  OrphanCloseReason,
   ProjectHandoff,
   ProjectHandoffWorkstream,
   ResumeBackgroundJob,
@@ -2530,8 +2532,10 @@ export type {
   ResumeEpicRollup,
   ResumeEvidence,
   ResumeMergeQueue,
+  ResumeOrphanSession,
   ResumeOwnerItem,
   ResumePr,
+  ResumeRecovery,
   ResumeRespawn,
   ResumeSessionNote,
   ResumeStateClass,

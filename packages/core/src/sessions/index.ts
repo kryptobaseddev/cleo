@@ -687,8 +687,9 @@ async function sessionsWithLiveAgent(
  * @param now - Clock, ms.
  * @param isAlive - Worker pid probe; defaults to `isPidAlive`.
  * @returns Session id to the reason an agent holds it.
+ * @task T14996
  */
-async function sessionsHeldByAgents(
+export async function sessionsHeldByAgents(
   projectRoot: string,
   now: number,
   isAlive?: (pid: number) => boolean,

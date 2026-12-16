@@ -1516,6 +1516,64 @@ export async function sessionsHeldByBindings(
   });
 }
 
+/** Every terminal key kind a binding row may record. */
+const BINDING_KEY_KINDS: readonly TerminalKey['kind'][] = [
+  'agent',
+  'worktree',
+  'provider',
+  'multiplexer',
+  'terminal',
+  'process',
+  'harness',
+  'ppid',
+];
+
+/**
+ * The terminal binding keys of each session (T14996): what bound it (worktree,
+ * provider, harness process, tab), so a recovery can tell whether a new caller
+ * runs in the same harness and worktree as a session that died. Read-only; a
+ * store predating the binding table has none.
+ *
+ * @param sessionIds - Sessions to read.
+ * @param cwd - Working directory for DB resolution.
+ * @returns Session id to its binding keys; a session with none is absent.
+ * @task T14996
+ */
+export async function listSessionBindingKeys(
+  sessionIds: readonly string[],
+  cwd?: string,
+): Promise<Map<string, TerminalKey[]>> {
+  const out = new Map<string, TerminalKey[]>();
+  if (sessionIds.length === 0) return out;
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    let rows: Array<{ sessionId: string; bindingKey: string; keyKind: string; keySource: string }>;
+    try {
+      const db = await getDb(scope.worktreeRoot);
+      rows = await db
+        .select({
+          sessionId: sessionTerminalBindings.sessionId,
+          bindingKey: sessionTerminalBindings.bindingKey,
+          keyKind: sessionTerminalBindings.keyKind,
+          keySource: sessionTerminalBindings.keySource,
+        })
+        .from(sessionTerminalBindings)
+        .where(inArray(sessionTerminalBindings.sessionId, [...sessionIds]))
+        .all();
+    } catch (err) {
+      if (err instanceof Error && isMissingBindingSchema(err)) return out;
+      throw err;
+    }
+    for (const row of rows) {
+      const kind = BINDING_KEY_KINDS.find((k) => k === row.keyKind);
+      if (!kind) continue;
+      const key: TerminalKey = { key: row.bindingKey, source: row.keySource, kind };
+      out.set(row.sessionId, [...(out.get(row.sessionId) ?? []), key]);
+    }
+    return out;
+  });
+}
+
 /**
  * Remove every terminal binding that points at `sessionId` (T12499).
  *

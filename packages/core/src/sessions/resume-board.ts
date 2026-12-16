@@ -29,7 +29,9 @@ import type {
   ResumeEpicRollup,
   ResumeEvidence,
   ResumeMergeQueue,
+  ResumeOrphanSession,
   ResumeOwnerItem,
+  ResumeRecovery,
   ResumeRespawn,
   ResumeSessionNote,
   ResumeStateClass,
@@ -37,6 +39,7 @@ import type {
   ResumeSummary,
   ResumeTask,
   ResumeWaitingOnGroups,
+  SessionBackgroundJobStatus,
   SessionContinuation,
   TaskPriority,
   TaskStatus,
@@ -51,6 +54,7 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
 import { normalizeContinuation } from './handoff.js';
+import type { OrphanProbeOptions } from './orphan-recovery.js';
 
 /** State classes in board order: work in hand first, then what waits, then what can start. */
 export const RESUME_STATE_ORDER: readonly ResumeStateClass[] = [
@@ -83,6 +87,13 @@ export interface ResumeBoardOptions {
   prs?: boolean;
   /** Replaces the GitHub merge-queue read (tests). */
   readMergeQueue?: (projectRoot: string) => Promise<ResumeMergeQueue>;
+  /**
+   * Reconcile before reading (T14996): close orphaned sessions, continue the
+   * caller's crashed one, release claims of offline agents. `cleo resume` sets it.
+   */
+  reconcile?: boolean;
+  /** Probes and clock for the reconcile (tests). */
+  reconcileOptions?: OrphanProbeOptions;
 }
 
 /** The keyset of one board row: state rank, priority rank, position, created, id. */
@@ -703,6 +714,18 @@ export async function computeResumeBoard(
   const warnings: string[] = [];
   const accessor = await getTaskAccessor(projectRoot);
   const db = nativeDb(projectRoot);
+  // T14996: close orphans and settle dangling claims first, so the board reads the result.
+  const recovery = options.reconcile
+    ? await guarded<ResumeRecovery | undefined>(
+        warnings,
+        'session recovery',
+        async () => {
+          const { reconcileOnResume } = await import('./orphan-recovery.js');
+          return reconcileOnResume(projectRoot, options.reconcileOptions);
+        },
+        undefined,
+      )
+    : undefined;
   const now = claimClockNow();
   const after = options.cursor ? decodeCursor(options.cursor) : undefined;
   const limit = Math.min(Math.max(options.limit ?? RESUME_DEFAULT_LIMIT, 1), RESUME_MAX_LIMIT);
@@ -772,6 +795,25 @@ export async function computeResumeBoard(
   );
   const blockers = pageBlockers(db, ids);
   const epics = pageEpics(db, ids);
+  // T14996: orphaned sessions whose claims can still be adopted, and stopped registered jobs.
+  const orphans = await guarded<ResumeOrphanSession[]>(
+    warnings,
+    'orphaned sessions',
+    async () => {
+      const { listOrphanSessions } = await import('./orphan-recovery.js');
+      return listOrphanSessions(projectRoot);
+    },
+    [],
+  );
+  const stoppedJobs = await guarded<SessionBackgroundJobStatus[]>(
+    warnings,
+    'registered jobs',
+    async () => {
+      const { listGoneBackgroundJobs } = await import('./background-jobs.js');
+      return listGoneBackgroundJobs(projectRoot);
+    },
+    [],
+  );
   // T14926: claims whose agent went offline past the threshold, with the one release command.
   const unowned = await guarded(
     warnings,
@@ -827,6 +869,9 @@ export async function computeResumeBoard(
     mergeQueue,
     ownerInput: owner,
     backgroundJobs,
+    stoppedJobs,
+    orphans,
+    ...(recovery ? { recovery } : {}),
     respawn,
     unowned,
     spawnCommands: [

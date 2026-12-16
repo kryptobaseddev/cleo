@@ -5,7 +5,10 @@
  * last evidence, branch or PR head, blocking dependency and waiting-on flag;
  * whole-store counts and epic rollups; the merge queue with heads, review and
  * CI state; owner questions; background jobs to restart; agents to respawn;
- * and the `cleo orchestrate spawn` commands that continue the work.
+ * and the `cleo orchestrate spawn` commands that continue the work. Before it
+ * reads, it closes orphaned sessions with a derived continuation, continues
+ * the caller's crashed session (same harness and worktree) and releases
+ * claims of agents offline past the threshold (T14996).
  *
  * Thin glue over `@cleocode/core/sessions/resume-board.js`.
  *
@@ -74,6 +77,8 @@ export const resumeCommand = defineCommand({
       ...(limit !== undefined ? { limit } : {}),
       ...(cursor !== undefined ? { cursor } : {}),
       prs: !negatedFlag(args, 'prs'),
+      // T14996: close orphaned sessions and settle dangling claims before reading.
+      reconcile: true,
     });
     cliOutput(board, { command: 'resume', operation: 'session.resume' });
   },
