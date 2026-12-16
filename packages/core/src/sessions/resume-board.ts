@@ -52,15 +52,7 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
 import { normalizeContinuation } from './handoff.js';
-import {
-  buildIntent,
-  type HeadCommit,
-  type MbxIntentReader,
-  readHeadCommit,
-  readMbxIntents,
-  readTaskDecisions,
-  waitOf,
-} from './resume-intent.js';
+import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 
 /** State classes in board order: work in hand first, then what waits, then what can start. */
 export const RESUME_STATE_ORDER: readonly ResumeStateClass[] = [
@@ -818,7 +810,11 @@ export async function computeResumeBoard(
   const mergeQueue = queueRead.queue;
   const blockers = pageBlockers(db, ids);
   const epics = pageEpics(db, ids);
-  // T14997: intent from normal work for every in-flight task on the page.
+  // T14997: intent from normal work for every in-flight task on the page (loaded
+  // here, not at module load, so briefing's startup graph stays in budget: gate 39).
+  const { buildIntent, readHeadCommit, readMbxIntents, readTaskDecisions, waitOf } = await import(
+    './resume-intent.js'
+  );
   const inFlight = page.rows
     .filter(
       (row) =>
