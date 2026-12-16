@@ -4,6 +4,8 @@
 
 Accepted 2026-12-15. Co-authored with agentmbx-lead, who signed off on 2026-12-15 (mbx 01M9XGVE0WBRKD23PD21Y7C2SF).
 
+Amended 2026-12-15 by owner decision D054 (agentmbx BRAIN; agentmbx-lead mbx 01M9XTDQRMYNQZ5KG5THNVRFB2, cleocode T14984). It replaces section 5 step 4 and adds the `LeadSeat` requirement to section 2.5.
+
 ## Date
 
 2026-12-15
@@ -75,6 +77,12 @@ linked project: lead persona, home host, lease state (`live`, `stale`, `expired`
 agentmbx resolves `<project>-lead` and the orchestrator through it. An unlinked project is
 absent, and agentmbx uses its local lead record. Once a project has been linked, the Nexus lease is the only seat. If Nexus is unreachable, the lead goes stale, and no local succession happens. The local agentmbx lease applies only to projects that were never linked.
 
+Both seats sit behind one interface, `LeadSeat { read(projectKey), compareAndSwap(projectKey,
+expectedEpoch, next) }` (D054): the local agentmbx lease implements it first, and the Nexus seat
+backend implements it second. So T14935 must give the project-lead lease a monotonic integer
+epoch and a compare-and-swap on the expected epoch: a write whose expected epoch is not the
+current one is refused, and every accepted takeover raises the epoch by one.
+
 **2.6 task/v1 to CLEO claims and leases** (agentmbx T794, `src/task-coord.ts`,
 `docs/design/TASK-COORDINATION.md`; cleocode T14981). CLEO is the ledger, so each task/v1 op
 maps to exactly one CLEO operation and back:
@@ -135,6 +143,7 @@ receipts, the handoff note. It uses no harness-local memory.
 | D050 | agentmbx BRAIN | Automatic ranked succession, fenced by an epoch | Owner 2026-12-15, design study decision 2 |
 | D051 | agentmbx BRAIN | One owner-named, harness-agnostic orchestrator; memory in the CLEO system tier and Nexus | Owner 2026-12-15, design study decision 4 |
 | D052 | agentmbx BRAIN | Persona names equal to a project alias are refused; collisions migrate by signed forward | Owner 2026-12-15, design study decision 5 |
+| D054 | agentmbx BRAIN | Build step 4: T592, T593, T595, T596, T597 start now on the local lease behind `LeadSeat`; the Nexus seat backend, T594 and T598 wait for T14935, which carries the integer epoch and compare-and-swap | Owner 2026-12-15; agentmbx-lead mbx 01M9XTDQRMYNQZ5KG5THNVRFB2 |
 | D048 | agentmbx BRAIN | `cleo login` is the single sign-in; agentmbx-cloud trusts the Nexus account and device credential | agentmbx T799 |
 | D047 | agentmbx BRAIN | Fleet view lives in agentmbx-cloud (account ownership later moved by D11262) | agentmbx |
 | D039, D040 | agentmbx BRAIN | Lead lifecycle: autonomy modes, ranked succession, escalation ladder | Owner review of agentmbx T589, 2026-10-12 |
@@ -154,12 +163,16 @@ Each step lists its tasks by repository store. A step starts when the steps it n
    T129 (host grants).
 3. **One install per host.** agentmbx T803 and T804, then cleocode T14980.
 4. **Leases and the shared epoch.** cleocode T14935 (cleo-nexus general lease), T14934, T14936
-   and T14937 (epic T14933). The agentmbx T588 lead lifecycle splits into two groups:
-   - These can start now, on the local lease: T593 (S3, liveness and heartbeat), T595 (S5, inbox
-     routing and membership), T596 (S6, the no-lead, stale and expired signal and backlog
-     escalation) and T597 (S7, lead controls).
-   - These wait for T14935, because they need the shared epoch: T592 (S2, single-head lifecycle
-     with the epoch), T594 (S4, ranked succession) and T598 (S8, migration and live handoff).
+   and T14937 (epic T14933). The agentmbx T588 lead lifecycle splits into two groups (D054):
+   - These start now, on the local agentmbx lease behind `LeadSeat { read(projectKey),
+     compareAndSwap(projectKey, expectedEpoch, next) }`: T592 (S2, single-head lifecycle with
+     the epoch), T593 (S3, liveness and heartbeat), T595 (S5, inbox routing and membership), T596
+     (S6, the no-lead, stale and expired signal and backlog escalation) and T597 (S7, lead
+     controls). T593 and T595 to T597 depend on T592.
+   - These wait for T14935: the Nexus seat backend, T594 (S4, ranked succession for linked
+     projects) and T598 (S8, migration and live handoff).
+
+   Invariant 3 is unchanged.
 5. **Lead directory and naming.** cleocode T14982 (cleo-nexus API), after step 4; then agentmbx
    T552 (remote read of a project mailbox) and agentmbx T808 (D052 names).
 6. **Accounts converge.** cleo-nexus T177 (pricing spec, owner approval), then agentmbx T805
@@ -188,5 +201,6 @@ it replaces.
 - cleo carries agentmbx as a dependency, so CLEO CI checks the newest agentmbx in range (D11258).
   agentmbx still releases on its own and works standalone.
 - The shared fence epoch ties agentmbx lead succession to the Nexus lease. A linked project cannot
-  have two leads during a network split, but agentmbx T592, T594 and T598 must wait for T14935.
+  have two leads during a network split. agentmbx T592 builds on the local lease behind `LeadSeat`;
+  the Nexus seat backend, T594 and T598 must wait for T14935 (D054).
 - Until agentmbx T552 ships, the lead runs on the project mailbox's home host.
