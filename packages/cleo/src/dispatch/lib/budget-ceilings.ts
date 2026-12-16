@@ -37,6 +37,9 @@ export const FOCUS_TOKEN_CEILING = 1500;
  */
 export const BRIEFING_TOKEN_CEILING = 4000;
 
+/** Resume carries up to 50 tasks and 50 Git rows by default, plus project rollups. */
+export const RESUME_TOKEN_CEILING = 24_000;
+
 /**
  * A per-operation budget policy: the ceiling and the overflow {@link BudgetMode}.
  *
@@ -65,6 +68,7 @@ export interface BudgetPolicy {
  * @task T11352
  */
 export const BUDGET_POLICIES: Readonly<Record<string, BudgetPolicy>> = {
+  'session.resume': { budget: RESUME_TOKEN_CEILING, mode: 'error' },
   'focus.show': { budget: FOCUS_TOKEN_CEILING, mode: 'truncate' },
   'session.briefing.show': { budget: BRIEFING_TOKEN_CEILING, mode: 'truncate' },
 };

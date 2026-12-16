@@ -92,6 +92,10 @@ export interface ResumeGitBranch {
   taskId: string | null;
   /** Active session with a live claim on the bound task. */
   ownerLive: boolean;
+  /** Upstream represented by this local row, when present. */
+  upstream: string | null;
+  /** Missing Git assessments on this row. Empty when all applicable probes succeeded. */
+  unassessed: string[];
   /** Origin tracking ref used for comparison, falling back to origin's default branch. */
   comparisonRef: string | null;
   /** Commits unique to this local head. */
@@ -104,9 +108,18 @@ export interface ResumeGitBranch {
 
 /** Git state independent of the task page and session history. */
 export interface ResumeGitState {
-  /** All branches and checkouts, including remote-only refs. */
+  /** Page counts and probe completeness. Pass nextCursor as --git-cursor. */
+  coverage: ResumeCoverage & {
+    /** Page rows with all applicable Git probes complete. */
+    assessed: number;
+    /** Page rows with missing Git data. */
+    unassessed: number;
+    /** Distinct causes for missing assessments. */
+    reasons: string[];
+  };
+  /** Branches and checkouts on this page, including remote-only refs. */
   branches: ResumeGitBranch[];
-  /** Anomalies keyed by ref, task, checkout or PR. */
+  /** Anomalies for this page. Multi-branch tasks appear with their first branch. */
   anomalies: (
     | { kind: 'unbound-branch' | 'merged-undeleted'; ref: string }
     | { kind: 'multi-branch-task'; taskId: string; branches: string[] }

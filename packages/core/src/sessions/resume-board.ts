@@ -79,6 +79,8 @@ export interface ResumeBoardOptions {
   limit?: number;
   /** The `nextCursor` of the previous page. */
   cursor?: string;
+  /** Independent keyset cursor from git.coverage.nextCursor. */
+  gitCursor?: string;
   /** Read the merge queue from GitHub (default true). */
   prs?: boolean;
   /** Replaces the GitHub merge-queue read (tests). */
@@ -701,6 +703,15 @@ export async function computeResumeBoard(
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
   const after = options.cursor ? decodeCursor(options.cursor) : undefined;
+  const gitAfter = options.gitCursor ? Buffer.from(options.gitCursor, 'base64url').toString() : '';
+  if (
+    options.gitCursor &&
+    (!/^(?:0.+|1refs\/(?:heads|remotes)\/.+)$/s.test(gitAfter) ||
+      Buffer.from(gitAfter).toString('base64url') !== options.gitCursor)
+  ) {
+    // @sync-invariant none:input-shape invalid Git page cursors never mutate the store
+    throw new Error('not a Git cursor; pass git.coverage.nextCursor as --git-cursor');
+  }
   const limit = Math.min(Math.max(options.limit ?? RESUME_DEFAULT_LIMIT, 1), RESUME_MAX_LIMIT);
   const summary = summarize(db, now);
   const page = readPage(db, now, {
@@ -724,8 +735,13 @@ export async function computeResumeBoard(
     owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
   );
   const { readResumeGit, attachResumePrs } = await import('./resume-git.js');
-  const [git, mergeQueue, backgroundJobs, continuity, linked] = await Promise.all([
-    guarded(warnings, 'worktrees', () => readResumeGit(projectRoot, db, now, warnings), null),
+  const [inventory, mergeQueue, backgroundJobs, continuity, linked] = await Promise.all([
+    guarded(
+      warnings,
+      'worktrees',
+      () => readResumeGit(projectRoot, db, now, warnings, limit, gitAfter),
+      null,
+    ),
     options.prs !== false
       ? guarded<ResumeMergeQueue>(
           warnings,
@@ -752,13 +768,9 @@ export async function computeResumeBoard(
       [],
     ),
   ]);
-  const branches = new Map<string, ResumeBranch>();
-  if (git) {
-    attachResumePrs(git, mergeQueue);
-    for (const { taskId, branch, head, worktreePath } of git.branches) {
-      if (taskId && branch && worktreePath) branches.set(taskId, { branch, head, worktreePath });
-    }
-  }
+  const git = inventory?.git ?? null;
+  const branches = inventory?.byTask ?? new Map<string, ResumeBranch>();
+  if (git) attachResumePrs(git, mergeQueue);
   // T14958: every workstream's newest handoff, so one ended worker never hides the rest.
   const projectHandoff = await guarded<ProjectHandoff>(
     warnings,

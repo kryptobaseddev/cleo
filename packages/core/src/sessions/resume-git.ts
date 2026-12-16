@@ -1,11 +1,17 @@
 /** Project-wide Git inventory for resume, independent of paged tasks (T14994). */
 import type { DatabaseSync } from 'node:sqlite';
-import type { ResumeGitBranch, ResumeGitState, ResumeMergeQueue } from '@cleocode/contracts';
+import type {
+  ResumeBranch,
+  ResumeGitBranch,
+  ResumeGitState,
+  ResumeMergeQueue,
+} from '@cleocode/contracts';
 import { runBoundedGit } from '../git/bounded-git.js';
 import { runWithConcurrency } from '../lib/concurrency.js';
 import { parsePorcelainV2Status } from '../nexus/git-state.js';
 import { liveClaimSqlParts } from '../store/task-claim.js';
 import { enumerateWorktrees } from '../worktree/list.js';
+import { PROTECTED_BRANCHES } from '../worktree/publish.js';
 import {
   readSentinelIndex,
   taskIdFromBranch,
@@ -15,18 +21,25 @@ import {
 const LOCAL = 'refs/heads/';
 const ORIGIN = 'refs/remotes/origin/';
 
-/** Read local refs and worktrees under one deadline. Never fetch or refresh the index. */
+/** Checkouts first, then other refs. Include the path for multiple checkouts of one ref. */
+function key(row: ResumeGitBranch): string {
+  return row.worktreePath ? '0' + row.worktreePath : '1' + row.ref;
+}
+
+/** Read the full ref index but probe only the requested page, with a fresh deadline per call. */
 export async function readResumeGit(
   root: string,
   db: DatabaseSync,
   now: string,
   warnings: string[],
-): Promise<ResumeGitState> {
+  limit: number,
+  afterKey: string,
+) {
   const checkouts = enumerateWorktrees(root);
   const adopted = new Map(readSentinelIndex(root).map((entry) => [entry.path, entry.taskId]));
-  const deadline = Date.now() + 2000;
+
   async function git(args: string[], cwd = root) {
-    const result = await runBoundedGit(args, { cwd, deadline });
+    const result = await runBoundedGit(args, { cwd, deadline: Date.now() + 2000 });
     if (result.code === 0 && !result.overflowed && !result.timedOut) return result.stdout;
     warnings.push(`git ${args[0]} unavailable in ${cwd}`);
     return null;
@@ -46,7 +59,7 @@ export async function readResumeGit(
     if (ref === ORIGIN + 'HEAD') originHead = alias;
     if (alias) continue;
     heads.set(ref, sha);
-    if (tracking?.startsWith(ORIGIN)) upstream.set(ref, tracking);
+    if (tracking?.startsWith('refs/remotes/')) upstream.set(ref, tracking);
   }
   const base = [
     originHead,
@@ -56,7 +69,9 @@ export async function readResumeGit(
     LOCAL + 'master',
   ].find((ref): ref is string => !!ref && heads.has(ref));
   const defaultName = base?.slice(base.startsWith(LOCAL) ? LOCAL.length : ORIGIN.length);
-  const branches: ResumeGitBranch[] = [];
+  const originBase = base?.startsWith(ORIGIN) ? base : null;
+  const all: ResumeGitBranch[] = [];
+  const byTask = new Map<string, ResumeBranch>();
   const checked = new Set<string>();
   function add(
     ref: string | null,
@@ -68,13 +83,16 @@ export async function readResumeGit(
       (path && adopted.get(path)) ??
       (branch && taskIdFromBranch(branch)) ??
       (path && taskIdFromWorktreeDir(path));
-    const comparisonRef =
-      !ref || ref.startsWith(LOCAL)
-        ? ([ref ? upstream.get(ref) : undefined, branch ? ORIGIN + branch : undefined, base].find(
-            (r) => r?.startsWith(ORIGIN) && heads.has(r),
-          ) ?? null)
-        : null;
-    branches.push({
+    if (taskId && branch && path) byTask.set(taskId, { branch, head, worktreePath: path });
+    const local = !ref || ref.startsWith(LOCAL);
+    const origin = branch && heads.has(ORIGIN + branch) ? ORIGIN + branch : null;
+    const tracking = ref && upstream.get(ref);
+    const paired = tracking && heads.has(tracking) ? tracking : origin;
+    if (local && paired) checked.add(paired);
+    const comparison = paired?.startsWith(ORIGIN) ? paired : (origin ?? originBase);
+    all.push({
+      upstream: local ? paired : null,
+      unassessed: [],
       ref,
       branch,
       head,
@@ -82,7 +100,7 @@ export async function readResumeGit(
       taskId,
       ownerLive: false,
       dirtyFiles: null,
-      comparisonRef,
+      comparisonRef: local ? comparison : null,
       ahead: null,
       behind: null,
       prs: [],
@@ -98,6 +116,16 @@ export async function readResumeGit(
     if (!checked.has(ref))
       add(ref, ref.replace(/^refs\/(?:heads|remotes\/[^/]+)\//, ''), sha, null);
   }
+  all.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+  const names = new Map<string, Set<string>>();
+  for (const { branch, taskId } of all) {
+    if (!taskId || !branch) continue;
+    const set = names.get(taskId) ?? new Set<string>();
+    set.add(branch);
+    names.set(taskId, set);
+  }
+  const remaining = all.filter((row) => key(row) > afterKey);
+  const branches = remaining.slice(0, limit);
   const [before, after] = liveClaimSqlParts('t');
   const ids = new Set(branches.map((b) => b.taskId).filter(Boolean));
   const live = new Set(
@@ -118,10 +146,12 @@ export async function readResumeGit(
   const reachable = new Set(merged?.split('\n'));
   const mainline = new Set(line?.split('\n'));
   const anomalies: ResumeGitState['anomalies'] = [];
-  const names = new Map<string, Set<string>>();
   const comparisons = new Map<string, Promise<string | null>>();
   await runWithConcurrency(branches, 6, async (row) => {
     const { taskId, head, worktreePath, comparisonRef } = row;
+    if (raw === null) row.unassessed.push('ref inventory unavailable');
+    if (row.ref && (line === null || merged === null))
+      row.unassessed.push('merge base or history unavailable');
     row.ownerLive = !!taskId && live.has(taskId);
     if (worktreePath) {
       const rawStatus = await git(
@@ -131,7 +161,7 @@ export async function readResumeGit(
       if (rawStatus !== null) {
         const status = parsePorcelainV2Status(rawStatus);
         row.dirtyFiles = status.dirtyCount + status.untrackedCount;
-      }
+      } else row.unassessed.push('worktree status unavailable');
     }
     if (comparisonRef && head) {
       const other = heads.get(comparisonRef);
@@ -151,24 +181,41 @@ export async function readResumeGit(
         }
       }
     }
+    if ((!row.ref || row.ref.startsWith(LOCAL)) && (row.ahead === null || row.behind === null))
+      row.unassessed.push(comparisonRef ? 'divergence unavailable' : 'no origin comparison ref');
   });
   for (const { taskId, branch, ref, head, worktreePath, dirtyFiles, ownerLive } of branches) {
     if (worktreePath && dirtyFiles && !ownerLive)
       anomalies.push({ kind: 'ownerless-dirty-worktree', path: worktreePath });
     if (!ref || !branch || branch === defaultName) continue;
-    if (!taskId) anomalies.push({ kind: 'unbound-branch', ref });
-    else {
-      const set = names.get(taskId) ?? new Set<string>();
-      set.add(branch);
-      names.set(taskId, set);
+    if (!taskId && !PROTECTED_BRANCHES.has(branch) && !branch.startsWith('release/'))
+      anomalies.push({ kind: 'unbound-branch', ref });
+    const set = taskId && names.get(taskId);
+    if (taskId && set && set.size > 1 && set.values().next().value === branch) {
+      anomalies.push({ kind: 'multi-branch-task', taskId, branches: [...set] });
+      names.delete(taskId);
     }
     if (line && head && reachable.has(ref) && !mainline.has(head))
       anomalies.push({ kind: 'merged-undeleted', ref });
   }
-  for (const [taskId, set] of names) {
-    if (set.size > 1) anomalies.push({ kind: 'multi-branch-task', taskId, branches: [...set] });
-  }
-  return { branches, anomalies };
+  const last = branches.at(-1);
+  const truncated = remaining.length > branches.length;
+  const unassessed = branches.filter((row) => row.unassessed.length).length;
+  const gitPage: ResumeGitState = {
+    branches,
+    anomalies,
+    coverage: {
+      total: all.length,
+      returned: branches.length,
+      limit,
+      truncated,
+      nextCursor: truncated && last ? Buffer.from(key(last)).toString('base64url') : null,
+      assessed: branches.length - unassessed,
+      unassessed,
+      reasons: [...new Set(branches.flatMap((row) => row.unassessed))],
+    },
+  };
+  return { git: gitPage, byTask };
 }
 
 /** Join by source branch even when the local checkout is ahead of the reviewed head. */
@@ -176,7 +223,10 @@ export function attachResumePrs(state: ResumeGitState, queue: ResumeMergeQueue):
   for (const { headRef, number, headSha, review, closes } of queue.prs) {
     if (!headRef) continue;
     const rows = state.branches.filter(
-      (row) => row.ref === LOCAL + headRef || row.ref === ORIGIN + headRef,
+      (row) =>
+        row.ref === LOCAL + headRef ||
+        row.ref === ORIGIN + headRef ||
+        row.upstream === ORIGIN + headRef,
     );
     for (const row of rows) row.prs.push({ number, headSha, review });
     const taskId = rows.find((row) => row.taskId)?.taskId;

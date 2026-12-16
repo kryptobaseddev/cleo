@@ -41,11 +41,15 @@ export const resumeCommand = defineCommand({
     },
     limit: {
       type: 'string',
-      description: 'Tasks per page, 1 to 500 (default 50)',
+      description: 'Tasks and Git rows per page, 1 to 500 (default 50)',
     },
     cursor: {
       type: 'string',
       description: 'The nextCursor of the previous page (data.tasks.coverage.nextCursor)',
+    },
+    'git-cursor': {
+      type: 'string',
+      description: 'Page Git rows independently with data.git.coverage.nextCursor',
     },
     'no-prs': {
       type: 'boolean',
@@ -56,6 +60,7 @@ export const resumeCommand = defineCommand({
     const state = args.state as string | undefined;
     const limit = args.limit === undefined ? undefined : Number(args.limit);
     const cursor = args.cursor as string | undefined;
+    const gitCursor = args['git-cursor'] as string | undefined;
     const badNumber =
       limit !== undefined && !(Number.isInteger(limit) && limit >= 1 && limit <= 500);
     if ((state !== undefined && !STATES.includes(state as ResumeStateClass)) || badNumber) {
@@ -73,8 +78,20 @@ export const resumeCommand = defineCommand({
       ...(state !== undefined ? { state: state as ResumeStateClass } : {}),
       ...(limit !== undefined ? { limit } : {}),
       ...(cursor !== undefined ? { cursor } : {}),
+      ...(gitCursor !== undefined ? { gitCursor } : {}),
       prs: !negatedFlag(args, 'prs'),
     });
+    // This root command calls core directly, bypassing dispatch middleware.
+    const { isWithinBudget, BUDGET_EXCEEDED_CODE } = await import('../../dispatch/lib/budget.js');
+    const { RESUME_TOKEN_CEILING } = await import('../../dispatch/lib/budget-ceilings.js');
+    if (!isWithinBudget({ data: board }, RESUME_TOKEN_CEILING)) {
+      cliError('Resume page exceeds its token budget', 6, {
+        name: BUDGET_EXCEEDED_CODE,
+        fix: 'Request a smaller page with cleo resume --limit 10 --no-prs',
+      });
+      process.exitCode = 6;
+      return;
+    }
     cliOutput(board, { command: 'resume', operation: 'session.resume' });
   },
 });

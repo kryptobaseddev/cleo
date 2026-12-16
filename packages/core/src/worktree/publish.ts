@@ -142,7 +142,13 @@ export class PublishError extends Error {
 }
 
 /** Branches publish never pushes to. */
-const PROTECTED_BRANCHES = new Set(['main', 'master', 'develop', 'development', 'HEAD']);
+export const PROTECTED_BRANCHES: ReadonlySet<string> = new Set([
+  'main',
+  'master',
+  'develop',
+  'development',
+  'HEAD',
+]);
 
 /** A task branch: task/T####, optionally with a slug. */
 const TASK_BRANCH = /^task\/(T\d+)(?:[-/].*)?$/i;

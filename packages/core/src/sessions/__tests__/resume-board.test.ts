@@ -11,6 +11,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
+import { estimateTokens } from '@cleocode/lafs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** Every row-returning accessor read: its name, its argument and how many rows came back. */
@@ -47,7 +48,7 @@ import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
-import { computeResumeBoard, computeResumeSummary } from '../resume-board.js';
+import { computeResumeBoard, computeResumeSummary, readMergeQueue } from '../resume-board.js';
 
 /** Open filler tasks past the briefing cap. */
 const FILLER = OPEN_SCOPE_TASK_CAP + 100;
@@ -195,7 +196,7 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
 });
 
-it('recovers all Git refs and five anomalies on a cold one-task page (T14994)', async () => {
+it('pages Git refs and five anomalies within the cold resume budget (T14994)', async () => {
   const git = (...args: string[]) =>
     execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], {
       cwd: root,
@@ -220,6 +221,9 @@ it('recovers all Git refs and five anomalies on a cold one-task page (T14994)', 
   git('update-ref', 'refs/remotes/origin/task/T9002', main);
   git('update-ref', 'refs/remotes/origin/task/T9006', main);
   git('update-ref', 'refs/heads/unbound', base);
+  git('update-ref', 'refs/remotes/origin/unbound', base);
+  git('update-ref', 'refs/remotes/origin/release/v1', base);
+  git('update-ref', 'refs/heads/develop', base);
   execFileSync('git', ['update-ref', '--stdin'], {
     cwd: root,
     input: Array.from(
@@ -230,16 +234,42 @@ it('recovers all Git refs and five anomalies on a cold one-task page (T14994)', 
   await writeFile(join(root, 'dirty'), 'dirty');
   const start = performance.now();
   const board = await computeResumeBoard(root, {
-    limit: 1,
     readMergeQueue: async () => ({
       available: true,
       prs: queue.prs.map((pr) => ({ ...pr, headRef: 'task/T9002', closes: ['T9001'] })),
     }),
   });
   expect(performance.now() - start).toBeLessThan(2000);
-  expect(board.tasks.items).toHaveLength(1);
-  expect(board.git?.branches).toHaveLength(59);
-  expect(board.git?.branches).toContainEqual(
+  const envelope = { success: true, data: board, meta: { operation: 'session.resume' } };
+  expect(Buffer.byteLength(JSON.stringify(envelope))).toBeLessThan(64_000);
+  expect(estimateTokens(envelope)).toBeLessThan(24_000);
+  expect(board.tasks.items).toHaveLength(50);
+  expect(board.git?.coverage).toMatchObject({
+    total: 59,
+    returned: 50,
+    assessed: 50,
+    unassessed: 0,
+    truncated: true,
+  });
+  const next = await computeResumeBoard(root, {
+    gitCursor: board.git?.coverage.nextCursor ?? '',
+    prs: false,
+  });
+  expect(next.git?.coverage).toMatchObject({
+    total: 59,
+    returned: 9,
+    truncated: false,
+    nextCursor: null,
+  });
+  await expect(computeResumeBoard(root, { gitCursor: 'nope', prs: false })).rejects.toThrow(
+    'not a Git cursor',
+  );
+  const rows = [...(board.git?.branches ?? []), ...(next.git?.branches ?? [])];
+  expect(new Set(rows.map((row) => row.ref)).size).toBe(59);
+  expect(rows).toContainEqual(
+    expect.objectContaining({ ref: 'refs/heads/unbound', upstream: 'refs/remotes/origin/unbound' }),
+  );
+  expect(rows).toContainEqual(
     expect.objectContaining({ ref: 'refs/heads/task/T9001', ownerLive: true, worktreePath: null }),
   );
   expect(board.git?.branches).toContainEqual(
@@ -254,7 +284,8 @@ it('recovers all Git refs and five anomalies on a cold one-task page (T14994)', 
       prs: [{ number: 42, headSha: 'b'.repeat(40), review: 'ready' }],
     }),
   );
-  expect(board.git?.anomalies).toEqual(
+  const anomalies = [...(board.git?.anomalies ?? []), ...(next.git?.anomalies ?? [])];
+  expect(anomalies).toEqual(
     expect.arrayContaining([
       { kind: 'unbound-branch', ref: 'refs/heads/unbound' },
       { kind: 'merged-undeleted', ref: 'refs/heads/fix/T9001-old' },
@@ -263,7 +294,90 @@ it('recovers all Git refs and five anomalies on a cold one-task page (T14994)', 
       { kind: 'closes-mismatch', pr: 42, taskId: 'T9002', closes: ['T9001'] },
     ]),
   );
-  expect(board.git?.anomalies).toHaveLength(5);
+  expect(anomalies).toHaveLength(5);
+
+  const bounded = await import('../../git/bounded-git.js');
+  const run = bounded.runBoundedGit;
+  const spy = vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async (args, options) => {
+    if (args[0] === 'status')
+      return {
+        code: null,
+        stdout: '',
+        stderr: '',
+        timedOut: true,
+        overflowed: false,
+        spawnError: null,
+      };
+    return run(args, options);
+  });
+  try {
+    const partial = await computeResumeBoard(root, { limit: 1, prs: false });
+    const firstDeadline = spy.mock.calls[0]?.[1].deadline ?? 0;
+    const statusDeadline = spy.mock.calls.find(([args]) => args[0] === 'status')?.[1].deadline;
+    expect(statusDeadline).toBeGreaterThan(firstDeadline);
+    expect(partial.git?.coverage).toMatchObject({
+      assessed: 0,
+      unassessed: 1,
+      reasons: ['worktree status unavailable'],
+    });
+    expect(partial.git?.branches[0]).toMatchObject({
+      dirtyFiles: null,
+      unassessed: ['worktree status unavailable'],
+      ahead: 1,
+      behind: 2,
+    });
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('reads same-repository heads from gh and excludes Refs from Closes', async () => {
+  const train = await import('../../tasks/merge-train.js');
+  const pr = {
+    number: 42,
+    headRefOid: 'b'.repeat(40),
+    headRefName: 'task/T9002',
+    isCrossRepository: false,
+    body: 'Closes: T9001 AC1\nRefs: T9002 AC1',
+  };
+  const json = JSON.stringify([pr, { ...pr, number: 43, isCrossRepository: true }]);
+  await writeFile(
+    join(root, 'gh'),
+    `#!/bin/sh
+[ "$1 $2" = "pr list" ] || exit 1
+printf '%s' '${json}'
+`,
+    { mode: 0o755 },
+  );
+  vi.stubEnv('PATH', root + ':' + process.env.PATH);
+  const spy = vi
+    .spyOn(train, 'runMergeTrain')
+    .mockImplementationOnce(async (_root, _opts, deps) => {
+      if (!deps) throw new Error('missing merge queue dependencies');
+      const prs = await deps.github.openPrs();
+      return {
+        ran: true,
+        dryRun: true,
+        sweeps: [],
+        decisions: prs.map((p) => ({
+          prNumber: p.number,
+          headSha: p.headSha,
+          action: 'skip' as const,
+          reason: 'fixture',
+        })),
+      };
+    });
+  try {
+    const result = await readMergeQueue(root);
+    expect(result.prs[0]).toMatchObject({
+      headRef: 'task/T9002',
+      tasks: ['T9001', 'T9002'],
+      closes: ['T9001'],
+    });
+    expect(result.prs[1]).not.toHaveProperty('headRef');
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 describe('cleo resume cold start past the briefing cap (T14919)', () => {
