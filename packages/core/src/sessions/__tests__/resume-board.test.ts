@@ -6,10 +6,12 @@
  * @task T14919
  */
 
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
+import { estimateTokens } from '@cleocode/lafs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** Every row-returning accessor read: its name, its argument and how many rows came back. */
@@ -46,7 +48,14 @@ import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
-import { computeResumeBoard, computeResumeSummary } from '../resume-board.js';
+import {
+  computeResumeBoard,
+  computeResumeSummary,
+  fitResumeBoard,
+  RESUME_SECTION_LIMIT,
+  RESUME_TOKEN_CEILING,
+  readMergeQueue,
+} from '../resume-board.js';
 
 /** Open filler tasks past the briefing cap. */
 const FILLER = OPEN_SCOPE_TASK_CAP + 100;
@@ -192,6 +201,333 @@ afterEach(async () => {
   const { closeAllDatabases } = await import('../../store/sqlite.js');
   await closeAllDatabases().catch(() => undefined);
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+});
+
+it('pages Git refs and five anomalies within the cold resume budget (T14994)', async () => {
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      input: '',
+    }).trim();
+  git('init', '-b', 'task/T9002');
+  await writeFile(join(root, '.gitignore'), '.cleo/\n');
+  git('add', '.gitignore');
+  git('commit', '--no-gpg-sign', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  const commit = (...parents: string[]) =>
+    git('commit-tree', 'HEAD^{tree}', ...parents.flatMap((p) => ['-p', p]), '-m', 'fixture');
+  const merged = commit(base);
+  const main = commit(base, merged);
+  const local = git('commit-tree', 'HEAD^{tree}', '-p', base, '-m', 'unpushed');
+  git('update-ref', 'HEAD', local);
+  git('update-ref', 'refs/remotes/origin/main', main);
+  git('update-ref', 'refs/heads/fix/T9001-old', merged);
+  git('update-ref', 'refs/heads/task/T9001', base);
+  git('update-ref', 'refs/remotes/origin/task/T9001', base);
+  git('update-ref', 'refs/remotes/origin/task/T9002', main);
+  git('update-ref', 'refs/remotes/origin/task/T9006', main);
+  git('update-ref', 'refs/heads/unbound', base);
+  git('update-ref', 'refs/remotes/origin/unbound', base);
+  git('update-ref', 'refs/remotes/origin/release/v1', base);
+  git('update-ref', 'refs/heads/develop', base);
+  execFileSync('git', ['update-ref', '--stdin'], {
+    cwd: root,
+    input: Array.from(
+      { length: 51 },
+      (_, i) => `create refs/heads/task/T${20000 + i} ${base}\n`,
+    ).join(''),
+  });
+  await writeFile(join(root, 'dirty'), 'dirty');
+  const start = performance.now();
+  const board = await computeResumeBoard(root, {
+    readMergeQueue: async () => ({
+      available: true,
+      prs: queue.prs.map((pr) => ({ ...pr, headRef: 'task/T9002', closes: ['T9001'] })),
+    }),
+  });
+  expect(performance.now() - start).toBeLessThan(2000);
+  const envelope = { success: true, data: board, meta: { operation: 'resume.board' } };
+  expect(Buffer.byteLength(JSON.stringify(envelope))).toBeLessThan(64_000);
+  expect(estimateTokens(envelope)).toBeLessThan(24_000);
+  expect(board.tasks.items).toHaveLength(50);
+  expect(board.git?.coverage).toMatchObject({
+    total: 59,
+    returned: 50,
+    assessed: 50,
+    unassessed: 0,
+    truncated: true,
+  });
+  const next = await computeResumeBoard(root, {
+    gitCursor: board.git?.coverage.nextCursor ?? '',
+    prs: false,
+  });
+  expect(next.git?.coverage).toMatchObject({
+    total: 59,
+    returned: 9,
+    truncated: false,
+    nextCursor: null,
+  });
+  await expect(computeResumeBoard(root, { gitCursor: 'nope', prs: false })).rejects.toThrow(
+    'not a Git cursor',
+  );
+  const rows = [...(board.git?.branches ?? []), ...(next.git?.branches ?? [])];
+  expect(new Set(rows.map((row) => row.ref)).size).toBe(59);
+  expect(rows).toContainEqual(
+    expect.objectContaining({ ref: 'refs/heads/unbound', upstream: 'refs/remotes/origin/unbound' }),
+  );
+  expect(rows).toContainEqual(
+    expect.objectContaining({ ref: 'refs/heads/task/T9001', ownerLive: true, worktreePath: null }),
+  );
+  expect(board.git?.branches).toContainEqual(
+    expect.objectContaining({
+      ref: 'refs/heads/task/T9002',
+      head: local,
+      taskId: 'T9002',
+      ownerLive: false,
+      dirtyFiles: 1,
+      ahead: 1,
+      behind: 2,
+      prs: [{ number: 42, headSha: 'b'.repeat(40), review: 'ready' }],
+    }),
+  );
+  const anomalies = [...(board.git?.anomalies ?? []), ...(next.git?.anomalies ?? [])];
+  expect(anomalies).toEqual(
+    expect.arrayContaining([
+      { kind: 'unbound-branch', ref: 'refs/heads/unbound' },
+      { kind: 'merged-undeleted', ref: 'refs/heads/fix/T9001-old' },
+      { kind: 'multi-branch-task', taskId: 'T9001', branches: ['fix/T9001-old', 'task/T9001'] },
+      { kind: 'ownerless-dirty-worktree', path: expect.stringContaining('cleo-t14919-') },
+      { kind: 'closes-mismatch', pr: 42, taskId: 'T9002', closes: ['T9001'] },
+    ]),
+  );
+  expect(anomalies).toHaveLength(5);
+
+  const bounded = await import('../../git/bounded-git.js');
+  const run = bounded.runBoundedGit;
+  const spy = vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async (args, options) => {
+    if (args[0] === 'status')
+      return {
+        code: null,
+        stdout: '',
+        stderr: '',
+        timedOut: true,
+        overflowed: false,
+        spawnError: null,
+      };
+    return run(args, options);
+  });
+  try {
+    const partial = await computeResumeBoard(root, { limit: 1, prs: false });
+    const firstDeadline = spy.mock.calls[0]?.[1].deadline ?? 0;
+    const statusDeadline = spy.mock.calls.find(([args]) => args[0] === 'status')?.[1].deadline;
+    expect(statusDeadline).toBeGreaterThan(firstDeadline);
+    expect(partial.git?.coverage).toMatchObject({
+      assessed: 0,
+      unassessed: 1,
+      reasons: ['worktree status unavailable'],
+    });
+    expect(partial.git?.branches[0]).toMatchObject({
+      dirtyFiles: null,
+      unassessed: ['worktree status unavailable'],
+      ahead: 1,
+      behind: 2,
+    });
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('fits a default board on a store as large as cleocode, capping sections with pointers (T14994)', async () => {
+  // cleocode at v2026.12.9: 294 open epics, 50+ paused claims, 64 unowned claims,
+  // 20 handoff workstreams and more than 50 Git refs.
+  const accessor = await getTaskAccessor(root);
+  for (let i = 0; i < 25; i++)
+    await accessor.upsertSingleSession({
+      ...session(`ses_end${i}`, 'ended'),
+      handoffJson: JSON.stringify({
+        note: `Workstream ${i}: finished the reader, next wire the writer and rerun the gate`,
+        lastTask: `T${30000 + i}`,
+        nextSuggested: [`T${30100 + i}`, `T${30200 + i}`],
+      }),
+    });
+  const db = getNativeTasksDb(root);
+  if (!db) throw new Error('no store');
+  const insert = db.prepare(
+    `INSERT INTO tasks_tasks (id, title, description, status, priority, type, position, created_at,
+       updated_at, claimed_by_session, claimed_by_agent, claimed_at, lease_expires_at)
+     VALUES (?, ?, '', ?, 'high', ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  db.exec('BEGIN');
+  for (let i = 0; i < 300; i++)
+    insert.run(
+      `T${40000 + i}`,
+      `Epic ${i}: a long-running stream of related work items`,
+      'pending',
+      'epic',
+      i,
+      AT,
+      AT,
+      null,
+      null,
+      null,
+      null,
+    );
+  for (let i = 0; i < 70; i++)
+    insert.run(
+      `T${41000 + i}`,
+      `Paused ${i}: an agent claimed this and its session went away`,
+      'active',
+      'task',
+      i,
+      AT,
+      AT,
+      'ses_gone',
+      `agent-${i}`,
+      AT,
+      PAST,
+    );
+  db.exec('COMMIT');
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      input: '',
+    }).trim();
+  git('init', '-b', 'main');
+  await writeFile(join(root, '.gitignore'), '.cleo/\n');
+  git('add', '.gitignore');
+  git('commit', '--no-gpg-sign', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/main', base);
+  execFileSync('git', ['update-ref', '--stdin'], {
+    cwd: root,
+    input: Array.from(
+      { length: 80 },
+      (_, i) =>
+        [
+          `create refs/heads/task/T${41000 + i} ${base}`,
+          `create refs/remotes/origin/task/T${41000 + i} ${base}`,
+        ].join('\n') + '\n',
+    ).join(''),
+  });
+
+  const board = await computeResumeBoard(root, { prs: false });
+  expect(estimateTokens(board)).toBeLessThan(RESUME_TOKEN_CEILING);
+  expect(await fitResumeBoard(board)).toMatchObject({
+    truncated: false,
+    withinBudget: true,
+    board,
+  });
+
+  // Over the ceiling, trailing sections are withheld and named; tasks and pointers stay.
+  const fit = await fitResumeBoard(board, estimateTokens(board) - 500);
+  expect(fit).toMatchObject({ truncated: true, withinBudget: true });
+  expect(fit.board._truncated).toBe(true);
+  expect(fit.board._truncatedFields?.length).toBeGreaterThan(0);
+  expect(fit.board.tasks).toEqual(board.tasks);
+  expect(fit.board.sections).toEqual(board.sections);
+  expect(board.tasks.items).toHaveLength(50);
+  expect(board.git?.branches).toHaveLength(50);
+  expect(board.sections).toEqual({
+    epics: {
+      total: 301,
+      returned: RESUME_SECTION_LIMIT,
+      truncated: true,
+      full: 'cleo list --type epic --limit 0',
+    },
+    respawn: {
+      total: 71,
+      returned: RESUME_SECTION_LIMIT,
+      truncated: true,
+      full: 'cleo resume --state paused --limit 500',
+    },
+    unowned: expect.objectContaining({
+      returned: RESUME_SECTION_LIMIT,
+      truncated: true,
+      full: 'cleo unclaim --unowned --dry-run',
+    }),
+    projectHandoff: expect.objectContaining({
+      returned: RESUME_SECTION_LIMIT,
+      truncated: true,
+      full: 'cleo briefing',
+    }),
+  });
+  expect(board.sections.unowned.total).toBeGreaterThanOrEqual(64);
+  expect(board.sections.projectHandoff.total).toBeGreaterThanOrEqual(20);
+  expect(board.epics.items).toHaveLength(RESUME_SECTION_LIMIT);
+  expect(board.respawn).toHaveLength(RESUME_SECTION_LIMIT);
+  expect(board.unowned.items).toHaveLength(RESUME_SECTION_LIMIT);
+  expect(board.projectHandoff.workstreams).toHaveLength(RESUME_SECTION_LIMIT);
+});
+
+it('reports a Git read that failed completely as unassessed (T14994)', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const spy = vi.spyOn(bounded, 'runBoundedGit').mockResolvedValue({
+    code: 128,
+    stdout: '',
+    stderr: 'fatal: not a git repository',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  });
+  try {
+    const board = await computeResumeBoard(root, { prs: false });
+    expect(board.git.coverage).toMatchObject({ total: 0, assessed: 0, unassessed: 1 });
+    expect(board.git.coverage.reasons).toHaveLength(1);
+    expect(board.git.coverage.reasons[0]).toMatch(/^worktrees: |^ref inventory unavailable$/);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('reads same-repository heads from gh and excludes Refs from Closes', async () => {
+  const train = await import('../../tasks/merge-train.js');
+  const pr = {
+    number: 42,
+    headRefOid: 'b'.repeat(40),
+    headRefName: 'task/T9002',
+    isCrossRepository: false,
+    body: 'Closes: T9001 AC1\nRefs: T9002 AC1',
+  };
+  const json = JSON.stringify([pr, { ...pr, number: 43, isCrossRepository: true }]);
+  await writeFile(
+    join(root, 'gh'),
+    `#!/bin/sh
+[ "$1 $2" = "pr list" ] || exit 1
+printf '%s' '${json}'
+`,
+    { mode: 0o755 },
+  );
+  vi.stubEnv('PATH', root + ':' + process.env.PATH);
+  const spy = vi
+    .spyOn(train, 'runMergeTrain')
+    .mockImplementationOnce(async (_root, _opts, deps) => {
+      if (!deps) throw new Error('missing merge queue dependencies');
+      const prs = await deps.github.openPrs();
+      return {
+        ran: true,
+        dryRun: true,
+        sweeps: [],
+        decisions: prs.map((p) => ({
+          prNumber: p.number,
+          headSha: p.headSha,
+          action: 'skip' as const,
+          reason: 'fixture',
+        })),
+      };
+    });
+  try {
+    const result = await readMergeQueue(root);
+    expect(result.prs[0]).toMatchObject({
+      headRef: 'task/T9002',
+      tasks: ['T9001', 'T9002'],
+      closes: ['T9001'],
+    });
+    expect(result.prs[1]).not.toHaveProperty('headRef');
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 describe('cleo resume cold start past the briefing cap (T14919)', () => {

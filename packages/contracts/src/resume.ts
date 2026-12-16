@@ -76,10 +76,66 @@ export interface ResumeBranch {
   worktreePath: string;
 }
 
+/** One local or remote-tracking ref, repeated for each checkout, or a detached worktree. */
+export interface ResumeGitBranch {
+  /** Full Git ref, null for detached HEAD. */
+  ref: string | null;
+  /** Branch without remote prefix, null for detached HEAD. */
+  branch: string | null;
+  /** Commit at this ref or checkout. */
+  head: string | null;
+  /** Checkout path, null for a branch without a checkout. */
+  worktreePath: string | null;
+  /** Changed and untracked files, null without a readable checkout. */
+  dirtyFiles: number | null;
+  /** Task identified by the registry, branch or checkout directory. */
+  taskId: string | null;
+  /** Active session with a live claim on the bound task. */
+  ownerLive: boolean;
+  /** Upstream represented by this local row, when present. */
+  upstream: string | null;
+  /** Missing Git assessments on this row. Empty when all applicable probes succeeded. */
+  unassessed: string[];
+  /** Origin tracking ref used for comparison, falling back to origin's default branch. */
+  comparisonRef: string | null;
+  /** Commits unique to this local head. */
+  ahead: number | null;
+  /** Commits unique to the comparison ref. */
+  behind: number | null;
+  /** Open PRs sourced from this branch, with verdicts on the GitHub head. */
+  prs: Pick<ResumePr, 'number' | 'headSha' | 'review'>[];
+}
+
+/** Git state independent of the task page and session history. */
+export interface ResumeGitState {
+  /** Page counts and probe completeness. Pass nextCursor as --git-cursor. */
+  coverage: ResumeCoverage & {
+    /** Page rows with all applicable Git probes complete. */
+    assessed: number;
+    /** Page rows with missing Git data, plus one when the ref inventory itself could not be read. */
+    unassessed: number;
+    /** Distinct causes for missing assessments. */
+    reasons: string[];
+  };
+  /** Branches and checkouts on this page, including remote-only refs. */
+  branches: ResumeGitBranch[];
+  /** Anomalies for this page. Multi-branch tasks appear with their first branch. */
+  anomalies: (
+    | { kind: 'unbound-branch' | 'merged-undeleted'; ref: string }
+    | { kind: 'multi-branch-task'; taskId: string; branches: string[] }
+    | { kind: 'ownerless-dirty-worktree'; path: string }
+    | { kind: 'closes-mismatch'; pr: number; taskId: string; closes: string[] }
+  )[];
+}
+
 /** An open PR as the merge train judges it (dry run). */
 export interface ResumePr {
   /** PR number. */
   number: number;
+  /** Same-repository source branch, when reported by GitHub. */
+  headRef?: string;
+  /** Tasks named by Closes alone, excluding Refs. */
+  closes?: string[];
   /** Head commit judged. */
   headSha: string;
   /** Review state on that head (`ready` or `gaps: ...`); null when not judged. */
@@ -332,6 +388,39 @@ export interface ResumeSummary {
   next: string;
 }
 
+/** A board section cut to a few rows so a default page fits its token ceiling (T14994). */
+export interface ResumeSectionCap {
+  /** Rows the section holds in all. */
+  total: number;
+  /** Rows on this board. */
+  returned: number;
+  /** True when rows were left out. */
+  truncated: boolean;
+  /** The command that lists the whole section. */
+  full: string;
+}
+
+/**
+ * How a board fit the `cleo resume` token ceiling (T14994). Over the ceiling,
+ * trailing sections are withheld (never `tasks` or `warnings`) and named.
+ */
+export interface ResumeBudgetFit {
+  /** The board; when truncated, `_truncatedFields` names the withheld sections and `_withheld` their sizes. */
+  board: Partial<ResumeBoard> & {
+    _truncated?: true;
+    _truncatedFields?: string[];
+    _withheld?: Record<string, number>;
+  };
+  /** The ceiling, in tokens. */
+  budget: number;
+  /** Estimated tokens of `board` as returned. */
+  estimatedTokens: number;
+  /** False only when even withholding every optional section could not fit. */
+  withinBudget: boolean;
+  /** True when sections were withheld. */
+  truncated: boolean;
+}
+
 /** `cleo resume`: the whole project board. */
 export interface ResumeBoard {
   /** When it was computed. */
@@ -340,15 +429,17 @@ export interface ResumeBoard {
   summary: ResumeSummary;
   /** Open tasks, grouped by state class in this order, paged. */
   tasks: { coverage: ResumeCoverage; items: ResumeTask[] };
-  /** Epic rollups, most open work first, paged. */
+  /** Epic rollups, most open work first, capped (see `sections.epics`). */
   epics: { coverage: ResumeCoverage; items: ResumeEpicRollup[] };
+  /** Project-wide Git inventory; an unreadable inventory shows as unassessed with its reason. */
+  git: ResumeGitState;
   /** Open PRs with heads, review and CI state. */
   mergeQueue: ResumeMergeQueue;
   /** Open owner questions. */
   ownerInput: ResumeOwnerItem[];
   /** Background jobs to restart. */
   backgroundJobs: ResumeBackgroundJob[];
-  /** Agents to respawn. */
+  /** Agents to respawn, capped (see `sections.respawn`). */
   respawn: ResumeRespawn[];
   /**
    * Claims whose agent has been offline past the threshold (T14926): release
@@ -359,8 +450,10 @@ export interface ResumeBoard {
   spawnCommands: string[];
   /** Recently ended sessions, newest first. */
   continuity: ResumeSessionNote[];
-  /** The project handoff aggregated across sessions (T14958). */
+  /** The project handoff aggregated across sessions (T14958); workstreams capped. */
   projectHandoff: ProjectHandoff;
+  /** Sections cut to a few rows: each one's total and the command that lists it all (T14994). */
+  sections: Record<'epics' | 'respawn' | 'unowned' | 'projectHandoff', ResumeSectionCap>;
   /** Sources that could not be read; the rest of the board still stands. */
   warnings: string[];
 }

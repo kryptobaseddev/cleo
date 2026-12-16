@@ -62,6 +62,10 @@ export interface BudgetPolicy {
  * erroring the whole orient call. The truncation engine falls back to an
  * `E_MVI_BUDGET_EXCEEDED` error only when even a minimal payload cannot fit.
  *
+ * `cleo resume` dispatches nothing, so it has no entry: it fits its own ceiling
+ * with `fitResumeBoard` (core `sessions/resume-board`), and `session.resume`
+ * (`cleo session resume <id>`) stays unenforced (T14994).
+ *
  * @task T11352
  */
 export const BUDGET_POLICIES: Readonly<Record<string, BudgetPolicy>> = {

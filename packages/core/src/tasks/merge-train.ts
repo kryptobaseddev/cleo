@@ -70,6 +70,8 @@ export interface TrainPr {
   number: number;
   /** Current head sha. */
   headSha: string;
+  /** Same-repository source branch for the resume inventory. */
+  headRef?: string;
   /** Draft PRs never merge. */
   isDraft: boolean;
   /** PR body (its `Closes:`/`Refs:`/`Merge-After:` lines). */
@@ -934,7 +936,8 @@ export function ghMergeTrainGitHub(cwd: string): MergeTrainGitHub {
       ).trim();
     },
     async openPrs() {
-      const fields = 'number,headRefOid,isDraft,body,labels,baseRefName';
+      const fields =
+        'number,headRefOid,headRefName,isCrossRepository,isDraft,body,labels,baseRefName';
       const out = await gh(
         ['pr', 'list', '--state', 'open', '--limit', '100', '--json', fields],
         cwd,
@@ -943,6 +946,9 @@ export function ghMergeTrainGitHub(cwd: string): MergeTrainGitHub {
       return rows.map((r) => ({
         number: Number(r.number),
         headSha: String(r.headRefOid ?? ''),
+        ...(r.isCrossRepository === false && typeof r.headRefName === 'string'
+          ? { headRef: r.headRefName }
+          : {}),
         isDraft: r.isDraft === true,
         body: typeof r.body === 'string' ? r.body : '',
         labels: Array.isArray(r.labels)
