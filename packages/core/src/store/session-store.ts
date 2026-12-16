@@ -21,6 +21,7 @@ import { generateSessionId, resolveSessionIdFromEnv } from '../sessions/session-
 import {
   bindingProcess,
   isBindingProcessLive,
+  isResumableProviderKey,
   resolveTerminalKeys,
   type TerminalKey,
   type TerminalKeyKind,
@@ -769,12 +770,12 @@ function upsertBinding(
 }
 
 /**
- * Write a worktree binding only when its current owner is `expected`
- * (`null`: no row), in one statement (T14996).
+ * Write a binding only when its current owner is `expected` (`null`: no
+ * row), in one statement (T14996).
  *
  * @returns Whether the row now names `sessionId` by this write.
  */
-function casWorktreeBinding(
+function casBinding(
   db: Awaited<ReturnType<typeof getDb>>,
   key: TerminalKey,
   sessionId: string,
@@ -811,6 +812,67 @@ function casWorktreeBinding(
 }
 
 /**
+ * Bind a session CLEO just started implicitly to the caller's keys (T14996),
+ * as one compare-and-set per key under one `BEGIN IMMEDIATE`. A key another
+ * session owns is taken only when that owner is proven gone, and only from
+ * that owner; a key a live or unknown-liveness session owns is never taken.
+ * The first key of the plan (the caller's most specific free key) decides the
+ * race: when another session took it first, nothing is written and `null`
+ * is returned, so a concurrent start in another process loses cleanly.
+ *
+ * @param sessionId - The implicitly started session.
+ * @param cwd - Working directory for DB resolution.
+ * @param keys - The caller's identity keys, most specific first.
+ * @param isLive - Process-key liveness probe (tests).
+ * @returns The keys bound, or `null` when another session won the caller's binding scope.
+ * @task T14996
+ */
+export async function claimTerminalForSession(
+  sessionId: string,
+  cwd: string | undefined,
+  keys: readonly TerminalKey[],
+  isLive: (key: string) => boolean = isBindingProcessLive,
+): Promise<TerminalKey[] | null> {
+  const { worktree, provider, pane, tab, harnessProcess } = splitTerminalKeys(keys);
+  const candidates = [worktree, provider, pane, pane ? undefined : tab, harnessProcess].filter(
+    (k): k is TerminalKey => k !== undefined,
+  );
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    const db = await getDb(scope.worktreeRoot);
+    const plan: Array<{ key: TerminalKey; expected: string | null }> = [];
+    for (const key of candidates) {
+      const owner = (await readBinding(db, key))?.sessionId ?? null;
+      if (owner === sessionId) continue;
+      if (owner !== null && !(await isSessionProvenGone(owner, scope.worktreeRoot, isLive))) {
+        continue;
+      }
+      plan.push({ key, expected: owner });
+    }
+    if (plan.length === 0) return [];
+    const native = getNativeTasksDb(scope.worktreeRoot);
+    const own = native !== null && !native.isTransaction;
+    if (own) native.prepare('BEGIN IMMEDIATE').run();
+    try {
+      const bound: TerminalKey[] = [];
+      for (const [index, { key, expected }] of plan.entries()) {
+        if (casBinding(db, key, sessionId, expected, provider !== undefined)) {
+          bound.push(key);
+        } else if (index === 0) {
+          if (own) native.prepare('ROLLBACK').run();
+          return null;
+        }
+      }
+      if (own) native.prepare('COMMIT').run();
+      return bound;
+    } catch (err) {
+      if (own && native.isTransaction) native.prepare('ROLLBACK').run();
+      throw err;
+    }
+  });
+}
+
+/**
  * Bind the calling terminal to a session (T12499 · T12500 · epic T12497).
  *
  * Keys are bound per tier ({@link resolveTerminalKeys} → provider / pane / tab):
@@ -831,8 +893,6 @@ function casWorktreeBinding(
  * @param sessionId - The session the terminal just started, resumed or switched to.
  * @param cwd - Working directory for DB resolution.
  * @param keys - Identity keys, most specific first (defaults to the live terminal's).
- * @param options - `worktreeOwner`: bind the worktree key only if its current
- *   owner is this session id (`null`: unowned), atomically (T14996).
  * @returns The keys that were bound.
  * @task T12499
  * @task T12500
@@ -841,7 +901,6 @@ export async function bindTerminalToSession(
   sessionId: string,
   cwd?: string,
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
-  options: { worktreeOwner?: string | null } = {},
 ): Promise<TerminalKey[]> {
   const { agent, worktree, provider, pane, tab, harnessProcess } = splitTerminalKeys(keys);
   // T14269: an agent inside a shared harness session binds only its own
@@ -883,15 +942,7 @@ export async function bindTerminalToSession(
           if (held?.status === 'active') continue;
         }
       }
-      if (key === worktree && options.worktreeOwner !== undefined) {
-        // T14996: compare-and-set. The worktree moves only from the owner the
-        // caller judged (`null`: unowned), so two concurrent starts that both
-        // saw it free cannot both take it.
-        if (!casWorktreeBinding(db, key, sessionId, options.worktreeOwner, provider !== undefined))
-          continue;
-      } else {
-        upsertBinding(db, key, sessionId, provider !== undefined);
-      }
+      upsertBinding(db, key, sessionId, provider !== undefined);
       bound.push(key);
     }
     return bound;
@@ -1046,25 +1097,30 @@ interface CrashResumeCheck {
 }
 
 /**
- * Judge a provider binding against the caller's harness (T14996). When every
- * harness process the session recorded is proven dead and the caller's is not
- * yet recorded, the caller is a `resume` only when it runs the same harness
- * program in the same worktree (or none, on both sides); otherwise the id was
- * reused and does not match. Without a harness record on either side there is
- * no birth stamp to compare, and resolution keeps its earlier behaviour.
+ * Judge a provider binding against the caller's harness (T14996). While the
+ * session is not proven gone (a recorded harness still runs, or it recorded
+ * none), the binding is the caller's own. Once every harness process it
+ * recorded is dead, the caller is a `resume` only when the provider is
+ * resumable ({@link isResumableProviderKey}) and the caller runs the same
+ * harness program in the same worktree (or none, on both sides). Anything
+ * else (another worktree or harness kind, a non-resumable provider, or a
+ * caller with no harness record, whose birth cannot be compared) does not
+ * match: it takes the new-session-plus-explicit-adopt path.
  */
 async function crashResumeOf(
   root: string,
   db: Awaited<ReturnType<typeof getDb>>,
   sessionId: string,
+  provider: TerminalKey,
   harnessProcess: TerminalKey | undefined,
   worktree: TerminalKey | undefined,
 ): Promise<CrashResumeCheck> {
-  if (!harnessProcess) return { verdict: 'own', dead: [] };
-  if ((await readBinding(db, harnessProcess))?.sessionId === sessionId) {
+  if (harnessProcess && (await readBinding(db, harnessProcess))?.sessionId === sessionId) {
     return { verdict: 'own', dead: [] };
   }
   if (!(await isSessionProvenGone(sessionId, root))) return { verdict: 'own', dead: [] };
+  if (!harnessProcess || !isResumableProviderKey(provider))
+    return { verdict: 'mismatch', dead: [] };
   const keys = (await listSessionBindingKeys([sessionId], root)).get(sessionId) ?? [];
   const dead = keys.filter((k) => bindingProcess(k.key) !== null).map((k) => k.key);
   const programs = new Set(keys.map((k) => harnessProgram(k.key)).filter((p) => p !== null));
@@ -1256,6 +1312,7 @@ export async function resolveTerminalBinding(
               scope.worktreeRoot,
               db,
               session.id,
+              provider,
               harnessProcess,
               worktree,
             );
@@ -1668,14 +1725,17 @@ export async function findSessionStartConflicts(
  *   tab or pane key a provider bind wrote (`bound_by_provider = 1`) is judged
  *   by the harness records scoped to that session's provider key (T14741).
  *
- * A worktree binding is judged by the session's process records once it has
- * any (T14996). A session whose every binding names a dead process, or that
- * has none, is not returned. Never proof of death from absence. A store without the
+ * A worktree binding counts as `liveness-unknown`, unless
+ * `judgeWorktreeByProcess` is set (crash recovery, T14996): then it is judged
+ * by the session's process records once it has any, since a worktree names a
+ * checkout, not a process. `session end --stale` keeps the default. A session
+ * whose every binding names a dead process, or that has none, is not returned. Never proof of death from absence. A store without the
  * binding table has no bindings. Read-only.
  *
  * @param sessionIds - Sessions to check.
  * @param cwd - Working directory for DB resolution.
  * @param isLive - Process-key liveness probe (tests). @defaultValue {@link isBindingProcessLive}
+ * @param options - `judgeWorktreeByProcess`: see above (T14996).
  * @returns Session id to the reason a binding keeps it.
  * @task T14708
  */
@@ -1683,6 +1743,7 @@ export async function sessionsHeldByBindings(
   sessionIds: readonly string[],
   cwd?: string,
   isLive: (key: string) => boolean = isBindingProcessLive,
+  options: { judgeWorktreeByProcess?: boolean } = {},
 ): Promise<Map<string, 'live-harness' | 'liveness-unknown'>> {
   const held = new Map<string, 'live-harness' | 'liveness-unknown'>();
   if (sessionIds.length === 0) return held;
@@ -1733,15 +1794,16 @@ export async function sessionsHeldByBindings(
       const harnessRecorded = [...judged].some(
         (k) => k !== undefined && k !== null && providerBound.has(k),
       );
-      // T14996: a worktree key names a checkout, not a process: once the
-      // session recorded a process, its worktree row is judged by that record.
+      // T14996: for crash recovery a worktree key names a checkout, not a
+      // process: once the session recorded a process, it is judged by that record.
+      const worktreeJudged = options.judgeWorktreeByProcess === true && procs.length > 0;
       if (
         sessionRows.some(
           (r) =>
             bindingProcess(r.bindingKey) === null &&
             !judged.has(r.bindingKey) &&
             !(harnessRecorded && r.boundByProvider) &&
-            !(procs.length > 0 && r.keyKind === 'worktree'),
+            !(worktreeJudged && r.keyKind === 'worktree'),
         )
       ) {
         held.set(sessionId, 'liveness-unknown');
@@ -1771,30 +1833,12 @@ export async function isSessionProvenGone(
 ): Promise<boolean> {
   const root = cwd ?? getProjectRoot();
   if ((await getSession(sessionId, root))?.status !== 'active') return true;
-  if ((await sessionsHeldByBindings([sessionId], root, isLive)).has(sessionId)) return false;
+  const held = await sessionsHeldByBindings([sessionId], root, isLive, {
+    judgeWorktreeByProcess: true,
+  });
+  if (held.has(sessionId)) return false;
   const keys = (await listSessionBindingKeys([sessionId], root)).get(sessionId) ?? [];
   return keys.some((k) => bindingProcess(k.key) !== null);
-}
-
-/**
- * The session a terminal key is bound to (T14996), or `null` when unbound or
- * when the store predates the binding table. Read-only.
- *
- * @param key - Identity key.
- * @param cwd - Working directory for DB resolution.
- * @returns The bound session id.
- * @task T14996
- */
-export async function readBindingSessionId(key: TerminalKey, cwd?: string): Promise<string | null> {
-  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
-    try {
-      return (await readBinding(await getDb(scope.worktreeRoot), key))?.sessionId ?? null;
-    } catch (err) {
-      if (err instanceof Error && isMissingBindingSchema(err)) return null;
-      throw err;
-    }
-  });
 }
 
 /** Every terminal key kind a binding row may record. */

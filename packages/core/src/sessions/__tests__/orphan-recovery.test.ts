@@ -831,8 +831,49 @@ describe('crash-safe sessions (T14996)', () => {
     expect(b?.sessionId).toBeTruthy();
     // The first owner is never overwritten by the second start.
     expect(db.all(sql.raw('SELECT * FROM worktree_moves'))).toEqual([]);
-    const owner = (await resolveTerminalBinding(env.tempDir, [worktree]))?.session.id;
-    expect([a?.sessionId, b?.sessionId]).toContain(owner);
+    // Serialized: exactly one session is started; the second caller joins it.
+    expect(a?.sessionId).toBe(b?.sessionId);
+    const active = await db
+      .select({ id: sessions.id })
+      .from(sessions)
+      .where(eq(sessions.status, 'active'))
+      .all();
+    expect(active.map((r) => r.id)).toEqual([a?.sessionId]);
+    expect((await resolveTerminalBinding(env.tempDir, [worktree]))?.session.id).toBe(a?.sessionId);
+  });
+
+  it('round 3 AC4: across processes the binding compare-and-set picks one winner; the loser writes nothing', async () => {
+    const racers = ['ses_20261216120000_raceA', 'ses_20261216120000_raceB'];
+    for (const id of racers) await env.accessor.upsertSingleSession(session(id, now));
+    const keys: TerminalKey[] = [
+      { key: 'worktree:/w/T8', source: 'cwd', kind: 'worktree' },
+      { key: 'env:TERM_SESSION_ID=race', source: 'TERM_SESSION_ID', kind: 'terminal' },
+    ];
+    const results = await Promise.all(
+      racers.map((id) => sessionStore.claimTerminalForSession(id, env.tempDir, keys, DEAD)),
+    );
+    const winners = racers.filter((_, i) => (results[i]?.length ?? 0) > 0);
+    expect(winners).toHaveLength(1);
+    const loser = racers.find((id) => id !== winners[0]) ?? '';
+    const rows = await sessionStore.listSessionBindingKeys([loser], env.tempDir);
+    expect(rows.get(loser) ?? []).toEqual([]);
+    expect((await resolveTerminalBinding(env.tempDir, keys))?.session.id).toBe(winners[0]);
+  });
+
+  it('round 3: a close re-checks liveness right before it writes anything', async () => {
+    await crash(env, now - 10 * MINUTE);
+    // Dead when judged, back by the time the close would write.
+    let probes = 0;
+    const { closed } = await closeOrphanedSessions(env.tempDir, {
+      now,
+      keys: [],
+      isHarnessLive: () => probes++ > 0,
+    });
+    expect(closed).toEqual([]);
+    const row = await getSession(CRASHED, env.tempDir);
+    expect(row?.status).toBe('active');
+    expect(row?.handoffJson ?? null).toBeNull();
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(CRASHED);
   });
 
   describe('re-review AC5: a reused provider id', () => {
@@ -888,6 +929,39 @@ describe('crash-safe sessions (T14996)', () => {
       expect(sessionStore.takeCrashResumeNotices()).toEqual([]);
       expect(await receipts()).toHaveLength(1);
       expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(RESUMED);
+    });
+
+    it('never revives a session for a non-resumable provider id', async () => {
+      const gemini: TerminalKey = {
+        key: 'env:GEMINI_SESSION_ID=g1',
+        source: 'GEMINI_SESSION_ID',
+        kind: 'provider',
+      };
+      const geminiHarness = (pid: number, start: string): TerminalKey => ({
+        key: `harness:gemini:${pid}@${start}|${gemini.key}`,
+        source: 'process',
+        kind: 'harness',
+      });
+      await env.accessor.upsertSingleSession(session(RESUMED, now - 30 * MINUTE));
+      await bindTerminalToSession(RESUMED, env.tempDir, [
+        tree('/w/T3'),
+        gemini,
+        geminiHarness(900021, 'Thu Jan 1 00:00:00 1970'),
+      ]);
+      expect(
+        await resolveTerminalBinding(env.tempDir, [
+          tree('/w/T3'),
+          gemini,
+          geminiHarness(process.pid, liveStart()),
+        ]),
+      ).toBeNull();
+      expect(await receipts()).toEqual([]);
+    });
+
+    it('treats a caller with no harness record as unknown: no revival', async () => {
+      await crashedConversation();
+      expect(await resolveTerminalBinding(env.tempDir, [tree('/w/T3'), provider])).toBeNull();
+      expect(await receipts()).toEqual([]);
     });
 
     it('never revives the binding from another worktree or another harness kind', async () => {

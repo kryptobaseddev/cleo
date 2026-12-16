@@ -36,7 +36,7 @@ import type {
   SessionContinuation,
 } from '@cleocode/contracts';
 import {
-  bindTerminalToSession,
+  claimTerminalForSession,
   createSession,
   ensureAgentSession,
   getSession,
@@ -44,8 +44,8 @@ import {
   isSessionProvenGone,
   listLiveAgentsUnderProvider,
   listSessionBindingKeys,
-  readBindingSessionId,
   resolveBoundSession,
+  resolveTerminalBinding,
   sessionLastSeenMs,
   sessionsHeldByBindings,
   unbindSessionTerminals,
@@ -256,7 +256,7 @@ async function findOrphanedSessions(
   const { unownedThresholdMs } = await import('../task-work/unowned-claims.js');
   const [keysBySession, byBinding, liveClaims, byAgent] = await Promise.all([
     listSessionBindingKeys(ids, projectRoot),
-    sessionsHeldByBindings(ids, projectRoot, opts.isHarnessLive),
+    sessionsHeldByBindings(ids, projectRoot, opts.isHarnessLive, { judgeWorktreeByProcess: true }),
     sessionsHoldingLiveClaims(projectRoot, ids, new Date(now).toISOString()),
     sessionsHeldByAgents(projectRoot, now, opts.isAlive),
   ]);
@@ -319,6 +319,39 @@ async function heldTasks(projectRoot: string, sessionId: string): Promise<HeldTa
     )
     .orderBy(schema.tasks.id)
     .all();
+}
+
+/** A session's claim leases (task id and expiry), as a comparable string. */
+async function leaseSnapshot(projectRoot: string, sessionId: string): Promise<string> {
+  const { eq } = await import('drizzle-orm');
+  const { getDb } = await import('../store/sqlite.js');
+  const schema = await import('../store/tasks-schema.js');
+  const rows = await (await getDb(projectRoot))
+    .select({ id: schema.tasks.id, lease: schema.tasks.leaseExpiresAt })
+    .from(schema.tasks)
+    .where(eq(schema.tasks.claimedBySession, sessionId))
+    .orderBy(schema.tasks.id)
+    .all();
+  return JSON.stringify(rows);
+}
+
+/**
+ * Whether a session judged orphaned still is, re-checked right before its
+ * close writes anything (T14996): still active, no sign of life since it was
+ * judged, every process it recorded still dead, and its claim leases
+ * unchanged (a renewal is a sign of life).
+ */
+async function stillOrphaned(
+  projectRoot: string,
+  session: Session,
+  leases: string,
+  opts: OrphanProbeOptions,
+): Promise<boolean> {
+  const fresh = await getSession(session.id, projectRoot);
+  if (fresh?.status !== 'active') return false;
+  if (sessionLastSeenMs(fresh) > sessionLastSeenMs(session)) return false;
+  if (!(await isSessionProvenGone(session.id, projectRoot, opts.isHarnessLive))) return false;
+  return (await leaseSnapshot(projectRoot, session.id)) === leases;
 }
 
 /** Run a best-effort read; a failure yields `fallback`. */
@@ -471,8 +504,11 @@ async function closeOrphans(
   for (const { session, reason, keys } of candidates) {
     const held = await heldTasks(projectRoot, session.id);
     const claims = held.map((t) => t.id);
+    const leases = await leaseSnapshot(projectRoot, session.id);
     let marker: OrphanMarker = { reason, closedAt, claims, signature: harnessSignature(keys) };
     let continuation = await deriveSessionContinuation(projectRoot, session, held);
+    let handoffJson: string | null = null;
+    let handoffError: string | null = null;
     try {
       // The handoff a clean `session end` would compute, with the derived
       // continuation as its next action, plus the orphan marker.
@@ -486,23 +522,27 @@ async function closeOrphans(
             }
           : {}),
       });
-      await insertHandoffEntry(
-        session.id,
-        JSON.stringify({ ...handoff, orphan: marker }),
-        projectRoot,
-      );
+      handoffJson = JSON.stringify({ ...handoff, orphan: marker });
     } catch (err) {
+      handoffError = err instanceof Error ? err.message : String(err);
+    }
+    // Judged before the slow reads above: re-check right before the first write.
+    if (!(await stillOrphaned(projectRoot, session, leases, opts))) continue;
+    if (handoffJson !== null) {
+      try {
+        await insertHandoffEntry(session.id, handoffJson, projectRoot);
+      } catch (err) {
+        handoffError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    if (handoffError !== null) {
       // An earlier pass may have written it and then failed to end the
       // session: that handoff is the record, so the close resumes from it.
       // It is the record only when it names every claim still held; otherwise
       // the close fails and nothing is released.
       const earlier = parseOrphanHandoff((await getSession(session.id, projectRoot))?.handoffJson);
       if (!earlier || claims.some((id) => !earlier.marker.claims.includes(id))) {
-        outcome.failed.push({
-          sessionId: session.id,
-          claims,
-          message: err instanceof Error ? err.message : String(err),
-        });
+        outcome.failed.push({ sessionId: session.id, claims, message: handoffError });
         continue;
       }
       marker = earlier.marker;
@@ -863,6 +903,59 @@ export async function startImplicitSession(
   projectRoot: string,
   opts: OrphanProbeOptions = {},
 ): Promise<ImplicitSessionStart | null> {
+  // One resolve-or-create at a time per project in this process; across
+  // processes the binding compare-and-set decides (claimTerminalForSession).
+  const previous = implicitStartQueue.get(projectRoot) ?? Promise.resolve();
+  const run = previous.then(() => startImplicitSessionLocked(projectRoot, opts));
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  implicitStartQueue.set(projectRoot, tail);
+  try {
+    return await run;
+  } finally {
+    if (implicitStartQueue.get(projectRoot) === tail) implicitStartQueue.delete(projectRoot);
+  }
+}
+
+/** Pending implicit starts per project root, so they run one at a time (T14996). */
+const implicitStartQueue = new Map<string, Promise<void>>();
+
+/**
+ * The loser of a concurrent implicit start (T14996): its session was ended
+ * before it took anything; it acts in the winner's session when that is what
+ * its keys now resolve to, and is refused otherwise.
+ */
+async function joinWinner(
+  projectRoot: string,
+  keys: readonly TerminalKey[],
+  closed: readonly OrphanRecord[],
+): Promise<ImplicitSessionStart> {
+  const winner = await resolveTerminalBinding(projectRoot, keys);
+  if (!winner) {
+    const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
+    const { CleoError } = await import('../errors.js');
+    // @sync-invariant none:input-shape a lost implicit-start race is refused before any claim is taken
+    throw new CleoError(
+      ExitCode.SESSION_AMBIGUOUS,
+      'Another session took this terminal while CLEO was starting one',
+      { fix: 'cleo session status' },
+    );
+  }
+  return {
+    sessionId: winner.session.id,
+    continuedFrom: null,
+    adopted: [],
+    closed: closed.map((r) => r.view.sessionId),
+    notice: '',
+  };
+}
+
+async function startImplicitSessionLocked(
+  projectRoot: string,
+  opts: OrphanProbeOptions,
+): Promise<ImplicitSessionStart | null> {
   if (process.env[IMPLICIT_SESSION_ENV] === '0') return null;
   const keys = opts.keys ?? resolveTerminalKeys();
   if (!keys.some((k) => k.kind !== 'ppid')) return null;
@@ -872,6 +965,17 @@ export async function startImplicitSession(
   // apart from them: start nothing, so the ambiguity refusal still applies.
   if (provider && !agentKey) {
     if ((await listLiveAgentsUnderProvider(provider, projectRoot)).length > 0) return null;
+  }
+  // A start that ran first (here, or in another process) already serves these keys.
+  const existing = await resolveTerminalBinding(projectRoot, keys);
+  if (existing) {
+    return {
+      sessionId: existing.session.id,
+      continuedFrom: null,
+      adopted: [],
+      closed: [],
+      notice: '',
+    };
   }
   const caller = harnessSignature(keys);
   const { closed } = await closeOrphans(projectRoot, { ...opts, callerSessionId: null }, caller);
@@ -898,29 +1002,16 @@ export async function startImplicitSession(
       },
       projectRoot,
     );
-    // A worktree another session owns stays with it unless that session is proven gone.
-    // The worktree is taken by compare-and-set from the owner judged here, so a
-    // concurrent start that judged it too cannot also take it.
-    const bindable: TerminalKey[] = [];
-    let worktreeOwner: string | null = null;
-    for (const key of keys) {
-      if (key.kind === 'worktree') {
-        worktreeOwner = await readBindingSessionId(key, projectRoot);
-        if (
-          worktreeOwner &&
-          !(await isSessionProvenGone(worktreeOwner, projectRoot, opts.isHarnessLive))
-        ) {
-          continue;
-        }
-      }
-      bindable.push(key);
-    }
+    // Every key is taken by compare-and-set, only when free or held by a session
+    // proven gone. Another process that won the caller's binding scope first
+    // makes this start lose before it takes any claim.
     const bound = await soft(
-      () => bindTerminalToSession(id, projectRoot, bindable, { worktreeOwner }),
+      () => claimTerminalForSession(id, projectRoot, keys, opts.isHarnessLive),
       [],
     );
-    if (bound.length === 0) {
+    if (bound === null || bound.length === 0) {
       await updateSession(id, { status: 'ended', endedAt: startedAt }, projectRoot);
+      if (bound === null) return joinWinner(projectRoot, keys, closed);
       return null;
     }
   }
@@ -1087,9 +1178,11 @@ export async function reconcileOnResume(
       gone.add(holder);
       continue;
     }
-    const verdict = (await sessionsHeldByBindings([holder], projectRoot, opts.isHarnessLive)).get(
-      holder,
-    );
+    const verdict = (
+      await sessionsHeldByBindings([holder], projectRoot, opts.isHarnessLive, {
+        judgeWorktreeByProcess: true,
+      })
+    ).get(holder);
     if (verdict !== 'live-harness' && !kept.some((k) => k.sessionId === holder)) {
       const claims = unowned.filter((c) => c.sessionId === holder).map((c) => c.taskId);
       kept.push({ sessionId: holder, reason: 'liveness-unknown', claims });

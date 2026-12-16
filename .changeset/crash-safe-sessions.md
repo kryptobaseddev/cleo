@@ -15,12 +15,14 @@ agent steps, and a crash loses nothing.
   it is reported under `recovery.kept` as `liveness-unknown`, as
   `session end --stale` keeps it. The handoff is written before the claims are
   released; when it cannot be, the session keeps every claim (none is released
-  as stale either) and is reported under `recovery.failed`.
-- **Crash resume.** `claude --resume` under the same provider id, harness kind
-  and worktree keeps its session after a crash, through recovery: an audited
-  `session_crash_resumed` receipt (dead harness, claims kept, binding
-  generation) and a once-only `W_SESSION_CONTINUED` notice. The same id from
-  another worktree or harness kind never revives the session. Its continuation is derived from the audit log, the tasks it
+  as stale either) and is reported under `recovery.failed`. `session end
+  --stale` itself is unchanged: a worktree binding still keeps a session there.
+- **Crash resume.** `claude --resume` / `codex resume` under the same provider
+  id, harness kind and worktree keeps its session after a crash, through
+  recovery: an audited `session_crash_resumed` receipt (dead harness, claims
+  kept, binding generation) and a once-only `W_SESSION_CONTINUED` notice. The
+  same id from another worktree or harness kind, a non-resumable provider, or
+  a caller with no harness record never revives the session. Its continuation is derived from the audit log, the tasks it
   held, their branches, worktrees and commits since it started, and their
   linked PR heads; no note is read. Closing releases its claims exactly as a
   clean `session end` does, so the board reads the same either way.
@@ -38,8 +40,10 @@ agent steps, and a crash loses nothing.
   unqualified caller of a harness that live agents share (so
   `E_SESSION_AMBIGUOUS` still applies); a caller with `CLEO_AGENT_ID` gets its
   own agent session; and it never takes a worktree another live or
-  unknown-liveness session owns (the worktree binding is a compare-and-set, so
-  two concurrent starts cannot both take it). A worktree binding of a session proven gone no
+  unknown-liveness session owns. Implicit starts are serialized: one at a time
+  per project in a process, and across processes every binding is a
+  compare-and-set under one write transaction, so concurrent starts in one
+  terminal scope yield exactly one session (the later caller joins it). A worktree binding of a session proven gone no
   longer captures a new harness. When a crashed session ran in the same harness
   and worktree, the new session continues it: it adopts the crashed session's
   claims and says so once (`W_SESSION_CONTINUED`: resumed orphan X, adopted
