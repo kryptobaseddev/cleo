@@ -47,6 +47,24 @@ import {
 import { generateSessionId } from './session-id.js';
 import { bindingProcess, resolveTerminalKeys, type TerminalKey } from './terminal-identity.js';
 
+/**
+ * Note that marks a session CLEO started implicitly (T14996), so an explicit
+ * `cleo session start` in the same terminal supersedes it instead of being
+ * refused.
+ */
+export const IMPLICIT_SESSION_NOTE = '[implicit-start]';
+
+/**
+ * True when CLEO started `session` implicitly for an unbound mutation.
+ *
+ * @param session - The session row.
+ * @returns Whether it carries {@link IMPLICIT_SESSION_NOTE}.
+ * @task T14996
+ */
+export function isImplicitSession(session: Pick<Session, 'notes'>): boolean {
+  return session.notes?.includes(IMPLICIT_SESSION_NOTE) ?? false;
+}
+
 /** Environment variable that turns implicit session start off when set to `0`. */
 export const IMPLICIT_SESSION_ENV = 'CLEO_IMPLICIT_SESSION';
 
@@ -696,6 +714,7 @@ export async function startImplicitSession(
       scope: { type: 'global' },
       taskWork: { taskId: null, setAt: null },
       startedAt,
+      notes: [IMPLICIT_SESSION_NOTE],
       ...(agentId ? { agent: agentId } : {}),
     },
     projectRoot,
@@ -727,6 +746,62 @@ export async function startImplicitSession(
     closed: closed.map((r) => r.view.sessionId),
     notice,
   };
+}
+
+/**
+ * End the terminal's implicit session so an explicit `session start` can
+ * replace it (T14996). Returns the tasks it held: ending releases them (the
+ * claim-release trigger), and the caller hands them to the new session with
+ * {@link reclaimTasks}.
+ *
+ * @param projectRoot - Project root.
+ * @param sessionId - The implicit session to end.
+ * @returns The ids of the tasks it held.
+ * @task T14996
+ */
+export async function supersedeImplicitSession(
+  projectRoot: string,
+  sessionId: string,
+): Promise<string[]> {
+  const held = (await heldTasks(projectRoot, sessionId)).map((t) => t.id);
+  await updateSession(
+    sessionId,
+    { status: 'ended', endedAt: new Date().toISOString() },
+    projectRoot,
+  );
+  await unbindSessionTerminals(sessionId, projectRoot);
+  return held;
+}
+
+/**
+ * Claim `taskIds` for `claimant` (T14996); a task another session claimed or
+ * finished in the meantime is skipped.
+ *
+ * @param projectRoot - Project root.
+ * @param taskIds - Tasks to claim.
+ * @param claimant - The claiming session and agent.
+ * @returns The ids claimed.
+ * @task T14996
+ */
+export async function reclaimTasks(
+  projectRoot: string,
+  taskIds: readonly string[],
+  claimant: { sessionId: string; agentId: string | null },
+): Promise<string[]> {
+  if (taskIds.length === 0) return [];
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  const open = new Set(await adoptableTasks(projectRoot, taskIds));
+  const claimed: string[] = [];
+  for (const taskId of taskIds) {
+    if (!open.has(taskId)) continue;
+    const ok = await soft(async () => {
+      await accessor.claimTask(taskId, { ...claimant, mode: 'acquire' });
+      return true;
+    }, false);
+    if (ok) claimed.push(taskId);
+  }
+  return claimed;
 }
 
 /**

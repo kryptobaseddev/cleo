@@ -24,6 +24,7 @@ import { join } from 'node:path';
 import type { ResumeBoard, Session } from '@cleocode/contracts';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { sessionStart } from '../../session/engine-ops.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import {
   bindTerminalToSession,
@@ -38,17 +39,27 @@ import {
   listGoneBackgroundJobs,
   registerBackgroundJob,
 } from '../background-jobs.js';
-import { endSession } from '../index.js';
+import { endSession, startSession } from '../index.js';
 import {
   adoptOrphanClaims,
   closeOrphanedSessions,
   harnessSignature,
+  IMPLICIT_SESSION_NOTE,
   listOrphanSessions,
   reconcileOnResume,
   startImplicitSession,
 } from '../orphan-recovery.js';
 import { computeResumeBoard } from '../resume-board.js';
 import type { TerminalKey } from '../terminal-identity.js';
+
+vi.mock('../../injection.js', () => ({
+  refreshStaleGlobalInstructions: vi.fn().mockResolvedValue({
+    status: 'skipped',
+    stale: [],
+    duplicates: [],
+    updated: [],
+  }),
+}));
 
 const CRASHED = 'ses_20261216100000_crash1';
 const MINUTE = 60_000;
@@ -255,6 +266,42 @@ describe('crash-safe sessions (T14996)', () => {
     expect(await startImplicitSession(env.tempDir, { now, keys: ppidOnly })).toBeNull();
     vi.stubEnv('CLEO_IMPLICIT_SESSION', '0');
     expect(await startImplicitSession(env.tempDir, { now, keys: tab })).toBeNull();
+  });
+
+  it.each([
+    ['cleo session start', 'cli'],
+    ['the SDK startSession', 'sdk'],
+  ] as const)('AC4: %s replaces the implicit session and keeps its claims', async (_label, path) => {
+    await seedTasks(env.accessor, TASKS);
+    // A real terminal identity for this process, so both starts see the same caller.
+    vi.stubEnv('TERM_SESSION_ID', `w0t0p0:t14996-${path}`);
+    const implicit = await startImplicitSession(env.tempDir, { now });
+    expect(implicit).not.toBeNull();
+    const implicitId = implicit?.sessionId ?? '';
+    expect((await getSession(implicitId, env.tempDir))?.notes).toContain(IMPLICIT_SESSION_NOTE);
+    await env.accessor.claimTask('T001', { sessionId: implicitId, agentId: null, mode: 'acquire' });
+
+    let explicitId: string;
+    if (path === 'cli') {
+      const started = await sessionStart(env.tempDir, { scope: 'global', name: 'explicit' });
+      expect(started.success, JSON.stringify(started.error)).toBe(true);
+      explicitId = started.data?.id ?? '';
+    } else {
+      explicitId = (await startSession(env.tempDir, { scope: 'global', name: 'explicit' })).id;
+    }
+
+    expect(explicitId).not.toBe(implicitId);
+    expect((await getSession(implicitId, env.tempDir))?.status).toBe('ended');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(explicitId);
+  });
+
+  it('AC4: an explicit session is never replaced by a second explicit start', async () => {
+    vi.stubEnv('TERM_SESSION_ID', 'w0t0p0:t14996-explicit');
+    const first = await sessionStart(env.tempDir, { scope: 'global', name: 'first' });
+    expect(first.success).toBe(true);
+    const second = await sessionStart(env.tempDir, { scope: 'global', name: 'second' });
+    expect(second.success).toBe(false);
+    expect(second.error?.code).toBe('E_SESSION_CONFLICT');
   });
 
   it('AC5: the same harness and worktree continues the crash silently; another harness adopts explicitly', async () => {

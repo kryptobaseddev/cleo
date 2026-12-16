@@ -150,7 +150,18 @@ export async function startSession(
   // binding names may be the caller's own. A session another terminal owns
   // never blocks.
   const active = sessions.filter((s: Session) => s.status === 'active');
-  const { held, blocking } = await findSessionStartConflicts(active, projectRoot);
+  let { held, blocking } = await findSessionStartConflicts(active, projectRoot);
+  // T14996: the terminal's implicit session is replaced; its tasks move to the new session below.
+  let supersededClaims: string[] = [];
+  if (held) {
+    const recovery = await import('./orphan-recovery.js');
+    if (recovery.isImplicitSession(held.session)) {
+      const implicitId = held.session.id;
+      supersededClaims = await recovery.supersedeImplicitSession(projectRoot, implicitId);
+      blocking = blocking.filter((s) => s.id !== implicitId);
+      held = null;
+    }
+  }
   const blocker =
     held?.session ??
     blocking.find((s) => s.scope.type === scope.type && s.scope.epicId === scope.epicId);
@@ -226,6 +237,13 @@ export async function startSession(
   // T12500: the terminal that starts a session is bound to it, so the SDK's
   // `sessions.end()` from this terminal resolves THIS session.
   await bindCallingTerminal(session.id, projectRoot);
+  if (supersededClaims.length > 0) {
+    const { reclaimTasks } = await import('./orphan-recovery.js');
+    await reclaimTasks(projectRoot, supersededClaims, {
+      sessionId: session.id,
+      agentId: process.env['CLEO_AGENT_ID'] || null,
+    });
+  }
 
   // T11639: best-effort mirror this session into the GLOBAL session_manifest, then
   // reconcile-on-start (re-read the authoritative project row → overwrite the
