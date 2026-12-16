@@ -420,6 +420,10 @@ A reviewer that is not the author records a verdict per AC on the PR head
 green `CI`; the merge sweep closes the task and records its evidence. No step
 follows the merge.
 
+`cleo resume` matches open PRs to local branches by same-repository head ref.
+Check the PR head SHA before using its review verdict. Local commits may still
+be unpushed. The Git inventory flags mismatched Closes lines separately from Refs.
+
 `cleo merge train` does the merging (dry run by default; `--execute` acts). It
 merges an open PR only on the exact head that was reviewed (pinned with
 `--match-head-commit`), when the required checks are green on that sha in each

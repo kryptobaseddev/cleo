@@ -25,12 +25,14 @@ import type {
   ResumeBackgroundJob,
   ResumeBoard,
   ResumeBranch,
+  ResumeBudgetFit,
   ResumeCoverage,
   ResumeEpicRollup,
   ResumeEvidence,
   ResumeMergeQueue,
   ResumeOwnerItem,
   ResumeRespawn,
+  ResumeSectionCap,
   ResumeSessionNote,
   ResumeStateClass,
   ResumeStateCounts,
@@ -68,6 +70,21 @@ export const RESUME_DEFAULT_LIMIT = 50;
 /** Largest page a caller may ask for. */
 export const RESUME_MAX_LIMIT = 500;
 
+/**
+ * Rows kept in each section the page size does not cover (epics, respawn,
+ * unowned claims, project handoff workstreams), so a default board fits its
+ * token ceiling on a large store. `sections` gives each one's total and the
+ * command that lists it all (T14994).
+ */
+export const RESUME_SECTION_LIMIT = 10;
+
+/**
+ * `cleo resume` token ceiling: 50 tasks and 50 Git rows plus the capped
+ * sections. The command bypasses dispatch, so it applies this itself with
+ * {@link fitResumeBoard} rather than through the dispatch budget policies.
+ */
+export const RESUME_TOKEN_CEILING = 24_000;
+
 /** The command that prints the whole board. */
 const RESUME_COMMAND = 'cleo resume';
 
@@ -79,6 +96,8 @@ export interface ResumeBoardOptions {
   limit?: number;
   /** The `nextCursor` of the previous page. */
   cursor?: string;
+  /** Independent keyset cursor from git.coverage.nextCursor. */
+  gitCursor?: string;
   /** Read the merge queue from GitHub (default true). */
   prs?: boolean;
   /** Replaces the GitHub merge-queue read (tests). */
@@ -531,18 +550,6 @@ async function guarded<T>(
   }
 }
 
-/** Local worktree branches by the task they name. */
-async function readBranches(projectRoot: string): Promise<Map<string, ResumeBranch>> {
-  const { enumerateWorktrees, taskIdFromBranch } = await import('../worktree/list.js');
-  const branches = new Map<string, ResumeBranch>();
-  for (const entry of enumerateWorktrees(projectRoot)) {
-    const taskId = taskIdFromBranch(entry.branch);
-    if (taskId)
-      branches.set(taskId, { branch: entry.branch, head: entry.head, worktreePath: entry.path });
-  }
-  return branches;
-}
-
 /**
  * The merge queue as a dry-run merge train judges it: each open PR's head,
  * review state and CI state, and the tasks its body names. Writes nothing.
@@ -554,12 +561,22 @@ export async function readMergeQueue(projectRoot: string): Promise<ResumeMergeQu
   const { defaultMergeTrainDeps, runMergeTrain } = await import('../tasks/merge-train.js');
   const { parseMergeDirectives } = await import('../tasks/merge-close.js');
   const deps = await defaultMergeTrainDeps(projectRoot);
-  const bodies = new Map<number, string>();
+  const sources = new Map<
+    number,
+    Pick<ResumeMergeQueue['prs'][number], 'tasks' | 'closes' | 'headRef'>
+  >();
   const github = {
     ...deps.github,
     async openPrs() {
       const prs = await deps.github.openPrs();
-      for (const pr of prs) bodies.set(pr.number, pr.body);
+      for (const pr of prs) {
+        const { directives } = parseMergeDirectives(pr.body);
+        sources.set(pr.number, {
+          ...(pr.headRef ? { headRef: pr.headRef } : {}),
+          tasks: directives.map((d) => d.taskId),
+          closes: directives.filter((d) => d.kind === 'closes').map((d) => d.taskId),
+        });
+      }
       return prs;
     },
   };
@@ -575,9 +592,7 @@ export async function readMergeQueue(projectRoot: string): Promise<ResumeMergeQu
       review: decision.review ?? null,
       action: decision.action,
       reason: decision.reason,
-      tasks: parseMergeDirectives(bodies.get(decision.prNumber) ?? '').directives.map(
-        (d) => d.taskId,
-      ),
+      ...(sources.get(decision.prNumber) ?? { tasks: [] }),
     })),
   };
 }
@@ -705,6 +720,15 @@ export async function computeResumeBoard(
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
   const after = options.cursor ? decodeCursor(options.cursor) : undefined;
+  const gitAfter = options.gitCursor ? Buffer.from(options.gitCursor, 'base64url').toString() : '';
+  if (
+    options.gitCursor &&
+    (!/^(?:0.+|1refs\/(?:heads|remotes)\/.+)$/s.test(gitAfter) ||
+      Buffer.from(gitAfter).toString('base64url') !== options.gitCursor)
+  ) {
+    // @sync-invariant none:input-shape invalid Git page cursors never mutate the store
+    throw new Error('not a Git cursor; pass git.coverage.nextCursor as --git-cursor');
+  }
   const limit = Math.min(Math.max(options.limit ?? RESUME_DEFAULT_LIMIT, 1), RESUME_MAX_LIMIT);
   const summary = summarize(db, now);
   const page = readPage(db, now, {
@@ -727,12 +751,13 @@ export async function computeResumeBoard(
   const decisionOf = new Map(
     owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
   );
-  const [branches, mergeQueue, backgroundJobs, continuity, linked] = await Promise.all([
+  const { readResumeGit, attachResumePrs, unassessedResumeGit } = await import('./resume-git.js');
+  const [inventory, mergeQueue, backgroundJobs, continuity, linked] = await Promise.all([
     guarded(
       warnings,
       'worktrees',
-      () => readBranches(projectRoot),
-      new Map<string, ResumeBranch>(),
+      () => readResumeGit(projectRoot, db, now, warnings, limit, gitAfter),
+      null,
     ),
     options.prs !== false
       ? guarded<ResumeMergeQueue>(
@@ -760,6 +785,11 @@ export async function computeResumeBoard(
       [],
     ),
   ]);
+  const git =
+    inventory?.git ??
+    unassessedResumeGit(limit, warnings.find((w) => w.startsWith('worktrees:')) ?? 'worktrees');
+  const branches = inventory?.byTask ?? new Map<string, ResumeBranch>();
+  attachResumePrs(git, mergeQueue);
   // T14958: every workstream's newest handoff, so one ended worker never hides the rest.
   const projectHandoff = await guarded<ProjectHandoff>(
     warnings,
@@ -812,29 +842,114 @@ export async function computeResumeBoard(
   }));
 
   // Respawns: the first paused tasks (their count is summary.open.paused).
-  const respawn = readPage(db, now, { state: 'paused', limit: 50, evidence: false }).rows.map(
-    respawnOf,
-  );
+  const respawn = readPage(db, now, {
+    state: 'paused',
+    limit: RESUME_SECTION_LIMIT,
+    evidence: false,
+  }).rows.map(respawnOf);
+  const epicRollups = await rollupEpics(db, accessor, now, RESUME_SECTION_LIMIT);
+  const cap = (total: number, returned: number, full: string): ResumeSectionCap => ({
+    total,
+    returned,
+    truncated: total > returned,
+    full,
+  });
+  const sections: ResumeBoard['sections'] = {
+    epics: cap(
+      epicRollups.coverage.total,
+      epicRollups.items.length,
+      'cleo list --type epic --limit 0',
+    ),
+    respawn: cap(summary.open.paused, respawn.length, 'cleo resume --state paused --limit 500'),
+    unowned: cap(
+      unowned.items.length,
+      Math.min(unowned.items.length, RESUME_SECTION_LIMIT),
+      'cleo unclaim --unowned --dry-run',
+    ),
+    projectHandoff: cap(
+      projectHandoff.workstreams.length,
+      Math.min(projectHandoff.workstreams.length, RESUME_SECTION_LIMIT),
+      'cleo briefing',
+    ),
+  };
   const matched = options.state
     ? summary.open[options.state]
     : Object.values(summary.open).reduce((sum, n) => sum + n, 0);
 
   return {
     generatedAt: new Date().toISOString(),
+    // Before the long sections: budget truncation drops keys from the end, so the
+    // pointers to each full view outlive the rows they stand for.
+    sections,
     summary,
     tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit), items },
-    epics: await rollupEpics(db, accessor, now, RESUME_DEFAULT_LIMIT),
+    epics: epicRollups,
+    git,
     mergeQueue,
     ownerInput: owner,
     backgroundJobs,
     respawn,
-    unowned,
+    unowned: { ...unowned, items: unowned.items.slice(0, RESUME_SECTION_LIMIT) },
     spawnCommands: [
       ...respawn.map((r) => r.spawn),
       ...topIds(db, now, 'ready', 20).map(spawnCommand),
     ].slice(0, 20),
     continuity,
-    projectHandoff,
+    projectHandoff: {
+      ...projectHandoff,
+      workstreams: projectHandoff.workstreams.slice(0, RESUME_SECTION_LIMIT),
+    },
     warnings,
+  };
+}
+
+/**
+ * Fit a board to a token ceiling in truncate mode (T14994): over it, trailing
+ * sections are withheld and named (`_truncated`, `_truncatedFields`,
+ * `_withheld`); `tasks` and the other truth fields never are. The LAFS engine
+ * and the truth-field list load only here, so the briefing's summary path
+ * never pays for them.
+ *
+ * @param board - The board from {@link computeResumeBoard}.
+ * @param budget - The ceiling in tokens (default {@link RESUME_TOKEN_CEILING}).
+ * @returns The board as it fits, with the estimate and whether it was cut.
+ * @example
+ * ```ts
+ * const fit = await fitResumeBoard(await computeResumeBoard(root));
+ * if (!fit.withinBudget) { /* ask for a smaller page *\/ }
+ * ```
+ */
+export async function fitResumeBoard(
+  board: ResumeBoard,
+  budget: number = RESUME_TOKEN_CEILING,
+): Promise<ResumeBudgetFit> {
+  const { applyBudgetEnforcement } = await import('@cleocode/lafs');
+  const { MVI_TRUTH_FIELDS } = await import('../dispatch/mvi-projection.js');
+  const result = applyBudgetEnforcement(
+    {
+      $schema: 'https://lafs.dev/schemas/v1/envelope.schema.json',
+      _meta: {
+        specVersion: '1.2.3',
+        schemaVersion: '2026.2.1',
+        timestamp: board.generatedAt,
+        operation: 'resume.board',
+        requestId: 'resume-budget',
+        transport: 'cli',
+        strict: true,
+        mvi: 'standard',
+        contextVersion: 1,
+      },
+      success: true,
+      result: { ...board },
+    },
+    budget,
+    { truncateOnExceed: true, requiredFields: MVI_TRUTH_FIELDS },
+  );
+  return {
+    board: (result.envelope.result ?? board) as ResumeBudgetFit['board'],
+    budget,
+    estimatedTokens: result.estimatedTokens,
+    withinBudget: result.withinBudget,
+    truncated: result.truncated,
   };
 }
