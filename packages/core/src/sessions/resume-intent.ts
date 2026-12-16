@@ -353,6 +353,7 @@ export async function readMbxIntents(
       const result = await runnerOf()(['search', taskId, '--json']);
       if (result.missing) return null; // no agentmbx here: nothing to read
       if (result.exitCode !== 0)
+        // @sync-invariant none:local-only a failed read of the caller's mailbox writes nothing
         throw new Error(
           (result.stderr || result.stdout).split('\n')[0]?.trim() || 'agentmbx search failed',
         );
