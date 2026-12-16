@@ -7,7 +7,8 @@
  * task, no task at all) and worktrees, tasks with several open PRs and each
  * PR's role, and this project's worktrees with their task and owner session
  * (ownerless ones counted with their size). A dry run by default: `--apply`
- * sets the unambiguous branch bindings it proposes, each with its undo command.
+ * sets the unambiguous branch bindings it proposes, each with its undo command,
+ * compare-and-set: a binding changed since the plan is skipped as stale.
  *
  * @task T14995
  */
@@ -54,7 +55,9 @@ export const doctorBindingsCommand = defineCommand({
       operation: 'doctor.bindings.run',
       message:
         `${misbound} mis-bound, ${unbound} unbound; ${result.repairs.length} repair(s) ` +
-        `${result.dryRun ? 'proposed (dry run; --apply sets them)' : 'applied'}; ` +
+        `${result.dryRun ? 'proposed (dry run; --apply sets them)' : 'applied'}` +
+        `${result.stale.length > 0 ? `, ${result.stale.length} skipped (binding changed since planned)` : ''}; ` +
+        `${result.prsTruncated ? 'open-PR list hit its limit, later PRs unchecked; ' : ''}` +
         `${result.multiPrTasks.length} task(s) with several open PRs; ` +
         `${result.ownerless.count} ownerless worktree(s), ${Math.round(result.ownerless.sizeBytes / 1048576)} MB.`,
     });

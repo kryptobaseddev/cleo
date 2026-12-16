@@ -144,8 +144,10 @@ export async function adoptWorktree(
 
   const isNew = upsertSentinelEntry(projectRoot, entry, opts.sentinelIndexPath);
   // T14995: an adopted task worktree's branch is bound like a created one.
+  // A detached HEAD has no branch to bind: its sha is only a label (doctor
+  // attributes it through the sentinel index entry written above).
   // Lazy: keeps the module out of the CLI startup graph (arch gate 39).
-  if (taskId !== null && branch !== 'HEAD') {
+  if (taskId !== null && !branchResult.detached) {
     const { recordBranchBinding } = await import('@cleocode/worktree/branch-binding.js');
     recordBranchBinding(worktreePath, branch, taskId, process.env['CLEO_SESSION_ID'] ?? null);
   }
@@ -225,6 +227,8 @@ function seedProjectInfo(
 interface BranchSuccess {
   success: true;
   branch: string;
+  /** True when HEAD is a detached commit and `branch` is its sha, not a branch name. */
+  detached: boolean;
 }
 
 /** Failure shape for {@link extractBranchFromWorktree}. */
@@ -289,12 +293,12 @@ export function extractBranchFromWorktree(worktreePath: string): BranchSuccess |
 
   if (headContent.startsWith('ref: refs/heads/')) {
     const branch = headContent.slice('ref: refs/heads/'.length);
-    return { success: true, branch };
+    return { success: true, branch, detached: false };
   }
 
   // Detached HEAD — use the SHA as the branch label
   if (/^[0-9a-f]{7,40}$/.test(headContent)) {
-    return { success: true, branch: headContent };
+    return { success: true, branch: headContent, detached: true };
   }
 
   return { success: false, error: `Unrecognised HEAD content: ${headContent}` };

@@ -26,7 +26,9 @@ export type BindingFindingKind =
   /** A Closes: line naming a task that is already closed. */
   | 'closes-closed'
   /** A linked worktree with no task. */
-  | 'unbound-worktree';
+  | 'unbound-worktree'
+  /** A worktree whose directory names another task than its branch. */
+  | 'worktree-mismatch';
 
 /** How serious a finding is: wrong binding, missing binding, or information. */
 export type BindingFindingSeverity = 'misbound' | 'unbound' | 'info';
@@ -85,6 +87,19 @@ export interface BindingTaskPrs {
   prs: BindingPrRole[];
 }
 
+/** Where a branch's or worktree's task was read from. */
+export type BindingTaskSource = 'binding' | 'name' | 'pr' | 'registry' | 'directory';
+
+/** A branch and the task it is bound to, derived at read time (nothing is written). */
+export interface BindingBranch {
+  /** Branch name. */
+  branch: string;
+  /** Its task: the recorded binding, else its name, else the one task its same-repository PRs name. */
+  taskId: string | null;
+  /** Where the task came from, or null when it has none. */
+  source: Exclude<BindingTaskSource, 'registry' | 'directory'> | null;
+}
+
 /** One worktree, attributed to its project, task and owner session. */
 export interface BindingWorktree {
   /** Worktree directory. */
@@ -95,6 +110,8 @@ export interface BindingWorktree {
   projectHash: string;
   /** Its task, or null. */
   taskId: string | null;
+  /** Where its task came from: its branch's binding, name or PR, the worktree registry, or its directory. */
+  taskSource: BindingTaskSource | null;
   /** The owner session: the branch binding's, else the task claim's; null when ownerless. */
   ownerSession: string | null;
   /** Where the owner came from. */
@@ -113,6 +130,10 @@ export interface BindingAuditResult {
   findings: BindingFinding[];
   /** The unambiguous repairs (dry run: proposed; applied: done). */
   repairs: BindingRepair[];
+  /** Repairs not applied because the binding changed after the report was planned. */
+  stale: BindingRepair[];
+  /** Every local branch with its derived task. */
+  branches: BindingBranch[];
   /** Tasks with more than one open PR, each PR with its role. */
   multiPrTasks: BindingTaskPrs[];
   /** This project's worktrees. */
@@ -123,6 +144,8 @@ export interface BindingAuditResult {
   foreignRootsExcluded: number;
   /** Whether the open PRs could be read (false: PR checks were skipped). */
   prsRead: boolean;
+  /** Whether the open-PR list hit its limit, so later PRs were not checked. */
+  prsTruncated: boolean;
   /** Counts by severity. */
   counts: { misbound: number; unbound: number; info: number };
 }

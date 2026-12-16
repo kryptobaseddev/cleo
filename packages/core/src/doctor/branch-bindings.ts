@@ -21,10 +21,12 @@ import { readdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   BindingAuditResult,
+  BindingBranch,
   BindingFinding,
   BindingPrRole,
   BindingRepair,
   BindingTaskPrs,
+  BindingTaskSource,
   BindingWorktree,
 } from '@cleocode/contracts';
 import {
@@ -55,6 +57,8 @@ export interface SnapshotPr {
   headRefName: string;
   /** Whether it is a draft. */
   isDraft: boolean;
+  /** Whether its head is in another repository (a fork): its ref never names a local branch. */
+  fromFork: boolean;
   /** Its body's `Closes:`/`Refs:` lines. */
   directives: Array<{ kind: 'closes' | 'refs'; taskId: string }>;
 }
@@ -77,6 +81,8 @@ export interface SnapshotWorktree {
   branch: string | null;
   /** Whether git lists it. */
   registered: boolean;
+  /** The task the worktree registry (`.cleo/worktrees.json`) records for it, if any. */
+  registryTask?: string | null;
 }
 
 /** Everything {@link judgeBindings} reads. */
@@ -87,6 +93,8 @@ export interface BindingSnapshot {
   branches: SnapshotBranch[];
   /** Open PRs, or null when they could not be read. */
   prs: SnapshotPr[] | null;
+  /** Whether the PR list hit its limit. */
+  prsTruncated: boolean;
   /** Tasks the store holds, by id (unknown ids are absent). */
   tasks: ReadonlyMap<string, SnapshotTask>;
   /** This project's linked worktrees and leftover worktree directories. */
@@ -103,16 +111,38 @@ function shq(word: string): string {
   return /^[A-Za-z0-9._/:-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
 }
 
-/** The repair that sets `branch`'s binding to `to`. */
-function repairOf(branch: string, from: string | null, to: string, reason: string): BindingRepair {
+/**
+ * The repair that sets `branch`'s binding from `from` to `to`. Its undo is
+ * guarded: it restores `from` only while the binding is still `to`, so a
+ * binding written after the repair is never clobbered.
+ *
+ * @param branch - Branch name.
+ * @param from - The binding the repair was planned against (null: none).
+ * @param to - The task it binds.
+ * @param reason - Why this task.
+ * @returns The repair.
+ * @example
+ * ```ts
+ * bindingRepair('fix-login', null, 'T5', 'PR #8').undo;
+ * // [ "$(git config --get branch.fix-login.cleoTask)" = "T5" ] && git config --unset branch.fix-login.cleoTask
+ * ```
+ */
+export function bindingRepair(
+  branch: string,
+  from: string | null,
+  to: string,
+  reason: string,
+): BindingRepair {
   const key = shq(`branch.${branch}.cleoTask`);
+  const guard = `[ "$(git config --get ${key})" = "${to}" ] &&`;
   return {
     branch,
     from,
     to,
     reason,
     command: `git config ${key} ${to}`,
-    undo: from === null ? `git config --unset ${key}` : `git config ${key} ${from}`,
+    undo:
+      from === null ? `${guard} git config --unset ${key}` : `${guard} git config ${key} ${from}`,
   };
 }
 
@@ -135,16 +165,16 @@ function judgeBranch(branch: SnapshotBranch, prs: readonly SnapshotPr[]): Bindin
         subject,
         taskIds: [named],
         message: `${subject} names ${named} but its binding was never recorded.`,
-        repair: repairOf(subject, null, named, 'the branch name'),
+        repair: bindingRepair(subject, null, named, 'the branch name'),
       });
     else if (prTasks.length === 1 && prTasks[0])
       out.push({
         kind: 'bound-from-pr',
-        severity: 'unbound',
+        severity: 'info',
         subject,
         taskIds: [prTasks[0]],
-        message: `${subject} names no task; its PR #${prs.map((p) => p.number).join(', #')} names ${prTasks[0]}.`,
-        repair: repairOf(
+        message: `${subject} names no task; it is bound to ${prTasks[0]} by its PR #${prs.map((p) => p.number).join(', #')} (derived; --apply records it).`,
+        repair: bindingRepair(
           subject,
           null,
           prTasks[0],
@@ -162,7 +192,7 @@ function judgeBranch(branch: SnapshotBranch, prs: readonly SnapshotPr[]): Bindin
             ? `${subject} names no task and its PRs name several (${prTasks.join(', ')}).`
             : `${subject} names no task, has no binding and no open PR naming one.`,
         ...(prTasks.length > 1
-          ? { options: prTasks.map((t) => repairOf(subject, null, t, '').command) }
+          ? { options: prTasks.map((t) => bindingRepair(subject, null, t, '').command) }
           : {}),
       });
   } else if (named !== null && named !== branch.boundTask) {
@@ -173,7 +203,7 @@ function judgeBranch(branch: SnapshotBranch, prs: readonly SnapshotPr[]): Bindin
       taskIds: [branch.boundTask, named],
       message: `${subject} is bound to ${branch.boundTask} but its name now carries ${named} (renamed).`,
       options: [
-        repairOf(subject, branch.boundTask, named, '').command,
+        bindingRepair(subject, branch.boundTask, named, '').command,
         `git branch -m ${shq(subject)} ${shq(`task/${branch.boundTask}`)}`,
       ],
     });
@@ -192,12 +222,35 @@ function judgeBranch(branch: SnapshotBranch, prs: readonly SnapshotPr[]): Bindin
   return out;
 }
 
-/** The task a PR's head branch is bound to: its local binding, else its name. */
+/**
+ * The task a PR's head branch is bound to: the local branch's binding when
+ * the head is in this repository, else the task its ref name carries. A fork's
+ * ref is never matched to the local branch of the same name.
+ */
 function branchTaskOf(
   pr: SnapshotPr,
   branches: ReadonlyMap<string, SnapshotBranch>,
 ): string | null {
-  return branches.get(pr.headRefName)?.boundTask ?? taskIdFromBranch(pr.headRefName);
+  const local = pr.fromFork ? undefined : branches.get(pr.headRefName);
+  return local?.boundTask ?? taskIdFromBranch(pr.headRefName);
+}
+
+/** Each local branch's task, derived at read time: binding, else name, else its one PR task. */
+function deriveBranches(
+  branches: readonly SnapshotBranch[],
+  prsByBranch: ReadonlyMap<string, SnapshotPr[]>,
+): BindingBranch[] {
+  return branches.map((b) => {
+    if (b.boundTask !== null) return { branch: b.name, taskId: b.boundTask, source: 'binding' };
+    const named = taskIdFromBranch(b.name);
+    if (named !== null) return { branch: b.name, taskId: named, source: 'name' };
+    const prTasks = distinct(
+      (prsByBranch.get(b.name) ?? []).flatMap((pr) => pr.directives.map((d) => d.taskId)),
+    );
+    return prTasks.length === 1 && prTasks[0]
+      ? { branch: b.name, taskId: prTasks[0], source: 'pr' }
+      : { branch: b.name, taskId: null, source: null };
+  });
 }
 
 /** Findings for one open PR. */
@@ -273,17 +326,31 @@ function multiPrTasks(
     .sort((a, b) => a.taskId.localeCompare(b.taskId));
 }
 
+/** A worktree's task and where it came from: its branch, the registry, else its directory. */
+function worktreeTask(
+  wt: SnapshotWorktree,
+  derived: ReadonlyMap<string, BindingBranch>,
+): { taskId: string | null; taskSource: BindingTaskSource | null } {
+  const fromBranch = wt.branch !== null ? derived.get(wt.branch) : undefined;
+  if (fromBranch?.taskId) return { taskId: fromBranch.taskId, taskSource: fromBranch.source };
+  const named = wt.branch !== null ? taskIdFromBranch(wt.branch) : null;
+  if (named !== null) return { taskId: named, taskSource: 'name' };
+  if (wt.registryTask) return { taskId: wt.registryTask, taskSource: 'registry' };
+  const dir = taskIdFromWorktreeDir(wt.path);
+  return dir !== null
+    ? { taskId: dir, taskSource: 'directory' }
+    : { taskId: null, taskSource: null };
+}
+
 /** Each worktree with its task and owner session. */
 function attributeWorktrees(
   snapshot: BindingSnapshot,
   branches: ReadonlyMap<string, SnapshotBranch>,
+  derived: ReadonlyMap<string, BindingBranch>,
 ): BindingWorktree[] {
   return snapshot.worktrees.map((wt) => {
     const bound = wt.branch !== null ? branches.get(wt.branch) : undefined;
-    const taskId =
-      bound?.boundTask ??
-      (wt.branch !== null ? taskIdFromBranch(wt.branch) : null) ??
-      taskIdFromWorktreeDir(wt.path);
+    const { taskId, taskSource } = worktreeTask(wt, derived);
     const claim = taskId !== null ? (snapshot.tasks.get(taskId)?.claimSession ?? null) : null;
     const ownerSession = bound?.boundSession ?? claim;
     return {
@@ -291,6 +358,7 @@ function attributeWorktrees(
       branch: wt.branch,
       projectHash: snapshot.projectHash,
       taskId,
+      taskSource,
       ownerSession,
       ownerSource: bound?.boundSession ? 'binding' : claim ? 'claim' : null,
       registered: wt.registered,
@@ -322,23 +390,42 @@ const SEVERITY_ORDER: Record<BindingFinding['severity'], number> = {
 export function judgeBindings(snapshot: BindingSnapshot): BindingAuditResult {
   const branches = new Map(snapshot.branches.map((b) => [b.name, b]));
   const prs = snapshot.prs ?? [];
+  // Only same-repository PRs name a local branch; a fork's ref may share its name.
   const prsByBranch = new Map<string, SnapshotPr[]>();
   for (const pr of prs)
-    prsByBranch.set(pr.headRefName, [...(prsByBranch.get(pr.headRefName) ?? []), pr]);
+    if (!pr.fromFork)
+      prsByBranch.set(pr.headRefName, [...(prsByBranch.get(pr.headRefName) ?? []), pr]);
+  const derivedBranches = deriveBranches(snapshot.branches, prsByBranch);
+  const derived = new Map(derivedBranches.map((b) => [b.branch, b]));
   const findings: BindingFinding[] = [
     ...snapshot.branches.flatMap((b) => judgeBranch(b, prsByBranch.get(b.name) ?? [])),
     ...prs.flatMap((pr) => judgePr(pr, branches, snapshot.tasks)),
   ];
-  const worktrees = attributeWorktrees(snapshot, branches);
-  for (const wt of worktrees)
+  const worktrees = attributeWorktrees(snapshot, branches, derived);
+  for (const wt of worktrees) {
     if (wt.registered && wt.taskId === null)
       findings.push({
         kind: 'unbound-worktree',
         severity: 'unbound',
         subject: wt.path,
         taskIds: [],
-        message: `Worktree ${wt.path} (${wt.branch ?? 'no branch'}) belongs to no task.`,
+        message: `Worktree ${wt.path} (${wt.branch ?? 'detached HEAD'}) belongs to no task: no branch binding, registry entry or task directory.`,
       });
+    const dirTask = taskIdFromWorktreeDir(wt.path);
+    if (
+      dirTask !== null &&
+      wt.taskId !== null &&
+      wt.taskSource !== 'directory' &&
+      dirTask !== wt.taskId
+    )
+      findings.push({
+        kind: 'worktree-mismatch',
+        severity: 'misbound',
+        subject: wt.path,
+        taskIds: [wt.taskId, dirTask],
+        message: `Worktree directory ${wt.path} names ${dirTask} but holds ${wt.branch ?? 'a detached HEAD'} of ${wt.taskId}.`,
+      });
+  }
   findings.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
   const counts = { misbound: 0, unbound: 0, info: 0 };
   for (const f of findings) counts[f.severity] += 1;
@@ -346,11 +433,14 @@ export function judgeBindings(snapshot: BindingSnapshot): BindingAuditResult {
     dryRun: true,
     findings,
     repairs: findings.flatMap((f) => (f.repair ? [f.repair] : [])),
+    stale: [],
+    branches: derivedBranches,
     multiPrTasks: multiPrTasks(prs, branches),
     worktrees,
     ownerless: { count: worktrees.filter((w) => w.ownerSession === null).length, sizeBytes: 0 },
     foreignRootsExcluded: snapshot.foreignRootsExcluded,
     prsRead: snapshot.prs !== null,
+    prsTruncated: snapshot.prsTruncated,
     counts,
   };
 }
@@ -378,7 +468,29 @@ function git(root: string, args: readonly string[]): string | null {
   }
 }
 
-/** The task each commit on `branch` but not on `base` names: its Cleo-Task trailer, else its subject's first id. */
+/**
+ * The tasks each commit of a `git log` record names: its `Cleo-Task:` trailer
+ * and its subject's first task id, both counted when they differ. The trailer
+ * carries the branch binding, so a branch reused for a second task (its
+ * subjects naming the new task under the old binding) still shows both.
+ *
+ * @param out - Records `<trailer>\x1f<subject>\x1e`.
+ * @returns Task ids in log order.
+ * @example
+ * ```ts
+ * commitTasksFromLog('T1\x1ffeat(T2): x\x1e'); // ['T1', 'T2']
+ * ```
+ */
+export function commitTasksFromLog(out: string): string[] {
+  return out.split('\x1e').flatMap((record) => {
+    const [trailer = '', subject = ''] = record.trim().split('\x1f');
+    const fromTrailer = /T\d+/.exec(trailer)?.[0];
+    const fromSubject = /T\d+/.exec(subject)?.[0];
+    return distinct([fromTrailer, fromSubject].filter((id): id is string => id !== undefined));
+  });
+}
+
+/** The tasks the commits on `branch` but not on `base` name ({@link commitTasksFromLog}). */
 function commitTasksOf(root: string, base: string, branch: string): string[] {
   const out = git(root, [
     'log',
@@ -387,12 +499,7 @@ function commitTasksOf(root: string, base: string, branch: string): string[] {
     '--format=%(trailers:key=Cleo-Task,valueonly,separator=%x2C)%x1f%s%x1e',
     `${base}..refs/heads/${branch}`,
   ]);
-  if (!out) return [];
-  return out.split('\x1e').flatMap((record) => {
-    const [trailer = '', subject = ''] = record.trim().split('\x1f');
-    const id = /T\d+/.exec(trailer.trim()) ?? /T\d+/.exec(subject);
-    return id ? [id[0]] : [];
-  });
+  return out ? commitTasksFromLog(out) : [];
 }
 
 /** Local branches with their bindings and commit tasks. */
@@ -413,9 +520,53 @@ async function readBranches(root: string): Promise<SnapshotBranch[]> {
   }));
 }
 
+/** How many open PRs one read asks `gh` for; a full page is reported as truncated. */
+export const OPEN_PR_LIMIT = 1000;
+
+/**
+ * Parse `gh pr list --json number,headRefName,isDraft,body,isCrossRepository`
+ * output: each PR with its Closes:/Refs: lines and whether its head is in a
+ * fork, and whether the list filled `limit` (later PRs were not read).
+ *
+ * @param json - The gh output.
+ * @param limit - The `--limit` it was read with.
+ * @returns The PRs and the truncation flag; null when the output is not a list.
+ * @example
+ * ```ts
+ * const { prs, truncated } = (await parsePrList(out, OPEN_PR_LIMIT)) ?? { prs: [], truncated: false };
+ * ```
+ */
+export async function parsePrList(
+  json: string,
+  limit: number,
+): Promise<{ prs: SnapshotPr[]; truncated: boolean } | null> {
+  const { parseMergeDirectives } = await import('../tasks/merge-close.js');
+  const rows: unknown = JSON.parse(json);
+  if (!Array.isArray(rows)) return null;
+  const prs = rows.flatMap((row: Record<string, unknown>) =>
+    typeof row['number'] === 'number' && typeof row['headRefName'] === 'string'
+      ? [
+          {
+            number: row['number'],
+            headRefName: row['headRefName'],
+            isDraft: row['isDraft'] === true,
+            fromFork: row['isCrossRepository'] === true,
+            directives: parseMergeDirectives(String(row['body'] ?? '')).directives.map((d) => ({
+              kind: d.kind,
+              taskId: d.taskId,
+            })),
+          },
+        ]
+      : [],
+  );
+  return { prs, truncated: rows.length >= limit };
+}
+
 /** Open PRs with their Closes:/Refs: lines, or null when `gh` cannot list them. */
-async function readOpenPrs(root: string): Promise<SnapshotPr[] | null> {
-  const { ghEnv, parseMergeDirectives } = await import('../tasks/merge-close.js');
+async function readOpenPrs(
+  root: string,
+): Promise<{ prs: SnapshotPr[]; truncated: boolean } | null> {
+  const { ghEnv } = await import('../tasks/merge-close.js');
   let out: string;
   try {
     out = execFileSync(
@@ -426,39 +577,23 @@ async function readOpenPrs(root: string): Promise<SnapshotPr[] | null> {
         '--state',
         'open',
         '--limit',
-        '200',
+        String(OPEN_PR_LIMIT),
         '--json',
-        'number,headRefName,isDraft,body',
+        'number,headRefName,isDraft,body,isCrossRepository',
       ],
       boundedExecOptions({
         cwd: root,
         encoding: 'utf-8',
         env: ghEnv(),
         stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 60_000,
-        maxBuffer: 32 * 1024 * 1024,
+        timeout: 120_000,
+        maxBuffer: 128 * 1024 * 1024,
       }),
     );
   } catch {
     return null;
   }
-  const rows: unknown = JSON.parse(out);
-  if (!Array.isArray(rows)) return null;
-  return rows.flatMap((row: Record<string, unknown>) =>
-    typeof row['number'] === 'number' && typeof row['headRefName'] === 'string'
-      ? [
-          {
-            number: row['number'],
-            headRefName: row['headRefName'],
-            isDraft: row['isDraft'] === true,
-            directives: parseMergeDirectives(String(row['body'] ?? '')).directives.map((d) => ({
-              kind: d.kind,
-              taskId: d.taskId,
-            })),
-          },
-        ]
-      : [],
-  );
+  return parsePrList(out, OPEN_PR_LIMIT);
 }
 
 /** The store's type, status and claim of each id it holds. */
@@ -490,6 +625,8 @@ function real(path: string): string {
 /** This project's linked worktrees, plus directories under its worktree roots git does not list. */
 async function readWorktrees(root: string, hash: string): Promise<SnapshotWorktree[]> {
   const { enumerateWorktrees, resolvePrimaryWorktreePath } = await import('../worktree/list.js');
+  const { readSentinelIndex } = await import('../worktree/sentinel-index.js');
+  const registry = new Map(readSentinelIndex(root).map((e) => [real(e.path), e.taskId]));
   const primary = resolvePrimaryWorktreePath(root);
   const listed = enumerateWorktrees(root).filter(
     (e) => primary === null || real(e.path) !== real(primary),
@@ -507,7 +644,13 @@ async function readWorktrees(root: string, hash: string): Promise<SnapshotWorktr
     }
     for (const name of names) {
       const path = join(dir, name);
-      if (!known.has(real(path))) leftovers.push({ path, branch: null, registered: false });
+      if (!known.has(real(path)))
+        leftovers.push({
+          path,
+          branch: null,
+          registered: false,
+          registryTask: registry.get(real(path)) ?? null,
+        });
     }
   }
   return [
@@ -515,6 +658,7 @@ async function readWorktrees(root: string, hash: string): Promise<SnapshotWorktr
       path: e.path,
       branch: e.branch === 'HEAD' ? null : e.branch,
       registered: true,
+      registryTask: registry.get(real(e.path)) ?? null,
     })),
     ...leftovers,
   ];
@@ -554,11 +698,12 @@ export async function readBindingSnapshot(
   opts: { prs?: boolean } = {},
 ): Promise<BindingSnapshot> {
   const projectHash = computeProjectHash(root);
-  const [branches, prs, worktrees] = await Promise.all([
+  const [branches, prList, worktrees] = await Promise.all([
     readBranches(root),
     opts.prs === false ? Promise.resolve(null) : readOpenPrs(root),
     readWorktrees(root, projectHash),
   ]);
+  const prs = prList?.prs ?? null;
   const ids = distinct(
     [
       ...branches.flatMap((b) => [b.boundTask, taskIdFromBranch(b.name), ...b.commitTasks]),
@@ -569,6 +714,7 @@ export async function readBindingSnapshot(
       ...worktrees.flatMap((w) => [
         w.branch ? taskIdFromBranch(w.branch) : null,
         taskIdFromWorktreeDir(w.path),
+        w.registryTask ?? null,
       ]),
     ].filter((id): id is string => id !== null),
   );
@@ -576,6 +722,7 @@ export async function readBindingSnapshot(
     projectHash,
     branches,
     prs,
+    prsTruncated: prList?.truncated ?? false,
     tasks: await readTasks(root, ids),
     worktrees,
     foreignRootsExcluded: listProjectWorktreeRoots().filter((r) => r.projectHash !== projectHash)
@@ -606,7 +753,34 @@ export async function auditBranchBindings(
       report.ownerless.sizeBytes += wt.sizeBytes ?? 0;
     }
   if (!opts.apply) return report;
-  const { setBranchTask } = await import('@cleocode/worktree/branch-binding.js');
-  const applied = report.repairs.filter((r) => setBranchTask(root, r.branch, r.to));
-  return { ...report, dryRun: false, repairs: applied };
+  const { applied, stale } = await applyBindingRepairs(root, report.repairs);
+  return { ...report, dryRun: false, repairs: applied, stale };
+}
+
+/**
+ * Apply repairs compare-and-set: each one is written only while the branch's
+ * binding still equals the `from` it was planned against. A binding changed
+ * since the plan is left alone and the repair is returned as stale.
+ *
+ * @param root - Any directory of the repository.
+ * @param repairs - The planned repairs.
+ * @returns The repairs applied and those skipped as stale.
+ * @example
+ * ```ts
+ * const { applied, stale } = await applyBindingRepairs('/repo', report.repairs);
+ * ```
+ */
+export async function applyBindingRepairs(
+  root: string,
+  repairs: readonly BindingRepair[],
+): Promise<{ applied: BindingRepair[]; stale: BindingRepair[] }> {
+  const { readBranchBinding, setBranchTask } = await import('@cleocode/worktree/branch-binding.js');
+  const applied: BindingRepair[] = [];
+  const stale: BindingRepair[] = [];
+  for (const repair of repairs) {
+    if (readBranchBinding(root, repair.branch).task !== repair.from) stale.push(repair);
+    else if (setBranchTask(root, repair.branch, repair.to)) applied.push(repair);
+    else stale.push(repair);
+  }
+  return { applied, stale };
 }

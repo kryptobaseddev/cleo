@@ -6,10 +6,18 @@
  * @task T14995
  */
 
-import { describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  applyBindingRepairs,
   type BindingSnapshot,
+  bindingRepair,
+  commitTasksFromLog,
   judgeBindings,
+  parsePrList,
   type SnapshotBranch,
   type SnapshotPr,
   type SnapshotTask,
@@ -29,7 +37,7 @@ function pr(
   directives: SnapshotPr['directives'] = [],
   isDraft = false,
 ): SnapshotPr {
-  return { number, headRefName, isDraft, directives };
+  return { number, headRefName, isDraft, directives, fromFork: false };
 }
 
 function snapshot(over: Partial<BindingSnapshot>): BindingSnapshot {
@@ -40,6 +48,7 @@ function snapshot(over: Partial<BindingSnapshot>): BindingSnapshot {
     tasks: new Map<string, SnapshotTask>(),
     worktrees: [],
     foreignRootsExcluded: 0,
+    prsTruncated: false,
     ...over,
   };
 }
@@ -92,8 +101,8 @@ describe('judgeBindings (T14995)', () => {
       }),
     );
     expect(report.findings.map((f) => `${f.kind} ${f.subject}`)).toEqual([
-      'bound-from-pr fix-login',
       'unbound-branch scratch',
+      'bound-from-pr fix-login',
     ]);
     expect(report.repairs).toEqual([
       {
@@ -102,7 +111,7 @@ describe('judgeBindings (T14995)', () => {
         to: 'T5',
         reason: 'the Closes:/Refs: line of PR #8',
         command: 'git config branch.fix-login.cleoTask T5',
-        undo: 'git config --unset branch.fix-login.cleoTask',
+        undo: '[ "$(git config --get branch.fix-login.cleoTask)" = "T5" ] && git config --unset branch.fix-login.cleoTask',
       },
     ]);
   });
@@ -190,5 +199,166 @@ describe('judgeBindings (T14995)', () => {
 
   it('reports PR checks as skipped when the PRs could not be read', () => {
     expect(judgeBindings(snapshot({ prs: null })).prsRead).toBe(false);
+  });
+
+  it('never matches a fork PR to the local branch of the same name (review item 2)', () => {
+    const report = judgeBindings(
+      snapshot({
+        branches: [branch('fix-login', null), branch('task/T1-x', 'T1', ['T1'])],
+        prs: [
+          { ...pr(8, 'fix-login', [{ kind: 'closes', taskId: 'T5' }]), fromFork: true },
+          { ...pr(9, 'task/T1-x', [{ kind: 'refs', taskId: 'T1' }]), fromFork: true },
+        ],
+      }),
+    );
+    expect(report.findings.map((f) => `${f.kind} ${f.subject}`)).toEqual([
+      'unbound-branch fix-login',
+    ]);
+    expect(report.repairs).toEqual([]);
+    expect(report.branches.find((b) => b.branch === 'fix-login')?.taskId).toBeNull();
+  });
+
+  it('derives a PR-named binding at read time, without a write (AC5)', () => {
+    const report = judgeBindings(
+      snapshot({
+        branches: [branch('fix-login', null)],
+        prs: [pr(8, 'fix-login', [{ kind: 'refs', taskId: 'T5' }])],
+        worktrees: [{ path: '/wt/p/login', branch: 'fix-login', registered: true }],
+      }),
+    );
+    expect(report.branches).toEqual([{ branch: 'fix-login', taskId: 'T5', source: 'pr' }]);
+    expect(report.worktrees[0]).toMatchObject({ taskId: 'T5', taskSource: 'pr' });
+    expect(report.findings[0]).toMatchObject({ kind: 'bound-from-pr', severity: 'info' });
+    expect(report.counts.unbound).toBe(0);
+  });
+
+  it('reports a worktree whose directory names another task than its branch (AC3)', () => {
+    const report = judgeBindings(
+      snapshot({
+        branches: [branch('task/T40', 'T40')],
+        worktrees: [{ path: '/wt/p/T41', branch: 'task/T40', registered: true }],
+      }),
+    );
+    expect(report.findings.map((f) => `${f.kind} ${f.subject}`)).toEqual([
+      'worktree-mismatch /wt/p/T41',
+    ]);
+    expect(report.findings[0]?.taskIds).toEqual(['T40', 'T41']);
+  });
+
+  it('attributes a detached worktree through the registry, else lists it unattributed (AC8)', () => {
+    const report = judgeBindings(
+      snapshot({
+        worktrees: [
+          { path: '/wt/p/scratch2', branch: null, registered: true, registryTask: 'T44' },
+          { path: '/wt/p/loose', branch: null, registered: true },
+        ],
+      }),
+    );
+    expect(report.worktrees.map((w) => [w.taskId, w.taskSource])).toEqual([
+      ['T44', 'registry'],
+      [null, null],
+    ]);
+    expect(report.findings.map((f) => `${f.kind} ${f.subject}`)).toEqual([
+      'unbound-worktree /wt/p/loose',
+    ]);
+  });
+
+  it('reads fork PRs and reports a PR list cut at its limit (AC7, review item 2)', async () => {
+    const rows = [
+      {
+        number: 1,
+        headRefName: 'a',
+        isDraft: false,
+        body: 'Closes: T1 AC1',
+        isCrossRepository: false,
+      },
+      { number: 2, headRefName: 'b', isDraft: true, body: '', isCrossRepository: true },
+    ];
+    const cut = await parsePrList(JSON.stringify(rows), 2);
+    expect(cut.truncated).toBe(true);
+    expect(cut.prs.map((p) => [p.number, p.fromFork, p.directives])).toEqual([
+      [1, false, [{ kind: 'closes', taskId: 'T1' }]],
+      [2, true, []],
+    ]);
+    expect((await parsePrList(JSON.stringify(rows), 3)).truncated).toBe(false);
+    expect(judgeBindings(snapshot({ prsTruncated: true })).prsTruncated).toBe(true);
+  });
+
+  it('counts the subject task of a commit whose trailer names the old binding (review item 3)', () => {
+    const log = 'T1\x1ffeat(T2): reuse\x1e\nT1\x1ffeat(T1): first\x1e\n\x1fT3: bare\x1e';
+    expect(commitTasksFromLog(log)).toEqual(['T1', 'T2', 'T1', 'T3']);
+    const report = judgeBindings(
+      snapshot({ branches: [branch('task/T1-x', 'T1', commitTasksFromLog(log))] }),
+    );
+    expect(report.findings[0]).toMatchObject({
+      kind: 'reused-branch',
+      taskIds: ['T1', 'T2', 'T3'],
+    });
+  });
+});
+
+describe('applyBindingRepairs (T14995, review item 1)', () => {
+  let repo: string;
+  const git = (...args: string[]): string =>
+    execFileSync('git', args, { cwd: repo, encoding: 'utf-8' }).trim();
+  const config = (): string => {
+    try {
+      return git('config', '--get', 'branch.x.cleoTask');
+    } catch {
+      return '';
+    }
+  };
+  const sh = (command: string): void => {
+    try {
+      execFileSync('/bin/sh', ['-c', command], { cwd: repo, stdio: 'ignore' });
+    } catch {
+      // a guarded undo that does not apply exits non-zero
+    }
+  };
+
+  beforeEach(() => {
+    repo = mkdtempSync(join(tmpdir(), 'cleo-binding-apply-'));
+    git('init', '-q', '-b', 'main');
+    git(
+      '-c',
+      'user.email=t@cleo.dev',
+      '-c',
+      'user.name=t',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '--no-verify',
+      '-m',
+      'T1: root',
+    );
+    git('branch', 'x');
+  });
+
+  afterEach(() => rmSync(repo, { recursive: true, force: true }));
+
+  it('never overwrites a binding written after the plan', async () => {
+    const repair = bindingRepair('x', null, 'T5', 'test');
+    git('config', 'branch.x.cleoTask', 'T9');
+    const result = await applyBindingRepairs(repo, [repair]);
+    expect(result.applied).toEqual([]);
+    expect(result.stale).toEqual([repair]);
+    expect(config()).toBe('T9');
+  });
+
+  it('applies a planned repair, and its undo restores the prior value only while the repair stands', async () => {
+    const fresh = bindingRepair('x', null, 'T5', 'test');
+    expect((await applyBindingRepairs(repo, [fresh])).applied).toEqual([fresh]);
+    expect(config()).toBe('T5');
+    git('config', 'branch.x.cleoTask', 'T6');
+    sh(fresh.undo);
+    expect(config()).toBe('T6');
+    const rebind = bindingRepair('x', 'T6', 'T7', 'test');
+    await applyBindingRepairs(repo, [rebind]);
+    expect(config()).toBe('T7');
+    sh(rebind.undo);
+    expect(config()).toBe('T6');
+    git('config', 'branch.x.cleoTask', 'T5');
+    sh(fresh.undo);
+    expect(config()).toBe('');
   });
 });

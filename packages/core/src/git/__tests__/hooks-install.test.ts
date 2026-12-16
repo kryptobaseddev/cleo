@@ -822,8 +822,26 @@ describe('task binding hooks (T14995)', () => {
     expect(commitMessage('feat(T43): y')).toMatch(/^Cleo-Task: T42$/m);
   });
 
-  it('commit-msg adds no trailer on a branch with no task', () => {
+  it('commit-msg adds no trailer on a branch with no task, and the binding once one is set', () => {
     git('checkout', '-q', '-b', 'scratch');
     expect(commitMessage('T1: z')).not.toMatch(/Cleo-Task:/);
+    git('config', 'branch.scratch.cleoTask', 'T8');
+    expect(commitMessage('T1: z')).toMatch(/^Cleo-Task: T8$/m);
+  });
+
+  it('commit-msg binds a branch made by plain git branch on its first commit (AC1)', () => {
+    git('branch', 'task/T50-plain');
+    git('symbolic-ref', 'HEAD', 'refs/heads/task/T50-plain'); // no post-checkout runs
+    expect(() => git('config', '--get', 'branch.task/T50-plain.cleoTask')).toThrow();
+    expect(commitMessage('feat(T50): first')).toMatch(/^Cleo-Task: T50$/m);
+    expect(git('config', '--get', 'branch.task/T50-plain.cleoTask')).toBe('T50');
+  });
+
+  it('a revert or fixup carries the trailer, unless it already has one (AC2)', () => {
+    git('checkout', '-q', '-b', 'task/T42-thing');
+    expect(commitMessage('Revert "feat(T42): x"')).toMatch(/^Cleo-Task: T42$/m);
+    const fixup = commitMessage('fixup! feat(T42): x\n\nCleo-Task: T9');
+    expect(fixup).toMatch(/^Cleo-Task: T9$/m);
+    expect(fixup).not.toMatch(/Cleo-Task: T42/);
   });
 });

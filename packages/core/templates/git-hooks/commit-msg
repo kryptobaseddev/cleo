@@ -47,6 +47,43 @@ if [ -z "$SUBJECT" ]; then
   exit 1
 fi
 
+# -----------------------------------------------------------------------
+# T14995: record the task the branch is bound to as a `Cleo-Task:` trailer,
+# on every commit including merges, reverts and fixups. The binding is
+# `git config branch.<name>.cleoTask`. A branch made without a checkout
+# (`git branch task/T####-x`) has none yet: its first commit records it from
+# the `task|feat|fix|test|chore/T####[-slug]` name. The trailer always names
+# the current binding (an amend replaces it); a revert, fixup, squash or amend!
+# commit that already carries one keeps it. A detached HEAD or a branch with no
+# task adds nothing.
+# -----------------------------------------------------------------------
+CLEO_BRANCH=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+CLEO_BOUND=""
+if [ -n "$CLEO_BRANCH" ]; then
+  CLEO_BOUND=$(git config --get "branch.$CLEO_BRANCH.cleoTask" 2>/dev/null || true)
+  if [ -z "$CLEO_BOUND" ]; then
+    case "$CLEO_BRANCH" in
+      task/T[0-9]*|feat/T[0-9]*|fix/T[0-9]*|test/T[0-9]*|chore/T[0-9]*)
+        CLEO_BOUND=$(printf '%s' "${CLEO_BRANCH#*/}" | grep -Eo '^T[0-9]+(-|$)' | tr -d '-' || true)
+        if [ -n "$CLEO_BOUND" ]; then
+          git config "branch.$CLEO_BRANCH.cleoTask" "$CLEO_BOUND" 2>/dev/null || true
+          case "${CLEO_SESSION_ID:-}" in
+            ''|*[!A-Za-z0-9._:-]*) ;;
+            *) git config "branch.$CLEO_BRANCH.cleoSession" "$CLEO_SESSION_ID" 2>/dev/null || true ;;
+          esac
+        fi ;;
+    esac
+  fi
+fi
+if printf '%s' "$CLEO_BOUND" | grep -Eq '^T[0-9]+$'; then
+  CLEO_IF_EXISTS=replace
+  case "$SUBJECT" in
+    'Revert '*|'fixup! '*|'squash! '*|'amend! '*) CLEO_IF_EXISTS=doNothing ;;
+  esac
+  git interpret-trailers --in-place --if-exists "$CLEO_IF_EXISTS" \
+    --trailer "Cleo-Task: $CLEO_BOUND" "$MSG_FILE" 2>/dev/null || true
+fi
+
 # Bypass merge / revert / fixup / squash / amend-only metadata commits.
 case "$SUBJECT" in
   'Merge '*) exit 0 ;;
@@ -102,28 +139,6 @@ for pair in "Cleo-Session=${CLEO_SESSION_ID:-}" "Cleo-Agent=${CLEO_AGENT_ID:-}";
   git interpret-trailers --in-place --if-exists replace \
     --trailer "$key: $value" "$MSG_FILE" 2>/dev/null || true
 done
-
-# -----------------------------------------------------------------------
-# T14995: record the task the branch is bound to as a `Cleo-Task:` trailer.
-# The binding is `git config branch.<name>.cleoTask` (written when the
-# branch was created), else the task a `task|feat|fix|test|chore/T####[-slug]`
-# branch name carries. A detached HEAD or an unbound branch adds nothing.
-# -----------------------------------------------------------------------
-CLEO_BRANCH=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
-CLEO_BOUND=""
-if [ -n "$CLEO_BRANCH" ]; then
-  CLEO_BOUND=$(git config --get "branch.$CLEO_BRANCH.cleoTask" 2>/dev/null || true)
-  if [ -z "$CLEO_BOUND" ]; then
-    case "$CLEO_BRANCH" in
-      task/T[0-9]*|feat/T[0-9]*|fix/T[0-9]*|test/T[0-9]*|chore/T[0-9]*)
-        CLEO_BOUND=$(printf '%s' "${CLEO_BRANCH#*/}" | grep -Eo '^T[0-9]+(-|$)' | tr -d '-' || true) ;;
-    esac
-  fi
-fi
-if printf '%s' "$CLEO_BOUND" | grep -Eq '^T[0-9]+$'; then
-  git interpret-trailers --in-place --if-exists replace \
-    --trailer "Cleo-Task: $CLEO_BOUND" "$MSG_FILE" 2>/dev/null || true
-fi
 
 # -----------------------------------------------------------------------
 # T1608: diff-scope validation (warning-only — exits 0 on all paths below)
