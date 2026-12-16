@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  compareAndSetBranchTask,
   readBranchBinding,
   readBranchBindings,
   recordBranchBinding,
@@ -66,5 +67,35 @@ describe('branch bindings (T14995)', () => {
     expect(recordBranchBinding(repo, 'task/T1-x', 'not-a-task').recorded).toBe(false);
     expect(setBranchTask(repo, 'task/T1-x', 'x; rm -rf /')).toBe(false);
     expect(readBranchBindings(repo).size).toBe(0);
+  });
+
+  it('compare-and-set writes only over the expected value and leaves no stray line (review AC3)', () => {
+    const k = 'branch.task/T1-x.cleoTask';
+    const values = (): string[] => {
+      try {
+        return git('config', '--get-all', k).split('\n');
+      } catch {
+        return [];
+      }
+    };
+    // expected none, but another writer bound it: refused, the other value alone remains
+    git('config', k, 'T3');
+    expect(compareAndSetBranchTask(repo, 'task/T1-x', null, 'T2')).toBe(false);
+    expect(values()).toEqual(['T3']);
+    // expected T1, current T3: refused, untouched
+    expect(compareAndSetBranchTask(repo, 'task/T1-x', 'T1', 'T2')).toBe(false);
+    expect(values()).toEqual(['T3']);
+    // expected T3: replaced
+    expect(compareAndSetBranchTask(repo, 'task/T1-x', 'T3', 'T2')).toBe(true);
+    expect(values()).toEqual(['T2']);
+    // expected T2 -> unset
+    expect(compareAndSetBranchTask(repo, 'task/T1-x', 'T2', null)).toBe(true);
+    expect(values()).toEqual([]);
+    // expected T9 but nothing recorded: refused, nothing added
+    expect(compareAndSetBranchTask(repo, 'task/T1-x', 'T9', 'T2')).toBe(false);
+    expect(values()).toEqual([]);
+    // expected none: added
+    expect(compareAndSetBranchTask(repo, 'task/T1-x', null, 'T4')).toBe(true);
+    expect(values()).toEqual(['T4']);
   });
 });

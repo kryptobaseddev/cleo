@@ -28,7 +28,9 @@ export type BindingFindingKind =
   /** A linked worktree with no task. */
   | 'unbound-worktree'
   /** A worktree whose directory names another task than its branch. */
-  | 'worktree-mismatch';
+  | 'worktree-mismatch'
+  /** Commits on a bound branch with no Cleo-Task trailer (git skipped commit-msg), attributed from the binding. */
+  | 'derived-attribution';
 
 /** How serious a finding is: wrong binding, missing binding, or information. */
 export type BindingFindingSeverity = 'misbound' | 'unbound' | 'info';

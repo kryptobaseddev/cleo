@@ -67,9 +67,11 @@ export function recordBranchBinding(
   taskId: string,
   sessionId?: string | null,
 ): RecordBranchBindingResult {
-  const previous = readBranchBinding(gitRoot, branch).task;
-  if (previous !== null || !TASK_ID.test(taskId)) return { recorded: false, previous };
-  const recorded = setBranchTask(gitRoot, branch, taskId);
+  if (!TASK_ID.test(taskId))
+    return { recorded: false, previous: readBranchBinding(gitRoot, branch).task };
+  // Conditional under git's config lock: binds only while nothing is recorded.
+  const recorded = compareAndSetBranchTask(gitRoot, branch, null, taskId);
+  const previous = recorded ? null : readBranchBinding(gitRoot, branch).task;
   if (recorded && sessionId && SESSION_ID.test(sessionId))
     gitSilent(['config', `branch.${branch}.${BRANCH_SESSION_CONFIG_KEY}`, sessionId], gitRoot);
   return { recorded, previous };
@@ -77,7 +79,8 @@ export function recordBranchBinding(
 
 /**
  * Set (or with `null`, remove) the task binding of `branch`, replacing any
- * earlier one. The doctor repair and its undo use this.
+ * earlier one unconditionally. The doctor's repair and undo use
+ * {@link compareAndSetBranchTask} instead, which never overwrites.
  *
  * @param gitRoot - Any directory of the repository.
  * @param branch - Branch name.
@@ -93,6 +96,72 @@ export function setBranchTask(gitRoot: string, branch: string, taskId: string | 
   if (taskId === null) return gitSilent(['config', '--unset-all', key], gitRoot);
   if (!TASK_ID.test(taskId)) return false;
   return gitSilent(['config', key, taskId], gitRoot);
+}
+
+/** Every value recorded for `branch.<branch>.cleoTask` (a multi-valued key lists each). */
+function taskValues(gitRoot: string, branch: string): string[] {
+  try {
+    const out = String(
+      execGitSync(['config', '--get-all', `branch.${branch}.${BRANCH_TASK_CONFIG_KEY}`], {
+        cwd: gitRoot,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 30_000,
+      }),
+    );
+    return out.split('\n').filter((v) => v !== '');
+  } catch {
+    return []; // exit 1: none recorded
+  }
+}
+
+/**
+ * Change the task binding of `branch` from `expected` to `next` only if it
+ * still holds `expected` (null: no binding). Each git call is conditional and
+ * runs under git's `config.lock`, so a binding written by someone else is never
+ * overwritten: `expected` is removed with `git config --unset --fixed-value`
+ * (which removes nothing unless the value equals it), `next` is added with
+ * `--add`, and the result is read back. If anything but `next` alone is
+ * recorded, the line this call added is withdrawn again (`--unset
+ * --fixed-value`) and the call reports failure. (A one-call `--replace-all
+ * --fixed-value` is no compare-and-set: git appends when the value matches
+ * nothing.)
+ *
+ * @param gitRoot - Any directory of the repository.
+ * @param branch - Branch name.
+ * @param expected - The binding the change was planned against, or null for none.
+ * @param next - The binding to write, or null to remove it.
+ * @returns True when the binding was `expected` and is now `next`.
+ * @example
+ * ```ts
+ * compareAndSetBranchTask('/repo', 'fix-login', null, 'T5'); // false if someone bound it first
+ * ```
+ */
+export function compareAndSetBranchTask(
+  gitRoot: string,
+  branch: string,
+  expected: string | null,
+  next: string | null,
+): boolean {
+  if (expected !== null && !TASK_ID.test(expected)) return false;
+  if (next !== null && !TASK_ID.test(next)) return false;
+  const key = `branch.${branch}.${BRANCH_TASK_CONFIG_KEY}`;
+  const holds = (value: string | null): boolean => {
+    const values = taskValues(gitRoot, branch);
+    return value === null ? values.length === 0 : values.length === 1 && values[0] === value;
+  };
+  if (expected === next) return holds(next);
+  if (
+    expected !== null &&
+    !gitSilent(['config', '--unset', '--fixed-value', key, expected], gitRoot)
+  )
+    return false; // the binding is not `expected` (or is several values)
+  if (next === null) return holds(null);
+  if (!gitSilent(['config', '--add', key, next], gitRoot)) return false;
+  if (holds(next)) return true;
+  // Another binding was there (or landed between the two locked calls): withdraw ours.
+  gitSilent(['config', '--unset', '--fixed-value', key, next], gitRoot);
+  return false;
 }
 
 /**

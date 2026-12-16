@@ -121,8 +121,10 @@ A branch is bound to its task when it is created (T14995): `createWorktree`,
 task/T####-*`) set `git config branch.<name>.cleoTask` (hooks add `cleoSession` from
 `CLEO_SESSION_ID`); a branch made by plain `git branch` is bound by commit-msg on its first
 commit. An existing binding is never overwritten and git carries it across `git branch -m`.
-commit-msg writes the current binding as a `Cleo-Task:` trailer on every commit, merges,
-reverts and fixups included (a revert or fixup that already has one keeps it).
+commit-msg writes the current binding as a `Cleo-Task:` trailer on every commit git runs
+it for, merges, reverts and fixups included (a revert or fixup that already has one keeps it).
+Commits git makes without the hook (`git revert --no-edit`, `--no-verify`, some cherry-picks)
+are attributed at read time from the branch binding (`derived-attribution`), never unbound.
 `cleo doctor bindings` reports drift (renamed or reused branches, counted from both the
 trailer and the subject; retargeted PRs; `Closes:` on an epic or closed task; unbound
 branches, PRs and worktrees; worktree directories naming another task; tasks with several
@@ -131,6 +133,8 @@ head is in this repository, never a fork's same-name ref. A branch with no task 
 names one is bound from the PR at read time; `cleo doctor bindings --apply` records it and
 the other unambiguous bindings compare-and-set (a binding changed since the plan is skipped
 as stale), each with an undo that restores the prior value only while the repair stands.
+Each write is a conditional git call under git's config lock (`--unset --fixed-value` of the
+expected value, `--add` of the new one), read back and withdrawn if it lost a race.
 The pre-merge `cleo/merge-close` status fails a `Closes:` line naming an epic or an
 already-closed task.
 

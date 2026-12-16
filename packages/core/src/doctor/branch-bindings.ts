@@ -47,6 +47,8 @@ export interface SnapshotBranch {
   boundSession: string | null;
   /** The task each of its own commits (not on the base) names, newest first. */
   commitTasks: string[];
+  /** How many of its own commits carry no `Cleo-Task:` trailer (git ran no commit-msg hook for them). */
+  untrailered?: number;
 }
 
 /** One open PR. */
@@ -112,9 +114,12 @@ function shq(word: string): string {
 }
 
 /**
- * The repair that sets `branch`'s binding from `from` to `to`. Its undo is
- * guarded: it restores `from` only while the binding is still `to`, so a
- * binding written after the repair is never clobbered.
+ * The repair that sets `branch`'s binding from `from` to `to`. Its command
+ * and undo are conditional git calls: `git config --unset --fixed-value`
+ * removes the expected value only if it is still there (else the `&&` chain
+ * stops), and `--add` writes when nothing is recorded, so neither clobbers a
+ * binding written since. {@link applyBindingRepairs} and
+ * {@link undoBindingRepair} run the same steps and verify the result.
  *
  * @param branch - Branch name.
  * @param from - The binding the repair was planned against (null: none).
@@ -124,7 +129,7 @@ function shq(word: string): string {
  * @example
  * ```ts
  * bindingRepair('fix-login', null, 'T5', 'PR #8').undo;
- * // [ "$(git config --get branch.fix-login.cleoTask)" = "T5" ] && git config --unset branch.fix-login.cleoTask
+ * // git config --unset --fixed-value branch.fix-login.cleoTask T5
  * ```
  */
 export function bindingRepair(
@@ -134,16 +139,14 @@ export function bindingRepair(
   reason: string,
 ): BindingRepair {
   const key = shq(`branch.${branch}.cleoTask`);
-  const guard = `[ "$(git config --get ${key})" = "${to}" ] &&`;
-  return {
-    branch,
-    from,
-    to,
-    reason,
-    command: `git config ${key} ${to}`,
-    undo:
-      from === null ? `${guard} git config --unset ${key}` : `${guard} git config ${key} ${from}`,
-  };
+  const change = (expected: string | null, next: string | null): string =>
+    [
+      expected === null ? null : `git config --unset --fixed-value ${key} ${expected}`,
+      next === null ? null : `git config --add ${key} ${next}`,
+    ]
+      .filter((step): step is string => step !== null)
+      .join(' && ');
+  return { branch, from, to, reason, command: change(from, to), undo: change(to, from) };
 }
 
 /** The distinct values of a list, in first-seen order. */
@@ -218,6 +221,15 @@ function judgeBranch(branch: SnapshotBranch, prs: readonly SnapshotPr[]): Bindin
       subject,
       taskIds: distinct([...(owner ? [owner] : []), ...committed]),
       message: `${subject}${owner ? ` (bound to ${owner})` : ''} carries commits for ${foreign.join(', ')}: reused for another task.`,
+    });
+  const untrailered = branch.untrailered ?? 0;
+  if (owner !== null && untrailered > 0)
+    out.push({
+      kind: 'derived-attribution',
+      severity: 'info',
+      subject,
+      taskIds: [owner],
+      message: `${untrailered} commit(s) on ${subject} carry no Cleo-Task trailer (git ran no commit-msg hook: revert --no-edit, --no-verify, cherry-pick); attributed to ${owner} from the branch binding.`,
     });
   return out;
 }
@@ -490,18 +502,6 @@ export function commitTasksFromLog(out: string): string[] {
   });
 }
 
-/** The tasks the commits on `branch` but not on `base` name ({@link commitTasksFromLog}). */
-function commitTasksOf(root: string, base: string, branch: string): string[] {
-  const out = git(root, [
-    'log',
-    '--no-merges',
-    '--max-count=200',
-    '--format=%(trailers:key=Cleo-Task,valueonly,separator=%x2C)%x1f%s%x1e',
-    `${base}..refs/heads/${branch}`,
-  ]);
-  return out ? commitTasksFromLog(out) : [];
-}
-
 /** Local branches with their bindings and commit tasks. */
 async function readBranches(root: string): Promise<SnapshotBranch[]> {
   const { readBranchBindings } = await import('@cleocode/worktree/branch-binding.js');
@@ -512,12 +512,16 @@ async function readBranches(root: string): Promise<SnapshotBranch[]> {
   const names = (git(root, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']) ?? '')
     .split('\n')
     .filter((n) => n !== '' && n !== defaultName && !/^(cleo|release)\//.test(n));
-  return names.map((name) => ({
-    name,
-    boundTask: bindings.get(name)?.task ?? null,
-    boundSession: bindings.get(name)?.session ?? null,
-    commitTasks: commitTasksOf(root, base, name),
-  }));
+  return names.map((name) => {
+    const commits = readBranchCommits(root, base, name);
+    return {
+      name,
+      boundTask: bindings.get(name)?.task ?? null,
+      boundSession: bindings.get(name)?.session ?? null,
+      commitTasks: commits.tasks,
+      untrailered: commits.untrailered,
+    };
+  });
 }
 
 /** How many open PRs one read asks `gh` for; a full page is reported as truncated. */
@@ -759,8 +763,9 @@ export async function auditBranchBindings(
 
 /**
  * Apply repairs compare-and-set: each one is written only while the branch's
- * binding still equals the `from` it was planned against. A binding changed
- * since the plan is left alone and the repair is returned as stale.
+ * binding still equals the `from` it was planned against, in conditional git
+ * calls under git's config lock ({@link compareAndSetBranchTask}). A binding
+ * changed since the plan is left alone and the repair is returned as stale.
  *
  * @param root - Any directory of the repository.
  * @param repairs - The planned repairs.
@@ -774,13 +779,64 @@ export async function applyBindingRepairs(
   root: string,
   repairs: readonly BindingRepair[],
 ): Promise<{ applied: BindingRepair[]; stale: BindingRepair[] }> {
-  const { readBranchBinding, setBranchTask } = await import('@cleocode/worktree/branch-binding.js');
+  const { compareAndSetBranchTask } = await import('@cleocode/worktree/branch-binding.js');
   const applied: BindingRepair[] = [];
   const stale: BindingRepair[] = [];
-  for (const repair of repairs) {
-    if (readBranchBinding(root, repair.branch).task !== repair.from) stale.push(repair);
-    else if (setBranchTask(root, repair.branch, repair.to)) applied.push(repair);
-    else stale.push(repair);
-  }
+  for (const repair of repairs)
+    (compareAndSetBranchTask(root, repair.branch, repair.from, repair.to) ? applied : stale).push(
+      repair,
+    );
   return { applied, stale };
+}
+
+/**
+ * Undo an applied repair compare-and-set: restore its `from` only while the
+ * binding is still the `to` it wrote. A binding changed since is left intact.
+ *
+ * @param root - Any directory of the repository.
+ * @param repair - A repair {@link applyBindingRepairs} applied.
+ * @returns True when the binding was `to` and is now `from` again.
+ * @example
+ * ```ts
+ * await undoBindingRepair('/repo', applied[0]);
+ * ```
+ */
+export async function undoBindingRepair(root: string, repair: BindingRepair): Promise<boolean> {
+  const { compareAndSetBranchTask } = await import('@cleocode/worktree/branch-binding.js');
+  return compareAndSetBranchTask(root, repair.branch, repair.to, repair.from);
+}
+
+/**
+ * The tasks the commits on `branch` but not on `base` name, and how many carry
+ * no `Cleo-Task:` trailer. Git runs no commit-msg hook for some commits
+ * (`git revert --no-edit`, `--no-verify`, some cherry-picks), so those are
+ * attributed at read time from the branch binding rather than counted unbound.
+ *
+ * @param root - Any directory of the repository.
+ * @param base - The base ref.
+ * @param branch - Local branch name.
+ * @returns Task ids in log order ({@link commitTasksFromLog}) and the trailer-less count.
+ * @example
+ * ```ts
+ * readBranchCommits('/repo', 'main', 'task/T42-x'); // { tasks: ['T42'], untrailered: 1 }
+ * ```
+ */
+export function readBranchCommits(
+  root: string,
+  base: string,
+  branch: string,
+): { tasks: string[]; untrailered: number } {
+  const out = git(root, [
+    'log',
+    '--no-merges',
+    '--max-count=200',
+    '--format=%(trailers:key=Cleo-Task,valueonly,separator=%x2C)%x1f%s%x1e',
+    `${base}..refs/heads/${branch}`,
+  ]);
+  if (!out) return { tasks: [], untrailered: 0 };
+  const records = out.split('\x1e').filter((record) => record.trim() !== '');
+  return {
+    tasks: commitTasksFromLog(out),
+    untrailered: records.filter((record) => (record.trim().split('\x1f')[0] ?? '') === '').length,
+  };
 }

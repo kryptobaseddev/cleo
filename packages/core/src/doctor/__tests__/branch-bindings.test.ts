@@ -7,10 +7,11 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { installCleoHooks } from '../../git/hooks-install.js';
 import {
   applyBindingRepairs,
   type BindingSnapshot,
@@ -18,9 +19,11 @@ import {
   commitTasksFromLog,
   judgeBindings,
   parsePrList,
+  readBranchCommits,
   type SnapshotBranch,
   type SnapshotPr,
   type SnapshotTask,
+  undoBindingRepair,
 } from '../branch-bindings.js';
 
 function branch(
@@ -66,7 +69,7 @@ describe('judgeBindings (T14995)', () => {
       taskIds: ['T1', 'T2'],
     });
     expect(report.findings[0]?.options).toEqual([
-      'git config branch.task/T2-other.cleoTask T2',
+      'git config --unset --fixed-value branch.task/T2-other.cleoTask T1 && git config --add branch.task/T2-other.cleoTask T2',
       'git branch -m task/T2-other task/T1',
     ]);
     expect(report.repairs).toEqual([]);
@@ -110,8 +113,8 @@ describe('judgeBindings (T14995)', () => {
         from: null,
         to: 'T5',
         reason: 'the Closes:/Refs: line of PR #8',
-        command: 'git config branch.fix-login.cleoTask T5',
-        undo: '[ "$(git config --get branch.fix-login.cleoTask)" = "T5" ] && git config --unset branch.fix-login.cleoTask',
+        command: 'git config --add branch.fix-login.cleoTask T5',
+        undo: 'git config --unset --fixed-value branch.fix-login.cleoTask T5',
       },
     ]);
   });
@@ -119,7 +122,7 @@ describe('judgeBindings (T14995)', () => {
   it('a task branch whose binding was never recorded gets a repair from its name', () => {
     const report = judgeBindings(snapshot({ branches: [branch('task/T6-y', null, ['T6'])] }));
     expect(report.findings[0]).toMatchObject({ kind: 'unrecorded-binding', severity: 'info' });
-    expect(report.repairs[0]?.command).toBe('git config branch.task/T6-y.cleoTask T6');
+    expect(report.repairs[0]?.command).toBe('git config --add branch.task/T6-y.cleoTask T6');
   });
 
   it('flags a Closes: line naming an epic or an already-closed task', () => {
@@ -336,13 +339,28 @@ describe('applyBindingRepairs (T14995, review item 1)', () => {
 
   afterEach(() => rmSync(repo, { recursive: true, force: true }));
 
-  it('never overwrites a binding written after the plan', async () => {
+  it('never overwrites a binding written after the plan, and its undo leaves it intact', async () => {
     const repair = bindingRepair('x', null, 'T5', 'test');
     git('config', 'branch.x.cleoTask', 'T9');
     const result = await applyBindingRepairs(repo, [repair]);
     expect(result.applied).toEqual([]);
     expect(result.stale).toEqual([repair]);
-    expect(config()).toBe('T9');
+    expect(git('config', '--get-all', 'branch.x.cleoTask')).toBe('T9');
+    expect(await undoBindingRepair(repo, repair)).toBe(false);
+    sh(repair.undo);
+    expect(git('config', '--get-all', 'branch.x.cleoTask')).toBe('T9');
+    const rebind = bindingRepair('x', 'T1', 'T5', 'test');
+    expect((await applyBindingRepairs(repo, [rebind])).stale).toEqual([rebind]);
+    expect(await undoBindingRepair(repo, rebind)).toBe(false);
+    sh(rebind.undo);
+    expect(git('config', '--get-all', 'branch.x.cleoTask')).toBe('T9');
+  });
+
+  it('undoes an applied repair through compare-and-set', async () => {
+    const repair = bindingRepair('x', null, 'T5', 'test');
+    await applyBindingRepairs(repo, [repair]);
+    expect(await undoBindingRepair(repo, repair)).toBe(true);
+    expect(config()).toBe('');
   });
 
   it('applies a planned repair, and its undo restores the prior value only while the repair stands', async () => {
@@ -360,5 +378,63 @@ describe('applyBindingRepairs (T14995, review item 1)', () => {
     git('config', 'branch.x.cleoTask', 'T5');
     sh(fresh.undo);
     expect(config()).toBe('');
+  });
+});
+
+describe('commits that bypass commit-msg (T14995 AC2)', () => {
+  let repo: string;
+  const env = {
+    ...process.env,
+    CLEO_BIN: join(tmpdir(), 'no-cleo-here'),
+    CLEO_NEXUS_AUTO_REINDEX: 'off',
+    CLEO_SESSION_ID: 'ses_ac2',
+  };
+  const git = (...args: string[]): string =>
+    execFileSync('git', args, { cwd: repo, env, encoding: 'utf-8' }).trim();
+
+  beforeEach(async () => {
+    repo = mkdtempSync(join(tmpdir(), 'cleo-binding-revert-'));
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.email', 't@cleo.dev');
+    git('config', 'user.name', 't');
+    git('config', 'commit.gpgsign', 'false');
+    git('commit', '-q', '--allow-empty', '--no-verify', '-m', 'T1: root');
+    await installCleoHooks(repo, {
+      templatesDir: resolve(__dirname, '..', '..', '..', 'templates', 'git-hooks'),
+    });
+  });
+
+  afterEach(() => rmSync(repo, { recursive: true, force: true }));
+
+  it('a real git revert --no-edit has no trailer and is attributed from the binding', () => {
+    git('checkout', '-q', '-b', 'task/T42-x');
+    writeFileSync(join(repo, 'a.txt'), 'a\n');
+    git('add', 'a.txt');
+    git('commit', '-q', '-m', 'feat(T42): add a');
+    expect(git('log', '-1', '--format=%(trailers:key=Cleo-Task,valueonly)')).toBe('T42');
+    git('revert', '--no-edit', 'HEAD');
+    // git's sequencer commits a --no-edit revert without running commit-msg
+    expect(git('log', '-1', '--format=%s')).toMatch(/^Revert "feat\(T42\): add a"$/);
+    expect(git('log', '-1', '--format=%(trailers:key=Cleo-Task,valueonly)')).toBe('');
+
+    const commits = readBranchCommits(repo, 'main', 'task/T42-x');
+    expect(commits).toEqual({ tasks: ['T42', 'T42'], untrailered: 1 });
+    const report = judgeBindings(
+      snapshot({
+        branches: [
+          {
+            name: 'task/T42-x',
+            boundTask: git('config', '--get', 'branch.task/T42-x.cleoTask'),
+            boundSession: null,
+            commitTasks: commits.tasks,
+            untrailered: commits.untrailered,
+          },
+        ],
+      }),
+    );
+    expect(report.findings.map((f) => [f.kind, f.severity, f.taskIds])).toEqual([
+      ['derived-attribution', 'info', ['T42']],
+    ]);
+    expect(report.counts.unbound).toBe(0);
   });
 });
