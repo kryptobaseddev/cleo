@@ -17,6 +17,9 @@ installs a second copy, and `--dry-run` prints the plan.
 
 `cleo doctor` (and `cleo doctor agentmbx`) reports the install against the
 range and embeds the `agentmbx.doctor/v1` document as reported. It never edits
-mailbox state and only displays a check's `fix_command`. An agentmbx older than
-0.5.67 has neither JSON contract and is reported as needing an upgrade.
+mailbox state and only displays a check's `fix_command`, and an exit with no
+document is an error. An agentmbx older than 0.5.67 has neither JSON contract:
+CLEO reads its `--version` and finds the install from the realpath of the
+agentmbx command (npm prefix, mise shim, the setup launcher, single binary or
+git checkout), so an npm install below the range is still upgraded in place.
 Uninstalling cleo leaves the agentmbx store, keys and registrations in place.

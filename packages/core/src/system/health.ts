@@ -1175,11 +1175,9 @@ export async function checkAgentMbxHost(runner?: MbxRunner): Promise<DoctorCheck
       : report === null
         ? `; ${doctor.ok ? '' : doctor.warning}`
         : `; agentmbx doctor: ${report.status}${failing.length > 0 ? ` (${failing.map((c) => `${c.id}${c.subject ? `:${c.subject}` : ''}`).join(', ')})` : ''}`;
-  const warn =
-    needsUpgrade ||
-    second !== '' ||
-    (report !== null && report.status !== 'ok') ||
-    (doctor !== null && report === null);
+  // An exit with no agentmbx.doctor/v1 document is an error, never a warning.
+  const noDocument = doctor !== null && report === null;
+  const warn = needsUpgrade || second !== '' || (report !== null && report.status !== 'ok');
   const fix = needsUpgrade
     ? plan.action === 'upgrade'
       ? 'cleo upgrade agentmbx'
@@ -1187,10 +1185,10 @@ export async function checkAgentMbxHost(runner?: MbxRunner): Promise<DoctorCheck
     : failing.find((c) => c.fix !== undefined)?.fix;
   return {
     check: 'agentmbx',
-    status: warn ? 'warning' : 'ok',
+    status: noDocument ? 'error' : warn ? 'warning' : 'ok',
     message: `${plan.reason}${second}${doctorLine}`,
     details: { plan, agentmbxDoctor: report },
-    ...(warn && fix !== undefined ? { fix } : {}),
+    ...((warn || noDocument) && fix !== undefined ? { fix } : {}),
   };
 }
 

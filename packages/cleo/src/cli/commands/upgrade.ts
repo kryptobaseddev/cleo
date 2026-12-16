@@ -146,7 +146,8 @@ const workflowsSubcommand = defineCommand({
  * then reads `agentmbx doctor --json`; below the range an npm install is
  * upgraded in place first. It never installs a second copy and never removes
  * the agentmbx store, keys or registrations. `--dry-run` prints the plan.
- * Exits 1 when a step failed or the install needs a manual upgrade.
+ * Exits 1 when a step failed or the install needs a manual upgrade; an
+ * install above the range is left alone and exits 0.
  *
  * @task T14980
  */

@@ -16,8 +16,10 @@
  * @task T14980
  */
 
-import { dirname } from 'node:path';
-import { type MbxRunner, mbxVersionAtLeast, runnerOf } from './agentmbx.js';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, delimiter, dirname, join } from 'node:path';
+import { type MbxRunner, mbxVersionAtLeast, resolveAgentMbxBin, runnerOf } from './agentmbx.js';
 
 /**
  * npm range of agentmbx that CLEO is tested against. CLEO adopts the host's
@@ -60,11 +62,28 @@ export interface AgentMbxHostVersion {
   otherInstalls: { path: string; version: string | null }[];
 }
 
+/** How an install without `version --json` was made, read from its path; `mise` is a mise shim. */
+export type AgentMbxLocatedKind = AgentMbxInstallKind | 'mise';
+
+/** The install the agentmbx command runs, found from its realpath (no process is spawned). */
+export interface AgentMbxInstallLocation {
+  /** Realpath of the entry it runs, or `null` when it was not found. */
+  bin: string | null;
+  /** How it was installed, or `null` when unknown. */
+  installKind: AgentMbxLocatedKind | null;
+}
+
 /** What {@link probeAgentMbxHost} found. */
 export type AgentMbxHostProbe =
   | { state: 'absent' }
   /** Installed, but without `version --json` (older than {@link AGENTMBX_TESTED_MIN}) or it gave no document. */
-  | { state: 'no-contract'; version: string | null; warning: string }
+  | {
+      state: 'no-contract';
+      version: string | null;
+      warning: string;
+      /** The install, located from the realpath of {@link resolveAgentMbxBin}. */
+      location: AgentMbxInstallLocation;
+    }
   | { state: 'found'; host: AgentMbxHostVersion };
 
 /** A record parsed from JSON, or `null`. */
@@ -115,15 +134,102 @@ export function parseAgentMbxVersion(stdout: string): AgentMbxHostVersion | null
   };
 }
 
+/** File reads {@link locateAgentMbxInstall} makes. Injected in tests. */
+export interface AgentMbxLocateIo {
+  /** True when the path exists. */
+  exists: (path: string) => boolean;
+  /** The path with every symlink resolved; throws when it does not exist. */
+  realpath: (path: string) => string;
+  /** A small text file's contents. */
+  read: (path: string) => string;
+}
+
+const realLocateIo: AgentMbxLocateIo = {
+  exists: existsSync,
+  realpath: (p) => realpathSync(p),
+  read: (p) => readFileSync(p, 'utf8'),
+};
+
+/** How an entry was installed, from its realpath. */
+function kindOfEntry(real: string): AgentMbxLocatedKind {
+  const norm = real.replace(/\\/g, '/');
+  if (npmPrefixOfBin(norm) !== null) return 'npm';
+  if (/^mise(\.exe)?$/.test(basename(norm)) || norm.includes('/mise/shims/')) return 'mise';
+  if (norm.endsWith('/bin/agentmbx.js')) return 'dev';
+  return 'sea';
+}
+
+/**
+ * Locate the install the agentmbx command runs, for an install too old to
+ * report itself through `version --json`. It takes {@link resolveAgentMbxBin}
+ * (searching PATH for a bare `agentmbx`), resolves symlinks, and reads the
+ * `agentmbx setup` launcher's `AGENTMBX_SEA`/`AGENTMBX_ENTRY` lines when the
+ * command is that launcher. A global npm install resolves to
+ * `<prefix>/lib/node_modules/agentmbx/...`, a mise shim to the mise binary,
+ * a git checkout to `bin/agentmbx.js`, and anything else is a single binary.
+ * Reads files only; never spawns.
+ *
+ * @param env - Environment (process.env).
+ * @param io - File reads (tests).
+ * @param home - Home directory (os.homedir()).
+ * @returns The install; `bin: null` when the command is not found.
+ */
+export function locateAgentMbxInstall(
+  env: NodeJS.ProcessEnv = process.env,
+  io: AgentMbxLocateIo = realLocateIo,
+  home: string = homedir(),
+): AgentMbxInstallLocation {
+  const launcher = join(home, '.local', 'share', 'agentmbx', 'bin', 'agentmbx');
+  const cmd = resolveAgentMbxBin(env, io.exists, home);
+  let path: string | null = cmd;
+  if (!/[\\/]/.test(cmd)) {
+    const names = process.platform === 'win32' ? [`${cmd}.cmd`, `${cmd}.exe`, cmd] : [cmd];
+    path = null;
+    for (const dir of (env['PATH'] ?? '').split(delimiter).filter((d) => d.length > 0)) {
+      const hit = names.map((n) => join(dir, n)).find((p) => io.exists(p));
+      if (hit !== undefined) {
+        path = hit;
+        break;
+      }
+    }
+  }
+  if (path === null) return { bin: null, installKind: null };
+  if (path === launcher) {
+    try {
+      const text = io.read(launcher);
+      const line = (key: string): string | null =>
+        new RegExp(`^${key}='([^']*)'`, 'm').exec(text)?.[1] || null;
+      const sea = line('AGENTMBX_SEA');
+      if (sea !== null) return { bin: sea, installKind: 'sea' };
+      const entry = line('AGENTMBX_ENTRY');
+      if (entry !== null) path = entry;
+    } catch {
+      return { bin: launcher, installKind: null };
+    }
+  }
+  let real: string;
+  try {
+    real = io.realpath(path);
+  } catch {
+    return { bin: path, installKind: null };
+  }
+  return { bin: real, installKind: kindOfEntry(real) };
+}
+
 /**
  * Find the host's agentmbx through `agentmbx version --json`. An older
  * install refuses the flag (a usage error with nothing on stdout), so its
- * version is read from `agentmbx --version` instead. Read-only.
+ * version is read from `agentmbx --version` and its install from the
+ * realpath of the command ({@link locateAgentMbxInstall}). Read-only.
  *
  * @param runner - Process runner (default the real CLI; absent when `CLEO_AGENTMBX_DISABLE=1`).
+ * @param locate - Install locator for an install without `version --json` (tests).
  * @returns What was found; never throws.
  */
-export async function probeAgentMbxHost(runner?: MbxRunner): Promise<AgentMbxHostProbe> {
+export async function probeAgentMbxHost(
+  runner?: MbxRunner,
+  locate: () => AgentMbxInstallLocation = () => locateAgentMbxInstall(),
+): Promise<AgentMbxHostProbe> {
   const run = runnerOf(runner);
   const r = await run(['version', '--json'], { timeoutMs: AGENTMBX_VERSION_TIMEOUT_MS });
   if (r.missing) return { state: 'absent' };
@@ -131,10 +237,17 @@ export async function probeAgentMbxHost(runner?: MbxRunner): Promise<AgentMbxHos
   if (host !== null) return { state: 'found', host };
   const plain = await run(['--version'], { timeoutMs: AGENTMBX_VERSION_TIMEOUT_MS });
   const version = /([0-9]+\.[0-9]+\.[0-9]+)/.exec(plain.stdout)?.[1] ?? null;
+  let location: AgentMbxInstallLocation;
+  try {
+    location = locate();
+  } catch {
+    location = { bin: null, installKind: null };
+  }
   return {
     state: 'no-contract',
     version,
     warning: `agentmbx ${version ?? '(version unknown)'} has no version --json (exit ${r.exitCode ?? 'killed'}); upgrade agentmbx to >=${AGENTMBX_TESTED_MIN}`,
+    location,
   };
 }
 
@@ -191,6 +304,42 @@ const SETUP_STEPS: string[][] = [
   ['agentmbx', 'doctor', '--json'],
 ];
 
+/** The plan for an install below the tested range: upgrade an npm install in place, else say how. */
+function belowRangePlan(
+  version: string,
+  kind: AgentMbxLocatedKind | null,
+  bin: string | null,
+  secondInstalls: string[],
+): AgentMbxAdoptionPlan {
+  const base = { version, secondInstalls };
+  const prefix = kind === 'npm' && bin !== null ? npmPrefixOfBin(bin) : null;
+  if (prefix === null) {
+    const how =
+      kind === 'sea'
+        ? 're-run the AgentMBX install script'
+        : kind === 'dev'
+          ? `update the git checkout at ${bin ?? '(unknown path)'} and rebuild it`
+          : kind === 'mise'
+            ? 'it runs through a mise shim: upgrade it with mise'
+            : 'upgrade it where it was installed';
+    return {
+      ...base,
+      action: 'upgrade-manually',
+      reason: `agentmbx ${version} is below ${AGENTMBX_TESTED_RANGE}; ${how}`,
+      steps: [],
+    };
+  }
+  return {
+    ...base,
+    action: 'upgrade',
+    reason: `agentmbx ${version} is below ${AGENTMBX_TESTED_RANGE}; upgrading the npm install under ${prefix} in place`,
+    steps: [
+      ['npm', 'install', '-g', '--prefix', prefix, `agentmbx@${AGENTMBX_TESTED_RANGE}`],
+      ...SETUP_STEPS.map((s) => [...s]),
+    ],
+  };
+}
+
 /**
  * Decide what CLEO does with the host's install (ADR-100 section 2.2). It
  * adopts an install in range, upgrades an npm install below range in place
@@ -211,6 +360,10 @@ export function planAgentMbxAdoption(probe: AgentMbxHostProbe): AgentMbxAdoption
     };
   }
   if (probe.state === 'no-contract') {
+    // Every release below the tested minimum lacks `version --json`: its kind comes from its path.
+    if (probe.version !== null && !mbxVersionAtLeast(probe.version, AGENTMBX_TESTED_MIN)) {
+      return belowRangePlan(probe.version, probe.location.installKind, probe.location.bin, []);
+    }
     return {
       action: 'upgrade-manually',
       version: probe.version,
@@ -238,30 +391,7 @@ export function planAgentMbxAdoption(probe: AgentMbxHostProbe): AgentMbxAdoption
       steps: SETUP_STEPS.map((s) => [...s]),
     };
   }
-  const prefix = host.installKind === 'npm' && host.bin !== null ? npmPrefixOfBin(host.bin) : null;
-  if (prefix === null) {
-    const how =
-      host.installKind === 'sea'
-        ? 're-run the AgentMBX install script'
-        : host.installKind === 'dev'
-          ? `update the git checkout at ${host.bin ?? '(unknown path)'} and rebuild it`
-          : 'upgrade it where it was installed';
-    return {
-      ...base,
-      action: 'upgrade-manually',
-      reason: `agentmbx ${host.version} is below ${AGENTMBX_TESTED_RANGE}; ${how}`,
-      steps: [],
-    };
-  }
-  return {
-    ...base,
-    action: 'upgrade',
-    reason: `agentmbx ${host.version} is below ${AGENTMBX_TESTED_RANGE}; upgrading the npm install under ${prefix} in place`,
-    steps: [
-      ['npm', 'install', '-g', '--prefix', prefix, `agentmbx@${AGENTMBX_TESTED_RANGE}`],
-      ...SETUP_STEPS.map((s) => [...s]),
-    ],
-  };
+  return belowRangePlan(host.version, host.installKind, host.bin, secondInstalls);
 }
 
 /** One check of `agentmbx.doctor/v1`, as reported. */
@@ -405,7 +535,7 @@ export interface AgentMbxAdoptionResult {
   versionAfter: string | null;
   /** The `agentmbx doctor --json` document after setup, as reported. */
   doctor: AgentMbxDoctorReport | null;
-  /** True when every planned step succeeded (a doctor `warn`/`fail` exit still counts: its document is the answer). */
+  /** True when every planned step succeeded (a doctor `warn`/`fail` exit still counts: its document is the answer), or the install is above the tested range and left alone. */
   ok: boolean;
 }
 
@@ -415,22 +545,27 @@ export interface AgentMbxAdoptionResult {
  * `agentmbx doctor --json`. Never installs a second copy, never uninstalls,
  * and never runs a doctor check's `fix_command`.
  *
- * @param opts - `dryRun` computes the plan only; runners are injected in tests.
+ * @param opts - `dryRun` computes the plan only; runners and the locator are injected in tests.
  * @returns What it did; never throws.
  */
 export async function adoptHostAgentMbx(
-  opts: { dryRun?: boolean; runner?: MbxRunner; stepRunner?: HostStepRunner } = {},
+  opts: {
+    dryRun?: boolean;
+    runner?: MbxRunner;
+    stepRunner?: HostStepRunner;
+    locate?: () => AgentMbxInstallLocation;
+  } = {},
 ): Promise<AgentMbxAdoptionResult> {
   const runner = runnerOf(opts.runner);
   const stepRunner = opts.stepRunner ?? runHostStep;
-  const plan = planAgentMbxAdoption(await probeAgentMbxHost(runner));
+  const plan = planAgentMbxAdoption(await probeAgentMbxHost(runner, opts.locate));
   const result: AgentMbxAdoptionResult = {
     plan,
     dryRun: opts.dryRun === true,
     ran: [],
     versionAfter: plan.version,
     doctor: null,
-    ok: plan.steps.length > 0,
+    ok: plan.steps.length > 0 || plan.action === 'above-range',
   };
   if (result.dryRun || plan.steps.length === 0) return result;
   for (const argv of plan.steps) {
@@ -460,7 +595,7 @@ export async function adoptHostAgentMbx(
       return result;
     }
     if (argv[0] === 'npm') {
-      const after = await probeAgentMbxHost(runner);
+      const after = await probeAgentMbxHost(runner, opts.locate);
       result.versionAfter = after.state === 'found' ? after.host.version : null;
       if (
         result.versionAfter === null ||
