@@ -124,7 +124,7 @@ cleo orchestrate next <epic_id>
 |------|----------|---------|----------|
 | 64 | EXIT_AUTONOMOUS_BOUNDARY | HITL gate reached | Wait for human decision |
 | 65 | EXIT_HANDOFF_REQUIRED | Must stop (context limit) | Stop at a commit; no handoff doc (`cleo resume` derives intent) |
-| 66 | EXIT_RESUME_FAILED | Resume failed | Verify session/handoff state |
+| 66 | EXIT_RESUME_FAILED | Resume failed | Run `cleo resume` and check its warnings |
 | 67 | EXIT_CONCURRENT_SESSION | Scope conflict | Wait or use different scope |
 
 ## Scope Boundaries
@@ -148,8 +148,9 @@ cleo orchestrate next <epic_id>
 - New epic creation
 - Git push to main/master
 
-## Manifest Entry for Handoff
+## Stopping Mid-Epic
 
-```json
-{"type":"session_handoff","timestamp":"2026-01-27T14:30:00Z","session_id":"session_20260127_143000_abc123","epic_id":"T1575","stop_reason":"context_limit","progress":{"completed_tasks":["T1576","T1577"],"current_wave":2,"waves_remaining":3},"resume":{"command":"cleo session resume session_20260127_143000_abc123","next_tasks":["T1579","T1580"],"blockers":[]},"context_snapshot":{"usage_percent":78,"tokens_remaining":22000},"agent_type":"handoff"}
-```
+No `session_handoff` manifest entry is written (D11268, T14997). Stop at a
+commit, record anything the work itself does not show with
+`cleo update T#### --note "<what next, why>"`, and the next agent runs
+`cleo resume`.
