@@ -286,6 +286,8 @@ export const doctorCommand = defineCommand({
     system: doctorSystemCommand,
     // T13124 — the heavy-command hook per agent harness in use (+ --fix installs it)
     'goal-runtime': doctorGoalRuntimeCommand,
+    // T14980 — the host's one AgentMBX install + agentmbx doctor --json (read-only)
+    agentmbx: async () => (await import('./doctor-agentmbx.js')).doctorAgentMbxCommand,
     'heavy-command-hook': doctorHeavyCommandHookCommand,
     hooks: doctorHooksCommand,
     // T12353 · T12716 — tracked .cleo/project.json / project-id vs project-info.json (+ --resolve migrate / re-key)

@@ -459,6 +459,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
         .doctorAcceptanceDriftCommand as CommandDef,
   },
   {
+    name: 'agentmbx',
+    description:
+      "Report the host's AgentMBX install against CLEO's tested range, with agentmbx doctor --json embedded as reported (read-only).",
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/doctor-agentmbx.js')).doctorAgentMbxCommand as CommandDef,
+  },
+  {
     name: 'credentials',
     description:
       "Report project credentials still encrypted under the legacy path-bound key (moving the project would strand them), agent registry keys that are not recoverable, and a global config.json that group or others can read (it can hold provider keys). --fix re-keys project credentials to the project's identity in place, flags unrecoverable agent keys requires_reauth, and tightens the global config to 0600. Idempotent; never deletes. Unrecoverable credentials are listed with their re-entry command.",
