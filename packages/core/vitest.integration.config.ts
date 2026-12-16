@@ -15,6 +15,8 @@
  *     Gondolin real-VM test (`CLEO_GONDOLIN_INTEGRATION=1` + KVM + QEMU).
  *   - `src/llm/transports/__tests__/*.integration.test.ts` — the live Bedrock
  *     transport (`AWS_BEDROCK_TEST_KEY` + AWS credentials).
+ *   - `src/cloud/__tests__/*.integration.test.ts` — a vault snapshot over 4 GiB
+ *     pushed and restored as a stream (needs ~5 GiB free disk) (T14977).
  *
  * The store suites that lived here need no network: the passing ones run in
  * the unit suite as `*-int.test.ts`; the ones that fail on main keep their
@@ -65,6 +67,7 @@ export default defineConfig({
     globalSetup: baseTestConfig.globalSetup,
     // ONLY integration tests — invert the unit-suite exclusion.
     include: [
+      'src/cloud/__tests__/*.integration.test.ts',
       'src/llm/pi/__tests__/*.integration.test.ts',
       'src/llm/transports/__tests__/*.integration.test.ts',
     ],

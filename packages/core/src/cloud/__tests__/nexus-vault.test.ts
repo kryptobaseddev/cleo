@@ -509,7 +509,7 @@ class FakeNexus {
       });
     }
     try {
-      if (url.origin === BLOB_HOST) return this.blob(method, url, init);
+      if (url.origin === BLOB_HOST) return await this.blob(method, url, init);
       this.calls.push(`${method} ${url.pathname}`);
       const token = (new Headers(init?.headers).get('authorization') ?? '').replace(/^Bearer /, '');
       const device = [...this.devices.values()].find((d) => d.token === token);
@@ -654,12 +654,13 @@ class FakeNexus {
     }
   }
 
-  private blob(method: string, url: URL, init?: RequestInit): Response {
+  private async blob(method: string, url: URL, init?: RequestInit): Promise<Response> {
     const sha = url.pathname.slice(1);
     const b = this.blobs.get(sha);
     if (!b) return new Response('missing', { status: 404 });
     if (method === 'PUT') {
-      b.bytes = Buffer.from(init?.body as Uint8Array);
+      // A snapshot uploads as a stream (T14977); read whatever body shape arrives.
+      b.bytes = Buffer.from(await new Response(init?.body).arrayBuffer());
       return new Response(null, { status: 200 });
     }
     if (!b.bytes) return new Response('missing', { status: 404 });

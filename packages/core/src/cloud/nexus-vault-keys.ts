@@ -50,7 +50,13 @@ import {
 import { nexusProjectKeysSchema, nexusUserKeysSchema } from '@cleocode/contracts/nexus-vault.js';
 import { z } from 'zod';
 import { type KeyPair, openSealed, randomKey } from './crypto.js';
-import { type FetchLike, Http, NexusError, type ResponseSchema } from './http.js';
+import {
+  type FetchLike,
+  Http,
+  NexusError,
+  progressTimeoutFetch,
+  type ResponseSchema,
+} from './http.js';
 import {
   certifiedSigners,
   createDeviceGrant,
@@ -77,8 +83,26 @@ import { redactNexusDeviceSecrets, type SealedNexusDevice } from './nexus-device
 import { ensureNexusDeviceCredential, nexusApiErrorToAccountError } from './nexus-enrol.js';
 import { NexusVaultState } from './nexus-vault-state.js';
 
-/** Timeout of a snapshot blob upload or download. */
-export const NEXUS_VAULT_BLOB_TIMEOUT_MS = 10 * 60_000;
+/**
+ * A snapshot blob upload or download aborts after this long with no bytes moving. It bounds a
+ * stall, not the transfer: a multi-GiB snapshot on a slow uplink takes as long as it needs (T14977).
+ */
+export const NEXUS_VAULT_BLOB_IDLE_TIMEOUT_MS = 2 * 60_000;
+
+/** The hard ceiling of one snapshot blob transfer, however steadily it progresses (T14977). */
+export const NEXUS_VAULT_BLOB_MAX_MS = 12 * 60 * 60_000;
+
+/**
+ * The least wait for the answer to a blob upload sent from memory (a journal segment of up to
+ * 256 MiB): its progress is invisible, so the idle timer cannot run. The old 10-minute total (T14977).
+ */
+export const NEXUS_VAULT_BLOB_OPAQUE_MIN_MS = 10 * 60_000;
+
+/**
+ * The slowest uplink a blob upload sent from memory may finish on: 64 KiB/s gives a 256 MiB segment
+ * about 68 minutes instead of the {@link NEXUS_VAULT_BLOB_OPAQUE_MIN_MS} floor (T14977).
+ */
+export const NEXUS_VAULT_BLOB_OPAQUE_MIN_BYTES_PER_SEC = 64 * 1024;
 
 /** The sealed-box context of an escrow release (must match the server, cleo-nexus T082). */
 export const escrowContext = (userId: string, deviceId: string) =>
@@ -88,8 +112,10 @@ export const escrowContext = (userId: string, deviceId: string) =>
 export interface NexusVaultOptions extends NexusCloudOptions {
   /** Vault state store (tests). */
   vaultState?: NexusVaultState;
-  /** Timeout of a blob transfer; default {@link NEXUS_VAULT_BLOB_TIMEOUT_MS}. */
-  blobTimeoutMs?: number;
+  /** Idle timeout of a blob transfer; default {@link NEXUS_VAULT_BLOB_IDLE_TIMEOUT_MS}. */
+  blobIdleTimeoutMs?: number;
+  /** Hard ceiling of a blob transfer; default {@link NEXUS_VAULT_BLOB_MAX_MS}. */
+  blobMaxMs?: number;
 }
 
 /** A read-write connection with this machine's device credential and keys. */
@@ -102,7 +128,7 @@ export interface NexusVaultConnection {
   readonly keys: { encryption: KeyPair; signing: KeyPair };
   /** The authenticated client (sends `X-Cleo-Device-Id`). For the journal. */
   readonly http: Http;
-  /** `fetch` for presigned blob transfers (long timeout, no credential). */
+  /** `fetch` for presigned blob transfers (idle timeout and hard ceiling, no credential). */
   readonly blobFetch: FetchLike;
   readonly state: NexusVaultState;
   readonly warnings: CloudWarning[];
@@ -162,7 +188,6 @@ function vaultConnectionOf(
   const base: FetchLike =
     opts.fetch ?? ((input: string, init?: RequestInit) => globalThis.fetch(input, init));
   const timeoutMs = opts.timeoutMs ?? NEXUS_CLOUD_TIMEOUT_MS;
-  const blobTimeoutMs = opts.blobTimeoutMs ?? NEXUS_VAULT_BLOB_TIMEOUT_MS;
   const http = new Http({
     baseUrl: apiUrl,
     token: bearer,
@@ -179,8 +204,12 @@ function vaultConnectionOf(
     device,
     keys: { encryption: keyPairOf(entryKeys.encryption), signing: keyPairOf(entryKeys.signing) },
     http,
-    blobFetch: (input, init) =>
-      base(input, { ...init, signal: AbortSignal.timeout(blobTimeoutMs) }),
+    blobFetch: progressTimeoutFetch(base, {
+      idleMs: opts.blobIdleTimeoutMs ?? NEXUS_VAULT_BLOB_IDLE_TIMEOUT_MS,
+      maxMs: opts.blobMaxMs ?? NEXUS_VAULT_BLOB_MAX_MS,
+      opaqueMinMs: NEXUS_VAULT_BLOB_OPAQUE_MIN_MS,
+      opaqueMinBytesPerSec: NEXUS_VAULT_BLOB_OPAQUE_MIN_BYTES_PER_SEC,
+    }),
     state: opts.vaultState ?? new NexusVaultState(),
     warnings: nexusCredentialWarnings(credentialWarnings),
     raw,
