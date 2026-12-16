@@ -25,7 +25,9 @@ agent steps, and a crash loses nothing.
   adopts the crashed session's claims and says so once
   (`W_SESSION_CONTINUED`: resumed orphan X, adopted claims A, B). Another
   harness or worktree starts fresh and adopts explicitly.
-  `CLEO_IMPLICIT_SESSION=0` turns implicit start off.
+  `CLEO_IMPLICIT_SESSION=0` turns implicit start off. An explicit
+  `cleo session start` in that terminal replaces the implicit session and
+  keeps its claims; an explicit session still blocks a second explicit start.
 - **Dangling claims.** `cleo resume` releases claims of agents offline past the
   threshold whose harness and agent are not alive (reported under
   `recovery.released`).
