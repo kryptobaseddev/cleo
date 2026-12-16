@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.17.6
+version: 3.18.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.17.6
+  version: 3.18.0
   tier: core
   install: harness
   covers:
@@ -397,6 +397,10 @@ A reviewer that is not the author records a verdict per AC on the PR head
 (`cleo review packet <pr> --task T1456`, then `cleo review verdict`). Merge on
 green `CI`; the merge sweep closes the task and records its evidence. No step
 follows the merge.
+
+`cleo resume` matches open PRs to local branches by same-repository head ref.
+Check the PR head SHA before using its review verdict. Local commits may still
+be unpushed. The Git inventory flags mismatched Closes lines separately from Refs.
 
 `cleo merge train` does the merging (dry run by default; `--execute` acts). It
 merges an open PR only on the exact head that was reviewed (pinned with
