@@ -342,6 +342,42 @@ describe('Orca AC1 routing across product worker entry points', () => {
     vi.unstubAllEnvs();
   });
 
+  it.each([
+    0, 1,
+  ])('routes explicit mailbox to tier %i prompt and record without leadWorker.v1', async (tier) => {
+    configure({ leadWorker: { v1: false } });
+    const result = await new OrchestrateHandler().mutate('spawn.execute', {
+      taskId: 'T001',
+      leadMbx: 'fixture-lead',
+      tier,
+    });
+    expect(result).toMatchObject({ success: true, data: { backend: 'orca' } });
+    const [record] = await listWorkerRecords(env.tempDir);
+    expect(record?.leadMailbox).toBe('fixture-lead');
+    expect(record?.execution?.launch.prompt).toContain(
+      tier === 0
+        ? '**Report to your lead:** `mbx_send` to `fixture-lead`'
+        : "Your lead's mailbox: `fixture-lead`",
+    );
+    expect(starts()[0]?.[3]).toBe(record?.execution?.launch.prompt);
+  });
+
+  it.each([
+    '',
+    'bad mailbox',
+    'not-held',
+    false,
+  ])('refuses an invalid or unheld destination %j before worker-start', async (leadMbx) => {
+    configure({ leadWorker: { v1: false } });
+    const result = await new OrchestrateHandler().mutate('spawn.execute', {
+      taskId: 'T001',
+      leadMbx,
+    });
+    expect(result.success).toBe(false);
+    expect(starts()).toHaveLength(0);
+    expect(await listWorkerRecords(env.tempDir)).toHaveLength(0);
+  });
+
   it('routes spawn-execute and lead-dispatched workers through one canonical preparation and persists before admitting', async () => {
     configure({
       leadWorker: { v1: true },
