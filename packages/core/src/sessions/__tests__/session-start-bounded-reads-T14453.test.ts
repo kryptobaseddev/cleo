@@ -499,3 +499,41 @@ describe('session start returns the session record unless --briefing (T15046)', 
     expect((capped.data as Record<string, unknown>)['id']).toBe(full['id']);
   });
 });
+
+describe('briefing on a large fixture store stays under the envelope cap (T15046)', () => {
+  /** UTF-8 bytes of a value's JSON. */
+  const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
+
+  it('caps the default briefing, names its full view, and the full briefing keeps every byte', async () => {
+    const accessor = await getTaskAccessor(tempDir);
+    for (let i = 0; i < ENDED_SESSIONS; i++) {
+      await accessor.upsertSingleSession(endedSession(i, true));
+    }
+    await seedTaskFixture();
+    await seedPastTheCap();
+    // The newest ended session carries a 200 KB handoff note.
+    const note = 'n'.repeat(200_000);
+    await accessor.upsertSingleSession({
+      ...endedSession(ENDED_SESSIONS, false),
+      handoffJson: JSON.stringify({ note, nextSuggested: ['T9102'] }),
+    });
+    const { computeBriefing } = await import('../briefing.js');
+
+    const briefing = await computeBriefing(tempDir, { scope: 'global' });
+    // The full view (`cleo briefing --full` skips cap and token budget) is the whole briefing.
+    expect(briefing.lastSession?.handoff.note).toBe(note);
+    expect(bytes(briefing)).toBeGreaterThan(ENVELOPE_DATA_BYTE_CAP);
+
+    const capped = capEnvelopeData(briefing, { fullView: 'cleo briefing --full' });
+    expect(capped.capped).toBe(true);
+    expect(capped.bytes).toBeLessThanOrEqual(ENVELOPE_DATA_BYTE_CAP);
+    const out = capped.data as Record<string, unknown>;
+    expect(out['_truncated']).toBe(true);
+    expect(out['_capped']).toMatchObject({
+      fullView: 'cleo briefing --full',
+      originalBytes: bytes(briefing),
+    });
+    // The cut hit the oversized handoff note, not the small sections.
+    expect((out['_capped'] as { trimmed: string[] }).trimmed).toContain('/lastSession');
+  });
+});

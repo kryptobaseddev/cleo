@@ -323,13 +323,17 @@ const statsCommand = defineCommand({
   async run() {
     // Output format is controlled by the global --json/--human flags (format-context),
     // not by a per-command --json option (the global flag is resolved pre-dispatch).
+    // T15046: a capped default names this command's own full view.
+    const _capView = 'cleo memory stats --full';
     const pResponse = await dispatchRaw('query', 'memory', 'pattern.find', {
       query: '',
       limit: 0,
+      _capView,
     });
     const lResponse = await dispatchRaw('query', 'memory', 'learning.find', {
       query: '',
       limit: 0,
+      _capView,
     });
 
     const result: Record<string, unknown> = {};

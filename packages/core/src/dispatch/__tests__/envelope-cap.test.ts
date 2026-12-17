@@ -65,6 +65,30 @@ describe('capEnvelopeData (T15046)', () => {
     expect(String(out['extra']).length).toBeLessThan(20_000);
   });
 
+  it('cuts the largest contributor first when the excess sits in a protected field', () => {
+    const titles = Array.from({ length: 5 }, (_, i) => ({ id: `T${i}`, title: 't'.repeat(300) }));
+    const data = {
+      id: 'x',
+      warnings: [{ code: 'W_HUGE', message: 'w'.repeat(50_000) }],
+      nextTasks: titles,
+    };
+    const out = capEnvelopeData(data, { fullView: FULL_VIEW }).data as Record<string, unknown>;
+    expect(bytes(out)).toBeLessThanOrEqual(ENVELOPE_DATA_BYTE_CAP);
+    // The small unprotected field could not fit the payload alone: it is kept whole.
+    expect(out['nextTasks']).toEqual(titles);
+    expect((out['_capped'] as { trimmed: string[] }).trimmed).not.toContain('/nextTasks');
+  });
+
+  it('counts every trimmed path when the listed paths are cut at 20', () => {
+    const data = Object.fromEntries(
+      Array.from({ length: 30 }, (_, i) => [`field${i}`, 'f'.repeat(1200)]),
+    );
+    const out = capEnvelopeData(data, { fullView: FULL_VIEW }).data as Record<string, unknown>;
+    const marker = out['_capped'] as { trimmed: string[]; trimmedCount: number };
+    expect(marker.trimmed).toHaveLength(20);
+    expect(marker.trimmedCount).toBeGreaterThan(20);
+  });
+
   it('wraps a non-object payload it has to cut', () => {
     const data = Array.from({ length: 5000 }, (_, i) => ({ id: `O-${i}`, title: 'x'.repeat(50) }));
     const result = capEnvelopeData(data, { fullView: 'cleo memory find q --full' });

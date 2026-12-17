@@ -78,7 +78,10 @@ export const BUDGET_POLICIES: Readonly<Record<string, BudgetPolicy>> = {
  * (`ENVELOPE_DATA_BYTE_CAP`, core `dispatch/mvi-projection`), each mapped to the
  * command that prints its full view (named in the `_capped` marker).
  *
- * `--full`, `--verbose`, `--human` and `--field` skip the cap. The cap runs
+ * `--full`, `--verbose`, `--human` and `--field` skip the cap; `--full`,
+ * `--verbose` and `--human` skip the token budget above too, so the full view
+ * named here returns the whole payload. A command reusing one of these ops
+ * names its own full view with the `_capView` param (`cleo memory stats`). The cap runs
  * after the token budget above; where that budget cannot fit a payload (the
  * oversized value sits inside a field it must keep), the cap cuts inside it
  * instead of failing the call (T15046).

@@ -85,10 +85,17 @@ function budgetExceededError(details: Record<string, unknown>): DispatchError {
  *
  * @param req - The dispatch request.
  * @param response - The successful response; its `data` is replaced when cut.
+ * @param fullViewOverride - The caller's own full-view command (`_capView`
+ *   param), for a command that reuses a capped op, e.g. `cleo memory stats`.
  */
-function applyByteCap(req: DispatchRequest, response: DispatchResponse): void {
+function applyByteCap(
+  req: DispatchRequest,
+  response: DispatchResponse,
+  fullViewOverride: string | undefined,
+): void {
   if (!isByteCapped(req)) return;
-  const fullView = ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] ?? '';
+  const fullView =
+    fullViewOverride ?? ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] ?? '';
   const { data, capped } = capEnvelopeData(response.data, { fullView });
   if (capped) response.data = data;
 }
@@ -109,6 +116,23 @@ function isByteCapped(req: DispatchRequest): boolean {
 }
 
 /**
+ * Whether the caller asked for the full view of a byte-capped op
+ * (`--full`/`--verbose`/`--human`) with no explicit `_budget`: the full view
+ * the cap marker names must deliver the whole payload, so the op's token
+ * policy is skipped too (T15046).
+ *
+ * @param req - The dispatch request.
+ * @returns True when no token policy applies to the request.
+ */
+function wantsFullView(req: DispatchRequest): boolean {
+  return (
+    ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] !== undefined &&
+    getProjectionOptOut() &&
+    req.params?.['_budget'] === undefined
+  );
+}
+
+/**
  * Create the MVI budget-enforcement middleware.
  *
  * @returns A `Middleware` that enforces {@link BUDGET_POLICIES} (plus the
@@ -121,12 +145,15 @@ export function createBudgetEnforcement(): Middleware {
     req: DispatchRequest,
     next: () => Promise<DispatchResponse>,
   ): Promise<DispatchResponse> => {
-    const policy = resolvePolicy(req);
+    const policy = wantsFullView(req) ? undefined : resolvePolicy(req);
+    const capView = req.params?.['_capView'];
+    const fullViewOverride = typeof capView === 'string' ? capView : undefined;
 
     // Strip the override tokens so domain handlers never see them.
     if (req.params) {
       if ('_budget' in req.params) delete req.params['_budget'];
       if ('_budgetMode' in req.params) delete req.params['_budgetMode'];
+      if ('_capView' in req.params) delete req.params['_capView'];
     }
 
     // Reject budgets that cannot carry even an empty envelope before a write.
@@ -164,7 +191,7 @@ export function createBudgetEnforcement(): Middleware {
     // Only enforce on successful responses with a payload.
     if (!response.success || response.data === undefined) return response;
     if (!policy) {
-      applyByteCap(req, response);
+      applyByteCap(req, response, fullViewOverride);
       return response;
     }
 
@@ -193,7 +220,7 @@ export function createBudgetEnforcement(): Middleware {
       // T15046: the oversized value sits in a field the token budget must keep;
       // the byte cap cuts inside it and discloses the cut instead of failing.
       response.meta = enforcedMeta;
-      applyByteCap(req, response);
+      applyByteCap(req, response, fullViewOverride);
       return response;
     }
 
@@ -213,7 +240,7 @@ export function createBudgetEnforcement(): Middleware {
     if (enforcedData !== undefined) {
       response.data = enforcedData;
     }
-    applyByteCap(req, response);
+    applyByteCap(req, response, fullViewOverride);
     return response;
   };
 }

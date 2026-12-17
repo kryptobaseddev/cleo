@@ -24,12 +24,13 @@ async function run(
   domain: string,
   operation: string,
   data: unknown,
+  params: Record<string, unknown> = {},
 ): Promise<DispatchResponse> {
   const req: DispatchRequest = {
     gateway,
     domain,
     operation,
-    params: {},
+    params,
     source: 'cli',
     requestId: '00000000-0000-0000-0000-000000000000',
   };
@@ -115,6 +116,32 @@ describe('default envelope byte cap (T15046)', () => {
     const data = bigMemoryFind();
     const out = await run('query', 'memory', 'find', data);
     expect(out.data).toBe(data);
+  });
+
+  it('the briefing full view named in the marker returns the whole oversized briefing', async () => {
+    const make = CASES.find(([, d, o]) => d === 'session' && o === 'briefing.show')?.[3];
+    if (!make) throw new Error('briefing case missing');
+    const capped = await run('query', 'session', 'briefing.show', make());
+    const fullView = (capped.data as { _capped: { fullView: string } })._capped.fullView;
+    expect(fullView).toBe('cleo briefing --full');
+
+    // Follow the pointer: --full (projection opt-out) skips the byte cap AND
+    // the 4000-token briefing policy, so neither error nor trim applies.
+    setProjectionOptOut(true);
+    const data = make();
+    const full = await run('query', 'session', 'briefing.show', data);
+    expect(full.success).toBe(true);
+    expect(full.data).toEqual(make());
+    expect(full.meta['_budgetEnforcement']).toBeUndefined();
+  });
+
+  it('a command reusing a capped op names its own full view (memory stats)', async () => {
+    const out = await run('query', 'memory', 'pattern.find', bigMemoryFind(), {
+      _capView: 'cleo memory stats --full',
+    });
+    expect((out.data as { _capped: { fullView: string } })._capped.fullView).toBe(
+      'cleo memory stats --full',
+    );
   });
 
   it('leaves an envelope under the cap untouched', async () => {

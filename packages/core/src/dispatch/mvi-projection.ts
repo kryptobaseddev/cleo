@@ -675,8 +675,10 @@ export interface EnvelopeCapMarker {
   capBytes: number;
   /** Serialized size of the payload before the cut, in bytes. */
   originalBytes: number;
-  /** JSON-pointer-like paths of the values that were shortened or emptied. */
+  /** JSON-pointer-like paths of the values that were shortened or emptied (at most 20 listed). */
   trimmed: string[];
+  /** How many distinct paths were shortened; above `trimmed.length` when the list was cut. */
+  trimmedCount: number;
   /** The command that prints the uncut payload. */
   fullView: string;
 }
@@ -786,8 +788,9 @@ function shorten(c: Candidate): void {
  * Cut a default envelope's `data` payload to a byte cap, disclosing every cut.
  *
  * A payload at or under the cap is returned as-is (same reference). Otherwise a
- * deep copy is shortened, largest value first and fields outside
- * {@link MVI_TRUTH_FIELDS} before protected ones, until it fits; when even that
+ * deep copy is shortened, largest value first, until it fits. Fields outside
+ * {@link MVI_TRUTH_FIELDS} go first while they alone hold the excess; past that
+ * the largest value anywhere is cut; when even that
  * cannot fit, the payload is reduced to its disclosure alone. A cut object
  * payload gains `_truncated: true` and `_capped` ({@link EnvelopeCapMarker});
  * any other payload is wrapped as `{ _truncated, _capped, value }`.
@@ -813,34 +816,44 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     ? (structuredClone(data) as Record<string, unknown>)
     : { value: structuredClone(data) };
   const trimmed: string[] = [];
+  const trimmedPaths = new Set<string>();
   const marker: EnvelopeCapMarker = {
     capBytes,
     originalBytes,
     trimmed,
+    trimmedCount: 0,
     fullView: options.fullView,
   };
   const stamped = (): Record<string, unknown> => ({ ...root, _truncated: true, _capped: marker });
+  const unprotectedBytes = (): number =>
+    Object.keys(root)
+      .filter((k) => !MVI_TRUTH_FIELDS.includes(k))
+      .reduce((sum, k) => sum + jsonBytes(root[k]), 0);
 
   // Each pass halves one value, so the loop is bounded by the payload's size.
   for (let pass = 0; pass < 10_000; pass++) {
-    if (jsonBytes(stamped()) <= capBytes) break;
+    const excess = jsonBytes(stamped()) - capBytes;
+    if (excess <= 0) break;
     const candidates: Candidate[] = [];
     collect(root, '', false, null, '', candidates);
-    const pool = candidates.some((c) => !c.protectedField)
-      ? candidates.filter((c) => !c.protectedField)
-      : candidates;
+    // Unprotected fields go first only while cutting them alone can fit the
+    // payload; otherwise the largest contributor is cut, wherever it sits.
+    const unprotected = candidates.filter((c) => !c.protectedField);
+    const pool = unprotected.length > 0 && unprotectedBytes() > excess ? unprotected : candidates;
     if (pool.length === 0) break;
     const largest = pool.reduce((a, b) => (b.size > a.size ? b : a));
     shorten(largest);
+    trimmedPaths.add(largest.path);
     if (!trimmed.includes(largest.path) && trimmed.length < MAX_TRIMMED_PATHS) {
       trimmed.push(largest.path);
     }
+    marker.trimmedCount = trimmedPaths.size;
   }
 
   let result = stamped();
   if (jsonBytes(result) > capBytes) {
     // Not even the shortened fields fit: return the disclosure alone.
-    result = { _truncated: true, _capped: { ...marker, trimmed: ['/'] } };
+    result = { _truncated: true, _capped: { ...marker, trimmed: ['/'], trimmedCount: 1 } };
   }
   return { data: result, capped: true, originalBytes, bytes: jsonBytes(result) };
 }
