@@ -11,7 +11,8 @@
  */
 
 /**
- * Legacy tasks whose id a live task with a different creation instant holds.
+ * Legacy tasks whose id a live task with a different title and creation
+ * instant holds.
  * Run on the live store with the legacy file attached as `legacy`.
  *
  * Columns:
@@ -34,7 +35,11 @@
  * hand-edited receipt cannot aim a legacy id at an unrelated same-instant
  * task of another type), and its id leaves the candidate pool.
  *
- * A different title alone is the same task edited since the cutover.
+ * A different title alone is the same task edited since the cutover, and the
+ * same title alone is the same task too (T15013): an older copy of the live
+ * task whose creation time a later write re-stamped, so live wins and it is
+ * never recovered under a new id. On 2026-12-17 a bare-strands run recovered
+ * 117 such copies of cleocode's own tasks as new tasks.
  */
 export const TASK_ID_COLLISIONS_SQL = taskIdCollisionsSql('legacy.tasks');
 
@@ -60,7 +65,8 @@ export function taskIdCollisionsSql(legacyTasks: string): string {
                 THEN 'undecided' ELSE 'collision' END AS decision
       FROM ${legacyTasks} s
       JOIN main.tasks_tasks t ON t.id = s.id
-     WHERE CASE WHEN julianday(s.created_at) IS NULL OR julianday(t.created_at) IS NULL
+     WHERE t.title IS NOT s.title
+       AND CASE WHEN julianday(s.created_at) IS NULL OR julianday(t.created_at) IS NULL
                 THEN t.created_at IS NOT s.created_at
                 ELSE julianday(t.created_at) <> julianday(s.created_at) END
   ),

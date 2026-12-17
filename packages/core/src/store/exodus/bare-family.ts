@@ -8,8 +8,10 @@
  * - full mode, while `tasks_tasks` is still EMPTY (the project never ran on
  *   the consolidated store): every bare row (T12346);
  * - bare-strands mode (T13309), once `tasks_tasks` is populated: only bare
- *   rows whose key the prefixed twin lacks, plus bare tasks whose id a
- *   DIFFERENT live task took (renumbered by the caller). A row that is, or
+ *   rows whose key the prefixed twin lacks. A bare task whose live row of the
+ *   same id has the same title is an older copy of it, and live wins; one
+ *   whose id a DIFFERENT live task took is a conflict, listed for the owner
+ *   and never renumbered (T15013). A row that is, or
  *   refers to, a task the live store recorded as deleted is skipped and named,
  *   never resurrected, and so is a row referring to a task neither side holds.
  *
@@ -271,13 +273,16 @@ function twinKey(
 /**
  * The live store's stranded bare rows as a reconcile source (T13309): for a
  * project already running on the consolidated store, the bare rows whose key
- * the prefixed twin lacks, and the bare tasks a different live task shadows by
- * id (kept so the caller's renumbering recovers them).
+ * the prefixed twin lacks.
  *
- * The shadowed tasks are renumbered first, with every reference re-pointed,
- * so a child row is judged by the key it is copied under, never by the key of
- * the live holder's child (T13333). An undecided collision is not renumbered:
- * the caller withholds the task graph.
+ * A bare task whose id a different live task holds (a different title and
+ * creation time) is a true conflict (T15013): it and every row referring to it
+ * are skipped as `id-conflict`, before any row is judged present, so a child
+ * is never matched to the live holder's child (T13333), and listed for the
+ * owner, never renumbered. Only a task an earlier run already recovered is
+ * renumbered to that recovery. A bare task whose live row of the same id has
+ * the same title is an older copy of it, so live wins and nothing is copied.
+ * An undecided collision is not renumbered: the caller withholds the task graph.
  *
  * Skipped, and named in `skipped`: a row that is, or whose task reference
  * points at, a task the live store recorded as deleted (`tasks_audit_log`
@@ -326,17 +331,24 @@ export async function bareStrandSource(
   const materialized = join(outDir, 'cleo-bare-strands.db');
   await materializeBareTables(liveStorePath, tables, materialized, outDir);
   // Renumber BEFORE judging any row (T13333): a child of a shadowed task keyed
-  // by the shadowed id would otherwise match the live holder's child.
+  // by the shadowed id would otherwise match the live holder's child. Only an
+  // earlier run's recovery is renumbered; a new collision is a conflict (T15013).
   const remap = remapCollidingTaskIds(
     liveStorePath,
     [{ name: 'tasks', path: materialized, targetScope: 'project' }],
     outDir,
     cleoDir,
+    { recoverNew: false },
   );
+  const conflicting = remap.conflicting ?? [];
   // An undecided collision withholds the whole task graph, so the caller
   // reads the rows as they are (as a full run reads its original files).
   const path = remap.undecided === null ? (remap.remappedPath ?? materialized) : materialized;
-  const shadowed = [...remap.remaps.map((r) => r.legacyId), ...(remap.undecided?.ids ?? [])];
+  const shadowed = [
+    ...remap.remaps.map((r) => r.legacyId),
+    ...(remap.undecided?.ids ?? []),
+    ...conflicting,
+  ];
   // A fresh id is new to this store: a deletion record of it is another task's.
   const fresh =
     remap.undecided === null
@@ -435,6 +447,26 @@ export async function bareStrandSource(
     db.exec(
       `CREATE TEMP TABLE strand_tasks AS SELECT id FROM ${hasTable(db, 'main', 'tasks') ? 'main.tasks' : '(SELECT NULL AS id WHERE 0)'}`,
     );
+    // 0. A true conflict (T15013): a bare task whose id a different live task
+    //    holds, and every row referring to it, is listed for the owner, never
+    //    renumbered, and never judged present by the live holder's key.
+    if (conflicting.length > 0) {
+      db.exec('CREATE TEMP TABLE strand_conflict (id TEXT PRIMARY KEY)');
+      const addConflict = db.prepare('INSERT OR IGNORE INTO temp.strand_conflict VALUES (?)');
+      for (const id of conflicting) addConflict.run(id);
+      if (hasTable(db, 'main', 'tasks')) {
+        drop('tasks', 'id', 'id IN (SELECT id FROM temp.strand_conflict)', 'id-conflict');
+      }
+      for (const ref of refs) {
+        if (!hasTable(db, 'main', ref.table)) continue;
+        drop(
+          ref.table,
+          ref.column,
+          `${ident(ref.column)} IN (SELECT id FROM temp.strand_conflict)`,
+          'id-conflict',
+        );
+      }
+    }
     // 1. Rows the twin already holds by key are not stranded (an undecided
     //    shadowed task, left unrenumbered, is not the live holder). A row an earlier reconcile
     //    copied into the twin (its committed copy receipt, in the store) that
