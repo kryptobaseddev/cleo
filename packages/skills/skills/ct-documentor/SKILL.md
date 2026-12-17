@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.48.0
+version: 3.49.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,13 +16,13 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.48.0
+  version: 3.49.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/docs.ts
     - packages/contracts/src/docs-taxonomy.ts
-  lastReviewed: 2026-12-14
+  lastReviewed: 2026-12-17
   stability: stable
 ---
 
@@ -74,6 +74,17 @@ main after the doc did), **duplicates** (same body, near-identical titles),
 post-merge sweep labels its tasks `docs-update`); `--strict` exits 2 on any
 finding, and the release cut runs it. When you change covered code, update the
 doc in the same PR.
+
+A procedure a task depends on (a query, command or schedule) lives in that
+task's **runbook** (T15039): one `--type runbook` doc per task, whose fenced
+code blocks are the commands and whose `Schedule:` line says when to run them.
+`cleo show` and `cleo focus` return it as `runbook`; a second runbook for the
+same task is refused with `E_DOC_DUPLICATE`, naming the `cleo docs update`
+that changes the existing one. Before you hand off, run
+`cleo docs citations <file>` (or `--doc <slug>`, `--content <text>`) on the
+handoff or note: it flags a task id no task carries, a procedure placed in a
+task with no runbook ("the sweep query in T4012"), a `cleo docs fetch` slug no
+doc has, and a backticked path that does not exist, and exits 2 on any finding.
 
 `cleo docs doctor` (T13447) audits the docs store — dangling `local-file`
 pointers, docVersion skew vs the audit log, empty topics/related_tasks,
@@ -181,6 +192,7 @@ in `error.fix`.
 | `handoff` (session/agent transition) | `ct-documentor` (this skill) | `cleo docs add <ownerId> <path> --type handoff --slug handoff-<context>` |
 | `note` (conversational prose) | `ct-documentor` (`references/writing.md`) | `cleo docs add <ownerId> <path> --type note --slug <kebab-topic>` |
 | `llm-readme` (agent-facing) | `ct-documentor` (`references/writing.md`) | `cleo docs add <ownerId> <path> --type llm-readme --slug <kebab-topic>` |
+| `runbook` (a task's runnable procedure, T15039) | the task's worker | `cleo docs add <T####> <path> --type runbook --slug <kebab-topic>`; one per task, so change it with `cleo docs update <slug>` |
 
 Hard rule: EVERY canonical-type write goes through the SSoT. The coordinator
 rejects any subagent return that wrote raw markdown into `.cleo/adrs/`,
@@ -191,7 +203,7 @@ materializing through `cleo docs add` + (optionally) `cleo docs publish`.
 
 ## Kinds and names (T14107 · D11210)
 
-One kind per published directory; `cleo docs list-types` prints them (adr, spec, plan, research, guide, concept, reference, migration, release-note, note; handoffs are store-only and never published). Name a doc by its subject: lowercase kebab-case, at most 64 characters, with no task id, session id or date in it. The ADR number and the release-note version are allowed. Task and decision links and dates go in the doc's metadata. `cleo docs add` refuses a new slug that breaks the rule with `E_DOC_NAME_RULE` and a subject-only suggestion, which `--apply-suggested` uses in place of the refused slug (existing docs keep their names and still read, update and fetch), CLEO's own minted slugs (ADR allocation, the spawn `{{TOPIC_SLUG}}`) follow it, and `cleo check canon docs` refuses a tracked doc whose name breaks the rule, naming the `git mv` that fixes it; the rule is implemented once in `packages/core/src/docs/doc-name-rule.ts` (`docNameViolation`), and names that broke it before it existed are in the shrink-only `scripts/.docs-name-baseline.json`.
+One kind per published directory; `cleo docs list-types` prints them (adr, spec, plan, research, guide, concept, reference, migration, release-note, note; handoffs and runbooks are store-only and never published). Name a doc by its subject: lowercase kebab-case, at most 64 characters, with no task id, session id or date in it. The ADR number and the release-note version are allowed. Task and decision links and dates go in the doc's metadata. `cleo docs add` refuses a new slug that breaks the rule with `E_DOC_NAME_RULE` and a subject-only suggestion, which `--apply-suggested` uses in place of the refused slug (existing docs keep their names and still read, update and fetch), CLEO's own minted slugs (ADR allocation, the spawn `{{TOPIC_SLUG}}`) follow it, and `cleo check canon docs` refuses a tracked doc whose name breaks the rule, naming the `git mv` that fixes it; the rule is implemented once in `packages/core/src/docs/doc-name-rule.ts` (`docNameViolation`), and names that broke it before it existed are in the shrink-only `scripts/.docs-name-baseline.json`.
 
 ## Update before create (T14109 · D11210)
 
