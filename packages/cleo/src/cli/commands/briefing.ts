@@ -93,6 +93,12 @@ const briefingInjectCommand = defineCommand({
       description: 'markdown (default) or adapter:<claude|codex|gemini|compact-json>',
       default: 'markdown',
     },
+    scope: {
+      type: 'string',
+      description:
+        'Recovery sections: the briefing scope (global or epic:T###) that filters lastSession and memoryContext',
+      alias: 's',
+    },
     full: {
       type: 'boolean',
       description:
@@ -109,6 +115,7 @@ const briefingInjectCommand = defineCommand({
       cliOutput(
         await recovery.readBriefingRecoverySection(getProjectRoot(), sectionName, {
           full: Boolean(args.full),
+          scope: args.scope ? String(args.scope) : undefined,
         }),
         { command: 'briefing-inject', operation: 'briefing.inject' },
       );

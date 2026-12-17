@@ -78,15 +78,20 @@ function budgetExceededError(details: Record<string, unknown>): DispatchError {
  * with `cleo briefing inject --section <name>`. The module loads only when
  * the briefing was truncated (CLI startup budgets, gate 39).
  *
+ * @param req - The dispatch request (its `scope` is repeated in each command).
  * @param response - The budget-enforced `session.briefing.show` response.
  */
-async function noteWithheldRecovery(response: DispatchResponse): Promise<void> {
+async function noteWithheldRecovery(
+  req: DispatchRequest,
+  response: DispatchResponse,
+): Promise<void> {
   const data = response.data;
   if (!data || typeof data !== 'object' || Array.isArray(data)) return;
   const record = data as Record<string, unknown>;
-  if (!record['_withheld']) return;
+  if (!record['_withheld'] && !record['_capped']) return;
   const { withheldRecoveryCommands } = await import('@cleocode/core/sessions/briefing-recovery');
-  const commands = withheldRecoveryCommands(record['_withheld']);
+  const scope = req.params?.['scope'];
+  const commands = withheldRecoveryCommands(record, typeof scope === 'string' ? scope : undefined);
   if (commands) record['_withheldFetch'] = commands;
 }
 
@@ -186,7 +191,7 @@ export function createBudgetEnforcement(): Middleware {
       response.data = enforcedData;
     }
     if (req.domain === 'session' && req.operation === 'briefing.show') {
-      await noteWithheldRecovery(response);
+      await noteWithheldRecovery(req, response);
     }
     return response;
   };

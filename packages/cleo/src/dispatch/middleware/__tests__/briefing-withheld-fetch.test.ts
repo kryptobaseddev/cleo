@@ -9,12 +9,12 @@ import { describe, expect, it } from 'vitest';
 import type { DispatchRequest, DispatchResponse } from '../../types.js';
 import { createBudgetEnforcement } from '../budget-enforcement.js';
 
-function briefingRequest(): DispatchRequest {
+function briefingRequest(scope?: string): DispatchRequest {
   return {
     gateway: 'query',
     domain: 'session',
     operation: 'briefing.show',
-    params: { _budget: 200, _budgetMode: 'truncate' },
+    params: { _budget: 200, _budgetMode: 'truncate', ...(scope ? { scope } : {}) },
     source: 'cli',
     requestId: 'req-t15051',
   };
@@ -48,6 +48,17 @@ describe('briefing _withheldFetch (T15051)', () => {
         projectHandoff: 'cleo briefing inject --section projectHandoff',
         lastSession: 'cleo briefing inject --section lastSession',
       },
+    });
+  });
+
+  it('repeats the briefing scope in each command', async () => {
+    const response = await createBudgetEnforcement()(briefingRequest('epic:T1'), async () => ({
+      success: true,
+      meta,
+      data: { warnings: [], lastSession: { note: 'l'.repeat(4000) } },
+    }));
+    expect(response.data).toMatchObject({
+      _withheldFetch: { lastSession: 'cleo briefing inject --section lastSession --scope epic:T1' },
     });
   });
 });
