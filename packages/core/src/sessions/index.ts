@@ -150,7 +150,21 @@ export async function startSession(
   // binding names may be the caller's own. A session another terminal owns
   // never blocks.
   const active = sessions.filter((s: Session) => s.status === 'active');
-  const { held, blocking } = await findSessionStartConflicts(active, projectRoot);
+  let { held, blocking } = await findSessionStartConflicts(active, projectRoot);
+  // T14996: the terminal's implicit session, run by no other live process, is
+  // replaced; its tasks move to the new session below, audited.
+  let supersededClaims: string[] = [];
+  let supersededFrom: string | null = null;
+  if (held) {
+    const recovery = await import('./orphan-recovery.js');
+    if (await recovery.isSupersedableImplicit(projectRoot, held.session)) {
+      const implicitId = held.session.id;
+      supersededClaims = await recovery.supersedeImplicitSession(projectRoot, implicitId);
+      supersededFrom = implicitId;
+      blocking = blocking.filter((s) => s.id !== implicitId);
+      held = null;
+    }
+  }
   const blocker =
     held?.session ??
     blocking.find((s) => s.scope.type === scope.type && s.scope.epicId === scope.epicId);
@@ -226,6 +240,15 @@ export async function startSession(
   // T12500: the terminal that starts a session is bound to it, so the SDK's
   // `sessions.end()` from this terminal resolves THIS session.
   await bindCallingTerminal(session.id, projectRoot);
+  if (supersededFrom && supersededClaims.length > 0) {
+    const { reclaimTasks } = await import('./orphan-recovery.js');
+    await reclaimTasks(
+      projectRoot,
+      supersededClaims,
+      { sessionId: session.id, agentId: process.env['CLEO_AGENT_ID'] || null },
+      supersededFrom,
+    );
+  }
 
   // T11639: best-effort mirror this session into the GLOBAL session_manifest, then
   // reconcile-on-start (re-read the authoritative project row → overwrite the
@@ -687,8 +710,9 @@ async function sessionsWithLiveAgent(
  * @param now - Clock, ms.
  * @param isAlive - Worker pid probe; defaults to `isPidAlive`.
  * @returns Session id to the reason an agent holds it.
+ * @task T14996
  */
-async function sessionsHeldByAgents(
+export async function sessionsHeldByAgents(
   projectRoot: string,
   now: number,
   isAlive?: (pid: number) => boolean,

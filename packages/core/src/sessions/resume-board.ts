@@ -31,7 +31,9 @@ import type {
   ResumeEvidence,
   ResumeIntentEntry,
   ResumeMergeQueue,
+  ResumeOrphanSession,
   ResumeOwnerItem,
+  ResumeRecovery,
   ResumeRespawn,
   ResumeSectionCap,
   ResumeSessionNote,
@@ -40,6 +42,7 @@ import type {
   ResumeSummary,
   ResumeTask,
   ResumeWaitingOnGroups,
+  SessionBackgroundJobStatus,
   SessionContinuation,
   TaskPriority,
   TaskStatus,
@@ -54,6 +57,7 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
 import { normalizeContinuation } from './handoff.js';
+import type { OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
 
@@ -103,6 +107,13 @@ export interface ResumeBoardOptions {
   gitCursor?: string;
   /** Read the merge queue from GitHub (default true). */
   prs?: boolean;
+  /**
+   * Reconcile before reading (T14996): close orphaned sessions, continue the
+   * caller's crashed one, release claims of offline agents. `cleo resume` sets it.
+   */
+  reconcile?: boolean;
+  /** Probes and clock for the reconcile (tests). */
+  reconcileOptions?: OrphanProbeOptions;
   /** Replaces the GitHub merge-queue read (tests); may carry PR bodies by number (T14997). */
   readMergeQueue?: (
     projectRoot: string,
@@ -790,6 +801,18 @@ export async function computeResumeBoard(
   const warnings: string[] = [];
   const accessor = await getTaskAccessor(projectRoot);
   const db = nativeDb(projectRoot);
+  // T14996: close orphans and settle dangling claims first, so the board reads the result.
+  const recovery = options.reconcile
+    ? await guarded<ResumeRecovery | undefined>(
+        warnings,
+        'session recovery',
+        async () => {
+          const { reconcileOnResume } = await import('./orphan-recovery.js');
+          return reconcileOnResume(projectRoot, options.reconcileOptions);
+        },
+        undefined,
+      )
+    : undefined;
   const now = claimClockNow();
   const after = options.cursor ? decodeCursor(options.cursor) : undefined;
   const gitAfter = options.gitCursor ? Buffer.from(options.gitCursor, 'base64url').toString() : '';
@@ -896,6 +919,25 @@ export async function computeResumeBoard(
   );
   const blockers = pageBlockers(db, ids);
   const epics = pageEpics(db, ids);
+  // T14996: orphaned sessions whose claims can still be adopted, and stopped registered jobs.
+  const orphans = await guarded<ResumeOrphanSession[]>(
+    warnings,
+    'orphaned sessions',
+    async () => {
+      const { listOrphanSessions } = await import('./orphan-recovery.js');
+      return listOrphanSessions(projectRoot);
+    },
+    [],
+  );
+  const stoppedJobs = await guarded<SessionBackgroundJobStatus[]>(
+    warnings,
+    'registered jobs',
+    async () => {
+      const { listGoneBackgroundJobs } = await import('./background-jobs.js');
+      return listGoneBackgroundJobs(projectRoot);
+    },
+    [],
+  );
   // T14997: intent from normal work for every in-flight task on the page (loaded
   // here, not at module load, so briefing's startup graph stays in budget: gate 39).
   const { buildIntent, readHeadCommit, readMbxIntents, readTaskDecisions, waitOf } = await import(
@@ -1045,6 +1087,9 @@ export async function computeResumeBoard(
     mergeQueue: queue,
     ownerInput: owner,
     backgroundJobs,
+    stoppedJobs,
+    orphans,
+    ...(recovery ? { recovery } : {}),
     respawn,
     unowned: { ...unowned, items: unowned.items.slice(0, RESUME_SECTION_LIMIT) },
     spawnCommands: [

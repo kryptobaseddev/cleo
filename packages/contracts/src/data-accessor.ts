@@ -396,6 +396,18 @@ export interface TaskClaimGuard {
 }
 
 /**
+ * The claim lease a caller read (T14996): its holder and expiry. A renewal or
+ * a new claim changes the expiry, so a release that names it clears only the
+ * lease it judged.
+ */
+export interface TaskClaimGeneration {
+  /** The holder session that was read. */
+  sessionId: string;
+  /** The lease expiry that was read (ISO-8601 UTC). */
+  leaseExpiresAt: string;
+}
+
+/**
  * A request to take, renew or override the claim lease on a task (T12502).
  */
 export interface TaskClaimRequest {
@@ -1008,14 +1020,16 @@ export interface DataAccessor {
    * session's lease is cleared; with `force` any lease is cleared.
    *
    * @param taskId - ID of the task to release.
-   * @param release - The releasing session and whether to force.
-   * @returns `true` when a lease was cleared, `false` when there was none to clear.
+   * @param release - The releasing session, whether to force, and optionally the
+   *   lease generation it read: the lease is cleared only while it is that one.
+   * @returns `true` when a lease was cleared, `false` when there was none to
+   *   clear (or, with `expect`, the lease was renewed or replaced since).
    * @throws {Error} When the task is not found.
    * @throws CleoError `E_TASK_CLAIMED` when another session holds the lease and `force` is not set.
    */
   unclaimTask(
     taskId: string,
-    release: { sessionId: string | null; force?: boolean },
+    release: { sessionId: string | null; force?: boolean; expect?: TaskClaimGeneration },
   ): Promise<boolean>;
 
   /**

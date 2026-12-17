@@ -101,6 +101,13 @@ export interface TerminalKeySource {
    * qualified by the attempt and the job id.
    */
   readonly extraQualifierEnvVars?: readonly string[];
+  /**
+   * A provider whose harness can be restarted on the same conversation under
+   * the same id (`claude --resume`, `codex resume`; T14996). Only such an id
+   * may revive its session after the recorded harness died; any other
+   * provider id seen again after a crash is a reused id.
+   */
+  readonly resumable?: boolean;
 }
 
 /**
@@ -116,8 +123,8 @@ export interface TerminalKeySource {
  * invented here; add a row once one is confirmed.
  */
 export const TERMINAL_KEY_SOURCES: readonly TerminalKeySource[] = [
-  { envVar: 'CLAUDE_CODE_SESSION_ID', kind: 'provider', origin: 'claude-code' },
-  { envVar: 'CODEX_THREAD_ID', kind: 'provider', origin: 'codex' },
+  { envVar: 'CLAUDE_CODE_SESSION_ID', kind: 'provider', origin: 'claude-code', resumable: true },
+  { envVar: 'CODEX_THREAD_ID', kind: 'provider', origin: 'codex', resumable: true },
   { envVar: 'GEMINI_SESSION_ID', kind: 'provider', origin: 'gemini-cli' },
   // Cursor / Grok Bot agents: the desktop helper that runs every tool call in a
   // fresh `zsh -c` hosts MANY agents, so the ancestor walk must not anchor on
@@ -871,6 +878,21 @@ export function isBindingProcessLive(
   if (!proc || !isAlive(proc.pid)) return false;
   const entry = readEntry(proc.pid);
   return entry === null || entry.startedAt === proc.startedAt;
+}
+
+/**
+ * Whether a provider key names a resumable harness conversation (T14996): one
+ * whose source row is marked {@link TerminalKeySource.resumable}.
+ *
+ * @param key - A provider key.
+ * @returns `true` for `claude --resume` / `codex resume` ids.
+ * @task T14996
+ */
+export function isResumableProviderKey(key: TerminalKey): boolean {
+  return (
+    key.kind === 'provider' &&
+    TERMINAL_KEY_SOURCES.some((s) => s.envVar === key.source && s.resumable === true)
+  );
 }
 
 /** Interactive / script shells skipped by {@link resolveOwnerProcess}, beyond the launchers. */

@@ -733,6 +733,12 @@ export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
   state: 'running' | 'gone' | 'unknown';
   /** Why the job is gone: `reboot` or `exited`; `null` otherwise. */
   goneReason: 'reboot' | 'exited' | null;
+  /**
+   * `true` when the job's command or restart hint names a session scratchpad
+   * or temp directory, which a reboot or temp cleanup deletes: move the script
+   * into the project before relying on the restart (T14996).
+   */
+  nonDurable: boolean;
 }
 
 /**

@@ -44,7 +44,13 @@ const ACC = ' --acceptance "a one" --acceptance "b two" --acceptance "c three"';
 
 /** Run the CLI in the fixture project, with stderr and stdout merged as a pipe would see them. */
 function cliMerged(args: string): { merged: string; status: number | null } {
-  const env: NodeJS.ProcessEnv = { ...process.env, CLEO_ROOT: root, CLEO_DIR: join(root, '.cleo') };
+  // T14996: implicit session start is off, so the unbound path this test covers is reached.
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    CLEO_ROOT: root,
+    CLEO_DIR: join(root, '.cleo'),
+    CLEO_IMPLICIT_SESSION: '0',
+  };
   for (const key of SESSION_ENV) delete env[key];
   const r = spawnSync('sh', ['-c', 'node ' + JSON.stringify(CLI_DIST) + ' ' + args + ' 2>&1'], {
     cwd: root,

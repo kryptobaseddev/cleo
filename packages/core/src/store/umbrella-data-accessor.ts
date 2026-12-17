@@ -30,6 +30,7 @@ import type {
   TaskAuditLogQuery,
   TaskAuditLogRow,
   TaskClaim,
+  TaskClaimGeneration,
   TaskClaimRequest,
   TaskFieldUpdates,
   TaskInsertIdentity,
@@ -421,7 +422,7 @@ export class UmbrellaDataAccessor implements DataAccessor {
 
   async unclaimTask(
     taskId: string,
-    release: { sessionId: string | null; force?: boolean },
+    release: { sessionId: string | null; force?: boolean; expect?: TaskClaimGeneration },
   ): Promise<boolean> {
     return (await this.tasks()).unclaimTask(taskId, release);
   }
