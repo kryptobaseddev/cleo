@@ -896,7 +896,12 @@ async function runScopedNexusAnalysis(
       recordVerifiedProvenance(
         db,
         provenance,
-        buildFileManifest(provenance ?? previousAssessment, verifiedFiles),
+        // T15043: the tree was just verified, so the manifest's age restarts
+        // now; otherwise an unchanged index would age past maxAgeDays forever.
+        buildFileManifest(
+          provenance ?? { ...previousAssessment, assessedAt: new Date().toISOString() },
+          verifiedFiles,
+        ),
         expectedGeneration,
         sourceRoots.projectRoot,
       ) ?? committedAssessment;

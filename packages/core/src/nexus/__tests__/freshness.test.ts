@@ -590,6 +590,15 @@ describe('discloseNexusFreshness keeps stdout/stderr clean (T9775 · T12316)', (
     expect(stderrCalls).toBe(0);
     expect(warnings.map((w) => w.code)).toEqual(['W_NEXUS_INDEX_STALE']);
   });
+
+  it('names the age of an index stale by age alone (T15043)', () => {
+    const { warnings } = disclose({ ...base, status: 'stale', ageDays: 51, maxAgeDays: 7 });
+    expect(warnings.map((w) => w.code)).toEqual(['W_NEXUS_INDEX_STALE']);
+    expect(warnings[0]?.message).toContain(
+      'the index is 51 day(s) old, more than nexus.freshness.maxAgeDays = 7',
+    );
+    expect(warnings[0]?.message).not.toContain('0 file(s) behind');
+  });
 });
 
 describe('probeNexusIndexHealth (T14021)', () => {
@@ -704,6 +713,34 @@ describe('a stale index answers instead of refusing (T14868)', () => {
     );
     expect(freshness.autoRefresh?.reason).toMatch(/^unchanged: /);
     expect(freshness.commitsBehindHead).toBe(0);
+  });
+
+  it('marks an index older than nexus.freshness.maxAgeDays stale; a cheap refresh restarts its age (T15043)', async () => {
+    await behindHead(0, false);
+    expect(await assessNexusIndexFreshness(repo)).toMatchObject({ status: 'fresh', ageDays: 0 });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 10 * 86_400_000);
+      const aged = await assessNexusIndexFreshness(repo);
+      expect(aged).toMatchObject({
+        status: 'stale',
+        ageDays: 10,
+        maxAgeDays: 7,
+        staleFileCount: 0,
+      });
+      const { freshness } = await ensureNexusIndexFresh(repo, ON, runRefreshInProcess, admitAll);
+      expect(freshness.autoRefresh?.reason).toMatch(/^unchanged: /);
+      expect(freshness).toMatchObject({ status: 'fresh', ageDays: 0 });
+      expect(freshness.maxAgeDays).toBeUndefined();
+      await writeFile(
+        join(repo, '.cleo', 'config.json'),
+        JSON.stringify({ nexus: { freshness: { maxAgeDays: 30 } } }),
+      );
+      vi.setSystemTime(Date.now() + 10 * 86_400_000);
+      expect(await assessNexusIndexFreshness(repo)).toMatchObject({ status: 'fresh', ageDays: 10 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('refreshes an index too far behind HEAD even with no recorded cost, within the budget', async () => {

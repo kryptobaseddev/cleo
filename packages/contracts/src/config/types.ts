@@ -992,6 +992,14 @@ export interface NexusFreshnessConfig {
    * @defaultValue 50
    */
   maxCommitsBehind?: number;
+  /**
+   * Most whole days an index may age before every answer reports it stale and
+   * a query refreshes it inline when the refresh is cheap (T15043). Age counts
+   * from the last analysis that verified the tree, so a no-op refresh resets it.
+   *
+   * @defaultValue 7
+   */
+  maxAgeDays?: number;
 }
 
 /**
