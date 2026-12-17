@@ -122,6 +122,15 @@ export type DocsUpdateError = (
       code: 'E_DOC_BASE_UNSUPPORTED';
       message: string;
     }
+  | {
+      /**
+       * The doc is served read-only: its automatic identity migration failed
+       * (D11279), so a write outside the migration harness is refused before
+       * anything is written. The `fix` names how to find the failure.
+       */
+      code: 'E_DOC_NOT_MIGRATED';
+      message: string;
+    }
 ) & {
   /**
    * A runnable `cleo …` command that resolves the refusal, forwarded as the
