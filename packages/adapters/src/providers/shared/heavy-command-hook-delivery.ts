@@ -298,7 +298,7 @@ function codexAwaitingGlobal(target: string): HeavyHookDeliveryOutcome | null {
     provider: 'codex',
     status: 'needs-consent',
     target,
-    reason: `CLEO's Codex hooks belong in the user-global ${target}, which cleo init and cleo upgrade never write (T13409); project .codex/hooks.json files stay until it holds them`,
+    reason: `CLEO's Codex hooks are missing from the user-global ${target}, which cleo init and cleo upgrade never write (T13409); project .codex/hooks.json files stay until it holds them`,
     remedy: CODEX_MIGRATION_REMEDY,
   };
 }
@@ -609,8 +609,8 @@ function inspectCodex(
   return {
     ...base,
     state: 'missing',
-    detail: `${why}, but ${target} has no heavy-command hook: agent-run tests and builds bypass the machine-wide budget`,
-    remedy: `run: ${HEAVY_HOOK_FIX_COMMAND}`,
+    detail: `${why}, but CLEO's Codex hooks are missing from the user-global ${target} (cleo init and cleo upgrade never write it, T13409): agent-run tests and builds bypass the machine-wide budget`,
+    remedy: CODEX_MIGRATION_REMEDY,
   };
 }
 

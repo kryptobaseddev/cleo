@@ -963,7 +963,7 @@ function codexCheckouts(projectDir: string, checkGit: boolean): string[] {
   // Git prints resolved paths; compare them resolved so a symlinked spelling is one checkout.
   const seen = new Set([canonical(projectDir)]);
   const prefix = gitOutput(projectDir, ['rev-parse', '--show-prefix']) ?? '';
-  const list = gitOutput(projectDir, ['worktree', 'list', '--porcelain']) ?? '';
+  const list = gitOutput(projectDir, ['worktree', 'list', '--porcelain']) ?? ''; // raw-git-worktree-ok: read-only list of every checkout of the repo (not only CLEO's) to find hooks.json copies; @cleocode/worktree lists CLEO's own only
   for (const line of list.split('\n')) {
     if (!line.startsWith('worktree ')) continue;
     const dir = resolve(line.slice('worktree '.length), prefix);

@@ -670,12 +670,21 @@ describe("Codex's hooks are user-global; project files migrate (T14999)", () => 
       (await syncProjectHeavyCommandHooks(project, 'rewrite', { env, providers: ['codex'] }))[0];
     const waiting = await sync();
     expect(waiting?.status).toBe('needs-consent');
-    expect(waiting?.reason).toMatch(/never write \(T13409\)/);
+    expect(waiting?.reason).toMatch(
+      /hooks are missing from the user-global .* never write \(T13409\)/,
+    );
     expect(waiting?.remedy).toBe(
       'preview with: cleo doctor heavy-command-hook --dry-run, then run: cleo doctor heavy-command-hook --fix',
     );
     expect(existsSync(globalHooks())).toBe(false);
     expect(readFileSync(projectHooks(), 'utf-8')).toBe(before);
+    // Without a project copy, doctor reports the global hooks missing with the same remedy.
+    rmSync(projectHooks());
+    const missing = inspectCodex();
+    expect(missing?.state).toBe('missing');
+    expect(missing?.detail).toContain(globalHooks());
+    expect(missing?.remedy).toBe(waiting?.remedy);
+    writeFileSync(projectHooks(), before);
     // Once the owner's fix has installed the global hooks, a later upgrade only
     // migrates what is left in the project.
     await codex();
