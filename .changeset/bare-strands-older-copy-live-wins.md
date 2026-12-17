@@ -20,7 +20,9 @@ and title as its live task (only `created_at` differed); the run was rolled back
   back over live, and neither is any row hanging off such a row by a foreign key
   (a pipeline's stages, a criterion's evidence bindings). They are listed as
   `older-copy-skipped`. Its append-only history (commits, work history, release
-  changes, PR links, audit-like rows) is copied. A same-title row whose creation
+  changes, PR links, audit and token rows) is copied. A pipeline-manifest row is
+  state, since live updates and deletes it by id. A foreign-key parent counts
+  when only the live store holds it. A same-title row whose creation
   time does not parse stays undecided: reported, never copied.
 - In bare-strands mode, a bare task whose id a DIFFERENT live task holds (another
   title and creation time) is a true conflict: it and every row referring to it

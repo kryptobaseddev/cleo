@@ -200,6 +200,8 @@ const TASK_DELETION_ACTIONS: readonly string[] = ['task_deleted'];
  * live store never received, so it is copied. Every other bare row a live task
  * owns, through `task_id` or a foreign-key chain from such a row
  * ({@link liveOwnedWhere}), is state the live task holds, and live wins.
+ * `pipeline_manifest` is state: the live store updates and deletes its rows by
+ * id, so a row a live task owns is never copied back.
  */
 const BARE_HISTORY_TABLES: ReadonlySet<string> = new Set([
   'task_commits',
@@ -207,43 +209,62 @@ const BARE_HISTORY_TABLES: ReadonlySet<string> = new Set([
   'release_changes',
   'pr_tasks',
   'audit_log',
-  'pipeline_manifest',
   'token_usage',
 ]);
 
 /** Foreign-key chains deeper than this are not followed (the bare family has 3). */
 const MAX_OWNERSHIP_DEPTH = 6;
 
+/** Primary-key columns of a table, in key order. */
+function primaryKeyColumns(db: DatabaseSync, schema: string, table: string): string[] {
+  return (
+    db.prepare(`PRAGMA ${schema}.table_info(${ident(table)})`).all() as Array<{
+      name: string;
+      pk: number;
+    }>
+  )
+    .filter((c) => c.pk > 0)
+    .sort((a, b) => a.pk - b.pk)
+    .map((c) => c.name);
+}
+
 /**
- * SQL condition: the row `alias` of `table` is owned by a live task (T15013),
- * as the run found it before any row was judged (schema `orig`). A row is owned
- * when its `task_id` names a task in `temp.strand_owner`, or a declared
- * foreign key of it points at an owned row of a non-history parent table (a
- * lifecycle stage of an owned pipeline, a binding of an owned criterion). A
+ * SQL condition: the row `alias` of the bare `table` is owned by a live task
+ * (T15013). A row is owned when its `task_id` names a task in
+ * `temp.strand_owner`, or a declared foreign key of it points at an owned row
+ * of a non-history parent table (a lifecycle stage of an owned pipeline, a
+ * binding of an owned criterion). The parent is looked up both as the run
+ * found it before any row was judged (schema `orig`) and in its live twin, so
+ * a bare stage of a pipeline only the live store holds is owned too. A
  * reference to a task by another column (`depends_on`, `parent_id`) is not
  * ownership. `null` when no row of the table can be owned.
  *
- * @param db - The strands connection, with `orig` attached.
- * @param table - The table, as named in `orig`.
+ * @param db - The strands connection, with `orig` and `live` attached.
+ * @param table - The bare table name.
  * @param alias - The alias its row has in the enclosing query.
+ * @param twinOf - The live twin of a bare table.
  * @param ancestors - Tables already on this chain (cycle guard).
  */
 function liveOwnedWhere(
   db: DatabaseSync,
   table: string,
   alias: string,
+  twinOf: (bare: string) => string,
   ancestors: ReadonlySet<string> = new Set(),
 ): string | null {
-  if (!hasTable(db, 'orig', table)) return null;
-  const info = db.prepare(`PRAGMA orig.table_info(${ident(table)})`).all() as Array<{
-    name: string;
-    pk: number;
-  }>;
+  const inOrig = hasTable(db, 'orig', table);
+  const twin = twinOf(table);
+  const meta = inOrig ? 'orig' : hasTable(db, 'live', twin) ? 'live' : null;
+  if (meta === null) return null;
+  const info = db
+    .prepare(`PRAGMA ${meta}.table_info(${ident(meta === 'orig' ? table : twin)})`)
+    .all() as Array<{ name: string }>;
   const parts: string[] = [];
   if (info.some((c) => c.name === 'task_id')) {
     parts.push(`${alias}."task_id" IN (SELECT id FROM temp.strand_owner)`);
   }
-  if (ancestors.size < MAX_OWNERSHIP_DEPTH) {
+  // The bare schema declares the chain; a live twin's keys name live tables.
+  if (inOrig && ancestors.size < MAX_OWNERSHIP_DEPTH) {
     const fks = db.prepare(`PRAGMA orig.foreign_key_list(${ident(table)})`).all() as Array<{
       id: number;
       table: string;
@@ -255,24 +276,22 @@ function liveOwnedWhere(
       const cols = fks.filter((f) => f.id === id);
       const parent = cols[0]?.table ?? '';
       if (parent === 'tasks' || chain.has(parent) || BARE_HISTORY_TABLES.has(parent)) continue;
-      const parentAlias = `o${chain.size}`;
-      const inner = liveOwnedWhere(db, parent, parentAlias, chain);
-      if (inner === null) continue;
-      const parentPk = (
-        db.prepare(`PRAGMA orig.table_info(${ident(parent)})`).all() as Array<{
-          name: string;
-          pk: number;
-        }>
-      )
-        .filter((c) => c.pk > 0)
-        .sort((a, b) => a.pk - b.pk)
-        .map((c) => c.name);
-      const to = cols.map((c, i) => c.to ?? parentPk[i] ?? 'id');
-      parts.push(
-        `(${cols.map((c) => `${alias}.${ident(c.from)}`).join(', ')}) IN (SELECT ${to
-          .map((c) => `${parentAlias}.${ident(c)}`)
-          .join(', ')} FROM orig.${ident(parent)} AS ${parentAlias} WHERE ${inner})`,
-      );
+      const from = `(${cols.map((c) => `${alias}.${ident(c.from)}`).join(', ')})`;
+      const sides: Array<[string, string]> = [['orig', parent]];
+      const parentTwin = twinOf(parent);
+      if (parentTwin !== parent || !hasTable(db, 'orig', parent)) sides.push(['live', parentTwin]);
+      for (const [schema, name] of sides) {
+        if (!hasTable(db, schema, name)) continue;
+        const parentAlias = `${schema === 'orig' ? 'o' : 'l'}${chain.size}`;
+        const inner = liveOwnedWhere(db, parent, parentAlias, twinOf, chain);
+        if (inner === null) continue;
+        const pk = primaryKeyColumns(db, schema, name);
+        const to = cols.map((c, i) => c.to ?? pk[i] ?? 'id');
+        parts.push(
+          `${from} IN (SELECT ${to.map((c) => `${parentAlias}.${ident(c)}`).join(', ')} ` +
+            `FROM ${schema}.${ident(name)} AS ${parentAlias} WHERE ${inner})`,
+        );
+      }
     }
   }
   return parts.length === 0 ? null : parts.map((p) => `(${p})`).join(' OR ');
@@ -608,7 +627,7 @@ export async function bareStrandSource(
     );
     for (const bare of present()) {
       if (bare === 'tasks' || BARE_HISTORY_TABLES.has(bare)) continue;
-      const owned = liveOwnedWhere(db, bare, 's');
+      const owned = liveOwnedWhere(db, bare, 's', twinOf);
       if (owned === null) continue;
       const cols = db.prepare(`PRAGMA main.table_info(${ident(bare)})`).all() as Array<{
         name: string;

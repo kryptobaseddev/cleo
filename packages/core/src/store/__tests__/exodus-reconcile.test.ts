@@ -114,6 +114,23 @@ vi.mock('../exodus/bare-family.js', async (importOriginal) => {
   };
 });
 
+// T15013: the runtime still binds the bare `pipeline_manifest`; this re-points
+// it at its consolidated twin, as a later release may, so the run judges it.
+const { repointManifest } = vi.hoisted(() => ({ repointManifest: { on: false } }));
+vi.mock('../exodus/runtime-targets.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../exodus/runtime-targets.js')>();
+  return {
+    ...actual,
+    buildRuntimeTargetResolver: async (): ReturnType<typeof actual.buildRuntimeTargetResolver> => {
+      const resolve = await actual.buildRuntimeTargetResolver();
+      return (sourceName, legacyTable) =>
+        repointManifest.on && legacyTable === 'pipeline_manifest'
+          ? { kind: 'mapped', targetName: 'docs_pipeline_manifest' }
+          : resolve(sourceName, legacyTable);
+    },
+  };
+});
+
 vi.mock('../../logger.js', () => ({
   getLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
 }));
@@ -1377,6 +1394,7 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
 
   afterEach(async () => {
     refuseStrandsCopy.on = false;
+    repointManifest.on = false;
     claimSession.id = null;
     const { closeDb } = await import('../sqlite.js');
     closeDb();
@@ -1648,6 +1666,85 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     // PR provenance is history: never skipped.
     expect(plan.conflicts.map((c) => c.sourceTable)).not.toContain('pr_tasks');
     expect(plan.reason).toContain('tasks_pr_tasks');
+  });
+
+  it('a deleted manifest row of a live task, and a bare stage or binding whose parent only live holds, never come back (T15013)', async () => {
+    settleConflict();
+    const live = new DatabaseSync(liveDb);
+    live.exec(`
+      PRAGMA foreign_keys = OFF;
+      INSERT INTO tasks_lifecycle_pipelines (id, task_id, status) VALUES ('P9', 'T1', 'active');
+      INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text) VALUES ('AC9', 'T1', 1, 'works');
+      CREATE TABLE pipeline_manifest (
+        \`id\` text PRIMARY KEY, \`session_id\` text, \`task_id\` text, \`epic_id\` text,
+        \`type\` text NOT NULL, \`content\` text NOT NULL, \`content_hash\` text,
+        \`status\` text DEFAULT 'active' NOT NULL, \`distilled\` integer DEFAULT false NOT NULL,
+        \`brain_obs_id\` text, \`source_file\` text, \`metadata_json\` text,
+        \`created_at\` text NOT NULL, \`archived_at\` text,
+        CONSTRAINT \`fk_pipeline_manifest_task_id\` FOREIGN KEY (\`task_id\`) REFERENCES \`tasks\`(\`id\`) ON DELETE SET NULL,
+        CONSTRAINT \`fk_pipeline_manifest_session_id\` FOREIGN KEY (\`session_id\`) REFERENCES \`sessions\`(\`id\`) ON DELETE SET NULL,
+        CONSTRAINT \`fk_pipeline_manifest_epic_id\` FOREIGN KEY (\`epic_id\`) REFERENCES \`tasks\`(\`id\`) ON DELETE SET NULL
+      );
+      CREATE INDEX \`idx_pipeline_manifest_task_id\` ON \`pipeline_manifest\` (\`task_id\`);
+      CREATE INDEX \`idx_pipeline_manifest_session_id\` ON \`pipeline_manifest\` (\`session_id\`);
+      CREATE INDEX \`idx_pipeline_manifest_distilled\` ON \`pipeline_manifest\` (\`distilled\`);
+      CREATE INDEX \`idx_pipeline_manifest_status\` ON \`pipeline_manifest\` (\`status\`);
+      CREATE INDEX \`idx_pipeline_manifest_content_hash\` ON \`pipeline_manifest\` (\`content_hash\`);
+      -- M1 of the live T1, deleted live: its only copy is the bare row.
+      INSERT INTO pipeline_manifest (id, task_id, type, content, created_at)
+        VALUES ('M1', 'T1', 'research', 'deleted live', '2026-02-02T00:00:00Z');
+      -- A binding of a criterion only live holds (the lineage declares its key).
+      DROP TABLE IF EXISTS evidence_ac_bindings;
+      CREATE TABLE evidence_ac_bindings (id TEXT PRIMARY KEY, evidence_atom_id TEXT NOT NULL,
+        ac_id TEXT NOT NULL REFERENCES task_acceptance_criteria(id), binding_type TEXT NOT NULL);
+    `);
+    // The bare family as the lineage built it: the twin's DDL under its bare name.
+    const bareNames: Array<[string, string]> = [
+      ['tasks_lifecycle_pipelines', 'lifecycle_pipelines'],
+      ['tasks_lifecycle_stages', 'lifecycle_stages'],
+      ['tasks_task_acceptance_criteria', 'task_acceptance_criteria'],
+      ['tasks_tasks', 'tasks'],
+    ];
+    for (const [twin, bare] of bareNames.slice(0, 3)) {
+      const { sql } = live
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(twin) as { sql: string };
+      live.exec(`DROP TABLE IF EXISTS ${bare}`);
+      live.exec(bareNames.reduce((s, [from, to]) => s.replaceAll(`\`${from}\``, `\`${to}\``), sql));
+    }
+    live.exec(`
+      INSERT INTO lifecycle_stages (id, pipeline_id, stage_name, status, sequence)
+        VALUES ('S9', 'P9', 'research', 'completed', 1);
+      INSERT INTO evidence_ac_bindings (id, evidence_atom_id, ac_id, binding_type)
+        VALUES ('B9', 'atom-9', 'AC9', 'satisfies');
+    `);
+    expect(
+      (
+        live
+          .prepare("SELECT count(*) AS n FROM pragma_foreign_key_list('lifecycle_stages')")
+          .get() as { n: number }
+      ).n,
+    ).toBeGreaterThan(0);
+    live.close();
+    repointManifest.on = true;
+    const { reconcileSupersededStores } = await import('../exodus/index.js');
+    const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
+    expect(result.outcome).toBe('reconciled');
+    expect(
+      result.conflicts
+        .filter((c) => c.reason === 'older-copy-skipped')
+        .map((c) => c.sourceTable)
+        .sort(),
+    ).toEqual(['evidence_ac_bindings', 'lifecycle_stages', 'pipeline_manifest', 'task_labels']);
+    const after = new DatabaseSync(liveDb, { readOnly: true });
+    try {
+      const count = (sql: string): number => Number((after.prepare(sql).get() as { n: number }).n);
+      expect(count("SELECT count(*) AS n FROM docs_pipeline_manifest WHERE id = 'M1'")).toBe(0);
+      expect(count("SELECT count(*) AS n FROM tasks_lifecycle_stages WHERE id = 'S9'")).toBe(0);
+      expect(count("SELECT count(*) AS n FROM tasks_evidence_ac_bindings WHERE id = 'B9'")).toBe(0);
+    } finally {
+      after.close();
+    }
   });
 
   it('the same title with a creation time that does not parse stays undecided, never an older copy (T15013)', async () => {
