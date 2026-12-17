@@ -1,11 +1,18 @@
 /**
- * CLEO Tasks panel of the Orca plugin (T14462): a read-only view of one local
- * workspace's epics, tasks, acceptance criteria, evidence gates and worker claim.
+ * CLEO panel of the Orca plugin (T14462, T14451). Four tabs:
+ *
+ * - Tasks: the CLEO project of the focused (or chosen) local workspace, its
+ *   epics and tasks, and the open task's acceptance, evidence and claim, with
+ *   the task actions (start, complete, block, add a note, launch an agent).
+ * - Waves: the dependency waves of the open epic.
+ * - Portfolio: every registered CLEO project, counted; a row opens its workspace.
+ * - Agents: the agents and past sessions of the workspace; resume a session.
  *
  * This file only draws. What is read when, and which answer may still be drawn,
- * is decided in `panel-state.ts`; here its cells become Orca atoms and its
- * requests become `plugin.request` to the plugin worker, which runs the bounded
- * `cleo` reads. Orca loads this file as written: no build step.
+ * is decided in `panel-state.ts` and `panel-views.ts`; here their cells become
+ * Orca atoms and their requests become `plugin.request` to the plugin worker,
+ * which runs the bounded `cleo` calls and the Orca host calls. Orca loads this
+ * file as written: no build step.
  */
 
 import {
@@ -26,17 +33,33 @@ import {
   Select,
   Spinner,
   Stack,
+  Switch,
   set,
+  Tab,
+  Table,
+  Tabs,
   Text,
+  Textarea,
   Tree,
   type TreeItem,
 } from 'orca';
-import { createPanelState, KEY_SEPARATOR, STATUS_OPTIONS } from './panel-state.ts';
+import {
+  CONFIRMED_ACTIONS,
+  createPanelState,
+  KEY_SEPARATOR,
+  type PendingConfirm,
+  STATUS_OPTIONS,
+} from './panel-state.ts';
+import { createViewState, PANEL_VIEWS } from './panel-views.ts';
 import type {
+  AgentsView,
   CleoFailure,
   CleoFailureCode,
+  Portfolio,
+  ProjectSummary,
   TaskDetail,
   TaskRow,
+  WavePlan,
   WorkspaceList,
   WorkspaceOption,
   WorkspaceSelection,
@@ -58,6 +81,14 @@ const FAILURE_TITLES: Record<CleoFailureCode, string> = {
   'host-error': 'Orca could not complete the request',
 };
 
+/** How each task action is named on its button and in its confirmation. */
+const ACTION_LABELS = {
+  start: 'Start',
+  complete: 'Complete',
+  block: 'Block',
+  note: 'Add note',
+} as const;
+
 /** Backs one piece of panel state with an Orca atom; a `persistKey` keeps it between runs. */
 function atomCell<T>(initial: T, persistKey?: string) {
   const store =
@@ -70,19 +101,68 @@ const state = createPanelState(atomCell, {
   workspaces: (signal) => plugin.request('cleo.workspaces', undefined, { signal }),
   tasks: (input, signal) => plugin.request('cleo.tasks', input, { signal }),
   task: (input, signal) => plugin.request('cleo.task', input, { signal }),
+  summary: (input, signal) => plugin.request('cleo.summary', input, { signal }),
+  action: (input, signal) => plugin.request('cleo.action', input, { signal, timeoutMs: 60_000 }),
+  launch: (input, signal) => plugin.request('cleo.launch', input, { signal }),
 });
 
+/** The Waves, Portfolio and Agents tabs, bound the same way. */
+const views = createViewState(atomCell, {
+  waves: (input, signal) => plugin.request('cleo.waves', input, { signal }),
+  portfolio: (signal) =>
+    plugin.request('cleo.portfolio', undefined, { signal, timeoutMs: 120_000 }),
+  openWorkspace: (input, signal) => plugin.request('cleo.openWorkspace', input, { signal }),
+  agents: (input, signal) => plugin.request('cleo.agents', input, { signal }),
+  resume: (input, signal) => plugin.request('cleo.resume', input, { signal }),
+});
+
+/** The text typed for a note or a block reason. */
+const draft = atomCell('');
+
+/** The agent "launch on task" starts. */
+const launchAgent = atomCell('claude');
+
+/** The epic the Waves tab shows: the open task when it is an epic, else its parent. */
+function waveEpic(): string | null {
+  const task = state.detail.get()?.task;
+  if (task === undefined) return null;
+  return task.type === 'epic' || task.type === 'saga' ? task.id : task.parentId;
+}
+
+/** Loads what a tab shows when it is opened. */
+function openView(view: string): void {
+  views.show(view);
+  const chosen = state.selection.get();
+  const shown = views.view.get();
+  if (shown === 'portfolio') void views.loadPortfolio();
+  if (shown === 'agents' && chosen) void views.loadAgents(chosen);
+  const epic = waveEpic();
+  if (shown === 'waves' && chosen && epic) void views.loadWaves(chosen, epic);
+}
+
 /**
- * Runs once before the first render: reloads on the refresh command and loads
- * the first view. The returned cleanup stops the reads in flight when the
- * panel closes.
+ * Runs once before the first render: listens to the worker, and loads the
+ * first view. The returned cleanup stops the reads in flight when the panel
+ * closes.
  *
  * @param ctx - Orca's panel context.
  */
 export function setup(ctx: PanelContext): () => void {
-  ctx.subscriptions.push(plugin.on('cleo.refresh', () => void state.refresh()));
-  void state.refresh();
-  return state.dispose;
+  ctx.subscriptions.push(
+    plugin.on('cleo.refresh', () => void state.refresh()),
+    plugin.on('cleo.focus', () => void state.focusChanged()),
+    plugin.on('cleo.changed', () => void state.refresh()),
+    plugin.on('cleo.view', ({ view }) => openView(view)),
+    plugin.on('cleo.agents', () => {
+      const chosen = state.selection.get();
+      if (views.view.get() === 'agents' && chosen) void views.loadAgents(chosen);
+    }),
+  );
+  void state.refresh().then(() => openView(views.view.get()));
+  return () => {
+    state.dispose();
+    views.dispose();
+  };
 }
 
 /** One task as a tree item, with its loaded children below it. */
@@ -147,6 +227,11 @@ function workspaceSection(list: WorkspaceList | null, chosen: WorkspaceSelection
   });
   return (
     <Stack gap="sm">
+      <Switch
+        label="Follow the focused workspace"
+        checked={state.followFocus.get()}
+        onChange={(on) => void state.setFollow(on)}
+      />
       <Select
         label="Workspace"
         placeholder="Choose a workspace"
@@ -307,22 +392,317 @@ function detailSection(shown: TaskDetail) {
   );
 }
 
-/**
- * The CLEO Tasks panel: toolbar, workspace picker, epic and task tree, and the
- * selected task's acceptance criteria, evidence gates and worker claim.
- */
-export default function Panel() {
-  const loading = state.pending.get() > 0;
+/** The project of the chosen workspace: its name, counts and current task. */
+function summarySection(summary: ProjectSummary | null, failed: CleoFailure | null) {
+  if (failed) return failureCallout(failed, summary !== null);
+  if (summary === null) return null;
+  const { counts, current } = summary;
+  return (
+    <KeyValue
+      label={`CLEO project ${summary.project}`}
+      items={[
+        { label: 'Current task', value: current ? `${current.id} ${current.title}` : 'none' },
+        { label: 'Open', value: counts.open },
+        { label: 'Active', value: counts.active },
+        {
+          label: 'Blocked',
+          value: counts.blocked,
+          tone: counts.blocked > 0 ? ('warning' as const) : ('neutral' as const),
+        },
+      ]}
+    />
+  );
+}
+
+/** What a pending write will do, in words. */
+function confirmText(write: PendingConfirm): string {
+  if (write.kind === 'launch') {
+    return `Launch ${write.agent} in this workspace on ${write.taskId}, with CLEO_TASK_ID set?`;
+  }
+  if (write.action === 'block') return `Mark ${write.taskId} blocked: "${write.text ?? ''}"?`;
+  return `Complete ${write.taskId}? CLEO re-checks its evidence gates first.`;
+}
+
+/** Start, complete, block, add a note, launch an agent; with the confirmation in line. */
+function actionSection(shown: TaskDetail) {
+  const busy = state.writing.get();
+  const pending = state.confirming.get();
+  const result = state.writeResult.get();
+  const text = draft.get().trim();
+  const agents = views.agents.data.get()?.launchable ?? ['claude', 'codex', 'opencode'];
+  return (
+    <Stack gap="sm">
+      <Heading level={3}>Actions</Heading>
+      <Row gap="xs">
+        {(['start', 'complete'] as const).map((action) => (
+          <Button
+            key={action}
+            size="sm"
+            variant={action === 'start' ? 'solid' : 'outline'}
+            disabled={busy || pending !== null}
+            onPress={() => void state.requestAction(action)}
+          >
+            {ACTION_LABELS[action]}
+          </Button>
+        ))}
+      </Row>
+      <Textarea
+        label="Note or block reason"
+        rows={2}
+        maxLength={2000}
+        value={draft.get()}
+        onChange={(value) => draft.set(value)}
+      />
+      <Row gap="xs">
+        {(['note', 'block'] as const).map((action) => (
+          <Button
+            key={action}
+            size="sm"
+            variant="outline"
+            tone={action === 'block' ? 'warning' : 'neutral'}
+            disabled={busy || pending !== null || text === ''}
+            onPress={() => {
+              void state.requestAction(action, text);
+              if (!CONFIRMED_ACTIONS.includes(action)) draft.set('');
+            }}
+          >
+            {ACTION_LABELS[action]}
+          </Button>
+        ))}
+      </Row>
+      <Row gap="xs" align="end">
+        <Select
+          label="Agent"
+          value={launchAgent.get()}
+          options={agents.map((agent) => ({ value: agent, label: agent }))}
+          onChange={(value) => launchAgent.set(value)}
+        />
+        <Button
+          size="sm"
+          variant="outline"
+          icon="agent"
+          disabled={busy || pending !== null}
+          onPress={() => state.requestLaunch(launchAgent.get())}
+        >
+          {`Launch on ${shown.task.id}`}
+        </Button>
+      </Row>
+      {pending ? (
+        <Callout tone="warning" title="Confirm" icon="warning">
+          <Text>{confirmText(pending)}</Text>
+          <Row gap="xs">
+            <Button
+              size="sm"
+              tone="warning"
+              onPress={() => {
+                void state.confirm();
+                if (pending.kind === 'action' && pending.action === 'block') draft.set('');
+              }}
+            >
+              Confirm
+            </Button>
+            <Button size="sm" variant="ghost" onPress={state.dismiss}>
+              Cancel
+            </Button>
+          </Row>
+        </Callout>
+      ) : null}
+      {result ? (
+        <Callout tone={result.ok ? 'success' : 'danger'} icon={result.ok ? 'check' : 'error'}>
+          <Text>{result.message}</Text>
+        </Callout>
+      ) : null}
+    </Stack>
+  );
+}
+
+/** The Tasks tab: workspace, project summary, tree, and the open task with its actions. */
+function tasksTab() {
   const list = state.workspaceList.get();
   const listFailure = state.workspaceFailure.get();
   const chosen = state.selection.get();
-  const message = state.notice.get();
   const shown = state.detail.get();
   const shownFailure = state.detailFailure.get();
   return (
     <Stack gap="md">
+      {listFailure ? failureCallout(listFailure, list !== null) : null}
+      {workspaceSection(list, chosen)}
+      {chosen ? summarySection(state.summary.get(), state.summaryFailure.get()) : null}
+      {chosen ? taskSection(state.epics.get(), state.taskFailure.get()) : null}
+      {shownFailure ? failureCallout(shownFailure, shown !== null) : null}
+      {shown ? detailSection(shown) : null}
+      {shown ? actionSection(shown) : null}
+    </Stack>
+  );
+}
+
+/** The Waves tab: the dependency waves of the open epic. */
+function wavesTab(plan: WavePlan | null, failed: CleoFailure | null) {
+  const epic = waveEpic();
+  if (epic === null) {
+    return (
+      <EmptyState
+        title="No epic open"
+        description="Open an epic, or a task of one, in the Tasks tab to see its waves."
+        icon="layers"
+      />
+    );
+  }
+  return (
+    <Stack gap="sm">
+      {failed ? failureCallout(failed, plan !== null) : null}
+      {plan ? (
+        <Text muted size="xs">
+          {`${plan.epicId}: ${plan.waves.length} waves, ${plan.totalTasks} tasks${plan.truncated ? ' (only part shown)' : ''}.`}
+        </Text>
+      ) : null}
+      {plan?.waves.map((wave) => (
+        <List key={String(wave.number)} label={`Wave ${wave.number} · ${wave.status}`}>
+          {wave.tasks.map((task) => (
+            <ListItem
+              key={task.id}
+              title={`${task.id} ${task.title}`}
+              description={
+                task.blockedBy.length > 0
+                  ? `${task.status} · waits on ${task.blockedBy.join(', ')}`
+                  : `${task.status}${task.ready ? ' · ready' : ''}`
+              }
+              icon={task.ready ? 'play' : 'file-text'}
+              onPress={() => {
+                views.show('tasks');
+                void state.selectTask({ key: task.id });
+              }}
+            />
+          ))}
+        </List>
+      ))}
+    </Stack>
+  );
+}
+
+/** The Portfolio tab: every registered CLEO project, counted. */
+function portfolioTab(shown: Portfolio | null, failed: CleoFailure | null) {
+  return (
+    <Stack gap="sm">
+      {failed ? failureCallout(failed, shown !== null) : null}
+      {shown?.truncated ? (
+        <Text
+          muted
+          size="xs"
+        >{`Showing ${shown.projects.length} of ${shown.total} projects.`}</Text>
+      ) : null}
+      <Table
+        label="CLEO projects"
+        loading={views.portfolio.loading.get()}
+        emptyText="CLEO's registry lists no projects."
+        maxHeight="lg"
+        columns={[
+          { key: 'name', label: 'Project' },
+          { key: 'open', label: 'Open', align: 'end', width: 'xs' },
+          { key: 'active', label: 'Active', align: 'end', width: 'xs' },
+          { key: 'blocked', label: 'Blocked', align: 'end', width: 'xs' },
+          { key: 'orca', label: 'In Orca', width: 'sm', hideBelow: 'sm' },
+        ]}
+        rows={(shown?.projects ?? []).map((project) => ({
+          key: project.projectId,
+          disabled: project.workspaceId === null,
+          cells: {
+            name: project.note ? `${project.name} (${project.note})` : project.name,
+            open: project.counts?.open ?? null,
+            active: project.counts?.active ?? null,
+            blocked: project.counts?.blocked ?? null,
+            orca: project.workspaceId ? 'open' : project.inOrca ? 'no workspace' : 'no',
+          },
+        }))}
+        onRowAction={({ key }) => {
+          const project = shown?.projects.find((row) => row.projectId === key);
+          if (project?.workspaceId) void views.openWorkspace(project.workspaceId);
+        }}
+      />
+      <Text muted size="xs">
+        Press Enter or double-click a project to open its Orca workspace.
+      </Text>
+    </Stack>
+  );
+}
+
+/** The Agents tab: running agents, and past sessions to resume. */
+function agentsTab(shown: AgentsView | null, failed: CleoFailure | null) {
+  const chosen = state.selection.get();
+  if (chosen === null) return <Text muted>Choose a workspace in the Tasks tab first.</Text>;
+  return (
+    <Stack gap="sm">
+      {failed ? failureCallout(failed, shown !== null) : null}
+      <Table
+        label="Agents in this workspace"
+        emptyText="No agent runs in this workspace."
+        loading={views.agents.loading.get()}
+        columns={[
+          { key: 'agent', label: 'Agent', width: 'sm' },
+          { key: 'title', label: 'Title' },
+          { key: 'state', label: 'State', width: 'sm' },
+          { key: 'since', label: 'Since', width: 'sm', hideBelow: 'sm' },
+        ]}
+        rows={(shown?.agents ?? []).map((agent) => ({
+          key: agent.key,
+          cells: {
+            agent: agent.agent,
+            title: agent.task ?? agent.title,
+            state: agent.state,
+            since: { type: 'relative', at: agent.since, format: 'short' },
+          },
+        }))}
+      />
+      <Heading level={3}>Past sessions</Heading>
+      {shown?.sessionsError ? (
+        <Text muted size="xs">
+          {shown.sessionsError}
+        </Text>
+      ) : null}
+      <List label="Past agent sessions">
+        {(shown?.sessions ?? []).map((session) => (
+          <ListItem
+            key={session.sessionId}
+            title={session.title || session.sessionId}
+            description={`${session.agent}${session.running ? ' · running' : ''}`}
+            icon="agent"
+            disabled={!session.resumable}
+            onPress={() => void views.resume(chosen, session.sessionId, session.agent)}
+          />
+        ))}
+      </List>
+      <Text muted size="xs">
+        Press a past session to resume it in a new terminal.
+      </Text>
+    </Stack>
+  );
+}
+
+/** The selected tab's content; the others draw nothing, to stay well under Orca's node limit. */
+function viewContent() {
+  switch (views.view.get()) {
+    case 'waves':
+      return wavesTab(views.waves.data.get(), views.waves.failure.get());
+    case 'portfolio':
+      return portfolioTab(views.portfolio.data.get(), views.portfolio.failure.get());
+    case 'agents':
+      return agentsTab(views.agents.data.get(), views.agents.failure.get());
+    default:
+      return tasksTab();
+  }
+}
+
+/**
+ * The CLEO panel: toolbar, then the Tasks, Waves, Portfolio and Agents tabs.
+ */
+export default function Panel() {
+  const loading = state.pending.get() > 0;
+  const message = state.notice.get();
+  const viewMessage = views.message.get();
+  return (
+    <Stack gap="md">
       <Row justify="between" align="center">
-        <Heading level={2}>CLEO Tasks</Heading>
+        <Heading level={2}>CLEO</Heading>
         <Row gap="xs" align="center">
           {loading ? <Spinner label="Reading CLEO" /> : null}
           <Button variant="ghost" size="sm" icon="stop" disabled={!loading} onPress={state.cancel}>
@@ -333,7 +713,10 @@ export default function Panel() {
             size="sm"
             icon="refresh"
             disabled={loading}
-            onPress={() => void state.refresh()}
+            onPress={() => {
+              void state.refresh();
+              openView(views.view.get());
+            }}
           >
             Refresh
           </Button>
@@ -344,11 +727,21 @@ export default function Panel() {
           <Text>{message}</Text>
         </Callout>
       ) : null}
-      {listFailure ? failureCallout(listFailure, list !== null) : null}
-      {workspaceSection(list, chosen)}
-      {chosen ? taskSection(state.epics.get(), state.taskFailure.get()) : null}
-      {shownFailure ? failureCallout(shownFailure, shown !== null) : null}
-      {shown ? detailSection(shown) : null}
+      {viewMessage ? (
+        <Callout
+          tone={viewMessage.ok ? 'success' : 'danger'}
+          icon={viewMessage.ok ? 'check' : 'error'}
+        >
+          <Text>{viewMessage.text}</Text>
+        </Callout>
+      ) : null}
+      <Tabs label="CLEO views" value={views.view.get()} onChange={openView}>
+        {PANEL_VIEWS.map((view) => (
+          <Tab key={view.value} value={view.value} label={view.label}>
+            {view.value === views.view.get() ? viewContent() : null}
+          </Tab>
+        ))}
+      </Tabs>
     </Stack>
   );
 }

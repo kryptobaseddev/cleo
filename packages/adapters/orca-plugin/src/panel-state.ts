@@ -1,5 +1,5 @@
 /**
- * State and behaviour of the CLEO Tasks panel, without Orca (T14462).
+ * State and behaviour of the CLEO panel's Tasks view, without Orca (T14462, T14451).
  *
  * `panel.tsx` draws what this module holds and binds it to Orca: cells become
  * atoms, requests become `plugin.request`. Keeping every decision here (what
@@ -7,12 +7,25 @@
  * vitest suite in `packages/adapters` prove it in CI, where Orca's own test
  * kit does not exist.
  *
- * Three values survive a panel run: the workspace choice, the status filter
- * and the open task. Everything else is the last answer, held in memory.
+ * Four values survive a panel run: whether the panel follows Orca's focused
+ * workspace, the workspace choice, the status filter and the open task.
+ * Everything else is the last answer, held in memory.
+ *
+ * Following focus (the default): whenever the worker reports that the focused
+ * workspace changed, and on every refresh, the panel switches to the focused
+ * workspace when it is a single local workspace. Picking a workspace by hand
+ * turns following off; the picker is the fallback when the focus is remote,
+ * ambiguous or not a workspace at all.
  */
 
 import type {
+  AgentStarted,
   CleoFailure,
+  LaunchRequest,
+  ProjectSummary,
+  TaskAction,
+  TaskActionRequest,
+  TaskActionResult,
   TaskDetail,
   TaskDetailRequest,
   TaskListRequest,
@@ -20,6 +33,7 @@ import type {
   TaskRow,
   TaskStatusFilter,
   WorkspaceList,
+  WorkspaceRequest,
   WorkspaceSelection,
 } from './protocol.ts';
 
@@ -37,7 +51,21 @@ export type PanelRequests = {
   workspaces(signal: AbortSignal): Promise<WorkspaceList | CleoFailure>;
   tasks(input: TaskListRequest, signal: AbortSignal): Promise<TaskPage | CleoFailure>;
   task(input: TaskDetailRequest, signal: AbortSignal): Promise<TaskDetail | CleoFailure>;
+  summary(input: WorkspaceRequest, signal: AbortSignal): Promise<ProjectSummary | CleoFailure>;
+  action(input: TaskActionRequest, signal: AbortSignal): Promise<TaskActionResult | CleoFailure>;
+  launch(input: LaunchRequest, signal: AbortSignal): Promise<AgentStarted | CleoFailure>;
 };
+
+/**
+ * A write the person asked for and must confirm before it runs: completing or
+ * blocking a task, or launching an agent on it.
+ */
+export type PendingConfirm =
+  | { kind: 'action'; action: TaskAction; taskId: string; text?: string }
+  | { kind: 'launch'; agent: string; taskId: string };
+
+/** Task writes that change what other people and agents rely on, so they are confirmed first. */
+export const CONFIRMED_ACTIONS: readonly TaskAction[] = ['complete', 'block'];
 
 /** Loaded children of one task, as the last `cleo list --parent` page gave them. */
 export type ChildPage = {
@@ -80,6 +108,7 @@ export function taskIdOf(key: string): string {
  * @param requests - Asks the plugin worker.
  */
 export function createPanelState(cell: CellFactory, requests: PanelRequests) {
+  const followFocus = cell<boolean>(true, 'follow');
   const selection = cell<WorkspaceSelection | null>(null, 'selection');
   const statusFilter = cell<TaskStatusFilter>('active', 'status');
   const selectedKey = cell<string | null>(null, 'task');
@@ -96,6 +125,11 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
   const detailFailure = cell<CleoFailure | null>(null);
   const pending = cell(0);
   const notice = cell<string | null>(null);
+  const summary = cell<ProjectSummary | null>(null);
+  const summaryFailure = cell<CleoFailure | null>(null);
+  const confirming = cell<PendingConfirm | null>(null);
+  const writing = cell(false);
+  const writeResult = cell<{ ok: boolean; message: string } | null>(null);
 
   /** Covers every read of the current workspace, filter and refresh. */
   let generation = new AbortController();
@@ -194,11 +228,27 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
     return true;
   }
 
-  /** Reloads the tree of the chosen workspace: epics, open branches, then the open task. */
+  /** Loads CLEO's summary of the chosen workspace: project, counts, current task. */
+  async function loadSummary(): Promise<void> {
+    const chosen = selection.get();
+    if (chosen === null) return;
+    const answer = await ask(generation.signal, (signal) =>
+      requests.summary({ selection: chosen }, signal),
+    );
+    if (!answer.ok) {
+      if (answer.code !== 'cancelled') summaryFailure.set(answer);
+      return;
+    }
+    summaryFailure.set(null);
+    summary.set(answer);
+  }
+
+  /** Reloads the chosen workspace: summary, epics, open branches, then the open task. */
   async function loadTasks(): Promise<void> {
     // A cancel or a new choice replaces the generation: this run then stops between reads.
     const { signal } = generation;
-    if (!(await loadEpics(0))) return;
+    await loadSummary();
+    if (signal.aborted || !(await loadEpics(0))) return;
     for (const key of expanded.get()) {
       if (signal.aborted) return;
       await loadChildren(taskIdOf(key));
@@ -209,6 +259,10 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
 
   /** Forgets every loaded task. Used when the workspace or the filter changes. */
   function clearTasks(): void {
+    summary.set(null);
+    summaryFailure.set(null);
+    confirming.set(null);
+    writeResult.set(null);
     epics.set(null);
     epicPage.set(null);
     taskFailure.set(null);
@@ -235,6 +289,20 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
     }
     workspaceFailure.set(null);
     workspaceList.set(answer);
+    if (followFocus.get()) {
+      const focused = answer.workspaces.find((option) => option.focused);
+      if (focused && focused.blocked === null && focused.id !== selection.get()?.id) {
+        selection.set({ id: focused.id, hostId: focused.hostId, path: focused.path });
+        clearTasks();
+      } else if (
+        answer.focus.name !== null &&
+        (focused === undefined || focused.blocked !== null)
+      ) {
+        notice.set(
+          `The focused workspace "${answer.focus.name}" is not one local workspace, so it cannot be read here. Showing the workspace chosen below.`,
+        );
+      }
+    }
     const chosen = selection.get();
     if (chosen === null) return;
     const listed = answer.workspaces.find((workspace) => workspace.id === chosen.id);
@@ -260,9 +328,95 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
     if (!option || option.blocked !== null) return Promise.resolve();
     abortReads();
     notice.set(null);
+    followFocus.set(false);
     selection.set({ id: option.id, hostId: option.hostId, path: option.path });
     clearTasks();
     return loadTasks();
+  }
+
+  /** The person turned following the focused workspace on or off. */
+  function setFollow(on: boolean): Promise<void> {
+    followFocus.set(on);
+    return on ? refresh() : Promise.resolve();
+  }
+
+  /** The worker reports a new focused workspace; a following panel switches to it. */
+  function focusChanged(): Promise<void> {
+    return followFocus.get() ? refresh() : Promise.resolve();
+  }
+
+  /** Runs a confirmed write, then reloads what it may have changed. */
+  async function runWrite(write: PendingConfirm): Promise<void> {
+    const chosen = selection.get();
+    if (chosen === null) return;
+    confirming.set(null);
+    writing.set(true);
+    writeResult.set(null);
+    const signal = new AbortController().signal;
+    try {
+      const answer =
+        write.kind === 'launch'
+          ? await ask(signal, (s) =>
+              requests.launch({ selection: chosen, taskId: write.taskId, agent: write.agent }, s),
+            )
+          : await ask(signal, (s) =>
+              requests.action(
+                {
+                  selection: chosen,
+                  taskId: write.taskId,
+                  action: write.action,
+                  ...(write.text === undefined ? {} : { text: write.text }),
+                },
+                s,
+              ),
+            );
+      writeResult.set(
+        answer.ok
+          ? { ok: true, message: describeWrite(write) }
+          : { ok: false, message: answer.message },
+      );
+    } finally {
+      writing.set(false);
+    }
+    if (write.kind === 'action') await loadTasks();
+  }
+
+  /**
+   * The person asked for a write on the open task. `start` and `note` run at
+   * once; `complete` and `block` wait for {@link confirm}.
+   */
+  function requestAction(action: TaskAction, text?: string): Promise<void> {
+    const taskId = detail.get()?.task.id;
+    if (taskId === undefined || writing.get()) return Promise.resolve();
+    const write: PendingConfirm = {
+      kind: 'action',
+      action,
+      taskId,
+      ...(text === undefined ? {} : { text }),
+    };
+    if (CONFIRMED_ACTIONS.includes(action)) {
+      confirming.set(write);
+      return Promise.resolve();
+    }
+    return runWrite(write);
+  }
+
+  /** The person asked to launch an agent on the open task; it waits for {@link confirm}. */
+  function requestLaunch(agent: string): void {
+    const taskId = detail.get()?.task.id;
+    if (taskId === undefined || writing.get()) return;
+    confirming.set({ kind: 'launch', agent, taskId });
+  }
+
+  /** The person confirmed the pending write. */
+  function confirm(): Promise<void> {
+    const write = confirming.get();
+    return write === null ? Promise.resolve() : runWrite(write);
+  }
+
+  /** The person dismissed the pending write; nothing runs. */
+  function dismiss(): void {
+    confirming.set(null);
   }
 
   /** The person changed the epic status filter. */
@@ -304,6 +458,18 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
   }
 
   return {
+    followFocus,
+    summary,
+    summaryFailure,
+    confirming,
+    writing,
+    writeResult,
+    setFollow,
+    focusChanged,
+    requestAction,
+    requestLaunch,
+    confirm,
+    dismiss,
     selection,
     statusFilter,
     selectedKey,
@@ -329,4 +495,20 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
     /** Stops every read in flight; called when the panel closes. */
     dispose: abortReads,
   };
+}
+
+/**
+ * What a write did, in words, for the panel to show once it succeeded.
+ *
+ * @param write - The confirmed or immediate write.
+ */
+export function describeWrite(write: PendingConfirm): string {
+  if (write.kind === 'launch') return `Launched ${write.agent} on ${write.taskId}.`;
+  const done: Record<TaskAction, string> = {
+    start: 'Started',
+    complete: 'Completed',
+    block: 'Blocked',
+    note: 'Added a note to',
+  };
+  return `${done[write.action]} ${write.taskId}.`;
 }
