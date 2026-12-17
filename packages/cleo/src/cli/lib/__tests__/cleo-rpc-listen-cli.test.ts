@@ -10,8 +10,6 @@ import { fileURLToPath } from 'node:url';
 import type { AgentMbxRpcMessageRow } from '@cleocode/runtime/gateway/mcp';
 import { describe, expect, it } from 'vitest';
 import {
-  agentMbxCoreCandidates,
-  agentMbxRelayCandidates,
   CLEO_RPC_HOST_MAILBOX,
   CloudListenError,
   cloudListenSenderWiring,
@@ -145,44 +143,6 @@ describe('parseCloudListenArgs', () => {
   });
 });
 
-describe('agentMbxCoreCandidates', () => {
-  const launcher = [
-    '#!/bin/sh',
-    "AGENTMBX_SEA=''",
-    "AGENTMBX_NODE='/opt/homebrew/bin/node'",
-    "AGENTMBX_ENTRY='/opt/homebrew/lib/node_modules/agentmbx/bin/agentmbx.js'",
-  ].join('\n');
-
-  it('tries the override, the bare package, then the launcher package', () => {
-    expect(
-      agentMbxCoreCandidates(
-        { CLEO_AGENTMBX_CORE: '/x/agentmbx/dist/core.js' },
-        '/home/u',
-        () => launcher,
-      ),
-    ).toEqual([
-      'file:///x/agentmbx/dist/core.js',
-      'agentmbx/core',
-      'file:///opt/homebrew/lib/node_modules/agentmbx/dist/core.js',
-    ]);
-  });
-
-  it('reads the launcher from ~/.local/share/agentmbx/bin/agentmbx only', () => {
-    const seen: string[] = [];
-    agentMbxCoreCandidates({}, '/home/u', (p) => {
-      seen.push(p);
-      return null;
-    });
-    expect(seen).toEqual(['/home/u/.local/share/agentmbx/bin/agentmbx']);
-  });
-
-  it('ignores a launcher without an absolute entry', () => {
-    expect(agentMbxCoreCandidates({}, '/h', () => "AGENTMBX_ENTRY='rel/agentmbx.js'")).toEqual([
-      'agentmbx/core',
-    ]);
-  });
-});
-
 describe('relay-direct flags (Phase 1.7b)', () => {
   const ENR = '01a27157-f5b0-7b68-a735-a8791561f9bf';
   const base = {
@@ -271,25 +231,6 @@ describe('readKeyPairFile', () => {
       /publicKey, privateKey/,
     );
     expect(() => readKeyPairFile(join(dir, 'missing.key'))).toThrow(/cannot read/);
-  });
-});
-
-describe('agentMbxRelayCandidates', () => {
-  it('orders the override, the bare package, then the launcher package', () => {
-    const launcher =
-      "#!/bin/sh\nAGENTMBX_ENTRY='/opt/n/lib/node_modules/agentmbx/bin/agentmbx.js'\n";
-    expect(
-      agentMbxRelayCandidates(
-        { CLEO_AGENTMBX_RELAY: '/x/relay-stateless.js' },
-        '/home/u',
-        () => launcher,
-      ),
-    ).toEqual([
-      'file:///x/relay-stateless.js',
-      'agentmbx/relay',
-      'file:///opt/n/lib/node_modules/agentmbx/dist/relay-stateless.js',
-    ]);
-    expect(agentMbxRelayCandidates({}, '/home/u', () => null)).toEqual(['agentmbx/relay']);
   });
 });
 
