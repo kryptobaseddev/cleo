@@ -8,8 +8,8 @@
  * @task T15044
  */
 
-import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { defineCommand } from '../lib/define-cli-command.js';
 
 /**
  * `cleo note <taskId> "<text>"` — alias of `cleo update <taskId> --note "<text>"`.
