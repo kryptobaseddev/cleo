@@ -20,6 +20,7 @@ import type {
 import type { MviDigest } from '../mvi.js';
 import type { AttentionScopeKind } from './attention.js';
 import type { MemoryCompactHit } from './memory.js';
+import type { TaskRunbook } from './tasks.js';
 
 /**
  * A minimal preview element for the attention digest (T11374 · Epic T11288).
@@ -207,6 +208,11 @@ export interface FocusShowResult {
   identity: FocusIdentity;
   /** Scope hierarchy (saga → epic → task) derived from ancestry. */
   scope: FocusScope;
+  /**
+   * The task's runbook: its commands or queries and when to run them (T15039).
+   * Omitted when the task carries none.
+   */
+  runbook?: TaskRunbook;
   /**
    * Saga member Epics with rollup statuses.
    * Populated only when `id` resolves to a Saga (`type='saga'`).

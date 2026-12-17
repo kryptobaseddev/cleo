@@ -9,6 +9,7 @@ import type {
   TaskRecord,
   TaskRecordRelationCounts,
   TaskRef,
+  TaskRunbook,
   TaskShowAttachmentEntry,
   TaskShowRelationsEntry,
   TasksShowResult,
@@ -350,15 +351,53 @@ export async function taskShowOperation(
     const task = await taskToShowRecord(projectRoot, detail, attachments);
     await noteRecoveredLegacyTasks(projectRoot, params.taskId);
     await noteStaleGates(projectRoot, detail);
+    const runbook = await readShowRunbook(projectRoot, params.taskId, attachments);
     return engineSuccess({
       task,
       view,
       attachments,
+      ...(runbook !== null ? { runbook } : {}),
       ...(params.relations ? { relations: buildExpandedRelations(detail, attachments) } : {}),
       ...(detail.acRows != null && detail.acRows.length > 0 ? { acRows: detail.acRows } : {}),
     });
   } catch (err: unknown) {
     return caughtToEngineError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
+  }
+}
+
+/**
+ * Read the task's runbook (T15039) when one of its docs is a runbook. The
+ * docs read model loads only then, so a plain show keeps its startup budget
+ * (gate 39). A runbook that cannot be read is left out and recorded as a
+ * `W_RUNBOOK_UNREADABLE` warning (focus records the same failure in its
+ * `sourceDiagnostics.runbook`): the task is shown either way, and its
+ * attachments still name the runbook doc.
+ *
+ * @param projectRoot - Absolute path to the project root.
+ * @param taskId - The task being shown.
+ * @param attachments - The task's attachments.
+ * @returns The runbook, or `null` when the task has none or it could not be read.
+ * @task T15039
+ */
+export async function readShowRunbook(
+  projectRoot: string,
+  taskId: string,
+  attachments: readonly TaskShowAttachmentEntry[],
+): Promise<TaskRunbook | null> {
+  if (!attachments.some((a) => a.type === 'runbook')) return null;
+  try {
+    const { readTaskRunbook } = await import('../docs/runbook.js');
+    return await readTaskRunbook(projectRoot, taskId);
+  } catch (error) {
+    const { pushWarning } = await import('../output.js');
+    pushWarning({
+      // @sync-invariant none:input-shape an advisory note on a read; it refuses nothing
+      code: 'W_RUNBOOK_UNREADABLE',
+      message:
+        `${taskId} has a runbook doc that could not be read (${error instanceof Error ? error.message : String(error)}); ` +
+        'it is left out of this show. Its attachments list names it; cleo docs fetch <slug> --content reads it.',
+    });
+    return null;
   }
 }
 

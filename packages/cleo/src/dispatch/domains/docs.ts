@@ -1486,6 +1486,22 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
             }
           }
 
+          // T15039 (D11272): a runbook belongs to a task, and a task has one
+          // runbook, updated in place: a second one is refused before any write.
+          if (type === 'runbook') {
+            const { runbookAddRefusal } = await import('@cleocode/core/docs/runbook');
+            const refusal = await runbookAddRefusal(projectRoot, String(ownerId));
+            if (refusal !== null) {
+              return lafsError(
+                'E_DOC_DUPLICATE', // @sync-invariant none:input-shape a second runbook for a task is refused before anything is written
+                refusal.message,
+                'add',
+                refusal.fix,
+                refusal.existing !== null ? { existing: refusal.existing } : undefined,
+              );
+            }
+          }
+
           // T14109 (D11210): update before create. A doc that likely
           // duplicates an existing one is refused and routed to
           // `cleo docs update <slug>`, unless --new-because says why it is new.

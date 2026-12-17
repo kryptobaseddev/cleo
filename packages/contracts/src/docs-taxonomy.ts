@@ -121,7 +121,7 @@ export interface DocKindMetadata {
 }
 
 // ---------------------------------------------------------------------------
-// Built-in registry (14 canonical kinds)
+// Built-in registry (15 canonical kinds)
 // ---------------------------------------------------------------------------
 
 /**
@@ -267,6 +267,17 @@ export const BUILTIN_DOC_KINDS: ReadonlyArray<DocKindMetadata> = [
     publishDir: 'docs/migration',
     requiresEntityId: false,
     requiredSections: [],
+  },
+  {
+    kind: 'runbook',
+    label: 'Runbook',
+    description:
+      "A task's runnable procedure: commands or queries in fenced blocks and a Schedule: line; one per task, updated in place (T15039)",
+    defaultOwnerKind: 'task',
+    publishDir: 'docs/runbook',
+    requiresEntityId: false,
+    requiredSections: [],
+    storeOnly: true,
   },
 ];
 

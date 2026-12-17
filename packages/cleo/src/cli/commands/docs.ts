@@ -49,6 +49,8 @@ import { getOperationParams, paramsToCittyArgs } from '../lib/registry-args.js';
 import { assertKnownFlags, UnknownFlagError } from '../lib/strict-args.js';
 import { cliError, cliOutput, humanInfo } from '../renderers/index.js';
 import { auditCommand } from './docs/audit.js';
+// T15039 — citation lint (`citations <file> | --doc <slug> | --content <text>`).
+import { citationsCommand } from './docs/citations.js';
 // T13598 — decision_adr_links writer verbs (`link-decision` / `unlink-decision`).
 import { linkDecisionCommand, unlinkDecisionCommand } from './docs/decision-link.js';
 // T10164 — DocProvenanceResponse-typed graph verb (`--root <slug>|<taskId>`).
@@ -2443,6 +2445,8 @@ export const docsCommand = defineCommand({
     stats: statsCommand,
     // T14111 — docs.rot stale/duplicate/orphaned report (read-only, git only)
     rot: rotCommand,
+    // T15039 — citation lint: cited tasks, runbooks, docs and paths that are not there
+    citations: citationsCommand,
     // T13360 — docs.migrate legacy docs import (harness-bracketed, idempotent)
     migrate: migrateCommand,
     // T14113 — docs.modernize (dry run / apply / rollback)
