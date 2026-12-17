@@ -659,6 +659,17 @@ export async function getSystemHealth(
     // An unreadable enrollment must not break doctor; resolveOverrideCap audits it.
   }
 
+  // T15040: a stale CAAMP-managed protocol block in the project's AGENTS.md or
+  // CLAUDE.md loads a second, older protocol version; `cleo doctor --fix` refreshes it.
+  const injection = checkInjection(projectRoot);
+  checks.push({
+    name: 'injection_health',
+    status:
+      injection.status === 'passed' ? 'pass' : injection.status === 'failed' ? 'fail' : 'warn',
+    message: injection.fix ? `${injection.message}. Run: ${injection.fix}` : injection.message,
+    details: injection.details,
+  });
+
   // T14141: standing release authorizations an agent's `cleo release cut --yes`
   // may use, so the owner sees what is active and anything tampered.
   try {

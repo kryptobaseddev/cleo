@@ -15,6 +15,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -41,6 +42,7 @@ import { resolveGlobalHubContent } from './system/cleo-link.js';
 import {
   CAAMP_DAMAGED_END_PATTERN_SOURCE,
   CAAMP_DAMAGED_START_PATTERN_SOURCE,
+  CAAMP_SOURCE_STAMP_PATTERN_SOURCE,
   GLOBAL_INSTRUCTION_REFRESH_COMMAND,
   type GlobalInstructionRefreshReport,
   type GlobalInstructionStalenessReport,
@@ -770,6 +772,56 @@ export function buildContributorInjectionBlock(projectRoot: string): string | nu
 
 // ── Check injection health ───────────────────────────────────────────
 
+/** Repairs a stale managed project block: the `injection_health` doctor fixer (T15040). */
+const STALE_BLOCK_FIX = 'cleo doctor --fix';
+
+/**
+ * Stamped sources of the embedded CAAMP blocks in `content` that changed or no
+ * longer exist since delivery (T15040). An embedded block carries a copy of the
+ * protocol; once its source moves on, the copy is a second, older protocol
+ * version loaded beside the current one. Empty for a reference-only block.
+ */
+function staleEmbeddedSources(content: string): string[] {
+  const stale: string[] = [];
+  const blocks = content.match(/<!-- CAAMP:START -->[\s\S]*?<!-- CAAMP:END -->/g) ?? [];
+  for (const block of blocks) {
+    for (const [, encoded, expected] of block.matchAll(
+      new RegExp(CAAMP_SOURCE_STAMP_PATTERN_SOURCE, 'gm'),
+    )) {
+      if (!encoded || !expected) continue;
+      let source: string;
+      try {
+        source = decodeURIComponent(encoded);
+      } catch {
+        source = encoded;
+      }
+      let digest: string | null = null;
+      try {
+        digest = createHash('sha256').update(readFileSync(source)).digest('hex');
+      } catch {
+        // A missing or unreadable source is stale: the block can no longer be refreshed from it.
+      }
+      if (digest !== expected && !stale.includes(source)) stale.push(source);
+    }
+  }
+  return stale;
+}
+
+/** Warning for a managed block whose embedded protocol copy is stale (T15040). */
+function staleBlockWarning(file: string, path: string, stale: string[]): InjectionCheckResult {
+  return {
+    id: 'injection_health',
+    category: 'configuration',
+    status: 'warning',
+    message:
+      `${file} has a stale CAAMP-managed protocol block: ${stale.length} embedded source(s) ` +
+      `changed or missing since delivery (${stale.join(', ')}), so agents load an older protocol ` +
+      'version beside the current one',
+    details: { path, file, staleSources: stale },
+    fix: STALE_BLOCK_FIX,
+  };
+}
+
 /**
  * Verify injection health: AGENTS.md exists, has CAAMP markers,
  * markers are balanced, and @ references resolve.
@@ -898,6 +950,10 @@ export function checkInjection(projectRoot: string): InjectionCheckResult {
     }
   }
 
+  // Check 6: an embedded protocol copy whose sources moved on (T15040).
+  const staleAgents = staleEmbeddedSources(content);
+  if (staleAgents.length > 0) return staleBlockWarning('AGENTS.md', agentsMdPath, staleAgents);
+
   // Also check CLAUDE.md CAAMP marker integrity
   const claudeMdPath = join(projectRoot, 'CLAUDE.md');
   if (existsSync(claudeMdPath)) {
@@ -916,6 +972,9 @@ export function checkInjection(projectRoot: string): InjectionCheckResult {
           fix: 'cleo caamp repair',
         };
       }
+
+      const staleClaude = staleEmbeddedSources(claudeContent);
+      if (staleClaude.length > 0) return staleBlockWarning('CLAUDE.md', claudeMdPath, staleClaude);
 
       if (cStartCount === 0) {
         return {
