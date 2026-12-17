@@ -2,12 +2,12 @@
   "manifestVersion": 2,
   "id": "cleo",
   "name": "CLEO",
-  "version": "0.1.0",
-  "description": "Read-only CLEO task and epic view for a workspace on this machine. It runs bounded cleo CLI reads and changes nothing.",
+  "version": "0.2.0",
+  "description": "CLEO tasks, epics, waves and portfolio in Orca: follows the focused workspace, runs task actions through the cleo CLI, launches agents on tasks and shows the current task in the status bar.",
   "repository": "https://github.com/kryptobaseddev/cleo",
   "license": "MIT",
   "engines": {
-    "orca": ">=1.4.255"
+    "orca": ">=1.4.276"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -16,7 +16,7 @@
     "panels": [
       {
         "id": "tasks",
-        "title": "CLEO Tasks",
+        "title": "CLEO",
         "icon": "layers",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -25,13 +25,100 @@
     "commands": [
       {
         "id": "cleo.refresh",
-        "title": "CLEO: Refresh Tasks"
+        "title": "CLEO: Refresh"
+      },
+      {
+        "id": "cleo.openPortfolio",
+        "title": "CLEO: Open Portfolio"
+      },
+      {
+        "id": "cleo.startFocusedTask",
+        "title": "CLEO: Start Focused Task",
+        "when": "workspace"
+      },
+      {
+        "id": "cleo.completeFocusedTask",
+        "title": "CLEO: Complete Focused Task",
+        "when": "workspace"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.launch.before"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "current-task",
+        "text": "CLEO",
+        "icon": "layers",
+        "tooltip": "CLEO: the current task of the focused workspace",
+        "command": "cleo.refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "cleoPath",
+        "title": "CLEO executable",
+        "description": "The cleo command, or the absolute path to it, that the plugin runs. A bare name is looked up on the PATH Orca started with.",
+        "type": "string",
+        "default": "cleo",
+        "maxLength": 1024,
+        "placeholder": "cleo"
+      },
+      {
+        "key": "pollSeconds",
+        "title": "Poll interval (seconds)",
+        "description": "How often the plugin re-reads the focused project for the status bar and status-change notifications.",
+        "type": "integer",
+        "default": 30,
+        "minimum": 10,
+        "maximum": 600
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "mbx",
+        "command": "agentmbx",
+        "args": [
+          "mcp"
+        ]
+      },
+      {
+        "name": "cleo-nexus",
+        "url": "https://api.cleocode.dev/mcp"
       }
     ]
   },
   "capabilities": [
     {
       "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "settings:own"
     }
   ]
 }
