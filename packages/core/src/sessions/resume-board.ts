@@ -53,6 +53,7 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
 import { normalizeContinuation } from './handoff.js';
+import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
 
 /** State classes in board order: work in hand first, then what waits, then what can start. */
 export const RESUME_STATE_ORDER: readonly ResumeStateClass[] = [
@@ -555,9 +556,13 @@ async function guarded<T>(
  * review state and CI state, and the tasks its body names. Writes nothing.
  *
  * @param projectRoot - Project root.
+ * @param options - `migrationSource` replaces the `gh` reads of each PR's migrations (tests).
  * @returns The queue.
  */
-export async function readMergeQueue(projectRoot: string): Promise<ResumeMergeQueue> {
+export async function readMergeQueue(
+  projectRoot: string,
+  options: { migrationSource?: (cwd: string) => Promise<MigrationSource> } = {},
+): Promise<ResumeMergeQueue> {
   const { defaultMergeTrainDeps, runMergeTrain } = await import('../tasks/merge-train.js');
   const { parseMergeDirectives } = await import('../tasks/merge-close.js');
   const deps = await defaultMergeTrainDeps(projectRoot);
@@ -583,17 +588,36 @@ export async function readMergeQueue(projectRoot: string): Promise<ResumeMergeQu
   const result = await runMergeTrain(projectRoot, {}, { ...deps, github });
   if (!result.ran)
     return { available: false, reason: result.skippedReason ?? result.stopped, prs: [] };
+  const prs = result.decisions.map((decision) => ({
+    number: decision.prNumber,
+    headSha: decision.headSha,
+    review: decision.review ?? null,
+    action: decision.action,
+    reason: decision.reason,
+    ...(sources.get(decision.prNumber) ?? { tasks: [] }),
+  }));
+  // T14998: the migrations each PR adds, read from its diff, for the derived merge order.
+  const { ghMigrationSource, readPrMigrations } = await import('./resume-merge-order.js');
+  let migrations: PrMigrationReadout = { byPr: new Map(), tips: [] };
+  let migrationsUnread: string | undefined;
+  try {
+    migrations = await readPrMigrations(
+      prs,
+      await deps.github.defaultBranch(),
+      await (options.migrationSource ?? ghMigrationSource)(projectRoot),
+    );
+  } catch (error) {
+    migrationsUnread = error instanceof Error ? error.message : String(error);
+  }
   return {
     available: true,
     ...(result.main ? { main: result.main } : {}),
-    prs: result.decisions.map((decision) => ({
-      number: decision.prNumber,
-      headSha: decision.headSha,
-      review: decision.review ?? null,
-      action: decision.action,
-      reason: decision.reason,
-      ...(sources.get(decision.prNumber) ?? { tasks: [] }),
-    })),
+    prs: prs.map((pr) => {
+      const added = migrations.byPr.get(pr.number);
+      return added ? { ...pr, migrations: added } : pr;
+    }),
+    ...(migrations.tips.length > 0 ? { migrationTips: migrations.tips } : {}),
+    ...(migrationsUnread ? { migrationsUnread } : {}),
   };
 }
 
@@ -790,6 +814,17 @@ export async function computeResumeBoard(
     unassessedResumeGit(limit, warnings.find((w) => w.startsWith('worktrees:')) ?? 'worktrees');
   const branches = inventory?.byTask ?? new Map<string, ResumeBranch>();
   attachResumePrs(git, mergeQueue);
+  // T14998: the merge order, derived from the PRs' migrations and their tasks' depends edges.
+  const { deriveMergeOrder } = await import('./resume-merge-order.js');
+  const queue: ResumeMergeQueue = mergeQueue.available
+    ? {
+        ...mergeQueue,
+        order: deriveMergeOrder(
+          mergeQueue,
+          pageBlockers(db, [...new Set(mergeQueue.prs.flatMap((pr) => pr.tasks))]),
+        ),
+      }
+    : mergeQueue;
   // T14958: every workstream's newest handoff, so one ended worker never hides the rest.
   const projectHandoff = await guarded<ProjectHandoff>(
     warnings,
@@ -885,7 +920,7 @@ export async function computeResumeBoard(
     tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit), items },
     epics: epicRollups,
     git,
-    mergeQueue,
+    mergeQueue: queue,
     ownerInput: owner,
     backgroundJobs,
     respawn,

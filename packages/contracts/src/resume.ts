@@ -146,6 +146,86 @@ export interface ResumePr {
   reason: string;
   /** Tasks the PR body names on `Closes:`/`Refs:` lines. */
   tasks: string[];
+  /** Migrations the PR adds (T14998). */
+  migrations?: ResumePrMigration[];
+}
+
+/** One migration an open PR adds, read from its diff (T14998). */
+export interface ResumePrMigration {
+  /** The migrations folder (`drizzle`, `packages/core/migrations/drizzle-tasks`). */
+  directory: string;
+  /** Journal tag (`0710_add_x`) or migration folder name (`20261215090000_t14921-x`). */
+  tag: string;
+  /** Journal timestamp (ISO): the journal entry's `when`, or the folder name's timestamp. */
+  when: string;
+  /** Snapshot id, when the PR carries a snapshot. */
+  id: string | null;
+  /** Snapshot `prevId`: the migration it chains onto. */
+  prevId: string | null;
+}
+
+/** The newest migration on the default branch in one migrations folder (T14998). */
+export interface ResumeMigrationTip {
+  /** The migrations folder. */
+  directory: string;
+  /** Its newest tag. */
+  tag: string;
+  /** Its journal timestamp (ISO). */
+  when: string;
+  /** Its snapshot id, when it has one. */
+  id: string | null;
+}
+
+/** An open PR's place in a migration chain (T14998). */
+export interface ResumeMigrationSlot {
+  /** PR number. */
+  pr: number;
+  /** The migrations folder. */
+  directory: string;
+  /** The tags the PR adds there, in journal order. */
+  tags: string[];
+  /** Journal timestamp of its first migration (ISO). */
+  when: string;
+  /** `prevId` of its first migration. */
+  prevId: string | null;
+  /** The open PR that must merge first in this folder; null when it goes straight onto the default branch. */
+  waitsOn: number | null;
+  /** True when its first migration must be re-chained (prevId, slot or timestamp) before it merges. */
+  rechain: boolean;
+  /** Why: what it chains onto, or what the re-chain must fix. */
+  reason: string;
+}
+
+/** An open PR without migrations, placed by task depends edges (T14998). */
+export interface ResumeMergeStep {
+  /** PR number. */
+  pr: number;
+  /** Open PRs delivering a task one of its tasks depends on. */
+  after: number[];
+}
+
+/** A depends edge the open PRs cannot order (T14998). */
+export interface ResumeMergeGap {
+  /** PR number. */
+  pr: number;
+  /** The PR's task, null when the PR names none. */
+  taskId: string | null;
+  /** The unfinished dependency no open PR delivers; null when the PR names no task. */
+  dependsOn: string | null;
+  /** What is missing. */
+  reason: string;
+}
+
+/** Merge order derived from PR diffs and task depends edges, never written by anyone (T14998). */
+export interface ResumeMergeOrder {
+  /** PRs that add migrations, in journal timestamp order. */
+  migrations: ResumeMigrationSlot[];
+  /** PRs without migrations, in task depends order (ties by PR number). */
+  others: ResumeMergeStep[];
+  /** PRs on or behind a depends cycle, left out of `others`. */
+  cycle: number[];
+  /** Depends edges no open PR covers, and PRs that name no task. */
+  missing: ResumeMergeGap[];
 }
 
 /** An open owner question parking a task. */
@@ -241,6 +321,12 @@ export interface ResumeMergeQueue {
   main?: { state: string; sha?: string; reason?: string };
   /** Open PRs, in number order. */
   prs: ResumePr[];
+  /** The default branch's newest migration in each folder an open PR adds to (T14998). */
+  migrationTips?: ResumeMigrationTip[];
+  /** Why the PRs' migrations could not be read; the order then has no migration slots (T14998). */
+  migrationsUnread?: string;
+  /** The derived merge order (T14998). */
+  order?: ResumeMergeOrder;
 }
 
 /** A non-terminal background job no live executor holds. */
