@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { capEnvelopeData, ENVELOPE_DATA_BYTE_CAP } from '../envelope-cap.js';
+import { capEnvelopeData, ENVELOPE_DATA_BYTE_CAP } from '../mvi-projection.js';
 
 /** UTF-8 bytes of a value's JSON. */
 function bytes(value: unknown): number {

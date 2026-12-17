@@ -25,7 +25,7 @@
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { capEnvelopeData } from '@cleocode/core/dispatch/envelope-cap';
+import { capEnvelopeData } from '@cleocode/core/dispatch/mvi-projection';
 import { getFieldContext } from '../../cli/field-context.js';
 import { getProjectionOptOut } from '../../cli/projection-context.js';
 import { BUDGET_EXCEEDED_CODE, type EnforceBudgetOptions, enforceBudget } from '../lib/budget.js';

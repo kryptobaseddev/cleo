@@ -6,7 +6,7 @@
  * @task T15046
  */
 
-import { ENVELOPE_DATA_BYTE_CAP } from '@cleocode/core/dispatch/envelope-cap';
+import { ENVELOPE_DATA_BYTE_CAP } from '@cleocode/core/dispatch/mvi-projection';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resetProjectionOptOut, setProjectionOptOut } from '../../../cli/projection-context.js';
 import { ENVELOPE_BYTE_CAP_VIEWS } from '../../lib/budget-ceilings.js';

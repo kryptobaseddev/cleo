@@ -80,7 +80,7 @@ vi.mock('../../store/data-accessor.js', async (importOriginal) => {
   };
 });
 
-import { capEnvelopeData, ENVELOPE_DATA_BYTE_CAP } from '../../dispatch/envelope-cap.js';
+import { capEnvelopeData, ENVELOPE_DATA_BYTE_CAP } from '../../dispatch/mvi-projection.js';
 import { sessionStart } from '../../session/engine-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';

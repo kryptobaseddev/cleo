@@ -75,7 +75,7 @@ export const BUDGET_POLICIES: Readonly<Record<string, BudgetPolicy>> = {
 
 /**
  * Operations whose default envelope is cut to the byte cap
- * (`ENVELOPE_DATA_BYTE_CAP`, core `dispatch/envelope-cap`), each mapped to the
+ * (`ENVELOPE_DATA_BYTE_CAP`, core `dispatch/mvi-projection`), each mapped to the
  * command that prints its full view (named in the `_capped` marker).
  *
  * `--full`, `--verbose`, `--human` and `--field` skip the cap. The cap runs

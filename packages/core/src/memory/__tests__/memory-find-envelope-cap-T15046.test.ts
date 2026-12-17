@@ -10,7 +10,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SearchBrainCompactResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { capEnvelopeData, ENVELOPE_DATA_BYTE_CAP } from '../../dispatch/envelope-cap.js';
+import { capEnvelopeData, ENVELOPE_DATA_BYTE_CAP } from '../../dispatch/mvi-projection.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { memoryFind } from '../engine-compat.js';
 
