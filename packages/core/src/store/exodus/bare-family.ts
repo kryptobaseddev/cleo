@@ -194,6 +194,28 @@ async function buildFreshProjectStore(path: string): Promise<string> {
  */
 const TASK_DELETION_ACTIONS: readonly string[] = ['task_deleted'];
 
+/**
+ * Bare tables whose rows record events, never mutable state (T15013): a row an
+ * older copy of a live task holds here and the live store lacks is history the
+ * live store never received, so it is copied. Every other bare table with a
+ * `task_id` holds state the live task owns, which live wins.
+ */
+const BARE_HISTORY_TABLES: ReadonlySet<string> = new Set([
+  'task_commits',
+  'task_work_history',
+  'task_acceptance_criteria_history',
+  'commits',
+  'commit_files',
+  'releases',
+  'release_commits',
+  'release_changes',
+  'release_artifacts',
+  'brain_release_links',
+  'audit_log',
+  'pipeline_manifest',
+  'token_usage',
+]);
+
 /** Result of {@link bareStrandSource}. */
 export interface BareStrandSource {
   /** The materialised stranded rows, or `null` when none is left to copy. */
@@ -508,6 +530,23 @@ export async function bareStrandSource(
       );
     }
 
+    // 2b. Live wins for an older copy (T15013): a bare task the live store
+    //    holds under its id (not a different task shadowing it) is the same
+    //    task, so its mutable state the live store lacks was removed live and
+    //    is never copied back. Append-only history of it still copies.
+    db.exec(
+      'CREATE TEMP TABLE strand_older AS SELECT id FROM temp.strand_tasks ' +
+        'WHERE id IN (SELECT id FROM live.tasks_tasks) AND id NOT IN (SELECT id FROM temp.strand_shadowed)',
+    );
+    for (const bare of present()) {
+      if (bare === 'tasks' || BARE_HISTORY_TABLES.has(bare)) continue;
+      const cols = db.prepare(`PRAGMA main.table_info(${ident(bare)})`).all() as Array<{
+        name: string;
+      }>;
+      if (!cols.some((c) => c.name === 'task_id')) continue;
+      drop(bare, 'task_id', 'task_id IN (SELECT id FROM temp.strand_older)', 'older-copy-skipped');
+    }
+
     // 3. A reference to a task neither side holds would dangle. Repeated to a
     //    fixed point (T13334): skipping a task strands every row referring to
     //    it, whatever the order of the reference columns.
@@ -552,7 +591,11 @@ export async function bareStrandSource(
   return {
     source,
     skipped,
-    accounted,
+    // A table holding an unresolved conflict is never accounted (T15013): the
+    // sync refusal stands until the owner settles it.
+    accounted: accounted.filter(
+      (a) => !skipped.some((s) => s.reason === 'id-conflict' && s.sourceTable === a.table),
+    ),
     populated: true,
     // Under the strands source name, which the receipt and later runs read.
     remap: {

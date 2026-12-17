@@ -1387,6 +1387,15 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     rmSync(root, { recursive: true, force: true });
   });
 
+  /** The owner settles the bare T001 conflict by removing its bare rows (T15013). */
+  function settleConflict(): void {
+    const live = new DatabaseSync(liveDb);
+    live.exec(
+      "DELETE FROM tasks WHERE id = 'T001'; DELETE FROM task_labels WHERE task_id = 'T001'",
+    );
+    live.close();
+  }
+
   /** The T13225 sync check on the live store. */
   async function strands(): Promise<unknown[]> {
     const { legacyStrands } = await import('../sync/flags.js');
@@ -1435,7 +1444,7 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     expect(readdirSync(cleoDir).some((n) => n.startsWith('exodus-reconcile-'))).toBe(false);
   });
 
-  it('an apply copies missing rows, lists the conflicting task, never overwrites, skips the rest, and clears the sync refusal', async () => {
+  it('an apply copies missing rows, lists the conflicting task, never overwrites, skips the rest, and keeps the refusal for the conflict', async () => {
     expect((await strands()).length).toBeGreaterThan(0);
     const { reconcileSupersededStores } = await import('../exodus/index.js');
     const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
@@ -1460,23 +1469,27 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
       scalar(liveDb, "SELECT COUNT(*) FROM tasks_task_dependencies WHERE depends_on='T7'"),
     ).toBe(0);
     expect(scalar(liveDb, "SELECT COUNT(*) FROM tasks_task_labels WHERE task_id='T99'")).toBe(0);
+    // T1's bare label is state of an older copy of the live T1: live wins (T15013).
+    expect(scalar(liveDb, "SELECT COUNT(*) FROM tasks_task_labels WHERE task_id='T1'")).toBe(0);
     expect(result.conflicts.map((c) => `${c.sourceTable}:${c.reason}`).sort()).toEqual([
       'task_dependencies:deleted-live',
       'task_labels:id-conflict',
+      'task_labels:older-copy-skipped',
       'task_labels:parent-absent',
       'tasks:id-conflict',
     ]);
-    // A pre-copy snapshot and a receipt accounting for every bare table.
+    // A pre-copy snapshot, and a receipt accounting for every bare table but
+    // those holding the unresolved conflict (T15013).
     expect(result.snapshotPath && existsSync(result.snapshotPath)).toBe(true);
-    expect(result.accounted?.map((a) => a.table).sort()).toEqual([
-      'task_dependencies',
+    expect(result.accounted?.map((a) => a.table).sort()).toEqual(['task_dependencies']);
+    expect(result.receiptPath && existsSync(result.receiptPath)).toBe(true);
+    // The bare family is untouched; the sync refusal stands while the conflict
+    // is unresolved, and a second run copies nothing.
+    expect(scalar(liveDb, 'SELECT COUNT(*) FROM task_labels')).toBe(4);
+    expect((await strands()).map((s) => (s as { bareTable: string }).bareTable).sort()).toEqual([
       'task_labels',
       'tasks',
     ]);
-    expect(result.receiptPath && existsSync(result.receiptPath)).toBe(true);
-    // The bare family is untouched, the sync refusal clears, and a second run copies nothing.
-    expect(scalar(liveDb, 'SELECT COUNT(*) FROM task_labels')).toBe(4);
-    expect(await strands()).toEqual([]);
     const again = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
     expect(again.rowsCopied).toBe(0);
     expect(again.outcome).not.toBe('refused');
@@ -1498,14 +1511,22 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
 
   it('a bare task with the live title of its id is an older copy: live wins, never a new id (T15013)', async () => {
     // 2026-12-17: 117 bare tasks with the same id and title as their live
-    // task, but a re-stamped created_at, were recovered under new ids.
+    // task, but a later bulk re-stamped created_at, were recovered under new ids.
     const live = new DatabaseSync(liveDb);
     live.exec(`
       INSERT INTO tasks_tasks (id, title, status, priority, type, created_at) VALUES
-        ('T8', 'SG-DOCS-VAULT-SSOT', 'pending', 'medium', 'saga', '2026-06-06T04:08:44Z');
+        ('T8', 'SG-DOCS-VAULT-SSOT', 'pending', 'medium', 'saga', '2026-05-25T18:06:17.223Z');
       INSERT INTO tasks VALUES
         ('T8', 'SG-DOCS-VAULT-SSOT', 'pending', 'medium', NULL, NULL, '2026-06-05 00:51:58');
       INSERT INTO task_labels VALUES ('T8', 'only-in-bare');
+      INSERT INTO tasks_commits (sha, short_sha, authored_at, committed_at, message, subject)
+        VALUES ('abc1234', 'abc1234', '2026-06-05T00:00:00Z', '2026-06-05T00:00:00Z', 'm', 'm');
+      DROP TABLE IF EXISTS task_commits;
+      CREATE TABLE task_commits (task_id TEXT, commit_sha TEXT NOT NULL, link_kind TEXT NOT NULL,
+        link_source TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY (task_id, commit_sha, link_kind));
+      INSERT INTO task_commits VALUES
+        ('T8', 'abc1234', 'implements', 'commit-trailer', '2026-06-05T00:00:00Z');
     `);
     live.close();
     // Only the different task (T001) is shadowed; the older copy is not.
@@ -1516,21 +1537,61 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
     expect(result.outcome, result.reason).toBe('reconciled');
     expect(result.remaps).toEqual([]);
-    expect(result.conflicts.flatMap((c) => c.ids ?? [])).not.toContain('T8');
-    // One task, the live one; the bare row absent from live is copied onto it.
+    expect(
+      result.conflicts.filter((c) => c.reason === 'id-conflict').flatMap((c) => c.ids ?? []),
+    ).not.toContain('T8');
+    // One task, the live one. Its history absent from live is copied; its
+    // state absent from live (removed live) is never copied back.
     expect(
       scalar(liveDb, "SELECT COUNT(*) FROM tasks_tasks WHERE title='SG-DOCS-VAULT-SSOT'"),
     ).toBe(1);
     expect(scalar(liveDb, "SELECT created_at FROM tasks_tasks WHERE id='T8'")).toBe(
-      '2026-06-06T04:08:44Z',
+      '2026-05-25T18:06:17.223Z',
     );
-    expect(scalar(liveDb, "SELECT label FROM tasks_task_labels WHERE task_id='T8'")).toBe(
-      'only-in-bare',
+    expect(scalar(liveDb, "SELECT commit_sha FROM tasks_task_commits WHERE task_id='T8'")).toBe(
+      'abc1234',
     );
-    expect(await strands()).toEqual([]);
+    expect(scalar(liveDb, "SELECT COUNT(*) FROM tasks_task_labels WHERE task_id='T8'")).toBe(0);
+    expect(result.conflicts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sourceTable: 'task_labels',
+          reason: 'older-copy-skipped',
+          keys: expect.arrayContaining(['["T8","only-in-bare"]']),
+        }),
+      ]),
+    );
+  });
+
+  it('a reused id with the same generic title but an older legacy creation time is a conflict (T15013)', async () => {
+    // The live T9 was created after the bare T9: an id reused for a new task
+    // that happens to share a generic title, never a copy of it.
+    const live = new DatabaseSync(liveDb);
+    live.exec(`
+      INSERT INTO tasks_tasks (id, title, status, priority, type, created_at) VALUES
+        ('T9', 'Setup', 'pending', 'medium', 'task', '2026-10-02T00:00:00Z');
+      INSERT INTO tasks VALUES
+        ('T9', 'Setup', 'done', 'medium', 'task', NULL, '2026-01-09T00:00:00Z');
+    `);
+    live.close();
+    const { reconcileSupersededStores } = await import('../exodus/index.js');
+    const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
+    expect(result.outcome, result.reason).toBe('reconciled');
+    expect(result.remaps).toEqual([]);
+    expect(result.conflicts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sourceTable: 'tasks',
+          reason: 'id-conflict',
+          ids: ['T001', 'T9'],
+        }),
+      ]),
+    );
+    expect(scalar(liveDb, "SELECT status FROM tasks_tasks WHERE id='T9'")).toBe('pending');
   });
 
   it('a bare table changed after the run is judged again', async () => {
+    settleConflict();
     const { reconcileSupersededStores } = await import('../exodus/index.js');
     await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
     expect(await strands()).toEqual([]);
@@ -1823,6 +1884,7 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
   });
 
   it('a column the runtime adds to a settled bare table does not bring the refusal back', async () => {
+    settleConflict();
     const { reconcileSupersededStores } = await import('../exodus/index.js');
     await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
     expect(await strands()).toEqual([]);

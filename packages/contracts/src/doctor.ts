@@ -1142,6 +1142,10 @@ export interface SupersededStoreConflict {
    * `id-conflict` (bare-strands mode, T15013): the row is, or refers to, a
    * bare task whose id a DIFFERENT live task holds (another title and
    * creation time); the owner decides, and it is never renumbered.
+   * `older-copy-skipped` (bare-strands mode, T15013): mutable state (a label,
+   * dependency, relation, criterion, …) of a bare task that is an older copy
+   * of the live task with its id; live wins, so it is never copied over live.
+   * Append-only history of such a task (commits, release links) is copied.
    */
   reason:
     | 'live-authoritative'
@@ -1152,7 +1156,8 @@ export interface SupersededStoreConflict {
     | 'parent-absent'
     | 'parent-skipped'
     | 'carried-then-deleted'
-    | 'id-conflict';
+    | 'id-conflict'
+    | 'older-copy-skipped';
   /** The legacy ids left uncopied, when the run can name them. */
   ids?: string[];
   /**
