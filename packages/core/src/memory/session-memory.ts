@@ -478,8 +478,16 @@ export async function getSessionMemoryContext(
       observationsResult.tokensEstimated +
       learningsResult.tokensEstimated;
 
+    // T15050: newest first. The scoped search puts a decision resolved from
+    // superseded wording ahead of direct hits whatever its age. Every hit here
+    // is a record of this project's brain; peer `global` is that brain's
+    // default peer, not another project, so recency is the remaining order.
+    const recentDecisions = [...decisionsResult.results].sort((a, b) =>
+      a.date < b.date ? 1 : a.date > b.date ? -1 : 0,
+    );
+
     return {
-      recentDecisions: decisionsResult.results,
+      recentDecisions,
       relevantPatterns: patternsResult.results,
       recentObservations: observationsResult.results,
       recentLearnings: learningsResult.results,

@@ -68,6 +68,46 @@ describe('computeBriefing lessons index', () => {
     mockSearchBrainCompact.mockResolvedValue({ results: [], total: 0, tokensEstimated: 0 });
   });
 
+  it('keeps half the slots for curated lessons when recent observations abound (T15050)', async () => {
+    mockListLessons.mockResolvedValue([
+      {
+        id: 'O-lesson',
+        rule: 'curated rule',
+        why: '',
+        createdAt: '2026-11-20 08:00:00',
+        scope: 'project',
+      },
+      {
+        id: 'GO-rule',
+        rule: 'global rule',
+        why: '',
+        createdAt: '2026-11-19 08:00:00',
+        scope: 'global',
+      },
+    ]);
+    mockSearchBrainCompact.mockResolvedValue({
+      results: Array.from({ length: 8 }, (_, i) => ({
+        id: `O-recent-${i}`,
+        type: 'observation',
+        title: `recent ${i}`,
+        date: '2026-12-17T18:48:00.000Z',
+      })),
+      total: 8,
+      tokensEstimated: 400,
+    });
+
+    const briefing = await computeBriefing('/fake/project', { scope: 'global' });
+
+    expect(briefing.lessons?.map((l) => l.id)).toEqual([
+      'O-recent-0',
+      'O-recent-1',
+      'O-recent-2',
+      'O-recent-3',
+      'O-lesson',
+      'GO-rule',
+    ]);
+  });
+
   it('ranks project records, newest first, above newer global lessons (T15050)', async () => {
     mockListLessons.mockResolvedValue([
       {
@@ -231,9 +271,10 @@ describe('rankBriefingLessons (T14305)', () => {
       lesson('O-g3', 'global', 'rule about T143050, not the focus'),
       lesson('O-p2', 'project', 'epic rule', 'seen under T14245'),
     ];
+    // T15050: within the focus matches, this project's lesson leads the global one.
     expect(rankBriefingLessons(pool, ['T14305', 'T14245']).map((l) => l.id)).toEqual([
-      'O-g2',
       'O-p2',
+      'O-g2',
       'O-p1',
       'O-g1',
       'O-g3',
