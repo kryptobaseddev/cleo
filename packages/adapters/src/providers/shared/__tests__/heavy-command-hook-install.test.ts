@@ -14,8 +14,8 @@
  *     generated module applies the hook's rewrite
  *   - installer wiring: Claude Code writes the project settings.local.json
  *     and removes an earlier entry from settings.json (never the user's
- *     settings), Codex and opencode install only when a mode is passed, the
- *     home directory is skipped
+ *     settings), Codex (user-global hooks.json, T14999) and opencode install
+ *     only when a mode is passed, the home directory is skipped
  *
  * Every write goes to a temp directory; HOME and CLAUDE_HOME point there too.
  *
@@ -78,6 +78,7 @@ const ENV_KEYS = [
   'CLAUDE_HOME',
   'CLAUDE_SETTINGS',
   'CLEO_HOME',
+  'CODEX_HOME',
   'PATH',
 ] as const;
 
@@ -94,6 +95,8 @@ beforeEach(() => {
   process.env.USERPROFILE = home;
   process.env.CLAUDE_HOME = join(home, '.claude');
   delete process.env.CLAUDE_SETTINGS;
+  // Codex's hooks are user-global (T14999): never the machine's own CODEX_HOME.
+  delete process.env.CODEX_HOME;
 });
 afterEach(() => {
   for (const key of ENV_KEYS) {
@@ -696,10 +699,12 @@ describe('installer wiring', () => {
       heavyCommandHook: 'rewrite',
     });
     expect([codex.details?.heavyCommandHook, opencode.details?.heavyCommandHook]).toEqual([
-      'installed',
+      'unchanged',
       'installed',
     ]);
-    const hooks = JSON.parse(readFileSync(join(project, '.codex', 'hooks.json'), 'utf-8'));
-    expect(hooks.hooks.PreToolUse).toEqual([heavyCommandHookEntry('codex')]);
+    // Codex's hooks are user-global, and only cleo doctor heavy-command-hook --fix
+    // writes that file (T14999 review): the provider install writes neither file.
+    expect(existsSync(join(project, '.codex', 'hooks.json'))).toBe(false);
+    expect(existsSync(join(process.env.HOME as string, '.codex', 'hooks.json'))).toBe(false);
   });
 });

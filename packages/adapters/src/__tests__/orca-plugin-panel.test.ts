@@ -147,6 +147,31 @@ function panel(answers: Answers, saved: Record<string, unknown> = {}) {
 }
 
 describe('workspace choice', () => {
+  it('follows the exact local focus and drops stale details for remote or missing ids', async () => {
+    let workspaceId = CHOSEN.id;
+    const { state, asked } = panel({
+      workspaces: () => ({
+        ...listing([option(), OTHER, REMOTE]),
+        focus: { workspaceId, name: 'app', matches: 1 },
+      }),
+    });
+    await state.refresh();
+    expect(state.selection.get()).toEqual(CHOSEN);
+    await state.selectTask({ key: 'T100' });
+    workspaceId = OTHER.id;
+    await state.refresh();
+    expect(state.selection.get()?.id).toBe(OTHER.id);
+    expect(state.detail.get()).toBeNull();
+    expect(state.selectedKey.get()).toBeNull();
+    workspaceId = REMOTE.id;
+    await state.refresh();
+    expect(state.selection.get()).toBeNull();
+    workspaceId = 'missing';
+    await state.refresh();
+    expect(state.selection.get()).toBeNull();
+    expect(asked.tasks.map((input) => input.selection.id)).toEqual([CHOSEN.id, OTHER.id]);
+  });
+
   it('reads nothing until a workspace is chosen, then asks with its id, host and path', async () => {
     const { state, asked, persisted } = panel({ tasks: () => page(['T100']) });
     await state.refresh();
@@ -154,10 +179,51 @@ describe('workspace choice', () => {
     expect(state.epics.get()).toBeNull();
 
     await state.chooseWorkspace('ws-app');
-    expect(asked.tasks).toEqual([{ selection: CHOSEN, status: 'active', offset: 0 }]);
+    expect(asked.tasks).toEqual([{ selection: CHOSEN, root: 'saga', status: 'all', offset: 0 }]);
     expect(persisted['selection']).toEqual(CHOSEN);
     expect(state.epics.get()?.map((row) => row.id)).toEqual(['T100']);
     expect(state.pending.get()).toBe(0);
+  });
+
+  it('follows focus and chooses workspaces without tree or detail reads on quiet refresh', async () => {
+    const { state, asked } = panel({
+      workspaces: () => ({
+        ...listing([option(), OTHER]),
+        focus: { workspaceId: CHOSEN.id, name: 'app', matches: 1 },
+      }),
+    });
+    await state.refresh(false);
+    expect(state.selection.get()).toEqual(CHOSEN);
+    await state.chooseWorkspace(OTHER.id, false, false);
+    await state.refresh(false);
+    expect(state.selection.get()?.id).toBe(OTHER.id);
+    expect(asked.tasks).toEqual([]);
+    expect(asked.task).toEqual([]);
+  });
+
+  it('cancels old reads when choosing a Nexus folder and waits for a tier choice', async () => {
+    const slow = deferred<TaskPage>();
+    const external = { id: '', hostId: null, path: '/work/nexus' };
+    const { state, asked } = panel({
+      tasks: (input) => (input.selection.id ? slow.promise : page(['T200'])),
+    });
+    await state.refresh();
+    const first = state.chooseWorkspace(CHOSEN.id);
+    state.chooseProject(external);
+    slow.resolve(page(['T100']));
+    await first;
+    await state.refresh(false);
+    expect(state.selection.get()).toEqual(external);
+    expect(state.epics.get()).toBeNull();
+    expect(asked.tasks).toHaveLength(1);
+    await state.chooseRoot('epic');
+    expect(asked.tasks.at(-1)).toEqual({
+      selection: external,
+      root: 'epic',
+      status: 'all',
+      offset: 0,
+    });
+    expect(state.epics.get()?.[0]?.id).toBe('T200');
   });
 
   it('ignores a remote or unlisted workspace', async () => {
@@ -247,8 +313,9 @@ describe('task tree', () => {
     );
     await state.refresh();
     expect(state.epicPage.get()).toEqual({ matched: 3, truncated: true });
+    await Promise.all([state.loadMore(), state.loadMore()]);
     await state.loadMore();
-    expect(asked.tasks.at(-1)?.offset).toBe(2);
+    expect(asked.tasks.map((input) => input.offset)).toEqual([0, 2]);
     expect(state.epics.get()?.map((row) => row.id)).toEqual(['T100', 'T200', 'T300']);
     expect(state.epicPage.get()).toEqual({ matched: 3, truncated: false });
   });
@@ -267,6 +334,29 @@ describe('task tree', () => {
     expect(state.expanded.get()).toEqual(['T100']);
   });
 
+  it('appends child pages once and clears branches when switching tiers', async () => {
+    const { state, asked } = panel(
+      {
+        tasks: ({ offset }) =>
+          offset === 1
+            ? page(['T102'], { matched: 2, offset })
+            : page(['T101'], { matched: 2, truncated: true }),
+      },
+      { selection: CHOSEN },
+    );
+    await state.loadChildren('T100');
+    await Promise.all([state.loadChildren('T100', 1), state.loadChildren('T100', 1)]);
+    await state.loadChildren('T100', 2);
+    expect(asked.tasks.map((input) => input.offset)).toEqual([0, 1]);
+    expect(state.children.get()['T100']?.tasks.map((row) => row.id)).toEqual(['T101', 'T102']);
+    await state.selectTask({ key: 'T100>T101' });
+    await state.chooseRoot('task');
+    expect(state.root.get()).toBe('task');
+    expect(state.children.get()).toEqual({});
+    expect(state.detail.get()).toBeNull();
+    expect(asked.tasks.at(-1)?.root).toBe('task');
+  });
+
   it('reloads open branches and the open task on refresh', async () => {
     const { state, asked } = panel(
       { tasks: (input) => (input.parentId ? page(['T101']) : page(['T100'])) },
@@ -278,7 +368,7 @@ describe('task tree', () => {
     asked.tasks.length = 0;
     asked.task.length = 0;
     await state.refresh();
-    expect(asked.tasks.map((input) => input.parentId ?? 'epics')).toEqual(['epics', 'T100']);
+    expect(asked.tasks.map((input) => input.parentId ?? input.root)).toEqual(['saga', 'T100']);
     expect(asked.task).toEqual([{ selection: CHOSEN, taskId: 'T101' }]);
   });
 
@@ -291,7 +381,12 @@ describe('task tree', () => {
     await state.selectTask({ key: 'T100' });
     await state.chooseStatus('done');
     expect(persisted['status']).toBe('done');
-    expect(asked.tasks.at(-1)).toEqual({ selection: CHOSEN, status: 'done', offset: 0 });
+    expect(asked.tasks.at(-1)).toEqual({
+      selection: CHOSEN,
+      root: 'saga',
+      status: 'done',
+      offset: 0,
+    });
     expect(state.detail.get()).toBeNull();
     expect(state.selectedKey.get()).toBeNull();
     await state.chooseStatus('not-a-status');
@@ -416,6 +511,7 @@ const orca = vi.hoisted(() => {
     workspaces: [] as HostWorkspace[],
     workspaceRead: Promise.resolve(),
   };
+  const subscribe = () => ({ dispose: () => undefined });
   const unused = () => {
     throw new Error('Unexpected Orca API call');
   };
@@ -430,11 +526,11 @@ const orca = vi.hoisted(() => {
     jsxRuntime: { jsx: node, jsxs: node, jsxDEV: node, Fragment: 'Fragment' },
     /** The `orca` object Orca passes to the worker's `activate`. */
     workerApi: {
-      api: { major: 1, minor: 3 },
+      api: { major: 1, minor: 10 },
       grantedCapabilities: ['workspace:read'],
       log: unused,
-      events: { on: unused },
-      hooks: { on: unused },
+      events: { on: subscribe },
+      hooks: { on: subscribe },
       storage: {
         get: unused,
         set: unused,
@@ -443,9 +539,9 @@ const orca = vi.hoisted(() => {
         onDidChange: unused,
       },
       settings: {
-        get: unused,
+        get: async () => ({}),
         set: unused,
-        onDidChange: unused,
+        onDidChange: subscribe,
       },
       secrets: {
         get: unused,
@@ -513,6 +609,8 @@ vi.mock('orca', () => {
     'Callout',
     'EmptyState',
     'Heading',
+    'Input',
+    'Switch',
     'KeyValue',
     'List',
     'ListItem',
@@ -521,6 +619,8 @@ vi.mock('orca', () => {
     'Select',
     'Spinner',
     'Stack',
+    'Tab',
+    'Tabs',
     'Text',
     'Tree',
   ];
@@ -589,14 +689,34 @@ describe('worker to panel bridge', () => {
     orca.state.workspaceRead = Promise.resolve();
   });
 
-  it('registers the three read handlers and the refresh command', async () => {
+  it('registers the panel handlers and scoped palette commands', async () => {
     await openPlugin();
     expect([...orca.state.handlers.keys()].sort()).toEqual([
+      'cleo.action',
+      'cleo.addProject',
+      'cleo.agents',
+      'cleo.codeMap',
+      'cleo.invalidate',
+      'cleo.knowledge',
+      'cleo.openProject',
+      'cleo.portfolio',
+      'cleo.resume',
+      'cleo.summary',
       'cleo.task',
       'cleo.tasks',
+      'cleo.waves',
       'cleo.workspaces',
     ]);
-    expect([...orca.state.commands.keys()]).toEqual(['cleo.refresh']);
+    expect([...orca.state.commands.keys()].sort()).toEqual([
+      'cleo.addProject',
+      'cleo.board',
+      'cleo.complete',
+      'cleo.dispatch',
+      'cleo.open',
+      'cleo.refresh',
+      'cleo.start',
+      'cleo.verify',
+    ]);
   });
 
   it('draws the workspaces the worker reads from Orca when the panel opens', async () => {

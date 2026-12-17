@@ -5,7 +5,8 @@
  * Thin glue around `startCleoRpcHostListener` (`@cleocode/runtime/gateway/mcp`):
  *
  *   - opens the host's `cleo-rpc` AgentMBX identity through `agentmbx/core`
- *     (agentmbx >= 0.5.64, loaded at run time: CLEO has no package dependency);
+ *     (agentmbx >= 0.5.64, loaded at run time from the host install, or from
+ *     the bundled dependency only on a host without one: chooseAgentMbxModule);
  *   - verifies Nexus mutation grants and confirm tickets against
  *     `<api-url>/.well-known/nexus-relay-keys.json` (`createNexusCleoRpcVerifiers`).
  *     The same relay keys are the only accepted request signers: a request's
@@ -35,14 +36,8 @@
  * @task T14849
  */
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import {
-  agentMbxRelayCandidates,
-  type HostPresenceAgent,
-} from '@cleocode/core/cloud/nexus-host-presence.js';
+import { readFileSync, statSync } from 'node:fs';
+import type { HostPresenceAgent } from '@cleocode/core/cloud/nexus-host-presence.js';
 import type { CleoRpcCaller, CleoRpcListenerLogRecord } from '@cleocode/runtime/gateway/mcp';
 import {
   type AgentMbxRelayModule,
@@ -443,56 +438,46 @@ export function readKeyPairFile(path: string): RelayDirectKeyPair {
   };
 }
 
-/** Candidate specifiers for `agentmbx/relay`; moved to core with the spawn-time presence post (T14884). */
-export { agentMbxRelayCandidates };
-
-/** Load agentmbx/relay from the first candidate that has the stateless client. */
-async function loadAgentMbxRelay(): Promise<AgentMbxRelayModule> {
-  for (const spec of agentMbxRelayCandidates()) {
-    try {
-      const mod = (await import(spec)) as Partial<AgentMbxRelayModule>;
-      if (
-        typeof mod.createStatelessRelayClient === 'function' &&
-        typeof mod.hostSigner === 'function'
-      ) {
-        return mod as AgentMbxRelayModule;
-      }
-    } catch {
-      // try the next candidate
-    }
+/** Import an in-process agentmbx module from the copy {@link chooseAgentMbxModule} picks (host install first). */
+async function importAgentMbxModule(
+  name: 'core' | 'relay',
+  overrideEnv: string,
+  code: string,
+): Promise<Record<string, unknown>> {
+  const { chooseAgentMbxModule } = await import('@cleocode/core/orchestrate/agentmbx-host');
+  const choice = await chooseAgentMbxModule(name, process.env[overrideEnv]);
+  const fix = `run cleo upgrade agentmbx, or set ${overrideEnv} to the host install's module`;
+  if (!choice.ok) throw new CloudListenError(code, `agentmbx/${name}: ${choice.reason}`, fix);
+  try {
+    return (await import(choice.specifier)) as Record<string, unknown>;
+  } catch (err) {
+    throw new CloudListenError(
+      code,
+      `agentmbx/${name} at ${choice.specifier} could not be loaded: ${String(err)}`,
+      fix,
+    );
   }
-  throw new CloudListenError(
-    'E_AGENTMBX_RELAY_UNAVAILABLE',
-    'agentmbx/relay (agentmbx >= 0.5.65) could not be loaded',
-    'install agentmbx >= 0.5.65 (npm i -g agentmbx), or set CLEO_AGENTMBX_RELAY to its dist/relay-stateless.js',
-  );
 }
 
-/**
- * Candidate specifiers for `agentmbx/core`, in order: the
- * `CLEO_AGENTMBX_CORE` override, the bare package, then the package the
- * `agentmbx setup` launcher (`~/.local/share/agentmbx/bin/agentmbx`) runs.
- *
- * @param env - Environment.
- * @param home - Home directory.
- * @param read - Reads the launcher (tests inject).
- * @returns Import specifiers (file paths as file URLs).
- */
-export function agentMbxCoreCandidates(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  home: string = homedir(),
-  read: (path: string) => string | null = (p) => (existsSync(p) ? readFileSync(p, 'utf8') : null),
-): string[] {
-  const out: string[] = [];
-  const override = env[CLEO_AGENTMBX_CORE_ENV]?.trim();
-  if (override) out.push(override.startsWith('/') ? pathToFileURL(override).href : override);
-  out.push('agentmbx/core');
-  const launcher = read(join(home, '.local', 'share', 'agentmbx', 'bin', 'agentmbx'));
-  const entry = launcher?.match(/^AGENTMBX_ENTRY='([^']+)'$/m)?.[1];
-  if (entry?.startsWith('/')) {
-    out.push(pathToFileURL(join(dirname(dirname(entry)), 'dist', 'core.js')).href);
+/** Load agentmbx/relay (the stateless client and host signer). */
+async function loadAgentMbxRelay(): Promise<AgentMbxRelayModule> {
+  const code = 'E_AGENTMBX_RELAY_UNAVAILABLE';
+  const mod = (await importAgentMbxModule(
+    'relay',
+    'CLEO_AGENTMBX_RELAY',
+    code,
+  )) as Partial<AgentMbxRelayModule>;
+  if (
+    typeof mod.createStatelessRelayClient === 'function' &&
+    typeof mod.hostSigner === 'function'
+  ) {
+    return mod as AgentMbxRelayModule;
   }
-  return out;
+  throw new CloudListenError(
+    code,
+    'agentmbx/relay has no stateless client',
+    'run cleo upgrade agentmbx',
+  );
 }
 
 /** The part of the `agentmbx/core` module the listener uses. */
@@ -502,23 +487,16 @@ interface AgentMbxCoreModule {
   };
 }
 
-/** Load `agentmbx/core` from the first candidate that has `openMailbox`. */
+/** Load `agentmbx/core` (`openMailbox`). */
 async function loadAgentMbxCore(): Promise<AgentMbxCoreModule> {
-  for (const spec of agentMbxCoreCandidates()) {
-    try {
-      const mod = (await import(spec)) as Partial<AgentMbxCoreModule>;
-      if (typeof mod.openMailbox === 'function') return mod as AgentMbxCoreModule;
-    } catch {
-      // try the next candidate
-    }
-  }
-  throw new CloudListenError(
-    'E_AGENTMBX_CORE_UNAVAILABLE',
-    'agentmbx/core (agentmbx >= 0.5.64) could not be loaded',
-    'install agentmbx >= 0.5.64 (npm i -g agentmbx && agentmbx setup), or set ' +
-      CLEO_AGENTMBX_CORE_ENV +
-      ' to its dist/core.js',
-  );
+  const code = 'E_AGENTMBX_CORE_UNAVAILABLE';
+  const mod = (await importAgentMbxModule(
+    'core',
+    CLEO_AGENTMBX_CORE_ENV,
+    code,
+  )) as Partial<AgentMbxCoreModule>;
+  if (typeof mod.openMailbox === 'function') return mod as AgentMbxCoreModule;
+  throw new CloudListenError(code, 'agentmbx/core has no openMailbox', 'run cleo upgrade agentmbx');
 }
 
 /** One JSON log line on stderr. */

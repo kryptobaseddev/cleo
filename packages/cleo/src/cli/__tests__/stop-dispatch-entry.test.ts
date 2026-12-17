@@ -9,6 +9,9 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { describe, expect, it, vi } from 'vitest';
@@ -26,6 +29,7 @@ import {
   type StopDispatchDeps,
   sessionEndHook,
   stopDispatch,
+  stopInsideCleoProject,
   type TickRun,
 } from '../stop-dispatch-entry.js';
 
@@ -419,5 +423,31 @@ describe('stopDispatch (T13796)', () => {
     await stopDispatch(STOP, { CLEO_GOAL_TICK_COMMAND: 'my-goal tick' }, custom.deps);
     expect(custom.runTick).toHaveBeenCalledWith('my-goal tick', STOP, expect.any(Number));
     expect(custom.goalTick).not.toHaveBeenCalled();
+  });
+});
+
+describe("Codex's user-global Stop hook acts only inside a CLEO project (T14999)", () => {
+  it('finds .cleo at or above the Stop cwd; outside one, Codex skips ask-enforce and the goal tick', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cleo-stop-scope-'));
+    try {
+      const plain = join(root, 'plain');
+      const project = join(root, 'project');
+      mkdirSync(plain);
+      mkdirSync(join(project, '.cleo'), { recursive: true });
+      mkdirSync(join(project, '.opencode', 'goals'), { recursive: true });
+      mkdirSync(join(project, 'sub'));
+      const stop = (cwd: string) => JSON.stringify({ session_id: 's', cwd });
+      expect(stopInsideCleoProject(stop(plain), {})).toBe(false);
+      expect(stopInsideCleoProject(stop(join(project, 'sub')), {})).toBe(true);
+      const codex = processStopDispatchDeps('codex', {});
+      expect(await codex.askEnforce(stop(plain))).toBe('');
+      expect(codex.hasGoalWorkspace(stop(plain))).toBe(false);
+      expect(codex.hasGoalWorkspace(stop(project))).toBe(true);
+      // Claude Code's Stop hook is project-level: no such gate.
+      mkdirSync(join(plain, '.opencode', 'goals'), { recursive: true });
+      expect(processStopDispatchDeps('claude-code', {}).hasGoalWorkspace(stop(plain))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

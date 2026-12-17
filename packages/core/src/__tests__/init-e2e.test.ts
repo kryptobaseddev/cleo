@@ -246,8 +246,14 @@ describe('E2E: cleo init in fresh project (T4694)', () => {
 
   it('installs the heavy-command hook for a harness the project uses, and warns about a blocked one (T13124)', async () => {
     await mkdir(join(testDir, '.claude'));
+    // Codex's hooks are user-global (T14999): a CODEX_HOME that is a file blocks them.
     await writeFile(join(testDir, '.codex'), '');
-    const result = await initProject({ name: 'hooked' });
+    const savedCodexHome = process.env['CODEX_HOME'];
+    process.env['CODEX_HOME'] = join(testDir, '.codex');
+    const result = await initProject({ name: 'hooked' }).finally(() => {
+      if (savedCodexHome === undefined) delete process.env['CODEX_HOME'];
+      else process.env['CODEX_HOME'] = savedCodexHome;
+    });
     expect(result.created).toContain(
       `heavy-command hook (claude-code): installed ${join(testDir, '.claude', 'settings.local.json')}`,
     );

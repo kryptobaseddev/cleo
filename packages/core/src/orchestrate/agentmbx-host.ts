@@ -16,15 +16,15 @@
  * @task T14980
  */
 
+import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { type MbxRunner, mbxVersionAtLeast, resolveAgentMbxBin, runnerOf } from './agentmbx.js';
 
-/**
- * npm range of agentmbx that CLEO is tested against. CLEO adopts the host's
- * install in this range; it does not depend on the agentmbx npm package.
- */
+/** npm range of agentmbx CLEO is tested against; `@cleocode/cleo` depends on agentmbx inside it. */
 export const AGENTMBX_TESTED_RANGE = '^0.5.67';
 
 /** Lowest version in {@link AGENTMBX_TESTED_RANGE}: the first with `version --json` and `doctor --json` (T803, T804). */
@@ -711,4 +711,163 @@ export async function adoptHostAgentMbx(
     }
   }
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// In-process modules (agentmbx/core, agentmbx/relay)
+// ---------------------------------------------------------------------------
+
+/** The modules agentmbx publishes for in-process use: file under `dist/` and the first version that has it. */
+export const AGENTMBX_MODULES = {
+  core: { file: 'core.js', min: '0.5.64' },
+  relay: { file: 'relay-stateless.js', min: '0.5.65' },
+} as const;
+
+/** Name of an in-process agentmbx module. */
+export type AgentMbxModuleName = keyof typeof AGENTMBX_MODULES;
+
+/** What {@link chooseAgentMbxModule} reads. Injected in tests. */
+export interface AgentMbxModuleIo {
+  /** The host install the agentmbx command runs. */
+  locate: () => AgentMbxInstallLocation;
+  /** `version` of the package.json in a package directory, or `null`. */
+  readVersion: (pkgDir: string) => string | null;
+  /** Directory of the agentmbx copy `@cleocode/cleo` depends on, or `null`. */
+  bundledDir: () => string | null;
+  /** The daemon as that copy's `version --json` reports it, or `null` when it gave no document. */
+  bundledDaemon: (pkgDir: string) => Promise<{ reachable: boolean; version: string | null } | null>;
+}
+
+/** The copy {@link chooseAgentMbxModule} picked, or why none may load. */
+export type AgentMbxModuleChoice =
+  | { ok: true; specifier: string; version: string | null; origin: 'override' | 'host' | 'bundled' }
+  | { ok: false; reason: string };
+
+const realModuleIo: AgentMbxModuleIo = {
+  locate: () => locateAgentMbxInstall(),
+  readVersion: (dir) => {
+    try {
+      return strOrNull(parseObject(readFileSync(join(dir, 'package.json'), 'utf8')), 'version');
+    } catch {
+      return null;
+    }
+  },
+  bundledDir: () => {
+    try {
+      return dirname(createRequire(import.meta.url).resolve('agentmbx/package.json'));
+    } catch {
+      return null;
+    }
+  },
+  bundledDaemon: (dir) =>
+    new Promise((resolve) => {
+      execFile(
+        process.execPath,
+        [join(dir, 'bin', 'agentmbx.js'), 'version', '--json'],
+        { timeout: AGENTMBX_VERSION_TIMEOUT_MS },
+        (_err, stdout) => {
+          const doc = parseObject(String(stdout));
+          if (doc?.['schema'] !== AGENTMBX_VERSION_SCHEMA) return resolve(null);
+          const daemon = asRecord(doc['daemon']);
+          resolve({
+            reachable: daemon?.['reachable'] === true,
+            version: strOrNull(daemon, 'version'),
+          });
+        },
+      );
+    }),
+};
+
+/**
+ * Pick the agentmbx copy an in-process module loads from, so CLEO never runs a
+ * second copy beside the host's install (ADR-100 invariant 2):
+ *
+ * 1. an explicit override (a path is version-checked against the module minimum);
+ * 2. the host install the agentmbx command runs, whatever its version above the
+ *    module minimum; a host install that cannot serve the module is refused,
+ *    never replaced by the bundled copy;
+ * 3. only with no host install, the copy `@cleocode/cleo` depends on, when it is
+ *    in {@link AGENTMBX_TESTED_RANGE} and no daemon of another version answers.
+ *
+ * @param name - The module.
+ * @param override - Specifier or absolute path from the module's override env var.
+ * @param io - Reads (tests).
+ * @returns The specifier to import and its version, or why none may load.
+ */
+export async function chooseAgentMbxModule(
+  name: AgentMbxModuleName,
+  override: string | undefined,
+  io: AgentMbxModuleIo = realModuleIo,
+): Promise<AgentMbxModuleChoice> {
+  const { file, min } = AGENTMBX_MODULES[name];
+  const below = (v: string | null): boolean => v === null || !mbxVersionAtLeast(v, min);
+  const spec = override?.trim();
+  if (spec) {
+    if (!spec.startsWith('/'))
+      return { ok: true, origin: 'override', version: null, specifier: spec };
+    const version = io.readVersion(dirname(dirname(spec)));
+    if (version !== null && below(version)) {
+      return { ok: false, reason: `override ${spec} is agentmbx ${version}, below ${min}` };
+    }
+    return { ok: true, origin: 'override', version, specifier: pathToFileURL(spec).href };
+  }
+  const host = io.locate();
+  if (host.bin !== null) {
+    if (host.installKind === 'sea' || host.installKind === 'mise') {
+      return {
+        ok: false,
+        reason: `the host agentmbx at ${host.bin} has no in-process ${name} module; point the override at its dist/${file}`,
+      };
+    }
+    const dir = dirname(dirname(host.bin));
+    const version = io.readVersion(dir);
+    if (below(version)) {
+      return {
+        ok: false,
+        reason: `the host agentmbx at ${dir} is ${version ?? 'of unknown version'}, below ${min}; run cleo upgrade agentmbx`,
+      };
+    }
+    return {
+      ok: true,
+      origin: 'host',
+      version,
+      specifier: pathToFileURL(join(dir, 'dist', file)).href,
+    };
+  }
+  const dir = io.bundledDir();
+  const version = dir === null ? null : io.readVersion(dir);
+  if (dir === null || version === null) {
+    return {
+      ok: false,
+      reason: `agentmbx is not installed; install it once with: ${AGENTMBX_INSTALL_COMMAND}`,
+    };
+  }
+  if (
+    !mbxVersionAtLeast(version, AGENTMBX_TESTED_MIN) ||
+    mbxVersionAtLeast(version, AGENTMBX_TESTED_CEILING)
+  ) {
+    return {
+      ok: false,
+      reason: `the bundled agentmbx ${version} is outside ${AGENTMBX_TESTED_RANGE}`,
+    };
+  }
+  const daemon = await io.bundledDaemon(dir);
+  if (daemon === null) {
+    return {
+      ok: false,
+      reason: `the bundled agentmbx ${version} gave no ${AGENTMBX_VERSION_SCHEMA} document`,
+    };
+  }
+  if (daemon.reachable && daemon.version !== version) {
+    return {
+      ok: false,
+      reason: `an agentmbx daemon ${daemon.version ?? '(version unknown)'} runs beside the bundled ${version}; use that install`,
+    };
+  }
+  return {
+    ok: true,
+    origin: 'bundled',
+    version,
+    specifier: pathToFileURL(join(dir, 'dist', file)).href,
+  };
 }

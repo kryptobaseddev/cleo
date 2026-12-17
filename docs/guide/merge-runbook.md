@@ -318,9 +318,13 @@ installed CLIs show the stronger HOTFIX notice once it is `latest` (see
 
 ### `cleo/merge-close` is red on a green PR
 
-Read its description: a missing, unmet or stale verdict, an unknown task or
-criterion, or a malformed line. Fix the body (`gh pr edit <pr> --body-file
-...`) or get a verdict on the current head, then re-check with
+Red (`failure`) is a real refusal: an unmet verdict, a verdict by the task's
+own author, an unknown task or criterion, an unbound criterion, a `Closes:`
+line on an epic or closed task, or a malformed line. A criterion or named
+reviewer still waiting for a verdict on the current head (none yet, or only on
+an older head or an edited criterion) is `pending`, never red, so a merge
+watcher may treat red as red (T15041). Fix the body (`gh pr edit <pr>
+--body-file ...`) or get a verdict on the current head, then re-check with
 `cleo done --from-merge <pr> --dry-run`. After a push, verdicts must be
 recorded again on the new head.
 
