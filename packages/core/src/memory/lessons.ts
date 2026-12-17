@@ -15,6 +15,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
+import { toIsoUtc } from './brain-dates.js';
 
 /** Longest one-line rule a lesson title may hold. */
 export const LESSON_RULE_MAX = 200;
@@ -83,7 +84,9 @@ function readLessons(db: DatabaseSync, scope: 'project' | 'global', limit: numbe
  * and `onStoreError` is not called.
  *
  * @param projectRoot - Project whose brain is read for `project` / `all`.
- * @param options - `scope` (default `all`), `limit` (default 50) and
+ * @param options - `scope` (default `all`), `limit` (default 50),
+ *   `perStore` (keep each store's `limit` newest rather than the `limit`
+ *   newest overall, so one store never crowds the other out; T15050) and
  *   `onStoreError`, told which store failed under scope `all`.
  * @returns Lessons merged across the requested stores, newest first.
  * @example
@@ -96,6 +99,7 @@ export async function listLessons(
   options: {
     scope?: LessonScope;
     limit?: number;
+    perStore?: boolean;
     onStoreError?: (scope: 'project' | 'global', error: Error) => void;
   } = {},
 ): Promise<LessonEntry[]> {
@@ -140,7 +144,10 @@ export async function listLessons(
     throw new Error(errors.map(([store, error]) => `${store} brain: ${error.message}`).join('; '));
   }
   for (const [store, error] of errors) options.onStoreError?.(store, error);
-  return lessons
-    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0))
-    .slice(0, limit);
+  // T15050: a local row's SQLite date and a synced row's ISO date compare in one form.
+  const newestFirst = lessons
+    .map((lesson) => ({ lesson, at: toIsoUtc(lesson.createdAt) }))
+    .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
+    .map(({ lesson }) => lesson);
+  return options.perStore ? newestFirst : newestFirst.slice(0, limit);
 }

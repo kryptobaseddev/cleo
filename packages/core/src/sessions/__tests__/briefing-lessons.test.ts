@@ -28,6 +28,11 @@ vi.mock('../../memory/lessons.js', () => ({
   listLessons: mockListLessons,
 }));
 
+const mockSearchBrainCompact = vi.fn();
+vi.mock('../../memory/brain-retrieval.js', () => ({
+  searchBrainCompact: mockSearchBrainCompact,
+}));
+
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { computeBriefing, rankBriefingLessons } from '../briefing.js';
 
@@ -60,6 +65,66 @@ describe('computeBriefing lessons index', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setupMockAccessor();
+    mockSearchBrainCompact.mockResolvedValue({ results: [], total: 0, tokensEstimated: 0 });
+  });
+
+  it('ranks project records, newest first, above newer global lessons (T15050)', async () => {
+    mockListLessons.mockResolvedValue([
+      {
+        id: 'GO-new',
+        rule: 'Roblox hub rule',
+        why: '',
+        createdAt: '2026-12-17T18:40:00.000Z',
+        scope: 'global',
+      },
+      {
+        id: 'GO-old',
+        rule: 'railway rule',
+        why: '',
+        createdAt: '2026-12-01T09:00:00.000Z',
+        scope: 'global',
+      },
+      {
+        id: 'O-lesson',
+        rule: 'older project rule',
+        why: '',
+        createdAt: '2026-11-20 08:00:00',
+        scope: 'project',
+      },
+    ]);
+    mockSearchBrainCompact.mockResolvedValue({
+      results: [
+        {
+          id: 'O-wrap',
+          type: 'observation',
+          title: 'Studio wrap',
+          date: '2026-12-17T18:48:00.000Z',
+        },
+      ],
+      total: 1,
+      tokensEstimated: 50,
+    });
+
+    const briefing = await computeBriefing('/fake/project', { scope: 'global' });
+
+    expect(mockListLessons).toHaveBeenCalledWith(
+      '/fake/project',
+      expect.objectContaining({ scope: 'all', perStore: true }),
+    );
+    expect(mockSearchBrainCompact).toHaveBeenCalledWith(
+      '/fake/project',
+      expect.objectContaining({ tables: ['observations'], mode: 'recency' }),
+    );
+    const since = Date.parse(mockSearchBrainCompact.mock.calls[0]?.[1].since);
+    expect(Date.now() - since).toBeGreaterThanOrEqual(60 * 60 * 1000 - 1000);
+    expect(Date.now() - since).toBeLessThanOrEqual(60 * 60 * 1000 + 60 * 1000);
+    expect(briefing.lessons?.map((l) => [l.id, l.scope])).toEqual([
+      ['O-wrap', 'project'],
+      ['O-lesson', 'project'],
+      ['GO-new', 'global'],
+      ['GO-old', 'global'],
+    ]);
+    expect(briefing.lessons?.[0]?.rule).toBe('Studio wrap');
   });
 
   it('lists lessons as rules with a fetch pointer, without the why', async () => {

@@ -41,6 +41,7 @@ import {
   compactKnowledgeCoverage,
   compactKnowledgeHealth,
 } from '../doctor/knowledge-summary.js';
+import { toIsoUtc } from '../memory/brain-dates.js';
 import type { LessonEntry } from '../memory/lessons.js';
 import type { SessionMemoryContext } from '../memory/session-memory.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
@@ -492,6 +493,9 @@ export async function computeBriefing(
   }
   // T13949 (D11181): the curated lessons index, project and global. T14305:
   // the lessons most relevant to this work lead it (see rankBriefingLessons).
+  // T15050: this project's records lead the main brain's, and a project
+  // observation from the last hour (any type) joins them, so a fresh wrap
+  // note is never hidden behind older global lessons.
   let lessons: BriefingLesson[] = [];
   try {
     const { listLessons } = await import('../memory/lessons.js');
@@ -500,10 +504,30 @@ export async function computeBriefing(
     const pool = await listLessons(projectRoot, {
       scope: 'all',
       limit: BRIEFING_LESSON_POOL,
+      perStore: true,
       // A broken store never hides the other store's lessons.
       onStoreError: (store, error) =>
         knowledgeWarnings.push(`Lessons unavailable from the ${store} brain: ${error.message}`),
     });
+    try {
+      const { searchBrainCompact } = await import('../memory/brain-retrieval.js');
+      const recent = await searchBrainCompact(projectRoot, {
+        query: 'session',
+        limit: MAX_BRIEFING_LESSONS,
+        tables: ['observations'],
+        mode: 'recency',
+        since: new Date(Date.now() - RECENT_PROJECT_OBSERVATION_MS).toISOString(),
+      });
+      const known = new Set(pool.map((lesson) => lesson.id));
+      for (const hit of recent.results) {
+        if (known.has(hit.id)) continue;
+        pool.push({ id: hit.id, rule: hit.title, why: '', createdAt: hit.date, scope: 'project' });
+      }
+    } catch (error) {
+      knowledgeWarnings.push(
+        `Recent project observations unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     const listed = rankBriefingLessons(
       pool,
       [focusId, focusParent].filter((id): id is string => id !== null),
@@ -1523,16 +1547,18 @@ const MAX_URGENT_TASKS_DIET = 5;
 
 /** Lessons listed in a briefing (T13949); `cleo memory lessons` lists the rest. */
 const MAX_BRIEFING_LESSONS = 8;
-/** Newest lessons the briefing ranks before it keeps {@link MAX_BRIEFING_LESSONS} (T14305). */
+/** Newest lessons per store the briefing ranks before it keeps {@link MAX_BRIEFING_LESSONS} (T14305). */
 const BRIEFING_LESSON_POOL = 50;
+/** A project observation this recent joins the briefing lessons whatever its type (T15050). */
+const RECENT_PROJECT_OBSERVATION_MS = 60 * 60 * 1000;
 
 /**
  * Order lessons for the briefing (T14305): a lesson that names the focused
  * task or its parent comes first, then this project's lessons, then the
- * main brain's; newest first within each. The pool is already newest first
- * and the sort is stable, so equal ranks keep that order.
+ * main brain's; newest first within each (T15050: dates compare as ISO UTC,
+ * so a local SQLite date and a synced ISO date order correctly).
  *
- * @param pool - Current lessons, newest first.
+ * @param pool - Current lessons, in any order.
  * @param focusIds - The focused task id and its parent id, when there are any.
  * @returns The same lessons, most relevant first.
  */
@@ -1540,7 +1566,10 @@ export function rankBriefingLessons(pool: LessonEntry[], focusIds: string[]): Le
   const mentions = (lesson: LessonEntry) =>
     focusIds.some((id) => new RegExp(`\\b${id}\\b`).test(`${lesson.rule}\n${lesson.why}`));
   const rank = (lesson: LessonEntry) => (mentions(lesson) ? 0 : lesson.scope === 'project' ? 1 : 2);
-  return [...pool].sort((a, b) => rank(a) - rank(b));
+  const at = (lesson: LessonEntry) => toIsoUtc(lesson.createdAt);
+  return [...pool].sort(
+    (a, b) => rank(a) - rank(b) || (at(a) < at(b) ? 1 : at(a) > at(b) ? -1 : 0),
+  );
 }
 /** Maximum title length (chars) for blockedTasks/activeEpics entries in diet mode. */
 const MAX_TITLE_LEN_DIET = 60;
