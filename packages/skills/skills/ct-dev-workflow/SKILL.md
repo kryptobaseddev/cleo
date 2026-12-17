@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.18.0
+version: 3.19.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.18.0
+  version: 3.19.0
   tier: core
   install: harness
   covers:
@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-12-06
+  lastReviewed: 2026-12-16
   stability: stable
 ---
 
@@ -115,6 +115,28 @@ commit-msg also stamps `Cleo-Session:` / `Cleo-Agent:` trailers from `CLEO_SESSI
 `CLEO_AGENT_ID` (replacing them on an amend; T14718): a PR's commit trailers name its
 authors for `cleo review verdict`, alongside the task's claimants. Commit with your own
 session exported, or the delivering session must `cleo claim` the task.
+
+A branch is bound to its task when it is created (T14995): `createWorktree`,
+`cleo worktree adopt` (never a detached HEAD) and `post-checkout` (on `git checkout -b` of a
+branch naming a task: the first word-bounded `T####` under any prefix, `docs/T1-x` too) set `git config branch.<name>.cleoTask` (hooks add `cleoSession` from
+`CLEO_SESSION_ID`); a branch made by plain `git branch` is bound by commit-msg on its first
+commit. An existing binding is never overwritten and git carries it across `git branch -m`.
+commit-msg writes the current binding as a `Cleo-Task:` trailer on every commit git runs
+it for, merges, reverts and fixups included (a revert or fixup that already has one keeps it).
+Commits git makes without the hook (`git revert --no-edit`, `--no-verify`, some cherry-picks)
+are attributed at read time from the branch binding (`derived-attribution`), never unbound.
+`cleo doctor bindings` reports drift (renamed or reused branches, counted from both the
+trailer and the subject; retargeted PRs; `Closes:` on an epic or closed task; unbound
+branches, PRs and worktrees; worktree directories naming another task; tasks with several
+open PRs; an open-PR list cut at its limit). It matches a PR to a local branch only when the
+head is in this repository, never a fork's same-name ref. A branch with no task id whose PR
+names one is bound from the PR at read time; `cleo doctor bindings --apply` records it and
+the other unambiguous bindings compare-and-set (a binding changed since the plan is skipped
+as stale), each with an undo that restores the prior value only while the repair stands.
+Each write is a conditional git call under git's config lock (`--unset --fixed-value` of the
+expected value, `--add` of the new one), read back and withdrawn if it lost a race.
+The pre-merge `cleo/merge-close` status fails a `Closes:` line naming an epic or an
+already-closed task.
 
 The managed pre-commit refuses CLEO runtime state staged at ANY path (T14189):
 `cleo.db`/`brain.db`/`tasks.db` and their WAL sidecars by name, a `project-info.json`

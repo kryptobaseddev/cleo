@@ -1822,6 +1822,35 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     expect(calls.statuses.map((c) => c.state)).toEqual(['failure', 'success']);
   });
 
+  it('refuses a Closes: line naming an epic or an already-closed task before merge (T14995 AC6)', async () => {
+    const closed = await seedTask(['only criterion']);
+    await env.accessor.updateTaskFields(closed, { status: 'done', pipelineStage: 'contribution' });
+    const epic = await seedTask(['only criterion']);
+    await env.accessor.updateTaskFields(epic, { type: 'epic' });
+    const onClosed = { ...pr(39, `Closes: ${closed} AC1`, []), mergedAt: '' };
+    const onEpic = { ...pr(40, `Closes: ${epic} AC1`, []), mergedAt: '' };
+    const verdicts = [
+      verdict(closed, 39, 'AC1', onClosed.headRefOid ?? '', 'met'),
+      verdict(epic, 40, 'AC1', onEpic.headRefOid ?? '', 'met'),
+    ];
+    const { deps, calls } = fakeDeps([], [], [onClosed, onEpic]);
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        reviewVerdicts: async (_r, taskId) => verdicts.filter((v) => v.taskId === taskId),
+      },
+    );
+    expect(result.openChecks?.map((c) => [c.prNumber, c.state])).toEqual([
+      [39, 'failure'],
+      [40, 'failure'],
+    ]);
+    const said = calls.statuses.map((s) => s.description).join(' | ');
+    expect(said).toMatch(new RegExp(`${closed} is already done`));
+    expect(said).toMatch(new RegExp(`${epic} is an epic`));
+  });
+
   it('the pre-merge status waits for a reviewer the PR names; a withdrawal releases it (T14806 AC2)', async () => {
     const id = await seedTask(['only criterion']);
     const open = { ...pr(35, `Closes: ${id} AC1\nReviewer: AxiomDev`, []), mergedAt: '' };

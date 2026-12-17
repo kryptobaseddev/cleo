@@ -1556,6 +1556,22 @@ async function taskCriteria(storeRoot: string, taskId: string): Promise<string[]
     .map((row) => `AC${row.ordinal}`);
 }
 
+/**
+ * Why a `Closes:` line cannot close `taskId` (T14995): it is an epic (an epic
+ * closes when its children do) or it is already done, cancelled or archived.
+ * Null when it can, or when the store does not hold it.
+ */
+async function closesTargetProblem(storeRoot: string, taskId: string): Promise<string | null> {
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const { CLOSED_TASK_STATUSES } = await import('../doctor/branch-bindings.js');
+  const task = await (await getTaskAccessor(storeRoot)).loadSingleTask(taskId);
+  if (task === null) return null;
+  if (task.type === 'epic') return `${taskId} is an epic: use Refs:, or Closes: its child task`;
+  if (CLOSED_TASK_STATUSES.has(task.status))
+    return `${taskId} is already ${task.status}: Closes: the open task this PR delivers`;
+  return null;
+}
+
 /** The mapping error for task ids this store does not hold (T14711). */
 function unmappedReason(taskIds: string): string {
   return `mapping error: ${taskIds} is not a task in this store; the PR may belong to another CLEO project.`;
@@ -1766,6 +1782,9 @@ async function checkOpenPrs(
       for (const p of await unverifiedCriteria(verdicts, d.acs, pr.headRefOid, texts))
         problems.push(`${d.taskId} ${p}`);
       if (d.kind === 'closes') {
+        // T14995 AC6: a Closes: line on an epic or an already-closed task is refused before merge.
+        const target = await closesTargetProblem(storeRoot, d.taskId);
+        if (target !== null) problems.push(target);
         const prior = await priorBindings(storeRoot, d.taskId, pr.number, null);
         const union = new Set([...prior.acs, ...d.acs]);
         const missing = own.filter((ac) => !union.has(ac));
