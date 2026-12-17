@@ -233,6 +233,11 @@ export interface FocusShowResult {
    */
   recentActivity?: FocusRecentCommit[];
   /**
+   * The newest notes on the focused entity, oldest first (at most 5; T15044).
+   * Omitted when it has none. `cleo show <id> --full` returns every note.
+   */
+  recentNotes?: string[];
+  /**
    * Scope-filtered brain context — up to 3 entries per category.
    * Omitted when the BRAIN store is unavailable.
    */

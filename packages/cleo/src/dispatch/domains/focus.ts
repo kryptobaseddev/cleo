@@ -70,6 +70,9 @@ function roughTokenCount(value: unknown): number {
   }
 }
 
+/** Notes carried by the focus envelope: the newest five, as `cleo show` renders (T15044). */
+const FOCUS_RECENT_NOTES = 5;
+
 /** Pattern for a valid CLEO task ID (`T####`). */
 const TASK_ID_RE = /^T\d+$/i;
 
@@ -442,6 +445,7 @@ async function buildFocusEnvelope(
   const recentActivity = fetchRecentActivity(id, projectRoot, sourceDiagnostics);
 
   // ── 9. Assemble result ────────────────────────────────────────────────────
+  const recentNotes = (task.notes ?? []).slice(-FOCUS_RECENT_NOTES);
 
   const members: FocusSagaMember[] | undefined =
     sagaMembersResult.status === 'fulfilled' && sagaMembersResult.value != null
@@ -506,6 +510,7 @@ async function buildFocusEnvelope(
     ...(members != null ? { members } : {}),
     ...(attachedDocs != null ? { attachedDocs } : {}),
     ...(recentActivity.length > 0 ? { recentActivity } : {}),
+    ...(recentNotes.length > 0 ? { recentNotes } : {}),
     ...(attentionDigest != null ? { attentionDigest } : {}),
     tokensEstimated: 0,
   };
