@@ -318,8 +318,11 @@ export interface MergeSweepResult {
      * `unmapped`: no named task is in this store, so no verdict was posted;
      * a status this store posted earlier on the PR is superseded by a
      * neutral `pending` one, never left standing (T14711).
+     * `pending`: a named criterion or reviewer still waits for a verdict on
+     * this head; `failure` is reserved for a refused or unmet criterion, so a
+     * merge watcher can treat it as a real red (T15041).
      */
-    state: 'success' | 'failure' | 'unmapped';
+    state: 'success' | 'failure' | 'pending' | 'unmapped';
     description: string;
     /** Named task ids this store does not hold: a mapping note, never a failure (T14711). */
     unmapped?: string[];

@@ -1741,7 +1741,7 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     const result = await sweepMergedClosures(root, { prNumbers: [34] }, sweep);
     expect(result.openChecks?.map((c) => c.prNumber)).toEqual([34]);
     expect(calls.statuses.map((c) => c.sha)).toEqual([mine.headRefOid]);
-    expect(calls.statuses[0]?.state).toBe('failure');
+    expect(calls.statuses[0]?.state).toBe('pending');
     expect(await mergeRows(id)).toHaveLength(0);
     expect(calls.complete).toHaveLength(0);
   });
@@ -1788,7 +1788,7 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     release?.();
   });
 
-  it('the status says when it was judged; a stale-head verdict leaves it failing; a re-judge posts nothing new (T14817)', async () => {
+  it('the status says when it was judged; a stale-head verdict leaves it pending; a re-judge posts nothing new (T14817)', async () => {
     const id = await seedTask(['only criterion']);
     const open = { ...pr(38, `Closes: ${id} AC1`, []), mergedAt: '' };
     const { deps, calls, world } = fakeDeps([], [], [open]);
@@ -1797,7 +1797,7 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     const sweep = { ...deps, reviewVerdicts: async () => stale };
     await sweepMergedClosures(root, { force: true }, sweep);
     expect(calls.statuses).toHaveLength(1);
-    expect(calls.statuses[0]?.state).toBe('failure');
+    expect(calls.statuses[0]?.state).toBe('pending');
     expect(calls.statuses[0]?.description).toMatch(/ \(judged 2026-12-10 16:45Z\)$/);
     expect(calls.statuses[0]?.description.length).toBeLessThanOrEqual(140);
     world.now += 60 * 60_000;
@@ -1805,7 +1805,7 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     expect(calls.statuses).toHaveLength(1);
   });
 
-  it('checks open PRs before merge: a red status names the gap, green once verified, posted once each', async () => {
+  it('checks open PRs before merge: a pending status names the gap, green once verified, posted once each', async () => {
     const id = await seedTask(['first criterion', 'second criterion']);
     const open = { ...pr(33, `Closes: ${id} AC1,AC2`, []), mergedAt: '' };
     const head = open.headRefOid ?? '';
@@ -1813,13 +1813,32 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     const { deps, calls } = fakeDeps([], [], [open]);
     const sweep = { ...deps, reviewVerdicts: async () => verdicts };
     const first = await sweepMergedClosures(root, { force: true }, sweep);
-    expect(first.openChecks?.[0]).toMatchObject({ prNumber: 33, state: 'failure' });
+    expect(first.openChecks?.[0]).toMatchObject({ prNumber: 33, state: 'pending' });
     expect(calls.statuses[0]?.description).toMatch(/AC2: no verdict on head/);
     await sweepMergedClosures(root, { force: true }, sweep);
     expect(calls.statuses).toHaveLength(1);
     verdicts = [...verdicts, verdict(id, 33, 'AC2', head, 'met')];
     await sweepMergedClosures(root, { force: true }, sweep);
-    expect(calls.statuses.map((c) => c.state)).toEqual(['failure', 'success']);
+    expect(calls.statuses.map((c) => c.state)).toEqual(['pending', 'success']);
+  });
+
+  it('posts pending while no verdict exists and failure only once a criterion is reviewed unmet (T15041)', async () => {
+    const id = await seedTask(['first criterion', 'second criterion']);
+    const open = { ...pr(41, `Closes: ${id} AC1,AC2`, []), mergedAt: '' };
+    const head = open.headRefOid ?? '';
+    let verdicts: ReviewVerdict[] = [];
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const sweep = { ...deps, reviewVerdicts: async () => verdicts };
+    const none = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(none.openChecks?.[0]).toMatchObject({ prNumber: 41, state: 'pending' });
+    expect(calls.statuses.at(-1)?.state).toBe('pending');
+    expect(calls.statuses.at(-1)?.description).toMatch(/AC1: no verdict on head.*AC2: no verdict/);
+    // one criterion unmet, the other still unreviewed: a real red, and the unmet reason comes first
+    verdicts = [verdict(id, 41, 'AC1', head, 'unmet')];
+    const unmet = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(unmet.openChecks?.[0]).toMatchObject({ state: 'failure' });
+    expect(calls.statuses.at(-1)?.description).toMatch(/^\S+ AC1: reviewed unmet on head/);
+    expect(calls.statuses.map((c) => c.state)).toEqual(['pending', 'failure']);
   });
 
   it('refuses a Closes: line naming an epic or an already-closed task before merge (T14995 AC6)', async () => {
@@ -1859,7 +1878,7 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     const { deps, calls } = fakeDeps([], [], [open]);
     const sweep = { ...deps, reviewVerdicts: async () => verdicts };
     const first = await sweepMergedClosures(root, { force: true }, sweep);
-    expect(first.openChecks?.[0]).toMatchObject({ prNumber: 35, state: 'failure' });
+    expect(first.openChecks?.[0]).toMatchObject({ prNumber: 35, state: 'pending' });
     expect(calls.statuses.at(-1)?.description).toMatch(/waiting for named reviewer axiomdev/);
     // the named agent's own met verdict on the head releases it ("AxiomDev" matches axiom-dev)
     verdicts = [
@@ -2892,7 +2911,7 @@ describe('a sweep from the wrong CLEO root posts nothing (T14711)', () => {
     let verdicts: ReviewVerdict[] = [];
     const sweep = { ...deps, reviewVerdicts: async () => verdicts };
     const failing = await sweepMergedClosures(root, { force: true }, sweep);
-    expect(failing.openChecks?.[0]).toMatchObject({ state: 'failure', unmapped: ['T3684'] });
+    expect(failing.openChecks?.[0]).toMatchObject({ state: 'pending', unmapped: ['T3684'] });
     expect(calls.statuses.at(-1)?.description).toMatch(/AC1: no verdict on head.*mapping error/);
     verdicts = [verdict(id, 57, 'AC1', head, 'met')];
     await sweepMergedClosures(root, { force: true }, sweep);
@@ -2966,10 +2985,10 @@ describe('a cleo/merge-close refresh never skips silently (T14878)', () => {
     expect(calls.statuses).toHaveLength(1);
     const forced = await refreshMergeCloseStatus(root, 40, {}, sweep);
     expect(calls.statuses).toHaveLength(2);
-    expect(calls.statuses[1]).toMatchObject({ sha: open.headRefOid, state: 'failure' });
+    expect(calls.statuses[1]).toMatchObject({ sha: open.headRefOid, state: 'pending' });
     expect(forced).toMatchObject({
       refreshed: true,
-      openCheck: { prNumber: 40, state: 'failure', headSha: open.headRefOid },
+      openCheck: { prNumber: 40, state: 'pending', headSha: open.headRefOid },
     });
     // --dry-run judges and posts nothing.
     const dry = await refreshMergeCloseStatus(root, 40, { dryRun: true }, sweep);
