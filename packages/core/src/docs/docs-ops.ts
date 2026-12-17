@@ -1361,8 +1361,23 @@ export async function publishDocs(opts: {
       // Preserve UUID-to-registry-blob lookup, still scoped to this owner's manifest.
       target = blobs.find((entry) => entry.sha256 === metadata.sha256);
       // T14288: the bytes come by content address; the entry's name may since
-      // hold other bytes (the manifest keeps the last write per name).
-      if (target) canonicalBytes = (await blobReadBySha(metadata.sha256, root)) ?? undefined;
+      // hold other bytes (the manifest keeps the last write per name), so a
+      // missing content address is refused, never read by name instead.
+      if (target) {
+        const content = await blobReadBySha(metadata.sha256, root);
+        if (!content) {
+          // @sync-invariant none:local-only the doc's bytes are missing from this device's blob store; publication is refused before any file or ledger write
+          throw new CleoError(
+            ExitCode.NOT_FOUND,
+            `publishDocs: the bytes of "${opts.attachmentId}" (sha256 ${metadata.sha256.slice(0, 12)}…) are not in this device's blob store; reading the manifest entry "${target.name}" by name could publish another version's bytes`,
+            {
+              codeName: 'E_DOC_BYTES_MISSING',
+              fix: 'Restore the bytes with `cleo docs doctor --only legacy-blob-coverage --apply`, or publish from a device that holds them.',
+            },
+          );
+        }
+        canonicalBytes = content;
+      }
       if (!target) {
         const owners = await store.listRefs(metadata.id, root);
         const owner = owners.find((ref) => ref.ownerId === opts.ownerId);

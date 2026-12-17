@@ -67,14 +67,14 @@ import { isAbsolute, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { DocsMigrateRekeySkip } from '@cleocode/contracts/operations/docs.js';
 import { getCleoWorktreesRoot } from '@cleocode/paths';
-import { and, asc, eq, isNotNull, isNull } from 'drizzle-orm';
-import { getCleoDir, resolveCleoDir } from '../paths.js';
+import { and, asc, count, eq, isNotNull, isNull } from 'drizzle-orm';
+import { getCleoDir } from '../paths.js';
 import { readVerifiedBlobBytes } from '../store/blob-keep.js';
 import {
-  ensureConduitDoc,
   findConduitDocMigration,
   importMigratedConduitDoc,
   importMigratedConduitVersion,
+  legacyDocIdentity,
   mirrorConduitDocMeta,
   type OldMigrateRekeyReceipt,
   planOldMigrateRekeys,
@@ -91,7 +91,11 @@ import {
   runMigrationSteps,
 } from '../store/migration-safety.js';
 import { isYieldedDocSlug } from '../store/row-identity.js';
-import { conduitAttachments, conduitDocHeads } from '../store/schema/cleo-project/conduit.js';
+import {
+  conduitAttachments,
+  conduitAttachmentVersions,
+  conduitDocHeads,
+} from '../store/schema/cleo-project/conduit.js';
 import { getDb, getNativeDb } from '../store/sqlite.js';
 import { finishCaptureFrame, openCaptureFrame } from '../store/sync/capture.js';
 import { encodeHlc, PRE_HLC_REPLICA } from '../store/sync/hlc.js';
@@ -128,6 +132,32 @@ interface PlannedVersion {
 }
 
 /** The import decision for one legacy doc. */
+/**
+ * A doc whose registry row has no identity and whose bytes are not on this
+ * device (D11279): it gets the identity every device mints for it (T14332),
+ * with no version until its bytes arrive.
+ */
+interface PlannedAdopt {
+  readonly slug: string;
+  readonly legacySha256: string;
+  readonly createdAt: string;
+}
+
+/**
+ * An identity with no version and no head whose registry row's bytes are
+ * local (D11279): it gets one root version whose uid and time derive from the
+ * identity, the bytes and the row's birth, so every device heals it to the
+ * same root.
+ */
+interface PlannedHeal {
+  readonly docUid: string;
+  readonly slug: string;
+  readonly contentHash: string;
+  readonly sizeBytes: number;
+  readonly tokens: number;
+  readonly createdAt: string;
+}
+
 interface PlannedDoc {
   readonly slug: string;
   readonly status: 'captured' | 'dangling';
@@ -152,6 +182,10 @@ export interface LegacyMigrationPlan {
   readonly expectedDelta: Readonly<Record<string, number>>;
   /** Planned doc imports (for reporting/tests). */
   readonly docs: readonly PlannedDoc[];
+  /** Docs with no local bytes that get their identity only (D11279). */
+  readonly adopt: readonly PlannedAdopt[];
+  /** Identities with no version that get their root from local bytes (D11279). */
+  readonly heal: readonly PlannedHeal[];
   /** Slugs of docs still on the pre-T14332 recipe that can move, re-keyed first (T14336). */
   readonly rekeys: readonly string[];
   /** Old-recipe docs that cannot move, each with its reason (T14336). */
@@ -173,6 +207,10 @@ export interface LegacyMigrationPlan {
     /** Docs left for a later run by the `limit` bound (T14329); 0 when unbounded. */
     readonly remaining: number;
     readonly versions: number;
+    /** Docs with no local bytes given their identity only (D11279). */
+    readonly toAdopt: number;
+    /** Identities with no version given their root version (D11279). */
+    readonly toHeal: number;
   };
 }
 
@@ -248,6 +286,8 @@ export async function deriveLegacyDocMigrationPlan(
   opts: { limit?: number } = {},
 ): Promise<{
   docs: PlannedDoc[];
+  adopt: PlannedAdopt[];
+  heal: PlannedHeal[];
   skipped: number;
   nativeConflicts: number;
   remaining: number;
@@ -266,6 +306,8 @@ export async function deriveLegacyDocMigrationPlan(
   const audit = readAuditLog(projectRoot);
 
   const docs: PlannedDoc[] = [];
+  const adopt: PlannedAdopt[] = [];
+  const heal: PlannedHeal[] = [];
   let skipped = 0;
   let nativeConflicts = 0;
   let remaining = 0;
@@ -278,6 +320,22 @@ export async function deriveLegacyDocMigrationPlan(
     // Idempotency: a doc already receipted (captured or dangling) is done.
     if ((await findConduitDocMigration(projectRoot, slug)) !== null) {
       skipped += 1;
+      // D11279: a doc an earlier run marked dangling still gets its identity.
+      if ((await resolveConduitDocUid(projectRoot, slug)) === null) {
+        adopt.push({ slug, legacySha256: row.sha256, createdAt: row.createdAt });
+        // Its bytes may be here now: the same run gives it its root version.
+        const bytes = readVerifiedBlobBytes(cleoDir, row.sha256);
+        if (bytes !== null) {
+          heal.push({
+            docUid: legacyDocIdentity(slug, row.createdAt, row.sha256).uid,
+            slug,
+            contentHash: row.sha256,
+            sizeBytes: bytes.length,
+            tokens: countTokens(bytes),
+            createdAt: row.createdAt,
+          });
+        }
+      }
       continue;
     }
     // Never clobber a native conduit doc that happens to share the slug —
@@ -365,6 +423,7 @@ export async function deriveLegacyDocMigrationPlan(
         versions: [],
         fromAgentId: MIGRATION_SYSTEM_AUTHOR,
       });
+      adopt.push({ slug, legacySha256: row.sha256, createdAt: row.createdAt });
       continue;
     }
 
@@ -442,6 +501,38 @@ export async function deriveLegacyDocMigrationPlan(
     });
   }
 
+  // D11279: an identity adopted with no head (a rename, or a write whose
+  // identity was deferred) gets its root version from the row's local bytes.
+  const headless = await db
+    .select({
+      docUid: conduitAttachments.uid,
+      slug: docsAttachments.slug,
+      sha256: docsAttachments.sha256,
+      createdAt: docsAttachments.createdAt,
+    })
+    .from(conduitAttachments)
+    .innerJoin(docsAttachments, eq(docsAttachments.slug, conduitAttachments.slug))
+    .leftJoin(conduitDocHeads, eq(conduitDocHeads.attachmentUid, conduitAttachments.uid))
+    .leftJoin(
+      conduitAttachmentVersions,
+      eq(conduitAttachmentVersions.attachmentUid, conduitAttachments.uid),
+    )
+    .where(and(isNull(conduitDocHeads.attachmentUid), isNull(conduitAttachmentVersions.uid)))
+    .all();
+  for (const row of headless) {
+    if (!row.docUid || !row.slug) continue;
+    const bytes = readVerifiedBlobBytes(cleoDir, row.sha256);
+    if (bytes === null) continue;
+    heal.push({
+      docUid: row.docUid,
+      slug: row.slug,
+      contentHash: row.sha256,
+      sizeBytes: bytes.length,
+      tokens: countTokens(bytes),
+      createdAt: row.createdAt,
+    });
+  }
+
   const expectedDelta: Record<string, number> = {
     conduit_attachments: 0,
     conduit_attachment_versions: 0,
@@ -456,7 +547,10 @@ export async function deriveLegacyDocMigrationPlan(
       expectedDelta['conduit_doc_heads'] += 1;
     }
   }
-  return { docs, skipped, nativeConflicts, remaining, expectedDelta };
+  expectedDelta['conduit_attachments'] += adopt.length;
+  expectedDelta['conduit_attachment_versions'] += heal.length;
+  expectedDelta['conduit_doc_heads'] += heal.length;
+  return { docs, adopt, heal, skipped, nativeConflicts, remaining, expectedDelta };
 }
 
 /**
@@ -576,6 +670,38 @@ export async function planLegacyDocMigration(opts: {
         });
         log(`captured: ${doc.slug} (${doc.versions.length} version(s))`);
       }
+      // D11279: identities for docs with no local bytes, then root versions for
+      // identities with none, each derived from the doc's facts so every device
+      // writes the same rows.
+      for (const doc of plan.adopt) {
+        await importMigratedConduitDoc(projectRoot, {
+          slug: doc.slug,
+          legacySha256: doc.legacySha256,
+          createdAt: doc.createdAt,
+        });
+        log(`identity: ${doc.slug} (its bytes are not on this device)`);
+      }
+      for (const doc of plan.heal) {
+        const { uid } = await importMigratedConduitVersion(projectRoot, {
+          attachmentUid: doc.docUid,
+          parentVersionUid: null,
+          authorAgentId: MIGRATION_SYSTEM_AUTHOR,
+          storageKey: `sha256:${doc.contentHash}`,
+          contentHash: doc.contentHash,
+          sizeBytes: doc.sizeBytes,
+          tokens: doc.tokens,
+          versionNumber: 1,
+          createdAt: doc.createdAt,
+          changeSummary: 'root version from the registry row: the identity had no version (D11279)',
+          slug: doc.slug,
+        });
+        await upsertConduitDocHead(projectRoot, {
+          attachmentUid: doc.docUid,
+          headVersionUid: uid,
+          headHlc: encodeHlc({ phys: Date.parse(doc.createdAt), ctr: 1, replica: PRE_HLC_REPLICA }),
+        });
+        log(`root version: ${doc.slug}`);
+      }
       // T14288: supersession pointers name other docs' uids, so a doc imported
       // before its successor is mirrored again once every identity exists.
       for (const doc of plan.docs) {
@@ -592,6 +718,8 @@ export async function planLegacyDocMigration(opts: {
     step,
     expectedDelta: derived.expectedDelta,
     docs: derived.docs,
+    adopt: derived.adopt,
+    heal: derived.heal,
     rekeys,
     rekeySkipped,
     counts: {
@@ -602,6 +730,8 @@ export async function planLegacyDocMigration(opts: {
       nativeConflicts: derived.nativeConflicts,
       remaining: derived.remaining,
       versions: derived.docs.reduce((n, d) => n + d.versions.length, 0),
+      toAdopt: derived.adopt.length,
+      toHeal: derived.heal.length,
     },
   };
 }
@@ -656,7 +786,13 @@ export async function runLegacyDocMigration(opts: {
   });
   // T14331: a dry run, or a plan that touches nothing, runs no step, so no
   // pre-step snapshot (a full copy of the store) is written for a no-op.
-  if (opts.dryRun === true || (plan.docs.length === 0 && plan.rekeys.length === 0)) {
+  if (
+    opts.dryRun === true ||
+    (plan.docs.length === 0 &&
+      plan.rekeys.length === 0 &&
+      plan.adopt.length === 0 &&
+      plan.heal.length === 0)
+  ) {
     return {
       report: { status: 'completed', steps: [], haltedStep: null, failure: null },
       counts: plan.counts,
@@ -685,15 +821,56 @@ export async function runLegacyDocMigration(opts: {
 const ensuringRoots = new Set<string>();
 
 /**
+ * Per store handle, the doc-table counts the last migration run left, and why
+ * it failed (null when it completed). The migration plans every doc, so it
+ * re-runs only when a doc row arrives (a write or a sync pull), never once
+ * per resolve: a doc that stays without a head, its bytes not on this device,
+ * leaves the counts as they were, and so does a run the harness halted.
+ */
+const ensuredOutcome = new WeakMap<
+  DatabaseSync,
+  { readonly counts: string; readonly failure: string | null }
+>();
+
+/**
+ * Why the last automatic doc-identity migration on this store's open handle
+ * failed (a blocked backups directory, a verification mismatch), or null when
+ * it completed or has not run (D11279). Only on that failure does a slug
+ * resolve to its registry row, read-only.
+ *
+ * @param projectRoot - Absolute path to the CLEO project root.
+ * @returns The harness failure, or null.
+ * @task T14288
+ */
+export async function docIdentityMigrationFailure(projectRoot: string): Promise<string | null> {
+  await getDb(projectRoot);
+  const native = getNativeDb(projectRoot);
+  return native ? (ensuredOutcome.get(native)?.failure ?? null) : null;
+}
+
+/** The doc-table counts that decide whether {@link ensureDocIdentities} has new work. */
+async function docTableCounts(projectRoot: string): Promise<string> {
+  const db = await getDb(projectRoot);
+  const [rows, identities, heads] = await Promise.all([
+    db.select({ n: count() }).from(docsAttachments).where(isNotNull(docsAttachments.slug)).get(),
+    db.select({ n: count() }).from(conduitAttachments).get(),
+    db.select({ n: count() }).from(conduitDocHeads).get(),
+  ]);
+  return `${rows?.n ?? 0}:${identities?.n ?? 0}:${heads?.n ?? 0}`;
+}
+
+/**
  * Give every legacy doc of a store its identity and head, with no command
- * (D11279): the first doc resolve that meets a doc with no identity runs the
- * same harness migration `cleo docs migrate` runs (backup, one transaction,
- * verified deltas, a receipt per doc, so a second run is a no-op), then gives
- * an identity that a rename or an update adopted without a head its root
- * version from the registry row's bytes. A store is never refused: a doc the
- * migration cannot capture (its bytes are missing) keeps its receipt and is
- * reported. Inside an open transaction, or while this root is already being
- * ensured, it does nothing; the next resolve retries.
+ * (D11279): the first doc resolve that meets a doc with no identity, or with
+ * no head, runs the harness migration `cleo docs migrate` runs (backup, one
+ * transaction, verified deltas, a receipt per doc, so a second run is a
+ * no-op). It captures legacy docs, gives a doc whose bytes are not on this
+ * device its identity, and gives an identity with no version its root from
+ * the row's local bytes, every row derived from the doc's facts so two
+ * devices converge. A store is never refused. It re-runs only when a doc row
+ * arrived since its last completed run on this store handle; inside an open
+ * transaction, or while this root is already being ensured, it does nothing
+ * and the next resolve retries.
  *
  * @param projectRoot - Absolute path to the CLEO project root.
  * @returns The harness report, or null when nothing ran.
@@ -705,57 +882,18 @@ export async function ensureDocIdentities(
   if (ensuringRoots.has(projectRoot)) return null;
   ensuringRoots.add(projectRoot);
   try {
-    const db = await getDb(projectRoot);
+    await getDb(projectRoot);
     const native = getNativeDb(projectRoot);
     if (!native || native.isTransaction) return null;
+    if (ensuredOutcome.get(native)?.counts === (await docTableCounts(projectRoot))) return null;
     const run = await runLegacyDocMigration({ projectRoot, db: native, cwd: projectRoot });
-    // An identity adopted with no head (a rename or a first update of a doc
-    // whose bytes were not local) gets its root version from the row's bytes.
-    const headless = await db
-      .select({ slug: conduitAttachments.slug, sha256: docsAttachments.sha256 })
-      .from(conduitAttachments)
-      .innerJoin(docsAttachments, eq(docsAttachments.slug, conduitAttachments.slug))
-      .leftJoin(conduitDocHeads, eq(conduitDocHeads.attachmentUid, conduitAttachments.uid))
-      .where(and(isNull(conduitDocHeads.attachmentUid), isNotNull(conduitAttachments.uid)))
-      .all();
-    // A doc the migration marked dangling (its bytes are missing here) still
-    // gets its identity, the same uid every device mints for it (T14332), so
-    // an update can give it content and a fetch can name it.
-    const unadopted = await db
-      .select({
-        slug: docsAttachments.slug,
-        createdAt: docsAttachments.createdAt,
-        sha256: docsAttachments.sha256,
-        uid: docsAttachments.uid,
-      })
-      .from(docsAttachments)
-      .leftJoin(conduitAttachments, eq(conduitAttachments.slug, docsAttachments.slug))
-      .where(and(isNotNull(docsAttachments.slug), isNull(conduitAttachments.uid)))
-      .all();
-    for (const row of unadopted) {
-      const slug = row.slug as string;
-      if (isYieldedDocSlug(slug, row.uid)) continue;
-      if ((await resolveConduitDocUid(projectRoot, slug)) !== null) continue;
-      await ensureConduitDoc(projectRoot, {
-        slug,
-        authorAgentId: MIGRATION_SYSTEM_AUTHOR,
-        content: Buffer.alloc(0),
-        legacyBirth: row.createdAt,
-        legacySha256: row.sha256,
-      });
-    }
-    if (headless.length > 0) {
-      const { recordNewDocIdentity } = await import('./docs-update.js');
-      for (const doc of headless) {
-        const bytes = readVerifiedBlobBytes(resolveCleoDir(projectRoot), doc.sha256);
-        if (bytes === null) continue;
-        await recordNewDocIdentity(projectRoot, {
-          slug: doc.slug,
-          authorAgentId: MIGRATION_SYSTEM_AUTHOR,
-          bytes,
-        });
-      }
-    }
+    ensuredOutcome.set(native, {
+      counts: await docTableCounts(projectRoot),
+      failure:
+        run.report.status === 'completed'
+          ? null
+          : (run.report.failure ?? `the migration ${run.report.status}`),
+    });
     return run;
   } finally {
     ensuringRoots.delete(projectRoot);

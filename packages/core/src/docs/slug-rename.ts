@@ -142,6 +142,10 @@ export async function renameDocSlug(
     // @sync-invariant none:input-shape a rename onto a live slug is refused before any write; slugs stay unique
     throw new CleoError(ExitCode.VALIDATION_ERROR, `the slug '${input.newSlug}' is already taken`);
   }
+  // D11279: a doc served read-only (its migration failed) is never adopted here.
+  const served = await resolveDocRef(projectRoot, input.oldSlug, { quiet: true });
+  // @sync-invariant none:input-shape a doc whose migration failed is refused before any write; nothing was written
+  if (served?.identity === 'legacy') throw unmigratedDocWriteError(served);
   const row = { metadata: { id: check.id, sha256: check.sha256 } };
   const bytes = await store.get(row.metadata.sha256, projectRoot);
   const { uid, adopted } = await ensureConduitDoc(projectRoot, {
@@ -208,10 +212,11 @@ export async function resolveDocSlug(projectRoot: string, slug: string): Promise
 export interface DocRef {
   /**
    * `uid` when the slug resolved through the doc's immutable conduit identity
-   * (live slug or alias) to its head version; `legacy` only in
-   * {@link listDocRefs}, for a registry row whose doc has no identity or head
-   * yet (`cleo docs migrate` gives it one). {@link resolveDocRef} never
-   * returns a legacy doc (T14288).
+   * (live slug or alias) to its head version; `legacy` in {@link listDocRefs},
+   * for a registry row whose doc has no identity or head yet (`cleo docs
+   * migrate` gives it one), and from {@link resolveDocRef} only when the
+   * automatic migration failed: the row is then served read-only, and every
+   * doc write refuses it (D11279, T14288).
    */
   readonly identity: 'uid' | 'legacy';
   /** The doc's live slug (the conduit row's, on the uid path). */
@@ -250,7 +255,35 @@ export interface DocRef {
 }
 
 /** A slug whose only holder is a registry row with no doc identity or head. */
-const UNMIGRATED: unique symbol = Symbol('unmigrated');
+/** A registry row whose doc has no identity (or no head) yet: the migration's work. */
+interface Unmigrated {
+  readonly unmigrated: typeof attachments.$inferSelect;
+}
+
+function isUnmigrated(value: DocRef | Unmigrated | null): value is Unmigrated {
+  return value !== null && 'unmigrated' in value;
+}
+
+/**
+ * The refusal every doc write gives a doc served read-only because its
+ * automatic migration failed (D11279): a write outside the migration harness
+ * could not be backed up or verified.
+ *
+ * @param ref - The doc {@link resolveDocRef} served read-only.
+ * @returns The error to throw or report.
+ * @task T14288
+ */
+export function unmigratedDocWriteError(ref: DocRef): CleoError {
+  // @sync-invariant none:input-shape a doc served read-only because its migration failed is refused before any write; nothing was written
+  return new CleoError(
+    ExitCode.VALIDATION_ERROR,
+    `doc '${ref.slug}' is served read-only: its automatic migration failed, and a write outside the migration harness could not be backed up or verified`,
+    {
+      codeName: 'E_DOC_NOT_MIGRATED',
+      fix: 'Repair what stopped the migration (`cleo docs migrate --dry-run` names it), then retry the write.',
+    },
+  );
+}
 
 /**
  * Resolve a slug, live or an old alias, to its doc (T14288): slug → conduit
@@ -279,12 +312,38 @@ export async function resolveDocRef(
   opts: { readonly quiet?: boolean } = {},
 ): Promise<DocRef | null> {
   const first = await resolveDocRefOnce(projectRoot, slug, false);
-  if (first !== UNMIGRATED) return first;
+  if (!isUnmigrated(first)) return first;
   // D11279: the store migrates its doc identities on its own, then resolves again.
-  const { ensureDocIdentities } = await import('./legacy-doc-migration.js');
+  const { docIdentityMigrationFailure, ensureDocIdentities } = await import(
+    './legacy-doc-migration.js'
+  );
   await ensureDocIdentities(projectRoot);
   const again = await resolveDocRefOnce(projectRoot, slug, true);
-  if (again !== UNMIGRATED) return again;
+  if (!isUnmigrated(again)) return again;
+  // Only when the migration itself failed is the row served, read-only: every
+  // doc write refuses a legacy ref ({@link unmigratedDocWriteError}).
+  const failure = await docIdentityMigrationFailure(projectRoot);
+  if (failure !== null) {
+    const row = again.unmigrated;
+    if (opts.quiet !== true)
+      pushWarning({
+        // @sync-invariant none:input-shape the warning names why a doc is served read-only; it rejects nothing and writes nothing
+        code: 'W_DOC_NOT_MIGRATED',
+        message:
+          `doc '${slug}' is served read-only from its registry row: the automatic migration failed (${failure}). ` +
+          'Repair that, then any doc command migrates it; `cleo docs migrate --dry-run` names what is left.',
+      });
+    return {
+      identity: 'legacy',
+      slug: row.slug ?? slug,
+      docUid: null,
+      headVersionUid: null,
+      sha256: row.sha256,
+      row,
+      ownRow: row,
+      meta: await conduitDocMetaOfRow(projectRoot, row),
+    };
+  }
   if (opts.quiet !== true)
     pushWarning({
       // @sync-invariant none:input-shape the warning names a doc the automatic migration could not give an identity; it rejects nothing and writes nothing
@@ -307,14 +366,14 @@ async function resolveDocRefOnce(
   projectRoot: string,
   slug: string,
   acceptHeadless: boolean,
-): Promise<DocRef | typeof UNMIGRATED | null> {
+): Promise<DocRef | Unmigrated | null> {
   const db = await getDb(projectRoot);
   const bySlug = async (s: string) =>
     (await db.select().from(attachments).where(eq(attachments.slug, s)).get()) ?? undefined;
   // D11279: a doc with no identity or head never resolves through its
   // registry row's slug; the caller migrates the store and resolves again.
-  const legacy = (row: typeof attachments.$inferSelect | undefined): typeof UNMIGRATED | null =>
-    row ? UNMIGRATED : null;
+  const legacy = (row: typeof attachments.$inferSelect | undefined): Unmigrated | null =>
+    row ? { unmigrated: row } : null;
   const uid = await resolveConduitDocUid(projectRoot, slug);
   if (uid !== null) {
     const live = await db

@@ -16,6 +16,7 @@ vi.mock('../../store/blob-ops.js', async () => ({
   ...(await vi.importActual<typeof import('../../store/blob-ops.js')>('../../store/blob-ops.js')),
   blobList: vi.fn(),
   blobRead: vi.fn(),
+  blobReadBySha: vi.fn(),
 }));
 
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
@@ -31,15 +32,20 @@ let env: TestDbEnv;
 
 const sha = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 
+const realBlobOps =
+  await vi.importActual<typeof import('../../store/blob-ops.js')>('../../store/blob-ops.js');
+
 beforeEach(async () => {
   env = await createTestDb();
   vi.mocked(blobOps.blobList).mockResolvedValue([]);
   vi.mocked(blobOps.blobRead).mockResolvedValue(null);
+  vi.mocked(blobOps.blobReadBySha).mockImplementation(realBlobOps.blobReadBySha);
 });
 
 afterEach(async () => {
   vi.mocked(blobOps.blobList).mockReset();
   vi.mocked(blobOps.blobRead).mockReset();
+  vi.mocked(blobOps.blobReadBySha).mockReset();
   await env.cleanup();
 });
 
@@ -107,5 +113,50 @@ describe('publish resolves a slug through the doc identity (T14288 AC1)', () => 
       expect(out.sha256).toBe(v2Hash);
       expect(readFileSync(out.publishedPath, 'utf-8')).toBe(v2);
     }
+  });
+
+  it('refuses with E_DOC_BYTES_MISSING when the head bytes are not local, never reading a blob by name', async () => {
+    const body = Buffer.from('# Gone\n\nthe head text.\n');
+    const hash = sha(body);
+    const blobPath = join(env.cleoDir, 'blobs', 'blobs', hash);
+    mkdirSync(dirname(blobPath), { recursive: true });
+    writeFileSync(blobPath, body);
+    await (await getDb(env.tempDir))
+      .insert(docsAttachments)
+      .values({
+        id: 'att-gone',
+        sha256: hash,
+        attachmentJson: JSON.stringify({ kind: 'blob', mime: 'text/markdown', sha256: hash }),
+        slug: 'gone-doc',
+        createdAt: '2026-09-01T00:00:00.000Z',
+      })
+      .run();
+    const native = getNativeDb(env.tempDir);
+    if (!native) throw new Error('expected a native handle');
+    await runLegacyDocMigration({ projectRoot: env.tempDir, db: native, cwd: env.tempDir });
+
+    // The manifest still names the head by content, under a name that now
+    // holds other bytes; the content address has nothing on this device.
+    vi.mocked(blobOps.blobList).mockResolvedValue([
+      {
+        name: 'gone-doc',
+        sha256: hash,
+        sizeBytes: body.length,
+        mimeType: 'text/markdown',
+        uploadedAt: 1,
+      },
+    ]);
+    vi.mocked(blobOps.blobRead).mockResolvedValue(new Uint8Array(Buffer.from('# stale\n')));
+    vi.mocked(blobOps.blobReadBySha).mockResolvedValue(null);
+
+    await expect(
+      publishDocs({
+        ownerId: 'T1',
+        attachmentId: 'gone-doc',
+        toPath: join(env.tempDir, 'gone-doc.md'),
+        projectRoot: env.tempDir,
+      }),
+    ).rejects.toMatchObject({ codeName: 'E_DOC_BYTES_MISSING' });
+    expect(blobOps.blobRead).not.toHaveBeenCalled();
   });
 });

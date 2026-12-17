@@ -245,7 +245,11 @@ describe('legacy docs migration (T13360)', () => {
     // ── AC1: every imported history row is labeled origin:migrated ──
     const store = await getDb(env.tempDir);
     const versions = await store.select().from(conduitAttachmentVersions).all();
-    expect(versions.length).toBe(5); // doc-a 2 + doc-b base + doc-c base + doc-e base
+    // doc-a 2 + doc-b base + doc-c base + doc-e base + doc-f's root: receipted
+    // by an earlier run with no identity, it gets one and its local bytes'
+    // root in this run (D11279).
+    expect(result.counts.toHeal).toBe(1);
+    expect(versions.length).toBe(6);
     for (const version of versions) {
       expect(version.origin).toBe('migrated');
     }
@@ -272,7 +276,25 @@ describe('legacy docs migration (T13360)', () => {
     // The identity row is the same thin shell adopt mints (its content lives in
     // the version rows), so a peer that adopted the doc places it as a duplicate.
     const docs = await store.select().from(conduitAttachments).all();
-    expect(docs.map((d) => d.slug).sort()).toEqual(['doc-a', 'doc-b', 'doc-c', 'doc-e', 'doc-g']);
+    // D11279: dangling doc-d and receipted doc-f get their identity only, with
+    // no version or head until their bytes arrive.
+    expect(result.counts.toAdopt).toBe(2);
+    expect(docs.map((d) => d.slug).sort()).toEqual([
+      'doc-a',
+      'doc-b',
+      'doc-c',
+      'doc-d',
+      'doc-e',
+      'doc-f',
+      'doc-g',
+    ]);
+    expect(docs.find((d) => d.slug === 'doc-d')).toMatchObject(
+      legacyDocIdentity(
+        'doc-d',
+        '2026-09-01T00:00:00.000Z',
+        docs.find((d) => d.slug === 'doc-d')?.contentHash ?? '',
+      ),
+    );
     const docA = docs.find((d) => d.slug === 'doc-a');
     expect(docA).toMatchObject(legacyDocIdentity('doc-a', '2026-09-01T00:00:00.000Z', v2Sha));
     expect(await resolveConduitDocUid(env.tempDir, 'doc-a')).toBe(docA?.uid);
@@ -281,7 +303,7 @@ describe('legacy docs migration (T13360)', () => {
 
     // Heads point at each doc's last version.
     const heads = await store.select().from(conduitDocHeads).all();
-    expect(heads).toHaveLength(4);
+    expect(heads).toHaveLength(5);
     const headSlugs = new Set<string>();
     for (const head of heads) {
       headSlugs.add(head.attachmentUid);
@@ -293,7 +315,7 @@ describe('legacy docs migration (T13360)', () => {
       );
       expect(newer).toHaveLength(0);
     }
-    expect(headSlugs.size).toBe(4);
+    expect(headSlugs.size).toBe(5);
 
     // ── AC3: dangling doc recorded with an auditable row; captured ones too ──
     const ledger = await listConduitDocMigrations(env.tempDir);
@@ -353,7 +375,7 @@ describe('legacy docs migration (T13360)', () => {
     expect(fingerprintTable(db, 'conduit_doc_migration_ledger')).toEqual(before.ledger);
     // Still exactly 5 versions — nothing duplicated.
     const store2 = await getDb(env.tempDir);
-    expect((await store2.select().from(conduitAttachmentVersions).all()).length).toBe(5);
+    expect((await store2.select().from(conduitAttachmentVersions).all()).length).toBe(6);
   });
 
   it('plan reports the same deltas the step will write (declared expectedDelta)', async () => {

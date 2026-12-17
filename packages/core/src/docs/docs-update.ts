@@ -615,7 +615,7 @@ export async function updateDocBySlug(
 
   // T14288: resolve the slug (live or an alias) to the doc's identity and
   // head; a doc with no version history yet resolves through its row (legacy).
-  const { resolveDocRef } = await import('./slug-rename.js');
+  const { resolveDocRef, unmigratedDocWriteError } = await import('./slug-rename.js');
   const ref = await resolveDocRef(projectRoot, requestedSlug);
   if (!ref) {
     return {
@@ -624,6 +624,19 @@ export async function updateDocBySlug(
         code: 'E_NOT_FOUND',
         message: `no attachment found with slug '${requestedSlug}' — the slug does not exist in the store and cannot be updated`,
         fix: `cleo docs add OWNER_ID FILE --slug ${shellQuote(requestedSlug)}`,
+      },
+    };
+  }
+  if (ref.identity === 'legacy' && params.dryRun !== true) {
+    // D11279: a doc served read-only (its automatic migration failed) is never written.
+    const refusal = unmigratedDocWriteError(ref);
+    return {
+      ok: false,
+      error: {
+        // @sync-invariant none:input-shape a doc whose migration failed is refused before any write; nothing was written
+        code: 'E_DOC_NOT_MIGRATED',
+        message: refusal.message,
+        fix: refusal.fix ?? 'cleo docs migrate --dry-run',
       },
     };
   }
