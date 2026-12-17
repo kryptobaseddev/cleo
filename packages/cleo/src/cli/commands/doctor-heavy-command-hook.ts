@@ -37,7 +37,7 @@ export const doctorHeavyCommandHookCommand = defineCommand({
     name: 'heavy-command-hook',
     description:
       'Report, per agent harness in use, whether the heavy-command hook (routes agent-run tests and ' +
-      'builds through cleo run) is installed, outdated, missing or blocked. --fix installs it.',
+      'builds through cleo run) is installed, outdated, missing or blocked. --fix installs it (Codex: in the user-global $CODEX_HOME/hooks.json, which init and upgrade never write).',
   },
   args: {
     fix: {
@@ -59,7 +59,9 @@ export const doctorHeavyCommandHookCommand = defineCommand({
     const dryRun = args['dry-run'] === true;
     const codexMigration = dryRun ? await planCodexHookMigrationFor(projectRoot) : undefined;
     const fixApplied = args.fix === true && !dryRun;
-    const outcomes = fixApplied ? (await deliverHeavyCommandHooks(projectRoot)).outcomes : [];
+    const outcomes = fixApplied
+      ? (await deliverHeavyCommandHooks(projectRoot, { userGlobal: true })).outcomes
+      : [];
     const { mode, inspections } = await inspectHeavyCommandHooks(projectRoot);
     // An installed hook governs nothing when the `cleo` it calls predates it.
     const cli =

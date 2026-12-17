@@ -1069,6 +1069,8 @@ const CODEX_TRACKED_REASON =
  * @param projectDir - the project root.
  * @param mode - the resolved hook mode.
  * @param env - environment (`CODEX_HOME`, `HOME`).
+ * @param writeGlobal - write the user-global file; `false` only migrates
+ *   project files, for a caller that has checked the global hooks are current.
  * @returns what changed: the global file's result, else `updated`/`removed`
  *   when only project files were migrated.
  * @throws {HeavyHookSharedConfigError} when a tracked project file still holds
@@ -1078,8 +1080,9 @@ export async function syncCodexHeavyCommandHook(
   projectDir: string,
   mode: HeavyCommandHookMode,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  writeGlobal = true,
 ): Promise<HeavyHookSyncResult> {
-  const result = mode === 'off' ? 'unchanged' : await syncCodexGlobalHooks(env);
+  const result = mode === 'off' || !writeGlobal ? 'unchanged' : await syncCodexGlobalHooks(env);
   const steps = await migrateProjectCodexHooks(projectDir);
   const tracked = steps.filter((step) => step.action === 'keep-tracked');
   if (tracked.length > 0) {

@@ -276,11 +276,39 @@ export async function syncProjectStopDispatch(
   }
 }
 
+/**
+ * Codex without the owner's go-ahead to write user-global files (T13409): the
+ * outcome when its global hooks are not yet current, else `null` (migrating
+ * project files then writes only inside the project).
+ */
+function codexAwaitingGlobal(target: string): HeavyHookDeliveryOutcome | null {
+  const blocked = nonDirectoryAncestor(dirname(target));
+  if (blocked !== null) {
+    return {
+      provider: 'codex',
+      status: 'blocked',
+      target,
+      reason: `${blocked} exists but is not a directory, so the hook cannot be installed`,
+      remedy: `remove or rename ${blocked} (it is not a directory), then run: ${HEAVY_HOOK_FIX_COMMAND}`,
+    };
+  }
+  const presence = jsonHookPresence(target, 'codex');
+  if (presence.kind === 'present' && presence.current) return null;
+  return {
+    provider: 'codex',
+    status: 'needs-consent',
+    target,
+    reason: `CLEO's Codex hooks belong in the user-global ${target}, which cleo init and cleo upgrade never write (T13409); project .codex/hooks.json files stay until it holds them`,
+    remedy: CODEX_MIGRATION_REMEDY,
+  };
+}
+
 async function syncProvider(
   provider: HeavyCommandHookProvider,
   projectDir: string,
   mode: HeavyCommandHookMode,
   env: Env,
+  userGlobal: boolean,
 ): Promise<HeavyHookDeliveryOutcome> {
   const target = heavyHookTarget(provider, projectDir, env);
   if (provider === 'kimi') {
@@ -288,12 +316,16 @@ async function syncProvider(
       ? { provider, status: 'unchanged', target }
       : { provider, status: 'unsupported', target, reason: KIMI_REASON, remedy: KIMI_REMEDY };
   }
+  if (provider === 'codex' && !userGlobal && mode !== 'off') {
+    const waiting = codexAwaitingGlobal(target);
+    if (waiting !== null) return waiting;
+  }
   try {
     const result =
       provider === 'claude-code'
         ? await syncClaudeCodeHeavyCommandHook(projectDir, mode)
         : provider === 'codex'
-          ? await syncCodexHeavyCommandHook(projectDir, mode, env)
+          ? await syncCodexHeavyCommandHook(projectDir, mode, env, userGlobal)
           : syncOpencodeHeavyCommandPlugin(projectDir, mode);
     if (provider === 'claude-code') await syncStopDispatch(target, mode);
     return { provider, status: result, target };
@@ -365,7 +397,7 @@ export async function syncProjectHeavyCommandHooks(
       outcomes.push({ provider, status: 'skipped', target, reason: detection.why });
       continue;
     }
-    outcomes.push(await syncProvider(provider, projectDir, mode, env));
+    outcomes.push(await syncProvider(provider, projectDir, mode, env, options.userGlobal === true));
   }
   return outcomes;
 }

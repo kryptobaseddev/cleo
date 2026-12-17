@@ -620,7 +620,9 @@ CLEO's own harness hooks are separate from project hooks: `cleo hook heavy-comma
 Codex's PreToolUse and Stop hooks live in the user-global `$CODEX_HOME/hooks.json` (default
 `~/.codex/hooks.json`, T14999): Codex keys hook trust by the declaring file's path, so a project
 `.codex/hooks.json` was asked about again in every new worktree. They act only inside a CLEO project
-(a `.cleo/` at or above the cwd). `cleo doctor heavy-command-hook` reports CLEO hooks left in a
+(a `.cleo/` at or above the cwd). `cleo init`/`cleo upgrade` never write that user-global file
+(T13409): they report Codex `needs-consent` until `cleo doctor heavy-command-hook --fix` installs it.
+`cleo doctor heavy-command-hook` reports CLEO hooks left in a
 project or worktree `.codex/hooks.json`; `--dry-run` lists them, `--fix` moves them (user entries
 and tracked files stay). Trusting the hooks in Codex `/hooks` stays the owner's step.
 

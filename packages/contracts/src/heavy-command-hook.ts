@@ -294,6 +294,15 @@ export interface HeavyHookDeliveryOptions {
    * to skip their git spawns (`cleo doctor` keeps them).
    */
   readonly gitChecks?: boolean;
+  /**
+   * Delivery only: write the user-global Codex `$CODEX_HOME/hooks.json`
+   * (T14999). Only an explicit owner command passes `true`
+   * (`cleo doctor heavy-command-hook --fix`); `cleo init` and `cleo upgrade`
+   * never write user-global files (T13409), so without it Codex gets
+   * `needs-consent` until the global hooks are installed, and its project files
+   * stay in place. Default `false`.
+   */
+  readonly userGlobal?: boolean;
 }
 
 /**
