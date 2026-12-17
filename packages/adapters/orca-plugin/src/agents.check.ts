@@ -80,7 +80,16 @@ test('resume checks live local history and suppresses duplicates', async () => {
     worker.request('cleo.resume', { selection, sessionId: 's1', agent: 'codex' });
   await Promise.all([resume(), resume()]);
   worker.host.respond('agent.listSessions', {
-    sessions: [{ ...history, running: true }],
+    sessions: [history, { ...history, running: true }],
+    truncated: false,
+  });
+  const live = await worker.request('cleo.agents', { selection });
+  assert.equal(live.sessions.length, 1);
+  assert.equal(live.sessions[0]?.running, true);
+  assert.equal(live.sessions[0]?.resumable, false);
+  await resume();
+  worker.host.respond('agent.listSessions', {
+    sessions: [history, { ...history, branch: 'other' }],
     truncated: false,
   });
   await resume();

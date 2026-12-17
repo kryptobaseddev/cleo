@@ -62,6 +62,25 @@ export function registerAgents(orca: OrcaWorkerApi): void {
       orca.host.call('agents.list', { workspaceId }, { signal }),
       orca.host.call('agent.listSessions', { workspaceId, limit: 50 }, { signal }),
     ]);
+    // A session can have several history rows. A single live or off-branch row vetoes resume.
+    const history = new Map<string, AgentList['sessions'][number]>();
+    for (const { workspaceId: id, hostId, title, sessionId, agent, running, branch } of sessions) {
+      if (id !== workspaceId || hostId !== 'local') continue;
+      const key = agent + ':' + sessionId;
+      const previous = history.get(key);
+      history.set(key, {
+        title: previous?.title ?? title,
+        sessionId,
+        agent,
+        running: running || !!previous?.running,
+        resumable:
+          previous?.resumable !== false &&
+          !running &&
+          canResume(agent) &&
+          branch === workspace.branch &&
+          !agents.some((row) => row.sessionId === sessionId),
+      });
+    }
     return {
       agents: agents.map(({ title, agent, state, task }) => ({
         ...(task?.title ? { task: task.title } : {}),
@@ -69,19 +88,7 @@ export function registerAgents(orca: OrcaWorkerApi): void {
         agent,
         state,
       })),
-      sessions: sessions
-        .filter((row) => row.workspaceId === workspaceId && row.hostId === 'local')
-        .map(({ title, sessionId, agent, running, branch }) => ({
-          title,
-          sessionId,
-          agent,
-          running,
-          resumable:
-            !running &&
-            canResume(agent) &&
-            branch === workspace.branch &&
-            !agents.some((row) => row.sessionId === sessionId),
-        })),
+      sessions: [...history.values()],
       truncated,
     };
   }
