@@ -50,17 +50,20 @@ import {
   measureAgainstBase,
   missingIndexedPaths,
   type NexusStalePolicy,
+  readNexusMaxAgeDays,
   readNexusStalePolicy,
 } from './index-health.js';
 import { pidLockHolder, releasePidLock, takePidLock } from './pid-lock.js';
 
 export {
+  DEFAULT_MAX_AGE_DAYS,
   DEFAULT_MAX_COMMITS_BEHIND,
   measureAgainstBase,
   NEXUS_ALLOW_STALE_ENV,
   type NexusIndexHealth,
   type NexusStalePolicy,
   probeNexusIndexHealth,
+  readNexusMaxAgeDays,
   readNexusStalePolicy,
 } from './index-health.js';
 
@@ -357,11 +360,17 @@ async function assessWithStaleSet(
     stale.size > 0 ? await planParse(db, manifest.files, stale) : { toParse: 0, reusable: 0 };
   const cost = readRunCost(db);
   const estimate = estimateRefreshMs(cost, toParse, reusable, fileCount);
+  const measured = await measureAgainstBase(db, manifest.sourceRoot, manifest.assessedAt);
+  // T15043: an index nothing has verified for too long is stale in every answer,
+  // even when no file differs; a query's inline refresh then re-verifies it.
+  const maxAgeDays = await readNexusMaxAgeDays(projectRoot);
+  const tooOld = measured.ageDays != null && measured.ageDays > maxAgeDays;
   const freshness: GraphIndexFreshness = {
     ...base,
-    ...(await measureAgainstBase(db, manifest.sourceRoot, manifest.assessedAt)),
+    ...measured,
+    ...(tooOld ? { maxAgeDays } : {}),
     indexed: true,
-    status: stale.size === 0 ? 'fresh' : 'stale',
+    status: stale.size === 0 && !tooOld ? 'fresh' : 'stale',
     lastIndexedAt: manifest.assessedAt,
     fileCount,
     staleFileCount: stale.size,
@@ -393,6 +402,7 @@ export function answerFreshness(freshness: GraphIndexFreshness): NexusAnswerFres
     changedFilesSinceIndex: freshness.changedFilesSinceIndex ?? null,
     refreshCooldownUntil: freshness.refreshCooldownUntil ?? null,
     ageDays: freshness.ageDays ?? null,
+    ...(freshness.maxAgeDays !== undefined ? { maxAgeDays: freshness.maxAgeDays } : {}),
     lastIndexedAt: freshness.lastIndexedAt,
     missingFileCount: freshness.missingFileCount ?? null,
     missingPaths: freshness.missingPaths ?? [],
