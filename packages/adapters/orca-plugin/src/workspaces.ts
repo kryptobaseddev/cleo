@@ -12,6 +12,8 @@ import type { CleoFailure, FocusHint, WorkspaceOption, WorkspaceSelection } from
 
 /** One row of Orca's `workspace.list` answer. */
 export type HostWorkspace = {
+  projectId?: string | null;
+  project?: string | null;
   id: string;
   kind: 'worktree' | 'folder';
   name: string;
@@ -75,6 +77,8 @@ export function buildWorkspaceOptions(
     if (remote) label += ` (remote: ${workspace.hostId})`;
     if (duplicateId) label += ' (ambiguous id)';
     options.push({
+      ...(workspace.projectId ? { projectId: workspace.projectId } : {}),
+      ...(workspace.project ? { project: workspace.project } : {}),
       id: workspace.id,
       hostId: workspace.hostId,
       path: workspace.path,
@@ -123,7 +127,7 @@ export function resolveSelection(
   workspaces: readonly HostWorkspace[],
   selection: unknown,
 ): { ok: true; path: string } | CleoFailure {
-  if (!isWorkspaceSelection(selection)) {
+  if (!isWorkspaceSelection(selection) || !selection.id) {
     return failure('invalid-request', 'The request names no workspace id, host and path.');
   }
   const rows = workspaces.filter((workspace) => workspace.id === selection.id);

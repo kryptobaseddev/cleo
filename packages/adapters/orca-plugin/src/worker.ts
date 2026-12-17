@@ -1,38 +1,71 @@
-/** CLEO cockpit worker. Only Orca's current local workspace can drive the status bar. */
+/** CLEO cockpit worker. No polling or unsolicited project scans. */
 import { createHash } from 'node:crypto';
 import type { OrcaWorkerApi } from 'orca/worker';
 import { registerActions, registerAddProject } from './actions.ts';
-import { registerAgents } from './agents.ts';
+import { currentWorkspace, registerAgents } from './agents.ts';
 import { binding, syncCard } from './cards.ts';
+import { registerCodeMap } from './codemap.ts';
 import { createHandlers } from './handlers.ts';
+import { registerKnowledge } from './knowledge.ts';
 import { createPortfolio } from './portfolio.ts';
-
+import type { WorkspaceSelection } from './protocol.ts';
 import { registerWaves } from './waves.ts';
 import { isLocalHost } from './workspaces.ts';
-
-let timer: ReturnType<typeof setTimeout> | undefined;
-
-/** Stop the focused-task poll when Orca unloads this worker. */
-export function deactivate(): void {
-  clearTimeout(timer);
-  timer = undefined;
-}
 
 /** Register the worker once per Orca activation. */
 export default function activate(orca: OrcaWorkerApi): void {
   const refresh = () => orca.panels.post('cleo.refresh', { requestedAt: Date.now() });
-  const portfolio = createPortfolio(orca, refresh);
+  const portfolio = createPortfolio(orca);
   const source = {
     list: (signal: AbortSignal) => orca.host.call('workspace.list', undefined, { signal }),
     focus: (signal: AbortSignal) => orca.host.call('workspace.readContext', undefined, { signal }),
   };
-  const handlers = createHandlers(source, portfolio.run);
+  const handlers = createHandlers(source, portfolio.run, portfolio.registered);
   orca.panels.handle('cleo.workspaces', (_input, { signal }) => handlers.workspaces(signal));
   orca.panels.handle('cleo.tasks', (input, { signal }) => handlers.tasks(input, signal));
   orca.panels.handle('cleo.task', (input, { signal }) => handlers.task(input, signal));
   orca.panels.handle('cleo.portfolio', (_, { signal }) => portfolio.load(signal));
+  async function directory(selection: WorkspaceSelection, signal: AbortSignal) {
+    if (
+      selection?.id === '' &&
+      selection.hostId === null &&
+      typeof selection.path === 'string' &&
+      (await portfolio.registered(selection.path, signal))
+    )
+      return selection.path;
+    return (await currentWorkspace(orca, selection, signal)).path;
+  }
+  orca.panels.handle('cleo.invalidate', () => {
+    portfolio.invalidate();
+    return { ok: true };
+  });
+  let statusWorkspace: string | undefined;
+  orca.panels.handle('cleo.summary', async ({ selection }, { signal }) => {
+    const result = await portfolio.summary(await directory(selection, signal), signal);
+    if (
+      selection.id &&
+      (await source.focus(signal))?.workspaceId === selection.id &&
+      !signal.aborted
+    ) {
+      statusWorkspace = selection.id;
+      await orca.host
+        .call(
+          'statusBar.update',
+          {
+            id: 'summary',
+            text: (result.ready ?? '–') + ' ready · ' + (result.blocked ?? '–') + ' blocked',
+            tooltip: result.name + ' · Snapshot at ' + new Date().toLocaleTimeString(),
+          },
+          { signal },
+        )
+        .catch(() => undefined);
+    }
+    return result;
+  });
+  registerCodeMap(orca, portfolio.run, directory);
+  registerKnowledge(orca, portfolio.run, directory);
   registerAgents(orca);
-  registerWaves(orca, portfolio.run);
+  registerWaves(orca, portfolio.run, directory);
 
   async function local(id: string | undefined, signal: AbortSignal) {
     if (!id) return;
@@ -42,7 +75,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!truncated && matches.length === 1 && row && isLocalHost(row.hostId)) return row;
   }
 
-  let statusRead: AbortController | undefined;
   type LocalRow = NonNullable<Awaited<ReturnType<typeof local>>>;
   const launches = new Map<
     string,
@@ -67,77 +99,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!taskId) launches.delete(row.id);
     return taskId;
   }
-  let lastTask: { key: string; status: string } | undefined;
-  async function watch(row: LocalRow, signal: AbortSignal) {
-    const taskId = await remember(row);
-    if (!taskId || signal.aborted) return;
-    const detail = await handlers.task({ selection: row, taskId }, signal);
-    if (signal.aborted || !detail.ok || detail.task.id !== taskId) return;
-    const { title, status } = detail.task;
-    const key = JSON.stringify([row.id, row.path, taskId]);
-    const previous = lastTask;
-    lastTask = { key, status };
-    await orca.host.call(
-      'statusBar.update',
-      { id: 'summary', tooltip: `${taskId} · ${status} · ${title.slice(0, 120)}` },
-      { signal },
-    );
-    if (previous?.key === key && previous.status !== status && !signal.aborted) {
-      refresh();
-      await orca.host.call('notifications.show', {
-        title: `CLEO · ${taskId}`,
-        body: `${previous.status} → ${status} · ${title.slice(0, 120)}`,
-      });
-    }
-  }
-  async function updateStatus(reload = false) {
-    deactivate();
-    statusRead?.abort();
-    statusRead = new AbortController();
-    const { signal } = statusRead;
-    const id = 'summary';
-    try {
-      const row = await local((await source.focus(signal))?.workspaceId, signal);
-      if (!row) {
-        if (!signal.aborted) await orca.host.call('statusBar.update', { id, visible: false });
-        return;
-      }
-      if (signal.aborted) return;
-      if (reload) portfolio.invalidate(row.path);
-      if (row.kind === 'worktree') void watch(row, signal).catch(() => undefined);
-      const [summary, live] = await Promise.all([
-        portfolio.summary(row.path, signal),
-        orca.host.call('agents.list', { workspaceId: row.id }, { signal }),
-      ]);
-      if (signal.aborted) return;
-      const waiting = live.agents.filter(
-        (a) => a.state === 'waiting' || a.state === 'blocked',
-      ).length;
-      await orca.host.call('statusBar.update', {
-        id,
-        visible: true,
-        icon: 'layers',
-        tone: waiting ? 'danger' : 'neutral',
-        text: `${summary.ready ?? '–'} ready · ${summary.blocked ?? '–'} blocked · ${waiting} need you`,
-        tooltip: `${row.name} · CLEO tasks and agents waiting in this workspace`,
-      });
-    } catch {
-      if (!signal.aborted)
-        await orca.host.call('statusBar.update', { id, visible: false }).catch(() => undefined);
-    } finally {
-      if (!signal.aborted) {
-        const configured = await orca.settings.get('pollSeconds').catch(() => undefined);
-        const seconds =
-          typeof configured === 'number' && configured >= 10 && configured <= 600 ? configured : 60;
-        if (!signal.aborted) timer = setTimeout(() => void updateStatus(), seconds * 1000);
-      }
-    }
-  }
   function changed() {
     launches.clear();
     portfolio.invalidate();
-    refresh();
-    void updateStatus();
   }
   const act = registerActions(
     orca,
@@ -155,7 +119,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   });
   orca.commands.register('cleo.refresh', () => {
     changed();
-    return 'CLEO: refresh sent to the open CLEO Tasks panel.';
+    refresh();
+    return 'CLEO: refresh sent to the open CLEO panel.';
   });
   let confirmation: { key: string; expires: number } | undefined;
   for (const action of ['open', 'verify', 'dispatch', 'board', 'start', 'complete'] as const) {
@@ -188,16 +153,29 @@ export default function activate(orca: OrcaWorkerApi): void {
       return `Showing ${taskId} in the CLEO panel.`;
     });
   }
+  let focused: string | null | undefined;
   orca.events.on('workspace.changed', ({ context }) => {
+    const next = context?.workspaceId ?? null;
+    if (focused !== undefined && focused !== next) orca.panels.post('cleo.focus', { id: next });
+    focused = next;
+    if (statusWorkspace && statusWorkspace !== context?.workspaceId) {
+      statusWorkspace = undefined;
+      void orca.host
+        .call('statusBar.update', { id: 'summary', text: 'CLEO', tooltip: 'Open focused task' })
+        .catch(() => undefined);
+    }
     const previous = context?.workspaceId ? launches.get(context.workspaceId) : undefined;
     if (previous && previous.row.branch !== context?.branch) launches.delete(previous.row.id);
-    refresh();
-    void updateStatus(true);
   });
   orca.events.on('workspace.created', changed);
   orca.events.on('workspace.removed', changed);
   const lastState = new Map<string, string>();
   orca.events.on('agent.status.changed', async (event) => {
+    const id = event.workspaceListId ?? event.workspaceId;
+    if (!id) return;
+    const known = launches.get(id);
+    const sync = (await orca.settings.get('syncCards')) === true;
+    if (!sync && (!known?.taskId || known.expires <= Date.now())) return;
     const row = await local(
       event.workspaceListId ?? event.workspaceId ?? undefined,
       AbortSignal.timeout(3000),
@@ -208,11 +186,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (lastState.get(key) === state) return;
     if (lastState.size >= 500) lastState.delete(lastState.keys().next().value ?? '');
     lastState.set(key, state);
-    portfolio.invalidate(row.path);
-    launches.delete(row.id);
-    refresh();
-    void updateStatus();
-    const taskId = await remember(row);
+    if (!sync && (known?.row.path !== row.path || known.row.branch !== row.branch)) return;
+    const taskId = sync ? await remember(row) : known?.taskId;
     if (!taskId || lastState.get(key) !== state) return;
     if (state !== 'working')
       await orca.host
@@ -221,7 +196,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           body: `${row.name} · Agent ${state}. Check CLEO for verified task status.`,
         })
         .catch(() => undefined);
-    if (row.kind === 'worktree' && (await orca.settings.get('syncCards')) === true) {
+    if (row.kind === 'worktree' && sync) {
       await syncCard(orca, portfolio.run, row, taskId);
     }
   });

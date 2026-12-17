@@ -1,5 +1,5 @@
 /** Project and task reads shared by the status bar and panels in one worker. */
-import { stat } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import { basename, isAbsolute, join, normalize } from 'node:path';
 import type { OrcaWorkerApi } from 'orca/worker';
 import { type CleoRunner, failure, isRecord, runCleo } from './cleo-cli.ts';
@@ -64,11 +64,15 @@ async function readCounts(run: CleoRunner, cwd: string, signal: AbortSignal) {
 }
 
 async function localProject(path: string) {
-  return path && (await stat(join(path, '.cleo')).catch(() => null))?.isDirectory();
+  return (
+    !!path &&
+    (await realpath(path).catch(() => null)) === path &&
+    !!(await lstat(join(path, '.cleo')).catch(() => null))?.isDirectory()
+  );
 }
 
 /** Bind the configured executable and maintain bounded snapshots for this worker. */
-export function createPortfolio(orca: OrcaWorkerApi, onCounts?: () => void) {
+export function createPortfolio(orca: OrcaWorkerApi) {
   const counts = new Map<
     string,
     {
@@ -80,7 +84,7 @@ export function createPortfolio(orca: OrcaWorkerApi, onCounts?: () => void) {
     string,
     { cwd: string; expires: number; result: Awaited<ReturnType<CleoRunner>> }
   >();
-  let scan: AbortController | undefined;
+
   let active = 0;
   let generation = 0;
   const waiters: (() => void)[] = [];
@@ -88,8 +92,6 @@ export function createPortfolio(orca: OrcaWorkerApi, onCounts?: () => void) {
   function invalidate(path?: string) {
     generation++;
     if (!path) {
-      scan?.abort();
-      scan = undefined;
       counts.clear();
       reads.clear();
       return;
@@ -117,7 +119,12 @@ export function createPortfolio(orca: OrcaWorkerApi, onCounts?: () => void) {
       try {
         if (options.signal?.aborted) return failure('cancelled', 'The CLEO read was cancelled.');
         const result = await runCleo(argv, { ...options, bin });
-        if (started === generation && result.ok && !options.signal?.aborted) {
+        if (
+          (argv[0] !== 'nexus' || argv[1] === 'projects') &&
+          started === generation &&
+          result.ok &&
+          !options.signal?.aborted
+        ) {
           if (reads.size >= 64) reads.delete(reads.keys().next().value ?? '');
           reads.set(key, {
             cwd: options.cwd,
@@ -150,32 +157,6 @@ export function createPortfolio(orca: OrcaWorkerApi, onCounts?: () => void) {
     return { path, name: basename(path), inOrca: true, ...cached.values };
   }
 
-  async function populate(projects: ProjectSummary[], controller: AbortController) {
-    let changed = false;
-    for (const row of projects) {
-      if (controller.signal.aborted) return;
-      if (
-        !row.path ||
-        (counts.get(row.path)?.expires ?? 0) > Date.now() ||
-        !(await localProject(row.path))
-      )
-        continue;
-      const fresh = await summary(row.path, controller.signal);
-      if (
-        fresh.open !== row.open ||
-        fresh.done !== row.done ||
-        fresh.active !== row.active ||
-        fresh.blocked !== row.blocked ||
-        fresh.ready !== row.ready
-      )
-        changed = true;
-    }
-    if (scan === controller) {
-      scan = undefined;
-      if (changed) onCounts?.();
-    }
-  }
-
   async function load(signal: AbortSignal): Promise<Portfolio> {
     try {
       const list = await orca.host.call('project.list', undefined, { signal });
@@ -204,10 +185,17 @@ export function createPortfolio(orca: OrcaWorkerApi, onCounts?: () => void) {
       if (!Array.isArray(registry.data.projects))
         return { projects: [], error: 'Invalid CLEO project registry.' };
       const projects = projectRows(registry.data.projects, local);
-      for (const row of projects) Object.assign(row, counts.get(row.path)?.values);
-      if (!scan && !signal.aborted) {
-        scan = new AbortController();
-        void populate(projects, scan);
+      for (const row of projects) {
+        if (!(await localProject(row.path))) {
+          row.path = '';
+          row.inOrca = false;
+          continue;
+        }
+        const host = list.projects.find(
+          (p) => isLocalHost(p.hostId) && normalize(p.path) === row.path,
+        );
+        if (host) row.projectId = host.id;
+        Object.assign(row, counts.get(row.path)?.values);
       }
       return { projects };
     } catch (error) {
@@ -236,5 +224,10 @@ export function createPortfolio(orca: OrcaWorkerApi, onCounts?: () => void) {
     await orca.host.call('workspace.open', { workspaceId: target.id }, { signal });
     return { message: 'Opened ' + target.name };
   });
-  return { load, run, summary, invalidate };
+  async function registered(path: string, signal: AbortSignal) {
+    if (!path || !isAbsolute(path) || !(await localProject(path))) return false;
+    const { projects } = await load(signal);
+    return projects.filter((row) => row.path === path).length === 1;
+  }
+  return { load, run, summary, invalidate, registered };
 }

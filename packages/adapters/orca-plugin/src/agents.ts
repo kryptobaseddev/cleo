@@ -63,7 +63,8 @@ export function registerAgents(orca: OrcaWorkerApi): void {
       orca.host.call('agent.listSessions', { workspaceId, limit: 50 }, { signal }),
     ]);
     return {
-      agents: agents.map(({ title, agent, state }) => ({
+      agents: agents.map(({ title, agent, state, task }) => ({
+        ...(task?.title ? { task: task.title } : {}),
         title,
         agent,
         state,

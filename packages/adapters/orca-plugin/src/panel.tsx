@@ -1,13 +1,3 @@
-/**
- * CLEO Tasks panel of the Orca plugin (T14462): a focused view of one local
- * workspace's epics, tasks, acceptance criteria, evidence gates and worker claim.
- *
- * This file only draws. What is read when, and which answer may still be drawn,
- * is decided in `panel-state.ts`; here its cells become Orca atoms and its
- * requests become `plugin.request` to the plugin worker, which runs the bounded
- * `cleo` reads. Orca loads this file as written: no build step.
- */
-
 import {
   atom,
   Badge,
@@ -15,6 +5,7 @@ import {
   Callout,
   EmptyState,
   Heading,
+  Input,
   KeyValue,
   List,
   ListItem,
@@ -29,12 +20,12 @@ import {
   Stack,
   Switch,
   set,
-  Tab,
-  Tabs,
   Text,
   Tree,
   type TreeItem,
 } from 'orca';
+import { codeMapView, resetCodeMap } from './codemap-view.tsx';
+import { knowledgeView, openTaskDocs, resetKnowledge } from './knowledge-view.tsx';
 import { createPanelState, KEY_SEPARATOR, STATUS_OPTIONS } from './panel-state.ts';
 import type {
   CleoFailure,
@@ -77,7 +68,13 @@ const state = createPanelState(atomCell, {
   task: (input, signal) => plugin.request('cleo.task', input, { signal }),
 });
 
-const tab = atomCell('epics', 'view');
+type Route = 'home' | 'work' | 'task' | 'agents' | 'portfolio' | 'brain' | 'docs' | 'map';
+const tab = atomCell<Route>('home');
+const query = atomCell('');
+const actions = atomCell(false);
+const summary = atomCell<PluginRequestOutput<'cleo.summary'> | null>(null);
+const snapshot = atomCell(0);
+const agentScope = atomCell<WorkspaceSelection | null>(null);
 const portfolio = atomCell<PluginRequestOutput<'cleo.portfolio'> | null>(null);
 const agents = atomCell<PluginRequestOutput<'cleo.agents'> | null>(null);
 const waves = atomCell<PluginRequestOutput<'cleo.waves'> | null>(null);
@@ -91,26 +88,87 @@ function stopSection() {
   fetching.set(false);
 }
 
-/** Only request history or cross-project counts when that tab is visible. */
-async function openTab(value: string, epicId?: string) {
+let revision = 0;
+function clearProject() {
+  revision++;
+  stopSection();
+  agents.set(null);
+  agentScope.set(null);
+  summary.set(null);
+  snapshot.set(0);
+  actions.set(false);
+  resetKnowledge();
+  resetCodeMap();
+  tab.set('home');
+}
+function selectWorkspace(id: string) {
+  clearProject();
+  void state.chooseWorkspace(id, false, false);
+}
+function selectProject(project: PluginRequestOutput<'cleo.portfolio'>['projects'][number]) {
+  const matches =
+    state.workspaceList
+      .get()
+      ?.workspaces.filter((row) => !row.blocked && row.path === project.path) ?? [];
+  if (!state.workspaceList.get()?.truncated && matches.length === 1 && matches[0])
+    selectWorkspace(matches[0].id);
+  else {
+    clearProject();
+    state.chooseProject({ id: '', hostId: null, path: project.path });
+  }
+  void openTab('home', true);
+}
+function openTask(key: string) {
+  stopSection();
+  actions.set(false);
+  state.notice.set(null);
+  tab.set('task');
+  void state.selectTask({ key });
+}
+async function openTab(value: Route, reload = false, epicId?: string) {
   stopSection();
   section = new AbortController();
   const { signal } = section;
   tab.set(value);
+  state.notice.set(null);
   const selection = state.selection.get();
   fetching.set(true);
   try {
-    if (value === 'portfolio') {
-      portfolio.set(null);
+    if (value === 'portfolio' && (reload || !portfolio.get())) {
       const result = await plugin.request('cleo.portfolio', undefined, { signal });
       if (!signal.aborted) portfolio.set(result);
-    } else if (value === 'task' && selection && epicId) {
-      const result = await plugin.request('cleo.waves', { selection, epicId }, { signal });
-      if (!signal.aborted) waves.set(result);
-    } else if (value === 'agents' && selection) {
-      agents.set(null);
-      const result = await plugin.request('cleo.agents', { selection }, { signal });
-      if (!signal.aborted) agents.set(result);
+    } else if (selection) {
+      if (value === 'home' && reload) {
+        const result = await plugin.request(
+          'cleo.summary',
+          { selection },
+          { signal, timeoutMs: 45000 },
+        );
+        if (!signal.aborted) {
+          summary.set(result);
+          snapshot.set(Date.now());
+          const prior = portfolio.get();
+          if (prior)
+            portfolio.set({
+              ...prior,
+              projects: prior.projects.map((p) =>
+                p.path === selection.path
+                  ? { ...result, name: p.name, inOrca: p.inOrca, projectId: p.projectId }
+                  : p,
+              ),
+            });
+        }
+      } else if (value === 'work' && (!state.epics.get() || reload)) {
+        await state.chooseRoot(state.root.get());
+      } else if (value === 'task' && epicId) {
+        const result = await plugin.request('cleo.waves', { selection, epicId }, { signal });
+        if (!signal.aborted) waves.set(result);
+      } else if (value === 'agents' && (reload || !agents.get())) {
+        const target = agentScope.get() ?? selection;
+        if (!target.id) return;
+        const result = await plugin.request('cleo.agents', { selection: target }, { signal });
+        if (!signal.aborted) agents.set(result);
+      }
     }
   } catch (error) {
     if (!signal.aborted) state.notice.set(String(error));
@@ -119,29 +177,38 @@ async function openTab(value: string, epicId?: string) {
   }
 }
 
-let revision = 0;
-async function refresh(taskId?: string, workspaceId?: string) {
+async function refresh(taskId?: string, workspaceId?: string, fromCommand = false) {
   const current = ++revision;
-  if (!['epics', 'task', 'portfolio', 'agents'].includes(tab.get())) tab.set('epics');
   stopSection();
-  agents.set(null);
-  portfolio.set(null);
-  await state.refresh();
-  if (current !== revision) return;
-  if (
-    taskId &&
-    workspaceId &&
-    state.selection.get()?.id === workspaceId &&
-    !state.workspaceFailure.get()
-  ) {
-    tab.set('task');
-    await state.selectTask({ key: taskId });
-  } else {
-    if (tab.get() === 'task' && !state.selectedKey.get()) tab.set('epics');
-    await openTab(tab.get());
+  const before = state.selection.get();
+  try {
+    if (!fromCommand) await plugin.request('cleo.invalidate');
+    if (current !== revision) return;
+    await state.refresh(false);
+    if (current !== revision || state.workspaceFailure.get()) return;
+    const chosen = state.selection.get();
+    if (taskId && workspaceId) {
+      if (
+        !state.workspaceList.get()?.workspaces.some((row) => row.id === workspaceId && !row.blocked)
+      )
+        return;
+      selectWorkspace(workspaceId);
+      openTask(taskId);
+      return;
+    }
+    if (
+      before?.id !== chosen?.id ||
+      before?.path !== chosen?.path ||
+      before?.hostId !== chosen?.hostId
+    )
+      clearProject();
+    const key = state.selectedKey.get();
+    if (tab.get() === 'task' && key) openTask(key);
+    else await openTab(tab.get(), true);
+  } catch (error) {
+    if (current === revision) state.notice.set(String(error));
   }
 }
-
 function cancel() {
   revision++;
   stopSection();
@@ -163,18 +230,22 @@ async function perform(request: () => Promise<{ message: string }>) {
   }
 }
 
-/** Follow the host's latest focused workspace and drop late results on close. */
+/** Mounting only reads host workspace metadata. CLEO runs on explicit navigation. */
 export function setup(ctx: PanelContext): () => void {
   ctx.subscriptions.push(
-    plugin.on('cleo.refresh', ({ taskId, workspaceId, portfolio }) => {
-      if (portfolio) tab.set('portfolio');
-      void refresh(taskId, workspaceId);
+    plugin.on('cleo.focus', ({ id }) => {
+      if (!state.followFocus.get() || state.selection.get()?.id === id) return;
+      clearProject();
+      void state.refresh(false);
+    }),
+    plugin.on('cleo.refresh', ({ taskId, workspaceId, portfolio: show }) => {
+      if (show) tab.set('portfolio');
+      void refresh(taskId, workspaceId, true);
     }),
   );
-  void refresh();
+  void state.refresh(false);
   return () => {
-    revision++;
-    stopSection();
+    clearProject();
     state.dispose();
   };
 }
@@ -182,60 +253,234 @@ export function setup(ctx: PanelContext): () => void {
 function portfolioSection() {
   const data = portfolio.get();
   if (!data) return null;
+  const term = query.get().trim().toLowerCase();
+  const rows = data.projects.filter((p) => (p.name + ' ' + p.path).toLowerCase().includes(term));
   return (
     <Stack gap="sm">
+      <Input
+        label="Find a project"
+        labelHidden
+        type="search"
+        placeholder="Find a project or path"
+        value={query.get()}
+        onChange={query.set}
+      />
       {data.error ? (
         <Callout tone="warning">
           <Text>{data.error}</Text>
         </Callout>
       ) : null}
-      {!data.error && !data.projects.length ? (
-        <EmptyState title="No registered CLEO projects" />
-      ) : null}
-      {data.projects.map((project, index) => (
-        <Stack key={String(index)} gap="xs">
-          <Heading level={3}>{project.name}</Heading>
-          <Text muted size="xs">
-            {project.path || 'Unavailable on this device'}
-          </Text>
-          {project.path ? (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={sending.get()}
-              onPress={() =>
-                void perform(() =>
-                  plugin.request(project.inOrca ? 'cleo.openProject' : 'cleo.addProject', {
-                    path: project.path,
-                  }),
-                )
-              }
-            >
-              {project.inOrca ? 'Open in Orca' : 'Add to Orca'}
-            </Button>
-          ) : null}
-          <Text>
-            {[
-              project.inOrca ? 'In Orca' : 'Outside Orca',
-              ...(project.open != null ? [project.open + ' open'] : []),
-              ...(project.done != null ? [project.done + ' done'] : []),
-              (project.ready ?? '—') + ' ready',
-              (project.active ?? '—') + ' active',
-              (project.blocked ?? '—') + ' blocked',
-              (project.needsYou ?? '—') + ' need you',
-            ].join(' · ')}
-          </Text>
-        </Stack>
-      ))}
+      {!rows.length && !data.error ? <EmptyState title="No matching projects" /> : null}
+      {['In Orca', 'Local registry', 'Unavailable here'].map((label, index) => {
+        const group = rows.filter((p) => (!p.path ? 2 : p.inOrca ? 0 : 1) === index);
+        if (!group.length) return null;
+        return (
+          <Stack key={label} gap="xs">
+            <Heading level={3}>{label + ' · ' + group.length}</Heading>
+            <List label={label}>
+              {group.map((p, i) => (
+                <ListItem
+                  key={String(i)}
+                  title={p.name}
+                  icon={p.path ? 'folder' : 'cloud'}
+                  disabled={!p.path}
+                  current={!!p.path && p.path === state.selection.get()?.path}
+                  description={
+                    p.open != null
+                      ? p.open + ' open · ' + p.blocked + ' blocked · ' + p.path
+                      : p.path || 'No local checkout'
+                  }
+                  onPress={() => {
+                    if (p.path) selectProject(p);
+                  }}
+                />
+              ))}
+            </List>
+          </Stack>
+        );
+      })}
     </Stack>
   );
 }
-
+function projectWorkspaces(selection: WorkspaceSelection) {
+  const rows = state.workspaceList.get()?.workspaces ?? [];
+  const projectId =
+    rows.find((w) => w.id === selection.id)?.projectId ??
+    portfolio.get()?.projects.find((p) => p.path === selection.path)?.projectId;
+  return rows.filter(
+    (w) => !w.blocked && (w.id === selection.id || (projectId && w.projectId === projectId)),
+  );
+}
+function enterWork(tier: 'saga' | 'epic' | 'task') {
+  const changed = state.root.get() !== tier;
+  state.root.set(tier);
+  void openTab('work', changed);
+}
+function projectHome(selection: WorkspaceSelection) {
+  const p = portfolio.get()?.projects.find((p) => p.path === selection.path);
+  const info = summary.get();
+  return (
+    <Stack gap="md">
+      <Stack gap="xs">
+        <Text muted size="xs">
+          {selection.path}
+        </Text>
+        {!info ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="bar-chart-3"
+            disabled={fetching.get()}
+            onPress={() => void openTab('home', true)}
+          >
+            Load counts
+          </Button>
+        ) : null}
+        {info ? (
+          <Stack gap="xs">
+            <Row gap="xs" wrap>
+              {info.ready != null ? <Badge tone="accent">{info.ready + ' ready'}</Badge> : null}
+              {info.active != null ? <Badge>{info.active + ' active'}</Badge> : null}
+              {info.blocked != null ? (
+                <Badge tone={info.blocked ? 'warning' : 'neutral'}>
+                  {info.blocked + ' blocked'}
+                </Badge>
+              ) : null}
+              {info.done != null ? <Badge tone="success">{info.done + ' done'}</Badge> : null}
+            </Row>
+            <Text muted size="xs">
+              {info.open == null ? 'Counts unavailable · ' : 'Snapshot · '}
+              <RelativeTime at={snapshot.get()} />
+            </Text>
+          </Stack>
+        ) : null}
+      </Stack>
+      <Stack gap="xs">
+        <Heading level={3}>Project work</Heading>
+        <List label="Work">
+          <ListItem
+            icon="layers"
+            title="Sagas"
+            description="Epics → Tasks → Subtasks"
+            onPress={() => enterWork('saga')}
+          />
+          <ListItem
+            icon="bot"
+            title="Agents"
+            description="Live work and resumable sessions"
+            onPress={() => void openTab('agents')}
+          />
+        </List>
+        <Row gap="xs" wrap>
+          <Button size="sm" variant="outline" onPress={() => enterWork('epic')}>
+            All epics
+          </Button>
+          <Button size="sm" variant="outline" onPress={() => enterWork('task')}>
+            All tasks
+          </Button>
+        </Row>
+        <Input
+          label="Go to work item"
+          labelHidden
+          placeholder="Go to ID, e.g. T14451"
+          maxLength={17}
+          onSubmit={(value) => {
+            const id = value.trim().replace(/^t/, 'T');
+            if (/^T[0-9][0-9A-Za-z]{0,15}$/.test(id)) openTask(id);
+            else state.notice.set('Enter a CLEO work item ID, such as T14451.');
+          }}
+        />
+      </Stack>
+      <Stack gap="xs">
+        <Heading level={3}>Project knowledge</Heading>
+        <List label="Project knowledge">
+          <ListItem
+            icon="lightbulb"
+            title="BRAIN"
+            description="Observations, decisions and lessons"
+            onPress={() => void openTab('brain')}
+          />
+          <ListItem
+            icon="book"
+            title="Docs"
+            description="Plans, specs and task documents"
+            onPress={() => void openTab('docs')}
+          />
+          <ListItem
+            icon="branch"
+            title="Nexus"
+            description="Files, symbols and change impact"
+            onPress={() => void openTab('map')}
+          />
+        </List>
+      </Stack>
+      <Row gap="xs" wrap>
+        {p && (!p.inOrca || selection.id) ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={sending.get()}
+            onPress={() =>
+              void perform(() =>
+                plugin.request(p.inOrca ? 'cleo.openProject' : 'cleo.addProject', { path: p.path }),
+              )
+            }
+          >
+            {p.inOrca ? 'Focus root workspace' : 'Add project to Orca'}
+          </Button>
+        ) : null}
+      </Row>
+      {!selection.id ? (
+        <Text muted size="xs">
+          Read-only project · Choose an Orca workspace for task actions.
+        </Text>
+      ) : null}
+      {workspaceSection(state.workspaceList.get(), selection)}
+      <Switch
+        label="Follow Orca workspace"
+        checked={state.followFocus.get()}
+        onChange={(follow) => {
+          state.followFocus.set(follow);
+          if (follow) {
+            clearProject();
+            void state.refresh(false);
+          }
+        }}
+      />
+    </Stack>
+  );
+}
 function agentSection(selection: WorkspaceSelection) {
   const data = agents.get();
-  if (!data) return null;
+  const choices = projectWorkspaces(selection);
+  const target = agentScope.get() ?? selection;
+  const branch = choices.find((row) => row.id === target.id)?.branch;
+  const branchId = branch?.match(/^task\/(T[0-9][0-9A-Za-z]{0,15})$/)?.[1];
+  const picker = (
+    <Select
+      label="Workspace"
+      value={target.id || undefined}
+      options={choices.map((w) => ({ label: w.label, value: w.id }))}
+      onChange={(id) => {
+        const chosen = choices.find((row) => row.id === id);
+        if (chosen) {
+          agents.set(null);
+          agentScope.set({ id, path: chosen.path, hostId: chosen.hostId });
+          void openTab('agents', true);
+        }
+      }}
+    />
+  );
+  if (!choices.length) return <EmptyState title="No local Orca workspace for this project" />;
+  if (!data) return picker;
   return (
     <Stack gap="sm">
+      {picker}
+      {branchId ? (
+        <Button variant="ghost" size="sm" icon="branch" onPress={() => openTask(branchId)}>
+          {'Inspect branch task ' + branchId}
+        </Button>
+      ) : null}
       {data.error ? (
         <Callout tone="warning">
           <Text>{data.error}</Text>
@@ -243,11 +488,27 @@ function agentSection(selection: WorkspaceSelection) {
       ) : null}
       <Heading level={3}>Live agents</Heading>
       {data.agents.length === 0 ? <Text muted>No live agents listed.</Text> : null}
-      {data.agents.map((agent, index) => (
-        <Text key={String(index)}>
-          {(agent.title ?? agent.agent ?? 'Agent') + ' · ' + agent.state}
-        </Text>
-      ))}
+      <List label="Agent activity">
+        {data.agents.map((agent, index) => (
+          <ListItem
+            key={String(index)}
+            title={agent.title ?? agent.agent ?? 'Agent'}
+            description={[agent.agent, agent.task].filter(Boolean).join(' · ')}
+          >
+            <Badge
+              tone={
+                agent.state === 'blocked' || agent.state === 'waiting'
+                  ? 'warning'
+                  : agent.state === 'working'
+                    ? 'accent'
+                    : 'neutral'
+              }
+            >
+              {agent.state}
+            </Badge>
+          </ListItem>
+        ))}
+      </List>
       <Heading level={3}>Sessions</Heading>
       {data.sessions.length === 0 ? <Text muted>No sessions listed.</Text> : null}
       {data.sessions.map(({ title, agent, sessionId, running, resumable }) => (
@@ -258,7 +519,9 @@ function agentSection(selection: WorkspaceSelection) {
               size="sm"
               disabled={sending.get() || state.pending.get() > 0 || !!state.workspaceFailure.get()}
               onPress={() =>
-                void perform(() => plugin.request('cleo.resume', { selection, sessionId, agent }))
+                void perform(() =>
+                  plugin.request('cleo.resume', { selection: target, sessionId, agent }),
+                )
               }
             >
               Resume
@@ -277,9 +540,13 @@ function treeItem(row: TaskRow, parentKey: string | null): TreeItem {
   const item: TreeItem = {
     key,
     label: `${row.id} ${row.title}`,
-    description: `${row.status} · ${row.type}`,
+    description: [row.status, row.type, !parentKey && row.parentId ? 'in ' + row.parentId : '']
+      .filter(Boolean)
+      .join(' · '),
     icon: row.type === 'epic' || row.type === 'saga' ? 'layers' : 'file-text',
   };
+  if (parentKey?.split(KEY_SEPARATOR).includes(row.id))
+    return { ...item, disabled: true, description: 'Circular parent link' };
   const page = state.children.get()[row.id];
   if (page === undefined) {
     const expandable =
@@ -291,9 +558,8 @@ function treeItem(row: TaskRow, parentKey: string | null): TreeItem {
     const hidden = Math.max(page.matched - page.tasks.length, 0);
     items.push({
       key: `${key}${KEY_SEPARATOR}more`,
-      label: `${hidden} more children not shown`,
+      label: `Load more · ${hidden} remaining`,
       icon: 'more',
-      disabled: true,
     });
   }
   return { ...item, children: items };
@@ -325,13 +591,6 @@ function workspaceSection(list: WorkspaceList | null, chosen: WorkspaceSelection
       />
     );
   }
-  if (state.followFocus.get() && chosen && chosen.id === list.focus.workspaceId) {
-    return (
-      <Text muted size="xs">
-        {chosen.path}
-      </Text>
-    );
-  }
   const remote = list.workspaces.filter((workspace) => workspace.blocked === 'remote').length;
   const option = (workspace: WorkspaceOption) => ({
     value: workspace.id,
@@ -341,16 +600,12 @@ function workspaceSection(list: WorkspaceList | null, chosen: WorkspaceSelection
   return (
     <Stack gap="sm">
       <Select
-        label="Workspace"
+        label="Switch Orca workspace"
         placeholder="Choose a workspace"
-        value={chosen?.id}
+        value={chosen?.id || undefined}
         options={list.workspaces.map(option)}
         onChange={(id) => {
-          revision++;
-          stopSection();
-          agents.set(null);
-          tab.set('epics');
-          void state.chooseWorkspace(id);
+          selectWorkspace(id);
         }}
       />
       {list.truncated ? (
@@ -370,22 +625,9 @@ function workspaceSection(list: WorkspaceList | null, chosen: WorkspaceSelection
           {`${remote} remote workspace(s) are listed but cannot be chosen: CLEO is only read on this machine.`}
         </Text>
       ) : null}
-      {chosen ? (
-        <KeyValue
-          label="Chosen workspace"
-          items={[
-            { label: 'Workspace id', value: chosen.id, code: true },
-            { label: 'Host', value: chosen.hostId ?? 'this machine' },
-            { label: 'Path', value: chosen.path, code: true },
-          ]}
-        />
-      ) : (
-        <Text muted>Choose a workspace to read its CLEO tasks.</Text>
-      )}
     </Stack>
   );
 }
-
 /** The epic and task tree of the chosen workspace. */
 function taskSection(rows: TaskRow[] | null, failed: CleoFailure | null) {
   const page = state.epicPage.get();
@@ -393,7 +635,20 @@ function taskSection(rows: TaskRow[] | null, failed: CleoFailure | null) {
   return (
     <Stack gap="sm">
       <Select
-        label="Epic status"
+        label="Start at"
+        value={state.root.get()}
+        options={[
+          { value: 'saga', label: 'Sagas' },
+          { value: 'epic', label: 'All epics' },
+          { value: 'task', label: 'All tasks' },
+        ]}
+        onChange={(value) => {
+          if (value === 'saga' || value === 'epic' || value === 'task')
+            void state.chooseRoot(value);
+        }}
+      />
+      <Select
+        label="Status"
         value={filter}
         options={STATUS_OPTIONS}
         onChange={(value) => void state.chooseStatus(value)}
@@ -401,28 +656,31 @@ function taskSection(rows: TaskRow[] | null, failed: CleoFailure | null) {
       {failed ? failureCallout(failed, rows !== null) : null}
       {rows !== null && rows.length === 0 ? (
         <EmptyState
-          title="No epics"
-          description={`This workspace has no epics with status "${filter}". Try another status.`}
+          title={'No matching ' + state.root.get() + 's'}
+          description={`Try another status or start at a different level.`}
           icon="layers"
         />
       ) : null}
       {rows !== null && rows.length > 0 ? (
         <Tree
-          label="CLEO epics and tasks"
+          label="Project work"
           items={rows.map((row) => treeItem(row, null))}
           expanded={state.expanded.get()}
           selected={state.selectedKey.get() ?? undefined}
           maxHeight="lg"
           onToggle={(item) => void state.toggle(item)}
           onSelect={(item) => {
-            tab.set('task');
-            void state.selectTask(item);
+            if (item.key.endsWith('>more')) {
+              const id = item.key.split(KEY_SEPARATOR).at(-2);
+              const branch = id ? state.children.get()[id] : null;
+              if (id && branch) void state.loadChildren(id, branch.tasks.length);
+            } else openTask(item.key);
           }}
         />
       ) : null}
       {rows !== null && page?.truncated ? (
-        <Callout tone="warning" title="Epic list truncated" icon="warning">
-          <Text>{`Showing ${rows.length} of ${page.matched} epics.`}</Text>
+        <Callout tone="neutral" title="More results" icon="warning">
+          <Text>{`Showing ${rows.length} of ${page.matched}.`}</Text>
           <Button variant="outline" size="sm" onPress={() => void state.loadMore()}>
             Load more
           </Button>
@@ -452,7 +710,7 @@ function waveSection(epicId: string) {
           !!state.workspaceFailure.get() ||
           !!state.detailFailure.get()
         }
-        onPress={() => void openTab('task', epicId)}
+        onPress={() => void openTab('task', false, epicId)}
       >
         Show waves
       </Button>
@@ -473,6 +731,7 @@ function waveSection(epicId: string) {
               {wave.tasks.map((task) => (
                 <ListItem
                   key={task.id}
+                  onPress={() => openTask(epicId + '>' + task.id)}
                   title={`${task.id} ${task.title}`}
                   description={[
                     task.status,
@@ -523,43 +782,74 @@ function detailSection(shown: TaskDetail, selection: WorkspaceSelection) {
       </Button>
     );
   }
+  const related = projectWorkspaces(selection).filter((row) => row.branch === 'task/' + task.id);
   const branch = state.workspaceList
     .get()
     ?.workspaces.find((row) => row.id === selection.id)?.branch;
   return (
     <Stack gap="sm">
-      <Heading level={3}>{`${task.id} ${task.title}`}</Heading>
       <Row gap="xs" wrap>
-        {actionButton('verify', 'Verify')}
-        {task.status === 'pending' && !claim ? actionButton('dispatch', 'Dispatch if ready') : null}
-        {branch === 'task/' + task.id ? actionButton('adopt', 'Adopt worktree') : null}
-        {actionButton('sync', 'Sync card')}
+        <Badge tone="accent">{task.type}</Badge>
+        <Badge>{task.status}</Badge>
+        <Text muted>{task.id}</Text>
+        {task.priority ? <Text muted>{task.priority}</Text> : null}
       </Row>
+      <Heading level={2}>{task.title}</Heading>
+      {task.parentId ? (
+        <Button
+          size="sm"
+          variant="ghost"
+          icon="branch"
+          onPress={() => openTask(task.parentId ?? '')}
+        >
+          {'Parent · ' + task.parentId}
+        </Button>
+      ) : null}
+      {childrenSection(shown)}
       {task.type === 'epic' ? waveSection(task.id) : null}
-      {TaskControls({
-        selection,
-        taskId: task.id,
-        disabled:
-          sending.get() ||
-          state.pending.get() > 0 ||
-          !!state.workspaceFailure.get() ||
-          !!state.detailFailure.get(),
-        perform,
-      })}
-      <KeyValue
-        label="Task"
-        items={[
-          { label: 'Status', value: task.status },
-          { label: 'Type', value: task.type },
-          { label: 'Priority', value: task.priority },
-          { label: 'Size', value: task.size },
-          { label: 'Stage', value: task.pipelineStage },
-          { label: 'Parent', value: task.parentId },
-          { label: 'Children', value: task.children },
-          { label: 'Next action', value: shown.nextAction },
-        ]}
-      />
+      <Row gap="xs" wrap>
+        <Button
+          size="sm"
+          variant="ghost"
+          icon="book"
+          onPress={() => {
+            void openTab('docs');
+            void openTaskDocs(selection, task.id);
+          }}
+        >
+          Linked docs
+        </Button>
+        {selection.id ? (
+          <Button size="sm" variant="outline" onPress={() => actions.set(!actions.get())}>
+            {actions.get() ? 'Hide actions' : 'Task actions'}
+          </Button>
+        ) : null}
+      </Row>
+      {selection.id && actions.get() ? (
+        <Stack gap="sm">
+          <Row gap="xs" wrap>
+            {actionButton('verify', 'Verify')}
+            {task.status === 'pending' && !claim
+              ? actionButton('dispatch', 'Dispatch if ready')
+              : null}
+            {branch === 'task/' + task.id ? actionButton('adopt', 'Adopt worktree') : null}
+            {actionButton('sync', 'Sync card')}
+          </Row>
+
+          {TaskControls({
+            selection,
+            taskId: task.id,
+            disabled:
+              sending.get() ||
+              state.pending.get() > 0 ||
+              !!state.workspaceFailure.get() ||
+              !!state.detailFailure.get(),
+            perform,
+          })}
+        </Stack>
+      ) : null}
       {task.description ? <Text>{task.description}</Text> : null}
+      {shown.nextAction ? <Text>{'Next · ' + shown.nextAction}</Text> : null}
       <Heading level={3}>Acceptance</Heading>
       {shown.acceptance.length === 0 ? (
         <Text muted>No acceptance criteria recorded.</Text>
@@ -590,6 +880,21 @@ function detailSection(shown: TaskDetail, selection: WorkspaceSelection) {
         />
       )}
       <Heading level={3}>Worker</Heading>
+      {related.map((row) => (
+        <Button
+          key={row.id}
+          variant="outline"
+          size="sm"
+          icon="bot"
+          onPress={() => {
+            agentScope.set({ id: row.id, hostId: row.hostId, path: row.path });
+            agents.set(null);
+            void openTab('agents', true);
+          }}
+        >
+          {'Agents · ' + row.name}
+        </Button>
+      ))}
       {claim === null ? (
         <Text muted>No worker holds this task.</Text>
       ) : (
@@ -610,85 +915,139 @@ function detailSection(shown: TaskDetail, selection: WorkspaceSelection) {
   );
 }
 
-/**
- * The CLEO Tasks panel: toolbar, workspace picker, epic and task tree, and the
- * selected task's acceptance criteria, evidence gates and worker claim.
- */
+function childrenSection({ task }: TaskDetail) {
+  const page = state.children.get()[task.id];
+  const failed = state.taskFailure.get();
+  const level = task.type === 'saga' ? 'Epics' : task.type === 'epic' ? 'Tasks' : 'Subtasks';
+  const busy = state.pending.get() > 0;
+  return (
+    <Stack gap="xs">
+      {failed ? failureCallout(failed, !!page) : null}
+      {page ? (
+        <Stack gap="xs">
+          <Heading level={3}>{level + ' · ' + page.matched}</Heading>
+          <List label={level}>
+            {page.tasks.map((row) => (
+              <ListItem
+                key={row.id}
+                title={row.title}
+                description={[row.id, row.type, row.status, row.priority]
+                  .filter(Boolean)
+                  .join(' · ')}
+                onPress={() => openTask((state.selectedKey.get() ?? task.id) + '>' + row.id)}
+              />
+            ))}
+          </List>
+        </Stack>
+      ) : null}
+      {!page || page.truncated ? (
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={busy}
+          onPress={() => void state.loadChildren(task.id, page?.tasks.length ?? 0)}
+        >
+          {page ? 'Load more' : level + (task.children ? ' · ' + task.children : '')}
+        </Button>
+      ) : null}
+    </Stack>
+  );
+}
+const labels = {
+  home: 'Project',
+  portfolio: 'Portfolio',
+  work: 'Work',
+  agents: 'Agents',
+  brain: 'BRAIN',
+  docs: 'Docs',
+  map: 'Nexus',
+  task: 'Work item',
+};
+/** One project and one drill-down surface at a time. */
 export default function Panel() {
-  const loading = state.pending.get() > 0 || fetching.get();
-  const list = state.workspaceList.get();
-  const listFailure = state.workspaceFailure.get();
   const chosen = state.selection.get();
+  const list = state.workspaceList.get();
+  const route = tab.get();
+  const loading = state.pending.get() > 0 || fetching.get();
+  const workspace = list?.workspaces.find((w) => w.id === chosen?.id);
+  const project = portfolio.get()?.projects.find((p) => p.path === chosen?.path);
+  const title =
+    project?.name ??
+    workspace?.project ??
+    workspace?.name ??
+    chosen?.path.split('/').pop() ??
+    'CLEO';
   const message = state.notice.get();
-  const shown = state.detail.get();
-  const shownFailure = state.detailFailure.get();
+  const failed = state.workspaceFailure.get();
+  const detail = state.detail.get();
+  const error = state.detailFailure.get();
   return (
     <Stack gap="md">
-      <Row justify="between" align="center">
-        <Heading level={2}>CLEO Tasks</Heading>
-        <Row gap="xs" align="center">
-          {loading ? <Spinner label="Reading CLEO" /> : null}
-          <Button variant="ghost" size="sm" icon="stop" disabled={!loading} onPress={cancel}>
-            Cancel
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            icon="refresh"
-            disabled={loading}
-            onPress={() => void refresh()}
-          >
+      <Row justify="between" align="center" wrap>
+        <Row gap="xs" align="center" wrap>
+          {route !== 'portfolio' ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon="blocks"
+              onPress={() => void openTab('portfolio')}
+            >
+              Portfolio
+            </Button>
+          ) : null}
+          {chosen && route !== 'home' ? (
+            <Button variant="ghost" size="sm" icon="folder" onPress={() => void openTab('home')}>
+              {title}
+            </Button>
+          ) : null}
+          {route === 'task' ? (
+            <Button variant="ghost" size="sm" onPress={() => void openTab('work')}>
+              Work
+            </Button>
+          ) : null}
+        </Row>
+        {loading ? (
+          <Row gap="xs">
+            <Spinner label="Loading" />
+            <Button variant="ghost" size="sm" onPress={cancel}>
+              Cancel
+            </Button>
+          </Row>
+        ) : !['brain', 'docs', 'map'].includes(route) ? (
+          <Button variant="ghost" size="sm" icon="refresh" onPress={() => void refresh()}>
             Refresh
           </Button>
-        </Row>
+        ) : null}
       </Row>
       {message ? (
-        <Callout tone="neutral" icon="info">
+        <Callout tone="neutral">
           <Text>{message}</Text>
         </Callout>
       ) : null}
-      {listFailure ? failureCallout(listFailure, list !== null) : null}
-      <Tabs label="CLEO views" value={tab.get()} onChange={(value) => void openTab(value)}>
-        <Tab value="portfolio" label="Portfolio">
-          {portfolioSection()}
-        </Tab>
-        <Tab value="epics" label="Epics">
-          <Switch
-            label="Follow Orca focus"
-            checked={state.followFocus.get()}
-            disabled={loading}
-            onChange={(follow) => {
-              state.followFocus.set(follow);
-              if (follow) void refresh();
-            }}
-          />
-          {workspaceSection(list, chosen)}
-          {chosen ? taskSection(state.epics.get(), state.taskFailure.get()) : null}
-        </Tab>
-        <Tab value="task" label="Task">
-          {chosen ? (
-            <Text muted size="xs">
-              {chosen.path}
-            </Text>
-          ) : null}
-          {shownFailure ? failureCallout(shownFailure, shown !== null) : null}
-          {shown && chosen ? (
-            detailSection(shown, chosen)
-          ) : !loading && !shownFailure ? (
-            <Text muted>Select a task from Epics.</Text>
-          ) : null}
-        </Tab>
-        <Tab value="agents" label="Agents">
-          {chosen ? (
-            <Text muted size="xs">
-              {chosen.path}
-            </Text>
-          ) : (
-            <Text muted>Open a local workspace to view its agents.</Text>
-          )}
-          {chosen ? agentSection(chosen) : null}
-        </Tab>
-      </Tabs>
+      {failed ? failureCallout(failed, list !== null) : null}
+      {route !== 'task' ? (
+        <Heading level={2}>{route === 'home' ? title : labels[route]}</Heading>
+      ) : null}
+      {route === 'portfolio' ? (
+        portfolioSection()
+      ) : !chosen ? (
+        workspaceSection(list, null)
+      ) : route === 'home' ? (
+        projectHome(chosen)
+      ) : route === 'work' ? (
+        taskSection(state.epics.get(), state.taskFailure.get())
+      ) : route === 'task' ? (
+        <Stack gap="sm">
+          {error ? failureCallout(error, !!detail) : null}
+          {detail ? detailSection(detail, chosen) : null}
+        </Stack>
+      ) : route === 'agents' ? (
+        agentSection(chosen)
+      ) : route === 'map' ? (
+        codeMapView(chosen, openTask)
+      ) : (
+        knowledgeView(chosen, route, openTask)
+      )}
     </Stack>
   );
 }

@@ -7,7 +7,7 @@
  * vitest suite in `packages/adapters` prove it in CI, where Orca's own test
  * kit does not exist.
  *
- * Four values survive a panel run: follow mode, workspace choice, status filter
+ * Five values survive a panel run: follow mode, workspace choice, root tier, status filter
  * and the open task. Everything else is the last answer, held in memory.
  */
 
@@ -49,13 +49,13 @@ export type ChildPage = {
 /** The panel's cells and actions, as {@link createPanelState} returns them. */
 export type PanelState = ReturnType<typeof createPanelState>;
 
-/** Epic status filter choices, in picker order. */
+/** Project status filter choices, in picker order. */
 export const STATUS_OPTIONS: readonly { value: TaskStatusFilter; label: string }[] = [
-  { value: 'active', label: 'Active epics' },
-  { value: 'pending', label: 'Pending epics' },
-  { value: 'blocked', label: 'Blocked epics' },
-  { value: 'done', label: 'Done epics' },
-  { value: 'all', label: 'All epics' },
+  { value: 'active', label: 'Active' },
+  { value: 'pending', label: 'Pending' },
+  { value: 'blocked', label: 'Blocked' },
+  { value: 'done', label: 'Done' },
+  { value: 'all', label: 'All' },
 ];
 
 /** Separates the task ids in a tree key, so one task may sit under two parents. */
@@ -82,7 +82,8 @@ export function taskIdOf(key: string): string {
 export function createPanelState(cell: CellFactory, requests: PanelRequests) {
   const followFocus = cell(true, 'follow');
   const selection = cell<WorkspaceSelection | null>(null, 'selection');
-  const statusFilter = cell<TaskStatusFilter>('active', 'status');
+  const root = cell<NonNullable<TaskListRequest['root']>>('saga', 'root');
+  const statusFilter = cell<TaskStatusFilter>('all', 'status');
   const selectedKey = cell<string | null>(null, 'task');
 
   const workspaceList = cell<WorkspaceList | null>(null);
@@ -103,9 +104,12 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
   /** Covers the one detail read in flight; a newer selection replaces it. */
   let detailRead = new AbortController();
 
+  const loadingBranches = new Set<string>();
+
   /** Stops every read in flight. Their answers are dropped, never drawn. */
   function abortReads(): void {
     generation.abort();
+    loadingBranches.clear();
     detailRead.abort();
     generation = new AbortController();
     detailRead = new AbortController();
@@ -159,31 +163,43 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
     }
   }
 
-  /** Loads the direct children of one task into the tree. */
-  async function loadChildren(parentId: string): Promise<void> {
+  /** Read one branch page on demand. Ignore repeat clicks and stale offsets. */
+  async function loadChildren(parentId: string, offset = 0): Promise<void> {
     const chosen = selection.get();
-    if (chosen === null) return;
-    const answer = await ask(generation.signal, (signal) =>
-      requests.tasks({ selection: chosen, parentId }, signal),
+    if (chosen === null || loadingBranches.has(parentId)) return;
+    const held = children.get()[parentId];
+    if (offset !== 0 && (!held?.truncated || held.tasks.length !== offset)) return;
+    const { signal } = generation;
+    loadingBranches.add(parentId);
+    const answer = await ask(signal, (active) =>
+      requests.tasks({ selection: chosen, parentId, offset }, active),
     );
+    if (signal.aborted) return;
+    loadingBranches.delete(parentId);
     if (!answer.ok) {
       if (answer.code !== 'cancelled') taskFailure.set(answer);
       return;
     }
     taskFailure.set(null);
+    const tasks = offset > 0 && held ? [...held.tasks, ...answer.tasks] : answer.tasks;
     children.set({
       ...children.get(),
-      [parentId]: { tasks: answer.tasks, matched: answer.matched, truncated: answer.truncated },
+      [parentId]: { tasks, matched: answer.matched, truncated: answer.truncated },
     });
   }
 
-  /** Loads one page of epics; `offset` above 0 appends to the rows already held. */
-  async function loadEpics(offset: number): Promise<boolean> {
+  /** Loads one page of the selected tier; `offset` above 0 appends to the rows already held. */
+  async function loadRoot(offset: number): Promise<boolean> {
     const chosen = selection.get();
-    if (chosen === null) return false;
-    const answer = await ask(generation.signal, (signal) =>
-      requests.tasks({ selection: chosen, status: statusFilter.get(), offset }, signal),
+    const tier = root.get();
+    if (chosen === null || loadingBranches.has(tier)) return false;
+    const { signal } = generation;
+    loadingBranches.add(tier);
+    const answer = await ask(signal, (active) =>
+      requests.tasks({ selection: chosen, root: tier, status: statusFilter.get(), offset }, active),
     );
+    if (signal.aborted) return false;
+    loadingBranches.delete(tier);
     if (!answer.ok) {
       if (answer.code !== 'cancelled') taskFailure.set(answer);
       return false;
@@ -195,11 +211,11 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
     return true;
   }
 
-  /** Reloads the tree of the chosen workspace: epics, open branches, then the open task. */
+  /** Reloads the tree of the chosen workspace: root tier, open branches, then the open task. */
   async function loadTasks(): Promise<void> {
     // A cancel or a new choice replaces the generation: this run then stops between reads.
     const { signal } = generation;
-    if (!(await loadEpics(0))) return;
+    if (!(await loadRoot(0))) return;
     for (const key of expanded.get()) {
       if (signal.aborted) return;
       await loadChildren(taskIdOf(key));
@@ -226,7 +242,7 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
    * workspace. A stored choice Orca no longer lists the same way is dropped
    * with a notice, so a stale choice can never read another folder.
    */
-  async function refresh(): Promise<void> {
+  async function refresh(load = true): Promise<void> {
     abortReads();
     notice.set(null);
     const answer = await ask(generation.signal, (signal) => requests.workspaces(signal));
@@ -252,11 +268,16 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
         chosen.path !== focused.path ||
         chosen.hostId !== focused.hostId
       ) {
-        await chooseWorkspace(focused.id, true);
+        await chooseWorkspace(focused.id, true, load);
         return;
       }
     }
     if (chosen === null) return;
+    // Nexus-only folders have no workspace id. The worker revalidates their path on each read.
+    if (chosen.id === '' && chosen.hostId === null) {
+      if (load) await loadTasks();
+      return;
+    }
     const listed = answer.workspaces.find((workspace) => workspace.id === chosen.id);
     const same = listed?.hostId === chosen.hostId && listed.path === chosen.path;
     if (!listed || !same || listed.blocked !== null) {
@@ -265,7 +286,7 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
       notice.set('The saved workspace is no longer available as chosen. Choose a workspace.');
       return;
     }
-    await loadTasks();
+    if (load) await loadTasks();
   }
 
   /** The person stopped the reads in flight; what was drawn before stays. */
@@ -275,18 +296,32 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
   }
 
   /** The person picked a workspace. A blocked or unlisted one changes nothing. */
-  function chooseWorkspace(id: string, follow = false): Promise<void> {
+  function chooseWorkspace(id: string, follow = false, load = true): Promise<void> {
     const option = workspaceList.get()?.workspaces.find((workspace) => workspace.id === id);
     if (!option || option.blocked !== null) return Promise.resolve();
+    chooseProject({ id: option.id, hostId: option.hostId, path: option.path }, follow);
+    return load ? loadTasks() : Promise.resolve();
+  }
+
+  /** Choose a read-only project without opening its workspace or reading its tree. */
+  function chooseProject(project: WorkspaceSelection, follow = false): void {
     abortReads();
     notice.set(null);
     followFocus.set(follow);
-    selection.set({ id: option.id, hostId: option.hostId, path: option.path });
+    selection.set(project);
+    clearTasks();
+  }
+
+  /** Enter a project at the chosen tier, including work outside a Saga. */
+  function chooseRoot(tier: NonNullable<TaskListRequest['root']>): Promise<void> {
+    abortReads();
+    notice.set(null);
+    root.set(tier);
     clearTasks();
     return loadTasks();
   }
 
-  /** The person changed the epic status filter. */
+  /** The person changed the project status filter. */
   function chooseStatus(value: string): Promise<void> {
     const option = STATUS_OPTIONS.find((status) => status.value === value);
     if (!option) return Promise.resolve();
@@ -315,18 +350,19 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
   }
 
   /**
-   * Loads the page after the epics already held. Nothing calls it on scroll or on a timer:
+   * Loads the page after the project rows already held. Nothing calls it on scroll or on a timer:
    * the panel's "Load more" button is its only caller, and the "Showing N of M" text beside
    * that button changes when the page arrives.
    */
   async function loadMore(): Promise<void> {
     const held = epics.get();
-    if (held !== null) await loadEpics(held.length);
+    if (held !== null && epicPage.get()?.truncated) await loadRoot(held.length);
   }
 
   return {
     followFocus,
     selection,
+    root,
     statusFilter,
     selectedKey,
     workspaceList,
@@ -344,6 +380,9 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
     refresh,
     cancel,
     chooseWorkspace,
+    chooseProject,
+    chooseRoot,
+    loadChildren,
     chooseStatus,
     toggle,
     selectTask,

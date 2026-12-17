@@ -134,7 +134,7 @@ describe('runCleo', () => {
       );
       expect(result).toEqual({
         ok: true,
-        data: { names: ['CLEO_HOME'], cwd: realpathSync(cwd) },
+        data: { names: ['CLEO_HOME', 'CLEO_NEXUS_AUTO_REFRESH'], cwd: realpathSync(cwd) },
       });
     } finally {
       leaked.forEach((name, index) => {
@@ -146,7 +146,7 @@ describe('runCleo', () => {
 });
 
 describe('readEnvironment', () => {
-  it('keeps the machine environment and CLEO_HOME, and drops every other CLEO_ setting', () => {
+  it('keeps the machine environment and CLEO_HOME, and drops other inherited CLEO_ settings and disables index refresh', () => {
     const env = readEnvironment({
       PATH: '/usr/bin',
       HOME: '/home/me',
@@ -154,12 +154,14 @@ describe('readEnvironment', () => {
       CLEO_ROOT: '/other/project',
       CLEO_DIR: '/other/project/.cleo',
       CLEO_SESSION_ID: 'ses_1',
+      CLEO_NEXUS_AUTO_REFRESH: 'true',
       CLEO_SOMETHING_ADDED_LATER: '1',
     });
     expect(env).toEqual({
       PATH: '/usr/bin',
       HOME: '/home/me',
       CLEO_HOME: '/data/cleo',
+      CLEO_NEXUS_AUTO_REFRESH: 'false',
       NO_COLOR: '1',
     });
   });
@@ -578,6 +580,39 @@ describe('worker handlers', () => {
     ]);
     expect(runs[0]?.options).toEqual({ cwd: '/work/app', signal });
     expect(page).toMatchObject({ ok: true, matched: 120, truncated: true });
+  });
+
+  it.each(['saga', 'epic', 'task'])('reads one bounded project page for %s', async (root) => {
+    const { handlers, runs } = handlersFor([local]);
+    await handlers.tasks({ selection: chosen, root, offset: 50 }, signal);
+    expect(runs.map(({ argv }) => argv)).toEqual([
+      ['list', '--type', root, '--limit', '50', '--offset', '50'],
+    ]);
+  });
+
+  it('follows direct children without filtering out other tiers or statuses', async () => {
+    const { handlers, runs } = handlersFor([local], {
+      ok: true,
+      data: { tasks: [{ id: 'T4', type: 'subtask', parentId: 'T3', status: 'done' }] },
+    });
+    const request = { selection: chosen, root: 'saga', status: 'pending', parentId: 'T3' };
+    const page = await handlers.tasks(request, signal);
+    expect(page).toMatchObject({
+      ok: true,
+      tasks: [{ id: 'T4', parentId: 'T3', type: 'subtask' }],
+    });
+    expect(runs.map(({ argv }) => argv)).toEqual([
+      ['list', '--parent', 'T3', '--limit', '50', '--offset', '0'],
+    ]);
+  });
+
+  it.each(['--all', 'subtask', null, 1])('rejects an invalid tier %j', async (root) => {
+    const { handlers, runs } = handlersFor([local]);
+    expect(await handlers.tasks({ selection: chosen, root }, signal)).toMatchObject({
+      ok: false,
+      code: 'invalid-request',
+    });
+    expect(runs).toEqual([]);
   });
 
   it('never runs cleo for a remote, moved, unknown or malformed request', async () => {

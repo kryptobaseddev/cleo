@@ -1,26 +1,33 @@
 # CLEO plugin for Orca
 
-Open **CLEO Tasks** in Orca 1.4.309 or later. The panel follows an exact local
-workspace ID. When Orca cannot establish focus, use the workspace selector.
-Choosing a workspace manually pauses follow mode. Turn **Follow Orca focus** back on to resume.
-Remote workspaces and duplicate identifiers are blocked.
+Open **CLEO** in Orca 1.4.309 or later. The home view follows the local
+workspace by ID. Choosing a project or workspace pins it until you turn
+**Follow Orca workspace** back on. Remote and ambiguous workspaces are blocked.
+Opening the panel and changing focus read only Orca workspace metadata.
 
-## Views
+## Project navigation
 
-- **Portfolio** joins the CLEO registry to Orca projects by local path. Counts
-  populate in the background. A dash means data is unavailable. Add to Orca
-  imports a registered local project after checking its path again. Open in Orca
-  selects the unique local checkout for an existing project.
-- **Epics** shows a paginated task tree. Select a task to inspect acceptance
-  criteria, verification gates and worker claims in **Task**. Select an epic
-  and choose **Show waves** to see dependency order and blockers.
-- **Agents** shows current agents and local history. Resume checks the session,
-  workspace and branch again before asking Orca to reopen a stopped session.
+- **Portfolio** searches registered projects. Selecting a local project opens its
+  CLEO view and loads counts for that project alone. **Focus root workspace**
+  separately asks Orca to switch to the unique local checkout matching the root
+  path. Projects without a workspace are read-only. **Add project to Orca**
+  imports a local project after rechecking its registry entry and path.
+- **Sagas** opens a tree. Expand a Saga for its Epics, then Tasks and Subtasks.
+  **All epics** and **All tasks** include work outside that tree. Enter an ID
+  on the home view to jump to a work item. Inspect children, dependency waves,
+  acceptance criteria, verification, worker claims and linked Docs there.
+- **Agents** groups work by Orca workspace within the project. Branch links
+  navigate to matching task IDs. Resume rechecks local history and branch.
+- **BRAIN** searches project observations, decisions and lessons. **Docs**
+  browses documents by query or task ID. Searches show up to 100 results.
+- **Nexus** browses the indexed file tree, including scripts. Select a symbol
+  to inspect source, callers, callees, impact and related work. The view shows
+  index freshness and coverage. Reloading files reads the existing index.
 
-The status bar counts dependency-ready tasks and blocked tasks. Its attention
-count covers agents waiting or blocked in the focused workspace. It excludes
-Nexus approvals and evidence reviews. Agent notifications describe terminal
-activity only. CLEO owns verification and completion.
+Counts and agent history are snapshots. **Load counts** reads project stats
+and readiness. The status bar shows the focused workspace snapshot until
+focus changes. No timer polls CLEO. Agent events can run CLEO only when
+**syncCards** is enabled. Notifications describe terminal activity.
 
 ## Actions and access
 

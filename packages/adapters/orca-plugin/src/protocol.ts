@@ -10,7 +10,7 @@
  * stays assignable to Orca's JSON value type.
  */
 
-/** Epic status the panel filters the top-level list by; `all` sends no filter. */
+/** Work status the panel filters the top-level list by; `all` sends no filter. */
 export type TaskStatusFilter = 'active' | 'pending' | 'blocked' | 'done' | 'all';
 
 /**
@@ -26,6 +26,8 @@ export type WorkspaceSelection = {
 
 /** One row of the workspace picker. */
 export type WorkspaceOption = WorkspaceSelection & {
+  projectId?: string;
+  project?: string;
   name: string;
   branch: string | null;
   /** Picker text; carries the path when two workspaces share a name. */
@@ -86,12 +88,13 @@ export type TaskRow = {
   parentId: string | null;
 };
 
-/** Input of `cleo.tasks`: epics of a workspace, or the children of one task. */
+/** Input of `cleo.tasks`: one project tier, or the children of one task. */
 export type TaskListRequest = {
+  root?: 'saga' | 'epic' | 'task';
   selection: WorkspaceSelection;
   /** Lists this task's direct children; omitted lists epics. */
   parentId?: string;
-  /** Applies to the epic list only. */
+  /** Applies to the root tier only. */
   status?: TaskStatusFilter;
   /** Rows to skip, for the page after a truncated one. */
   offset?: number;
@@ -161,6 +164,7 @@ export type TaskDetail = {
 
 /** Null counts distinguish unavailable data from a known empty queue. */
 export type ProjectSummary = {
+  projectId?: string;
   name: string;
   path: string;
   open?: number | null;
@@ -177,7 +181,7 @@ export type Portfolio = { projects: ProjectSummary[]; error?: string };
 
 /** Only display fields and identifiers needed for a deliberate resume leave the worker. */
 export type AgentList = {
-  agents: { title: string | null; agent: string | null; state: string }[];
+  agents: { task?: string; title: string | null; agent: string | null; state: string }[];
   sessions: {
     title: string;
     sessionId: string;
@@ -209,6 +213,8 @@ declare module 'orca' {
     };
     'cleo.openProject': { input: { path: string }; output: { message: string } };
     'cleo.addProject': { input: { path: string }; output: { message: string } };
+    'cleo.invalidate': { output: { ok: boolean } };
+    'cleo.summary': { input: { selection: WorkspaceSelection }; output: ProjectSummary };
     'cleo.portfolio': { output: Portfolio };
     'cleo.agents': {
       input: { selection: WorkspaceSelection };
@@ -236,6 +242,7 @@ declare module 'orca' {
     'cleo.task': { input: TaskDetailRequest; output: TaskDetail | CleoFailure };
   }
   interface PluginPanelEvents {
+    'cleo.focus': { id: string | null };
     /** Posted by the `cleo.refresh` palette command: open panels reload. */
     'cleo.refresh': {
       requestedAt: number;

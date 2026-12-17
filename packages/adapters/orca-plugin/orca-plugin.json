@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "cleo",
   "name": "CLEO",
-  "version": "0.2.0",
-  "description": "Follow CLEO tasks across local workspaces, view project counts, and resume Orca agents.",
+  "version": "0.3.0",
+  "description": "Explore CLEO projects, work, agents, BRAIN, Docs and the Nexus code map on demand.",
   "repository": "https://github.com/kryptobaseddev/cleo",
   "license": "MIT",
   "engines": {
@@ -16,7 +16,7 @@
     "panels": [
       {
         "id": "tasks",
-        "title": "CLEO Tasks",
+        "title": "CLEO",
         "icon": "layers",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -25,7 +25,7 @@
     "commands": [
       {
         "id": "cleo.refresh",
-        "title": "CLEO: Refresh Tasks"
+        "title": "CLEO: Refresh Current View"
       },
       {
         "id": "cleo.open",
@@ -102,14 +102,6 @@
         "type": "boolean",
         "title": "Sync CLEO titles and states to Orca worktree cards on agent events",
         "default": false
-      },
-      {
-        "key": "pollSeconds",
-        "title": "Focused task refresh interval (seconds)",
-        "type": "integer",
-        "default": 60,
-        "minimum": 10,
-        "maximum": 600
       }
     ],
     "hooks": [

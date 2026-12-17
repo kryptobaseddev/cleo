@@ -1,7 +1,7 @@
 import type { OrcaWorkerApi } from 'orca/worker';
-import { currentWorkspace } from './agents.ts';
+
 import { type CleoRunner, failure, isRecord, isTaskId } from './cleo-cli.ts';
-import type { CleoFailure, WavePlan } from './protocol.ts';
+import type { CleoFailure, WavePlan, WorkspaceSelection } from './protocol.ts';
 
 /** Keep the panel response bounded, including for a large or malformed epic. */
 export function toWavePlan(data: Record<string, unknown>, epicId: string): WavePlan | CleoFailure {
@@ -56,11 +56,15 @@ export function toWavePlan(data: Record<string, unknown>, epicId: string): WaveP
 }
 
 /** Read dependency waves only after rechecking the selected local workspace. */
-export function registerWaves(orca: OrcaWorkerApi, run: CleoRunner): void {
+export function registerWaves(
+  orca: OrcaWorkerApi,
+  run: CleoRunner,
+  directory: (selection: WorkspaceSelection, signal: AbortSignal) => Promise<string>,
+): void {
   orca.panels.handle('cleo.waves', async (input, { signal }) => {
     if (!input || !isTaskId(input.epicId)) return failure('invalid-request', 'Choose a CLEO epic.');
-    const workspace = await currentWorkspace(orca, input.selection, signal);
-    const answer = await run(['deps', 'waves', input.epicId], { cwd: workspace.path, signal });
+    const cwd = await directory(input.selection, signal);
+    const answer = await run(['deps', 'waves', input.epicId], { cwd, signal });
     return answer.ok ? toWavePlan(answer.data, input.epicId) : answer;
   });
 }
