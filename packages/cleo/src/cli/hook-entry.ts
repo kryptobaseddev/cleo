@@ -879,6 +879,18 @@ function providerProjectDir(
   return provider === 'claude-code' ? env.CLAUDE_PROJECT_DIR || undefined : undefined;
 }
 
+/**
+ * Whether `projectRoot` (from `heavyHookProjectRoot`, which falls back to the
+ * working directory) is a CLEO project: it holds `.cleo/` and is not the home
+ * directory, whose `.cleo/` is CLEO's global home (T14999).
+ *
+ * @param projectRoot - the resolved project root.
+ */
+export function insideCleoProject(projectRoot: string): boolean {
+  if (projectRoot === homedir()) return false;
+  return existsSync(join(projectRoot, '.cleo'));
+}
+
 /** An `agent_id` safe to name in a shell command (Claude Code ids are short tokens). */
 const AGENT_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
 
@@ -1049,6 +1061,9 @@ export async function heavyCommandHook(
   if (plan.action === 'none' && agentId === null) return '';
 
   const projectRoot = providerProjectDir(provider, io.env) ?? core.heavyHookProjectRoot(cwd);
+  // T14999: Codex runs this from its user-global hooks.json in every directory;
+  // outside a CLEO project it leaves the command alone, as no hook did before.
+  if (provider === 'codex' && !insideCleoProject(projectRoot)) return '';
   const mode = core.resolveHeavyHookMode(
     envMode,
     core.isHeavyCommandHookMode(envMode)

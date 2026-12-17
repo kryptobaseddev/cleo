@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.19.0
+version: 3.20.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.19.0
+  version: 3.20.0
   tier: core
   install: harness
   covers:
@@ -639,6 +639,16 @@ CLEO's own harness hooks are separate from project hooks: `cleo hook heavy-comma
 (PreToolUse), `cleo hook stop` (Stop; it runs ask-enforce) and, for Claude Code, `cleo hook session-end`
 (SessionEnd) and `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) are installed together by
 `cleo init`/`cleo upgrade` or `cleo doctor heavy-command-hook --fix`, and fail open.
+Codex's PreToolUse and Stop hooks live in the user-global `$CODEX_HOME/hooks.json` (default
+`~/.codex/hooks.json`, T14999): Codex keys hook trust by the declaring file's path, so a project
+`.codex/hooks.json` was asked about again in every new worktree. They act only inside a CLEO project
+(a `.cleo/` at or above the cwd). `cleo init`/`cleo upgrade` never write that user-global file
+(T13409): they report Codex `needs-consent` until `cleo doctor heavy-command-hook --fix` installs it.
+`cleo doctor heavy-command-hook` reports CLEO hooks left in a
+project or worktree `.codex/hooks.json`; `--dry-run` lists the global write and those files, `--fix`
+makes both. Edits are surgical and never move a user hook (Codex keys trust by
+`<path>:<event>:<group>:<handler>`): CLEO's groups go after the user's, and a CLEO hook before a user
+hook is left for the user to remove. Tracked files stay. Trusting the hooks in Codex `/hooks` stays the owner's step.
 
 Project business rules live in tracked `.cleo/hooks.json`; generated provider entries
 are delivery outputs. hooks-v1 was promoted in v2026.10.17 and is released in source
@@ -675,8 +685,8 @@ ask-enforce (T13420) answers. Every step fails open (missing, failing or timed-o
 ask-enforce error); `CLEO_GOAL_TICK=off` skips the tick; `CLEO_ASK_ENFORCE=off` or heavy-command
 mode `off` (`CLEO_HEAVY_COMMAND_HOOK` / `resources.heavyCommandHook`, read at run time) skips the
 ask check, as they removed its separate hook before.
-Sync folds the separate ask-enforce and old session-end Stop entries into it in place; Codex's
-rides the heavy-command mode, Claude Code's always stays. `cleo doctor heavy-command-hook`
+Sync folds the separate ask-enforce and old session-end Stop entries into it in place; both
+stay whatever the mode (Codex's is user-global and reads the mode at run time). `cleo doctor heavy-command-hook`
 reports the hook `outdated` when the Stop, SessionEnd or SubagentStart entry is missing or was
 written by another build (a binary updated without a re-sync, T13960); `--fix` re-syncs them.
 `cleo self-update` re-syncs only the project it runs in.

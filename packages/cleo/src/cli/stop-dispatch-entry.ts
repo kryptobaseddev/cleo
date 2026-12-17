@@ -40,6 +40,7 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -271,9 +272,12 @@ export function processStopDispatchDeps(
   const warn = (line: string): void => {
     process.stderr.write(line);
   };
+  // T14999: Codex's Stop hook is user-global; outside a CLEO project it does nothing.
+  const outside = (input: string): boolean =>
+    provider === 'codex' && !stopInsideCleoProject(input, env);
   return {
     askEnforce: async (input) => {
-      if (await askEnforceOptedOut(env, process.cwd())) return '';
+      if (outside(input) || (await askEnforceOptedOut(env, process.cwd()))) return '';
       const entry = await import('./ask-enforce-entry.js');
       const lookup = await entry.caampAskToolLookup();
       const answer = await entry.askEnforceHook(provider, input, env, lookup);
@@ -283,7 +287,7 @@ export function processStopDispatchDeps(
       const { goalTickCommand } = await import('@cleocode/core/goal/runtime.js');
       return goalTickCommand({ ...process.env, ...env });
     },
-    hasGoalWorkspace: (input) => hasGoalWorkspace(input, env),
+    hasGoalWorkspace: (input) => !outside(input) && hasGoalWorkspace(input, env),
     runTick: (command, input, timeoutMs) => runTickKillable(command, input, timeoutMs, provider),
     warn,
   };
@@ -352,6 +356,18 @@ export function runBounded(
   });
 }
 
+/** The Stop's directory: `CLAUDE_PROJECT_DIR`, else the payload's `cwd`, else the process's. */
+function stopDirectory(input: string, env: Readonly<Record<string, string | undefined>>): string {
+  let cwd: string | undefined;
+  try {
+    const payload = JSON.parse(input) as HookJsonValue;
+    if (isRecord(payload) && typeof payload.cwd === 'string') cwd = payload.cwd;
+  } catch {
+    // No payload cwd: fall back below.
+  }
+  return resolve(env.CLAUDE_PROJECT_DIR || cwd || process.cwd());
+}
+
 /**
  * Whether `.opencode/goals/` exists at or above the Stop's project (the harness
  * project directory `CLAUDE_PROJECT_DIR`, else the payload's `cwd`, else the
@@ -366,14 +382,7 @@ export function hasGoalWorkspace(
   input: string,
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {
-  let cwd: string | undefined;
-  try {
-    const payload = JSON.parse(input) as HookJsonValue;
-    if (isRecord(payload) && typeof payload.cwd === 'string') cwd = payload.cwd;
-  } catch {
-    // No payload cwd: fall back below.
-  }
-  let dir = resolve(env.CLAUDE_PROJECT_DIR || cwd || process.cwd());
+  let dir = stopDirectory(input, env);
   for (;;) {
     if (existsSync(join(dir, '.opencode', 'goals'))) return true;
     // The repository root bounds the search (a monorepo keeps goals there): a stray
@@ -383,6 +392,30 @@ export function hasGoalWorkspace(
     if (up === dir) return false;
     dir = up;
   }
+}
+
+/**
+ * Whether the Stop runs inside a CLEO project: a `.cleo/` at or above its
+ * directory, below the home directory (whose `.cleo/` is CLEO's global home).
+ * Codex runs CLEO's Stop hook from its user-global hooks.json in every
+ * directory (T14999); outside a CLEO project the dispatcher does nothing.
+ *
+ * @param input - The Stop JSON.
+ * @param env - Environment.
+ * @returns True inside a CLEO project.
+ */
+export function stopInsideCleoProject(
+  input: string,
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  const home = homedir();
+  for (let dir = stopDirectory(input, env); dir !== home; ) {
+    if (existsSync(join(dir, '.cleo'))) return true;
+    const up = dirname(dir);
+    if (up === dir) return false;
+    dir = up;
+  }
+  return false;
 }
 
 /**

@@ -236,6 +236,35 @@ describe('heavyCommandHook', () => {
       ...env,
     },
   });
+  // The temp dir is a CLEO project: Codex's user-global hook acts only inside one (T14999).
+  beforeEach(() => {
+    mkdirSync(join(dir, '.cleo'), { recursive: true });
+  });
+
+  it('Codex: does nothing outside a CLEO project, since its hook is user-global (T14999)', async () => {
+    const plain = mkdtempSync(join(tmpdir(), 'cleo-hook-plain-'));
+    try {
+      const stdin = (cwd: string) =>
+        JSON.stringify({
+          tool_name: 'Bash',
+          tool_input: { command: 'pnpm test' },
+          cwd,
+          permission_mode: 'bypassPermissions',
+        });
+      const env = {
+        PATH: pathWithCleo,
+        HOME: join(dir, 'home'),
+        CODEX_HOME: join(dir, 'codex-home'),
+      };
+      expect(await heavyCommandHook('codex', stdin(plain), { cwd: plain, env })).toBe('');
+      const inside = JSON.parse(await heavyCommandHook('codex', stdin(dir), { cwd: dir, env }));
+      expect(inside.hookSpecificOutput.updatedInput.command).toMatch(/^cleo run --wait/);
+      // Claude Code's hook is project-level, so its behaviour is unchanged.
+      expect(await heavyCommandHook('claude-code', stdin(plain), { cwd: plain, env })).not.toBe('');
+    } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
 
   it('rewrites a heavy command through cleo run with the class and wait', async () => {
     const out = JSON.parse(
@@ -279,7 +308,7 @@ describe('heavyCommandHook', () => {
   });
 
   it('honours resources.heavyCommandHook in the project config', async () => {
-    mkdirSync(join(dir, '.cleo'));
+    mkdirSync(join(dir, '.cleo'), { recursive: true });
     writeFileSync(
       join(dir, '.cleo', 'config.json'),
       JSON.stringify({ resources: { heavyCommandHook: 'off' } }),

@@ -197,9 +197,10 @@ describe('cleo goal install --harness', () => {
   });
 
   it.each([
-    ['claude', '.claude/settings.local.json'],
-    ['codex', '.codex/hooks.json'],
-  ])('%s: installs only the project Stop dispatcher, nothing user-global', async (harness, file) => {
+    ['claude', 'project', '.claude/settings.local.json'],
+    // Codex's hooks are user-global, trusted once per machine (T14999).
+    ['codex', 'home', '.codex/hooks.json'],
+  ] as const)('%s: installs only the Stop dispatcher, in its %s config', async (harness, where, file) => {
     const home = join(dir, 'home');
     const project = join(dir, 'project');
     mkdirSync(home);
@@ -211,10 +212,11 @@ describe('cleo goal install --harness', () => {
     bin('cleo-goal', 'exit 0');
     const result = await installGoalForHarness(project, harness, { PATH: dir });
     expect(result.success && result.data.delivery?.status).toBe('installed');
-    const config = readFileSync(join(project, file), 'utf-8');
+    const config = readFileSync(join(where === 'home' ? home : project, file), 'utf-8');
     expect(config).toContain('cleo hook stop');
     expect(config).not.toContain('PreToolUse');
-    for (const global of ['.claude', '.codex', '.config']) {
+    const others = ['.claude', '.codex', '.config'].filter((global) => !file.startsWith(global));
+    for (const global of where === 'home' ? others : [...others, file.split('/')[0] ?? '']) {
       expect(existsSync(join(home, global))).toBe(false);
     }
   });
