@@ -1590,6 +1590,86 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     expect(scalar(liveDb, "SELECT status FROM tasks_tasks WHERE id='T9'")).toBe('pending');
   });
 
+  it('live wins for every bare row a live task owns, by task_id or by a foreign-key chain; its history copies (T15013)', async () => {
+    const live = new DatabaseSync(liveDb);
+    live.exec(`
+      PRAGMA foreign_keys = OFF;
+      INSERT INTO tasks_tasks (id, title, status, priority, type, created_at) VALUES
+        ('T20', 'live only', 'pending', 'medium', 'task', '2026-03-01T00:00:00Z');
+      INSERT INTO task_labels VALUES ('T20', 'stale');
+      DROP TABLE IF EXISTS lifecycle_stages;
+      DROP TABLE IF EXISTS lifecycle_pipelines;
+      DROP TABLE IF EXISTS evidence_ac_bindings;
+      DROP TABLE IF EXISTS task_acceptance_criteria;
+      DROP TABLE IF EXISTS pr_tasks;
+      CREATE TABLE lifecycle_pipelines (id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id), status TEXT NOT NULL);
+      CREATE TABLE lifecycle_stages (id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL REFERENCES lifecycle_pipelines(id), stage_name TEXT NOT NULL,
+        status TEXT NOT NULL, sequence INTEGER NOT NULL);
+      CREATE TABLE task_acceptance_criteria (id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id), ordinal INTEGER NOT NULL, text TEXT NOT NULL);
+      CREATE TABLE evidence_ac_bindings (id TEXT PRIMARY KEY, evidence_atom_id TEXT NOT NULL,
+        ac_id TEXT NOT NULL REFERENCES task_acceptance_criteria(id), binding_type TEXT NOT NULL);
+      CREATE TABLE pr_tasks (pr_id INTEGER NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(id),
+        link_source TEXT NOT NULL, link_kind TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY (pr_id, task_id));
+      INSERT INTO lifecycle_pipelines VALUES ('P1', 'T1', 'active');
+      INSERT INTO lifecycle_stages VALUES ('S1', 'P1', 'research', 'done', 1);
+      INSERT INTO task_acceptance_criteria VALUES ('AC-T1-1', 'T1', 1, 'works');
+      INSERT INTO evidence_ac_bindings VALUES ('B1', 'atom-1', 'AC-T1-1', 'satisfies');
+      INSERT INTO pr_tasks VALUES (3210, 'T1', 'pr-body', 'closes', '2026-12-17T00:00:00Z');
+    `);
+    live.close();
+    const { reconcileSupersededStores } = await import('../exodus/index.js');
+    const plan = await reconcileSupersededStores(join(root, 'project'), {
+      bareStrands: true,
+      dryRun: true,
+    });
+    const skippedAs = (reason: string): string[] =>
+      plan.conflicts
+        .filter((c) => c.reason === reason)
+        .map((c) => c.sourceTable)
+        .sort();
+    // The pipeline's stage and the criterion's binding follow their owned
+    // parent, and T20 owns its label with no bare tasks row (T15013).
+    expect(skippedAs('older-copy-skipped')).toEqual([
+      'evidence_ac_bindings',
+      'lifecycle_pipelines',
+      'lifecycle_stages',
+      'task_acceptance_criteria',
+      'task_labels',
+    ]);
+    expect(
+      plan.conflicts.find(
+        (c) => c.sourceTable === 'task_labels' && c.reason === 'older-copy-skipped',
+      )?.keys,
+    ).toEqual(expect.arrayContaining(['["T1","kept"]', '["T20","stale"]']));
+    // PR provenance is history: never skipped.
+    expect(plan.conflicts.map((c) => c.sourceTable)).not.toContain('pr_tasks');
+    expect(plan.reason).toContain('tasks_pr_tasks');
+  });
+
+  it('the same title with a creation time that does not parse stays undecided, never an older copy (T15013)', async () => {
+    const live = new DatabaseSync(liveDb);
+    live.exec(`
+      INSERT INTO tasks_tasks (id, title, status, priority, type, created_at) VALUES
+        ('T10', 'Setup', 'pending', 'medium', 'task', '2026-10-02T00:00:00Z');
+      INSERT INTO tasks VALUES ('T10', 'Setup', 'done', 'medium', 'task', NULL, 'not a date');
+    `);
+    live.close();
+    const { reconcileSupersededStores } = await import('../exodus/index.js');
+    const plan = await reconcileSupersededStores(join(root, 'project'), {
+      bareStrands: true,
+      dryRun: true,
+    });
+    expect(plan.conflicts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ reason: 'id-collision-undecided', ids: ['T10'] }),
+      ]),
+    );
+  });
+
   it('a bare table changed after the run is judged again', async () => {
     settleConflict();
     const { reconcileSupersededStores } = await import('../exodus/index.js');

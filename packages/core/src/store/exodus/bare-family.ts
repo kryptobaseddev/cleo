@@ -195,26 +195,88 @@ async function buildFreshProjectStore(path: string): Promise<string> {
 const TASK_DELETION_ACTIONS: readonly string[] = ['task_deleted'];
 
 /**
- * Bare tables whose rows record events, never mutable state (T15013): a row an
- * older copy of a live task holds here and the live store lacks is history the
- * live store never received, so it is copied. Every other bare table with a
- * `task_id` holds state the live task owns, which live wins.
+ * Bare tables keyed by `task_id` whose rows record events, never mutable state
+ * (T15013): a row of a live task here that the live store lacks is history the
+ * live store never received, so it is copied. Every other bare row a live task
+ * owns, through `task_id` or a foreign-key chain from such a row
+ * ({@link liveOwnedWhere}), is state the live task holds, and live wins.
  */
 const BARE_HISTORY_TABLES: ReadonlySet<string> = new Set([
   'task_commits',
   'task_work_history',
-  'task_acceptance_criteria_history',
-  'commits',
-  'commit_files',
-  'releases',
-  'release_commits',
   'release_changes',
-  'release_artifacts',
-  'brain_release_links',
+  'pr_tasks',
   'audit_log',
   'pipeline_manifest',
   'token_usage',
 ]);
+
+/** Foreign-key chains deeper than this are not followed (the bare family has 3). */
+const MAX_OWNERSHIP_DEPTH = 6;
+
+/**
+ * SQL condition: the row `alias` of `table` is owned by a live task (T15013),
+ * as the run found it before any row was judged (schema `orig`). A row is owned
+ * when its `task_id` names a task in `temp.strand_owner`, or a declared
+ * foreign key of it points at an owned row of a non-history parent table (a
+ * lifecycle stage of an owned pipeline, a binding of an owned criterion). A
+ * reference to a task by another column (`depends_on`, `parent_id`) is not
+ * ownership. `null` when no row of the table can be owned.
+ *
+ * @param db - The strands connection, with `orig` attached.
+ * @param table - The table, as named in `orig`.
+ * @param alias - The alias its row has in the enclosing query.
+ * @param ancestors - Tables already on this chain (cycle guard).
+ */
+function liveOwnedWhere(
+  db: DatabaseSync,
+  table: string,
+  alias: string,
+  ancestors: ReadonlySet<string> = new Set(),
+): string | null {
+  if (!hasTable(db, 'orig', table)) return null;
+  const info = db.prepare(`PRAGMA orig.table_info(${ident(table)})`).all() as Array<{
+    name: string;
+    pk: number;
+  }>;
+  const parts: string[] = [];
+  if (info.some((c) => c.name === 'task_id')) {
+    parts.push(`${alias}."task_id" IN (SELECT id FROM temp.strand_owner)`);
+  }
+  if (ancestors.size < MAX_OWNERSHIP_DEPTH) {
+    const fks = db.prepare(`PRAGMA orig.foreign_key_list(${ident(table)})`).all() as Array<{
+      id: number;
+      table: string;
+      from: string;
+      to: string | null;
+    }>;
+    const chain = new Set([...ancestors, table]);
+    for (const id of [...new Set(fks.map((f) => f.id))]) {
+      const cols = fks.filter((f) => f.id === id);
+      const parent = cols[0]?.table ?? '';
+      if (parent === 'tasks' || chain.has(parent) || BARE_HISTORY_TABLES.has(parent)) continue;
+      const parentAlias = `o${chain.size}`;
+      const inner = liveOwnedWhere(db, parent, parentAlias, chain);
+      if (inner === null) continue;
+      const parentPk = (
+        db.prepare(`PRAGMA orig.table_info(${ident(parent)})`).all() as Array<{
+          name: string;
+          pk: number;
+        }>
+      )
+        .filter((c) => c.pk > 0)
+        .sort((a, b) => a.pk - b.pk)
+        .map((c) => c.name);
+      const to = cols.map((c, i) => c.to ?? parentPk[i] ?? 'id');
+      parts.push(
+        `(${cols.map((c) => `${alias}.${ident(c.from)}`).join(', ')}) IN (SELECT ${to
+          .map((c) => `${parentAlias}.${ident(c)}`)
+          .join(', ')} FROM orig.${ident(parent)} AS ${parentAlias} WHERE ${inner})`,
+      );
+    }
+  }
+  return parts.length === 0 ? null : parts.map((p) => `(${p})`).join(' OR ');
+}
 
 /** Result of {@link bareStrandSource}. */
 export interface BareStrandSource {
@@ -378,15 +440,19 @@ export async function bareStrandSource(
       : [];
   // Everything not listed as skipped, renumbered (T13333).
   const accountingPath = join(outDir, 'cleo-bare-strands-accounting.db');
+  // The rows as found, before any is judged: ownership is decided on them (T15013).
+  const originalPath = join(outDir, 'cleo-bare-strands-original.db');
   const skipped: SupersededStoreConflict[] = [];
   const snap = openCleoDbSnapshot(path, { readOnly: false, applyPragmas: false });
   let kept = 0;
   try {
     const db = snap.db;
     db.exec(`VACUUM INTO '${accountingPath.replace(/'/g, "''")}'`);
+    db.exec(`VACUUM INTO '${originalPath.replace(/'/g, "''")}'`);
     db.exec('PRAGMA foreign_keys=OFF');
     db.exec(`ATTACH DATABASE '${liveStorePath.replace(/'/g, "''")}' AS live`);
     db.exec(`ATTACH DATABASE '${accountingPath.replace(/'/g, "''")}' AS acct`);
+    db.exec(`ATTACH DATABASE '${originalPath.replace(/'/g, "''")}' AS orig`);
     db.exec('CREATE TEMP TABLE strand_shadowed (id TEXT PRIMARY KEY)');
     db.exec('CREATE TEMP TABLE strand_deleted (id TEXT PRIMARY KEY)');
     const addShadowed = db.prepare('INSERT OR IGNORE INTO temp.strand_shadowed VALUES (?)');
@@ -530,21 +596,27 @@ export async function bareStrandSource(
       );
     }
 
-    // 2b. Live wins for an older copy (T15013): a bare task the live store
-    //    holds under its id (not a different task shadowing it) is the same
-    //    task, so its mutable state the live store lacks was removed live and
-    //    is never copied back. Append-only history of it still copies.
+    // 2b. Live wins (T15013): a task the live store holds under its id (not a
+    //    different task shadowing it), with or without a bare tasks row, owns
+    //    its state there, so a bare row of its state the live store lacks was
+    //    removed live and is never copied back, nor is any row hanging off it
+    //    by a foreign key. Append-only history of it still copies.
     db.exec(
-      'CREATE TEMP TABLE strand_older AS SELECT id FROM temp.strand_tasks ' +
-        'WHERE id IN (SELECT id FROM live.tasks_tasks) AND id NOT IN (SELECT id FROM temp.strand_shadowed)',
+      'CREATE TEMP TABLE strand_owner (id TEXT PRIMARY KEY); ' +
+        'INSERT OR IGNORE INTO temp.strand_owner SELECT id FROM live.tasks_tasks ' +
+        'WHERE id NOT IN (SELECT id FROM temp.strand_shadowed)',
     );
     for (const bare of present()) {
       if (bare === 'tasks' || BARE_HISTORY_TABLES.has(bare)) continue;
+      const owned = liveOwnedWhere(db, bare, 's');
+      if (owned === null) continue;
       const cols = db.prepare(`PRAGMA main.table_info(${ident(bare)})`).all() as Array<{
         name: string;
       }>;
-      if (!cols.some((c) => c.name === 'task_id')) continue;
-      drop(bare, 'task_id', 'task_id IN (SELECT id FROM temp.strand_older)', 'older-copy-skipped');
+      const idColumn = cols.some((c) => c.name === 'task_id')
+        ? 'task_id'
+        : firstKeyColumn(db, bare);
+      drop(bare, idColumn, owned, 'older-copy-skipped');
     }
 
     // 3. A reference to a task neither side holds would dangle. Repeated to a
@@ -581,6 +653,7 @@ export async function bareStrandSource(
       if (n === 0) db.exec(`DROP TABLE main.${ident(bare)}`);
       kept += n;
     }
+    db.exec('DETACH DATABASE orig');
     db.exec('DETACH DATABASE acct');
     db.exec('DETACH DATABASE live');
   } finally {

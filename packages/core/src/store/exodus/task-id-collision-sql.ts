@@ -37,7 +37,9 @@
  *
  * A different title alone is the same task edited since the cutover. The
  * same title with a legacy creation time AT OR AFTER the live one is an older
- * copy of the live task (T15013): a copy is never older than its original,
+ * copy of the live task (T15013), when both creation times parse (otherwise
+ * the row stays `undecided`, reported and never copied): a copy is never
+ * older than its original,
  * while a reused id belongs to a live task created after the legacy one, so
  * a generic title shared by a reused id stays a collision. Live wins for the
  * copy, which is never recovered under a new id. On 2026-12-17 a bare-strands
@@ -68,7 +70,10 @@ export function taskIdCollisionsSql(legacyTasks: string): string {
                 THEN 'undecided' ELSE 'collision' END AS decision
       FROM ${legacyTasks} s
       JOIN main.tasks_tasks t ON t.id = s.id
-     WHERE NOT (t.title IS s.title AND julianday(s.created_at) >= julianday(t.created_at))
+     WHERE NOT (t.title IS s.title
+                AND julianday(s.created_at) IS NOT NULL
+                AND julianday(t.created_at) IS NOT NULL
+                AND julianday(s.created_at) >= julianday(t.created_at))
        AND CASE WHEN julianday(s.created_at) IS NULL OR julianday(t.created_at) IS NULL
                 THEN t.created_at IS NOT s.created_at
                 ELSE julianday(t.created_at) <> julianday(s.created_at) END
