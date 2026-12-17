@@ -1201,14 +1201,17 @@ export async function checkAgentMbxHost(
  * Whether this signed-in host's AgentMBX is linked to its Cleo Nexus account
  * (T15015): the AgentMBX account (`cloud.account`) and the Nexus presence
  * link. Read-only and local (no Nexus request). `ok` when there is nothing to
- * link (not signed in, device credentials off, no agentmbx); a `warning` with
- * the repair `cleo doctor --fix` otherwise.
+ * link (not signed in, no agentmbx); a `warning` with the repair
+ * `cleo doctor --fix` otherwise, which the CLI `doctor --fix` runs (the link
+ * itself is not on the `admin.health` repair path: it needs the Nexus client).
  *
  * @returns the `agentmbx_link` check
  * @task T15015
  */
 export async function checkAgentMbxLink(): Promise<DoctorCheck> {
-  const { readAgentMbxLinkStatus } = await import('../cloud/nexus-agentmbx-link.js');
+  const { readAgentMbxLinkStatus, AGENTMBX_LINK_FIX } = await import(
+    '../cloud/agentmbx-link-status.js'
+  );
   const s = await readAgentMbxLinkStatus();
   if (s === null) {
     return {
@@ -1230,7 +1233,7 @@ export async function checkAgentMbxLink(): Promise<DoctorCheck> {
     status: 'warning',
     message: s.warning.message,
     details: { apiUrl: s.apiUrl, account: s.account, presence: s.presence },
-    fix: 'cleo doctor --fix',
+    fix: AGENTMBX_LINK_FIX,
   };
 }
 
@@ -1564,7 +1567,7 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(await checkGoalRuntime(projectRoot));
   // T14980: the host's one AgentMBX install and its doctor report (read-only).
   checks.push(await checkAgentMbxHost());
-  // T15015: a signed-in host's AgentMBX account and Nexus presence link (+ --fix links).
+  // T15015: a signed-in host's AgentMBX account and Nexus presence link (CLI --fix links).
   checks.push(await checkAgentMbxLink());
 
   // Contributor project channel check (ADR-029)
@@ -1894,23 +1897,6 @@ export async function runDoctorFixes(projectRoot: string): Promise<FixResult[]> 
     },
     caamp_marker_integrity: () => repairCaampMarkers(projectRoot),
     agents_md_hub: () => repairCaampMarkers(projectRoot),
-    // T15015: link a signed-in host's AgentMBX (account, then Nexus presence); no browser.
-    agentmbx_link: async () => {
-      const { ensureAgentMbxLinked } = await import('../cloud/nexus-agentmbx-link.js');
-      const r = await ensureAgentMbxLinked();
-      const presence = r.presence?.state ?? 'not tried';
-      const linked = r.state === 'linked' && presence === 'linked';
-      const why = [r.reason, r.presence?.reason].filter((x): x is string => !!x).join('; ');
-      return {
-        check: 'agentmbx_link',
-        action: linked
-          ? 'fixed'
-          : r.state === 'failed' || r.presence?.state === 'failed'
-            ? 'failed'
-            : 'skipped',
-        message: `AgentMBX account ${r.state}, Nexus presence ${presence}${why ? `: ${why}` : ''}`,
-      };
-    },
   };
 
   for (const check of failedChecks) {

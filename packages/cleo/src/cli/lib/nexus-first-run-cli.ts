@@ -254,6 +254,35 @@ export function agentMbxLinkWarnings(r: NexusAgentMbxLinkResult | null): string[
   return lines;
 }
 
+/**
+ * `cleo doctor --fix` for the AgentMBX link (T15015): when a signed-in host's
+ * AgentMBX is not linked, link it (account, then Nexus presence) and print
+ * the outcome or each remaining warning with its repair on stderr, so the one
+ * stdout envelope stays the doctor's. Does nothing when there is nothing to
+ * link. Never throws.
+ */
+export async function runAgentMbxDoctorFix(): Promise<void> {
+  try {
+    const { readAgentMbxLinkStatus } = await import(
+      /* webpackIgnore: true */ '@cleocode/core/cloud/agentmbx-link-status.js'
+    );
+    const status = await readAgentMbxLinkStatus();
+    if (status?.warning == null) return;
+    const { ensureAgentMbxLinked } = await import(
+      /* webpackIgnore: true */ '@cleocode/core/cloud/nexus-agentmbx-link.js'
+    );
+    process.stderr.write('Linking AgentMBX to this account...\n');
+    const lines = agentMbxLinkWarnings(await ensureAgentMbxLinked({ apiUrl: status.apiUrl }));
+    if (lines.length === 0)
+      process.stderr.write('AgentMBX is linked to this Cleo Nexus account.\n');
+    for (const line of lines) process.stderr.write(line);
+  } catch (err) {
+    process.stderr.write(
+      `warning: AgentMBX link not attempted: ${terminalSafe(err instanceof Error ? err.message : String(err))} (W_AGENTMBX_LINK)\n`,
+    );
+  }
+}
+
 /** The AgentMBX sentence of the human summary; `''` when nothing was tried. */
 export function agentMbxLinkSummary(r: NexusAgentMbxLinkResult | null): string {
   if (r === null) return '';

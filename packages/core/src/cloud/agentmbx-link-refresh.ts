@@ -21,7 +21,7 @@ import { mkdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { getCleoHome } from '../paths.js';
-import { AGENTMBX_LINK_REFRESH_INTERVAL_MS } from './nexus-agentmbx-link.js';
+import { AGENTMBX_LINK_REFRESH_INTERVAL_MS } from './agentmbx-link-status.js';
 
 const WORKER_SPECIFIER = '@cleocode/core/cloud/agentmbx-link-refresh-entry.js';
 

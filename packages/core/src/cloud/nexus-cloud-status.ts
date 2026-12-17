@@ -1028,8 +1028,8 @@ export async function getNexusCloudStatus(
     local.nexusDeviceId = conn.device.deviceId;
     local.profile = conn.device.unseal().current?.profile ?? null;
     // T15015: a signed-in host whose AgentMBX is not linked says so, with the repair.
-    const agentMbx = import('./nexus-agentmbx-link.js')
-      .then((m) => m.readAgentMbxLinkStatus({ apiUrl, deviceStore: devices }))
+    const agentMbx = import('./agentmbx-link-status.js')
+      .then((m) => m.readAgentMbxLinkStatus({ apiUrl, signedIn: true }))
       .catch(() => null);
     const remote = await remoteStatus(conn, projectId, replicaId, opts.now, warnings);
     const agentMbxWarning = (await agentMbx)?.warning;

@@ -718,6 +718,8 @@ export const doctorCommand = defineCommand({
         progress.complete('Coherence check complete');
       } else if (args.fix) {
         progress.step(4, 'Applying fixes');
+        // T15015: link a signed-in host's AgentMBX (stderr only; the envelope below is the report).
+        await (await import('../lib/nexus-first-run-cli.js')).runAgentMbxDoctorFix();
         await dispatchFromCli(
           'mutate',
           'admin',

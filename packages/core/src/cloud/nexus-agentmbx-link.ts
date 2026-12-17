@@ -23,7 +23,7 @@
  *
  * {@link ensureAgentMbxLinked} repairs a signed-in host whose AgentMBX was
  * never linked (a sign-in from before T14917): it runs on `cleo login`,
- * `cleo doctor --fix` and, at most once per {@link AGENTMBX_LINK_REFRESH_INTERVAL_MS},
+ * `cleo doctor --fix` and, at most once an hour (`AGENTMBX_LINK_REFRESH_INTERVAL_MS`),
  * in a detached child of any `cleo` call (`agentmbx-link-refresh.ts`). It
  * does two steps, each skipped when already done:
  *
@@ -45,32 +45,28 @@
  *    yet: the step is skipped with a warning until it is deployed.
  *
  * Every skipped or failed step carries its reason and the repair
- * {@link AGENTMBX_LINK_FIX}; `cleo cloud status` and `cleo doctor` show it.
+ * {@link AGENTMBX_LINK_FIX}; `cleo cloud status` and `cleo doctor` show it
+ * (`agentmbx-link-status.ts`, a light module the doctor report can load).
  *
  * @task T14917
  * @task T15015
  */
 
-import type {
-  CloudWarning,
-  NexusAgentMbxLinkResult,
-  NexusAgentMbxPresenceResult,
-} from '@cleocode/contracts';
+import type { NexusAgentMbxLinkResult, NexusAgentMbxPresenceResult } from '@cleocode/contracts';
 import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
 import { z } from 'zod';
 import {
   linkAgentMbxFromCleo,
   linkAgentMbxNexus,
-  type MbxAccountState,
   type MbxRunner,
   readAgentMbxAccountState,
   readAgentMbxHostJwk,
   readAgentMbxNexusStatus,
 } from '../orchestrate/agentmbx.js';
+import { AGENTMBX_LINK_FIX } from './agentmbx-link-status.js';
 import { type FetchLike, Http, NexusError } from './http.js';
 import { NexusAccountError, resolveNexusApiUrl } from './nexus-auth.js';
-import { nexusOriginKey } from './nexus-credentials.js';
-import { isNexusDeviceEnabled, NexusDeviceStore, UnreadableNexusDevice } from './nexus-device.js';
+import { isNexusDeviceEnabled } from './nexus-device.js';
 import { ensureNexusDeviceCredential, type NexusDeviceFlowOptions } from './nexus-enrol.js';
 
 /** The Nexus endpoint that issues a device assertion for another audience. */
@@ -84,15 +80,6 @@ export const NEXUS_IDENTITY_ASSERTION_TIMEOUT_MS = 15_000;
 
 /** The Nexus endpoint that creates a host enrolment with the device credential (T15015). */
 export const NEXUS_HOST_ENROLMENTS_PATH = '/v1/host/enrolments';
-
-/** The repair every skipped or failed AgentMBX link step names. */
-export const AGENTMBX_LINK_FIX = 'cleo doctor --fix';
-
-/** The `cleo cloud status` warning while a signed-in host's AgentMBX is not linked. */
-export const W_AGENTMBX_NOT_LINKED = 'W_AGENTMBX_NOT_LINKED';
-
-/** How often a `cleo` call may start the background link (one hour). */
-export const AGENTMBX_LINK_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 
 /** Options for {@link linkAgentMbxAfterLogin} and {@link ensureAgentMbxLinked}. */
 export interface NexusAgentMbxLinkOptions extends NexusDeviceFlowOptions {
@@ -333,82 +320,5 @@ export async function ensureAgentMbxLinked(
     return withFix({ ...accountResult, presence });
   } catch (err) {
     return withFix(outcome('failed', describeNexusFailure(err)));
-  }
-}
-
-/** What {@link readAgentMbxLinkStatus} found on a signed-in host with agentmbx. */
-export interface AgentMbxLinkStatus {
-  /** The Nexus API origin checked. */
-  apiUrl: string;
-  /** `cloud.account` of agentmbx, or `unknown` when it could not be read. */
-  account: MbxAccountState | 'unknown';
-  /** Whether agentmbx publishes presence to this origin, or `unknown`. */
-  presence: 'linked' | 'unlinked' | 'unknown';
-  /** The warning to show, with its repair; `null` when both are linked. */
-  warning: CloudWarning | null;
-}
-
-/** Options for {@link readAgentMbxLinkStatus}. */
-export interface AgentMbxLinkStatusOptions {
-  /** API URL; default `$CLEO_NEXUS_API_URL` or production. */
-  apiUrl?: string;
-  /** Device store; default `<cleoHome>/nexus-device.json`. */
-  deviceStore?: NexusDeviceStore;
-  /** The agentmbx process runner (tests). */
-  runner?: MbxRunner;
-}
-
-/**
- * The AgentMBX link state of this host, read locally (no Nexus request): for
- * `cleo cloud status` and `cleo doctor`. Read-only.
- *
- * @param opts - API URL, device store and runner overrides.
- * @returns The state, or `null` when there is nothing to link (device
- *   credentials off, not signed in to the origin, agentmbx not installed);
- *   never throws.
- * @task T15015
- */
-export async function readAgentMbxLinkStatus(
-  opts: AgentMbxLinkStatusOptions = {},
-): Promise<AgentMbxLinkStatus | null> {
-  try {
-    if (!isNexusDeviceEnabled()) return null;
-    const apiUrl = resolveNexusApiUrl(opts.apiUrl);
-    const origin = nexusOriginKey(apiUrl);
-    const devices = await (opts.deviceStore ?? new NexusDeviceStore()).list();
-    const signedIn = devices.some(
-      (d) =>
-        !(d instanceof UnreadableNexusDevice) && d.origin === origin && d.currentBearer() !== null,
-    );
-    if (!signedIn) return null;
-    const [account, nexus] = await Promise.all([
-      readAgentMbxAccountState(opts.runner),
-      readAgentMbxNexusStatus(opts.runner),
-    ]);
-    if (!account.ok && account.missing) return null;
-    const accountState = account.ok ? account.value : 'unknown';
-    const presence = nexus.ok
-      ? nexus.value.linked && nexus.value.apiUrl === apiUrl
-        ? 'linked'
-        : 'unlinked'
-      : 'unknown';
-    if (accountState === 'linked' && presence === 'linked') {
-      return { apiUrl, account: accountState, presence, warning: null };
-    }
-    const parts = [
-      accountState === 'linked' ? null : `account ${accountState}`,
-      presence === 'linked' ? null : `Nexus presence ${presence}`,
-    ].filter((p): p is string => p !== null);
-    return {
-      apiUrl,
-      account: accountState,
-      presence,
-      warning: {
-        code: W_AGENTMBX_NOT_LINKED,
-        message: `AgentMBX on this host is not linked to the Cleo Nexus account at ${apiUrl} (${parts.join(', ')}); its agents do not show in the hub. Repair: ${AGENTMBX_LINK_FIX}`,
-      },
-    };
-  } catch {
-    return null;
   }
 }

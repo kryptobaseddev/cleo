@@ -371,7 +371,7 @@ describe('ensureAgentMbxLinked (T15015)', () => {
 describe('readAgentMbxLinkStatus (T15015)', () => {
   it('warns with the repair when a signed-in host is unlinked', async () => {
     const mbx = fakeHost({ account: 'unlinked', presence: { linked: false, apiUrl: null } });
-    const s = await readAgentMbxLinkStatus({ apiUrl: API, deviceStore: store, runner: mbx.runner });
+    const s = await readAgentMbxLinkStatus({ apiUrl: API, signedIn: true, runner: mbx.runner });
     expect(s?.account).toBe('unlinked');
     expect(s?.presence).toBe('unlinked');
     expect(s?.warning?.code).toBe(W_AGENTMBX_NOT_LINKED);
@@ -381,7 +381,7 @@ describe('readAgentMbxLinkStatus (T15015)', () => {
   it('has no warning when linked, and nothing to say without agentmbx or a sign-in', async () => {
     const linked = fakeHost({ account: 'linked', presence: { linked: true, apiUrl: API } });
     expect(
-      (await readAgentMbxLinkStatus({ apiUrl: API, deviceStore: store, runner: linked.runner }))
+      (await readAgentMbxLinkStatus({ apiUrl: API, signedIn: true, runner: linked.runner }))
         ?.warning,
     ).toBeNull();
     const missing = fakeHost({
@@ -390,12 +390,25 @@ describe('readAgentMbxLinkStatus (T15015)', () => {
       missing: true,
     });
     expect(
-      await readAgentMbxLinkStatus({ apiUrl: API, deviceStore: store, runner: missing.runner }),
+      await readAgentMbxLinkStatus({ apiUrl: API, signedIn: true, runner: missing.runner }),
     ).toBeNull();
-    const empty = new NexusDeviceStore(join(dir, 'other-device.json'));
+    // Signed in means the device store file exists.
     expect(
-      await readAgentMbxLinkStatus({ apiUrl: API, deviceStore: empty, runner: linked.runner }),
+      await readAgentMbxLinkStatus({
+        apiUrl: API,
+        deviceFile: join(dir, 'absent-device.json'),
+        runner: linked.runner,
+      }),
     ).toBeNull();
+    expect(
+      (
+        await readAgentMbxLinkStatus({
+          apiUrl: API,
+          deviceFile: join(dir, 'nexus-device.json'),
+          runner: linked.runner,
+        })
+      )?.account,
+    ).toBe('linked');
   });
 });
 
