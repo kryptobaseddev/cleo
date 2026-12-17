@@ -923,6 +923,12 @@ export interface GraphIndexFreshness {
   refreshCooldownUntil?: string;
   /** Whole days since {@link GraphIndexFreshness.lastIndexedAt}; `null` when never indexed. */
   ageDays?: number | null;
+  /**
+   * The `nexus.freshness.maxAgeDays` threshold, set only when
+   * {@link GraphIndexFreshness.ageDays} exceeds it; `status` is then `stale`
+   * whatever the file comparison found (T15043).
+   */
+  maxAgeDays?: number;
   /** Files recorded in the published generation's assessment. */
   fileCount: number;
   /** Modified, added and deleted source files. */
@@ -1021,6 +1027,8 @@ export interface NexusAnswerFreshness {
   refreshCooldownUntil: string | null;
   /** Whole days since the index was built. */
   ageDays: number | null;
+  /** Set when {@link NexusAnswerFreshness.ageDays} exceeds `nexus.freshness.maxAgeDays` (T15043). */
+  maxAgeDays?: number;
   /** When the index was built. */
   lastIndexedAt: string | null;
   /** Indexed files that no longer exist on disk; `null` when unassessed (T14021). */

@@ -22,7 +22,7 @@
 
 import { type SpawnSyncReturns, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { GraphIndexFileReport } from '@cleocode/contracts';
@@ -85,6 +85,21 @@ const DEFAULT_EXCLUDED_DIRS = new Set([
   'coverage',
   '.nyc_output',
 ]);
+
+/**
+ * Files that mark a directory as the root of a project (T15043).
+ *
+ * An untracked directory holding `.cleo`, or a `.gitignore` beside one of the
+ * manifests below, is a copy of a project (an old export, a build sandbox, a
+ * `cp -r` of the repository), not source of this one.
+ */
+const PROJECT_MANIFESTS = ['package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod'];
+
+/** Report reason for a skipped project copy (T15043). */
+const PROJECT_COPY_REASON = 'Untracked project copy requires explicit inclusion';
+
+/** Report reason for a symbolic link whose target does not exist. */
+const DANGLING_LINK_REASON = 'Dangling symbolic link';
 
 // ---------------------------------------------------------------------------
 // Scanned file type
@@ -296,6 +311,72 @@ function runGitCheckIgnore(
   });
 }
 
+/**
+ * Directories of `repoPath` that hold at least one git-tracked file, or `null`
+ * when `repoPath` is not inside a git work tree (or git cannot answer).
+ *
+ * @param repoPath - Repository to list; never inferred from cwd.
+ * @returns Repo-relative directories (forward slashes), `''` for the root.
+ */
+function trackedDirectories(repoPath: string): Set<string> | null {
+  const result = spawnSync('git', ['ls-files', '-z'], {
+    cwd: repoPath,
+    encoding: 'utf8',
+    timeout: GIT_PROBE_TIMEOUT_MS,
+    killSignal: 'SIGKILL',
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  if (result.error || result.status !== 0) return null;
+  const directories = new Set<string>(['']);
+  for (const file of result.stdout.split('\0')) {
+    for (let slash = file.lastIndexOf('/'); slash > 0; slash = file.lastIndexOf('/', slash - 1)) {
+      const directory = file.slice(0, slash);
+      if (directories.has(directory)) break;
+      directories.add(directory);
+    }
+  }
+  return directories;
+}
+
+/**
+ * Build the project-copy test both traversals share (T15043).
+ *
+ * A directory is a project copy when it holds `.cleo`, or a `.gitignore`
+ * beside a {@link PROJECT_MANIFESTS} file, and git tracks nothing under it.
+ * Outside a git work tree nothing can be proven tracked, so only the `.cleo`
+ * marker (another CLEO project) counts. Git is asked once, and only when a
+ * directory carries a marker.
+ *
+ * @param repoPath - Absolute repository root.
+ * @param includedRepositories - Nested repositories explicitly included; never judged.
+ * @returns A test taking the directory's repo-relative path and entry names.
+ */
+function projectCopyTest(
+  repoPath: string,
+  includedRepositories: readonly string[],
+): (relDir: string, names: ReadonlySet<string>) => boolean {
+  let tracked: Set<string> | null | undefined;
+  return (relDir, names) => {
+    // The root's git cannot see inside an included repository; it was asked for.
+    if (!relDir || includedRepositories.some((repo) => relDir.startsWith(`${repo}/`))) return false;
+    const cleoProject = names.has('.cleo');
+    const manifest = names.has('.gitignore') && PROJECT_MANIFESTS.some((name) => names.has(name));
+    if (!cleoProject && !manifest) return false;
+    if (tracked === undefined) tracked = trackedDirectories(repoPath);
+    if (tracked === null) return cleoProject;
+    return !tracked.has(relDir);
+  };
+}
+
+/** Entry names of a directory, or an empty set when it cannot be read. */
+function directoryNames(absolutePath: string): ReadonlySet<string> {
+  try {
+    return new Set(readdirSync(absolutePath));
+  } catch {
+    return new Set();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Core walker
 // ---------------------------------------------------------------------------
@@ -319,6 +400,7 @@ async function collectPathsByGlob(
   onFileReport: FileReportSink,
 ): Promise<string[]> {
   const relativePaths: string[] = [];
+  const isProjectCopy = projectCopyTest(repoPath, includedRepositories);
   for await (const entry of fs.glob('**/*', {
     cwd: repoPath,
     withFileTypes: true,
@@ -328,16 +410,24 @@ async function collectPathsByGlob(
       const nestedRepository =
         (candidate.isDirectory() || candidate.isSymbolicLink()) &&
         existsSync(path.join(absolutePath, '.git'));
+      const included = includedRepositories.includes(normalized);
+      const projectCopy =
+        !nestedRepository &&
+        !included &&
+        candidate.isDirectory() &&
+        !DEFAULT_EXCLUDED_DIRS.has(candidate.name) &&
+        isProjectCopy(normalized, directoryNames(absolutePath));
       const excluded =
-        DEFAULT_EXCLUDED_DIRS.has(candidate.name) ||
-        (nestedRepository && !includedRepositories.includes(normalized));
+        DEFAULT_EXCLUDED_DIRS.has(candidate.name) || (nestedRepository && !included) || projectCopy;
       if (excluded)
         onFileReport?.({
           path: normalized,
           status: 'excluded',
           reason: nestedRepository
             ? 'Nested repository requires explicit inclusion'
-            : 'Default excluded directory',
+            : projectCopy
+              ? PROJECT_COPY_REASON
+              : 'Default excluded directory',
         });
       return excluded;
     },
@@ -347,9 +437,16 @@ async function collectPathsByGlob(
     const normalised = relPath.replace(/\\/g, '/');
     // Native directory entries avoid a serial stat for every source; metadata
     // and content hashes are still captured by the bounded batches below.
-    const isDirectory = entry.isSymbolicLink()
-      ? (await fs.stat(path.join(repoPath, relPath))).isDirectory()
-      : entry.isDirectory();
+    let isDirectory = entry.isDirectory();
+    if (entry.isSymbolicLink()) {
+      // T15043: a dangling link is skipped, never a reason to abandon the scan.
+      const target = await fs.stat(path.join(repoPath, relPath)).catch(() => null);
+      if (!target) {
+        onFileReport?.({ path: normalised, status: 'excluded', reason: DANGLING_LINK_REASON });
+        continue;
+      }
+      isDirectory = target.isDirectory();
+    }
     if (!(await isExcluded(normalised, isDirectory))) {
       relativePaths.push(normalised);
     } else {
@@ -390,6 +487,7 @@ async function collectFilesInParallel(
   onFileReport: FileReportSink,
 ): Promise<string[]> {
   const found: string[] = [];
+  const isProjectCopy = projectCopyTest(repoPath, includedRepositories);
   const report = (relPath: string, reason: string): void =>
     onFileReport?.({ path: relPath, status: 'excluded', reason });
 
@@ -403,7 +501,11 @@ async function collectFilesInParallel(
   const visitLink = async (relPath: string): Promise<void> => {
     const absolutePath = path.join(repoPath, relPath);
     const target = await fs.stat(absolutePath).catch(() => null);
-    if (!target?.isDirectory()) return acceptFile(relPath);
+    if (!target) {
+      report(relPath, DANGLING_LINK_REASON);
+      return;
+    }
+    if (!target.isDirectory()) return acceptFile(relPath);
     if (existsSync(path.join(absolutePath, '.git')) && !includedRepositories.includes(relPath)) {
       report(relPath, 'Nested repository requires explicit inclusion');
       return;
@@ -430,6 +532,10 @@ async function collectFilesInParallel(
     const names = new Set(entries.map((entry) => entry.name));
     if (relDir && names.has('.git') && !includedRepositories.includes(relDir)) {
       report(relDir, 'Nested repository requires explicit inclusion');
+      return;
+    }
+    if (relDir && !includedRepositories.includes(relDir) && isProjectCopy(relDir, names)) {
+      report(relDir, PROJECT_COPY_REASON);
       return;
     }
     await primeIgnoreFiles(relDir, names);
