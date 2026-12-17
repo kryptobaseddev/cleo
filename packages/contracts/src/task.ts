@@ -1147,6 +1147,18 @@ export interface Task {
    */
   waitingOn?: TaskWaitingOn | null;
 
+  /**
+   * The party or condition that ends the wait (T14997), e.g. `kimi-dev replies`.
+   * @defaultValue undefined
+   */
+  waitingFor?: string | null;
+
+  /**
+   * When to look at the wait again, ISO-8601 (T14997).
+   * @defaultValue undefined
+   */
+  waitingUntil?: string | null;
+
   /** ID of the parent task. `null` for root-level tasks. @defaultValue undefined */
   parentId?: string | null;
 

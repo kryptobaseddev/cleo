@@ -288,6 +288,8 @@ export const doctorCommand = defineCommand({
     'goal-runtime': doctorGoalRuntimeCommand,
     // T14980 — the host's one AgentMBX install + agentmbx doctor --json (read-only)
     agentmbx: async () => (await import('./doctor-agentmbx.js')).doctorAgentMbxCommand,
+    // T14995 — branch, worktree and PR task bindings: drift report + dry-run repair (--apply)
+    bindings: async () => (await import('./doctor-bindings.js')).doctorBindingsCommand,
     'heavy-command-hook': doctorHeavyCommandHookCommand,
     hooks: doctorHooksCommand,
     // T12353 · T12716 — tracked .cleo/project.json / project-id vs project-info.json (+ --resolve migrate / re-key)

@@ -773,3 +773,89 @@ describe('Git-native installation and recovery (T13349)', () => {
     );
   });
 });
+
+describe('task binding hooks (T14995)', () => {
+  let repo: string;
+  const env = {
+    ...process.env,
+    CLEO_BIN: path.join(os.tmpdir(), 'no-cleo-here'),
+    CLEO_NEXUS_AUTO_REINDEX: 'off',
+    CLEO_SESSION_ID: 'ses_hook',
+  };
+  const git = (...args: string[]): string =>
+    execFileSync('git', args, { cwd: repo, env, encoding: 'utf-8' }).trim();
+  const hook = (name: string, ...args: string[]): void => {
+    execFileSync(posixShell(), [path.join(repo, '.git', 'hooks', name), ...args], {
+      cwd: repo,
+      env,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+  };
+  const commitMessage = (subject: string): string => {
+    const file = path.join(repo, '.git', 'MSG.test');
+    fs.writeFileSync(file, `${subject}\n`);
+    hook('commit-msg', file);
+    return fs.readFileSync(file, 'utf8');
+  };
+
+  beforeEach(async () => {
+    repo = gitInit(path.join(tmpRoot, 'bind'));
+    await installCleoHooks(repo, { templatesDir: REPO_TEMPLATES_DIR });
+    git('commit', '-q', '--allow-empty', '--no-verify', '-m', 'T1: root');
+  });
+
+  it('post-checkout binds a new task branch with its session, once', () => {
+    git('checkout', '-q', '-b', 'task/T42-thing');
+    hook('post-checkout', '0'.repeat(40), git('rev-parse', 'HEAD'), '1');
+    expect(git('config', '--get', 'branch.task/T42-thing.cleoTask')).toBe('T42');
+    expect(git('config', '--get', 'branch.task/T42-thing.cleoSession')).toBe('ses_hook');
+    git('config', 'branch.task/T42-thing.cleoTask', 'T7');
+    hook('post-checkout', '0'.repeat(40), git('rev-parse', 'HEAD'), '1');
+    expect(git('config', '--get', 'branch.task/T42-thing.cleoTask')).toBe('T7');
+  });
+
+  it('commit-msg writes the bound task as a Cleo-Task trailer, through a rename', () => {
+    git('checkout', '-q', '-b', 'task/T42-thing');
+    expect(commitMessage('feat(T42): x')).toMatch(/^Cleo-Task: T42$/m);
+    git('config', 'branch.task/T42-thing.cleoTask', 'T42');
+    git('branch', '-m', 'task/T42-thing', 'task/T43-other');
+    expect(commitMessage('feat(T43): y')).toMatch(/^Cleo-Task: T42$/m);
+  });
+
+  it('commit-msg adds no trailer on a branch with no task, and the binding once one is set', () => {
+    git('checkout', '-q', '-b', 'scratch');
+    expect(commitMessage('T1: z')).not.toMatch(/Cleo-Task:/);
+    git('config', 'branch.scratch.cleoTask', 'T8');
+    expect(commitMessage('T1: z')).toMatch(/^Cleo-Task: T8$/m);
+  });
+
+  it('binds a task id under any prefix, at checkout and on first commit (T14995)', () => {
+    git('checkout', '-q', '-b', 'docs/T60-verb-matrix');
+    hook('post-checkout', '0'.repeat(40), git('rev-parse', 'HEAD'), '1');
+    expect(git('config', '--get', 'branch.docs/T60-verb-matrix.cleoTask')).toBe('T60');
+    git('branch', 'T61-no-prefix');
+    git('symbolic-ref', 'HEAD', 'refs/heads/T61-no-prefix');
+    expect(commitMessage('docs(T61): x')).toMatch(/^Cleo-Task: T61$/m);
+    expect(git('config', '--get', 'branch.T61-no-prefix.cleoTask')).toBe('T61');
+    git('checkout', '-q', '-b', 'docs/no-task');
+    hook('post-checkout', '0'.repeat(40), git('rev-parse', 'HEAD'), '1');
+    expect(() => git('config', '--get', 'branch.docs/no-task.cleoTask')).toThrow();
+    expect(commitMessage('T1: z')).not.toMatch(/Cleo-Task:/);
+  });
+
+  it('commit-msg binds a branch made by plain git branch on its first commit (AC1)', () => {
+    git('branch', 'task/T50-plain');
+    git('symbolic-ref', 'HEAD', 'refs/heads/task/T50-plain'); // no post-checkout runs
+    expect(() => git('config', '--get', 'branch.task/T50-plain.cleoTask')).toThrow();
+    expect(commitMessage('feat(T50): first')).toMatch(/^Cleo-Task: T50$/m);
+    expect(git('config', '--get', 'branch.task/T50-plain.cleoTask')).toBe('T50');
+  });
+
+  it('a revert or fixup carries the trailer, unless it already has one (AC2)', () => {
+    git('checkout', '-q', '-b', 'task/T42-thing');
+    expect(commitMessage('Revert "feat(T42): x"')).toMatch(/^Cleo-Task: T42$/m);
+    const fixup = commitMessage('fixup! feat(T42): x\n\nCleo-Task: T9');
+    expect(fixup).toMatch(/^Cleo-Task: T9$/m);
+    expect(fixup).not.toMatch(/Cleo-Task: T42/);
+  });
+});

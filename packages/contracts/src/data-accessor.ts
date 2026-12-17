@@ -162,6 +162,8 @@ export interface TaskFieldUpdates {
   cancellationKind?: CancellationKind | null;
   replacedBy?: string | null;
   waitingOn?: TaskWaitingOn | null;
+  waitingFor?: string | null;
+  waitingUntil?: string | null;
   verificationJson?: string | null;
   createdBy?: string | null;
   modifiedBy?: string | null;

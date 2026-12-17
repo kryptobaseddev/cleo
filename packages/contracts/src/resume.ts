@@ -175,6 +175,75 @@ export interface ResumeClaim {
   live: boolean;
 }
 
+/**
+ * Where an intent line came from (T14997): what agents already write in their
+ * normal work, never a handoff written for its own sake.
+ *
+ * - `note`: the newest task note (`cleo update --note`).
+ * - `commit`: the subject of the task branch's head commit.
+ * - `pr`: the summary line of a linked PR's body.
+ * - `verdict`: the newest review verdict on a linked PR.
+ * - `ask`: the open owner question the task is parked on (`cleo ask`).
+ * - `decision`: the newest decision linked to the task (`cleo ask answer`, `cleo memory decision-store --linked-task`).
+ * - `mbx`: the newest AgentMBX message citing the task, when the caller holds a mailbox.
+ */
+export type ResumeIntentSource = 'note' | 'commit' | 'pr' | 'verdict' | 'ask' | 'decision' | 'mbx';
+
+/** One intent line: what the task's workers last said, and where (T14997). */
+export interface ResumeIntentEntry {
+  /** Where it was written. */
+  source: ResumeIntentSource;
+  /** When it was written (ISO-8601); null when the source records no time. */
+  at: string | null;
+  /** The line itself, at most 240 characters. */
+  text: string;
+  /** What to open for the rest: a commit sha, `#<pr>`, a decision, verdict or mbx message id. */
+  ref: string | null;
+}
+
+/** The latest intent of an in-flight task, drawn from normal work (T14997). */
+export interface ResumeIntent {
+  /** The newest entry over every source; null when no source said anything. */
+  latest: ResumeIntentEntry | null;
+  /** The newest entry of each source that said something, newest first. */
+  sources: ResumeIntentEntry[];
+}
+
+/**
+ * What an external wait ends on (T14997): its party and the trigger that ends
+ * it, stored on the task (`cleo update --waiting-on --waiting-for --waiting-until`).
+ */
+export interface ResumeWait {
+  /** Who or what the task waits on. */
+  on: TaskWaitingOn;
+  /** The party or condition that ends the wait (`kimi-dev replies`, `#3199 merged`); null when unset. */
+  for: string | null;
+  /** When to look again (ISO-8601); null when unset. */
+  until: string | null;
+  /** True when `until` has passed: the wait is due for a check. */
+  due: boolean;
+}
+
+/**
+ * A decision recorded against a task (T14997): an owner answer (`cleo ask answer`)
+ * or a decision stored with `cleo memory decision-store --linked-task`, including
+ * owner fences ("do not merge X until Y").
+ */
+export interface ResumeTaskDecision {
+  /** Decision id. */
+  id: string;
+  /** The decision. */
+  decision: string;
+  /** Why; null when none was recorded. */
+  rationale: string | null;
+  /** Who decided (`owner`, `agent`, ...); null when unrecorded. */
+  decidedBy: string | null;
+  /** Confirmation state (`proposed`, `accepted`, ...); null when unrecorded. */
+  state: string | null;
+  /** When it was recorded (ISO-8601). */
+  at: string;
+}
+
 /** One open task on the board. */
 export interface ResumeTask {
   /** Task id. */
@@ -203,6 +272,16 @@ export interface ResumeTask {
   ownerDecisionId: string | null;
   /** Its stored waiting-on value (owner, person, pr, lab, ci), when set (T14921). */
   waitingOn: TaskWaitingOn | null;
+  /** The structured wait with its trigger (T14997); null when the task waits on nothing. */
+  wait: ResumeWait | null;
+  /**
+   * The latest intent drawn from notes, commits, PR bodies, verdicts, asks,
+   * decisions and mbx threads (T14997); null for a task not in flight
+   * (ready or proposed with no branch, PR or wait).
+   */
+  intent: ResumeIntent | null;
+  /** Decisions linked to the task, newest first, at most 5 (T14997). */
+  decisions: ResumeTaskDecision[];
   /** The agent claim, when any. */
   claim: ResumeClaim | null;
   /** Newest gate evidence; null when none was recorded. */

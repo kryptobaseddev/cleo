@@ -183,6 +183,8 @@ it('covers every accepted update field at the canonical mapper boundary', () => 
     scope: 'unit',
     severity: 'P2',
     waitingOn: 'ci',
+    waitingFor: '#501 merged',
+    waitingUntil: '2026-12-17T09:00:00.000Z',
     reason: 'Approved correction',
     dependsWaiver: 'Independent repair',
     blockedBy: 'Awaiting service',

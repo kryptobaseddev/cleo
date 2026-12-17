@@ -739,6 +739,16 @@ async function provisionUnderLock(
     }
   }
 
+  // T14995: bind the branch to its task at creation (git config, kept across
+  // a rename); an existing binding to another task is kept for the doctor.
+  // Lazy: keeps the module out of the CLI startup graph (arch gate 39).
+  const { recordBranchBinding } = await import('./branch-binding.js');
+  const binding = recordBranchBinding(gitRoot, branch, taskId);
+  if (binding.previous !== null && binding.previous !== taskId)
+    process.stderr.write(
+      `[worktree] ${branch} stays bound to ${binding.previous}, not ${taskId}; see cleo doctor bindings\n`,
+    );
+
   const createdAt = new Date().toISOString();
 
   // T9226 — spawn-clone-exclude filter: hide files matching the exclude
