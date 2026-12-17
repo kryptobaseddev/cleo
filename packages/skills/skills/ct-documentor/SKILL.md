@@ -82,9 +82,12 @@ code blocks are the commands and whose `Schedule:` line says when to run them.
 same task is refused with `E_DOC_DUPLICATE`, naming the `cleo docs update`
 that changes the existing one. Before you hand off, run
 `cleo docs citations <file>` (or `--doc <slug>`, `--content <text>`) on the
-handoff or note: it flags a task id no task carries, a procedure placed in a
-task with no runbook ("the sweep query in T4012"), a `cleo docs fetch` slug no
-doc has, and a backticked path that does not exist, and exits 2 on any finding.
+handoff or note: it flags a task id no task carries, a claim that a procedure
+lives in a task with no runbook (run-it-in, lives-in, see-for and possessive
+phrasing only; history prose that merely names a task near a command is not a
+claim), a `cleo docs fetch` slug no doc has, and a backticked relative path
+found neither beside the citing file, up to its package root, nor in the
+repository, and exits 2 on any finding.
 
 `cleo docs doctor` (T13447) audits the docs store — dangling `local-file`
 pointers, docVersion skew vs the audit log, empty topics/related_tasks,

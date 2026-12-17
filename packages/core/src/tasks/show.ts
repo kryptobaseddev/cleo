@@ -368,14 +368,18 @@ export async function taskShowOperation(
 /**
  * Read the task's runbook (T15039) when one of its docs is a runbook. The
  * docs read model loads only then, so a plain show keeps its startup budget
- * (gate 39). A runbook that cannot be read is left out: the task is shown
- * either way, and its attachments still name the runbook doc.
+ * (gate 39). A runbook that cannot be read is left out and recorded as a
+ * `W_RUNBOOK_UNREADABLE` warning (focus records the same failure in its
+ * `sourceDiagnostics.runbook`): the task is shown either way, and its
+ * attachments still name the runbook doc.
  *
  * @param projectRoot - Absolute path to the project root.
  * @param taskId - The task being shown.
  * @param attachments - The task's attachments.
+ * @returns The runbook, or `null` when the task has none or it could not be read.
+ * @task T15039
  */
-async function readShowRunbook(
+export async function readShowRunbook(
   projectRoot: string,
   taskId: string,
   attachments: readonly TaskShowAttachmentEntry[],
@@ -384,7 +388,15 @@ async function readShowRunbook(
   try {
     const { readTaskRunbook } = await import('../docs/runbook.js');
     return await readTaskRunbook(projectRoot, taskId);
-  } catch {
+  } catch (error) {
+    const { pushWarning } = await import('../output.js');
+    pushWarning({
+      // @sync-invariant none:input-shape an advisory note on a read; it refuses nothing
+      code: 'W_RUNBOOK_UNREADABLE',
+      message:
+        `${taskId} has a runbook doc that could not be read (${error instanceof Error ? error.message : String(error)}); ` +
+        'it is left out of this show. Its attachments list names it; cleo docs fetch <slug> --content reads it.',
+    });
     return null;
   }
 }

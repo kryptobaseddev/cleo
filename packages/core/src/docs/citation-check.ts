@@ -9,10 +9,15 @@
  *
  * - `task` — a task id (`T####`) no task, live or archived, carries;
  * - `runbook` — a procedure (query, command, script, schedule, sweep, …) the
- *   text places in a task (`… in T4012`, `T4012's query`) whose task carries
- *   no runbook doc;
+ *   text CLAIMS lives in a task whose task carries no runbook doc. Only claim
+ *   phrasing counts: imperative (`run the sweep query in T4012`), locational
+ *   (`the query in T4012`, `the commands are in T4012`), a pointer
+ *   (`see T4012 for the command`) or a possessive (`T4012's query`). History
+ *   prose that merely mentions a procedure near a task id (`commands dispatched
+ *   to operations removed in T5615`, `T9775 CI lint script`) is not a claim;
  * - `doc` — a `cleo docs fetch <slug>` naming no doc;
- * - `path` — a backticked repository-relative file path that does not exist.
+ * - `path` — a backticked relative file path that exists neither beside the
+ *   citing file, nor under its package root, nor under the repository root.
  *
  * Read-only. State is derived, never authored (D11268): the store answers
  * whether the cited thing is there.
@@ -22,7 +27,7 @@
 
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   DocsCitationFinding,
@@ -42,25 +47,72 @@ export interface CitationLookups {
   taskHasRunbook(id: string): Promise<boolean>;
   /** Whether a doc has this slug. */
   docExists(slug: string): Promise<boolean>;
-  /** Whether this repository-relative path exists. */
+  /**
+   * Whether this relative path exists: beside the citing file, under its
+   * package root, or under the repository root (see {@link citationBaseDirs}).
+   */
   pathExists(path: string): boolean;
 }
 
 const TASK_RE = /\bT\d{3,}\b/g;
 const PROCEDURE =
   '(?:quer(?:y|ies)|commands?|scripts?|procedures?|runbooks?|schedules?|cron(?:\\s*jobs?)?|sweeps?|recipes?|playbooks?)';
-/** `<procedure> … in T####`: the procedure is said to live in the task. */
-const PROCEDURE_IN_TASK_RE = new RegExp(
-  `\\b${PROCEDURE}\\b[^.\\n]{0,60}?\\b(?:in|on|from|under|inside|at)\\s+['"\`]?(T\\d{3,})\\b`,
-  'gi',
-);
-/** `T####'s <procedure>` / `T#### <procedure>`. */
-const TASK_PROCEDURE_RE = new RegExp(
-  `\\b(T\\d{3,})(?:'s|’s)?\\s+(?:[\\w-]+\\s+){0,2}?${PROCEDURE}\\b`,
-  'gi',
-);
+/** Up to two modifier words between a determiner or verb and the procedure noun. */
+const MODIFIERS = '(?:[\\w-]+\\s+){0,2}?';
+/** An optional opening quote before a cited task id. */
+const QUOTE = '[\'"`]?';
+/** A cited task id (captured). */
+const TASK_ID = '(T\\d{3,})\\b';
+/** Where a procedure is said to live: `in T####`, `inside T####`, `under T####`. */
+const LIVES_IN =
+  '(?:(?:is|are|lives?|sits?|is\\s+kept|are\\s+kept|is\\s+stored|are\\s+stored)\\s+)?(?:in|inside|under)\\s+' +
+  QUOTE +
+  TASK_ID;
+/**
+ * Claims that a procedure lives in a task (T15039). Each captures the task id:
+ * - imperative: `run the sweep query in T4012`, `use the restart command from T4012`;
+ * - locational: `the query in T4012`, `the commands are in T4012`;
+ * - pointer: `see T4012 for the command`, `see T4012's runbook`;
+ * - possessive: `T4012's sweep query`.
+ * A procedure noun merely followed, later in the sentence, by a task id is not
+ * a claim, so history prose (`commands dispatched to operations removed in
+ * T5615`) does not match.
+ */
+const PROCEDURE_CLAIM_RES: readonly RegExp[] = [
+  new RegExp(
+    '\\b(?:run|re-?run|use|execute|apply|follow|invoke|restart|start)\\s+(?:the\\s+|its\\s+|that\\s+)?' +
+      MODIFIERS +
+      PROCEDURE +
+      '\\s+(?:in|inside|from|under)\\s+' +
+      QUOTE +
+      TASK_ID,
+    'gi',
+  ),
+  new RegExp(
+    '\\b(?:the|a|an|this|that|its|our)\\s+' + MODIFIERS + PROCEDURE + '\\s+' + LIVES_IN,
+    'gi',
+  ),
+  new RegExp(
+    '\\bsee\\s+' +
+      TASK_ID +
+      "(?:(?:'s|’s)\\s+" +
+      MODIFIERS +
+      PROCEDURE +
+      '\\b|\\s+for\\s+(?:the\\s+|its\\s+)?' +
+      MODIFIERS +
+      PROCEDURE +
+      '\\b)',
+    'gi',
+  ),
+  new RegExp("\\b(T\\d{3,})(?:'s|’s)\\s+" + MODIFIERS + PROCEDURE + '\\b', 'gi'),
+];
 const DOC_FETCH_RE = /\bcleo\s+docs\s+fetch\s+['"]?([a-z0-9][a-z0-9._-]*)/gi;
-const BACKTICK_PATH_RE = /`((?:\.{0,2}\/)?[\w@.-]+(?:\/[\w@.-]+)+\.[A-Za-z0-9]{1,8})`/g;
+/**
+ * A backticked relative file path. Absolute paths (machine-specific) and
+ * `@`-prefixed package specifiers or aliases (`@cleocode/cleo@2026.9.6`) are
+ * not repository paths and are skipped.
+ */
+const BACKTICK_PATH_RE = /`((?:\.{1,2}\/)?[\w.-][\w@.-]*(?:\/[\w@.-]+)+\.[A-Za-z0-9]{1,8})`/g;
 
 interface Citation {
   line: number;
@@ -83,8 +135,9 @@ function collectCitations(text: string): Citation[] {
       out.push({ line, kind, cited, text: raw.trim() });
     };
     for (const m of content.matchAll(TASK_RE)) add('task', m[0], m[0]);
-    for (const m of content.matchAll(PROCEDURE_IN_TASK_RE)) add('runbook', m[1] ?? '', m[0]);
-    for (const m of content.matchAll(TASK_PROCEDURE_RE)) add('runbook', m[1] ?? '', m[0]);
+    for (const re of PROCEDURE_CLAIM_RES) {
+      for (const m of content.matchAll(re)) add('runbook', m[1] ?? '', m[0]);
+    }
     for (const m of content.matchAll(DOC_FETCH_RE)) add('doc', m[1] ?? '', m[0]);
     for (const m of content.matchAll(BACKTICK_PATH_RE)) add('path', m[1] ?? '', m[0]);
   });
@@ -170,18 +223,65 @@ async function missOf(
     case 'path':
       return q.lookups.pathExists(c.cited)
         ? null
-        : { reason: `no file ${c.cited} in the repository`, fix: `git log --all -- ${c.cited}` };
+        : {
+            reason: `no file ${c.cited} beside the citing file, in its package or in the repository`,
+            fix: `git log --all -- ${c.cited}`,
+          };
   }
+}
+
+/** Nearest ancestor of `from` (inclusive) holding `marker`, not above `stop`. */
+function nearestWith(from: string, marker: string, stop: string | null): string | null {
+  let dir = from;
+  for (;;) {
+    if (existsSync(join(dir, marker))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir || dir === stop) return null;
+    dir = parent;
+  }
+}
+
+/**
+ * The directories a relative path cited in a file resolves against, in order
+ * (T15039): the citing file's directory (a skill's `references/*.md`), each
+ * ancestor up to its package root (a skill root, the nearest `package.json`,
+ * for package-relative paths), its repository root (the nearest `.git`), then
+ * the project root. Text with no
+ * file (a stored doc, inline text) resolves against the project root only.
+ *
+ * @param projectRoot - Absolute project root.
+ * @param citingFile - Absolute path of the file the text came from, if any.
+ * @returns Distinct absolute directories, most specific first.
+ * @task T15039
+ */
+export function citationBaseDirs(projectRoot: string, citingFile?: string): string[] {
+  if (citingFile === undefined) return [projectRoot];
+  const fileDir = dirname(resolve(citingFile));
+  const repoRoot = nearestWith(fileDir, '.git', null);
+  const packageRoot = nearestWith(fileDir, 'package.json', repoRoot);
+  const ancestors: string[] = [];
+  if (packageRoot !== null) {
+    for (let dir = fileDir; ; dir = dirname(dir)) {
+      ancestors.push(dir);
+      if (dir === packageRoot || dirname(dir) === dir) break;
+    }
+  }
+  return [...new Set([fileDir, ...ancestors, repoRoot, projectRoot])].filter(
+    (dir): dir is string => dir !== null,
+  );
 }
 
 /**
  * The real store and filesystem of a project.
  *
  * @param projectRoot - Absolute project root.
+ * @param citingFile - Absolute path of the file being linted, when the text is a file;
+ *                     relative paths then resolve per {@link citationBaseDirs}.
  * @returns Lookups backed by the task store, the docs read model and the checkout.
  * @task T15039
  */
-export function projectCitationLookups(projectRoot: string): CitationLookups {
+export function projectCitationLookups(projectRoot: string, citingFile?: string): CitationLookups {
+  const bases = citationBaseDirs(projectRoot, citingFile);
   let archived: Promise<Set<string>> | undefined;
   const archivedIds = async (): Promise<Set<string>> => {
     archived ??= getTaskAccessor(projectRoot)
@@ -203,7 +303,7 @@ export function projectCitationLookups(projectRoot: string): CitationLookups {
         model.close();
       }
     },
-    pathExists: (path) => existsSync(join(projectRoot, path)),
+    pathExists: (path) => bases.some((base) => existsSync(join(base, path))),
   };
 }
 
@@ -220,7 +320,7 @@ export interface CitationsSource {
 async function readSource(
   projectRoot: string,
   source: CitationsSource,
-): Promise<{ label: string; text: string }> {
+): Promise<{ label: string; text: string; path?: string }> {
   const given = [source.file, source.doc, source.content].filter((v) => v !== undefined);
   if (given.length !== 1) {
     throw new CleoError(
@@ -236,6 +336,7 @@ async function readSource(
     return {
       label: rel.startsWith('..') || isAbsolute(rel) ? path : rel,
       text: await readFile(path, 'utf8'),
+      path,
     };
   }
   const slug = source.doc ?? '';
@@ -258,7 +359,8 @@ async function readSource(
  *
  * @param projectRoot - Absolute project root.
  * @param source - Exactly one of `file`, `doc` or `content`.
- * @param lookups - Store and filesystem answers; defaults to the project's.
+ * @param lookups - Store and filesystem answers; defaults to the project's, with
+ *                  relative paths resolved against the linted file (see {@link citationBaseDirs}).
  * @returns The findings and what was checked.
  * @throws CleoError INVALID_INPUT unless exactly one source is given; NOT_FOUND for an unreadable doc.
  * @task T15039
@@ -266,10 +368,13 @@ async function readSource(
 export async function lintCitations(
   projectRoot: string,
   source: CitationsSource,
-  lookups: CitationLookups = projectCitationLookups(projectRoot),
+  lookups?: CitationLookups,
 ): Promise<DocsCitationsResult> {
-  const { label, text } = await readSource(projectRoot, source);
-  const { findings, checked } = await checkCitations(text, lookups);
+  const { label, text, path } = await readSource(projectRoot, source);
+  const { findings, checked } = await checkCitations(
+    text,
+    lookups ?? projectCitationLookups(projectRoot, path),
+  );
   const total = checked.task + checked.runbook + checked.doc + checked.path;
   return {
     source: label,
