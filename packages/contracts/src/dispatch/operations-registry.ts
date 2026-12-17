@@ -4567,6 +4567,12 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Progressive disclosure tier (0-2)',
       },
       {
+        name: 'leadMbx',
+        type: 'string',
+        required: false,
+        description: 'Verified AgentMBX mailbox for worker reports',
+      },
+      {
         name: 'baseRef',
         type: 'string',
         required: false,
