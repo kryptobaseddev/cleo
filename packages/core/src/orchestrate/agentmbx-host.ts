@@ -21,13 +21,7 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { type MbxRunner, mbxVersionAtLeast, resolveAgentMbxBin, runnerOf } from './agentmbx.js';
 
-/**
- * npm range of agentmbx that CLEO is tested against. CLEO adopts the host's
- * install in this range. `@cleocode/cleo` also declares agentmbx as a
- * regular dependency inside this range (from 0.5.69, which has no runtime
- * dependencies); that copy is a library only, since the binary CLEO runs is
- * the host's one install (a test keeps the dependency inside this range).
- */
+/** npm range of agentmbx CLEO is tested against; `@cleocode/cleo` depends on agentmbx inside it. */
 export const AGENTMBX_TESTED_RANGE = '^0.5.67';
 
 /** Lowest version in {@link AGENTMBX_TESTED_RANGE}: the first with `version --json` and `doctor --json` (T803, T804). */
