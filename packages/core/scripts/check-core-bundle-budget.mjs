@@ -50,8 +50,8 @@ const DIST_DIR = join(PKG_ROOT, 'dist');
 // ---------------------------------------------------------------------------
 
 /**
- * Uncompressed `dist/` tree budget, in MB. The published tarball is gzipped and
- * strips inlined sourcemap content, so the packed size is far below this; this
+ * Uncompressed `dist/` tree budget, in MB. The published tarball is gzipped, so
+ * the packed size is far below this; this
  * generous ceiling catches a runaway-bundle regression (e.g. a heavy npm dep
  * accidentally inlined) without false-failing on normal growth.
  *
@@ -134,8 +134,17 @@ const DIST_DIR = join(PKG_ROOT, 'dist');
  * the .js.map files: they point at ../src/*.ts, which the package files list does not
  * ship, so they resolve nothing for an npm consumer (the same reason T14339 dropped the
  * declaration maps). That changes stack traces in the monorepo, so it is a separate task.
+ *
+ * Lowered 47 MB -> 41 MB (T15004, owner decision D11269: shrink, never raise). Core no
+ * longer emits .js.map files: esbuild `sourcemap: false` in build.mjs (Waves 5 and 7.5)
+ * and `sourceMap: false` in packages/core/tsconfig.json (the Wave 7 `tsc -b` re-emit).
+ * They pointed at ../src/*.ts, which the published `files` list does not ship, and no
+ * consumer read them: nothing runs core with `--enable-source-maps`, vitest runs the
+ * sources, and no script or test opens a core .js.map. Main measured 46.90 MB (5211
+ * files) at df36ca4a3 before the change, about 14 MB of it .js.map, so the tree
+ * should measure about 33 MB; the usual 8 MB of headroom is kept.
  */
-export const MAX_CORE_DIST_MB = 47;
+export const MAX_CORE_DIST_MB = 41;
 
 /** The uncompressed dist budget expressed in bytes. */
 export const MAX_CORE_DIST_BYTES = MAX_CORE_DIST_MB * 1024 * 1024;
