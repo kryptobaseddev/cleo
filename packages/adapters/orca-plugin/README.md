@@ -166,7 +166,7 @@ is not part of the `@cleocode/adapters` npm package.
 ```sh
 pnpm exec tsc -b packages/adapters/orca-plugin             # type-checks every file; also part of the root `tsc -b`
 pnpm biome check packages/adapters/orca-plugin/src         # lint and format, as CI runs it
-pnpm exec vitest run packages/adapters/src/__tests__/orca-plugin.test.ts packages/adapters/src/__tests__/orca-plugin-v2.test.ts packages/adapters/src/__tests__/orca-plugin-panel.test.ts
+pnpm exec vitest run packages/adapters/src/__tests__/orca-plugin.test.ts packages/adapters/src/__tests__/orca-plugin-actions.test.ts packages/adapters/src/__tests__/orca-plugin-panel.test.ts
 orca plugin validate packages/adapters/orca-plugin --json
 orca plugin check packages/adapters/orca-plugin --json     # renders every scenario in src/panel.check.ts
 ```
@@ -180,7 +180,7 @@ CI has no Orca, so the plugin is built to be checked without it:
 - **Tests.** Three vitest files in `packages/adapters/src/__tests__/`, which CI runs:
   - `orca-plugin.test.ts`: the CLI runner against real subprocesses, the workspace policy, the
     envelope mapping, the manifest and the read handlers.
-  - `orca-plugin-v2.test.ts`: the write and summary argv, the read cache, settings, follow
+  - `orca-plugin-actions.test.ts`: the write and summary argv, the read cache, settings, follow
     focus, task actions, portfolio, agents and the launch claim, the focus watcher behind the
     status bar and notifications, and command confirmation.
   - `orca-plugin-panel.test.ts`: the panel state (follow focus, confirmed writes, tabs), and the

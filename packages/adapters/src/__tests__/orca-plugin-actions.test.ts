@@ -1,7 +1,7 @@
 /**
- * T14451 — the CLEO Orca plugin v2 worker modules, run in CI.
+ * T14451 — the CLEO Orca plugin worker modules, run in CI.
  *
- * Covers what v2 added without an Orca import: the write and summary argv
+ * Covers the worker features without an Orca import: the write and summary argv
  * builders, the dash and wave mapping, the read cache, the settings, the
  * focused selection, the task action handler, the portfolio join, the agent
  * handlers with the launch hook's task env, and the focus watcher behind the
@@ -91,13 +91,13 @@ function dash(current: { id: string; status: string } | null, extra: object = {}
     summary: { pending: 3, active: 1, blocked: 1, done: 7 },
     taskWork: {
       currentTask: current?.id ?? null,
-      task: current ? { id: current.id, title: 'Ship v2', status: current.status } : null,
+      task: current ? { id: current.id, title: 'Ship the plugin', status: current.status } : null,
     },
     ...extra,
   };
 }
 
-describe('v2 argv builders', () => {
+describe('argv builders', () => {
   it('builds the summary, wave and portfolio reads', () => {
     expect(dashArgv()).toEqual(['dash', '--blocked-limit', '20', '--no-hygiene']);
     expect(wavesArgv('T14451')).toEqual(['deps', 'waves', 'T14451']);
@@ -139,7 +139,7 @@ describe('v2 argv builders', () => {
   });
 });
 
-describe('v2 view mapping', () => {
+describe('view mapping', () => {
   it('reads status counts and refuses a partial summary', () => {
     expect(toStatusCounts({ pending: 2, active: 1, blocked: 0, done: 4 })).toEqual({
       pending: 2,
@@ -158,7 +158,7 @@ describe('v2 view mapping', () => {
         { id: 'T1', status: 'active' },
         {
           blockedTasks: { tasks: [{ id: 'T2', title: 'Wait', status: 'blocked' }] },
-          highPriority: { tasks: [{ id: 'T1', title: 'Ship v2', status: 'active' }] },
+          highPriority: { tasks: [{ id: 'T1', title: 'Ship the plugin', status: 'active' }] },
           recentCompletions: [{ id: 'T3', title: 'Done', status: 'done' }, { title: 'no id' }],
         },
       ),
@@ -647,7 +647,7 @@ describe('focus watcher and status bar', () => {
     counts: { pending: 3, active: 1, blocked: 1, done: 7, open: 5 },
     current: {
       id: 'T1',
-      title: 'Ship v2',
+      title: 'Ship the plugin',
       status,
       type: 'task',
       priority: null,
@@ -664,7 +664,7 @@ describe('focus watcher and status bar', () => {
 
   it('shows the current task, a warning tone when it is blocked, and clips to the host limit', () => {
     const shown = statusPatch({ selection: chosen, summary: summary('active'), reason: null });
-    expect(shown).toMatchObject({ text: 'T1 Ship v2', tone: 'accent' });
+    expect(shown).toMatchObject({ text: 'T1 Ship the plugin', tone: 'accent' });
     expect(shown.tooltip).toMatch(/5 open · 1 active · 1 blocked/);
     expect(statusPatch({ selection: chosen, summary: summary('blocked'), reason: null }).tone).toBe(
       'warning',
@@ -740,7 +740,10 @@ describe('focus watcher and status bar', () => {
     expect(notices).toEqual([]);
     await watcher.poll();
     expect(runs).toEqual(['/work/app', '/work/app']);
-    expect(patches.map((patch) => patch.text)).toEqual(['T1 Ship v2', 'T1 Ship v2']);
+    expect(patches.map((patch) => patch.text)).toEqual([
+      'T1 Ship the plugin',
+      'T1 Ship the plugin',
+    ]);
     expect(notices).toEqual(['CLEO T1: active → done']);
     expect(changes()).toBe(1);
   });

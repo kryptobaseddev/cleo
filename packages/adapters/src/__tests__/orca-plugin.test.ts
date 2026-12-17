@@ -432,7 +432,7 @@ describe('plugin manifest', () => {
     ),
   );
 
-  it('asks Orca only for the capabilities v2 uses, under the 1.4.276 floor', () => {
+  it('asks Orca only for the capabilities the plugin uses, under the 1.4.276 floor', () => {
     expect(manifest.manifestVersion).toBe(2);
     expect(manifest.version).toBe('0.2.0');
     expect(manifest.execution).toBe('trusted-worker');
