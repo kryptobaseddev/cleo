@@ -6,9 +6,18 @@
  * @task T14998
  */
 
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { ResumeMergeQueue, ResumePr } from '@cleocode/contracts';
-import { describe, expect, it } from 'vitest';
-import { deriveMergeOrder, type MigrationSource, readPrMigrations } from '../resume-merge-order.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  deriveMergeOrder,
+  ghMigrationSource,
+  type MigrationSource,
+  type PrFile,
+  readPrMigrations,
+} from '../resume-merge-order.js';
 
 const DIR = 'drizzle';
 const T0708 = Date.UTC(2026, 11, 16, 7, 8);
@@ -20,7 +29,7 @@ type Entry = { idx: number; when: number; tag: string; id: string; prevId: strin
 const M0708: Entry = { idx: 708, when: T0708, tag: '0708_base', id: 'id-0708', prevId: 'id-0707' };
 
 /** A repository whose refs each hold a drizzle journal and snapshots. */
-function repo(refs: Record<string, Entry[]>, files: Record<number, string[]>): MigrationSource {
+function repo(refs: Record<string, Entry[]>, files: Record<number, PrFile[]>): MigrationSource {
   return {
     prFiles: async () => new Map(Object.entries(files).map(([n, p]) => [Number(n), p])),
     async fileAt(ref, path) {
@@ -41,11 +50,11 @@ function repo(refs: Record<string, Entry[]>, files: Record<number, string[]>): M
 }
 
 /** The paths a PR adding `entry` changes. */
-function paths(entry: Entry): string[] {
+function paths(entry: Entry): PrFile[] {
   return [
-    `${DIR}/meta/_journal.json`,
-    `${DIR}/meta/0${entry.idx}_snapshot.json`,
-    `${DIR}/${entry.tag}.sql`,
+    { path: `${DIR}/meta/_journal.json`, change: 'modified' },
+    { path: `${DIR}/meta/0${entry.idx}_snapshot.json`, change: 'added' },
+    { path: `${DIR}/${entry.tag}.sql`, change: 'added' },
   ];
 }
 
@@ -61,7 +70,7 @@ function pr(number: number, tasks: string[] = []): ResumePr {
 }
 
 /** Read the PRs' migrations and derive the order, as cleo resume does. */
-async function order(refs: Record<string, Entry[]>, files: Record<number, string[]>) {
+async function order(refs: Record<string, Entry[]>, files: Record<number, PrFile[]>) {
   const prs = Object.keys(files).map((n) => pr(Number(n)));
   const read = await readPrMigrations(prs, 'main', repo(refs, files));
   const queue: ResumeMergeQueue = {
@@ -148,11 +157,16 @@ describe('migration-chain PRs (T14998)', () => {
   it('reads migration folders named by timestamp', async () => {
     const dir = 'packages/core/migrations/drizzle-tasks';
     const source: MigrationSource = {
-      prFiles: async () => new Map([[7, [`${dir}/20261216071000_t1-x/migration.sql`]]]),
-      fileAt: async () => null,
+      prFiles: async () =>
+        new Map([[7, [{ path: `${dir}/20261216071000_t1-x/migration.sql`, change: 'added' }]]]),
+      // CLEO's layout has no snapshot.json: nothing is probed for one.
+      fileAt: async (_ref, path) => {
+        throw new Error(`unexpected probe of ${path}`);
+      },
       listDir: async () => ['20261215090000_t0-y', 'README.md'],
     };
     const read = await readPrMigrations([pr(7)], 'main', source);
+    expect(read.unread).toEqual(new Map());
     expect(read.byPr.get(7)).toEqual([
       {
         directory: dir,
@@ -193,5 +207,123 @@ describe('PRs without migrations (T14998)', () => {
       { pr: 2, taskId: 'T1', dependsOn: 'T9', reason: 'no open PR delivers T9' },
       { pr: 6, taskId: null, dependsOn: null, reason: 'the PR body names no task' },
     ]);
+  });
+});
+
+describe('review fixes on #3204 (T14998)', () => {
+  const dir = 'packages/core/migrations/drizzle-tasks';
+
+  it('counts only added migrations; edits and deletes of released ones are reported apart', async () => {
+    const source: MigrationSource = {
+      prFiles: async () =>
+        new Map<number, PrFile[]>([
+          [
+            8,
+            [
+              { path: `${dir}/20261101000000_old/migration.sql`, change: 'modified' },
+              { path: `${dir}/20261102000000_gone/migration.sql`, change: 'deleted' },
+              { path: `${DIR}/0005_x.sql`, change: 'modified' },
+            ],
+          ],
+          [9, [{ path: `${dir}/20261216071000_t1-x/migration.sql`, change: 'added' }]],
+        ]),
+      fileAt: async () => null,
+      listDir: async () => ['20261215090000_t0-y'],
+    };
+    const read = await readPrMigrations([pr(8), pr(9)], 'main', source);
+    expect(read.byPr.has(8)).toBe(false);
+    expect(read.edits.get(8)).toEqual([
+      {
+        directory: dir,
+        tag: '20261101000000_old',
+        path: `${dir}/20261101000000_old/migration.sql`,
+        change: 'modified',
+      },
+      {
+        directory: dir,
+        tag: '20261102000000_gone',
+        path: `${dir}/20261102000000_gone/migration.sql`,
+        change: 'deleted',
+      },
+      { directory: DIR, tag: '0005_x', path: `${DIR}/0005_x.sql`, change: 'modified' },
+    ]);
+    const result = deriveMergeOrder(
+      {
+        available: true,
+        prs: [pr(8), { ...pr(9), migrations: read.byPr.get(9) ?? [] }],
+        migrationTips: read.tips,
+      },
+      new Map(),
+    );
+    expect(result.migrations.map((s) => [s.pr, s.rechain])).toEqual([[9, false]]);
+  });
+
+  it('isolates a PR whose reads fail; the others are still read', async () => {
+    const m0709: Entry = { idx: 709, when: T0709, tag: '0709_a', id: 'id-0709', prevId: 'id-0708' };
+    const good = repo(
+      { main: [M0708], 'head-1': [M0708, m0709] },
+      { 1: paths(m0709), 2: paths(m0709) },
+    );
+    const source: MigrationSource = {
+      ...good,
+      async fileAt(ref, path) {
+        if (ref === 'head-2') throw new Error('gh api: HTTP 502 Bad Gateway');
+        return good.fileAt(ref, path);
+      },
+    };
+    const read = await readPrMigrations([pr(1), pr(2)], 'main', source);
+    expect(read.byPr.get(1)?.map((m) => m.tag)).toEqual(['0709_a']);
+    expect(read.byPr.has(2)).toBe(false);
+    expect(read.unread.get(2)).toContain('HTTP 502');
+    expect(read.unread.has(1)).toBe(false);
+  });
+});
+
+describe('ghMigrationSource (T14998)', () => {
+  let bin: string | null = null;
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    if (bin) await rm(bin, { recursive: true, force: true });
+    bin = null;
+  });
+
+  it('reads change types from gh pr list and treats a missing directory as empty', async () => {
+    bin = await mkdtemp(join(tmpdir(), 'cleo-t14998-gh-'));
+    const list = JSON.stringify([
+      {
+        number: 5,
+        files: [
+          { path: 'd/20261216071000_x/migration.sql', changeType: 'ADDED', additions: 3 },
+          { path: 'd/20261101000000_y/migration.sql', changeType: 'MODIFIED', additions: 1 },
+        ],
+      },
+    ]);
+    await writeFile(
+      join(bin, 'gh'),
+      `#!/bin/sh
+case "$*" in
+  "pr list"*) printf '%s' '${list}' ;;
+  *contents/missing*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  *contents/d?ref=main*) printf 'a\\nb\\n' ;;
+  *) exit 1 ;;
+esac
+`,
+    );
+    await chmod(join(bin, 'gh'), 0o755);
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    const source = await ghMigrationSource(bin);
+    expect(await source.prFiles()).toEqual(
+      new Map([
+        [
+          5,
+          [
+            { path: 'd/20261216071000_x/migration.sql', change: 'added' },
+            { path: 'd/20261101000000_y/migration.sql', change: 'modified' },
+          ],
+        ],
+      ]),
+    );
+    expect(await source.listDir('main', 'missing')).toEqual([]);
+    expect(await source.listDir('main', 'd')).toEqual(['a', 'b']);
   });
 });

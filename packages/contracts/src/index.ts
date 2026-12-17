@@ -2536,6 +2536,7 @@ export type {
   ResumeMergeOrder,
   ResumeMergeQueue,
   ResumeMergeStep,
+  ResumeMigrationEdit,
   ResumeMigrationSlot,
   ResumeMigrationTip,
   ResumeOwnerItem,

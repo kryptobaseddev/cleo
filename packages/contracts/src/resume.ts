@@ -148,6 +148,10 @@ export interface ResumePr {
   tasks: string[];
   /** Migrations the PR adds (T14998). */
   migrations?: ResumePrMigration[];
+  /** Released migrations the PR edits or deletes; never counted as slots (gate 36 forbids them). */
+  migrationEdits?: ResumeMigrationEdit[];
+  /** Why this PR's migrations could not be read; the other PRs are still read (T14998). */
+  migrationsUnread?: string;
 }
 
 /** One migration an open PR adds, read from its diff (T14998). */
@@ -162,6 +166,18 @@ export interface ResumePrMigration {
   id: string | null;
   /** Snapshot `prevId`: the migration it chains onto. */
   prevId: string | null;
+}
+
+/** A released migration an open PR edits or deletes (T14998). */
+export interface ResumeMigrationEdit {
+  /** The migrations folder. */
+  directory: string;
+  /** The migration's tag or folder name. */
+  tag: string;
+  /** The changed path. */
+  path: string;
+  /** GitHub change type, lower case (`modified`, `deleted`, `renamed`, ...). */
+  change: string;
 }
 
 /** The newest migration on the default branch in one migrations folder (T14998). */
@@ -323,7 +339,7 @@ export interface ResumeMergeQueue {
   prs: ResumePr[];
   /** The default branch's newest migration in each folder an open PR adds to (T14998). */
   migrationTips?: ResumeMigrationTip[];
-  /** Why the PRs' migrations could not be read; the order then has no migration slots (T14998). */
+  /** Why no PR's migrations could be read (the PR list or default branch failed); per-PR failures are on each PR (T14998). */
   migrationsUnread?: string;
   /** The derived merge order (T14998). */
   order?: ResumeMergeOrder;

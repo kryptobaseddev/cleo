@@ -598,7 +598,12 @@ export async function readMergeQueue(
   }));
   // T14998: the migrations each PR adds, read from its diff, for the derived merge order.
   const { ghMigrationSource, readPrMigrations } = await import('./resume-merge-order.js');
-  let migrations: PrMigrationReadout = { byPr: new Map(), tips: [] };
+  let migrations: PrMigrationReadout = {
+    byPr: new Map(),
+    edits: new Map(),
+    unread: new Map(),
+    tips: [],
+  };
   let migrationsUnread: string | undefined;
   try {
     migrations = await readPrMigrations(
@@ -614,7 +619,14 @@ export async function readMergeQueue(
     ...(result.main ? { main: result.main } : {}),
     prs: prs.map((pr) => {
       const added = migrations.byPr.get(pr.number);
-      return added ? { ...pr, migrations: added } : pr;
+      const edited = migrations.edits.get(pr.number);
+      const unread = migrations.unread.get(pr.number);
+      return {
+        ...pr,
+        ...(added ? { migrations: added } : {}),
+        ...(edited ? { migrationEdits: edited } : {}),
+        ...(unread ? { migrationsUnread: unread } : {}),
+      };
     }),
     ...(migrations.tips.length > 0 ? { migrationTips: migrations.tips } : {}),
     ...(migrationsUnread ? { migrationsUnread } : {}),

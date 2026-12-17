@@ -20,6 +20,7 @@ import type {
   ResumeMergeOrder,
   ResumeMergeQueue,
   ResumeMergeStep,
+  ResumeMigrationEdit,
   ResumeMigrationSlot,
   ResumeMigrationTip,
   ResumePr,
@@ -27,27 +28,40 @@ import type {
 } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
 
+/** One changed file of a PR, with GitHub's change type in lower case (`added`, `modified`, `deleted`, ...). */
+export interface PrFile {
+  /** Repository path. */
+  path: string;
+  /** GitHub `changeType`, lower case. */
+  change: string;
+}
+
 /** What the migration reader needs from the repository host. Tests inject fixtures. */
 export interface MigrationSource {
-  /** Changed file paths of each open PR, by PR number. */
-  prFiles(): Promise<Map<number, string[]>>;
+  /** Changed files of each open PR, by PR number. */
+  prFiles(): Promise<Map<number, PrFile[]>>;
   /** A file's text at a ref (sha or branch), or null when it does not exist there. */
   fileAt(ref: string, path: string): Promise<string | null>;
   /** Entry names of a directory at a ref; empty when it does not exist there. */
   listDir(ref: string, dir: string): Promise<string[]>;
 }
 
-/** Migrations each PR adds and the default branch's tip per folder. */
+/** Migrations each PR adds, the edits it makes to released ones, and the default branch's tips. */
 export interface PrMigrationReadout {
-  /** Migrations by PR number; PRs that add none are absent. */
+  /** Added migrations by PR number; PRs that add none are absent. */
   byPr: Map<number, ResumePrMigration[]>;
+  /** Edits and deletes of released migrations by PR number; never counted as slots. */
+  edits: Map<number, ResumeMigrationEdit[]>;
+  /** PRs whose migrations could not be read, with the reason; the others are still read. */
+  unread: Map<number, string>;
   /** The default branch's newest migration per folder the PRs add to. */
   tips: ResumeMigrationTip[];
 }
 
 const JOURNAL = /^(.+)\/meta\/_journal\.json$/;
-const SNAPSHOT = /^(.+)\/meta\/\d+_snapshot\.json$/;
-const FOLDER = /^(.+)\/(\d{14}_[^/]+)\/(?:migration\.sql|snapshot\.json)$/;
+const SNAPSHOT = /^(.+)\/meta\/(\d+)_snapshot\.json$/;
+const JOURNAL_SQL = /^(.+)\/(\d{4}_[^/]+)\.sql$/;
+const FOLDER = /^(.+)\/(\d{14}_[^/]+)\/(migration\.sql|snapshot\.json)$/;
 
 /** A drizzle journal entry. */
 interface JournalEntry {
@@ -98,14 +112,18 @@ function snapshotPath(dir: string, idx: number): string {
 }
 
 /**
- * Read the migrations each open PR adds, from its changed paths and the files
+ * Read the migrations each open PR adds, from its changed files and the files
  * at its head, and the default branch's newest migration in each folder.
+ * Only added files count as new migrations; an edit or delete of a released
+ * migration is reported in `edits` (gate 36 forbids it). Each PR is read on
+ * its own: one whose reads fail lands in `unread` with its reason, and a
+ * snapshot is read only when the PR's own files show that layout carries one.
  * Writes nothing.
  *
  * @param prs - Open PRs with their heads.
  * @param base - The default branch name.
  * @param source - Repository access.
- * @returns Migrations by PR and the tips.
+ * @returns Migrations, edits and unread PRs by PR, and the tips.
  */
 export async function readPrMigrations(
   prs: ReadonlyArray<Pick<ResumePr, 'number' | 'headSha'>>,
@@ -114,6 +132,8 @@ export async function readPrMigrations(
 ): Promise<PrMigrationReadout> {
   const files = await source.prFiles();
   const byPr = new Map<number, ResumePrMigration[]>();
+  const edits = new Map<number, ResumeMigrationEdit[]>();
+  const unread = new Map<number, string>();
   const tips = new Map<string, ResumeMigrationTip | null>();
   const baseJournal = new Map<string, JournalEntry[]>();
 
@@ -123,20 +143,28 @@ export async function readPrMigrations(
     return baseJournal.get(dir) ?? [];
   }
 
-  for (const pr of prs) {
-    const paths = files.get(pr.number) ?? [];
+  async function readOne(pr: Pick<ResumePr, 'number' | 'headSha'>): Promise<void> {
+    const changed = files.get(pr.number) ?? [];
+    const added = new Set(changed.filter((f) => f.change === 'added').map((f) => f.path));
     const out: ResumePrMigration[] = [];
+    const edited: ResumeMigrationEdit[] = [];
+
+    // Journal layout: new journal entries whose snapshot or SQL file the PR adds.
     const journalDirs = new Set(
-      paths
-        .flatMap((p) => [JOURNAL.exec(p)?.[1], SNAPSHOT.exec(p)?.[1]])
-        .filter((d): d is string => !!d),
+      [...added]
+        .flatMap((path) => [JOURNAL_SQL.exec(path)?.[1], SNAPSHOT.exec(path)?.[1]])
+        .filter((d): d is string => !!d && changed.some((f) => JOURNAL.exec(f.path)?.[1] === d)),
     );
     for (const dir of journalDirs) {
       const onBase = await journalAtBase(dir);
       const known = new Set(onBase.map((e) => e.tag));
       const head = journalEntries(await source.fileAt(pr.headSha, `${dir}/meta/_journal.json`));
       for (const entry of head.filter((e) => !known.has(e.tag))) {
-        const ids = snapshotIds(await source.fileAt(pr.headSha, snapshotPath(dir, entry.idx)));
+        const snap = snapshotPath(dir, entry.idx);
+        if (!added.has(snap) && !added.has(`${dir}/${entry.tag}.sql`)) continue;
+        const ids = added.has(snap)
+          ? snapshotIds(await source.fileAt(pr.headSha, snap))
+          : { id: null, prevId: null };
         out.push({
           directory: dir,
           tag: entry.tag,
@@ -159,20 +187,34 @@ export async function readPrMigrations(
         );
       }
     }
-    const folders = new Map<string, string>();
-    for (const p of paths) {
-      const m = FOLDER.exec(p);
-      if (m?.[1] && m[2]) folders.set(`${m[1]}/${m[2]}`, m[1]);
+
+    // Folder layout: a folder is new when the PR adds its migration.sql.
+    const folders = new Map<string, { dir: string; snapshot: boolean }>();
+    for (const f of changed) {
+      const m = FOLDER.exec(f.path);
+      if (!m?.[1] || !m[2]) continue;
+      const key = `${m[1]}/${m[2]}`;
+      if (f.change === 'added' && m[3] === 'migration.sql')
+        folders.set(key, { dir: m[1], snapshot: added.has(`${key}/snapshot.json`) });
     }
-    for (const [path, dir] of folders) {
+    for (const f of changed) {
+      const m = FOLDER.exec(f.path) ?? JOURNAL_SQL.exec(f.path);
+      if (!m?.[1] || !m[2] || f.change === 'added') continue;
+      if (folders.has(`${m[1]}/${m[2]}`)) continue;
+      edited.push({ directory: m[1], tag: m[2], path: f.path, change: f.change });
+    }
+    for (const [path, { dir, snapshot }] of folders) {
       const tag = path.slice(dir.length + 1);
-      const ids = snapshotIds(await source.fileAt(pr.headSha, `${path}/snapshot.json`));
+      const ids = snapshot
+        ? snapshotIds(await source.fileAt(pr.headSha, `${path}/snapshot.json`))
+        : { id: null, prevId: null };
       out.push({ directory: dir, tag, when: folderWhen(tag), ...ids });
       if (!tips.has(dir)) {
         const last = (await source.listDir(base, dir))
           .filter((name) => /^\d{14}_/.test(name))
           .sort()
           .at(-1);
+        // Only a layout that carries snapshots (this PR adds one) is probed for the tip's id.
         tips.set(
           dir,
           last
@@ -180,16 +222,29 @@ export async function readPrMigrations(
                 directory: dir,
                 tag: last,
                 when: folderWhen(last),
-                id: snapshotIds(await source.fileAt(base, `${dir}/${last}/snapshot.json`)).id,
+                id: snapshot
+                  ? snapshotIds(await source.fileAt(base, `${dir}/${last}/snapshot.json`)).id
+                  : null,
               }
             : null,
         );
       }
     }
     if (out.length > 0) byPr.set(pr.number, out);
+    if (edited.length > 0) edits.set(pr.number, edited);
+  }
+
+  for (const pr of prs) {
+    try {
+      await readOne(pr);
+    } catch (error) {
+      unread.set(pr.number, error instanceof Error ? error.message : String(error));
+    }
   }
   return {
     byPr,
+    edits,
+    unread,
     tips: [...tips.values()].filter((tip): tip is ResumeMigrationTip => tip !== null),
   };
 }
@@ -233,12 +288,15 @@ export async function ghMigrationSource(cwd: string): Promise<MigrationSource> {
       );
       const rows = JSON.parse(out) as Array<{
         number?: unknown;
-        files?: Array<{ path?: unknown }>;
+        files?: Array<{ path?: unknown; changeType?: unknown }>;
       }>;
       return new Map(
-        rows.map((row): [number, string[]] => [
+        rows.map((row): [number, PrFile[]] => [
           Number(row.number),
-          (row.files ?? []).map((f) => String(f.path ?? '')),
+          (row.files ?? []).map((f) => ({
+            path: String(f.path ?? ''),
+            change: String(f.changeType ?? '').toLowerCase(),
+          })),
         ]),
       );
     },
