@@ -1301,6 +1301,129 @@ export async function linkAgentMbxFromCleo(
   };
 }
 
+// ---- Silent AgentMBX link (T15015, owner D11271/D11275) ----
+// Contract agreed with agentmbx-lead (mbx 01MA1AAVTXJH5ZJT20JF68A1P5, agentmbx T827 / 0.5.71):
+// `agentmbx status --json --schema mbx.status/v2` reports `cloud.account` (null = not linked to an
+// account); `agentmbx nexus status --json` reports the Nexus presence link and this host's public
+// keys; `agentmbx nexus link --enrolment <id> --api-url <origin>` publishes presence under a Nexus
+// host enrolment (the API origin only, never a path).
+
+/** Whether this host's AgentMBX is linked to an account (`cloud.account` of `mbx.status/v2`). */
+export type MbxAccountState = 'linked' | 'unlinked';
+
+/**
+ * Whether this host's AgentMBX is linked to an AgentMBX cloud account, read
+ * from `agentmbx status --json --schema mbx.status/v2` (no lease needed). Read-only.
+ *
+ * @param runner - Process runner (default {@link runAgentMbx}; absent when `CLEO_AGENTMBX_DISABLE=1`).
+ * @returns `linked` or `unlinked`, or a warning (`missing` when agentmbx is not installed); never throws.
+ * @task T15015
+ */
+export async function readAgentMbxAccountState(
+  runner?: MbxRunner,
+): Promise<
+  { ok: true; value: MbxAccountState } | { ok: false; missing: boolean; warning: string }
+> {
+  const r = await runnerOf(runner)(['status', '--json', '--schema', 'mbx.status/v2'], {
+    timeoutMs: AGENTMBX_LOCAL_READ_TIMEOUT_MS,
+  });
+  if (r.missing) return { ok: false, missing: true, warning: 'agentmbx is not installed' };
+  const cloud = asRecord(asRecord(parseJson(r.stdout.trim()))?.['cloud']);
+  if (r.exitCode !== 0 || cloud === null || !('account' in cloud)) {
+    return {
+      ok: false,
+      missing: false,
+      warning: `agentmbx status --json gave no cloud account state (exit ${r.exitCode ?? 'killed'})`,
+    };
+  }
+  return { ok: true, value: cloud['account'] === null ? 'unlinked' : 'linked' };
+}
+
+/** This host's Nexus presence link and public keys (`agentmbx nexus status --json`). */
+export interface MbxNexusStatus {
+  /** Whether presence is published to Cleo Nexus under a host enrolment. */
+  linked: boolean;
+  /** The Nexus host enrolment id, when linked. */
+  enrolmentId: string | null;
+  /** The Nexus API origin presence goes to, when linked. */
+  apiUrl: string | null;
+  /** This host's AgentMBX name. */
+  hostName: string;
+  /** Ed25519 public key, base64url as agentmbx prints it. */
+  ed25519Pub: string;
+  /** X25519 public key, base64url as agentmbx prints it. */
+  x25519Pub: string;
+}
+
+/**
+ * This host's Nexus presence link and public keys (agentmbx >= 0.5.71). Read-only.
+ *
+ * @param runner - Process runner (default {@link runAgentMbx}; absent when `CLEO_AGENTMBX_DISABLE=1`).
+ * @returns The status, or a warning (`missing` when agentmbx is not installed); never throws.
+ * @task T15015
+ */
+export async function readAgentMbxNexusStatus(
+  runner?: MbxRunner,
+): Promise<{ ok: true; value: MbxNexusStatus } | { ok: false; missing: boolean; warning: string }> {
+  const r = await runnerOf(runner)(['nexus', 'status', '--json'], {
+    timeoutMs: AGENTMBX_LOCAL_READ_TIMEOUT_MS,
+  });
+  if (r.missing) return { ok: false, missing: true, warning: 'agentmbx is not installed' };
+  const s = asRecord(parseJson(r.stdout.trim()));
+  const hostName = str(s, 'host_name');
+  const ed25519Pub = str(s, 'ed25519_pub');
+  const x25519Pub = str(s, 'x25519_pub');
+  if (r.exitCode !== 0 || hostName === '' || !JWK_X.test(ed25519Pub) || !JWK_X.test(x25519Pub)) {
+    return {
+      ok: false,
+      missing: false,
+      warning: `agentmbx nexus status --json gave no host keys (exit ${r.exitCode ?? 'killed'}); agentmbx ${MBX_NEXUS_LINK_MIN_VERSION} or newer is needed`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      linked: s?.['linked'] === true,
+      enrolmentId: strOrNull(s, 'enrolment_id'),
+      apiUrl: strOrNull(s, 'api_url'),
+      hostName,
+      ed25519Pub,
+      x25519Pub,
+    },
+  };
+}
+
+/** Oldest agentmbx with `agentmbx nexus status|link` (T827). */
+export const MBX_NEXUS_LINK_MIN_VERSION = '0.5.71';
+
+/**
+ * Publish this host's presence to Cleo Nexus under a host enrolment
+ * (`agentmbx nexus link --enrolment <id> --api-url <origin>`). Nothing secret is passed.
+ *
+ * @param enrolmentId - The id `POST /v1/host/enrolments` returned.
+ * @param apiUrl - The Nexus API origin (no path).
+ * @param runner - Process runner (default {@link runAgentMbx}; absent when `CLEO_AGENTMBX_DISABLE=1`).
+ * @returns Linked, or why not; never throws.
+ * @task T15015
+ */
+export async function linkAgentMbxNexus(
+  enrolmentId: string,
+  apiUrl: string,
+  runner?: MbxRunner,
+): Promise<MbxOutcome<true>> {
+  const r = await runnerOf(runner)(
+    ['nexus', 'link', '--enrolment', enrolmentId, '--api-url', apiUrl],
+    { timeoutMs: AGENTMBX_CLEO_LOGIN_TIMEOUT_MS },
+  );
+  if (r.missing) return { ok: false, warning: 'agentmbx is not installed' };
+  if (r.exitCode === 0) return { ok: true, value: true };
+  const detail = (r.stderr.trim() || r.stdout.trim()).split('\n')[0] ?? '';
+  return {
+    ok: false,
+    warning: `agentmbx nexus link failed (exit ${r.exitCode ?? 'killed'})${detail ? `: ${detail}` : ''}`,
+  };
+}
+
 /** The label every fleet view carries, so nobody mistakes it for a row this host verified. */
 export const MBX_FLEET_SOURCE = 'owner cloud fleet view';
 

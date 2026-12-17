@@ -1198,6 +1198,43 @@ export async function checkAgentMbxHost(
 }
 
 /**
+ * Whether this signed-in host's AgentMBX is linked to its Cleo Nexus account
+ * (T15015): the AgentMBX account (`cloud.account`) and the Nexus presence
+ * link. Read-only and local (no Nexus request). `ok` when there is nothing to
+ * link (not signed in, device credentials off, no agentmbx); a `warning` with
+ * the repair `cleo doctor --fix` otherwise.
+ *
+ * @returns the `agentmbx_link` check
+ * @task T15015
+ */
+export async function checkAgentMbxLink(): Promise<DoctorCheck> {
+  const { readAgentMbxLinkStatus } = await import('../cloud/nexus-agentmbx-link.js');
+  const s = await readAgentMbxLinkStatus();
+  if (s === null) {
+    return {
+      check: 'agentmbx_link',
+      status: 'ok',
+      message: 'AgentMBX link: nothing to link (not signed in to Cleo Nexus, or no agentmbx)',
+    };
+  }
+  if (s.warning === null) {
+    return {
+      check: 'agentmbx_link',
+      status: 'ok',
+      message: `AgentMBX is linked to the Cleo Nexus account at ${s.apiUrl} (account and presence)`,
+      details: { apiUrl: s.apiUrl, account: s.account, presence: s.presence },
+    };
+  }
+  return {
+    check: 'agentmbx_link',
+    status: 'warning',
+    message: s.warning.message,
+    details: { apiUrl: s.apiUrl, account: s.account, presence: s.presence },
+    fix: 'cleo doctor --fix',
+  };
+}
+
+/**
  * Run adapter health checks for all discovered adapters and return doctor
  * check entries. Returns an empty array when no adapters are initialized
  * (adapters are optional — their absence is not an error).
@@ -1527,6 +1564,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(await checkGoalRuntime(projectRoot));
   // T14980: the host's one AgentMBX install and its doctor report (read-only).
   checks.push(await checkAgentMbxHost());
+  // T15015: a signed-in host's AgentMBX account and Nexus presence link (+ --fix links).
+  checks.push(await checkAgentMbxLink());
 
   // Contributor project channel check (ADR-029)
   checks.push(checkContributorChannel(projectRoot));
@@ -1855,6 +1894,23 @@ export async function runDoctorFixes(projectRoot: string): Promise<FixResult[]> 
     },
     caamp_marker_integrity: () => repairCaampMarkers(projectRoot),
     agents_md_hub: () => repairCaampMarkers(projectRoot),
+    // T15015: link a signed-in host's AgentMBX (account, then Nexus presence); no browser.
+    agentmbx_link: async () => {
+      const { ensureAgentMbxLinked } = await import('../cloud/nexus-agentmbx-link.js');
+      const r = await ensureAgentMbxLinked();
+      const presence = r.presence?.state ?? 'not tried';
+      const linked = r.state === 'linked' && presence === 'linked';
+      const why = [r.reason, r.presence?.reason].filter((x): x is string => !!x).join('; ');
+      return {
+        check: 'agentmbx_link',
+        action: linked
+          ? 'fixed'
+          : r.state === 'failed' || r.presence?.state === 'failed'
+            ? 'failed'
+            : 'skipped',
+        message: `AgentMBX account ${r.state}, Nexus presence ${presence}${why ? `: ${why}` : ''}`,
+      };
+    },
   };
 
   for (const check of failedChecks) {
