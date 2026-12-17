@@ -8,8 +8,10 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { checkAgentMbxHost } from '../../system/health.js';
-import type { MbxRunner, MbxRunResult } from '../agentmbx.js';
+import { type MbxRunner, type MbxRunResult, mbxVersionAtLeast } from '../agentmbx.js';
 import {
+  AGENTMBX_TESTED_CEILING,
+  AGENTMBX_TESTED_MIN,
   AGENTMBX_TESTED_RANGE,
   type AgentMbxInstallLocation,
   type AgentMbxLocateIo,
@@ -449,10 +451,18 @@ describe('cleo doctor agentmbx check', () => {
   });
 });
 
-describe('@cleocode/cleo package (AC4)', () => {
+describe('@cleocode/cleo package (AC1, AC4)', () => {
   const pkg = JSON.parse(
     readFileSync(fileURLToPath(new URL('../../../../cleo/package.json', import.meta.url)), 'utf8'),
-  ) as { scripts: Record<string, string> };
+  ) as { dependencies: Record<string, string>; scripts: Record<string, string> };
+
+  it('declares agentmbx as a regular dependency inside the tested range', () => {
+    const range = pkg.dependencies['agentmbx'] ?? '';
+    expect(range).toMatch(/^\^0\.5\.\d+$/);
+    const floor = range.slice(1);
+    expect(mbxVersionAtLeast(floor, AGENTMBX_TESTED_MIN)).toBe(true);
+    expect(mbxVersionAtLeast(floor, AGENTMBX_TESTED_CEILING)).toBe(false);
+  });
 
   it('has no uninstall hook that could touch the agentmbx store', () => {
     expect(Object.keys(pkg.scripts).filter((s) => /uninstall/.test(s))).toEqual([]);
