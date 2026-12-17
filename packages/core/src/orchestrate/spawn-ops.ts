@@ -775,7 +775,9 @@ export async function composeSpawnForTask(
       ...(options.verdictOnly ? { verdictOnly: true } : {}),
       worktreePath: options.worktreePath,
       worktreeBranch: options.worktreeBranch,
-      ...(leadMailbox ? { leadMailbox } : {}),
+      ...(leadMailbox
+        ? { leadMailbox, explicitLeadMailbox: options.leadMailbox !== undefined }
+        : {}),
       ...(options.workerMailbox && !options.verdictOnly
         ? { workerMailbox: options.workerMailbox }
         : {}),

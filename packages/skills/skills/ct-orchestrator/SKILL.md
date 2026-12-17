@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.34.0
+  version: 4.35.0
   tier: core
   install: harness
   covers:
@@ -275,6 +275,8 @@ To start a worker from its dependencies' work, `cleo orchestrate spawn T1586 --b
 A lane (project) runs at most 2 live agent sessions (`orchestrate.maxPerLane`), and every spawn queues while the 1-minute load average is above 36 (`orchestrate.loadQueueThreshold`) (T14805). A spawn that cannot start provisions nothing and exits 75 with `E_SPAWN_QUEUED`: the envelope names the sessions holding the lane, its place in the first-in-first-out queue and `retryAfterMs`; retry the same command and queued spawns start in the order they asked (a place unclaimed for 15 minutes drops out). If the lane queue itself cannot be locked within 5s (or read or written), the spawn is refused, never let through: exit 75 with `E_SPAWN_LANE_UNAVAILABLE`, `details.retryable: true`, `retryAfterMs` and the lock file; retry once the lock or file is readable again. `--override` does not help: it takes the same lane lock and queue file. A spawn that starts reports its lane under `data.lane` (holders, queue, load1, maxPerLane, loadQueueThreshold, overridden). `cleo orchestrate spawn T1586 --override --override-reason "<why, 10+ characters>"` bypasses both limits and writes the reason to `.cleo/audit/spawn-override.jsonl`. When a task completes (`cleo done`, a merge close or the merge train) its worker record, agent-session leases, queue place and worker process group are ended, once; a worker that completes its own task is never signalled.
 
 Every spawned worker is told, in its worktree preamble and spawn prompt, to run `cleo worktree publish` right after its first commit and after later ones, so its work reaches the remote; a task brief cannot turn that off. Only `cleo orchestrate spawn <taskId> --local-only --reason "<10+ characters>"` does, for a worker whose commits must stay local; it is refused without the reason and appends `.cleo/audit/spawn-local-only.jsonl`.
+
+Use `cleo orchestrate spawn-execute T1586 --lead-mbx cleocode-lead` to name the live lead mailbox in the worker prompt and Orca record, including tier 0 with `leadWorker.v1` off. An invalid or unheld explicit mailbox refuses launch. Omit the flag for configured routing.
 
 On a host with a Nexus presence enrolment (`CLEO_RPC_ENROLMENT_ID` and `CLEO_RPC_HOST_KEY_FILE`, the env of `cleo cloud listen --enrolment`), `cleo orchestrate spawn-execute` names the worker's mailbox `<task>-worker` (for example `t1586-worker`) in its prompt and posts it to the hub directory with the spawned harness and status `online`, signed with the host key; the listener's 60-second presence keeps it listed while the worker holds the mailbox. The post is best effort: without the env it makes no call, and a failure is logged with its reason and never fails the spawn (T14884).
 
