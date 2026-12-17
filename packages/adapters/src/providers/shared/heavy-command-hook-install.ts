@@ -1153,10 +1153,15 @@ function codexGlobalHooksCurrent(env: Readonly<Record<string, string | undefined
   );
 }
 
+/** Whether a JSON value is an object (not an array or a scalar). */
+function isHookConfigObject(value: HookJsonValue): value is HookConfigObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 /** A parsed JSON object as the surgical planner reads it. */
 function hookConfig(config: Record<string, unknown>): HookConfigObject {
   const value = hookJson(config);
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : {};
+  return isHookConfigObject(value) ? value : {};
 }
 
 /** CLEO's Codex hooks in a parsed project file: the edits that remove them, and those held. */
