@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.17.0
+version: 2.18.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.17.0
+  version: 2.18.0
   tier: core
   install: harness
   covers:
@@ -292,7 +292,6 @@ Append ONE entry via `cleo manifest append --entry '<json>'` (writes to pipeline
 - [ ] Output recorded with `cleo docs add` (slug in the return message)
 - [ ] Manifest entry appended (single line, valid JSON)
 - [ ] Task completed via `{{TASK_COMPLETE_CMD}}`
-- [ ] Session ended with summary note (if executor owns session)
 - [ ] Response is ONLY the summary message
 
 ---
@@ -402,11 +401,12 @@ cleo unclaim T1234 --unowned --offline-minutes 90   # one task, another threshol
 
 Task executor sessions support long-running work with a **72-hour timeout**. Sessions persist across Claude conversations, allowing work to resume seamlessly.
 
-**MUST** end sessions properly when completing work:
+Ending the session is optional (D11268): a crash or a skipped end loses
+nothing, and no handoff doc is written. Keep intent in normal work instead,
+which `cleo resume` shows per task:
 
 ```bash
-# After completing task work
-cleo session end --note "Task {{TASK_ID}} completed: {{summary}}"
+cleo update {{TASK_ID}} --note "<what next, why>"   # also: commits, PR body, verdicts, cleo ask
 ```
 
 ### Session Cleanup
@@ -428,8 +428,8 @@ cleo session gc --max-age 1
 
 | Practice | Rationale |
 |----------|-----------|
-| Always end sessions | Prevents accumulation, maintains clean state |
-| Use descriptive end notes | Provides context for future sessions |
+| Note intent on the task, not in an end note | `cleo resume` reads task notes, commits and PR bodies |
+| Record external waits on the task | `--waiting-on`/`--waiting-for`/`--waiting-until` show in `cleo resume` |
 | Check session status on startup | Resume existing session if applicable |
 | Report session issues | Blocked sessions need orchestrator attention |
 

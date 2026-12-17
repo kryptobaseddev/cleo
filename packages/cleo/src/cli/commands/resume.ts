@@ -62,6 +62,10 @@ export const resumeCommand = defineCommand({
       type: 'boolean',
       description: 'Skip the GitHub merge-queue read (offline)',
     },
+    'no-mbx': {
+      type: 'boolean',
+      description: 'Skip the AgentMBX thread read for task intent (T14997)',
+    },
   },
   async run({ args }) {
     const state = args.state as string | undefined;
@@ -96,6 +100,7 @@ export const resumeCommand = defineCommand({
           ...(cursor !== undefined ? { cursor } : {}),
           ...(gitCursor !== undefined ? { gitCursor } : {}),
           prs: !negatedFlag(args, 'prs'),
+          mbx: !negatedFlag(args, 'mbx'),
         }),
       );
     let served = limit;

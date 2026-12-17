@@ -232,6 +232,18 @@ export const updateCommand = defineCommand({
       type: 'string',
       description: 'What the task waits on (owner|person|pr|lab|ci; none clears it) (T14921)',
     },
+    /** The party or condition that ends the wait (T14997); shown by `cleo resume`. */
+    'waiting-for': {
+      type: 'string',
+      description:
+        'The party or condition that ends the wait, e.g. "kimi-dev replies" (needs --waiting-on; none clears it) (T14997)',
+    },
+    /** When to look at the wait again (T14997); shown as due by `cleo resume` once passed. */
+    'waiting-until': {
+      type: 'string',
+      description:
+        'When to look at the wait again, an ISO-8601 date (needs --waiting-on; none clears it) (T14997)',
+    },
     /**
      * Operator-supplied justification required to override the
      * acceptance-criteria immutability guard once a task has entered the
@@ -561,6 +573,8 @@ export const updateCommand = defineCommand({
     // T9073: severity — orthogonal to priority, valid for any role
     if (args.severity !== undefined) params['severity'] = args.severity;
     if (args['waiting-on'] !== undefined) params['waitingOn'] = args['waiting-on'];
+    if (args['waiting-for'] !== undefined) params['waitingFor'] = args['waiting-for'];
+    if (args['waiting-until'] !== undefined) params['waitingUntil'] = args['waiting-until'];
     // T1590: AC-immutability override reason — forwarded as `reason`.
     if (args.reason !== undefined) params['reason'] = args.reason;
 

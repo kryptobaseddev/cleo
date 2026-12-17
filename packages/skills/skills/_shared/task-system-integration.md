@@ -140,7 +140,7 @@ Sessions persist across Claude conversations and support long-running work.
 | Command | Purpose |
 |---------|---------|
 | `cleo session start --scope epic:{{EPIC_ID}} --name "..."` | Begin scoped session (`--name` is required) |
-| `cleo session end --note "summary"` | End session properly |
+| `cleo session end` | End session (optional: a crash or skipped end loses nothing; `cleo resume` recovers intent) |
 | `cleo session list` | Check existing sessions |
 | `cleo session resume <id>` | Resume previous session |
 | `cleo session gc` | Clean up ended/suspended sessions |
@@ -148,7 +148,7 @@ Sessions persist across Claude conversations and support long-running work.
 
 **Best Practices**:
 - **MUST** check `cleo session list` before starting new sessions
-- **SHOULD** end sessions properly with `cleo session end --note "summary"` to avoid accumulation
+- **MAY** end sessions with `cleo session end`; it is never required for recovery (D11268): `cleo resume` derives intent from task notes, commits, PR bodies, verdicts, asks and decisions, and `cleo session gc` clears stale sessions
 - **SHOULD** use `cleo session gc` periodically to clean up old ended/suspended sessions
 - **MAY** use `cleo session gc --max-age <days>` to end stale active sessions
 - Long-running sessions (multi-day work) are expected and supported

@@ -2165,7 +2165,9 @@
       "uid",
       "updated_at",
       "verification_json",
-      "waiting_on"
+      "waiting_for",
+      "waiting_on",
+      "waiting_until"
     ],
     "tasks_token_usage": [
       "confidence",
