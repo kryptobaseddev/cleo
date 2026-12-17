@@ -109,6 +109,10 @@ async function seedDoc(
         : {}),
     })
     .where(eq(attachments.id, meta.id));
+  // T14288: a doc's metadata is read through its identity; mirror the seeded
+  // row onto it, as every production metadata write does.
+  const { mirrorConduitDocMeta } = await import('../../store/conduit-doc-history.js');
+  await mirrorConduitDocMeta(projectDir, { rowId: meta.id });
   return meta.id;
 }
 
