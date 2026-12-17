@@ -17,6 +17,11 @@
       "import": "./dist/worktree-locate.js",
       "default": "./dist/worktree-locate.js"
     },
+    "./branch-binding.js": {
+      "types": "./dist/branch-binding.d.ts",
+      "import": "./dist/branch-binding.js",
+      "default": "./dist/branch-binding.js"
+    },
     "./worktree-pnpm.js": {
       "types": "./dist/worktree-pnpm.d.ts",
       "import": "./dist/worktree-pnpm.js",

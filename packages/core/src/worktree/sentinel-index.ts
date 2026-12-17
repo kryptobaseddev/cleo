@@ -79,22 +79,24 @@ export interface SentinelWorktreeEntry {
 }
 
 /**
- * The task a worktree branch names: `task/`, `feat/`, `fix/`, `test/` or
- * `chore/` then `T####`, optionally followed by `-<slug>` (the
- * `task/T####-<slug>` convention). One rule for `worktree list` and
- * `worktree adopt`, which used to disagree (T14165). `fix/` and `test/`
- * branches named no task before T14236, so they could never be classified.
+ * The task a branch names: its first word-bounded `T####` token, under any
+ * prefix or none (`task/T1-x`, `docs/T14969-cut`, `T5-x`, `me/wip-T7_y`). A
+ * token glued to letters or digits (`T12x`, `AT12`) names no task. One rule
+ * for `worktree list`, `worktree adopt` and `cleo doctor bindings` (T14165),
+ * and the managed post-checkout and commit-msg hooks use the same rule
+ * (T14995; before, only `task/`, `feat/`, `fix/`, `test/` and `chore/` counted).
  *
  * @param branch - Git branch name.
  * @returns The task ID, or null when the branch names none.
  * @example
  * ```ts
  * taskIdFromBranch('task/T14165-adopt-readback'); // 'T14165'
+ * taskIdFromBranch('docs/T14969-verb-matrix-cut'); // 'T14969'
  * taskIdFromBranch('main'); // null
  * ```
  */
 export function taskIdFromBranch(branch: string): string | null {
-  const match = branch.match(/^(?:task|feat|fix|test|chore)\/(T\d+)(?:-|$)/);
+  const match = branch.match(/(?:^|[^A-Za-z0-9])(T\d+)(?![A-Za-z0-9])/);
   return match ? (match[1] ?? null) : null;
 }
 
