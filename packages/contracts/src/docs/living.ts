@@ -33,14 +33,14 @@ export const DOC_THREADS_MAX = 1000;
 /** Most comments one thread may hold (Claude Docs parity). @task T15018 */
 export const DOC_COMMENTS_PER_THREAD_MAX = 100;
 
-/**
- * Longest comment body in characters. The engine also enforces the same cap
- * in UTF-8 bytes when it writes. @task T15018
- */
-export const DOC_COMMENT_BODY_MAX = 4096;
+/** Longest comment body, in UTF-8 bytes (Claude Docs parity). @task T15018 */
+export const DOC_COMMENT_BODY_MAX_BYTES = 4096;
 
-/** Most ops one suggestion may carry (Claude Docs parity). @task T15018 */
-export const DOC_SUGGESTION_OPS_MAX = 64;
+/**
+ * Most suggested edits one `suggest: true` batch may carry (Claude Docs
+ * parity). Each op of such a batch is one suggested edit. @task T15018
+ */
+export const DOC_SUGGESTIONS_PER_BATCH_MAX = 64;
 
 /** Most marks and most annotations one chart widget may declare. @task T15018 */
 export const DOC_CHART_ITEMS_MAX = 8;
@@ -48,12 +48,13 @@ export const DOC_CHART_ITEMS_MAX = 8;
 // ─── Identity primitives ──────────────────────────────────────────────────────
 
 /**
- * Block id: `<docShort>.<n>`, the first 8 characters of the doc uid and a
- * per-doc counter that only rises. Never reused, even after a delete.
+ * Block id: `<docShort>.<n>`, where `docShort` is exactly the first 8
+ * characters of the doc uid (lowercase hex) and `n` a per-doc counter that
+ * only rises, written without leading zeros. Never reused, even after a delete.
  *
  * @task T15018
  */
-export const docBlockIdSchema = z.string().regex(/^[0-9A-Za-z-]{1,8}\.[0-9]+$/);
+export const docBlockIdSchema = z.string().regex(/^[0-9a-f]{8}\.(?:0|[1-9][0-9]*)$/);
 
 /**
  * Block hash: the first 8 hex characters of sha256 over the block's
@@ -306,8 +307,8 @@ export type DocSetOp = z.infer<typeof docSetOpSchema>;
 /** Zod schema for {@link DocResolvePendingOp}. @task T15018 */
 export const docResolvePendingOpSchema = z.strictObject({
   op: z.literal('resolvePending'),
-  /** The pending block. */
-  target: docBlockTargetSchema,
+  /** The pending block, by id or by a quote inside it. */
+  target: docTargetSchema,
   /** The real content that replaces it. */
   markdown: z.string().min(1),
   /** Hash guard on the pending block. */
@@ -331,16 +332,20 @@ export const docOpSchema = z.discriminatedUnion('op', [
 export type DocOp = z.infer<typeof docOpSchema>;
 
 /** Zod schema for {@link DocOpBatch}. @task T15018 */
-export const docOpBatchSchema = z.strictObject({
-  /** Ops applied atomically: all or none. */
-  ops: z.array(docOpSchema).min(1),
-  /** Head rev the writer read. */
-  ifRev: docRevSchema.optional(),
-  /** Store as a suggestion instead of applying. */
-  suggest: z.boolean().optional(),
-  /** Thread this edit answers; the thread records the edit's rev. */
-  answering: idSchema.optional(),
-});
+export const docOpBatchSchema = z
+  .strictObject({
+    /** Ops applied atomically: all or none. */
+    ops: z.array(docOpSchema).min(1),
+    /** Head rev the writer read. */
+    ifRev: docRevSchema.optional(),
+    /** Store as suggestions instead of applying (at most 64 ops). */
+    suggest: z.boolean().optional(),
+    /** Thread this edit answers; the thread records the edit's rev. */
+    answering: idSchema.optional(),
+  })
+  .refine((batch) => batch.suggest !== true || batch.ops.length <= DOC_SUGGESTIONS_PER_BATCH_MAX, {
+    message: `a suggest batch carries at most ${DOC_SUGGESTIONS_PER_BATCH_MAX} suggested edits`,
+  });
 
 /** One `docs.ops` write: a batch of ops, one rev. @task T15018 */
 export type DocOpBatch = z.infer<typeof docOpBatchSchema>;
@@ -488,7 +493,21 @@ export const docCommentSchema = z.strictObject({
   inReplyTo: idSchema.nullable(),
   author: idSchema,
   authorKind: z.enum(['person', 'agent']),
-  body: z.string().min(1).max(DOC_COMMENT_BODY_MAX),
+  /** Comment text, at most {@link DOC_COMMENT_BODY_MAX_BYTES} UTF-8 bytes. */
+  body: z
+    .string()
+    .min(1)
+    .refine(
+      (body) => {
+        let bytes = 0;
+        for (const ch of body) {
+          const cp = ch.codePointAt(0) ?? 0;
+          bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        }
+        return bytes <= DOC_COMMENT_BODY_MAX_BYTES;
+      },
+      { message: `a comment body is at most ${DOC_COMMENT_BODY_MAX_BYTES} UTF-8 bytes` },
+    ),
   createdAt: instantSchema,
   editedAt: instantSchema.nullable(),
 });
@@ -504,7 +523,7 @@ export const docSuggestionSchema = z.strictObject({
   docUid: idSchema,
   /** Rev the ops were written against; accept guards on it. */
   baseRev: docRevSchema,
-  ops: z.array(docOpSchema).min(1).max(DOC_SUGGESTION_OPS_MAX),
+  ops: z.array(docOpSchema).min(1),
   author: idSchema,
   /** `stale` when a target changed since `baseRev` and accept refused. */
   status: z.enum(['open', 'accepted', 'rejected', 'stale']),
@@ -531,12 +550,31 @@ export const docChartMarkSchema = z.strictObject({
 /** One chart mark. @task T15018 */
 export type DocChartMark = z.infer<typeof docChartMarkSchema>;
 
+/** Zod schema for {@link DocToolCallProvenance}. @task T15018 */
+export const docToolCallProvenanceSchema = z.strictObject({
+  /** The tool or command that produced the data. */
+  tool: idSchema,
+  /** The tool call's id, when the caller has one. */
+  callId: idSchema.optional(),
+  /** When the data was produced. */
+  producedAt: instantSchema,
+});
+
+/** The tool call that produced a chart's stored data. @task T15018 */
+export type DocToolCallProvenance = z.infer<typeof docToolCallProvenanceSchema>;
+
 /** Zod schema for {@link DocChartSource}. @task T15018 */
 export const docChartSourceSchema = z.union([
   z.strictObject({
     rows: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))),
+    /** The tool call that produced the rows; absent when a person typed them. */
+    producedBy: docToolCallProvenanceSchema.optional(),
   }),
-  z.strictObject({ blobId: idSchema }),
+  z.strictObject({
+    blobId: idSchema,
+    /** The tool call that produced the blob. */
+    producedBy: docToolCallProvenanceSchema,
+  }),
   z.strictObject({
     query: z.strictObject({
       name: z.enum(['tasks', 'decisions', 'ci-runs', 'docs-stats']),
@@ -545,7 +583,13 @@ export const docChartSourceSchema = z.union([
   }),
 ]);
 
-/** Chart data: inline rows, a blob id or a named live query. @task T15018 */
+/**
+ * Chart data with its provenance: inline rows (with the producing tool call
+ * when a tool made them), a blob and the tool call that produced it, or a
+ * named live query whose name and params are its provenance.
+ *
+ * @task T15018
+ */
 export type DocChartSource = z.infer<typeof docChartSourceSchema>;
 
 /** Zod schema for {@link DocChartSpec}. @task T15018 */
@@ -578,8 +622,13 @@ export type DocChartSpec = z.infer<typeof docChartSpecSchema>;
 /** Zod schema for {@link DocDiagramSpec}. @task T15018 */
 export const docDiagramSpecSchema = z.strictObject({
   kind: z.literal('diagram'),
-  /** A `@plannotator/diagrams` spec, validated by that library in core. */
-  spec: z.json(),
+  /**
+   * A `@plannotator/diagrams` spec object. Contracts may not depend on that
+   * library, so this schema refuses anything but a JSON object (null, arrays
+   * and primitives included) and core validates the object against the
+   * library's own validator before any write.
+   */
+  spec: z.record(z.string(), z.json()),
 });
 
 /** A `cleo-diagram` widget. @task T15018 */
@@ -651,8 +700,8 @@ export type DocShareGrant = z.infer<typeof docShareGrantSchema>;
 export const docDeltaSchema = z.strictObject({
   fromRev: docRevSchema,
   toRev: docRevSchema,
-  /** Blocks added or changed since `fromRev`, with text. */
-  changed: z.array(docBlockSchema),
+  /** Blocks added or changed since `fromRev`; each carries its text. */
+  changed: z.array(docBlockSchema.extend({ text: z.string() })),
   /** Ids of blocks deleted since `fromRev`. */
   gone: z.array(docBlockIdSchema),
   /** Moved blocks and the block they now follow (null: first). */
