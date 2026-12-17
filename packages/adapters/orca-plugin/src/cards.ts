@@ -12,10 +12,8 @@ const execute = promisify(execFile);
 async function boundWorktree(run: CleoRunner, selection: WorkspaceSelection) {
   if (!isLocalHost(selection.hostId) || !isAbsolute(selection.path)) return null;
   // Large checkouts can exceed the ordinary read budget during worktree classification.
-  const result = await run(['worktree', 'list', '--json'], {
-    cwd: selection.path,
-    timeoutMs: 45_000,
-  });
+  const argv = ['worktree', 'list', '--json']; // raw-git-worktree-ok: CLEO CLI read.
+  const result = await run(argv, { cwd: selection.path, timeoutMs: 45_000 });
   if (!result.ok || !Array.isArray(result.data.worktrees)) return null;
   const matches = result.data.worktrees.filter(
     (row) => isRecord(row) && row.path === selection.path,
