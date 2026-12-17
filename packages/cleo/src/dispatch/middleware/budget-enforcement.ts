@@ -72,6 +72,25 @@ function budgetExceededError(details: Record<string, unknown>): DispatchError {
 }
 
 /**
+ * Name the exact fetch command for each briefing recovery section the budget
+ * withheld (T15051): `_withheldFetch` sits beside `_withheld`, so a cold
+ * agent reads `projectHandoff`, `lastSession`, `resume` and `memoryContext`
+ * with `cleo briefing inject --section <name>`. The module loads only when
+ * the briefing was truncated (CLI startup budgets, gate 39).
+ *
+ * @param response - The budget-enforced `session.briefing.show` response.
+ */
+async function noteWithheldRecovery(response: DispatchResponse): Promise<void> {
+  const data = response.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+  const record = data as Record<string, unknown>;
+  if (!record['_withheld']) return;
+  const { withheldRecoveryCommands } = await import('@cleocode/core/sessions/briefing-recovery');
+  const commands = withheldRecoveryCommands(record['_withheld']);
+  if (commands) record['_withheldFetch'] = commands;
+}
+
+/**
  * Create the MVI budget-enforcement middleware.
  *
  * @returns A `Middleware` that enforces {@link BUDGET_POLICIES} (plus the
@@ -165,6 +184,9 @@ export function createBudgetEnforcement(): Middleware {
     response.meta = enforcedMeta;
     if (enforcedData !== undefined) {
       response.data = enforcedData;
+    }
+    if (req.domain === 'session' && req.operation === 'briefing.show') {
+      await noteWithheldRecovery(response);
     }
     return response;
   };

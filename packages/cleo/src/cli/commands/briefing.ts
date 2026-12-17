@@ -93,13 +93,31 @@ const briefingInjectCommand = defineCommand({
       description: 'markdown (default) or adapter:<claude|codex|gemini|compact-json>',
       default: 'markdown',
     },
+    full: {
+      type: 'boolean',
+      description:
+        'Recovery sections (projectHandoff, lastSession, resume, memoryContext): print the uncut record instead of the token-bounded one',
+      default: false,
+    },
   },
   async run({ args }) {
-    const { readInjectionSection } = await import('@cleocode/core/injection');
     const sectionName = String(args.section ?? '');
+    const recovery = await import('@cleocode/core/sessions/briefing-recovery');
+    if (recovery.isBriefingRecoverySection(sectionName)) {
+      // T15051: a briefing section withheld by the token ceiling, bounded.
+      const { getProjectRoot } = await import('@cleocode/core/paths.js');
+      cliOutput(
+        await recovery.readBriefingRecoverySection(getProjectRoot(), sectionName, {
+          full: Boolean(args.full),
+        }),
+        { command: 'briefing-inject', operation: 'briefing.inject' },
+      );
+      return;
+    }
+    const { readInjectionSection } = await import('@cleocode/core/injection');
     const lookup = readInjectionSection(sectionName);
     if (lookup.content === null) {
-      const available = lookup.available.join(', ');
+      const available = [...lookup.available, ...recovery.BRIEFING_RECOVERY_SECTIONS].join(', ');
       failInject(
         lookup.available.length === 0
           ? 'No CLEO protocol template found (package templates and installed CLEO-INJECTION.md are missing).'
