@@ -133,6 +133,32 @@ function wantsFullView(req: DispatchRequest): boolean {
 }
 
 /**
+ * Name the exact fetch command for each briefing recovery section the budget
+ * withheld (T15051): `_withheldFetch` sits beside `_withheld`, so a cold
+ * agent reads `projectHandoff`, `lastSession`, `resume` and `memoryContext`
+ * with `cleo briefing inject --section <name>`. Sections the byte cap
+ * shortened (`_capped.trimmed`) count too. The module loads only when the
+ * briefing was truncated (CLI startup budgets, gate 39).
+ *
+ * @param req - The dispatch request (its `scope` is repeated in each command).
+ * @param response - The budget-enforced `session.briefing.show` response.
+ */
+async function noteWithheldRecovery(
+  req: DispatchRequest,
+  response: DispatchResponse,
+): Promise<void> {
+  if (req.domain !== 'session' || req.operation !== 'briefing.show') return;
+  const data = response.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+  const record = data as Record<string, unknown>;
+  if (!record['_withheld'] && !record['_capped']) return;
+  const { withheldRecoveryCommands } = await import('@cleocode/core/sessions/briefing-recovery');
+  const scope = req.params?.['scope'];
+  const commands = withheldRecoveryCommands(record, typeof scope === 'string' ? scope : undefined);
+  if (commands) record['_withheldFetch'] = commands;
+}
+
+/**
  * Create the MVI budget-enforcement middleware.
  *
  * @returns A `Middleware` that enforces {@link BUDGET_POLICIES} (plus the
@@ -221,6 +247,7 @@ export function createBudgetEnforcement(): Middleware {
       // the byte cap cuts inside it and discloses the cut instead of failing.
       response.meta = enforcedMeta;
       applyByteCap(req, response, fullViewOverride);
+      await noteWithheldRecovery(req, response);
       return response;
     }
 
@@ -241,6 +268,7 @@ export function createBudgetEnforcement(): Middleware {
       response.data = enforcedData;
     }
     applyByteCap(req, response, fullViewOverride);
+    await noteWithheldRecovery(req, response);
     return response;
   };
 }

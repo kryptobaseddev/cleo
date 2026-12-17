@@ -1,0 +1,80 @@
+/**
+ * Bounded recovery-section reads for `cleo briefing inject` (T15051).
+ *
+ * @task T15051
+ */
+
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const computeBriefingRecoverySection = vi.fn();
+vi.mock('../briefing.js', () => ({ computeBriefingRecoverySection }));
+
+import {
+  briefingRecoveryCommand,
+  isBriefingRecoverySection,
+  readBriefingRecoverySection,
+  withheldRecoveryCommands,
+} from '../briefing-recovery.js';
+
+describe('briefing recovery sections (T15051)', () => {
+  beforeEach(() => computeBriefingRecoverySection.mockReset());
+
+  it('shortens a large section to the bound as valid JSON and points at the uncut record', async () => {
+    computeBriefingRecoverySection.mockResolvedValue({
+      workstreams: Array.from({ length: 40 }, (_, i) => ({
+        id: `ses_${i}`,
+        note: 'h'.repeat(500),
+      })),
+    });
+    const read = await readBriefingRecoverySection('/p', 'projectHandoff', { tokenBound: 500 });
+    expect(read.truncated).toBe(true);
+    expect(read.totalTokens).toBeGreaterThan(5000);
+    const parsed = JSON.parse(read.content ?? '');
+    expect(parsed._capped.fullView).toBe('cleo briefing inject --section projectHandoff --full');
+    expect(Buffer.byteLength(read.content ?? '', 'utf8')).toBeLessThanOrEqual(2000);
+    expect(read.full).toBe('cleo briefing inject --section projectHandoff --full');
+  });
+
+  it('passes the scope through and repeats it in the pointer', async () => {
+    computeBriefingRecoverySection.mockResolvedValue({ id: 'ses_1' });
+    const read = await readBriefingRecoverySection('/p', 'lastSession', {
+      full: true,
+      scope: 'epic:T1',
+    });
+    expect(computeBriefingRecoverySection).toHaveBeenCalledWith('/p', 'lastSession', 'epic:T1');
+    expect(read).toMatchObject({ truncated: false, tokenBound: null });
+    expect(JSON.parse(read.content ?? '')).toEqual({ id: 'ses_1' });
+    expect(read.full).toBe('cleo briefing inject --section lastSession --scope epic:T1 --full');
+  });
+
+  it('returns null content when the briefing has no such section', async () => {
+    computeBriefingRecoverySection.mockResolvedValue(null);
+    const none = await readBriefingRecoverySection('/p', 'resume');
+    expect(none).toMatchObject({ content: null, truncated: false, totalTokens: 0 });
+  });
+
+  it('names the inject command for each withheld or byte-capped recovery section only', () => {
+    expect(
+      withheldRecoveryCommands({
+        _withheld: { memoryContext: 2267, openBugs: 10, lastSession: 5 },
+      }),
+    ).toEqual({
+      lastSession: briefingRecoveryCommand('lastSession'),
+      memoryContext: 'cleo briefing inject --section memoryContext',
+    });
+    expect(
+      withheldRecoveryCommands(
+        { _capped: { trimmed: ['/projectHandoff/workstreams', '/nextTasks'] } },
+        'epic:T1',
+      ),
+    ).toEqual({ projectHandoff: 'cleo briefing inject --section projectHandoff --scope epic:T1' });
+    expect(Object.keys(withheldRecoveryCommands({ _capped: { trimmed: ['/'] } }) ?? {})).toEqual([
+      'projectHandoff',
+      'lastSession',
+      'resume',
+      'memoryContext',
+    ]);
+    expect(withheldRecoveryCommands({ _withheld: { openBugs: 10 } })).toBeNull();
+    expect(isBriefingRecoverySection('task-creation')).toBe(false);
+  });
+});

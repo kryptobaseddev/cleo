@@ -60,6 +60,7 @@ import {
   rankReadyTasks,
   resolveRankingPhase,
 } from '../tasks/task-next.js';
+import type { BriefingRecoverySection } from './briefing-recovery.js';
 import {
   readLiveFocus,
   resolveFocusSessionId,
@@ -1589,6 +1590,48 @@ function cleanHandoff(handoff: HandoffData): HandoffData {
     }
   }
   return cleaned as unknown as HandoffData;
+}
+
+/**
+ * Read one recovery section of the briefing on its own (T15051), the same way
+ * {@link computeBriefing} builds it but without computing the rest of the
+ * briefing (task ranking, knowledge doctor, retrieval bundle). `memoryContext`
+ * keeps its full titles; the caller bounds the whole section.
+ *
+ * @param projectRoot - Project root.
+ * @param section - The recovery section.
+ * @param scope - The briefing scope (`global` or `epic:T###`); `lastSession`
+ *   and `memoryContext` are filtered by it.
+ * @returns The section, or null when the briefing would omit it.
+ * @task T15051
+ */
+export async function computeBriefingRecoverySection(
+  projectRoot: string,
+  section: BriefingRecoverySection,
+  scope?: string,
+): Promise<SessionBriefing[BriefingRecoverySection] | null> {
+  if (section === 'projectHandoff') {
+    const aggregated = await getProjectHandoff(projectRoot);
+    return aggregated.workstreams.length > 0 ? aggregated : null;
+  }
+  if (section === 'resume') {
+    const { computeResumeSummary } = await import('./resume-board.js');
+    return computeResumeSummary(projectRoot);
+  }
+  const accessor = await getTaskAccessor(projectRoot);
+  const scopeFilter = await parseScope(scope, accessor);
+  if (section === 'memoryContext') {
+    const { getSessionMemoryContext } = await import('../memory/session-memory.js');
+    return getSessionMemoryContext(projectRoot, scopeFilter);
+  }
+  const lastSession = await computeLastSession(projectRoot, scopeFilter);
+  if (!lastSession) return null;
+  return {
+    ...lastSession,
+    handoff: cleanHandoff(lastSession.handoff),
+    authority: 'historical',
+    ...(await liveNextSuggested(lastSession.handoff, new Map(), accessor)),
+  };
 }
 
 /**
