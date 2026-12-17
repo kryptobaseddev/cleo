@@ -55,6 +55,7 @@ import type {
   MergeSweepResult,
   MergeTaskOutcome,
   ReviewCarry,
+  ReviewGap,
   ReviewVerdict,
   Task,
   TaskAuditLogRow,
@@ -385,6 +386,13 @@ function withJudgedAt(base: string, atMs: number): string {
 function withoutJudgedAt(description: string): string {
   return description.replace(JUDGED_SUFFIX, '');
 }
+
+/**
+ * Verdict gaps that mean a criterion still awaits review on the head (no
+ * verdict, one on an older head, or one on an edited criterion): the PR's
+ * status is `pending` for them, never `failure` (T15041).
+ */
+const AWAITING_REVIEW: ReadonlySet<ReviewGap['kind']> = new Set(['missing', 'stale', 'edited']);
 
 /** The commit status the pre-merge verdict check sets on an open PR's head. */
 export const MERGE_CLOSE_STATUS_CONTEXT = 'cleo/merge-close';
@@ -1659,7 +1667,8 @@ export function ghEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 /**
  * The named reviewers (T14806) of an open PR with no met verdict on its head:
  * stored names plus body names not withdrawn, matched by agent id the same
- * way the merge train matches them.
+ * way the merge train matches them. `waiting` lists a named reviewer with no
+ * verdict yet (a pending status, T15041); `problems` holds the PR red.
  */
 async function namedReviewerProblems(
   storeRoot: string,
@@ -1669,7 +1678,7 @@ async function namedReviewerProblems(
   taskIds: readonly string[],
   headSha: string,
   dryRun = false,
-): Promise<string[]> {
+): Promise<{ problems: string[]; waiting: string[] }> {
   const { parseNamedReviewers, unparseableReviewerLines } = await import('./merge-train.js');
   const { resolveNamedReviewers, reviewerKey, reviewerStateFor } = await import(
     './review-request.js'
@@ -1678,7 +1687,8 @@ async function namedReviewerProblems(
   const problems = unparseableReviewerLines(body).map(
     (l) => `unparseable reviewer line ${JSON.stringify(l.slice(0, 50))}`,
   );
-  if (taskIds.length === 0) return problems;
+  const waiting: string[] = [];
+  if (taskIds.length === 0) return { problems, waiting };
   try {
     // Never go green on a read error: a failed read holds the PR and the next sweep retries.
     const state = await (deps.reviewerState ?? reviewerStateFor)(storeRoot, taskIds, prNumber);
@@ -1687,7 +1697,7 @@ async function namedReviewerProblems(
       state.named,
       state.withdrawn,
     );
-    if (named.length === 0) return problems;
+    if (named.length === 0) return { problems, waiting };
     const authors = new Set(
       (deps.authorAgents ? await deps.authorAgents(storeRoot, prNumber, taskIds) : []).map(
         reviewerKey,
@@ -1705,14 +1715,14 @@ async function namedReviewerProblems(
     for (const who of named) {
       if (authors.has(reviewerKey(who)))
         problems.push(`named reviewer ${who} is an author of this change`);
-      else if (!have.has(reviewerKey(who))) problems.push(`waiting for named reviewer ${who}`);
+      else if (!have.has(reviewerKey(who))) waiting.push(`waiting for named reviewer ${who}`);
     }
   } catch (err) {
     problems.push(
       `named reviewers could not be read (${err instanceof Error ? err.message : String(err)}); held, retried next sweep`,
     );
   }
-  return problems;
+  return { problems, waiting };
 }
 
 /**
@@ -1745,6 +1755,7 @@ async function checkOpenPrs(
   for (const n of only ?? [])
     if (!open.some((pr) => pr.number === n)) skip(n, "not in gh's list of open PRs");
   const nowMs = deps.now ?? Date.now;
+  const { judgeReviewVerdicts } = await import('./review-verdict.js');
   const checks: NonNullable<MergeSweepResult['openChecks']> = [];
   for (const pr of open) {
     // T14817: a verdict refreshes only its own PR.
@@ -1762,6 +1773,7 @@ async function checkOpenPrs(
     const rewrite =
       errors.length > 0 ? await rewriteMergeDirectives(storeRoot, pr.body).catch(() => []) : [];
     const problems = [...(rewrite.length > 0 ? [`write: ${rewrite.join(' | ')}`] : []), ...errors];
+    const waiting: string[] = [];
     // T14711: a task this store does not know is a mapping error, never a
     // failing verdict: the PR may belong to another CLEO project's store.
     const unmapped: string[] = [];
@@ -1779,8 +1791,9 @@ async function checkOpenPrs(
           })
         : [];
       const texts = await currentTexts(storeRoot, d.taskId);
-      for (const p of await unverifiedCriteria(verdicts, d.acs, pr.headRefOid, texts))
-        problems.push(`${d.taskId} ${p}`);
+      // T15041: a criterion still waiting for a verdict on this head is pending, never failure.
+      for (const gap of judgeReviewVerdicts(verdicts, d.acs, pr.headRefOid, texts).gaps)
+        (AWAITING_REVIEW.has(gap.kind) ? waiting : problems).push(`${d.taskId} ${gap.reason}`);
       if (d.kind === 'closes') {
         // T14995 AC6: a Closes: line on an epic or an already-closed task is refused before merge.
         const target = await closesTargetProblem(storeRoot, d.taskId);
@@ -1793,17 +1806,17 @@ async function checkOpenPrs(
     }
     // T14806 AC2: a PR that names a reviewer waits for that reviewer's met verdict on this head.
     const own = directives.map((d) => d.taskId).filter((id) => !unmapped.includes(id));
-    problems.push(
-      ...(await namedReviewerProblems(
-        storeRoot,
-        deps,
-        pr.number,
-        pr.body,
-        own,
-        pr.headRefOid,
-        dryRun,
-      )),
+    const reviewers = await namedReviewerProblems(
+      storeRoot,
+      deps,
+      pr.number,
+      pr.body,
+      own,
+      pr.headRefOid,
+      dryRun,
     );
+    problems.push(...reviewers.problems);
+    waiting.push(...reviewers.waiting);
     const held = directives.length - unmapped.length;
     const note = unmapped.length > 0 ? unmappedReason(unmapped.join(', ')) : '';
     const mapped = unmapped.length > 0 ? { unmapped } : {};
@@ -1825,11 +1838,17 @@ async function checkOpenPrs(
       else skip(pr.number, 'gh could not post the cleo/merge-close status');
       continue;
     }
-    const state = problems.length === 0 ? ('success' as const) : ('failure' as const);
+    // T15041: failure only for a refused or unmet criterion; no verdict yet is pending.
+    const state =
+      problems.length > 0
+        ? ('failure' as const)
+        : waiting.length > 0
+          ? ('pending' as const)
+          : ('success' as const);
     const description = [
       state === 'success'
         ? `${held} task(s): every criterion independently verified`
-        : problems.join('; '),
+        : [...problems, ...waiting].join('; '),
       ...(note ? [note] : []),
     ]
       .join('; ')
