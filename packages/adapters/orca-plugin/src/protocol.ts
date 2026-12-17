@@ -10,7 +10,7 @@
  * stays assignable to Orca's JSON value type.
  */
 
-/** Epic status the panel filters the top-level list by; `all` sends no filter. */
+/** Work status the panel filters the top-level list by; `all` sends no filter. */
 export type TaskStatusFilter = 'active' | 'pending' | 'blocked' | 'done' | 'all';
 
 /**
@@ -26,6 +26,8 @@ export type WorkspaceSelection = {
 
 /** One row of the workspace picker. */
 export type WorkspaceOption = WorkspaceSelection & {
+  projectId?: string;
+  project?: string;
   name: string;
   branch: string | null;
   /** Picker text; carries the path when two workspaces share a name. */
@@ -38,6 +40,7 @@ export type WorkspaceOption = WorkspaceSelection & {
 
 /** How Orca's focused workspace relates to the listed workspaces. A hint only. */
 export type FocusHint = {
+  workspaceId?: string;
   /** Display name of the focused workspace, or `null` when none is focused. */
   name: string | null;
   /** Listed workspaces matching it; above 1 the focus is ambiguous. */
@@ -85,12 +88,13 @@ export type TaskRow = {
   parentId: string | null;
 };
 
-/** Input of `cleo.tasks`: epics of a workspace, or the children of one task. */
+/** Input of `cleo.tasks`: one project tier, or the children of one task. */
 export type TaskListRequest = {
+  root?: 'saga' | 'epic' | 'task';
   selection: WorkspaceSelection;
   /** Lists this task's direct children; omitted lists epics. */
   parentId?: string;
-  /** Applies to the epic list only. */
+  /** Applies to the root tier only. */
   status?: TaskStatusFilter;
   /** Rows to skip, for the page after a truncated one. */
   offset?: number;
@@ -158,8 +162,78 @@ export type TaskDetail = {
   nextAction: string | null;
 };
 
+/** Null counts distinguish unavailable data from a known empty queue. */
+export type ProjectSummary = {
+  projectId?: string;
+  name: string;
+  path: string;
+  open?: number | null;
+  done?: number | null;
+  ready: number | null;
+  blocked: number | null;
+  active: number | null;
+  needsYou: number | null;
+  inOrca: boolean;
+};
+
+/** All registered projects, including missing and other-device entries. */
+export type Portfolio = { projects: ProjectSummary[]; error?: string };
+
+/** Only display fields and identifiers needed for a deliberate resume leave the worker. */
+export type AgentList = {
+  agents: { task?: string; title: string | null; agent: string | null; state: string }[];
+  sessions: {
+    title: string;
+    sessionId: string;
+    agent: string;
+    running: boolean;
+    resumable: boolean;
+  }[];
+  truncated: boolean;
+  error?: string;
+};
+
+/** Bounded dependency waves for the selected epic. */
+export type WavePlan = {
+  ok: true;
+  epicId: string;
+  waves: {
+    number: number;
+    status: string;
+    tasks: { id: string; title: string; status: string; ready: boolean; blockedBy: string[] }[];
+  }[];
+  truncated: boolean;
+};
+
 declare module 'orca' {
   interface PluginRequests {
+    'cleo.waves': {
+      input: { selection: WorkspaceSelection; epicId: string };
+      output: WavePlan | CleoFailure;
+    };
+    'cleo.openProject': { input: { path: string }; output: { message: string } };
+    'cleo.addProject': { input: { path: string }; output: { message: string } };
+    'cleo.invalidate': { output: { ok: boolean } };
+    'cleo.summary': { input: { selection: WorkspaceSelection }; output: ProjectSummary };
+    'cleo.portfolio': { output: Portfolio };
+    'cleo.agents': {
+      input: { selection: WorkspaceSelection };
+      output: AgentList;
+    };
+    'cleo.resume': {
+      input: { selection: WorkspaceSelection; sessionId: string; agent: string };
+      output: { message: string };
+    };
+    'cleo.action': {
+      input: {
+        selection: WorkspaceSelection;
+        taskId: string;
+        action: 'verify' | 'dispatch' | 'adopt' | 'sync' | 'start' | 'complete' | 'note' | 'block';
+        confirmed?: boolean;
+        text?: string;
+      };
+      output: { message: string };
+    };
     /** Orca's workspaces as picker rows; remote ones are listed but blocked. */
     'cleo.workspaces': { output: WorkspaceList | CleoFailure };
     /** One bounded `cleo list` page for the chosen local workspace. */
@@ -168,7 +242,13 @@ declare module 'orca' {
     'cleo.task': { input: TaskDetailRequest; output: TaskDetail | CleoFailure };
   }
   interface PluginPanelEvents {
+    'cleo.focus': { id: string | null };
     /** Posted by the `cleo.refresh` palette command: open panels reload. */
-    'cleo.refresh': { requestedAt: number };
+    'cleo.refresh': {
+      requestedAt: number;
+      portfolio?: boolean;
+      workspaceId?: string;
+      taskId?: string;
+    };
   }
 }

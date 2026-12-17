@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
+import { binding } from '../../orca-plugin/src/cards.ts';
 import {
   type CleoRunOptions,
   type CleoRunResult,
@@ -133,7 +134,7 @@ describe('runCleo', () => {
       );
       expect(result).toEqual({
         ok: true,
-        data: { names: ['CLEO_HOME'], cwd: realpathSync(cwd) },
+        data: { names: ['CLEO_HOME', 'CLEO_NEXUS_AUTO_REFRESH'], cwd: realpathSync(cwd) },
       });
     } finally {
       leaked.forEach((name, index) => {
@@ -145,7 +146,7 @@ describe('runCleo', () => {
 });
 
 describe('readEnvironment', () => {
-  it('keeps the machine environment and CLEO_HOME, and drops every other CLEO_ setting', () => {
+  it('keeps the machine environment and CLEO_HOME, and drops other inherited CLEO_ settings and disables index refresh', () => {
     const env = readEnvironment({
       PATH: '/usr/bin',
       HOME: '/home/me',
@@ -153,12 +154,14 @@ describe('readEnvironment', () => {
       CLEO_ROOT: '/other/project',
       CLEO_DIR: '/other/project/.cleo',
       CLEO_SESSION_ID: 'ses_1',
+      CLEO_NEXUS_AUTO_REFRESH: 'true',
       CLEO_SOMETHING_ADDED_LATER: '1',
     });
     expect(env).toEqual({
       PATH: '/usr/bin',
       HOME: '/home/me',
       CLEO_HOME: '/data/cleo',
+      CLEO_NEXUS_AUTO_REFRESH: 'false',
       NO_COLOR: '1',
     });
   });
@@ -432,16 +435,49 @@ describe('plugin manifest', () => {
     ),
   );
 
-  it('asks Orca for workspace:read only and contributes one panel and one command', () => {
+  it('limits capabilities to cockpit reads, notifications, guarded actions and settings', () => {
     expect(manifest.manifestVersion).toBe(2);
     expect(manifest.execution).toBe('trusted-worker');
-    expect(manifest.engines.orca).toBe('>=1.4.255');
-    expect(manifest.capabilities).toEqual([{ kind: 'workspace:read' }]);
-    expect(Object.keys(manifest.contributes).sort()).toEqual(['commands', 'panels']);
+    expect(manifest.engines.orca).toBe('>=1.4.309');
+    expect(manifest.capabilities).toEqual(
+      [
+        'workspace:read',
+        'workspace:write',
+        'notifications:show',
+        'settings:own',
+        'history:read',
+        'agent:read',
+        'agent:launch',
+        'terminal:send',
+      ].map((kind) => ({ kind })),
+    );
     expect(manifest.contributes.panels).toHaveLength(1);
     expect(manifest.contributes.panels[0].ui).toBe('components');
-    expect(manifest.contributes.commands).toEqual([
-      { id: 'cleo.refresh', title: 'CLEO: Refresh Tasks' },
+    expect(
+      manifest.contributes.commands.map((command: Record<string, string>) => command.id),
+    ).toEqual([
+      'cleo.refresh',
+      'cleo.open',
+      'cleo.verify',
+      'cleo.dispatch',
+      'cleo.board',
+      'cleo.addProject',
+      'cleo.start',
+      'cleo.complete',
+    ]);
+  });
+
+  it('keeps remote Nexus out of the default plugin and available only as a separate opt-in', () => {
+    expect(manifest.contributes.mcpServers).toEqual([
+      { name: 'agentmbx', command: 'agentmbx', args: ['mcp'] },
+    ]);
+    const optional = JSON.parse(
+      readFileSync(new URL('../../orca-nexus/orca-plugin.json', import.meta.url), 'utf8'),
+    );
+    expect(optional.id).not.toBe(manifest.id);
+    expect(optional.execution).toBe('declarative');
+    expect(optional.contributes.mcpServers).toEqual([
+      { name: 'cleo-nexus', url: 'https://api.cleocode.dev/mcp' },
     ]);
   });
 });
@@ -556,6 +592,39 @@ describe('worker handlers', () => {
     expect(page).toMatchObject({ ok: true, matched: 120, truncated: true });
   });
 
+  it.each(['saga', 'epic', 'task'])('reads one bounded project page for %s', async (root) => {
+    const { handlers, runs } = handlersFor([local]);
+    await handlers.tasks({ selection: chosen, root, offset: 50 }, signal);
+    expect(runs.map(({ argv }) => argv)).toEqual([
+      ['list', '--type', root, '--limit', '50', '--offset', '50'],
+    ]);
+  });
+
+  it('follows direct children without filtering out other tiers or statuses', async () => {
+    const { handlers, runs } = handlersFor([local], {
+      ok: true,
+      data: { tasks: [{ id: 'T4', type: 'subtask', parentId: 'T3', status: 'done' }] },
+    });
+    const request = { selection: chosen, root: 'saga', status: 'pending', parentId: 'T3' };
+    const page = await handlers.tasks(request, signal);
+    expect(page).toMatchObject({
+      ok: true,
+      tasks: [{ id: 'T4', parentId: 'T3', type: 'subtask' }],
+    });
+    expect(runs.map(({ argv }) => argv)).toEqual([
+      ['list', '--parent', 'T3', '--limit', '50', '--offset', '0'],
+    ]);
+  });
+
+  it.each(['--all', 'subtask', null, 1])('rejects an invalid tier %j', async (root) => {
+    const { handlers, runs } = handlersFor([local]);
+    expect(await handlers.tasks({ selection: chosen, root }, signal)).toMatchObject({
+      ok: false,
+      code: 'invalid-request',
+    });
+    expect(runs).toEqual([]);
+  });
+
   it('never runs cleo for a remote, moved, unknown or malformed request', async () => {
     const { handlers, runs } = handlersFor([local, remote]);
     const answers = await Promise.all([
@@ -656,5 +725,27 @@ describe('worker handlers', () => {
       task: { children: 2 },
       nextAction: 'verify',
     });
+  });
+});
+
+describe('Orca task binding', () => {
+  const local: HostWorkspace = {
+    id: 'local',
+    name: 'repo',
+    branch: 'fix/T41',
+    path: '/repo',
+    kind: 'worktree',
+    hostId: 'local',
+  };
+  const row = { path: '/repo', taskId: 'T41', branch: 'fix/T41' };
+  it('requires a unique CLEO record matching both the local path and current branch', async () => {
+    const read = async () => ({ ok: true as const, data: { worktrees: [row] } });
+    expect(await binding(read, local)).toBe('T41');
+    expect(await binding(read, { ...local, branch: 'fix/T42' })).toBeNull();
+    expect(await binding(read, { ...local, path: '/elsewhere' })).toBeNull();
+    expect(await binding(read, { ...local, hostId: 'ssh:other' })).toBeNull();
+    expect(
+      await binding(async () => ({ ok: true, data: { worktrees: [row, row] } }), local),
+    ).toBeNull();
   });
 });
