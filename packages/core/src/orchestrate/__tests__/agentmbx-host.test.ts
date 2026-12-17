@@ -8,12 +8,16 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { checkAgentMbxHost } from '../../system/health.js';
-import type { MbxRunner, MbxRunResult } from '../agentmbx.js';
+import { type MbxRunner, type MbxRunResult, mbxVersionAtLeast } from '../agentmbx.js';
 import {
+  AGENTMBX_TESTED_CEILING,
+  AGENTMBX_TESTED_MIN,
   AGENTMBX_TESTED_RANGE,
   type AgentMbxInstallLocation,
   type AgentMbxLocateIo,
+  type AgentMbxModuleIo,
   adoptHostAgentMbx,
+  chooseAgentMbxModule,
   type HostStepRunner,
   locateAgentMbxInstall,
   npmGlobalInstallPrefix,
@@ -449,12 +453,162 @@ describe('cleo doctor agentmbx check', () => {
   });
 });
 
-describe('@cleocode/cleo package (AC4)', () => {
+describe('@cleocode/cleo package (AC1, AC4)', () => {
   const pkg = JSON.parse(
     readFileSync(fileURLToPath(new URL('../../../../cleo/package.json', import.meta.url)), 'utf8'),
-  ) as { scripts: Record<string, string> };
+  ) as { dependencies: Record<string, string>; scripts: Record<string, string> };
+
+  it('declares agentmbx as a regular dependency inside the tested range', () => {
+    const range = pkg.dependencies['agentmbx'] ?? '';
+    expect(range).toMatch(/^\^0\.5\.\d+$/);
+    const floor = range.slice(1);
+    expect(mbxVersionAtLeast(floor, AGENTMBX_TESTED_MIN)).toBe(true);
+    expect(mbxVersionAtLeast(floor, AGENTMBX_TESTED_CEILING)).toBe(false);
+  });
 
   it('has no uninstall hook that could touch the agentmbx store', () => {
     expect(Object.keys(pkg.scripts).filter((s) => /uninstall/.test(s))).toEqual([]);
+  });
+});
+
+describe('chooseAgentMbxModule (in-process agentmbx/core and agentmbx/relay)', () => {
+  const HOST_DIR = '/opt/homebrew/lib/node_modules/agentmbx';
+  const BUNDLED_DIR = '/g/lib/node_modules/@cleocode/cleo/node_modules/agentmbx';
+  const io = (
+    o: {
+      host?: AgentMbxInstallLocation;
+      versions?: Record<string, string>;
+      bundled?: string | null;
+      daemon?: { reachable: boolean; version: string | null } | null;
+    },
+    asked: string[] = [],
+  ): AgentMbxModuleIo => ({
+    locate: () => o.host ?? { bin: null, installKind: null },
+    readVersion: (dir) => o.versions?.[dir] ?? null,
+    bundledDir: () => (o.bundled === undefined ? BUNDLED_DIR : o.bundled),
+    bundledDaemon: async (dir) => {
+      asked.push(dir);
+      return o.daemon === undefined ? { reachable: false, version: null } : o.daemon;
+    },
+  });
+  const npmHost: AgentMbxInstallLocation = {
+    bin: `${HOST_DIR}/bin/agentmbx.js`,
+    installKind: 'npm',
+  };
+
+  it('loads the host install, even when it is newer than the bundled copy, and never asks the bundled copy', async () => {
+    const asked: string[] = [];
+    const choice = await chooseAgentMbxModule(
+      'relay',
+      undefined,
+      io({ host: npmHost, versions: { [HOST_DIR]: '0.6.1', [BUNDLED_DIR]: '0.5.69' } }, asked),
+    );
+    expect(choice).toEqual({
+      ok: true,
+      origin: 'host',
+      version: '0.6.1',
+      specifier: `file://${HOST_DIR}/dist/relay-stateless.js`,
+    });
+    expect(asked).toEqual([]);
+  });
+
+  it('refuses a host install below the module minimum instead of falling back to the bundled copy', async () => {
+    const choice = await chooseAgentMbxModule(
+      'core',
+      undefined,
+      io({ host: npmHost, versions: { [HOST_DIR]: '0.5.63', [BUNDLED_DIR]: '0.5.69' } }),
+    );
+    expect(choice.ok).toBe(false);
+  });
+
+  it('refuses a single-binary host install (no in-process module) instead of the bundled copy', async () => {
+    const choice = await chooseAgentMbxModule(
+      'core',
+      undefined,
+      io({
+        host: { bin: '/usr/local/bin/agentmbx', installKind: 'sea' },
+        versions: { [BUNDLED_DIR]: '0.5.69' },
+      }),
+    );
+    expect(choice.ok).toBe(false);
+  });
+
+  it('loads the bundled copy only when no host install exists, it is in range and no other daemon runs', async () => {
+    const asked: string[] = [];
+    const choice = await chooseAgentMbxModule(
+      'core',
+      undefined,
+      io({ versions: { [BUNDLED_DIR]: '0.5.69' } }, asked),
+    );
+    expect(choice).toEqual({
+      ok: true,
+      origin: 'bundled',
+      version: '0.5.69',
+      specifier: `file://${BUNDLED_DIR}/dist/core.js`,
+    });
+    expect(asked).toEqual([BUNDLED_DIR]);
+  });
+
+  it('accepts a reachable daemon of the same version as the bundled copy', async () => {
+    const choice = await chooseAgentMbxModule(
+      'core',
+      undefined,
+      io({ versions: { [BUNDLED_DIR]: '0.5.69' }, daemon: { reachable: true, version: '0.5.69' } }),
+    );
+    expect(choice.ok).toBe(true);
+  });
+
+  it('refuses the bundled copy when a daemon of another version answers', async () => {
+    const choice = await chooseAgentMbxModule(
+      'core',
+      undefined,
+      io({ versions: { [BUNDLED_DIR]: '0.5.69' }, daemon: { reachable: true, version: '0.5.70' } }),
+    );
+    expect(choice.ok).toBe(false);
+  });
+
+  it('refuses a bundled copy outside the tested range, or one it cannot ask', async () => {
+    expect(
+      (await chooseAgentMbxModule('core', undefined, io({ versions: { [BUNDLED_DIR]: '0.5.66' } })))
+        .ok,
+    ).toBe(false);
+    expect(
+      (await chooseAgentMbxModule('core', undefined, io({ versions: { [BUNDLED_DIR]: '0.6.0' } })))
+        .ok,
+    ).toBe(false);
+    expect(
+      (
+        await chooseAgentMbxModule(
+          'core',
+          undefined,
+          io({ versions: { [BUNDLED_DIR]: '0.5.69' }, daemon: null }),
+        )
+      ).ok,
+    ).toBe(false);
+    expect((await chooseAgentMbxModule('core', undefined, io({ bundled: null }))).ok).toBe(false);
+  });
+
+  it('takes an override first and version-checks it when it is a path', async () => {
+    expect(
+      await chooseAgentMbxModule(
+        'relay',
+        '/x/agentmbx/dist/relay-stateless.js',
+        io({ host: npmHost, versions: { '/x/agentmbx': '0.5.66' } }),
+      ),
+    ).toEqual({
+      ok: true,
+      origin: 'override',
+      version: '0.5.66',
+      specifier: 'file:///x/agentmbx/dist/relay-stateless.js',
+    });
+    expect(
+      (
+        await chooseAgentMbxModule(
+          'relay',
+          '/x/agentmbx/dist/relay-stateless.js',
+          io({ versions: { '/x/agentmbx': '0.5.64' } }),
+        )
+      ).ok,
+    ).toBe(false);
   });
 });
