@@ -49,7 +49,6 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { updateJsonConfigFile } from '@cleocode/caamp';
-import { editJsonConfigFile, readManagedJsonConfigFile } from '@cleocode/caamp/atomic';
 import type {
   CodexGlobalHookPlan,
   CodexProjectHookMigration,
@@ -1111,6 +1110,8 @@ export async function syncCodexGlobalHooks(
   ensureParentDir(file);
   if (events.includes('PreToolUse')) clearOlderCleoMarkers();
   let result: HeavyHookSyncResult = 'unchanged';
+  // Loaded on write paths only: keeps the surgical writer off the briefing and doctor startup graph (gate 39).
+  const { editJsonConfigFile } = await import('@cleocode/caamp/atomic');
   await editJsonConfigFile(file, (config) => {
     const planned = codexGlobalEdits(config, events);
     result = planned.result;
@@ -1131,6 +1132,7 @@ export async function planCodexGlobalHooks(
   const path = codexGlobalHooksPath(env);
   if (nonDirectoryAncestor(dirname(path)) !== null) return { path, action: 'blocked', held: 0 };
   try {
+    const { readManagedJsonConfigFile } = await import('@cleocode/caamp/atomic');
     const planned = codexGlobalEdits(await readManagedJsonConfigFile(path), ['PreToolUse', 'Stop']);
     const action =
       planned.result === 'installed'
@@ -1299,6 +1301,7 @@ export async function migrateProjectCodexHooks(
       unexcludeHookFileFromGit(dirname(dirname(step.path)), CODEX_HOOKS_FILE);
       continue;
     }
+    const { editJsonConfigFile } = await import('@cleocode/caamp/atomic');
     await editJsonConfigFile(step.path, (config) => {
       const planned = codexRemovalEdits(config);
       // Re-checked under the lock: a hook added since the plan may now follow CLEO's.
