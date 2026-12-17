@@ -49,24 +49,29 @@ cleo session job remove job_1a2b3c4d   # stopped for good, or restarted and re-r
 Without `--pid` a job is reported gone only after a reboot. The registry is
 `.cleo/background-jobs.json`, machine-local and never committed.
 
-### END (ALWAYS when stopping)
+### STOP (nothing required)
 
 ```bash
-ct complete <id>               # Complete current
-ct archive                     # Clean up done tasks
-ct session end --note "Progress"   # this terminal's session; elsewhere: --session <id>
+ct complete <id>               # Complete current, when it is done
 ```
 
-Leave a structured continuation, not only a note (T14959). Each flag repeats,
-one item per value; `--note` stays optional free text. `cleo resume`
-(`continuity[].continuation`) and `cleo briefing` (`lastSession.handoff.continuation`)
-show it to the next agent:
+Stopping needs no session end and no handoff (D11268, T14997): a crash or a
+forgotten `session end` loses nothing. `cleo resume` shows each in-flight
+task's latest intent drawn from what you already write. Keep it current with
+normal work:
 
 ```bash
-cleo session end --changed "T123: parser fixed" --next-action "rerun CI on #456" \
-  --blocker "owner answer D789" --branch task/T123 --worktree /path/to/wt \
-  --pr-head "#456@abc1234" --ref D789 --ref doc:parser-spec
+cleo update T123 --note "rebasing on main, then rerun CI on #456"   # what next, why
+cleo update T123 --waiting-on person --waiting-for "kimi-dev replies" --waiting-until 2026-12-17T09:00:00Z
+cleo memory decision-store --decision "do not merge #456 until #455 lands" --rationale "shared migration" --linked-task T123
 ```
+
+Commits, PR bodies, review verdicts, `cleo ask` questions and mbx threads that
+cite the task count too. `cleo session end` stays available and optional; its
+`--note` and structured continuation flags (T14959: `--changed`,
+`--next-action`, `--blocker`, `--branch`, `--worktree`, `--pr-head`,
+`--ref`) are shown by `cleo resume` (`continuity[].continuation`) and
+`cleo briefing` when given.
 
 Sessions are terminal-bound: from a terminal that did not start/resume the
 session, `session end` fails with `E_SESSION_UNBOUND` rather than ending the

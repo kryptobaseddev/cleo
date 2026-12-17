@@ -99,6 +99,8 @@ export function taskToRecord(task: Task): TaskRecord {
     ...(task.cancellationKind ? { cancellationKind: task.cancellationKind } : {}),
     ...(task.replacedBy ? { replacedBy: task.replacedBy } : {}),
     ...(task.waitingOn ? { waitingOn: task.waitingOn } : {}),
+    ...(task.waitingFor ? { waitingFor: task.waitingFor } : {}),
+    ...(task.waitingUntil ? { waitingUntil: task.waitingUntil } : {}),
     blockedBy: task.blockedBy ? [task.blockedBy] : undefined,
     ...(relationCounts ? { relationCounts } : {}),
     pipelineStage: task.pipelineStage ?? null,

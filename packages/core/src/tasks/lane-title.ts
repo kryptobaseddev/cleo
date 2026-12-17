@@ -109,3 +109,79 @@ export function parseWaitingOn(
     details: { field: 'waitingOn', expected: valid, actual: value },
   });
 }
+
+/** Longest stored wait trigger (T14997): one line a board can show. */
+const WAITING_FOR_MAX = 240;
+
+/**
+ * Parse a `waitingFor` input (T14997): the party or condition that ends a
+ * wait. An empty string or `null` clears it.
+ *
+ * @param value - Raw input.
+ * @returns The trimmed text, `null` to clear, or undefined when absent.
+ * @throws CleoError E_VALIDATION when longer than 240 characters.
+ */
+export function parseWaitingFor(value: string | null | undefined): string | null | undefined {
+  if (value === undefined) return undefined;
+  const text = value === null ? '' : value.trim();
+  if (text === '' || text === WAITING_ON_CLEAR) return null;
+  if (text.length <= WAITING_FOR_MAX) return text;
+  // @sync-invariant none:input-shape waitingFor is one line of at most 240 characters before any write
+  throw new CleoError(
+    ExitCode.VALIDATION_ERROR,
+    `waitingFor must be at most ${WAITING_FOR_MAX} characters`,
+    {
+      fix: 'Pass --waiting-for with a short party or condition, e.g. "kimi-dev replies" or "#3199 merged"',
+      details: {
+        field: 'waitingFor',
+        expected: `<= ${WAITING_FOR_MAX} chars`,
+        actual: text.length,
+      },
+    },
+  );
+}
+
+/**
+ * Parse a `waitingUntil` input (T14997): when to look at the wait again. Any
+ * date `Date.parse` reads is stored as ISO-8601 UTC; an empty string,
+ * {@link WAITING_ON_CLEAR} or `null` clears it.
+ *
+ * @param value - Raw input.
+ * @returns The ISO instant, `null` to clear, or undefined when absent.
+ * @throws CleoError E_VALIDATION when the value is not a date.
+ */
+export function parseWaitingUntil(value: string | null | undefined): string | null | undefined {
+  if (value === undefined) return undefined;
+  const text = value === null ? '' : value.trim();
+  if (text === '' || text === WAITING_ON_CLEAR) return null;
+  const ms = Date.parse(text);
+  if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  // @sync-invariant none:input-shape waitingUntil must be a date before any write
+  throw new CleoError(ExitCode.VALIDATION_ERROR, 'waitingUntil must be a date', {
+    fix: 'Pass --waiting-until with an ISO-8601 date, e.g. 2026-12-17T09:00:00Z',
+    details: { field: 'waitingUntil', expected: 'ISO-8601 date', actual: text },
+  });
+}
+
+/**
+ * Refuse a wait trigger on a task that waits on nothing (T14997): the trigger
+ * says what ends a wait, so it needs `waitingOn` first. Clearing is always allowed.
+ *
+ * @param waitingOn - The task's waiting-on value after this update.
+ * @param waitingFor - The parsed `waitingFor` input.
+ * @param waitingUntil - The parsed `waitingUntil` input.
+ * @throws CleoError E_VALIDATION when a trigger is set and `waitingOn` is null.
+ */
+export function assertWaitTrigger(
+  waitingOn: TaskWaitingOn | null,
+  waitingFor: string | null | undefined,
+  waitingUntil: string | null | undefined,
+): void {
+  const setting = (waitingFor ?? null) !== null || (waitingUntil ?? null) !== null;
+  if (!setting || waitingOn !== null) return;
+  // @sync-invariant none:input-shape a wait trigger needs waitingOn before any write
+  throw new CleoError(ExitCode.VALIDATION_ERROR, 'a wait trigger needs --waiting-on', {
+    fix: `Pass --waiting-on with one of: ${TASK_WAITING_ON.join(', ')} together with --waiting-for or --waiting-until`,
+    details: { field: 'waitingOn', expected: TASK_WAITING_ON.join(', '), actual: null },
+  });
+}

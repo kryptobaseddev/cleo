@@ -418,6 +418,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       (await import('../commands/doctor-agentmbx.js')).doctorAgentMbxCommand as CommandDef,
   },
   {
+    exportName: 'doctorBindingsCommand',
+    name: 'bindings',
+    description:
+      'Check every branch, worktree and open PR against the task it is bound to: unbound, renamed, ',
+    load: async () =>
+      (await import('../commands/doctor-bindings.js')).doctorBindingsCommand as CommandDef,
+  },
+  {
     exportName: 'doctorCredentialsCommand',
     name: 'credentials',
     description:

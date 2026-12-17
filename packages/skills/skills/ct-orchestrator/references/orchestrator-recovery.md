@@ -73,9 +73,9 @@ cleo config set retention.autoEndActiveAfterDays 14  # Extend to 2 weeks
 
 ### Best Practices
 
-1. **Session end on completion**: Always end sessions when work completes
+1. **Session end is optional**: a crash or skipped end loses nothing; `cleo resume` derives each task's intent
    ```bash
-   cleo session end --note "Epic T1575 phase 1 complete"
+   cleo update T1575 --note "phase 1 complete; phase 2 waits on #456"
    ```
 
 2. **Session suspend for long waits**: Suspend when blocked on external factors

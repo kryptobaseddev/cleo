@@ -5309,6 +5309,8 @@ export type MutateTasksUpdateData = {
         scope?: 'project' | 'feature' | 'unit';
         severity?: 'P0' | 'P1' | 'P2' | 'P3';
         waitingOn?: 'owner' | 'person' | 'pr' | 'lab' | 'ci' | 'none';
+        waitingFor?: string;
+        waitingUntil?: string;
         reason?: string;
         dependsWaiver?: string;
         blockedBy?: string;
