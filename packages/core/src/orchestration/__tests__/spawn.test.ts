@@ -329,9 +329,14 @@ describe('composeSpawnPayload — full envelope', () => {
   });
 
   it.each([
-    [true, true],
-    [false, false],
-  ])('auto-tier worker (tier 0) with leadWorker.v1=%s names the lead mailbox: %s (T14429)', async (flag, expected) => {
+    { flag: true, explicit: false, expected: true },
+    { flag: false, explicit: false, expected: false },
+    { flag: false, explicit: true, expected: true },
+  ])('auto-tier worker names its lead with leadWorker.v1=$flag and explicit routing=$explicit: $expected', async ({
+    flag,
+    explicit,
+    expected,
+  }) => {
     mkdirSync(join(env.projectRoot, '.cleo'), { recursive: true });
     writeFileSync(
       join(env.projectRoot, '.cleo', 'config.json'),
@@ -349,6 +354,7 @@ describe('composeSpawnPayload — full envelope', () => {
           harnessHint: 'generic',
           projectRoot: env.projectRoot,
           leadMailbox: 'lead-t9000',
+          ...(explicit ? { explicitLeadMailbox: true } : {}),
         },
       );
       expect(payload.tier).toBe(0);

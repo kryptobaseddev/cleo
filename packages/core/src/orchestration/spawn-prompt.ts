@@ -351,6 +351,8 @@ export interface BuildSpawnPromptInput {
    * @task T13943
    */
   leadMailbox?: string;
+  /** The caller explicitly requested a verified return address, even for tier zero. */
+  explicitLeadMailbox?: boolean;
   /**
    * AgentMBX mailbox this agent claims (`t123-worker`), set when spawn posts it
    * to the Nexus hub directory (T14884). The Agent Coordination section names
@@ -361,7 +363,7 @@ export interface BuildSpawnPromptInput {
    * Whether `orchestrate.leadWorker.v1` is on. With it on and a
    * {@link leadMailbox} known, a tier-0 prompt (which has no Agent
    * Coordination section) carries one line naming the lead mailbox and how to
-   * report. Off or absent leaves tier 0 unchanged.
+   * report. Explicit routing also includes the address when this flag is off.
    *
    * @task T14429
    */
@@ -1875,7 +1877,7 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
     authoredSections.push(
       buildAgentCoordinationBlock(taskId, input.leadMailbox, input.workerMailbox),
     );
-  } else if (input.leadWorkerV1 === true && input.leadMailbox) {
+  } else if ((input.leadWorkerV1 || input.explicitLeadMailbox) && input.leadMailbox) {
     // T14429 — tier 0 stays minimal, but a lead/worker worker needs its address.
     authoredSections.push(buildTier0LeadReportLine(taskId, input.leadMailbox));
   }

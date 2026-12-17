@@ -1135,6 +1135,7 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
       positionals: 1,
       flags: {
         '--base': 'value',
+        '--lead-mbx': 'value',
         '--adapter': 'value',
         '--override': 'boolean',
         '--override-reason': 'value',
