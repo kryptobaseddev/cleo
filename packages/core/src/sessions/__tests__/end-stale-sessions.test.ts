@@ -37,6 +37,7 @@ import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/t
 import {
   bindTerminalToSession,
   getSession,
+  listSessionBindingKeys,
   resolveTerminalBinding,
 } from '../../store/session-store.js';
 import { endStaleSessions } from '../index.js';
@@ -319,6 +320,20 @@ describe('cleo session end --stale (T14708)', () => {
     expect(bound.map((k) => k.kind)).toEqual(['provider', kind, 'harness']);
     const result = await endStaleSessions(env.tempDir, STALE_7D, staleOpts);
     expect(result.ended).toContain(DEAD);
+  });
+
+  it('keeps a worktree-bound session whose harness died as liveness-unknown (unchanged by T14996)', async () => {
+    const TREE = 'ses_20261110000000_wtdead';
+    await env.accessor.upsertSingleSession(session(TREE, old));
+    await bindTerminalToSession(TREE, env.tempDir, [
+      { key: 'worktree:/w/stale-tree', source: 'cwd', kind: 'worktree' },
+      harnessKey('Fri Jan 2 00:00:00 1970'),
+    ]);
+    // The dead harness is recorded: only the worktree row keeps it.
+    expect((await listSessionBindingKeys([TREE], env.tempDir)).get(TREE)).toHaveLength(2);
+    const result = await endStaleSessions(env.tempDir, STALE_7D, staleOpts);
+    expect(result.ended).not.toContain(TREE);
+    expect(result.excluded).toContainEqual({ sessionId: TREE, reason: 'liveness-unknown' });
   });
 
   it('keeps a session resumed under the same provider id by a new harness process (T14741)', async () => {

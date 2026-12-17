@@ -60,6 +60,33 @@ export interface RegisterBackgroundJobInput {
   sessionId: string;
 }
 
+/**
+ * Paths a reboot or temp cleanup deletes (T14996): a harness session
+ * scratchpad, `/tmp` (`/private/tmp` on macOS), the per-user temp root under
+ * `/var/folders`, or `$TMPDIR`. A job whose script lives there cannot be
+ * restarted from its hint after the scratchpad is gone.
+ */
+const NON_DURABLE_PATH =
+  /\/scratchpad(?:\/|\b)|(?:^|[\s'"=:(])(?:\/private)?\/tmp\/|\/var\/folders\/|\$\{?TMPDIR\b/;
+
+/**
+ * Whether a job's command or restart hint names a session scratchpad or temp
+ * directory (T14996), so its script will not survive a reboot or cleanup.
+ *
+ * @param job - The command and restart hint.
+ * @returns `true` when either names a non-durable path.
+ * @example
+ * ```ts
+ * isNonDurableJob({ command: 'bash /private/tmp/claude-501/s/1/scratchpad/loop.sh', restartHint: '' }); // true
+ * ```
+ * @task T14996
+ */
+export function isNonDurableJob(
+  job: Pick<SessionBackgroundJob, 'command' | 'restartHint'>,
+): boolean {
+  return NON_DURABLE_PATH.test(job.command) || NON_DURABLE_PATH.test(job.restartHint);
+}
+
 /** Host probes, injectable for tests. */
 export interface BackgroundJobProbe {
   /** `true` when a process with this id runs. */
@@ -163,24 +190,25 @@ export async function registerBackgroundJob(
  *
  * @param job - A registered job.
  * @param probe - Host probe.
- * @returns The job with its state.
+ * @returns The job with its state, and whether its script lives in a non-durable path (T14996).
  * @task T14923
  */
 export function probeBackgroundJob(
   job: SessionBackgroundJob,
   probe: BackgroundJobProbe = hostBackgroundJobProbe,
 ): SessionBackgroundJobStatus {
+  const nonDurable = isNonDurableJob(job);
   const registeredBoot = Date.parse(job.bootAt);
   if (
     Number.isFinite(registeredBoot) &&
     probe.bootAtMs() - registeredBoot > SAME_BOOT_TOLERANCE_MS
   ) {
-    return { ...job, state: 'gone', goneReason: 'reboot' };
+    return { ...job, state: 'gone', goneReason: 'reboot', nonDurable };
   }
-  if (job.pid === null) return { ...job, state: 'unknown', goneReason: null };
+  if (job.pid === null) return { ...job, state: 'unknown', goneReason: null, nonDurable };
   return probe.isAlive(job.pid)
-    ? { ...job, state: 'running', goneReason: null }
-    : { ...job, state: 'gone', goneReason: 'exited' };
+    ? { ...job, state: 'running', goneReason: null, nonDurable }
+    : { ...job, state: 'gone', goneReason: 'exited', nonDurable };
 }
 
 /**

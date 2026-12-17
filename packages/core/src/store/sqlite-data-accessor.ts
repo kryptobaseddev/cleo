@@ -70,6 +70,7 @@ import type {
   QueryTasksResult,
   TaskAuditLogQuery,
   TaskAuditLogRow,
+  TaskClaimGeneration,
   TaskClaimGuard,
   TaskClaimRequest,
   TaskFieldUpdates,
@@ -3606,7 +3607,7 @@ async function createOwnedSqliteDataAccessor(
 
     async unclaimTask(
       taskId: string,
-      release: { sessionId: string | null; force?: boolean },
+      release: { sessionId: string | null; force?: boolean; expect?: TaskClaimGeneration },
     ): Promise<boolean> {
       const now = new Date().toISOString();
       return accessor.transaction(async () => {
@@ -3614,6 +3615,15 @@ async function createOwnedSqliteDataAccessor(
         if (!task) throw new Error(`Task not found: ${taskId}`);
         const held = task.claim;
         if (!held) return false;
+        // T14996: a lease renewed or replaced since the caller read it is not
+        // the one it judged; leave it alone.
+        const expected = release.expect;
+        if (
+          expected &&
+          (held.sessionId !== expected.sessionId || held.leaseExpiresAt !== expected.leaseExpiresAt)
+        ) {
+          return false;
+        }
         await accessor.updateTaskFields(
           taskId,
           { claimedBySession: null, claimedByAgent: null, claimedAt: null, leaseExpiresAt: null },

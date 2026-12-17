@@ -654,9 +654,24 @@ export async function sessionStart(
     const allActive = (await accessor.loadSessions({ status: 'active' })).filter(
       (s: Session) => s.status === 'active',
     );
-    const conflict = params.agentHandle
+    let conflict = params.agentHandle
       ? { held: null, blocking: allActive.filter((s) => s.agentHandle === params.agentHandle) }
       : await findSessionStartConflicts(allActive, projectRoot);
+    // T14996: a session CLEO started implicitly that this caller's terminal
+    // owns, and that no other live process runs, is replaced by the explicit
+    // start; the tasks it held move to the new session below, audited. A live
+    // implicit session of another process (a shared handle alone) still conflicts.
+    let supersededClaims: string[] = [];
+    let supersededFrom: string | null = null;
+    const [implicit] = conflict.blocking;
+    if (implicit && conflict.blocking.length === 1 && conflict.held?.session.id === implicit.id) {
+      const recovery = await import('../sessions/orphan-recovery.js');
+      if (await recovery.isSupersedableImplicit(projectRoot, implicit)) {
+        supersededClaims = await recovery.supersedeImplicitSession(projectRoot, implicit.id);
+        supersededFrom = implicit.id;
+        conflict = { held: null, blocking: [] };
+      }
+    }
     if (conflict.blocking.length > 0) {
       return sessionStartConflictError(
         conflict.held,
@@ -776,6 +791,15 @@ export async function sessionStart(
     // T14869: report what binds the caller; an env export is needed only
     // when nothing does.
     const boundTo = await bindCallingTerminalKinds(sessionId, projectRoot);
+    if (supersededFrom && supersededClaims.length > 0) {
+      const { reclaimTasks } = await import('../sessions/orphan-recovery.js');
+      await reclaimTasks(
+        projectRoot,
+        supersededClaims,
+        { sessionId, agentId: agentIdentifier },
+        supersededFrom,
+      );
+    }
 
     // Now update predecessor's nextSessionId
     if (previousSessionId) {

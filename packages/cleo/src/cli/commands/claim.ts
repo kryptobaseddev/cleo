@@ -15,7 +15,8 @@ import { cliError, cliOutput } from '../renderers/index.js';
  * (`cleo assignee`) and never written here.
  *
  * Dispatches to tasks.claim (mutate). Requires a bound session: the lease
- * names it as the holder.
+ * names it as the holder. `cleo claim adopt <sessionId>` (T14996) claims every
+ * task an orphaned session held, through `@cleocode/core/sessions/orphan-recovery`.
  */
 export const claimCommand = defineCommand({
   meta: {
@@ -26,12 +27,14 @@ export const claimCommand = defineCommand({
   args: {
     taskId: {
       type: 'positional',
-      description: "Task ID to claim, or 'show' / 'status' to read a lease (cleo claim show T123)",
+      description:
+        "Task ID to claim, 'show' / 'status' to read a lease (cleo claim show T123), or 'adopt' to take over an orphaned session's claims (cleo claim adopt <sessionId>)",
       required: true,
     },
     target: {
       type: 'positional',
-      description: "With 'show' / 'status': the task whose lease to read (read-only)",
+      description:
+        "With 'show' / 'status': the task whose lease to read (read-only); with 'adopt': the orphaned session",
       required: false,
     },
     agent: {
@@ -54,6 +57,25 @@ export const claimCommand = defineCommand({
     },
   },
   async run({ args }) {
+    // T14996: cleo claim adopt <sessionId> claims, in one call, every task an orphaned session held.
+    if (args.taskId === 'adopt') {
+      const orphan = typeof args.target === 'string' ? args.target : '';
+      if (!orphan) {
+        cliError('cleo claim adopt needs the orphaned session id', 6, {
+          name: 'E_VALIDATION',
+          fix: 'cleo resume (data.orphans[].adopt names the command)',
+        });
+        process.exitCode = 6;
+        return;
+      }
+      const { getProjectRoot } = await import('@cleocode/core/paths.js');
+      const { adoptSessionClaims } = await import('@cleocode/core/sessions/orphan-recovery');
+      cliOutput(await adoptSessionClaims(getProjectRoot(), orphan), {
+        command: 'claim',
+        operation: 'tasks.claim',
+      });
+      return;
+    }
     // T14863: cleo claim show T123 / claim status T123 reads the lease and never writes.
     if (args.taskId === 'show' || args.taskId === 'status') {
       await dispatchFromCli(

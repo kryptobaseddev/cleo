@@ -239,14 +239,15 @@ export async function releaseUnownedClaims(
       skipped.push({ taskId, reason });
       continue;
     }
-    // The holder may have come back since the read: release only the claim we listed.
-    const current = await accessor.loadSingleTask(taskId);
-    if (current?.claim?.sessionId !== item.sessionId) {
-      skipped.push({ taskId, reason: 'claim changed hands since it was read' });
-      continue;
-    }
-    if (await accessor.unclaimTask(taskId, { sessionId: claimant.sessionId, force: true })) {
+    // The holder may have come back since the read (T14996): release only the
+    // lease that was read; one renewed or replaced since stays, atomically.
+    const expect = { sessionId: item.sessionId, leaseExpiresAt: item.leaseExpiresAt };
+    if (
+      await accessor.unclaimTask(taskId, { sessionId: claimant.sessionId, force: true, expect })
+    ) {
       released.push(item);
+    } else {
+      skipped.push({ taskId, reason: 'claim changed hands or was renewed since it was read' });
     }
   }
   return {

@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.18.0
+version: 2.19.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.18.0
+  version: 2.19.0
   tier: core
   install: harness
   covers:
@@ -29,7 +29,7 @@ metadata:
     - packages/core/src/validation/protocols/cant/implementation.cant
     - packages/core/src/validation/protocols/protocols-markdown/implementation.md
   loomStage: implementation
-  lastReviewed: 2026-12-14
+  lastReviewed: 2026-12-16
   stability: stable
 ---
 
@@ -391,6 +391,34 @@ releases every unowned claim in one audited command, then respawns each task:
 cleo unclaim --unowned --dry-run           # list them, release nothing
 cleo unclaim --unowned                     # release all; prints the spawn commands
 cleo unclaim T1234 --unowned --offline-minutes 90   # one task, another threshold
+```
+
+A crash or a forgotten `session end` loses nothing (T14996). A session whose
+harness process is proven gone is closed by the next unbound mutation or
+`cleo resume`: CLEO first writes the handoff a clean end would, with a
+continuation derived from the audit log, its claims, branch commits and linked
+PRs, and only then releases its claims (if that write fails, the session keeps
+every claim, nothing of it is released, and `recovery.failed` says so). A
+session nothing proves gone (a Claude Code or Codex session id records no
+process, or no binding at all) is never closed, however long it was silent:
+`cleo resume` reports it under `recovery.kept` as `liveness-unknown`.
+`claude --resume` or `codex resume` (same provider id, same harness kind and
+worktree) keeps its session after a crash, with an audited
+`session_crash_resumed` receipt and a once-only notice (`resumed session X
+after crash; claims A, B kept`); the same id from another worktree or harness
+kind, from a non-resumable provider, or from a caller with no harness record
+never matches. Concurrent implicit starts in one terminal scope yield one
+session: the later caller joins it. A mutation with no
+bound session starts one when the terminal identity is unambiguous (never for
+an unqualified caller of a harness live agents share, and never taking a
+worktree a live session owns); in the same harness and worktree it continues
+the crashed session once and adopts its claims, reported as
+`W_SESSION_CONTINUED`. From anywhere else, `cleo resume` lists the dead
+session under `orphans` (each orphan is offered once), and one audited call
+takes its claims:
+
+```bash
+cleo claim adopt ses_20261216100000_abc123   # claim every task the orphan held
 ```
 
 ---
