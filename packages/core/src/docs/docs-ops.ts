@@ -1321,14 +1321,28 @@ export async function publishDocs(opts: {
 }): Promise<DocsPublishResult> {
   const root = opts.projectRoot ?? getProjectRoot();
   const blobs = await blobList(opts.ownerId, root).catch(() => []);
+  const store = createAttachmentStore();
+  // T14288: a slug (live or alias) resolves through the doc's identity to its
+  // head content, before any manifest lookup: an owner's blob that merely
+  // carries the slug as its name (last write wins) is never the doc.
+  const slugHit = opts.attachmentId
+    ? await (async () => {
+        const { resolveDocRef } = await import('./slug-rename.js');
+        const ref = await resolveDocRef(root, opts.attachmentId ?? '').catch(() => null);
+        const meta = ref ? await store.getMetadata(ref.ownRow.id, root).catch(() => null) : null;
+        return ref && meta ? { ...meta, sha256: ref.sha256 } : undefined;
+      })()
+    : undefined;
 
   // Select target blob. When attachmentId is provided, match by sha256, blob name,
   // or legacy attachment row ID. Otherwise, pick the most recently uploaded blob.
-  let target = opts.attachmentId
-    ? blobs.find((b) => b.sha256 === opts.attachmentId || b.name === opts.attachmentId)
-    : blobs.length
-      ? blobs.reduce((latest, b) => ((b.uploadedAt ?? 0) > (latest.uploadedAt ?? 0) ? b : latest))
-      : undefined;
+  let target = slugHit
+    ? undefined
+    : opts.attachmentId
+      ? blobs.find((b) => b.sha256 === opts.attachmentId || b.name === opts.attachmentId)
+      : blobs.length
+        ? blobs.reduce((latest, b) => ((b.uploadedAt ?? 0) > (latest.uploadedAt ?? 0) ? b : latest))
+        : undefined;
 
   let canonicalBytes: Uint8Array | undefined;
   if (!target) {
@@ -1338,23 +1352,17 @@ export async function publishDocs(opts: {
     // legacy `.cleo/attachments/sha256/` tree has no read path here, so a doc
     // whose bytes were never mirrored/consolidated fails loudly instead of
     // silently publishing stale legacy bytes.
-    const store = createAttachmentStore();
-    // T14288: a slug (live or alias) resolves to the doc's head content.
-    const bySlug = async (slug: string) => {
-      const { resolveDocRef } = await import('./slug-rename.js');
-      const ref = await resolveDocRef(root, slug).catch(() => null);
-      const meta = ref ? await store.getMetadata(ref.ownRow.id, root).catch(() => null) : null;
-      return ref && meta ? { ...meta, sha256: ref.sha256 } : undefined;
-    };
     const metadata = opts.attachmentId
-      ? ((await store.getMetadata(opts.attachmentId, root).catch(() => null)) ??
-        (await bySlug(opts.attachmentId)))
+      ? (slugHit ?? (await store.getMetadata(opts.attachmentId, root).catch(() => null)))
       : (await store.listByOwner('task', opts.ownerId, root).catch(() => [])).sort((a, b) =>
           b.createdAt.localeCompare(a.createdAt),
         )[0];
     if (metadata) {
       // Preserve UUID-to-registry-blob lookup, still scoped to this owner's manifest.
       target = blobs.find((entry) => entry.sha256 === metadata.sha256);
+      // T14288: the bytes come by content address; the entry's name may since
+      // hold other bytes (the manifest keeps the last write per name).
+      if (target) canonicalBytes = (await blobReadBySha(metadata.sha256, root)) ?? undefined;
       if (!target) {
         const owners = await store.listRefs(metadata.id, root);
         const owner = owners.find((ref) => ref.ownerId === opts.ownerId);
