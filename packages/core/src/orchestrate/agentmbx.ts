@@ -1023,8 +1023,9 @@ export async function resolveLeadMailbox(
 /**
  * npm range of the in-process `agentmbx/core` API this seam targets.
  * `agentmbx@0.5.64` publishes `exports["./core"]` (`openMailbox`, `Mailbox`).
- * CLEO does not depend on it yet: the CLI runner stays the default, and a host
- * that has the package passes `openMailbox` to {@link createAgentMbxCoreTransport}.
+ * `@cleocode/cleo` depends on agentmbx, but the CLI runner stays the default; a
+ * caller passes `openMailbox` from the copy `chooseAgentMbxModule` picks (the
+ * host install first) to {@link createAgentMbxCoreTransport}.
  */
 export const AGENTMBX_CORE_TARGET = '^0.5.64';
 

@@ -618,6 +618,13 @@ describe('cleo resume cold start past the briefing cap (T14919)', () => {
     expect(board.spawnCommands[0]).toBe('cleo orchestrate spawn T9002');
     expect(board.spawnCommands[1]).toBe('cleo orchestrate spawn T9005');
     expect(board.mergeQueue.prs[0]?.tasks).toEqual(['T9001']);
+    // T14998: PRs without migrations are placed by their tasks' depends edges.
+    expect(board.mergeQueue.order).toEqual({
+      migrations: [],
+      others: [{ pr: 42, after: [] }],
+      cycle: [],
+      missing: [],
+    });
     const epic = board.epics.items.find((item) => item.epicId === 'T9000');
     expect(epic).toMatchObject({ title: 'Board epic', finished: 1 });
     expect(epic?.open).toMatchObject({ active: 1, paused: 1, blocked: 1, ready: 1, proposed: 1 });

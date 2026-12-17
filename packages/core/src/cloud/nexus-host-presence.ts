@@ -29,10 +29,7 @@
  * @task T14884
  */
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { readFileSync, statSync } from 'node:fs';
 import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
 import { conduitFetch } from '../conduit/cloud-endpoint.js';
 
@@ -304,33 +301,6 @@ export function hostPresenceEnrolled(
   );
 }
 
-/**
- * Candidate specifiers for `agentmbx/relay` (agentmbx >= 0.5.65):
- * `CLEO_AGENTMBX_RELAY`, the bare package, then the package the agentmbx setup
- * launcher runs.
- *
- * @param env - Environment.
- * @param home - Home directory.
- * @param read - Reads the launcher (tests inject).
- * @returns Import specifiers.
- */
-export function agentMbxRelayCandidates(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  home: string = homedir(),
-  read: (path: string) => string | null = (p) => (existsSync(p) ? readFileSync(p, 'utf8') : null),
-): string[] {
-  const out: string[] = [];
-  const override = env['CLEO_AGENTMBX_RELAY']?.trim();
-  if (override) out.push(override.startsWith('/') ? pathToFileURL(override).href : override);
-  out.push('agentmbx/relay');
-  const launcher = read(join(home, '.local', 'share', 'agentmbx', 'bin', 'agentmbx'));
-  const entry = launcher?.match(/^AGENTMBX_ENTRY='([^']+)'$/m)?.[1];
-  if (entry?.startsWith('/')) {
-    out.push(pathToFileURL(join(dirname(dirname(entry)), 'dist', 'relay-stateless.js')).href);
-  }
-  return out;
-}
-
 /** The `agentmbx/relay` export this module signs with. */
 interface RelayHostSignerModule {
   hostSigner(key: { privateKey: string; publicKey?: string }): {
@@ -368,19 +338,20 @@ export async function loadHostPresenceSigner(
     privateKey: parsed.privateKey,
     ...(typeof parsed.publicKey === 'string' ? { publicKey: parsed.publicKey } : {}),
   };
-  for (const spec of agentMbxRelayCandidates(env)) {
-    try {
-      const mod = (await import(spec)) as Partial<RelayHostSignerModule>;
-      if (typeof mod.hostSigner === 'function') {
-        const signer = mod.hostSigner(key);
-        return (m) => signer.sign(m);
-      }
-    } catch {
-      // try the next candidate
-    }
+  // The host's install first; the bundled copy only on a host without one (ADR-100).
+  const { chooseAgentMbxModule } = await import('../orchestrate/agentmbx-host.js');
+  const choice = await chooseAgentMbxModule('relay', env['CLEO_AGENTMBX_RELAY']);
+  if (!choice.ok) {
+    // @sync-invariant none:local-only no relay signer; registerWorkerPresence catches it
+    throw new Error(`agentmbx/relay cannot load: ${choice.reason}`);
   }
-  // @sync-invariant none:local-only no relay signer; registerWorkerPresence catches it
-  throw new Error('agentmbx/relay is not installed');
+  const mod = (await import(choice.specifier)) as Partial<RelayHostSignerModule>;
+  if (typeof mod.hostSigner !== 'function') {
+    // @sync-invariant none:local-only no relay signer; registerWorkerPresence catches it
+    throw new Error(`agentmbx/relay at ${choice.specifier} has no hostSigner`);
+  }
+  const signer = mod.hostSigner(key);
+  return (m) => signer.sign(m);
 }
 
 /**

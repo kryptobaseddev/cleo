@@ -87,16 +87,19 @@ export function isTaskId(value: unknown): value is string {
 }
 
 /**
- * Argv of the list read: a workspace's epics, or one task's direct children.
+ * List one tier across the project, or one node's direct children at any depth.
  *
- * @param request - Parent id (children) or status filter (epics), and the page offset.
+ * @param request - Parent id (children) or tier and status (project), and the page offset.
  * @returns The argv, or `null` when a field is not one this plugin sends.
  */
 export function listArgv(request: {
+  root?: unknown;
   parentId?: unknown;
   status?: unknown;
   offset?: unknown;
 }): string[] | null {
+  const root = request.root === undefined ? 'epic' : request.root;
+  if (root !== 'saga' && root !== 'epic' && root !== 'task') return null;
   const offset = request.offset ?? 0;
   if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0 || offset > 100_000) {
     return null;
@@ -105,10 +108,10 @@ export function listArgv(request: {
   if (request.parentId !== undefined) {
     return isTaskId(request.parentId) ? ['list', '--parent', request.parentId, ...page] : null;
   }
-  const status = request.status ?? 'active';
+  const status = request.status ?? (request.root === undefined ? 'active' : 'all');
   if (!STATUS_FILTERS.some((known) => known === status)) return null;
   const filter = status === 'all' ? [] : ['--status', String(status)];
-  return ['list', '--type', 'epic', ...filter, ...page];
+  return ['list', '--type', root, ...filter, ...page];
 }
 
 /**
@@ -174,6 +177,8 @@ export function readEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS
     if (name.startsWith('CLEO_') && name !== KEPT_CLEO_ENV) continue;
     env[name] = value;
   }
+  // Search and full-context have no --no-refresh switch. Keep every read index-only.
+  env['CLEO_NEXUS_AUTO_REFRESH'] = 'false';
   env['NO_COLOR'] = '1';
   return env;
 }

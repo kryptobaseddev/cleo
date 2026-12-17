@@ -820,6 +820,10 @@ const handoffCommand = defineCommand({
 const spawnExecuteCommand = defineCommand({
   meta: { name: 'spawn-execute', description: 'Execute spawn for a task via the adapter registry' },
   args: {
+    'lead-mbx': {
+      type: 'string',
+      description: 'Route worker reports to this verified, held AgentMBX mailbox.',
+    },
     adapter: {
       type: 'string',
       description: 'Explicit harness (default: verified Orca rotation, otherwise native selection)',
@@ -857,6 +861,7 @@ const spawnExecuteCommand = defineCommand({
       {
         taskId: args.taskId,
         ...(args.adapter !== undefined ? { adapterId: args.adapter } : {}),
+        ...(args['lead-mbx'] !== undefined ? { leadMbx: args['lead-mbx'] } : {}),
         ...(args.base !== undefined ? { baseRef: args.base } : {}),
         ...(args.override === true
           ? {
