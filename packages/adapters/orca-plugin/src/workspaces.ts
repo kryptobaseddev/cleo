@@ -1,11 +1,16 @@
 /**
- * Workspace selection policy of the CLEO Orca plugin (T14462).
+ * Workspace selection policy of the CLEO Orca plugin (T14462, T14451).
  *
- * Orca lists workspaces on every host it reaches, and its focused-workspace
- * context carries a name and branch but no id or path. A local `cleo`
- * subprocess must therefore never run on a path just because Orca listed it:
- * the person picks one workspace explicitly, and every read re-checks that the
- * id still names the same host and path and that the host is this machine.
+ * Orca lists workspaces on every host it reaches. A local `cleo` subprocess
+ * must therefore never run on a path just because Orca listed it: the panel
+ * names one workspace by id, host and path (the focused one, or one the person
+ * picked), and every read re-checks that the id still names the same host and
+ * path and that the host is this machine.
+ *
+ * Since host API 1.7 Orca's focused-workspace context carries the
+ * `workspace.list` id, so following focus is an exact id match. Older context
+ * without an id falls back to matching name and branch, and only a unique
+ * match counts.
  */
 
 import { isAbsolute } from 'node:path';
@@ -20,10 +25,12 @@ export type HostWorkspace = {
   path: string;
   branch: string | null;
   hostId: string | null;
+  /** The Orca project the workspace belongs to (host API 1.7 and later). */
+  projectId?: string | null;
 };
 
-/** Orca's `workspace.readContext` answer: the focused workspace, without id or path. */
-export type FocusContext = { displayName: string; branch: string } | null;
+/** Orca's `workspace.readContext` answer: the focused workspace, by list id when Orca gives one. */
+export type FocusContext = { workspaceId?: string; displayName: string; branch: string } | null;
 
 /**
  * Whether Orca's host id names the machine the plugin worker runs on. Orca
@@ -36,9 +43,14 @@ export function isLocalHost(hostId: string | null): boolean {
   return hostId === null || hostId === 'local';
 }
 
-/** Whether a listed workspace is the focused one, as far as name and branch can tell. */
+/**
+ * Whether a listed workspace is the focused one: by id when Orca named it,
+ * otherwise as far as name and branch can tell.
+ */
 function matchesFocus(workspace: HostWorkspace, focus: FocusContext): boolean {
-  if (focus === null || workspace.name !== focus.displayName) return false;
+  if (focus === null) return false;
+  if (focus.workspaceId !== undefined) return workspace.id === focus.workspaceId;
+  if (workspace.name !== focus.displayName) return false;
   return workspace.branch === null || workspace.branch === focus.branch;
 }
 
@@ -88,8 +100,29 @@ export function buildWorkspaceOptions(
   }
   return {
     workspaces: options,
-    focus: { name: focus?.displayName ?? null, matches: focusMatches.length },
+    focus: {
+      name: focus?.displayName ?? null,
+      workspaceId: focus?.workspaceId ?? null,
+      matches: focusMatches.length,
+    },
   };
+}
+
+/**
+ * The selection the focused workspace resolves to: the one listed workspace
+ * the focus matches, when it is on this machine. `null` when nothing is
+ * focused, the focus is ambiguous, or it is remote.
+ *
+ * @param workspaces - Rows of `workspace.list`.
+ * @param focus - Answer of `workspace.readContext`, or the context of `workspace.changed`.
+ */
+export function focusedSelection(
+  workspaces: readonly HostWorkspace[],
+  focus: FocusContext,
+): WorkspaceSelection | null {
+  const { workspaces: options } = buildWorkspaceOptions(workspaces, focus);
+  const focused = options.find((option) => option.focused && option.blocked === null);
+  return focused ? { id: focused.id, hostId: focused.hostId, path: focused.path } : null;
 }
 
 /**

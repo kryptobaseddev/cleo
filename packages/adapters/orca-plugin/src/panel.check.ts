@@ -42,7 +42,7 @@ const listing = (workspaces: WorkspaceOption[], matches = 0): WorkspaceList => (
   ok: true,
   workspaces,
   truncated: false,
-  focus: { name: matches > 0 ? 'app' : null, matches },
+  focus: { name: matches > 0 ? 'app' : null, workspaceId: null, matches },
 });
 
 const epics: TaskPage = {

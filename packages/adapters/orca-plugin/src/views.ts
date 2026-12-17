@@ -1,5 +1,5 @@
 /**
- * Narrows CLEO envelope data into the plugin's view types (T14462).
+ * Narrows CLEO envelope data into the plugin's view types (T14462, T14451).
  *
  * The worker hands the panel small, bounded view rows instead of raw CLEO
  * records: every field is checked, long text is clipped to what a panel may
@@ -12,9 +12,13 @@ import type {
   AcceptanceRow,
   CleoFailure,
   GateRow,
+  ProjectSummary,
+  StatusCounts,
   TaskDetail,
   TaskPage,
   TaskRow,
+  Wave,
+  WavePlan,
   WorkerClaim,
 } from './protocol.ts';
 
@@ -26,6 +30,9 @@ const MAX_TEXT_LENGTH = 4000;
 
 /** Most acceptance criteria and evidence atoms read from one task. */
 const MAX_ITEMS = 100;
+
+/** Most wave tasks one plan draws; a components panel holds at most 5000 nodes. */
+export const MAX_WAVE_TASKS = 300;
 
 /** A string field, clipped; `null` when absent or not a string. */
 function text(value: unknown, max: number): string | null {
@@ -199,5 +206,104 @@ export function toTaskDetail(data: Record<string, unknown>): TaskDetail | CleoFa
     verificationPassed: verification['passed'] === true,
     claim: toClaim(task['claim']),
     nextAction: text(view['nextAction'], 60),
+  };
+}
+
+/**
+ * Reads CLEO's per-status task counts (the `summary` of `cleo dash`).
+ *
+ * @param value - The `summary` field of a dash envelope.
+ * @returns The counts, or `null` when the field is not a count summary.
+ */
+export function toStatusCounts(value: unknown): StatusCounts | null {
+  if (!isRecord(value)) return null;
+  const values = ['pending', 'active', 'blocked', 'done'].map((key) => count(value[key], -1));
+  if (values.some((n) => n < 0)) return null;
+  const [pending = 0, active = 0, blocked = 0, done = 0] = values;
+  return { pending, active, blocked, done, open: pending + active + blocked };
+}
+
+/** Task rows of one dash list, skipping records without an id. */
+function rowsOf(value: unknown): TaskRow[] {
+  const records = isRecord(value) && Array.isArray(value['tasks']) ? value['tasks'] : value;
+  if (!Array.isArray(records)) return [];
+  return records
+    .slice(0, MAX_ITEMS)
+    .map(toTaskRow)
+    .filter((row) => row !== null);
+}
+
+/**
+ * Reads the `data` of a `cleo dash` envelope as a project summary.
+ *
+ * @param data - `data` of a successful dash envelope.
+ */
+export function toSummary(data: Record<string, unknown>): ProjectSummary | CleoFailure {
+  const counts = toStatusCounts(data['summary']);
+  if (counts === null) {
+    return failure('malformed-envelope', 'CLEO answered the summary read without task counts.');
+  }
+  const work = isRecord(data['taskWork']) ? data['taskWork'] : {};
+  const current = toTaskRow(work['task']);
+  const seen = new Map<string, TaskRow>();
+  const lists = [data['blockedTasks'], data['highPriority'], data['recentCompletions']];
+  for (const row of [...(current ? [current] : []), ...lists.flatMap(rowsOf)]) {
+    if (!seen.has(row.id)) seen.set(row.id, row);
+  }
+  return {
+    ok: true,
+    project: text(data['project'], MAX_TITLE_LENGTH) ?? '(unnamed project)',
+    counts,
+    current,
+    seen: [...seen.values()],
+  };
+}
+
+/**
+ * Reads the `data` of a `cleo deps waves` envelope as a wave plan, keeping at
+ * most {@link MAX_WAVE_TASKS} tasks.
+ *
+ * @param data - `data` of a successful waves envelope.
+ */
+export function toWavePlan(data: Record<string, unknown>): WavePlan | CleoFailure {
+  const records = data['waves'];
+  if (typeof data['epicId'] !== 'string' || !Array.isArray(records)) {
+    return failure('malformed-envelope', 'CLEO answered the wave read without waves.');
+  }
+  const waves: Wave[] = [];
+  let kept = 0;
+  let truncated = false;
+  for (const record of records) {
+    if (!isRecord(record)) continue;
+    const tasks = Array.isArray(record['tasks']) ? record['tasks'] : [];
+    const wave: Wave = {
+      number: count(record['waveNumber'], waves.length + 1),
+      status: text(record['status'], 40) ?? 'unknown',
+      tasks: [],
+    };
+    for (const task of tasks) {
+      if (!isRecord(task) || typeof task['id'] !== 'string') continue;
+      if (kept >= MAX_WAVE_TASKS) {
+        truncated = true;
+        break;
+      }
+      kept += 1;
+      const blockedBy = Array.isArray(task['blockedBy']) ? task['blockedBy'] : [];
+      wave.tasks.push({
+        id: task['id'],
+        title: text(task['title'], MAX_TITLE_LENGTH) ?? '(untitled)',
+        status: text(task['status'], 40) ?? 'unknown',
+        ready: task['ready'] === true,
+        blockedBy: blockedBy.filter((id) => typeof id === 'string').slice(0, 20),
+      });
+    }
+    waves.push(wave);
+  }
+  return {
+    ok: true,
+    epicId: data['epicId'],
+    waves,
+    totalTasks: count(data['totalTasks'], kept),
+    truncated,
   };
 }
