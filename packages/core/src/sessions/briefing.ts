@@ -41,7 +41,6 @@ import {
   compactKnowledgeCoverage,
   compactKnowledgeHealth,
 } from '../doctor/knowledge-summary.js';
-import { toIsoUtc } from '../memory/brain-dates.js';
 import type { LessonEntry } from '../memory/lessons.js';
 import type { SessionMemoryContext } from '../memory/session-memory.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
@@ -501,7 +500,7 @@ export async function computeBriefing(
     const { listLessons } = await import('../memory/lessons.js');
     const focusId = focus?.currentTask ?? null;
     const focusParent = focusId ? (taskMap.get(focusId)?.parentId ?? null) : null;
-    const pool = await listLessons(projectRoot, {
+    let pool = await listLessons(projectRoot, {
       scope: 'all',
       limit: BRIEFING_LESSON_POOL,
       perStore: true,
@@ -518,11 +517,22 @@ export async function computeBriefing(
         mode: 'recency',
         since: new Date(Date.now() - RECENT_PROJECT_OBSERVATION_MS).toISOString(),
       });
-      const known = new Set(pool.map((lesson) => lesson.id));
-      for (const hit of recent.results) {
-        if (known.has(hit.id)) continue;
-        pool.push({ id: hit.id, rule: hit.title, why: '', createdAt: hit.date, scope: 'project' });
-      }
+      // Newer than any lesson outside them, so they lead the pool (a lesson
+      // among them keeps its full rule); the pool stays newest first.
+      const recentIds = new Set(recent.results.map((hit) => hit.id));
+      pool = [
+        ...recent.results.map(
+          (hit): LessonEntry =>
+            pool.find((lesson) => lesson.id === hit.id) ?? {
+              id: hit.id,
+              rule: hit.title,
+              why: '',
+              createdAt: hit.date,
+              scope: 'project',
+            },
+        ),
+        ...pool.filter((lesson) => !recentIds.has(lesson.id)),
+      ];
     } catch (error) {
       knowledgeWarnings.push(
         `Recent project observations unavailable: ${error instanceof Error ? error.message : String(error)}`,
@@ -1555,10 +1565,10 @@ const RECENT_PROJECT_OBSERVATION_MS = 60 * 60 * 1000;
 /**
  * Order lessons for the briefing (T14305): a lesson that names the focused
  * task or its parent comes first, then this project's lessons, then the
- * main brain's; newest first within each (T15050: dates compare as ISO UTC,
- * so a local SQLite date and a synced ISO date order correctly).
+ * main brain's; newest first within each. The pool is already newest first
+ * and the sort is stable, so equal ranks keep that order.
  *
- * @param pool - Current lessons, in any order.
+ * @param pool - Current lessons, newest first.
  * @param focusIds - The focused task id and its parent id, when there are any.
  * @returns The same lessons, most relevant first.
  */
@@ -1566,10 +1576,7 @@ export function rankBriefingLessons(pool: LessonEntry[], focusIds: string[]): Le
   const mentions = (lesson: LessonEntry) =>
     focusIds.some((id) => new RegExp(`\\b${id}\\b`).test(`${lesson.rule}\n${lesson.why}`));
   const rank = (lesson: LessonEntry) => (mentions(lesson) ? 0 : lesson.scope === 'project' ? 1 : 2);
-  const at = (lesson: LessonEntry) => toIsoUtc(lesson.createdAt);
-  return [...pool].sort(
-    (a, b) => rank(a) - rank(b) || (at(a) < at(b) ? 1 : at(a) > at(b) ? -1 : 0),
-  );
+  return [...pool].sort((a, b) => rank(a) - rank(b));
 }
 /** Maximum title length (chars) for blockedTasks/activeEpics entries in diet mode. */
 const MAX_TITLE_LEN_DIET = 60;

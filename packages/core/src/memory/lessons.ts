@@ -143,12 +143,8 @@ export async function listLessons(
     throw new Error(errors.map(([store, error]) => `${store} brain: ${error.message}`).join('; '));
   }
   for (const [store, error] of errors) options.onStoreError?.(store, error);
-  // T15050: a local row's SQLite date and a synced row's ISO date compare in one form.
-  // Loaded on use so `doctor`'s startup graph (gate 39) does not grow.
-  const { toIsoUtc } = await import('./brain-dates.js');
-  const newestFirst = lessons
-    .map((lesson) => ({ lesson, at: toIsoUtc(lesson.createdAt) }))
-    .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
-    .map(({ lesson }) => lesson);
+  const newestFirst = lessons.sort((a, b) =>
+    a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0,
+  );
   return options.perStore ? newestFirst : newestFirst.slice(0, limit);
 }
