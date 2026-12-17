@@ -22,7 +22,7 @@
 
 import { type SpawnSyncReturns, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { GraphIndexFileReport } from '@cleocode/contracts';
@@ -85,15 +85,6 @@ const DEFAULT_EXCLUDED_DIRS = new Set([
   'coverage',
   '.nyc_output',
 ]);
-
-/**
- * Files that mark a directory as the root of a project (T15043).
- *
- * An untracked directory holding `.cleo`, or a `.gitignore` beside one of the
- * manifests below, is a copy of a project (an old export, a build sandbox, a
- * `cp -r` of the repository), not source of this one.
- */
-const PROJECT_MANIFESTS = ['package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod'];
 
 /** Report reason for a skipped project copy (T15043). */
 const PROJECT_COPY_REASON = 'Untracked project copy requires explicit inclusion';
@@ -341,11 +332,14 @@ function trackedDirectories(repoPath: string): Set<string> | null {
 /**
  * Build the project-copy test both traversals share (T15043).
  *
- * A directory is a project copy when it holds `.cleo`, or a `.gitignore`
- * beside a {@link PROJECT_MANIFESTS} file, and git tracks nothing under it.
- * Outside a git work tree nothing can be proven tracked, so only the `.cleo`
- * marker (another CLEO project) counts. Git is asked once, and only when a
- * directory carries a marker.
+ * A directory is a project copy only on positive proof: it holds its own
+ * `.cleo` (another CLEO project, such as an old `cp -r` of this one) and git
+ * tracks nothing under it, or it holds `.cleo` below a root that is not a git
+ * work tree. A directory holding its own `.git` (a clone or linked worktree)
+ * is skipped earlier as a nested repository. A `.gitignore` beside a manifest
+ * proves nothing: a new package not yet git-added looks exactly like that, and
+ * agents query the graph about it before committing. Git is asked once, and
+ * only when a directory carries the marker.
  *
  * @param repoPath - Absolute repository root.
  * @param includedRepositories - Nested repositories explicitly included; never judged.
@@ -359,22 +353,15 @@ function projectCopyTest(
   return (relDir, names) => {
     // The root's git cannot see inside an included repository; it was asked for.
     if (!relDir || includedRepositories.some((repo) => relDir.startsWith(`${repo}/`))) return false;
-    const cleoProject = names.has('.cleo');
-    const manifest = names.has('.gitignore') && PROJECT_MANIFESTS.some((name) => names.has(name));
-    if (!cleoProject && !manifest) return false;
+    if (!names.has('.cleo')) return false;
     if (tracked === undefined) tracked = trackedDirectories(repoPath);
-    if (tracked === null) return cleoProject;
-    return !tracked.has(relDir);
+    return tracked === null || !tracked.has(relDir);
   };
 }
 
-/** Entry names of a directory, or an empty set when it cannot be read. */
-function directoryNames(absolutePath: string): ReadonlySet<string> {
-  try {
-    return new Set(readdirSync(absolutePath));
-  } catch {
-    return new Set();
-  }
+/** The entry names {@link projectCopyTest} reads, probed without listing the directory. */
+function cleoMarkerNames(absolutePath: string): ReadonlySet<string> {
+  return existsSync(path.join(absolutePath, '.cleo')) ? new Set(['.cleo']) : new Set();
 }
 
 // ---------------------------------------------------------------------------
@@ -416,7 +403,7 @@ async function collectPathsByGlob(
         !included &&
         candidate.isDirectory() &&
         !DEFAULT_EXCLUDED_DIRS.has(candidate.name) &&
-        isProjectCopy(normalized, directoryNames(absolutePath));
+        isProjectCopy(normalized, cleoMarkerNames(absolutePath));
       const excluded =
         DEFAULT_EXCLUDED_DIRS.has(candidate.name) || (nestedRepository && !included) || projectCopy;
       if (excluded)

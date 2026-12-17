@@ -590,6 +590,15 @@ describe('discloseNexusFreshness keeps stdout/stderr clean (T9775 · T12316)', (
     expect(stderrCalls).toBe(0);
     expect(warnings.map((w) => w.code)).toEqual(['W_NEXUS_INDEX_STALE']);
   });
+
+  it('names the age of an index stale by age alone (T15043)', () => {
+    const { warnings } = disclose({ ...base, status: 'stale', ageDays: 51, maxAgeDays: 7 });
+    expect(warnings.map((w) => w.code)).toEqual(['W_NEXUS_INDEX_STALE']);
+    expect(warnings[0]?.message).toContain(
+      'the index is 51 day(s) old, more than nexus.freshness.maxAgeDays = 7',
+    );
+    expect(warnings[0]?.message).not.toContain('0 file(s) behind');
+  });
 });
 
 describe('probeNexusIndexHealth (T14021)', () => {

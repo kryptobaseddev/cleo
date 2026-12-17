@@ -52,19 +52,27 @@ export function renderNexusStatus(data: Record<string, unknown>, quiet: boolean)
     );
   }
   const staleFileCount = Number(data['staleFileCount'] ?? -1);
-  const staleLabel =
-    staleFileCount < 0
-      ? 'unknown'
-      : staleFileCount === 0
-        ? 'up to date'
-        : `${staleFileCount} stale`;
   // T14007: how far the index trails the base branch, and how old it is.
   const freshness = (data['freshness'] ?? {}) as {
     baseRef?: string | null;
     indexedRevision?: string | null;
     commitsBehind?: number | null;
     ageDays?: number | null;
+    maxAgeDays?: number;
   };
+  // T15043: an index older than nexus.freshness.maxAgeDays is never "up to date".
+  const agedLabel =
+    typeof freshness.maxAgeDays === 'number'
+      ? `older than ${freshness.maxAgeDays} day(s) (nexus.freshness.maxAgeDays)`
+      : '';
+  const staleLabel =
+    staleFileCount < 0
+      ? 'unknown'
+      : staleFileCount === 0
+        ? agedLabel
+          ? `stale: ${agedLabel}`
+          : 'up to date'
+        : `${staleFileCount} stale${agedLabel ? `; ${agedLabel}` : ''}`;
   const behindLabel =
     typeof freshness.commitsBehind === 'number' && freshness.baseRef
       ? `${freshness.commitsBehind} commit(s) behind ${freshness.baseRef}` +

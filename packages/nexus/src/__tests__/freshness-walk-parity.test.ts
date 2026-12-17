@@ -119,17 +119,17 @@ describe('freshness walk parity (T12348)', () => {
   });
 
   it('skips untracked project copies and dangling links in both walks (T15043)', async () => {
-    // An exported copy of a project (no .git), a copied CLEO project, and a
-    // tracked package that merely looks like a project root.
-    put('old-copy/.gitignore', 'node_modules/\n');
-    put('old-copy/package.json', '{}\n');
-    put('old-copy/src/x.ts');
+    // A copied CLEO project, and a new package not yet git-added that must stay
+    // indexed: a .gitignore beside a manifest is not proof of a copy.
     put('cleo-copy/.cleo/config.json', '{}\n');
     put('cleo-copy/y.ts');
-    put('pkg/.gitignore', 'dist/\n');
-    put('pkg/package.json', '{}\n');
-    put('pkg/z.ts');
-    execFileSync('git', ['add', 'pkg'], { cwd: repo });
+    put('new-pkg/.gitignore', 'dist/\n');
+    put('new-pkg/package.json', '{}\n');
+    put('new-pkg/src/x.ts');
+    // A tracked directory holding .cleo (a fixture) is source, not a copy.
+    put('fixture/.cleo/config.json', '{}\n');
+    put('fixture/z.ts');
+    execFileSync('git', ['add', 'fixture/z.ts'], { cwd: repo });
     symlinkSync(join(repo, 'src', 'gone.ts'), join(repo, 'src', 'dangling.ts'));
     const reported: string[] = [];
     const indexWalk = await walkRepositoryPaths(repo, undefined, (report) => {
@@ -139,18 +139,34 @@ describe('freshness walk parity (T12348)', () => {
       knownFiles: new Map(),
     });
     const paths = indexWalk.map((file) => file.path);
-    expect(paths).toContain('pkg/z.ts');
-    expect(paths).not.toContain('old-copy/src/x.ts');
+    expect(paths).toContain('new-pkg/src/x.ts');
+    expect(paths).toContain('fixture/z.ts');
     expect(paths).not.toContain('cleo-copy/y.ts');
     expect(paths).not.toContain('src/dangling.ts');
     expect(identity(freshness)).toEqual(identity(indexWalk));
     expect(reported).toEqual(
       expect.arrayContaining([
-        'old-copy: Untracked project copy requires explicit inclusion',
         'cleo-copy: Untracked project copy requires explicit inclusion',
         'src/dangling.ts: Dangling symbolic link',
       ]),
     );
+    expect(reported.filter((line) => line.startsWith('new-pkg'))).toEqual([]);
+  });
+
+  it('skips a .cleo copy below a root that is not a git work tree (T15043)', async () => {
+    rmSync(join(repo, '.git'), { recursive: true, force: true });
+    put('cleo-copy/.cleo/config.json', '{}\n');
+    put('cleo-copy/y.ts');
+    put('new-pkg/.gitignore', 'dist/\n');
+    put('new-pkg/package.json', '{}\n');
+    put('new-pkg/x.ts');
+    const paths = (await walkRepositoryPaths(repo)).map((file) => file.path);
+    const freshness = await walkRepositoryPaths(repo, undefined, undefined, [], {
+      knownFiles: new Map(),
+    });
+    expect(paths).toContain('new-pkg/x.ts');
+    expect(paths).not.toContain('cleo-copy/y.ts');
+    expect(freshness.map((file) => file.path)).toEqual(paths);
   });
 
   it('includes an explicitly included nested repository in both walks', async () => {

@@ -1331,11 +1331,21 @@ export function discloseNexusFreshness(subject: string, freshness: GraphIndexFre
     freshness.symbolFileStale === true
       ? ` The queried symbol's own file (${freshness.symbolFile}) is among them.`
       : '';
+  // T15043: an index stale by age alone says how old it is, not "0 files behind".
+  const aged =
+    freshness.maxAgeDays !== undefined
+      ? `the index is ${freshness.ageDays ?? 'an unknown number of'} day(s) old, more than nexus.freshness.maxAgeDays = ${freshness.maxAgeDays}`
+      : '';
+  const behind =
+    freshness.staleFileCount > 0
+      ? `${subject} answered from an index ${freshness.staleFileCount} file(s) behind the working tree ` +
+        `(indexed ${freshness.lastIndexedAt ?? 'at an unknown time'}; e.g. ${freshness.stalePaths.slice(0, 3).join(', ')}).${symbol}` +
+        (aged ? ` Also, ${aged}.` : '')
+      : `${subject} answered from a stale index: ${aged || 'it differs from the working tree'} ` +
+        `(indexed ${freshness.lastIndexedAt ?? 'at an unknown time'}).`;
   const fileMessage =
     freshness.status === 'stale'
-      ? `${subject} answered from an index ${freshness.staleFileCount} file(s) behind the working tree ` +
-        `(indexed ${freshness.lastIndexedAt ?? 'at an unknown time'}; e.g. ${freshness.stalePaths.slice(0, 3).join(', ')}).${symbol} ` +
-        `Refresh: ${freshness.refreshCommand} — ${freshness.refreshEstimate}.` +
+      ? `${behind} Refresh: ${freshness.refreshCommand} — ${freshness.refreshEstimate}.` +
         (refresh && !refresh.refreshed ? ` Not refreshed inline: ${refresh.reason}.` : '')
       : freshness.status === 'unknown'
         ? `${subject} could not establish index freshness: ${freshness.reason ?? 'unknown reason'}.`
