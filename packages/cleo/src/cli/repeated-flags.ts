@@ -80,24 +80,36 @@ export function mergedAcceptance(
 }
 
 /**
- * The positional words after the first (the title or task id), which the
- * command would otherwise ignore.
+ * The positional words after the ones the command declares (the title or task
+ * id, and for `cleo note` the note text), which it would otherwise ignore.
  *
  * @param args - The parsed args (`_` holds every positional word).
+ * @param declared - How many leading positionals the command reads (default 1).
  * @returns The ignored words.
  */
-export function strayArguments(args: { _?: unknown }): string[] {
+export function strayArguments(args: { _?: unknown }, declared = 1): string[] {
   const all = Array.isArray(args._) ? (args._ as unknown[]).map(String) : [];
-  return all.slice(1);
+  return all.slice(declared);
 }
 
-/** The refusal message for stray words. */
-export function strayArgumentsMessage(command: string, stray: readonly string[]): string {
+/**
+ * The refusal message for stray words.
+ *
+ * @param command - The command name, as typed after `cleo`.
+ * @param stray - The ignored words.
+ * @param hint - How to pass them instead (defaults to the title/criteria advice of add and update).
+ */
+export function strayArgumentsMessage(
+  command: string,
+  stray: readonly string[],
+  hint = 'Quote the title as one argument, and give several criteria as one --acceptance "A|B" or repeat --acceptance.',
+): string {
   return (
     'cleo ' +
     command +
     ' got extra argument(s) it would ignore: ' +
     stray.map((s) => JSON.stringify(s)).join(', ') +
-    '. Quote the title as one argument, and give several criteria as one --acceptance "A|B" or repeat --acceptance.'
+    '. ' +
+    hint
   );
 }

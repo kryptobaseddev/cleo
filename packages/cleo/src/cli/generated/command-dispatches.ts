@@ -1222,6 +1222,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () => (await import('../commands/nexus.js')).nexusCommand as CommandDef,
   },
   {
+    name: 'note',
+    description:
+      'Append a note to a task: cleo note <taskId> "<text>". Alias of cleo update <taskId> --note "<text>"; read notes with cleo show <taskId> --full or cleo focus <taskId>.',
+    dispatches: ['tasks.update'],
+    load: async () => (await import('../commands/note.js')).noteCommand as CommandDef,
+  },
+  {
     name: 'ops',
     description:
       'Show available operations filtered to disclosure tier; --tree returns the whole CLI, operation and MCP tool tree as JSON',

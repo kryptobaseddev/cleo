@@ -51,7 +51,7 @@ import { buildAliasMap, createCustomShowUsage } from './help-renderer.js';
 import { extractIdempotencyKeyArg, setIdempotencyKeyContext } from './idempotency-context.js';
 import { lazyCommand } from './lazy-command.js';
 import { releaseCliThreadpoolEnv } from './lib/cli-threadpool-env.js';
-import { didYouMean } from './lib/did-you-mean.js';
+import { didYouMean, suggestCommands } from './lib/did-you-mean.js';
 import {
   type ExitPath,
   exitPath,
@@ -377,7 +377,7 @@ async function startCli(): Promise<void> {
     if (firstArg && !firstArg.startsWith('-')) {
       const availableCommands = Object.keys(subCommands);
       if (!availableCommands.includes(firstArg)) {
-        const suggestions = didYouMean(firstArg, availableCommands, 3);
+        const suggestions = suggestCommands(firstArg, availableCommands);
         process.stderr.write(`Unknown command ${firstArg}\n`);
         if (suggestions.length > 0) {
           process.stderr.write('\nDid you mean one of:\n');

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { didYouMean, levenshteinDistance } from '../did-you-mean.js';
+import {
+  didYouMean,
+  INTENT_SUGGESTIONS,
+  levenshteinDistance,
+  suggestCommands,
+} from '../did-you-mean.js';
 
 describe('levenshteinDistance', () => {
   it('should return 0 for identical strings', () => {
@@ -103,5 +108,23 @@ describe('didYouMean', () => {
     const suggestions = didYouMean('', commands);
     // Empty string is 1-2 edits from single-char commands
     expect(Array.isArray(suggestions)).toBe(true);
+  });
+});
+
+describe('suggestCommands (T15044)', () => {
+  it('suggests update --note by intent for note-like verbs', () => {
+    for (const verb of ['notes', 'comment', 'Annotate']) {
+      expect(suggestCommands(verb, ['update', 'show'])).toContain(
+        'update <taskId> --note "<text>"',
+      );
+    }
+  });
+
+  it('has no intent entry for note, which is a real command', () => {
+    expect(INTENT_SUGGESTIONS).not.toHaveProperty('note');
+  });
+
+  it('falls back to spelling matches when no intent applies', () => {
+    expect(suggestCommands('shwo', ['show', 'update'])).toEqual(['show']);
   });
 });
