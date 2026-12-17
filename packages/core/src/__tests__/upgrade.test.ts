@@ -603,7 +603,9 @@ describe('runUpgrade structural parity', () => {
 
   it('installs the heavy-command hook as its own step and reports a blocked provider (T13124)', async () => {
     mkdirSync(join(tmpDir, '.claude'));
+    // Codex's hooks are user-global (T14999): a CODEX_HOME that is a file blocks them.
     writeFileSync(join(tmpDir, '.codex'), '');
+    vi.stubEnv('CODEX_HOME', join(tmpDir, '.codex'));
     const preview = await runUpgrade({ cwd: tmpDir, dryRun: true });
     expect(
       preview.actions.some(

@@ -887,7 +887,8 @@ function providerProjectDir(
  * @param projectRoot - the resolved project root.
  */
 export function insideCleoProject(projectRoot: string): boolean {
-  return projectRoot !== homedir() && existsSync(join(projectRoot, '.cleo'));
+  if (projectRoot === homedir()) return false;
+  return existsSync(join(projectRoot, '.cleo'));
 }
 
 /** An `agent_id` safe to name in a shell command (Claude Code ids are short tokens). */
