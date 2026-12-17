@@ -2,15 +2,18 @@
 
 Open **CLEO Tasks** in Orca 1.4.309 or later. The panel follows an exact local
 workspace ID. When Orca cannot establish focus, use the workspace selector.
+Choosing a workspace manually pauses follow mode. Turn **Follow Orca focus** back on to resume.
 Remote workspaces and duplicate identifiers are blocked.
 
 ## Views
 
 - **Portfolio** joins the CLEO registry to Orca projects by local path. Counts
   populate in the background. A dash means data is unavailable. Add to Orca
-  imports a registered local project after checking its path again.
+  imports a registered local project after checking its path again. Open in Orca
+  selects the unique local checkout for an existing project.
 - **Epics** shows a paginated task tree. Select a task to inspect acceptance
-  criteria, verification gates and worker claims in **Task**.
+  criteria, verification gates and worker claims in **Task**. Select an epic
+  and choose **Show waves** to see dependency order and blockers.
 - **Agents** shows current agents and local history. Resume checks the session,
   workspace and branch again before asking Orca to reopen a stopped session.
 
@@ -21,10 +24,13 @@ activity only. CLEO owns verification and completion.
 
 ## Actions and access
 
-**Verify**, **Dispatch if ready** and **Adopt worktree** request a new CLEO
+**Start**, **Add note**, **Block**, **Complete**, **Verify**, **Dispatch if ready**
+and **Adopt worktree** request a new CLEO
 terminal. Close the previous dispatch terminal before starting another action.
 An opened terminal confirms only the launch request. Check its output for the
-result. The plugin never types into a running terminal. Dispatch requires an
+result. Block and Complete require confirmation. Completion checks evidence and
+skips integration, but may prune a worktree that CLEO verifies is safe to remove.
+The plugin never types into a running terminal. Dispatch requires an
 Orca terminal context. Adoption is limited to a matching task branch.
 
 **Sync card** updates the bound local Orca worktree's comment and status and

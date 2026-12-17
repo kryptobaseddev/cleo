@@ -144,3 +144,45 @@ test('the panel cannot add an unregistered local directory', async () => {
   assert.match(answer.message, /registered project/);
   await worker.deactivate();
 });
+
+test('task edits require confirmation for block and completion and refuse shell input', async () => {
+  const worker = await setup();
+  const task = { selection, taskId: 'T1' };
+  await worker.request('cleo.action', { ...task, action: 'complete' });
+  await worker.request('cleo.action', { ...task, action: 'block', text: 'Waiting' });
+  for (const text of [
+    '  ',
+    'bad"quote',
+    '$(echo no)',
+    'bad\nline',
+    'bad\\slash',
+    '`echo no`',
+    'A'.repeat(2001),
+  ]) {
+    for (const action of ['note', 'block'] as const) {
+      await worker.request('cleo.action', { ...task, action, text, confirmed: true });
+    }
+  }
+  assert.deepEqual(worker.host.callsOf('terminal.create'), []);
+  await worker.request('cleo.action', { ...task, action: 'start' });
+  await worker.request('cleo.action', { ...task, action: 'note', text: "It's ready" });
+  await worker.request('cleo.action', {
+    ...task,
+    action: 'block',
+    text: 'Waiting for T2',
+    confirmed: true,
+  });
+  await worker.request('cleo.action', { ...task, action: 'complete', confirmed: true });
+  assert.deepEqual(
+    worker.host.callsOf('terminal.create'),
+    [
+      'cleo start T1',
+      `cleo update T1 --notes="It's ready"`,
+      'cleo update T1 --status blocked --blocked-by="Waiting for T2"',
+      'cleo complete T1 --no-integrate',
+    ].map((command) => ({ workspaceId: selection.id, title: 'CLEO dispatch', command })),
+  );
+  assert.deepEqual(worker.host.callsOf('terminal.sendText'), []);
+  assert.deepEqual(worker.refusals, []);
+  await worker.deactivate();
+});

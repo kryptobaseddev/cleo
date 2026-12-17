@@ -106,6 +106,16 @@ const detail: TaskDetail = {
 const chosen = { plugin: { selection: CHOSEN } };
 
 export default defineCheck({
+  manualWorkspace: {
+    persisted: { plugin: { selection: CHOSEN, follow: false } },
+    requests: {
+      'cleo.workspaces': {
+        ...listing([LOCAL, { ...TWIN, focused: true }]),
+        focus: { workspaceId: TWIN.id, name: TWIN.name, matches: 1 },
+      },
+      'cleo.tasks': epics,
+    },
+  },
   followFocus: {
     persisted: { plugin: { selection: CHOSEN, task: 'T100' } },
     requests: {
@@ -172,6 +182,43 @@ export default defineCheck({
   truncatedEpics: {
     persisted: chosen,
     requests: { 'cleo.workspaces': listing([LOCAL, REMOTE]), 'cleo.tasks': epics },
+  },
+  epicDetail: {
+    persisted: { plugin: { selection: CHOSEN, task: 'T100', view: 'task' } },
+    requests: {
+      'cleo.workspaces': listing([LOCAL]),
+      'cleo.tasks': epics,
+      'cleo.task': {
+        ...detail,
+        task: {
+          ...detail.task,
+          id: 'T100',
+          type: 'epic',
+          title: 'Orca integration',
+          parentId: null,
+        },
+      },
+      'cleo.waves': {
+        ok: true,
+        epicId: 'T100',
+        truncated: false,
+        waves: [
+          {
+            number: 1,
+            status: 'pending',
+            tasks: [
+              {
+                id: 'T101',
+                title: 'Build the panel',
+                status: 'pending',
+                ready: true,
+                blockedBy: [],
+              },
+            ],
+          },
+        ],
+      },
+    },
   },
   taskDetail: {
     persisted: { plugin: { selection: CHOSEN, task: 'T100>T101', view: 'task' } },

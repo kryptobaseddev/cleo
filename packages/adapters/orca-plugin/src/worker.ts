@@ -7,7 +7,16 @@ import { binding, syncCard } from './cards.ts';
 import { createHandlers } from './handlers.ts';
 import { createPortfolio } from './portfolio.ts';
 
+import { registerWaves } from './waves.ts';
 import { isLocalHost } from './workspaces.ts';
+
+let timer: ReturnType<typeof setTimeout> | undefined;
+
+/** Stop the focused-task poll when Orca unloads this worker. */
+export function deactivate(): void {
+  clearTimeout(timer);
+  timer = undefined;
+}
 
 /** Register the worker once per Orca activation. */
 export default function activate(orca: OrcaWorkerApi): void {
@@ -23,6 +32,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('cleo.task', (input, { signal }) => handlers.task(input, signal));
   orca.panels.handle('cleo.portfolio', (_, { signal }) => portfolio.load(signal));
   registerAgents(orca);
+  registerWaves(orca, portfolio.run);
 
   async function local(id: string | undefined, signal: AbortSignal) {
     if (!id) return;
@@ -57,7 +67,31 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!taskId) launches.delete(row.id);
     return taskId;
   }
+  let lastTask: { key: string; status: string } | undefined;
+  async function watch(row: LocalRow, signal: AbortSignal) {
+    const taskId = await remember(row);
+    if (!taskId || signal.aborted) return;
+    const detail = await handlers.task({ selection: row, taskId }, signal);
+    if (signal.aborted || !detail.ok || detail.task.id !== taskId) return;
+    const { title, status } = detail.task;
+    const key = JSON.stringify([row.id, row.path, taskId]);
+    const previous = lastTask;
+    lastTask = { key, status };
+    await orca.host.call(
+      'statusBar.update',
+      { id: 'summary', tooltip: `${taskId} · ${status} · ${title.slice(0, 120)}` },
+      { signal },
+    );
+    if (previous?.key === key && previous.status !== status && !signal.aborted) {
+      refresh();
+      await orca.host.call('notifications.show', {
+        title: `CLEO · ${taskId}`,
+        body: `${previous.status} → ${status} · ${title.slice(0, 120)}`,
+      });
+    }
+  }
   async function updateStatus(reload = false) {
+    deactivate();
     statusRead?.abort();
     statusRead = new AbortController();
     const { signal } = statusRead;
@@ -70,7 +104,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       if (signal.aborted) return;
       if (reload) portfolio.invalidate(row.path);
-      if (row.kind === 'worktree') void remember(row);
+      if (row.kind === 'worktree') void watch(row, signal).catch(() => undefined);
       const [summary, live] = await Promise.all([
         portfolio.summary(row.path, signal),
         orca.host.call('agents.list', { workspaceId: row.id }, { signal }),
@@ -90,6 +124,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch {
       if (!signal.aborted)
         await orca.host.call('statusBar.update', { id, visible: false }).catch(() => undefined);
+    } finally {
+      if (!signal.aborted) {
+        const configured = await orca.settings.get('pollSeconds').catch(() => undefined);
+        const seconds =
+          typeof configured === 'number' && configured >= 10 && configured <= 600 ? configured : 60;
+        if (!signal.aborted) timer = setTimeout(() => void updateStatus(), seconds * 1000);
+      }
     }
   }
   function changed() {
@@ -116,13 +157,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     changed();
     return 'CLEO: refresh sent to the open CLEO Tasks panel.';
   });
-  for (const action of ['open', 'verify', 'dispatch', 'board'] as const) {
+  let confirmation: { key: string; expires: number } | undefined;
+  for (const action of ['open', 'verify', 'dispatch', 'board', 'start', 'complete'] as const) {
     orca.commands.register('cleo.' + action, async (_, { signal }) => {
       const row = await local((await source.focus(signal))?.workspaceId, signal);
       if (!row) return 'Focus a local CLEO worktree.';
       if (action === 'board') return (await act(row, '', 'board', signal)).message;
-      launches.delete(row.id);
-      portfolio.invalidate(row.path);
       const taskId = await remember(row);
       const latest = await local((await source.focus(signal))?.workspaceId, signal);
       if (
@@ -134,6 +174,15 @@ export default function activate(orca: OrcaWorkerApi): void {
         signal.aborted
       )
         return 'No confirmed CLEO task binding.';
+      if (action === 'complete') {
+        const key = JSON.stringify([row.id, row.path, row.branch, taskId]);
+        if (confirmation?.key !== key || confirmation.expires < Date.now()) {
+          confirmation = { key, expires: Date.now() + 10000 };
+          return `Run Complete Focused Task again within 10 seconds to complete ${taskId}. CLEO may prune its safe worktree.`;
+        }
+        confirmation = undefined;
+        return (await act(row, taskId, action, signal, undefined, true)).message;
+      }
       if (action !== 'open') return (await act(row, taskId, action, signal)).message;
       orca.panels.post('cleo.refresh', { requestedAt: Date.now(), taskId, workspaceId: row.id });
       return `Showing ${taskId} in the CLEO panel.`;

@@ -460,6 +460,8 @@ describe('plugin manifest', () => {
       'cleo.dispatch',
       'cleo.board',
       'cleo.addProject',
+      'cleo.start',
+      'cleo.complete',
     ]);
     expect(manifest.contributes.mcpServers).toEqual([
       { name: 'agentmbx', command: 'agentmbx', args: ['mcp'] },

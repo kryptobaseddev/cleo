@@ -469,7 +469,7 @@ const orca = vi.hoisted(() => {
         onDidChange: unused,
       },
       settings: {
-        get: unused,
+        get: async () => ({}),
         set: unused,
         onDidChange: subscribe,
       },
@@ -539,6 +539,8 @@ vi.mock('orca', () => {
     'Callout',
     'EmptyState',
     'Heading',
+    'Input',
+    'Switch',
     'KeyValue',
     'List',
     'ListItem',
@@ -623,18 +625,22 @@ describe('worker to panel bridge', () => {
       'cleo.action',
       'cleo.addProject',
       'cleo.agents',
+      'cleo.openProject',
       'cleo.portfolio',
       'cleo.resume',
       'cleo.task',
       'cleo.tasks',
+      'cleo.waves',
       'cleo.workspaces',
     ]);
     expect([...orca.state.commands.keys()].sort()).toEqual([
       'cleo.addProject',
       'cleo.board',
+      'cleo.complete',
       'cleo.dispatch',
       'cleo.open',
       'cleo.refresh',
+      'cleo.start',
       'cleo.verify',
     ]);
   });

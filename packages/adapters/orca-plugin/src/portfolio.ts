@@ -6,7 +6,7 @@ import { type CleoRunner, failure, isRecord, runCleo } from './cleo-cli.ts';
 import type { Portfolio, ProjectSummary } from './protocol.ts';
 import { isLocalHost } from './workspaces.ts';
 
-const EMPTY = { ready: null, blocked: null, active: null, needsYou: null };
+const EMPTY = { open: null, done: null, ready: null, blocked: null, active: null, needsYou: null };
 const COUNT_TTL = 120_000;
 
 function count(value: unknown) {
@@ -49,9 +49,15 @@ async function readCounts(run: CleoRunner, cwd: string, signal: AbortSignal) {
     state && !signal.aborted
       ? await run(['next', '--count', '1', '--json'], { cwd, signal })
       : null;
+  const active = count(state?.active);
+  const blocked = count(state?.blocked);
+  const pending = count(state?.pending);
   return {
-    active: count(state?.active),
-    blocked: count(state?.blocked),
+    open:
+      active !== null && blocked !== null && pending !== null ? active + blocked + pending : null,
+    done: count(state?.done),
+    active,
+    blocked,
     ready: next?.ok ? count(next.data.totalCandidates) : null,
     needsYou: null,
   };
@@ -155,7 +161,13 @@ export function createPortfolio(orca: OrcaWorkerApi, onCounts?: () => void) {
       )
         continue;
       const fresh = await summary(row.path, controller.signal);
-      if (fresh.active !== row.active || fresh.blocked !== row.blocked || fresh.ready !== row.ready)
+      if (
+        fresh.open !== row.open ||
+        fresh.done !== row.done ||
+        fresh.active !== row.active ||
+        fresh.blocked !== row.blocked ||
+        fresh.ready !== row.ready
+      )
         changed = true;
     }
     if (scan === controller) {
@@ -203,5 +215,26 @@ export function createPortfolio(orca: OrcaWorkerApi, onCounts?: () => void) {
     }
   }
 
+  orca.panels.handle('cleo.openProject', async ({ path }, { signal }) => {
+    const { projects } = await load(signal);
+    if (!path || !projects.some((row) => row.path === path && row.inOrca))
+      return { message: 'Choose a registered local Orca project.' };
+    const { workspaces, truncated } = await orca.host.call('workspace.list', undefined, { signal });
+    const matches = workspaces.filter(
+      (row) => isLocalHost(row.hostId) && normalize(row.path) === path,
+    );
+    const target = matches[0];
+    if (
+      truncated ||
+      matches.length !== 1 ||
+      !target ||
+      workspaces.some((row) => row !== target && row.id === target.id)
+    )
+      return {
+        message: 'No unique local workspace for this project. Open its checkout in Orca first.',
+      };
+    await orca.host.call('workspace.open', { workspaceId: target.id }, { signal });
+    return { message: 'Opened ' + target.name };
+  });
   return { load, run, summary, invalidate };
 }

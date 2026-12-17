@@ -7,7 +7,7 @@
  * vitest suite in `packages/adapters` prove it in CI, where Orca's own test
  * kit does not exist.
  *
- * Three values survive a panel run: the workspace choice, the status filter
+ * Four values survive a panel run: follow mode, workspace choice, status filter
  * and the open task. Everything else is the last answer, held in memory.
  */
 
@@ -80,6 +80,7 @@ export function taskIdOf(key: string): string {
  * @param requests - Asks the plugin worker.
  */
 export function createPanelState(cell: CellFactory, requests: PanelRequests) {
+  const followFocus = cell(true, 'follow');
   const selection = cell<WorkspaceSelection | null>(null, 'selection');
   const statusFilter = cell<TaskStatusFilter>('active', 'status');
   const selectedKey = cell<string | null>(null, 'task');
@@ -238,7 +239,7 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
     workspaceList.set(answer);
     const chosen = selection.get();
     const focusedId = answer.focus.workspaceId;
-    if (focusedId || previousFocus) {
+    if (followFocus.get() && (focusedId || previousFocus)) {
       const focused = answer.workspaces.find((row) => row.id === focusedId && row.blocked === null);
       if (!focused) {
         selection.set(null);
@@ -251,7 +252,7 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
         chosen.path !== focused.path ||
         chosen.hostId !== focused.hostId
       ) {
-        await chooseWorkspace(focused.id);
+        await chooseWorkspace(focused.id, true);
         return;
       }
     }
@@ -274,11 +275,12 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
   }
 
   /** The person picked a workspace. A blocked or unlisted one changes nothing. */
-  function chooseWorkspace(id: string): Promise<void> {
+  function chooseWorkspace(id: string, follow = false): Promise<void> {
     const option = workspaceList.get()?.workspaces.find((workspace) => workspace.id === id);
     if (!option || option.blocked !== null) return Promise.resolve();
     abortReads();
     notice.set(null);
+    followFocus.set(follow);
     selection.set({ id: option.id, hostId: option.hostId, path: option.path });
     clearTasks();
     return loadTasks();
@@ -323,6 +325,7 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
   }
 
   return {
+    followFocus,
     selection,
     statusFilter,
     selectedKey,

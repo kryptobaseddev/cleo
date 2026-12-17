@@ -163,6 +163,8 @@ export type TaskDetail = {
 export type ProjectSummary = {
   name: string;
   path: string;
+  open?: number | null;
+  done?: number | null;
   ready: number | null;
   blocked: number | null;
   active: number | null;
@@ -187,8 +189,25 @@ export type AgentList = {
   error?: string;
 };
 
+/** Bounded dependency waves for the selected epic. */
+export type WavePlan = {
+  ok: true;
+  epicId: string;
+  waves: {
+    number: number;
+    status: string;
+    tasks: { id: string; title: string; status: string; ready: boolean; blockedBy: string[] }[];
+  }[];
+  truncated: boolean;
+};
+
 declare module 'orca' {
   interface PluginRequests {
+    'cleo.waves': {
+      input: { selection: WorkspaceSelection; epicId: string };
+      output: WavePlan | CleoFailure;
+    };
+    'cleo.openProject': { input: { path: string }; output: { message: string } };
     'cleo.addProject': { input: { path: string }; output: { message: string } };
     'cleo.portfolio': { output: Portfolio };
     'cleo.agents': {
@@ -203,7 +222,9 @@ declare module 'orca' {
       input: {
         selection: WorkspaceSelection;
         taskId: string;
-        action: 'verify' | 'dispatch' | 'adopt' | 'sync';
+        action: 'verify' | 'dispatch' | 'adopt' | 'sync' | 'start' | 'complete' | 'note' | 'block';
+        confirmed?: boolean;
+        text?: string;
       };
       output: { message: string };
     };

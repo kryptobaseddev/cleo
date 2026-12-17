@@ -27,6 +27,7 @@ import {
   Select,
   Spinner,
   Stack,
+  Switch,
   set,
   Tab,
   Tabs,
@@ -44,6 +45,7 @@ import type {
   WorkspaceOption,
   WorkspaceSelection,
 } from './protocol.ts';
+import { TaskControls } from './task-controls.tsx';
 
 /** Heading shown for each failure code. */
 const FAILURE_TITLES: Record<CleoFailureCode, string> = {
@@ -78,17 +80,19 @@ const state = createPanelState(atomCell, {
 const tab = atomCell('epics', 'view');
 const portfolio = atomCell<PluginRequestOutput<'cleo.portfolio'> | null>(null);
 const agents = atomCell<PluginRequestOutput<'cleo.agents'> | null>(null);
+const waves = atomCell<PluginRequestOutput<'cleo.waves'> | null>(null);
 const sending = atomCell(false);
 const fetching = atomCell(false);
 let section = new AbortController();
 
 function stopSection() {
   section.abort();
+  waves.set(null);
   fetching.set(false);
 }
 
 /** Only request history or cross-project counts when that tab is visible. */
-async function openTab(value: string) {
+async function openTab(value: string, epicId?: string) {
   stopSection();
   section = new AbortController();
   const { signal } = section;
@@ -100,6 +104,9 @@ async function openTab(value: string) {
       portfolio.set(null);
       const result = await plugin.request('cleo.portfolio', undefined, { signal });
       if (!signal.aborted) portfolio.set(result);
+    } else if (value === 'task' && selection && epicId) {
+      const result = await plugin.request('cleo.waves', { selection, epicId }, { signal });
+      if (!signal.aborted) waves.set(result);
     } else if (value === 'agents' && selection) {
       agents.set(null);
       const result = await plugin.request('cleo.agents', { selection }, { signal });
@@ -191,21 +198,27 @@ function portfolioSection() {
           <Text muted size="xs">
             {project.path || 'Unavailable on this device'}
           </Text>
-          {project.path && !project.inOrca ? (
+          {project.path ? (
             <Button
               size="sm"
               variant="outline"
               disabled={sending.get()}
               onPress={() =>
-                void perform(() => plugin.request('cleo.addProject', { path: project.path }))
+                void perform(() =>
+                  plugin.request(project.inOrca ? 'cleo.openProject' : 'cleo.addProject', {
+                    path: project.path,
+                  }),
+                )
               }
             >
-              Add to Orca
+              {project.inOrca ? 'Open in Orca' : 'Add to Orca'}
             </Button>
           ) : null}
           <Text>
             {[
               project.inOrca ? 'In Orca' : 'Outside Orca',
+              ...(project.open != null ? [project.open + ' open'] : []),
+              ...(project.done != null ? [project.done + ' done'] : []),
               (project.ready ?? '—') + ' ready',
               (project.active ?? '—') + ' active',
               (project.blocked ?? '—') + ' blocked',
@@ -312,7 +325,7 @@ function workspaceSection(list: WorkspaceList | null, chosen: WorkspaceSelection
       />
     );
   }
-  if (chosen && chosen.id === list.focus.workspaceId) {
+  if (state.followFocus.get() && chosen && chosen.id === list.focus.workspaceId) {
     return (
       <Text muted size="xs">
         {chosen.path}
@@ -426,6 +439,62 @@ function time(iso: string | null) {
   return Number.isNaN(at) ? iso : <RelativeTime at={at} />;
 }
 
+function waveSection(epicId: string) {
+  const plan = waves.get();
+  if (!plan) {
+    return (
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={
+          fetching.get() ||
+          state.pending.get() > 0 ||
+          !!state.workspaceFailure.get() ||
+          !!state.detailFailure.get()
+        }
+        onPress={() => void openTab('task', epicId)}
+      >
+        Show waves
+      </Button>
+    );
+  }
+  return (
+    <Stack gap="xs">
+      <Button size="sm" variant="ghost" onPress={stopSection}>
+        Hide waves
+      </Button>
+      {!plan.ok ? (
+        failureCallout(plan, false)
+      ) : (
+        <Stack gap="sm">
+          {!plan.waves.length ? <Text muted>No dependency waves for this epic.</Text> : null}
+          {plan.waves.map((wave) => (
+            <List key={String(wave.number)} label={`Wave ${wave.number} · ${wave.status}`}>
+              {wave.tasks.map((task) => (
+                <ListItem
+                  key={task.id}
+                  title={`${task.id} ${task.title}`}
+                  description={[
+                    task.status,
+                    task.blockedBy.length
+                      ? 'Waiting on ' + task.blockedBy.join(', ')
+                      : task.ready
+                        ? 'Ready'
+                        : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                />
+              ))}
+            </List>
+          ))}
+          {plan.truncated ? <Text muted>Only part of this dependency plan is shown.</Text> : null}
+        </Stack>
+      )}
+    </Stack>
+  );
+}
+
 /** Acceptance criteria, evidence gates and worker claim of the selected task. */
 function detailSection(shown: TaskDetail, selection: WorkspaceSelection) {
   const { task, claim } = shown;
@@ -466,6 +535,17 @@ function detailSection(shown: TaskDetail, selection: WorkspaceSelection) {
         {branch === 'task/' + task.id ? actionButton('adopt', 'Adopt worktree') : null}
         {actionButton('sync', 'Sync card')}
       </Row>
+      {task.type === 'epic' ? waveSection(task.id) : null}
+      {TaskControls({
+        selection,
+        taskId: task.id,
+        disabled:
+          sending.get() ||
+          state.pending.get() > 0 ||
+          !!state.workspaceFailure.get() ||
+          !!state.detailFailure.get(),
+        perform,
+      })}
       <KeyValue
         label="Task"
         items={[
@@ -573,6 +653,15 @@ export default function Panel() {
           {portfolioSection()}
         </Tab>
         <Tab value="epics" label="Epics">
+          <Switch
+            label="Follow Orca focus"
+            checked={state.followFocus.get()}
+            disabled={loading}
+            onChange={(follow) => {
+              state.followFocus.set(follow);
+              if (follow) void refresh();
+            }}
+          />
           {workspaceSection(list, chosen)}
           {chosen ? taskSection(state.epics.get(), state.taskFailure.get()) : null}
         </Tab>

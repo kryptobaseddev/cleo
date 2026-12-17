@@ -2,13 +2,14 @@ import { execFile } from 'node:child_process';
 import { lstat, realpath } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
+import type { PluginRequestInput } from 'orca';
 import type { OrcaWorkerApi } from 'orca/worker';
 import { currentWorkspace } from './agents.ts';
 import { type CleoRunner, isRecord, isTaskId, runCleo, showArgv } from './cleo-cli.ts';
 import type { createPortfolio } from './portfolio.ts';
 import type { WorkspaceSelection } from './protocol.ts';
 
-type Action = 'verify' | 'dispatch' | 'adopt' | 'sync' | 'board';
+type Action = PluginRequestInput<'cleo.action'>['action'] | 'board';
 type Result = { message: string };
 const title = 'CLEO dispatch';
 
@@ -30,9 +31,28 @@ export function registerActions(
     taskId: string,
     action: Action,
     signal: AbortSignal = new AbortController().signal,
+    text?: string,
+    confirmed?: boolean,
   ): Promise<Result> {
     const argv = showArgv(taskId);
     if (!selection) return { message: 'Choose a CLEO task first.' };
+    if ((action === 'block' || action === 'complete') && confirmed !== true) {
+      return { message: 'Confirm this change first.' };
+    }
+    // Only one quoted data argument is allowed. Reject shell expansion, escapes and control keys.
+    if (action === 'note' || action === 'block') {
+      if (
+        typeof text !== 'string' ||
+        !text.trim() ||
+        text.length > 2000 ||
+        /[^\p{L}\p{N}\p{M} .,:;_@#/+()'?=-]/u.test(text)
+      ) {
+        return {
+          message:
+            'Use a single line of plain text without shell characters (up to 2000 characters).',
+        };
+      }
+    }
     const workspaceId = selection.id;
     if (busy.has(workspaceId)) return { message: 'A CLEO action is already in progress.' };
     busy.add(workspaceId);
@@ -59,6 +79,18 @@ export function registerActions(
           return { message: 'CLEO did not confirm this task.' };
 
         switch (action) {
+          case 'start':
+            command = `${bin} start ${taskId}`;
+            break;
+          case 'complete':
+            command = `${bin} complete ${taskId} --no-integrate`;
+            break;
+          case 'block':
+            command = `${bin} update ${taskId} --status blocked --blocked-by="${text?.trim()}"`;
+            break;
+          case 'note':
+            command = `${bin} update ${taskId} --notes="${text?.trim()}"`;
+            break;
           case 'sync':
             signal.throwIfAborted();
             return await onSync(selection, taskId);
@@ -146,7 +178,7 @@ export function registerActions(
   }
 
   orca.panels.handle('cleo.action', (input, { signal }) =>
-    execute(input.selection, input.taskId, input.action, signal),
+    execute(input.selection, input.taskId, input.action, signal, input.text, input.confirmed),
   );
   return execute;
 }

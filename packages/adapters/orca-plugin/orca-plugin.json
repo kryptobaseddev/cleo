@@ -46,6 +46,14 @@
       {
         "id": "cleo.addProject",
         "title": "CLEO: Add Project from Portfolio"
+      },
+      {
+        "id": "cleo.start",
+        "title": "CLEO: Start Focused Task"
+      },
+      {
+        "id": "cleo.complete",
+        "title": "CLEO: Complete Focused Task"
       }
     ],
     "events": [
@@ -94,6 +102,14 @@
         "type": "boolean",
         "title": "Sync CLEO titles and states to Orca worktree cards on agent events",
         "default": false
+      },
+      {
+        "key": "pollSeconds",
+        "title": "Focused task refresh interval (seconds)",
+        "type": "integer",
+        "default": 60,
+        "minimum": 10,
+        "maximum": 600
       }
     ],
     "hooks": [
@@ -111,7 +127,9 @@
   "capabilities": [
     {
       "kind": "workspace:read"
-    }, { "kind": "workspace:write"
+    },
+    {
+      "kind": "workspace:write"
     },
     {
       "kind": "notifications:show"
